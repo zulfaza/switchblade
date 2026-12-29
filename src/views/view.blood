@@ -208,6 +208,34 @@ priv fn root_uses_stock_card(rows: Vec<DisplayRow>, has_widgets: bool) -> bool {
     !has_widgets && rows.len() > 0 && rows[0].kind is DisplayRowKind.Stock
 }
 
+/// Floor for a Root row title when a subtitle competes for width, matching the prior fixed cap.
+priv const ROOT_TITLE_MIN_LIMIT: f32 = 340.0
+/// Minimum width a Root row subtitle needs before it is drawn at all.
+priv const ROOT_SUBTITLE_MIN_W: f32 = 40.0
+/// Maximum width reserved for a Root row subtitle ahead of a long title.
+priv const ROOT_SUBTITLE_RESERVE: f32 = 120.0
+
+/// Title width limit passed to `view_emit_alias_title` for a Root row ending at `meta_l`.
+/// Uses the full available room when no subtitle is drawn; otherwise reserves room for the
+/// subtitle (capped at `ROOT_SUBTITLE_RESERVE`) without shrinking the title below
+/// `ROOT_TITLE_MIN_LIMIT` when space permits.
+priv fn root_row_title_limit(row: DisplayRow, alias: str, hide_row_types: bool, meta_l: f32) -> f32 needs { TextMeasure } {
+    let room = std.num.max(meta_l - ROOT_TEXT_X - ALIAS_GAP, 0.0)
+    if !root_row_show_subtitle(row, hide_row_types) { return room }
+    let badge_w = if alias.len() > 0 { view_text_w(alias, TYPE_CHIP, 1) + 2.0 * PAD_INNER } else { 0.0 }
+    let will_tag = badge_w > 0.0 && room >= badge_w + ALIAS_GAP + 80.0
+    if will_tag && alias == alias_normalize(row.subtitle) { return room }
+    let title_room = if will_tag { room - badge_w - ALIAS_GAP } else { room }
+    // `view_emit_alias_title` pads an untagged title rect by 4 pt before the 6 pt subtitle gap;
+    // a tagged row ends at `badge.right()` before an 8 pt subtitle gap. `room` already drops the
+    // trailing 8 pt (`ALIAS_GAP`) before `meta_l`.
+    let sub_gap: f32 = if will_tag { 8.0 } else { 10.0 }
+    let sub_w = view_text_w(row.subtitle, TYPE_BODY, 0)
+    let sub_reserve = std.num.clamp(sub_w + 1.0, ROOT_SUBTITLE_MIN_W + 1.0, ROOT_SUBTITLE_RESERVE)
+    let floor = std.num.min(ROOT_TITLE_MIN_LIMIT, title_room)
+    std.num.max(title_room - sub_reserve - sub_gap, floor)
+}
+
 /// One Root row whose top edge is `ry`: its hover surface, icon, title, subtitle, hotkey caps, pin
 /// glyph, ⌘1–⌘9 quick-launch cap (when active), and kind label. `layer` is `LAYER_BASE`, or
 /// `LAYER_OV` for the row a pin glide lifts above the rows it passes.
@@ -253,7 +281,7 @@ priv fn view_emit_root_row(
         if row_takes_hotkey(row) && OverrideStore.get_hotkey(st.overrides, row.uri_key) is .Some(hk) {
             view_emit_mini_keycaps(mut vs, badge_l - 10.0, line_y + 9.0, app_hotkey_label(st, hk.label), list_clip, layer, is_sel)
         } else {
-            std.num.min(badge_l - 10.0, PANEL_W - 130.0)
+            badge_l - 10.0
         }
     } else {
         let show_kind = root_row_show_kind_label(row, hide_row_types)
@@ -269,30 +297,31 @@ priv fn view_emit_root_row(
             )
         }
         if show_kind {
-            view_text(mut vs, ui.Rect { x: right_edge - 104.0, y: line_y + 8.0, w: 104.0, h: 20.0 }, list_clip, row.kind_label, size: TYPE_UI, align: 2 | ov, ink: if is_sel { Ink.Quiet } else { Ink.Faint })
+            let kind_box_w = kind_w + 4.0
+            view_text(mut vs, ui.Rect { x: right_edge - kind_box_w, y: line_y + 8.0, w: kind_box_w, h: 20.0 }, list_clip, row.kind_label, size: TYPE_UI, align: 2 | ov, ink: if is_sel { Ink.Quiet } else { Ink.Faint })
         }
         let right_taken = kind_w + pin_w
         let hk_right = if right_taken > 0.0 { right_edge - right_taken - 10.0 } else { right_edge }
         if row_takes_hotkey(row) && OverrideStore.get_hotkey(st.overrides, row.uri_key) is .Some(hk) {
             view_emit_mini_keycaps(mut vs, hk_right, line_y + 9.0, app_hotkey_label(st, hk.label), list_clip, layer, is_sel)
-        } else if right_taken > 0.0 {
-            std.num.min(hk_right, PANEL_W - 130.0)
         } else {
-            right_edge
+            hk_right
         }
     }
     let alias = root_row_alias(st, row)
     let (end, tagged) = if row.answer_from.len() > 0 || row_is_answer(row) {
         (view_emit_answer_title(mut vs, row, ROOT_TEXT_X, PANEL_W - 130.0, line_y, is_sel, ov, list_clip) + 2.0, false)
     } else {
-        view_emit_alias_title(mut vs, row.title, alias, row.hl_mask64, line_y, meta_l, 340.0, is_sel, layer, list_clip, ROOT_TEXT_X)
+        let title_limit = root_row_title_limit(row, alias, hide_row_types, meta_l)
+        view_emit_alias_title(mut vs, row.title, alias, row.hl_mask64, line_y, meta_l, title_limit, is_sel, layer, list_clip, ROOT_TEXT_X)
     }
     if tagged { vs.alias_rows.push(row_idx) }
     if root_row_show_subtitle(row, hide_row_types) && !(tagged && alias == alias_normalize(row.subtitle)) {
         let dir_x = end + (if tagged { 8.0 } else { 6.0 })
         let dir_w = meta_l - 8.0 - dir_x
-        if dir_w > 40.0 {
-            view_text(mut vs, ui.Rect { x: dir_x, y: line_y + 8.0, w: dir_w, h: 20.0 }, list_clip, row.subtitle, size: TYPE_BODY, align: ov, ink: if is_sel { Ink.Quiet } else { Ink.Faint })
+        if dir_w > ROOT_SUBTITLE_MIN_W {
+            let sub = view_fit_text(row.subtitle, dir_w, TYPE_BODY, 0)
+            view_text(mut vs, ui.Rect { x: dir_x, y: line_y + 8.0, w: dir_w, h: 20.0 }, list_clip, sub, size: TYPE_BODY, align: ov, ink: if is_sel { Ink.Quiet } else { Ink.Faint })
         }
     }
 }
