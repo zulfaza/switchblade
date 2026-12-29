@@ -5,8 +5,26 @@ namespace switchblade
 /// One unit raised to a non-zero power.
 priv struct CalcFactor { unit: ConvUnit, exp: i64 }
 
-/// A product of factors with no kind twice. A plain number has no `CalcUnit` at all.
-priv struct CalcUnit { factors: Vec<CalcFactor> }
+/// A product of one or more factors with no kind twice. A plain number has no `CalcUnit` at all.
+priv struct CalcUnit { head: CalcFactor, rest: Vec<CalcFactor> }
+
+/// The unit of `factors`, or `.None` when they cancelled to a plain number.
+priv fn calc_unit_from(factors: Vec<CalcFactor>) -> Option<CalcUnit> {
+    if factors.len() == 0 { return .None }
+    let rest: Vec<CalcFactor> = []
+    for i in 1..factors.len() { rest.push(factors[i].clone()) }
+    .Some(CalcUnit { head: factors[0].clone(), rest })
+}
+
+priv fn calc_unit_factors(u: CalcUnit) -> Vec<CalcFactor> {
+    let out: Vec<CalcFactor> = [u.head.clone()]
+    for f in u.rest { out.push(f.clone()) }
+    out
+}
+
+/// Whether `u` is one unit and not a rate, a power or a product.
+@budget(max_heap_allocs: 0)
+priv fn calc_unit_is_lone(u: CalcUnit) -> bool { u.rest.len() == 0 && u.head.exp == 1 }
 
 /// Length, mass, time, data, money, pixels, angle and torque exponents. Torque stands alone so that it
 /// never mixes with energy, which has the same physical dimension.
@@ -55,7 +73,7 @@ priv fn calc_pow_int(base: f64, exp: i64) -> f64 {
 
 priv fn calc_unit_dims(u: CalcUnit) -> Option<[i64; 8]> {
     let out: [i64; 8] = [0; 8]
-    for f in u.factors {
+    for f in calc_unit_factors(u) {
         let dims = calc_kind_dims(f.unit.kind) ?? return .None
         for i in 0..CALC_DIMS { out[i] = out[i] + dims[i] * f.exp }
     }
@@ -64,8 +82,16 @@ priv fn calc_unit_dims(u: CalcUnit) -> Option<[i64; 8]> {
 
 priv fn calc_unit_scale(u: CalcUnit) -> f64 {
     let out: f64 = 1.0
-    for f in u.factors { out = out * calc_pow_int(calc_base_scale(f.unit), f.exp) }
+    for f in calc_unit_factors(u) { out = out * calc_pow_int(calc_base_scale(f.unit), f.exp) }
     out
+}
+
+/// How many `to` make one `from`. A year is twelve months, although a month alone counts 30 days.
+@budget(max_heap_allocs: 0)
+priv fn calc_factor_scale(from: ConvUnit, to: ConvUnit) -> f64 {
+    if from.label == "yr" && to.label == "mo" { return 12.0 }
+    if from.label == "mo" && to.label == "yr" { return 1.0 / 12.0 }
+    calc_base_scale(from) / calc_base_scale(to)
 }
 
 /// What a value in `from` multiplies by to read in `to`, or `.None` when the dimensions differ.
@@ -73,7 +99,16 @@ priv fn calc_unit_ratio(from: CalcUnit, to: CalcUnit) -> Option<f64> {
     let a = calc_unit_dims(from) ?? return .None
     let b = calc_unit_dims(to) ?? return .None
     for i in 0..CALC_DIMS { if a[i] != b[i] { return .None } }
-    .Some(calc_unit_scale(from) / calc_unit_scale(to))
+    let ratio = calc_unit_scale(from) / calc_unit_scale(to)
+    for f in calc_unit_factors(from) {
+        for t in calc_unit_factors(to) {
+            if !(f.unit.kind is ConvKind.Time) || !(t.unit.kind is ConvKind.Time) || f.exp != t.exp { continue }
+            let plain = calc_base_scale(f.unit) / calc_base_scale(t.unit)
+            let stated = calc_factor_scale(f.unit, t.unit)
+            if stated != plain { ratio = ratio * calc_pow_int(stated / plain, f.exp) }
+        }
+    }
+    .Some(ratio)
 }
 
 @budget(max_heap_allocs: 0)
@@ -83,26 +118,26 @@ priv fn calc_same_ladder(a: ConvKind, b: ConvKind) -> bool {
 }
 
 /// Multiply `out` by `f` in place and return what the value scales by for units `out` already has.
-priv fn calc_unit_push(mut out: CalcUnit, f: CalcFactor) -> f64 {
-    for i in 0..out.factors.len() {
-        if !calc_same_ladder(out.factors[i].unit.kind, f.unit.kind) { continue }
-        let mult = calc_pow_int(calc_base_scale(f.unit) / calc_base_scale(out.factors[i].unit), f.exp)
-        out.factors[i].exp = out.factors[i].exp + f.exp
-        out.factors.retain(|g: CalcFactor| -> bool { g.exp != 0 })
+priv fn calc_unit_push(mut out: Vec<CalcFactor>, f: CalcFactor) -> f64 {
+    for i in 0..out.len() {
+        if !calc_same_ladder(out[i].unit.kind, f.unit.kind) { continue }
+        let mult = calc_pow_int(calc_factor_scale(f.unit, out[i].unit), f.exp)
+        out[i].exp = out[i].exp + f.exp
+        out.retain(|g: CalcFactor| -> bool { g.exp != 0 })
         return mult
     }
-    out.factors.push(CalcFactor { unit: f.unit.clone(), exp: f.exp })
+    out.push(CalcFactor { unit: f.unit.clone(), exp: f.exp })
     1.0
 }
 
 /// Read an area or volume beside a length as a power of that length, so `10 m² / 2 m` is a length.
-priv fn calc_unit_fold_lengths(mut u: CalcUnit) -> f64 {
+priv fn calc_unit_fold_lengths(mut u: Vec<CalcFactor>) -> f64 {
     let length: Option<ConvUnit> = .None
-    for f in u.factors { if f.unit.kind is ConvKind.Length { length = .Some(f.unit.clone()) } }
+    for f in u { if f.unit.kind is ConvKind.Length { length = .Some(f.unit.clone()) } }
     let base = length ?? return 1.0
     let mult: f64 = 1.0
-    let kept = CalcUnit { factors: [] }
-    for f in u.factors {
+    let kept: Vec<CalcFactor> = []
+    for f in u {
         let power: i64 = if f.unit.kind is ConvKind.Area { 2 } else if f.unit.kind is ConvKind.Volume { 3 } else { 0 }
         if power == 0 {
             mult = mult * calc_unit_push(mut kept, f)
@@ -111,34 +146,33 @@ priv fn calc_unit_fold_lengths(mut u: CalcUnit) -> f64 {
             mult = mult * calc_unit_push(mut kept, CalcFactor { unit: base.clone(), exp: power * f.exp })
         }
     }
-    u.factors = kept.factors.clone()
+    u = kept
     mult
 }
 
 /// Power over time is energy: watt hours for the watt family, joules for the rest.
-priv fn calc_unit_fold_energy(mut u: CalcUnit) -> f64 {
-    if u.factors.len() != 2 || u.factors[0].exp != 1 || u.factors[1].exp != 1 { return 1.0 }
-    let (watts, time): (ConvUnit, ConvUnit) = if u.factors[0].unit.kind is ConvKind.Power { (u.factors[0].unit.clone(), u.factors[1].unit.clone()) } else { (u.factors[1].unit.clone(), u.factors[0].unit.clone()) }
+priv fn calc_unit_fold_energy(mut u: Vec<CalcFactor>) -> f64 {
+    if u.len() != 2 || u[0].exp != 1 || u[1].exp != 1 { return 1.0 }
+    let (watts, time): (ConvUnit, ConvUnit) = if u[0].unit.kind is ConvKind.Power { (u[0].unit.clone(), u[1].unit.clone()) } else { (u[1].unit.clone(), u[0].unit.clone()) }
     if !(watts.kind is ConvKind.Power) || !(time.kind is ConvKind.Time) { return 1.0 }
     let name = match watts.label { "W" => "wh", "kW" => "kwh", "MW" => "mwh", "GW" => "gwh", _ => "j" }
     let energy = conv_match_family(name) ?? return 1.0
     let mult = watts.scale * time.scale / energy.scale
-    u.factors = [CalcFactor { unit: energy, exp: 1 }]
+    u = [CalcFactor { unit: energy, exp: 1 }]
     mult
 }
 
 /// The unit of a product (`sign` 1) or quotient (`sign` -1), with what its value scales by. `.None`
 /// inside the pair means the units cancel.
 priv fn calc_unit_product(a: Option<CalcUnit>, b: Option<CalcUnit>, sign: i64) -> (f64, Option<CalcUnit>) {
-    let out = CalcUnit { factors: [] }
-    if a is .Some(left) { out = left.clone() }
+    let out: Vec<CalcFactor> = if a is .Some(left) { calc_unit_factors(left) } else { [] }
     let mult: f64 = 1.0
     if b is .Some(right) {
-        for f in right.factors { mult = mult * calc_unit_push(mut out, CalcFactor { unit: f.unit.clone(), exp: f.exp * sign }) }
+        for f in calc_unit_factors(right) { mult = mult * calc_unit_push(mut out, CalcFactor { unit: f.unit.clone(), exp: f.exp * sign }) }
     }
     mult = mult * calc_unit_fold_lengths(mut out)
     mult = mult * calc_unit_fold_energy(mut out)
-    if out.factors.len() == 0 { (mult, .None) } else { (mult, .Some(out)) }
+    (mult, calc_unit_from(out))
 }
 
 /// Split a named rate or square into its factors (`km/h` to km and hr, `ft²` to ft twice), so products
@@ -155,13 +189,13 @@ priv fn calc_unit_of(u: ConvUnit) -> CalcUnit {
     }
     if parts is .Some((over, under)) {
         if conv_match(over) is .Some(num) && conv_match(under) is .Some(den) {
-            return CalcUnit { factors: [CalcFactor { unit: num, exp: 1 }, CalcFactor { unit: den, exp: -1 }] }
+            return CalcUnit { head: CalcFactor { unit: num, exp: 1 }, rest: [CalcFactor { unit: den, exp: -1 }] }
         }
     }
     if u.kind is ConvKind.Area && u.label.ends_with("²") && conv_match(u.label[0..(u.label.len() - 2)]) is .Some(side) {
-        return CalcUnit { factors: [CalcFactor { unit: side, exp: 2 }] }
+        return CalcUnit { head: CalcFactor { unit: side, exp: 2 }, rest: [] }
     }
-    CalcUnit { factors: [CalcFactor { unit: u.clone(), exp: 1 }] }
+    CalcUnit { head: CalcFactor { unit: u.clone(), exp: 1 }, rest: [] }
 }
 
 priv fn calc_factor_text(f: CalcFactor) -> str {
@@ -176,7 +210,7 @@ priv fn calc_factor_text(f: CalcFactor) -> str {
 priv fn calc_unit_label(u: CalcUnit) -> str {
     let over: Vec<str> = []
     let under: Vec<str> = []
-    for f in u.factors { if f.exp > 0 { over.push(calc_factor_text(f)) } else { under.push(calc_factor_text(f)) } }
+    for f in calc_unit_factors(u) { if f.exp > 0 { over.push(calc_factor_text(f)) } else { under.push(calc_factor_text(f)) } }
     let raw = if under.len() == 0 { std.text.join(over, "·") } else { "${std.text.join(over, "·")}/${std.text.join(under, "·")}" }
     match raw {
         "km/hr" => "km/h", "mi/hr" => "mph", "nmi/hr" => "kt", "/s" => "Hz",
@@ -195,7 +229,7 @@ priv fn calc_value_in(p: CalcParser, v: CalcVal, to: Option<u64>) -> Option<f64>
 
 @budget(max_heap_allocs: 0)
 priv fn calc_unit_is_money(u: CalcUnit) -> bool {
-    u.factors.len() == 1 && u.factors[0].exp == 1 && calc_same_ladder(u.factors[0].unit.kind, ConvKind.Money)
+    calc_unit_is_lone(u) && calc_same_ladder(u.head.unit.kind, ConvKind.Money)
 }
 
 /// `b` as the share of `a` that `a + 10%` asks for, or `b` itself.
@@ -235,9 +269,9 @@ priv fn calc_pow_vals(mut p: CalcParser, base: CalcVal, exp: CalcVal) -> Option<
     if !is_finite_f64(value) { return .None }
     let id = base.unit ?? return .Some(CalcVal { value, from_pct: false })
     if exp.value != 1.0 && exp.value != 2.0 && exp.value != 3.0 && exp.value != 4.0 { return .None }
-    let raised = CalcUnit { factors: [] }
-    for f in p.units[id].factors { raised.factors.push(CalcFactor { unit: f.unit.clone(), exp: f.exp * exp.value.to_i64() }) }
-    .Some(CalcVal { value, from_pct: false, unit: calc_intern_unit(mut p.units, raised) })
+    let raised: Vec<CalcFactor> = []
+    for f in calc_unit_factors(p.units[id]) { raised.push(CalcFactor { unit: f.unit.clone(), exp: f.exp * exp.value.to_i64() }) }
+    .Some(CalcVal { value, from_pct: false, unit: calc_intern_unit(mut p.units, calc_unit_from(raised) ?? return .None) })
 }
 
 /// A function of one argument. Rounding keeps the unit; the others need a plain number.
@@ -248,7 +282,7 @@ priv fn calc_fn_val(kind: CalcFn, v: CalcVal) -> Option<CalcVal> {
 }
 
 /// Give a value the unit written after it, then add smaller amounts of the same kind that touch it:
-/// `5 ft 3 in`, `1 hr 30 min`.
+/// `4 ft 6 in`, `2 hr 40 min`.
 priv fn calc_take_unit(mut p: CalcParser, v: CalcVal, id: u64) -> Option<CalcVal> {
     if v.unit is .Some(_) || v.from_pct { return .None }
     p.pos = p.pos + 1
