@@ -164,6 +164,7 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_MENU_AUDIO_READY        335
 // A plugin calendar read finished: b is the request id for switchblade_mac_calendar_take.
 #define SWITCHBLADE_MENU_CALENDAR_READ_DONE 336
+#define SWITCHBLADE_MENU_SYSTEM_SLEEP       337
 #define SWITCHBLADE_MENU_CONTEXT_READY      401
 #define SWITCHBLADE_MENU_EMOJI_SEMANTIC_READY 411
 // A scheduled paste returns a ticket (>1). Event b is +ticket for dispatch or -ticket for cancellation.
