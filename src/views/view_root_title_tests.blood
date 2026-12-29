@@ -214,3 +214,144 @@ test "Root long title with long subtitle keeps both readable and fitted without 
         assert root_row_title_limit(vrt_file(huge, long_sub, "PDF"), "", false, narrow_meta_l) == 200.0
     }
 }
+
+test "view_fit_text_middle leaves fitting text untouched and handles tiny or zero widths" {
+    provide { TextMeasure.Proportional } {
+        let short = "report-2026.pdf"
+        let exact_w = view_text_w(short, TYPE_ROW, 0)
+        assert view_fit_text_middle(short, exact_w, TYPE_ROW, 0) == short
+        assert view_fit_text_middle(short, exact_w + 50.0, TYPE_ROW, 0) == short
+        assert view_fit_text_middle("", 200.0, TYPE_ROW, 0) == ""
+        assert view_fit_text_middle(short, 0.0, TYPE_ROW, 0) == ""
+        assert view_fit_text_middle(short, -10.0, TYPE_ROW, 0) == ""
+        assert view_fit_text_middle(short, 6.0, TYPE_ROW, 0) == ""
+
+        // Narrow widths that cannot hold both a prefix and a suffix char match `view_fit_text`.
+        let ell_w = view_text_w("…", TYPE_ROW, 0)
+        for w in [7.0f32, 10.0, 12.0, 16.0] {
+            let got = view_fit_text_middle("2026-Q4-very-long-prefix-v2-final.pdf", w, TYPE_ROW, 0)
+            assert std.bytes.is_valid_utf8(got)
+            if w <= ell_w {
+                assert got == view_fit_text("2026-Q4-very-long-prefix-v2-final.pdf", w, TYPE_ROW, 0)
+            } else {
+                assert view_text_w(got, TYPE_ROW, 0) <= w
+            }
+        }
+        assert view_fit_text_middle("                    ", 24.0, TYPE_ROW, 0) == view_fit_text("                    ", 24.0, TYPE_ROW, 0)
+
+        let name = "2026-Q4-very-long-prefix-with-extra-middle-segments-v2-final.pdf"
+        let fitted = view_fit_text_middle(name, 220.0, TYPE_ROW, 0)
+        assert fitted.starts_with("2026-Q4-")
+        assert fitted.ends_with("-v2-final.pdf")
+        assert fitted.contains("…")
+        assert view_text_w(fitted, TYPE_ROW, 0) <= 220.0
+    }
+}
+
+test "view_fit_text_middle stays on UTF-8 boundaries for multi-byte text and emoji" {
+    provide { TextMeasure.Proportional } {
+        let ell_w = view_text_w("…", TYPE_ROW, 0)
+        let samples = [
+            "日本語のとても長い四半期売上レポート最終版_2026年_01月.pdf",
+            "📊🚀🔥 café résumé naïve über — 2026 quarterly 📊🚀🔥 final-v2.pdf",
+            "😀😁😂🤣😃😄😅😆😉😊😋😎😍😘",
+        ]
+        for s in samples {
+            let step: u64 = 0
+            while step <= 40 {
+                let w = step.to_f32() * 6.0
+                let got = view_fit_text_middle(s, w, TYPE_ROW, 0)
+                assert std.bytes.is_valid_utf8(got)
+                if w > ell_w {
+                    assert view_text_w(got, TYPE_ROW, 0) <= w
+                }
+                step = step + 1
+            }
+        }
+        let cjk = view_fit_text_middle(samples[0], 200.0, TYPE_ROW, 0)
+        assert cjk.contains("…") && cjk.ends_with(".pdf")
+        let emo = view_fit_text_middle(samples[1], 220.0, TYPE_ROW, 0)
+        assert emo.contains("…") && emo.ends_with("final-v2.pdf")
+    }
+}
+
+test "Root middle-truncates overflowing file, folder, screenshot and direct-path titles" {
+    let jan = "Quarterly sales report for the North America region, final approved executive revision with full appendix and notes - January 2026.pdf"
+    let feb = "Quarterly sales report for the North America region, final approved executive revision with full appendix and notes - February 2026.pdf"
+    let folder = "2026-Q4-north-america-enterprise-finance-quarterly-archive-approved-deliverables-with-supporting-schedules-region-west"
+    let shot = "Screenshot 2026-12-29 at 10.42.18 AM - Quarterly sales report for the North America region executive summary slide-042.png"
+    let direct = "Open C:\\Users\\Example\\Documents\\Projects\\NorthAmerica\\Finance\\2026\\Quarterly\\Approved\\Executive\\final-report-v2.pdf"
+    provide { TextMeasure.Proportional } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.query = "quarterly"
+        st.rows = [
+            vrt_file(jan, "Documents", "PDF"),
+            vrt_file(feb, "Documents", "PDF"),
+            vrt_file(folder, "Projects", "Folder"),
+            DisplayRow { entry_id: EntryId { raw: SCREENSHOT_ENTRY_SENTINEL }, ..vrt_file(shot, "Desktop", "Screenshot") },
+            DisplayRow { kind: DisplayRowKind.Command, title: direct.clone(), subtitle: "Open file", kind_label: "File", copy_text: direct.clone(), uri_key: DIRECT_PATH_URI_KEY },
+        ]
+        let lv = root_viewport(st)
+        let (vs, snap) = vrt_render(st, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: false })
+        assert snap.audit_warnings.len() == 0
+
+        let .Some(r0) = vrt_row_run_at_size(vs, lv.row_y(0.0, 0), TYPE_ROW) else { assert false; return () }
+        let .Some(r1) = vrt_row_run_at_size(vs, lv.row_y(0.0, 1), TYPE_ROW) else { assert false; return () }
+        let .Some(r2) = vrt_row_run_at_size(vs, lv.row_y(0.0, 2), TYPE_ROW) else { assert false; return () }
+        let .Some(r3) = vrt_row_run_at_size(vs, lv.row_y(0.0, 3), TYPE_ROW) else { assert false; return () }
+        let .Some(r4) = vrt_row_run_at_size(vs, lv.row_y(0.0, 4), TYPE_ROW) else { assert false; return () }
+        let t0 = vrt_run_text(vs, r0)
+        let t1 = vrt_run_text(vs, r1)
+        let t2 = vrt_run_text(vs, r2)
+        let t3 = vrt_run_text(vs, r3)
+        let t4 = vrt_run_text(vs, r4)
+
+        assert t0 != t1 && t0.contains("…") && t1.contains("…")
+        assert t0.starts_with("Quarterly sales report") && t0.ends_with("January 2026.pdf")
+        assert t1.starts_with("Quarterly sales report") && t1.ends_with("February 2026.pdf")
+        assert t2.starts_with("2026-Q4-") && t2.contains("…") && t2.ends_with("region-west")
+        assert t3.starts_with("Screenshot 2026-12-29") && t3.contains("…") && t3.ends_with("slide-042.png")
+        assert t4.starts_with("Open C:\\Users\\") && t4.contains("…") && t4.ends_with("final-report-v2.pdf")
+
+        // Highlight mask on an overflowing file row keeps prefix highlights and clears the ellipsis/tail.
+        let st_hl = test_launcher(ViewMode.Root, true)
+        st_hl.query = "quarterly"
+        st_hl.rows = [DisplayRow { hl_mask64: 0xffff_0000_0000_01ff, ..vrt_file(jan, "Documents", "PDF") }]
+        let ry_hl = root_viewport(st_hl).row_y(0.0, 0)
+        let (vs_hl, snap_hl) = vrt_render(st_hl, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: false })
+        assert snap_hl.audit_warnings.len() == 0
+        let joined = ""
+        for run in vs_hl.buffers.runs {
+            let r = vt_rect(run.rect)
+            if r.y >= ry_hl && r.bottom() <= ry_hl + ROOT_ROW_H && vt_size(run) == TYPE_ROW {
+                joined = "$joined${vrt_run_text(vs_hl, run)}"
+            }
+        }
+        assert joined == t0
+        // Direct mask remap: head bits [0..4) kept, ellipsis [4..7) clear, tail bit 10 moved to 7.
+        let remapped = view_remap_middle_hl(0b0100_0011_0101, 4, 10, 3)
+        assert remapped == 0b1000_0101
+    }
+}
+
+test "Root keeps tail-truncation for overflowing non-file rows" {
+    let huge = "Quarterly sales report for the North America region, final approved executive revision with full appendix and notes - January 2026.pdf"
+    provide { TextMeasure.Proportional } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.query = "quarterly"
+        st.rows = [
+            DisplayRow { kind: DisplayRowKind.App, title: huge.clone(), subtitle: "", kind_label: "Application", copy_text: "" },
+            DisplayRow { kind: DisplayRowKind.Command, title: huge.clone(), subtitle: "Tools", kind_label: "Command", copy_text: "", uri_key: "cmd:example" },
+            DisplayRow { kind: DisplayRowKind.Snippet, title: huge.clone(), subtitle: "Work", kind_label: "Snippet", copy_text: "" },
+            DisplayRow { kind: DisplayRowKind.Quicklink, title: huge.clone(), subtitle: "Web", kind_label: "Quicklink", copy_text: "" },
+        ]
+        let lv = root_viewport(st)
+        let (vs, snap) = vrt_render(st, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: false })
+        assert snap.audit_warnings.len() == 0
+        for i: u64 in 0..st.rows.len() {
+            let .Some(tr) = vrt_row_run_at_size(vs, lv.row_y(0.0, i), TYPE_ROW) else { assert false; return () }
+            let txt = vrt_run_text(vs, tr)
+            assert txt.ends_with("…") && !txt.ends_with(".pdf")
+        }
+    }
+}

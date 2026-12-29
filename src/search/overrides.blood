@@ -28,11 +28,11 @@ pub enum SummonHotkey {
     Custom { mac_keycode: u32, mods: u32 },
 }
 
-/// Windows has no Spotlight, so its normal default is Alt+Space; an explicit Ctrl+Space preference
-/// still wins. Every other platform keeps the `Auto` choice.
+/// Windows and Linux have no Spotlight, so their normal default is Alt+Space; an explicit
+/// preference still wins. macOS keeps the `Auto` choice.
 @budget(max_heap_allocs: 0)
 priv fn startup_summon_pref(platform: Platform, pref: SummonHotkey) -> SummonHotkey {
-    if platform.is_windows() && pref is SummonHotkey.Auto { SummonHotkey.OptSpace } else { pref }
+    if !platform.is_macos() && pref is SummonHotkey.Auto { SummonHotkey.OptSpace } else { pref }
 }
 
 /// True when startup should register `⌘Space` rather than `⌥Space`: never when `OptSpace` was
@@ -102,6 +102,8 @@ pub struct OverrideStore {
     pub hidden: Vec<str>
     pub pin_keys: Map<str, u64> = Map.new()
     pub hidden_keys: Map<str, bool> = Map.new()
+    /// Cached paths (without the `file:` prefix) from `hidden` for zero-alloc recursive folder checks.
+    pub hidden_file_paths: Vec<str> = []
     pub hotkeys: Vec<UserHotkey> = []
     pub summon_hotkey: SummonHotkey = SummonHotkey.Auto
     pub show_dock_icon: bool = false
@@ -131,6 +133,8 @@ pub struct OverrideStore {
     pub cmd_tab_switcher_set: bool = false
     /// Hyperkey: a key held as ⌃⌥⌘ (`HK` row once changed from the defaults).
     pub hyperkey: HyperkeyConfig = HyperkeyConfig {}
+    /// Hide the frontmost app when pressing its global hotkey again (`HV` row only when true).
+    pub hotkey_toggle_visibility: bool = false
     /// Window Gaps preset (0 / 4 / 8 / 12 / 16 / 24 pt) for window management tiling.
     pub window_gaps_pt: u64 = 0
     /// Keep the panel out of screen shares and recordings (`NSWindowSharingNone`).
@@ -170,6 +174,8 @@ pub struct OverrideStore {
     pub ignored_apps_custom: bool = false
     /// User-defined wildcard/substring patterns skipped while recording text clips (`J\t` rows).
     pub ignored_patterns: Vec<str> = []
+    /// User-defined glob patterns excluded from file search (`FG\t` rows), separate from clipboard.
+    pub file_ignore_patterns: Vec<str> = []
     /// Skip high-confidence API keys, tokens, and private keys while recording (`IS` row only when false).
     pub ignore_secrets: bool = true
     /// Panel startup and Labs flags (`F` = compact panel on open, `L` = spring expand; both default false).
@@ -325,6 +331,9 @@ pub fn OverrideStore.hide(mut o: OverrideStore, key: str) -> bool {
     } else {
         o.hidden_keys.insert(key.clone(), true)
         o.hidden.push(key.clone())
+        if std.text.starts_with(key, "file:") && key.len() > 5 {
+            o.hidden_file_paths.push(key[5..key.len()].clone())
+        }
         true
     }
 }
@@ -333,6 +342,7 @@ pub fn OverrideStore.unhide_all(mut o: OverrideStore) -> u64 {
     let n = o.hidden.len()
     o.hidden = []
     o.hidden_keys = Map.new()
+    o.hidden_file_paths = []
     n
 }
 
@@ -472,7 +482,23 @@ pub fn OverrideStore.set_hyperkey(mut o: OverrideStore, next: HyperkeyConfig) {
     }
 }
 
-/// Right after ⇧ changed: what kept the old Hyper chord because its new one is taken, as item keys
+/// Give each of `keys` the chord it has in `prev` again; true when one changed.
+pub fn OverrideStore.restore_hotkeys(mut o: OverrideStore, prev: Vec<UserHotkey>, keys: Vec<str>) -> bool {
+    let restored = false
+    for i: u64 in 0..o.hotkeys.len() {
+        if !keys.contains(o.hotkeys[i].key) { continue }
+        for old in prev {
+            if old.key == o.hotkeys[i].key && old.mods != o.hotkeys[i].mods {
+                o.hotkeys[i] = old.clone()
+                restored = true
+                break
+            }
+        }
+    }
+    restored
+}
+
+/// Right after ⇧ changed: what kept the old Hyper chord because its new one is in use, as item keys
 /// (`summon` for the summon chord).
 pub fn OverrideStore.kept_hyper_hotkeys(o: OverrideStore) -> Vec<str> {
     let out: Vec<str> = []
@@ -544,6 +570,7 @@ pub fn OverrideStore.migrate_legacy_keys(mut o: OverrideStore, pairs: Vec<(str, 
     }
     o.hidden = next_hid
     o.hidden_keys = next_hid_keys
+    ov_rebuild_hidden_file_paths(mut o)
 
     let seen_alias_keys: Map<str, bool> = Map.new()
     for item in o.aliases {
