@@ -56,8 +56,7 @@ priv fn app_system_shutdown(mut st: LauncherState) needs { System } {
 /// the panel all go through here so a stale "Press ↵ again to …" never outlives its arming.
 priv fn app_clear_system_confirm(mut st: LauncherState) -> bool {
     if st.overlay.confirm_action is .Some {
-        st.overlay.confirm_action = Option<SystemAction>.None
-        st.overlay.confirm_until_ns = 0
+        app_disarm_confirm(mut st)
         app_clear_toast(mut st)
         st.dirty = true
         true
@@ -77,55 +76,106 @@ priv fn app_show_confirm_command(
     title: str,
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
+    let hint = cmd_confirm_hotkey_query(act, st.platform)
+    let _ = app_show_confirm_row(mut st, mut vs, host, if hint.len() > 0 { hint } else { title }, slug, now_ns)
+}
+
+/// The same for a script; one the user hid from search still gets its row.
+priv fn app_show_confirm_script(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, sc: ScriptCmd, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !app_show_confirm_row(mut st, mut vs, host, sc.title, script_key(sc), now_ns) {
+        st.rows = [row_from_script(sc, RowBuildFlags { pinned: OverrideStore.is_pinned(st.overrides, script_key(sc)) }, RankReceipt {})]
+        st.selected = 0
+        st.scroll_y = 0.0
+    }
+}
+
+/// Show Root with `query` typed and the row for `uri_key` selected; false when the results lack it.
+priv fn app_show_confirm_row(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    query: str,
+    uri_key: str,
+    now_ns: u64,
+) -> bool needs { AppServices, std.sys.Clock } {
     if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
     app_enter_mode(mut st, mut vs, host, ViewMode.Root)
     st.scope = SearchScope.Root
     st.live.strip_sel = Option<u64>.None
     app_clear_staged_root_args(mut st)
-    let hint = cmd_confirm_hotkey_query(act, st.platform)
-    app_set_query_plain(mut st, if hint.len() > 0 { hint } else { title })
+    app_set_query_plain(mut st, query)
     st.input.query_sel_all = true
     app_refresh_results(mut st, mut vs, host)
-    app_select_root_command_row(mut st, slug)
+    app_select_root_row(mut st, uri_key)
 }
 
-/// Put the Root row for command `slug` under the selection, revealing it, so an armed hotkey's next
-/// ↵ runs that command rather than whatever ranked first.
-priv fn app_select_root_command_row(mut st: LauncherState, slug: str) {
-    if !(st.mode is ViewMode.Root) { return () }
+/// Put the Root row for `uri_key` under the selection, revealing it, so an armed hotkey's next
+/// ↵ runs that row rather than whatever ranked first.
+priv fn app_select_root_row(mut st: LauncherState, uri_key: str) -> bool {
+    if !(st.mode is ViewMode.Root) { return false }
     let lv = root_viewport(st)
     for i: u64 in 0..st.rows.len() {
-        if (st.rows[i].kind is DisplayRowKind.Command) && st.rows[i].uri_key == slug {
+        if st.rows[i].uri_key == uri_key {
             st.selected = i
             st.scroll_y = lv.reveal(st.scroll_y, i)
-            return ()
+            return true
         }
     }
+    false
 }
 
-priv fn app_is_confirm_armed(st: LauncherState, act: SystemAction, now_ns: u64) -> bool {
-    if st.overlay.confirm_action is .Some(armed) && armed == act {
+priv fn app_is_target_armed(st: LauncherState, target: ConfirmTarget, now_ns: u64) -> bool {
+    if st.overlay.confirm_action is .Some(armed) && armed == target {
         st.overlay.confirm_until_ns > 0 && now_ns <= st.overlay.confirm_until_ns
     } else {
         false
     }
 }
 
-/// Arm a destructive command, or consume an existing arm. True means the press only armed it.
+priv fn app_is_confirm_armed(st: LauncherState, act: SystemAction, now_ns: u64) -> bool {
+    app_is_target_armed(st, ConfirmTarget.System { action: act }, now_ns)
+}
+
+priv fn app_arm_confirm(mut st: LauncherState, move target: ConfirmTarget, now_ns: u64) {
+    st.overlay.confirm_action = .Some(target)
+    st.overlay.confirm_until_ns = now_ns + CONFIRM_ARM_TTL_NS
+}
+
+priv fn app_disarm_confirm(mut st: LauncherState) {
+    st.overlay.confirm_action = .None
+    st.overlay.confirm_until_ns = 0
+}
+
+/// Arm `target`, or consume an existing arm. True means the press only armed it.
+priv fn app_try_arm_confirm(mut st: LauncherState, move target: ConfirmTarget, toast: str, now_ns: u64) -> bool {
+    if app_is_target_armed(st, target, now_ns) {
+        app_disarm_confirm(mut st)
+        return false
+    }
+    app_arm_confirm(mut st, move target, now_ns)
+    app_set_toast(mut st, toast, now_ns)
+    true
+}
+
 priv fn app_try_arm_system_confirm(mut st: LauncherState, act: SystemAction, now_ns: u64) -> bool {
     if !cmd_requires_confirm(act) {
-        st.overlay.confirm_action = Option<SystemAction>.None
-        st.overlay.confirm_until_ns = 0
+        app_disarm_confirm(mut st)
         return false
     }
-    if app_is_confirm_armed(st, act, now_ns) {
-        st.overlay.confirm_action = Option<SystemAction>.None
-        st.overlay.confirm_until_ns = 0
-        return false
+    app_try_arm_confirm(mut st, ConfirmTarget.System { action: act }, cmd_confirm_toast(act, st.platform), now_ns)
+}
+
+/// ↵ while a script waits for its second press repeats the run action that armed it, which can
+/// differ from the row's own ↵.
+priv fn app_confirm_armed_script(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let .Some(ConfirmTarget.Script { key, run, .. }) = st.overlay.confirm_action.clone() else { return false }
+    if now_ns > st.overlay.confirm_until_ns || root_selected_uri(st) != key { return false }
+    let id = script_find_key(st.catalog.scripts, key) ?? return false
+    match run {
+        ScriptRun.Primary => app_run_script_cmd(mut st, mut vs, host, id, now_ns)
+        ScriptRun.SelectionPaste => app_run_script_selection_paste(mut st, mut vs, host, id, now_ns)
+        ScriptRun.ClipboardCopy => app_run_script_clipboard_copy(mut st, mut vs, host, id, now_ns)
     }
-    st.overlay.confirm_action = Option<SystemAction>.Some(act)
-    st.overlay.confirm_until_ns = now_ns + CONFIRM_ARM_TTL_NS
-    app_set_toast(mut st, cmd_confirm_toast(act, st.platform), now_ns)
     true
 }
 
