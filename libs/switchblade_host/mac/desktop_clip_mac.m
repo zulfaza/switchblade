@@ -15,13 +15,21 @@ static bool pasteboard_type_is_lazy_promise(NSPasteboardType type) {
            [type rangeOfString:@"filepromise" options:NSCaseInsensitiveSearch].location != NSNotFound;
 }
 
-bool pasteboard_has_lazy_promises(NSPasteboard *pb) {
-    for (NSPasteboardItem *item in pb.pasteboardItems) {
-        for (NSPasteboardType type in item.types) {
+bool pasteboard_items_have_lazy_promises(NSArray<NSPasteboardItem *> *items) {
+    // Fail closed when AppKit returns nil for a pasteboard item or type list.
+    if (!items) return true;
+    for (NSPasteboardItem *item in items) {
+        NSArray<NSPasteboardType> *types = item.types;
+        if (!types) return true;
+        for (NSPasteboardType type in types) {
             if (pasteboard_type_is_lazy_promise(type)) return true;
         }
     }
     return false;
+}
+
+bool pasteboard_has_lazy_promises(NSPasteboard *pb) {
+    return pasteboard_items_have_lazy_promises(pb.pasteboardItems);
 }
 
 static void pasteboard_capture_source_app(SwitchbladeDesktop *d, NSRunningApplication *front) {
@@ -39,16 +47,29 @@ static bool pb_is_blocked(NSPasteboard *pb, NSRunningApplication *front) {
     return g2_pasteboard_has_concealed_marker(pb) || (front && ax_is_password_manager_bundle(front.bundleIdentifier));
 }
 
-uint64_t switchblade_mac_read_clipboard(uint64_t host, uint8_t *buf, uint64_t cap) {
+static bool pb_is_blocked_for_paste(NSPasteboard *pb, NSRunningApplication *front) {
+    return g2_pasteboard_has_paste_block_marker(pb) || (front && ax_is_password_manager_bundle(front.bundleIdentifier));
+}
+
+static uint64_t pb_read_clipboard_text(uint64_t host, uint8_t *buf, uint64_t cap, bool for_paste) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || !buf || cap == 0 || d->headless) return 0;
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        if (pb_is_blocked(pb, [[NSWorkspace sharedWorkspace] frontmostApplication])) return 0;
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (for_paste ? pb_is_blocked_for_paste(pb, front) : pb_is_blocked(pb, front)) return 0;
         NSString *str = [pb stringForType:NSPasteboardTypeString];
         if (!str || str.length == 0) return 0;
         return g2_copy_utf8_out(str, buf, cap, false);
     }
+}
+
+uint64_t switchblade_mac_read_clipboard(uint64_t host, uint8_t *buf, uint64_t cap) {
+    return pb_read_clipboard_text(host, buf, cap, false);
+}
+
+uint64_t switchblade_mac_read_clipboard_for_paste(uint64_t host, uint8_t *buf, uint64_t cap) {
+    return pb_read_clipboard_text(host, buf, cap, true);
 }
 
 uint64_t switchblade_mac_write_clipboard(uint64_t host, const uint8_t *text, uint64_t text_len) {
@@ -200,20 +221,40 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *pat
     return ok;
 }
 
+static NSURL *desktop_existing_file_url(const uint8_t *path, uint64_t path_len) {
+    NSString *pstr = g2_ns_from_utf8(path, path_len);
+    if (!pstr || pstr.length == 0) return nil;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:pstr]) return nil;
+    return [NSURL fileURLWithPath:pstr];
+}
+
+static bool desktop_write_file_pb(NSPasteboard *pb, NSURL *url) {
+    [pb clearContents];
+    return [pb writeObjects:@[url]] ? true : false;
+}
+
 uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *path, uint64_t path_len) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || !path || path_len == 0 || d->headless) return 0uLL;
     @autoreleasepool {
-        NSString *pstr = g2_ns_from_utf8(path, path_len);
-        if (!pstr || pstr.length == 0) return 0uLL;
-        if (![[NSFileManager defaultManager] fileExistsAtPath:pstr]) return 0uLL;
-        NSURL *url = [NSURL fileURLWithPath:pstr];
+        NSURL *url = desktop_existing_file_url(path, path_len);
         if (!url) return 0uLL;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents];
-        BOOL ok = [pb writeObjects:@[url]];
+        bool ok = desktop_write_file_pb(pb, url);
         if (ok) d->pb_last_change_count = pb.changeCount;
         return ok ? 1uLL : 0uLL;
+    }
+}
+
+uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, uint64_t path_len) {
+    SwitchbladeDesktop *d = desktop_for(host);
+    if (!d || !path || path_len == 0 || d->headless) return 0uLL;
+    @autoreleasepool {
+        NSURL *url = desktop_existing_file_url(path, path_len);
+        if (!url) return 0uLL;
+        return desktop_run_paste_back_tx(host, d, true, 0uLL, ^bool(NSPasteboard *pb) {
+            return desktop_write_file_pb(pb, url);
+        });
     }
 }
 

@@ -1,4 +1,4 @@
-/// Hyperkey: one key (Caps Lock, Right ⌘ or Right ⌥) held down acts as ⌃⌥⌘, the Hyper chord, or
+/// Hyperkey: one key (Caps Lock, or a left or right modifier) held down acts as ⌃⌥⌘, the Hyper chord, or
 /// ⌃⌥⌘⇧, and pressed alone can send Escape, toggle Caps Lock, or open Switchblade. This is the pure side: the
 /// settings and their overrides tag, the editor's rows, and the `hidutil` UserKeyMapping JSON that
 /// remaps the key to F18 and undoes it without disturbing any other remap. `hyperkey_mac.m` sets
@@ -6,7 +6,7 @@
 namespace switchblade
 
 @derive(Eq, Copy)
-pub enum HyperkeyKey { CapsLock, RightCmd, RightOpt }
+pub enum HyperkeyKey { CapsLock, RightCmd, RightOpt, RightCtrl, RightShift, LeftCmd, LeftOpt, LeftCtrl, LeftShift }
 
 @derive(Eq, Copy)
 pub enum HyperkeyQuick { Nothing, Escape, CapsLock, Summon }
@@ -35,37 +35,54 @@ priv const HYPERKEY_JSON_PREFIX: str = "{\"UserKeyMapping\":["
 /// Largest UserKeyMapping document `hyperkey_mac.m` accepts, in bytes.
 priv const HYPERKEY_JSON_MAX: u64 = 4096
 
+/// Every choice in the editor's order; a key's place here is its index in the host config bits.
+priv const HYPERKEY_KEYS: [HyperkeyKey; 9] = [
+    HyperkeyKey.CapsLock, HyperkeyKey.RightCmd, HyperkeyKey.RightOpt, HyperkeyKey.RightCtrl, HyperkeyKey.RightShift,
+    HyperkeyKey.LeftCmd, HyperkeyKey.LeftOpt, HyperkeyKey.LeftCtrl, HyperkeyKey.LeftShift,
+]
+/// The Windows hook handles only the first three keys.
+priv const HYPERKEY_WINDOWS_KEYS: u64 = 3
+
+/// How many of `HYPERKEY_KEYS` `platform` offers.
+@budget(max_heap_allocs: 0)
+priv fn hyperkey_key_count(platform: Platform) -> u64 {
+    if platform.is_windows() { HYPERKEY_WINDOWS_KEYS } else { HYPERKEY_KEYS.len() }
+}
+
 @budget(max_heap_allocs: 0)
 pub fn HyperkeyKey.label(k: HyperkeyKey) -> str {
     match k {
         HyperkeyKey.CapsLock => "Caps Lock"
         HyperkeyKey.RightCmd => "Right ⌘"
         HyperkeyKey.RightOpt => "Right ⌥"
+        HyperkeyKey.RightCtrl => "Right ⌃"
+        HyperkeyKey.RightShift => "Right ⇧"
+        HyperkeyKey.LeftCmd => "Left ⌘"
+        HyperkeyKey.LeftOpt => "Left ⌥"
+        HyperkeyKey.LeftCtrl => "Left ⌃"
+        HyperkeyKey.LeftShift => "Left ⇧"
     }
 }
 
 /// Platform spelling: Windows has no ⌘ or ⌥, so the same stored keys read as Right Ctrl and Right Alt.
+/// A key only macOS offers reads as Caps Lock, which the Windows hook uses in its place.
 @budget(max_heap_allocs: 0)
 pub fn HyperkeyKey.label_for(k: HyperkeyKey, platform: Platform) -> str {
     if platform.is_windows() {
         match k {
-            HyperkeyKey.CapsLock => "Caps Lock"
             HyperkeyKey.RightCmd => "Right Ctrl"
             HyperkeyKey.RightOpt => "Right Alt"
+            _ => "Caps Lock"
         }
     } else {
         k.label()
     }
 }
 
-/// Stable index shared with the Windows hook config bits (0 Caps Lock, 1 Right Ctrl, 2 Right Alt).
+/// Stable index shared with the host config bits.
 @budget(max_heap_allocs: 0)
 pub fn HyperkeyKey.ix(k: HyperkeyKey) -> u64 {
-    match k {
-        HyperkeyKey.CapsLock => 0
-        HyperkeyKey.RightCmd => 1
-        HyperkeyKey.RightOpt => 2
-    }
+    for i: u64 in 0..HYPERKEY_KEYS.len() { if HYPERKEY_KEYS[i] == k { break i } } else { 0 }
 }
 
 @budget(max_heap_allocs: 0)
@@ -74,6 +91,12 @@ pub fn HyperkeyKey.slug(k: HyperkeyKey) -> str {
         HyperkeyKey.CapsLock => "caps"
         HyperkeyKey.RightCmd => "rcmd"
         HyperkeyKey.RightOpt => "ropt"
+        HyperkeyKey.RightCtrl => "rctrl"
+        HyperkeyKey.RightShift => "rshift"
+        HyperkeyKey.LeftCmd => "lcmd"
+        HyperkeyKey.LeftOpt => "lopt"
+        HyperkeyKey.LeftCtrl => "lctrl"
+        HyperkeyKey.LeftShift => "lshift"
     }
 }
 
@@ -83,22 +106,33 @@ priv fn HyperkeyKey.hid_usage(k: HyperkeyKey) -> u64 {
         HyperkeyKey.CapsLock => HID_USAGE_CAPS_LOCK
         HyperkeyKey.RightCmd => HID_USAGE_RIGHT_CMD
         HyperkeyKey.RightOpt => HID_USAGE_RIGHT_OPT
+        HyperkeyKey.RightCtrl => 0x0007_0000_00E4
+        HyperkeyKey.RightShift => 0x0007_0000_00E5
+        HyperkeyKey.LeftCmd => 0x0007_0000_00E3
+        HyperkeyKey.LeftOpt => 0x0007_0000_00E2
+        HyperkeyKey.LeftCtrl => 0x0007_0000_00E0
+        HyperkeyKey.LeftShift => 0x0007_0000_00E1
     }
 }
 
-/// The next key forward or back, wrapping: Caps Lock, Right ⌘, Right ⌥.
+/// The next key `platform` offers, forward or back, wrapping.
 @budget(max_heap_allocs: 0)
-pub fn HyperkeyKey.step(k: HyperkeyKey, forward: bool) -> HyperkeyKey {
-    match k {
-        HyperkeyKey.CapsLock => if forward { HyperkeyKey.RightCmd } else { HyperkeyKey.RightOpt }
-        HyperkeyKey.RightCmd => if forward { HyperkeyKey.RightOpt } else { HyperkeyKey.CapsLock }
-        HyperkeyKey.RightOpt => if forward { HyperkeyKey.CapsLock } else { HyperkeyKey.RightCmd }
-    }
+pub fn HyperkeyKey.step_for(k: HyperkeyKey, forward: bool, platform: Platform) -> HyperkeyKey {
+    let n = hyperkey_key_count(platform)
+    let at = if k.ix() < n { k.ix() } else { 0 }
+    HYPERKEY_KEYS[(at + (if forward { 1 } else { n - 1 })) % n]
 }
 
 @budget(max_heap_allocs: 0)
-priv fn HyperkeyKey.from_slug(s: str) -> HyperkeyKey {
-    if s == "rcmd" { HyperkeyKey.RightCmd } else if s == "ropt" { HyperkeyKey.RightOpt } else { HyperkeyKey.CapsLock }
+pub fn HyperkeyKey.from_slug(s: str) -> HyperkeyKey {
+    for k in HYPERKEY_KEYS { if k.slug() == s { break k } } else { HyperkeyKey.CapsLock }
+}
+
+/// The `config` values `platform` accepts for the key.
+priv fn hyperkey_key_slugs(platform: Platform) -> Vec<str> {
+    let out: Vec<str> = []
+    for i: u64 in 0..hyperkey_key_count(platform) { out.push(HYPERKEY_KEYS[i].slug()) }
+    out
 }
 
 @budget(max_heap_allocs: 0)
@@ -152,10 +186,16 @@ priv fn HyperkeyQuick.from_slug(s: str) -> HyperkeyQuick {
     }
 }
 
+/// The `MOD_*` bits the held key sends.
+@budget(max_heap_allocs: 0)
+pub fn HyperkeyConfig.chord_mods(c: HyperkeyConfig) -> u32 {
+    MOD_HYPER | (if c.shift { MOD_SHIFT } else { 0 })
+}
+
 /// How the chord reads in shortcut labels, as the hotkey recorder writes Hyper: the Hyper star, then
 /// `⇧` when it is included.
 pub fn HyperkeyConfig.chord_label(c: HyperkeyConfig) -> str {
-    format_hotkey_key_label(MOD_HYPER | (if c.shift { MOD_SHIFT } else { 0 }), "")
+    format_hotkey_key_label(c.chord_mods(), "")
 }
 
 /// Windows has no Hyper star glyph or ⌘/⌥ keys: spell the same chord with the Win32 names
@@ -289,24 +329,15 @@ pub fn HyperkeyRow.value_for(r: HyperkeyRow, c: HyperkeyConfig, platform: Platfo
     if r == HyperkeyRow.Key { c.key.label_for(platform) } else { r.value(c) }
 }
 
-/// `c` after ↵, ← or → on row `r`: a switch flips, a list steps forward or back.
-@budget(max_heap_allocs: 0)
-priv fn hyperkey_apply_row(c: HyperkeyConfig, r: HyperkeyRow, forward: bool) -> HyperkeyConfig {
-    match r {
-        HyperkeyRow.Enabled => HyperkeyConfig { enabled: !c.enabled, ..c }
-        HyperkeyRow.Key => HyperkeyConfig { key: c.key.step(forward), ..c }
-        HyperkeyRow.Shift => HyperkeyConfig { shift: !c.shift, ..c }
-        HyperkeyRow.Quick => HyperkeyConfig { quick: c.quick.step(forward), ..c }
-    }
-}
-
-/// Like `hyperkey_apply_row`, keeping platform-supported quick-press options.
+/// `c` after ↵, ← or → on row `r`: a switch flips, a list steps through what
+/// `platform` offers.
 @budget(max_heap_allocs: 0)
 priv fn hyperkey_apply_row_for(c: HyperkeyConfig, r: HyperkeyRow, forward: bool, platform: Platform) -> HyperkeyConfig {
-    if r == HyperkeyRow.Quick {
-        HyperkeyConfig { quick: c.quick.step_for(forward, platform), ..c }
-    } else {
-        hyperkey_apply_row(c, r, forward)
+    match r {
+        HyperkeyRow.Enabled => HyperkeyConfig { enabled: !c.enabled, ..c }
+        HyperkeyRow.Key => HyperkeyConfig { key: c.key.step_for(forward, platform), ..c }
+        HyperkeyRow.Shift => HyperkeyConfig { shift: !c.shift, ..c }
+        HyperkeyRow.Quick => HyperkeyConfig { quick: c.quick.step_for(forward, platform), ..c }
     }
 }
 
@@ -467,7 +498,7 @@ pub struct HyperkeyRemap {
 priv fn hyperkey_remap(config: HyperkeyConfig, current: str, verified: bool) -> HyperkeyRemap {
     let base: Vec<HidKeyMapping> = []
     for m in hyperkey_parse_mappings(current) {
-        let owned_key = m.src == HID_USAGE_CAPS_LOCK || m.src == HID_USAGE_RIGHT_CMD || m.src == HID_USAGE_RIGHT_OPT
+        let owned_key = for k in HYPERKEY_KEYS { if k.hid_usage() == m.src { break true } } else { false }
         // A recovered service snapshot is already clean. Even a Caps → F18
         // entry belongs to the user when no live undo identifies it as ours.
         if verified || !owned_key || m.dst != HID_USAGE_F18 { base.push(m) }

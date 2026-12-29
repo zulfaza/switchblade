@@ -1,10 +1,11 @@
 // System commands: caffeinate-style Keep Awake, Finder hidden files, default input mute, disk eject,
-// and Notification Center dismissal. Every mutation is a no-op in headless runs and on failure.
+// Notification Center dismissal, and screen lock. Every mutation is a no-op in headless runs and on failure.
 #include "desktop_internal.h"
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <CoreAudio/CoreAudio.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <ServiceManagement/ServiceManagement.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -438,6 +439,15 @@ static uint64_t system_login_item_set(bool enable) {
     return 0uLL;
 }
 
+typedef int (*SystemLockScreenFn)(void);
+
+static uint64_t system_lock_screen(void) {
+    void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
+    if (!login) return 0uLL;
+    SystemLockScreenFn lock = (SystemLockScreenFn)dlsym(login, "SACLockScreenImmediate");
+    return lock && lock() == 0 ? 1uLL : 0uLL;
+}
+
 uint64_t switchblade_mac_system_command(uint64_t op) {
     if (desktop_is_headless()) return 0;
     @autoreleasepool {
@@ -455,6 +465,7 @@ uint64_t switchblade_mac_system_command(uint64_t op) {
         if (op == SWITCHBLADE_SYS_OP_LOGIN_ITEM_STATUS) return system_login_item_status();
         if (op == SWITCHBLADE_SYS_OP_LOGIN_ITEM_ENABLE) return system_login_item_set(true);
         if (op == SWITCHBLADE_SYS_OP_LOGIN_ITEM_DISABLE) return system_login_item_set(false);
+        if (op == SWITCHBLADE_SYS_OP_LOCK_SCREEN) return system_lock_screen();
     }
     return 0;
 }

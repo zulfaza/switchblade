@@ -97,7 +97,7 @@ static void wl_ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t 
 }
 static void wl_ptr_btn(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t btn, uint32_t st) {
     (void)p;(void)s;(void)t; LinuxShell *sh = (LinuxShell *)d;
-    if (sh->wl_backdrop_surf && sh->wl_ptr_surf == sh->wl_backdrop_surf) {
+    if (sb_sh_wl_is_backdrop_surface(sh, sh->wl_ptr_surf)) {
         if (st == WL_POINTER_BUTTON_STATE_PRESSED && sh->daemon_mode && sh->visible) {
             sb_sh_push_ev(sh, (HostEvent){ .kind = GUI2_EV_BLUR, .t_ns = sb_sh_mono_ns() });
         }
@@ -136,14 +136,6 @@ static const struct wl_pointer_listener ptr_l = {
 #endif
 };
 
-static void wl_out_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sp, const char *mk, const char *md, int32_t tr) { (void)d;(void)o;(void)x;(void)y;(void)pw;(void)ph;(void)sp;(void)mk;(void)md;(void)tr; }
-static void wl_out_mode(void *d, struct wl_output *o, uint32_t f, int32_t w, int32_t h, int32_t r) { (void)d;(void)o;(void)f;(void)w;(void)h;(void)r; }
-static void wl_out_done(void *d, struct wl_output *o) { (void)d;(void)o; }
-static void wl_out_scale(void *d, struct wl_output *o, int32_t factor) {
-    (void)o; LinuxShell *s = (LinuxShell *)d;
-    if (factor >= 1 && factor <= 4 && factor > s->wl_out_scale) s->wl_out_scale = factor;
-}
-static const struct wl_output_listener out_l = { .geometry = wl_out_geom, .mode = wl_out_mode, .done = wl_out_done, .scale = wl_out_scale };
 
 static void wl_seat_caps(void *d, struct wl_seat *st, uint32_t caps) {
     LinuxShell *s = (LinuxShell *)d;
@@ -214,10 +206,10 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
 #else
     else if (strcmp(iface, wl_seat_interface.name) == 0) { s->wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(s->wl_seat, &seat_l, s); sb_sh_wl_ime_maybe_create(s); }
 #endif
-    else if (strcmp(iface, wl_output_interface.name) == 0 && !s->wl_out) { s->wl_out = wl_registry_bind(reg, name, &wl_output_interface, ver < 3 ? ver : 3); wl_output_add_listener(s->wl_out, &out_l, s); }
+    else if (strcmp(iface, wl_output_interface.name) == 0) sb_sh_wl_output_add(s, reg, name, ver);
     else sb_sh_wl_bind_ext_global(s, reg, name, iface, ver);
 }
-static void reg_rem(void *d, struct wl_registry *r, uint32_t n) { (void)d;(void)r;(void)n; }
+static void reg_rem(void *d, struct wl_registry *r, uint32_t n) { (void)r; sb_sh_wl_output_remove((LinuxShell *)d, n); }
 static const struct wl_registry_listener reg_l = { .global = reg_global, .global_remove = reg_rem };
 
 static void wayland_destroy_window(LinuxShell *s) {
@@ -312,7 +304,7 @@ static void wayland_cleanup(LinuxShell *s) {
     if (s->wl_ptr) { wl_pointer_destroy(s->wl_ptr); s->wl_ptr = NULL; }
     sb_sh_wl_ime_destroy(s);
     if (s->wl_seat) { wl_seat_destroy(s->wl_seat); s->wl_seat = NULL; }
-    if (s->wl_out) { wl_output_destroy(s->wl_out); s->wl_out = NULL; }
+    sb_sh_wl_outputs_destroy(s);
     sb_sh_wl_destroy_ext_globals(s);
     if (s->xdg_base) { xdg_wm_base_destroy(s->xdg_base); s->xdg_base = NULL; }
     if (s->wl_comp) { wl_compositor_destroy(s->wl_comp); s->wl_comp = NULL; }

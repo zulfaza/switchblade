@@ -128,15 +128,53 @@ priv fn app_open_hyperkey_page(mut st: LauncherState) {
     app_hyperkey_page_show(mut st, 0)
 }
 
+/// Register the shortcuts and summon chord again after ⇧ joined or left the Hyper chord. One the system
+/// refuses gets the chord back that it had in `prev`.
+priv fn app_hyper_hotkeys_sync(mut st: LauncherState, host: HostHandle, prev: Vec<UserHotkey>) needs { AppServices } {
+    let refused = app_sync_custom_hotkeys(st, host)
+    if OverrideStore.restore_hotkeys(mut st.overrides, prev, refused) {
+        save_override_store(st.home, st.overrides)
+        let _ = app_sync_custom_hotkeys(st, host)
+    }
+    if st.overrides.summon_hotkey is SummonHotkey.Custom { mac_keycode, mods } && st.panel.active_summon_hotkey is SummonHotkey.Custom { mac_keycode: live_kc, mods: live_mods } && mac_keycode == live_kc && mods != live_mods {
+        let live = st.panel.active_summon_hotkey
+        let next = st.overrides.summon_hotkey
+        if app_apply_summon_hotkey(mut st, host, next, false) is .Err {
+            st.overrides.summon_hotkey = live
+            save_override_store(st.home, st.overrides)
+        }
+    }
+}
+
+/// Says which shortcuts kept the old Hyper chord; "" when all of them changed.
+priv fn hyper_hotkeys_kept_toast(st: LauncherState) -> str {
+    let kept = OverrideStore.kept_hyper_hotkeys(st.overrides)
+    if kept.len() == 0 {
+        ""
+    } else if kept.len() == 1 {
+        let name = if kept[0] == "summon" { "Summon" } else { hotkey_row_label(st, kept[0]).0 }
+        "$name keeps its old shortcut: the new one is in use"
+    } else {
+        "${kept.len()} shortcuts keep their old chord: the new ones are in use"
+    }
+}
+
 /// ↵, ←, → or a click on row `sel`: change it, save, re-arm the host and say what changed.
 priv fn app_hyperkey_change(mut st: LauncherState, host: HostHandle, sel: u64, forward: bool, now_ns: u64) needs { AppServices } {
     let row = HyperkeyRow.from_ix(sel)
     let next = hyperkey_apply_row_for(st.overrides.hyperkey, row, forward, st.platform)
-    st.overrides.hyperkey = next
+    let prev = st.overrides.hotkeys.clone()
+    OverrideStore.set_hyperkey(mut st.overrides, next)
     save_override_store(st.home, st.overrides)
     app_hyperkey_sync(mut st, host)
+    if row == HyperkeyRow.Shift { app_hyper_hotkeys_sync(mut st, host, prev) }
     app_hyperkey_page_show(mut st, sel)
     host_haptic(host, HapticKind.Alignment)
+    let kept = if row == HyperkeyRow.Shift { hyper_hotkeys_kept_toast(st) } else { "" }
+    if kept.len() > 0 {
+        app_set_toast(mut st, kept, now_ns)
+        return ()
+    }
     if st.panel.hyperkey_status == HyperkeyStatus.Pending { return () }
     let note = hyperkey_page_note(st)
     app_set_toast(mut st, if note.len() > 0 { note } else { hyperkey_change_toast_for(next, row, st.platform) }, now_ns)

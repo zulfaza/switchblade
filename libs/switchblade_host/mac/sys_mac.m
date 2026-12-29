@@ -765,3 +765,20 @@ uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap) {
         return (uint64_t)n < cap ? (uint64_t)n : cap - 1;
     }
 }
+
+// Language & Region number marks and currency: DECIMAL<TAB>GROUP<TAB>SECOND_GROUP_SIZE<TAB>CURRENCY.
+uint64_t switchblade_mac_number_region(uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0) return 0;
+    @autoreleasepool {
+        NSNumberFormatter *f = [[NSNumberFormatter alloc] init];
+        f.locale = [NSLocale currentLocale];
+        f.numberStyle = NSNumberFormatterDecimalStyle;
+        NSString *group = f.usesGroupingSeparator ? f.groupingSeparator : @"";
+        NSString *line = [NSString stringWithFormat:@"%@\t%@\t%lu\t%@", f.decimalSeparator, group, (unsigned long)f.secondaryGroupingSize, f.currencyCode ?: @""];
+        const char *utf8 = [line UTF8String];
+        size_t n = utf8 ? strlen(utf8) : 0;
+        if (n == 0 || n >= cap) return 0;
+        memcpy(buf, utf8, n);
+        return (uint64_t)n;
+    }
+}

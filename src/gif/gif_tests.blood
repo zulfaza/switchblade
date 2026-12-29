@@ -99,6 +99,7 @@ test "GIF names come from the caption, the post, the link or the file, as safe s
     assert gif_base_name(emoji) == "a-1"
     assert gif_slug(std.text.repeat("ab ", 40)).len() <= 60
     assert gif_file_leaf("/a/b/c.gif") == "c.gif" && gif_file_stem("/a/b/.hidden") == ".hidden" && gif_file_stem("noext") == "noext"
+    assert gif_file_stem("./clip.mp4") == "clip" && gif_file_stem("clip.mp4") == "clip"
 }
 
 priv const GIF_FX_TWO: str = "{\"code\":200,\"message\":\"OK\",\"tweet\":{\"id\":\"2132360215660220769\",\"media\":{\"all\":[{\"type\":\"photo\",\"url\":\"https://pbs.twimg.com/media/a.jpg\"},{\"type\":\"gif\",\"url\":\"https://video.twimg.com/tweet_video/A.mp4\",\"width\":544},{\"type\":\"video\",\"url\":\"https://video.twimg.com/ext_tw_video/B.mp4\"}],\"videos\":[]}}}"
@@ -151,7 +152,9 @@ test "GIF encodes use the two-pass palette filtergraph, trim arguments and a quo
     assert g == "fps=15,scale='min(480,iw)':-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
     let c = gif_filter_graph(gif_level(4), "/tmp/w/caption.txt", 12, "/f/Arial Black.ttf")
     assert c.contains("fps=10,scale='min(340,iw)'") && c.contains("max_colors=128")
-    assert c.contains(",drawtext=textfile='/tmp/w/caption.txt':fontfile='/f/Arial Black.ttf':fontcolor=white:bordercolor=black:borderw=2:fontsize='min(h/7,w*1.5/12)'")
+    assert c.contains(",drawtext=textfile='/tmp/w/caption.txt':expansion=none:fontfile='/f/Arial Black.ttf':fontcolor=white:bordercolor=black:borderw=2:fontsize='min(h/7,w*1.5/12)'")
+    let no_font = gif_filter_graph(gif_level(0), "/tmp/w/caption.txt", 7, "")
+    assert no_font.contains(",drawtext=textfile='/tmp/w/caption.txt':expansion=none:fontcolor=white:")
     assert gif_test_before(c, "drawtext", "split[a][b]")
     assert gif_ff_quote("it's") == "'it'\\''s'"
     assert gif_seconds_arg(0) == "0" && gif_seconds_arg(1500) == "1.5" && gif_seconds_arg(2005) == "2.005" && gif_seconds_arg(2050) == "2.05" && gif_seconds_arg(30000) == "30"
@@ -202,7 +205,7 @@ test "the GIF step machine keeps the smallest GIF when nothing fits, and trims a
     let s = GifJob.begin(mut j, req, "/w", 1_000_000, "/w/caption.txt", "/f/Impact.ttf") ?? return ()
     let cmd = std.text.join(s.argv, " ")
     assert j.stage is GifStage.Encoding && cmd.starts_with("ffmpeg -hide_banner -loglevel error -nostdin -y -ss 1.5 -t 2.5 -i /m/a clip.mov -an -filter_complex ")
-    assert cmd.contains("drawtext=textfile='/w/caption.txt':fontfile='/f/Impact.ttf'") && cmd.contains("w*1.5/7)")
+    assert cmd.contains("drawtext=textfile='/w/caption.txt':expansion=none:fontfile='/f/Impact.ttf'") && cmd.contains("w*1.5/7)")
     let guard: u64 = 0
     while j.busy() && guard < 20 {
         let _ = GifJob.advance(mut j, 0, "", "", 50_000_000, Platform.MacOS)
@@ -256,4 +259,32 @@ test "GIF tool failures say what is missing and how to install it" {
     let _ = GifJob.begin(mut e, er, "/w", GIF_DEFAULT_MAX_BYTES, "", "")
     let _ = GifJob.advance(mut e, 0, "", "", 0, Platform.Linux)
     assert e.stage is GifStage.Failed && e.error == "ffmpeg didn’t write a GIF."
+}
+
+test "GIF summary reports the saved GIF header width instead of the ladder cap" {
+    let g89: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 0xa0, 0x00, 0x5a, 0x00]
+    let g87: Vec<u8> = ['G', 'I', 'F', '8', '7', 'a', 0x40, 0x01, 0xf0, 0x00]
+    let bad_ver: Vec<u8> = ['G', 'I', 'F', '8', '8', 'a', 0xa0, 0x00, 0x5a, 0x00]
+    let short: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 0xa0, 0x00]
+    assert gif_header_width(g89.view_of()) == 160
+    assert gif_header_width(g87.view_of()) == 320
+    assert gif_header_width(bad_ver.view_of()) == 0
+    assert gif_header_width(short.view_of()) == 0
+    assert gif_header_width(std.bytes.of_str("not a gif!").view_of()) == 0
+
+    let j = GifJob {}
+    let .Some(req) = gif_parse_request("/m/narrow.mp4") else { assert false; return () }
+    let _ = GifJob.begin(mut j, req, "/w", GIF_DEFAULT_MAX_BYTES, "", "")
+    assert GifJob.advance(mut j, 0, "", "", 274_432, Platform.Linux) is .None
+    assert j.stage is GifStage.Done
+    assert j.summary() == "268 KB · 480px · 15 fps · 256 colors"
+    j.width = 160
+    assert j.summary() == "268 KB · 160px · 15 fps · 256 colors"
+
+    // Retrying at a smaller ladder step clears any stale width.
+    let retry = GifJob {}
+    let _ = GifJob.begin(mut retry, req, "/w", GIF_DEFAULT_MAX_BYTES, "", "")
+    retry.width = 160
+    assert GifJob.advance(mut retry, 0, "", "", GIF_DEFAULT_MAX_BYTES * 2, Platform.Linux) is .Some
+    assert retry.width == 0
 }

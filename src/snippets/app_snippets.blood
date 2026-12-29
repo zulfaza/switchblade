@@ -361,9 +361,20 @@ priv fn app_bg_exec_finish(mut st: LauncherState, mut vs: LauncherViewState, hos
     }
 }
 
-priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, sc: ScriptCmd, arg: str, stdin_text: str, mode: ScriptMode, paste_back: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, sc: ScriptCmd, arg: str, stdin_text: str, run: ScriptRun, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let key = script_key(sc)
     let title = sc.title.clone()
+    if !sc.needs_confirm {
+        let _ = app_clear_system_confirm(mut st)
+    } else if app_try_arm_confirm(mut st, ConfirmTarget.Script { key: key.clone(), arg: arg.clone(), run }, "Press ↵ again to run $title", now_ns) {
+        return ()
+    }
+    let mode = match run {
+        ScriptRun.Primary => sc.mode
+        ScriptRun.SelectionPaste => ScriptMode.Paste
+        ScriptRun.ClipboardCopy => ScriptMode.FullOutput
+    }
+    let paste_back = mode is ScriptMode.Paste
     let path = sc.path.clone()
     let is_path_cmd = sc.is_path_cmd
     let cwd = script_expand_cwd(sc.cwd, st_user_home(st))
@@ -424,13 +435,13 @@ priv fn app_run_script_cmd(mut st: LauncherState, mut vs: LauncherViewState, hos
                 app_script_missing_arg_toast(mut st, sc_owned, now_ns)
             } else {
                 let stdin_text = app_resolve_script_stdin(st, host, sc_owned.input)
-                app_launch_script_req(mut st, mut vs, host, sc_owned, arg, stdin_text, sc_owned.mode, sc_owned.mode is ScriptMode.Paste, now_ns)
+                app_launch_script_req(mut st, mut vs, host, sc_owned, arg, stdin_text, ScriptRun.Primary, now_ns)
             }
         } else if sc.takes_arg {
             app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Script { sc })
         } else {
             let stdin_text = app_resolve_script_stdin(st, host, sc.input)
-            app_launch_script_req(mut st, mut vs, host, sc, "", stdin_text, sc.mode, sc.mode is ScriptMode.Paste, now_ns)
+            app_launch_script_req(mut st, mut vs, host, sc, "", stdin_text, ScriptRun.Primary, now_ns)
         }
     }
 }
@@ -443,7 +454,7 @@ priv fn app_run_script_selection_paste(mut st: LauncherState, mut vs: LauncherVi
         if sel.len() == 0 {
             app_set_toast(mut st, "No selection captured", now_ns)
         } else if app_script_optional_staged_arg(mut st, sc, now_ns) is .Some(arg) {
-            app_launch_script_req(mut st, mut vs, host, sc, arg, sel, ScriptMode.Paste, true, now_ns)
+            app_launch_script_req(mut st, mut vs, host, sc, arg, sel, ScriptRun.SelectionPaste, now_ns)
         }
     }
 }
@@ -456,7 +467,7 @@ priv fn app_run_script_clipboard_copy(mut st: LauncherState, mut vs: LauncherVie
         if clip.len() == 0 {
             app_set_toast(mut st, "No clipboard text available", now_ns)
         } else if app_script_optional_staged_arg(mut st, sc, now_ns) is .Some(arg) {
-            app_launch_script_req(mut st, mut vs, host, sc, arg, clip, ScriptMode.FullOutput, false, now_ns)
+            app_launch_script_req(mut st, mut vs, host, sc, arg, clip, ScriptRun.ClipboardCopy, now_ns)
         }
     }
 }
@@ -486,6 +497,7 @@ priv fn app_finish_scripts(mut st: LauncherState, mut vs: LauncherViewState, hos
             if app_lp_gh_token_result(mut st, mut vs, host, res, now_ns) { continue }
             if app_gif_result(mut st, host, res, now_ns) { continue }
             if app_speedtest_result(mut st, res, now_ns) { continue }
+            if app_empty_trash_result(mut st, host, res, now_ns) { continue }
             let title: str = if res.path.starts_with("ext:") {
                 match ExtRegistry.find_uri(st.catalog.exts, res.path) {
                     .Some(ec) => ec.title.clone()
@@ -549,10 +561,13 @@ priv fn app_run_item_hotkey(mut st: LauncherState, mut vs: LauncherViewState, ho
             app_paste_snippet(mut st, host, id, now_ns)
         }
     } else if key.starts_with("script:") {
-        let found = for sc in st.catalog.scripts.items { if script_key(sc) == key { break Option<ScriptId>.Some(sc.id) } } else { Option<ScriptId>.None }
-        if found is .Some(id) {
+        if script_find_key(st.catalog.scripts, key) is .Some(id) {
             let sc = script_at(st.catalog.scripts, id)
-            if sc.takes_arg && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            if sc.takes_arg {
+                if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            } else if script_confirm_target(sc) is .Some(target) && !app_is_target_armed(st, target, now_ns) {
+                app_show_confirm_row(mut st, mut vs, host, sc.title, key, now_ns)
+            }
             app_run_script_cmd(mut st, mut vs, host, id, now_ns)
         }
     }
