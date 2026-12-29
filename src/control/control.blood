@@ -4,7 +4,7 @@ namespace switchblade
 @derive(std.Json) priv struct CtlReadinessWire { ready: bool, socket: str, pid: u32, mode: str, demo: bool, headless: bool, viewport: Vec<u32> }
 @derive(std.Json) priv struct CtlQuicklinkWire { keyword: str, name: str, url: str, symbol: str, app: str, takes_query: bool, builtin: bool }
 @derive(std.Json) priv struct CtlSnippetWire { keyword: str, name: str, content: str, symbol: str }
-@derive(std.Json) priv struct CtlRowWire { kind: str, title: str, subtitle: str, url: str, copy_text: str, key: str }
+@derive(std.Json) priv struct CtlRowWire { kind: str, title: str, subtitle: str, url: str, copy_text: str, key: str, section: str }
 @derive(std.Json) priv struct CtlActiveTabWire { found: bool, url: str, title: str, browser: str }
 
 pub fn ctl_ok_json(data_json: str) -> str {
@@ -178,6 +178,7 @@ priv fn ctl_rows_json(rows: Vec<DisplayRow>) -> str {
         out.push(CtlRowWire {
             kind: ctl_row_kind_name(r.kind), title: r.title.clone(), subtitle: r.subtitle.clone(),
             url: r.url.clone(), copy_text, key,
+            section: match r.category { .Some(c) => c.title(), .None => "" },
         })
     }
     std.json.encode<Vec<CtlRowWire>>(out)
@@ -245,6 +246,8 @@ priv struct CtlQuicklinkMutation {
     select_kw: str = ""
     toast_kw: str = ""
     renamed: Option<(str, str)> = Option<(str, str)>.None
+    /// The key of the link that `QuicklinksRemove` deleted.
+    removed: Option<str> = .None
 }
 
 priv fn ctl_opt_str(req: std.json.Value, key: str, fallback: str) -> str {
@@ -309,7 +312,12 @@ priv fn ctl_mutate_quicklinks(
     if persist && !save_quicklink_change(home, links, next) {
         return CtlQuicklinkMutation { reply: ctl_err_json("failed to persist quicklinks") }
     }
-    CtlQuicklinkMutation { ok: true, reply, next, select_kw, toast_kw, renamed }
+    let removed: Option<str> = if op is ControlOp.QuicklinksRemove {
+        for q in links { if !next.any(|n: Quicklink| -> bool { n.keyword_lower == q.keyword_lower }) { break Option<str>.Some(quicklink_key(q)) } } else { Option<str>.None }
+    } else {
+        .None
+    }
+    CtlQuicklinkMutation { ok: true, reply, next, select_kw, toast_kw, renamed, removed }
 }
 
 /// Switch to `raw_mode` (any `ViewMode` alias or onboarding step), returning its canonical mode name.
@@ -368,6 +376,13 @@ priv fn ctl_live_root_rows(st: LauncherState, q: str, limit: u64, include_clips:
         inject_root_clipboard_hits(mut rows, st.clipboard, st.overrides.clip_in_search, q, now_s, limit)
         inject_root_contact_hits(mut rows, st.live.contacts, st.overrides.contacts_opened, st.platform, q, limit)
     }
+    if root_category(q) is .Some(category) {
+        if allow_priv || category != RootCategory.Snippets {
+            let items = root_category_rows(st, category, rows, now_s)
+            root_insert_category(mut rows, move items)
+            rows.truncate(limit)
+        }
+    }
     rows
 }
 
@@ -402,7 +417,8 @@ priv fn ctl_dispatch_live(
     match parsed_op {
         ControlOp.Status => {
             let mode = ctl_mode_name(st.mode)
-            ctl_ok_json("{\"running\":true,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"socket\":${jstr(st.rt.ctl_sock)},\"demo\":${jbool(st.demo)},\"headless\":${jbool(st.headless)},\"visible\":${jbool(st.visible)},\"pinned\":${jbool(st.rt.pin_dev)},\"shader_reload_gen\":${st.rt.dev_session.ui_watch.reload_gen},\"mode\":${jstr(mode)},\"quicklinks\":${st.catalog.quicklinks.len()},\"snippets\":${st.catalog.snippets.items.len()},\"apps\":${st.catalog.cat.apps.len()},\"files\":${SearchIndex.len(st.idx)},\"clipboard_count\":${st.clipboard.items.len()}}")
+            let summon = summon_hotkey_slug(st.panel.active_summon_hotkey)
+            ctl_ok_json("{\"running\":true,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"socket\":${jstr(st.rt.ctl_sock)},\"demo\":${jbool(st.demo)},\"headless\":${jbool(st.headless)},\"visible\":${jbool(st.visible)},\"pinned\":${jbool(st.rt.pin_dev)},\"shader_reload_gen\":${st.rt.dev_session.ui_watch.reload_gen},\"mode\":${jstr(mode)},\"summon_hotkey\":${jstr(summon)},\"summon_hotkey_bound\":${jbool(st.panel.active_hotkey_registered)},\"quicklinks\":${st.catalog.quicklinks.len()},\"snippets\":${st.catalog.snippets.items.len()},\"apps\":${st.catalog.cat.apps.len()},\"files\":${SearchIndex.len(st.idx)},\"clipboard_count\":${st.clipboard.items.len()}}")
         }
         ControlOp.Inspect => {
             let m_opt = json_trimmed(req, "mode")
@@ -533,7 +549,9 @@ priv fn ctl_dispatch_live(
         ControlOp.QuicklinksAdd | ControlOp.QuicklinksRemove | ControlOp.QuicklinksSaveTab => {
             let m = ctl_mutate_quicklinks(st.catalog.quicklinks, parsed_op, req, st.home, st.is_live(), host, st.run_mode())
             if m.ok {
-                st.catalog.quicklinks = m.next
+                app_set_quicklinks(mut st, host, m.next.clone())
+                let forgot = if m.removed is .Some(key) { app_forget_hotkey(mut st, host, key) } else { true }
+                if !forgot { app_set_toast(mut st, "Couldn’t save shortcuts", now_ns) }
                 if m.renamed is .Some(pair) { app_migrate_quicklink_key(mut st, host, move pair) }
                 app_refresh_catalog_targets(mut st, host, now_ns)
                 if st.mode is ViewMode.Quicklinks { app_refilter_quicklinks(mut st, m.select_kw) }
@@ -609,6 +627,7 @@ priv fn ctl_offline_search_rows(home: str, req: std.json.Value, platform: Platfo
     let rates = rates_decode_cache_tsv(load_rates_cache_tsv(home)).table
     let now_s = now_epoch_s()
     let tz_offset_s = host_tz_offset_s()
+    let saved_ov = load_override_store(home)
     let ctx = RootQueryContext {
         now_s,
         tz_offset_s,
@@ -616,8 +635,8 @@ priv fn ctl_offline_search_rows(home: str, req: std.json.Value, platform: Platfo
         platform,
         limit: ctl_search_limit(req),
         dt_memo: memo,
+        numbers: saved_ov.number_format.style(host_number_region()),
     }
-    let saved_ov = load_override_store(home)
     let ov = OverrideStore.new()
     ov.fallbacks = saved_ov.fallbacks
     ov.fallbacks_set = saved_ov.fallbacks_set
@@ -681,6 +700,10 @@ priv fn ctl_offline_mutate_quicklinks(home: str, op: ControlOp, req: std.json.Va
     let m = ctl_mutate_quicklinks(links, op, req, home, true, HostHandle { raw: 0 }, RunMode.Live)
     if m.ok {
         if m.renamed is .Some(pair) { ctl_migrate_quicklink_key_offline(home, move pair) }
+        if m.removed is .Some(key) && host_read_config(home, "overrides.tsv") is ConfigRead.Text { text } {
+            let ov = OverrideStore.decode_tsv(text)
+            if OverrideStore.clear_hotkey(mut ov, key) { save_override_store(home, ov) }
+        }
     }
     m.reply
 }
@@ -711,7 +734,12 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
             }
             let snips = load_snippet_store(home)
             let snips_json = if snips.read_failed { "null" } else { "${snips.items.len()}" }
-            ctl_ok_json("{\"running\":false,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"visible\":false,\"mode\":\"root\",\"quicklinks\":$links_json,\"snippets\":$snips_json}")
+            let summon_json = match host_read_config(home, "overrides.tsv") {
+                ConfigRead.Text { text } => jstr(summon_hotkey_slug(OverrideStore.decode_tsv(text).summon_hotkey))
+                ConfigRead.Missing => "\"auto\""
+                ConfigRead.Failed => "null"
+            }
+            ctl_ok_json("{\"running\":false,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"visible\":false,\"mode\":\"root\",\"summon_hotkey\":$summon_json,\"summon_hotkey_bound\":false,\"quicklinks\":$links_json,\"snippets\":$snips_json}")
         }
         ControlOp.ActiveTab => ctl_ok_encode(ctl_active_tab_wire(host_read_active_browser_tab(HostHandle { raw: 0 }, RunMode.Live))),
         ControlOp.QuicklinksList => match ctl_read_quicklinks_offline(home) {

@@ -1,7 +1,6 @@
 // Switchblade macOS panel lifecycle, screen placement, headless stepper & transient pasteboard transaction
 // (libs/switchblade_host/mac/desktop_mac.m).
 #include "desktop_internal.h"
-#include "panel_placement.h"
 #include "launcher_import.h"
 #include "import_review.h"
 #include <crt_externs.h>
@@ -94,26 +93,6 @@ static void desktop_schedule_focus_check(SwitchbladeDesktop *d) {
     });
 }
 
-static void position_panel_on_active_screen(SwitchbladeDesktop *d) {
-    NSWindow *win = desktop_window(d);
-    if (!win) return;
-    NSPoint mouse = [NSEvent mouseLocation];
-    NSScreen *target = [NSScreen mainScreen];
-    for (NSScreen *scr in [NSScreen screens]) {
-        if (NSPointInRect(mouse, scr.frame)) {
-            target = scr;
-            break;
-        }
-    }
-    if (!target) return;
-    NSRect frame = panel_placement(target.visibleFrame, NSMakeSize(d->w_pt, d->h_pt),
-                                   blood_ui_ui_scale(d->host), win.frame, &d->automatic_frame);
-    blood_ui_set_logical_size(d->host, d->w_pt, d->h_pt);
-    [win setFrame:frame display:NO];
-    CGFloat sc = win.backingScaleFactor;
-    if (sc >= 1.0) d->scale = (float)sc;
-}
-
 // ============================================================================
 // Panel Lifecycle, Blur Guards, Drag, Headless Step & Frame Sync
 // ============================================================================
@@ -172,7 +151,9 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
         win.canHide = NO;
         win.animationBehavior = NSWindowAnimationBehaviorNone;
         win.movableByWindowBackground = NO;
-        position_panel_on_active_screen(d);
+        desktop_position_panel_on_active_screen(d);
+        desktop_ascii_attach(win);
+        desktop_watch_panel_moves(d, win);
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         d->screen_obs = [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
@@ -181,7 +162,7 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
                                     usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
             if (desktop_current() != d || d->headless || !atomic_load(&d->visible)) return;
-            position_panel_on_active_screen(d);
+            desktop_position_panel_on_active_screen(d);
             if (d->knobs_want_open && d->knobs_ctrl) {
                 gui2_knobs_set_visible(d->knobs_ctrl, true, launcher_card_screen_rect(d));
             }
@@ -270,7 +251,7 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
             if (win) {
                 win.level = NSStatusWindowLevel;
                 if (!was_vis || !win.isVisible) {
-                    position_panel_on_active_screen(d);
+                    desktop_position_panel_on_active_screen(d);
                     desktop_begin_summon_lift(d, win);
                 } else {
                     desktop_cancel_summon_motion(win, true);
@@ -384,6 +365,8 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
         switchblade_url_detach(host);
         @autoreleasepool {
             (void)switchblade_mac_set_menu_bar_visible(host, 0uLL);
+            desktop_ascii_detach();
+            desktop_unwatch_panel_moves();
             NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
             if (d->screen_obs) { [nc removeObserver:d->screen_obs]; d->screen_obs = nil; }
             if (d->key_obs) { [nc removeObserver:d->key_obs]; d->key_obs = nil; }
@@ -522,23 +505,25 @@ static NSInteger g_paste_written_cc  = -1;
 // - Short single-line text paste-back / snippet expansion checks pasteboard_has_lazy_promises(pb)
 //   up front and injects Unicode directly via CGEventKeyboardSetUnicodeString so promised Finder
 //   or design-tool clipboards remain completely untouched.
-// - When NSPasteboard must be used (images or multi-line blocks) and the existing pasteboard holds
-//   any promised or > 32 MiB UTI, g_paste_saved_skip_restore is latched and pasteboard_restore_if_unchanged
-//   skips destructive clearContents + partial writeObjects: so it never wipes the clipboard blank
-//   or writes back a corrupted item stripped of its promised/large representations.
+// - When NSPasteboard must be used (images or multi-line blocks) and the existing pasteboard cannot be
+//   read (nil pasteboardItems/types/data) or holds any promised or > 32 MiB UTI, g_paste_saved_skip_restore
+//   is latched and pasteboard_restore_if_unchanged skips destructive clearContents + partial writeObjects:
+//   so it never wipes the clipboard blank or writes back a corrupted item stripped of its representations.
 static NSArray<NSArray<NSArray *> *> *pasteboard_snapshot_items(NSPasteboard *pb) {
     g_paste_saved_skip_restore = false;
     NSArray<NSPasteboardItem *> *items = pb.pasteboardItems;
-    if (!items || items.count == 0) return @[];
-    if (pasteboard_has_lazy_promises(pb)) {
+    // AppKit returns nil on a retrieval error and @[] for a genuinely empty pasteboard.
+    if (!items || pasteboard_items_have_lazy_promises(items)) {
         g_paste_saved_skip_restore = true;
         return @[];
     }
+    if (items.count == 0) return @[];
     NSMutableArray<NSArray<NSArray *> *> *saved = [NSMutableArray arrayWithCapacity:items.count];
     size_t total_bytes = 0;
     for (NSPasteboardItem *item in items) {
         NSArray<NSPasteboardType> *types = item.types;
-        if (!types || types.count == 0) continue;
+        if (!types) { g_paste_saved_skip_restore = true; return @[]; }
+        if (types.count == 0) continue;
         NSMutableArray<NSArray *> *pairs = [NSMutableArray arrayWithCapacity:types.count];
         for (NSPasteboardType type in types) {
             NSData *data = [item dataForType:type];
@@ -760,7 +745,7 @@ bool desktop_paste_tx_write(SwitchbladeDesktop *d, bool restore_on_fail, NSInteg
     bool skip_restore = g_paste_saved_skip_restore;
     bool ok = write_pb(pb);
     if (!ok && !restore_on_fail) {
-        g_paste_saved_skip_restore = false;
+        if (!reuse_saved) g_paste_saved_skip_restore = false;
         pthread_mutex_unlock(&g_paste_tx_mu);
         if (out_written_cc) *out_written_cc = -1;
         return false;

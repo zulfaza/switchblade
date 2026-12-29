@@ -500,6 +500,15 @@ uint64_t switchblade_mac_start_drag(uint64_t host) {
     return 1u;
 }
 
+// Re-center the panel at its default optical anchor on the active monitor (cursor, then window).
+uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
+    if (host == 0u) return 0u;
+    HWND hwnd = ui_win_hwnd_for_host(host);
+    if (!hwnd || !IsWindow(hwnd)) return 0u;
+    center_panel_on_active_monitor(host, hwnd, NULL);
+    return 1u;
+}
+
 uint64_t switchblade_mac_headless_step(uint64_t host) {
     if (!capture.argv || !host || host != g_active_host) return 0;
     if (*capture.query) return capture_char(host, &capture.query);

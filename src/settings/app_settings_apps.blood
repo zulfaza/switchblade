@@ -1,14 +1,16 @@
-/// Settings › Search › Applications' controller: every indexed app, hidden ones included, where ↵ or a
-/// click shows or hides one in search and ⌘E opens the alias editor for it. Both save to overrides.tsv
-/// exactly as Root's ⌘K › Hide Application and Set Alias do.
+/// Settings › Search › Applications' controller: every other item that the user hid from Root, then every
+/// indexed app, hidden ones included. ↵ or a click shows or hides one in search and ⌘E opens the alias
+/// editor for an app. Both save to overrides.tsv exactly as Root's ⌘K › Hide and Set Alias do.
 namespace switchblade
 
-/// One Settings › Applications row. `detail` is the app's folder, set only when another app shares its title.
+/// One Settings › Applications row. `detail` is an app's folder, set only when another app shares its
+/// title, or what kind of item another hidden row is. An app has no `symbol`.
 pub struct AppListItem {
     pub key: str
     pub title: str
     pub detail: str = ""
     pub icon_path: str = ""
+    pub symbol: str = ""
     pub alias: str = ""
     pub hidden: bool = false
 }
@@ -17,15 +19,52 @@ pub struct AppListItem {
 pub fn OverrideStore.unhide(mut o: OverrideStore, key: str) -> bool {
     if o.hidden_keys.remove(key) is .None { return false }
     o.hidden.retain(|h: str| -> bool { h != key })
+    if std.text.starts_with(key, "file:") && key.len() > 5 {
+        let p = key[5..key.len()].clone()
+        o.hidden_file_paths.retain(|hp: str| -> bool { hp != p })
+    }
     true
 }
 
-/// How many indexed apps the user hid. Hidden files and apps since removed don't count.
-priv fn settings_hidden_apps(st: LauncherState) -> u64 {
+/// How many items the user hid. Apps since removed don't count.
+priv fn settings_hidden_items(st: LauncherState) -> u64 {
     let n: u64 = 0
     if st.overrides.hidden.len() == 0 { return n }
+    for key in st.overrides.hidden { if !key.starts_with("app:") { n += 1 } }
     for a in st.catalog.cat.apps { if OverrideStore.is_hidden(st.overrides, a.uri_key) { n += 1 } }
     n
+}
+
+/// What kind of item a hidden row's key names.
+@budget(max_heap_allocs: 0)
+priv fn hidden_item_kind(key: str) -> str {
+    if key.starts_with("ql:") { "Quicklink" }
+    else if key.starts_with("snip:") { "Snippet" }
+    else if key.starts_with("script:") { "Script" }
+    else if key.starts_with("ext:") { "Extension" }
+    else if key.starts_with("pane:") { "System Settings" }
+    else if key.starts_with("setting:") { "Switchblade Settings" }
+    else { "Command" }
+}
+
+/// The hidden items `terms` keep that aren't apps, the last hidden first.
+priv fn settings_other_hidden(st: LauncherState, terms: Vec<str>) -> Vec<AppListItem> {
+    let out: Vec<AppListItem> = []
+    for i: u64 in 0..st.overrides.hidden.len() {
+        let key = st.overrides.hidden[st.overrides.hidden.len() - 1 - i]
+        if key.starts_with("app:") { continue }
+        let it = if key.starts_with("file:") {
+            let path = key[5..key.len()]
+            AppListItem { key: key.clone(), title: path_basename(path, st.platform), detail: path_parent_dir(path), icon_path: path.clone(), hidden: true }
+        } else {
+            let (title, icon_path, symbol) = alias_item_label(st, key)
+            AppListItem { key: key.clone(), title, detail: hidden_item_kind(key), icon_path, symbol, alias: OverrideStore.get_alias(st.overrides, key), hidden: true }
+        }
+        let low = std.text.lower("${it.title} ${it.detail} ${it.alias}")
+        let keep = for t in terms { if !low.contains(t) && !"hidden".starts_with(t) { break false } } else { true }
+        if keep { out.push(move it) }
+    }
+    out
 }
 
 /// The Settings row's value.
@@ -41,7 +80,7 @@ priv fn settings_app_matches(a: AppRecord, alias: str, hidden: bool, terms: Vec<
     true
 }
 
-/// The apps `query` keeps, by name.
+/// The other hidden items that `query` keeps, then its apps by name.
 priv fn settings_app_items(st: LauncherState, query: str) -> Vec<AppListItem> {
     let apps = st.catalog.cat.apps
     let terms = split_query_terms(std.text.lower(std.text.trim(query)))
@@ -54,7 +93,8 @@ priv fn settings_app_items(st: LauncherState, query: str) -> Vec<AppListItem> {
         let by_title = std.Ord.cmp(apps[x].title_lower, apps[y].title_lower)
         if by_title == std.Ordering.Equal { std.Ord.cmp(apps[x].path, apps[y].path) } else { by_title }
     })
-    let out: Vec<AppListItem> = Vec.with_capacity(ix.len())
+    let out = settings_other_hidden(st, terms)
+    out.reserve(ix.len())
     for k: u64 in 0..ix.len() {
         let a = apps[ix[k]]
         let twin = (k > 0 && apps[ix[k - 1]].title_lower == a.title_lower) || (k + 1 < ix.len() && apps[ix[k + 1]].title_lower == a.title_lower)
@@ -80,7 +120,7 @@ priv fn app_apps_page_show(mut st: LauncherState, query: str, sel: u64, key: str
     }
     let (prev, pc, pa): (f32, u64, u64) = if st.panel.settings.page is SettingsPage.Applications { scroll, caret, anchor, .. } { (scroll, caret, anchor) } else { (0.0, 0, 0) }
     let scroll = apps_page_viewport(n).reveal(prev, s)
-    st.panel.settings.page = SettingsPage.Applications { query: query.clone(), items, sel: s, scroll, hidden_n: settings_hidden_apps(st), caret: ti_clamp(query, pc), anchor: ti_clamp(query, pa) }
+    st.panel.settings.page = SettingsPage.Applications { query: query.clone(), items, sel: s, scroll, hidden_n: settings_hidden_items(st), caret: ti_clamp(query, pc), anchor: ti_clamp(query, pa) }
     st.dirty = true
 }
 
@@ -115,7 +155,7 @@ priv fn app_apps_page_toggle(mut st: LauncherState, host: HostHandle, i: u64, no
 priv fn app_apps_page_edit_alias(mut st: LauncherState, i: u64) {
     let (query, it) = apps_page_row(st, i) ?? return ()
     app_apps_page_show(mut st, query, i, it.key)
-    app_open_alias_editor(mut st, AliasTarget { key: it.key.clone(), title: it.title.clone(), icon_path: it.icon_path.clone(), symbol: "" })
+    app_open_alias_editor(mut st, AliasTarget { key: it.key.clone(), title: it.title.clone(), icon_path: it.icon_path.clone(), symbol: it.symbol.clone() })
 }
 
 /// Keys in Settings › Applications: arrows and paging move, ↵ hides or shows, ⌘E edits the alias, typing

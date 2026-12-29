@@ -283,6 +283,7 @@ extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_app_icon(void);
 extern bool ui_shell_test_frost(void);
 extern bool ui_shell_test_panel_level_behavior(void);
+extern bool ui_shell_test_mouse_moved_routing(void);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
 extern uint64_t ui_metal_test_frame_builds(UiMetal *);
@@ -571,6 +572,48 @@ static bool verify_long_paragraph(void) {
     free(px);
     ui_metal_destroy(m);
     return ok && inked > 50;
+}
+
+// Seed the first shelf, then force both atlases and the upload buffers to grow.
+// The first tiles must survive the blit, and new UVs must match a warm redraw.
+static bool verify_atlas_growth(void) {
+    enum { W = 256, H = 128, N = 24 };
+    UiMetal *m = ui_metal_create(NULL, W, H, 1, true);
+    if (!m) return false;
+    const uint8_t text[] = "switchblade.markABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    IconRun icons[N] = {0};
+    TextRun runs[N];
+    for (int i = 0; i < N; i++) {
+        float side = i ? 128 - i : 48;
+        icons[i].rect = (blood_f32x4){i ? 128 : 0, 0, side, side};
+        icons[i].kind = UI_ICON_SYMBOL;
+        icons[i].byte_len = 16;
+        icons[i].rgba[0] = icons[i].rgba[3] = 255;
+        runs[i] = i ? run(128, 0, 4096, H, 16, 26, 64 + i, 0) : run(0, 56, 120, 64, 16, 3, 36, 0);
+    }
+    uint8_t frames[3][H][W][4];
+    bool ok = ui_metal_render_frame(m, NULL, 0, NULL, 0, icons, 1, runs, 1, text, sizeof(text) - 1,
+                                    NULL, 0, NULL, 0, NULL, 0, false, 0, UI_METAL_PREWARM) &&
+              ui_metal_test_pipeline_count(m) == 1 && ui_metal_test_glyph_uploads(m) > 0;
+    uint64_t primed = ui_metal_test_glyph_uploads(m);
+    for (int f = 0; ok && f < 3; f++) {
+        uint32_t n = f ? N : 1;
+        ok = ui_metal_render_frame(m, NULL, 0, NULL, 0, icons, n, runs, n, text, sizeof(text) - 1,
+                                   NULL, 0, NULL, 0, NULL, 0, false, 0, UI_METAL_OFFSCREEN) &&
+             (f || ui_metal_test_glyph_uploads(m) == primed) &&
+             ui_metal_read_pixels(m, &frames[f][0][0][0], sizeof(frames[f])) == sizeof(frames[f]);
+    }
+    ui_metal_destroy(m);
+    if (!ok || memcmp(frames[1], frames[2], sizeof(frames[1]))) return false;
+    unsigned symbol = 0, glyphs = 0;
+    for (int y = 0; y < H; y++) {
+        if (memcmp(frames[0][y], frames[1][y], 120 * 4)) return false;
+        for (int x = 0; x < 120; x++) {
+            if (y < 52) symbol += frames[0][y][x][3] > 128;
+            else glyphs += frames[0][y][x][3] > 128;
+        }
+    }
+    return symbol > 50 && glyphs > 50;
 }
 
 // Mark the start and end of a glyph stream that must grow while shaping. A
@@ -1376,6 +1419,8 @@ int main(int argc, char **argv) {
         @autoreleasepool {
             bool shaders = verify_shader_startup();
             bool growth = verify_instance_growth();
+            bool atlas = verify_atlas_growth();
+            printf("atlas_growth=%s\n", atlas ? "ok" : "FAILED");
             printf("metallib_reload=%s instance_growth=%s\n", shaders ? "ok" : "FAILED", growth ? "ok" : "FAILED");
             bool labels = verify_label_changes();
             bool fonts_mt = verify_font_concurrency();
@@ -1383,8 +1428,9 @@ int main(int argc, char **argv) {
             bool icon = ui_metal_test_app_icon();
             bool frost = ui_shell_test_frost();
             bool panel_level = ui_shell_test_panel_level_behavior();
-            printf("app_icon=%s native_frost=%s panel_level=%s\n", icon ? "ok" : "FAILED", frost ? "ok" : "FAILED", panel_level ? "ok" : "FAILED");
-            return shaders && growth && labels && fonts_mt && icon && frost && panel_level ? 0 : 1;
+            bool mouse_moved = ui_shell_test_mouse_moved_routing();
+            printf("app_icon=%s native_frost=%s panel_level=%s mouse_moved=%s\n", icon ? "ok" : "FAILED", frost ? "ok" : "FAILED", panel_level ? "ok" : "FAILED", mouse_moved ? "ok" : "FAILED");
+            return shaders && growth && atlas && labels && fonts_mt && icon && frost && panel_level && mouse_moved ? 0 : 1;
         }
     }
 #endif

@@ -1145,6 +1145,31 @@ static NSString *plain_string_from_ime(id string) {
 }
 @end
 
+static bool shell_has_sibling_above_metal(const MacShell *s);
+static bool hosted_sibling_for_view(const MacShell *s, NSView *v);
+static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt);
+
+// Converts `e.locationInWindow` into `s->window` coordinates. Windowless events
+// (e.window == nil) carry screen coordinates per AppKit's NSEvent contract.
+static NSPoint shell_event_window_point(const MacShell *s, NSEvent *e) {
+    NSWindow *ew = e.window;
+    if (!s || !s->window || ew == s->window) return e.locationInWindow;
+    NSPoint screen_pt = ew ? [ew convertPointToScreen:e.locationInWindow] : e.locationInWindow;
+    return [s->window convertPointFromScreen:screen_pt];
+}
+
+static void shell_push_pointer_move(MacShell *s, NSPoint win_pt, uint64_t ts) {
+    if (!s || !s->metal_view) return;
+    double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
+    NSPoint pt = [s->metal_view convertPoint:win_pt fromView:nil];
+    inbox_push(s, (HostEvent){
+        .kind = 3u,
+        .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+        .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+        .t_ns = ts,
+    });
+}
+
 @interface UiMetalView : NSView <NSTextInputClient> {
     NSTrackingArea *_trackingArea;
 }
@@ -1190,16 +1215,39 @@ static NSString *plain_string_from_ime(id string) {
 
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
-    if (_trackingArea) {
-        [self removeTrackingArea:_trackingArea];
-        _trackingArea = nil;
-    }
+    // NSTrackingInVisibleRect lets AppKit keep the rect synced automatically;
+    // removing and re-adding it drops the active tracking area while hovered.
+    if (_trackingArea) return;
     NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited |
                                  NSTrackingMouseMoved |
                                  NSTrackingActiveAlways |
                                  NSTrackingInVisibleRect;
     _trackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil];
     [self addTrackingArea:_trackingArea];
+}
+
+- (void)handleHoverEvent:(NSEvent *)e {
+    BORROW_SHELL(s, self.shellHandle);
+    if (!s || !s->window || s->ignores_mouse) return;
+    if (s->left_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 1u) != 0u) return;
+    NSPoint win_pt = shell_event_window_point(s, e);
+    bool overlay_active = s->overlay_metal_view && !s->overlay_metal_view.isHidden;
+    if (!overlay_active && shell_has_sibling_above_metal(s) &&
+        hosted_sibling_for_view(s, shell_hit_view(s, win_pt))) {
+        return;
+    }
+    NSPoint pt = [self convertPoint:win_pt fromView:nil];
+    if (!NSPointInRect(pt, self.bounds)) return;
+    shell_push_pointer_move(s, win_pt, shell_now_ns(s));
+    if (!tl_live_poll.in_appkit_send) post_wakeup_event();
+}
+
+- (void)mouseEntered:(NSEvent *)e {
+    [self handleHoverEvent:e];
+}
+
+- (void)mouseMoved:(NSEvent *)e {
+    [self handleHoverEvent:e];
 }
 
 - (void)mouseExited:(NSEvent *)e {
@@ -2541,6 +2589,237 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
     return [root hitTest:local_pt];
 }
 
+// Fallback target for windowless polled NSEvents (e.window == nil): modifier
+// edges and in-bounds mouse-moved events (whose locationInWindow is in screen
+// coordinates) route to the key window so non-activating panels do not drop them.
+static MacShell *borrow_shell_for_windowless_event(NSEvent *e, NSWindow *key_win, uint64_t *handle_out) {
+    if (handle_out) *handle_out = 0uLL;
+    if (!e || e.window != nil) return NULL;
+    NSEventType t = e.type;
+    if (t != NSEventTypeFlagsChanged && t != NSEventTypeMouseMoved) return NULL;
+    MacShell *dst = borrow_shell_for_nswindow(key_win, handle_out);
+    if (dst && t == NSEventTypeMouseMoved) {
+        bool inside = dst->window && !dst->ignores_mouse &&
+                      atomic_load_explicit(&dst->visible, memory_order_acquire) &&
+                      NSPointInRect(e.locationInWindow, dst->window.frame);
+        if (!inside) {
+            end_shell_borrow(dst);
+            dst = NULL;
+            if (handle_out) *handle_out = 0uLL;
+        }
+    }
+    return dst;
+}
+
+// Routes a MouseMoved or LeftMouseDragged event for `dst` and returns true when
+// the caller must forward `e` to [NSApp sendEvent:e] after dropping its borrow.
+static bool shell_handle_pointer_move(MacShell *dst, NSEvent *e, uint64_t ts) {
+    NSEventType t = e.type;
+    if (t == NSEventTypeMouseMoved) dst->left_drag_owner = 0u;
+    bool has_sibling = shell_has_sibling_above_metal(dst);
+    bool overlay_active = dst->overlay_metal_view && !dst->overlay_metal_view.isHidden;
+    NSPoint win_pt = shell_event_window_point(dst, e);
+    bool send_to_sibling = false;
+    if (t == NSEventTypeLeftMouseDragged && dst->left_drag_owner != 0u) {
+        // Route drags by the owner latched at LeftMouseDown so drags crossing the
+        // Blood / hosted-NSView boundary never stall or get hijacked mid-gesture.
+        send_to_sibling = (dst->left_drag_owner == 2u) && has_sibling && !overlay_active;
+    } else {
+        send_to_sibling = !overlay_active && has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, win_pt));
+    }
+    if (send_to_sibling) return true;
+    if (dst->metal_view && !(t == NSEventTypeLeftMouseDragged && dst->left_drag_owner == 2u)) {
+        shell_push_pointer_move(dst, win_pt, ts);
+    }
+    // Forward MouseMoved to AppKit (unless an active Blood overlay occludes a
+    // hosted sibling) so its tracking-area manager keeps interior tracking
+    // areas and cursor rects (such as the text-field I-beam) updated.
+    return t == NSEventTypeMouseMoved && !overlay_active;
+}
+
+#ifdef UI_METAL_TEST
+@interface UiTestMouseEvent : NSEvent
+@property (nonatomic, assign) NSEventType testType;
+@property (nonatomic, assign) NSPoint testLocation;
+@property (nonatomic, weak) NSWindow *testWindow;
+@end
+
+@implementation UiTestMouseEvent
+- (NSEventType)type { return self.testType; }
+- (NSPoint)locationInWindow { return self.testLocation; }
+- (NSWindow *)window { return self.testWindow; }
+@end
+
+static uint32_t test_drain_inbox(MacShell *s, HostEvent *out, uint32_t cap) {
+    uint32_t n = 0;
+    pthread_mutex_lock(&s->mu);
+    while (s->inbox_head != s->inbox_tail && n < cap) {
+        out[n++] = s->inbox[s->inbox_head];
+        s->inbox_head = (s->inbox_head + 1u) % INBOX_CAP;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return n;
+}
+
+// Exercise tracking-area stability and MouseMoved routing/forwarding on a
+// deferred, never-ordered non-activating panel without raising UI.
+bool ui_shell_test_mouse_moved_routing(void) {
+    @autoreleasepool {
+        if (!NSApp) {
+            [NSApplication sharedApplication];
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        }
+        const NSWindowStyleMask pmask = NSWindowStyleMaskBorderless |
+            NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskFullSizeContentView;
+        NSRect frame = NSMakeRect(100, 200, 400, 300);
+        UiPanel *panel = [[UiPanel alloc] initWithContentRect:frame styleMask:pmask
+                                                      backing:NSBackingStoreBuffered defer:YES];
+        panel.releasedWhenClosed = NO;
+        panel.acceptsMouseMovedEvents = YES;
+        NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+        panel.contentView = root;
+        UiMetalView *mv = [[UiMetalView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+        [root addSubview:mv];
+        [panel makeFirstResponder:mv];
+
+        MacShell s = {0};
+        pthread_mutex_init(&s.mu, NULL);
+        pthread_cond_init(&s.cv, NULL);
+        s.is_panel = true;
+        s.ui_scale = 1.0f;
+        s.window = panel;
+        s.metal_view = mv;
+        atomic_store_explicit(&s.visible, true, memory_order_release);
+        uint64_t handle = alloc_shell_slot(&s);
+        if (handle == 0uLL) {
+            pthread_cond_destroy(&s.cv);
+            pthread_mutex_destroy(&s.mu);
+            return false;
+        }
+        mv.shellHandle = handle;
+
+        bool ok = true;
+        HostEvent ev[8] = {0};
+
+        // 1. updateTrackingAreas installs one NSTrackingInVisibleRect area and keeps it across calls.
+        [mv updateTrackingAreas];
+        NSArray<NSTrackingArea *> *tas1 = [mv.trackingAreas copy];
+        NSTrackingArea *first_ta = tas1.count == 1 ? tas1[0] : nil;
+        const NSTrackingAreaOptions want_opts = NSTrackingMouseEnteredAndExited |
+            NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect;
+        ok = ok && first_ta != nil && (first_ta.options & want_opts) == want_opts;
+        [mv updateTrackingAreas];
+        ok = ok && mv.trackingAreas.count == 1 && mv.trackingAreas[0] == first_ta;
+
+        // 2. Window-targeted MouseMoved pushes flipped Q4 EV_MOVE, clears drag owner, and forwards to AppKit.
+        s.left_drag_owner = 1u;
+        UiTestMouseEvent *wm = [[UiTestMouseEvent alloc] init];
+        wm.testType = NSEventTypeMouseMoved;
+        wm.testWindow = panel;
+        wm.testLocation = NSMakePoint(50, 220); // flipped y = 300 - 220 = 80
+        bool fwd = shell_handle_pointer_move(&s, wm, 11u);
+        uint32_t n = test_drain_inbox(&s, ev, 8);
+        ok = ok && fwd && s.left_drag_owner == 0u && n == 1 &&
+             ev[0].kind == 3u && ev[0].a == 50 * 16 && ev[0].b == 80 * 16;
+
+        // 3. UI scale divides coordinates cleanly.
+        s.ui_scale = 2.0f;
+        fwd = shell_handle_pointer_move(&s, wm, 12u);
+        n = test_drain_inbox(&s, ev, 8);
+        ok = ok && fwd && n == 1 && ev[0].a == 25 * 16 && ev[0].b == 40 * 16;
+        s.ui_scale = 1.0f;
+
+        // 4. Windowless MouseMoved (screen coords) falls back to key window only when visible,
+        //    interactive, and inside window.frame, and converts from screen coordinates.
+        NSEvent *wl_in = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                            location:NSMakePoint(160, 440) // win (60, 240) -> flipped (60, 60)
+                                       modifierFlags:0 timestamp:1.0 windowNumber:0
+                                             context:nil eventNumber:1 clickCount:0 pressure:0];
+        NSEvent *wl_out = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                             location:NSMakePoint(20, 20)
+                                        modifierFlags:0 timestamp:1.0 windowNumber:0
+                                              context:nil eventNumber:2 clickCount:0 pressure:0];
+        uint64_t got_h = 0uLL;
+        MacShell *got = borrow_shell_for_windowless_event(wl_in, panel, &got_h);
+        ok = ok && got == &s && got_h == handle;
+        if (got) {
+            fwd = shell_handle_pointer_move(got, wl_in, 13u);
+            end_shell_borrow(got);
+            ok = ok && fwd;
+        }
+        // Forwarding into AppKit's responder chain invokes -[UiMetalView mouseMoved:] and coalesces.
+        bool prev_send = tl_live_poll.in_appkit_send;
+        tl_live_poll.in_appkit_send = true;
+        [panel sendEvent:wl_in];
+        tl_live_poll.in_appkit_send = prev_send;
+        n = test_drain_inbox(&s, ev, 8);
+        ok = ok && n == 1 && ev[0].kind == 3u && ev[0].a == 60 * 16 && ev[0].b == 60 * 16;
+
+        ok = ok && borrow_shell_for_windowless_event(wl_out, panel, &got_h) == NULL && got_h == 0uLL;
+        s.ignores_mouse = true;
+        ok = ok && borrow_shell_for_windowless_event(wl_in, panel, &got_h) == NULL;
+        s.ignores_mouse = false;
+        atomic_store_explicit(&s.visible, false, memory_order_release);
+        ok = ok && borrow_shell_for_windowless_event(wl_in, panel, &got_h) == NULL;
+        atomic_store_explicit(&s.visible, true, memory_order_release);
+
+        // 5. Direct mouseEntered: and mouseMoved: (e.g. AppKit-routed / nested loop) push EV_MOVE,
+        //    and ignore out-of-bounds or active-drag events.
+        tl_live_poll.in_appkit_send = true;
+        [mv mouseEntered:wl_in];
+        n = test_drain_inbox(&s, ev, 8);
+        ok = ok && n == 1 && ev[0].kind == 3u && ev[0].a == 60 * 16 && ev[0].b == 60 * 16;
+        [mv mouseMoved:wl_out];
+        s.left_drag_owner = 1u;
+        [mv mouseMoved:wl_in];
+        s.left_drag_owner = 0u;
+        ok = ok && test_drain_inbox(&s, ev, 8) == 0;
+        tl_live_poll.in_appkit_send = prev_send;
+
+        // 6. Blood-owned LeftMouseDragged still pushes EV_MOVE without forwarding to AppKit.
+        s.left_drag_owner = 1u;
+        UiTestMouseEvent *drag = [[UiTestMouseEvent alloc] init];
+        drag.testType = NSEventTypeLeftMouseDragged;
+        drag.testWindow = panel;
+        drag.testLocation = NSMakePoint(70, 200); // flipped y = 100
+        fwd = shell_handle_pointer_move(&s, drag, 14u);
+        n = test_drain_inbox(&s, ev, 8);
+        ok = ok && !fwd && n == 1 && ev[0].a == 70 * 16 && ev[0].b == 100 * 16;
+        s.left_drag_owner = 0u;
+
+        // 7. Hosted sibling above metal_view receives forwarded MouseMoved without pushing EV_MOVE
+        //    (including via -[UiMetalView mouseMoved:]); an active overlay blocks forwarding.
+        NSView *sib = [[NSView alloc] initWithFrame:NSMakeRect(200, 0, 200, 300)];
+        [root addSubview:sib];
+        UiTestMouseEvent *sm = [[UiTestMouseEvent alloc] init];
+        sm.testType = NSEventTypeMouseMoved;
+        sm.testWindow = panel;
+        sm.testLocation = NSMakePoint(250, 150);
+        fwd = shell_handle_pointer_move(&s, sm, 15u);
+        tl_live_poll.in_appkit_send = true;
+        [mv mouseMoved:sm];
+        tl_live_poll.in_appkit_send = prev_send;
+        ok = ok && fwd && test_drain_inbox(&s, ev, 8) == 0;
+
+        UiOverlayMetalView *ov = [[UiOverlayMetalView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300)];
+        [root addSubview:ov];
+        s.overlay_metal_view = ov;
+        fwd = shell_handle_pointer_move(&s, sm, 16u);
+        n = test_drain_inbox(&s, ev, 8);
+        ok = ok && !fwd && n == 1 && ev[0].a == 250 * 16 && ev[0].b == 150 * 16;
+
+        mv.shellHandle = 0uLL;
+        (void)release_shell_slot(handle);
+        s.overlay_metal_view = nil;
+        s.metal_view = nil;
+        s.window = nil;
+        pthread_cond_destroy(&s.cv);
+        pthread_mutex_destroy(&s.mu);
+        return ok;
+    }
+}
+#endif
+
 static uint64_t blood_ui_poll_impl(
     uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,
     UiLiveEventFn on_live, uint64_t ctx
@@ -2580,8 +2859,8 @@ static uint64_t blood_ui_poll_impl(
                 uint64_t dst_handle = 0uLL;
                 MacShell *dst __attribute__((cleanup(shell_borrow_cleanup))) =
                     borrow_shell_for_nswindow(e.window, &dst_handle);
-                if (!dst && e.window == nil && t == NSEventTypeFlagsChanged) {
-                    dst = borrow_shell_for_nswindow([NSApp keyWindow], &dst_handle);
+                if (!dst && e.window == nil) {
+                    dst = borrow_shell_for_windowless_event(e, [NSApp keyWindow], &dst_handle);
                 }
                 if (!dst) {
                     tl_live_poll.in_appkit_send = true;
@@ -2593,24 +2872,12 @@ static uint64_t blood_ui_poll_impl(
                     bool has_sibling = shell_has_sibling_above_metal(dst);
                     bool overlay_active = dst->overlay_metal_view && !dst->overlay_metal_view.isHidden;
                     if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged) {
-                        if (t == NSEventTypeMouseMoved) dst->left_drag_owner = 0u;
-                        bool send_to_sibling = false;
-                        if (t == NSEventTypeLeftMouseDragged && dst->left_drag_owner != 0u) {
-                            // Route drags by the owner latched at LeftMouseDown so drags crossing the
-                            // Blood / hosted-NSView boundary never stall or get hijacked mid-gesture.
-                            send_to_sibling = (dst->left_drag_owner == 2u) && has_sibling && !overlay_active;
-                        } else {
-                            send_to_sibling = !overlay_active && has_sibling && hosted_sibling_for_view(dst, shell_hit_view(dst, e.locationInWindow));
-                        }
-                        if (send_to_sibling) {
+                        if (shell_handle_pointer_move(dst, e, ts)) {
                             end_shell_borrow(dst);
                             dst = NULL;
                             tl_live_poll.in_appkit_send = true;
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
-                        } else if (dst->metal_view && !(t == NSEventTypeLeftMouseDragged && dst->left_drag_owner == 2u)) {
-                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                            inbox_push(dst, (HostEvent){ .kind = 3u, .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
                         }
                     } else if (t == NSEventTypeLeftMouseDown) {
                         NSView *hit_v = (overlay_active || has_sibling) ? shell_hit_view(dst, e.locationInWindow) : nil;
@@ -2727,6 +2994,7 @@ static uint64_t blood_ui_poll_impl(
                         tl_live_poll.in_appkit_send = false;
                     } else if (t == NSEventTypeKeyDown) {
                         uint32_t mods = translate_mods(e.modifierFlags);
+                        uint32_t ev_mods = ui_key_event_mods(e);
                         int32_t named = named_key_code(e.keyCode);
                         int32_t hw_kc = (int32_t)e.keyCode;
                         // A Cmd chord the menu bar owns (Quit, Enter Full Screen) runs there and nowhere else.
@@ -2775,7 +3043,7 @@ static uint64_t blood_ui_poll_impl(
                             // closed during dispatch, or handled by its menu item or NSTextInputClient IME
                             handled_key = true;
                         } else if (named != 0) {
-                            inbox_push(dst, (HostEvent){ .kind = 7u, .mods = mods, .a = named, .b = hw_kc, .t_ns = ts });
+                            inbox_push(dst, (HostEvent){ .kind = 7u, .mods = ev_mods, .a = named, .b = hw_kc, .t_ns = ts });
                             handled_key = true;
                         } else if ((mods & (1u | 4u | 8u)) != 0) {
                             // Cmd, Option, or Ctrl chords name the unshifted base key, lowercase, so
@@ -2790,7 +3058,7 @@ static uint64_t blood_ui_poll_impl(
                             uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
                             ch = ui_resolve_shortcut_scalar_current(ch, mods, e.keyCode);
                             if (ch >= 32u && ch < 0xF700u) {
-                                inbox_push(dst, (HostEvent){ .kind = 7u, .mods = mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 7u, .mods = ev_mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
                                 handled_key = true;
                             }
                         } else {
@@ -2799,13 +3067,13 @@ static uint64_t blood_ui_poll_impl(
                             // and emit a Key event when an Option dead key (⌥E, ⌥U, ⌥I, ⌥N, ⌥`) produces no text yet.
                             uint32_t ch = first_scalar(e.characters);
                             if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) {
-                                inbox_push(dst, (HostEvent){ .kind = 8u, .mods = mods, .a = hw_kc, .b = (int32_t)ch, .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 8u, .mods = ev_mods, .a = hw_kc, .b = (int32_t)ch, .t_ns = ts });
                                 handled_key = true;
                             } else if ((mods & 4u) != 0) {
                                 uint32_t raw = first_scalar(e.charactersIgnoringModifiers);
                                 if (raw >= 'A' && raw <= 'Z') raw += 32u;
                                 if (raw >= 32u && raw != 127u && raw < 0xF700u) {
-                                    inbox_push(dst, (HostEvent){ .kind = 7u, .mods = mods, .a = (int32_t)raw, .b = hw_kc, .t_ns = ts });
+                                    inbox_push(dst, (HostEvent){ .kind = 7u, .mods = ev_mods, .a = (int32_t)raw, .b = hw_kc, .t_ns = ts });
                                     handled_key = true;
                                 }
                             }
@@ -2973,10 +3241,12 @@ uint64_t blood_ui_present_frame(
     bool any_active = (flags & 1uLL) != 0;
     uint64_t kind_bits = (flags & 6uLL);
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0;
+    bool prewarm = !offscreen_only && (flags & UI_PRESENT_PREWARM) != 0;
     bool on_main = [NSThread isMainThread];
     bool caller_sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0) && on_main;
 
-    if (!offscreen_only) set_display_link_active(s, any_active);
+    bool presenting = !offscreen_only && !prewarm;
+    if (presenting) set_display_link_active(s, any_active);
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -2992,7 +3262,7 @@ uint64_t blood_ui_present_frame(
     }
 
     bool ov_toggled = false;
-    if (!offscreen_only && !s->headless) {
+    if (presenting && !s->headless) {
         if (on_main) {
             @autoreleasepool {
                 bool want_ov = shell_has_sibling_above_metal(s)
@@ -3006,7 +3276,7 @@ uint64_t blood_ui_present_frame(
 
     bool programmatic_sync = false;
     bool sync_tx = false;
-    if (!offscreen_only && on_main) {
+    if (presenting && on_main) {
         bool pre_show_sync = !s->headless && !atomic_load_explicit(&s->visible, memory_order_acquire);
         bool appkit_resize_tx = s->in_live_resize || s->in_set_frame_size;
         bool want_sync = s->sync_next_present || pre_show_sync || caller_sync_tx || ov_toggled;
@@ -3027,10 +3297,10 @@ uint64_t blood_ui_present_frame(
         clips, clip_n,
         sync_tx,
         side_w,
-        offscreen_only
+        offscreen_only ? UI_METAL_OFFSCREEN : prewarm ? UI_METAL_PREWARM : UI_METAL_WINDOW
     );
 
-    if (!offscreen_only && !s->headless && on_main) {
+    if (presenting && !s->headless && on_main) {
         @autoreleasepool {
             if (programmatic_sync) {
                 // Flush the implicit CATransaction containing both the programmatic window/layer

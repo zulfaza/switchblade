@@ -120,8 +120,18 @@ pub struct SchedulePosition {
     pub scroll_y: f32
 }
 
-/// Stage natural-language Create Event in Root's scope pill.
+/// Stage natural-language Create Event in Root's scope pill, seeding the draft only from an
+/// unstaged Root search whose query starts with a calendar trigger.
 priv fn app_stage_create_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let from_root = st.mode is ViewMode.Root && st.scope is SearchScope.Root && st.input.active_arg is .None
+    let text = if from_root && cal_trigger_len(std.text.lower(std.text.trim(st.query))) > 0 {
+        cal_strip_trigger(st.query)
+    } else { "" }
+    app_stage_create_event_text(mut st, mut vs, host, text, now_ns)
+}
+
+/// Stage natural-language Create Event in Root's scope pill with an explicit initial draft.
+priv fn app_stage_create_event_text(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, text: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if st.platform.is_linux() {
         app_set_toast(mut st, st.platform.unavailable(), now_ns)
         return ()
@@ -137,9 +147,6 @@ priv fn app_stage_create_event(mut st: LauncherState, mut vs: LauncherViewState,
     } else { .None }
     st.mode = ViewMode.Root
     st.scope = SearchScope.Root
-    let text = if origin is .None && cal_trigger_len(std.text.lower(std.text.trim(st.query))) > 0 {
-        cal_strip_trigger(st.query)
-    } else { "" }
     st.input.active_arg = .Some(StagedRootArg.CreateEvent { origin, preview: CalendarPreview {} })
     app_set_query_plain(mut st, text)
     app_refresh_results(mut st, mut vs, host)
@@ -178,15 +185,29 @@ pub struct CalendarPreview {
     pub invalid_time: bool = false
 }
 
-priv fn calendar_time_label(d: CalendarDraft) -> str {
+/// Local-clock shift in minutes for an elapsed-duration draft crossing a DST transition. Explicit
+/// wall-clock ranges keep their requested end clock (0), and callers with a synthetic `fallback_s`
+/// that disagrees with `Clock` at `now_s` stay untouched.
+priv fn calendar_end_dst_shift_min(d: CalendarDraft, now_s: i64, fallback_s: i64) -> i64 needs { std.sys.Clock } {
+    if d.all_day || d.wall_clock_end { return 0 }
+    if dt_local_offset_at(now_s, fallback_s) != fallback_s { return 0 }
+    let wall_s = days_from_civil(d.year, d.month, d.day) * DT_DAY_S + (d.hour * 60 + d.minute).to_i64() * 60
+    let start_off0 = dt_local_offset_at(wall_s - fallback_s, fallback_s)
+    let start_off = dt_local_offset_at(wall_s - start_off0, start_off0)
+    let end_s = wall_s - start_off + d.duration_min.to_i64() * 60
+    let end_off = dt_local_offset_at(end_s, start_off)
+    (end_off - start_off) / 60
+}
+
+priv fn calendar_time_label(d: CalendarDraft, end_shift_min: i64) -> str {
     if d.all_day { return "All day" }
     let start = (d.hour * 60 + d.minute).to_i64()
-    let end = start + d.duration_min.to_i64()
-    let range = "${dt_hm24(start * 60)}–${dt_hm24((end % 1440) * 60)}"
+    let end = start + d.duration_min.to_i64() + end_shift_min
+    let range = "${dt_hm24(start * 60)}–${dt_hm24(dt_floor_mod(end, 1440) * 60)}"
     if end >= 1440 { "$range (+1 day)" } else { range }
 }
 
-priv fn calendar_fields(d: CalendarDraft, spans: CalSpans, platform: Platform) -> Vec<CalendarField> {
+priv fn calendar_fields(d: CalendarDraft, spans: CalSpans, platform: Platform, end_shift_min: i64) -> Vec<CalendarField> {
     let z = days_from_civil(d.year, d.month, d.day)
     let date = "${weekday_long_name(z)}, ${month_long_name(d.month)} ${d.day}, ${d.year}"
     let duration = if d.all_day { "1 day" } else { cal_fmt_dur(d.duration_min) }
@@ -194,7 +215,7 @@ priv fn calendar_fields(d: CalendarDraft, spans: CalSpans, platform: Platform) -
     [
         CalendarField { id: "title", label: "Title", symbol: "calendar.badge.plus", value: d.title.clone(), span: spans.title },
         CalendarField { id: "date", label: "Date", symbol: "calendar", value: date, span: spans.date },
-        CalendarField { id: "time", label: "Local time", symbol: "clock", value: calendar_time_label(d), span: spans.time },
+        CalendarField { id: "time", label: "Local time", symbol: "clock", value: calendar_time_label(d, end_shift_min), span: spans.time },
         CalendarField { id: "duration", label: "Duration", symbol: "hourglass", value: duration, span: spans.duration },
         CalendarField { id: "repeat", label: "Repeat", symbol: "repeat", value: d.repeat_label(), span: spans.repeats },
         CalendarField { id: "calendar", label: "Calendar", symbol: "calendar.circle", value: calendar },
@@ -203,7 +224,7 @@ priv fn calendar_fields(d: CalendarDraft, spans: CalSpans, platform: Platform) -
 
 /// Resolve once per edit. A tick or a save across midnight must not silently
 /// change the civil date the user reviewed.
-priv fn app_rebuild_calendar_preview(mut st: LauncherState, now_s: i64) {
+priv fn app_rebuild_calendar_preview(mut st: LauncherState, now_s: i64) needs { std.sys.Clock } {
     let saved = match st.input.active_arg {
         .Some(StagedRootArg.CreateEvent { origin, preview }) => {
             if preview.source == st.query && st.query.len() > 0 { return () }
@@ -216,7 +237,8 @@ priv fn app_rebuild_calendar_preview(mut st: LauncherState, now_s: i64) {
     let fields: Vec<CalendarField> = []
     st.rows = []
     if draft is .Some(d) {
-        fields = calendar_fields(d, spans, st.platform)
+        let end_shift = if st.platform.is_windows() { 0 } else { calendar_end_dst_shift_min(d, now_s, st.rt.tz_offset_s) }
+        fields = calendar_fields(d, spans, st.platform, end_shift)
         st.rows = [calendar_draft_row(d, now_s, st.rt.tz_offset_s, true)]
     }
     let preview = CalendarPreview { source: st.query.clone(), draft, fields, invalid_date: spans.invalid_date, invalid_time: spans.invalid_time }

@@ -95,6 +95,8 @@ pub struct DisplayRow {
     pub oc_dir: str = ""
     pub sensitive: bool = false
     pub run: CommandRun = CommandRun.Catalog
+    /// The category whose full list holds this row; None for a search result.
+    pub category: Option<RootCategory> = .None
 }
 
 pub struct RootQueryContext {
@@ -108,6 +110,7 @@ pub struct RootQueryContext {
     pub dict_loading: bool = false
     pub stock_quote: StockQuote = StockQuote {}
     pub dt_memo: DevToolMemo = DevToolMemo {}
+    pub numbers: NumberStyle = NumberStyle.Plain
     pub crypto_in_flight: bool = false
     pub context_sel: str = ""
     pub oc_sessions: Vec<OpenCodeSession> = []
@@ -156,7 +159,7 @@ priv fn res_build_empty_suggestions(
             if (idx.name_masks[i] & APP_MASK_BIT) != 0 { continue }
             let e = idx.entries[i]
             let uk = "file:${e.path}"
-            if seen.contains_str(uk) || OverrideStore.is_hidden(overrides, uk) { continue }
+            if seen.contains_str(uk) || OverrideStore.is_file_excluded(overrides, e.path, e.kind is EntryKind.Dir, ctx.platform) { continue }
             seen.insert(uk.clone(), true)
             let post: i64 = 5000 - std.num.min(i, 5000).to_i64()
             let rk = pack_rank_key(3, post, 0, 0, 0)
@@ -311,17 +314,16 @@ priv fn res_collect_inline_answers(
             pinned_inline.push(row_inline(DisplayRowKind.CalendarCreate, "Edit Event Draft", "New Event", cal_strip_trigger(query), subtitle: "Check the title, date and time", uri_key: "calendar:create", sf_symbol: "calendar.badge.plus", prior_cb: 9825))
         }
     }
-    match eval_calc(query) {
-        .Some(ans) => {
+    if ctx.numbers.canonical(query) is .Some(math) {
+        if eval_calc(math) is .Some(ans) {
             let copy_fmt = ans.formatted.clone()
-            pinned_inline.push(row_inline(DisplayRowKind.Calc, ans.formatted, "Calculator", copy_fmt, answer_from: ans.expr, sf_symbol: "equal"))
+            pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Calc, ans.formatted, "Calculator", copy_fmt, answer_from: ans.expr, sf_symbol: "equal"), ctx.numbers))
         }
-        .None => ()
-    }
-    match eval_convert_with(query, rates, default_currency) {
-        .Some(cv) => pinned_inline.push(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, sf_symbol: "arrow.left.arrow.right")),
-        .None => if eval_convert_crypto_status(query, rates, ctx.crypto_in_flight, default_currency) is .Some((cv, code)) {
-            pinned_inline.push(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:$code", sf_symbol: "arrow.left.arrow.right"))
+        match eval_convert_with(math, rates, default_currency) {
+            .Some(cv) => pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, sf_symbol: "arrow.left.arrow.right"), ctx.numbers)),
+            .None => if eval_convert_crypto_status(math, rates, ctx.crypto_in_flight, default_currency) is .Some((cv, code)) {
+                pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:$code", sf_symbol: "arrow.left.arrow.right"), ctx.numbers))
+            }
         }
     }
     match eval_devtools_memo(query, ctx.now_s, ctx.dt_memo) {
@@ -362,7 +364,7 @@ priv fn build_root_rows_borrowed(
     }
     let q_low = std.text.lower(q_trim)
     let alias_owner = if scope is SearchScope.Root && overrides.aliases.len() > 0 { OverrideStore.alias_owner(overrides, q_low) } else { "" }
-    let has_alias = alias_owner.len() > 0 && !OverrideStore.is_hidden(overrides, alias_owner)
+    let has_alias = alias_owner.len() > 0 && !OverrideStore.is_key_hidden_on(overrides, alias_owner, ctx.platform)
     if scope is SearchScope.Root {
         let port_only = parse_port_query(query) is .Some
         let colon_port = port_only || (parse_any_colon_port(query) is .Some)
@@ -406,10 +408,10 @@ priv fn build_root_rows_borrowed(
     if scope is SearchScope.Root {
         if rates_cashtag(q_trim) is .Some(coin) {
             let cv = crypto_quote(coin, rates, ctx.now_s, ctx.crypto_in_flight)
-            pinned_inline.push(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text,
-                subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:${rates_crypto_code(coin)}", sf_symbol: "chart.line.uptrend.xyaxis"))
+            pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text,
+                subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:${rates_crypto_code(coin)}", sf_symbol: "chart.line.uptrend.xyaxis"), ctx.numbers))
         }
-        if match_quicklink_prefix(quicklinks, query) is .Some(qm) {
+        if match_quicklink_prefix(quicklinks, query) is .Some(qm) && !OverrideStore.is_hidden(overrides, qm.key) {
             emitted_qls.push(qm.id.raw)
             pinned_inline.push(row_from_quicklink_match(qm, 7))
             link_pin_n = 1
@@ -550,7 +552,7 @@ priv fn build_root_rows_borrowed(
     let scan_files = in_files || (overrides.files_in_search && (q_low.len() >= 3 || explicit_file))
     if scan_files {
         let file_cap: u64 = if in_files || explicit_file || catalog_hits == 0 { std.num.max(limit, 24) } else { 24 }
-        let fres = search_files_two_phase_visible(idx, terms, in_files, catalog_hits, file_cap, overrides.hidden_keys)
+        let fres = search_files_two_phase_visible(idx, terms, in_files, catalog_hits, file_cap, overrides.hidden_file_paths, overrides.file_ignore_patterns, ctx.platform)
         let has_scripts = !in_files && scripts.len() > 0
         let cold_file_state = usage.stats.len() == 0 && usage.affs.len() == 0 && overrides.hidden.len() == 0 && overrides.aliases.len() == 0
         for fh in fres.hits {
@@ -575,8 +577,9 @@ priv fn build_root_rows_borrowed(
                 }
                 res_insert_ranked(mut ranked, row_from_entry_rc(e, fh.id, move uk, is_pin, rc), limit)
             } else {
-                let uk = "file:${idx.entries[slot].path}"
-                if OverrideStore.is_hidden(overrides, uk) { continue }
+                let fe = idx.entries[slot]
+                if OverrideStore.is_file_excluded(overrides, fe.path, fe.kind is EntryKind.Dir, ctx.platform) { continue }
+                let uk = "file:${fe.path}"
                 let cand = RankCandidate {
                     mr: MatchReceipt { class: fh.class, lexical_cb: fh.lexical_cb, hl_mask64: fh.hl_mask64 },
                     prior_cb: fh.prior_cb,
@@ -618,6 +621,7 @@ priv fn build_root_rows_borrowed(
             }
         }
     }
+    typed_url_yield_to_names(mut pinned_inline, mut ranked, q_low)
     pinned_inline.truncate(limit - out.len())
     out.append_move(move pinned_inline)
     ranked.truncate(limit - out.len())
@@ -680,12 +684,20 @@ priv fn build_actions_for_row(
             let kind = if row.entry_id.raw.to_u64() < idx.entries.len() { idx.entries[row.entry_id.raw.to_u64()].kind } else { EntryKind.File }
             let choices = build_entry_actions(kind)
             if kind is EntryKind.Dir && platform.is_macos() { choices.push(act_make(.AnalyzeStorage, "Analyze Storage", "chart.pie", "")) }
+            if row.entry_id.raw == SCREENSHOT_ENTRY_SENTINEL && platform.is_macos() {
+                choices.push(act_with_divider(act_make_kw(RowActionKind.MoveToTrash, ActionSpec { title: "Move to Trash", symbol: "trash", shortcut: "⌘⌫", keywords: "delete remove trash screenshot" })))
+            }
             choices
         }
-        DisplayRowKind.Calc => build_calc_root_actions()
+        DisplayRowKind.Calc => {
+            let out = build_calc_root_actions()
+            act_push_use_answer(mut out, row)
+            out
+        }
         DisplayRowKind.Convert => {
             let out: Vec<RowAction> = if row.is_quote_status() { [] } else { build_calc_root_actions() }
             if row.is_crypto_quote() { act_push_refresh(mut out, RowActionKind.RefreshQuote, "Refresh Price") }
+            act_push_use_answer(mut out, row)
             out
         }
         DisplayRowKind.Stock => build_stock_root_actions()
@@ -723,15 +735,13 @@ priv fn build_actions_for_row(
         base.push(act_make(RowActionKind.ToggleFavorite, if is_pin { "Unpin Favorite" } else { "Pin to Favorites" }, if is_pin { "pin.slash" } else { "pin" }, "⌘P"))
         push_root_bindings(mut base, row, overrides)
         act_mark_group(mut base, g_org)
-        if row.kind is DisplayRowKind.App || row.kind is DisplayRowKind.Entry {
-            let g_hide = base.len()
-            let hide_lbl = if row.kind is DisplayRowKind.App { "Hide Application" } else { "Exclude from Search" }
-            base.push(act_make(RowActionKind.HideItem, hide_lbl, "eye.slash", "⌃⌫"))
-            if platform.is_macos() && (row.kind is DisplayRowKind.App) && !app_path_is_protected_for_uninstall(row.copy_text, row.title) {
-                base.push(act_app_lifecycle_item(AppLifecycleVerb.Uninstall, false))
-            }
-            act_mark_group(mut base, g_hide)
+        let g_hide = base.len()
+        let hide_lbl = if row.kind is DisplayRowKind.App { "Hide Application" } else { "Exclude from Search" }
+        base.push(act_make(RowActionKind.HideItem, hide_lbl, "eye.slash", "⌃⌫"))
+        if platform.is_macos() && (row.kind is DisplayRowKind.App) && !app_path_is_protected_for_uninstall(row.copy_text, row.title) {
+            base.push(act_app_lifecycle_item(AppLifecycleVerb.Uninstall, false))
         }
+        act_mark_group(mut base, g_hide)
     } else if row.uri_key.len() == 0 && (row.kind is DisplayRowKind.Quicklink || row_fallback_key(row).len() > 0) {
         let start = base.len()
         push_root_bindings(mut base, row, overrides)

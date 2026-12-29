@@ -441,7 +441,6 @@ static uint64_t system_login_item_set(bool enable) {
 
 typedef int (*SystemLockScreenFn)(void);
 
-// A synthetic ⌃⌘Q would merge with the modifiers a global hotkey still holds down.
 static uint64_t system_lock_screen(void) {
     void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
     if (!login) return 0uLL;

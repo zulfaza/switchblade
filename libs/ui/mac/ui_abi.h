@@ -15,6 +15,11 @@ extern "C" {
 #define UI_EXT_PREMULTIPLIED 1u
 #define UI_EXT_LINEAR        2u
 
+// HostEvent.mods bit set on held-key auto-repeat (matches libs/ui/win/compat/ui_host_abi.h).
+#ifndef UI_MOD_REPEAT
+#define UI_MOD_REPEAT        16u
+#endif
+
 // TextRun.align backdrop polarity bits (bits 4..5; 0 = auto).
 #ifndef UI_RUN_ON_LIGHT
 #define UI_RUN_ON_LIGHT      0x10u
@@ -76,6 +81,8 @@ uint64_t ui_metal_render(
     float sidebar_w_pt
 );
 uint64_t ui_metal_gpu_fence(UiMetal *m, uint64_t token);
+// Window and offscreen retain the original false/true values for existing callers.
+typedef enum { UI_METAL_WINDOW, UI_METAL_OFFSCREEN, UI_METAL_PREWARM } UiMetalTarget;
 // The full frame: clip slots 0..clip_count are the frame's clips, the ones StrokeInst.meta[0] and
 // TriInst.meta[0] name; shaped text and icon clips take the slots after them.
 uint64_t ui_metal_render_frame(
@@ -83,7 +90,7 @@ uint64_t ui_metal_render_frame(
     const IconRun *icons, uint32_t icon_count, const TextRun *runs, uint32_t run_count,
     const uint8_t *text_bytes, uint64_t text_len, const StrokeInst *strokes, uint32_t stroke_count,
     const ImageInst *images, uint32_t image_count, const ClipRect *clips, uint32_t clip_count,
-    bool sync_transaction, float sidebar_w_pt, bool offscreen_only
+    bool sync_transaction, float sidebar_w_pt, UiMetalTarget target
 );
 bool     ui_metal_register_face(UiMetal *m, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, float size, uint64_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap);

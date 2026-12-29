@@ -243,6 +243,10 @@ uint64_t switchblade_mac_read_clipboard(uint64_t host, uint8_t *buf, uint64_t ca
     return linux_read_clipboard_text(buf, cap, NULL);
 }
 
+uint64_t switchblade_mac_read_clipboard_for_paste(uint64_t host, uint8_t *buf, uint64_t cap) {
+    return switchblade_mac_read_clipboard(host, buf, cap);
+}
+
 // Matches macOS CLIP_IMG_MAX_COMPRESSED_BYTES and the write-side PNG limit.
 #define OS_LIN_CLIP_IMG_MAX_BYTES   (16u * 1024u * 1024u)
 #define OS_LIN_CLIP_IMG_TIMEOUT_MS  1500
@@ -537,8 +541,8 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *p, 
     return linux_write_clipboard_image(p, pl, NULL);
 }
 
-uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *p, uint64_t pl) {
-    (void)host;
+static uint64_t linux_write_clipboard_file(const uint8_t *p, uint64_t pl, pid_t *out_pid) {
+    if (out_pid) *out_pid = -1;
     if (!p || pl == 0 || pl >= 2048u) return 0;
     ClipBackend be = pick_clip_write_backend();
     if (be != CLIP_BACKEND_WL && be != CLIP_BACKEND_XCLIP) return 0;
@@ -580,9 +584,14 @@ uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *p, u
     char *argv_wl[] = { (char *)"wl-copy", (char *)"--type", (char *)"text/uri-list", NULL };
     char *argv_xc[] = { (char *)"xclip", (char *)"-selection", (char *)"clipboard", (char *)"-t", (char *)"text/uri-list", (char *)"-i", NULL };
     char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : argv_xc;
-    bool ok = linux_write_clipboard_argv((char *const *)argv, (const uint8_t *)uri, ulen, 250, NULL);
+    bool ok = linux_write_clipboard_argv((char *const *)argv, (const uint8_t *)uri, ulen, 250, out_pid);
     if (ok) { g_last_clip_hash = 0; g_last_img_hash = 0; }
     return ok ? 1u : 0u;
+}
+
+uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *p, uint64_t pl) {
+    (void)host;
+    return linux_write_clipboard_file(p, pl, NULL);
 }
 
 uint64_t switchblade_mac_ax_paste_back(uint64_t h, const uint8_t *b, uint64_t l, uint64_t cursor_back) {
@@ -632,6 +641,15 @@ uint64_t switchblade_mac_ax_paste_back_image(uint64_t h, const uint8_t *p, uint6
     if (tool == PASTE_TOOL_NONE) return 0;
     pid_t writer_pid = -1;
     if (!linux_write_clipboard_image(p, pl, &writer_pid)) return 0;
+    return spawn_delayed_ctrl_v(h, tool, 0uLL, writer_pid);
+}
+
+uint64_t switchblade_mac_ax_paste_back_file(uint64_t h, const uint8_t *p, uint64_t pl) {
+    if (h == 0uLL || gui2_linux_shell_is_headless(h)) return 0;
+    PasteTool tool = pick_paste_tool();
+    if (tool == PASTE_TOOL_NONE) return 0;
+    pid_t writer_pid = -1;
+    if (!linux_write_clipboard_file(p, pl, &writer_pid)) return 0;
     return spawn_delayed_ctrl_v(h, tool, 0uLL, writer_pid);
 }
 

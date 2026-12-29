@@ -187,6 +187,9 @@ priv fn app_present(host: HostHandle, mut st: LauncherState, mut vs: LauncherVie
     }
     let r_us = (std.sys.Clock.now() - r0) / 1000
     let pflags = pack_present_flags(vs.any_active && st.visible, r_us)
+    // A hidden launch warms the same tiles the first summon will draw, without
+    // asking WindowServer for a drawable before there is a window to show.
+    if !st.visible && !st.headless && st.platform.is_macos() { pflags = pflags | ui.PRESENT_PREWARM }
     host_present_icons(host, mut vs.buffers, mut vs.icons, mut vs.text, pflags)
     st.dirty = false
     if st.panel.pending_show && st.visible {
@@ -276,6 +279,9 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
             return ()
         }
     }
+    let acts = kind is HostEventKind.Key | HostEventKind.Text | HostEventKind.Commit | HostEventKind.Down | HostEventKind.Hotkey
+    let is_repeat = (kind is HostEventKind.Key | HostEventKind.Text) && (ev.mods & MOD_REPEAT) != 0
+    let armed = if acts && !is_repeat { app_armed_prompt(st) } else { Option<u64>.None }
     match kind {
         HostEventKind.Tick => {
             if ev.a == TICK_AX_CHANGED && app_sync_ax_trust(mut st, host, latest_t) && st.panel.ax_trusted {
@@ -323,12 +329,9 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
                 if ev.a == HOTKEY_TOGGLE_ID.to_i32() { app_recorder_summon_note(mut st) }
             } else if ev.a > 0 && ev.a.to_u64() >= HOTKEY_CUSTOM_BASE {
                 let slot = ev.a.to_u64() - HOTKEY_CUSTOM_BASE
-                let was_visible = st.visible
-                let was = st.mode
                 if !app_try_run_quit_all_hotkey(mut st, mut vs, host, slot, latest_t) {
                     app_run_custom_hotkey(mut st, mut vs, host, slot, latest_t)
                 }
-                app_note_shortcut_view(mut st, was_visible, was)
                 app_clear_root_back(mut st)
             } else if st.visible && st.mode is ViewMode.Onboarding && !host_panel_has_key_focus(host) {
                 st.onboarding.raise_pending = false
@@ -518,12 +521,13 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
                 if st.mode is ViewMode.Audio && vs.audio_scrub is .Some {
                     app_audio_scrub(mut st, mut vs, host, px, py, true, latest_t)
                 } else if st.mode is ViewMode.Clipboard && st.overlay.paste_deck.open && st.overlay.paste_deck.dragging {
-                    app_handle_paste_deck_up(mut st, host, latest_t)
+                    app_handle_paste_deck_up(mut st, host, px, py, latest_t)
                 }
             }
         }
         HostEventKind.Unknown => ()
     }
+    app_drop_unrenewed_confirm(mut st, armed)
     if !st.visible || st.overlay.actions.open != was_actions || (st.overlay.card is PanelCard.None) != was_card_none {
         st.scenery.drag = .None
         vs.pop_scroll_acc = 0.0
@@ -657,6 +661,7 @@ pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewSta
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
     app_dev_session_flush(mut st, vs, host)
     app_watch_stop(mut st, host)
+    app_save_panel_positions(mut st, host)
     if close_host && st.rt.ctl_started { host_ctl_stop(host) }
     app_oc_shutdown(mut st, host)
     if st.chat.session_created && !ChatState.is_adopted(st.chat) {

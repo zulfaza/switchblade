@@ -14,6 +14,41 @@ test "extract_video_link detects Google Meet, Zoom, Teams, and FaceTime across u
     assert p5 is VideoProvider.None
 }
 
+test "extract_video_link rejects bare provider homepages and prefers promoted full room URLs" {
+    let bare = [
+        "https://meet.google.com/", "https://meet.google.com/?authuser=0",
+        "https://meet.google.com/#top", "https://meet.google.com//",
+        "https://g.co/meet/", "https://zoom.us/j/", "https://zoom.us/w/",
+        "https://zoom.us/my/", "https://teams.microsoft.com/",
+        "https://teams.live.com/", "https://facetime.apple.com/",
+        "zoommtg://", "zoomus://", "msteams://", "facetime://", "facetime-audio://",
+    ]
+    for u in bare {
+        let (p, got) = extract_video_link(u, "", "")
+        assert p is VideoProvider.None && got == ""
+    }
+    let (p_ft, u_ft) = extract_video_link("https://facetime.apple.com/join#v=1", "", "")
+    assert p_ft is VideoProvider.FaceTime && u_ft == "https://facetime.apple.com/join#v=1"
+    let (p_fb, u_fb) = extract_video_link("", "https://meet.google.com/", "Room: https://meet.google.com/aaa-bbbb-ccc")
+    assert p_fb is VideoProvider.GoogleMeet && u_fb == "https://meet.google.com/aaa-bbbb-ccc"
+
+    let now: i64 = 1795626000
+    let t0 = now + 120
+    let t1 = t0 + 1800
+    let sc = ScheduleState.new()
+    let raw = "STATUS\tok\nEV\t$t0\t$t1\t0\t96\t165\t250\tWork\tDesign\tAgenda https://meet.google.com/\thttps://meet.google.com/aaa-bbbb-ccc\t\nEV\t$t0\t$t1\t0\t96\t165\t250\tWork\tEngineering\tAgenda https://meet.google.com/\thttps://meet.google.com/xyz-abcd-efg\t\n"
+    ScheduleState.parse_tsv(mut sc, raw, now)
+    assert sc.events.len() == 2
+    assert sc.events[0].video_url == "https://meet.google.com/aaa-bbbb-ccc"
+    assert sc.events[1].video_url == "https://meet.google.com/xyz-abcd-efg"
+    assert ScheduleState.join_ambiguous(sc, sc.events[0], now)
+
+    let same = ScheduleState.new()
+    let same_raw = "STATUS\tok\nEV\t$t0\t$t1\t0\t96\t165\t250\tWork\tDesign\t\thttps://meet.google.com/aaa-bbbb-ccc\t\nEV\t$t0\t$t1\t0\t96\t165\t250\tWork\tEngineering\t\thttps://meet.google.com/aaa-bbbb-ccc\t\n"
+    ScheduleState.parse_tsv(mut same, same_raw, now)
+    assert !ScheduleState.join_ambiguous(same, same.events[0], now)
+}
+
 test "schedule TSV parses permission status, events, relative badges, and day filtering" {
     let sc = ScheduleState.new()
     let now = 1795626000
@@ -510,4 +545,83 @@ test "schedule TSV strips trailing CR on CRLF status and event rows" {
     assert sc.events[0].notes == "https://meet.google.com/abc-defg-hij"
     assert sc.events[0].video_url == "https://meet.google.com/abc-defg-hij"
     assert sc.events[1].has_tz_offset && sc.events[1].tz_offset_s == -18000 && sc.events[1].end_tz_offset_s == -14400
+}
+
+priv fn sched_test_all_day(day_s: i64, move cal_name: str, move title: str) -> ScheduleEvent {
+    ScheduleEvent {
+        start_s: day_s, end_s: day_s + DT_DAY_S, all_day: true,
+        cal_name, title, location: "", url: "", notes: "",
+        video_provider: VideoProvider.None, video_url: "",
+    }
+}
+
+test "unrelated all-day events do not hide a contact birthday and refresh stays idempotent" {
+    let now_s = 1700000000
+    let day = dt_floor_div(now_s, DT_DAY_S) * DT_DAY_S
+    let ann = ContactEntry { full_name: "Ann", birthday: ContactBirthday { month: 11, day: 14 } }
+    for title in ["Yearly Review", "Annual Review", "Ann OOO", "Ann"] {
+        let sc = ScheduleState {
+            status: ScheduleStatus.Ready, horizon_days: 7,
+            events: [sched_test_all_day(day, "Work", title.clone())],
+        }
+        ScheduleState.apply_birthdays(mut sc, [ann.clone()], now_s, 0)
+        ScheduleState.apply_birthdays(mut sc, [ann.clone()], now_s, 0)
+        ScheduleState.rebuild_rows(mut sc, "", now_s, 0)
+        assert sc.rows.len() == 2
+        ScheduleState.rebuild_rows(mut sc, "birthday", now_s, 0)
+        assert sc.rows.len() == 1
+        assert sc.events[sc.rows[0].event_idx].is_birthday
+        assert sc.events[sc.rows[0].event_idx].title == "Ann's Birthday"
+    }
+}
+
+test "birthday dedupe matches whole names on birthday events and ignores partial or non-matching events" {
+    let now_s = 1700000000
+    let day = dt_floor_div(now_s, DT_DAY_S) * DT_DAY_S
+    let ann = ContactEntry { full_name: "Ann", birthday: ContactBirthday { month: 11, day: 14 } }
+
+    // Genuine same-day all-day birthday copies suppress the synthetic birthday.
+    let dups: Vec<(str, str)> = [
+        ("Personal", "Ann's Birthday"),
+        ("Birthdays", "Ann’s 30th Birthday"),
+        ("Birthdays", "Ann"),
+        ("Family Birthdays", "Ann (30)"),
+        ("Family", "Birthday: Ann"),
+        ("Personal", "Annual Review & Ann's Birthday"),
+    ]
+    for (cal, title) in dups {
+        let sc = ScheduleState {
+            status: ScheduleStatus.Ready, horizon_days: 7,
+            events: [sched_test_all_day(day, cal.clone(), title.clone())],
+        }
+        ScheduleState.apply_birthdays(mut sc, [ann.clone()], now_s, 0)
+        assert sc.events.len() == 1 && !sc.events[0].is_birthday
+    }
+
+    // Substring overlaps in birthday titles (including non-ASCII letters) keep the birthday.
+    let kept: Vec<(str, str, str)> = [
+        ("Ann", "Work", "Annual Birthday Bash"),
+        ("Ann", "Birthdays", "Anna's Birthday"),
+        ("Ann", "Birthdays", "Joann's Birthday"),
+        ("Ren", "Birthdays", "René's Birthday"),
+    ]
+    for (name, cal, title) in kept {
+        let c = ContactEntry { full_name: name.clone(), birthday: ContactBirthday { month: 11, day: 14 } }
+        let sc = ScheduleState {
+            status: ScheduleStatus.Ready, horizon_days: 7,
+            events: [sched_test_all_day(day, cal.clone(), title.clone())],
+        }
+        ScheduleState.apply_birthdays(mut sc, [c], now_s, 0)
+        assert sc.events.len() == 2
+        assert sc.events.any(|ev: ScheduleEvent| -> bool { ev.is_birthday })
+    }
+
+    // Timed same-day and next-day all-day birthday events do not suppress today's birthday.
+    let dinner = sched_test_meeting(now_s + 3600, now_s + 7200, "Ann's Birthday Dinner", "")
+    dinner.cal_name = "Personal"
+    let tomorrow = sched_test_all_day(day + DT_DAY_S, "Birthdays", "Ann's Birthday")
+    let sc = ScheduleState { status: ScheduleStatus.Ready, horizon_days: 7, events: [dinner, tomorrow] }
+    ScheduleState.apply_birthdays(mut sc, [ann], now_s, 0)
+    assert sc.events.len() == 3
+    assert sc.events.any(|ev: ScheduleEvent| -> bool { ev.is_birthday && ev.title == "Ann's Birthday" })
 }

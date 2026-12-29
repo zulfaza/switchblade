@@ -17,7 +17,12 @@ typedef struct {
     CGRect  displays[4];
     size_t  display_count;
     bool    read_fails;
+    bool    fail_set_pos;
+    int     fail_set_pos_call;
+    int     pos_calls;
     bool    fail_set_size;
+    int     fail_set_size_call;
+    int     size_calls;
     bool    drop_duplicate_size;
     bool    saw_size;
     CGSize  last_requested_size;
@@ -59,6 +64,10 @@ static bool fake_read_frame(void *ctx, CGPoint *out_pt, CGSize *out_sz) {
 static bool fake_set_pos(void *ctx, CGPoint pt) {
     FakeWin *f = (FakeWin *)ctx;
     fake_log(f, 'P');
+    f->pos_calls++;
+    if (f->fail_set_pos || (f->fail_set_pos_call > 0 && f->pos_calls == f->fail_set_pos_call)) {
+        return false;
+    }
     if (f->delay_first_pos_commit) {
         f->delay_first_pos_commit = false;
         f->async_pos_pending = true;
@@ -84,7 +93,10 @@ static bool fake_set_pos(void *ctx, CGPoint pt) {
 static bool fake_set_size(void *ctx, CGSize sz) {
     FakeWin *f = (FakeWin *)ctx;
     fake_log(f, 'S');
-    if (f->fail_set_size) return false;
+    f->size_calls++;
+    if (f->fail_set_size || (f->fail_set_size_call > 0 && f->size_calls == f->fail_set_size_call)) {
+        return false;
+    }
     if (f->drop_duplicate_size && f->saw_size
         && sz.width == f->last_requested_size.width && sz.height == f->last_requested_size.height) {
         return true;
@@ -189,10 +201,19 @@ static void test_display_lookup_and_order(void) {
     assert(sb_win_frame_write_order(right_r, max_r, true, CGRectZero) == SB_WIN_WRITE_POS_FIRST);
     assert(sb_win_frame_write_order(max_r, right_r, true, CGRectZero) == SB_WIN_WRITE_SIZE_FIRST);
 
-    // Cross-display moves always write size first (both growing and shrinking).
-    assert(sb_win_frame_write_order(right_r, CGRectMake(1440, 25, 2560, 1400), false, CGRectZero)
+    // Cross-display growth writes position first so the source display does not clamp the resize;
+    // shrinking and mixed-axis moves that fit neither intermediate write size first.
+    CGRect big_r = CGRectMake(1440, 25, 2560, 1400);
+    assert(sb_win_frame_write_order(right_r, big_r, false, CGRectZero) == SB_WIN_WRITE_POS_FIRST);
+    assert(sb_win_frame_write_order(big_r, max_r, false, CGRectZero) == SB_WIN_WRITE_SIZE_FIRST);
+    assert(sb_win_frame_write_order_for_displays(max_r, big_r, displays[1], displays[2])
+           == SB_WIN_WRITE_POS_FIRST);
+    assert(sb_win_frame_write_order_for_displays(big_r, max_r, displays[2], displays[1])
            == SB_WIN_WRITE_SIZE_FIRST);
-    assert(sb_win_frame_write_order(CGRectMake(1440, 25, 2560, 1400), max_r, false, CGRectZero)
+    CGRect portrait = CGRectMake(-1080, 0, 1080, 1920);
+    CGRect landscape = CGRectMake(0, 0, 1920, 1080);
+    assert(sb_win_frame_write_order_for_displays(
+               CGRectMake(0, 25, 1920, 600), CGRectMake(-1080, 25, 1000, 1200), landscape, portrait)
            == SB_WIN_WRITE_SIZE_FIRST);
 }
 
@@ -282,7 +303,7 @@ static void test_apply_tolerance_and_eui_and_errors(void) {
     assert(strcmp(eui_fail.log, "xPSP") == 0);
     assert(eui_fail.eui_set_calls == 1);
 
-    // Write failure returns false, skips retry, and still restores AXEnhancedUserInterface.
+    // Write failure returns false, reverts the partial position write, skips retry, and restores EUI.
     FakeWin sz_fail = {
         .frame = CGRectMake(720, 25, 720, 805),
         .eui = true,
@@ -291,6 +312,7 @@ static void test_apply_tolerance_and_eui_and_errors(void) {
     SbWinFrameIo io_sz_fail = make_io(&sz_fail);
     assert(!sb_win_apply_frame(&io_sz_fail, dst, &disp, 1u));
     assert(strcmp(sz_fail.log, "ePSPE") == 0);
+    assert(CGRectEqualToRect(sz_fail.frame, CGRectMake(720, 25, 720, 805)));
     assert(sz_fail.eui == true);
     assert(sz_fail.settle_calls == 0);
 
@@ -303,22 +325,114 @@ static void test_apply_tolerance_and_eui_and_errors(void) {
     assert(sb_win_apply_frame(&io_no_read, dst, &disp, 1u));
     assert(strcmp(no_read.log, "SPS") == 0);
     assert(no_read.settle_calls == 0);
+}
 
-    // Cross-display grow uses size -> position -> size and reaches the larger display's full size.
+static void test_apply_cross_display_duplicate_size(void) {
     CGRect pair[2] = { CGRectMake(0, 0, 1440, 900), CGRectMake(1440, 0, 2560, 1440) };
     CGRect big_dst = CGRectMake(1440, 25, 2560, 1400);
-    FakeWin cross = {
-        .frame = CGRectMake(720, 25, 720, 805),
+    CGRect starts[2] = { CGRectMake(720, 25, 720, 805), CGRectMake(0, 25, 1440, 805) };
+    for (size_t si = 0u; si < 2u; si++) {
+        for (int drop = 0; drop < 2; drop++) {
+            FakeWin cross = {
+                .frame = starts[si],
+                .has_clamp = true,
+                .clamp_to_active_display = true,
+                .displays = { pair[0], pair[1] },
+                .display_count = 2u,
+                .drop_duplicate_size = (drop != 0),
+            };
+            SbWinFrameIo io_cross = make_io(&cross);
+            assert(sb_win_apply_frame(&io_cross, big_dst, pair, 2u));
+            assert(strcmp(cross.log, "PSP") == 0);
+            assert(CGRectEqualToRect(cross.frame, big_dst));
+            assert(cross.settle_calls == 0);
+        }
+    }
+
+    // Cross-display shrink still uses size -> position -> size and reaches the smaller target.
+    CGRect small_dst = CGRectMake(0, 25, 1440, 805);
+    FakeWin shrink = {
+        .frame = big_dst,
         .has_clamp = true,
         .clamp_to_active_display = true,
         .displays = { pair[0], pair[1] },
         .display_count = 2u,
+        .drop_duplicate_size = true,
     };
-    SbWinFrameIo io_cross = make_io(&cross);
-    assert(sb_win_apply_frame(&io_cross, big_dst, pair, 2u));
-    assert(strcmp(cross.log, "SPS") == 0);
-    assert(CGRectEqualToRect(cross.frame, big_dst));
-    assert(cross.settle_calls == 0);
+    SbWinFrameIo io_shrink = make_io(&shrink);
+    assert(sb_win_apply_frame(&io_shrink, small_dst, pair, 2u));
+    assert(strcmp(shrink.log, "SPS") == 0);
+    assert(CGRectEqualToRect(shrink.frame, small_dst));
+
+    // Mixed-axis cross-display pre-shrinks to min(cur, dst) so dst.size is not dropped as a duplicate.
+    CGRect mixed_pair[2] = { CGRectMake(-1080, 0, 1080, 1920), CGRectMake(0, 0, 1920, 1080) };
+    CGRect mixed_dst = CGRectMake(-1080, 25, 1000, 1200);
+    FakeWin mixed = {
+        .frame = CGRectMake(0, 25, 1920, 600),
+        .has_clamp = true,
+        .clamp_to_active_display = true,
+        .displays = { mixed_pair[0], mixed_pair[1] },
+        .display_count = 2u,
+        .drop_duplicate_size = true,
+    };
+    SbWinFrameIo io_mixed = make_io(&mixed);
+    assert(sb_win_apply_frame(&io_mixed, mixed_dst, mixed_pair, 2u));
+    assert(strcmp(mixed.log, "SPS") == 0);
+    assert(CGRectEqualToRect(mixed.frame, mixed_dst));
+    assert(mixed.settle_calls == 0);
+}
+
+static void test_apply_partial_failure_reverts(void) {
+    CGRect disp = CGRectMake(0, 0, 1440, 900);
+    CGRect start = CGRectMake(100, 100, 640, 480);
+    CGRect right = CGRectMake(720, 25, 720, 805);
+    CGRect max_r = CGRectMake(0, 25, 1440, 805);
+
+    // POS_FIRST: failed resize reverts the moved origin back to start.
+    FakeWin f_sz = { .frame = start, .fail_set_size = true };
+    SbWinFrameIo io_sz = make_io(&f_sz);
+    assert(!sb_win_apply_frame(&io_sz, right, &disp, 1u));
+    assert(CGRectEqualToRect(f_sz.frame, start));
+
+    // Best-effort mode (non-strict single-window move) preserves the move for fixed-size windows.
+    FakeWin f_best = { .frame = start, .fail_set_size = true };
+    SbWinFrameIo io_best = make_io(&f_best);
+    assert(!sb_win_apply_frame_mode(&io_best, right, &disp, 1u, false));
+    assert(CGRectEqualToRect(f_best.frame, CGRectMake(720, 25, 640, 480)));
+
+    // POS_FIRST: second position write fails after resize -> reverts size then position.
+    FakeWin f_pos2 = {
+        .frame = right,
+        .clamp_bounds = disp,
+        .has_clamp = true,
+        .fail_set_pos_call = 2,
+    };
+    SbWinFrameIo io_pos2 = make_io(&f_pos2);
+    assert(!sb_win_apply_frame(&io_pos2, max_r, &disp, 1u));
+    assert(CGRectEqualToRect(f_pos2.frame, right));
+
+    // SIZE_FIRST: failed position write reverts the initial shrink.
+    FakeWin f_pos = { .frame = max_r, .clamp_bounds = disp, .has_clamp = true, .fail_set_pos = true };
+    SbWinFrameIo io_pos = make_io(&f_pos);
+    assert(!sb_win_apply_frame(&io_pos, right, &disp, 1u));
+    assert(CGRectEqualToRect(f_pos.frame, max_r));
+
+    // SIZE_FIRST: failed resize reverts the position write.
+    FakeWin f_s_sz = { .frame = max_r, .fail_set_size = true };
+    SbWinFrameIo io_s_sz = make_io(&f_s_sz);
+    assert(!sb_win_apply_frame(&io_s_sz, right, &disp, 1u));
+    assert(CGRectEqualToRect(f_s_sz.frame, max_r));
+
+    // SIZE_FIRST: second size write fails after move -> reverts position then size.
+    FakeWin f_sz2 = {
+        .frame = max_r,
+        .clamp_bounds = disp,
+        .has_clamp = true,
+        .fail_set_size_call = 2,
+    };
+    SbWinFrameIo io_sz2 = make_io(&f_sz2);
+    assert(!sb_win_apply_frame(&io_sz2, right, &disp, 1u));
+    assert(CGRectEqualToRect(f_sz2.frame, max_r));
 }
 
 int main(void) {
@@ -327,6 +441,8 @@ int main(void) {
     test_apply_maximize_to_right_half();
     test_apply_async_position_race_retries_once();
     test_apply_tolerance_and_eui_and_errors();
+    test_apply_cross_display_duplicate_size();
+    test_apply_partial_failure_reverts();
     printf("window_frame_write_test: PASSED\n");
     return 0;
 }

@@ -38,6 +38,8 @@ static uint64_t win_shell_open_uri(const wchar_t *uri) {
     return ((INT_PTR)rc > 32) ? 1u : 0u;
 }
 
+uint64_t switchblade_mac_set_animations(uint64_t on) { (void)on; return 0u; }
+
 uint64_t switchblade_mac_should_reduce_motion(void) {
     BOOL animations = TRUE;
     if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0)) return 0u;
@@ -70,6 +72,12 @@ static bool win_region_is_fahrenheit(const char *r) {
         if (strcmp(r, f_regions[i]) == 0) return true;
     }
     return false;
+}
+
+uint64_t switchblade_mac_number_region(uint8_t *buf, uint64_t cap) {
+    (void)buf;
+    (void)cap;
+    return 0u;
 }
 
 uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap) {

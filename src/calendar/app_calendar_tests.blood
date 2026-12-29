@@ -507,3 +507,81 @@ test "a backwards time range shows Check the time and disables save until fixed"
         assert event_element(event_snapshot(mut vs, st), "event:save").label == "Save Event"
     }
 }
+
+test "Create Event seeds trigger text only from an unstaged Root search" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+
+        // Unstaged Root search strips the calendar trigger into the draft.
+        let root = test_launcher(ViewMode.Root, true)
+        root.platform = Platform.MacOS
+        app_set_query_plain(mut root, "cal meeting")
+        app_run_system_action(mut root, mut vs, host, SystemAction.CreateEvent, 100)
+        assert root.mode is ViewMode.Root && root_has_staged_create_event(root)
+        assert root.query == "meeting"
+
+        // Re-staging while an argument chip is already active starts empty.
+        app_set_query_plain(mut root, "cal second")
+        app_stage_create_event(mut root, mut vs, host, 200)
+        assert root_has_staged_create_event(root) && root.query == ""
+
+        // Unrelated modes and Files scope never leak their filter into the draft.
+        for (mode, q) in [(ViewMode.Emoji, "cal meeting"), (ViewMode.Quicklinks, "new event planning")] {
+            let st = test_launcher(mode, true)
+            st.platform = Platform.MacOS
+            app_set_query_plain(mut st, q)
+            app_run_system_action(mut st, mut vs, host, SystemAction.CreateEvent, 300)
+            assert st.mode is ViewMode.Root && root_has_staged_create_event(st)
+            assert st.query == "" && st.rows.len() == 0
+        }
+
+        let files = test_launcher(ViewMode.Root, true)
+        files.platform = Platform.MacOS
+        files.scope = SearchScope.Files
+        app_set_query_plain(mut files, "cal meeting")
+        app_stage_create_event(mut files, mut vs, host, 400)
+        assert files.mode is ViewMode.Root && files.scope is SearchScope.Root
+        assert root_has_staged_create_event(files) && files.query == ""
+    }
+}
+
+priv layer CalTestBerlinClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let secs = dt_floor_div(t.ns, 1_000_000_000)
+        let berlin = DtZone { name: "Berlin", std_offset_s: 3600, rule: DtRule.Eu }
+        dt_offset_at(berlin, secs)
+    }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "Create Event preview keeps explicit ranges and shifts elapsed durations across DST" {
+    let now_s = days_from_civil(2027, 3, 15) * DT_DAY_S + 10 * 3600
+    let cet: i64 = 3600
+    provide { CalTestBerlinClock } {
+        let cases = [
+            ("Shift 2027-03-28 01:30-03:30", "01:30–03:30"),
+            ("Shift 2027-10-31 01:30-03:30", "01:30–03:30"),
+            ("Shift 2027-03-29 01:30-03:30", "01:30–03:30"),
+            ("Shift 2027-03-28 01:30 for 2h", "01:30–04:30"),
+            ("Shift 2027-10-31 01:30 for 2h", "01:30–02:30"),
+            ("Shift 2027-03-29 01:30 for 2h", "01:30–03:30"),
+        ]
+        for (q, want) in cases {
+            if parse_calendar_draft(q, now_s, cet) is .Some(d) {
+                let shift = calendar_end_dst_shift_min(d, now_s, cet)
+                assert calendar_time_label(d, shift) == want
+            } else {
+                assert false
+            }
+        }
+        // Synthetic caller offset that disagrees with Clock at now_s stays untouched.
+        if parse_calendar_draft("Shift 2027-03-28 01:30 for 2h", now_s, 0) is .Some(sp) {
+            assert calendar_end_dst_shift_min(sp, now_s, 0) == 0
+        } else {
+            assert false
+        }
+    }
+}
