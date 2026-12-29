@@ -180,4 +180,208 @@ static void test_uninstall_safety_gates(NSString *tmp_root) {
     SEC_CHECK(!uninstall_selection(plan, @"42\tbrew\t0", &strategy));
     SEC_CHECK(!uninstall_selection(plan, @"42\tzap\t0", &strategy));
     SEC_CHECK(uninstall_selection(plan, @"42\ttrash\t0", &strategy).count == 1);
+
+    // 6. Wrapped iOS app layout, symlink safety, UUID containers, and permission errors.
+    uninstall_ensure_init();
+    NSString *iosRoot = [prefix stringByAppendingPathComponent:@"ios-468"];
+    NSString *home = [iosRoot stringByAppendingPathComponent:@"home"];
+    NSString *containers = [home stringByAppendingPathComponent:@"Library/Containers"];
+    NSString *outside = [iosRoot stringByAppendingPathComponent:@"outside/Evil.app"];
+    SEC_CHECK([fm createDirectoryAtPath:containers withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([fm createDirectoryAtPath:outside withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *outsideInfo = [outside stringByAppendingPathComponent:@"Info.plist"];
+    SEC_CHECK([@{@"CFBundleIdentifier":@"com.example.sb468.evil"} writeToFile:outsideInfo atomically:YES]);
+
+    // Standard macOS app package still resolves Contents/Info.plist and skips UUID scan.
+    NSString *macBid = @"com.example.sb468.mac";
+    NSString *macApp = [iosRoot stringByAppendingPathComponent:@"Mac.app"];
+    NSString *macContents = [macApp stringByAppendingPathComponent:@"Contents"];
+    SEC_CHECK([fm createDirectoryAtPath:macContents withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *macInfo = [macContents stringByAppendingPathComponent:@"Info.plist"];
+    SEC_CHECK([@{@"CFBundleIdentifier":macBid} writeToFile:macInfo atomically:YES]);
+    bool isWrapped = true;
+    SEC_CHECK([uninstall_info_plist_path(macApp, &isWrapped) isEqual:macInfo] && !isWrapped);
+    SEC_CHECK([uninstall_bundle_id(macApp) isEqual:macBid]);
+
+    NSString *macUuid = @"11111111-2222-3333-4444-555555555555";
+    NSString *macUuidDir = [containers stringByAppendingPathComponent:macUuid];
+    SEC_CHECK([fm createDirectoryAtPath:macUuidDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([@{@"MCMMetadataIdentifier":macBid}
+        writeToFile:[macUuidDir stringByAppendingPathComponent:@".com.apple.containermanagerd.metadata.plist"] atomically:YES]);
+    NSString *macScan = uninstall_scan_in(macApp, 100, home);
+    SEC_CHECK([macScan containsString:@"META\tcom.example.sb468.mac\t"]);
+    SEC_CHECK(![macScan containsString:macUuid]);
+    SEC_CHECK(!uninstall_preflight(uninstall_plan, [NSIndexSet indexSetWithIndex:0], @"trash").length);
+
+    // Wrapped iOS app with distinct inner .app name (WrappedBundle -> Wrapper/Runner.app).
+    NSString *iosBid = @"com.example.sb468.ios";
+    NSString *iosApp = [iosRoot stringByAppendingPathComponent:@"Reader.app"];
+    NSString *iosWrapper = [iosApp stringByAppendingPathComponent:@"Wrapper"];
+    NSString *iosInner = [iosWrapper stringByAppendingPathComponent:@"Runner.app"];
+    SEC_CHECK([fm createDirectoryAtPath:iosInner withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *iosInfo = [iosInner stringByAppendingPathComponent:@"Info.plist"];
+    SEC_CHECK([@{@"CFBundleIdentifier":iosBid} writeToFile:iosInfo atomically:YES]);
+    SEC_CHECK([@{@"itemName":@"Reader"} writeToFile:[iosWrapper stringByAppendingPathComponent:@"iTunesMetadata.plist"] atomically:YES]);
+    NSString *iosLink = [iosApp stringByAppendingPathComponent:@"WrappedBundle"];
+    SEC_CHECK([fm createSymbolicLinkAtPath:iosLink withDestinationPath:@"Wrapper/Runner.app" error:nil]);
+
+    isWrapped = false;
+    SEC_CHECK([uninstall_info_plist_path(iosApp, &isWrapped) isEqual:iosInfo] && isWrapped);
+    SEC_CHECK([uninstall_bundle_id(iosApp) isEqual:iosBid]);
+
+    // UUID container matching: valid match, mismatch, non-UUID, symlink dir, symlink plist, oversized plist.
+    NSString *iosUuid = @"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    NSString *iosUuidDir = [containers stringByAppendingPathComponent:iosUuid];
+    NSString *iosMeta = [iosUuidDir stringByAppendingPathComponent:@".com.apple.containermanagerd.metadata.plist"];
+    SEC_CHECK([fm createDirectoryAtPath:iosUuidDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([@{@"MCMMetadataIdentifier":iosBid} writeToFile:iosMeta atomically:YES]);
+    SEC_CHECK(uninstall_container_matches_id(iosUuidDir, iosUuid, iosBid));
+    SEC_CHECK(!uninstall_container_matches_id(iosUuidDir, iosUuid, @"com.example.sb468.other"));
+    SEC_CHECK(!uninstall_container_matches_id(iosUuidDir, @"not-a-uuid", iosBid));
+
+    NSString *linkUuid = @"BBBBBBBB-BBBB-CCCC-DDDD-EEEEEEEEEEEE";
+    NSString *linkUuidDir = [containers stringByAppendingPathComponent:linkUuid];
+    SEC_CHECK([fm createSymbolicLinkAtPath:linkUuidDir withDestinationPath:iosUuidDir error:nil]);
+    SEC_CHECK(!uninstall_container_matches_id(linkUuidDir, linkUuid, iosBid));
+
+    NSString *metaLinkUuidDir = [containers stringByAppendingPathComponent:@"CCCCCCCC-BBBB-CCCC-DDDD-EEEEEEEEEEEE"];
+    SEC_CHECK([fm createDirectoryAtPath:metaLinkUuidDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([fm createSymbolicLinkAtPath:[metaLinkUuidDir stringByAppendingPathComponent:@".com.apple.containermanagerd.metadata.plist"]
+                       withDestinationPath:iosMeta error:nil]);
+    SEC_CHECK(!uninstall_container_matches_id(metaLinkUuidDir, metaLinkUuidDir.lastPathComponent, iosBid));
+
+    NSString *bigUuidDir = [containers stringByAppendingPathComponent:@"DDDDDDDD-BBBB-CCCC-DDDD-EEEEEEEEEEEE"];
+    SEC_CHECK([fm createDirectoryAtPath:bigUuidDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([[NSMutableData dataWithLength:UNINSTALL_MAX_CONTAINER_META + 1]
+        writeToFile:[bigUuidDir stringByAppendingPathComponent:@".com.apple.containermanagerd.metadata.plist"] atomically:YES]);
+    SEC_CHECK(!uninstall_container_matches_id(bigUuidDir, bigUuidDir.lastPathComponent, iosBid));
+
+    NSString *iosScan = uninstall_scan_in(iosApp, 101, home);
+    SEC_CHECK([iosScan containsString:@"META\tcom.example.sb468.ios\t"]);
+    SEC_CHECK([iosScan containsString:[@"/Library/Containers/" stringByAppendingString:iosUuid]]);
+    SBUninstallPlan *iosPlan = uninstall_plan;
+    SEC_CHECK(iosPlan && iosPlan.wrapped && iosPlan.rows.count == 2);
+    SEC_CHECK([iosPlan.rows[1][@"kind"] isEqual:@"Containers"] && [iosPlan.rows[1][@"path"] isEqual:iosUuidDir]);
+    SEC_CHECK(!uninstall_preflight(iosPlan, [NSIndexSet indexSetWithIndex:0], @"trash").length);
+
+    // Direct ~/Library/Containers/<id> takes precedence over UUID fallback.
+    NSString *directDir = [containers stringByAppendingPathComponent:iosBid];
+    SEC_CHECK([fm createDirectoryAtPath:directDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *directScan = uninstall_scan_in(iosApp, 102, home);
+    SEC_CHECK([directScan containsString:[@"/Library/Containers/" stringByAppendingString:iosBid]]);
+    SEC_CHECK(![directScan containsString:iosUuid]);
+
+    // Preflight rejects a modified Info.plist and a retargeted WrappedBundle.
+    SBUninstallPlan *guardPlan = uninstall_plan;
+    SEC_CHECK(([@{@"CFBundleIdentifier":iosBid, @"CFBundleVersion":@"2"} writeToFile:iosInfo atomically:NO]));
+    SEC_CHECK(uninstall_preflight(guardPlan, [NSIndexSet indexSetWithIndex:0], @"trash").length > 0);
+    (void)uninstall_scan_in(iosApp, 103, home);
+    guardPlan = uninstall_plan;
+    NSString *otherInner = [iosWrapper stringByAppendingPathComponent:@"Other.app"];
+    SEC_CHECK([fm createDirectoryAtPath:otherInner withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([@{@"CFBundleIdentifier":iosBid} writeToFile:[otherInner stringByAppendingPathComponent:@"Info.plist"] atomically:YES]);
+    SEC_CHECK([fm removeItemAtPath:iosLink error:nil]);
+    SEC_CHECK([fm createSymbolicLinkAtPath:iosLink withDestinationPath:@"Wrapper/Other.app" error:nil]);
+    SEC_CHECK(uninstall_preflight(guardPlan, [NSIndexSet indexSetWithIndex:0], @"trash").length > 0);
+
+    // Non-writable App Store and standard apps return a clear Finder message in preflight.
+    if (geteuid() != 0) {
+        SEC_CHECK(chmod(iosApp.fileSystemRepresentation, 0555) == 0);
+        (void)uninstall_scan_in(iosApp, 104, home);
+        SEC_CHECK(!uninstall_app_is_writable(iosApp));
+        NSString *masMsg = uninstall_preflight(uninstall_plan, [NSIndexSet indexSetWithIndex:0], @"trash");
+        SEC_CHECK([masMsg isEqual:@"App Store apps can’t be removed here. Remove this app in Finder."]);
+        SEC_CHECK(chmod(iosApp.fileSystemRepresentation, 0755) == 0);
+
+        SEC_CHECK(chmod(macApp.fileSystemRepresentation, 0555) == 0);
+        (void)uninstall_scan_in(macApp, 105, home);
+        NSString *roMsg = uninstall_preflight(uninstall_plan, [NSIndexSet indexSetWithIndex:0], @"trash");
+        SEC_CHECK([roMsg isEqual:@"Permission denied for this app. Remove it in Finder."]);
+        SEC_CHECK(chmod(macApp.fileSystemRepresentation, 0755) == 0);
+
+        NSString *receiptDir = [macContents stringByAppendingPathComponent:@"_MASReceipt"];
+        SEC_CHECK([fm createDirectoryAtPath:receiptDir withIntermediateDirectories:YES attributes:nil error:nil]);
+        SEC_CHECK([@"r" writeToFile:[receiptDir stringByAppendingPathComponent:@"receipt"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        SEC_CHECK([uninstall_app_permission_message(macApp) isEqual:@"App Store apps can’t be removed here. Remove this app in Finder."]);
+        SEC_CHECK([uninstall_app_permission_message(@"/System") isEqual:@"This app is owned by an administrator. Remove it in Finder."]);
+    }
+    NSError *afpErr = [NSError errorWithDomain:NSOSStatusErrorDomain code:-5000 userInfo:nil];
+    NSError *wrappedErr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError
+                                          userInfo:@{NSUnderlyingErrorKey:afpErr}];
+    SEC_CHECK(uninstall_is_permission_error([NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil]));
+    SEC_CHECK(uninstall_is_permission_error([NSError errorWithDomain:NSPOSIXErrorDomain code:EACCES userInfo:nil]));
+    SEC_CHECK(uninstall_is_permission_error([NSError errorWithDomain:NSPOSIXErrorDomain code:EPERM userInfo:nil]));
+    SEC_CHECK(uninstall_is_permission_error(wrappedErr));
+    SEC_CHECK(!uninstall_is_permission_error([NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil]));
+
+    // Adversarial WrappedBundle links, symlinked Wrapper, symlinked Info.plist, and bad Contents/.
+    NSArray<NSString *> *badTargets = @[
+        outside,
+        @"../outside/Evil.app",
+        @"Wrapper/../Wrapper/Good.app",
+        @"Wrapper/Sub/Good.app",
+        @"Wrapper/Plain",
+        @"Wrapper/.app",
+        @"Wrapper/Escape.app",
+    ];
+    for (NSUInteger i = 0; i < badTargets.count; i++) {
+        NSString *bad = [iosRoot stringByAppendingPathComponent:[NSString stringWithFormat:@"Bad%lu.app", (unsigned long)i]];
+        NSString *bw = [bad stringByAppendingPathComponent:@"Wrapper"];
+        for (NSString *sub in @[@"Good.app", @"Sub/Good.app", @"Plain", @".app"]) {
+            NSString *d = [bw stringByAppendingPathComponent:sub];
+            SEC_CHECK([fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]);
+            SEC_CHECK([@{@"CFBundleIdentifier":iosBid} writeToFile:[d stringByAppendingPathComponent:@"Info.plist"] atomically:YES]);
+        }
+        SEC_CHECK([fm createSymbolicLinkAtPath:[bw stringByAppendingPathComponent:@"Escape.app"]
+                           withDestinationPath:@"../../outside/Evil.app" error:nil]);
+        SEC_CHECK([fm createSymbolicLinkAtPath:[bad stringByAppendingPathComponent:@"WrappedBundle"]
+                           withDestinationPath:badTargets[i] error:nil]);
+        SEC_CHECK(!uninstall_info_plist_path(bad, NULL));
+        SEC_CHECK(!uninstall_bundle_id(bad));
+        SEC_CHECK([uninstall_scan_in(bad, 200 + i, home) containsString:@"ERROR\tCouldn’t verify"]);
+    }
+
+    // Wrapper itself as a symlink is rejected.
+    NSString *symWrap = [iosRoot stringByAppendingPathComponent:@"SymWrap.app"];
+    SEC_CHECK([fm createDirectoryAtPath:symWrap withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([fm createSymbolicLinkAtPath:[symWrap stringByAppendingPathComponent:@"Wrapper"]
+                       withDestinationPath:outside.stringByDeletingLastPathComponent error:nil]);
+    SEC_CHECK([fm createSymbolicLinkAtPath:[symWrap stringByAppendingPathComponent:@"WrappedBundle"]
+                       withDestinationPath:@"Wrapper/Evil.app" error:nil]);
+    SEC_CHECK(!uninstall_bundle_id(symWrap));
+
+    // WrappedBundle as a real directory (not a symlink) is rejected.
+    NSString *dirWrap = [iosRoot stringByAppendingPathComponent:@"DirWrap.app"];
+    SEC_CHECK([fm createDirectoryAtPath:[dirWrap stringByAppendingPathComponent:@"Wrapper"] withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([fm createDirectoryAtPath:[dirWrap stringByAppendingPathComponent:@"WrappedBundle"] withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([@{@"CFBundleIdentifier":iosBid} writeToFile:[dirWrap stringByAppendingPathComponent:@"WrappedBundle/Info.plist"] atomically:YES]);
+    SEC_CHECK(!uninstall_bundle_id(dirWrap));
+
+    // Symlinked Info.plist inside Wrapper/Foo.app is rejected.
+    NSString *symInfo = [iosRoot stringByAppendingPathComponent:@"SymInfo.app"];
+    NSString *symInfoInner = [symInfo stringByAppendingPathComponent:@"Wrapper/Foo.app"];
+    SEC_CHECK([fm createDirectoryAtPath:symInfoInner withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([fm createSymbolicLinkAtPath:[symInfoInner stringByAppendingPathComponent:@"Info.plist"]
+                       withDestinationPath:outsideInfo error:nil]);
+    SEC_CHECK([fm createSymbolicLinkAtPath:[symInfo stringByAppendingPathComponent:@"WrappedBundle"]
+                       withDestinationPath:@"Wrapper/Foo.app" error:nil]);
+    SEC_CHECK(!uninstall_bundle_id(symInfo));
+
+    // Empty Contents/ does not fall back to WrappedBundle.
+    SEC_CHECK([fm createDirectoryAtPath:[iosApp stringByAppendingPathComponent:@"Contents"] withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK(!uninstall_bundle_id(iosApp));
+
+    // Missing Info.plist, invalid CFBundleIdentifier, and self identifier are rejected.
+    NSString *badId = [iosRoot stringByAppendingPathComponent:@"BadId.app"];
+    NSString *badIdInner = [badId stringByAppendingPathComponent:@"Wrapper/BadId.app"];
+    NSString *badIdInfo = [badIdInner stringByAppendingPathComponent:@"Info.plist"];
+    SEC_CHECK([fm createDirectoryAtPath:badIdInner withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([fm createSymbolicLinkAtPath:[badId stringByAppendingPathComponent:@"WrappedBundle"]
+                       withDestinationPath:@"Wrapper/BadId.app" error:nil]);
+    SEC_CHECK(!uninstall_bundle_id(badId));
+    for (id val in @[@"bad", @"a.b", @"com.example/bad", @"anomaly.switchblade", @123]) {
+        SEC_CHECK([@{@"CFBundleIdentifier":val} writeToFile:badIdInfo atomically:YES]);
+        SEC_CHECK(!uninstall_bundle_id(badId));
+    }
+    uninstall_plan = nil;
 }

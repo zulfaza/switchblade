@@ -210,12 +210,48 @@ static bool sys_probe_safe_image_dims(NSData *data, NSInteger *out_w, NSInteger 
     return true;
 }
 
-static NSData *sys_encode_first_frame_png(NSData *src_data) {
+static int sys_image_source_orientation(CGImageSourceRef src, CFDictionaryRef opts) {
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, opts);
+    if (!props) return 1;
+    CFTypeRef ref = CFDictionaryGetValue(props, kCGImagePropertyOrientation);
+    if (!ref) {
+        CFTypeRef tiff = CFDictionaryGetValue(props, kCGImagePropertyTIFFDictionary);
+        if (tiff && CFGetTypeID(tiff) == CFDictionaryGetTypeID()) {
+            ref = CFDictionaryGetValue((CFDictionaryRef)tiff, kCGImagePropertyTIFFOrientation);
+        }
+    }
+    int orient = 1;
+    if (ref && CFGetTypeID(ref) == CFNumberGetTypeID()) {
+        int val = 1;
+        if (CFNumberGetValue((CFNumberRef)ref, kCFNumberIntType, &val) && val >= 1 && val <= 8) {
+            orient = val;
+        }
+    }
+    CFRelease(props);
+    return orient;
+}
+
+static NSData *sys_encode_first_frame_png(NSData *src_data, NSInteger *out_w, NSInteger *out_h) {
     if (!src_data || src_data.length == 0) return nil;
     NSDictionary *opts = @{ (__bridge NSString *)kCGImageSourceShouldCache: @NO };
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)src_data, (__bridge CFDictionaryRef)opts);
     if (!src) return nil;
-    CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    // Bake EXIF/TIFF orientations 2-8 into the decoded pixels so the stored PNG stays upright in
+    // history and on re-copy; decode orientation 1 directly to keep existing output unchanged.
+    int orient = sys_image_source_orientation(src, (__bridge CFDictionaryRef)opts);
+    CGImageRef cg = NULL;
+    if (orient >= 2 && orient <= 8) {
+        NSDictionary *thumb_opts = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(CLIP_IMG_MAX_SIDE_PX),
+            (__bridge NSString *)kCGImageSourceShouldCache: @NO,
+            (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @NO,
+        };
+        cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumb_opts);
+    } else {
+        cg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    }
     CFRelease(src);
     if (!cg) return nil;
     size_t iw = CGImageGetWidth(cg);
@@ -229,7 +265,10 @@ static NSData *sys_encode_first_frame_png(NSData *src_data) {
     }
     NSData *png = g2_encode_cgimage(cg, (__bridge CFStringRef)UTTypePNG.identifier);
     CGImageRelease(cg);
-    return png.length > 0 ? png : nil;
+    if (png.length == 0) return nil;
+    if (out_w) *out_w = (NSInteger)iw;
+    if (out_h) *out_h = (NSInteger)ih;
+    return png;
 }
 
 uint64_t gui2_sys_save_pasteboard_image(
@@ -249,10 +288,10 @@ uint64_t gui2_sys_save_pasteboard_image(
     bool is_png = false;
     if (png_data) {
         if (!sys_probe_safe_image_dims(png_data, &pw, &ph, &is_png)) return 0;
-        if (!is_png) png_data = sys_encode_first_frame_png(png_data);
+        if (!is_png) png_data = sys_encode_first_frame_png(png_data, &pw, &ph);
     } else if (tiff_data) {
         if (!sys_probe_safe_image_dims(tiff_data, &pw, &ph, &is_png)) return 0;
-        png_data = sys_encode_first_frame_png(tiff_data);
+        png_data = sys_encode_first_frame_png(tiff_data, &pw, &ph);
     }
     if (!png_data || png_data.length == 0 || png_data.length > CLIP_IMG_MAX_COMPRESSED_BYTES) return 0;
     if (pw <= 0 || ph <= 0) return 0;

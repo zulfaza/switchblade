@@ -225,7 +225,7 @@ static void test_wayland_secret(const char *root) {
     CHECK(switchblade_mac_clipboard_set_secret((const uint8_t *)"top-secret!", 11) == 1u);
     CHECK(wait_for_file(logp, 1000));
     read_file_str(logp, out, sizeof(out));
-    CHECK(strcmp(out, "ARGS:--sensitive\nDATA:top-secret!") == 0);
+    CHECK(strcmp(out, "ARGS:--sensitive --type text/plain;charset=utf-8\nDATA:top-secret!") == 0);
     unlink(logp);
     printf("PASS test_wayland_secret\n");
 }
