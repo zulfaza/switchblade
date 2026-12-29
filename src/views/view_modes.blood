@@ -2,29 +2,12 @@
 /// each with the rects its controls draw and hit-test through.
 namespace switchblade
 
-priv const EMOJI_COLS: u64 = 8
-/// 8 × 85.5 + 7 × 6 = 726 = PANEL_W - 2 × INSET_OUTER (flush with Root's 12 pt outer edge).
-priv const EMOJI_TILE_W: f32 = 85.5
-priv const EMOJI_TILE_H: f32 = 66.0
 priv const EMOJI_GAP: f32 = 6.0
 priv const EMOJI_GRID_X: f32 = INSET_OUTER
 
 /// The row text spine under the name `view_link_card.blood` still reads: `ROW_TEXT_X` is the one
 /// constant every row title starts from.
 priv const PROC_TITLE_X: f32 = ROW_TEXT_X
-
-/// The emoji grid, scrolled by tile row from `LIST_TOP` down to `LIST_BOTTOM`: `count` is the number
-/// of emoji hits. The selected emoji's name and category live in the footer.
-@budget(max_heap_allocs: 0)
-priv fn emoji_list_viewport_ex(count: u64, has_draft: bool) -> ListViewport {
-    let top = if has_draft { EMOJI_DRAFT_LIST_TOP } else { LIST_TOP }
-    ListViewport.standard_ex(top, (count + EMOJI_COLS - 1) / EMOJI_COLS, row_h: EMOJI_TILE_H + EMOJI_GAP, tail_gap: EMOJI_GAP)
-}
-
-@budget(max_heap_allocs: 0)
-priv fn emoji_list_viewport(count: u64) -> ListViewport {
-    emoji_list_viewport_ex(count, false)
-}
 
 /// The label in the Camera view's bottom-left pill: the toast while one shows, else the active camera.
 priv fn cam_device_label(cam: CameraState, toast: str) -> str {
@@ -86,11 +69,6 @@ priv fn cam_scan_pill_rect() -> ui.Rect {
 @budget(max_heap_allocs: 0)
 priv fn hit_test_camera_scan_pill(px: f32, py: f32) -> bool {
     hit_test_rect(cam_scan_pill_rect(), 2.0, px, py)
-}
-
-/// Hit-test an emoji tile in the flat grid at scroll `scroll_y`, shifted down when the draft strip is open.
-priv fn hit_test_emoji_tile(px: f32, py: f32, scroll_y: f32, count: u64, has_draft: bool) -> Option<u64> {
-    hit_test_emoji_tile_sectioned(px, py, scroll_y, count, has_draft, 0)
 }
 
 /// Render the Processes & Listening Ports view with live CPU/RAM/port badges and SIGTERM / SIGKILL controls.
@@ -155,7 +133,8 @@ priv fn render_emoji_view(
     mut vs: LauncherViewState,
     catalog: Vec<EmojiEntry>,
     hits: Vec<EmojiHit>,
-    fav_count: u64,
+    grid: EmojiGrid,
+    category: Option<EmojiCategory>,
     query: str,
     query_w_pt: f32,
     query_sel_all: bool,
@@ -169,7 +148,10 @@ priv fn render_emoji_view(
 ) needs { TextMeasure } {
     let cnt = hits.len()
     let drafting = draft.active
-    view_emit_mode_header(mut vs, query, query_w_pt, if drafting { "Add emoji…" } else { "Search emoji…" }, 0.0, SearchInputOptions { sel_all: query_sel_all, hide_caret: actions.open }, full_clip)
+    view_emit_mode_header(mut vs, query, query_w_pt, if drafting { "Add emoji…" } else { "Search emoji…" }, if category is .Some { EMOJI_CATEGORY_PILL_W } else { 0.0 }, SearchInputOptions { sel_all: query_sel_all, hide_caret: actions.open }, full_clip)
+    if category is .Some(c) {
+        view_emit_header_pill(mut vs, emoji_category_pill_rect(), HeaderPill { label: emoji_category_plural(c), shortcut: "⌘0", fill: GlassTone.ChipActive, ink: Ink.Accent }, full_clip)
+    }
     if drafting { view_emit_emoji_draft_bar(mut vs, draft, full_clip) }
     let run_len = if cnt == 0 { emoji_only_cluster_count(query) } else { 0 }
     let run_cap = if drafting { EmojiDraftState.remaining(draft) } else { EMOJI_COMBO_MAX_GLYPHS }
@@ -199,30 +181,29 @@ priv fn render_emoji_view(
         let es = EmptyState { symbol: "face.smiling", headline: "No matching emoji", message: "Try another keyword or clear your filter" }
         view_emit_empty_state(mut vs, es, full_clip)
     } else {
-        let fav = std.num.min(fav_count, cnt)
-        let lv = emoji_list_viewport_sectioned(cnt, drafting, fav)
+        let lv = emoji_list_viewport(grid)
         let grid_clip = lv.clip(scroll_y, 0.0, PANEL_W)
         view_emit_list_sections(mut vs, lv, scroll_y, grid_clip)
         for row: u64 in lv.first_row(scroll_y)..lv.end_row(scroll_y) {
-            for col: u64 in 0..EMOJI_COLS {
-                let idx = emoji_tile_at(row, col, cnt, fav) ?? break ()
+            for col: u64 in 0..grid.size.cols() {
+                let idx = emoji_tile_at(grid, row, col) ?? break ()
                 let is_sel = idx == selected
-                let tile = emoji_tile_rect(lv, scroll_y, row, col)
+                let tile = emoji_tile_rect(grid.size, lv, scroll_y, row, col)
                 if is_sel {
                     view_box(mut vs, tile, grid_clip, RADIUS_INNER, RULE_W, view_glass_themed(vs.th, GlassTone.Control), view_glass_themed(vs.th, GlassTone.ControlRim))
                     view_emit_selection_surface(mut vs, glass, tile, RADIUS_INNER, grid_clip)
-                } else if emoji_tile_is_hovered(mut vs, tile, lv, idx, is_sel, actions.open, fav > 0) {
+                } else if emoji_tile_is_hovered(mut vs, tile, lv, idx, is_sel, actions.open, grid.fav > 0) {
                     view_emit_hover_surface(mut vs, tile, RADIUS_INNER, grid_clip)
                 }
                 let em = catalog[hits[idx].emoji_idx]
-                let glyph_rect = tile.offset((EMOJI_TILE_W - 46.0) * 0.5, 10.0).with_w(46.0).with_h(46.0)
+                let glyph_rect = grid.size.glyph_rect(tile)
                 if em.category == EmojiCategory.Combos {
                     let run_r = tile.inset_xy(6.0, 10.0)
-                    view_emit_emoji_run(mut vs, run_r, grid_clip, em.shown, emoji_run_pt(emoji_clusters(em.shown).len(), run_r.w, 36.0), ICON_EMOJI)
+                    view_emit_emoji_run(mut vs, run_r, grid_clip, em.shown, emoji_run_pt(emoji_clusters(em.shown).len(), run_r.w, grid.size.glyph_pt()), ICON_EMOJI)
                 } else if emoji_category_is_monochrome(em.category) {
-                    view_ink_text(mut vs, glyph_rect, grid_clip, em.shown, 24.0, 0, 1, if is_sel { Ink.Title } else { Ink.Text }, if is_sel { State.Selected } else { State.Rest })
+                    view_ink_text(mut vs, glyph_rect, grid_clip, em.shown, grid.size.glyph_pt() * 2.0 / 3.0, 0, 1, if is_sel { Ink.Title } else { Ink.Text }, if is_sel { State.Selected } else { State.Rest })
                 } else {
-                    view_emit_icon(mut vs, glyph_rect, grid_clip, em.shown, ICON_EMOJI, 0, 36.0, IconTint.Native)
+                    view_emit_icon(mut vs, glyph_rect, grid_clip, em.shown, ICON_EMOJI, 0, grid.size.glyph_pt(), IconTint.Native)
                 }
             }
         }
