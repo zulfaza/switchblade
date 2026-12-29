@@ -1,0 +1,274 @@
+/// Settings › General › Number Format: how the calculator reads and shows numbers. Evaluators always
+/// work on English spelling, so a regional query becomes English first (`NumberStyle.canonical`) and the
+/// answer is spelled for the region last (`NumberStyle.localized`).
+namespace switchblade
+
+/// `Plain` adds no digit groups of its own; `System` follows Language & Region; `English` is `1,234.5`.
+@derive(Eq, Copy)
+pub enum NumberFormat { Plain, System, English }
+
+/// The marks around digits: `group` is "" for a region without one, and `lakh` groups as `12,34,567`.
+pub struct NumberMarks {
+    pub decimal_comma: bool = false
+    pub group: str = ","
+    pub lakh: bool = false
+}
+
+pub enum NumberStyle { Plain, Marked(NumberMarks) }
+
+/// `group` writes digit groups; `arguments` turns the commas between arguments into `;` where the
+/// comma is the decimal mark.
+@derive(Copy)
+pub struct NumberTextOptions {
+    pub group: bool = true
+    pub arguments: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NumberFormat.ix(f: NumberFormat) -> u64 {
+    match f { .Plain => 0, .System => 1, .English => 2 }
+}
+
+/// The format saved as `i`; anything unknown is Plain.
+@budget(max_heap_allocs: 0)
+pub fn NumberFormat.from_ix(i: u64) -> NumberFormat {
+    match i { 1 => .System, 2 => .English, _ => .Plain }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NumberFormat.label(f: NumberFormat) -> str {
+    match f { .Plain => "Plain", .System => "System", .English => "English" }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn NumberFormat.slug(f: NumberFormat) -> str {
+    match f { .Plain => "plain", .System => "system", .English => "english" }
+}
+
+/// The next format in Plain, System, English order, or the previous one, wrapping.
+@budget(max_heap_allocs: 0)
+pub fn NumberFormat.step(f: NumberFormat, forward: bool) -> NumberFormat {
+    NumberFormat.from_ix((f.ix() + (if forward { 1 } else { 2 })) % 3)
+}
+
+/// The style `f` gives where the host reports `raw` as `DECIMAL<TAB>GROUP<TAB>SECOND_GROUP_SIZE<TAB>CURRENCY`.
+pub fn NumberFormat.style(f: NumberFormat, raw: str) -> NumberStyle {
+    match f {
+        .Plain => NumberStyle.Plain
+        .System => NumberStyle.Marked(number_region_marks(raw) ?? NumberMarks {})
+        .English => NumberStyle.Marked(NumberMarks {})
+    }
+}
+
+priv fn number_region_marks(raw: str) -> Option<NumberMarks> {
+    let cols = std.text.split(raw, "\t")
+    if cols.len() < 3 || (cols[0] != "." && cols[0] != ",") || cols[0] == cols[1] { return .None }
+    let group = cols[1].clone()
+    let known = match cols[1] { "" | "." | "," | "'" | "’" | "\u{a0}" | "\u{202f}" => true, _ => false }
+    if !known { return .None }
+    let decimal_comma = cols[0] == ","
+    let lakh = !decimal_comma && group == "," && cols[2] == "2"
+    .Some(NumberMarks { decimal_comma, group, lakh })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn number_is_digit_at(s: str, i: u64) -> bool {
+    i < s.len() && std.text.is_ascii_digit(s.byte(i))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn number_is_word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 0x80
+}
+
+/// The bytes of the group mark at `i`, or 0. A region that groups with one no-break space reads both.
+priv fn number_group_len_at(s: str, i: u64, marks: NumberMarks) -> u64 {
+    if marks.group.len() == 0 || i >= s.len() { return 0 }
+    let spaces = marks.group == "\u{a0}" || marks.group == "\u{202f}"
+    let forms: Vec<str> = if spaces { ["\u{a0}", "\u{202f}"] } else { [marks.group.clone()] }
+    for form in forms {
+        if std.text.find_sub_in(s, i, std.num.min(i + form.len(), s.len()), form) is .Some(_) { return form.len() }
+    } else { 0 }
+}
+
+/// One typed number: its digits with an English decimal point, or `.None` when its marks are not valid
+/// in the region, such as `1.5` where the point groups thousands.
+priv fn number_run_canonical(run: str, marks: NumberMarks) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(run.len())
+    let decimal = if marks.decimal_comma { ',' } else { '.' }
+    let i: u64 = 0
+    let since: u64 = 0
+    let grouped = false
+    let fraction = false
+    let points: u64 = 0
+    let valid = true
+    while i < run.len() {
+        let b = run.byte(i)
+        if b == '.' { points = points + 1 }
+        let mark = number_group_len_at(run, i, marks)
+        if std.text.is_ascii_digit(b) {
+            out.push_byte(b)
+            since = since + 1
+            i = i + 1
+        } else if mark > 0 {
+            valid = valid && !fraction && since > 0 && (if grouped { since == 3 } else { since <= 3 })
+            grouped = true
+            since = 0
+            i = i + mark
+        } else {
+            let closes_group = !grouped || since == 3
+            valid = valid && !fraction && closes_group && (b == decimal || b == '.')
+            fraction = true
+            since = 0
+            out.push_byte('.')
+            i = i + 1
+        }
+    }
+    if grouped && !fraction && since != 3 { valid = false }
+    if valid { return .Some(bytes_into_str(out)) }
+    if points >= 2 && !run.contains(",") { .Some(run.clone()) } else { .None }
+}
+
+/// Whether `run` is grouped in lakhs: up to two digits, then pairs, then three (`12,34,567`).
+priv fn number_is_lakh_grouped(run: str) -> bool {
+    let groups = std.text.split(run, ",")
+    let last = groups.len() - 1
+    if last < 2 || groups[0].len() > 2 { return false }
+    for i: u64 in 1..groups.len() {
+        if groups[i].len() != (if i == last { 3 } else { 2 }) { break false }
+    } else { true }
+}
+
+/// `query` with the commas of each lakh-grouped number removed; other commas stay, also those between the
+/// arguments of a call.
+priv fn number_ungroup_lakhs(query: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(query.len())
+    let calls: Vec<bool> = []
+    let i: u64 = 0
+    while i < query.len() {
+        if query.byte(i) == '(' { calls.push(calc_opens_arguments(query, i)) }
+        if query.byte(i) == ')' { let _ = calls.pop() ?? false }
+        let end = i
+        while number_is_digit_at(query, end) || (end > i && end < query.len() && query.byte(end) == ',' && number_is_digit_at(query, end + 1)) { end = end + 1 }
+        if end == i {
+            out.push_byte(query.byte(i))
+            i = i + 1
+            continue
+        }
+        let grouped = number_is_lakh_grouped(query[i..end]) && !(calls.len() > 0 && calls[calls.len() - 1])
+        for j: u64 in i..end {
+            if !grouped || query.byte(j) != ',' { out.push_byte(query.byte(j)) }
+        }
+        i = end
+    }
+    bytes_into_str(out)
+}
+
+/// `query` in English spelling, or `.None` when a number in it cannot be read in this style. Clock
+/// parts (`14:30:05.5`) and dotted dates (`17.2.26`) stay as typed.
+pub fn NumberStyle.canonical(style: NumberStyle, query: str) -> Option<str> {
+    let marks = match style {
+        .Plain => return .Some(query.clone())
+        .Marked(m) => m
+    }
+    if marks.lakh { return .Some(number_ungroup_lakhs(query)) }
+    if !marks.decimal_comma && (marks.group == "," || marks.group == "") { return .Some(query.clone()) }
+    let out = std.bytes.Bytes.with_capacity(query.len() + 4)
+    let i: u64 = 0
+    while i < query.len() {
+        let b = query.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            let opens_fraction = marks.decimal_comma && b == ',' && number_is_digit_at(query, i + 1)
+                && (i == 0 || !(number_is_word_byte(query.byte(i - 1)) || query.byte(i - 1) == ')'))
+            if opens_fraction { out.push_byte('.') } else if marks.decimal_comma && b == ';' { out.push_str(if i + 1 < query.len() && query.byte(i + 1) == ' ' { "," } else { ", " }) } else { out.push_byte(b) }
+            i = i + 1
+            continue
+        }
+        let end = i
+        while end < query.len() {
+            let c = query.byte(end)
+            let mark = number_group_len_at(query, end, marks)
+            let step = if std.text.is_ascii_digit(c) { 1 } else if mark > 0 && number_is_digit_at(query, end + mark) { mark }
+                else if c == '.' || (c == ',' && marks.decimal_comma) { if number_is_digit_at(query, end + 1) { 1 } else { 0 } } else { 0 }
+            if step == 0 { break () }
+            end = end + step
+        }
+        let run = query[i..end].clone()
+        let clock = (i > 0 && query.byte(i - 1) == ':') || (end < query.len() && query.byte(end) == ':')
+        let read = if clock { run } else { number_run_canonical(run, marks)? }
+        out.push_str(read)
+        i = end
+    }
+    .Some(bytes_into_str(out))
+}
+
+/// The whole digits `digits` with the group marks of `marks`.
+priv fn number_group_digits(digits: str, marks: NumberMarks) -> str {
+    let out = std.bytes.Bytes.with_capacity(digits.len() * 2)
+    for i: u64 in 0..digits.len() {
+        let left = digits.len() - i
+        let starts = if marks.lakh && left > 3 { (left - 3) % 2 == 0 } else { left % 3 == 0 }
+        if i > 0 && starts { out.push_str(marks.group) }
+        out.push_byte(digits.byte(i))
+    }
+    bytes_into_str(out)
+}
+
+/// Whether the four digits at `i` open an ISO date (`2026-12-31`).
+@budget(max_heap_allocs: 0)
+priv fn number_opens_iso_date(s: str, i: u64, end: u64) -> bool {
+    end - i == 4 && end + 6 <= s.len() && s.byte(end) == '-' && s.byte(end + 3) == '-'
+        && number_is_digit_at(s, end + 1) && number_is_digit_at(s, end + 2) && number_is_digit_at(s, end + 4) && number_is_digit_at(s, end + 5)
+}
+
+/// English `text` in the marks of `style`. Clocks, dates, versions and digits inside words stay.
+pub fn NumberStyle.localized(style: NumberStyle, text: str, move options: NumberTextOptions) -> str {
+    let marks = match style {
+        .Plain => return text.clone()
+        .Marked(m) => m
+    }
+    if options.arguments && !marks.decimal_comma { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let inside_word = i > 0 && number_is_word_byte(text.byte(i - 1)) && text.byte(i - 1) < 0x80
+        let opens = std.text.is_ascii_digit(b) || (b == '.' && number_is_digit_at(text, i + 1))
+        if !opens {
+            out.push_byte(if options.arguments && b == ',' { ';' } else { b })
+            i = i + 1
+            continue
+        }
+        let end = i
+        while end < text.len() && (number_is_digit_at(text, end)
+            || ((text.byte(end) == '.' || text.byte(end) == ',') && number_is_digit_at(text, end + 1))) { end = end + 1 }
+        let run = text[i..end].clone()
+        let clock = (i > 0 && text.byte(i - 1) == ':') || (end < text.len() && text.byte(end) == ':')
+        let kept = inside_word || clock || number_opens_iso_date(text, i, end)
+        let shown = if kept { run.clone() } else { number_run_localized(run, marks, options.group) }
+        out.push_str(shown)
+        i = end
+    }
+    bytes_into_str(out)
+}
+
+/// One English number in the region's marks; a run that is not one number (`1.2.3`, `2,3`) stays.
+priv fn number_run_localized(run: str, marks: NumberMarks, group: bool) -> str {
+    let digits = number_run_canonical(run, NumberMarks {}) ?? return run.clone()
+    let parts = std.text.split(digits, ".")
+    if parts.len() > 2 { return run.clone() }
+    let whole = if group { number_group_digits(parts[0], marks) } else { parts[0].clone() }
+    if parts.len() == 1 { return whole }
+    "$whole${if marks.decimal_comma { "," } else { "." }}${parts[1]}"
+}
+
+/// `row` with its answer, note and source in `style`. The copied text takes the decimal mark and never
+/// takes digit groups, so it pastes as one number.
+priv fn number_localize_row(move row: DisplayRow, style: NumberStyle) -> DisplayRow {
+    if style is NumberStyle.Plain { return row }
+    row.title = style.localized(row.title, group: true)
+    row.subtitle = style.localized(row.subtitle, group: true)
+    row.answer_from = if row.kind is DisplayRowKind.Calc { style.localized(row.answer_from, group: false, arguments: true) } else { style.localized(row.answer_from, group: true) }
+    row.copy_text = style.localized(row.copy_text, group: false)
+    row
+}
