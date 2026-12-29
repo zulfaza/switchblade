@@ -260,6 +260,9 @@ uint64_t switchblade_mac_should_suppress_blur(uint64_t host);
 uint64_t switchblade_mac_reassert_panel_key(uint64_t host);
 uint64_t switchblade_mac_start_drag(uint64_t host);
 uint64_t switchblade_mac_reset_panel_position(uint64_t host);
+uint64_t switchblade_mac_read_panel_positions(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_restore_panel_positions(uint64_t host, const uint8_t *rows, uint64_t len);
+uint64_t switchblade_mac_set_ascii_keyboard(uint64_t host, uint64_t on);
 uint64_t switchblade_mac_headless_step(uint64_t host);
 uint64_t switchblade_mac_sync_frame(uint64_t host);
 uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKnobs *knobs, uint64_t count);
@@ -272,6 +275,7 @@ uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len);
 uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slug_len, uint8_t *out, uint64_t out_cap);
 float    switchblade_mac_measure_text_active(const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight);
 uint64_t switchblade_mac_should_reduce_motion(void);
+uint64_t switchblade_mac_set_animations(uint64_t on);
 
 // Thumbnail, favicon & clipboard preview image slots (1..256 in libs/ui via blood_ui_image).
 uint64_t switchblade_mac_resolve_thumb(uint64_t host, uint64_t kind, const uint8_t *spec, uint64_t spec_len, uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli);
@@ -384,6 +388,7 @@ uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len);
 
 // Weather locale, shared async HTTP, schedule, TCC permissions.
 uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_number_region(uint8_t *buf, uint64_t cap);
 // Shared async HTTP client and async 0600 image-to-PNG transcoder (posts SWITCHBLADE_MENU_HTTP_READY).
 // Image completion posts 'R' status 200 (empty meta/body) on success or 'E' with body "image_decode" on failure.
 uint64_t switchblade_mac_http_send(uint64_t host, uint64_t req_id, const uint8_t *spec, uint64_t spec_len, const uint8_t *body, uint64_t body_len);

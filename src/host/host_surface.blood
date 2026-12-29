@@ -72,6 +72,7 @@ pub enum HostReadOp {
     DictLookup
     DictRead
     WeatherLocale
+    NumberRegion
     ScheduleRead
     ContactsRead
     SysmonRead
@@ -90,6 +91,7 @@ pub enum HostReadOp {
     MenuItemsRequest { reuse: u64, prefetch: bool }
     MenuItemsRead
     HyperkeyMapping
+    PanelPositions
     StorageRead
     UpdateEnv
     CtlTake
@@ -99,9 +101,9 @@ pub enum HostReadOp {
 @budget(max_heap_allocs: 0)
 pub fn HostReadOp.default_cap(op: HostReadOp) -> u64 {
     match op {
-        HostReadOp.ClipboardSource | HostReadOp.EmojiSemanticQuery | HostReadOp.WeatherLocale => 260
+        HostReadOp.ClipboardSource | HostReadOp.EmojiSemanticQuery | HostReadOp.WeatherLocale | HostReadOp.NumberRegion => 260
         HostReadOp.AppIconPath | HostReadOp.ClipboardPollImage | HostReadOp.CameraSnap => 1024
-        HostReadOp.CameraDevices => 2048
+        HostReadOp.CameraDevices | HostReadOp.PanelPositions => 2048
         HostReadOp.CameraScanRead | HostReadOp.MediaRead | HostReadOp.UpdateEnv => 4096
         HostReadOp.ReadActiveBrowserTab | HostReadOp.WindowMetricsRead { .. } => WINDOW_METRICS_BUF_CAP
         HostReadOp.AppsForFile | HostReadOp.AudioRead => 16384
@@ -130,13 +132,13 @@ priv fn HostReadOp.is_single_line(op: HostReadOp) -> bool {
     match op {
         HostReadOp.AppIconPath | HostReadOp.ClipboardPollImage | HostReadOp.ClipboardSource
         | HostReadOp.ReadActiveBrowserTab | HostReadOp.CameraScanRead | HostReadOp.EmojiSemanticQuery | HostReadOp.CameraSnap
-        | HostReadOp.WeatherLocale | HostReadOp.MenuItemsRequest { .. } => true
+        | HostReadOp.WeatherLocale | HostReadOp.NumberRegion | HostReadOp.MenuItemsRequest { .. } => true
         HostReadOp.ScanApps | HostReadOp.WatchDrainApps | HostReadOp.WatchDrainFiles | HostReadOp.RunningApps | HostReadOp.AppsForFile
         | HostReadOp.ListProcesses | HostReadOp.ReadClipboard | HostReadOp.ReadClipboardForPaste | HostReadOp.AxReadContext
         | HostReadOp.DictLookup | HostReadOp.DictRead
         | HostReadOp.ScheduleRead | HostReadOp.ScanScripts | HostReadOp.ScriptRead | HostReadOp.ScreenOcrRead
         | HostReadOp.StorageRead | HostReadOp.AudioRead | HostReadOp.CameraDevices | HostReadOp.MediaRead | HostReadOp.TabsRead | HostReadOp.WindowsRead | HostReadOp.UninstallRead | HostReadOp.BluetoothRead
-        | HostReadOp.MenuItemsRead | HostReadOp.HyperkeyMapping
+        | HostReadOp.MenuItemsRead | HostReadOp.HyperkeyMapping | HostReadOp.PanelPositions
         | HostReadOp.UpdateEnv | HostReadOp.CtlTake | HostReadOp.CtlCall | HostReadOp.WindowMetricsRead { .. } | HostReadOp.ContactsRead | HostReadOp.SysmonRead => false
     }
 }
@@ -187,6 +189,7 @@ priv fn host_fill_read_op(op: HostReadOp, host: u64, a: str, b: str, mut buf: [u
         HostReadOp.DictLookup => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.dict_lookup(ab.view_of(), mut buf) }
         HostReadOp.DictRead => switchblade_host.DesktopHost.dict_read(host, mut buf)
         HostReadOp.WeatherLocale => switchblade_host.DesktopHost.weather_locale(mut buf)
+        HostReadOp.NumberRegion => switchblade_host.DesktopHost.number_region(mut buf)
         HostReadOp.ScheduleRead => switchblade_host.DesktopHost.schedule_read(host, mut buf)
         HostReadOp.ContactsRead => switchblade_host.DesktopHost.contacts_read(host, mut buf)
         HostReadOp.SysmonRead => switchblade_host.DesktopHost.sysmon_read(host, mut buf)
@@ -206,6 +209,7 @@ priv fn host_fill_read_op(op: HostReadOp, host: u64, a: str, b: str, mut buf: [u
         HostReadOp.MenuItemsRequest { reuse, prefetch } => switchblade_host.DesktopHost.menu_items_request(host, reuse, if prefetch { 1 } else { 0 }, mut buf)
         HostReadOp.MenuItemsRead => switchblade_host.DesktopHost.menu_items_read(host, mut buf)
         HostReadOp.HyperkeyMapping => switchblade_host.DesktopHost.hyperkey_read_mapping(host, mut buf)
+        HostReadOp.PanelPositions => switchblade_host.DesktopHost.read_panel_positions(host, mut buf)
         HostReadOp.UpdateEnv => {
             let n = switchblade_host.DesktopHost.update_env(mut buf)
             if n >= buf.len() { 0 } else { n }
@@ -395,6 +399,14 @@ priv fn host_reset_panel_position(host: HostHandle) -> bool needs { Panel } {
     Panel.reset_position(host)
 }
 
+/// Where the user moved the panel on each display, as rows for `host_restore_panel_positions`; empty for none.
+priv fn host_panel_positions(host: HostHandle) -> str needs { Panel } { Panel.positions(host) }
+
+priv fn host_restore_panel_positions(host: HostHandle, rows: str) -> bool needs { Panel } { Panel.restore_positions(host, rows) }
+
+/// Type with an ASCII input source while the panel has the keyboard; false where the platform has no such switch.
+priv fn host_set_ascii_keyboard(host: HostHandle, on: bool) -> bool needs { Panel } { Panel.set_ascii_keyboard(host, on) }
+
 /// Polite screen-reader update for a change in the selected row.
 priv fn host_announce(host: HostHandle, text: str) needs { Notify } {
     Notify.announce(host, text)
@@ -419,6 +431,10 @@ priv fn host_render_screenshot(
 /// True when macOS Accessibility Reduce Motion is enabled.
 priv fn host_should_reduce_motion() -> bool needs { System } {
     System.should_reduce_motion()
+}
+
+priv fn host_set_animations(on: bool) -> bool needs { System } {
+    System.set_animations(on)
 }
 
 /// Tear down Switchblade's desktop services, then close the `ui.WindowHost` window.

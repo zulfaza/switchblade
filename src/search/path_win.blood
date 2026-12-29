@@ -25,6 +25,13 @@ priv fn is_path_sep(b: u8) -> bool {
     b == '/' || b == '\\'
 }
 
+/// True when `b` separates path components on the target platform (`\` only on Windows).
+@inline
+@budget(max_heap_allocs: 0)
+priv fn is_path_sep_on(b: u8, win: bool) -> bool {
+    b == '/' || (win && b == '\\')
+}
+
 @inline
 @budget(max_heap_allocs: 0)
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -131,15 +138,21 @@ priv fn win_normalize_fs_path(path: str) -> str {
     if is_win_path_like(path) { win_normalize_copy_path(path) } else { path.clone() }
 }
 
-/// Join `dir` and `name` without inserting a duplicate separator at `/` or `C:\`.
-priv fn path_join_child(dir: str, name: str) -> str {
+/// Join `dir` and `name` without inserting a duplicate separator at `/` (or `\` when `win`).
+/// On POSIX, `\` is a valid filename byte, so only a trailing `/` suppresses the inserted `/`.
+priv fn path_join_child_on(dir: str, name: str, win: bool) -> str {
     if dir.len() == 0 {
         name.clone()
-    } else if is_path_sep(dir.byte(dir.len() - 1)) {
+    } else if is_path_sep_on(dir.byte(dir.len() - 1), win) {
         "$dir$name"
     } else {
         "$dir/$name"
     }
+}
+
+/// Join `dir` and `name` using the host platform's separator rule.
+priv fn path_join_child(dir: str, name: str) -> str {
+    path_join_child_on(dir, name, std.os.windows())
 }
 
 /// Length of `s` with trailing `/` and `\` stripped, keeping `/` (1) and `C:\` (3) intact.
@@ -148,6 +161,15 @@ priv fn path_trimmed_len(s: str) -> u64 {
     let min_len: u64 = if s.len() >= 3 && is_win_drive_prefix(s) && is_path_sep(s.byte(2)) { 3 } else { 1 }
     let end: u64 = s.len()
     while end > min_len && is_path_sep(s.byte(end - 1)) { end = end - 1 }
+    end
+}
+
+/// Length of `s` with trailing separators stripped for the target platform (`\` only when `win`).
+@budget(max_heap_allocs: 0)
+priv fn path_trimmed_len_on(s: str, win: bool) -> u64 {
+    if win { return path_trimmed_len(s) }
+    let end: u64 = s.len()
+    while end > 1 && s.byte(end - 1) == '/' { end = end - 1 }
     end
 }
 
@@ -254,7 +276,7 @@ pub fn WinEnv.from_home(home: str) -> WinEnv {
         vars.insert("LOCALAPPDATA", "$win_base\\AppData\\Local")
         vars.insert("TEMP", "$win_base\\AppData\\Local\\Temp")
         vars.insert("TMP", "$win_base\\AppData\\Local\\Temp")
-        vars.insert("ONEDRIVE", path_join_child(base, "OneDrive"))
+        vars.insert("ONEDRIVE", path_join_child_on(base, "OneDrive", true))
     }
     WinEnv { vars }
 }
@@ -285,12 +307,12 @@ priv fn win_resolve_known_folder(home: str, env_key: str, leaf: str, allow_onedr
             for od_key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
                 let od = std.text.trim(win_env_get(env, od_key) ?? "")
                 if od.len() == 0 { continue }
-                let cand = path_join_child(trim_trailing_slash(od), leaf)
+                let cand = path_join_child_on(trim_trailing_slash(od), leaf, true)
                 if std.sys.Fs.exists(cand) ?? false { return cand }
             }
         }
     }
-    if home.len() == 0 { "" } else { path_join_child(trim_trailing_slash(home), leaf) }
+    if home.len() == 0 { "" } else { path_join_child_on(trim_trailing_slash(home), leaf, true) }
 }
 
 /// Resolve the user's Downloads directory on Windows using `SWITCHBLADE_KNOWN_DOWNLOADS` when set.
@@ -377,10 +399,26 @@ priv fn win_expand_env_vars(s: str, env: WinEnv) -> Option<str> {
     .Some(bytes_into_str(out))
 }
 
-/// Expand a typed Windows path (`C:\...`, `D:\`, `\\server\share`, `~\...`, `~/...`, `%VAR%...`)
-/// into a backslash-normalized absolute path, or `.None` when `raw` is not a direct path query.
-priv fn win_expand_direct_path(raw: str, home: str, allow_env: bool, env: WinEnv) -> Option<str> {
+/// Trim surrounding whitespace and strip one matching pair of outer double quotes (as produced by
+/// File Explorer's "Copy as path"). Unmatched, repeated, or embedded quotes stay intact so
+/// `win_path_chars_ok` rejects them.
+priv fn win_strip_outer_quotes(raw: str) -> str {
     let s = std.text.trim(raw)
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        s[1..(s.len() - 1)].clone()
+    } else {
+        s
+    }
+}
+
+/// Expand a typed Windows path (`C:\...`, `D:\`, `\\server\share`, `~\...`, `~/...`, `%VAR%...`),
+/// optionally wrapped in one matching pair of double quotes, into a backslash-normalized absolute
+/// path, or `.None` when `raw` is not a direct path query.
+priv fn win_expand_direct_path(raw: str, home: str, allow_env: bool, env: WinEnv) -> Option<str> {
+    win_expand_direct_path_unquoted(win_strip_outer_quotes(raw), home, allow_env, env)
+}
+
+priv fn win_expand_direct_path_unquoted(s: str, home: str, allow_env: bool, env: WinEnv) -> Option<str> {
     if s.len() == 0 || !win_path_chars_ok(s) { return .None }
     let expanded = if s == "~" {
         if !allow_env || home.len() == 0 { return .None }
@@ -389,7 +427,7 @@ priv fn win_expand_direct_path(raw: str, home: str, allow_env: bool, env: WinEnv
         if !allow_env || home.len() == 0 { return .None }
         let base = trim_trailing_slash(home)
         let tail = s[2..s.len()].clone()
-        if tail.len() == 0 { base } else { path_join_child(base, tail) }
+        if tail.len() == 0 { base } else { path_join_child_on(base, tail, true) }
     } else if s.byte(0) == '%' {
         if !allow_env { return .None }
         let close: u64 = 1
@@ -441,17 +479,17 @@ priv fn win_resolve_direct_path(raw: str, home: str, allow_stat: bool, allow_env
 /// data is redacted (demo mode), without performing synchronous disk or UNC `stat` on keystrokes.
 /// `open_path_ok` validates existence when the user activates the row.
 priv fn win_resolve_direct_path_for_ctx(raw: str, home: str, redact_private: bool, env: WinEnv) -> Option<DirectPathHit> {
-    let s = std.text.trim(raw)
+    let s = win_strip_outer_quotes(raw)
     if s.len() == 0 { return .None }
     let b0 = s.byte(0)
     let looks_like = b0 == '~' || b0 == '%' || is_win_unc_path(s) || (s.len() >= 3 && is_win_drive_prefix(s) && is_path_sep(s.byte(2)))
     if !looks_like { return .None }
     let expanded = if redact_private {
-        win_expand_direct_path(s, home, false, env)
+        win_expand_direct_path_unquoted(s, home, false, env)
     } else if env.vars.len() > 0 {
-        win_expand_direct_path(s, home, true, env)
+        win_expand_direct_path_unquoted(s, home, true, env)
     } else {
-        win_expand_direct_path(s, home, true, WinEnv.from_home(home))
+        win_expand_direct_path_unquoted(s, home, true, WinEnv.from_home(home))
     }
     let path = expanded ?? return .None
     let kind = if is_win_unc_path(path) { DirectPathKind.Unc } else { DirectPathKind.Unchecked }
