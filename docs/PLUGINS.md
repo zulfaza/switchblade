@@ -115,6 +115,7 @@ title = "Hacker News"
 mode = "view"               # "view" | "no-view" | "inline"
 keywords = ["hn", "news"]
 interval = "15m"            # optional: also run in the background, "1m" to "7d" (m, h or d)
+menu_bar = true             # optional: can own a menu bar item (macOS); needs interval
 
 [[preferences]]             # optional, at most 32
 name = "topic"              # unique [a-z0-9][a-z0-9_-]*
@@ -161,6 +162,19 @@ The host makes a new instance for each run, and closes it when no request is in 
 - **Switch:** `ext install` shows the interval. The user turns the refresh off in Settings › Extensions › Background
   Refresh, or adds `ext:<slug>/<name>#background` to the `extensions.disabled` config key. To disable or remove the
   extension also stops its runs. Demo mode starts no runs.
+
+### Menu bar item (`menu_bar = true`)
+
+After each good background run, the host draws the view `SLOT_MAIN`. When the plugin returns `View.MenuBar(MenuBarView)`,
+the host shows its `title`, `icon` (an SF Symbol name) and up to 16 `items` in a native menu. Another view keeps the old
+content.
+
+- An item has one target: `.None` (text only), `.Command { name, arg }` (a command of the same extension) or
+  `.OpenUrl { url }` (a scheme from `open`). The host runs the target itself, thus no plugin instance stays open.
+- The host cuts the title at 60 bytes and each item at 120 bytes. It adds Refresh Now and Remove from Menu Bar.
+- The item is off until the user turns on Settings › Extensions › Show in Menu Bar, or adds `ext:<slug>/<name>` to the
+  `extensions.menu_bar` config key. At most 8 items show at the same time.
+- Only macOS has these items. On other computers the background refresh runs, but nothing shows.
 
 ### Preferences (`[[preferences]]`)
 

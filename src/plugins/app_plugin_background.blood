@@ -9,7 +9,7 @@ priv fn app_plugin_background_close(mut st: LauncherState, host: HostHandle, slu
 }
 
 /// Match the job list to the enabled commands. Jobs that left the list stop at once.
-priv fn app_plugin_sync_background(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Http, Store } {
+priv fn app_plugin_sync_background(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Http, Store, Notify } {
     let next = plugin_background_plan(st.catalog.exts, st.overrides, now_s + PLUGIN_BG_SETTLE_S)
     let old = std.mem.replace(mut st.live.plugin_root.background, [])
     for i: u64 in 0..next.len() {
@@ -25,6 +25,7 @@ priv fn app_plugin_sync_background(mut st: LauncherState, host: HostHandle, now_
         if left is .Some(run) { app_plugin_background_close(mut st, host, old[j].module.slug, move run) }
     }
     st.live.plugin_root.background = move next
+    app_plugin_sync_menu_bars(mut st, host)
 }
 
 /// Plan the next run of the job `uri_key` after a run ended.
@@ -38,14 +39,18 @@ priv fn app_plugin_background_done(mut st: LauncherState, uri_key: str, ok: bool
 }
 
 /// Keep `run` while it waits for an answer, else close it and plan the next one.
-priv fn app_plugin_background_settle(mut st: LauncherState, host: HostHandle, uri_key: str, ok: bool, move run: PluginBackgroundRun) needs { Http, Store, std.sys.Clock } {
+priv fn app_plugin_background_settle(mut st: LauncherState, host: HostHandle, uri_key: str, ok: bool, move run: PluginBackgroundRun) needs { Http, Store, Notify, std.sys.Clock } {
     let at = plugin_background_index(st.live.plugin_root, uri_key)
     let waits = ok && run.events < PLUGIN_BG_MAX_EVENTS && run.inst.in_flight_count() > 0
     if at is .Some(i) && waits {
         st.live.plugin_root.background[i].run = .Some(move run)
         return ()
     }
-    let finished = ok && run.inst.in_flight_count() == 0
+    let grants = match at {
+        .Some(i) => st.live.plugin_root.background[i].module.grants.clone()
+        .None => plugin.Grants {}
+    }
+    let finished = ok && run.inst.in_flight_count() == 0 && app_plugin_menu_bar_render(mut st, host, uri_key, grants, mut run.inst)
     let slug = match at {
         .Some(i) => st.live.plugin_root.background[i].module.slug.clone()
         .None => ""

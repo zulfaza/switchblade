@@ -440,6 +440,66 @@ test "background jobs follow the pack, command and refresh switches and back off
     assert plugin_background_is_due(late[0], 100)
 }
 
+test "a menu bar item exists only while its switch is on, and its clicks stay inside the extension's grants" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, false)
+        st.visible = false
+        st.catalog.exts = prt_background_catalog("interval = \"1h\"\nmenu_bar = true\n")
+        app_plugin_sync_background(mut st, host, 0)
+        assert st.live.plugin_root.background.len() == 1 && st.live.plugin_root.menu_bars.len() == 0
+        assert ext_toggle_rows(st.catalog.exts, st.overrides).any(|r: ExtToggleRow| -> bool { r.key == "ext:feeds/top#menubar" && !r.on })
+
+        assert OverrideStore.set_ext_row(mut st.overrides, "ext:feeds/top#menubar", true)
+        app_plugin_sync_background(mut st, host, 0)
+        assert st.live.plugin_root.menu_bars.len() == 1 && st.live.plugin_root.background[0].due_s == 0
+        let slot = st.live.plugin_root.menu_bars[0].slot
+
+        let long = std.text.repeat("x", 400)
+        st.live.plugin_root.menu_bars[0].view = plugin_menu_bar_bound(plugin.MenuBarView {
+            title: long.clone(),
+            items: [
+                plugin.MenuBarItem { title: "Open", target: .Command { name: "top", arg: "a" } },
+                plugin.MenuBarItem { title: "Text only" },
+                plugin.MenuBarItem { title: "Blocked", target: .OpenUrl { url: "ssh://example.com" } },
+                plugin.MenuBarItem { title: "Site", target: .OpenUrl { url: "https://example.com" } },
+            ],
+        }, plugin.Grants { open_schemes: ["https://"] })
+        let bars = st.live.plugin_root.menu_bars.clone()
+        assert bars[0].view.title.len() < 70 && bars[0].view.items.len() == 4
+        assert plugin_menu_bar_text(bars[0]).ends_with("\n1Open\n0Text only\n0Blocked\n1Site")
+        let base = (slot << 8).to_i32()
+        assert plugin_menu_bar_pick(bars, base) == .Some(.Launch { uri_key: "ext:feeds/top", arg: "a" })
+        assert plugin_menu_bar_pick(bars, base + 1) is .None && plugin_menu_bar_pick(bars, base + 2) is .None
+        assert plugin_menu_bar_pick(bars, base + 3) == .Some(.OpenUrl { url: "https://example.com" })
+        assert plugin_menu_bar_pick(bars, base + 9) is .None && plugin_menu_bar_pick(bars, base + 256) is .None && plugin_menu_bar_pick(bars, -1) is .None
+
+        // A finished run draws the item, closes its instance and plans the next run.
+        let drawn = plugin.encode_view(.MenuBar(plugin.MenuBarView { title: "Review", items: [plugin.MenuBarItem { title: "Room 4" }] }))
+        let body: Vec<u8> = [0x41, 0x00, 0x41]
+        pt_push_sleb_i32(mut body, drawn.len().to_i32())
+        body.push(0x10)
+        body.push(0x00)
+        body.push(0x41)
+        body.push(0x00)
+        let ctx = plugin.InitContext { trigger: .Schedule { name: "top" }, plugin: plugin.Info { slug: "feeds", version: "0.1.0" } }
+        let turn = plugin.host.TurnInput { now_ms: 1_000, mono_ms: 1, clipboard_text: "", clipboard_html: "" }
+        let spawned = plugin.host.PluginInstance.spawn(pt_build_wasm([0x42, 0x01], body, drawn).view_of(), plugin.Grants {}, plugin.host.Config { background: true }, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, turn)
+        let .Ok((inst, _)) = spawned else { assert false; return }
+        st.live.plugin_root.background[0].failures = 3
+        app_plugin_background_settle(mut st, host, "ext:feeds/top", true, PluginBackgroundRun { inst: move inst, instance_id: 9, req_map: [], deadline_ns: 1, events: 1 })
+        assert st.live.plugin_root.menu_bars[0].view.title == "Review" && st.live.plugin_root.menu_bars[0].view.items.len() == 1
+        assert st.live.plugin_root.background[0].failures == 0 && st.live.plugin_root.background[0].run is .None
+        assert st.live.plugin_root.background[0].due_s >= now_epoch_s() + 3_590
+
+        let vs = LauncherViewState.new()
+        app_plugin_menu_bar_click(mut st, mut vs, host, base + 255, 1_000)
+        assert !OverrideStore.ext_menu_bar_on(st.overrides, "ext:feeds/top")
+        app_plugin_sync_background(mut st, host, 0)
+        assert st.live.plugin_root.menu_bars.len() == 0 && st.live.plugin_root.background.len() == 1
+    }
+}
+
 test "a background run that cannot start counts as a failure, and sleep starts no run" {
     provide { std.sys.Host, AppTest } {
         let host = HostHandle { raw: 0 }
