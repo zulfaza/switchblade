@@ -438,3 +438,96 @@ test "Windows and Linux fall back to Ctrl+Space when saved Alt+Space is taken, k
         }
     }
 }
+
+test "non-ANSI layout summon hotkeys keep their recorded label and hardware keycode across reload (#576)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = hk_launcher()
+        st.overrides.summon_hotkey = SummonHotkey.Auto
+
+        // Standard Dvorak ⌘I sits on ANSI G (keycode 5); ⌘G is reserved, ⌘I is not.
+        app_open_summon_hotkey_recorder(mut st, host)
+        hk_key(mut st, mut vs, host, 'i', 5, MOD_CMD, 100)
+        let dvorak_i = SummonHotkey.Custom { mac_keycode: 5, mods: MOD_CMD, key_ascii: 'i' }
+        assert !st.overlay.actions.open
+        assert st.overrides.summon_hotkey == dvorak_i
+        assert st.panel.active_summon_hotkey == dvorak_i
+        assert summon_hotkey_chord(dvorak_i) == (5, MOD_CMD)
+        assert settings_snapshot(st).summon_hotkey == "⌘I"
+        assert summon_hotkey_slug(dvorak_i) == "cmd+i"
+        assert st.overlay.toast == "Summon hotkey set to ⌘I"
+
+        let raw_i = OverrideStore.encode_tsv(st.overrides)
+        assert raw_i.contains("\nK\tcustom\t1\t5\ti\n")
+        let back_i = OverrideStore.decode_tsv(raw_i).summon_hotkey
+        assert back_i == dvorak_i
+        assert summon_hotkey_display_label(Platform.MacOS, back_i) == "⌘I"
+
+        // Re-opening the recorder displays ⌘I and treats pressing Dvorak ⌘I again as already set.
+        app_open_summon_hotkey_recorder(mut st, host)
+        assert st.overlay.actions.rec.existing == "⌘I"
+        hk_key(mut st, mut vs, host, 'i', 5, MOD_CMD, 110)
+        assert st.overlay.actions.rec.note == "Already your summon shortcut"
+
+        // Dvorak ⌘' sits on ANSI Q (keycode 12) and also round-trips cleanly.
+        hk_key(mut st, mut vs, host, '\'', 12, MOD_CMD, 120)
+        let dvorak_quote = SummonHotkey.Custom { mac_keycode: 12, mods: MOD_CMD, key_ascii: '\'' }
+        assert st.overrides.summon_hotkey == dvorak_quote
+        assert settings_snapshot(st).summon_hotkey == "⌘'"
+        let raw_q = OverrideStore.encode_tsv(st.overrides)
+        assert raw_q.contains("\nK\tcustom\t1\t12\t'\n")
+        assert OverrideStore.decode_tsv(raw_q).summon_hotkey == dvorak_quote
+
+        // Conflict-replace confirmation keeps the recorded layout key (Dvorak ⌘⇧V on keycode 47).
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", 47, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+        app_open_summon_hotkey_recorder(mut st, host)
+        hk_key(mut st, mut vs, host, 'v', 47, MOD_CMD | MOD_SHIFT, 130)
+        assert st.overlay.actions.rec.pending is .Some
+        hk_key(mut st, mut vs, host, KEY_RETURN, 36, 0, 140)
+        let dvorak_v = SummonHotkey.Custom { mac_keycode: 47, mods: MOD_CMD | MOD_SHIFT, key_ascii: 'v' }
+        assert st.overrides.summon_hotkey == dvorak_v
+        assert settings_snapshot(st).summon_hotkey == "⌘⇧V"
+        assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides)).summon_hotkey == dvorak_v
+
+        // U.S. ⌘I (keycode 34) stays canonical with key_ascii = 0 and slug encoding.
+        app_open_summon_hotkey_recorder(mut st, host)
+        hk_key(mut st, mut vs, host, 'i', 34, MOD_CMD, 150)
+        let us_i = SummonHotkey.Custom { mac_keycode: 34, mods: MOD_CMD }
+        assert st.overrides.summon_hotkey == us_i
+        assert settings_snapshot(st).summon_hotkey == "⌘I"
+        let raw_us = OverrideStore.encode_tsv(st.overrides)
+        assert raw_us.contains("\nK\tcmd+i\n")
+        assert OverrideStore.decode_tsv(raw_us).summon_hotkey == us_i
+        assert OverrideStore.decode_tsv("K\tcustom\t1\t34\ti\n").summon_hotkey == us_i
+
+        // U.S. ⌘G remains reserved, and reserved or malformed custom K rows revert to Auto.
+        app_open_summon_hotkey_recorder(mut st, host)
+        hk_key(mut st, mut vs, host, 'g', 5, MOD_CMD, 160)
+        assert st.overlay.actions.recording() && st.overlay.actions.rec.note.contains("reserved")
+        app_recorder_close(mut st, host)
+        for bad in [
+            "K\tcmd+g\n",
+            "K\tcustom\t1\t5\n",
+            "K\tcustom\t1\t5\tg\n",
+            "K\tcustom\t1\t34\tg\n",
+            "K\tcustom\t1\t7\tq\n",
+            "K\tcustom\t1\t5\t\n",
+            "K\tcustom\t1\t5\tbogus\n",
+            "K\tcustom\t1\t36\ti\n",
+        ] {
+            assert OverrideStore.decode_tsv(bad).summon_hotkey == SummonHotkey.Auto
+        }
+
+        // Backslash and expanded Hyper labels preserve their layout key across encoding.
+        let slash = summon_hotkey_from_chord_key(12, MOD_CMD, '\\')
+        let o = OverrideStore.new()
+        o.summon_hotkey = slash
+        assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(o)).summon_hotkey == slash
+        assert summon_label_key_ascii("⌃⌥⌘⇧V") == 'v'
+        assert summon_label_key_ascii("✦⇧V") == 'v'
+        assert summon_label_key_ascii("⌥Space") == ' '
+        assert summon_label_key_ascii("F13") == 0
+        assert summon_label_key_ascii("⌘↵") == 0
+    }
+}
