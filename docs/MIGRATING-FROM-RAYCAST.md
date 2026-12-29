@@ -30,7 +30,9 @@ For example:
 - Quicklink: `https://github.com/{argument name="Owner"}/{argument name="Repo"}/issues?q={query}`
 
 Use **Tab** and **Shift-Tab** to move between fields, **Return** to submit and **Escape**
-to cancel. Repeating a name reuses the answer. You can use up to three distinct names.
+to cancel. Repeating a name reuses the answer.
+A pick list, as in `{argument name="Env" options="dev, staging, prod"}`, starts on its default or its
+first option; **←**, **→** or a letter changes the choice.
 Fields are required unless you give them a default or add `optional`, as in
 `{argument name="Note" optional}`. Use the launcher to run a snippet that asks for input;
 typing its keyword in another app won't open the form.
@@ -569,7 +571,7 @@ Needs a human
   - <raycast item>: <what is ambiguous>
 ```
 
-Typical "needs a human" entries: Quicklinks with more than three named fields, non-HTTP Quicklinks, hotkeys on Tab, Escape or media keys, AI Commands with
+Typical "needs a human" entries: non-HTTP Quicklinks, hotkeys on Tab, Escape or media keys, AI Commands with
 placeholders Switchblade lacks, and scripts that need an inherited secret.
 
 ## Troubleshooting

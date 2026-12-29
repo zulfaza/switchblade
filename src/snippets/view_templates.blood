@@ -10,23 +10,70 @@ priv const TPL_FIELD_Y0: f32 = 84.0
 priv const TPL_FIELD_STEP: f32 = 44.0
 priv const TPL_PREVIEW_BOT: f32 = 398.0
 
-/// Rect of the `index`-th named-field input well (0..TPL_MAX_FIELDS).
-@budget(max_heap_allocs: 0)
-priv fn tpl_field_rect(index: u64) -> ui.Rect {
-    ui.Rect { x: TPL_INPUT_X, y: TPL_FIELD_Y0 + index.to_f32() * TPL_FIELD_STEP, w: TPL_INPUT_W, h: QL_FORM_FIELD_H }
+priv const TPL_CHEVRON_W: f32 = 28.0
+priv const TPL_COUNT_W: f32 = 56.0
+
+/// What a click in a field well lands on; only pick lists have arrows.
+@derive(Copy)
+priv enum TplFieldPart { Well, Previous, Next }
+
+@derive(Copy)
+priv struct TplFieldHit {
+    index: u64
+    part: TplFieldPart
 }
 
-/// Index of the named-field well under `(px, py)`, if any.
+/// Rect of the well in visible slot `slot` (0..TPL_VISIBLE_FIELDS).
 @budget(max_heap_allocs: 0)
-priv fn hit_test_tpl_field(count: u64, px: f32, py: f32) -> Option<u64> {
-    for i: u64 in 0..count {
-        if hit_test_rect(tpl_field_rect(i), 0.0, px, py) { return .Some(i) }
+priv fn tpl_field_rect(slot: u64) -> ui.Rect {
+    ui.Rect { x: TPL_INPUT_X, y: TPL_FIELD_Y0 + slot.to_f32() * TPL_FIELD_STEP, w: TPL_INPUT_W, h: QL_FORM_FIELD_H }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tpl_next_rect(well: ui.Rect) -> ui.Rect {
+    ui.Rect { x: well.right() - TPL_CHEVRON_W, y: well.y, w: TPL_CHEVRON_W, h: well.h }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tpl_previous_rect(well: ui.Rect) -> ui.Rect {
+    tpl_next_rect(well).offset(-(TPL_CHEVRON_W + TPL_COUNT_W), 0.0)
+}
+
+/// The field, and the part of its well, under `(px, py)`.
+@budget(max_heap_allocs: 0)
+priv fn hit_test_tpl_field(form: TemplateFormState, px: f32, py: f32) -> Option<TplFieldHit> {
+    let (first, end) = TemplateFormState.visible(form)
+    for index: u64 in first..end {
+        let r = tpl_field_rect(index - first)
+        if !hit_test_rect(r, 0.0, px, py) { continue }
+        let part = if !(form.fields[index].input is TemplateFieldInput.Choice) { TplFieldPart.Well }
+        else if hit_test_rect(tpl_next_rect(r), 0.0, px, py) { TplFieldPart.Next }
+        else if hit_test_rect(tpl_previous_rect(r), 0.0, px, py) { TplFieldPart.Previous }
+        else { TplFieldPart.Well }
+        return .Some(TplFieldHit { index, part })
     }
     .None
 }
 
-priv fn view_emit_tpl_field(mut vs: LauncherViewState, index: u64, fld: TemplateField, inp: SnipEdField, focused: bool, clip: ui.Rect) needs { TextMeasure } {
-    let r = tpl_field_rect(index)
+/// A pick list's value, its place in the list and the arrows that change it.
+priv fn view_emit_tpl_choice(mut vs: LauncherViewState, r: ui.Rect, options: Vec<str>, value: str, clip: ui.Rect) needs { TextMeasure } {
+    let prev_r = tpl_previous_rect(r)
+    let next_r = tpl_next_rect(r)
+    let text_y = r.y + (r.h - 20.0) * 0.5
+    let w = prev_r.x - r.x - QL_FORM_PAD_X
+    let shown = if value.len() == 0 { "None" } else { value }
+    view_text(mut vs, ui.Rect { x: r.x + QL_FORM_PAD_X, y: text_y, w, h: 20.0 }, clip, view_fit_text(shown, w, TYPE_LABEL, 0), size: TYPE_LABEL, ink: if value.len() == 0 { Ink.Faint } else { Ink.Title })
+    let place = tpl_choice_index(options, value) + 1
+    view_text(mut vs, ui.Rect { x: prev_r.right(), y: text_y + 1.0, w: TPL_COUNT_W, h: 18.0 }, clip, "$place of ${options.len()}", size: TYPE_MICRO, align: 1, ink: Ink.Quiet)
+    for (chev_r, symbol) in [(prev_r, "chevron.left"), (next_r, "chevron.right")] {
+        let ink = if view_track_hover(mut vs, chev_r) { Ink.Title } else { Ink.Quiet }
+        let icon_r = ui.Rect { x: chev_r.x + (chev_r.w - 12.0) * 0.5, y: chev_r.y + (chev_r.h - 13.0) * 0.5, w: 12.0, h: 13.0 }
+        view_emit_icon(mut vs, icon_r, clip, symbol, ICON_SF_SYMBOL, 2, 11.0, IconTint.Role { ink, state: State.Rest })
+    }
+}
+
+priv fn view_emit_tpl_field(mut vs: LauncherViewState, slot: u64, fld: TemplateField, inp: SnipEdField, focused: bool, clip: ui.Rect) needs { TextMeasure } {
+    let r = tpl_field_rect(slot)
     let lr = ui.Rect { x: TPL_LABEL_X, y: r.y + 5.0, w: TPL_LABEL_W, h: 20.0 }
     view_text(mut vs, lr, clip, view_fit_text(fld.name, TPL_LABEL_W, TYPE_LABEL, 0), size: TYPE_LABEL, align: 2, ink: if focused { Ink.Title } else { Ink.Quiet })
     let hovered = view_track_hover(mut vs, r)
@@ -34,6 +81,9 @@ priv fn view_emit_tpl_field(mut vs: LauncherViewState, index: u64, fld: Template
         view_box(mut vs, r, clip, RADIUS_CONTROL, 1.0, view_glass_themed(vs.th, GlassTone.ControlLit), view_glass_themed(vs.th, GlassTone.AccentStrong))
     } else {
         view_fill(mut vs, r, clip, RADIUS_CONTROL, view_glass_themed(vs.th, if hovered { GlassTone.ControlLit } else { GlassTone.ChipActive }))
+    }
+    if fld.input is TemplateFieldInput.Choice { options } {
+        return view_emit_tpl_choice(mut vs, r, options, inp.text, clip)
     }
     let pad_y = (r.h - 20.0) * 0.5
     let inner_x = r.x + QL_FORM_PAD_X
@@ -90,22 +140,31 @@ priv fn view_tpl_chrome(form: TemplateFormState) -> (str, str, str, str) {
     }
 }
 
+priv fn view_tpl_choice_tip(options: Vec<str>) -> str {
+    let named: Vec<str> = []
+    for option in options { if option.len() > 0 { named.push(option.clone()) } }
+    "← → or a letter changes the choice: ${std.text.join(named, " · ")}"
+}
+
 /// Render the active named-field prompt in place of the underlying view.
 priv fn render_template_form_view(mut vs: LauncherViewState, st: LauncherState, now_s: i64, clip: ui.Rect) needs { TextMeasure } {
     let form = st.overlay.tpl_form
     let (title, sub, symbol, kind_lbl) = view_tpl_chrome(form)
     view_emit_settings_page_header(mut vs, view_fit_text(title, 340.0, TYPE_HEADLINE, 1), view_fit_text(sub, 300.0, TYPE_CHIP, 0), clip)
     let n = std.num.min(form.fields.len(), form.inputs.len())
-    for i: u64 in 0..n {
-        view_emit_tpl_field(mut vs, i, form.fields[i], form.inputs[i], i == form.active, clip)
+    let (first, end) = TemplateFormState.visible(form)
+    for i: u64 in first..end {
+        view_emit_tpl_field(mut vs, i - first, form.fields[i], form.inputs[i], i == form.active, clip)
     }
-    let note_y = TPL_FIELD_Y0 + n.to_f32() * TPL_FIELD_STEP + 2.0
+    let note_y = TPL_FIELD_Y0 + (end - first).to_f32() * TPL_FIELD_STEP + 2.0
     let note_r = ui.Rect { x: TPL_INPUT_X, y: note_y, w: TPL_INPUT_W, h: 18.0 }
     if form.note.len() > 0 {
         view_text(mut vs, note_r, clip, view_fit_text(form.note, note_r.w, TYPE_MICRO, 1), size: TYPE_MICRO, weight: 1, ink: Ink.Warn)
     } else {
-        let tip = if form.overflow {
-            "Only the first 3 named fields are editable; extras stay as written."
+        let tip = if TemplateFormState.active_choice(form) is .Some((options, _)) {
+            view_tpl_choice_tip(options)
+        } else if n > TPL_VISIBLE_FIELDS {
+            "Field ${form.active + 1} of $n. Tab moves between fields. Esc cancels."
         } else if n > 1 {
             "Tab moves between fields. Esc cancels."
         } else {
@@ -144,21 +203,22 @@ priv fn render_template_form_view(mut vs: LauncherViewState, st: LauncherState, 
 
 /// Discoverable named-field syntax hint rendered beneath the Quicklink editor's preview line.
 priv fn view_emit_ql_template_hint(mut vs: LauncherViewState, clip: ui.Rect) needs { TextMeasure } {
-    let tip = "Named fields: {argument name=\"Name\" default=\"…\"}"
+    let tip = "Named fields: {argument name=\"Name\" default=\"…\" options=\"a, b\"}"
     view_text(mut vs, ui.Rect { x: QL_FORM_INPUT_X, y: 334.0, w: QL_FORM_INPUT_W, h: 18.0 }, clip, view_fit_text(tip, QL_FORM_INPUT_W, TYPE_MICRO, 0), size: TYPE_MICRO, ink: Ink.Faint)
 }
 
 /// Emit semantic UI snapshot controls for the open template form (redacting values in live mode).
 priv fn ui_emit_template_form(st: LauncherState, redact: bool, vs: LauncherViewState, mut els: Vec<UiElement>) {
     let form = st.overlay.tpl_form
-    let n = std.num.min(form.fields.len(), form.inputs.len())
-    let first = els.len()
-    for i: u64 in 0..n {
-        let r = tpl_field_rect(i)
+    let (first, end) = TemplateFormState.visible(form)
+    let first_el = els.len()
+    for i: u64 in first..end {
+        let r = tpl_field_rect(i - first)
+        let choice = form.fields[i].input is TemplateFieldInput.Choice
         let val = if redact { REDACTED_CLIP } else { form.inputs[i].text.clone() }
         els.push(UiElement {
             ref_id: "tpl:field:$i",
-            role: UiRole.SearchBox,
+            role: if choice { UiRole.Pill } else { UiRole.SearchBox },
             label: if redact { "Field" } else { form.fields[i].name.clone() },
             value: val,
             rect: r,
@@ -166,7 +226,7 @@ priv fn ui_emit_template_form(st: LauncherState, redact: bool, vs: LauncherViewS
             hovered: view_hovered(vs, r),
         })
     }
-    if n > 0 && !redact { els[first].subtitle = form.note.clone() }
+    if end > first && !redact { els[first_el].subtitle = form.note.clone() }
     for h in vs.footer_hits {
         let slug = std.text.replace(std.text.lower(h.label), " ", "_")
         els.push(UiElement {
