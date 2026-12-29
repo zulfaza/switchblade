@@ -472,7 +472,7 @@ uint64_t switchblade_mac_bluetooth_request(uint64_t host, uint64_t ask_perm);
 uint64_t switchblade_mac_bluetooth_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_bluetooth_action(uint64_t host, uint64_t addr48, uint64_t op);
 // Search Menu Items: resolve a target app and walk its menu bar into MENU_ITEMS_V1, then press a leaf.
-uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, const uint8_t *rules, uint64_t rules_len, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_menu_items_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_menu_items_press(uint64_t host, uint64_t pid, const uint8_t *spec, uint64_t spec_len);
 

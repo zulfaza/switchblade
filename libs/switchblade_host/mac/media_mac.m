@@ -1,6 +1,6 @@
 // Media transport and Now Playing for Switchblade (libs/switchblade_host/mac/media_mac.m): MediaRemote first
 // (private but dlopen-able, no TCC grant), then the running Music/Spotify app over AppleScript,
-// then a single active-tab sweep of a running Brave/Chrome/Safari for a media page. Both AppleScript
+// then a single active-tab sweep of a running Brave/Chrome/Safari for a media page. Both
 // fallbacks are gated on an existing Automation grant (never prompting in the background). Reads run on a
 // background queue with one bounded wait, last-wins, so the panel never blocks and never polls at
 // 1 Hz. Transport prefers MRMediaRemoteSendCommand and falls back to the HID media keys.
@@ -395,22 +395,41 @@ static bool media_try_native_apps(MediaSnap *snap) {
 // ============================================================================
 // Step 3: the front tab of a running Brave/Chrome/Safari (only when already granted; never prompts)
 // ============================================================================
-static NSString *media_tab_source(NSString *bundle_id, bool safari) {
-    NSString *title = safari ? @"name of current tab of front window" : @"title of active tab of front window";
-    NSString *url = safari ? @"URL of current tab of front window" : @"URL of active tab of front window";
-    return [NSString stringWithFormat:
-        @"with timeout of 4 seconds\n"
-         "tell application id \"%@\"\n"
-         "  if it is not running then return \"\"\n"
-         "  try\n"
-         "    set tn to (%@)\n"
-         "    set u to (%@)\n"
-         "    return tn & tab & u\n"
-         "  on error\n"
-         "    return \"\"\n"
-         "  end try\n"
-         "end tell\n"
-         "end timeout", bundle_id, title, url];
+// Use the browsers' scripting dictionary codes directly. Compiling even a short
+// AppleScript for every poll loads the scripting runtime into the launcher.
+static NSAppleEventDescriptor *media_spec(DescType type, DescType form,
+                                         NSAppleEventDescriptor *key, NSAppleEventDescriptor *parent) {
+    NSAppleEventDescriptor *record = [NSAppleEventDescriptor recordDescriptor];
+    [record setDescriptor:[NSAppleEventDescriptor descriptorWithTypeCode:type] forKeyword:keyAEDesiredClass];
+    [record setDescriptor:[NSAppleEventDescriptor descriptorWithEnumCode:form] forKeyword:keyAEKeyForm];
+    [record setDescriptor:key forKeyword:keyAEKeyData];
+    [record setDescriptor:parent forKeyword:keyAEContainer];
+    return [record coerceToDescriptorType:typeObjectSpecifier];
+}
+
+static NSAppleEventDescriptor *media_property(NSAppleEventDescriptor *object, DescType property) {
+    return media_spec(cProperty, formPropertyID, [NSAppleEventDescriptor descriptorWithTypeCode:property], object);
+}
+
+static NSAppleEventDescriptor *media_tab_event(NSString *bundle_id, bool title) {
+    bool safari = [bundle_id isEqualToString:@"com.apple.Safari"];
+    NSAppleEventDescriptor *target = [NSAppleEventDescriptor descriptorWithBundleIdentifier:bundle_id];
+    NSAppleEventDescriptor *window = media_spec(cWindow, formAbsolutePosition,
+        [NSAppleEventDescriptor descriptorWithInt32:1], [NSAppleEventDescriptor nullDescriptor]);
+    NSAppleEventDescriptor *tab = media_property(window, safari ? 'cTab' : 'acTa');
+    DescType property = title ? pName : (safari ? 'pURL' : 'URL ');
+    NSAppleEventDescriptor *event = [NSAppleEventDescriptor appleEventWithEventClass:kAECoreSuite
+        eventID:kAEGetData targetDescriptor:target returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+    [event setParamDescriptor:media_property(tab, property) forKeyword:keyDirectObject];
+    return event;
+}
+
+static NSString *media_tab_value(NSString *bundle_id, bool title) {
+    NSAppleEventDescriptor *event = media_tab_event(bundle_id, title);
+    NSAppleEventDescriptor *reply = [event sendEventWithOptions:NSAppleEventSendWaitForReply | NSAppleEventSendNeverInteract
+                                                       timeout:4 error:NULL];
+    if ([reply paramDescriptorForKeyword:keyErrorNumber].int32Value != 0) return nil;
+    return [reply paramDescriptorForKeyword:keyDirectObject].stringValue;
 }
 
 static bool media_url_is_playback(NSString *url) {
@@ -434,13 +453,11 @@ static bool media_try_browser_tabs(MediaSnap *snap) {
     for (int i = 0; i < 3; i++) {
         // Background Now Playing polls must never trigger an Automation TCC prompt.
         if (g2_ae_decide(g2_ae_permission(bundles[i], false), false) != G2AeRun) continue;
-        NSString *raw = media_run_script(media_tab_source(bundles[i], i == 2));
-        if (raw.length == 0) continue;
-        NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        NSArray<NSString *> *f = [trimmed componentsSeparatedByString:@"\t"];
-        if (f.count < 2) continue;
-        if (!media_url_is_playback(f[1])) continue;
-        NSString *title = media_strip_suffix(f[0], @" - YouTube");
+        NSString *url = media_tab_value(bundles[i], false);
+        if (!media_url_is_playback(url)) continue;
+        NSString *name = media_tab_value(bundles[i], true);
+        if (!name.length) continue;
+        NSString *title = media_strip_suffix(name, @" - YouTube");
         snprintf(snap->status, sizeof(snap->status), "%s", "playing");
         g2_copy_tsv_field(i == 2 ? @"Safari" : (i == 0 ? @"Brave" : @"Chrome"), snap->app, sizeof(snap->app));
         g2_copy_tsv_field(bundles[i], snap->bundle, sizeof(snap->bundle));
