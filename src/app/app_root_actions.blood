@@ -328,7 +328,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
         } else if rkind is DisplayRowKind.Command {
             let cmd = cmd_at(st.catalog.cmds, st.rows[row_idx].cmd_id)
             // A destructive command only counts as launched once its second press confirms it.
-            let records = if cmd.confirm { app_is_confirm_armed(st, cmd.action, now_ns) } else { !(cmd.action is SystemAction.ResetAllRanking) || (cmd.quit_scope is .Some) }
+            let records = if cmd_confirm_target(cmd) is .Some(target) { app_is_target_armed(st, target, now_ns) } else { !(cmd.action is SystemAction.ResetAllRanking) }
             if records {
                 UsageStore.record_launch(mut st.catalog.usage, cmd.slug, st.query, now_epoch_s())
                 save_usage_store(st.home, st.catalog.usage)
@@ -446,7 +446,8 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
     }
 }
 
-/// Gracefully quit all running non-protected apps (or all except the previously frontmost app).
+/// Gracefully quit all running non-protected apps (or all except the previously frontmost app), once a
+/// second press confirms it.
 priv fn app_run_quit_all_apps(
     mut st: LauncherState,
     host: HostHandle,
@@ -462,9 +463,11 @@ priv fn app_run_quit_all_apps(
     let (front_bid, front_name) = app_resolve_frontmost_app(st, host)
     let plan = plan_quit_all_apps(st.catalog.cat.apps, scope, front_bid, front_name)
     if plan.missing_frontmost || plan.indices.len() == 0 {
+        app_disarm_confirm(mut st)
         app_set_toast(mut st, quit_all_toast(scope, 0, plan.missing_frontmost), now_ns)
         return ()
     }
+    if app_try_arm_confirm(mut st, ConfirmTarget.QuitApps { scope }, quit_all_confirm_toast(scope, plan.indices.len()), now_ns) { return () }
     let acted: u64 = 0
     for idx in plan.indices {
         if live_io {
@@ -488,8 +491,10 @@ priv fn app_run_quit_all_apps(
 }
 
 /// Run a custom user hotkey bound to `cmd:quit-all-apps` or `cmd:quit-all-other-apps`; false otherwise.
+/// The first press shows the command in Root and arms it.
 priv fn app_try_run_quit_all_hotkey(
     mut st: LauncherState,
+    mut vs: LauncherViewState,
     host: HostHandle,
     slot: u64,
     now_ns: u64,
@@ -502,8 +507,12 @@ priv fn app_try_run_quit_all_hotkey(
         Option<QuitAppsScope>.None
     }
     if found is .Some(scope) {
-        UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
-        save_usage_store(st.home, st.catalog.usage)
+        if app_is_target_armed(st, ConfirmTarget.QuitApps { scope }, now_ns) {
+            UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
+            save_usage_store(st.home, st.catalog.usage)
+        } else {
+            let _ = app_show_confirm_row(mut st, mut vs, host, hotkey_item_title(st.catalog.cmds, key), key, now_ns)
+        }
         app_run_quit_all_apps(mut st, host, scope, now_ns)
         true
     } else {
@@ -619,8 +628,7 @@ priv fn root_row_confirm_target(st: LauncherState, row: DisplayRow) -> Option<Co
     if row.kind is DisplayRowKind.Script {
         script_confirm_target(script_at(st.catalog.scripts, row.script_id))
     } else if row.kind is DisplayRowKind.Command && row.ask_prompt.len() == 0 && row.uri_key != DIRECT_PATH_URI_KEY {
-        let act = cmd_at(st.catalog.cmds, row.cmd_id).action
-        if cmd_requires_confirm(act) { .Some(ConfirmTarget.System { action: act }) } else { .None }
+        cmd_confirm_target(cmd_at(st.catalog.cmds, row.cmd_id))
     } else {
         .None
     }
@@ -656,6 +664,11 @@ priv fn app_exec_ctl_root_row(
                     app_show_confirm_command(mut st, mut vs, host, action, row.uri_key.clone(), row.title.clone(), now_ns)
                     app_run_system_action(mut st, mut vs, host, action, now_ns)
                 }
+                ConfirmTarget.QuitApps { scope } => {
+                    let _ = app_show_confirm_row(mut st, mut vs, host, row.title, row.uri_key, now_ns)
+                    app_run_quit_all_apps(mut st, host, scope, now_ns)
+                }
+                ConfirmTarget.ClearUnpinnedClips => ()
                 ConfirmTarget.Script { .. } => {
                     app_show_confirm_script(mut st, mut vs, host, script_at(st.catalog.scripts, row.script_id), now_ns)
                     app_run_script_cmd(mut st, mut vs, host, row.script_id, now_ns)

@@ -433,7 +433,7 @@ A	sig	snip:;sig
   | A script whose result you want to read (`compact`, the default, or `fullOutput`) | `switchblade ctl run "Local IP" --reveal` | The result toast is drawn in the panel. Only a failure summons the panel on its own. |
   | An app, a snippet, a no-argument script you only need to run (`silent`, `paste`), a command with no view (`cmd:audio_mute`, `cmd:media_play_pause`) | `switchblade ctl run "Safari"`, `switchblade ctl run ";sig"`, `switchblade ctl run "Flush DNS"`, `switchblade ctl run "cmd:audio_mute"` | These act without the launcher. `--reveal` would only summon a panel you did not ask for. |
 
-- A command that asks for a second `↵` (Restart, Empty Trash, a script with `needsConfirmation`)
+- A command that asks for a second `↵` (Restart, Empty Trash, Quit All Apps, a script with `needsConfirmation`)
   fails from `ctl run` and waits in Root for `↵`. Add `--confirm` to run it at once.
 - `ctl run` resolves **exact** keys only for `cmd:` and `ext:`. Any other prefixed key is
   handed to the normal search as plain text, so the row you meant is not guaranteed to win and a

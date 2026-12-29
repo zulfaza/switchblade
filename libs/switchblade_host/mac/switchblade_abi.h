@@ -214,6 +214,7 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_SYS_OP_LOGIN_ITEM_STATUS     18u
 #define SWITCHBLADE_SYS_OP_LOGIN_ITEM_ENABLE     19u
 #define SWITCHBLADE_SYS_OP_LOGIN_ITEM_DISABLE    20u
+#define SWITCHBLADE_SYS_OP_LOCK_SCREEN           21u
 
 // Bluetooth device operations for switchblade_mac_bluetooth_action.
 #define SWITCHBLADE_BT_OP_CONNECT      1u
