@@ -1342,12 +1342,37 @@ static int mi_capture_target(MiTargetState *out) {
     return 1;
 }
 
-uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, uint8_t *buf, uint64_t cap) {
+/* True when `rules` (depth, Apple menu, then ignored apps, tab separated) lists the target's executable or name. */
+static int mi_target_is_ignored(const MiTargetState *target, const uint8_t *rules, uint64_t rules_len) {
+    uint64_t start = 0u;
+    int col = 0;
+    for (uint64_t i = 0u; rules && i <= rules_len; i++) {
+        if (i < rules_len && rules[i] != '\t') continue;
+        size_t n = (size_t)(i - start);
+        const char *entry = (const char *)rules + start;
+        if (col >= 2 && n > 0u &&
+            ((strlen(target->bundle) == n && _strnicmp(target->bundle, entry, n) == 0) ||
+             (strlen(target->app_name) == n && _strnicmp(target->app_name, entry, n) == 0))) {
+            return 1;
+        }
+        start = i + 1u;
+        col++;
+    }
+    return 0;
+}
+
+uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, const uint8_t *rules, uint64_t rules_len, uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0u) return 0u;
     MiTargetState target;
     if (!mi_capture_target(&target)) {
         mi_clear_target();
         return mi_copy_line("NONE\t0\t\t\t", buf, cap);
+    }
+    if (mi_target_is_ignored(&target, rules, rules_len)) {
+        mi_clear_target();
+        char ignored[MI_EXE_CAP * 3u];
+        snprintf(ignored, sizeof(ignored), "IGNORED\t%lu\t%s\t%s\t", (unsigned long)target.pid, target.bundle, target.app_name);
+        return mi_copy_line(ignored, buf, cap);
     }
 
     AcquireSRWLockExclusive(&g_mi_lock);

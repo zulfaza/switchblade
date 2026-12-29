@@ -214,3 +214,65 @@ test "Windows menu-items view never shows macOS Accessibility copy" {
     let mac_txt = bytes_into_str(mac_vs.text)
     assert mac_txt.contains("Accessibility Required") && mac_txt.contains("Open Accessibility Settings")
 }
+
+priv fn rules_paths(r: MenuSearchRules, query: str) -> Vec<str> {
+    let m = MenuItemsState.demo()
+    m.rules = r.clone()
+    [m.items[i].path.clone() for i in m.visible(query)]
+}
+
+test "hidden menus match a title at any level or a path from the menu bar, without case or ellipsis" {
+    let all = rules_paths(MenuSearchRules {}, "")
+    assert all.len() == 10 && all.contains("File › Export › PDF…")
+    let export = MenuSearchRules { hidden: [] }
+    assert export.add(MenuSearchList.Hidden, " export ") && !export.add(MenuSearchList.Hidden, "Export")
+    let left = rules_paths(export, "")
+    assert left.len() == 8 && !left.contains("File › Export › PDF…") && left.contains("File › Save")
+    assert rules_paths(export, "pdf").len() == 0
+
+    let path = MenuSearchRules { hidden: [] }
+    assert path.add(MenuSearchList.Hidden, "edit>Find > find...") && path.hidden == ["edit › Find › find..."]
+    assert !rules_paths(path, "").contains("Edit › Find › Find…") && rules_paths(path, "").len() == 9
+    let other = MenuSearchRules { hidden: ["File › Find"] }
+    assert rules_paths(other, "").len() == 10
+    assert !path.add(MenuSearchList.Hidden, " > ") && !path.add(MenuSearchList.Apps, "")
+}
+
+test "disabled items and deep submenus leave the results when the user says so" {
+    let enabled = rules_paths(MenuSearchRules { show_disabled: false }, "")
+    assert enabled.len() == 8 && !enabled.contains("Edit › Undo") && !enabled.contains("File › Revert to Saved")
+    let shallow = rules_paths(MenuSearchRules { depth: 1 }, "")
+    assert shallow.len() == 7 && !shallow.contains("Edit › Find › Find…") && shallow.contains("View › Show Grid")
+    assert menu_search_depth_step(MENU_SEARCH_DEPTH_MAX, true) == 1 && menu_search_depth_step(1, false) == MENU_SEARCH_DEPTH_MAX
+    assert menu_search_depth_step(4, true) == 5 && menu_search_depth_step(4, false) == 3
+}
+
+test "the host line carries the depth, the Apple menu and the ignored apps, and an ignored app shows why" {
+    let r = MenuSearchRules {}
+    assert r.host_line() == "4\t0"
+    assert r.add(MenuSearchList.Apps, "com.Example.Sketchpad") && r.remove(MenuSearchList.Hidden, 0) == Option<str>.Some("Apple")
+    r.depth = 2
+    assert r.host_line() == "2\t1\tcom.example.sketchpad"
+
+    let m = MenuItemsState.demo()
+    menu_items_bind_target(mut m, menu_items_parse_target("IGNORED\t4100\tcom.example.Sketchpad\tSketchpad\t"), "", false, 1000)
+    assert m.status is MenuItemsStatus.Ignored && m.items.len() == 0 && !m.pending
+    let vs = LauncherViewState.new()
+    provide { TextMeasure.Fixed } {
+        render_menu_items_view(mut vs, GlassConfig {}, m, "", 0.0, 0, 0.0, FrameOptions { mode: ViewMode.MenuItems, headless: true }, ActionsMenuState {}, "", ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H })
+    }
+    assert std.text.contains(bytes_into_str(vs.text), "Menu search is off for Sketchpad")
+}
+
+test "menu search rules survive overrides.tsv, and an emptied list does not bring the Apple menu rule back" {
+    assert !OverrideStore.encode_tsv(OverrideStore.new()).contains("MT\t")
+    let o = OverrideStore.new()
+    let _ = o.menu_search.remove(MenuSearchList.Hidden, 0)
+    assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(o)).menu_search.hidden.len() == 0
+    assert o.menu_search.add(MenuSearchList.Hidden, "Services") && o.menu_search.add(MenuSearchList.Apps, "Sketchpad")
+    o.menu_search.show_disabled = false
+    o.menu_search.depth = 6
+    let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(o)).menu_search
+    assert back.hidden == ["Services"] && back.ignored_apps == ["sketchpad"] && !back.show_disabled && back.depth == 6
+    assert OverrideStore.decode_tsv("ML\t99\n").menu_search.depth == MENU_SEARCH_DEPTH_MAX
+}
