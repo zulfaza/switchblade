@@ -12,7 +12,14 @@ A small, sharp launcher for macOS, Windows and Linux, written in [Blood](https:/
 | --- | --- |
 | **macOS 15+**, Apple Silicon | [Disk image](https://anoma.ly/release/switchblade/desktop/stable/macos-arm64-dmg) · [Zip](https://anoma.ly/release/switchblade/desktop/stable/macos-arm64) |
 | **Windows 11 x64** | [Installer](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-setup) · [Zip](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-zip) |
-| **Linux x64**, Wayland or X11 | [AppImage](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-appimage) · [DEB](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-deb) · [RPM](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-rpm) · [Executable](https://anoma.ly/release/switchblade/desktop/stable/linux-x64) |
+| **Linux x64**, Wayland or X11 | [AppImage](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-appimage) · [DEB](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-deb) · [RPM](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-rpm) · [AUR](https://aur.archlinux.org/packages/switchblade-bin) · [Executable](https://anoma.ly/release/switchblade/desktop/stable/linux-x64) |
+
+Or install with a package manager:
+
+```sh
+brew install --cask anomalyco/tap/switchblade   # macOS
+yay -S switchblade-bin                          # Arch Linux (AUR)
+```
 
 The Mac app is signed and notarized, the Windows builds are Authenticode-signed, and both update themselves.
 

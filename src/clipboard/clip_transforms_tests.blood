@@ -110,3 +110,48 @@ test "inject_root_clipboard_hits finds a short word-start match after an earlier
     inject_root_clipboard_hits(mut rows, h, true, "happy", 110, 12)
     assert rows.len() == 1
 }
+
+test "uppercase and mixed-case HTTP(S) schemes classify as links and offer Paste Clean URL" {
+    let h = ClipboardHistory.new()
+    h.recording = true
+    for scheme in ["https", "HTTPS", "HtTp", "http", "HtTpS"] {
+        let url = "$scheme://example.org/?utm_source=demo&id=5#menu"
+        assert ClipboardHistory.record(mut h, url, 100)
+        assert h.items[0].kind is ClipKind.Link
+        assert clip_strip_tracking_url(url) is .Some(s) && s == "$scheme://example.org/?id=5#menu"
+        let acts = build_clipboard_actions_full(h.items[0], 0)
+        assert acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.ClipStripUrl })
+    }
+    // A link without tracking params still omits Paste Clean URL, and multibyte prefixes never trap.
+    assert ClipboardHistory.record(mut h, "HTTPS://example.org/?id=5", 101)
+    assert h.items[0].kind is ClipKind.Link
+    let plain_acts = build_clipboard_actions_full(h.items[0], 0)
+    assert !plain_acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.ClipStripUrl })
+    assert classify_clip_text("éééééé") is ClipKind.Text
+    assert classify_clip_text("FTP://example.org/") is ClipKind.Text
+}
+
+test "Copy Markdown Link preserves destinations with unmatched parentheses" {
+    let m = LinkPreview { domain: "example.org" }
+    assert link_format_markdown("https://example.org/wiki/Foo_(bar)", m) == "[example.org](https://example.org/wiki/Foo_(bar))"
+    assert link_format_markdown("https://example.org/?q=a)b&id=5", m) == "[example.org](<https://example.org/?q=a)b&id=5>)"
+    assert link_format_markdown("https://example.org/?q=a(b&id=5", m) == "[example.org](<https://example.org/?q=a(b&id=5>)"
+    assert link_format_markdown("https://example.org/?q=a)b>c", m) == "[example.org](<https://example.org/?q=a)b\\>c>)"
+    assert link_format_markdown("https://example.org/?q=a\\)b", m) == "[example.org](<https://example.org/?q=a\\\\)b>)"
+    assert link_format_markdown("https://example.org/?q=((((x))))", m) == "[example.org](<https://example.org/?q=((((x))))>)"
+
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        provide { Clipboard.Sim } {
+            let st = test_launcher(ViewMode.Clipboard, true)
+            st.clipboard = ClipboardHistory.new()
+            st.clipboard.recording = true
+            let host = HostHandle { raw: 0 }
+            let url = "https://example.org/?q=a)b&id=5&utm_source=demo"
+            assert ClipboardHistory.record(mut st.clipboard, url, 100)
+            app_refresh_clip_keep(mut st, .None)
+            app_exec_clip_action(mut st, host, RowActionKind.CopyMarkdownLink, 100)
+            assert st.overlay.toast == "Copied Markdown link"
+            assert ClipboardSimControl.read_text() == "[example.org](<https://example.org/?q=a)b&id=5>)"
+        }
+    }
+}

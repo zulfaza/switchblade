@@ -22,10 +22,11 @@ priv const EMOJI_FUZZY_MIN_TERM: u64 = 3
 priv const EMOJI_FUZZY_MAX_TERM: u64 = 32
 priv const EMOJI_TYPO_MIN_TERM: u64 = 4
 priv const EMOJI_TYPO_TOKEN_MAX: u64 = 24
+/// An empty query lists recently used emoji and combos above unused saved combos (`2`) and the
+/// rest of the catalog (`1`), and below `EMOJI_FAV_EMPTY_BASE`.
 priv const EMOJI_RECENT_BASE: u64 = 10000
 priv const EMOJI_CURATED_BONUS: u64 = 350
-/// An empty query lists saved combos first, above every recent pick.
-priv const EMOJI_COMBO_EMPTY_BASE: u64 = 1 << 40
+priv const EMOJI_COMBO_EMPTY_BASE: u64 = 2
 
 @derive(Eq, Copy)
 pub struct EmojiId {
@@ -513,6 +514,12 @@ priv fn emoji_usage_boost(
     if raw_lower == clean { clean_boost } else { std.num.max(UsageStore.boost_for(usage, key, raw_lower, now_s), clean_boost) }
 }
 
+@derive(Copy)
+priv struct EmojiRecent {
+    emoji_idx: u64
+    weight: f64
+}
+
 priv fn emoji_rank_empty(
     catalog: Vec<EmojiEntry>,
     usage: UsageStore,
@@ -523,18 +530,49 @@ priv fn emoji_rank_empty(
     if usage.stats.len() == 0 {
         let hits: Vec<EmojiHit> = Vec.with_capacity(cap)
         for i: u64 in 0..catalog.len() {
-            if hits.len() < cap && catalog[i].category == EmojiCategory.Combos { hits.push(EmojiHit { emoji_idx: i, score: 2 }) }
+            if hits.len() < cap && catalog[i].category == EmojiCategory.Combos {
+                hits.push(EmojiHit { emoji_idx: i, score: EMOJI_COMBO_EMPTY_BASE })
+            }
         }
         for i: u64 in 0..catalog.len() {
-            if hits.len() < cap && catalog[i].category != EmojiCategory.Combos { hits.push(EmojiHit { emoji_idx: i, score: 1 }) }
+            if hits.len() < cap && catalog[i].category != EmojiCategory.Combos {
+                hits.push(EmojiHit { emoji_idx: i, score: 1 })
+            }
         }
         hits
     } else {
-        let hits: Vec<EmojiHit> = Vec.with_capacity(cap)
+        // Rank used emoji and combos together by exact decayed score so picks made seconds apart
+        // do not tie under `suggestion_score`'s milli-unit truncation (~20 min per step).
+        let recents: Vec<EmojiRecent> = Vec.new()
+        let unused_combos: Vec<u64> = Vec.new()
+        let unused_rest: Vec<u64> = Vec.with_capacity(cap)
         for i: u64 in 0..catalog.len() {
-            let sugg = UsageStore.suggestion_score(usage, catalog[i].usage_key, now_s)
-            let score = if catalog[i].category == EmojiCategory.Combos { EMOJI_COMBO_EMPTY_BASE + sugg } else if sugg > 0 { EMOJI_RECENT_BASE + sugg } else { 1 }
-            hits.insert_top_k(move EmojiHit { emoji_idx: i, score: score }, limit, |a: EmojiHit, b: EmojiHit| -> bool { a.score > b.score })
+            let w = UsageStore.global_score(usage, catalog[i].usage_key, now_s)
+            if w >= USAGE_RECENT_THRESHOLD {
+                recents.push(EmojiRecent { emoji_idx: i, weight: w })
+            } else if catalog[i].category == EmojiCategory.Combos {
+                if unused_combos.len() < cap { unused_combos.push(i) }
+            } else if unused_rest.len() < cap {
+                unused_rest.push(i)
+            }
+        }
+        recents.sort_by(|a: EmojiRecent, b: EmojiRecent| -> std.Ordering {
+            if a.weight > b.weight { std.Ordering.Less }
+            else if a.weight < b.weight { std.Ordering.Greater }
+            else { std.Ord.cmp(a.emoji_idx, b.emoji_idx) }
+        })
+        let hits: Vec<EmojiHit> = Vec.with_capacity(cap)
+        let recent_n = recents.len()
+        for r: u64 in 0..std.num.min(recent_n, cap) {
+            hits.push(EmojiHit { emoji_idx: recents[r].emoji_idx, score: EMOJI_RECENT_BASE + (recent_n - r) })
+        }
+        for i in unused_combos {
+            if hits.len() >= cap { break }
+            hits.push(EmojiHit { emoji_idx: i, score: EMOJI_COMBO_EMPTY_BASE })
+        }
+        for i in unused_rest {
+            if hits.len() >= cap { break }
+            hits.push(EmojiHit { emoji_idx: i, score: 1 })
         }
         hits
     }

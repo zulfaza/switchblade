@@ -2,8 +2,18 @@
 // Never ask TCC, install a system tap or post a key.
 #include "desktop_internal.h"
 #include <assert.h>
+#include <notify.h>
 
 static _Atomic bool granted;
+static _Atomic bool his_cache_enabled;
+static _Atomic bool his_cache_valid;
+static _Atomic bool his_cache_val;
+static _Atomic unsigned probe_calls;
+static _Atomic bool probe_pause;
+static dispatch_semaphore_t probe_entered;
+static dispatch_semaphore_t probe_release;
+static int fake_notify_registered;
+static int fake_notify_cancelled;
 static _Atomic bool on_console = true;
 static _Atomic bool session_dict_present = true;
 static _Atomic unsigned hk_console_calls;
@@ -40,7 +50,37 @@ static CGEventMask mask_seen;
 
 static bool probe(void) {
     assert(!pthread_main_np());
+    atomic_fetch_add(&probe_calls, 1);
+    if (atomic_load(&probe_pause)) {
+        bool snap = atomic_load(&granted);
+        dispatch_semaphore_signal(probe_entered);
+        dispatch_semaphore_wait(probe_release, DISPATCH_TIME_FOREVER);
+        return snap;
+    }
+    if (atomic_load(&his_cache_enabled)) {
+        // Mirror HIServices' no-TTL cache: a premature read latches the stale value
+        // until the next com.apple.accessibility.api clears his_cache_valid.
+        if (atomic_load(&his_cache_valid)) return atomic_load(&his_cache_val);
+        bool val = atomic_load(&granted);
+        atomic_store(&his_cache_val, val);
+        atomic_store(&his_cache_valid, true);
+        return val;
+    }
     return atomic_load(&granted);
+}
+
+static uint32_t fake_notify_register(const char *name, int *out_token, dispatch_queue_t queue, notify_handler_t handler) {
+    assert(strcmp(name, "com.apple.tcc.access.changed") == 0);
+    (void)queue; (void)handler;
+    *out_token = 42;
+    fake_notify_registered++;
+    return NOTIFY_STATUS_OK;
+}
+
+static uint32_t fake_notify_cancel(int token) {
+    assert(token == 42);
+    fake_notify_cancelled++;
+    return NOTIFY_STATUS_OK;
 }
 
 static void no_messages(CFMachPortRef port, void *msg, CFIndex size, void *info) {
@@ -77,6 +117,8 @@ static CFMachPortRef fake_tap(CGEventTapOptions options, CGEventMask mask, CGEve
 #define IsSecureEventInputEnabled() false
 #define CGEventSourceKeyState(src, key) false
 #define CGSessionCopyCurrentDictionary() fake_session_dict()
+#define notify_register_dispatch(name, tok, q, h) fake_notify_register((name), (tok), (q), (h))
+#define notify_cancel(tok) fake_notify_cancel((tok))
 #include "ax_access_mac.m"
 #include "summon_keys_mac.m"
 #include "snippets_mac.m"
@@ -400,31 +442,145 @@ int main(void) {
         assert(mask_seen & CGEventMaskBit(kCGEventFlagsChanged));
         assert(mask_seen & CGEventMaskBit(kCGEventLeftMouseDown));
         assert(!(mask_seen & CGEventMaskBit(kCGEventMouseMoved)));
-        // Grant via the immediate-delivery observer bypasses cooldown, clears the prompt guard,
+        // Grant via the immediate-delivery observer waits past the pre-commit window so it
+        // cannot poison HIServices' no-TTL cache, bypasses cooldown, clears the prompt guard,
         // and ends the bounded App Nap wait activity.
         refresh(false);
         assert([desktop.ax_change_obs isKindOfClass:[SwitchbladeAxObserver class]]);
+        SwitchbladeAxObserver *obs = (SwitchbladeAxObserver *)desktop.ax_change_obs;
         atomic_store(&g_ax_perm_prompt_active, true);
         ax_begin_wait_activity();
         assert(ax_wait_activity != nil);
         // Still-untrusted probe keeps the prompt guard active.
         refresh(false);
         assert(atomic_load(&g_ax_perm_prompt_active) && ax_wait_activity != nil);
-        // Force probe triggered by the distributed-notification observer ignores a far-future cooldown.
+
+        atomic_store(&his_cache_enabled, true);
+        atomic_store(&his_cache_val, false);
+        atomic_store(&his_cache_valid, true);
+
+        // 1. OFF -> ON: com.apple.accessibility.api arrives before tccd commits.
         unsigned wakes_before = wakes;
+        unsigned probes_before = atomic_load(&probe_calls);
         atomic_store(&ax_next_probe, UINT64_MAX);
-        atomic_store(&granted, true);
-        [(SwitchbladeAxObserver *)desktop.ax_change_obs onAccessibilityChanged:nil];
+        atomic_store(&his_cache_valid, false); // HIServices' apiNotifyCallback cleared its cache.
+        [obs onAccessibilityChanged:nil];
+        // Neither a fallback poll nor a forced focus probe may query during the settle window.
+        assert(switchblade_mac_ax_is_trusted() == 0);
+        ax_access_on_key();
         dispatch_sync(ax_access_queue(), ^{});
         drain_main();
+        assert(atomic_load(&probe_calls) == probes_before && !atomic_load(&his_cache_valid));
+        assert(wakes == wakes_before);
+        // tccd commits 50 ms later and posts com.apple.tcc.access.changed.
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+        atomic_store(&granted, true);
+        ax_on_tcc_changed();
+        for (int i = 0; i < 30 && switchblade_mac_ax_is_trusted() == 0; i++)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
         assert(switchblade_mac_ax_is_trusted() == 1);
         assert(wakes == wakes_before + 1);
         assert(!atomic_load(&g_ax_perm_prompt_active) && ax_wait_activity == nil);
-        // Unwatch also releases any still-active wait activity.
+
+        // 2. ON -> OFF with slow tccd (> AX_NOTIFY_MIN_SETTLE_MS): must wait for tcc.access.changed
+        //    rather than latching the stale true at 250 ms.
+        wakes_before = wakes;
+        probes_before = atomic_load(&probe_calls);
+        atomic_store(&his_cache_valid, false);
+        [obs onAccessibilityChanged:nil];
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.35, false);
+        dispatch_sync(ax_access_queue(), ^{});
+        drain_main();
+        assert(atomic_load(&probe_calls) == probes_before && !atomic_load(&his_cache_valid));
+        atomic_store(&granted, false);
+        ax_on_tcc_changed();
+        for (int i = 0; i < 20 && switchblade_mac_ax_is_trusted() == 1; i++)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+        assert(switchblade_mac_ax_is_trusted() == 0 && wakes == wakes_before + 1);
+
+        // 3. ON -> OFF while ax_trusted was still false and granted is transiently true at t = 0:
+        //    must never flash Granted or emit a wake.
+        wakes_before = wakes;
+        atomic_store(&granted, true);
+        atomic_store(&his_cache_valid, false);
+        [obs onAccessibilityChanged:nil];
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+        atomic_store(&granted, false);
+        ax_on_tcc_changed();
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.35, false);
+        dispatch_sync(ax_access_queue(), ^{});
+        drain_main();
+        assert(switchblade_mac_ax_is_trusted() == 0 && wakes == wakes_before);
+
+        // 4. tcc.access.changed arriving right before com.apple.accessibility.api still skips t = 0
+        //    and settles on the fast path (< 600 ms, before the 1000 ms cap).
+        wakes_before = wakes;
+        probes_before = atomic_load(&probe_calls);
+        atomic_store(&granted, true);
+        ax_on_tcc_changed();
+        atomic_store(&his_cache_valid, false);
+        [obs onAccessibilityChanged:nil];
+        dispatch_sync(ax_access_queue(), ^{});
+        drain_main();
+        assert(atomic_load(&probe_calls) == probes_before && !atomic_load(&his_cache_valid));
+        for (int i = 0; i < 30 && switchblade_mac_ax_is_trusted() == 0; i++)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+        assert(switchblade_mac_ax_is_trusted() == 1 && wakes == wakes_before + 1);
+
+        // 5. Rapid double-toggle (ON -> OFF -> ON) does not reuse the first tcc.access.changed.
+        wakes_before = wakes;
+        atomic_store(&his_cache_valid, false);
+        [obs onAccessibilityChanged:nil];
+        atomic_store(&granted, false);
+        ax_on_tcc_changed();
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+        atomic_store(&his_cache_valid, false);
+        [obs onAccessibilityChanged:nil];
+        // Still waiting for the second toggle's commit; must not latch false at 300 ms.
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.32, false);
+        dispatch_sync(ax_access_queue(), ^{});
+        drain_main();
+        assert(!atomic_load(&his_cache_valid) && switchblade_mac_ax_is_trusted() == 1);
+        atomic_store(&granted, true);
+        ax_on_tcc_changed();
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+        dispatch_sync(ax_access_queue(), ^{});
+        drain_main();
+        assert(switchblade_mac_ax_is_trusted() == 1 && wakes == wakes_before);
+
+        // 6. Fallback cap: if com.apple.tcc.access.changed never arrives, still updates past 1000 ms.
+        wakes_before = wakes;
+        atomic_store(&his_cache_valid, false);
+        [obs onAccessibilityChanged:nil];
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+        atomic_store(&granted, false);
+        for (int i = 0; i < 70 && switchblade_mac_ax_is_trusted() == 1; i++)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+        assert(switchblade_mac_ax_is_trusted() == 0 && wakes == wakes_before + 1);
+
+        // 7. An in-flight probe overtaken by com.apple.accessibility.api is dropped without publishing.
+        atomic_store(&his_cache_enabled, false);
+        probe_entered = dispatch_semaphore_create(0);
+        probe_release = dispatch_semaphore_create(0);
+        wakes_before = wakes;
+        atomic_store(&granted, true);
+        atomic_store(&probe_pause, true);
+        ax_access_on_key();
+        assert(dispatch_semaphore_wait(probe_entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        atomic_store(&granted, false);
+        [obs onAccessibilityChanged:nil];
+        atomic_store(&probe_pause, false);
+        dispatch_semaphore_signal(probe_release);
+        dispatch_sync(ax_access_queue(), ^{});
+        drain_main();
+        assert(switchblade_mac_ax_is_trusted() == 0 && wakes == wakes_before);
+
+        // Unwatch also releases any still-active wait activity and cancels the Darwin observer.
         ax_begin_wait_activity();
         assert(ax_wait_activity != nil);
+        int cancelled_before = fake_notify_cancelled;
         ax_access_unwatch(&desktop);
-        assert(ax_wait_activity == nil);
+        assert(ax_wait_activity == nil && fake_notify_registered > 0 && fake_notify_cancelled == cancelled_before + 1);
         puts("Accessibility: posting guard, grant, revoke, console switching, listener reinstall and tap teardown passed");
     }
 }

@@ -49,9 +49,15 @@ pub struct ScriptCmd {
     pub ws_mask: u64
     pub subtitle: str
     pub symbol: str
+    /// Resolved local image path from `@switchblade.icon` / `@raycast.icon`, or `""`.
+    pub icon_path: str = ""
+    /// Optional dark-mode local image path from `@switchblade.iconDark` / `@raycast.iconDark`, or `""`.
+    pub icon_dark_path: str = ""
     pub mode: ScriptMode
     pub input: ScriptInput = ScriptInput.None
     pub takes_arg: bool = false
+    /// Ask for a second ↵ before every run.
+    pub needs_confirm: bool = false
     pub arg_placeholder: str = ""
     pub cwd: str = ""
     pub is_path_cmd: bool = false
@@ -221,6 +227,7 @@ priv fn script_symbol_ok(v: str) -> bool {
     }
 }
 
+
 /// `# @switchblade.title Flush DNS` (or `// @raycast.title …` in a JS or TS script) as key `title` and its value.
 priv fn script_header_kv(line: str) -> Option<ScriptHeaderKv> {
     let t: str = std.text.trim(line)
@@ -237,17 +244,25 @@ priv fn script_header_kv(line: str) -> Option<ScriptHeaderKv> {
 }
 
 /// A script command from its path and the first lines of its text: `title`, `mode`, `input`, `arg` /
-/// `argument1`, `cwd` / `currentDirectoryPath`, `icon` or `symbol`, `description` or `subtitle`, and
-/// `alias`, `keywords` and `packageName` from the first 30 lines' `@switchblade.*` or `@raycast.*` headers.
+/// `argument1`, `cwd` / `currentDirectoryPath`, `icon`, `iconDark` or `symbol`, `description` or
+/// `subtitle`, and `needsConfirmation`, `alias`, `keywords` and `packageName` from the first 30 lines'
+/// `@switchblade.*` or `@raycast.*` headers.
 priv fn parse_script_metadata(id: ScriptId, path: str, head_text: str) -> ScriptCmd {
+    parse_script_metadata_for(id, path, head_text, "", Platform.detect())
+}
+
+priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home: str, platform: Platform) -> ScriptCmd {
     let file = script_file_name(path)
     let title: str = ""
     let subtitle: str = ""
     let symbol: str = ""
+    let icon_path: str = ""
+    let icon_dark_path: str = ""
     let mode = ScriptMode.Compact
     let input = ScriptInput.None
     let takes_arg = false
     let arg_placeholder: str = ""
+    let needs_confirm = false
     let cwd: str = ""
     let kws: str = ""
     let n: u64 = 0
@@ -261,6 +276,10 @@ priv fn parse_script_metadata(id: ScriptId, path: str, head_text: str) -> Script
                 arg_placeholder = if ph.len() > 0 { ph } else { "Argument" }
                 continue
             }
+            if kv.key == "needsconfirmation" {
+                needs_confirm = std.text.lower(script_unquote(kv.value)) != "false"
+                continue
+            }
             if kv.value.len() == 0 { continue }
             if kv.key == "title" { title = kv.value.clone() }
             else if kv.key == "mode" { mode = script_mode_parse(kv.value) }
@@ -272,7 +291,24 @@ priv fn parse_script_metadata(id: ScriptId, path: str, head_text: str) -> Script
                 }
             }
             else if kv.key == "cwd" || kv.key == "currentdirectorypath" { cwd = script_unquote(kv.value) }
-            else if (kv.key == "icon" || kv.key == "symbol") && script_symbol_ok(kv.value) { symbol = kv.value.clone() }
+            else if kv.key == "symbol" && script_symbol_ok(kv.value) { symbol = kv.value.clone() }
+            else if kv.key == "icon" {
+                let img = script_resolve_icon_path_for(kv.value, path, home, platform)
+                if img.len() > 0 {
+                    icon_path = img
+                } else {
+                    let raw = script_unquote(kv.value)
+                    let ext_low = script_icon_ext_lower(raw, std.path.PathFlavor.Posix)
+                    if !script_is_image_ext(ext_low) && script_symbol_ok(raw) {
+                        symbol = raw
+                        icon_path = ""
+                    }
+                }
+            }
+            else if kv.key == "icondark" {
+                let img = script_resolve_icon_path_for(kv.value, path, home, platform)
+                if img.len() > 0 { icon_dark_path = img }
+            }
             else if kv.key == "description" || kv.key == "subtitle" { subtitle = kv.value.clone() }
             else if kv.key == "alias" || kv.key == "keywords" || kv.key == "packagename" {
                 if kws.len() > 0 { kws.push(" ") }
@@ -296,9 +332,12 @@ priv fn parse_script_metadata(id: ScriptId, path: str, head_text: str) -> Script
         title: ttl,
         subtitle: if subtitle.len() > 0 { subtitle } else { file },
         symbol: if symbol.len() > 0 { symbol } else { SCRIPT_DEFAULT_SYMBOL },
+        icon_path,
+        icon_dark_path,
         mode,
         input,
         takes_arg,
+        needs_confirm,
         arg_placeholder,
         cwd,
         keywords_lower: kw_low,
@@ -416,7 +455,7 @@ pub fn ScriptCatalog.new() -> ScriptCatalog {
 pub fn ScriptCatalog.demo() -> ScriptCatalog {
     ScriptCatalog {
         items: [
-            parse_script_metadata(ScriptId { raw: 0 }, "/demo/scripts/flush-dns.sh", "#!/bin/bash\n# @switchblade.title Flush DNS Cache\n# @switchblade.mode silent\n# @switchblade.icon network\n# @switchblade.description Reset the macOS resolver cache\n# @switchblade.keywords dns cache network\n"),
+            parse_script_metadata(ScriptId { raw: 0 }, "/demo/scripts/flush-dns.sh", "#!/bin/bash\n# @switchblade.title Flush DNS Cache\n# @switchblade.mode silent\n# @switchblade.needsConfirmation true\n# @switchblade.icon network\n# @switchblade.description Reset the macOS resolver cache\n# @switchblade.keywords dns cache network\n"),
             parse_script_metadata(ScriptId { raw: 1 }, "/demo/scripts/git-status.sh", "#!/bin/bash\n# @raycast.schemaVersion 1\n# @raycast.title Git Status Summary\n# @raycast.mode fullOutput\n# @raycast.icon arrow.triangle.branch\n# @raycast.packageName Developer\n"),
             parse_script_metadata(ScriptId { raw: 2 }, "/demo/scripts/local-ip.js", "#!/usr/bin/env node\n// @switchblade.title Copy Local IP\n// @switchblade.mode compact\n// @switchblade.icon wifi\n// @switchblade.alias ip address\n"),
             parse_script_metadata(ScriptId { raw: 3 }, "/demo/scripts/jq-filter.sh", "#!/bin/bash\n# @switchblade.title Filter JSON with jq\n# @switchblade.mode paste\n# @switchblade.input selection\n# @switchblade.arg jq expression\n# @switchblade.icon curlybraces\n# @switchblade.description Pipe selection or clipboard JSON through jq\n# @switchblade.keywords jq json filter transform\n"),
@@ -437,9 +476,12 @@ pub fn ScriptCatalog.load_with_path(scripts_dir: str, path_env: str, user_home: 
             let real_sd = std.sys.Fs.resolve(clean_sd) ?? ""
             if real_sd.len() > 0 { seen_dirs.insert(real_sd, true) }
         }
+        let platform = Platform.detect()
         for p in host_scan_scripts(scripts_dir) {
             let head = if script_can_parse_header(p) { host_read_text_head(p, SCRIPT_HEAD_BYTES) } else { "" }
-            let sc = parse_script_metadata(ScriptId { raw: cat.items.len().to_u32() }, p, head)
+            let sc = parse_script_metadata_for(ScriptId { raw: cat.items.len().to_u32() }, p, head, user_home, platform)
+            sc.icon_path = script_existing_icon_path(sc.icon_path)
+            sc.icon_dark_path = script_existing_icon_path(sc.icon_dark_path)
             if !seen_slugs.contains(sc.slug) {
                 seen_slugs.insert(sc.slug.clone(), true)
                 cat.items.push(sc)
@@ -492,6 +534,12 @@ pub fn ScriptCatalog.load_from_dir(home: str) -> ScriptCatalog needs { Extension
 
 priv fn script_at(cat: ScriptCatalog, id: ScriptId) -> ScriptCmd {
     cat.items[id.raw.to_u64()].clone()
+}
+
+/// The catalog's command for a stored `script:` key, if it still lists one.
+priv fn script_find_key(cat: ScriptCatalog, key: str) -> Option<ScriptId> {
+    for sc in cat.items { if sc.uri_key == key { return .Some(sc.id) } }
+    .None
 }
 
 /// The catalog's command at `path`, if it still lists one.
@@ -559,6 +607,7 @@ priv fn script_outcome(res: ScriptRunResult, title: str) -> ScriptOutcome {
 priv fn script_key(sc: ScriptCmd) -> str {
     sc.uri_key.clone()
 }
+
 
 priv fn row_from_script(sc: ScriptCmd, flags: RowBuildFlags, rc: RankReceipt) -> DisplayRow {
     DisplayRow {

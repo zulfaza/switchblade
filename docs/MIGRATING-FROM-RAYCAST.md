@@ -313,6 +313,7 @@ Scanner rules, so flatten accordingly:
 | `@raycast.mode silent` | Speaks only on failure |
 | `@raycast.mode fullOutput` | Copies all stdout to the clipboard |
 | `@raycast.argument1` | Prompts for one argument, passed as `$1` and `$SWITCHBLADE_ARG` (JSON `{"placeholder":"…"}` or plain text) |
+| `@raycast.needsConfirmation` | `true` asks for a second `↵` before each run, also from a hotkey; `switchblade ctl run` needs `--confirm` |
 | `@raycast.argument2`, `argument3`, dropdowns | Ignored — flag multi-argument scripts |
 | `@raycast.icon` | Used when it is a valid SF Symbol name; emoji and `.png` paths fall back to `terminal.fill` |
 
@@ -432,6 +433,8 @@ A	sig	snip:;sig
   | A script whose result you want to read (`compact`, the default, or `fullOutput`) | `switchblade ctl run "Local IP" --reveal` | The result toast is drawn in the panel. Only a failure summons the panel on its own. |
   | An app, a snippet, a no-argument script you only need to run (`silent`, `paste`), a command with no view (`cmd:audio_mute`, `cmd:media_play_pause`) | `switchblade ctl run "Safari"`, `switchblade ctl run ";sig"`, `switchblade ctl run "Flush DNS"`, `switchblade ctl run "cmd:audio_mute"` | These act without the launcher. `--reveal` would only summon a panel you did not ask for. |
 
+- A command that asks for a second `↵` (Restart, Empty Trash, Quit All Apps, a script with `needsConfirmation`)
+  fails from `ctl run` and waits in Root for `↵`. Add `--confirm` to run it at once.
 - `ctl run` resolves **exact** keys only for `cmd:` and `ext:`. Any other prefixed key is
   handed to the normal search as plain text, so the row you meant is not guaranteed to win and a
   fallback command (Google, then GitHub, unless you changed them) can open instead:
@@ -445,6 +448,9 @@ report the selected remap. If it says **Not active**, check the message under Qu
 **⌘R** to retry after granting access or reconnecting a keyboard, or **Turn Off** to cancel the
 saved request. Switchblade also rechecks automatically. Disabling or quitting restores the original
 mapping; after a crash, the next launch checks the undo before applying your saved choice.
+The key can be Caps Lock or any left or right modifier (Windows: Caps Lock, Right Ctrl, Right Alt).
+While Hyperkey is on, a change of **Include ⇧** also changes the shortcuts recorded with it. If the
+new chord is in use, both shortcuts keep their chords and Switchblade tells you which one stayed.
 
 Example rows:
 

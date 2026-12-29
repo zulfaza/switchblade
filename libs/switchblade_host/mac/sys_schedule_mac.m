@@ -18,6 +18,10 @@
 // Async Native macOS EventKit Schedule Fetch
 // -----------------------------------------------------------------------------
 
+#define SB_SCHED_MAX_EVENTS    800u
+// Matches ctl_mac.m and stays inside g2_tsv_field_ns (4095) and switchblade_mac_open_url (< 4096).
+#define SB_SCHED_URL_MAX_BYTES 2048u
+
 static char g_sched_buf[524288];
 static G2TsvSlot g_sched_slot = G2_TSV_SLOT_INIT(g_sched_buf, true);
 // True while macOS shows the Calendar TCC dialog, so blur never hides the panel under it.
@@ -39,6 +43,48 @@ static void store_schedule_tsv(NSString *tsv, uint64_t mySeq, uint64_t host) {
     }
 }
 
+/// Key for collapsing mirrored copies of the same event across calendars while keeping simultaneous
+/// same-title meetings with distinct links, rooms or notes. Callers pass `g2_tsv_field_ns` output so
+/// `'\t'` cannot appear inside any field; URL, location and notes stay case-sensitive for link tokens.
+static NSString *switchblade_schedule_dedupe_key(long long s_ep, long long e_ep, bool all_day,
+    NSString *title, NSString *url, NSString *loc, NSString *notes) {
+    return [NSString stringWithFormat:@"%lld\t%lld\t%d\t%@\t%@\t%@\t%@",
+        s_ep, e_ep, all_day ? 1 : 0, (title ?: @"").lowercaseString,
+        url ?: @"", loc ?: @"", notes ?: @""];
+}
+
+/// Sanitizes, deduplicates and appends one `EV` TSV row when it fits in `max_bytes - 1` UTF-8 bytes
+/// (matching `g2_tsv_slot_store`'s NUL-terminated buffer). Returns false only when the buffer cannot
+/// fit the row; duplicates are skipped and return true.
+static bool switchblade_schedule_append_row(NSMutableString *out, size_t *out_bytes, size_t max_bytes,
+    NSMutableSet<NSString *> *seen, NSUInteger *count,
+    long long s_ep, long long e_ep, bool all_day,
+    int cr, int cg, int cb_c, NSString *cal_hex,
+    NSString *raw_cal_name, NSString *raw_title, NSString *raw_loc,
+    NSString *raw_url, NSString *raw_notes,
+    long long s_tz, long long e_tz) {
+    NSString *title = g2_tsv_field_ns(raw_title ?: @"(Untitled)", 120);
+    NSString *loc = g2_tsv_field_ns(raw_loc ?: @"", 160);
+    NSString *urlS = g2_tsv_field_ns(raw_url ?: @"", SB_SCHED_URL_MAX_BYTES);
+    NSString *notes = g2_tsv_field_ns(raw_notes ?: @"", 320);
+    NSString *dedupeKey = switchblade_schedule_dedupe_key(s_ep, e_ep, all_day, title, urlS, loc, notes);
+    if ([seen containsObject:dedupeKey]) return true;
+    NSString *calName = g2_tsv_field_ns(raw_cal_name ?: @"Calendar", 48);
+    NSString *row = [NSString stringWithFormat:
+        @"EV\t%lld\t%lld\t%d\t%d\t%d\t%d\t%@\t%@\t%@\t%@\t%@\t%@\t%lld\t%lld\n",
+        s_ep, e_ep, all_day ? 1 : 0, cr, cg, cb_c, calName, title, loc, urlS, notes,
+        cal_hex ?: @"", s_tz, e_tz];
+    NSUInteger rowBytes = [row lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (rowBytes == 0 || (size_t)rowBytes >= max_bytes || *out_bytes >= max_bytes - (size_t)rowBytes) {
+        return false;
+    }
+    [seen addObject:dedupeKey];
+    [out appendString:row];
+    *out_bytes += (size_t)rowBytes;
+    (*count)++;
+    return true;
+}
+
 static void fetch_eventkit_events(EKEventStore *store, uint64_t days, uint64_t mySeq, uint64_t host) {
     NSCalendar *cal = [NSCalendar currentCalendar];
     NSDate *start = [cal startOfDayForDate:[NSDate date]];
@@ -54,17 +100,14 @@ static void fetch_eventkit_events(EKEventStore *store, uint64_t days, uint64_t m
     }];
 
     NSMutableString *out = [NSMutableString stringWithString:@"STATUS\tok\n"];
+    size_t outBytes = (size_t)[out lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     NSMutableSet<NSString *> *seen = [NSMutableSet setWithCapacity:64];
     NSUInteger count = 0;
     for (EKEvent *ev in events) {
-        if (count >= 800 || out.length > (sizeof(g_sched_buf) - 2048u)) break;
+        if (count >= SB_SCHED_MAX_EVENTS) break;
         if (ev.status == EKEventStatusCanceled) continue;
         long long s_ep = llround(ev.startDate.timeIntervalSince1970);
         long long e_ep = llround(ev.endDate.timeIntervalSince1970);
-        NSString *dedupeKey = [NSString stringWithFormat:@"%lld|%lld|%d|%@",
-            s_ep, e_ep, ev.isAllDay ? 1 : 0, (ev.title ?: @"").lowercaseString];
-        if ([seen containsObject:dedupeKey]) continue;
-        [seen addObject:dedupeKey];
         // Columns 4-6 keep the decimal RGB row shape; column 12 is the calendar's real sRGB color as
         // `rrggbb`, empty when EventKit gives the calendar no color.
         int cr = 96, cg = 165, cb_c = 250;
@@ -85,14 +128,12 @@ static void fetch_eventkit_events(EKEventStore *store, uint64_t days, uint64_t m
         long long e_tz = localtime_r(&e_time, &e_tm)
             ? (long long)e_tm.tm_gmtoff
             : (long long)[localTz secondsFromGMTForDate:(ev.endDate ?: ev.startDate)];
-        NSString *calName = g2_tsv_field_ns(ev.calendar.title ?: @"Calendar", 48);
-        NSString *title = g2_tsv_field_ns(ev.title ?: @"(Untitled)", 120);
-        NSString *loc = g2_tsv_field_ns(ev.location ?: @"", 160);
-        NSString *urlS = g2_tsv_field_ns(ev.URL ? ev.URL.absoluteString : @"", 220);
-        NSString *notes = g2_tsv_field_ns(ev.notes ?: @"", 320);
-        [out appendFormat:@"EV\t%lld\t%lld\t%d\t%d\t%d\t%d\t%@\t%@\t%@\t%@\t%@\t%@\t%lld\t%lld\n",
-            s_ep, e_ep, ev.isAllDay ? 1 : 0, cr, cg, cb_c, calName, title, loc, urlS, notes, calHex, s_tz, e_tz];
-        count++;
+        if (!switchblade_schedule_append_row(out, &outBytes, sizeof(g_sched_buf), seen, &count,
+                s_ep, e_ep, ev.isAllDay, cr, cg, cb_c, calHex,
+                ev.calendar.title, ev.title, ev.location,
+                ev.URL ? ev.URL.absoluteString : nil, ev.notes, s_tz, e_tz)) {
+            break;
+        }
     }
     store_schedule_tsv(out, mySeq, host);
 }
@@ -265,21 +306,38 @@ bool gui2_sys_prompt_camera_access(uint64_t host) {
 // Async Native EventKit Create Event
 // -----------------------------------------------------------------------------
 
-/// Calendar-queue only. Build and save an EKEvent (optionally recurring) on the default calendar;
-/// reports the result via SWITCHBLADE_MENU_SCHEDULE_CREATE_DONE with b = 0 created, 2 no default
-/// calendar, 3 invalid date, 4 save error, then refreshes the schedule TSV on success.
-static void switchblade_schedule_create_now(uint64_t h, NSString *titleStr, int64_t year,
-    uint64_t month, uint64_t day, uint64_t hour, uint64_t minute, uint64_t duration_min,
-    uint64_t all_day, uint64_t recur_code, uint64_t weekday_mask, EKEventStore *store) {
-    NSCalendar *cal = [NSCalendar currentCalendar];
+/// Gregorian calendar anchored to `tz` so civil draft components from Blood are never shifted by
+/// the user's selected macOS display calendar (for example Buddhist or Japanese).
+static NSCalendar *switchblade_schedule_gregorian_calendar(NSTimeZone *tz) {
+    NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    cal.timeZone = tz ?: [NSTimeZone localTimeZone];
+    return cal;
+}
+
+/// Converts Gregorian civil draft components into an `NSDate` in `tz` (defaulting to local time).
+static NSDate *switchblade_schedule_draft_start_date(int64_t year, uint64_t month, uint64_t day,
+    uint64_t hour, uint64_t minute, NSTimeZone *tz) {
+    NSTimeZone *localTz = tz ?: [NSTimeZone localTimeZone];
+    NSCalendar *cal = switchblade_schedule_gregorian_calendar(localTz);
     NSDateComponents *dc = [[NSDateComponents alloc] init];
     dc.year = (NSInteger)year;
     dc.month = (NSInteger)month;
     dc.day = (NSInteger)day;
     dc.hour = (NSInteger)hour;
     dc.minute = (NSInteger)minute;
-    dc.timeZone = [NSTimeZone localTimeZone];
-    NSDate *startDate = [cal dateFromComponents:dc];
+    dc.timeZone = localTz;
+    return [cal dateFromComponents:dc];
+}
+
+/// Calendar-queue only. Build and save an EKEvent (optionally recurring) on the default calendar;
+/// reports the result via SWITCHBLADE_MENU_SCHEDULE_CREATE_DONE with b = 0 created, 2 no default
+/// calendar, 3 invalid date, 4 save error, then refreshes the schedule TSV on success.
+static void switchblade_schedule_create_now(uint64_t h, NSString *titleStr, int64_t year,
+    uint64_t month, uint64_t day, uint64_t hour, uint64_t minute, uint64_t duration_min,
+    uint64_t all_day, uint64_t recur_code, uint64_t weekday_mask, EKEventStore *store) {
+    NSTimeZone *localTz = [NSTimeZone localTimeZone];
+    NSCalendar *cal = switchblade_schedule_gregorian_calendar(localTz);
+    NSDate *startDate = switchblade_schedule_draft_start_date(year, month, day, hour, minute, localTz);
     if (!startDate) {
         switchblade_desktop_notify_b(h, SWITCHBLADE_MENU_SCHEDULE_CREATE_DONE, 3);
         return;
@@ -294,7 +352,7 @@ static void switchblade_schedule_create_now(uint64_t h, NSString *titleStr, int6
     ev.calendar = calendar;
     ev.startDate = startDate;
     ev.allDay = (all_day != 0uLL);
-    ev.timeZone = [NSTimeZone localTimeZone];
+    ev.timeZone = localTz;
     if (ev.allDay) {
         ev.endDate = [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:startDate options:0];
     } else {

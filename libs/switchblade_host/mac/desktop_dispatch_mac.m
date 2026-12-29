@@ -240,9 +240,39 @@ static void desktop_launch_app_url(NSURL *url) {
     }];
 }
 
+// True when pid owns at least one visible, normal-layer window on the current Space.
+// Uses CGWindowListCopyWindowInfo metadata only (no Screen Recording or Accessibility prompt).
+static bool desktop_pid_has_visible_window(pid_t pid) {
+    if (pid <= 0) return false;
+    CFArrayRef wins = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (!wins) return false;
+    bool found = false;
+    CFIndex cnt = CFArrayGetCount(wins);
+    for (CFIndex i = 0; i < cnt; i++) {
+        NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wins, i);
+        NSNumber *layer = info[(NSString *)kCGWindowLayer];
+        if (layer && layer.intValue != 0) continue;
+        NSNumber *alpha = info[(NSString *)kCGWindowAlpha];
+        if (alpha && alpha.doubleValue <= 0.0) continue;
+        NSNumber *pidNum = info[(NSString *)kCGWindowOwnerPID];
+        if (!pidNum || (pid_t)pidNum.intValue != pid) continue;
+        NSDictionary *boundsDict = info[(NSString *)kCGWindowBounds];
+        CGRect bounds = CGRectZero;
+        if (boundsDict && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+            if (bounds.size.width < 48.0 || bounds.size.height < 36.0) continue;
+        }
+        found = true;
+        break;
+    }
+    CFRelease(wins);
+    return found;
+}
+
 int64_t switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, uint64_t op) {
     if (!path_or_bid || len == 0 || len >= 2048) return 0;
-    if (op < SWITCHBLADE_APP_OP_QUIT || op > SWITCHBLADE_APP_OP_QUIT_STATUS) return 0;
+    if (op < SWITCHBLADE_APP_OP_QUIT || op > SWITCHBLADE_APP_OP_HIDE_IF_FRONTMOST) return 0;
     if (desktop_is_headless()) return 0;
 
     @autoreleasepool {
@@ -295,6 +325,33 @@ int64_t switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, 
         }
         if (selfBundleId.length > 0 && targetBid.length > 0 && [selfBundleId isEqualToString:targetBid]) {
             return 0;
+        }
+
+        if (op == SWITCHBLADE_APP_OP_HIDE_IF_FRONTMOST) {
+            NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+            if (!front || front.terminated || front.hidden) return 0;
+            pid_t fpid = front.processIdentifier;
+            if (fpid <= 0 || fpid == self_pid) return 0;
+            bool hit = false;
+            if (isPath && front.bundleURL.path.length > 0) {
+                NSString *frontPath = front.bundleURL.path;
+                if ([frontPath isEqualToString:spec] || (targetCanonPath && [frontPath isEqualToString:targetCanonPath])) {
+                    hit = true;
+                } else if (targetCanonPath) {
+                    NSString *frontCanon = desktop_canon_path_or_nil(frontPath);
+                    if (frontCanon && [frontCanon isEqualToString:targetCanonPath]) hit = true;
+                }
+            }
+            if (!hit && targetBid.length > 0 && front.bundleIdentifier.length > 0 &&
+                [front.bundleIdentifier isEqualToString:targetBid]) {
+                hit = true;
+            }
+            if (!hit || !desktop_pid_has_visible_window(fpid)) return 0;
+            // -[NSRunningApplication hide] is asynchronous and can return NO on macOS 27 even
+            // when the app hides; the target is already frontmost with a visible window, so do
+            // not return 0 and immediately re-activate it.
+            (void)[front hide];
+            return 1;
         }
 
         NSMutableArray<NSRunningApplication *> *matched = [NSMutableArray array];
