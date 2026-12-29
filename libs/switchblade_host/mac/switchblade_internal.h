@@ -129,7 +129,16 @@ bool switchblade_desktop_is_headless(void);
 bool switchblade_session_on_console(void);
 bool ax_can_post_events(void);
 bool ax_is_password_manager_bundle(NSString *bid);
-void switchblade_desktop_expand_snippet_for_pid(pid_t expected_pid, NSUInteger backspace_utf16_count, NSString *expanded_text, uint64_t cursor_back);
+// What replaces a typed keyword. `html` is nil for plain text. `keep_next` leaves the character after
+// the keyword where it is.
+typedef struct {
+    NSUInteger erase_utf16;
+    bool keep_next;
+    NSString *text;
+    NSData *html;
+    uint64_t cursor_back;
+} SwitchbladeSnippetPaste;
+void switchblade_desktop_expand_snippet_for_pid(pid_t expected_pid, SwitchbladeSnippetPaste paste);
 void switchblade_snippets_on_panel_visible(bool visible);
 void switchblade_snippets_on_console(bool on_console);
 void switchblade_snippets_shutdown(void);

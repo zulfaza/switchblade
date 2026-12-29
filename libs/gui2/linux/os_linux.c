@@ -740,7 +740,7 @@ uint64_t switchblade_mac_snippets_sync(uint64_t h, const uint8_t *t, uint64_t tl
 uint64_t switchblade_mac_snippets_configure(uint64_t h, uint64_t t, uint64_t d, const uint8_t *a, uint64_t al) { (void)h;(void)t;(void)d;(void)a;(void)al; return 0; }
 uint64_t switchblade_mac_snippets_pending(uint64_t h) { (void)h; return 0; }
 uint64_t switchblade_mac_snippets_take(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
-uint64_t switchblade_mac_snippets_apply(uint64_t h, const uint8_t *t, uint64_t tl, uint64_t cb) { (void)h;(void)t;(void)tl;(void)cb; return 0; }
+uint64_t switchblade_mac_snippets_apply(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *m, uint64_t ml, uint64_t cb) { (void)h;(void)t;(void)tl;(void)m;(void)ml;(void)cb; return 0; }
 uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled);
 uint64_t switchblade_mac_set_summon_keys(uint64_t h, uint64_t k, uint64_t m) { (void)h;(void)k;(void)m; return 0; }
 uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t h, uint64_t e) { (void)h;(void)e; return 0; }
@@ -783,7 +783,7 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
 uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_clipboard_read_rich(uint64_t host, uint64_t fmt, uint8_t *out_buf, uint64_t out_cap);
 uint64_t switchblade_mac_write_clipboard_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
-uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
+uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
 uint64_t switchblade_mac_ax_paste_back_secret(uint64_t host, const uint8_t *buf, uint64_t len);
 uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_apps_for_file(const uint8_t *path, uint64_t path_len, uint8_t *out, uint64_t out_cap);

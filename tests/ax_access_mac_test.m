@@ -124,8 +124,8 @@ static CFMachPortRef fake_tap(CGEventTapOptions options, CGEventMask mask, CGEve
 #include "snippets_mac.m"
 
 bool ax_is_password_manager_bundle(NSString *bid) { (void)bid; abort(); }
-void switchblade_desktop_expand_snippet_for_pid(pid_t pid, NSUInteger count, NSString *text, uint64_t back) {
-    (void)pid; (void)count; (void)text; (void)back;
+void switchblade_desktop_expand_snippet_for_pid(pid_t pid, SwitchbladeSnippetPaste paste) {
+    (void)pid; (void)paste;
     abort();
 }
 

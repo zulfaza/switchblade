@@ -126,6 +126,7 @@ priv fn app_sync_snippet_expander(st: LauncherState, host: HostHandle) needs { I
 /// clipboard placeholder.
 priv fn app_expand_pending_snippet(mut st: LauncherState, host: HostHandle, payload: str) -> Option<SnippetExpanded> needs { AppServices, std.sys.Clock } {
     let ctx = app_snippet_global_ctx(mut st, host, payload)
+    if snippet_typed(st.catalog.snippets, payload) is .Some(s) { ctx.output = snippet_output_on(st.platform, s.meta.output) }
     snippet_pending_expand(payload, ctx)
 }
 
@@ -140,8 +141,8 @@ priv fn app_poll_snippet_candidate(mut st: LauncherState, host: HostHandle) need
         if n == 0 { return }
         let payload = host_bytes_to_str(buf, n, false)
         if app_expand_pending_snippet(mut st, host, payload) is .Some(exp) {
-            if host_snippets_apply(host, exp.text, exp.cursor_back) && snippet_expanded_key(st.catalog.snippets, payload) is .Some(key) {
-                app_record_snippet_use(mut st, key)
+            if host_snippets_apply(host, exp) && snippet_typed(st.catalog.snippets, payload) is .Some(s) {
+                app_record_snippet_use(mut st, snippet_key(s))
             }
             if snippet_uses_clipboard(payload) && st.catalog.snippet_clip_truncated {
                 Notify.hud_toast(host, "Clipboard trimmed to 256 KB", SNIPPET_HUD_TOAST_MS)
@@ -238,11 +239,21 @@ priv fn app_expand_snippet(mut st: LauncherState, host: HostHandle, id: SnippetI
             save_usage_store(st.home, st.catalog.usage)
             app_record_snippet_use(mut st, key)
             let ctx = app_snippet_live_ctx(mut st, host, content)
+            ctx.output = snippet_output_on(st.platform, st.catalog.snippets.items[i].meta.output)
             let clip_truncated = snippet_uses_clipboard(content) && st.catalog.snippet_clip_truncated
             Option<(SnippetExpanded, str, bool)>.Some((snippet_expand_with_cursor(content, ctx), name, clip_truncated))
         }
         .None => Option<(SnippetExpanded, str, bool)>.None
     }
+}
+
+priv fn app_start_snippet_paste(host: HostHandle, exp: SnippetExpanded) -> bool needs { Clipboard } {
+    if exp.html.len() == 0 { return host_ax_paste_back_cursor(host, exp.text, exp.cursor_back) }
+    host_ax_paste_back_rich(host, RichPaste { text: exp.text.clone(), html: exp.html.clone(), cursor_back: exp.cursor_back })
+}
+
+priv fn app_write_snippet(host: HostHandle, exp: SnippetExpanded) needs { Clipboard } {
+    if exp.html.len() == 0 || !host_write_clipboard_rich(host, exp.text, "", exp.html) { host_write_clipboard(host, exp.text) }
 }
 
 /// Paste expanded snippet text into the app Switchblade was summoned over and step the caret back
@@ -252,13 +263,13 @@ priv fn app_paste_back_snippet(mut st: LauncherState, host: HostHandle, exp: Sni
         app_set_toast(mut st, snippet_clip_toast("Pasted $label", clip_truncated), now_ns)
     } else if app_ax_primer_if_untrusted(mut st, host, exp.text, false) {
         ()
-    } else if host_ax_paste_back_cursor(host, exp.text, exp.cursor_back) {
+    } else if app_start_snippet_paste(host, exp) {
         app_hide(mut st, host)
         if clip_truncated {
             Notify.hud_toast(host, snippet_clip_toast("Pasted $label", true), SNIPPET_HUD_TOAST_MS)
         }
     } else {
-        host_write_clipboard(host, exp.text)
+        app_write_snippet(host, exp)
         app_set_toast(mut st, snippet_clip_toast("Copied $label", clip_truncated), now_ns)
     }
 }
@@ -282,7 +293,7 @@ priv fn app_copy_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId,
         if exp.text.len() == 0 {
             app_set_toast(mut st, "$name is empty", now_ns)
         } else {
-            host_write_clipboard(host, exp.text)
+            app_write_snippet(host, exp)
             app_set_toast(mut st, snippet_clip_toast("Copied $name", clip_truncated), now_ns)
         }
     }

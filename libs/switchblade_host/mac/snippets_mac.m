@@ -636,7 +636,7 @@ uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap
 }
 
 // Consume g_snip_in_flight, re-check every focus and safety guard, and paste into the saved PID.
-uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t cursor_back) {
+uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back) {
     if (host == 0uLL) return 0uLL;
     uint64_t saved_host = atomic_load_explicit(&g_snip_host, memory_order_acquire);
     if (saved_host == 0uLL || host != saved_host) return 0uLL;
@@ -652,7 +652,7 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
     pthread_mutex_unlock(&g_snip_mu);
 
     if (!inflight.active || switchblade_desktop_live_host(host) == 0uLL) return 0uLL;
-    if (!text || text_len == 0uLL || text_len > SNIP_AUTOEXPAND_MAX || cursor_back > SNIP_CURSOR_MAX) {
+    if (!text || text_len == 0uLL || text_len > SNIP_AUTOEXPAND_MAX || (html_len > 0uLL && !html) || cursor_back > SNIP_CURSOR_MAX) {
         return 0uLL;
     }
     if (inflight.kw_len < 2u || inflight.kw_len > SNIP_KW_MAX_UTF16 ||
@@ -670,15 +670,22 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
             !snip_target_is_safe(inflight.pid)) {
             return 0uLL;
         }
-        NSUInteger typed_len = (NSUInteger)inflight.kw_len;
-        if (inflight.delimiter != 0u) {
-            typed_len++;
+        SwitchbladeSnippetPaste paste = {
+            .erase_utf16 = (NSUInteger)inflight.kw_len,
+            .text = expanded,
+            .html = html_len > 0uLL ? [NSData dataWithBytes:html length:(NSUInteger)html_len] : nil,
+            .cursor_back = cursor_back,
+        };
+        bool delimited = inflight.delimiter != 0u;
+        paste.keep_next = delimited && keep_delimiter && paste.html;
+        if (delimited && !paste.keep_next) {
+            paste.erase_utf16++;
             if (keep_delimiter) {
-                expanded = [expanded stringByAppendingString:[NSString stringWithCharacters:&inflight.delimiter length:1u]];
-                if (cursor_back > 0uLL) cursor_back++;
+                paste.text = [expanded stringByAppendingString:[NSString stringWithCharacters:&inflight.delimiter length:1u]];
+                if (cursor_back > 0uLL) paste.cursor_back++;
             }
         }
-        switchblade_desktop_expand_snippet_for_pid(inflight.pid, typed_len, expanded, cursor_back);
+        switchblade_desktop_expand_snippet_for_pid(inflight.pid, paste);
         return 1uLL;
     }
 }

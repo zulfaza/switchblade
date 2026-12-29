@@ -1441,8 +1441,8 @@ uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap
     return need;
 }
 
-uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t cursor_back) {
-    (void)host;
+uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back) {
+    (void)host; (void)html; (void)html_len;
     uint64_t seq = 0u;
     uint64_t at_ms = 0u;
     DWORD pid = 0u;

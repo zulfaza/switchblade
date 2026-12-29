@@ -51,9 +51,11 @@ priv fn hit_test_snip_token(px: f32, py: f32) -> Option<u64> {
 
 /// The header switches, right to left from the panel's right spine.
 @derive(Eq, Copy)
-priv enum SnipEdSwitch { Enabled, Pinned }
+priv enum SnipEdSwitch { Enabled, Pinned, RichText }
 
-priv const SNIP_ED_SWITCHES: [SnipEdSwitch; 2] = [SnipEdSwitch.Enabled, SnipEdSwitch.Pinned]
+priv fn snip_ed_switches(platform: Platform) -> Vec<SnipEdSwitch> {
+    if platform.is_macos() { [SnipEdSwitch.Enabled, SnipEdSwitch.Pinned, SnipEdSwitch.RichText] } else { [SnipEdSwitch.Enabled, SnipEdSwitch.Pinned] }
+}
 
 @budget(max_heap_allocs: 0)
 priv fn snip_ed_switch_rect(s: SnipEdSwitch) -> ui.Rect {
@@ -61,6 +63,7 @@ priv fn snip_ed_switch_rect(s: SnipEdSwitch) -> ui.Rect {
     match s {
         SnipEdSwitch.Enabled => ui.Rect { x: right - 118.0, y: 14.0, w: 118.0, h: HEADER_PILL_H }
         SnipEdSwitch.Pinned => ui.Rect { x: right - 118.0 - 8.0 - 112.0, y: 14.0, w: 112.0, h: HEADER_PILL_H }
+        SnipEdSwitch.RichText => ui.Rect { x: right - 118.0 - 8.0 - 112.0 - 8.0 - 134.0, y: 14.0, w: 134.0, h: HEADER_PILL_H }
     }
 }
 
@@ -68,6 +71,19 @@ priv fn snip_ed_switch(ed: SnippetEditorState, s: SnipEdSwitch) -> (str, str, bo
     match s {
         SnipEdSwitch.Enabled => ("Enabled", "⌘D", ed.enabled)
         SnipEdSwitch.Pinned => ("Pinned", "⌘P", ed.pinned)
+        SnipEdSwitch.RichText => ("Markdown", "⌘M", ed.output is SnippetOutput.Markdown)
+    }
+}
+
+priv fn hit_test_snip_ed_switch(platform: Platform, px: f32, py: f32) -> Option<SnipEdSwitch> {
+    for s in snip_ed_switches(platform) { if hit_test_rect(snip_ed_switch_rect(s), 0.0, px, py) { break .Some(s) } } else { Option<SnipEdSwitch>.None }
+}
+
+priv fn snip_ed_flip(mut ed: SnippetEditorState, s: SnipEdSwitch) {
+    match s {
+        SnipEdSwitch.Enabled => ed.enabled = !ed.enabled
+        SnipEdSwitch.Pinned => ed.pinned = !ed.pinned
+        SnipEdSwitch.RichText => ed.output = if ed.output is SnippetOutput.Plain { SnippetOutput.Markdown } else { SnippetOutput.Plain }
     }
 }
 
@@ -223,7 +239,8 @@ priv fn view_emit_snip_ed_text(mut vs: LauncherViewState, f: SnippetField, fld: 
 }
 
 /// Render in place of the originating list.
-priv fn render_snippet_editor_view(mut vs: LauncherViewState, ed: SnippetEditorState, toast: str, clip: ui.Rect) needs { TextMeasure } {
+priv fn render_snippet_editor_view(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    let ed = st.overlay.snip_ed
     let title = if ed.editing is Option.Some { "Edit Snippet" } else if ed.from_clip { "Save as Snippet" } else { "Create Snippet" }
     view_emit_back_btn(mut vs, clip)
     view_text(mut vs, ui.Rect { x: MODE_SEARCH_X, y: 17.0, w: 300.0, h: 22.0 }, clip, title, size: TYPE_HEADLINE, weight: 1, ink: Ink.Title, state: State.Selected)
@@ -245,7 +262,7 @@ priv fn render_snippet_editor_view(mut vs: LauncherViewState, ed: SnippetEditorS
             SnippetField.Tags => view_emit_snip_ed_text(mut vs, f, ed.tags, placeholder, focused, clip)
         }
     }
-    for s in SNIP_ED_SWITCHES { view_emit_snip_ed_switch(mut vs, ed, s, clip) }
+    for s in snip_ed_switches(st.platform) { view_emit_snip_ed_switch(mut vs, ed, s, clip) }
     let hovered_token = Option<u64>.None
     for i in 0..SNIP_ED_TOKENS.len() {
         let r = snip_ed_token_rect(i)
@@ -271,7 +288,7 @@ priv fn render_snippet_editor_view(mut vs: LauncherViewState, ed: SnippetEditorS
         FooterHint { label: "Cancel", keys: ["⎋"] },
         FooterHint { label: "Save", keys: ["↵"], primary: true },
     ]
-    view_emit_footer(mut vs, FooterLeft { symbol: "text.quote", label: "Snippets" }, toast, hints, clip)
+    view_emit_footer(mut vs, FooterLeft { symbol: "text.quote", label: "Snippets" }, st.overlay.toast, hints, clip)
 }
 
 priv fn view_emit_snip_ed_status(mut vs: LauncherViewState, note_r: ui.Rect, clip: ui.Rect, issue: str, preview: str, hovered_token: Option<u64>) needs { TextMeasure } {
@@ -300,7 +317,8 @@ priv fn snip_ed_note(ed: SnippetEditorState, field: SnippetField, redact: bool) 
 }
 
 /// Mirror the visible controls only. Redact clip-derived values in live inspection.
-priv fn ui_emit_snip_editor(ed: SnippetEditorState, redact: bool, vs: LauncherViewState, mut els: Vec<UiElement>) {
+priv fn ui_emit_snip_editor(st: LauncherState, redact: bool, vs: LauncherViewState, mut els: Vec<UiElement>) {
+    let ed = st.overlay.snip_ed
     for f in SNIP_ED_FIELDS {
         let label = match f {
             SnippetField.Name => "Name"
@@ -325,7 +343,7 @@ priv fn ui_emit_snip_editor(ed: SnippetEditorState, redact: bool, vs: LauncherVi
             subtitle: snip_ed_note(ed, f, redact),
             rect: r, selected: ed.field == f, hovered: view_hovered(vs, r) })
     }
-    for s in SNIP_ED_SWITCHES {
+    for s in snip_ed_switches(st.platform) {
         let r = snip_ed_switch_rect(s)
         let (label, chord, on) = snip_ed_switch(ed, s)
         els.push(UiElement { ref_id: "snip_ed:${std.text.lower(label)}", role: UiRole.Switch, label, shortcut: chord, rect: r, checked: .Some(on), hovered: view_hovered(vs, r) })

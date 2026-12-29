@@ -664,9 +664,9 @@ uint64_t switchblade_mac_write_clipboard_rich(uint64_t h, const uint8_t *t, uint
     return switchblade_mac_write_clipboard(h, t, tl);
 }
 
-uint64_t switchblade_mac_ax_paste_back_rich(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *r, uint64_t rl, const uint8_t *m, uint64_t ml) {
+uint64_t switchblade_mac_ax_paste_back_rich(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *r, uint64_t rl, const uint8_t *m, uint64_t ml, uint64_t cursor_back) {
     (void)r; (void)rl; (void)m; (void)ml;
-    return switchblade_mac_ax_paste_back(h, t, tl, 0uLL);
+    return switchblade_mac_ax_paste_back(h, t, tl, cursor_back);
 }
 
 uint64_t switchblade_mac_ax_paste_back_secret(uint64_t h, const uint8_t *b, uint64_t l) {
