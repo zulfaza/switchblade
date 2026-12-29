@@ -5,6 +5,7 @@
 #endif
 #import <Cocoa/Cocoa.h>
 #include <dirent.h>
+#include <errno.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -21,7 +22,9 @@
 #define UNINSTALL_MAX_BYTES    (128u * 1024u)
 #define UNINSTALL_MAX_ITEMS    128u
 #define UNINSTALL_SIZE_MAX_ENT 40000u
-#define UNINSTALL_SIZE_MAX_NS  120000000uLL // 120 ms per item cap
+#define UNINSTALL_SIZE_MAX_NS         120000000uLL // 120 ms per item cap
+#define UNINSTALL_MAX_UUID_CONTAINERS 256u
+#define UNINSTALL_MAX_CONTAINER_META  (64 * 1024)
 
 static char      g_uninstall_buf[UNINSTALL_MAX_BYTES];
 static G2TsvSlot g_uninstall_slot = G2_TSV_SLOT_INIT(g_uninstall_buf, true);
@@ -224,9 +227,106 @@ static NSDictionary *uninstall_plist(NSString *path) {
     return [NSDictionary dictionaryWithContentsOfFile:path];
 }
 
+// Resolve the canonical Info.plist path for a standard macOS app package
+// (Contents/Info.plist) or a wrapped iOS app from the App Store
+// (WrappedBundle -> Wrapper/<Name>.app/Info.plist). Fails closed on any
+// symlink escape, traversal, or non-regular Info.plist.
+static NSString *uninstall_info_plist_path(NSString *app, bool *out_wrapped) {
+    if (out_wrapped) *out_wrapped = false;
+    struct stat st;
+    if (!uninstall_identity(app) || lstat(app.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) return nil;
+
+    NSString *contents = [app stringByAppendingPathComponent:@"Contents"];
+    if (lstat(contents.fileSystemRepresentation, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) return nil;
+        NSString *info = [contents stringByAppendingPathComponent:@"Info.plist"];
+        if (!uninstall_identity(info) || lstat(info.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return nil;
+        return info;
+    }
+    if (errno != ENOENT) return nil;
+
+    NSString *wrapper = [app stringByAppendingPathComponent:@"Wrapper"];
+    if (!uninstall_identity(wrapper) || lstat(wrapper.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) return nil;
+
+    NSString *link = [app stringByAppendingPathComponent:@"WrappedBundle"];
+    if (lstat(link.fileSystemRepresentation, &st) != 0 || !S_ISLNK(st.st_mode)) return nil;
+    NSString *dest = [NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:link error:nil];
+    if (!dest.length || [dest hasPrefix:@"/"] || [dest.pathComponents containsObject:@".."]) return nil;
+
+    char resolved[PATH_MAX];
+    if (!realpath(link.fileSystemRepresentation, resolved)) return nil;
+    const char *wpath = wrapper.fileSystemRepresentation;
+    size_t wlen = wpath ? strlen(wpath) : 0;
+    if (wlen == 0 || strncmp(resolved, wpath, wlen) != 0 || resolved[wlen] != '/') return nil;
+    const char *rel = resolved + wlen + 1;
+    if (rel[0] == '\0' || rel[0] == '.' || strchr(rel, '/') != NULL) return nil;
+
+    NSString *target = [NSFileManager.defaultManager stringWithFileSystemRepresentation:resolved length:strlen(resolved)];
+    if (![target.lowercaseString hasSuffix:@".app"] ||
+        lstat(target.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) return nil;
+
+    NSString *info = [target stringByAppendingPathComponent:@"Info.plist"];
+    if (!uninstall_identity(info) || lstat(info.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return nil;
+    if (out_wrapped) *out_wrapped = true;
+    return info;
+}
+
 static NSString *uninstall_bundle_id(NSString *app) {
-    NSString *bid = uninstall_plist([app stringByAppendingPathComponent:@"Contents/Info.plist"])[@"CFBundleIdentifier"];
+    NSString *info = uninstall_info_plist_path(app, NULL);
+    if (!info) return nil;
+    NSString *bid = uninstall_plist(info)[@"CFBundleIdentifier"];
     return uninstall_identifier(bid) && !uninstall_is_self_bundle(app, bid) ? bid : nil;
+}
+
+// Wrapped iOS apps keep sandbox data under ~/Library/Containers/<UUID>/.
+// Match only a real UUID directory whose non-symlink, bounded metadata plist
+// records the exact app identifier.
+static bool uninstall_container_matches_id(NSString *path, NSString *name, NSString *bid) {
+    if (!uninstall_identifier(bid) || name.length != 36 || ![[NSUUID alloc] initWithUUIDString:name]) return false;
+    struct stat st;
+    if (!uninstall_identity(path) || lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    NSString *meta = [path stringByAppendingPathComponent:@".com.apple.containermanagerd.metadata.plist"];
+    if (!uninstall_identity(meta) || lstat(meta.fileSystemRepresentation, &st) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_size > UNINSTALL_MAX_CONTAINER_META) return false;
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:meta];
+    id ident = plist[@"MCMMetadataIdentifier"];
+    return [ident isKindOfClass:NSString.class] && [ident isEqualToString:bid];
+}
+
+static bool uninstall_is_app_store_app(NSString *app) {
+    struct stat st;
+    NSString *receipt = [app stringByAppendingPathComponent:@"Contents/_MASReceipt/receipt"];
+    NSString *meta = [app stringByAppendingPathComponent:@"Wrapper/iTunesMetadata.plist"];
+    return (lstat(receipt.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode)) ||
+           (lstat(meta.fileSystemRepresentation, &st) == 0 && S_ISREG(st.st_mode));
+}
+
+static bool uninstall_is_permission_error(NSError *err) {
+    NSError *cur = err;
+    for (int depth = 0; cur && depth < 8; depth++, cur = cur.userInfo[NSUnderlyingErrorKey]) {
+        if ([cur.domain isEqual:NSCocoaErrorDomain] && cur.code == NSFileWriteNoPermissionError) return true;
+        if ([cur.domain isEqual:NSPOSIXErrorDomain] && (cur.code == EACCES || cur.code == EPERM)) return true;
+        if ([cur.domain isEqual:NSOSStatusErrorDomain] && (cur.code == -5000 || cur.code == -54)) return true;
+    }
+    return false;
+}
+
+static NSString *uninstall_app_permission_message(NSString *app) {
+    if (uninstall_is_app_store_app(app))
+        return @"App Store apps can’t be removed here. Remove this app in Finder.";
+    struct stat st;
+    if (lstat(app.fileSystemRepresentation, &st) == 0 && st.st_uid == 0 && geteuid() != 0)
+        return @"This app is owned by an administrator. Remove it in Finder.";
+    return @"Permission denied for this app. Remove it in Finder.";
+}
+
+// Moving a directory into Trash updates its parent entry, so both the app
+// directory and its parent must be writable (App Store apps are root:wheel 0755).
+static bool uninstall_app_is_writable(NSString *app) {
+    NSString *parent = app.stringByDeletingLastPathComponent;
+    if (access(app.fileSystemRepresentation, W_OK) != 0 && (errno == EACCES || errno == EPERM)) return false;
+    if (access(parent.fileSystemRepresentation, W_OK) != 0 && (errno == EACCES || errno == EPERM)) return false;
+    return true;
 }
 
 // Only user LaunchAgents. SMAppService cannot unregister another developer's
@@ -252,7 +352,9 @@ static NSString *uninstall_agent_kind(NSDictionary *plist, NSString *filename, N
 @property uint64_t scan;
 @property(copy) NSString *app;
 @property(copy) NSString *bid;
+@property(copy) NSString *infoPath;
 @property(copy) NSString *infoIdentity;
+@property bool wrapped;
 @property(copy) NSArray<NSRunningApplication *> *running;
 @property(copy) NSDictionary *brew;
 @property(strong) NSMutableArray<NSDictionary *> *rows;
@@ -262,28 +364,44 @@ static NSString *uninstall_agent_kind(NSDictionary *plist, NSString *filename, N
 
 static SBUninstallPlan *uninstall_plan; // accessed only on g_uninstall_q
 
-static void uninstall_add(SBUninstallPlan *plan, NSString *kind, NSString *path, NSDictionary *agent) {
-    if (plan.rows.count >= UNINSTALL_MAX_ITEMS || !uninstall_path_is_allowed_for_trash(path, NSHomeDirectory())) return;
+static void uninstall_add_in(SBUninstallPlan *plan, NSString *home, NSString *kind, NSString *path, NSDictionary *agent) {
+    if (plan.rows.count >= UNINSTALL_MAX_ITEMS || !uninstall_path_is_allowed_for_trash(path, home)) return;
     NSString *identity = uninstall_identity(path);
     if (!identity) return;
     [plan.rows addObject:@{@"kind":kind, @"path":path, @"identity":identity, @"agent":agent ?: @{},
                            @"bytes":@(uninstall_path_size_bytes(path))}];
 }
 
-static void uninstall_scan_folder(SBUninstallPlan *plan, NSString *folder, NSString *kind) {
-    NSString *dir = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:folder];
+static void uninstall_scan_folder_in(SBUninstallPlan *plan, NSString *home, NSString *folder, NSString *kind) {
+    NSString *dir = [[home stringByAppendingPathComponent:@"Library"] stringByAppendingPathComponent:folder];
     if (!uninstall_identity(dir)) return;
     bool agents = [folder isEqual:@"LaunchAgents"];
-    for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]) {
+    bool containers = [folder isEqual:@"Containers"];
+    bool matchedDirect = false;
+    NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil];
+    for (NSString *name in names) {
         if (plan.rows.count == UNINSTALL_MAX_ITEMS) break;
         NSString *path = [dir stringByAppendingPathComponent:name];
         if (agents) {
             if (![name hasPrefix:plan.bid] || ![name hasSuffix:@".plist"]) continue;
             NSDictionary *agent = uninstall_plist(path);
             NSString *type = uninstall_agent_kind(agent, name, plan.app, plan.bid);
-            if (type) uninstall_add(plan, type, path, agent);
+            if (type) uninstall_add_in(plan, home, type, path, agent);
         } else if (uninstall_matches_bundle_id(name, plan.bid, folder)) {
-            uninstall_add(plan, kind, path, nil);
+            uninstall_add_in(plan, home, kind, path, nil);
+            matchedDirect = true;
+        }
+    }
+    if (containers && plan.wrapped && !matchedDirect && plan.rows.count < UNINSTALL_MAX_ITEMS) {
+        uint32_t checked = 0;
+        for (NSString *name in names) {
+            if (name.length != 36 || ![[NSUUID alloc] initWithUUIDString:name]) continue;
+            if (checked++ >= UNINSTALL_MAX_UUID_CONTAINERS) break;
+            NSString *path = [dir stringByAppendingPathComponent:name];
+            if (uninstall_container_matches_id(path, name, plan.bid)) {
+                uninstall_add_in(plan, home, kind, path, nil);
+                break;
+            }
         }
     }
 }
@@ -328,10 +446,12 @@ static bool uninstall_shared(NSString *app, NSString *bid) {
     return false;
 }
 
-static NSString *uninstall_scan(NSString *app, uint64_t scan) {
+static NSString *uninstall_scan_in(NSString *app, uint64_t scan, NSString *home) {
     uninstall_plan = nil;
     NSString *err = [NSString stringWithFormat:@"UNINSTALL_SCAN_V2\t%llu\nERROR\tCouldn’t verify this app or its installer.\n", scan];
-    NSString *bid = uninstall_bundle_id(app);
+    bool wrapped = false;
+    NSString *infoPath = uninstall_info_plist_path(app, &wrapped);
+    NSString *bid = infoPath ? uninstall_bundle_id(app) : nil;
     if (!bid || !uninstall_identity(app)) return err;
     NSDictionary *brew = uninstall_cask(app);
     if (!brew) return [NSString stringWithFormat:@"UNINSTALL_SCAN_V2\t%llu\nERROR\tAmbiguous Homebrew install. Check the cask in Terminal.\n", scan];
@@ -339,12 +459,14 @@ static NSString *uninstall_scan(NSString *app, uint64_t scan) {
     p.scan = scan;
     p.app = app;
     p.bid = bid;
-    p.infoIdentity = uninstall_identity([app stringByAppendingPathComponent:@"Contents/Info.plist"]);
+    p.infoPath = infoPath;
+    p.infoIdentity = uninstall_identity(infoPath);
+    p.wrapped = wrapped;
     if (!p.infoIdentity) return err;
     p.running = uninstall_running(bid);
     p.brew = brew;
     p.rows = [NSMutableArray array];
-    uninstall_add(p, @"Application", app, nil);
+    uninstall_add_in(p, home, @"Application", app, nil);
     if (!p.rows.count) return err;
     // Never offer shared Library data if another registered copy has the same ID.
     bool shared = uninstall_shared(app, bid);
@@ -352,19 +474,23 @@ static NSString *uninstall_scan(NSString *app, uint64_t scan) {
         for (size_t i = 0; i < sizeof(kUninstallDirs) / sizeof(kUninstallDirs[0]); i++) {
             NSString *folder = [NSString stringWithUTF8String:kUninstallDirs[i].subdir];
             NSString *label = [NSString stringWithUTF8String:kUninstallDirs[i].label];
-            uninstall_scan_folder(p, folder, label);
-            if (kUninstallDirs[i].check_byhost) uninstall_scan_folder(p, @"Preferences/ByHost", label);
+            uninstall_scan_folder_in(p, home, folder, label);
+            if (kUninstallDirs[i].check_byhost) uninstall_scan_folder_in(p, home, @"Preferences/ByHost", label);
         }
     }
     NSMutableString *out = [NSMutableString stringWithFormat:@"UNINSTALL_SCAN_V2\t%llu\nMETA\t%@\t%d\t%@\t%d\t%d\n",
         scan, bid, p.running.count > 0, brew[@"token"] ?: @"-", [brew[@"zap"] boolValue], shared];
     for (NSDictionary *row in p.rows) {
         [out appendFormat:@"ITEM\t%@\t%@\t%@\t%d\n", row[@"kind"], row[@"bytes"],
-            uninstall_display_path(row[@"path"], NSHomeDirectory()), [row[@"agent"] count] != 0];
+            uninstall_display_path(row[@"path"], home), [row[@"agent"] count] != 0];
     }
     if ([out lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= UNINSTALL_MAX_BYTES) return err;
     uninstall_plan = p;
     return out;
+}
+
+static NSString *uninstall_scan(NSString *app, uint64_t scan) {
+    return uninstall_scan_in(app, scan, NSHomeDirectory());
 }
 
 uint64_t switchblade_mac_uninstall_scan(uint64_t host, const uint8_t *app_path, uint64_t app_path_len) {
@@ -416,10 +542,15 @@ static NSIndexSet *uninstall_selection(SBUninstallPlan *p, NSString *payload, NS
 }
 
 static NSString *uninstall_preflight(SBUninstallPlan *p, NSIndexSet *selected, NSString *strategy) {
-    if (!selected || ![p.bid isEqual:uninstall_bundle_id(p.app)] || !uninstall_unchanged(p.rows[0], p) ||
-        ![p.infoIdentity isEqual:uninstall_identity([p.app stringByAppendingPathComponent:@"Contents/Info.plist"])] ||
+    if (!p || !selected || !p.rows.count) return @"The app or installer changed. Scan again.";
+    NSString *infoPath = uninstall_info_plist_path(p.app, NULL);
+    if (!infoPath || ![p.infoPath isEqual:infoPath] ||
+        ![p.bid isEqual:uninstall_bundle_id(p.app)] || !uninstall_unchanged(p.rows[0], p) ||
+        ![p.infoIdentity isEqual:uninstall_identity(infoPath)] ||
         ![p.brew isEqual:uninstall_cask(p.app)])
         return @"The app or installer changed. Scan again.";
+    if ([selected containsIndex:0] && !p.brew.count && !uninstall_app_is_writable(p.app))
+        return uninstall_app_permission_message(p.app);
     if ((selected.lastIndex > 0 || [strategy isEqual:@"zap"]) && uninstall_shared(p.app, p.bid))
         return @"Another copy shares this data. Scan again.";
     for (NSUInteger i = [selected indexGreaterThanIndex:0]; i != NSNotFound; i = [selected indexGreaterThanIndex:i]) {
@@ -467,7 +598,11 @@ static NSString *uninstall_execute(SBUninstallPlan *p, NSString *payload, uint64
         }
         NSError *err = nil;
         if (![NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:path] resultingItemURL:nil error:&err]) {
-            error = err.localizedDescription ?: @"Couldn’t move an item to Trash.";
+            if (i == 0 && uninstall_is_permission_error(err)) {
+                error = uninstall_app_permission_message(path);
+            } else {
+                error = err.localizedDescription ?: @"Couldn’t move an item to Trash.";
+            }
             break;
         }
         trashed++;

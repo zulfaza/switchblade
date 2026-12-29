@@ -82,50 +82,100 @@ priv fn settings_hotkey_rows(st: LauncherState) -> Vec<HotkeyListRow> {
     out
 }
 
+/// Unbound built-in commands available to bind on Settings › Hotkeys, sorted by title.
+/// Scoped to the Hotkeys tab so filtering from other Settings tabs stays focused on settings and bound chords.
+priv fn settings_unbound_hotkey_rows(st: LauncherState) -> Vec<HotkeyListRow> {
+    if st.panel.settings.tab != SettingsSection.Hotkeys { return [] }
+    let blank = settings_query_is_blank(st.query)
+    let terms: Vec<str> = if blank { [] } else { split_query_terms(std.text.lower(std.text.trim(st.query))) }
+    let out: Vec<HotkeyListRow> = []
+    for c in st.catalog.cmds {
+        if !cmd_is_unbound_hotkey_candidate(c, st.platform, st.overrides) { continue }
+        if !blank {
+            let alias = OverrideStore.get_alias(st.overrides, c.slug)
+            let hay = std.text.lower("${c.title} $alias ${c.keywords_lower} command unset")
+            let keep = for t in terms {
+                if !hay.contains(t) { break false }
+            } else { true }
+            if !keep { continue }
+        }
+        out.push(HotkeyListRow {
+            key: c.slug.clone(),
+            title: c.title.clone(),
+            label: "",
+            kind: "Command",
+            symbol: if c.symbol.len() > 0 { c.symbol.clone() } else { "keyboard" },
+            unbound: true,
+        })
+    }
+    hotkey_rows_sorted(out)
+}
+
+/// Bound hotkey rows followed by unbound built-in command rows (on the Hotkeys tab).
+priv fn settings_all_hotkey_rows(st: LauncherState) -> Vec<HotkeyListRow> {
+    let out = settings_hotkey_rows(st)
+    for r in settings_unbound_hotkey_rows(st) { out.push(r.clone()) }
+    out
+}
+
 priv fn settings_hotkey_selection(st: LauncherState) -> str {
     if !(st.mode is ViewMode.Settings) || settings_has_page(st) { return "" }
     let row = settings_selected_hotkey(st) ?? return ""
     row.key.clone()
 }
 
-/// Keep the target selected across sorting, transfer or refresh. If it left the filter,
-/// pick its successor (or the last row left) and bring it back inside the viewport.
+/// Keep the target selected across sorting, binding, transfer or refresh. Clearing a bound hotkey
+/// stays in the bound section (successor or preceding row) instead of jumping down into Built-in
+/// Commands, unless the command stayed at the same index (e.g. a single-row filter).
 priv fn settings_restore_hotkey_selection(mut st: LauncherState, key: str) {
     if key.len() == 0 { return () }
-    let rows = settings_hotkey_rows(st)
+    let rows = settings_all_hotkey_rows(st)
+    let bound = hotkey_bound_count(rows)
     let fixed = settings_state_rows(st).len() + settings_ext_rows(st).len()
-    for i: u64 in 0..rows.len() {
-        if rows[i].key == key { st.selected = fixed + i; break }
+    let bound_end = fixed + bound
+    let found = for i: u64 in 0..bound {
+        if rows[i].key == key { st.selected = fixed + i; break true }
+    } else { false }
+    if !found {
+        if st.selected >= bound_end && st.selected < fixed + rows.len() && rows[st.selected - fixed].key == key {
+            found = true
+        } else if st.selected > bound_end {
+            found = for i: u64 in bound..rows.len() {
+                if rows[i].key == key { st.selected = fixed + i; break true }
+            } else { false }
+        }
     }
-    let lv = settings_list_viewport(fixed + rows.len())
-    st.selected = if lv.count == 0 { 0 } else { std.num.min(st.selected, lv.count - 1) }
+    let lv = settings_rows_viewport(fixed, rows)
+    let cap = if !found && bound_end > 0 { bound_end } else { lv.count }
+    st.selected = if cap == 0 { 0 } else { std.num.min(st.selected, cap - 1) }
     st.scroll_y = if lv.count == 0 { 0.0 } else { lv.reveal(lv.clamp(st.scroll_y), st.selected) }
 }
 
-/// The custom hotkey row that is selected, if one is.
+/// The hotkey row (bound or unbound) that is selected, if one is.
 priv fn settings_selected_hotkey(st: LauncherState) -> Option<HotkeyListRow> {
     let fixed = settings_state_rows(st).len() + settings_ext_rows(st).len()
     if st.selected < fixed { return .None }
-    let rows = settings_hotkey_rows(st)
+    let rows = settings_all_hotkey_rows(st)
     let i = st.selected - fixed
     if i < rows.len() { .Some(rows[i].clone()) } else { .None }
 }
 
-/// ↵, Space or a click on a custom hotkey row opens the recorder for it in the ⌘K popover; false
-/// (untouched) when another row is selected.
+/// ↵, Space or a click on a hotkey row (bound or unbound) opens the recorder for it in the ⌘K
+/// popover; false (untouched) when another row is selected.
 priv fn app_settings_hotkey_activate(mut st: LauncherState, host: HostHandle) -> bool needs { AppServices, std.sys.Clock } {
     let row = settings_selected_hotkey(st) ?? return false
     app_open_hotkey_recorder(mut st, host, row.key, row.title)
     true
 }
 
-/// Remove the selected custom hotkey and keep the selection inside the rows that are left.
+/// Remove the selected bound custom hotkey and keep the selection inside the rows that are left.
 priv fn app_settings_hotkey_remove(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let row = settings_selected_hotkey(st) ?? return ()
+    if row.unbound { return () }
     app_clear_hotkey(mut st, mut vs, host, row.key, row.title, now_ns)
 }
 
-/// ⌘⌫ on a custom hotkey row removes it, and on Summon Hotkey resets an explicit override to default.
+/// ⌘⌫ on a bound custom hotkey row removes it, and on Summon Hotkey resets an explicit override to default.
 priv fn app_settings_hotkeys_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if !(st.mode is ViewMode.Settings) || settings_has_page(st) { return false }
     if !(key == KEY_BACKSPACE && m.only_cmd()) { return false }
@@ -133,14 +183,16 @@ priv fn app_settings_hotkeys_key(mut st: LauncherState, mut vs: LauncherViewStat
         app_set_summon_hotkey(mut st, host, SummonHotkey.Auto, now_ns)
         return true
     }
-    if settings_selected_hotkey(st) is .None { return false }
+    let row = settings_selected_hotkey(st) ?? return false
+    if row.unbound { return false }
     app_settings_hotkey_remove(mut st, mut vs, host, now_ns)
     true
 }
 
-/// A click on a custom hotkey row's remove mark removes it; false for anywhere else.
+/// A click on a bound custom hotkey row's remove mark removes it; false for anywhere else.
 priv fn app_settings_hotkey_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ry: f32, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if settings_selected_hotkey(st) is .None || !hit_test_rect(hotkey_row_remove_rect(ry), 0.0, px, py) { return false }
+    let row = settings_selected_hotkey(st) ?? return false
+    if row.unbound || !hit_test_rect(hotkey_row_remove_rect(ry), 0.0, px, py) { return false }
     app_settings_hotkey_remove(mut st, mut vs, host, now_ns)
     true
 }
@@ -148,6 +200,16 @@ priv fn app_settings_hotkey_click(mut st: LauncherState, mut vs: LauncherViewSta
 priv fn build_settings_actions(st: LauncherState) -> Vec<RowAction> {
     if !settings_has_page(st) && !st.platform.is_linux() && settings_selected_row(st) is .Some(SettingRow.SummonHotkey) {
         return build_summon_hotkey_actions(st)
+    }
+    if !settings_has_page(st) && settings_selected_hotkey(st) is .Some(row) && row.unbound {
+        let b = selected_bindings(st)
+        let actions = build_hotkey_actions(.None)
+        let out: Vec<RowAction> = [RowAction { shortcut: "↵", ..actions[0].clone() }]
+        if b.alias.len() > 0 {
+            out.push(act_set_alias(true))
+            out.push(RowAction { divider_before: true, ..act_delete_alias() })
+        }
+        return out
     }
     let out: Vec<RowAction> = []
     push_list_bindings(mut out, st, selected_bindings(st))
@@ -165,10 +227,10 @@ priv fn app_exec_settings_action(mut st: LauncherState, mut vs: LauncherViewStat
     }
 }
 
-/// Select the custom hotkey row for `key` on the Hotkeys tab and scroll it into view.
+/// Select the hotkey row (bound or unbound) for `key` on the Hotkeys tab and scroll it into view.
 priv fn app_settings_select_hotkey(mut st: LauncherState, key: str) {
     st.panel.settings.tab = SettingsSection.Hotkeys
-    let rows = settings_hotkey_rows(st)
+    let rows = settings_all_hotkey_rows(st)
     for i: u64 in 0..rows.len() {
         if rows[i].key == key { st.selected = settings_state_rows(st).len() + settings_ext_rows(st).len() + i }
     }

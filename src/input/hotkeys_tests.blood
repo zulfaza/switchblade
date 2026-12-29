@@ -281,3 +281,345 @@ test "Paste Deck shortcut opens from the Clipboard list and hides on the second 
         }
     }
 }
+
+test "hotkey_toggle_visibility defaults to false and omits HV from TSV when off" {
+    let o = OverrideStore.new()
+    assert !o.hotkey_toggle_visibility
+    assert !OverrideStore.encode_tsv(o).contains("HV\t")
+
+    o.hotkey_toggle_visibility = true
+    let enc = OverrideStore.encode_tsv(o)
+    assert enc.contains("HV\t1\n")
+    assert OverrideStore.decode_tsv(enc).hotkey_toggle_visibility
+
+    o.hotkey_toggle_visibility = false
+    let enc_off = OverrideStore.encode_tsv(o)
+    assert !enc_off.contains("HV\t")
+    assert !OverrideStore.decode_tsv("# switchblade-overrides v2\nHV\t0\n").hotkey_toggle_visibility
+}
+
+test "app hotkey toggle visibility hides a frontmost macOS app only when enabled and panel is hidden" {
+    provide { std.sys.Host, std.os.Libc, WindowsSimStore, AppsSimStore, AppTest } {
+        provide { Windows.Sim, Apps.Sim } {
+            let tmp = std.os.temp_dir("/tmp", "sb_hk_vis")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let app_path = "$tmp/Demo.app"
+            std.sys.Fs.write(app_path, [])?
+            let key = "app:$app_path"
+
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            st.visible = false
+            st.overrides.hotkeys = []
+            OverrideStore.set_hotkey(mut st.overrides, key, 1, MOD_ALT, "⌥S")
+            let ev = ui.HostEvent { kind: 11, mods: 0, a: HOTKEY_CUSTOM_BASE.to_i32(), b: 0, t_ns: 100 }
+
+            // Off (default): always opens and records usage, never calls hide_frontmost_app.
+            app_dispatch_event(mut st, mut vs, host, ev, 100)
+            assert WindowsSimControl.ops().len() == 0
+            assert AppsSimControl.opened_urls() == [app_path.clone()]
+            assert UsageStore.has_item(st.catalog.usage, key)
+
+            // On, panel hidden, app is frontmost with a visible window: hides without opening or recording usage.
+            UsageStore.reset_all(mut st.catalog.usage)
+            st.overrides.hotkey_toggle_visibility = true
+            app_dispatch_event(mut st, mut vs, host, ev, 200)
+            assert WindowsSimControl.ops() == ["hide_front:$app_path"]
+            assert AppsSimControl.opened_urls().len() == 1
+            assert !UsageStore.has_item(st.catalog.usage, key)
+
+            // On, panel hidden, app is not frontmost or has no visible window: falls back to opening and records usage.
+            WindowsSimControl.set_fail_ops(true)
+            app_dispatch_event(mut st, mut vs, host, ev, 300)
+            assert AppsSimControl.opened_urls().len() == 2
+            assert UsageStore.has_item(st.catalog.usage, key)
+            WindowsSimControl.set_fail_ops(false)
+
+            // On, panel visible: hides Switchblade and opens the app instead of hiding the app.
+            st.visible = true
+            app_dispatch_event(mut st, mut vs, host, ev, 400)
+            assert !st.visible
+            assert WindowsSimControl.ops().len() == 1
+            assert AppsSimControl.opened_urls().len() == 3
+
+            // On, non-macOS: never calls hide_frontmost_app and opens as usual.
+            st.platform = Platform.Windows
+            app_dispatch_event(mut st, mut vs, host, ev, 500)
+            st.platform = Platform.Linux
+            app_dispatch_event(mut st, mut vs, host, ev, 600)
+            assert WindowsSimControl.ops().len() == 1
+            assert AppsSimControl.opened_urls().len() == 5
+
+            // On, URL-scheme target: never calls hide_frontmost_app and opens the URL.
+            st.platform = Platform.MacOS
+            OverrideStore.set_hotkey(mut st.overrides, "app:https://example.com", 2, MOD_ALT, "⌥D")
+            let url_ev = ui.HostEvent { kind: 11, mods: 0, a: (HOTKEY_CUSTOM_BASE + 1).to_i32(), b: 0, t_ns: 700 }
+            app_dispatch_event(mut st, mut vs, host, url_ev, 700)
+            assert WindowsSimControl.ops().len() == 1
+            assert AppsSimControl.opened_urls().len() == 6
+        }
+    }
+}
+
+priv fn hk_fire_custom(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, slot: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t = std.sys.Clock.now()
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 11, mods: 0, a: (HOTKEY_CUSTOM_BASE + slot).to_i32(), b: 0, t_ns: t }, t)
+}
+
+priv fn hk_fire_summon(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let t = std.sys.Clock.now()
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 11, mods: 0, a: HOTKEY_TOGGLE_ID.to_i32(), b: 0, t_ns: t }, t)
+}
+
+test "hotkey-opened view closes on Escape after overlays and query clear, and resets to Root (#510)" {
+    provide { std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            std.sim.ClockCtrl.set_mono(10_000_000_000)
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            st.visible = false
+            st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", 49, MOD_CTRL | MOD_CMD, "⌃⌘Space")
+
+            // Empty query: first Esc hides the panel and resets cleanly to Root.
+            hk_fire_custom(mut st, mut vs, host, 0)
+            assert st.visible && st.mode is ViewMode.Emoji && st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+
+            // Summon within the 60 s grace window opens Root.
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && st.mode is ViewMode.Root && st.query == "" && !st.panel.opened_via_hotkey
+            app_hide(mut st, host)
+
+            // ⌘K popover, modal card, and non-empty query each unwind before Esc closes the panel.
+            hk_fire_custom(mut st, mut vs, host, 0)
+            app_set_query_plain(mut st, "smile")
+            ActionsMenuState.open_with(mut st.overlay.actions, [act_make(RowActionKind.CopyResult, "Copy", "doc.on.doc", "⌘C")])
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Emoji && !st.overlay.actions.open && st.query == "smile" && st.panel.opened_via_hotkey
+
+            st.overlay.card = PanelCard.AxPrimer { copied: "it", emoji: true, window_mgmt: false }
+            app_handle_card_key(mut st, mut vs, host, KEY_ESCAPE, 0, 0, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Emoji && (st.overlay.card is PanelCard.None) && st.query == "smile" && st.panel.opened_via_hotkey
+
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Emoji && st.query == "" && st.panel.opened_via_hotkey
+
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+
+            // Empty Backspace still navigates back to Root without hiding and clears the flag.
+            hk_fire_custom(mut st, mut vs, host, 0)
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+        }
+    }
+}
+
+test "summon hotkey opens Root within 60 s after dismissing a hotkey-opened view in any way (#510)" {
+    provide { std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock, ClipboardSimStore, Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            std.sim.ClockCtrl.set_mono(20_000_000_000)
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            st.visible = false
+            st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", 49, MOD_CTRL | MOD_CMD, "⌃⌘Space")
+
+            // 1. Toggle-hide with the same custom hotkey.
+            hk_fire_custom(mut st, mut vs, host, 0)
+            assert st.visible && st.mode is ViewMode.Emoji && st.panel.opened_via_hotkey
+            hk_fire_custom(mut st, mut vs, host, 0)
+            assert !st.visible && !st.panel.opened_via_hotkey && st.panel.reset_to_root_on_show
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && st.mode is ViewMode.Root && !st.panel.reset_to_root_on_show
+            app_hide(mut st, host)
+
+            // 2. Click away (blur).
+            hk_fire_custom(mut st, mut vs, host, 0)
+            st.panel.pending_show = false
+            app_apply_blur(mut st, host, false)
+            assert !st.visible && st.panel.reset_to_root_on_show
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && st.mode is ViewMode.Root
+            app_hide(mut st, host)
+
+            // 3. Paste/pick an item (live paste-back hides the panel).
+            hk_fire_custom(mut st, mut vs, host, 0)
+            app_paste_back_text(mut st, host, "hi", "emoji", true, std.sys.Clock.now())
+            assert !st.visible && st.panel.reset_to_root_on_show
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && st.mode is ViewMode.Root
+            app_hide(mut st, host)
+
+            // 4. ⌘W on macOS.
+            hk_fire_custom(mut st, mut vs, host, 0)
+            app_handle_key(mut st, mut vs, host, 'w', MOD_CMD, std.sys.Clock.now())
+            assert !st.visible && st.panel.reset_to_root_on_show
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && st.mode is ViewMode.Root
+            app_hide(mut st, host)
+
+            // 5. Main summon hotkey while visible hides, then next summon opens Root.
+            hk_fire_custom(mut st, mut vs, host, 0)
+            hk_fire_summon(mut st, mut vs, host)
+            assert !st.visible && st.panel.reset_to_root_on_show
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && st.mode is ViewMode.Root
+        }
+    }
+}
+
+test "views opened from Root or while visible keep Escape-to-Root and the 60 s grace window (#510)" {
+    provide { std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            std.sim.ClockCtrl.set_mono(30_000_000_000)
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            st.visible = false
+            st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", 49, MOD_CTRL | MOD_CMD, "⌃⌘Space")
+            OverrideStore.set_hotkey(mut st.overrides, CMD_SLUG_GIF, 5, MOD_ALT, "⌥G")
+
+            // Navigated from Root: Esc stays visible on Root; blur resumes Emoji within 60 s.
+            hk_fire_summon(mut st, mut vs, host)
+            app_run_system_action(mut st, mut vs, host, SystemAction.OpenEmoji, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Emoji && !st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Root
+
+            app_run_system_action(mut st, mut vs, host, SystemAction.OpenEmoji, std.sys.Clock.now())
+            st.panel.pending_show = false
+            app_apply_blur(mut st, host, false)
+            assert !st.visible && !st.panel.reset_to_root_on_show
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && st.mode is ViewMode.Emoji && !st.panel.opened_via_hotkey
+
+            // Custom hotkey pressed while Root is already visible stays non-standalone.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            hk_fire_custom(mut st, mut vs, host, 0)
+            assert st.visible && st.mode is ViewMode.Emoji && !st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Root
+
+            // Blocked view hotkey while hidden (GIF lab off) does not mark Root standalone.
+            app_hide(mut st, host)
+            hk_fire_custom(mut st, mut vs, host, 1)
+            assert st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+        }
+    }
+}
+
+test "hotkey-opened Camera, Storage, SystemMonitor drill-in, Translate, and Files/Screenshots close on Esc (#510)" {
+    provide { std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            std.sim.ClockCtrl.set_mono(40_000_000_000)
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            st.visible = false
+            st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:camera", 8, MOD_CTRL | MOD_CMD, "⌃⌘C")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:storage", 1, MOD_CTRL | MOD_CMD, "⌃⌘S")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:system_monitor", 46, MOD_CTRL | MOD_CMD, "⌃⌘M")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:translate", 17, MOD_CTRL | MOD_CMD, "⌃⌘T")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", 9, MOD_CTRL | MOD_CMD, "⌃⌘V")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:search_files", 3, MOD_CTRL | MOD_CMD, "⌃⌘F")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:search_screenshots", 4, MOD_CTRL | MOD_CMD, "⌃⌘H")
+
+            // Camera.
+            hk_fire_custom(mut st, mut vs, host, 0)
+            assert st.visible && st.mode is ViewMode.Camera && st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+
+            // Storage at top level.
+            hk_fire_custom(mut st, mut vs, host, 1)
+            assert st.visible && st.mode is ViewMode.Storage && st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+
+            // SystemMonitor -> Processes drill-in pops back to SystemMonitor, then closes.
+            hk_fire_custom(mut st, mut vs, host, 2)
+            assert st.visible && st.mode is ViewMode.SystemMonitor && st.panel.opened_via_hotkey
+            app_enter_mode(mut st, mut vs, host, ViewMode.Processes)
+            assert st.live.proc_from_monitor && st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.SystemMonitor && st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+
+            // Translate (demo loads a sample source, so first Esc clears it, second Esc closes).
+            hk_fire_custom(mut st, mut vs, host, 3)
+            assert st.visible && st.mode is ViewMode.Translate && st.panel.opened_via_hotkey
+            if st.query.len() > 0 {
+                app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+                assert st.visible && st.mode is ViewMode.Translate && st.query == ""
+            }
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+
+            // Deferred Translate open preserves standalone flag when triggered from hidden.
+            let ctx = ContextAttachment.empty()
+            ctx.capture_seq = 7
+            ctx.status = AxStatus.Ready
+            st.live.translator.pending_open_seq = 7
+            st.live.translator.pending_open_direct = true
+            app_tr_on_pending_open(mut st, mut vs, host, ctx, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Translate && st.panel.opened_via_hotkey && !st.live.translator.pending_open_direct
+
+            // Switching from one standalone hotkey view to another stays standalone.
+            hk_fire_custom(mut st, mut vs, host, 4)
+            assert st.visible && st.mode is ViewMode.Clipboard && st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && st.mode is ViewMode.Root && !st.panel.opened_via_hotkey
+
+            // Search Files: clears query first, closes on empty Esc, and toggles off on repeat press.
+            hk_fire_custom(mut st, mut vs, host, 5)
+            assert st.visible && st.mode is ViewMode.Root && (st.scope is SearchScope.Files) && st.panel.opened_via_hotkey
+            app_set_query_plain(mut st, "notes")
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert st.visible && (st.scope is SearchScope.Files) && st.query == "" && st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && (st.scope is SearchScope.Root) && !st.panel.opened_via_hotkey
+
+            hk_fire_custom(mut st, mut vs, host, 5)
+            assert st.visible && (st.scope is SearchScope.Files)
+            hk_fire_custom(mut st, mut vs, host, 5)
+            assert !st.visible && (st.scope is SearchScope.Root) && !st.panel.opened_via_hotkey
+
+            // Search Screenshots: toggles off on repeat press and closes on empty Esc.
+            hk_fire_custom(mut st, mut vs, host, 6)
+            assert st.visible && screenshots_is_active(st) && st.panel.opened_via_hotkey
+            hk_fire_custom(mut st, mut vs, host, 6)
+            assert !st.visible && !st.screenshots.active && !st.panel.opened_via_hotkey
+            hk_fire_custom(mut st, mut vs, host, 6)
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && !st.screenshots.active && (st.scope is SearchScope.Root) && !st.panel.opened_via_hotkey
+
+            // Search Files from visible plain Root pops the pill back to Root without hiding.
+            hk_fire_summon(mut st, mut vs, host)
+            hk_fire_custom(mut st, mut vs, host, 5)
+            assert st.visible && (st.scope is SearchScope.Files) && !st.panel.opened_via_hotkey
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert st.visible && (st.scope is SearchScope.Root)
+        }
+    }
+}

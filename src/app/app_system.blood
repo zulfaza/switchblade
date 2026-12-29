@@ -56,8 +56,6 @@ priv fn app_system_shutdown(mut st: LauncherState) needs { System } {
 /// the panel all go through here so a stale "Press ↵ again to …" never outlives its arming.
 priv fn app_clear_system_confirm(mut st: LauncherState) -> bool {
     if st.overlay.confirm_action is .Some {
-        st.overlay.confirm_action = Option<SystemAction>.None
-        st.overlay.confirm_until_ns = 0
         app_clear_toast(mut st)
         st.dirty = true
         true
@@ -77,55 +75,101 @@ priv fn app_show_confirm_command(
     title: str,
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
+    let hint = cmd_confirm_hotkey_query(act, st.platform)
+    app_show_confirm_row(mut st, mut vs, host, if hint.len() > 0 { hint } else { title }, slug, now_ns)
+}
+
+/// Show Root with `query` typed and the row for `uri_key` selected. A command or script the user hid from
+/// search still gets its row.
+priv fn app_show_confirm_row(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    query: str,
+    uri_key: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
     if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
     app_enter_mode(mut st, mut vs, host, ViewMode.Root)
     st.scope = SearchScope.Root
     st.live.strip_sel = Option<u64>.None
     app_clear_staged_root_args(mut st)
-    let hint = cmd_confirm_hotkey_query(act, st.platform)
-    app_set_query_plain(mut st, if hint.len() > 0 { hint } else { title })
+    app_set_query_plain(mut st, query)
     st.input.query_sel_all = true
     app_refresh_results(mut st, mut vs, host)
-    app_select_root_command_row(mut st, slug)
+    if app_select_root_row(mut st, uri_key) { return () }
+    if root_row_for_key(st, uri_key) is .Some(row) {
+        st.rows = [row]
+        st.selected = 0
+        st.scroll_y = 0.0
+    }
 }
 
-/// Put the Root row for command `slug` under the selection, revealing it, so an armed hotkey's next
-/// ↵ runs that command rather than whatever ranked first.
-priv fn app_select_root_command_row(mut st: LauncherState, slug: str) {
-    if !(st.mode is ViewMode.Root) { return () }
+/// The Root row of a script or built-in command, hidden or not.
+priv fn root_row_for_key(st: LauncherState, uri_key: str) -> Option<DisplayRow> {
+    let pinned = OverrideStore.is_pinned(st.overrides, uri_key)
+    if script_find_key(st.catalog.scripts, uri_key) is .Some(id) {
+        return .Some(row_from_script(script_at(st.catalog.scripts, id), RowBuildFlags { pinned }, RankReceipt {}))
+    }
+    for i: u64 in 0..st.catalog.cmds.len() {
+        if st.catalog.cmds[i].slug == uri_key { return .Some(row_from_cmd_rc(st.catalog.cmds, CmdId { raw: i.to_u32() }, pinned, RankReceipt {})) }
+    }
+    .None
+}
+
+/// Put the Root row for `uri_key` under the selection, revealing it, so an armed hotkey's next
+/// ↵ runs that row rather than whatever ranked first.
+priv fn app_select_root_row(mut st: LauncherState, uri_key: str) -> bool {
+    if !(st.mode is ViewMode.Root) { return false }
     let lv = root_viewport(st)
     for i: u64 in 0..st.rows.len() {
-        if (st.rows[i].kind is DisplayRowKind.Command) && st.rows[i].uri_key == slug {
+        if st.rows[i].uri_key == uri_key {
             st.selected = i
             st.scroll_y = lv.reveal(st.scroll_y, i)
-            return ()
+            return true
         }
     }
+    false
 }
 
 priv fn app_is_confirm_armed(st: LauncherState, act: SystemAction, now_ns: u64) -> bool {
-    if st.overlay.confirm_action is .Some(armed) && armed == act {
-        st.overlay.confirm_until_ns > 0 && now_ns <= st.overlay.confirm_until_ns
-    } else {
-        false
-    }
+    app_is_target_armed(st, ConfirmTarget.System { action: act }, now_ns)
 }
 
-/// Arm a destructive command, or consume an existing arm. True means the press only armed it.
+/// Arm `target`, or consume an existing arm. True means the press only armed it.
+priv fn app_try_arm_confirm(mut st: LauncherState, move target: ConfirmTarget, toast: str, now_ns: u64) -> bool {
+    if app_is_target_armed(st, target, now_ns) {
+        let _ = app_clear_system_confirm(mut st)
+        return false
+    }
+    app_arm_confirm(mut st, move target, toast, now_ns)
+    true
+}
+
 priv fn app_try_arm_system_confirm(mut st: LauncherState, act: SystemAction, now_ns: u64) -> bool {
     if !cmd_requires_confirm(act) {
-        st.overlay.confirm_action = Option<SystemAction>.None
-        st.overlay.confirm_until_ns = 0
+        let _ = app_clear_system_confirm(mut st)
         return false
     }
-    if app_is_confirm_armed(st, act, now_ns) {
-        st.overlay.confirm_action = Option<SystemAction>.None
-        st.overlay.confirm_until_ns = 0
-        return false
+    app_try_arm_confirm(mut st, ConfirmTarget.System { action: act }, cmd_confirm_toast(act, st.platform), now_ns)
+}
+
+/// ↵ while a script or Clear Unpinned waits for its second press repeats the action that armed it,
+/// which differs from the selected row's own ↵.
+priv fn app_confirm_armed_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if now_ns >= st.overlay.toast_until_ns { return false }
+    if st.mode is ViewMode.Clipboard && st.overlay.confirm_action is .Some(ConfirmTarget.ClearUnpinnedClips) {
+        app_exec_clip_action(mut st, host, RowActionKind.ClearClips, now_ns)
+        return true
     }
-    st.overlay.confirm_action = Option<SystemAction>.Some(act)
-    st.overlay.confirm_until_ns = now_ns + CONFIRM_ARM_TTL_NS
-    app_set_toast(mut st, cmd_confirm_toast(act, st.platform), now_ns)
+    let .Some(ConfirmTarget.Script { key, run, .. }) = st.overlay.confirm_action.clone() else { return false }
+    if root_selected_uri(st) != key { return false }
+    let id = script_find_key(st.catalog.scripts, key) ?? return false
+    match run {
+        ScriptRun.Primary => app_run_script_cmd(mut st, mut vs, host, id, now_ns)
+        ScriptRun.SelectionPaste => app_run_script_selection_paste(mut st, mut vs, host, id, now_ns)
+        ScriptRun.ClipboardCopy => app_run_script_clipboard_copy(mut st, mut vs, host, id, now_ns)
+    }
     true
 }
 
@@ -314,6 +358,27 @@ priv fn app_run_session_action(mut st: LauncherState, host: HostHandle, act: Sys
         app_hide(mut st, host)
         return ()
     }
+    if st.platform.is_macos() && act is SystemAction.EmptyTrash && st.is_live() {
+        let (prog, args) = cmd_program_for(act, st.platform)
+        let argv: Vec<str> = [prog]
+        for arg in args { argv.push(arg.clone()) }
+        if !host_ext_run_argv(host, EMPTY_TRASH_TAG, argv, script_mode_code(ScriptMode.Silent), ExtRunContext { stdin_text: "", cwd: "", selection: "", app_path: "" }) {
+            app_set_toast(mut st, EMPTY_TRASH_FAILED_TOAST, now_ns)
+            return ()
+        }
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+        return ()
+    }
+    if st.platform.is_macos() && act is SystemAction.LockScreen {
+        if !System.lock_screen() {
+            app_set_toast(mut st, "Couldn't lock the screen", now_ns)
+            return ()
+        }
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+        return ()
+    }
     let (prog, args) = cmd_program_for(act, st.platform)
     if prog.len() == 0 {
         if !st.platform.is_windows() {
@@ -328,4 +393,12 @@ priv fn app_run_session_action(mut st: LauncherState, host: HostHandle, act: Sys
     st.panel.reset_to_root_on_show = true
     app_hide(mut st, host)
     if prog.len() > 0 { run_process(prog, args) }
+}
+
+/// Report the background Empty Trash run; false when `res` belongs to something else.
+priv fn app_empty_trash_result(mut st: LauncherState, host: HostHandle, res: ScriptRunResult, now_ns: u64) -> bool needs { Notify } {
+    if res.path != EMPTY_TRASH_TAG { return false }
+    let msg = if res.exit_code != 0 { EMPTY_TRASH_FAILED_TOAST } else if std.text.trim(res.output) == EMPTY_TRASH_NOTHING { "Nothing in the Trash to remove" } else { "Emptying the Trash" }
+    app_notify_hud(mut st, host, msg, AUDIO_TOAST_TTL_MS, now_ns)
+    true
 }

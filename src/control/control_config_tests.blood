@@ -203,6 +203,7 @@ test "offline ctl config round-trips, validates strictly, locks, preserves user 
             assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.retention", "\"30d\"")))
             assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.ignored_apps", "\"com.example.One, com.example.Two\"")))
             assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.ignored_patterns", "[\"Bearer *\",\"tok_*\"]")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.file_ignore_patterns", "[\"*.ts\",\"build\\\\*\"]")))
             assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.fallbacks", "\"ai, g\"")))
             assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("extensions.disabled", "[\"ext:demo\",\"ext:demo/cmd\"]")))
             assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("opencode.ai_model", "\"vendor/example#fast\"")))
@@ -224,6 +225,7 @@ test "offline ctl config round-trips, validates strictly, locks, preserves user 
             assert loaded.clip_retention == ClipRetention.Month
             assert loaded.ignored_apps_custom && loaded.clip_ignore == ["com.example.one", "com.example.two"]
             assert loaded.ignored_patterns == ["Bearer *", "tok_*"]
+            assert loaded.file_ignore_patterns == ["*.ts", "build/*"]
             assert OverrideStore.fallback_keys(loaded) == [fallback_ask_ai_key(), "ql:g"]
             assert loaded.ext_off == ["ext:demo", "ext:demo/cmd"]
             assert loaded.ai_model == "vendor/example#fast"
@@ -247,6 +249,7 @@ test "offline ctl config round-trips, validates strictly, locks, preserves user 
             assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("opencode.ai_model", "\"\"")))
             assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("extensions.disabled", "\"demo\"")))
             assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("clipboard.ignored_apps", "\"[bad\"")))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.file_ignore_patterns", "[\"/\"]")))
             assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("search.fallbacks", "\"cmd:unknown\"")))
             assert !ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.reset\"}"))
             assert !ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.reset\",\"key\":\"appearance\",\"all\":true}"))
@@ -264,7 +267,7 @@ test "offline ctl config round-trips, validates strictly, locks, preserves user 
             let after = load_override_store(home)
             assert after.ignore_secrets && after.files_in_search && after.window_gaps_pt == 0
             assert !after.hyperkey.enabled && after.hyperkey.quick == HyperkeyQuick.Nothing
-            assert !after.ignored_apps_custom && after.ignored_patterns.len() == 0
+            assert !after.ignored_apps_custom && after.ignored_patterns.len() == 0 && after.file_ignore_patterns.len() == 0
             assert after.ext_off.len() == 0 && after.ai_model == "" && after.opencode_url == ""
             assert OverrideStore.is_pinned(after, "cmd:clipboard")
             assert OverrideStore.get_alias(after, "cmd:clipboard") == "cb"
@@ -331,6 +334,15 @@ test "live ctl config applies side effects immediately in demo mode without touc
 
         assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("hyperkey.quick_press", "\"summon\""), 100))
         assert st.overrides.hyperkey.quick == HyperkeyQuick.Summon
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("hyperkey.key", "\"lctrl\""), 101))
+        assert st.overrides.hyperkey.key == HyperkeyKey.LeftCtrl
+        st.overrides.hyperkey = HyperkeyConfig { enabled: true }
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", 14, MOD_HYPER, format_hotkey_key_label(MOD_HYPER, "E"))
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:audio", 0, MOD_HYPER, format_hotkey_key_label(MOD_HYPER, "A"))
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:timers", 0, MOD_HYPER | MOD_SHIFT, format_hotkey_key_label(MOD_HYPER | MOD_SHIFT, "A"))
+        let shifted = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("hyperkey.shift", "true"), 102)
+        assert ctl_response_is_ok(shifted) && shifted.contains("\"hotkeys_kept\":[\"cmd:audio\"]")
+        assert OverrideStore.get_hotkey(st.overrides, "cmd:emoji") is .Some(moved) && moved.label == format_hotkey_key_label(MOD_HYPER | MOD_SHIFT, "E")
 
         assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("ui_scale", "\"large\""), 110))
         assert st.overrides.ui_scale == "large"
@@ -442,5 +454,31 @@ test "ctl config summon_hotkey accepts presets and custom chords, rejects invali
 
         let rst = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("config.reset", CtlConfigResetArgs { key: "summon_hotkey" }), 50)
         assert ctl_response_is_ok(rst) && st.overrides.summon_hotkey == SummonHotkey.Auto && st.panel.active_summon_hotkey == SummonHotkey.OptSpace
+    }
+}
+
+test "ctl config hotkey_toggle_visibility defaults to false, sets, rejects non-bool, and resets cleanly" {
+    let ix = config_find_idx("hotkey_toggle_visibility") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+    assert CONFIG_SPECS[ix].platform == "macos" && CONFIG_SPECS[ix].kind is ConfigType.Bool
+
+    let ov = OverrideStore.new()
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "maybe" }, Platform.MacOS) is .Err
+    assert !ov.hotkey_toggle_visibility
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Bool { value: true }, Platform.MacOS) is .Ok
+    assert ov.hotkey_toggle_visibility && OverrideStore.encode_tsv(ov).contains("HV\t1\n")
+    config_reset_on_overrides(mut ov, ConfigKey.HotkeyToggleVisibility, Platform.MacOS)
+    assert !ov.hotkey_toggle_visibility && !OverrideStore.encode_tsv(ov).contains("HV\t")
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Settings, true)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("hotkey_toggle_visibility", "true"), 10))
+        assert st.overrides.hotkey_toggle_visibility
+        let got = ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("hotkey_toggle_visibility"), 20)
+        assert ctl_response_is_ok(got) && got.contains("\"value\":true")
+        let rst = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("config.reset", CtlConfigResetArgs { key: "hotkey_toggle_visibility" }), 30)
+        assert ctl_response_is_ok(rst) && !st.overrides.hotkey_toggle_visibility
     }
 }
