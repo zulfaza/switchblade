@@ -166,6 +166,15 @@ pub struct WinGeometry {
     pub primary_h: f32 = 0.0
     pub displays: Vec<WinDisplay> = []
     pub target: Option<WinTarget> = .None
+    pub placed: Option<WinPlaced> = .None
+}
+
+/// The frame that the last placed window accepted. An app can refuse the size of a tile.
+@derive(Eq, Copy)
+pub struct WinPlaced {
+    pub pid: u64
+    pub wid: u64
+    pub frame: ui.Rect
 }
 
 /// Flip an AX rect back to AppKit coordinates. Identical (involutive) formula; scale never applies.
@@ -197,6 +206,7 @@ priv fn win_geometry_parse_tsv(raw: str) -> Option<WinGeometry> {
     let has_primary = false
     let displays: Vec<WinDisplay> = []
     let target: Option<WinTarget> = Option<WinTarget>.None
+    let placed: Option<WinPlaced> = .None
     for raw_ln in lines {
         let ln = strip_cr(raw_ln)
         if ln.len() == 0 || ln == "WINFRAME_V1" { continue }
@@ -219,6 +229,11 @@ priv fn win_geometry_parse_tsv(raw: str) -> Option<WinGeometry> {
             let frame_ax = win_cocoa_to_ax(ui.Rect.new(fx, fy, fw, fh), ph)
             let visible_ax = win_cocoa_to_ax(ui.Rect.new(vx, vy, vw, vh), ph)
             displays.push(WinDisplay { index: 0, frame: frame_ax, visible: visible_ax, scale: sc, id: if f.len() >= 12 { WinDisplayId.parse(f[11]) } else { .None } })
+        } else if tag == "PLACED" && f.len() >= 7 {
+            placed = .Some(WinPlaced {
+                pid: std.num.parse_u64(f[1]) ?? 0, wid: std.num.parse_u64(f[2]) ?? 0,
+                frame: ui.Rect.new(win_parse_f32(f[3], 0.0), win_parse_f32(f[4], 0.0), win_parse_f32(f[5], 0.0), win_parse_f32(f[6], 0.0)),
+            })
         } else if tag == "TARGET" && f.len() >= 10 {
             let pid = std.num.parse_u64(f[1]) ?? 0
             let wid = std.num.parse_u64(f[2]) ?? 0
@@ -245,7 +260,7 @@ priv fn win_geometry_parse_tsv(raw: str) -> Option<WinGeometry> {
         else { std.Ord.cmp(a.frame.y, b.frame.y) }
     })
     for i: u64 in 0..displays.len() { displays[i].index = i }
-    Option<WinGeometry>.Some(WinGeometry { primary_h: primary_h.to_f32(), displays, target })
+    Option<WinGeometry>.Some(WinGeometry { primary_h: primary_h.to_f32(), displays, target, placed })
 }
 
 /// Privacy-safe synthetic 2-display fixture for demo, headless proofs, and unit tests.
@@ -579,9 +594,11 @@ priv fn win_plan_command(mut layout: WindowLayoutState, cmd: WinCommand, geom: W
 
     let cur_idx = win_display_index_for(geom.displays, cur_frame)
     let n_displays = geom.displays.len()
+    let tol = win_pt_as_units(WIN_CYCLE_TOL_PT, win_units_scale(geom.displays[cur_idx], opts.physical))
+    let accepted = geom.placed is .Some(p) && p.pid == target_pid && p.wid == target_wid && win_rects_close(cur_frame, p.frame, tol)
     let repeated = layout.last_cmd is .Some(last) && last == cmd
         && layout.last_pid == target_pid && layout.last_wid == target_wid
-        && win_rects_close(cur_frame, layout.last_expected, win_pt_as_units(WIN_CYCLE_TOL_PT, win_units_scale(geom.displays[cur_idx], opts.physical)))
+        && (accepted || win_rects_close(cur_frame, layout.last_expected, tol))
     let press = if repeated { win_repeat_press(layout, cmd, cur_idx, n_displays, opts.tiling) } else { WinPress { display: cur_idx } }
     let target_idx: u64 = if cmd is WinCommand.NextDisplay | WinCommand.PreviousDisplay {
         win_display_step(cur_idx, n_displays, cmd is WinCommand.NextDisplay, opts.tiling.wrap_displays) ?? return WinPlan.NoFurtherDisplay
