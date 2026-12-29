@@ -61,7 +61,7 @@ Included examples under `plugins/`:
 Plugins depend only on `plugin` (`libs/plugin/`; no `ffi` block and no `@export` boilerplate). Time, randomness,
 and logging use Blood's standard services directly (`std.sys.Clock`, `std.sys.Random`, `std.Log`);
 launcher capabilities live in `plugin.Http`, `plugin.Clipboard`, `plugin.Store`, `plugin.Secrets`,
-`plugin.Notify`, `plugin.Shell`, `plugin.Timer`, and `plugin.Budget`.
+`plugin.Notify`, `plugin.Shell`, `plugin.System`, `plugin.Calendar`, `plugin.Timer`, and `plugin.Budget`.
 
 `scripts/build-plugin.sh` stages `libs/plugin/` and the guest runtime `plugins/wasm/`
 (`plugin.wasm.Live`) and generates the WebAssembly ABI v1 entry shim automatically around one of
@@ -103,7 +103,10 @@ store = false               # scoped ordered KV (4 MiB, atomic CAS)
 secrets = false             # scoped private 0600 secret store + outbound HTTP header injection
 notify = true               # attributed footer/HUD toasts
 open = ["https://"]         # allowlisted outbound URL schemes (file:/javascript:/data: always blocked)
-selection = false           # receive selected text on command launch
+selection = false           # receive selected text on command launch and on user actions
+calendar = false            # read calendars and events (macOS; never writes)
+frontmost_app = false       # read the bundle ID and name of the app in front
+open_apps = []              # exact bundle IDs that the plugin may open, at most 32
 sensitive = false           # omit from launch history and frecency
 
 [[commands]]
@@ -134,6 +137,32 @@ refresh_s = 300             # seconds between refreshes, minimum 60 (default 300
   as no HTTP requests remain in flight, and appends cached cards to the empty Root widget strip up to
   the 3-card strip limit. Activating a card with a non-empty `command` launches
   `ext:<slug>/<command>` with `arg`.
+
+### Calendar and system facts
+
+These calls are read-only, and the host checks the capability on each call.
+
+| Service call | Capability | Rule |
+| --- | --- | --- |
+| `plugin.Calendar.calendars()` | `calendar` | Answers with `Event.CalendarsDone`. |
+| `plugin.Calendar.events(query)` | `calendar` | Answers with `Event.CalendarEventsDone`. |
+| `plugin.System.frontmost_app()` | `frontmost_app` | Works in each turn. |
+| `plugin.System.selected_text()` | `selection` | Only during a user gesture, at most 64 KiB. |
+| `plugin.System.open_app(bundle_id)` | `open_apps` | Only during a user gesture, and only for a listed bundle ID. |
+
+`CalendarQuery` reads each event that touches `[from_s, to_s)`. The range is at most 366 days, `limit` is 1–500
+(default 100), and `calendar_ids` holds at most 64 IDs (empty reads all calendars). One plugin can have 4 calendar
+reads in flight. `truncated = true` tells you that `limit` or the 256 KiB answer limit cut the list. An event has a
+title, start, end, UTC offsets, all-day flag, location, meeting URL, status, your response and calendar ID. It has no
+notes and no attendees.
+
+The calendar works on macOS only. On other computers, the answer is an error of kind `Unavailable`. When the user did
+not permit calendar access, the kind is `Denied`. macOS asks for the permission only when the read starts from a user
+gesture, such as a command launch.
+
+These calls are additions to `plugin_abi = 1`: a plugin that does not use them needs no rebuild. An older Switchblade
+rejects a manifest with an unknown capability only in `ext validate` and `ext install`, and it answers an unknown call
+with an error.
 
 ## Sandbox & ABI (`plugin_abi = 1`)
 
