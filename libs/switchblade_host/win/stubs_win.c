@@ -74,7 +74,7 @@ int64_t switchblade_mac_notes_pick_folder(uint64_t host, uint8_t *buf, uint64_t 
     return -1;
 }
 
-int64_t switchblade_mac_notes_window_open(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *b, uint64_t bl, const uint8_t *f, uint64_t fl) { (void)h;(void)t;(void)tl;(void)b;(void)bl;(void)f;(void)fl; return -1; }
+int64_t switchblade_mac_notes_window_load(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *b, uint64_t bl, const uint8_t *f, uint64_t fl) { (void)h;(void)t;(void)tl;(void)b;(void)bl;(void)f;(void)fl; return -1; }
 int64_t switchblade_mac_notes_window_show(uint64_t h) { (void)h; return -1; }
 uint64_t switchblade_mac_notes_window_hide(uint64_t h) { (void)h; return 0; }
 uint64_t switchblade_mac_notes_window_title(uint64_t h, const uint8_t *t, uint64_t l) { (void)h;(void)t;(void)l; return 0; }

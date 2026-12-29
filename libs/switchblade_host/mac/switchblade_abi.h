@@ -334,7 +334,7 @@ uint64_t switchblade_mac_pick_color(uint64_t host);
 int64_t  switchblade_mac_pick_import(uint64_t host, uint8_t *buf, uint64_t cap);
 
 // Notes: one floating text window, system Trash and folder picker (-1 = unavailable on this platform).
-int64_t  switchblade_mac_notes_window_open(uint64_t host, const uint8_t *title, uint64_t title_len, const uint8_t *text, uint64_t text_len, const uint8_t *frame, uint64_t frame_len);
+int64_t  switchblade_mac_notes_window_load(uint64_t host, const uint8_t *title, uint64_t title_len, const uint8_t *text, uint64_t text_len, const uint8_t *frame, uint64_t frame_len);
 int64_t  switchblade_mac_notes_window_show(uint64_t host);
 uint64_t switchblade_mac_notes_window_hide(uint64_t host);
 uint64_t switchblade_mac_notes_window_title(uint64_t host, const uint8_t *title, uint64_t len);

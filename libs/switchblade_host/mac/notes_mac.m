@@ -180,7 +180,7 @@ static void notes_place(NSWindow *win, NSString *saved) {
     [win center];
 }
 
-int64_t switchblade_mac_notes_window_open(uint64_t host, const uint8_t *title, uint64_t title_len,
+int64_t switchblade_mac_notes_window_load(uint64_t host, const uint8_t *title, uint64_t title_len,
                                           const uint8_t *text, uint64_t text_len,
                                           const uint8_t *frame, uint64_t frame_len) {
     if (!notes_desktop(host)) return -1;
@@ -198,7 +198,7 @@ int64_t switchblade_mac_notes_window_open(uint64_t host, const uint8_t *title, u
         g_notes.text.selectedRange = NSMakeRange(body.length, 0);
         [g_notes.text scrollRangeToVisible:g_notes.text.selectedRange];
         g_notes.panel.title = name;
-        return switchblade_mac_notes_window_show(host);
+        return 1;
     }
 }
 
