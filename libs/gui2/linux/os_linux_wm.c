@@ -19,6 +19,7 @@
 #define WM_OP_SET_FRAME  0u
 #define WM_OP_EXIT_FS    1u
 #define WM_OP_ENTER_FS   2u
+#define WM_OP_SET_FRAME_KEEP_FS 5u
 #define WM_MAX_MONITORS  16u
 #define WM_MAX_WINDOWS   64u
 #define WM_MAX_CLIENTS   1024u
@@ -652,6 +653,7 @@ uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8
 uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t pid, float x, float y, float w, float h, uint64_t op) {
     if (gui2_linux_shell_is_headless(host) || wid == 0) return 0;
     if (pid != 0 && pid == (uint64_t)getpid()) return 0;
+    if (op == WM_OP_SET_FRAME_KEEP_FS) op = WM_OP_SET_FRAME;
     if (op == WM_OP_SET_FRAME && !wm_rect_ok(x, y, w, h)) return 0;
     switch (wm_backend()) {
         case WM_X11: return wm_x11_apply(wid, x, y, w, h, op);
