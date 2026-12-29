@@ -1,0 +1,224 @@
+/// Clocks across zones beyond one plain conversion: a day and a clock (`oct 28 at 1pm et in paris`), a
+/// span (`8am-3pm et in cet`), several places (`time in paris, seoul and sydney`), a clock elsewhere
+/// read here (`6:10pm sf`) and the difference between places (`diff madrid seoul`).
+namespace switchblade
+
+/// This machine's clock, or a named zone's.
+priv enum DtClockPlace { Local, Zone(DtZone) }
+
+priv struct DtSchedule {
+    /// The local day at `from`; `.None` is today there.
+    day: Option<i64>
+    start_min: i64
+    end_min: Option<i64>
+    from: DtClockPlace
+    to: Vec<DtClockPlace>
+}
+
+/// A schedule at its instants. `from_day` is the day it starts on at its source.
+@derive(Copy)
+priv struct DtInstants { start_s: i64, end_s: Option<i64>, from_day: i64 }
+
+priv const DT_MAX_PLACES: u64 = 6
+
+priv fn DtClockPlace.offset_at(place: DtClockPlace, t: i64, local_offset_s: i64) -> i64 {
+    match place { .Local => local_offset_s, .Zone(z) => dt_offset_at(z, t) }
+}
+
+priv fn DtClockPlace.name(place: DtClockPlace) -> str {
+    match place { .Local => "Local", .Zone(z) => z.name.clone() }
+}
+
+/// `london, tokyo and sydney` as two to six places, or one place.
+priv fn dt_parse_places(raw: str) -> Option<Vec<DtClockPlace>> {
+    let text = std.text.replace(std.text.replace(raw, " & ", ","), " and ", ",")
+    let whole = dt_zone_or_airport(std.text.trim(raw))
+    if whole is .Some(zone) { return .Some([DtClockPlace.Zone(zone)]) }
+    let out: Vec<DtClockPlace> = []
+    for part in std.text.split(text, ",") {
+        let word = std.text.trim(part)
+        if word.len() == 0 { continue }
+        out.push(DtClockPlace.Zone(dt_zone_or_airport(word) ?? return .None))
+    }
+    if out.len() < 2 || out.len() > DT_MAX_PLACES { .None } else { .Some(out) }
+}
+
+/// The clock part of `text`: `(from, to, first minute, last minute)`.
+priv fn dt_find_clocks(text: str) -> Option<(u64, u64, i64, Option<i64>)> {
+    for i: u64 in 0..text.len() {
+        if !dt_digit(text.byte(i)) || (i > 0 && text.byte(i - 1) != ' ') { continue }
+        if dt_parse_clock(text[i..text.len()]) is .Some(first) {
+            let end = i + first.end
+            if dt_range_sep_end(text, end) is .Some(next) {
+                if dt_parse_clock(text[next..text.len()]) is .Some(last) {
+                    return .Some((i, next + last.end, first.minutes, .Some(last.minutes)))
+                }
+            }
+            return .Some((i, end, first.minutes, .None))
+        }
+    } else { .None }
+}
+
+/// `8am-3pm` as `8am - 3pm`, so each clock ends at a space; dates keep their dashes.
+priv fn dt_space_clock_dash(q: str) -> str {
+    let text = std.text.replace(q, "–", "-")
+    for i: u64 in 1..text.len() {
+        if text.byte(i) != '-' || !number_is_digit_at(text, i + 1) { continue }
+        if text.byte(i - 1) == 'm' || (i >= 3 && text.byte(i - 3) == ':') {
+            return "${text[0..i]} - ${text[(i + 1)..text.len()]}"
+        }
+    } else { text }
+}
+
+priv fn dt_schedule_day(words: Vec<str>, today: i64) -> Option<i64> {
+    if words.len() == 1 && dt_weekday_from_name(words[0]) is .Some(weekday) {
+        return .Some(today + dt_floor_mod(weekday - weekday_index(today).to_i64(), 7))
+    }
+    let (day, _) = dt_parse_date_expr(std.text.join(words, " "), today, DtYearBias.Current) ?? return .None
+    .Some(day)
+}
+
+/// Read the words around a clock as one source zone and an optional day, in any order.
+priv fn dt_source_and_day(words: Vec<str>, now_s: i64, local_offset_s: i64) -> Option<(DtClockPlace, Option<i64>)> {
+    let n = words.len()
+    if n > 8 { return .None }
+    let size = n
+    while size > 0 {
+        for a: u64 in 0..(n - size + 1) {
+            let name: Vec<str> = []
+            let rest: Vec<str> = []
+            for k: u64 in 0..n { if k >= a && k < a + size { name.push(words[k].clone()) } else { rest.push(words[k].clone()) } }
+            let zone = dt_zone_or_airport(std.text.join(name, " ")) ?? continue
+            let today = dt_floor_div(now_s + dt_offset_at(zone, now_s), DT_DAY_S)
+            if rest.len() == 0 { return .Some((DtClockPlace.Zone(zone), .None)) }
+            if dt_schedule_day(rest, today) is .Some(day) { return .Some((DtClockPlace.Zone(zone), .Some(day))) }
+        }
+        size = size - 1
+    }
+    if n == 0 { return .Some((DtClockPlace.Local, .None)) }
+    let day = dt_schedule_day(words, dt_floor_div(now_s + local_offset_s, DT_DAY_S)) ?? return .None
+    .Some((DtClockPlace.Local, .Some(day)))
+}
+
+/// Split `<clock words> in <places>` at the last separator that places follow.
+priv fn dt_split_destinations(q: str) -> (str, Vec<DtClockPlace>) {
+    let at = q.len()
+    while at > 0 {
+        at = at - 1
+        let sep = dt_sep_len(q, at)
+        if sep == 0 { continue }
+        if dt_parse_places(q[(at + sep)..q.len()]) is .Some(places) { return (q[0..at].clone(), places) }
+    }
+    (q.clone(), [DtClockPlace.Local])
+}
+
+priv fn dt_parse_schedule(raw: str, now_s: i64, local_offset_s: i64) -> Option<DtSchedule> {
+    let (body, to) = dt_split_destinations(dt_space_clock_dash(raw))
+    let (at, end, start_min, end_min) = dt_find_clocks(body) ?? return .None
+    let before = std.text.trim(body[0..at])
+    if before == "at" { before = "" } else if before.ends_with(" at") { before = before[0..(before.len() - 3)].clone() }
+    let words = dt_split_words("$before ${body[end..body.len()]}")
+    let (from, day) = dt_source_and_day(words, now_s, local_offset_s) ?? return .None
+    if to[0] is DtClockPlace.Local && day is .None && end_min is .None { return .None }
+    if to.len() == 1 && to[0].name() == from.name() { return .None }
+    .Some(DtSchedule { day, start_min, end_min, from, to })
+}
+
+priv fn DtSchedule.instants(s: DtSchedule, now_s: i64, local_offset_s: i64) -> DtInstants {
+    let guess = s.from.offset_at(now_s, local_offset_s)
+    let from_day = s.day ?? dt_floor_div(now_s + guess, DT_DAY_S)
+    let start = from_day * DT_DAY_S + s.start_min * 60
+    let start_s = start - s.from.offset_at(start - guess, local_offset_s)
+    let end_s: Option<i64> = match s.end_min {
+        .Some(m) => {
+            let end = (if m <= s.start_min { from_day + 1 } else { from_day }) * DT_DAY_S + m * 60
+            .Some(end - s.from.offset_at(end - guess, local_offset_s))
+        }
+        .None => .None
+    }
+    DtInstants { start_s, end_s, from_day }
+}
+
+priv fn dt_day_mark(shift: i64) -> str {
+    if shift > 0 { " +${shift}d" } else if shift < 0 { " ${shift}d" } else { "" }
+}
+
+/// The clock of `t` at `place`, marked when it falls on another day than `from_day`.
+priv fn dt_clock_at(t: i64, place: DtClockPlace, from_day: i64, local_offset_s: i64) -> str {
+    let wall = t + place.offset_at(t, local_offset_s)
+    "${dt_clock12(dt_floor_mod(wall, DT_DAY_S) / 60)}${dt_day_mark(dt_floor_div(wall, DT_DAY_S) - from_day)}"
+}
+
+/// `London 6:00 PM, Tokyo 2:00 AM +1d`.
+priv fn dt_place_clocks(t: i64, places: Vec<DtClockPlace>, from_day: i64) -> str {
+    let clocks: Vec<str> = []
+    for p in places { clocks.push("${p.name()} ${dt_clock_at(t, p, from_day, 0)}") }
+    std.text.join(clocks, ", ")
+}
+
+/// The UTC second whose local offset the answer needs.
+priv fn dt_schedule_epoch(q: str, now_s: i64, local_offset_s: i64) -> Option<i64> {
+    let s = dt_parse_schedule(q, now_s, local_offset_s) ?? return .None
+    .Some(s.instants(now_s, local_offset_s).start_s)
+}
+
+priv fn dt_eval_schedule(q: str, now_s: i64, target_offset_s: i64) -> Option<DateTimeAnswer> {
+    let s = dt_parse_schedule(q, now_s, target_offset_s) ?? return .None
+    let at = s.instants(now_s, target_offset_s)
+    let names: Vec<str> = []
+    for p in s.to { names.push(p.name()) }
+    let from_clock = "${dt_clock12(s.start_min)}${if s.end_min is .Some(m) { " – ${dt_clock12(m)}" } else { "" }}"
+    let from_date = if s.day is .Some(day) { "${dt_short_date(day)} " } else { "" }
+    let subtitle = "$from_date$from_clock ${s.from.name()}  →  ${std.text.join(names, ", ")}"
+    let place = s.to[0]
+    let title = if s.to.len() > 1 {
+        if s.end_min is .Some(_) { return .None }
+        dt_place_clocks(at.start_s, s.to, at.from_day)
+    } else if s.day is .Some(_) {
+        let day = dt_floor_div(at.start_s + place.offset_at(at.start_s, target_offset_s), DT_DAY_S)
+        let end = if at.end_s is .Some(e) { " – ${dt_clock_at(e, place, day, target_offset_s)}" } else { "" }
+        "${dt_long_date(day)} ${dt_clock_at(at.start_s, place, day, target_offset_s)}$end ${place.name()}"
+    } else {
+        let end = if at.end_s is .Some(e) { " – ${dt_clock_at(e, place, at.from_day, target_offset_s)}" } else { "" }
+        "${dt_clock_at(at.start_s, place, at.from_day, target_offset_s)}$end ${place.name()}"
+    }
+    .Some(DateTimeAnswer { title: title.clone(), subtitle, copy_text: title, category: "Time Zone" })
+}
+
+/// `time in paris, seoul and sydney`: the current clock at each place.
+priv fn dt_eval_clock_list(q: str, now_s: i64, local_offset_s: i64) -> Option<DateTimeAnswer> {
+    let places = dt_parse_places(dt_world_clock_place(q) ?? return .None) ?? return .None
+    if places.len() < 2 { return .None }
+    let today = dt_floor_div(now_s + local_offset_s, DT_DAY_S)
+    let title = dt_place_clocks(now_s, places, today)
+    let subtitle = "${dt_clock12(dt_floor_mod(now_s + local_offset_s, DT_DAY_S) / 60)} Local"
+    .Some(DateTimeAnswer { title: title.clone(), subtitle, copy_text: title, category: "World Clock" })
+}
+
+/// `london and tokyo`, `london tokyo` or `paris`; one place is measured from here.
+priv fn dt_parse_compared(rest: str) -> Option<(DtClockPlace, DtZone)> {
+    if dt_zone_or_airport(rest) is .Some(zone) { return .Some((DtClockPlace.Local, zone)) }
+    for sep in [" and ", " & ", " to ", " vs ", " "] {
+        for p: u64 in 1..rest.len() {
+            if !rest[p..rest.len()].starts_with(sep) { continue }
+            let from = dt_zone_or_airport(std.text.trim(rest[0..p])) ?? continue
+            let to = dt_zone_or_airport(std.text.trim(rest[(p + sep.len())..rest.len()])) ?? continue
+            return .Some((DtClockPlace.Zone(from), to))
+        }
+    } else { .None }
+}
+
+/// `diff madrid`, `time difference between madrid and seoul`: how far the second clock runs from the first.
+priv fn dt_eval_zone_difference(raw: str, now_s: i64, local_offset_s: i64) -> Option<DateTimeAnswer> {
+    let q = if raw.ends_with("?") { std.text.trim(raw[0..(raw.len() - 1)]) } else { raw.clone() }
+    let rest = dt_suffix(q, "time difference ") ?? dt_suffix(q, "time diff ") ?? dt_suffix(q, "difference ") ?? dt_suffix(q, "diff ") ?? return .None
+    let places = dt_suffix(rest, "between ") ?? rest
+    let (from, to) = dt_parse_compared(std.text.trim(places)) ?? return .None
+    let from_off = from.offset_at(now_s, local_offset_s)
+    let to_off = dt_offset_at(to, now_s)
+    let gap = to_off - from_off
+    let amount = dt_duration_hm(gap)
+    let title = if gap == 0 { "Same time" } else { "$amount ${if gap > 0 { "ahead" } else { "behind" }}" }
+    let from_label = match from { .Local => "Local (${dt_utc_label(from_off)})", .Zone(z) => dt_zone_label(z, from_off) }
+    .Some(DateTimeAnswer { title, subtitle: "${dt_zone_label(to, to_off)} from $from_label", copy_text: amount, category: "Time Zone" })
+}

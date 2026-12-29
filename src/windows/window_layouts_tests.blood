@@ -69,6 +69,26 @@ test "WINFRAME_V1 WFRAME parsing stays backwards-compatible with win_geometry_pa
     assert partial.incomplete.len() == 1 && win_layout_capture(partial).skipped_ambiguous == 1
     assert win_layout_parse_snapshot("") is .None
     assert win_layout_parse_snapshot("NOPE\n") is .None
+
+    // A bare WTRUNC (busy, timed-out, or failed window-list read) is a read failure, not an empty desktop.
+    let head = "WINFRAME_V1\nPRIMARY\t900\nSCR\t0\t0\t0\t1440\t900\t0\t70\t1440\t805\t2\n"
+    let lay = SavedWindowLayout { name: "Work", slots: [WinLayoutSlot { bundle: "com.example.Editor", rw: 5000, rh: 10000 }] }
+    let empty = match win_layout_parse_snapshot(head) {
+        .Some(s) => s
+        .None => { assert false; return () }
+    }
+    assert empty.displays.len() == 1 && empty.windows.len() == 0 && empty.incomplete.len() == 0
+    assert win_layout_capture(empty).slots.len() == 0
+    assert win_layout_plan_apply(lay, empty) is WinLayoutApplyPlan.NothingToApply { missing: 1, fixed: 0 }
+    assert win_layout_parse_snapshot("${head}WTRUNC\n") is .None
+    assert win_layout_parse_snapshot("${head}WTRUNC\r\n") is .None
+    assert win_layout_parse_snapshot("${head}TARGET\t2001\t101\t10\t30\t600\t400\t0\t0\tEditor\nWTRUNC\n") is .None
+    let full = match win_layout_parse_snapshot("${head}WFRAME\t101\t2001\tcom.example.Editor\tEditor\t10\t40\t640\t480\t$WL_FULL_FLAGS\n") {
+        .Some(s) => s
+        .None => { assert false; return () }
+    }
+    assert win_layout_capture(full).slots.len() == 1
+    assert win_layout_plan_apply(lay, full) is WinLayoutApplyPlan.Ready
 }
 
 test "win_layout_capture caps at 8 windows, preserves pre-truncation wid ordinals, and skips fixed or ambiguous windows" {
@@ -418,5 +438,29 @@ test "window_layouts.h and windows_mac.m never log, capture screen, or read wind
         assert mac.contains("wins_append_layout_frames(out);")
         assert mac.contains("wins_find_ax_window_mode(pid, wid32, true)")
         assert mac.contains("wins_find_ax_window_exact(pid, wid32)")
+    }
+}
+
+test "a deleted layout whose shortcut cannot be saved says so and keeps the shortcut as missing" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let tmp = "${std.sys.temp_dir()}/sb-win-layout-shortcut-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let st = test_launcher(ViewMode.Windows, false)
+            st.platform = Platform.MacOS
+            st.home = resolve_store_home(tmp, tmp)
+            let store = WindowLayoutsStore { loaded: true }
+            assert WindowLayoutsStore.put(mut store, SavedWindowLayout { name: "Desk", display_count: 1, slots: win_layout_capture(WinLayoutSnapshot.demo()).slots })
+            assert save_win_layouts_store(st.home, mut store)
+            st.live.win_layout.saved = store
+            st.overrides.hotkeys = []
+            OverrideStore.set_hotkey(mut st.overrides, "layout:desk", 2, MOD_ALT, "⌥D")
+            let bad: Vec<u8> = [0xffu8, 0xfeu8, 0x41u8]
+            std.sys.Fs.write(host_config_path(st.home, "overrides.tsv"), bad)?
+            app_win_layout_delete(mut st, host, 0, 100)
+            assert st.live.win_layout.saved.items.len() == 0 && st.overlay.toast == "Couldn’t save shortcuts"
+            assert st.overrides.hotkeys.len() == 1 && app_hotkey_missing(st, "layout:desk")
+        }
     }
 }

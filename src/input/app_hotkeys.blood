@@ -11,10 +11,28 @@ priv fn app_suspend_custom_hotkeys(host: HostHandle) needs { Input } {
     for i: u64 in 0..HOTKEY_CUSTOM_MAX { host_unregister_hotkey(host, HOTKEY_CUSTOM_BASE + i) }
 }
 
+/// Whether the item that `key` runs is gone: an uninstalled app, a deleted quicklink or layout, or a
+/// setting that this platform does not have.
 priv fn app_hotkey_missing(st: LauncherState, key: str) -> bool {
     if key.starts_with("ext:") { return st.catalog.exts.find_id(key) is .None }
+    if key.starts_with("ql:") { return !st.catalog.quicklinks.any(|q: Quicklink| -> bool { quicklink_key(q) == key }) }
+    if key.starts_with("pane:") { return !st.catalog.panes.any(|p: SettingsPane| -> bool { p.slug == key }) }
+    if key.starts_with("setting:") {
+        let row = setting_row_for_key(key) ?? return true
+        return !row.support().supports(st.platform) || !row.section().support().supports(st.platform)
+    }
+    if key.starts_with(WIN_LAYOUT_KEY_PREFIX) {
+        let saved = st.live.win_layout.saved
+        return saved.loaded && !saved.read_failed && win_layout_index_for_key(saved, key) is .None
+    }
     for k in st.catalog.missing_hotkey_apps { if k == key { return true } }
     false
+}
+
+priv fn app_missing_hotkeys(st: LauncherState) -> Vec<str> {
+    let missing: Vec<str> = []
+    for hk in st.overrides.hotkeys { if app_hotkey_missing(st, hk.key) { missing.push(hk.key.clone()) } }
+    missing
 }
 
 /// A warm catalog may be stale or incomplete, and a valid target may be outside its
@@ -104,7 +122,7 @@ priv fn system_action_view(act: SystemAction) -> Option<ViewMode> {
         SystemAction.OpenSettings | SystemAction.EditAiModel => Option<ViewMode>.Some(ViewMode.Settings)
         SystemAction.OpenAppIconStudio => Option<ViewMode>.Some(ViewMode.AppIcon)
         SystemAction.OpenOnboarding => Option<ViewMode>.Some(ViewMode.Onboarding)
-        SystemAction.EmptyTrash | SystemAction.SearchFiles | SystemAction.SearchScreenshots | SystemAction.OpenGlassSettings | SystemAction.ReindexFiles | SystemAction.ReloadApps | SystemAction.ResetAllRanking | SystemAction.UnhideItems | SystemAction.ReloadScripts | SystemAction.Restart | SystemAction.ShutDown | SystemAction.LogOut => Option<ViewMode>.Some(ViewMode.Root)
+        SystemAction.EmptyTrash | SystemAction.SearchFiles | SystemAction.SearchScreenshots | SystemAction.OpenGlassSettings | SystemAction.ReindexFiles | SystemAction.ReloadApps | SystemAction.RefreshRates | SystemAction.ResetAllRanking | SystemAction.UnhideItems | SystemAction.ReloadScripts | SystemAction.Restart | SystemAction.ShutDown | SystemAction.LogOut => Option<ViewMode>.Some(ViewMode.Root)
         SystemAction.PickColor | SystemAction.SleepDisplays | SystemAction.LockScreen | SystemAction.StartScreenSaver | SystemAction.ToggleDarkMode | SystemAction.AudioToggleMute | SystemAction.AudioVolumeUp | SystemAction.AudioVolumeDown | SystemAction.AudioNextOutput | SystemAction.AudioNextInput | SystemAction.ScreenOcr | SystemAction.OpenScriptsFolder | SystemAction.ToggleSummonHotkey | SystemAction.RestoreSpotlightHotkey | SystemAction.ToggleDockIcon | SystemAction.ToggleMenuBarIcon | SystemAction.ResetWindowPosition | SystemAction.JoinNextMeeting | SystemAction.MediaPlayPause | SystemAction.MediaNext | SystemAction.MediaPrev | SystemAction.MediaCopyTrack | SystemAction.CopyLatestDownload | SystemAction.OpenLatestDownload | SystemAction.CheckUpdates | SystemAction.InstallUpdate | SystemAction.Confetti | SystemAction.SendFeedback | SystemAction.QuitSwitchblade | SystemAction.Sleep | SystemAction.EjectAllDisks | SystemAction.ToggleMicMute | SystemAction.KeepAwake | SystemAction.ToggleHiddenFiles | SystemAction.ShowDesktop | SystemAction.HideOtherApps | SystemAction.UnhideAllApps | SystemAction.RestartFrontmostApp | SystemAction.DismissNotifications | SystemAction.OpenTrash | SystemAction.WindowLeftHalf | SystemAction.WindowRightHalf | SystemAction.WindowTopHalf | SystemAction.WindowBottomHalf | SystemAction.WindowFirstThird | SystemAction.WindowCenterThird | SystemAction.WindowLastThird | SystemAction.WindowFirstTwoThirds | SystemAction.WindowLastTwoThirds | SystemAction.WindowTopLeftQuarter | SystemAction.WindowTopRightQuarter | SystemAction.WindowBottomLeftQuarter | SystemAction.WindowBottomRightQuarter | SystemAction.WindowMaximize | SystemAction.WindowAlmostMaximize | SystemAction.WindowMaximizeWidth | SystemAction.WindowMaximizeHeight | SystemAction.WindowCenter | SystemAction.WindowReasonableSize | SystemAction.WindowRestore | SystemAction.WindowNextDisplay | SystemAction.WindowPreviousDisplay | SystemAction.WindowMakeLarger | SystemAction.WindowMakeSmaller | SystemAction.WindowMoveUp | SystemAction.WindowMoveDown | SystemAction.WindowMoveLeft | SystemAction.WindowMoveRight | SystemAction.WindowToggleFullscreen => Option<ViewMode>.None
     }
 }
@@ -305,6 +323,16 @@ priv fn app_save_bindings(st: LauncherState) -> bool needs { Store, std.sys.Fs }
         host_write_private_config(st.home, "overrides.tsv", OverrideStore.encode_tsv(st.overrides)))
 }
 
+/// Drop the shortcut of the deleted item `key`. After a failed save it stays, unregistered and listed as missing.
+priv fn app_forget_hotkey(mut st: LauncherState, host: HostHandle, key: str) -> bool needs { Store, Input, std.sys.Fs } {
+    let original = st.overrides.hotkeys.clone()
+    if !OverrideStore.clear_hotkey(mut st.overrides, key) { return true }
+    let saved = app_save_bindings(st)
+    if !saved { st.overrides.hotkeys = original }
+    if !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
+    saved
+}
+
 priv fn app_after_hotkeys_changed(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str) needs { AppServices, std.sys.Clock } {
     if st.mode is ViewMode.Root {
         app_refresh_binding_results(mut st, mut vs, host, key)
@@ -376,7 +404,7 @@ priv fn app_recorder_mods(mut st: LauncherState, mods: u32) {
 priv fn app_recorder_offer(mut st: LauncherState, owner: UserHotkey) {
     let (title, _, _) = hotkey_row_label(st, owner.key)
     let group = if hotkey_kind_label(st.catalog.exts, owner.key) == AI_COMMANDS_TITLE { " · $AI_COMMANDS_TITLE" } else { "" }
-    let suffix = if app_hotkey_missing(st, owner.key) { " · Not installed" } else if !app_hotkey_enabled(st, owner.key) { " · Off" } else { "" }
+    let suffix = if app_hotkey_missing(st, owner.key) { " · ${hotkey_missing_label(owner.key)}" } else if !app_hotkey_enabled(st, owner.key) { " · Off" } else { "" }
     app_set_recorder_note(mut st, "Used by $title$group$suffix")
     st.overlay.actions.rec.release_mask = owner.mods
     st.overlay.actions.rec.before = st.overrides.hotkeys.clone()
@@ -412,7 +440,7 @@ priv fn app_finish_hotkey_registration(mut st: LauncherState, mut vs: LauncherVi
 }
 
 priv fn app_recorder_bind_summon(mut st: LauncherState, host: HostHandle, kc: u32, mods: u32, label: str, confirm: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    let next = summon_hotkey_from_chord(kc, mods)
+    let next = summon_hotkey_from_chord_key(kc, mods, summon_label_key_ascii(label))
     if st.panel.active_hotkey_registered && next == st.panel.active_summon_hotkey && st.overrides.summon_hotkey == next {
         app_set_recorder_note(mut st, "Already your summon shortcut")
         return ()

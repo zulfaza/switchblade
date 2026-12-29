@@ -56,6 +56,7 @@ uint64_t switchblade_mac_ax_is_trusted(void) { return 0; }
 bool switchblade_desktop_is_headless(void) { return true; }
 uint64_t switchblade_desktop_attached_host(uint64_t host) { (void)host; return 0uLL; }
 uint64_t switchblade_mac_ctl_stop(uint64_t host) { (void)host; return 1uLL; }
+void switchblade_restore_input_source(void) {}
 static uint64_t g_test_live_host = 0uLL;
 uint64_t switchblade_desktop_live_host(uint64_t host) {
     return (g_test_live_host != 0uLL && host == g_test_live_host) ? host : 0uLL;

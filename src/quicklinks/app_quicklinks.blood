@@ -8,9 +8,16 @@ pub struct ActiveBrowserTab {
     pub browser: str
 }
 
-priv fn app_commit_quicklinks(mut st: LauncherState, move next: Vec<Quicklink>) -> bool needs { Store, std.sys.Fs } {
-    if st.is_live() && !save_quicklink_change(st.home, st.catalog.quicklinks, next) { return false }
+/// Replace the quicklinks. A shortcut whose link goes away or comes back is unregistered or registered.
+priv fn app_set_quicklinks(mut st: LauncherState, host: HostHandle, move next: Vec<Quicklink>) needs { Input } {
+    let gone = app_missing_hotkeys(st)
     st.catalog.quicklinks = next
+    if gone != app_missing_hotkeys(st) && !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
+}
+
+priv fn app_commit_quicklinks(mut st: LauncherState, host: HostHandle, move next: Vec<Quicklink>) -> bool needs { Store, Input, std.sys.Fs } {
+    if st.is_live() && !save_quicklink_change(st.home, st.catalog.quicklinks, next) { return false }
+    app_set_quicklinks(mut st, host, move next)
     true
 }
 
@@ -108,15 +115,25 @@ priv fn app_edit_quicklink_from_root(mut st: LauncherState, mut vs: LauncherView
     }
 }
 
+/// Delete `link` and its shortcut, and say what happened; false when the link stays.
+priv fn app_delete_quicklink(mut st: LauncherState, host: HostHandle, link: Quicklink, now_ns: u64) -> bool needs { Store, Input, std.sys.Fs } {
+    let next = quicklinks_delete(st.catalog.quicklinks, link.keyword)
+    if !app_commit_quicklinks(mut st, host, move next) {
+        app_set_toast(mut st, "Couldn't save. Check quicklinks.tsv", now_ns)
+        return false
+    }
+    let key = quicklink_key(link)
+    let forgot = !app_hotkey_missing(st, key) || app_forget_hotkey(mut st, host, key)
+    app_set_toast(mut st, if forgot { "Deleted quicklink \"${link.keyword}\"" } else { "Couldn’t save shortcuts" }, now_ns)
+    true
+}
+
 /// Delete a quicklink directly from a Root search row (⌘K -> Delete Quicklink).
 priv fn app_delete_quicklink_from_root(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, qid: QuicklinkId, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let idx = qid.raw.to_u64()
     if idx < st.catalog.quicklinks.len() {
-        let kw = st.catalog.quicklinks[idx].keyword.clone()
-        let next = quicklinks_delete(st.catalog.quicklinks, kw)
-        if !app_commit_quicklinks(mut st, next) { return app_set_toast(mut st, "Couldn't save. Check quicklinks.tsv", now_ns) }
-        app_refresh_results(mut st, mut vs, host)
-        app_set_toast(mut st, "Deleted quicklink \"$kw\"", now_ns)
+        let link = st.catalog.quicklinks[idx].clone()
+        if app_delete_quicklink(mut st, host, link, now_ns) { app_refresh_results(mut st, mut vs, host) }
     }
 }
 
@@ -168,7 +185,7 @@ priv fn app_quicklinks_save_editor(mut st: LauncherState, mut vs: LauncherViewSt
         let saved_kw = std.text.trim(st.overlay.ql_editor.keyword)
         let renamed = quicklink_rename_pair(st.overlay.ql_editor.orig_keyword, saved_kw)
         let ret_mode = st.overlay.ql_editor.return_mode
-        if !app_commit_quicklinks(mut st, next_links) {
+        if !app_commit_quicklinks(mut st, host, move next_links) {
             st.overlay.ql_editor.error = "Couldn't save. Check for changes to quicklinks.tsv"
             st.dirty = true
             return ()
@@ -204,14 +221,11 @@ priv fn app_quicklinks_cancel_editor(mut st: LauncherState, mut vs: LauncherView
     }
 }
 
-priv fn app_quicklinks_delete_selected(mut st: LauncherState, now_ns: u64) needs { Store, std.sys.Fs } {
+priv fn app_quicklinks_delete_selected(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Store, Input, std.sys.Fs } {
     let link = app_selected_quicklink(st) ?? return ()
-    let kw = link.keyword.clone()
-    let next = quicklinks_delete(st.catalog.quicklinks, kw)
-    if !app_commit_quicklinks(mut st, next) { return app_set_toast(mut st, "Couldn't save. Check quicklinks.tsv", now_ns) }
+    if !app_delete_quicklink(mut st, host, link, now_ns) { return () }
     QuicklinkEditorState.cancel(mut st.overlay.ql_editor)
     app_refilter_quicklinks(mut st, "")
-    app_set_toast(mut st, "Deleted quicklink \"$kw\"", now_ns)
 }
 
 /// The command that opens `url` in `app` for this launcher: resolved against the scanned app
@@ -248,7 +262,8 @@ priv fn app_open_quicklink_url(mut st: LauncherState, mut vs: LauncherViewState,
 
 priv fn app_quicklinks_open_selected(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let link = app_selected_quicklink(st) ?? return ()
-    app_open_quicklink(mut st, mut vs, host, link, now_ns)
+    let query = st.query.clone()
+    app_open_quicklink(mut st, mut vs, host, link, query, now_ns)
 }
 
 /// A quicklink's hotkey: open it, or show the panel first when it asks for a query or fields.
@@ -258,10 +273,11 @@ priv fn app_run_quicklink_hotkey(mut st: LauncherState, mut vs: LauncherViewStat
         return ()
     }
     if !st.visible && (quicklink_takes_query(link) || quicklink_has_args(link)) { app_summon(mut st, mut vs, host, now_ns) }
-    app_open_quicklink(mut st, mut vs, host, link, now_ns)
+    app_open_quicklink(mut st, mut vs, host, link, "", now_ns)
 }
 
-priv fn app_open_quicklink(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, link: Quicklink, now_ns: u64) needs { AppServices, std.sys.Clock } {
+/// Open `link`, which the user found with `query`; "" when no search led to it.
+priv fn app_open_quicklink(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, link: Quicklink, query: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if quicklink_takes_query(link) {
         app_enter_mode(mut st, mut vs, host, ViewMode.Root)
         app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Quicklink { ql: link.clone() })
@@ -269,7 +285,7 @@ priv fn app_open_quicklink(mut st: LauncherState, mut vs: LauncherViewState, hos
         app_open_quicklink_template(mut st, link, "", false)
     } else {
         let url = link.url.clone()
-        UsageStore.record_launch(mut st.catalog.usage, quicklink_key(link), st.query, now_epoch_s())
+        UsageStore.record_launch(mut st.catalog.usage, quicklink_key(link), query, now_epoch_s())
         if st.is_live() {
             save_usage_store(st.home, st.catalog.usage)
             if st.visible { app_hide(mut st, host) }
@@ -293,7 +309,7 @@ priv fn app_exec_quicklink_action(mut st: LauncherState, mut vs: LauncherViewSta
         RowActionKind.EditQuicklink => app_quicklinks_start_edit(mut st, now_ns)
         RowActionKind.NewQuicklink => app_quicklinks_start_new(mut st)
         RowActionKind.SaveCurrentPageQuicklink => app_save_current_page_as_quicklink(mut st, mut vs, host, now_ns)
-        RowActionKind.DeleteQuicklink => app_quicklinks_delete_selected(mut st, now_ns)
+        RowActionKind.DeleteQuicklink => app_quicklinks_delete_selected(mut st, host, now_ns)
         RowActionKind.EditQuicklinksFile => app_edit_quicklinks_file(mut st, host, now_ns)
         _ => ()
     }

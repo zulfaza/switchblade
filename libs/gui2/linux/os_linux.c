@@ -575,6 +575,7 @@ uint64_t switchblade_mac_set_menu_bar_visible(uint64_t host, uint64_t visible) {
 uint64_t switchblade_mac_set_menu_bar_title(uint64_t host, const uint8_t *title, uint64_t title_len) { (void)host; (void)title; (void)title_len; return 1; }
 uint64_t switchblade_mac_set_menu_bar_meeting(uint64_t host, const uint8_t *line, uint64_t line_len) { (void)host; (void)line; (void)line_len; return 1; }
 uint64_t switchblade_mac_should_reduce_motion(void) { return os_lin_should_reduce_motion(); }
+uint64_t switchblade_mac_set_animations(uint64_t on) { (void)on; return 0u; }
 
 bool os_lin_mkdir_p_0700(const char *dir) {
     if (!dir || !dir[0]) return false;
@@ -687,6 +688,12 @@ uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
     int n = snprintf((char *)b, (size_t)c, "-\t%s", loc);
     if (n <= 0) return 0;
     return (uint64_t)n < c ? (uint64_t)n : c - 1u;
+}
+
+uint64_t switchblade_mac_number_region(uint8_t *b, uint64_t c) {
+    (void)b;
+    (void)c;
+    return 0;
 }
 
 // ============================================================================

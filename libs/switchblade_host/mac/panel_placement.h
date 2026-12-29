@@ -37,6 +37,12 @@ static inline BOOL panel_moved(NSRect current, NSRect automatic, NSPoint *offset
     return fabs(offset->x) > 1 || fabs(offset->y) > 1;
 }
 
+// Whether a move of the panel is the user's drag. macOS reports the last moves of a drag after the button is up,
+// and moves the panel itself when the displays change.
+static inline BOOL panel_move_is_drag(BOOL dragging, BOOL button_down, NSRect displays_at_start, NSRect displays) {
+    return dragging && (button_down || NSEqualRects(displays_at_start, displays));
+}
+
 // The panel at `offset` from its automatic place, kept inside the work area.
 static inline NSRect panel_placement_at(NSRect work, NSSize logical, CGFloat scale, NSPoint offset, NSRect *automatic) {
     panel_placement_reset(automatic);

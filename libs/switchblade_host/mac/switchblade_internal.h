@@ -61,11 +61,18 @@ uint64_t gui2_sys_pick_color(void *ctx, Gui2ColorPickCb cb, bool headless);
 uint64_t gui2_sys_save_pasteboard_image(NSPasteboard *pb, const uint8_t *dir, uint64_t dir_len, uint8_t *out_buf, uint64_t out_cap);
 uint64_t gui2_sys_write_pasteboard_image(const uint8_t *path, uint64_t path_len);
 uint64_t gui2_sys_scan_apps_ex(
-    const uint8_t *cache_path, uint64_t cache_len, uint64_t ignore_cache,
+    const uint8_t *cache_path, uint64_t cache_len, uint64_t ignore_cache, bool user_folders,
     uint8_t *buf, uint64_t cap,
     Gui2AppPathCb changed, void *changed_ctx
 );
+NSSet<NSString *> *gui2_sys_listed_app_paths(void);
+
+void     switchblade_restore_input_source(void);
+
 NSArray<NSString *> *gui2_sys_app_folders(void);
+uint64_t gui2_sys_app_folders_gen(void);
+typedef enum { Gui2AppsPathOutside, Gui2AppsPathBelowScan, Gui2AppsPathScanned } Gui2AppsPath;
+Gui2AppsPath gui2_sys_apps_path(const char *root, const char *path);
 void     gui2_sys_running_apps_refresh(void);
 bool     gui2_sys_schedule_perm_prompt_active(void);
 bool     gui2_sys_schedule_perm_take_refocus(void);
