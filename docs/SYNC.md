@@ -35,6 +35,7 @@ All paths below are under `~/.config/switchblade`.
 | `quicklinks.tsv` | `keyword\tname\turl\tsymbol\tapp` (symbol and app optional), `-keyword` removals, `#` comments | Your diff over the ten built-in quicklinks | On summon |
 | `snippets.tsv` | `SWITCHBLADE_SNIPPETS_V1` header then `keyword\tname\tsymbol\tcontent` | Text templates | On summon |
 | `emoji-combos.tsv` | `SWITCHBLADE_EMOJI_COMBOS_V1` header then `glyphs\tname` | Saved emoji combos | At boot |
+| `window-sizes.tsv` | `SWITCHBLADE_WIN_SIZES_V1` header, `N\t<next id>`, then `Z\tid\tname\twidth\theight\tposition\toffset` | Custom window sizes | At boot |
 | `emoji-favorites.tsv` | `SWITCHBLADE_EMOJI_FAVORITES_V1` header then one escaped glyph per line | Favorite emojis | At boot |
 | `emoji-keywords.tsv` | `SWITCHBLADE_EMOJI_KEYWORDS_V1` header then `glyph\twords` | Your own emoji search keywords | At boot |
 | `emoji-tones.tsv` | `SWITCHBLADE_EMOJI_TONES_V1` header then `glyph\ttone` or `glyph\tfirst+second` | Skin tones chosen per emoji | At boot |
@@ -92,6 +93,10 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `O` | Custom OpenCode server URL | Often private (a Tailscale host, for example) |
 | `I`, `J` | Clipboard-ignored app identifiers and text patterns | Machine-specific |
 | `FG` | File-search ignore glob patterns (separate from Clipboard `J` rows) | Yes (unless anchored to an absolute path) |
+| `AF` | Folders added to the app scan (macOS) | Yes for `~/` paths; an absolute path must exist on each Mac |
+| `IT`, `AN`, `SG` | Coloured icon tiles, animations, suggestions for an empty query | Yes |
+| `RR`, `EK` | Return to Root time, Escape key action | Yes |
+| `AK` | ASCII input source while the panel is open (macOS) | Yes |
 
 Notes:
 

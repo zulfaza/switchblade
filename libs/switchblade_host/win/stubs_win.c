@@ -80,6 +80,23 @@ uint64_t switchblade_mac_storage_read(uint64_t host, uint8_t *buf, uint64_t cap)
     return 0u;
 }
 
+uint64_t switchblade_mac_read_panel_positions(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0;
+}
+uint64_t switchblade_mac_restore_panel_positions(uint64_t host, const uint8_t *rows, uint64_t len) {
+    (void)host; (void)rows; (void)len;
+    return 0;
+}
+uint64_t switchblade_mac_set_ascii_keyboard(uint64_t host, uint64_t on) {
+    (void)host; (void)on;
+    return 0;
+}
+uint64_t switchblade_mac_set_app_folders(const uint8_t *paths, uint64_t len) {
+    (void)paths; (void)len;
+    return 0u;
+}
+
 uint64_t switchblade_mac_storage_trash(uint64_t host, const uint8_t *bytes, uint64_t len) {
     (void)host; (void)bytes; (void)len;
     return 0u;

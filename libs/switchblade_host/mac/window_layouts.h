@@ -7,6 +7,7 @@
 
 #define SB_WM_REQ_WIN              1u
 #define SB_WM_REQ_WFRAME           2u
+#define SB_WM_READ_FRAMES          4u
 
 #define SB_WFRAME_FLAG_MINIMIZED   1u
 #define SB_WFRAME_FLAG_FULLSCREEN  2u
@@ -31,6 +32,8 @@
 @implementation SbWinAsyncBox
 @end
 
+static char      g_wins_frames_buf[WINS_MAX_BYTES];
+static G2TsvSlot g_wins_frames_slot = G2_TSV_SLOT_INIT(g_wins_frames_buf, true);
 static _Atomic bool g_wins_metrics_busy = false;
 static _Atomic bool g_wins_strict_busy = false;
 
@@ -48,6 +51,22 @@ static inline uint64_t wins_deadline_after(uint64_t budget_ns) {
 
 static inline bool wins_past_deadline(uint64_t deadline_ns) {
     return deadline_ns != 0uLL && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline_ns;
+}
+
+// The area without menu bar and Dock of the display that holds most of r, in top-left points.
+static inline CGRect wins_visible_rect(CGRect r) {
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    CGFloat primary_h = screens.count > 0u ? screens.firstObject.frame.size.height : 0.0;
+    CGRect frames[SB_WIN_FRAME_MAX_SCREENS];
+    size_t count = MIN((size_t)screens.count, (size_t)SB_WIN_FRAME_MAX_SCREENS);
+    for (size_t i = 0u; i < count; i++) {
+        NSRect f = screens[i].frame;
+        frames[i] = CGRectMake(f.origin.x, primary_h - NSMaxY(f), f.size.width, f.size.height);
+    }
+    size_t at = sb_win_display_index(r, frames, count);
+    if (at == SIZE_MAX) return CGRectZero;
+    NSRect v = screens[at].visibleFrame;
+    return CGRectMake(v.origin.x, primary_h - NSMaxY(v), v.size.width, v.size.height);
 }
 
 typedef struct {
@@ -334,6 +353,32 @@ static inline void wins_append_window_frames(NSMutableString *out, uint32_t req_
             [out appendFormat:@"WFRAME\t%u\t%d\t%@\t%@\t%.2f\t%.2f\t%.2f\t%.2f\t%u\n",
                 r->wid, (int)r->pid, bundle, appName, r->x, r->y, r->w, r->h, r->flags];
         }
+    }
+}
+
+// The UUID stays the same across reconnects; CGDirectDisplayID and the screen order do not.
+static inline NSString *wins_display_uuid(NSScreen *screen) {
+    NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+    CFUUIDRef uuid = number ? CGDisplayCreateUUIDFromDisplayID((CGDirectDisplayID)number.unsignedIntValue) : NULL;
+    if (!uuid) return @"";
+    NSString *text = CFBridgingRelease(CFUUIDCreateString(NULL, uuid));
+    CFRelease(uuid);
+    return text ?: @"";
+}
+
+// Main thread: the WINFRAME_V1 header with each display.
+static inline void wins_append_displays(NSMutableString *out) {
+    [out appendString:@"WINFRAME_V1\n"];
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    double primary_h = screens.count > 0 ? (double)screens.firstObject.frame.size.height : (double)CGRectGetHeight(CGDisplayBounds(CGMainDisplayID()));
+    [out appendFormat:@"PRIMARY\t%.2f\n", primary_h];
+    for (NSUInteger i = 0; i < screens.count; i++) {
+        NSScreen *scr = screens[i];
+        NSRect f = scr.frame, v = scr.visibleFrame;
+        [out appendFormat:@"SCR\t%lu\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%@\n",
+            (unsigned long)i, (double)f.origin.x, (double)f.origin.y, (double)f.size.width, (double)f.size.height,
+            (double)v.origin.x, (double)v.origin.y, (double)v.size.width, (double)v.size.height, (double)scr.backingScaleFactor,
+            wins_display_uuid(scr)];
     }
 }
 

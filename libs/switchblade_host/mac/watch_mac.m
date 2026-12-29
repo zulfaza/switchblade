@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include "switchblade_internal.h"
 #include "switchblade_mac_util.h"
+#include "watch_paths.h"
 
 #define WATCH_APPS_TSV_CAP  262144u   // 256 KiB: the old 128 KiB buffer silently truncated big catalogs
 #define WATCH_FILES_TSV_CAP 131072u
@@ -31,12 +32,6 @@
 #define WATCH_APPS_DEBOUNCE_MS  400
 #define WATCH_FILES_DEBOUNCE_MS 250
 #define WATCH_TIMER_LEEWAY_MS   50
-
-typedef struct {
-    char   **items;
-    uint32_t len;
-    uint32_t cap;
-} WatchPaths;
 
 typedef struct WatchState {
     void             *ctx;
@@ -47,10 +42,11 @@ typedef struct WatchState {
     char              home[PATH_MAX];
     WatchPaths        roots;
     char              cache[1024];
-    bool              headless;
 
     dispatch_queue_t  watch_q;
     dispatch_queue_t  apps_scan_q;
+    WatchPaths        app_roots;
+    uint64_t          app_roots_gen;
 
     FSEventStreamRef  apps_stream;
     FSEventStreamRef  files_stream;
@@ -87,49 +83,27 @@ typedef struct WatchState {
 static WatchState *g_watch = NULL;
 static pthread_mutex_t g_watch_mu = PTHREAD_MUTEX_INITIALIZER;
 
+static void watch_free(WatchState *w) {
+    free(w->apps_tsv);
+    free(w->apps_scratch);
+    free(w->files_tsv);
+    free(w->files_scratch);
+    watch_paths_free(&w->changed);
+    watch_paths_free(&w->app_roots);
+    watch_paths_free(&w->roots);
+    pthread_mutex_destroy(&w->pend_mu);
+    free(w);
+}
+
+// After stop returns, w->ctx can be gone: the lock makes shutdown and a wake exclude each other.
+static void watch_wake(WatchState *w, atomic_bool *pending, int32_t menu) {
+    pthread_mutex_lock(&w->pend_mu);
+    if (!atomic_load(&w->shutdown) && !atomic_exchange(pending, true)) w->notify(w->ctx, menu);
+    pthread_mutex_unlock(&w->pend_mu);
+}
+
 static inline uint64_t watch_fnv(const char *s, size_t n) {
     return g2_fnv1a64_nonzero(s, n);
-}
-
-static void watch_paths_free(WatchPaths *l) {
-    for (uint32_t i = 0; i < l->len; i++) free(l->items[i]);
-    free(l->items);
-    l->items = NULL;
-    l->len = 0;
-    l->cap = 0;
-}
-
-static void watch_paths_add(WatchPaths *l, const char *path, uint32_t len) {
-    if (len == 0 || len >= PATH_MAX) return;
-    if (l->len == l->cap) {
-        uint32_t cap = l->cap ? l->cap * 2u : 16u;
-        char **items = realloc(l->items, (size_t)cap * sizeof(char *));
-        if (!items) return;
-        l->items = items;
-        l->cap = cap;
-    }
-    char *copy = malloc((size_t)len + 1u);
-    if (!copy) return;
-    memcpy(copy, path, len);
-    copy[len] = '\0';
-    l->items[l->len++] = copy;
-}
-
-// Copies a path, preferring its canonical form: FSEvents reports resolved paths, so a root passed as
-// /tmp or /var (both symlinks) would otherwise fail the prefix check on every event.
-static bool watch_copy_path(char *dst, const uint8_t *src, uint64_t len) {
-    char tmp[PATH_MAX];
-    if (!dst || !g2_copy_nul_bytes(tmp, sizeof(tmp), src, len)) return false;
-    char resolved[PATH_MAX];
-    if (realpath(tmp, resolved)) {
-        size_t rlen = strlen(resolved);
-        if (rlen > 0 && rlen < PATH_MAX) {
-            memcpy(dst, resolved, rlen + 1u);
-            return true;
-        }
-    }
-    memcpy(dst, tmp, (size_t)len + 1u);
-    return true;
 }
 
 // -----------------------------------------------------------------------------
@@ -275,8 +249,19 @@ static void stream_stop(FSEventStreamRef *ref) {
     *ref = NULL;
 }
 
-// The five catalog roots, directory granularity: FSEvents is recursive under each one, so a 500 MB
-// bundle copy costs one callback instead of thousands.
+static void apps_root_add(WatchState *w, CFMutableArrayRef paths, const char *root) {
+    struct stat st;
+    char resolved[PATH_MAX];
+    if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode) || !realpath(root, resolved)) return;
+    CFStringRef s = CFStringCreateWithFileSystemRepresentation(NULL, root);
+    if (!s) return;
+    CFArrayAppendValue(paths, s);
+    CFRelease(s);
+    watch_paths_add(&w->app_roots, resolved, (uint32_t)strlen(resolved));
+}
+
+// The five catalog roots and the user's app folders, directory granularity: a 500 MB bundle copy costs one
+// callback instead of thousands.
 static FSEventStreamRef apps_stream_create(WatchState *w) {
     char home_apps[PATH_MAX];
     (void)snprintf(home_apps, sizeof(home_apps), "%s/Applications", w->home);
@@ -287,17 +272,12 @@ static FSEventStreamRef apps_stream_create(WatchState *w) {
         "/System/Library/CoreServices/Applications",
         home_apps,
     };
+    w->app_roots_gen = gui2_sys_app_folders_gen();
+    watch_paths_free(&w->app_roots);
     CFMutableArrayRef paths = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
     if (!paths) return NULL;
-    for (int i = 0; i < 5; i++) {
-        struct stat st;
-        if (stat(roots[i], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-        CFStringRef s = CFStringCreateWithFileSystemRepresentation(NULL, roots[i]);
-        if (s) {
-            CFArrayAppendValue(paths, s);
-            CFRelease(s);
-        }
-    }
+    for (int i = 0; i < 5; i++) apps_root_add(w, paths, roots[i]);
+    for (NSString *folder in gui2_sys_app_folders()) apps_root_add(w, paths, folder.fileSystemRepresentation);
     if (CFArrayGetCount(paths) == 0) {
         CFRelease(paths);
         return NULL;
@@ -385,18 +365,35 @@ static void arm_apps_timer(WatchState *w) {
     );
 }
 
+// FSEvents reports the changed directory at any depth. Only a directory that the scan reads can change the catalog.
+static bool apps_event_matters(const WatchState *w, const char *path, FSEventStreamEventFlags flags) {
+    if (flags & kFSEventStreamEventFlagRootChanged) return true;
+    bool below = false;
+    for (uint32_t i = 0; i < w->app_roots.len; i++) {
+        const char *root = w->app_roots.items[i];
+        Gui2AppsPath place = gui2_sys_apps_path(root, path);
+        if (place == Gui2AppsPathScanned) return true;
+        if (place == Gui2AppsPathBelowScan) below = true;
+        if ((flags & kFSEventStreamEventFlagMustScanSubDirs) && gui2_sys_apps_path(path, root) != Gui2AppsPathOutside) return true;
+    }
+    return !below;
+}
+
 static void watch_apps_cb(
     ConstFSEventStreamRef stream, void *info, size_t num_events,
     void *event_paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]
 ) {
     (void)stream;
-    (void)num_events;
-    (void)event_paths;
-    (void)flags;
     (void)ids;
     WatchState *w = (WatchState *)info;
-    if (!w || atomic_load(&w->shutdown)) return;
-    arm_apps_timer(w);
+    const char *const *paths = (const char *const *)event_paths;
+    if (!w || !paths || atomic_load(&w->shutdown)) return;
+    for (size_t i = 0; i < num_events; i++) {
+        if (paths[i] && apps_event_matters(w, paths[i], flags[i])) {
+            arm_apps_timer(w);
+            return;
+        }
+    }
 }
 
 static void watch_app_changed_cb(void *ctx, const uint8_t *path, uint32_t len) {
@@ -408,25 +405,28 @@ static void watch_app_changed_cb(void *ctx, const uint8_t *path, uint32_t len) {
 }
 
 static void watch_apps_scan_loop(WatchState *w) {
-    while (!atomic_load(&w->shutdown) && atomic_exchange(&w->apps_dirty, false)) {
-        uint64_t ignore = atomic_exchange(&w->apps_ignore_cache, false) ? 1u : 0u;
-        uint64_t n = gui2_sys_scan_apps_ex(
-            (const uint8_t *)w->cache, (uint64_t)strlen(w->cache), ignore,
-            (uint8_t *)w->apps_scratch, WATCH_APPS_TSV_CAP,
-            watch_app_changed_cb, w
-        );
-        pthread_mutex_lock(&w->pend_mu);
-        if (n > WATCH_APPS_TSV_CAP) n = WATCH_APPS_TSV_CAP;
-        if (n) memcpy(w->apps_tsv, w->apps_scratch, (size_t)n);
-        w->apps_len = n;
-        pthread_mutex_unlock(&w->pend_mu);
-        if (!atomic_exchange(&w->apps_wake_pending, true) && w->notify) {
-            w->notify(w->ctx, SWITCHBLADE_MENU_APPS_READY);
+    do {
+        while (!atomic_load(&w->shutdown) && atomic_exchange(&w->apps_dirty, false)) {
+            uint64_t ignore = atomic_exchange(&w->apps_ignore_cache, false) ? 1u : 0u;
+            uint64_t gen = gui2_sys_app_folders_gen();
+            uint64_t n = gui2_sys_scan_apps_ex(
+                (const uint8_t *)w->cache, (uint64_t)strlen(w->cache), ignore, true,
+                (uint8_t *)w->apps_scratch, WATCH_APPS_TSV_CAP,
+                watch_app_changed_cb, w
+            );
+            if (gen != gui2_sys_app_folders_gen()) {
+                if (ignore) atomic_store(&w->apps_ignore_cache, true);
+                continue;
+            }
+            pthread_mutex_lock(&w->pend_mu);
+            if (n > WATCH_APPS_TSV_CAP) n = WATCH_APPS_TSV_CAP;
+            if (n) memcpy(w->apps_tsv, w->apps_scratch, (size_t)n);
+            w->apps_len = n;
+            pthread_mutex_unlock(&w->pend_mu);
+            watch_wake(w, &w->apps_wake_pending, SWITCHBLADE_MENU_APPS_READY);
         }
-    }
-    atomic_store(&w->apps_inflight, false);
-    // A dirty flag set between the loop test and the inflight clear must still schedule a scan.
-    if (atomic_load(&w->apps_dirty)) watch_kick_apps_scan(w);
+        atomic_store(&w->apps_inflight, false);
+    } while (!atomic_load(&w->shutdown) && atomic_load(&w->apps_dirty) && !atomic_exchange(&w->apps_inflight, true));
 }
 
 // -----------------------------------------------------------------------------
@@ -531,9 +531,7 @@ static void watch_files_flush(WatchState *w) {
         }
     }
     pthread_mutex_unlock(&w->pend_mu);
-    if (!atomic_exchange(&w->files_wake_pending, true) && w->notify) {
-        w->notify(w->ctx, SWITCHBLADE_MENU_FILES_CHANGED);
-    }
+    watch_wake(w, &w->files_wake_pending, SWITCHBLADE_MENU_FILES_CHANGED);
 }
 
 // -----------------------------------------------------------------------------
@@ -623,7 +621,6 @@ uint64_t gui2_watch_start(
     w->notify = notify;
     w->evict = evict;
     w->wipe = wipe;
-    w->headless = headless;
     if (!watch_copy_path(w->home, home, home_len)) { free(w); return 0; }
     if (root_len > 0) {
         for (uint64_t off = 0; off < root_len; ) {
@@ -657,26 +654,14 @@ uint64_t gui2_watch_start(
     w->apps_scan_q = g2_serial_queue("com.kitlangton.switchblade.apps-scan", QOS_CLASS_UTILITY);
     if (!w->apps_tsv || !w->apps_scratch || !w->files_tsv || !w->files_scratch ||
         !w->watch_q || !w->apps_scan_q) {
-        free(w->apps_tsv);
-        free(w->apps_scratch);
-        free(w->files_tsv);
-        free(w->files_scratch);
-        watch_paths_free(&w->roots);
-        pthread_mutex_destroy(&w->pend_mu);
-        free(w);
+        watch_free(w);
         return 0;
     }
 
     pthread_mutex_lock(&g_watch_mu);
     if (g_watch) {
         pthread_mutex_unlock(&g_watch_mu);
-        free(w->apps_tsv);
-        free(w->apps_scratch);
-        free(w->files_tsv);
-        free(w->files_scratch);
-        watch_paths_free(&w->roots);
-        pthread_mutex_destroy(&w->pend_mu);
-        free(w);
+        watch_free(w);
         return 1;
     }
     g_watch = w;
@@ -688,8 +673,8 @@ uint64_t gui2_watch_start(
     return 1;
 }
 
-// Safe to call from blood_ui_close before the shell frees anything: every stream, timer and vnode
-// source is torn down on watch_q, and the serial scan queue is drained before the state is freed.
+// Main thread. No wake follows the return, and nothing waits for a scan: a user folder on a slow volume can
+// hold it for long. The last blocks on watch_q and then on apps_scan_q tear down and free the state.
 uint64_t switchblade_mac_watch_stop(uint64_t host) {
     (void)host;
     pthread_mutex_lock(&g_watch_mu);
@@ -697,9 +682,11 @@ uint64_t switchblade_mac_watch_stop(uint64_t host) {
     g_watch = NULL;
     pthread_mutex_unlock(&g_watch_mu);
     if (!w) return 0;
+    pthread_mutex_lock(&w->pend_mu);
     atomic_store(&w->shutdown, true);
+    pthread_mutex_unlock(&w->pend_mu);
 
-    dispatch_sync(w->watch_q, ^{
+    dispatch_async(w->watch_q, ^{
         stream_stop(&w->apps_stream);
         stream_stop(&w->files_stream);
         if (w->apps_timer) {
@@ -712,22 +699,8 @@ uint64_t switchblade_mac_watch_stop(uint64_t host) {
         }
         watch_stop_home_vnode(w);
         file_set_clear(w);
+        dispatch_async(w->apps_scan_q, ^{ watch_free(w); });
     });
-    // The scanner may still hold the state; this also drains any block queued behind it.
-    dispatch_sync(w->apps_scan_q, ^{});
-
-    pthread_mutex_lock(&w->pend_mu);
-    WatchPaths changed = w->changed;
-    memset(&w->changed, 0, sizeof(w->changed));
-    pthread_mutex_unlock(&w->pend_mu);
-    watch_paths_free(&changed);
-    watch_paths_free(&w->roots);
-    pthread_mutex_destroy(&w->pend_mu);
-    free(w->apps_tsv);
-    free(w->apps_scratch);
-    free(w->files_tsv);
-    free(w->files_scratch);
-    free(w);
     return 1;
 }
 
@@ -741,6 +714,10 @@ uint64_t switchblade_mac_apps_request_rescan(uint64_t host, uint64_t discard_cac
     }
     atomic_store(&w->apps_dirty, true);
     dispatch_async(w->watch_q, ^{
+        if (!atomic_load(&w->shutdown) && w->app_roots_gen != gui2_sys_app_folders_gen()) {
+            stream_stop(&w->apps_stream);
+            w->apps_stream = apps_stream_create(w);
+        }
         watch_kick_apps_scan(w);
     });
     return 1;
