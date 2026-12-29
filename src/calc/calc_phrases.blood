@@ -1,0 +1,323 @@
+/// Everyday phrases for the calculator: questions (`how many feet in a mile`), mixed targets
+/// (`1.75 m to feet and inches`), tips, taxes, shared bills, rounding and fractions.
+namespace switchblade
+
+/// `raw` cut at the first `word` in `lower`, with both sides trimmed and neither empty.
+priv fn calc_cut(raw: str, lower: str, word: str) -> Option<(str, str)> {
+    let at = std.text.find_sub_in(lower, 0, lower.len(), word) ?? return .None
+    let head = std.text.trim(raw[0..at])
+    let tail = std.text.trim(raw[(at + word.len())..raw.len()])
+    if head.len() == 0 || tail.len() == 0 { .None } else { .Some((head.clone(), tail.clone())) }
+}
+
+/// The value of `text` with or without a unit.
+priv fn calc_phrase_amount(text: str, rates: RateTable) -> Option<CalcQuantity> {
+    if text.len() == 0 || calc_looks_like_date(text) { return .None }
+    calc_eval_amount(text, rates)
+}
+
+/// A percentage such as `15%` or `7.5 percent`, as a fraction.
+priv fn calc_phrase_percent(text: str) -> Option<f64> {
+    let lower = std.text.lower(text)
+    let sign_form = if lower.ends_with(" percent") { "${lower[0..(lower.len() - 8)]}%" } else { lower }
+    let cv = calc_eval_sub(sign_form, true) ?? return .None
+    if cv.from_pct { .Some(cv.value) } else { .None }
+}
+
+priv fn calc_phrase_answer(source: str, q: CalcQuantity, value: f64, rates: RateTable, category: str, note: str) -> Option<ConvertAnswer> {
+    if !is_finite_f64(value) { return .None }
+    let answer = calc_quantity_answer(source, CalcQuantity { value, unit: q.unit.clone(), form: CalcForm.Worked, currencies: q.currencies }, rates)
+    answer.category = category.clone()
+    if note.len() > 0 { answer.note = note.clone() }
+    .Some(answer)
+}
+
+priv fn calc_quantity_title(q: CalcQuantity, value: f64, rates: RateTable) -> str {
+    calc_quantity_answer("", CalcQuantity { value, unit: q.unit.clone(), form: CalcForm.Worked, currencies: 1 }, rates).title.clone()
+}
+
+priv fn calc_is_whole_unit(raw: str, rates: RateTable) -> bool {
+    calc_unit_expr_at(raw, std.text.lower(raw), 0, rates) is .Some((_, end)) && end == raw.len()
+}
+
+/// `a mile` or `an hour` as `1 mile`, and an amount as written.
+priv fn calc_counted(raw: str) -> Option<str> {
+    let lower = std.text.lower(raw)
+    if lower.starts_with("a ") { return .Some("1 ${raw[2..raw.len()]}") }
+    if lower.starts_with("an ") { return .Some("1 ${raw[3..raw.len()]}") }
+    if std.text.is_ascii_digit(raw.byte(0)) || conv_currency_symbol_at(raw, 0) is .Some(_) { .Some(raw.clone()) } else { .None }
+}
+
+/// `how many feet in a mile`, `seconds in 3 days` and `5 km is how many miles`, rewritten as a conversion.
+priv fn calc_question_text(raw: str, lower: str, rates: RateTable) -> Option<str> {
+    for word in [" is how many ", " is what in ", " equals how many "] {
+        if calc_cut(raw, lower, word) is .Some((amount, unit)) { return if calc_is_whole_unit(unit, rates) { .Some("$amount to $unit") } else { .None } }
+    }
+    let asked = lower.starts_with("how many ")
+    let body = if asked { raw[9..raw.len()].clone() } else { raw.clone() }
+    let body_lower = std.text.lower(body)
+    for word in [" are there in ", " are in ", " in "] {
+        if calc_cut(body, body_lower, word) is .Some((unit, whole)) {
+            if !calc_is_whole_unit(unit, rates) { return .None }
+            let amount = calc_counted(whole) ?? (if asked && calc_is_whole_unit(whole, rates) { "1 $whole" } else { return .None })
+            return .Some("$amount to $unit")
+        }
+    }
+    .None
+}
+
+/// The two units of a mixed target (`feet and inches`, `lb oz`), larger first.
+priv fn calc_mixed_target(raw: str, rates: RateTable) -> Option<(CalcUnit, CalcUnit)> {
+    let lower = std.text.lower(raw)
+    let (large, large_end) = calc_unit_expr_at(raw, lower, 0, rates) ?? return .None
+    let next = skip_spaces(lower, large_end)
+    if next == large_end { return .None }
+    if calc_match_word_at(lower, next, "and") { next = skip_spaces(lower, next + 3) }
+    else if lower.byte(next) == '&' { next = skip_spaces(lower, next + 1) }
+    let (small, small_end) = calc_unit_expr_at(raw, lower, next, rates) ?? return .None
+    if small_end != raw.len() || calc_unit_is_money(large) { return .None }
+    let ratio = calc_unit_ratio(large, small) ?? return .None
+    if ratio > 1.0 { .Some((large, small)) } else { .None }
+}
+
+/// `5 ft 8.8976 in` for a target of two units.
+priv fn calc_eval_mixed(raw: str, lower: str, rates: RateTable) -> Option<ConvertAnswer> {
+    for word in [" to ", " in ", " as ", " into "] {
+        let (source, target) = calc_cut(raw, lower, word) ?? continue
+        let (large, small) = calc_mixed_target(target, rates) ?? continue
+        let q = calc_phrase_amount(source, rates) ?? return .None
+        let unit = q.unit ?? return .None
+        let total = (q.value * (calc_unit_ratio(unit, small) ?? return .None)).abs()
+        let ratio = calc_unit_ratio(large, small) ?? return .None
+        let rounded = std.f64.round(total * 10_000.0) / 10_000.0
+        let whole = std.f64.floor(rounded / ratio + 0.000000001)
+        let rest = std.num.max(rounded - whole * ratio, 0.0)
+        let sign = if q.value < 0.0 { "-" } else { "" }
+        let title = "$sign${conv_format(whole)} ${calc_unit_label(large)} ${conv_format(rest)} ${calc_unit_label(small)}"
+        return .Some(ConvertAnswer { title: title.clone(), subtitle: source, copy_text: title, category: "Convert" })
+    }
+    .None
+}
+
+/// Tips and taxes. `tip on` answers the tip and `tax on` the taxed price; `tax in` takes the tax out of
+/// a price that has it.
+priv fn calc_eval_levy(raw: str, lower: str, rates: RateTable) -> Option<ConvertAnswer> {
+    for name in ["tip", "sales tax", "tax", "vat", "gst"] {
+        let category = if name == "tip" { "Tip" } else { "Tax" }
+        for joint in ["on", "of", "in"] {
+            let spoken = calc_cut(raw, lower, " $name $joint ")
+            let leading: Option<(str, str)> = if lower.starts_with("$name ") { calc_cut(raw[(name.len() + 1)..raw.len()], lower[(name.len() + 1)..lower.len()], " $joint ") } else { .None }
+            let (rate_text, base_text) = (if spoken is .Some(_) { spoken } else { leading }) ?? continue
+            let rate = calc_phrase_percent(rate_text) ?? continue
+            let q = calc_phrase_amount(base_text, rates) ?? return .None
+            let share = if joint == "in" { q.value - q.value / (1.0 + rate) } else { q.value * rate }
+            let after = if joint == "in" { q.value - share } else { q.value + share }
+            if name == "tip" || joint != "on" {
+                let label = if joint == "in" { "Before" } else { "Total" }
+                return calc_phrase_answer(raw, q, share, rates, category, "$label ${calc_quantity_title(q, after, rates)}")
+            }
+            return calc_phrase_answer(raw, q, after, rates, category, "$category ${calc_quantity_title(q, share, rates)}")
+        }
+        if lower.ends_with("% $name") {
+            let q = calc_phrase_amount(raw[0..(raw.len() - name.len() - 1)], rates) ?? return .None
+            if !raw.contains("+") { return .None }
+            return calc_phrase_answer(raw, q, q.value, rates, category, "")
+        }
+    }
+    .None
+}
+
+/// A headcount from 1 to 10,000, with or without a word for who shares.
+priv fn calc_headcount(text: str, needs_word: bool) -> Option<f64> {
+    let count = std.text.lower(text)
+    let named = for word in [" ways", " way", " people", " persons", " person", " friends"] {
+        if count.ends_with(word) {
+            count = count[0..(count.len() - word.len())].clone()
+            break true
+        }
+    } else { false }
+    if needs_word && !named { return .None }
+    let n = parse_f64(count) ?? return .None
+    let whole = calc_safe_int(n) ?? return .None
+    if n < 1.0 || whole > 10_000 { .None } else { .Some(n) }
+}
+
+/// `$120 split 4 ways`, `split 120 between 4`, `$120 / 4 people`.
+priv fn calc_eval_split(raw: str, lower: str, rates: RateTable) -> Option<ConvertAnswer> {
+    let parts: Option<(str, str)> = .None
+    let needs_word = false
+    if lower.starts_with("split ") {
+        let body = raw[6..raw.len()]
+        let body_lower = lower[6..lower.len()]
+        for word in [" between ", " among ", " by "] { if parts is .None { parts = calc_cut(body, body_lower, word) } }
+    } else if calc_cut(raw, lower, " split ") is .Some(cut) {
+        parts = .Some(cut)
+    } else {
+        needs_word = true
+        for word in [" between ", " among ", "/"] { if parts is .None { parts = calc_cut(raw, lower, word) } }
+    }
+    let (amount_text, count_text) = parts ?? return .None
+    let count = calc_headcount(count_text, needs_word) ?? return .None
+    let q = calc_phrase_amount(amount_text, rates) ?? (calc_levy_quantity(amount_text, rates) ?? return .None)
+    calc_phrase_answer(raw, q, q.value / count, rates, "Per Person", "${calc_quantity_title(q, q.value, rates)} between ${conv_format(count)}")
+}
+
+/// A bill written with its tip or tax (`$85 + 20% tip`), as the amount to share.
+priv fn calc_levy_quantity(text: str, rates: RateTable) -> Option<CalcQuantity> {
+    let lower = std.text.lower(text)
+    for name in [" tip", " sales tax", " tax", " vat", " gst"] {
+        if lower.ends_with("%$name") { return calc_phrase_amount(text[0..(text.len() - name.len())], rates) }
+    }
+    .None
+}
+
+@derive(Eq, Copy)
+priv enum CalcRounding { Nearest, Up, Down }
+
+/// The step named after `nearest`: a number, `hundred`, `quarter` or `whole number`.
+priv fn calc_round_step(text: str) -> Option<f64> {
+    match text {
+        "integer" | "whole number" | "whole" | "one" => .Some(1.0)
+        "ten" => .Some(10.0)
+        "hundred" => .Some(100.0)
+        "thousand" => .Some(1_000.0)
+        "million" => .Some(1_000_000.0)
+        "half" => .Some(0.5)
+        "quarter" => .Some(0.25)
+        "tenth" => .Some(0.1)
+        "hundredth" => .Some(0.01)
+        _ => {
+            let step = parse_f64(text) ?? return .None
+            if step > 0.0 && is_finite_f64(step) { .Some(step) } else { .None }
+        }
+    }
+}
+
+priv fn calc_round_places(text: str) -> Option<u64> {
+    for word in [" dp", " decimals", " decimal places", " decimal place", " places", " decimal"] {
+        if !text.ends_with(word) { continue }
+        let n = parse_f64(text[0..(text.len() - word.len())]) ?? return .None
+        let places = calc_safe_int(n) ?? return .None
+        return if n < 0.0 || places > 10 { .None } else { .Some(places) }
+    }
+    .None
+}
+
+/// Strip `round` or `rounded` and a direction from the ends of `text`: `44 rounded up`, `round 2.5 down`.
+priv fn calc_strip_rounding(text: str) -> (str, bool, CalcRounding) {
+    let lower = std.text.lower(text)
+    let start: u64 = if lower.starts_with("round ") { 6 } else { 0 }
+    let end = text.len()
+    let mode = CalcRounding.Nearest
+    if lower.ends_with(" up") { mode = CalcRounding.Up; end = end - 3 } else if lower.ends_with(" down") { mode = CalcRounding.Down; end = end - 5 }
+    let said = start > 0
+    if end >= start + 8 && lower[0..end].ends_with(" rounded") {
+        end = end - 8
+        said = true
+    }
+    if end <= start { return ("", false, mode) }
+    (std.text.trim(text[start..end]).clone(), said, mode)
+}
+
+/// `2/3 to 3 dp`, `round 47 to nearest 5`, `$1,240 rounded up to nearest hundred`, `2.5 rounded down`.
+priv fn calc_eval_rounding(raw: str, lower: str, rates: RateTable) -> Option<ConvertAnswer> {
+    let article = calc_cut(raw, lower, " to the nearest ")
+    let nearest = if article is .Some(_) { article } else { calc_cut(raw, lower, " to nearest ") }
+    if nearest is .Some((head, step_text)) {
+        let step = calc_round_step(std.text.lower(step_text)) ?? return .None
+        let (amount, _, mode) = calc_strip_rounding(head)
+        let q = calc_phrase_amount(amount, rates) ?? return .None
+        return calc_phrase_answer(raw, q, calc_round_to(q.value, step, mode), rates, "Rounded", "")
+    }
+    if calc_cut(raw, lower, " to ") is .Some((head, tail)) {
+        let places = calc_round_places(std.text.lower(tail)) ?? return .None
+        let (amount, _, mode) = calc_strip_rounding(head)
+        let q = calc_phrase_amount(amount, rates) ?? return .None
+        let scale = pow_u64(10.0, places)
+        let digits: str = ""
+        std.text.push_f64(mut digits, calc_round_to(q.value * scale, 1.0, mode) / scale, places.to_u8())
+        let title = if q.unit is .Some(u) { "$digits ${calc_unit_label(u)}" } else { digits.clone() }
+        return .Some(ConvertAnswer { title, subtitle: raw.clone(), copy_text: digits, category: "Rounded" })
+    }
+    let (amount, said, mode) = calc_strip_rounding(raw)
+    if !said || mode is CalcRounding.Nearest && !lower.ends_with(" rounded") { return .None }
+    let q = calc_phrase_amount(amount, rates) ?? return .None
+    calc_phrase_answer(raw, q, calc_round_to(q.value, 1.0, mode), rates, "Rounded", "")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calc_round_to(v: f64, step: f64, mode: CalcRounding) -> f64 {
+    let steps = v / step
+    let near = std.f64.round(steps)
+    if (steps - near).abs() < 0.000000001 { return near * step }
+    match mode { CalcRounding.Nearest => near * step, CalcRounding.Up => std.f64.ceil(steps) * step, CalcRounding.Down => std.f64.floor(steps) * step }
+}
+
+/// The simplest fraction within a billionth of `v`, with a denominator up to 10,000.
+priv fn calc_nearest_fraction(v: f64) -> Option<(u64, u64)> {
+    let (p0, q0, p1, q1): (f64, f64, f64, f64) = (0.0, 1.0, 1.0, 0.0)
+    let x = v
+    for _ in 0..32 {
+        let a = std.f64.floor(x)
+        let (p2, q2) = (a * p1 + p0, a * q1 + q0)
+        if q2 > 10_000.0 || p2 > CALC_MAX_SAFE_INT_F64 { return .None }
+        if (v - p2 / q2).abs() < 0.000000001 { return .Some((p2.to_u64(), q2.to_u64())) }
+        p0 = p1
+        q0 = q1
+        p1 = p2
+        q1 = q2
+        x = 1.0 / (x - a)
+    }
+    .None
+}
+
+/// `0.625 as a fraction`, `1.75 as mixed`, `3/8 as percent`.
+priv fn calc_eval_number_form(raw: str, lower: str) -> Option<ConvertAnswer> {
+    let forms: [(str, u8); 13] = [
+        (" as fraction", 'f'), (" as a fraction", 'f'), (" to fraction", 'f'), (" to a fraction", 'f'), (" in fraction", 'f'),
+        (" as mixed", 'm'), (" as a mixed number", 'm'), (" to mixed number", 'm'),
+        (" as %", 'p'), (" as percent", 'p'), (" as a percent", 'p'), (" as percentage", 'p'), (" as a percentage", 'p'),
+    ]
+    for item in forms {
+        if !lower.ends_with(item.0) || lower.len() == item.0.len() { continue }
+        let cv = calc_eval_sub(raw[0..(raw.len() - item.0.len())], true) ?? return .None
+        if item.1 == 'p' {
+            let text = "${format_calc_number(cv.value * 100.0)}%"
+            return .Some(ConvertAnswer { title: text.clone(), subtitle: raw.clone(), copy_text: text, category: "Percentage" })
+        }
+        let (over, under) = calc_nearest_fraction(cv.value.abs()) ?? return .None
+        if under == 1 { return .None }
+        let sign = if cv.value < 0.0 { "-" } else { "" }
+        let text = if item.1 == 'm' && over > under { "$sign${over / under} ${over % under}/$under" } else { "$sign$over/$under" }
+        return .Some(ConvertAnswer { title: text.clone(), subtitle: raw.clone(), copy_text: text, category: "Fraction" })
+    }
+    .None
+}
+
+/// Answer the rest of `what is …`, `calculate …` or `convert …` as if it were typed alone.
+priv fn calc_eval_asked(raw: str, lower: str, rates: RateTable, default_currency: str) -> Option<ConvertAnswer> {
+    for lead in ["what is ", "what's ", "calculate ", "convert "] {
+        if !lower.starts_with(lead) || lower.len() == lead.len() { continue }
+        let rest = std.text.trim(raw[lead.len()..raw.len()]).clone()
+        if eval_convert_with(rest, rates, default_currency) is .Some(ans) { return .Some(ans) }
+        let calc = eval_calc(rest) ?? return .None
+        return .Some(ConvertAnswer { title: calc.formatted.clone(), subtitle: calc.expr.clone(), copy_text: calc.formatted.clone(), category: "Calculator" })
+    }
+    .None
+}
+
+/// Evaluate an everyday phrase; `.None` for anything the calculator or converter already reads.
+priv fn eval_calc_phrase(query: str, rates: RateTable, default_currency: str) -> Option<ConvertAnswer> {
+    let trimmed = std.text.trim(query)
+    let raw = if trimmed.ends_with("?") { std.text.trim(trimmed[0..(trimmed.len() - 1)]).clone() } else { trimmed.clone() }
+    let lower = std.text.lower(raw)
+    if raw.len() < 5 || lower.len() != raw.len() || find_byte_at(raw, ' ', 0) is .None { return .None }
+    if calc_eval_asked(raw, lower, rates, default_currency) is .Some(ans) { return .Some(ans) }
+    if calc_question_text(raw, lower, rates) is .Some(text) { return eval_convert_with(text, rates, default_currency) }
+    if eval_calc(raw) is .Some(_) { return .None }
+    if calc_eval_levy(raw, lower, rates) is .Some(ans) { return .Some(ans) }
+    if calc_eval_split(raw, lower, rates) is .Some(ans) { return .Some(ans) }
+    if calc_eval_number_form(raw, lower) is .Some(ans) { return .Some(ans) }
+    if calc_eval_rounding(raw, lower, rates) is .Some(ans) { return .Some(ans) }
+    calc_eval_mixed(raw, lower, rates)
+}

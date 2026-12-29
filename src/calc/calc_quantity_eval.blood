@@ -131,7 +131,11 @@ priv fn calc_scan_quantity(raw: str, mut scope: CalcUnitScope, at: u64, mut toke
     .Some(end)
 }
 
-priv struct CalcQuantity { value: f64, unit: Option<CalcUnit>, plain: bool, currencies: u64 }
+/// What the text held: a number without units, one lone amount, or units with something to work out.
+@derive(Eq, Copy)
+priv enum CalcForm { Number, Amount, Worked }
+
+priv struct CalcQuantity { value: f64, unit: Option<CalcUnit>, form: CalcForm, currencies: u64 }
 
 priv fn calc_count_currencies(units: Vec<CalcUnit>) -> u64 {
     let seen: Vec<str> = []
@@ -141,20 +145,28 @@ priv fn calc_count_currencies(units: Vec<CalcUnit>) -> u64 {
     seen.len()
 }
 
-/// Evaluate `text` with units. `plain` marks one amount with one unit and nothing to work out.
+/// Evaluate `text`, which must have a unit.
 priv fn calc_eval_quantity(text: str, rates: RateTable) -> Option<CalcQuantity> {
+    let q = calc_eval_amount(text, rates) ?? return .None
+    if q.form is CalcForm.Number { .None } else { .Some(q) }
+}
+
+/// Evaluate `text` with or without units.
+priv fn calc_eval_amount(text: str, rates: RateTable) -> Option<CalcQuantity> {
     let scope = CalcUnitScope { lower: std.text.lower(text), rates: .Some(rates.clone()), units: [] }
     if scope.lower.len() != text.len() { return .None }
     let tokens = tokenize_in(text, mut scope) ?? return .None
-    if scope.units.len() == 0 { return .None }
-    let plain = scope.units.len() == 1
-    for i in 0..(tokens.len() - 2) { if !(tokens[i] is CalcTok.Minus) && !(tokens[i] is CalcTok.Plus) { plain = false } }
+    if tokens.len() == 0 { return .None }
+    let form = if scope.units.len() == 0 { CalcForm.Number } else if scope.units.len() == 1 { CalcForm.Amount } else { CalcForm.Worked }
+    if form is CalcForm.Amount {
+        for i in 0..(tokens.len() - 2) { if !(tokens[i] is CalcTok.Minus) && !(tokens[i] is CalcTok.Plus) { form = CalcForm.Worked } }
+    }
     let currencies = calc_count_currencies(scope.units)
     let parser = CalcParser { tokens, pos: 0, depth: 0, units: scope.units.clone() }
     let cv = parse_expr_val(mut parser) ?? return .None
     if parser.pos != parser.tokens.len() || !is_finite_f64(cv.value) { return .None }
     let unit: Option<CalcUnit> = if cv.unit is .Some(id) { .Some(parser.units[id].clone()) } else { .None }
-    .Some(CalcQuantity { value: cv.value, unit, plain, currencies })
+    .Some(CalcQuantity { value: cv.value, unit, form, currencies })
 }
 
 /// A money amount in display and copy form, or another quantity with its unit after it.
@@ -226,14 +238,14 @@ priv fn eval_quantity(query: str, rates: RateTable) -> Option<ConvertAnswer> {
     let text = std.text.trim(query)
     if !calc_quantity_may_start(text) || calc_looks_like_date(text) || eval_calc(text) is .Some(_) { return .None }
     if calc_quantity_compare(text, rates) is .Some(ans) { return .Some(ans) }
-    if calc_eval_quantity(text, rates) is .Some(q) { return if q.plain { .None } else { .Some(calc_quantity_answer(text, q, rates)) } }
+    if calc_eval_quantity(text, rates) is .Some(q) { return if q.form is CalcForm.Amount { .None } else { .Some(calc_quantity_answer(text, q, rates)) } }
     if calc_split_target(text, rates) is .Some((source, target)) {
         let q = calc_eval_quantity(source, rates) ?? return .None
         let unit = q.unit ?? return .None
-        if q.plain && unit.factors.len() == 1 && target.factors.len() == 1 && unit.factors[0].exp == 1 && target.factors[0].exp == 1 { return .None }
+        if q.form is CalcForm.Amount && unit.factors.len() == 1 && target.factors.len() == 1 && unit.factors[0].exp == 1 && target.factors[0].exp == 1 { return .None }
         let value = q.value * (calc_unit_ratio(unit, target) ?? return .None)
         let currencies = if target.factors[0].unit.kind is ConvKind.Money && target.factors[0].unit.label != unit.factors[0].unit.label { 2 } else { q.currencies }
-        return .Some(calc_quantity_answer(source, CalcQuantity { value, unit: .Some(target), plain: false, currencies }, rates))
+        return .Some(calc_quantity_answer(source, CalcQuantity { value, unit: .Some(target), form: CalcForm.Worked, currencies }, rates))
     }
     let prefix = calc_unfinished_prefix(text) ?? return .None
     let q = calc_eval_quantity(prefix, rates) ?? return .None
