@@ -12,8 +12,10 @@ priv const MENU_SEARCH_ENTRIES_MAX: u64 = 64
 pub struct MenuSearchRules {
     /// Lowercase bundle IDs or app names (`MA` rows).
     pub ignored_apps: Vec<str> = []
-    /// Titles or `File › Export` paths left out of the results (`MT` rows). The macOS Apple menu starts here.
-    pub hidden: Vec<str> = ["Apple"]
+    /// Titles or `File › Export` paths left out of the results (`MT` rows).
+    pub hidden: Vec<str> = []
+    /// Reads the macOS Apple menu, the first in the bar.
+    pub apple_menu: bool = false
     pub show_disabled: bool = true
     /// Menu levels read, 1 (only the menus in the bar) to `MENU_SEARCH_DEPTH_MAX`.
     pub depth: u64 = MENU_SEARCH_DEPTH_DEFAULT
@@ -85,34 +87,45 @@ priv fn menu_title_key(title: str) -> str {
         else { t }
 }
 
-/// True when one of `r.hidden` names `item`: a single title anywhere on its path, or a path it is at or under.
-priv fn menu_item_is_hidden(r: MenuSearchRules, item: MenuItem) -> bool {
-    if r.hidden.len() == 0 { return false }
-    let path: Vec<str> = [menu_title_key(s) for s in std.text.split(item.path, MENU_PATH_SEP)]
-    for entry in r.hidden {
-        let want: Vec<str> = [menu_title_key(s) for s in std.text.split(entry, MENU_PATH_SEP)]
+/// Each of `r.hidden` as the title keys that `MenuItem.keys` compares with.
+priv fn menu_hidden_keys(r: MenuSearchRules) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for entry in r.hidden { out.push([menu_title_key(s) for s in std.text.split(entry, MENU_PATH_SEP)]) }
+    out
+}
+
+/// True when one of `hidden` names `item`: a single title anywhere on its path, or a path it is at or under.
+@budget(max_heap_allocs: 0)
+priv fn menu_item_is_hidden(hidden: Vec<Vec<str>>, item: MenuItem) -> bool {
+    for want in hidden {
         let hit = if want.len() == 1 {
-            path.contains(want[0])
-        } else if want.len() > path.len() {
+            item.keys.contains(want[0])
+        } else if want.len() > item.keys.len() {
             false
         } else {
-            for i: u64 in 0..want.len() { if want[i] != path[i] { break false } } else { true }
+            for i: u64 in 0..want.len() { if want[i] != item.keys[i] { break false } } else { true }
         }
         if hit { return true }
     }
     false
 }
 
+/// Search under `r` from now on.
+pub fn MenuItemsState.set_rules(mut m: MenuItemsState, r: MenuSearchRules) {
+    m.rules = r.clone()
+    m.hidden_keys = menu_hidden_keys(r)
+}
+
 /// True when `item` may show in results: deep enough counts its menus, so `File › Save` is at level 1.
-pub fn MenuSearchRules.shows(r: MenuSearchRules, item: MenuItem) -> bool {
-    (item.enabled || r.show_disabled) && item.level <= r.depth && !menu_item_is_hidden(r, item)
+@budget(max_heap_allocs: 0)
+pub fn MenuItemsState.shows(m: MenuItemsState, item: MenuItem) -> bool {
+    (item.enabled || m.rules.show_disabled) && item.level <= m.rules.depth && !menu_item_is_hidden(m.hidden_keys, item)
 }
 
 /// The host's half of the rules, `<depth> tab <reads the Apple menu, 0 or 1> tab <ignored app> …`, so a menu
 /// that can't show is never read.
 pub fn MenuSearchRules.host_line(r: MenuSearchRules) -> str {
-    let apple = for e in r.hidden { if menu_title_key(e) == "apple" { break false } } else { true }
-    let cols: Vec<str> = ["${r.depth}", if apple { "1" } else { "0" }]
+    let cols: Vec<str> = ["${r.depth}", if r.apple_menu { "1" } else { "0" }]
     for a in r.ignored_apps { cols.push(a.clone()) }
     std.text.join(cols, "\t")
 }
@@ -126,32 +139,29 @@ priv fn menu_search_depth_label(depth: u64) -> str {
     if depth == 1 { "1 Level" } else { "$depth Levels" }
 }
 
-/// `MA`, `MT`, `MD` and `ML` rows of `overrides.tsv`, for what differs from the defaults. The first `MT` row
-/// is empty and stands for "my own list", so an emptied list does not fall back to the Apple menu.
+/// `MA`, `MT`, `MP`, `MD` and `ML` rows of `overrides.tsv`, for what differs from the defaults.
 priv fn menu_search_encode(mut buf: std.bytes.Bytes, r: MenuSearchRules) {
-    let base = MenuSearchRules {}
     for a in r.ignored_apps {
         buf.push_str("MA\t")
         tsv_push_escaped(mut buf, a)
         buf.push_byte('\n')
     }
-    if r.hidden != base.hidden {
-        buf.push_str("MT\t\n")
-        for t in r.hidden {
-            buf.push_str("MT\t")
-            tsv_push_escaped(mut buf, t)
-            buf.push_byte('\n')
-        }
+    for t in r.hidden {
+        buf.push_str("MT\t")
+        tsv_push_escaped(mut buf, t)
+        buf.push_byte('\n')
     }
+    if r.apple_menu { buf.push_str("MP\t1\n") }
     if !r.show_disabled { buf.push_str("MD\t0\n") }
-    if r.depth != base.depth { buf.push_str("ML\t${r.depth}\n") }
+    if r.depth != MENU_SEARCH_DEPTH_DEFAULT { buf.push_str("ML\t${r.depth}\n") }
 }
 
 /// Read one of those rows into `r`; false for any other tag.
 priv fn menu_search_decode_row(mut r: MenuSearchRules, tag: str, val: str) -> bool {
     match tag {
         "MA" => { let _ = r.add(MenuSearchList.Apps, val) }
-        "MT" => if val.len() == 0 { r.hidden = [] } else { let _ = r.add(MenuSearchList.Hidden, val) }
+        "MT" => { let _ = r.add(MenuSearchList.Hidden, val) }
+        "MP" => r.apple_menu = val == "1"
         "MD" => r.show_disabled = val != "0"
         "ML" => r.depth = std.num.clamp(std.num.parse_u64(val) ?? MENU_SEARCH_DEPTH_DEFAULT, 1, MENU_SEARCH_DEPTH_MAX)
         _ => return false
@@ -162,7 +172,7 @@ priv fn menu_search_decode_row(mut r: MenuSearchRules, tag: str, val: str) -> bo
 /// Put the rules from Settings or `config set` to work: the cache was read under the old ones, so an open
 /// search reads its app again and any other starts afresh.
 priv fn app_sync_menu_search(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Input } {
-    st.live.menu_items.rules = st.overrides.menu_search.clone()
+    MenuItemsState.set_rules(mut st.live.menu_items, st.overrides.menu_search)
     MenuItemsState.forget_walks(mut st.live.menu_items)
     if st.mode is ViewMode.MenuItems {
         menu_items_refresh(mut st.live.menu_items, host, st.run_mode(), st.query, true, now_s)
@@ -177,6 +187,14 @@ priv fn app_step_menu_search_depth(mut st: LauncherState, host: HostHandle, forw
     app_sync_menu_search(mut st, host, now_epoch_s())
     host_haptic(host, HapticKind.Alignment)
     app_set_toast(mut st, "Menu search depth: ${menu_search_depth_label(st.overrides.menu_search.depth)}", now_ns)
+}
+
+priv fn app_toggle_menu_search_apple(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.overrides.menu_search.apple_menu = !st.overrides.menu_search.apple_menu
+    save_override_store(st.home, st.overrides)
+    app_sync_menu_search(mut st, host, now_epoch_s())
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, if st.overrides.menu_search.apple_menu { "Apple menu items shown" } else { "Apple menu items hidden" }, now_ns)
 }
 
 priv fn app_toggle_menu_search_disabled(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
