@@ -2727,6 +2727,7 @@ static uint64_t blood_ui_poll_impl(
                         tl_live_poll.in_appkit_send = false;
                     } else if (t == NSEventTypeKeyDown) {
                         uint32_t mods = translate_mods(e.modifierFlags);
+                        uint32_t ev_mods = ui_key_event_mods(e);
                         int32_t named = named_key_code(e.keyCode);
                         int32_t hw_kc = (int32_t)e.keyCode;
                         // A Cmd chord the menu bar owns (Quit, Enter Full Screen) runs there and nowhere else.
@@ -2775,7 +2776,7 @@ static uint64_t blood_ui_poll_impl(
                             // closed during dispatch, or handled by its menu item or NSTextInputClient IME
                             handled_key = true;
                         } else if (named != 0) {
-                            inbox_push(dst, (HostEvent){ .kind = 7u, .mods = mods, .a = named, .b = hw_kc, .t_ns = ts });
+                            inbox_push(dst, (HostEvent){ .kind = 7u, .mods = ev_mods, .a = named, .b = hw_kc, .t_ns = ts });
                             handled_key = true;
                         } else if ((mods & (1u | 4u | 8u)) != 0) {
                             // Cmd, Option, or Ctrl chords name the unshifted base key, lowercase, so
@@ -2790,7 +2791,7 @@ static uint64_t blood_ui_poll_impl(
                             uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
                             ch = ui_resolve_shortcut_scalar_current(ch, mods, e.keyCode);
                             if (ch >= 32u && ch < 0xF700u) {
-                                inbox_push(dst, (HostEvent){ .kind = 7u, .mods = mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 7u, .mods = ev_mods, .a = (int32_t)ch, .b = hw_kc, .t_ns = ts });
                                 handled_key = true;
                             }
                         } else {
@@ -2799,13 +2800,13 @@ static uint64_t blood_ui_poll_impl(
                             // and emit a Key event when an Option dead key (⌥E, ⌥U, ⌥I, ⌥N, ⌥`) produces no text yet.
                             uint32_t ch = first_scalar(e.characters);
                             if (ch >= 32u && ch != 127u && (ch < 0xF700u || ch > 0xF8FFu)) {
-                                inbox_push(dst, (HostEvent){ .kind = 8u, .mods = mods, .a = hw_kc, .b = (int32_t)ch, .t_ns = ts });
+                                inbox_push(dst, (HostEvent){ .kind = 8u, .mods = ev_mods, .a = hw_kc, .b = (int32_t)ch, .t_ns = ts });
                                 handled_key = true;
                             } else if ((mods & 4u) != 0) {
                                 uint32_t raw = first_scalar(e.charactersIgnoringModifiers);
                                 if (raw >= 'A' && raw <= 'Z') raw += 32u;
                                 if (raw >= 32u && raw != 127u && raw < 0xF700u) {
-                                    inbox_push(dst, (HostEvent){ .kind = 7u, .mods = mods, .a = (int32_t)raw, .b = hw_kc, .t_ns = ts });
+                                    inbox_push(dst, (HostEvent){ .kind = 7u, .mods = ev_mods, .a = (int32_t)raw, .b = hw_kc, .t_ns = ts });
                                     handled_key = true;
                                 }
                             }
