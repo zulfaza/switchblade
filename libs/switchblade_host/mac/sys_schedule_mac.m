@@ -43,14 +43,124 @@ static void store_schedule_tsv(NSString *tsv, uint64_t mySeq, uint64_t host) {
     }
 }
 
+/// Gregorian calendar anchored to `tz` so civil draft components and search windows are never
+/// shifted by the user's selected macOS display calendar (for example Buddhist or Japanese).
+static NSCalendar *switchblade_schedule_gregorian_calendar(NSTimeZone *tz) {
+    NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    cal.timeZone = tz ?: [NSTimeZone localTimeZone];
+    return cal;
+}
+
+/// Computes the `[start, end)` local-midnight EventKit search window for `days` calendar days
+/// (default 90, clamped to 1460). Adds `NSCalendarUnitDay` instead of `days * 86400` seconds so
+/// DST transitions neither drop the last hour on fall-back nor overshoot on spring-forward.
+static void switchblade_schedule_search_window(NSDate *now, uint64_t days, NSTimeZone *tz,
+    NSDate **out_start, NSDate **out_end) {
+    NSCalendar *cal = switchblade_schedule_gregorian_calendar(tz);
+    NSDate *start = [cal startOfDayForDate:(now ?: [NSDate date])];
+    uint64_t span_days = days > 0 ? days : 90uLL;
+    if (span_days > 1460uLL) span_days = 1460uLL; // EventKit predicate maximum is 4 years
+    NSDate *end = [cal dateByAddingUnit:NSCalendarUnitDay value:(NSInteger)span_days toDate:start options:0];
+    if (!end) end = [start dateByAddingTimeInterval:(NSTimeInterval)span_days * 86400.0];
+    if (out_start) *out_start = start;
+    if (out_end) *out_end = end;
+}
+
+static uint8_t sb_sched_ascii_lower(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+}
+
+static bool sb_sched_is_ws(uint8_t c) {
+    return c <= 0x20u || c == 0x7Fu;
+}
+
+static bool sb_sched_is_lead_trim(uint8_t c) {
+    return c == '<' || c == '"' || c == '\'' || c == '(' || c == '[';
+}
+
+static bool sb_sched_is_trail_trim(uint8_t c) {
+    return c == '>' || c == '"' || c == '\'' || c == ')' || c == ']' ||
+           c == '.' || c == ',' || c == ';' || c == ':' || c == '!';
+}
+
+static bool sb_sched_has_scheme_target(const uint8_t *s, size_t n, const char *scheme) {
+    size_t slen = strlen(scheme);
+    if (n <= slen) return false;
+    for (size_t i = 0; i < slen; i++) {
+        if (sb_sched_ascii_lower(s[i]) != (uint8_t)scheme[i]) return false;
+    }
+    return true;
+}
+
+static bool sb_sched_has_room_after(const uint8_t *s, size_t n, const char *marker) {
+    size_t mlen = strlen(marker);
+    if (n <= mlen) return false;
+    for (size_t i = 0; i + mlen <= n; i++) {
+        size_t j = 0;
+        while (j < mlen && sb_sched_ascii_lower(s[i + j]) == (uint8_t)marker[j]) j++;
+        if (j == mlen) {
+            size_t after = i + mlen;
+            if (after >= n) return false;
+            uint8_t b = s[after];
+            return b != '/' && b != '?' && b != '#';
+        }
+    }
+    return false;
+}
+
+// Mirrors `sched_classify_url` in src/calendar/schedule.blood so meeting links are extracted from
+// untruncated location/notes before the 160/320-byte display previews clip a room code.
+static bool sb_sched_token_is_meeting_url(const uint8_t *s, size_t n) {
+    if (n < 8u) return false;
+    static const char *const kSchemes[] = {
+        "zoommtg://", "zoomus://", "msteams://", "facetime://", "facetime-audio://"
+    };
+    for (size_t i = 0; i < sizeof(kSchemes) / sizeof(kSchemes[0]); i++) {
+        if (sb_sched_has_scheme_target(s, n, kSchemes[i])) return true;
+    }
+    static const char *const kMarkers[] = {
+        "meet.google.com/", "g.co/meet/",
+        "zoom.us/j/", "zoom.us/w/", "zoom.us/my/",
+        "teams.microsoft.com/", "teams.live.com/",
+        "facetime.apple.com/"
+    };
+    for (size_t i = 0; i < sizeof(kMarkers) / sizeof(kMarkers[0]); i++) {
+        if (sb_sched_has_room_after(s, n, kMarkers[i])) return true;
+    }
+    return false;
+}
+
+/// Returns the first trimmed meeting URL token in `text`, or nil when none has a room/target.
+static NSString *switchblade_schedule_extract_meeting_url(NSString *text) {
+    if (!text || text.length == 0) return nil;
+    NSData *d = g2_utf8_data_lossy(text);
+    const uint8_t *p = (const uint8_t *)d.bytes;
+    size_t len = (size_t)d.length;
+    size_t at = 0;
+    while (at < len) {
+        while (at < len && sb_sched_is_ws(p[at])) at++;
+        size_t st = at;
+        while (at < len && !sb_sched_is_ws(p[at])) at++;
+        size_t end = at;
+        while (st < end && sb_sched_is_lead_trim(p[st])) st++;
+        while (end > st && sb_sched_is_trail_trim(p[end - 1u])) end--;
+        if (end > st && sb_sched_token_is_meeting_url(p + st, end - st)) {
+            return [[NSString alloc] initWithBytes:(p + st)
+                                            length:(NSUInteger)(end - st)
+                                          encoding:NSUTF8StringEncoding];
+        }
+    }
+    return nil;
+}
+
 /// Key for collapsing mirrored copies of the same event across calendars while keeping simultaneous
 /// same-title meetings with distinct links, rooms or notes. Callers pass `g2_tsv_field_ns` output so
 /// `'\t'` cannot appear inside any field; URL, location and notes stay case-sensitive for link tokens.
 static NSString *switchblade_schedule_dedupe_key(long long s_ep, long long e_ep, bool all_day,
-    NSString *title, NSString *url, NSString *loc, NSString *notes) {
-    return [NSString stringWithFormat:@"%lld\t%lld\t%d\t%@\t%@\t%@\t%@",
+    NSString *title, NSString *raw_url, NSString *url, NSString *loc, NSString *notes) {
+    return [NSString stringWithFormat:@"%lld\t%lld\t%d\t%@\t%@\t%@\t%@\t%@",
         s_ep, e_ep, all_day ? 1 : 0, (title ?: @"").lowercaseString,
-        url ?: @"", loc ?: @"", notes ?: @""];
+        raw_url ?: @"", url ?: @"", loc ?: @"", notes ?: @""];
 }
 
 /// Sanitizes, deduplicates and appends one `EV` TSV row when it fits in `max_bytes - 1` UTF-8 bytes
@@ -65,9 +175,19 @@ static bool switchblade_schedule_append_row(NSMutableString *out, size_t *out_by
     long long s_tz, long long e_tz) {
     NSString *title = g2_tsv_field_ns(raw_title ?: @"(Untitled)", 120);
     NSString *loc = g2_tsv_field_ns(raw_loc ?: @"", 160);
-    NSString *urlS = g2_tsv_field_ns(raw_url ?: @"", SB_SCHED_URL_MAX_BYTES);
+    NSString *rawUrlS = g2_tsv_field_ns(raw_url ?: @"", SB_SCHED_URL_MAX_BYTES);
+    NSString *urlS = rawUrlS;
+    // Promote the first complete meeting URL from untruncated location/notes when the event's own
+    // URL field has none, so the 160/320-byte display caps never truncate or hide a room link.
+    if (!switchblade_schedule_extract_meeting_url(raw_url)) {
+        NSString *found = switchblade_schedule_extract_meeting_url(raw_loc)
+            ?: switchblade_schedule_extract_meeting_url(raw_notes);
+        if (found.length > 0) {
+            urlS = g2_tsv_field_ns(found, SB_SCHED_URL_MAX_BYTES);
+        }
+    }
     NSString *notes = g2_tsv_field_ns(raw_notes ?: @"", 320);
-    NSString *dedupeKey = switchblade_schedule_dedupe_key(s_ep, e_ep, all_day, title, urlS, loc, notes);
+    NSString *dedupeKey = switchblade_schedule_dedupe_key(s_ep, e_ep, all_day, title, rawUrlS, urlS, loc, notes);
     if ([seen containsObject:dedupeKey]) return true;
     NSString *calName = g2_tsv_field_ns(raw_cal_name ?: @"Calendar", 48);
     NSString *row = [NSString stringWithFormat:
@@ -86,11 +206,9 @@ static bool switchblade_schedule_append_row(NSMutableString *out, size_t *out_by
 }
 
 static void fetch_eventkit_events(EKEventStore *store, uint64_t days, uint64_t mySeq, uint64_t host) {
-    NSCalendar *cal = [NSCalendar currentCalendar];
-    NSDate *start = [cal startOfDayForDate:[NSDate date]];
-    uint64_t span_days = days > 0 ? days : 90uLL;
-    if (span_days > 1460uLL) span_days = 1460uLL; // EventKit predicate maximum is 4 years
-    NSDate *end = [start dateByAddingTimeInterval:(NSTimeInterval)span_days * 86400.0];
+    NSDate *start = nil;
+    NSDate *end = nil;
+    switchblade_schedule_search_window([NSDate date], days, nil, &start, &end);
     NSPredicate *pred = [store predicateForEventsWithStartDate:start endDate:end calendars:nil];
     NSArray<EKEvent *> *events = [[store eventsMatchingPredicate:pred] sortedArrayUsingComparator:^NSComparisonResult(EKEvent *a, EKEvent *b) {
         NSComparisonResult r = [a.startDate compare:b.startDate];
@@ -306,14 +424,6 @@ bool gui2_sys_prompt_camera_access(uint64_t host) {
 // Async Native EventKit Create Event
 // -----------------------------------------------------------------------------
 
-/// Gregorian calendar anchored to `tz` so civil draft components from Blood are never shifted by
-/// the user's selected macOS display calendar (for example Buddhist or Japanese).
-static NSCalendar *switchblade_schedule_gregorian_calendar(NSTimeZone *tz) {
-    NSCalendar *cal = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
-    cal.timeZone = tz ?: [NSTimeZone localTimeZone];
-    return cal;
-}
-
 /// Converts Gregorian civil draft components into an `NSDate` in `tz` (defaulting to local time).
 static NSDate *switchblade_schedule_draft_start_date(int64_t year, uint64_t month, uint64_t day,
     uint64_t hour, uint64_t minute, NSTimeZone *tz) {
@@ -329,14 +439,45 @@ static NSDate *switchblade_schedule_draft_start_date(int64_t year, uint64_t mont
     return [cal dateFromComponents:dc];
 }
 
+/// Computes the end `NSDate` for a Gregorian civil draft in `tz`. All-day events advance one local
+/// calendar day. Explicit wall-clock ranges (`wall_clock_end`, e.g. `01:30–03:30`) resolve the
+/// target local clock reading in `tz` so DST transitions keep the requested end time; fixed
+/// durations (e.g. `for 2h`) add elapsed seconds.
+static NSDate *switchblade_schedule_draft_end_date(NSDate *startDate,
+    int64_t year, uint64_t month, uint64_t day,
+    uint64_t hour, uint64_t minute, uint64_t duration_min,
+    bool all_day, bool wall_clock_end, NSTimeZone *tz) {
+    NSTimeZone *localTz = tz ?: [NSTimeZone localTimeZone];
+    NSCalendar *cal = switchblade_schedule_gregorian_calendar(localTz);
+    if (all_day) {
+        return [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:startDate options:0];
+    }
+    if (wall_clock_end && hour < 24uLL && minute < 60uLL && duration_min <= 1440uLL * 366uLL) {
+        uint64_t total_min = hour * 60uLL + minute + duration_min;
+        uint64_t day_add = total_min / 1440uLL;
+        uint64_t rem_min = total_min % 1440uLL;
+        NSDateComponents *dc = [[NSDateComponents alloc] init];
+        dc.year = (NSInteger)year;
+        dc.month = (NSInteger)month;
+        dc.day = (NSInteger)(day + day_add);
+        dc.hour = (NSInteger)(rem_min / 60uLL);
+        dc.minute = (NSInteger)(rem_min % 60uLL);
+        dc.timeZone = localTz;
+        NSDate *end = [cal dateFromComponents:dc];
+        if (end && [end compare:startDate] == NSOrderedDescending) {
+            return end;
+        }
+    }
+    return [startDate dateByAddingTimeInterval:(NSTimeInterval)duration_min * 60.0];
+}
+
 /// Calendar-queue only. Build and save an EKEvent (optionally recurring) on the default calendar;
 /// reports the result via SWITCHBLADE_MENU_SCHEDULE_CREATE_DONE with b = 0 created, 2 no default
 /// calendar, 3 invalid date, 4 save error, then refreshes the schedule TSV on success.
 static void switchblade_schedule_create_now(uint64_t h, NSString *titleStr, int64_t year,
     uint64_t month, uint64_t day, uint64_t hour, uint64_t minute, uint64_t duration_min,
-    uint64_t all_day, uint64_t recur_code, uint64_t weekday_mask, EKEventStore *store) {
+    uint64_t all_day, bool wall_clock_end, uint64_t recur_code, uint64_t weekday_mask, EKEventStore *store) {
     NSTimeZone *localTz = [NSTimeZone localTimeZone];
-    NSCalendar *cal = switchblade_schedule_gregorian_calendar(localTz);
     NSDate *startDate = switchblade_schedule_draft_start_date(year, month, day, hour, minute, localTz);
     if (!startDate) {
         switchblade_desktop_notify_b(h, SWITCHBLADE_MENU_SCHEDULE_CREATE_DONE, 3);
@@ -353,11 +494,8 @@ static void switchblade_schedule_create_now(uint64_t h, NSString *titleStr, int6
     ev.startDate = startDate;
     ev.allDay = (all_day != 0uLL);
     ev.timeZone = localTz;
-    if (ev.allDay) {
-        ev.endDate = [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:startDate options:0];
-    } else {
-        ev.endDate = [startDate dateByAddingTimeInterval:(NSTimeInterval)duration_min * 60.0];
-    }
+    ev.endDate = switchblade_schedule_draft_end_date(startDate, year, month, day, hour, minute,
+        duration_min, ev.allDay, wall_clock_end, localTz);
     if (recur_code >= 1uLL && recur_code <= 4uLL) {
         EKRecurrenceFrequency freq = (recur_code == 1uLL) ? EKRecurrenceFrequencyDaily
             : (recur_code == 2uLL) ? EKRecurrenceFrequencyWeekly
@@ -404,10 +542,11 @@ uint64_t switchblade_mac_schedule_create(uint64_t host, const uint8_t *title, ui
     NSString *titleStr = g2_ns_from_utf8(title, title_len);
     if (titleStr.length == 0) return 0;
     uint64_t all_day = (recur_packed >> 16) & 1uLL;
+    bool wall_clock_end = ((recur_packed >> 17) & 1uLL) != 0uLL;
     uint64_t recur_code = recur_packed & 0xffuLL;
     uint64_t weekday_mask = (recur_packed >> 8) & 0x7fuLL;
     switchblade_calendar_with_access(h, true, ^(EKEventStore *store) {
-        switchblade_schedule_create_now(h, titleStr, year, month, day, hour, minute, duration_min, all_day, recur_code, weekday_mask, store);
+        switchblade_schedule_create_now(h, titleStr, year, month, day, hour, minute, duration_min, all_day, wall_clock_end, recur_code, weekday_mask, store);
     }, ^(bool undetermined) {
         (void)undetermined;
         switchblade_desktop_notify_b(h, SWITCHBLADE_MENU_SCHEDULE_CREATE_DONE, 1);

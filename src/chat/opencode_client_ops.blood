@@ -198,6 +198,43 @@ priv fn occ_handle_rest(mut s: OcNetState, infl: OcInflight, ev: HttpEvent, env:
         else if s.sse_dec.active_sid == sid {
             occ_err(mut s, mut out, s.sse_dec.active_turn, st, occ_err_msg(ev, infl.disp, "Permission reply failed"))
         }
+        OcOpKind.GenerateText { seq, legacy, retried_ep } => {
+            if s.generate_seq == 0 || s.generate_seq != seq { return () }
+            let truncated = (ev.rflags & HTTP_RFLAG_TRUNCATED) != 0
+            if ok && !truncated {
+                let text: Option<str> = if (try std.bytes.to_str(ev.body.view_of())).ok() is .Some(raw) {
+                    oc_parse_generate_text(raw)
+                } else {
+                    .None
+                }
+                s.generate_seq = 0
+                let outcome = match text {
+                    .Some(t) => OcGenerateOutcome.Text { text: t }
+                    .None => OcGenerateOutcome.Failed
+                }
+                occ_emit(mut s, mut out, 0, OcEvent.GenerateResult { seq, outcome })
+            } else if (ev.kind is HttpEventKind.Error) && ev.meta != "timeout" && ev.meta != "cancelled" && !retried_ep && occ_try_recover_endpoint(mut s, env) {
+                let path = if legacy { OC_GENERATE_LEGACY_PATH } else { OC_GENERATE_TEXT_PATH }
+                if occ_send(mut s, env, false, "POST", path, infl.body_text, OC_GENERATE_TIMEOUT_MS, 0, "application/json", OcOpKind.GenerateText { seq, legacy, retried_ep: true }, mut out) == 0 {
+                    s.generate_seq = 0
+                    occ_emit(mut s, mut out, 0, OcEvent.GenerateResult { seq, outcome: OcGenerateOutcome.Failed })
+                }
+            } else if oc_generate_is_route_not_found(st, truncated, occ_body_str(ev)) {
+                if !legacy {
+                    if occ_send(mut s, env, false, "POST", OC_GENERATE_LEGACY_PATH, infl.body_text, OC_GENERATE_TIMEOUT_MS, 0, "application/json", OcOpKind.GenerateText { seq, legacy: true, retried_ep }, mut out) == 0 {
+                        s.generate_seq = 0
+                        occ_emit(mut s, mut out, 0, OcEvent.GenerateResult { seq, outcome: OcGenerateOutcome.Failed })
+                    }
+                } else {
+                    s.generate_seq = 0
+                    occ_emit(mut s, mut out, 0, OcEvent.GenerateResult { seq, outcome: OcGenerateOutcome.Unsupported })
+                }
+            } else {
+                if st == 401 { occ_set_conn(mut s, env, OcConnState.AuthRequired, mut out) }
+                s.generate_seq = 0
+                occ_emit(mut s, mut out, 0, OcEvent.GenerateResult { seq, outcome: OcGenerateOutcome.Failed })
+            }
+        }
         OcOpKind.Interrupt { .. } => occ_try_resume_waiting(mut s, env, now_ns, mut out)
         OcOpKind.Unrestrict | OcOpKind.Sse => ()
     }
@@ -327,6 +364,80 @@ priv fn oc_net_ask(mut s: OcNetState, req: OcPrompt, env: OcEnv) -> Vec<OcEffect
         ",\"permissions\":$OC_READ_ONLY_PERMS_JSON"
     }
     occ_ask(mut s, OcAsk { sid: req.sid.clone(), dir: req.dir.clone(), prompt: req.prompt.clone(), extra }, false, env)
+}
+
+/// Build the JSON payload for `POST /api/experimental/generate/text` (`{ prompt, model? }`).
+/// Uses OpenCode V2's `Model.Ref` shape (`{ providerID, id, variant? }`) when `model` is set.
+priv fn oc_generate_body(prompt: str, model: str) -> Option<str> {
+    if prompt.len() == 0 { return .None }
+    if model.len() > 0 {
+        let mref = occ_model_ref_json(model) ?? return .None
+        .Some("{\"prompt\":${jstr(prompt)},\"model\":$mref}")
+    } else {
+        .Some("{\"prompt\":${jstr(prompt)}}")
+    }
+}
+
+/// Parse `{ "data": { "text": "..." } }` from `POST /api/experimental/generate/text`.
+priv fn oc_parse_generate_text(raw: str) -> Option<str> {
+    if raw.len() == 0 { return .None }
+    let root = json_parse(raw) ?? return .None
+    if !(root is std.json.Value.Object { .. }) { return .None }
+    let data = json_get(root, "data") ?? return .None
+    if !(data is std.json.Value.Object { .. }) { return .None }
+    match json_get(data, "text") {
+        .Some(std.json.Value.Str { value: s }) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// True when a `404` means the server lacks the generate route rather than returning a typed
+/// endpoint error (`ModelNotFoundError`, `ProviderNotFoundError`, or `LocationNotFoundError`).
+priv fn oc_generate_is_route_not_found(status: u64, truncated: bool, body: str) -> bool {
+    if status != 404 || truncated { return false }
+    if body.len() > 0 {
+        if json_parse(body) is .Some(obj) && (obj is std.json.Value.Object { .. }) {
+            let tag = json_str(obj, "_tag")
+            if tag == "ModelNotFoundError" || tag == "ProviderNotFoundError" || tag == "LocationNotFoundError" {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn occ_cancel_generate(mut s: OcNetState, mut out: Vec<OcEffect>) {
+    s.generate_seq = 0
+    let keep: Vec<OcInflight> = []
+    for i in 0..s.inflight.len() {
+        if s.inflight[i].kind is OcOpKind.GenerateText { .. } {
+            out.push(OcEffect.Cancel { op_id: s.inflight[i].op_id })
+        } else {
+            keep.push(s.inflight[i].clone())
+        }
+    }
+    s.inflight = keep
+}
+
+/// Cancel any in-flight stateless text generation request.
+priv fn oc_net_cancel_generate(mut s: OcNetState) -> Vec<OcEffect> {
+    let out: Vec<OcEffect> = []
+    occ_cancel_generate(mut s, mut out)
+    out
+}
+
+/// Start one stateless text generation (`POST /api/experimental/generate/text`) without creating a
+/// session, cancelling any prior in-flight generation first.
+priv fn oc_net_generate_text(mut s: OcNetState, seq: u64, prompt: str, model: str, env: OcEnv) -> Vec<OcEffect> {
+    if seq == 0 { return [] }
+    let body = oc_generate_body(prompt, model) ?? return []
+    let out: Vec<OcEffect> = []
+    occ_cancel_generate(mut s, mut out)
+    s.generate_seq = seq
+    if occ_send(mut s, env, false, "POST", OC_GENERATE_TEXT_PATH, body, OC_GENERATE_TIMEOUT_MS, 0, "application/json", OcOpKind.GenerateText { seq, legacy: false, retried_ep: false }, mut out) == 0 {
+        s.generate_seq = 0
+    }
+    out
 }
 
 /// Send a single-use AI command prompt with deny-all permissions and optional `provider/id[#variant]`.
@@ -499,6 +610,11 @@ priv fn occ_reset_endpoint(mut s: OcNetState, env: OcEnv, mut out: Vec<OcEffect>
     s.probe_inflight = false
     s.models_inflight = false
     s.default_model_inflight = false
+    if s.generate_seq != 0 {
+        let gseq = s.generate_seq
+        s.generate_seq = 0
+        occ_emit(mut s, mut out, 0, OcEvent.GenerateResult { seq: gseq, outcome: OcGenerateOutcome.Failed })
+    }
     s.status.conn = OcConnState.Unknown
     s.status.version = ""
     s.status.models_loaded = false
@@ -563,6 +679,10 @@ priv fn oc_net_drop_failed_send(mut s: OcNetState, op_id: u64) {
         OcOpKind.ListPerm { gen, .. } => if s.list_pending.active && s.list_pending.gen == gen && s.list_pending.perm_probes_left > 0 {
             s.list_pending.perm_probes_left = s.list_pending.perm_probes_left - 1
             if s.list_pending.perm_probes_left == 0 { s.list_pending = OcListGather {} }
+        }
+        OcOpKind.GenerateText { seq, .. } => if s.generate_seq == seq {
+            s.generate_seq = 0
+            occ_emit(mut s, mut dropped, 0, OcEvent.GenerateResult { seq, outcome: OcGenerateOutcome.Failed })
         }
         OcOpKind.CreateSession { ask, .. } | OcOpKind.Prompt { ask } => {
             if occ_end_if_active(mut s, ask.sid, ask.turn) { occ_err(mut s, mut dropped, ask.turn, 0, "OpenCode request failed") }

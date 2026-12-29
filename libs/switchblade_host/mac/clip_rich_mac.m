@@ -20,6 +20,11 @@ uint64_t switchblade_mac_clipboard_read_rich(uint64_t host, uint64_t fmt, uint8_
         if (g2_pasteboard_has_concealed_marker(pb) || (front && ax_is_password_manager_bundle(front.bundleIdentifier))) return 0;
         NSPasteboardType type = clip_rich_type(fmt);
         if ([pb availableTypeFromArray:@[type]] == nil) return 0;
+        // stringForType: joins plain text across all items, while dataForType: returns only the
+        // first item carrying this flavor. Require a single item (failing closed on nil) so one
+        // item's RTF or HTML is never paired with combined multi-item plain text.
+        NSArray<NSPasteboardItem *> *items = pb.pasteboardItems;
+        if (!items || items.count != 1) return 0;
         NSData *data = [pb dataForType:type];
         if (pb.changeCount != d->pb_last_change_count) return 0;
         if (!data || data.length == 0 || (uint64_t)data.length > out_cap) return 0;

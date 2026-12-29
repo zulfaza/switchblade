@@ -764,7 +764,7 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
             if (op == 0uLL) {
                 if (wins_ax_is_bool_true(win, kAXFullScreenAttribute)) (void)AXUIElementSetAttributeValue(win, kAXFullScreenAttribute, kCFBooleanFalse);
                 if (wins_ax_is_bool_true(win, kAXMinimizedAttribute)) (void)AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, kCFBooleanFalse);
-                (void)wins_ax_write_frame(pid, win, x, y, w, h);
+                (void)wins_ax_write_frame_mode(pid, win, x, y, w, h, false);
             } else {
                 bool want = (op == 3uLL) ? !wins_ax_is_bool_true(win, kAXFullScreenAttribute) : (op == 2uLL);
                 (void)AXUIElementSetAttributeValue(win, kAXFullScreenAttribute, want ? kCFBooleanTrue : kCFBooleanFalse);
