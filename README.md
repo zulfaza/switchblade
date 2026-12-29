@@ -82,4 +82,5 @@ To report a bug or suggest a feature, [open an issue](https://github.com/anomaly
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The emoji keywords in other languages come from Unicode CLDR, under the
+[Unicode License](src/emoji/UNICODE-LICENSE).
