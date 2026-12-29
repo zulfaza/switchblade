@@ -154,15 +154,145 @@ static void test_uninstall_safety_gates(NSString *tmp_root) {
     SEC_CHECK(uninstall_find_cask(app, @[prefix]).count == 0);
     SEC_CHECK([fm createSymbolicLinkAtPath:[stage stringByAppendingPathComponent:@"Sample.app"] withDestinationPath:app error:nil]);
     NSDictionary *cask = uninstall_find_cask(app, @[prefix]);
-    SEC_CHECK([cask[@"token"] isEqual:@"sample-tool"] && [cask[@"zap"] boolValue]);
+    SEC_CHECK([cask[@"token"] isEqual:@"sample-tool"] && [cask[@"tap"] isEqual:@"homebrew/cask"] &&
+              [cask[@"full_token"] isEqual:@"sample-tool"] && [cask[@"zap"] boolValue]);
     SEC_CHECK(!uninstall_match_receipt(@"sample-tool", @"1", @"Sample.app", app, receipt, definition, config));
     SEC_CHECK(!uninstall_match_receipt(@"sample-tool", @"2", @"Other.app", app, receipt, definition, config));
     SEC_CHECK(!uninstall_match_receipt(@"sample-tool", @"2", @"Sample.app", app, receipt, definition, nil));
     SEC_CHECK(!uninstall_match_receipt(@"other", @"2", @"Sample.app", app, receipt, definition, config));
-    SEC_CHECK(!uninstall_token(@"--force") && !uninstall_token(@"a/b") && !uninstall_token(@"a; b"));
-    SEC_CHECK(([uninstall_brew_args(@"sample-tool", false) isEqual:@[@"uninstall", @"--cask", @"sample-tool"]]));
-    SEC_CHECK(([uninstall_brew_args(@"sample-tool", true) isEqual:@[@"uninstall", @"--cask", @"--zap", @"sample-tool"]]));
+    for (NSString *badTok in @[@"", @"--force", @"-a", @".", @"..", @".hidden", @"a..b", @"a/b", @"a; b", @"a\n", @"Sample"]) {
+        SEC_CHECK(!uninstall_token(badTok));
+    }
+    SEC_CHECK(([uninstall_brew_args(cask[@"full_token"], false) isEqual:@[@"uninstall", @"--cask", @"sample-tool"]]));
+    SEC_CHECK(([uninstall_brew_args(cask[@"full_token"], true) isEqual:@[@"uninstall", @"--cask", @"--zap", @"sample-tool"]]));
     SEC_CHECK(uninstall_find_cask(app, (@[prefix, prefix])) == nil);
+
+    // Third-party tap validation, full_token argv, definition agreement, and ambiguity gating.
+    for (NSString *goodTap in @[@"homebrew/cask", @"example/tap", @"some-org/my_tap.v2", @"a/b"]) {
+        SEC_CHECK(uninstall_tap(goodTap));
+    }
+    NSString *longTap = [[@"" stringByPaddingToLength:158 withString:@"a" startingAtIndex:0]
+                         stringByAppendingString:@"/b"];
+    for (id badTap in @[@"", @"a", @"homebrew", @"a/", @"/b", @"/", @"a/b/c",
+                        @"-owner/tap", @"--force/tap", @"owner/-tap", @"owner/--zap",
+                        @"../tap", @"owner/..", @"./tap", @"owner/.", @".owner/tap", @"owner/.tap",
+                        @"a..b/tap", @"owner/a..b", @"owner/tap\n", @"owner/tap\t", @"owner/tap;rm",
+                        @"owner/tap name", @"https://example.com/a/b", @"Owner/Tap", @"owner\\x/tap",
+                        longTap, NSNull.null, @123, @[]]) {
+        SEC_CHECK(!uninstall_tap(badTap));
+        NSDictionary *badReceipt = @{@"source":@{@"tap":badTap, @"version":@"2"},
+                                     @"uninstall_artifacts":@[@{@"app":@[@"Sample.app"]}]};
+        SEC_CHECK(!uninstall_match_receipt(@"sample-tool", @"2", @"Sample.app", app, badReceipt, @{}, config));
+    }
+    NSDictionary *noTapReceipt = @{@"source":@{@"version":@"2"},
+                                  @"uninstall_artifacts":@[@{@"app":@[@"Sample.app"]}]};
+    SEC_CHECK(!uninstall_match_receipt(@"sample-tool", @"2", @"Sample.app", app, noTapReceipt, @{}, config));
+    for (NSString *badRef in @[@"", @"--force", @"example/tap", @"example/tap/--force",
+                               @"example/tap/a..b", @"../tap/tool", @"a/b/c/d", @"example/tap/tool\n"]) {
+        SEC_CHECK(uninstall_brew_args(badRef, false) == nil);
+        SEC_CHECK(uninstall_brew_args(badRef, true) == nil);
+    }
+
+    // Single unambiguous third-party tap cask with compact installed JSON ({}) and full JSON.
+    NSString *tapApp = [prefix stringByAppendingPathComponent:@"Apps/TapTool.app"];
+    NSString *tapStage = [prefix stringByAppendingPathComponent:@"Caskroom/tap-tool/1.0"];
+    NSString *tapMeta = [prefix stringByAppendingPathComponent:@"Caskroom/tap-tool/.metadata"];
+    NSString *tapHistory = [tapMeta stringByAppendingPathComponent:@"1.0/20261229/Casks"];
+    for (NSString *d in @[tapApp, tapStage, tapHistory]) {
+        SEC_CHECK([fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]);
+    }
+    NSDictionary *tapReceipt = @{@"source":@{@"tap":@"example/tap", @"version":@"1.0"},
+                                 @"uninstall_artifacts":@[@{@"app":@[@"TapTool.app"]}, @{@"zap":@[]}]};
+    NSDictionary *tapFiles = @{[tapMeta stringByAppendingPathComponent:@"INSTALL_RECEIPT.json"]:tapReceipt,
+                               [tapMeta stringByAppendingPathComponent:@"config.json"]:config,
+                               [tapHistory stringByAppendingPathComponent:@"tap-tool.json"]:@{}};
+    for (NSString *path in tapFiles) {
+        NSData *json = [NSJSONSerialization dataWithJSONObject:tapFiles[path] options:0 error:nil];
+        SEC_CHECK([json writeToFile:path atomically:NO]);
+    }
+    SEC_CHECK([fm createSymbolicLinkAtPath:[tapStage stringByAppendingPathComponent:@"TapTool.app"]
+                       withDestinationPath:tapApp error:nil]);
+    NSDictionary *tapCask = uninstall_find_cask(tapApp, @[prefix]);
+    SEC_CHECK([tapCask[@"token"] isEqual:@"tap-tool"] && [tapCask[@"tap"] isEqual:@"example/tap"] &&
+              [tapCask[@"full_token"] isEqual:@"example/tap/tap-tool"] && [tapCask[@"zap"] boolValue]);
+    SEC_CHECK(([uninstall_brew_args(tapCask[@"full_token"], false)
+                isEqual:@[@"uninstall", @"--cask", @"example/tap/tap-tool"]]));
+    SEC_CHECK(([uninstall_brew_args(tapCask[@"full_token"], true)
+                isEqual:@[@"uninstall", @"--cask", @"--zap", @"example/tap/tap-tool"]]));
+    // Unrelated core cask in the same Caskroom remains unambiguous.
+    SEC_CHECK([uninstall_find_cask(app, @[prefix])[@"full_token"] isEqual:@"sample-tool"]);
+
+    // Full definition metadata must agree with receipt tap and full_token when present.
+    NSDictionary *fullDef = @{@"token":@"tap-tool", @"version":@"1.0",
+                              @"tap":@"example/tap", @"full_token":@"example/tap/tap-tool"};
+    SEC_CHECK(uninstall_match_receipt(@"tap-tool", @"1.0", @"TapTool.app", tapApp, tapReceipt, fullDef, config) != nil);
+    SEC_CHECK(!uninstall_match_receipt(@"tap-tool", @"1.0", @"TapTool.app", tapApp, tapReceipt,
+                                       @{@"tap":@"other/tap"}, config));
+    SEC_CHECK(!uninstall_match_receipt(@"tap-tool", @"1.0", @"TapTool.app", tapApp, tapReceipt,
+                                       @{@"tap":NSNull.null}, config));
+    SEC_CHECK(!uninstall_match_receipt(@"tap-tool", @"1.0", @"TapTool.app", tapApp, tapReceipt,
+                                       @{@"full_token":@"tap-tool"}, config));
+    SEC_CHECK(!uninstall_match_receipt(@"tap-tool", @"1.0", @"TapTool.app", tapApp, tapReceipt,
+                                       @{@"full_token":@"other/tap/tap-tool"}, config));
+    // Core cask definition with mismatched tap is also rejected.
+    SEC_CHECK(!uninstall_match_receipt(@"sample-tool", @"2", @"Sample.app", app, receipt,
+                                       @{@"tap":@"example/tap"}, config));
+
+    // Malformed tap on disk fails closed as nil (ambiguous), never empty (manual Trash).
+    NSString *tapReceiptPath = [tapMeta stringByAppendingPathComponent:@"INSTALL_RECEIPT.json"];
+    NSDictionary *evilReceipt = @{@"source":@{@"tap":@"../evil", @"version":@"1.0"},
+                                  @"uninstall_artifacts":@[@{@"app":@[@"TapTool.app"]}]};
+    SEC_CHECK([[NSJSONSerialization dataWithJSONObject:evilReceipt options:0 error:nil]
+               writeToFile:tapReceiptPath atomically:NO]);
+    SEC_CHECK(uninstall_find_cask(tapApp, @[prefix]) == nil);
+
+    // Changing the tap between scans changes the planned cask dictionary (caught by preflight).
+    NSDictionary *otherTapReceipt = @{@"source":@{@"tap":@"other/tap", @"version":@"1.0"},
+                                      @"uninstall_artifacts":@[@{@"app":@[@"TapTool.app"]}, @{@"zap":@[]}]};
+    SEC_CHECK([[NSJSONSerialization dataWithJSONObject:otherTapReceipt options:0 error:nil]
+               writeToFile:tapReceiptPath atomically:NO]);
+    NSDictionary *changedTapCask = uninstall_find_cask(tapApp, @[prefix]);
+    SEC_CHECK([changedTapCask[@"full_token"] isEqual:@"other/tap/tap-tool"] && ![changedTapCask isEqual:tapCask]);
+    SEC_CHECK([[NSJSONSerialization dataWithJSONObject:tapReceipt options:0 error:nil]
+               writeToFile:tapReceiptPath atomically:NO]);
+
+    // Two distinct casks claiming the same .app (same prefix or across prefixes) fail closed as nil.
+    NSString *prefix2 = [prefix stringByAppendingPathComponent:@"brew2"];
+    NSString *p2Stage = [prefix2 stringByAppendingPathComponent:@"Caskroom/tap-tool/1.0"];
+    NSString *p2Meta = [prefix2 stringByAppendingPathComponent:@"Caskroom/tap-tool/.metadata"];
+    NSString *p2History = [p2Meta stringByAppendingPathComponent:@"1.0/20261229/Casks"];
+    NSString *p2Brew = [prefix2 stringByAppendingPathComponent:@"bin/brew"];
+    for (NSString *d in @[p2Stage, p2History, p2Brew.stringByDeletingLastPathComponent]) {
+        SEC_CHECK([fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]);
+    }
+    SEC_CHECK([fm copyItemAtPath:exe toPath:p2Brew error:nil]);
+    NSDictionary *p2Files = @{[p2Meta stringByAppendingPathComponent:@"INSTALL_RECEIPT.json"]:otherTapReceipt,
+                              [p2Meta stringByAppendingPathComponent:@"config.json"]:config,
+                              [p2History stringByAppendingPathComponent:@"tap-tool.json"]:@{}};
+    for (NSString *path in p2Files) {
+        SEC_CHECK([[NSJSONSerialization dataWithJSONObject:p2Files[path] options:0 error:nil]
+                   writeToFile:path atomically:NO]);
+    }
+    SEC_CHECK([fm createSymbolicLinkAtPath:[p2Stage stringByAppendingPathComponent:@"TapTool.app"]
+                       withDestinationPath:tapApp error:nil]);
+    SEC_CHECK(uninstall_find_cask(tapApp, (@[prefix, prefix2])) == nil);
+
+    NSString *dupStage = [prefix stringByAppendingPathComponent:@"Caskroom/tap-tool-alt/1.0"];
+    NSString *dupMeta = [prefix stringByAppendingPathComponent:@"Caskroom/tap-tool-alt/.metadata"];
+    NSString *dupHistory = [dupMeta stringByAppendingPathComponent:@"1.0/20261229/Casks"];
+    for (NSString *d in @[dupStage, dupHistory]) {
+        SEC_CHECK([fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]);
+    }
+    NSDictionary *dupFiles = @{[dupMeta stringByAppendingPathComponent:@"INSTALL_RECEIPT.json"]:otherTapReceipt,
+                               [dupMeta stringByAppendingPathComponent:@"config.json"]:config,
+                               [dupHistory stringByAppendingPathComponent:@"tap-tool-alt.json"]:@{}};
+    for (NSString *path in dupFiles) {
+        SEC_CHECK([[NSJSONSerialization dataWithJSONObject:dupFiles[path] options:0 error:nil]
+                   writeToFile:path atomically:NO]);
+    }
+    SEC_CHECK([fm createSymbolicLinkAtPath:[dupStage stringByAppendingPathComponent:@"TapTool.app"]
+                       withDestinationPath:tapApp error:nil]);
+    SEC_CHECK(uninstall_find_cask(tapApp, @[prefix]) == nil);
 
     SBUninstallPlan *plan = [SBUninstallPlan new];
     plan.scan = 42;

@@ -189,11 +189,206 @@ static void test_long_meeting_urls_and_buffer_cap(void) {
     assert([tight hasSuffix:@"\n"]);
 }
 
+static NSString *fmt_date_in_tz(NSDate *d, NSTimeZone *tz) {
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    f.calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    f.timeZone = tz;
+    f.dateFormat = @"yyyy-MM-dd HH:mm Z";
+    return [f stringFromDate:d];
+}
+
+// #562: meeting links crossing or starting past the 160/320-byte location/notes preview caps are
+// promoted intact into the URL column instead of being clipped to a bare homepage or dropped.
+static void test_meeting_url_preserved_across_preview_caps(void) {
+    NSString *base = @"https://meet.google.com/";
+    NSString *roomA = @"https://meet.google.com/aaa-bbbb-ccc";
+    NSString *roomB = @"https://meet.google.com/xyz-abcd-efg";
+    NSString *locIntro = [@"" stringByPaddingToLength:(160u - base.length)
+                                           withString:@"Agenda: "
+                                      startingAtIndex:0];
+    NSString *notesIntro = [@"" stringByPaddingToLength:(320u - base.length)
+                                             withString:@"Agenda: "
+                                        startingAtIndex:0];
+
+    NSMutableString *out = [NSMutableString stringWithString:@"STATUS\tok\n"];
+    size_t out_bytes = (size_t)[out lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSUInteger count = 0;
+
+    // Location boundary (136-byte prefix + 24-byte base = 160 bytes).
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"Design", [locIntro stringByAppendingString:roomA], @"", @""));
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"Engineering", [locIntro stringByAppendingString:roomB], @"", @""));
+    // Same-title events whose distinct rooms sit past byte 160 stay distinct; mirror collapses.
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"Design", [locIntro stringByAppendingString:roomB], @"", @""));
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Personal", @"design", [locIntro stringByAppendingString:roomA], @"", @""));
+    assert(count == 3);
+
+    // Notes boundary (296-byte prefix + 24-byte base = 320 bytes).
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"NotesA", @"", @"", [notesIntro stringByAppendingString:roomA]));
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"NotesB", @"", @"", [notesIntro stringByAppendingString:roomB]));
+    assert(count == 5);
+
+    // Link starting well past 320 bytes, wrapped in punctuation, after a non-meeting URL and bare homepage.
+    NSString *farIntro = [@"" stringByPaddingToLength:380u withString:@"Note " startingAtIndex:0];
+    NSString *farNotes = [NSString stringWithFormat:@"https://example.com/doc https://meet.google.com/ %@ <%@>.",
+        farIntro, roomA];
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"Far", @"", @"", farNotes));
+
+    // Non-meeting event URL is still used for dedupe while the room link in notes is promoted.
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"DocSync", @"", @"https://example.com/doc1", [notesIntro stringByAppendingString:roomA]));
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"DocSync", @"", @"https://example.com/doc2", [notesIntro stringByAppendingString:roomA]));
+
+    // Existing meeting URL in the dedicated URL field takes precedence over location/notes.
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"Explicit", [locIntro stringByAppendingString:roomB], roomA, @""));
+
+    // Scheme-less Zoom and custom-scheme links past 320 bytes are promoted intact.
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"ZoomBare", @"", @"", [farIntro stringByAppendingString:@"zoom.us/j/123456789,"]));
+    assert(append_fixture(out, &out_bytes, sizeof(g_sched_buf), seen, &count,
+        @"Work", @"ZoomApp", @"", @"", [farIntro stringByAppendingString:@"zoommtg://zoom.us/join?confno=42"]));
+    assert(count == 11);
+
+    NSArray<NSString *> *rows = event_lines(out);
+    assert(rows.count == 11);
+    NSArray<NSString *> *r0 = [rows[0] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r1 = [rows[1] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r2 = [rows[2] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r3 = [rows[3] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r4 = [rows[4] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r5 = [rows[5] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r6 = [rows[6] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r7 = [rows[7] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r8 = [rows[8] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r9 = [rows[9] componentsSeparatedByString:@"\t"];
+    NSArray<NSString *> *r10 = [rows[10] componentsSeparatedByString:@"\t"];
+    assert(r0.count == 15 && [r0[9] lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == 160u);
+    assert([r0[9] hasSuffix:base] && [r0[10] isEqualToString:roomA]);
+    assert([r1[10] isEqualToString:roomB]);
+    assert([r2[10] isEqualToString:roomB]);
+    assert([r3[11] lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == 320u);
+    assert([r3[10] isEqualToString:roomA] && [r4[10] isEqualToString:roomB]);
+    assert([r5[10] isEqualToString:roomA]);
+    assert([r6[10] isEqualToString:roomA] && [r7[10] isEqualToString:roomA]);
+    assert([r8[10] isEqualToString:roomA]);
+    assert([r9[10] isEqualToString:@"zoom.us/j/123456789"]);
+    assert([r10[10] isEqualToString:@"zoommtg://zoom.us/join?confno=42"]);
+
+    // Bare provider homepages and empty schemes are never extracted as rooms.
+    NSArray<NSString *> *bare = @[
+        @"https://meet.google.com/", @"https://meet.google.com/?authuser=0",
+        @"https://meet.google.com/#top", @"https://g.co/meet/",
+        @"https://zoom.us/j/", @"https://teams.microsoft.com/",
+        @"https://facetime.apple.com/", @"facetime://", @"zoommtg://"
+    ];
+    for (NSString *s in bare) {
+        assert(switchblade_schedule_extract_meeting_url(s) == nil);
+    }
+    assert([switchblade_schedule_extract_meeting_url(@"https://facetime.apple.com/join#v=1")
+        isEqualToString:@"https://facetime.apple.com/join#v=1"]);
+}
+
+// #568: explicit wall-clock ranges resolve the requested local end time across DST transitions,
+// while fixed durations preserve elapsed seconds and all-day events stay midnight-to-midnight.
+static void test_draft_end_date_across_dst(void) {
+    NSTimeZone *berlin = [NSTimeZone timeZoneWithName:@"Europe/Berlin"];
+    assert(berlin != nil);
+
+    // Spring forward: 2027-03-28 (02:00 +0100 -> 03:00 +0200).
+    NSDate *spStart = switchblade_schedule_draft_start_date(2027, 3, 28, 1, 30, berlin);
+    assert([fmt_date_in_tz(spStart, berlin) isEqualToString:@"2027-03-28 01:30 +0100"]);
+    NSDate *spRange = switchblade_schedule_draft_end_date(spStart, 2027, 3, 28, 1, 30, 120, false, true, berlin);
+    assert([fmt_date_in_tz(spRange, berlin) isEqualToString:@"2027-03-28 03:30 +0200"]);
+    assert(llround([spRange timeIntervalSinceDate:spStart]) == 3600);
+    NSDate *spDur = switchblade_schedule_draft_end_date(spStart, 2027, 3, 28, 1, 30, 120, false, false, berlin);
+    assert([fmt_date_in_tz(spDur, berlin) isEqualToString:@"2027-03-28 04:30 +0200"]);
+    assert(llround([spDur timeIntervalSinceDate:spStart]) == 7200);
+    NSDate *spDay0 = switchblade_schedule_draft_start_date(2027, 3, 28, 0, 0, berlin);
+    NSDate *spDay1 = switchblade_schedule_draft_end_date(spDay0, 2027, 3, 28, 0, 0, 60, true, false, berlin);
+    assert([fmt_date_in_tz(spDay1, berlin) isEqualToString:@"2027-03-29 00:00 +0200"]);
+
+    // Fall back: 2027-10-31 (03:00 +0200 -> 02:00 +0100).
+    NSDate *faStart = switchblade_schedule_draft_start_date(2027, 10, 31, 1, 30, berlin);
+    assert([fmt_date_in_tz(faStart, berlin) isEqualToString:@"2027-10-31 01:30 +0200"]);
+    NSDate *faRange = switchblade_schedule_draft_end_date(faStart, 2027, 10, 31, 1, 30, 120, false, true, berlin);
+    assert([fmt_date_in_tz(faRange, berlin) isEqualToString:@"2027-10-31 03:30 +0100"]);
+    assert(llround([faRange timeIntervalSinceDate:faStart]) == 10800);
+    NSDate *faDur = switchblade_schedule_draft_end_date(faStart, 2027, 10, 31, 1, 30, 120, false, false, berlin);
+    assert([fmt_date_in_tz(faDur, berlin) isEqualToString:@"2027-10-31 02:30 +0100"]);
+    assert(llround([faDur timeIntervalSinceDate:faStart]) == 7200);
+    NSDate *faDay0 = switchblade_schedule_draft_start_date(2027, 10, 31, 0, 0, berlin);
+    NSDate *faDay1 = switchblade_schedule_draft_end_date(faDay0, 2027, 10, 31, 0, 0, 60, true, false, berlin);
+    assert([fmt_date_in_tz(faDay1, berlin) isEqualToString:@"2027-11-01 00:00 +0100"]);
+
+    // Control day (no transition): both forms end at 03:30 +0200.
+    NSDate *ctStart = switchblade_schedule_draft_start_date(2027, 3, 29, 1, 30, berlin);
+    NSDate *ctRange = switchblade_schedule_draft_end_date(ctStart, 2027, 3, 29, 1, 30, 120, false, true, berlin);
+    NSDate *ctDur = switchblade_schedule_draft_end_date(ctStart, 2027, 3, 29, 1, 30, 120, false, false, berlin);
+    assert([fmt_date_in_tz(ctRange, berlin) isEqualToString:@"2027-03-29 03:30 +0200"]);
+    assert([fmt_date_in_tz(ctDur, berlin) isEqualToString:@"2027-03-29 03:30 +0200"]);
+
+    // Month-boundary rollover for wall-clock end.
+    NSDate *roStart = switchblade_schedule_draft_start_date(2027, 3, 31, 23, 30, berlin);
+    NSDate *roEnd = switchblade_schedule_draft_end_date(roStart, 2027, 3, 31, 23, 30, 60, false, true, berlin);
+    assert([fmt_date_in_tz(roEnd, berlin) isEqualToString:@"2027-04-01 00:30 +0200"]);
+}
+
+// #569: Schedule search window counts local calendar days across DST transitions (no lost final hour).
+static void test_search_window_across_dst(void) {
+    NSTimeZone *berlin = [NSTimeZone timeZoneWithName:@"Europe/Berlin"];
+    assert(berlin != nil);
+    NSDate *s = nil, *e = nil;
+
+    // 1460-day max horizon starting in CEST and ending in CET (2028 is a leap year).
+    NSDate *mar29 = switchblade_schedule_draft_start_date(2027, 3, 29, 12, 0, berlin);
+    switchblade_schedule_search_window(mar29, 1460, berlin, &s, &e);
+    assert([fmt_date_in_tz(s, berlin) isEqualToString:@"2027-03-29 00:00 +0200"]);
+    assert([fmt_date_in_tz(e, berlin) isEqualToString:@"2031-03-28 00:00 +0100"]);
+    NSDate *lateEv = switchblade_schedule_draft_start_date(2031, 3, 27, 23, 30, berlin);
+    assert([lateEv compare:e] == NSOrderedAscending);
+
+    // Clamping above 1460 days matches 1460.
+    switchblade_schedule_search_window(mar29, 5000, berlin, &s, &e);
+    assert([fmt_date_in_tz(e, berlin) isEqualToString:@"2031-03-28 00:00 +0100"]);
+
+    // 90-day horizon (and default 0 -> 90) crossing autumn fall-back.
+    NSDate *sep1 = switchblade_schedule_draft_start_date(2027, 9, 1, 12, 0, berlin);
+    switchblade_schedule_search_window(sep1, 90, berlin, &s, &e);
+    assert([fmt_date_in_tz(s, berlin) isEqualToString:@"2027-09-01 00:00 +0200"]);
+    assert([fmt_date_in_tz(e, berlin) isEqualToString:@"2027-11-30 00:00 +0100"]);
+    switchblade_schedule_search_window(sep1, 0, berlin, &s, &e);
+    assert([fmt_date_in_tz(e, berlin) isEqualToString:@"2027-11-30 00:00 +0100"]);
+
+    // Control: both endpoints in CEST.
+    NSDate *apr1 = switchblade_schedule_draft_start_date(2027, 4, 1, 12, 0, berlin);
+    switchblade_schedule_search_window(apr1, 1460, berlin, &s, &e);
+    assert([fmt_date_in_tz(e, berlin) isEqualToString:@"2031-03-31 00:00 +0200"]);
+
+    // Spring-forward: CET -> CEST stays on 00:00 instead of overshooting to 01:00.
+    NSDate *jan1 = switchblade_schedule_draft_start_date(2027, 1, 1, 12, 0, berlin);
+    switchblade_schedule_search_window(jan1, 90, berlin, &s, &e);
+    assert([fmt_date_in_tz(s, berlin) isEqualToString:@"2027-01-01 00:00 +0100"]);
+    assert([fmt_date_in_tz(e, berlin) isEqualToString:@"2027-04-01 00:00 +0200"]);
+}
+
 int main(void) {
     @autoreleasepool {
         test_gregorian_draft_date();
         test_simultaneous_same_title_dedupe();
         test_long_meeting_urls_and_buffer_cap();
+        test_meeting_url_preserved_across_preview_caps();
+        test_draft_end_date_across_dst();
+        test_search_window_across_dst();
         printf("calendar_mac_test (%s): OK\n",
             [NSCalendar currentCalendar].calendarIdentifier.UTF8String);
     }
