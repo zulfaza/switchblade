@@ -12,6 +12,10 @@ pub enum DtRule {
     Egypt,
     Au,
     Nz,
+    Chile,
+    Cuba,
+    Lebanon,
+    Palestine,
 }
 
 pub struct DtZone {
@@ -189,7 +193,7 @@ priv fn dt_zone(word: str) -> Option<DtZone> {
         "new zealand" | "nz" | "auckland" | "wellington" => dt_zone_of("New Zealand", 43200, DtRule.Nz)
         "nzst" => dt_zone_of("NZST", 43200, DtRule.Fixed)
         "nzdt" => dt_zone_of("NZDT", 46800, DtRule.Fixed)
-        _ => dt_fixed_offset_zone(word)
+        _ => .Some(dt_fixed_offset_zone(word) ?? dt_place_zone(word) ?? return .None)
     }
 }
 
@@ -198,6 +202,12 @@ priv fn dt_nth_sunday(y: i64, m: u64, n: i64) -> i64 {
     let first: i64 = days_from_civil(y, m, 1)
     let wd: i64 = weekday_index(first).to_i64()
     first + dt_floor_mod(7 - wd, 7) + 7 * (n - 1)
+}
+
+/// The first occurrence of `target_wd` (0 = Sunday .. 6 = Saturday) in a month, as days since 1970-01-01.
+priv fn dt_first_weekday(y: i64, m: u64, target_wd: i64) -> i64 {
+    let first: i64 = days_from_civil(y, m, 1)
+    first + dt_floor_mod(target_wd - weekday_index(first).to_i64(), 7)
 }
 
 /// The last occurrence of `target_wd` (0 = Sunday .. 6 = Saturday) in month `m` (1..11), as days since 1970-01-01.
@@ -265,6 +275,39 @@ priv fn dt_nz_dst(std_s: i64, t: i64) -> bool {
     t < end || t >= start
 }
 
+/// Chile: daylight until the Sunday after the first Saturday of April 03:00 UTC, again from the Sunday
+/// after the first Saturday of September 04:00 UTC.
+priv fn dt_chile_dst(t: i64) -> bool {
+    let y: i64 = dt_year_at(t)
+    let end: i64 = (dt_first_weekday(y, 4, 6) + 1) * DT_DAY_S + 10800
+    let start: i64 = (dt_first_weekday(y, 9, 6) + 1) * DT_DAY_S + 14400
+    t < end || t >= start
+}
+
+/// Cuba: second Sunday of March 00:00 standard to first Sunday of November 01:00 daylight.
+priv fn dt_cuba_dst(std_s: i64, t: i64) -> bool {
+    let y: i64 = dt_year_at(t + std_s)
+    let start: i64 = dt_nth_sunday(y, 3, 2) * DT_DAY_S - std_s
+    let end: i64 = dt_nth_sunday(y, 11, 1) * DT_DAY_S + 3600 - (std_s + 3600)
+    t >= start && t < end
+}
+
+/// Lebanon: last Sunday of March 00:00 standard to last Sunday of October 00:00 daylight.
+priv fn dt_lebanon_dst(std_s: i64, t: i64) -> bool {
+    let y: i64 = dt_year_at(t + std_s)
+    let start: i64 = dt_last_sunday(y, 3) * DT_DAY_S - std_s
+    let end: i64 = dt_last_sunday(y, 10) * DT_DAY_S - (std_s + 3600)
+    t >= start && t < end
+}
+
+/// Palestine: the Saturday after the fourth Thursday of March 02:00 standard to that of October 02:00 daylight.
+priv fn dt_palestine_dst(std_s: i64, t: i64) -> bool {
+    let y: i64 = dt_year_at(t + std_s)
+    let start: i64 = (dt_first_weekday(y, 3, 4) + 23) * DT_DAY_S + 7200 - std_s
+    let end: i64 = (dt_first_weekday(y, 10, 4) + 23) * DT_DAY_S + 7200 - (std_s + 3600)
+    t >= start && t < end
+}
+
 /// The zone's UTC offset at a Unix second, daylight saving included.
 priv fn dt_offset_at(zone: DtZone, t: i64) -> i64 {
     let base: i64 = zone.std_offset_s
@@ -276,6 +319,10 @@ priv fn dt_offset_at(zone: DtZone, t: i64) -> i64 {
         DtRule.Egypt => dt_egypt_dst(base, t),
         DtRule.Au => dt_au_dst(base, t),
         DtRule.Nz => dt_nz_dst(base, t),
+        DtRule.Chile => dt_chile_dst(t),
+        DtRule.Cuba => dt_cuba_dst(base, t),
+        DtRule.Lebanon => dt_lebanon_dst(base, t),
+        DtRule.Palestine => dt_palestine_dst(base, t),
     }
     if summer { base + 3600 } else { base }
 }
@@ -289,6 +336,11 @@ priv fn dt_world_clock_place(q: str) -> Option<str> {
     if dt_suffix(clean, "current time in ") is .Some(p) { return Option<str>.Some(p) }
     if dt_suffix(clean, "what time is it in ") is .Some(p) { return Option<str>.Some(p) }
     if dt_suffix(clean, "what time in ") is .Some(p) { return Option<str>.Some(p) }
+    if dt_suffix(clean, "timezone in ") is .Some(p) { return Option<str>.Some(p) }
+    if dt_suffix(clean, "time zone in ") is .Some(p) { return Option<str>.Some(p) }
+    for tail in [" timezone", " time zone"] {
+        if clean.ends_with(tail) { return Option<str>.Some(std.text.trim(clean[0..clean.len() - tail.len()])) }
+    }
     if clean.len() > 5 && std.text.ends_with(clean, " time") {
         let p = std.text.trim(clean[0..clean.len() - 5])
         if p.len() > 0 { return Option<str>.Some(p) }
@@ -299,7 +351,7 @@ priv fn dt_world_clock_place(q: str) -> Option<str> {
 /// "time in <place>", "now in <place>", "<place> time": current time there, offset, and distance from local.
 priv fn dt_eval_world_clock(q: str, now_s: i64, local_offset_s: i64) -> Option<DateTimeAnswer> {
     let name = dt_world_clock_place(q) ?? return Option<DateTimeAnswer>.None
-    let z = dt_zone(name) ?? return Option<DateTimeAnswer>.None
+    let z = if dt_ends_with_time(q) { dt_zone(name) } else { dt_zone_or_airport(name) } ?? return Option<DateTimeAnswer>.None
     let offset: i64 = dt_offset_at(z, now_s)
     let local: i64 = now_s + offset
     let day: i64 = dt_floor_div(local, DT_DAY_S)
@@ -389,8 +441,8 @@ priv fn dt_split_zones(rest: str) -> Option<DtZonePair> {
         if sep > 0 {
             let a_raw: str = rest[0..p].clone()
             let b_raw: str = rest[p + sep..rest.len()].clone()
-            let a: Option<DtZone> = dt_zone(std.text.trim(a_raw))
-            let b: Option<DtZone> = dt_zone(std.text.trim(b_raw))
+            let a: Option<DtZone> = dt_zone_or_airport(std.text.trim(a_raw))
+            let b: Option<DtZone> = dt_zone_or_airport(std.text.trim(b_raw))
             if a is .Some(from) {
                 if b is .Some(to) {
                     found = Option<DtZonePair>.Some(DtZonePair { from, to })
@@ -405,7 +457,7 @@ priv fn dt_split_zones(rest: str) -> Option<DtZonePair> {
 
 priv fn dt_local_convert_target(tail_q: str) -> Option<DtZone> {
     let target = dt_suffix(tail_q, "in ") ?? dt_suffix(tail_q, "to ") ?? dt_suffix(tail_q, "as ") ?? dt_suffix(tail_q, "->") ?? return .None
-    dt_zone(std.text.trim(target))
+    dt_zone_or_airport(std.text.trim(target))
 }
 
 /// UTC probe instant (`wall - local_offset_s`) for an implicit-local zone conversion such as
