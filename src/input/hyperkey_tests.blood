@@ -82,16 +82,18 @@ test "editor rows flip switches, step the key and quick press both ways with wra
     assert HYPERKEY_ROW_COUNT == 4
     assert HyperkeyRow.from_ix(0) == HyperkeyRow.Enabled && HyperkeyRow.from_ix(3) == HyperkeyRow.Quick && HyperkeyRow.from_ix(9) == HyperkeyRow.Quick
     assert !HyperkeyRow.Enabled.cycles() && HyperkeyRow.Key.cycles() && !HyperkeyRow.Shift.cycles() && HyperkeyRow.Quick.cycles()
-    let on = hyperkey_apply_row(c, HyperkeyRow.Enabled, false)
+    let on = hyperkey_apply_row_for(c, HyperkeyRow.Enabled, false, Platform.MacOS)
     assert on.enabled && hyperkey_change_toast(on, HyperkeyRow.Enabled) == "Hyperkey on · Caps Lock → ${hk_star()}"
     assert hyperkey_change_toast(c, HyperkeyRow.Enabled) == "Hyperkey off · Caps Lock restored"
-    assert hyperkey_apply_row(c, HyperkeyRow.Key, true).key == HyperkeyKey.RightCmd
-    assert hyperkey_apply_row(c, HyperkeyRow.Key, false).key == HyperkeyKey.RightOpt
-    assert HyperkeyKey.RightOpt.step(true) == HyperkeyKey.CapsLock && HyperkeyKey.RightCmd.step(false) == HyperkeyKey.CapsLock
-    let sh = hyperkey_apply_row(c, HyperkeyRow.Shift, true)
+    assert hyperkey_apply_row_for(c, HyperkeyRow.Key, true, Platform.MacOS).key == HyperkeyKey.RightCmd
+    assert hyperkey_apply_row_for(c, HyperkeyRow.Key, false, Platform.MacOS).key == HyperkeyKey.LeftShift
+    assert HyperkeyKey.RightOpt.step_for(true, Platform.MacOS) == HyperkeyKey.RightCtrl && HyperkeyKey.LeftShift.step_for(true, Platform.MacOS) == HyperkeyKey.CapsLock
+    assert HyperkeyKey.RightOpt.step_for(true, Platform.Windows) == HyperkeyKey.CapsLock && HyperkeyKey.CapsLock.step_for(false, Platform.Windows) == HyperkeyKey.RightOpt
+    assert HyperkeyKey.LeftCmd.label_for(Platform.Windows) == "Caps Lock"
+    let sh = hyperkey_apply_row_for(c, HyperkeyRow.Shift, true, Platform.MacOS)
     assert sh.shift && hyperkey_change_toast(sh, HyperkeyRow.Shift) == "Hyper is ${hk_star()}⇧ (⌃⌥⌘⇧)"
-    assert hyperkey_apply_row(c, HyperkeyRow.Quick, true).quick == HyperkeyQuick.Escape
-    assert hyperkey_apply_row(c, HyperkeyRow.Quick, false).quick == HyperkeyQuick.Summon
+    assert hyperkey_apply_row_for(c, HyperkeyRow.Quick, true, Platform.MacOS).quick == HyperkeyQuick.Escape
+    assert hyperkey_apply_row_for(c, HyperkeyRow.Quick, false, Platform.MacOS).quick == HyperkeyQuick.Summon
     assert HyperkeyQuick.CapsLock.step(true) == HyperkeyQuick.Summon && HyperkeyQuick.Summon.step(true) == HyperkeyQuick.Nothing
     assert HyperkeyQuick.Summon.step(false) == HyperkeyQuick.CapsLock && HyperkeyQuick.Escape.step(false) == HyperkeyQuick.Nothing
     assert HyperkeyQuick.CapsLock.step_for(true, Platform.Windows) == HyperkeyQuick.Nothing
@@ -432,6 +434,54 @@ test "Hyperkey distinguishes a persisted request from an active mapping, retries
             app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 20)
             assert !st.overrides.hyperkey.enabled && settings_snapshot(st).hyperkey == "Off"
         }
+    }
+}
+
+test "every sided modifier can be the Hyper key: it saves, maps to F18 and fits the host config bits" {
+    let usages: Vec<u64> = [0x39, 0xE7, 0xE6, 0xE4, 0xE5, 0xE3, 0xE2, 0xE0, 0xE1]
+    assert hyperkey_key_slugs(Platform.MacOS) == ["caps", "rcmd", "ropt", "rctrl", "rshift", "lcmd", "lopt", "lctrl", "lshift"]
+    assert hyperkey_key_slugs(Platform.Windows) == ["caps", "rcmd", "ropt"]
+    let k = HyperkeyKey.CapsLock
+    for i: u64 in 0..usages.len() {
+        let c = HyperkeyConfig { enabled: true, key: k }
+        assert HyperkeyConfig.decode(c.encode()).key == k
+        let remap = hyperkey_remap(c, "(null)", false)
+        assert hyperkey_parse_mappings(remap.apply) == [HidKeyMapping { src: 0x0007_0000_0000 + usages[i], dst: HID_USAGE_F18 }]
+        assert hyperkey_parse_mappings(hyperkey_remap(c, remap.apply, false).restore).len() == 0
+        assert (hyperkey_host_bits(c) & switchblade_host.HYPERKEY_POLL) == 0 && (hyperkey_host_bits(c) >> switchblade_host.HYPERKEY_KEY_OFFSET) == i
+        k = k.step_for(true, Platform.MacOS)
+    }
+    assert k == HyperkeyKey.CapsLock
+}
+
+test "Include Shift moves the recorded Hyper shortcuts, and a taken chord keeps both and is reported" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = hk_state()
+        st.overrides = OverrideStore.new()
+        st.overrides.hyperkey = HyperkeyConfig { enabled: true }
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", 14, MOD_HYPER, "${hk_star()}E")
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:timers", 17, MOD_CMD | MOD_ALT, "⌥⌘T")
+        st.overrides.summon_hotkey = SummonHotkey.Custom { mac_keycode: 49, mods: MOD_HYPER }
+        st.panel.active_summon_hotkey = st.overrides.summon_hotkey
+        app_hyperkey_change(mut st, host, 2, true, 100)
+        assert OverrideStore.get_hotkey(st.overrides, "cmd:emoji") is .Some(moved) && moved.mods == MOD_HYPER | MOD_SHIFT && moved.label == "${hk_star()}⇧E"
+        assert OverrideStore.get_hotkey(st.overrides, "cmd:timers") is .Some(plain) && plain.label == "⌥⌘T"
+        assert st.overrides.summon_hotkey == SummonHotkey.Custom { mac_keycode: 49, mods: MOD_HYPER | MOD_SHIFT }
+        assert st.panel.active_summon_hotkey == st.overrides.summon_hotkey
+        assert st.overlay.toast == "Hyper is ${hk_star()}⇧ (⌃⌥⌘⇧)"
+
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:audio", 14, MOD_HYPER, "${hk_star()}E")
+        app_hyperkey_change(mut st, host, 2, true, 200)
+        assert OverrideStore.get_hotkey(st.overrides, "cmd:emoji") is .Some(kept) && kept.label == "${hk_star()}⇧E"
+        assert OverrideStore.get_hotkey(st.overrides, "cmd:audio") is .Some(other) && other.label == "${hk_star()}E"
+        assert OverrideStore.kept_hyper_hotkeys(st.overrides) == ["cmd:emoji"]
+        assert st.overlay.toast.ends_with("keeps its old shortcut: the new one is in use")
+        assert st.overrides.summon_hotkey == SummonHotkey.Custom { mac_keycode: 49, mods: MOD_HYPER }
+
+        st.overrides.hyperkey = HyperkeyConfig {}
+        app_hyperkey_change(mut st, host, 2, true, 300)
+        assert OverrideStore.get_hotkey(st.overrides, "cmd:audio") is .Some(off) && off.label == "${hk_star()}E"
     }
 }
 

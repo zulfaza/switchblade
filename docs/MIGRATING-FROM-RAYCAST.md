@@ -448,6 +448,9 @@ report the selected remap. If it says **Not active**, check the message under Qu
 **⌘R** to retry after granting access or reconnecting a keyboard, or **Turn Off** to cancel the
 saved request. Switchblade also rechecks automatically. Disabling or quitting restores the original
 mapping; after a crash, the next launch checks the undo before applying your saved choice.
+The key can be Caps Lock or any left or right modifier (Windows: Caps Lock, Right Ctrl, Right Alt).
+While Hyperkey is on, a change of **Include ⇧** also changes the shortcuts recorded with it. If the
+new chord is in use, both shortcuts keep their chords and Switchblade tells you which one stayed.
 
 Example rows:
 
