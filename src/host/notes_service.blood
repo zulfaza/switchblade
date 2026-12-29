@@ -1,0 +1,67 @@
+/// Swappable native side of Notes: the system Trash and the folder picker.
+/// Callers depend on `Notes` so demo/headless runs and tests never reach the user's Trash.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum NoteTrash {
+    Moved
+    Failed
+    Unavailable
+}
+
+@derive(Eq)
+pub enum NoteFolderPick {
+    Folder { path: str }
+    Cancelled
+    Unavailable
+}
+
+/// Trash moves and the notes folder picker.
+pub service Notes {
+    /// Move the plain file at `path` to the system Trash, never deleting it.
+    fn trash(path: str) -> NoteTrash
+    /// Ask for a folder in a modal system panel.
+    fn pick_folder(host: HostHandle) -> NoteFolderPick
+}
+
+/// `Notes` on the native `DesktopHost` bridge.
+pub layer Notes.Live: Notes needs { switchblade_host.DesktopHost } {
+    fn trash(path: str) -> NoteTrash {
+        let b = std.bytes.of_str(path)
+        let rc = switchblade_host.DesktopHost.notes_trash(b.view_of())
+        if rc > 0 { NoteTrash.Moved } else if rc == 0 { NoteTrash.Failed } else { NoteTrash.Unavailable }
+    }
+
+    fn pick_folder(host: HostHandle) -> NoteFolderPick {
+        let cap: u64 = 4096
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let n = {
+            let dst: [u8] = buf.slice_mut(0, cap)
+            switchblade_host.DesktopHost.notes_pick_folder(host.raw, mut dst)
+        }
+        if n < 0 { return NoteFolderPick.Unavailable }
+        if n == 0 { return NoteFolderPick.Cancelled }
+        NoteFolderPick.Folder { path: host_bytes_to_str(buf.view_of(), n.to_u64(), true) }
+    }
+}
+
+/// Demo `Notes` layer: the Trash is a `notes-trash` folder beside the isolated notes folder.
+pub layer Notes.Demo: Notes needs { std.sys.Fs } {
+    fn trash(path: str) -> NoteTrash {
+        let dir = path_parent_dir(path)
+        let bin = "${path_parent_dir(dir)}/notes-trash"
+        try {
+            std.sys.Fs.make_dir_all(bin)?
+            std.sys.Fs.rename(path, "$bin/${path[(dir.len() + 1)..path.len()]}")?
+            NoteTrash.Moved
+        } catch { std.sys.IoError { .. } => NoteTrash.Failed }
+    }
+
+    fn pick_folder(host: HostHandle) -> NoteFolderPick { let _ = host; NoteFolderPick.Unavailable }
+}
+
+/// `Notes` without a native side: every action reports that it is unavailable.
+pub layer Notes.None: Notes {
+    fn trash(path: str) -> NoteTrash { let _ = path; NoteTrash.Unavailable }
+    fn pick_folder(host: HostHandle) -> NoteFolderPick { let _ = host; NoteFolderPick.Unavailable }
+}

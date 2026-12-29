@@ -115,3 +115,101 @@ test "config writes refuse dangling symlinks, symlink loops, directory targets, 
         }
     }
 }
+priv fn notes_test_titles(folder: NoteFolder) -> Vec<str> needs { std.sys.Fs } {
+    match note_list(folder) {
+        .Ok(l) => { l.notes.map(|n: Note| -> str { n.title.clone() }) }
+        .Err(f) => [f.message()]
+    }
+}
+
+test "notes are private files with safe, unique names" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("notes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let home = resolve_store_home("/Users/demo", t.path())
+        let folder = note_folder(home, "/Users/demo", "")
+        assert folder == NoteFolder.AppData { path: "${t.path()}/share/notes" }
+        assert notes_test_titles(folder).len() == 0 && !std.sys.Fs.exists(folder.path())?
+
+        assert note_create(folder, "", "one") is .Ok("Untitled")
+        assert note_create(folder, "  ", "two") is .Ok("Untitled 2")
+        assert note_create(folder, " Café ☕️ plan ", "three") is .Ok("Café ☕️ plan")
+        assert note_create(folder, "UNTITLED", "") is .Err(NoteFault.Exists { .. })
+        if !std.os.windows() {
+            assert (std.sys.Fs.lstat(folder.path())?.mode & 511u16) == 448u16
+            assert (std.sys.Fs.lstat("${folder.path()}/Untitled.md")?.mode & 511u16) == 384u16
+        }
+        for bad in ["../out", "a/b", "a\\b", "a:b", ".hidden", "ends.", "CON", "com1.txt", "x\ny", "ab\u{202e}dm", std.text.repeat("é", 101)] {
+            assert note_create(folder, bad, "x") is .Err(NoteFault.BadTitle { .. })
+            assert note_rename(folder, "Untitled", bad) is .Err(NoteFault.BadTitle { .. })
+        }
+        assert note_read(folder, "../notes/Untitled") is .Err(NoteFault.BadTitle { .. })
+        assert note_create(folder, std.text.repeat("é", 100), "long") is .Ok(_)
+        assert note_create(folder, "big", std.text.repeat("x", NOTE_MAX_BYTES + 1)) is .Err(NoteFault.TooLarge)
+
+        assert note_rename(folder, "Untitled 2", "untitled") is .Err(NoteFault.Exists { .. })
+        assert note_rename(folder, "Untitled 2", "untitled 2") is .Ok("untitled 2")
+        assert note_rename(folder, "untitled 2", "Second") is .Ok("Second")
+        assert note_rename(folder, "gone", "x") is .Err(NoteFault.Missing { .. })
+        let titles = notes_test_titles(folder)
+        assert titles.len() == 4 && titles.contains("Untitled") && titles.contains("Second") && !titles.contains("untitled 2")
+        for e in std.sys.Fs.list(folder.path())? { assert !e.name.starts_with(".") }
+    }
+}
+
+test "a note another program changed keeps both versions" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("notes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let folder = note_folder("/Users/demo", "/Users/demo", t.path())
+        assert folder is NoteFolder.Chosen { .. }
+        let mode = std.sys.Fs.lstat(t.path())?.mode
+        let file = "${t.path()}/Plan.md"
+        assert note_create(folder, "Plan", "v1") is .Ok(_)
+        let first = match note_read(folder, "Plan") { .Ok(n) => n, .Err(_) => NoteText { text: "", rev: 0 } }
+        assert first.text == "v1"
+        let second = match note_write(folder, "Plan", "v2", NoteBase.Rev { rev: first.rev }) { .Ok(NoteSaved.Saved { rev }) => rev, _ => 0 }
+        assert second != 0 && std.sys.Fs.read_text(file)? == "v2"
+
+        std.sys.Fs.write(file, std.bytes.of_str("theirs"))?
+        match note_write(folder, "Plan", "mine", NoteBase.Rev { rev: second }) {
+            .Ok(NoteSaved.KeptBoth { title, rev }) => {
+                assert title == "Plan (conflict)"
+                assert note_write(folder, title, "mine, longer", NoteBase.Rev { rev }) is .Ok(NoteSaved.Saved { .. })
+            }
+            _ => assert false
+        }
+        assert std.sys.Fs.read_text(file)? == "theirs" && std.sys.Fs.read_text("${t.path()}/Plan (conflict).md")? == "mine, longer"
+
+        std.sys.Fs.remove(file)?
+        assert note_write(folder, "Plan", "back", NoteBase.Rev { rev: second }) is .Ok(NoteSaved.Saved { .. })
+        assert std.sys.Fs.read_text(file)? == "back" && std.sys.Fs.lstat(t.path())?.mode == mode
+        assert note_dir(note_folder("/Users/demo", "/Users/demo", "${t.path()}/missing/notes")) is .Err(NoteFault.NoFolder { .. })
+    }
+}
+
+test "notes never follow a symlink and only leave through the Trash" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host } {
+        provide { Notes.Demo } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let root = "${t.path()}/notes"
+            let folder = NoteFolder.Chosen { path: root.clone() }
+            assert note_create(folder, "Keep", "k") is .Ok(_)
+            std.sys.Fs.write("${t.path()}/secret.md", std.bytes.of_str("secret"))?
+            std.sys.Fs.symlink("${t.path()}/secret.md", "$root/Link.md")?
+            std.sys.Fs.make_dir_all("$root/Folder.md")?
+            std.sys.Fs.write("$root/bytes.md", [255, 254, 0])?
+            let titles = notes_test_titles(folder)
+            assert titles.len() == 2 && titles.contains("Keep") && titles.contains("bytes")
+            assert note_read(folder, "Link") is .Err(NoteFault.NotPlain { .. }) && note_read(folder, "bytes") is .Err(NoteFault.NotPlain { .. })
+            assert note_write(folder, "Link", "x", NoteBase.Latest) is .Err(NoteFault.NotPlain { .. })
+            assert note_rename(folder, "Link", "Other") is .Err(NoteFault.NotPlain { .. }) && note_trash(folder, "Link") is .Err(NoteFault.NotPlain { .. })
+            assert std.sys.Fs.read_text("${t.path()}/secret.md")? == "secret"
+            assert note_trash(folder, "Keep") is .Ok(_) && note_read(folder, "Keep") is .Err(NoteFault.Missing { .. })
+            assert std.sys.Fs.read_text("${t.path()}/notes-trash/Keep.md")? == "k"
+            provide { Notes.None } { assert note_trash(folder, "bytes") is .Err(NoteFault.TrashUnavailable) }
+        }
+    }
+}

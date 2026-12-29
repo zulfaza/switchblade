@@ -331,6 +331,10 @@ uint64_t switchblade_mac_quicklook(uint64_t host, const uint8_t *path, uint64_t 
 uint64_t switchblade_mac_pick_color(uint64_t host);
 int64_t  switchblade_mac_pick_import(uint64_t host, uint8_t *buf, uint64_t cap);
 
+// Notes: system Trash and folder picker (-1 = unavailable on this platform).
+int64_t  switchblade_mac_notes_trash(const uint8_t *path, uint64_t len);
+int64_t  switchblade_mac_notes_pick_folder(uint64_t host, uint8_t *buf, uint64_t cap);
+
 // Script commands & Tier 0 extensions.
 uint64_t switchblade_mac_scan_scripts(const uint8_t *dir, uint64_t dir_len, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_run_script(uint64_t host, const uint8_t *path, uint64_t path_len, uint64_t mode_code, const uint8_t *arg, uint64_t arg_len, const uint8_t *stdin_text, uint64_t stdin_len, const uint8_t *cwd, uint64_t cwd_len, const uint8_t *sel, uint64_t sel_len);
