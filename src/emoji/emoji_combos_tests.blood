@@ -288,3 +288,92 @@ test "⌘E gives an emoji own keywords that Emoji search and :shortcodes find un
         }
     }
 }
+
+test "a skin tone gives the recommended sequence for one person, two people and ZWJ emoji, and leaves the rest alone" {
+    let medium = EmojiTone.Same { tone: SkinTone.Medium }
+    let mixed = EmojiTone.Pair { first: SkinTone.Light, second: SkinTone.Dark }
+    for (glyph, same, pair) in [
+        ("👍", "👍🏽", "👍🏻"),
+        ("☝️", "☝🏽", "☝🏻"),
+        ("👩‍🚀", "👩🏽‍🚀", "👩🏻‍🚀"),
+        ("🕵️‍♂️", "🕵🏽‍♂️", "🕵🏻‍♂️"),
+        ("🏃‍♀️‍➡️", "🏃🏽‍♀️‍➡️", "🏃🏻‍♀️‍➡️"),
+        ("🤝", "🤝🏽", "🫱🏻‍🫲🏿"),
+        ("👭", "👭🏽", "👩🏻‍🤝‍👩🏿"),
+        ("👫", "👫🏽", "👩🏻‍🤝‍👨🏿"),
+        ("👨‍🤝‍👨", "👬🏽", "👨🏻‍🤝‍👨🏿"),
+        ("🧑‍🤝‍🧑", "🧑🏽‍🤝‍🧑🏽", "🧑🏻‍🤝‍🧑🏿"),
+        ("💑", "💑🏽", "🧑🏻‍❤️‍🧑🏿"),
+        ("💏", "💏🏽", "🧑🏻‍❤️‍💋‍🧑🏿"),
+        ("👩‍❤️‍👨", "👩🏽‍❤️‍👨🏽", "👩🏻‍❤️‍👨🏿"),
+        ("👩‍❤️‍💋‍👩", "👩🏽‍❤️‍💋‍👩🏽", "👩🏻‍❤️‍💋‍👩🏿"),
+        ("🧑‍🧑‍🧒", "🧑‍🧑‍🧒", "🧑‍🧑‍🧒"),
+        ("👪", "👪", "👪"),
+        ("🔥", "🔥", "🔥"),
+        ("❤️", "❤️", "❤️"),
+        ("🇮🇩", "🇮🇩", "🇮🇩"),
+        ("→", "→", "→"),
+    ] {
+        assert emoji_with_tone(glyph, EmojiTone.Untoned) == glyph
+        assert emoji_with_tone(glyph, medium) == same
+        assert emoji_with_tone(glyph, mixed) == pair
+    }
+}
+
+test "tone choices survive TSV, drop bad rows, and need no row when they match the default" {
+    let dark = EmojiTone.Same { tone: SkinTone.Dark }
+    let st = EmojiToneStore {}
+    EmojiToneStore.put(mut st, "👍", dark, EmojiTone.Untoned)
+    EmojiToneStore.put(mut st, "👭", EmojiTone.Pair { first: SkinTone.MediumLight, second: SkinTone.MediumDark }, EmojiTone.Untoned)
+    let back = EmojiToneStore.decode_tsv(EmojiToneStore.encode_tsv(st))
+    assert back.items.len() == 2 && EmojiToneStore.tone_for(back, "👍", EmojiTone.Untoned) == dark
+    assert EmojiToneStore.tone_for(back, "👭", dark) == EmojiTone.Pair { first: SkinTone.MediumLight, second: SkinTone.MediumDark }
+    assert EmojiToneStore.tone_for(back, "👋", dark) == dark
+    EmojiToneStore.put(mut back, "👍", EmojiTone.Untoned, EmojiTone.Untoned)
+    assert back.items.len() == 1
+    let hand = EmojiToneStore.decode_tsv("SWITCHBLADE_EMOJI_TONES_V1\n# mine\n👍\tgreen\n🔥\tdark\n👋\tnone\r\n👫\tdark+dark\n👫\tlight+\n")
+    assert hand.items.len() == 2 && hand.items[0].tone == EmojiTone.Untoned && hand.items[1].tone == dark
+}
+
+test "⌘T tones the selected emoji for the tile, copy, combos and recents, and the default tone fills in the others" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ec_launcher()
+            let tone_key: u32 = 't'
+            ec_search(mut st, host, "thumbs up")
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD, 100)
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD, 110)
+            assert ec_find(ec_snapshot(mut vs, st), "emoji:0") is .Some(UiElement { value: "👍🏼", .. })
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD | MOD_SHIFT, 120)
+            assert st.overlay.toast == "👍 has one person" && st.catalog.emoji_tones.items.len() == 1
+
+            app_exec_emoji_action(mut st, host, RowActionKind.CopyResult, 130)
+            assert UsageStore.global_score(st.catalog.usage, emoji_usage_key("👍"), now_epoch_s()) > 0.0
+            ec_search(mut st, host, "")
+            assert row_from_emoji(st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx]).copy_text == "👍🏼"
+            ec_search(mut st, host, "thumbs up")
+            app_exec_emoji_action(mut st, host, RowActionKind.AddToEmojiCombo, 140)
+            assert EmojiDraftState.glyphs(st.overlay.combo_draft) == "👍🏼"
+            app_emoji_combo_editor_reset(mut st)
+
+            ec_search(mut st, host, "two women holding hands")
+            assert ec_hit_glyph(st, 0) == "👭"
+            app_exec_emoji_action(mut st, host, RowActionKind.NextEmojiTone, 150)
+            app_exec_emoji_action(mut st, host, RowActionKind.NextEmojiToneSecond, 160)
+            assert st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx].shown == "👩🏻‍🤝‍👩🏼"
+
+            app_step_emoji_tone(mut st, host, false, 170)
+            assert st.overrides.emoji_tone == Option<SkinTone>.Some(SkinTone.Dark)
+            assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides)).emoji_tone == st.overrides.emoji_tone
+            ec_search(mut st, host, "waving hand")
+            assert row_from_emoji(st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx]).copy_text == "👋🏿"
+            ec_search(mut st, host, "thumbs up")
+            assert row_from_emoji(st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx]).copy_text == "👍🏼"
+            ec_search(mut st, host, "fire")
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD, 180)
+            assert st.overlay.toast == "🔥 has no skin tones"
+        }
+    }
+}
