@@ -1,6 +1,35 @@
 /// Regression tests for `⌃Space` (#287) and custom recorded Summon Hotkeys (#329).
 namespace switchblade
 
+/// Test-only `Input` layer that accepts only `MOD_CMD` + Space (`⌘Space` / `Ctrl+Space`).
+priv layer Input.SummonCmdOnly: Input {
+    fn register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool { let _ = host; let _ = keycode; let _ = mods; let _ = hotkey_id; true }
+    fn unregister_hotkey(host: HostHandle, hotkey_id: u64) { let _ = host; let _ = hotkey_id }
+    fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool { let _ = host; keycode == KEYCODE_SPACE && mods == MOD_CMD }
+    fn unregister_summon_hotkey(host: HostHandle) { let _ = host }
+    fn hotkey_recorder(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
+    fn hyperkey_read_mapping(host: HostHandle) -> str { let _ = host; "" }
+    fn hyperkey_set(host: HostHandle, c: HyperkeyConfig, remap: HyperkeyRemap, marker: str, poll: bool) -> HyperkeyStatus { let _ = host; let _ = c; let _ = remap; let _ = marker; let _ = poll; HyperkeyStatus.Off }
+    fn spotlight_cmd_space_active() -> bool { false }
+    fn set_spotlight_cmd_space(enabled: bool) -> bool { let _ = enabled; true }
+    fn open_keyboard_shortcuts() { () }
+    fn ax_is_trusted() -> bool { true }
+    fn open_accessibility_settings() { () }
+    fn ax_read_context(host: HostHandle) -> str { let _ = host; "" }
+    fn permissions_status() -> u64 { 0 }
+    fn request_permission(host: HostHandle, kind: PermissionKind) { let _ = host; let _ = kind }
+    fn snippets_sync(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; true }
+    fn snippets_pending(host: HostHandle) -> bool { let _ = host; false }
+    fn snippets_take(host: HostHandle, mut buf: [u8]) -> u64 { let _ = host; let _ = buf.len(); 0 }
+    fn snippets_apply(host: HostHandle, text: str, cursor_back: u64) -> bool { let _ = host; let _ = text; let _ = cursor_back; true }
+    fn ai_capture_selection(host: HostHandle) -> u64 { let _ = host; 0 }
+    fn ai_pin_target(host: HostHandle) -> bool { let _ = host; true }
+    fn ai_paste_back(host: HostHandle, text: str) -> bool { let _ = host; let _ = text; true }
+    fn menu_items_request(host: HostHandle, reuse: u64, prefetch: bool) -> str { let _ = host; let _ = reuse; let _ = prefetch; "" }
+    fn menu_items_read(host: HostHandle) -> str { let _ = host; "" }
+    fn menu_items_press(host: HostHandle, pid: u64, spec: str) -> bool { let _ = host; let _ = pid; let _ = spec; true }
+}
+
 /// Test-only `Input` layer that accepts only `⌥Space` and rejects every other summon chord.
 priv layer Input.OptOnly: Input {
     fn register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool { let _ = host; let _ = keycode; let _ = mods; let _ = hotkey_id; true }
@@ -244,6 +273,104 @@ test "live Summon Hotkey recorder rolls back and does not save when registration
             assert st.panel.active_summon_hotkey == want && st.overrides.summon_hotkey == want
             let reloaded = OverrideStore.decode_tsv(host_read_config_text(home, "overrides.tsv"))
             assert reloaded.summon_hotkey == want
+        }
+    }
+}
+
+test "Linux summon hotkey parses, labels, registers with fallback, and reports unbound honestly" {
+    assert startup_summon_pref(Platform.Linux, SummonHotkey.Auto) == SummonHotkey.OptSpace
+    assert summon_resolve_target(Platform.Linux, SummonHotkey.Auto, false) == SummonHotkey.OptSpace
+    assert parse_summon_hotkey("alt+space", Platform.Linux) == .Some(SummonHotkey.OptSpace)
+    assert parse_summon_hotkey("ctrl+space", Platform.Linux) == .Some(SummonHotkey.CmdSpace)
+    assert parse_summon_hotkey("super+space", Platform.Linux) == .Some(SummonHotkey.CtrlSpace)
+    assert parse_summon_hotkey("super+alt+k", Platform.Linux) == .Some(SummonHotkey.Custom { mac_keycode: 40, mods: MOD_CTRL | MOD_ALT })
+
+    assert summon_hotkey_display_label(Platform.Linux, SummonHotkey.OptSpace) == "Alt+Space"
+    assert summon_hotkey_display_label(Platform.Linux, SummonHotkey.CmdSpace) == "Ctrl+Space"
+    assert summon_hotkey_display_label(Platform.Linux, SummonHotkey.CtrlSpace) == "Super+Space"
+    assert summon_hotkey_display_label(Platform.Linux, SummonHotkey.Custom { mac_keycode: 40, mods: MOD_CTRL | MOD_ALT }) == "Super+Alt+K"
+    assert summon_hotkey_display_label(Platform.Linux, SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CMD | MOD_SHIFT }) == "Ctrl+Shift+Space"
+    assert summon_hotkey_compact_label(Platform.Linux, SummonHotkey.CtrlSpace) == "Super+Space"
+    assert summon_hotkey_boot_label(Platform.Linux, SummonHotkey.OptSpace) == "Alt+Space"
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let opts = CliOptions {}
+        let (def_hk, def_note) = register_preferred_hotkey(host, Platform.Linux, opts, SummonHotkey.Auto, false)
+        assert def_hk == SummonHotkey.OptSpace && def_note == "Alt+Space"
+
+        let (sup_hk, sup_note) = register_preferred_hotkey(host, Platform.Linux, opts, SummonHotkey.CtrlSpace, false)
+        assert sup_hk == SummonHotkey.CtrlSpace && sup_note == "Super+Space"
+
+        // If Alt+Space is taken on X11, Auto falls back to Ctrl+Space.
+        provide { Input.SummonCmdOnly } {
+            let (fb_hk, fb_note) = register_preferred_hotkey(host, Platform.Linux, opts, SummonHotkey.Auto, false)
+            assert fb_hk == SummonHotkey.CmdSpace && fb_note == "Ctrl+Space (Alt+Space taken)"
+        }
+
+        // If registration is unsupported (no GlobalShortcuts portal), report unavailable.
+        provide { Input.Untrusted } {
+            let (_, un_note) = register_preferred_hotkey(host, Platform.Linux, opts, SummonHotkey.Auto, false)
+            assert un_note == "Hotkey unavailable"
+        }
+
+        // Settings › Hotkeys shows Summon Hotkey, opens the recorder, and exposes Ctrl+K presets on Linux.
+        let vs = LauncherViewState.new()
+        vs.linux_keys = true
+        let st = test_launcher(ViewMode.Settings, true)
+        st.visible = true
+        st.platform = Platform.Linux
+        st.panel.settings.tab = SettingsSection.Hotkeys
+        st.panel.active_summon_hotkey = SummonHotkey.OptSpace
+        st.panel.active_hotkey_registered = true
+        assert settings_state_rows(st) == [SettingRow.SummonHotkey]
+        assert settings_snapshot(st).summon_hotkey == "Alt+Space"
+
+        app_open_actions(mut st, host)
+        assert st.overlay.actions.open
+        assert st.overlay.actions.all_items.len() == 4
+        assert st.overlay.actions.all_items[0].kind is RowActionKind.SummonRecord
+        assert st.overlay.actions.all_items[1].title == "Use Alt+Space"
+        assert st.overlay.actions.all_items[2].title == "Use Ctrl+Space"
+        assert st.overlay.actions.all_items[3].title == "Use Super+Space"
+        // Also verify Ctrl+K -> Record Hotkey opens the recorder on Linux.
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 95)
+        assert st.overlay.actions.recording() && st.overlay.actions.rec.is_summon()
+        app_recorder_close(mut st, host)
+
+        app_settings_activate(mut st, mut vs, host, 100)
+        assert st.overlay.actions.recording() && st.overlay.actions.rec.is_summon()
+        hk_key(mut st, mut vs, host, ' ', 49, MOD_CTRL, 110)
+        assert !st.overlay.actions.open
+        assert st.panel.active_summon_hotkey == SummonHotkey.CtrlSpace && st.panel.active_hotkey_registered
+        assert settings_snapshot(st).summon_hotkey == "Super+Space"
+        assert st.overlay.toast == "Summon hotkey set to Super+Space"
+
+        // Switch to live mode for registration rollback and unsupported-portal checks.
+        st.demo = false
+        st.headless = false
+
+        // Live rollback when a new chord is taken, and honest "Not bound" + fallback note when unsupported.
+        st.panel.active_summon_hotkey = SummonHotkey.OptSpace
+        st.overrides.summon_hotkey = SummonHotkey.OptSpace
+        provide { Input.OptOnly } {
+            app_set_summon_hotkey(mut st, host, SummonHotkey.CmdSpace, 120)
+            assert st.panel.active_summon_hotkey == SummonHotkey.OptSpace && st.panel.active_hotkey_registered
+            assert st.overlay.toast == "Ctrl+Space is unavailable — staying on Alt+Space"
+        }
+        provide { Input.Untrusted } {
+            app_set_summon_hotkey(mut st, host, SummonHotkey.CmdSpace, 130)
+            assert !st.panel.active_hotkey_registered
+            assert st.overrides.summon_hotkey == SummonHotkey.OptSpace
+            assert st.overlay.toast.contains("switchblade --toggle")
+            let snap = settings_snapshot(st)
+            assert snap.summon_hotkey == "Not bound" && !snap.summon_registered
+            let rvs = LauncherViewState.new()
+            rvs.linux_keys = true
+            render_settings_view(mut rvs, snap, "", 0.0, FrameOptions { mode: ViewMode.Settings }, 0, 0.0, GlassConfig {}, "", ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H })
+            let txt = bytes_into_str(rvs.text)
+            assert txt.contains("Not bound") && txt.contains("switchblade --toggle")
+            assert !has_macos_leak(txt)
         }
     }
 }

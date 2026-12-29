@@ -384,3 +384,70 @@ test "Reload Library keeps the selected GIF in range after files are removed" {
         assert build_gif_actions(st)[0].title == "Reload Library"
     }
 }
+
+test "GIF CLI accepts existing relative video paths and keeps bare panel queries as searches" {
+    provide { std.sys.Host, std.os.Libc } {
+        let pid = std.sys.Process.pid()
+        let bare = ".sb-gif-rel-$pid.mp4"
+        let spaced = ".sb-gif rel $pid.mp4"
+        defer {
+            let _ = std.sys.Fs.remove(bare) ?? ()
+            let _ = std.sys.Fs.remove(spaced) ?? ()
+        }
+        gif_test_write(bare, "video-bytes")?
+        gif_test_write(spaced, "video-bytes")?
+
+        let .Some(dot) = gif_cli_request(["./$bare", "0-1", "50% OFF"], "/Users/demo") else { assert false; return () }
+        assert dot.source == GifSource.Local { path: "./$bare" } && dot.start_ms == 0 && dot.end_ms == 1000 && dot.caption == "50% OFF"
+        let .Some(plain) = gif_cli_request([bare.clone()], "/Users/demo") else { assert false; return () }
+        assert plain.source == GifSource.Local { path: bare.clone() } && plain.caption == ""
+        let .Some(sp) = gif_cli_request([spaced.clone(), "1-2", "100%"], "/Users/demo") else { assert false; return () }
+        assert sp.source == GifSource.Local { path: spaced.clone() } && sp.start_ms == 1000 && sp.end_ms == 2000 && sp.caption == "100%"
+
+        // Explicit relative paths stay local so the CLI reports a missing file; bare missing names fail to parse.
+        let .Some(missing_dot) = gif_cli_request(["./.sb-gif-missing-$pid.mp4"], "/Users/demo") else { assert false; return () }
+        assert missing_dot.source == GifSource.Local { path: "./.sb-gif-missing-$pid.mp4" }
+        assert gif_cli_request([".sb-gif-missing-$pid.mp4"], "/Users/demo") is .None
+        assert gif_cli_request([], "/Users/demo") is .None
+        // The panel still treats a bare filename as a library search, not a local path.
+        assert gif_request_for(bare, "/Users/demo") is .None
+
+        // Also check the CLI exit codes for missing relative inputs (no ffmpeg needed).
+        let tmp = "${std.sys.temp_dir()}/sb-gif-cli-miss-$pid"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/Users/demo", tmp)
+        assert cli_try_gif_subcommand(["gif", "./.sb-gif-missing-$pid.mp4"], home) == Option<u8>.Some(1)
+        assert cli_try_gif_subcommand(["gif", ".sb-gif-missing-$pid.mp4"], home) == Option<u8>.Some(2)
+    }
+}
+
+test "GIF caption files keep literal percent signs and finished encodes report the saved width" {
+    provide { std.sys.Host, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-width-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        let .Some(req) = gif_parse_request("/m/clip.mp4 0-1 50% OFF") else { assert false; return () }
+        let (work, cap, _) = gif_prepare_work(home, Platform.Linux, req, 1)
+        assert work.len() > 0 && cap.len() > 0
+        assert std.sys.Fs.read_text(cap)? == "50% OFF"
+
+        // Write a minimal 160x90 GIF89a header as the finished encode output.
+        let header: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 0xa0, 0x00, 0x5a, 0x00, 0x00, 0x00, 0x00, ';']
+        std.sys.Fs.write("$work/out.gif", header)?
+        assert gif_file_width("$work/out.gif") == 160
+        assert gif_file_width("$work/missing.gif") == 0
+        assert gif_file_width(cap) == 0
+
+        let st = test_launcher(ViewMode.Gif, false)
+        st.home = home.clone()
+        st.rt.user_home = tmp.clone()
+        app_gif_tick(mut st)
+        let _ = GifJob.begin(mut st.live.gif.job, req, work, GIF_DEFAULT_MAX_BYTES, cap, "")
+        st.live.gif.gen = 1
+        st.live.gif.running = "gif:1"
+        let host = HostHandle { raw: 0 }
+        assert app_gif_result(mut st, host, ScriptRunResult { path: "gif:1", exit_code: 0, mode: ScriptMode.Silent, output: "" }, 10)
+        assert st.overlay.toast.contains("160px · 15 fps · 256 colors")
+        assert !st.overlay.toast.contains("480px")
+    }
+}

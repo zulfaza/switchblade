@@ -49,6 +49,10 @@ pub struct ScriptCmd {
     pub ws_mask: u64
     pub subtitle: str
     pub symbol: str
+    /// Resolved local image path from `@switchblade.icon` / `@raycast.icon`, or `""`.
+    pub icon_path: str = ""
+    /// Optional dark-mode local image path from `@switchblade.iconDark` / `@raycast.iconDark`, or `""`.
+    pub icon_dark_path: str = ""
     pub mode: ScriptMode
     pub input: ScriptInput = ScriptInput.None
     pub takes_arg: bool = false
@@ -223,6 +227,7 @@ priv fn script_symbol_ok(v: str) -> bool {
     }
 }
 
+
 /// `# @switchblade.title Flush DNS` (or `// @raycast.title …` in a JS or TS script) as key `title` and its value.
 priv fn script_header_kv(line: str) -> Option<ScriptHeaderKv> {
     let t: str = std.text.trim(line)
@@ -239,13 +244,20 @@ priv fn script_header_kv(line: str) -> Option<ScriptHeaderKv> {
 }
 
 /// A script command from its path and the first lines of its text: `title`, `mode`, `input`, `arg` /
-/// `argument1`, `cwd` / `currentDirectoryPath`, `icon` or `symbol`, `description` or `subtitle`, and
-/// `needsConfirmation`, `alias`, `keywords` and `packageName` from the first 30 lines' `@switchblade.*` or `@raycast.*` headers.
+/// `argument1`, `cwd` / `currentDirectoryPath`, `icon`, `iconDark` or `symbol`, `description` or
+/// `subtitle`, and `needsConfirmation`, `alias`, `keywords` and `packageName` from the first 30 lines'
+/// `@switchblade.*` or `@raycast.*` headers.
 priv fn parse_script_metadata(id: ScriptId, path: str, head_text: str) -> ScriptCmd {
+    parse_script_metadata_for(id, path, head_text, "", Platform.detect())
+}
+
+priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home: str, platform: Platform) -> ScriptCmd {
     let file = script_file_name(path)
     let title: str = ""
     let subtitle: str = ""
     let symbol: str = ""
+    let icon_path: str = ""
+    let icon_dark_path: str = ""
     let mode = ScriptMode.Compact
     let input = ScriptInput.None
     let takes_arg = false
@@ -279,7 +291,24 @@ priv fn parse_script_metadata(id: ScriptId, path: str, head_text: str) -> Script
                 }
             }
             else if kv.key == "cwd" || kv.key == "currentdirectorypath" { cwd = script_unquote(kv.value) }
-            else if (kv.key == "icon" || kv.key == "symbol") && script_symbol_ok(kv.value) { symbol = kv.value.clone() }
+            else if kv.key == "symbol" && script_symbol_ok(kv.value) { symbol = kv.value.clone() }
+            else if kv.key == "icon" {
+                let img = script_resolve_icon_path_for(kv.value, path, home, platform)
+                if img.len() > 0 {
+                    icon_path = img
+                } else {
+                    let raw = script_unquote(kv.value)
+                    let ext_low = script_icon_ext_lower(raw, std.path.PathFlavor.Posix)
+                    if !script_is_image_ext(ext_low) && script_symbol_ok(raw) {
+                        symbol = raw
+                        icon_path = ""
+                    }
+                }
+            }
+            else if kv.key == "icondark" {
+                let img = script_resolve_icon_path_for(kv.value, path, home, platform)
+                if img.len() > 0 { icon_dark_path = img }
+            }
             else if kv.key == "description" || kv.key == "subtitle" { subtitle = kv.value.clone() }
             else if kv.key == "alias" || kv.key == "keywords" || kv.key == "packagename" {
                 if kws.len() > 0 { kws.push(" ") }
@@ -303,6 +332,8 @@ priv fn parse_script_metadata(id: ScriptId, path: str, head_text: str) -> Script
         title: ttl,
         subtitle: if subtitle.len() > 0 { subtitle } else { file },
         symbol: if symbol.len() > 0 { symbol } else { SCRIPT_DEFAULT_SYMBOL },
+        icon_path,
+        icon_dark_path,
         mode,
         input,
         takes_arg,
@@ -445,9 +476,12 @@ pub fn ScriptCatalog.load_with_path(scripts_dir: str, path_env: str, user_home: 
             let real_sd = std.sys.Fs.resolve(clean_sd) ?? ""
             if real_sd.len() > 0 { seen_dirs.insert(real_sd, true) }
         }
+        let platform = Platform.detect()
         for p in host_scan_scripts(scripts_dir) {
             let head = if script_can_parse_header(p) { host_read_text_head(p, SCRIPT_HEAD_BYTES) } else { "" }
-            let sc = parse_script_metadata(ScriptId { raw: cat.items.len().to_u32() }, p, head)
+            let sc = parse_script_metadata_for(ScriptId { raw: cat.items.len().to_u32() }, p, head, user_home, platform)
+            sc.icon_path = script_existing_icon_path(sc.icon_path)
+            sc.icon_dark_path = script_existing_icon_path(sc.icon_dark_path)
             if !seen_slugs.contains(sc.slug) {
                 seen_slugs.insert(sc.slug.clone(), true)
                 cat.items.push(sc)
@@ -573,6 +607,7 @@ priv fn script_outcome(res: ScriptRunResult, title: str) -> ScriptOutcome {
 priv fn script_key(sc: ScriptCmd) -> str {
     sc.uri_key.clone()
 }
+
 
 priv fn row_from_script(sc: ScriptCmd, flags: RowBuildFlags, rc: RankReceipt) -> DisplayRow {
     DisplayRow {

@@ -43,5 +43,28 @@ int main(void) {
     assert(NSEqualRects(frame, NSMakeRect(45, 66, 750, 460)));
     frame = panel_placement(work, compact, 1.5, frame, &automatic);
     assert(NSEqualRects(frame, NSMakeRect(20, 458, 1125, 84))); // oversized: keep search reachable
+
+    // Resetting clears a dragged origin immediately and restores the default anchor
+    // across subsequent resizes and summons, while still allowing a later drag.
+    work = NSMakeRect(0, 0, 1440, 900);
+    panel_placement_reset(&automatic);
+    frame = panel_placement(work, full, 1, NSZeroRect, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 264, 750, 460)));
+    NSRect dragged = NSMakeRect(120, 180, 750, 460);
+    frame = panel_placement(work, full, 1, dragged, &automatic);
+    assert(NSEqualRects(frame, dragged));
+    panel_placement_reset(&automatic);
+    assert(NSIsEmptyRect(automatic));
+    frame = panel_placement(work, full, 1, dragged, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 264, 750, 460)));
+    frame = panel_placement(work, compact, 1, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 668, 750, 56)));
+    // Resetting while compact keeps the shared top edge (724) and forgets the drag.
+    NSRect dragged_compact = NSMakeRect(60, 520, 750, 56);
+    frame = panel_placement(work, compact, 1, dragged_compact, &automatic);
+    assert(NSEqualRects(frame, dragged_compact));
+    panel_placement_reset(&automatic);
+    frame = panel_placement(work, compact, 1, dragged_compact, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 668, 750, 56)));
     return 0;
 }
