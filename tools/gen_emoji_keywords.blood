@@ -1,0 +1,218 @@
+/// Generate src/emoji/emoji_language_data.blood: search words in more languages for every built-in emoji,
+/// from the CLDR annotations. Get the pinned release first, then name its `common` folder:
+///
+///   git clone --depth 1 --branch release-49-1 https://github.com/unicode-org/cldr /tmp/cldr
+///   blood run tools/gen_emoji_keywords.blood -- --cldr /tmp/cldr/common
+namespace sb_gen_emoji_keywords
+
+priv const CLDR_RELEASE: str = "release-49-1"
+priv const OUT_PATH: str = "src/emoji/emoji_language_data.blood"
+/// Catalog rows one string literal covers, so no generated line gets too long to read in a diff.
+priv const ROWS_PER_CHUNK: u64 = 180
+
+priv struct GenError {
+    msg: str
+}
+
+/// One language: its `EmojiLanguage` variant, its CLDR file name, and the words that say nothing about an emoji.
+priv struct Language {
+    variant: str
+    code: str
+    stop: str
+}
+
+priv struct CatalogRow {
+    glyph: str
+    /// The English name and keywords the catalog already has.
+    known: Vec<str>
+}
+
+priv fn languages() -> Vec<Language> {
+    [
+        Language { variant: "German", code: "de", stop: "mit in nach und sich im an aus den die von auf über eine it beim als der ich hier das dem ein einem einen einer für zu zum zur am ist es des bei oder" },
+        Language { variant: "Spanish", code: "es", stop: "de la con en el una al un para que los las del por se su lo es son sobre como me mi tu te" },
+        Language { variant: "French", code: "fr", stop: "de la avec et vers qui se en le un des les vous dans du une sur au pour par aux est ce il je tu son sa ses mon ma que" },
+        Language { variant: "Indonesian", code: "id", stop: "ke dan di dari yang dengan untuk pada" },
+        Language { variant: "Italian", code: "it", stop: "che con di in per da la si tra su del il un le una al lo gli dei della delle dello alla nel nella dal dalla sul sulla ed mi ti" },
+        Language { variant: "Portuguese", code: "pt", stop: "de para com em um da na do no uma dos das nos nas ao aos por que se eu os as me te" },
+    ]
+}
+
+priv fn cp_len(b: u8) -> u64 {
+    if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+}
+
+priv fn is_separator(ch: str) -> bool {
+    if ch.len() == 1 { return !std.text.is_ascii_alnum(ch.byte(0)) }
+    match ch {
+        "“" | "”" | "„" | "‘" | "’" | "«" | "»" | "–" | "—" | "…" | "¡" | "¿" | "·" | "\u{00A0}" | "\u{202F}" => true
+        _ => false
+    }
+}
+
+/// Lowercase words of `text` that are not in `skip` or already in `out`; single letters stay out.
+priv fn push_words(mut out: Vec<str>, text: str, skip: Vec<str>) {
+    let low = std.text.lower(text)
+    let start = 0
+    let i = 0
+    while i <= low.len() {
+        let n: u64 = if i < low.len() { cp_len(low.byte(i)) } else { 1 }
+        if i == low.len() || is_separator(low[i..(i + n)]) {
+            if i > start {
+                let word = low[start..i].clone()
+                if word.len() > 1 && !skip.contains(word) && !out.contains(word) { out.push(word) }
+            }
+            start = i + n
+        }
+        i = i + n
+    }
+}
+
+priv fn strip_selector(glyph: str) -> str {
+    std.text.replace(glyph, "\u{FE0F}", "")
+}
+
+priv fn unescape_xml(s: str) -> str {
+    let out = std.text.replace(s, "&lt;", "<")
+    out = std.text.replace(out, "&gt;", ">")
+    out = std.text.replace(out, "&quot;", "\"")
+    out = std.text.replace(out, "&apos;", "'")
+    std.text.replace(out, "&amp;", "&")
+}
+
+priv fn escape_literal(s: str) -> str {
+    let out = std.text.replace(s, "\\", "\\\\")
+    out = std.text.replace(out, "\"", "\\\"")
+    std.text.replace(out, "$$", "$$$$")
+}
+
+/// The text between `open` and the next `close` in `line`.
+priv fn between(line: str, open: str, close: str) -> Option<str> {
+    let a = std.text.find_sub_in(line, 0, line.len(), open) ?? return .None
+    let rest = line[(a + open.len())..line.len()]
+    let b = std.text.find_sub_in(rest, 0, rest.len(), close) ?? return .None
+    .Some(rest[0..b].clone())
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { GenError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail GenError { msg: "Failed to read $path" },
+        std.Malformed { .. } => fail GenError { msg: "$path is not UTF-8" },
+    }
+}
+
+/// Every built-in emoji with its English words, from the two catalog sources.
+priv fn read_catalog() -> Vec<CatalogRow> needs { std.sys.Fs } fails { GenError } {
+    let out: Vec<CatalogRow> = []
+    for line in std.text.split(read_file("src/emoji/emoji_data.blood")?, "\n") {
+        if !std.text.trim(line).starts_with("emoji_push(mut out, \"") { continue }
+        let cols: Vec<str> = std.text.split(line, "\"")
+        if cols.len() < 7 { fail GenError { msg: "Unreadable catalog line: $line" } }
+        let known: Vec<str> = []
+        push_words(mut known, "${cols[3]} ${cols[5]}", [])
+        out.push(CatalogRow { glyph: cols[1].clone(), known })
+    }
+    for line in std.text.split(read_file("src/emoji/emoji_catalog_extra.blood")?, "\n") {
+        if !std.text.trim(line).starts_with("emoji_push_packed_chunk(mut out, \"") { continue }
+        let chunk = between(line, "\"", "\"") ?? fail GenError { msg: "Unreadable catalog chunk: $line" }
+        for row in std.text.split(chunk, "\\n") {
+            let cols: Vec<str> = std.text.split(row, "|")
+            if cols.len() < 4 { continue }
+            let known: Vec<str> = []
+            push_words(mut known, "${cols[2]} ${cols[3]}", [])
+            out.push(CatalogRow { glyph: cols[1].clone(), known })
+        }
+    }
+    out
+}
+
+/// Append the annotations of one CLDR file, keyed by glyph without U+FE0F.
+priv fn read_annotations(path: str, mut texts: Map<str, str>) needs { std.sys.Fs } fails { GenError } {
+    for line in std.text.split(read_file(path)?, "\n") {
+        let cp = between(line, "<annotation cp=\"", "\"") ?? continue
+        let text = between(line, ">", "</annotation>") ?? continue
+        let key = strip_selector(unescape_xml(cp))
+        let had = (try texts.get(key)).ok() ?? ""
+        texts.insert(key, "$had ${unescape_xml(text)}")
+    }
+}
+
+/// One indented string literal per chunk of `cells`, a line break between cells.
+priv fn push_chunks(mut out: str, indent: str, cells: Vec<str>) {
+    let at = 0
+    while at < cells.len() {
+        let end = std.num.min(at + ROWS_PER_CHUNK, cells.len())
+        let chunk: Vec<str> = [escape_literal(cells[i]) for i in at..end]
+        out.push("$indent\"${std.text.join(chunk, "\\n")}\",\n")
+        at = end
+    }
+}
+
+priv fn parse_cldr_dir() -> str needs { std.sys.Env } fails { GenError } {
+    let args: Vec<str> = std.os.args()
+    for i: u64 in 0..args.len() {
+        if args[i] == "--cldr" && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    fail GenError { msg: "usage: gen_emoji_keywords.blood --cldr <cldr checkout>/common (CLDR $CLDR_RELEASE)" }
+}
+
+priv fn run_cli() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { GenError } {
+    let dir = parse_cldr_dir()?
+    let catalog = read_catalog()?
+    let out: str = ""
+    out.push("/// Search words for the built-in emoji in more languages, generated by tools/gen_emoji_keywords.blood from\n")
+    out.push("/// the Unicode CLDR $CLDR_RELEASE annotations (src/emoji/UNICODE-LICENSE). Do not edit by hand.\n")
+    out.push("namespace switchblade\n\n")
+    out.push("/// The glyph of every row, in the order `emoji_language_words` lists its words.\n")
+    out.push("priv fn emoji_language_glyphs() -> Vec<str> {\n    [\n")
+    let summary: str = ""
+    push_chunks(mut out, "        ", [r.glyph.clone() for r in catalog])
+    out.push("    ]\n}\n\n")
+    out.push("/// The words of `lang` for each glyph; English is the catalog itself.\n")
+    out.push("priv fn emoji_language_words(lang: EmojiLanguage) -> Vec<str> {\n    match lang {\n        EmojiLanguage.English => []\n")
+    for lang in languages() {
+        let texts: Map<str, str> = Map.with_capacity(8192)
+        read_annotations("$dir/annotations/${lang.code}.xml", mut texts)?
+        read_annotations("$dir/annotationsDerived/${lang.code}.xml", mut texts)?
+        let stop: Vec<str> = std.text.split(lang.stop, " ")
+        let cells: Vec<str> = []
+        let bytes: u64 = 0
+        let missing: u64 = 0
+        for row in catalog {
+            let words: Vec<str> = []
+            if (try texts.get(strip_selector(row.glyph))).ok() is .Some(text) {
+                let skip = stop.clone()
+                for w in row.known { skip.push(w.clone()) }
+                push_words(mut words, text, skip)
+            }
+            if words.len() == 0 { missing = missing + 1 }
+            let cell = std.text.join(words, " ")
+            bytes = bytes + cell.len() + 1
+            cells.push(cell)
+        }
+        out.push("        EmojiLanguage.${lang.variant} => [\n")
+        push_chunks(mut out, "            ", cells)
+        out.push("        ]\n")
+        summary.push("${lang.code}: $bytes bytes, $missing of ${catalog.len()} rows without words\n")
+    }
+    out.push("    }\n}\n")
+    try { std.sys.Fs.write(OUT_PATH, std.bytes.of_str(out))? } catch {
+        std.sys.IoError { .. } => fail GenError { msg: "Failed to write $OUT_PATH" },
+    }
+    summary.push("Generated $OUT_PATH\n")
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(summary).view_of()) ?? ()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_cli()?
+            0
+        } catch {
+            GenError { msg } => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            },
+        }
+    }
+}

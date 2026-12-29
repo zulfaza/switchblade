@@ -9,6 +9,7 @@
 ;   {app}\vcruntime140.dll        App-local MSVC runtime (when staged in SourceDir)
 ;   {app}\LICENSE                 Switchblade MIT license
 ;   {app}\LICENSE.bwasm           Vendored WebAssembly runtime MIT license
+;   {app}\LICENSE.unicode         Unicode CLDR emoji keywords license
 ;   {app}\uninstall\unins000.exe  Uninstaller (signed via SignedUninstaller)
 ;
 ; User data in %LOCALAPPDATA%\Switchblade and %APPDATA%\Switchblade is kept on
@@ -100,6 +101,7 @@ Source: "{#SourceDir}\icons\*.png"; DestDir: "{app}\icons"; Flags: ignoreversion
 Source: "{#SourceDir}\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\libs\bwasm\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.bwasm"; Flags: ignoreversion
+Source: "..\..\src\emoji\UNICODE-LICENSE"; DestDir: "{app}"; DestName: "LICENSE.unicode"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Switchblade"; Filename: "{app}\switchblade.exe"; WorkingDir: "{app}"; AppUserModelID: "Anomaly.Switchblade"; Comment: "Switchblade"

@@ -31,6 +31,8 @@ typedef struct {
     CGPoint pending_pos;
     CGSize  readback_drift;
     CGSize  min_size;
+    int     size_lag;
+    CGSize  late_size;
     bool    fullscreen;
     bool    fullscreen_sticks;
     CGRect  windowed;
@@ -116,7 +118,9 @@ static bool fake_set_size(void *ctx, CGSize sz) {
         sz.width = fmin(sz.width, max_w);
         sz.height = fmin(sz.height, max_h);
     }
-    f->frame.size = CGSizeMake(fmax(sz.width, f->min_size.width), fmax(sz.height, f->min_size.height));
+    CGSize got = CGSizeMake(fmax(sz.width, f->min_size.width), fmax(sz.height, f->min_size.height));
+    if (f->size_lag > 0) f->late_size = got;
+    else f->frame.size = got;
     return true;
 }
 
@@ -144,6 +148,7 @@ static void fake_settle(void *ctx) {
         f->async_pos_pending = false;
         f->frame.origin = f->pending_pos;
     }
+    if (f->size_lag > 0 && --f->size_lag == 0) f->frame.size = f->late_size;
 }
 
 static SbWinFrameIo make_io(FakeWin *f) {
@@ -451,8 +456,7 @@ static bool fake_set_fullscreen(void *ctx, bool enabled) {
     return true;
 }
 
-static void fake_fs_wait(void *ctx) {
-    FakeWin *f = (FakeWin *)ctx;
+static void fake_fs_wait(FakeWin *f) {
     f->fs_waits++;
     if (f->fullscreen) return;
     if (f->fs_waits >= f->exit_polls) f->frame = f->windowed;
@@ -464,8 +468,18 @@ static SbWinFullscreenIo make_fs_io(FakeWin *f) {
         .is_fullscreen = fake_is_fullscreen,
         .set_fullscreen = fake_set_fullscreen,
         .read_frame = fake_read_frame,
-        .wait = fake_fs_wait,
     };
+}
+
+static bool leave_fullscreen(FakeWin *f) {
+    SbWinFullscreenIo io = make_fs_io(f);
+    SbWinFsExit st;
+    SbWinFsStep step = sb_win_fs_exit_begin(&io, &st);
+    while (step == SB_WIN_FS_WAIT) {
+        fake_fs_wait(f);
+        step = sb_win_fs_exit_poll(&io, &st);
+    }
+    return step == SB_WIN_FS_LEFT;
 }
 
 static void test_minimum_size_keeps_the_side_of_the_tile(void) {
@@ -495,7 +509,26 @@ static void test_minimum_size_keeps_the_side_of_the_tile(void) {
     FakeWin fixed = { .frame = CGRectMake(100, 100, 600, 500), .fail_set_size = true };
     SbWinFrameIo io_fixed = make_io(&fixed);
     assert(sb_win_apply_frame_mode(&io_fixed, CGRectMake(720, 25, 720, 805), &disp, 1u, vis, false));
-    assert(CGRectEqualToRect(fixed.frame, CGRectMake(840, 177.5, 600, 500)));
+    assert(CGRectEqualToRect(fixed.frame, CGRectMake(840, 25, 600, 500)));
+
+    // A size step, as in Terminal, leaves a full-height tile at the top, also with a window gap.
+    CGFloat gaps[] = { 0.0, 24.0 };
+    for (size_t i = 0u; i < 2u; i++) {
+        FakeWin step = { .frame = CGRectMake(100, 100, 600, 400), .readback_drift = CGSizeMake(0, -9) };
+        SbWinFrameIo io_step = make_io(&step);
+        assert(sb_win_apply_frame(&io_step, CGRectMake(gaps[i], 25 + gaps[i], 700, 805 - 2 * gaps[i]), &disp, 1u, vis));
+        assert(CGPointEqualToPoint(step.frame.origin, CGPointMake(gaps[i], 25 + gaps[i])));
+    }
+
+    // A size that the app reports late, even after the follow-up write, never moves the window off its tile.
+    for (int lag = 1; lag <= 5; lag++) {
+        FakeWin late = { .frame = CGRectMake(100, 100, 900, 700), .size_lag = lag };
+        SbWinFrameIo io_late = make_io(&late);
+        CGRect right = CGRectMake(720, 25, 720, 805);
+        assert(sb_win_apply_frame(&io_late, right, &disp, 1u, vis));
+        assert(CGPointEqualToPoint(late.frame.origin, right.origin));
+    }
+
     fixed.frame = CGRectMake(100, 100, 600, 500);
     assert(!sb_win_apply_frame(&io_fixed, CGRectMake(720, 25, 720, 805), &disp, 1u, vis));
     assert(CGRectEqualToRect(fixed.frame, CGRectMake(100, 100, 600, 500)));
@@ -506,23 +539,19 @@ static void test_leave_fullscreen_waits_for_the_animation(void) {
     CGRect windowed = CGRectMake(200, 150, 800, 600);
 
     FakeWin slow = { .frame = full, .windowed = windowed, .fullscreen = true, .exit_polls = 10 };
-    SbWinFullscreenIo io_slow = make_fs_io(&slow);
-    assert(sb_win_leave_fullscreen(&io_slow));
+    assert(leave_fullscreen(&slow));
     assert(CGRectEqualToRect(slow.frame, windowed));
 
     FakeWin same = { .frame = full, .windowed = full, .fullscreen = true };
-    SbWinFullscreenIo io_same = make_fs_io(&same);
-    assert(sb_win_leave_fullscreen(&io_same));
+    assert(leave_fullscreen(&same));
     assert(same.fs_waits > (int)SB_WIN_FS_POLL_MIN && same.fs_waits < (int)SB_WIN_FS_POLL_MAX);
 
     FakeWin stuck = { .frame = full, .fullscreen = true, .fullscreen_sticks = true };
-    SbWinFullscreenIo io_stuck = make_fs_io(&stuck);
-    assert(!sb_win_leave_fullscreen(&io_stuck));
+    assert(!leave_fullscreen(&stuck));
     assert(stuck.fs_waits == (int)SB_WIN_FS_POLL_MAX);
 
     FakeWin plain = { .frame = windowed };
-    SbWinFullscreenIo io_plain = make_fs_io(&plain);
-    assert(sb_win_leave_fullscreen(&io_plain));
+    assert(leave_fullscreen(&plain));
     assert(plain.fs_waits == 0);
 }
 
