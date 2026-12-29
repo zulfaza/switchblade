@@ -140,12 +140,24 @@ priv fn app_poll_snippet_candidate(mut st: LauncherState, host: HostHandle) need
         if n == 0 { return }
         let payload = host_bytes_to_str(buf, n, false)
         if app_expand_pending_snippet(mut st, host, payload) is .Some(exp) {
-            let _ = host_snippets_apply(host, exp.text, exp.cursor_back)
+            if host_snippets_apply(host, exp.text, exp.cursor_back) && snippet_expanded_key(st.catalog.snippets, payload) is .Some(key) {
+                app_record_snippet_use(mut st, key)
+            }
             if snippet_uses_clipboard(payload) && st.catalog.snippet_clip_truncated {
                 Notify.hud_toast(host, "Clipboard trimmed to 256 KB", SNIPPET_HUD_TOAST_MS)
             }
         }
     }
+}
+
+/// Count one use of the snippet `key`, pasted, copied or typed.
+priv fn app_record_snippet_use(mut st: LauncherState, key: str) needs { Store, std.sys.Clock } {
+    SnippetUsage.record(mut st.catalog.snippet_usage, key, now_epoch_s())
+    app_save_snippet_usage(st)
+}
+
+priv fn app_save_snippet_usage(st: LauncherState) needs { Store } {
+    if st.is_live() { save_snippet_usage(st.home, st.catalog.snippet_usage) }
 }
 
 /// Commit before publishing: neither the list nor global expansion can see a failed write.
@@ -156,9 +168,16 @@ priv fn app_commit_snippets(mut st: LauncherState, host: HostHandle, move next: 
     true
 }
 
+/// List the snippets that match the query, grouped while nothing is typed.
+priv fn app_browse_snippets(mut st: LauncherState, now_s: i64) {
+    let listing = SnippetStore.browse(st.catalog.snippets, st.catalog.snippet_usage, st.query, SnippetClock { now_s, tz_offset_s: st.rt.tz_offset_s })
+    st.catalog.snippet_indices = listing.indices
+    st.catalog.snippet_sections = listing.sections
+}
+
 /// Refilter the Snippets list; the selection follows `keep` when set, else stays on its row.
-priv fn app_refilter_snippets(mut st: LauncherState, keep: Option<SnippetId>) {
-    st.catalog.snippet_indices = SnippetStore.filter(st.catalog.snippets, st.query)
+priv fn app_refilter_snippets(mut st: LauncherState, keep: Option<SnippetId>) needs { std.sys.Clock } {
+    app_browse_snippets(mut st, now_epoch_s())
     let n = st.catalog.snippet_indices.len()
     let row: u64 = match keep {
         .Some(id) => {
@@ -167,12 +186,12 @@ priv fn app_refilter_snippets(mut st: LauncherState, keep: Option<SnippetId>) {
         .None => st.selected
     }
     st.selected = if n == 0 { 0 } else if row < n { row } else { n - 1 }
-    st.scroll_y = if n == 0 { 0.0 } else { snip_list_viewport(n).reveal(st.scroll_y, st.selected) }
+    st.scroll_y = if n == 0 { 0.0 } else { snippets_viewport(st).reveal(st.scroll_y, st.selected) }
     st.dirty = true
 }
 
 /// Re-read the hand-edited quicklinks and snippets on summon, including external changes.
-priv fn app_reload_user_config(mut st: LauncherState, host: HostHandle) needs { Input, std.sys.Fs } {
+priv fn app_reload_user_config(mut st: LauncherState, host: HostHandle) needs { Input, std.sys.Fs, std.sys.Clock } {
     st.catalog.quicklinks = merge_quicklinks_tsv(load_quicklinks_tsv_raw(st.home))
     match host_read_config(st.home, "snippets.tsv") {
         ConfigRead.Text { text } => {
@@ -201,11 +220,10 @@ priv fn app_selected_snippet_id(st: LauncherState) -> Option<SnippetId> {
     }
 }
 
-/// The nested-expanded template of the selected snippet, "" without one.
-priv fn app_selected_snippet_template(st: LauncherState) -> str {
-    let id = app_selected_snippet_id(st) ?? return ""
-    let i = SnippetStore.index_of(st.catalog.snippets, id) ?? return ""
-    SnippetStore.template(st.catalog.snippets, st.catalog.snippets.items[i])
+priv fn app_selected_snippet(st: LauncherState) -> Option<Snippet> {
+    let id = app_selected_snippet_id(st) ?? return .None
+    let i = SnippetStore.index_of(st.catalog.snippets, id) ?? return .None
+    .Some(st.catalog.snippets.items[i].clone())
 }
 
 /// Snippet `id` expanded now, with its name and whether `{clipboard}` was trimmed; None when it is gone.
@@ -218,6 +236,7 @@ priv fn app_expand_snippet(mut st: LauncherState, host: HostHandle, id: SnippetI
             let content = SnippetStore.template(st.catalog.snippets, st.catalog.snippets.items[i])
             UsageStore.record_launch(mut st.catalog.usage, key, st.query, now_epoch_s())
             save_usage_store(st.home, st.catalog.usage)
+            app_record_snippet_use(mut st, key)
             let ctx = app_snippet_live_ctx(mut st, host, content)
             let clip_truncated = snippet_uses_clipboard(content) && st.catalog.snippet_clip_truncated
             Option<(SnippetExpanded, str, bool)>.Some((snippet_expand_with_cursor(content, ctx), name, clip_truncated))
@@ -284,17 +303,32 @@ priv fn app_snippet_new_from_clip(mut st: LauncherState, host: HostHandle, now_n
     }
 }
 
-priv fn app_delete_selected_snippet(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
+priv fn app_delete_selected_snippet(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if app_selected_snippet_id(st) is .Some(id) {
         let name = st.catalog.snippets.items[st.catalog.snippet_indices[st.selected]].name.clone()
         let next = st.catalog.snippets.clone()
         let index = st.catalog.snippet_indices[st.selected]
+        let key = snippet_key(st.catalog.snippets.items[index])
         if SnippetStore.delete(mut next, id) && app_commit_snippets(mut st, host, move next, .Remove { index }) {
+            if SnippetUsage.forget(mut st.catalog.snippet_usage, key) { app_save_snippet_usage(st) }
             app_refilter_snippets(mut st, .None)
             app_set_toast(mut st, "Deleted $name", now_ns)
         } else {
             app_set_toast(mut st, "Couldn't save snippets.tsv", now_ns)
         }
+    }
+}
+
+/// Change only the tags, enable switch or pin of snippet `id`, and keep it selected.
+priv fn app_set_snippet_meta(mut st: LauncherState, host: HostHandle, id: SnippetId, move meta: SnippetMeta, toast: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let index = SnippetStore.index_of(st.catalog.snippets, id) ?? return ()
+    let next = st.catalog.snippets.clone()
+    next.items[index].meta = meta
+    if app_commit_snippets(mut st, host, move next, .Replace { index }) {
+        app_refilter_snippets(mut st, .Some(id))
+        app_set_toast(mut st, toast, now_ns)
+    } else {
+        app_set_toast(mut st, "Couldn't save snippets.tsv", now_ns)
     }
 }
 
@@ -318,6 +352,19 @@ priv fn app_exec_snippet_action(mut st: LauncherState, host: HostHandle, action:
         RowActionKind.NewSnippetFromClip => app_snippet_new_from_clip(mut st, host, now_ns)
         RowActionKind.CreateSnippet => app_open_snippet_editor(mut st, .None)
         RowActionKind.EditSnippet => if sel is .Some { app_open_snippet_editor(mut st, sel) }
+        RowActionKind.PinSnippet | RowActionKind.EnableSnippet => if sel is .Some(id) {
+            let i = SnippetStore.index_of(st.catalog.snippets, id) ?? return ()
+            let s = st.catalog.snippets.items[i].clone()
+            let meta = s.meta.clone()
+            let verb = if action is RowActionKind.PinSnippet {
+                meta.pinned = !meta.pinned
+                if meta.pinned { "Pinned" } else { "Unpinned" }
+            } else {
+                meta.enabled = !meta.enabled
+                if meta.enabled { "Enabled" } else { "Disabled" }
+            }
+            app_set_snippet_meta(mut st, host, id, move meta, "$verb ${s.name}", now_ns)
+        }
         RowActionKind.DeleteSnippet => app_delete_selected_snippet(mut st, host, now_ns)
         _ => ()
     }
@@ -595,7 +642,7 @@ priv fn app_run_item_hotkey(mut st: LauncherState, mut vs: LauncherViewState, ho
             app_reload_user_config(mut st, host)
             if st.catalog.snippets.read_failed { return () }
         }
-        let found = for s in st.catalog.snippets.items { if snippet_key(s) == key { break Option<SnippetId>.Some(s.id) } } else { Option<SnippetId>.None }
+        let found = for s in st.catalog.snippets.items { if s.meta.enabled && snippet_key(s) == key { break Option<SnippetId>.Some(s.id) } } else { Option<SnippetId>.None }
         if found is .Some(id) {
             if !st.visible && app_snippet_has_args(st, id) { app_summon(mut st, mut vs, host, now_ns) }
             app_paste_snippet(mut st, host, id, now_ns)

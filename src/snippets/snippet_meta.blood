@@ -1,0 +1,83 @@
+/// Tags, the enable switch and the pin of a snippet: `#tag` search words and the `#@` line above a
+/// record in `snippets.tsv`, which older versions read as a comment.
+namespace switchblade
+
+priv const SNIPPET_META_MARK: str = "#@ "
+
+/// A `#@` line and the record it was written for.
+priv struct SnippetMetaLine {
+    subject: str
+    meta: SnippetMeta
+}
+
+/// A query split into its `#tag` words (lowercase, without `#`) and the rest (lowercase).
+priv struct SnippetQuery {
+    tags: Vec<str> = []
+    text: str = ""
+}
+
+priv fn snippet_split_query(query: str) -> SnippetQuery {
+    let low = std.text.lower(std.text.trim(query))
+    let words = std.text.split_whitespace(low)
+    let tags = [w[1..w.len()].clone() for w in words if w.len() > 1 && w.starts_with("#")]
+    if !words.any(|w: str| -> bool { w.starts_with("#") }) { return SnippetQuery { text: low } }
+    SnippetQuery { tags, text: std.text.join([w.clone() for w in words if !w.starts_with("#")], " ") }
+}
+
+/// True when each of `tags` is the start of a tag of `s`.
+priv fn snippet_has_tags(s: Snippet, tags: Vec<str>) -> bool {
+    for want in tags {
+        if !s.meta.tags.any(|t: str| -> bool { std.text.lower(t).starts_with(want) }) { break false }
+    } else { true }
+}
+
+/// The tags in typed text: words split at spaces and commas, without a leading `#`, each once.
+priv fn snippet_parse_tags(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in std.text.split_whitespace(std.text.replace(text, ",", " ")) {
+        let start: u64 = 0
+        while start < word.len() && word.byte(start) == '#' { start = start + 1 }
+        let tag = word[start..word.len()].clone()
+        let low = std.text.lower(tag)
+        if tag.len() > 0 && !out.any(|t: str| -> bool { std.text.lower(t) == low }) { out.push(tag) }
+    }
+    out
+}
+
+priv fn snippet_tags_text(tags: Vec<str>) -> str {
+    std.text.join(tags, ", ")
+}
+
+/// What a `#@` line names: the keyword of its record, or the name when it has no keyword.
+priv fn snippet_meta_subject(s: Snippet) -> str {
+    if s.keyword.len() > 0 { s.keyword.clone() } else { s.name.clone() }
+}
+
+/// `#@ <keyword or name>`, then `off`, `pinned` and `tags=a,b` where they apply, split by tabs.
+priv fn snippet_push_meta(mut buf: std.bytes.Bytes, s: Snippet) {
+    buf.push_str(SNIPPET_META_MARK)
+    tsv_push_escaped(mut buf, snippet_meta_subject(s))
+    if !s.meta.enabled { buf.push_str("\toff") }
+    if s.meta.pinned { buf.push_str("\tpinned") }
+    if s.meta.tags.len() > 0 {
+        buf.push_str("\ttags=")
+        tsv_push_escaped(mut buf, std.text.join(s.meta.tags, ","))
+    }
+}
+
+priv fn snippet_parse_meta(line: str) -> Option<SnippetMetaLine> {
+    if !line.starts_with(SNIPPET_META_MARK) { return .None }
+    let fields = std.text.split(line[SNIPPET_META_MARK.len()..line.len()].clone(), "\t")
+    let meta = SnippetMeta {}
+    for k: u64 in 1..fields.len() {
+        let field = tsv_unescape(fields[k])
+        if field == "off" {
+            meta.enabled = false
+        } else if field == "pinned" {
+            meta.pinned = true
+        } else if field.starts_with("tags=") {
+            meta.tags = snippet_parse_tags(field["tags=".len()..field.len()])
+        }
+    }
+    .Some(SnippetMetaLine { subject: tsv_unescape(fields[0]), meta })
+}
