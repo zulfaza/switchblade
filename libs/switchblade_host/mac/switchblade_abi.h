@@ -440,6 +440,8 @@ uint64_t switchblade_mac_snippets_configure(uint64_t host, uint64_t trigger, uin
 uint64_t switchblade_mac_snippets_pending(uint64_t host);
 uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
+uint64_t switchblade_mac_snippets_hold(uint64_t host);
+uint64_t switchblade_mac_snippets_apply_held(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
 // Holds keys typed right after the summon hotkey (`key_code` + exactly `mods`, UI_MOD_* bits) until
 // the panel takes them; key_code >= 128 disarms. 1 while the event tap is live.
 uint64_t switchblade_mac_set_summon_keys(uint64_t host, uint64_t key_code, uint64_t mods);

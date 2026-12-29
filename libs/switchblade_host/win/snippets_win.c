@@ -1499,6 +1499,9 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
     return 1u;
 }
 
+uint64_t switchblade_mac_snippets_hold(uint64_t h) { (void)h; return 0; }
+uint64_t switchblade_mac_snippets_apply_held(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *m, uint64_t ml, uint64_t cb) { (void)h;(void)t;(void)tl;(void)m;(void)ml;(void)cb; return 0; }
+
 uint64_t switchblade_mac_snippets_configure(uint64_t host, uint64_t trigger, uint64_t delay_ms, const uint8_t *apps, uint64_t apps_len) {
     (void)host; (void)trigger; (void)delay_ms; (void)apps; (void)apps_len;
     return 0u;

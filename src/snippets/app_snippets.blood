@@ -116,7 +116,7 @@ priv fn app_sync_snippet_expander(st: LauncherState, host: HostHandle) needs { I
     if st.platform.is_macos() || st.platform.is_windows() {
         let enabled = snippet_auto_expand_enabled(st.platform, st.overrides)
             && (!st.platform.is_macos() || !st.is_live() || st.panel.ax_trusted)
-        let tsv = if enabled { snippet_encode_expander_tsv(st.catalog.snippets) } else { "" }
+        let tsv = if enabled { snippet_encode_expander_tsv(st.catalog.snippets, st.platform) } else { "" }
         let _ = host_snippets_configure(host, st.overrides.snippet_expansion)
         let _ = host_snippets_sync(host, tsv)
     }
@@ -133,13 +133,14 @@ priv fn app_expand_pending_snippet(mut st: LauncherState, host: HostHandle, payl
 /// Drain one pending global snippet candidate (macOS tap or Windows UIA; Linux stubs return 0),
 /// expand it through the shared Blood formatter, and apply it back. The native host re-checks focus
 /// and target safety guards before replacing anything.
-priv fn app_poll_snippet_candidate(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+priv fn app_poll_snippet_candidate(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !host_snippets_pending(host) { return }
     provide { std.mem.Arena } {
         let buf: [u8] = std.slice.new<u8>(SNIPPET_PENDING_CAP, 0)
         let n = host_snippets_take(host, mut buf)
         if n == 0 { return }
         let payload = host_bytes_to_str(buf, n, false)
+        if tpl_has_args(payload) { return app_prompt_typed_snippet(mut st, mut vs, host, payload, now_ns) }
         if app_expand_pending_snippet(mut st, host, payload) is .Some(exp) {
             if host_snippets_apply(host, exp) && snippet_typed(st.catalog.snippets, payload) is .Some(s) {
                 app_record_snippet_use(mut st, snippet_key(s))
@@ -149,6 +150,15 @@ priv fn app_poll_snippet_candidate(mut st: LauncherState, host: HostHandle) need
             }
         }
     }
+}
+
+/// Ask for the arguments of a typed snippet. The host keeps the target app and the keyword until the
+/// form submits.
+priv fn app_prompt_typed_snippet(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, payload: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let s = snippet_typed(st.catalog.snippets, payload) ?? return ()
+    if !host_snippets_hold(host) { return () }
+    app_summon(mut st, mut vs, host, now_ns)
+    let _ = app_try_open_snippet_template(mut st, host, s.id, SnippetDelivery.Typed)
 }
 
 /// Count one use of the snippet `key`, pasted, copied or typed.
@@ -276,7 +286,7 @@ priv fn app_paste_back_snippet(mut st: LauncherState, host: HostHandle, exp: Sni
 
 /// Paste snippet `id`, expanded, into the app Switchblade was summoned over.
 priv fn app_paste_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    if app_try_open_snippet_template(mut st, host, id, false) { return () }
+    if app_try_open_snippet_template(mut st, host, id, SnippetDelivery.Paste) { return () }
     if app_expand_snippet(mut st, host, id) is .Some((exp, name, clip_truncated)) {
         if exp.text.len() == 0 {
             app_set_toast(mut st, "$name is empty", now_ns)
@@ -288,7 +298,7 @@ priv fn app_paste_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId
 
 /// Copy snippet `id`, expanded, to the clipboard (a `{cursor}` marker leaves no trace).
 priv fn app_copy_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    if app_try_open_snippet_template(mut st, host, id, true) { return () }
+    if app_try_open_snippet_template(mut st, host, id, SnippetDelivery.Copy) { return () }
     if app_expand_snippet(mut st, host, id) is .Some((exp, name, clip_truncated)) {
         if exp.text.len() == 0 {
             app_set_toast(mut st, "$name is empty", now_ns)

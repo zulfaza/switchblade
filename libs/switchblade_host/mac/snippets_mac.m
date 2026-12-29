@@ -3,7 +3,9 @@
 // - Clears its 64-UTF16 buffer immediately under Carbon Secure Event Input, password managers, or Switchblade focus.
 // - Hands matched templates to Blood via snippets_pending / snippets_take / snippets_apply so
 //   src/snippet_format.blood is the sole placeholder and {cursor} expander, then pastes via
-//   desktop_ax_mac.m's transient snapshot/restore transaction, stepping the caret back for {cursor}.
+//   clip_rich_mac.m's transient snapshot/restore transaction, stepping the caret back for {cursor}.
+// - snippets_hold keeps a taken candidate while the launcher panel asks for the snippet's arguments;
+//   snippets_apply_held returns to the target and replaces the keyword only if it is still there.
 #if !__has_feature(objc_arc)
 #error "libs/switchblade_host/mac requires -fobjc-arc"
 #endif
@@ -28,6 +30,9 @@
 #define SNIP_IDLE_RESET_NS     5000000000uLL
 #define SNIP_PENDING_TTL_NS    2000000000uLL
 #define SNIP_CURSOR_MAX        1024uLL
+#define SNIP_REFOCUS_MS        70
+#define SNIP_REFOCUS_TRIES     6
+#define SNIP_HUD_MS            2400uLL
 
 // `delimiter` is the character typed after the keyword, or 0 when the keyword fired on its own.
 typedef struct {
@@ -65,6 +70,9 @@ static bool             g_snip_boundary_before = true;
 static uint64_t         g_snip_last_key_ns = 0uLL;
 static SnipPending      g_snip_pending;
 static SnipInFlight     g_snip_in_flight;
+// Main thread only: the candidate the argument prompt answers, and the text at its caret then.
+static SnipInFlight     g_snip_held;
+static NSString        *g_snip_held_text = nil;
 static CFMachPortRef    g_snip_tap = NULL;
 static CFRunLoopSourceRef g_snip_rl_src = NULL;
 static id               g_snip_ws_obs = nil;
@@ -129,6 +137,11 @@ static bool snip_app_allows_expansion(NSRunningApplication *app) {
     NSSet<NSString *> *excluded = g_snip_excluded;
     pthread_mutex_unlock(&g_snip_mu);
     return !snip_app_is_excluded(excluded, app.bundleIdentifier, app.localizedName);
+}
+
+static void snip_drop_held(void) {
+    memset(&g_snip_held, 0, sizeof(g_snip_held));
+    g_snip_held_text = nil;
 }
 
 static bool snip_target_is_safe(pid_t expected_pid) {
@@ -450,6 +463,7 @@ void switchblade_snippets_on_panel_visible(bool visible) {
         atomic_store_explicit(&g_snip_panel_visible, true, memory_order_release);
         snip_clear_buffer();
     } else {
+        snip_drop_held();
         atomic_store_explicit(&g_snip_panel_visible, false, memory_order_release);
     }
 }
@@ -635,6 +649,24 @@ uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap
     return need;
 }
 
+// What replaces the keyword of `typed`, by the trigger setting's rule for its delimiter.
+static SwitchbladeSnippetPaste snip_paste(SnipInFlight typed, NSString *text, NSData *html, uint64_t cursor_back) {
+    pthread_mutex_lock(&g_snip_mu);
+    bool keep_delimiter = g_snip_trigger != SNIP_TRIGGER_DELIMITER_REMOVED;
+    pthread_mutex_unlock(&g_snip_mu);
+    SwitchbladeSnippetPaste paste = { .erase_utf16 = (NSUInteger)typed.kw_len, .text = text, .html = html, .cursor_back = cursor_back };
+    bool delimited = typed.delimiter != 0u;
+    paste.keep_next = delimited && keep_delimiter && html;
+    if (delimited && !paste.keep_next) {
+        paste.erase_utf16++;
+        if (keep_delimiter) {
+            paste.text = [text stringByAppendingString:[NSString stringWithCharacters:&typed.delimiter length:1u]];
+            if (cursor_back > 0uLL) paste.cursor_back++;
+        }
+    }
+    return paste;
+}
+
 // Consume g_snip_in_flight, re-check every focus and safety guard, and paste into the saved PID.
 uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back) {
     if (host == 0uLL) return 0uLL;
@@ -644,7 +676,6 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
     SnipInFlight inflight;
     memset(&inflight, 0, sizeof(inflight));
     pthread_mutex_lock(&g_snip_mu);
-    bool keep_delimiter = g_snip_trigger != SNIP_TRIGGER_DELIMITER_REMOVED;
     if (atomic_load_explicit(&g_snip_host, memory_order_acquire) == host) {
         inflight = g_snip_in_flight;
         snip_clear_in_flight_locked();
@@ -670,22 +701,95 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
             !snip_target_is_safe(inflight.pid)) {
             return 0uLL;
         }
-        SwitchbladeSnippetPaste paste = {
-            .erase_utf16 = (NSUInteger)inflight.kw_len,
-            .text = expanded,
-            .html = html_len > 0uLL ? [NSData dataWithBytes:html length:(NSUInteger)html_len] : nil,
-            .cursor_back = cursor_back,
-        };
-        bool delimited = inflight.delimiter != 0u;
-        paste.keep_next = delimited && keep_delimiter && paste.html;
-        if (delimited && !paste.keep_next) {
-            paste.erase_utf16++;
-            if (keep_delimiter) {
-                paste.text = [expanded stringByAppendingString:[NSString stringWithCharacters:&inflight.delimiter length:1u]];
-                if (cursor_back > 0uLL) paste.cursor_back++;
-            }
-        }
+        SwitchbladeSnippetPaste paste = snip_paste(inflight, expanded, html_len > 0uLL ? [NSData dataWithBytes:html length:(NSUInteger)html_len] : nil, cursor_back);
         switchblade_desktop_expand_snippet_for_pid(inflight.pid, paste);
         return 1uLL;
     }
+}
+
+// The caret offset of the focused field and the `units` UTF-16 units before it, or nil when the app
+// does not report them.
+static NSString *snip_text_at_caret(pid_t pid, NSUInteger units) {
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return nil;
+    NSString *found = nil;
+    CFTypeRef field = NULL, selection = NULL, value = NULL;
+    AXValueRef before = NULL;
+    CFRange caret = CFRangeMake(0, 0);
+    AXUIElementSetMessagingTimeout(app, 0.15f);
+    if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &field) != kAXErrorSuccess || !field) goto done;
+    AXUIElementSetMessagingTimeout((AXUIElementRef)field, 0.15f);
+    if (AXUIElementCopyAttributeValue((AXUIElementRef)field, kAXSelectedTextRangeAttribute, &selection) != kAXErrorSuccess || !selection) goto done;
+    if (CFGetTypeID(selection) != AXValueGetTypeID() || !AXValueGetValue((AXValueRef)selection, kAXValueCFRangeType, &caret)) goto done;
+    if (caret.length != 0 || caret.location < (CFIndex)units) goto done;
+    CFRange typed = CFRangeMake(caret.location - (CFIndex)units, (CFIndex)units);
+    before = AXValueCreate(kAXValueCFRangeType, &typed);
+    if (!before || AXUIElementCopyParameterizedAttributeValue((AXUIElementRef)field, kAXStringForRangeParameterizedAttribute, before, &value) != kAXErrorSuccess || !value) goto done;
+    if (CFGetTypeID(value) == CFStringGetTypeID()) found = [NSString stringWithFormat:@"%ld:%@", (long)caret.location, (__bridge NSString *)value];
+done:
+    if (value) CFRelease(value);
+    if (before) CFRelease(before);
+    if (selection) CFRelease(selection);
+    if (field) CFRelease(field);
+    CFRelease(app);
+    return found;
+}
+
+static NSUInteger snip_typed_units(SnipInFlight typed) {
+    return (NSUInteger)typed.kw_len + (typed.delimiter != 0u ? 1u : 0u);
+}
+
+// Keep the taken candidate while the panel, which cancels every other one, asks for its arguments.
+uint64_t switchblade_mac_snippets_hold(uint64_t host) {
+    snip_drop_held();
+    if (host == 0uLL || switchblade_desktop_live_host(host) == 0uLL) return 0uLL;
+    pthread_mutex_lock(&g_snip_mu);
+    SnipInFlight typed = g_snip_in_flight;
+    snip_clear_in_flight_locked();
+    pthread_mutex_unlock(&g_snip_mu);
+    if (!typed.active || atomic_load_explicit(&g_snip_epoch, memory_order_acquire) != typed.epoch) return 0uLL;
+    @autoreleasepool {
+        if (!snip_target_is_safe(typed.pid)) return 0uLL;
+        g_snip_held = typed;
+        g_snip_held_text = snip_text_at_caret(typed.pid, snip_typed_units(typed));
+    }
+    return 1uLL;
+}
+
+static void snip_paste_when_focused(uint64_t host, SnipInFlight held, SwitchbladeSnippetPaste paste, NSString *held_text, int tries) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SNIP_REFOCUS_MS * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (switchblade_desktop_live_host(host) == 0uLL) return;
+        if (!snip_target_is_safe(held.pid)) {
+            if (tries > 1) {
+                snip_paste_when_focused(host, held, paste, held_text, tries - 1);
+                return;
+            }
+        } else if (!held_text || [held_text isEqualToString:snip_text_at_caret(held.pid, snip_typed_units(held))]) {
+            switchblade_desktop_expand_snippet_for_pid(held.pid, paste);
+            return;
+        }
+        NSData *text = [paste.text dataUsingEncoding:NSUTF8StringEncoding];
+        if (!switchblade_mac_write_clipboard_rich(host, text.bytes, text.length, NULL, 0uLL, paste.html.bytes, paste.html.length)) return;
+        static const char kCopied[] = "Copied the snippet. The text field changed.";
+        (void)switchblade_mac_ai_toast(host, (const uint8_t *)kCopied, sizeof(kCopied) - 1u, SNIP_HUD_MS);
+    });
+}
+
+// Hide the panel, go back to the held target and replace the keyword there; copy the text when the
+// keyword is gone.
+uint64_t switchblade_mac_snippets_apply_held(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back) {
+    SnipInFlight held = g_snip_held;
+    NSString *held_text = g_snip_held_text;
+    snip_drop_held();
+    if (!held.active || host == 0uLL || switchblade_desktop_live_host(host) == 0uLL || !ax_can_post_events()) return 0uLL;
+    if (!text || text_len == 0uLL || text_len > SNIP_AUTOEXPAND_MAX || (html_len > 0uLL && !html) || cursor_back > SNIP_CURSOR_MAX) return 0uLL;
+    @autoreleasepool {
+        NSString *expanded = g2_ns_from_utf8(text, text_len);
+        if (!expanded || expanded.length == 0u) return 0uLL;
+        SwitchbladeSnippetPaste paste = snip_paste(held, expanded, html_len > 0uLL ? [NSData dataWithBytes:html length:(NSUInteger)html_len] : nil, cursor_back);
+        (void)switchblade_mac_on_set_visible(host, 0uLL);
+        (void)blood_ui_hide_to_app(host, (int32_t)held.pid);
+        snip_paste_when_focused(host, held, paste, held_text, SNIP_REFOCUS_TRIES);
+    }
+    return 1uLL;
 }

@@ -129,6 +129,14 @@ void switchblade_desktop_expand_snippet_for_pid(pid_t pid, SwitchbladeSnippetPas
     abort();
 }
 
+uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; abort(); }
+uint64_t blood_ui_hide_to_app(uint64_t host, int32_t pid) { (void)host; (void)pid; abort(); }
+uint64_t switchblade_mac_ai_toast(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ttl_ms) { (void)host; (void)text; (void)len; (void)ttl_ms; abort(); }
+uint64_t switchblade_mac_write_clipboard_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len) {
+    (void)host; (void)text; (void)text_len; (void)rtf; (void)rtf_len; (void)html; (void)html_len;
+    abort();
+}
+
 _Atomic(SwitchbladeDesktop *) g_desktop;
 _Atomic uint64_t g_active_host = 1;
 _Atomic bool g_ax_perm_prompt_active = false;
@@ -348,6 +356,17 @@ static void check_expansion_rules(void) {
     assert(g_snip_trigger == SNIP_TRIGGER_DELIMITER && g_snip_delay_ms == SNIP_DELAY_MIN_MS && g_snip_excluded.count == 2);
     assert(!switchblade_mac_snippets_configure(1, 3, 0, NULL, 0) && !switchblade_mac_snippets_configure(1, 0, SNIP_DELAY_MAX_MS + 1, NULL, 0));
     assert(g_snip_trigger == SNIP_TRIGGER_DELIMITER);
+
+    SnipInFlight typed = { .active = true, .pid = 7, .kw_len = 3, .delimiter = ' ' };
+    NSData *html = [NSData dataWithBytes:"<b>x</b>" length:8];
+    SwitchbladeSnippetPaste plain = snip_paste(typed, @"x", nil, 2), rich = snip_paste(typed, @"x", html, 2);
+    assert(plain.erase_utf16 == 4 && !plain.keep_next && [plain.text isEqualToString:@"x "] && plain.cursor_back == 3);
+    assert(rich.erase_utf16 == 3 && rich.keep_next && [rich.text isEqualToString:@"x"] && rich.cursor_back == 2);
+    assert(switchblade_mac_snippets_configure(1, SNIP_TRIGGER_DELIMITER_REMOVED, 0, NULL, 0) == 1);
+    rich = snip_paste(typed, @"x", html, 0);
+    assert(rich.erase_utf16 == 4 && !rich.keep_next && snip_paste(typed, @"x", nil, 0).text.length == 1);
+    assert(switchblade_mac_snippets_hold(1) == 0 && switchblade_mac_snippets_apply_held(1, apps, 3, NULL, 0, 0) == 0);
+
     assert(switchblade_mac_snippets_configure(1, SNIP_TRIGGER_TYPED, 250, NULL, 0) == 1 && g_snip_delay_ms == 250 && g_snip_excluded.count == 0);
 }
 
