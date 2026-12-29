@@ -1,0 +1,321 @@
+/// Moments moved by durations and the time between moments: `today + 3 weeks - 4 days`,
+/// `tomorrow at 9am + 90 min`, `thursday in 4 weeks`, `hours until 9am`, `hours between 9am and 5pm`.
+namespace switchblade
+
+/// Calendar parts keep the wall clock; `seconds` is elapsed time.
+@derive(Copy)
+priv struct DtDuration {
+    months: i64 = 0,
+    days: i64 = 0,
+    business_days: i64 = 0,
+    seconds: i64 = 0,
+}
+
+/// A local wall-clock moment. `clock` is false for a whole day; `now` marks the current instant.
+@derive(Copy)
+priv struct DtWall { seconds: i64, clock: bool, now: bool = false }
+
+@derive(Eq, Copy)
+priv enum DtElapsedUnit { Seconds, Minutes, Hours, Parts }
+
+@derive(Copy)
+priv enum DtMomentQuery {
+    /// A moved moment. `elapsed` marks a pure elapsed shift from now, shown at its own UTC offset.
+    Shifted { wall: DtWall, elapsed: bool }
+    /// The time between now and `at_s`.
+    Until { unit: DtElapsedUnit, at_s: i64 }
+    /// The time between two clocks; the second is on the next day when it is earlier.
+    Between { unit: DtElapsedUnit, seconds: i64 }
+}
+
+priv const DT_WEEKDAY_STARTS: [str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+@budget(max_heap_allocs: 0)
+priv fn dt_chain_may_start(query: str, at: u64) -> bool {
+    for w in DT_WEEKDAY_STARTS {
+        if dt_starts_ci(query, at, w) { return true }
+    } else {
+        dt_starts_ci(query, at, "hrs ") || dt_starts_ci(query, at, "min") || dt_starts_ci(query, at, "sec")
+            || dt_starts_ci(query, at, "noon ") || dt_starts_ci(query, at, "midnight ")
+    }
+}
+
+priv fn dt_duration_add(d: DtDuration, value: f64, word: str) -> Option<DtDuration> {
+    let out = d
+    let scale: f64 = match word {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1.0
+        _ => match dt_unit(word) ?? return .None { DtUnit.Minute => 60.0, DtUnit.Hour => 3600.0, _ => 0.0 }
+    }
+    if scale > 0.0 {
+        let seconds = value * scale
+        if seconds != seconds.floor() { return .None }
+        out.seconds = out.seconds + seconds.to_i64()
+        return .Some(out)
+    }
+    if value != value.floor() { return .None }
+    let n = value.to_i64()
+    match dt_unit(word) ?? return .None {
+        DtUnit.Day => out.days = out.days + n
+        DtUnit.Week => out.days = out.days + n * 7
+        DtUnit.BusinessDay => out.business_days = out.business_days + n
+        DtUnit.Month => out.months = out.months + n
+        DtUnit.Year => out.months = out.months + n * 12
+        DtUnit.Minute | DtUnit.Hour => return .None
+    }
+    .Some(out)
+}
+
+/// `1 day 2h 15min`, `1.5 hours` or `2 weeks and 3 days`; the whole text must be a duration.
+priv fn dt_parse_duration(raw: str) -> Option<DtDuration> {
+    let s = std.text.trim(raw)
+    let out = DtDuration {}
+    let i: u64 = 0
+    if s.len() == 0 { return .None }
+    while i < s.len() {
+        let num_end = i
+        while num_end < s.len() && (dt_digit(s.byte(num_end)) || (s.byte(num_end) == '.' && num_end > i)) { num_end = num_end + 1 }
+        if num_end == i || num_end - i > 9 { return .None }
+        let value = std.num.parse_f64(s[i..num_end]) ?? return .None
+        let word_at = skip_spaces(s, num_end)
+        let word_end = word_at
+        while word_end < s.len() && !dt_digit(s.byte(word_end)) { word_end = word_end + 1 }
+        let word = std.text.trim(s[word_at..word_end])
+        if word_end < s.len() && word.ends_with(" and") { word = word[0..(word.len() - 4)].clone() }
+        out = dt_duration_add(out, value, word) ?? return .None
+        i = word_end
+    }
+    .Some(out)
+}
+
+priv fn dt_wall_shift(base: DtWall, d: DtDuration, sign: i64) -> Option<DtWall> {
+    if d.seconds != 0 && !base.clock { return .None }
+    let day = dt_floor_div(base.seconds, DT_DAY_S)
+    let time = dt_floor_mod(base.seconds, DT_DAY_S)
+    if d.months != 0 { day = dt_add_months(day, sign * d.months) }
+    if day < dt_min_day() || day > dt_max_day() { return .None }
+    day = day + sign * d.days
+    if d.business_days != 0 { day = dt_add_business_days(day, sign * d.business_days) }
+    let seconds = day * DT_DAY_S + time + sign * d.seconds
+    let landed = dt_floor_div(seconds, DT_DAY_S)
+    if landed < dt_min_day() || landed > dt_max_day() { return .None }
+    .Some(DtWall { seconds, clock: base.clock })
+}
+
+/// `17.2.26` or `17.2.2026`, day first. Two-digit years are 1969 to 2068.
+priv fn dt_parse_dotted_date(s: str) -> Option<(i64, bool)> {
+    let parts = std.text.split(s, ".")
+    if parts.len() != 3 || parts[0].len() > 2 || parts[1].len() > 2 || (parts[2].len() != 2 && parts[2].len() != 4) { return .None }
+    let d = dt_whole_number(parts[0]) ?? return .None
+    let m = dt_whole_number(parts[1]) ?? return .None
+    let y = dt_whole_number(parts[2]) ?? return .None
+    let full = parts[2].len() == 4
+    let year = if full { y.value } else if y.value < 69 { 2000 + y.value } else { 1900 + y.value }
+    if m.value < 1 || d.value < 1 || !dt_valid_date(year, m.value.to_u64(), d.value.to_u64()) { return .None }
+    .Some((days_from_civil(year, m.value.to_u64(), d.value.to_u64()), full))
+}
+
+/// The minute of the day `s` names when all of it is a clock: `9am`, `17:45`, `noon`.
+priv fn dt_whole_clock(s: str) -> Option<i64> {
+    if s == "noon" { return .Some(720) }
+    if s == "midnight" { return .Some(0) }
+    let clock = dt_parse_clock(s) ?? return .None
+    if clock.end == s.len() { .Some(clock.minutes) } else { .None }
+}
+
+/// `now`, `today`, `june 3`, `17:45` or `tomorrow at 9am` as local wall time.
+priv fn dt_parse_wall(raw: str, now_s: i64, local_offset_s: i64, bias: DtYearBias) -> Option<DtWall> {
+    let s = std.text.trim(raw)
+    let local_now = now_s + local_offset_s
+    let today = dt_floor_div(local_now, DT_DAY_S)
+    if s == "now" { return .Some(DtWall { seconds: local_now, clock: true, now: true }) }
+    if dt_whole_clock(s) is .Some(minutes) { return .Some(DtWall { seconds: today * DT_DAY_S + minutes * 60, clock: true }) }
+    if dt_parse_date_expr(s, today, bias) is .Some((day, _)) { return .Some(DtWall { seconds: day * DT_DAY_S, clock: false }) }
+    for p: u64 in 1..s.len() {
+        if s.byte(p) != ' ' { continue }
+        if dt_whole_clock(s[(p + 1)..s.len()]) is .Some(minutes) {
+            let head = s[0..p].clone()
+            let date = if head.ends_with(" at") { head[0..(head.len() - 3)].clone() } else { head }
+            let (day, _) = dt_parse_date_expr(date, today, bias) ?? return .None
+            return .Some(DtWall { seconds: day * DT_DAY_S + minutes * 60, clock: true })
+        }
+    } else { .None }
+}
+
+/// The terms of `q` from `at` on, such as `+ 100 weekdays - 4 + 2`, applied to `base` in written order. A
+/// bare number is hours after a clock and days after a date, and a `-` before one needs spaces: `may 1-3`
+/// is a range.
+priv fn dt_apply_terms(base: DtWall, q: str, at: u64) -> Option<DtMomentQuery> {
+    let wall = base
+    let elapsed = base.now
+    let i = at
+    while i < q.len() {
+        let sign: i64 = if q.byte(i) == '-' { -1 } else { 1 }
+        let end = i + 1
+        while end < q.len() && q.byte(end) != '+' && q.byte(end) != '-' { end = end + 1 }
+        let term = std.text.trim(q[(i + 1)..end])
+        let spaced = q.byte(i - 1) == ' ' && i + 1 < q.len() && q.byte(i + 1) == ' '
+        let duration = match dt_whole_number(term) {
+            .Some(n) => if n.digits > 6 || (sign < 0 && !spaced) { return .None } else if wall.clock { DtDuration { seconds: n.value * 3600 } } else { DtDuration { days: n.value } }
+            .None => dt_parse_duration(term) ?? return .None
+        }
+        elapsed = elapsed && duration.months == 0 && duration.days == 0 && duration.business_days == 0
+        wall = dt_wall_shift(wall, duration, sign) ?? return .None
+        i = end
+    }
+    .Some(DtMomentQuery.Shifted { wall, elapsed })
+}
+
+/// The upcoming `monday`, today included; it takes only spelled durations (`monday + 3 days`).
+priv fn dt_parse_weekday_chain(q: str, at: u64, today: i64) -> Option<DtMomentQuery> {
+    let weekday = dt_weekday_from_name(std.text.trim(q[0..at])) ?? return .None
+    if dt_digit(q.byte(q.len() - 1)) { return .None }
+    let day = today + dt_floor_mod(weekday - weekday_index(today).to_i64(), 7)
+    dt_apply_terms(DtWall { seconds: day * DT_DAY_S, clock: false }, q, at)
+}
+
+priv fn dt_parse_chain(q: str, now_s: i64, local_offset_s: i64) -> Option<DtMomentQuery> {
+    let today = dt_floor_div(now_s + local_offset_s, DT_DAY_S)
+    for p: u64 in 1..q.len() {
+        if (q.byte(p) != '+' && q.byte(p) != '-') || p + 1 == q.len() { continue }
+        let head = std.text.trim(q[0..p])
+        if dt_parse_iso_ym(head) is .Some(_) { continue }
+        if dt_parse_weekday_chain(q, p, today) is .Some(found) { return .Some(found) }
+        if dt_parse_wall(head, now_s, local_offset_s, DtYearBias.Current) is .Some(base) {
+            if dt_apply_terms(base, q, p) is .Some(found) { return .Some(found) }
+        }
+    } else { .None }
+}
+
+/// `in 75 min`, `2h 30m ago`, `3 hours after 5pm`, `1 day 2h before june 3 at 9am`.
+priv fn dt_parse_offset_phrase(q: str, now_s: i64, local_offset_s: i64) -> Option<DtMomentQuery> {
+    let (span, sign, moment): (str, i64, str) = if dt_suffix(q, "in ") is .Some(rest) { (rest, 1, "now") }
+        else if q.ends_with(" ago") { (q[0..(q.len() - 4)].clone(), -1, "now") }
+        else {
+            let seps: [(str, i64); 3] = [(" from ", 1), (" after ", 1), (" before ", -1)]
+            for item in seps {
+                if std.text.find_sub_in(q, 0, q.len(), item.0) is .Some(p) {
+                    break (q[0..p].clone(), item.1, q[(p + item.0.len())..q.len()].clone())
+                }
+            } else { return .None }
+        }
+    let d = dt_parse_duration(span) ?? return .None
+    let base = dt_parse_wall(moment, now_s, local_offset_s, DtYearBias.Current) ?? return .None
+    let elapsed = base.now && d.months == 0 && d.days == 0 && d.business_days == 0
+    .Some(DtMomentQuery.Shifted { wall: dt_wall_shift(base, d, sign) ?? return .None, elapsed })
+}
+
+/// `thursday in 4 weeks`: that weekday of the Monday-first week four weeks on.
+priv fn dt_parse_weekday_in_weeks(q: str, today: i64) -> Option<DtMomentQuery> {
+    let words = dt_split_words(q)
+    if words.len() != 4 || words[1] != "in" || (words[3] != "week" && words[3] != "weeks") { return .None }
+    let weekday = dt_weekday_from_name(words[0]) ?? return .None
+    let n = dt_whole_number(words[2]) ?? return .None
+    if n.digits > 4 { return .None }
+    let day = dt_week_start(today) + n.value * 7 + dt_floor_mod(weekday + 6, 7)
+    .Some(DtMomentQuery.Shifted { wall: DtWall { seconds: day * DT_DAY_S, clock: false }, elapsed: false })
+}
+
+priv fn dt_elapsed_unit(raw: str) -> Option<DtElapsedUnit> {
+    match raw {
+        "s" | "sec" | "secs" | "seconds" => .Some(DtElapsedUnit.Seconds)
+        "min" | "mins" | "minutes" => .Some(DtElapsedUnit.Minutes)
+        "h" | "hr" | "hrs" | "hours" => .Some(DtElapsedUnit.Hours)
+        "time" | "how long" => .Some(DtElapsedUnit.Parts)
+        _ => .None
+    }
+}
+
+/// `hours until 9am`, `how long till tomorrow at 7:30`, `mins since noon`.
+priv fn dt_parse_until(q: str, now_s: i64, local_offset_s: i64) -> Option<DtMomentQuery> {
+    let body = dt_suffix(q, "how many ") ?? q.clone()
+    for item in [(" until ", true), (" till ", true), (" til ", true), (" since ", false)] {
+        let p = std.text.find_sub_in(body, 0, body.len(), item.0) ?? continue
+        let unit = dt_elapsed_unit(body[0..p]) ?? return .None
+        let target = std.text.trim(body[(p + item.0.len())..body.len()])
+        let wall = dt_parse_wall(target, now_s, local_offset_s, if item.1 { DtYearBias.Forward } else { DtYearBias.Backward }) ?? return .None
+        if wall.now { return .None }
+        let at_s = wall.seconds
+        if dt_whole_clock(target) is .Some(_) {
+            let local_now = now_s + local_offset_s
+            if item.1 && at_s <= local_now { at_s = at_s + DT_DAY_S }
+            if !item.1 && at_s > local_now { at_s = at_s - DT_DAY_S }
+        }
+        return .Some(DtMomentQuery.Until { unit, at_s })
+    } else { .None }
+}
+
+/// `hours from 10pm to 2am` or `minutes between 9am and 5pm`.
+priv fn dt_parse_clock_span(q: str) -> Option<DtMomentQuery> {
+    let (unit, body, sep): (DtElapsedUnit, str, str) = for form in [(" between ", " and "), (" from ", " to ")] {
+        if std.text.find_sub_in(q, 0, q.len(), form.0) is .Some(p) {
+            break (dt_elapsed_unit(q[0..p]) ?? return .None, q[(p + form.0.len())..q.len()].clone(), form.1.clone())
+        }
+    } else { return .None }
+    let p = std.text.find_sub_in(body, 0, body.len(), sep) ?? return .None
+    let a = dt_whole_clock(std.text.trim(body[0..p])) ?? return .None
+    let b = dt_whole_clock(std.text.trim(body[(p + sep.len())..body.len()])) ?? return .None
+    if a == b { return .None }
+    .Some(DtMomentQuery.Between { unit, seconds: dt_floor_mod(b - a, 1440) * 60 })
+}
+
+priv fn dt_parse_moment_query(raw: str, now_s: i64, local_offset_s: i64) -> Option<DtMomentQuery> {
+    let q = if raw.ends_with("?") { std.text.trim(raw[0..(raw.len() - 1)]) } else { raw.clone() }
+    if q.len() < 4 { return .None }
+    if dt_parse_clock_span(q) is .Some(found) { return .Some(found) }
+    if dt_parse_until(q, now_s, local_offset_s) is .Some(found) { return .Some(found) }
+    if dt_parse_weekday_in_weeks(q, dt_floor_div(now_s + local_offset_s, DT_DAY_S)) is .Some(found) { return .Some(found) }
+    if dt_parse_offset_phrase(q, now_s, local_offset_s) is .Some(found) { return .Some(found) }
+    dt_parse_chain(q, now_s, local_offset_s)
+}
+
+/// The UTC second whose local offset decides the answer, or `.None` when only wall time matters.
+priv fn dt_moment_query_epoch(q: str, now_s: i64, local_offset_s: i64) -> Option<i64> {
+    match dt_parse_moment_query(q, now_s, local_offset_s) ?? return .None {
+        DtMomentQuery.Shifted { wall, elapsed } => if elapsed { .Some(wall.seconds - local_offset_s) } else { .None }
+        DtMomentQuery.Until { at_s, .. } => .Some(at_s - local_offset_s)
+        DtMomentQuery.Between { .. } => .None
+    }
+}
+
+priv fn dt_elapsed_text(seconds: i64, unit: DtElapsedUnit) -> (str, str) {
+    let (size, word): (f64, str) = match unit {
+        DtElapsedUnit.Seconds => (1.0, "second")
+        DtElapsedUnit.Minutes => (60.0, "minute")
+        DtElapsedUnit.Hours => (3600.0, "hour")
+        DtElapsedUnit.Parts => {
+            let days = seconds / DT_DAY_S
+            let time = dt_duration_hm(seconds % DT_DAY_S)
+            let text = if days == 0 { time } else if seconds % DT_DAY_S < 60 { "${days}d" } else { "${days}d $time" }
+            return (text.clone(), text)
+        }
+    }
+    let count = fmt_decimal_trimmed(seconds.to_f64() / size, 2)
+    ("$count $word${if count == "1" { "" } else { "s" }}", count.clone())
+}
+
+/// Answer chained shifts, offsets from a moment, and the time until, since or between moments.
+priv fn dt_eval_moment_query(q: str, now_s: i64, local_offset_s: i64, target_offset_s: i64) -> Option<DateTimeAnswer> {
+    match dt_parse_moment_query(q, now_s, local_offset_s) ?? return .None {
+        DtMomentQuery.Shifted { wall, elapsed } => {
+            let at = if elapsed { wall.seconds + target_offset_s - local_offset_s } else { wall.seconds }
+            let day = dt_floor_div(at, DT_DAY_S)
+            let time = dt_floor_mod(at, DT_DAY_S)
+            let stamp = if wall.clock { "${dt_ymd(day)} ${dt_hm24(time)}" } else { dt_ymd(day) }
+            let title = if wall.clock { "${dt_long_date(day)} ${dt_clock12(time / 60)}" } else { dt_long_date(day) }
+            .Some(DateTimeAnswer { title, subtitle: "$q  ·  $stamp", copy_text: stamp.clone(), category: "Date" })
+        }
+        DtMomentQuery.Until { unit, at_s } => {
+            let now = if unit is DtElapsedUnit.Seconds { now_s } else { now_s - dt_floor_mod(now_s, 60) }
+            let gap = at_s - target_offset_s - now
+            let (text, count) = dt_elapsed_text(gap.abs(), unit)
+            let word = if gap >= 0 { "until" } else { "since" }
+            let day = dt_floor_div(at_s, DT_DAY_S)
+            let clock = dt_clock12(dt_floor_mod(at_s, DT_DAY_S) / 60)
+            .Some(DateTimeAnswer { title: text, subtitle: "$word ${dt_long_date(day)} $clock", copy_text: count, category: "Date" })
+        }
+        DtMomentQuery.Between { unit, seconds } => {
+            let (text, count) = dt_elapsed_text(seconds, unit)
+            .Some(DateTimeAnswer { title: text, subtitle: q.clone(), copy_text: count, category: "Date" })
+        }
+    }
+}
