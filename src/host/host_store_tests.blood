@@ -213,3 +213,73 @@ test "notes never follow a symlink and only leave through the Trash" {
         }
     }
 }
+
+test "the notes window saves after a delay, on switch, on hide and on quit" {
+    let host = HostHandle { raw: 0 }
+    let ms: u64 = 1_000_000
+    provide { std.sys.Host, NotesSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Notes.Sim } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("", t.path())
+            let folder = app_notes_folder(st) ?? NoteFolder.Chosen { path: "" }
+            assert folder is NoteFolder.AppData { .. }
+
+            app_notes_toggle(mut st, host, 0)
+            assert NotesSimControl.shown() && NotesSimControl.title() == "New Note" && notes_test_titles(folder).len() == 0
+            NotesSimControl.type_text("first")
+            app_notes_edited(mut st, 100 * ms)
+            app_notes_edited(mut st, 700 * ms)
+            app_notes_tick(mut st, host, 899 * ms)
+            assert notes_test_titles(folder).len() == 0
+            app_notes_tick(mut st, host, 900 * ms)
+            assert note_read(folder, "Untitled")?.text == "first" && NotesSimControl.title() == "Untitled"
+            assert notes_save_due_ns(st.live.notes.window) is .None
+
+            NotesSimControl.type_text("second")
+            app_notes_open(mut st, host, NotesTarget.New, 1000 * ms)
+            assert note_read(folder, "Untitled")?.text == "second" && NotesSimControl.text() == ""
+            app_notes_toggle(mut st, host, 1100 * ms)
+            assert !NotesSimControl.shown() && notes_test_titles(folder).len() == 1
+
+            app_notes_toggle(mut st, host, 1200 * ms)
+            assert NotesSimControl.title() == "Untitled" && NotesSimControl.text() == "second"
+            NotesSimControl.type_text("mine")
+            assert note_write(folder, "Untitled", "theirs", NoteBase.Latest) is .Ok(NoteSaved.Saved { .. })
+            app_notes_shutdown(mut st, host, 1300 * ms)
+            assert note_read(folder, "Untitled")?.text == "theirs" && notes_test_titles(folder).len() == 2
+            app_notes_toggle(mut st, host, 1400 * ms)
+            assert NotesSimControl.text() == "mine"
+        }
+    }
+}
+
+test "text the notes folder refuses stays in the window and survives a quit" {
+    if std.os.windows() { return () }
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, NotesSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Notes.Sim } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("", t.path())
+            app_notes_open(mut st, host, NotesTarget.New, 0)
+            let folder = app_notes_folder(st) ?? NoteFolder.Chosen { path: "" }
+            let dir = note_dir(folder)?
+            std.sys.Fs.remove(dir)?
+            std.sys.Fs.write(dir, std.bytes.of_str("in the way"))?
+            NotesSimControl.type_text("keep me")
+            app_notes_toggle(mut st, host, 10)
+            assert NotesSimControl.shown() && NotesSimControl.title().contains("not saved") && NotesSimControl.text() == "keep me"
+            assert notes_save_due_ns(st.live.notes.window) is .Some(_)
+            app_notes_shutdown(mut st, host, 20)
+            std.sys.Fs.remove(dir)?
+            app_notes_toggle(mut st, host, 30)
+            assert NotesSimControl.text() == "keep me" && note_read(folder, "Untitled")?.text == "keep me"
+            app_notes_toggle(mut st, host, 40)
+            app_notes_open(mut st, host, NotesTarget.New, 50)
+            assert notes_test_titles(folder).len() == 1
+        }
+    }
+}

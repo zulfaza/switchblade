@@ -169,6 +169,8 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 // A negative ticket here means a prefix was sent before the inline paste stopped.
 #define SWITCHBLADE_MENU_PASTE_PARTIAL 413
 #define SWITCHBLADE_MENU_HTTP_READY 414
+#define SWITCHBLADE_MENU_NOTES_EDITED 415
+#define SWITCHBLADE_MENU_NOTES_CLOSED 416
 
 // HostEvent.a codes on a Tick event (SWITCHBLADE_EV_TICK == 1u).
 #define SWITCHBLADE_TICK_CAMERA_FRAME 2
@@ -331,7 +333,13 @@ uint64_t switchblade_mac_quicklook(uint64_t host, const uint8_t *path, uint64_t 
 uint64_t switchblade_mac_pick_color(uint64_t host);
 int64_t  switchblade_mac_pick_import(uint64_t host, uint8_t *buf, uint64_t cap);
 
-// Notes: system Trash and folder picker (-1 = unavailable on this platform).
+// Notes: one floating text window, system Trash and folder picker (-1 = unavailable on this platform).
+int64_t  switchblade_mac_notes_window_open(uint64_t host, const uint8_t *title, uint64_t title_len, const uint8_t *text, uint64_t text_len, const uint8_t *frame, uint64_t frame_len);
+int64_t  switchblade_mac_notes_window_show(uint64_t host);
+uint64_t switchblade_mac_notes_window_hide(uint64_t host);
+uint64_t switchblade_mac_notes_window_title(uint64_t host, const uint8_t *title, uint64_t len);
+int64_t  switchblade_mac_notes_window_text(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_notes_window_frame(uint64_t host, uint8_t *buf, uint64_t cap);
 int64_t  switchblade_mac_notes_trash(const uint8_t *path, uint64_t len);
 int64_t  switchblade_mac_notes_pick_folder(uint64_t host, uint8_t *buf, uint64_t cap);
 
