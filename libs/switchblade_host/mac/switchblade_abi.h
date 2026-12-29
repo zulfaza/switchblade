@@ -220,7 +220,8 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_BT_OP_CONNECT      1u
 #define SWITCHBLADE_BT_OP_DISCONNECT   2u
 
-// Hyperkey config bits for switchblade_mac_hyperkey_set; bits 2-3 are the quick press (SkQuick).
+// Hyperkey config bits for switchblade_mac_hyperkey_set; bits 2-3 are the quick press (SkQuick),
+// bits 4-7 the key.
 #define SWITCHBLADE_HYPERKEY_ON           1u
 #define SWITCHBLADE_HYPERKEY_SHIFT        2u
 #define SWITCHBLADE_HYPERKEY_QUICK_ESCAPE 4u
@@ -231,7 +232,7 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_HYPERKEY_NEEDS_AX     2u
 #define SWITCHBLADE_HYPERKEY_FAILED       3u
 #define SWITCHBLADE_HYPERKEY_NEEDS_INPUT  4u
-#define SWITCHBLADE_HYPERKEY_POLL         64u
+#define SWITCHBLADE_HYPERKEY_POLL         256u
 #define SWITCHBLADE_HYPERKEY_PENDING      5u
 #define SWITCHBLADE_HYPERKEY_READY        6u
 #define SWITCHBLADE_HYPERKEY_NO_KEYBOARD  7u
