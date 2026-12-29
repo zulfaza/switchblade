@@ -1499,6 +1499,11 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
     return 1u;
 }
 
+uint64_t switchblade_mac_snippets_configure(uint64_t host, uint64_t trigger, uint64_t delay_ms, const uint8_t *apps, uint64_t apps_len) {
+    (void)host; (void)trigger; (void)delay_ms; (void)apps; (void)apps_len;
+    return 0u;
+}
+
 uint64_t switchblade_mac_snippets_sync(uint64_t host, const uint8_t *tsv, uint64_t tsv_len) {
     if (host == 0u || !snip_owner_thread()) return 0u;
     if (!tsv || tsv_len == 0u || snip_headless() || !switchblade_mac_ax_is_trusted()) {

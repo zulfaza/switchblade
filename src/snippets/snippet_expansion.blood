@@ -1,0 +1,115 @@
+/// How global snippet expansion behaves on macOS: what fires a typed keyword, how long it waits, and
+/// the apps it stays out of. Settings, the `snippets.*` config keys and the native listener share it.
+namespace switchblade
+
+/// What fires a typed keyword. A delimiter is a space or a punctuation mark: Return and Tab reach the
+/// app before the listener can act on them.
+@derive(Eq, Copy)
+pub enum SnippetTrigger { Typed, Delimiter, DelimiterRemoved }
+
+/// Settings steps through these; the config key takes any value up to `SNIPPET_DELAY_MAX_MS`.
+priv const SNIPPET_DELAY_PRESETS: [u64; 5] = [0, 100, 250, 500, 1000]
+priv const SNIPPET_DELAY_PRESET_COUNT: u64 = 5
+priv const SNIPPET_DELAY_MAX_MS: u64 = 2000
+priv const SNIPPET_EXCLUDED_APPS_MAX: u64 = 64
+
+@derive(Eq)
+pub struct SnippetExpansion {
+    pub trigger: SnippetTrigger = SnippetTrigger.Typed
+    pub delay_ms: u64 = 0
+    /// Lowercased bundle IDs or app names.
+    pub excluded_apps: Vec<str> = []
+}
+
+/// Wire value for the native listener and the `QT` overrides row.
+@budget(max_heap_allocs: 0)
+pub fn SnippetTrigger.ix(t: SnippetTrigger) -> u64 {
+    match t { SnippetTrigger.Typed => 0, SnippetTrigger.Delimiter => 1, SnippetTrigger.DelimiterRemoved => 2 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SnippetTrigger.from_ix(ix: u64) -> SnippetTrigger {
+    match ix { 1 => SnippetTrigger.Delimiter, 2 => SnippetTrigger.DelimiterRemoved, _ => SnippetTrigger.Typed }
+}
+
+pub fn SnippetTrigger.slug(t: SnippetTrigger) -> str {
+    match t { SnippetTrigger.Typed => "typed", SnippetTrigger.Delimiter => "delimiter", SnippetTrigger.DelimiterRemoved => "delimiter-removed" }
+}
+
+pub fn SnippetTrigger.from_slug(slug: str) -> SnippetTrigger {
+    match slug { "delimiter" => SnippetTrigger.Delimiter, "delimiter-removed" => SnippetTrigger.DelimiterRemoved, _ => SnippetTrigger.Typed }
+}
+
+pub fn SnippetTrigger.label(t: SnippetTrigger) -> str {
+    match t {
+        SnippetTrigger.Typed => "As Soon as Typed"
+        SnippetTrigger.Delimiter => "After Space or Punctuation"
+        SnippetTrigger.DelimiterRemoved => "After Space, Remove It"
+    }
+}
+
+priv fn snippet_delay_label(ms: u64) -> str {
+    if ms == 0 { "None" } else { "$ms ms" }
+}
+
+/// The next preset above `ms`, or the one below it, wrapping at the ends.
+@budget(max_heap_allocs: 0)
+priv fn snippet_delay_step(ms: u64, forward: bool) -> u64 {
+    if forward {
+        for preset in SNIPPET_DELAY_PRESETS { if preset > ms { return preset } }
+        SNIPPET_DELAY_PRESETS[0]
+    } else {
+        for k: u64 in 1..SNIPPET_DELAY_PRESET_COUNT + 1 {
+            let preset = SNIPPET_DELAY_PRESETS[SNIPPET_DELAY_PRESET_COUNT - k]
+            if preset < ms { return preset }
+        }
+        SNIPPET_DELAY_PRESETS[SNIPPET_DELAY_PRESET_COUNT - 1]
+    }
+}
+
+/// Exclude a bundle ID or app name: trimmed, lowercased, unique and capped.
+pub fn SnippetExpansion.exclude(mut e: SnippetExpansion, raw: str) -> bool {
+    let app = std.text.lower(std.text.trim(raw))
+    if app.len() == 0 || app.len() > 128 || app.contains("\n") || app.contains("\t") { return false }
+    if e.excluded_apps.len() >= SNIPPET_EXCLUDED_APPS_MAX || e.excluded_apps.contains(app) { return false }
+    e.excluded_apps.push(app)
+    true
+}
+
+pub fn SnippetExpansion.include(mut e: SnippetExpansion, raw: str) -> bool {
+    let app = std.text.lower(std.text.trim(raw))
+    let before = e.excluded_apps.len()
+    e.excluded_apps.retain(|s: str| -> bool { s != app })
+    e.excluded_apps.len() < before
+}
+
+/// The `QT`, `QD` and `QI` rows of `overrides.tsv`; the defaults write none.
+pub fn SnippetExpansion.encode(e: SnippetExpansion, mut buf: std.bytes.Bytes) {
+    if e.trigger != SnippetTrigger.Typed { buf.push_str("QT\t${e.trigger.ix()}\n") }
+    if e.delay_ms > 0 { buf.push_str("QD\t${e.delay_ms}\n") }
+    for app in e.excluded_apps {
+        buf.push_str("QI\t")
+        tsv_push_escaped(mut buf, app)
+        buf.push_byte('\n')
+    }
+}
+
+priv fn app_step_snippet_trigger(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
+    let next = SnippetTrigger.from_ix((st.overrides.snippet_expansion.trigger.ix() + (if forward { 1 } else { 2 })) % 3)
+    st.overrides.snippet_expansion.trigger = next
+    app_commit_snippet_expansion(mut st, host, "Snippets expand: ${next.label()}", now_ns)
+}
+
+priv fn app_step_snippet_delay(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
+    let next = snippet_delay_step(st.overrides.snippet_expansion.delay_ms, forward)
+    st.overrides.snippet_expansion.delay_ms = next
+    app_commit_snippet_expansion(mut st, host, "Snippet delay: ${snippet_delay_label(next)}", now_ns)
+}
+
+priv fn app_commit_snippet_expansion(mut st: LauncherState, host: HostHandle, toast: str, now_ns: u64) needs { AppServices } {
+    app_sync_snippet_expander(st, host)
+    save_override_store(st.home, st.overrides)
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, toast, now_ns)
+    st.dirty = true
+}

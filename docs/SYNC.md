@@ -70,6 +70,8 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `N`, `Y` | App icon finish, Thread variant | Yes |
 | `Z` | UI scale | Yes |
 | `Q`, `QW` | Snippet auto-expand (macOS, Windows) | Yes |
+| `QT`, `QD` | Snippet trigger and delay (macOS) | Yes |
+| `QI` | Apps where snippets never expand (macOS) | Yes between Macs |
 | `CT` | `⌘Tab` window switcher | Yes |
 | `HK` | Hyperkey: on, which key, Shift, what a quick tap sends | Yes between Macs (macOS only) |
 | `HV` | Toggle app visibility when pressing its global hotkey again | Yes between Macs (macOS only) |

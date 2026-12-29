@@ -19,53 +19,22 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "snippets_rules.h"
 #include "switchblade_internal.h"
 #include "tap_guard.h"
 #include "switchblade_mac_util.h"
 
-#define SNIP_RING_UTF16_CAP    64u
-#define SNIP_KW_MAX_UTF16      32u
-#define SNIP_MAX_TEMPLATE_UTF8 16384u
 #define SNIP_AUTOEXPAND_MAX    32768u
-#define SNIP_MAX_RULES         512u
 #define SNIP_IDLE_RESET_NS     5000000000uLL
 #define SNIP_PENDING_TTL_NS    2000000000uLL
 #define SNIP_CURSOR_MAX        1024uLL
 
-@interface SwitchbladeSnippetRule : NSObject
-@property (nonatomic, copy) NSData *templateUtf8;
-@property (nonatomic, assign) NSUInteger kwLen;
-@property (nonatomic, assign) bool requiresWordBoundary;
-- (const unichar *)kwChars;
-@end
-
-@implementation SwitchbladeSnippetRule {
-    unichar _kwBuf[SNIP_KW_MAX_UTF16];
-}
-
-- (instancetype)initWithKeyword:(NSString *)kw templateUtf8:(NSData *)tplUtf8 {
-    self = [super init];
-    if (self) {
-        _templateUtf8 = [tplUtf8 copy];
-        _kwLen = kw.length;
-        [kw getCharacters:_kwBuf range:NSMakeRange(0, _kwLen)];
-        unichar c0 = _kwBuf[0];
-        _requiresWordBoundary = (c0 >= 'a' && c0 <= 'z') ||
-                                (c0 >= 'A' && c0 <= 'Z') ||
-                                (c0 >= '0' && c0 <= '9');
-    }
-    return self;
-}
-
-- (const unichar *)kwChars {
-    return _kwBuf;
-}
-@end
-
+// `delimiter` is the character typed after the keyword, or 0 when the keyword fired on its own.
 typedef struct {
     bool     active;
     pid_t    pid;
     uint32_t kw_len;
+    unichar  delimiter;
     uint64_t epoch;
     uint64_t at_ns;
     char    *tpl;
@@ -76,6 +45,7 @@ typedef struct {
     bool     active;
     pid_t    pid;
     uint32_t kw_len;
+    unichar  delimiter;
     uint64_t epoch;
     uint64_t at_ns;
 } SnipInFlight;
@@ -86,6 +56,9 @@ static _Atomic uint64_t g_snip_epoch = 0uLL;
 static _Atomic bool     g_snip_has_pending = false;
 static pthread_mutex_t  g_snip_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSArray<SwitchbladeSnippetRule *> *g_snip_rules = nil;
+static SnipTrigger      g_snip_trigger = SNIP_TRIGGER_TYPED;
+static uint64_t         g_snip_delay_ms = SNIP_DELAY_MIN_MS;
+static NSSet<NSString *> *g_snip_excluded = nil;
 static unichar          g_snip_buf[SNIP_RING_UTF16_CAP];
 static uint32_t         g_snip_buf_len = 0u;
 static bool             g_snip_boundary_before = true;
@@ -100,10 +73,6 @@ static uint64_t         g_snip_retry;
 static bool             g_snip_installing;
 static void snip_teardown_on_main(void);
 static bool snip_install_on_main(void);
-
-static inline bool snip_unichar_is_ascii_alnum(unichar c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-}
 
 static uint64_t snip_now_ns(void) {
     static mach_timebase_info_data_t tb = {0, 0};
@@ -154,6 +123,14 @@ static void snip_clear_buffer(void) {
     pthread_mutex_unlock(&g_snip_mu);
 }
 
+static bool snip_app_allows_expansion(NSRunningApplication *app) {
+    if (ax_is_password_manager_bundle(app.bundleIdentifier)) return false;
+    pthread_mutex_lock(&g_snip_mu);
+    NSSet<NSString *> *excluded = g_snip_excluded;
+    pthread_mutex_unlock(&g_snip_mu);
+    return !snip_app_is_excluded(excluded, app.bundleIdentifier, app.localizedName);
+}
+
 static bool snip_target_is_safe(pid_t expected_pid) {
     if (expected_pid <= 0 || expected_pid == getpid()) return false;
     if (!switchblade_session_on_console()) return false;
@@ -162,90 +139,7 @@ static bool snip_target_is_safe(pid_t expected_pid) {
     if ([NSRunningApplication currentApplication].active) return false;
     NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
     if (!front || front.terminated || front.processIdentifier != expected_pid) return false;
-    if (ax_is_password_manager_bundle(front.bundleIdentifier)) return false;
-    return true;
-}
-
-static NSString *snip_unescape_tsv(NSString *raw) {
-    if (!raw || raw.length == 0) return @"";
-    if ([raw rangeOfString:@"\\"].location == NSNotFound) return raw;
-    NSUInteger n = raw.length;
-    unichar *in = (unichar *)malloc(n * sizeof(unichar));
-    unichar *out = (unichar *)malloc(n * sizeof(unichar));
-    if (!in || !out) {
-        free(in);
-        free(out);
-        return raw;
-    }
-    [raw getCharacters:in range:NSMakeRange(0, n)];
-    NSUInteger o = 0;
-    for (NSUInteger i = 0; i < n; i++) {
-        if (in[i] == '\\' && i + 1u < n) {
-            unichar nx = in[++i];
-            if (nx == 't') out[o++] = '\t';
-            else if (nx == 'n') out[o++] = '\n';
-            else if (nx == 'r') out[o++] = '\r';
-            else if (nx == '\\') out[o++] = '\\';
-            else {
-                out[o++] = '\\';
-                out[o++] = nx;
-            }
-        } else {
-            out[o++] = in[i];
-        }
-    }
-    NSString *res = [[NSString alloc] initWithCharacters:out length:o];
-    free(in);
-    free(out);
-    return res ?: @"";
-}
-
-static NSArray<SwitchbladeSnippetRule *> *snip_parse_tsv(const uint8_t *tsv, uint64_t tsv_len) {
-    if (!tsv || tsv_len == 0) return @[];
-    NSString *raw = g2_ns_from_utf8(tsv, tsv_len);
-    if (!raw || raw.length == 0) return @[];
-
-    NSMutableArray<SwitchbladeSnippetRule *> *rules = [NSMutableArray array];
-    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
-    for (NSString *rawLine in [raw componentsSeparatedByString:@"\n"]) {
-        if (rules.count >= SNIP_MAX_RULES) break;
-        NSString *line = [rawLine hasSuffix:@"\r"]
-            ? [rawLine substringToIndex:(rawLine.length - 1u)]
-            : rawLine;
-        NSString *trimmed = [line stringByTrimmingCharactersInSet:ws];
-        if (trimmed.length == 0 || [trimmed hasPrefix:@"#"]) continue;
-        if ([trimmed isEqualToString:@"SWITCHBLADE_SNIPPETS_V1"] ||
-            [trimmed isEqualToString:@"KNIFE_SNIPPETS_V1"]) {
-            continue;
-        }
-        NSArray<NSString *> *cols = [line componentsSeparatedByString:@"\t"];
-        if (cols.count < 2) continue;
-
-        NSString *kw = [snip_unescape_tsv(cols[0]) stringByTrimmingCharactersInSet:ws];
-        if (kw.length < 2u || kw.length > SNIP_KW_MAX_UTF16) continue;
-
-        NSString *tpl = nil;
-        if (cols.count == 2 || cols.count == 3) {
-            tpl = snip_unescape_tsv(cols[1]);
-        } else {
-            NSMutableString *joined = [NSMutableString stringWithString:snip_unescape_tsv(cols[3])];
-            for (NSUInteger k = 4; k < cols.count; k++) {
-                [joined appendString:@"\t"];
-                [joined appendString:snip_unescape_tsv(cols[k])];
-            }
-            tpl = joined;
-        }
-        if (!tpl || tpl.length == 0) continue;
-        NSData *tplData = [tpl dataUsingEncoding:NSUTF8StringEncoding];
-        if (!tplData || tplData.length == 0u || tplData.length > SNIP_MAX_TEMPLATE_UTF8) continue;
-        [rules addObject:[[SwitchbladeSnippetRule alloc] initWithKeyword:kw templateUtf8:tplData]];
-    }
-
-    [rules sortUsingComparator:^NSComparisonResult(SwitchbladeSnippetRule *a, SwitchbladeSnippetRule *b) {
-        if (a.kwLen != b.kwLen) return (b.kwLen > a.kwLen) ? NSOrderedDescending : NSOrderedAscending;
-        return NSOrderedSame;
-    }];
-    return rules;
+    return snip_app_allows_expansion(front);
 }
 
 static CGEventRef snip_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
@@ -290,7 +184,7 @@ static CGEventRef snip_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGE
             return event;
         }
         NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
-        if (!front || ax_is_password_manager_bundle(front.bundleIdentifier)) {
+        if (!front || !snip_app_allows_expansion(front)) {
             snip_clear_buffer();
             return event;
         }
@@ -365,7 +259,9 @@ static CGEventRef snip_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGE
 
     NSData *matched_tpl = nil;
     uint32_t matched_kw_len = 0u;
+    unichar matched_delimiter = 0u;
     uint64_t matched_epoch = 0uLL;
+    uint64_t delay_ms = SNIP_DELAY_MIN_MS;
 
     pthread_mutex_lock(&g_snip_mu);
     if (g_snip_last_key_ns > 0uLL && now_ns > g_snip_last_key_ns && (now_ns - g_snip_last_key_ns) > SNIP_IDLE_RESET_NS) {
@@ -384,22 +280,18 @@ static CGEventRef snip_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGE
     memcpy(g_snip_buf + g_snip_buf_len, typed, (size_t)add_n * sizeof(unichar));
     g_snip_buf_len += add_n;
 
-    for (SwitchbladeSnippetRule *rule in g_snip_rules) {
-        uint32_t klen = (uint32_t)rule.kwLen;
-        if (klen < 2u || klen > g_snip_buf_len) continue;
-        uint32_t start = g_snip_buf_len - klen;
-        if (memcmp(g_snip_buf + start, [rule kwChars], (size_t)klen * sizeof(unichar)) != 0) continue;
-        if (rule.requiresWordBoundary) {
-            bool at_boundary = (start == 0u)
-                ? g_snip_boundary_before
-                : !snip_unichar_is_ascii_alnum(g_snip_buf[start - 1u]);
-            if (!at_boundary) continue;
-        }
+    uint32_t kw_end = g_snip_buf_len;
+    unichar last = g_snip_buf[g_snip_buf_len - 1u];
+    bool waits = g_snip_trigger != SNIP_TRIGGER_TYPED;
+    if (waits) kw_end = (add_n == 1u && snip_is_delimiter(last)) ? kw_end - 1u : 0u;
+    SwitchbladeSnippetRule *rule = snip_match_rule(g_snip_rules, g_snip_buf, kw_end, g_snip_boundary_before);
+    if (rule) {
         matched_tpl = rule.templateUtf8;
-        matched_kw_len = klen;
+        matched_kw_len = (uint32_t)rule.kwLen;
+        matched_delimiter = waits ? last : 0u;
+        delay_ms = g_snip_delay_ms;
         snip_clear_buffer_locked();
         matched_epoch = atomic_load_explicit(&g_snip_epoch, memory_order_acquire);
-        break;
     }
     if (!matched_tpl) {
         snip_cancel_candidates_locked();
@@ -411,7 +303,7 @@ static CGEventRef snip_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGE
         uint32_t kw_len = matched_kw_len;
         uint64_t epoch = matched_epoch;
         dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_MSEC)),
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay_ms * NSEC_PER_MSEC)),
             dispatch_get_main_queue(),
             ^{
                 if (atomic_load_explicit(&g_snip_epoch, memory_order_acquire) != epoch) return;
@@ -437,6 +329,7 @@ static CGEventRef snip_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGE
                         g_snip_pending.active = true;
                         g_snip_pending.pid = front_pid;
                         g_snip_pending.kw_len = kw_len;
+                        g_snip_pending.delimiter = matched_delimiter;
                         g_snip_pending.epoch = epoch;
                         g_snip_pending.at_ns = snip_now_ns();
                         g_snip_pending.tpl = buf;
@@ -577,6 +470,20 @@ void switchblade_snippets_shutdown(void) {
     }
 }
 
+uint64_t switchblade_mac_snippets_configure(uint64_t host, uint64_t trigger, uint64_t delay_ms, const uint8_t *apps, uint64_t apps_len) {
+    if (host == 0uLL || trigger > SNIP_TRIGGER_DELIMITER_REMOVED || delay_ms > SNIP_DELAY_MAX_MS) return 0uLL;
+    @autoreleasepool {
+        NSSet<NSString *> *excluded = snip_parse_apps(apps, apps_len);
+        pthread_mutex_lock(&g_snip_mu);
+        g_snip_trigger = (SnipTrigger)trigger;
+        g_snip_delay_ms = MAX(delay_ms, SNIP_DELAY_MIN_MS);
+        g_snip_excluded = excluded;
+        snip_clear_buffer_locked();
+        pthread_mutex_unlock(&g_snip_mu);
+    }
+    return 1uLL;
+}
+
 uint64_t switchblade_mac_snippets_sync(uint64_t host, const uint8_t *tsv, uint64_t tsv_len) {
     if (host == 0uLL) return 0uLL;
     uint64_t live = switchblade_desktop_live_host(host);
@@ -705,6 +612,7 @@ uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap
     g_snip_in_flight.active = true;
     g_snip_in_flight.pid = g_snip_pending.pid;
     g_snip_in_flight.kw_len = g_snip_pending.kw_len;
+    g_snip_in_flight.delimiter = g_snip_pending.delimiter;
     g_snip_in_flight.epoch = g_snip_pending.epoch;
     g_snip_in_flight.at_ns = g_snip_pending.at_ns;
     pid_t pid = g_snip_in_flight.pid;
@@ -736,6 +644,7 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
     SnipInFlight inflight;
     memset(&inflight, 0, sizeof(inflight));
     pthread_mutex_lock(&g_snip_mu);
+    bool keep_delimiter = g_snip_trigger != SNIP_TRIGGER_DELIMITER_REMOVED;
     if (atomic_load_explicit(&g_snip_host, memory_order_acquire) == host) {
         inflight = g_snip_in_flight;
         snip_clear_in_flight_locked();
@@ -761,7 +670,15 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
             !snip_target_is_safe(inflight.pid)) {
             return 0uLL;
         }
-        switchblade_desktop_expand_snippet_for_pid(inflight.pid, (NSUInteger)inflight.kw_len, expanded, cursor_back);
+        NSUInteger typed_len = (NSUInteger)inflight.kw_len;
+        if (inflight.delimiter != 0u) {
+            typed_len++;
+            if (keep_delimiter) {
+                expanded = [expanded stringByAppendingString:[NSString stringWithCharacters:&inflight.delimiter length:1u]];
+                if (cursor_back > 0uLL) cursor_back++;
+            }
+        }
+        switchblade_desktop_expand_snippet_for_pid(inflight.pid, typed_len, expanded, cursor_back);
         return 1uLL;
     }
 }

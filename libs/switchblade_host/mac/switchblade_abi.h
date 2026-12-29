@@ -434,6 +434,9 @@ uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, 
 uint64_t switchblade_mac_open_dialog_status(uint64_t host);
 uint64_t switchblade_mac_open_dialog_use(uint64_t host, uint64_t expected_seq, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_snippets_sync(uint64_t host, const uint8_t *tsv, uint64_t tsv_len);
+// How typed keywords fire (SNIP_TRIGGER_*), the wait before they expand, and newline-separated
+// lowercase bundle IDs or app names they never expand in. 1 when applied, 0 off macOS.
+uint64_t switchblade_mac_snippets_configure(uint64_t host, uint64_t trigger, uint64_t delay_ms, const uint8_t *apps, uint64_t apps_len);
 uint64_t switchblade_mac_snippets_pending(uint64_t host);
 uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t cursor_back);

@@ -323,6 +323,34 @@ static void check_console_switching(SwitchbladeDesktop *desktop) {
     wakes = 0;
 }
 
+static uint32_t matched_len(const char *typed, bool boundary_before) {
+    static const uint8_t tsv[] = ";hi\thello\n;hiya\tlonger\nsig\tregards\n";
+    NSString *text = @(typed);
+    unichar buf[SNIP_RING_UTF16_CAP];
+    [text getCharacters:buf range:NSMakeRange(0, text.length)];
+    return (uint32_t)snip_match_rule(snip_parse_tsv(tsv, sizeof(tsv) - 1), buf, (uint32_t)text.length, boundary_before).kwLen;
+}
+
+static void check_expansion_rules(void) {
+    assert(matched_len("x;hi", true) == 3 && matched_len(";hiya", true) == 5 && matched_len(";h", true) == 0);
+    assert(matched_len("sig", true) == 3 && matched_len("sig", false) == 0 && matched_len("design", true) == 0);
+    for (const char *c = " .,;:!?)]}/+$"; *c; c++) assert(snip_is_delimiter((unichar)*c));
+    assert(!snip_is_delimiter('a') && !snip_is_delimiter('7') && !snip_is_delimiter(0x00E9) && !snip_is_delimiter('\r') && !snip_is_delimiter('\t'));
+
+    const uint8_t apps[] = "com.example.editor\nterminal";
+    NSSet<NSString *> *excluded = snip_parse_apps(apps, sizeof(apps) - 1);
+    assert(snip_app_is_excluded(excluded, @"com.example.Editor", @"Editor"));
+    assert(snip_app_is_excluded(excluded, @"com.apple.Terminal", @"Terminal"));
+    assert(!snip_app_is_excluded(excluded, @"com.apple.TextEdit", @"TextEdit") && !snip_app_is_excluded(excluded, nil, nil));
+    assert(!snip_app_is_excluded(snip_parse_apps(NULL, 0), @"", nil));
+
+    assert(switchblade_mac_snippets_configure(1, SNIP_TRIGGER_DELIMITER, 0, apps, sizeof(apps) - 1) == 1);
+    assert(g_snip_trigger == SNIP_TRIGGER_DELIMITER && g_snip_delay_ms == SNIP_DELAY_MIN_MS && g_snip_excluded.count == 2);
+    assert(!switchblade_mac_snippets_configure(1, 3, 0, NULL, 0) && !switchblade_mac_snippets_configure(1, 0, SNIP_DELAY_MAX_MS + 1, NULL, 0));
+    assert(g_snip_trigger == SNIP_TRIGGER_DELIMITER);
+    assert(switchblade_mac_snippets_configure(1, SNIP_TRIGGER_TYPED, 250, NULL, 0) == 1 && g_snip_delay_ms == 250 && g_snip_excluded.count == 0);
+}
+
 static void drain_main(void) {
     __block bool done = false;
     dispatch_async(dispatch_get_main_queue(), ^{ done = true; });
@@ -419,6 +447,7 @@ int main(void) {
         ax_access_watch(&desktop);
         refresh(false);
         check_posting(false, 0);
+        check_expansion_rules();
         check_listeners(&desktop);
         check_console_switching(&desktop);
         check_hyper_quick_summon();
