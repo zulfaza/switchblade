@@ -360,3 +360,47 @@ test "Windows Open In rejects stale, fake, and malformed app targets without lau
         std.sys.Fs.remove_tree(tmp)?
     }
 }
+
+test "POSIX path_join_child and Search Files keep the slash after a folder ending in backslash (#578)" {
+    assert path_join_child_on("", "report.txt", false) == "report.txt"
+    assert path_join_child_on("/", "report.txt", false) == "/report.txt"
+    assert path_join_child_on("/fixtures/North/", "report.txt", false) == "/fixtures/North/report.txt"
+    assert path_join_child_on("/fixtures/North\\", "report.txt", false) == "/fixtures/North\\/report.txt"
+    assert path_join_child_on("C:\\", "report.txt", false) == "C:\\/report.txt"
+    assert path_join_child_on("C:\\", "report.txt", true) == "C:\\report.txt"
+    assert path_join_child_on("C:\\Users\\demo\\", "report.txt", true) == "C:\\Users\\demo\\report.txt"
+    assert path_join_child_on("C:\\Users\\demo", "report.txt", true) == "C:\\Users\\demo/report.txt"
+
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let root = idxt_fixture_root("join-trailing-bs")
+        defer { let _ = std.sys.Fs.remove_tree(root) ?? () }
+        let dir = "$root/North\\"
+        let child = "$dir/report.txt"
+        let nested = "$dir/sub/deep.txt"
+        let control = "$root/South/report.txt"
+        idxt_write_files([child.clone(), nested.clone(), control.clone()])
+
+        let idx = index_files_soa(root, [root.clone()], 7, 40000)
+        assert idx.paths.contains(dir)
+        assert idx.paths.contains(child)
+        assert idx.paths.contains(nested)
+        assert idx.paths.contains(control)
+
+        let ctx = RootQueryContext { now_s: 1000, platform: Platform.MacOS, limit: 10 }
+        let rows = build_root_rows(CatalogIndex.new(), idx, [], [], [], [], [], [], UsageStore.new(), OverrideStore.new(), "report", SearchScope.Files, ctx)
+        assert rows.len() == 2
+        let saw_child = false
+        for r in rows {
+            if r.uri_key == "file:$child" {
+                assert r.copy_text == child
+                saw_child = true
+            }
+        }
+        assert saw_child
+
+        // Path bigram mask must include `\/` and `/r` so a path query across the boundary matches.
+        let path_rows = build_root_rows(CatalogIndex.new(), idx, [], [], [], [], [], [], UsageStore.new(), OverrideStore.new(), "north\\/report", SearchScope.Files, ctx)
+        assert path_rows.len() == 1 && path_rows[0].uri_key == "file:$child"
+    }
+}
