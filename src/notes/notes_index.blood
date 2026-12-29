@@ -1,0 +1,285 @@
+/// The notes Root and the Notes view search: titles and text read once off the main thread and kept in
+/// memory. A rescan reads only the notes whose size or time changed.
+namespace switchblade
+
+/// Text kept in memory for search. Notes past it are still found by title.
+priv const NOTES_TEXT_BUDGET: u64 = 8_388_608
+priv const NOTE_LINE_MAX_BYTES: u64 = 240
+priv const NOTE_KEY_PREFIX: str = "note:"
+
+@derive(Eq)
+pub enum NoteBody {
+    Text { text: str, lower: str }
+    /// Over the budget, or not readable as text.
+    TitleOnly
+}
+
+@derive(Eq)
+pub struct NoteEntry {
+    pub title: str
+    pub title_lower: str
+    pub modified_ns: i64
+    pub bytes: u64
+    pub body: NoteBody
+}
+
+/// One search result: an entry and the byte in its text to show, 0 for the first line.
+@derive(Eq, Copy)
+pub struct NoteHit {
+    pub index: u64
+    pub at: u64
+}
+
+@derive(Eq, Copy)
+pub enum NotesScan {
+    Fresh
+    Due
+    Running
+    /// A note changed during the scan, so another one must follow.
+    RunningStale
+}
+
+@derive(Eq)
+pub enum NotesLoad {
+    Pending
+    Ready { truncated: bool }
+    Failed { message: str }
+}
+
+/// A `notes.search` control request that waits for a fresh scan.
+pub struct NotesWaiter {
+    pub req_id: u64
+    pub query: str
+    pub limit: u64
+}
+
+pub struct NotesIndex {
+    pub items: Vec<NoteEntry> = []
+    /// Where `items` were read.
+    pub folder: Option<NoteFolder> = .None
+    pub hits: Vec<NoteHit> = []
+    pub load: NotesLoad = NotesLoad.Pending
+    pub scan: NotesScan = NotesScan.Due
+    pub waiters: Vec<NotesWaiter> = []
+    /// The note the Notes view renames: its search field then holds the new title.
+    pub renaming: Option<str> = .None
+}
+
+priv fn note_entry(title: str, text: str, modified_ns: i64) -> NoteEntry {
+    NoteEntry { title: title.clone(), title_lower: std.text.lower(title), modified_ns, bytes: text.len(), body: NoteBody.Text { text: text.clone(), lower: std.text.lower(text) } }
+}
+
+/// Read every note of `folder`, keeping the entries of `prev` that did not change.
+priv fn notes_load(folder: NoteFolder, prev: Vec<NoteEntry>) -> Result<(Vec<NoteEntry>, bool), NoteFault> needs { std.sys.Fs } {
+    let list = note_list(folder)?
+    let known: Map<str, u64> = Map.new()
+    for i: u64 in 0..prev.len() { known.insert(prev[i].title.clone(), i) }
+    let out: Vec<NoteEntry> = Vec.with_capacity(list.notes.len())
+    let left = NOTES_TEXT_BUDGET
+    for n in list.notes {
+        let kept: Option<NoteBody> = match (try known.get(n.title)).ok() {
+            .Some(i) => if prev[i].modified_ns == n.modified_ns && prev[i].bytes == n.bytes && prev[i].body is NoteBody.Text { .. } { .Some(prev[i].body.clone()) } else { .None }
+            .None => .None
+        }
+        let body = if n.bytes > left {
+            NoteBody.TitleOnly
+        } else if kept is .Some(same) {
+            same
+        } else {
+            match note_read(folder, n.title) {
+                .Ok(note) => NoteBody.Text { lower: std.text.lower(note.text), text: note.text }
+                .Err(_) => NoteBody.TitleOnly
+            }
+        }
+        if body is NoteBody.Text { text, .. } { left = left - std.num.min(left, text.len()) }
+        out.push(NoteEntry { title: n.title.clone(), title_lower: std.text.lower(n.title), modified_ns: n.modified_ns, bytes: n.bytes, body })
+    }
+    .Ok((out, list.truncated))
+}
+
+/// Where `terms` are found in `e`: 0 when its title holds them all, else the first byte in its text of one
+/// the title lacks. None when a term is in neither.
+priv fn note_match_at(e: NoteEntry, terms: Vec<str>) -> Option<u64> {
+    let at: Option<u64> = .None
+    for t in terms {
+        if e.title_lower.contains(t) { continue }
+        let .Text { lower, .. } = e.body else { return .None }
+        let found = std.text.find_sub_in(lower, 0, lower.len(), t) ?? return .None
+        if at is .None { at = .Some(found) }
+    }
+    .Some(at ?? 0)
+}
+
+/// The notes that hold every word of `query`, title matches before text matches, newest first in each.
+priv fn notes_search(items: Vec<NoteEntry>, query: str) -> Vec<NoteHit> {
+    let low = std.text.lower(std.text.trim(query))
+    let terms = split_query_terms(low)
+    let starts: Vec<NoteHit> = []
+    let titles: Vec<NoteHit> = []
+    let texts: Vec<NoteHit> = []
+    for i: u64 in 0..items.len() {
+        let e = items[i]
+        let at = note_match_at(e, terms) ?? continue
+        let hit = NoteHit { index: i, at }
+        if note_title_matches(e, terms) {
+            if e.title_lower.starts_with(low) { starts.push(hit) } else { titles.push(hit) }
+        } else {
+            texts.push(hit)
+        }
+    }
+    starts.append_move(move titles)
+    starts.append_move(move texts)
+    starts
+}
+
+priv fn note_title_matches(e: NoteEntry, terms: Vec<str>) -> bool {
+    for t in terms { if !e.title_lower.contains(t) { return false } }
+    true
+}
+
+/// The line of `e` that `at` points into, cut to a length a row can show. `at` counts in the lowercase
+/// text, whose length can differ, so it only picks the line.
+priv fn note_line(e: NoteEntry, at: u64) -> str {
+    let .Text { text, .. } = e.body else { return "" }
+    let start = std.num.min(at, text.len())
+    while at > 0 && start > 0 && text.byte(start - 1) != '\n' && at - start < NOTE_LINE_MAX_BYTES / 2 { start = start - 1 }
+    while start < text.len() && (std.text.is_ascii_space(text.byte(start)) || !std.text.is_char_boundary(text, start)) { start = start + 1 }
+    let end = start
+    while end < text.len() && text.byte(end) != '\n' && end - start < NOTE_LINE_MAX_BYTES { end = end + 1 }
+    while end > start && !std.text.is_char_boundary(text, end) { end = end - 1 }
+    text[start..end].clone()
+}
+
+priv fn note_key(title: str) -> str { "$NOTE_KEY_PREFIX$title" }
+
+/// Insert up to 3 notes into Root's list. A text match ranks below a title match.
+priv fn inject_root_note_hits(mut rows: Vec<DisplayRow>, items: Vec<NoteEntry>, query: str, limit: u64) {
+    let trimmed = std.text.trim(query)
+    if trimmed.len() < 2 { return () }
+    let hits = notes_search(items, trimmed)
+    let terms = split_query_terms(std.text.lower(trimmed))
+    for n: u64 in 0..std.num.min(hits.len(), 3) {
+        let e = items[hits[n].index]
+        let (stratum, post): (u64, i64) = if note_title_matches(e, terms) { (2, 930) } else { (2, 700) }
+        let rk = pack_rank_key(stratum, post, post, 0, 1000 - n)
+        let line = note_line(e, hits[n].at)
+        res_insert_ranked(mut rows, DisplayRow {
+            kind: DisplayRowKind.Note,
+            title: e.title.clone(),
+            subtitle: if line.len() > 0 { line } else { "Note" },
+            kind_label: "Note",
+            copy_text: e.title.clone(),
+            uri_key: note_key(e.title),
+            rank_key: rk,
+            receipt: RankReceipt { rank_key: rk, stratum },
+            sf_symbol: "note.text",
+        }, limit)
+    }
+}
+
+priv fn root_has_note(st: LauncherState) -> bool {
+    (st.mode is ViewMode.Root) && st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Note })
+}
+
+pub fn NotesIndex.refilter(mut ix: NotesIndex, query: str) { ix.hits = notes_search(ix.items, query) }
+
+pub fn NotesIndex.mark_stale(mut ix: NotesIndex) {
+    ix.scan = match ix.scan {
+        NotesScan.Fresh | NotesScan.Due => NotesScan.Due
+        NotesScan.Running | NotesScan.RunningStale => NotesScan.RunningStale
+    }
+}
+
+/// Show a rename at once; the scan that follows reads the folder again.
+pub fn NotesIndex.renamed(mut ix: NotesIndex, from: str, to: str) {
+    for i: u64 in 0..ix.items.len() {
+        if ix.items[i].title == from {
+            ix.items[i].title = to.clone()
+            ix.items[i].title_lower = std.text.lower(to)
+        }
+    }
+}
+
+pub fn NotesIndex.removed(mut ix: NotesIndex, title: str) {
+    ix.items.retain(|e: NoteEntry| -> bool { e.title != title })
+}
+
+/// Sample notes for a demo without its own folder.
+pub fn NotesIndex.demo(now_s: i64) -> NotesIndex {
+    let now_ns = now_s * 1_000_000_000
+    let items: Vec<NoteEntry> = [
+        note_entry("Weekend trip", "# Packing\n\n- Tent and sleeping bag\n- Water bottle\n- Map of the north trail\n", now_ns - 300 * 1_000_000_000),
+        note_entry("Release checklist", "- Run the full test suite\n- Update the changelog\n- Tag the build\n", now_ns - 7200 * 1_000_000_000),
+        note_entry("Book ideas", "A short history of maps\nThe garden in winter\n", now_ns - 90_000 * 1_000_000_000),
+        note_entry("Pasta sauce", "Two tins of tomatoes, garlic, basil. Simmer for 40 minutes.\n", now_ns - 400_000 * 1_000_000_000),
+    ]
+    let ix = NotesIndex { items, load: NotesLoad.Ready { truncated: false } }
+    ix.refilter("")
+    ix
+}
+
+/// True when a scan should start: something that shows or waits for notes needs a newer list.
+@budget(max_heap_allocs: 0)
+priv fn app_notes_scan_due(st: LauncherState) -> bool {
+    if !(st.live.notes.list.scan is NotesScan.Due) || st.should_quit { return false }
+    let wanted = st.live.notes.list.waiters.len() > 0
+        || (st.visible && !st.panel.pending_summon_refresh && (st.mode is ViewMode.Notes || (st.mode is ViewMode.Root && st.platform.is_macos())))
+    wanted && notes_have_folder(st)
+}
+
+/// Read the notes on a worker while the main thread keeps pumping input, as `app_run_file_scan` does.
+priv fn app_run_notes_scan(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let folder = app_notes_folder(st) ?? return ()
+    let prev: Vec<NoteEntry> = if st.live.notes.list.folder == Option<NoteFolder>.Some(folder.clone()) { st.live.notes.list.items.clone() } else { [] }
+    st.live.notes.list.folder = .Some(folder.clone())
+    st.live.notes.list.scan = NotesScan.Running
+    let done = std.sync.WaitFlag.new()
+    let result = scope {
+        let job = fork {
+            let next = provide { std.sys.SystemFs } { notes_load(folder, prev) }
+            done.notify_all()
+            next
+        }
+        while !done.is_set() && !st.should_quit {
+            let wait = std.num.min<u64>(app_next_wait_ms(st, vs), 8)
+            app_pump_frame(host, mut st, mut vs, wait, mut events, mut clip)
+        }
+        std.tasks.Task.join(move job)
+    }
+    std.sync.WaitFlag.close(move done)
+    let loaded = match result {
+        .Ok(next) => next
+        .Err(_) => Result<(Vec<NoteEntry>, bool), NoteFault>.Err(NoteFault.Disk { what: "read the notes" })
+    }
+    app_notes_scan_finish(mut st, host, move loaded)
+}
+
+/// Publish a scan and answer the control requests that waited for it. A note changed during the scan
+/// makes the result stale, so those requests wait for the next one.
+priv fn app_notes_scan_finish(mut st: LauncherState, host: HostHandle, move loaded: Result<(Vec<NoteEntry>, bool), NoteFault>) needs { AppServices, std.sys.Clock } {
+    if st.live.notes.list.scan is NotesScan.RunningStale {
+        st.live.notes.list.scan = NotesScan.Due
+        return ()
+    }
+    st.live.notes.list.scan = NotesScan.Fresh
+    match loaded {
+        .Ok((items, truncated)) => {
+            st.live.notes.list.items = items
+            st.live.notes.list.load = NotesLoad.Ready { truncated }
+        }
+        .Err(f) => {
+            st.live.notes.list.items = []
+            st.live.notes.list.load = NotesLoad.Failed { message: f.message() }
+        }
+    }
+    for w in st.live.notes.list.waiters { host_ctl_reply(host, w.req_id, ctl_notes_search_json(st.live.notes.list, w.query, w.limit)) }
+    st.live.notes.list.waiters = []
+    match st.mode {
+        ViewMode.Notes => app_notes_refilter(mut st)
+        ViewMode.Root => if st.query.len() > 0 {
+            let keep = root_selected_uri(st)
+            app_refresh_root_selection(mut st, host, keep)
+        }
+        _ => ()
+    }
+}

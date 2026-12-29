@@ -1,0 +1,82 @@
+/// The Notes view (ViewMode.Notes): every note with a line of its text and its age, newest first.
+namespace switchblade
+
+@budget(max_heap_allocs: 0)
+priv fn notes_list_viewport(count: u64) -> ListViewport { ListViewport.standard(LIST_TOP, count) }
+
+@budget(max_heap_allocs: 0)
+priv fn hit_test_note_row(px: f32, py: f32, scroll_y: f32, count: u64) -> Option<u64> {
+    hit_test_list_row(notes_list_viewport(count), px, py, scroll_y)
+}
+
+priv fn notes_emit_row(mut vs: LauncherViewState, e: NoteEntry, line: str, ry: f32, is_sel: bool, clip: ui.Rect, now_s: i64) needs { TextMeasure } {
+    view_emit_row_symbol_tile(mut vs, row_icon_rect(ry), RowSymbolTile { symbol: "note.text", accent: false, selected: is_sel }, clip, LAYER_BASE)
+    let right: f32 = PANEL_W - SPINE_X
+    let age = dt_relative(e.modified_ns / 1_000_000_000, now_s)
+    let age_w: f32 = (view_text_w(age, TYPE_UI, 1) + 2.0).ceil()
+    let text_w = right - age_w - 12.0 - ROW_TEXT_X
+    let ink = if is_sel { Ink.Title } else { Ink.Text }
+    let state = if is_sel { State.Selected } else { State.Rest }
+    if line.len() > 0 {
+        view_ink_text(mut vs, ui.Rect { x: ROW_TEXT_X, y: ry + 1.0, w: text_w, h: 18.0 }, clip, e.title, TYPE_LABEL, 1, 0, ink, state)
+        view_ink_text(mut vs, ui.Rect { x: ROW_TEXT_X, y: ry + 19.0, w: text_w, h: 16.0 }, clip, line, TYPE_CHIP, 0, 0, if is_sel { Ink.Quiet } else { Ink.Faint }, State.Rest)
+    } else {
+        view_ink_text(mut vs, ui.Rect { x: ROW_TEXT_X, y: ry + ROW_H * 0.5 - 10.0, w: text_w, h: 20.0 }, clip, e.title, TYPE_ROW, 0, 0, ink, state)
+    }
+    view_ink_text(mut vs, ui.Rect { x: right - age_w, y: ry + ROW_H * 0.5 - 10.0, w: age_w, h: 20.0 }, clip, age, TYPE_UI, 1, 2, if is_sel { Ink.Quiet } else { Ink.Faint }, State.Rest)
+}
+
+priv fn notes_empty_state(ix: NotesIndex, query: str) -> EmptyState {
+    match ix.load {
+        NotesLoad.Failed { message } => EmptyState { symbol: "note.text", headline: "Can't show your notes", message: message.clone() }
+        NotesLoad.Pending => EmptyState { symbol: "note.text", headline: "Reading your notes", message: "" }
+        NotesLoad.Ready { .. } => if query.len() > 0 {
+            EmptyState { symbol: "note.text", headline: "No matching notes", message: "Try another word from the title or text" }
+        } else {
+            EmptyState { symbol: "note.text", headline: "No notes yet", message: "Press ⌘N to write one" }
+        }
+    }
+}
+
+/// Render the Notes view.
+priv fn render_notes_view(mut vs: LauncherViewState, st: LauncherState, scroll_y: f32, now_s: i64, options: FrameOptions, full_clip: ui.Rect) needs { TextMeasure } {
+    let ix = st.live.notes.list
+    let renaming = ix.renaming is .Some(_)
+    view_emit_mode_header(mut vs, st.query, st.input.query_w, if renaming { "New title" } else { "Search notes…" }, 0.0, SearchInputOptions { sel_all: options.query_sel_all, hide_caret: st.overlay.actions.open }, full_clip)
+    let cnt: u64 = ix.hits.len()
+    if cnt == 0 {
+        view_emit_empty_state(mut vs, notes_empty_state(ix, st.query), full_clip)
+    } else {
+        let lv = notes_list_viewport(cnt)
+        let list_clip = lv.clip(scroll_y, 0.0, PANEL_W)
+        for row_i: u64 in lv.first_row(scroll_y)..lv.end_row(scroll_y) {
+            let hit = ix.hits[row_i]
+            let e = ix.items[hit.index]
+            let ry = lv.row_y(scroll_y, row_i)
+            let is_sel = row_i == st.selected
+            view_emit_row_frame(mut vs, st.panel.glass, ry, list_clip, row: row_i, selected: is_sel, actions_open: st.overlay.actions.open)
+            notes_emit_row(mut vs, e, note_line(e, hit.at), ry, is_sel, list_clip, now_s)
+        }
+        view_emit_list_scrollbar(mut vs, lv, PANEL_W - SCROLLBAR_X_INSET, scroll_y, vs.sb_alpha, full_clip)
+    }
+    let hints: Vec<FooterHint> = if renaming {
+        [FooterHint { label: "Rename", keys: ["↵"], primary: true }, FooterHint { label: "Cancel", keys: ["esc"] }]
+    } else if cnt == 0 {
+        [FooterHint { label: "New Note", keys: ["⌘", "N"], primary: true }]
+    } else {
+        [FooterHint { label: "Open", keys: ["↵"], primary: true }, FooterHint { label: "New Note", keys: ["⌘", "N"] }, footer_actions_hint()]
+    }
+    view_emit_footer(mut vs, FooterLeft { symbol: "note.text", label: if renaming { "Rename Note" } else { "Notes" } }, st.overlay.toast, hints, full_clip)
+}
+
+priv fn ui_emit_notes(st: LauncherState, vs: LauncherViewState, crisp_vp: ui.Rect, redact: bool, mut els: Vec<UiElement>) {
+    let ix = st.live.notes.list
+    let lv = notes_list_viewport(ix.hits.len())
+    for i: u64 in 0..ix.hits.len() {
+        let e = ix.items[ix.hits[i].index]
+        let rect = ui_lv_row_rect(lv, st.scroll_y, i, ROW_PILL_W)
+        let label = if redact { REDACTED_NOTE } else { e.title.clone() }
+        let line = if redact { REDACTED_NOTE } else { note_line(e, ix.hits[i].at) }
+        els.push(UiElement.list_row(i, label, rect, crisp_vp, i == st.selected, vs.hover_row, uri_key: if redact { "" } else { note_key(e.title) }, subtitle: line))
+    }
+}

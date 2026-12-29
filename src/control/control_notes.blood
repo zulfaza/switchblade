@@ -1,0 +1,193 @@
+/// `notes.*` control ops and the `switchblade notes` CLI. The running app and the offline CLI share them;
+/// titles and text are private, so the app refuses to list, search or read notes without `--allow-private`.
+namespace switchblade
+
+/// The socket cuts a longer reply (`CTL_MAX_RESP` in ctl_mac.m), so a reply past this is refused.
+priv const CTL_NOTES_REPLY_MAX: u64 = 260_000
+/// The socket refuses a longer request (`CTL_MAX_REQ` in ctl_mac.m).
+priv const CTL_NOTES_REQUEST_MAX: u64 = 65_000
+priv const CTL_NOTES_USAGE: str = "usage: switchblade ctl notes <command>
+
+  list [--limit N]                  titles, newest first
+  search <query> [--limit N]        notes whose title or text holds every word
+  read <title>                      text, path and rev of one note
+  create <title> [text...]          new note; an empty title picks a free one
+  append <title> <text...>          add a line of text at the end
+  write <title> <text...> [--rev R] replace the text; with the rev from read, a note
+                                    changed since then is kept and yours gets a new title
+  rename <title> <new title>
+  trash <title> --confirm           move to the system Trash (macOS)
+
+The running app answers list, search and read only with --allow-private or --demo.
+"
+
+@derive(std.Json) pub struct CtlNoteListArgs { pub limit: u32 = 200 }
+@derive(std.Json) pub struct CtlNoteTitleArgs { pub title: str }
+@derive(std.Json) pub struct CtlNoteCreateArgs { pub title: str = "", pub text: str = "" }
+@derive(std.Json) pub struct CtlNoteAppendArgs { pub title: str, pub text: str }
+@derive(std.Json) pub struct CtlNoteWriteArgs { pub title: str, pub text: str, @std.Json(omit_empty: true) pub rev: str = "" }
+@derive(std.Json) pub struct CtlNoteRenameArgs { pub title: str, pub new_title: str }
+@derive(std.Json) pub struct CtlNoteTrashArgs { pub title: str, pub confirm: bool = false }
+
+@derive(std.Json) priv struct CtlNoteWire { title: str, modified_s: i64, bytes: u64 }
+@derive(std.Json) priv struct CtlNoteListWire { folder: str, total: u64, truncated: bool, notes: Vec<CtlNoteWire> }
+@derive(std.Json) priv struct CtlNoteHitWire { title: str, modified_s: i64, bytes: u64, line: str }
+@derive(std.Json) priv struct CtlNoteSearchWire { total: u64, notes: Vec<CtlNoteHitWire> }
+@derive(std.Json) priv struct CtlNoteTextWire { title: str, path: str, rev: str, text: str }
+@derive(std.Json) priv struct CtlNoteChangedWire { title: str, @std.Json(omit_empty: true) rev: str, kept_both: bool }
+
+priv fn note_rev_text(rev: u64) -> str { "$rev" }
+
+priv fn ctl_notes_reply<T: std.Json>(val: T, too_large: str) -> str {
+    let out = ctl_ok_encode(val)
+    if out.len() > CTL_NOTES_REPLY_MAX { ctl_err_json(too_large) } else { out }
+}
+
+priv fn ctl_notes_limit(req: std.json.Value, fallback: u64) -> u64 {
+    let raw = json_u64(req, "limit", fallback)
+    if raw == 0 { fallback } else { raw }
+}
+
+priv fn ctl_notes_search_json(ix: NotesIndex, query: str, limit: u64) -> str {
+    if ix.load is NotesLoad.Failed { message } { return ctl_err_json(message) }
+    let hits = notes_search(ix.items, query)
+    let notes: Vec<CtlNoteHitWire> = []
+    for h: u64 in 0..std.num.min(hits.len(), limit) {
+        let e = ix.items[hits[h].index]
+        notes.push(CtlNoteHitWire { title: e.title.clone(), modified_s: e.modified_ns / 1_000_000_000, bytes: e.bytes, line: note_line(e, hits[h].at) })
+    }
+    ctl_notes_reply(CtlNoteSearchWire { total: hits.len(), notes }, "the reply is too large: pass a smaller --limit")
+}
+
+priv fn ctl_notes_list_json(folder: NoteFolder, limit: u64) -> Result<str, NoteFault> needs { std.sys.Fs } {
+    let list = note_list(folder)?
+    let notes: Vec<CtlNoteWire> = []
+    for i: u64 in 0..std.num.min(list.notes.len(), limit) {
+        let n = list.notes[i]
+        notes.push(CtlNoteWire { title: n.title.clone(), modified_s: n.modified_ns / 1_000_000_000, bytes: n.bytes })
+    }
+    .Ok(ctl_notes_reply(CtlNoteListWire { folder: folder.path(), total: list.notes.len(), truncated: list.truncated, notes }, "the reply is too large: pass a smaller --limit"))
+}
+
+priv fn ctl_notes_read_json(folder: NoteFolder, title: str) -> Result<str, NoteFault> needs { std.sys.Fs } {
+    let note = note_read(folder, title)?
+    let (_, path) = note_existing_path(folder, title)?
+    .Ok(ctl_notes_reply(CtlNoteTextWire { title: title.clone(), path: path.clone(), rev: note_rev_text(note.rev), text: note.text }, "the note is too large for the control API: read $path"))
+}
+
+/// The change a mutating op asks for.
+priv fn ctl_notes_change(op: ControlOp, req: std.json.Value) -> Result<NoteChange, str> {
+    let title = json_str(req, "title")
+    let text = json_str(req, "text")
+    if op is ControlOp.NotesCreate { return .Ok(NoteChange.Create { title, text }) }
+    if title.len() == 0 { return .Err("title is required") }
+    match op {
+        ControlOp.NotesAppend => if text.len() == 0 { .Err("text is required") } else { .Ok(NoteChange.Append { title, text }) }
+        ControlOp.NotesWrite => {
+            if !json_has(req, "text") { return .Err("text is required") }
+            let rev = json_trimmed(req, "rev")
+            let base = if rev.len() == 0 { NoteBase.Latest } else { NoteBase.Rev { rev: parse_u64(rev) ?? return .Err("rev must be the one read returned") } }
+            .Ok(NoteChange.Write { title, text, base })
+        }
+        ControlOp.NotesRename => .Ok(NoteChange.Rename { title, to: json_str(req, "new_title") })
+        ControlOp.NotesTrash => if json_bool(req, "confirm", false) {
+            .Ok(NoteChange.Trash { title })
+        } else {
+            .Err("moving a note to the Trash needs confirmation: run it again with --confirm (\"confirm\": true)")
+        }
+        _ => .Err("unsupported notes op")
+    }
+}
+
+priv fn ctl_notes_changed_json(done: Result<NoteChanged, NoteFault>) -> str {
+    match done {
+        .Ok(c) => ctl_ok_encode(CtlNoteChangedWire { title: c.title.clone(), rev: match c.rev { .Some(rev) => note_rev_text(rev), .None => "" }, kept_both: c.kept_both })
+        .Err(f) => ctl_err_json(f.message())
+    }
+}
+
+priv fn ctl_notes_result(r: Result<str, NoteFault>) -> str {
+    match r { .Ok(json) => json.clone(), .Err(f) => ctl_err_json(f.message()) }
+}
+
+/// Answer a `notes.*` request in the running app.
+priv fn ctl_notes_live(mut st: LauncherState, host: HostHandle, op: ControlOp, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Fs } {
+    let reads = op is ControlOp.NotesList | ControlOp.NotesSearch | ControlOp.NotesRead
+    if reads && st.redacts_private() { return ctl_err_json("privacy_gate: pass --allow-private or use --demo") }
+    if op is ControlOp.NotesSearch { return ctl_notes_search_json(st.live.notes.list, json_str(req, "query"), ctl_notes_limit(req, 50)) }
+    let folder = app_notes_folder(st) ?? return ctl_err_json("notes are disabled in this preview: set SWITCHBLADE_HOME to a folder of its own")
+    if reads {
+        if !app_notes_save(mut st, host, now_ns) { return ctl_err_json("couldn't save the open note first") }
+        return ctl_notes_result(if op is ControlOp.NotesList { ctl_notes_list_json(folder, ctl_notes_limit(req, 200)) } else { ctl_notes_read_json(folder, json_str(req, "title")) })
+    }
+    match ctl_notes_change(op, req) {
+        .Ok(change) => ctl_notes_changed_json(app_notes_apply(mut st, host, folder, change, now_ns))
+        .Err(msg) => ctl_err_json(msg)
+    }
+}
+
+/// Hold a `notes.search` until a scan has read the folder. False when it can be answered at once.
+priv fn app_ctl_notes_wait(mut st: LauncherState, req_id: u64, req: std.json.Value) -> bool {
+    if st.redacts_private() || app_notes_folder(st) is .None { return false }
+    st.live.notes.list.waiters.push(NotesWaiter { req_id, query: json_str(req, "query"), limit: ctl_notes_limit(req, 50) })
+    NotesIndex.mark_stale(mut st.live.notes.list)
+    true
+}
+
+/// Answer a `notes.*` request with no app running.
+priv fn ctl_notes_offline(home: str, user_home: str, op: ControlOp, req: std.json.Value) -> str needs { Notes, std.sys.Fs } {
+    let folder = note_folder(home, user_home, load_override_store(home).notes_folder)
+    match op {
+        ControlOp.NotesList => ctl_notes_result(ctl_notes_list_json(folder, ctl_notes_limit(req, 200)))
+        ControlOp.NotesRead => ctl_notes_result(ctl_notes_read_json(folder, json_str(req, "title")))
+        ControlOp.NotesSearch => match notes_load(folder, []) {
+            .Ok((items, _)) => ctl_notes_search_json(NotesIndex { items }, json_str(req, "query"), ctl_notes_limit(req, 50))
+            .Err(f) => ctl_err_json(f.message())
+        }
+        _ => match ctl_notes_change(op, req) {
+            .Ok(change) => ctl_notes_changed_json(note_apply(folder, change))
+            .Err(msg) => ctl_err_json(msg)
+        }
+    }
+}
+
+/// Build the control request for `notes ...` words, or the text to print for a wrong or `help` call.
+priv fn ctl_parse_notes_cli(args: Vec<str>) -> Result<str, str> {
+    let sub = if args.len() >= 2 { args[1].clone() } else { "list" }
+    let req = match sub {
+        "list" | "search" => {
+            let raw = cli_opt_flag_value(args, 2, "--limit")?
+            let limit = if raw.len() == 0 { 0 } else { parse_u64(raw) ?? return .Err("switchblade: --limit needs a number") }
+            let query_args: Vec<str> = []
+            let i: u64 = 2
+            while i < args.len() {
+                if args[i] == "--limit" { i = i + 2 } else {
+                    query_args.push(args[i].clone())
+                    i = i + 1
+                }
+            }
+            if sub == "list" {
+                if query_args.len() > 0 { return .Err(CTL_NOTES_USAGE) }
+                ctl_req_json("notes.list", CtlNoteListArgs { limit: std.num.min(if limit == 0 { 200 } else { limit }, 2000).to_u32() })
+            } else {
+                if query_args.len() == 0 { return .Err(CTL_NOTES_USAGE) }
+                ctl_req_json("notes.search", CtlSearchArgs { query: cli_join_from(query_args, 0, []), limit: std.num.min(if limit == 0 { 50 } else { limit }, 2000).to_u32() })
+            }
+        }
+        "read" => if args.len() == 3 { ctl_req_json("notes.read", CtlNoteTitleArgs { title: args[2].clone() }) } else { return .Err(CTL_NOTES_USAGE) }
+        "create" => if args.len() >= 3 { ctl_req_json("notes.create", CtlNoteCreateArgs { title: args[2].clone(), text: cli_join_from(args, 3, []) }) } else { return .Err(CTL_NOTES_USAGE) }
+        "append" => if args.len() >= 4 { ctl_req_json("notes.append", CtlNoteAppendArgs { title: args[2].clone(), text: cli_join_from(args, 3, []) }) } else { return .Err(CTL_NOTES_USAGE) }
+        "write" => {
+            if args.len() < 4 { return .Err(CTL_NOTES_USAGE) }
+            let has_rev = args.len() >= 6 && args[args.len() - 2] == "--rev"
+            let words: Vec<str> = []
+            for i: u64 in 3..(if has_rev { args.len() - 2 } else { args.len() }) { words.push(args[i].clone()) }
+            ctl_req_json("notes.write", CtlNoteWriteArgs { title: args[2].clone(), text: cli_join_from(words, 0, []), rev: if has_rev { args[args.len() - 1].clone() } else { "" } })
+        }
+        "rename" => if args.len() == 4 { ctl_req_json("notes.rename", CtlNoteRenameArgs { title: args[2].clone(), new_title: args[3].clone() }) } else { return .Err(CTL_NOTES_USAGE) }
+        "trash" => if args.len() == 3 || (args.len() == 4 && args[3] == "--confirm") { ctl_req_json("notes.trash", CtlNoteTrashArgs { title: args[2].clone(), confirm: args.len() == 4 }) } else { return .Err(CTL_NOTES_USAGE) }
+        _ => return .Err(CTL_NOTES_USAGE)
+    }
+    if req.len() > CTL_NOTES_REQUEST_MAX { return .Err("switchblade: the text is too long for one call (about 64 KB): append it in parts") }
+    .Ok(req)
+}

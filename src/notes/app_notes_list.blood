@@ -1,0 +1,220 @@
+/// Note actions from the Notes view and Root: open, rename, copy, reveal and move to the Trash. Every
+/// change goes through `app_notes_apply`, which keeps the floating window and the list in step.
+namespace switchblade
+
+/// One change to a note, asked for by the UI or the control API.
+@derive(Eq)
+pub enum NoteChange {
+    Create { title: str, text: str }
+    Append { title: str, text: str }
+    Write { title: str, text: str, base: NoteBase }
+    Rename { title: str, to: str }
+    Trash { title: str }
+}
+
+/// The note a change left behind; `rev` is None when its text did not change.
+@derive(Eq)
+pub struct NoteChanged {
+    pub title: str
+    pub rev: Option<u64>
+    /// The file changed since the caller read it, so the text went to this new note instead.
+    pub kept_both: bool = false
+}
+
+priv fn note_changed(title: str, saved: NoteSaved) -> NoteChanged {
+    match saved {
+        NoteSaved.Saved { rev } => NoteChanged { title: title.clone(), rev: .Some(rev) }
+        NoteSaved.KeptBoth { title: kept, rev } => NoteChanged { title: kept.clone(), rev: .Some(rev), kept_both: true }
+    }
+}
+
+/// Apply `change` to the files of `folder`.
+priv fn note_apply(folder: NoteFolder, change: NoteChange) -> Result<NoteChanged, NoteFault> needs { Notes, std.sys.Fs } {
+    match change {
+        NoteChange.Create { title, text } => .Ok(NoteChanged { title: note_create(folder, title, text)?, rev: .Some(note_rev(text)) })
+        NoteChange.Append { title, text } => {
+            let old = note_read(folder, title)?
+            let gap = if old.text.len() == 0 || old.text.ends_with("\n") { "" } else { "\n" }
+            .Ok(note_changed(title, note_write(folder, title, "${old.text}$gap$text", NoteBase.Rev { rev: old.rev })?))
+        }
+        NoteChange.Write { title, text, base } => .Ok(note_changed(title, note_write(folder, title, text, base)?))
+        NoteChange.Rename { title, to } => .Ok(NoteChanged { title: note_rename(folder, title, to)?, rev: .None })
+        NoteChange.Trash { title } => {
+            note_trash(folder, title)?
+            .Ok(NoteChanged { title: title.clone(), rev: .None })
+        }
+    }
+}
+
+/// Apply `change` in the running app: the window's own text is saved first, then the window and the list
+/// follow the change.
+priv fn app_notes_apply(mut st: LauncherState, host: HostHandle, folder: NoteFolder, change: NoteChange, now_ns: u64) -> Result<NoteChanged, NoteFault> needs { AppServices, std.sys.Fs } {
+    if !app_notes_save(mut st, host, now_ns) { return .Err(NoteFault.Disk { what: "save the open note first" }) }
+    let done = note_apply(folder, change)?
+    match change {
+        NoteChange.Rename { title, .. } => {
+            NotesIndex.renamed(mut st.live.notes.list, title, done.title)
+            app_notes_window_follow(mut st, host, .Some((title.clone(), done.title.clone())))
+        }
+        NoteChange.Trash { title } => {
+            NotesIndex.removed(mut st.live.notes.list, title)
+            app_notes_window_follow(mut st, host, .None)
+        }
+        NoteChange.Create { .. } | NoteChange.Append { .. } | NoteChange.Write { .. } => app_notes_window_follow(mut st, host, .None)
+    }
+    NotesIndex.mark_stale(mut st.live.notes.list)
+    if st.mode is ViewMode.Notes { app_notes_refilter(mut st) }
+    .Ok(done)
+}
+
+priv fn app_notes_refilter(mut st: LauncherState) {
+    if st.live.notes.list.renaming is .None { NotesIndex.refilter(mut st.live.notes.list, st.query) }
+    let cnt = st.live.notes.list.hits.len()
+    if cnt == 0 { st.selected = 0 } else if st.selected >= cnt { st.selected = cnt - 1 }
+    st.dirty = true
+}
+
+priv fn app_notes_on_enter(mut st: LauncherState) needs { std.sys.Clock } {
+    if app_notes_folder(st) is .None && st.live.notes.list.items.len() == 0 { st.live.notes.list = NotesIndex.demo(now_epoch_s()) }
+    st.live.notes.list.renaming = .None
+    NotesIndex.mark_stale(mut st.live.notes.list)
+    app_notes_refilter(mut st)
+}
+
+/// The selected note's title in the Notes view.
+priv fn notes_selected_title(st: LauncherState) -> Option<str> {
+    let ix = st.live.notes.list
+    if st.selected >= ix.hits.len() { return .None }
+    .Some(ix.items[ix.hits[st.selected].index].title.clone())
+}
+
+/// The ⌘K actions of one note. Root handles only the copy chord while the menu is closed, so the others
+/// show no shortcut there.
+priv fn build_note_actions(in_root: bool) -> Vec<RowAction> {
+    let out: Vec<RowAction> = [
+        act_make(RowActionKind.Open, "Open Note", "note.text", "↵"),
+        act_make(RowActionKind.CopyResult, "Copy Text", "doc.on.doc", "⌘C"),
+        act_make(RowActionKind.RenameNote, "Rename Note", "pencil", if in_root { "" } else { "⌘E" }),
+        act_make(RowActionKind.RevealInFinder, "Reveal in Finder", "folder", "⌘↵"),
+    ]
+    if !in_root { out.push(act_make(RowActionKind.CreateNote, "New Note", "square.and.pencil", "⌘N")) }
+    out.push(act_with_divider(act_make_kw(RowActionKind.MoveToTrash, ActionSpec { title: "Move to Trash", symbol: "trash", shortcut: if in_root { "" } else { "⌘⌫" }, keywords: "delete remove trash note" })))
+    out
+}
+
+priv fn build_notes_view_actions(st: LauncherState) -> Vec<RowAction> {
+    if st.live.notes.list.renaming is .Some(_) { return [] }
+    if notes_selected_title(st) is .None { return [act_make(RowActionKind.CreateNote, "New Note", "square.and.pencil", "⌘N")] }
+    build_note_actions(false)
+}
+
+/// Run `action` on the note `title`.
+priv fn app_exec_note_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, title: str, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let folder = app_notes_folder(st) ?? return app_set_toast(mut st, "Notes are disabled in this preview", now_ns)
+    match action {
+        RowActionKind.Open => app_notes_open(mut st, host, NotesTarget.Titled { title: title.clone() }, now_ns)
+        RowActionKind.CreateNote => app_notes_open(mut st, host, NotesTarget.New, now_ns)
+        RowActionKind.CopyResult => {
+            let _saved = app_notes_save(mut st, host, now_ns)
+            match note_read(folder, title) {
+                .Ok(note) => root_copy_haptic(mut st, host, note.text, "Copied $title", now_ns)
+                .Err(f) => app_set_toast(mut st, f.message(), now_ns)
+            }
+        }
+        RowActionKind.RevealInFinder => match note_existing_path(folder, title) {
+            .Ok((_, path)) => if open_path_ok(path, true) { app_hide(mut st, host) } else { app_set_toast(mut st, "Couldn't open $title", now_ns) }
+            .Err(f) => app_set_toast(mut st, f.message(), now_ns)
+        }
+        RowActionKind.RenameNote => app_notes_begin_rename(mut st, mut vs, host, title)
+        RowActionKind.MoveToTrash => {
+            if app_try_arm_confirm(mut st, ConfirmTarget.TrashNote { title: title.clone() }, "Press ↵ to move \"${sel_preview_single_line(title, 32)}\" to the Trash", now_ns) { return () }
+            match app_notes_apply(mut st, host, folder, NoteChange.Trash { title: title.clone() }, now_ns) {
+                .Ok(_) => {
+                    if st.mode is ViewMode.Root { app_rebuild_rows(mut st, host) }
+                    host_haptic(host, HapticKind.Alignment)
+                    app_set_toast(mut st, "Moved to Trash", now_ns)
+                }
+                .Err(f) => app_set_toast(mut st, f.message(), now_ns)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Turn the Notes view's search field into the title of `title`.
+priv fn app_notes_begin_rename(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, title: str) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Notes) { app_enter_mode(mut st, mut vs, host, ViewMode.Notes) }
+    let ix = st.live.notes.list
+    let row = for i: u64 in 0..ix.hits.len() {
+        if ix.items[ix.hits[i].index].title == title { break i }
+    } else { st.selected }
+    st.selected = row
+    st.scroll_y = notes_list_viewport(st.live.notes.list.hits.len()).reveal(st.scroll_y, row)
+    st.live.notes.list.renaming = .Some(title.clone())
+    app_set_query_plain(mut st, title)
+    st.input.query_anchor = 0
+    st.input.query_sel_all = true
+    app_sync_query_metrics(mut st, host)
+    st.dirty = true
+}
+
+/// Leave the rename and return to the list. False when nothing was being renamed.
+priv fn app_notes_cancel_rename(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) -> bool needs { AppServices, std.sys.Clock } {
+    if !notes_renaming(st) { return false }
+    st.live.notes.list.renaming = .None
+    app_set_query_plain(mut st, "")
+    app_sync_query_metrics(mut st, host)
+    app_refresh_results(mut st, mut vs, host)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn notes_renaming(st: LauncherState) -> bool {
+    st.mode is ViewMode.Notes && st.live.notes.list.renaming is .Some(_)
+}
+
+priv fn app_notes_commit_rename(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, title: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let folder = app_notes_folder(st) ?? return ()
+    match app_notes_apply(mut st, host, folder, NoteChange.Rename { title: title.clone(), to: st.query.clone() }, now_ns) {
+        .Ok(done) => {
+            let _was_renaming = app_notes_cancel_rename(mut st, mut vs, host)
+            let ix = st.live.notes.list
+            st.selected = for i: u64 in 0..ix.hits.len() {
+                if ix.items[ix.hits[i].index].title == done.title { break i }
+            } else { 0 }
+            app_set_toast(mut st, "Renamed to ${done.title}", now_ns)
+        }
+        .Err(f) => app_set_toast(mut st, f.message(), now_ns)
+    }
+}
+
+priv fn app_exec_notes_view_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let title = notes_selected_title(st) ?? ""
+    if title.len() > 0 || action is RowActionKind.CreateNote { app_exec_note_action(mut st, mut vs, host, title, action, now_ns) }
+}
+
+priv fn app_notes_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if notes_renaming(st) {
+        if key == KEY_RETURN && st.live.notes.list.renaming.clone() is .Some(title) { app_notes_commit_rename(mut st, mut vs, host, title, now_ns) }
+        return ()
+    }
+    if key == KEY_RETURN {
+        app_exec_notes_view_action(mut st, mut vs, host, if mods.cmd { RowActionKind.RevealInFinder } else { RowActionKind.Open }, now_ns)
+    } else if mods.only_cmd() && key == 'n' {
+        app_exec_notes_view_action(mut st, mut vs, host, RowActionKind.CreateNote, now_ns)
+    } else if mods.only_cmd() && key == 'e' {
+        app_exec_notes_view_action(mut st, mut vs, host, RowActionKind.RenameNote, now_ns)
+    } else {
+        app_step_list(mut st, mut vs, notes_list_viewport(st.live.notes.list.hits.len()), key, mods, now_ns)
+    }
+}
+
+priv fn app_notes_handle_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if notes_renaming(st) { return () }
+    if hit_test_footer_actions(px, py) {
+        app_open_actions(mut st, host)
+    } else if hit_test_note_row(px, py, st.scroll_y, st.live.notes.list.hits.len()) is .Some(row_i) {
+        st.selected = row_i
+        app_exec_notes_view_action(mut st, mut vs, host, RowActionKind.Open, now_ns)
+    }
+}

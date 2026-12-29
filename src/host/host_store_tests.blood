@@ -283,3 +283,93 @@ test "text the notes folder refuses stays in the window and survives a quit" {
         }
     }
 }
+
+test "note search puts titles first, needs every word and shows the matching line" {
+    let items: Vec<NoteEntry> = [
+        note_entry("Garden", "Plant beans\n\n  Water the TOMATO bed in the evening\n", 3),
+        note_entry("My tomato list", "", 2),
+        note_entry("Tomato soup", "Onions", 1),
+    ]
+    let hits = notes_search(items, " tomato ")
+    assert hits.len() == 3 && hits[0].index == 2 && hits[1].index == 1 && hits[2].index == 0
+    assert note_line(items[0], hits[2].at) == "Water the TOMATO bed in the evening" && note_line(items[0], 0) == "Plant beans"
+    assert notes_search(items, "tomato evening").len() == 1 && notes_search(items, "tomato zebra").len() == 0 && notes_search(items, "").len() == 3
+    let long = note_entry("Long", "${"é".repeat(400)}x", 0)
+    let line = note_line(long, notes_search([long.clone()], "éx")[0].at)
+    assert line.len() > 0 && line.len() <= NOTE_LINE_MAX_BYTES && line.contains("éx")
+    let rows: Vec<DisplayRow> = []
+    inject_root_note_hits(mut rows, items, "tomato", 12)
+    assert rows.len() == 3 && rows[0].uri_key == "note:Tomato soup" && rows[2].subtitle.contains("TOMATO")
+}
+
+test "the notes CLI builds typed requests and works with no app running" {
+    assert ctl_parse_notes_cli(["notes", "write", "Plan", "a", "b", "--rev", "12"]) is .Ok(w) && w == "{\"op\":\"notes.write\",\"title\":\"Plan\",\"text\":\"a b\",\"rev\":\"12\"}"
+    assert ctl_parse_notes_cli(["notes", "trash", "Plan"]) is .Ok(tr) && tr.contains("\"confirm\":false")
+    assert ctl_parse_notes_cli(["notes", "read"]) is .Err(_) && ctl_parse_notes_cli(["notes", "list", "--limit", "x"]) is .Err(_)
+    assert ctl_parse_notes_cli(["notes", "append", "Plan", "x".repeat(66_000)]) is .Err(_)
+    provide { std.sys.Host, AppTest } {
+        provide { Notes.Demo } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let home = resolve_store_home("", t.path())
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.create\",\"title\":\"Plan\",\"text\":\"one\"}").contains("\"title\":\"Plan\"")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.append\",\"title\":\"Plan\",\"text\":\"two\"}").contains("\"ok\":true")
+            let read = ctl_dispatch_offline(home, "{\"op\":\"notes.read\",\"title\":\"Plan\"}")
+            assert read.contains("one\\ntwo") && read.contains("/share/notes/Plan.md")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.write\",\"title\":\"Plan\",\"text\":\"mine\",\"rev\":\"1\"}").contains("\"kept_both\":true")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.rename\",\"title\":\"Plan\",\"new_title\":\"a/b\"}").contains("\"ok\":false")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.rename\",\"title\":\"Plan\",\"new_title\":\"Road map\"}").contains("Road map")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.search\",\"query\":\"two\"}").contains("\"total\":1")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.trash\",\"title\":\"Road map\"}").contains("needs confirmation")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.trash\",\"title\":\"Road map\",\"confirm\":true}").contains("\"ok\":true")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.list\"}").contains("\"total\":1")
+        }
+    }
+}
+
+test "the running app keeps notes private, and its window and list follow each change" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, NotesSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Notes.Sim } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let st = test_launcher(ViewMode.Notes, true)
+            let vs = LauncherViewState.new()
+            st.home = resolve_store_home("", t.path())
+            let folder = app_notes_folder(st) ?? NoteFolder.Chosen { path: "" }
+            assert note_create(folder, "Plan", "one") is .Ok(_)
+
+            st.demo = false
+            st.headless = true
+            for op in ["notes.list", "notes.search", "notes.read"] {
+                assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"$op\",\"title\":\"Plan\",\"query\":\"one\"}", 0).contains("privacy_gate")
+            }
+            assert !app_ctl_notes_wait(mut st, 1, std.json.Value.Null)
+            st.demo = true
+
+            app_notes_open(mut st, host, NotesTarget.Titled { title: "Plan" }, 0)
+            NotesSimControl.type_text("typed")
+            assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"notes.append\",\"title\":\"Plan\",\"text\":\"added\"}", 1).contains("\"kept_both\":false")
+            assert NotesSimControl.text() == "typed\nadded"
+
+            assert app_ctl_notes_wait(mut st, 1, std.json.Value.Null) && app_notes_scan_due(st)
+            st.live.notes.list.scan = NotesScan.Running
+            app_notes_scan_finish(mut st, host, notes_load(folder, []))
+            assert st.live.notes.list.waiters.len() == 0 && !app_notes_scan_due(st) && st.live.notes.list.hits.len() == 1
+
+            app_notes_handle_key(mut st, mut vs, host, 'e', KeyMods.from_bits(MOD_CMD), 2)
+            assert notes_renaming(st) && st.query == "Plan"
+            st.query = "Road map"
+            app_notes_handle_key(mut st, mut vs, host, KEY_RETURN, KeyMods.from_bits(0), 3)
+            assert !notes_renaming(st) && notes_selected_title(st) == Option<str>.Some("Road map") && NotesSimControl.title() == "Road map"
+
+            provide { Notes.Demo } {
+                app_exec_notes_view_action(mut st, mut vs, host, RowActionKind.MoveToTrash, 4)
+                assert notes_test_titles(folder).len() == 1 && st.overlay.toast.contains("Press ↵")
+                assert note_trash(folder, "Road map") is .Ok(_)
+            }
+            app_notes_window_follow(mut st, host, .None)
+            assert !NotesSimControl.shown() && st.live.notes.window == NotesWindow.Hidden
+        }
+    }
+}
