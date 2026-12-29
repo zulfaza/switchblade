@@ -8,6 +8,7 @@
 #include "os_linux_internal.h"
 #include <inttypes.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -577,21 +578,35 @@ static uint64_t wm_x11_apply(uint64_t wid, float x, float y, float w, float h, u
     return ok;
 }
 
+#include "os_linux_wm_hypr.h"
+
+static _Atomic bool g_wm_hypr_lua_mode = false;
+
 static uint64_t wm_hypr_apply(uint64_t addr, float x, float y, float w, float h, uint64_t op) {
-    char cmd[512];
-    int n = 0;
+    int32_t rx = 0, ry = 0, rw = 0, rh = 0;
     if (op == WM_OP_SET_FRAME) {
-        n = snprintf(cmd, sizeof(cmd),
-                     "[[BATCH]]dispatch setfloating address:0x%" PRIx64 ";dispatch resizewindowpixel exact %d %d,address:0x%" PRIx64
-                     ";dispatch movewindowpixel exact %d %d,address:0x%" PRIx64,
-                     addr, wm_round(w), wm_round(h), addr, wm_round(x), wm_round(y), addr);
-    } else if (op == WM_OP_EXIT_FS || op == WM_OP_ENTER_FS) {
-        int fs_state = (op == WM_OP_ENTER_FS) ? 2 : 0;
-        n = snprintf(cmd, sizeof(cmd), "[[BATCH]]dispatch focuswindow address:0x%" PRIx64 ";dispatch fullscreenstate %d %d", addr, fs_state, fs_state);
+        rx = wm_round(x);
+        ry = wm_round(y);
+        rw = wm_round(w);
+        rh = wm_round(h);
     }
-    if (n <= 0 || (size_t)n >= sizeof(cmd)) return 0;
-    char reply[256];
-    return wm_hypr_request(cmd, reply, sizeof(reply)) > 0 ? 1u : 0u;
+    bool lua = atomic_load_explicit(&g_wm_hypr_lua_mode, memory_order_relaxed);
+    char cmd[512];
+    size_t expected = wm_hypr_format_cmd(cmd, sizeof(cmd), lua, addr, rx, ry, rw, rh, op);
+    if (expected == 0) return 0;
+    // Fits a 3-command batch of Hyprland Lua syntax-error replies (~200 B each) so
+    // wm_read_all does not drop the reply on overflow before Lua mode is detected.
+    char reply[2048];
+    size_t rlen = wm_hypr_request(cmd, reply, sizeof(reply));
+    if (wm_hypr_reply_ok(reply, rlen, expected)) return 1u;
+    if (!lua && wm_hypr_reply_is_lua_mode(reply, rlen)) {
+        atomic_store_explicit(&g_wm_hypr_lua_mode, true, memory_order_relaxed);
+        expected = wm_hypr_format_cmd(cmd, sizeof(cmd), true, addr, rx, ry, rw, rh, op);
+        if (expected == 0) return 0;
+        rlen = wm_hypr_request(cmd, reply, sizeof(reply));
+        return wm_hypr_reply_ok(reply, rlen, expected) ? 1u : 0u;
+    }
+    return 0;
 }
 
 static uint64_t wm_sway_apply(uint64_t con_id, float x, float y, float w, float h, uint64_t op) {

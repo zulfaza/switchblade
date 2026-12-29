@@ -205,11 +205,17 @@ static NSArray *hk_keyboards(IOHIDEventSystemClientRef client) {
     return keyboards;
 }
 
+// Same order as HYPERKEY_KEYS in hyperkey.blood: Caps Lock, right ⌘ ⌥ ⌃ ⇧, left ⌘ ⌥ ⌃ ⇧.
+static const uint64_t HK_SOURCES[] = {
+    0x700000039, 0x7000000E7, 0x7000000E6, 0x7000000E4, 0x7000000E5,
+    0x7000000E3, 0x7000000E2, 0x7000000E0, 0x7000000E1,
+};
+#define HK_SOURCE_COUNT (sizeof(HK_SOURCES) / sizeof(HK_SOURCES[0]))
+
 // Never accept a valid but unrelated document as proof of the selected key.
 static bool hk_matches(NSArray *maps, NSArray *original, uint64_t key) {
-    static const uint64_t sources[] = { 0x700000039, 0x7000000E7, 0x7000000E6 };
-    if (!maps || !original || key >= 3) return false;
-    NSNumber *source = @(sources[key]);
+    if (!maps || !original || key >= HK_SOURCE_COUNT) return false;
+    NSNumber *source = @(HK_SOURCES[key]);
     NSMutableArray *expected = [NSMutableArray array];
     for (NSDictionary *pair in original) {
         if (![pair[@kIOHIDKeyboardModifierMappingSrcKey] isEqual:source]) [expected addObject:pair];
@@ -229,7 +235,7 @@ static NSArray *hk_service_map(IOHIDServiceClientRef svc) {
 static bool hk_replaceable(NSArray *maps, NSArray *original) {
     if (!maps) return false;
     if (!maps.count || [maps isEqual:original]) return true;
-    for (uint64_t key = 0; key < 3; key++) {
+    for (uint64_t key = 0; key < HK_SOURCE_COUNT; key++) {
         if (hk_matches(maps, original, key)) return true;
     }
     return false;

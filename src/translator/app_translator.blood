@@ -135,30 +135,35 @@ priv fn app_tr_stage_source(mut st: LauncherState, host: HostHandle, src: str, n
 /// selection while the panel is hidden (matching AI Commands) so apps that drop AX focus once the
 /// nonactivating panel becomes key still report their selection.
 priv fn app_tr_launch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let was_hidden = !st.visible
+    let was_standalone = was_hidden || st.panel.opened_via_hotkey
     st.live.translator.pending_open_seq = 0
+    st.live.translator.pending_open_direct = false
     let needs_capture = st.is_live() && st.platform.is_macos() &&
-        (!st.visible || std.text.trim(st.input.context_sel).len() == 0)
+        (was_hidden || std.text.trim(st.input.context_sel).len() == 0)
     if needs_capture {
         let seq = host_ai_capture_selection(host)
         if seq > 0 {
             st.live.ai.awaiting = .None
-            app_tr_await_open(mut st, host, seq)
+            app_tr_await_open(mut st, host, seq, was_standalone)
             return ()
         }
     }
-    if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+    if was_hidden { app_summon(mut st, mut vs, host, now_ns) }
     app_enter_mode(mut st, mut vs, host, ViewMode.Translate)
+    if was_standalone && st.visible && st.mode is ViewMode.Translate { st.panel.opened_via_hotkey = true }
 }
 
 /// Reserve the source before yielding key, matching `app_ai_await_selection`.
 /// `app_hide` clears pending captures, so install `pending_open_seq` afterwards.
-priv fn app_tr_await_open(mut st: LauncherState, host: HostHandle, seq: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_tr_await_open(mut st: LauncherState, host: HostHandle, seq: u64, direct: bool) needs { AppServices, std.sys.Clock } {
     if seq == 0 { return () }
     if st.platform.is_macos() && st.visible {
         st.panel.reset_to_root_on_show = true
         app_hide(mut st, host)
     }
     st.live.translator.pending_open_seq = seq
+    st.live.translator.pending_open_direct = direct
 }
 
 /// Finish a deferred Translate open once its explicit Accessibility capture completes.
@@ -169,7 +174,9 @@ priv fn app_tr_on_pending_open(mut st: LauncherState, mut vs: LauncherViewState,
     if seq == 0 { return () }
     if ctx.capture_seq < seq && ctx.capture_seq != 0 { return () }
     if ctx.capture_seq == seq && ctx.status is AxStatus.Pending { return () }
+    let direct = st.live.translator.pending_open_direct
     st.live.translator.pending_open_seq = 0
+    st.live.translator.pending_open_direct = false
     if ctx.capture_seq > seq { return () }
     let sel = if ctx.capture_seq == seq && (ctx.status is AxStatus.Ready) && !ctx.from_clipboard && std.text.trim(ctx.selected_text).len() > 0 {
         ctx.selected_text.clone()
@@ -179,6 +186,7 @@ priv fn app_tr_on_pending_open(mut st: LauncherState, mut vs: LauncherViewState,
     if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
     st.input.context_sel = sel
     app_enter_mode(mut st, mut vs, host, ViewMode.Translate)
+    if direct && st.visible && st.mode is ViewMode.Translate { st.panel.opened_via_hotkey = true }
     app_clear_root_back(mut st)
     // The explicit pre-show capture already settled; ignore the post-show passive read.
     st.live.translator.awaiting_context = false
@@ -189,6 +197,7 @@ priv fn app_tr_on_pending_open(mut st: LauncherState, mut vs: LauncherViewState,
 /// or edits, so opening Translate never forwards selected or copied text automatically.
 priv fn app_tr_on_enter(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     st.live.translator.pending_open_seq = 0
+    st.live.translator.pending_open_direct = false
     let sel = st.input.context_sel.clone()
     let has_sel = std.text.trim(sel).len() > 0
     if !st.is_live() {

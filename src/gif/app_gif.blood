@@ -52,6 +52,19 @@ priv fn gif_file_size(path: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
+/// The saved GIF's logical screen width in pixels, or 0 if the header can't be read.
+priv fn gif_file_width(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        let head = std.bytes.Bytes.with_capacity(10)
+        let _: u64 = std.sys.Fs.read_at(fd, 0, 10, mut head) ?? 0
+        let _ = std.sys.Fs.close(move fd) ?? ()
+        gif_header_width(head.view_of())
+    } catch {
+        std.sys.IoError { .. } => 0
+    }
+}
+
 /// Read the settings and list the library: flat `*.gif`, plus `gifs/*.gif` and `gifs.tsv` when present.
 priv fn gif_load_library(mut g: GifState, home: str, user_home: str) needs { std.sys.Fs } {
     g.config = gif_config_parse(host_read_config_text(home, GIF_CONFIG_FILE))
@@ -329,6 +342,9 @@ priv fn app_gif_result(mut st: LauncherState, host: HostHandle, res: ScriptRunRe
     match GifJob.advance(mut st.live.gif.job, res.exit_code, res.output, json, size, st.platform) {
         .Some(step) => app_gif_run(mut st, host, step)
         .None => {
+            if st.live.gif.job.stage is GifStage.Done {
+                st.live.gif.job.width = gif_file_width(st.live.gif.job.out)
+            }
             let j = st.live.gif.job.clone()
             if j.stage is GifStage.Done {
                 let (dest, err) = gif_import_file(st.live.gif.root, st.live.gif.repo_layout, GifImportSpec { base: gif_base_name(j.req), src: j.out.clone(), tags: std.text.lower(j.req.caption), source: gif_source_link(j.req) }, GifImportHow.Move)
@@ -461,6 +477,26 @@ priv fn gif_cli_run_step(step: GifStep) -> (u32, str) needs { std.sys.Process } 
     }
 }
 
+/// Resolve the CLI's `<source> [start-end] [caption…]` words: unlike the panel (where bare words
+/// search the library), relative file paths such as `./clip.mp4` and existing `clip.mp4` count.
+priv fn gif_cli_request(words: Vec<str>, user_home: str) -> Option<GifRequest> needs { std.sys.Fs } {
+    if words.len() == 0 { return .None }
+    let first = words[0].clone()
+    let quoted = if first.contains(" ") && !first.starts_with("\"") { "\"$first\"" } else { first.clone() }
+    let tail_words: Vec<str> = []
+    for i: u64 in 1..words.len() { tail_words.push(words[i].clone()) }
+    let rest = std.text.join(tail_words, " ")
+    let query = if rest.len() > 0 { "$quoted $rest" } else { quoted }
+    if gif_request_for(query, user_home) is .Some(req) { return .Some(req) }
+    let path = std.text.trim(first)
+    if path.len() == 0 || path.contains("\n") || path.contains("\x00") { return .None }
+    let explicit_rel = path.starts_with("./") || path.starts_with("../") || path.starts_with(".\\") || path.starts_with("..\\")
+    if explicit_rel || gif_file_size(path) > 0 {
+        return .Some(gif_request_with_tail(GifSource.Local { path }, std.text.trim(rest)))
+    }
+    .None
+}
+
 /// `switchblade gif …`: convert and import without the panel, for scripts and smoke tests.
 priv fn cli_try_gif_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if args.len() == 0 || args[0] != "gif" { return .None }
@@ -470,8 +506,7 @@ priv fn cli_try_gif_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { 
     while i < args.len() {
         if args[i] == "--max-kb" && i + 1 < args.len() { max_kb = parse_u64(args[i + 1]) ?? 0; i = i + 2; continue }
         if args[i] == "--help" || args[i] == "-h" { let _ = std.os.print(GIF_CLI_USAGE) ?? (); return .Some(0) }
-        // The shell already split the words: a first argument with spaces is one path.
-        words.push(if words.len() == 0 && args[i].contains(" ") && !args[i].starts_with("\"") { "\"${args[i]}\"" } else { args[i].clone() })
+        words.push(args[i].clone())
         i = i + 1
     }
     let user_home = get_home_dir()
@@ -479,7 +514,7 @@ priv fn cli_try_gif_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { 
     gif_load_library(mut g, home, user_home)
     if max_kb >= 64 { g.config.max_bytes = max_kb * 1024 }
     let query = std.text.join(words, " ")
-    let req = gif_expand_request(gif_request_for(query, user_home) ?? {
+    let req = gif_expand_request(gif_cli_request(words, user_home) ?? {
         let _ = std.os.eprint(if query.len() == 0 { GIF_CLI_USAGE } else { "switchblade gif: not a link or file: $query\n" }) ?? ()
         return .Some(2)
     }, user_home)
@@ -499,6 +534,7 @@ priv fn cli_try_gif_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { 
         next = GifJob.advance(mut job, code, output, json, size, platform)
     }
     let code: u8 = if job.stage is GifStage.Done {
+        job.width = gif_file_width(job.out)
         let (dest, err) = gif_import_file(g.root, g.repo_layout, GifImportSpec { base: gif_base_name(job.req), src: job.out.clone(), tags: std.text.lower(job.req.caption), source: gif_source_link(job.req) }, GifImportHow.Move)
         if dest.len() > 0 {
             let _ = std.os.print("$dest\t${job.summary()}\n") ?? ()

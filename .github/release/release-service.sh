@@ -2,10 +2,11 @@
 # Publishes Switchblade's macOS, Linux and Windows release artifacts to
 # Anomaly's release service (https://github.com/anomalyco/release,
 # docs/publishing.md), using curl and the workflow's GitHub OIDC token. Runs
-# only in the Release workflow's publish job, which has `id-token: write` and
+# only in the Release workflow's publish jobs, which have `id-token: write` and
 # the `release` environment that registry/switchblade.json requires, from dev.
 #
-#   release-service.sh publish <dir> <notes-url>
+#   release-service.sh publish <dir> <notes-url>     # upload every target, then the release
+#   release-service.sh distribution <kind> <version> # a package manager now serves <version>
 #
 # <dir> holds:
 #   Switchblade-$SWITCHBLADE_VERSION-macos-arm64.zip       (macos-arm64, updater)
@@ -29,6 +30,11 @@ set -euo pipefail
 channel=${SWITCHBLADE_RELEASE_CHANNEL:-stable}
 app=switchblade
 artifact=desktop
+# The package managers that mirror Switchblade, each as the service lists it.
+distributions='[
+  {"kind": "aur", "package": "switchblade-bin", "command": "yay -Syu switchblade-bin"},
+  {"kind": "brew", "cask": "anomalyco/tap/switchblade", "command": "brew upgrade --cask anomalyco/tap/switchblade"}
+]'
 # One request stays under Cloudflare's 100 MB limit; bigger files go in parts.
 single_limit=$((95 * 1024 * 1024))
 part_size=90m
@@ -160,8 +166,9 @@ publish() {
     --arg version "$SWITCHBLADE_VERSION" \
     --arg notes_url "$notes_url" \
     --argjson targets "$targets" \
+    --argjson distributions "$distributions" \
     '{channel: $channel, version: $version, notes_url: $notes_url, targets: $targets,
-      distributions: [{kind: "direct"}]}' > "$temporary/release.json"
+      distributions: ([{kind: "direct"}] + $distributions)}' > "$temporary/release.json"
   request -H 'content-type: application/json' --data-binary @"$temporary/release.json" \
     "$RELEASE/$app/$artifact/releases" > "$dir/manifest.json"
   case "$status" in
@@ -201,6 +208,22 @@ publish() {
   echo "Published Switchblade $SWITCHBLADE_VERSION to $manifest_url." >&2
 }
 
+distribution() {
+  # The whole entry, so recording a version never drops its command.
+  local kind=$1 version=$2 entry
+  entry=$(printf '%s' "$distributions" | jq -ec --arg kind "$kind" --arg version "$version" \
+    'map(select(.kind == $kind))[0] // error("unknown distribution \($kind)") | . + {version: $version}')
+  api -H 'content-type: application/json' --data-binary "$entry" \
+    "$RELEASE/$app/$artifact/$channel/distribution" > "$temporary/distribution.json"
+  jq -e --argjson entry "$entry" \
+    '.release.distributions | any(.kind == $entry.kind and .version == $entry.version)' \
+    "$temporary/distribution.json" > /dev/null || {
+    echo "The release service did not record $entry." >&2
+    exit 1
+  }
+  echo "Recorded $kind $version on $app/$artifact/$channel." >&2
+}
+
 case "${1:-}" in
   publish)
     [[ $# -eq 3 ]] || {
@@ -209,8 +232,15 @@ case "${1:-}" in
     }
     publish "$2" "$3"
     ;;
+  distribution)
+    [[ $# -eq 3 ]] || {
+      echo "Usage: $0 distribution <kind> <version>" >&2
+      exit 1
+    }
+    distribution "$2" "$3"
+    ;;
   *)
-    echo "Usage: $0 publish <dir> <notes-url>" >&2
+    echo "Usage: $0 publish <dir> <notes-url> | distribution <kind> <version>" >&2
     exit 1
     ;;
 esac
