@@ -401,3 +401,44 @@ test "HttpOwner.Plugin ignores stale instance_id across view, inline, and widget
         assert app_root_tab_target(st) == RootTabTarget.PluginComplete
     }
 }
+
+test "native calendar answers become plugin events and reject refused or broken rows" {
+    let id = plugin.ReqId { raw: 5 }
+    let row = "EV\tc1\tReview\t1800000000\t1800001800\t3600\t7200\t0\tRoom 4\thttps://meet.google.com/aaa-bbbb-ccc\tconfirmed\taccepted\n"
+    let tsv = "STATUS\tok\n${row}EV\tc1\tBroken\tx\t1\t0\t0\t0\t\t\tconfirmed\tnone\nTRUNCATED\t1\n"
+    let assert .CalendarEventsDone { result: .Ok(list), .. } = plugin_calendar_answered(PluginCalendarKind.Events, id, tsv)
+    assert list.truncated && list.events == [plugin.CalendarEvent {
+        calendar_id: "c1", title: "Review", start_s: 1_800_000_000, end_s: 1_800_001_800,
+        start_offset_s: 3_600, end_offset_s: 7_200, location: "Room 4",
+        meeting_url: "https://meet.google.com/aaa-bbbb-ccc", status: .Confirmed, response: .Accepted,
+    }]
+    let cals = plugin_calendar_answered(PluginCalendarKind.Calendars, id, "STATUS\tok\nCAL\tc1\tWork\tOffice\t60a5fa\n")
+    assert cals == .CalendarsDone { id, result: .Ok([plugin.CalendarInfo { id: "c1", title: "Work", account: "Office", color: "60a5fa" }]) }
+    for (refused, kind) in [("STATUS\tdenied\n", plugin.ErrorKind.Denied), ("STATUS\tprompt\n", plugin.ErrorKind.Denied), ("", plugin.ErrorKind.Io)] {
+        assert plugin_calendar_answered(PluginCalendarKind.Events, id, refused) is .CalendarEventsDone { result: .Err(e), .. } && e.kind == kind
+    }
+}
+
+test "calendar reads answer from the demo layer and stay bounded while the host works" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let id = plugin.ReqId { raw: 1 }
+        let read: plugin.host.CalendarRead = .Events(plugin.CalendarQuery { from_s: 1_800_000_000, to_s: 1_800_086_400, limit: 1 })
+        let answer = app_plugin_read_calendar(mut st, host, 4, id, read, false)
+        assert answer is .Some(.CalendarEventsDone { result: .Ok(list), .. }) && list.events.len() == 1 && list.truncated
+        assert st.live.plugin_root.calendar_pending.is_empty()
+
+        for i in 0..PLUGIN_CALENDAR_MAX_PENDING {
+            st.live.plugin_root.calendar_pending.push(PluginCalendarPending {
+                host_id: (i + 50).to_u32(), instance_id: 4, plugin_req: id, kind: PluginCalendarKind.Events,
+            })
+        }
+        assert app_plugin_read_calendar(mut st, host, 4, id, read, false) is .Some(.CalendarEventsDone { result: .Err(e), .. }) && e.kind is .RateLimited
+        app_plugin_on_calendar(mut st, host, 50, 1_000)
+        app_plugin_on_calendar(mut st, host, 50, 1_000)
+        app_plugin_on_calendar(mut st, host, -1, 1_000)
+        assert st.live.plugin_root.calendar_pending.len() == PLUGIN_CALENDAR_MAX_PENDING - 1
+        assert app_plugin_open_app(st, "com.example.missing") is .Some(msg) && msg.contains("not installed")
+    }
+}

@@ -1,0 +1,126 @@
+/// Pure state for plugin calendar reads: the pending request table and the native TSV answer parser.
+namespace switchblade
+
+priv const PLUGIN_CALENDAR_MAX_PENDING: u64 = 16
+
+/// How the host handled a request to read the calendar.
+@derive(Eq)
+pub enum CalendarReadStart {
+    /// The answer arrives later as `HostMenuEvent.CalendarReadDone`.
+    Started
+    Answered { tsv: str }
+    Unavailable
+}
+
+@derive(Eq, Copy)
+pub enum PluginCalendarKind { Calendars, Events }
+
+/// One native calendar read that has not answered yet.
+@derive(Eq, Copy)
+pub struct PluginCalendarPending {
+    pub host_id: u32
+    pub instance_id: u64
+    pub plugin_req: plugin.ReqId
+    pub kind: PluginCalendarKind
+}
+
+priv struct PluginCalendarAnswer {
+    calendars: Vec<plugin.CalendarInfo> = []
+    list: plugin.CalendarEvents = plugin.CalendarEvents {}
+}
+
+priv fn plugin_calendar_kind(read: plugin.host.CalendarRead) -> PluginCalendarKind {
+    match read {
+        .Calendars => PluginCalendarKind.Calendars
+        .Events(_) => PluginCalendarKind.Events
+    }
+}
+
+priv fn plugin_calendar_failed(kind: PluginCalendarKind, id: plugin.ReqId, error: plugin.Error) -> plugin.Event {
+    match kind {
+        PluginCalendarKind.Calendars => .CalendarsDone { id, result: .Err(error.clone()) }
+        PluginCalendarKind.Events => .CalendarEventsDone { id, result: .Err(error.clone()) }
+    }
+}
+
+priv fn plugin_calendar_unavailable(kind: PluginCalendarKind, id: plugin.ReqId) -> plugin.Event {
+    plugin_calendar_failed(kind, id, plugin.Error { kind: .Unavailable, detail: "Calendar is unavailable on this computer" })
+}
+
+/// Convert one native answer into the event that the plugin receives.
+priv fn plugin_calendar_answered(kind: PluginCalendarKind, id: plugin.ReqId, tsv: str) -> plugin.Event {
+    match plugin_calendar_parse(tsv) {
+        .Err(error) => plugin_calendar_failed(kind, id, error)
+        .Ok(answer) => match kind {
+            PluginCalendarKind.Calendars => .CalendarsDone { id, result: .Ok(answer.calendars.clone()) }
+            PluginCalendarKind.Events => .CalendarEventsDone { id, result: .Ok(answer.list.clone()) }
+        }
+    }
+}
+
+priv fn plugin_calendar_parse(tsv: str) -> Result<PluginCalendarAnswer, plugin.Error> {
+    let answer = PluginCalendarAnswer {}
+    let ready = false
+    for line in std.text.split(tsv, "\n") {
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols[0] == "STATUS" && cols.len() == 2 {
+            if cols[1] == "prompt" || cols[1] == "denied" {
+                return .Err(plugin.Error { kind: .Denied, detail: "Calendar access is not permitted" })
+            }
+            ready = cols[1] == "ok"
+        } else if cols[0] == "CAL" && cols.len() == 5 {
+            answer.calendars.push(plugin.CalendarInfo {
+                id: cols[1].clone(), title: cols[2].clone(), account: cols[3].clone(), color: cols[4].clone(),
+            })
+        } else if cols[0] == "EV" && cols.len() == 12 {
+            if plugin_calendar_event_row(cols) is .Some(ev) { answer.list.events.push(ev) }
+        } else if cols[0] == "TRUNCATED" {
+            answer.list.truncated = true
+        }
+    }
+    if !ready { return .Err(plugin.Error { kind: .Io, detail: "Calendar gave no answer" }) }
+    .Ok(answer)
+}
+
+priv fn plugin_calendar_event_row(cols: Vec<str>) -> Option<plugin.CalendarEvent> {
+    let (_, meeting_url) = sched_classify_url(cols[9])
+    let start_offset = sched_parse_tz_col(cols[5]) ?? return .None
+    let end_offset = sched_parse_tz_col(cols[6]) ?? return .None
+    .Some(plugin.CalendarEvent {
+        calendar_id: cols[1].clone(),
+        title: cols[2].clone(),
+        start_s: std.num.parse_i64(cols[3]) ?? return .None,
+        end_s: std.num.parse_i64(cols[4]) ?? return .None,
+        start_offset_s: start_offset.to_i32(),
+        end_offset_s: end_offset.to_i32(),
+        all_day: cols[7] == "1",
+        location: cols[8].clone(),
+        meeting_url,
+        status: plugin.parse_event_status(cols[10]) ?? return .None,
+        response: plugin.parse_event_response(cols[11]) ?? return .None,
+    })
+}
+
+/// Synthetic answer for demo and headless runs, relative to the start of the asked range.
+priv fn plugin_calendar_demo_tsv(read: plugin.host.CalendarRead) -> str {
+    match read {
+        .Calendars => "STATUS\tok\nCAL\tdemo-work\tWork\tDemo\t60a5fa\nCAL\tdemo-home\tHome\tDemo\t34d399\n"
+        .Events(query) => {
+            let out = "STATUS\tok\n"
+            let rows: Vec<(str, str, i64, i64, str, str, str)> = [
+                ("demo-work", "Design review", 1_800, 3_600, "Room 4", "https://meet.google.com/demo-room-one", "accepted"),
+                ("demo-home", "Plant watering", 7_200, 7_800, "", "", "none"),
+            ]
+            let count: u32 = 0
+            for (cal, title, from, to, place, link, response) in rows {
+                let start_s = query.from_s + from
+                if start_s >= query.to_s { continue }
+                if !query.calendar_ids.is_empty() && !query.calendar_ids.contains(cal) { continue }
+                if count == query.limit { return "${out}TRUNCATED\t1\n" }
+                count += 1
+                out = "${out}EV\t$cal\t$title\t$start_s\t${query.from_s + to}\t0\t0\t0\t$place\t$link\tconfirmed\t$response\n"
+            }
+            out
+        }
+    }
+}
