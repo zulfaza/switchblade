@@ -502,6 +502,35 @@ static void sbw_unpremultiply(uint8_t *px, size_t n) {
     }
 }
 
+// IShellItemImageFactory::GetImage returns 32bpp HBITMAPs with all-zero alpha (opaque RGB),
+// premultiplied alpha, or straight alpha (common with SIIGBF_ICONONLY). Any semi-transparent
+// pixel with a color channel above alpha cannot be premultiplied, so keep straight-alpha
+// bitmaps as-is and only clear RGB on fully transparent pixels.
+static void sbw_normalize_hbitmap_alpha(uint8_t *px, size_t n) {
+    bool any_alpha = false;
+    bool straight_alpha = false;
+    for (size_t i = 0u; i < n; i++) {
+        const uint8_t *p = px + i * 4u;
+        uint8_t a = p[3];
+        if (a == 0u) continue;
+        any_alpha = true;
+        if (a < 255u && (p[0] > a || p[1] > a || p[2] > a)) {
+            straight_alpha = true;
+            break;
+        }
+    }
+    if (!any_alpha) {
+        for (size_t i = 0u; i < n; i++) px[i * 4u + 3u] = 255u;
+    } else if (straight_alpha) {
+        for (size_t i = 0u; i < n; i++) {
+            uint8_t *p = px + i * 4u;
+            if (p[3] == 0u) { p[0] = 0u; p[1] = 0u; p[2] = 0u; }
+        }
+    } else {
+        sbw_unpremultiply(px, n);
+    }
+}
+
 static bool sbw_hbitmap_to_rgba(HBITMAP hbm, uint8_t **out, uint32_t *ow, uint32_t *oh) {
     if (!hbm) return false;
     GdiFlush();
@@ -555,7 +584,6 @@ static bool sbw_hbitmap_to_rgba(HBITMAP hbm, uint8_t **out, uint32_t *ow, uint32
         px = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
         if (!px) return false;
     }
-    bool any_alpha = false;
     for (uint32_t y = 0; y < h; y++) {
         const uint8_t *srow = bits + (size_t)(topdown ? y : (h - 1u - y)) * stride;
         uint8_t *drow = px + (size_t)y * w * 4u;
@@ -568,14 +596,9 @@ static bool sbw_hbitmap_to_rgba(HBITMAP hbm, uint8_t **out, uint32_t *ow, uint32
             drow[x * 4u + 1u] = b1;
             drow[x * 4u + 2u] = b0;
             drow[x * 4u + 3u] = ba;
-            if (ba != 0u) any_alpha = true;
         }
     }
-    if (!any_alpha) {
-        for (size_t i = 0; i < (size_t)w * (size_t)h; i++) px[i * 4u + 3u] = 255u;
-    } else {
-        sbw_unpremultiply(px, (size_t)w * (size_t)h);
-    }
+    sbw_normalize_hbitmap_alpha(px, (size_t)w * (size_t)h);
     *out = px;
     *ow = w;
     *oh = h;
@@ -2063,10 +2086,33 @@ static void sbw_draw_tile(uint8_t *dst, uint32_t w, uint32_t h, const char *name
     sbwart_generic_tile(dst, w, h, name, nlen);
 }
 
+// Request at least SBW_MAX_ICON_PX so SBW_FIT_APP_ICON downsamples once from a
+// full-size icon instead of shrinking an already-scaled small shell bitmap.
+static uint32_t sbw_icon_source_dim(uint32_t dim) {
+    return dim < SBW_MAX_ICON_PX ? SBW_MAX_ICON_PX : dim;
+}
+
+#ifdef ICONS_WIN_TEST_HOOKS
+void sbw_test_normalize_hbitmap_alpha(uint8_t *px, size_t n) {
+    sbw_normalize_hbitmap_alpha(px, n);
+}
+bool sbw_test_hbitmap_to_rgba(HBITMAP hbm, uint8_t **out, uint32_t *ow, uint32_t *oh) {
+    return sbw_hbitmap_to_rgba(hbm, out, ow, oh);
+}
+uint32_t sbw_test_icon_source_dim(uint32_t dim) {
+    return sbw_icon_source_dim(dim);
+}
+void sbw_test_blit_app_icon(const uint8_t *src, uint32_t sw, uint32_t sh,
+                            uint8_t *dst, uint32_t dw, uint32_t dh) {
+    sbw_blit(src, sw, sh, dst, dw, dh, SBW_FIT_APP_ICON, 0.0, false);
+}
+#endif
+
 static void sbw_draw_folder(uint8_t *dst, uint32_t w, uint32_t h) {
     uint8_t *src = NULL;
     uint32_t sw = 0u, sh = 0u;
-    if (sbw_stock_icon_rgba(SIID_FOLDER, w, h, &src, &sw, &sh) && src) {
+    if (sbw_stock_icon_rgba(SIID_FOLDER, sbw_icon_source_dim(w), sbw_icon_source_dim(h),
+                            &src, &sw, &sh) && src) {
         sbw_blit(src, sw, sh, dst, w, h, SBW_FIT_APP_ICON, 0.0, false);
         free(src);
         return;
@@ -2120,7 +2166,8 @@ static bool sbw_render_icon_kind(uint8_t kind, uint8_t weight, const uint8_t *st
         uint8_t *src = NULL;
         uint32_t sw = 0, sh = 0;
         // Single-pass downsample folding SBW_FIT_APP_ICON directly into sbw_blit.
-        bool got = sbw_extract_icon_raw(str, slen, pw, ph, true, &src, &sw, &sh);
+        bool got = sbw_extract_icon_raw(str, slen, sbw_icon_source_dim(pw), sbw_icon_source_dim(ph),
+                                        true, &src, &sw, &sh);
         if (got) {
             sbw_blit(src, sw, sh, dst, pw, ph, SBW_FIT_APP_ICON, 0.0, false);
             free(src);
