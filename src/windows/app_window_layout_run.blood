@@ -1,6 +1,6 @@
 /// Applies a saved window layout: places the windows that are open, opens the apps that are not
-/// running, and places each of those when its first window shows. The wait uses the background window
-/// scan (`host_windows_request`), so the main thread never blocks on an app launch.
+/// running, and places each of those when its first window shows. The wait uses background scans
+/// (`host_windows_request_layouts`), so the main thread never blocks on an app launch.
 namespace switchblade
 
 priv const WIN_LAYOUT_OPEN_POLL_NS: u64 = 250_000_000
@@ -8,26 +8,22 @@ priv const WIN_LAYOUT_OPEN_TIMEOUT_NS: u64 = 10_000_000_000
 
 /// `Shown` waits one more scan, because an app restores its own window frame right after launch.
 @derive(Eq, Copy)
-pub enum WinLayoutOpenPhase { Opening, Shown }
+pub enum WinLayoutOpenPhase { Opening, Shown, Placed }
 
 pub struct WinLayoutOpening {
     pub bundle: str
+    /// What the first plan counted for the windows of this app.
+    pub planned: WinLayoutTally
     pub phase: WinLayoutOpenPhase = .Opening
 }
 
-/// A layout that still waits for the windows of the apps it opened.
+/// A layout that waits for the windows of the apps it opened.
 pub struct WinLayoutRun {
     pub layout: SavedWindowLayout
     pub opening: Vec<WinLayoutOpening>
     pub tally: WinLayoutTally
     pub deadline_ns: u64
-    pub next_ns: u64
-}
-
-priv fn win_layout_only(layout: SavedWindowLayout, bundles: Vec<str>) -> SavedWindowLayout {
-    let slots: Vec<WinLayoutSlot> = []
-    for s in layout.slots { if wl_has_str(bundles, std.text.lower(s.bundle)) { slots.push(s.clone()) } }
-    SavedWindowLayout { name: layout.name.clone(), display_count: layout.display_count, slots }
+    pub scan: WinScanWait
 }
 
 /// Move each planned window, keep its prior frame for Restore, and count the results.
@@ -70,36 +66,37 @@ priv fn app_win_layout_apply_snap(mut st: LauncherState, host: HostHandle, idx: 
         .Ambiguous { .. } => app_notify_hud(mut st, host, "Refused \"${lay.name}\": ambiguous window match", AUDIO_TOAST_TTL_MS, now_ns)
         .Ready { moves, tally: planned, absent } => {
             let tally = planned.plus(app_win_layout_move(mut st, host, moves, now_ns))
-            let opening = app_win_layout_open_apps(st, absent)
-            if opening.len() == 0 {
+            let opened = app_win_layout_open_apps(st, absent)
+            if opened.len() == 0 {
                 app_notify_hud(mut st, host, win_layout_applied_toast(lay.name, tally), AUDIO_TOAST_TTL_MS, now_ns)
                 return ()
             }
-            let names = win_layout_summary_apps(win_layout_only(lay, win_layout_opening_bundles(opening)).slots)
-            app_notify_hud(mut st, host, "Opening $names for \"${lay.name}\"…", AUDIO_TOAST_TTL_MS, now_ns)
+            let opening: Vec<WinLayoutOpening> = []
+            for bundle in opened {
+                let own = win_layout_plan_apply(lay, snap, only: .Some(bundle.clone()))
+                opening.push(WinLayoutOpening { bundle: bundle.clone(), planned: if own is .Ready { tally: t, .. } { t } else { WinLayoutTally {} } })
+            }
+            let slots: Vec<WinLayoutSlot> = []
+            for s in lay.slots { if wl_has_str(opened, std.text.lower(s.bundle)) { slots.push(s.clone()) } }
+            app_notify_hud(mut st, host, "Opening ${win_layout_summary_apps(slots)} for \"${lay.name}\"…", AUDIO_TOAST_TTL_MS, now_ns)
             st.live.win_layout.run = .Some(WinLayoutRun {
                 layout: lay, opening, tally,
-                deadline_ns: now_ns + WIN_LAYOUT_OPEN_TIMEOUT_NS, next_ns: now_ns + WIN_LAYOUT_OPEN_POLL_NS,
+                deadline_ns: now_ns + WIN_LAYOUT_OPEN_TIMEOUT_NS, scan: .Due { at_ns: now_ns + WIN_LAYOUT_OPEN_POLL_NS },
             })
         }
     }
 }
 
-priv fn win_layout_opening_bundles(opening: Vec<WinLayoutOpening>) -> Vec<str> {
-    let out: Vec<str> = []
-    for o in opening { out.push(o.bundle.clone()) }
-    out
-}
-
 /// Open each app in `bundles` that is installed and not running. A running app without a window here
 /// can have one on another desktop, and opening it would switch the desktop, so it counts as missing.
-priv fn app_win_layout_open_apps(st: LauncherState, bundles: Vec<str>) -> Vec<WinLayoutOpening> needs { Apps, std.sys.Fs } {
-    let out: Vec<WinLayoutOpening> = []
+/// Returns the bundles it opened.
+priv fn app_win_layout_open_apps(st: LauncherState, bundles: Vec<str>) -> Vec<str> needs { Apps, std.sys.Fs } {
+    let out: Vec<str> = []
     if !st.is_live() { return out }
     for bundle in bundles {
         for app in st.catalog.cat.apps {
             if app.is_running || std.text.lower(app.bundle_id) != bundle { continue }
-            if host_open_app_url_ok(app.path) { out.push(WinLayoutOpening { bundle: bundle.clone() }) }
+            if host_open_app_url_ok(app.path) { out.push(bundle.clone()) }
             break ()
         }
     }
@@ -108,60 +105,64 @@ priv fn app_win_layout_open_apps(st: LauncherState, bundles: Vec<str>) -> Vec<Wi
 
 @budget(max_heap_allocs: 0)
 priv fn app_win_layout_run_due(st: LauncherState) -> Option<u64> {
-    if st.live.win_layout.run is .Some(run) { .Some(run.next_ns) } else { .None }
+    if st.live.win_layout.run is .Some(run) { .Some(win_scan_due(run.scan, run.deadline_ns)) } else { .None }
 }
 
-/// Ask for the next background window scan while a layout waits, and stop at the time limit.
+/// Start the next background scan while a layout waits, and stop at the time limit. The limit leaves
+/// the focus alone: the user can work in another app by then.
 priv fn app_win_layout_run_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Windows, Notify } {
     let run = st.live.win_layout.run.clone() ?? return ()
-    if now_ns < run.next_ns { return () }
-    if now_ns >= run.deadline_ns || !host_windows_request(host) {
-        app_win_layout_run_finish(mut st, host, now_ns)
+    if now_ns < win_scan_due(run.scan, run.deadline_ns) { return () }
+    if now_ns >= run.deadline_ns || !host_windows_request_layouts(host) {
+        app_win_layout_run_end(mut st, host, win_layout_applied_toast(run.layout.name, run.tally), now_ns)
         return ()
     }
-    st.live.win_layout.run = .Some(WinLayoutRun { next_ns: now_ns + WIN_LAYOUT_OPEN_POLL_NS, ..run })
+    st.live.win_layout.run = .Some(WinLayoutRun { scan: .Reading, ..run })
 }
 
 /// Place the windows of each opened app that the finished scan shows for the second time.
 priv fn app_win_layout_run_scan(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Windows, Notify } {
+    let raw = host_windows_take_layouts(host)
     let run = st.live.win_layout.run.clone() ?? return ()
-    let due: Vec<str> = []
-    for i: u64 in 0..run.opening.len() {
-        let bundle = run.opening[i].bundle.clone()
-        let shown = for w in st.live.windows.items { if w.on_screen && std.text.lower(w.bundle) == bundle { break true } } else { false }
-        if !shown { continue }
-        if run.opening[i].phase is WinLayoutOpenPhase.Shown { due.push(bundle) } else { run.opening[i].phase = .Shown }
-    }
-    if due.len() > 0 && win_layout_parse_snapshot(host_window_metrics_read_layouts(host)) is .Some(snap) {
-        for bundle in due {
-            let part = win_layout_only(run.layout, [bundle.clone()])
-            match win_layout_plan_apply(part, snap) {
-                .Ready { moves, tally, absent } => if absent.len() == 0 {
+    if raw.len() == 0 || !(run.scan is .Reading) { return () }
+    run.scan = .Due { at_ns: now_ns + WIN_LAYOUT_OPEN_POLL_NS }
+    if win_layout_parse_snapshot(raw) is .Some(snap) {
+        for i: u64 in 0..run.opening.len() {
+            let bundle = run.opening[i].bundle.clone()
+            match run.opening[i].phase {
+                .Placed => ()
+                .Opening => if wl_windows_of(snap, bundle).len() > 0 { run.opening[i].phase = .Shown }
+                .Shown => if win_layout_plan_apply(run.layout, snap, only: .Some(bundle)) is .Ready { moves, tally, absent } && absent.len() == 0 {
                     let moved = app_win_layout_move(mut st, host, moves, now_ns)
-                    run.tally.missing = run.tally.missing - part.slots.len()
-                    run.tally = run.tally.plus(tally).plus(moved)
-                    run.opening.retain(|o: WinLayoutOpening| -> bool { o.bundle != bundle })
+                    run.tally = run.tally.minus(run.opening[i].planned).plus(tally).plus(moved)
+                    run.opening[i].phase = .Placed
                 }
-                .Ambiguous { .. } | .DisplayMismatch { .. } => ()
             }
         }
+        if !run.opening.any(|o: WinLayoutOpening| -> bool { !(o.phase is .Placed) }) {
+            let msg = win_layout_applied_toast(run.layout.name, run.tally)
+            if app_win_layout_run_has_front(st, run) && win_layout_front_window(run.layout, snap) is .Some(front)
+                && !host_window_focus(host, front.wid, front.pid) {
+                msg = "$msg. Couldn't bring the front window forward."
+            }
+            app_win_layout_run_end(mut st, host, msg, now_ns)
+            return ()
+        }
     }
-    let done = run.opening.len() == 0
     st.live.win_layout.run = .Some(run)
-    if done { app_win_layout_run_finish(mut st, host, now_ns) }
 }
 
-/// Report the result and bring the layout's front window forward again, because each opened app took
-/// the front. Capture stores windows from front to back, so the first slot names it.
-priv fn app_win_layout_run_finish(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Windows, Notify } {
-    let run = st.live.win_layout.run.clone() ?? return ()
-    st.live.win_layout.run = .None
-    let msg = win_layout_applied_toast(run.layout.name, run.tally)
-    if win_layout_parse_snapshot(host_window_metrics_read_layouts(host)) is .Some(snap)
-        && win_layout_front_window(run.layout, snap) is .Some(front)
-        && !host_window_focus(host, front.wid, front.pid) {
-        msg = "$msg. Couldn't bring the front window forward."
+/// True while an app that the run opened is the front app. When the user went to another app, the
+/// layout leaves the focus there.
+priv fn app_win_layout_run_has_front(st: LauncherState, run: WinLayoutRun) -> bool {
+    for w in st.live.windows.items {
+        if w.frontmost_app { return run.opening.any(|o: WinLayoutOpening| -> bool { o.bundle == std.text.lower(w.bundle) }) }
     }
+    false
+}
+
+priv fn app_win_layout_run_end(mut st: LauncherState, host: HostHandle, msg: str, now_ns: u64) needs { Notify } {
+    st.live.win_layout.run = .None
     app_notify_hud(mut st, host, msg, AUDIO_TOAST_TTL_MS, now_ns)
     st.dirty = true
 }

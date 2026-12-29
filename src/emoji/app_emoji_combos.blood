@@ -30,7 +30,7 @@ priv fn build_emoji_mode_actions(st: LauncherState) -> Vec<RowAction> {
     if emoji_draft_active(st) {
         let out: Vec<RowAction> = []
         let can_add = if has_sel {
-            EmojiDraftState.can_append_run(st.overlay.combo_draft, st.catalog.emojis[st.catalog.emoji_hits[st.selected].emoji_idx].glyph)
+            EmojiDraftState.can_append_run(st.overlay.combo_draft, st.catalog.emojis[st.catalog.emoji_hits[st.selected].emoji_idx].shown)
         } else {
             EmojiDraftState.can_append_run(st.overlay.combo_draft, st.query)
         }
@@ -57,13 +57,23 @@ priv fn build_emoji_mode_actions(st: LauncherState) -> Vec<RowAction> {
         let sym = if pinned { "pin.slash" } else { "pin" }
         let kw = if pinned { "unpin unfavorite remove favorite star emoji" } else { "pin favorite star bookmark emoji" }
         out.push(RowAction { keywords: kw, ..act_make(RowActionKind.ToggleFavorite, label, sym, "⌘P") })
+        let people = emoji_tone_people(glyph)
+        if !(people is EmojiTonePeople.Nobody) {
+            out.push(RowAction { keywords: "skin tone color change next emoji", ..act_make(RowActionKind.NextEmojiTone, "Next Skin Tone", "hand.raised", "⌘T") })
+        }
+        if people is EmojiTonePeople.Two {
+            out.push(RowAction { keywords: "skin tone color change second person couple emoji", ..act_make(RowActionKind.NextEmojiToneSecond, "Next Tone, Second Person", "person.2", "⌘⇧T") })
+        }
+        let own = st.catalog.emojis[st.catalog.emoji_hits[st.selected].emoji_idx].own.len() > 0
+        out.push(RowAction { keywords: "keyword tag word search alias add edit emoji", ..act_make(RowActionKind.EditEmojiKeywords, if own { "Edit Keywords…" } else { "Add Keywords…" }, "tag", "⌘E") })
     }
-    if has_sel && EmojiDraftState.can_append_run(st.overlay.combo_draft, st.catalog.emojis[st.catalog.emoji_hits[st.selected].emoji_idx].glyph) {
+    if has_sel && EmojiDraftState.can_append_run(st.overlay.combo_draft, st.catalog.emojis[st.catalog.emoji_hits[st.selected].emoji_idx].shown) {
         out.push(RowAction { keywords: "combo add append build sequence emoji", ..act_make(RowActionKind.AddToEmojiCombo, "Add to Combo", "plus.circle", "⌥↵") })
     }
     out.push(RowAction { keywords: "combo make build new create sequence emoji", ..act_make(RowActionKind.MakeEmojiCombo, "Make a Combo…", "plus.square", "") })
     out.push(RowAction { keywords: "combo save sequence group set name emoji", ..act_make(RowActionKind.SaveEmojiCombo, "Save Emoji Combo…", "plus.square.on.square", "") })
     act_mark_group(mut out, start)
+    emoji_category_actions(st.input.emoji_category, mut out)
     out
 }
 
@@ -71,9 +81,8 @@ priv fn build_emoji_mode_actions(st: LauncherState) -> Vec<RowAction> {
 priv fn app_start_emoji_draft(mut st: LauncherState) {
     ActionsMenuState.close(mut st.overlay.actions)
     EmojiDraftState.start(mut st.overlay.combo_draft)
-    let fav = emoji_fav_section_count(st)
-    let lv = emoji_list_viewport_sectioned(st.catalog.emoji_hits.len(), true, fav)
-    let (sel_row, _) = emoji_tile_row_col(st.selected, fav)
+    let lv = emoji_viewport_for(st)
+    let (sel_row, _) = emoji_tile_row_col(emoji_grid_for(st), st.selected)
     st.scroll_y = lv.reveal(st.scroll_y, sel_row)
     app_clear_toast(mut st)
     st.dirty = true
@@ -87,7 +96,7 @@ priv fn app_clear_emoji_draft_view(mut st: LauncherState, host: HostHandle) need
         st.selected = 0
         st.scroll_y = 0.0
     } else if st.mode is ViewMode.Emoji {
-        st.scroll_y = emoji_list_viewport_sectioned(st.catalog.emoji_hits.len(), false, emoji_fav_section_count(st)).clamp(st.scroll_y)
+        st.scroll_y = emoji_viewport_for(st).clamp(st.scroll_y)
     }
     app_clear_toast(mut st)
     st.dirty = true
@@ -129,7 +138,7 @@ priv fn app_open_emoji_draft_editor(mut st: LauncherState, now_ns: u64) {
 
 priv fn app_append_emoji_draft(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let glyph: str = if st.selected < st.catalog.emoji_hits.len() {
-        st.catalog.emojis[st.catalog.emoji_hits[st.selected].emoji_idx].glyph.clone()
+        st.catalog.emojis[st.catalog.emoji_hits[st.selected].emoji_idx].shown.clone()
     } else if emoji_draft_active(st) {
         st.query.clone()
     } else {
@@ -146,9 +155,8 @@ priv fn app_append_emoji_draft(mut st: LauncherState, host: HostHandle, now_ns: 
                 st.selected = 0
                 st.scroll_y = 0.0
             } else if !was_active {
-                let fav = emoji_fav_section_count(st)
-                let lv = emoji_list_viewport_sectioned(st.catalog.emoji_hits.len(), true, fav)
-                let (sel_row, _) = emoji_tile_row_col(st.selected, fav)
+                let lv = emoji_viewport_for(st)
+                let (sel_row, _) = emoji_tile_row_col(emoji_grid_for(st), st.selected)
                 st.scroll_y = lv.reveal(st.scroll_y, sel_row)
             }
             st.dirty = true
@@ -160,8 +168,20 @@ priv fn app_append_emoji_draft(mut st: LauncherState, host: HostHandle, now_ns: 
 
 /// Handle combo and draft actions for Emoji mode; false lets normal Paste/Copy run.
 priv fn app_try_exec_emoji_combo_action(mut st: LauncherState, host: HostHandle, action: RowActionKind, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if action is RowActionKind.MakeEmojiCombo {
+    if action is .ShowEmojiCategory { category } {
+        app_show_emoji_category(mut st, host, .Some(category))
+        true
+    } else if action is RowActionKind.ShowAllEmoji {
+        app_show_emoji_category(mut st, host, .None)
+        true
+    } else if action is RowActionKind.MakeEmojiCombo {
         app_start_emoji_draft(mut st)
+        true
+    } else if action is RowActionKind.NextEmojiTone || action is RowActionKind.NextEmojiToneSecond {
+        app_next_emoji_tone(mut st, host, if action is RowActionKind.NextEmojiTone { EmojiTonePerson.First } else { EmojiTonePerson.Second }, now_ns)
+        true
+    } else if action is RowActionKind.EditEmojiKeywords {
+        app_edit_emoji_keywords(mut st)
         true
     } else if action is RowActionKind.CancelEmojiCombo {
         let _ = app_cancel_emoji_draft_state(mut st, host)
@@ -205,11 +225,19 @@ priv fn app_emoji_mode_key(mut st: LauncherState, mut vs: LauncherViewState, hos
     } else if key == 'p' && mods.only_cmd() && !emoji_draft_active(st) {
         app_exec_emoji_action(mut st, host, RowActionKind.ToggleFavorite, now_ns)
         vs.hover_row = .None
+    } else if key >= '0' && key <= '9' && mods.only_cmd() {
+        app_show_emoji_category(mut st, host, emoji_category_for_digit(key))
+        vs.hover_row = .None
+    } else if key == 't' && mods.cmd && !mods.alt && !mods.ctrl {
+        app_next_emoji_tone(mut st, host, if mods.shift { EmojiTonePerson.Second } else { EmojiTonePerson.First }, now_ns)
+    } else if key == 'e' && mods.only_cmd() && !emoji_draft_active(st) {
+        app_edit_emoji_keywords(mut st)
+        vs.hover_row = .None
     } else {
-        let fav = emoji_fav_section_count(st)
-        let lv = emoji_list_viewport_sectioned(st.catalog.emoji_hits.len(), emoji_draft_active(st), fav)
-        let next = step_emoji_index_sectioned(st.selected, st.catalog.emoji_hits.len(), fav, lv.first_full_row(st.scroll_y), lv.page_rows(), key, mods)
-        let (next_row, _) = emoji_tile_row_col(next, fav)
+        let grid = emoji_grid_for(st)
+        let lv = emoji_list_viewport(grid)
+        let next = step_emoji_index(grid, st.selected, lv.first_full_row(st.scroll_y), lv.page_rows(), key, mods)
+        let (next_row, _) = emoji_tile_row_col(grid, next)
         app_move_selection(mut st, mut vs, lv, next, next_row, now_ns)
     }
 }
@@ -249,9 +277,12 @@ priv fn app_emoji_click(mut st: LauncherState, mut vs: LauncherViewState, host: 
             st.dirty = true
         }
         vs.hover_row = .None
+    } else if st.input.emoji_category is .Some && hit_test_header_pill(emoji_category_pill_rect(), px, py) {
+        app_show_emoji_category(mut st, host, .None)
+        vs.hover_row = .None
     } else if hit_test_footer_actions(px, py) {
         app_open_actions(mut st, host)
-    } else if hit_test_emoji_tile_sectioned(px, py, st.scroll_y, st.catalog.emoji_hits.len(), drafting, emoji_fav_section_count(st)) is .Some(idx) {
+    } else if hit_test_emoji_tile(emoji_grid_for(st), px, py, st.scroll_y) is .Some(idx) {
         st.selected = idx
         let add = drafting || (mods & MOD_ALT) != 0
         app_exec_emoji_action(mut st, host, if add { RowActionKind.AddToEmojiCombo } else { RowActionKind.CopyResult }, now_ns)
@@ -294,7 +325,7 @@ priv fn app_emoji_combo_editor_reset(mut st: LauncherState) {
     if had_ed { st.overlay.combo_ed = EmojiComboEditorState {} }
     if had_draft || st.overlay.combo_draft.items.len() > 0 { st.overlay.combo_draft = EmojiDraftState {} }
     if (had_ed || had_draft) && st.mode is ViewMode.Emoji {
-        st.scroll_y = emoji_list_viewport_sectioned(st.catalog.emoji_hits.len(), false, emoji_fav_section_count(st)).clamp(st.scroll_y)
+        st.scroll_y = emoji_viewport_for(st).clamp(st.scroll_y)
     }
 }
 
@@ -359,7 +390,31 @@ priv fn app_remove_emoji_combo(mut st: LauncherState, host: HostHandle, glyphs: 
     app_set_toast(mut st, "Removed $name", now_ns)
 }
 
-/// ↵ in the editor: save the draft as the run's name, or explain why not. A new combo clears the
+/// ↵ in the editor: save its draft as what the editor is for.
+priv fn app_emoji_editor_commit(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    match st.overlay.combo_ed.purpose {
+        EmojiEditorPurpose.ComboName => app_emoji_combo_commit(mut st, host, now_ns)
+        EmojiEditorPurpose.Keywords { .. } => app_save_emoji_keywords(mut st, host, st.overlay.combo_ed.draft.clone(), now_ns)
+    }
+}
+
+/// `Remove` in the editor: forget the saved combo, or the emoji's own keywords.
+priv fn app_emoji_editor_remove(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    match st.overlay.combo_ed.purpose {
+        EmojiEditorPurpose.ComboName => app_remove_emoji_combo(mut st, host, st.overlay.combo_ed.glyphs.clone(), now_ns)
+        EmojiEditorPurpose.Keywords { .. } => app_save_emoji_keywords(mut st, host, "", now_ns)
+    }
+}
+
+/// `draft` plus `text`, capped at what the editor's purpose keeps.
+priv fn emoji_editor_draft_append(ed: EmojiComboEditorState, text: str) -> str {
+    match ed.purpose {
+        EmojiEditorPurpose.ComboName => emoji_combo_draft_append(ed.draft, text)
+        EmojiEditorPurpose.Keywords { .. } => draft_append_capped(ed.draft, text, EMOJI_KEYWORDS_MAX)
+    }
+}
+
+/// Save the draft as the run's name, or explain why not. A new combo clears the
 /// search so the grid shows it first, selected.
 priv fn app_emoji_combo_commit(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let glyphs = st.overlay.combo_ed.glyphs.clone()
@@ -375,6 +430,7 @@ priv fn app_emoji_combo_commit(mut st: LauncherState, host: HostHandle, now_ns: 
             }
             EmojiDraftState.clear(mut st.overlay.combo_draft)
             app_close_emoji_combo_editor(mut st)
+            if is_new { st.input.emoji_category = .None }
             if is_new || had_draft {
                 app_set_query_plain(mut st, "")
                 app_sync_query_metrics(mut st, host)
@@ -393,22 +449,22 @@ priv fn app_emoji_combo_commit(mut st: LauncherState, host: HostHandle, now_ns: 
     }
 }
 
-/// A key while the editor shows; false (untouched) when it doesn't. ↵ saves, ⌘⌫ removes a saved
-/// combo, ⌫ trims, ⌘V pastes, Esc cancels; every other key stays in the editor (⌘Q still quits).
+/// A key while the editor shows; false (untouched) when it doesn't. ↵ saves, ⌘⌫ removes the saved
+/// text, ⌫ trims, ⌘V pastes, Esc cancels; every other key stays in the editor (⌘Q still quits).
 priv fn app_emoji_combo_editor_key(mut st: LauncherState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if !emoji_combo_editor_open(st) || (m.cmd && key == 'q') { return false }
     let d = st.overlay.combo_ed.draft.clone()
     if key == KEY_ESCAPE {
         app_close_emoji_combo_editor(mut st)
     } else if key == KEY_RETURN {
-        app_emoji_combo_commit(mut st, host, now_ns)
+        app_emoji_editor_commit(mut st, host, now_ns)
     } else if key == KEY_BACKSPACE && m.cmd {
-        if st.overlay.combo_ed.current.len() > 0 { app_remove_emoji_combo(mut st, host, st.overlay.combo_ed.glyphs.clone(), now_ns) } else { app_emoji_combo_set_draft(mut st, "", "") }
+        if st.overlay.combo_ed.current.len() > 0 { app_emoji_editor_remove(mut st, host, now_ns) } else { app_emoji_combo_set_draft(mut st, "", "") }
     } else if key == KEY_BACKSPACE {
         app_emoji_combo_set_draft(mut st, alias_draft_backspace(d), "")
     } else if m.cmd && key == 'v' {
         let pasted = std.text.trim(host_read_paste_line(host))
-        if pasted.len() > 0 { app_emoji_combo_set_draft(mut st, emoji_combo_draft_append(d, pasted), "") }
+        if pasted.len() > 0 { app_emoji_combo_set_draft(mut st, emoji_editor_draft_append(st.overlay.combo_ed, pasted), "") }
     }
     true
 }
@@ -417,8 +473,7 @@ priv fn app_emoji_combo_editor_key(mut st: LauncherState, host: HostHandle, key:
 priv fn app_emoji_combo_editor_text(mut st: LauncherState, ch: i32) -> bool {
     if !emoji_combo_editor_open(st) { return false }
     if ch >= ' ' {
-        let d = st.overlay.combo_ed.draft.clone()
-        app_emoji_combo_set_draft(mut st, emoji_combo_draft_append(d, std.text.from_scalar(ch.to_u32())), "")
+        app_emoji_combo_set_draft(mut st, emoji_editor_draft_append(st.overlay.combo_ed, std.text.from_scalar(ch.to_u32())), "")
     }
     true
 }
@@ -432,9 +487,9 @@ priv fn app_emoji_combo_editor_click(mut st: LauncherState, vs: LauncherViewStat
     if hit_test_mode_back(px, py) || hint == "Cancel" {
         app_close_emoji_combo_editor(mut st)
     } else if can_remove && (hit_test_rect(emoji_combo_remove_rect(), 2.0, px, py) || hint == "Remove") {
-        app_remove_emoji_combo(mut st, host, st.overlay.combo_ed.glyphs.clone(), now_ns)
+        app_emoji_editor_remove(mut st, host, now_ns)
     } else if hint == "Save" {
-        app_emoji_combo_commit(mut st, host, now_ns)
+        app_emoji_editor_commit(mut st, host, now_ns)
     }
     true
 }
