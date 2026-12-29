@@ -351,3 +351,91 @@ priv fn view_fit_text(s: str, max_w: f32, size: f32, weight: u64) -> str needs {
     let head = std.text.trim_end(s[0..lo])
     "$head$ell"
 }
+
+/// Share of the post-ellipsis width reserved for the trailing end of a middle-truncated string.
+priv const MIDDLE_FIT_TAIL_SHARE: f32 = 0.45
+
+/// Largest UTF-8 char boundary in `0..=max_end` whose prefix `s[0..end]` fits within `budget`.
+priv fn view_fit_prefix_end(s: str, max_end: u64, budget: f32, size: f32, weight: u64) -> u64 needs { TextMeasure } {
+    let lo: u64 = 0
+    let hi: u64 = max_end
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        let cut = utf8_floor(s, mid)
+        let probe = if cut == lo { ti_next_char(s, lo) } else { cut }
+        if probe > hi { break () }
+        if view_text_w(s[0..probe], size, weight) <= budget { lo = probe } else { hi = probe - 1 }
+    }
+    lo
+}
+
+/// Smallest UTF-8 char boundary in `min_start..=s.len()` whose suffix `s[start..]` fits within `budget`.
+priv fn view_fit_suffix_start(s: str, min_start: u64, budget: f32, size: f32, weight: u64) -> u64 needs { TextMeasure } {
+    let n = s.len()
+    let lo: u64 = min_start
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let cut = utf8_floor(s, mid)
+        let probe = if cut < lo { ti_next_char(s, cut) } else { cut }
+        if probe >= hi { break () }
+        if view_text_w(s[probe..n], size, weight) <= budget { hi = probe } else { lo = probe + 1 }
+    }
+    hi
+}
+
+/// Fallback for `view_fit_text_middle_span` when `max_w` cannot hold both a head and a tail char.
+priv fn view_fit_middle_fallback(s: str, max_w: f32, size: f32, weight: u64, ell_len: u64) -> (str, u64, u64) needs { TextMeasure } {
+    let fb = view_fit_text(s, max_w, size, weight)
+    let head_len = if fb.len() >= ell_len { fb.len() - ell_len } else { 0 }
+    (fb, head_len, 64)
+}
+
+/// Middle-truncate `s` to `max_w` and return `(text, head_len, tail_start)` in original byte offsets
+/// (`tail_start == 64` when no suffix is kept, so callers never remap stale highlight bits).
+priv fn view_fit_text_middle_span(s: str, max_w: f32, size: f32, weight: u64) -> (str, u64, u64) needs { TextMeasure } {
+    let n = s.len()
+    if n == 0 || max_w <= 6.0 { return ("", 0, 64) }
+    if view_text_w(s, size, weight) <= max_w { return (s.clone(), n, 64) }
+    let ell = "…"
+    let ell_len = ell.len()
+    let budget = max_w - view_text_w(ell, size, weight)
+    if budget <= 0.0 { return view_fit_middle_fallback(s, max_w, size, weight, ell_len) }
+    let tail_start = view_fit_suffix_start(s, 0, budget * MIDDLE_FIT_TAIL_SHARE, size, weight)
+    while tail_start < n && std.text.is_ascii_space(s.byte(tail_start)) { tail_start = tail_start + 1 }
+    if tail_start >= n { return view_fit_middle_fallback(s, max_w, size, weight, ell_len) }
+    let tail_w = view_text_w(s[tail_start..n], size, weight)
+    let head_budget = std.num.max(budget - tail_w, 0.0)
+    let head_end = view_fit_prefix_end(s, tail_start, head_budget, size, weight)
+    while head_end > 0 && std.text.is_ascii_space(s.byte(head_end - 1)) { head_end = head_end - 1 }
+    if head_end == 0 { return view_fit_middle_fallback(s, max_w, size, weight, ell_len) }
+    let out = "${s[0..head_end]}$ell${s[tail_start..n]}"
+    // Guard against minor kerning or rounding overshoot when the three pieces are shaped together.
+    while view_text_w(out, size, weight) > max_w {
+        head_end = ti_prev_char(s, head_end)
+        while head_end > 0 && std.text.is_ascii_space(s.byte(head_end - 1)) { head_end = head_end - 1 }
+        if head_end == 0 { return view_fit_middle_fallback(s, max_w, size, weight, ell_len) }
+        out = "${s[0..head_end]}$ell${s[tail_start..n]}"
+    }
+    (out, head_end, tail_start)
+}
+
+/// Truncate single-line text in the middle with an ellipsis so `view_text_w <= max_w`, keeping
+/// roughly 55% of the remaining width for the prefix and 45% for the suffix so trailing
+/// distinguishing text and file extensions stay visible. Falls back to `view_fit_text` when
+/// `max_w` is too narrow to hold both a prefix and a suffix character.
+priv fn view_fit_text_middle(s: str, max_w: f32, size: f32, weight: u64) -> str needs { TextMeasure } {
+    let (out, _, _) = view_fit_text_middle_span(s, max_w, size, weight)
+    out
+}
+
+/// Remap a 64-byte match-highlight mask onto `s[0..head_len] + "…" + s[tail_start..]`.
+@budget(max_heap_allocs: 0)
+priv fn view_remap_middle_hl(mask: u64, head_len: u64, tail_start: u64, ell_len: u64) -> u64 {
+    if mask == 0 { return 0 }
+    let one: u64 = 1
+    let head_mask: u64 = if head_len >= 64 { mask } else { mask & ((one << head_len) - 1) }
+    let dst = head_len + ell_len
+    let tail_mask: u64 = if tail_start < 64 && dst < 64 { (mask >> tail_start) << dst } else { 0 }
+    head_mask | tail_mask
+}

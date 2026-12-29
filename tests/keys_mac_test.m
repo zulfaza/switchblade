@@ -222,6 +222,17 @@ static void test_nsevent_cmd_modifier_query(void) {
     if (!base.length) base = [ev charactersByApplyingModifiers:0];
     assert(base.length > 0);
     assert(translate_mods(ev.modifierFlags) == (UI_MOD_CMD | UI_MOD_SHIFT));
+    assert(ui_key_event_mods(ev) == (UI_MOD_CMD | UI_MOD_SHIFT));
+}
+
+static void test_held_key_carries_repeat(void) {
+    const unsigned short keys[] = { kVK_Return, kVK_DownArrow, kVK_ANSI_A };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        NSEvent *held = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagShift timestamp:0 windowNumber:0 context:nil
+            characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:YES keyCode:keys[i]];
+        assert(ui_key_event_mods(held) == (UI_MOD_SHIFT | UI_MOD_REPEAT));
+    }
 }
 
 int main(void) {
@@ -235,6 +246,7 @@ int main(void) {
         test_ansi_fallback_and_current();
         test_input_source_key_routing();
         test_nsevent_cmd_modifier_query();
+        test_held_key_carries_repeat();
         printf("keys_mac_test=ok\n");
     }
     return 0;

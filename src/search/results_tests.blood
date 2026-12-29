@@ -136,10 +136,15 @@ test "contextual Cmd+K actions match each unified row kind" {
 
     let r_file = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "launcher.blood", SearchScope.Root, ctx)
     let file_acts = build_actions_for_row(r_file[0], idx, usage, ov, "launcher.blood", 1000, Platform.MacOS)
-    assert file_acts.len() == 9
+    assert file_acts.len() == 10
     assert file_acts[1].kind is RowActionKind.OpenWith
     assert file_acts[2].kind is RowActionKind.QuickLook
     assert file_acts[4].kind is RowActionKind.CopyFile
+    assert file_acts[5].kind is RowActionKind.PasteFile && file_acts[5].title == "Paste File"
+    assert file_acts[6].kind is RowActionKind.CopyPath
+    assert file_acts[7].kind is RowActionKind.CopyName && file_acts[7].title == "Copy Name"
+    assert filter_actions(file_acts, "filename")[0].kind is RowActionKind.CopyName
+    assert !file_acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.MoveToTrash })
 
     let r_calc = build_root_rows(cat, idx, cmds, emojis, qls, [], [], [], usage, ov, "2 + 2", SearchScope.Root, ctx)
     assert build_actions_for_row(r_calc[0], idx, usage, ov, "2 + 2", 1000, Platform.MacOS)[0].kind is RowActionKind.CopyResult
@@ -325,10 +330,11 @@ test "Windows direct path row renders inline in Root with Open/Reveal/Copy actio
     assert row_primary_label(rows[0]) == "Open"
     assert !row_takes_hotkey(rows[0])
     let acts = build_actions_for_row(rows[0], SearchIndex.from_entries([]), UsageStore.new(), OverrideStore.new(), "c:\\windows", 1795608000, Platform.Windows)
-    assert acts.len() == 3
+    assert acts.len() == 4
     assert acts[0].kind is RowActionKind.RunCommand
     assert acts[1].kind is RowActionKind.RevealInFinder
     assert acts[2].kind is RowActionKind.CopyPath
+    assert acts[3].kind is RowActionKind.CopyName && acts[3].title == "Copy Name"
 }
 
 test "pinned OS and Switchblade settings stay in empty Root above suggestions" {
@@ -404,5 +410,76 @@ test "excluded files do not consume search result slots or hide the last exact m
             app_refresh_results(mut st, mut vs, host)
             assert st.rows.len() == 1 && st.rows[0].uri_key == "file:/demo/set48/report.md"
         }
+    }
+}
+
+priv fn nf_answer(query: str, format: NumberFormat, marks: str) -> Option<DisplayRow> {
+    let ctx = RootQueryContext { now_s: 1795608000, limit: 12, numbers: format.style(marks) }
+    let rows = build_root_rows(
+        CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [],
+        UsageStore.new(), OverrideStore.new(), query, SearchScope.Root, ctx,
+    )
+    for r in rows {
+        if r.kind is DisplayRowKind.Calc || r.kind is DisplayRowKind.Convert { return .Some(r.clone()) }
+    } else { .None }
+}
+
+priv fn nf_line(query: str, format: NumberFormat, marks: str) -> str {
+    match nf_answer(query, format, marks) {
+        .Some(r) => "${r.answer_from} | ${r.title} | ${r.copy_text}"
+        .None => ""
+    }
+}
+
+priv fn nf_shows(query: str, marks: str, title: str, copy: str) -> bool {
+    match nf_answer(query, NumberFormat.System, marks) {
+        .Some(r) => r.title == title && r.copy_text == copy
+        .None => false
+    }
+}
+
+test "Number Format reads and shows calculator numbers in the marks of the region" {
+    let german = ",\t.\t0"
+    assert nf_shows("1.234,56 * 2", german, "2.469,12", "2469,12")
+    assert nf_shows("2,3 + 1,5", german, "3,8", "3,8")
+    assert nf_shows("max(2,5; 3)", german, "3", "3")
+    assert nf_shows("max(2, 3)", german, "3", "3")
+    assert nf_shows("average of 10; 20; 30", german, "20", "20")
+    assert nf_shows(",5 + 1", german, "1,5", "1,5")
+    assert nf_shows("1.500.000 m in km", german, "1.500 km", "1500")
+    assert nf_line("max(2,5; 3)", NumberFormat.System, german) == "max(2,5; 3) | 3 | 3"
+
+    for unclear in ["1.5 + 1", "12.34 * 2", "1,2,3 + 1", "1,234.5 + 1", "1.23.456,7 + 1"] {
+        assert nf_answer(unclear, NumberFormat.System, german) is .None
+    }
+
+    let french = ",\t\u{202f}\t0"
+    assert nf_shows("1\u{a0}234,5 * 2", french, "2\u{202f}469", "2469")
+    assert nf_shows("1.5 + 1", french, "2,5", "2,5")
+    let swiss = ".\t’\t0"
+    assert nf_shows("1’234.5 * 2", swiss, "2’469", "2469")
+    let indian = ".\t,\t2"
+    assert nf_shows("1234567 * 10", indian, "1,23,45,670", "12345670")
+    assert nf_shows("1,00,000 + 1", indian, "1,00,001", "100001")
+}
+
+test "Number Format keeps the plain look by default and falls back to English marks" {
+    assert OverrideStore.new().number_format == NumberFormat.Plain
+    assert nf_line("1234567 * 2", NumberFormat.Plain, ",\t.\t0") == "1234567 * 2 | 2469134 | 2469134"
+    assert nf_line("1234567.5 * 2 + 0.25", NumberFormat.English, ",\t.\t0") == "1234567.5 * 2 + 0.25 | 2,469,135.25 | 2469135.25"
+    for marks in ["", "٫\t٬\t0", ",\t,\t0", "nonsense"] {
+        assert nf_shows("1000 * 2", marks, "2,000", "2000")
+    }
+}
+
+test "Number Format leaves dates, clocks, versions, hashes and plain words alone" {
+    let german = NumberFormat.System.style(",\t.\t0")
+    for kept in ["Rate · 2026-12-11", "14:30:05.125", "17.2.26", "0x1000", "0b110000", "Friday"] {
+        assert german.localized(kept, group: true) == kept
+    }
+    assert german.canonical("17.2.26 + 3") == Option<str>.Some("17.2.26 + 3")
+    assert german.canonical("10:30:05.125") == Option<str>.Some("10:30:05.125")
+    for query in ["safari", "1password", "3.14.2", "7zip", "iphone 15 pro", "héllo wörld", "2.0", "à la carte, s'il vous plaît"] {
+        assert nf_answer(query, NumberFormat.System, ",\t.\t0") is .None
     }
 }

@@ -6,15 +6,17 @@ name: Release
 # split their releases:
 #
 # - build-macos, build-linux, build-windows, setup-engine, package-windows,
-#   verify-macos and verify-windows run repository code. They have no
-#   environment, no secrets and no id-token.
+#   verify-macos, verify-windows, aur-stage and homebrew-stage run repository
+#   code. They have no environment, no secrets and no id-token.
 # - sign-macos, sign-windows, sign-windows-engine, sign-windows-installers,
-#   publish and github run in the release environment (dev only; github uses
-#   only the built-in token). They check out only .github/release/ (plus the
-#   entitlements and changelog as data where needed; Windows signing jobs check
-#   out /.github/release/ alone) and run only those scripts and SHA-pinned
-#   actions, on artifacts they treat as data. Apple credentials come from AWS
-#   Secrets Manager (role/github/switchblade-release, anomalyco/secrets) through
+#   publish, aur, record-aur, homebrew, record-brew and github run in the
+#   release environment (dev only; github uses only the built-in token). They
+#   check out only .github/release/ (plus the entitlements and changelog as
+#   data where needed; Windows signing, aur, record-aur, homebrew and
+#   record-brew check out /.github/release/ alone) and run only those scripts
+#   and SHA-pinned actions, on artifacts they treat as data. Apple credentials,
+#   the AUR SSH key and the Homebrew tap deploy key come from AWS Secrets
+#   Manager (role/github/switchblade-release, anomalyco/secrets) through
 #   GitHub OIDC and live only in the one step that reads them
 #   (.github/release/with-secrets.sh). Windows signing uses Azure Artifact
 #   Signing through GitHub OIDC (no stored secrets, cache-dependencies: false).
@@ -31,10 +33,12 @@ name: Release
 # - check: a dispatch builds, signs and verifies the same, publishes nothing,
 #   and pushes and deletes a throwaway v0.0.0-test-<run> tag.
 # - stable: a dispatch publishes the latest v* tag bumped by `bump` (VERSION's
-#   version for the first release) on the stable channel, then tags v<version>
-#   and creates the GitHub release. Tags trigger nothing.
+#   version for the first release) on the stable channel, then tags v<version>,
+#   creates the GitHub release, and updates the AUR and anomalyco/homebrew-tap.
+#   Tags trigger nothing.
 #
-# The release service authorizes the publish job by its OIDC token:
+# The release service authorizes publish, record-aur and record-brew by their
+# OIDC token:
 # anomalyco/switchblade, this file, refs/heads/dev, environment release
 # (anomalyco/release registry/switchblade.json).
 on:
@@ -337,7 +341,8 @@ jobs:
           digests: build-macos-arm64=${{ needs.build-macos.outputs.digest }}
       # AWS credentials only as this action's step outputs, for the one step
       # below that reads the secrets.
-      - id: aws
+      - &aws-credentials
+        id: aws
         name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
@@ -348,7 +353,7 @@ jobs:
           output-env-credentials: false
           output-credentials: true
       - name: Import the certificate and notary key
-        env:
+        env: &aws-env
           AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
           AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
@@ -1058,8 +1063,9 @@ jobs:
 
   # ---- Publish: release environment; only .github/release/ is checked out ----
 
-  # The only job that publishes to the release service; its OIDC token is the
-  # credential.
+  # Publishes the release to the release service; its OIDC token is the
+  # credential (record-aur and record-brew later record package-manager
+  # versions the same way).
   publish:
     needs: [plan, sign-macos, verify-macos, build-linux, sign-windows-installers, verify-windows]
     if: needs.plan.outputs.channel != 'check'
@@ -1069,7 +1075,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
+    env: &publish-env
       RELEASE: ${{ needs.plan.outputs.service }}
       SWITCHBLADE_VERSION: ${{ needs.plan.outputs.version }}
       SWITCHBLADE_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
@@ -1158,3 +1164,204 @@ jobs:
           cp "$RUNNER_TEMP"/in/sign-windows-installers/* "$dir/"
           rm -f "$dir/SHA256SUMS"
           bash .github/release/publish-github-release.sh "$dir"
+
+  # Builds and installs switchblade-bin from the published linux-x64 file,
+  # without secrets.
+  aur-stage:
+    name: AUR package
+    needs: [plan, build-linux, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.plan.outputs.channel == 'stable' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container: archlinux:base-devel
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      SWITCHBLADE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed git jq
+          useradd --create-home builder
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/release/download
+        with:
+          pattern: build-linux-x64
+          digests: build-linux-x64=${{ needs.build-linux.outputs.digest }}
+      - name: Stage and test switchblade-bin
+        run: |
+          curl -fsS --retry 3 "$RELEASE/switchblade/desktop/$RELEASE_CHANNEL.json" -o "$RUNNER_TEMP/manifest.json"
+          version=$(jq -er .release.version "$RUNNER_TEMP/manifest.json")
+          test "$version" = "$SWITCHBLADE_VERSION"
+          target=$(jq -ec '.release.targets["linux-x64"]' "$RUNNER_TEMP/manifest.json") || {
+            echo "::error::Switchblade $version has no linux-x64 build."
+            exit 1
+          }
+          url="${RELEASE%/release}$(printf '%s' "$target" | jq -r .url)"
+          sha256=$(printf '%s' "$target" | jq -r .sha256)
+          x64="$RUNNER_TEMP/in/build-linux-x64/switchblade-$SWITCHBLADE_VERSION-linux-x64"
+          test "$(sha256sum < "$x64" | awk '{ print $1 }')" = "$sha256"
+          # makepkg refuses root, so builder stages and builds in its own home from
+          # copies; the runner's files in the workspace and RUNNER_TEMP keep their owner.
+          src=/home/builder/src
+          stage=/home/builder/aur
+          mkdir -p "$src/libs/bwasm" "$src/assets/icons"
+          cp -R scripts packaging LICENSE "$x64" "$src/"
+          cp libs/bwasm/LICENSE "$src/libs/bwasm/LICENSE"
+          cp assets/AppIcon-1024.png "$src/assets/AppIcon-1024.png"
+          cp assets/icons/vamp.png "$src/assets/icons/vamp.png"
+          chown -R builder: "$src"
+          runuser -u builder -- "$src/scripts/release-aur.sh" stage "$SWITCHBLADE_VERSION" \
+            "$src/${x64##*/}" "$url" "$stage"
+          runuser -u builder -- "$src/scripts/release-aur.sh" test "$stage"
+          pacman -U --noconfirm "$stage"/switchblade-bin-*.pkg.tar.zst
+          test "$(/usr/bin/switchblade --version)" = "switchblade $SWITCHBLADE_VERSION ($RELEASE_CHANNEL)"
+          # The PKGBUILD's source is the published file.
+          curl -fsS --retry 3 "$url" -o "$RUNNER_TEMP/published-x64"
+          cmp -s "$RUNNER_TEMP/published-x64" "$x64"
+          mkdir -p "$RUNNER_TEMP/aur-out"
+          (cd "$stage" && cp PKGBUILD .SRCINFO switchblade.desktop LICENSE LICENSE.bwasm \
+            switchblade-512.png switchblade-1024.png "$RUNNER_TEMP/aur-out/")
+          { echo '### AUR PKGBUILD'; echo '```'; cat "$stage/PKGBUILD"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-aur
+          path: ${{ runner.temp }}/aur-out
+
+  aur:
+    name: AUR
+    needs: [plan, aur-stage]
+    if: ${{ !cancelled() && needs.aur-stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *checkout-release-only
+      - uses: ./.github/release/download
+        with:
+          pattern: build-aur
+          digests: build-aur=${{ needs.aur-stage.outputs.digest }}
+      - *aws-credentials
+      - name: Push to the AUR
+        env: *aws-env
+        run: |
+          bash .github/release/with-secrets.sh AUR_SSH_PRIVATE_KEY=shared/AUR_SSH_KEY \
+            -- bash .github/release/push-aur.sh "$RUNNER_TEMP/in/build-aur"
+
+  # Tells AUR installs about the version only once the AUR serves it.
+  record-aur:
+    needs: [plan, aur]
+    if: ${{ !cancelled() && needs.aur.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env: *publish-env
+    steps:
+      - *checkout-release-only
+      - run: bash .github/release/release-service.sh distribution aur "$SWITCHBLADE_VERSION"
+
+  # Renders the cask from the published DMG and checks it with brew, without
+  # secrets.
+  homebrew-stage:
+    name: Homebrew cask
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.plan.outputs.channel == 'stable' }}
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 20
+    env:
+      RELEASE: ${{ needs.plan.outputs.service }}
+      SWITCHBLADE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Render the cask from the published DMG
+        run: |
+          curl -fsS "$RELEASE/switchblade/desktop/$RELEASE_CHANNEL.json" -o "$RUNNER_TEMP/manifest.json"
+          version=$(jq -er .release.version "$RUNNER_TEMP/manifest.json")
+          test "$version" = "$SWITCHBLADE_VERSION"
+          dmg=$(jq -ec '.release.targets["macos-arm64-dmg"]' "$RUNNER_TEMP/manifest.json") || {
+            echo "::error::Switchblade $version has no macos-arm64-dmg build."
+            exit 1
+          }
+          url="${RELEASE%/release}$(printf '%s' "$dmg" | jq -r .url)"
+          sha256=$(printf '%s' "$dmg" | jq -r .sha256)
+          mkdir -p "$RUNNER_TEMP/cask"
+          scripts/release-homebrew.sh render "$version" "$url" "$sha256" "$RUNNER_TEMP/cask/switchblade.rb"
+          { echo '### Casks/switchblade.rb'; echo '```ruby'; cat "$RUNNER_TEMP/cask/switchblade.rb"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check it with brew
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
+        run: |
+          trap 'brew untap --force anomalyco/tap > /dev/null 2>&1 || true' EXIT
+          brew tap anomalyco/tap
+          cp "$RUNNER_TEMP/cask/switchblade.rb" "$(brew --repo anomalyco/tap)/Casks/switchblade.rb"
+          # Homebrew 6+ refuses to load casks from third-party taps until they
+          # are trusted; this runner trusts our own tap. Older Homebrew has no
+          # `brew trust` and no such check.
+          if brew trust --help > /dev/null 2>&1; then brew trust anomalyco/tap; fi
+          brew style --cask anomalyco/tap/switchblade
+          brew livecheck --cask anomalyco/tap/switchblade
+          brew audit --cask --strict --online anomalyco/tap/switchblade
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-homebrew
+          path: ${{ runner.temp }}/cask
+
+  homebrew:
+    name: Homebrew
+    needs: [plan, homebrew-stage]
+    if: ${{ !cancelled() && needs.homebrew-stage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SWITCHBLADE_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - *checkout-release-only
+      - uses: ./.github/release/download
+        with:
+          pattern: build-homebrew
+          digests: build-homebrew=${{ needs.homebrew-stage.outputs.digest }}
+      - *aws-credentials
+      - name: Push to anomalyco/homebrew-tap
+        env: *aws-env
+        run: |
+          bash .github/release/with-secrets.sh HOMEBREW_TAP_DEPLOY_KEY=shared/HOMEBREW_TAP_DEPLOY_KEY \
+            -- bash .github/release/push-homebrew.sh "$RUNNER_TEMP/in/build-homebrew/switchblade.rb" "$SWITCHBLADE_VERSION"
+
+  # Tells Homebrew installs about the version only once the tap serves it.
+  record-brew:
+    needs: [plan, homebrew]
+    if: ${{ !cancelled() && needs.homebrew.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env: *publish-env
+    steps:
+      - *checkout-release-only
+      - run: bash .github/release/release-service.sh distribution brew "$SWITCHBLADE_VERSION"

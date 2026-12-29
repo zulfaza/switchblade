@@ -27,7 +27,7 @@ priv fn hotkeys_tab_note(rows: Vec<HotkeyListRow>, summon_conflict: str, mod_k: 
     } else if n > 1 {
         let total = if summon_conflict.len() > 0 { n + 1 } else { n }
         "$total hotkeys share their keys with another, so only one of each works"
-    } else if rows.len() == 0 {
+    } else if hotkey_bound_count(rows) == 0 {
         "Press $mod_k on an app or command and choose Configure Hotkey to add one"
     } else {
         ""
@@ -54,23 +54,30 @@ priv fn view_emit_hotkey_conflict(mut vs: LauncherViewState, right: f32, cy: f32
     view_emit_icon(mut vs, icon_r, clip, "exclamationmark.triangle.fill", ICON_SF_SYMBOL, 1, 11.0, IconTint.Role { ink: Ink.Warn, state: State.Rest })
 }
 
-/// One custom hotkey row: its item's icon, title and kind on the left; the conflict note, its chord's
-/// keycaps and the remove mark on the right.
+/// One hotkey row: its item's icon, title and kind on the left; `Unset` on the right for an unbound
+/// built-in command, or the conflict note, chord keycaps and remove mark for a bound hotkey.
 priv fn view_emit_settings_hotkey_row(mut vs: LauncherViewState, row: HotkeyListRow, ry: f32, is_sel: bool, clip: ui.Rect) needs { TextMeasure } {
     let cy = ry + ROW_H * 0.5
     let state = if is_sel { State.Selected } else { State.Rest }
     view_emit_alias_item_icon(mut vs, row_icon_rect(ry), row.icon_path, row.symbol, is_sel, clip)
-    let rm = hotkey_row_remove_rect(ry)
-    let hov = view_track_hover(mut vs, rm)
-    if hov { view_fill(mut vs, rm.inset(3.0), clip, RADIUS_ICON, view_glass_themed(vs.th, GlassTone.ControlLit)) }
-    view_emit_icon(mut vs, rm.inset(9.0), clip, "xmark", ICON_SF_SYMBOL, 1, 9.0, IconTint.Role { ink: if hov || is_sel { Ink.Title } else { Ink.Faint }, state: State.Rest })
-    let caps_l = view_emit_mini_keycaps(mut vs, rm.x - HOTKEY_ROW_GAP, cy - 9.0, row.label, clip, LAYER_BASE, is_sel)
-    let note_l = if row.conflict.len() > 0 {
-        let note = hotkey_conflict_note(row.conflict)
-        view_emit_hotkey_conflict(mut vs, caps_l - HOTKEY_ROW_GAP * 1.5, cy, note, clip)
-        caps_l - HOTKEY_ROW_GAP * 1.5 - std.num.min(view_text_w(note, TYPE_LABEL, 1) + 4.0, HOTKEY_CONFLICT_W) - 18.0
+    let note_l = if row.unbound {
+        let right = PANEL_W - SPINE_X
+        let lbl_w = view_text_w(HOTKEY_UNSET_LABEL, TYPE_LABEL, 0) + 4.0
+        view_ink_text(mut vs, ui.Rect { x: right - lbl_w, y: cy - 10.0, w: lbl_w, h: 20.0 }, clip, HOTKEY_UNSET_LABEL, TYPE_LABEL, 0, 2, if is_sel { Ink.Quiet } else { Ink.Faint }, state)
+        right - lbl_w
     } else {
-        caps_l
+        let rm = hotkey_row_remove_rect(ry)
+        let hov = view_track_hover(mut vs, rm)
+        if hov { view_fill(mut vs, rm.inset(3.0), clip, RADIUS_ICON, view_glass_themed(vs.th, GlassTone.ControlLit)) }
+        view_emit_icon(mut vs, rm.inset(9.0), clip, "xmark", ICON_SF_SYMBOL, 1, 9.0, IconTint.Role { ink: if hov || is_sel { Ink.Title } else { Ink.Faint }, state: State.Rest })
+        let caps_l = view_emit_mini_keycaps(mut vs, rm.x - HOTKEY_ROW_GAP, cy - 9.0, row.label, clip, LAYER_BASE, is_sel)
+        if row.conflict.len() > 0 {
+            let note = hotkey_conflict_note(row.conflict)
+            view_emit_hotkey_conflict(mut vs, caps_l - HOTKEY_ROW_GAP * 1.5, cy, note, clip)
+            caps_l - HOTKEY_ROW_GAP * 1.5 - std.num.min(view_text_w(note, TYPE_LABEL, 1) + 4.0, HOTKEY_CONFLICT_W) - 18.0
+        } else {
+            caps_l
+        }
     }
     let avail = std.num.max(note_l - 16.0 - ROW_TEXT_X, 0.0)
     let kind = row.detail()
@@ -84,11 +91,33 @@ priv fn view_emit_settings_hotkey_row(mut vs: LauncherViewState, row: HotkeyList
     }
 }
 
-/// The Hotkeys tab's note, one row's pitch under the last row (`next_ry`), in the warning ink while
-/// chords collide.
-priv fn view_emit_hotkeys_tab_note(mut vs: LauncherViewState, rows: Vec<HotkeyListRow>, summon_conflict: str, next_ry: f32, clip: ui.Rect) {
+/// Footer hints for a selected hotkey row: bound rows offer Delete and Change; unbound rows offer Configure.
+priv fn push_settings_hotkey_footer_hints(mut hints: Vec<FooterHint>, row: HotkeyListRow, platform: Platform) {
+    if !row.unbound {
+        hints.push(FooterHint { label: "Delete Hotkey", keys: ["⌘", "⌫"] })
+    }
+    hints.push(FooterHint { label: if row.unbound { "Configure Hotkey" } else { "Change Hotkey" }, keys: ["↵"], primary: true })
+    hints.push(footer_actions_hint_for(platform))
+}
+
+/// The Hotkeys tab's note: right-aligned on the `Built-in Commands` header when chords collide above
+/// the unbound section (so it stays visible without scrolling past every command), or one row's pitch
+/// under the last row when there is no unbound section.
+priv fn view_emit_hotkeys_tab_note(mut vs: LauncherViewState, rows: Vec<HotkeyListRow>, summon_conflict: str, lv: ListViewport, scroll_y: f32, clip: ui.Rect) {
+    let conflicts = hotkey_conflict_count(rows)
+    if lv.sections.len() > 0 {
+        if conflicts == 0 { return () }
+        let hy = lv.header_y(scroll_y, 0)
+        if hy + SECTION_HEADER_H <= clip.y || hy >= clip.y + clip.h { return () }
+        let note = hotkeys_tab_note(rows, summon_conflict, if vs.linux_keys { "Ctrl+K" } else { "⌘K" })
+        let left = SPINE_X + 160.0
+        let r = ui.Rect { x: left, y: hy + 5.0, w: PANEL_W - SPINE_X - left, h: 16.0 }
+        view_text(mut vs, r, clip, note, size: TYPE_CHIP, align: 2, ink: Ink.Warn)
+        return ()
+    }
     let note = hotkeys_tab_note(rows, summon_conflict, if vs.linux_keys { "Ctrl+K" } else { "⌘K" })
     if note.len() == 0 { return () }
+    let next_ry = lv.row_y(scroll_y, lv.count)
     let r = ui.Rect { x: ROW_TEXT_X, y: next_ry + (ROW_H - 18.0) * 0.5, w: PANEL_W - SPINE_X - ROW_TEXT_X, h: 18.0 }
-    view_text(mut vs, r, clip, note, size: TYPE_UI, ink: if hotkey_conflict_count(rows) > 0 { Ink.Warn } else { Ink.Faint })
+    view_text(mut vs, r, clip, note, size: TYPE_UI, ink: if conflicts > 0 { Ink.Warn } else { Ink.Faint })
 }

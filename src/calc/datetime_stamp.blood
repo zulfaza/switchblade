@@ -9,7 +9,7 @@ priv enum DtStampForm { UnixSeconds, UnixMillis, Iso }
 @derive(Eq, Copy)
 priv enum DtMoment {
     Utc { seconds: i64, millis: u64 }
-    Local { seconds: i64 }
+    Local { seconds: i64, millis: u64 = 0 }
 }
 
 @derive(Copy)
@@ -19,15 +19,26 @@ priv struct DtStamp { moment: DtMoment, form: DtStampForm }
 priv fn dt_moment_epoch(m: DtMoment, local_offset_s: i64) -> i64 {
     match m {
         DtMoment.Utc { seconds, .. } => seconds,
-        DtMoment.Local { seconds } => seconds - local_offset_s,
+        DtMoment.Local { seconds, .. } => seconds - local_offset_s,
     }
+}
+
+/// Whether an ISO datetime states its zone, as `Z` or an offset after the minutes.
+@budget(max_heap_allocs: 0)
+priv fn dt_iso_has_zone(s: str) -> bool {
+    for i in 16..s.len() {
+        let b = s.byte(i)
+        if b == 'Z' || b == 'z' || b == '+' || b == '-' { break true }
+    } else { false }
 }
 
 /// `march 3 2026`, `tomorrow at 9am` or `2026-03-01 14:30:00Z` as a moment.
 priv fn dt_parse_moment(raw: str, now_s: i64, local_offset_s: i64) -> Option<DtMoment> {
     let s = std.text.trim(raw)
     if s == "now" { return .Some(DtMoment.Utc { seconds: now_s, millis: 0 }) }
-    if dt_parse_iso_datetime(s) is .Some((seconds, millis)) { return .Some(DtMoment.Utc { seconds, millis }) }
+    if dt_parse_iso_datetime(s) is .Some((seconds, millis)) {
+        return .Some(if dt_iso_has_zone(s) { DtMoment.Utc { seconds, millis } } else { DtMoment.Local { seconds, millis } })
+    }
     if dt_parse_timestamp_raw(s) is .Some((n, is_ms)) {
         let seconds = if is_ms { dt_floor_div(n, 1000) } else { n }
         return .Some(DtMoment.Utc { seconds, millis: if is_ms { dt_floor_mod(n, 1000).to_u64() } else { 0 } })
@@ -73,7 +84,7 @@ priv fn dt_parse_stamp_query(q: str, now_s: i64, local_offset_s: i64) -> Option<
 /// Write `stamp`, reading a local wall-clock time at `offset_s`.
 priv fn dt_stamp_answer(stamp: DtStamp, now_s: i64, offset_s: i64) -> Option<DateTimeAnswer> {
     let t = dt_moment_epoch(stamp.moment, offset_s)
-    let millis: u64 = if stamp.moment is DtMoment.Utc { millis, .. } { millis } else { 0 }
+    let millis: u64 = match stamp.moment { DtMoment.Utc { millis, .. } | DtMoment.Local { millis, .. } => millis }
     if dt_floor_div(t, DT_DAY_S) < dt_min_day() || dt_floor_div(t, DT_DAY_S) > dt_max_day() { return .None }
     let title = match stamp.form {
         DtStampForm.UnixSeconds => "$t",
