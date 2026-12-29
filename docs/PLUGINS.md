@@ -69,7 +69,7 @@ three shapes:
 
 - **Instant command:** `pub fn run()` (or `pub fn run(ctx: plugin.InitContext)`)
 - **Stateless search:** `pub fn search(query: str) -> plugin.View` (optional `pub fn on_action(id: str, item_id: str)`)
-- **Stateful plugin:** `pub struct State`, `pub fn on(mut s: State, ev: plugin.Event)`, and `pub fn draw(s: State) -> plugin.View` (optional `pub fn init(ctx: plugin.InitContext) -> State`)
+- **Stateful plugin:** `pub struct State`, `pub fn on(mut s: State, ev: plugin.Event)`, and `pub fn draw(s: State) -> plugin.View` (optional `pub fn init(ctx: plugin.InitContext) -> State`; when `init` is defined, it replaces the initial `Event.Launch` call to `on`, so read `trigger`, `selection`, and `now_ms` from `ctx` and run startup work inside `init`)
 
 ```blood
 namespace coin_flip

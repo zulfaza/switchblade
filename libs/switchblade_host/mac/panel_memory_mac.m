@@ -9,6 +9,9 @@
 
 static NSMutableDictionary<NSString *, NSValue *> *g_panel_offsets;
 static NSString *g_panel_display;
+static bool g_panel_dragging;
+static NSRect g_drag_displays;
+static id g_panel_move_obs;
 
 static NSString *screen_key(NSScreen *screen) {
     NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
@@ -35,6 +38,7 @@ void desktop_position_panel_on_active_screen(SwitchbladeDesktop *d) {
     NSWindow *win = desktop_window(d);
     NSScreen *target = active_screen();
     if (!win || !target) return;
+    g_panel_dragging = false;
     g_panel_display = screen_key(target);
     NSValue *offset = g_panel_display ? g_panel_offsets[g_panel_display] : nil;
     NSRect frame = panel_placement_at(target.visibleFrame, NSMakeSize(d->w_pt, d->h_pt), blood_ui_ui_scale(d->host),
@@ -45,16 +49,14 @@ void desktop_position_panel_on_active_screen(SwitchbladeDesktop *d) {
     if (sc >= 1.0) d->scale = (float)sc;
 }
 
-void desktop_remember_panel(SwitchbladeDesktop *d, bool only_placed_display) {
+static void remember_panel(SwitchbladeDesktop *d) {
     NSWindow *win = desktop_window(d);
     if (!win || NSIsEmptyRect(d->automatic_frame)) return;
-    // An ordered-out window has no screen, so find it by its frame.
     NSScreen *screen = screen_at(NSMakePoint(NSMidX(win.frame), NSMidY(win.frame)));
     NSString *key = screen_key(screen);
     if (!key) return;
     NSRect automatic = d->automatic_frame;
     if (![key isEqualToString:g_panel_display]) {
-        if (only_placed_display) return;
         (void)panel_placement_at(screen.visibleFrame, NSMakeSize(d->w_pt, d->h_pt), blood_ui_ui_scale(d->host),
                                  NSZeroPoint, &automatic);
     }
@@ -62,6 +64,38 @@ void desktop_remember_panel(SwitchbladeDesktop *d, bool only_placed_display) {
     if (!g_panel_offsets) g_panel_offsets = [NSMutableDictionary dictionary];
     if (panel_moved(win.frame, automatic, &offset)) g_panel_offsets[key] = [NSValue valueWithPoint:offset];
     else [g_panel_offsets removeObjectForKey:key];
+}
+
+static NSRect display_bounds(void) {
+    CGDirectDisplayID ids[PANEL_POSITIONS_MAX];
+    uint32_t n = 0;
+    if (CGGetActiveDisplayList(PANEL_POSITIONS_MAX, ids, &n) != kCGErrorSuccess) return NSZeroRect;
+    CGRect all = CGRectNull;
+    for (uint32_t i = 0; i < n; i++) all = CGRectUnion(all, CGDisplayBounds(ids[i]));
+    return NSRectFromCGRect(all);
+}
+
+void desktop_begin_panel_drag(void) {
+    g_panel_dragging = true;
+    g_drag_displays = display_bounds();
+}
+
+void desktop_watch_panel_moves(SwitchbladeDesktop *d, NSWindow *win) {
+    g_panel_move_obs = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSWindowDidMoveNotification object:win queue:nil
+                usingBlock:^(NSNotification * _Nonnull note) {
+        (void)note;
+        if (!g_panel_dragging || desktop_current() != d) return;
+        bool down = ([NSEvent pressedMouseButtons] & 1u) != 0;
+        if (panel_move_is_drag(true, down, g_drag_displays, display_bounds())) remember_panel(d);
+        g_panel_dragging = down;
+    }];
+}
+
+void desktop_unwatch_panel_moves(void) {
+    if (g_panel_move_obs) [[NSNotificationCenter defaultCenter] removeObserver:g_panel_move_obs];
+    g_panel_move_obs = nil;
+    g_panel_dragging = false;
 }
 
 void desktop_forget_panel(void) {
@@ -74,7 +108,6 @@ uint64_t switchblade_mac_read_panel_positions(uint64_t host, uint8_t *buf, uint6
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || d->headless || !buf) return 0;
     @autoreleasepool {
-        if (atomic_load(&d->visible)) desktop_remember_panel(d, false);
         NSMutableString *out = [NSMutableString string];
         for (NSString *key in [g_panel_offsets.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
             NSPoint p = g_panel_offsets[key].pointValue;
@@ -117,17 +150,32 @@ static bool same_source(TISInputSourceRef a, TISInputSourceRef b) {
     return ia && ib && CFEqual(ia, ib);
 }
 
+static NSString * const kAsciiPreviousKey = @"AsciiKeyboardPreviousSource";
+static NSString * const kAsciiSelectedKey = @"AsciiKeyboardSelectedSource";
+
+static NSString *source_id(TISInputSourceRef source) {
+    return source ? (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID) : nil;
+}
+
+static void ascii_store(NSString *previous, NSString *selected) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:previous forKey:kAsciiPreviousKey];
+    [defaults setObject:selected forKey:kAsciiSelectedKey];
+}
+
 static void ascii_begin(void) {
     if (!g_ascii_wanted || g_ascii_previous) return;
     TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
     if (!current) return;
     if (TISGetInputSourceProperty(current, kTISPropertyInputSourceIsASCIICapable) != kCFBooleanTrue) {
         TISInputSourceRef ascii = TISCopyCurrentASCIICapableKeyboardInputSource();
+        if (ascii) ascii_store(source_id(current), source_id(ascii));
         if (ascii && TISSelectInputSource(ascii) == noErr) {
             g_ascii_previous = current;
             g_ascii_selected = ascii;
             return;
         }
+        ascii_store(nil, nil);
         if (ascii) CFRelease(ascii);
     }
     CFRelease(current);
@@ -143,9 +191,30 @@ static void ascii_end(void) {
     CFRelease(g_ascii_selected);
     g_ascii_previous = NULL;
     g_ascii_selected = NULL;
+    ascii_store(nil, nil);
+}
+
+static void ascii_recover(void) {
+    NSString *previous = [NSUserDefaults.standardUserDefaults stringForKey:kAsciiPreviousKey];
+    NSString *selected = [NSUserDefaults.standardUserDefaults stringForKey:kAsciiSelectedKey];
+    if (!previous) return;
+    TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
+    if ([source_id(current) isEqualToString:selected]) {
+        NSDictionary *filter = @{(__bridge NSString *)kTISPropertyInputSourceID: previous};
+        NSArray *found = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false));
+        if (found.count > 0) (void)TISSelectInputSource((__bridge TISInputSourceRef)found[0]);
+    }
+    if (current) CFRelease(current);
+    ascii_store(nil, nil);
+}
+
+void switchblade_restore_input_source(void) {
+    if ([NSThread isMainThread]) ascii_end();
+    else dispatch_sync(dispatch_get_main_queue(), ^{ ascii_end(); });
 }
 
 void desktop_ascii_attach(NSWindow *win) {
+    ascii_recover();
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     g_ascii_key_obs = [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil
                                   usingBlock:^(NSNotification * _Nonnull note) { (void)note; ascii_begin(); }];

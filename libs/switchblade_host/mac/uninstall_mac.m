@@ -479,7 +479,7 @@ static NSString *uninstall_scan_in(NSString *app, uint64_t scan, NSString *home)
         }
     }
     NSMutableString *out = [NSMutableString stringWithFormat:@"UNINSTALL_SCAN_V2\t%llu\nMETA\t%@\t%d\t%@\t%d\t%d\n",
-        scan, bid, p.running.count > 0, brew[@"token"] ?: @"-", [brew[@"zap"] boolValue], shared];
+        scan, bid, p.running.count > 0, brew[@"full_token"] ?: @"-", [brew[@"zap"] boolValue], shared];
     for (NSDictionary *row in p.rows) {
         [out appendFormat:@"ITEM\t%@\t%@\t%@\t%d\n", row[@"kind"], row[@"bytes"],
             uninstall_display_path(row[@"path"], home), [row[@"agent"] count] != 0];

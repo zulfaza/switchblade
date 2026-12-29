@@ -10,8 +10,30 @@ static NSDictionary *uninstall_json(NSString *path) {
 }
 
 static bool uninstall_token(NSString *s) {
-    return s.length > 0 && s.length < 128 &&
-        [s rangeOfString:@"^[a-z0-9][a-z0-9+_.@-]*$" options:NSRegularExpressionSearch].length == s.length;
+    if (![s isKindOfClass:NSString.class] || s.length == 0 || s.length >= 128 ||
+        [s containsString:@".."]) return false;
+    NSRange r = [s rangeOfString:@"^[a-z0-9][a-z0-9+_.@-]*$" options:NSRegularExpressionSearch];
+    return r.location == 0 && r.length == s.length;
+}
+
+// Canonical Homebrew tap name ("owner/repo", lowercased by Tap#initialize).
+// Both segments must start with an ASCII alphanumeric to block leading '-' or '.'.
+static bool uninstall_tap(id value) {
+    if (![value isKindOfClass:NSString.class]) return false;
+    NSString *s = value;
+    if (s.length < 3 || s.length >= 160 || [s containsString:@".."]) return false;
+    NSRange r = [s rangeOfString:@"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$"
+                         options:NSRegularExpressionSearch];
+    return r.location == 0 && r.length == s.length;
+}
+
+static bool uninstall_cask_ref(id value) {
+    if (![value isKindOfClass:NSString.class]) return false;
+    NSString *s = value;
+    NSRange slash = [s rangeOfString:@"/" options:NSBackwardsSearch];
+    if (slash.location == NSNotFound) return uninstall_token(s);
+    return uninstall_tap([s substringToIndex:slash.location]) &&
+        uninstall_token([s substringFromIndex:slash.location + 1]);
 }
 
 // Require a single app artifact, the staged symlink left by Homebrew's
@@ -21,9 +43,15 @@ static NSDictionary *uninstall_match_receipt(NSString *token, NSString *version,
                                              NSDictionary *config) {
     NSDictionary *origin = receipt[@"source"];
     if (!uninstall_token(token) || ![origin isKindOfClass:NSDictionary.class] ||
-        ![origin[@"version"] isEqual:version] || ![origin[@"tap"] isEqual:@"homebrew/cask"] ||
+        ![origin[@"version"] isEqual:version] || !uninstall_tap(origin[@"tap"]) ||
         !definition || (definition[@"token"] && ![definition[@"token"] isEqual:token]) ||
         (definition[@"version"] && ![definition[@"version"] isEqual:version])) return nil;
+    NSString *tap = origin[@"tap"];
+    NSString *full_token = [tap isEqual:@"homebrew/cask"]
+        ? token
+        : [NSString stringWithFormat:@"%@/%@", tap, token];
+    if ((definition[@"tap"] && ![definition[@"tap"] isEqual:tap]) ||
+        (definition[@"full_token"] && ![definition[@"full_token"] isEqual:full_token])) return nil;
     NSString *dir = @"/Applications";
     for (NSString *key in @[@"default", @"env", @"explicit"]) {
         NSDictionary *opts = config[key];
@@ -47,7 +75,8 @@ static NSDictionary *uninstall_match_receipt(NSString *token, NSString *version,
         found = true;
     }
     if (!found) return nil;
-    return @{@"token":token, @"version":version, @"source":source, @"zap":@(zap),
+    return @{@"token":token, @"tap":tap, @"full_token":full_token,
+             @"version":version, @"source":source, @"zap":@(zap),
              @"receipt":receipt, @"definition":definition, @"config":config ?: @{}};
 }
 
@@ -107,14 +136,17 @@ static NSDictionary *uninstall_cask(NSString *app) {
     return uninstall_find_cask(app, @[@"/opt/homebrew", @"/usr/local"]);
 }
 
-static NSArray<NSString *> *uninstall_brew_args(NSString *token, bool zap) {
-    return zap ? @[@"uninstall", @"--cask", @"--zap", token] : @[@"uninstall", @"--cask", token];
+static NSArray<NSString *> *uninstall_brew_args(NSString *ref, bool zap) {
+    if (!uninstall_cask_ref(ref)) return nil;
+    return zap ? @[@"uninstall", @"--cask", @"--zap", ref] : @[@"uninstall", @"--cask", ref];
 }
 
 static NSString *uninstall_brew_run(NSDictionary *brew, bool zap) {
+    NSArray<NSString *> *args = uninstall_brew_args(brew[@"full_token"], zap);
+    if (!args) return @"Couldn’t verify the Homebrew cask.";
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:brew[@"brew"]];
-    task.arguments = uninstall_brew_args(brew[@"token"], zap);
+    task.arguments = args;
     task.currentDirectoryURL = [NSURL fileURLWithPath:@"/"];
     task.environment = @{@"HOME":NSHomeDirectory(), @"USER":NSUserName(), @"PATH":@"/usr/bin:/bin:/usr/sbin:/sbin",
                          @"HOMEBREW_NO_AUTO_UPDATE":@"1", @"HOMEBREW_NO_AUTOREMOVE":@"1",

@@ -1,0 +1,121 @@
+/// Clock spans (`7am to 1pm`), share of a period (`year percent`), and fixed
+/// UTC offsets (`UTC+4`) used as time zones.
+namespace switchblade
+
+/// The widest offset a fixed zone may name, 18:00, as ISO 8601 libraries bound it.
+priv const DT_MAX_OFFSET_S: i64 = 64_800
+
+@derive(Eq, Copy)
+priv enum DtPeriod { Day, Week, Month, Year }
+
+/// `utc+4`, `gmt-3:30` or `utc+0530` as a fixed zone. An hour of one or two digits, `H:MM`, or four
+/// digits; anything else, or an offset past 18:00, names no zone.
+priv fn dt_fixed_offset_zone(word: str) -> Option<DtZone> {
+    if !word.starts_with("utc") && !word.starts_with("gmt") { return .None }
+    if word.len() < 5 || (word.byte(3) != '+' && word.byte(3) != '-') { return .None }
+    let num = dt_parse_digits(word, 4) ?? return .None
+    let (hours, minutes): (i64, i64) = if num.end == word.len() {
+        match num.digits {
+            1 | 2 => (num.value, 0)
+            4 => (num.value / 100, num.value % 100)
+            _ => return .None
+        }
+    } else {
+        if num.digits > 2 || word.byte(num.end) != ':' || word.len() != num.end + 3 { return .None }
+        (num.value, dt_two_digits(word, num.end + 1) ?? return .None)
+    }
+    let mag = hours * 3600 + minutes * 60
+    if minutes > 59 || mag > DT_MAX_OFFSET_S { return .None }
+    let offset = if word.byte(3) == '-' { 0 - mag } else { mag }
+    .Some(DtZone { name: dt_utc_label(offset), std_offset_s: offset, rule: DtRule.Fixed })
+}
+
+/// `Tokyo (UTC+9)`, or only the offset for a zone that is named by it.
+priv fn dt_zone_label(zone: DtZone, offset_s: i64) -> str {
+    let label = dt_utc_label(offset_s)
+    if zone.name == label { label } else { "${zone.name} ($label)" }
+}
+
+/// Offset past a spoken or written range separator (`to`, `until`, `till`, `-`, `–`) at `at`.
+priv fn dt_range_sep_end(q: str, at: u64) -> Option<u64> {
+    let i = skip_spaces(q, at)
+    let rest = q[i..q.len()]
+    for sep in ["to ", "until ", "till ", "-", "–"] {
+        if rest.starts_with(sep) { return .Some(skip_spaces(q, i + sep.len())) }
+    }
+    .None
+}
+
+/// `8 hours, 30 minutes` for a duration in minutes.
+priv fn dt_minutes_text(total: i64) -> str {
+    let h = total / 60
+    let m = total % 60
+    if h == 0 { return dt_plural(m, "minute", "minutes") }
+    let hours = dt_plural(h, "hour", "hours")
+    if m == 0 { hours } else { "$hours, ${dt_plural(m, "minute", "minutes")}" }
+}
+
+/// Elapsed time between two bare clocks. An end that is not after its start is on the next day.
+priv fn dt_eval_clock_span(raw: str) -> Option<DateTimeAnswer> {
+    let q = dt_suffix(raw, "from ") ?? raw.clone()
+    let start = dt_parse_clock(q) ?? return .None
+    let to_at = dt_range_sep_end(q, start.end) ?? return .None
+    let end = dt_parse_clock(q[to_at..q.len()]) ?? return .None
+    if to_at + end.end != q.len() { return .None }
+    let overnight = end.minutes <= start.minutes
+    let span = end.minutes - start.minutes + (if overnight { 1440 } else { 0 })
+    let mark = if overnight { " +1d" } else { "" }
+    let title = dt_minutes_text(span)
+    .Some(DateTimeAnswer {
+        title: title.clone(),
+        subtitle: "${dt_clock12(start.minutes)}  →  ${dt_clock12(end.minutes)}$mark",
+        copy_text: title,
+        category: "Duration",
+    })
+}
+
+priv fn dt_parse_period_share(q: str) -> Option<DtPeriod> {
+    let sp = find_byte_at(q, ' ', 0) ?? return .None
+    match q[(sp + 1)..q.len()] {
+        "%" | "percent" | "percentage" => ()
+        _ => return .None
+    }
+    match q[0..sp] {
+        "day" => .Some(DtPeriod.Day)
+        "week" => .Some(DtPeriod.Week)
+        "month" => .Some(DtPeriod.Month)
+        "year" => .Some(DtPeriod.Year)
+        _ => .None
+    }
+}
+
+/// First and one-past-last local day of the period that holds `today`; a week starts on Monday.
+priv fn dt_period_bounds(period: DtPeriod, today: i64) -> (i64, i64) {
+    let (y, m, _) = civil_from_days(today)
+    match period {
+        DtPeriod.Day => (today, today + 1),
+        DtPeriod.Week => (dt_week_start(today), dt_week_start(today) + 7),
+        DtPeriod.Month => (days_from_civil(y, m, 1), days_from_civil(y, m, 1) + days_in_month(y, m).to_i64()),
+        DtPeriod.Year => (days_from_civil(y, 1, 1), days_from_civil(y + 1, 1, 1)),
+    }
+}
+
+/// `year percent`, `week percentage`: how much of the current period has passed.
+priv fn dt_eval_period_share(q: str, local_now: i64) -> Option<DateTimeAnswer> {
+    let period = dt_parse_period_share(q) ?? return .None
+    let (first, next) = dt_period_bounds(period, dt_floor_div(local_now, DT_DAY_S))
+    let elapsed = local_now - first * DT_DAY_S
+    let total = (next - first) * DT_DAY_S
+    let title = "${fmt_decimal_trimmed(elapsed.to_f64() * 100.0 / total.to_f64(), 1)}%"
+    let left = total - elapsed
+    let left_text = if left >= DT_DAY_S { dt_days_word(left / DT_DAY_S) } else { dt_duration_hm(left) }
+    let name = match period {
+        DtPeriod.Day => "day", DtPeriod.Week => "week", DtPeriod.Month => "month", DtPeriod.Year => "year",
+    }
+    .Some(DateTimeAnswer { title: title.clone(), subtitle: "of the $name has passed  ·  $left_text left", copy_text: title, category: "Date" })
+}
+
+priv fn dt_eval_phrases(q: str, now_s: i64, local_offset_s: i64) -> Option<DateTimeAnswer> {
+    if dt_eval_clock_span(q) is .Some(a) { return .Some(a) }
+    dt_eval_period_share(q, now_s + local_offset_s)
+}

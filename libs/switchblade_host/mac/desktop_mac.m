@@ -153,6 +153,7 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
         win.movableByWindowBackground = NO;
         desktop_position_panel_on_active_screen(d);
         desktop_ascii_attach(win);
+        desktop_watch_panel_moves(d, win);
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         d->screen_obs = [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
@@ -161,7 +162,6 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
                                     usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
             if (desktop_current() != d || d->headless || !atomic_load(&d->visible)) return;
-            desktop_remember_panel(d, true);
             desktop_position_panel_on_active_screen(d);
             if (d->knobs_want_open && d->knobs_ctrl) {
                 gui2_knobs_set_visible(d->knobs_ctrl, true, launcher_card_screen_rect(d));
@@ -266,7 +266,6 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
             switchblade_summon_keys_on_visible(true);
             desktop_schedule_focus_check(d);
         } else {
-            if (was_vis) desktop_remember_panel(d, false);
             d->focus_check_gen++;
             switchblade_summon_keys_on_visible(false);
             uint64_t gen = ++d->summon_gen;
@@ -367,6 +366,7 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
         @autoreleasepool {
             (void)switchblade_mac_set_menu_bar_visible(host, 0uLL);
             desktop_ascii_detach();
+            desktop_unwatch_panel_moves();
             NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
             if (d->screen_obs) { [nc removeObserver:d->screen_obs]; d->screen_obs = nil; }
             if (d->key_obs) { [nc removeObserver:d->key_obs]; d->key_obs = nil; }

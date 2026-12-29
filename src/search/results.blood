@@ -110,6 +110,7 @@ pub struct RootQueryContext {
     pub dict_loading: bool = false
     pub stock_quote: StockQuote = StockQuote {}
     pub dt_memo: DevToolMemo = DevToolMemo {}
+    pub numbers: NumberStyle = NumberStyle.Plain
     pub crypto_in_flight: bool = false
     pub context_sel: str = ""
     pub oc_sessions: Vec<OpenCodeSession> = []
@@ -313,17 +314,16 @@ priv fn res_collect_inline_answers(
             pinned_inline.push(row_inline(DisplayRowKind.CalendarCreate, "Edit Event Draft", "New Event", cal_strip_trigger(query), subtitle: "Check the title, date and time", uri_key: "calendar:create", sf_symbol: "calendar.badge.plus", prior_cb: 9825))
         }
     }
-    match eval_calc(query) {
-        .Some(ans) => {
+    if ctx.numbers.canonical(query) is .Some(math) {
+        if eval_calc(math) is .Some(ans) {
             let copy_fmt = ans.formatted.clone()
-            pinned_inline.push(row_inline(DisplayRowKind.Calc, ans.formatted, "Calculator", copy_fmt, answer_from: ans.expr, sf_symbol: "equal"))
+            pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Calc, ans.formatted, "Calculator", copy_fmt, answer_from: ans.expr, sf_symbol: "equal"), ctx.numbers))
         }
-        .None => ()
-    }
-    match eval_convert_with(query, rates, default_currency) {
-        .Some(cv) => pinned_inline.push(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, sf_symbol: "arrow.left.arrow.right")),
-        .None => if eval_convert_crypto_status(query, rates, ctx.crypto_in_flight, default_currency) is .Some((cv, code)) {
-            pinned_inline.push(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:$code", sf_symbol: "arrow.left.arrow.right"))
+        match eval_convert_with(math, rates, default_currency) {
+            .Some(cv) => pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, sf_symbol: "arrow.left.arrow.right"), ctx.numbers)),
+            .None => if eval_convert_crypto_status(math, rates, ctx.crypto_in_flight, default_currency) is .Some((cv, code)) {
+                pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:$code", sf_symbol: "arrow.left.arrow.right"), ctx.numbers))
+            }
         }
     }
     match eval_devtools_memo(query, ctx.now_s, ctx.dt_memo) {
@@ -408,10 +408,10 @@ priv fn build_root_rows_borrowed(
     if scope is SearchScope.Root {
         if rates_cashtag(q_trim) is .Some(coin) {
             let cv = crypto_quote(coin, rates, ctx.now_s, ctx.crypto_in_flight)
-            pinned_inline.push(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text,
-                subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:${rates_crypto_code(coin)}", sf_symbol: "chart.line.uptrend.xyaxis"))
+            pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text,
+                subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:${rates_crypto_code(coin)}", sf_symbol: "chart.line.uptrend.xyaxis"), ctx.numbers))
         }
-        if match_quicklink_prefix(quicklinks, query) is .Some(qm) {
+        if match_quicklink_prefix(quicklinks, query) is .Some(qm) && !OverrideStore.is_hidden(overrides, qm.key) {
             emitted_qls.push(qm.id.raw)
             pinned_inline.push(row_from_quicklink_match(qm, 7))
             link_pin_n = 1
@@ -552,8 +552,7 @@ priv fn build_root_rows_borrowed(
     let scan_files = in_files || (overrides.files_in_search && (q_low.len() >= 3 || explicit_file))
     if scan_files {
         let file_cap: u64 = if in_files || explicit_file || catalog_hits == 0 { std.num.max(limit, 24) } else { 24 }
-        let file_ci = file_ignore_ci(ctx.platform)
-        let fres = search_files_two_phase_visible(idx, terms, in_files, catalog_hits, file_cap, overrides.hidden_file_paths, overrides.file_ignore_patterns, file_ci)
+        let fres = search_files_two_phase_visible(idx, terms, in_files, catalog_hits, file_cap, overrides.hidden_file_paths, overrides.file_ignore_patterns, ctx.platform)
         let has_scripts = !in_files && scripts.len() > 0
         let cold_file_state = usage.stats.len() == 0 && usage.affs.len() == 0 && overrides.hidden.len() == 0 && overrides.aliases.len() == 0
         for fh in fres.hits {
@@ -622,6 +621,7 @@ priv fn build_root_rows_borrowed(
             }
         }
     }
+    typed_url_yield_to_names(mut pinned_inline, mut ranked, q_low)
     pinned_inline.truncate(limit - out.len())
     out.append_move(move pinned_inline)
     ranked.truncate(limit - out.len())
@@ -689,10 +689,15 @@ priv fn build_actions_for_row(
             }
             choices
         }
-        DisplayRowKind.Calc => build_calc_root_actions()
+        DisplayRowKind.Calc => {
+            let out = build_calc_root_actions()
+            act_push_use_answer(mut out, row)
+            out
+        }
         DisplayRowKind.Convert => {
             let out: Vec<RowAction> = if row.is_quote_status() { [] } else { build_calc_root_actions() }
             if row.is_crypto_quote() { act_push_refresh(mut out, RowActionKind.RefreshQuote, "Refresh Price") }
+            act_push_use_answer(mut out, row)
             out
         }
         DisplayRowKind.Stock => build_stock_root_actions()
@@ -731,11 +736,7 @@ priv fn build_actions_for_row(
         push_root_bindings(mut base, row, overrides)
         act_mark_group(mut base, g_org)
         let g_hide = base.len()
-        let hide_lbl = match row.kind {
-            DisplayRowKind.App => "Hide Application"
-            DisplayRowKind.Entry => "Exclude from Search"
-            _ => "Hide from Search"
-        }
+        let hide_lbl = if row.kind is DisplayRowKind.App { "Hide Application" } else { "Exclude from Search" }
         base.push(act_make(RowActionKind.HideItem, hide_lbl, "eye.slash", "⌃⌫"))
         if platform.is_macos() && (row.kind is DisplayRowKind.App) && !app_path_is_protected_for_uninstall(row.copy_text, row.title) {
             base.push(act_app_lifecycle_item(AppLifecycleVerb.Uninstall, false))

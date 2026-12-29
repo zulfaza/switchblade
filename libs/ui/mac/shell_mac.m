@@ -3241,10 +3241,12 @@ uint64_t blood_ui_present_frame(
     bool any_active = (flags & 1uLL) != 0;
     uint64_t kind_bits = (flags & 6uLL);
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0;
+    bool prewarm = !offscreen_only && (flags & UI_PRESENT_PREWARM) != 0;
     bool on_main = [NSThread isMainThread];
     bool caller_sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0) && on_main;
 
-    if (!offscreen_only) set_display_link_active(s, any_active);
+    bool presenting = !offscreen_only && !prewarm;
+    if (presenting) set_display_link_active(s, any_active);
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -3260,7 +3262,7 @@ uint64_t blood_ui_present_frame(
     }
 
     bool ov_toggled = false;
-    if (!offscreen_only && !s->headless) {
+    if (presenting && !s->headless) {
         if (on_main) {
             @autoreleasepool {
                 bool want_ov = shell_has_sibling_above_metal(s)
@@ -3274,7 +3276,7 @@ uint64_t blood_ui_present_frame(
 
     bool programmatic_sync = false;
     bool sync_tx = false;
-    if (!offscreen_only && on_main) {
+    if (presenting && on_main) {
         bool pre_show_sync = !s->headless && !atomic_load_explicit(&s->visible, memory_order_acquire);
         bool appkit_resize_tx = s->in_live_resize || s->in_set_frame_size;
         bool want_sync = s->sync_next_present || pre_show_sync || caller_sync_tx || ov_toggled;
@@ -3295,10 +3297,10 @@ uint64_t blood_ui_present_frame(
         clips, clip_n,
         sync_tx,
         side_w,
-        offscreen_only
+        offscreen_only ? UI_METAL_OFFSCREEN : prewarm ? UI_METAL_PREWARM : UI_METAL_WINDOW
     );
 
-    if (!offscreen_only && !s->headless && on_main) {
+    if (presenting && !s->headless && on_main) {
         @autoreleasepool {
             if (programmatic_sync) {
                 // Flush the implicit CATransaction containing both the programmatic window/layer

@@ -154,7 +154,7 @@ test "contextual Cmd+K actions match each unified row kind" {
     let cmd_acts = build_actions_for_row(r_cmd[0], idx, usage, ov, "clip", 1000, Platform.MacOS)
     assert cmd_acts[0].kind is RowActionKind.RunCommand
     assert cmd_acts[cmd_acts.len() - 2].kind is RowActionKind.ConfigureHotkey
-    assert cmd_acts[cmd_acts.len() - 1].kind is RowActionKind.HideItem && cmd_acts[cmd_acts.len() - 1].title == "Hide from Search"
+    assert cmd_acts[cmd_acts.len() - 1].kind is RowActionKind.HideItem && cmd_acts[cmd_acts.len() - 1].title == "Exclude from Search"
     OverrideStore.set_hotkey(mut ov, "cmd:clipboard", 9, 3, "⌘⇧V")
     let bound = build_actions_for_row(r_cmd[0], idx, usage, ov, "clip", 1000, Platform.MacOS)
     assert bound.len() == cmd_acts.len() + 1
@@ -421,13 +421,16 @@ test "a typed address opens as a URL, and words, versions, times, emails and fil
     assert typed_url(" news.example.co.uk/today ") == .Some("https://news.example.co.uk/today")
     assert typed_url("Example.COM:8443/x") == .Some("https://Example.COM:8443/x")
     assert typed_url("docs.rs/serde") == .Some("https://docs.rs/serde")
-    assert typed_url("my-app.vercel.app") == .Some("https://my-app.vercel.app")
+    assert typed_url("https://my-app.vercel.app") == .Some("https://my-app.vercel.app")
+    assert typed_url("my-app.vercel.app/x") == .Some("https://my-app.vercel.app/x") && typed_url("example.org/a") == .Some("https://example.org/a")
     assert typed_url("localhost:3000") == .Some("http://localhost:3000")
     assert typed_url("192.168.1.1") == .Some("http://192.168.1.1")
     for typed in [
         "safari", "example", "e.g.", "3.14", "1.2.3", "300.1.1.1", "v1.2.0", "12:30", "main.rs", "README.md", "launcher.blood", "node.js",
         "Safari.app", "notes.txt", "me@example.com", "example.com and more", "localhost", "foo:bar", "example.com:99999", "-a.com", "a..com",
         "https://", ":3000", "/usr/local/bin", "~/notes.com", "$$btc", "24 * 60",
+        "logo.ai", "notes.org", "configure.in", "Makefile.am", "kernel.cl", "package.info", "read.me", "model.pt", "main.cr",
+        "parser.test.rs", "backup.tar.zip", "README.zh.md", "main.rs:42", "my-app.vercel.app",
     ] {
         assert typed_url(typed) is .None
     }
@@ -444,6 +447,17 @@ test "a typed address is the first result with the web fallbacks below it, and o
     assert acts.len() == 2 && acts[0].title == "Open in Browser" && acts[1].title == "Copy URL"
     let files = build_root_rows(CatalogIndex.demo(), res_fixture_index(), cmds, [], links, [], [], [], UsageStore.new(), OverrideStore.new(), "example.com", SearchScope.Files, ctx)
     assert !files.any(|r: DisplayRow| -> bool { r.url.len() > 0 })
+}
+
+test "a bare host goes below a file or app with that exact name, and an address with a path stays first" {
+    let ctx = RootQueryContext { now_s: 1795608000, limit: 48 }
+    let idx = SearchIndex.from_entries([new_entry_prelowered("example.com", "example.com", IndexDir { path: "/demo", lower: "/demo", disp: "demo" }, true, 1)])
+    let cat = CatalogIndex.parse_tsv("/Applications/Panel.dev.app\t/Applications/Panel.dev.app\t/Applications\tdev.panel\tPanel.dev\t\t\t3\t1\t0\t100\n", "")
+    for (query, key) in [("example.com/a", ""), ("example.net", ""), ("example.com", "file:/demo/example.com"), ("Example.com", "file:/demo/example.com"), ("panel.dev", "app:/Applications/Panel.dev.app")] {
+        let rows = build_root_rows(cat, idx, builtin_commands(), [], [], [], [], [], UsageStore.new(), OverrideStore.new(), query, SearchScope.Root, ctx)
+        let named: u64 = if key.len() > 0 { 1 } else { 0 }
+        assert rows[0].uri_key == key && rows[named].url == "https://$query"
+    }
 }
 
 priv fn res_find(st: LauncherState, key: str) -> Option<u64> {
@@ -473,6 +487,9 @@ test "⌃⌫ hides a command, setting, pane, quicklink or snippet, and Unhide br
             app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CTRL, 100)
             assert at is .Some && OverrideStore.is_hidden(st.overrides, key) && st.query == query && res_find(st, key) is .None
         }
+        app_set_query_plain(mut st, "board roadmap")
+        app_refresh_results(mut st, mut vs, host)
+        assert res_find(st, "ql:board") is .None && !st.rows.any(|r: DisplayRow| -> bool { r.url.contains("example.com/roadmap") })
         let _ = OverrideStore.unhide_all(mut st.overrides)
         for (query, key) in cases {
             app_set_query_plain(mut st, query)
@@ -516,5 +533,76 @@ test "A category name lists the whole category in its own section and leaves the
             app_refresh_results(mut st, mut vs, host)
             assert !st.rows.any(|r: DisplayRow| -> bool { r.category is .Some }) && st.rows.len() <= MAX_RESULTS
         }
+    }
+}
+
+priv fn nf_answer(query: str, format: NumberFormat, marks: str) -> Option<DisplayRow> {
+    let ctx = RootQueryContext { now_s: 1795608000, limit: 12, numbers: format.style(marks) }
+    let rows = build_root_rows(
+        CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [],
+        UsageStore.new(), OverrideStore.new(), query, SearchScope.Root, ctx,
+    )
+    for r in rows {
+        if r.kind is DisplayRowKind.Calc || r.kind is DisplayRowKind.Convert { return .Some(r.clone()) }
+    } else { .None }
+}
+
+priv fn nf_line(query: str, format: NumberFormat, marks: str) -> str {
+    match nf_answer(query, format, marks) {
+        .Some(r) => "${r.answer_from} | ${r.title} | ${r.copy_text}"
+        .None => ""
+    }
+}
+
+priv fn nf_shows(query: str, marks: str, title: str, copy: str) -> bool {
+    match nf_answer(query, NumberFormat.System, marks) {
+        .Some(r) => r.title == title && r.copy_text == copy
+        .None => false
+    }
+}
+
+test "Number Format reads and shows calculator numbers in the marks of the region" {
+    let german = ",\t.\t0"
+    assert nf_shows("1.234,56 * 2", german, "2.469,12", "2469,12")
+    assert nf_shows("2,3 + 1,5", german, "3,8", "3,8")
+    assert nf_shows("max(2,5; 3)", german, "3", "3")
+    assert nf_shows("max(2, 3)", german, "3", "3")
+    assert nf_shows("average of 10; 20; 30", german, "20", "20")
+    assert nf_shows(",5 + 1", german, "1,5", "1,5")
+    assert nf_shows("1.500.000 m in km", german, "1.500 km", "1500")
+    assert nf_line("max(2,5; 3)", NumberFormat.System, german) == "max(2,5; 3) | 3 | 3"
+
+    for unclear in ["1.5 + 1", "12.34 * 2", "1,2,3 + 1", "1,234.5 + 1", "1.23.456,7 + 1"] {
+        assert nf_answer(unclear, NumberFormat.System, german) is .None
+    }
+
+    let french = ",\t\u{202f}\t0"
+    assert nf_shows("1\u{a0}234,5 * 2", french, "2\u{202f}469", "2469")
+    assert nf_shows("1.5 + 1", french, "2,5", "2,5")
+    let swiss = ".\t’\t0"
+    assert nf_shows("1’234.5 * 2", swiss, "2’469", "2469")
+    let indian = ".\t,\t2"
+    assert nf_shows("1234567 * 10", indian, "1,23,45,670", "12345670")
+    assert nf_shows("1,00,000 + 1", indian, "1,00,001", "100001")
+}
+
+test "Number Format keeps the plain look by default and falls back to English marks" {
+    assert OverrideStore.new().number_format == NumberFormat.Plain
+    assert nf_line("1234567 * 2", NumberFormat.Plain, ",\t.\t0") == "1234567 * 2 | 2469134 | 2469134"
+    assert nf_line("1234567.5 * 2 + 0.25", NumberFormat.English, ",\t.\t0") == "1234567.5 * 2 + 0.25 | 2,469,135.25 | 2469135.25"
+    for marks in ["", "٫\t٬\t0", ",\t,\t0", "nonsense"] {
+        assert nf_shows("1000 * 2", marks, "2,000", "2000")
+    }
+}
+
+test "Number Format leaves dates, clocks, versions, hashes and plain words alone" {
+    let german = NumberFormat.System.style(",\t.\t0")
+    for kept in ["Rate · 2026-12-11", "14:30:05.125", "17.2.26", "0x1000", "0b110000", "Friday"] {
+        assert german.localized(kept, group: true) == kept
+    }
+    assert german.canonical("17.2.26 + 3") == Option<str>.Some("17.2.26 + 3")
+    assert german.canonical("10:30:05.125") == Option<str>.Some("10:30:05.125")
+    for query in ["safari", "1password", "3.14.2", "7zip", "iphone 15 pro", "héllo wörld", "2.0", "à la carte, s'il vous plaît"] {
+        assert nf_answer(query, NumberFormat.System, ",\t.\t0") is .None
     }
 }
