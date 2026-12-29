@@ -131,6 +131,20 @@ pub fn WinLayoutTally.plus(a: WinLayoutTally, b: WinLayoutTally) -> WinLayoutTal
     }
 }
 
+/// `a` without the counts of `part`, which `a` includes.
+@budget(max_heap_allocs: 0)
+pub fn WinLayoutTally.minus(a: WinLayoutTally, part: WinLayoutTally) -> WinLayoutTally {
+    WinLayoutTally {
+        moved: a.moved - part.moved, unchanged: a.unchanged - part.unchanged, missing: a.missing - part.missing,
+        fixed: a.fixed - part.fixed, failed: a.failed - part.failed, away: a.away - part.away,
+    }
+}
+
+pub struct WinLayoutPlanOptions {
+    /// Plan only the windows of this lowercase bundle.
+    pub only: Option<str> = .None
+}
+
 pub enum WinLayoutApplyPlan {
     /// `absent` names the lowercase bundle of each app without a window here; `tally.missing` counts them.
     Ready { moves: Vec<WinLayoutMove>, tally: WinLayoutTally, absent: Vec<str> },
@@ -600,9 +614,16 @@ pub fn WindowLayoutsStore.decode_tsv(raw: str) -> WindowLayoutsStore {
     store
 }
 
-/// The connected display of `slot`: by identity, or by index for a slot saved without one.
-priv fn win_layout_display_for(slot: WinLayoutSlot, displays: Vec<WinDisplay>) -> Option<u64> {
-    if slot.display is .Some(want) {
+priv fn win_layout_has_display(slot: WinLayoutSlot, displays: Vec<WinDisplay>) -> bool {
+    if slot.display is .None { return false }
+    for d in displays { if d.id == slot.display { return true } }
+    false
+}
+
+/// The connected display of `slot`: by identity, or by index for a slot saved without one and for a
+/// layout whose displays are all unknown here (`by_id` off).
+priv fn win_layout_display_for(slot: WinLayoutSlot, displays: Vec<WinDisplay>, by_id: bool) -> Option<u64> {
+    if by_id && slot.display is .Some(want) {
         for i: u64 in 0..displays.len() { if displays[i].id == Option<WinDisplayId>.Some(want) { return .Some(i) } }
         return .None
     }
@@ -628,12 +649,14 @@ priv fn win_layout_front_window(layout: SavedWindowLayout, snap: WinLayoutSnapsh
     if ord < wins.len() { .Some(wins[ord].clone()) } else { .None }
 }
 
-/// Resolve `layout` against a live `snap`. A slot whose display is not connected is skipped. Refuses
-/// the whole apply on ambiguity (empty bundle, duplicate slot, or ambiguous live bundle), and on a
-/// display-count mismatch when the layout has no display identities. Never opens or closes apps.
-priv fn win_layout_plan_apply(layout: SavedWindowLayout, snap: WinLayoutSnapshot) -> WinLayoutApplyPlan {
+/// Resolve `layout` against a live `snap`. A slot whose display is not connected is skipped; when none
+/// of the saved displays is connected, the display index decides. Refuses the whole apply on ambiguity
+/// (empty bundle, duplicate slot, or ambiguous live bundle), and on a display-count mismatch when an
+/// index decides. Never opens or closes apps.
+priv fn win_layout_plan_apply(layout: SavedWindowLayout, snap: WinLayoutSnapshot, opts: WinLayoutPlanOptions = WinLayoutPlanOptions {}) -> WinLayoutApplyPlan {
     let cur_d = snap.displays.len()
-    let by_index = for s in layout.slots { if s.display is .None { break true } } else { false }
+    let by_id = for s in layout.slots { if win_layout_has_display(s, snap.displays) { break true } } else { false }
+    let by_index = !by_id || (for s in layout.slots { if s.display is .None { break true } } else { false })
     if by_index && layout.display_count != cur_d {
         return .DisplayMismatch { saved: layout.display_count, current: cur_d }
     }
@@ -641,6 +664,7 @@ priv fn win_layout_plan_apply(layout: SavedWindowLayout, snap: WinLayoutSnapshot
     let seen_slots: Vec<WinLayoutSlot> = []
     let ambig_count: u64 = 0
     for s in layout.slots {
+        if opts.only is .Some(only) && std.text.lower(s.bundle) != only { continue }
         if s.bundle.len() == 0 {
             ambig_count = ambig_count + 1
             continue
@@ -659,7 +683,7 @@ priv fn win_layout_plan_apply(layout: SavedWindowLayout, snap: WinLayoutSnapshot
     let tally = WinLayoutTally {}
     let absent: Vec<str> = []
     for s in seen_slots {
-        let di = win_layout_display_for(s, snap.displays) ?? { tally.away = tally.away + 1; continue }
+        let di = win_layout_display_for(s, snap.displays, by_id) ?? { tally.away = tally.away + 1; continue }
         let bkey = std.text.lower(s.bundle)
         let wins = wl_windows_of(snap, bkey)
         if s.ordinal >= wins.len() {
