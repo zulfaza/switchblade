@@ -28,6 +28,7 @@
 #include "scripts_mac.m"
 #include "update_mac.m"
 #include "http_mac.m"
+#include "app_folders_mac.m"
 #include "sys_mac.m"
 #include "sys_media_mac.m"
 #include "sys_schedule_mac.m"
