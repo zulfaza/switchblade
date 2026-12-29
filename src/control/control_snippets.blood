@@ -8,6 +8,8 @@ priv struct CtlSnippetMutation {
     reply: str = ""
     next: SnippetStore = SnippetStore.new()
     select_id: Option<SnippetId> = Option<SnippetId>.None
+    /// The usage key of a removed snippet.
+    removed: Option<str> = Option<str>.None
 }
 
 priv struct CtlSnippetEdit {
@@ -16,11 +18,14 @@ priv struct CtlSnippetEdit {
     home: str
     persist: bool
     usage: SnippetUsage = SnippetUsage {}
+    /// Reply without the text of a stored snippet.
+    redact: bool = false
 }
 
 priv fn ctl_mutate_snippets(move store: SnippetStore, edit: CtlSnippetEdit) -> CtlSnippetMutation needs { Store, std.sys.Fs } {
     let req = edit.req
     let change = SnippetChange.Append
+    let removed: Option<str> = .None
     let (select_id, reply) = match edit.op {
         ControlOp.SnippetsAdd => {
             let content = json_str(req, "content")
@@ -77,7 +82,7 @@ priv fn ctl_mutate_snippets(move store: SnippetStore, edit: CtlSnippetEdit) -> C
                 store.items[index].meta.output = SnippetOutput.parse(value) ?? return CtlSnippetMutation { reply: ctl_err_json(SNIPPET_OUTPUT_USAGE) }
             }
             change = SnippetChange.Replace { index }
-            (Option<SnippetId>.Some(id), ctl_ok_saved_snippet(store, edit.usage, id))
+            (Option<SnippetId>.Some(id), if edit.redact { ctl_ok_json("{\"saved\":true}") } else { ctl_ok_saved_snippet(store, edit.usage, id) })
         }
         ControlOp.SnippetsRemove => {
             let kw = json_trimmed(req, "keyword")
@@ -88,6 +93,7 @@ priv fn ctl_mutate_snippets(move store: SnippetStore, edit: CtlSnippetEdit) -> C
             }
             let index = SnippetStore.index_of(store, id) ?? return CtlSnippetMutation { reply: ctl_err_json("snippet not found: $kw") }
             change = SnippetChange.Remove { index }
+            removed = .Some(snippet_key(store.items[index]))
             let _ = SnippetStore.delete(mut store, id)
             (Option<SnippetId>.None, ctl_ok_json("{\"removed\":${jstr(kw)}}"))
         }
@@ -96,15 +102,20 @@ priv fn ctl_mutate_snippets(move store: SnippetStore, edit: CtlSnippetEdit) -> C
     if edit.persist && !save_snippet_change(edit.home, mut store, change) {
         return CtlSnippetMutation { reply: ctl_err_json("failed to persist snippets") }
     }
-    CtlSnippetMutation { ok: true, reply, next: store, select_id }
+    CtlSnippetMutation { ok: true, reply, next: store, select_id, removed }
 }
 
 /// The options before the first positional argument: `--tags LIST`, `--enable`, `--disable`, `--pin`,
-/// `--unpin`, `--output plain|markdown`. Everything from that argument on stays literal, so a snippet body can hold flags.
+/// `--unpin`, `--output plain|markdown`. Everything from that argument on stays literal, so a snippet body
+/// can hold flags; `--` ends the options, so a keyword can start with `--`.
 priv fn cli_snippet_options(args: Vec<str>) -> Result<(CtlSnippetSetArgs, Vec<str>), str> {
     let out = CtlSnippetSetArgs { keyword: "" }
     let i: u64 = 0
     while i < args.len() && args[i].starts_with("--") {
+        if args[i] == "--" {
+            i = i + 1
+            break
+        }
         match args[i] {
             "--tags" => {
                 if i + 1 >= args.len() { return .Err("switchblade: --tags needs a value") }
