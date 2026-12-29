@@ -744,3 +744,54 @@ test "dispatch enforces ClipPaste user gesture, ShellOpenUrl schemes, and Random
         assert some_rand is .Bytes(bs) && bs.len() == 16
     }
 }
+
+test "dispatch gates the calendar, the frontmost app, the selection and app launches" {
+    provide { Entropy.Deterministic } {
+        let turn = TurnInput {
+            frontmost: .Some(plugin.AppInfo { bundle_id: "com.example.editor", name: "Editor" }),
+            selected_text: "picked",
+            ..sample_turn()
+        }
+        let day = plugin.CalendarQuery { from_s: 1_800_000_000, to_s: 1_800_086_400 }
+        let calls: Vec<plugin.HostCall> = [
+            .SystemFrontmostApp, .SystemSelectedText, .SystemOpenApp { bundle_id: "com.example.editor" },
+            .CalendarList, .CalendarEvents(day.clone()),
+        ]
+        let .Ok(plain) = spawn_minimal(plugin.Grants {}, PluginKv.new()) else { assert false; return }
+        let refused = TurnOutcome { dirty: false, effects: [], pending_events: [] }
+        for call in calls {
+            assert dispatch_host_call(mut plain, call, turn, true, mut refused) is .Err(e) && e.kind is .Denied
+        }
+        assert refused.effects.is_empty() && plain.in_flight_count() == 0
+
+        let grants = plugin.Grants {
+            selection: true, calendar: true, frontmost_app: true, open_apps: ["com.example.editor"],
+        }
+        let .Ok(inst) = spawn_minimal(grants, PluginKv.new()) else { assert false; return }
+        let outcome = TurnOutcome { dirty: false, effects: [], pending_events: [] }
+        assert dispatch_host_call(mut inst, .SystemFrontmostApp, turn, false, mut outcome) == .OptApp(turn.frontmost.clone())
+        assert dispatch_host_call(mut inst, .SystemSelectedText, turn, false, mut outcome) is .Err(e) && e.kind is .Denied
+        assert dispatch_host_call(mut inst, .SystemSelectedText, turn, true, mut outcome) == .OptText(.Some("picked"))
+        assert dispatch_host_call(mut inst, .SystemSelectedText, sample_turn(), true, mut outcome) == .OptText(.None)
+
+        assert dispatch_host_call(mut inst, .SystemOpenApp { bundle_id: "com.example.editor" }, turn, false, mut outcome) is .Err(_)
+        assert dispatch_host_call(mut inst, .SystemOpenApp { bundle_id: "com.example.other" }, turn, true, mut outcome) is .Err(_)
+        assert dispatch_host_call(mut inst, .SystemOpenApp { bundle_id: "com.example.editor" }, turn, true, mut outcome) is .Ok
+        assert outcome.effects == [.OpenApp { bundle_id: "com.example.editor" }]
+
+        let too_long = plugin.CalendarQuery { to_s: day.from_s + plugin.MAX_CALENDAR_SPAN_S + 1, ..day.clone() }
+        assert dispatch_host_call(mut inst, .CalendarEvents(too_long), turn, true, mut outcome) is .Err(e) && e.kind is .InvalidInput
+        let .Req(first) = dispatch_host_call(mut inst, .CalendarList, turn, false, mut outcome) else { assert false; return }
+        assert outcome.effects[1] == .CalendarRead { req_id: first, read: .Calendars, may_prompt: false }
+        for _ in 1..plugin.MAX_CALENDAR_IN_FLIGHT {
+            assert dispatch_host_call(mut inst, .CalendarEvents(day.clone()), turn, true, mut outcome) is .Req(_)
+        }
+        assert dispatch_host_call(mut inst, .CalendarList, turn, true, mut outcome) is .Err(e) && e.kind is .RateLimited
+
+        assert inst.in_flight_count() == plugin.MAX_CALENDAR_IN_FLIGHT
+        assert inst.send_event(.CalendarsDone { id: first, result: .Ok([]) }, turn) is .Ok(_)
+        assert inst.in_flight_count() == plugin.MAX_CALENDAR_IN_FLIGHT - 1
+        inst.close()
+        assert inst.in_flight_count() == 0
+    }
+}

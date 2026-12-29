@@ -52,6 +52,8 @@ pub struct TurnInput {
     pub mono_ms: u64
     pub clipboard_text: str = ""
     pub clipboard_html: str = ""
+    pub frontmost: Option<plugin.AppInfo> = .None
+    pub selected_text: str = ""
 }
 
 /// Validated outbound HTTP request ready for the embedding host to execute.
@@ -66,6 +68,13 @@ pub struct OutboundHttp {
     pub timeout_ms: u32
 }
 
+/// What one calendar request reads.
+@derive(Eq)
+pub enum CalendarRead {
+    Calendars
+    Events(plugin.CalendarQuery)
+}
+
 /// Side effect emitted by a plugin during `spawn` or `send_event`.
 @derive(Eq)
 pub enum Effect {
@@ -75,6 +84,9 @@ pub enum Effect {
     ClipPaste { req_id: plugin.ReqId, clip: plugin.Clip, hide: bool }
     Toast { message: str }
     OpenUrl { url: str }
+    /// `may_prompt` is true only during a user gesture: the system may then ask for permission.
+    CalendarRead { req_id: plugin.ReqId, read: CalendarRead, may_prompt: bool }
+    OpenApp { bundle_id: str }
     ClosePanel
     StoreDirty
     SecretsDirty
@@ -102,6 +114,7 @@ pub struct PluginInstance {
     priv logs: LogRing
     priv next_req_id: u64
     priv in_flight_http: Vec<u64>
+    priv in_flight_calendar: Vec<u64>
     priv trapped: bool
     priv last_trap: Option<plugin.TrapInfo>
     priv closed: bool
@@ -225,6 +238,7 @@ pub fn PluginInstance.spawn(
         logs: LogRing.new(),
         next_req_id: 1,
         in_flight_http: [],
+        in_flight_calendar: [],
         trapped: false,
         last_trap: .None,
         closed: false,
@@ -292,8 +306,8 @@ pub fn PluginInstance.spawn(
 }
 
 /// Deliver a single `Event` to `plugin_update`.
-/// Suppresses stale or cancelled `HttpHead`, `Chunk`, and `HttpDone` events whose request ID is
-/// not currently in flight. On trap or error return, zeros guest memory and marks `inst` trapped.
+/// Suppresses stale or cancelled HTTP and calendar events whose request ID is not currently in
+/// flight. On trap or error return, zeros guest memory and marks `inst` trapped.
 pub fn PluginInstance.send_event(
     mut inst: PluginInstance,
     event: plugin.Event,
@@ -304,17 +318,22 @@ pub fn PluginInstance.send_event(
     }
     match event {
         .HttpHead { id, .. } => {
-            if !has_in_flight_http(inst, id.raw) {
+            if !inst.in_flight_http.contains(id.raw) {
                 return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
             }
         },
         .Chunk { id, .. } => {
-            if !has_in_flight_http(inst, id.raw) {
+            if !inst.in_flight_http.contains(id.raw) {
                 return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
             }
         },
         .HttpDone { id, .. } => {
-            if !remove_in_flight_http(mut inst, id.raw) {
+            if !remove_in_flight(mut inst.in_flight_http, id.raw) {
+                return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
+            }
+        },
+        .CalendarsDone { id, .. } | .CalendarEventsDone { id, .. } => {
+            if !remove_in_flight(mut inst.in_flight_calendar, id.raw) {
                 return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
             }
         },
@@ -398,11 +417,12 @@ pub fn PluginInstance.render_view(
     .Ok(plugin.sanitize_view(decoded))
 }
 
-/// Close the instance, cancelling timers and in-flight HTTP tracking, clearing scratch buffers,
+/// Close the instance, cancelling timers and in-flight request tracking, clearing scratch buffers,
 /// and zeroing every byte of guest linear memory.
 pub fn PluginInstance.close(mut inst: PluginInstance) {
     inst.timers.clear()
     inst.in_flight_http.clear()
+    inst.in_flight_calendar.clear()
     inst.cur_input.clear()
     inst.cur_output.clear()
     inst.last_reply.clear()
@@ -430,9 +450,9 @@ pub fn PluginInstance.last_trap(inst: PluginInstance) -> Option<plugin.TrapInfo>
     inst.last_trap.clone()
 }
 
-/// Return the number of currently in-flight HTTP requests.
+/// Return the number of currently in-flight HTTP and calendar requests.
 pub fn PluginInstance.in_flight_count(inst: PluginInstance) -> u64 {
-    inst.in_flight_http.len()
+    inst.in_flight_http.len() + inst.in_flight_calendar.len()
 }
 
 /// Serialize the plugin's key-value store as lowercase hex-encoded CBOR.

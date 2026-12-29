@@ -14,29 +14,10 @@ priv fn allocate_req_id(mut inst: PluginInstance) -> plugin.ReqId {
     id
 }
 
-priv fn has_in_flight_http(inst: PluginInstance, raw_id: u64) -> bool {
-    for i in 0..inst.in_flight_http.len() {
-        if inst.in_flight_http[i] == raw_id {
-            return true
-        }
-    }
-    false
-}
-
-priv fn remove_in_flight_http(mut inst: PluginInstance, raw_id: u64) -> bool {
-    let kept: Vec<u64> = Vec.with_capacity<u64>(inst.in_flight_http.len())
-    let removed: bool = false
-    for i in 0..inst.in_flight_http.len() {
-        let current: u64 = inst.in_flight_http[i]
-        if current == raw_id {
-            removed = true
-        } else {
-            kept.push(current)
-        }
-    }
-    if removed {
-        inst.in_flight_http = move kept
-    }
+priv fn remove_in_flight(mut in_flight: Vec<u64>, raw_id: u64) -> bool {
+    let kept = [id for id in in_flight if id != raw_id]
+    let removed = kept.len() != in_flight.len()
+    in_flight = move kept
     removed
 }
 
@@ -135,6 +116,43 @@ priv fn dispatch_http_send(
     .Req(req_id)
 }
 
+priv fn dispatch_selected_text(inst: PluginInstance, turn: TurnInput, user_gesture: bool) -> plugin.HostReply {
+    if !inst.grants.selection { return err_reply(.Denied, "selection capability not granted") }
+    if !user_gesture { return err_reply(.Denied, "reading the selection requires a user gesture") }
+    if turn.selected_text.is_empty() { return .OptText(.None) }
+    .OptText(.Some(truncate_utf8(turn.selected_text, plugin.MAX_SELECTION_BYTES)))
+}
+
+priv fn dispatch_open_app(
+    inst: PluginInstance,
+    bundle_id: str,
+    user_gesture: bool,
+    mut outcome: TurnOutcome,
+) -> plugin.HostReply {
+    if !inst.grants.open_apps.contains(bundle_id) {
+        return err_reply(.Denied, "bundle identifier is not in open_apps")
+    }
+    if !user_gesture { return err_reply(.Denied, "opening an app requires a user gesture") }
+    outcome.effects.push(.OpenApp { bundle_id: bundle_id.clone() })
+    .Ok
+}
+
+priv fn dispatch_calendar_read(
+    mut inst: PluginInstance,
+    move read: CalendarRead,
+    user_gesture: bool,
+    mut outcome: TurnOutcome,
+) -> plugin.HostReply {
+    if !inst.grants.calendar { return err_reply(.Denied, "calendar capability not granted") }
+    if inst.in_flight_calendar.len() >= plugin.MAX_CALENDAR_IN_FLIGHT {
+        return err_reply(.RateLimited, "too many in-flight calendar requests (max ${plugin.MAX_CALENDAR_IN_FLIGHT})")
+    }
+    let req_id = allocate_req_id(mut inst)
+    inst.in_flight_calendar.push(req_id.raw)
+    outcome.effects.push(.CalendarRead { req_id: req_id, read: move read, may_prompt: user_gesture })
+    .Req(req_id)
+}
+
 /// Execute a decoded `HostCall` against `inst`, enforcing capability grants and recording effects.
 priv fn dispatch_host_call(
     mut inst: PluginInstance,
@@ -146,7 +164,7 @@ priv fn dispatch_host_call(
     match call {
         .HttpSend(request) => dispatch_http_send(mut inst, request, mut outcome),
         .HttpCancel(req_id) => {
-            if remove_in_flight_http(mut inst, req_id.raw) {
+            if remove_in_flight(mut inst.in_flight_http, req_id.raw) {
                 outcome.effects.push(.HttpCancel(req_id))
             }
             .Ok
@@ -345,6 +363,21 @@ priv fn dispatch_host_call(
                 },
                 .Err(error) => .Err(move error),
             }
+        },
+        .SystemFrontmostApp => {
+            if !inst.grants.frontmost_app {
+                return err_reply(.Denied, "frontmost_app capability not granted")
+            }
+            .OptApp(turn.frontmost.clone())
+        },
+        .SystemSelectedText => dispatch_selected_text(inst, turn, user_gesture),
+        .SystemOpenApp { bundle_id } => dispatch_open_app(inst, bundle_id, user_gesture, mut outcome),
+        .CalendarList => dispatch_calendar_read(mut inst, .Calendars, user_gesture, mut outcome),
+        .CalendarEvents(query) => {
+            if inst.grants.calendar && !plugin.calendar_query_valid(query) {
+                return err_reply(.InvalidInput, "calendar query is outside the documented limits")
+            }
+            dispatch_calendar_read(mut inst, .Events(query.clone()), user_gesture, mut outcome)
         },
     }
 }
