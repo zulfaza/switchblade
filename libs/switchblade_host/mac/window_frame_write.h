@@ -101,26 +101,37 @@ static inline bool sb_win_same_display(CGRect cur, CGRect dst, const CGRect *dis
     return true;
 }
 
-// Chooses the AX write order for moving cur -> dst.
-// - Cross-display moves write size first so shrinking prevents destination-edge clamping.
-// - Same-display moves prefer whichever intermediate rect fits inside the display (so right-half ->
-//   maximize moves to x=0 before growing instead of clamping width at the right edge, and
-//   maximize -> right-half shrinks before moving right). Ties write position first when growing.
-static inline SbWinWriteOrder sb_win_frame_write_order(CGRect cur, CGRect dst,
-                                                       bool same_display, CGRect display) {
-    if (!same_display) return SB_WIN_WRITE_SIZE_FIRST;
-    if (!CGRectIsEmpty(display)) {
-        CGRect bounds = CGRectInset(display, -1.0, -1.0);
+// Chooses the AX write order for moving cur -> dst across src_display -> dst_display.
+// Prefers whichever intermediate rect fits inside its display so a growing move (including
+// cross-display Next Display onto a larger monitor) is not clamped on the source display before
+// moving, and a shrinking move does not hit the destination edge. When neither intermediate fits
+// across displays (mixed-axis), writes size first so the caller can pre-shrink to min(cur, dst).
+static inline SbWinWriteOrder sb_win_frame_write_order_for_displays(
+    CGRect cur, CGRect dst, CGRect src_display, CGRect dst_display) {
+    bool has_src = !CGRectIsEmpty(src_display);
+    bool has_dst = !CGRectIsEmpty(dst_display);
+    if (has_src && has_dst) {
         CGRect after_pos = CGRectMake(dst.origin.x, dst.origin.y, cur.size.width, cur.size.height);
         CGRect after_size = CGRectMake(cur.origin.x, cur.origin.y, dst.size.width, dst.size.height);
-        bool pos_fits = CGRectContainsRect(bounds, after_pos);
-        bool size_fits = CGRectContainsRect(bounds, after_size);
+        bool pos_fits = CGRectContainsRect(CGRectInset(dst_display, -1.0, -1.0), after_pos);
+        bool size_fits = CGRectContainsRect(CGRectInset(src_display, -1.0, -1.0), after_size);
         if (pos_fits != size_fits) {
             return pos_fits ? SB_WIN_WRITE_POS_FIRST : SB_WIN_WRITE_SIZE_FIRST;
         }
+        if (!pos_fits && !size_fits && !CGRectEqualToRect(src_display, dst_display)) {
+            return SB_WIN_WRITE_SIZE_FIRST;
+        }
     }
     bool growing = (dst.size.width > cur.size.width) || (dst.size.height > cur.size.height);
+    bool shrinking = (dst.size.width < cur.size.width) || (dst.size.height < cur.size.height);
+    if ((!has_src || !has_dst) && shrinking) return SB_WIN_WRITE_SIZE_FIRST;
     return growing ? SB_WIN_WRITE_POS_FIRST : SB_WIN_WRITE_SIZE_FIRST;
+}
+
+static inline SbWinWriteOrder sb_win_frame_write_order(CGRect cur, CGRect dst,
+                                                       bool same_display, CGRect display) {
+    CGRect d = same_display ? display : CGRectZero;
+    return sb_win_frame_write_order_for_displays(cur, dst, d, d);
 }
 
 // Places a side of length got where the target span (at, len) sits in the visible span (lo, span):
@@ -166,11 +177,14 @@ static inline bool sb_win_leave_fullscreen(const SbWinFullscreenIo *io) {
 
 // Applies dst using io, temporarily clearing AXEnhancedUserInterface when enabled (and restoring it
 // immediately after) so Electron/Chromium and AppKit do not drop or coalesce the second attribute
-// write. Reads the frame back once and performs a single follow-up write if either attribute is
-// still off by more than SB_WIN_FRAME_TOL_PT. A window that refuses the size (its own minimum, maximum
-// or step) then moves to where dst sits in visible; an empty visible keeps the origin of dst.
-static inline bool sb_win_apply_frame(const SbWinFrameIo *io, CGRect dst,
-                                      const CGRect *displays, size_t display_count, CGRect visible) {
+// write. When revert_on_fail is true and a write fails after reading the initial frame, undoes any
+// succeeded writes in reverse order. Reads the frame back once and performs a single follow-up
+// write if either attribute is still off by more than SB_WIN_FRAME_TOL_PT. A window that refuses the
+// size (its own minimum, maximum or step) then moves to where dst sits in visible, unless the writes
+// were undone; an empty visible keeps the origin of dst.
+static inline bool sb_win_apply_frame_mode(const SbWinFrameIo *io, CGRect dst,
+                                           const CGRect *displays, size_t display_count,
+                                           CGRect visible, bool revert_on_fail) {
     if (!io || !io->set_pos || !io->set_size) return false;
     CGPoint pt = dst.origin;
     CGSize sz = dst.size;
@@ -178,11 +192,17 @@ static inline bool sb_win_apply_frame(const SbWinFrameIo *io, CGRect dst,
     SbWinWriteOrder order = SB_WIN_WRITE_SIZE_FIRST;
     CGPoint cur_pt = CGPointZero;
     CGSize cur_sz = CGSizeZero;
+    bool has_cur = false;
+    bool same = false;
     if (io->read_frame && io->read_frame(io->ctx, &cur_pt, &cur_sz)) {
+        has_cur = true;
         CGRect cur = CGRectMake(cur_pt.x, cur_pt.y, cur_sz.width, cur_sz.height);
-        CGRect disp = CGRectZero;
-        bool same = sb_win_same_display(cur, dst, displays, display_count, &disp);
-        order = sb_win_frame_write_order(cur, dst, same, disp);
+        size_t src_i = sb_win_display_index(cur, displays, display_count);
+        size_t dst_i = sb_win_display_index(dst, displays, display_count);
+        CGRect src_d = (src_i != SIZE_MAX) ? displays[src_i] : CGRectZero;
+        CGRect dst_d = (dst_i != SIZE_MAX) ? displays[dst_i] : CGRectZero;
+        same = (src_i != SIZE_MAX && src_i == dst_i);
+        order = sb_win_frame_write_order_for_displays(cur, dst, src_d, dst_d);
     }
 
     bool restore_eui = false;
@@ -190,18 +210,46 @@ static inline bool sb_win_apply_frame(const SbWinFrameIo *io, CGRect dst,
         restore_eui = io->set_enhanced_ui(io->ctx, false);
     }
 
+    bool ok = false;
     bool pos_ok = false;
-    bool sz_ok = false;
+    bool pos_changed = false;
+    bool sz_changed = false;
     if (order == SB_WIN_WRITE_POS_FIRST) {
-        (void)io->set_pos(io->ctx, pt);
-        sz_ok = io->set_size(io->ctx, sz);
-        pos_ok = io->set_pos(io->ctx, pt);
+        pos_changed = io->set_pos(io->ctx, pt);
+        bool sz_ok = io->set_size(io->ctx, sz);
+        sz_changed = sz_ok;
+        if (sz_ok || !revert_on_fail) {
+            pos_ok = io->set_pos(io->ctx, pt);
+            pos_changed = pos_changed || pos_ok;
+            ok = sz_ok && pos_ok;
+        }
     } else {
-        (void)io->set_size(io->ctx, sz);
+        // Across displays, pre-shrink only the shrinking axis so a mixed-axis move does not send
+        // the full target size while still on the source display (where apps may clamp and then
+        // ignore a duplicate request for dst.size after the move).
+        CGSize first_sz = sz;
+        if (has_cur && !same && cur_sz.width > 0.0 && cur_sz.height > 0.0) {
+            first_sz = CGSizeMake(fmin(cur_sz.width, sz.width), fmin(cur_sz.height, sz.height));
+        }
+        sz_changed = io->set_size(io->ctx, first_sz);
         pos_ok = io->set_pos(io->ctx, pt);
-        sz_ok = io->set_size(io->ctx, sz);
+        pos_changed = pos_ok;
+        if (pos_ok || !revert_on_fail) {
+            bool sz_ok = io->set_size(io->ctx, sz);
+            sz_changed = sz_changed || sz_ok;
+            ok = pos_ok && sz_ok;
+        }
     }
-    bool ok = pos_ok && sz_ok;
+
+    if (!ok && revert_on_fail && has_cur) {
+        if (order == SB_WIN_WRITE_POS_FIRST) {
+            if (sz_changed) (void)io->set_size(io->ctx, cur_sz);
+            if (pos_changed) (void)io->set_pos(io->ctx, cur_pt);
+        } else {
+            if (pos_changed) (void)io->set_pos(io->ctx, cur_pt);
+            if (sz_changed) (void)io->set_size(io->ctx, cur_sz);
+        }
+    }
 
     CGPoint got_pt = CGPointZero;
     CGSize got_sz = CGSizeZero;
@@ -222,7 +270,7 @@ static inline bool sb_win_apply_frame(const SbWinFrameIo *io, CGRect dst,
         }
     }
 
-    if (pos_ok && !CGRectIsEmpty(visible) && io->read_frame && io->read_frame(io->ctx, &got_pt, &got_sz)
+    if (pos_ok && (ok || !revert_on_fail) && !CGRectIsEmpty(visible) && io->read_frame && io->read_frame(io->ctx, &got_pt, &got_sz)
         && !sb_win_size_close(got_sz, sz, SB_WIN_FRAME_TOL_PT)) {
         CGPoint refit = sb_win_refit_origin(dst, got_sz, visible);
         if (!sb_win_point_close(got_pt, refit, SB_WIN_FRAME_TOL_PT)) ok = io->set_pos(io->ctx, refit);
@@ -233,6 +281,11 @@ static inline bool sb_win_apply_frame(const SbWinFrameIo *io, CGRect dst,
         (void)io->set_enhanced_ui(io->ctx, true);
     }
     return ok;
+}
+
+static inline bool sb_win_apply_frame(const SbWinFrameIo *io, CGRect dst,
+                                      const CGRect *displays, size_t display_count, CGRect visible) {
+    return sb_win_apply_frame_mode(io, dst, displays, display_count, visible, true);
 }
 
 typedef struct {
@@ -326,7 +379,8 @@ static inline void sb_win_ax_wait_fullscreen(void *ctx) {
     if (!pthread_main_np()) usleep(SB_WIN_FS_POLL_US);
 }
 
-static inline bool wins_ax_write_frame(pid_t pid, AXUIElementRef win, CGRect dst, CGRect visible) {
+static inline bool wins_ax_write_frame_mode(pid_t pid, AXUIElementRef win, CGRect dst, CGRect visible,
+                                            bool revert_on_fail) {
     if (!win || !isfinite(dst.origin.x) || !isfinite(dst.origin.y) || !isfinite(dst.size.width)
         || !isfinite(dst.size.height) || dst.size.width <= 0.0 || dst.size.height <= 0.0) {
         return false;
@@ -354,9 +408,13 @@ static inline bool wins_ax_write_frame(pid_t pid, AXUIElementRef win, CGRect dst
         .set_enhanced_ui = sb_win_ax_set_enhanced_ui,
         .settle = sb_win_ax_settle,
     };
-    bool ok = sb_win_apply_frame(&io, dst, displays, (size_t)count, visible);
+    bool ok = sb_win_apply_frame_mode(&io, dst, displays, (size_t)count, visible, revert_on_fail);
     if (app_el) CFRelease(app_el);
     return ok;
+}
+
+static inline bool wins_ax_write_frame(pid_t pid, AXUIElementRef win, CGRect dst, CGRect visible) {
+    return wins_ax_write_frame_mode(pid, win, dst, visible, true);
 }
 
 // Leaves fullscreen when needed, writes the frame, and enters fullscreen again when keep_fullscreen.
@@ -376,7 +434,7 @@ static inline SbWinPlaceResult wins_ax_place(pid_t pid, AXUIElementRef win, CGRe
     if (AXUIElementIsAttributeSettable(win, kAXPositionAttribute, &movable) == kAXErrorSuccess && !movable) {
         return SB_WIN_PLACE_FIXED;
     }
-    (void)wins_ax_write_frame(pid, win, dst, visible);
+    (void)wins_ax_write_frame_mode(pid, win, dst, visible, false);
     if (was_fullscreen && keep_fullscreen) {
         sb_win_ax_wait_fullscreen(&ctx);
         if (!sb_win_ax_set_fullscreen(&ctx, true)) return SB_WIN_PLACE_STUCK_FULLSCREEN;

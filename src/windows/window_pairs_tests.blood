@@ -187,6 +187,44 @@ test "WinBatchTxn commits cleanly, rolls back in reverse order on failure, and f
     assert rev.len() == 2 && rev[0] == 22 && rev[1] == 11
 }
 
+test "win_batch_confirm_rollback downgrades RolledBack when a failed write leaves a window displaced or unreadable" {
+    let before1 = ui.Rect.new(100.0, 100.0, 640.0, 480.0)
+    let after1 = ui.Rect.new(720.0, 25.0, 720.0, 805.0)
+    let before2 = ui.Rect.new(180.0, 110.0, 960.0, 640.0)
+    let after2 = ui.Rect.new(0.0, 25.0, 720.0, 805.0)
+    let m1 = WinMove { id: WinId { pid: 2002, wid: 102 }, before: before1, after: after1 }
+    let m2 = WinMove { id: WinId { pid: 2001, wid: 101 }, before: before2, after: after2 }
+
+    // First write failed, and snapshot confirms window 102 is back at before1 (untouched 101 ignored).
+    let (_, _, _, tx_ok) = wp_drive([m1, m2], [false])
+    assert tx_ok.attempted_count == 1 && tx_ok.phase == WinBatchPhase.RolledBack
+    win_batch_confirm_rollback(mut tx_ok, [wp_ready_snap(2002, 102, before1)])
+    assert tx_ok.phase == WinBatchPhase.RolledBack
+    assert win_batch_error_toast(tx_ok.phase, false).contains("restored")
+
+    // First write failed, leaving window 102 moved to (720, 25) with its old size.
+    let (_, _, _, tx_moved) = wp_drive([m1, m2], [false])
+    let displaced1 = ui.Rect.new(720.0, 25.0, 640.0, 480.0)
+    assert !win_batch_verify_restored(tx_moved, [wp_ready_snap(2002, 102, displaced1)])
+    win_batch_confirm_rollback(mut tx_moved, [wp_ready_snap(2002, 102, displaced1)])
+    assert tx_moved.phase == WinBatchPhase.PartialRollback
+    assert win_batch_error_toast(tx_moved.phase, false).contains("stayed moved")
+
+    // First write failed and snapshot is missing window 102: cannot claim restoration.
+    let (_, _, _, tx_missing) = wp_drive([m1, m2], [false])
+    win_batch_confirm_rollback(mut tx_missing, [])
+    assert tx_missing.phase == WinBatchPhase.PartialRollback
+
+    // Second write failed and first reverted: both must be back at their starting frames.
+    let (_, _, _, tx_both) = wp_drive([m1, m2], [true, false, true])
+    assert tx_both.attempted_count == 2
+    let tx_second_moved = tx_both.clone()
+    win_batch_confirm_rollback(mut tx_second_moved, [wp_ready_snap(2002, 102, before1), wp_ready_snap(2001, 101, ui.Rect.new(0.0, 25.0, 960.0, 640.0))])
+    assert tx_second_moved.phase == WinBatchPhase.PartialRollback
+    win_batch_confirm_rollback(mut tx_both, [wp_ready_snap(2002, 102, before1), wp_ready_snap(2001, 101, before2)])
+    assert tx_both.phase == WinBatchPhase.RolledBack
+}
+
 test "win_batch_verify accepts terminal cell snap, records actual frame, and rejects drift or wrong display" {
     let geom = WinGeometry.demo()
     let left = ui.Rect.new(0.0, 25.0, 720.0, 805.0)
