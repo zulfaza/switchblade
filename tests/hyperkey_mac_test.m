@@ -157,6 +157,7 @@ static void test_recorder(void) {
             uint32_t fx, held;
             assert(sk_on_input(&c, &trigger, true, false, 0, &fx) == SK_SWALLOW);
             assert(sk_recorder_edge(&c, false, &trigger, &held) && held == (shift ? 15u : 13u));
+            assert(sk_edge_host(&c, 7, 9) == 7 && sk_edge_host(&c, 0, 9) == 0);
             SkInput letter = { .kind = SK_IN_KEY_DOWN, .keycode = kVK_ANSI_O };
             assert(sk_on_input(&c, &letter, true, false, 0, &fx) == SK_PASS && (fx & SK_FX_HYPER_MODS));
             CGEventFlags translated = ui_shortcut_flags(sk_hyper_mods(&c));
@@ -175,6 +176,7 @@ static void test_recorder(void) {
             trigger.hyper_down = false;
             assert(sk_on_input(&c, &trigger, true, false, 0, &fx) == SK_SWALLOW);
             assert(sk_recorder_edge(&c, true, &trigger, &held) && !held && !(fx & SK_FX_HYPER_QUICK));
+            assert(sk_edge_host(&c, 7, 9) == 7 && sk_edge_host(&c, 0, 9) == 9 && sk_edge_host(&c, 0, 0) == 0);
             assert(sk_on_input(&c, &letter, true, false, 0, &fx) == SK_PASS && !(fx & SK_FX_HYPER_MODS));
             // A later press matches the same keycode and mask while the panel is hidden.
             trigger.kind = SK_IN_KEY_DOWN;
