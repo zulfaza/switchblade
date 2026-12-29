@@ -5,7 +5,10 @@ static void test_catalog_count_changed(void *ctx, const uint8_t *path, uint32_t 
 }
 
 // Exercise the production scanner without enumerating installed or running applications.
+static void test_app_folders(void);
+
 static void test_finder_catalog(NSString *tmp_root) {
+    test_app_folders();
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *core = [tmp_root stringByAppendingPathComponent:@"CoreServices"];
     NSString *apps = [tmp_root stringByAppendingPathComponent:@"Applications"];
@@ -18,7 +21,7 @@ static void test_finder_catalog(NSString *tmp_root) {
 
     SEC_CHECK([fm createDirectoryAtPath:[core stringByAppendingPathComponent:@"Dock.app"]
             withIntermediateDirectories:YES attributes:nil error:nil]);
-    SEC_CHECK(scan_app_roots(core, @[], nil, NO, NULL, 0, 0, buf, sizeof(buf), NULL, NULL) == 0);
+    SEC_CHECK(scan_app_roots(core, @[], nil, NO, YES, NULL, 0, 0, buf, sizeof(buf), NULL, NULL) == 0);
     SEC_CHECK([fm createDirectoryAtPath:resources withIntermediateDirectories:YES attributes:nil error:nil]);
     NSDictionary *info = @{@"CFBundleIdentifier": @"com.apple.finder", @"CFBundleIconFile": @"Finder.icns"};
     SEC_CHECK([info writeToFile:[contents stringByAppendingPathComponent:@"Info.plist"] atomically:YES]);
@@ -37,7 +40,7 @@ static void test_finder_catalog(NSString *tmp_root) {
                                withDestinationPath:finder error:nil]);
         }
         NSArray *roots = pass == 0 ? @[] : @[@[apps, @3]];
-        uint64_t n = scan_app_roots(core, roots, nil, NO, (const uint8_t *)path, strlen(path), pass == 2,
+        uint64_t n = scan_app_roots(core, roots, nil, NO, YES, (const uint8_t *)path, strlen(path), pass == 2,
                                     buf, sizeof(buf), NULL, NULL);
         NSString *rows = [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];
         SEC_CHECK([rows hasPrefix:prefix]);
@@ -62,13 +65,13 @@ static void test_finder_catalog(NSString *tmp_root) {
         [tmp_root stringByAppendingPathComponent:@".Trash/Gone.app"],
         [proj stringByAppendingPathComponent:@"not-an-app"],
     ]];
-    uint64_t en = scan_app_roots(core, @[@[apps, @3]], extras, NO, (const uint8_t *)path, strlen(path), 0,
+    uint64_t en = scan_app_roots(core, @[@[apps, @3]], extras, NO, YES, (const uint8_t *)path, strlen(path), 0,
                                  buf, sizeof(buf), NULL, NULL);
     NSString *erows = [[NSString alloc] initWithBytes:buf length:en encoding:NSUTF8StringEncoding];
     SEC_CHECK([erows componentsSeparatedByString:@"\n"].count == 3 && [erows hasSuffix:@"\n"]);
     SEC_CHECK([erows containsString:@"\tcom.example.demo-tool\tDemo Tool\t\t\t0\t0\t0\t"]);
     // Once it quits (no longer in extras), the next scan omits it.
-    uint64_t qn = scan_app_roots(core, @[@[apps, @3]], nil, NO, (const uint8_t *)path, strlen(path), 0,
+    uint64_t qn = scan_app_roots(core, @[@[apps, @3]], nil, NO, YES, (const uint8_t *)path, strlen(path), 0,
                                  buf, sizeof(buf), NULL, NULL);
     NSString *qrows = [[NSString alloc] initWithBytes:buf length:qn encoding:NSUTF8StringEncoding];
     SEC_CHECK([qrows componentsSeparatedByString:@"\n"].count == 2);
@@ -134,7 +137,7 @@ static void test_finder_catalog(NSString *tmp_root) {
     // Pass 0: warm cache from before Finder destinations existed; pass 1: cached hit; pass 2: forced reload.
     for (int pass = 0; pass < 3; pass++) {
         uint32_t changedCount = 0;
-        uint64_t fn = scan_app_roots(core, @[@[apps, @3]], nil, NO, (const uint8_t *)path, strlen(path),
+        uint64_t fn = scan_app_roots(core, @[@[apps, @3]], nil, NO, YES, (const uint8_t *)path, strlen(path),
                                      pass == 2, buf, sizeof(buf), test_catalog_count_changed, &changedCount);
         NSString *frows = [[NSString alloc] initWithBytes:buf length:fn encoding:NSUTF8StringEncoding];
         SEC_CHECK([frows componentsSeparatedByString:@"\n"].count == 5 && [frows hasSuffix:@"\n"]);
@@ -150,4 +153,39 @@ static void test_finder_catalog(NSString *tmp_root) {
         if (pass == 0) SEC_CHECK(changedCount == 3u);
         else SEC_CHECK(changedCount == 0u);
     }
+
+    NSData *kept = [NSData dataWithContentsOfFile:cache];
+    SEC_CHECK(kept.length > 0);
+    (void)scan_app_roots(core, @[], nil, NO, NO, (const uint8_t *)path, strlen(path), 0, buf, sizeof(buf), NULL, NULL);
+    SEC_CHECK([kept isEqualToData:[NSData dataWithContentsOfFile:cache]]);
+    (void)scan_app_roots(core, @[], nil, NO, YES, (const uint8_t *)path, strlen(path), 0, buf, sizeof(buf), NULL, NULL);
+    SEC_CHECK(![kept isEqualToData:[NSData dataWithContentsOfFile:cache]]);
+}
+
+static void test_app_folders(void) {
+    const char *root = "/Users/alex/Work";
+    const char *scanned[] = {
+        "/Users/alex/Work", "/Users/alex/Work/", "/Users/alex/Work/Tools/", "/users/alex/work/Tools",
+        "/Users/alex/Work/Orbit.app/Contents/MacOS/", "/Users/alex/Work/Tools/Orbit.app/Contents/",
+    };
+    const char *below[] = { "/Users/alex/Work/repo/src/", "/Users/alex/Work/repo/build/Orbit.app/", "/Users/alex/Work/.git/" };
+    const char *outside[] = { "/Users/alex/Workshop/", "/Users/alex/", "/" };
+    for (size_t i = 0; i < 6; i++) SEC_CHECK(gui2_sys_apps_path(root, scanned[i]) == Gui2AppsPathScanned);
+    for (size_t i = 0; i < 3; i++) SEC_CHECK(gui2_sys_apps_path(root, below[i]) == Gui2AppsPathBelowScan);
+    for (size_t i = 0; i < 3; i++) SEC_CHECK(gui2_sys_apps_path(root, outside[i]) == Gui2AppsPathOutside);
+    SEC_CHECK(gui2_sys_apps_path("/", root) != Gui2AppsPathOutside);
+
+    uint64_t gen = gui2_sys_app_folders_gen();
+    const char list[] = "/Users/alex/Work\0relative\0/Volumes/Apps";
+    SEC_CHECK(switchblade_mac_set_app_folders((const uint8_t *)list, sizeof(list) - 1u) == 1uLL);
+    SEC_CHECK(gui2_sys_app_folders().count == 2 && gui2_sys_app_folders_gen() != gen);
+    SEC_CHECK(switchblade_mac_set_app_folders(NULL, 0) == 1uLL && gui2_sys_app_folders().count == 0);
+
+    NSString *a = @"/Applications/Orbit.app", *b = @"/Volumes/Apps/Orbit.app";
+    NSString *moved = @"/private/var/folders/xx/AppTranslocation/11/d/Orbit.app";
+    NSSet *listed = [NSSet setWithObjects:a, b, nil];
+    SEC_CHECK(app_needs_new_instance(a, @[b], listed));
+    SEC_CHECK(!app_needs_new_instance(a, @[], listed) && !app_needs_new_instance(a, @[a, b], listed));
+    SEC_CHECK(!app_needs_new_instance(a, @[moved], listed) && !app_needs_new_instance(a, @[b, moved], listed));
+    SEC_CHECK(!app_needs_new_instance(a, @[b], [NSSet setWithObject:a]));
 }

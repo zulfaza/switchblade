@@ -382,8 +382,18 @@ test "Cmd+K save editor, apply, delete, platform gating, and snapshot audit work
         app_enter_mode(mut st, mut vs, host, ViewMode.Windows)
         app_exec_window_layout_action(mut st, host, RowActionKind.WinLayoutApply, 0, 80)
         assert st.overlay.toast == "\"Coding\" already in place"
+        assert wl_has_action(build_windows_mode_actions(st), RowActionKind.WinLayoutHotkey, "Configure Hotkey for Coding")
+        app_exec_window_layout_action(mut st, host, RowActionKind.WinLayoutHotkey, 0, 82)
+        assert st.overlay.actions.recording() && st.overlay.actions.rec.key == "layout:coding"
+        app_handle_card_key(mut st, mut vs, host, 'c', 8, MOD_CMD | MOD_CTRL | MOD_ALT, 84)
+        assert wl_has_action(build_windows_mode_actions(st), RowActionKind.WinLayoutHotkey, "Change Hotkey for Coding")
+        let slot = for i: u64 in 0..st.overrides.hotkeys.len() { if st.overrides.hotkeys[i].key == "layout:coding" { break i } } else { 99 }
+        app_clear_toast(mut st)
+        app_run_custom_hotkey(mut st, mut vs, host, slot, 86)
+        assert st.overlay.toast == "\"Coding\" already in place"
         app_exec_window_layout_action(mut st, host, RowActionKind.WinLayoutDelete, 0, 90)
         assert st.live.win_layout.saved.items.len() == 0 && st.overlay.toast == "Deleted \"Coding\""
+        assert OverrideStore.get_hotkey(st.overrides, "layout:coding") is .None
         assert ctl_find_exact_cmd(st.catalog.cmds, "Coding") is .None
     } }
 }
@@ -399,19 +409,18 @@ test "a saved layout is a Root command that runs by name or slug and stays out o
 
         let hit = ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"writing desk\"}", 1000))
         assert hit && st.overlay.toast == "\"Writing Desk\" already in place"
-        let by_slug = ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"layout:writing%20desk\"}", 2000))
+        let by_slug = ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"layout:writing desk\"}", 2000))
         assert by_slug
 
-        // Reloading replaces the commands, and names that differ only in punctuation keep separate slugs.
+        // Reloading replaces the commands.
         app_win_layouts_set(mut st, WindowLayoutsStore.demo())
         assert st.catalog.cmds.len() == before
-        assert win_layout_cmd_slug("A:B") != win_layout_cmd_slug("A B") && win_layout_cmd_slug("Desk") == win_layout_cmd_slug("desk ")
 
         // A row left on screen after its layout was deleted says so and moves nothing.
         app_win_layouts_set(mut st, WindowLayoutsStore { loaded: true })
         assert st.catalog.cmds.len() == before - 1
-        app_run_win_layout_cmd(mut st, mut vs, host, "layout:writing%20desk", 3000)
-        assert st.overlay.toast == "Window layout not found"
+        app_run_win_layout(mut st, mut vs, host, "layout:writing desk", 3000)
+        assert st.overlay.toast == "Window layout \"writing desk\" no longer exists"
 
         let linux = wl_launcher()
         linux.platform = Platform.Linux
@@ -568,4 +577,28 @@ test "Create Window Size opens the editor, and the saved size runs, edits and de
         app_run_win_size_cmd(mut st, mut vs, host, "winsize:1", 5000)
         assert st.overlay.toast == "Window size not found"
     } }
+}
+
+test "a deleted layout whose shortcut cannot be saved says so and keeps the shortcut as missing" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let tmp = "${std.sys.temp_dir()}/sb-win-layout-shortcut-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let st = test_launcher(ViewMode.Windows, false)
+            st.platform = Platform.MacOS
+            st.home = resolve_store_home(tmp, tmp)
+            let store = WindowLayoutsStore { loaded: true }
+            assert WindowLayoutsStore.put(mut store, SavedWindowLayout { name: "Desk", display_count: 1, slots: win_layout_capture(WinLayoutSnapshot.demo()).slots })
+            assert save_win_layouts_store(st.home, mut store)
+            st.live.win_layout.saved = store
+            st.overrides.hotkeys = []
+            OverrideStore.set_hotkey(mut st.overrides, "layout:desk", 2, MOD_ALT, "⌥D")
+            let bad: Vec<u8> = [0xffu8, 0xfeu8, 0x41u8]
+            std.sys.Fs.write(host_config_path(st.home, "overrides.tsv"), bad)?
+            app_win_layout_delete(mut st, host, 0, 100)
+            assert st.live.win_layout.saved.items.len() == 0 && st.overlay.toast == "Couldn’t save shortcuts"
+            assert st.overrides.hotkeys.len() == 1 && app_hotkey_missing(st, "layout:desk")
+        }
+    }
 }

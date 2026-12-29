@@ -263,6 +263,9 @@ uint64_t switchblade_mac_should_suppress_blur(uint64_t host);
 uint64_t switchblade_mac_reassert_panel_key(uint64_t host);
 uint64_t switchblade_mac_start_drag(uint64_t host);
 uint64_t switchblade_mac_reset_panel_position(uint64_t host);
+uint64_t switchblade_mac_read_panel_positions(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_restore_panel_positions(uint64_t host, const uint8_t *rows, uint64_t len);
+uint64_t switchblade_mac_set_ascii_keyboard(uint64_t host, uint64_t on);
 uint64_t switchblade_mac_headless_step(uint64_t host);
 uint64_t switchblade_mac_sync_frame(uint64_t host);
 uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKnobs *knobs, uint64_t count);
@@ -275,6 +278,7 @@ uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len);
 uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slug_len, uint8_t *out, uint64_t out_cap);
 float    switchblade_mac_measure_text_active(const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight);
 uint64_t switchblade_mac_should_reduce_motion(void);
+uint64_t switchblade_mac_set_animations(uint64_t on);
 
 // Thumbnail, favicon & clipboard preview image slots (1..256 in libs/ui via blood_ui_image).
 uint64_t switchblade_mac_resolve_thumb(uint64_t host, uint64_t kind, const uint8_t *spec, uint64_t spec_len, uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli);
@@ -371,6 +375,7 @@ uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t ca
 uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_kill_process(uint64_t host, uint64_t pid, uint64_t force);
 uint64_t switchblade_mac_scan_apps(const uint8_t *cache_path, uint64_t cache_len, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_set_app_folders(const uint8_t *paths, uint64_t len);
 uint64_t switchblade_mac_running_apps(uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_watch_start(uint64_t host, const uint8_t *home, uint64_t home_len, const uint8_t *custom_root, uint64_t root_len, const uint8_t *cache_path, uint64_t cache_len);
 uint64_t switchblade_mac_watch_stop(uint64_t host);
@@ -475,7 +480,7 @@ uint64_t switchblade_mac_bluetooth_request(uint64_t host, uint64_t ask_perm);
 uint64_t switchblade_mac_bluetooth_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_bluetooth_action(uint64_t host, uint64_t addr48, uint64_t op);
 // Search Menu Items: resolve a target app and walk its menu bar into MENU_ITEMS_V1, then press a leaf.
-uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, const uint8_t *rules, uint64_t rules_len, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_menu_items_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_menu_items_press(uint64_t host, uint64_t pid, const uint8_t *spec, uint64_t spec_len);
 
