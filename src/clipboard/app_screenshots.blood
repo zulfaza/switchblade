@@ -37,6 +37,7 @@ priv fn app_screenshots_dispatch(mut st: LauncherState, host: HostHandle, query:
     if !st.platform.is_macos() { return () }
     let next_seq = st.screenshots.req_seq + 1
     st.screenshots.req_seq = next_seq
+    st.screenshots.remote = []
     st.screenshots.remote_query = query.clone()
     if host_screenshots_search(host, next_seq, query) {
         st.screenshots.in_flight = true
@@ -102,6 +103,47 @@ priv fn app_refresh_screenshots(mut st: LauncherState, mut vs: LauncherViewState
     st.dirty = true
 }
 
+priv fn screenshot_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)).ok() {
+        .Some(meta) => meta.kind is std.sys.FileKind.File
+        .None => false
+    }
+}
+
+/// Move the selected screenshot to the macOS Trash via `/usr/bin/trash -s` (macOS 15.0+), never
+/// permanently unlinking. Keeps Search Screenshots open and clamps selection on success; keeps the
+/// row in place with an error toast on failure.
+priv fn app_trash_screenshot(mut st: LauncherState, host: HostHandle, row_idx: u64, now_ns: u64) needs { Shell, Notify, std.sys.Fs, std.sys.Clock } {
+    if !screenshots_is_active(st) || !st.platform.is_macos() || row_idx >= st.rows.len() { return () }
+    if st.rows[row_idx].entry_id.raw != SCREENSHOT_ENTRY_SENTINEL { return () }
+    let title = st.rows[row_idx].title.clone()
+    let path = root_entry_path(st.idx, st.rows[row_idx])
+    let ok = if !screenshot_trash_path_ok(path) {
+        false
+    } else if st.is_live() {
+        screenshot_is_regular_file(path) && run_process_ok("/usr/bin/trash", ["-s", path.clone()])
+    } else {
+        true
+    }
+    if !ok {
+        host_log(mut st.logs, "switchblade: failed to move screenshot to Trash: $title ($path)")
+        app_set_toast(mut st, "Couldn't move to Trash", now_ns)
+        return ()
+    }
+    let _ = ScreenshotsState.remove_path(mut st.screenshots, path)
+    st.rows = screenshots_build_rows(st.screenshots, st.query, st_user_home(st), now_epoch_s(), MAX_RESULTS, !st.is_live())
+    if st.rows.len() == 0 {
+        st.selected = 0
+        st.scroll_y = 0.0
+    } else {
+        if st.selected >= st.rows.len() { st.selected = st.rows.len() - 1 }
+        st.scroll_y = root_viewport(st).clamp(st.scroll_y)
+    }
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, "Moved to Trash", now_ns)
+    st.dirty = true
+}
+
 /// Rebuild `st.rows` immediately in memory on typing and schedule debounced Spotlight text search.
 priv fn app_rebuild_screenshot_rows(mut st: LauncherState, host: HostHandle, now_s: i64, now_ns: u64) needs { Lookup } {
     let q_trim = std.text.trim(st.query)
@@ -140,10 +182,12 @@ priv fn app_screenshots_tick(mut st: LauncherState, host: HostHandle, now_s: i64
     }
     // Keep the file under a visible action menu fixed until the user chooses or cancels.
     if st.overlay.actions.open { return () }
+    let changed = false
     if st.screenshots.due_ns > 0 && now_ns >= st.screenshots.due_ns {
         let q_trim = std.text.trim(st.query).clone()
         if q_trim.len() >= SCREENSHOTS_MIN_REMOTE_LEN {
             app_screenshots_dispatch(mut st, host, q_trim)
+            if !st.screenshots.in_flight { changed = true }
         } else {
             st.screenshots.due_ns = 0
         }
@@ -151,14 +195,17 @@ priv fn app_screenshots_tick(mut st: LauncherState, host: HostHandle, now_s: i64
     if st.screenshots.in_flight {
         let raw = host_screenshots_read(host)
         if raw.len() > 0 && ScreenshotsState.apply_response(mut st.screenshots, screenshots_parse_tsv(raw)) {
-            st.rows = screenshots_build_rows(st.screenshots, st.query, st_user_home(st), now_s, MAX_RESULTS, false)
-            if st.rows.len() == 0 {
-                st.selected = 0
-                st.scroll_y = 0.0
-            } else if st.selected >= st.rows.len() {
-                st.selected = st.rows.len() - 1
-            }
-            st.dirty = true
+            changed = true
         }
+    }
+    if changed {
+        st.rows = screenshots_build_rows(st.screenshots, st.query, st_user_home(st), now_s, MAX_RESULTS, false)
+        if st.rows.len() == 0 {
+            st.selected = 0
+            st.scroll_y = 0.0
+        } else if st.selected >= st.rows.len() {
+            st.selected = st.rows.len() - 1
+        }
+        st.dirty = true
     }
 }

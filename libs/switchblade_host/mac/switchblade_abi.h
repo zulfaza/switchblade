@@ -196,6 +196,8 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_APP_OP_TRACK_QUIT 6u
 #define SWITCHBLADE_APP_OP_TRACK_FORCE_QUIT 7u
 #define SWITCHBLADE_APP_OP_QUIT_STATUS 8u
+// Hide the target app only when it is frontmost with an on-screen window (1 = hide sent, 0 = otherwise).
+#define SWITCHBLADE_APP_OP_HIDE_IF_FRONTMOST 9u
 
 // Window switcher operations for switchblade_mac_windows_action.
 #define SWITCHBLADE_WIN_OP_FOCUS      1u
@@ -257,6 +259,10 @@ uint64_t switchblade_mac_should_suppress_blur(uint64_t host);
 // Orders a shown panel front and key again without activating the app; 1 when it is the key window after.
 uint64_t switchblade_mac_reassert_panel_key(uint64_t host);
 uint64_t switchblade_mac_start_drag(uint64_t host);
+uint64_t switchblade_mac_reset_panel_position(uint64_t host);
+uint64_t switchblade_mac_read_panel_positions(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_restore_panel_positions(uint64_t host, const uint8_t *rows, uint64_t len);
+uint64_t switchblade_mac_set_ascii_keyboard(uint64_t host, uint64_t on);
 uint64_t switchblade_mac_headless_step(uint64_t host);
 uint64_t switchblade_mac_sync_frame(uint64_t host);
 uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKnobs *knobs, uint64_t count);
@@ -269,6 +275,7 @@ uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len);
 uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slug_len, uint8_t *out, uint64_t out_cap);
 float    switchblade_mac_measure_text_active(const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight);
 uint64_t switchblade_mac_should_reduce_motion(void);
+uint64_t switchblade_mac_set_animations(uint64_t on);
 
 // Thumbnail, favicon & clipboard preview image slots (1..256 in libs/ui via blood_ui_image).
 uint64_t switchblade_mac_resolve_thumb(uint64_t host, uint64_t kind, const uint8_t *spec, uint64_t spec_len, uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli);
@@ -276,6 +283,7 @@ uint64_t switchblade_mac_evict_thumb(uint64_t host, const uint8_t *path, uint64_
 
 // Clipboard & Pasteboard.
 uint64_t switchblade_mac_read_clipboard(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_read_clipboard_for_paste(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_write_clipboard(uint64_t host, const uint8_t *text, uint64_t text_len);
 uint64_t switchblade_mac_clipboard_set_secret(const uint8_t *text, uint64_t text_len);
 uint64_t switchblade_mac_clipboard_sync(uint64_t host);
@@ -364,6 +372,7 @@ uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t ca
 uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_kill_process(uint64_t host, uint64_t pid, uint64_t force);
 uint64_t switchblade_mac_scan_apps(const uint8_t *cache_path, uint64_t cache_len, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_set_app_folders(const uint8_t *paths, uint64_t len);
 uint64_t switchblade_mac_running_apps(uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_watch_start(uint64_t host, const uint8_t *home, uint64_t home_len, const uint8_t *custom_root, uint64_t root_len, const uint8_t *cache_path, uint64_t cache_len);
 uint64_t switchblade_mac_watch_stop(uint64_t host);
@@ -379,6 +388,7 @@ uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len);
 
 // Weather locale, shared async HTTP, schedule, TCC permissions.
 uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_number_region(uint8_t *buf, uint64_t cap);
 // Shared async HTTP client and async 0600 image-to-PNG transcoder (posts SWITCHBLADE_MENU_HTTP_READY).
 // Image completion posts 'R' status 200 (empty meta/body) on success or 'E' with body "image_decode" on failure.
 uint64_t switchblade_mac_http_send(uint64_t host, uint64_t req_id, const uint8_t *spec, uint64_t spec_len, const uint8_t *body, uint64_t body_len);
@@ -425,6 +435,7 @@ uint64_t switchblade_mac_ax_read_context(uint64_t host, uint8_t *buf, uint64_t c
 uint64_t switchblade_mac_ax_paste_back(uint64_t host, const uint8_t *buf, uint64_t len, uint64_t cursor_back);
 uint64_t switchblade_mac_ax_paste_back_secret(uint64_t host, const uint8_t *buf, uint64_t len);
 uint64_t switchblade_mac_ax_paste_back_image(uint64_t host, const uint8_t *path, uint64_t path_len);
+uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_open_dialog_status(uint64_t host);
 uint64_t switchblade_mac_open_dialog_use(uint64_t host, uint64_t expected_seq, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_snippets_sync(uint64_t host, const uint8_t *tsv, uint64_t tsv_len);

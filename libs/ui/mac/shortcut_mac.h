@@ -16,6 +16,11 @@ static inline uint32_t translate_mods(NSEventModifierFlags flags) {
     return m;
 }
 
+// Modifier bits for an NSEventTypeKeyDown HostEvent, marking held-key auto-repeats.
+static inline uint32_t ui_key_event_mods(NSEvent *e) {
+    return translate_mods(e.modifierFlags) | (e.isARepeat ? UI_MOD_REPEAT : 0u);
+}
+
 static inline CGEventFlags ui_shortcut_flags(uint32_t mods) {
     CGEventFlags f = 0;
     if (mods & UI_MOD_CMD) f |= kCGEventFlagMaskCommand;

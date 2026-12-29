@@ -2,8 +2,7 @@
 namespace switchblade
 
 priv fn register_preferred_hotkey(host: HostHandle, platform: Platform, opts: CliOptions, pref: SummonHotkey, spotlight_active: bool) -> (SummonHotkey, str) needs { Input } {
-    if platform.is_linux() { return (SummonHotkey.OptSpace, "Compositor (bind switchblade --show)") }
-    let windows = platform.is_windows()
+    let pc = !platform.is_macos()
     let preferred = startup_summon_pref(platform, pref)
     let chosen = if !(opts.cli_hotkey is SummonHotkey.Auto) { opts.cli_hotkey } else { preferred }
     if chosen is SummonHotkey.CtrlSpace | SummonHotkey.Custom { .. } {
@@ -20,7 +19,7 @@ priv fn register_preferred_hotkey(host: HostHandle, platform: Platform, opts: Cl
         if fb is SummonHotkey.CmdSpace && host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_ALT) {
             return (SummonHotkey.OptSpace, "Opt+Space ($lbl taken)")
         }
-        if windows && host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_CMD) {
+        if pc && host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_CMD) {
             return (SummonHotkey.CmdSpace, "Ctrl+Space ($lbl taken)")
         }
         return (SummonHotkey.OptSpace, "Hotkey unavailable")
@@ -28,20 +27,20 @@ priv fn register_preferred_hotkey(host: HostHandle, platform: Platform, opts: Cl
     let want_cmd = startup_wants_cmd_space(opts.cli_hotkey, preferred, spotlight_active)
     if want_cmd {
         if host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_CMD) {
-            (SummonHotkey.CmdSpace, if windows { "Ctrl+Space" } else { "Cmd+Space" })
+            (SummonHotkey.CmdSpace, if pc { "Ctrl+Space" } else { "Cmd+Space" })
         } else if host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_ALT) {
-            (SummonHotkey.OptSpace, if windows { "Alt+Space (Ctrl+Space taken)" } else { "Opt+Space (Cmd+Space taken)" })
+            (SummonHotkey.OptSpace, if pc { "Alt+Space (Ctrl+Space taken)" } else { "Opt+Space (Cmd+Space taken)" })
         } else {
             (SummonHotkey.OptSpace, "Hotkey unavailable")
         }
     } else if host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_ALT) {
-        let note = if windows { "Alt+Space" } else if spotlight_active && !(pref is SummonHotkey.OptSpace) && !(opts.cli_hotkey is SummonHotkey.OptSpace) {
+        let note = if pc { "Alt+Space" } else if spotlight_active && !(pref is SummonHotkey.OptSpace) && !(opts.cli_hotkey is SummonHotkey.OptSpace) {
             "Opt+Space (Spotlight holds Cmd+Space)"
         } else {
             "Opt+Space"
         }
         (SummonHotkey.OptSpace, note)
-    } else if windows && (pref is SummonHotkey.Auto) && (opts.cli_hotkey is SummonHotkey.Auto) && host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_CMD) {
+    } else if pc && host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_CMD) {
         (SummonHotkey.CmdSpace, "Ctrl+Space (Alt+Space taken)")
     } else {
         (SummonHotkey.OptSpace, "Hotkey unavailable")
@@ -80,30 +79,12 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             }
         }
     }
-    let t_idx0 = std.sys.Clock.now()
-    let cat = if early_quit {
-        CatalogIndex.new()
-    } else if options.synthetic_catalog {
-        CatalogIndex.synthetic()
-    } else if offscreen {
-        CatalogIndex.demo_for(platform)
-    } else {
-        host_scan_apps_catalog_for(home, user_home)
-    }
-    let t_apps1 = std.sys.Clock.now()
-    let apps_ms = (t_apps1 - t_idx0) / 1_000_000
-    // Snapshot after scan_apps so SWITCHBLADE_KNOWN_* populated by apps_win.c are visible.
-    let win_env = if platform.is_windows() && !offscreen && !early_quit { WinEnv.from_env() } else { WinEnv {} }
-    let custom_roots = host_resolve_custom_roots(options.custom_roots)
     let overrides_read = if offscreen { ConfigRead.Missing } else { host_read_config(home, "overrides.tsv") }
     let (overrides_raw, overrides_present): (str, u64) = match overrides_read {
         ConfigRead.Text { text } => { let n = text.len(); (text, n) }
         ConfigRead.Failed => ("", 1)
         ConfigRead.Missing => ("", 0)
     }
-    let emoji_combos = if offscreen { EmojiComboStore.starter() } else { load_emoji_combo_store(home) }
-    let emoji_favorites = if offscreen { EmojiFavoriteStore {} } else { load_emoji_favorite_store(home) }
-    let usage_raw = if offscreen || home.len() == 0 { "" } else { std.sys.Fs.read_text(host_data_path(home, "usage.tsv")) ?? "" }
     let personal_ai = offscreen && options.proof_settings_page == "personal-ai"
     let overrides = if offscreen {
         let base_ov = if options.synthetic_catalog { OverrideStore.synthetic_demo() } else { OverrideStore.with_demo_ext_toggles(OverrideStore.with_demo_aliases_for(OverrideStore.demo_for(platform), platform)) }
@@ -126,6 +107,25 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     } else {
         OverrideStore.decode_tsv(overrides_raw)
     }
+    let t_idx0 = std.sys.Clock.now()
+    let cat = if early_quit {
+        CatalogIndex.new()
+    } else if options.synthetic_catalog {
+        CatalogIndex.synthetic()
+    } else if offscreen {
+        CatalogIndex.demo_for(platform)
+    } else {
+        let _ = host_set_app_folders(app_folder_paths(overrides.app_folders, user_home))
+        host_scan_apps_catalog_for(home, user_home)
+    }
+    let t_apps1 = std.sys.Clock.now()
+    let apps_ms = (t_apps1 - t_idx0) / 1_000_000
+    // Snapshot after scan_apps so SWITCHBLADE_KNOWN_* populated by apps_win.c are visible.
+    let win_env = if platform.is_windows() && !offscreen && !early_quit { WinEnv.from_env() } else { WinEnv {} }
+    let custom_roots = host_resolve_custom_roots(options.custom_roots)
+    let emoji_combos = if offscreen { EmojiComboStore.starter() } else { load_emoji_combo_store(home) }
+    let emoji_favorites = if offscreen { EmojiFavoriteStore {} } else { load_emoji_favorite_store(home) }
+    let usage_raw = if offscreen || home.len() == 0 { "" } else { std.sys.Fs.read_text(host_data_path(home, "usage.tsv")) ?? "" }
     let first_run = onboarding_first_run(FirstRunCheck {
         offscreen,
         dev_mode,
@@ -135,6 +135,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         done: overrides.onboarding_done,
     })
     apply_first_run_defaults(mut overrides, platform, first_run)
+    if first_run { overrides.default_currency = currency_of_region(host_number_region()) }
     let start_mode = if first_run { ViewMode.Onboarding } else { options.initial_mode }
     let defer_file_index = onboarding_defers_file_index(offscreen, start_mode)
     // On a visible live Windows launch of the default home root, defer the initial 40k-file walk to
@@ -146,7 +147,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     } else if offscreen {
         SearchIndex.from_entries(demo_file_entries())
     } else {
-        index_files_soa_with_env(user_home, custom_roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, win_env)
+        index_files_soa_filtered(user_home, custom_roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, win_env, FileIgnoreFilter.from_overrides(overrides, platform))
     }
     let t_files1 = std.sys.Clock.now()
     let files_ms = (t_files1 - t_files0) / 1_000_000
@@ -160,7 +161,8 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     }
     let spotlight_owns_cmd_space = if !platform.is_macos() { false } else if offscreen || early_quit { true } else { host_spotlight_cmd_space_active() }
     let (active_summon_hotkey, hk_note) = if early_quit { (SummonHotkey.OptSpace, "Skipped (exiting)") } else if options.headless { (SummonHotkey.OptSpace, "Headless (none)") } else if options.demo { (SummonHotkey.OptSpace, "Demo (none)") } else { register_preferred_hotkey(host, platform, options, overrides.summon_hotkey, spotlight_owns_cmd_space) }
-    app_log(mut boot_logs, "switchblade: hotkey = $hk_note")
+    let hk_log = if platform.is_linux() && hk_note == "Hotkey unavailable" { "Hotkey unavailable (bind switchblade --toggle in your compositor)" } else { hk_note.clone() }
+    app_log(mut boot_logs, "switchblade: hotkey = $hk_log")
     let proof_widgets = offscreen && options.proof_widgets.len() > 0
     let widgets_cfg = if proof_widgets {
         WidgetConfig.from_slug_list(options.proof_widgets)
@@ -234,6 +236,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             custom_roots,
             win_env,
             tz_offset_s: host_tz_offset_s(),
+            number_region: host_number_region(),
             headless_daemon: options.headless_daemon,
             allow_private: options.allow_private,
             dev_mode,
@@ -341,6 +344,9 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         st.panel.ax_trusted = !st.platform.is_macos() || host_ax_is_trusted()
         app_sync_snippet_expander(st, host)
         app_hyperkey_boot(mut st, host)
+        app_restore_panel_positions(mut st, host)
+        app_refresh_reduced_motion(mut st)
+        if st.overrides.ascii_keyboard { let _ = host_set_ascii_keyboard(host, true) }
         if st.overrides.cmd_tab_switcher {
             let _ = host_set_cmd_tab_switcher(host, true)
             let _ = host_windows_request(host)

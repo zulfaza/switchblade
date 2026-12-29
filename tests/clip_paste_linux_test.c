@@ -443,6 +443,64 @@ static void test_e2e_terminal_chords(const char *root) {
     printf("PASS test_e2e_terminal_chords\n");
 }
 
+static void test_paste_back_file_uri_and_fail_closed(const char *root) {
+    char bin[256], sample[256], missing[256], clog[256], wlog[256], script[640], out[512], want[512];
+    snprintf(bin, sizeof(bin), "%s/bin_file", root);
+    snprintf(sample, sizeof(sample), "%s/my report.pdf", root);
+    snprintf(missing, sizeof(missing), "%s/nope.pdf", root);
+    snprintf(clog, sizeof(clog), "%s/wl_file.log", root);
+    snprintf(wlog, sizeof(wlog), "%s/wtype_file.log", root);
+    CHECK(mkdir(bin, 0700) == 0);
+    FILE *fp = fopen(sample, "wb");
+    CHECK(fp != NULL);
+    fputs("pdf", fp);
+    fclose(fp);
+
+    setenv("PATH", bin, 1);
+    setenv("WAYLAND_DISPLAY", "wayland-test-0", 1);
+    unsetenv("DISPLAY");
+    set_active_app("firefox", "firefox", 0);
+
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "printf 'ARGS:%%s\\nBODY:' \"$*\" > '%s'\n"
+             "/bin/cat >> '%s'\n"
+             "exit 0\n", clog, clog);
+    write_script(bin, "wl-copy", script);
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "if [ -f '%s' ]; then st=present; else st=MISSING; fi\n"
+             "printf '%%s:%%s' \"$st\" \"$*\" > '%s'\n", clog, wlog);
+    write_script(bin, "wtype", script);
+
+    CHECK(switchblade_mac_ax_paste_back_file(0u, (const uint8_t *)sample, strlen(sample)) == 0u);
+    CHECK(switchblade_mac_ax_paste_back_file(1u, (const uint8_t *)missing, strlen(missing)) == 0u);
+    g_headless = true;
+    CHECK(switchblade_mac_ax_paste_back_file(1u, (const uint8_t *)sample, strlen(sample)) == 0u);
+    g_headless = false;
+    CHECK(access(wlog, F_OK) != 0);
+
+    int prev = reset_paste_events();
+    uint64_t ticket = switchblade_mac_ax_paste_back_file(1u, (const uint8_t *)sample, strlen(sample));
+    CHECK(ticket >= 2u);
+    CHECK(wait_paste_event(prev, 2000) == (int32_t)ticket);
+    read_file_str(clog, out, sizeof(out));
+    snprintf(want, sizeof(want), "ARGS:--type text/uri-list\nBODY:file://%s/my%%20report.pdf\r\n", root);
+    CHECK(strcmp(out, want) == 0);
+    read_file_str(wlog, out, sizeof(out));
+    CHECK(strcmp(out, "present:-M ctrl -k v -m ctrl") == 0);
+    unlink(wlog);
+
+    write_script(bin, "wl-copy", "#!/bin/sh\n/bin/cat >/dev/null\nexit 1\n");
+    prev = reset_paste_events();
+    ticket = switchblade_mac_ax_paste_back_file(1u, (const uint8_t *)sample, strlen(sample));
+    CHECK(ticket >= 2u);
+    CHECK(wait_paste_event(prev, 2000) == -(int32_t)ticket);
+    CHECK(access(wlog, F_OK) != 0);
+    assert_no_children();
+    printf("PASS test_paste_back_file_uri_and_fail_closed\n");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     char root[] = "/tmp/sb-clip-paste-XXXXXX";
@@ -454,6 +512,7 @@ int main(void) {
     test_slow_wl_copy_waits_before_paste(root);
     test_failing_and_timeout_wl_copy_fail_closed(root);
     test_e2e_terminal_chords(root);
+    test_paste_back_file_uri_and_fail_closed(root);
 
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "/bin/rm -rf '%s'", root);

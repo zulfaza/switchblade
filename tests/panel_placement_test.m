@@ -43,5 +43,50 @@ int main(void) {
     assert(NSEqualRects(frame, NSMakeRect(45, 66, 750, 460)));
     frame = panel_placement(work, compact, 1.5, frame, &automatic);
     assert(NSEqualRects(frame, NSMakeRect(20, 458, 1125, 84))); // oversized: keep search reachable
+
+    // Resetting clears a dragged origin immediately and restores the default anchor
+    // across subsequent resizes and summons, while still allowing a later drag.
+    work = NSMakeRect(0, 0, 1440, 900);
+    panel_placement_reset(&automatic);
+    frame = panel_placement(work, full, 1, NSZeroRect, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 264, 750, 460)));
+    NSRect dragged = NSMakeRect(120, 180, 750, 460);
+    frame = panel_placement(work, full, 1, dragged, &automatic);
+    assert(NSEqualRects(frame, dragged));
+    panel_placement_reset(&automatic);
+    assert(NSIsEmptyRect(automatic));
+    frame = panel_placement(work, full, 1, dragged, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 264, 750, 460)));
+    frame = panel_placement(work, compact, 1, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 668, 750, 56)));
+    // Resetting while compact keeps the shared top edge (724) and forgets the drag.
+    NSRect dragged_compact = NSMakeRect(60, 520, 750, 56);
+    frame = panel_placement(work, compact, 1, dragged_compact, &automatic);
+    assert(NSEqualRects(frame, dragged_compact));
+    panel_placement_reset(&automatic);
+    frame = panel_placement(work, compact, 1, dragged_compact, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 668, 750, 56)));
+
+    // A display opens the panel where it was left: the offset is from the top center,
+    // so it holds for a compact panel and another scale, and stays in the work area.
+    NSPoint offset;
+    work = NSMakeRect(0, 0, 1440, 900);
+    frame = panel_placement_at(work, full, 1, NSZeroPoint, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 264, 750, 460)));
+    assert(!panel_moved(frame, automatic, &offset));
+    assert(panel_moved(NSOffsetRect(frame, 120, -60), automatic, &offset));
+    assert(NSEqualPoints(offset, NSMakePoint(120, -60)));
+    frame = panel_placement_at(work, compact, 1, offset, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(465, 608, 750, 56)));
+    assert(panel_moved(frame, automatic, &offset) && NSEqualPoints(offset, NSMakePoint(120, -60)));
+    frame = panel_placement_at(work, full, 1, NSMakePoint(600, 0), &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(690, 264, 750, 460)));
+    frame = panel_placement_at(NSMakeRect(1440, 0, 800, 600), full, 1, NSMakePoint(3000, 0), &automatic);
+    assert(NSEqualRects(frame, automatic)); // off this display: back to the default
+
+    NSRect displays = NSMakeRect(0, 0, 1440, 900), changed = NSMakeRect(0, 0, 1280, 800);
+    assert(panel_move_is_drag(YES, YES, displays, displays) && panel_move_is_drag(YES, NO, displays, displays));
+    assert(panel_move_is_drag(YES, YES, displays, changed) && !panel_move_is_drag(YES, NO, displays, changed));
+    assert(!panel_move_is_drag(NO, YES, displays, displays));
     return 0;
 }

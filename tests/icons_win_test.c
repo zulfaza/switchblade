@@ -43,6 +43,11 @@ bool sbw_test_url_icon_wide(const wchar_t *path, uint32_t want,
 bool sbw_test_decode_thumb(uint64_t kind, const uint8_t *spec, uint32_t spec_len,
                            uint16_t req_pw, uint16_t req_ph,
                            uint8_t **out_rgba, uint16_t *out_w, uint16_t *out_h);
+void sbw_test_normalize_hbitmap_alpha(uint8_t *px, size_t n);
+bool sbw_test_hbitmap_to_rgba(HBITMAP hbm, uint8_t **out, uint32_t *ow, uint32_t *oh);
+uint32_t sbw_test_icon_source_dim(uint32_t dim);
+void sbw_test_blit_app_icon(const uint8_t *src, uint32_t sw, uint32_t sh,
+                            uint8_t *dst, uint32_t dw, uint32_t dh);
 
 typedef struct UiWinIconAtlas UiWinIconAtlas;
 typedef struct UiWinIconTile {
@@ -381,6 +386,133 @@ int main(void) {
         switchblade_win_icon_free(aw);
         switchblade_win_icon_free(gen);
         printf("  .cpl embedded icons ok (mmsys.cpl, appwiz.cpl distinct from generic)\n");
+    }
+
+    // 12. HBITMAP alpha normalization: straight alpha stays untouched, premultiplied is
+    // unpremultiplied, a == 0 RGB is cleared (without triggering straight-alpha detection),
+    // and all-zero alpha becomes opaque RGB.
+    {
+        // Straight alpha (r > a on pixel 0): whole bitmap stays untouched except a == 0 RGB.
+        uint8_t straight[4 * 4] = {
+            101u,  50u,   0u, 100u,
+             40u,  20u,  10u, 100u,
+            255u,   0u, 255u,   0u,
+             12u,  34u,  56u, 255u,
+        };
+        const uint8_t straight_want[4 * 4] = {
+            101u,  50u,   0u, 100u,
+             40u,  20u,  10u, 100u,
+              0u,   0u,   0u,   0u,
+             12u,  34u,  56u, 255u,
+        };
+        sbw_test_normalize_hbitmap_alpha(straight, 4u);
+        assert(memcmp(straight, straight_want, sizeof(straight)) == 0);
+
+        // Straight alpha triggered by green or blue channel above alpha.
+        uint8_t straight_g[4] = { 10u, 200u, 10u, 80u };
+        uint8_t straight_b[4] = { 10u, 10u, 200u, 80u };
+        sbw_test_normalize_hbitmap_alpha(straight_g, 1u);
+        sbw_test_normalize_hbitmap_alpha(straight_b, 1u);
+        assert(straight_g[0] == 10u && straight_g[1] == 200u && straight_g[2] == 10u && straight_g[3] == 80u);
+        assert(straight_b[0] == 10u && straight_b[1] == 10u && straight_b[2] == 200u && straight_b[3] == 80u);
+
+        // Premultiplied alpha (including r == g == b == a and stale RGB at a == 0).
+        uint8_t premul[4 * 4] = {
+             64u,  32u,   0u, 128u,
+            100u, 100u, 100u, 100u,
+            200u, 100u,  50u,   0u,
+             12u,  34u,  56u, 255u,
+        };
+        const uint8_t premul_want[4 * 4] = {
+            128u,  64u,   0u, 128u,
+            255u, 255u, 255u, 100u,
+              0u,   0u,   0u,   0u,
+             12u,  34u,  56u, 255u,
+        };
+        sbw_test_normalize_hbitmap_alpha(premul, 4u);
+        assert(memcmp(premul, premul_want, sizeof(premul)) == 0);
+
+        // All-zero alpha (24-bit opaque RGB in a 32bpp DIB) keeps RGB and sets alpha = 255.
+        uint8_t opaque[2 * 4] = { 10u, 20u, 30u, 0u, 200u, 150u, 100u, 0u };
+        sbw_test_normalize_hbitmap_alpha(opaque, 2u);
+        assert(opaque[0] == 10u && opaque[1] == 20u && opaque[2] == 30u && opaque[3] == 255u);
+        assert(opaque[4] == 200u && opaque[5] == 150u && opaque[6] == 100u && opaque[7] == 255u);
+
+        // End-to-end 32bpp top-down DIBSection BGRA -> RGBA preserves straight alpha.
+        BITMAPINFO bmi;
+        memset(&bmi, 0, sizeof(bmi));
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = 2;
+        bmi.bmiHeader.biHeight = -1;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void *bits = NULL;
+        HDC dc = CreateCompatibleDC(NULL);
+        assert(dc != NULL);
+        HBITMAP hbm = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0u);
+        assert(hbm != NULL && bits != NULL);
+        const uint8_t bgra[8] = { 10u, 200u, 50u, 100u, 255u, 0u, 255u, 0u };
+        memcpy(bits, bgra, sizeof(bgra));
+        uint8_t *rgba = NULL;
+        uint32_t w = 0u, h = 0u;
+        assert(sbw_test_hbitmap_to_rgba(hbm, &rgba, &w, &h));
+        assert(rgba != NULL && w == 2u && h == 1u);
+        const uint8_t want_rgba[8] = { 50u, 200u, 10u, 100u, 0u, 0u, 0u, 0u };
+        assert(memcmp(rgba, want_rgba, sizeof(want_rgba)) == 0);
+        switchblade_win_icon_free(rgba);
+        DeleteObject(hbm);
+        DeleteDC(dc);
+        printf("  hbitmap alpha normalization ok\n");
+    }
+
+    // 13. Icon source size avoids double downscale, and 256->30 SBW_FIT_APP_ICON area-filters
+    // without bleeding RGB from transparent pixels.
+    {
+        assert(sbw_test_icon_source_dim(0u) == 256u);
+        assert(sbw_test_icon_source_dim(16u) == 256u);
+        assert(sbw_test_icon_source_dim(30u) == 256u);
+        assert(sbw_test_icon_source_dim(255u) == 256u);
+        assert(sbw_test_icon_source_dim(256u) == 256u);
+        assert(sbw_test_icon_source_dim(300u) == 300u);
+        assert(sbw_test_icon_source_dim(512u) == 512u);
+
+        const uint32_t sw = 256u, sh = 256u, dw = 30u, dh = 30u;
+        uint8_t *src = (uint8_t *)malloc((size_t)sw * sh * 4u);
+        assert(src != NULL);
+        // Full-bleed solid orange square with a 2px transparent border holding bright green RGB.
+        for (uint32_t y = 0u; y < sh; y++) {
+            for (uint32_t x = 0u; x < sw; x++) {
+                uint8_t *p = src + ((size_t)y * sw + x) * 4u;
+                if (x < 2u || y < 2u || x + 2u >= sw || y + 2u >= sh) {
+                    p[0] = 0u; p[1] = 255u; p[2] = 0u; p[3] = 0u;
+                } else {
+                    p[0] = 240u; p[1] = 80u; p[2] = 20u; p[3] = 255u;
+                }
+            }
+        }
+        uint8_t dst[30 * 30 * 4];
+        memset(dst, 0, sizeof(dst));
+        sbw_test_blit_app_icon(src, sw, sh, dst, dw, dh);
+        free(src);
+        // Optical inset (~25 px inside 30 px) leaves the outermost row/column transparent.
+        for (uint32_t i = 0u; i < dw; i++) {
+            assert(dst[i * 4u + 3u] == 0u);
+            assert(dst[((dh - 1u) * dw + i) * 4u + 3u] == 0u);
+            assert(dst[(i * dw) * 4u + 3u] == 0u);
+            assert(dst[(i * dw + (dw - 1u)) * 4u + 3u] == 0u);
+        }
+        // Every visible pixel (including semi-transparent edge pixels) keeps exact (240, 80, 20).
+        size_t semi = 0u, full = 0u;
+        for (size_t i = 0u; i < (size_t)dw * dh; i++) {
+            const uint8_t *p = dst + i * 4u;
+            if (p[3] == 0u) continue;
+            assert(p[0] == 240u && p[1] == 80u && p[2] == 20u);
+            if (p[3] < 255u) semi++;
+            else full++;
+        }
+        assert(semi > 0u && full > 400u);
+        printf("  icon source dim & 256->30 area blit ok (full=%zu semi=%zu)\n", full, semi);
     }
 
     switchblade_win_icons_shutdown();

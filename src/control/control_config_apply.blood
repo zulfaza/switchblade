@@ -52,13 +52,11 @@ priv fn ctl_config_live_snapshot(st: LauncherState) -> ConfigSnapshot {
 }
 
 priv fn ctl_config_apply_summon_live(mut st: LauncherState, host: HostHandle, next: SummonHotkey) -> Result<(), str> needs { AppServices } {
-    if !st.platform.is_linux() {
-        let sp = if st.platform.is_macos() && st.is_live() { host_spotlight_cmd_space_active() } else { st.panel.spotlight_owns_cmd_space }
-        let target = summon_resolve_target(st.platform, next, sp)
-        let (kc, mods) = summon_hotkey_chord(target)
-        if OverrideStore.find_hotkey_key(st.overrides, kc, mods) is .Some(k) {
-            return .Err("summon hotkey conflicts with existing shortcut for $k")
-        }
+    let sp = if st.platform.is_macos() && st.is_live() { host_spotlight_cmd_space_active() } else { st.panel.spotlight_owns_cmd_space }
+    let target = summon_resolve_target(st.platform, next, sp)
+    let (kc, mods) = summon_hotkey_chord(target)
+    if OverrideStore.find_hotkey_key(st.overrides, kc, mods) is .Some(k) {
+        return .Err("summon hotkey conflicts with existing shortcut for $k")
     }
     match app_apply_summon_hotkey(mut st, host, next, false) {
         .Ok(_) => .Ok(())
@@ -110,13 +108,28 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
         ConfigKey.SearchFiles => if !st.overrides.files_in_search {
             st.rows.retain(|r: DisplayRow| -> bool { !(r.kind is DisplayRowKind.Entry) })
         }
+        ConfigKey.SearchFileIgnorePatterns => {
+            app_prune_excluded_file_rows(mut st)
+            st.rt.idx_stale = true
+            if st.panel.settings.page is SettingsPage.FileIgnorePatterns { draft, .. } {
+                let d = draft.clone()
+                app_ignored_page_set(mut st, d, "")
+            }
+        }
+        ConfigKey.SearchAppFolders => {
+            app_sync_app_folders(mut st, host)
+            if st.panel.settings.page is SettingsPage.AppFolders { draft, .. } {
+                let d = draft.clone()
+                app_ignored_page_set(mut st, d, "")
+            }
+        }
         ConfigKey.SearchClipboard => if !st.overrides.clip_in_search {
             st.rows.retain(|r: DisplayRow| -> bool { !(r.kind is DisplayRowKind.Clipboard) })
         }
+        ConfigKey.AsciiKeyboard => { let _ = host_set_ascii_keyboard(host, st.overrides.ascii_keyboard) }
         ConfigKey.CmdTabSwitcher => { let _ = host_set_cmd_tab_switcher(host, st.overrides.cmd_tab_switcher) }
         ConfigKey.HyperkeyEnabled | ConfigKey.HyperkeyKey | ConfigKey.HyperkeyShift | ConfigKey.HyperkeyQuickPress => {
             app_hyperkey_sync(mut st, host)
-            if id is ConfigKey.HyperkeyShift { app_hyper_hotkeys_sync(mut st, host) }
             if st.panel.settings.page is SettingsPage.Hyperkey { sel, .. } { app_hyperkey_page_show(mut st, sel) }
         }
         ConfigKey.SnippetsAutoExpand => app_sync_snippet_expander(st, host)
@@ -141,7 +154,7 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
         ConfigKey.Suggestions => app_rebuild_rows(mut st, host)
         ConfigKey.Animations => app_sync_reduced_motion(mut st)
         ConfigKey.OpenCodeAiModel => app_sync_ai_model_page(mut st)
-        ConfigKey.IconTiles | ConfigKey.SummonHotkey | ConfigKey.LaunchAtLogin | ConfigKey.EscapeKey | ConfigKey.ReturnToRoot | ConfigKey.DefaultCurrency | ConfigKey.WindowGaps
+        ConfigKey.IconTiles | ConfigKey.SummonHotkey | ConfigKey.HotkeyToggleVisibility | ConfigKey.LaunchAtLogin | ConfigKey.EscapeKey | ConfigKey.ReturnToRoot | ConfigKey.DefaultCurrency | ConfigKey.NumberFormat | ConfigKey.WindowGaps
             | ConfigKey.Accent | ConfigKey.SearchHideRowTypes | ConfigKey.SearchInlineAutocomplete
             | ConfigKey.SearchFallbacks | ConfigKey.ClipIgnoreSecrets | ConfigKey.OpenCodePasswordSet
             | ConfigKey.LabsExpandMotion | ConfigKey.LabsGifMode => ()
@@ -235,8 +248,9 @@ priv fn ctl_config_mutate_one_live(mut st: LauncherState, host: HostHandle, idx:
                     return ctl_err_json("failed to persist overrides")
                 }
             }
-            st.overrides = next_ov
+            let prev_hotkeys = std.mem.replace(mut st.overrides, next_ov).hotkeys
             if changed { ctl_config_apply_live_effect(mut st, host, id, now_ns) }
+            if changed && id is ConfigKey.HyperkeyShift { app_hyper_hotkeys_sync(mut st, host, prev_hotkeys) }
             ctl_config_override_reply(spec, st.overrides, next_json, prev_json)
         }
     }
@@ -267,7 +281,7 @@ priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_n
         }
     }
     let summon_changed = st.overrides.summon_hotkey != SummonHotkey.Auto
-    st.overrides = next_ov
+    let prev_hotkeys = std.mem.replace(mut st.overrides, next_ov).hotkeys
     if glass_changed { st.panel.glass = next_g }
     if summon_changed { let _ = ctl_config_apply_summon_live(mut st, host, SummonHotkey.Auto) }
 
@@ -275,6 +289,7 @@ priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_n
     for ix in changed_ix {
         names.push(CONFIG_SPECS[ix].key.clone())
         ctl_config_apply_live_effect(mut st, host, CONFIG_SPECS[ix].id, now_ns)
+        if CONFIG_SPECS[ix].id is ConfigKey.HyperkeyShift { app_hyper_hotkeys_sync(mut st, host, prev_hotkeys) }
     }
     if glass_preset_changed { names.push("glass.preset") }
     if glass_bd_changed { names.push("glass.backdrop") }

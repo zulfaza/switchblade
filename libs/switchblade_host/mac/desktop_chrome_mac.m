@@ -86,11 +86,39 @@ uint64_t switchblade_mac_start_drag(uint64_t host) {
         NSEvent *cur = [NSApp currentEvent];
         if (!win || !cur) return 0;
         if (cur.type == NSEventTypeLeftMouseDown || cur.type == NSEventTypeLeftMouseDragged) {
+            desktop_begin_panel_drag();
             [win performWindowDragWithEvent:cur];
             return 1uLL;
         }
     }
     return 0uLL;
+}
+
+uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
+    if (host == 0) return 0uLL;
+    if (!desktop_for(host)) return 0uLL;
+    void (^apply)(void) = ^{
+        SwitchbladeDesktop *cur = desktop_for(host);
+        if (!cur) return;
+        if (cur->headless) return;
+        @autoreleasepool {
+            desktop_forget_panel();
+            NSWindow *win = desktop_window(cur);
+            if (!win) return;
+            desktop_cancel_summon_motion(win, true);
+            desktop_position_panel_on_active_screen(cur);
+            [win invalidateShadow];
+            if (cur->knobs_want_open && cur->knobs_ctrl && atomic_load(&cur->visible)) {
+                gui2_knobs_set_visible(cur->knobs_ctrl, true, launcher_card_screen_rect(cur));
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        apply();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), apply);
+    }
+    return 1uLL;
 }
 
 uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKnobs *knobs, uint64_t count) {
@@ -646,6 +674,16 @@ uint64_t switchblade_mac_request_permission(uint64_t host, uint64_t kind) {
 
 
 static NSString * const kSwitchbladeSummonLiftKey = @"switchblade.summon.lift";
+static bool g_animations_off;
+
+uint64_t switchblade_mac_set_animations(uint64_t on) {
+    g_animations_off = on == 0uLL;
+    return 1uLL;
+}
+
+static bool summon_motion_off(void) {
+    return g_animations_off || [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceMotion;
+}
 
 void desktop_cancel_summon_motion(NSWindow *win, bool reset_alpha) {
     if (!win) return;
@@ -667,7 +705,7 @@ void desktop_cancel_summon_motion(NSWindow *win, bool reset_alpha) {
 void desktop_begin_summon_lift(SwitchbladeDesktop *d, NSWindow *win) {
     if (!d || d->headless || !win) return;
     uint64_t gen = ++d->summon_gen;
-    if ([[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion]) {
+    if (summon_motion_off()) {
         desktop_cancel_summon_motion(win, true);
         return;
     }
@@ -693,7 +731,7 @@ void desktop_begin_summon_lift(SwitchbladeDesktop *d, NSWindow *win) {
         if (!cur || cur->headless || !atomic_load(&cur->visible) || cur->summon_gen != gen) return;
         NSWindow *w = desktop_window(cur);
         if (!w) return;
-        if ([[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion]) {
+        if (summon_motion_off()) {
             desktop_cancel_summon_motion(w, true);
             return;
         }
