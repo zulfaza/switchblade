@@ -1,0 +1,199 @@
+/// The Emoji grid's two choices: the tile size (Settings › Search › Emoji Size) and the category it is
+/// filtered to, with the rects, keys and ⌘K rows that change the category.
+namespace switchblade
+
+/// The size of an emoji tile. Every size fills the 726 pt between the panel's outer insets:
+/// 12 × 55 + 11 × 6, 8 × 85.5 + 7 × 6 and 6 × 116 + 5 × 6.
+@derive(Eq, Copy)
+pub enum EmojiGridSize {
+    Small,
+    Medium,
+    Large,
+}
+
+pub fn EmojiGridSize.slug(s: EmojiGridSize) -> str {
+    match s {
+        EmojiGridSize.Small => "small"
+        EmojiGridSize.Medium => "medium"
+        EmojiGridSize.Large => "large"
+    }
+}
+
+pub fn EmojiGridSize.label(s: EmojiGridSize) -> str {
+    match s {
+        EmojiGridSize.Small => "Small"
+        EmojiGridSize.Medium => "Medium"
+        EmojiGridSize.Large => "Large"
+    }
+}
+
+/// The size `slug` names; the medium size for anything unknown.
+pub fn EmojiGridSize.from_slug(slug: str) -> EmojiGridSize {
+    match slug {
+        "small" => EmojiGridSize.Small
+        "large" => EmojiGridSize.Large
+        _ => EmojiGridSize.Medium
+    }
+}
+
+pub fn EmojiGridSize.step(s: EmojiGridSize, fwd: bool) -> EmojiGridSize {
+    match s {
+        EmojiGridSize.Small => if fwd { EmojiGridSize.Medium } else { EmojiGridSize.Large }
+        EmojiGridSize.Medium => if fwd { EmojiGridSize.Large } else { EmojiGridSize.Small }
+        EmojiGridSize.Large => if fwd { EmojiGridSize.Small } else { EmojiGridSize.Medium }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn EmojiGridSize.cols(s: EmojiGridSize) -> u64 {
+    match s {
+        EmojiGridSize.Small => 12
+        EmojiGridSize.Medium => 8
+        EmojiGridSize.Large => 6
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn EmojiGridSize.tile_w(s: EmojiGridSize) -> f32 {
+    match s {
+        EmojiGridSize.Small => 55.0
+        EmojiGridSize.Medium => 85.5
+        EmojiGridSize.Large => 116.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn EmojiGridSize.tile_h(s: EmojiGridSize) -> f32 {
+    match s {
+        EmojiGridSize.Small => 46.0
+        EmojiGridSize.Medium => 66.0
+        EmojiGridSize.Large => 92.0
+    }
+}
+
+/// The point size of a color emoji in its tile; a monochrome symbol draws at two thirds of it.
+@budget(max_heap_allocs: 0)
+pub fn EmojiGridSize.glyph_pt(s: EmojiGridSize) -> f32 {
+    match s {
+        EmojiGridSize.Small => 26.0
+        EmojiGridSize.Medium => 36.0
+        EmojiGridSize.Large => 54.0
+    }
+}
+
+/// The square a glyph draws in, centered in its tile with 10 pt above and below.
+@budget(max_heap_allocs: 0)
+pub fn EmojiGridSize.glyph_rect(s: EmojiGridSize, tile: ui.Rect) -> ui.Rect {
+    let side = s.tile_h() - 20.0
+    tile.offset((s.tile_w() - side) * 0.5, 10.0).with_w(side).with_h(side)
+}
+
+/// What the Emoji grid lays out: `count` hits, the first `fav` of them under `Favorites`, below the
+/// combo strip while `drafting`.
+@derive(Copy)
+pub struct EmojiGrid {
+    pub size: EmojiGridSize
+    pub count: u64
+    pub fav: u64 = 0
+    pub drafting: bool = false
+}
+
+/// The grid `st` shows now.
+@budget(max_heap_allocs: 0)
+priv fn emoji_grid_for(st: LauncherState) -> EmojiGrid {
+    EmojiGrid { size: st.overrides.emoji_grid_size, count: st.catalog.emoji_hits.len(), fav: emoji_fav_section_count(st), drafting: emoji_draft_active(st) }
+}
+
+priv const EMOJI_CATEGORIES: [EmojiCategory; 10] = [
+    EmojiCategory.Smileys,
+    EmojiCategory.Gestures,
+    EmojiCategory.Hearts,
+    EmojiCategory.Nature,
+    EmojiCategory.Food,
+    EmojiCategory.Travel,
+    EmojiCategory.Objects,
+    EmojiCategory.Symbols,
+    EmojiCategory.Unicode,
+    EmojiCategory.Combos,
+]
+
+/// The category's name for the header pill and ⌘K, where it stands for many emoji.
+priv fn emoji_category_plural(c: EmojiCategory) -> str {
+    if c == EmojiCategory.Combos { "Combos" } else { emoji_category_name(c) }
+}
+
+/// The category after `cur`, or before it: every emoji, then each category in order, and around.
+priv fn emoji_category_step(cur: Option<EmojiCategory>, fwd: bool) -> Option<EmojiCategory> {
+    let n = EMOJI_CATEGORIES.len()
+    let at: u64 = if cur is .Some(c) {
+        for i: u64 in 0..n { if EMOJI_CATEGORIES[i] == c { break i + 1 } } else { 0 }
+    } else { 0 }
+    let next = (at + (if fwd { 1 } else { n })) % (n + 1)
+    if next == 0 { .None } else { .Some(EMOJI_CATEGORIES[next - 1]) }
+}
+
+/// Keep only the hits of `category`; every emoji passes without one.
+priv fn emoji_keep_category(mut hits: Vec<EmojiHit>, catalog: Vec<EmojiEntry>, category: Option<EmojiCategory>) {
+    if category is .Some(c) {
+        hits = [h for h in hits if catalog[h.emoji_idx].category == c]
+    }
+}
+
+/// The header pill that names the category filter, and shows every emoji again on a click.
+@budget(max_heap_allocs: 0)
+priv fn emoji_category_pill_rect() -> ui.Rect { header_pill_rect(EMOJI_CATEGORY_PILL_W) }
+
+priv const EMOJI_CATEGORY_PILL_W: f32 = 124.0
+
+/// ⌘K rows that filter the grid: one per category, and `Show All Emoji` while a filter is on.
+priv fn emoji_category_actions(cur: Option<EmojiCategory>, mut out: Vec<RowAction>) {
+    let start = out.len()
+    if cur is .Some {
+        out.push(RowAction { keywords: "emoji category filter clear every", ..act_make(RowActionKind.ShowAllEmoji, "Show All Emoji", "square.grid.2x2", "⌘0") })
+    }
+    for i: u64 in 0..EMOJI_CATEGORIES.len() {
+        let c = EMOJI_CATEGORIES[i]
+        if cur is .Some(on) && on == c { continue }
+        let digit = i + 1
+        out.push(RowAction { keywords: "emoji category filter jump", ..act_make(RowActionKind.ShowEmojiCategory { category: c }, "Show ${emoji_category_plural(c)}", "square.grid.2x2", if digit <= 9 { "⌘$digit" } else { "" }) })
+    }
+    act_mark_group(mut out, start)
+}
+
+/// The category ⌘1…⌘9 shows; ⌘0 shows every emoji.
+priv fn emoji_category_for_digit(key: u32) -> Option<EmojiCategory> {
+    if key >= '1' && key <= '9' { .Some(EMOJI_CATEGORIES[(key - '1').to_u64()]) } else { .None }
+}
+
+/// Filter the open grid to `category`, or show every emoji again, from the first tile.
+priv fn app_show_emoji_category(mut st: LauncherState, host: HostHandle, category: Option<EmojiCategory>) needs { Lookup, std.sys.Clock } {
+    st.input.emoji_category = category
+    app_rebuild_emoji_rows(mut st, host, now_epoch_s())
+    st.selected = 0
+    st.scroll_y = 0.0
+    app_clear_toast(mut st)
+    st.dirty = true
+}
+
+/// ⇥ and ⇧⇥ in the Emoji grid.
+priv fn app_step_emoji_category(mut st: LauncherState, host: HostHandle, fwd: bool) needs { Lookup, std.sys.Clock } {
+    app_show_emoji_category(mut st, host, emoji_category_step(st.input.emoji_category, fwd))
+}
+
+/// `config set` and Settings put a new tile size on the open grid here, with the selection in view.
+priv fn app_sync_emoji_grid_size(mut st: LauncherState) {
+    if st.mode is ViewMode.Emoji {
+        let lv = emoji_viewport_for(st)
+        let (row, _) = emoji_tile_row_col(emoji_grid_for(st), st.selected)
+        st.scroll_y = lv.reveal(lv.clamp(st.scroll_y), row)
+        st.dirty = true
+    }
+}
+
+priv fn app_step_emoji_grid_size(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
+    st.overrides.emoji_grid_size = st.overrides.emoji_grid_size.step(forward)
+    save_override_store(st.home, st.overrides)
+    app_sync_emoji_grid_size(mut st)
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, "Emoji size: ${st.overrides.emoji_grid_size.label()}", now_ns)
+}
