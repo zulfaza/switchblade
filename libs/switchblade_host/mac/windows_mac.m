@@ -667,9 +667,10 @@ uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8
         for (NSUInteger i = 0; i < screens.count; i++) {
             NSScreen *scr = screens[i];
             NSRect f = scr.frame, v = scr.visibleFrame;
-            [resp appendFormat:@"SCR\t%lu\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\n",
+            [resp appendFormat:@"SCR\t%lu\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%@\n",
                 (unsigned long)i, (double)f.origin.x, (double)f.origin.y, (double)f.size.width, (double)f.size.height,
-                (double)v.origin.x, (double)v.origin.y, (double)v.size.width, (double)v.size.height, (double)scr.backingScaleFactor];
+                (double)v.origin.x, (double)v.origin.y, (double)v.size.width, (double)v.size.height, (double)scr.backingScaleFactor,
+                wins_display_uuid(scr)];
         }
         if (AXIsProcessTrusted()) {
             pid_t target_pid = wins_resolve_prev_target_pid(d);

@@ -44,13 +44,15 @@ pub struct WinLayoutSnapshot {
     pub windows: Vec<LiveWindowFrame> = []
 }
 
-/// One saved window slot: stable bundle ID, creation-order ordinal, display index, and rect
+/// One saved window slot: stable bundle ID, creation-order ordinal, display, and rect
 /// normalized to [0..WIN_LAYOUT_REL_SCALE] within that display's visible rect.
 pub struct WinLayoutSlot {
     pub bundle: str = ""
     pub app: str = ""
     pub ordinal: u64 = 0
     pub display_idx: u64 = 0
+    /// Identity of the display; files from before it was stored have only the index.
+    pub display: Option<WinDisplayId> = .None
     pub rx: u64 = 0
     pub ry: u64 = 0
     pub rw: u64 = 0
@@ -110,11 +112,31 @@ pub enum WinLayoutNameVerdict {
     Taken,
 }
 
+/// What happened to each window of a layout.
+@derive(Eq, Copy)
+pub struct WinLayoutTally {
+    pub moved: u64 = 0
+    pub unchanged: u64 = 0
+    pub missing: u64 = 0
+    pub fixed: u64 = 0
+    pub failed: u64 = 0
+    /// Windows whose saved display is not connected.
+    pub away: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WinLayoutTally.plus(a: WinLayoutTally, b: WinLayoutTally) -> WinLayoutTally {
+    WinLayoutTally {
+        moved: a.moved + b.moved, unchanged: a.unchanged + b.unchanged, missing: a.missing + b.missing,
+        fixed: a.fixed + b.fixed, failed: a.failed + b.failed, away: a.away + b.away,
+    }
+}
+
 pub enum WinLayoutApplyPlan {
-    Ready { moves: Vec<WinLayoutMove>, unchanged: u64, missing: u64, fixed: u64 },
+    /// `absent` names the lowercase bundle of each app without a window here; `tally.missing` counts them.
+    Ready { moves: Vec<WinLayoutMove>, tally: WinLayoutTally, absent: Vec<str> },
     DisplayMismatch { saved: u64, current: u64 },
     Ambiguous { count: u64 },
-    NothingToApply { missing: u64, fixed: u64 },
 }
 
 priv struct WlBundleSeen {
@@ -328,6 +350,7 @@ priv fn win_layout_capture(snap: WinLayoutSnapshot) -> WinLayoutCapture {
             app: wl_app_label(w.app, w.bundle),
             ordinal: ord,
             display_idx: di,
+            display: snap.displays[di].id,
             rx,
             ry,
             rw,
@@ -470,7 +493,7 @@ pub fn WindowLayoutsStore.remove_at(mut store: WindowLayoutsStore, idx: u64) -> 
 }
 
 /// Encode `store` as `SWITCHBLADE_WIN_LAYOUTS_V1` TSV (`L` and `S` lines). Stores only layout
-/// name, display count, bundle ID, app label, ordinal, display index, and relative coordinates.
+/// name, display count, bundle ID, app label, ordinal, display index, relative coordinates, and display ID.
 pub fn WindowLayoutsStore.encode_tsv(store: WindowLayoutsStore) -> str {
     let buf = std.bytes.Bytes.with_capacity(64 + store.items.len() * 192)
     buf.push_str(WIN_LAYOUTS_TSV_HEADER)
@@ -499,6 +522,10 @@ pub fn WindowLayoutsStore.encode_tsv(store: WindowLayoutsStore) -> str {
             buf.push_u64(s.rw)
             buf.push_byte('\t')
             buf.push_u64(s.rh)
+            if s.display is .Some(id) {
+                buf.push_byte('\t')
+                for w in id.words { buf.push_hex(w.to_u64(), 8, std.enc.Case.Lower) }
+            }
             buf.push_byte('\n')
         }
     }
@@ -555,7 +582,8 @@ pub fn WindowLayoutsStore.decode_tsv(raw: str) -> WindowLayoutsStore {
             if rw == 0 || rw > WIN_LAYOUT_REL_SCALE || rh == 0 || rh > WIN_LAYOUT_REL_SCALE { continue }
             let bkey = std.text.lower(bundle)
             if wl_has_slot_key(cur.slots, bkey, ordinal) { continue }
-            cur.slots.push(WinLayoutSlot { bundle, app, ordinal, display_idx: di, rx, ry, rw, rh })
+            let display: Option<WinDisplayId> = if f.len() >= 10 { WinDisplayId.parse(f[9]) } else { .None }
+            cur.slots.push(WinLayoutSlot { bundle, app, ordinal, display_idx: di, display, rx, ry, rw, rh })
         }
     }
     if has_cur && cur.slots.len() > 0 {
@@ -564,12 +592,41 @@ pub fn WindowLayoutsStore.decode_tsv(raw: str) -> WindowLayoutsStore {
     store
 }
 
-/// Resolve `layout` against a live `snap`. Refuses the whole apply on display-count mismatch or
-/// ambiguity (empty bundle, duplicate slot, or ambiguous live bundle); skips missing and
-/// non-resizable windows. Never opens or closes apps.
+/// The connected display of `slot`: by identity, or by index for a slot saved without one.
+priv fn win_layout_display_for(slot: WinLayoutSlot, displays: Vec<WinDisplay>) -> Option<u64> {
+    if slot.display is .Some(want) {
+        for i: u64 in 0..displays.len() { if displays[i].id == Option<WinDisplayId>.Some(want) { return .Some(i) } }
+        return .None
+    }
+    if slot.display_idx < displays.len() { .Some(slot.display_idx) } else { .None }
+}
+
+/// Live windows of `bundle_key` that a layout can place, by ascending window ID so a focus change
+/// never swaps ordinals.
+priv fn wl_windows_of(snap: WinLayoutSnapshot, bundle_key: str) -> Vec<LiveWindowFrame> {
+    let out: Vec<LiveWindowFrame> = []
+    for w in snap.windows {
+        if wl_is_active_std(w) && w.ax_matched && w.wid > 0 && std.text.lower(w.bundle) == bundle_key { out.push(w.clone()) }
+    }
+    out.sort_by(|a: LiveWindowFrame, b: LiveWindowFrame| -> std.Ordering { std.Ord.cmp(a.wid, b.wid) })
+    out
+}
+
+/// The window that was in front when `layout` was saved, if it is open.
+priv fn win_layout_front_window(layout: SavedWindowLayout, snap: WinLayoutSnapshot) -> Option<LiveWindowFrame> {
+    if layout.slots.len() == 0 { return .None }
+    let wins = wl_windows_of(snap, std.text.lower(layout.slots[0].bundle))
+    let ord = layout.slots[0].ordinal
+    if ord < wins.len() { .Some(wins[ord].clone()) } else { .None }
+}
+
+/// Resolve `layout` against a live `snap`. A slot whose display is not connected is skipped. Refuses
+/// the whole apply on ambiguity (empty bundle, duplicate slot, or ambiguous live bundle), and on a
+/// display-count mismatch when the layout has no display identities. Never opens or closes apps.
 priv fn win_layout_plan_apply(layout: SavedWindowLayout, snap: WinLayoutSnapshot) -> WinLayoutApplyPlan {
     let cur_d = snap.displays.len()
-    if layout.display_count == 0 || layout.display_count != cur_d {
+    let by_index = for s in layout.slots { if s.display is .None { break true } } else { false }
+    if by_index && layout.display_count != cur_d {
         return .DisplayMismatch { saved: layout.display_count, current: cur_d }
     }
     let ambig = wl_ambiguous_bundles(snap.windows, snap.incomplete)
@@ -591,44 +648,27 @@ priv fn win_layout_plan_apply(layout: SavedWindowLayout, snap: WinLayoutSnapshot
         return .Ambiguous { count: ambig_count }
     }
     let moves: Vec<WinLayoutMove> = []
-    let unchanged: u64 = 0
-    let missing: u64 = 0
-    let fixed: u64 = 0
+    let tally = WinLayoutTally {}
+    let absent: Vec<str> = []
     for s in seen_slots {
-        if s.display_idx >= cur_d { missing = missing + 1; continue }
+        let di = win_layout_display_for(s, snap.displays) ?? { tally.away = tally.away + 1; continue }
         let bkey = std.text.lower(s.bundle)
-        let cands: Vec<u64> = []
-        for i: u64 in 0..snap.windows.len() {
-            let w = snap.windows[i]
-            if wl_is_active_std(w) && w.ax_matched && w.wid > 0 && std.text.lower(w.bundle) == bkey {
-                cands.push(i)
-            }
+        let wins = wl_windows_of(snap, bkey)
+        if s.ordinal >= wins.len() {
+            tally.missing = tally.missing + 1
+            if wins.len() == 0 && !wl_has_str(absent, bkey) { absent.push(bkey) }
+            continue
         }
-        // Sort same-bundle windows by ascending CGWindowID so focus changes never swap ordinals.
-        for i: u64 in 1..cands.len() {
-            let cur_i = cands[i]
-            let j: u64 = i
-            while j > 0 && snap.windows[cands[j - 1]].wid > snap.windows[cur_i].wid {
-                cands[j] = cands[j - 1]
-                j = j - 1
-            }
-            cands[j] = cur_i
-        }
-        if s.ordinal >= cands.len() { missing = missing + 1; continue }
-        let live = snap.windows[cands[s.ordinal]]
-        if !live.movable || !live.resizable { fixed = fixed + 1; continue }
-        let target = win_layout_rect_from_rel(s.rx, s.ry, s.rw, s.rh, snap.displays[s.display_idx].visible)
+        let live = wins[s.ordinal]
+        if !live.movable || !live.resizable { tally.fixed = tally.fixed + 1; continue }
+        let target = win_layout_rect_from_rel(s.rx, s.ry, s.rw, s.rh, snap.displays[di].visible)
         if win_rects_close(live.frame, target, 1.0) {
-            unchanged = unchanged + 1
+            tally.unchanged = tally.unchanged + 1
         } else {
             moves.push(WinLayoutMove { pid: live.pid, wid: live.wid, prev: live.frame, target })
         }
     }
-    if moves.len() == 0 && unchanged == 0 {
-        .NothingToApply { missing, fixed }
-    } else {
-        .Ready { moves, unchanged, missing, fixed }
-    }
+    .Ready { moves, tally, absent }
 }
 
 priv fn wl_plural(n: u64, one: str, many: str) -> str {
@@ -641,35 +681,29 @@ priv fn wl_push_part(mut buf: std.bytes.Bytes, first: bool, text: str) -> bool {
     false
 }
 
-/// Concise toast describing an applied layout's moved/unchanged/skipped counts.
-priv fn win_layout_applied_toast(name: str, moved: u64, unchanged: u64, missing: u64, fixed: u64, failed: u64) -> str {
-    let skipped = fixed + failed
-    if moved == 0 && unchanged > 0 && missing == 0 && skipped == 0 {
+/// Concise toast describing what happened to each window of an applied layout.
+priv fn win_layout_applied_toast(name: str, t: WinLayoutTally) -> str {
+    let skipped = t.fixed + t.failed
+    if t.moved == 0 && t.unchanged > 0 && t.missing + skipped + t.away == 0 {
         return "\"$name\" already in place"
     }
-    if moved == 0 && unchanged == 0 {
-        if failed > 0 { return "Couldn't move windows for \"$name\"" }
-        return win_layout_nothing_toast(name, missing, fixed)
+    if t.moved == 0 && t.unchanged == 0 {
+        return if t.failed > 0 { "Couldn't move windows for \"$name\"" }
+            else if t.away > 0 && t.missing + t.fixed == 0 { "\"$name\": its display isn't connected" }
+            else if t.fixed > 0 && t.missing > 0 { "\"$name\": ${t.fixed} fixed, ${t.missing} missing" }
+            else if t.fixed > 0 { "\"$name\": no resizable matching windows" }
+            else { "\"$name\": no matching open windows" }
     }
     let buf = std.bytes.Bytes.with_capacity(96)
     buf.push_str("Applied \"$name\" (")
     let first = true
-    if moved > 0 { first = wl_push_part(mut buf, first, "$moved moved") }
-    if unchanged > 0 { first = wl_push_part(mut buf, first, "$unchanged set") }
-    if missing > 0 { first = wl_push_part(mut buf, first, "$missing missing") }
+    if t.moved > 0 { first = wl_push_part(mut buf, first, "${t.moved} moved") }
+    if t.unchanged > 0 { first = wl_push_part(mut buf, first, "${t.unchanged} set") }
+    if t.missing > 0 { first = wl_push_part(mut buf, first, "${t.missing} missing") }
     if skipped > 0 { first = wl_push_part(mut buf, first, "$skipped skipped") }
+    if t.away > 0 { let _ = wl_push_part(mut buf, first, "${t.away} without a display") }
     buf.push_byte(')')
     bytes_into_str(buf)
-}
-
-priv fn win_layout_nothing_toast(name: str, missing: u64, fixed: u64) -> str {
-    if fixed > 0 && missing > 0 {
-        "\"$name\": $fixed fixed, $missing missing"
-    } else if fixed > 0 {
-        "\"$name\": no resizable matching windows"
-    } else {
-        "\"$name\": no matching open windows"
-    }
 }
 
 /// Concise status line for the save-layout editor header.

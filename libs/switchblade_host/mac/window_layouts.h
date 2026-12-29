@@ -337,6 +337,16 @@ static inline void wins_append_window_frames(NSMutableString *out, uint32_t req_
     }
 }
 
+// The UUID stays the same across reconnects; CGDirectDisplayID and the screen order do not.
+static inline NSString *wins_display_uuid(NSScreen *screen) {
+    NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+    CFUUIDRef uuid = number ? CGDisplayCreateUUIDFromDisplayID((CGDirectDisplayID)number.unsignedIntValue) : NULL;
+    if (!uuid) return @"";
+    NSString *text = CFBridgingRelease(CFUUIDCreateString(NULL, uuid));
+    CFRelease(uuid);
+    return text ?: @"";
+}
+
 static inline void wins_append_target_frame(NSMutableString *out, pid_t target_pid, bool want_win, SbWinTargetHint *hint) {
     uint32_t wid = 0u;
     AXUIElementRef win = (target_pid > 0) ? wins_copy_focused_ax_window(target_pid, &wid) : NULL;
