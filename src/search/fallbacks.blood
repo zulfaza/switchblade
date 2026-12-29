@@ -1,6 +1,6 @@
 /// Fallback commands: the rows Root ends a search with when nothing answers it inline, chosen and
-/// ordered in Settings › Search › Fallback Commands from every quicklink plus Ask AI. A quicklink's
-/// key is its `ql:<keyword>` key, Ask AI's the Ask AI command's slug. overrides.tsv keeps one `FB` row
+/// ordered in Settings › Search › Fallback Commands from every quicklink plus Ask AI and Search Files. A
+/// quicklink's key is its `ql:<keyword>` key, the others' their command's slug. overrides.tsv keeps one `FB` row
 /// per chosen key in order (a lone `FB` row for none); a file without any keeps Google, then GitHub.
 namespace switchblade
 
@@ -9,7 +9,16 @@ priv const FALLBACK_ASK_AI_SYMBOL: str = "bubble.left.and.text.bubble.right"
 /// Settings › Search › Fallback Commands' symbol, on its row and its page's footer.
 priv const FALLBACK_SETTINGS_SYMBOL: str = "arrow.turn.down.right"
 
-/// One Settings › Fallback Commands row: a quicklink or Ask AI, and whether Root shows it.
+/// What ↵ does on a `Command` row: run its catalog command, or hand the typed text to one.
+@derive(Eq)
+pub enum CommandRun {
+    Catalog
+    AskAi { prompt: str }
+    SearchFiles { query: str }
+    OpenUrl { url: str }
+}
+
+/// One Settings › Fallback Commands row: a quicklink, Ask AI or Search Files, and whether Root shows it.
 pub struct FallbackItem {
     pub key: str
     pub title: str
@@ -21,6 +30,20 @@ pub struct FallbackItem {
 /// Ask AI's fallback key: the Ask AI command's slug.
 priv fn fallback_ask_ai_key() -> str {
     cmd_slug(SystemAction.OpenChat)
+}
+
+/// Search Files' fallback key: the Search Files command's slug.
+priv fn fallback_search_files_key() -> str {
+    cmd_slug(SystemAction.SearchFiles)
+}
+
+/// The fallback that `row` is, or "" when it is a quicklink or not a fallback.
+priv fn row_fallback_key(row: DisplayRow) -> str {
+    match row.run {
+        .AskAi { .. } => fallback_ask_ai_key()
+        .SearchFiles { .. } => fallback_search_files_key()
+        .Catalog | .OpenUrl { .. } => ""
+    }
 }
 
 /// The fallbacks before anyone picks their own: Google, then GitHub.
@@ -77,13 +100,13 @@ priv fn fallbacks_encode(mut buf: std.bytes.Bytes, o: OverrideStore) {
     }
 }
 
-/// Keys from a comma-separated list (`--fallbacks ai,g,wiki`): `ai` or `ask` is Ask AI, a bare
-/// keyword is that quicklink, a full key stays as written, and `none` (or nothing) chooses none.
+/// Keys from a comma-separated list (`--fallbacks ai,g,wiki`): `ai` or `ask` is Ask AI, `files`
+/// is Search Files, a bare keyword is that quicklink, a full key stays as written, and `none` (or nothing) chooses none.
 priv fn fallback_parse_list(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     for part in std.text.split(raw, ",") {
         let p = std.text.lower(std.text.trim(part))
-        let k: str = if p == "ai" || p == "ask" { fallback_ask_ai_key() } else if p.len() == 0 || p == "none" || std.text.contains(p, ":") { p.clone() } else { "ql:$p" }
+        let k: str = if p == "ai" || p == "ask" { fallback_ask_ai_key() } else if p == "files" { fallback_search_files_key() } else if p.len() == 0 || p == "none" || std.text.contains(p, ":") { p.clone() } else { "ql:$p" }
         if k.len() > 0 && k != "none" && !fallback_has(out, k) { out.push(k) }
     }
     out
@@ -94,6 +117,9 @@ priv fn fallback_item_for(links: Vec<Quicklink>, key: str, on: bool) -> Option<F
     if key == fallback_ask_ai_key() {
         return .Some(FallbackItem { key: key.clone(), title: FALLBACK_ASK_AI_TITLE, detail: "OpenCode", symbol: FALLBACK_ASK_AI_SYMBOL, on })
     }
+    if key == fallback_search_files_key() {
+        return .Some(FallbackItem { key: key.clone(), title: "Search Files", detail: "Switchblade", symbol: "folder.fill", on })
+    }
     for l in links {
         if quicklink_key(l) == key {
             return .Some(FallbackItem { key: key.clone(), title: l.name.clone(), detail: quicklink_host(l.url), symbol: l.symbol.clone(), on })
@@ -102,16 +128,17 @@ priv fn fallback_item_for(links: Vec<Quicklink>, key: str, on: bool) -> Option<F
     .None
 }
 
-/// Every fallback Settings offers: the chosen ones first in their order, then Ask AI and each other
-/// quicklink in the Quicklinks list's order.
+/// Every fallback Settings offers: the chosen ones first in their order, then Ask AI, Search Files
+/// and each other quicklink in the Quicklinks list's order.
 priv fn fallback_items(links: Vec<Quicklink>, keys: Vec<str>) -> Vec<FallbackItem> {
     let out: Vec<FallbackItem> = []
     for k in keys {
         if fallback_item_for(links, k, true) is .Some(it) { out.push(it) }
     }
-    let ask = fallback_ask_ai_key()
-    if !fallback_has(keys, ask) {
-        if fallback_item_for(links, ask, false) is .Some(it) { out.push(it) }
+    for k in [fallback_ask_ai_key(), fallback_search_files_key()] {
+        if !fallback_has(keys, k) {
+            if fallback_item_for(links, k, false) is .Some(it) { out.push(it) }
+        }
     }
     for l in links {
         let k = quicklink_key(l)
@@ -186,29 +213,31 @@ priv fn fallback_summary(items: Vec<FallbackItem>) -> str {
     if n == 0 { "None" } else if n == 1 { names[0].clone() } else if n == 2 { "${names[0]}, ${names[1]}" } else { "${names[0]}, ${names[1]} +${n - 2}" }
 }
 
-/// Root's Ask AI fallback row: asks the query itself (↵ opens Ask AI and sends it).
-priv fn fallback_ask_ai_row(cmds: Vec<SystemCmd>, q: str) -> Option<DisplayRow> {
-    let ask = fallback_ask_ai_key()
+/// Root's fallback row for the command `key`: Ask AI asks `q` itself, Search Files searches it.
+priv fn fallback_command_row(cmds: Vec<SystemCmd>, key: str, q: str) -> Option<DisplayRow> {
     for i: u64 in 0..cmds.len() {
-        if cmds[i].slug == ask {
+        if cmds[i].slug == key {
             let rc = RankReceipt { rank_key: pack_rank_key(1, 10000, 10000, 0, 0), stratum: 1 }
-            let row = row_from_cmd_rc(cmds, CmdId { raw: i.to_u32() }, false, rc)
-            return .Some(DisplayRow { title: "Ask AI \"$q\"", subtitle: "OpenCode", kind_label: FALLBACK_ASK_AI_TITLE, copy_text: q.clone(), uri_key: "", ask_prompt: q.clone(), ..row })
+            let row = DisplayRow { copy_text: q.clone(), uri_key: "", ..row_from_cmd_rc(cmds, CmdId { raw: i.to_u32() }, false, rc) }
+            return .Some(if key == fallback_ask_ai_key() {
+                DisplayRow { title: "Ask AI \"$q\"", subtitle: "OpenCode", kind_label: FALLBACK_ASK_AI_TITLE, run: CommandRun.AskAi { prompt: q.clone() }, run_label: "Ask", ..row }
+            } else {
+                DisplayRow { title: "Search Files for \"$q\"", subtitle: "", kind_label: "Search Files", run: CommandRun.SearchFiles { query: q.clone() }, run_label: "Search", ..row }
+            })
         }
     }
     .None
 }
 
 /// Root's fallback rows for `query` in the chosen order: a quicklink searches it (or opens, when its
-/// URL takes no query) and Ask AI asks it. A blank or multi-line query gets none.
+/// URL takes no query), Ask AI asks it and Search Files looks for it. A blank or multi-line query gets none.
 priv fn fallback_rows(links: Vec<Quicklink>, cmds: Vec<SystemCmd>, keys: Vec<str>, query: str) -> Vec<DisplayRow> {
     let out: Vec<DisplayRow> = []
     let q = std.text.trim(query)
     if q.len() == 0 || std.text.contains(query, "\n") || std.text.contains(query, "\r") { return out }
-    let ask = fallback_ask_ai_key()
     for k in keys {
-        if k == ask {
-            if fallback_ask_ai_row(cmds, q) is .Some(row) { out.push(row) }
+        if k == fallback_ask_ai_key() || k == fallback_search_files_key() {
+            if fallback_command_row(cmds, k, q) is .Some(row) { out.push(row) }
         } else if k.starts_with("ql:") {
             if quicklink_fallback_match(links, k[3..k.len()].clone(), q) is .Some(m) { out.push(row_from_quicklink_match(m, 1)) }
         }
@@ -216,7 +245,12 @@ priv fn fallback_rows(links: Vec<Quicklink>, cmds: Vec<SystemCmd>, keys: Vec<str
     out
 }
 
-/// ⌘K on Root's Ask AI fallback row.
-priv fn build_ask_ai_fallback_actions() -> Vec<RowAction> {
-    [act_make(RowActionKind.RunCommand, "Ask AI", FALLBACK_ASK_AI_SYMBOL, "↵")]
+/// ⌘K on a Root row that hands the typed text to a command.
+priv fn build_command_run_actions(row: DisplayRow) -> Vec<RowAction> {
+    match row.run {
+        .AskAi { .. } => [act_make(RowActionKind.RunCommand, "Ask AI", FALLBACK_ASK_AI_SYMBOL, "↵")]
+        .SearchFiles { .. } => [act_make(RowActionKind.RunCommand, "Search Files", "folder", "↵")]
+        .OpenUrl { .. } => build_typed_url_actions()
+        .Catalog => if row.uri_key == DIRECT_PATH_URI_KEY { build_direct_path_actions() } else { build_command_actions(row.run_label) }
+    }
 }

@@ -11,15 +11,36 @@ priv fn app_suspend_custom_hotkeys(host: HostHandle) needs { Input } {
     for i: u64 in 0..HOTKEY_CUSTOM_MAX { host_unregister_hotkey(host, HOTKEY_CUSTOM_BASE + i) }
 }
 
+/// Whether the item that `key` runs is gone: an uninstalled app, a deleted quicklink or layout, or a
+/// setting that this platform does not have.
 priv fn app_hotkey_missing(st: LauncherState, key: str) -> bool {
     if key.starts_with("ext:") { return st.catalog.exts.find_id(key) is .None }
+    if key.starts_with("ql:") { return !st.catalog.quicklinks.any(|q: Quicklink| -> bool { quicklink_key(q) == key }) }
+    if key.starts_with("pane:") { return !st.catalog.panes.any(|p: SettingsPane| -> bool { p.slug == key }) }
+    if key.starts_with("setting:") {
+        let row = setting_row_for_key(key) ?? return true
+        return !row.support().supports(st.platform) || !row.section().support().supports(st.platform)
+    }
+    if key.starts_with(WIN_LAYOUT_KEY_PREFIX) {
+        let saved = st.live.win_layout.saved
+        return saved.loaded && !saved.read_failed && win_layout_index_for_key(saved, key) is .None
+    }
     for k in st.catalog.missing_hotkey_apps { if k == key { return true } }
     false
+}
+
+priv fn app_missing_hotkeys(st: LauncherState) -> Vec<str> {
+    let missing: Vec<str> = []
+    for hk in st.overrides.hotkeys { if app_hotkey_missing(st, hk.key) { missing.push(hk.key.clone()) } }
+    missing
 }
 
 /// A warm catalog may be stale or incomplete, and a valid target may be outside its
 /// roots. Check only saved filesystem targets, by exact path, off the draw path.
 priv fn app_probe_hotkey_apps(mut st: LauncherState) needs { std.sys.Fs } {
+    for hk in st.overrides.hotkeys {
+        if hk.key.starts_with(WIN_LAYOUT_KEY_PREFIX) { app_win_layouts_ensure_loaded(mut st); break }
+    }
     if !st.is_live() { return () }
     st.catalog.missing_hotkey_apps = hotkey_missing_apps(st.overrides.hotkeys, st.platform)
 }
@@ -139,9 +160,19 @@ priv fn app_run_custom_hotkey(mut st: LauncherState, mut vs: LauncherViewState, 
             host_open_app_url(path)
         } else if key.starts_with("snip:") || key.starts_with("script:") {
             app_run_item_hotkey(mut st, mut vs, host, key, now_ns)
-        } else if key.starts_with("ext:") {
+        } else if key.starts_with("ql:") {
+            app_run_quicklink_hotkey(mut st, mut vs, host, key, now_ns)
+        } else if key.starts_with("pane:") {
+            app_run_pane_hotkey(mut st, host, key, now_ns)
+        } else if key.starts_with(WIN_LAYOUT_KEY_PREFIX) {
+            app_run_win_layout_hotkey(mut st, mut vs, host, key, now_ns)
+        } else if key.starts_with("ext:") || key.starts_with("setting:") {
             let was_standalone = !st.visible || st.panel.opened_via_hotkey
-            app_run_ext_hotkey(mut st, mut vs, host, key, now_ns)
+            if key.starts_with("setting:") {
+                app_run_setting_hotkey(mut st, mut vs, host, key, now_ns)
+            } else {
+                app_run_ext_hotkey(mut st, mut vs, host, key, now_ns)
+            }
             if was_standalone && st.visible && !(st.mode is ViewMode.Root | ViewMode.Onboarding | ViewMode.Speedtest) {
                 st.panel.opened_via_hotkey = true
             }
@@ -200,7 +231,7 @@ priv fn hotkey_item_title(cmds: Vec<SystemCmd>, key: str) -> str {
 /// The footer icon for item `key`: the selected Root row's own icon when it is that item, an app's
 /// bundle, or a command's symbol; `keyboard` otherwise.
 priv fn hotkey_item_icon(st: LauncherState, key: str) -> (str, str) {
-    if key.starts_with("ext:") || audio_is_cmd_slug(key) {
+    if key.starts_with("ext:") || audio_is_cmd_slug(key) || key.starts_with("ql:") || key.starts_with("pane:") || key.starts_with("setting:") || key.starts_with(WIN_LAYOUT_KEY_PREFIX) {
         let (_, path, symbol) = hotkey_row_label(st, key)
         return (path, symbol)
     }
@@ -293,6 +324,16 @@ priv fn app_save_bindings(st: LauncherState) -> bool needs { Store, std.sys.Fs }
         host_write_private_config(st.home, "overrides.tsv", OverrideStore.encode_tsv(st.overrides)))
 }
 
+/// Drop the shortcut of the deleted item `key`. After a failed save it stays, unregistered and listed as missing.
+priv fn app_forget_hotkey(mut st: LauncherState, host: HostHandle, key: str) -> bool needs { Store, Input, std.sys.Fs } {
+    let original = st.overrides.hotkeys.clone()
+    if !OverrideStore.clear_hotkey(mut st.overrides, key) { return true }
+    let saved = app_save_bindings(st)
+    if !saved { st.overrides.hotkeys = original }
+    if !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
+    saved
+}
+
 priv fn app_after_hotkeys_changed(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str) needs { AppServices, std.sys.Clock } {
     if st.mode is ViewMode.Root {
         app_refresh_binding_results(mut st, mut vs, host, key)
@@ -364,7 +405,7 @@ priv fn app_recorder_mods(mut st: LauncherState, mods: u32) {
 priv fn app_recorder_offer(mut st: LauncherState, owner: UserHotkey) {
     let (title, _, _) = hotkey_row_label(st, owner.key)
     let group = if hotkey_kind_label(st.catalog.exts, owner.key) == AI_COMMANDS_TITLE { " · $AI_COMMANDS_TITLE" } else { "" }
-    let suffix = if app_hotkey_missing(st, owner.key) { " · Not installed" } else if !app_hotkey_enabled(st, owner.key) { " · Off" } else { "" }
+    let suffix = if app_hotkey_missing(st, owner.key) { " · ${hotkey_missing_label(owner.key)}" } else if !app_hotkey_enabled(st, owner.key) { " · Off" } else { "" }
     app_set_recorder_note(mut st, "Used by $title$group$suffix")
     st.overlay.actions.rec.release_mask = owner.mods
     st.overlay.actions.rec.before = st.overrides.hotkeys.clone()
