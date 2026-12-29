@@ -1,0 +1,216 @@
+/// Regression tests for dynamic Root search row title width (`root_row_title_limit` and
+/// `view_emit_root_row` in `view.blood`).
+namespace switchblade
+
+priv fn vrt_file(title: str, subtitle: str, kind_label: str) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.Entry,
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        kind_label: kind_label.clone(),
+        copy_text: title.clone(),
+    }
+}
+
+priv fn vrt_run_text(vs: LauncherViewState, run: ui.TextRun) -> str {
+    let txt = bytes_into_str(vs.text)
+    let lo = run.byte_off.to_u64()
+    txt[lo..(lo + run.byte_len.to_u64())].clone()
+}
+
+/// First text run inside row `row_idx`'s vertical band whose font size matches `size_pt`.
+priv fn vrt_row_run_at_size(vs: LauncherViewState, ry: f32, size_pt: f32) -> Option<ui.TextRun> {
+    for i: u64 in 0..vs.buffers.runs.len() {
+        let t = vs.buffers.runs[i]
+        let r = vt_rect(t.rect)
+        if r.y >= ry && r.bottom() <= ry + ROOT_ROW_H && vt_size(t) == size_pt {
+            break .Some(t)
+        }
+    } else {
+        .None
+    }
+}
+
+/// First text run inside `[ry, ry + ROOT_ROW_H]` with exact text `want`.
+priv fn vrt_row_run_text(vs: LauncherViewState, ry: f32, want: str) -> Option<ui.TextRun> {
+    for i: u64 in 0..vs.buffers.runs.len() {
+        let t = vs.buffers.runs[i]
+        let r = vt_rect(t.rect)
+        if r.y >= ry && r.bottom() <= ry + ROOT_ROW_H && vrt_run_text(vs, t) == want {
+            break .Some(t)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn vrt_render(st: LauncherState, opts: FrameOptions) -> (LauncherViewState, UiSnapshot) needs { TextMeasure } {
+    let vs = LauncherViewState.new()
+    LauncherViewState.settle_motion(mut vs)
+    render_launcher(mut vs, st, opts, 1764590400, 1_000_000_000)
+    let snap = build_ui_snapshot(st, vs)
+    (vs, snap)
+}
+
+test "Root search shows distinct long quarterly report filenames in Documents without overlap" {
+    let jan = "Quarterly sales report for the North America region, final version - January.pdf"
+    let feb = "Quarterly sales report for the North America region, final version - February.pdf"
+    provide { TextMeasure.Proportional } {
+        for kind in ["PDF", "File"] {
+            let st = test_launcher(ViewMode.Root, true)
+            st.query = "quarterly sales report"
+            st.rows = [vrt_file(jan, "Documents", kind), vrt_file(feb, "Documents", kind)]
+            let lv = root_viewport(st)
+            let (vs, snap) = vrt_render(st, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: false })
+            assert ui_warnings_json(snap.audit_warnings) == "[]"
+            let ry0 = lv.row_y(0.0, 0)
+            let ry1 = lv.row_y(0.0, 1)
+            let .Some(t0) = vrt_row_run_at_size(vs, ry0, TYPE_ROW) else { assert false; return () }
+            let .Some(t1) = vrt_row_run_at_size(vs, ry1, TYPE_ROW) else { assert false; return () }
+            assert vrt_run_text(vs, t0) == jan && vrt_run_text(vs, t1) == feb
+            assert vt_rect(t0.rect).w > 500.0 && vt_rect(t1.rect).w > 500.0
+            for i: u64 in 0..2 {
+                let ry = lv.row_y(0.0, i)
+                let .Some(tr) = vrt_row_run_at_size(vs, ry, TYPE_ROW) else { assert false; return () }
+                let .Some(sr) = vrt_row_run_text(vs, ry, "Documents") else { assert false; return () }
+                let .Some(kr) = vrt_row_run_text(vs, ry, kind) else { assert false; return () }
+                assert vt_rect(tr.rect).right() <= vt_rect(sr.rect).x
+                assert vt_rect(sr.rect).right() <= vt_rect(kr.rect).x
+            }
+        }
+        // Highlight mask spanning bytes < 64 and bit 63 on an 80+ byte title stays aligned.
+        let st = test_launcher(ViewMode.Root, true)
+        st.query = "quarterly"
+        st.rows = [DisplayRow { hl_mask64: 0x8000_0000_0000_01ff, ..vrt_file(feb, "Documents", "PDF") }]
+        let ry = root_viewport(st).row_y(0.0, 0)
+        let (vs, snap) = vrt_render(st, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: false })
+        assert ui_warnings_json(snap.audit_warnings) == "[]"
+        let .Some(sr) = vrt_row_run_text(vs, ry, "Documents") else { assert false; return () }
+        let joined = ""
+        for run in vs.buffers.runs {
+            let r = vt_rect(run.rect)
+            if r.y >= ry && r.bottom() <= ry + ROOT_ROW_H && vt_size(run) == TYPE_ROW {
+                assert r.right() <= vt_rect(sr.rect).x
+                joined = "$joined${vrt_run_text(vs, run)}"
+            }
+        }
+        assert joined == feb
+    }
+}
+
+test "Root long title with short subtitle exceeds 340 pt and clears kind, pin, alias, hotkey and cmd badge" {
+    let huge = "Quarterly sales report for the North America region, final approved executive revision with appendix - January 2026.pdf"
+    provide { TextMeasure.Proportional } {
+        for sub in ["Documents", "src"] {
+            let st = test_launcher(ViewMode.Root, true)
+            st.query = "quarterly"
+            st.rows = [DisplayRow { is_pinned: true, ..vrt_file(huge, sub, "PDF") }]
+            let ry = root_viewport(st).row_y(0.0, 0)
+            let (vs, snap) = vrt_render(st, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: false })
+            assert ui_warnings_json(snap.audit_warnings) == "[]"
+            let .Some(tr) = vrt_row_run_at_size(vs, ry, TYPE_ROW) else { assert false; return () }
+            let .Some(sr) = vrt_row_run_text(vs, ry, sub) else { assert false; return () }
+            let .Some(kr) = vrt_row_run_text(vs, ry, "PDF") else { assert false; return () }
+            let right_edge = PANEL_W - SPINE_X
+            let pin_x = right_edge - view_text_w("PDF", TYPE_UI, 0) - 15.0
+            assert vt_rect(tr.rect).w > 500.0
+            assert vt_rect(tr.rect).right() <= vt_rect(sr.rect).x
+            assert vt_rect(sr.rect).right() <= pin_x
+            assert pin_x + 11.0 <= vt_rect(kr.rect).x
+        }
+
+        // Holding Cmd replaces kind/pin with the ⌘1 cap without snapping back to the old 130 pt clamp.
+        let st_cmd = test_launcher(ViewMode.Root, true)
+        st_cmd.query = "quarterly"
+        st_cmd.rows = [vrt_file(huge, "Documents", "PDF")]
+        let ry_cmd = root_viewport(st_cmd).row_y(0.0, 0)
+        let (vs_cmd, snap_cmd) = vrt_render(st_cmd, FrameOptions { mode: ViewMode.Root, headless: true, cmd_held: true })
+        assert ui_warnings_json(snap_cmd.audit_warnings) == "[]"
+        let .Some(tc) = vrt_row_run_at_size(vs_cmd, ry_cmd, TYPE_ROW) else { assert false; return () }
+        let .Some(sc) = vrt_row_run_text(vs_cmd, ry_cmd, "Documents") else { assert false; return () }
+        let slot_l = PANEL_W - SPINE_X - mini_keycaps_w("⌘1")
+        assert vt_rect(tc.rect).w > 500.0 && vt_rect(sc.rect).right() <= slot_l
+
+        // Alias badge + hotkey + kind label + short subtitle all share the row without overlap.
+        let st_al = test_launcher(ViewMode.Root, true)
+        st_al.query = "clip"
+        st_al.overrides = OverrideStore.demo()
+        OverrideStore.set_alias(mut st_al.overrides, "cb", "cmd:clipboard")
+        st_al.rows = [DisplayRow {
+            kind: DisplayRowKind.Command,
+            title: huge.clone(),
+            subtitle: "Documents",
+            kind_label: "Command",
+            copy_text: "",
+            uri_key: "cmd:clipboard",
+        }]
+        let ry_al = root_viewport(st_al).row_y(0.0, 0)
+        let (vs_al, snap_al) = vrt_render(st_al, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: false })
+        assert ui_warnings_json(snap_al.audit_warnings) == "[]"
+        let .Some(ta) = vrt_row_run_at_size(vs_al, ry_al, TYPE_ROW) else { assert false; return () }
+        let .Some(ba) = vrt_row_run_text(vs_al, ry_al, "cb") else { assert false; return () }
+        let .Some(sa) = vrt_row_run_text(vs_al, ry_al, "Documents") else { assert false; return () }
+        let hk_l = PANEL_W - SPINE_X - view_text_w("Command", TYPE_UI, 0) - 10.0 - mini_keycaps_w("⌘⇧V")
+        assert vt_rect(ta.rect).w > 340.0
+        assert vt_rect(ta.rect).right() <= vt_rect(ba.rect).x
+        assert vt_rect(ba.rect).right() <= vt_rect(sa.rect).x
+        assert vt_rect(sa.rect).right() <= hk_l
+    }
+}
+
+test "Root long title without a visible subtitle uses full available width" {
+    let huge = "Quarterly sales report for the North America region, final approved executive revision with appendix and notes - January 2026.pdf"
+    provide { TextMeasure.Proportional } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.query = "quarterly"
+        st.rows = [vrt_file(huge, "", "PDF")]
+        let ry = root_viewport(st).row_y(0.0, 0)
+        let (vs, snap) = vrt_render(st, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: false })
+        assert ui_warnings_json(snap.audit_warnings) == "[]"
+        let .Some(tr) = vrt_row_run_at_size(vs, ry, TYPE_ROW) else { assert false; return () }
+        let .Some(kr) = vrt_row_run_text(vs, ry, "PDF") else { assert false; return () }
+        let meta_l = PANEL_W - SPINE_X - view_text_w("PDF", TYPE_UI, 0) - 10.0
+        let room = meta_l - ROOT_TEXT_X - ALIAS_GAP
+        assert vt_rect(tr.rect).w >= room - 16.0 && vt_rect(tr.rect).right() <= vt_rect(kr.rect).x
+
+        // Default `hide_row_types: true` gives a file row the full span to the right spine.
+        let (vs_h, snap_h) = vrt_render(st, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: true })
+        assert ui_warnings_json(snap_h.audit_warnings) == "[]"
+        let .Some(th) = vrt_row_run_at_size(vs_h, ry, TYPE_ROW) else { assert false; return () }
+        let full_room = (PANEL_W - SPINE_X) - ROOT_TEXT_X - ALIAS_GAP
+        assert vt_rect(th.rect).w >= full_room - 16.0 && vt_rect(th.rect).right() <= PANEL_W - SPINE_X
+
+        // Hidden App subtitle under `hide_row_types` and duplicate-alias subtitle do not reserve space.
+        let app_row = DisplayRow { kind: DisplayRowKind.App, title: huge.clone(), subtitle: "/Applications/Utilities", kind_label: "Application", copy_text: "" }
+        assert root_row_title_limit(app_row, "", true, meta_l) == room
+        let dup_row = vrt_file(huge, " CB ", "PDF")
+        assert root_row_title_limit(dup_row, "cb", false, meta_l) == room
+    }
+}
+
+test "Root long title with long subtitle keeps both readable and fitted without overlap" {
+    let huge = "Quarterly sales report for the North America region, final approved executive revision with appendix - January 2026.pdf"
+    let long_sub = "~/Projects/acme/finance/2026/quarterly-reports/north-america/approved/final-archive"
+    provide { TextMeasure.Proportional } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.query = "quarterly"
+        st.rows = [vrt_file(huge, long_sub, "PDF")]
+        let ry = root_viewport(st).row_y(0.0, 0)
+        let (vs, snap) = vrt_render(st, FrameOptions { mode: ViewMode.Root, headless: true, hide_row_types: false })
+        assert ui_warnings_json(snap.audit_warnings) == "[]"
+        let .Some(tr) = vrt_row_run_at_size(vs, ry, TYPE_ROW) else { assert false; return () }
+        let .Some(sr) = vrt_row_run_at_size(vs, ry, TYPE_BODY) else { assert false; return () }
+        let .Some(kr) = vrt_row_run_text(vs, ry, "PDF") else { assert false; return () }
+        assert vt_rect(tr.rect).w >= 340.0
+        assert vt_rect(sr.rect).w > ROOT_SUBTITLE_MIN_W
+        assert view_text_w(vrt_run_text(vs, sr), TYPE_BODY, 0) <= vt_rect(sr.rect).w
+        assert vt_rect(tr.rect).right() <= vt_rect(sr.rect).x
+        assert vt_rect(sr.rect).right() <= vt_rect(kr.rect).x
+
+        // Even with tight room, a long subtitle never shrinks `title_limit` below 340 pt.
+        let tight_meta_l = ROOT_TEXT_X + ALIAS_GAP + 400.0
+        assert root_row_title_limit(vrt_file(huge, long_sub, "PDF"), "", false, tight_meta_l) == ROOT_TITLE_MIN_LIMIT
+        let narrow_meta_l = ROOT_TEXT_X + ALIAS_GAP + 200.0
+        assert root_row_title_limit(vrt_file(huge, long_sub, "PDF"), "", false, narrow_meta_l) == 200.0
+    }
+}
