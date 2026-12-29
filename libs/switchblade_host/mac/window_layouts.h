@@ -7,6 +7,7 @@
 
 #define SB_WM_REQ_WIN              1u
 #define SB_WM_REQ_WFRAME           2u
+#define SB_WM_READ_FRAMES          4u
 
 #define SB_WFRAME_FLAG_MINIMIZED   1u
 #define SB_WFRAME_FLAG_FULLSCREEN  2u
@@ -31,6 +32,8 @@
 @implementation SbWinAsyncBox
 @end
 
+static char      g_wins_frames_buf[WINS_MAX_BYTES];
+static G2TsvSlot g_wins_frames_slot = G2_TSV_SLOT_INIT(g_wins_frames_buf, true);
 static _Atomic bool g_wins_metrics_busy = false;
 static _Atomic bool g_wins_strict_busy = false;
 
@@ -361,6 +364,22 @@ static inline NSString *wins_display_uuid(NSScreen *screen) {
     NSString *text = CFBridgingRelease(CFUUIDCreateString(NULL, uuid));
     CFRelease(uuid);
     return text ?: @"";
+}
+
+// Main thread: the WINFRAME_V1 header with each display.
+static inline void wins_append_displays(NSMutableString *out) {
+    [out appendString:@"WINFRAME_V1\n"];
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    double primary_h = screens.count > 0 ? (double)screens.firstObject.frame.size.height : (double)CGRectGetHeight(CGDisplayBounds(CGMainDisplayID()));
+    [out appendFormat:@"PRIMARY\t%.2f\n", primary_h];
+    for (NSUInteger i = 0; i < screens.count; i++) {
+        NSScreen *scr = screens[i];
+        NSRect f = scr.frame, v = scr.visibleFrame;
+        [out appendFormat:@"SCR\t%lu\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%@\n",
+            (unsigned long)i, (double)f.origin.x, (double)f.origin.y, (double)f.size.width, (double)f.size.height,
+            (double)v.origin.x, (double)v.origin.y, (double)v.size.width, (double)v.size.height, (double)scr.backingScaleFactor,
+            wins_display_uuid(scr)];
+    }
 }
 
 static inline void wins_append_target_frame(NSMutableString *out, pid_t target_pid, bool want_win, SbWinTargetHint *hint) {

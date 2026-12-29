@@ -55,7 +55,7 @@ extern DWORD switchblade_win_effective_pid(HWND hwnd);
 
 #define MI_MAX_BYTES         (256u * 1024u)
 #define MI_MAX_ITEMS         1024u
-#define MI_MAX_DEPTH         4u
+#define MI_MAX_DEPTH         6u
 #define MI_MAX_CHILDREN      512u
 #define MI_MAX_WALK_NODES    4096u
 #define MI_MAX_PRESS_NODES   4096u
@@ -338,6 +338,7 @@ typedef struct {
     uint64_t deadline;
     unsigned nodes;
     unsigned items;
+    unsigned max_depth;
     int truncated;
 } MiWalk;
 
@@ -444,7 +445,7 @@ static void mi_walk_item(MiWalk *w, IUIAutomationElement *item, unsigned depth, 
     mi_collect_level(w, item, &kids, 0, MI_MAX_WALK_NODES);
 
     IUIAutomationElement *expanded_item = NULL;
-    if (kids.n == 0u && depth < MI_MAX_DEPTH) {
+    if (kids.n == 0u && depth < w->max_depth) {
         IUIAutomationExpandCollapsePattern *pat = mi_expand_pattern(item);
         if (pat) {
             enum ExpandCollapseState st = ExpandCollapseState_Collapsed;
@@ -461,7 +462,7 @@ static void mi_walk_item(MiWalk *w, IUIAutomationElement *item, unsigned depth, 
         }
     }
 
-    if (kids.n > 0u && depth < MI_MAX_DEPTH) {
+    if (kids.n > 0u && depth < w->max_depth) {
         mi_sb_addf(w->out, "P\t%u\t%u\t%s\n", depth, child_idx, title);
         for (size_t i = 0u; i < kids.n; i++) {
             if (!mi_walk_budget_ok(w, MI_MAX_WALK_NODES)) break;
@@ -634,7 +635,7 @@ static int mi_native_walk_level(MiWalk *w, HMENU menu, unsigned depth) {
         if ((it.type & MFT_SEPARATOR) != 0 || it.title[0] == 0) continue;
         emitted++;
         if (it.submenu) {
-            if (depth >= MI_MAX_DEPTH) continue;
+            if (depth >= w->max_depth) continue;
             mi_sb_addf(w->out, "P\t%u\t%d\t%s\n", depth, i, it.title);
             mi_native_walk_level(w, it.submenu, depth + 1u);
         } else {
@@ -914,7 +915,7 @@ static void mi_msaa_walk_level(MiWalk *w, MiAccItems *items, unsigned depth) {
             break;
         }
         MiAccItem *it = &items->v[i];
-        if (it->popup && depth < MI_MAX_DEPTH) {
+        if (it->popup && depth < w->max_depth) {
             MiAccItems kids;
             memset(&kids, 0, sizeof(kids));
             mi_acc_collect(w, it->popup, &kids, 0);
@@ -925,7 +926,7 @@ static void mi_msaa_walk_level(MiWalk *w, MiAccItems *items, unsigned depth) {
                 continue;
             }
             mi_acc_items_free(&kids);
-        } else if (it->popup && depth >= MI_MAX_DEPTH) {
+        } else if (it->popup && depth >= w->max_depth) {
             continue;
         }
         unsigned mods = it->accel[0] ? 8u : 0u;
@@ -1092,7 +1093,7 @@ static IUIAutomation *mi_uia_create(IUIAutomationTreeWalker **out_walker) {
 
 static int mi_allow_uia_walk(uint64_t seq);
 
-static size_t mi_enumerate(uint64_t seq, HWND target, DWORD pid, const char *bundle, const char *app_name, const char *app_path,
+static size_t mi_enumerate(uint64_t seq, HWND target, DWORD pid, unsigned max_depth, const char *bundle, const char *app_name, const char *app_path,
                            char *out, size_t cap) {
     if (!out || cap == 0u) return 0u;
     out[0] = 0;
@@ -1106,6 +1107,7 @@ static size_t mi_enumerate(uint64_t seq, HWND target, DWORD pid, const char *bun
     memset(&w, 0, sizeof(w));
     w.out = &rs;
     w.deadline = mi_now_ms() + MI_WALK_DEADLINE_MS;
+    w.max_depth = max_depth;
 
     if (target) {
         HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1214,6 +1216,7 @@ typedef struct {
     uint64_t seq;
     HWND hwnd;
     DWORD pid;
+    unsigned max_depth;
     char bundle[MI_EXE_CAP * 2u];
     char app_name[MI_TITLE_CAP];
     char app_path[MI_EXE_CAP * 2u];
@@ -1255,7 +1258,7 @@ static DWORD WINAPI mi_walk_thread(LPVOID param) {
     if (!job) return 0u;
     char *tsv = (char *)malloc(MI_MAX_BYTES);
     if (tsv) {
-        size_t n = mi_enumerate(job->seq, job->hwnd, job->pid, job->bundle, job->app_name, job->app_path, tsv, MI_MAX_BYTES);
+        size_t n = mi_enumerate(job->seq, job->hwnd, job->pid, job->max_depth, job->bundle, job->app_name, job->app_path, tsv, MI_MAX_BYTES);
         if (n > 0u) mi_store_payload(job->seq, tsv, n);
         free(tsv);
         if (!n) { free(job); return 0u; }
@@ -1342,12 +1345,53 @@ static int mi_capture_target(MiTargetState *out) {
     return 1;
 }
 
-uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, uint8_t *buf, uint64_t cap) {
+/* The menu levels to read: the first column of `rules`, 1 to MI_MAX_DEPTH. */
+static unsigned mi_rules_depth(const uint8_t *rules, uint64_t rules_len) {
+    unsigned depth = 0u;
+    for (uint64_t i = 0u; rules && i < rules_len && rules[i] >= '0' && rules[i] <= '9' && depth < MI_MAX_DEPTH; i++) {
+        depth = depth * 10u + (unsigned)(rules[i] - '0');
+    }
+    return depth < 1u ? 1u : depth > MI_MAX_DEPTH ? MI_MAX_DEPTH : depth;
+}
+
+static int mi_entry_is(const char *name, const char *entry, size_t n) {
+    return strlen(name) == n && _strnicmp(name, entry, n) == 0;
+}
+
+/* True when `rules` (depth, Apple menu, then ignored apps, tab separated) lists the target's window key,
+   its name, or its executable with the extension. */
+static int mi_target_is_ignored(const MiTargetState *target, const uint8_t *rules, uint64_t rules_len) {
+    const wchar_t *slash = wcsrchr(target->exe, L'\\');
+    char exe_name[MI_TITLE_CAP];
+    mi_utf8_from_wide(slash ? slash + 1 : target->exe, exe_name, sizeof(exe_name));
+    uint64_t start = 0u;
+    int col = 0;
+    for (uint64_t i = 0u; rules && i <= rules_len; i++) {
+        if (i < rules_len && rules[i] != '\t') continue;
+        size_t n = (size_t)(i - start);
+        const char *entry = (const char *)rules + start;
+        if (col >= 2 && n > 0u &&
+            (mi_entry_is(target->bundle, entry, n) || mi_entry_is(target->app_name, entry, n) || mi_entry_is(exe_name, entry, n))) {
+            return 1;
+        }
+        start = i + 1u;
+        col++;
+    }
+    return 0;
+}
+
+uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, const uint8_t *rules, uint64_t rules_len, uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0u) return 0u;
     MiTargetState target;
     if (!mi_capture_target(&target)) {
         mi_clear_target();
         return mi_copy_line("NONE\t0\t\t\t", buf, cap);
+    }
+    if (mi_target_is_ignored(&target, rules, rules_len)) {
+        mi_clear_target();
+        char ignored[MI_EXE_CAP * 3u];
+        snprintf(ignored, sizeof(ignored), "IGNORED\t%lu\t%s\t%s\t", (unsigned long)target.pid, target.bundle, target.app_name);
+        return mi_copy_line(ignored, buf, cap);
     }
 
     AcquireSRWLockExclusive(&g_mi_lock);
@@ -1378,6 +1422,7 @@ uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint6
         job->seq = target.seq;
         job->hwnd = target.hwnd;
         job->pid = target.pid;
+        job->max_depth = mi_rules_depth(rules, rules_len);
         memcpy(job->bundle, target.bundle, sizeof(job->bundle));
         memcpy(job->app_name, target.app_name, sizeof(job->app_name));
         memcpy(job->app_path, target.app_path, sizeof(job->app_path));

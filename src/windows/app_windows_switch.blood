@@ -32,6 +32,16 @@ priv fn app_windows_hotkey_step(mut st: LauncherState, mods: u32, delta: i64) {
     app_windows_step(mut st, delta)
 }
 
+/// The modifiers pressed for a key: ⌥ and ⌃ that only hold the stepped list open do not count.
+@budget(max_heap_allocs: 0)
+priv fn app_windows_key_mods(st: LauncherState, mods: KeyMods) -> KeyMods {
+    if !(st.mode is ViewMode.Windows) { return mods }
+    match st.live.windows.hold {
+        .Shortcut { mods: held } => KeyMods { alt: mods.alt && (held & MOD_ALT) == 0, ctrl: mods.ctrl && (held & MOD_CTRL) == 0, ..mods }
+        .None | .AppSwitcher => mods
+    }
+}
+
 /// Switch when the modifiers of a stepped shortcut are up.
 priv fn app_windows_mods(mut st: LauncherState, host: HostHandle, mods: u32) needs { AppServices, std.sys.Clock } {
     match st.live.windows.hold {
@@ -46,20 +56,22 @@ priv fn app_windows_quit(mut st: LauncherState, host: HostHandle, win: OpenWindo
         app_set_toast(mut st, "Couldn't quit ${win.app}", now_ns)
         return ()
     }
-    if st.live.windows.quitting.len() == 0 { st.live.windows.quit_poll_ns = now_ns + WIN_QUIT_POLL_NS }
-    st.live.windows.quitting.push(WinQuitWait { pid: win.pid, app: win.app.clone(), limit_ns: now_ns + WIN_QUIT_LIMIT_NS })
+    if st.live.windows.quitting.len() == 0 { st.live.windows.quit_scan = .Due { at_ns: now_ns + WIN_QUIT_POLL_NS } }
+    st.live.windows.quitting.push(WinQuitWait { pid: win.pid, app: win.app.clone(), bundle: win.bundle.clone(), limit_ns: now_ns + WIN_QUIT_LIMIT_NS })
     app_set_toast(mut st, "Quitting ${win.app}…", now_ns)
 }
 
 priv fn app_windows_quit_due(st: LauncherState) -> Option<u64> {
-    if st.live.windows.quitting.len() > 0 { .Some(st.live.windows.quit_poll_ns) } else { .None }
+    if st.live.windows.quitting.len() == 0 { return .None }
+    let limit = st.live.windows.quitting[0].limit_ns
+    for q in st.live.windows.quitting { limit = std.num.min(limit, q.limit_ns) }
+    .Some(win_scan_due(st.live.windows.quit_scan, limit))
 }
 
 /// Read the window list again while apps quit, and give up on an app that stays open.
-priv fn app_windows_quit_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Windows } {
+priv fn app_windows_quit_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Windows, Apps } {
     let due = app_windows_quit_due(st) ?? return ()
     if now_ns < due { return () }
-    st.live.windows.quit_poll_ns = now_ns + WIN_QUIT_POLL_NS
     if !st.is_live() {
         for q in st.live.windows.quitting.clone() { WindowsState.remove_app(mut st.live.windows, q.pid) }
         app_windows_quit_settle(mut st, now_ns)
@@ -71,17 +83,33 @@ priv fn app_windows_quit_tick(mut st: LauncherState, host: HostHandle, now_ns: u
         }
     }
     st.live.windows.quitting.retain(|q: WinQuitWait| -> bool { now_ns < q.limit_ns })
-    if st.live.windows.quitting.len() > 0 && !host_windows_request(host) { st.live.windows.quitting.clear() }
+    if st.live.windows.quitting.len() == 0 { return () }
+    match st.live.windows.quit_scan {
+        .Reading => ()
+        .Due { at_ns } => if now_ns >= at_ns {
+            if host_windows_request(host) { st.live.windows.quit_scan = .Reading } else { st.live.windows.quitting.clear() }
+        }
+    }
 }
 
-/// Report each quit app that has no window left in the list.
-priv fn app_windows_quit_settle(mut st: LauncherState, now_ns: u64) {
+/// Stop the wait for quit apps when Switch Window closes, because their result shows only there.
+priv fn app_windows_leave(mut st: LauncherState) {
+    app_win_layout_editor_reset(mut st)
+    st.live.windows.quitting.clear()
+}
+
+/// Report each quit app that has no window left and no longer runs, then plan the next scan. An app
+/// can close its windows and keep running.
+priv fn app_windows_quit_settle(mut st: LauncherState, now_ns: u64) needs { Apps } {
+    if st.live.windows.quitting.len() == 0 { return () }
+    let running = if st.is_live() { std.text.lower(Apps.running_raw()) } else { "" }
     let still: Vec<WinQuitWait> = []
     for q in st.live.windows.quitting.clone() {
         let open = for it in st.live.windows.items { if it.pid == q.pid { break true } } else { false }
-        if open { still.push(q.clone()) } else { app_windows_quit_toast(mut st, "Quit ${q.app}", now_ns) }
+        if open || running.contains("\t${std.text.lower(q.bundle)}\n") { still.push(q.clone()) } else { app_windows_quit_toast(mut st, "Quit ${q.app}", now_ns) }
     }
     st.live.windows.quitting = still
+    st.live.windows.quit_scan = .Due { at_ns: now_ns + WIN_QUIT_POLL_NS }
     if st.mode is ViewMode.Windows { st.selected = st.live.windows.selected }
 }
 
