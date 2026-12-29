@@ -766,7 +766,7 @@ uint64_t switchblade_mac_reassert_panel_key(uint64_t h) { (void)h; return 0; }
 uint64_t switchblade_mac_bluetooth_request(uint64_t h, uint64_t a) { (void)h;(void)a; return 0; }
 uint64_t switchblade_mac_bluetooth_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_bluetooth_action(uint64_t h, uint64_t a, uint64_t o) { (void)h;(void)a;(void)o; return 0; }
-uint64_t switchblade_mac_menu_items_request(uint64_t h, uint64_t reuse, uint64_t prefetch, uint8_t *b, uint64_t c) { (void)h;(void)reuse;(void)prefetch;(void)b;(void)c; return 0; }
+uint64_t switchblade_mac_menu_items_request(uint64_t h, uint64_t reuse, uint64_t prefetch, const uint8_t *r, uint64_t l, uint8_t *b, uint64_t c) { (void)h;(void)reuse;(void)prefetch;(void)r;(void)l;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_menu_items_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_menu_items_press(uint64_t h, uint64_t p, const uint8_t *s, uint64_t l) { (void)h;(void)p;(void)s;(void)l; return 0; }
 uint64_t switchblade_mac_hyperkey_set(uint64_t h, uint64_t c, const uint8_t *a, uint64_t al, const uint8_t *r, uint64_t rl, const uint8_t *m, uint64_t ml) { (void)h;(void)c;(void)a;(void)al;(void)r;(void)rl;(void)m;(void)ml; return 0; }
