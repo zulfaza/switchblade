@@ -246,6 +246,8 @@ priv struct CtlQuicklinkMutation {
     select_kw: str = ""
     toast_kw: str = ""
     renamed: Option<(str, str)> = Option<(str, str)>.None
+    /// The key of the link that `QuicklinksRemove` deleted.
+    removed: Option<str> = .None
 }
 
 priv fn ctl_opt_str(req: std.json.Value, key: str, fallback: str) -> str {
@@ -310,7 +312,12 @@ priv fn ctl_mutate_quicklinks(
     if persist && !save_quicklink_change(home, links, next) {
         return CtlQuicklinkMutation { reply: ctl_err_json("failed to persist quicklinks") }
     }
-    CtlQuicklinkMutation { ok: true, reply, next, select_kw, toast_kw, renamed }
+    let removed: Option<str> = if op is ControlOp.QuicklinksRemove {
+        for q in links { if !next.any(|n: Quicklink| -> bool { n.keyword_lower == q.keyword_lower }) { break Option<str>.Some(quicklink_key(q)) } } else { Option<str>.None }
+    } else {
+        .None
+    }
+    CtlQuicklinkMutation { ok: true, reply, next, select_kw, toast_kw, renamed, removed }
 }
 
 /// Switch to `raw_mode` (any `ViewMode` alias or onboarding step), returning its canonical mode name.
@@ -542,7 +549,9 @@ priv fn ctl_dispatch_live(
         ControlOp.QuicklinksAdd | ControlOp.QuicklinksRemove | ControlOp.QuicklinksSaveTab => {
             let m = ctl_mutate_quicklinks(st.catalog.quicklinks, parsed_op, req, st.home, st.is_live(), host, st.run_mode())
             if m.ok {
-                st.catalog.quicklinks = m.next
+                app_set_quicklinks(mut st, host, m.next.clone())
+                let forgot = if m.removed is .Some(key) { app_forget_hotkey(mut st, host, key) } else { true }
+                if !forgot { app_set_toast(mut st, "Couldn’t save shortcuts", now_ns) }
                 if m.renamed is .Some(pair) { app_migrate_quicklink_key(mut st, host, move pair) }
                 app_refresh_catalog_targets(mut st, host, now_ns)
                 if st.mode is ViewMode.Quicklinks { app_refilter_quicklinks(mut st, m.select_kw) }
@@ -691,6 +700,10 @@ priv fn ctl_offline_mutate_quicklinks(home: str, op: ControlOp, req: std.json.Va
     let m = ctl_mutate_quicklinks(links, op, req, home, true, HostHandle { raw: 0 }, RunMode.Live)
     if m.ok {
         if m.renamed is .Some(pair) { ctl_migrate_quicklink_key_offline(home, move pair) }
+        if m.removed is .Some(key) && host_read_config(home, "overrides.tsv") is ConfigRead.Text { text } {
+            let ov = OverrideStore.decode_tsv(text)
+            if OverrideStore.clear_hotkey(mut ov, key) { save_override_store(home, ov) }
+        }
     }
     m.reply
 }
