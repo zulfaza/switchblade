@@ -115,6 +115,13 @@ title = "Hacker News"
 mode = "view"               # "view" | "no-view" | "inline"
 keywords = ["hn", "news"]
 
+[[preferences]]             # optional, at most 32
+name = "topic"              # unique [a-z0-9][a-z0-9_-]*
+title = "Topic"             # optional (defaults to pretty-printed name)
+type = "text"               # "text" | "password" | "checkbox" | "dropdown"
+required = true             # open the form before the first run (default false)
+placeholder = "science"     # text and password only
+
 [[widgets]]                 # optional; schema = 2 also allows widget-only manifests
 name = "top-story"          # unique [a-z0-9][a-z0-9_-]*
 title = "Hacker News"       # optional (defaults to pretty-printed name)
@@ -137,6 +144,32 @@ refresh_s = 300             # seconds between refreshes, minimum 60 (default 300
   as no HTTP requests remain in flight, and appends cached cards to the empty Root widget strip up to
   the 3-card strip limit. Activating a card with a non-empty `command` launches
   `ext:<slug>/<command>` with `arg`.
+
+### Preferences (`[[preferences]]`)
+
+The host draws the form, checks the values and keeps them. The plugin only reads them.
+
+| Type | Value in `InitContext.settings` | Keys |
+| --- | --- | --- |
+| `text` | The text: one line, at most 4096 bytes | `placeholder`, `default` (string) |
+| `password` | None. Read `plugin.Secrets.get("pref.<name>")`, or use that key as `secret_key` | `placeholder`; needs `secrets = true`; no `default` |
+| `checkbox` | `true` or `false` | `default` (boolean) |
+| `dropdown` | One of `options` | `options` (1–64), `labels` (one for each option), `default` |
+
+- The user opens the form with `⌘K` › Extension Preferences on a command, in a plugin view, or on a row in
+  Settings › Extensions. If a required preference has no value, the form opens before the command runs, and Save & Run
+  starts the command. Inline search and widgets wait until the value is there.
+- Passwords stay in the `0600` secret store. All other values are in `plugin-<slug>.prefs`, which is also `0600`.
+- A saved change closes the running instances of the plugin, so the next run starts with the new values.
+- `ext remove --purge` and Reset Plugin Data also delete the preferences.
+
+```sh
+switchblade ext prefs hackernews                      # list; a password shows only (set) or (not set)
+switchblade ext prefs hackernews get topic --json
+switchblade ext prefs hackernews set topic science
+printf '%s' "$TOKEN" | switchblade ext prefs hackernews set token --stdin
+switchblade ext prefs hackernews reset topic          # no name: reset all
+```
 
 ### Calendar and system facts
 
