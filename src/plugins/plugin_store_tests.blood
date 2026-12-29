@@ -81,6 +81,52 @@ test "plugin_load_kv fails closed on corrupt or unreadable files and never overw
     }
 }
 
+test "a missing required preference opens the form, and saving it keeps the password in the secret store" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-pst-prefs-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, false)
+            let vs = LauncherViewState.new()
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let prefs: Vec<ExtPrefSpec> = [
+                ExtPrefSpec { name: "topic", title: "Topic", required: true, kind: .Text { placeholder: "", initial: "" } },
+                ExtPrefSpec { name: "token", title: "Token", required: false, kind: .Password { placeholder: "" } },
+            ]
+            let parsed = parse_ext_manifest("schema = 2\nslug = \"feeds\"\nwasm = \"p.wasm\"\n[[commands]]\nname = \"top\"\ntitle = \"Top\"\n", true)
+            let seen: Map<str, bool> = Map.new()
+            st.catalog.exts = ExtRegistry.new()
+            assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, ExtManifest { prefs: prefs.clone(), ..parsed.manifest }, ExtSourceKind.UserExt, "$tmp/feeds/switchblade.toml", "", "")
+
+            app_launch_ext_cmd(mut st, mut vs, host, st.catalog.exts.items[0].clone(), "news", 1_000)
+            assert st.mode is ViewMode.Plugin && st.live.plugin.inst is .None
+            let form = st.live.plugin.prefs_form.clone() ?? return ()
+            assert form.next == .Launch { uri: "ext:feeds/top", arg: "news" }
+
+            // An empty required field keeps the form open with an error.
+            app_plugin_prefs_submit(mut st, mut vs, host, form, 2_000)
+            assert st.live.plugin.view is .Form(rejected) && rejected.fields[0] is .Text { error, .. } && error.len() > 0
+
+            plugin_form_set_value(mut st.live.plugin, "topic", .Text("space"))
+            plugin_form_set_secret(mut st.live.plugin, "token", "made-up-token")
+            app_plugin_prefs_submit(mut st, mut vs, host, form, 3_000)
+            assert st.live.plugin.prefs_form is .None
+
+            let saved = plugin_load_prefs(st.home, "feeds", prefs)
+            assert saved.settings(prefs) == [plugin.SettingEntry { id: "topic", value: "space" }]
+            assert saved.value(prefs[1]) == .Some("made-up-token")
+            assert plugin_load_kv(plugin_prefs_path(st.home, "feeds")).len() == 1
+            assert (std.sys.Fs.stat(plugin_secrets_path(st.home, "feeds"))?.mode & 511u16) == 384u16
+
+            assert plugin_save_prefs(st.home, "feeds", [ExtPrefChange { pref: p.clone(), value: .None } for p in prefs]) is .Ok(_)
+            assert plugin_load_prefs(st.home, "feeds", prefs).incomplete(prefs)
+        }
+    }
+}
+
 test "plugin_persist_kv keeps concurrent widget, inline, and view instances of the same slug in sync" {
     provide { std.sys.Host, AppTest } {
         provide { switchblade_host.DesktopHost, Store.Live } {

@@ -19,17 +19,18 @@ priv fn plugin_root_toast(
     }
 }
 
+/// Start an instance outside `ViewMode.Plugin`. It never opens the preferences form.
 priv fn plugin_root_spawn(
     st: LauncherState,
     host: HostHandle,
-    slug: str,
-    version: str,
-    wasm_path: str,
-    grants: plugin.Grants,
+    module: PluginModule,
     trigger: plugin.Trigger,
     now_ns: u64,
 ) -> Option<(plugin.host.PluginInstance, plugin.host.TurnOutcome)> needs { AppServices, std.sys.Clock } {
+    let PluginModule { slug, version, wasm_path, grants, prefs } = module
     if wasm_path.len() == 0 { return .None }
+    let saved = plugin_load_prefs(st.home, slug, prefs)
+    if saved.incomplete(prefs) { return .None }
     let bytes = Extensions.read_wasm(wasm_path)
     if bytes.len() == 0 { return .None }
     let kv = if grants.store { plugin_load_kv(plugin_kv_path(st.home, slug)) } else { plugin.host.PluginKv.new() }
@@ -38,6 +39,7 @@ priv fn plugin_root_spawn(
     let init_ctx = plugin.InitContext {
         trigger: trigger.clone(),
         plugin: plugin.Info { slug: slug.clone(), version: version.clone() },
+        settings: saved.settings(prefs),
         selection: .None,
         env: plugin.Env {
             platform: plugin_abi_platform(st.platform),
@@ -261,6 +263,7 @@ priv fn app_plugin_inline_sync_providers(mut st: LauncherState, host: HostHandle
                 symbol: cmd.symbol.clone(),
                 tint: cmd.tint,
                 grants: pack.wasm_grants.clone(),
+                prefs: pack.prefs.clone(),
             })
         }
     }
@@ -360,9 +363,14 @@ priv fn app_plugin_inline_query_one(
     let slug = st.live.plugin_root.inline_providers[idx].slug.clone()
     let title = st.live.plugin_root.inline_providers[idx].pack_title.clone()
     let command = st.live.plugin_root.inline_providers[idx].command.clone()
-    let wasm_path = st.live.plugin_root.inline_providers[idx].wasm_path.clone()
-    let version = st.live.plugin_root.inline_providers[idx].version.clone()
     let grants = st.live.plugin_root.inline_providers[idx].grants.clone()
+    let module = PluginModule {
+        slug: slug.clone(),
+        version: st.live.plugin_root.inline_providers[idx].version.clone(),
+        wasm_path: st.live.plugin_root.inline_providers[idx].wasm_path.clone(),
+        grants: grants.clone(),
+        prefs: st.live.plugin_root.inline_providers[idx].prefs.clone(),
+    }
     let req_map = std.mem.replace(mut st.live.plugin_root.inline_providers[idx].req_map, [])
     let taken = std.mem.replace(mut st.live.plugin_root.inline_providers[idx].inst, Option<plugin.host.PluginInstance>.None)
     let instance_id = st.live.plugin_root.inline_providers[idx].instance_id
@@ -372,7 +380,7 @@ priv fn app_plugin_inline_query_one(
         .None => {
             instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
             st.live.plugin_root.inline_providers[idx].instance_id = instance_id
-            let spawned = plugin_root_spawn(st, host, slug, version, wasm_path, grants, .Inline { name: command }, now_ns)
+            let spawned = plugin_root_spawn(st, host, module, .Inline { name: command }, now_ns)
             let .Some((fresh, init_out)) = spawned else {
                 st.live.plugin_root.inline_providers[idx].instance_id = 0
                 st.live.plugin_root.inline_providers[idx].trapped = true
@@ -546,6 +554,7 @@ priv fn app_plugin_sync_widgets(mut st: LauncherState, host: HostHandle) needs {
                     existing.symbol = pack.symbol.clone()
                     existing.tint = pack.tint
                     existing.grants = pack.wasm_grants.clone()
+                    existing.prefs = pack.prefs.clone()
                     existing.refresh_s = if w.refresh_s < 60 { 60 } else { w.refresh_s }
                     reused = .Some(move existing)
                     break ()
@@ -564,6 +573,7 @@ priv fn app_plugin_sync_widgets(mut st: LauncherState, host: HostHandle) needs {
                     symbol: pack.symbol.clone(),
                     tint: pack.tint,
                     grants: pack.wasm_grants.clone(),
+                    prefs: pack.prefs.clone(),
                     refresh_s: if w.refresh_s < 60 { 60 } else { w.refresh_s },
                 })
             }
@@ -647,13 +657,13 @@ priv fn app_plugin_refresh_widgets(
         let slug = e.slug.clone()
         let name = e.name.clone()
         let title = e.title.clone()
-        let version = e.version.clone()
-        let wasm_path = e.wasm_path.clone()
         let grants = e.grants.clone()
+        let module = PluginModule { slug: e.slug.clone(), version: e.version.clone(), wasm_path: e.wasm_path.clone(), grants: e.grants.clone(), prefs: e.prefs.clone() }
         st.live.plugin_root.plugin_widgets[i].last_fetch_s = if now_s > 0 { now_s.to_u64() } else { 0 }
+        if plugin_load_prefs(st.home, slug, module.prefs).incomplete(module.prefs) { continue }
         let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
         st.live.plugin_root.plugin_widgets[i].instance_id = instance_id
-        let spawned = plugin_root_spawn(st, host, slug, version, wasm_path, grants, .Widget { name }, now_ns)
+        let spawned = plugin_root_spawn(st, host, module, .Widget { name }, now_ns)
         let .Some((inst, outcome)) = spawned else {
             st.live.plugin_root.plugin_widgets[i].instance_id = 0
             st.live.plugin_root.plugin_widgets[i].trapped = true

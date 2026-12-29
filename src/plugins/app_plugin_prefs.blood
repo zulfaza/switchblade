@@ -1,0 +1,200 @@
+/// Controller for the extension preferences form: open, save, reset, and the return step.
+namespace switchblade
+
+/// The pack that owns an extension key (`ext:<slug>` or `ext:<slug>/<name>`), when it has preferences.
+priv fn ext_prefs_pack(reg: ExtRegistry, key: str) -> Option<ExtPackSummary> {
+    if !key.starts_with("ext:") { return .None }
+    let command_pack = ext_uri_pack_key(key)
+    let slug = if command_pack.len() > 0 { command_pack[4..command_pack.len()].clone() } else { key[4..key.len()].clone() }
+    let pack = reg.find_pack(slug) ?? return .None
+    if pack.prefs.len() > 0 { .Some(pack) } else { .None }
+}
+
+/// The selected Settings › Extensions row's key, when its extension has preferences.
+priv fn settings_ext_prefs_key(st: LauncherState) -> Option<str> {
+    if !(st.mode is ViewMode.Settings) || settings_has_page(st) { return .None }
+    let fixed = settings_state_rows(st).len()
+    let rows = settings_ext_rows(st)
+    if st.selected < fixed || st.selected - fixed >= rows.len() { return .None }
+    let key = rows[st.selected - fixed].key.clone()
+    if ext_prefs_pack(st.catalog.exts, key) is .Some { .Some(key) } else { .None }
+}
+
+priv fn act_ext_prefs() -> RowAction {
+    act_make_kw(RowActionKind.OpenExtPrefs, ActionSpec { title: "Extension Preferences…", symbol: "gearshape", shortcut: "", keywords: "settings configure password options" })
+}
+
+/// Show the active `PluginState` from its start.
+priv fn app_plugin_show(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Plugin) {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Plugin)
+    } else {
+        app_set_query_plain(mut st, "")
+        st.live.plugin.last_query = ""
+        st.selected = 0
+        st.scroll_y = 0.0
+        st.dirty = true
+    }
+}
+
+/// Open the preferences form of `pack`.
+priv fn app_open_ext_prefs(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    pack: ExtPackSummary,
+    next: PluginPrefsNext,
+) needs { AppServices, std.sys.Clock } {
+    app_plugin_close(mut st, host)
+    let store = plugin_load_prefs(st.home, pack.slug, pack.prefs)
+    let form = PluginPrefsForm { prefs: pack.prefs.clone(), next: next.clone() }
+    let view = plugin_prefs_view(form, pack.title, store, [])
+    st.live.plugin = PluginState {
+        slug: pack.slug.clone(),
+        title: pack.title.clone(),
+        version: pack.version.clone(),
+        symbol: pack.symbol.clone(),
+        tint: pack.tint,
+        view: .Form(view),
+        form_focus: plugin_prefs_first_open(pack.prefs, store),
+        prefs_form: .Some(form),
+    }
+    plugin_sync_form(mut st.live.plugin)
+    app_plugin_show(mut st, mut vs, host)
+}
+
+/// Open the preferences of the extension that owns `key`.
+priv fn app_open_ext_prefs_for(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    key: str,
+    next: PluginPrefsNext,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    match ext_prefs_pack(st.catalog.exts, key) {
+        .Some(pack) => app_open_ext_prefs(mut st, mut vs, host, pack, next)
+        .None => app_set_toast(mut st, "This extension has no preferences", now_ns)
+    }
+}
+
+/// Close the background instances of `slug`, so that the next run reads the new preferences.
+priv fn app_plugin_restart_background(mut st: LauncherState, host: HostHandle, slug: str) needs { Http, Store } {
+    for i: u64 in 0..st.live.plugin_root.inline_providers.len() {
+        if st.live.plugin_root.inline_providers[i].slug != slug { continue }
+        let p = std.mem.replace(mut st.live.plugin_root.inline_providers[i], InlineProvider {})
+        plugin_root_close_inline_entry(mut st, host, mut p)
+        p.items.clear()
+        p.last_query = ""
+        p.trapped = false
+        st.live.plugin_root.inline_providers[i] = move p
+    }
+    for i: u64 in 0..st.live.plugin_root.plugin_widgets.len() {
+        if st.live.plugin_root.plugin_widgets[i].slug != slug { continue }
+        let e = std.mem.replace(mut st.live.plugin_root.plugin_widgets[i], PluginWidgetEntry {})
+        plugin_root_close_widget_entry(mut st, host, mut e)
+        e.last_fetch_s = 0
+        e.trapped = false
+        st.live.plugin_root.plugin_widgets[i] = move e
+    }
+}
+
+/// Show `errors` or `problem` in the open form and keep what the user typed.
+priv fn app_plugin_prefs_reject(mut st: LauncherState, form: PluginPrefsForm, store: ExtPrefStore, errors: Vec<(str, str)>, problem: str) {
+    let view = plugin_prefs_view(form, st.live.plugin.title, store, errors)
+    if problem.len() > 0 { view.error = problem.clone() }
+    if errors.len() > 0 {
+        for i: u64 in 0..form.prefs.len() {
+            if form.prefs[i].name == errors[0].0 { st.live.plugin.form_focus = i }
+        }
+    }
+    st.live.plugin.view = .Form(view)
+    plugin_sync_form(mut st.live.plugin)
+    st.dirty = true
+}
+
+/// Save the open form, then return or run the command that waited for it.
+priv fn app_plugin_prefs_submit(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, form: PluginPrefsForm, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let slug = st.live.plugin.slug.clone()
+    let title = st.live.plugin.title.clone()
+    let store = plugin_load_prefs(st.home, slug, form.prefs)
+    let changes = match plugin_prefs_collect(st.live.plugin, form.prefs, store) {
+        .Ok(changes) => changes
+        .Err(errors) => {
+            app_plugin_prefs_reject(mut st, form, store, errors, "")
+            return ()
+        }
+    }
+    if plugin_save_prefs(st.home, slug, changes) is .Err(problem) {
+        app_plugin_prefs_reject(mut st, form, store, [], problem)
+        return ()
+    }
+    app_plugin_restart_background(mut st, host, slug)
+    st.live.plugin = PluginState {}
+    match form.next {
+        .Root => app_back_to_root(mut st, mut vs, host)
+        .Settings { key } => app_return_to_ext_settings(mut st, mut vs, host, key)
+        .Launch { uri, arg } => {
+            app_plugin_launch_after_prefs(mut st, mut vs, host, uri, arg, now_ns)
+            return ()
+        }
+    }
+    app_set_toast(mut st, "Saved $title preferences", now_ns)
+}
+
+priv fn app_plugin_launch_after_prefs(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, uri: str, arg: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_back_to_root(mut st, mut vs, host)
+    if !OverrideStore.ext_allows(st.overrides, uri) { return () }
+    let cmd = st.catalog.exts.find_uri(uri) ?? return ()
+    if cmd.exec is .Wasm { command, no_view, .. } {
+        app_launch_wasm_plugin(mut st, mut vs, host, cmd, command, no_view, arg, now_ns)
+    }
+}
+
+/// Back to Settings › Extensions with the row `key` selected.
+priv fn app_return_to_ext_settings(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str) needs { AppServices, std.sys.Clock } {
+    app_enter_mode(mut st, mut vs, host, ViewMode.Settings)
+    app_settings_select_ext(mut st, key)
+}
+
+/// The Settings › Extensions row that the open preferences form returns to.
+priv fn plugin_prefs_settings_key(st: LauncherState) -> Option<str> {
+    if !(st.mode is ViewMode.Plugin) { return .None }
+    if st.live.plugin.prefs_form is .Some(form) && form.next is .Settings { key } { .Some(key.clone()) } else { .None }
+}
+
+/// Return every preference in the open form to its manifest default.
+priv fn app_plugin_prefs_reset(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let form = st.live.plugin.prefs_form.clone() ?? return ()
+    let slug = st.live.plugin.slug.clone()
+    let changes: Vec<ExtPrefChange> = [ExtPrefChange { pref: p.clone(), value: .None } for p in form.prefs]
+    if plugin_save_prefs(st.home, slug, changes) is .Err(problem) {
+        app_set_toast(mut st, problem, now_ns)
+        return ()
+    }
+    app_plugin_restart_background(mut st, host, slug)
+    st.live.plugin.form_values.clear()
+    st.live.plugin.form_secrets.clear()
+    app_plugin_prefs_reject(mut st, form, plugin_load_prefs(st.home, slug, form.prefs), [], "")
+    app_set_toast(mut st, "Preferences reset", now_ns)
+}
+
+/// The `--settings-page` proofs `extension-preferences` and `extension-setup`, with made-up fields.
+priv fn app_ext_prefs_proof(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, name: str) needs { AppServices, std.sys.Clock } {
+    let next: PluginPrefsNext = match name {
+        "extension-preferences" => .Root
+        "extension-setup" => .Launch { uri: "ext:demo-news/top", arg: "" }
+        _ => return ()
+    }
+    let pack = ExtPackSummary {
+        slug: "demo-news", title: "Demo News", title_lower: "demo news", source: ExtSourceKind.Demo,
+        manifest_path: "", app_bundle_id: "", app_path: "", cmd_count: 1, symbol: "newspaper", tint: ExtTint.Amber,
+        prefs: [
+            ExtPrefSpec { name: "region", title: "Region", required: false, kind: .Dropdown { initial: "north", options: [ExtPrefOption { value: "north", label: "North" }, ExtPrefOption { value: "south", label: "South" }] } },
+            ExtPrefSpec { name: "topic", title: "Topic", required: true, kind: .Text { placeholder: "For example, science", initial: "" } },
+            ExtPrefSpec { name: "token", title: "Access Token", required: false, kind: .Password { placeholder: "Paste a token" } },
+            ExtPrefSpec { name: "images", title: "Show Images", required: false, kind: .Checkbox { initial: true } },
+        ],
+    }
+    app_open_ext_prefs(mut st, mut vs, host, pack, next)
+}
