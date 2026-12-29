@@ -174,8 +174,26 @@ static FakePasteboard *g_fake_pb = nil;
 #define frontmostApplication testFrontmostApplication
 #include "desktop_clip_mac.m"
 #include "clip_rich_mac.m"
+#include "clip_files_mac.m"
 
 _Atomic(SwitchbladeDesktop *) g_desktop;
+
+static _Atomic unsigned g_files_ready = 0;
+uint64_t switchblade_desktop_live_host(uint64_t host) {
+    SwitchbladeDesktop *d = desktop_for(host);
+    return (d && !d->headless) ? d->host : 0u;
+}
+void switchblade_desktop_notify_host(uint64_t host, int32_t menu_a) {
+    assert(host == 7u && menu_a == SWITCHBLADE_MENU_CLIP_FILES_READY);
+    atomic_fetch_add(&g_files_ready, 1u);
+}
+
+static NSPasteboardItem *file_item(NSString *path, NSPasteboardType also) {
+    NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+    assert([item setString:[NSURL fileURLWithPath:path].absoluteString forType:NSPasteboardTypeFileURL]);
+    if (also) assert([item setString:path.lastPathComponent forType:also]);
+    return item;
+}
 
 bool switchblade_session_on_console(void) { return g_on_console; }
 bool ax_is_password_manager_bundle(NSString *bid) {
@@ -648,6 +666,65 @@ int main(void) {
             g_overlap_on_rich_read = true;
             assert(switchblade_mac_clipboard_read_rich(7u, 1u, html, sizeof(html)) == 0u);
         }
+
+        // 20. A copy of files is read as NUL-separated paths before the text poll, once.
+        {
+            uint8_t out[512];
+            NSString *a = @"/tmp/switchblade demo/a.txt", *b = @"/tmp/switchblade demo/b.pdf";
+            const char want[] = "/tmp/switchblade demo/a.txt\0/tmp/switchblade demo/b.pdf";
+            g_fake_items = @[file_item(a, NSPasteboardTypeString), file_item(b, NSPasteboardTypeString)];
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll_files(7u, out, 8u) == 0u && d->pb_last_change_count != g_fake_cc);
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == sizeof(want) - 1u);
+            assert(memcmp(out, want, sizeof(want) - 1u) == 0 && d->pb_last_change_count == g_fake_cc);
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+
+            // Text beside a file, an image that also names its temp file, and blocked copies are left alone.
+            NSPasteboardItem *text = [[NSPasteboardItem alloc] init];
+            assert([text setString:@"note" forType:NSPasteboardTypeString]);
+            NSArray<NSArray<NSPasteboardItem *> *> *other = @[
+                @[file_item(a, NSPasteboardTypeString), text], @[file_item(a, NSPasteboardTypePNG)], @[text],
+            ];
+            for (NSArray<NSPasteboardItem *> *items in other) {
+                g_fake_items = items;
+                g_fake_cc++;
+                assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+                assert(d->pb_last_change_count != g_fake_cc);
+            }
+            g_fake_items = @[file_item(a, nil)];
+            for (NSPasteboardType marker in @[@"org.nspasteboard.ConcealedType", @"org.nspasteboard.TransientType"]) {
+                g_fake_extra_types = @[marker];
+                g_fake_cc++;
+                assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+            }
+            g_fake_extra_types = nil;
+            g_fake_front_bundle = @"com.1password.1password";
+            g_fake_front_is_pm = true;
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+            g_fake_front_bundle = nil;
+            g_fake_front_is_pm = false;
+            d->headless = true;
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+            d->headless = false;
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == strlen(a.UTF8String));
+
+            // A group with one missing file is refused whole and leaves the pasteboard alone.
+            NSInteger cc = g_fake_cc;
+            const char gone[] = "/tmp\0/tmp/switchblade demo/not here";
+            assert(switchblade_mac_write_clipboard_file(7u, (const uint8_t *)gone, sizeof(gone) - 1u) == 0u);
+            assert(g_fake_cc == cc);
+
+            // The check reports a folder and a missing path, tagged with its number.
+            uint64_t seq = switchblade_mac_clip_files_probe(7u, (const uint8_t *)gone, sizeof(gone) - 1u);
+            assert(seq > 0u);
+            dispatch_sync(clip_files_queue(), ^{});
+            assert(atomic_load(&g_files_ready) == 1u);
+            uint64_t n = switchblade_mac_clip_files_read(7u, out, sizeof(out));
+            char rec[32];
+            int rn = snprintf(rec, sizeof(rec), "%llu\tdm", (unsigned long long)seq);
+            assert(n == (uint64_t)rn && memcmp(out, rec, (size_t)rn) == 0);
+        }
+
         g_use_fake_items = false;
         g_fake_items = nil;
         g_last_written_item = nil;

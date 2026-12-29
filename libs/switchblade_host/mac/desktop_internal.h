@@ -217,6 +217,11 @@ DESKTOP_INTERNAL bool             desktop_post_left_arrows(CGEventSourceRef src,
 DESKTOP_INTERNAL bool pasteboard_items_have_lazy_promises(NSArray<NSPasteboardItem *> *items);
 DESKTOP_INTERNAL bool pasteboard_has_lazy_promises(NSPasteboard *pb);
 DESKTOP_INTERNAL void switchblade_clip_watch_shutdown(SwitchbladeDesktop *d);
+DESKTOP_INTERNAL bool pb_is_blocked(NSPasteboard *pb, NSRunningApplication *front);
+DESKTOP_INTERNAL void clip_poll_take(SwitchbladeDesktop *d, NSInteger cc, NSRunningApplication *front);
+// Path lists cross the ABI as UTF-8 paths separated by one NUL byte, the only byte a path cannot hold.
+#define CLIP_FILES_MAX 512u
+DESKTOP_INTERNAL NSArray<NSString *> *clip_files_split(const uint8_t *paths, uint64_t len);
 
 // clip_rich_mac.m
 DESKTOP_INTERNAL bool clip_rich_write_item(NSPasteboard *pb, NSString *text, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);

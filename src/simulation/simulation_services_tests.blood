@@ -10,7 +10,7 @@ pub layer Clipboard.None: Clipboard {
     fn write_text(host: HostHandle, text: str, kind: ClipboardWriteKind) -> bool { let _ = host; let _ = text; let _ = kind; false }
     fn write_rich(host: HostHandle, text: str, rtf: str, html: str) -> bool { let _ = host; let _ = text; let _ = rtf; let _ = html; false }
     fn write_image(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
-    fn write_file(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn write_files(host: HostHandle, paths: Vec<str>) -> bool { let _ = host; let _ = paths.len(); false }
     fn sync(host: HostHandle) { let _ = host }
     fn set_watch(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
     fn read_paste_line(host: HostHandle) -> str { let _ = host; "" }
@@ -21,12 +21,15 @@ pub layer Clipboard.None: Clipboard {
     fn read_rich(host: HostHandle, fmt: ClipRichFormat) -> str { let _ = host; let _ = fmt; "" }
     fn poll_text(host: HostHandle, mut buf: [u8]) -> Option<str> { let _ = host; let _ = buf.len(); .None }
     fn poll_image_raw(host: HostHandle, home: str) -> Option<str> { let _ = host; let _ = home; .None }
+    fn poll_files(host: HostHandle, mut buf: [u8]) -> Vec<str> { let _ = host; let _ = buf.len(); [] }
+    fn probe_files(host: HostHandle, paths: Vec<str>) -> u64 { let _ = host; let _ = paths.len(); 0 }
+    fn read_files_probe(host: HostHandle) -> str { let _ = host; "" }
     fn source(host: HostHandle) -> (str, str) { let _ = host; ("", "") }
     fn start_paste(host: HostHandle, text: str, cursor_back: u64) -> u64 { let _ = host; let _ = text; let _ = cursor_back; 0 }
     fn start_paste_secret(host: HostHandle, text: str) -> u64 { let _ = host; let _ = text; 0 }
     fn start_paste_rich(host: HostHandle, paste: RichPaste) -> u64 { let _ = host; let _ = paste.cursor_back; 0 }
     fn start_paste_image(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
-    fn start_paste_file(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
+    fn start_paste_files(host: HostHandle, paths: Vec<str>) -> u64 { let _ = host; let _ = paths.len(); 0 }
 }
 
 /// No-op `Windows` layer that refuses every action and returns empty snapshots.
@@ -82,6 +85,10 @@ priv struct ClipboardSimState {
     poll_text_idx: u64 = 0
     poll_images: Vec<str> = []
     poll_image_idx: u64 = 0
+    poll_files: Vec<str> = []
+    missing_files: Vec<str> = []
+    probe_seq: u64 = 0
+    probe: str = ""
     writes: Vec<ClipboardSimWrite> = []
     sync_count: u64 = 0
     watch_enabled: bool = false
@@ -103,6 +110,11 @@ pub shareable service ClipboardSimControl {
     fn pop_poll_text() -> Option<str>
     fn push_poll_image(raw: str)
     fn pop_poll_image() -> Option<str>
+    fn push_poll_files(paths: Vec<str>)
+    fn pop_poll_files() -> Vec<str>
+    fn set_missing_files(paths: Vec<str>)
+    fn start_probe(paths: Vec<str>) -> u64
+    fn read_probe() -> str
     fn set_source(bundle: str, name: str)
     fn get_source() -> (str, str)
     fn set_reject_writes(reject: bool)
@@ -162,6 +174,26 @@ pub layer ClipboardSimStore(): ClipboardSimControl {
         })
         out
     }
+    fn push_poll_files(paths: Vec<str>) { std.sync.Shared.with_mutex<ClipboardSimState, ()>(state, { mut st: ClipboardSimState => st.poll_files.push(clip_files_wire(paths)) }) }
+    fn pop_poll_files() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<ClipboardSimState, ()>(state, { mut st: ClipboardSimState =>
+            if st.poll_files.len() > 0 { out = clip_files_unwire(st.poll_files[0]); let _ = (try st.poll_files.remove(0)).ok() }
+        })
+        out
+    }
+    fn set_missing_files(paths: Vec<str>) { std.sync.Shared.with_mutex<ClipboardSimState, ()>(state, { mut st: ClipboardSimState => st.missing_files = paths.clone() }) }
+    fn start_probe(paths: Vec<str>) -> u64 {
+        let seq: u64 = 0
+        std.sync.Shared.with_mutex<ClipboardSimState, ()>(state, { mut st: ClipboardSimState =>
+            st.probe_seq = st.probe_seq + 1; seq = st.probe_seq
+            let letters = ""
+            for p in paths { letters.push(if st.missing_files.any(|m: str| -> bool { m == p }) { "m" } else { "f" }) }
+            st.probe = "$seq\t$letters"
+        })
+        seq
+    }
+    fn read_probe() -> str { let out = ""; std.sync.Shared.with_mutex<ClipboardSimState, ()>(state, { mut st: ClipboardSimState => out = st.probe.clone() }); out }
     fn set_source(bundle: str, name: str) { std.sync.Shared.with_mutex<ClipboardSimState, ()>(state, { mut st: ClipboardSimState => st.source_bundle = bundle.clone(); st.source_name = name.clone() }) }
     fn get_source() -> (str, str) { let b = ""; let n = ""; std.sync.Shared.with_mutex<ClipboardSimState, ()>(state, { mut st: ClipboardSimState => b = st.source_bundle.clone(); n = st.source_name.clone() }); (b, n) }
     fn set_reject_writes(reject: bool) { std.sync.Shared.with_mutex<ClipboardSimState, ()>(state, { mut st: ClipboardSimState => st.reject_writes = reject }) }
@@ -183,7 +215,7 @@ pub layer Clipboard.Sim: Clipboard needs { ClipboardSimControl } {
     fn write_text(host: HostHandle, text: str, kind: ClipboardWriteKind) -> bool { let _ = host; if text.len() == 0 { false } else { ClipboardSimControl.record_write("text", text, kind is ClipboardWriteKind.ConcealedSecret, "", "") } }
     fn write_rich(host: HostHandle, text: str, rtf: str, html: str) -> bool { let _ = host; if text.len() == 0 { false } else { ClipboardSimControl.record_write("rich", text, false, rtf, html) } }
     fn write_image(host: HostHandle, path: str) -> bool { let _ = host; if path.len() == 0 { false } else { ClipboardSimControl.record_write("image", path, false, "", "") } }
-    fn write_file(host: HostHandle, path: str) -> bool { let _ = host; if path.len() == 0 { false } else { ClipboardSimControl.record_write("file", path, false, "", "") } }
+    fn write_files(host: HostHandle, paths: Vec<str>) -> bool { let _ = host; if paths.len() == 0 { false } else { ClipboardSimControl.record_write("file", clip_files_text(paths), false, "", "") } }
     fn sync(host: HostHandle) { let _ = host; ClipboardSimControl.record_sync() }
     fn set_watch(host: HostHandle, enabled: bool) { let _ = host; ClipboardSimControl.record_watch(enabled) }
     fn read_paste_line(host: HostHandle) -> str { let _ = host; ClipboardSimControl.read_text() }
@@ -194,12 +226,15 @@ pub layer Clipboard.Sim: Clipboard needs { ClipboardSimControl } {
     fn read_rich(host: HostHandle, fmt: ClipRichFormat) -> str { let _ = host; ClipboardSimControl.read_rich(fmt) }
     fn poll_text(host: HostHandle, mut buf: [u8]) -> Option<str> { let _ = host; let _ = buf.len(); ClipboardSimControl.pop_poll_text() }
     fn poll_image_raw(host: HostHandle, home: str) -> Option<str> { let _ = host; if home.len() == 0 { .None } else { ClipboardSimControl.pop_poll_image() } }
+    fn poll_files(host: HostHandle, mut buf: [u8]) -> Vec<str> { let _ = host; let _ = buf.len(); ClipboardSimControl.pop_poll_files() }
+    fn probe_files(host: HostHandle, paths: Vec<str>) -> u64 { let _ = host; ClipboardSimControl.start_probe(paths) }
+    fn read_files_probe(host: HostHandle) -> str { let _ = host; ClipboardSimControl.read_probe() }
     fn source(host: HostHandle) -> (str, str) { let _ = host; ClipboardSimControl.get_source() }
     fn start_paste(host: HostHandle, text: str, cursor_back: u64) -> u64 { let _ = host; let _ = cursor_back; if text.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste", text) } }
     fn start_paste_secret(host: HostHandle, text: str) -> u64 { let _ = host; if text.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste_secret", text) } }
     fn start_paste_rich(host: HostHandle, paste: RichPaste) -> u64 { let _ = host; if paste.text.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste_rich", paste.text) } }
     fn start_paste_image(host: HostHandle, path: str) -> u64 { let _ = host; if path.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste_image", path) } }
-    fn start_paste_file(host: HostHandle, path: str) -> u64 { let _ = host; if path.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste_file", path) } }
+    fn start_paste_files(host: HostHandle, paths: Vec<str>) -> u64 { let _ = host; if paths.len() == 0 { 0 } else { ClipboardSimControl.record_paste("paste_file", clip_files_text(paths)) } }
 }
 
 priv struct WindowsSimState {
@@ -373,7 +408,7 @@ test "clipboard sim drives writes, rich paste fallback, poll bursts, and write f
         host_clipboard_sync(host)
         assert ClipboardSimControl.sync_count() == 1
         assert host_start_paste(host, "alpha", 2) == 1 && host_start_paste_rich(host, RichPaste { text: "beta", rtf: "{\\rtf1 beta}", html: "<i>beta</i>" }) == 2
-        assert host_start_paste_image(host, "/tmp/sim/pic.png") == 3 && Clipboard.start_paste_file(host, "/tmp/sim/doc.txt") == 4
+        assert host_start_paste_image(host, "/tmp/sim/pic.png") == 3 && Clipboard.start_paste_files(host, ["/tmp/sim/doc.txt"]) == 4
 
         let ws = ClipboardSimControl.writes()
         assert ws.len() == 9 && ws[0].tag == "text" && !ws[0].secret && ws[1].secret && ws[8].tag == "paste_file"
@@ -434,14 +469,14 @@ test "clipboard sim drives writes, rich paste fallback, poll bursts, and write f
         assert !host_write_clipboard_image(host, "/tmp/x.png") && !host_write_clipboard_file(host, "/tmp/x.txt")
         assert host_read_paste_line(host) == "" && host_clipboard_read_rich(host, ClipRichFormat.Rtf) == ""
         assert host_poll_clipboard_into(host, mut buf) is .None
-        assert host_start_paste(host, "x", 0) == 0 && host_start_paste_rich(host, RichPaste { text: "x", rtf: "", html: "" }) == 0 && host_start_paste_image(host, "/tmp/x.png") == 0 && !host_ax_paste_back_file(host, "/tmp/x.txt")
+        assert host_start_paste(host, "x", 0) == 0 && host_start_paste_rich(host, RichPaste { text: "x", rtf: "", html: "" }) == 0 && host_start_paste_image(host, "/tmp/x.png") == 0 && Clipboard.start_paste_files(host, ["/tmp/x.txt"]) == 0
     }
 
     provide { switchblade_host.DesktopHost, Clipboard.Live } {
         assert !host_write_clipboard_as(host, "", ClipboardWriteKind.Standard) && !host_clipboard_set_secret(host, "s3cr3t")
         assert !host_write_clipboard_rich(host, "x", "r", "h") && !host_write_clipboard_image(host, "") && !host_write_clipboard_file(host, "/tmp/nonexistent")
         assert host_clipboard_read_rich(host, ClipRichFormat.Html) == "" && host_poll_clipboard_image_raw(host, "") is .None
-        assert host_start_paste(host, "x", 0) == 0 && host_start_paste_rich(host, RichPaste { text: "x", rtf: "r", html: "h" }) == 0 && host_start_paste_image(host, "/tmp/nonexistent.png") == 0 && !host_ax_paste_back_file(host, "/tmp/nonexistent.txt")
+        assert host_start_paste(host, "x", 0) == 0 && host_start_paste_rich(host, RichPaste { text: "x", rtf: "r", html: "h" }) == 0 && host_start_paste_image(host, "/tmp/nonexistent.png") == 0 && Clipboard.start_paste_files(host, ["/tmp/nonexistent.txt"]) == 0
     }
 }
 
