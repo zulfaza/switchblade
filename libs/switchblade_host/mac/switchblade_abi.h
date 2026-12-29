@@ -206,6 +206,7 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_WIN_OP_CLOSE      2u
 #define SWITCHBLADE_WIN_OP_MINIMIZE   3u
 #define SWITCHBLADE_WIN_OP_QUIT       4u
+#define SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN 5u
 
 // Host-side system command operations for switchblade_mac_system_command.
 #define SWITCHBLADE_SYS_OP_KEEP_AWAKE_STATUS     1u

@@ -95,7 +95,7 @@ test "summon after a Cmd+Tab commit or cancel opens on root, not the switcher" {
             st.live.windows = WindowsState.demo()
             st.live.windows.filtered = windows_filter(st.live.windows.items, "", 0)
             st.visible = true
-            st.live.windows.cmd_tab_hold = true
+            st.live.windows.hold = .AppSwitcher
             app_cmd_tab_commit(mut st, host)
             assert !st.visible && st.panel.reset_to_root_on_show
             app_summon(mut st, mut vs, host, std.perf.now_ns())
@@ -103,7 +103,7 @@ test "summon after a Cmd+Tab commit or cancel opens on root, not the switcher" {
 
             st.mode = ViewMode.Windows
             st.visible = true
-            st.live.windows.cmd_tab_hold = true
+            st.live.windows.hold = .AppSwitcher
             app_cmd_tab_cancel(mut st, host)
             assert !st.visible && st.panel.reset_to_root_on_show
             app_summon(mut st, mut vs, host, std.perf.now_ns())
@@ -113,13 +113,13 @@ test "summon after a Cmd+Tab commit or cancel opens on root, not the switcher" {
             assert !footer_hint_is_clickable("Release to Switch")
             st.mode = ViewMode.Windows
             st.visible = true
-            st.live.windows.cmd_tab_hold = true
+            st.live.windows.hold = .AppSwitcher
             assert app_handle_footer_hint_click(mut st, mut vs, host, "Search", 100)
-            assert st.visible && !st.live.windows.cmd_tab_hold
-            st.live.windows.cmd_tab_hold = true
+            assert st.visible && st.live.windows.hold is .None
+            st.live.windows.hold = .AppSwitcher
             st.panel.reset_to_root_on_show = false
             assert app_handle_footer_hint_click(mut st, mut vs, host, "Cancel", 200)
-            assert !st.visible && !st.live.windows.cmd_tab_hold && st.panel.reset_to_root_on_show
+            assert !st.visible && st.live.windows.hold is .None && st.panel.reset_to_root_on_show
 
             // Opened from the launcher (no gesture), Windows still resumes within the grace window.
             st.panel.reset_to_root_on_show = false
@@ -128,6 +128,61 @@ test "summon after a Cmd+Tab commit or cancel opens on root, not the switcher" {
             app_hide(mut st, host)
             app_summon(mut st, mut vs, host, std.perf.now_ns())
             assert st.mode is ViewMode.Windows
+        } }
+    }
+}
+
+test "a repeated window shortcut steps the list and its release switches; one press only opens it" {
+    provide { std.sys.Host } {
+        provide { AppTest } { provide { Clipboard.None, Apps.None } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = false
+            st.catalog.cmds = builtin_commands()
+            st.overrides.hotkeys = [
+                UserHotkey { key: "cmd:windows", mac_keycode: 48, mods: MOD_ALT, label: "⌥⇥" },
+                UserHotkey { key: "cmd:windows_backward", mac_keycode: 48, mods: MOD_ALT | MOD_SHIFT, label: "⌥⇧⇥" },
+            ]
+            app_run_custom_hotkey(mut st, mut vs, host, 0, 1000)
+            assert st.visible && st.mode is ViewMode.Windows && st.selected == 0
+            app_windows_mods(mut st, host, 0)
+            assert st.visible
+
+            app_run_custom_hotkey(mut st, mut vs, host, 0, 2000)
+            app_run_custom_hotkey(mut st, mut vs, host, 0, 3000)
+            assert st.visible && st.live.windows.selected == 2
+            app_run_custom_hotkey(mut st, mut vs, host, 1, 4000)
+            app_windows_mods(mut st, host, MOD_ALT)
+            assert st.visible && st.live.windows.selected == 1
+            app_windows_mods(mut st, host, 0)
+            assert !st.visible
+
+            app_run_custom_hotkey(mut st, mut vs, host, 1, 5000)
+            assert st.visible && st.live.windows.selected == st.live.windows.filtered.len() - 1
+        } }
+    }
+}
+
+test "Hide marks every window of the app and Quit keeps its rows until the app ends" {
+    provide { std.sys.Host } {
+        provide { AppTest } { provide { Clipboard.None, Apps.None } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Windows, true)
+            st.visible = true
+            st.live.windows = WindowsState.demo()
+            let hide = for a in build_windows_view_actions(st.live.windows, Platform.MacOS) { if a.kind is RowActionKind.WinHideApp { break a.title.clone() } } else { "" }
+            assert hide == "Hide Terminal"
+            app_exec_window_action(mut st, host, RowActionKind.WinHideApp, 100)
+            assert st.live.windows.items[0].hidden_app && st.live.windows.items[3].hidden_app && !st.live.windows.items[1].hidden_app
+            let show = for a in build_windows_view_actions(st.live.windows, Platform.MacOS) { if a.kind is RowActionKind.WinHideApp { break a.title.clone() } } else { "" }
+            assert show == "Show Terminal"
+            for a in build_windows_view_actions(st.live.windows, Platform.Windows) { assert !(a.kind is RowActionKind.WinHideApp) }
+
+            app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, 200)
+            assert st.live.windows.items.len() == 5 && windows_status_badge(st.live.windows.items[0], windows_quitting(st.live.windows, 2001)) == "Quitting"
+            app_windows_quit_tick(mut st, host, 200 + WIN_QUIT_POLL_NS)
+            assert st.live.windows.items.len() == 3 && st.overlay.toast == "Quit Terminal"
         } }
     }
 }
@@ -151,9 +206,9 @@ test "live window focus and plan failures keep the panel visible, toast, and ski
             assert st.visible && !st.panel.reset_to_root_on_show && st.overlay.toast == "Couldn't focus window"
 
             app_clear_toast(mut st)
-            st.live.windows.cmd_tab_hold = true
+            st.live.windows.hold = .AppSwitcher
             app_cmd_tab_commit(mut st, host)
-            assert st.visible && !st.live.windows.cmd_tab_hold && !st.panel.reset_to_root_on_show
+            assert st.visible && st.live.windows.hold is .None && !st.panel.reset_to_root_on_show
             assert st.overlay.toast == "Couldn't focus window"
 
             // pid 0 + wid 0 makes host_window_set_frame / host_window_set_fullscreen return false in Blood.
@@ -199,7 +254,7 @@ test "windows_mac.m uses Accessibility without Screen Recording and never logs w
         assert !m.contains("NSLog") && !m.contains("printf") && !m.contains("CGWindowListCreateImage")
     }
 }
-test "all 81 macOS command slugs are pairwise unique and the 53 window commands are in-process actions on every platform" {
+test "all 82 macOS command slugs are pairwise unique and the 53 window commands are in-process actions on every platform" {
     let cmds = builtin_commands()
     let seen: Vec<str> = []
     for c in cmds {

@@ -426,7 +426,7 @@ uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pi
     (void)host;
     wins_ensure_init();
     if (pid_u == 0uLL || pid_u > 0x7FFFFFFFuLL) return 0uLL;
-    if (op < SWITCHBLADE_WIN_OP_FOCUS || op > SWITCHBLADE_WIN_OP_QUIT) return 0uLL;
+    if (op < SWITCHBLADE_WIN_OP_FOCUS || op > SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN) return 0uLL;
     pid_t pid = (pid_t)pid_u;
     if (pid == getpid()) return 0uLL;
     uint32_t wid32 = (uint32_t)wid;
@@ -438,6 +438,11 @@ uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pi
 
             if (op == SWITCHBLADE_WIN_OP_QUIT) {
                 (void)[app terminate];
+                return;
+            }
+
+            if (op == SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN) {
+                (void)(app.isHidden ? [app unhide] : [app hide]);
                 return;
             }
 
