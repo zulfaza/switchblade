@@ -187,10 +187,10 @@ test "Restore unwinds a LIFO history back to the initial frame and refuses with 
 }
 
 test "Next and Previous Display wrap deterministically and keep the frame on a display" {
-    assert win_display_step(0, 3, WinCommand.NextDisplay) == 1
-    assert win_display_step(2, 3, WinCommand.NextDisplay) == 0
-    assert win_display_step(0, 3, WinCommand.PreviousDisplay) == 2
-    assert win_display_step(1, 3, WinCommand.PreviousDisplay) == 0
+    assert win_display_step(0, 3, true, true) == Option<u64>.Some(1)
+    assert win_display_step(2, 3, true, true) == Option<u64>.Some(0)
+    assert win_display_step(0, 3, false, true) == Option<u64>.Some(2)
+    assert win_display_step(1, 3, false, true) == Option<u64>.Some(0)
     let geom = WinGeometry.demo()
     let nd = plan_set_rect(mut WindowLayoutState {}, WinCommand.NextDisplay, geom, 0.0, 1)
     // Primary (idx 1) -> secondary (idx 0) at negative X, clamped inside its visible rect.
@@ -400,4 +400,77 @@ test "edge moves keep size and the other axis, respect the gap, repeat as a no-o
         assert plan_set_rect(mut layout, WinCommand.Restore, geom, 8.0, 3) == start
         assert win_plan_command(mut layout, WinCommand.Restore, geom, 8.0, 4) is WinPlan.NoRestoreHistory
     }
+}
+
+/// Press `cmd` again and again, moving the window to each planned frame first.
+priv fn plan_presses(cmd: WinCommand, geom: WinGeometry, tiling: WinTilingPrefs, times: u64) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let layout = WindowLayoutState {}
+    let g = geom.clone()
+    for i: u64 in 0..times {
+        match win_plan_command(mut layout, cmd, g, 0.0, (i + 1) * 1_000_000_000, tiling: tiling) {
+            WinPlan.SetFrame { rect, .. } => {
+                out.push(rect)
+                if g.target is .Some(t) { g.target = Option<WinTarget>.Some(WinTarget { pid: t.pid, wid: t.wid, frame: rect, app: "Terminal" }) }
+            }
+            _ => assert false
+        }
+    }
+    out
+}
+
+test "a repeated tile shortcut follows the repeat setting: sizes, displays or nothing" {
+    let geom = WinGeometry.demo()
+    let sizes = plan_presses(.LeftHalf, geom, WinTilingPrefs {}, 4)
+    assert sizes[0].w == 720.0 && sizes[1].w == 960.0 && sizes[2].w == 480.0 && sizes[3] == sizes[0]
+
+    let off = plan_presses(.LeftHalf, geom, WinTilingPrefs { repeat: .Off }, 3)
+    assert off[1] == off[0] && off[2] == off[0]
+
+    // From the right display: its left half, then the right and left halves of the other, then around.
+    let across = WinTilingPrefs { repeat: .MoveDisplay }
+    let left = plan_presses(.LeftHalf, geom, across, 5)
+    assert left[0].x == 0.0 && left[1].x == -960.0 && left[2].x == -1920.0 && left[3].x == 720.0 && left[4] == left[0]
+    let right = plan_presses(.RightHalf, geom, WinTilingPrefs { repeat: .MoveDisplay, wrap_displays: false }, 3)
+    assert right[0].x == 720.0 && right[1] == right[0] && right[2] == right[0]
+
+    let third = plan_presses(.FirstThird, geom, across, 3)
+    assert third[0].x == 0.0 && third[1].x == -1920.0 && third[1].w == 640.0 && third[2] == third[0]
+
+    let single = geom.clone()
+    single.displays = [geom.displays[1]]
+    let alone = plan_presses(.LeftHalf, single, across, 3)
+    assert alone[1] == alone[0] && alone[2] == alone[0]
+}
+
+test "display moves can stop at the last display and can keep the window size" {
+    let geom = WinGeometry.demo()
+    let stop = WinTilingPrefs { wrap_displays: false }
+    assert win_plan_command(mut WindowLayoutState {}, .NextDisplay, geom, 0.0, 1, tiling: stop) is WinPlan.NoFurtherDisplay
+    assert win_plan_command(mut WindowLayoutState {}, .PreviousDisplay, geom, 0.0, 1, tiling: stop) is WinPlan.SetFrame { .. }
+
+    let keep = plan_presses(.PreviousDisplay, geom, WinTilingPrefs { scale_to_display: false }, 1)
+    assert keep[0] == ui.Rect.new(-1740.0, 110.0, 960.0, 640.0)
+    let scaled = plan_presses(.PreviousDisplay, geom, WinTilingPrefs {}, 1)
+    assert scaled[0].w == 1280.0
+
+    // A window larger than the new display is cut to fit it.
+    let wide = geom.clone()
+    wide.target = Option<WinTarget>.Some(WinTarget { pid: 1, wid: 1, frame: ui.Rect.new(-1900.0, 30.0, 1880.0, 1000.0), app: "Terminal" })
+    assert plan_presses(.NextDisplay, wide, WinTilingPrefs { scale_to_display: false }, 1)[0] == geom.displays[1].visible
+}
+
+test "ordered tiles stack on a portrait display only when asked, and named sides never turn" {
+    let geom = WinGeometry.demo()
+    geom.displays = [WinDisplay { index: 0, frame: ui.Rect.new(0.0, 0.0, 900.0, 1600.0), visible: ui.Rect.new(0.0, 40.0, 900.0, 1560.0), scale: 1.0 }]
+    let stack = WinTilingPrefs { portrait_tiles: true }
+    let flat = plan_presses(.LastThird, geom, WinTilingPrefs {}, 1)[0]
+    assert flat == ui.Rect.new(600.0, 40.0, 300.0, 1560.0)
+    assert plan_presses(.LastThird, geom, stack, 1)[0] == ui.Rect.new(0.0, 1080.0, 900.0, 520.0)
+    assert plan_presses(.Place { at: .SecondFourth }, geom, stack, 1)[0] == ui.Rect.new(0.0, 430.0, 900.0, 390.0)
+    for cmd in [WinCommand.LeftHalf, WinCommand.TopLeftQuarter, WinCommand.Place { at: .TopThird }, WinCommand.Place { at: .TopLeftSixth }] {
+        assert plan_presses(cmd, geom, stack, 1) == plan_presses(cmd, geom, WinTilingPrefs {}, 1)
+    }
+    let wide = WinGeometry.demo()
+    assert plan_presses(.LastThird, wide, stack, 1) == plan_presses(.LastThird, wide, WinTilingPrefs {}, 1)
 }
