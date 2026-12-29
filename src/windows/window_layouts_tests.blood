@@ -412,6 +412,11 @@ test "a saved layout is a Root command that runs by name or slug and stays out o
         let by_slug = ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"layout:writing desk\"}", 2000))
         assert by_slug
 
+        app_set_query_plain(mut st, "writing desk")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows[0].kind is DisplayRowKind.Command && row_takes_hotkey(st.rows[0])
+        assert root_binding_key(st.rows[0]) == "layout:writing desk"
+
         // Reloading replaces the commands.
         app_win_layouts_set(mut st, WindowLayoutsStore.demo())
         assert st.catalog.cmds.len() == before
@@ -511,6 +516,14 @@ test "a layout follows its displays by identity, skips absent ones, and old file
     let single = WinLayoutSnapshot { displays: [left], windows: [LiveWindowFrame { frame: ui.Rect.new(9.0, 9.0, 300.0, 300.0), ..term.clone() }, safari.clone()] }
     assert win_layout_plan_apply(lay, single) is WinLayoutApplyPlan.Ready { moves: m1, tally: t1, .. }
         && m1.len() == 1 && m1[0].wid == 10 && t1 == WinLayoutTally { away: 1 }
+    // Other monitors in the same arrangement: the display index decides, and only for the same count.
+    let other_l = WinDisplay { id: WinDisplayId.parse("00000000000000090000000000000001"), ..left }
+    let other_r = WinDisplay { id: WinDisplayId.parse("00000000000000090000000000000002"), ..right }
+    let office = WinLayoutSnapshot { displays: [other_l, other_r], windows: [term.clone(), LiveWindowFrame { frame: ui.Rect.new(5.0, 5.0, 300.0, 300.0), ..safari.clone() }] }
+    assert win_layout_plan_apply(lay, office) is WinLayoutApplyPlan.Ready { moves: m2, tally: t3, .. }
+        && m2.len() == 1 && m2[0].target == ui.Rect.new(1000.0, 0.0, 1000.0, 1000.0) && t3 == WinLayoutTally { unchanged: 1 }
+    office.displays = [other_l]
+    assert win_layout_plan_apply(lay, office) is WinLayoutApplyPlan.DisplayMismatch { saved: 2, current: 1 }
     assert win_layout_applied_toast("Desk", moved: 1, away: 1) == "Applied \"Desk\" (1 moved, 1 without a display)"
     assert win_layout_applied_toast("Desk", away: 2) == "\"Desk\": its display isn't connected"
 
@@ -533,6 +546,13 @@ test "custom window sizes keep their ids through the file and never reuse one" {
     back.items.retain(|s: SavedWinSize| -> bool { s.id != 2 })
     let later = WindowSizesStore.decode_tsv(WindowSizesStore.encode_tsv(back))
     assert WindowSizesStore.put(mut later, .None, "Third", side) == Option<u64>.Some(3)
+
+    // Names that are equal after the cut are one name, so no saved size is lost at the next start.
+    let long = "A size with a name of forty-eight characters at "
+    let cut = WindowSizesStore {}
+    assert WindowSizesStore.put(mut cut, .None, "${long}home", side) is .Some
+    assert WindowSizesStore.put(mut cut, .None, "${long}work", side) is .None && cut.name_taken("${long}work", .None)
+    assert WindowSizesStore.decode_tsv(WindowSizesStore.encode_tsv(cut)).items == cut.items
 
     let partial = WindowSizesStore.decode_tsv("SWITCHBLADE_WIN_SIZES_V1\nZ\tx\tNo id\t50%\t50%\ttop\t0, 0\nZ\t4\tBad\t5%5\t50%\ttop\t0, 0\nZ\t7\tGood\t50%\t50%\ttop\t0, 0\nZ\t7\tTwin\t50%\t50%\ttop\t0, 0\n")
     assert partial.items.len() == 1 && partial.items[0].name == "Good" && partial.next_id == 8
@@ -571,9 +591,20 @@ test "Create Window Size opens the editor, and the saved size runs, edits and de
         app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 15)
         assert !template_form_open(st) && st.live.win_layout.sizes.items.len() == 1
 
+        // ⌘E and ⌘⌫ work on the row itself. Delete also drops the shortcut and the alias.
         OverrideStore.set_hotkey(mut st.overrides, "winsize:1", 12, 1, "⌘Q")
-        app_delete_win_size(mut st, mut vs, host, "winsize:1", 4000)
-        assert st.catalog.cmds.len() == base && OverrideStore.get_hotkey(st.overrides, "winsize:1") is .None
+        OverrideStore.set_alias(mut st.overrides, "sb", "winsize:1")
+        OverrideStore.toggle_pin(mut st.overrides, "winsize:1")
+        app_set_query_plain(mut st, "")
+        app_refresh_results(mut st, mut vs, host)
+        st.selected = for i: u64 in 0..st.rows.len() { if st.rows[i].uri_key == "winsize:1" { break i } } else { st.rows.len() }
+        assert st.selected < st.rows.len()
+        app_handle_key(mut st, mut vs, host, 'e', MOD_CMD, 16)
+        assert template_form_open(st) && TemplateFormState.values(st.overlay.tpl_form)[0] == "Side Bar"
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 17)
+        app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 4000)
+        assert st.catalog.cmds.len() == base && st.overlay.toast == "Deleted \"Side Bar\""
+        assert OverrideStore.get_hotkey(st.overrides, "winsize:1") is .None && st.overrides.aliases.len() == 0
         app_run_win_size_cmd(mut st, mut vs, host, "winsize:1", 5000)
         assert st.overlay.toast == "Window size not found"
     } }
