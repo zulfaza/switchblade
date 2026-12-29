@@ -136,10 +136,11 @@ test "pasting emoji into Emoji search offers to save them, ↵ names them, and t
             assert emoji_combo_editor_open(st) && st.overlay.combo_ed.note == "\"this is fine\" already names 🐶☕🔥"
             for _ in 0..12 { app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 130) }
             ec_type(mut st, mut vs, host, "Duck Hunt")
+            st.input.emoji_category = .Some(EmojiCategory.Food)
             app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 140)
             assert !emoji_combo_editor_open(st) && st.query == ""
             assert st.catalog.emoji_combos.items.len() == 5 && st.catalog.emoji_combos.items[4].name == "Duck Hunt"
-            assert ec_hit_glyph(st, st.selected) == "🦆🔪" && st.overlay.toast == "Search \"Duck Hunt\" to paste 🦆🔪"
+            assert st.input.emoji_category is .None && ec_hit_glyph(st, st.selected) == "🦆🔪" && st.overlay.toast == "Search \"Duck Hunt\" to paste 🦆🔪"
             let grid = ec_snapshot(mut vs, st)
             assert grid.audit_warnings.len() == 0 && ec_find(grid, "emoji:${st.selected}") is .Some(UiElement { label: "Duck Hunt", value: "🦆🔪", .. })
             ec_search(mut st, host, "duck hunt")
@@ -159,6 +160,19 @@ test "pasting emoji into Emoji search offers to save them, ↵ names them, and t
     }
 }
 
+test "a combo with accents in its name is found with or without them" {
+    let store = EmojiComboStore {}
+    EmojiComboStore.put(mut store, "☕🥐", "Café")
+    EmojiComboStore.put(mut store, "☕🏃", "ÉTÉ café run")
+    let cat = emoji_catalog_with_combos(store)
+    for query in ["café", "cafe", "CAFÉ", ":café"] {
+        assert cat[search_emojis(cat, query, UsageStore.new(), 1000, 8)[0].emoji_idx].glyph == "☕🥐"
+    }
+    for query in ["café run", "cafe run", "ete", "étécaférun"] {
+        assert cat[search_emojis(cat, query, UsageStore.new(), 1000, 8)[0].emoji_idx].glyph == "☕🏃"
+    }
+}
+
 test "⌘K on a combo renames or removes it; Save Emoji Combo… takes the clipboard's emoji, and leaving drops the editor" {
     provide { std.sys.Host } {
         provide { AppTest } {
@@ -168,11 +182,11 @@ test "⌘K on a combo renames or removes it; Save Emoji Combo… takes the clipb
             ec_search(mut st, host, "always has been")
             let acts = build_emoji_mode_actions(st)
             let kinds: Vec<RowActionKind> = [a.kind for a in acts]
-            assert kinds.len() == 8 && kinds[3] is RowActionKind.RenameEmojiCombo && kinds[4] is RowActionKind.RemoveEmojiCombo && kinds[5] is RowActionKind.AddToEmojiCombo && kinds[6] is RowActionKind.MakeEmojiCombo && kinds[7] is RowActionKind.SaveEmojiCombo
+            assert kinds.len() == 18 && kinds[3] is RowActionKind.RenameEmojiCombo && kinds[4] is RowActionKind.RemoveEmojiCombo && kinds[5] is RowActionKind.AddToEmojiCombo && kinds[6] is RowActionKind.MakeEmojiCombo && kinds[7] is RowActionKind.SaveEmojiCombo
             assert acts[3].divider_before && acts[6].title == "Make a Combo…"
             ec_search(mut st, host, "fire")
             let fire_acts = build_emoji_mode_actions(st)
-            assert fire_acts.len() == 7 && fire_acts[3].kind is RowActionKind.ToggleFavorite
+            assert fire_acts.len() == 18 && fire_acts[3].kind is RowActionKind.ToggleFavorite && fire_acts[4].kind is RowActionKind.EditEmojiKeywords
 
             // Rename starts on the saved name; the editor shows Remove.
             ec_search(mut st, host, "always has been")
@@ -232,4 +246,229 @@ test "combos starting with the hash keycap survive TSV reload and later saves wh
     let with_comments = EmojiComboStore.decode_tsv("SWITCHBLADE_EMOJI_COMBOS_V1\n# mine\n#\n# #️⃣🚀\tCommented\n#️⃣🚀\tKept\n")
     assert with_comments.items.len() == 1
     assert with_comments.items[0].glyphs == "#️⃣🚀" && with_comments.items[0].name == "Kept"
+}
+
+test "own keywords keep each word once in lowercase, and survive TSV while bad rows are dropped" {
+    assert emoji_keywords_normalize(" Launch, SHIPPED;launch  :done: ") == "launch shipped done"
+    assert emoji_keywords_normalize(" , ; ") == ""
+    let st = EmojiKeywordStore {}
+    EmojiKeywordStore.put(mut st, "🎉", "Launch, shipped")
+    EmojiKeywordStore.put(mut st, "#️⃣", "Канал")
+    EmojiKeywordStore.put(mut st, "🎉", "release")
+    let back = EmojiKeywordStore.decode_tsv(EmojiKeywordStore.encode_tsv(st))
+    assert back.items.len() == 2 && EmojiKeywordStore.words_for(back, "🎉") == "release" && EmojiKeywordStore.words_for(back, "#️⃣") == "канал"
+    EmojiKeywordStore.put(mut back, "🎉", " ")
+    assert back.items.len() == 1 && EmojiKeywordStore.words_for(back, "🎉") == ""
+    let hand = EmojiKeywordStore.decode_tsv("SWITCHBLADE_EMOJI_KEYWORDS_V1\n# mine\n🔥\tHot Deploy\r\nnope\tword\n🚀\t\n🔥🔥\ttwice\n")
+    assert hand.items.len() == 1 && hand.items[0].words == "hot deploy"
+
+    let cat = builtin_emojis()
+    let typed = EmojiKeywordStore.on_catalog(EmojiKeywordStore.decode_tsv("❤\tCafé amour\n"), cat)
+    emoji_catalog_set_keywords(mut cat, typed)
+    let heart = cat[search_emojis(cat, "cafe amour", UsageStore.new(), 1000, 8)[0].emoji_idx].clone()
+    assert heart.glyph == "❤️" && std.text.contains(row_from_emoji(heart).subtitle, "café amour")
+    EmojiKeywordStore.put(mut typed, heart.glyph, "")
+    assert typed.items.len() == 0
+}
+
+test "⌘E gives an emoji own keywords that Emoji search and :shortcodes find under an exact name, and ⌘⌫ takes them away" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ec_launcher()
+            let edit_key: u32 = 'e'
+            ec_search(mut st, host, "party popper")
+            assert ec_hit_glyph(st, 0) == "🎉"
+            app_handle_key(mut st, mut vs, host, edit_key, MOD_CMD, 100)
+            assert emoji_combo_editor_open(st) && st.overlay.combo_ed.glyphs == "🎉" && st.overlay.combo_ed.draft == ""
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 110)
+            assert emoji_combo_editor_open(st) && st.overlay.combo_ed.note.len() > 0
+            ec_type(mut st, mut vs, host, "Zorp, fire")
+            let ed = ec_snapshot(mut vs, st)
+            assert ed.audit_warnings.len() == 0 && ec_find(ed, "combo:input") is .Some(UiElement { label: "Keywords", value: "Zorp, fire", .. })
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 120)
+            assert !emoji_combo_editor_open(st) && st.query == "party popper" && ec_hit_glyph(st, st.selected) == "🎉"
+
+            for query in ["zorp", ":zorp", "ZORP", "zor", "popper zorp"] {
+                ec_search(mut st, host, query)
+                assert ec_hit_glyph(st, 0) == "🎉"
+            }
+            ec_search(mut st, host, "fire")
+            assert ec_hit_glyph(st, 0) == "🔥" && ec_hit_glyph(st, 1) == "🎉"
+
+            ec_search(mut st, host, "zorp")
+            assert build_emoji_mode_actions(st)[4].title == "Edit Keywords…"
+            app_exec_emoji_action(mut st, host, RowActionKind.EditEmojiKeywords, 130)
+            assert st.overlay.combo_ed.draft == "zorp fire"
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 140)
+            assert !emoji_combo_editor_open(st) && st.catalog.emoji_keywords.items.len() == 0 && ec_hit_glyph(st, 0) != "🎉"
+
+            ec_search(mut st, host, "always has been")
+            app_handle_key(mut st, mut vs, host, edit_key, MOD_CMD, 150)
+            assert !emoji_combo_editor_open(st)
+        }
+    }
+}
+
+test "a skin tone gives the recommended sequence for one person, two people and ZWJ emoji, and leaves the rest alone" {
+    let medium = EmojiTone.Same { tone: SkinTone.Medium }
+    let mixed = EmojiTone.Pair { first: SkinTone.Light, second: SkinTone.Dark }
+    for (glyph, same, pair) in [
+        ("👍", "👍🏽", "👍🏻"),
+        ("☝️", "☝🏽", "☝🏻"),
+        ("👩‍🚀", "👩🏽‍🚀", "👩🏻‍🚀"),
+        ("🕵️‍♂️", "🕵🏽‍♂️", "🕵🏻‍♂️"),
+        ("🏃‍♀️‍➡️", "🏃🏽‍♀️‍➡️", "🏃🏻‍♀️‍➡️"),
+        ("🤝", "🤝🏽", "🫱🏻‍🫲🏿"),
+        ("🫱‍🫲", "🤝🏽", "🫱🏻‍🫲🏿"),
+        ("👭", "👭🏽", "👩🏻‍🤝‍👩🏿"),
+        ("👫", "👫🏽", "👩🏻‍🤝‍👨🏿"),
+        ("👨‍🤝‍👨", "👬🏽", "👨🏻‍🤝‍👨🏿"),
+        ("🧑‍🤝‍🧑", "🧑🏽‍🤝‍🧑🏽", "🧑🏻‍🤝‍🧑🏿"),
+        ("💑", "💑🏽", "🧑🏻‍❤️‍🧑🏿"),
+        ("💏", "💏🏽", "🧑🏻‍❤️‍💋‍🧑🏿"),
+        ("👩‍❤️‍👨", "👩🏽‍❤️‍👨🏽", "👩🏻‍❤️‍👨🏿"),
+        ("👩‍❤️‍💋‍👩", "👩🏽‍❤️‍💋‍👩🏽", "👩🏻‍❤️‍💋‍👩🏿"),
+        ("🧑‍🧑‍🧒", "🧑‍🧑‍🧒", "🧑‍🧑‍🧒"),
+        ("👪", "👪", "👪"),
+        ("🔥", "🔥", "🔥"),
+        ("❤️", "❤️", "❤️"),
+        ("🇮🇩", "🇮🇩", "🇮🇩"),
+        ("→", "→", "→"),
+    ] {
+        assert emoji_with_tone(glyph, EmojiTone.Untoned) == glyph
+        assert emoji_with_tone(glyph, medium) == same
+        assert emoji_with_tone(glyph, mixed) == pair
+    }
+}
+
+test "tone choices survive TSV, drop bad rows, and need no row when they match the default" {
+    let dark = EmojiTone.Same { tone: SkinTone.Dark }
+    let st = EmojiToneStore {}
+    EmojiToneStore.put(mut st, "👍", dark, EmojiTone.Untoned)
+    EmojiToneStore.put(mut st, "👭", EmojiTone.Pair { first: SkinTone.MediumLight, second: SkinTone.MediumDark }, EmojiTone.Untoned)
+    let back = EmojiToneStore.decode_tsv(EmojiToneStore.encode_tsv(st))
+    assert back.items.len() == 2 && EmojiToneStore.tone_for(back, "👍", EmojiTone.Untoned) == dark
+    assert EmojiToneStore.tone_for(back, "👭", dark) == EmojiTone.Pair { first: SkinTone.MediumLight, second: SkinTone.MediumDark }
+    assert EmojiToneStore.tone_for(back, "👋", dark) == dark
+    EmojiToneStore.put(mut back, "👍", EmojiTone.Untoned, EmojiTone.Untoned)
+    assert back.items.len() == 1
+    let hand = EmojiToneStore.decode_tsv("SWITCHBLADE_EMOJI_TONES_V1\n# mine\n👍\tgreen\n🔥\tdark\n👋\tnone\r\n👫\tdark+dark\n👫\tlight+\n")
+    assert hand.items.len() == 2 && hand.items[0].tone == EmojiTone.Untoned && hand.items[1].tone == dark
+    let typed = EmojiToneStore.on_catalog(EmojiToneStore.decode_tsv("☝️\tlight\n☝\tdark\n"), builtin_emojis())
+    assert typed.items.len() == 1 && EmojiToneStore.tone_for(typed, "☝️", EmojiTone.Untoned) == dark
+}
+
+test "⌘T tones the selected emoji for the tile, copy, combos and recents, and the default tone fills in the others" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ec_launcher()
+            let tone_key: u32 = 't'
+            ec_search(mut st, host, "thumbs up")
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD, 100)
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD, 110)
+            assert ec_find(ec_snapshot(mut vs, st), "emoji:0") is .Some(UiElement { value: "👍🏼", .. })
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD | MOD_SHIFT, 120)
+            assert st.overlay.toast == "👍 has one person" && st.catalog.emoji_tones.items.len() == 1
+
+            app_exec_emoji_action(mut st, host, RowActionKind.CopyResult, 130)
+            assert UsageStore.global_score(st.catalog.usage, emoji_usage_key("👍"), now_epoch_s()) > 0.0
+            ec_search(mut st, host, "")
+            assert row_from_emoji(st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx]).copy_text == "👍🏼"
+            ec_search(mut st, host, "thumbs up")
+            app_exec_emoji_action(mut st, host, RowActionKind.AddToEmojiCombo, 140)
+            assert EmojiDraftState.glyphs(st.overlay.combo_draft) == "👍🏼"
+            app_emoji_combo_editor_reset(mut st)
+
+            ec_search(mut st, host, "two women holding hands")
+            assert ec_hit_glyph(st, 0) == "👭"
+            app_exec_emoji_action(mut st, host, RowActionKind.NextEmojiTone, 150)
+            app_exec_emoji_action(mut st, host, RowActionKind.NextEmojiToneSecond, 160)
+            assert st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx].shown == "👩🏻‍🤝‍👩🏼"
+
+            let actions_key: u32 = 'k'
+            app_handle_key(mut st, mut vs, host, actions_key, MOD_CMD, 161)
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD | MOD_SHIFT, 162)
+            assert !st.overlay.actions.open && st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx].shown == "👩🏻‍🤝‍👩🏽"
+            app_handle_key(mut st, mut vs, host, actions_key, MOD_CMD, 163)
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD, 164)
+            assert !st.overlay.actions.open && st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx].shown == "👩🏼‍🤝‍👩🏽"
+
+            app_step_emoji_tone(mut st, host, false, 170)
+            assert st.overrides.emoji_tone == Option<SkinTone>.Some(SkinTone.Dark)
+            assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides)).emoji_tone == st.overrides.emoji_tone
+            ec_search(mut st, host, "waving hand")
+            assert row_from_emoji(st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx]).copy_text == "👋🏿"
+            ec_search(mut st, host, "thumbs up")
+            assert row_from_emoji(st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx]).copy_text == "👍🏼"
+            ec_search(mut st, host, "fire")
+            app_handle_key(mut st, mut vs, host, tone_key, MOD_CMD, 180)
+            assert st.overlay.toast == "🔥 has no skin tones"
+        }
+    }
+}
+
+test "⇥ and ⌘1 to ⌘9 filter the grid to a category, a search stays inside it, and ⌘0 or a new visit shows all" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ec_launcher()
+            let food_key: u32 = '5'
+            let all_key: u32 = '0'
+            ec_search(mut st, host, "")
+            let total = st.catalog.emoji_hits.len()
+            app_handle_key(mut st, mut vs, host, food_key, MOD_CMD, 100)
+            assert st.catalog.emoji_hits.len() > 20 && st.catalog.emoji_hits.len() < total
+            for h in st.catalog.emoji_hits { assert st.catalog.emojis[h.emoji_idx].category == EmojiCategory.Food }
+            assert ec_find(ec_snapshot(mut vs, st), "emoji:category") is .Some(UiElement { label: "Food", .. })
+            ec_search(mut st, host, "heart")
+            for h in st.catalog.emoji_hits { assert st.catalog.emojis[h.emoji_idx].category == EmojiCategory.Food }
+            app_handle_key(mut st, mut vs, host, all_key, MOD_CMD, 110)
+            assert st.input.emoji_category is .None && st.query == "heart"
+            ec_search(mut st, host, "")
+            assert st.catalog.emoji_hits.len() == total
+
+            let actions_key: u32 = 'k'
+            app_handle_key(mut st, mut vs, host, actions_key, MOD_CMD, 111)
+            app_handle_key(mut st, mut vs, host, food_key, MOD_CMD, 112)
+            assert !st.overlay.actions.open && st.input.emoji_category == Option<EmojiCategory>.Some(EmojiCategory.Food)
+            app_handle_key(mut st, mut vs, host, actions_key, MOD_CMD, 113)
+            app_handle_key(mut st, mut vs, host, all_key, MOD_CMD, 114)
+            assert !st.overlay.actions.open && st.input.emoji_category is .None
+
+            app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 120)
+            assert st.input.emoji_category == Option<EmojiCategory>.Some(EmojiCategory.Smileys)
+            app_handle_key(mut st, mut vs, host, KEY_TAB, MOD_SHIFT, 130)
+            app_handle_key(mut st, mut vs, host, KEY_TAB, MOD_SHIFT, 140)
+            assert st.input.emoji_category == Option<EmojiCategory>.Some(EmojiCategory.Combos)
+            for h in st.catalog.emoji_hits { assert st.catalog.emojis[h.emoji_idx].category == EmojiCategory.Combos }
+            app_exec_emoji_action(mut st, host, RowActionKind.ShowEmojiCategory { category: EmojiCategory.Travel }, 150)
+            assert st.catalog.emojis[st.catalog.emoji_hits[0].emoji_idx].category == EmojiCategory.Travel
+            app_enter_mode(mut st, mut vs, host, ViewMode.Emoji)
+            assert st.input.emoji_category is .None && st.catalog.emoji_hits.len() == total
+        }
+    }
+}
+
+test "every emoji size draws, steps and hit-tests with the same columns" {
+    let sizes: Vec<(EmojiGridSize, u64)> = [(EmojiGridSize.Small, 12), (EmojiGridSize.Medium, 8), (EmojiGridSize.Large, 6)]
+    for (size, cols) in sizes {
+        let g = EmojiGrid { size, count: 200, fav: 3 }
+        let lv = emoji_list_viewport(g)
+        assert step_emoji_index(g, 4, 0, lv.page_rows(), KEY_DOWN, KeyMods {}) == 4 + cols
+        let picks: Vec<u64> = [0, 2, 3, 3 + cols]
+        for idx in picks {
+            let (row, col) = emoji_tile_row_col(g, idx)
+            let r = emoji_tile_rect(size, lv, 0.0, row, col)
+            assert hit_test_emoji_tile(g, r.x + r.w * 0.5, r.y + r.h * 0.5, 0.0) == Option<u64>.Some(idx)
+        }
+        let o = OverrideStore.new()
+        o.emoji_grid_size = size
+        assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(o)).emoji_grid_size == size
+        assert size.step(true).step(false) == size
+    }
 }
