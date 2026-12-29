@@ -367,8 +367,9 @@ test "filtered reassignment keeps the destination selected across a removed owne
 }
 
 /// Test-only `Input` layer that accepts ⌘Space and rejects ⌥Space so recovery of the old chord runs.
+/// It also refuses ⌃⌥⇧⌘W, as if another app held it.
 priv layer Input.CmdOnly: Input {
-    fn register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool { let _ = host; let _ = keycode; let _ = mods; let _ = hotkey_id; true }
+    fn register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool { let _ = host; let _ = hotkey_id; !(keycode == 13 && mods == (MOD_HYPER | MOD_SHIFT)) }
     fn unregister_hotkey(host: HostHandle, hotkey_id: u64) { let _ = host; let _ = hotkey_id }
     fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool { let _ = host; let _ = keycode; mods == MOD_CMD }
     fn unregister_summon_hotkey(host: HostHandle) { let _ = host }
@@ -393,6 +394,32 @@ priv layer Input.CmdOnly: Input {
     fn menu_items_request(host: HostHandle, reuse: u64, prefetch: bool) -> str { let _ = host; let _ = reuse; let _ = prefetch; "" }
     fn menu_items_read(host: HostHandle) -> str { let _ = host; "" }
     fn menu_items_press(host: HostHandle, pid: u64, spec: str) -> bool { let _ = host; let _ = pid; let _ = spec; true }
+}
+
+test "a Hyper shortcut the system refuses after Include Shift gets its old chord back and is reported by title" {
+    provide { std.sys.Host, AppTest } {
+        provide { Input.CmdOnly } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for from_ctl in [false, true] {
+                let st = test_launcher(ViewMode.Settings, true)
+                st.platform = Platform.MacOS
+                st.catalog.scripts = ScriptCatalog { items: [parse_script_metadata(ScriptId { raw: 0 }, "/demo/wipe.sh", "# @raycast.title Wipe Cache\n")] }
+                st.overrides.hyperkey = HyperkeyConfig { enabled: true }
+                OverrideStore.set_hotkey(mut st.overrides, "script:wipe.sh", 13, MOD_HYPER, format_hotkey_key_label(MOD_HYPER, "W"))
+                OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", 14, MOD_HYPER, format_hotkey_key_label(MOD_HYPER, "E"))
+                if from_ctl {
+                    let reply = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"config.set\",\"key\":\"hyperkey.shift\",\"value\":true}", 100)
+                    assert ctl_response_is_ok(reply) && reply.contains("\"hotkeys_kept\":[\"script:wipe.sh\"]")
+                } else {
+                    app_hyperkey_change(mut st, host, 2, true, 100)
+                    assert st.overlay.toast == "Wipe Cache keeps its old shortcut: the new one is in use"
+                }
+                assert OverrideStore.get_hotkey(st.overrides, "script:wipe.sh") is .Some(kept) && kept.mods == MOD_HYPER && kept.label == format_hotkey_key_label(MOD_HYPER, "W")
+                assert OverrideStore.get_hotkey(st.overrides, "cmd:emoji") is .Some(moved) && moved.mods == MOD_HYPER | MOD_SHIFT
+            }
+        }
+    }
 }
 
 test "macOS Summon Hotkey reports failed registration, restores the old chord or shows none active" {
