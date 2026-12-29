@@ -72,6 +72,12 @@ static bool win_region_is_fahrenheit(const char *r) {
     return false;
 }
 
+uint64_t switchblade_mac_number_region(uint8_t *buf, uint64_t cap) {
+    (void)buf;
+    (void)cap;
+    return 0u;
+}
+
 uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0u) return 0u;
     char pref = '-';
