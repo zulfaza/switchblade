@@ -74,6 +74,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `HK` | Hyperkey: on, which key, Shift, what a quick tap sends | Yes between Macs (macOS only) |
 | `HV` | Toggle app visibility when pressing its global hotkey again | Yes between Macs (macOS only) |
 | `WG` | Window gaps | Yes |
+| `NP` | Notes folder | Partly — a `~/` path follows you, an absolute one may not exist elsewhere |
 | `AM` | Default AI Command Model (`provider/model[#variant]`) | Yes, if every machine's OpenCode has that provider |
 | `XE` | Switched-off extension packs and commands | Yes |
 | `FB` | Fallback commands, in order | Yes |
