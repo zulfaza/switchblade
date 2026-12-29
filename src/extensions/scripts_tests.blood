@@ -296,6 +296,75 @@ test "Tab argument staging, Return execution, and Cmd+K selection/clipboard acti
     }
 }
 
+test "needsConfirmation headers ask first unless they say false" {
+    assert scr_test_parse("/s/a.sh", "# @raycast.title A\n# @raycast.needsConfirmation true\n").needs_confirm
+    assert scr_test_parse("/s/a.sh", "# @switchblade.needsConfirmation\n").needs_confirm
+    assert !scr_test_parse("/s/a.sh", "# @raycast.needsConfirmation false\n").needs_confirm
+    assert !scr_test_parse("/s/a.sh", "# @raycast.title A\n").needs_confirm
+}
+
+test "a script with needsConfirmation runs only on the second press from Root, a hotkey and ctl" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.clipboard = ClipboardHistory.demo(1000)
+        st.catalog.scripts = ScriptCatalog { items: [
+            parse_script_metadata(ScriptId { raw: 0 }, "/demo/wipe.sh", "# @raycast.title Wipe Cache\n# @raycast.needsConfirmation true\n"),
+            parse_script_metadata(ScriptId { raw: 1 }, "/demo/deploy.sh", "# @switchblade.title Deploy App\n# @switchblade.needsConfirmation true\n# @switchblade.arg Target env\n"),
+        ] }
+
+        app_set_query_plain(mut st, "wipe")
+        app_rebuild_rows(mut st, host)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000)
+        assert st.overlay.toast == "Press ↵ again to run Wipe Cache"
+        assert !UsageStore.has_item(st.catalog.usage, "script:wipe.sh")
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1100)
+        assert st.overlay.confirm_action is .None && st.query == "wipe"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1200)
+        assert st.overlay.toast == "Press ↵ again to run Wipe Cache"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1300)
+        assert st.overlay.toast == "Ran Wipe Cache"
+        assert UsageStore.has_item(st.catalog.usage, "script:wipe.sh")
+
+        // ↵ repeats the ⌘K action that asked, not the row's own run.
+        app_exec_root_action(mut st, mut vs, host, st.selected, RowActionKind.RunScriptClipboardCopy, 2000)
+        assert st.overlay.confirm_action is .Some(ConfirmTarget.Script { run: ScriptRun.ClipboardCopy, .. })
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 2100)
+        assert st.overlay.toast == "Ran Wipe Cache"
+
+        app_set_query_plain(mut st, "deploy")
+        app_rebuild_rows(mut st, host)
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 3000)
+        app_set_query_plain(mut st, "prod")
+        app_rebuild_rows(mut st, host)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3100)
+        assert root_has_staged_script(st) && st.query == "prod"
+        assert st.overlay.toast == "Press ↵ again to run Deploy App"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3200)
+        assert !root_has_staged_script(st) && st.overlay.toast == "Ran Deploy App"
+
+        // Hidden from search and with the panel closed, the hotkey still shows what it asks about.
+        assert OverrideStore.hide(mut st.overrides, "script:wipe.sh")
+        app_hide(mut st, host)
+        app_run_item_hotkey(mut st, mut vs, host, "script:wipe.sh", 4000)
+        assert st.visible && root_selected_uri(st) == "script:wipe.sh"
+        assert st.overlay.toast == "Press ↵ again to run Wipe Cache"
+        app_run_item_hotkey(mut st, mut vs, host, "script:wipe.sh", 4100)
+        assert st.overlay.toast == "Ran Wipe Cache"
+
+        assert OverrideStore.unhide_all(mut st.overrides) == 1
+        for t in 0..2 {
+            let refused = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"Wipe Cache\"}", 5000 + t)
+            assert !ctl_response_is_ok(refused) && refused.contains("needs confirmation")
+            assert st.overlay.toast == "Press ↵ again to run Wipe Cache"
+        }
+        let ran = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"Wipe Cache\",\"confirm\":true}", 6000)
+        assert ctl_response_is_ok(ran) && st.overlay.toast == "Ran Wipe Cache"
+    }
+}
+
 test "script_path_dirs indexes all absolute PATH dirs, expands ~, skips relative/dot entries and scripts dir" {
     let raw_path = "~/bin:/home/alex/.local/bin/::.:./scripts:../bin:rel/bin:/usr/bin/.:/usr/bin/../local/bin:/usr/local/bin:/usr/bin:/bin:~/bin:/home/alex/.config/switchblade/scripts"
     let dirs = script_path_dirs(raw_path, "/home/alex/")

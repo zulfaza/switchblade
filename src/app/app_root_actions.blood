@@ -607,16 +607,37 @@ priv fn app_build_root_query_ctx(
     }
 }
 
+/// Whether the `ctl run` caller already confirmed a command that asks before it runs.
+@derive(Eq, Copy)
+pub enum CtlConfirm {
+    Ask,
+    Confirmed,
+}
+
+/// What running `row` must confirm first, if anything.
+priv fn root_row_confirm_target(st: LauncherState, row: DisplayRow) -> Option<ConfirmTarget> {
+    if row.kind is DisplayRowKind.Script {
+        script_confirm_target(script_at(st.catalog.scripts, row.script_id))
+    } else if row.kind is DisplayRowKind.Command && row.ask_prompt.len() == 0 && row.uri_key != DIRECT_PATH_URI_KEY {
+        let act = cmd_at(st.catalog.cmds, row.cmd_id).action
+        if cmd_requires_confirm(act) { .Some(ConfirmTarget.System { action: act }) } else { .None }
+    } else {
+        .None
+    }
+}
+
 /// Execute `row` through canonical `app_exec_root_action` for `ctl run`, preserving frecency, hide,
 /// and mode-transition semantics without polluting the active search field when staying in place.
+/// False when the row asks for a confirmation: Root then shows it armed and nothing runs.
 priv fn app_exec_ctl_root_row(
     mut st: LauncherState,
     mut vs: LauncherViewState,
     host: HostHandle,
     move row: DisplayRow,
     aff_query: str,
+    confirm: CtlConfirm,
     now_ns: u64,
-) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let prev_mode = st.mode
     let prev_scope = st.scope
     let prev_query = st.query.clone()
@@ -627,14 +648,23 @@ priv fn app_exec_ctl_root_row(
     let prev_audio = app_audio_selection(st)
     let prev_uri = root_selected_uri(st)
     let prev_scroll_y = st.scroll_y
-    if row.kind is DisplayRowKind.Command && row.ask_prompt.len() == 0 && row.uri_key != DIRECT_PATH_URI_KEY {
-        let cmd_act = cmd_at(st.catalog.cmds, row.cmd_id).action
-        if cmd_requires_confirm(cmd_act) && !app_is_confirm_armed(st, cmd_act, now_ns) {
-            app_show_confirm_command(mut st, mut vs, host, cmd_act, row.uri_key.clone(), row.title.clone(), now_ns)
-            app_run_system_action(mut st, mut vs, host, cmd_act, now_ns)
+    if root_row_confirm_target(st, row) is .Some(target) {
+        if confirm is CtlConfirm.Ask {
+            app_disarm_confirm(mut st)
+            match target {
+                ConfirmTarget.System { action } => {
+                    app_show_confirm_command(mut st, mut vs, host, action, row.uri_key.clone(), row.title.clone(), now_ns)
+                    app_run_system_action(mut st, mut vs, host, action, now_ns)
+                }
+                ConfirmTarget.Script { .. } => {
+                    app_show_confirm_script(mut st, mut vs, host, script_at(st.catalog.scripts, row.script_id), now_ns)
+                    app_run_script_cmd(mut st, mut vs, host, row.script_id, now_ns)
+                }
+            }
             LauncherViewState.settle_motion(mut vs)
-            return ()
+            return false
         }
+        app_arm_confirm(mut st, move target, now_ns)
     }
     // `ctl run` resolves `row` from an unstaged Root search, so hide any previously staged
     // argument chip while running it (otherwise a staged quicklink swallows the new keyword).
@@ -672,4 +702,5 @@ priv fn app_exec_ctl_root_row(
     }
     if st.mode != prev_mode { app_clear_root_back(mut st) }
     LauncherViewState.settle_motion(mut vs)
+    true
 }
