@@ -1,0 +1,126 @@
+/// Facts about a date or a period: `age 1990-05-03`, `days in february`, `days left in 2026`,
+/// `workhours in 2023` and `week 44 2026`.
+namespace switchblade
+
+priv const DT_WORKDAY_HOURS: i64 = 8
+
+@derive(Eq, Copy)
+priv enum DtCountUnit { Minutes, Hours, Days, Weeks, Weekdays, WorkHours }
+
+/// A run of whole local days, with the name an answer gives it.
+priv struct DtSpan { first: i64, next: i64, name: str }
+
+@budget(max_heap_allocs: 0)
+priv fn dt_fact_may_start(query: str, at: u64) -> bool {
+    dt_starts_ci(query, at, "age ") || dt_starts_ci(query, at, "born ") || dt_starts_ci(query, at, "min")
+}
+
+priv fn dt_count_unit(word: str) -> Option<DtCountUnit> {
+    match word {
+        "minute" | "minutes" => .Some(DtCountUnit.Minutes)
+        "hour" | "hours" => .Some(DtCountUnit.Hours)
+        "day" | "days" => .Some(DtCountUnit.Days)
+        "week" | "weeks" => .Some(DtCountUnit.Weeks)
+        "business day" | "business days" | "weekday" | "weekdays" | "workday" | "workdays" | "working days" => .Some(DtCountUnit.Weekdays)
+        "workhours" | "work hours" | "working hours" => .Some(DtCountUnit.WorkHours)
+        _ => .None
+    }
+}
+
+priv fn dt_month_span(y: i64, m: u64) -> DtSpan {
+    let first = days_from_civil(y, m, 1)
+    DtSpan { first, next: first + days_in_month(y, m).to_i64(), name: "${month_long_name(m)} $y" }
+}
+
+/// `2026`, `the year`, `this month`, `march`, `february 2028`, `the week` or `today`.
+priv fn dt_named_span(raw: str, today: i64) -> Option<DtSpan> {
+    let s = dt_suffix(raw, "the ") ?? dt_suffix(raw, "this ") ?? raw.clone()
+    let (cy, cm, _) = civil_from_days(today)
+    match s {
+        "today" | "day" => return .Some(DtSpan { first: today, next: today + 1, name: "today" })
+        "week" => return .Some(DtSpan { first: dt_week_start(today), next: dt_week_start(today) + 7, name: "this week" })
+        "month" => return .Some(dt_month_span(cy, cm))
+        "year" => return .Some(DtSpan { first: days_from_civil(cy, 1, 1), next: days_from_civil(cy + 1, 1, 1), name: "$cy" })
+        _ => ()
+    }
+    if dt_parse_year4(s) is .Some(y) {
+        return .Some(DtSpan { first: days_from_civil(y, 1, 1), next: days_from_civil(y + 1, 1, 1), name: "$y" })
+    }
+    if dt_month_from_name(s) is .Some(m) { return .Some(dt_month_span(cy, m)) }
+    let words = dt_split_words(s)
+    if words.len() != 2 { return .None }
+    .Some(dt_month_span(dt_parse_year4(words[1]) ?? return .None, dt_month_from_name(words[0]) ?? return .None))
+}
+
+priv fn dt_count_answer(unit: DtCountUnit, from_s: i64, span: DtSpan, remaining: bool) -> DateTimeAnswer {
+    let first = dt_floor_div(from_s + DT_DAY_S - 1, DT_DAY_S)
+    let secs = span.next * DT_DAY_S - from_s
+    let weekdays = dt_business_days_between(first - 1, span.next - 1)
+    let whole_days = span.next - first
+    let (title, copy): (str, str) = match unit {
+        DtCountUnit.Minutes => (dt_plural(secs / 60, "minute", "minutes"), "${secs / 60}"),
+        DtCountUnit.Hours => (dt_plural(secs / 3600, "hour", "hours"), "${secs / 3600}"),
+        DtCountUnit.Days => (dt_days_word(whole_days), "$whole_days"),
+        DtCountUnit.Weeks => (dt_weeks_days_text(whole_days), dt_weeks_days_text(whole_days)),
+        DtCountUnit.Weekdays => (dt_plural(weekdays, "weekday", "weekdays"), "$weekdays"),
+        DtCountUnit.WorkHours => (dt_plural(weekdays * DT_WORKDAY_HOURS, "hour", "hours"), "${weekdays * DT_WORKDAY_HOURS}"),
+    }
+    let word = if remaining { "left in" } else { "in" }
+    let place = if remaining && span.name == "today" { "left today" } else { "$word ${span.name}" }
+    let subtitle = if unit is DtCountUnit.WorkHours { "$place  ·  $weekdays weekdays of $DT_WORKDAY_HOURS hours" } else { place }
+    DateTimeAnswer { title, subtitle, copy_text: copy, category: "Date" }
+}
+
+/// `<unit> [left] in <period>`. What is left starts now for hours and tomorrow for whole days, and a
+/// period that is over has nothing left.
+priv fn dt_eval_period_count(raw: str, local_now: i64) -> Option<DateTimeAnswer> {
+    let q = dt_suffix(raw, "how many ") ?? raw.clone()
+    let today = dt_floor_div(local_now, DT_DAY_S)
+    let (head, tail): (str, str) = if q.ends_with(" left today") { (q[0..(q.len() - 6)].clone(), "today") } else {
+        let at = std.text.find_sub_in(q, 0, q.len(), " in ") ?? return .None
+        (q[0..at].clone(), q[(at + 4)..q.len()].clone())
+    }
+    let remaining = head.ends_with(" left") || head.ends_with(" remaining")
+    let unit_end = if head.ends_with(" left") { head.len() - 5 } else if remaining { head.len() - 10 } else { head.len() }
+    let unit = dt_count_unit(head[0..unit_end]) ?? return .None
+    let span = dt_named_span(tail, today) ?? return .None
+    if !remaining { return .Some(dt_count_answer(unit, span.first * DT_DAY_S, span, false)) }
+    if span.next <= today { return .None }
+    .Some(dt_count_answer(unit, std.num.max(local_now, span.first * DT_DAY_S), span, true))
+}
+
+/// `age 1990-05-03` or `born 3 may 1990`; a birth date must state its year and be in the past.
+priv fn dt_eval_age(q: str, today: i64) -> Option<DateTimeAnswer> {
+    let raw = dt_suffix(q, "age ") ?? dt_suffix(q, "born on ") ?? dt_suffix(q, "born ") ?? return .None
+    let rest = dt_suffix(raw, "of ") ?? raw
+    let (born, _) = dt_parse_date_expr(rest, today, DtYearBias.Current) ?? return .None
+    let (y, _, d) = civil_from_days(born)
+    if born > today || !rest.contains("$y") || !rest.contains("$d") { return .None }
+    let (years, _, _) = dt_calendar_parts(born, today)
+    .Some(DateTimeAnswer {
+        title: if born == today { "0 days" } else { dt_calendar_span_text(born, today) },
+        subtitle: "since ${dt_long_date(born)}  ·  ${dt_days_word(today - born)}",
+        copy_text: "$years",
+        category: "Date",
+    })
+}
+
+/// `week 44 2026`: the days that ISO week runs.
+priv fn dt_eval_week_range(q: str) -> Option<DateTimeAnswer> {
+    let words = dt_split_words(dt_suffix(q, "week ") ?? return .None)
+    if words.len() != 2 { return .None }
+    let num = dt_whole_number(words[0]) ?? return .None
+    let y = dt_parse_year4(words[1]) ?? return .None
+    let first = dt_week_start(days_from_civil(y, 1, 4)) + 7 * (num.value - 1)
+    let (landed, _) = dt_iso_year_week(first)
+    if num.digits > 2 || num.value < 1 || landed != y { return .None }
+    let title = "${dt_short_date(first)} → ${dt_short_date(first + 6)}"
+    .Some(DateTimeAnswer { title: title.clone(), subtitle: "ISO week ${num.value} of $y", copy_text: "${dt_ymd(first)} → ${dt_ymd(first + 6)}", category: "Date" })
+}
+
+priv fn dt_eval_date_facts(q: str, local_now: i64) -> Option<DateTimeAnswer> {
+    let today = dt_floor_div(local_now, DT_DAY_S)
+    if dt_eval_period_count(q, local_now) is .Some(a) { return .Some(a) }
+    if dt_eval_age(q, today) is .Some(a) { return .Some(a) }
+    dt_eval_week_range(q)
+}

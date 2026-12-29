@@ -1,0 +1,85 @@
+/// A date or instant written as a Unix timestamp or ISO 8601: `now to unix`,
+/// `2026-03-01 to unix ms`, `1700000000 to iso`.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum DtStampForm { UnixSeconds, UnixMillis, Iso }
+
+/// An instant known in UTC, or a wall-clock time whose UTC offset is still to be resolved.
+@derive(Eq, Copy)
+priv enum DtMoment {
+    Utc { seconds: i64, millis: u64 }
+    Local { seconds: i64 }
+}
+
+@derive(Copy)
+priv struct DtStamp { moment: DtMoment, form: DtStampForm }
+
+/// The UTC second, reading a local time with `local_offset_s`.
+priv fn dt_moment_epoch(m: DtMoment, local_offset_s: i64) -> i64 {
+    match m {
+        DtMoment.Utc { seconds, .. } => seconds,
+        DtMoment.Local { seconds } => seconds - local_offset_s,
+    }
+}
+
+/// `march 3 2026`, `tomorrow at 9am` or `2026-03-01 14:30:00Z` as a moment.
+priv fn dt_parse_moment(raw: str, now_s: i64, local_offset_s: i64) -> Option<DtMoment> {
+    let s = std.text.trim(raw)
+    if s == "now" { return .Some(DtMoment.Utc { seconds: now_s, millis: 0 }) }
+    if dt_parse_iso_datetime(s) is .Some((seconds, millis)) { return .Some(DtMoment.Utc { seconds, millis }) }
+    if dt_parse_timestamp_raw(s) is .Some((n, is_ms)) {
+        let seconds = if is_ms { dt_floor_div(n, 1000) } else { n }
+        return .Some(DtMoment.Utc { seconds, millis: if is_ms { dt_floor_mod(n, 1000).to_u64() } else { 0 } })
+    }
+    let today = dt_floor_div(now_s + local_offset_s, DT_DAY_S)
+    if dt_parse_date_expr(s, today, DtYearBias.Current) is .Some((day, _)) {
+        return .Some(DtMoment.Local { seconds: day * DT_DAY_S })
+    }
+    let at: u64 = 1
+    while at < s.len() {
+        if s.byte(at - 1) == ' ' && dt_digit(s.byte(at)) {
+            if dt_parse_clock(s[at..s.len()]) is .Some(clock) && at + clock.end == s.len() {
+                let head = std.text.trim(s[0..at])
+                let date = if head.ends_with(" at") { head[0..(head.len() - 3)].clone() } else { head }
+                let (day, _) = dt_parse_date_expr(date, today, DtYearBias.Current) ?? return .None
+                return .Some(DtMoment.Local { seconds: day * DT_DAY_S + clock.minutes * 60 })
+            }
+        }
+        at = at + 1
+    }
+    .None
+}
+
+priv fn dt_parse_stamp_query(q: str, now_s: i64, local_offset_s: i64) -> Option<DtStamp> {
+    if q == "current timestamp" || q == "new timestamp" {
+        return .Some(DtStamp { moment: DtMoment.Utc { seconds: now_s, millis: 0 }, form: DtStampForm.UnixSeconds })
+    }
+    let targets: [(str, DtStampForm); 7] = [
+        ("unix ms", DtStampForm.UnixMillis), ("unix milliseconds", DtStampForm.UnixMillis), ("unix", DtStampForm.UnixSeconds),
+        ("timestamp", DtStampForm.UnixSeconds), ("epoch", DtStampForm.UnixSeconds), ("iso", DtStampForm.Iso), ("iso8601", DtStampForm.Iso),
+    ]
+    for item in targets {
+        for sep in [" to ", " in ", " as "] {
+            let suffix = sep.concat(item.0)
+            if q.len() == suffix.len() || !q.ends_with(suffix) { continue }
+            let moment = dt_parse_moment(q[0..(q.len() - suffix.len())], now_s, local_offset_s) ?? return .None
+            return .Some(DtStamp { moment, form: item.1 })
+        }
+    }
+    .None
+}
+
+/// Write `stamp`, reading a local wall-clock time at `offset_s`.
+priv fn dt_stamp_answer(stamp: DtStamp, now_s: i64, offset_s: i64) -> Option<DateTimeAnswer> {
+    let t = dt_moment_epoch(stamp.moment, offset_s)
+    let millis: u64 = if stamp.moment is DtMoment.Utc { millis, .. } { millis } else { 0 }
+    if dt_floor_div(t, DT_DAY_S) < dt_min_day() || dt_floor_div(t, DT_DAY_S) > dt_max_day() { return .None }
+    let title = match stamp.form {
+        DtStampForm.UnixSeconds => "$t",
+        DtStampForm.UnixMillis => "${t * 1000 + millis.to_i64()}",
+        DtStampForm.Iso => dt_iso_z(t, millis),
+    }
+    let subtitle = "${dt_local_long(t + offset_s)}  ·  ${dt_relative(t, now_s)}"
+    .Some(DateTimeAnswer { title: title.clone(), subtitle, copy_text: title, category: "Timestamp" })
+}
