@@ -1,5 +1,5 @@
-/// Facts about a date or a period: `age 1990-05-03`, `days in february`, `days left in 2026`,
-/// `workhours in 2023` and `week 44 2026`.
+/// Facts about a date or a period: `age 1988-08-14`, `days in february`, `days left in the year`,
+/// `workhours in 2031` and `week 31 2026`.
 namespace switchblade
 
 priv const DT_WORKDAY_HOURS: i64 = 8
@@ -9,6 +9,9 @@ priv enum DtCountUnit { Minutes, Hours, Days, Weeks, Weekdays, WorkHours }
 
 /// A run of whole local days, with the name an answer gives it.
 priv struct DtSpan { first: i64, next: i64, name: str }
+
+/// What a period count asks: `unit` from the local wall second `from_s` to the end of `span`.
+priv struct DtPeriodCount { unit: DtCountUnit, from_s: i64, span: DtSpan, remaining: bool }
 
 @budget(max_heap_allocs: 0)
 priv fn dt_fact_may_start(query: str, at: u64) -> bool {
@@ -52,9 +55,11 @@ priv fn dt_named_span(raw: str, today: i64) -> Option<DtSpan> {
     .Some(dt_month_span(dt_parse_year4(words[1]) ?? return .None, dt_month_from_name(words[0]) ?? return .None))
 }
 
-priv fn dt_count_answer(unit: DtCountUnit, from_s: i64, span: DtSpan, remaining: bool) -> DateTimeAnswer {
+/// Answer `count`, where the local clock gains `gain_s` over the period: an hour when summer time starts.
+priv fn dt_count_answer(count: DtPeriodCount, gain_s: i64) -> DateTimeAnswer {
+    let DtPeriodCount { unit, from_s, span, remaining } = count
     let first = dt_floor_div(from_s + DT_DAY_S - 1, DT_DAY_S)
-    let secs = span.next * DT_DAY_S - from_s
+    let secs = span.next * DT_DAY_S - from_s - gain_s
     let weekdays = dt_business_days_between(first - 1, span.next - 1)
     let whole_days = span.next - first
     let (title, copy): (str, str) = match unit {
@@ -73,8 +78,9 @@ priv fn dt_count_answer(unit: DtCountUnit, from_s: i64, span: DtSpan, remaining:
 
 /// `<unit> [left] in <period>`. What is left starts now for hours and tomorrow for whole days, and a
 /// period that is over has nothing left.
-priv fn dt_eval_period_count(raw: str, local_now: i64) -> Option<DateTimeAnswer> {
-    let q = dt_suffix(raw, "how many ") ?? raw.clone()
+priv fn dt_parse_period_count(raw: str, local_now: i64) -> Option<DtPeriodCount> {
+    let asked = if raw.ends_with("?") { std.text.trim(raw[0..(raw.len() - 1)]).clone() } else { raw.clone() }
+    let q = dt_suffix(asked, "how many ") ?? asked
     let today = dt_floor_div(local_now, DT_DAY_S)
     let (head, tail): (str, str) = if q.ends_with(" left today") { (q[0..(q.len() - 6)].clone(), "today") } else {
         let at = std.text.find_sub_in(q, 0, q.len(), " in ") ?? return .None
@@ -84,12 +90,13 @@ priv fn dt_eval_period_count(raw: str, local_now: i64) -> Option<DateTimeAnswer>
     let unit_end = if head.ends_with(" left") { head.len() - 5 } else if remaining { head.len() - 10 } else { head.len() }
     let unit = dt_count_unit(head[0..unit_end]) ?? return .None
     let span = dt_named_span(tail, today) ?? return .None
-    if !remaining { return .Some(dt_count_answer(unit, span.first * DT_DAY_S, span, false)) }
+    if !remaining { return .Some(DtPeriodCount { unit, from_s: span.first * DT_DAY_S, span, remaining: false }) }
     if span.next <= today { return .None }
-    .Some(dt_count_answer(unit, std.num.max(local_now, span.first * DT_DAY_S), span, true))
+    let from_s = std.num.max(local_now, span.first * DT_DAY_S)
+    .Some(DtPeriodCount { unit, from_s, span, remaining: true })
 }
 
-/// `age 1990-05-03` or `born 3 may 1990`; a birth date must state its year and be in the past.
+/// `age 1988-08-14` or `born 14 august 1988`; a birth date must state its year and be in the past.
 priv fn dt_eval_age(q: str, today: i64) -> Option<DateTimeAnswer> {
     let raw = dt_suffix(q, "age ") ?? dt_suffix(q, "born on ") ?? dt_suffix(q, "born ") ?? return .None
     let rest = dt_suffix(raw, "of ") ?? raw
@@ -105,7 +112,7 @@ priv fn dt_eval_age(q: str, today: i64) -> Option<DateTimeAnswer> {
     })
 }
 
-/// `week 44 2026`: the days that ISO week runs.
+/// `week 31 2026`: the days that ISO week runs.
 priv fn dt_eval_week_range(q: str) -> Option<DateTimeAnswer> {
     let words = dt_split_words(dt_suffix(q, "week ") ?? return .None)
     if words.len() != 2 { return .None }
@@ -118,9 +125,11 @@ priv fn dt_eval_week_range(q: str) -> Option<DateTimeAnswer> {
     .Some(DateTimeAnswer { title: title.clone(), subtitle: "ISO week ${num.value} of $y", copy_text: "${dt_ymd(first)} → ${dt_ymd(first + 6)}", category: "Date" })
 }
 
-priv fn dt_eval_date_facts(q: str, local_now: i64) -> Option<DateTimeAnswer> {
-    let today = dt_floor_div(local_now, DT_DAY_S)
-    if dt_eval_period_count(q, local_now) is .Some(a) { return .Some(a) }
+priv fn dt_eval_period_count(q: str, local_now: i64, gain_s: i64) -> Option<DateTimeAnswer> {
+    .Some(dt_count_answer(dt_parse_period_count(q, local_now) ?? return .None, gain_s))
+}
+
+priv fn dt_eval_date_facts(q: str, today: i64) -> Option<DateTimeAnswer> {
     if dt_eval_age(q, today) is .Some(a) { return .Some(a) }
     dt_eval_week_range(q)
 }

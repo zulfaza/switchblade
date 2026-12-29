@@ -264,6 +264,7 @@ priv fn idx_scan_dir_files_only(
     max_depth: u32,
     max_entries: u64,
     skip_profile_appdata: bool,
+    filter: FileIgnoreFilter,
     mut idx: SearchIndex,
     mut queue: Vec<WalkNode>,
 ) needs { std.sys.Fs } {
@@ -275,6 +276,7 @@ priv fn idx_scan_dir_files_only(
         let dir_last: u8 = if dir_lower.len() > 0 { dir_lower.byte(dir_lower.len() - 1) } else { 0 }
         let dir_info = IndexDir { path: cur_dir.clone(), lower: dir_lower, disp: dir_disp }
         let scan_cap = std.num.min(max_entries, INDEX_LIVE_CAP)
+        let has_filter = !filter.is_empty()
         for item in items {
             if idx.entries.len() >= max_entries { break () }
             let is_dir = item.kind is std.sys.FileKind.Dir
@@ -283,13 +285,17 @@ priv fn idx_scan_dir_files_only(
                     let lower = idx_lower(item.name)
                     if !lower.ends_with(".app") {
                         let bundle = idx_is_bundle(lower)
-                        idx_push(mut idx, item.name, lower, dir_info, dir_mask, dir_bi, dir_last, !bundle, cur_depth + 1, scan_cap)
-                        if !bundle && cur_depth + 1 < max_depth {
-                            let child = path_join_child(cur_dir, item.name)
+                        let child = if has_filter || (!bundle && cur_depth + 1 < max_depth) { path_join_child(cur_dir, item.name) } else { "" }
+                        let skip_sub = has_filter && !bundle && filter.excludes_dir_subtree(child)
+                        if !skip_sub && !(has_filter && filter.excludes(child, !bundle)) {
+                            idx_push(mut idx, item.name, lower, dir_info, dir_mask, dir_bi, dir_last, !bundle, cur_depth + 1, scan_cap)
+                        }
+                        if !bundle && !skip_sub && cur_depth + 1 < max_depth {
                             queue.push(WalkNode { dir: child, depth: cur_depth + 1 })
                         }
                     }
                 } else {
+                    if has_filter && filter.excludes(path_join_child(cur_dir, item.name), false) { continue }
                     let lower = idx_lower(item.name)
                     idx_push(mut idx, item.name, lower, dir_info, dir_mask, dir_bi, dir_last, false, cur_depth + 1, scan_cap)
                 }
@@ -313,17 +319,19 @@ priv fn idx_new_index(init_cap: u64) -> SearchIndex {
 /// Drains a breadth-first walk queue, indexing each directory and enqueueing its children.
 /// Any directory matching `skip_dirs` (case- and separator-insensitively) is skipped so Known
 /// Folders already drained in the priority pass (such as `OneDrive\Desktop`) are never re-walked.
-priv fn idx_drain_walk(mut idx: SearchIndex, mut queue: Vec<WalkNode>, home: str, max_depth: u32, max_entries: u64, skip_dirs: Vec<str>) needs { std.sys.Fs } {
+priv fn idx_drain_walk(mut idx: SearchIndex, mut queue: Vec<WalkNode>, home: str, max_depth: u32, max_entries: u64, skip_dirs: Vec<str>, filter: FileIgnoreFilter) needs { std.sys.Fs } {
     let q_head: u64 = 0
+    let has_filter = !filter.is_empty()
     while q_head < queue.len() && idx.entries.len() < max_entries {
         let cur_dir = queue[q_head].dir.clone()
         let cur_depth = queue[q_head].depth
         q_head = q_head + 1
+        if has_filter && filter.excludes_dir_subtree(cur_dir) { continue }
         if skip_dirs.len() > 0 {
             let skipped = for sd in skip_dirs { if path_eq_win_trimmed(cur_dir, sd) { break true } } else { false }
             if skipped { continue }
         }
-        idx_scan_dir_files_only(cur_dir, cur_depth, home, max_depth, max_entries, false, mut idx, mut queue)
+        idx_scan_dir_files_only(cur_dir, cur_depth, home, max_depth, max_entries, false, filter, mut idx, mut queue)
     }
 }
 
@@ -351,6 +359,12 @@ priv fn index_files_soa(home: str, custom_roots: Vec<str>, max_depth: u32, max_e
 /// Files-only SoA indexer accepting a captured `WinEnv` so callers with `std.sys.Env` honor
 /// redirected `SWITCHBLADE_KNOWN_*` and `OneDrive*` roots on Windows.
 priv fn index_files_soa_with_env(home: str, custom_roots: Vec<str>, max_depth: u32, max_entries: u64, win_env: WinEnv) -> SearchIndex needs { std.sys.Fs } {
+    index_files_soa_filtered(home, custom_roots, max_depth, max_entries, win_env, FileIgnoreFilter {})
+}
+
+/// Files-only SoA indexer skipping user-excluded folders and file ignore globs so they do not
+/// consume the entry cap.
+priv fn index_files_soa_filtered(home: str, custom_roots: Vec<str>, max_depth: u32, max_entries: u64, win_env: WinEnv, filter: FileIgnoreFilter) -> SearchIndex needs { std.sys.Fs } {
     let idx = idx_new_index(std.num.min(max_entries, 4096))
     let queue: Vec<WalkNode> = Vec.with_capacity(512)
     let roots = idx_normalize_roots(custom_roots)
@@ -358,10 +372,11 @@ priv fn index_files_soa_with_env(home: str, custom_roots: Vec<str>, max_depth: u
         for r in roots {
             queue.push(WalkNode { dir: r.clone(), depth: 0 })
         }
-        idx_drain_walk(mut idx, mut queue, home, max_depth, max_entries, [])
+        idx_drain_walk(mut idx, mut queue, home, max_depth, max_entries, [], filter)
     } else if home.len() > 0 {
         let base_home = trim_trailing_slash(home)
-        idx_scan_dir_files_only(base_home, 0, base_home, max_depth, max_entries, true, mut idx, mut queue)
+        if !filter.is_empty() && filter.excludes_dir_subtree(base_home) { return idx }
+        idx_scan_dir_files_only(base_home, 0, base_home, max_depth, max_entries, true, filter, mut idx, mut queue)
         let prio: Vec<WalkNode> = [node.clone() for node in queue if idx_priority_dir(node.dir)]
         let rest: Vec<WalkNode> = [node.clone() for node in queue if !idx_priority_dir(node.dir)]
         let prio_known: Vec<str> = []
@@ -375,8 +390,8 @@ priv fn index_files_soa_with_env(home: str, custom_roots: Vec<str>, max_depth: u
                 }
             }
         }
-        idx_drain_walk(mut idx, mut prio, base_home, max_depth, max_entries, [])
-        idx_drain_walk(mut idx, mut rest, base_home, max_depth, max_entries, prio_known)
+        idx_drain_walk(mut idx, mut prio, base_home, max_depth, max_entries, [], filter)
+        idx_drain_walk(mut idx, mut rest, base_home, max_depth, max_entries, prio_known, filter)
     }
     idx
 }
