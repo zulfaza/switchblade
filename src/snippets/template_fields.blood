@@ -14,6 +14,7 @@ pub struct TemplateArgMatch {
     pub has_default: bool = false
     pub has_req: bool = false
     pub required: bool = true
+    pub modifiers: Vec<SnippetModifier> = []
     pub end: u64 = 0
 }
 
@@ -72,7 +73,8 @@ priv fn tpl_parse_bool(s: str, at: u64) -> Option<(bool, u64)> {
 
 /// Parse `{argument ...}` at byte `at`; returns None when malformed so callers keep it literal.
 /// Supports `name="..."` (required, non-blank), optional `default="..."` (implies optional unless
-/// `required`/`optional` is explicitly given), and `optional`/`required` (bare or `=true`/`=false`).
+/// `required`/`optional` is explicitly given), `optional`/`required` (bare or `=true`/`=false`), and
+/// the modifier tail of built-in placeholders.
 priv fn tpl_parse_arg(content: str, at: u64) -> Option<TemplateArgMatch> {
     if at >= content.len() || content.byte(at) != '{' { return .None }
     if !snip_tag_at(content, at + 1, "argument") { return .None }
@@ -87,7 +89,7 @@ priv fn tpl_parse_arg(content: str, at: u64) -> Option<TemplateArgMatch> {
     loop {
         i = snip_skip_hspace(content, i)
         if i >= content.len() { return .None }
-        if content.byte(i) == '}' { break }
+        if content.byte(i) == '}' || content.byte(i) == '|' { break }
         let ident_at = i
         while i < content.len() && std.text.is_ascii_lower(content.byte(i)) { i = i + 1 }
         if i == ident_at { return .None }
@@ -120,11 +122,12 @@ priv fn tpl_parse_arg(content: str, at: u64) -> Option<TemplateArgMatch> {
         } else {
             return .None
         }
-        if i < content.len() && content.byte(i) != '}' && !snip_hspace(content.byte(i)) { return .None }
+        if i < content.len() && content.byte(i) != '}' && content.byte(i) != '|' && !snip_hspace(content.byte(i)) { return .None }
     }
     if !has_name { return .None }
+    let (modifiers, end) = snip_parse_tail(content, i) ?? return .None
     if !has_req && has_default { required = false }
-    .Some(TemplateArgMatch { name, default_value, has_default, has_req, required, end: i + 1 })
+    .Some(TemplateArgMatch { name, default_value, has_default, has_req, required, modifiers, end })
 }
 
 /// Index of `name` in `fields` (exact match), if present.
@@ -227,8 +230,8 @@ priv fn tpl_expand_quicklink(url: str, query: str, fields: Vec<TemplateField>, v
                 if tpl_parse_arg(url, i) is .Some(a) {
                     if tpl_find_field(fields, a.name) is .Some(k) && k < values.len() {
                         if i > run { buf.push_str(url[run..i]) }
-                        let enc: str = quicklink_percent_encode(std.text.trim(values[k]))
-                        buf.push_str(enc[0..enc.len()])
+                        let value = snippet_apply_modifiers(std.text.trim(values[k]), a.modifiers)
+                        buf.push_str(if a.modifiers.contains(SnippetModifier.PercentEncode) { value } else { quicklink_percent_encode(value) })
                         i = a.end
                         run = i
                     } else {
@@ -267,14 +270,15 @@ priv fn tpl_open_spec(mut form: TemplateFormState, move target: TemplateTarget, 
     }
 }
 
-/// Open the form for `spec` targeting snippet `s`.
-pub fn TemplateFormState.open_snippet(mut form: TemplateFormState, s: Snippet, copy_only: bool, move spec: TemplateSpec) {
+/// Open the form for the fields of `content`, the nested-expanded template of snippet `s`.
+pub fn TemplateFormState.open_snippet(mut form: TemplateFormState, s: Snippet, move content: str, copy_only: bool) {
+    let spec = tpl_collect_fields(content)
     let target = TemplateTarget.Snippet {
         usage_key: snippet_key(s),
         name: s.name.clone(),
         symbol: s.symbol.clone(),
         keyword: s.keyword.clone(),
-        content: s.content.clone(),
+        content,
         copy_only,
     }
     tpl_open_spec(mut form, move target, move spec)

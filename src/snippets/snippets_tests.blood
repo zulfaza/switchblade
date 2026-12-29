@@ -63,9 +63,12 @@ test "clipboard trim filter strips outer whitespace while keeping plain clipboar
     for bad in [
         "{clipboard | unknown}",
         "{clipboard|unknown}",
-        "{clipboard | uppercase}",
         "{clipboard | trimmed}",
-        "{clipboard | trim | trim}",
+        "{clipboard | trim uppercase}",
+        "{clipboard | trim || trim}",
+        "{clipboard offset=}",
+        "{clipboard offset=1000}",
+        "{clipboard offset=-1}",
         "{clipboard | TRIM}",
         "{clipboard | }",
         "{clipboard }",
@@ -296,6 +299,74 @@ test "format patterns render names, ISO literals and unknown letters verbatim" {
     assert snippet_expand("{date format=\"'\\\"' yyyy\"}", ctx) == "\" 2026"
 }
 
+test "datetime, several offsets and locales render on the local clock" {
+    let ctx = snip_at(2026, 11, 28, 14, 5)
+    assert snippet_expand("{datetime}", ctx) == "2026-11-28 14:05"
+    assert snippet_expand("{datetime format=\"d/M/yy H:mm\" offset=+1h}", ctx) == "28/11/26 15:05"
+    assert snippet_expand("{time offset=\"+3h +30m\"}", ctx) == "17:35"
+    assert snippet_expand("{date offset=+1M -1d}", ctx) == "2026-12-27"
+    assert snippet_expand("{date locale=\"fr-FR\"}", ctx) == "28 novembre 2026"
+    assert snippet_expand("{day locale=\"id\"} {date locale=\"id_ID\"}", ctx) == "Sabtu 28 November 2026"
+    assert snippet_expand("{datetime locale=\"en-US\"}", ctx) == "November 28, 2026 2:05 PM"
+    assert snippet_expand("{date locale=\"en-GB\"}", ctx) == "28 November 2026"
+    assert snippet_expand("{date locale=\"es-MX\"}", ctx) == "28 de noviembre de 2026"
+    assert snippet_expand("{date locale=\"ja\"}", ctx) == "2026年11月28日"
+    assert snippet_expand("{date locale=\"de\" format=\"EEE d. MMM\"}", ctx) == "Sa. 28. Nov."
+    assert snippet_expand("{day locale=\"pl\" format=\"EEEEE EEEEEE\"}", snip_at(2026, 12, 2, 9, 0)) == "ś śr"
+}
+
+test "modifiers apply left to right on every value token" {
+    let ctx = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: "  Ünï \"x\"\n", selection: "a b/c" }
+    assert snippet_expand("{clipboard | trim | uppercase}", ctx) == "ÜNÏ \"X\""
+    assert snippet_expand("{clipboard|trim|lowercase|json-stringify}", ctx) == "ünï \\\"x\\\""
+    assert snippet_expand("{selection | percent-encode}", ctx) == "a%20b%2Fc"
+    assert snippet_expand("{day | uppercase}", ctx) == "THURSDAY"
+    let spec = tpl_collect_fields("{argument name=\"Who\" | uppercase}")
+    assert snippet_expand_with_args("Hi {argument name=\"Who\" | uppercase}", ctx, spec.fields, ["ada"]).text == "Hi ADA"
+}
+
+test "clipboard offsets read earlier copies and uuids are fresh per token" {
+    let ctx = SnippetExpandContext {
+        now_s: 0, tz_offset_s: 0, clipboard: "now", earlier_clips: ["before", "long ago"],
+        uuids: SnippetUuids.Fresh(["id-1", "id-2"]),
+    }
+    assert snippet_expand("{clipboard offset=0}/{clipboard offset=1}/{clipboard offset=2 | uppercase}/{clipboard offset=3}", ctx) == "now/before/LONG AGO/"
+    assert snippet_expand("{uuid} {uuid | uppercase} {uuid}", ctx) == "id-1 ID-2 {uuid}"
+    assert snippet_clip_depth("{clipboard} {clipboard offset=2}") == 2
+    let history = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut history, true)
+    assert ClipboardHistory.record(mut history, "older", 1) && ClipboardHistory.record(mut history, "newer", 2)
+    let after_newer = snippet_earlier_clips(history, "newer", 5)
+    assert after_newer.len() == 1 && after_newer[0] == "older"
+    let unrecorded = snippet_earlier_clips(history, "secret", 1)
+    assert unrecorded.len() == 1 && unrecorded[0] == "newer"
+    provide { plugin.host.Entropy.Deterministic } {
+        if snippet_fresh_uuids(2) is SnippetUuids.Fresh(values) {
+            assert values.len() == 2 && values[0] != values[1]
+            assert (std.Uuid.parse(values[1])?).version() == 4
+        } else { assert false }
+    }
+}
+
+test "nested snippets expand by name or keyword, stop at cycles and at five levels" {
+    let st = SnippetStore.new()
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";sig", name: "Sign-off", symbol: "", content: "Bye{cursor}, {argument name=\"Me\"}" })
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";mail", name: "Mail", symbol: "", content: "Hi\n{snippet:sign-OFF} / {snippet name=\";SIG\"} {snippet:Gone}" })
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";a", name: "A", symbol: "", content: "a{snippet:B}" })
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";b", name: "B", symbol: "", content: "b{snippet:A}" })
+    let mail = SnippetStore.template(st, st.items[1])
+    assert mail == "Hi\nBye{cursor}, {argument name=\"Me\"} / Bye{cursor}, {argument name=\"Me\"} {snippet:Gone}"
+    assert SnippetStore.template(st, st.items[2]) == "ab{snippet:A}"
+    assert snippet_expand_with_cursor("x{cursor}y{snippet:Gone}", snip_plain_ctx()).cursor_back == 15
+    let deep = SnippetStore.new()
+    for i: u64 in 0..8 {
+        let _ = SnippetStore.add(mut deep, SnippetInput { keyword: "", name: "n$i", symbol: "", content: "$i{snippet:n${i + 1}}" })
+    }
+    assert SnippetStore.template(deep, deep.items[0]) == "012345{snippet:n6}"
+    let tsv = snippet_encode_expander_tsv(st)
+    assert !tsv.contains(";mail") && tsv.contains(";a\tab{snippet:A}\n")
+}
+
 test "offsets cross month, leap-year, year and midnight boundaries" {
     assert snippet_expand("{date format=\"yyyy-MM-dd\" offset=+1M}", snip_at(2026, 1, 31, 9, 5)) == "2026-02-28"
     assert snippet_expand("{date format=\"yyyy-MM-dd\" offset=+1M}", snip_at(2024, 1, 31, 9, 5)) == "2024-02-29"
@@ -329,7 +400,11 @@ test "offset units are case-sensitive: m is minutes and M is months" {
 
 test "malformed or unknown placeholders stay literal beside valid ones" {
     let ctx = snip_test_ctx()
-    assert snippet_expand("{datetime}", ctx) == "{datetime}"
+    assert snippet_expand("{datetimes}", ctx) == "{datetimes}"
+    assert snippet_expand("{uuid4}", ctx) == "{uuid4}"
+    assert snippet_expand("{date locale=\"xx\"}", ctx) == "{date locale=\"xx\"}"
+    assert snippet_expand("{date offset=\"+1d 2h\"}", ctx) == "{date offset=\"+1d 2h\"}"
+    assert snippet_expand("{selection|}", ctx) == "{selection|}"
     assert snippet_expand("{dateformat=\"yyyy\"}", ctx) == "{dateformat=\"yyyy\"}"
     assert snippet_expand("{timeformat=\"HH:mm\"}", ctx) == "{timeformat=\"HH:mm\"}"
     assert snippet_expand("{dayoffset=+1d}", ctx) == "{dayoffset=+1d}"

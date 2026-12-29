@@ -19,13 +19,40 @@ priv fn app_script_selection(st: LauncherState) -> str {
     if st.input.context_sel.len() > 0 { st.input.context_sel.clone() } else { app_live_selection(st) }
 }
 
-priv fn app_snippet_preview_ctx(st: LauncherState, now_s: i64) -> SnippetExpandContext {
+/// Up to `depth` texts copied before `current`, newest first, from the clipboard history.
+priv fn snippet_earlier_clips(history: ClipboardHistory, current: str, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let newest = true
+    for clip in history.items {
+        if out.len() >= depth { break () }
+        if clip.kind is ClipKind.Image { continue }
+        if !(newest && clip.text == current) { out.push(clip.text.clone()) }
+        newest = false
+    }
+    out
+}
+
+/// What the template `content` expands to in a preview.
+priv fn app_snippet_preview_ctx(st: LauncherState, now_s: i64, content: str) -> SnippetExpandContext {
     SnippetExpandContext {
         now_s,
         tz_offset_s: st.rt.tz_offset_s,
         clipboard: st.catalog.snippet_clip.clone(),
+        earlier_clips: snippet_earlier_clips(st.clipboard, st.catalog.snippet_clip, snippet_clip_depth(content)),
         selection: app_script_selection(st),
     }
+}
+
+/// `count` version 4 UUIDs; fewer when the system has no random bytes.
+priv fn snippet_fresh_uuids(count: u64) -> SnippetUuids needs { plugin.host.Entropy } {
+    let raw: Vec<u8> = if count > 0 { plugin.host.Entropy.bytes((count * 16).to_u32()) } else { [] }
+    let values: Vec<str> = []
+    for k: u64 in 0..raw.len() / 16 {
+        let hex = std.enc.hex_str(raw.view_of()[k * 16..k * 16 + 16])
+        let variant = ["8", "9", "a", "b"][(raw[k * 16 + 8] & 3).to_u64()]
+        values.push("${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-$variant${hex[17..20]}-${hex[20..32]}")
+    }
+    SnippetUuids.Fresh(values)
 }
 
 priv const SNIPPET_HUD_TOAST_MS: u64 = 2400
@@ -46,22 +73,27 @@ priv fn app_snippets_refresh_clip(mut st: LauncherState, host: HostHandle) needs
     }
 }
 
-priv fn app_snippet_live_ctx(mut st: LauncherState, host: HostHandle) -> SnippetExpandContext needs { Clipboard, std.sys.Clock } {
+priv fn app_snippet_live_ctx(mut st: LauncherState, host: HostHandle, content: str) -> SnippetExpandContext needs { Clipboard, plugin.host.Entropy, std.sys.Clock } {
     app_snippets_refresh_clip(mut st, host)
-    app_snippet_preview_ctx(st, now_epoch_s())
+    SnippetExpandContext {
+        uuids: snippet_fresh_uuids(snippet_uuid_count(content)),
+        ..app_snippet_preview_ctx(st, now_epoch_s(), content)
+    }
 }
 
 /// Context for a global (typed-keyword) expansion: current clipboard (read only when the template
 /// references a clipboard placeholder so lazy-promised pasteboards stay untouched), local clock, and empty
 /// selection. Both the macOS tap and Windows UIA listener match at a collapsed caret.
-priv fn app_snippet_global_ctx(mut st: LauncherState, host: HostHandle, read_clip: bool) -> SnippetExpandContext needs { AppServices, std.sys.Clock } {
+priv fn app_snippet_global_ctx(mut st: LauncherState, host: HostHandle, content: str) -> SnippetExpandContext needs { AppServices, std.sys.Clock } {
+    let read_clip = snippet_uses_clipboard(content)
     if read_clip { app_snippets_refresh_clip(mut st, host) }
     st.rt.tz_offset_s = host_tz_offset_s()
     SnippetExpandContext {
         now_s: now_epoch_s(),
         tz_offset_s: st.rt.tz_offset_s,
         clipboard: if read_clip { st.catalog.snippet_clip.clone() } else { "" },
-        selection: "",
+        earlier_clips: if read_clip { snippet_earlier_clips(st.clipboard, st.catalog.snippet_clip, snippet_clip_depth(content)) } else { [] },
+        uuids: snippet_fresh_uuids(snippet_uuid_count(content)),
     }
 }
 
@@ -92,7 +124,7 @@ priv fn app_sync_snippet_expander(st: LauncherState, host: HostHandle) needs { I
 /// Expand a pending global snippet payload, reading the clipboard only when the template parses a
 /// clipboard placeholder.
 priv fn app_expand_pending_snippet(mut st: LauncherState, host: HostHandle, payload: str) -> Option<SnippetExpanded> needs { AppServices, std.sys.Clock } {
-    let ctx = app_snippet_global_ctx(mut st, host, snippet_uses_clipboard(payload))
+    let ctx = app_snippet_global_ctx(mut st, host, payload)
     snippet_pending_expand(payload, ctx)
 }
 
@@ -168,6 +200,13 @@ priv fn app_selected_snippet_id(st: LauncherState) -> Option<SnippetId> {
     }
 }
 
+/// The nested-expanded template of the selected snippet, "" without one.
+priv fn app_selected_snippet_template(st: LauncherState) -> str {
+    let id = app_selected_snippet_id(st) ?? return ""
+    let i = SnippetStore.index_of(st.catalog.snippets, id) ?? return ""
+    SnippetStore.template(st.catalog.snippets, st.catalog.snippets.items[i])
+}
+
 /// Snippet `id` expanded now, with its name and whether `{clipboard}` was trimmed; None when it is gone.
 /// Using it teaches ranking.
 priv fn app_expand_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId) -> Option<(SnippetExpanded, str, bool)> needs { AppServices, std.sys.Clock } {
@@ -175,10 +214,10 @@ priv fn app_expand_snippet(mut st: LauncherState, host: HostHandle, id: SnippetI
         .Some(i) => {
             let key = snippet_key(st.catalog.snippets.items[i])
             let name = st.catalog.snippets.items[i].name.clone()
-            let content = st.catalog.snippets.items[i].content.clone()
+            let content = SnippetStore.template(st.catalog.snippets, st.catalog.snippets.items[i])
             UsageStore.record_launch(mut st.catalog.usage, key, st.query, now_epoch_s())
             save_usage_store(st.home, st.catalog.usage)
-            let ctx = app_snippet_live_ctx(mut st, host)
+            let ctx = app_snippet_live_ctx(mut st, host, content)
             let clip_truncated = snippet_uses_clipboard(content) && st.catalog.snippet_clip_truncated
             Option<(SnippetExpanded, str, bool)>.Some((snippet_expand_with_cursor(content, ctx), name, clip_truncated))
         }

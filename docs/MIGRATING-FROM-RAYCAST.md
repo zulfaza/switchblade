@@ -222,15 +222,17 @@ in manually entered snippets. The importer flags unsupported placeholders for re
 | `{date}` | `{date}` | `yyyy-MM-dd` |
 | `{time}` | `{time}` | `HH:mm`, 24-hour |
 | `{day}` | `{day}` | Weekday name (`EEEE`) |
-| `{datetime}` | `{date} {time}` | Rewrite it |
+| `{datetime}` | Same | `yyyy-MM-dd HH:mm`; takes the attributes below |
 | `{date format="…"}`, `{time format="…"}` | Same | Unicode (UTS #35) pattern letters `y M d E H h m s a`; quote text with `'…'` |
-| `{date offset="+3d"}` | Same | `+`/`-`, 1–6 digits, then `m`, `h`, `d`, `w`, `M` (months) or `y`, case-sensitive; quotes optional; combines with `format` |
-| `{clipboard}` | `{clipboard}` | Latest clip only: `{clipboard offset=1}` stays literal, so report it |
+| `{date offset="+3d"}` | Same | `+`/`-`, 1–6 digits, then `m`, `h`, `d`, `w`, `M` (months) or `y`, case-sensitive; separate several with spaces, as in `"+3h +30m"`; combines with `format` and `locale` |
+| `{date locale="fr-FR"}` | Same | Long date or short time of that language, or its names with `format`. Languages: `da de en es fi fr id it ja ko ms nb nl pl pt sv tr zh`; a tag outside these stays literal |
+| `{clipboard}` | `{clipboard}` | `{clipboard offset=1}` is the text copied before it. This reads the clipboard history, so turn on recording |
 | `{selection}` | `{selection}` | Text selected in the frontmost app, empty if none |
 | `{cursor}` | `{cursor}` | The caret lands there after expansion; only the first one counts |
-| `{uuid}` | *(delete)* | Keep Raycast for generated values |
+| `{uuid}` | Same | A new version 4 UUID for each token |
 | `{argument name="…"}` | Same | Prompts on use. Give anonymous arguments a name before importing. |
-| `{snippet name="…"}` | *(inline the text)* | Expansion is one level deep |
+| `{snippet name="…"}` | Same, or `{snippet:Name}` | Finds the name, then the keyword. Up to five levels; a missing or circular reference stays literal |
+| `{clipboard \| trim}` | Same | `trim`, `uppercase`, `lowercase`, `percent-encode` and `json-stringify` work on each token that gives a value, one after the other |
 
 Auto-expansion of typed keywords is on by default (`Q` in `overrides.tsv`), needs macOS
 Accessibility permission, and accepts keywords of 2–32 UTF-16 code units. Short keywords still work
@@ -567,8 +569,7 @@ Needs a human
   - <raycast item>: <what is ambiguous>
 ```
 
-Typical "needs a human" entries: Quicklinks with more than three named fields, non-HTTP Quicklinks, snippets with
-`{uuid}` or `{clipboard offset=…}`, hotkeys on Tab, Escape or media keys, AI Commands with
+Typical "needs a human" entries: Quicklinks with more than three named fields, non-HTTP Quicklinks, hotkeys on Tab, Escape or media keys, AI Commands with
 placeholders Switchblade lacks, and scripts that need an inherited secret.
 
 ## Troubleshooting

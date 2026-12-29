@@ -1,0 +1,53 @@
+/// `{snippet:Name}` references: each becomes the text of the snippet it names before anything else
+/// reads the template, so arguments, the cursor and the clipboard behave as if the text was typed there.
+namespace switchblade
+
+/// How many references deep a snippet may go.
+priv const SNIPPET_NEST_DEPTH: u64 = 5
+/// References one template may resolve in total, so a library that fans out cannot stall expansion.
+priv const SNIPPET_NEST_REFS: u64 = 256
+
+/// The snippet `name` refers to, ignoring case: by name first, then by keyword; the first row wins.
+priv fn snippet_index_named(st: SnippetStore, name: str) -> Option<u64> {
+    let low = std.text.lower(std.text.trim(name))
+    for i: u64 in 0..st.items.len() { if st.items[i].name_lower == low { return .Some(i) } }
+    for i: u64 in 0..st.items.len() { if st.items[i].keyword_lower == low { return .Some(i) } }
+    .None
+}
+
+/// Append the text of row `index` with its references inlined. `path` holds the rows being inlined.
+priv fn snippet_inline_into(st: SnippetStore, index: u64, mut path: Vec<u64>, mut refs: u64, mut out: std.bytes.Bytes) {
+    path.push(index)
+    let content = st.items[index].content
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) == '{' && snippet_parse_placeholder(content, i) is .Some(p) {
+            if p.token is SnippetToken.Nested(name) && path.len() <= SNIPPET_NEST_DEPTH && refs < SNIPPET_NEST_REFS {
+                if snippet_index_named(st, name) is .Some(target) && !path.contains(target) {
+                    refs = refs + 1
+                    out.push_str(content[run..i])
+                    snippet_inline_into(st, target, mut path, mut refs, mut out)
+                    run = p.end
+                }
+            }
+            i = p.end
+        } else {
+            i = i + 1
+        }
+    }
+    out.push_str(content[run..content.len()])
+    path.truncate(path.len() - 1)
+}
+
+/// The text of snippet `s` with nested snippets inlined. A reference that is missing, points back into
+/// its own chain, or goes past the limits stays as written.
+pub fn SnippetStore.template(st: SnippetStore, s: Snippet) -> str {
+    if !std.text.contains(s.content, "{snippet") { return s.content.clone() }
+    let index = SnippetStore.index_of(st, s.id) ?? return s.content.clone()
+    let out = std.bytes.Bytes.with_capacity(s.content.len() + 256)
+    let path: Vec<u64> = []
+    let refs: u64 = 0
+    snippet_inline_into(st, index, mut path, mut refs, mut out)
+    bytes_into_str(out)
+}
