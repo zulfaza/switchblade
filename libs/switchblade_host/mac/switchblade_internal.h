@@ -65,6 +65,7 @@ uint64_t gui2_sys_scan_apps_ex(
     uint8_t *buf, uint64_t cap,
     Gui2AppPathCb changed, void *changed_ctx
 );
+NSArray<NSString *> *gui2_sys_app_folders(void);
 void     gui2_sys_running_apps_refresh(void);
 bool     gui2_sys_schedule_perm_prompt_active(void);
 bool     gui2_sys_schedule_perm_take_refocus(void);

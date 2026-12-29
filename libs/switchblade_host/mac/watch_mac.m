@@ -275,7 +275,7 @@ static void stream_stop(FSEventStreamRef *ref) {
     *ref = NULL;
 }
 
-// The five catalog roots, directory granularity: FSEvents is recursive under each one, so a 500 MB
+// The five catalog roots and the user's app folders, directory granularity: FSEvents is recursive under each one, so a 500 MB
 // bundle copy costs one callback instead of thousands.
 static FSEventStreamRef apps_stream_create(WatchState *w) {
     char home_apps[PATH_MAX];
@@ -296,6 +296,12 @@ static FSEventStreamRef apps_stream_create(WatchState *w) {
         if (s) {
             CFArrayAppendValue(paths, s);
             CFRelease(s);
+        }
+    }
+    for (NSString *folder in gui2_sys_app_folders()) {
+        BOOL dir = NO;
+        if ([NSFileManager.defaultManager fileExistsAtPath:folder isDirectory:&dir] && dir) {
+            CFArrayAppendValue(paths, (__bridge CFStringRef)folder);
         }
     }
     if (CFArrayGetCount(paths) == 0) {

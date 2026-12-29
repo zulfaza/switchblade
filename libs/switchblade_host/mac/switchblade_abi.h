@@ -368,6 +368,7 @@ uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t ca
 uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_kill_process(uint64_t host, uint64_t pid, uint64_t force);
 uint64_t switchblade_mac_scan_apps(const uint8_t *cache_path, uint64_t cache_len, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_set_app_folders(const uint8_t *paths, uint64_t len);
 uint64_t switchblade_mac_running_apps(uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_watch_start(uint64_t host, const uint8_t *home, uint64_t home_len, const uint8_t *custom_root, uint64_t root_len, const uint8_t *cache_path, uint64_t cache_len);
 uint64_t switchblade_mac_watch_stop(uint64_t host);

@@ -712,13 +712,14 @@ uint64_t gui2_sys_scan_apps_ex(
 ) {
     @autoreleasepool {
         NSString *coreServices = @"/System/Library/CoreServices";
-        NSArray<NSArray *> *roots = @[
+        NSMutableArray<NSArray *> *roots = [@[
             @[@"/Applications", @(3)],
             @[@"/System/Applications", @(2)],
             @[@"/System/Applications/Utilities", @(2)],
             @[[coreServices stringByAppendingPathComponent:@"Applications"], @(1)],
             @[[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"], @(1)],
-        ];
+        ] mutableCopy];
+        for (NSString *folder in gui2_sys_app_folders()) [roots addObject:@[folder, @(1)]];
         NSSet<NSString *> *unusedPaths = nil;
         NSSet<NSString *> *unusedBids = nil;
         NSSet<NSString *> *extraRunning = nil;
@@ -733,6 +734,19 @@ uint64_t switchblade_mac_scan_apps(const uint8_t *cache_path, uint64_t cache_len
     return gui2_sys_scan_apps_ex(cache_path, cache_len, 0, buf, cap, NULL, NULL);
 }
 
+// Without a new instance, macOS activates the copy that runs in place of the copy at url.
+static BOOL other_copy_runs(NSURL *url) {
+    NSString *bid = [NSBundle bundleWithURL:url].bundleIdentifier;
+    if (bid.length == 0 || [bid isEqualToString:@"com.apple.finder"]) return NO;
+    NSString *path = url.path.stringByResolvingSymlinksInPath;
+    BOOL other = NO;
+    for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:bid]) {
+        if ([app.bundleURL.path.stringByResolvingSymlinksInPath isEqualToString:path]) return NO;
+        if ([app.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"]) other = YES;
+    }
+    return other;
+}
+
 uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
     if (!path || path_len == 0 || path_len >= 1024) return 0;
     @autoreleasepool {
@@ -741,6 +755,7 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
         NSURL *url = [NSURL fileURLWithPath:pstr];
         NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
         cfg.activates = YES;
+        cfg.createsNewApplicationInstance = other_copy_runs(url);
         [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:cfg completionHandler:nil];
         return 1;
     }
