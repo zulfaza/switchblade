@@ -1,0 +1,110 @@
+/// A web address typed into Root: `https://…`, a domain such as `example.com/path`, `localhost:3000`
+/// or an IPv4 address. A file name such as `main.rs` is not an address unless it has a path or a port.
+namespace switchblade
+
+priv const TYPED_URL_MAX: u64 = 2048
+
+/// Whether `tld` (lowercase) is a top-level domain that people type without a scheme. Any other
+/// domain opens when it has `https://`.
+@budget(max_heap_allocs: 0)
+priv fn url_known_tld(tld: str) -> bool {
+    match tld {
+        "com" | "net" | "org" | "edu" | "gov" | "mil" | "int" | "info" | "biz" | "dev" | "xyz" | "online" | "site" | "store" | "shop" | "blog" | "cloud" | "tech" | "design" | "studio" | "agency" | "news" | "media" | "live" | "today" | "world" | "wiki" | "page" | "link" | "tools" | "systems" | "software" | "digital" | "network" | "space" | "website" | "travel" | "museum" | "jobs" | "health" | "finance" | "games" | "video" | "email" | "social" | "chat" | "codes" | "academy" | "school" | "university" | "foundation" | "company" | "solutions" | "services" | "support" | "community" | "events" | "fund" | "works" | "gallery" | "art" | "bar" | "bio" | "cafe" | "club" | "fun" | "fyi" | "gg" | "ink" | "lol" | "one" | "pro" | "run" | "top" | "vip" | "win" | "zone" => true
+        "ac" | "ad" | "ae" | "af" | "ag" | "ai" | "al" | "am" | "ao" | "ar" | "at" | "au" | "az" | "ba" | "bb" | "bd" | "be" | "bg" | "bh" | "bn" | "bo" | "br" | "bs" | "by" | "bz" | "ca" | "ch" | "ci" | "cl" | "cm" | "cn" | "co" | "cr" | "cu" | "cy" | "cz" | "de" | "dk" | "do" | "dz" | "ec" | "ee" | "eg" | "es" | "et" | "eu" | "fi" | "fm" | "fo" | "fr" | "ge" | "gh" | "gl" | "gr" | "gt" | "hk" | "hn" | "hr" | "hu" | "id" | "ie" | "il" | "im" | "in" | "io" | "iq" | "ir" | "is" | "it" | "je" | "jm" | "jo" | "jp" | "ke" | "kg" | "kh" | "kr" | "kw" | "ky" | "kz" | "la" | "lb" | "li" | "lk" | "lt" | "lu" | "lv" | "ly" | "ma" | "mc" | "me" | "mg" | "mn" | "mo" | "mt" | "mu" | "mv" | "mx" | "my" | "mz" | "na" | "ng" | "ni" | "nl" | "no" | "np" | "nu" | "nz" | "om" | "pa" | "pe" | "pk" | "pr" | "pt" | "qa" | "ro" | "ru" | "rw" | "sa" | "se" | "sg" | "si" | "sk" | "sn" | "su" | "sv" | "sy" | "th" | "tj" | "tk" | "tn" | "to" | "tr" | "tt" | "tv" | "tw" | "tz" | "ua" | "ug" | "uk" | "us" | "uy" | "uz" | "vc" | "ve" | "vn" | "ws" | "ye" | "za" | "zm" | "zw" => true
+        _ => false
+    }
+}
+
+/// Top-level domains that are also common file extensions.
+@budget(max_heap_allocs: 0)
+priv fn url_tld_is_extension(tld: str) -> bool {
+    match tld {
+        "app" | "cc" | "md" | "mk" | "ml" | "mm" | "mov" | "ph" | "pl" | "pm" | "ps" | "py" | "rs" | "sc" | "sh" | "so" | "st" | "tf" | "zip" => true
+        _ => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn url_port_ok(port: str) -> bool {
+    let n = std.num.parse_u64(port) ?? return false
+    n > 0 && n <= 65535
+}
+
+@budget(max_heap_allocs: 0)
+priv fn url_is_ipv4(host: str) -> bool {
+    let parts: u64 = 0
+    let start: u64 = 0
+    for i: u64 in 0..host.len() + 1 {
+        if i < host.len() && host.byte(i) != '.' { continue }
+        if i - start == 0 || i - start > 3 { return false }
+        let n = std.num.parse_u64(host[start..i]) ?? return false
+        if n > 255 { return false }
+        parts = parts + 1
+        start = i + 1
+    }
+    parts == 4
+}
+
+/// The number of dot-separated labels in `host`, or 0 when a label is empty or has other characters.
+@budget(max_heap_allocs: 0)
+priv fn url_label_count(host: str) -> u64 {
+    let labels: u64 = 0
+    let start: u64 = 0
+    for i: u64 in 0..host.len() + 1 {
+        if i < host.len() && host.byte(i) != '.' {
+            let b = host.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return 0 }
+            continue
+        }
+        if i == start || i - start > 63 || host.byte(start) == '-' || host.byte(i - 1) == '-' { return 0 }
+        labels = labels + 1
+        start = i + 1
+    }
+    labels
+}
+
+/// The address `raw` opens, or None for a search.
+priv fn typed_url(raw: str) -> Option<str> {
+    let s = std.text.trim(raw)
+    let maybe = s.len() >= 4 && s.len() <= TYPED_URL_MAX && (std.text.contains(s, ".") || std.text.contains(s, ":"))
+    if !maybe || !clip_all_bytes(s, 0, |b: u8| -> bool { b > ' ' && b != 0x7f }) { return .None }
+    let low = std.text.lower(s)
+    let scheme_len = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { 0 }
+    let end = scheme_len
+    while end < s.len() && s.byte(end) != '/' && s.byte(end) != '?' && s.byte(end) != '#' { end = end + 1 }
+    let authority = low[scheme_len..end]
+    if scheme_len > 0 {
+        return if authority.len() > 0 && !authority.starts_with(":") { .Some(s.clone()) } else { .None }
+    }
+    let colon = (try std.text.find(authority, ":")).ok()
+    let host = if colon is .Some(c) { authority[0..c] } else { authority }
+    if colon is .Some(c) && !url_port_ok(authority[(c + 1)..authority.len()]) { return .None }
+    let more = colon is .Some || end < s.len()
+    if (host == "localhost" && more) || url_is_ipv4(host) { return .Some("http://$s") }
+    let labels = url_label_count(host)
+    if labels < 2 { return .None }
+    let dot = (try std.text.rfind(host, ".")).ok() ?? return .None
+    let tld = host[(dot + 1)..host.len()]
+    if url_known_tld(tld) || (url_tld_is_extension(tld) && (more || labels > 2)) { .Some("https://$s") } else { .None }
+}
+
+priv fn typed_url_row(url: str) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.Command,
+        title: "Open $url",
+        subtitle: "Open in the default browser",
+        kind_label: "Website",
+        copy_text: url.clone(),
+        url: url.clone(),
+        run: CommandRun.OpenUrl { url: url.clone() },
+        run_label: "Open",
+        sf_symbol: "safari",
+    }
+}
+
+priv fn build_typed_url_actions() -> Vec<RowAction> {
+    [
+        act_make(RowActionKind.RunCommand, "Open in Browser", "safari", "↵"),
+        act_make(RowActionKind.CopyUrl, "Copy URL", "link", "⌘⇧C"),
+    ]
+}
