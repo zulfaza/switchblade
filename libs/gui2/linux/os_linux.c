@@ -689,6 +689,12 @@ uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
     return (uint64_t)n < c ? (uint64_t)n : c - 1u;
 }
 
+uint64_t switchblade_mac_number_region(uint8_t *b, uint64_t c) {
+    (void)b;
+    (void)c;
+    return 0;
+}
+
 // ============================================================================
 // macOS-specific stubs (Camera / EventKit Schedule / TCC / Updater / OpenCode AX)
 // ============================================================================
