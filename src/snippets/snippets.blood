@@ -4,6 +4,8 @@ namespace switchblade
 
 /// Maximum keyword length (UTF-16 code units) accepted by native auto-expansion.
 priv const SNIPPET_MAX_KEYWORD_UTF16: u64 = 32
+/// Longest template that native auto-expansion accepts: `SNIP_MAX_TEMPLATE_UTF8` in the native hosts.
+priv const SNIPPET_MAX_TEMPLATE_UTF8: u64 = 16_384
 priv const SNIPPETS_TSV_HEADER: str = "SWITCHBLADE_SNIPPETS_V1"
 priv const SNIPPET_DEFAULT_SYMBOL: str = "text.quote"
 
@@ -70,6 +72,7 @@ pub struct SnippetStore {
 priv const SNIPPET_SAMPLE_UUID: str = "00000000-0000-4000-8000-000000000000"
 
 /// Previews show a fixed sample; a real expansion brings one fresh value per `{uuid}`.
+@derive(Eq)
 pub enum SnippetUuids {
     Sample,
     Fresh { values: Vec<str> },
@@ -77,6 +80,7 @@ pub enum SnippetUuids {
 
 /// What a placeholder expands to: the local clock (`now_s` shifted by `tz_offset_s`), the clipboard
 /// text, the texts copied before it (newest first), and the text selected in the frontmost app.
+@derive(Eq)
 pub struct SnippetExpandContext {
     pub now_s: i64
     pub tz_offset_s: i64
@@ -183,7 +187,7 @@ priv fn snippet_view_score(s: Snippet, q_low: str, terms: Vec<str>) -> i64 {
 /// Indices into `st.items` that match `query`, best first and disabled snippets last; every snippet
 /// in order for a blank query. Each `#tag` word must match a tag of the snippet by prefix.
 pub fn SnippetStore.filter(st: SnippetStore, query: str) -> Vec<u64> {
-    let q = snippet_split_query(query)
+    let q = snippet_split_query(st, query)
     let tagged = [i for i: u64 in 0..st.items.len() if snippet_has_tags(st.items[i], q.tags)]
     if q.text.len() == 0 { return tagged }
     let terms = split_query_terms(q.text)
@@ -276,16 +280,22 @@ priv fn snippet_encode_expander_tsv(store: SnippetStore, platform: Platform) -> 
     bytes_into_str(buf)
 }
 
-/// Parse a native auto-expand candidate (`<keyword_len>\n<template>`) and expand it through the shared
-/// placeholder grammar. None when the header is malformed or the template is empty.
-priv fn snippet_pending_expand(payload: str, ctx: SnippetExpandContext) -> Option<SnippetExpanded> {
-    let nl = (try std.text.find(payload, "\n")).ok() ?? return Option<SnippetExpanded>.None
-    if nl == 0 || nl > 2 || nl + 1 >= payload.len() { return Option<SnippetExpanded>.None }
-    let kw_len = std.num.parse_u64(payload[0..nl]) ?? return Option<SnippetExpanded>.None
-    if kw_len < 2 || kw_len > SNIPPET_MAX_KEYWORD_UTF16 { return Option<SnippetExpanded>.None }
-    let tpl = payload[nl + 1..payload.len()].clone()
-    if tpl_has_args(tpl) { return Option<SnippetExpanded>.None }
-    Option<SnippetExpanded>.Some(snippet_expand_with_cursor(tpl, ctx))
+/// A native auto-expand candidate, `<keyword>\n<template>`.
+priv struct SnippetTyped {
+    keyword: str
+    template: str
+}
+
+priv fn snippet_parse_typed(payload: str) -> Option<SnippetTyped> {
+    let pair = (try std.text.split_once(payload, "\n")).ok() ?? return .None
+    if pair.before.len() == 0 || pair.after.len() == 0 { return .None }
+    .Some(SnippetTyped { keyword: pair.before.clone(), template: pair.after.clone() })
+}
+
+/// Expand a typed candidate through the shared placeholder grammar. None when it asks for arguments.
+priv fn snippet_pending_expand(typed: SnippetTyped, ctx: SnippetExpandContext) -> Option<SnippetExpanded> {
+    if tpl_has_args(typed.template) { return .None }
+    .Some(snippet_expand_with_cursor(typed.template, ctx))
 }
 
 /// Parse `encode_tsv` output. The header, blank and `#` lines are skipped, a line without a name is

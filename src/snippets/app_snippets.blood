@@ -122,12 +122,11 @@ priv fn app_sync_snippet_expander(st: LauncherState, host: HostHandle) needs { I
     }
 }
 
-/// Expand a pending global snippet payload, reading the clipboard only when the template parses a
-/// clipboard placeholder.
-priv fn app_expand_pending_snippet(mut st: LauncherState, host: HostHandle, payload: str) -> Option<SnippetExpanded> needs { AppServices, std.sys.Clock } {
-    let ctx = app_snippet_global_ctx(mut st, host, payload)
-    if snippet_typed(st.catalog.snippets, payload) is .Some(s) { ctx.output = snippet_output_on(st.platform, s.meta.output) }
-    snippet_pending_expand(payload, ctx)
+/// Expand a typed snippet, reading the clipboard only when the template parses a clipboard placeholder.
+priv fn app_expand_pending_snippet(mut st: LauncherState, host: HostHandle, typed: SnippetTyped) -> Option<SnippetExpanded> needs { AppServices, std.sys.Clock } {
+    let ctx = app_snippet_global_ctx(mut st, host, typed.template)
+    if snippet_typed(st.catalog.snippets, typed) is .Some(s) { ctx.output = snippet_output_on(st.platform, s.meta.output) }
+    snippet_pending_expand(typed, ctx)
 }
 
 /// Drain one pending global snippet candidate (macOS tap or Windows UIA; Linux stubs return 0),
@@ -139,13 +138,13 @@ priv fn app_poll_snippet_candidate(mut st: LauncherState, mut vs: LauncherViewSt
         let buf: [u8] = std.slice.new<u8>(SNIPPET_PENDING_CAP, 0)
         let n = host_snippets_take(host, mut buf)
         if n == 0 { return }
-        let payload = host_bytes_to_str(buf, n, false)
-        if tpl_has_args(payload) { return app_prompt_typed_snippet(mut st, mut vs, host, payload, now_ns) }
-        if app_expand_pending_snippet(mut st, host, payload) is .Some(exp) {
-            if host_snippets_apply(host, exp) && snippet_typed(st.catalog.snippets, payload) is .Some(s) {
+        let typed = snippet_parse_typed(host_bytes_to_str(buf, n, false)) ?? return
+        if tpl_has_args(typed.template) { return app_prompt_typed_snippet(mut st, mut vs, host, typed, now_ns) }
+        if app_expand_pending_snippet(mut st, host, typed) is .Some(exp) {
+            if host_snippets_apply(host, exp) && snippet_typed(st.catalog.snippets, typed) is .Some(s) {
                 app_record_snippet_use(mut st, snippet_key(s))
             }
-            if snippet_uses_clipboard(payload) && st.catalog.snippet_clip_truncated {
+            if snippet_uses_clipboard(typed.template) && st.catalog.snippet_clip_truncated {
                 Notify.hud_toast(host, "Clipboard trimmed to 256 KB", SNIPPET_HUD_TOAST_MS)
             }
         }
@@ -154,8 +153,8 @@ priv fn app_poll_snippet_candidate(mut st: LauncherState, mut vs: LauncherViewSt
 
 /// Ask for the arguments of a typed snippet. The host keeps the target app and the keyword until the
 /// form submits.
-priv fn app_prompt_typed_snippet(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, payload: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    let s = snippet_typed(st.catalog.snippets, payload) ?? return ()
+priv fn app_prompt_typed_snippet(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, typed: SnippetTyped, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let s = snippet_typed(st.catalog.snippets, typed) ?? return ()
     if !host_snippets_hold(host) { return () }
     app_summon(mut st, mut vs, host, now_ns)
     let _ = app_try_open_snippet_template(mut st, host, s.id, SnippetDelivery.Typed)
@@ -262,8 +261,13 @@ priv fn app_start_snippet_paste(host: HostHandle, exp: SnippetExpanded) -> bool 
     host_ax_paste_back_rich(host, RichPaste { text: exp.text.clone(), html: exp.html.clone(), cursor_back: exp.cursor_back })
 }
 
-priv fn app_write_snippet(host: HostHandle, exp: SnippetExpanded) needs { Clipboard } {
-    if exp.html.len() == 0 || !host_write_clipboard_rich(host, exp.text, "", exp.html) { host_write_clipboard(host, exp.text) }
+/// Put an expanded snippet on the clipboard, as rich text when it has HTML.
+priv fn app_write_snippet(host: HostHandle, exp: SnippetExpanded) -> bool needs { Clipboard } {
+    (exp.html.len() > 0 && host_write_clipboard_rich(host, exp.text, "", exp.html)) || host_write_clipboard_as(host, exp.text, ClipboardWriteKind.Standard)
+}
+
+priv fn app_copy_expanded(mut st: LauncherState, host: HostHandle, exp: SnippetExpanded, msg: str, now_ns: u64) needs { Clipboard } {
+    app_set_toast(mut st, if app_write_snippet(host, exp) { msg } else { "Couldn’t copy to clipboard" }, now_ns)
 }
 
 /// Paste expanded snippet text into the app Switchblade was summoned over and step the caret back
@@ -271,16 +275,17 @@ priv fn app_write_snippet(host: HostHandle, exp: SnippetExpanded) needs { Clipbo
 priv fn app_paste_back_snippet(mut st: LauncherState, host: HostHandle, exp: SnippetExpanded, label: str, clip_truncated: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         app_set_toast(mut st, snippet_clip_toast("Pasted $label", clip_truncated), now_ns)
-    } else if app_ax_primer_if_untrusted(mut st, host, exp.text, false) {
-        ()
+    } else if !host_ax_is_trusted() {
+        let _ = app_write_snippet(host, exp)
+        st.overlay.card = PanelCard.AxPrimer { copied: "it", emoji: false, window_mgmt: false }
+        st.dirty = true
     } else if app_start_snippet_paste(host, exp) {
         app_hide(mut st, host)
         if clip_truncated {
             Notify.hud_toast(host, snippet_clip_toast("Pasted $label", true), SNIPPET_HUD_TOAST_MS)
         }
     } else {
-        app_write_snippet(host, exp)
-        app_set_toast(mut st, snippet_clip_toast("Copied $label", clip_truncated), now_ns)
+        app_copy_expanded(mut st, host, exp, snippet_clip_toast("Copied $label", clip_truncated), now_ns)
     }
 }
 
@@ -303,8 +308,7 @@ priv fn app_copy_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId,
         if exp.text.len() == 0 {
             app_set_toast(mut st, "$name is empty", now_ns)
         } else {
-            app_write_snippet(host, exp)
-            app_set_toast(mut st, snippet_clip_toast("Copied $name", clip_truncated), now_ns)
+            app_copy_expanded(mut st, host, exp, snippet_clip_toast("Copied $name", clip_truncated), now_ns)
         }
     }
 }
@@ -317,6 +321,7 @@ priv fn app_snippet_new_from_clip(mut st: LauncherState, host: HostHandle, now_n
         app_set_toast(mut st, "Copy some text first", now_ns)
     } else {
         SnippetEditorState.open_from_text(mut st.overlay.snip_ed, st.catalog.snippets, text)
+        app_snip_editor_check(mut st)
         if st.catalog.snippet_clip_truncated {
             app_set_toast(mut st, "Clipboard trimmed to 256 KB", now_ns)
         }
