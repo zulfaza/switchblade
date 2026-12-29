@@ -402,6 +402,72 @@ test "HttpOwner.Plugin ignores stale instance_id across view, inline, and widget
     }
 }
 
+priv fn prt_background_catalog(keys: str) -> ExtRegistry {
+    let parsed = parse_ext_manifest("schema = 2\nslug = \"feeds\"\ntitle = \"Feeds\"\nwasm = \"p.wasm\"\n[[commands]]\nname = \"top\"\ntitle = \"Top\"\n$keys", true)
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert parsed.ok && ExtRegistry.register_manifest(mut reg, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/cfg/extensions/feeds/switchblade.toml", "", "")
+    reg
+}
+
+test "interval accepts one minute to seven days on view and no-view commands" {
+    assert ext_interval_parse("1m") == .Some(60) && ext_interval_parse("7d") == .Some(604_800) && ext_interval_parse("2h") == .Some(7_200)
+    for bad in ["0m", "30s", "8d", "m", "15", "-1m", "1.5h", ""] { assert ext_interval_parse(bad) is .None }
+    assert ext_interval_label(900) == "15 minutes" && ext_interval_label(3_600) == "1 hour"
+    assert !parse_ext_manifest("schema = 2\nslug = \"x\"\nwasm = \"p.wasm\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\nmode = \"inline\"\ninterval = \"5m\"\n", true).ok
+    assert !parse_ext_manifest("schema = 1\nslug = \"x\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\nurl = \"https://example.com\"\ninterval = \"5m\"\n", true).ok
+}
+
+test "background jobs follow the pack, command and refresh switches and back off after failures" {
+    let reg = prt_background_catalog("interval = \"15m\"\n")
+    let ov = OverrideStore.new()
+    let jobs = plugin_background_plan(reg, ov, 100)
+    assert jobs.len() == 1 && jobs[0].uri_key == "ext:feeds/top" && jobs[0].interval_s == 900 && jobs[0].due_s == 100
+    for key in ["ext:feeds", "ext:feeds/top", "ext:feeds/top#background"] {
+        let off = OverrideStore.new()
+        assert OverrideStore.set_ext_on(mut off, key, false)
+        assert plugin_background_plan(reg, off, 100).len() == 0
+    }
+    assert ext_toggle_rows(reg, ov).any(|r: ExtToggleRow| -> bool { r.key == "ext:feeds/top#background" && r.on })
+    assert plugin_background_plan(prt_background_catalog(""), ov, 100).len() == 0
+
+    assert plugin_background_delay_s(60, 0) == 60 && plugin_background_delay_s(60, 1) == 120 && plugin_background_delay_s(60, 3) == 480
+    assert plugin_background_delay_s(3_600, 30) == 86_400 && plugin_background_delay_s(604_800, 5) == 604_800
+
+    // A job waits for its time, and a clock that went back does not stop it.
+    assert !plugin_background_is_due(jobs[0], 99) && plugin_background_is_due(jobs[0], 100)
+    let late = plugin_background_plan(reg, ov, 100_000)
+    assert plugin_background_is_due(late[0], 100)
+}
+
+test "a background run that cannot start counts as a failure, and sleep starts no run" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, false)
+        st.visible = false
+        st.catalog.exts = prt_background_catalog("interval = \"1m\"\n")
+        app_plugin_background_tick(mut st, host, 1_000)
+        assert st.live.plugin_root.background.len() == 1 && st.live.plugin_root.background[0].failures == 0
+
+        st.live.plugin_root.background[0].due_s = 0
+        app_plugin_background_sleep(mut st, host)
+        app_plugin_background_tick(mut st, host, 2_000)
+        assert st.live.plugin_root.background[0].failures == 0 && plugin_background_wait_ms(st.live.plugin_root, 0, 0) is .None
+
+        app_plugin_background_wake(mut st, 0)
+        st.live.plugin_root.background[0].due_s = 0
+        app_plugin_background_tick(mut st, host, 3_000)
+        let job = st.live.plugin_root.background[0]
+        assert job.failures == 1 && job.run is .None && job.due_s >= now_epoch_s() + 100
+
+        // Switching the refresh off removes the job on the next tick.
+        assert OverrideStore.set_ext_on(mut st.overrides, "ext:feeds/top#background", false)
+        st.live.plugin_root.background_sync_ns = 0
+        app_plugin_background_tick(mut st, host, 4_000)
+        assert st.live.plugin_root.background.len() == 0
+    }
+}
+
 test "native calendar answers become plugin events and reject refused or broken rows" {
     let id = plugin.ReqId { raw: 5 }
     let row = "EV\tc1\tReview\t1800000000\t1800001800\t3600\t7200\t0\tRoom 4\thttps://meet.google.com/aaa-bbbb-ccc\tconfirmed\taccepted\n"

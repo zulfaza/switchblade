@@ -114,6 +114,7 @@ name = "top"
 title = "Hacker News"
 mode = "view"               # "view" | "no-view" | "inline"
 keywords = ["hn", "news"]
+interval = "15m"            # optional: also run in the background, "1m" to "7d" (m, h or d)
 
 [[preferences]]             # optional, at most 32
 name = "topic"              # unique [a-z0-9][a-z0-9_-]*
@@ -144,6 +145,22 @@ refresh_s = 300             # seconds between refreshes, minimum 60 (default 300
   as no HTTP requests remain in flight, and appends cached cards to the empty Root widget strip up to
   the 3-card strip limit. Activating a card with a non-empty `command` launches
   `ext:<slug>/<command>` with `arg`.
+
+### Background refresh (`interval`)
+
+A `view` or `no-view` command with an `interval` also runs with `Trigger.Schedule { name }` while the panel is closed.
+The host makes a new instance for each run, and closes it when no request is in flight. Keep results in `plugin.Store`.
+
+- **Limits:** each event has the normal fuel budget. A run stops after 30 seconds or 64 events. At most 4 runs are
+  active at the same time, and one command never has two. At most 32 commands have a schedule.
+- **Errors:** after a trap, a time limit or an error, the delay doubles for each failure in a row, up to one day. The
+  next good run brings back the interval. The reason is in `switchblade ext logs <slug>`.
+- **Refused calls:** the clipboard, the selection, the frontmost app, opening URLs or apps, and closing the panel.
+- **Pauses:** no run starts while the computer sleeps, while the same command is open, or while a required preference
+  has no value.
+- **Switch:** `ext install` shows the interval. The user turns the refresh off in Settings › Extensions › Background
+  Refresh, or adds `ext:<slug>/<name>#background` to the `extensions.disabled` config key. To disable or remove the
+  extension also stops its runs. Demo mode starts no runs.
 
 ### Preferences (`[[preferences]]`)
 
@@ -218,7 +235,7 @@ with an error.
 
 ## Current limits
 
-- Custom `Decl` UI views, host-brokered OAuth, file/folder handles, alarms/schedules, and `ClipWrite`
+- Custom `Decl` UI views, host-brokered OAuth, file/folder handles, alarms, and `ClipWrite`
   auto-clear TTL are planned follow-ups.
 - Plugin secrets are stored in atomic `0600` files inside Switchblade's data directory
   (not yet the OS keychain).
