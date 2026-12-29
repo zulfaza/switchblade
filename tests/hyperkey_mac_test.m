@@ -143,8 +143,9 @@ static bool marked(void) { return [NSFileManager.defaultManager fileExistsAtPath
 // In-memory events only. Exercise each real HID mapping and both tap representations
 // of F18, through the exact panel conversion and the modifier bits registered on save.
 static void test_recorder(void) {
-    uint64_t usages[] = { 0x700000039, 0x7000000E7, 0x7000000E6 };
-    for (unsigned key = 0; key < 3; key++) {
+    uint64_t usages[] = { 0x700000039, 0x7000000E7, 0x7000000E6, 0x7000000E4, 0x7000000E5,
+                          0x7000000E3, 0x7000000E2, 0x7000000E0, 0x7000000E1 };
+    for (unsigned key = 0; key < 9; key++) {
         NSArray *map = @[@{ @"HIDKeyboardModifierMappingSrc": @(usages[key]),
                              @"HIDKeyboardModifierMappingDst": @0x70000006D }];
         assert(hk_matches(map, @[], key));
@@ -206,6 +207,12 @@ static void test_options_and_hardware(void) {
     assert([baseline() isEqual:hk_decode(restore)]);
     assert(finish(17, right, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(right)]);
     assert(guards == 1);
+    // The highest key index stays clear of the poll bit.
+    NSString *left = [right stringByReplacingOccurrencesOfString:@"0x7000000E7" withString:@"0x7000000E1"];
+    assert(finish(129, nil, nil) == SWITCHBLADE_HYPERKEY_READY);
+    assert(finish(129, left, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(left)]);
+    assert(finish(17, nil, nil) == SWITCHBLADE_HYPERKEY_READY);
+    assert(finish(17, right, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && guards == 1);
     // A fresh keyboard has no map; recheck must inspect it as well as the first.
     second = @[];
     g_hk_next_check = 0;

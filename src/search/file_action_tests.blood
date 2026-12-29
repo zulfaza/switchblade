@@ -160,6 +160,139 @@ test "custom --root resolves to a fully qualified path before indexing" {
     }
 }
 
+test "path_basename and Copy Name handle POSIX and Windows file, folder, and direct-path rows" {
+    assert path_basename("", Platform.MacOS) == ""
+    assert path_basename("/", Platform.MacOS) == "/"
+    assert path_basename("///", Platform.Linux) == "/"
+    assert path_basename("/Users/demo/Documents/report.pdf", Platform.MacOS) == "report.pdf"
+    assert path_basename("/Users/demo/Projects/", Platform.Linux) == "Projects"
+    assert path_basename("/fixtures/North\\South.txt", Platform.MacOS) == "North\\South.txt"
+    assert path_basename("/fixtures/North\\South.txt", Platform.Linux) == "North\\South.txt"
+    assert path_basename("/fixtures/trailing\\", Platform.MacOS) == "trailing\\"
+    assert path_basename("/fixtures/trailing\\/", Platform.Linux) == "trailing\\"
+    assert path_basename("North\\South.txt", Platform.MacOS) == "North\\South.txt"
+    assert path_basename("C:\\", Platform.MacOS) == "C:\\"
+    assert path_basename("C:/", Platform.MacOS) == "C:"
+    assert path_basename("plain.md", Platform.MacOS) == "plain.md"
+
+    assert path_basename("", Platform.Windows) == ""
+    assert path_basename("/", Platform.Windows) == "/"
+    assert path_basename("///", Platform.Windows) == "/"
+    assert path_basename("C:\\", Platform.Windows) == "C:\\"
+    assert path_basename("C:/", Platform.Windows) == "C:/"
+    assert path_basename("C:\\Users\\demo\\Documents\\report.pdf", Platform.Windows) == "report.pdf"
+    assert path_basename("C:\\Users\\demo\\Projects\\", Platform.Windows) == "Projects"
+    assert path_basename("C:\\Users\\demo/Documents\\notes.txt", Platform.Windows) == "notes.txt"
+    assert path_basename("plain.md", Platform.Windows) == "plain.md"
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        let posix_dir = IndexDir { path: "/Users/demo/Documents", lower: "/users/demo/documents", disp: "~/Documents" }
+        let win_dir = IndexDir { path: "C:\\Users\\demo\\Documents", lower: "c:\\users\\demo\\documents", disp: "Documents" }
+        let app_dir = IndexDir { path: "/Applications", lower: "/applications", disp: "/Applications" }
+        let e_file = new_entry_prelowered("report.pdf", "report.pdf", posix_dir, false, 1)
+        let e_win = new_entry_prelowered("budget.xlsx", "budget.xlsx", win_dir, false, 1)
+        let e_dir = new_entry_prelowered("Projects", "projects", win_dir, true, 1)
+        let e_app = new_entry_prelowered("Safari.app", "safari.app", app_dir, true, 1)
+        let e_bs = new_entry_prelowered("North\\South.txt", "north\\south.txt", posix_dir, false, 1)
+        let e_trail = new_entry_prelowered("trailing\\", "trailing\\", posix_dir, false, 1)
+        st.idx = SearchIndex.from_entries([e_file, e_win, e_dir, e_app, e_bs, e_trail])
+        let rc = RankReceipt {}
+        let r_file = row_from_entry_rc(st.idx.entries[0], EntryId { raw: 0 }, "f:0", false, rc)
+        r_file.title = "report"
+        let r_win = row_from_entry_rc(st.idx.entries[1], EntryId { raw: 1 }, "f:1", false, rc)
+        let r_dir = row_from_entry_rc(st.idx.entries[2], EntryId { raw: 2 }, "f:2", false, rc)
+        let r_app = row_from_entry_rc(st.idx.entries[3], EntryId { raw: 3 }, "f:3", false, rc)
+        let r_direct = win_direct_path_row(DirectPathHit { path: "C:\\Windows\\", kind: DirectPathKind.Dir })
+        let r_bs = row_from_entry_rc(st.idx.entries[4], EntryId { raw: 4 }, "f:4", false, rc)
+        let r_trail = row_from_entry_rc(st.idx.entries[5], EntryId { raw: 5 }, "f:5", false, rc)
+        st.rows = [r_file, r_win, r_dir, r_app, r_direct, r_bs, r_trail]
+
+        st.platform = Platform.MacOS
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyName, 100)
+        assert st.overlay.toast == "Copied report.pdf"
+        app_exec_root_action(mut st, mut vs, host, 3, RowActionKind.CopyName, 400)
+        assert st.overlay.toast == "Copied Safari"
+        assert root_copy_name_value(st, 5) == "North\\South.txt"
+        app_exec_root_action(mut st, mut vs, host, 5, RowActionKind.CopyName, 600)
+        assert st.overlay.toast == "Copied North\\South.txt"
+        app_exec_root_action(mut st, mut vs, host, 6, RowActionKind.CopyName, 700)
+        assert st.overlay.toast == "Copied trailing\\"
+
+        st.platform = Platform.Linux
+        assert root_copy_name_value(st, 5) == "North\\South.txt"
+        app_exec_root_action(mut st, mut vs, host, 5, RowActionKind.CopyName, 800)
+        assert st.overlay.toast == "Copied North\\South.txt"
+
+        st.platform = Platform.Windows
+        app_exec_root_action(mut st, mut vs, host, 1, RowActionKind.CopyName, 200)
+        assert st.overlay.toast == "Copied budget.xlsx"
+        app_exec_root_action(mut st, mut vs, host, 2, RowActionKind.CopyName, 300)
+        assert st.overlay.toast == "Copied Projects"
+        app_exec_root_action(mut st, mut vs, host, 4, RowActionKind.CopyName, 500)
+        assert st.overlay.toast == "Copied Windows"
+    }
+}
+
+test "Paste File pastes the entry path as a file, falls back to copy or AX primer, and reports failure" {
+    let host = HostHandle { raw: 0 }
+    let dir = IndexDir { path: "/Users/demo/Documents", lower: "/users/demo/documents", disp: "~/Documents" }
+    let e_file = new_entry_prelowered("report.pdf", "report.pdf", dir, false, 1)
+    let e_dir = new_entry_prelowered("Projects", "projects", dir, true, 1)
+    let rc = RankReceipt {}
+
+    provide { std.sys.Host, AppTest } {
+        let vs = LauncherViewState.new()
+        let demo = test_launcher(ViewMode.Root, true)
+        demo.idx = SearchIndex.from_entries([e_file.clone(), e_dir.clone()])
+        demo.rows = [row_from_entry_rc(demo.idx.entries[0], EntryId { raw: 0 }, "f:0", false, rc)]
+        app_exec_root_action(mut demo, mut vs, host, 0, RowActionKind.PasteFile, 100)
+        assert demo.overlay.toast == "Pasted report.pdf"
+    }
+
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim } {
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.idx = SearchIndex.from_entries([e_file.clone(), e_dir.clone()])
+        st.rows = [
+            row_from_entry_rc(st.idx.entries[0], EntryId { raw: 0 }, "f:0", false, rc),
+            row_from_entry_rc(st.idx.entries[1], EntryId { raw: 1 }, "f:1", false, rc),
+        ]
+        st.visible = true
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 200)
+        assert !st.visible
+        st.visible = true
+        app_exec_root_action(mut st, mut vs, host, 1, RowActionKind.PasteFile, 250)
+        assert !st.visible
+        let ws = ClipboardSimControl.writes()
+        assert ws.len() == 2 && ws[0].tag == "paste_file" && ws[0].value == "/Users/demo/Documents/report.pdf"
+        assert ws[1].tag == "paste_file" && ws[1].value == "/Users/demo/Documents/Projects"
+
+        st.visible = true
+        ClipboardSimControl.set_reject_pastes(true)
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 300)
+        assert st.visible && st.overlay.toast == "Copied report.pdf"
+        assert ClipboardSimControl.writes()[2].tag == "file"
+
+        ClipboardSimControl.set_reject_writes(true)
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 400)
+        assert st.visible && st.overlay.toast == "Couldn't paste report.pdf"
+
+        provide { Input.Untrusted } {
+            ClipboardSimControl.set_reject_writes(true)
+            st.overlay.card = PanelCard.None
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 500)
+            assert st.overlay.card is PanelCard.None && st.overlay.toast == "Couldn't paste report.pdf"
+
+            ClipboardSimControl.set_reject_writes(false)
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.PasteFile, 600)
+            assert st.overlay.card is PanelCard.AxPrimer { .. }
+        }
+    } }
+}
+
 test "a disallowed quicklink URL reports failure without a launch" {
     provide { std.sys.Host, AppTest } {
         assert open_url_with_app("javascript:alert(1)", .None) is OpenUrlWithAppOutcome.Failed

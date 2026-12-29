@@ -29,6 +29,25 @@ priv fn root_copy_secret_haptic(mut st: LauncherState, host: HostHandle, text: s
     }
 }
 
+/// Resolve the text copied by `Copy Name`: the path basename (treating `\` as a separator only on
+/// Windows) for file, folder, and direct-path rows, and the row's display title for everything else.
+priv fn root_copy_name_value(st: LauncherState, row_idx: u64) -> str {
+    let row = st.rows[row_idx]
+    let is_direct_path = (row.kind is DisplayRowKind.Command) && row.uri_key == DIRECT_PATH_URI_KEY
+    let is_fs_entry = if row.kind is DisplayRowKind.Entry {
+        let ei = row.entry_id.raw.to_u64()
+        ei >= st.idx.entries.len() || !(st.idx.entries[ei].kind is EntryKind.App)
+    } else {
+        false
+    }
+    if is_fs_entry || is_direct_path {
+        let raw_path = if is_fs_entry { root_entry_path(st.idx, row) } else { row.copy_text.clone() }
+        let base = path_basename(raw_path, st.platform)
+        if base.len() > 0 { return base }
+    }
+    row.title.clone()
+}
+
 priv fn app_record_and_hide(mut st: LauncherState, host: HostHandle, uri: str, reset_root: bool) needs { AppServices, std.sys.Clock } {
     UsageStore.record_launch(mut st.catalog.usage, uri, st.query, now_epoch_s())
     if reset_root { st.panel.reset_to_root_on_show = true }
@@ -247,18 +266,30 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
                 app_set_toast(mut st, "Copied $rtitle", now_ns)
             }
         }
+        RowActionKind.PasteFile => if rkind is DisplayRowKind.Entry {
+            let rtitle = st.rows[row_idx].title.clone()
+            let path = root_entry_path(st.idx, st.rows[row_idx])
+            if !app_paste_back_file(mut st, host, path, rtitle, now_ns) {
+                host_log(mut st.logs, "switchblade: failed to paste file $rtitle ($path)")
+                app_set_toast(mut st, "Couldn't paste $rtitle", now_ns)
+            }
+        }
         RowActionKind.CopyPath => {
             let raw = st.rows[row_idx].copy_text.clone()
             let v = if st.platform.is_windows() { win_normalize_copy_path(raw) } else { raw }
             root_copy_haptic(mut st, host, v, "Copied path", now_ns)
         }
         RowActionKind.CopyName => {
-            let v = st.rows[row_idx].title.clone()
-            if st.rows[row_idx].sensitive {
+            let v = root_copy_name_value(st, row_idx)
+            let sensitive = st.rows[row_idx].sensitive
+            if sensitive {
                 root_copy_secret_haptic(mut st, host, v, "Copied password", now_ns)
             } else {
                 root_copy_haptic(mut st, host, v, "Copied $v", now_ns)
             }
+        }
+        RowActionKind.MoveToTrash => if rkind is DisplayRowKind.Entry {
+            app_trash_screenshot(mut st, host, row_idx, now_ns)
         }
         RowActionKind.CopyRgb => { let v = st.rows[row_idx].color_rgb.clone(); root_copy_haptic(mut st, host, v, "Copied $v", now_ns) }
         RowActionKind.CopyHsl => { let v = st.rows[row_idx].color_hsl.clone(); root_copy_haptic(mut st, host, v, "Copied $v", now_ns) }
@@ -273,6 +304,13 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
                     app_set_toast(mut st, "Price refresh unavailable", now_ns)
                 }
             }
+        }
+        RowActionKind.UseAnswer => if row_can_chain(st.rows[row_idx]) {
+            app_record_calc_history_row(mut st, st.rows[row_idx].clone(), now_epoch_s())
+            let next = calc_chain_text(st.rows[row_idx], st.live.rates.table, st.overrides.number_format.style(st.rt.number_region))
+            app_set_query_plain(mut st, next)
+            app_sync_query_metrics(mut st, host)
+            app_refresh_results(mut st, mut vs, host)
         }
         RowActionKind.CopyResult => if !st.rows[row_idx].is_quote_status() {
             app_record_calc_history_row(mut st, st.rows[row_idx].clone(), now_epoch_s())
@@ -328,7 +366,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
         } else if rkind is DisplayRowKind.Command {
             let cmd = cmd_at(st.catalog.cmds, st.rows[row_idx].cmd_id)
             // A destructive command only counts as launched once its second press confirms it.
-            let records = if cmd.confirm { app_is_confirm_armed(st, cmd.action, now_ns) } else { !(cmd.action is SystemAction.ResetAllRanking) || (cmd.quit_scope is .Some) }
+            let records = if cmd_confirm_target(cmd) is .Some(target) { app_is_target_armed(st, target, now_ns) } else { !(cmd.action is SystemAction.ResetAllRanking) }
             if records {
                 UsageStore.record_launch(mut st.catalog.usage, cmd.slug, st.query, now_epoch_s())
                 save_usage_store(st.home, st.catalog.usage)
@@ -446,7 +484,8 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
     }
 }
 
-/// Gracefully quit all running non-protected apps (or all except the previously frontmost app).
+/// Gracefully quit all running non-protected apps (or all except the previously frontmost app), once a
+/// second press confirms it.
 priv fn app_run_quit_all_apps(
     mut st: LauncherState,
     host: HostHandle,
@@ -465,6 +504,7 @@ priv fn app_run_quit_all_apps(
         app_set_toast(mut st, quit_all_toast(scope, 0, plan.missing_frontmost), now_ns)
         return ()
     }
+    if app_try_arm_confirm(mut st, ConfirmTarget.QuitApps { scope }, quit_all_confirm_toast(scope, plan.indices.len()), now_ns) { return () }
     let acted: u64 = 0
     for idx in plan.indices {
         if live_io {
@@ -488,8 +528,10 @@ priv fn app_run_quit_all_apps(
 }
 
 /// Run a custom user hotkey bound to `cmd:quit-all-apps` or `cmd:quit-all-other-apps`; false otherwise.
+/// The first press shows the command in Root and arms it.
 priv fn app_try_run_quit_all_hotkey(
     mut st: LauncherState,
+    mut vs: LauncherViewState,
     host: HostHandle,
     slot: u64,
     now_ns: u64,
@@ -502,8 +544,12 @@ priv fn app_try_run_quit_all_hotkey(
         Option<QuitAppsScope>.None
     }
     if found is .Some(scope) {
-        UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
-        save_usage_store(st.home, st.catalog.usage)
+        if app_is_target_armed(st, ConfirmTarget.QuitApps { scope }, now_ns) {
+            UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
+            save_usage_store(st.home, st.catalog.usage)
+        } else {
+            app_show_confirm_row(mut st, mut vs, host, hotkey_item_title(st.catalog.cmds, key), key, now_ns)
+        }
         app_run_quit_all_apps(mut st, host, scope, now_ns)
         true
     } else {
@@ -601,22 +647,43 @@ priv fn app_build_root_query_ctx(
         dict_loading,
         stock_quote,
         dt_memo: memo,
+        numbers: st.overrides.number_format.style(st.rt.number_region),
         crypto_in_flight: st.live.rates.crypto_in_flight,
         context_sel: app_script_selection(st),
         direct_path: if platform.is_windows() && st.overrides.files_in_search { win_resolve_direct_path_for_ctx(q_trim, st_user_home(st), st.redacts_private(), st.rt.win_env) } else { Option<DirectPathHit>.None },
     }
 }
 
+/// Whether the `ctl run` caller already confirmed a command that asks before it runs.
+@derive(Eq, Copy)
+pub enum CtlConfirm {
+    Ask,
+    Confirmed,
+}
+
+/// What running `row` must confirm first, if anything.
+priv fn root_row_confirm_target(st: LauncherState, row: DisplayRow) -> Option<ConfirmTarget> {
+    if row.kind is DisplayRowKind.Script {
+        script_confirm_target(script_at(st.catalog.scripts, row.script_id))
+    } else if row.kind is DisplayRowKind.Command && row.ask_prompt.len() == 0 && row.uri_key != DIRECT_PATH_URI_KEY {
+        cmd_confirm_target(cmd_at(st.catalog.cmds, row.cmd_id))
+    } else {
+        .None
+    }
+}
+
 /// Execute `row` through canonical `app_exec_root_action` for `ctl run`, preserving frecency, hide,
 /// and mode-transition semantics without polluting the active search field when staying in place.
+/// False when the row asks for a confirmation: Root then shows it armed and nothing runs.
 priv fn app_exec_ctl_root_row(
     mut st: LauncherState,
     mut vs: LauncherViewState,
     host: HostHandle,
     move row: DisplayRow,
     aff_query: str,
+    confirm: CtlConfirm,
     now_ns: u64,
-) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let prev_mode = st.mode
     let prev_scope = st.scope
     let prev_query = st.query.clone()
@@ -627,14 +694,28 @@ priv fn app_exec_ctl_root_row(
     let prev_audio = app_audio_selection(st)
     let prev_uri = root_selected_uri(st)
     let prev_scroll_y = st.scroll_y
-    if row.kind is DisplayRowKind.Command && row.ask_prompt.len() == 0 && row.uri_key != DIRECT_PATH_URI_KEY {
-        let cmd_act = cmd_at(st.catalog.cmds, row.cmd_id).action
-        if cmd_requires_confirm(cmd_act) && !app_is_confirm_armed(st, cmd_act, now_ns) {
-            app_show_confirm_command(mut st, mut vs, host, cmd_act, row.uri_key.clone(), row.title.clone(), now_ns)
-            app_run_system_action(mut st, mut vs, host, cmd_act, now_ns)
+    let _ = app_clear_system_confirm(mut st)
+    if root_row_confirm_target(st, row) is .Some(target) {
+        if confirm is CtlConfirm.Ask {
+            match target {
+                ConfirmTarget.System { action } => {
+                    app_show_confirm_command(mut st, mut vs, host, action, row.uri_key.clone(), row.title.clone(), now_ns)
+                    app_run_system_action(mut st, mut vs, host, action, now_ns)
+                }
+                ConfirmTarget.QuitApps { scope } => {
+                    app_show_confirm_row(mut st, mut vs, host, row.title, row.uri_key, now_ns)
+                    app_run_quit_all_apps(mut st, host, scope, now_ns)
+                }
+                ConfirmTarget.ClearUnpinnedClips => ()
+                ConfirmTarget.Script { .. } => {
+                    app_show_confirm_row(mut st, mut vs, host, row.title, row.uri_key, now_ns)
+                    app_run_script_cmd(mut st, mut vs, host, row.script_id, now_ns)
+                }
+            }
             LauncherViewState.settle_motion(mut vs)
-            return ()
+            return false
         }
+        app_arm_confirm(mut st, move target, "", now_ns)
     }
     // `ctl run` resolves `row` from an unstaged Root search, so hide any previously staged
     // argument chip while running it (otherwise a staged quicklink swallows the new keyword).
@@ -647,7 +728,9 @@ priv fn app_exec_ctl_root_row(
     let act = primary_action_for_row(row, false)
     st.rows = [row]
     st.selected = 0
+    let armed = app_armed_prompt(st)
     app_exec_root_action(mut st, mut vs, host, 0, act, now_ns)
+    app_drop_unrenewed_confirm(mut st, armed)
     if st.input.active_arg is .Some {
         st.mode = ViewMode.Root
     } else if st.mode == prev_mode && st.scope == prev_scope && st.query == exec_q {
@@ -672,4 +755,5 @@ priv fn app_exec_ctl_root_row(
     }
     if st.mode != prev_mode { app_clear_root_back(mut st) }
     LauncherViewState.settle_motion(mut vs)
+    true
 }
