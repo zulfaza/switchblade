@@ -111,8 +111,8 @@ Sandboxed `schema = 2` plugins run inside the launcher with no JIT and no WebVie
   (decode, validate, fuel-metered execution, SIMD, linear memory).
 - `plugins/` (outside `workspace.blood`): `plugins/wasm/` (package `plugin.wasm`, guest-side
   `plugin.wasm.Live` layer bridging `std.sys.Random`, `std.sys.Clock`, `std.Log`, and `plugin.*`
-  services over the four `env` imports) plus four example plugins (`coin-flip`, `uuid`, `hackernews`,
-  `github`). `scripts/build-plugin.sh` stages `libs/plugin`, `plugins/wasm`, the guest, and a
+  services over the four `env` imports) plus five example plugins (`coin-flip`, `uuid`, `hackernews`,
+  `github`, `next-event`). `scripts/build-plugin.sh` stages `libs/plugin`, `plugins/wasm`, the guest, and a
   generated entry shim into a temporary workspace and compiles `wasm32-unknown-unknown`.
 
 ### Desktop OS host (`libs/switchblade_host/`)
