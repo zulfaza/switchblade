@@ -20,7 +20,7 @@
 
 #define MENU_ITEMS_MAX_BYTES  (256u * 1024u)
 #define MENU_ITEMS_MAX_ITEMS  1024u
-#define MENU_ITEMS_MAX_DEPTH  4u
+#define MENU_ITEMS_MAX_DEPTH  6u
 // Hard deadline on the whole enumeration, so a wedged AX app never stalls the walk queue.
 #define MENU_ITEMS_WALK_DEADLINE_NS (400u * 1000u * 1000u)
 // Delay after handing focus to the target app before pressing (matches the paste-back handoff).
@@ -333,28 +333,37 @@ static CFArrayRef menu_items_copy_bar_children(AXUIElementRef app_el, float time
     return (CFArrayRef)children;
 }
 
+// What one walk reads: how many menu levels, and whether the Apple menu is one of them.
+typedef struct {
+    uint32_t max_depth;
+    bool     apple_menu;
+} MenuWalkRules;
+
 static void menu_items_walk_menu(
-    AXUIElementRef menu, uint32_t depth, NSMutableString *rows, uint64_t deadline, bool *truncated, uint32_t *count
+    AXUIElementRef menu, uint32_t depth, MenuWalkRules rules, NSMutableString *rows, uint64_t deadline, bool *truncated, uint32_t *count
 );
 
 // Emit one bar item (depth 0) if it is a real menu, then recurse into its menu.
 static void menu_items_walk_bar_item(
-    AXUIElementRef bar_item, uint32_t child_idx, NSMutableString *rows, uint64_t deadline, bool *truncated, uint32_t *count
+    AXUIElementRef bar_item, uint32_t child_idx, MenuWalkRules rules, NSMutableString *rows, uint64_t deadline, bool *truncated, uint32_t *count
 ) {
     NSString *role = g2_ax_copy_nsstring(bar_item, kAXRoleAttribute);
     if (!role || ![role isEqualToString:@"AXMenuBarItem"]) return;
     NSString *title = g2_ax_copy_nsstring(bar_item, kAXTitleAttribute);
-    if (menu_items_is_apple_menu_bar_item(title, child_idx)) return;
+    if (menu_items_is_apple_menu_bar_item(title, child_idx)) {
+        if (!rules.apple_menu) return;
+        title = @"Apple";
+    }
     [rows appendFormat:@"P\t%u\t%u\t%@\n", 0u, child_idx, g2_tsv_field_ns(title, 256)];
     AXUIElementRef menu = menu_items_child_menu(bar_item);
     if (menu) {
-        menu_items_walk_menu(menu, 1u, rows, deadline, truncated, count);
+        menu_items_walk_menu(menu, 1u, rules, rows, deadline, truncated, count);
         CFRelease(menu);
     }
 }
 
 static void menu_items_walk_menu(
-    AXUIElementRef menu, uint32_t depth, NSMutableString *rows, uint64_t deadline, bool *truncated, uint32_t *count
+    AXUIElementRef menu, uint32_t depth, MenuWalkRules rules, NSMutableString *rows, uint64_t deadline, bool *truncated, uint32_t *count
 ) {
     CFTypeRef childrenRef = NULL;
     if (AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute, &childrenRef) != kAXErrorSuccess || !childrenRef) return;
@@ -405,9 +414,9 @@ static void menu_items_walk_menu(
             }
         }
         if (submenu) {
-            if (depth < MENU_ITEMS_MAX_DEPTH) {
+            if (depth < rules.max_depth) {
                 [rows appendFormat:@"P\t%u\t%u\t%@\n", depth, (uint32_t)i, g2_tsv_field_ns(title, 256)];
-                menu_items_walk_menu(submenu, depth + 1u, rows, deadline, truncated, count);
+                menu_items_walk_menu(submenu, depth + 1u, rules, rows, deadline, truncated, count);
             }
             CFRelease(submenu);
         } else if (!has_ax_menu) {
@@ -428,7 +437,7 @@ static void menu_items_walk_menu(
 }
 
 // Enumerate the menu tree into a MENU_ITEMS_V1 TSV string.
-static NSString *menu_items_enumerate(uint64_t seq, pid_t pid, NSString *bundle_key, NSString *app_name, NSString *app_path) {
+static NSString *menu_items_enumerate(uint64_t seq, pid_t pid, NSString *bundle_key, NSString *app_name, NSString *app_path, MenuWalkRules rules) {
     NSMutableString *rows = [NSMutableString stringWithCapacity:4096];
     uint64_t deadline = g2_mono_ns() + MENU_ITEMS_WALK_DEADLINE_NS;
     bool truncated = false;
@@ -441,7 +450,7 @@ static NSString *menu_items_enumerate(uint64_t seq, pid_t pid, NSString *bundle_
             if (g2_mono_ns() > deadline) { truncated = true; break; }
             AXUIElementRef bar_item = (AXUIElementRef)CFArrayGetValueAtIndex(bar, i);
             AXUIElementSetMessagingTimeout(bar_item, 0.05f);
-            menu_items_walk_bar_item(bar_item, (uint32_t)i, rows, deadline, &truncated, &count);
+            menu_items_walk_bar_item(bar_item, (uint32_t)i, rules, rows, deadline, &truncated, &count);
         }
         CFRelease(bar);
     }
@@ -459,7 +468,7 @@ static uint64_t menu_items_copy_single_line(NSString *line, uint8_t *buf, uint64
     return g2_copy_utf8_out(line, buf, cap, true);
 }
 
-uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, uint8_t *buf, uint64_t cap) {
+uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, const uint8_t *rules, uint64_t rules_len, uint8_t *buf, uint64_t cap) {
     (void)prefetch; // AX walks always read attributes only, including on explicit entry.
     menu_items_ensure_init();
     uint64_t live_host = switchblade_desktop_live_host(host);
@@ -514,6 +523,17 @@ uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint6
         : [NSString stringWithFormat:@"pid:%d", (int)pid];
     NSString *app_name = target.localizedName ?: @"";
     NSString *app_path = target.bundleURL ? target.bundleURL.path : @"";
+    NSArray<NSString *> *cols = [(g2_ns_from_utf8(rules, rules_len) ?: @"") componentsSeparatedByString:@"\t"];
+    for (NSUInteger i = 2; i < cols.count; i++) {
+        if (cols[i].length > 0 && ([cols[i] caseInsensitiveCompare:bundle_key] == NSOrderedSame || [cols[i] caseInsensitiveCompare:app_name] == NSOrderedSame)) {
+            return menu_items_copy_single_line([NSString stringWithFormat:@"IGNORED\t%d\t%@\t%@\t",
+                (int)pid, g2_tsv_field_ns(bundle_key, 256), g2_tsv_field_ns(app_name, 256)], buf, cap);
+        }
+    }
+    MenuWalkRules walk_rules = {
+        .max_depth = (uint32_t)MIN(MAX(cols[0].integerValue, 1), (NSInteger)MENU_ITEMS_MAX_DEPTH),
+        .apple_menu = cols.count > 1 && [cols[1] isEqualToString:@"1"],
+    };
     // Requests run on the panel thread. NSRunningApplication equality identifies a process
     // instance even when a PID is recycled. Never wait for the worker to finish on entry.
     static NSRunningApplication *previous = nil;
@@ -533,7 +553,7 @@ uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint6
     uint64_t walk = seq;
     dispatch_async(g_menu_walk_q, ^{
         @autoreleasepool {
-            NSString *tsv = menu_items_enumerate(walk, pid, bundle_key, app_name, app_path);
+            NSString *tsv = menu_items_enumerate(walk, pid, bundle_key, app_name, app_path, walk_rules);
             if (g2_tsv_slot_store(&g_menu_items_slot, walk, tsv)) {
                 switchblade_desktop_notify_host(live_host, SWITCHBLADE_MENU_MENU_ITEMS_READY);
             }
