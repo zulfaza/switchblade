@@ -575,6 +575,7 @@ uint64_t switchblade_mac_set_menu_bar_visible(uint64_t host, uint64_t visible) {
 uint64_t switchblade_mac_set_menu_bar_title(uint64_t host, const uint8_t *title, uint64_t title_len) { (void)host; (void)title; (void)title_len; return 1; }
 uint64_t switchblade_mac_set_menu_bar_meeting(uint64_t host, const uint8_t *line, uint64_t line_len) { (void)host; (void)line; (void)line_len; return 1; }
 uint64_t switchblade_mac_should_reduce_motion(void) { return os_lin_should_reduce_motion(); }
+uint64_t switchblade_mac_set_animations(uint64_t on) { (void)on; return 0u; }
 
 bool os_lin_mkdir_p_0700(const char *dir) {
     if (!dir || !dir[0]) return false;
@@ -689,6 +690,12 @@ uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
     return (uint64_t)n < c ? (uint64_t)n : c - 1u;
 }
 
+uint64_t switchblade_mac_number_region(uint8_t *b, uint64_t c) {
+    (void)b;
+    (void)c;
+    return 0;
+}
+
 // ============================================================================
 // macOS-specific stubs (Camera / EventKit Schedule / TCC / Updater / OpenCode AX)
 // ============================================================================
@@ -746,6 +753,10 @@ uint64_t switchblade_mac_import_review(uint64_t h, const uint8_t *p, uint64_t n,
     return 0;
 }
 
+uint64_t switchblade_mac_set_app_folders(const uint8_t *p, uint64_t l) { (void)p; (void)l; return 0; }
+uint64_t switchblade_mac_read_panel_positions(uint64_t h, uint8_t *b, uint64_t c) { (void)h; (void)b; (void)c; return 0; }
+uint64_t switchblade_mac_restore_panel_positions(uint64_t h, const uint8_t *r, uint64_t l) { (void)h; (void)r; (void)l; return 0; }
+uint64_t switchblade_mac_set_ascii_keyboard(uint64_t h, uint64_t o) { (void)h; (void)o; return 0; }
 uint64_t switchblade_mac_storage_trash(uint64_t h, const uint8_t *p, uint64_t l) { (void)h;(void)p;(void)l; return 0; }
 uint64_t switchblade_mac_system_is_dark(void) { return os_lin_theme_at_launch() ? 1u : 0u; }
 uint64_t switchblade_mac_storage_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }

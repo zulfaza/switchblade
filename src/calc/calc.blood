@@ -9,10 +9,11 @@ namespace switchblade
 @derive(Eq)
 pub struct CalcAnswer { pub expr: str, pub formatted: str, pub raw_value: f64 }
 
+/// `unit` indexes `CalcParser.units`; a plain number has none.
 @derive(Copy)
-priv struct CalcVal { value: f64, from_pct: bool }
+priv struct CalcVal { value: f64, from_pct: bool, unit: Option<u64> = .None }
 
-priv struct CalcParser { tokens: Vec<CalcTok>, pos: u64, depth: u64 }
+priv struct CalcParser { tokens: Vec<CalcTok>, pos: u64, depth: u64, units: Vec<CalcUnit> }
 
 priv const MAX_CALC_DEPTH: u64 = 128
 
@@ -23,7 +24,7 @@ priv fn is_bare_tokens(tokens: Vec<CalcTok>) -> bool {
         || (n == 2 && (tokens[0] is CalcTok.Plus || tokens[0] is CalcTok.Minus) && tokens[1] is CalcTok.Num { value: _ })
 }
 
-priv fn parse_expr_val(mut p: CalcParser) -> Option<CalcVal> {
+priv fn parse_sum_val(mut p: CalcParser) -> Option<CalcVal> {
     if p.depth >= MAX_CALC_DEPTH { return .None }
     p.depth = p.depth + 1
     let first: CalcVal = match parse_term(mut p) {
@@ -33,17 +34,14 @@ priv fn parse_expr_val(mut p: CalcParser) -> Option<CalcVal> {
             return .None
         },
     }
-    let acc: f64 = first.value
-    let acc_pct: bool = first.from_pct
+    let acc: CalcVal = first
     let ok: bool = true
     while p.pos < p.tokens.len() {
         let tok: CalcTok = p.tokens[p.pos]
         if tok is CalcTok.Plus || tok is CalcTok.Minus {
             p.pos = p.pos + 1
-            if parse_term(mut p) is .Some(rv) {
-                let delta = if rv.from_pct && !acc_pct { acc * rv.value } else { rv.value }
-                acc = if tok is CalcTok.Plus { acc + delta } else { acc - delta }
-                acc_pct = acc_pct && rv.from_pct
+            if parse_term(mut p) is .Some(rv) && calc_add_vals(p, acc, calc_relative_pct(acc, rv), tok is CalcTok.Minus) is .Some(sum) {
+                acc = sum
             } else {
                 ok = false
                 break ()
@@ -51,12 +49,12 @@ priv fn parse_expr_val(mut p: CalcParser) -> Option<CalcVal> {
         } else { break () }
     }
     p.depth = p.depth - 1
-    if ok { .Some(CalcVal { value: acc, from_pct: acc_pct }) } else { .None }
+    if ok { .Some(acc) } else { .None }
 }
 
 priv fn parse_expr(mut p: CalcParser) -> Option<f64> {
     let cv = parse_expr_val(mut p) ?? return .None
-    .Some(cv.value)
+    if cv.unit is .Some(_) { .None } else { .Some(cv.value) }
 }
 
 priv fn calc_is_postfix_pct(p: CalcParser, attached: bool) -> bool {
@@ -72,20 +70,19 @@ priv fn calc_is_postfix_pct(p: CalcParser, attached: bool) -> bool {
 
 priv fn parse_term(mut p: CalcParser) -> Option<CalcVal> {
     let first: CalcVal = parse_unary(mut p) ?? return .None
-    let acc: f64 = first.value
-    let prev_pct: bool = first.from_pct
+    let acc: CalcVal = first
     let ok: bool = true
     while p.pos < p.tokens.len() {
         let tok: CalcTok = p.tokens[p.pos]
         if tok is CalcTok.Of || tok is CalcTok.Off || tok is CalcTok.On {
-            if !prev_pct {
+            if !acc.from_pct {
                 ok = false
                 break ()
             }
             p.pos = p.pos + 1
             if parse_unary(mut p) is .Some(rv) {
-                acc = if tok is CalcTok.Off { rv.value * (1.0 - acc) } else if tok is CalcTok.On { rv.value * (1.0 + acc) } else { acc * rv.value }
-                prev_pct = if tok is CalcTok.Of { rv.from_pct } else { false }
+                let share = if tok is CalcTok.Off { 1.0 - acc.value } else if tok is CalcTok.On { 1.0 + acc.value } else { acc.value }
+                acc = CalcVal { value: rv.value * share, from_pct: tok is CalcTok.Of && rv.from_pct, unit: rv.unit }
             } else {
                 ok = false
                 break ()
@@ -93,27 +90,24 @@ priv fn parse_term(mut p: CalcParser) -> Option<CalcVal> {
         } else if tok is CalcTok.Mul || tok is CalcTok.Div || tok is CalcTok.Rem || tok is CalcTok.Mod { attached: _ } {
             p.pos = p.pos + 1
             if parse_unary(mut p) is .Some(rv) {
-                if tok is CalcTok.Mul {
-                    acc = acc * rv.value
-                } else if tok is CalcTok.Div {
-                    if rv.value == 0.0 {
+                if tok is CalcTok.Mul || tok is CalcTok.Div {
+                    if calc_mul_vals(mut p, acc, rv, tok is CalcTok.Div) is .Some(product) { acc = product } else {
                         ok = false
                         break ()
                     }
-                    acc = acc / rv.value
-                } else if rem_f64(acc, rv.value) is .Some(rm) { acc = rm }
-                else {
+                } else if acc.unit is .None && rv.unit is .None && rem_f64(acc.value, rv.value) is .Some(rm) {
+                    acc = CalcVal { value: rm, from_pct: false }
+                } else {
                     ok = false
                     break ()
                 }
-                prev_pct = false
             } else {
                 ok = false
                 break ()
             }
         } else { break () }
     }
-    if ok { .Some(CalcVal { value: acc, from_pct: prev_pct }) } else { .None }
+    if ok { .Some(acc) } else { .None }
 }
 
 priv fn parse_unary_next(mut p: CalcParser) -> Option<CalcVal> {
@@ -129,7 +123,13 @@ priv fn parse_unary(mut p: CalcParser) -> Option<CalcVal> {
     let tok: CalcTok = p.tokens[p.pos]
     if tok is CalcTok.Minus || tok is CalcTok.Plus {
         let v = parse_unary_next(mut p) ?? return .None
-        return .Some(CalcVal { value: if tok is CalcTok.Minus { -v.value } else { v.value }, from_pct: v.from_pct })
+        return .Some(CalcVal { value: if tok is CalcTok.Minus { -v.value } else { v.value }, from_pct: v.from_pct, unit: v.unit })
+    }
+    if tok is CalcTok.BitNot {
+        let v = parse_unary_next(mut p) ?? return .None
+        if v.unit is .Some(_) { return .None }
+        let bits = calc_bit_operand(v.value) ?? return .None
+        return .Some(CalcVal { value: (-bits - 1).to_f64(), from_pct: false })
     }
     if tok is CalcTok.Scale { kind: sc } {
         let v = parse_unary_next(mut p) ?? return .None
@@ -137,12 +137,11 @@ priv fn parse_unary(mut p: CalcParser) -> Option<CalcVal> {
             CalcScale.Half => v.value / 2.0, CalcScale.Quarter => v.value / 4.0,
             CalcScale.Third => v.value / 3.0, CalcScale.Double => v.value * 2.0, CalcScale.Triple => v.value * 3.0,
         }
-        return .Some(CalcVal { value: nv, from_pct: false })
+        return .Some(CalcVal { value: nv, from_pct: false, unit: v.unit })
     }
     if tok is CalcTok.Func { kind: fk } && (p.pos + 1 >= p.tokens.len() || !(p.tokens[p.pos + 1] is CalcTok.Open)) {
         let v = parse_unary_next(mut p) ?? return .None
-        let out = calc_apply_fn(fk, v.value) ?? return .None
-        return .Some(CalcVal { value: out, from_pct: false })
+        return calc_fn_val(fk, v)
     }
     parse_power(mut p)
 }
@@ -152,9 +151,7 @@ priv fn parse_power(mut p: CalcParser) -> Option<CalcVal> {
     if p.pos < p.tokens.len() && p.tokens[p.pos] is CalcTok.Pow {
         if p.depth >= MAX_CALC_DEPTH { return .None }
         let ev = parse_unary_next(mut p) ?? return .None
-        let out = pow_f64(base.value, ev.value)
-        if !is_finite_f64(out) { return .None }
-        return .Some(CalcVal { value: out, from_pct: false })
+        return calc_pow_vals(mut p, base, ev)
     }
     .Some(base)
 }
@@ -163,8 +160,16 @@ priv fn parse_postfix(mut p: CalcParser) -> Option<CalcVal> {
     let prim: CalcVal = parse_primary(mut p) ?? return .None
     let val: f64 = prim.value
     let from_pct: bool = prim.from_pct
+    let unit: Option<u64> = prim.unit
     while p.pos < p.tokens.len() {
         let tok: CalcTok = p.tokens[p.pos]
+        if tok is CalcTok.Unit { id } {
+            let sized = calc_take_unit(mut p, CalcVal { value: val, from_pct, unit }, id) ?? return .None
+            val = sized.value
+            unit = sized.unit
+            continue
+        }
+        if unit is .Some(_) { break () }
         if tok is CalcTok.Mod { attached: att } && calc_is_postfix_pct(p, att) {
             p.pos = p.pos + 1
             val = val / 100.0
@@ -181,9 +186,13 @@ priv fn parse_postfix(mut p: CalcParser) -> Option<CalcVal> {
             p.pos = p.pos + 1
             val = val * val * val
             from_pct = false
+        } else if tok is CalcTok.Degree {
+            p.pos = p.pos + 1
+            val = val * CALC_RAD_PER_DEG
+            from_pct = false
         } else { break () }
     }
-    .Some(CalcVal { value: val, from_pct })
+    .Some(CalcVal { value: val, from_pct, unit })
 }
 
 priv fn parse_primary(mut p: CalcParser) -> Option<CalcVal> {
@@ -199,28 +208,12 @@ priv fn parse_primary(mut p: CalcParser) -> Option<CalcVal> {
     }
     if tok is CalcTok.Func { kind: fk } && p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] is CalcTok.Open {
         p.pos = p.pos + 2
-        if fk is CalcFn.Min || fk is CalcFn.Max {
-            let best: f64 = parse_expr(mut p) ?? return .None
-            if !is_finite_f64(best) { return .None }
-            let count: u64 = 1
-            while p.pos < p.tokens.len() && p.tokens[p.pos] is CalcTok.Comma {
-                p.pos = p.pos + 1
-                let nxt: f64 = parse_expr(mut p) ?? return .None
-                if !is_finite_f64(nxt) { return .None }
-                best = if fk is CalcFn.Min { std.num.min(best, nxt) } else { std.num.max(best, nxt) }
-                count = count + 1
-            }
-            if count >= 2 && p.pos < p.tokens.len() && p.tokens[p.pos] is CalcTok.Close {
-                p.pos = p.pos + 1
-                return .Some(CalcVal { value: best, from_pct: false })
-            }
-            return .None
-        }
-        let arg: f64 = parse_expr(mut p) ?? return .None
+        if calc_fn_is_list(fk) { return calc_parse_list_call(mut p, fk) }
+        let arg = parse_expr_val(mut p) ?? return .None
+        if p.pos < p.tokens.len() && p.tokens[p.pos] is CalcTok.Comma { return if arg.unit is .None { calc_parse_pair_call(mut p, fk, arg.value) } else { .None } }
         if p.pos < p.tokens.len() && p.tokens[p.pos] is CalcTok.Close {
             p.pos = p.pos + 1
-            let out = calc_apply_fn(fk, arg) ?? return .None
-            return .Some(CalcVal { value: out, from_pct: false })
+            return calc_fn_val(fk, arg)
         }
         return .None
     }
@@ -240,7 +233,7 @@ priv fn calc_eval_sub(s: str, allow_bare: bool) -> Option<CalcVal> {
     if sub.len() == 0 || calc_looks_like_date(sub) { return .None }
     let tokens = tokenize(sub) ?? return .None
     if !allow_bare && is_bare_tokens(tokens) { return .None }
-    let parser = CalcParser { tokens, pos: 0, depth: 0 }
+    let parser = CalcParser { tokens, pos: 0, depth: 0, units: [] }
     let cv = parse_expr_val(mut parser) ?? return .None
     if parser.pos == parser.tokens.len() && is_finite_f64(cv.value) { .Some(cv) } else { .None }
 }
@@ -384,6 +377,9 @@ priv fn calc_eval_special(trimmed: str) -> Option<CalcAnswer> {
             return .Some(CalcAnswer { expr: trimmed.clone(), formatted: "$sign${format_calc_number(pct)}%", raw_value: pct })
         }
     }
+    if calc_eval_list_phrase(sq) is .Some(v) {
+        return .Some(CalcAnswer { expr: trimmed.clone(), formatted: format_calc_number(v), raw_value: v })
+    }
     let is_inc = std.text.starts_with(sq, "increase ")
     let is_dec = !is_inc && std.text.starts_with(sq, "decrease ")
     if is_inc || is_dec {
@@ -432,11 +428,15 @@ priv fn format_calc_number(v: f64) -> str {
 
 /// Evaluate an inline calculator query; returns None for bare numbers or invalid input.
 priv fn eval_calc(query: str) -> Option<CalcAnswer> {
-    if !has_calc_op(query) { return .None }
     let trimmed: str = std.text.trim(query)
+    if !has_calc_op(query) { return .None }
     if calc_looks_like_date(trimmed) { return .None }
     if calc_eval_special(trimmed) is .Some(ans) { return .Some(ans) }
     if parse_f64(trimmed) is .Some(_) { return .None }
-    let cv = calc_eval_sub(trimmed, false) ?? return .None
-    .Some(CalcAnswer { expr: trimmed, formatted: format_calc_number(cv.value), raw_value: cv.value })
+    if calc_eval_compare(trimmed) is .Some(holds) {
+        return .Some(CalcAnswer { expr: trimmed, formatted: if holds { "true" } else { "false" }, raw_value: if holds { 1.0 } else { 0.0 } })
+    }
+    if find_byte_at(trimmed, '$', 0) is .Some(_) && eval_typed(trimmed, RateTable.offline()) is .Some(_) { return .None }
+    let v = if calc_eval_sub(trimmed, false) is .Some(cv) { cv.value } else { calc_eval_unfinished(trimmed) ?? return .None }
+    .Some(CalcAnswer { expr: trimmed, formatted: format_calc_number(v), raw_value: v })
 }

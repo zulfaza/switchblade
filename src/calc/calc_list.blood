@@ -1,0 +1,164 @@
+/// List functions for the calculator: `average(4, 8)`, `gcd(12, 18)` and their spoken form
+/// `median of 3, 1 and 2`.
+namespace switchblade
+
+/// Spoken list names, matched before ` of `.
+priv const CALC_LIST_PHRASES: [(str, CalcFn); 19] = [
+    ("average", CalcFn.Average), ("avg", CalcFn.Average), ("mean", CalcFn.Average),
+    ("median", CalcFn.Median), ("sum", CalcFn.Sum), ("total", CalcFn.Sum),
+    ("standard deviation", CalcFn.Stddev), ("deviation", CalcFn.Stddev), ("stddev", CalcFn.Stddev),
+    ("gcd", CalcFn.Gcd), ("gcf", CalcFn.Gcd), ("hcf", CalcFn.Gcd), ("greatest common divisor", CalcFn.Gcd),
+    ("lcm", CalcFn.Lcm), ("lowest common multiple", CalcFn.Lcm), ("least common multiple", CalcFn.Lcm),
+    ("min", CalcFn.Min), ("max", CalcFn.Max), ("maximum", CalcFn.Max),
+]
+
+@budget(max_heap_allocs: 0)
+priv fn calc_list_fn_from_word(w: str) -> Option<CalcFn> {
+    if w.eq_ignore_ascii_case("average") || w.eq_ignore_ascii_case("avg") || w.eq_ignore_ascii_case("mean") { .Some(CalcFn.Average) }
+    else if w.eq_ignore_ascii_case("median") { .Some(CalcFn.Median) }
+    else if w.eq_ignore_ascii_case("sum") { .Some(CalcFn.Sum) }
+    else if w.eq_ignore_ascii_case("stddev") || w.eq_ignore_ascii_case("stdev") { .Some(CalcFn.Stddev) }
+    else if w.eq_ignore_ascii_case("gcd") || w.eq_ignore_ascii_case("gcf") || w.eq_ignore_ascii_case("hcf") { .Some(CalcFn.Gcd) }
+    else if w.eq_ignore_ascii_case("lcm") { .Some(CalcFn.Lcm) }
+    else if w.eq_ignore_ascii_case("hypot") { .Some(CalcFn.Hypot) }
+    else if w.eq_ignore_ascii_case("atan2") { .Some(CalcFn.Atan2) }
+    else if w.eq_ignore_ascii_case("pow") { .Some(CalcFn.PowOf) }
+    else if w.eq_ignore_ascii_case("root") { .Some(CalcFn.RootOf) }
+    else { .None }
+}
+
+/// Whether `kind` takes a comma-separated list instead of one argument.
+@budget(max_heap_allocs: 0)
+priv fn calc_fn_is_list(kind: CalcFn) -> bool {
+    match kind {
+        CalcFn.Min | CalcFn.Max | CalcFn.Sum | CalcFn.Average | CalcFn.Median | CalcFn.Stddev | CalcFn.Gcd | CalcFn.Lcm
+        | CalcFn.Hypot | CalcFn.Atan2 | CalcFn.PowOf | CalcFn.RootOf => true,
+        _ => false,
+    }
+}
+
+/// The magnitude of an exact integer, or `.None` for a fraction or one past 2^53 - 1.
+@budget(max_heap_allocs: 0)
+priv fn calc_safe_int(v: f64) -> Option<u64> {
+    if !is_finite_f64(v) || v != trunc_f64(v) || v.abs() > CALC_MAX_SAFE_INT_F64 { return .None }
+    .Some(v.abs().to_u64())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calc_gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y > 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+priv fn calc_fold_integers(kind: CalcFn, values: Vec<f64>) -> Option<f64> {
+    let acc = calc_safe_int(values[0]) ?? return .None
+    for i in 1..values.len() {
+        let n = calc_safe_int(values[i]) ?? return .None
+        let g = calc_gcd_u64(acc, n)
+        if kind is CalcFn.Gcd { acc = g } else {
+            if g == 0 { return .None }
+            let multiple = (acc / g).to_f64() * n.to_f64()
+            acc = calc_safe_int(multiple) ?? return .None
+        }
+    }
+    .Some(acc.to_f64())
+}
+
+priv fn calc_median(values: Vec<f64>) -> f64 {
+    let sorted = values.clone()
+    sorted.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let mid = sorted.len() / 2
+    if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2.0 }
+}
+
+/// Apply a list function to two or more finite values. `Stddev` is the sample deviation.
+priv fn calc_apply_list(kind: CalcFn, values: Vec<f64>) -> Option<f64> {
+    if values.len() < 2 { return .None }
+    let sum: f64 = 0.0
+    for v in values { sum = sum + v }
+    let count = values.len().to_f64()
+    let out: f64 = match kind {
+        CalcFn.Min => {
+            let best = values[0]
+            for v in values { best = std.num.min(best, v) }
+            best
+        },
+        CalcFn.Max => {
+            let best = values[0]
+            for v in values { best = std.num.max(best, v) }
+            best
+        },
+        CalcFn.Sum => sum,
+        CalcFn.Average => sum / count,
+        CalcFn.Median => calc_median(values),
+        CalcFn.Stddev => {
+            let squares: f64 = 0.0
+            for v in values { squares = squares + (v - sum / count) * (v - sum / count) }
+            (squares / (count - 1.0)).sqrt()
+        },
+        CalcFn.Gcd | CalcFn.Lcm => return calc_fold_integers(kind, values),
+        CalcFn.Hypot => {
+            let length: f64 = 0.0
+            for v in values { length = std.f64.hypot(length, v) }
+            length
+        },
+        CalcFn.Atan2 | CalcFn.PowOf | CalcFn.RootOf => return if values.len() == 2 { calc_apply_pair(kind, values[0], values[1]) } else { .None },
+        _ => return .None,
+    }
+    if is_finite_f64(out) { .Some(out) } else { .None }
+}
+
+/// The arguments of a list function and its closing parenthesis, with `p` just past the opening one.
+priv fn calc_parse_list_call(mut p: CalcParser, kind: CalcFn) -> Option<CalcVal> {
+    let values: Vec<f64> = []
+    loop {
+        let v = parse_expr(mut p) ?? return .None
+        if !is_finite_f64(v) || p.pos >= p.tokens.len() { return .None }
+        values.push(v)
+        let tok = p.tokens[p.pos]
+        p.pos = p.pos + 1
+        if tok is CalcTok.Close { break }
+        if !(tok is CalcTok.Comma) { return .None }
+    }
+    let out = calc_apply_list(kind, values) ?? return .None
+    .Some(CalcVal { value: out, from_pct: false })
+}
+
+/// Evaluate `part`, or each piece between its commas when it is a tight list such as `10,20`.
+priv fn calc_push_list_values(mut out: Vec<f64>, part: str) -> bool {
+    if calc_eval_sub(part, true) is .Some(cv) {
+        out.push(cv.value)
+        return true
+    }
+    if !part.contains(",") { return false }
+    for piece in std.text.split(part, ",") {
+        let cv = calc_eval_sub(piece, true) ?? return false
+        out.push(cv.value)
+    }
+    true
+}
+
+/// `median of 3, 1 and 2`: a list name, ` of `, then two or more values between commas and `and`.
+priv fn calc_eval_list_phrase(sq: str) -> Option<f64> {
+    let q = dt_suffix(sq, "the ") ?? sq.clone()
+    let of_at = std.text.find_sub_in(q, 0, q.len(), " of ") ?? return .None
+    for item in CALC_LIST_PHRASES {
+        if q[0..of_at] != item.0 { continue }
+        let values: Vec<f64> = []
+        let tail = q[(of_at + 4)..q.len()].clone()
+        let list = std.text.replace(tail, ", and ", ", ")
+        for clause in std.text.split(list, " and ") {
+            for part in std.text.split(clause, ", ") {
+                if !calc_push_list_values(mut values, part) { return .None }
+            }
+        }
+        return calc_apply_list(item.1, values)
+    }
+    .None
+}

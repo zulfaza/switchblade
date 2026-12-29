@@ -222,17 +222,24 @@ static void test_nsevent_cmd_modifier_query(void) {
     if (!base.length) base = [ev charactersByApplyingModifiers:0];
     assert(base.length > 0);
     assert(translate_mods(ev.modifierFlags) == (UI_MOD_CMD | UI_MOD_SHIFT));
-    assert(ui_key_event_mods(ev) == (UI_MOD_CMD | UI_MOD_SHIFT));
 }
 
-static void test_held_key_carries_repeat(void) {
-    const unsigned short keys[] = { kVK_Return, kVK_DownArrow, kVK_ANSI_A };
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-        NSEvent *held = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
-            modifierFlags:NSEventModifierFlagShift timestamp:0 windowNumber:0 context:nil
-            characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:YES keyCode:keys[i]];
-        assert(ui_key_event_mods(held) == (UI_MOD_SHIFT | UI_MOD_REPEAT));
-    }
+static void test_key_event_repeat_mods(void) {
+    assert(UI_MOD_REPEAT == 16u);
+    NSString *del = @"\x7f";
+    NSEvent *fresh = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+        characters:del charactersIgnoringModifiers:del isARepeat:NO keyCode:kVK_Delete];
+    NSEvent *held = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+        characters:del charactersIgnoringModifiers:del isARepeat:YES keyCode:kVK_Delete];
+    NSEvent *held_cmd = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:0 context:nil
+        characters:del charactersIgnoringModifiers:del isARepeat:YES keyCode:kVK_Delete];
+    assert(ui_key_event_mods(fresh) == 0u);
+    assert(ui_key_event_mods(held) == UI_MOD_REPEAT);
+    assert(ui_key_event_mods(held_cmd) == (UI_MOD_CMD | UI_MOD_REPEAT));
+    assert(translate_mods(held.modifierFlags) == 0u);
 }
 
 int main(void) {
@@ -246,7 +253,7 @@ int main(void) {
         test_ansi_fallback_and_current();
         test_input_source_key_routing();
         test_nsevent_cmd_modifier_query();
-        test_held_key_carries_repeat();
+        test_key_event_repeat_mods();
         printf("keys_mac_test=ok\n");
     }
     return 0;

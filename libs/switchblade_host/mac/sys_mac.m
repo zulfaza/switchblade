@@ -585,7 +585,7 @@ static void collect_app_bundles(
 
 static uint64_t scan_app_roots(
     NSString *coreServices, NSArray<NSArray *> *roots,
-    NSSet<NSString *> *extraApps, BOOL recordSeen,
+    NSSet<NSString *> *extraApps, BOOL recordSeen, BOOL saveCache,
     const uint8_t *cache_path, uint64_t cache_len, uint64_t ignore_cache,
     uint8_t *buf, uint64_t cap,
     Gui2AppPathCb changed, void *changed_ctx
@@ -692,7 +692,7 @@ static uint64_t scan_app_roots(
             }
         }
 
-        if (cacheDirty && cachePathStr.length > 0) {
+        if (saveCache && cacheDirty && cachePathStr.length > 0) {
             NSData *cdata = g2_utf8_data_lossy(newCacheTsv);
             if (cdata) {
                 switchblade_mac_write_private_file(cache_path, cache_len, (const uint8_t *)cdata.bytes, (uint64_t)cdata.length);
@@ -705,45 +705,46 @@ static uint64_t scan_app_roots(
 
 // Full catalog scan. ignore_cache rescans every bundle (a manual reload); changed receives the
 // canonical path of every bundle whose fingerprint changed and of every bundle that disappeared.
+// user_folders also reads the user's app folders, which can sit on a slow volume: background queue only.
 uint64_t gui2_sys_scan_apps_ex(
-    const uint8_t *cache_path, uint64_t cache_len, uint64_t ignore_cache,
+    const uint8_t *cache_path, uint64_t cache_len, uint64_t ignore_cache, bool user_folders,
     uint8_t *buf, uint64_t cap,
     Gui2AppPathCb changed, void *changed_ctx
 ) {
     @autoreleasepool {
         NSString *coreServices = @"/System/Library/CoreServices";
-        NSArray<NSArray *> *roots = @[
+        NSMutableArray<NSArray *> *roots = [@[
             @[@"/Applications", @(3)],
             @[@"/System/Applications", @(2)],
             @[@"/System/Applications/Utilities", @(2)],
             @[[coreServices stringByAppendingPathComponent:@"Applications"], @(1)],
             @[[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"], @(1)],
-        ];
+        ] mutableCopy];
+        NSArray<NSString *> *folders = gui2_sys_app_folders();
+        if (user_folders) for (NSString *folder in folders) [roots addObject:@[folder, @(1)]];
+        BOOL saveCache = user_folders || folders.count == 0;
         NSSet<NSString *> *unusedPaths = nil;
         NSSet<NSString *> *unusedBids = nil;
         NSSet<NSString *> *extraRunning = nil;
         running_apps_sets(&unusedPaths, &unusedBids, &extraRunning);
-        return scan_app_roots(coreServices, roots, extraRunning, YES, cache_path, cache_len, ignore_cache, buf, cap, changed, changed_ctx);
+        return scan_app_roots(coreServices, roots, extraRunning, YES, saveCache, cache_path, cache_len, ignore_cache, buf, cap, changed, changed_ctx);
     }
 }
 
 uint64_t switchblade_mac_scan_apps(const uint8_t *cache_path, uint64_t cache_len, uint8_t *buf, uint64_t cap) {
     // Main thread only: this keeps NSWorkspace off the background scanner queue.
     gui2_sys_running_apps_refresh();
-    return gui2_sys_scan_apps_ex(cache_path, cache_len, 0, buf, cap, NULL, NULL);
+    return gui2_sys_scan_apps_ex(cache_path, cache_len, 0, false, buf, cap, NULL, NULL);
 }
 
-uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
-    if (!path || path_len == 0 || path_len >= 1024) return 0;
-    @autoreleasepool {
-        NSString *pstr = g2_ns_from_utf8(path, path_len);
-        if (!pstr) return 0;
-        NSURL *url = [NSURL fileURLWithPath:pstr];
-        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
-        cfg.activates = YES;
-        [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:cfg completionHandler:nil];
-        return 1;
+NSSet<NSString *> *gui2_sys_listed_app_paths(void) {
+    NSMutableSet<NSString *> *listed = [NSMutableSet set];
+    if (running_apps_lock == nil) return listed;
+    @synchronized (running_apps_lock) {
+        if (g_last_scanned_canon) [listed unionSet:g_last_scanned_canon];
+        if (g_last_extra_canon) [listed minusSet:g_last_extra_canon];
     }
+    return listed;
 }
 
 uint64_t switchblade_mac_should_reduce_motion(void) {
@@ -763,5 +764,22 @@ uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap) {
         int n = snprintf((char *)buf, (size_t)cap, "%s\t%s", pref, rc ? rc : "");
         if (n <= 0) return 0;
         return (uint64_t)n < cap ? (uint64_t)n : cap - 1;
+    }
+}
+
+// Language & Region number marks and currency: DECIMAL<TAB>GROUP<TAB>SECOND_GROUP_SIZE<TAB>CURRENCY.
+uint64_t switchblade_mac_number_region(uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0) return 0;
+    @autoreleasepool {
+        NSNumberFormatter *f = [[NSNumberFormatter alloc] init];
+        f.locale = [NSLocale currentLocale];
+        f.numberStyle = NSNumberFormatterDecimalStyle;
+        NSString *group = f.usesGroupingSeparator ? f.groupingSeparator : @"";
+        NSString *line = [NSString stringWithFormat:@"%@\t%@\t%lu\t%@", f.decimalSeparator, group, (unsigned long)f.secondaryGroupingSize, f.currencyCode ?: @""];
+        const char *utf8 = [line UTF8String];
+        size_t n = utf8 ? strlen(utf8) : 0;
+        if (n == 0 || n >= cap) return 0;
+        memcpy(buf, utf8, n);
+        return (uint64_t)n;
     }
 }

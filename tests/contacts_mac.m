@@ -7,21 +7,29 @@
 uint64_t switchblade_desktop_live_host(uint64_t host) { (void)host; assert(false); }
 void switchblade_desktop_notify_host(uint64_t host, int32_t menu) { assert(!host && menu == SWITCHBLADE_MENU_CONTACTS_READY); }
 uint64_t desktop_open_pref_pane(NSString *spec) { (void)spec; assert(false); }
-uint64_t blood_mac_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
+uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)kind; (void)mods; (void)a; (void)b;
     return 1;
 }
 
 static int uploads, releases;
-uint64_t blood_mac_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t len, uint64_t w, uint64_t h) {
+uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t len, uint64_t w, uint64_t h) {
     assert(host && rgba && len == w * h * 4);
     uploads++;
     return image;
 }
-uint64_t blood_mac_image_release(uint64_t host, uint64_t image) {
+uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
     assert(host && image);
     releases++;
     return 1;
+}
+
+static void finish_inflight_thumb(SwitchbladeThumbCache *tc, uint64_t key) {
+    pthread_mutex_lock(&tc->mu);
+    bool queued = mark_inflight_locked(tc, key, 0);
+    pthread_mutex_unlock(&tc->mu);
+    assert(queued);
+    commit_ready_thumb(tc, key, 0, 1, 1, calloc(1, 4));
 }
 
 static void cards(void) {
@@ -74,19 +82,20 @@ static void snapshots(void) {
     uint64_t old = a * CONTACTS_MAX_CARDS;
     assert([contact_photo_identifier(old, &access) isEqual:@"first"] && access == ContactsGranted);
     uint64_t key = CONTACT_KEY | old;
-    commit_ready_thumb(tc, key, 0, 1, 1, calloc(1, 4));
+    finish_inflight_thumb(tc, key);
     switchblade_thumbs_sync(tc);
     assert(uploads == 1 && !releases);
-    commit_ready_thumb(tc, key + 1, 0, 1, 1, calloc(1, 4));
+    finish_inflight_thumb(tc, key + 1);
+    assert(tc->ready_count == 1);
     uint64_t b = contacts_begin_snapshot();
     store_contacts_tsv(@"STATUS\tlimited\n", b, 0, @[@"second"], ContactsLimited);
     store_contacts_tsv(@"STATUS\tok\n", a, 0, @[@"first"], ContactsGranted);
     assert(!contact_photo_identifier(old, &access));
     assert([contact_photo_identifier(b * CONTACTS_MAX_CARDS, &access) isEqual:@"second"] && access == ContactsLimited);
     assert(!contact_photo_identifier(b * CONTACTS_MAX_CARDS + 1, &access));
-    commit_ready_thumb(tc, key, 0, 1, 1, calloc(1, 4));
+    finish_inflight_thumb(tc, key);
     switchblade_thumbs_sync(tc);
-    assert(!tc->ready_count && releases == 1 && uploads == 1);
+    assert(!tc->ready_count && !tc->inflight_count && releases == 1 && uploads == 1);
     store_contacts_tsv(@"STATUS\tdenied\n", contacts_begin_snapshot(), 0, nil, ContactsDenied);
     assert(!contact_photo_identifier(b * CONTACTS_MAX_CARDS, &access));
     assert(!switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_CONTACT, (const uint8_t *)"bad", 3, 336, 336, 0, 2));
