@@ -29,6 +29,22 @@ uint64_t switchblade_mac_import_review(uint64_t host, const uint8_t *text, uint6
     return 0u;
 }
 
+uint64_t switchblade_mac_calendar_list(uint64_t host, uint32_t req_id, uint64_t ask) {
+    (void)host; (void)req_id; (void)ask;
+    return 0u;
+}
+
+uint64_t switchblade_mac_calendar_events(uint64_t host, uint32_t req_id, uint64_t ask, int64_t from_s, int64_t to_s,
+                                         uint64_t limit, const uint8_t *ids, uint64_t ids_len) {
+    (void)host; (void)req_id; (void)ask; (void)from_s; (void)to_s; (void)limit; (void)ids; (void)ids_len;
+    return 0u;
+}
+
+uint64_t switchblade_mac_calendar_take(uint32_t req_id, uint8_t *buf, uint64_t cap) {
+    (void)req_id; (void)buf; (void)cap;
+    return 0u;
+}
+
 uint64_t switchblade_mac_open_dialog_status(uint64_t host) {
     (void)host;
     return 0u;

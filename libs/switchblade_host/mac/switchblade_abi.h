@@ -162,6 +162,8 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 // The system switched between Dark and Light Mode: b is 1 for Dark, 0 for Light.
 #define SWITCHBLADE_MENU_APPEARANCE_CHANGED 334
 #define SWITCHBLADE_MENU_AUDIO_READY        335
+// A plugin calendar read finished: b is the request id for switchblade_mac_calendar_take.
+#define SWITCHBLADE_MENU_CALENDAR_READ_DONE 336
 #define SWITCHBLADE_MENU_CONTEXT_READY      401
 #define SWITCHBLADE_MENU_EMOJI_SEMANTIC_READY 411
 // A scheduled paste returns a ticket (>1). Event b is +ticket for dispatch or -ticket for cancellation.
@@ -393,6 +395,11 @@ uint64_t switchblade_mac_image_to_png(uint64_t host, uint64_t req_id, const uint
 uint64_t switchblade_mac_schedule_request(uint64_t host, uint64_t days, uint64_t ask_perm);
 uint64_t switchblade_mac_schedule_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_schedule_create(uint64_t host, const uint8_t *title, uint64_t title_len, int64_t year, uint64_t month, uint64_t day, uint64_t hour, uint64_t minute, uint64_t duration_min, uint64_t recur_packed);
+// Plugin calendar reads (macOS; other hosts return 0, unavailable). The answer is TSV with a STATUS row
+// (ok, prompt or denied), CAL or EV rows and a last TRUNCATED row when a limit cut the list.
+uint64_t switchblade_mac_calendar_list(uint64_t host, uint32_t req_id, uint64_t ask);
+uint64_t switchblade_mac_calendar_events(uint64_t host, uint32_t req_id, uint64_t ask, int64_t from_s, int64_t to_s, uint64_t limit, const uint8_t *ids, uint64_t ids_len);
+uint64_t switchblade_mac_calendar_take(uint32_t req_id, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_open_calendar_settings(void);
 uint64_t switchblade_mac_open_calendar_app(void);
 uint64_t switchblade_mac_contacts_request(uint64_t host, uint64_t ask_perm);

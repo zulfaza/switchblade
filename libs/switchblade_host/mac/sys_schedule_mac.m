@@ -205,6 +205,18 @@ static bool switchblade_schedule_append_row(NSMutableString *out, size_t *out_by
     return true;
 }
 
+static bool switchblade_calendar_rgb(EKCalendar *cal, uint8_t *r, uint8_t *g, uint8_t *b) {
+    return cal && cal.CGColor && g2_nscolor_to_srgb_u8([NSColor colorWithCGColor:cal.CGColor], r, g, b);
+}
+
+static long long switchblade_calendar_utc_offset(NSDate *date) {
+    time_t t = (time_t)llround(date.timeIntervalSince1970);
+    struct tm local;
+    return localtime_r(&t, &local)
+        ? (long long)local.tm_gmtoff
+        : (long long)[[NSTimeZone localTimeZone] secondsFromGMTForDate:date];
+}
+
 static void fetch_eventkit_events(EKEventStore *store, uint64_t days, uint64_t mySeq, uint64_t host) {
     NSDate *start = nil;
     NSDate *end = nil;
@@ -231,21 +243,12 @@ static void fetch_eventkit_events(EKEventStore *store, uint64_t days, uint64_t m
         int cr = 96, cg = 165, cb_c = 250;
         NSString *calHex = @"";
         uint8_t r8 = 0, g8 = 0, b8 = 0;
-        if (ev.calendar && ev.calendar.CGColor &&
-            g2_nscolor_to_srgb_u8([NSColor colorWithCGColor:ev.calendar.CGColor], &r8, &g8, &b8)) {
+        if (switchblade_calendar_rgb(ev.calendar, &r8, &g8, &b8)) {
             cr = (int)r8; cg = (int)g8; cb_c = (int)b8;
             calHex = [NSString stringWithFormat:@"%02x%02x%02x", cr, cg, cb_c];
         }
-        NSTimeZone *localTz = [NSTimeZone localTimeZone];
-        time_t s_time = (time_t)s_ep;
-        time_t e_time = (time_t)e_ep;
-        struct tm s_tm, e_tm;
-        long long s_tz = localtime_r(&s_time, &s_tm)
-            ? (long long)s_tm.tm_gmtoff
-            : (long long)[localTz secondsFromGMTForDate:ev.startDate];
-        long long e_tz = localtime_r(&e_time, &e_tm)
-            ? (long long)e_tm.tm_gmtoff
-            : (long long)[localTz secondsFromGMTForDate:(ev.endDate ?: ev.startDate)];
+        long long s_tz = switchblade_calendar_utc_offset(ev.startDate);
+        long long e_tz = switchblade_calendar_utc_offset(ev.endDate ?: ev.startDate);
         if (!switchblade_schedule_append_row(out, &outBytes, sizeof(g_sched_buf), seen, &count,
                 s_ep, e_ep, ev.isAllDay, cr, cg, cb_c, calHex,
                 ev.calendar.title, ev.title, ev.location,
@@ -385,6 +388,189 @@ uint64_t switchblade_mac_schedule_request(uint64_t host, uint64_t days, uint64_t
 uint64_t switchblade_mac_schedule_read(uint64_t host, uint8_t *buf, uint64_t cap) {
     (void)host;
     return g2_tsv_slot_read(&g_sched_slot, buf, cap, false);
+}
+
+// -----------------------------------------------------------------------------
+// Plugin calendar reads: one answer per request id, taken once
+// -----------------------------------------------------------------------------
+
+#define SB_CAL_READ_MAX_BYTES 262144u
+
+typedef struct {
+    NSString *cal_id, *title, *location, *url, *notes, *status, *response;
+    long long start_s, end_s, start_offset_s, end_offset_s;
+    bool all_day;
+} SwitchbladeCalendarEventRow;
+
+static NSMutableDictionary<NSNumber *, NSString *> *switchblade_calendar_answers(void) {
+    static NSMutableDictionary<NSNumber *, NSString *> *answers;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        answers = [NSMutableDictionary dictionary];
+    });
+    return answers;
+}
+
+static void switchblade_calendar_answer(uint64_t h, uint32_t req_id, NSString *tsv) {
+    NSMutableDictionary<NSNumber *, NSString *> *answers = switchblade_calendar_answers();
+    @synchronized (answers) {
+        answers[@(req_id)] = [tsv copy];
+    }
+    switchblade_desktop_notify_b(h, SWITCHBLADE_MENU_CALENDAR_READ_DONE, (int32_t)req_id);
+}
+
+/// Appends `row` when it fits; otherwise appends the `TRUNCATED` mark, for which room is reserved.
+static bool switchblade_calendar_append(NSMutableString *out, NSString *row) {
+    static NSString *const kMark = @"TRUNCATED\t1\n";
+    NSUInteger used = [out lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (used + [row lengthOfBytesUsingEncoding:NSUTF8StringEncoding] + kMark.length >= SB_CAL_READ_MAX_BYTES) {
+        [out appendString:kMark];
+        return false;
+    }
+    [out appendString:row];
+    return true;
+}
+
+static NSString *switchblade_calendar_status_name(EKEventStatus status) {
+    switch (status) {
+        case EKEventStatusConfirmed: return @"confirmed";
+        case EKEventStatusTentative: return @"tentative";
+        case EKEventStatusCanceled: return @"cancelled";
+        case EKEventStatusNone: break;
+    }
+    return @"unset";
+}
+
+static NSString *switchblade_calendar_response_name(EKParticipantStatus status) {
+    switch (status) {
+        case EKParticipantStatusAccepted:
+        case EKParticipantStatusCompleted:
+        case EKParticipantStatusInProcess: return @"accepted";
+        case EKParticipantStatusDeclined:
+        case EKParticipantStatusDelegated: return @"declined";
+        case EKParticipantStatusTentative: return @"tentative";
+        case EKParticipantStatusUnknown:
+        case EKParticipantStatusPending: break;
+    }
+    return @"pending";
+}
+
+static NSString *switchblade_calendar_my_response(EKEvent *ev) {
+    for (EKParticipant *who in ev.attendees) {
+        if (who.isCurrentUser) return switchblade_calendar_response_name(who.participantStatus);
+    }
+    return @"none";
+}
+
+static NSString *switchblade_calendar_event_row(SwitchbladeCalendarEventRow r) {
+    NSString *link = switchblade_schedule_extract_meeting_url(r.url)
+        ?: switchblade_schedule_extract_meeting_url(r.location)
+        ?: switchblade_schedule_extract_meeting_url(r.notes);
+    return [NSString stringWithFormat:@"EV\t%@\t%@\t%lld\t%lld\t%lld\t%lld\t%d\t%@\t%@\t%@\t%@\n",
+        g2_tsv_field_ns(r.cal_id ?: @"", 256), g2_tsv_field_ns(r.title ?: @"", 512),
+        r.start_s, r.end_s, r.start_offset_s, r.end_offset_s, r.all_day ? 1 : 0,
+        g2_tsv_field_ns(r.location ?: @"", 512), g2_tsv_field_ns(link ?: @"", SB_SCHED_URL_MAX_BYTES),
+        r.status, r.response];
+}
+
+static NSString *switchblade_calendar_list_tsv(EKEventStore *store) {
+    NSMutableString *out = [NSMutableString stringWithString:@"STATUS\tok\n"];
+    for (EKCalendar *cal in [store calendarsForEntityType:EKEntityTypeEvent]) {
+        uint8_t r = 0, g = 0, b = 0;
+        NSString *hex = switchblade_calendar_rgb(cal, &r, &g, &b)
+            ? [NSString stringWithFormat:@"%02x%02x%02x", r, g, b] : @"";
+        NSString *row = [NSString stringWithFormat:@"CAL\t%@\t%@\t%@\t%@\n",
+            g2_tsv_field_ns(cal.calendarIdentifier ?: @"", 256), g2_tsv_field_ns(cal.title ?: @"", 256),
+            g2_tsv_field_ns(cal.source.title ?: @"", 256), hex];
+        if (!switchblade_calendar_append(out, row)) break;
+    }
+    return out;
+}
+
+static NSString *switchblade_calendar_events_tsv(EKEventStore *store, NSDate *from, NSDate *to,
+    uint64_t limit, NSArray<NSString *> *ids) {
+    NSMutableString *out = [NSMutableString stringWithString:@"STATUS\tok\n"];
+    NSMutableArray<EKCalendar *> *only = nil;
+    if (ids.count > 0) {
+        only = [NSMutableArray array];
+        for (EKCalendar *cal in [store calendarsForEntityType:EKEntityTypeEvent]) {
+            if ([ids containsObject:cal.calendarIdentifier]) [only addObject:cal];
+        }
+        if (only.count == 0) return out;
+    }
+    NSPredicate *pred = [store predicateForEventsWithStartDate:from endDate:to calendars:only];
+    NSArray<EKEvent *> *events = [[store eventsMatchingPredicate:pred]
+        sortedArrayUsingSelector:@selector(compareStartDateWithEvent:)];
+    uint64_t count = 0;
+    for (EKEvent *ev in events) {
+        if (count >= limit) {
+            [out appendString:@"TRUNCATED\t1\n"];
+            break;
+        }
+        NSDate *end = ev.endDate ?: ev.startDate;
+        NSString *row = switchblade_calendar_event_row((SwitchbladeCalendarEventRow){
+            .cal_id = ev.calendar.calendarIdentifier, .title = ev.title, .location = ev.location,
+            .url = ev.URL.absoluteString, .notes = ev.notes,
+            .status = switchblade_calendar_status_name(ev.status),
+            .response = switchblade_calendar_my_response(ev),
+            .start_s = llround(ev.startDate.timeIntervalSince1970), .end_s = llround(end.timeIntervalSince1970),
+            .start_offset_s = switchblade_calendar_utc_offset(ev.startDate),
+            .end_offset_s = switchblade_calendar_utc_offset(end),
+            .all_day = ev.isAllDay,
+        });
+        if (!switchblade_calendar_append(out, row)) break;
+        count++;
+    }
+    return out;
+}
+
+static uint64_t switchblade_calendar_read(uint64_t host, uint32_t req_id, uint64_t ask, NSString *(^read)(EKEventStore *store)) {
+    uint64_t h = switchblade_desktop_live_host(host);
+    if (!h) return 0;
+    switchblade_calendar_with_access(h, ask != 0uLL, ^(EKEventStore *store) {
+        switchblade_calendar_answer(h, req_id, read(store));
+    }, ^(bool undetermined) {
+        switchblade_calendar_answer(h, req_id, undetermined ? @"STATUS\tprompt\n" : @"STATUS\tdenied\n");
+    });
+    return 1;
+}
+
+uint64_t switchblade_mac_calendar_list(uint64_t host, uint32_t req_id, uint64_t ask) {
+    return switchblade_calendar_read(host, req_id, ask, ^(EKEventStore *store) {
+        return switchblade_calendar_list_tsv(store);
+    });
+}
+
+uint64_t switchblade_mac_calendar_events(uint64_t host, uint32_t req_id, uint64_t ask, int64_t from_s, int64_t to_s,
+    uint64_t limit, const uint8_t *ids, uint64_t ids_len) {
+    @autoreleasepool {
+        NSArray<NSString *> *only = @[];
+        if (ids && ids_len > 0) {
+            NSString *joined = [[NSString alloc] initWithBytes:ids length:(NSUInteger)ids_len encoding:NSUTF8StringEncoding];
+            if (!joined) return 0;
+            only = [joined componentsSeparatedByString:@"\n"];
+        }
+        NSDate *from = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)from_s];
+        NSDate *to = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)to_s];
+        return switchblade_calendar_read(host, req_id, ask, ^(EKEventStore *store) {
+            return switchblade_calendar_events_tsv(store, from, to, limit, only);
+        });
+    }
+}
+
+uint64_t switchblade_mac_calendar_take(uint32_t req_id, uint8_t *buf, uint64_t cap) {
+    @autoreleasepool {
+        NSMutableDictionary<NSNumber *, NSString *> *answers = switchblade_calendar_answers();
+        NSString *tsv = nil;
+        @synchronized (answers) {
+            tsv = answers[@(req_id)];
+            [answers removeObjectForKey:@(req_id)];
+        }
+        NSData *bytes = [tsv dataUsingEncoding:NSUTF8StringEncoding];
+        if (!buf || bytes.length == 0 || bytes.length > cap) return 0;
+        memcpy(buf, bytes.bytes, bytes.length);
+        return bytes.length;
+    }
 }
 
 uint64_t switchblade_mac_permissions_status(void) {

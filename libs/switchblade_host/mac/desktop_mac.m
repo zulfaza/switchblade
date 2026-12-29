@@ -44,6 +44,9 @@ void switchblade_desktop_notify_b(uint64_t host, int32_t menu_a, int32_t b) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || desktop_current() != d || d->headless) return;
     desktop_post_menu(d, menu_a, b);
+    if (menu_a == SWITCHBLADE_MENU_CALENDAR_READ_DONE && gui2_sys_schedule_perm_take_refocus()) {
+        desktop_reassert_key(d, false);
+    }
 }
 
 void desktop_yield_window_for_system_ui(void) {

@@ -701,6 +701,9 @@ uint64_t switchblade_mac_number_region(uint8_t *b, uint64_t c) {
 uint64_t switchblade_mac_read_active_browser_tab(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_schedule_request(uint64_t h, uint64_t d, uint64_t a) { (void)h;(void)d;(void)a; return 0; }
 uint64_t switchblade_mac_schedule_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
+uint64_t switchblade_mac_calendar_list(uint64_t h, uint32_t r, uint64_t a) { (void)h;(void)r;(void)a; return 0; }
+uint64_t switchblade_mac_calendar_events(uint64_t h, uint32_t r, uint64_t a, int64_t f, int64_t t, uint64_t l, const uint8_t *i, uint64_t il) { (void)h;(void)r;(void)a;(void)f;(void)t;(void)l;(void)i;(void)il; return 0; }
+uint64_t switchblade_mac_calendar_take(uint32_t r, uint8_t *b, uint64_t c) { (void)r;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_schedule_create(uint64_t h, const uint8_t *t, uint64_t tl, int64_t y, uint64_t mo, uint64_t d, uint64_t hr, uint64_t mi, uint64_t dur, uint64_t r) { (void)h;(void)t;(void)tl;(void)y;(void)mo;(void)d;(void)hr;(void)mi;(void)dur;(void)r; return 0; }
 uint64_t switchblade_mac_notify_meetings_sync(uint64_t h, const uint8_t *t, uint64_t tl) { (void)h;(void)t;(void)tl; return 0; }
 uint64_t switchblade_mac_open_calendar_settings(void) { return 0; }
