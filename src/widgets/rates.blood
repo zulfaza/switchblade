@@ -79,6 +79,8 @@ pub struct RatesState {
     pub crypto_in_flight: bool = false
     pub fiat_attempt_s: i64 = 0
     pub crypto_attempt_s: i64 = 0
+    /// The user ran Fetch Exchange Rates and has not heard the result yet.
+    pub refresh_asked: bool = false
 }
 
 /// Fiat code index (0..17) for a code or common name, else None.
@@ -490,6 +492,36 @@ priv fn app_rates_prepare_root(mut st: LauncherState, host: HostHandle, now_s: i
     }
 }
 
+/// Fetch Exchange Rates: fetch fiat and crypto now, whatever the age of the cache.
+priv fn app_refresh_rates(mut st: LauncherState, host: HostHandle, now_s: i64, now_ns: u64) needs { Http, std.sys.Clock } {
+    if !st.is_live() {
+        app_set_toast(mut st, "Demo rates are fixed", now_ns)
+        return ()
+    }
+    if !st.live.rates.fiat_in_flight && host_rates_request(mut st.live.http, mut st.live.rates, host, RATES_REQ_FIAT) {
+        st.live.rates.fiat_in_flight = true
+        st.live.rates.fiat_attempt_s = now_s
+    }
+    if !st.live.rates.crypto_in_flight { let _ = app_rates_request_crypto(mut st.live.http, mut st.live.rates, host, now_s) }
+    st.live.rates.refresh_asked = st.live.rates.fiat_in_flight || st.live.rates.crypto_in_flight
+    app_set_toast(mut st, if st.live.rates.refresh_asked { "Refreshing exchange rates" } else { "Rate refresh unavailable" }, now_ns)
+}
+
+/// Report an asked refresh once both fetches ended.
+priv fn app_rates_report_refresh(mut st: LauncherState, now_s: i64) needs { std.sys.Clock } {
+    if !st.live.rates.refresh_asked || st.live.rates.fiat_in_flight || st.live.rates.crypto_in_flight { return () }
+    st.live.rates.refresh_asked = false
+    let fiat = rates_fiat_is_fresh(st.live.rates.table, now_s) && st.live.rates.fiat_attempt_s == 0
+    let crypto = rates_crypto_is_fresh(st.live.rates.table, now_s) && st.live.rates.crypto_attempt_s == 0
+    let toast = match (fiat, crypto) {
+        (true, true) => "Exchange rates updated",
+        (true, false) => "Currency rates updated, crypto rates failed",
+        (false, true) => "Crypto rates updated, currency rates failed",
+        (false, false) => "Could not refresh exchange rates",
+    }
+    app_set_toast(mut st, toast, std.sys.Clock.now())
+}
+
 /// Shared by automatic prefetch and an explicit Refresh Price, which can retry before expiry.
 priv fn app_rates_request_crypto(mut http: HttpRouter, mut rs: RatesState, host: HostHandle, now_s: i64) -> bool needs { Http, std.sys.Clock } {
     if !host_rates_request(mut http, mut rs, host, RATES_REQ_CRYPTO) { return false }
@@ -507,6 +539,7 @@ priv fn app_rates_apply_records(mut st: LauncherState, host: HostHandle, recs: V
     for rec in recs {
         if rates_apply_wire_record(mut st.live.rates, rec, now_s) { changed = true }
     }
+    app_rates_report_refresh(mut st, now_s)
     if changed { save_rates_cache_tsv(st.home, rates_encode_cache_tsv(st.live.rates)) }
     if changed || (loading && !st.live.rates.crypto_in_flight) { app_price_repaint(mut st, now_s) }
     let math = st.overrides.number_format.style(st.rt.number_region).canonical(st.query) ?? ""

@@ -36,5 +36,18 @@ else
     TESTS+=("$f")
   done < <(find src -name '*_tests.blood' -type f | sort)
   TESTS+=(libs/ui{,_*}/*_tests.blood libs/plugin{,-*}/*_tests.blood)
-  "$BLOOD" --db "$DB" --format=tty test "${TESTS[@]}"
+  GROUP_SIZE=16
+  GROUPS_TOTAL=$(((${#TESTS[@]} + GROUP_SIZE - 1) / GROUP_SIZE))
+  FAILED_GROUPS=()
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  for ((group = 1; group <= GROUPS_TOTAL; group++)); do
+    echo "test.sh: group $group/$GROUPS_TOTAL"
+    "$BLOOD" --db "$DB" --format=tty test "${TESTS[@]:(group - 1) * GROUP_SIZE:GROUP_SIZE}" || FAILED_GROUPS+=("$group")
+  done
+  if [ "${#FAILED_GROUPS[@]}" -gt 0 ]; then
+    echo "test.sh: failed groups: ${FAILED_GROUPS[*]} (of $GROUPS_TOTAL)" >&2
+    exit 1
+  fi
+  echo "test.sh: all $GROUPS_TOTAL groups passed"
 fi

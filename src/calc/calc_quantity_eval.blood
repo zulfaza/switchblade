@@ -3,7 +3,12 @@
 namespace switchblade
 
 /// Units met while reading one expression. Without rates the text is plain arithmetic and has no units.
-priv struct CalcUnitScope { lower: str, rates: Option<RateTable>, units: Vec<CalcUnit> }
+/// `worked` is set by a fraction of a unit or by units that cancel, which one lone amount does not have.
+priv struct CalcUnitScope { lower: str, rates: Option<RateTable>, units: Vec<CalcUnit>, worked: bool = false }
+
+/// The unit written at some place, what its value scales by, and where the text ends. Units that cancel
+/// (`km/km`) leave none.
+priv struct CalcUnitText { scale: f64, unit: Option<CalcUnit>, end: u64 }
 
 priv fn calc_no_units() -> CalcUnitScope { CalcUnitScope { lower: "", rates: .None, units: [] } }
 
@@ -39,41 +44,53 @@ priv fn calc_per_end(lower: str, at: u64) -> Option<u64> {
 }
 
 /// The unit at `at` with its powers and any `/unit` or ` per unit` that belongs to it.
-priv fn calc_unit_expr_at(raw: str, lower: str, at: u64, rates: RateTable) -> Option<(CalcUnit, u64)> {
-    let out = CalcUnit { factors: [] }
+priv fn calc_unit_expr_at(raw: str, lower: str, at: u64, rates: RateTable) -> Option<CalcUnitText> {
+    let out: Vec<CalcFactor> = []
+    let scale: f64 = 1.0
     let next = at
     let sign: i64 = 1
     let end = at
     loop {
         let (unit, unit_end) = calc_unit_word_at(raw, lower, next, rates) ?? break ()
         let (power, power_end) = calc_unit_power_at(lower, unit_end)
-        for f in calc_unit_of(unit).factors { let _ = calc_unit_push(mut out, CalcFactor { unit: f.unit.clone(), exp: f.exp * power * sign }) }
+        for f in calc_unit_factors(calc_unit_of(unit)) { scale = scale * calc_unit_push(mut out, CalcFactor { unit: f.unit.clone(), exp: f.exp * power * sign }) }
         end = power_end
         if sign < 0 { break () }
         sign = -1
         next = calc_per_end(lower, end) ?? break ()
     }
-    if out.factors.len() == 0 { .None } else { .Some((out, end)) }
+    if end == at { .None } else { .Some(CalcUnitText { scale, unit: calc_unit_from(out), end }) }
 }
 
-/// Minutes are also written `m` once the expression counts time: `1h 30m`.
+/// The unit a conversion asks for at `at`, with its end.
+priv fn calc_target_unit_at(raw: str, lower: str, at: u64, rates: RateTable) -> Option<(CalcUnit, u64)> {
+    let text = calc_unit_expr_at(raw, lower, at, rates) ?? return .None
+    .Some((text.unit ?? return .None, text.end))
+}
+
+/// Minutes are also written `m` once the expression counts time: `1h 30m`, `$20/h * 30m`.
 priv fn calc_minutes_at(scope: CalcUnitScope, at: u64) -> bool {
     if scope.units.len() == 0 || !calc_match_word_at(scope.lower, at, "m") { return false }
     if at + 1 < scope.lower.len() && (std.text.is_ascii_digit(scope.lower.byte(at + 1)) || scope.lower.byte(at + 1) == '/' || scope.lower.byte(at + 1) == '^') { return false }
-    for u in scope.units { if u.factors.len() != 1 || !(u.factors[0].unit.kind is ConvKind.Time) { return false } }
-    true
+    let only_time = true
+    let per_time = false
+    for u in scope.units {
+        only_time = only_time && calc_unit_is_lone(u) && u.head.unit.kind is ConvKind.Time
+        for f in calc_unit_factors(u) {
+            if f.unit.label == "m" { return false }
+            per_time = per_time || (f.exp < 0 && f.unit.kind is ConvKind.Time)
+        }
+    }
+    only_time || per_time
 }
 
-priv fn calc_scan_unit_at(raw: str, mut scope: CalcUnitScope, at: u64) -> Option<u64> {
+priv fn calc_scan_unit_at(raw: str, scope: CalcUnitScope, at: u64) -> Option<CalcUnitText> {
     let rates = scope.rates ?? return .None
     if calc_minutes_at(scope, at) {
         let minute = conv_match("min") ?? return .None
-        scope.units.push(calc_unit_of(minute))
-        return .Some(at + 1)
+        return .Some(CalcUnitText { scale: 1.0, unit: .Some(calc_unit_of(minute)), end: at + 1 })
     }
-    let (unit, end) = calc_unit_expr_at(raw, scope.lower, at, rates) ?? return .None
-    scope.units.push(unit)
-    .Some(end)
+    calc_unit_expr_at(raw, scope.lower, at, rates)
 }
 
 /// End of the plain decimal literal at `at`: digits, separators, a fraction and an exponent.
@@ -83,52 +100,86 @@ priv fn calc_decimal_end(s: str, at: u64) -> u64 {
     calc_exponent_end(s, i) ?? i
 }
 
+/// A number written at `at` and the unit after it.
+priv struct CalcAmountText { at: u64, value: f64, unit: CalcUnitText }
+
+/// Push the tokens of an amount in its unit. A number over a number that touch
+/// before a unit are a fraction of that unit: `1/2 cup`.
+priv fn calc_push_amount(mut scope: CalcUnitScope, mut tokens: Vec<CalcTok>, text: CalcAmountText) {
+    let at = text.at
+    let amount = text.value
+    let n = tokens.len()
+    let touches = at >= 2 && scope.lower.byte(at - 1) == '/' && std.text.is_ascii_digit(scope.lower.byte(at - 2))
+    if touches && n >= 2 && tokens[n - 1] is CalcTok.Div && tokens[n - 2] is CalcTok.Num { value: over } && (n == 2 || !(tokens[n - 3] is CalcTok.Pow || tokens[n - 3] is CalcTok.Div)) {
+        amount = over / text.value
+        tokens.truncate(n - 2)
+        scope.worked = true
+    }
+    tokens.push(CalcTok.Num { value: amount * text.unit.scale })
+    calc_push_unit(mut scope, mut tokens, text.unit.unit)
+}
+
+priv fn calc_push_unit(mut scope: CalcUnitScope, mut tokens: Vec<CalcTok>, unit: Option<CalcUnit>) {
+    if unit is .Some(u) {
+        tokens.push(CalcTok.Unit { id: scope.units.len() })
+        scope.units.push(u.clone())
+    } else { scope.worked = true }
+}
+
+/// Read money written with its symbol (`$50k`, `€20/hour`), or a lone symbol under a rate (`$1/€`).
+priv fn calc_scan_symbol_money(raw: str, mut scope: CalcUnitScope, at: u64, mut tokens: Vec<CalcTok>) -> Option<u64> {
+    let rates = scope.rates ?? return .None
+    let (code, symbol_end) = conv_currency_symbol_at(scope.lower, at) ?? return .None
+    let money = calc_unit_of(conv_match_with(code, rates) ?? return .None)
+    let amount = conv_parse_money_number(scope.lower, skip_spaces(scope.lower, symbol_end), false) ?? {
+        if at == 0 || raw.byte(at - 1) != '/' { return .None }
+        calc_push_amount(mut scope, mut tokens, CalcAmountText { at, value: 1.0, unit: CalcUnitText { scale: 1.0, unit: .Some(money), end: symbol_end } })
+        return .Some(symbol_end)
+    }
+    let end = amount.end
+    if calc_per_end(scope.lower, end) is .Some(under_at) && calc_unit_word_at(raw, scope.lower, under_at, rates) is .Some((under, under_end)) && !calc_same_ladder(under.kind, ConvKind.Money) {
+        for f in calc_unit_factors(calc_unit_of(under)) { money.rest.push(CalcFactor { unit: f.unit.clone(), exp: -f.exp }) }
+        end = under_end
+    }
+    calc_push_amount(mut scope, mut tokens, CalcAmountText { at, value: amount.value, unit: CalcUnitText { scale: 1.0, unit: .Some(money), end } })
+    .Some(end)
+}
+
 /// Read an amount with its unit (`$50k`, `10k usd`, `5 km`) or a unit after `)` or `/` at `at`, pushing
 /// its tokens. `.None` leaves the text to the plain tokenizer.
 priv fn calc_scan_quantity(raw: str, mut scope: CalcUnitScope, at: u64, mut tokens: Vec<CalcTok>) -> Option<u64> {
     let rates = scope.rates ?? return .None
-    if conv_currency_symbol_at(scope.lower, at) is .Some((code, symbol_end)) {
-        let amount = conv_parse_money_number(scope.lower, skip_spaces(scope.lower, symbol_end), false) ?? return .None
-        let money = calc_unit_of(conv_match_with(code, rates) ?? return .None)
-        let end = amount.end
-        if calc_per_end(scope.lower, end) is .Some(under_at) && calc_unit_word_at(raw, scope.lower, under_at, rates) is .Some((under, under_end)) {
-            for f in calc_unit_of(under).factors { let _ = calc_unit_push(mut money, CalcFactor { unit: f.unit.clone(), exp: -f.exp }) }
-            end = under_end
-        }
-        tokens.push(CalcTok.Num { value: amount.value })
-        tokens.push(CalcTok.Unit { id: scope.units.len() })
-        scope.units.push(money)
-        return .Some(end)
-    }
+    if conv_currency_symbol_at(scope.lower, at) is .Some(_) { return calc_scan_symbol_money(raw, mut scope, at, mut tokens) }
     let b = raw.byte(at)
     if std.text.is_ascii_digit(b) || b == '.' {
         if at > 0 && std.text.is_ascii_alnum(raw.byte(at - 1)) { return .None }
         if conv_parse_money_number(scope.lower, at, true) is .Some(amount) {
             let code_at = skip_spaces(scope.lower, amount.end)
-            if calc_unit_word_at(raw, scope.lower, code_at, rates) is .Some((unit, end)) && calc_same_ladder(unit.kind, ConvKind.Money) {
-                tokens.push(CalcTok.Num { value: amount.value })
-                tokens.push(CalcTok.Unit { id: scope.units.len() })
-                scope.units.push(calc_unit_of(unit))
-                return .Some(end)
+            if calc_unit_word_at(raw, scope.lower, code_at, rates) is .Some((unit, _)) && calc_same_ladder(unit.kind, ConvKind.Money) {
+                let text = calc_scan_unit_at(raw, scope, code_at) ?? return .None
+                calc_push_amount(mut scope, mut tokens, CalcAmountText { at, value: amount.value, unit: text.clone() })
+                return .Some(text.end)
             }
         }
         let digits_end = calc_decimal_end(raw, at)
-        let id = scope.units.len()
-        let end = calc_scan_unit_at(raw, mut scope, skip_spaces(raw, digits_end)) ?? return .None
+        let text = calc_scan_unit_at(raw, scope, skip_spaces(raw, digits_end)) ?? return .None
         let literal = raw[at..digits_end]
         let value = calc_parse_number(raw, at, digits_end, literal.contains(",") || literal.contains("_"), 0) ?? return .None
-        tokens.push(CalcTok.Num { value })
-        tokens.push(CalcTok.Unit { id })
-        return .Some(end)
+        calc_push_amount(mut scope, mut tokens, CalcAmountText { at, value, unit: text.clone() })
+        return .Some(text.end)
     }
     if tokens.len() == 0 || !(std.text.is_ascii_alpha(b) || b == 194) { return .None }
     let last = tokens[tokens.len() - 1]
     if !(last is CalcTok.Close) && !(last is CalcTok.Div) { return .None }
-    let id = scope.units.len()
-    let end = calc_scan_unit_at(raw, mut scope, at) ?? return .None
-    if last is CalcTok.Div { tokens.push(CalcTok.Num { value: 1.0 }) }
-    tokens.push(CalcTok.Unit { id })
-    .Some(end)
+    let text = calc_scan_unit_at(raw, scope, at) ?? return .None
+    if last is CalcTok.Div {
+        tokens.push(CalcTok.Num { value: text.scale })
+    } else if text.scale != 1.0 {
+        tokens.push(CalcTok.Mul)
+        tokens.push(CalcTok.Num { value: text.scale })
+    }
+    calc_push_unit(mut scope, mut tokens, text.unit)
+    .Some(text.end)
 }
 
 /// What the text held: a number without units, one lone amount, or units with something to work out.
@@ -140,7 +191,7 @@ priv struct CalcQuantity { value: f64, unit: Option<CalcUnit>, form: CalcForm, c
 priv fn calc_count_currencies(units: Vec<CalcUnit>) -> u64 {
     let seen: Vec<str> = []
     for u in units {
-        for f in u.factors { if calc_same_ladder(f.unit.kind, ConvKind.Money) && !seen.contains(f.unit.label) { seen.push(f.unit.label.clone()) } }
+        for f in calc_unit_factors(u) { if calc_same_ladder(f.unit.kind, ConvKind.Money) && !seen.contains(f.unit.label) { seen.push(f.unit.label.clone()) } }
     }
     seen.len()
 }
@@ -157,7 +208,7 @@ priv fn calc_eval_amount(text: str, rates: RateTable) -> Option<CalcQuantity> {
     if scope.lower.len() != text.len() { return .None }
     let tokens = tokenize_in(text, mut scope) ?? return .None
     if tokens.len() == 0 { return .None }
-    let form = if scope.units.len() == 0 { CalcForm.Number } else if scope.units.len() == 1 { CalcForm.Amount } else { CalcForm.Worked }
+    let form = if scope.worked { CalcForm.Worked } else if scope.units.len() == 0 { CalcForm.Number } else if scope.units.len() == 1 { CalcForm.Amount } else { CalcForm.Worked }
     if form is CalcForm.Amount {
         for i in 0..(tokens.len() - 2) { if !(tokens[i] is CalcTok.Minus) && !(tokens[i] is CalcTok.Plus) { form = CalcForm.Worked } }
     }
@@ -171,25 +222,41 @@ priv fn calc_eval_amount(text: str, rates: RateTable) -> Option<CalcQuantity> {
 
 /// A money amount in display and copy form, or another quantity with its unit after it.
 priv fn calc_quantity_answer(source: str, q: CalcQuantity, rates: RateTable) -> ConvertAnswer {
-    let fallback = conv_format(q.value)
-    let answer = ConvertAnswer { title: fallback.clone(), subtitle: source.clone(), copy_text: fallback, category: "Convert" }
-    let unit = q.unit ?? return answer
     let day = if rates.fiat_day > 0 { "Rate · ${dt_ymd(rates.fiat_day)}" } else { "Reference rate" }
-    if q.currencies > 1 { answer.note = day }
-    let head = unit.factors[0]
-    if !(head.unit.kind is ConvKind.Money) || head.exp != 1 {
-        answer.title = "${answer.copy_text} ${calc_unit_label(unit)}"
-        return answer
+    let note = if q.currencies > 1 { day } else { "" }
+    let unit = q.unit ?? {
+        let plain = format_calc_number(q.value)
+        return ConvertAnswer { title: plain.clone(), subtitle: source.clone(), copy_text: plain, category: "Convert", note }
     }
-    let code = head.unit.label.clone()
-    let whole = conv_money_is_whole(code)
-    let exact = q.value == 0.0 || q.value.abs() >= 0.01 || whole
-    let amount = if exact { conv_money_amount(q.value, code) } else { conv_money_precise(q.value) }
-    answer.copy_text = if exact { fmt_decimal_trimmed(q.value, if whole { 0 } else { 2 }) } else { amount.clone() }
-    answer.category = "Currency"
     let label = calc_unit_label(unit)
-    answer.title = "${conv_money_text(amount, code)}${label[code.len()..label.len()]}"
-    answer
+    if !calc_same_ladder(unit.head.unit.kind, ConvKind.Money) || unit.head.exp != 1 {
+        let text = conv_format(q.value)
+        return ConvertAnswer { title: "$text $label", subtitle: source.clone(), copy_text: text, category: "Convert", note }
+    }
+    let code = unit.head.unit.label.clone()
+    let (amount, copy_text) = calc_money_texts(q.value, unit.head.unit)
+    ConvertAnswer { title: "${conv_money_text(amount, code)}${label[code.len()..label.len()]}", subtitle: source.clone(), copy_text, category: "Currency", note }
+}
+
+/// The digits of a money amount as shown and as copied. A coin keeps its small fractions, and an amount
+/// past the exact integers shows only the digits that are true.
+priv fn calc_money_texts(v: f64, unit: ConvUnit) -> (str, str) {
+    if v.abs() > CALC_MAX_SAFE_INT_F64 {
+        let text = format_calc_number(v)
+        return (text.clone(), text)
+    }
+    if unit.kind is ConvKind.Crypto {
+        let text = conv_crypto_amount(v)
+        return (text.clone(), text)
+    }
+    let whole = conv_money_is_whole(unit.label)
+    if v != 0.0 && v.abs() < 0.01 && !whole {
+        let text = conv_money_precise(v)
+        return (text.clone(), text)
+    }
+    let places: u64 = if whole { 0 } else { 2 }
+    let rounded = calc_round_places_of(v, places)
+    (conv_money_amount(rounded, unit.label), fmt_decimal_trimmed(rounded, places.to_u8()))
 }
 
 /// Split a trailing `to <unit>` from an expression: the last separator whose right side is a unit.
@@ -202,7 +269,7 @@ priv fn calc_split_target(text: str, rates: RateTable) -> Option<(str, CalcUnit)
         let sep_end = conv_sep_end(lower, at) ?? continue
         let unit_at = skip_spaces(lower, sep_end)
         if unit_at == lower.len() { continue }
-        let (unit, end) = calc_unit_expr_at(text, lower, unit_at, rates) ?? continue
+        let (unit, end) = calc_target_unit_at(text, lower, unit_at, rates) ?? continue
         if end == lower.len() { return .Some((std.text.trim(text[0..at]).clone(), unit)) }
     }
     .None
@@ -236,15 +303,20 @@ priv fn calc_quantity_compare(s: str, rates: RateTable) -> Option<ConvertAnswer>
 /// calculator answers stays there.
 priv fn eval_quantity(query: str, rates: RateTable) -> Option<ConvertAnswer> {
     let text = std.text.trim(query)
-    if !calc_quantity_may_start(text) || calc_looks_like_date(text) || eval_calc(text) is .Some(_) { return .None }
+    if eval_calc(text) is .Some(_) { .None } else { eval_typed(text, rates) }
+}
+
+/// Answer arithmetic on the units and money in `text`, whatever the plain calculator makes of it.
+priv fn eval_typed(text: str, rates: RateTable) -> Option<ConvertAnswer> {
+    if !calc_quantity_may_start(text) || calc_looks_like_date(text) { return .None }
     if calc_quantity_compare(text, rates) is .Some(ans) { return .Some(ans) }
     if calc_eval_quantity(text, rates) is .Some(q) { return if q.form is CalcForm.Amount { .None } else { .Some(calc_quantity_answer(text, q, rates)) } }
     if calc_split_target(text, rates) is .Some((source, target)) {
         let q = calc_eval_quantity(source, rates) ?? return .None
         let unit = q.unit ?? return .None
-        if q.form is CalcForm.Amount && unit.factors.len() == 1 && target.factors.len() == 1 && unit.factors[0].exp == 1 && target.factors[0].exp == 1 { return .None }
+        if q.form is CalcForm.Amount && calc_unit_is_lone(unit) && calc_unit_is_lone(target) { return .None }
         let value = q.value * (calc_unit_ratio(unit, target) ?? return .None)
-        let currencies = if target.factors[0].unit.kind is ConvKind.Money && target.factors[0].unit.label != unit.factors[0].unit.label { 2 } else { q.currencies }
+        let currencies = if target.head.unit.kind is ConvKind.Money && target.head.unit.label != unit.head.unit.label { 2 } else { q.currencies }
         return .Some(calc_quantity_answer(source, CalcQuantity { value, unit: .Some(target), form: CalcForm.Worked, currencies }, rates))
     }
     let prefix = calc_unfinished_prefix(text) ?? return .None
