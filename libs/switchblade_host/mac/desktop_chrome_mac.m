@@ -1,6 +1,7 @@
 // Panel chrome: window drag, Liquid Glass knobs bridge, NSStatusItem menu bar, live Dock icon & TCC/Spotlight prefs
 // (libs/switchblade_host/mac/desktop_chrome_mac.m).
 #include "desktop_internal.h"
+#include "panel_placement.h"
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -91,6 +92,33 @@ uint64_t switchblade_mac_start_drag(uint64_t host) {
         }
     }
     return 0uLL;
+}
+
+uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
+    if (host == 0) return 0uLL;
+    if (!desktop_for(host)) return 0uLL;
+    void (^apply)(void) = ^{
+        SwitchbladeDesktop *cur = desktop_for(host);
+        if (!cur) return;
+        panel_placement_reset(&cur->automatic_frame);
+        if (cur->headless) return;
+        @autoreleasepool {
+            NSWindow *win = desktop_window(cur);
+            if (!win) return;
+            desktop_cancel_summon_motion(win, true);
+            desktop_position_panel_on_active_screen(cur);
+            [win invalidateShadow];
+            if (cur->knobs_want_open && cur->knobs_ctrl && atomic_load(&cur->visible)) {
+                gui2_knobs_set_visible(cur->knobs_ctrl, true, launcher_card_screen_rect(cur));
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        apply();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), apply);
+    }
+    return 1uLL;
 }
 
 uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKnobs *knobs, uint64_t count) {

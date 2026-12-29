@@ -182,6 +182,7 @@ DESKTOP_INTERNAL void ax_access_on_key(void);
 DESKTOP_INTERNAL void ax_request_access(void);
 
 // desktop_mac.m
+DESKTOP_INTERNAL void     desktop_position_panel_on_active_screen(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL void     desktop_yield_window_for_system_ui(void);
 DESKTOP_INTERNAL void     desktop_reassert_key(SwitchbladeDesktop *d, bool restore_status_level);
 DESKTOP_INTERNAL void     on_async_data_ready(void *ctx, int32_t menu_a);
@@ -205,6 +206,7 @@ DESKTOP_INTERNAL bool             desktop_target_still_focused(pid_t target_pid)
 DESKTOP_INTERNAL bool             desktop_post_left_arrows(CGEventSourceRef src, pid_t target_pid, uint64_t cursor_back);
 
 // desktop_clip_mac.m
+DESKTOP_INTERNAL bool pasteboard_items_have_lazy_promises(NSArray<NSPasteboardItem *> *items);
 DESKTOP_INTERNAL bool pasteboard_has_lazy_promises(NSPasteboard *pb);
 DESKTOP_INTERNAL void switchblade_clip_watch_shutdown(SwitchbladeDesktop *d);
 

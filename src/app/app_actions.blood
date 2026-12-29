@@ -125,6 +125,34 @@ priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str,
     }
 }
 
+/// Paste the file or folder at `path` into the previous frontmost app and hide; falls back to copying or the AX primer.
+priv fn app_paste_back_file(mut st: LauncherState, host: HostHandle, path: str, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        host_haptic(host, HapticKind.Alignment)
+        app_set_toast(mut st, "Pasted $label", now_ns)
+        true
+    } else if !host_ax_is_trusted() {
+        if host_write_clipboard_file(host, path) {
+            host_haptic(host, HapticKind.Alignment)
+            st.overlay.card = PanelCard.AxPrimer { copied: "the file", emoji: false, window_mgmt: false }
+            st.dirty = true
+            true
+        } else {
+            false
+        }
+    } else if host_ax_paste_back_file(host, path) {
+        host_haptic(host, HapticKind.Alignment)
+        app_hide(mut st, host)
+        true
+    } else if host_write_clipboard_file(host, path) {
+        host_haptic(host, HapticKind.Alignment)
+        app_set_toast(mut st, "Copied $label", now_ns)
+        true
+    } else {
+        false
+    }
+}
+
 /// Persist clipboard history in live runs; demo and headless runs stay in memory.
 priv fn app_save_clipboard(st: LauncherState) -> bool needs { Store } {
     !st.is_live() || save_clipboard_tsv_raw(st.home, ClipboardHistory.encode_tsv(st.clipboard))
@@ -271,6 +299,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
     if was_onboarding || (next_mode is ViewMode.Onboarding) { app_sync_window_level(st, host) }
     st.panel.labs_root_expanded = false
     st.panel.reset_to_root_on_show = false
+    if to_root { st.panel.opened_via_hotkey = false }
     if st.screenshots.active { app_leave_screenshots(mut st, host) }
     st.scope = SearchScope.Root
     app_set_query_plain(mut st, "")
@@ -356,9 +385,14 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
 
 priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     app_clear_root_back(mut st)
+    if st.panel.opened_via_hotkey {
+        st.panel.opened_via_hotkey = false
+        st.panel.reset_to_root_on_show = true
+    }
     if st.catalog.quitting.next_ns > 0 || !(st.overlay.feedback.phase is ToastPhase.Plain) { app_clear_toast(mut st) }
     st.live.ai.awaiting = .None
     st.live.translator.pending_open_seq = 0
+    st.live.translator.pending_open_direct = false
     if st.panel.win_quicklook_open { let _ = app_quicklook_close(mut st, host) }
     if !(st.overlay.card is PanelCard.None) { app_close_card(mut st) }
     app_close_settings_page(mut st)
@@ -505,7 +539,7 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
         ViewMode.Speedtest => build_speedtest_actions(st.live.speed)
         ViewMode.SystemMonitor => build_sysmon_actions(st.live.sysmon.ready)
         ViewMode.Translate => build_translator_actions(st.live.translator, st.query)
-        ViewMode.Settings => build_settings_actions(st)
+        ViewMode.Settings => if st.platform.is_linux() && !settings_has_page(st) && settings_selected_row(st) is .Some(SettingRow.SummonHotkey) { build_summon_hotkey_actions(st) } else { build_settings_actions(st) }
         ViewMode.MenuItems => [act_make(RowActionKind.MenuItemsRefresh, "Refresh Menu Items", "arrow.clockwise", "⌘R")]
         ViewMode.Widgets => widget_actions(st)
         ViewMode.AppIcon => build_studio3d_actions(st.overrides.app_icon_blood)
@@ -645,6 +679,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         }
         SystemAction.ToggleDockIcon => if !st.platform.is_macos() { app_set_toast(mut st, st.platform.unavailable(), now_ns) } else { app_toggle_dock_icon(mut st, host, now_ns) }
         SystemAction.ToggleMenuBarIcon => if st.platform.is_linux() { app_set_toast(mut st, "Unavailable on Linux", now_ns) } else { app_toggle_menu_bar_icon(mut st, host, now_ns) }
+        SystemAction.ResetWindowPosition => app_set_toast(mut st, if host_reset_panel_position(host) { "Window position reset" } else { "Couldn't reset window position" }, now_ns)
         SystemAction.SearchFiles => {
             app_enter_mode(mut st, mut vs, host, ViewMode.Root)
             if !(st.mode is ViewMode.Root) { return () }
@@ -697,6 +732,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         }
         SystemAction.UnhideItems => {
             let cnt = OverrideStore.unhide_all(mut st.overrides)
+            if cnt > 0 { st.rt.idx_stale = true }
             save_override_store(st.home, st.overrides)
             app_refresh_results(mut st, mut vs, host)
             app_set_toast(mut st, if cnt > 0 { "Restored $cnt hidden items" } else { "No hidden items" }, now_ns)

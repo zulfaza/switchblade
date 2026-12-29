@@ -540,3 +540,73 @@ test "Store.Live clipboard delete preserves backing PNG when clipboard.tsv canno
         }
     }
 }
+
+test "reload past CLIP_DECODE_MAX_ROWS preserves pinned images and blocks sweep when unpinned rows are omitted" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-clip-limit-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            std.sys.Fs.make_dir_all(tmp)?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = resolve_store_home("/fixture", tmp)
+            st.overrides.clip_max_items = ClipMaxItems.Unlimited
+            st.overrides.clip_retention = ClipRetention.Forever
+            let dir = host_data_path(st.home, "clip-images")
+            let pin_img = "$dir/pin.png"
+            let orphan_img = "$dir/orphan.png"
+            let tail_img = "$dir/tail.png"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write(pin_img, std.bytes.of_str("synthetic-pin"))?
+            std.sys.Fs.write(orphan_img, std.bytes.of_str("synthetic-orphan"))?
+
+            let h = ClipboardHistory.new()
+            h.max_items = ClipMaxItems.Unlimited
+            h.retention = ClipRetention.Forever
+            for i: u64 in 0..CLIP_DECODE_MAX_ROWS {
+                let id = clip_next_id(mut h)
+                h.items.push(clip_make_entry(id, "sample-$i", 2))
+            }
+            let pin = clip_next_id(mut h)
+            h.items.push(clip_make_image_entry(pin, pin_img, 10, 10, 13, 1))
+            assert ClipboardHistory.toggle_pin(mut h, pin)
+            assert ClipboardHistory.enforce_limits(mut h) == 0
+            st.clipboard = h
+            assert app_save_clipboard(st)
+
+            // Complete load: 20,000 unpinned + 1 pinned image. Sweep removes only the true orphan.
+            let raw = load_clipboard_tsv_raw(st.home)
+            st.clipboard = ClipboardHistory.decode_tsv(raw)
+            assert st.clipboard.items.len() == CLIP_DECODE_MAX_ROWS + 1
+            assert st.clipboard.skipped_rows == 0 && clip_sweep_allowed(st.clipboard)
+            assert ClipboardHistory.filter_by(st.clipboard, "", ClipFilter.Pinned).len() == 1
+            app_clip_apply_limits(mut st, HostHandle { raw: 0 }, 3)
+            assert std.sys.Fs.exists(pin_img)?
+            assert !std.sys.Fs.exists(orphan_img)?
+
+            // A second save and reload keeps the pinned image and its backing file.
+            assert app_save_clipboard(st)
+            let saved_again = load_clipboard_tsv_raw(st.home)
+            assert saved_again.contains("pin.png")
+            let again = ClipboardHistory.decode_tsv(saved_again)
+            assert again.items.len() == CLIP_DECODE_MAX_ROWS + 1
+            assert ClipboardHistory.filter_by(again, "", ClipFilter.Pinned).len() == 1
+            assert std.sys.Fs.exists(pin_img)?
+
+            // Truncated load: an extra unpinned image past the cap is omitted, increments skipped_rows,
+            // and blocks orphan sweep so its backing file stays intact while still listed on disk.
+            std.sys.Fs.write(tail_img, std.bytes.of_str("synthetic-tail"))?
+            let with_tail = saved_again.clone()
+            with_tail.push("0\t1\t4\t10\t10\t$tail_img\t\t\t\t14\n")
+            assert save_clipboard_tsv_raw(st.home, with_tail)
+            st.clipboard = ClipboardHistory.decode_tsv(load_clipboard_tsv_raw(st.home))
+            assert st.clipboard.items.len() == CLIP_DECODE_MAX_ROWS + 1
+            assert st.clipboard.skipped_rows == 1 && !clip_sweep_allowed(st.clipboard)
+            assert ClipboardHistory.filter_by(st.clipboard, "", ClipFilter.Pinned).len() == 1
+            app_clip_apply_limits(mut st, HostHandle { raw: 0 }, 4)
+            assert std.sys.Fs.exists(pin_img)?
+            assert std.sys.Fs.exists(tail_img)?
+        }
+    }
+}

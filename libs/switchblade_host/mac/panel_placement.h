@@ -25,3 +25,8 @@ static inline NSRect panel_placement(NSRect work, NSSize logical, CGFloat scale,
     }
     return NSMakeRect(x, top - h, w, h);
 }
+
+// Forget any dragged offset so the next panel_placement call returns the default anchor.
+static inline void panel_placement_reset(NSRect *automatic) {
+    *automatic = NSZeroRect;
+}

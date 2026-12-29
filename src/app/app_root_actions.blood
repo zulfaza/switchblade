@@ -29,6 +29,25 @@ priv fn root_copy_secret_haptic(mut st: LauncherState, host: HostHandle, text: s
     }
 }
 
+/// Resolve the text copied by `Copy Name`: the path basename (treating `\` as a separator only on
+/// Windows) for file, folder, and direct-path rows, and the row's display title for everything else.
+priv fn root_copy_name_value(st: LauncherState, row_idx: u64) -> str {
+    let row = st.rows[row_idx]
+    let is_direct_path = (row.kind is DisplayRowKind.Command) && row.uri_key == DIRECT_PATH_URI_KEY
+    let is_fs_entry = if row.kind is DisplayRowKind.Entry {
+        let ei = row.entry_id.raw.to_u64()
+        ei >= st.idx.entries.len() || !(st.idx.entries[ei].kind is EntryKind.App)
+    } else {
+        false
+    }
+    if is_fs_entry || is_direct_path {
+        let raw_path = if is_fs_entry { root_entry_path(st.idx, row) } else { row.copy_text.clone() }
+        let base = path_basename(raw_path, st.platform)
+        if base.len() > 0 { return base }
+    }
+    row.title.clone()
+}
+
 priv fn app_record_and_hide(mut st: LauncherState, host: HostHandle, uri: str, reset_root: bool) needs { AppServices, std.sys.Clock } {
     UsageStore.record_launch(mut st.catalog.usage, uri, st.query, now_epoch_s())
     if reset_root { st.panel.reset_to_root_on_show = true }
@@ -247,18 +266,30 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
                 app_set_toast(mut st, "Copied $rtitle", now_ns)
             }
         }
+        RowActionKind.PasteFile => if rkind is DisplayRowKind.Entry {
+            let rtitle = st.rows[row_idx].title.clone()
+            let path = root_entry_path(st.idx, st.rows[row_idx])
+            if !app_paste_back_file(mut st, host, path, rtitle, now_ns) {
+                host_log(mut st.logs, "switchblade: failed to paste file $rtitle ($path)")
+                app_set_toast(mut st, "Couldn't paste $rtitle", now_ns)
+            }
+        }
         RowActionKind.CopyPath => {
             let raw = st.rows[row_idx].copy_text.clone()
             let v = if st.platform.is_windows() { win_normalize_copy_path(raw) } else { raw }
             root_copy_haptic(mut st, host, v, "Copied path", now_ns)
         }
         RowActionKind.CopyName => {
-            let v = st.rows[row_idx].title.clone()
-            if st.rows[row_idx].sensitive {
+            let v = root_copy_name_value(st, row_idx)
+            let sensitive = st.rows[row_idx].sensitive
+            if sensitive {
                 root_copy_secret_haptic(mut st, host, v, "Copied password", now_ns)
             } else {
                 root_copy_haptic(mut st, host, v, "Copied $v", now_ns)
             }
+        }
+        RowActionKind.MoveToTrash => if rkind is DisplayRowKind.Entry {
+            app_trash_screenshot(mut st, host, row_idx, now_ns)
         }
         RowActionKind.CopyRgb => { let v = st.rows[row_idx].color_rgb.clone(); root_copy_haptic(mut st, host, v, "Copied $v", now_ns) }
         RowActionKind.CopyHsl => { let v = st.rows[row_idx].color_hsl.clone(); root_copy_haptic(mut st, host, v, "Copied $v", now_ns) }

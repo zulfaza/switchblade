@@ -48,16 +48,155 @@ test "without headers the file name becomes the title" {
     assert script_pretty_title("no-ext") == "no ext"
 }
 
-test "emoji and path icons fall back, unknown modes are Compact, headers past 30 lines are ignored" {
+test "emoji icons fall back, path icons keep fallback symbol, unknown modes are Compact, headers past 30 lines are ignored" {
     let emoji = scr_test_parse("/s/a.sh", "# @raycast.icon 🤖\n# @raycast.mode inline\n")
     assert emoji.symbol == "terminal.fill"
+    assert emoji.icon_path == ""
     assert emoji.mode is ScriptMode.Compact
     let path_icon = scr_test_parse("/s/a.sh", "# @raycast.icon images/x.png\n")
     assert path_icon.symbol == "terminal.fill"
+    if !std.os.windows() { assert path_icon.icon_path == "/s/images/x.png" }
     let late: str = ""
     for i: u64 in 0..30 { late.push("echo $i\n") }
     late.push("# @switchblade.title Too Late\n")
     assert scr_test_parse("/s/late.sh", late).title == "late"
+}
+
+test "script icon paths resolve local relative, absolute, tilde, and Windows drive paths and reject URLs" {
+    let sp = "/home/alex/scripts/dev/run.sh"
+    let home = "/home/alex/"
+    // Relative, bare filename, ./, ../, and quoted paths with spaces.
+    assert script_resolve_icon_path_for("images/foo.png", sp, home, Platform.MacOS) == "/home/alex/scripts/dev/images/foo.png"
+    assert script_resolve_icon_path_for("icon.PNG", sp, home, Platform.MacOS) == "/home/alex/scripts/dev/icon.PNG"
+    assert script_resolve_icon_path_for("./icon.jpg", sp, home, Platform.Linux) == "/home/alex/scripts/dev/icon.jpg"
+    assert script_resolve_icon_path_for("../shared/icon.jpeg", sp, home, Platform.Linux) == "/home/alex/scripts/shared/icon.jpeg"
+    assert script_resolve_icon_path_for("../../icons/logo.webp", sp, home, Platform.Linux) == "/home/alex/icons/logo.webp"
+    assert script_resolve_icon_path_for("\"../my icons/a.gif\"", sp, home, Platform.MacOS) == "/home/alex/scripts/my icons/a.gif"
+    assert script_resolve_icon_path_for("images/foo.png", "run.sh", home, Platform.Linux) == ""
+
+    // Absolute and ~/ paths.
+    assert script_resolve_icon_path_for("/opt/icons/./sub/../app.png", sp, home, Platform.MacOS) == "/opt/icons/app.png"
+    assert script_resolve_icon_path_for("~/icons/app.png", sp, home, Platform.MacOS) == "/home/alex/icons/app.png"
+    assert script_resolve_icon_path_for("~/icons/../app.png", sp, "/home/alex", Platform.Linux) == "/home/alex/app.png"
+    assert script_resolve_icon_path_for("~/icons/app.png", sp, "", Platform.Linux) == ""
+
+    // Windows drive paths (backslash and forward slash), relative, and ~/, plus rejected UNC/drive-relative.
+    let wsp = "C:\\Users\\alex\\scripts\\dev\\run.ps1"
+    let whome = "C:\\Users\\alex"
+    assert script_resolve_icon_path_for("C:\\icons\\app.png", wsp, whome, Platform.Windows) == "C:\\icons\\app.png"
+    assert script_resolve_icon_path_for("C:/icons/sub/../app.ico", wsp, whome, Platform.Windows) == "C:\\icons\\app.ico"
+    assert script_resolve_icon_path_for("../icons/app.png", wsp, whome, Platform.Windows) == "C:\\Users\\alex\\scripts\\icons\\app.png"
+    assert script_resolve_icon_path_for("~/icons/app.png", wsp, whome, Platform.Windows) == "C:\\Users\\alex\\icons\\app.png"
+    assert script_resolve_icon_path_for("\\\\server\\share\\app.png", wsp, whome, Platform.Windows) == ""
+    assert script_resolve_icon_path_for("C:app.png", wsp, whome, Platform.Windows) == ""
+    assert script_resolve_icon_path_for("/icons/app.png", wsp, whome, Platform.Windows) == ""
+    assert script_resolve_icon_path_for("C:\\icons\\app.png", sp, home, Platform.Linux) == ""
+
+    // Rejected URLs, schemes, protocol-relative paths, control bytes, trailing slashes, and dotfiles.
+    assert script_resolve_icon_path_for("https://example.com/icon.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("http://example.com/icon.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("file:///opt/icons/icon.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("data:image/png;base64,AAAA.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("ftp://example.com/icon.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("custom+v1:icon.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("//example.com/icon.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("images/a\x00b.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("images/a\tb.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("images/a\nb.png", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("images/foo.png/", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for(".png", sp, home, Platform.MacOS) == ""
+
+    // Platform-matched extensions (SVG unsupported by resolve_thumb on all three platforms).
+    assert script_resolve_icon_path_for("app.icns", sp, home, Platform.MacOS) == "/home/alex/scripts/dev/app.icns"
+    assert script_resolve_icon_path_for("app.icns", sp, home, Platform.Linux) == ""
+    assert script_resolve_icon_path_for("app.icns", wsp, whome, Platform.Windows) == ""
+    assert script_resolve_icon_path_for("app.ico", sp, home, Platform.MacOS) == "/home/alex/scripts/dev/app.ico"
+    assert script_resolve_icon_path_for("app.ico", sp, home, Platform.Linux) == ""
+    assert script_resolve_icon_path_for("images/logo.svg", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("images/logo.svg", sp, home, Platform.Linux) == ""
+    assert script_resolve_icon_path_for("images/logo.svg", wsp, whome, Platform.Windows) == ""
+    assert script_resolve_icon_path_for("images/notes.txt", sp, home, Platform.MacOS) == ""
+    assert script_resolve_icon_path_for("images/run.sh", sp, home, Platform.MacOS) == ""
+
+    // Header parsing: @switchblade.icon, @raycast.iconDark, bare image filenames, emoji, and SF Symbols.
+    let both = parse_script_metadata_for(ScriptId { raw: 0 }, sp, "# @switchblade.icon ./light.png\n# @raycast.iconDark ~/dark.png\n# @switchblade.symbol bolt.fill\n", home, Platform.MacOS)
+    assert both.icon_path == "/home/alex/scripts/dev/light.png"
+    assert both.icon_dark_path == "/home/alex/dark.png"
+    assert both.symbol == "bolt.fill"
+
+    let bare_png = parse_script_metadata_for(ScriptId { raw: 0 }, sp, "# @raycast.icon logo.png\n", home, Platform.MacOS)
+    assert bare_png.icon_path == "/home/alex/scripts/dev/logo.png" && bare_png.symbol == "terminal.fill"
+
+    let bare_svg = parse_script_metadata_for(ScriptId { raw: 0 }, sp, "# @raycast.icon logo.svg\n", home, Platform.MacOS)
+    assert bare_svg.icon_path == "" && bare_svg.symbol == "terminal.fill"
+
+    let sym = parse_script_metadata_for(ScriptId { raw: 0 }, sp, "# @raycast.icon arrow.triangle.branch\n", home, Platform.MacOS)
+    assert sym.icon_path == "" && sym.symbol == "arrow.triangle.branch"
+
+    let rocket = parse_script_metadata_for(ScriptId { raw: 0 }, sp, "# @raycast.icon 🚀\n", home, Platform.MacOS)
+    assert rocket.icon_path == "" && rocket.symbol == "terminal.fill"
+
+    let override_sym = parse_script_metadata_for(ScriptId { raw: 0 }, sp, "# @raycast.icon ./a.png\n# @switchblade.icon wifi\n", home, Platform.MacOS)
+    assert override_sym.icon_path == "" && override_sym.symbol == "wifi"
+}
+
+test "ScriptCatalog.load_with_path keeps existing local icon files and falls back when missing or empty" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let pid = std.sys.Process.pid()
+            let tmp_base = trim_trailing_slash(std.sys.temp_dir())
+            let root = "$tmp_base/sb-script-icons-$pid"
+            let _ = std.sys.Fs.remove_tree(root) ?? ()
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            let home = "$root/home"
+            let sdir = "$home/.config/switchblade/scripts"
+            let shared = "$home/.config/switchblade/icons"
+            std.sys.Fs.make_dir_all("$sdir/images")?
+            std.sys.Fs.make_dir_all(shared)?
+            std.sys.Fs.make_dir_all("$sdir/dir.png")?
+            let png_stub: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+            std.sys.Fs.write("$sdir/images/ok.png", png_stub)?
+            std.sys.Fs.write("$shared/dark.png", png_stub)?
+            std.sys.Fs.write("$home/home-icon.png", png_stub)?
+            std.sys.Fs.write("$sdir/images/empty.png", [])?
+
+            let ext = if std.os.windows() { "ps1" } else { "sh" }
+            let p_ok = "$sdir/ok.$ext"
+            let p_home = "$sdir/home.$ext"
+            let p_miss = "$sdir/miss.$ext"
+            let p_empty = "$sdir/empty.$ext"
+            let p_dir = "$sdir/dir.$ext"
+            std.sys.Fs.write(p_ok, std.bytes.of_str("#!/bin/sh\n# @raycast.title OK\n# @raycast.icon images/ok.png\n# @raycast.iconDark ../icons/dark.png\n"))?
+            std.sys.Fs.write(p_home, std.bytes.of_str("#!/bin/sh\n# @switchblade.title Home\n# @switchblade.icon ~/home-icon.png\n"))?
+            std.sys.Fs.write(p_miss, std.bytes.of_str("#!/bin/sh\n# @raycast.title Miss\n# @raycast.icon images/nope.png\n"))?
+            std.sys.Fs.write(p_empty, std.bytes.of_str("#!/bin/sh\n# @raycast.title Empty\n# @raycast.icon images/empty.png\n"))?
+            std.sys.Fs.write(p_dir, std.bytes.of_str("#!/bin/sh\n# @raycast.title Dir\n# @raycast.icon dir.png\n"))?
+
+            let cat = provide { switchblade_host.DesktopHost, Extensions.Live, Shell.Live } {
+                if !std.os.windows() {
+                    run_process("/bin/chmod", ["755", p_ok.clone(), p_home.clone(), p_miss.clone(), p_empty.clone(), p_dir.clone()])
+                }
+                ScriptCatalog.load_with_path(sdir, "", home, false)
+            }
+            assert cat.items.len() == 5
+            let seen: u64 = 0
+            for sc in cat.items {
+                if sc.title == "OK" {
+                    assert sc.icon_path.ends_with("ok.png")
+                    assert sc.icon_dark_path.ends_with("dark.png")
+                    assert sc.symbol == "terminal.fill"
+                    seen += 1
+                } else if sc.title == "Home" {
+                    assert sc.icon_path.ends_with("home-icon.png")
+                    seen += 1
+                } else if sc.title == "Miss" || sc.title == "Empty" || sc.title == "Dir" {
+                    assert sc.icon_path == "" && sc.symbol == "terminal.fill"
+                    seen += 1
+                }
+            }
+            assert seen == 5
+        }
+    }
 }
 
 test "v2 headers parse paste mode, selection/clipboard input, arg, raycast argument1 JSON, and cwd" {

@@ -34,7 +34,7 @@ priv fn summon_hotkey_chord(hk: SummonHotkey) -> (u32, u32) {
 @budget(max_heap_allocs: 0)
 priv fn summon_resolve_target(platform: Platform, pref: SummonHotkey, spotlight_active: bool) -> SummonHotkey {
     match pref {
-        SummonHotkey.Auto => if platform.is_windows() || spotlight_active { SummonHotkey.OptSpace } else { SummonHotkey.CmdSpace }
+        SummonHotkey.Auto => if !platform.is_macos() || spotlight_active { SummonHotkey.OptSpace } else { SummonHotkey.CmdSpace }
         _ => pref
     }
 }
@@ -64,13 +64,32 @@ priv fn summon_hotkey_raw_label(hk: SummonHotkey) -> str {
     format_hotkey_key_label(mods, "Key$kc")
 }
 
+/// Linux display label matching `shell_linux_hotkeys.h` (`MOD_CMD` -> Ctrl, `MOD_ALT` -> Alt,
+/// `MOD_CTRL` -> Super, `MOD_SHIFT` -> Shift).
+priv fn summon_hotkey_linux_label(hk: SummonHotkey) -> str {
+    let win = shortcut_text(Platform.Windows, summon_hotkey_raw_label(hk))
+    if win.starts_with("Win+") { "Super+${win[4..win.len()]}" } else { win }
+}
+
+/// Plain fallback note shown beneath Settings › Hotkeys on Linux.
+@budget(max_heap_allocs: 0)
+priv fn summon_hotkey_linux_note(registered: bool) -> str {
+    if registered {
+        "Uses X11 or the GlobalShortcuts portal. Otherwise bind switchblade --toggle."
+    } else {
+        "Not bound. On compositors without GlobalShortcuts, bind switchblade --toggle."
+    }
+}
+
 /// Compact platform label for toasts and command subtitles (`⌘Space`, `⌃Space`, `Ctrl+Space`).
 priv fn summon_hotkey_compact_label(platform: Platform, hk: SummonHotkey) -> str {
+    if platform.is_linux() { return summon_hotkey_linux_label(hk) }
     shortcut_text(platform, summon_hotkey_raw_label(hk))
 }
 
 /// Display label for Settings and onboarding (`⌘ Space`, `⌥ Space`, `⌃ Space`, `⌘⇧Space`, `Alt+Space`).
 priv fn summon_hotkey_display_label(platform: Platform, hk: SummonHotkey) -> str {
+    if platform.is_linux() { return summon_hotkey_linux_label(hk) }
     if platform.is_windows() {
         return match hk {
             SummonHotkey.CmdSpace => "Ctrl+Space"
@@ -88,8 +107,9 @@ priv fn summon_hotkey_display_label(platform: Platform, hk: SummonHotkey) -> str
 
 /// Settings › Hotkeys row value for the current launcher state.
 priv fn summon_hotkey_settings_label(st: LauncherState) -> str {
-    if st.platform.is_linux() { return "" }
-    if !st.panel.active_hotkey_registered { return "None (unavailable)" }
+    if !st.panel.active_hotkey_registered {
+        return if st.platform.is_linux() { "Not bound" } else { "None (unavailable)" }
+    }
     let hk = st.panel.active_summon_hotkey
     if st.platform.is_macos() && hk is SummonHotkey.Custom { .. } {
         return app_hotkey_label(st, summon_hotkey_raw_label(hk))
@@ -99,7 +119,7 @@ priv fn summon_hotkey_settings_label(st: LauncherState) -> str {
 
 /// ASCII-friendly label for startup logs (`Cmd+Space`, `Opt+Space`, `Ctrl+Space`, `Alt+Space`, `cmd+shift+space`).
 priv fn summon_hotkey_boot_label(platform: Platform, hk: SummonHotkey) -> str {
-    if platform.is_windows() {
+    if !platform.is_macos() {
         return summon_hotkey_display_label(platform, hk)
     }
     match hk {
@@ -181,7 +201,7 @@ priv fn summon_hotkey_decode_tsv(cols: Vec<str>) -> SummonHotkey {
 }
 
 priv fn summon_parse_mod_token(tok: str, platform: Platform) -> Option<u32> {
-    if platform.is_windows() {
+    if !platform.is_macos() {
         return match tok {
             "ctrl" | "control" | "cmd" | "command" => .Some(MOD_CMD)
             "alt" | "opt" | "option" => .Some(MOD_ALT)
@@ -267,10 +287,6 @@ priv fn parse_summon_hotkey(raw: str, platform: Platform) -> Option<SummonHotkey
 /// Register `next` as the active summon hotkey, rolling back to the previous chord on failure.
 /// Updates `st.panel` and `st.overrides.summon_hotkey` in memory; callers persist `overrides.tsv`.
 priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: SummonHotkey, open_settings_on_spotlight_fail: bool) -> Result<str, str> needs { AppServices } {
-    if st.platform.is_linux() {
-        st.overrides.summon_hotkey = next
-        return .Ok("")
-    }
     if !st.is_live() {
         let target = summon_resolve_target(st.platform, next, st.panel.spotlight_owns_cmd_space)
         let disabled_sp = st.platform.is_macos() && target is SummonHotkey.CmdSpace && st.panel.spotlight_owns_cmd_space
@@ -292,10 +308,17 @@ priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: S
     let (prev_kc, prev_mods) = summon_hotkey_chord(prev)
     let next_lbl = summon_hotkey_compact_label(st.platform, target)
     let prev_lbl = summon_hotkey_compact_label(st.platform, prev)
-    if st.platform.is_windows() {
+    if !st.platform.is_macos() {
         if !host_register_summon_hotkey(host, next_kc.to_u64(), next_mods) {
             let restored = prev_reg && host_register_summon_hotkey(host, prev_kc.to_u64(), prev_mods)
             st.panel.active_hotkey_registered = restored
+            if st.platform.is_linux() {
+                return .Err(if restored {
+                    "$next_lbl is unavailable — staying on $prev_lbl"
+                } else {
+                    "Couldn’t bind $next_lbl — bind switchblade --toggle in your compositor"
+                })
+            }
             return .Err(if restored { "$next_lbl is already in use" } else { "No summon shortcut available" })
         }
         st.panel.active_summon_hotkey = target
@@ -337,7 +360,7 @@ priv fn app_rollback_summon_hotkey(mut st: LauncherState, host: HostHandle, prev
     st.overrides.summon_hotkey = prev_pref
     st.panel.active_summon_hotkey = prev_active
     st.panel.spotlight_owns_cmd_space = prev_sp
-    if st.is_live() && !st.platform.is_linux() {
+    if st.is_live() {
         host_unregister_summon_hotkey(host)
         if prev_reg {
             let (kc, mods) = summon_hotkey_chord(prev_active)
@@ -351,9 +374,25 @@ priv fn app_rollback_summon_hotkey(mut st: LauncherState, host: HostHandle, prev
     app_sync_hotkey_cmds(mut st)
 }
 
+/// Open the Summon Hotkey recorder on every platform, including Linux (X11 and GlobalShortcuts portal).
+priv fn app_open_summon_recorder(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !st.platform.is_linux() {
+        app_open_summon_hotkey_recorder(mut st, host)
+        return ()
+    }
+    let existing = if st.panel.active_hotkey_registered { summon_hotkey_raw_label(st.panel.active_summon_hotkey) } else { "" }
+    app_open_actions(mut st, host)
+    if !st.overlay.actions.open { ActionsMenuState.open_with(mut st.overlay.actions, []) }
+    st.overlay.actions.rec = HotkeyRecorderState.for_item(HotkeyRecorderTarget { key: SUMMON_RECORDER_KEY, title: SUMMON_HOTKEY_TITLE, existing: existing.clone(), icon_path: "", symbol: "command.square" })
+    st.overlay.actions.rec.existing = app_hotkey_label(st, existing)
+    st.overlay.actions.rec.summon_can_reset = !(st.overrides.summon_hotkey is SummonHotkey.Auto)
+    app_suspend_custom_hotkeys(host)
+    host_hotkey_recorder(host, true)
+    st.dirty = true
+}
+
 /// Apply a summon hotkey from a preset, toggle, onboarding, or `⌘⌫` reset, rejecting custom-hotkey collisions.
 priv fn app_set_summon_hotkey(mut st: LauncherState, host: HostHandle, next: SummonHotkey, now_ns: u64) needs { AppServices } {
-    if st.platform.is_linux() { return () }
     let sp = if st.platform.is_macos() && st.is_live() { host_spotlight_cmd_space_active() } else { st.panel.spotlight_owns_cmd_space }
     let target = summon_resolve_target(st.platform, next, sp)
     let (kc, mods) = summon_hotkey_chord(target)
@@ -380,6 +419,10 @@ priv fn build_summon_hotkey_actions(st: LauncherState) -> Vec<RowAction> {
     if st.platform.is_windows() {
         out.push(act_with_divider(act_make(RowActionKind.SummonOptSpace, "Use Alt+Space", "command.square", "")))
         out.push(act_make(RowActionKind.SummonCmdSpace, "Use Ctrl+Space", "command.square", ""))
+    } else if st.platform.is_linux() {
+        out.push(act_with_divider(act_make(RowActionKind.SummonOptSpace, "Use Alt+Space", "command.square", "")))
+        out.push(act_make(RowActionKind.SummonCmdSpace, "Use Ctrl+Space", "command.square", ""))
+        out.push(act_make(RowActionKind.SummonCtrlSpace, "Use Super+Space", "command.square", ""))
     } else {
         let cmd_title = if st.panel.spotlight_owns_cmd_space { "Use ⌘Space (Disable Spotlight)" } else { "Use ⌘Space" }
         out.push(act_with_divider(act_make(RowActionKind.SummonCmdSpace, cmd_title, "command.square", "")))
