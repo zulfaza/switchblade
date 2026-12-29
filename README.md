@@ -23,7 +23,7 @@ yay -S switchblade-bin                          # Arch Linux (AUR)
 
 The Mac app is signed and notarized, the Windows builds are Authenticode-signed, and both update themselves.
 
-Linux needs glibc 2.38 or newer (`getconf GNU_LIBC_VERSION`). Make the AppImage or executable runnable with `chmod +x`, start `switchblade --background`, then bind a shortcut to `switchblade` in your compositor.
+Linux needs glibc 2.38 or newer (`getconf GNU_LIBC_VERSION`). Make the AppImage or executable runnable with `chmod +x` and start `switchblade --background`. The built-in Summon Hotkey defaults to `Alt+Space` on X11 and on Wayland compositors with the `GlobalShortcuts` portal (configurable in onboarding and Settings › Hotkeys); when the portal isn’t available, bind a shortcut to `switchblade --toggle` in your compositor.
 
 
 ## What’s inside

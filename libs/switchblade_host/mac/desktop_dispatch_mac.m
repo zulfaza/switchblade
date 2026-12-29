@@ -187,6 +187,10 @@ uint64_t switchblade_mac_apps_for_file(const uint8_t *path, uint64_t path_len, u
     }
 }
 
+#ifndef DESKTOP_OPEN_FILE_WAIT_NS
+#define DESKTOP_OPEN_FILE_WAIT_NS (5LL * (int64_t)NSEC_PER_SEC)
+#endif
+
 uint64_t switchblade_mac_open_file_with(const uint8_t *file_path, uint64_t file_len, const uint8_t *app_path, uint64_t app_len) {
     if (!file_path || file_len == 0 || file_len >= PATH_MAX) return 0uLL;
     if (!app_path || app_len == 0 || app_len >= PATH_MAX) return 0uLL;
@@ -208,6 +212,8 @@ uint64_t switchblade_mac_open_file_with(const uint8_t *file_path, uint64_t file_
         NSURL *appURL = [NSURL fileURLWithPath:aExp isDirectory:aDir];
         if (!fileURL || !appURL) return 0uLL;
 
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block _Atomic bool opened = false;
         void (^launchBlock)(void) = ^{
             NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
             cfg.activates = YES;
@@ -215,8 +221,8 @@ uint64_t switchblade_mac_open_file_with(const uint8_t *file_path, uint64_t file_
                                withApplicationAtURL:appURL
                                       configuration:cfg
                                   completionHandler:^(NSRunningApplication * _Nullable app, NSError * _Nullable err) {
-                (void)app;
-                (void)err;
+                atomic_store_explicit(&opened, app != nil && err == nil, memory_order_release);
+                dispatch_semaphore_signal(done);
             }];
         };
         if ([NSThread isMainThread]) {
@@ -224,7 +230,12 @@ uint64_t switchblade_mac_open_file_with(const uint8_t *file_path, uint64_t file_
         } else {
             dispatch_async(dispatch_get_main_queue(), launchBlock);
         }
-        return 1uLL;
+        // LaunchServices runs the completion handler on a background queue; bound the wait so a
+        // stalled launch cannot block the caller indefinitely.
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, DESKTOP_OPEN_FILE_WAIT_NS)) != 0) {
+            return 0uLL;
+        }
+        return atomic_load_explicit(&opened, memory_order_acquire) ? 1uLL : 0uLL;
     }
 }
 

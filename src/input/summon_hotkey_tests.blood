@@ -374,3 +374,67 @@ test "Linux summon hotkey parses, labels, registers with fallback, and reports u
         }
     }
 }
+
+test "Windows and Linux fall back to Ctrl+Space when saved Alt+Space is taken, keeping macOS and interactive rollback intact" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let opts = CliOptions {}
+        let cli_alt = CliOptions { cli_hotkey: SummonHotkey.OptSpace }
+
+        // Free Alt+Space registers directly on Windows.
+        let (ok_hk, ok_note) = register_preferred_hotkey(host, Platform.Windows, opts, SummonHotkey.OptSpace, false)
+        assert ok_hk == SummonHotkey.OptSpace && ok_note == "Alt+Space"
+
+        // When Alt+Space is held by another app, Auto, saved Alt+Space, and --hotkey alt+space
+        // all fall back to Ctrl+Space on Windows (and Linux) without changing macOS.
+        provide { Input.SummonCmdOnly } {
+            let (wa_hk, wa_note) = register_preferred_hotkey(host, Platform.Windows, opts, SummonHotkey.Auto, false)
+            assert wa_hk == SummonHotkey.CmdSpace && wa_note == "Ctrl+Space (Alt+Space taken)"
+
+            let (ws_hk, ws_note) = register_preferred_hotkey(host, Platform.Windows, opts, SummonHotkey.OptSpace, false)
+            assert ws_hk == SummonHotkey.CmdSpace && ws_note == "Ctrl+Space (Alt+Space taken)"
+
+            let (wc_hk, wc_note) = register_preferred_hotkey(host, Platform.Windows, cli_alt, SummonHotkey.Auto, false)
+            assert wc_hk == SummonHotkey.CmdSpace && wc_note == "Ctrl+Space (Alt+Space taken)"
+
+            let (ls_hk, ls_note) = register_preferred_hotkey(host, Platform.Linux, opts, SummonHotkey.OptSpace, false)
+            assert ls_hk == SummonHotkey.CmdSpace && ls_note == "Ctrl+Space (Alt+Space taken)"
+
+            let (_, ms_note) = register_preferred_hotkey(host, Platform.MacOS, opts, SummonHotkey.OptSpace, false)
+            assert ms_note == "Hotkey unavailable"
+        }
+
+        // Saved Ctrl+Space still falls back to Alt+Space when Ctrl+Space is taken.
+        provide { Input.OptOnly } {
+            let (fb_hk, fb_note) = register_preferred_hotkey(host, Platform.Windows, opts, SummonHotkey.CmdSpace, false)
+            assert fb_hk == SummonHotkey.OptSpace && fb_note == "Alt+Space (Ctrl+Space taken)"
+        }
+
+        // When both Alt+Space and Ctrl+Space are taken, report unavailable.
+        provide { Input.Untrusted } {
+            let (_, un_note) = register_preferred_hotkey(host, Platform.Windows, opts, SummonHotkey.OptSpace, false)
+            assert un_note == "Hotkey unavailable"
+        }
+
+        // Runtime fallback shows the active Ctrl+Space chord in Settings while preserving the saved
+        // Alt+Space preference, and interactively picking a taken Alt+Space stays on Ctrl+Space.
+        let st = test_launcher(ViewMode.Settings, false)
+        st.platform = Platform.Windows
+        st.panel.settings.tab = SettingsSection.Hotkeys
+        st.overrides.summon_hotkey = SummonHotkey.OptSpace
+        provide { Input.SummonCmdOnly } {
+            let (active, note) = register_preferred_hotkey(host, st.platform, opts, st.overrides.summon_hotkey, false)
+            st.panel.active_summon_hotkey = active
+            st.panel.active_hotkey_registered = note != "Hotkey unavailable"
+            assert st.overrides.summon_hotkey == SummonHotkey.OptSpace
+            assert st.panel.active_hotkey_registered && settings_snapshot(st).summon_hotkey == "Ctrl+Space"
+
+            // Explicitly choosing the taken Alt+Space interactively fails and keeps Ctrl+Space bound.
+            st.overrides.summon_hotkey = SummonHotkey.CmdSpace
+            app_set_summon_hotkey(mut st, host, SummonHotkey.OptSpace, 100)
+            assert st.panel.active_summon_hotkey == SummonHotkey.CmdSpace && st.panel.active_hotkey_registered
+            assert st.overrides.summon_hotkey == SummonHotkey.CmdSpace
+            assert st.overlay.toast == "Alt+Space is already in use"
+        }
+    }
+}
