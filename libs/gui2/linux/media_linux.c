@@ -59,11 +59,55 @@ static void media_trim(char *s) {
     if (start > 0) memmove(s, s + start, n - start + 1u);
 }
 
+// Byte length of a valid non-NUL UTF-8 scalar starting at s (with rem bytes left), or 0.
+static size_t media_utf8_seq_len(const uint8_t *s, size_t rem) {
+    uint8_t b0 = s[0];
+    if (b0 == 0u) return 0u;
+    if (b0 < 0x80u) return 1u;
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (rem < 2u || (s[1] & 0xC0u) != 0x80u) return 0u;
+        return 2u;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (rem < 3u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return 0u;
+        if (b0 == 0xE0u && s[1] < 0xA0u) return 0u;
+        if (b0 == 0xEDu && s[1] >= 0xA0u) return 0u;
+        return 3u;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (rem < 4u || (s[1] & 0xC0u) != 0x80u ||
+            (s[2] & 0xC0u) != 0x80u || (s[3] & 0xC0u) != 0x80u) return 0u;
+        if (b0 == 0xF0u && s[1] < 0x90u) return 0u;
+        if (b0 == 0xF4u && s[1] >= 0x90u) return 0u;
+        return 4u;
+    }
+    return 0u;
+}
+
+// Drop invalid or truncated UTF-8 bytes in place and return the resulting length.
+static size_t media_clean_utf8(char *s, size_t len) {
+    size_t r = 0u, w = 0u;
+    while (r < len) {
+        size_t slen = media_utf8_seq_len((const uint8_t *)(s + r), len - r);
+        if (slen == 0u) {
+            r++;
+            continue;
+        }
+        if (w != r) memmove(s + w, s + r, slen);
+        r += slen;
+        w += slen;
+    }
+    s[w] = '\0';
+    return w;
+}
+
 static void media_sanitize(char *s) {
-    for (char *q = s; *q; q++) {
+    size_t len = 0u;
+    for (char *q = s; *q; q++, len++) {
         unsigned char c = (unsigned char)*q;
         if (c < 0x20u || c == 0x7fu) *q = ' ';
     }
+    (void)media_clean_utf8(s, len);
 }
 
 static size_t media_split_sep(char *s, char **fields, size_t max) {
@@ -283,10 +327,70 @@ static const char *media_bus_after_key(const char *meta, const char *key) {
     return p ? p + strlen(pat) : NULL;
 }
 
+static int media_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+// Decode one byte inside a busctl (systemd cescape) quoted string and advance *pp.
+// Returns false only at end-of-input, including a dangling trailing backslash.
+static bool media_bus_next_byte(const char **pp, uint8_t *out) {
+    const char *p = *pp;
+    if (*p == '\0') return false;
+    if (*p != '\\') {
+        *out = (uint8_t)*p;
+        *pp = p + 1;
+        return true;
+    }
+    char c = p[1];
+    if (c == '\0') {
+        *pp = p + 1;
+        return false;
+    }
+    if (c >= '0' && c <= '3' && p[2] >= '0' && p[2] <= '7' && p[3] >= '0' && p[3] <= '7') {
+        *out = (uint8_t)(((c - '0') << 6) | ((p[2] - '0') << 3) | (p[3] - '0'));
+        *pp = p + 4;
+        return true;
+    }
+    if (c == 'x') {
+        int hi = media_hex_val(p[2]);
+        int lo = hi >= 0 ? media_hex_val(p[3]) : -1;
+        if (lo >= 0) {
+            *out = (uint8_t)((hi << 4) | lo);
+            *pp = p + 4;
+            return true;
+        }
+    }
+    switch (c) {
+        case '"':  *out = '"';  break;
+        case '\\': *out = '\\'; break;
+        case '\'': *out = '\''; break;
+        case 'a':  *out = '\a'; break;
+        case 'b':  *out = '\b'; break;
+        case 'f':  *out = '\f'; break;
+        case 'n':  *out = '\n'; break;
+        case 'r':  *out = '\r'; break;
+        case 't':  *out = '\t'; break;
+        case 'v':  *out = '\v'; break;
+        default:
+            // Keep unrecognized, short, or out-of-range escapes literal (e.g. \400, \77, \34).
+            *out = '\\';
+            *pp = p + 1;
+            return true;
+    }
+    *pp = p + 2;
+    return true;
+}
+
 // The first quoted string of the value at p: type "s"/"o", or an array "as 1 \"x\"".
-static bool media_bus_string(const char *p, char *out, size_t cap) {
-    if (!p || cap == 0) return false;
-    out[0] = 0;
+// Decodes busctl/cescape sequences, drops NUL and invalid/truncated UTF-8 bytes, and
+// stores the pointer just past the closing quote in *end_out when non-NULL.
+static bool media_bus_string_scan(const char *p, char *out, size_t cap, const char **end_out) {
+    if (end_out) *end_out = p;
+    if (!p || !out || cap == 0u) return false;
+    out[0] = '\0';
     p = media_skip_spaces(p);
     while (*p >= 'a' && *p <= 'z') p++;
     p = media_skip_spaces(p);
@@ -296,16 +400,22 @@ static bool media_bus_string(const char *p, char *out, size_t cap) {
         p++;
     }
     p = media_skip_spaces(p);
-    if (*p != '"') return false;
-    if (count < 0) return false;
+    if (*p != '"' || count < 0) return false;
     p++;
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1u < cap) {
-        if (*p == '\\' && p[1]) p++;
-        out[i++] = *p++;
+    size_t i = 0u;
+    while (*p && *p != '"') {
+        uint8_t b = 0u;
+        if (!media_bus_next_byte(&p, &b)) break;
+        if (b != 0u && i + 1u < cap) out[i++] = (char)b;
     }
-    out[i] = 0;
-    return i > 0;
+    if (*p == '"') p++;
+    if (end_out) *end_out = p;
+    i = media_clean_utf8(out, i);
+    return i > 0u;
+}
+
+static bool media_bus_string(const char *p, char *out, size_t cap) {
+    return media_bus_string_scan(p, out, cap, NULL);
 }
 
 static bool media_bus_i64(const char *p, int64_t *out) {

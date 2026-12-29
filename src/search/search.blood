@@ -69,8 +69,9 @@ priv fn f2p_word_start_has_byte_hi(low: str, ws_hi: u64, c: u8) -> bool {
     false
 }
 
-priv fn f2p_is_hidden(hidden_keys: Map<str, bool>, path: str) -> bool {
-    hidden_keys.len() > 0 && hidden_keys.contains_str("file:$path")
+@budget(max_heap_allocs: 0)
+priv fn f2p_is_excluded(hidden_paths: Vec<str>, ignore_patterns: Vec<str>, ci: bool, entry: FileEntry) -> bool {
+    (hidden_paths.len() > 0 || ignore_patterns.len() > 0) && file_is_excluded(hidden_paths, ignore_patterns, entry.path, entry.kind is EntryKind.Dir, ci)
 }
 
 /// Phase 5b verified two-phase bounded FileIndex search:
@@ -84,18 +85,21 @@ priv fn search_files_two_phase(
     catalog_strong_hits: u64,
     limit: u64,
 ) -> FileSearchTwoPhase {
-    search_files_two_phase_visible(idx, terms, in_files_scope, catalog_strong_hits, limit, Map.new())
+    search_files_two_phase_visible(idx, terms, in_files_scope, catalog_strong_hits, limit, [], [], true)
 }
 
-/// Same as `search_files_two_phase`, skipping entries whose `file:<path>` key is in `hidden_keys`
-/// before capping so excluded files never consume result slots or suppress Stage 2.
+/// Same as `search_files_two_phase`, skipping entries excluded by hidden `file:` paths (including
+/// descendants of hidden folders) or `ignore_patterns` before capping so excluded files never
+/// consume result slots or suppress Stage 2.
 priv fn search_files_two_phase_visible(
     idx: SearchIndex,
     terms: Vec<str>,
     in_files_scope: bool,
     catalog_strong_hits: u64,
     limit: u64,
-    hidden_keys: Map<str, bool>,
+    hidden_paths: Vec<str>,
+    ignore_patterns: Vec<str>,
+    ci: bool,
 ) -> FileSearchTwoPhase {
     let hits: Vec<FileMatchHit> = Vec.with_capacity(limit)
     let n = idx.entries.len()
@@ -142,7 +146,7 @@ priv fn search_files_two_phase_visible(
                     let mr = match_contiguous(idx.entries[i].name, idx.entries[i].name_lower, ws, t0)
                     if mr.lexical_cb >= min_lex {
                         matched_name = true
-                        if !f2p_is_hidden(hidden_keys, idx.entries[i].path) {
+                        if !f2p_is_excluded(hidden_paths, ignore_patterns, ci, idx.entries[i]) {
                             let nlen = idx.entries[i].name.len()
                             let dep = idx.entries[i].depth
                             f2p_insert_top(mut hits, FileMatchHit {
@@ -159,7 +163,7 @@ priv fn search_files_two_phase_visible(
             if !matched_name && allow_path && (idx.path_masks[i] & cm0) == cm0 && (idx.path_bigrams[i] & bm0) == bm0 {
                 let can_enter = hits.len() < limit || hits[limit - 1].order_cb < max_path_sc
                 if can_enter {
-                    if find_sub_from(idx.entries[i].path_lower, t0, 0) is .Some && !f2p_is_hidden(hidden_keys, idx.entries[i].path) {
+                    if find_sub_from(idx.entries[i].path_lower, t0, 0) is .Some && !f2p_is_excluded(hidden_paths, ignore_patterns, ci, idx.entries[i]) {
                         let nlen = idx.entries[i].name.len()
                         let dep = idx.entries[i].depth
                         f2p_insert_top(mut hits, FileMatchHit {
@@ -208,7 +212,7 @@ priv fn search_files_two_phase_visible(
                     break false
                 }
             } else { true }
-            if ok && tot >= min_lex && !f2p_is_hidden(hidden_keys, idx.entries[i].path) {
+            if ok && tot >= min_lex && !f2p_is_excluded(hidden_paths, ignore_patterns, ci, idx.entries[i]) {
                 let nlen = idx.entries[i].name.len()
                 let dep = idx.entries[i].depth
                 let prior = if best_cls is MatchClass.PathOnly { f2p_depth_prior(dep) - 600 } else { f2p_depth_prior(dep) }
@@ -242,7 +246,7 @@ priv fn search_files_two_phase_visible(
                 }
                 let k_val = (idx.entries[i].depth.to_u64() << 16) | std.num.min(idx.entries[i].name.len(), 65535)
                 if cands.len() == cap_m && k_val >= cands[cap_m - 1].1 { continue }
-                if f2p_is_hidden(hidden_keys, idx.entries[i].path) { continue }
+                if f2p_is_excluded(hidden_paths, ignore_patterns, ci, idx.entries[i]) { continue }
                 cands.insert_top_k(move (i, k_val), cap_m, |a: (u64, u64), b: (u64, u64)| -> bool { a.1 < b.1 })
             }
         } else {
@@ -268,7 +272,7 @@ priv fn search_files_two_phase_visible(
                 if !all_ok || !name_ok { continue }
                 let k_val = (idx.entries[i].depth.to_u64() << 16) | std.num.min(idx.entries[i].name.len(), 65535)
                 if cands.len() == cap_m && k_val >= cands[cap_m - 1].1 { continue }
-                if f2p_is_hidden(hidden_keys, idx.entries[i].path) { continue }
+                if f2p_is_excluded(hidden_paths, ignore_patterns, ci, idx.entries[i]) { continue }
                 cands.insert_top_k(move (i, k_val), cap_m, |a: (u64, u64), b: (u64, u64)| -> bool { a.1 < b.1 })
             }
         }

@@ -20,7 +20,7 @@ temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 bash "$(dirname "$0")/release-notes.sh" "$version" > "$temporary/notes.md"
 if ! gh release view "$tag" -R "$repo" --json name > /dev/null 2>&1; then
-  gh release create "$tag" -R "$repo" --verify-tag --title "Switchblade $version" \
+  gh release create "$tag" -R "$repo" --verify-tag --title "$tag" \
     --notes-file "$temporary/notes.md" --latest=true
 fi
 gh release view "$tag" -R "$repo" --json assets > "$temporary/release.json"

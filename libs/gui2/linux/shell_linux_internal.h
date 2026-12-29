@@ -45,6 +45,22 @@ struct xkb_compose_state;
 struct SbHotkeyMgr;
 
 #define INBOX_CAP 256u
+#define SB_MAX_WL_OUTPUTS 16u
+
+typedef struct SbWlOutput {
+    uint32_t          name;
+    struct wl_output *proxy;
+    int32_t           scale;
+} SbWlOutput;
+
+typedef struct SbWlBackdrop {
+    uint32_t                         output_name;
+    bool                             has_output;
+    bool                             configured;
+    struct wl_surface               *surf;
+    struct sb_zwlr_layer_surface_v1 *layer;
+    struct sb_wp_viewport           *viewport;
+} SbWlBackdrop;
 
 typedef struct LinuxShell {
     Gui2LinuxSurfaceKind kind;
@@ -94,7 +110,7 @@ typedef struct LinuxShell {
     struct wl_seat       *wl_seat;
     struct wl_keyboard   *wl_kbd;
     struct wl_pointer    *wl_ptr;
-    struct wl_output     *wl_out;
+    SbWlOutput            wl_outputs[SB_MAX_WL_OUTPUTS];
     struct wl_shm        *wl_shm;
     struct wl_surface    *wl_surf;
     struct wl_surface    *wl_ptr_surf;
@@ -108,11 +124,8 @@ typedef struct LinuxShell {
     struct sb_zwlr_layer_surface_v1          *wl_layer_surf;
     struct sb_zwp_text_input_manager_v3      *wl_ti_mgr;
     struct sb_zwp_text_input_v3              *wl_ti;
-    struct wl_surface                        *wl_backdrop_surf;
-    struct sb_zwlr_layer_surface_v1          *wl_backdrop_layer;
-    struct sb_wp_viewport                    *wl_backdrop_viewport;
-    struct wl_buffer                         *wl_backdrop_buf;
-    bool                  wl_backdrop_configured;
+    SbWlBackdrop          wl_backdrops[SB_MAX_WL_OUTPUTS];
+    struct wl_buffer     *wl_backdrop_buf;
     uint32_t              wl_layer_shell_ver;
     uint32_t              wl_frac_scale_120;
     struct xkb_context       *xkb_ctx;

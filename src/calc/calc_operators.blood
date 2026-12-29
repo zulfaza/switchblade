@@ -1,5 +1,5 @@
 /// Operators beyond arithmetic for the calculator: bitwise (`5 & 3`, `1 << 4`), comparisons
-/// (`2^10 > 1000`), implicit multiplication (`2(3 + 4)`), scientific literals (`1e5`), and the last
+/// (`2^10 > 1000`), implicit multiplication (`2(3 + 4)`), exponents (`1e5 + 1`), and the last
 /// complete result while an operator still waits for its right side (`5 +`).
 namespace switchblade
 
@@ -47,7 +47,7 @@ priv fn calc_is_call_at(input: str, at: u64, end: u64) -> bool {
 }
 
 /// Whether what starts at `at` multiplies the value before it. An opening parenthesis must touch that
-/// value, and a number never follows another value, so `5 3` and `(555)123` stay searches.
+/// value, and a number never follows another value, so `8 3` and `(555)123` stay searches.
 @budget(max_heap_allocs: 0)
 priv fn calc_implicit_mul(input: str, at: u64, tokens: Vec<CalcTok>) -> bool {
     if tokens.len() == 0 || !calc_ends_value(tokens[tokens.len() - 1]) { return false }
@@ -102,6 +102,7 @@ priv fn calc_parse_bits(mut p: CalcParser, level: u64) -> Option<CalcVal> {
         let tok = p.tokens[p.pos]
         p.pos = p.pos + 1
         let rhs = calc_parse_bits(mut p, level + 1) ?? return .None
+        if acc.unit is .Some(_) || rhs.unit is .Some(_) { return .None }
         let out = calc_apply_bits(tok, acc.value, rhs.value) ?? return .None
         acc = CalcVal { value: out, from_pct: false }
     }
@@ -142,20 +143,27 @@ priv fn calc_find_compare(s: str) -> Option<(CalcCompare, u64, u64)> {
     found
 }
 
-/// `true` or `false` for a comparison. Sides that differ only by binary rounding are equal.
+/// Whether `a op b` holds. Integers compare exactly, and other sides that differ only by binary rounding
+/// are equal.
+@budget(max_heap_allocs: 0)
+priv fn calc_compare_holds(op: CalcCompare, a: f64, b: f64) -> bool {
+    let exact = a == trunc_f64(a) && b == trunc_f64(b) && std.num.max(a.abs(), b.abs()) <= CALC_MAX_SAFE_INT_F64 + 1.0
+    let same = if exact { a == b } else { (a - b).abs() <= std.num.max(a.abs(), b.abs()) * CALC_ULP * 4.0 }
+    match op {
+        CalcCompare.Equal => same,
+        CalcCompare.NotEqual => !same,
+        CalcCompare.Less => !same && a < b,
+        CalcCompare.LessEqual => same || a < b,
+        CalcCompare.Greater => !same && a > b,
+        CalcCompare.GreaterEqual => same || a > b,
+    }
+}
+
 priv fn calc_eval_compare(s: str) -> Option<bool> {
     let (op, lhs_end, rhs_start) = calc_find_compare(s) ?? return .None
     let a = calc_eval_sub(s[0..lhs_end], true) ?? return .None
     let b = calc_eval_sub(s[rhs_start..s.len()], true) ?? return .None
-    let same = (a.value - b.value).abs() <= std.num.max(a.value.abs(), b.value.abs()) * 0.000000000001
-    .Some(match op {
-        CalcCompare.Equal => same,
-        CalcCompare.NotEqual => !same,
-        CalcCompare.Less => !same && a.value < b.value,
-        CalcCompare.LessEqual => same || a.value < b.value,
-        CalcCompare.Greater => !same && a.value > b.value,
-        CalcCompare.GreaterEqual => same || a.value > b.value,
-    })
+    .Some(calc_compare_holds(op, a.value, b.value))
 }
 
 /// The expression before one trailing operator. After a lone number the operator needs a space
@@ -173,21 +181,11 @@ priv fn calc_unfinished_prefix(s: str) -> Option<str> {
     .Some(prefix)
 }
 
-/// The value of an expression that ends in an operator, up to that operator.
+/// The value of an expression that ends in an operator, up to that operator. A lone constant has none, so
+/// that `e-` stays the start of `e-mail`.
 priv fn calc_eval_unfinished(s: str) -> Option<f64> {
     let prefix = calc_unfinished_prefix(s) ?? return .None
+    if std.text.skip_bytes(prefix, 0, std.text.is_ascii_alpha) == prefix.len() { return .None }
     let cv = calc_eval_sub(prefix, true) ?? return .None
     .Some(cv.value)
-}
-
-/// The value of a lone scientific literal: `1e5`, `-2.5e-3`.
-priv fn calc_eval_scientific(s: str) -> Option<f64> {
-    if s.len() < 3 || !(std.text.is_ascii_digit(s.byte(s.len() - 1))) { return .None }
-    for k in 1..(s.len() - 1) {
-        if std.text.ascii_lower(s.byte(k)) != 'e' { continue }
-        if !std.text.is_ascii_digit(s.byte(k - 1)) || calc_exponent_end(s, k) != Option<u64>.Some(s.len()) { return .None }
-        let v = parse_f64(s) ?? return .None
-        return if is_finite_f64(v) { .Some(v) } else { .None }
-    }
-    .None
 }

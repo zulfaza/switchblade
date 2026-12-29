@@ -7,6 +7,11 @@
 extern "C" {
 #endif
 
+// Matches UI_MOD_REPEAT in ../win/compat/ui_host_abi.h: a held key's auto-repeat.
+#ifndef UI_MOD_REPEAT
+#define UI_MOD_REPEAT        16u
+#endif
+
 // Capability mask returned by macOS blood_ui_capabilities() (all 15 UI_CAP_* bits).
 #define UI_CAP_MAC_ALL           0x7FFFuLL
 

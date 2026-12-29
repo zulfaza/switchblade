@@ -283,6 +283,7 @@ extern uint64_t ui_metal_test_instance_grows(UiMetal *);
 extern bool ui_metal_test_app_icon(void);
 extern bool ui_shell_test_frost(void);
 extern bool ui_shell_test_panel_level_behavior(void);
+extern bool ui_shell_test_mouse_moved_routing(void);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
 extern uint64_t ui_metal_test_frame_builds(UiMetal *);
@@ -1383,8 +1384,9 @@ int main(int argc, char **argv) {
             bool icon = ui_metal_test_app_icon();
             bool frost = ui_shell_test_frost();
             bool panel_level = ui_shell_test_panel_level_behavior();
-            printf("app_icon=%s native_frost=%s panel_level=%s\n", icon ? "ok" : "FAILED", frost ? "ok" : "FAILED", panel_level ? "ok" : "FAILED");
-            return shaders && growth && labels && fonts_mt && icon && frost && panel_level ? 0 : 1;
+            bool mouse_moved = ui_shell_test_mouse_moved_routing();
+            printf("app_icon=%s native_frost=%s panel_level=%s mouse_moved=%s\n", icon ? "ok" : "FAILED", frost ? "ok" : "FAILED", panel_level ? "ok" : "FAILED", mouse_moved ? "ok" : "FAILED");
+            return shaders && growth && labels && fonts_mt && icon && frost && panel_level && mouse_moved ? 0 : 1;
         }
     }
 #endif

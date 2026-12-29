@@ -641,6 +641,16 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
 }
 uint64_t switchblade_mac_should_suppress_blur(uint64_t host) { (void)host; return 0; }
 uint64_t switchblade_mac_start_drag(uint64_t host) { (void)host; return 0; }
+uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0;
+    if (s->headless) return 1;
+    if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn && s->xcb_win) {
+        sb_sh_display_apply_size(s, true, false);
+        return 1;
+    }
+    return (s->kind == GUI2_LINUX_SURFACE_WAYLAND && s->wl_layer_surf) ? 1 : 0;
+}
 uint64_t switchblade_mac_headless_step(uint64_t host) { (void)host; return 0; }
 uint64_t switchblade_mac_sync_frame(uint64_t host) {
     BORROW_SHELL(s, host);

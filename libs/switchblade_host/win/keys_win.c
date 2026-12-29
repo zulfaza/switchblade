@@ -25,7 +25,8 @@
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
 #define SB_HK_KEY_OFFSET 4u
-#define SB_HK_KEY_MASK 3u
+#define SB_HK_KEY_MASK 15u
+#define SB_HK_QUICK_MASK 3u
 #define SB_HK_QUICK_ESCAPE 1u
 #define SB_HK_QUICK_CAPS 2u
 #define SB_HK_QUICK_NS 1000000000ull
@@ -404,7 +405,7 @@ uint64_t switchblade_mac_hyperkey_set(uint64_t host, uint64_t config, const uint
     (void)marker_len;
     bool on = (config & SWITCHBLADE_HYPERKEY_ON) != 0u;
     uint32_t shift = (config & SWITCHBLADE_HYPERKEY_SHIFT) != 0u ? 1u : 0u;
-    uint32_t quick = (uint32_t)((config >> 2) & SB_HK_KEY_MASK);
+    uint32_t quick = (uint32_t)((config >> 2) & SB_HK_QUICK_MASK);
     uint32_t key = (uint32_t)((config >> SB_HK_KEY_OFFSET) & SB_HK_KEY_MASK);
     if (quick > SB_HK_QUICK_CAPS) quick = 0u;
     if (key > 2u) key = 0u;

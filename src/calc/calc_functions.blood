@@ -40,6 +40,37 @@ priv fn calc_apply_hyperbolic(kind: CalcFn, x: f64) -> Option<f64> {
     }
 }
 
+@derive(Eq, Copy)
+priv enum CalcRounding { Nearest, Up, Down }
+
+/// The nearest whole number, with halves away from zero. A value a few units in the last place under a
+/// half is that half: `1.005 * 100` is `100.49999999999999`.
+@budget(max_heap_allocs: 0)
+priv fn calc_round_half(v: f64) -> f64 {
+    let mag = v.abs()
+    let low = std.f64.floor(mag)
+    let slack = std.num.min(mag * CALC_ULP * 4.0, 0.000001)
+    let out = if mag - low + slack >= 0.5 { low + 1.0 } else { low }
+    if v < 0.0 { -out } else { out }
+}
+
+/// `v` in whole steps. Steps such as `0.01` count as hundredths, because the step itself is not exact.
+@budget(max_heap_allocs: 0)
+priv fn calc_round_to(v: f64, step: f64, mode: CalcRounding) -> f64 {
+    let per_one = std.f64.round(1.0 / step)
+    let divides = step < 1.0 && (1.0 / step - per_one).abs() <= per_one * 0.000000000001
+    let steps = if divides { v * per_one } else { v / step }
+    if !is_finite_f64(steps) || steps.abs() > CALC_MAX_SAFE_INT_F64 { return v }
+    let near = std.f64.round(steps)
+    let whole = if (steps - near).abs() < 0.000000001 { near } else {
+        match mode { CalcRounding.Nearest => calc_round_half(steps), CalcRounding.Up => std.f64.ceil(steps), CalcRounding.Down => std.f64.floor(steps) }
+    }
+    if divides { whole / per_one } else { whole * step }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn calc_round_places_of(v: f64, places: u64) -> f64 { calc_round_to(v, 1.0 / pow_u64(10.0, places), CalcRounding.Nearest) }
+
 /// `round(x, places)`, `log(x, base)` and the functions that always take two arguments.
 @budget(max_heap_allocs: 0)
 priv fn calc_apply_pair(kind: CalcFn, x: f64, y: f64) -> Option<f64> {
@@ -47,8 +78,7 @@ priv fn calc_apply_pair(kind: CalcFn, x: f64, y: f64) -> Option<f64> {
         CalcFn.Round => {
             let places = calc_safe_int(y) ?? return .None
             if y < 0.0 || places > 12 { return .None }
-            let scale = pow_u64(10.0, places)
-            std.f64.round(x * scale) / scale
+            calc_round_places_of(x, places)
         },
         CalcFn.Log10 => {
             if x <= 0.0 || y <= 0.0 || y == 1.0 { return .None }
@@ -117,4 +147,17 @@ priv fn calc_share_phrase_end(input: str, at: u64) -> Option<u64> {
     if !calc_match_word_at(input, at, "gratuity") { return .None }
     let on_at = skip_spaces(input, at + 8)
     if on_at > at + 8 && calc_match_word_at(input, on_at, "on") && calc_after_op_ok(input, on_at + 2) { .Some(on_at + 2) } else { .None }
+}
+
+/// Whether the commas in a call of `kind` part its arguments and never group thousands.
+@budget(max_heap_allocs: 0)
+priv fn calc_fn_takes_commas(kind: CalcFn) -> bool { calc_fn_is_list(kind) || kind is CalcFn.Round || kind is CalcFn.Log10 }
+
+/// Whether the parenthesis at `at` opens a call whose commas part arguments.
+@budget(max_heap_allocs: 0)
+priv fn calc_opens_arguments(input: str, at: u64) -> bool {
+    let start = at
+    while start > 0 && std.text.is_ascii_alnum(input.byte(start - 1)) { start = start - 1 }
+    while start < at && std.text.is_ascii_digit(input.byte(start)) { start = start + 1 }
+    calc_fn_from_word(input[start..at]) is .Some(kind) && calc_fn_takes_commas(kind)
 }

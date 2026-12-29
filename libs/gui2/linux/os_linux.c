@@ -689,6 +689,12 @@ uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
     return (uint64_t)n < c ? (uint64_t)n : c - 1u;
 }
 
+uint64_t switchblade_mac_number_region(uint8_t *b, uint64_t c) {
+    (void)b;
+    (void)c;
+    return 0;
+}
+
 // ============================================================================
 // macOS-specific stubs (Camera / EventKit Schedule / TCC / Updater / OpenCode AX)
 // ============================================================================
@@ -778,6 +784,7 @@ uint64_t switchblade_mac_clipboard_read_rich(uint64_t host, uint64_t fmt, uint8_
 uint64_t switchblade_mac_write_clipboard_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
 uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
 uint64_t switchblade_mac_ax_paste_back_secret(uint64_t host, const uint8_t *buf, uint64_t len);
+uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_apps_for_file(const uint8_t *path, uint64_t path_len, uint8_t *out, uint64_t out_cap);
 uint64_t switchblade_mac_open_file_with(const uint8_t *file_path, uint64_t file_len, const uint8_t *app_path, uint64_t app_len);
 int64_t  switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, uint64_t op);
