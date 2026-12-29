@@ -20,6 +20,36 @@ priv fn app_win_batch_drive(host: HostHandle, mut tx: WinBatchTxn) needs { Windo
     }
 }
 
+/// Confirm every attempted window returned to its `before` frame after a failed batch. If a failed
+/// apply or revert left a window displaced, attempt one explicit revert before checking again;
+/// otherwise downgrade `RolledBack` to `PartialRollback` so the toast never overclaims recovery.
+priv fn app_win_batch_confirm_rollback(host: HostHandle, mut tx: WinBatchTxn) needs { Windows } {
+    if !(tx.phase is WinBatchPhase.RolledBack) { return () }
+    let wins = win_metrics_parse_windows(host_window_metrics_read_pairs(host))
+    if win_batch_verify_restored(tx, wins) { return () }
+    let n = std.num.min(tx.attempted_count, tx.moves.len())
+    let retried = false
+    let i: u64 = n
+    while i > 0 {
+        i = i - 1
+        let m = tx.moves[i]
+        let displaced = match win_snapshot_find(wins, m.id) {
+            .Some(s) => !win_rects_close(s.frame, m.before, WIN_PAIR_UNCHANGED_TOL_PT)
+            .None => false
+        }
+        if displaced {
+            let _ = host_window_set_frame_strict(host, m.id.wid, m.id.pid, m.before)
+            retried = true
+        }
+    }
+    if retried {
+        let retry_wins = win_metrics_parse_windows(host_window_metrics_read_pairs(host))
+        win_batch_confirm_rollback(mut tx, retry_wins)
+    } else {
+        tx.phase = WinBatchPhase.PartialRollback
+    }
+}
+
 /// Pair the selected window (`sel`) side by side with the originating window on the originating display.
 priv fn app_windows_pair_with_current(mut st: LauncherState, host: HostHandle, sel: OpenWindow, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.platform.is_macos() {
@@ -92,6 +122,7 @@ priv fn app_windows_pair_with_current(mut st: LauncherState, host: HostHandle, s
             }
         }
     }
+    app_win_batch_confirm_rollback(host, mut tx)
     app_notify_hud(mut st, host, win_batch_error_toast(tx.phase, false), AUDIO_TOAST_TTL_MS, now_ns)
 }
 
@@ -146,6 +177,7 @@ priv fn app_try_restore_window_group(mut st: LauncherState, host: HostHandle, ra
     }
     let tx = WinBatchTxn.new(moves)
     app_win_batch_drive(host, mut tx)
+    app_win_batch_confirm_rollback(host, mut tx)
     match tx.phase {
         WinBatchPhase.Committed => {
             win_group_finish_restore(mut st.live.win_layout, gen, target_id, now_ns)

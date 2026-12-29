@@ -36,7 +36,8 @@ extern "C" {
 #define UI_WINDOW_LEVEL_POPUP        3u
 #define UI_WINDOW_LEVEL_SCREEN_SAVER 4u
 
-// blood_ui_present_frame flag bits: synchronous subview transaction, or offscreen-only render.
+// blood_ui_present_frame flag bits: synchronous subview transaction, offscreen render, or cache warmup.
+#define UI_PRESENT_PREWARM        0x20u
 #ifndef UI_PRESENT_SYNC_TX
 #define UI_PRESENT_SYNC_TX        0x10u
 #endif
