@@ -165,6 +165,7 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 // A plugin calendar read finished: b is the request id for switchblade_mac_calendar_take.
 #define SWITCHBLADE_MENU_CALENDAR_READ_DONE 336
 #define SWITCHBLADE_MENU_SYSTEM_SLEEP       337
+#define SWITCHBLADE_MENU_PLUGIN_MENU_BAR    338
 #define SWITCHBLADE_MENU_CONTEXT_READY      401
 #define SWITCHBLADE_MENU_EMOJI_SEMANTIC_READY 411
 // A scheduled paste returns a ticket (>1). Event b is +ticket for dispatch or -ticket for cancellation.
@@ -271,6 +272,7 @@ uint64_t switchblade_mac_toggle_knobs(uint64_t host, uint64_t mode);
 uint64_t switchblade_mac_set_menu_bar_visible(uint64_t host, uint64_t visible);
 uint64_t switchblade_mac_set_menu_bar_title(uint64_t host, const uint8_t *title, uint64_t title_len);
 uint64_t switchblade_mac_set_menu_bar_meeting(uint64_t host, const uint8_t *line, uint64_t line_len);
+uint64_t switchblade_mac_plugin_menu_bar_set(uint64_t host, uint64_t slot, const uint8_t *data, uint64_t len);
 uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len);
 uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slug_len, uint8_t *out, uint64_t out_cap);
 float    switchblade_mac_measure_text_active(const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight);

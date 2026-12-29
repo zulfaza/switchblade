@@ -45,6 +45,11 @@ uint64_t switchblade_mac_calendar_take(uint32_t req_id, uint8_t *buf, uint64_t c
     return 0u;
 }
 
+uint64_t switchblade_mac_plugin_menu_bar_set(uint64_t host, uint64_t slot, const uint8_t *data, uint64_t len) {
+    (void)host; (void)slot; (void)data; (void)len;
+    return 0u;
+}
+
 uint64_t switchblade_mac_open_dialog_status(uint64_t host) {
     (void)host;
     return 0u;
