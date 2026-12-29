@@ -1,7 +1,6 @@
 // Switchblade macOS panel lifecycle, screen placement, headless stepper & transient pasteboard transaction
 // (libs/switchblade_host/mac/desktop_mac.m).
 #include "desktop_internal.h"
-#include "panel_placement.h"
 #include "launcher_import.h"
 #include "import_review.h"
 #include <crt_externs.h>
@@ -94,26 +93,6 @@ static void desktop_schedule_focus_check(SwitchbladeDesktop *d) {
     });
 }
 
-void desktop_position_panel_on_active_screen(SwitchbladeDesktop *d) {
-    NSWindow *win = desktop_window(d);
-    if (!win) return;
-    NSPoint mouse = [NSEvent mouseLocation];
-    NSScreen *target = [NSScreen mainScreen];
-    for (NSScreen *scr in [NSScreen screens]) {
-        if (NSPointInRect(mouse, scr.frame)) {
-            target = scr;
-            break;
-        }
-    }
-    if (!target) return;
-    NSRect frame = panel_placement(target.visibleFrame, NSMakeSize(d->w_pt, d->h_pt),
-                                   blood_ui_ui_scale(d->host), win.frame, &d->automatic_frame);
-    blood_ui_set_logical_size(d->host, d->w_pt, d->h_pt);
-    [win setFrame:frame display:NO];
-    CGFloat sc = win.backingScaleFactor;
-    if (sc >= 1.0) d->scale = (float)sc;
-}
-
 // ============================================================================
 // Panel Lifecycle, Blur Guards, Drag, Headless Step & Frame Sync
 // ============================================================================
@@ -173,6 +152,7 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
         win.animationBehavior = NSWindowAnimationBehaviorNone;
         win.movableByWindowBackground = NO;
         desktop_position_panel_on_active_screen(d);
+        desktop_ascii_attach(win);
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         d->screen_obs = [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
@@ -181,6 +161,7 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
                                     usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
             if (desktop_current() != d || d->headless || !atomic_load(&d->visible)) return;
+            desktop_remember_panel(d, true);
             desktop_position_panel_on_active_screen(d);
             if (d->knobs_want_open && d->knobs_ctrl) {
                 gui2_knobs_set_visible(d->knobs_ctrl, true, launcher_card_screen_rect(d));
@@ -285,6 +266,7 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
             switchblade_summon_keys_on_visible(true);
             desktop_schedule_focus_check(d);
         } else {
+            if (was_vis) desktop_remember_panel(d, false);
             d->focus_check_gen++;
             switchblade_summon_keys_on_visible(false);
             uint64_t gen = ++d->summon_gen;
@@ -384,6 +366,7 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
         switchblade_url_detach(host);
         @autoreleasepool {
             (void)switchblade_mac_set_menu_bar_visible(host, 0uLL);
+            desktop_ascii_detach();
             NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
             if (d->screen_obs) { [nc removeObserver:d->screen_obs]; d->screen_obs = nil; }
             if (d->key_obs) { [nc removeObserver:d->key_obs]; d->key_obs = nil; }

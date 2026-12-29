@@ -30,3 +30,16 @@ static inline NSRect panel_placement(NSRect work, NSSize logical, CGFloat scale,
 static inline void panel_placement_reset(NSRect *automatic) {
     *automatic = NSZeroRect;
 }
+
+// Whether the panel is off its automatic place, and how far its top center is from it.
+static inline BOOL panel_moved(NSRect current, NSRect automatic, NSPoint *offset) {
+    *offset = NSMakePoint(NSMidX(current) - NSMidX(automatic), NSMaxY(current) - NSMaxY(automatic));
+    return fabs(offset->x) > 1 || fabs(offset->y) > 1;
+}
+
+// The panel at `offset` from its automatic place, kept inside the work area.
+static inline NSRect panel_placement_at(NSRect work, NSSize logical, CGFloat scale, NSPoint offset, NSRect *automatic) {
+    panel_placement_reset(automatic);
+    NSRect frame = panel_placement(work, logical, scale, NSZeroRect, automatic);
+    return panel_placement(work, logical, scale, NSOffsetRect(frame, offset.x, offset.y), automatic);
+}

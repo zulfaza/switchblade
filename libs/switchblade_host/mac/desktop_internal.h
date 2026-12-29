@@ -183,6 +183,11 @@ DESKTOP_INTERNAL void ax_request_access(void);
 
 // desktop_mac.m
 DESKTOP_INTERNAL void     desktop_position_panel_on_active_screen(SwitchbladeDesktop *d);
+// Keep where the panel is for its display. With only_placed_display, ignore a panel that left the display it was placed on.
+DESKTOP_INTERNAL void     desktop_remember_panel(SwitchbladeDesktop *d, bool only_placed_display);
+DESKTOP_INTERNAL void     desktop_forget_panel(void);
+DESKTOP_INTERNAL void     desktop_ascii_attach(NSWindow *win);
+DESKTOP_INTERNAL void     desktop_ascii_detach(void);
 DESKTOP_INTERNAL void     desktop_yield_window_for_system_ui(void);
 DESKTOP_INTERNAL void     desktop_reassert_key(SwitchbladeDesktop *d, bool restore_status_level);
 DESKTOP_INTERNAL void     on_async_data_ready(void *ctx, int32_t menu_a);

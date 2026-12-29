@@ -747,6 +747,9 @@ uint64_t switchblade_mac_import_review(uint64_t h, const uint8_t *p, uint64_t n,
 }
 
 uint64_t switchblade_mac_set_app_folders(const uint8_t *p, uint64_t l) { (void)p; (void)l; return 0; }
+uint64_t switchblade_mac_read_panel_positions(uint64_t h, uint8_t *b, uint64_t c) { (void)h; (void)b; (void)c; return 0; }
+uint64_t switchblade_mac_restore_panel_positions(uint64_t h, const uint8_t *r, uint64_t l) { (void)h; (void)r; (void)l; return 0; }
+uint64_t switchblade_mac_set_ascii_keyboard(uint64_t h, uint64_t o) { (void)h; (void)o; return 0; }
 uint64_t switchblade_mac_storage_trash(uint64_t h, const uint8_t *p, uint64_t l) { (void)h;(void)p;(void)l; return 0; }
 uint64_t switchblade_mac_system_is_dark(void) { return os_lin_theme_at_launch() ? 1u : 0u; }
 uint64_t switchblade_mac_storage_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }

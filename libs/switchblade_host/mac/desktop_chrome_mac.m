@@ -1,7 +1,6 @@
 // Panel chrome: window drag, Liquid Glass knobs bridge, NSStatusItem menu bar, live Dock icon & TCC/Spotlight prefs
 // (libs/switchblade_host/mac/desktop_chrome_mac.m).
 #include "desktop_internal.h"
-#include "panel_placement.h"
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -100,9 +99,9 @@ uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
     void (^apply)(void) = ^{
         SwitchbladeDesktop *cur = desktop_for(host);
         if (!cur) return;
-        panel_placement_reset(&cur->automatic_frame);
         if (cur->headless) return;
         @autoreleasepool {
+            desktop_forget_panel();
             NSWindow *win = desktop_window(cur);
             if (!win) return;
             desktop_cancel_summon_motion(win, true);

@@ -93,6 +93,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `AF` | Folders added to the app scan (macOS) | Yes for `~/` paths; an absolute path must exist on each Mac |
 | `IT`, `AN`, `SG` | Coloured icon tiles, animations, suggestions for an empty query | Yes |
 | `RR`, `EK` | Return to Root time, Escape key action | Yes |
+| `AK` | ASCII input source while the panel is open (macOS) | Yes |
 
 Notes:
 
