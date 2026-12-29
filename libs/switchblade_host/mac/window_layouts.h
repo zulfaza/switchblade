@@ -50,6 +50,22 @@ static inline bool wins_past_deadline(uint64_t deadline_ns) {
     return deadline_ns != 0uLL && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline_ns;
 }
 
+// The area without menu bar and Dock of the display that holds most of r, in top-left points.
+static inline CGRect wins_visible_rect(CGRect r) {
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    CGFloat primary_h = screens.count > 0u ? screens.firstObject.frame.size.height : 0.0;
+    CGRect frames[SB_WIN_FRAME_MAX_SCREENS];
+    size_t count = MIN((size_t)screens.count, (size_t)SB_WIN_FRAME_MAX_SCREENS);
+    for (size_t i = 0u; i < count; i++) {
+        NSRect f = screens[i].frame;
+        frames[i] = CGRectMake(f.origin.x, primary_h - NSMaxY(f), f.size.width, f.size.height);
+    }
+    size_t at = sb_win_display_index(r, frames, count);
+    if (at == SIZE_MAX) return CGRectZero;
+    NSRect v = screens[at].visibleFrame;
+    return CGRectMake(v.origin.x, primary_h - NSMaxY(v), v.size.width, v.size.height);
+}
+
 typedef struct {
     pid_t    pid;
     uint32_t wid;

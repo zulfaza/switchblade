@@ -636,7 +636,7 @@ static void wins_append_metrics_win(NSMutableString *out, pid_t pid, uint32_t wi
 
 #include "window_frame_write.h"
 
-static bool wins_apply_frame_strict(pid_t pid, uint32_t wid32, float x, float y, float w, float h) {
+static bool wins_apply_frame_strict(pid_t pid, uint32_t wid32, CGRect dst, CGRect visible) {
     if (!AXIsProcessTrusted()) return false;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if (!app || app.terminated || app.isHidden || app.activationPolicy != NSApplicationActivationPolicyRegular) return false;
@@ -645,7 +645,7 @@ static bool wins_apply_frame_strict(pid_t pid, uint32_t wid32, float x, float y,
     AXUIElementRef win = wins_find_ax_window_exact(pid, wid32);
     if (!win) return false;
     AXUIElementSetMessagingTimeout(win, 0.15f);
-    bool ok = (wins_ax_caps_flags(win, true, false) == (1u | 16u | 32u | 64u)) && wins_ax_write_frame(pid, win, x, y, w, h);
+    bool ok = (wins_ax_caps_flags(win, true, false) == (1u | 16u | 32u | 64u)) && wins_ax_write_frame(pid, win, dst, visible);
     CFRelease(win);
     return ok;
 }
@@ -710,8 +710,11 @@ uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8
 }
 
 uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t pid_u, float x, float y, float w, float h, uint64_t op) {
-    if (!switchblade_desktop_live_host(host) || pid_u == 0uLL || pid_u > 0x7FFFFFFFuLL || (pid_t)pid_u == getpid() || op > 4uLL) return 0uLL;
+    uint64_t target = switchblade_desktop_live_host(host);
+    if (!target || pid_u == 0uLL || pid_u > 0x7FFFFFFFuLL || (pid_t)pid_u == getpid() || op > 5uLL) return 0uLL;
     wins_ensure_init();
+    CGRect dst = CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h);
+    CGRect visible = wins_visible_rect(dst);
     pid_t pid = (pid_t)pid_u;
     uint32_t wid32 = (uint32_t)wid;
     if (op == 4uLL) {
@@ -723,7 +726,7 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
         dispatch_async(g_wins_action_q, ^{
             @autoreleasepool {
                 if (!box.cancelled) {
-                    box.ok = wins_apply_frame_strict(pid, wid32, x, y, w, h) ? YES : NO;
+                    box.ok = wins_apply_frame_strict(pid, wid32, dst, visible) ? YES : NO;
                 }
                 atomic_store(&g_wins_strict_busy, false);
                 dispatch_semaphore_signal(sem);
@@ -762,10 +765,11 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
             if (!win) win = wins_find_ax_window(pid, wid32);
             if (!win) return;
             AXUIElementSetMessagingTimeout(win, 0.15f);
-            if (op == 0uLL) {
-                if (wins_ax_is_bool_true(win, kAXFullScreenAttribute)) (void)AXUIElementSetAttributeValue(win, kAXFullScreenAttribute, kCFBooleanFalse);
+            if (op == 0uLL || op == 5uLL) {
                 if (wins_ax_is_bool_true(win, kAXMinimizedAttribute)) (void)AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, kCFBooleanFalse);
-                (void)wins_ax_write_frame(pid, win, x, y, w, h);
+                SbWinPlaceResult placed = wins_ax_place(pid, win, dst, visible, op == 5uLL);
+                if (placed == SB_WIN_PLACE_STUCK_FULLSCREEN) switchblade_desktop_notify_host(target, SWITCHBLADE_MENU_WINDOW_STUCK_FULLSCREEN);
+                else if (placed == SB_WIN_PLACE_FIXED) switchblade_desktop_notify_host(target, SWITCHBLADE_MENU_WINDOW_FIXED);
             } else {
                 bool want = (op == 3uLL) ? !wins_ax_is_bool_true(win, kAXFullScreenAttribute) : (op == 2uLL);
                 (void)AXUIElementSetAttributeValue(win, kAXFullScreenAttribute, want ? kCFBooleanTrue : kCFBooleanFalse);

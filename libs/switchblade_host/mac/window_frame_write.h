@@ -19,6 +19,9 @@
 #define SB_WIN_FRAME_TOL_PT      2.0
 #define SB_WIN_FRAME_SETTLE_US   15000u
 #define SB_WIN_FRAME_MAX_SCREENS 16u
+#define SB_WIN_FS_POLL_US        50000u
+#define SB_WIN_FS_POLL_MAX       40u
+#define SB_WIN_FS_POLL_MIN       14u
 
 typedef enum {
     SB_WIN_WRITE_SIZE_FIRST = 0, // size -> position -> size
@@ -34,6 +37,20 @@ typedef struct {
     bool (*set_enhanced_ui)(void *ctx, bool enabled);
     void (*settle)(void *ctx);
 } SbWinFrameIo;
+
+typedef struct {
+    void *ctx;
+    bool (*is_fullscreen)(void *ctx);
+    bool (*set_fullscreen)(void *ctx, bool enabled);
+    bool (*read_frame)(void *ctx, CGPoint *out_pt, CGSize *out_sz);
+    void (*wait)(void *ctx);
+} SbWinFullscreenIo;
+
+typedef enum {
+    SB_WIN_PLACE_DONE             = 0,
+    SB_WIN_PLACE_STUCK_FULLSCREEN = 1, // the window did not leave or enter fullscreen
+    SB_WIN_PLACE_FIXED            = 2, // the window lets nobody move it
+} SbWinPlaceResult;
 
 static inline bool sb_win_point_close(CGPoint a, CGPoint b, CGFloat tol) {
     return fabs(a.x - b.x) <= tol && fabs(a.y - b.y) <= tol;
@@ -106,12 +123,54 @@ static inline SbWinWriteOrder sb_win_frame_write_order(CGRect cur, CGRect dst,
     return growing ? SB_WIN_WRITE_POS_FIRST : SB_WIN_WRITE_SIZE_FIRST;
 }
 
+// Places a side of length got where the target span (at, len) sits in the visible span (lo, span):
+// against the edge the target is nearer to, or on the target's center when both edges are as near.
+static inline CGFloat sb_win_refit_axis(CGFloat at, CGFloat len, CGFloat got, CGFloat lo, CGFloat span) {
+    CGFloat before = at - lo;
+    CGFloat after = (lo + span) - (at + len);
+    CGFloat pos = at;
+    if (fabs(before - after) <= SB_WIN_FRAME_TOL_PT) pos = at + (len - got) * 0.5;
+    else if (after < before) pos = at + len - got;
+    return fmax(lo, fmin(pos, lo + span - got));
+}
+
+// Origin for a window that kept size got instead of taking the size of dst.
+static inline CGPoint sb_win_refit_origin(CGRect dst, CGSize got, CGRect visible) {
+    return CGPointMake(
+        sb_win_refit_axis(dst.origin.x, dst.size.width, got.width, visible.origin.x, visible.size.width),
+        sb_win_refit_axis(dst.origin.y, dst.size.height, got.height, visible.origin.y, visible.size.height));
+}
+
+// Leaves fullscreen and waits for the end of the exit animation: the attribute can clear before the
+// frame moves, so an unchanged fullscreen frame counts as final only after SB_WIN_FS_POLL_MIN polls.
+static inline bool sb_win_leave_fullscreen(const SbWinFullscreenIo *io) {
+    if (!io->is_fullscreen(io->ctx)) return true;
+    CGPoint fs_pt = CGPointZero, last_pt = CGPointZero, pt = CGPointZero;
+    CGSize fs_sz = CGSizeZero, last_sz = CGSizeZero, sz = CGSizeZero;
+    bool have_last = io->read_frame(io->ctx, &fs_pt, &fs_sz);
+    last_pt = fs_pt;
+    last_sz = fs_sz;
+    if (!io->set_fullscreen(io->ctx, false)) return false;
+    for (unsigned i = 0u; i < SB_WIN_FS_POLL_MAX; i++) {
+        io->wait(io->ctx);
+        bool have = io->read_frame(io->ctx, &pt, &sz);
+        bool steady = have && have_last && CGPointEqualToPoint(pt, last_pt) && CGSizeEqualToSize(sz, last_sz);
+        bool moved = have && !(CGPointEqualToPoint(pt, fs_pt) && CGSizeEqualToSize(sz, fs_sz));
+        if (steady && (moved || i >= SB_WIN_FS_POLL_MIN) && !io->is_fullscreen(io->ctx)) return true;
+        have_last = have;
+        last_pt = pt;
+        last_sz = sz;
+    }
+    return !io->is_fullscreen(io->ctx);
+}
+
 // Applies dst using io, temporarily clearing AXEnhancedUserInterface when enabled (and restoring it
 // immediately after) so Electron/Chromium and AppKit do not drop or coalesce the second attribute
 // write. Reads the frame back once and performs a single follow-up write if either attribute is
-// still off by more than SB_WIN_FRAME_TOL_PT.
+// still off by more than SB_WIN_FRAME_TOL_PT. A window that refuses the size (its own minimum, maximum
+// or step) then moves to where dst sits in visible; an empty visible keeps the origin of dst.
 static inline bool sb_win_apply_frame(const SbWinFrameIo *io, CGRect dst,
-                                      const CGRect *displays, size_t display_count) {
+                                      const CGRect *displays, size_t display_count, CGRect visible) {
     if (!io || !io->set_pos || !io->set_size) return false;
     CGPoint pt = dst.origin;
     CGSize sz = dst.size;
@@ -131,18 +190,18 @@ static inline bool sb_win_apply_frame(const SbWinFrameIo *io, CGRect dst,
         restore_eui = io->set_enhanced_ui(io->ctx, false);
     }
 
-    bool ok = false;
+    bool pos_ok = false;
+    bool sz_ok = false;
     if (order == SB_WIN_WRITE_POS_FIRST) {
         (void)io->set_pos(io->ctx, pt);
-        bool sz_ok = io->set_size(io->ctx, sz);
-        bool pos_ok = io->set_pos(io->ctx, pt);
-        ok = sz_ok && pos_ok;
+        sz_ok = io->set_size(io->ctx, sz);
+        pos_ok = io->set_pos(io->ctx, pt);
     } else {
         (void)io->set_size(io->ctx, sz);
-        bool pos_ok = io->set_pos(io->ctx, pt);
-        bool sz_ok = io->set_size(io->ctx, sz);
-        ok = pos_ok && sz_ok;
+        pos_ok = io->set_pos(io->ctx, pt);
+        sz_ok = io->set_size(io->ctx, sz);
     }
+    bool ok = pos_ok && sz_ok;
 
     CGPoint got_pt = CGPointZero;
     CGSize got_sz = CGSizeZero;
@@ -161,6 +220,13 @@ static inline bool sb_win_apply_frame(const SbWinFrameIo *io, CGRect dst,
                 if (pos_off && sz_off) (void)io->set_size(io->ctx, sz);
             }
         }
+    }
+
+    if (pos_ok && !CGRectIsEmpty(visible) && io->read_frame && io->read_frame(io->ctx, &got_pt, &got_sz)
+        && !sb_win_size_close(got_sz, sz, SB_WIN_FRAME_TOL_PT)) {
+        CGPoint refit = sb_win_refit_origin(dst, got_sz, visible);
+        if (!sb_win_point_close(got_pt, refit, SB_WIN_FRAME_TOL_PT)) ok = io->set_pos(io->ctx, refit);
+        else ok = true;
     }
 
     if (restore_eui) {
@@ -237,8 +303,32 @@ static inline void sb_win_ax_settle(void *ctx) {
     if (!pthread_main_np()) usleep(SB_WIN_FRAME_SETTLE_US);
 }
 
-static inline bool wins_ax_write_frame(pid_t pid, AXUIElementRef win, float x, float y, float w, float h) {
-    if (!win || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || w <= 0.0f || h <= 0.0f) {
+static inline bool sb_win_ax_is_fullscreen(void *ctx) {
+    const SbWinAxCtx *c = (const SbWinAxCtx *)ctx;
+    CFTypeRef v = NULL;
+    bool res = false;
+    if (AXUIElementCopyAttributeValue(c->win, CFSTR("AXFullScreen"), &v) == kAXErrorSuccess && v) {
+        if (CFGetTypeID(v) == CFBooleanGetTypeID()) res = CFBooleanGetValue((CFBooleanRef)v);
+        CFRelease(v);
+    }
+    return res;
+}
+
+static inline bool sb_win_ax_set_fullscreen(void *ctx, bool enabled) {
+    const SbWinAxCtx *c = (const SbWinAxCtx *)ctx;
+    return AXUIElementSetAttributeValue(
+        c->win, CFSTR("AXFullScreen"), enabled ? kCFBooleanTrue : kCFBooleanFalse
+    ) == kAXErrorSuccess;
+}
+
+static inline void sb_win_ax_wait_fullscreen(void *ctx) {
+    (void)ctx;
+    if (!pthread_main_np()) usleep(SB_WIN_FS_POLL_US);
+}
+
+static inline bool wins_ax_write_frame(pid_t pid, AXUIElementRef win, CGRect dst, CGRect visible) {
+    if (!win || !isfinite(dst.origin.x) || !isfinite(dst.origin.y) || !isfinite(dst.size.width)
+        || !isfinite(dst.size.height) || dst.size.width <= 0.0 || dst.size.height <= 0.0) {
         return false;
     }
     CGDirectDisplayID ids[SB_WIN_FRAME_MAX_SCREENS];
@@ -264,8 +354,32 @@ static inline bool wins_ax_write_frame(pid_t pid, AXUIElementRef win, float x, f
         .set_enhanced_ui = sb_win_ax_set_enhanced_ui,
         .settle = sb_win_ax_settle,
     };
-    CGRect dst = CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h);
-    bool ok = sb_win_apply_frame(&io, dst, displays, (size_t)count);
+    bool ok = sb_win_apply_frame(&io, dst, displays, (size_t)count, visible);
     if (app_el) CFRelease(app_el);
     return ok;
+}
+
+// Leaves fullscreen when needed, writes the frame, and enters fullscreen again when keep_fullscreen.
+static inline SbWinPlaceResult wins_ax_place(pid_t pid, AXUIElementRef win, CGRect dst, CGRect visible,
+                                             bool keep_fullscreen) {
+    SbWinAxCtx ctx = { .win = win, .app = NULL };
+    SbWinFullscreenIo io = {
+        .ctx = &ctx,
+        .is_fullscreen = sb_win_ax_is_fullscreen,
+        .set_fullscreen = sb_win_ax_set_fullscreen,
+        .read_frame = sb_win_ax_read_frame,
+        .wait = sb_win_ax_wait_fullscreen,
+    };
+    bool was_fullscreen = sb_win_ax_is_fullscreen(&ctx);
+    if (was_fullscreen && !sb_win_leave_fullscreen(&io)) return SB_WIN_PLACE_STUCK_FULLSCREEN;
+    Boolean movable = false;
+    if (AXUIElementIsAttributeSettable(win, kAXPositionAttribute, &movable) == kAXErrorSuccess && !movable) {
+        return SB_WIN_PLACE_FIXED;
+    }
+    (void)wins_ax_write_frame(pid, win, dst, visible);
+    if (was_fullscreen && keep_fullscreen) {
+        sb_win_ax_wait_fullscreen(&ctx);
+        if (!sb_win_ax_set_fullscreen(&ctx, true)) return SB_WIN_PLACE_STUCK_FULLSCREEN;
+    }
+    return SB_WIN_PLACE_DONE;
 }
