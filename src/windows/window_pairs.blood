@@ -125,6 +125,7 @@ pub enum WinBatchStep {
 pub struct WinBatchTxn {
     pub moves: Vec<WinMove> = []
     pub phase: WinBatchPhase = WinBatchPhase.Applying
+    pub attempted_count: u64 = 0
     pub applied_count: u64 = 0
     pub cursor: u64 = 0
     pub revert_failures: u64 = 0
@@ -345,6 +346,7 @@ pub fn WinBatchTxn.next(tx: WinBatchTxn) -> WinBatchStep {
 pub fn WinBatchTxn.record(mut tx: WinBatchTxn, ok: bool) {
     match tx.phase {
         WinBatchPhase.Applying => {
+            tx.attempted_count = tx.attempted_count + 1
             if ok {
                 tx.applied_count = tx.applied_count + 1
                 tx.cursor = tx.cursor + 1
@@ -375,6 +377,31 @@ pub fn WinBatchTxn.begin_rollback(mut tx: WinBatchTxn) {
     } else {
         tx.phase = WinBatchPhase.RollingBack
         tx.cursor = tx.applied_count - 1
+    }
+}
+
+/// Verify every attempted move in a rolled-back batch is back within `WIN_PAIR_UNCHANGED_TOL_PT`
+/// of its `before` frame. Returns false when any attempted window is missing or still displaced.
+priv fn win_batch_verify_restored(tx: WinBatchTxn, after_wins: Vec<WinSnapshot>) -> bool {
+    let n = std.num.min(tx.attempted_count, tx.moves.len())
+    for i: u64 in 0..n {
+        let m = tx.moves[i]
+        let snap: WinSnapshot = match win_snapshot_find(after_wins, m.id) {
+            .Some(s) => s
+            .None => return false
+        }
+        if !win_rects_close(snap.frame, m.before, WIN_PAIR_UNCHANGED_TOL_PT) {
+            return false
+        }
+    }
+    true
+}
+
+/// Downgrade `RolledBack` to `PartialRollback` when a fresh snapshot does not confirm every
+/// attempted window returned to its `before` frame.
+priv fn win_batch_confirm_rollback(mut tx: WinBatchTxn, after_wins: Vec<WinSnapshot>) {
+    if tx.phase is WinBatchPhase.RolledBack && !win_batch_verify_restored(tx, after_wins) {
+        tx.phase = WinBatchPhase.PartialRollback
     }
 }
 
