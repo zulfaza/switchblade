@@ -1,0 +1,143 @@
+/// Emoji search in one more language than English: the Settings choice, the accent folding both sides of a
+/// match share (`cafe` finds `café`), and the words from `emoji_language_data.blood` put in the catalog.
+namespace switchblade
+
+/// The language whose words find an emoji besides the English ones (`EL` row; English writes none).
+@derive(Eq, Copy)
+pub enum EmojiLanguage {
+    English,
+    German,
+    Spanish,
+    French,
+    Indonesian,
+    Italian,
+    Portuguese,
+}
+
+priv const EMOJI_LANGUAGES: [EmojiLanguage; 7] = [
+    EmojiLanguage.English,
+    EmojiLanguage.German,
+    EmojiLanguage.Spanish,
+    EmojiLanguage.French,
+    EmojiLanguage.Indonesian,
+    EmojiLanguage.Italian,
+    EmojiLanguage.Portuguese,
+]
+
+/// The language's code in config and `overrides.tsv`.
+pub fn EmojiLanguage.slug(l: EmojiLanguage) -> str {
+    match l {
+        EmojiLanguage.English => "en"
+        EmojiLanguage.German => "de"
+        EmojiLanguage.Spanish => "es"
+        EmojiLanguage.French => "fr"
+        EmojiLanguage.Indonesian => "id"
+        EmojiLanguage.Italian => "it"
+        EmojiLanguage.Portuguese => "pt"
+    }
+}
+
+pub fn EmojiLanguage.label(l: EmojiLanguage) -> str {
+    match l {
+        EmojiLanguage.English => "English Only"
+        EmojiLanguage.German => "English + German"
+        EmojiLanguage.Spanish => "English + Spanish"
+        EmojiLanguage.French => "English + French"
+        EmojiLanguage.Indonesian => "English + Indonesian"
+        EmojiLanguage.Italian => "English + Italian"
+        EmojiLanguage.Portuguese => "English + Portuguese"
+    }
+}
+
+/// The language `slug` names; English for anything unknown.
+pub fn EmojiLanguage.from_slug(slug: str) -> EmojiLanguage {
+    for l in EMOJI_LANGUAGES { if l.slug() == slug { return l } }
+    EmojiLanguage.English
+}
+
+pub fn EmojiLanguage.step(l: EmojiLanguage, fwd: bool) -> EmojiLanguage {
+    let n = EMOJI_LANGUAGES.len()
+    let at = for i: u64 in 0..n { if EMOJI_LANGUAGES[i] == l { break i } } else { 0 }
+    EMOJI_LANGUAGES[(at + (if fwd { 1 } else { n - 1 })) % n]
+}
+
+/// Every language code, in list order.
+priv fn emoji_language_slugs() -> Vec<str> {
+    [l.slug() for l in EMOJI_LANGUAGES]
+}
+
+/// The base letters of U+00E0..U+00FF and U+0100..U+017F, one per scalar; `?` marks what stays or has two.
+priv const EMOJI_FOLD_LATIN1: str = "aaaaaa?ceeeeiiiidnooooo?ouuuuy?y"
+priv const EMOJI_FOLD_EXTENDED: str = "aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiii??jjkkkllllllllllnnnnnnnnnoooooo??rrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+
+@budget(max_heap_allocs: 0)
+priv fn emoji_needs_fold(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0xC3 && b <= 0xCD { break true }
+    } else {
+        false
+    }
+}
+
+/// Lowercase `s` with accents dropped from Latin letters (`é` is `e`, `ß` is `ss`), composed or not. Other
+/// scripts and emoji stay as they are.
+priv fn emoji_fold(s: str) -> str {
+    if !emoji_needs_fold(s) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0
+    while i < s.len() {
+        let (c, n) = combo_scalar_at(s, i)
+        match c {
+            0xDF => out.push_str("ss")
+            0xE6 => out.push_str("ae")
+            0xFE => out.push_str("th")
+            0x132 | 0x133 => out.push_str("ij")
+            0x152 | 0x153 => out.push_str("oe")
+            _ => if c >= 0xE0 && c <= 0xFF && c != 0xF7 {
+                out.push_byte(EMOJI_FOLD_LATIN1.byte((c - 0xE0).to_u64()))
+            } else if c >= 0x100 && c <= 0x17F {
+                out.push_byte(EMOJI_FOLD_EXTENDED.byte((c - 0x100).to_u64()))
+            } else if c < 0x300 || c > 0x36F {
+                out.push_str(s[i..(i + n)])
+            }
+        }
+        i = i + n
+    }
+    bytes_into_str(out)
+}
+
+/// Give every built-in emoji the words `lang` has for it; English takes earlier words away.
+priv fn emoji_catalog_set_language(mut catalog: Vec<EmojiEntry>, lang: EmojiLanguage) {
+    let words_by_glyph: Map<str, str> = Map.with_capacity(4096)
+    let glyphs = emoji_language_glyphs()
+    let words = emoji_language_words(lang)
+    for c: u64 in 0..words.len() {
+        let gs: Vec<str> = std.text.split(glyphs[c], "\n")
+        let ws: Vec<str> = std.text.split(words[c], "\n")
+        for i: u64 in 0..std.num.min(gs.len(), ws.len()) {
+            if ws[i].len() > 0 { words_by_glyph.insert(gs[i].clone(), emoji_fold(ws[i])) }
+        }
+    }
+    for i: u64 in 0..catalog.len() {
+        let next = if catalog[i].category == EmojiCategory.Combos { "" } else { (try words_by_glyph.get(catalog[i].glyph)).ok() ?? "" }
+        if next.len() == 0 && catalog[i].lang.len() == 0 { continue }
+        catalog[i].lang = next
+        emoji_reindex(mut catalog[i])
+    }
+}
+
+/// Settings › Search › Emoji Keywords, `config set` and boot all put the chosen language in the catalog here.
+priv fn app_sync_emoji_language(mut st: LauncherState, host: HostHandle) needs { Lookup, std.sys.Clock } {
+    emoji_catalog_set_language(mut st.catalog.emojis, st.overrides.emoji_language)
+    if st.mode is ViewMode.Emoji { app_rebuild_emoji_rows(mut st, host, now_epoch_s()) }
+}
+
+priv fn app_step_emoji_language(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.overrides.emoji_language = st.overrides.emoji_language.step(forward)
+    save_override_store(st.home, st.overrides)
+    app_sync_emoji_language(mut st, host)
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, "Emoji keywords: ${st.overrides.emoji_language.label()}", now_ns)
+    st.dirty = true
+}
