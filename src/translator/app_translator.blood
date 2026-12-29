@@ -1,7 +1,8 @@
 /// Translate controller: the source the view opens with (selection, else clipboard, else typed), the
-/// remembered languages, and the engine chain. A translation runs as an OpenCode prompt in its own
-/// session (deleted afterwards, every tool denied); when OpenCode isn't reachable or fails, the Google
-/// Translate web fallback answers instead, with browser fallback reserved for explicit runs.
+/// remembered languages, and the engine chain. A translation runs via OpenCode's stateless
+/// `/api/experimental/generate/text` endpoint (no session created), falling back to a temporary
+/// deny-all session only on older servers lacking that route; when OpenCode isn't reachable or fails,
+/// the Google Translate web fallback answers instead, with browser fallback reserved for explicit runs.
 namespace switchblade
 
 priv const TR_PREFS_FILE: str = "translator.tsv"
@@ -45,7 +46,7 @@ priv fn tr_matches_pending(tr: TranslatorState, text: str) -> bool {
 }
 
 /// A single wake on the loop clock; the deadline is consumed before any provider can fail.
-priv fn app_tr_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_tr_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     let due = st.live.translator.due_ns
     if due == 0 || now_ns < due || st.live.translator.marked.len() > 0 || st.live.translator.awaiting_submit { return () }
     st.live.translator.due_ns = 0
@@ -195,7 +196,7 @@ priv fn app_tr_on_pending_open(mut st: LauncherState, mut vs: LauncherViewState,
 /// Entering Translate: load the selection, else the clipboard, as the source (demo runs use a
 /// made-up sentence). Live runs stage the source without sending it until the user presses Return
 /// or edits, so opening Translate never forwards selected or copied text automatically.
-priv fn app_tr_on_enter(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_tr_on_enter(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     st.live.translator.pending_open_seq = 0
     st.live.translator.pending_open_direct = false
     let sel = st.input.context_sel.clone()
@@ -227,7 +228,7 @@ priv fn app_tr_on_context(mut st: LauncherState, host: HostHandle, ctx: ContextA
 
 /// Translate what the editor shows into the target language. An unchanged source with unchanged
 /// languages keeps its translation; demo runs answer from made-up translations.
-priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, automatic: bool) needs { AppServices, std.sys.Clock } {
+priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, automatic: bool) needs { AppServices } {
     if st.live.translator.marked.len() > 0 { return () }
     st.live.translator.awaiting_submit = false
     st.live.translator.awaiting_context = false
@@ -266,6 +267,17 @@ priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, a
     }
     st.live.translator.right = TrPane {}
     st.live.translator.status = TrStatus.Translating
+    let model = ai_resolve_model("", st.overrides.ai_model)
+    let prompt = tr_prompt(text, req.src, req.dst)
+    if !app_oc_generate_text(mut st, host, st.live.translator.seq, prompt, model) {
+        app_tr_google(mut st, host)
+    }
+}
+
+/// Legacy fallback for older OpenCode servers without a stateless generate route: run one prompt
+/// in a temporary deny-all session and delete it once finished.
+priv fn app_tr_start_session(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let req = st.live.translator.pending.clone()
     let sid = tr_run_sid(now_epoch_s().to_u64(), st.live.translator.seq)
     let chat = ChatState.new(st.chat.gen)
     chat.run_sid = sid.clone()
@@ -273,7 +285,7 @@ priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, a
     st.live.translator.ai_chat = chat
     let dir = st_user_home(st)
     let model = ai_resolve_model("", st.overrides.ai_model)
-    if host_ai_prompt(mut st, host, OcPrompt { sid: sid.clone(), dir: dir.clone(), prompt: tr_prompt(text, req.src, req.dst), model: model.clone() }) {
+    if host_ai_prompt(mut st, host, OcPrompt { sid: sid.clone(), dir: dir.clone(), prompt: tr_prompt(req.text, req.src, req.dst), model: model.clone() }) {
         st.live.translator.ai_live = true
     } else {
         st.live.translator.ai_chat = ChatState {}
@@ -334,6 +346,7 @@ priv fn app_tr_end_ai(mut st: LauncherState, host: HostHandle) needs { Http } {
 priv fn app_tr_cancel(mut st: LauncherState, host: HostHandle) needs { Http } {
     if st.live.translator.due_ns > 0 { st.dirty = true }
     st.live.translator.due_ns = 0
+    app_oc_cancel_generate(mut st, host)
     if st.live.translator.ai_live { app_tr_end_ai(mut st, host) }
     if st.live.translator.status == TrStatus.Translating {
         if st.live.translator.engine == TrEngine.Google { translate_net_cancel(mut st.live.http, host) }
@@ -343,23 +356,45 @@ priv fn app_tr_cancel(mut st: LauncherState, host: HostHandle) needs { Http } {
     }
 }
 
-/// OpenCode wire events for the translation run: its answer once complete, else the Google fallback.
+priv fn app_tr_finish_opencode(mut st: LauncherState, host: HostHandle, raw: str) needs { AppServices } {
+    let txt = tr_clean_answer(raw)
+    if txt.len() == 0 {
+        app_tr_google(mut st, host)
+    } else {
+        st.live.translator.result = txt
+        st.live.translator.result_key = st.live.translator.pending.key()
+        st.live.translator.right = tr_layout(st.live.translator.result)
+        st.live.translator.status = TrStatus.Ready
+    }
+    st.dirty = true
+}
+
+/// Apply the outcome of a stateless OpenCode translation request, ignoring stale or cancelled runs.
+priv fn app_tr_apply_generate(mut st: LauncherState, host: HostHandle, seq: u64, outcome: OcGenerateOutcome, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.translator.status != TrStatus.Translating
+        || st.live.translator.engine != TrEngine.OpenCode
+        || st.live.translator.ai_live
+        || seq == 0
+        || seq != st.live.translator.seq {
+        return ()
+    }
+    match outcome {
+        OcGenerateOutcome.Text { text } => app_tr_finish_opencode(mut st, host, text)
+        OcGenerateOutcome.Unsupported => app_tr_start_session(mut st, host, now_ns)
+        OcGenerateOutcome.Failed => app_tr_google(mut st, host)
+    }
+    if !app_tr_owns_wire(st) { app_tr_refresh_actions(mut st) }
+}
+
+/// OpenCode wire events for the legacy session translation run: its answer once complete, else the Google fallback.
 priv fn app_tr_apply_wire(mut st: LauncherState, host: HostHandle, evs: Vec<OcEvent>, now_ns: u64) needs { AppServices } {
     if !app_tr_owns_wire(st) || st.live.translator.status != TrStatus.Translating { return () }
     let _ = ChatState.apply_batch(mut st.live.translator.ai_chat, evs, now_ns)
     let phase = st.live.translator.ai_chat.phase
     if phase == ChatPhase.Complete {
-        let txt = tr_clean_answer(ChatState.last_assistant_text(st.live.translator.ai_chat))
+        let raw = ChatState.last_assistant_text(st.live.translator.ai_chat)
         app_tr_end_ai(mut st, host)
-        if txt.len() == 0 {
-            app_tr_google(mut st, host)
-        } else {
-            st.live.translator.result = txt
-            st.live.translator.result_key = st.live.translator.pending.key()
-            st.live.translator.right = tr_layout(st.live.translator.result)
-            st.live.translator.status = TrStatus.Ready
-        }
-        st.dirty = true
+        app_tr_finish_opencode(mut st, host, raw)
     } else if phase == ChatPhase.Failed {
         app_tr_end_ai(mut st, host)
         app_tr_google(mut st, host)
@@ -378,7 +413,7 @@ priv fn app_tr_apply_google(mut st: LauncherState, raw: str) needs { TextMeasure
 
 /// Swap languages; the translation becomes the source and is translated back unless live entry
 /// text is still waiting for explicit submit.
-priv fn app_tr_swap(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_tr_swap(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     app_tr_cancel(mut st, host)
     if TranslatorState.is_stale(st.live.translator, st.query) { st.live.translator.status = TrStatus.Idle }
     if st.live.translator.status != TrStatus.Ready { st.live.translator.source = st.query.clone() }
@@ -394,7 +429,7 @@ priv fn app_tr_swap(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
 
 /// Pick the target (`target`) or source language `idx` and translate again unless live entry
 /// text is still waiting for explicit submit.
-priv fn app_tr_set_lang(mut st: LauncherState, host: HostHandle, target: bool, idx: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_tr_set_lang(mut st: LauncherState, host: HostHandle, target: bool, idx: u64, now_ns: u64) needs { AppServices } {
     if idx >= TR_LANG_COUNT || (target && idx == TR_LANG_DETECT) { return () }
     if target { st.live.translator.dst_lang = idx } else {
         st.live.translator.src_lang = idx

@@ -143,3 +143,289 @@ test "translate_net_request and translate_net_cancel enforce bounds, URL cap, an
         assert !http.tr.active && http.tr.req_id == 0 && http.active.len() == 0
     }
 }
+
+priv fn tr_test_find_send(effs: Vec<OcEffect>) -> Option<(u64, HttpSpec, str)> {
+    for i in 0..effs.len() {
+        if effs[i] is OcEffect.Send { op_id, spec, body } {
+            let txt = host_bytes_to_str(body.view_of(), body.len(), false)
+            return .Some((op_id, spec.clone(), txt))
+        }
+    }
+    .None
+}
+
+priv fn tr_test_has_cancel(effs: Vec<OcEffect>, want: u64) -> bool {
+    for i in 0..effs.len() {
+        if effs[i] is OcEffect.Cancel { op_id } && op_id == want { return true }
+    }
+    false
+}
+
+priv fn tr_test_has_header(spec: HttpSpec, name: str, value: str) -> bool {
+    for i in 0..spec.headers.len() {
+        if spec.headers[i].name == name && spec.headers[i].value == value { return true }
+    }
+    false
+}
+
+priv fn tr_test_gen_outcome(mut s: OcNetState) -> Option<(u64, OcGenerateOutcome)> {
+    let evs = oc_net_drain(mut s)
+    let found: Option<(u64, OcGenerateOutcome)> = .None
+    for i in 0..evs.len() {
+        if evs[i] is OcEvent.GenerateResult { seq, outcome } {
+            found = .Some((seq, outcome.clone()))
+        }
+    }
+    found
+}
+
+priv fn tr_test_oc_state(base_url: str, auth: str) -> OcNetState {
+    let s = OcNetState {}
+    s.auth.custom_url = base_url.clone()
+    s.auth.custom_trust_local = true
+    s.auth.user_pw_auth = auth.clone()
+    s.auth.loaded = true
+    s
+}
+
+test "oc_generate_body, oc_parse_generate_text, and route-not-found 404 classification" {
+    assert oc_generate_body("Hello", "") == Option<str>.Some("{\"prompt\":\"Hello\"}")
+    assert oc_generate_body("Hello\n\"world\"", "example/fast-model")
+        == Option<str>.Some("{\"prompt\":\"Hello\\n\\\"world\\\"\",\"model\":{\"providerID\":\"example\",\"id\":\"fast-model\"}}")
+    assert oc_generate_body("Hi", "example/fast-model#low")
+        == Option<str>.Some("{\"prompt\":\"Hi\",\"model\":{\"providerID\":\"example\",\"id\":\"fast-model\",\"variant\":\"low\"}}")
+    assert oc_generate_body("", "") is .None
+    assert oc_generate_body("Hi", "not-a-model") is .None
+    assert oc_generate_body("Hi", "example/") is .None
+    assert oc_generate_body("Hi", "example/fast-model#") is .None
+
+    assert oc_parse_generate_text("{\"data\":{\"text\":\"Hola\"}}") == Option<str>.Some("Hola")
+    assert oc_parse_generate_text("{\"data\":{\"text\":\"\"}}") == Option<str>.Some("")
+    assert oc_parse_generate_text("") is .None
+    assert oc_parse_generate_text("{}") is .None
+    assert oc_parse_generate_text("{\"data\":{}}") is .None
+    assert oc_parse_generate_text("{\"data\":{\"text\":42}}") is .None
+    assert oc_parse_generate_text("{\"text\":\"Hola\"}") is .None
+    assert oc_parse_generate_text("{bad") is .None
+
+    assert oc_generate_is_route_not_found(404, false, "")
+    assert oc_generate_is_route_not_found(404, false, "Not Found")
+    assert oc_generate_is_route_not_found(404, false, "{\"_tag\":\"RouteNotFound\"}")
+    assert !oc_generate_is_route_not_found(404, false, "{\"_tag\":\"ModelNotFoundError\",\"providerID\":\"example\",\"modelID\":\"missing\",\"message\":\"no\"}")
+    assert !oc_generate_is_route_not_found(404, false, "{\"_tag\":\"ProviderNotFoundError\",\"providerID\":\"example\",\"message\":\"no\"}")
+    assert !oc_generate_is_route_not_found(404, false, "{\"_tag\":\"LocationNotFoundError\",\"message\":\"no\"}")
+    assert !oc_generate_is_route_not_found(404, true, "")
+    assert !oc_generate_is_route_not_found(500, false, "")
+    assert !oc_generate_is_route_not_found(200, false, "")
+}
+
+test "oc_net_generate_text sends authenticated stateless POST, cancels stale runs, and distinguishes 404s" {
+    provide { std.sys.Host } {
+        let env = OcEnv {}
+        let auth = oc_encode_basic_auth("secret-pass")
+        let s = tr_test_oc_state("http://127.0.0.1:49999", auth)
+
+        // Sends POST /api/experimental/generate/text with auth, Model.Ref, and no SSE/session.
+        let eff1 = oc_net_generate_text(mut s, 1, "Translate hi", "example/fast-model#low", env)
+        let (op1, spec1, body1) = tr_test_find_send(eff1) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert spec1.method == "POST"
+        assert spec1.url == "http://127.0.0.1:49999/api/experimental/generate/text"
+        assert spec1.flags == HTTP_NO_REDIRECT && spec1.timeout_ms == OC_GENERATE_TIMEOUT_MS
+        assert tr_test_has_header(spec1, "Authorization", auth)
+        assert tr_test_has_header(spec1, "Content-Type", "application/json")
+        assert body1 == "{\"prompt\":\"Translate hi\",\"model\":{\"providerID\":\"example\",\"id\":\"fast-model\",\"variant\":\"low\"}}"
+        assert s.sse_op_id == 0 && s.created_sids.len() == 0 && s.generate_seq == 1
+
+        // Superseding with seq 2 cancels op1; a late response for op1 is ignored.
+        let eff2 = oc_net_generate_text(mut s, 2, "Translate hello", "", env)
+        assert tr_test_has_cancel(eff2, op1)
+        let (op2, _, body2) = tr_test_find_send(eff2) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert body2 == "{\"prompt\":\"Translate hello\"}" && s.generate_seq == 2
+        let _ = oc_net_on_http(mut s, op1, tr_test_resp(200, "{\"data\":{\"text\":\"stale\"}}", 0), env, 10)
+        assert tr_test_gen_outcome(mut s) is .None && s.generate_seq == 2
+
+        let _ = oc_net_on_http(mut s, op2, tr_test_resp(200, "{\"data\":{\"text\":\"Hola\"}}", 0), env, 20)
+        assert tr_test_gen_outcome(mut s) == Option<(u64, OcGenerateOutcome)>.Some((2, OcGenerateOutcome.Text { text: "Hola" }))
+        assert s.generate_seq == 0
+
+        // Explicit cancel emits Cancel and drops late replies.
+        let (op3, _, _) = tr_test_find_send(oc_net_generate_text(mut s, 3, "Hi", "", env)) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let ceff = oc_net_cancel_generate(mut s)
+        assert tr_test_has_cancel(ceff, op3) && s.generate_seq == 0
+        let _ = oc_net_on_http(mut s, op3, tr_test_resp(200, "{\"data\":{\"text\":\"late\"}}", 0), env, 30)
+        assert tr_test_gen_outcome(mut s) is .None
+
+        // Route-not-found 404 falls back to legacy /api/experimental/generate, then Unsupported.
+        let (op4, _, _) = tr_test_find_send(oc_net_generate_text(mut s, 4, "Hi", "", env)) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let r4 = oc_net_on_http(mut s, op4, tr_test_resp(404, "", 0), env, 40)
+        let (op4b, spec4b, _) = tr_test_find_send(r4) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        assert spec4b.url == "http://127.0.0.1:49999/api/experimental/generate"
+        assert tr_test_gen_outcome(mut s) is .None
+        let _ = oc_net_on_http(mut s, op4b, tr_test_resp(200, "{\"data\":{\"text\":\"Salut\"}}", 0), env, 45)
+        assert tr_test_gen_outcome(mut s) == Option<(u64, OcGenerateOutcome)>.Some((4, OcGenerateOutcome.Text { text: "Salut" }))
+
+        let (op5, _, _) = tr_test_find_send(oc_net_generate_text(mut s, 5, "Hi", "", env)) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let (op5b, _, _) = tr_test_find_send(oc_net_on_http(mut s, op5, tr_test_resp(404, "Not Found", 0), env, 50)) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let r5b = oc_net_on_http(mut s, op5b, tr_test_resp(404, "Not Found", 0), env, 55)
+        assert tr_test_find_send(r5b) is .None
+        assert tr_test_gen_outcome(mut s) == Option<(u64, OcGenerateOutcome)>.Some((5, OcGenerateOutcome.Unsupported))
+
+        // Typed 404 (ModelNotFoundError / ProviderNotFoundError) fails immediately without retry.
+        let tags = ["ModelNotFoundError", "ProviderNotFoundError", "LocationNotFoundError"]
+        for i in 0..tags.len() {
+            let seq = 10 + i
+            let (op, _, _) = tr_test_find_send(oc_net_generate_text(mut s, seq, "Hi", "example/missing", env)) ?? {
+                assert false
+                (0, HttpSpec { url: "" }, "")
+            }
+            let reff = oc_net_on_http(mut s, op, tr_test_resp(404, "{\"_tag\":\"${tags[i]}\",\"message\":\"missing\"}", 0), env, 60 + i)
+            assert tr_test_find_send(reff) is .None
+            assert tr_test_gen_outcome(mut s) == Option<(u64, OcGenerateOutcome)>.Some((seq, OcGenerateOutcome.Failed))
+            assert s.generate_seq == 0
+        }
+
+        // Truncated 200 and invalid UTF-8 emit Failed; failed synchronous send and endpoint reset also emit Failed.
+        let (op_tr, _, _) = tr_test_find_send(oc_net_generate_text(mut s, 20, "Hi", "", env)) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let _ = oc_net_on_http(mut s, op_tr, tr_test_resp(200, "{\"data\":{\"text\":\"Hola\"}}", HTTP_RFLAG_TRUNCATED), env, 70)
+        assert tr_test_gen_outcome(mut s) == Option<(u64, OcGenerateOutcome)>.Some((20, OcGenerateOutcome.Failed))
+
+        let bad_utf8 = std.bytes.Bytes.with_capacity(2)
+        bad_utf8.push_byte(0xff)
+        bad_utf8.push_byte(0xfe)
+        let (op_u, _, _) = tr_test_find_send(oc_net_generate_text(mut s, 21, "Hi", "", env)) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        let _ = oc_net_on_http(mut s, op_u, HttpEvent { kind: HttpEventKind.Response, status: 200, body: bad_utf8 }, env, 71)
+        assert tr_test_gen_outcome(mut s) == Option<(u64, OcGenerateOutcome)>.Some((21, OcGenerateOutcome.Failed))
+
+        let (op_drop, _, _) = tr_test_find_send(oc_net_generate_text(mut s, 22, "Hi", "", env)) ?? {
+            assert false
+            (0, HttpSpec { url: "" }, "")
+        }
+        oc_net_drop_failed_send(mut s, op_drop)
+        assert s.generate_seq == 0
+        assert tr_test_gen_outcome(mut s) == Option<(u64, OcGenerateOutcome)>.Some((22, OcGenerateOutcome.Failed))
+
+        let _ = oc_net_generate_text(mut s, 23, "Hi", "", env)
+        let (_, _) = oc_net_set_url(mut s, "http://127.0.0.1:49998", env, 80)
+        assert s.generate_seq == 0
+        assert tr_test_gen_outcome(mut s) == Option<(u64, OcGenerateOutcome)>.Some((23, OcGenerateOutcome.Failed))
+    }
+}
+
+priv fn tr_test_any_url_contains(reqs: Vec<HttpSimRequest>, needle: str) -> bool {
+    for i in 0..reqs.len() {
+        if reqs[i].url.contains(needle) { return true }
+    }
+    false
+}
+
+test "Translate uses stateless generate endpoint end-to-end without creating a session" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Translate, false)
+        st.home = ""
+        st.overrides.ai_model = "example/fast-model"
+        st.live.http.oc = tr_test_oc_state("http://127.0.0.1:49999", oc_encode_basic_auth("pw"))
+
+        // First translation starts stateless POST; editing cancels it and drops its late reply.
+        app_set_query_plain(mut st, "Hel")
+        app_tr_sync(mut st, host, 10)
+        app_tr_tick(mut st, host, TR_PAUSE_NS + 10)
+        assert st.live.translator.status == TrStatus.Translating && !st.live.translator.ai_live
+        let reqs1 = HttpSimControl.requests()
+        assert reqs1.len() == 1 && reqs1[0].method == "POST"
+        assert reqs1[0].url == "http://127.0.0.1:49999/api/experimental/generate/text"
+        let rid1 = reqs1[0].req_id
+
+        app_set_query_plain(mut st, "Hello")
+        app_tr_sync(mut st, host, 500_000_000)
+        assert st.live.translator.status == TrStatus.Idle && st.live.http.oc.generate_seq == 0
+        assert sim_http_has_id(HttpSimControl.cancelled_ids(), rid1)
+        HttpSimControl.push_event(sim_http_resp(rid1, 200, "{\"data\":{\"text\":\"stale\"}}", 0), true)
+        app_http_on_ready(mut st, mut vs, host, 550_000_000)
+        assert st.live.translator.status == TrStatus.Idle && st.live.translator.result == ""
+
+        // Debounced second translation completes with no /api/session or /api/event request.
+        app_tr_tick(mut st, host, 500_000_000 + TR_PAUSE_NS)
+        let reqs2 = HttpSimControl.requests()
+        assert reqs2.len() == 2
+        let rid2 = reqs2[1].req_id
+        HttpSimControl.push_event(sim_http_resp(rid2, 200, "{\"data\":{\"text\":\"Hola\"}}", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 900_000_000)
+        assert st.live.translator.status == TrStatus.Ready && st.live.translator.result == "Hola"
+        assert st.live.translator.engine == TrEngine.OpenCode && !st.live.translator.ai_live
+        assert !tr_test_any_url_contains(HttpSimControl.requests(), "/api/session")
+        assert !tr_test_any_url_contains(HttpSimControl.requests(), "/api/event")
+
+        // ModelNotFoundError 404 never spawns a session; falls back to Google when allowed.
+        HttpSimControl.reset()
+        app_set_query_plain(mut st, "Bye")
+        app_tr_sync(mut st, host, 1_000_000_000)
+        app_tr_translate(mut st, host, 1_000_000_001, false)
+        let rid3 = HttpSimControl.requests()[0].req_id
+        HttpSimControl.push_event(sim_http_resp(rid3, 404, "{\"_tag\":\"ModelNotFoundError\",\"providerID\":\"example\",\"modelID\":\"fast-model\",\"message\":\"missing\"}", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 1_000_000_002)
+        let reqs3 = HttpSimControl.requests()
+        assert !st.live.translator.ai_live && st.live.translator.engine == TrEngine.Google
+        assert !tr_test_any_url_contains(reqs3, "/api/session")
+        assert tr_test_any_url_contains(reqs3, "translate.googleapis.com")
+        assert reqs3.len() == 2
+
+        // ModelNotFoundError 404 with opencode_only blocks both session and Google fallback.
+        HttpSimControl.reset()
+        st.live.translator.opencode_only = true
+        app_set_query_plain(mut st, "Thanks")
+        app_tr_sync(mut st, host, 1_100_000_000)
+        app_tr_translate(mut st, host, 1_100_000_001, false)
+        let rid4 = HttpSimControl.requests()[0].req_id
+        HttpSimControl.push_event(sim_http_resp(rid4, 404, "{\"_tag\":\"ModelNotFoundError\",\"providerID\":\"example\",\"modelID\":\"fast-model\",\"message\":\"missing\"}", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 1_100_000_002)
+        let reqs4 = HttpSimControl.requests()
+        assert reqs4.len() == 1
+        assert st.live.translator.status == TrStatus.Failed && st.live.translator.engine == TrEngine.OpenCode
+        assert !st.live.translator.ai_live
+
+        // Route-not-found 404 on both generate routes falls back to the legacy session path.
+        HttpSimControl.reset()
+        app_set_query_plain(mut st, "Morning")
+        app_tr_sync(mut st, host, 1_200_000_000)
+        app_tr_translate(mut st, host, 1_200_000_001, false)
+        let rid5 = HttpSimControl.requests()[0].req_id
+        HttpSimControl.push_event(sim_http_resp(rid5, 404, "", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 1_200_000_002)
+        let reqs5 = HttpSimControl.requests()
+        assert reqs5.len() == 2 && reqs5[1].url == "http://127.0.0.1:49999/api/experimental/generate"
+        assert !st.live.translator.ai_live
+        HttpSimControl.push_event(sim_http_resp(reqs5[1].req_id, 404, "", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 1_200_000_003)
+        assert st.live.translator.ai_live && st.live.translator.engine == TrEngine.OpenCode
+        assert st.live.translator.status == TrStatus.Translating
+    } }
+}
