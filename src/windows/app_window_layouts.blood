@@ -5,7 +5,7 @@ namespace switchblade
 
 @budget(max_heap_allocs: 0)
 priv fn win_layout_editor_open(st: LauncherState) -> bool {
-    st.live.windows.layout_ed.open && !st.live.windows.cmd_tab_hold && st.mode is ViewMode.Windows
+    st.live.windows.layout_ed.open && st.live.windows.hold is .None && st.mode is ViewMode.Windows
 }
 
 /// Drop any open save-layout editor when leaving Windows or hiding the panel.
@@ -56,7 +56,7 @@ priv fn app_win_layouts_ensure_loaded(mut st: LauncherState) needs { std.sys.Fs 
 priv fn app_win_layouts_set(mut st: LauncherState, move store: WindowLayoutsStore) {
     st.live.win_layout.saved = store
     if !st.platform.is_macos() { return () }
-    st.catalog.cmds.retain(|c: SystemCmd| -> bool { !win_layout_is_cmd_slug(c.slug) })
+    st.catalog.cmds.retain(|c: SystemCmd| -> bool { !win_layout_is_key(c.slug) })
     for c in win_layout_commands(st.live.win_layout.saved) { st.catalog.cmds.push(c.clone()) }
     app_sync_update_cmds(mut st)
 }
@@ -68,15 +68,6 @@ priv fn app_win_layouts_boot(mut st: LauncherState) needs { std.sys.Fs } {
         app_win_layouts_set(mut st, WindowLayoutsStore.demo())
     } else {
         app_win_layouts_ensure_loaded(mut st)
-    }
-}
-
-/// Run the Root command `slug` of a saved layout.
-priv fn app_run_win_layout_cmd(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, slug: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    if !st.visible && st.is_live() && (host_permissions_status() & 3) != 1 { app_summon(mut st, mut vs, host, now_ns) }
-    match win_layout_index_for_slug(st.live.win_layout.saved, slug) {
-        .Some(idx) => app_win_layout_apply(mut st, host, idx, now_ns)
-        .None => app_notify_hud(mut st, host, "Window layout not found", AUDIO_TOAST_TTL_MS, now_ns)
     }
 }
 
@@ -106,6 +97,16 @@ priv fn build_windows_mode_actions(st: LauncherState) -> Vec<RowAction> {
     }
     act_mark_group(mut out, g_save)
     if items.len() > 0 {
+        let g_hotkey = out.len()
+        for i: u64 in 0..items.len() {
+            let lay = items[i]
+            let bound = OverrideStore.get_hotkey(st.overrides, win_layout_key(lay)) is .Some
+            out.push(RowAction {
+                keywords: "layout hotkey bind keyboard shortcut",
+                ..act_make_idx(RowActionKind.WinLayoutHotkey, if bound { "Change Hotkey for ${lay.name}" } else { "Configure Hotkey for ${lay.name}" }, "keyboard", "", i)
+            })
+        }
+        act_mark_group(mut out, g_hotkey)
         let g_del = out.len()
         for i: u64 in 0..items.len() {
             let lay = items[i]
@@ -122,11 +123,15 @@ priv fn build_windows_mode_actions(st: LauncherState) -> Vec<RowAction> {
 
 @budget(max_heap_allocs: 0)
 priv fn app_is_window_layout_action(act: RowActionKind) -> bool {
-    act is RowActionKind.WinLayoutSave | RowActionKind.WinLayoutApply | RowActionKind.WinLayoutDelete
+    act is RowActionKind.WinLayoutSave | RowActionKind.WinLayoutApply | RowActionKind.WinLayoutHotkey | RowActionKind.WinLayoutDelete
+}
+
+priv fn win_layout_lacks_ax(st: LauncherState) -> bool needs { Input } {
+    st.is_live() && (host_permissions_status() & 3) != 1
 }
 
 priv fn app_win_layout_needs_ax(mut st: LauncherState) -> bool needs { Input } {
-    if !st.is_live() || (host_permissions_status() & 3) == 1 { return false }
+    if !win_layout_lacks_ax(st) { return false }
     st.overlay.card = PanelCard.AxPrimer { copied: "", emoji: false, window_mgmt: true }
     st.dirty = true
     true
@@ -143,8 +148,25 @@ priv fn app_exec_window_layout_action(mut st: LauncherState, host: HostHandle, a
     match act {
         RowActionKind.WinLayoutSave => app_win_layout_begin_save(mut st, host, now_ns)
         RowActionKind.WinLayoutApply => app_win_layout_apply(mut st, host, payload_idx, now_ns)
-        RowActionKind.WinLayoutDelete => app_win_layout_delete(mut st, payload_idx, now_ns)
+        RowActionKind.WinLayoutHotkey => if payload_idx < st.live.win_layout.saved.items.len() {
+            let layout = st.live.win_layout.saved.items[payload_idx].clone()
+            app_open_hotkey_recorder(mut st, host, win_layout_key(layout), layout.name)
+        }
+        RowActionKind.WinLayoutDelete => app_win_layout_delete(mut st, host, payload_idx, now_ns)
         _ => ()
+    }
+}
+
+/// Apply the saved layout `key` from its Root row, `ctl run` or hotkey, without showing the panel.
+priv fn app_run_win_layout(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.platform.is_macos() { return () }
+    app_win_layouts_ensure_loaded(mut st)
+    match win_layout_index_for_key(st.live.win_layout.saved, key) {
+        .Some(i) => {
+            if !st.visible && win_layout_lacks_ax(st) { app_summon(mut st, mut vs, host, now_ns) }
+            app_win_layout_apply(mut st, host, i, now_ns)
+        }
+        .None => app_notify_hud(mut st, host, "Window layout \"${alias_key_tail(key)}\" no longer exists", AUDIO_TOAST_TTL_MS, now_ns)
     }
 }
 
@@ -193,53 +215,7 @@ priv fn app_win_layout_begin_save(mut st: LauncherState, host: HostHandle, now_n
     st.dirty = true
 }
 
-/// Apply saved layout `idx` against a supplied snapshot, pushing each moved window's prior frame
-/// onto `WindowLayoutState.history` so existing Restore reverts it.
-priv fn app_win_layout_apply_snap(mut st: LauncherState, host: HostHandle, idx: u64, snap: WinLayoutSnapshot, now_ns: u64) needs { Windows, Notify } {
-    if idx >= st.live.win_layout.saved.items.len() { return () }
-    let lay = st.live.win_layout.saved.items[idx].clone()
-    let name = lay.name.clone()
-    match win_layout_plan_apply(lay, snap) {
-        WinLayoutApplyPlan.DisplayMismatch { saved, current } => {
-            let need = if saved == 1 { "1 display" } else { "$saved displays" }
-            app_notify_hud(mut st, host, "Needs $need ($current connected)", AUDIO_TOAST_TTL_MS, now_ns)
-        }
-        WinLayoutApplyPlan.Ambiguous { .. } => {
-            app_notify_hud(mut st, host, "Refused \"$name\": ambiguous window match", AUDIO_TOAST_TTL_MS, now_ns)
-        }
-        WinLayoutApplyPlan.NothingToApply { missing, fixed } => {
-            app_notify_hud(mut st, host, win_layout_nothing_toast(name, missing, fixed), AUDIO_TOAST_TTL_MS, now_ns)
-        }
-        WinLayoutApplyPlan.Ready { moves, unchanged, missing, fixed } => {
-            let applied: u64 = 0
-            let failed: u64 = 0
-            let last_mv: Option<WinLayoutMove> = Option<WinLayoutMove>.None
-            for mv in moves {
-                let ok = host_window_set_frame_strict(host, mv.wid, mv.pid, mv.target)
-                if ok {
-                    win_groups_drop_member(mut st.live.win_layout, WinId { pid: mv.pid, wid: mv.wid })
-                    win_restore_push(mut st.live.win_layout, mv.pid, mv.wid, mv.prev)
-                    applied = applied + 1
-                    last_mv = Option<WinLayoutMove>.Some(mv)
-                } else {
-                    failed = failed + 1
-                }
-            }
-            if last_mv is .Some(lm) {
-                st.live.win_layout.last_cmd = Option<WinCommand>.None
-                st.live.win_layout.cycle_stage = 0
-                st.live.win_layout.last_pid = lm.pid
-                st.live.win_layout.last_wid = lm.wid
-                st.live.win_layout.last_expected = lm.target
-                st.live.win_layout.last_applied_ns = now_ns
-            }
-            app_notify_hud(mut st, host, win_layout_applied_toast(name, applied, unchanged, missing, fixed, failed), AUDIO_TOAST_TTL_MS, now_ns)
-        }
-    }
-    st.dirty = true
-}
-
-priv fn app_win_layout_apply(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_win_layout_apply(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if app_win_layout_needs_ax(mut st) { return () }
     let snap = match app_win_layout_read_snap(st, host) {
         .Some(s) => s
@@ -255,12 +231,13 @@ priv fn app_win_layout_apply(mut st: LauncherState, host: HostHandle, idx: u64, 
     app_win_layout_apply_snap(mut st, host, idx, snap, now_ns)
 }
 
-priv fn app_win_layout_delete(mut st: LauncherState, idx: u64, now_ns: u64) needs { Store, std.sys.Fs } {
+priv fn app_win_layout_delete(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) needs { Store, Input, std.sys.Fs } {
     if st.live.win_layout.saved.read_failed {
         app_set_toast(mut st, "Couldn't read saved layouts", now_ns)
         return ()
     }
     let next = st.live.win_layout.saved.clone()
+    let key = if idx < next.items.len() { win_layout_key(next.items[idx]) } else { "" }
     let removed = WindowLayoutsStore.remove_at(mut next, idx) ?? return ()
     if st.is_live() && !save_win_layouts_store(st.home, mut next) {
         st.live.win_layout.saved.loaded = false
@@ -268,7 +245,7 @@ priv fn app_win_layout_delete(mut st: LauncherState, idx: u64, now_ns: u64) need
         return ()
     }
     app_win_layouts_set(mut st, next)
-    app_set_toast(mut st, "Deleted \"$removed\"", now_ns)
+    app_set_toast(mut st, if app_forget_bindings(mut st, host, key) { "Deleted \"$removed\"" } else { "Couldn’t save shortcuts" }, now_ns)
     st.dirty = true
 }
 

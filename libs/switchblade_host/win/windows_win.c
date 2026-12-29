@@ -549,7 +549,8 @@ static DWORD WINAPI win_enum_thread(LPVOID param) {
     return 0u;
 }
 
-uint64_t switchblade_mac_windows_request(uint64_t host) {
+uint64_t switchblade_mac_windows_request(uint64_t host, uint64_t scan) {
+    if (scan != 0u) return 0u;
     WinRequest *req = (WinRequest *)malloc(sizeof(WinRequest));
     if (!req) return 0u;
     req->host = host;
@@ -1251,6 +1252,7 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
                                           float x, float y, float w, float h, uint64_t op) {
     (void)host;
     if (pid_u == 0u || pid_u > 0xFFFFFFFFULL) return 0u;
+    if (op == 5u) op = 0u;
     if (op > 3u) return 0u;
     if (op == 0u && !wm_rect_ok(x, y, w, h)) return 0u;
     DWORD pid = (DWORD)pid_u;
