@@ -385,6 +385,7 @@ uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len);
 
 // Weather locale, shared async HTTP, schedule, TCC permissions.
 uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_number_region(uint8_t *buf, uint64_t cap);
 // Shared async HTTP client and async 0600 image-to-PNG transcoder (posts SWITCHBLADE_MENU_HTTP_READY).
 // Image completion posts 'R' status 200 (empty meta/body) on success or 'E' with body "image_decode" on failure.
 uint64_t switchblade_mac_http_send(uint64_t host, uint64_t req_id, const uint8_t *spec, uint64_t spec_len, const uint8_t *body, uint64_t body_len);
