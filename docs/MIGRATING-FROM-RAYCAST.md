@@ -47,15 +47,19 @@ keywords can expand automatically. You can still find every snippet by name.
 | Quicklinks | Quicklinks | `~/.config/switchblade/quicklinks.tsv` or `switchblade ctl quicklinks add` |
 | Script Commands | Script Commands | `~/.config/switchblade/scripts/` (flat, executable) |
 | Command aliases | Aliases | `overrides.tsv` `A` rows, or `⌘K` → **Set Alias** |
-| Command hotkeys | Global shortcuts | `overrides.tsv` `H` rows, or `⌘K` → **Configure Hotkey** |
-| Summon hotkey | Summon chord | `overrides.tsv` `K` row |
+| Command hotkeys | Global shortcuts | Settings › **Hotkeys**, `⌘K` → **Configure Hotkey**, or `overrides.tsv` `H` rows |
+| Summon hotkey | Summon chord | Settings › **Hotkeys**, `switchblade ctl config set summon_hotkey <chord>`, or `overrides.tsv` `K` row |
+| Toggle app visibility | Toggle App Visibility (macOS, off by default) | Settings › **Hotkeys**, or `switchblade ctl config set hotkey_toggle_visibility true` |
 | AI Commands | `prompt` commands in an extension pack (OpenCode) | `~/.config/switchblade/extensions/<slug>/switchblade.toml` |
-| Hyper Key | Hyperkey (macOS) | Settings › Hotkeys › **Hyperkey** |
+| Hyper Key | Hyperkey (macOS, Windows) | Settings › Hotkeys › **Hyperkey** |
 | Fallback commands | Fallback Commands | Settings › Search › **Fallback Commands** |
-| Clipboard history | Built in: `⌘⇧V` | Nothing to migrate |
+| Clipboard history | Built in: `⌘⇧V` | Existing Raycast history (including `.rayconfig` backups) is not imported yet; Switchblade starts recording fresh |
+| File search actions | Built in (includes **Paste File** and **Copy Name** in `⌘K` on file and folder results) | Nothing to migrate |
+| Search Screenshots | Built in (macOS; includes **Move to Trash**, `⌘⌫`) | Nothing to migrate |
 | Emoji picker | Built in: `⌘⇧E` | Nothing to migrate |
 | Calculator / conversions | Built into Root search | Nothing to migrate |
 | Window management | Built in (macOS; Linux on X11, Hyprland or sway) | Rebind its hotkeys |
+| Reset window position | **Reset Switchblade Window Position** | Nothing to migrate |
 | Translate, System Monitor, Contacts, Search Menu Items, Bluetooth | Built in (the last three on macOS) | Nothing to migrate |
 | Cloud Sync | Dotfiles | See [SYNC.md](SYNC.md) |
 | Store extensions | No equivalent | Rebuild as a Script Command, extension pack, or WebAssembly plugin, or keep Raycast for it |
@@ -313,8 +317,9 @@ Scanner rules, so flatten accordingly:
 | `@raycast.mode silent` | Speaks only on failure |
 | `@raycast.mode fullOutput` | Copies all stdout to the clipboard |
 | `@raycast.argument1` | Prompts for one argument, passed as `$1` and `$SWITCHBLADE_ARG` (JSON `{"placeholder":"…"}` or plain text) |
+| `@raycast.needsConfirmation` | `true` asks for a second `↵` before each run, also from a hotkey; `switchblade ctl run` needs `--confirm` |
 | `@raycast.argument2`, `argument3`, dropdowns | Ignored — flag multi-argument scripts |
-| `@raycast.icon` | Used when it is a valid SF Symbol name; emoji and `.png` paths fall back to `terminal.fill` |
+| `@raycast.icon` / `@switchblade.icon` (and `iconDark`) | SF Symbol name or local image file path (relative to the script, `~`, or absolute): `png`, `jpg`, `jpeg`, `webp`, `gif`, plus `ico` on macOS/Windows and `icns` on macOS. Remote URLs are rejected; emoji and `.svg` fall back to `terminal.fill` |
 
 Switchblade adds two headers of its own:
 
@@ -364,13 +369,23 @@ Raycast placeholders (`{browser-tab}`, a second argument, …) need a human. An 
 
 ### Phase F — Aliases and hotkeys
 
-There is no `ctl` verb for aliases or hotkeys, and `overrides.tsv` is read **only at boot**. The app
-also rewrites the whole file from memory on any setting toggle, pin, alias or hotkey change, so edit
-it with Switchblade quit (Phase A) or you will lose the edit. For a handful of entries, the app's own
-editors are simpler: `⌘K` → **Set Alias** and `⌘K` → **Configure Hotkey** on a Root row, with
-Settings › Search › **Aliases** and the Settings **Hotkeys** tab listing what is bound.
-On a bound item, open ⌘K and choose **Edit Alias** or **Change Hotkey**. **Delete Alias**
-and **Delete Hotkey** remove just that binding immediately, including from either Settings list.
+There is no `ctl` verb for aliases or custom per-item hotkeys, and `overrides.tsv` is read **only at
+boot** (the summon hotkey and `hotkey_toggle_visibility` can be changed live with
+`switchblade ctl config set`). The app also rewrites the whole file from memory on any setting
+toggle, pin, alias or hotkey change, so edit it with Switchblade quit (Phase A) or you will lose the
+edit. For a handful of entries, the app's own editors are simpler: `⌘K` → **Set Alias** and `⌘K` →
+**Configure Hotkey** on a Root row, with Settings › Search › **Aliases** listing aliases and
+Settings › **Hotkeys** listing bound hotkeys plus unbound **Built-in Commands** marked `Unset` below
+them. Filter the Hotkeys tab by name, then click an `Unset` row, press Return, or choose `⌘K` →
+**Configure Hotkey** to record a chord. On a bound item, open ⌘K and choose **Edit Alias** or
+**Change Hotkey**. **Delete Alias** and **Delete Hotkey** remove just that binding immediately,
+including from either Settings list.
+
+Pressing a bound view hotkey again while that view is showing hides the panel (including Search Files
+and Search Screenshots). Pressing `Esc` on a view opened directly by a hotkey (once any overlays,
+sub-pages, and query text are cleared) closes the panel, and the next summon opens Root. On macOS,
+enable **Toggle App Visibility** in Settings › **Hotkeys** (off by default; config key
+`hotkey_toggle_visibility`) to hide the frontmost app when you press its global hotkey again.
 
 In the alias popover, Return saves, Esc cancels, and ⌘⌫ removes an existing alias. Aliases appear as
 badges beside their titles in Root and in the Aliases list.
@@ -417,8 +432,10 @@ A	sig	snip:;sig
   **Hyperkey** with Shift to keep pressing them with one key.
 - Hotkeys target `app:`, `cmd:`, `snip:`, `script:` and `ext:` only. Not quicklinks, panes or files.
   A hotkey on a command of a pack switched off in Settings › Extensions stays unregistered.
-- macOS: up to 64 custom chords. On Linux, bind the chord in your compositor to
-  `switchblade` (summon), or to `switchblade ctl run "<target>"` when the target is a built-in
+- macOS: up to 64 custom chords. On Linux, the built-in Summon Hotkey uses X11 or the Wayland
+  `GlobalShortcuts` portal (`Alt+Space` by default); when the portal is unavailable, bind a
+  compositor shortcut to `switchblade --toggle` (summon), or bind custom chords to
+  `switchblade ctl run "<target>"` when the target is a built-in
   command (`cmd:clipboard`, `cmd:processes`, or its title, "Clipboard"), an extension command
   (`ext:<pack-slug>/<command-name>`), or anything a normal search ranks first — an app title, a
   script title, a snippet keyword, an alias.
@@ -432,6 +449,8 @@ A	sig	snip:;sig
   | A script whose result you want to read (`compact`, the default, or `fullOutput`) | `switchblade ctl run "Local IP" --reveal` | The result toast is drawn in the panel. Only a failure summons the panel on its own. |
   | An app, a snippet, a no-argument script you only need to run (`silent`, `paste`), a command with no view (`cmd:audio_mute`, `cmd:media_play_pause`) | `switchblade ctl run "Safari"`, `switchblade ctl run ";sig"`, `switchblade ctl run "Flush DNS"`, `switchblade ctl run "cmd:audio_mute"` | These act without the launcher. `--reveal` would only summon a panel you did not ask for. |
 
+- A command that asks for a second `↵` (Restart, Empty Trash, Quit All Apps, a script with `needsConfirmation`)
+  fails from `ctl run` and waits in Root for `↵`. Add `--confirm` to run it at once.
 - `ctl run` resolves **exact** keys only for `cmd:` and `ext:`. Any other prefixed key is
   handed to the normal search as plain text, so the row you meant is not guaranteed to win and a
   fallback command (Google, then GitHub, unless you changed them) can open instead:
@@ -445,6 +464,9 @@ report the selected remap. If it says **Not active**, check the message under Qu
 **⌘R** to retry after granting access or reconnecting a keyboard, or **Turn Off** to cancel the
 saved request. Switchblade also rechecks automatically. Disabling or quitting restores the original
 mapping; after a crash, the next launch checks the undo before applying your saved choice.
+The key can be Caps Lock or any left or right modifier (Windows: Caps Lock, Right Ctrl, Right Alt).
+While Hyperkey is on, a change of **Include ⇧** also changes the shortcuts recorded with it. If the
+new chord is in use, both shortcuts keep their chords and Switchblade tells you which one stayed.
 
 Example rows:
 
@@ -496,8 +518,11 @@ Settings › **Hotkeys** keeps uninstalled apps searchable by name. **Not instal
 stay saved but unregistered until the app returns at the same path. Select a row and press
 ⌘⌫ or choose ⌘K → **Delete Hotkey** to forget it, even while filtering.
 
-**Summon chord** — `K<TAB>cmd+space` or `K<TAB>opt+space`. Omit the row for automatic selection
-(`⌘Space` when macOS Spotlight does not hold it, otherwise `⌥Space`).
+**Summon chord** — set live or offline with `switchblade ctl config set summon_hotkey <chord>`
+(`auto`, `cmd+space`, `opt+space`, `alt+space`, `ctrl+space`, `super+space`, or a custom chord such
+as `cmd+shift+space`), or write `K<TAB><chord>` in `overrides.tsv` while quit. Omit the row (or set
+`auto`) for automatic selection: `⌘Space` on macOS when Spotlight does not hold it, otherwise
+`⌥Space`, and `Alt+Space` on Windows and Linux.
 
 ### Phase G — Relaunch and verify
 
@@ -517,9 +542,11 @@ read-only sanity check that the Snippets/Quicklinks lists actually look right.
 
 For an agent that speaks MCP instead of shell, register `switchblade mcp` as a stdio server (JSON-RPC
 2.0, protocol `2024-11-05`). It exposes `switchblade_status`, `switchblade_search`,
+`switchblade_import`, `switchblade_config_list` / `_get` / `_set` / `_reset`,
 `switchblade_quicklinks_list` / `_add` / `_remove`, and `switchblade_snippets_list` / `_add` /
-`_remove`. The add tools take the same arguments as the `ctl` verbs:
-`{"name","content","keyword"?}` and `{"keyword","url","name"?,"symbol"?,"app"?}`.
+`_remove` (24 tools total; see [site/skill.md](../site/skill.md)). The add tools take the same
+arguments as the `ctl` verbs: `{"name","content","keyword"?}` and
+`{"keyword","url","name"?,"symbol"?,"app"?,"orig_keyword"?}`.
 
 ## What to report
 

@@ -1,4 +1,5 @@
-/// Data unit tables (bytes and bits), case-sensitive mixed-case bit symbols, and default counterparts.
+/// Data unit tables (bytes and bits), case-sensitive mixed-case bit symbols, default counterparts,
+/// and compound feet-and-inches height parsing.
 namespace switchblade
 
 /// Partial target unit prefixes for `ConvKind.Data`. Byte spellings come first so existing
@@ -83,4 +84,81 @@ priv fn conv_data_counterpart(label: str, value: f64) -> Option<ConvUnit> {
         "Tibit" => conv_match_data("tib")
         _ => .None
     }
+}
+
+/// Parse compound imperial height like `"5ft 10in"` or `"5'10\""`, optionally followed by a
+/// connector and target length unit (e.g. `"5 ft 11 in to cm"`, `"5'11\" -> mm"`). Bare and
+/// half-typed connector tails keep the rounded-centimetre height card; an explicit target
+/// matches the expanded single-unit conversion (e.g. `"71 in to cm"` -> `"180.34 cm"`).
+priv fn conv_parse_feet_inches(raw: str, lower: str, rates: RateTable, default_currency: str) -> Option<ConvertAnswer> {
+    let n1 = conv_parse_number(lower, 0) ?? return .None
+    let pos = skip_spaces(lower, n1.end)
+    if pos >= lower.len() { return .None }
+    let by_mark: bool = lower.byte(pos) == '\''
+    let after_ft: u64 = if by_mark {
+        pos + 1
+    } else {
+        let tk = conv_parse_token(lower, pos) ?? return .None
+        if tk.text != "ft" && tk.text != "foot" && tk.text != "feet" {
+            return .None
+        }
+        tk.end
+    }
+    let p2 = skip_spaces(lower, after_ft)
+    if p2 >= lower.len() { return .None }
+    let n2 = conv_parse_number(lower, p2) ?? return .None
+    let p3 = skip_spaces(lower, n2.end)
+    let after = conv_feet_inches_end(lower, p3, by_mark, p3 > n2.end) ?? return .None
+    let total_in = n1.value * 12.0 + n2.value
+    let from_unit = conv_scale(ConvKind.Length, 0.0254, "in")
+    let num = ConvNumber { value: total_in, end: after }
+    let parts = conv_tail_query(raw, lower, num, from_unit, after, rates, default_currency, false) ?? return .None
+    let subtitle = "${conv_format(n1.value)} ft ${conv_format(n2.value)} in"
+    if parts.implicit {
+        let cm = total_in * 2.54
+        let cm_s = fmt_decimal_trimmed(cm, 1)
+        return .Some(ConvertAnswer {
+            title: "$cm_s cm",
+            subtitle,
+            copy_text: "$cm_s cm",
+            category: "Convert",
+            note: "${fmt_decimal_trimmed(cm / 100.0, 2)} m",
+        })
+    }
+    let result = total_in * parts.from.scale / parts.to.scale
+    if result != result || result == (1.0 / 0.0) || result == (-1.0 / 0.0) {
+        return .None
+    }
+    let copy_text = conv_format(result)
+    .Some(ConvertAnswer {
+        title: "$copy_text ${parts.to.label}",
+        subtitle,
+        copy_text,
+        category: "Convert",
+        note: "",
+    })
+}
+
+/// Byte offset (after trailing spaces) where the inches part ends and an optional conversion tail
+/// begins: a `"` mark, an `in`/`inch`/`inches` token, or nothing at all when the feet used `'`.
+priv fn conv_feet_inches_end(lower: str, p3: u64, by_mark: bool, spaced: bool) -> Option<u64> {
+    if p3 == lower.len() {
+        return if by_mark { .Some(p3) } else { .None }
+    }
+    if lower.byte(p3) == '"' {
+        return .Some(skip_spaces(lower, p3 + 1))
+    }
+    if conv_parse_token(lower, p3) is .Some(tk) {
+        if tk.text == "in" || tk.text == "inch" || tk.text == "inches" {
+            let after_in = skip_spaces(lower, tk.end)
+            // With `'` and a space (`5'11 in cm`), `in` introduces the target unless another connector follows.
+            if by_mark && spaced && tk.text == "in" && after_in < lower.len()
+                && !conv_is_partial_sep(lower[after_in..lower.len()])
+                && conv_sep_end(lower, after_in) is .None {
+                return .Some(p3)
+            }
+            return .Some(after_in)
+        }
+    }
+    if by_mark { .Some(p3) } else { .None }
 }

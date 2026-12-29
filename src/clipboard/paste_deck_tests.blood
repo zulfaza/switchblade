@@ -622,3 +622,97 @@ test "paste_deck deep link dismisses an open Clipboard snippet editor and shows 
         }
     }
 }
+
+priv fn pd_check_drag_release(move_x: i32, up_x: i32, expect_n: u64, expect_exit: DeckExitKind) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let host = HostHandle { raw: 0 }
+    let st = pd_test_state(true)
+    st.panel.reduced_motion = false
+    let vs = LauncherViewState.new()
+    app_open_paste_deck_inline(mut st, false, PD_TEST_T0_NS)
+    assert st.clipboard.paste_stack.len() == 4
+    let down = ui.HostEvent { kind: 4, a: 375 * 16, b: 190 * 16, ..host_event_zero() }
+    app_dispatch_event(mut st, mut vs, host, down, PD_TEST_T0_NS + 10)
+    assert st.overlay.paste_deck.dragging
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 3, a: move_x * 16, ..down }, PD_TEST_T0_NS + 20)
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 5, a: up_x * 16, ..down }, PD_TEST_T0_NS + 30)
+    assert !st.overlay.paste_deck.dragging
+    assert st.clipboard.paste_stack.len() == expect_n
+    assert st.overlay.paste_deck.fly_kind == expect_exit
+}
+
+test "Paste Deck drag release uses mouse-up coordinates across both thresholds" {
+    provide { std.sys.Host, AppTest } {
+        // Crossings where the last move and release sit on opposite sides of ±68 pt.
+        pd_check_drag_release(442, 444, 3, DeckExitKind.PasteRight)
+        pd_check_drag_release(444, 442, 4, DeckExitKind.None)
+        pd_check_drag_release(308, 306, 3, DeckExitKind.DropLeft)
+        pd_check_drag_release(306, 308, 4, DeckExitKind.None)
+        // Controls where move and release agree, plus exact ±68 pt boundaries.
+        pd_check_drag_release(444, 444, 3, DeckExitKind.PasteRight)
+        pd_check_drag_release(442, 442, 4, DeckExitKind.None)
+        pd_check_drag_release(306, 306, 3, DeckExitKind.DropLeft)
+        pd_check_drag_release(308, 308, 4, DeckExitKind.None)
+        pd_check_drag_release(444, 443, 4, DeckExitKind.None)
+        pd_check_drag_release(306, 307, 4, DeckExitKind.None)
+    }
+}
+
+priv fn pd_check_peek_cmd_click(y: f32, expect_idx: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let host = HostHandle { raw: 0 }
+    let st = pd_test_state(true)
+    let vs = LauncherViewState.new()
+    app_open_paste_deck_inline(mut st, false, PD_TEST_T0_NS)
+    let want = st.clipboard.paste_stack[expect_idx]
+    let down = ui.HostEvent { kind: 4, mods: MOD_CMD, a: 375 * 16, b: (y * 16.0).to_i32(), ..host_event_zero() }
+    app_dispatch_event(mut st, mut vs, host, down, PD_TEST_T0_NS + 10)
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 5, ..down }, PD_TEST_T0_NS + 15)
+    assert !st.overlay.paste_deck.dragging
+    assert st.clipboard.paste_stack.len() == 3
+    assert st.clipboard.items[0].id == want
+}
+
+test "Paste Deck buried-card peek strips hit-test exact front-to-back bounds" {
+    provide { std.sys.Host, AppTest } {
+        let r0 = paste_deck_card_rect(0.0)
+        let r1 = paste_deck_card_rect(1.0)
+        let r2 = paste_deck_card_rect(2.0)
+        assert hit_test_paste_deck_buried_card(375.0, r0.bottom(), 4) is .None
+        assert 306.0 > r0.bottom() && 313.0 < r1.bottom()
+        pd_check_peek_cmd_click(306.0, 1)
+        pd_check_peek_cmd_click(309.0, 1)
+        pd_check_peek_cmd_click(313.0, 1)
+        pd_check_peek_cmd_click(r1.bottom(), 1)
+        assert 315.0 > r1.bottom() && 323.0 < r2.bottom()
+        pd_check_peek_cmd_click(315.0, 2)
+        pd_check_peek_cmd_click(319.0, 2)
+        pd_check_peek_cmd_click(323.0, 2)
+    }
+}
+
+priv fn pd_check_key_cancels_drag(drag_x: i32, key: u32, expect_n: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let host = HostHandle { raw: 0 }
+    let st = pd_test_state(true)
+    let vs = LauncherViewState.new()
+    app_open_paste_deck_inline(mut st, false, PD_TEST_T0_NS)
+    let second = st.clipboard.paste_stack[1]
+    let down = ui.HostEvent { kind: 4, a: 375 * 16, b: 190 * 16, ..host_event_zero() }
+    app_dispatch_event(mut st, mut vs, host, down, PD_TEST_T0_NS + 10)
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 3, a: drag_x * 16, ..down }, PD_TEST_T0_NS + 20)
+    assert st.overlay.paste_deck.dragging
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, a: key.to_i32(), ..host_event_zero() }, PD_TEST_T0_NS + 25)
+    assert !st.overlay.paste_deck.dragging
+    assert st.clipboard.paste_stack.len() == expect_n
+    assert st.clipboard.paste_stack[0] == second
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 5, a: drag_x * 16, ..down }, PD_TEST_T0_NS + 30)
+    assert !st.overlay.paste_deck.dragging
+    assert st.clipboard.paste_stack.len() == expect_n
+    assert st.clipboard.paste_stack[0] == second
+}
+
+test "Paste Deck clears an active drag when keyboard input removes or cycles the front card" {
+    provide { std.sys.Host, AppTest } {
+        pd_check_key_cancels_drag(300, KEY_LEFT, 3)
+        pd_check_key_cancels_drag(450, KEY_RIGHT, 3)
+        pd_check_key_cancels_drag(300, KEY_DOWN, 4)
+    }
+}

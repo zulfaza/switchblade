@@ -685,6 +685,10 @@ uint64_t switchblade_mac_read_clipboard(uint64_t host, uint8_t *buf, uint64_t ca
     return clip_read_text(buf, cap, NULL, NULL);
 }
 
+uint64_t switchblade_mac_read_clipboard_for_paste(uint64_t host, uint8_t *buf, uint64_t cap) {
+    return switchblade_mac_read_clipboard(host, buf, cap);
+}
+
 static HGLOBAL clip_hglobal(const void *data, size_t len) {
     HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, len ? len : 1u);
     if (!h) return NULL;
@@ -1988,5 +1992,10 @@ uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, 
 
 uint64_t switchblade_mac_ax_paste_back_image(uint64_t host, const uint8_t *path, uint64_t path_len) {
     if (!switchblade_mac_write_clipboard_image(host, path, path_len)) return 0u;
+    return clip_start_paste_back(0u);
+}
+
+uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, uint64_t path_len) {
+    if (host == 0u || !switchblade_mac_write_clipboard_file(host, path, path_len)) return 0u;
     return clip_start_paste_back(0u);
 }
