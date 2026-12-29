@@ -176,26 +176,41 @@ priv fn sched_trim_token(tok: str) -> str {
     if e > s { tok[s..e].clone() } else { "" }
 }
 
+/// True when `low` starts with `scheme` and carries a non-empty target after it.
+priv fn sched_has_scheme_target(low: str, scheme: str) -> bool {
+    std.text.starts_with(low, scheme) && low.len() > scheme.len()
+}
+
+/// True when `low` contains `marker` followed by a room/path byte (not `/`, `?`, or `#`), so bare
+/// provider homepages or clipped prefixes like `https://meet.google.com/` never count as a room.
+priv fn sched_has_room_after(low: str, marker: str) -> bool {
+    let pos = std.text.find_sub_in(low, 0, low.len(), marker) ?? return false
+    let after = pos + marker.len()
+    if after >= low.len() { return false }
+    let b = low.byte(after)
+    b != '/' && b != '?' && b != '#'
+}
+
 priv fn sched_classify_url(raw: str) -> (VideoProvider, str) {
     let tok = sched_trim_token(raw)
     if tok.len() < 8 { return (VideoProvider.None, "") }
     let low = std.text.lower(tok)
-    if std.text.starts_with(low, "zoommtg://") || std.text.starts_with(low, "zoomus://") {
+    if sched_has_scheme_target(low, "zoommtg://") || sched_has_scheme_target(low, "zoomus://") {
         (VideoProvider.Zoom, tok)
-    } else if std.text.starts_with(low, "msteams://") {
+    } else if sched_has_scheme_target(low, "msteams://") {
         (VideoProvider.Teams, tok)
-    } else if std.text.starts_with(low, "facetime://") || std.text.starts_with(low, "facetime-audio://") {
+    } else if sched_has_scheme_target(low, "facetime://") || sched_has_scheme_target(low, "facetime-audio://") {
         (VideoProvider.FaceTime, tok)
     } else {
         let has_scheme = std.text.starts_with(low, "https://") || std.text.starts_with(low, "http://")
         let url = if has_scheme { tok } else { "https://$tok" }
-        if std.text.contains(low, "meet.google.com/") || std.text.contains(low, "g.co/meet/") {
+        if sched_has_room_after(low, "meet.google.com/") || sched_has_room_after(low, "g.co/meet/") {
             (VideoProvider.GoogleMeet, url)
-        } else if std.text.contains(low, "zoom.us/j/") || std.text.contains(low, "zoom.us/w/") || std.text.contains(low, "zoom.us/my/") {
+        } else if sched_has_room_after(low, "zoom.us/j/") || sched_has_room_after(low, "zoom.us/w/") || sched_has_room_after(low, "zoom.us/my/") {
             (VideoProvider.Zoom, url)
-        } else if std.text.contains(low, "teams.microsoft.com/") || std.text.contains(low, "teams.live.com/") {
+        } else if sched_has_room_after(low, "teams.microsoft.com/") || sched_has_room_after(low, "teams.live.com/") {
             (VideoProvider.Teams, url)
-        } else if std.text.contains(low, "facetime.apple.com/") {
+        } else if sched_has_room_after(low, "facetime.apple.com/") {
             (VideoProvider.FaceTime, url)
         } else {
             (VideoProvider.None, "")
@@ -674,6 +689,32 @@ pub fn ScheduleState.demo(now_s: i64, tz_offset_s: i64) -> ScheduleState {
     sc
 }
 
+/// True when `needle_low` appears in `hay_low` bounded by non-alphanumeric scalars (or string ends),
+/// so `ann` matches `ann's birthday` and `ann’s birthday` without matching `annual` or `joann`.
+priv fn sched_contains_whole_name(hay_low: str, needle_low: str) -> bool {
+    if needle_low.is_empty() || needle_low.len() > hay_low.len() { return false }
+    let cur: u64 = 0
+    while cur < hay_low.len() {
+        let pos = std.text.find_sub_in(hay_low, cur, hay_low.len(), needle_low) ?? return false
+        let after = pos + needle_low.len()
+        if hay_low.is_char_boundary(pos) && hay_low.is_char_boundary(after) {
+            let before_ok = pos == 0 || !std.text.is_alphanumeric(std.text.decode_char(hay_low, std.text.char_start_before(hay_low, pos)).c)
+            let after_ok = after == hay_low.len() || !std.text.is_alphanumeric(std.text.decode_char(hay_low, after).c)
+            if before_ok && after_ok { return true }
+        }
+        cur = pos + 1
+    }
+    false
+}
+
+/// True when an imported all-day event already represents the contact's birthday on that date.
+/// Ordinary all-day events (such as `Annual Review` or `Ann OOO` on `Work`) never hide a birthday.
+priv fn sched_is_birthday_dup(ev: ScheduleEvent, name_low: str) -> bool {
+    let title_low = std.text.lower(ev.title)
+    let is_bday_event = title_low.contains("birthday") || std.text.lower(ev.cal_name).contains("birthday")
+    is_bday_event && sched_contains_whole_name(title_low, name_low)
+}
+
 /// Idempotently merge today's and upcoming contact birthdays into Schedule as synthetic all-day events.
 pub fn ScheduleState.apply_birthdays(mut sc: ScheduleState, contacts: Vec<ContactEntry>, now_s: i64, tz_offset_s: i64) {
     if !(sc.status is ScheduleStatus.Ready) { return () }
@@ -684,7 +725,7 @@ pub fn ScheduleState.apply_birthdays(mut sc: ScheduleState, contacts: Vec<Contac
     for c in contacts {
         if !c.birthday.has_date() { continue }
         let name = contact_display_name(c)
-        let name_low = std.text.lower(name)
+        let name_low = std.text.lower(std.text.trim(name))
         for y: i64 in ty..(ty + 5) {
             let m = c.birthday.month
             let d: u64 = if m == 2 && c.birthday.day == 29 && !dt_is_leap_year(y) { 28 } else { c.birthday.day }
@@ -692,7 +733,7 @@ pub fn ScheduleState.apply_birthdays(mut sc: ScheduleState, contacts: Vec<Contac
             if dz < today_z { continue }
             if dz > today_z + horizon { break () }
             let dup = for ev in sc.events {
-                if !ev.is_birthday && ev.all_day && sched_local_day(ev.start_s, ev.start_tz(tz_offset_s)) == dz && std.text.lower(ev.title).contains(name_low) {
+                if !ev.is_birthday && ev.all_day && sched_local_day(ev.start_s, ev.start_tz(tz_offset_s)) == dz && sched_is_birthday_dup(ev, name_low) {
                     break true
                 }
             } else {
