@@ -6,6 +6,7 @@ pub enum CalcFn {
     Sqrt, Cbrt, Abs, Sin, Cos, Tan, Asin, Acos, Atan, Log10, Log2, Ln, Exp, Floor, Ceil, Round, Min, Max,
     Sind, Cosd, Tand, Asind, Acosd, Atand,
     Sum, Average, Median, Stddev, Gcd, Lcm,
+    Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Hypot, Atan2, PowOf, RootOf,
 }
 
 @derive(Eq, Copy)
@@ -20,6 +21,7 @@ pub enum CalcTok {
     Plus, Minus, Mul, Div,
     Mod { attached: bool },
     Rem, Of, Off, On, Pow, Bang, Squared, Cubed, Degree, Open, Close, Comma,
+    BitAnd, BitOr, BitXor, BitNot, Shl, Shr,
 }
 
 priv const CALC_PI: f64 = 3.14159265358979323846
@@ -133,7 +135,9 @@ priv fn calc_apply_fn(kind: CalcFn, x: f64) -> Option<f64> {
         CalcFn.Floor => std.f64.floor(x),
         CalcFn.Ceil => std.f64.ceil(x),
         CalcFn.Round => std.f64.round(x),
-        CalcFn.Min | CalcFn.Max | CalcFn.Sum | CalcFn.Average | CalcFn.Median | CalcFn.Stddev | CalcFn.Gcd | CalcFn.Lcm => return .None,
+        CalcFn.Min | CalcFn.Max | CalcFn.Sum | CalcFn.Average | CalcFn.Median | CalcFn.Stddev | CalcFn.Gcd | CalcFn.Lcm
+        | CalcFn.Hypot | CalcFn.Atan2 | CalcFn.PowOf | CalcFn.RootOf => return .None,
+        CalcFn.Sinh | CalcFn.Cosh | CalcFn.Tanh | CalcFn.Asinh | CalcFn.Acosh | CalcFn.Atanh => calc_apply_hyperbolic(kind, x) ?? return .None,
         CalcFn.Sind | CalcFn.Cosd | CalcFn.Tand | CalcFn.Asind | CalcFn.Acosd | CalcFn.Atand =>
             calc_apply_degree_fn(kind, x) ?? return .None,
     }
@@ -155,6 +159,7 @@ priv fn has_calc_op(s: str) -> bool {
         let b = s.byte(i)
         let ascii_op = b == '+' || b == '-' || b == '*' || b == '/' || b == '%'
             || b == '^' || b == '(' || b == ')' || b == '!' || b == 'x'
+            || b == '<' || b == '>' || b == '=' || b == '&' || b == '|' || b == '~'
         let utf8_op = b == 195 && i + 1 < end && (s.byte(i + 1) == 151 || s.byte(i + 1) == 183)
         let utf8_const = b == 207 && i + 1 < end && (s.byte(i + 1) == 128 || s.byte(i + 1) == 132)
         if ascii_op || utf8_op || utf8_const { return true }
@@ -436,6 +441,7 @@ priv fn calc_scan_word_tok(input: str, i: u64) -> Option<(CalcTok, u64, bool)> {
         if w.eq_ignore_ascii_case("times") { return .Some((CalcTok.Mul, end, false)) }
         if w.eq_ignore_ascii_case("plus") { return .Some((CalcTok.Plus, end, false)) }
         if w.eq_ignore_ascii_case("minus") { return .Some((CalcTok.Minus, end, false)) }
+        if w.eq_ignore_ascii_case("xor") { return .Some((CalcTok.BitXor, end, false)) }
         if w.eq_ignore_ascii_case("mod") { return .Some((CalcTok.Rem, end, false)) }
     }
     if w.eq_ignore_ascii_case("divided") && prev_space {
@@ -453,7 +459,7 @@ priv fn calc_scan_word_tok(input: str, i: u64) -> Option<(CalcTok, u64, bool)> {
         if !implicit_mul && prev_alnum { return .None }
         return .Some((CalcTok.Const { value: if w.eq_ignore_ascii_case("pi") { CALC_PI } else { CALC_TAU } }, end, implicit_mul))
     }
-    if !prev_alnum {
+    if !prev_alnum || calc_is_call_at(input, i, end) {
         if w.eq_ignore_ascii_case("e") { return .Some((CalcTok.Num { value: CALC_E }, end, false)) }
         if calc_scale_from_word(w) is .Some(sc) {
             let nx = skip_spaces(input, end)
@@ -476,6 +482,7 @@ priv fn tokenize(input: str) -> Option<Vec<CalcTok>> {
     let ok = true
     while i < n {
         let b = input.byte(i)
+        if calc_implicit_mul(input, i, tokens) { tokens.push(CalcTok.Mul) }
         if b == '$' && i + 1 < n && (std.text.is_ascii_digit(input.byte(i + 1)) || input.byte(i + 1) == '.') {
             i = i + 1
         } else if b == '0' && i + 1 < n && (std.text.ascii_lower(input.byte(i + 1)) == 'x' || std.text.ascii_lower(input.byte(i + 1)) == 'b' || std.text.ascii_lower(input.byte(i + 1)) == 'o') {
@@ -509,6 +516,7 @@ priv fn tokenize(input: str) -> Option<Vec<CalcTok>> {
                     i = i + 1
                 } else { break () }
             }
+            i = calc_exponent_end(input, i) ?? i
             let (exp10, next_i) = calc_scan_mag_suffix(input, i)
             if calc_parse_number(input, start, i, has_sep, exp10) is .Some(v) {
                 i = next_i
@@ -522,6 +530,9 @@ priv fn tokenize(input: str) -> Option<Vec<CalcTok>> {
             i = i + 1
         } else if calc_degree_mark_end(input, i, tokens) is .Some(end) {
             tokens.push(CalcTok.Degree)
+            i = end
+        } else if calc_scan_bit_tok(input, i) is .Some((tok, end)) {
+            tokens.push(tok)
             i = end
         } else if std.text.is_ascii_alpha(b) {
             if calc_scan_word_tok(input, i) is .Some((tok, next_i, mul_before)) {
