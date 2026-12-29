@@ -67,10 +67,8 @@ uint64_t gui2_sys_scan_apps_ex(
 );
 NSSet<NSString *> *gui2_sys_listed_app_paths(void);
 
-// Give the user's input source back before an exit (panel_memory_mac.m).
 void     switchblade_restore_input_source(void);
 
-// The user's app folders (app_folders_mac.m). The generation changes with each new list.
 NSArray<NSString *> *gui2_sys_app_folders(void);
 uint64_t gui2_sys_app_folders_gen(void);
 typedef enum { Gui2AppsPathOutside, Gui2AppsPathBelowScan, Gui2AppsPathScanned } Gui2AppsPath;

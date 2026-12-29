@@ -83,5 +83,10 @@ int main(void) {
     assert(NSEqualRects(frame, NSMakeRect(690, 264, 750, 460)));
     frame = panel_placement_at(NSMakeRect(1440, 0, 800, 600), full, 1, NSMakePoint(3000, 0), &automatic);
     assert(NSEqualRects(frame, automatic)); // off this display: back to the default
+
+    NSRect displays = NSMakeRect(0, 0, 1440, 900), changed = NSMakeRect(0, 0, 1280, 800);
+    assert(panel_move_is_drag(YES, YES, displays, displays) && panel_move_is_drag(YES, NO, displays, displays));
+    assert(panel_move_is_drag(YES, YES, displays, changed) && !panel_move_is_drag(YES, NO, displays, changed));
+    assert(!panel_move_is_drag(NO, YES, displays, displays));
     return 0;
 }
