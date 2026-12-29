@@ -133,8 +133,8 @@ priv fn app_paste_together_set_format(mut st: LauncherState, format: PasteTogeth
 priv fn app_paste_together_open(mut st: LauncherState, format: PasteTogetherFormat, now_ns: u64) {
     match paste_together_prepare(st.clipboard, format) {
         PasteTogetherPrep.Empty => app_set_toast(mut st, "Paste Deck is empty", now_ns)
-        PasteTogetherPrep.Blocked { image_count, missing_count } => {
-            app_set_toast(mut st, paste_together_blocked_msg(image_count, missing_count), now_ns)
+        PasteTogetherPrep.Blocked { image_count, file_count, missing_count } => {
+            app_set_toast(mut st, paste_together_blocked_msg(image_count, file_count, missing_count), now_ns)
         }
         PasteTogetherPrep.Ready { .. } => {
             if !st.overlay.paste_deck.open {
@@ -252,8 +252,8 @@ priv fn app_paste_together_commit(mut st: LauncherState, host: HostHandle, forma
             app_set_toast(mut st, "Paste Deck is empty", now_ns)
             false
         }
-        PasteTogetherPrep.Blocked { image_count, missing_count } => {
-            app_set_toast(mut st, paste_together_blocked_msg(image_count, missing_count), now_ns)
+        PasteTogetherPrep.Blocked { image_count, file_count, missing_count } => {
+            app_set_toast(mut st, paste_together_blocked_msg(image_count, file_count, missing_count), now_ns)
             false
         }
         PasteTogetherPrep.Ready { text, count, .. } => {
@@ -310,16 +310,22 @@ priv fn app_handle_paste_together_down(mut st: LauncherState, host: HostHandle, 
 }
 
 /// Privacy-safe toast when a single queued-clip paste does not complete (queue entry stays intact).
-priv fn queued_clip_failure_toast(is_img: bool, outcome: PasteTogetherOutcome) -> str {
+priv fn queued_clip_failure_toast(kind: ClipKind, outcome: PasteTogetherOutcome) -> str {
     match outcome {
         PasteTogetherOutcome.PrimerOpened => "Accessibility needed — queue kept"
         PasteTogetherOutcome.CopiedFallback => {
-            if is_img { "Couldn't paste — copied image (queue kept)" }
-            else { "Couldn't paste — copied clip (queue kept)" }
+            match kind {
+                ClipKind.Image => "Couldn't paste — copied image (queue kept)"
+                ClipKind.File => "Couldn't paste — copied files (queue kept)"
+                ClipKind.Text | ClipKind.Link | ClipKind.Code | ClipKind.Color => "Couldn't paste — copied clip (queue kept)"
+            }
         }
         PasteTogetherOutcome.Failed => {
-            if is_img { "Image file missing" }
-            else { "Couldn't paste clip (queue kept)" }
+            match kind {
+                ClipKind.Image => "Image file missing"
+                ClipKind.File => "Files missing (queue kept)"
+                ClipKind.Text | ClipKind.Link | ClipKind.Code | ClipKind.Color => "Couldn't paste clip (queue kept)"
+            }
         }
         PasteTogetherOutcome.Pasted | PasteTogetherOutcome.Pending { .. } => ""
     }
@@ -341,6 +347,11 @@ priv fn app_deliver_queued_clip(mut st: LauncherState, host: HostHandle, e: Clip
         let ticket = host_start_paste_image(host, e.image_path)
         if ticket > 0 { return .Pending { ticket } }
         if host_write_clipboard_image(host, e.image_path) { .CopiedFallback } else { .Failed }
+    } else if e.kind is ClipKind.File {
+        if !host_ax_is_trusted() { return if app_ax_primer_with_files(mut st, host, e.files) { .PrimerOpened } else { .Failed } }
+        let ticket = Clipboard.start_paste_files(host, e.files)
+        if ticket > 0 { return .Pending { ticket } }
+        if Clipboard.write_files(host, e.files) { .CopiedFallback } else { .Failed }
     } else if app_ax_primer_if_untrusted(mut st, host, e.text, false) {
         if clip_has_rich(e) { let _ = host_write_clipboard_rich(host, e.text, e.rtf, e.html) }
         .PrimerOpened
@@ -359,7 +370,7 @@ priv fn app_stack_paste_next_apply(
     mut st: LauncherState,
     host: HostHandle,
     cid: ClipId,
-    is_img: bool,
+    kind: ClipKind,
     outcome: PasteTogetherOutcome,
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
@@ -375,10 +386,10 @@ priv fn app_stack_paste_next_apply(
             if st.is_live() {
                 app_hide(mut st, host)
             } else {
-                app_set_toast(mut st, if is_img { "Pasted image" } else { "Pasted stack" }, now_ns)
+                app_set_toast(mut st, if kind is ClipKind.Image { "Pasted image" } else { "Pasted stack" }, now_ns)
             }
         }
-        _ => app_set_toast(mut st, queued_clip_failure_toast(is_img, outcome), now_ns)
+        _ => app_set_toast(mut st, queued_clip_failure_toast(kind, outcome), now_ns)
     }
     st.dirty = true
 }
@@ -395,9 +406,9 @@ priv fn app_exec_deck_action(mut st: LauncherState, host: HostHandle, action: Ro
                 let nid = st.clipboard.paste_stack[0]
                 if clip_find_id(st.clipboard.items, nid) is .Some(idx) {
                     let entry = st.clipboard.items[idx].clone()
-                    let is_img = entry.kind is ClipKind.Image
+                    let kind = entry.kind
                     let outcome = app_deliver_queued_clip(mut st, host, entry)
-                    app_stack_paste_next_apply(mut st, host, nid, is_img, outcome, now_ns)
+                    app_stack_paste_next_apply(mut st, host, nid, kind, outcome, now_ns)
                 } else {
                     app_set_toast(mut st, "Clip no longer in history", now_ns)
                 }
@@ -459,10 +470,10 @@ priv fn ui_emit_paste_deck(st: LauncherState, redact_clip: bool, mod_p: str, mut
                 paste_together_size_meta(line_count, char_count),
                 "Paste $count",
             )
-            PasteTogetherPrep.Blocked { image_count, missing_count } => (
+            PasteTogetherPrep.Blocked { image_count, file_count, missing_count } => (
                 false,
                 "",
-                paste_together_blocked_msg(image_count, missing_count),
+                paste_together_blocked_msg(image_count, file_count, missing_count),
                 "Paste",
             )
             PasteTogetherPrep.Empty => (false, "", "Paste Deck is empty", "Paste")

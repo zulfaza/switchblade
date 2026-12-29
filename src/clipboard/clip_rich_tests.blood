@@ -187,3 +187,83 @@ test "capturing HTML that pushes history over max_bytes evicts the older unpinne
         }
     }
 }
+
+test "a copied group of files is one entry that merges on a repeat copy and never with the same text" {
+    let h = cr_history()
+    let group: Vec<str> = ["/tmp/demo/a.txt", "/tmp/demo/b.txt"]
+    assert ClipboardHistory.record_files(mut h, group, 10)
+    assert ClipboardHistory.record(mut h, "/tmp/demo/a.txt\n/tmp/demo/b.txt", 20)
+    assert h.items.len() == 2 && h.items[0].kind.is_text() && h.items[1].kind is ClipKind.File
+    assert ClipboardHistory.record_files(mut h, group, 30)
+    assert h.items.len() == 2 && h.items[0].kind is ClipKind.File && h.items[0].copied_at_s == 30
+    assert h.items[0].preview == "2 files: a.txt, b.txt"
+    assert ClipboardHistory.filter_by(h, "type:file b.txt", ClipFilter.All).len() == 1
+
+    assert !ClipboardHistory.record_files(mut h, [], 40)
+    assert !ClipboardHistory.record_files(mut h, ["relative.txt"], 40)
+    let many: Vec<str> = []
+    for i: u64 in 0..CLIP_FILES_MAX + 1 { many.push("/tmp/demo/$i") }
+    assert !ClipboardHistory.record_files(mut h, many, 40)
+    ClipboardHistory.set_recording(mut h, false)
+    assert !ClipboardHistory.record_files(mut h, ["/tmp/demo/c.txt"], 50)
+}
+
+test "a file clip offers plain paths but no transforms, snippet or AI, and no rich flavors" {
+    let e = clip_make_files_entry(ClipId { raw: 1 }, ["/tmp/demo/a.txt"], 10)
+    let acts = build_clipboard_actions_full(e, 0)
+    for k in [RowActionKind.PasteClip, RowActionKind.CopyResult, RowActionKind.PastePlainClip, RowActionKind.PinClip, RowActionKind.DeleteClip] {
+        assert acts.any(|a: RowAction| -> bool { a.kind == k })
+    }
+    for k in [RowActionKind.ClipTrim, RowActionKind.SaveClipSnippet, RowActionKind.AskAiAboutClip] {
+        assert !acts.any(|a: RowAction| -> bool { a.kind == k })
+    }
+    assert !clip_has_rich(e) && clip_ai_context(e) == ""
+
+    let h = cr_history()
+    assert ClipboardHistory.record_files(mut h, e.files, 10)
+    let _ = clip_stack_push(mut h, h.items[0].id)
+    assert paste_together_prepare(h, PasteTogetherFormat.Newline) is PasteTogetherPrep.Blocked { image_count: 0, file_count: 1, missing_count: 0 }
+}
+
+test "copied files are recorded under the ignore rules, pasted as files, and refused when one is gone" {
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim } {
+        let host = HostHandle { raw: 0 }
+        let raw = std.bytes.Bytes.zeroed(64)
+        let buf: [u8] = raw.slice_mut(0, 64)
+        let st = test_launcher(ViewMode.Clipboard, false)
+        st.visible = true
+        st.clipboard = cr_history()
+        let group: Vec<str> = ["/tmp/demo/a.txt", "/tmp/demo/b.txt"]
+
+        ClipboardSimControl.set_source("org.example.files", "Files")
+        st.overrides.ignored_patterns = ["secret-plan"]
+        ClipboardSimControl.push_poll_files(["/tmp/demo/secret-plan.txt"])
+        app_poll_clipboard(mut st, host, mut buf)
+        assert st.clipboard.items.len() == 0
+
+        ClipboardSimControl.push_poll_files(group)
+        app_poll_clipboard(mut st, host, mut buf)
+        assert st.clipboard.items.len() == 1 && st.clipboard.items[0].files == group
+        assert st.clipboard.items[0].src_name == "Files"
+
+        ClipboardSimControl.set_missing_files(["/tmp/demo/b.txt"])
+        app_clip_files_check_selected(mut st, host)
+        assert st.clipboard.files_probe is ClipFilesProbe.Checking { .. }
+        app_clip_files_checked(mut st, host)
+        let states = clip_files_states(st.clipboard, st.clipboard.items[0].id)
+        assert states == [ClipFileState.File, ClipFileState.Missing] && clip_missing_label(states) == "1 of 2 missing"
+
+        ClipboardSimControl.set_reject_writes(true)
+        app_exec_clip_action(mut st, host, RowActionKind.PasteClip, 100)
+        assert st.visible && st.overlay.toast == "Some of these files are no longer there"
+        assert st.clipboard.files_probe is ClipFilesProbe.Idle
+
+        ClipboardSimControl.set_reject_writes(false)
+        app_exec_clip_action(mut st, host, RowActionKind.CopyResult, 200)
+        assert st.overlay.toast == "Copied 2 files"
+        app_exec_clip_action(mut st, host, RowActionKind.PasteClip, 300)
+        let writes = ClipboardSimControl.writes()
+        assert writes[0].tag == "file" && writes[1].tag == "paste_file" && writes[1].value == clip_files_text(group)
+        assert !st.visible
+    } }
+}

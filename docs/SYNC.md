@@ -130,7 +130,7 @@ directory — and all of it is off-limits:
 
 | File | Why syncing it is a bad idea |
 | --- | --- |
-| `clipboard.tsv` | Full clipboard history: copied text, tokens, links, code. Password-manager app identifiers are skipped by default, but plenty of secrets are copied outside one |
+| `clipboard.tsv` | Full clipboard history: copied text, tokens, links, code, paths of copied files. Password-manager app identifiers are skipped by default, but plenty of secrets are copied outside one |
 | `clip-images/` | Screenshots and images captured from the clipboard |
 | `snippet-usage.tsv` | How often and when you used each snippet |
 | `usage.tsv` | Launch frecency **and the search queries you typed** (query affinity) |
