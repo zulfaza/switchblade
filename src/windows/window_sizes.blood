@@ -1,0 +1,260 @@
+/// Custom window sizes: a named width and height in points or percent, a position on the display and
+/// an offset. Holds the model, the text the editor reads, the rect math and the saved file.
+namespace switchblade
+
+priv const WIN_SIZES_FILE: str = "window-sizes.tsv"
+priv const WIN_SIZES_TSV_HEADER: str = "SWITCHBLADE_WIN_SIZES_V1"
+priv const WIN_SIZE_CMD_PREFIX: str = "winsize:"
+priv const WIN_SIZE_NAME_MAX: u64 = 48
+priv const WIN_SIZE_MAX_SAVED: u64 = 64
+priv const WIN_SIZE_MIN_PT: u64 = 50
+priv const WIN_SIZE_MAX_PT: u64 = 20_000
+
+@derive(Eq, Copy)
+pub enum WinLength {
+    Points { pt: u64 },
+    /// Tenths of a percent of the usable display side.
+    Percent { tenths: u64 },
+}
+
+@derive(Eq, Copy)
+pub enum WinAnchor { TopLeft, Top, TopRight, Left, Center, Right, BottomLeft, Bottom, BottomRight }
+
+priv const WIN_ANCHORS: [WinAnchor; 9] = [
+    WinAnchor.TopLeft, WinAnchor.Top, WinAnchor.TopRight, WinAnchor.Left, WinAnchor.Center,
+    WinAnchor.Right, WinAnchor.BottomLeft, WinAnchor.Bottom, WinAnchor.BottomRight,
+]
+
+@derive(Eq, Copy)
+pub struct WinSize {
+    pub width: WinLength
+    pub height: WinLength
+    pub at: WinAnchor = .Center
+    /// Points to the right and down from the anchored place.
+    pub dx: i64 = 0
+    pub dy: i64 = 0
+}
+
+@derive(Eq)
+pub struct SavedWinSize {
+    pub id: u64
+    pub name: str
+    pub size: WinSize
+}
+
+pub struct WindowSizesStore {
+    pub items: Vec<SavedWinSize> = []
+    /// The next id. An id is never used twice, so a shortcut cannot move to another size.
+    pub next_id: u64 = 1
+    pub source: Option<str> = .None
+    pub read_failed: bool = false
+}
+
+/// What is wrong with one field of the size editor.
+pub struct WinSizeFault {
+    pub field: u64
+    pub note: str
+}
+
+/// A width or height: `1200`, `1200 pt`, `50%` or `62.5%`.
+pub fn WinLength.parse(raw: str) -> Option<WinLength> {
+    let t = std.text.lower(std.text.trim(raw))
+    if !t.ends_with("%") {
+        let digits = if t.ends_with("pt") { std.text.trim(t[0..t.len() - 2]).clone() } else { t.clone() }
+        let pt = win_size_digits(digits) ?? return .None
+        return if pt >= WIN_SIZE_MIN_PT && pt <= WIN_SIZE_MAX_PT { .Some(.Points { pt }) } else { .None }
+    }
+    let parts = std.text.split(std.text.trim(t[0..t.len() - 1]), ".")
+    if parts.len() > 2 || (parts.len() == 2 && parts[1].len() != 1) { return .None }
+    let whole = win_size_digits(parts[0]) ?? return .None
+    let tenth = if parts.len() == 2 { win_size_digits(parts[1]) ?? return .None } else { 0 }
+    let tenths = whole * 10 + tenth
+    if tenths >= 10 && tenths <= 1000 { .Some(.Percent { tenths }) } else { .None }
+}
+
+priv fn win_size_digits(raw: str) -> Option<u64> {
+    if raw.len() == 0 || raw.len() > 5 { return .None }
+    for i: u64 in 0..raw.len() { if !std.text.is_ascii_digit(raw.byte(i)) { return .None } }
+    (try std.num.parse_u64(raw)).ok()
+}
+
+pub fn WinLength.text(l: WinLength) -> str {
+    match l {
+        .Points { pt } => "$pt pt"
+        .Percent { tenths } => if tenths % 10 == 0 { "${tenths / 10}%" } else { "${tenths / 10}.${tenths % 10}%" }
+    }
+}
+
+/// The length on a side of `span` units, where `scale` units make a point.
+@budget(max_heap_allocs: 0)
+pub fn WinLength.units(l: WinLength, span: f32, scale: f32) -> f32 {
+    let want = match l { .Points { pt } => pt.to_f32() * scale, .Percent { tenths } => span * tenths.to_f32() / 1000.0 }
+    std.num.min(want, span).round()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WinAnchor.text(at: WinAnchor) -> str {
+    match at {
+        .TopLeft => "top left", .Top => "top", .TopRight => "top right",
+        .Left => "left", .Center => "center", .Right => "right",
+        .BottomLeft => "bottom left", .Bottom => "bottom", .BottomRight => "bottom right",
+    }
+}
+
+/// A position name in any word order; blank means the center.
+pub fn WinAnchor.parse(raw: str) -> Option<WinAnchor> {
+    let words = split_query_terms(std.text.replace(std.text.lower(std.text.trim(raw)), "-", " "))
+    if words.len() == 0 { return .Some(.Center) }
+    for at in WIN_ANCHORS {
+        let want = split_query_terms(at.text())
+        if want.len() != words.len() { continue }
+        let all = for w in want { if !words.contains(w) { break false } } else { true }
+        if all { return .Some(at) }
+    }
+    .None
+}
+
+/// Where the anchor sits along x and y: 0 is the start, 0.5 the middle and 1 the end.
+@budget(max_heap_allocs: 0)
+priv fn win_anchor_fractions(at: WinAnchor) -> (f32, f32) {
+    match at {
+        .TopLeft => (0.0, 0.0), .Top => (0.5, 0.0), .TopRight => (1.0, 0.0),
+        .Left => (0.0, 0.5), .Center => (0.5, 0.5), .Right => (1.0, 0.5),
+        .BottomLeft => (0.0, 1.0), .Bottom => (0.5, 1.0), .BottomRight => (1.0, 1.0),
+    }
+}
+
+/// The frame of `size` inside `vis` less the window gap, moved by its offset and kept on the display.
+@budget(max_heap_allocs: 0)
+priv fn win_size_rect(vis: ui.Rect, size: WinSize, gap: f32, scale: f32) -> ui.Rect {
+    let area = vis.inset(gap)
+    let w = size.width.units(area.w, scale)
+    let h = size.height.units(area.h, scale)
+    let (fx, fy) = win_anchor_fractions(size.at)
+    win_clamp_into(ui.Rect {
+        x: (area.x + (area.w - w) * fx + size.dx.to_f32() * scale).round(),
+        y: (area.y + (area.h - h) * fy + size.dy.to_f32() * scale).round(),
+        w, h,
+    }, area)
+}
+
+/// Two whole point counts, such as `20, -10`; blank means no offset.
+priv fn win_size_parse_offset(raw: str) -> Option<(i64, i64)> {
+    let terms = split_query_terms(std.text.replace(raw, ",", " "))
+    if terms.len() == 0 { return .Some((0, 0)) }
+    if terms.len() != 2 { return .None }
+    let dx = win_size_signed(terms[0]) ?? return .None
+    let dy = win_size_signed(terms[1]) ?? return .None
+    .Some((dx, dy))
+}
+
+priv fn win_size_signed(raw: str) -> Option<i64> {
+    let neg = raw.starts_with("-")
+    let v = win_size_digits(if neg || raw.starts_with("+") { raw[1..raw.len()] } else { raw }) ?? return .None
+    .Some(if neg { -v.to_i64() } else { v.to_i64() })
+}
+
+pub fn WinSize.summary(s: WinSize) -> str {
+    let base = "${s.width.text()} × ${s.height.text()} · ${s.at.text()}"
+    if s.dx == 0 && s.dy == 0 { base } else { "$base · offset ${s.dx}, ${s.dy}" }
+}
+
+/// Read width, height, position and offset; `first` is the index of the width among the fields.
+priv fn win_size_from_text(texts: Vec<str>, first: u64) -> Result<WinSize, WinSizeFault> {
+    let width = WinLength.parse(texts[first]) ?? return .Err(WinSizeFault { field: first, note: "Width: points like 1200, or percent like 50%" })
+    let height = WinLength.parse(texts[first + 1]) ?? return .Err(WinSizeFault { field: first + 1, note: "Height: points like 800, or percent like 80%" })
+    let at = WinAnchor.parse(texts[first + 2]) ?? return .Err(WinSizeFault { field: first + 2, note: "Position: center, left, or a corner like top left" })
+    let (dx, dy) = win_size_parse_offset(texts[first + 3]) ?? return .Err(WinSizeFault { field: first + 3, note: "Offset: points right and down, like 20, -10" })
+    .Ok(WinSize { width, height, at, dx, dy })
+}
+
+priv fn win_size_cmd_slug(id: u64) -> str { "$WIN_SIZE_CMD_PREFIX$id" }
+
+priv fn win_size_is_cmd_slug(slug: str) -> bool { slug.starts_with(WIN_SIZE_CMD_PREFIX) }
+
+priv fn win_size_index(store: WindowSizesStore, id: u64) -> Option<u64> {
+    for i: u64 in 0..store.items.len() { if store.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn win_size_for_slug(store: WindowSizesStore, slug: str) -> Option<SavedWinSize> {
+    for it in store.items { if win_size_cmd_slug(it.id) == slug { return .Some(it.clone()) } }
+    .None
+}
+
+/// One Root command per custom size, in saved order.
+priv fn win_size_commands(store: WindowSizesStore) -> Vec<SystemCmd> {
+    let out: Vec<SystemCmd> = Vec.with_capacity(store.items.len())
+    for it in store.items {
+        let base = cmd_make_with_support(SystemAction.WindowReasonableSize, PlatformSupport.All, CmdText {
+            title: it.name.clone(), subtitle: "Window Size · ${it.size.summary()}",
+            keywords: "window size resize custom", symbol: "macwindow",
+        })
+        out.push(SystemCmd { slug: win_size_cmd_slug(it.id), run_label: "Resize Window", ..base })
+    }
+    out
+}
+
+/// Add a size, or replace the one with `id`, and return its id. None when the store is full, the
+/// name is taken by another size, or `id` is gone.
+pub fn WindowSizesStore.put(mut store: WindowSizesStore, id: Option<u64>, name: str, size: WinSize) -> Option<u64> {
+    if store.name_taken(name, id) { return .None }
+    let clean = std.text.trim(draft_append_capped("", name, WIN_SIZE_NAME_MAX)).clone()
+    if clean.len() == 0 { return .None }
+    if id is .Some(cur) {
+        let i = win_size_index(store, cur) ?? return .None
+        store.items[i] = SavedWinSize { id: cur, name: clean, size }
+        return .Some(cur)
+    }
+    if store.items.len() >= WIN_SIZE_MAX_SAVED { return .None }
+    let new_id = store.next_id
+    store.items.push(SavedWinSize { id: new_id, name: clean, size })
+    store.next_id = new_id + 1
+    .Some(new_id)
+}
+
+pub fn WindowSizesStore.name_taken(store: WindowSizesStore, name: str, except: Option<u64>) -> bool {
+    let key = std.text.lower(std.text.trim(name))
+    for it in store.items {
+        if std.text.lower(it.name) == key && except != Option<u64>.Some(it.id) { return true }
+    }
+    false
+}
+
+pub fn WindowSizesStore.demo() -> WindowSizesStore {
+    let store = WindowSizesStore {}
+    let _ = WindowSizesStore.put(mut store, .None, "Reading Column", WinSize { width: .Points { pt: 760 }, height: .Percent { tenths: 900 } })
+    store
+}
+
+/// `N\t<next id>`, then one `Z` row per size with its fields as the editor writes them.
+pub fn WindowSizesStore.encode_tsv(store: WindowSizesStore) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + store.items.len() * 64)
+    buf.push_str("$WIN_SIZES_TSV_HEADER\nN\t${store.next_id}\n")
+    for it in store.items {
+        buf.push_str("Z\t${it.id}\t")
+        tsv_push_escaped(mut buf, it.name)
+        buf.push_str("\t${it.size.width.text()}\t${it.size.height.text()}\t${it.size.at.text()}\t${it.size.dx}, ${it.size.dy}\n")
+    }
+    bytes_into_str(buf)
+}
+
+/// Read a saved file and leave out rows that do not parse.
+pub fn WindowSizesStore.decode_tsv(raw: str) -> WindowSizesStore {
+    let store = WindowSizesStore {}
+    let next: u64 = 1
+    for line in std.text.split(raw, "\n") {
+        let f = std.text.split(strip_cr(line), "\t")
+        if f.len() == 2 && f[0] == "N" { next = std.num.parse_u64(f[1]) ?? 1 }
+        if f.len() < 7 || f[0] != "Z" { continue }
+        let id = std.num.parse_u64(f[1]) ?? continue
+        let size = match win_size_from_text(f, 3) { .Ok(v) => v, .Err(_) => continue }
+        if win_size_index(store, id) is .Some { continue }
+        let kept = store.next_id
+        store.next_id = id
+        if WindowSizesStore.put(mut store, .None, tsv_unescape(f[2]), size) is .None { store.next_id = kept; continue }
+        store.next_id = std.num.max(kept, id + 1)
+    }
+    store.next_id = std.num.max(store.next_id, next)
+    store
+}

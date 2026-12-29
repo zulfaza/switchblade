@@ -488,3 +488,61 @@ test "a layout follows its displays by identity, skips absent ones, and old file
     assert win_layout_plan_apply(old.items[0], WinLayoutSnapshot { displays: [left, right], windows: [safari] }) is WinLayoutApplyPlan.Ready { tally: t2, .. }
         && t2 == WinLayoutTally { unchanged: 1 }
 }
+
+test "custom window sizes keep their ids through the file and never reuse one" {
+    let store = WindowSizesStore.demo()
+    let side = WinSize { width: .Percent { tenths: 333 }, height: .Points { pt: 700 }, at: .TopLeft, dx: 20, dy: -10 }
+    assert WindowSizesStore.put(mut store, .None, "Side\tBar", side) == Option<u64>.Some(2)
+    assert WindowSizesStore.put(mut store, .None, " reading column ", side) is .None && WindowSizesStore.put(mut store, .None, "  ", side) is .None
+    assert WindowSizesStore.put(mut store, .Some(1), "Reading Column", side) == Option<u64>.Some(1)
+
+    let back = WindowSizesStore.decode_tsv(WindowSizesStore.encode_tsv(store))
+    assert back.items == store.items && back.next_id == 3
+    back.items.retain(|s: SavedWinSize| -> bool { s.id != 2 })
+    let later = WindowSizesStore.decode_tsv(WindowSizesStore.encode_tsv(back))
+    assert WindowSizesStore.put(mut later, .None, "Third", side) == Option<u64>.Some(3)
+
+    let partial = WindowSizesStore.decode_tsv("SWITCHBLADE_WIN_SIZES_V1\nZ\tx\tNo id\t50%\t50%\ttop\t0, 0\nZ\t4\tBad\t5%5\t50%\ttop\t0, 0\nZ\t7\tGood\t50%\t50%\ttop\t0, 0\nZ\t7\tTwin\t50%\t50%\ttop\t0, 0\n")
+    assert partial.items.len() == 1 && partial.items[0].name == "Good" && partial.next_id == 8
+}
+
+test "Create Window Size opens the editor, and the saved size runs, edits and deletes from Root" {
+    provide { std.sys.Host, AppTest } { provide { Clipboard.None, Apps.None } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = wl_launcher()
+        st.catalog.cmds = builtin_commands()
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        let base = st.catalog.cmds.len()
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"create window size\"}", 1000))
+        assert template_form_open(st) && TemplateFormState.primary_label(st.overlay.tpl_form) == "Save"
+
+        wl_type(mut st, mut vs, host, "Side Bar")
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 10)
+        wl_type(mut st, mut vs, host, "wide")
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 11)
+        wl_type(mut st, mut vs, host, "80%")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 12)
+        assert template_form_open(st) && st.overlay.tpl_form.active == 1 && st.overlay.tpl_form.note.starts_with("Width: points like 1200")
+        for _ in 0..4 { app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 13) }
+        wl_type(mut st, mut vs, host, "420")
+        assert view_tpl_preview_text(st, st.overlay.tpl_form, 0) == "420 pt × 80% · center"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 14)
+        assert !template_form_open(st) && st.catalog.cmds.len() == base + 1 && st.overlay.toast == "Saved \"Side Bar\""
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"side bar\"}", 2000))
+        assert st.overlay.toast == "Window: Custom Size"
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"winsize:1\"}", 3000))
+
+        app_open_win_size_form(mut st, "winsize:1")
+        assert TemplateFormState.values(st.overlay.tpl_form) == ["Side Bar", "420 pt", "80%", "center", ""]
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 15)
+        assert !template_form_open(st) && st.live.win_layout.sizes.items.len() == 1
+
+        OverrideStore.set_hotkey(mut st.overrides, "winsize:1", 12, 1, "⌘Q")
+        app_delete_win_size(mut st, mut vs, host, "winsize:1", 4000)
+        assert st.catalog.cmds.len() == base && OverrideStore.get_hotkey(st.overrides, "winsize:1") is .None
+        app_run_win_size_cmd(mut st, mut vs, host, "winsize:1", 5000)
+        assert st.overlay.toast == "Window size not found"
+    } }
+}

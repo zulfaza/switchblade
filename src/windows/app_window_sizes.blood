@@ -1,0 +1,114 @@
+/// Controller for custom window sizes: loading and saving, their Root commands, the editor form,
+/// and running one on the previously frontmost window.
+namespace switchblade
+
+/// Index of the width among the editor fields; the name comes first.
+priv const WIN_SIZE_FORM_WIDTH: u64 = 1
+
+/// Load saved sizes at launch, so Root, shortcuts and `ctl run` find them.
+priv fn app_win_sizes_boot(mut st: LauncherState) needs { std.sys.Fs } {
+    if st.demo {
+        app_win_sizes_set(mut st, WindowSizesStore.demo())
+    } else if st.is_live() && st.home.len() > 0 {
+        app_win_sizes_set(mut st, match host_read_config(st.home, WIN_SIZES_FILE) {
+            ConfigRead.Missing => WindowSizesStore {}
+            ConfigRead.Text { text } => {
+                let s = WindowSizesStore.decode_tsv(text)
+                s.source = .Some(text)
+                s
+            }
+            ConfigRead.Failed => WindowSizesStore { read_failed: true }
+        })
+    }
+}
+
+/// Replace the saved sizes and the Root commands that name them.
+priv fn app_win_sizes_set(mut st: LauncherState, move store: WindowSizesStore) {
+    st.live.win_layout.sizes = store
+    st.catalog.cmds.retain(|c: SystemCmd| -> bool { !win_size_is_cmd_slug(c.slug) })
+    for c in win_size_commands(st.live.win_layout.sizes) { st.catalog.cmds.push(c.clone()) }
+    app_sync_update_cmds(mut st)
+}
+
+/// Save `next` and show it; false leaves the current sizes as they are.
+priv fn app_win_sizes_commit(mut st: LauncherState, move next: WindowSizesStore) -> bool needs { Store, std.sys.Fs } {
+    if st.is_live() {
+        if next.read_failed || st.home.len() == 0 { return false }
+        let raw = WindowSizesStore.encode_tsv(next)
+        if !save_config_if_unchanged(st.home, WIN_SIZES_FILE, next.source, raw) { return false }
+        next.source = .Some(raw)
+    }
+    app_win_sizes_set(mut st, next)
+    true
+}
+
+priv fn app_run_win_size_cmd(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, slug: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match win_size_for_slug(st.live.win_layout.sizes, slug) {
+        .Some(it) => app_run_window_command(mut st, mut vs, host, WinCommand.Size { size: it.size }, now_ns)
+        .None => app_notify_hud(mut st, host, "Window size not found", AUDIO_TOAST_TTL_MS, now_ns)
+    }
+}
+
+/// Open the editor for a new size, or for the saved size of Root command `slug`.
+priv fn app_open_win_size_form(mut st: LauncherState, slug: str) {
+    let cur = win_size_for_slug(st.live.win_layout.sizes, slug)
+    let texts: Vec<str> = match cur {
+        .Some(it) => [it.name.clone(), it.size.width.text(), it.size.height.text(), it.size.at.text(), if it.size.dx == 0 && it.size.dy == 0 { "" } else { "${it.size.dx}, ${it.size.dy}" }]
+        .None => ["", "", "", "center", ""]
+    }
+    let id: Option<u64> = match cur { .Some(it) => .Some(it.id), .None => .None }
+    ActionsMenuState.close(mut st.overlay.actions)
+    tpl_open_spec(mut st.overlay.tpl_form, TemplateTarget.WindowSize { id }, TemplateSpec { fields: [
+        TemplateField { name: "Name", default_value: texts[0].clone(), hint: "Reading Column" },
+        TemplateField { name: "Width", default_value: texts[1].clone(), hint: "1200 or 50%" },
+        TemplateField { name: "Height", default_value: texts[2].clone(), hint: "800 or 80%" },
+        TemplateField { name: "Position", default_value: texts[3].clone(), required: false, hint: "center, left, top right…" },
+        TemplateField { name: "Offset", default_value: texts[4].clone(), required: false, hint: "Points right and down, like 20, -10" },
+    ] })
+    st.dirty = true
+}
+
+/// The preview line of the editor: the size it reads, or the first thing to correct.
+priv fn win_size_form_preview(texts: Vec<str>) -> str {
+    match win_size_from_text(texts, WIN_SIZE_FORM_WIDTH) {
+        .Ok(size) => size.summary()
+        .Err(e) => e.note.clone()
+    }
+}
+
+priv fn app_win_size_form_note(mut st: LauncherState, field: u64, note: str) {
+    st.overlay.tpl_form.active = field
+    st.overlay.tpl_form.note = note.clone()
+    st.dirty = true
+}
+
+/// Save the open editor; a problem keeps it open with the field to correct in focus.
+priv fn app_win_size_form_submit(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, id: Option<u64>, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let texts = TemplateFormState.values(st.overlay.tpl_form)
+    let name = std.text.trim(texts[0]).clone()
+    let size = match win_size_from_text(texts, WIN_SIZE_FORM_WIDTH) {
+        .Ok(s) => s
+        .Err(e) => return app_win_size_form_note(mut st, e.field, e.note)
+    }
+    if st.live.win_layout.sizes.name_taken(name, id) { return app_win_size_form_note(mut st, 0, "\"$name\" already exists") }
+    let next = st.live.win_layout.sizes.clone()
+    if WindowSizesStore.put(mut next, id, name, size) is .None { return app_win_size_form_note(mut st, 0, "Couldn't add more than $WIN_SIZE_MAX_SAVED sizes") }
+    if !app_win_sizes_commit(mut st, next) { return app_win_size_form_note(mut st, 0, "Couldn't save. Check $WIN_SIZES_FILE for changes.") }
+    app_template_form_close(mut st)
+    if st.mode is ViewMode.Root { app_refresh_results(mut st, mut vs, host) }
+    app_set_toast(mut st, "Saved \"$name\"", now_ns)
+}
+
+/// Delete the size of Root command `slug` and free its shortcut.
+priv fn app_delete_win_size(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, slug: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let it = win_size_for_slug(st.live.win_layout.sizes, slug) ?? return ()
+    let next = st.live.win_layout.sizes.clone()
+    next.items.retain(|s: SavedWinSize| -> bool { s.id != it.id })
+    if !app_win_sizes_commit(mut st, next) {
+        app_set_toast(mut st, "Couldn't delete. Check $WIN_SIZES_FILE for changes.", now_ns)
+        return ()
+    }
+    app_set_toast(mut st, "Deleted \"${it.name}\"", now_ns)
+    app_clear_hotkey(mut st, mut vs, host, slug, it.name, now_ns)
+    if st.mode is ViewMode.Root { app_refresh_results(mut st, mut vs, host) }
+}
