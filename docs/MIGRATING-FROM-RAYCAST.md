@@ -387,8 +387,11 @@ including from either Settings list.
 
 Pressing a bound view hotkey again while that view is showing hides the panel (including Search Files
 and Search Screenshots). Pressing `Esc` on a view opened directly by a hotkey (once any overlays,
-sub-pages, and query text are cleared) closes the panel, and the next summon opens Root. On macOS,
-enable **Toggle App Visibility** in Settings › **Hotkeys** (off by default; config key
+sub-pages, and query text are cleared) opens Root, and `Esc` on Root closes the panel. Settings ›
+General › **Escape Key** can close the panel from the view instead. The next summon opens Root. Settings
+› General › **Return to Root** can give a view that you opened from Root more time while hidden. An
+unsaved snippet draft, Speedtest and Onboarding always open again. On macOS, enable
+**Toggle App Visibility** in Settings › **Hotkeys** (off by default; config key
 `hotkey_toggle_visibility`) to hide the frontmost app when you press its global hotkey again.
 
 In the alias popover, Return saves, Esc cancels, and ⌘⌫ removes an existing alias. Aliases appear as

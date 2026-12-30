@@ -165,7 +165,7 @@ test "⌘S on a clip opens the editor over Clipboard; typing, ⇥ and ↵ save t
     }
 }
 
-test "a taken keyword keeps the editor open with a note, and Esc or the back chevron cancel without saving" {
+test "a taken keyword keeps the editor open with a note, Esc asks before it drops changes, and the back chevron cancels" {
     provide { std.sys.Host } {
         provide { AppTest } {
             let host = HostHandle { raw: 0 }
@@ -188,7 +188,10 @@ test "a taken keyword keeps the editor open with a note, and Esc or the back che
             assert snap.audit_warnings.len() == 0
             assert se_find(snap, "snip_ed:name") is .Some(UiElement { subtitle: "\";date\" already expands Today's Date", .. })
             app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 130)
-            assert !snip_editor_open(st) && st.mode is ViewMode.Clipboard
+            assert snip_editor_open(st) && st.overlay.snip_ed.keyword.text == ";date"
+            assert st.overlay.toast == "Press ⎋ or click again to discard your changes"
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 135)
+            assert !snip_editor_open(st) && st.mode is ViewMode.Clipboard && st.overlay.toast == ""
 
             app_handle_key(mut st, mut vs, host, 's', MOD_CMD, 140)
             assert snip_editor_open(st)
@@ -321,6 +324,8 @@ test "a filtered edit rejects another keyword, cancels cleanly and retains the d
         app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 103)
         assert st.overlay.snip_ed.note.contains("already expands") && st.overlay.snip_ed.field == SnippetField.Keyword
         app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 104)
+        assert snip_editor_open(st) && st.overlay.snip_ed.keyword.text == ";DATE"
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 104)
         assert !snip_editor_open(st) && st.query == ";sig" && st.catalog.snippet_indices == [2]
         assert SnippetStore.encode_tsv(st.catalog.snippets) == before
         app_handle_key(mut st, mut vs, host, 'e', MOD_CMD, 105)
@@ -329,6 +334,7 @@ test "a filtered edit rejects another keyword, cancels cleanly and retains the d
         app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 106)
         assert snip_editor_open(st) && st.overlay.snip_ed.note.contains("Couldn't save")
         assert st.overlay.snip_ed.name.text == "New signature" && SnippetStore.encode_tsv(st.catalog.snippets) == before
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 107)
         app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 107)
         app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, 108)
         assert snip_editor_open(st) && st.overlay.snip_ed.name.text.len() == 0
@@ -339,6 +345,92 @@ test "a filtered edit rejects another keyword, cancels cleanly and retains the d
         app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 110)
         assert snip_editor_open(st) && st.overlay.snip_ed.note.contains("Couldn't save")
         assert SnippetStore.encode_tsv(st.catalog.snippets) == before
+    }
+}
+
+test "a changed snippet draft survives hiding, waiting and other views, and an unchanged editor does not" {
+    provide { std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            std.sim.ClockCtrl.set_mono(10_000_000_000)
+            let st = se_launcher()
+            st.visible = false
+            st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:create_snippet", 45, MOD_CTRL | MOD_CMD, "⌃⌘N")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", 9, MOD_CTRL | MOD_CMD, "⌃⌘V")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:paste_deck", 2, MOD_CTRL | MOD_CMD, "⌃⌘D")
+
+            // No change: the launcher hotkey opens Root.
+            hk_fire_custom(mut st, mut vs, host, 0)
+            assert snip_editor_open(st) && st.panel.opened_via_hotkey
+            hk_fire_summon(mut st, mut vs, host)
+            assert !st.visible
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && st.mode is ViewMode.Root && !st.overlay.snip_ed.open
+            hk_fire_summon(mut st, mut vs, host)
+
+            // A change: the launcher hotkey hides the editor and shows it again after more than 60 s.
+            assert st.overrides.return_to_root is ReturnToRoot.Immediately
+            hk_fire_custom(mut st, mut vs, host, 0)
+            se_type(mut st, mut vs, host, "Release")
+            hk_fire_summon(mut st, mut vs, host)
+            assert !st.visible
+            std.sim.ClockCtrl.advance(90_000_000_000)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && snip_editor_open(st) && st.overlay.snip_ed.name.text == "Release"
+            st.panel.pending_show = false
+            st.headless = false
+            app_apply_blur(mut st, host, false)
+            st.headless = true
+            assert !st.visible
+
+            // Another view hides the draft, and another draft cannot replace it.
+            hk_fire_custom(mut st, mut vs, host, 1)
+            assert st.mode is ViewMode.Clipboard && !snip_editor_open(st)
+            app_handle_key(mut st, mut vs, host, 's', MOD_CMD, std.sys.Clock.now())
+            assert !snip_editor_open(st) && st.overlay.toast == "Save or cancel the open draft in Snippets first"
+            app_hide(mut st, host)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.mode is ViewMode.Root && st.query == ""
+            hk_fire_custom(mut st, mut vs, host, 0)
+            assert snip_editor_open(st) && st.overlay.snip_ed.name.text == "Release"
+
+            // One Escape asks, another key keeps the draft, and two Escapes drop it.
+            let t = std.sys.Clock.now()
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: 0, a: KEY_ESCAPE.to_i32(), b: 0, t_ns: t }, t)
+            assert snip_editor_open(st) && st.overlay.confirm_action == .Some(ConfirmTarget.DiscardDraft)
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: 0, a: KEY_LEFT.to_i32(), b: 0, t_ns: t }, t)
+            assert snip_editor_open(st) && st.overlay.confirm_action is .None
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, t)
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, MOD_REPEAT, t)
+            assert snip_editor_open(st)
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, t)
+            assert !st.overlay.snip_ed.open && st.mode is ViewMode.Snippets
+
+            // A draft from a clip waits under Paste Deck and through a hide.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+            app_handle_key(mut st, mut vs, host, 's', MOD_CMD, t)
+            se_type(mut st, mut vs, host, "From a clip")
+            hk_fire_custom(mut st, mut vs, host, 2)
+            assert st.overlay.paste_deck.open && !snip_editor_open(st)
+            app_hide(mut st, host)
+            hk_fire_summon(mut st, mut vs, host)
+            assert st.visible && st.mode is ViewMode.Root
+            app_hide(mut st, host)
+            std.sim.ClockCtrl.advance(90_000_000_000)
+            hk_fire_custom(mut st, mut vs, host, 1)
+            assert snip_editor_open(st) && st.overlay.snip_ed.name.text == "From a clip"
+
+            // A reload that gives the draft's id to another snippet does not show the draft for it.
+            app_snip_editor_close(mut st)
+            let id = st.catalog.snippets.items[0].id
+            app_snippet_from_root(mut st, mut vs, host, .Some(id), t)
+            se_type(mut st, mut vs, host, "x")
+            st.catalog.snippets.items[0].name = "Another snippet"
+            app_snippet_from_root(mut st, mut vs, host, .Some(id), t)
+            assert st.overlay.toast == "Save or cancel the open draft in Snippets first"
+        }
     }
 }
 
@@ -455,7 +547,7 @@ test "snippet editor caches placeholder issue and preview across edits, keeps th
     assert vt_find_run(vs, "Preview: Hi 2026-01-15") is Option.Some
 
     let many = "line-0\nline-1\nline-2\nline-3\nline-4\nline-5\nline-6\nline-7\nline-8\nline-9\nline-10\nline-11"
-    SnippetEditorState.open_from_text(mut st.overlay.snip_ed, store, many)
+    SnippetEditorState.open_from_text(mut st.overlay.snip_ed, store, many, SnipEdSubject.SnippetFromClipboard)
     st.overlay.snip_ed.name = SnipEdField { text: "Many" }
     SnippetEditorState.focus(mut st.overlay.snip_ed, SnippetField.Content)
     let vs_scroll = LauncherViewState.new()
