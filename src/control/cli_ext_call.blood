@@ -1,0 +1,164 @@
+/// `switchblade ext run|view|act|submit|back|close|refresh|status|menu-bar`.
+namespace switchblade
+
+priv const EXT_CALL_CLI_USAGE: str = "usage: switchblade ext <command> [--json]
+  run <key> [argument...] [--query TEXT] [--selection TEXT|-] [--timeout SECONDS] [--limit N]
+                              run an extension command and print its result
+  view <session> [--query TEXT] [--offset N] [--limit N]
+                              print the view of an open session again
+  act <session> [row] [--action NAME] [--confirm]
+                              run an action on a row, or on the view
+  submit <session> [field=value...] [--secret FIELD]
+                              send a form; each --secret value is one line of standard input
+  back <session>              go back one view
+  close <session>             end a session
+  refresh <key>               start the background refresh of a command
+  status [key]                schedule, last run, duration and failure
+  menu-bar [key] [--press ROW]
+                              what the menu bar items show; press a row
+"
+
+priv fn cli_session(w: CliWords) -> Result<(str, str), str> {
+    let raw = if w.words.len() > 0 { w.words[0].clone() } else { "" }
+    if parse_u64(raw) is .Some(n) { .Ok(("session", "$n")) } else { .Err("name a session number, as `ext run` prints it") }
+}
+
+/// The request of one `ext` call command. `.None` when `verb` is not one of them.
+priv fn cli_ext_plan(sub_args: Vec<str>) -> Option<Result<CliPlan, str>> needs { ControlSocket } {
+    if sub_args.len() < 2 || !(sub_args[0] == "ext" || sub_args[0] == "extensions") { return .None }
+    let verb = sub_args[1]
+    let flags = match verb {
+        "run" => CliFlags { values: ["--query", "--selection", "--timeout", "--limit"] }
+        "view" => CliFlags { values: ["--query", "--offset", "--limit"] }
+        "act" => CliFlags { values: ["--action", "--timeout", "--limit"], switches: ["--confirm"] }
+        "submit" => CliFlags { values: ["--secret", "--timeout"] }
+        "menu-bar" => CliFlags { values: ["--press"] }
+        "back" | "close" | "refresh" | "status" => CliFlags {}
+        _ => return .None
+    }
+    .Some(match cli_words(sub_args, 2, flags) {
+        .Ok(w) => cli_ext_request(verb, w)
+        .Err(problem) => .Err("$problem\n$EXT_CALL_CLI_USAGE")
+    })
+}
+
+priv fn cli_ext_request(verb: str, w: CliWords) -> Result<CliPlan, str> needs { ControlSocket } {
+    let json = cli_on(w, "--json")
+    let fields: Vec<(str, str)> = []
+    for flag in ["--timeout", "--offset", "--limit"] { cli_push_number(mut fields, w, flag)? }
+    if cli_value(w, "--query") is .Some(q) { fields.push(("query", jstr(q))) }
+    let word: str = if w.words.len() > 0 { w.words[0].clone() } else { "" }
+    match verb {
+        "run" => {
+            if word.len() == 0 { return .Err("name an extension command\n$EXT_CALL_CLI_USAGE") }
+            fields.push(("key", jstr(word)))
+            fields.push(("arg", jstr(std.text.join([a.clone() for a in w.words[1..w.words.len()]], " "))))
+            if cli_value(w, "--selection") is .Some(text) { fields.push(("selection", jstr(if text == "-" { cli_stdin_text() } else { text }))) }
+            .Ok(CliPlan { req: ctl_req_fields("ext.run", fields), json, text: .ExtCall })
+        }
+        "view" | "back" => {
+            fields.push(cli_session(w)?)
+            .Ok(CliPlan { req: ctl_req_fields("ext.$verb", fields), json, text: .ExtCall })
+        }
+        "act" => {
+            fields.push(cli_session(w)?)
+            if w.words.len() > 1 { fields.push(("item", jstr(w.words[1]))) }
+            if cli_value(w, "--action") is .Some(name) { fields.push(("action", jstr(name))) }
+            fields.push(("confirm", jbool(cli_on(w, "--confirm"))))
+            .Ok(CliPlan { req: ctl_req_fields("ext.act", fields), json, text: .ExtCall })
+        }
+        "submit" => {
+            fields.push(cli_session(w)?)
+            let given: Vec<str> = []
+            for pair in w.words[1..w.words.len()] {
+                let eq = (try std.text.find(pair, "=")).ok() ?? return .Err("write each field as name=value, not '$pair'")
+                given.push("${jstr(pair[0..eq])}:${jstr(pair[(eq + 1)..pair.len()])}")
+            }
+            let secrets: Vec<str> = []
+            for (flag, name) in w.values { if flag == "--secret" { secrets.push("${jstr(name)}:${jstr(strip_cr(host_stdin_readline() ?? ""))}") } }
+            fields.push(("fields", "{${std.text.join(given, ",")}}"))
+            fields.push(("secrets", "{${std.text.join(secrets, ",")}}"))
+            .Ok(CliPlan { req: ctl_req_fields("ext.submit", fields), json, text: .ExtCall })
+        }
+        "close" => {
+            fields.push(cli_session(w)?)
+            .Ok(CliPlan { req: ctl_req_fields("ext.close", fields), json, text: .Line { text: "closed $word" } })
+        }
+        "refresh" => {
+            if word.len() == 0 { return .Err("name an extension command\n$EXT_CALL_CLI_USAGE") }
+            .Ok(CliPlan { req: ctl_req_fields("ext.refresh", [("key", jstr(word))]), json, text: .Line { text: "refresh of $word is due; see: switchblade ext status $word" } })
+        }
+        "menu-bar" => {
+            fields.push(("key", jstr(word)))
+            cli_push_number(mut fields, w, "--press")?
+            let text: CliText = if cli_value(w, "--press") is .Some(_) { .ExtCall } else { .ExtMenuBar }
+            .Ok(CliPlan { req: ctl_req_fields("ext.menu_bar", fields), json, text })
+        }
+        _ => .Ok(CliPlan { req: ctl_req_fields("ext.status", [("key", jstr(word))]), json, text: .ExtStatus })
+    }
+}
+
+/// All of standard input.
+priv fn cli_stdin_text() -> str needs { ControlSocket } {
+    let lines: Vec<str> = []
+    while host_stdin_readline() is .Some(line) { lines.push(line) }
+    std.text.join(lines, "\n")
+}
+
+/// A detail as its Markdown, a list as one row for each line, and events after them.
+priv fn cli_ext_call_text(data: std.json.Value) -> str {
+    let out = ""
+    if json_get(data, "view") is .Some(view) {
+        match json_str(view, "type") {
+            "list" | "grid" => {
+                let rows = json_items(view, "rows")
+                for r in rows { out.push(cli_row([json_str(r, "id"), json_str(r, "title"), json_str(r, "subtitle"), json_str(r, "accessory")])) }
+                if rows.len() == 0 { out.push(cli_row(["(no rows)", json_str(view, "empty")])) }
+                if json_bool(view, "more", false) { out.push("(${json_u64(view, "total", 0)} rows; use --offset and --limit)\n") }
+            }
+            "detail" => {
+                if json_str(view, "title").len() > 0 { out.push("${json_str(view, "title")}\n\n") }
+                out.push("${json_str(view, "markdown")}\n")
+                for m in json_items(view, "metadata") { out.push(cli_row([json_str(m, "label"), json_str(m, "value")])) }
+            }
+            "form" => for f in json_items(view, "fields") { out.push(cli_row([json_str(f, "id"), json_str(f, "type"), json_str(f, "label"), json_str(f, "value"), json_str(f, "error")])) }
+            "widget" => out.push(cli_row([json_str(view, "title"), json_str(view, "value"), json_str(view, "detail")]))
+            _ => ()
+        }
+        if json_str(view, "error").len() > 0 { out.push("error: ${json_str(view, "error")}\n") }
+    }
+    if json_str(data, "output").len() > 0 { out.push("${json_str(data, "output")}\n") }
+    for e in json_items(data, "events") {
+        let what = if json_bool(e, "concealed", false) { "(concealed)" } else if json_has(e, "target") { json_str(e, "target") } else { json_str(e, "text") }
+        out.push("${json_str(e, "kind")}: $what\n")
+    }
+    if json_str(data, "opened").len() > 0 { out.push("opened: ${json_str(data, "opened")}\n") }
+    if json_str(data, "state") == "ready" { out.push("session ${json_u64(data, "session", 0)}\n") }
+    out
+}
+
+priv fn cli_ext_status_text(data: std.json.Value) -> str {
+    let out = ""
+    for c in json_items(data, "commands") {
+        let schedule = match json_get(c, "schedule") {
+            .Some(std.json.Value.Null) | .None => ""
+            .Some(s) => "every ${json_u64(s, "interval_s", 0)}s, next in ${json_u64(s, "next_in_s", 0)}s, ${json_u64(s, "failures", 0)} failures"
+        }
+        let last = match json_get(c, "last_run") {
+            .Some(std.json.Value.Null) | .None => "no run yet"
+            .Some(r) => if json_bool(r, "ok", false) { "ok in ${json_u64(r, "duration_ms", 0)} ms" } else { "failed: ${json_str(r, "error")}" }
+        }
+        out.push(cli_row([json_str(c, "key"), schedule, last]))
+    }
+    for s in json_items(data, "sessions") { out.push(cli_row(["session ${json_u64(s, "session", 0)}", json_str(s, "key"), json_str(s, "state")])) }
+    if out.len() == 0 { "no scheduled command and no run yet\n" } else { out }
+}
+
+priv fn cli_ext_menu_bar_text(data: std.json.Value) -> str {
+    let out = ""
+    for item in json_items(data, "items") {
+        out.push(cli_row([json_str(item, "key"), if json_bool(item, "redacted", false) { "(private; start the app with --allow-private)" } else { json_str(item, "title") }]))
+        for r in json_items(item, "rows") { out.push("  ${json_u64(r, "row", 0)}\t${json_str(r, "title")}\n") }
+    }
+    if out.len() == 0 { "no menu bar items\n" } else { out }
+}

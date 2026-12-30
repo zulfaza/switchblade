@@ -536,3 +536,45 @@ test "ctl status reports summon_hotkey and summon_hotkey_bound live and offline,
     assert raw.contains("switchblade --toggle")
     assert raw.contains("custom per-item hotkeys")
 }
+
+priv fn ext_test_plan(line: str) -> Option<Result<CliPlan, str>> needs { ControlSocket } {
+    cli_ext_plan([w.clone() for w in std.text.split(line, " ")])
+}
+
+test "ext call commands build one request each, and refuse unknown flags and values" {
+    provide { ControlSocket.None } {
+        assert ext_test_plan("ext list") is .None && ext_test_plan("config list") is .None
+        assert ext_test_plan("ext run uuid/generate two words --limit 5 --json") is .Some(.Ok(p)) && p.json && p.req == "{\"op\":\"ext.run\",\"limit\":5,\"key\":\"uuid/generate\",\"arg\":\"two words\"}"
+        assert ext_test_plan("ext run a/b -- --limit") is .Some(.Ok(p)) && p.req.contains("\"arg\":\"--limit\"")
+        assert ext_test_plan("ext act 4 row --action trash") is .Some(.Ok(p)) && p.req == "{\"op\":\"ext.act\",\"session\":4,\"item\":\"row\",\"action\":\"trash\",\"confirm\":false}"
+        assert ext_test_plan("ext submit 4 name=a=b") is .Some(.Ok(p)) && p.req.contains("\"fields\":{\"name\":\"a=b\"}")
+        for bad in ["ext run", "ext run a/b --loud", "ext run a/b --limit x", "ext act row", "ext submit 4 name"] { assert ext_test_plan(bad) is .Some(.Err(_)) }
+    }
+}
+
+priv fn json_test_value(text: str) -> std.json.Value {
+    json_parse(text) ?? std.json.Value.Null
+}
+
+test "a form takes its secret only as a secret, and checks each other value" {
+    let form = plugin.FormView { fields: [
+        .Text { id: "name", label: "Name", placeholder: "", value: "old", error: "" },
+        .Secret { id: "token", label: "Token", placeholder: "", error: "" },
+        .Checkbox { id: "on", label: "On", value: false, error: "" },
+        .Dropdown { id: "size", label: "Size", options: [plugin.ChoiceOption { value: "s", label: "Small" }], value: "s", error: "" },
+    ] }
+    assert ext_call_fields(form, json_test_value("{\"on\":\"true\"}"), json_test_value("{\"token\":\"hush\"}")) == .Ok([
+        plugin.FieldEntry { id: "name", value: .Text("old") }, plugin.FieldEntry { id: "token", value: .Text("hush") },
+        plugin.FieldEntry { id: "on", value: .Bool(true) }, plugin.FieldEntry { id: "size", value: .Choice("s") },
+    ])
+    for bad in ["{\"token\":\"x\"}", "{\"on\":\"maybe\"}", "{\"size\":\"xl\"}", "{\"other\":\"x\"}"] { assert ext_call_fields(form, json_test_value(bad), json_test_value("{}")) is .Err(_) }
+    assert !ext_call_view_json(.Form(form), "", ExtCallPage {}).contains("hush")
+}
+
+test "feature tools list a schema and refuse wrong arguments" {
+    let raw = mcp_tools_list_json()
+    let tools = json_items(json_parse(raw) ?? std.json.Value.Null, "tools")
+    assert tools.len() == MCP_TOOLS.len() + mcp_feature_tools().len()
+    assert mcp_build_ctl_request("switchblade_ext_run", json_test_value("{\"key\":\"uuid/generate\",\"limit\":3.0}")) == .Some("{\"op\":\"ext.run\",\"key\":\"uuid/generate\",\"limit\":3}")
+    for bad in ["{}", "{\"key\":4}", "{\"key\":\"a\",\"secrets\":{}}", "[]"] { assert mcp_build_ctl_request("switchblade_ext_run", json_test_value(bad)) is .None }
+}

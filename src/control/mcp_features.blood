@@ -1,0 +1,103 @@
+/// MCP tools for the feature operations: one row for each tool, with its arguments.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum McpFieldType {
+    Text,
+    Whole,
+    Flag,
+    /// An object whose values are strings.
+    Texts,
+}
+
+priv struct McpField {
+    name: str
+    kind: McpFieldType = .Text
+    required: bool = false
+    desc: str = ""
+}
+
+priv struct McpFeatureTool {
+    name: str
+    op: str
+    desc: str
+    fields: Vec<McpField> = []
+}
+
+priv fn mcp_ext_tools() -> Vec<McpFeatureTool> {
+    let session = McpField { name: "session", kind: .Whole, required: true, desc: "Session number from switchblade_ext_run" }
+    let key = McpField { name: "key", desc: "Command key, such as ext:uuid/generate" }
+    let limit = McpField { name: "limit", kind: .Whole, desc: "Rows in the reply, 1 to 200" }
+    let timeout = McpField { name: "timeout", kind: .Whole, desc: "Seconds to wait, 1 to 120" }
+    [
+        McpFeatureTool { name: "switchblade_ext_run", op: "ext.run", desc: "Run an extension or plugin command and return its result: list, detail, form, text output, toasts, or an error. A list or form stays open as a session for five minutes. Selected text reaches the command only through selection.", fields: [McpField { required: true, ..key.clone() }, McpField { name: "arg" }, McpField { name: "query", desc: "Filter text for the view" }, McpField { name: "selection" }, timeout.clone(), limit.clone()] },
+        McpFeatureTool { name: "switchblade_ext_view", op: "ext.view", desc: "Read an open extension session again, page through its rows, or filter it.", fields: [session.clone(), McpField { name: "query" }, McpField { name: "offset", kind: .Whole }, limit.clone()] },
+        McpFeatureTool { name: "switchblade_ext_act", op: "ext.act", desc: "Run an action on a row (item) or on the view of an extension session. Without action, the first safe one runs. Actions with confirm: true need confirm.", fields: [session.clone(), McpField { name: "item", desc: "Row ID" }, McpField { name: "action", desc: "Action ID or title" }, McpField { name: "confirm", kind: .Flag }, timeout.clone(), limit] },
+        McpFeatureTool { name: "switchblade_ext_submit", op: "ext.submit", desc: "Submit the form of an extension session. Secret fields are refused here.", fields: [session.clone(), McpField { name: "fields", kind: .Texts, desc: "Field ID to value; true or false for a checkbox" }, timeout] },
+        McpFeatureTool { name: "switchblade_ext_back", op: "ext.back", desc: "Go back one view in an extension session.", fields: [session.clone()] },
+        McpFeatureTool { name: "switchblade_ext_close", op: "ext.close", desc: "Close an extension session.", fields: [session] },
+        McpFeatureTool { name: "switchblade_ext_refresh", op: "ext.refresh", desc: "Start the background refresh of an extension command.", fields: [McpField { required: true, ..key.clone() }] },
+        McpFeatureTool { name: "switchblade_ext_status", op: "ext.status", desc: "Read the schedule, last run, duration and failure of extension commands, and the open sessions.", fields: [key.clone()] },
+        McpFeatureTool { name: "switchblade_ext_menu_bar", op: "ext.menu_bar", desc: "Read the rows of extension menu bar items, or press one row.", fields: [key, McpField { name: "press", kind: .Whole, desc: "Row number from 1" }] },
+    ]
+}
+
+priv fn mcp_feature_tools() -> Vec<McpFeatureTool> {
+    mcp_ext_tools()
+}
+
+priv fn mcp_field_schema(f: McpField) -> str {
+    let kind = match f.kind {
+        .Text => "\"type\":\"string\""
+        .Whole => "\"type\":\"integer\",\"minimum\":0"
+        .Flag => "\"type\":\"boolean\""
+        .Texts => "\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}"
+    }
+    let desc = if f.desc.len() > 0 { ",\"description\":${jstr(f.desc)}" } else { "" }
+    "${jstr(f.name)}:{$kind$desc}"
+}
+
+/// The tools as `tools/list` items, each with a leading comma.
+priv fn mcp_feature_tools_json() -> str {
+    let out = ""
+    for t in mcp_feature_tools() {
+        let props: Vec<str> = [mcp_field_schema(f) for f in t.fields]
+        let needed: Vec<str> = [jstr(f.name) for f in t.fields if f.required]
+        let required = if needed.len() > 0 { ",\"required\":[${std.text.join(needed, ",")}]" } else { "" }
+        out.push(",{\"name\":${jstr(t.name)},\"description\":${jstr(t.desc)},\"inputSchema\":{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}$required,\"additionalProperties\":false}}")
+    }
+    out
+}
+
+priv fn mcp_field_value(f: McpField, v: std.json.Value) -> Option<str> {
+    let ok = match f.kind {
+        .Text => v is std.json.Value.Str { .. }
+        .Flag => v is std.json.Value.Bool { .. }
+        .Whole => return if v is std.json.Value.Number { value } { mcp_normalize_u32_json(value.text) } else { .None }
+        .Texts => if v is std.json.Value.Object { values, .. } {
+            for i: u64 in 0..values.len() { if !(values[i] is std.json.Value.Str { .. }) { break false } } else { true }
+        } else {
+            false
+        }
+    }
+    if ok { .Some(std.json.encode<std.json.Value>(v)) } else { .None }
+}
+
+/// The control request for the feature tool `name`; the inner `.None` means wrong arguments.
+priv fn mcp_feature_request(name: str, args: std.json.Value) -> Option<Option<str>> {
+    let tools = mcp_feature_tools()
+    let at = for i: u64 in 0..tools.len() { if tools[i].name == name { break i } } else { return .None }
+    let tool = tools[at]
+    let out: Vec<(str, str)> = []
+    if args is std.json.Value.Object { keys, values } {
+        for i: u64 in 0..keys.len() {
+            if values[i] is std.json.Value.Null { continue }
+            let f = for f in tool.fields { if f.name == keys[i] { break f.clone() } } else { return .Some(.None) }
+            out.push((f.name.clone(), mcp_field_value(f, values[i]) ?? return .Some(.None)))
+        }
+    } else if !(args is std.json.Value.Null) {
+        return .Some(.None)
+    }
+    for f in tool.fields { if f.required && !out.any(|p: (str, str)| -> bool { p.0 == f.name }) { return .Some(.None) } }
+    .Some(.Some(ctl_req_fields(tool.op, out)))
+}
