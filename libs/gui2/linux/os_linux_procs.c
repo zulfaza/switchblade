@@ -2,6 +2,7 @@
 // with listening TCP port resolution via /proc/net/tcp{,6} socket inodes.
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
+#include "os_linux_desktop.h"
 
 #define OS_LIN_MAX_RUNNING_PROCS 512u
 #define OS_LIN_COMM_MAX          15u   // Linux TASK_COMM_LEN - 1
@@ -96,22 +97,6 @@ static bool copy_snap_pkg(const char *tok, char *out, size_t out_sz) {
     return true;
 }
 
-static bool skip_env_args(char *const *argv, size_t argc, size_t *idx) {
-    size_t i = *idx + 1u;
-    while (i < argc && argv[i]) {
-        const char *a = argv[i];
-        if (strcmp(a, "--") == 0) { i++; break; }
-        if (strcmp(a, "-i") == 0 || strcmp(a, "--ignore-environment") == 0 ||
-            strcmp(a, "-0") == 0 || strcmp(a, "--null") == 0 ||
-            strncmp(a, "--unset=", 8) == 0 || strncmp(a, "--chdir=", 8) == 0) i++;
-        else if ((strcmp(a, "-u") == 0 || strcmp(a, "-C") == 0) && i + 1u < argc) i += 2u;
-        else if (a[0] != '-' && a[0] != '=' && strchr(a, '=') != NULL) i++;
-        else if (a[0] == '-') return false;
-        else break;
-    }
-    *idx = i;
-    return true;
-}
 
 static bool parse_snap_run_pkg(char *const *argv, size_t argc, size_t i, char *out, size_t out_sz) {
     if (i >= argc || !argv[i] || strcmp(argv[i], "run") != 0) return false;
@@ -132,22 +117,12 @@ static bool parse_snap_run_pkg(char *const *argv, size_t argc, size_t i, char *o
 // Unwrap transparent prefix wrappers (env, nohup, nice, setsid, dbus-launch, systemd-run, etc.),
 // identify flatpak run <app-id> and snap run <pkg> / /snap/bin/<pkg>, and fail closed on generic
 // interpreters/wrappers so Quit/Restart never signals unrelated wrapper processes.
-void os_lin_parse_exec_target(const char *exec_line, const char *wm_class, OsLinAppTarget *out) {
-    if (!out) return;
-    memset(out, 0, sizeof(*out));
-    if (wm_class && wm_class[0]) {
-        if (is_self_bin(wm_class)) { out->is_self = true; return; }
-        if (!os_lin_is_generic_bin(wm_class)) snprintf(out->wm_class, sizeof(out->wm_class), "%s", wm_class);
-    }
-    if (!exec_line || !exec_line[0]) return;
-    char pool[2048];
-    char *argv[64];
-    size_t argc = os_lin_parse_desktop_exec_argv(exec_line, pool, sizeof(pool), argv, 64u);
+static void parse_exec_target_argv(char *const *argv, size_t argc, OsLinAppTarget *out) {
     size_t i = 0;
     while (i < argc && argv[i] && argv[i][0]) {
         const char *b = path_base(argv[i]);
         if (strcmp(b, "env") == 0) {
-            if (!skip_env_args(argv, argc, &i)) return;
+            if (!os_lin_skip_env_args(argv, argc, &i)) return;
         } else if (strcmp(b, "nohup") == 0 || strcmp(b, "gamemoderun") == 0 ||
                    strcmp(b, "prime-run") == 0 || strcmp(b, "mangohud") == 0) {
             i++;
@@ -226,6 +201,20 @@ void os_lin_parse_exec_target(const char *exec_line, const char *wm_class, OsLin
         out->kind = OS_LIN_TARGET_BIN;
         snprintf(out->value, sizeof(out->value), "%s", base);
     }
+}
+
+void os_lin_parse_exec_target(const char *exec_line, const char *wm_class, OsLinAppTarget *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (wm_class && wm_class[0]) {
+        if (is_self_bin(wm_class)) { out->is_self = true; return; }
+        if (!os_lin_is_generic_bin(wm_class)) snprintf(out->wm_class, sizeof(out->wm_class), "%s", wm_class);
+    }
+    if (!exec_line || !exec_line[0]) return;
+    OsLinExecArgv parsed = { 0 };
+    if (!os_lin_parse_desktop_exec_argv_alloc(exec_line, NULL, NULL, NULL, &parsed)) return;
+    parse_exec_target_argv(parsed.argv, parsed.argc, out);
+    os_lin_exec_argv_free(&parsed);
 }
 
 void os_lin_exec_line_basename(const char *exec_line, char *out, size_t out_sz) {
@@ -361,7 +350,7 @@ static void resolve_proc_cmd_base(char *const *argv, size_t argc, const char *co
     if (accept_cmd_base(argv[0], comm, out, out_sz)) return;
     size_t i = 0;
     while (i < argc && strcmp(path_base(argv[i]), "env") == 0) {
-        if (!skip_env_args(argv, argc, &i)) return;
+        if (!os_lin_skip_env_args(argv, argc, &i)) return;
     }
     if (i >= argc) return;
     if (i > 0 && accept_cmd_base(argv[i], comm, out, out_sz)) return;
@@ -546,10 +535,12 @@ static bool read_desktop_target(const char *path, OsLinAppTarget *out, bool skip
         while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
         if (line[0] == '[') { in_entry = (strcmp(line, "[Desktop Entry]") == 0); continue; }
         if (!in_entry) continue;
-        if (strncmp(line, "Exec=", 5) == 0 && !exec_line[0]) snprintf(exec_line, sizeof(exec_line), "%s", line + 5);
-        else if (strncmp(line, "StartupWMClass=", 15) == 0 && !wm_class[0]) snprintf(wm_class, sizeof(wm_class), "%s", line + 15);
-        else if (skip_hidden && strncmp(line, "Type=", 5) == 0 && strcmp(line + 5, "Application") != 0) bad_type = true;
-        else if (skip_hidden && (strcmp(line, "NoDisplay=true") == 0 || strcmp(line, "Hidden=true") == 0)) nodisp = true;
+        const char *key = NULL, *val = NULL;
+        if (!gui2_linux_desktop_split_kv(line, &key, &val)) continue;
+        if (strcmp(key, "Exec") == 0 && !exec_line[0]) snprintf(exec_line, sizeof(exec_line), "%s", val);
+        else if (strcmp(key, "StartupWMClass") == 0 && !wm_class[0]) snprintf(wm_class, sizeof(wm_class), "%s", val);
+        else if (skip_hidden && strcmp(key, "Type") == 0 && strcmp(val, "Application") != 0) bad_type = true;
+        else if (skip_hidden && (strcmp(key, "NoDisplay") == 0 || strcmp(key, "Hidden") == 0) && strcmp(val, "true") == 0) nodisp = true;
     }
     fclose(f);
     if (skip_hidden && (nodisp || bad_type || !exec_line[0])) return false;
@@ -566,8 +557,7 @@ static void sanitize_tsv_inplace(char *s) {
 typedef struct {
     const OsLinProcName *procs;
     size_t               nprocs;
-    uint64_t            *seen_ids;
-    uint32_t             seen_n;
+    OsLinDesktopIdSet    seen_ids;
     uint8_t             *buf;
     size_t               cap;
     size_t               off;
@@ -578,10 +568,9 @@ static bool running_app_visit(const char *full, const char *file_id, size_t file
     (void)st;
     RunningAppsCtx *c = (RunningAppsCtx *)ud;
     uint64_t id_hash = os_lin_fnv1a_bytes((const uint8_t *)file_id, file_id_len);
-    for (uint32_t si = 0; si < c->seen_n; si++) {
-        if (c->seen_ids[si] == id_hash) return true;
-    }
-    if (c->seen_n < 2048u) c->seen_ids[c->seen_n++] = id_hash;
+    OsLinDesktopIdStatus id_st = os_lin_desktop_id_set_add(&c->seen_ids, id_hash);
+    if (id_st == OS_LIN_DESKTOP_ID_SEEN) return true;
+    if (id_st == OS_LIN_DESKTOP_ID_FULL) return false;
 
     OsLinAppTarget tgt;
     if (!read_desktop_target(full, &tgt, true)) return true;
@@ -614,14 +603,14 @@ uint64_t os_lin_running_apps_from(const char *proc_root, const Gui2LinuxAppDir *
     size_t nprocs = os_lin_collect_running_procs(proc_root, uid, self_pid, procs, OS_LIN_MAX_RUNNING_PROCS);
     if (nprocs == 0) { free(procs); return 0; }
 
-    uint64_t seen_ids[2048];
     RunningAppsCtx ctx = {
-        .procs = procs, .nprocs = nprocs, .seen_ids = seen_ids,
+        .procs = procs, .nprocs = nprocs,
         .buf = buf, .cap = (size_t)cap,
     };
     for (int di = 0; di < ndirs; di++) {
         if (!os_lin_walk_desktop_dir(dirs[di].dir, running_app_visit, &ctx)) break;
     }
+    os_lin_desktop_id_set_free(&ctx.seen_ids);
     free(procs);
     return (uint64_t)ctx.off;
 }

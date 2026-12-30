@@ -154,36 +154,36 @@ static void test_xkb_push_keycode_and_recorder_mods(struct xkb_context *ctx) {
 
     // Normal mode: Ctrl+Alt+K -> a='k', b=40 (Carbon k), mods=CMD|OPT.
     g_nev = 0;
-    sb_sh_push_xkb_key(&s, KC(KEY_K), UI_MOD_CTRL | UI_MOD_OPT, true);
+    sb_sh_push_xkb_key(&s, KC(KEY_K), UI_MOD_CTRL | UI_MOD_OPT, true, false);
     assert(g_nev == 1 && g_evs[0].kind == GUI2_EV_KEY);
     assert(g_evs[0].a == 'k' && g_evs[0].b == 40 && g_evs[0].mods == (UI_MOD_CMD | UI_MOD_OPT));
 
     // Ctrl+Tab carries b=48 (not 0/'a'), so the recorder marks it Unsupported.
     g_nev = 0;
-    sb_sh_push_xkb_key(&s, KC(KEY_TAB), UI_MOD_CTRL, true);
+    sb_sh_push_xkb_key(&s, KC(KEY_TAB), UI_MOD_CTRL, true, false);
     assert(g_nev == 1 && g_evs[0].a == 9 && g_evs[0].b == 48);
 
     // Alt+Space -> b=49, F5 -> b=96.
     g_nev = 0;
-    sb_sh_push_xkb_key(&s, KC(KEY_SPACE), UI_MOD_OPT, true);
+    sb_sh_push_xkb_key(&s, KC(KEY_SPACE), UI_MOD_OPT, true, false);
     assert(g_nev == 1 && g_evs[0].a == 32 && g_evs[0].b == 49);
     g_nev = 0;
-    sb_sh_push_xkb_key(&s, KC(KEY_F5), 0u, true);
+    sb_sh_push_xkb_key(&s, KC(KEY_F5), 0u, true, false);
     assert(g_nev == 1 && g_evs[0].b == 96);
 
     // Ctrl+Shift+= (sym=plus) falls back to level-0 '=' -> b=24.
     xkb_state_update_mask(s.xkb_st, XCB_MOD_MASK_SHIFT | XCB_MOD_MASK_CONTROL, 0, 0, 0, 0, 0);
     g_nev = 0;
-    sb_sh_push_xkb_key(&s, KC(KEY_EQUAL), UI_MOD_CTRL | UI_MOD_SHIFT, true);
+    sb_sh_push_xkb_key(&s, KC(KEY_EQUAL), UI_MOD_CTRL | UI_MOD_SHIFT, true, false);
     assert(g_nev == 1 && g_evs[0].b == 24);
     xkb_state_update_mask(s.xkb_st, 0, 0, 0, 0, 0, 0);
 
     // Recorder mode distinguishes Ctrl+K, Super+K, and Ctrl+Super+K.
     s.hk_recording = true;
     g_nev = 0;
-    sb_sh_push_xkb_key(&s, KC(KEY_K), UI_MOD_CTRL, true);
-    sb_sh_push_xkb_key(&s, KC(KEY_K), UI_MOD_CMD, true);
-    sb_sh_push_xkb_key(&s, KC(KEY_K), UI_MOD_CMD | UI_MOD_CTRL, true);
+    sb_sh_push_xkb_key(&s, KC(KEY_K), UI_MOD_CTRL, true, false);
+    sb_sh_push_xkb_key(&s, KC(KEY_K), UI_MOD_CMD, true, false);
+    sb_sh_push_xkb_key(&s, KC(KEY_K), UI_MOD_CMD | UI_MOD_CTRL, true, false);
     assert(g_nev == 3);
     assert(g_evs[0].mods == UI_MOD_CMD);
     assert(g_evs[1].mods == UI_MOD_CTRL);
@@ -217,10 +217,19 @@ static bool mock_has(const MockX11 *m, uint8_t kc, uint16_t mods) {
 static bool mock_grab(void *ctx, uint8_t kc, uint16_t mods) {
     MockX11 *m = (MockX11 *)ctx;
     if (m->has_fail && m->fail_kc == kc && m->fail_mods == mods) return false;
-    if (mock_has(m, kc, mods)) return false;
+    // Match X11 GrabKey: a same-client grab on the same window replaces the prior grab.
+    if (mock_has(m, kc, mods)) return true;
     assert(m->n < 256u);
     m->active[m->n++] = (MockGrab){ .kc = kc, .mods = mods };
     return true;
+}
+
+static unsigned mock_count_locks(const MockX11 *m, uint8_t kc, uint16_t mods) {
+    unsigned sum = 0u;
+    for (uint32_t c = 0u; c < 4u; c++) {
+        if (mock_has(m, kc, (uint16_t)(mods | sb_hk_lock_combo(c)))) sum++;
+    }
+    return sum;
 }
 
 static void mock_ungrab(void *ctx, uint8_t kc, uint16_t mods) {
@@ -331,6 +340,91 @@ static void test_x11_grabs_and_regrab(struct xkb_context *ctx) {
     // Unregister returns true once, false thereafter; ungrab_all clears everything.
     assert(sb_hk_x11_unregister(&mgr, &ops, 104));
     assert(!sb_hk_x11_unregister(&mgr, &ops, 104));
+    sb_hk_x11_ungrab_all(&mgr, &ops);
+    assert(mx.n == 0u);
+
+    xkb_keymap_unref(fr);
+    xkb_keymap_unref(us);
+}
+
+static void test_x11_swap_regrab_and_same_client_conflict(struct xkb_context *ctx) {
+    struct xkb_keymap *us = make_keymap(ctx, "us");
+    struct xkb_keymap *fr = make_keymap(ctx, "fr");
+    const xcb_window_t root = 0x100u;
+    const uint32_t ca_mods = UI_MOD_CMD | UI_MOD_OPT;
+    const uint16_t ca = sb_hk_mods_to_xcb(ca_mods);
+
+    // #708: US -> FR swaps A (KEY_A <-> KEY_Q) and Q; both keep all 4 lock combos in either order.
+    for (int rev = 0; rev < 2; rev++) {
+        MockX11 mx = { 0 };
+        SbHkX11Ops ops = { .grab = mock_grab, .ungrab = mock_ungrab, .flush = mock_flush, .ctx = &mx };
+        SbHotkeyMgr mgr = { 0 };
+        uint32_t id_a = rev ? 101u : 100u, id_q = rev ? 100u : 101u;
+        assert(sb_hk_x11_register(&mgr, &ops, us, 100, rev ? 12 : 0, ca_mods));
+        assert(sb_hk_x11_register(&mgr, &ops, us, 101, rev ? 0 : 12, ca_mods));
+        assert(mock_count_locks(&mx, (uint8_t)KC(KEY_A), ca) == 4u);
+        assert(mock_count_locks(&mx, (uint8_t)KC(KEY_Q), ca) == 4u);
+
+        sb_hk_x11_regrab_ops(&mgr, &ops, fr);
+        assert(mx.n == 8u);
+        assert(mock_count_locks(&mx, (uint8_t)KC(KEY_Q), ca) == 4u);
+        assert(mock_count_locks(&mx, (uint8_t)KC(KEY_A), ca) == 4u);
+        assert(mgr.slots[0].x11_grabbed && mgr.slots[1].x11_grabbed);
+
+        uint32_t out_id = 0u;
+        xcb_key_press_event_t kp_fr_a = { .event = root, .detail = (uint8_t)KC(KEY_Q), .state = ca };
+        xcb_key_press_event_t kp_fr_q = { .event = root, .detail = (uint8_t)KC(KEY_A), .state = ca };
+        assert(sb_hk_x11_handle_key_press(&mgr, &kp_fr_a, root, false, &out_id) && out_id == id_a);
+        assert(sb_hk_x11_handle_key_press(&mgr, &kp_fr_q, root, false, &out_id) && out_id == id_q);
+
+        // Swapping back FR -> US also preserves both bindings.
+        sb_hk_x11_regrab_ops(&mgr, &ops, us);
+        assert(mx.n == 8u);
+        assert(sb_hk_x11_handle_key_press(&mgr, &kp_fr_q, root, false, &out_id) && out_id == id_a);
+        assert(sb_hk_x11_handle_key_press(&mgr, &kp_fr_a, root, false, &out_id) && out_id == id_q);
+        sb_hk_x11_ungrab_all(&mgr, &ops);
+        assert(mx.n == 0u);
+    }
+
+    // #713: a second slot cannot claim an already-owned chord (active or paused while recording),
+    // and replacing an existing slot with an owned chord keeps both prior bindings intact.
+    MockX11 mx = { 0 };
+    SbHkX11Ops ops = { .grab = mock_grab, .ungrab = mock_ungrab, .flush = mock_flush, .ctx = &mx };
+    SbHotkeyMgr mgr = { 0 };
+    assert(sb_hk_x11_register(&mgr, &ops, us, 1, 49, UI_MOD_OPT));
+    assert(!sb_hk_x11_register(&mgr, &ops, us, 100, 49, UI_MOD_OPT));
+    assert(sb_hk_x11_register(&mgr, &ops, us, 100, 14, ca_mods));
+    assert(!sb_hk_x11_register(&mgr, &ops, us, 100, 49, UI_MOD_OPT));
+    assert(mock_count_locks(&mx, (uint8_t)KC(KEY_SPACE), XCB_MOD_MASK_1) == 4u);
+    assert(mock_count_locks(&mx, (uint8_t)KC(KEY_E), ca) == 4u);
+    assert(sb_hk_x11_unregister(&mgr, &ops, 100));
+
+    // Paused during recording: Summon (id 1) still blocks id 100 from taking Alt+Space.
+    sb_hk_x11_set_recording(&mgr, &ops, us, true);
+    assert(mx.n == 0u);
+    assert(!sb_hk_x11_register(&mgr, &ops, us, 100, 49, UI_MOD_OPT));
+    assert(mx.n == 0u);
+    sb_hk_x11_set_recording(&mgr, &ops, us, false);
+    assert(!sb_hk_x11_unregister(&mgr, &ops, 100));
+    assert(mgr.slots[0].x11_grabbed && mock_count_locks(&mx, (uint8_t)KC(KEY_SPACE), XCB_MOD_MASK_1) == 4u);
+
+    uint32_t out_id = 0u;
+    xcb_key_press_event_t kp_sp = { .event = root, .detail = (uint8_t)KC(KEY_SPACE), .state = XCB_MOD_MASK_1 };
+    assert(sb_hk_x11_handle_key_press(&mgr, &kp_sp, root, false, &out_id) && out_id == 1u);
+    // Re-registering the same id with its own chord still succeeds.
+    assert(sb_hk_x11_register(&mgr, &ops, us, 1, 49, UI_MOD_OPT));
+    assert(mock_count_locks(&mx, (uint8_t)KC(KEY_SPACE), XCB_MOD_MASK_1) == 4u);
+
+    // Keymap-reload collision: on FR AZERTY, ';' (41) and '.' (47) share KEY_COMMA (levels 0/1);
+    // the second slot stays honestly ungrabbed so unregistering it cannot drop the first.
+    assert(sb_hk_x11_register(&mgr, &ops, us, 101, 41, ca_mods));
+    assert(sb_hk_x11_register(&mgr, &ops, us, 102, 47, ca_mods));
+    sb_hk_x11_regrab_ops(&mgr, &ops, fr);
+    int i101 = sb_hk_find_slot(&mgr, 101), i102 = sb_hk_find_slot(&mgr, 102);
+    assert(i101 >= 0 && i102 >= 0);
+    assert(mgr.slots[i101].x11_grabbed && !mgr.slots[i102].x11_grabbed);
+    assert(sb_hk_x11_unregister(&mgr, &ops, 102));
+    assert(mock_count_locks(&mx, mgr.slots[i101].kcs[0], ca) == 4u);
     sb_hk_x11_ungrab_all(&mgr, &ops);
     assert(mx.n == 0u);
 
@@ -655,6 +749,7 @@ int main(int argc, char **argv) {
     test_xdg_triggers();
     test_xkb_push_keycode_and_recorder_mods(ctx);
     test_x11_grabs_and_regrab(ctx);
+    test_x11_swap_regrab_and_same_client_conflict(ctx);
     test_portal_offline_and_parse();
     printf("hotkeys_linux_test: unit tests ok\n");
 

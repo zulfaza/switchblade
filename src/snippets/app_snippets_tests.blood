@@ -340,3 +340,107 @@ test "pin, enable, use counts and the Return choice work from the Snippets view"
         assert st.catalog.snippet_usage.items.len() == 0
     }
 }
+
+test "holding Ctrl+Backspace/Cmd+Backspace past empty search never deletes saved snippets or triggers destructive shortcuts" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for platform in [Platform.Linux, Platform.MacOS] {
+                let tag = if platform.is_linux() { "linux" } else { "mac" }
+                let tmp = "${std.sys.temp_dir()}/sb-snip-repeat-$tag-${std.sys.Process.pid()}"
+                let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = resolve_store_home("/Users/demo", tmp)
+                let raw = "SWITCHBLADE_SNIPPETS_V1\n;a\tExample A\t\tone\n;b\tExample B\t\ttwo\n"
+                assert save_snippets_tsv_raw(home, raw, .None)
+
+                let st = test_launcher(ViewMode.Snippets, false)
+                st.platform = platform
+                st.visible = true
+                st.home = home.clone()
+                st.catalog.snippets = load_snippet_store(home)
+                app_refilter_snippets(mut st, .None)
+                assert st.catalog.snippets.items.len() == 2
+
+                // Type "x", then hold Ctrl+Backspace (MOD_CMD) through two repeats.
+                app_handle_text(mut st, mut vs, host, 'x', 100)
+                assert st.query == "x"
+                app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, mods: MOD_CMD, a: KEY_BACKSPACE.to_i32(), b: 51, t_ns: 110 }, 110)
+                assert st.query == "" && st.catalog.snippets.items.len() == 2
+                app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, mods: MOD_CMD | MOD_REPEAT, a: KEY_BACKSPACE.to_i32(), b: 51, t_ns: 510 }, 510)
+                app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, mods: MOD_CMD | MOD_REPEAT, a: KEY_BACKSPACE.to_i32(), b: 51, t_ns: 550 }, 550)
+                assert st.catalog.snippets.items.len() == 2
+                assert load_snippet_store(home).items.len() == 2
+
+                // Same inside the Actions popover: clearing the filter on a held chord must not dispatch Delete Snippet.
+                app_open_actions(mut st, host)
+                assert st.overlay.actions.open
+                app_set_actions_query(mut st, host, "del")
+                app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD, 600)
+                assert st.overlay.actions.open && st.overlay.actions.query == ""
+                app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_CMD | MOD_REPEAT, 640)
+                assert st.overlay.actions.open && st.catalog.snippets.items.len() == 2
+                ActionsMenuState.close(mut st.overlay.actions)
+
+                // Plain Backspace still repeats through a multi-character query.
+                app_handle_text(mut st, mut vs, host, 'a', 700)
+                app_handle_text(mut st, mut vs, host, 'b', 701)
+                app_handle_text(mut st, mut vs, host, 'c', 702)
+                app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 710)
+                app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_REPEAT, 720)
+                app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, MOD_REPEAT, 730)
+                assert st.query == "" && st.catalog.snippets.items.len() == 2
+
+                // A fresh Ctrl+Backspace/Cmd+Backspace on empty search deletes only the selected snippet.
+                st.selected = 0
+                app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, mods: MOD_CMD, a: KEY_BACKSPACE.to_i32(), b: 51, t_ns: 800 }, 800)
+                assert st.catalog.snippets.items.len() == 1
+                assert load_snippet_store(home).items.len() == 1
+                app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, mods: MOD_CMD | MOD_REPEAT, a: KEY_BACKSPACE.to_i32(), b: 51, t_ns: 840 }, 840)
+                assert st.catalog.snippets.items.len() == 1
+                assert load_snippet_store(home).items.len() == 1
+
+                // Clipboard and Timers also ignore MOD_REPEAT on Linux and macOS.
+                let cs = test_launcher(ViewMode.Clipboard, true)
+                cs.platform = platform
+                cs.visible = true
+                cs.clipboard = ClipboardHistory.demo(1000)
+                app_refresh_results(mut cs, mut vs, host)
+                let c_before = cs.clipboard.items.len()
+                assert c_before >= 2
+                cs.selected = 0
+                app_handle_key(mut cs, mut vs, host, KEY_BACKSPACE, MOD_CMD | MOD_REPEAT, 900)
+                assert cs.clipboard.items.len() == c_before
+                app_handle_key(mut cs, mut vs, host, KEY_BACKSPACE, MOD_CMD, 910)
+                assert cs.clipboard.items.len() == c_before - 1
+
+                let ts = test_launcher(ViewMode.Timers, true)
+                ts.platform = platform
+                ts.visible = true
+                ts.live.timers = TimersState.demo(1000)
+                let t_before = ts.live.timers.items.len()
+                assert t_before >= 2
+                ts.live.timers.selected = 0
+                ts.selected = 0
+                app_handle_key(mut ts, mut vs, host, KEY_BACKSPACE, MOD_CMD | MOD_REPEAT, 920)
+                assert ts.live.timers.items.len() == t_before
+                app_handle_key(mut ts, mut vs, host, KEY_BACKSPACE, MOD_CMD, 930)
+                assert ts.live.timers.items.len() == t_before - 1
+
+                // Root Ctrl+Backspace (MOD_CTRL) hide chord ignores MOD_REPEAT without editing the query.
+                let rs = test_launcher(ViewMode.Root, true)
+                rs.platform = platform
+                rs.visible = true
+                rs.catalog.cat = CatalogIndex.demo()
+                app_commit_query_edit(mut rs, mut vs, host, ("safari", 6, 6))
+                assert rs.rows.len() > 0 && rs.rows[0].kind is DisplayRowKind.App
+                let uri = rs.rows[0].uri_key.clone()
+                app_handle_key(mut rs, mut vs, host, KEY_BACKSPACE, MOD_CTRL | MOD_REPEAT, 940)
+                assert !OverrideStore.is_hidden(rs.overrides, uri) && rs.query == "safari"
+                app_handle_key(mut rs, mut vs, host, KEY_BACKSPACE, MOD_CTRL, 950)
+                assert OverrideStore.is_hidden(rs.overrides, uri) && rs.query == "safari"
+            }
+        }
+    }
+}

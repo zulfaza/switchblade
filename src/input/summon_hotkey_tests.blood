@@ -2,7 +2,7 @@
 namespace switchblade
 
 /// Test-only `Input` layer that accepts only `MOD_CMD` + Space (`⌘Space` / `Ctrl+Space`).
-priv layer Input.SummonCmdOnly: Input {
+pub layer Input.SummonCmdOnly: Input {
     fn register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool { let _ = host; let _ = keycode; let _ = mods; let _ = hotkey_id; true }
     fn unregister_hotkey(host: HostHandle, hotkey_id: u64) { let _ = host; let _ = hotkey_id }
     fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool { let _ = host; keycode == KEYCODE_SPACE && mods == MOD_CMD }
@@ -573,5 +573,182 @@ test "non-ANSI layout summon hotkeys keep their recorded label and hardware keyc
         assert summon_label_key_ascii("⌥Space") == ' '
         assert summon_label_key_ascii("F13") == 0
         assert summon_label_key_ascii("⌘↵") == 0
+    }
+}
+
+/// Test-only `Store` layer whose config writes fail without touching disk.
+priv layer Store.FailConfigWrites: Store {
+    fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; false }
+    fn read_private(path: str) -> str { let _ = path; "" }
+    fn read_private_checked(path: str) -> ConfigRead { let _ = path; ConfigRead.Missing }
+    fn write_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
+    fn unlink(path: str) { let _ = path }
+}
+
+test "live ctl config summon_hotkey rolls back on failed save so retry persists (#696)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ctl_hk_696")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.platform = Platform.Windows
+            st.overrides.summon_hotkey = SummonHotkey.OptSpace
+            st.panel.active_summon_hotkey = SummonHotkey.OptSpace
+            st.panel.active_hotkey_registered = true
+            assert host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(st.overrides))
+            let f9 = SummonHotkey.Custom { mac_keycode: 101, mods: 0 }
+
+            // Failed save restores both the in-memory preference and the active registered shortcut.
+            provide { Store.FailConfigWrites } {
+                let fail = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"f9\""), 10)
+                assert !ctl_response_is_ok(fail) && fail.contains("failed to persist overrides")
+            }
+            assert st.overrides.summon_hotkey == SummonHotkey.OptSpace && st.panel.active_summon_hotkey == SummonHotkey.OptSpace && st.panel.active_hotkey_registered
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 20)), "value") == "alt+space"
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 25)), "summon_hotkey") == "alt+space"
+            assert load_override_store(home).summon_hotkey == SummonHotkey.OptSpace
+
+            // Rollback genuinely re-registers the previous chord: if the old chord is refused, registered flips false.
+            provide { Store.FailConfigWrites, Input.SummonCmdOnly } {
+                let fail_cmd = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"ctrl+space\""), 30)
+                assert !ctl_response_is_ok(fail_cmd) && fail_cmd.contains("failed to persist overrides")
+            }
+            assert st.overrides.summon_hotkey == SummonHotkey.OptSpace && st.panel.active_summon_hotkey == SummonHotkey.OptSpace && !st.panel.active_hotkey_registered
+
+            // Starting unbound and failing to save keeps the shortcut unbound rather than leaving F9 registered.
+            provide { Store.FailConfigWrites } {
+                let fail_unbound = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"f9\""), 35)
+                assert !ctl_response_is_ok(fail_unbound)
+            }
+            assert !st.panel.active_hotkey_registered && st.overrides.summon_hotkey == SummonHotkey.OptSpace
+            st.panel.active_hotkey_registered = true
+
+            // Retrying the same command once saving works applies and persists F9 with changed: true.
+            let retry = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"f9\""), 40)
+            assert ctl_response_is_ok(retry) && json_bool(cfg_test_data(retry), "changed", false)
+            assert json_str(cfg_test_data(retry), "value") == "f9"
+            assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9 && st.panel.active_hotkey_registered
+            assert load_override_store(home).summon_hotkey == f9
+
+            // Single-key reset also rolls back when persisting fails, then succeeds on retry.
+            let rst_req = ctl_req_json("config.reset", CtlConfigResetArgs { key: "summon_hotkey" })
+            provide { Store.FailConfigWrites } {
+                let fail_rst = ctl_dispatch_live(mut st, mut vs, host, rst_req, 50)
+                assert !ctl_response_is_ok(fail_rst) && fail_rst.contains("failed to persist overrides")
+            }
+            assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9
+            let ok_rst = ctl_dispatch_live(mut st, mut vs, host, rst_req, 60)
+            assert ctl_response_is_ok(ok_rst) && json_bool(cfg_test_data(ok_rst), "changed", false)
+            assert st.overrides.summon_hotkey == SummonHotkey.Auto && st.panel.active_summon_hotkey == SummonHotkey.OptSpace
+            assert load_override_store(home).summon_hotkey == SummonHotkey.Auto
+        }
+    }
+}
+
+test "live ctl config reset --all rejects summon hotkey conflicts and rolls back failed saves (#697)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let f9 = SummonHotkey.Custom { mac_keycode: 101, mods: 0 }
+            let rst_one = ctl_req_json("config.reset", CtlConfigResetArgs { key: "summon_hotkey" })
+            let rst_all = ctl_req_json("config.reset", CtlConfigResetArgs { all: true })
+            for platform in [Platform.Linux, Platform.Windows] {
+                let tmp = std.os.temp_dir("/tmp", "sb_ctl_hk_697")?
+                defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+                let home = resolve_store_home("/Users/demo", tmp)
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Root, false)
+                st.home = home.clone()
+                st.platform = platform
+                st.panel.system_dark = true
+                st.overrides = OverrideStore.decode_tsv("K\tf9\nH\tcmd:clipboard\t4\t49\t⌥Space\nZ\tlarge\n")
+                st.panel.active_summon_hotkey = f9
+                st.panel.active_hotkey_registered = true
+                st.panel.glass = GlassConfig.for_preset_in(GlassPreset.Obsidian, Theme.Dark)
+                assert host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(st.overrides))
+                assert host_write_config_text(home, "glass.tsv", GlassConfig.encode_tsv(st.panel.glass))
+
+                // Both single-key reset and reset --all surface the conflict without altering memory or disk.
+                let one = ctl_dispatch_live(mut st, mut vs, host, rst_one, 10)
+                assert !ctl_response_is_ok(one) && one.contains("summon hotkey conflicts with existing shortcut for cmd:clipboard")
+                let blocked = ctl_dispatch_live(mut st, mut vs, host, rst_all, 20)
+                assert !ctl_response_is_ok(blocked) && blocked.contains("summon hotkey conflicts with existing shortcut for cmd:clipboard")
+                assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9 && st.panel.active_hotkey_registered
+                assert st.overrides.ui_scale == "large" && st.panel.glass.preset == GlassPreset.Obsidian
+                assert OverrideStore.get_hotkey(st.overrides, "cmd:clipboard") is .Some
+                assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 30)), "value") == "f9"
+                assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 35)), "summon_hotkey") == "f9"
+                let disk_blocked = load_override_store(home)
+                assert disk_blocked.summon_hotkey == f9 && disk_blocked.ui_scale == "large"
+                assert OverrideStore.get_hotkey(disk_blocked, "cmd:clipboard") is .Some
+                assert GlassConfig.decode_tsv(host_read_config_text(home, "glass.tsv")).preset == GlassPreset.Obsidian
+
+                // With the conflict cleared, a failed overrides or glass write rolls back the summon hotkey.
+                assert OverrideStore.clear_hotkey(mut st.overrides, "cmd:clipboard")
+                assert host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(st.overrides))
+                provide { Store.FailConfigWrites } {
+                    let fail_ov = ctl_dispatch_live(mut st, mut vs, host, rst_all, 40)
+                    assert !ctl_response_is_ok(fail_ov) && fail_ov.contains("failed to persist overrides")
+                }
+                assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9
+                assert st.overrides.ui_scale == "large" && st.panel.glass.preset == GlassPreset.Obsidian
+
+                let glass_path = host_config_path(home, "glass.tsv")
+                std.sys.Fs.remove(glass_path)?
+                std.sys.Fs.make_dir_all(glass_path)?
+                let fail_g = ctl_dispatch_live(mut st, mut vs, host, rst_all, 50)
+                assert !ctl_response_is_ok(fail_g) && fail_g.contains("failed to persist glass config")
+                assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9
+                let disk_after_g = load_override_store(home)
+                assert disk_after_g.summon_hotkey == f9 && disk_after_g.ui_scale == "large"
+                std.os.remove_all(glass_path)?
+                assert host_write_config_text(home, "glass.tsv", GlassConfig.encode_tsv(st.panel.glass))
+
+                // Once free and writable, reset --all succeeds, saves auto, and activates Alt+Space.
+                let ok = ctl_dispatch_live(mut st, mut vs, host, rst_all, 60)
+                assert ctl_response_is_ok(ok) && json_bool(cfg_test_data(ok), "changed", false)
+                assert ok.contains("\"summon_hotkey\"")
+                assert st.overrides.summon_hotkey == SummonHotkey.Auto && st.panel.active_summon_hotkey == SummonHotkey.OptSpace
+                assert st.overrides.ui_scale == "default" && st.panel.glass.preset == GlassPreset.Dusk
+                assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 70)), "value") == "auto"
+                assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 75)), "summon_hotkey") == "alt+space"
+                let disk_ok = load_override_store(home)
+                assert disk_ok.summon_hotkey == SummonHotkey.Auto && disk_ok.ui_scale == "default"
+            }
+        }
+    }
+}
+
+test "hotkeys list writes chords that hotkeys set reads, and --replace clears each owner of the chord" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        for (platform, chord) in [(Platform.MacOS, "ctrl+opt+cmd+k"), (Platform.Linux, "super+ctrl+alt+k"), (Platform.Windows, "win+ctrl+alt+k")] {
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = platform
+            st.catalog.cmds = builtin_commands()
+            st.overrides = OverrideStore.new()
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:timers", 40, MOD_CTRL | MOD_ALT | MOD_CMD, "K")
+            assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hotkeys.list\"}", 10).contains("\"chord\":\"$chord\"")
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hotkeys.set\",\"item\":\"cmd:timers\",\"value\":\"$chord\"}", 20))
+            assert OverrideStore.get_hotkey(st.overrides, "cmd:timers") is .Some(hk) && hk.mac_keycode == 40 && hk.mods == (MOD_CTRL | MOD_ALT | MOD_CMD)
+        }
+
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.Windows
+        st.catalog.cmds = builtin_commands()
+        st.overrides = OverrideStore.new()
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:timers", KEYCODE_KEYPAD_ENTER, MOD_CTRL | MOD_ALT, "Enter")
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", KEYCODE_RETURN, MOD_CTRL | MOD_ALT, "Enter")
+        let listed = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hotkeys.list\"}", 30)
+        assert listed.contains("win+alt+return") && !listed.contains("custom:")
+        let set = "{\"op\":\"hotkeys.set\",\"item\":\"cmd:weather\",\"value\":\"win+alt+return\""
+        assert ctl_dispatch_live(mut st, mut vs, host, "$set}", 40).contains("--replace") && st.overrides.hotkeys.len() == 2
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$set,\"replace\":true}", 50))
+        assert st.overrides.hotkeys.len() == 1 && st.overrides.hotkeys[0].key == "cmd:weather"
     }
 }

@@ -319,6 +319,27 @@ static inline int sb_hk_free_slot(const SbHotkeyMgr *mgr) {
     return -1;
 }
 
+// True when another slot (id != exclude_id) shares any (keycode, xcb_mods) pair.
+// X11 silently replaces a same-client GrabKey on the same window instead of returning
+// BadAccess, so a later UngrabKey on either slot would drop the grab for both.
+// When `grabbed_only` is false, paused slots (during recording) also count as owners.
+static inline bool sb_hk_x11_has_conflict(const SbHotkeyMgr *mgr, uint32_t exclude_id,
+                                          const uint8_t *kcs, uint8_t n_kcs,
+                                          uint16_t xcb_mods, bool grabbed_only) {
+    if (!mgr) return false;
+    for (uint32_t i = 0u; i < SB_HK_MAX_SLOTS; i++) {
+        const SbHotkeySlot *sl = &mgr->slots[i];
+        if (!sl->used || sl->id == exclude_id || sl->xcb_mods != xcb_mods) continue;
+        if (grabbed_only && !sl->x11_grabbed) continue;
+        for (uint8_t a = 0u; a < sl->n_kcs; a++) {
+            for (uint8_t b = 0u; b < n_kcs; b++) {
+                if (sl->kcs[a] == kcs[b]) return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Register (or replace) an X11 global hotkey. Always performs the real checked grab even
 // while `mgr->recording` is true so the recorder detects BadAccess conflicts before closing;
 // firing stays suppressed while `recording` is true. Restores the prior binding on failure.
@@ -336,6 +357,9 @@ static inline bool sb_hk_x11_register(SbHotkeyMgr *mgr, const SbHkX11Ops *ops,
 
     uint32_t mods = (uint32_t)(mods_raw & SB_HK_MOD_MASK);
     uint16_t xcb_mods = sb_hk_mods_to_xcb(mods);
+    if (sb_hk_x11_has_conflict(mgr, (uint32_t)id, kcs, n_kcs, xcb_mods, false)) {
+        return false;
+    }
 
     SbHotkeySlot prev = { 0 };
     int slot_i = sb_hk_find_slot(mgr, (uint32_t)id);
@@ -404,7 +428,9 @@ static inline void sb_hk_x11_set_recording(SbHotkeyMgr *mgr, const SbHkX11Ops *o
                 xkb_keysym_t sym = sb_hk_keysym_for_mac_keycode(sl->mac_kc);
                 sl->n_kcs = sb_hk_find_x11_keycodes(map, sym, sl->kcs);
             }
-            sl->x11_grabbed = sb_hk_x11_grab_kcs(ops, sl->kcs, sl->n_kcs, sl->xcb_mods);
+            if (!sb_hk_x11_has_conflict(mgr, sl->id, sl->kcs, sl->n_kcs, sl->xcb_mods, true)) {
+                sl->x11_grabbed = sb_hk_x11_grab_kcs(ops, sl->kcs, sl->n_kcs, sl->xcb_mods);
+            }
         }
     }
     if (ops->flush) ops->flush(ops->ctx);
@@ -414,6 +440,9 @@ static inline void sb_hk_x11_regrab_ops(SbHotkeyMgr *mgr, const SbHkX11Ops *ops,
                                         struct xkb_keymap *map) {
     if (!mgr || !ops || !ops->grab || !ops->ungrab || !map) return;
     bool touched = false;
+    // Release every old grab before acquiring any new one so a layout change that
+    // swaps two bound keys (e.g. US A/Q -> FR A/Q) cannot ungrab an earlier slot's
+    // newly acquired keycode.
     for (uint32_t i = 0u; i < SB_HK_MAX_SLOTS; i++) {
         SbHotkeySlot *sl = &mgr->slots[i];
         if (!sl->used) continue;
@@ -424,7 +453,14 @@ static inline void sb_hk_x11_regrab_ops(SbHotkeyMgr *mgr, const SbHkX11Ops *ops,
         }
         xkb_keysym_t sym = sb_hk_keysym_for_mac_keycode(sl->mac_kc);
         sl->n_kcs = sb_hk_find_x11_keycodes(map, sym, sl->kcs);
-        if (!mgr->recording && sl->n_kcs > 0u) {
+    }
+    if (!mgr->recording) {
+        for (uint32_t i = 0u; i < SB_HK_MAX_SLOTS; i++) {
+            SbHotkeySlot *sl = &mgr->slots[i];
+            if (!sl->used || sl->n_kcs == 0u) continue;
+            if (sb_hk_x11_has_conflict(mgr, sl->id, sl->kcs, sl->n_kcs, sl->xcb_mods, true)) {
+                continue;
+            }
             sl->x11_grabbed = sb_hk_x11_grab_kcs(ops, sl->kcs, sl->n_kcs, sl->xcb_mods);
         }
     }

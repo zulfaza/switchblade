@@ -165,14 +165,19 @@ priv fn gif_anim_next_due(now_ns: u64, delay_ms: u32, done: bool, reduced_motion
     now_ns + step_ms * 1_000_000
 }
 
-/// Earliest wakeup (ms) needed for visible GIF playback, or `base` (zero extra wakeups) when
-/// hidden, outside GIF mode, in demo/headless mode, still, or under Reduce Motion.
+/// Earliest wakeup (ms) needed for visible GIF playback or a pending online search debounce,
+/// or `base` (zero extra wakeups) when hidden, outside GIF mode, in demo/headless mode, or idle.
 @budget(max_heap_allocs: 0)
 priv fn gif_anim_wait_ms(st: LauncherState, base: u64, now_ns: u64) -> u64 {
     if !st.visible || !(st.mode is ViewMode.Gif) || !st.is_live() { return base }
-    if st.live.gif.anim.pending_load { return std.num.min(base, 1) }
-    if st.panel.reduced_motion { return base }
     let best = base
+    let odue = st.live.gif.online.due_ns
+    if odue > 0 {
+        let d = if now_ns >= odue { 1 } else { (odue - now_ns + 999_999) / 1_000_000 }
+        best = std.num.min(best, d)
+    }
+    if st.live.gif.anim.pending_load { return std.num.min(best, 1) }
+    if st.panel.reduced_motion { return best }
     for i in 0..st.live.gif.anim.entries.len() {
         let due = st.live.gif.anim.entries[i].next_due_ns
         if due > 0 && !st.live.gif.anim.entries[i].decoder.done {
@@ -191,25 +196,33 @@ priv fn gif_paths_contains(paths: Vec<str>, target: str) -> bool {
     false
 }
 
-/// Collect up to `GIF_SLOT_COUNT` visible GIF paths, placing the selected tile first when visible.
+priv fn gif_hit_path(g: GifState, raw_ix: u64) -> str {
+    let local_n = g.items.len()
+    if raw_ix < local_n {
+        g.items[raw_ix].path.clone()
+    } else if raw_ix - local_n < g.online.items.len() {
+        g.online.items[raw_ix - local_n].path.clone()
+    } else {
+        ""
+    }
+}
+
+/// Collect up to `GIF_SLOT_COUNT` visible local or cached GIF paths, placing the selected tile first.
 priv fn gif_visible_paths(g: GifState, selected: u64, scroll_y: f32) -> Vec<str> {
     let out: Vec<str> = []
     let n = std.num.min(g.hits.len(), g.layout.tiles.len())
     if n == 0 { return out }
     let vp_h = LIST_BOTTOM - LIST_TOP
     if selected < n && gif_tile_visible(g.layout.tiles[selected], scroll_y, vp_h, 0.0) {
-        let ix = g.hits[selected]
-        if ix < g.items.len() { out.push(g.items[ix].path.clone()) }
+        let p = gif_hit_path(g, g.hits[selected])
+        if p.len() > 0 { out.push(p) }
     }
     for i in 0..n {
         if out.len() >= GIF_SLOT_COUNT { break () }
         if i == selected { continue }
         if gif_tile_visible(g.layout.tiles[i], scroll_y, vp_h, 0.0) {
-            let ix = g.hits[i]
-            if ix < g.items.len() {
-                let p = g.items[ix].path.clone()
-                if !gif_paths_contains(out, p) { out.push(p) }
-            }
+            let p = gif_hit_path(g, g.hits[i])
+            if p.len() > 0 && !gif_paths_contains(out, p) { out.push(p) }
         }
     }
     out
@@ -246,8 +259,9 @@ priv fn gif_anim_open_first(path: str, mut scratch: GifLzwScratch) -> Option<Gif
     if step is GifStepOutcome.Frame { .Some(dec) } else { .None }
 }
 
-/// Release all animated GIF resources when leaving `ViewMode.Gif`, hiding, reloading or shutting down.
-priv fn app_gif_leave(mut st: LauncherState, host: HostHandle) needs { Panel } {
+/// Release all animated GIF resources and cancel in-flight online requests on leave/hide/reload/shutdown.
+priv fn app_gif_leave(mut st: LauncherState, host: HostHandle) needs { Panel, Http } {
+    app_gif_online_cancel_all(mut st, host)
     if st.live.gif.anim.entries.len() > 0 || st.live.gif.anim.failed.len() > 0 ||
         st.live.gif.anim.upload_buf.len() > 0 || st.live.gif.anim.scratch.prefix.len() > 0 ||
         st.live.gif.anim.pending_load {
@@ -256,7 +270,7 @@ priv fn app_gif_leave(mut st: LauncherState, host: HostHandle) needs { Panel } {
 }
 
 /// Evict off-screen GIFs, load newly visible tiles (selected first) and advance due frames within budget.
-priv fn app_gif_anim_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Panel, std.sys.Fs, std.sys.Clock } {
+priv fn app_gif_anim_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Panel, Http, std.sys.Fs, std.sys.Clock } {
     if !st.visible || !(st.mode is ViewMode.Gif) || !st.is_live() {
         app_gif_leave(mut st, host)
         return ()

@@ -2,20 +2,13 @@
 namespace switchblade
 
 priv const PLUGIN_LIST_TOP: f32 = LIST_TOP + 8.0
-priv const PLUGIN_DETAIL_H: f32 = 344.0
 priv const PLUGIN_GRID_ROW_H: f32 = 88.0
 priv const PLUGIN_GRID_GAP: f32 = 8.0
 priv const PLUGIN_FORM_ROW_H: f32 = 56.0
 priv const PLUGIN_FORM_TOP: f32 = LIST_TOP + 10.0
 priv const PLUGIN_FORM_BOTTOM_PAD: f32 = 22.0
-priv const PLUGIN_DETAIL_LINE_H: f32 = 18.0
-priv const PLUGIN_DETAIL_MAX_LINES: u64 = 4096
-priv const PLUGIN_DETAIL_PAGE_STEP: i64 = 8
-priv const PLUGIN_META_W: f32 = 210.0
-
-priv fn plugin_detail_card_rect() -> ui.Rect {
-    ui.Rect { x: SPLIT_DETAIL_X, y: PLUGIN_LIST_TOP, w: SPLIT_DETAIL_W, h: PLUGIN_DETAIL_H }
-}
+/// Widest accessory beside a title: past this it is cut so the title keeps most of the row.
+priv const PLUGIN_ACCESSORY_MAX_W: f32 = 120.0
 
 /// List or grid-row viewport for `ViewMode.Plugin`.
 priv fn plugin_list_viewport(ps: PluginState) -> ListViewport {
@@ -77,28 +70,6 @@ priv fn plugin_form_ensure_visible(mut ps: PluginState, fv: plugin.FormView) {
     }
 }
 
-priv fn plugin_detail_body_rect(has_meta: bool) -> ui.Rect {
-    let body_h = LIST_BOTTOM - PLUGIN_LIST_TOP - 8.0
-    let body_w = if has_meta { PANEL_W - SPINE_X * 2.0 - PLUGIN_META_W - 16.0 } else { PANEL_W - SPINE_X * 2.0 }
-    ui.Rect { x: SPINE_X, y: PLUGIN_LIST_TOP + 4.0, w: body_w, h: body_h }
-}
-
-priv fn plugin_detail_visible_lines() -> u64 {
-    let body_h = LIST_BOTTOM - PLUGIN_LIST_TOP - 8.0
-    std.num.max(1, (body_h / PLUGIN_DETAIL_LINE_H).to_u64())
-}
-
-priv fn plugin_detail_wrap_lines(dv: plugin.DetailView) -> Vec<str> {
-    let body_r = plugin_detail_body_rect(dv.metadata.len() > 0)
-    let cols = std.num.max(24, (body_r.w / 7.2).to_u64())
-    clip_preview_lines(dv.markdown, PLUGIN_DETAIL_MAX_LINES, cols)
-}
-
-@budget(max_heap_allocs: 0)
-priv fn plugin_detail_max_scroll(line_count: u64, visible: u64) -> u64 {
-    if line_count > visible { line_count - visible } else { 0 }
-}
-
 /// Hit-test a list row, grid tile, or form field in `ViewMode.Plugin`.
 priv fn hit_test_plugin_row(ps: PluginState, scroll_y: f32, x: f32, y: f32) -> Option<u64> {
     if ps.last_trap is .Some || ps.error_msg.len() > 0 || ps.pending_confirm is .Some { return .None }
@@ -152,80 +123,51 @@ priv fn plugin_emit_title_header(mut vs: LauncherViewState, title: str, clip: ui
     view_text(mut vs, ui.Rect.new(MODE_SEARCH_X, 17.0, w, 22.0), clip, title, size: TYPE_HEADLINE, weight: 1, ink: Ink.Title)
 }
 
+/// One list row. In the split view a row with a subtitle carries its accessory on the subtitle's line,
+/// so the title keeps the whole width of the narrow column.
 priv fn plugin_emit_list_row(
     mut vs: LauncherViewState,
     ps: PluginState,
     it: plugin.ListItem,
     ry: f32,
-    right_x: f32,
+    right: f32,
+    split: bool,
     is_sel: bool,
     clip: ui.Rect,
-) {
+) needs { TextMeasure } {
     let sym = plugin_pick_symbol(it.icon, ps.symbol)
     let tint = plugin_pick_tint(it.tint, ps.tint)
     view_emit_ext_icon(mut vs, row_icon_rect(ry), clip, "", sym, tint, ExtIconOptions { selected: is_sel })
-    let acc_w: f32 = if it.accessory.len() > 0 {
-        std.num.clamp(it.accessory.len().to_f32() * 7.2 + 8.0, 24.0, 120.0)
+    let avail = right - ROW_TEXT_X
+    let quiet = if is_sel { Ink.Quiet } else { Ink.Faint }
+    let two_line = it.subtitle.len() > 0
+    let under = split && two_line
+    let acc_w = plugin_emit_accessory(mut vs, it, if under { ry + 18.0 } else { ry + ROW_H * 0.5 - 8.5 }, right, std.num.min(PLUGIN_ACCESSORY_MAX_W, avail * 0.4), quiet, clip)
+    let short_w = avail - (if acc_w > 0.0 { acc_w + 10.0 } else { 0.0 })
+    let title_w = if under { avail } else { short_w }
+    let state = if is_sel { State.Selected } else { State.Rest }
+    let ink = if is_sel { Ink.Title } else { Ink.Text }
+    if two_line {
+        view_ink_text(mut vs, ui.Rect.new(ROW_TEXT_X, ry + 1.5, title_w, 18.0), clip, view_fit_text(doc_label(it.title), title_w, TYPE_LABEL, 1), TYPE_LABEL, 1, 0, ink, state)
+        view_ink_text(mut vs, ui.Rect.new(ROW_TEXT_X, ry + 18.0, short_w, 16.0), clip, view_fit_text(doc_label(it.subtitle), short_w, TYPE_CHIP, 0), TYPE_CHIP, 0, 0, quiet, State.Rest)
     } else {
-        0.0
-    }
-    let gap: f32 = if acc_w > 0.0 { 10.0 } else { 0.0 }
-    let text_w = std.num.max(40.0, right_x - ROW_TEXT_X - acc_w - gap - 8.0)
-    let cy = ry + ROW_H * 0.5
-    if it.subtitle.len() > 0 {
-        view_ink_text(mut vs, ui.Rect { x: ROW_TEXT_X, y: ry + 1.0, w: text_w, h: 18.0 }, clip, it.title, TYPE_LABEL, 1, 0, if is_sel { Ink.Title } else { Ink.Text }, if is_sel { State.Selected } else { State.Rest })
-        view_ink_text(mut vs, ui.Rect { x: ROW_TEXT_X, y: ry + 19.0, w: text_w, h: 16.0 }, clip, it.subtitle, TYPE_CHIP, 0, 0, if is_sel { Ink.Quiet } else { Ink.Faint }, State.Rest)
-    } else {
-        view_ink_text(mut vs, ui.Rect { x: ROW_TEXT_X, y: cy - 10.0, w: text_w, h: 20.0 }, clip, it.title, TYPE_ROW, 0, 0, if is_sel { Ink.Title } else { Ink.Text }, if is_sel { State.Selected } else { State.Rest })
-    }
-    if acc_w > 0.0 {
-        view_ink_text(mut vs, ui.Rect { x: right_x - acc_w - 8.0, y: cy - 9.0, w: acc_w, h: 18.0 }, clip, it.accessory, TYPE_CHIP, 0, 2, if is_sel { Ink.Quiet } else { Ink.Faint }, State.Rest)
+        view_ink_text(mut vs, ui.Rect.new(ROW_TEXT_X, ry + ROW_H * 0.5 - 10.0, title_w, 20.0), clip, view_fit_text(doc_label(it.title), title_w, TYPE_ROW, 0), TYPE_ROW, 0, 0, ink, state)
     }
 }
 
-priv fn plugin_emit_md_lines(mut vs: LauncherViewState, rect: ui.Rect, lines: Vec<str>, start: u64, end: u64, clip: ui.Rect) {
-    let y = rect.y
-    let stop = std.num.min(end, lines.len())
-    for i: u64 in start..stop {
-        if y + PLUGIN_DETAIL_LINE_H > rect.bottom() { break () }
-        let line = lines[i]
-        if line.len() > 0 {
-            let is_heading = line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ")
-            let shown = if line.starts_with("### ") { line[4..line.len()].clone() }
-                else if line.starts_with("## ") { line[3..line.len()].clone() }
-                else if line.starts_with("# ") { line[2..line.len()].clone() }
-                else { line.clone() }
-            let ink = if is_heading { Ink.Title } else { Ink.Text }
-            let wt: u8 = if is_heading { 1 } else { 0 }
-            view_ink_text(mut vs, ui.Rect { x: rect.x, y, w: rect.w, h: PLUGIN_DETAIL_LINE_H }, clip, shown, TYPE_UI, wt, 0, ink, State.Rest)
-        }
-        y = y + PLUGIN_DETAIL_LINE_H
+/// Draw a row's right-aligned accessory (symbol then text) ending at `right`, and return its width.
+priv fn plugin_emit_accessory(mut vs: LauncherViewState, it: plugin.ListItem, y: f32, right: f32, max_w: f32, ink: Ink, clip: ui.Rect) -> f32 needs { TextMeasure } {
+    let icon_w: f32 = if ext_icon_known(it.accessory_icon) { 11.0 } else { 0.0 }
+    let gap: f32 = if icon_w > 0.0 && it.accessory.len() > 0 { 4.0 } else { 0.0 }
+    let shown = view_fit_text(doc_label(it.accessory), max_w - icon_w - gap, TYPE_CHIP, WEIGHT_TABULAR.to_u64())
+    let text_w = view_text_w(shown, TYPE_CHIP, WEIGHT_TABULAR.to_u64())
+    if shown.len() > 0 {
+        view_ink_text(mut vs, ui.Rect.new(right - text_w, y, text_w, 16.0), clip, shown, TYPE_CHIP, WEIGHT_TABULAR, 0, ink, State.Rest)
     }
-}
-
-priv fn plugin_emit_wrapped_md(mut vs: LauncherViewState, rect: ui.Rect, md: str, max_cols: u64, clip: ui.Rect) {
-    let max_lines = std.num.max(1, (rect.h / PLUGIN_DETAIL_LINE_H).to_u64())
-    let lines = clip_preview_lines(md, max_lines, max_cols)
-    plugin_emit_md_lines(mut vs, rect, lines, 0, lines.len(), clip)
-}
-
-priv fn plugin_emit_split_detail(mut vs: LauncherViewState, it: plugin.ListItem, full_clip: ui.Rect) {
-    let card = plugin_detail_card_rect()
-    view_fill(mut vs, card, full_clip, RADIUS_PILL, view_glass_themed(vs.th, GlassTone.Card))
-    let lx = card.x + 14.0
-    let w = card.w - 28.0
-    view_ink_text(mut vs, ui.Rect { x: lx, y: card.y + 14.0, w, h: 22.0 }, full_clip, it.title, TYPE_HEADLINE, 2, 0, Ink.Title, State.Selected)
-    let body_y = if it.subtitle.len() > 0 {
-        view_ink_text(mut vs, ui.Rect { x: lx, y: card.y + 38.0, w, h: 17.0 }, full_clip, it.subtitle, TYPE_CHIP, 0, 0, Ink.Quiet, State.Rest)
-        card.y + 62.0
-    } else {
-        card.y + 44.0
+    if icon_w > 0.0 {
+        view_emit_icon(mut vs, ui.Rect.new(right - text_w - gap - icon_w, y + 3.0, icon_w, icon_w), clip, it.accessory_icon, ICON_SF_SYMBOL, 1, 10.5, IconTint.Role { ink, state: State.Rest })
     }
-    if it.detail_md.len() > 0 && body_y + 18.0 < card.bottom() {
-        let body_r = ui.Rect { x: lx, y: body_y, w, h: card.bottom() - body_y - 12.0 }
-        let cols = std.num.max(20, (w / 7.2).to_u64())
-        plugin_emit_wrapped_md(mut vs, body_r, it.detail_md, cols, full_clip)
-    }
+    icon_w + gap + text_w
 }
 
 priv fn plugin_emit_empty(mut vs: LauncherViewState, empty: Option<plugin.EmptyState>, fallback_sym: str, headline: str, message: str, clip: ui.Rect) needs { TextMeasure } {
@@ -264,21 +206,21 @@ priv fn plugin_render_list(
         view_emit_split_frame(
             mut vs, vp, scroll_y, selected, glass, actions_open, full_clip,
             |mut rvs: LauncherViewState, row_i: u64, ry: f32, is_sel: bool, list_clip: ui.Rect| -> () {
-                plugin_emit_list_row(mut rvs, ps, ps.flat_items[row_i], ry, SPLIT_ROW_RIGHT, is_sel, list_clip)
+                plugin_emit_list_row(mut rvs, ps, ps.flat_items[row_i], ry, SPLIT_CONTENT_RIGHT, true, is_sel, list_clip)
             },
         )
         if selected < cnt {
-            plugin_emit_split_detail(mut vs, ps.flat_items[selected], full_clip)
+            plugin_emit_split_detail(mut vs, ps, ps.flat_items[selected], selected, full_clip)
         }
     } else {
         let vp = plugin_list_viewport(ps)
         let list_clip = vp.ink_clip(vs, scroll_y, PANEL_W)
-        let right_x = PANEL_W - ROW_PILL_X
+        let right = PANEL_W - ROW_PILL_X - PAD_INNER
         for row_i: u64 in vp.first_painted_row(scroll_y, list_clip)..vp.end_row(scroll_y) {
             let ry = vp.row_y(scroll_y, row_i)
             let is_sel = row_i == selected
             view_emit_row_frame(mut vs, glass, ry, list_clip, row: row_i, selected: is_sel, actions_open: actions_open, w: ROW_PILL_W)
-            plugin_emit_list_row(mut vs, ps, ps.flat_items[row_i], ry, right_x, is_sel, list_clip)
+            plugin_emit_list_row(mut vs, ps, ps.flat_items[row_i], ry, right, false, is_sel, list_clip)
         }
         view_emit_list_scrollbar(mut vs, vp, PANEL_W - SCROLLBAR_X_INSET, scroll_y, vs.sb_alpha, full_clip)
     }
@@ -340,31 +282,7 @@ priv fn plugin_render_detail(mut vs: LauncherViewState, ps: PluginState, dv: plu
         view_emit_empty_state(mut vs, EmptyState { symbol: plugin_pick_symbol(ps.symbol, EXT_DEFAULT_SYMBOL), headline: "Loading…", message: "" }, full_clip)
         return ()
     }
-    let has_meta = dv.metadata.len() > 0
-    let body_r = plugin_detail_body_rect(has_meta)
-    let lines = plugin_detail_wrap_lines(dv)
-    let vis = plugin_detail_visible_lines()
-    let total = lines.len()
-    let max_s = plugin_detail_max_scroll(total, vis)
-    let start = std.num.min(ps.detail_scroll, max_s)
-    let end = std.num.min(total, start + vis)
-    plugin_emit_md_lines(mut vs, body_r, lines, start, end, full_clip)
-    if total > vis {
-        let track_x = if has_meta { body_r.right() + 2.0 } else { PANEL_W - SCROLLBAR_X_INSET }
-        let alpha = std.num.max(vs.sb_alpha, 0.45)
-        view_emit_overlay_scrollbar(mut vs, track_x, body_r.y, body_r.h, start.to_f32(), max_s.to_f32(), vis.to_f32() / total.to_f32(), alpha, full_clip)
-    }
-    if has_meta {
-        let mx = PANEL_W - SPINE_X - PLUGIN_META_W
-        view_rule(mut vs, ui.Rect { x: mx - 10.0, y: PLUGIN_LIST_TOP, w: RULE_W, h: body_r.h }, full_clip, view_glass_themed(vs.th, GlassTone.Hairline))
-        let y = PLUGIN_LIST_TOP + 4.0
-        for row in dv.metadata {
-            if y + 32.0 > LIST_BOTTOM { break () }
-            view_ink_text(mut vs, ui.Rect { x: mx, y, w: PLUGIN_META_W, h: 15.0 }, full_clip, row.label, TYPE_MICRO, 1, 0, Ink.Faint, State.Rest)
-            view_ink_text(mut vs, ui.Rect { x: mx, y: y + 15.0, w: PLUGIN_META_W, h: 17.0 }, full_clip, row.value, TYPE_UI, 0, 0, Ink.Text, State.Rest)
-            y = y + 34.0
-        }
-    }
+    plugin_emit_full_detail(mut vs, ps, dv, hdr, full_clip)
 }
 
 priv fn plugin_render_form(mut vs: LauncherViewState, ps: PluginState, fv: plugin.FormView, full_clip: ui.Rect) {
@@ -454,6 +372,7 @@ priv fn render_plugin_view(
     let sym = plugin_pick_symbol(ps.symbol, EXT_DEFAULT_SYMBOL)
     let sopts = SearchInputOptions { sel_all: options.query_sel_all, hide_caret: actions.open }
     let hints: Vec<FooterHint> = []
+    plugin_pane_begin(mut vs)
 
     if ps.last_trap is .Some(trap) {
         plugin_emit_title_header(mut vs, title, full_clip)
@@ -513,6 +432,16 @@ priv fn render_plugin_view(
     view_emit_footer(mut vs, FooterLeft { symbol: sym, label: title }, toast, hints, full_clip)
 }
 
+/// Each link drawn in the detail pane, one element per wrapped line.
+priv fn ui_emit_plugin_links(vs: LauncherViewState, parent: str, hide: bool, mut els: Vec<UiElement>) {
+    let n: u64 = 0
+    for hit in vs.plugin_pane.links {
+        if hit.label.len() == 0 { continue }
+        els.push(UiElement { ref_id: "plugin:link:$n", parent_ref: parent.clone(), role: UiRole.Button, label: if hide { REDACTED_CLIP } else { hit.label.clone() }, rect: hit.rect, hovered: view_hovered(vs, hit.rect) })
+        n += 1
+    }
+}
+
 /// Emit semantic `UiElement`s for `ViewMode.Plugin` (never exposing `form_secrets`).
 priv fn ui_emit_plugin(st: LauncherState, vs: LauncherViewState, crisp_vp: ui.Rect, redact: bool, mut els: Vec<UiElement>) {
     let ps = st.live.plugin
@@ -544,7 +473,8 @@ priv fn ui_emit_plugin(st: LauncherState, vs: LauncherViewState, crisp_vp: ui.Re
                     els.push(UiElement.list_row(i, lbl, rect, crisp_vp, i == st.selected, vs.hover_row, subtitle: sub))
                 }
                 if lv.show_detail && st.selected < ps.flat_items.len() {
-                    els.push(UiElement { ref_id: "plugin:detail_card", role: UiRole.Widget, label: "Detail", rect: plugin_detail_card_rect(), interactive_override: .Some(false) })
+                    els.push(UiElement { ref_id: "plugin:detail_card", role: UiRole.Widget, label: "Detail", rect: plugin_split_pane_rect(), interactive_override: .Some(false) })
+                    ui_emit_plugin_links(vs, "plugin:detail_card", hide, mut els)
                 }
             }
         }
@@ -573,6 +503,7 @@ priv fn ui_emit_plugin(st: LauncherState, vs: LauncherViewState, crisp_vp: ui.Re
         .Detail(dv) => {
             let lbl = if hide { REDACTED_CLIP } else if dv.title.len() > 0 { dv.title.clone() } else { "Detail" }
             els.push(UiElement { ref_id: "plugin:detail", role: UiRole.Widget, label: lbl, rect: crisp_vp, interactive_override: .Some(false) })
+            ui_emit_plugin_links(vs, "plugin:detail", hide, mut els)
         }
         .None | .Inline(_) | .Widget(_) | .MenuBar(_) => {
             els.push(UiElement { ref_id: "empty:plugin", role: UiRole.EmptyState, label: "No plugin open", subtitle: "Run a plugin command from Search.", rect: crisp_vp })

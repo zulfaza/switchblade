@@ -786,26 +786,70 @@ static void clip_put_rich_locked(uint64_t fmt, const uint8_t *data, uint64_t len
     GlobalFree(h);
 }
 
+// CF_UNICODETEXT requires CRLF line endings; expand bare LF bytes to CRLF without
+// doubling existing CRLF pairs. Returns NULL with *failed == false when no bare LF
+// is present so the caller can reuse `text` without allocating.
+static uint8_t *clip_normalize_crlf_utf8(const uint8_t *text, size_t text_len,
+                                         size_t *out_len, bool *failed) {
+    *out_len = 0u;
+    *failed = false;
+    size_t extra = 0u;
+    for (size_t i = 0u; i < text_len; i++) {
+        if (text[i] == '\n' && (i == 0u || text[i - 1u] != '\r')) extra++;
+    }
+    if (extra == 0u) return NULL;
+    if (extra > (size_t)INT32_MAX - text_len) {
+        *failed = true;
+        return NULL;
+    }
+    size_t total = text_len + extra;
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) {
+        *failed = true;
+        return NULL;
+    }
+    size_t o = 0u;
+    for (size_t i = 0u; i < text_len; i++) {
+        if (text[i] == '\n' && (i == 0u || text[i - 1u] != '\r')) buf[o++] = '\r';
+        buf[o++] = text[i];
+    }
+    *out_len = o;
+    return buf;
+}
+
 static uint64_t clip_write_text_internal(HWND owner, const uint8_t *text, uint64_t text_len, bool secret,
                                          const uint8_t *rtf, uint64_t rtf_len,
                                          const uint8_t *html, uint64_t html_len) {
     if (!text || text_len == 0u || text_len > CLIP_TEXT_CAP) return 0u;
-    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)text_len, NULL, 0);
-    if (need <= 0) return 0u;
-    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, ((size_t)need + 1u) * sizeof(wchar_t));
+    size_t norm_len = 0u;
+    bool norm_failed = false;
+    uint8_t *norm = clip_normalize_crlf_utf8(text, (size_t)text_len, &norm_len, &norm_failed);
+    if (norm_failed) return 0u;
+    const uint8_t *src = norm ? norm : text;
+    size_t src_len = norm ? norm_len : (size_t)text_len;
+
+    int need = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)src, (int)src_len, NULL, 0);
+    HGLOBAL h = NULL;
+    if (need > 0) {
+        h = GlobalAlloc(GMEM_MOVEABLE, ((size_t)need + 1u) * sizeof(wchar_t));
+        if (h) {
+            wchar_t *w = (wchar_t *)GlobalLock(h);
+            if (!w || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)src, (int)src_len, w, need) != need) {
+                if (w) GlobalUnlock(h);
+                GlobalFree(h);
+                h = NULL;
+            } else {
+                w[need] = 0;
+                GlobalUnlock(h);
+            }
+        }
+    }
+    uint64_t hash = h ? clip_fnv1a_bytes(src, src_len) : 0u;
+    if (norm) {
+        if (secret) SecureZeroMemory(norm, norm_len);
+        free(norm);
+    }
     if (!h) return 0u;
-    wchar_t *w = (wchar_t *)GlobalLock(h);
-    if (!w) {
-        GlobalFree(h);
-        return 0u;
-    }
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)text_len, w, need) != need) {
-        GlobalUnlock(h);
-        GlobalFree(h);
-        return 0u;
-    }
-    w[need] = 0;
-    GlobalUnlock(h);
 
     if (!clip_open_clipboard(owner)) {
         GlobalFree(h);
@@ -826,8 +870,6 @@ static uint64_t clip_write_text_internal(HWND owner, const uint8_t *text, uint64
     uint64_t seq = GetClipboardSequenceNumber();
     CloseClipboard();
     if (!ok) return 0u;
-
-    uint64_t hash = clip_fnv1a_bytes(text, (size_t)text_len);
     AcquireSRWLockExclusive(&g_clip_lock);
     g_last_text_hash = hash;
     g_seen_seq = seq;

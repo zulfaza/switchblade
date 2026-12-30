@@ -779,6 +779,45 @@ int main(void) {
         g_fake_items = nil;
         g_last_written_item = nil;
 
+        // 20. #653: clipboard_poll never floors an oversized multi-byte copy down to cap.
+        {
+            const size_t max_bytes = 262144u;
+            const size_t poll_cap = max_bytes + 5u;
+            uint8_t *big = (uint8_t *)malloc(poll_cap);
+            assert(big != NULL);
+            NSString *exact = [@"" stringByPaddingToLength:max_bytes withString:@"a" startingAtIndex:0];
+
+            g_fake_concealed = false;
+            g_fake_extra_types = nil;
+            g_fake_text = exact;
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, max_bytes + 1u) == max_bytes);
+
+            // 262,144 'a' + U+00E9 (262,146 UTF-8 bytes) exceeds cap=262,145: rejected, not floored
+            // to 262,144, and marked seen so a paired PNG is not captured instead.
+            g_fake_text = [exact stringByAppendingString:@"\u00e9"];
+            g_fake_extra_types = @[NSPasteboardTypePNG];
+            g_fake_image_save_ret = 4u;
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, max_bytes + 1u) == 0u);
+            assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)".", 1u, buf, sizeof(buf)) == 0u);
+            g_fake_extra_types = nil;
+            g_fake_image_save_ret = 0u;
+
+            // With CLIP_POLL_CAP (262,149), 262,146 bytes surface (> 262,144) and 262,150 returns 0.
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, poll_cap) == max_bytes + 2u);
+            g_fake_text = [exact stringByAppendingString:@"123456"];
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, poll_cap) == 0u);
+
+            // Follow-up short copy still records.
+            g_fake_text = @"ok";
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, poll_cap) == 2u && memcmp(big, "ok", 2u) == 0);
+            free(big);
+        }
+
         atomic_store(&g_desktop, NULL);
         free(d);
         printf("clip_watch_mac_test: ok\n");

@@ -11,6 +11,8 @@ pub struct GifState {
     pub hits: Vec<u64> = []
     pub layout: GifMasonryLayout = GifMasonryLayout {}
     pub anim: GifAnimPool = GifAnimPool {}
+    pub filter: GifFilter = GifFilter.All
+    pub online: GifOnlineState = GifOnlineState {}
     pub loaded: bool = false
     pub root: str = ""
     pub repo_layout: bool = false
@@ -29,8 +31,22 @@ pub struct GifState {
     pub scenario: str = ""
 }
 
+/// Item at display index `hit_idx` (local library items first, then online results).
+pub fn GifState.item_at(g: GifState, hit_idx: u64) -> Option<GifItem> {
+    if hit_idx >= g.hits.len() { return .None }
+    let raw = g.hits[hit_idx]
+    let local_n = g.items.len()
+    if raw < local_n {
+        .Some(g.items[raw].clone())
+    } else if raw - local_n < g.online.items.len() {
+        .Some(g.online.items[raw - local_n].clone())
+    } else {
+        .None
+    }
+}
+
 pub fn GifState.selected_item(g: GifState, selected: u64) -> Option<GifItem> {
-    if selected < g.hits.len() && g.hits[selected] < g.items.len() { .Some(g.items[g.hits[selected]].clone()) } else { .None }
+    GifState.item_at(g, selected)
 }
 
 /// The library folder: the configured one (with `~` expanded) or `~/.config/switchblade/gifs`.
@@ -197,16 +213,6 @@ priv fn gif_opt_request_eq(a: Option<GifRequest>, b: Option<GifRequest>) -> bool
 // Panel
 // ---------------------------------------------------------------------------------------------
 
-priv const GIF_LAB_OFF_TOAST: str = "GIF Mode is a Lab — turn it on in Settings › Labs"
-
-/// GIF mode is a Lab: while Settings › Labs › GIF Mode is off, entering it (its command, a bound
-/// `cmd:gif` hotkey, `--mode gif`, `ctl mode gif`) keeps the current view and says where to turn it on.
-priv fn app_gif_lab_blocks(mut st: LauncherState, next_mode: ViewMode) -> bool needs { std.sys.Clock } {
-    if !(next_mode is ViewMode.Gif) || st.overrides.labs_gif_mode { return false }
-    app_refuse(mut st, GIF_LAB_OFF_TOAST, std.sys.Clock.now())
-    true
-}
-
 /// Entering GIF mode: a live library is (re)listed on the next tick, where file access is held.
 priv fn app_gif_on_enter(mut st: LauncherState) {
     if st.is_live() {
@@ -240,6 +246,22 @@ priv fn app_gif_proof(mut st: LauncherState, card: str) {
 
 priv const GIF_DEMO_POST: str = "{\"code\":200,\"tweet\":{\"media\":{\"all\":[{\"type\":\"gif\",\"url\":\"https://video.twimg.com/tweet_video/demo.mp4\"},{\"type\":\"video\",\"url\":\"https://video.twimg.com/ext_tw_video/demo2.mp4\"}]}}}"
 
+/// Recompute `g.hits` and the 4-column masonry layout from `g.filter`, local `items`, and `online.items`.
+priv fn app_gif_rebuild_hits(mut g: GifState, query: str) {
+    if g.request is .Some {
+        g.hits = []
+        g.layout = GifMasonryLayout {}
+        return ()
+    }
+    let hits: Vec<u64> = if g.filter is GifFilter.Online { [] } else { gif_library_filter(g.items, query) }
+    if gif_online_matches(g, query) {
+        let base = g.items.len()
+        for j in 0..g.online.items.len() { hits.push(base + j) }
+    }
+    g.layout = gif_build_layout(g.items, g.online.items, hits)
+    g.hits = hits
+}
+
 priv fn app_gif_rebuild(mut st: LauncherState) {
     let user_home = st_user_home(st)
     st.live.gif.user_home = user_home.clone()
@@ -253,8 +275,27 @@ priv fn app_gif_rebuild(mut st: LauncherState) {
         }
         if !matches_job { st.live.gif.job = GifJob {} }
     }
-    st.live.gif.hits = if st.live.gif.request is .Some { [] } else { gif_library_filter(st.live.gif.items, st.query) }
-    st.live.gif.layout = gif_build_layout(st.live.gif.items, st.live.gif.hits)
+    app_gif_rebuild_hits(mut st.live.gif, st.query)
+}
+
+/// Rebuild GIF mode after a query edit, cancelling any pending download-then-paste/copy/save.
+priv fn app_gif_on_query(mut st: LauncherState, host: HostHandle) needs { Http } {
+    if st.live.gif.online.last_query != st.query {
+        st.live.gif.online.last_query = st.query.clone()
+        let _ = app_gif_cancel_pending_action(mut st, host)
+    }
+    app_gif_rebuild(mut st)
+}
+
+/// Switch the `All | Library | Online` header filter pill.
+priv fn app_gif_set_filter(mut st: LauncherState, host: HostHandle, next: GifFilter) needs { Http } {
+    if st.live.gif.filter == next { return () }
+    let _ = app_gif_cancel_pending_action(mut st, host)
+    st.live.gif.filter = next
+    app_gif_rebuild_hits(mut st.live.gif, st.query)
+    st.selected = 0
+    st.scroll_y = 0.0
+    st.dirty = true
 }
 
 /// List a live library the first frame GIF mode shows (or after Reload), and resolve unquoted
@@ -272,8 +313,7 @@ priv fn app_gif_tick(mut st: LauncherState) needs { std.sys.Fs } {
         let resolved = gif_request_for(st.query, user_home)
         if !gif_opt_request_eq(resolved, st.live.gif.request) {
             st.live.gif.request = resolved
-            st.live.gif.hits = if st.live.gif.request is .Some { [] } else { gif_library_filter(st.live.gif.items, st.query) }
-            st.live.gif.layout = gif_build_layout(st.live.gif.items, st.live.gif.hits)
+            app_gif_rebuild_hits(mut st.live.gif, st.query)
             st.dirty = true
         }
     }
@@ -320,7 +360,7 @@ priv fn app_gif_convert(mut st: LauncherState, host: HostHandle, now_ns: u64) ne
 
 priv fn app_gif_imported(mut st: LauncherState, host: HostHandle, done_req: GifRequest, dest: str, err: str, detail: str, now_ns: u64) needs { Clipboard, std.sys.Fs } {
     if dest.len() == 0 {
-        app_set_toast(mut st, err, now_ns)
+        app_refuse(mut st, err, now_ns)
         return ()
     }
     let copied = host_write_clipboard_file(host, dest)
@@ -333,14 +373,13 @@ priv fn app_gif_imported(mut st: LauncherState, host: HostHandle, done_req: GifR
         if same_req {
             app_set_query_plain(mut st, "")
             app_gif_rebuild(mut st)
-            st.selected = for i: u64 in 0..st.live.gif.hits.len() { if st.live.gif.items[st.live.gif.hits[i]].path == dest { break i } } else { 0 }
+            st.selected = for i: u64 in 0..st.live.gif.hits.len() { if gif_hit_path(st.live.gif, st.live.gif.hits[i]) == dest { break i } } else { 0 }
         } else {
             app_gif_rebuild(mut st)
             if st.is_live() {
                 st.live.gif.request = cur_req
                 st.live.gif.resolved_query = st.query.clone()
-                st.live.gif.hits = if st.live.gif.request is .Some { [] } else { gif_library_filter(st.live.gif.items, st.query) }
-                st.live.gif.layout = gif_build_layout(st.live.gif.items, st.live.gif.hits)
+                app_gif_rebuild_hits(mut st.live.gif, st.query)
             }
             st.selected = gif_restore_selection(st.live.gif, st.selected, prev_path)
         }
@@ -379,6 +418,26 @@ priv fn app_gif_result(mut st: LauncherState, host: HostHandle, res: ScriptRunRe
     true
 }
 
+/// Copy shortcut (`⌘C` / `⌘⇧C`) for the currently selected GIF.
+priv fn gif_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowActionKind> {
+    if st.live.gif.request is .Some { return .None }
+    let it = GifState.selected_item(st.live.gif, st.selected) ?? return .None
+    if !shift { .Some(RowActionKind.CopyFile) }
+    else if it.is_online() { .Some(RowActionKind.CopyUrl) }
+    else { .Some(RowActionKind.CopyPath) }
+}
+
+/// Seed `gif.tsv` with mode `0600` when missing/empty, then open it in the default editor.
+priv fn app_gif_edit_config(home: str) needs { AppServices, std.sys.Fs } {
+    if home.len() == 0 { return () }
+    match host_read_config(home, GIF_CONFIG_FILE) {
+        ConfigRead.Missing => { let _ = host_write_private_config(home, GIF_CONFIG_FILE, GIF_CONFIG_SEED) }
+        ConfigRead.Text { text } => if text.len() == 0 { let _ = host_write_private_config(home, GIF_CONFIG_FILE, GIF_CONFIG_SEED) }
+        ConfigRead.Failed => ()
+    }
+    open_in_editor(host_config_path(home, GIF_CONFIG_FILE))
+}
+
 priv fn build_gif_actions(st: LauncherState) -> Vec<RowAction> {
     let out: Vec<RowAction> = []
     if st.live.gif.request is .Some(req) {
@@ -386,12 +445,17 @@ priv fn build_gif_actions(st: LauncherState) -> Vec<RowAction> {
     } else if GifState.selected_item(st.live.gif, st.selected) is .Some(it) {
         out.push(act_make(RowActionKind.PasteFile, "Paste GIF", "doc.on.clipboard", "↵"))
         out.push(act_make(RowActionKind.CopyFile, "Copy GIF", "doc.on.doc", "⌘↵"))
-        out.push(act_make(RowActionKind.CopyPath, "Copy Path", "link", "⌘⇧C"))
-        if it.source.starts_with("https://") { out.push(act_make(RowActionKind.CopyUrl, "Copy Source Link", "link", "")) }
-        out.push(act_make(RowActionKind.RevealInFinder, if st.platform.is_macos() { "Show in Finder" } else { "Show in Folder" }, "folder", "⌘⇧↵"))
+        if it.is_online() {
+            out.push(act_make(RowActionKind.CopyUrl, "Copy Link", "link", "⌘⇧C"))
+            out.push(act_make(RowActionKind.GifSaveToLibrary, "Save to Library", "square.and.arrow.down", "⌘S"))
+        } else {
+            out.push(act_make(RowActionKind.CopyPath, "Copy Path", "link", "⌘⇧C"))
+            if it.source.starts_with("https://") { out.push(act_make(RowActionKind.CopyUrl, "Copy Source Link", "link", "")) }
+            out.push(act_make(RowActionKind.RevealInFinder, if st.platform.is_macos() { "Show in Finder" } else { "Show in Folder" }, "folder", "⌘⇧↵"))
+        }
     }
     act_push_refresh(mut out, RowActionKind.GifRefresh, "Reload Library")
-    out.push(act_make(RowActionKind.OpenInEditor, "Edit GIF Settings", "gearshape", ""))
+    out.push(act_make(RowActionKind.OpenInEditor, "Configure Online GIFs", "gearshape", ""))
     out
 }
 
@@ -400,7 +464,7 @@ priv fn gif_restore_selection(g: GifState, prev_sel: u64, prev_path: str) -> u64
     if n == 0 { return 0 }
     if prev_path.len() > 0 {
         for i: u64 in 0..n {
-            if g.items[g.hits[i]].path == prev_path { return i }
+            if gif_hit_path(g, g.hits[i]) == prev_path { return i }
         }
     }
     std.num.min(prev_sel, n - 1)
@@ -413,6 +477,7 @@ priv fn app_gif_action(mut st: LauncherState, host: HostHandle, kind: RowActionK
         RowActionKind.GifRefresh => {
             let prev_path = if GifState.selected_item(st.live.gif, st.selected) is .Some(it) { it.path.clone() } else { "" }
             app_gif_leave(mut st, host)
+            app_gif_online_reset(mut st, host)
             st.live.gif.loaded = false
             app_gif_on_enter(mut st)
             app_gif_rebuild(mut st)
@@ -425,7 +490,7 @@ priv fn app_gif_action(mut st: LauncherState, host: HostHandle, kind: RowActionK
             if !st.is_live() { app_refuse(mut st, "Editing disabled in demo", now_ns); return () }
             st.panel.reset_to_root_on_show = true
             app_hide(mut st, host)
-            host_edit_config_file(st.home, GIF_CONFIG_FILE, GIF_CONFIG_SEED)
+            app_gif_edit_config(st.home)
             return ()
         }
         _ => ()
@@ -434,7 +499,25 @@ priv fn app_gif_action(mut st: LauncherState, host: HostHandle, kind: RowActionK
         if kind is RowActionKind.PasteFile | RowActionKind.CopyFile | RowActionKind.CopyResult { app_gif_convert(mut st, host, now_ns) }
         return ()
     }
-    let it = GifState.selected_item(st.live.gif, st.selected) ?? return ()
+    let it = match GifState.selected_item(st.live.gif, st.selected) {
+        .Some(v) => v
+        .None => {
+            if kind is RowActionKind.PasteFile && st.live.gif.filter is GifFilter.Online && !st.live.gif.config.online_ready() {
+                app_gif_action(mut st, host, RowActionKind.OpenInEditor, now_ns)
+            }
+            return ()
+        }
+    }
+    if it.is_online() {
+        match kind {
+            RowActionKind.PasteFile => app_gif_run_online_action(mut st, host, GifPendingActionKind.Paste, it, now_ns)
+            RowActionKind.CopyFile | RowActionKind.CopyResult => app_gif_run_online_action(mut st, host, GifPendingActionKind.Copy, it, now_ns)
+            RowActionKind.GifSaveToLibrary => app_gif_run_online_action(mut st, host, GifPendingActionKind.Save, it, now_ns)
+            RowActionKind.CopyUrl => app_copy_to_clipboard(mut st, host, it.link_url(), "Copied link", now_ns)
+            _ => ()
+        }
+        return ()
+    }
     match kind {
         RowActionKind.PasteFile => {
             if !app_paste_back_files(mut st, host, [it.path.clone()], it.name, now_ns) { app_refuse(mut st, "Couldn’t paste ${it.name}", now_ns) }
@@ -453,6 +536,8 @@ priv fn app_gif_action(mut st: LauncherState, host: HostHandle, kind: RowActionK
 priv fn app_gif_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if mods.only_cmd() && key == 'r' {
         app_gif_action(mut st, host, RowActionKind.GifRefresh, now_ns)
+    } else if mods.only_cmd() && key == 's' {
+        app_gif_action(mut st, host, RowActionKind.GifSaveToLibrary, now_ns)
     } else if key == KEY_RETURN && mods.cmd && mods.shift && !mods.alt && !mods.ctrl {
         app_gif_action(mut st, host, RowActionKind.RevealInFinder, now_ns)
     } else if key == KEY_RETURN && mods.only_cmd() {
@@ -464,6 +549,7 @@ priv fn app_gif_handle_key(mut st: LauncherState, mut vs: LauncherViewState, hos
         let next = gif_nav_step(st.live.gif.layout, st.selected, lv.h, key, mods, st.platform)
         if next != st.selected && next < st.live.gif.layout.tiles.len() {
             let _ = app_clear_system_confirm(mut st)
+            let _ = app_gif_cancel_pending_action(mut st, host)
             st.selected = next
             let new_sy = gif_reveal_tile(lv, st.scroll_y, st.live.gif.layout.tiles[next])
             if (new_sy - st.scroll_y).abs() > 0.1 { st.input.scroll_last_ns = now_ns }
@@ -475,9 +561,12 @@ priv fn app_gif_handle_key(mut st: LauncherState, mut vs: LauncherViewState, hos
 }
 
 priv fn app_gif_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if hit_test_footer_actions(px, py) {
+    if hit_test_gif_filter_pill(px, py) is .Some(f) {
+        app_gif_set_filter(mut st, host, f)
+    } else if hit_test_footer_actions(px, py) {
         app_open_actions(mut st, host)
     } else if hit_test_gif_tile(px, py, st.scroll_y, st.live.gif.layout) is .Some(i) {
+        if i != st.selected { let _ = app_gif_cancel_pending_action(mut st, host) }
         st.selected = i
         app_gif_action(mut st, host, RowActionKind.PasteFile, now_ns)
     }

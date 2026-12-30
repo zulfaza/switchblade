@@ -138,11 +138,7 @@ typedef struct LinuxShell {
     int32_t               wl_bounds_w, wl_bounds_h;
 
     // Wayland key repeat state
-    int32_t               rep_rate_hz;
-    int32_t               rep_delay_ms;
-    bool                  rep_active;
-    uint32_t              rep_kc_xkb;
-    uint64_t              rep_next_ns;
+    SbWlKeyRepeat         wl_rep;
 
     // XCB
     xcb_connection_t *xcb_conn;
@@ -157,6 +153,7 @@ typedef struct LinuxShell {
     uint8_t           xcb_xkb_event_base;
     uint8_t           xcb_randr_event_base;
     uint8_t           xcb_xkb_group;
+    SbXcbKeyRepeat    xcb_rep;
     uint16_t          xcb_xkb_rules_len;
     char              xcb_xkb_rules_cache[512];
 
@@ -202,7 +199,7 @@ uint32_t sb_sh_xkb_mods(struct xkb_state *st);
 uint32_t sb_sh_normalize_mods(uint32_t m);
 void     sb_sh_xkb_compose_init(LinuxShell *s);
 void     sb_sh_xkb_compose_reset(LinuxShell *s);
-void     sb_sh_push_xkb_key(LinuxShell *s, uint32_t kc_xkb, uint32_t override_mods, bool use_override);
+void     sb_sh_push_xkb_key(LinuxShell *s, uint32_t kc_xkb, uint32_t override_mods, bool use_override, bool is_repeat);
 void     sb_sh_xkb_cleanup(LinuxShell *s);
 void     sb_sh_xcb_xkb_init(LinuxShell *s);
 void     sb_sh_xcb_xkb_reload(LinuxShell *s, bool force);

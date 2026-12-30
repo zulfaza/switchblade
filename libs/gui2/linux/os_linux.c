@@ -1,6 +1,7 @@
 // Core Linux process/spawn utilities, thread-safe string rings, private file I/O, and macOS stubs.
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
+#include "os_linux_desktop.h"
 #include "os_linux_motion.h"
 #include "os_linux_theme.h"
 
@@ -420,12 +421,14 @@ static size_t os_lin_split_term_argv(const char *s, char *buf, size_t buf_sz, ch
 
 static void exec_term_prefix(char *const *prefix, size_t npref, const char *flag1, const char *flag2,
                              char *const *cmd_argv, size_t cmd_argc) {
-    char *targv[96];
+    enum { TERM_ARGV_CAP = OS_LIN_DESKTOP_EXEC_MAX_ARGS + 32u };
+    if (npref > 28u || cmd_argc > OS_LIN_DESKTOP_EXEC_MAX_ARGS) { errno = E2BIG; return; }
+    char *targv[TERM_ARGV_CAP];
     size_t n = 0;
-    for (size_t i = 0; i < npref && n + 1u < 96u; i++) targv[n++] = prefix[i];
-    if (flag1 && n + 1u < 96u) targv[n++] = (char *)flag1;
-    if (flag2 && n + 1u < 96u) targv[n++] = (char *)flag2;
-    for (size_t i = 0; i < cmd_argc && n + 1u < 96u; i++) targv[n++] = cmd_argv[i];
+    for (size_t i = 0; i < npref; i++) targv[n++] = prefix[i];
+    if (flag1) targv[n++] = (char *)flag1;
+    if (flag2) targv[n++] = (char *)flag2;
+    for (size_t i = 0; i < cmd_argc; i++) targv[n++] = cmd_argv[i];
     targv[n] = NULL;
     execvp(prefix[0], targv);
 }
@@ -690,11 +693,7 @@ uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
     return (uint64_t)n < c ? (uint64_t)n : c - 1u;
 }
 
-uint64_t switchblade_mac_number_region(uint8_t *b, uint64_t c) {
-    (void)b;
-    (void)c;
-    return 0;
-}
+uint64_t switchblade_mac_number_region(uint8_t *b, uint64_t c) { (void)b; (void)c; return 0; }
 
 // ============================================================================
 // macOS-specific stubs (Camera / EventKit Schedule / TCC / Updater / OpenCode AX)

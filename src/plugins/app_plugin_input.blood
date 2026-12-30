@@ -244,21 +244,19 @@ priv fn app_plugin_handle_key(
         return ()
     }
     if st.live.plugin.view is .Detail(_) {
-        let delta: i64 = if key == KEY_UP {
-            if mods.shift { -PLUGIN_DETAIL_PAGE_STEP } else { -1 }
+        let page = std.num.max(vs.plugin_pane.vp.h - DOC_LINE_H * 2.0, DOC_LINE_H)
+        let delta: f32 = if key == KEY_UP {
+            if mods.shift { -page } else { -DOC_LINE_H * 2.0 }
         } else if key == KEY_DOWN {
-            if mods.shift { PLUGIN_DETAIL_PAGE_STEP } else { 1 }
+            if mods.shift { page } else { DOC_LINE_H * 2.0 }
         } else if key == KEY_PAGEUP {
-            -PLUGIN_DETAIL_PAGE_STEP
+            -page
         } else if key == KEY_PAGEDOWN {
-            PLUGIN_DETAIL_PAGE_STEP
+            page
         } else {
-            0
+            0.0
         }
-        if delta != 0 && plugin_detail_scroll_by(mut st.live.plugin, delta) {
-            st.input.scroll_last_ns = now_ns
-            st.dirty = true
-        }
+        if delta != 0.0 { app_plugin_scroll_pane(mut st, vs, delta, now_ns) }
         return ()
     }
     if st.live.plugin.view is .List(_) {
@@ -271,23 +269,28 @@ priv fn app_plugin_handle_key(
     }
 }
 
-/// Handle wheel scrolling for `DetailView` and `FormView`. Returns false for `List`/`Grid` so the
-/// standard list viewport handles them.
-priv fn app_plugin_handle_scroll(mut st: LauncherState, dy: f32, now_ns: u64) -> bool {
+/// Scroll the drawn detail pane by `dy` points.
+priv fn app_plugin_scroll_pane(mut st: LauncherState, vs: LauncherViewState, dy: f32, now_ns: u64) {
+    if plugin_detail_scroll_by(mut st.live.plugin, vs.plugin_pane, st.selected, dy) {
+        st.input.scroll_last_ns = now_ns
+        st.dirty = true
+    }
+}
+
+/// Handle wheel scrolling for `DetailView`, `FormView`, and a list's detail pane under the pointer.
+/// Returns false otherwise so the standard list viewport handles it.
+priv fn app_plugin_handle_scroll(mut st: LauncherState, vs: LauncherViewState, dy: f32, now_ns: u64) -> bool {
     if st.live.plugin.last_trap is .Some || st.live.plugin.error_msg.len() > 0 || st.live.plugin.pending_confirm is .Some {
         return true
     }
     match st.live.plugin.view {
         .Detail(_) => {
-            if dy < -0.5 || dy > 0.5 {
-                let mag = if dy < 0.0 { -dy } else { dy }
-                let lines = std.num.max(1, (mag / PLUGIN_DETAIL_LINE_H).to_u64()).to_i64()
-                let delta = if dy < 0.0 { lines } else { -lines }
-                if plugin_detail_scroll_by(mut st.live.plugin, delta) {
-                    st.input.scroll_last_ns = now_ns
-                    st.dirty = true
-                }
-            }
+            app_plugin_scroll_pane(mut st, vs, -dy, now_ns)
+            true
+        }
+        .List(lv) => {
+            if !lv.show_detail || !vs.ptr_in || vs.ptr_x < CLIP_SPLIT_X || vs.plugin_pane.max_y <= 0.0 { return false }
+            app_plugin_scroll_pane(mut st, vs, -dy, now_ns)
             true
         }
         .Form(fv) => {
@@ -309,8 +312,18 @@ priv fn app_plugin_handle_scroll(mut st: LauncherState, dy: f32, now_ns: u64) ->
     }
 }
 
+/// Open a link drawn in the detail pane, under the same `open` grant as the plugin's own requests.
+priv fn app_plugin_open_link(mut st: LauncherState, url: str, now_ns: u64) needs { AppServices } {
+    let allowed = plugin.web_url_valid(url) && plugin.url_scheme_allowed(url, st.live.plugin.grants.open_schemes)
+    if !allowed || !Extensions.open_url(url) { app_refuse(mut st, "Couldn't open link", now_ns) }
+}
+
 /// Handle a pointer click in `ViewMode.Plugin`.
-priv fn app_plugin_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_plugin_handle_click(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !plugin_scroll_blocked(st.live.plugin) && plugin_pane_link_at(vs.plugin_pane, px, py) is .Some(url) {
+        app_plugin_open_link(mut st, url, now_ns)
+        return ()
+    }
     if hit_test_plugin_row(st.live.plugin, st.scroll_y, px, py) is .Some(idx) {
         if plugin_is_form(st.live.plugin) {
             st.live.plugin.form_focus = idx

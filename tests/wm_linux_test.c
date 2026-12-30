@@ -311,10 +311,225 @@ static void test_legacy_and_lua_ipc(void) {
     fake_hypr_stop(&srv);
 }
 
+typedef struct {
+    int             listen_fd;
+    pthread_t       thread;
+    pthread_mutex_t mu;
+    bool            stop;
+    uint8_t         raw_reply[MAX_MSG];
+    size_t          raw_len;
+    uint32_t        last_type;
+    char            last_req[MAX_MSG];
+    size_t          req_count;
+    char            base_dir[128];
+    char            sock_path[192];
+} FakeSway;
+
+static bool read_exact_fd(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = read(fd, p + off, n - off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        off += (size_t)r;
+    }
+    return true;
+}
+
+static void *fake_sway_main(void *arg) {
+    FakeSway *s = (FakeSway *)arg;
+    for (;;) {
+        int cfd = accept(s->listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        pthread_mutex_lock(&s->mu);
+        bool stopping = s->stop;
+        pthread_mutex_unlock(&s->mu);
+        if (stopping) {
+            close(cfd);
+            break;
+        }
+        uint8_t hdr[14];
+        if (read_exact_fd(cfd, hdr, sizeof(hdr)) && memcmp(hdr, "i3-ipc", 6) == 0) {
+            uint32_t plen = 0, ptype = 0;
+            memcpy(&plen, hdr + 6, 4);
+            memcpy(&ptype, hdr + 10, 4);
+            char req[MAX_MSG];
+            if (plen < sizeof(req) && read_exact_fd(cfd, req, plen)) {
+                req[plen] = '\0';
+                uint8_t rep[MAX_MSG];
+                size_t rlen = 0;
+                pthread_mutex_lock(&s->mu);
+                s->last_type = ptype;
+                memcpy(s->last_req, req, plen + 1u);
+                s->req_count++;
+                rlen = s->raw_len;
+                if (rlen > 0) memcpy(rep, s->raw_reply, rlen);
+                pthread_mutex_unlock(&s->mu);
+                size_t off = 0;
+                while (off < rlen) {
+                    ssize_t w = send(cfd, rep + off, rlen - off, MSG_NOSIGNAL);
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) break;
+                    off += (size_t)w;
+                }
+            }
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void fake_sway_start(FakeSway *s) {
+    memset(s, 0, sizeof(*s));
+    assert(pthread_mutex_init(&s->mu, NULL) == 0);
+    snprintf(s->base_dir, sizeof(s->base_dir), "/tmp/sb-sway-test-XXXXXX");
+    assert(mkdtemp(s->base_dir) != NULL);
+    snprintf(s->sock_path, sizeof(s->sock_path), "%s/sway.sock", s->base_dir);
+    s->listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(s->listen_fd >= 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    assert(strlen(s->sock_path) < sizeof(sa.sun_path));
+    memcpy(sa.sun_path, s->sock_path, strlen(s->sock_path) + 1u);
+    assert(bind(s->listen_fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(listen(s->listen_fd, 8) == 0);
+    unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+    unsetenv("DISPLAY");
+    assert(setenv("SWAYSOCK", s->sock_path, 1) == 0);
+    assert(pthread_create(&s->thread, NULL, fake_sway_main, s) == 0);
+}
+
+static void fake_sway_set_frame(FakeSway *s, const char *magic, uint32_t type,
+                                const char *payload, size_t plen) {
+    pthread_mutex_lock(&s->mu);
+    assert(14u + plen <= sizeof(s->raw_reply));
+    uint32_t len32 = (uint32_t)plen;
+    memcpy(s->raw_reply, magic, 6);
+    memcpy(s->raw_reply + 6, &len32, 4);
+    memcpy(s->raw_reply + 10, &type, 4);
+    if (plen > 0) memcpy(s->raw_reply + 14, payload, plen);
+    s->raw_len = 14u + plen;
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void fake_sway_set_reply(FakeSway *s, const char *json) {
+    fake_sway_set_frame(s, "i3-ipc", 0u, json, strlen(json));
+}
+
+static void fake_sway_stop(FakeSway *s) {
+    pthread_mutex_lock(&s->mu);
+    s->stop = true;
+    pthread_mutex_unlock(&s->mu);
+    int wake = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (wake >= 0) {
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        memcpy(sa.sun_path, s->sock_path, strlen(s->sock_path) + 1u);
+        (void)connect(wake, (struct sockaddr *)&sa, sizeof(sa));
+        close(wake);
+    }
+    shutdown(s->listen_fd, SHUT_RDWR);
+    close(s->listen_fd);
+    assert(pthread_join(s->thread, NULL) == 0);
+    pthread_mutex_destroy(&s->mu);
+    unlink(s->sock_path);
+    rmdir(s->base_dir);
+    unsetenv("SWAYSOCK");
+}
+
+static void test_sway_ipc(void) {
+    FakeSway srv;
+    fake_sway_start(&srv);
+    const uint64_t con_id = 42u;
+    const uint64_t other_pid = (uint64_t)getpid() + 1000u;
+
+    // 1. Rejected command fails closed across SET_FRAME, ENTER_FS, and EXIT_FS.
+    const char *rejected = "[{\"success\":false,\"error\":\"No matching node.\"}]";
+    fake_sway_set_reply(&srv, rejected);
+    assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 960.0f, 1080.0f, WM_OP_SET_FRAME) == 0u);
+    assert(srv.last_type == 0u);
+    assert(strcmp(srv.last_req, "[con_id=42] floating enable, resize set width 960 px height 1080 px, move absolute position 0 px 0 px") == 0);
+    assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 0.0f, 0.0f, WM_OP_ENTER_FS) == 0u);
+    assert(strcmp(srv.last_req, "[con_id=42] fullscreen enable") == 0);
+    assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 0.0f, 0.0f, WM_OP_EXIT_FS) == 0u);
+    assert(strcmp(srv.last_req, "[con_id=42] fullscreen disable") == 0);
+
+    // 2. Accepted single- and multi-command replies (including whitespace and extra fields) return 1.
+    const char *good[] = {
+        "[{\"success\":true}]",
+        " [ { \"success\" : true } , { \"success\" : true } , { \"success\" : true } ] \n",
+        "[{\"parse_error\":false,\"success\":true,\"note\":\"\\\"success\\\":false\"}]",
+    };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        fake_sway_set_reply(&srv, good[i]);
+        assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 960.0f, 1080.0f, WM_OP_SET_FRAME) == 1u);
+    }
+    fake_sway_set_reply(&srv, "[{\"success\":true}]");
+    assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 0.0f, 0.0f, WM_OP_ENTER_FS) == 1u);
+    assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 0.0f, 0.0f, WM_OP_EXIT_FS) == 1u);
+
+    // 3. Mixed, empty, and malformed JSON replies all fail closed.
+    const char *bad[] = {
+        "",
+        "   ",
+        "[]",
+        "[{}]",
+        "{\"success\":true}",
+        "[true]",
+        "[{\"success\":true},{\"success\":false,\"error\":\"boom\"}]",
+        "[{\"success\":false},{\"success\":true},{\"success\":true}]",
+        "[{\"success\":true},{\"success\":true},{\"success\":false,\"parse_error\":true}]",
+        "[{\"success\":\"true\"}]",
+        "[{\"success\":1}]",
+        "[{\"success\":null}]",
+        "[{\"success\":trueish}]",
+        "[{\"success\":true,\"success\":false}]",
+        "[{\"success\":false,\"success\":true}]",
+        "[{\"meta\":{\"success\":true}}]",
+        "[{\"error\":\"missing success\"}]",
+        "[{\"success\":true,}]",
+        "[{\"success\":true},]",
+        "[{\"success\":true}{\"success\":true}]",
+        "[{\"success\" true}]",
+        "[{\"success\":true,\"error\":}]",
+        "[{\"success\":true}",
+        "[{\"success\":true}] trailing",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        fake_sway_set_reply(&srv, bad[i]);
+        assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 960.0f, 1080.0f, WM_OP_SET_FRAME) == 0u);
+    }
+
+    // 4. Embedded NUL, wrong IPC reply type, bad magic, and truncated frame fail closed.
+    const char nul_tail[] = "[{\"success\":true}]\0";
+    fake_sway_set_frame(&srv, "i3-ipc", 0u, nul_tail, sizeof(nul_tail) - 1u);
+    assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 960.0f, 1080.0f, WM_OP_SET_FRAME) == 0u);
+
+    fake_sway_set_frame(&srv, "i3-ipc", 4u, "[{\"success\":true}]", 18u);
+    assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 960.0f, 1080.0f, WM_OP_SET_FRAME) == 0u);
+
+    fake_sway_set_frame(&srv, "xx-ipc", 0u, "[{\"success\":true}]", 18u);
+    assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 960.0f, 1080.0f, WM_OP_SET_FRAME) == 0u);
+
+    pthread_mutex_lock(&srv.mu);
+    srv.raw_len = 0; // immediate EOF
+    pthread_mutex_unlock(&srv.mu);
+    assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 960.0f, 1080.0f, WM_OP_SET_FRAME) == 0u);
+
+    fake_sway_stop(&srv);
+}
+
 int main(void) {
     test_reply_validation_unit();
     test_format_unit();
     test_legacy_and_lua_ipc();
+    test_sway_ipc();
     printf("wm_linux_test: ok\n");
     return 0;
 }

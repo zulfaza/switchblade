@@ -635,6 +635,54 @@ static void test_busy_text_not_swallowed_by_image_poll(void) {
     CHECK(clip_seen_seq() == 11u);
 }
 
+static bool fake_text_equals(const wchar_t *expected) {
+    HANDLE h = fake_GetClipboardData(CF_UNICODETEXT);
+    if (!h) return false;
+    size_t want_bytes = (wcslen(expected) + 1u) * sizeof(wchar_t);
+    if ((size_t)GlobalSize(h) < want_bytes) return false;
+    const wchar_t *w = (const wchar_t *)GlobalLock(h);
+    if (!w) return false;
+    bool eq = memcmp(w, expected, want_bytes) == 0;
+    GlobalUnlock(h);
+    return eq;
+}
+
+static void test_write_normalizes_lf_to_crlf(void) {
+    static const struct {
+        const char *in;
+        const wchar_t *want;
+    } kCases[] = {
+        { "one\ntwo", L"one\r\ntwo" },
+        { "- one\n- two", L"- one\r\n- two" },
+        { "one\r\ntwo", L"one\r\ntwo" },
+        { "\na\r\nb\n\nc\r\nd\n", L"\r\na\r\nb\r\n\r\nc\r\nd\r\n" },
+        { "plain", L"plain" },
+        { "a\rb", L"a\rb" },
+        { "caf\xC3\xA9\n\xE2\x9C\x93", L"caf\u00E9\r\n\u2713" },
+    };
+    for (size_t i = 0u; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+        reset_all();
+        const uint8_t *in = (const uint8_t *)kCases[i].in;
+        CHECK(switchblade_mac_write_clipboard(42u, in, (uint64_t)strlen(kCases[i].in)) == 1u);
+        CHECK(fake_text_equals(kCases[i].want));
+    }
+
+    // Stored hash matches the normalized UTF-8 read back from CF_UNICODETEXT, so a
+    // subsequent sequence bump with identical content is not re-captured as fresh.
+    reset_all();
+    CHECK(switchblade_mac_write_clipboard(42u, (const uint8_t *)"one\ntwo", 7u) == 1u);
+    CHECK(g_last_text_hash == clip_fnv1a_bytes((const uint8_t *)"one\r\ntwo", 8u));
+    g_fake_seq++;
+    uint8_t buf[64] = { 0 };
+    CHECK(switchblade_mac_clipboard_poll(42u, buf, sizeof(buf)) == 0u);
+
+    // Secret writes also emit CRLF, and invalid UTF-8 with a bare LF fails cleanly.
+    reset_all();
+    CHECK(switchblade_mac_clipboard_set_secret((const uint8_t *)"s1\ns2", 5u) == 1u);
+    CHECK(fake_text_equals(L"s1\r\ns2"));
+    CHECK(switchblade_mac_write_clipboard(42u, (const uint8_t *)"\xFF\n", 2u) == 0u);
+}
+
 static void test_paste_back_skips_closed_recorded_target(void) {
     reset_all();
     g_fake_has_prev_window = 1;
@@ -647,6 +695,7 @@ int main(void) {
     test_password_managers_and_shell_classes();
     test_open_backoff_busy_and_toctou();
     test_secret_markers_and_owner_hwnd();
+    test_write_normalizes_lf_to_crlf();
     test_image_poll_busy_toctou_and_private_write();
     test_listener_wake_retry_and_teardown();
     test_busy_text_not_swallowed_by_image_poll();

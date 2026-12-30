@@ -457,3 +457,169 @@ static void test_wayland_no_data_control_guard(const char *root) {
     unsetenv("XDG_RUNTIME_DIR");
     printf("PASS test_wayland_no_data_control_guard\n");
 }
+
+static void write_raw_bytes(const char *path, const uint8_t *data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        CHECK(w > 0);
+        off += (size_t)w;
+    }
+    close(fd);
+}
+
+// ---- #653 & #654: 256 KiB poll boundary (no truncated prefix) and X11 STRING Latin-1 -> UTF-8 ----
+static void test_clip_oversize_and_x11_string(const char *root) {
+    char bin[256], imgs[256], png[256], payload[256], utf8p[256];
+    snprintf(bin, sizeof(bin), "%s/xbin", root);
+    snprintf(imgs, sizeof(imgs), "%s/ximgs", root);
+    snprintf(png, sizeof(png), "%s/x.png", root);
+    snprintf(payload, sizeof(payload), "%s/x.bin", root);
+    snprintf(utf8p, sizeof(utf8p), "%s/x.utf8", root);
+    CHECK(mkdir(bin, 0700) == 0);
+    CHECK(mkdir(imgs, 0700) == 0);
+    write_fake_png(png, 64u, 8, 8);
+
+    const char *script =
+        "#!/bin/sh\n"
+        "case \"$*\" in\n"
+        "  *\"-t TARGETS\"*) printf '%b' \"$SB_X_TARGETS\" ;;\n"
+        "  *\"-t image/png\"*) exec /bin/cat \"$SB_X_PNG\" ;;\n"
+        "  *\"-t UTF8_STRING\"*) exec /bin/cat \"$SB_X_UTF8_FILE\" ;;\n"
+        "  *\"-t STRING\"*) exec /bin/cat \"$SB_X_FILE\" ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n";
+    write_script(bin, "xclip", script);
+    setenv("PATH", bin, 1);
+    unsetenv("WAYLAND_DISPLAY");
+    setenv("DISPLAY", ":99", 1);
+    setenv("SB_X_PNG", png, 1);
+    setenv("SB_X_FILE", payload, 1);
+    setenv("SB_X_UTF8_FILE", utf8p, 1);
+
+    // #653: exact 256 KiB succeeds; 256 KiB + 1 is never returned as a 256 KiB prefix.
+    const size_t max_bytes = 262144u;
+    const size_t poll_cap = max_bytes + 5u; // matches CLIP_POLL_CAP
+    uint8_t *src = (uint8_t *)malloc(poll_cap + 4u);
+    uint8_t *buf = (uint8_t *)malloc(poll_cap);
+    uint8_t out[256];
+    CHECK(src != NULL && buf != NULL);
+    memset(src, 'a', poll_cap + 4u);
+
+    setenv("SB_X_TARGETS", "UTF8_STRING\\n", 1);
+    write_raw_bytes(utf8p, src, max_bytes);
+    sleep_ms(140);
+    uint64_t n = switchblade_mac_clipboard_poll(1, buf, max_bytes + 1u);
+    CHECK(n == max_bytes && buf[0] == 'a' && buf[max_bytes - 1u] == 'a' && buf[max_bytes] == '\0');
+
+    // 256 KiB + 1 with cap = 262145 (max_out = 262144) is rejected without storing a prefix,
+    // and paired image/png does not fall through to clipboard_poll_image.
+    src[max_bytes] = 'Z';
+    write_raw_bytes(utf8p, src, max_bytes + 1u);
+    setenv("SB_X_TARGETS", "UTF8_STRING\\nimage/png\\n", 1);
+    memset(buf, 'x', 8);
+    sleep_ms(140);
+    CHECK(switchblade_mac_clipboard_poll(1, buf, max_bytes + 1u) == 0u);
+    CHECK(buf[0] == '\0');
+    CHECK(switchblade_mac_clipboard_poll_image(1, (const uint8_t *)imgs, strlen(imgs), out, sizeof(out)) == 0u);
+
+    // Exact 256 KiB after an oversized copy still records (dedup hash was not poisoned).
+    setenv("SB_X_TARGETS", "UTF8_STRING\\n", 1);
+    write_raw_bytes(utf8p, src, max_bytes);
+    sleep_ms(140);
+    CHECK(switchblade_mac_clipboard_poll(1, buf, max_bytes + 1u) == max_bytes);
+
+    // With CLIP_POLL_CAP (262149), 1..4 trailing bytes past 256 KiB surface as > 262144 so Blood
+    // rejects them, and anything past max_out (262148) is rejected directly by poll.
+    src[max_bytes] = 'Z';
+    write_raw_bytes(utf8p, src, max_bytes + 1u);
+    sleep_ms(140);
+    n = switchblade_mac_clipboard_poll(1, buf, poll_cap);
+    CHECK(n == max_bytes + 1u && buf[max_bytes] == 'Z');
+
+    src[max_bytes] = 0xC3u; src[max_bytes + 1u] = 0xA9u; // U+00E9
+    write_raw_bytes(utf8p, src, max_bytes + 2u);
+    sleep_ms(140);
+    CHECK(switchblade_mac_clipboard_poll(1, buf, poll_cap) == max_bytes + 2u);
+
+    src[max_bytes] = 0xF0u; src[max_bytes + 1u] = 0x9Fu;
+    src[max_bytes + 2u] = 0x98u; src[max_bytes + 3u] = 0x80u; // U+1F600
+    write_raw_bytes(utf8p, src, max_bytes + 4u);
+    sleep_ms(140);
+    CHECK(switchblade_mac_clipboard_poll(1, buf, poll_cap) == max_bytes + 4u);
+
+    memset(src, 'a', poll_cap);
+    write_raw_bytes(utf8p, src, poll_cap);
+    sleep_ms(140);
+    CHECK(switchblade_mac_clipboard_poll(1, buf, poll_cap) == 0u);
+
+    // Follow-up short copy still records.
+    write_raw_bytes(utf8p, (const uint8_t *)"after", 5u);
+    sleep_ms(140);
+    n = switchblade_mac_clipboard_poll(1, buf, poll_cap);
+    CHECK(n == 5u && memcmp(buf, "after", 5u) == 0);
+
+    // #654: X11 STRING is ISO-8859-1 (Latin-1), converted to UTF-8 without splitting code points.
+    const uint8_t cafe_l1[] = { 0x63u, 0x61u, 0x66u, 0xE9u };
+    const uint8_t cafe_u8[] = { 0x63u, 0x61u, 0x66u, 0xC3u, 0xA9u };
+    setenv("SB_X_TARGETS", "STRING\\n", 1);
+    write_raw_bytes(payload, cafe_l1, sizeof(cafe_l1));
+    uint8_t pbuf[4096];
+    sleep_ms(140);
+    n = switchblade_mac_read_clipboard_for_paste(1, pbuf, sizeof(pbuf));
+    CHECK(n == sizeof(cafe_u8) && memcmp(pbuf, cafe_u8, sizeof(cafe_u8)) == 0 && pbuf[n] == '\0');
+
+    // Capacity boundaries on "café": cap=6 fits all 5 UTF-8 bytes + NUL; cap=5 stops before é.
+    sleep_ms(140);
+    n = switchblade_mac_read_clipboard_for_paste(1, pbuf, 6u);
+    CHECK(n == 5u && memcmp(pbuf, cafe_u8, 5u) == 0 && pbuf[5] == '\0');
+    sleep_ms(140);
+    n = switchblade_mac_read_clipboard_for_paste(1, pbuf, 5u);
+    CHECK(n == 3u && memcmp(pbuf, "caf", 3u) == 0 && pbuf[3] == '\0');
+    sleep_ms(140);
+    CHECK(switchblade_mac_clipboard_poll(1, pbuf, 5u) == 0u);
+    sleep_ms(140);
+    n = switchblade_mac_clipboard_poll(1, pbuf, 6u);
+    CHECK(n == 5u && memcmp(pbuf, cafe_u8, 5u) == 0);
+
+    // Single high byte with cap=2 (max_out=1) cannot fit 2-byte UTF-8.
+    const uint8_t one_hi[] = { 0xE9u };
+    write_raw_bytes(payload, one_hi, sizeof(one_hi));
+    sleep_ms(140);
+    CHECK(switchblade_mac_read_clipboard_for_paste(1, pbuf, 2u) == 0u && pbuf[0] == '\0');
+    sleep_ms(140);
+    CHECK(switchblade_mac_clipboard_poll(1, pbuf, 2u) == 0u);
+
+    // Latin-1 range edges: 0x80, 0xBF, 0xC0, 0xFF plus ASCII.
+    const uint8_t edges_l1[] = { 'A', 0x80u, 0xBFu, 0xC0u, 0xFFu, 'Z' };
+    const uint8_t edges_u8[] = { 'A', 0xC2u, 0x80u, 0xC2u, 0xBFu, 0xC3u, 0x80u, 0xC3u, 0xBFu, 'Z' };
+    write_raw_bytes(payload, edges_l1, sizeof(edges_l1));
+    sleep_ms(140);
+    n = switchblade_mac_read_clipboard_for_paste(1, pbuf, sizeof(pbuf));
+    CHECK(n == sizeof(edges_u8) && memcmp(pbuf, edges_u8, sizeof(edges_u8)) == 0);
+
+    // UTF8_STRING takes priority over STRING and is not double-encoded.
+    setenv("SB_X_TARGETS", "STRING\\nUTF8_STRING\\n", 1);
+    write_raw_bytes(utf8p, cafe_u8, sizeof(cafe_u8));
+    sleep_ms(140);
+    n = switchblade_mac_read_clipboard_for_paste(1, pbuf, sizeof(pbuf));
+    CHECK(n == sizeof(cafe_u8) && memcmp(pbuf, cafe_u8, sizeof(cafe_u8)) == 0);
+
+    // STRING whose raw bytes fit in 256 KiB but expand past CLIP_POLL_CAP in UTF-8 is rejected.
+    setenv("SB_X_TARGETS", "STRING\\n", 1);
+    memset(src, 0xE9, 200000u);
+    write_raw_bytes(payload, src, 200000u);
+    sleep_ms(140);
+    CHECK(switchblade_mac_clipboard_poll(1, buf, poll_cap) == 0u);
+
+    free(src);
+    free(buf);
+    unsetenv("DISPLAY");
+    unsetenv("SB_X_TARGETS");
+    unsetenv("SB_X_FILE");
+    unsetenv("SB_X_UTF8_FILE");
+    unsetenv("SB_X_PNG");
+    printf("PASS test_clip_oversize_and_x11_string\n");
+}

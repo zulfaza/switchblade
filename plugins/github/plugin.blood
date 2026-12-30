@@ -18,6 +18,8 @@ pub struct PullRequest {
     pub author: str
     pub repository: str
     pub body: str
+    pub comments: u64
+    pub labels: Vec<str>
 }
 
 pub struct State {
@@ -58,6 +60,31 @@ priv fn truncate_utf8(text: str, max_bytes: u64) -> str {
     out
 }
 
+/// Drop HTML comments, which pull request templates are full of. An unclosed one runs to the end.
+priv fn strip_html_comments(text: str) -> str {
+    let out: str = ""
+    let rest: str = text.clone()
+    while (try std.text.find(rest, "<!--")).ok() is .Some(start) {
+        out.push(rest[0..start].clone())
+        let tail: str = rest[start..rest.len()].clone()
+        let end = (try std.text.find(tail, "-->")).ok() ?? return std.text.trim(out)
+        rest = tail[(end + 3)..tail.len()].clone()
+    }
+    out.push(rest)
+    std.text.trim(out)
+}
+
+priv fn label_names(entry: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if json_get(entry, "labels") is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() {
+            let name = std.text.trim(json_str(items[i], "name"))
+            if !name.is_empty() { out.push(name) }
+        }
+    }
+    out
+}
+
 priv fn repo_name_from_url(repository_url: str) -> str {
     match try std.text.strip_prefix(repository_url, REPO_URL_PREFIX) {
         .Ok(name) => name,
@@ -95,7 +122,9 @@ priv fn parse_pull_requests(body: [u8]) -> Result<Vec<PullRequest>, str> {
                     state: if raw_state.is_empty() { "open" } else { raw_state },
                     author,
                     repository: repo_name_from_url(std.text.trim(json_str(entry, "repository_url"))),
-                    body: truncate_utf8(std.text.trim(json_str(entry, "body")), MAX_BODY_BYTES),
+                    body: truncate_utf8(strip_html_comments(json_str(entry, "body")), MAX_BODY_BYTES),
+                    comments: json_u64(entry, "comments"),
+                    labels: label_names(entry),
                 })
             }
         }
@@ -273,9 +302,14 @@ pub fn on(mut s: State, ev: plugin.Event)
     }
 }
 
-priv fn pr_detail_md(pr: PullRequest) -> str {
-    let header = "# ${pr.title}\n\n- **Repository:** ${pr.repository} #${pr.number}\n- **Author:** ${pr.author}\n- **State:** ${pr.state}\n- **URL:** ${pr.html_url}\n"
-    if pr.body.is_empty() { header } else { "$header\n---\n\n${pr.body}\n" }
+priv fn pr_metadata(pr: PullRequest) -> Vec<plugin.MetaRow> {
+    let rows: Vec<plugin.MetaRow> = []
+    if !pr.repository.is_empty() { rows.push(plugin.meta("Repository", pr.repository)) }
+    rows.push(plugin.meta_link("Pull Request", "#${pr.number}", pr.html_url))
+    rows.push(plugin.meta("Author", pr.author))
+    rows.push(plugin.meta("State", pr.state))
+    if !pr.labels.is_empty() { rows.push(plugin.meta_tags("Labels", pr.labels)) }
+    rows
 }
 
 pub fn draw(s: State) -> plugin.View {
@@ -304,8 +338,10 @@ pub fn draw(s: State) -> plugin.View {
             subtitle: subtitle,
             icon: "arrow.triangle.branch",
             tint: "blue",
-            accessory: pr.state.clone(),
-            detail: pr_detail_md(pr),
+            accessory: if pr.state != "open" { pr.state.clone() } else if pr.comments > 0 { "${pr.comments}" } else { "" },
+            accessory_icon: if pr.state == "open" && pr.comments > 0 { "bubble.left" } else { "" },
+            detail: pr.body.clone(),
+            metadata: pr_metadata(pr),
             actions: [
                 plugin.action("open", "Open Pull Request", icon: "globe"),
                 plugin.action("copy", "Copy URL", icon: "doc.on.doc", shortcut: "primary+c"),

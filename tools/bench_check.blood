@@ -321,47 +321,125 @@ priv fn build_baseline_json(
     out
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() < 12 {
-        std.sys.Stdio.eprintln("usage: bench_check.blood <bin> <vs_bin> <update> <baseline> <history> <max_pct> <max_size_kb> <runs> <blood_tag> <blood_commit> <git_sha> <platform>")
-        return 2
-    }
-    let bin_path = args[0].clone()
-    let vs_bin = args[1].clone()
-    let update = args[2] == "1"
-    let baseline_file = args[3].clone()
-    let history_file = args[4].clone()
-    let max_pct = match (try std.num.parse_f64(std.text.trim(args[5]))).ok() {
-        .Some(v) => v
-        .None => {
-            std.sys.Stdio.eprintln("bench-check: invalid max_pct '${args[5]}'")
-            return 1
-        }
-    }
-    let max_size_kb = match (try std.num.parse_f64(std.text.trim(args[6]))).ok() {
-        .Some(v) => v
-        .None => {
-            std.sys.Stdio.eprintln("bench-check: invalid max_size_kb '${args[6]}'")
-            return 1
-        }
-    }
-    let max_size_bytes: i64 = (max_size_kb * 1024.0).to_i64()
-    let runs_raw = match (try std.num.parse_i64(std.text.trim(args[7]))).ok() {
-        .Some(v) => v
-        .None => {
-            std.sys.Stdio.eprintln("bench-check: invalid runs '${args[7]}'")
-            return 1
-        }
-    }
-    let runs: u64 = if runs_raw < 1 { 1 } else { runs_raw.to_u64() }
-    let blood_tag = args[8].clone()
-    let blood_commit = args[9].clone()
-    let git_sha = args[10].clone()
-    let host_platform = args[11].clone()
+priv const HELP_TEXT: str = """
+Continuous performance & binary-size check for Switchblade (`--bench-json`).
 
+Usage:
+  ./scripts/bench-check.sh                       # 3-run median vs bench/baseline.json
+  ./scripts/bench-check.sh --update              # refresh bench/baseline.json + append bench/history.tsv
+  ./scripts/bench-check.sh --vs <baseline_bin>   # interleaved A/B/A/B/A/B comparison against another binary
+  ./scripts/bench-check.sh --bin <candidate_bin> # override candidate binary (default: ./.build/switchblade)
+
+Tunables:
+  SWITCHBLADE_BENCH_MAX_PCT=20      max allowed latency regression percentage (default: 20)
+  SWITCHBLADE_BENCH_MAX_SIZE_KB=300 max allowed binary size increase in KiB (default: 300)
+  SWITCHBLADE_BENCH_RUNS=3          number of runs per binary (default: 3)
+"""
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    let .Some(st) = (try std.sys.Fs.stat(resolved)).ok() else { return false }
+    if st.kind is std.sys.FileKind.Dir { return false }
+    std.os.windows() || st.mode == 0 || (st.mode & 0x49) != 0
+}
+
+priv fn cmd_stdout(prog: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else { return .None }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(out.stdout.trim())
+}
+
+priv fn detect_platform() -> str needs { std.sys.Process } {
+    let sys = cmd_stdout("uname", ["-s"]) ?? "unknown"
+    let arch = cmd_stdout("uname", ["-m"]) ?? "unknown"
+    if sys == "Darwin" && arch == "arm64" { return "macos-arm64" }
+    if sys == "Linux" && arch == "x86_64" { return "linux-x86_64" }
+    "${std.text.ascii_lower_str(sys)}-$arch"
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let cwd = std.sys.Fs.resolve(".") ?? ""
     let pwd = std.os.env("PWD") ?? ""
+    let root = std.sys.Env.var_non_empty("SB_ROOT") ?? cwd.clone()
+    let bin_path = "$root/.build/switchblade"
+    let vs_bin: str = ""
+    let update = false
+    let baseline_file = "$root/bench/baseline.json"
+    let history_file = "$root/bench/history.tsv"
+
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--update" {
+            update = true
+            i += 1
+        } else if a == "--vs" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bench-check.sh: --vs requires a baseline binary path")
+                return 2
+            }
+            vs_bin = args[i + 1].clone()
+            i += 2
+        } else if a == "--bin" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bench-check.sh: --bin requires a candidate binary path")
+                return 2
+            }
+            bin_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--baseline" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bench-check.sh: --baseline requires a JSON file path")
+                return 2
+            }
+            baseline_file = args[i + 1].clone()
+            i += 2
+        } else if a == "-h" || a == "--help" {
+            println(HELP_TEXT)
+            return 0
+        } else {
+            std.sys.Stdio.eprintln("usage: scripts/bench-check.sh [--update] [--vs OTHER_BIN] [--bin BIN] [--baseline FILE]")
+            return 2
+        }
+    }
+
+    if !is_executable(bin_path) {
+        std.sys.Stdio.eprintln("bench-check.sh: missing executable $bin_path (run ./scripts/build.sh --release --unsigned first)")
+        return 1
+    }
+    if !vs_bin.is_empty() && !is_executable(vs_bin) {
+        std.sys.Stdio.eprintln("bench-check.sh: missing comparison executable $vs_bin")
+        return 1
+    }
+    if !update && vs_bin.is_empty() && !is_file(baseline_file) {
+        std.sys.Stdio.eprintln("bench-check.sh: missing $baseline_file (run ./scripts/bench-check.sh --update to seed)")
+        return 1
+    }
+
+    let max_pct_raw = std.sys.Env.var_non_empty("SWITCHBLADE_BENCH_MAX_PCT") ?? "20"
+    let max_size_raw = std.sys.Env.var_non_empty("SWITCHBLADE_BENCH_MAX_SIZE_KB") ?? "300"
+    let runs_str = std.sys.Env.var_non_empty("SWITCHBLADE_BENCH_RUNS") ?? "3"
+    let .Some(max_pct) = (try std.num.parse_f64(std.text.trim(max_pct_raw))).ok() else {
+        std.sys.Stdio.eprintln("bench-check: invalid max_pct '$max_pct_raw'")
+        return 1
+    }
+    let .Some(max_size_kb) = (try std.num.parse_f64(std.text.trim(max_size_raw))).ok() else {
+        std.sys.Stdio.eprintln("bench-check: invalid max_size_kb '$max_size_raw'")
+        return 1
+    }
+    let max_size_bytes: i64 = (max_size_kb * 1024.0).to_i64()
+    let .Some(runs_raw) = (try std.num.parse_i64(std.text.trim(runs_str))).ok() else {
+        std.sys.Stdio.eprintln("bench-check: invalid runs '$runs_str'")
+        return 1
+    }
+    let runs: u64 = if runs_raw < 1 { 1 } else { runs_raw.to_u64() }
+    let blood_tag = std.sys.Env.var("SB_BLOOD_TAG") ?? ""
+    let blood_commit = std.sys.Env.var("SB_BLOOD_COMMIT") ?? ""
+    let git_sha = cmd_stdout("git", ["rev-parse", "--short=9", "HEAD"]) ?? "unknown"
+    let host_platform = detect_platform()
 
     let base_metrics: Vec<i64> = []
     let cur_metrics: Vec<i64> = []

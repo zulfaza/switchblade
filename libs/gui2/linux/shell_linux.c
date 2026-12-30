@@ -295,9 +295,9 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
     if (empty) {
         int timeout_ms = (wait_ms > 2000uLL) ? 2000 : (int)wait_ms;
         if (s->visible && s->animating) timeout_ms = 8;
-        else if (s->visible && s->rep_active) {
+        else if (s->visible && s->wl_rep.active && s->wl_rep.rate_hz > 0) {
             uint64_t now = sb_sh_mono_ns();
-            int64_t rem = (s->rep_next_ns > now) ? (int64_t)((s->rep_next_ns - now) / 1000000uLL) : 1;
+            int64_t rem = (s->wl_rep.next_ns > now) ? (int64_t)((s->wl_rep.next_ns - now) / 1000000uLL) : 1;
             if (rem < 1) rem = 1;
             if (rem < timeout_ms) timeout_ms = (int)rem;
         }

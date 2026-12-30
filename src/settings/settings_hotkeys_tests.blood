@@ -39,15 +39,40 @@ test "a chord conflicts with the Summon Hotkey first, then with the first other 
         hk("cmd:timers", 9, MOD_CMD, "⌘V"),
     ]
     let titles: Vec<str> = ["Clipboard", "Emoji", "Switch Window", "Ghostty", "Timers"]
-    assert hotkey_same_chord(hks[0], hks[2]) && !hotkey_same_chord(hks[0], hks[4])
-    assert hotkey_twin(hks, 0) == Option<u64>.Some(2) && hotkey_twin(hks, 2) == Option<u64>.Some(0)
-    assert hotkey_twin(hks, 3) is .None && hotkey_twin(hks, 9) is .None
-    assert hotkey_conflict_label(hks, titles, 0, summon) == "Switch Window"
-    assert hotkey_conflict_label(hks, titles, 2, summon) == "Clipboard"
-    assert hotkey_conflict_label(hks, titles, 1, summon) == SUMMON_HOTKEY_TITLE
-    assert hotkey_conflict_label(hks, titles, 3, summon) == "" && hotkey_conflict_label(hks, titles, 4, summon) == ""
-    assert summon_conflict_label(hks, titles, summon) == "Emoji"
-    assert summon_conflict_label(hks, titles, summon_user_hotkey(SummonHotkey.CmdSpace)) == ""
+    assert hotkey_same_chord(hks[0], hks[2], Platform.MacOS) && !hotkey_same_chord(hks[0], hks[4], Platform.MacOS)
+    assert hotkey_twin(hks, 0, Platform.MacOS) == Option<u64>.Some(2) && hotkey_twin(hks, 2, Platform.MacOS) == Option<u64>.Some(0)
+    assert hotkey_twin(hks, 3, Platform.MacOS) is .None && hotkey_twin(hks, 9, Platform.MacOS) is .None
+    assert hotkey_conflict_label(hks, titles, 0, summon, Platform.MacOS) == "Switch Window"
+    assert hotkey_conflict_label(hks, titles, 2, summon, Platform.MacOS) == "Clipboard"
+    assert hotkey_conflict_label(hks, titles, 1, summon, Platform.MacOS) == SUMMON_HOTKEY_TITLE
+    assert hotkey_conflict_label(hks, titles, 3, summon, Platform.MacOS) == "" && hotkey_conflict_label(hks, titles, 4, summon, Platform.MacOS) == ""
+    assert summon_conflict_label(hks, titles, summon, Platform.MacOS) == "Emoji"
+    assert summon_conflict_label(hks, titles, summon_user_hotkey(SummonHotkey.CmdSpace), Platform.MacOS) == ""
+
+    // Windows maps main Return (36) and keypad Enter (76) to the same VK_RETURN hotkey.
+    let enters: Vec<UserHotkey> = [hk("cmd:clipboard", 36, MOD_CMD, "⌘↵"), hk("cmd:timers", 76, MOD_CMD, "⌘↵")]
+    let enter_titles: Vec<str> = ["Clipboard", "Timers"]
+    assert hotkey_conflict_label(enters, enter_titles, 0, summon, Platform.Windows) == "Timers"
+    assert hotkey_conflict_label(enters, enter_titles, 0, summon, Platform.MacOS) == ""
+    assert hotkey_conflict_label(enters, enter_titles, 0, summon, Platform.Linux) == ""
+
+    // Two H rows (36 and 76) loaded from overrides.tsv show "Same keys as" in Settings › Hotkeys on Windows only.
+    let disk_tsv = "H\tcmd:clipboard\t$MOD_CMD\t36\t⌘↵\nH\tcmd:timers\t$MOD_CMD\t76\t⌘↵\n"
+    for p in [Platform.Windows, Platform.MacOS, Platform.Linux] {
+        let st = test_launcher(ViewMode.Settings, true)
+        st.platform = p
+        st.catalog.cmds = builtin_commands_for(p)
+        st.overrides = OverrideStore.decode_tsv(disk_tsv)
+        let rows = hotkey_list_rows(st)
+        assert rows.len() == 2
+        if p.is_windows() {
+            assert hotkey_conflict_count(rows) == 2
+            assert hotkey_conflict_note(rows[0].conflict) == "Same keys as ${rows[1].title}"
+            assert hotkey_conflict_note(rows[1].conflict) == "Same keys as ${rows[0].title}"
+        } else {
+            assert hotkey_conflict_count(rows) == 0
+        }
+    }
     assert hotkey_conflict_note("Emoji") == "Same keys as Emoji"
 }
 
@@ -239,17 +264,58 @@ test "a click on a hotkey row opens its recorder, and the footer's Change Hotkey
     }
 }
 
-test "Linux shows the Hotkeys tab and custom hotkey rows without a Summon Hotkey conflict" {
+test "Linux shows the Hotkeys tab and reports Summon Hotkey conflicts only when summon is bound" {
     let st = hk_launcher()
     st.platform = Platform.Linux
+    st.panel.active_hotkey_registered = true
     st.overrides.hotkeys.push(hk("cmd:emoji", 49, MOD_ALT, "⌥Space"))
     let secs = settings_sections_for(Platform.Linux)
     assert secs.len() == 9 && secs[3] == SettingsSection.Hotkeys
     let rows = settings_hotkey_rows(st)
-    assert rows.len() == 3 && rows.any(|r: HotkeyListRow| -> bool { r.key == "cmd:emoji" && r.conflict == "" })
+    assert rows.len() == 3 && rows.any(|r: HotkeyListRow| -> bool { r.key == "cmd:emoji" && r.conflict == SUMMON_HOTKEY_TITLE })
     assert hotkey_item_title(st.catalog.cmds, "app:/usr/share/applications/org.gnome.Calculator.desktop") == "org.gnome.Calculator"
-    assert settings_summon_conflict(st) == ""
+    assert settings_summon_conflict(st) == "Emoji"
     assert settings_effective_tab(SettingsSection.Hotkeys, Platform.Linux) == SettingsSection.Hotkeys
+
+    // When summon is unbound (e.g. compositor-managed), no summon conflict is reported.
+    st.panel.active_hotkey_registered = false
+    let unbound_rows = settings_hotkey_rows(st)
+    assert unbound_rows.any(|r: HotkeyListRow| -> bool { r.key == "cmd:emoji" && r.conflict == "" })
+    assert settings_summon_conflict(st) == ""
+}
+
+test "Linux command recorder rejects the active summon shortcut and allows free chords (#713)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        vs.linux_keys = true
+        let st = hk_launcher()
+        st.platform = Platform.Linux
+        st.catalog.cmds = builtin_commands_for(Platform.Linux)
+        st.panel.active_summon_hotkey = SummonHotkey.OptSpace
+        st.panel.active_hotkey_registered = true
+
+        app_open_hotkey_recorder(mut st, host, "cmd:emoji", "Emoji")
+        hk_key(mut st, mut vs, host, ' ', 49, MOD_ALT, 100)
+        assert st.overlay.actions.recording()
+        assert st.overlay.actions.rec.note == "Reserved for Summon Switchblade"
+        assert st.overlay.actions.rec.pending is .None
+        assert !hk_has_key(st, "cmd:emoji")
+        assert st.panel.active_summon_hotkey == SummonHotkey.OptSpace && st.panel.active_hotkey_registered
+
+        // A free chord (Ctrl+Alt+E) binds normally and clears without affecting Summon.
+        hk_key(mut st, mut vs, host, 'e', 14, MOD_CMD | MOD_ALT, 110)
+        assert !st.overlay.actions.open && hk_has_key(st, "cmd:emoji")
+        app_clear_hotkey(mut st, mut vs, host, "cmd:emoji", "Emoji", 120)
+        assert !hk_has_key(st, "cmd:emoji")
+        assert st.panel.active_summon_hotkey == SummonHotkey.OptSpace && st.panel.active_hotkey_registered
+
+        // When summon is not registered, the recorder does not reserve its chord.
+        st.panel.active_hotkey_registered = false
+        app_open_hotkey_recorder(mut st, host, "cmd:emoji", "Emoji")
+        hk_key(mut st, mut vs, host, ' ', 49, MOD_ALT, 130)
+        assert !st.overlay.actions.open && hk_has_key(st, "cmd:emoji")
+    }
 }
 
 test "Windows Hotkeys switches chords without Spotlight and keeps the old binding on a custom collision" {
@@ -547,10 +613,10 @@ test "unbound built-in commands derive from the catalog, respect platform and La
     // Already-bound cmd:clipboard is not duplicated in unbound.
     assert hk_rows_contain(settings_hotkey_rows(st), "cmd:clipboard")
     assert !hk_rows_contain(unbound, "cmd:clipboard")
-    for want in ["cmd:emoji", "cmd:timers", "cmd:tabs", "cmd:windows", "cmd:snippets", "cmd:edit_quicklinks", "cmd:weather", "cmd:schedule", "cmd:translate", "cmd:storage", "cmd:system_monitor", "cmd:search_screenshots", "cmd:chat"] {
+    for want in ["cmd:emoji", CMD_SLUG_GIF, "cmd:timers", "cmd:tabs", "cmd:windows", "cmd:snippets", "cmd:edit_quicklinks", "cmd:weather", "cmd:schedule", "cmd:translate", "cmd:storage", "cmd:system_monitor", "cmd:search_screenshots", "cmd:chat"] {
         assert hk_rows_contain(unbound, want)
     }
-    for skip in ["cmd:quit-all-apps", "cmd:quit-all-other-apps", "cmd:update_install", "bt:connect:aabbccddeeff", CMD_SLUG_GIF] {
+    for skip in ["cmd:quit-all-apps", "cmd:quit-all-other-apps", "cmd:update_install", "bt:connect:aabbccddeeff"] {
         assert !hk_rows_contain(unbound, skip)
     }
     // Sorted alphabetically, all marked unbound with empty chord label.
@@ -558,9 +624,6 @@ test "unbound built-in commands derive from the catalog, respect platform and La
         assert unbound[i].unbound && unbound[i].label == "" && unbound[i].kind == "Command"
         if i > 0 { assert std.Ord.cmp(std.text.lower(unbound[i - 1].title), std.text.lower(unbound[i].title)) != std.Ordering.Greater }
     }
-    // Turning on Labs › GIF Mode surfaces cmd:gif automatically.
-    st.overrides.labs_gif_mode = true
-    assert hk_rows_contain(settings_unbound_hotkey_rows(st), CMD_SLUG_GIF)
 
     // Platform gating hides unsupported built-in commands even against a macOS catalog.
     st.platform = Platform.Linux
