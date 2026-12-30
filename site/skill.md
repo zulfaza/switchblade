@@ -117,7 +117,7 @@ Key settings (run `config list` for every key, type, default, allowed values, an
 - `hyperkey.enabled`, `hyperkey.key`, `hyperkey.shift`, `hyperkey.quick_press` (macOS, Windows; `summon` quick press is macOS-only).
 - `cmd_tab_switcher`, `snippets.auto_expand`, `launch_at_login`, `menu_bar_icon`, `screen_share_private`, `meeting_notifications` (macOS, Windows); `dock_icon` (macOS).
 - `appearance`, `accent`, `ui_scale`, `default_panel`, `default_currency`, `window_gaps`, `auto_updates`, `glass.preset` (macOS, Windows), `glass.backdrop` (Windows), `app_icon`, `app_icon_thread` (macOS, Windows).
-- `search.files`, `search.clipboard`, `search.hide_row_types`, `search.inline_autocomplete`, `search.fallbacks`.
+- `search.files`, `search.clipboard`, `search.snippets`, `search.hide_row_types`, `search.inline_autocomplete`, `search.fallbacks`.
 - `clipboard.enabled`, `clipboard.enter_action`, `clipboard.link_previews`, `clipboard.retention`, `clipboard.max_items`, `clipboard.max_bytes`, `clipboard.ignore_secrets`, `clipboard.cli_access` (the CLI can only turn it off), `clipboard.ignored_apps`, `clipboard.ignored_patterns`.
 - `extensions.disabled`, `opencode.url`, `opencode.ai_model`, `opencode.password_set` (read-only), `labs.expand_motion`.
 - `gif.provider` (`off` by default, `klipy`, `giphy`), `gif.klipy_key`, `gif.giphy_key`: online GIF search with your own API key. A read shows only `set` or `unset`.

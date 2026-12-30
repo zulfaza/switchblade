@@ -30,9 +30,10 @@ For example:
 - Quicklink: `https://github.com/{argument name="Owner"}/{argument name="Repo"}/issues?q={query}`
 
 Use **Tab** and **Shift-Tab** to move between fields, **Return** to submit and **Escape**
-to cancel. Repeating a name reuses the answer.
+to cancel. Repeating a name reuses the answer. In the Snippets list, **Tab** opens the fields of the
+selected snippet.
 A pick list, as in `{argument name="Env" options="dev, staging, prod"}`, starts on its default or its
-first option; **←**, **→** or a letter changes the choice.
+first option; an arrow key or a letter changes the choice.
 Fields are required unless you give them a default or add `optional`, as in
 `{argument name="Note" optional}`. Use the launcher to run a snippet that asks for input;
 typing its keyword in another app won't open the form.

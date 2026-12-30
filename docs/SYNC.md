@@ -76,7 +76,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `Z` | UI scale | Yes |
 | `Q`, `QW` | Snippet auto-expand (macOS, Windows) | Yes |
 | `QT`, `QD` | Snippet trigger and delay (macOS) | Yes |
-| `QE` | Return action on a snippet | Yes |
+| `QE`, `QS` | Return action on a snippet, snippets in the launcher | Yes |
 | `QI` | Apps where snippets never expand (macOS) | Yes between Macs |
 | `CT` | `⌘Tab` window switcher | Yes |
 | `HK` | Hyperkey: on, which key, Shift, what a quick tap sends | Yes between Macs (macOS only) |
