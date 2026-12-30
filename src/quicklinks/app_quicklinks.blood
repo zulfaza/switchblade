@@ -67,8 +67,25 @@ priv fn app_selected_quicklink(st: LauncherState) -> Option<Quicklink> {
 }
 
 priv fn app_open_quicklinks_view(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
-    QuicklinkEditorState.cancel(mut st.overlay.ql_editor)
+    app_ql_editor_reset(mut st)
     app_enter_mode(mut st, mut vs, host, ViewMode.Quicklinks)
+}
+
+/// Whether the form shows unsaved changes, which the next summon opens again.
+priv fn app_ql_draft_showing(st: LauncherState) -> bool {
+    st.mode is ViewMode.Quicklinks && QuicklinkEditorState.has_changes(st.overlay.ql_editor)
+}
+
+/// Leaving the form drops it, but unsaved changes wait until Quicklinks shows again.
+priv fn app_ql_editor_reset(mut st: LauncherState) {
+    if !QuicklinkEditorState.has_changes(st.overlay.ql_editor) { QuicklinkEditorState.cancel(mut st.overlay.ql_editor) }
+}
+
+/// True, with the reason in the footer, when unsaved changes hold the only form.
+priv fn app_ql_draft_refuses(mut st: LauncherState, now_ns: u64) -> bool {
+    if !QuicklinkEditorState.has_changes(st.overlay.ql_editor) { return false }
+    app_refuse(mut st, "Save or cancel the open draft in Quicklinks first", now_ns)
+    true
 }
 
 /// Enter Quicklinks when needed and open the New Quicklink form pre-filled from a browser page.
@@ -82,6 +99,7 @@ priv fn app_open_quicklink_from_page(
     from_mode: ViewMode,
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
+    if app_ql_draft_refuses(mut st, now_ns) { return () }
     if !(st.mode is ViewMode.Quicklinks) {
         app_enter_mode(mut st, mut vs, host, ViewMode.Quicklinks)
     }
@@ -93,6 +111,7 @@ priv fn app_open_quicklink_from_page(
 
 /// Capture the active browser tab and open the focused full-panel New Quicklink form pre-filled with it.
 priv fn app_save_current_page_as_quicklink(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if app_ql_draft_refuses(mut st, now_ns) { return () }
     if st.overlay.ql_editor.editing { return app_refuse(mut st, "Finish editing this Quicklink first", now_ns) }
     app_close_stale_actions(mut st, host)
     let from_mode = st.mode
@@ -127,6 +146,8 @@ priv fn app_edit_quicklink_from_root(mut st: LauncherState, mut vs: LauncherView
     if idx < st.catalog.quicklinks.len() {
         let link = st.catalog.quicklinks[idx].clone()
         app_enter_mode(mut st, mut vs, host, ViewMode.Quicklinks)
+        if app_ql_draft_showing(st) && st.overlay.ql_editor.original is .Some(original) && same_quicklink(original, link) { return () }
+        if app_ql_draft_refuses(mut st, now_ns) { return () }
         QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, link)
         st.overlay.ql_editor.return_mode = ViewMode.Root
         st.dirty = true
@@ -249,8 +270,10 @@ priv fn app_quicklinks_save_editor(mut st: LauncherState, mut vs: LauncherViewSt
     }
 }
 
-priv fn app_quicklinks_cancel_editor(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+/// Close the form, after a second press when that loses unsaved changes.
+priv fn app_quicklinks_cancel_editor(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if ql_picker_open(st) { return app_ql_picker_close(mut st, mut vs, .None) }
+    if QuicklinkEditorState.has_changes(st.overlay.ql_editor) && app_try_arm_confirm(mut st, ConfirmTarget.DiscardDraft, "Press ⎋ or click again to discard your changes", now_ns) { return () }
     let ret_mode = st.overlay.ql_editor.return_mode
     QuicklinkEditorState.cancel(mut st.overlay.ql_editor)
     if !(ret_mode is ViewMode.Quicklinks) {
@@ -410,7 +433,7 @@ priv fn app_quicklinks_editor_key(mut st: LauncherState, mut vs: LauncherViewSta
         app_step_list(mut st, mut vs, ql_picker_viewport(st.overlay.ql_editor.picker), key, mods, now_ns)
         true
     } else if key == KEY_ESCAPE {
-        app_quicklinks_cancel_editor(mut st, mut vs, host)
+        app_quicklinks_cancel_editor(mut st, mut vs, host, now_ns)
         true
     } else if mods.only_cmd() && key == 's' && !ql_picker_open(st) {
         app_quicklinks_save_editor(mut st, mut vs, host, now_ns)
