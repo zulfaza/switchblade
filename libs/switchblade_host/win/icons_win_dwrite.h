@@ -725,6 +725,7 @@ static const SbwSymbolMap sbw_symbol_map[] = {
     { "arrow.left.and.right", 0xE8ABu },
     { "arrow.left.arrow.right", 0xE8ABu },
     { "arrow.left.square", 0xE72Bu },
+    { "arrow.left.to.line", 0xE892u },
     { "arrow.right", 0xE72Au },
     { "arrow.right.circle.fill", 0xE761u },
     { "arrow.right.square", 0xE72Au },

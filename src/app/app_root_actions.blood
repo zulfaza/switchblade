@@ -67,6 +67,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
             return app_set_toast(mut st, "Quicklinks changed. Choose a link again.", now_ns)
         }
     }
+    if st.rows[row_idx].note.clone() is .Some(note) { return app_exec_note_action(mut st, mut vs, host, note, action, now_ns) }
     if rkind is DisplayRowKind.Contact && !contact_row_matches(st.rows[row_idx], st.live.contacts) { return () }
     let live_io = st.is_live()
     match action {
@@ -220,6 +221,12 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
                 open_url(rurl)
                 st.panel.reset_to_root_on_show = true
                 app_hide(mut st, host)
+            } else if rkind is DisplayRowKind.Bookmark {
+                if rurl.len() > 0 && bookmark_url_allowed(rurl) {
+                    let ruri = st.rows[row_idx].uri_key.clone()
+                    app_record_and_hide(mut st, host, ruri, false)
+                    if live_io { open_url(rurl) }
+                }
             } else if rkind is DisplayRowKind.Pane {
                 let ruri = st.rows[row_idx].uri_key.clone()
                 if st.rows[row_idx].setting_row is .Some(srow) {
@@ -271,7 +278,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
         RowActionKind.PasteFile => if rkind is DisplayRowKind.Entry {
             let rtitle = st.rows[row_idx].title.clone()
             let path = root_entry_path(st.idx, st.rows[row_idx])
-            if !app_paste_back_file(mut st, host, path, rtitle, now_ns) {
+            if !app_paste_back_files(mut st, host, [path.clone()], rtitle, now_ns) {
                 host_log(mut st.logs, "switchblade: failed to paste file $rtitle ($path)")
                 app_set_toast(mut st, "Couldn't paste $rtitle", now_ns)
             }
@@ -314,7 +321,14 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
             app_sync_query_metrics(mut st, host)
             app_refresh_results(mut st, mut vs, host)
         }
-        RowActionKind.CopyResult => if !st.rows[row_idx].is_quote_status() {
+        RowActionKind.CopyResult => if root_file_clip(st, row_idx) is .Some(ci) {
+            if app_copy_clip(st, host, ci) {
+                host_haptic(host, HapticKind.Alignment)
+                app_set_toast(mut st, "Copied ${clip_files_label(st.clipboard.items[ci])}", now_ns)
+            } else {
+                app_clip_refused(mut st, ci, now_ns)
+            }
+        } else if !st.rows[row_idx].is_quote_status() {
             app_record_calc_history_row(mut st, st.rows[row_idx].clone(), now_epoch_s())
             let rcopy = st.rows[row_idx].copy_text.clone()
             if rkind is DisplayRowKind.Emoji {
@@ -341,7 +355,9 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
             let pport = st.rows[row_idx].proc_port
             app_exec_pid_port_action(mut st, mut vs, host, ppid, pport, action, now_ns)
         }
-        RowActionKind.PasteClip => if st.rows[row_idx].copy_text.len() > 0 {
+        RowActionKind.PasteClip => if root_file_clip(st, row_idx) is .Some(ci) {
+            if !app_paste_clip(mut st, host, ci, ClipPasteStyle.Rich, "clip", now_ns) { app_clip_refused(mut st, ci, now_ns) }
+        } else if st.rows[row_idx].copy_text.len() > 0 {
             app_record_calc_history_row(mut st, st.rows[row_idx].clone(), now_epoch_s())
             let rcopy = st.rows[row_idx].copy_text.clone()
             if st.rows[row_idx].sensitive {
@@ -442,7 +458,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
                 app_clear_alias(mut st, mut vs, host, ruri, rtitle, now_ns)
                 return ()
             }
-            if !row_takes_hotkey(row) && !(row_fallback_key(row).len() > 0 && OverrideStore.get_hotkey(st.overrides, ruri) is Option.Some) { return () }
+            if !row_takes_hotkey(row) && !(row_is_cmd_fallback(row) && OverrideStore.get_hotkey(st.overrides, ruri) is Option.Some) { return () }
             if action is RowActionKind.ConfigureHotkey {
                 app_open_hotkey_recorder(mut st, host, ruri, rtitle)
             } else {
@@ -717,7 +733,7 @@ priv fn app_exec_ctl_root_row(
                     app_show_confirm_row(mut st, mut vs, host, row.title, row.uri_key, now_ns)
                     app_run_quit_all_apps(mut st, host, scope, now_ns)
                 }
-                ConfirmTarget.ClearUnpinnedClips => ()
+                ConfirmTarget.ClearUnpinnedClips | ConfirmTarget.PortKill { .. } | ConfirmTarget.TrashNote { .. } => ()
                 ConfirmTarget.Script { .. } => {
                     app_show_confirm_row(mut st, mut vs, host, row.title, row.uri_key, now_ns)
                     app_run_script_cmd(mut st, mut vs, host, row.script_id, now_ns)

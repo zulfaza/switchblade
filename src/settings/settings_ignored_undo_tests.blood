@@ -265,3 +265,68 @@ test "App Folders: Return adds a path, a relative one is refused, and a removed 
         assert st.overrides.app_folders == ["~/Apps", "/opt/my apps"]
     }
 }
+
+test "Included Folders: validates, persists, marks idx_stale, ignores held Delete, and undoes with Cmd+Z" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-file-include-undo-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = tabs_state(Platform.MacOS)
+            st.home = home.clone()
+            st.demo = false
+            st.rt.idx_stale = false
+
+            app_open_ignore_list_page(mut st, IgnoreList.FileFolders)
+            // Reject relative paths and bare disk root with a refusal note and no stale mark.
+            iu_add(mut st, mut vs, host, "relative", 90)
+            assert st.overrides.file_include_folders.len() == 0 && !st.rt.idx_stale
+            assert st.panel.settings.page is SettingsPage.FileIncludeFolders { note: "Use a ~/ or absolute folder path, not a disk root", .. }
+            app_ignored_page_set(mut st, "", "")
+            iu_add(mut st, mut vs, host, "/", 95)
+            assert st.overrides.file_include_folders.len() == 0 && !st.rt.idx_stale
+            app_ignored_page_set(mut st, "", "")
+
+            iu_add(mut st, mut vs, host, "~/Pictures/", 100)
+            assert st.rt.idx_stale
+            iu_add(mut st, mut vs, host, "~/.config/switchblade", 110)
+            assert st.overrides.file_include_folders == ["~/Pictures", "~/.config/switchblade"]
+            assert settings_snapshot(st).file_include_folders_n == 2
+            assert load_override_store(home).file_include_folders == ["~/Pictures", "~/.config/switchblade"]
+
+            // Duplicate (case-folded on macOS) is refused.
+            iu_add(mut st, mut vs, host, "~/PICTURES", 112)
+            assert st.overrides.file_include_folders.len() == 2
+            assert st.panel.settings.page is SettingsPage.FileIncludeFolders { note: "Already included", .. }
+            app_ignored_page_set(mut st, "", "")
+
+            let snap = tabs_snapshot(mut vs, st)
+            assert snap.audit_warnings.len() == 0 && tabs_has_ref(snap, "settings:ignored:remove:1")
+
+            // Holding Delete clears the draft and stops before removing saved folders (#591).
+            st.rt.idx_stale = false
+            iu_type(mut st, mut vs, host, "x", 115)
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, mods: 0, a: KEY_BACKSPACE.to_i32(), b: 51, t_ns: 116 }, 116)
+            assert st.panel.settings.page is SettingsPage.FileIncludeFolders { draft: "", .. }
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, mods: MOD_REPEAT, a: KEY_BACKSPACE.to_i32(), b: 51, t_ns: 117 }, 117)
+            assert st.overrides.file_include_folders == ["~/Pictures", "~/.config/switchblade"] && !st.rt.idx_stale
+
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 120)
+            assert st.overrides.file_include_folders == ["~/Pictures"] && st.rt.idx_stale
+            assert load_override_store(home).file_include_folders == ["~/Pictures"]
+
+            st.rt.idx_stale = false
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 130)
+            assert st.overrides.file_include_folders == ["~/Pictures", "~/.config/switchblade"] && st.rt.idx_stale
+            assert load_override_store(home).file_include_folders == ["~/Pictures", "~/.config/switchblade"]
+
+            // Demo mode never schedules a real file scan or exposes watch roots.
+            st.demo = true
+            st.visible = true
+            assert !app_file_scan_due(st) && app_watch_roots(st).len() == 0
+        }
+    }
+}

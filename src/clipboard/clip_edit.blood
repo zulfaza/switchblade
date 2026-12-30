@@ -1,0 +1,94 @@
+/// Edit Entry: change the text of a clip in place, in the snippet editor's text field drawn over the whole
+/// panel. The entry keeps its id, place, pin, time and source; its kind follows the new text.
+namespace switchblade
+
+/// Longest text the editor opens: it lays out every line on each frame.
+priv const CLIP_EDIT_MAX_BYTES: u64 = 65_536
+priv const CLIP_EDIT_RECT: ui.Rect = ui.Rect { x: 24.0, y: 66.0, w: PANEL_W - 48.0, h: 312.0 }
+
+/// Why a new text for a clip was refused.
+@derive(Eq, Copy)
+pub enum ClipEditRefusal { Gone, Blank, TooLong, Ignored, Duplicate }
+
+priv fn ClipEditRefusal.note(r: ClipEditRefusal) -> str {
+    match r {
+        ClipEditRefusal.Gone => "This entry changed or is gone. Close the editor and try again."
+        ClipEditRefusal.Blank => "The entry needs some text"
+        ClipEditRefusal.TooLong => "The text is too long"
+        ClipEditRefusal.Ignored => "An ignore rule stops history from keeping this text"
+        ClipEditRefusal.Duplicate => "Another entry already has this text"
+    }
+}
+
+/// Give text clip `id`, which held `before`, the text `text`. Its RTF and HTML go, as they show the old text.
+pub fn ClipboardHistory.edit_text(mut h: ClipboardHistory, id: ClipId, before: str, text: str) -> Option<ClipEditRefusal> {
+    let ix = clip_find_id(h.items, id) ?? return .Some(ClipEditRefusal.Gone)
+    let old = h.items[ix].clone()
+    if !old.kind.is_text() || old.text != before { return .Some(ClipEditRefusal.Gone) }
+    if clip_is_blank(text) { return .Some(ClipEditRefusal.Blank) }
+    if text.len() > CLIP_MAX_BYTES { return .Some(ClipEditRefusal.TooLong) }
+    if text == before { return .None }
+    if clip_find_text(h.items, text) is .Some { return .Some(ClipEditRefusal.Duplicate) }
+    let next = clip_make_entry(id, text, old.copied_at_s)
+    next.pinned = old.pinned
+    next.src_bundle = old.src_bundle.clone()
+    next.src_name = old.src_name.clone()
+    h.items[ix] = next
+    clip_queue_entry_files(mut h.evicted_image_paths, old)
+    let _ = ClipboardHistory.enforce_limits(mut h)
+    .None
+}
+
+/// Open the editor on clip `ci`.
+priv fn app_clip_edit(mut st: LauncherState, ci: u64, now_ns: u64) {
+    let e = st.clipboard.items[ci].clone()
+    if !e.kind.is_text() {
+        app_set_toast(mut st, "Only text entries can be edited", now_ns)
+    } else if e.text.len() > CLIP_EDIT_MAX_BYTES {
+        app_set_toast(mut st, "This entry is too long to edit here", now_ns)
+    } else {
+        ActionsMenuState.close(mut st.overlay.actions)
+        st.overlay.snip_ed = SnippetEditorState {
+            open: true,
+            subject: SnipEdSubject.Clip { id: e.id, before: e.text.clone(), rich: clip_has_rich(e) },
+            field: SnippetField.Entry,
+            content: snip_field_at_end(e.text, false),
+        }
+        st.dirty = true
+    }
+}
+
+/// Save the editor's text to clip `id`; a refusal keeps the draft and says why.
+priv fn app_clip_edit_commit(mut st: LauncherState, id: ClipId, before: str, now_ns: u64) needs { Store, std.sys.Clock } {
+    let text = st.overlay.snip_ed.content.text.clone()
+    let refusal = if text != before && clip_should_skip_text(st.overrides, text) { Option<ClipEditRefusal>.Some(ClipEditRefusal.Ignored) }
+        else { ClipboardHistory.edit_text(mut st.clipboard, id, before, text) }
+    if refusal is .Some(why) {
+        st.overlay.snip_ed.note = why.note()
+        st.dirty = true
+        return ()
+    }
+    app_snip_editor_close(mut st)
+    if text != before {
+        app_after_clip_recorded(mut st, .Some(id))
+        app_set_toast(mut st, "Entry saved", now_ns)
+    }
+}
+
+priv fn render_clip_editor(mut vs: LauncherViewState, st: LauncherState, rich: bool, clip: ui.Rect) needs { TextMeasure } {
+    let ed = st.overlay.snip_ed
+    view_emit_back_btn(mut vs, clip)
+    view_text(mut vs, ui.Rect { x: MODE_SEARCH_X, y: 17.0, w: 300.0, h: 22.0 }, clip, "Edit Entry", size: TYPE_HEADLINE, weight: 1, ink: Ink.Title, state: State.Selected)
+    view_box(mut vs, CLIP_EDIT_RECT, clip, RADIUS_CONTROL, 1.0, view_glass_themed(vs.th, GlassTone.ControlLit), view_glass_themed(vs.th, GlassTone.AccentStrong))
+    view_emit_snip_ed_text(mut vs, SnippetField.Entry, ed.content, "Type the text of this entry", true, clip)
+    let note_r = ui.Rect { x: CLIP_EDIT_RECT.x, y: 390.0, w: CLIP_EDIT_RECT.w, h: 18.0 }
+    let tip = if rich { "Saving a change removes the formatting of this entry" } else { "" }
+    let (line, ink) = if ed.note.len() > 0 { (ed.note.clone(), Ink.Warn) } else { (tip, Ink.Quiet) }
+    if line.len() > 0 { view_text(mut vs, note_r, clip, view_fit_text(line, note_r.w, TYPE_CHIP, 1), size: TYPE_CHIP, weight: 1, ink: ink) }
+    let hints: Vec<FooterHint> = [
+        FooterHint { label: "New Line", keys: ["⇧", "↵"] },
+        FooterHint { label: "Cancel", keys: ["⎋"] },
+        FooterHint { label: "Save", keys: ["↵"], primary: true },
+    ]
+    view_emit_footer(mut vs, FooterLeft { symbol: "doc.on.clipboard", label: "Clipboard" }, st.overlay.toast, hints, clip)
+}

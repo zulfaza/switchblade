@@ -1,0 +1,96 @@
+/// Paste and stay: puts a clip or an emoji into the app behind the panel while the panel stays open, with
+/// the list, its order and the selection as they are. macOS only; elsewhere the text is copied instead.
+namespace switchblade
+
+/// What one paste with the panel open puts into the other app.
+pub enum InPlacePaste {
+    Text { paste: RichPaste },
+    Image { path: str },
+    Files { paths: Vec<str> },
+}
+
+/// Shortest time between two pastes with the panel open. The other app reads the pasteboard only when it
+/// handles the key press, so an earlier second paste could replace the first one's text.
+priv const IN_PLACE_SETTLE_NS: u64 = 250_000_000
+
+/// Whether this platform can paste behind an open panel.
+priv fn paste_in_place_supported(p: Platform) -> bool {
+    p.is_macos()
+}
+
+/// The chord that adds a clip to the Paste Stack or an emoji to a combo; Option+Return is the paste that
+/// stays where the platform has it.
+priv fn stack_add_shortcut(p: Platform) -> str {
+    if paste_in_place_supported(p) { "⌥⌘↵" } else { "⌥↵" }
+}
+
+/// What Option+Return runs in a list whose other Option+Return action is `add`; none without the chord.
+priv fn alt_return_action(p: Platform, mods: KeyMods, add: RowActionKind) -> Option<RowActionKind> {
+    if !mods.alt || mods.shift || mods.ctrl { return .None }
+    if !paste_in_place_supported(p) { return if mods.cmd { .None } else { .Some(add) } }
+    .Some(if mods.cmd { add } else { RowActionKind.PasteStay })
+}
+
+priv fn paste_stay_action() -> RowAction {
+    RowAction { keywords: "keep window open stay again several", ..act_make(RowActionKind.PasteStay, "Paste Without Closing", "doc.on.clipboard.fill", "⌥↵") }
+}
+
+/// Copy `what` when it could not be pasted; false when its file is missing.
+priv fn paste_in_place_copy(host: HostHandle, what: InPlacePaste) -> bool needs { Clipboard } {
+    match what {
+        InPlacePaste.Text { paste } => {
+            if paste.rtf.len() + paste.html.len() == 0 || !host_write_clipboard_rich(host, paste.text, paste.rtf, paste.html) {
+                host_write_clipboard(host, paste.text)
+            }
+            true
+        }
+        InPlacePaste.Image { path } => host_write_clipboard_image(host, path)
+        InPlacePaste.Files { paths } => Clipboard.write_files(host, paths)
+    }
+}
+
+priv fn app_in_place_untrusted(mut st: LauncherState, host: HostHandle, what: InPlacePaste, emoji: bool) -> bool needs { AppServices } {
+    match what {
+        InPlacePaste.Text { paste } => app_ax_primer_if_untrusted(mut st, host, paste.text, emoji)
+        InPlacePaste.Image { path } => app_ax_primer_if_untrusted_image(mut st, host, path)
+        InPlacePaste.Files { paths } => !host_ax_is_trusted() && app_ax_primer_with_files(mut st, host, paths)
+    }
+}
+
+/// Paste `what` behind the open panel. False when its file is missing.
+priv fn app_paste_in_place(mut st: LauncherState, host: HostHandle, what: InPlacePaste, label: str, now_ns: u64) -> bool needs { AppServices } {
+    if st.rt.in_place_ns > 0 && now_ns >= st.rt.in_place_ns && now_ns - st.rt.in_place_ns < IN_PLACE_SETTLE_NS { return true }
+    let emoji = st.mode is ViewMode.Emoji
+    if st.is_live() {
+        if app_in_place_untrusted(mut st, host, what, emoji) { return true }
+        if !Clipboard.paste_in_place(host, what) {
+            if !paste_in_place_copy(host, what) { return false }
+            app_set_toast(mut st, "Copied $label", now_ns)
+            return true
+        }
+    }
+    st.rt.in_place_ns = now_ns
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, "Pasted $label", now_ns)
+    true
+}
+
+/// Paste clip `ci` behind the open panel, in the form Return would paste it.
+priv fn app_paste_clip_in_place(mut st: LauncherState, host: HostHandle, ci: u64, now_ns: u64) needs { AppServices } {
+    let e = st.clipboard.items[ci].clone()
+    let plain = clip_enter_kind(st.overrides.clip_enter_action, e.kind) is RowActionKind.PastePlainClip
+    let (what, label): (InPlacePaste, str) = match e.kind {
+        ClipKind.Image => (InPlacePaste.Image { path: e.image_path.clone() }, "image")
+        ClipKind.File => if plain {
+            (InPlacePaste.Text { paste: RichPaste { text: e.text.clone() } }, "paths")
+        } else {
+            (InPlacePaste.Files { paths: e.files.clone() }, clip_files_label(e))
+        }
+        _ => if plain {
+            (InPlacePaste.Text { paste: RichPaste { text: e.text.clone() } }, "plain text")
+        } else {
+            (InPlacePaste.Text { paste: RichPaste { text: e.text.clone(), rtf: e.rtf.clone(), html: e.html.clone() } }, "clip")
+        }
+    }
+    if !app_paste_in_place(mut st, host, what, label, now_ns) { app_clip_refused(mut st, ci, now_ns) }
+}

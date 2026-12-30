@@ -68,7 +68,7 @@ Include `{query}` in a quicklink URL to make it searchable. `import` formats: `a
 
 ## Features
 
-These need the running app. Errors go to stderr, and the exit code is `0` only on success. Private data (window titles, snippets, menus, timer labels, calculator history) needs an app started with `--allow-private` or `--demo`. Anything that deletes, closes or quits needs `--confirm`.
+These need the running app. Errors go to stderr, and the exit code is `0` only on success. Private data (window titles, snippets, notes, menus, timer labels, calculator history) needs an app started with `--allow-private` or `--demo`. Anything that deletes, closes or quits needs `--confirm`.
 
 ```sh
 switchblade actions list <query> [--row N]                 # the ⌘K actions of a search result
@@ -92,6 +92,7 @@ switchblade keep-awake [on|off]
 switchblade calc <expression> | calc history
 switchblade timers list | start 10m tea | pause|resume|reset|remove [number] | add <seconds> | clear
 switchblade snippets expand <keyword> --set NAME=VALUE [--copy | --paste]
+switchblade notes list|search|read|create|append|write|rename|trash   # Markdown notes; also without the app
 ```
 
 An item is its key from `search`, or its exact title.
@@ -136,6 +137,7 @@ Run `switchblade mcp [--socket PATH]` as a stdio JSON-RPC 2.0 server (protocol `
 - **Status & UI:** `switchblade_status`, `switchblade_inspect`, `switchblade_screenshot`, `switchblade_logs_tail`, `switchblade_show`, `switchblade_hide`, `switchblade_quit`, `switchblade_switch_mode`, `switchblade_toast`
 - **Search & actions:** `switchblade_search`, `switchblade_run`, `switchblade_active_tab`
 - **Quicklinks & snippets:** `switchblade_quicklinks_list`, `switchblade_quicklinks_add` (supports `orig_keyword` to update/rename), `switchblade_quicklinks_remove`, `switchblade_quicklinks_save_active_tab`, `switchblade_snippets_list`, `switchblade_snippets_add`, `switchblade_snippets_remove`, `switchblade_import`
+- **Notes:** `switchblade_notes_list|search|read|create|append|write|rename|trash`
 - **Settings:** `switchblade_config_list`, `switchblade_config_get`, `switchblade_config_set`, `switchblade_config_reset`
 - **Row actions:** `switchblade_actions_list`, `switchblade_actions_run`
 - **Extensions:** `switchblade_ext_run`, `_view`, `_act`, `_submit`, `_back`, `_close`, `_refresh`, `_status`, `_menu_bar`

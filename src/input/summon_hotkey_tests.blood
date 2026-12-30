@@ -94,8 +94,15 @@ test "parse_summon_hotkey and summon_hotkey_slug handle presets, custom chords, 
     assert parse_summon_hotkey("f13", Platform.MacOS) == .Some(f13)
     assert summon_hotkey_slug(f13) == "f13"
 
-    // Reject empty, bare non-F-keys, Shift-only, reserved Cmd chords, duplicates, and unsupported keys.
-    for bad in ["", "space", "shift+space", "cmd+q", "cmd+c", "cmd+tab", "cmd+escape", "cmd+cmd+space", "cmd+", "+space", "f0", "f21", "bogus+space", "unknown"] {
+    // Soft-reserved Cmd chords are accepted when explicitly configured.
+    assert parse_summon_hotkey("cmd+p", Platform.MacOS) == .Some(SummonHotkey.Custom { mac_keycode: 35, mods: MOD_CMD })
+    assert parse_summon_hotkey("cmd+g", Platform.MacOS) == .Some(SummonHotkey.Custom { mac_keycode: 5, mods: MOD_CMD })
+    assert parse_summon_hotkey("cmd+1", Platform.MacOS) == .Some(SummonHotkey.Custom { mac_keycode: 18, mods: MOD_CMD })
+    assert parse_summon_hotkey("ctrl+p", Platform.Windows) == .Some(SummonHotkey.Custom { mac_keycode: 35, mods: MOD_CMD })
+    assert parse_summon_hotkey("ctrl+p", Platform.Linux) == .Some(SummonHotkey.Custom { mac_keycode: 35, mods: MOD_CMD })
+
+    // Reject empty, bare non-F-keys, Shift-only, hard-blocked Cmd chords, duplicates, and unsupported keys.
+    for bad in ["", "space", "shift+space", "cmd+q", "cmd+w", "cmd+h", "cmd+m", "cmd+c", "cmd+v", "cmd+x", "cmd+z", "cmd+a", "cmd+tab", "cmd+escape", "cmd+cmd+space", "cmd+", "+space", "f0", "f21", "bogus+space", "unknown"] {
         assert parse_summon_hotkey(bad, Platform.MacOS) is .None
     }
 }
@@ -507,16 +514,47 @@ test "non-ANSI layout summon hotkeys keep their recorded label and hardware keyc
         assert OverrideStore.decode_tsv(raw_us).summon_hotkey == us_i
         assert OverrideStore.decode_tsv("K\tcustom\t1\t34\ti\n").summon_hotkey == us_i
 
-        // U.S. ⌘G remains reserved, and reserved or malformed custom K rows revert to Auto.
+        // U.S. ⌘G is soft-reserved (warns first, binds on confirm); explicit K rows survive reload.
         app_open_summon_hotkey_recorder(mut st, host)
         hk_key(mut st, mut vs, host, 'g', 5, MOD_CMD, 160)
-        assert st.overlay.actions.recording() && st.overlay.actions.rec.note.contains("reserved")
+        assert st.overlay.actions.recording() && st.overlay.actions.rec.pending_warn()
+        assert st.overlay.actions.rec.note == "⌘G is used by many apps — press again or ↵"
+        assert st.overrides.summon_hotkey == us_i
+        hk_key(mut st, mut vs, host, KEY_RETURN, 36, 0, 161)
+        let us_g = SummonHotkey.Custom { mac_keycode: 5, mods: MOD_CMD }
+        assert !st.overlay.actions.open && st.overrides.summon_hotkey == us_g
+        assert OverrideStore.decode_tsv("K\tcmd+g\n").summon_hotkey == us_g
+        assert OverrideStore.decode_tsv("K\tcustom\t1\t5\n").summon_hotkey == us_g
+        assert OverrideStore.decode_tsv("K\tcustom\t1\t5\tg\n").summon_hotkey == us_g
+        assert OverrideStore.decode_tsv("K\tcustom\t1\t34\tg\n").summon_hotkey == SummonHotkey.Custom { mac_keycode: 34, mods: MOD_CMD, key_ascii: 'g' }
+
+        // Re-pressing the already-active soft-reserved summon chord says so instead of warning.
+        app_open_summon_hotkey_recorder(mut st, host)
+        hk_key(mut st, mut vs, host, 'g', 5, MOD_CMD, 162)
+        assert st.overlay.actions.rec.pending is .None && st.overlay.actions.rec.note == "Already your summon shortcut"
+        // Hard-blocked ⌘Q and ⌘W stay refused in the recorder, and hard-blocked or malformed K rows revert to Auto.
+        hk_key(mut st, mut vs, host, 'q', 12, MOD_CMD, 163)
+        assert st.overlay.actions.rec.pending is .None && st.overlay.actions.rec.note == "⌘Q is reserved — try adding ⇧ or ⌥"
         app_recorder_close(mut st, host)
+        // Custom item recorder protects an active soft-reserved summon chord without warning.
+        app_open_hotkey_recorder(mut st, host, "cmd:emoji", "Emoji")
+        hk_key(mut st, mut vs, host, 'g', 5, MOD_CMD, 164)
+        assert st.overlay.actions.rec.pending is .None && st.overlay.actions.rec.note == "Reserved for Summon Switchblade"
+        app_recorder_close(mut st, host)
+        // Non-ANSI soft-reserved summon chord (Dvorak ⌘P on ANSI R, keycode 15) confirms on repeat press and round-trips.
+        app_open_summon_hotkey_recorder(mut st, host)
+        hk_key(mut st, mut vs, host, 'p', 15, MOD_CMD, 165)
+        assert st.overlay.actions.rec.pending_warn()
+        hk_key(mut st, mut vs, host, 'p', 15, MOD_CMD, 166)
+        let dvorak_p = SummonHotkey.Custom { mac_keycode: 15, mods: MOD_CMD, key_ascii: 'p' }
+        assert !st.overlay.actions.open && st.overrides.summon_hotkey == dvorak_p
+        assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides)).summon_hotkey == dvorak_p
         for bad in [
-            "K\tcmd+g\n",
-            "K\tcustom\t1\t5\n",
-            "K\tcustom\t1\t5\tg\n",
-            "K\tcustom\t1\t34\tg\n",
+            "K\tcmd+q\n",
+            "K\tcmd+w\n",
+            "K\tcustom\t1\t12\n",
+            "K\tcustom\t1\t13\n",
+            "K\tcustom\t1\t12\tq\n",
             "K\tcustom\t1\t7\tq\n",
             "K\tcustom\t1\t5\t\n",
             "K\tcustom\t1\t5\tbogus\n",

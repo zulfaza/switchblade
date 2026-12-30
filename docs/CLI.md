@@ -10,13 +10,13 @@ the commands. `switchblade <command> --help` explains one.
   wrong command line. Errors go to standard error.
 - **JSON:** the commands from [Extensions](#extensions-and-plugins) to [Snippets](#snippets) print short
   text, and one JSON line with `--json`: `{"ok":true,"data":...}` or `{"ok":false,"error":"..."}`. The
-  other commands in [The app](#the-app) print JSON always.
-- **Private data:** window titles, snippets, menus, timer labels, the calculator history and live screenshots
+  other commands print JSON always.
+- **Private data:** window titles, snippets, notes, menus, timer labels, the calculator history and live screenshots
   need an app that started with `--allow-private` or `--demo`.
 - **Confirmation:** a command that deletes, closes or quits something needs `--confirm`.
 - **App not running:** the command says so and exits with `1`. `status`, `search`, `commands`, `config`,
-  `quicklinks`, `snippets list|add|set|remove`, `import`, `ai-model`, `active-tab` and the `ext` pack
-  commands also work without the app.
+  `quicklinks`, `snippets list|add|set|remove`, `notes`, `import`, `ai-model`, `active-tab` and the `ext`
+  pack commands also work without the app.
 - **Socket:** put `--socket PATH` before the command to reach one instance: `switchblade ctl --socket PATH status`.
 
 ## The app
@@ -127,7 +127,7 @@ switchblade emoji keywords rocket --clear
 switchblade emoji tone 👋 --set medium
 ```
 
-`config set emoji.skin_tone medium` sets the tone of every emoji.
+`config set emoji_skin_tone medium` sets the tone of every emoji.
 
 ## Menus, audio and sleep
 
@@ -171,12 +171,27 @@ switchblade snippets remove ";hi"
 `expand` prints the text. `--copy` puts it on the clipboard and `--paste` pastes it into the front app. A
 missing argument is an error that names it. `{selection}` is empty here.
 
+## Notes
+
+```sh
+switchblade notes list --limit 20
+switchblade notes search "trail map"
+switchblade notes create "Weekend trip" "# Packing"
+switchblade notes read "Weekend trip"        # text, path and rev
+switchblade notes append "Weekend trip" "- Tent"
+switchblade notes write "Weekend trip" "New text" --overwrite   # or: --rev R from `read`
+switchblade notes rename "Weekend trip" "Summer trip"
+switchblade notes trash "Summer trip" --confirm   # macOS
+```
+
+Each reply is JSON. See [Notes](NOTES.md) for the rules.
+
 ## Quicklinks and import
 
 ```sh
 switchblade quicklinks list
-switchblade quicklinks add wiki "https://example.com/?q={query}" --name Wiki
-switchblade quicklinks remove wiki
+switchblade quicklinks add shop "https://example.com/?q={query}" --name Shop
+switchblade quicklinks remove shop
 switchblade quicklinks save-tab --keyword now
 switchblade import export.json --dry-run    # Raycast, Alfred, Espanso and other formats
 ```

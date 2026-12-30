@@ -330,6 +330,32 @@ static void test_scripts_and_ext_env(const char *tmp) {
     unlink(dump_path);
     unlink(done_path);
 
+    // 4b. Multi-arg NUL-encoded script argv (#351): preserves empty $1, passes $2/$3 without a shell, caps at 3.
+    char argv_script[1024];
+    snprintf(argv_script, sizeof(argv_script), "%s/argv.sh", tmp);
+    snprintf(body, sizeof(body),
+             "#!/bin/sh\n"
+             "printf 'ARGC=%%s\\nA1=%%s\\nA2=%%s\\nA3=%%s\\nENV1=%%s\\n' \"$#\" \"$1\" \"$2\" \"$3\" \"${SWITCHBLADE_ARG:-NONE}\" > '%s'\n",
+             dump_path);
+    write_bytes(argv_script, body, strlen(body), 0755);
+    prev = g_script_done;
+    const uint8_t multi[] = "\0two words\0$(echo bad)\0fourth\0";
+    CHECK(switchblade_mac_run_script(
+        1u, (const uint8_t *)argv_script, strlen(argv_script), 2048u,
+        multi, sizeof(multi) - 1u, NULL, 0u, NULL, 0u, NULL, 0u) == 1u);
+    CHECK(wait_counter(&g_script_done, prev + 1, 5000));
+    (void)switchblade_mac_script_read(1u, rec, sizeof(rec));
+    CHECK(read_file_str(dump_path, dump, 65536u) > 0u);
+    CHECK(has_line(dump, "ARGC=3"));
+    CHECK(has_line(dump, "A1="));
+    CHECK(has_line(dump, "A2=two words"));
+    CHECK(has_line(dump, "A3=$(echo bad)"));
+    CHECK(has_line(dump, "ENV1=NONE"));
+    CHECK(switchblade_mac_run_script(
+        1u, (const uint8_t *)argv_script, strlen(argv_script), 2048u,
+        multi, (64u * 1024u) + 1u, NULL, 0u, NULL, 0u, NULL, 0u) == 0u);
+    unlink(dump_path);
+
     // 5. Regular app-launch os_lin_spawn_detached_exec keeps SSH_AUTH_SOCK intact.
     char *app_argv[] = { script_path, NULL };
     CHECK(os_lin_spawn_detached_exec(script_path, app_argv, tmp, false, 1u));

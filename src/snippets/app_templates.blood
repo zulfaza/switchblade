@@ -38,6 +38,12 @@ priv fn app_template_still_current(st: LauncherState) -> bool {
             .Some(cur) => win_size_index(st.live.win_layout.sizes, cur) is .Some
             .None => true
         }
+        TemplateTarget.Script { sc, .. } => {
+            match ScriptCatalog.find_path(st.catalog.scripts, sc.path) {
+                .Some(cur) => cur.title == sc.title && cur.args == sc.args
+                .None => false
+            }
+        }
     }
 }
 
@@ -87,6 +93,25 @@ priv fn app_open_quicklink_template(mut st: LauncherState, ql: Quicklink, query:
     ActionsMenuState.close(mut st.overlay.actions)
     TemplateFormState.open_quicklink(mut st.overlay.tpl_form, ql, query, copy_only, move fields)
     st.dirty = true
+}
+
+/// Open the 1-3 field argument form for Script Command `sc`.
+priv fn app_open_script_form(mut st: LauncherState, sc: ScriptCmd, stdin_text: str, run: ScriptRun) {
+    if sc.args.len() == 0 { return () }
+    ActionsMenuState.close(mut st.overlay.actions)
+    TemplateFormState.open_script(mut st.overlay.tpl_form, sc, stdin_text, run)
+    st.dirty = true
+}
+
+/// Tab entry for a Script Command: open the form for multi-arg, optional, or password scripts,
+/// else stage the inline single-argument chip on Root.
+priv fn app_stage_or_prompt_script(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, sc: ScriptCmd) needs { AppServices, std.sys.Clock } {
+    if script_uses_arg_form(sc) {
+        let stdin_text = app_resolve_script_stdin(st, host, sc.input)
+        app_open_script_form(mut st, sc, stdin_text, ScriptRun.Primary)
+    } else {
+        app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Script { sc: sc.clone() })
+    }
 }
 
 /// Tab entry for a Quicklink: prompt named fields immediately when there is no `{query}`, else
@@ -142,6 +167,12 @@ priv fn app_template_form_submit(mut st: LauncherState, mut vs: LauncherViewStat
     if target is TemplateTarget.WindowSize { id } { return app_win_size_form_submit(mut st, mut vs, host, id, now_ns) }
     let fields = st.overlay.tpl_form.fields.clone()
     let values = TemplateFormState.values(st.overlay.tpl_form)
+    if target is TemplateTarget.Script { sc, run, .. } && sc.needs_confirm {
+        let confirm = ConfirmTarget.Script { key: script_key(sc), args: script_build_argv(sc, values), run }
+        if !app_is_target_armed(st, confirm, now_ns) {
+            return app_arm_confirm(mut st, move confirm, "Press ↵ again to run ${sc.title}", now_ns)
+        }
+    }
     app_template_form_close(mut st)
     match target {
         TemplateTarget.Snippet { usage_key, name, content, output, delivery, .. } => {
@@ -165,8 +196,8 @@ priv fn app_template_form_submit(mut st: LauncherState, mut vs: LauncherViewStat
         }
         TemplateTarget.Quicklink { ql, query, copy_only } => {
             let url = quicklink_url_with_args(ql, tpl_quicklink_query(ql, query, values), fields, values)
-            if !quicklink_url_allowed(url) {
-                app_set_toast(mut st, "URL must start with https:// or http://", now_ns)
+            if !quicklink_expanded_allowed(ql.url, url) {
+                app_set_toast(mut st, QUICKLINK_INVALID_TARGET_ERR, now_ns)
                 return ()
             }
             if copy_only {
@@ -189,6 +220,7 @@ priv fn app_template_form_submit(mut st: LauncherState, mut vs: LauncherViewStat
                 }
             }
         }
+        TemplateTarget.Script { sc, stdin_text, run } => app_launch_script_req(mut st, mut vs, host, sc, script_build_argv(sc, values), stdin_text, run, now_ns)
         TemplateTarget.WindowSize { .. } | TemplateTarget.None => ()
     }
 }

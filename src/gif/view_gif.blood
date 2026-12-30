@@ -1,31 +1,11 @@
-/// GIF mode: a 4-column grid of library GIFs (first-frame thumbnails where the host draws them, a
-/// play glyph otherwise), or a convert card when the query names a video. The footer carries the
+/// GIF mode: an edge-to-edge 4-column masonry grid of library GIFs (streaming animated slots when
+/// loaded, still first-frame thumbnails or a play glyph otherwise), or a convert card when the
+/// query names a video. The footer carries the selected GIF's name, tags and dimensions, or the
 /// running conversion's progress.
 namespace switchblade
 
-priv const GIF_COLS: u64 = 4
-priv const GIF_GAP: f32 = 8.0
-/// 4 × 175.5 + 3 × 8 = 726, flush with the emoji grid's outer edges.
-priv const GIF_TILE_W: f32 = 175.5
-priv const GIF_TILE_H: f32 = 132.0
-priv const GIF_LABEL_H: f32 = 26.0
-
-@budget(max_heap_allocs: 0)
-priv fn gif_grid_viewport(count: u64) -> ListViewport {
-    ListViewport.standard_ex(LIST_TOP, (count + GIF_COLS - 1) / GIF_COLS, row_h: GIF_TILE_H + GIF_GAP, tail_gap: GIF_GAP)
-}
-
-/// The tile under (`px`, `py`) at scroll `scroll_y`, as an index into the hits.
-priv fn hit_test_gif_tile(px: f32, py: f32, scroll_y: f32, count: u64) -> Option<u64> {
-    if px < EMOJI_GRID_X { return .None }
-    let lv = gif_grid_viewport(count)
-    let row = lv.hit(py, scroll_y) ?? return .None
-    let cell_w = GIF_TILE_W + GIF_GAP
-    let col = ((px - EMOJI_GRID_X) / cell_w).floor().to_u64()
-    let lx = (px - EMOJI_GRID_X) - col.to_f32() * cell_w
-    let idx = row * GIF_COLS + col
-    if col < GIF_COLS && lx < GIF_TILE_W && idx < count { .Some(idx) } else { .None }
-}
+priv const GIF_SEL_RING_W: f32 = 2.0
+priv const GIF_HOVER_RING_W: f32 = 1.5
 
 priv fn gif_empty_state(g: GifState) -> EmptyState {
     if g.request is .Some(req) {
@@ -46,47 +26,93 @@ priv fn gif_empty_state(g: GifState) -> EmptyState {
     EmptyState { symbol: "magnifyingglass", headline: "No matching GIFs", message: "Try another word, or paste an X post or video link to make one" }
 }
 
-priv fn gif_emit_tile(mut vs: LauncherViewState, glass: GlassConfig, it: GifItem, tile: ui.Rect, idx: u64, selected: bool, actions_open: bool, clip: ui.Rect) {
-    if selected {
-        view_box(mut vs, tile, clip, RADIUS_INNER, RULE_W, view_glass_themed(vs.th, GlassTone.Control), view_glass_themed(vs.th, GlassTone.ControlRim))
-        view_emit_selection_surface(mut vs, glass, tile, RADIUS_INNER, clip)
+/// Footer summary for the selected GIF: name, optional tags, and optional `W×H` dimensions.
+priv fn gif_footer_label(it: GifItem) -> str {
+    let out = it.name.clone()
+    if it.tags.len() > 0 { out.push("  ·  ${it.tags}") }
+    if it.width > 0 && it.height > 0 { out.push("  ·  ${it.width}×${it.height}") }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gif_expand_rect(r: ui.Rect, pad: f32) -> ui.Rect {
+    ui.Rect { x: r.x - pad, y: r.y - pad, w: r.w + pad * 2.0, h: r.h + pad * 2.0 }
+}
+
+/// Push an aspect-filled (cover) animated GIF frame clipped to `tile` with rounded unclipped corners.
+@budget(max_heap_allocs: 0)
+priv fn gif_emit_cover_image(mut fb: ui.FrameBuffers, rect: ui.Rect, clip: ui.Rect, slot: u32, img_w: u32, img_h: u32, radius: f32) {
+    let vis = ui.slab.clip_to(clip, rect)
+    if vis.w <= 0.0 || vis.h <= 0.0 || img_w == 0 || img_h == 0 { return () }
+    let ratio = (img_w.to_f32() / img_h.to_f32()) / (std.num.max(rect.w, 1.0) / std.num.max(rect.h, 1.0))
+    let u0: f32 = if ratio > 1.0 { 0.5 - 0.5 / ratio } else { 0.0 }
+    let u1: f32 = if ratio > 1.0 { 0.5 + 0.5 / ratio } else { 1.0 }
+    let v0: f32 = if ratio < 1.0 { 0.5 - 0.5 * ratio } else { 0.0 }
+    let v1: f32 = if ratio < 1.0 { 0.5 + 0.5 * ratio } else { 1.0 }
+    let rt: f32 = if vis.y > rect.y + 0.25 { 0.0 } else { radius }
+    let rb: f32 = if vis.y + vis.h < rect.y + rect.h - 0.25 { 0.0 } else { radius }
+    let flags: u32 = if (rt > 0.0 || rb > 0.0) && fb.clips.len() < ui.MAX_CLIPS {
+        let ix = fb.clips.len().to_u32()
+        fb.clips.push(ui.clip_rect_rounded(vis, rt, rt, rb, rb))
+        ui.IMAGE_CLIP_INDEX | (ix << 16)
     } else {
-        view_fill(mut vs, tile, clip, RADIUS_INNER, view_glass_themed(vs.th, GlassTone.Tile))
-        if view_is_hovered(vs, RowHoverCheck { row: idx, selected, actions_open }) { view_emit_hover_surface(mut vs, tile, RADIUS_INNER, clip) }
+        0
     }
-    let thumb = tile.inset(6.0).with_h(GIF_TILE_H - 12.0 - GIF_LABEL_H)
-    view_fill(mut vs, thumb, clip, RADIUS_INNER - 4.0, view_glass_themed(vs.th, GlassTone.Control))
-    view_emit_icon(mut vs, thumb, clip, it.path, ICON_GIF_THUMB, 0, RADIUS_INNER - 4.0, IconTint.Role { ink: Ink.Faint, state: State.Rest })
-    let label = ui.Rect { x: tile.x + 10.0, y: thumb.y + thumb.h + 5.0, w: tile.w - 20.0, h: 18.0 }
-    view_text(mut vs, label, clip, it.name, size: TYPE_UI, align: 1, ink: if selected { Ink.Title } else { Ink.Text }, state: if selected { State.Selected } else { State.Rest })
+    encode_image_uv(mut fb, rect, clip, ui.ImageId { raw: slot }, u0, v0, u1, v1, flags, 1.0)
+}
+
+priv fn gif_emit_tile(
+    mut vs: LauncherViewState,
+    glass: GlassConfig,
+    anim: GifAnimPool,
+    it: GifItem,
+    tile: ui.Rect,
+    idx: u64,
+    selected: bool,
+    actions_open: bool,
+    clip: ui.Rect,
+) {
+    // Base quads draw before base images, so selection and hover rings sit just outside the
+    // edge-to-edge tile (inside the 8 pt gutter) and stay cleanly beneath the ⌘K overlay.
+    if selected {
+        let ring = gif_expand_rect(tile, GIF_SEL_RING_W)
+        view_emit_selection_surface(mut vs, glass, ring, RADIUS_INNER + GIF_SEL_RING_W, clip)
+        view_box(mut vs, ring, clip, RADIUS_INNER + GIF_SEL_RING_W, GIF_SEL_RING_W, color_clear(), view_glass_themed(vs.th, GlassTone.AccentStrong))
+    } else if view_is_hovered(vs, RowHoverCheck { row: idx, selected, actions_open }) {
+        let ring = gif_expand_rect(tile, GIF_HOVER_RING_W)
+        view_box(mut vs, ring, clip, RADIUS_INNER + GIF_HOVER_RING_W, GIF_HOVER_RING_W, color_clear(), view_glass_themed(vs.th, GlassTone.ControlLitRim))
+    }
+    view_fill(mut vs, tile, clip, RADIUS_INNER, view_glass_themed(vs.th, GlassTone.Tile))
+    if GifAnimPool.slot_for(anim, it.path) is .Some((slot, uw, uh)) {
+        gif_emit_cover_image(mut vs.buffers, tile, clip, slot, uw, uh, RADIUS_INNER)
+    } else {
+        view_emit_icon(mut vs, tile, clip, it.path, ICON_GIF_THUMB, 0, RADIUS_INNER, IconTint.Role { ink: Ink.Faint, state: State.Rest })
+    }
 }
 
 priv fn render_gif_view(mut vs: LauncherViewState, st: LauncherState, sy: f32, options: FrameOptions, clip: ui.Rect) needs { TextMeasure } {
     let g = st.live.gif
-    let cnt = g.hits.len()
+    let cnt = std.num.min(g.hits.len(), g.layout.tiles.len())
     let open = st.overlay.actions.open
-    view_emit_counted_header(mut vs, st.query, st.input.query_w, "Search GIFs or paste a link…", cnt, SearchInputOptions { sel_all: options.query_sel_all, hide_caret: open }, clip)
+    view_emit_counted_header(mut vs, st.query, st.input.query_w, "Search GIFs or paste a link…", g.hits.len(), SearchInputOptions { sel_all: options.query_sel_all, hide_caret: open }, clip)
     if cnt == 0 {
         view_emit_empty_state(mut vs, gif_empty_state(g), clip)
     } else {
-        let cell_w = GIF_TILE_W + GIF_GAP
-        let lv = gif_grid_viewport(cnt)
+        let lv = gif_grid_viewport(g.layout.content_h)
         let grid_clip = lv.clip(sy, 0.0, PANEL_W)
-        for row: u64 in lv.first_row(sy)..lv.end_row(sy) {
-            for col: u64 in 0..GIF_COLS {
-                let idx = row * GIF_COLS + col
-                if idx >= cnt { break () }
-                let tile = ui.Rect { x: EMOJI_GRID_X + col.to_f32() * cell_w, y: lv.row_y(sy, row), w: GIF_TILE_W, h: GIF_TILE_H }
-                gif_emit_tile(mut vs, st.panel.glass, g.items[g.hits[idx]], tile, idx, idx == st.selected, open, grid_clip)
-            }
+        for idx in 0..cnt {
+            let tb = g.layout.tiles[idx]
+            if !gif_tile_visible(tb, sy, lv.h, SCROLL_FADE_TOP) { continue }
+            let tile = tb.screen_rect(lv.top, sy)
+            gif_emit_tile(mut vs, st.panel.glass, g.anim, g.items[g.hits[idx]], tile, idx, idx == st.selected, open, grid_clip)
         }
         view_emit_list_scrollbar(mut vs, lv, mode_scrollbar_x(ViewMode.Gif), sy, vs.sb_alpha, clip)
     }
     let hints: Vec<FooterHint> = []
     if g.request is .Some {
         if !g.job.busy() { hints.push(FooterHint { label: "Convert", keys: ["↵"], primary: true }) }
-    } else if st.selected < cnt {
-        hints.push(FooterHint { label: "Copy GIF", keys: ["↵"], primary: true })
+    } else if st.selected < g.hits.len() {
+        hints.push(FooterHint { label: "Paste GIF", keys: ["↵"], primary: true })
     }
     hints.push(footer_actions_hint())
     let left = if g.job.busy() {
@@ -94,7 +120,7 @@ priv fn render_gif_view(mut vs: LauncherViewState, st: LauncherState, sy: f32, o
     } else if g.job.stage is GifStage.Failed && g.request is .None {
         FooterLeft { symbol: "exclamationmark.triangle", label: "Couldn’t make the GIF: ${g.job.error}" }
     } else if g.request is .None && GifState.selected_item(g, st.selected) is .Some(it) {
-        FooterLeft { symbol: "play.rectangle.on.rectangle", label: if it.tags.len() > 0 { "${it.name}  ·  ${it.tags}" } else { it.name.clone() } }
+        FooterLeft { symbol: "play.rectangle.on.rectangle", label: gif_footer_label(it) }
     } else {
         FooterLeft { symbol: "play.rectangle.on.rectangle", label: "GIF" }
     }
@@ -104,18 +130,18 @@ priv fn render_gif_view(mut vs: LauncherViewState, st: LauncherState, sy: f32, o
 /// Semantic tiles for `ctl inspect`: the visible GIFs plus the selection, or the empty state.
 priv fn ui_emit_gif_tiles(st: LauncherState, crisp_vp: ui.Rect, hover_row: Option<u64>, mut els: Vec<UiElement>) {
     let g = st.live.gif
-    let total = g.hits.len()
+    let total = std.num.min(g.hits.len(), g.layout.tiles.len())
     if total == 0 {
         let es = gif_empty_state(g)
         els.push(UiElement { ref_id: "empty:gif", role: UiRole.EmptyState, label: es.headline, subtitle: es.message, rect: crisp_vp })
         return ()
     }
-    let lv = gif_grid_viewport(total)
-    let start = lv.first_row(st.scroll_y) * GIF_COLS
-    let end = std.num.min(total, lv.end_row(st.scroll_y) * GIF_COLS)
-    for idx: u64 in start..end {
+    let lv = gif_grid_viewport(g.layout.content_h)
+    for idx in 0..total {
+        let tb = g.layout.tiles[idx]
+        if idx != st.selected && !gif_tile_visible(tb, st.scroll_y, lv.h, 0.0) { continue }
         let it = g.items[g.hits[idx]]
-        let rect = ui.Rect.new(EMOJI_GRID_X + (idx % GIF_COLS).to_f32() * (GIF_TILE_W + GIF_GAP), lv.row_y(st.scroll_y, idx / GIF_COLS), GIF_TILE_W, GIF_TILE_H)
+        let rect = tb.screen_rect(lv.top, st.scroll_y)
         els.push(UiElement.list_row(idx, it.name.clone(), rect, crisp_vp, idx == st.selected, hover_row, ref_id: "gif:$idx", role: UiRole.Tile, subtitle: it.tags.clone(), value: gif_file_leaf(it.path)))
     }
 }

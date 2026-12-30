@@ -1,0 +1,222 @@
+/// Storing the text of the notes window. One worker writes at a time while the main thread keeps running,
+/// so a slow folder never stops the launcher. Every save goes through `note_write`, so a file changed
+/// elsewhere is kept, and text that can't be stored when the app stops goes to the private data folder.
+namespace switchblade
+
+/// The longest an edit stays unsaved, counted from the first change after a save.
+priv const NOTES_SAVE_DELAY_NS: u64 = 800_000_000
+priv const NOTES_RETRY_DELAY_NS: u64 = 5_000_000_000
+/// How long a quit waits for a folder that doesn't answer.
+priv const NOTES_QUIT_WAIT_NS: u64 = 3_000_000_000
+/// Shorter than the 5 seconds a control client waits, so a request never runs after its client left.
+priv const NOTES_HOLD_NS: u64 = 2_000_000_000
+/// Text that no save could store when the app stopped.
+priv const NOTES_RESCUE_FILE: str = "notes-unsaved.md"
+priv const NOTES_BOM: str = "\u{feff}"
+
+/// Text to store for `doc`, read from the window on the main thread.
+@derive(Eq)
+priv struct NotesSaveJob { folder: NoteFolder, doc: NotesDoc, text: str }
+
+/// A control request that waits for the running save, until `until_ns`.
+pub struct NotesHeld { pub req_id: u64, pub body: str, pub until_ns: u64 }
+
+/// The save that the window needs, or None while it holds only what the file holds.
+priv fn notes_unsaved(host: HostHandle, folder: NoteFolder, doc: NotesDoc) -> Result<Option<NotesSaveJob>, NoteFault> needs { Notes } {
+    let text = Notes.window_text(host) ?? return .Err(NoteFault.Disk { what: "read the window" })
+    let same = match doc {
+        NotesDoc.Draft => std.text.trim(text).len() == 0
+        NotesDoc.File { shown, .. } => note_rev(text) == shown
+    }
+    .Ok(if same { .None } else { .Some(NotesSaveJob { folder: folder.clone(), doc: doc.clone(), text }) })
+}
+
+/// Write `job` and return the document the window then shows.
+priv fn notes_save_job(job: NotesSaveJob) -> Result<NotesDoc, NoteFault> needs { std.sys.Fs } {
+    let shown = note_rev(job.text)
+    match job.doc {
+        NotesDoc.Draft => .Ok(NotesDoc.File { title: note_create(job.folder, "", job.text)?, rev: shown, shown, bom: false })
+        NotesDoc.File { title, rev, bom, .. } => {
+            let text = if bom { "$NOTES_BOM${job.text}" } else { job.text.clone() }
+            .Ok(match note_write(job.folder, title, text, NoteBase.Autosave { rev })? {
+                NoteSaved.Saved { rev: now } | NoteSaved.Overwrote { rev: now, .. } => NotesDoc.File { title: title.clone(), rev: now, shown, bom }
+                NoteSaved.KeptBoth { title: kept, rev: now } => NotesDoc.File { title: kept, rev: now, shown, bom }
+            })
+        }
+    }
+}
+
+/// The native window reported a change; save soon, but never later than the delay from the first one.
+priv fn app_notes_edited(mut st: LauncherState, now_ns: u64) {
+    if st.live.notes.window is NotesWindow.Open { folder, doc, edit: NotesEdit.Clean } {
+        st.live.notes.window = NotesWindow.Open { folder: folder.clone(), doc: doc.clone(), edit: NotesEdit.Due { at_ns: now_ns + NOTES_SAVE_DELAY_NS } }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn notes_save_due_ns(w: NotesWindow) -> Option<u64> {
+    if w is NotesWindow.Open { edit: NotesEdit.Due { at_ns }, .. } { .Some(at_ns) } else { .None }
+}
+
+/// Record how a save of `doc` ended. False keeps the text in the window, says so in its title, and tries
+/// again later.
+priv fn app_notes_save_end(mut st: LauncherState, host: HostHandle, folder: NoteFolder, doc: NotesDoc, saved: Result<NotesDoc, NoteFault>, now_ns: u64) -> bool needs { Notes } {
+    match saved {
+        .Ok(next) => {
+            if next != doc { NotesIndex.mark_stale(mut st.live.notes.list) }
+            Notes.window_title(host, notes_doc_title(next))
+            let edit = if notes_unsaved(host, folder, next) is .Ok(.None) { NotesEdit.Clean } else { NotesEdit.Due { at_ns: now_ns + NOTES_SAVE_DELAY_NS } }
+            st.live.notes.window = NotesWindow.Open { folder: folder.clone(), doc: next.clone(), edit }
+            true
+        }
+        .Err(f) => {
+            Notes.window_title(host, "${notes_doc_title(doc)} (not saved: ${f.message()})")
+            st.live.notes.window = NotesWindow.Open { folder: folder.clone(), doc: doc.clone(), edit: NotesEdit.Due { at_ns: now_ns + NOTES_RETRY_DELAY_NS } }
+            false
+        }
+    }
+}
+
+/// Store the window's text before an action on a note that must see it. False when that fails, or while a
+/// worker still writes.
+priv fn app_notes_save(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bool needs { Notes, std.sys.Fs } {
+    let .Open { folder, doc, edit } = st.live.notes.window.clone() else { return true }
+    if edit is NotesEdit.Saving { return false }
+    let saved = match notes_unsaved(host, folder, doc) {
+        .Ok(.Some(job)) => notes_save_job(job)
+        .Ok(.None) => Result<NotesDoc, NoteFault>.Ok(doc.clone())
+        .Err(f) => Result<NotesDoc, NoteFault>.Err(f.clone())
+    }
+    app_notes_save_end(mut st, host, folder, doc, saved, now_ns)
+}
+
+/// Start the save that is due, wait for it while the app keeps running, then do what waited for it.
+priv fn app_notes_save_step(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let due = notes_save_due_ns(st.live.notes.window) ?? return ()
+    if st.should_quit || std.sys.Clock.now() < due { return () }
+    let .Open { folder, doc, .. } = st.live.notes.window.clone() else { return () }
+    let saved = match notes_unsaved(host, folder, doc) {
+        .Ok(.None) => Result<NotesDoc, NoteFault>.Ok(doc.clone())
+        .Err(f) => Result<NotesDoc, NoteFault>.Err(f.clone())
+        .Ok(.Some(job)) => {
+            st.live.notes.window = NotesWindow.Open { folder: folder.clone(), doc: doc.clone(), edit: NotesEdit.Saving }
+            let done = std.sync.WaitFlag.new()
+            let result = scope {
+                let task = fork {
+                    let r = provide { std.sys.SystemFs } { notes_save_job(job) }
+                    done.notify_all()
+                    r
+                }
+                while !done.is_set() && !st.should_quit {
+                    let wait = std.num.min<u64>(app_next_wait_ms(st, vs), 8)
+                    app_pump_frame(host, mut st, mut vs, wait, mut events, mut clip)
+                    app_notes_drop_expired(mut st, host, std.sys.Clock.now())
+                }
+                if !done.wait_timeout(NOTES_QUIT_WAIT_NS) { app_quit_stuck(host, mut st, vs) }
+                std.tasks.Task.join(move task)
+            }
+            std.sync.WaitFlag.close(move done)
+            match result { .Ok(r) => r, .Err(_) => Result<NotesDoc, NoteFault>.Err(NoteFault.Disk { what: "save the note" }) }
+        }
+    }
+    let now = std.sys.Clock.now()
+    let ok = app_notes_save_end(mut st, host, folder, doc, saved, now)
+    app_notes_after_save(mut st, host, ok, now)
+    app_notes_run_held(mut st, mut vs, host, now)
+}
+
+/// Do the step that waited for a save, or bring the window back when its text couldn't be stored.
+priv fn app_notes_after_save(mut st: LauncherState, host: HostHandle, ok: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let step = std.mem.replace(mut st.live.notes.next, .None) ?? return ()
+    if st.should_quit { return () }
+    if ok { return app_notes_request(mut st, host, step, now_ns) }
+    Notes.window_show(host)
+    app_notes_say(mut st, host, "The open note couldn't be saved", now_ns)
+}
+
+/// Hold a control request that needs the notes until the window's text is stored. False when it can run now.
+priv fn app_notes_hold(mut st: LauncherState, req_id: u64, body: str, now_ns: u64) -> bool {
+    let .Open { folder, doc, edit } = st.live.notes.window.clone() else { return false }
+    if edit is NotesEdit.Clean { return false }
+    if edit is NotesEdit.Due { .. } { st.live.notes.window = NotesWindow.Open { folder, doc, edit: NotesEdit.Due { at_ns: now_ns } } }
+    st.live.notes.held.push(NotesHeld { req_id, body: body.clone(), until_ns: now_ns + NOTES_HOLD_NS })
+    true
+}
+
+priv fn app_notes_drop_expired(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { ControlSocket } {
+    if st.live.notes.held.len() == 0 { return () }
+    let left: Vec<NotesHeld> = []
+    for h in std.mem.replace(mut st.live.notes.held, []) {
+        if now_ns < h.until_ns {
+            left.push(NotesHeld { req_id: h.req_id, body: h.body.clone(), until_ns: h.until_ns })
+        } else {
+            host_ctl_reply(host, h.req_id, ctl_err_json("the open note is still being saved and nothing was changed: try again"))
+        }
+    }
+    st.live.notes.held = left
+}
+
+priv fn app_notes_run_held(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    app_notes_drop_expired(mut st, host, now_ns)
+    for h in std.mem.replace(mut st.live.notes.held, []) {
+        host_ctl_reply(host, h.req_id, ctl_dispatch_live(mut st, mut vs, host, h.body, now_ns))
+    }
+}
+
+/// Turn text rescued at the last quit into notes again, in parts when it is larger than one note.
+priv fn notes_restore_rescued(home: str, folder: NoteFolder) -> Result<(), NoteFault> needs { Store, std.sys.Fs } {
+    let text = host_read_data_text(home, NOTES_RESCUE_FILE)
+    while text.len() > 0 {
+        let cut = utf8_floor(text, NOTE_MAX_BYTES)
+        let _title = note_create(folder, "", text[0..cut])?
+        text = text[cut..text.len()].clone()
+        if !host_write_private_data(home, NOTES_RESCUE_FILE, text) { return .Err(NoteFault.Disk { what: "clear the rescued note" }) }
+    }
+    .Ok(())
+}
+
+priv fn app_notes_rescue(mut st: LauncherState, host: HostHandle) needs { Notes, Store } {
+    let kept = if Notes.window_text(host) is .Some(text) { host_write_private_data(st.home, NOTES_RESCUE_FILE, text) } else { false }
+    if !kept { host_log(mut st.logs, "switchblade: the unsaved note couldn't be written to the data folder") }
+}
+
+/// The last save before the app stops, within a time limit.
+priv fn app_notes_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewState) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let .Open { folder, doc, .. } = st.live.notes.window.clone() else { return () }
+    st.live.notes.next = .None
+    let stored = match notes_unsaved(host, folder, doc) {
+        .Ok(.None) => true
+        .Err(_) => false
+        .Ok(.Some(job)) => {
+            let done = std.sync.WaitFlag.new()
+            let result = scope {
+                let task = fork {
+                    let r = provide { std.sys.SystemFs } { notes_save_job(job) }
+                    done.notify_all()
+                    r
+                }
+                if !done.wait_timeout(NOTES_QUIT_WAIT_NS) { app_quit_stuck(host, mut st, vs) }
+                std.tasks.Task.join(move task)
+            }
+            std.sync.WaitFlag.close(move done)
+            let saved = match result { .Ok(r) => r, .Err(_) => Result<NotesDoc, NoteFault>.Err(NoteFault.Disk { what: "save the note" }) }
+            app_notes_save_end(mut st, host, folder, doc, saved, 0)
+        }
+    }
+    if !stored { app_notes_rescue(mut st, host) }
+    Notes.window_hide(host)
+    app_notes_remember(st, host)
+    st.live.notes.window = NotesWindow.Hidden
+}
+
+/// End the app while a worker still waits for a folder that doesn't answer: a join would never return. The
+/// window's text goes to the data folder first; if the worker's write lands later, both versions exist.
+priv fn app_quit_stuck(host: HostHandle, mut st: LauncherState, vs: LauncherViewState) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if st.live.notes.window is NotesWindow.Open { .. } {
+        app_notes_rescue(mut st, host)
+        app_notes_remember(st, host)
+        st.live.notes.window = NotesWindow.Hidden
+    }
+    app_shutdown(host, mut st, vs, true)
+    std.os.exit(0)
+}

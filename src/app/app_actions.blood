@@ -125,26 +125,30 @@ priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str,
     }
 }
 
-/// Paste the file or folder at `path` into the previous frontmost app and hide; falls back to copying or the AX primer.
-priv fn app_paste_back_file(mut st: LauncherState, host: HostHandle, path: str, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+/// Open the Accessibility primer with `paths` on the clipboard; false when one of them is missing.
+priv fn app_ax_primer_with_files(mut st: LauncherState, host: HostHandle, paths: Vec<str>) -> bool needs { Clipboard } {
+    if !Clipboard.write_files(host, paths) { return false }
+    st.overlay.card = PanelCard.AxPrimer { copied: if paths.len() == 1 { "the file" } else { "the files" }, emoji: false, window_mgmt: false }
+    st.dirty = true
+    true
+}
+
+/// Paste the files or folders at `paths` into the previous frontmost app and hide; falls back to copying or
+/// the AX primer. False, with nothing pasted or copied, when one of them is missing.
+priv fn app_paste_back_files(mut st: LauncherState, host: HostHandle, paths: Vec<str>, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         host_haptic(host, HapticKind.Alignment)
         app_set_toast(mut st, "Pasted $label", now_ns)
         true
     } else if !host_ax_is_trusted() {
-        if host_write_clipboard_file(host, path) {
-            host_haptic(host, HapticKind.Alignment)
-            st.overlay.card = PanelCard.AxPrimer { copied: "the file", emoji: false, window_mgmt: false }
-            st.dirty = true
-            true
-        } else {
-            false
-        }
-    } else if host_ax_paste_back_file(host, path) {
+        let opened = app_ax_primer_with_files(mut st, host, paths)
+        if opened { host_haptic(host, HapticKind.Alignment) }
+        opened
+    } else if Clipboard.start_paste_files(host, paths) != 0 {
         host_haptic(host, HapticKind.Alignment)
         app_hide(mut st, host)
         true
-    } else if host_write_clipboard_file(host, path) {
+    } else if Clipboard.write_files(host, paths) {
         host_haptic(host, HapticKind.Alignment)
         app_set_toast(mut st, "Copied $label", now_ns)
         true
@@ -202,7 +206,9 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
                 if st.scope is SearchScope.Root {
                     inject_root_clipboard_hits(mut st.rows, st.clipboard, st.overrides.clip_in_search, st.query, now_s, MAX_RESULTS)
                     inject_root_contact_hits(mut st.rows, st.live.contacts, st.overrides.contacts_opened, st.platform, st.query, MAX_RESULTS)
+                    if st.platform.is_macos() { inject_root_note_hits(mut st.rows, st.live.notes.list.items, st.query, MAX_RESULTS) }
                     app_add_root_category(mut st, now_s)
+                    inject_root_bookmark_hits(mut st.rows, st.live.bookmarks, st.catalog.usage, st.query, now_s, MAX_RESULTS)
                     app_plugin_inline_prepare(mut st, now_ns)
                     app_plugin_merge_inline_rows(mut st)
                 }
@@ -239,6 +245,7 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
         }
         ViewMode.MenuItems => st.live.menu_items.filtered = st.live.menu_items.visible(st.query)
         ViewMode.CalcHistory => { st.calc_history.filtered = calc_history_filter(st.calc_history.items, st.query) }
+        ViewMode.Notes => app_notes_refilter(mut st)
         ViewMode.Contacts => {
             st.live.contacts.filtered = contacts_filter_state(st.live.contacts, st.query)
         }
@@ -279,6 +286,9 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
     if st.mode is ViewMode.Storage && !(next_mode is ViewMode.Storage) {
         app_storage_leave(mut st, host)
     }
+    if st.mode is ViewMode.Gif && !(next_mode is ViewMode.Gif) {
+        app_gif_leave(mut st, host)
+    }
     app_back_on_enter(mut st, next_mode)
     let from_root = st.mode is ViewMode.Root
     let to_root = next_mode is ViewMode.Root
@@ -287,6 +297,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
     app_emoji_combo_editor_reset(mut st)
     app_snip_editor_reset(mut st)
     app_template_form_reset(mut st)
+    app_script_output_reset(mut st)
     app_windows_leave(mut st)
     if st.mode is ViewMode.Uninstall && !(st.live.uninstall.status is UninstallStatus.Working) {
         st.live.uninstall = UninstallState {}
@@ -352,9 +363,12 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         ViewMode.Schedule => if !(st.live.schedule.status is ScheduleStatus.Ready && now_epoch_s() < st.live.schedule.fetched_s + 120) {
             app_request_schedule(mut st, host, ScheduleRequestOptions { allow_launch: true })
         }
-        ViewMode.Widgets => if st.demo {
-            if !st.weather.has_forecast { st.weather = WeatherState.demo_in(st.weather.units) }
-            if !(st.live.schedule.status is ScheduleStatus.Ready) { st.live.schedule = app_demo_schedule(st, now_epoch_s()) }
+        ViewMode.Widgets => {
+            app_plugin_sync_widgets(mut st, host)
+            if st.demo {
+                if !st.weather.has_forecast { st.weather = WeatherState.demo_in(st.weather.units) }
+                if !(st.live.schedule.status is ScheduleStatus.Ready) { st.live.schedule = app_demo_schedule(st, now_epoch_s()) }
+            }
         }
         ViewMode.Audio => app_audio_reload(mut st)
         ViewMode.Bluetooth => app_bluetooth_refresh(mut st, host, false)
@@ -368,6 +382,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
             if st.is_live() { st.live.http.oc_pending_probe = true }
             if !st.demo && st.chat.turns.len() > 0 { ChatState.follow(mut st.chat, chat_viewport_h(st.chat)) }
         }
+        ViewMode.Notes => app_notes_on_enter(mut st)
         ViewMode.Contacts => app_contacts_on_enter(mut st, host)
         ViewMode.SystemMonitor => app_sysmon_refresh(mut st, host, std.sys.Clock.now())
         ViewMode.Translate => app_tr_on_enter(mut st, host, std.sys.Clock.now())
@@ -399,8 +414,9 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     if !(st.overlay.card is PanelCard.None) { app_close_card(mut st) }
     app_close_settings_page(mut st)
     app_emoji_combo_editor_reset(mut st)
-    if st.overlay.snip_ed.from_clip { app_snip_editor_reset(mut st) }
+    if !(st.overlay.snip_ed.subject is SnipEdSubject.Snippet) { app_snip_editor_reset(mut st) }
     app_template_form_reset(mut st)
+    app_script_output_reset(mut st)
     app_windows_leave(mut st)
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
     else if st.visible && !st.headless { host_tr_ime_cursor(host, ui.ImeCursor.inactive()) }
@@ -408,6 +424,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
         app_plugin_suspend(mut st, host, std.sys.Clock.now())
     }
     app_plugin_root_on_hide(mut st, host)
+    app_gif_leave(mut st, host)
     // A completed map can resume when the user returns from Finder.
     if st.mode is ViewMode.Storage && st.storage.request != 0 && !st.storage.cleanup.moving {
         app_storage_leave(mut st, host)
@@ -503,7 +520,7 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
         ViewMode.Root => {
             if root_has_staged_create_event(st) {
                 calendar_preview_actions(st)
-            } else if st.live.strip_sel is .Some(wi) && wi < st.live.root_widgets.len() {
+            } else if !focused_compact(st) && st.live.strip_sel is .Some(wi) && wi < st.live.root_widgets.len() {
                 build_widget_strip_actions(st.live.root_widgets[wi].clone())
             } else if st.selected < root_visible_count(st) {
                 let row = st.rows[st.selected].clone()
@@ -515,8 +532,11 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
                 }
                 push_pin_moves(mut out, st)
                 od_target = app_open_dialog_augment(st, host, row, mut out)
+                if screenshots_is_active(st) { out.push(act_with_divider(screenshots_view_toggle_action(st.overrides.screenshots_grid))) }
                 out.push(act_make(RowActionKind.OpenWidgets, "Customize Root Widgets", "square.grid.2x2", ""))
                 out
+            } else if screenshots_is_active(st) {
+                [screenshots_view_toggle_action(st.overrides.screenshots_grid)]
             } else {
                 []
             }
@@ -546,6 +566,7 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
         ViewMode.Bluetooth => build_bluetooth_actions(st.live.bt, st.selected, st.platform)
         ViewMode.Snippets => build_snippet_actions(app_selected_snippet(st), st.overrides.snippet_enter_action)
         ViewMode.Quicklinks => build_quicklinks_actions(st.selected < st.catalog.quicklink_indices.len(), st.overlay.ql_editor, st.platform)
+        ViewMode.Notes => build_notes_view_actions(st)
         ViewMode.Contacts => build_contacts_view_actions(st.live.contacts, st.selected, st.platform)
         ViewMode.Uninstall => build_uninstall_actions(st.live.uninstall)
         ViewMode.Plugin => build_plugin_actions(mut st.live.plugin, st.selected)
@@ -570,6 +591,18 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
     st.dirty = true
 }
 
+/// Enter Root's Search Files scope with `query` pre-filled (or empty for the bare command).
+priv fn app_enter_search_files(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, query: str) needs { AppServices, std.sys.Clock } {
+    app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+    if !(st.mode is ViewMode.Root) { return () }
+    app_clear_root_back(mut st)
+    st.scope = SearchScope.Files
+    app_clear_staged_root_args(mut st)
+    app_set_query_plain(mut st, query)
+    app_sync_query_metrics(mut st, host)
+    app_refresh_results(mut st, mut vs, host)
+}
+
 priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, act: SystemAction, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if st.platform.is_windows() && !windows_command_available(act, cmd_support(act)) {
         app_set_toast(mut st, st.platform.unavailable(), now_ns)
@@ -583,8 +616,12 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
     match act {
         SystemAction.OpenClipboard => app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
         SystemAction.OpenPasteDeck => app_open_paste_deck(mut st, mut vs, host, true, now_ns)
+        SystemAction.PasteSequence => app_paste_sequence_run(mut st, mut vs, host, now_ns)
         SystemAction.OpenEmoji => app_enter_mode(mut st, mut vs, host, ViewMode.Emoji)
         SystemAction.OpenGif => app_enter_mode(mut st, mut vs, host, ViewMode.Gif)
+        SystemAction.ToggleNotesWindow => app_notes_toggle(mut st, host, now_ns)
+        SystemAction.OpenNotes => app_enter_mode(mut st, mut vs, host, ViewMode.Notes)
+        SystemAction.NewNote => app_notes_open(mut st, host, NotesTarget.New, now_ns)
         SystemAction.OpenCamera => app_enter_mode(mut st, mut vs, host, ViewMode.Camera)
         SystemAction.OpenProcesses => app_enter_mode(mut st, mut vs, host, ViewMode.Processes)
         SystemAction.OpenWeather => app_enter_mode(mut st, mut vs, host, ViewMode.Weather)
@@ -698,9 +735,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.ToggleDockIcon => if !st.platform.is_macos() { app_set_toast(mut st, st.platform.unavailable(), now_ns) } else { app_toggle_dock_icon(mut st, host, now_ns) }
         SystemAction.ToggleMenuBarIcon => if st.platform.is_linux() { app_set_toast(mut st, "Unavailable on Linux", now_ns) } else { app_toggle_menu_bar_icon(mut st, host, now_ns) }
         SystemAction.ResetWindowPosition => app_set_toast(mut st, if host_reset_panel_position(host) { "Window position reset" } else { "Couldn't reset window position" }, now_ns)
-        SystemAction.SearchFiles => {
-            app_search_files(mut st, mut vs, host, "")
-        }
+        SystemAction.SearchFiles => app_enter_search_files(mut st, mut vs, host, "")
         SystemAction.SearchScreenshots => app_enter_screenshots(mut st, mut vs, host, now_ns)
         SystemAction.PickColor => {
             if st.demo {
@@ -751,7 +786,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
             app_set_toast(mut st, if cnt > 0 { "Restored $cnt hidden items" } else { "No hidden items" }, now_ns)
         }
         SystemAction.EjectAllDisks | SystemAction.ToggleMicMute | SystemAction.KeepAwake | SystemAction.ToggleHiddenFiles | SystemAction.HideOtherApps | SystemAction.UnhideAllApps | SystemAction.RestartFrontmostApp | SystemAction.DismissNotifications => app_run_desktop_system_cmd(mut st, mut vs, host, act, now_ns)
-        SystemAction.WindowLeftHalf | SystemAction.WindowRightHalf | SystemAction.WindowTopHalf | SystemAction.WindowBottomHalf | SystemAction.WindowFirstThird | SystemAction.WindowCenterThird | SystemAction.WindowLastThird | SystemAction.WindowFirstTwoThirds | SystemAction.WindowLastTwoThirds | SystemAction.WindowTopLeftQuarter | SystemAction.WindowTopRightQuarter | SystemAction.WindowBottomLeftQuarter | SystemAction.WindowBottomRightQuarter | SystemAction.WindowMaximize | SystemAction.WindowAlmostMaximize | SystemAction.WindowMaximizeWidth | SystemAction.WindowMaximizeHeight | SystemAction.WindowCenter | SystemAction.WindowReasonableSize | SystemAction.WindowRestore | SystemAction.WindowNextDisplay | SystemAction.WindowPreviousDisplay | SystemAction.WindowMakeLarger | SystemAction.WindowMakeSmaller | SystemAction.WindowMoveUp | SystemAction.WindowMoveDown | SystemAction.WindowMoveLeft | SystemAction.WindowMoveRight | SystemAction.WindowToggleFullscreen | SystemAction.WindowPlace { .. } | SystemAction.WindowToEdge { .. } => app_run_window_system_action(mut st, mut vs, host, act, now_ns)
+        SystemAction.WindowLeftHalf | SystemAction.WindowRightHalf | SystemAction.WindowTopHalf | SystemAction.WindowBottomHalf | SystemAction.WindowFirstThird | SystemAction.WindowCenterThird | SystemAction.WindowLastThird | SystemAction.WindowFirstTwoThirds | SystemAction.WindowLastTwoThirds | SystemAction.WindowTopLeftQuarter | SystemAction.WindowTopRightQuarter | SystemAction.WindowBottomLeftQuarter | SystemAction.WindowBottomRightQuarter | SystemAction.WindowMaximize | SystemAction.WindowAlmostMaximize | SystemAction.WindowMaximizeWidth | SystemAction.WindowMaximizeHeight | SystemAction.WindowCenter | SystemAction.WindowReasonableSize | SystemAction.WindowRestore | SystemAction.WindowNextDisplay | SystemAction.WindowPreviousDisplay | SystemAction.WindowMakeLarger | SystemAction.WindowMakeSmaller | SystemAction.WindowMoveUp | SystemAction.WindowMoveDown | SystemAction.WindowMoveLeft | SystemAction.WindowMoveRight | SystemAction.WindowToggleFullscreen | SystemAction.WindowCenterHalf | SystemAction.WindowCenterThreeFourths | SystemAction.WindowTopCenterSixth | SystemAction.WindowMoveToLeftEdge | SystemAction.WindowMoveToRightEdge | SystemAction.WindowMoveToTopEdge | SystemAction.WindowMoveToBottomEdge | SystemAction.WindowPlace { .. } => app_run_window_system_action(mut st, mut vs, host, act, now_ns)
         SystemAction.Restart | SystemAction.ShutDown | SystemAction.LogOut | SystemAction.Sleep | SystemAction.ShowDesktop | SystemAction.OpenTrash | SystemAction.SleepDisplays | SystemAction.LockScreen | SystemAction.StartScreenSaver | SystemAction.ToggleDarkMode | SystemAction.EmptyTrash => app_run_session_action(mut st, host, act, now_ns)
     }
 }

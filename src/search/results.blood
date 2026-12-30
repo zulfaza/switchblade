@@ -19,6 +19,7 @@ pub enum DisplayRowKind {
     Dictionary,
     Timer,
     BrowserTab,
+    Bookmark,
     Quicklink,
     Process,
     Command,
@@ -33,6 +34,7 @@ pub enum DisplayRowKind {
     OpenCodeSession,
     CalendarCreate,
     Contact,
+    Note,
 }
 
 pub struct DisplayRow {
@@ -61,7 +63,7 @@ pub struct DisplayRow {
     pub quicklink_id: QuicklinkId = QuicklinkId { raw: 0 }
     pub quicklink_takes_arg: bool = false
     pub snippet_id: SnippetId = SnippetId { raw: 0 }
-    pub snippet_enter: ClipEnterAction = ClipEnterAction.Paste
+    pub snippet_enter: SnippetEnterAction = SnippetEnterAction.Paste
     pub script_id: ScriptId = ScriptId { raw: 0 }
     pub script_takes_arg: bool = false
     pub script_has_sel: bool = false
@@ -75,6 +77,8 @@ pub struct DisplayRow {
     pub proc_pid: u32 = 0
     pub proc_port: u16 = 0
     pub clip_id: ClipId = ClipId { raw: 0 }
+    /// The note a `DisplayRowKind.Note` row shows.
+    pub note: Option<NoteRef> = .None
     pub contact_idx: u32 = 0
     pub contact_has_email: bool = false
     pub contact_has_phone: bool = false
@@ -464,7 +468,7 @@ priv fn build_root_rows_borrowed(
                 // "calendar" names the agenda itself. Rank it as a keyword trigger before
                 // top-k pruning, below exact user aliases; other keyword hits stay descriptive.
                 let trigger = c.action is SystemAction.OpenSchedule && q_low == "calendar"
-                let cand = RankCandidate { mr, prior_cb: 1150, tie: 50000 - i, alias_tier, kw_tier: if trigger { 1 } else { 0 } }
+                let cand = RankCandidate { mr, prior_cb: res_cmd_prior_cb(c.action, q_low), tie: 50000 - i, alias_tier, kw_tier: if trigger { 1 } else { 0 } }
                 if res_rank_candidate(ranked, usage, c.slug, q_low, cand, ctx) is .Some(rc) {
                     res_insert_ranked(mut ranked, row_from_cmd_rc(cmds, CmdId { raw: i.to_u32() }, OverrideStore.is_pinned(overrides, c.slug), rc), limit)
                 }
@@ -628,11 +632,6 @@ priv fn build_root_rows_borrowed(
     ranked.truncate(limit - out.len())
     out.append_move(move ranked)
     if scope is SearchScope.Root && !has_inline_answer && q_trim.len() >= 2 && out.len() < limit {
-        if q_trim.len() >= 3 {
-            if dict_fallback_word(query) is .Some(w) {
-                out.push(dict_fallback_row(w))
-            }
-        }
         for fb in fallback_rows(quicklinks, cmds, OverrideStore.fallback_keys(overrides), query) {
             let dup = fb.kind is DisplayRowKind.Quicklink && res_has_u32(emitted_qls, fb.quicklink_id.raw)
             if !dup && out.len() < limit { out.push(fb.clone()) }
@@ -663,7 +662,7 @@ priv fn row_can_pin(row: DisplayRow) -> bool {
         DisplayRowKind.App => row.app_lifecycle is .None
         DisplayRowKind.Command => row.uri_key != DIRECT_PATH_URI_KEY
         DisplayRowKind.Entry | DisplayRowKind.Quicklink | DisplayRowKind.Snippet | DisplayRowKind.Script | DisplayRowKind.Extension | DisplayRowKind.Pane => true
-        DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Stock | DisplayRowKind.Color | DisplayRowKind.DateTime | DisplayRowKind.Dictionary | DisplayRowKind.Timer | DisplayRowKind.BrowserTab | DisplayRowKind.Process | DisplayRowKind.Emoji | DisplayRowKind.Clipboard | DisplayRowKind.Transform | DisplayRowKind.OpenCodeSession | DisplayRowKind.CalendarCreate | DisplayRowKind.Contact | DisplayRowKind.PluginInline => false
+        DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Stock | DisplayRowKind.Color | DisplayRowKind.DateTime | DisplayRowKind.Dictionary | DisplayRowKind.Timer | DisplayRowKind.BrowserTab | DisplayRowKind.Bookmark | DisplayRowKind.Process | DisplayRowKind.Emoji | DisplayRowKind.Clipboard | DisplayRowKind.Transform | DisplayRowKind.OpenCodeSession | DisplayRowKind.CalendarCreate | DisplayRowKind.Contact | DisplayRowKind.Note | DisplayRowKind.PluginInline => false
     }
 }
 
@@ -707,6 +706,7 @@ priv fn build_actions_for_row(
         DisplayRowKind.Dictionary => build_dict_root_actions()
         DisplayRowKind.Timer => build_timer_root_actions()
         DisplayRowKind.BrowserTab => build_tab_root_actions()
+        DisplayRowKind.Bookmark => build_bookmark_actions()
         DisplayRowKind.Quicklink => build_quicklink_actions(row.quicklink_takes_arg)
         DisplayRowKind.Process => build_process_port_actions(row.proc_port)
         DisplayRowKind.Emoji => build_emoji_actions()
@@ -720,6 +720,7 @@ priv fn build_actions_for_row(
         DisplayRowKind.Transform => build_transform_actions(row_transform_pastes(row))
         DisplayRowKind.OpenCodeSession => build_oc_session_row_actions(row.oc_status)
         DisplayRowKind.CalendarCreate => build_calendar_create_root_actions()
+        DisplayRowKind.Note => build_note_actions(true)
         DisplayRowKind.Contact => build_contact_actions_flags(platform, contact_capability(ContactPresence { email: row.contact_has_email, phone: row.contact_has_phone }), true)
     }
     if row_can_pin(row) {
@@ -743,7 +744,7 @@ priv fn build_actions_for_row(
             base.push(act_app_lifecycle_item(AppLifecycleVerb.Uninstall, false))
         }
         act_mark_group(mut base, g_hide)
-    } else if row.uri_key.len() == 0 && (row.kind is DisplayRowKind.Quicklink || row_fallback_key(row).len() > 0) {
+    } else if row.uri_key.len() == 0 && (row.kind is DisplayRowKind.Quicklink || row_is_cmd_fallback(row)) {
         let start = base.len()
         push_root_bindings(mut base, row, overrides)
         act_mark_group(mut base, start)
@@ -773,7 +774,7 @@ priv fn row_primary_label(row: DisplayRow) -> str {
         DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Stock | DisplayRowKind.Color | DisplayRowKind.DateTime => "Copy"
         DisplayRowKind.Dictionary => if row.answer_from.len() == 0 { "Define" } else { "Open" }
         DisplayRowKind.Timer => "Start"
-        DisplayRowKind.BrowserTab => "Open"
+        DisplayRowKind.BrowserTab | DisplayRowKind.Bookmark => "Open"
         DisplayRowKind.Emoji => "Paste"
         DisplayRowKind.Quicklink => if row.quicklink_takes_arg { "Focus" } else { "Open" }
         DisplayRowKind.Process => "Quit"
@@ -781,11 +782,11 @@ priv fn row_primary_label(row: DisplayRow) -> str {
         DisplayRowKind.Script => "Run"
         DisplayRowKind.Extension => if row.ext_takes_arg && !row.ext_arg_optional { "Arguments" } else { "Run" }
         DisplayRowKind.PluginInline => if row.run_label.len() > 0 { row.run_label.clone() } else { "Run" }
-        DisplayRowKind.Snippet => if row.snippet_enter is ClipEnterAction.Copy { "Copy" } else { "Paste" }
+        DisplayRowKind.Snippet => if row.snippet_enter is SnippetEnterAction.Copy { "Copy" } else { "Paste" }
         DisplayRowKind.Clipboard => "Paste"
         DisplayRowKind.Transform => if row_transform_pastes(row) { "Paste" } else { "Copy" }
         DisplayRowKind.Pane => "Open"
-        DisplayRowKind.Contact => "Open"
+        DisplayRowKind.Contact | DisplayRowKind.Note => "Open"
         DisplayRowKind.OpenCodeSession => "Steer"
         DisplayRowKind.CalendarCreate => "Review Event"
     }

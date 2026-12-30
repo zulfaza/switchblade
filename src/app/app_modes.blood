@@ -86,26 +86,22 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
                 host_haptic(host, HapticKind.Alignment)
                 app_after_clip_used(mut st, cid, "", now_ns)
             } else {
-                app_set_toast(mut st, "Image file missing", now_ns)
+                app_clip_refused(mut st, ci, now_ns)
             }
         }
         RowActionKind.CopyResult => {
-            let is_img = ckind is ClipKind.Image
-            let ok = if is_img {
-                let ipath = st.clipboard.items[ci].image_path.clone()
-                host_write_clipboard_image(host, ipath)
-            } else {
-                app_copy_clip_text(st, host, ci)
-                true
-            }
-            if ok {
+            if app_copy_clip(st, host, ci) {
                 host_haptic(host, HapticKind.Alignment)
-                app_after_clip_used(mut st, cid, if is_img { "Copied image" } else { "Copied clip" }, now_ns)
+                let toast = if ckind is ClipKind.Image { "Copied image" } else if ckind is ClipKind.File { "Copied ${clip_files_label(st.clipboard.items[ci])}" } else { "Copied clip" }
+                app_after_clip_used(mut st, cid, toast, now_ns)
             } else {
-                app_set_toast(mut st, "Image file missing", now_ns)
+                app_clip_refused(mut st, ci, now_ns)
             }
         }
+        RowActionKind.PasteStay => app_paste_clip_in_place(mut st, host, ci, now_ns)
+        RowActionKind.Open | RowActionKind.RevealInFinder | RowActionKind.CopyPath => app_clip_file_action(mut st, host, ci, action, now_ns)
         RowActionKind.QuickLook => {
+            if ckind is ClipKind.File { app_clip_file_action(mut st, host, ci, action, now_ns) }
             if live_io && (ckind is ClipKind.Image) {
                 if !app_quicklook_toggle(mut st, host, st.clipboard.items[ci].image_path) { app_set_toast(mut st, "Image file missing", now_ns) }
             }
@@ -171,6 +167,7 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
             }
             app_set_toast(mut st, "Deleted", now_ns)
         }
+        RowActionKind.EditClip => app_clip_edit(mut st, ci, now_ns)
         RowActionKind.SaveClipSnippet => app_clip_save_snippet(mut st, ci, now_ns)
         RowActionKind.StackEnqueue => {
             let depth = clip_stack_push(mut st.clipboard, cid)
@@ -199,15 +196,21 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
     }
 }
 
-priv fn app_kill_pid(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, pid: u32, force: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    for p in st.live.procs {
+priv fn app_proc_protected_reason(procs: Vec<ProcessEntry>, pid: u32) -> Option<str> {
+    for p in procs {
         if p.pid == pid && proc_is_protected(p) {
-            app_set_toast(mut st, proc_protected_toast(p), now_ns)
-            return ()
+            return .Some(proc_protected_toast(p))
         }
     }
     if pid <= 1 {
-        app_set_toast(mut st, "Protected system process", now_ns)
+        return .Some("Protected system process")
+    }
+    .None
+}
+
+priv fn app_kill_pid(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, pid: u32, force: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if app_proc_protected_reason(st.live.procs, pid) is .Some(reason) {
+        app_set_toast(mut st, reason, now_ns)
         return ()
     }
     let ok = if st.demo { true } else { host_kill_process(host, pid, force) }
@@ -231,6 +234,20 @@ priv fn app_kill_pid(mut st: LauncherState, mut vs: LauncherViewState, host: Hos
     app_set_toast(mut st, msg, now_ns)
 }
 
+priv fn app_request_kill_pid(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, pid: u32, port: u16, force: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if app_proc_protected_reason(st.live.procs, pid) is .Some(reason) {
+        let _ = app_clear_system_confirm(mut st)
+        app_set_toast(mut st, reason, now_ns)
+        return ()
+    }
+    if port > 0 {
+        if app_try_arm_port_kill_confirm(mut st, pid, port, force, now_ns) { return () }
+    } else {
+        let _ = app_clear_system_confirm(mut st)
+    }
+    app_kill_pid(mut st, mut vs, host, pid, force, now_ns)
+}
+
 priv fn app_exec_pid_port_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, pid: u32, port: u16, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
     match action {
         RowActionKind.OpenPortUrl => if port > 0 {
@@ -238,12 +255,16 @@ priv fn app_exec_pid_port_action(mut st: LauncherState, mut vs: LauncherViewStat
             open_url("http://localhost:$port")
         }
         RowActionKind.CopyCurl => if port > 0 {
+            let _ = app_clear_system_confirm(mut st)
             let c = "curl -s http://localhost:$port"
             app_copy_to_clipboard(mut st, host, c, "Copied $c", now_ns)
         }
-        RowActionKind.KillTerm => app_kill_pid(mut st, mut vs, host, pid, false, now_ns)
-        RowActionKind.KillForce => app_kill_pid(mut st, mut vs, host, pid, true, now_ns)
-        RowActionKind.CopyPid => app_copy_to_clipboard(mut st, host, "$pid", "Copied PID $pid", now_ns)
+        RowActionKind.KillTerm => app_request_kill_pid(mut st, mut vs, host, pid, port, false, now_ns)
+        RowActionKind.KillForce => app_request_kill_pid(mut st, mut vs, host, pid, port, true, now_ns)
+        RowActionKind.CopyPid => {
+            let _ = app_clear_system_confirm(mut st)
+            app_copy_to_clipboard(mut st, host, "$pid", "Copied PID $pid", now_ns)
+        }
         _ => ()
     }
 }
@@ -261,6 +282,7 @@ priv fn build_process_view_actions(st: LauncherState) -> Vec<RowAction> {
 
 priv fn app_toggle_process_sort(mut st: LauncherState, mut vs: LauncherViewState) {
     if st.query.len() > 0 || st.live.proc_indices.len() < 2 { return () }
+    let _ = app_clear_system_confirm(mut st)
     st.live.proc_by_memory = !st.live.proc_by_memory
     st.live.proc_indices = process_view_indices(st.live.procs, st.query, st.live.proc_by_memory)
     st.selected = 0
@@ -339,6 +361,11 @@ priv fn app_exec_emoji_action(mut st: LauncherState, host: HostHandle, action: R
                 let glyph = st.catalog.emojis[idx].shown.clone()
                 app_copy_to_clipboard(mut st, host, glyph, "Copied $glyph", now_ns)
                 host_haptic(host, HapticKind.Alignment)
+            }
+            RowActionKind.PasteStay => {
+                let shown = st.catalog.emojis[idx].shown.clone()
+                let label = "$shown ${st.catalog.emojis[idx].name}"
+                let _ = app_paste_in_place(mut st, host, InPlacePaste.Text { paste: RichPaste { text: shown } }, label, now_ns)
             }
             RowActionKind.CopyResult => {
                 let ukey = st.catalog.emojis[idx].usage_key.clone()
@@ -537,33 +564,42 @@ priv fn app_exec_schedule_action(mut st: LauncherState, mut vs: LauncherViewStat
 }
 
 priv fn app_toggle_widget(mut st: LauncherState, idx: u64, now_ns: u64) needs { Store, std.sys.Fs, std.sys.Clock } {
-    if idx < st.live.widgets_cfg.slots.len() {
-        let now_on = WidgetConfig.toggle(mut st.live.widgets_cfg, idx)
-        st.live.widget_checked_s = 0
-        if st.is_live() {
-            save_widget_config(st.home, st.live.widgets_cfg)
-            if st.live.widgets_cfg.slots[idx].kind is WidgetKind.Price {
-                st.live.price.loading = false
-                if now_on && widgets_follow_stock(st.live.widgets_cfg) && st.live.price.symbol != st.live.widgets_cfg.price_symbol {
-                    st.live.price = load_price_cache(st.home, st.live.widgets_cfg.price_symbol)
-                }
+    let slot_i = widget_visible_slot_at(st, idx) ?? return ()
+    let now_on = WidgetConfig.toggle(mut st.live.widgets_cfg, slot_i)
+    st.live.widget_checked_s = 0
+    if st.is_live() {
+        save_widget_config(st.home, st.live.widgets_cfg)
+        if st.live.widgets_cfg.slots[slot_i].kind is WidgetKind.Price {
+            st.live.price.loading = false
+            if now_on && widgets_follow_stock(st.live.widgets_cfg) && st.live.price.symbol != st.live.widgets_cfg.price_symbol {
+                st.live.price = load_price_cache(st.home, st.live.widgets_cfg.price_symbol)
             }
         }
-        app_sync_live_widgets(mut st, now_epoch_s())
-        let name = widget_kind_title(st.live.widgets_cfg.slots[idx].kind)
-        app_set_toast(mut st, if now_on { "Enabled $name widget" } else { "Hidden $name widget" }, now_ns)
     }
+    app_sync_live_widgets(mut st, now_epoch_s())
+    let name = widget_slot_title(st, slot_i)
+    let msg = if !now_on {
+        "Hidden $name widget"
+    } else if widget_slot_overflowed(st, slot_i) {
+        "Enabled $name · Move up to show"
+    } else {
+        "Enabled $name widget"
+    }
+    app_set_toast(mut st, msg, now_ns)
 }
 
 priv fn app_move_widget(mut st: LauncherState, idx: u64, up: bool, now_ns: u64) needs { Store, std.sys.Clock } {
-    let next = WidgetConfig.move_slot(mut st.live.widgets_cfg, idx, up)
-    if next != idx {
-        st.selected = next
-        save_widget_config(st.home, st.live.widgets_cfg)
-        app_sync_live_widgets(mut st, now_epoch_s())
-        let name = widget_kind_title(st.live.widgets_cfg.slots[next].kind)
-        app_set_toast(mut st, "Moved $name", now_ns)
-    }
+    let vis = widget_visible_slot_indices(st)
+    let next = if up && idx > 0 && idx < vis.len() { idx - 1 }
+        else if !up && idx + 1 < vis.len() { idx + 1 }
+        else { return () }
+    WidgetConfig.swap_slots(mut st.live.widgets_cfg, vis[idx], vis[next])
+    st.selected = next
+    st.scroll_y = widgets_list_viewport(vis.len()).reveal(st.scroll_y, next)
+    if st.is_live() { save_widget_config(st.home, st.live.widgets_cfg) }
+    app_sync_live_widgets(mut st, now_epoch_s())
+    let name = widget_slot_title(st, vis[next])
+    app_set_toast(mut st, "Moved $name", now_ns)
 }
 
 priv fn app_ensure_processes(mut st: LauncherState, host: HostHandle, now_ns: u64, fetch: ProcFetch) needs { System } {
@@ -589,27 +625,34 @@ priv fn find_command_row_ix(rows: Vec<DisplayRow>, uri_key: str) -> Option<u64> 
 /// Apply live Weather & Schedule preview subtitles onto Root rows and rebuild the customizable
 /// Root widget strip (shown on empty Root and as a live preview inside ViewMode.Widgets).
 priv fn app_sync_live_widgets(mut st: LauncherState, now_s: i64) {
+    WidgetConfig.sync_plugins(mut st.live.widgets_cfg, st.live.plugin_root.plugin_widgets)
     let empty_root = root_is_empty(st)
     let show_strip = empty_root || st.mode is ViewMode.Widgets
     // A result can insert a card ahead of the one under keyboard focus.
     let focused = if st.live.strip_sel is .Some(i) && i < st.live.root_widgets.len() {
-        Option<WidgetKind>.Some(st.live.root_widgets[i].kind)
-    } else { Option<WidgetKind>.None }
+        let fw = st.live.root_widgets[i]
+        Option<(WidgetKind, str)>.Some((fw.kind, fw.plugin_key.clone()))
+    } else { Option<(WidgetKind, str)>.None }
     st.live.root_widgets = if show_strip {
         if !st.is_live() && st.live.widgets_cfg.is_enabled(WidgetKind.Price) {
             price_demo(mut st.live, now_s)
         }
-        let active = build_active_root_widgets(st.live, st.weather, st.clipboard, st.chat, st.catalog.cat, now_s, st.rt.tz_offset_s)
-        plugin_append_active_widgets(mut active, st.live.plugin_root.plugin_widgets, st.overrides)
-        active
+        build_active_root_widgets(st.live, st.weather, st.clipboard, st.chat, st.catalog.cat, st.overrides, now_s, st.rt.tz_offset_s)
     } else {
         []
     }
-    st.live.strip_sel = if empty_root { clamp_strip_sel(st.live.strip_sel, st.live.root_widgets.len()) } else { Option<u64>.None }
-    if empty_root && focused is .Some(kind) {
+    let strip_focusable = empty_root && !focused_compact(st)
+    st.live.strip_sel = if strip_focusable { clamp_strip_sel(st.live.strip_sel, st.live.root_widgets.len()) } else { Option<u64>.None }
+    if strip_focusable && focused is .Some((kind, pkey)) {
         for i: u64 in 0..st.live.root_widgets.len() {
-            if st.live.root_widgets[i].kind == kind { st.live.strip_sel = .Some(i); break () }
+            let aw = st.live.root_widgets[i]
+            if aw.kind == kind && aw.plugin_key == pkey { st.live.strip_sel = .Some(i); break () }
         }
+    }
+    if st.mode is ViewMode.Widgets {
+        let cnt = widget_row_count(st)
+        st.selected = if cnt == 0 { 0 } else { std.num.min(st.selected, cnt - 1) }
+        st.scroll_y = widgets_list_viewport(cnt).clamp(st.scroll_y)
     }
     if st.mode is ViewMode.Root {
         if empty_root && st.live.root_widgets.len() > 0 {

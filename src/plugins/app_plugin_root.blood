@@ -618,6 +618,7 @@ priv fn app_plugin_sync_widgets(mut st: LauncherState, host: HostHandle) needs {
         }
     }
     st.live.plugin_root.plugin_widgets = move next
+    WidgetConfig.sync_plugins(mut st.live.widgets_cfg, st.live.plugin_root.plugin_widgets)
 }
 
 priv fn app_plugin_widget_finish_turn(
@@ -634,10 +635,12 @@ priv fn app_plugin_widget_finish_turn(
         && st.live.plugin_root.plugin_widgets[idx].instance_id == instance_id
     let turn_ok = ok
     let card_opt: Option<plugin.WidgetCard> = .None
+    let clear_card = false
     if still_there && turn_ok {
         let now_ms: i64 = now_epoch_s() * 1000
         match inst.render_view(plugin.SLOT_MAIN, now_ms) {
             .Ok(.Widget(card)) => card_opt = .Some(card)
+            .Ok(.None) => clear_card = true
             .Ok(_) => ()
             .Err(_) => turn_ok = false
         }
@@ -654,6 +657,9 @@ priv fn app_plugin_widget_finish_turn(
     }
     let changed = if card_opt is .Some(card) {
         st.live.plugin_root.plugin_widgets[idx].card = .Some(card)
+        true
+    } else if clear_card && inst.in_flight_count() == 0 && st.live.plugin_root.plugin_widgets[idx].card is .Some {
+        st.live.plugin_root.plugin_widgets[idx].card = .None
         true
     } else {
         false
@@ -678,12 +684,21 @@ priv fn app_plugin_refresh_widgets(
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
     if !st.is_live() || !st.visible || st.mode is ViewMode.Onboarding { return () }
+    let prev_count = st.live.plugin_root.plugin_widgets.len()
     app_plugin_sync_widgets(mut st, host)
-    let changed = false
     let count = st.live.plugin_root.plugin_widgets.len()
+    let changed = count != prev_count
     for i: u64 in 0..count {
         if i >= st.live.plugin_root.plugin_widgets.len() { break () }
         let e = st.live.plugin_root.plugin_widgets[i]
+        if !st.live.widgets_cfg.plugin_enabled(e.key) {
+            if e.inst is .Some || e.req_map.len() > 0 {
+                let closed = std.mem.replace(mut st.live.plugin_root.plugin_widgets[i], PluginWidgetEntry {})
+                plugin_root_close_widget_entry(mut st, host, mut closed)
+                st.live.plugin_root.plugin_widgets[i] = move closed
+            }
+            continue
+        }
         if e.trapped || e.inst is .Some { continue }
         if !widget_due(e.last_fetch_s.to_i64(), now_s, e.refresh_s.to_i64()) { continue }
         let slug = e.slug.clone()

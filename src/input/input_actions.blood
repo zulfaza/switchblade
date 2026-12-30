@@ -36,10 +36,10 @@ priv fn root_chord_action(key: u32, mods: KeyMods, mode: ViewMode, row_kind: Opt
     else { .None }
 }
 
-/// Visible Root row count (matches `root_viewport(st).count` without allocating sections).
+/// Visible Root item count (tile count in the Screenshots grid; row count otherwise).
 @budget(max_heap_allocs: 0)
 priv fn root_visible_count(st: LauncherState) -> u64 {
-    if focused_compact(st) { focused_compact_pin_count(st.rows) } else { st.rows.len() }
+    if focused_compact(st) { 0 } else { st.rows.len() }
 }
 
 /// True when `⌃⌫` in Root should hide the selected row instead of editing the query.
@@ -66,12 +66,13 @@ priv fn app_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowAc
                     DisplayRowKind.Emoji => .Some(if shift { RowActionKind.CopyName } else { RowActionKind.CopyEmoji })
                     DisplayRowKind.Entry => .Some(if shift { RowActionKind.CopyPath } else { RowActionKind.CopyFile })
                     DisplayRowKind.App | DisplayRowKind.Script => act_when(shift, RowActionKind.CopyPath)
-                    DisplayRowKind.Quicklink | DisplayRowKind.Pane => act_when(shift, RowActionKind.CopyUrl)
+                    DisplayRowKind.Quicklink | DisplayRowKind.Bookmark | DisplayRowKind.Pane => act_when(shift, RowActionKind.CopyUrl)
                     DisplayRowKind.Process => act_when(shift, RowActionKind.CopyPid)
                     DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Stock | DisplayRowKind.Color
                         | DisplayRowKind.DateTime | DisplayRowKind.Dictionary | DisplayRowKind.Timer
                         | DisplayRowKind.BrowserTab | DisplayRowKind.Clipboard | DisplayRowKind.Transform
                         | DisplayRowKind.CalendarCreate | DisplayRowKind.PluginInline => .Some(RowActionKind.CopyResult)
+                    DisplayRowKind.Note => act_when(!shift, RowActionKind.CopyResult)
                     DisplayRowKind.Command => act_when(shift, RowActionKind.CopyResult)
                     DisplayRowKind.Snippet => .Some(RowActionKind.CopySnippet)
                     DisplayRowKind.Extension => act_when(shift, RowActionKind.CopyName)
@@ -88,7 +89,7 @@ priv fn app_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowAc
                 let it = st.clipboard.items[st.input.clip_indices[st.selected]]
                 let has_ocr = (it.kind is ClipKind.Image) && it.ocr_text.len() > 0
                 let has_link_body = (it.kind is ClipKind.Link) && (it.link_meta.body.len() > 0 || it.link_meta.title.len() > 0)
-                .Some(if shift && has_ocr { RowActionKind.CopyOcrText } else if shift && has_link_body { RowActionKind.CopyLinkBody } else { RowActionKind.CopyResult })
+                .Some(if shift && it.kind is ClipKind.File { RowActionKind.CopyPath } else if shift && has_ocr { RowActionKind.CopyOcrText } else if shift && has_link_body { RowActionKind.CopyLinkBody } else { RowActionKind.CopyResult })
             }
         }
         ViewMode.Processes => act_when(shift, RowActionKind.CopyPid)
@@ -105,6 +106,7 @@ priv fn app_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowAc
         ViewMode.Chat => if !shift && ChatState.is_adopted(st.chat) { .Some(RowActionKind.OcCopySessionId) } else { act_when(shift, RowActionKind.ChatCopyAnswer) }
         ViewMode.Timers | ViewMode.Widgets | ViewMode.Audio | ViewMode.Bluetooth | ViewMode.Settings | ViewMode.AppIcon | ViewMode.Onboarding => .None
         ViewMode.CalcHistory => act_when(st.selected < st.calc_history.filtered.len(), if shift { RowActionKind.CopyName } else { RowActionKind.CopyResult })
+        ViewMode.Notes => act_when(!shift && !notes_renaming(st) && st.selected < st.live.notes.list.hits.len(), RowActionKind.CopyResult)
         ViewMode.Snippets => act_when(st.selected < st.catalog.snippet_indices.len(), RowActionKind.CopySnippet)
         ViewMode.Quicklinks => act_when(!st.overlay.ql_editor.editing && st.selected < st.catalog.quicklink_indices.len(), RowActionKind.CopyUrl)
         ViewMode.Camera => act_when(!shift && CameraState.has_scan(st.live.cam), RowActionKind.CameraCopyScan)
@@ -122,6 +124,7 @@ priv fn actions_cmd_letter(key: u32) -> str {
         'n' => "⌘N"
         'e' => "⌘E"
         'd' => "⌘D"
+        'g' => "⌘G"
         's' => "⌘S"
         'j' => "⌘J"
         'r' => "⌘R"
@@ -221,6 +224,7 @@ priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState,
                 else if !mods.cmd && !mods.ctrl && mods.alt && mods.shift { "⌥⇧↵" }
                 else if !mods.cmd && !mods.ctrl && mods.shift && !mods.alt { "⇧↵" }
                 else if !mods.cmd && !mods.ctrl && mods.alt && !mods.shift { "⌥↵" }
+                else if mods.cmd && !mods.ctrl && mods.alt && !mods.shift { "⌥⌘↵" }
                 else { "" }
             if chord_want.len() > 0 && actions_find_shortcut(st.overlay.actions, chord_want) is .Some(act) {
                 actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
@@ -264,6 +268,10 @@ priv fn app_dispatch_picked_action(mut st: LauncherState, mut vs: LauncherViewSt
         app_edit_price(mut st, mut vs, host)
         return ()
     }
+    if act_kind is RowActionKind.ToggleScreenshotsView {
+        app_set_screenshots_grid(mut st, mut vs, host, !st.overrides.screenshots_grid)
+        return ()
+    }
     if act_kind is RowActionKind.RefreshQuote && price_focused(st) {
         app_price_refresh(mut st, host, now_ns)
         return ()
@@ -283,6 +291,7 @@ priv fn app_dispatch_picked_action(mut st: LauncherState, mut vs: LauncherViewSt
         ViewMode.Tabs => app_exec_tab_action(mut st, host, act_kind, now_ns)
         ViewMode.Windows => if app_is_window_layout_action(act_kind) { app_exec_window_layout_action(mut st, host, act_kind, payload_idx, now_ns) } else { app_exec_window_action(mut st, host, act_kind, now_ns) }
         ViewMode.CalcHistory => app_exec_calc_history_action(mut st, host, act_kind, now_ns)
+        ViewMode.Notes => app_exec_notes_view_action(mut st, mut vs, host, act_kind, now_ns)
         ViewMode.Contacts => app_exec_contacts_action(mut st, host, act_kind, now_ns)
         ViewMode.Storage => app_storage_action(mut st, mut vs, host, act_kind, now_ns)
         ViewMode.Uninstall => app_uninstall_action(mut st, mut vs, host, act_kind)

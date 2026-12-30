@@ -319,10 +319,10 @@ Scanner rules, so flatten accordingly:
 | `@raycast.mode compact` | Default; toasts the first output line |
 | `@raycast.mode inline` | Same as `compact` |
 | `@raycast.mode silent` | Speaks only on failure |
-| `@raycast.mode fullOutput` | Copies all stdout to the clipboard |
-| `@raycast.argument1` | Prompts for one argument, passed as `$1` and `$SWITCHBLADE_ARG` (JSON `{"placeholder":"…"}` or plain text) |
+| `@raycast.mode fullOutput` | Opens a scrollable monospaced output view (copy with `⌘C` / `Ctrl+C`, close with `Esc`); does not overwrite the clipboard |
+| `@raycast.argument1`..`argument3` | Prompts for up to three `text` or masked `password` arguments (supports `placeholder`, `optional`, `percentEncoded`, or plain text), passed directly as `$1`..`$3` (`$1` also in `$SWITCHBLADE_ARG`) |
+| Dropdown arguments | Ignored |
 | `@raycast.needsConfirmation` | `true` asks for a second `↵` before each run, also from a hotkey; `switchblade ctl run` needs `--confirm` |
-| `@raycast.argument2`, `argument3`, dropdowns | Ignored — flag multi-argument scripts |
 | `@raycast.icon` / `@switchblade.icon` (and `iconDark`) | SF Symbol name or local image file path (relative to the script, `~`, or absolute): `png`, `jpg`, `jpeg`, `webp`, `gif`, plus `ico` on macOS/Windows and `icns` on macOS. Remote URLs are rejected; emoji and `.svg` fall back to `terminal.fill` |
 
 Switchblade adds two headers of its own:

@@ -35,6 +35,23 @@ static bool read_pactl_one_line_argv(const char *arg1, const char *arg2,
     return out[0] != 0;
 }
 
+// Map a PulseAudio/PipeWire index (0..UINT32_MAX-1; UINT32_MAX is PA_INVALID_INDEX) to a non-zero
+// u32 wire ID (index + 1). The shared TSV parser and macOS/Windows hosts reserve 0 as invalid, and
+// g_audio_devs resolves wire IDs back to pactl_name on switch.
+static bool parse_pactl_wire_id(const char *s, uint64_t *out_id) {
+    if (!s || *s < '0' || *s > '9') return false;
+    uint64_t v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10uLL + (uint64_t)(*s - '0');
+        if (v >= (uint64_t)UINT32_MAX) return false;
+        s++;
+    }
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '\0') return false;
+    *out_id = v + 1uLL;
+    return true;
+}
+
 static size_t emit_pactl_dev(
     bool is_input, uint64_t cur_id, const char *cur_name, const char *cur_desc,
     const char *def_name, uint8_t *buf, size_t off, size_t cap
@@ -90,11 +107,11 @@ static size_t append_pactl_devs(bool is_input, const char *def_name,
         while (*p == ' ' || *p == '\t') p++;
         if (strncmp(line, is_input ? "Source #" : "Sink #", is_input ? 8 : 6) == 0) {
             if (have) off = emit_pactl_dev(is_input, cur_id, cur_name, cur_desc, def_name, buf, off, cap);
-            cur_id = gui2_parse_u64(line + (is_input ? 8 : 6), NULL);
-            cur_name[0] = 0; cur_desc[0] = 0; have = true;
-        } else if (strncmp(p, "Name: ", 6) == 0) {
+            cur_name[0] = 0; cur_desc[0] = 0;
+            have = parse_pactl_wire_id(line + (is_input ? 8 : 6), &cur_id);
+        } else if (have && strncmp(p, "Name: ", 6) == 0) {
             snprintf(cur_name, sizeof(cur_name), "%s", p + 6);
-        } else if (strncmp(p, "Description: ", 13) == 0) {
+        } else if (have && strncmp(p, "Description: ", 13) == 0) {
             snprintf(cur_desc, sizeof(cur_desc), "%s", p + 13);
         }
     }

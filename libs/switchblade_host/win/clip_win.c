@@ -1581,7 +1581,7 @@ _Static_assert(sizeof(ClipDropFiles) == 20, "ClipDropFiles must match Win32 DROP
 #endif
 
 uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *p, uint64_t pl) {
-    if (!p || pl == 0u || pl >= CLIP_PATH_CAP) return 0u;
+    if (!p || pl == 0u || pl >= CLIP_PATH_CAP || memchr(p, 0, (size_t)pl)) return 0u;
     char raw[CLIP_PATH_CAP];
     if (!clip_slice_to_cstr(raw, sizeof(raw), p, pl)) return 0u;
     wchar_t *wraw = clip_wide_from_utf8((const uint8_t *)raw, strlen(raw));

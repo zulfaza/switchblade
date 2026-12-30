@@ -27,6 +27,8 @@
 #define SCRIPT_RESULTS_MAX  16u
 #define SCRIPT_PATH_MAX     4096u
 #define SCRIPT_DETACHED_BIT 512uLL
+#define SCRIPT_ARGV_NUL_BIT 2048uLL
+#define SCRIPT_MAX_ARGS     3u
 
 static G2TsvFifo g_script_fifo = G2_TSV_FIFO_INIT(SCRIPT_RESULTS_MAX);
 
@@ -429,6 +431,34 @@ NSString *gui2_subtask_run_streaming(
     return text;
 }
 
+static NSArray<NSString *> *script_decode_args(const uint8_t *arg, uint64_t arg_len, bool argv_nul, bool *ok) {
+    *ok = true;
+    if (!argv_nul) {
+        size_t a_cap = arg ? g2_utf8_floor(arg, (size_t)arg_len, GUI2_SUBTASK_ENV_MAX) : 0;
+        NSString *s = a_cap > 0 ? g2_ns_from_utf8(arg, a_cap) : nil;
+        return s.length > 0 ? @[ s ] : @[];
+    }
+    if (arg_len == 0) return @[];
+    if (!arg || arg_len > GUI2_SUBTASK_ENV_MAX) { *ok = false; return nil; }
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:SCRIPT_MAX_ARGS];
+    uint64_t start = 0;
+    for (uint64_t i = 0; i <= arg_len && out.count < SCRIPT_MAX_ARGS; i++) {
+        if (i == arg_len || arg[i] == 0) {
+            if (i == arg_len && start == arg_len) break;
+            uint64_t seg_len = i - start;
+            if (seg_len == 0) {
+                [out addObject:@""];
+            } else {
+                NSString *item = g2_ns_from_utf8(arg + start, seg_len);
+                if (!item) { *ok = false; return nil; }
+                [out addObject:item];
+            }
+            start = i + 1;
+        }
+    }
+    return [out copy];
+}
+
 uint64_t gui2_scripts_run_async(
     void *ctx, Gui2AsyncNotifyCb cb, bool headless,
     const uint8_t *path, uint64_t path_len, uint64_t mode_code,
@@ -440,18 +470,19 @@ uint64_t gui2_scripts_run_async(
     if (headless || path_len > SCRIPT_PATH_MAX || cwd_len > SCRIPT_PATH_MAX) return 0;
     NSString *p = g2_ns_from_utf8(path, path_len);
     if (!p || !p.isAbsolutePath || !script_is_runnable(p.fileSystemRepresentation)) return 0;
-    size_t a_cap = arg ? g2_utf8_floor(arg, (size_t)arg_len, GUI2_SUBTASK_ENV_MAX) : 0;
+    bool args_ok = false;
+    NSArray<NSString *> *args = script_decode_args(arg, arg_len, (mode_code & SCRIPT_ARGV_NUL_BIT) != 0uLL, &args_ok);
+    if (!args_ok || !args) return 0;
+    NSString *first_arg = (args.count > 0 && args[0].length > 0) ? args[0] : nil;
     size_t s_cap = sel ? g2_utf8_floor(sel, (size_t)sel_len, GUI2_SUBTASK_ENV_MAX) : 0;
     size_t in_cap = stdin_text ? g2_utf8_floor(stdin_text, (size_t)stdin_len, GUI2_SUBTASK_STDIN_MAX) : 0;
-    NSString *arg_str = a_cap > 0 ? g2_ns_from_utf8(arg, a_cap) : nil;
     NSString *sel_str = s_cap > 0 ? g2_ns_from_utf8(sel, s_cap) : nil;
     NSString *cwd_str = cwd_len > 0 ? g2_ns_from_utf8(cwd, cwd_len) : nil;
     if ((mode_code & SCRIPT_DETACHED_BIT) != 0uLL) {
         @autoreleasepool {
             NSMutableDictionary<NSString *, NSString *> *extra = [NSMutableDictionary dictionaryWithCapacity:2];
-            if (arg_str.length > 0) extra[@"SWITCHBLADE_ARG"] = arg_str;
+            if (first_arg.length > 0) extra[@"SWITCHBLADE_ARG"] = first_arg;
             if (sel_str.length > 0) extra[@"SWITCHBLADE_SELECTION"] = sel_str;
-            NSArray<NSString *> *args = arg_str.length > 0 ? @[ arg_str ] : @[];
             NSString *home = NSHomeDirectory();
             NSString *fallback = (home && home.length > 0) ? home : [p stringByDeletingLastPathComponent];
             return subtask_spawn_detached(p, args, cwd_str, fallback, extra) ? 1uLL : 0uLL;
@@ -468,9 +499,8 @@ uint64_t gui2_scripts_run_async(
     dispatch_async(queue, ^{
         @autoreleasepool {
             NSMutableDictionary<NSString *, NSString *> *extra = [NSMutableDictionary dictionaryWithCapacity:2];
-            if (arg_str.length > 0) extra[@"SWITCHBLADE_ARG"] = arg_str;
+            if (first_arg.length > 0) extra[@"SWITCHBLADE_ARG"] = first_arg;
             if (sel_str.length > 0) extra[@"SWITCHBLADE_SELECTION"] = sel_str;
-            NSArray<NSString *> *args = arg_str.length > 0 ? @[ arg_str ] : @[];
             int code = 0;
             NSString *text = gui2_subtask_run_blocking(p, args, in_data, cwd_str, [p stringByDeletingLastPathComponent], extra, SCRIPT_TIMEOUT_S, &code);
             gui2_scripts_push_result_record(p, code, mode_code, text);

@@ -175,6 +175,11 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 // A negative ticket here means a prefix was sent before the inline paste stopped.
 #define SWITCHBLADE_MENU_PASTE_PARTIAL 413
 #define SWITCHBLADE_MENU_HTTP_READY 414
+// A finished check of a file clip's paths (switchblade_mac_clip_files_read).
+#define SWITCHBLADE_MENU_CLIP_FILES_READY 418
+#define SWITCHBLADE_MENU_NOTES_EDITED 415
+#define SWITCHBLADE_MENU_NOTES_CLOSED 416
+#define SWITCHBLADE_MENU_NOTES_FOCUSED 417
 
 // HostEvent.a codes on a Tick event (SWITCHBLADE_EV_TICK == 1u).
 #define SWITCHBLADE_TICK_CAMERA_FRAME 2
@@ -285,7 +290,7 @@ float    switchblade_mac_measure_text_active(const uint8_t *text, uint64_t text_
 uint64_t switchblade_mac_should_reduce_motion(void);
 uint64_t switchblade_mac_set_animations(uint64_t on);
 
-// Thumbnail, favicon & clipboard preview image slots (1..256 in libs/ui via blood_ui_image).
+// Thumbnail, favicon & clipboard preview image slots (1..240 in libs/ui via blood_ui_image; 241..256 are reserved for animated GIFs).
 uint64_t switchblade_mac_resolve_thumb(uint64_t host, uint64_t kind, const uint8_t *spec, uint64_t spec_len, uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli);
 uint64_t switchblade_mac_evict_thumb(uint64_t host, const uint8_t *path, uint64_t path_len);
 
@@ -301,6 +306,11 @@ uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *dir,
 uint64_t switchblade_mac_clipboard_source(uint64_t host, uint8_t *out_buf, uint64_t out_cap);
 uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *path, uint64_t path_len);
+uint64_t switchblade_mac_clipboard_poll_files(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_clipboard_poll_rich(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_paste_in_place(uint64_t host, uint64_t kind, const uint8_t *body, uint64_t body_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
+uint64_t switchblade_mac_clip_files_probe(uint64_t host, const uint8_t *paths, uint64_t len);
+uint64_t switchblade_mac_clip_files_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_clipboard_read_rich(uint64_t host, uint64_t fmt, uint8_t *out_buf, uint64_t out_cap);
 uint64_t switchblade_mac_write_clipboard_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
 uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
@@ -329,6 +339,7 @@ uint64_t switchblade_mac_tabs_request(uint64_t host);
 uint64_t switchblade_mac_tabs_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_tab_focus(uint64_t host, const uint8_t *bundle, uint64_t bundle_len, uint64_t win_idx, uint64_t tab_idx);
 uint64_t switchblade_mac_tab_close(uint64_t host, const uint8_t *bundle, uint64_t bundle_len, uint64_t win_idx, uint64_t tab_idx);
+uint64_t switchblade_mac_firefox_bookmarks_read(const uint8_t *db_path, uint64_t db_path_len, uint8_t *buf, uint64_t cap);
 
 // Media transport & Now Playing.
 uint64_t switchblade_mac_media_request(uint64_t host, const uint8_t *art_dir, uint64_t art_dir_len);
@@ -342,6 +353,18 @@ int64_t  switchblade_mac_tz_offset_s(void);
 uint64_t switchblade_mac_quicklook(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_pick_color(uint64_t host);
 int64_t  switchblade_mac_pick_import(uint64_t host, uint8_t *buf, uint64_t cap);
+
+// Notes: one floating text window, system Trash and folder picker (-1 = unavailable on this platform).
+int64_t  switchblade_mac_notes_window_load(uint64_t host, const uint8_t *title, uint64_t title_len, const uint8_t *text, uint64_t text_len, const uint8_t *frame, uint64_t frame_len);
+int64_t  switchblade_mac_notes_window_show(uint64_t host);
+uint64_t switchblade_mac_notes_window_hide(uint64_t host);
+uint64_t switchblade_mac_notes_window_title(uint64_t host, const uint8_t *title, uint64_t len);
+// Returns the full length of the text, and copies it only when it fits in `cap`.
+int64_t  switchblade_mac_notes_window_text(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_notes_window_frame(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_notes_window_private(uint64_t host, uint64_t hidden);
+int64_t  switchblade_mac_notes_trash(const uint8_t *path, uint64_t len);
+int64_t  switchblade_mac_notes_pick_folder(uint64_t host, uint8_t *buf, uint64_t cap);
 
 // Script commands & Tier 0 extensions.
 uint64_t switchblade_mac_scan_scripts(const uint8_t *dir, uint64_t dir_len, uint8_t *buf, uint64_t cap);
@@ -366,6 +389,8 @@ uint64_t switchblade_mac_ctl_start(uint64_t host, const uint8_t *path, uint64_t 
 uint64_t switchblade_mac_ctl_take(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_ctl_reply(uint64_t host, uint64_t req_id, const uint8_t *resp, uint64_t resp_len);
 uint64_t switchblade_mac_ctl_stop(uint64_t host);
+// 0 = no server took the connection. UINT64_MAX = a server did, so it may have run the request, but no
+// complete reply came back.
 uint64_t switchblade_mac_ctl_call(const uint8_t *path, uint64_t path_len, const uint8_t *req, uint64_t req_len, uint8_t *out, uint64_t out_cap);
 uint64_t switchblade_mac_stdin_readline(uint8_t *buf, uint64_t cap);
 

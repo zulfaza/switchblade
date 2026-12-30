@@ -57,7 +57,8 @@
 #define SBW_MAX_ICON_PX        256u
 #define SBW_MAX_THUMB_PX       4096u
 #define SBW_MAX_IMAGE_PIXELS   (64uLL * 1024uLL * 1024uLL)
-#define SBW_SLOT_CAP           256u
+// Slots 241..256 are reserved for animated GIF playback (src/gif/gif_anim.blood).
+#define SBW_SLOT_CAP           240u
 #define SBW_READY_CAP          128u
 #define SBW_INFLIGHT_CAP       256u
 #define SBW_JOB_CAP            128u

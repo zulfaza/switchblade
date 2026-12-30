@@ -79,7 +79,9 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `CT` | `⌘Tab` window switcher | Yes |
 | `HK` | Hyperkey: on, which key, Shift, what a quick tap sends | Yes between Macs (macOS only) |
 | `HV` | Toggle app visibility when pressing its global hotkey again | Yes between Macs (macOS only) |
-| `WG` | Window gaps | Yes |
+| `WG`, `WA`, `WC` | Window gaps, Almost Maximize size, half-window cycling | Yes |
+| `WW`, `WS`, `WP` | Loop through displays, scale a window to the display, stack tiles on portrait displays | Yes |
+| `NP` | Notes folder | Partly — a `~/` path follows you, an absolute one may not exist elsewhere |
 | `AM` | Default AI Command Model (`provider/model[#variant]`) | Yes, if every machine's OpenCode has that provider |
 | `XE` | Switched-off extension packs and commands | Yes |
 | `FB` | Fallback commands, in order | Yes |
@@ -95,9 +97,12 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `H` | Global hotkeys: `mods`, **macOS virtual keycode**, label | macOS-specific, and `app:` paths inside are absolute |
 | `O` | Custom OpenCode server URL | Often private (a Tailscale host, for example) |
 | `I`, `J` | Clipboard-ignored app identifiers and text patterns | Machine-specific |
+| `FI` | Extra folders indexed for file search alongside home (`~/` or absolute, not disk roots) | Partly — `~/` paths are portable; absolute paths differ per machine |
 | `FG` | File-search ignore glob patterns (separate from Clipboard `J` rows) | Yes (unless anchored to an absolute path) |
 | `AF` | Folders added to the app scan (macOS) | Yes for `~/` paths; an absolute path must exist on each Mac |
-| `IT`, `AN`, `SG` | Coloured icon tiles, animations, suggestions for an empty query | Yes |
+| `IT`, `AN`, `SU` | Coloured icon tiles, animations, suggestions for an empty query | Yes |
+| `SG` | Screenshots view shows a grid | Yes |
+| `ET`, `EZ`, `EL` | Default emoji skin tone, grid size, extra keyword language | Yes |
 | `RR`, `EK` | Return to Root time, Escape key action | Yes |
 | `AK` | ASCII input source while the panel is open (macOS) | Yes |
 
@@ -131,12 +136,14 @@ directory — and all of it is off-limits:
 
 | File | Why syncing it is a bad idea |
 | --- | --- |
-| `clipboard.tsv` | Full clipboard history: copied text, tokens, links, code. Password-manager app identifiers are skipped by default, but plenty of secrets are copied outside one |
+| `clipboard.tsv` | Full clipboard history: copied text, tokens, links, code, paths of copied files. Password-manager app identifiers are skipped by default, but plenty of secrets are copied outside one |
 | `clip-images/` | Screenshots and images captured from the clipboard |
 | `snippet-usage.tsv` | How often and when you used each snippet |
 | `usage.tsv` | Launch frecency **and the search queries you typed** (query affinity) |
 | `weather-cache.tsv` | Cached forecast payload and coordinates |
 | `calc-history.tsv` | Calculator history: what you computed |
+| `notes-window.tsv` | Position of the notes window and the title of the last note |
+| `notes-unsaved.md` | Text that the notes folder refused when Switchblade quit; it becomes a note the next time |
 | `rates-cache.tsv` | Cached currency and crypto rates |
 | `price-cache.tsv` | Last successful equity price for the Price widget |
 | `translator.tsv` | The Translator's last source and target languages, plus optional OpenCode-only flag |
@@ -153,6 +160,9 @@ directory — and all of it is off-limits:
 
 `switchblade ext remove <slug> --purge` deletes a plugin's `.kv`, `.secrets`, and `.log` files along
 with its directory under `extensions/`.
+
+Your notes are in `notes/` in the same directory by default. To sync them, put the Notes Folder in a
+folder that you sync. See [Notes](NOTES.md).
 
 ### Disposable caches
 

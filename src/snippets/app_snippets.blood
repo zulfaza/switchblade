@@ -4,12 +4,12 @@ namespace switchblade
 
 priv const QUICKLINKS_TSV_SEED: str = "# Switchblade quicklinks: keyword<TAB>name<TAB>url<TAB>optional SF Symbol<TAB>optional app, one per line.\n# {query} in a URL takes what you type after the keyword; a line \"-keyword\" removes a built-in.\n# The app (e.g. Safari, Firefox, Arc) opens the link instead of the default browser.\n# gh\tGitHub\thttps://github.com/search?q={query}\tchevron.left.forwardslash.chevron.right\n"
 
-/// The newest non-image clip of the demo history, which demo and headless runs use as clipboard text.
+/// The newest text clip of the demo history, which demo and headless runs use as clipboard text.
 priv fn app_demo_clip_text(st: LauncherState) -> str {
-    for c in st.clipboard.items { if !(c.kind is ClipKind.Image) { break c.text.clone() } } else { "" }
+    for c in st.clipboard.items { if c.kind.is_text() { break c.text.clone() } } else { "" }
 }
 
-/// Read current clipboard context text (or the newest non-image demo clip in demo/headless mode).
+/// Read current clipboard context text (or the newest demo text clip in demo/headless mode).
 priv fn app_read_clipboard_context(st: LauncherState, host: HostHandle) -> str needs { Clipboard } {
     if !st.is_live() { app_demo_clip_text(st) } else { host_read_clipboard_context(host) }
 }
@@ -31,7 +31,7 @@ priv fn snippet_earlier_clips(history: ClipboardHistory, current: str, depth: u6
     let newest = true
     for clip in history.items {
         if out.len() >= depth { break () }
-        if clip.kind is ClipKind.Image { continue }
+        if !clip.kind.is_text() { continue }
         if !(newest && clip.text == current) { out.push(clip.text.clone()) }
         newest = false
     }
@@ -484,12 +484,12 @@ priv fn app_bg_exec_finish(mut st: LauncherState, mut vs: LauncherViewState, hos
     }
 }
 
-priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, sc: ScriptCmd, arg: str, stdin_text: str, run: ScriptRun, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, sc: ScriptCmd, args: Vec<str>, stdin_text: str, run: ScriptRun, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let key = script_key(sc)
     let title = sc.title.clone()
     if !sc.needs_confirm {
         let _ = app_clear_system_confirm(mut st)
-    } else if app_try_arm_confirm(mut st, ConfirmTarget.Script { key: key.clone(), arg: arg.clone(), run }, "Press ↵ again to run $title", now_ns) {
+    } else if app_try_arm_confirm(mut st, ConfirmTarget.Script { key: key.clone(), args: args.clone(), run }, "Press ↵ again to run $title", now_ns) {
         return ()
     }
     let mode = match run {
@@ -498,11 +498,13 @@ priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, 
         ScriptRun.ClipboardCopy => ScriptMode.FullOutput
     }
     let paste_back = mode is ScriptMode.Paste
+    let copy_back = run is ScriptRun.ClipboardCopy
     let path = sc.path.clone()
     let is_path_cmd = sc.is_path_cmd
     let cwd = script_expand_cwd(sc.cwd, st_user_home(st))
     let sel = app_script_selection(st)
     let launch_query = st.query.clone()
+    let first_arg = if args.len() == 1 { args[0].clone() } else { "" }
     if root_has_staged_script(st) {
         app_clear_staged_root_args(mut st)
         app_set_query_plain(mut st, "")
@@ -511,9 +513,9 @@ priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, 
     if !st.is_live() {
         UsageStore.record_launch(mut st.catalog.usage, key, launch_query, now_epoch_s())
         app_set_toast(mut st, "Ran $title", now_ns)
-    } else if is_path_cmd && (mode is ScriptMode.Silent) && !paste_back {
+    } else if is_path_cmd && (mode is ScriptMode.Silent) && !paste_back && !copy_back {
         let mode_code = script_mode_code(mode) | SCRIPT_DETACHED_BIT
-        if !host_run_script(host, path, mode_code, ScriptRunContext { arg: arg.clone(), stdin_text: stdin_text.clone(), cwd: cwd.clone(), selection: sel.clone() }) {
+        if !host_run_script(host, path, mode_code, ScriptRunContext { arg: first_arg, args: args.clone(), stdin_text: stdin_text.clone(), cwd: cwd.clone(), selection: sel.clone() }) {
             host_log(mut st.logs, "switchblade: failed to run $title ($path)")
             app_set_toast(mut st, "Could not run $title", now_ns)
         } else {
@@ -526,7 +528,8 @@ priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, 
         UsageStore.record_launch(mut st.catalog.usage, key, launch_query, now_epoch_s())
         save_usage_store(st.home, st.catalog.usage)
         let plan = app_bg_prepare_launch(mut st, host, mode, paste_back)
-        let started = host_run_script(host, path, plan.mode_code, ScriptRunContext { arg: arg.clone(), stdin_text: stdin_text.clone(), cwd: cwd.clone(), selection: sel.clone() })
+        let mode_code = plan.mode_code | (if copy_back { SCRIPT_COPY_BACK_BIT } else { 0 })
+        let started = host_run_script(host, path, mode_code, ScriptRunContext { arg: first_arg, args: args.clone(), stdin_text: stdin_text.clone(), cwd: cwd.clone(), selection: sel.clone() })
         app_bg_exec_finish(mut st, mut vs, host, title, plan, started, now_ns)
     }
 }
@@ -536,18 +539,22 @@ priv fn app_script_missing_arg_toast(mut st: LauncherState, sc: ScriptCmd, now_n
     app_set_toast(mut st, "Enter $ph first", now_ns)
 }
 
-priv fn app_script_optional_staged_arg(mut st: LauncherState, sc: ScriptCmd, now_ns: u64) -> Option<str> {
-    if !root_has_staged_script(st) { return .Some("") }
+priv fn app_script_staged_argv(sc: ScriptCmd, raw: str) -> Vec<str> {
+    if raw.len() == 0 { [] } else if sc.args.len() > 0 { script_build_argv(sc, [raw.clone()]) } else { [raw.clone()] }
+}
+
+priv fn app_script_optional_staged_arg(mut st: LauncherState, sc: ScriptCmd, now_ns: u64) -> Option<Vec<str>> {
+    if !root_has_staged_script(st) { return .Some([]) }
     let arg = std.text.trim(st.query)
     if sc.takes_arg && arg.len() == 0 {
         app_script_missing_arg_toast(mut st, sc, now_ns)
         .None
     } else {
-        .Some(arg)
+        .Some(app_script_staged_argv(sc, arg))
     }
 }
 
-/// Run script command `id` in the background (or stage its argument chip when `takes_arg` has no arg yet).
+/// Run script command `id` in the background (or prompt/stage its arguments when `takes_arg` is set).
 priv fn app_run_script_cmd(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, id: ScriptId, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if id.raw.to_u64() < st.catalog.scripts.items.len() {
         let sc = script_at(st.catalog.scripts, id)
@@ -558,13 +565,14 @@ priv fn app_run_script_cmd(mut st: LauncherState, mut vs: LauncherViewState, hos
                 app_script_missing_arg_toast(mut st, sc_owned, now_ns)
             } else {
                 let stdin_text = app_resolve_script_stdin(st, host, sc_owned.input)
-                app_launch_script_req(mut st, mut vs, host, sc_owned, arg, stdin_text, ScriptRun.Primary, now_ns)
+                let argv = app_script_staged_argv(sc_owned, arg)
+                app_launch_script_req(mut st, mut vs, host, sc_owned, argv, stdin_text, ScriptRun.Primary, now_ns)
             }
         } else if sc.takes_arg {
-            app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Script { sc })
+            app_stage_or_prompt_script(mut st, mut vs, host, sc)
         } else {
             let stdin_text = app_resolve_script_stdin(st, host, sc.input)
-            app_launch_script_req(mut st, mut vs, host, sc, "", stdin_text, ScriptRun.Primary, now_ns)
+            app_launch_script_req(mut st, mut vs, host, sc, [], stdin_text, ScriptRun.Primary, now_ns)
         }
     }
 }
@@ -576,8 +584,10 @@ priv fn app_run_script_selection_paste(mut st: LauncherState, mut vs: LauncherVi
         let sel = app_script_selection(st)
         if sel.len() == 0 {
             app_set_toast(mut st, "No selection captured", now_ns)
-        } else if app_script_optional_staged_arg(mut st, sc, now_ns) is .Some(arg) {
-            app_launch_script_req(mut st, mut vs, host, sc, arg, sel, ScriptRun.SelectionPaste, now_ns)
+        } else if !root_has_staged_script(st) && script_uses_arg_form(sc) {
+            app_open_script_form(mut st, sc, sel, ScriptRun.SelectionPaste)
+        } else if app_script_optional_staged_arg(mut st, sc, now_ns) is .Some(argv) {
+            app_launch_script_req(mut st, mut vs, host, sc, argv, sel, ScriptRun.SelectionPaste, now_ns)
         }
     }
 }
@@ -589,8 +599,10 @@ priv fn app_run_script_clipboard_copy(mut st: LauncherState, mut vs: LauncherVie
         let clip = app_read_script_clipboard(st, host)
         if clip.len() == 0 {
             app_set_toast(mut st, "No clipboard text available", now_ns)
-        } else if app_script_optional_staged_arg(mut st, sc, now_ns) is .Some(arg) {
-            app_launch_script_req(mut st, mut vs, host, sc, arg, clip, ScriptRun.ClipboardCopy, now_ns)
+        } else if !root_has_staged_script(st) && script_uses_arg_form(sc) {
+            app_open_script_form(mut st, sc, clip, ScriptRun.ClipboardCopy)
+        } else if app_script_optional_staged_arg(mut st, sc, now_ns) is .Some(argv) {
+            app_launch_script_req(mut st, mut vs, host, sc, argv, clip, ScriptRun.ClipboardCopy, now_ns)
         }
     }
 }
@@ -622,20 +634,23 @@ priv fn app_finish_scripts(mut st: LauncherState, mut vs: LauncherViewState, hos
             if app_speedtest_result(mut st, res, now_ns) { continue }
             if app_empty_trash_result(mut st, host, res, now_ns) { continue }
             if app_ext_call_result(mut st, res, now_ns) { continue }
-            let title: str = if res.path.starts_with("ext:") {
+            let (title, symbol): (str, str) = if res.path.starts_with("ext:") {
                 match ExtRegistry.find_uri(st.catalog.exts, res.path) {
-                    .Some(ec) => ec.title.clone()
-                    .None => res.path.clone()
+                    .Some(ec) => (ec.title.clone(), ec.symbol.clone())
+                    .None => (res.path.clone(), SCRIPT_DEFAULT_SYMBOL)
                 }
             } else {
                 match ScriptCatalog.find_path(st.catalog.scripts, res.path) {
-                    .Some(sc) => sc.title.clone()
-                    .None => script_pretty_title(script_file_name(res.path))
+                    .Some(sc) => (sc.title.clone(), sc.symbol.clone())
+                    .None => (script_pretty_title(script_file_name(res.path)), SCRIPT_DEFAULT_SYMBOL)
                 }
             }
             match script_outcome(res, title) {
                 ScriptOutcome.StayHidden => ()
                 ScriptOutcome.Toast { msg } => app_set_toast(mut st, msg, now_ns)
+                ScriptOutcome.ShowOutput { title: out_title, text, exit_code, truncated } => {
+                    app_script_output_open(mut st, mut vs, host, out_title, symbol, text, exit_code, truncated, now_ns)
+                }
                 ScriptOutcome.CopyOutput { text, msg } => app_copy_to_clipboard(mut st, host, text, msg, now_ns)
                 ScriptOutcome.PasteOutput { text, label } => {
                     st.panel.reset_to_root_on_show = true
@@ -667,6 +682,7 @@ priv fn app_open_scripts_folder(mut st: LauncherState, host: HostHandle, now_ns:
 /// Rescan the scripts folder and say how many commands it holds.
 priv fn app_reload_scripts(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if st.is_live() { st.catalog.scripts = ScriptCatalog.load_from_dir(st.home) }
+    if template_form_open(st) && !app_template_still_current(st) { app_template_form_close(mut st) }
     app_refresh_results(mut st, mut vs, host)
     let n = st.catalog.scripts.items.len()
     app_set_toast(mut st, if n == 1 { "Loaded 1 script" } else { "Loaded $n scripts" }, now_ns)

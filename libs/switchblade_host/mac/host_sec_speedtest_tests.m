@@ -30,4 +30,42 @@ static void test_speedtest_capture(void) {
         NSData *end = [buffer subdataWithRange:NSMakeRange(buffer.length - summary.length, summary.length)];
         SEC_CHECK([end isEqualToData:summary] == (tail != 0));
     }
+
+    // Multi-argument NUL-encoded script argv (#351): preserves empty positional slots, caps at 3,
+    // never invokes a shell, and rejects oversized or invalid-UTF-8 payloads.
+    bool ok = false;
+    const uint8_t sparse[] = "\0second\0$(echo bad)\0fourth\0";
+    NSArray<NSString *> *decoded = script_decode_args(sparse, sizeof(sparse) - 1u, true, &ok);
+    SEC_CHECK(ok && decoded.count == 3u);
+    SEC_CHECK([decoded[0] isEqualToString:@""]);
+    SEC_CHECK([decoded[1] isEqualToString:@"second"]);
+    SEC_CHECK([decoded[2] isEqualToString:@"$(echo bad)"]);
+
+    const uint8_t bad_utf8[] = { 0xff, 0x00 };
+    SEC_CHECK(script_decode_args(bad_utf8, sizeof(bad_utf8), true, &ok) == nil && !ok);
+    SEC_CHECK(script_decode_args(sparse, (uint64_t)GUI2_SUBTASK_ENV_MAX + 1u, true, &ok) == nil && !ok);
+    SEC_CHECK(script_decode_args(NULL, 1u, true, &ok) == nil && !ok);
+    NSArray<NSString *> *empty = script_decode_args(NULL, 0u, true, &ok);
+    SEC_CHECK(ok && empty.count == 0u);
+
+    NSString *tmp_dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"sb-args-%d", (int)getpid()]];
+    [[NSFileManager defaultManager] createDirectoryAtPath:tmp_dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *probe = [tmp_dir stringByAppendingPathComponent:@"argv.sh"];
+    NSString *body = @"#!/bin/sh\nprintf '%s|%s|%s|%s|%s' \"$#\" \"$1\" \"$2\" \"$3\" \"${SWITCHBLADE_ARG:-NONE}\"\n";
+    SEC_CHECK([body writeToFile:probe atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    SEC_CHECK(chmod(probe.fileSystemRepresentation, 0700) == 0);
+    const char *pp = probe.UTF8String;
+    const uint8_t payload[] = "\0two words\0;id\0";
+    SEC_CHECK(gui2_scripts_run_async(NULL, NULL, false, (const uint8_t *)pp, strlen(pp),
+        2uLL | SCRIPT_ARGV_NUL_BIT, payload, sizeof(payload) - 1u, NULL, 0u, NULL, 0u, NULL, 0u) == 1uLL);
+    uint8_t out_buf[512];
+    uint64_t got_n = 0;
+    for (int tries = 0; tries < 100 && got_n == 0; tries++) {
+        got_n = switchblade_mac_script_read(0, out_buf, sizeof(out_buf));
+        if (got_n == 0) usleep(10000);
+    }
+    const char *want = "3||two words|;id|NONE";
+    SEC_CHECK(got_n > 0uLL && memmem(out_buf, (size_t)got_n, want, strlen(want)) != NULL);
+    [[NSFileManager defaultManager] removeItemAtPath:tmp_dir error:nil];
 }

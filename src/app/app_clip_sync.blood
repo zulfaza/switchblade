@@ -108,18 +108,40 @@ priv fn app_set_clip_recording(mut st: LauncherState, host: HostHandle, on: bool
     host_clipboard_watch(host, on)
 }
 
+/// Record a copy of files under the same ignore rules as text, matched against the paths.
+priv fn app_record_copied_files(mut st: LauncherState, host: HostHandle, files: Vec<str>, keep: Option<ClipId>) needs { AppServices, std.sys.Clock } {
+    let (sb, sn) = host_clipboard_source(host)
+    if clip_should_skip_source(st.overrides, sb, sn) || clip_should_skip_text(st.overrides, clip_files_text(files)) { return () }
+    if ClipboardHistory.record_files(mut st.clipboard, files, now_epoch_s()) {
+        clip_set_top_source(mut st.clipboard, sb, sn)
+        app_after_clip_recorded(mut st, keep)
+        app_queue_top_clip_text(st, host)
+    }
+}
+
+/// Record the text of a copy, with the RTF and HTML that came with it, unless an ignore rule skips it.
+priv fn app_record_copied_text(mut st: LauncherState, host: HostHandle, text: str, keep: Option<ClipId>) needs { AppServices, std.sys.Clock } {
+    let (sb, sn) = host_clipboard_source(host)
+    if clip_should_skip_source(st.overrides, sb, sn) || clip_should_skip_text(st.overrides, text) { return () }
+    if ClipboardHistory.record(mut st.clipboard, text, now_epoch_s()) {
+        clip_set_top_source(mut st.clipboard, sb, sn)
+        app_clip_capture_rich(mut st, host)
+        app_after_clip_recorded(mut st, keep)
+    }
+}
+
 priv fn app_poll_clipboard(mut st: LauncherState, host: HostHandle, mut clip_buf: [u8]) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if st.clipboard.recording {
         let keep = app_selected_clip_id(st)
-        if host_poll_clipboard_into(host, mut clip_buf) is .Some(text) {
-            let (sb, sn) = host_clipboard_source(host)
-            if !clip_should_skip_source(st.overrides, sb, sn) && !clip_should_skip_text(st.overrides, text) {
-                if ClipboardHistory.record(mut st.clipboard, text, now_epoch_s()) {
-                    clip_set_top_source(mut st.clipboard, sb, sn)
-                    app_clip_capture_rich(mut st, host)
-                    app_after_clip_recorded(mut st, keep)
-                }
-            }
+        let files = Clipboard.poll_files(host, mut clip_buf)
+        if files.len() > 0 {
+            app_record_copied_files(mut st, host, files, keep)
+            return ()
+        }
+        if Clipboard.poll_rich(host, mut clip_buf) is .Some(text) {
+            app_record_copied_text(mut st, host, text, keep)
+        } else if host_poll_clipboard_into(host, mut clip_buf) is .Some(text) {
+            app_record_copied_text(mut st, host, text, keep)
         } else {
             let (pre_bid, pre_name) = app_known_frontmost_source(st, host)
             if !clip_image_preflight_allowed(st.overrides, pre_bid, pre_name) {
@@ -138,9 +160,7 @@ priv fn app_poll_clipboard(mut st: LauncherState, host: HostHandle, mut clip_buf
                         if ClipboardHistory.record_image_sized(mut st.clipboard, cols[0], w, h, image_bytes, now_epoch_s()) {
                             clip_set_top_source(mut st.clipboard, sb, sn)
                             app_after_clip_recorded(mut st, keep)
-                            if st.clipboard.items.len() == 0 || !st.clipboard.items[0].ocr_done {
-                                let _ = host_ocr_image(host, cols[0])
-                            }
+                            app_queue_top_clip_text(st, host)
                         }
                     }
                 } else if cols.len() >= 1 && clip_should_unlink_skipped_image(st.clipboard.items, cols[0], host_data_path(st.home, "clip-images")) {

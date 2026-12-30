@@ -42,13 +42,23 @@ void     gui2_camera_destroy(void *h);
 // Async notification callback typedef shared across macOS host modules.
 typedef void (*Gui2AsyncNotifyCb)(void *ctx, int32_t menu_a);
 
-// Thumbnail, favicon & clipboard preview loader (thumb_mac.m) onto blood_ui_image slots 1..256.
+// Thumbnail, favicon & clipboard preview loader (thumb_mac.m) onto blood_ui_image slots 1..240 (241..256 reserved for GIFs).
 typedef struct SwitchbladeThumbCache SwitchbladeThumbCache;
 SwitchbladeThumbCache *switchblade_thumbs_create(uint64_t host, bool headless);
 void                   switchblade_thumbs_sync(SwitchbladeThumbCache *tc);
 uint64_t               switchblade_thumbs_resolve(SwitchbladeThumbCache *tc, uint64_t kind, const uint8_t *spec, uint64_t spec_len, uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli, float scale);
 uint64_t               switchblade_thumbs_evict(SwitchbladeThumbCache *tc, const uint8_t *path, uint64_t path_len);
 void                   switchblade_thumbs_destroy(SwitchbladeThumbCache *tc);
+
+// File previews (file_preview_mac.m): a retained first page or frame, NULL for other types or on failure.
+CGImageRef switchblade_file_preview_image(NSURL *url, CGFloat max_px);
+// False for a missing file and for one whose contents are only in the cloud, which a read would download.
+bool       switchblade_file_is_local(const char *path);
+// Most of a PDF's text that is kept for search, in UTF-16 units.
+#define SWITCHBLADE_PDF_TEXT_MAX 16000u
+bool       switchblade_file_can_scan(const char *path);
+bool       switchblade_path_is_pdf(NSString *path);
+NSString  *switchblade_pdf_text(NSString *path);
 
 // System helpers (sys_mac.m, sys_media_mac.m, sys_schedule_mac.m).
 typedef void (*Gui2ColorPickCb)(void *ctx, bool picked, uint8_t r, uint8_t g, uint8_t b);

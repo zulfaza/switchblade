@@ -6,7 +6,7 @@
 //   xcrun clang -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror \
 //     -Ilibs/switchblade_host/mac -Ilibs/ui/mac \
 //     -framework Cocoa -framework ImageIO -framework UniformTypeIdentifiers \
-//     -framework Quartz -framework Vision \
+//     -framework Quartz -framework Vision -framework AVFoundation -framework CoreMedia \
 //     tests/clip_image_mac_test.m -o /tmp/clip_image_mac_test && /tmp/clip_image_mac_test
 #include "desktop_internal.h"
 #import <ImageIO/ImageIO.h>
@@ -90,6 +90,8 @@ static FakeImagePasteboard *g_fake_pb = nil;
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #include "desktop_clip_mac.m"
 #include "sys_media_mac.m"
+#include "file_preview_mac.m"
+#include "pdf_text_mac.m"
 #pragma clang diagnostic pop
 
 _Atomic(SwitchbladeDesktop *) g_desktop;
@@ -249,6 +251,25 @@ static bool near_u8(uint8_t a, uint8_t b, int tol) {
     return d >= -tol && d <= tol;
 }
 
+static void write_text_pdf(NSString *path, NSArray<NSString *> *pages, NSString *password) {
+    CGRect box = CGRectMake(0, 0, 300, 200);
+    NSDictionary *info = password ? @{ (__bridge NSString *)kCGPDFContextUserPassword: password,
+                                       (__bridge NSString *)kCGPDFContextOwnerPassword: password } : @{};
+    CGContextRef ctx = CGPDFContextCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], &box, (__bridge CFDictionaryRef)info);
+    assert(ctx != NULL);
+    for (NSString *page in pages) {
+        CGPDFContextBeginPage(ctx, NULL);
+        NSAttributedString *s = [[NSAttributedString alloc] initWithString:page attributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:18] }];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)s);
+        CGContextSetTextPosition(ctx, 20, 100);
+        CTLineDraw(line, ctx);
+        CFRelease(line);
+        CGPDFContextEndPage(ctx);
+    }
+    CGPDFContextClose(ctx);
+    CGContextRelease(ctx);
+}
+
 int main(void) {
     @autoreleasepool {
         g_fake_pb = [[FakeImagePasteboard alloc] init];
@@ -405,6 +426,20 @@ int main(void) {
                                               kCGColorSpaceSRGB, 6);
             (void)poll_and_recopy(dir, tiff6, NSPasteboardTypePNG, &w, &h, NULL);
             assert(w == sh && h == sw);
+        }
+
+        // 7. A PDF gives the text of its pages; a locked, missing or folder path gives none.
+        {
+            NSString *open_pdf = [dir stringByAppendingPathComponent:@"open.PDF"];
+            NSString *locked_pdf = [dir stringByAppendingPathComponent:@"locked.pdf"];
+            write_text_pdf(open_pdf, @[ @"Harbor manifest", @"Second sheet" ], nil);
+            write_text_pdf(locked_pdf, @[ @"Harbor manifest" ], @"demo");
+            NSString *text = ocr_sanitize(vision_ocr_file(open_pdf, @" "), SWITCHBLADE_PDF_TEXT_MAX);
+            assert([text isEqualToString:@"Harbor manifest Second sheet"]);
+            assert(ocr_sanitize(text, 6u).length == 6u);
+            assert(vision_ocr_file(locked_pdf, @" ").length == 0);
+            assert(vision_ocr_file([dir stringByAppendingPathComponent:@"none.pdf"], @" ").length == 0);
+            assert(vision_ocr_file(dir, @" ").length == 0);
         }
 
         [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
