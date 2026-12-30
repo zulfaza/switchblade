@@ -87,6 +87,16 @@ Switchblade is also a proving ground for the language. `test.sh` records failure
 
 File real problems as issues labeled `blood-feedback`, with the Blood version, exact command, timing or refusal count, and a minimal repro.
 
+## Repository sync
+
+`upstream` is `anomalyco/switchblade`; `origin` is the fork `zulfaza/switchblade`. Work on the fork only: give `--repo zulfaza/switchblade` to `gh`, and open nothing on upstream. Keep `blood-feedback` notes local and tell Zul about them.
+
+- **Additive only:** never reset, force-checkout or overwrite fork-only work. Make a safety ref before you merge. Fork feature work merges into `dev` before a sync.
+- **Branch:** start from the fetched `origin/dev`, then merge `upstream/dev` into it. Before you open the PR, verify that the pre-sync `origin/dev` is an ancestor of its head. Merge with a merge commit.
+- **Overlap:** if both repos changed the same behavior, stop and ask Zul which one to keep, one question for each decision. Never auto-resolve by choosing ours or theirs. If both only added separate items, keep both and say so in the PR.
+- **No upstream references:** never put an upstream PR or issue in PR titles, PR bodies, comments or commit messages. No `#123`, no `anomalyco/switchblade#123`, no URL. Each one puts a cross-reference on the upstream thread and notifies the maintainers. Describe upstream changes by title, and pin the sync point by upstream commit SHA.
+- **Merge:** Zul decides when a sync PR merges.
+
 ## Before a PR
 
 Open PRs against `dev`. Never push to `dev` or `production`, and never merge without being asked.
