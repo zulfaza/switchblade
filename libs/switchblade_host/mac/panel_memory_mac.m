@@ -25,7 +25,7 @@ static NSString *screen_key(NSScreen *screen) {
 
 static NSScreen *screen_at(NSPoint point) {
     for (NSScreen *screen in [NSScreen screens]) {
-        if (NSPointInRect(point, screen.frame)) return screen;
+        if (panel_screen_contains_mouse(point, screen.frame)) return screen;
     }
     return nil;
 }

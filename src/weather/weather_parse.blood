@@ -19,6 +19,8 @@ pub struct WxLocation {
     pub lat: f64 = 0.0
     pub lon: f64 = 0.0
     pub label: str = ""
+    pub tz_name: str = ""
+    pub tz_offset_s: Option<i64> = .None
 }
 
 /// One Open-Meteo geocoding suggestion candidate.
@@ -29,6 +31,7 @@ pub struct WxPlace {
     pub country_code: str = ""
     pub lat: f64 = 0.0
     pub lon: f64 = 0.0
+    pub tz_name: str = ""
 }
 
 /// Deduplicated region/country subtitle for a suggestion row (e.g. "Oregon, United States",
@@ -181,12 +184,13 @@ priv fn wx_place_from(r0: std.json.Value, fallback: str) -> Option<WxPlace> {
     let admin1 = std.text.trim(wx_tsv_field(json_str(r0, "admin1"), WX_LABEL_MAX_BYTES))
     let country = std.text.trim(wx_tsv_field(json_str(r0, "country"), WX_LABEL_MAX_BYTES))
     let country_code = std.text.trim(wx_tsv_field(json_str(r0, "country_code"), 8))
-    .Some(WxPlace { name, admin1, country, country_code, lat, lon })
+    let tz_name = std.text.trim(wx_tsv_field(json_str(r0, "timezone"), 64))
+    .Some(WxPlace { name, admin1, country, country_code, lat, lon, tz_name })
 }
 
 priv fn wx_geo_first_openmeteo(r0: std.json.Value, city_arg: str) -> WxGeoResult {
     let p = wx_place_from(r0, city_arg) ?? return WxGeoResult.NotFound
-    WxGeoResult.Found { loc: WxLocation { lat: p.lat, lon: p.lon, label: p.label() } }
+    WxGeoResult.Found { loc: WxLocation { lat: p.lat, lon: p.lon, label: p.label(), tz_name: p.tz_name.clone() } }
 }
 
 /// Parse an Open-Meteo `/v1/search` JSON object response.
@@ -263,7 +267,30 @@ priv fn wx_parse_ip_geo(raw: str, require_success: bool) -> Option<WxLocation> {
     } else {
         "Local"
     }
-    .Some(WxLocation { lat, lon, label })
+    let tz_name = ""
+    let tz_offset_s: Option<i64> = .None
+    if wx_json_obj_at(root, "timezone") is .Some(tz_obj) {
+        tz_name = std.text.trim(wx_tsv_field(json_str(tz_obj, "id"), 64))
+        if wx_json_f64(tz_obj, "offset") is .Some(v) {
+            tz_offset_s = wx_valid_tz_offset(wx_trunc_i64(v))
+        }
+    } else {
+        tz_name = std.text.trim(wx_tsv_field(json_str(root, "timezone"), 64))
+    }
+    .Some(WxLocation { lat, lon, label, tz_name, tz_offset_s })
+}
+
+/// Accept UTC offsets within the real-world `[-12:00, +14:00]` range.
+priv fn wx_valid_tz_offset(off: i64) -> Option<i64> {
+    if off >= -43200 && off <= 50400 { .Some(off) } else { .None }
+}
+
+/// Extract a valid `utc_offset_seconds` from an Open-Meteo `/v1/forecast` JSON response.
+priv fn wx_parse_om_utc_offset(raw: str) -> Option<i64> {
+    let root = json_parse(raw) ?? return .None
+    if !(root is std.json.Value.Object { .. }) { return .None }
+    let v = wx_json_f64(root, "utc_offset_seconds") ?? return .None
+    wx_valid_tz_offset(wx_trunc_i64(v))
 }
 
 priv fn wx_is_day_of(v: std.json.Value) -> str {

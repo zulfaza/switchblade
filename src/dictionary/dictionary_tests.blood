@@ -683,3 +683,73 @@ test "refused Root and Dictionary lookups become Miss and ignore stale replies" 
         }
     }
 }
+
+test "dict_parse_tsv strips outer phonetic slashes and brackets so cached entries never double them" {
+    let slashed = dict_parse_tsv("DICT_V1\tOK\tWiktionary · Datamuse\nHEAD\tephemeral\t\t/əˈfɛ.mə.ɹəl/\t\nPOS\tadjective\t\nDEF\t1\t0\t\tShort-lived.\t\t\n")
+    assert slashed.pronunciation == "əˈfɛ.mə.ɹəl"
+    let row = dict_build_root_row(DictTrigger { tab: DictTab.Definitions, word: "ephemeral" }, slashed, false)
+    assert row.subtitle == "/əˈfɛ.mə.ɹəl/"
+
+    let bracketed = dict_parse_tsv("DICT_V1\tOK\tWiktionary · Datamuse\nHEAD\trun\t\t[ɹʌn]\t\n")
+    assert bracketed.pronunciation == "ɹʌn"
+    let bare = dict_parse_tsv("DICT_V1\tOK\tOxford American\nHEAD\tephemeral\t\təˈfem(ə)rəl\t\n")
+    assert bare.pronunciation == "əˈfem(ə)rəl"
+    assert dict_strip_phonetic("/") == "/"
+    assert dict_strip_phonetic("/unmatched") == "/unmatched"
+    assert dict_strip_phonetic("//") == ""
+}
+
+priv layer LookupLateMissTest: Lookup {
+    fn dict_lookup(query: str) -> str { let _ = query; "" }
+    fn dict_request(host: HostHandle, query: str) -> bool { let _ = host; let _ = query; true }
+    fn dict_read(host: HostHandle) -> str { let _ = host; "DICT_V1\tMISS\tWiktionary · Datamuse\n" }
+    fn emoji_semantic_init(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; false }
+    fn emoji_semantic_query(host: HostHandle, query: str) -> str { let _ = host; let _ = query; "" }
+    fn ocr_image(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
+    fn ocr_worker(path: str, join_newline: bool) -> u8 { let _ = path; let _ = join_newline; 1 }
+    fn ocr_drain(host: HostHandle) -> Vec<str> { let _ = host; [] }
+    fn screen_ocr(host: HostHandle) -> bool { let _ = host; false }
+    fn screen_ocr_read(host: HostHandle) -> str { let _ = host; "" }
+    fn screenshots_search(host: HostHandle, seq: u64, query: str) -> bool { let _ = host; let _ = seq; let _ = query; false }
+    fn screenshots_read(host: HostHandle) -> str { let _ = host; "" }
+}
+
+test "a late dictionary reply keeps the Root selection and retires stale row-0 Actions menus" {
+    let host = HostHandle { raw: 1 }
+    provide { std.sys.Host, AppTest } {
+        provide { LookupLateMissTest } {
+            let st = test_launcher(ViewMode.Root, false)
+            let vs = LauncherViewState.new()
+            st.platform = Platform.Linux
+            st.visible = true
+            let dir = IndexDir { path: "/demo/Documents", lower: "/demo/documents", disp: "/demo/Documents" }
+            st.idx = SearchIndex.from_entries([new_entry_prelowered("Define Project Scope.docx", "define project scope.docx", dir, false, 2)])
+            app_set_query_plain(mut st, "define project scope")
+            app_refresh_results(mut st, mut vs, host)
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 100)
+            assert st.dict.root_loading && st.selected == 1
+            assert st.rows[1].title == "Define Project Scope.docx"
+            app_open_actions(mut st, host)
+            assert st.overlay.actions.open
+            app_dict_on_ready(mut st, mut vs, host)
+            assert !st.dict.root_loading
+            assert st.selected == 1 && st.rows[st.selected].title == "Define Project Scope.docx"
+            assert st.overlay.actions.open
+            assert st.rows[0].title.contains("No entry found")
+
+            // When row 0 (the dictionary row itself) is selected with Actions open, the menu closes
+            // once the row changes while row 0 remains selected.
+            let st0 = test_launcher(ViewMode.Root, false)
+            let vs0 = LauncherViewState.new()
+            st0.platform = Platform.Linux
+            st0.visible = true
+            app_set_query_plain(mut st0, "define project scope")
+            app_refresh_results(mut st0, mut vs0, host)
+            assert st0.dict.root_loading && st0.selected == 0
+            app_open_actions(mut st0, host)
+            assert st0.overlay.actions.open
+            app_dict_on_ready(mut st0, mut vs0, host)
+            assert st0.selected == 0 && !st0.overlay.actions.open
+        }
+    }
+}

@@ -325,19 +325,23 @@ priv fn ctl_find_exact_cmd(cmds: Vec<SystemCmd>, query: str) -> Option<(CmdId, b
     .None
 }
 
-priv fn ctl_live_root_rows(st: LauncherState, q: str, limit: u64, include_clips: bool) -> Vec<DisplayRow> needs { Lookup, std.sys.Clock, std.sys.Random } {
+priv fn ctl_live_root_rows(st: LauncherState, q: str, limit: u64, use: CtlRowUse) -> Vec<DisplayRow> needs { Lookup, std.sys.Clock, std.sys.Random } {
     let now_s = now_epoch_s()
-    let allow_priv = st.demo || st.rt.allow_private
+    let allow_priv = !st.redacts_private()
     let memo = if allow_priv { st.input.dt_memo.clone() } else { DevToolMemo {} }
     dt_sync_memo(mut memo, q)
     let ctx = app_build_root_query_ctx(st, q, SearchScope.Root, limit, now_s, memo)
     if !allow_priv { ctx.context_sel = "" }
     let rows = if allow_priv {
         build_root_rows_borrowed(st.catalog.cat, st.idx, st.catalog.cmds, st.catalog.emojis, st.catalog.quicklinks, st.catalog.snippets.items, st.catalog.scripts.items, st.live.procs, st.catalog.panes, st.live.oc_sessions, st.catalog.exts.items, st.live.rates.table, st.catalog.usage, st.overrides, q, SearchScope.Root, ctx)
+    } else if use is .Run {
+        // `ctl run` ranks snippets so shortcuts (e.g. `;sig`) act instead of hitting fallbacks;
+        // `ctl search` and `snippets.list` still withhold snippets without --allow-private.
+        build_root_rows_borrowed(st.catalog.cat, st.idx, st.catalog.cmds, st.catalog.emojis, st.catalog.quicklinks, st.catalog.snippets.items, st.catalog.scripts.items, st.live.procs, st.catalog.panes, [], st.catalog.exts.items, st.live.rates.table, st.catalog.usage, st.overrides, q, SearchScope.Root, ctx)
     } else {
         build_root_rows_borrowed(st.catalog.cat, st.idx, st.catalog.cmds, st.catalog.emojis, st.catalog.quicklinks, [], st.catalog.scripts.items, st.live.procs, st.catalog.panes, [], st.catalog.exts.items, st.live.rates.table, st.catalog.usage, st.overrides, q, SearchScope.Root, ctx)
     }
-    if include_clips {
+    if allow_priv && use is .Search {
         inject_root_clipboard_hits(mut rows, st.clipboard, st.overrides.clip_in_search, q, now_s, limit)
         inject_root_contact_hits(mut rows, st.live.contacts, st.overrides.contacts_opened, st.platform, q, limit)
         inject_root_bookmark_hits(mut rows, st.live.bookmarks, st.catalog.usage, q, now_s, limit)
@@ -385,7 +389,7 @@ priv fn ctl_dispatch_live(
     match parsed_op {
         ControlOp.Status => {
             let mode = ctl_mode_name(st.mode)
-            let summon = summon_hotkey_slug_for(st.panel.active_summon_hotkey, st.platform)
+            let summon = summon_hotkey_status_slug(st)
             ctl_ok_json("{\"running\":true,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"socket\":${jstr(st.rt.ctl_sock)},\"demo\":${jbool(st.demo)},\"headless\":${jbool(st.headless)},\"visible\":${jbool(st.visible)},\"pinned\":${jbool(st.rt.pin_dev)},\"shader_reload_gen\":${st.rt.dev_session.ui_watch.reload_gen},\"mode\":${jstr(mode)},\"summon_hotkey\":${jstr(summon)},\"summon_hotkey_bound\":${jbool(st.panel.active_hotkey_registered)},\"quicklinks\":${st.catalog.quicklinks.len()},\"snippets\":${st.catalog.snippets.items.len()},\"apps\":${st.catalog.cat.apps.len()},\"files\":${SearchIndex.len(st.idx)},\"clipboard_count\":${ctl_clip_count_json(st)}}")
         }
         ControlOp.Inspect => {
@@ -475,14 +479,13 @@ priv fn ctl_dispatch_live(
         ControlOp.Search => {
             let q = json_str(req, "query")
             app_prepare_root_sources(mut st, host, q, now_ns)
-            let allow_clips = st.demo || st.rt.allow_private
-            ctl_ok_json(ctl_rows_json(ctl_live_root_rows(st, q, ctl_search_limit(req), allow_clips)))
+            ctl_ok_json(ctl_rows_json(ctl_live_root_rows(st, q, ctl_search_limit(req), .Search)))
         }
         ControlOp.Run => {
             let target = json_trimmed(req, "command")
             let q_target = if target.len() > 0 { target } else { json_trimmed(req, "query") }
             if q_target.len() == 0 { return ctl_err_json("command or query is required") }
-            let (top, aff_q) = match ctl_run_target(mut st, host, q_target, now_ns) {
+            let (top, aff_q) = match ctl_run_target(mut st, host, CtlRowAsk { target: q_target, use: .Run }, now_ns) {
                 .Ok(hit) => hit
                 .Err(problem) => return ctl_err_json(problem)
             }
@@ -623,16 +626,11 @@ priv fn ctl_lock_offline_config(home: str, name: str) -> std.os.Fd needs { std.s
 
 priv fn ctl_migrate_quicklink_key_offline(home: str, move pair: (str, str)) needs { Store, std.sys.Fs } {
     let pairs: Vec<(str, str)> = [pair]
-    match host_read_config(home, "overrides.tsv") {
-        ConfigRead.Text { text } => {
-            let ov = OverrideStore.decode_tsv(text)
+    if (try ctl_lock_offline_config(home, "overrides.tsv")) is .Ok(ov_fd) {
+        defer std.sys.Fs.close_quiet(move ov_fd)
+        if ctl_config_read_overrides(home) is .Ok((_, ov)) {
             if OverrideStore.migrate_legacy_keys(mut ov, pairs) { save_override_store(home, ov) }
         }
-        ConfigRead.Missing => {
-            let ov = OverrideStore.new()
-            if OverrideStore.migrate_legacy_keys(mut ov, pairs) { save_override_store(home, ov) }
-        }
-        ConfigRead.Failed => ()
     }
     let us = load_usage_store(home)
     if UsageStore.migrate_legacy_keys(mut us, pairs) { save_usage_store(home, us) }
@@ -707,19 +705,8 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
         ControlOp.ConfigList | ControlOp.ConfigGet | ControlOp.ConfigSet | ControlOp.ConfigReset => {
             ctl_config_dispatch_offline(home, parsed_op, req)
         }
-        ControlOp.AiModel => {
-            let ov = match host_read_config(home, "overrides.tsv") {
-                ConfigRead.Text { text } => OverrideStore.decode_tsv(text)
-                ConfigRead.Missing => OverrideStore.new()
-                ConfigRead.Failed => return ctl_err_json("Could not read overrides")
-            }
-            ctl_apply_ai_model(mut ov, req, home)
-        }
-        ControlOp.OpenCodeUrl => {
-            let ov = load_override_store(home)
-            let (_, _, reply) = ctl_apply_opencode_url(mut ov, req, home)
-            reply
-        }
+        ControlOp.AiModel => ctl_ai_model_offline(home, req),
+        ControlOp.OpenCodeUrl => ctl_opencode_url_offline(home, req),
         ControlOp.OpenCodePassword => {
             let (_, _, _, reply) = ctl_apply_opencode_password(home, req, true)
             reply

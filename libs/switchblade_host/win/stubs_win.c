@@ -65,6 +65,11 @@ uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled) {
     return 0u;
 }
 
+uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0u;
+}
+
 uint64_t switchblade_mac_clipboard_watch(uint64_t host, uint64_t enabled) {
     (void)host; (void)enabled;
     return 0u;

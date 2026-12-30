@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include "tray_notify_win_core.h"
 
 // libs/ui/win shell_win.c posts into the same UI inbox on any thread (it takes the inbox lock).
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
@@ -60,16 +61,10 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 #define SB_TIP_MAX       127u
 #define SB_PATH_MAX      1024u
 
-typedef struct {
-    wchar_t title[128];
-    wchar_t body[544];
-    wchar_t url[512];
-    bool sound;
-} TrayNotifyText;
-
 // Copied under g_tray_mu; window messages never carry a caller-supplied pointer.
-static TrayNotifyText g_pending_balloon;
-static wchar_t g_meeting_link[512]; // tray thread only
+static TrayNotifyQueue g_pending_balloons;
+// One click URL per balloon accepted by Shell_NotifyIconW, in FIFO order (tray thread only).
+static TrayLinkQueue g_balloon_links;
 
 static SRWLOCK g_tray_init = SRWLOCK_INIT;
 static SRWLOCK g_tray_mu = SRWLOCK_INIT;
@@ -117,6 +112,7 @@ static void tray_remove_icon(HWND hwnd) {
     g_tray_added = false;
     g_tray_hidden = false;
     g_tray_v4 = false;
+    tray_link_clear(&g_balloon_links);
 }
 
 static void tray_post(uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
@@ -256,11 +252,9 @@ static void tray_balloon(HWND hwnd, const wchar_t *title, const wchar_t *body, c
         lstrcpynW(nid.szInfoTitle, L"Switchblade", ARRAYSIZE(nid.szInfoTitle));
         lstrcpynW(nid.szInfo, title, ARRAYSIZE(nid.szInfo));
     }
-    g_meeting_link[0] = 0;
     if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
-        if (url && wcslen(url) < ARRAYSIZE(g_meeting_link))
-            wcscpy_s(g_meeting_link, ARRAYSIZE(g_meeting_link), url);
-    } else if (g_tray_hidden) {
+        tray_link_push(&g_balloon_links, url);
+    } else if (g_tray_hidden && g_balloon_links.count == 0u) {
         tray_remove_icon(hwnd);
     }
 }
@@ -339,6 +333,7 @@ static void tray_apply(void) {
             g_tray_added = false;
             g_tray_hidden = false;
             g_tray_v4 = false;
+            tray_link_clear(&g_balloon_links);
         }
     }
     if (icon_copy) (void)DestroyIcon(icon_copy);
@@ -353,21 +348,27 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         (void)DestroyWindow(hwnd);
         return 0;
     case SBWM_TRAY_NOTIFY: {
-        AcquireSRWLockExclusive(&g_tray_mu);
-        TrayNotifyText t = g_pending_balloon;
-        SecureZeroMemory(&g_pending_balloon, sizeof(g_pending_balloon));
-        ReleaseSRWLockExclusive(&g_tray_mu);
-        tray_balloon(hwnd, t.title, t.body, t.url, t.sound);
+        for (;;) {
+            TrayNotifyText t;
+            AcquireSRWLockExclusive(&g_tray_mu);
+            bool have = tray_notify_pop(&g_pending_balloons, &t);
+            ReleaseSRWLockExclusive(&g_tray_mu);
+            if (!have) break;
+            tray_balloon(hwnd, t.title, t.body, t.url, t.sound);
+            SecureZeroMemory(&t, sizeof(t));
+        }
         return 0;
     }
     case SBWM_TRAY: {
         UINT ev = g_tray_v4 ? LOWORD(lp) : (UINT)lp;
         if (ev == NIN_BALLOONUSERCLICK || ev == NIN_BALLOONTIMEOUT || ev == NIN_BALLOONHIDE) {
-            if (ev == NIN_BALLOONUSERCLICK && g_meeting_link[0]) {
-                ShellExecuteW(NULL, L"open", g_meeting_link, NULL, NULL, SW_SHOWNORMAL);
+            wchar_t link[SB_TRAY_URL_CAP];
+            bool have_link = tray_link_pop(&g_balloon_links, link, ARRAYSIZE(link));
+            if (ev == NIN_BALLOONUSERCLICK && have_link && link[0]) {
+                ShellExecuteW(NULL, L"open", link, NULL, NULL, SW_SHOWNORMAL);
             }
-            g_meeting_link[0] = 0;
-            if (g_tray_hidden) {
+            SecureZeroMemory(link, sizeof(link));
+            if (g_tray_hidden && g_balloon_links.count == 0u) {
                 AcquireSRWLockShared(&g_tray_mu);
                 bool keep = g_tray_visible;
                 ReleaseSRWLockShared(&g_tray_mu);
@@ -410,6 +411,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         g_default_icon_dpi = 0u;
         AcquireSRWLockExclusive(&g_tray_mu);
         g_tray_hwnd = NULL;
+        tray_notify_clear(&g_pending_balloons);
         ReleaseSRWLockExclusive(&g_tray_mu);
         PostQuitMessage(0);
         return 0;
@@ -419,6 +421,7 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             g_tray_added = false;
             g_tray_hidden = false;
             g_tray_v4 = false;
+            tray_link_clear(&g_balloon_links);
             tray_apply();
             return 0;
         }
@@ -534,6 +537,7 @@ void switchblade_win_tray_shutdown(void) {
     g_app_big_sz = 0;
     g_app_sm_sz = 0;
     g_tray_visible = false;
+    tray_notify_clear(&g_pending_balloons);
     ReleaseSRWLockExclusive(&g_tray_mu);
     if (old_big) (void)DestroyIcon(old_big);
     if (old_sm && old_sm != old_big) (void)DestroyIcon(old_sm);
@@ -549,11 +553,14 @@ uint64_t switchblade_win_tray_balloon(const wchar_t *title, const wchar_t *body,
     if (body) lstrcpynW(t.body, body, ARRAYSIZE(t.body));
     if (url && wcslen(url) < ARRAYSIZE(t.url)) wcscpy_s(t.url, ARRAYSIZE(t.url), url);
     AcquireSRWLockExclusive(&g_tray_mu);
-    g_pending_balloon = t;
     HWND hwnd = g_tray_hwnd;
-    bool ok = hwnd && PostMessageW(hwnd, SBWM_TRAY_NOTIFY, 0u, 0);
-    if (!ok) SecureZeroMemory(&g_pending_balloon, sizeof(g_pending_balloon));
+    bool ok = hwnd && tray_notify_push(&g_pending_balloons, &t);
+    if (ok && !PostMessageW(hwnd, SBWM_TRAY_NOTIFY, 0u, 0)) {
+        tray_notify_pop_back(&g_pending_balloons);
+        ok = false;
+    }
     ReleaseSRWLockExclusive(&g_tray_mu);
+    SecureZeroMemory(&t, sizeof(t));
     return ok;
 }
 

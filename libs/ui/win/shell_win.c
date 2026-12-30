@@ -41,6 +41,7 @@
 #include "compat/ui_inbox.h"
 #include "compat/ui_clips.h"
 #include "ui_win.h"
+#include "focus_win_core.h"
 
 // Optional desktop-host hooks (resolved via /alternatename so standalone libs/ui binaries link cleanly).
 uint32_t ui_win_icon_provider_present_default(void) { return 0u; }
@@ -1911,6 +1912,45 @@ static inline bool win_shell_alive(WinShell *s) {
         && (s->headless || s->hwnd != NULL);
 }
 
+static_assert(WA_INACTIVE == 0 && WA_ACTIVE == 1 && WA_CLICKACTIVE == 2,
+              "Win32 WA_* values must match focus_win_core.h");
+
+static HWND win_shell_thread_focus(const WinShell *s) {
+    if (!s || !s->hwnd || s->owner_tid == 0u) return NULL;
+    if (s->owner_tid == GetCurrentThreadId()) return GetFocus();
+    GUITHREADINFO gti;
+    memset(&gti, 0, sizeof(gti));
+    gti.cbSize = (DWORD)sizeof(gti);
+    return GetGUIThreadInfo(s->owner_tid, &gti) ? gti.hwndFocus : NULL;
+}
+
+static void win_ensure_hwnd_focus(HWND hwnd, DWORD owner_tid, bool non_activating, bool hidden) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (owner_tid == 0u || owner_tid != GetCurrentThreadId()) return;
+    HWND active = GetActiveWindow();
+    UiWinFocusState st = {
+        .on_owner_thread = true,
+        .non_activating = non_activating,
+        .hidden = hidden,
+        .visible = IsWindowVisible(hwnd) != FALSE,
+        .minimized = IsIconic(hwnd) != FALSE,
+        .enabled = IsWindowEnabled(hwnd) != FALSE,
+        .is_foreground = (GetForegroundWindow() == hwnd),
+        .other_thread_window_active = (active != NULL && active != hwnd),
+        .has_focus = (GetFocus() == hwnd),
+    };
+    if (!ui_win_should_claim_focus(st)) return;
+    if (active == NULL) (void)SetActiveWindow(hwnd);
+    if (IsWindow(hwnd) && GetForegroundWindow() == hwnd && GetFocus() != hwnd) {
+        (void)SetFocus(hwnd);
+    }
+}
+
+static void win_ensure_shell_focus(WinShell *s) {
+    if (!win_shell_alive(s) || s->headless) return;
+    win_ensure_hwnd_focus(s->hwnd, s->owner_tid, win_shell_non_activating(s), s->hidden);
+}
+
 static void win_fullscreen_toggle_cleanup(WinShell **sp) {
     if (!sp || !*sp) return;
     WinShell *s = *sp;
@@ -2512,6 +2552,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         case WM_ACTIVATE: {
+            bool want_focus = false;
+            DWORD owner_tid = s->owner_tid;
+            bool non_act = win_shell_non_activating(s);
+            bool hidden = s->hidden;
             if (LOWORD(wp) == WA_INACTIVE) {
                 win_set_active_state(s, false, true);
                 HWND other = (HWND)lp;
@@ -2532,7 +2576,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                         }
                     }
                 }
-                if (!same_pid && !is_ime && (s->focused || (s->is_panel && !s->hidden && !win_shell_non_activating(s)))) {
+                if (!same_pid && !is_ime && (s->focused || (s->is_panel && !s->hidden && !non_act))) {
                     uint64_t ts = mono_ns();
                     s->focused = false;
                     maybe_push_mods(s, 0u, ts);
@@ -2543,8 +2587,23 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 // followed by thread-local WM_ACTIVATE(WA_ACTIVE) while another window is foreground.
                 bool active = (GetForegroundWindow() == hwnd) || s->win_active;
                 win_set_active_state(s, active, true);
+                want_focus = ui_win_wm_activate_wants_focus((uint16_t)LOWORD(wp), (uint16_t)HIWORD(wp));
             }
-            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+            LRESULT r = def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+            if (want_focus) win_ensure_hwnd_focus(hwnd, owner_tid, non_act, hidden);
+            return r;
+        }
+
+        case WM_ACTIVATEAPP: {
+            bool want_focus = (wp != FALSE);
+            DWORD owner_tid = s->owner_tid;
+            bool non_act = win_shell_non_activating(s);
+            bool hidden = s->hidden;
+            LRESULT r = def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+            // Promoting an already thread-active window to foreground sends WM_ACTIVATEAPP without
+            // resending WM_ACTIVATE, so DefWindowProcW does not call SetFocus again.
+            if (want_focus) win_ensure_hwnd_focus(hwnd, owner_tid, non_act, hidden);
+            return r;
         }
 
         case WM_SETFOCUS:
@@ -2612,6 +2671,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
         case WM_LBUTTONDOWN: {
+            if (!win_shell_non_activating(s)) {
+                win_ensure_shell_focus(s);
+                if (!win_shell_alive(s)) return 0;
+            }
             s->lbutton_down = true;
             SetCapture(hwnd);
             float es = effective_scale(s);
@@ -4135,6 +4198,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         UpdateWindow(pub_s->hwnd);
         if (!win_shell_alive(pub_s)) return 0uLL;
         if (pub_s->cloaked && !non_act) pub_s->pending_activate = true;
+        else if (!non_act) win_ensure_shell_focus(pub_s);
     }
 
     return handle;
@@ -4356,6 +4420,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             s->pending_activate = true;
         } else {
             (void)SetForegroundWindow(s->hwnd);
+            win_ensure_shell_focus(s);
         }
     }
     return 1uLL;
@@ -5957,7 +6022,8 @@ uint64_t blood_ui_present_frame(
                 s->pending_activate = false;
                 if (!win_shell_non_activating(s) && win_shell_alive(s)) {
                     (void)SetForegroundWindow(s->hwnd);
-                    if (s->unified_toolbar && !s->win_active && win_shell_alive(s)) {
+                    win_ensure_shell_focus(s);
+                    if (win_shell_alive(s) && s->unified_toolbar && !s->win_active) {
                         win_redraw_caption(s);
                     }
                 }
@@ -6290,7 +6356,9 @@ uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s) return 0uLL;
     if (s->headless || !s->is_panel || s->hidden || !s->hwnd) return 1uLL;
-    return (GetForegroundWindow() == s->hwnd) ? 1uLL : 0uLL;
+    HWND fg = GetForegroundWindow();
+    HWND focus = win_shell_thread_focus(s);
+    return ui_win_has_key_focus((uintptr_t)s->hwnd, (uintptr_t)fg, (uintptr_t)focus) ? 1uLL : 0uLL;
 }
 
 // 33. blood_ui_panel_origin

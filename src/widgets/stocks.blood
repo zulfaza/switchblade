@@ -5,6 +5,7 @@ namespace switchblade
 /// Freshness window for cached live stock quotes (60 seconds).
 priv const STOCK_CACHE_TTL_S: i64 = 60
 priv const STOCK_RANGE_COUNT: u64 = 6
+priv const STOCK_MAX_DECIMALS: u8 = 12
 
 @derive(Eq, Copy)
 pub enum StockRange {
@@ -71,6 +72,54 @@ priv fn stock_range_axis_labels(r: StockRange) -> [str; 4] {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn stock_has_intraday_times(q: StockQuote) -> bool {
+    let n = q.points.len()
+    n >= 2 && q.timestamps.len() == n && q.timestamps[n - 1] > q.timestamps[0]
+}
+
+/// Format a Unix timestamp shifted by the exchange's UTC offset as compact 12-hour time (`9:30a`, `4:00p`).
+priv fn stock_fmt_axis_time(epoch_s: i64, gmt_offset_s: i64) -> str {
+    let rem = (epoch_s % 86_400 + gmt_offset_s % 86_400) % 86_400
+    let sod = if rem < 0 { rem + 86_400 } else { rem }
+    let h24 = sod / 3_600
+    let min = (sod % 3_600) / 60
+    let suffix = if h24 >= 12 { "p" } else { "a" }
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+    let ms = if min < 10 { "0${min}" } else { "${min}" }
+    "${h12}:${ms}${suffix}"
+}
+
+/// Four evenly spaced X-axis labels for `q`, using Yahoo's exchange-local timestamps for 1D when present.
+priv fn stock_axis_labels(q: StockQuote, r: StockRange) -> [str; 4] {
+    if r is StockRange.D1 && stock_has_intraday_times(q) {
+        let t0 = q.timestamps[0]
+        let t1 = q.timestamps[q.timestamps.len() - 1]
+        let step = (t1 - t0) / 3
+        return [
+            stock_fmt_axis_time(t0, q.gmt_offset_s),
+            stock_fmt_axis_time(t0 + step, q.gmt_offset_s),
+            stock_fmt_axis_time(t1 - step, q.gmt_offset_s),
+            stock_fmt_axis_time(t1, q.gmt_offset_s),
+        ]
+    }
+    stock_range_axis_labels(r)
+}
+
+/// Normalized horizontal position (`0..=1`) for point `i`, respecting 1D timestamp spacing (e.g. lunch breaks).
+@budget(max_heap_allocs: 0)
+priv fn stock_point_x_frac(q: StockQuote, i: u64, use_ts: bool) -> f32 {
+    let n = q.points.len()
+    if n < 2 { return 0.0 }
+    if use_ts {
+        let t0 = q.timestamps[0]
+        let span = (q.timestamps[n - 1] - t0).to_f64()
+        clamp_unit(((q.timestamps[i] - t0).to_f64() / span).to_f32())
+    } else {
+        i.to_f32() / (n - 1).to_f32()
+    }
+}
+
 priv fn stock_range_step(r: StockRange, reverse: bool) -> StockRange {
     let c = stock_range_code(r)
     let next = if reverse {
@@ -109,7 +158,11 @@ pub struct StockQuote {
     pub range: StockRange = StockRange.D1
     pub error_msg: str = ""
     pub fetched_s: i64 = 0
+    /// Fixed-point decimal places for the `*_cents` fields and `points` (2 = cents, up to 12 for sub-unit quotes).
+    pub decimals: u8 = 2
+    pub gmt_offset_s: i64 = 0
     pub points: Vec<i64> = []
+    pub timestamps: Vec<i64> = []
 }
 
 pub struct StockState {
@@ -142,26 +195,44 @@ priv fn stock_parse_query(query: str) -> Option<str> {
     Option<str>.Some(std.text.upper(t[1..t.len()]))
 }
 
+/// Whether `ccy` is a pence-sterling minor-unit code (1 GBP = 100 GBp/GBX).
+priv fn stock_is_pence(ccy: str) -> bool {
+    ccy == "GBp" || ccy == "GBX"
+}
+
 /// Currency symbol prefix for common market currencies.
 priv fn stock_currency_prefix(ccy: str) -> str {
     if ccy == "USD" || ccy == "CAD" || ccy == "AUD" || ccy == "HKD" || ccy.len() == 0 { "$" }
     else if ccy == "EUR" { "€" }
-    else if ccy == "GBP" || ccy == "GBp" { "£" }
+    else if ccy == "GBP" { "£" }
     else if ccy == "JPY" || ccy == "CNY" { "¥" }
     else { "$ccy " }
 }
 
-/// Format an integer cent value (`26247` -> `"$262.47"`, `1234567` -> `"$12,345.67"`).
-priv fn stock_fmt_price(cents: i64, ccy: str) -> str {
-    let sign = if cents < 0 { "-" } else { "" }
-    "${sign}${stock_currency_prefix(ccy)}${stock_fmt_amount(cents)}"
+@budget(max_heap_allocs: 0)
+priv fn stock_pow10_i64(decimals: u8) -> i64 {
+    let p: i64 = 1
+    for _ in 0..decimals.to_u64() { p = p * 10 }
+    p
 }
 
-priv fn stock_fmt_amount(cents: i64) -> str {
-    let neg = cents < 0
-    let abs_c: i64 = if neg { 0 - cents } else { cents }
-    let whole: i64 = abs_c / 100
-    let frac: i64 = abs_c % 100
+/// Format a fixed-point price scaled by `10^decimals` (`26247, 2` -> `"$262.47"`, `31000, 10` -> `"$0.0000031"`).
+/// Pence-quoted London listings (`GBp`/`GBX`) keep sub-penny precision with a `p` suffix
+/// (`12595, 2` -> `"125.95p"`) instead of a pound sign.
+priv fn stock_fmt_price(val: i64, decimals: u8, ccy: str) -> str {
+    let sign = if val < 0 { "-" } else { "" }
+    if stock_is_pence(ccy) {
+        return "${sign}${stock_fmt_amount(val, decimals)}p"
+    }
+    "${sign}${stock_currency_prefix(ccy)}${stock_fmt_amount(val, decimals)}"
+}
+
+priv fn stock_fmt_amount(val: i64, decimals: u8) -> str {
+    let d: u8 = std.num.clamp(decimals, 2, STOCK_MAX_DECIMALS)
+    let scale = stock_pow10_i64(d)
+    let abs_v: i64 = if val < 0 { 0 - val } else { val }
+    let whole: i64 = abs_v / scale
+    let frac: i64 = abs_v % scale
     let raw_w: str = "${whole}"
     let grouped: str = ""
     let wn = raw_w.len()
@@ -169,8 +240,12 @@ priv fn stock_fmt_amount(cents: i64) -> str {
         if i > 0 && ((wn - i) % 3) == 0 { grouped = "${grouped}," }
         grouped = "${grouped}${raw_w[i..(i + 1)]}"
     }
-    let fstr = if frac < 10 { "0${frac}" } else { "${frac}" }
-    "${grouped}.${fstr}"
+    let raw_f: str = "${frac}"
+    let pad_n = d.to_u64() - raw_f.len()
+    let fbuf = if pad_n > 0 { "${std.text.repeat("0", pad_n)}${raw_f}" } else { raw_f }
+    let fend = fbuf.len()
+    while fend > 2 && fbuf.byte(fend - 1) == '0' { fend = fend - 1 }
+    "${grouped}.${fbuf[0..fend]}"
 }
 
 /// Format share/coin trading volume cleanly (`42840000` -> `"42.8M"`, `1250000000` -> `"1.25B"`).
@@ -194,7 +269,7 @@ priv fn stock_fmt_volume(vol: i64) -> str {
 }
 
 /// Format daily/range change (`"▲ +$4.12 (+1.59%)"` / `"▼ -$1.05 (-0.40%)"`) plus `(is_up, is_down)`.
-priv fn stock_fmt_delta(price_c: i64, prev_c: i64, ccy: str) -> (str, bool, bool) {
+priv fn stock_fmt_delta(price_c: i64, prev_c: i64, decimals: u8, ccy: str) -> (str, bool, bool) {
     let diff = price_c - prev_c
     let is_up = diff > 0
     let is_down = diff < 0
@@ -209,7 +284,7 @@ priv fn stock_fmt_delta(price_c: i64, prev_c: i64, ccy: str) -> (str, bool, bool
     let pf = pct_x100 % 100
     let pfx_sign = if is_up { "+" } else if is_down { "-" } else { "" }
     let pf_s = if pf < 10 { "0${pf}" } else { "${pf}" }
-    let amt = stock_fmt_price(abs_diff, ccy)
+    let amt = stock_fmt_price(abs_diff, decimals, ccy)
     let arrow = if is_up { "▲ " } else if is_down { "▼ " } else { "" }
     ("${arrow}${pfx_sign}${amt} (${pfx_sign}${pw}.${pf_s}%)", is_up, is_down)
 }
@@ -252,6 +327,25 @@ priv fn stock_parse_tsv(raw: str, now_s: i64) -> Option<StockQuote> {
             if v > 0 { pts.push(v) }
         }
     }
+    let decimals: u8 = if cols.len() >= 15 && cols[14].len() > 0 {
+        let d = std.num.parse_u64(cols[14]) ?? 2
+        if d >= 2 && d <= STOCK_MAX_DECIMALS.to_u64() { d.to_u8() } else { 2 }
+    } else {
+        2
+    }
+    let gmt_offset_s: i64 = if cols.len() >= 16 && cols[15].len() > 0 {
+        std.num.parse_i64(cols[15]) ?? 0
+    } else {
+        0
+    }
+    let ts: Vec<i64> = []
+    if cols.len() >= 17 && cols[16].len() > 0 {
+        for part in std.text.split(cols[16], ",") {
+            let t = std.num.parse_i64(part) ?? 0
+            if t > 0 { ts.push(t) }
+        }
+        if ts.len() != pts.len() { ts = [] }
+    }
     Option<StockQuote>.Some(StockQuote {
             status: StockStatus.Ready,
             symbol: cols[1].clone(),
@@ -267,7 +361,10 @@ priv fn stock_parse_tsv(raw: str, now_s: i64) -> Option<StockQuote> {
             volume: vol,
             range: stock_range_from_code(rc),
             fetched_s: now_s,
+            decimals,
+            gmt_offset_s,
             points: pts,
+            timestamps: ts,
         })
 }
 
@@ -323,9 +420,14 @@ priv fn stock_demo_quote(sym: str, range: StockRange, now_s: i64) -> StockQuote 
 }
 
 /// Contextual ⌘K actions for an inline `$TICKER` stock quote row.
-priv fn build_stock_root_actions() -> Vec<RowAction> {
+priv fn build_stock_root_actions(idle: bool) -> Vec<RowAction> {
+    let primary = if idle {
+        act_make(RowActionKind.RefreshQuote, "Fetch Quote", "arrow.clockwise", "↵")
+    } else {
+        act_make(RowActionKind.CopyResult, "Copy Price", "doc.on.doc", "↵")
+    }
     [
-        act_make(RowActionKind.CopyResult, "Copy Price", "doc.on.doc", "↵"),
+        primary,
         act_make(RowActionKind.OpenUrl, "Open on Yahoo Finance", "arrow.up.right.square", "⌘↵"),
     ]
 }
@@ -335,8 +437,8 @@ priv fn stock_build_root_row(q: StockQuote, sym: str) -> DisplayRow {
     let url = stock_yahoo_url(sym)
     match q.status {
         StockStatus.Ready => {
-            let price = stock_fmt_price(q.price_cents, q.currency)
-            let (delta, _, _) = stock_fmt_delta(q.price_cents, q.prev_close_cents, q.currency)
+            let price = stock_fmt_price(q.price_cents, q.decimals, q.currency)
+            let (delta, _, _) = stock_fmt_delta(q.price_cents, q.prev_close_cents, q.decimals, q.currency)
             DisplayRow {
                 kind: DisplayRowKind.Stock,
                 title: price.clone(),
@@ -368,15 +470,18 @@ priv fn stock_build_root_row(q: StockQuote, sym: str) -> DisplayRow {
             url,
             sf_symbol: "chart.line.uptrend.xyaxis",
         }
-        StockStatus.Idle => DisplayRow {
-            kind: DisplayRowKind.Stock,
-            title: "…",
-            subtitle: "Fetching live quote…",
-            answer_from: sym.clone(),
-            kind_label: sym.clone(),
-            copy_text: sym.clone(),
-            url,
-            sf_symbol: "chart.line.uptrend.xyaxis",
+        StockStatus.Idle => {
+            let enter = if std.os.windows() { "Enter" } else { "↵" }
+            DisplayRow {
+                kind: DisplayRowKind.Stock,
+                title: "—",
+                subtitle: "Press $enter to fetch quote",
+                answer_from: sym.clone(),
+                kind_label: sym.clone(),
+                copy_text: "",
+                url,
+                sf_symbol: "chart.line.uptrend.xyaxis",
+            }
         }
     }
 }

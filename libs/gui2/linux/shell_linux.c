@@ -675,6 +675,12 @@ static void on_portal_hotkey(void *ctx, uint32_t id) {
     push_ev(s, (HostEvent){ .kind = GUI2_EV_HOTKEY, .a = (int32_t)id, .t_ns = sb_sh_mono_ns() });
     sb_sh_wake(s);
 }
+static void on_portal_hotkey_status(void *ctx, uint32_t id, bool bound) {
+    LinuxShell *s = (LinuxShell *)ctx;
+    if (!s || id != 1u) return;
+    push_ev(s, (HostEvent){ .kind = GUI2_EV_MENU, .a = SWITCHBLADE_MENU_HOTKEY_STATUS, .b = bound ? 1 : 0, .t_ns = sb_sh_mono_ns() });
+    sb_sh_wake(s);
+}
 
 static SbHotkeyMgr *ensure_hotkey_mgr(LinuxShell *s) {
     if (!s->hk) {
@@ -710,7 +716,7 @@ uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code,
         return sb_hk_x11_register(mgr, &ops, s->xkb_map, id, key_code, mods) ? 1uLL : 0uLL;
     }
     if (s->kind == GUI2_LINUX_SURFACE_WAYLAND) {
-        return sb_hk_portal_register(mgr, NULL, on_portal_hotkey, s, id, key_code, mods) ? 1uLL : 0uLL;
+        return sb_hk_portal_register_ex(mgr, NULL, on_portal_hotkey, s, on_portal_hotkey_status, s, id, key_code, mods) ? 1uLL : 0uLL;
     }
     return 0uLL;
 }
@@ -746,6 +752,12 @@ uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled) {
         }
     }
     return 1uLL;
+}
+
+uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || s->kind != GUI2_LINUX_SURFACE_WAYLAND || !s->hk) return 0uLL;
+    return sb_hk_portal_read_summon_trigger(s->hk, buf, cap);
 }
 
 static void destroy_shell(LinuxShell *s) {

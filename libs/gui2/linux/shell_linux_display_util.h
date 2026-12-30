@@ -172,6 +172,65 @@ static inline void sb_sh_xcb_repeat_release(SbXcbKeyRepeat *r, uint8_t kc, xcb_t
     r->last_rel_kc = kc;
     r->last_rel_time = t;
 }
+
+// Root-window passive-grab hotkey repeat tracker. Kept separate from the panel's
+// SbXcbKeyRepeat so show/hide/focus changes caused by a hotkey do not reset it.
+// In X11, releasing the key that activated a GrabKey ends the grab, so any other
+// key still held will not deliver its KeyRelease to the root window.
+static inline void sb_sh_xcb_hk_reset(SbXcbKeyRepeat *r, uint8_t *grab_kc) {
+    sb_sh_xcb_repeat_reset(r);
+    if (grab_kc) *grab_kc = 0u;
+}
+
+static inline bool sb_sh_xcb_hk_should_fire(SbXcbKeyRepeat *r, uint8_t *grab_kc,
+                                            uint32_t hk_id, uint8_t kc, xcb_timestamp_t t) {
+    if (hk_id == 0u) return false;
+    if (r->detectable) {
+        bool same_ts_rep = r->has_last_rel && r->last_rel_kc == kc && r->last_rel_time == t && t != 0u;
+        r->has_last_rel = false;
+        if (grab_kc && *grab_kc == 0u) *grab_kc = kc;
+        bool down_rep = sb_sh_xcb_repeat_press(r, kc, t);
+        return !down_rep && !same_ts_rep;
+    }
+    return !sb_sh_xcb_repeat_press(r, kc, t);
+}
+
+static inline void sb_sh_xcb_hk_release(SbXcbKeyRepeat *r, uint8_t *grab_kc,
+                                        uint8_t kc, xcb_timestamp_t t) {
+    if (r->detectable) {
+        if (grab_kc && *grab_kc != 0u && kc == *grab_kc) {
+            sb_sh_xcb_repeat_reset(r);
+            *grab_kc = 0u;
+        } else {
+            sb_sh_xcb_repeat_release(r, kc, t);
+        }
+        // Also remember the release timestamp in case a server still emits a synthetic
+        // same-timestamp KeyRelease/KeyPress pair across a passive GrabKey.
+        r->has_last_rel = true;
+        r->last_rel_kc = kc;
+        r->last_rel_time = t;
+        return;
+    }
+    sb_sh_xcb_repeat_release(r, kc, t);
+}
+
+#define SB_SH_XCB_WIN_EVENT_MASK \
+    (XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | \
+     XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_BUTTON_PRESS | \
+     XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION | \
+     XCB_EVENT_MASK_BUTTON_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_FOCUS_CHANGE)
+
+// True when an X11 LeaveNotify should move the pointer off-panel to clear hover.
+// Skips child-window transitions, transient grabs, and leaves while button 1 is held
+// so scrollbar and text-selection drags keep tracking past the panel edge; the
+// matching NotifyUngrab leave after button release clears hover if still outside.
+static inline bool sb_sh_xcb_should_clear_hover(const xcb_leave_notify_event_t *ln, xcb_window_t win) {
+    if (!ln || win == 0u || ln->event != win) return false;
+    if (ln->detail == XCB_NOTIFY_DETAIL_INFERIOR) return false;
+    if (ln->mode != XCB_NOTIFY_MODE_NORMAL && ln->mode != XCB_NOTIFY_MODE_UNGRAB) return false;
+    return (ln->state & XCB_BUTTON_MASK_1) == 0u;
+}
+
 // Mirrors wl_pointer_axis / wl_pointer_axis_source numeric values so callers without
 // <wayland-client.h> (such as unit tests) can drive SbWlScrollFrame directly.
 enum {

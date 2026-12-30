@@ -92,11 +92,23 @@ priv fn res_rank_candidate(
     cand: RankCandidate,
     ctx: RootQueryContext,
 ) -> Option<RankReceipt> {
-    let frec = if cand.sensitive { 0 } else { UsageStore.frecency_cb(usage, uri_key, ctx.now_s) }
+    res_rank_candidate_cap(ranked, usage, uri_key, q_low, cand, ctx.now_s, ctx.limit)
+}
+
+priv fn res_rank_candidate_cap(
+    ranked: Vec<DisplayRow>,
+    usage: UsageStore,
+    uri_key: str,
+    q_low: str,
+    cand: RankCandidate,
+    now_s: i64,
+    cap: u64,
+) -> Option<RankReceipt> {
+    let frec = if cand.sensitive { 0 } else { UsageStore.frecency_cb(usage, uri_key, now_s) }
     let (aff, latched): (i64, bool) = if cand.sensitive {
         (0, false)
     } else {
-        UsageStore.affinity_cb_and_latch(usage, uri_key, q_low, ctx.now_s)
+        UsageStore.affinity_cb_and_latch(usage, uri_key, q_low, now_s)
     }
     let tier = std.num.max(cand.alias_tier, cand.kw_tier)
     let unlearned_loose = (cand.mr.class is MatchClass.LooseFuzzy) && aff == 0
@@ -105,8 +117,8 @@ priv fn res_rank_candidate(
     let post = cand.prior_cb + cand.health_cb + frec + lex + aff - cand.len_pen
     let rk = pack_rank_key(stratum, post, lex, cand.health_cb, cand.tie)
     let enters = match cand.entry_id {
-        .Some(eid) => res_would_enter_entry(ranked, rk, eid, ctx.limit)
-        .None => res_would_enter(ranked, rk, ctx.limit)
+        .Some(eid) => res_would_enter_entry(ranked, rk, eid, cap)
+        .None => res_would_enter(ranked, rk, cap)
     }
     if !enters { return .None }
     .Some(RankReceipt {
@@ -147,6 +159,41 @@ priv fn res_score_keywords(
     }
 }
 
+/// True when `title_lower` equals the multi-word query `terms` in order, separated by ASCII spaces.
+@budget(max_heap_allocs: 0)
+priv fn res_is_exact_multi_title(title_lower: str, terms: Vec<str>) -> bool {
+    if terms.len() < 2 { return false }
+    let pos: u64 = 0
+    let n = title_lower.len()
+    for i: u64 in 0..terms.len() {
+        if i > 0 {
+            if pos >= n || title_lower.byte(pos) != ' ' { return false }
+            while pos < n && title_lower.byte(pos) == ' ' { pos = pos + 1 }
+        }
+        let t = terms[i]
+        let tl = t.len()
+        if pos + tl > n { return false }
+        for j: u64 in 0..tl {
+            if title_lower.byte(pos + j) != t.byte(j) { return false }
+        }
+        pos = pos + tl
+    }
+    pos == n
+}
+
+/// Promote a multi-term match to `MatchClass.Exact` when the whole title equals the query words
+/// in order, so "YAML to JSON" beats "JSON to YAML" instead of tying on summed word scores.
+@budget(max_heap_allocs: 0)
+priv fn res_promote_exact_title(title: str, title_lower: str, ws_mask: u64, terms: Vec<str>, mr: MatchReceipt) -> MatchReceipt {
+    if mr.lexical_cb <= 0 || !res_is_exact_multi_title(title_lower, terms) { return mr }
+    let exact = match_contiguous(title, title_lower, ws_mask, title_lower)
+    if exact.lexical_cb > mr.lexical_cb {
+        exact
+    } else {
+        MatchReceipt { class: MatchClass.Exact, lexical_cb: mr.lexical_cb + 220, hl_mask64: exact.hl_mask64 }
+    }
+}
+
 /// Shared title + 62%-weighted keyword multi-term scorer for Commands, Scripts, and Settings Panes.
 priv fn res_score_titled_keywords(
     title: str,
@@ -171,7 +218,7 @@ priv fn res_score_titled_keywords(
         hl = hl | best_hl
         best_cls = t_cls
     }
-    if ok { MatchReceipt { class: best_cls, lexical_cb: tot, hl_mask64: hl } } else { MatchReceipt {} }
+    if ok { res_promote_exact_title(title, title_lower, ws_mask, terms, MatchReceipt { class: best_cls, lexical_cb: tot, hl_mask64: hl }) } else { MatchReceipt {} }
 }
 
 /// Prior for a built-in command. A bare "settings" (or its prefix from "set") means the app's own
@@ -226,7 +273,7 @@ priv fn res_score_app(a: AppRecord, terms: Vec<str>, explicit_file: bool) -> Mat
         best_cls = t_cls
     }
     let out_cls = if has_loose { MatchClass.LooseFuzzy } else { best_cls }
-    if ok { MatchReceipt { class: out_cls, lexical_cb: tot, hl_mask64: hl } } else { MatchReceipt {} }
+    if ok { res_promote_exact_title(a.title, a.title_lower, a.ws_mask, terms, MatchReceipt { class: out_cls, lexical_cb: tot, hl_mask64: hl }) } else { MatchReceipt {} }
 }
 
 priv struct FileRecentGroup {
@@ -269,6 +316,80 @@ priv fn res_recent_file_groups(usage: UsageStore, idx: SearchIndex, now_s: i64) 
     out
 }
 
+priv fn res_insert_file_hit(
+    mut dst: Vec<DisplayRow>,
+    idx: SearchIndex,
+    fh: FileMatchHit,
+    scripts: Vec<ScriptCmd>,
+    has_scripts: bool,
+    usage: UsageStore,
+    overrides: OverrideStore,
+    q_low: str,
+    now_s: i64,
+    platform: Platform,
+    cap: u64,
+) {
+    let slot = fh.id.raw.to_u64()
+    let fe = idx.entries[slot]
+    if has_scripts && res_scripts_has_path(scripts, fe.path) { return () }
+    if OverrideStore.is_file_excluded(overrides, fe.path, fe.kind is EntryKind.Dir, platform) { return () }
+    let lpen = std.num.min(fe.name.len(), 40).to_i64()
+    let uk = "file:${fe.path}"
+    let cand = RankCandidate {
+        mr: MatchReceipt { class: fh.class, lexical_cb: fh.lexical_cb, hl_mask64: fh.hl_mask64 },
+        prior_cb: fh.prior_cb,
+        len_pen: lpen,
+        alias_tier: OverrideStore.alias_match_tier(overrides, uk, q_low),
+        entry_id: .Some(fh.id),
+    }
+    if res_rank_candidate_cap(dst, usage, uk, q_low, cand, now_s, cap) is .Some(rc) {
+        let is_pin = OverrideStore.is_pinned(overrides, uk)
+        res_insert_ranked(mut dst, row_from_entry_rc(fe, fh.id, move uk, is_pin, rc), cap)
+    }
+}
+
+/// Rank file matches with usage/overrides applied, including learned files cut by the lexical
+/// `file_cap` (or Stage 2 candidate cap) while keeping at most `file_cap` file rows.
+priv fn res_rank_file_hits(
+    mut ranked: Vec<DisplayRow>,
+    idx: SearchIndex,
+    fres: FileSearchTwoPhase,
+    terms: Vec<str>,
+    in_files: bool,
+    file_cap: u64,
+    scripts: Vec<ScriptCmd>,
+    has_scripts: bool,
+    usage: UsageStore,
+    overrides: OverrideStore,
+    q_low: str,
+    ctx: RootQueryContext,
+) {
+    let has_usage = usage.stats.len() > 0 || usage.affs.len() > 0
+    let may_truncate = fres.hits.len() >= file_cap || fres.stage2_dp_rows > 0
+    let extra = if has_usage && may_truncate {
+        f2p_learned_file_hits(idx, fres.hits, terms, in_files, fres.stage2_dp_rows > 0, usage, overrides.hidden_file_paths, overrides.file_ignore_patterns, ctx.platform)
+    } else {
+        []
+    }
+    if extra.len() == 0 {
+        for fh in fres.hits {
+            res_insert_file_hit(mut ranked, idx, fh, scripts, has_scripts, usage, overrides, q_low, ctx.now_s, ctx.platform, ctx.limit)
+        }
+        return ()
+    }
+    let file_rows: Vec<DisplayRow> = Vec.with_capacity(file_cap)
+    for fh in fres.hits {
+        res_insert_file_hit(mut file_rows, idx, fh, scripts, has_scripts, usage, overrides, q_low, ctx.now_s, ctx.platform, file_cap)
+    }
+    for fh in extra {
+        res_insert_file_hit(mut file_rows, idx, fh, scripts, has_scripts, usage, overrides, q_low, ctx.now_s, ctx.platform, file_cap)
+    }
+    while file_rows.len() > 0 {
+        if (try file_rows.pop()).ok() is .Some(row) {
+            res_insert_ranked(mut ranked, move row, ctx.limit)
+        }
+    }
+}
 /// Materialize only competitive rows; the usage key index also deduplicates migrated TSV rows.
 priv fn res_add_file_suggestion(mut out: Vec<DisplayRow>, idx: SearchIndex, overrides: OverrideStore, uk: str, sug: u64, tie: u64, ctx: RootQueryContext) {
     if OverrideStore.is_hidden(overrides, uk) { return () }

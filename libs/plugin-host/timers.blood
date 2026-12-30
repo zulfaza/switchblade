@@ -1,7 +1,7 @@
 /// Bounded per-instance timer scheduler and sanitized diagnostic log ring.
 namespace plugin.host
 
-priv const MAX_ACTIVE_TIMERS: u64 = 64
+pub const MAX_ACTIVE_TIMERS: u64 = 64
 priv const MAX_TIMER_DT_MS: u64 = 1000
 priv const MAX_LOG_ENTRIES: u64 = 128
 priv const MAX_LOG_MESSAGE_BYTES: u64 = 512
@@ -93,40 +93,51 @@ pub fn PluginTimers.len(timers: PluginTimers) -> u64 {
     timers.slots.len()
 }
 
+/// Pop and fire the earliest timer whose deadline is `<= now_mono_ms`, if any.
+/// Ties preserve registration order. Repeating timers reschedule to
+/// `now_mono_ms + interval_ms` (no catch-up burst). `dt_ms` is clamped to `<= 1000`.
+pub fn PluginTimers.pop_due(mut timers: PluginTimers, now_mono_ms: u64) -> Option<(plugin.TimerId, u32)> {
+    let best_idx: Option<u64> = .None
+    let best_deadline: u64 = 0
+    for i in 0..timers.slots.len() {
+        let d = timers.slots[i].deadline_ms
+        if d <= now_mono_ms && (best_idx is .None || d < best_deadline) {
+            best_idx = .Some(i)
+            best_deadline = d
+        }
+    }
+    let idx = best_idx ?? return .None
+    let slot = timers.slots[idx]
+    let elapsed: u64 = if now_mono_ms >= slot.last_ms { now_mono_ms - slot.last_ms } else { 0 }
+    let dt_ms: u32 = if elapsed > MAX_TIMER_DT_MS { MAX_TIMER_DT_MS.to_u32() } else { elapsed.to_u32() }
+    if slot.repeating {
+        timers.slots[idx] = TimerSlot {
+            id: slot.id,
+            deadline_ms: saturating_add_u64(now_mono_ms, slot.interval_ms.to_u64()),
+            last_ms: now_mono_ms,
+            interval_ms: slot.interval_ms,
+            repeating: true,
+        }
+    } else {
+        let remaining: Vec<TimerSlot> = Vec.with_capacity<TimerSlot>(timers.slots.len() - 1)
+        for i in 0..timers.slots.len() {
+            if i != idx { remaining.push(timers.slots[i]) }
+        }
+        timers.slots = move remaining
+    }
+    .Some((slot.id, dt_ms))
+}
+
 /// Collect and fire all timers whose deadline is `<= now_mono_ms`.
 /// Repeating timers reschedule to `now_mono_ms + interval_ms` (no catch-up burst).
 /// Each returned `dt_ms` is clamped to `<= 1000`.
 pub fn PluginTimers.due(mut timers: PluginTimers, now_mono_ms: u64) -> Vec<(plugin.TimerId, u32)> {
     let fired: Vec<(plugin.TimerId, u32)> = []
-    let remaining: Vec<TimerSlot> = Vec.with_capacity<TimerSlot>(timers.slots.len())
-    for i in 0..timers.slots.len() {
-        let slot = timers.slots[i]
-        if slot.deadline_ms <= now_mono_ms {
-            let elapsed: u64 = if now_mono_ms >= slot.last_ms {
-                now_mono_ms - slot.last_ms
-            } else {
-                0
-            }
-            let dt_ms: u32 = if elapsed > MAX_TIMER_DT_MS {
-                MAX_TIMER_DT_MS.to_u32()
-            } else {
-                elapsed.to_u32()
-            }
-            fired.push((slot.id, dt_ms))
-            if slot.repeating {
-                remaining.push(TimerSlot {
-                    id: slot.id,
-                    deadline_ms: saturating_add_u64(now_mono_ms, slot.interval_ms.to_u64()),
-                    last_ms: now_mono_ms,
-                    interval_ms: slot.interval_ms,
-                    repeating: true,
-                })
-            }
-        } else {
-            remaining.push(slot)
-        }
+    let cap = timers.slots.len()
+    for _ in 0..cap {
+        let .Some(pair) = timers.pop_due(now_mono_ms) else { break }
+        fired.push(pair)
     }
-    timers.slots = move remaining
     fired
 }
 

@@ -60,14 +60,25 @@ priv fn conv_parse_unit_word(s: str, at: u64) -> Option<ConvToken> {
     .Some(ConvToken { text: s[start..end].clone(), end })
 }
 
-/// Parse a unit token at `at` in `lower`: a currency symbol (normalized to its lowercase ISO code)
-/// a compound spelling such as `sq ft`, or an ASCII-letter unit word (with optional leading `°`).
+/// Parse a unit token at `at` in `lower`: a currency symbol (normalized to its lowercase ISO code),
+/// the two-word symbol `fl oz` (and in-progress `fl o`), a compound spelling such as `sq ft`, or an ASCII-letter unit word
+/// (with optional leading `°`).
 priv fn conv_parse_unit_token(lower: str, at: u64) -> Option<ConvToken> {
     if conv_currency_symbol_at(lower, at) is .Some((code, end)) {
         return .Some(ConvToken { text: code, end })
     }
     if conv_parse_compound_unit(lower, at) is .Some(unit) { return .Some(unit) }
-    conv_parse_token(lower, at)
+    let tk = conv_parse_token(lower, at) ?? return .None
+    if tk.text == "fl" {
+        let next = skip_spaces(lower, tk.end)
+        if next > tk.end {
+            let end = std.text.skip_bytes(lower, next, std.text.is_ascii_alpha)
+            let tail = lower[next..end]
+            if tail == "oz" { return .Some(ConvToken { text: "fl oz", end }) }
+            if tail == "o" { return .Some(ConvToken { text: "fl o", end }) }
+        }
+    }
+    .Some(tk)
 }
 
 /// The unit token after a connector. A `/` there never divides, so `km/` is a half-typed `km/h`.
@@ -101,9 +112,9 @@ priv fn conv_scan_money_mag(lower: str, i: u64) -> (u64, u64) {
 }
 
 /// Parse a currency amount at `at` in `lower` using the calculator's number formats: optional sign,
-/// `,` thousands separators, `_` digit separators, and an optional magnitude suffix (`k`/`m`/`b`/`t`
-/// or scale word like `million`). When `shorthand_only` is true, returns `.None` without allocating
-/// unless an underscore separator or magnitude suffix was present.
+/// `,`/`.` grouping and decimal separators, `_` digit separators, and an optional magnitude suffix
+/// (`k`/`m`/`b`/`t` or scale word like `million`). When `shorthand_only` is true, returns `.None`
+/// without allocating unless an underscore separator or magnitude suffix was present.
 priv fn conv_parse_money_number(lower: str, at: u64, shorthand_only: bool) -> Option<ConvNumber> {
     let n = lower.len()
     let i = at
@@ -114,58 +125,20 @@ priv fn conv_parse_money_number(lower: str, at: u64, shorthand_only: bool) -> Op
     } else if i < n && lower.byte(i) == '+' {
         i = i + 1
     }
-    let start = i
-    let digits: u64 = 0
-    let has_sep = false
-    let has_under = false
-    while i < n {
-        let b = lower.byte(i)
-        if std.text.is_ascii_digit(b) {
-            digits = digits + 1
-            i = i + 1
-        } else if b == '_' && digits > 0 && i + 1 < n && std.text.is_ascii_digit(lower.byte(i + 1)) {
-            has_sep = true
-            has_under = true
-            i = i + 1
-        } else if b == ',' && digits > 0 && calc_is_thousands_comma(lower, i) {
-            has_sep = true
-            i = i + 1
-        } else {
-            break ()
-        }
-    }
-    if i < n && lower.byte(i) == '.' {
-        i = i + 1
-        let frac_digits: u64 = 0
-        while i < n {
-            let b = lower.byte(i)
-            if std.text.is_ascii_digit(b) {
-                digits = digits + 1
-                frac_digits = frac_digits + 1
-                i = i + 1
-            } else if b == '_' && frac_digits > 0 && i + 1 < n && std.text.is_ascii_digit(lower.byte(i + 1)) {
-                has_sep = true
-                has_under = true
-                i = i + 1
-            } else {
-                break ()
-            }
-        }
-    }
-    if digits == 0 { return .None }
-    let (exp10, end) = conv_scan_money_mag(lower, i)
-    if shorthand_only && !has_under && exp10 == 0 { return .None }
-    let mag = calc_parse_number(lower, start, i, has_sep, exp10) ?? return .None
-    if mag != mag || mag == (1.0 / 0.0) { return .None }
+    let span = calc_scan_decimal(lower, i, true, true) ?? return .None
+    let (exp10, end) = conv_scan_money_mag(lower, span.end)
+    if shorthand_only && !span.has_under && exp10 == 0 { return .None }
+    let mag = calc_parse_span(lower, i, span, exp10) ?? return .None
+    if !is_finite_f64(mag) { return .None }
     let value = if negative { -mag } else { mag }
     .Some(ConvNumber { value, end })
 }
 
-/// Parse a leading shorthand amount (`10k`, `2 million`, `10_000`) only when immediately followed
+/// Parse a shorthand amount (`10k`, `2 million`, `10_000`) at `at` only when immediately followed
 /// by an explicit fiat or crypto unit (spaced code/name or suffix symbol like `10k€`, `10kR$`),
 /// leaving physical units like `10k`, `10k to c`, `10kg`, and `2m to ft` untouched.
-priv fn conv_parse_shorthand_money(raw: str, lower: str, rates: RateTable) -> Option<(ConvNumber, ConvUnit, u64, bool)> {
-    let num = conv_parse_money_number(lower, 0, true) ?? return .None
+priv fn conv_parse_shorthand_money(raw: str, lower: str, at: u64, rates: RateTable) -> Option<(ConvNumber, ConvUnit, u64, bool)> {
+    let num = conv_parse_money_number(lower, at, true) ?? return .None
     let src_at = skip_spaces(lower, num.end)
     let src = conv_parse_unit_token(lower, src_at) ?? return .None
     let from_unit = conv_lookup_with(src.text, rates) ?? return .None

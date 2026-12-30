@@ -37,6 +37,10 @@ echo "=== host_win_test (http_win + host_win + stubs_win + apps_win + scripts_wi
   -lwinhttp -lws2_32 -lole32 -loleaut32 -lwindowscodecs -luuid -lshell32 -lshlwapi -luser32 -lgdi32 -ladvapi32 -liphlpapi -ldwmapi -lversion
 "$WORK/host_win_test.exe"
 
+echo "=== contacts_win_core_test ==="
+"$CC" "${CFLAGS[@]}" tests/contacts_win_core_test.c -o "$WORK/contacts_win_core_test.exe"
+"$WORK/contacts_win_core_test.exe"
+
 echo "=== snippets_win_core_test ==="
 "$CC" "${CFLAGS[@]}" tests/snippets_win_core_test.c -o "$WORK/snippets_win_core_test.exe"
 "$WORK/snippets_win_core_test.exe"
@@ -99,8 +103,16 @@ echo "=== windows_win_seq_test ==="
 "$CC" "${CFLAGS[@]}" tests/windows_win_seq_test.c -o "$WORK/windows_win_seq_test.exe"
 "$WORK/windows_win_seq_test.exe"
 
+echo "=== tray_notify_win_core_test ==="
+"$CC" "${CFLAGS[@]}" tests/tray_notify_win_core_test.c -o "$WORK/tray_notify_win_core_test.exe"
+"$WORK/tray_notify_win_core_test.exe"
+
+echo "=== focus_win_core_test ==="
+"$CC" "${CFLAGS[@]}" tests/focus_win_core_test.c -o "$WORK/focus_win_core_test.exe"
+"$WORK/focus_win_core_test.exe"
+
 echo "=== apps_win_test (apps_win + watch_win, headless) ==="
 "$CC" "${CFLAGS[@]}" -DAPPS_WIN_TEST_HOOKS -DWATCH_WIN_TEST_HOOKS -DSB_APPS_OWNS_LAUNCHERS tests/apps_win_test.c libs/switchblade_host/win/apps_win.c libs/switchblade_host/win/watch_win.c -o "$WORK/apps_win_test.exe" -lole32 -loleaut32 -luuid -lshell32 -lshlwapi -luser32 -ladvapi32 -liphlpapi -ldwmapi -lversion -lws2_32
 "$WORK/apps_win_test.exe"
 
-echo "test-win-host.sh: all 15 suites passed"
+echo "test-win-host.sh: all 18 suites passed"

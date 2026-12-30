@@ -137,6 +137,17 @@ static void test_junk_and_squirrel(const wchar_t *tmp) {
     assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Repair Foo.lnk", L"C:\\App\\foo.exe", L""));
     assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Foo Updater.lnk", L"C:\\App\\foo.exe", L""));
     assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Guide.lnk", L"C:\\App\\guide.chm", L""));
+    // #804: keep web apps whose title is or ends with "Docs" while still dropping doc-file targets.
+    const wchar_t *proxy = L"C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe";
+    const wchar_t *pwa_args = L"--profile-directory=Default --app-id=example";
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\Docs.lnk", proxy, pwa_args));
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\Google Docs.lnk", proxy, pwa_args));
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\Sheets.lnk", proxy, pwa_args));
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\Google Sheets.lnk", proxy, pwa_args));
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\Slides.lnk", proxy, pwa_args));
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\Google Slides.lnk", proxy, pwa_args));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Foo Docs.lnk", L"C:\\App\\docs.html", L""));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Foo Docs.lnk", L"C:\\App\\docs.chm", L""));
 
     // Squirrel extraction and traversal rejection.
     wchar_t exe[256];

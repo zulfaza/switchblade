@@ -1088,10 +1088,13 @@ static int wm_query_visible_frame(HWND hwnd, RECT *out_ext, RECT *out_inset) {
     return 1;
 }
 
+static int wm_monitor_work_rect(HMONITOR mon, WmWorkRect *out);
+
 // Minimized windows report their restored outer frame from GetWindowPlacement (workspace
 // coordinates, which differ from the screen when the taskbar is on the top or left edge).
 // Restored windows report their visible DWM extended frame bounds so invisible resize borders do
-// not show up as tiling gaps.
+// not show up as tiling gaps. Maximized windows clip GetWindowRect to their monitor's work area so
+// the overhanging invisible resize border does not spill onto an adjacent monitor.
 static int wm_window_frame(HWND hwnd, const WmMonitors *mons, RECT *out) {
     if (!hwnd || !out) return 0;
     if (IsIconic(hwnd)) {
@@ -1117,8 +1120,21 @@ static int wm_window_frame(HWND hwnd, const WmMonitors *mons, RECT *out) {
             *out = ext;
             return 1;
         }
+        return GetWindowRect(hwnd, out) != 0;
     }
-    return GetWindowRect(hwnd, out) != 0;
+    if (!GetWindowRect(hwnd, out)) return 0;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    WmWorkRect work = { 0, 0, 0, 0 };
+    if (wm_monitor_work_rect(mon, &work)) {
+        WmWorkRect raw = { (int32_t)out->left, (int32_t)out->top,
+                           (int32_t)out->right, (int32_t)out->bottom };
+        WmWorkRect clipped = wm_clip_maximized_frame(raw, work);
+        out->left = (LONG)clipped.left;
+        out->top = (LONG)clipped.top;
+        out->right = (LONG)clipped.right;
+        out->bottom = (LONG)clipped.bottom;
+    }
+    return 1;
 }
 
 // Windows' only native fullscreen state for a top-level window is maximized (WS_MAXIMIZE). A

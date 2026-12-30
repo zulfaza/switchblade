@@ -290,8 +290,94 @@ priv fn import_macos_plist_decode(raw: str) -> MigrationBatch {
     batch
 }
 
+/// Whether a TextExpander `%date:<fmt>%` UTS #35 pattern uses only letters supported by `snippet_format_datetime`.
+priv fn te_valid_uts35(fmt: str) -> bool {
+    if fmt.len() == 0 { return false }
+    let quoted = false
+    for j: u64 in 0..fmt.len() {
+        let b = fmt.byte(j)
+        if b == '\n' || b == '\r' { return false }
+        if b == '\'' {
+            quoted = !quoted
+        } else if !quoted && std.text.is_ascii_alpha(b) && !snip_pattern_letter(b) {
+            return false
+        }
+    }
+    !quoted
+}
+
+/// Rewrite `%date:<Unicode Date Format>%` starting at `at`, returning the byte past the closing `%`.
+priv fn te_rewrite_date_macro(norm: str, at: u64, mut buf: std.bytes.Bytes) -> Result<u64, str> {
+    let start = at + 6
+    let close = start
+    while close < norm.len() && norm.byte(close) != '%' { close += 1 }
+    if close >= norm.len() { return .Err("uses unsupported TextExpander macro") }
+    let fmt = norm[start..close]
+    if !te_valid_uts35(fmt) { return .Err("uses unsupported TextExpander macro") }
+    if fmt == "yyyy-MM-dd" {
+        buf.push_str("{date}")
+    } else if fmt == "HH:mm" {
+        buf.push_str("{time}")
+    } else if fmt == "EEEE" {
+        buf.push_str("{day}")
+    } else {
+        buf.push_str("{date format=\"")
+        for j: u64 in 0..fmt.len() {
+            let b = fmt.byte(j)
+            if b == '"' || b == '\\' { buf.push_byte('\\') }
+            buf.push_byte(b)
+        }
+        buf.push_str("\"}")
+    }
+    .Ok(close + 1)
+}
+
+/// Map a single-letter TextExpander date/time macro (e.g. `Y` in `%Y`) to a Switchblade placeholder.
+priv fn te_date_token(b: u8) -> Option<str> {
+    match b {
+        'Y' => .Some("{date format=\"yyyy\"}")
+        'y' => .Some("{date format=\"yy\"}")
+        'B' => .Some("{date format=\"MMMM\"}")
+        'b' => .Some("{date format=\"MMM\"}")
+        'm' => .Some("{date format=\"MM\"}")
+        'A' => .Some("{day}")
+        'a' => .Some("{date format=\"EEE\"}")
+        'd' => .Some("{date format=\"dd\"}")
+        'e' => .Some("{date format=\"d\"}")
+        'H' => .Some("{time format=\"HH\"}")
+        'I' => .Some("{time format=\"hh\"}")
+        'M' => .Some("{time format=\"mm\"}")
+        'S' => .Some("{time format=\"ss\"}")
+        'p' => .Some("{time format=\"a\"}")
+        _ => .None
+    }
+}
+
+/// Map an unpadded `%1<x>` TextExpander date/time macro (e.g. `%1m`, `%1d`, `%1I`).
+priv fn te_unpadded_date_token(b: u8) -> Option<str> {
+    match b {
+        'm' => .Some("{date format=\"M\"}")
+        'd' => .Some("{date format=\"d\"}")
+        'H' => .Some("{time format=\"H\"}")
+        'I' => .Some("{time format=\"h\"}")
+        'M' => .Some("{time format=\"m\"}")
+        'S' => .Some("{time format=\"s\"}")
+        _ => .None
+    }
+}
+
+priv fn te_is_unsupported_date_byte(b: u8) -> bool {
+    match b {
+        '@' | 'z' | 'Z' | 'j' | 'U' | 'W' | 'V' | 'w' | 'u'
+        | 'c' | 'x' | 'X' | 'r' | 'R' | 'T' | 'D' | 'F' | 'C'
+        | 'G' | 'g' | 'h' | 'k' | 'l' | 'P' => true
+        _ => false
+    }
+}
+
 /// Rewrite safe TextExpander plain-text macros (`%%` -> `%`, `%|` -> `{cursor}`,
-/// `%clipboard` -> `{clipboard}`). Returns `.Err` on unsupported fill-in, nested-snippet, or key macros.
+/// `%clipboard` -> `{clipboard}`, and supported date/time macros). Returns `.Err` on unsupported
+/// fill-in, nested-snippet, key, script, or date/time macros (including `%@` date math).
 priv fn te_rewrite_plain(raw: str) -> Result<str, str> {
     let norm = if raw.contains("\r\n") { std.text.replace(raw, "\r\n", "\n") } else { raw.clone() }
     let buf = std.bytes.Bytes.with_capacity(norm.len())
@@ -320,7 +406,49 @@ priv fn te_rewrite_plain(raw: str) -> Result<str, str> {
                 || std.text.matches_at(norm, i, "%fillpart")
                 || std.text.matches_at(norm, i, "%snippet:")
                 || std.text.matches_at(norm, i, "%key:")
-                || std.text.matches_at(norm, i, "%script:") {
+                || std.text.matches_at(norm, i, "%script:")
+                || std.text.matches_at(norm, i, "%time:")
+                || std.text.matches_at(norm, i, "%datetime:") {
+                return .Err("uses unsupported TextExpander macro")
+            }
+            if std.text.matches_at(norm, i, "%date:") {
+                match te_rewrite_date_macro(norm, i, mut buf) {
+                    .Ok(after) => { i = after; continue }
+                    .Err(msg) => return .Err(msg)
+                }
+            }
+            if std.text.matches_at(norm, i, "%Y-%m-%d") {
+                buf.push_str("{date}")
+                i += 8
+                continue
+            }
+            if std.text.matches_at(norm, i, "%H:%M:%S") {
+                buf.push_str("{time format=\"HH:mm:ss\"}")
+                i += 8
+                continue
+            }
+            if std.text.matches_at(norm, i, "%H:%M") {
+                buf.push_str("{time}")
+                i += 5
+                continue
+            }
+            if next == '1' && i + 2 < norm.len() {
+                let sub = norm.byte(i + 2)
+                if te_unpadded_date_token(sub) is .Some(rep) {
+                    buf.push_str(rep)
+                    i += 3
+                    continue
+                }
+                if sub == 'p' {
+                    return .Err("uses unsupported TextExpander macro")
+                }
+            }
+            if te_date_token(next) is .Some(rep) {
+                buf.push_str(rep)
+                i += 2
+                continue
+            }
+            if te_is_unsupported_date_byte(next) {
                 return .Err("uses unsupported TextExpander macro")
             }
         }

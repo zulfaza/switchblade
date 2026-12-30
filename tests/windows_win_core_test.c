@@ -1,9 +1,13 @@
 // clang -std=c23 -O2 -Wall -Wextra -Werror tests/windows_win_core_test.c -o .build/windows_win_core_test
 // Pure checks for clamping fixed-size Windows window origins inside the target monitor's work area.
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
+#include "../libs/switchblade_host/win/menu_items_win_core.h"
+#include "../libs/switchblade_host/win/ocr_win_core.h"
 #include "../libs/switchblade_host/win/windows_win_core.h"
 
 static void test_right_and_bottom_overflow(void) {
@@ -165,11 +169,135 @@ static void test_action_target_resolution(void) {
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_CLOSE, win_a, 0u, 1, 0u, win_b) == 0u);
 }
 
+static void test_clip_maximized_frame(void) {
+    // #853: 1920x1080 primary with 48 px bottom taskbar; 100% DPI maximized overhang is 8 px/side.
+    WmWorkRect work = { 0, 0, 1920, 1032 };
+    WmWorkRect raw = { -8, -8, 1928, 1040 };
+    WmWorkRect c = wm_clip_maximized_frame(raw, work);
+    assert(c.left == 0 && c.top == 0 && c.right == 1920 && c.bottom == 1032);
+
+    // Secondary monitor on the left with negative coordinates.
+    WmWorkRect left_work = { -1920, 0, 0, 1032 };
+    WmWorkRect left_raw = { -1928, -8, 8, 1040 };
+    WmWorkRect lc = wm_clip_maximized_frame(left_raw, left_work);
+    assert(lc.left == -1920 && lc.top == 0 && lc.right == 0 && lc.bottom == 1032);
+
+    // 200% DPI monitor (16 px overhang) and a window with a smaller WM_GETMINMAXINFO max size.
+    WmWorkRect hi_work = { 0, 0, 3840, 2064 };
+    WmWorkRect hi_raw = { -16, -16, 3856, 2080 };
+    WmWorkRect hc = wm_clip_maximized_frame(hi_raw, hi_work);
+    assert(hc.left == 0 && hc.top == 0 && hc.right == 3840 && hc.bottom == 2064);
+
+    WmWorkRect small = { 100, 50, 1000, 800 };
+    WmWorkRect sc = wm_clip_maximized_frame(small, work);
+    assert(sc.left == 100 && sc.top == 50 && sc.right == 1000 && sc.bottom == 800);
+
+    // Degenerate or disjoint work area leaves the frame untouched.
+    WmWorkRect empty = { 0, 0, 0, 0 };
+    WmWorkRect ec = wm_clip_maximized_frame(raw, empty);
+    assert(ec.left == -8 && ec.top == -8 && ec.right == 1928 && ec.bottom == 1040);
+    WmWorkRect far = { 4000, 0, 5920, 1032 };
+    WmWorkRect fc = wm_clip_maximized_frame(raw, far);
+    assert(fc.left == -8 && fc.top == -8 && fc.right == 1928 && fc.bottom == 1040);
+}
+
+static void test_menu_items_uia_depth(void) {
+    // #810: MENU_ITEMS_V1 numbers menu bar parents at depth 0 and their direct items at depth 1.
+    unsigned top = mi_top_level_depth();
+    assert(top == 0u);
+    assert(mi_can_descend(top));
+    assert(mi_child_depth(top) == 1u);
+    assert(mi_can_descend(MI_MAX_DEPTH - 1u));
+    assert(!mi_can_descend(MI_MAX_DEPTH));
+}
+
+static void test_ocr_empty_hstring(void) {
+    // #820: WinRT returns S_OK (0) with a NULL HSTRING for an empty recognition result.
+    bool del = true;
+    char rec[64] = "ERROR";
+    rec[3] = '\0';
+    bool ok = sb_ocr_consume_text_result(0, false, &del);
+    assert(ok && !del);
+    sb_ocr_finish_record(rec, sizeof(rec), ok);
+    assert(strcmp(rec, "EMPTY") == 0);
+
+    // Non-NULL HSTRING that trims to empty (whitespace-only) is also EMPTY and must be deleted.
+    memcpy(rec, "ERROR", sizeof("ERROR"));
+    rec[3] = '\0';
+    ok = sb_ocr_consume_text_result(0, true, &del);
+    assert(ok && del);
+    sb_ocr_finish_record(rec, sizeof(rec), ok);
+    assert(strcmp(rec, "EMPTY") == 0);
+
+    // Non-empty recognized text produces OK\t<text> and deletes the HSTRING.
+    memcpy(rec, "ERROR", sizeof("ERROR"));
+    memcpy(rec + 3, "Hello", sizeof("Hello"));
+    ok = sb_ocr_consume_text_result(0, true, &del);
+    assert(ok && del);
+    sb_ocr_finish_record(rec, sizeof(rec), ok);
+    assert(strcmp(rec, "OK\tHello") == 0);
+
+    // Failed HRESULT (E_FAIL = 0x80004005) produces ERROR and does not delete.
+    const int32_t e_fail = (int32_t)0x80004005u;
+    memcpy(rec, "OK\tX", sizeof("OK\tX"));
+    ok = sb_ocr_consume_text_result(e_fail, false, &del);
+    assert(!ok && !del);
+    sb_ocr_finish_record(rec, sizeof(rec), ok);
+    assert(strcmp(rec, "ERROR") == 0);
+    assert(!sb_ocr_consume_text_result(e_fail, true, &del) && !del);
+    assert(sb_ocr_consume_text_result(0, false, NULL));
+}
+
+static void test_monitor_overlay_bounds(void) {
+    int32_t ox = 0, oy = 0;
+    uint32_t w = 0u, h = 0u;
+
+    // A: 2560x1440 at 150%, right of 1920x1080 at 100% — origin stays physical (1920, 0).
+    wm_monitor_overlay_bounds((WmWorkRect){ 1920, 0, 4480, 1440 }, 1.5f, &ox, &oy, &w, &h);
+    assert(ox == 1920 && oy == 0 && w == 1707u && h == 960u);
+
+    // B: 2560x1440 at 150%, left of primary — negative physical origin is not divided by scale.
+    wm_monitor_overlay_bounds((WmWorkRect){ -2560, 0, 0, 1440 }, 1.5f, &ox, &oy, &w, &h);
+    assert(ox == -2560 && oy == 0 && w == 1707u && h == 960u);
+
+    // C: 3840x2160 at 200%, right of 2560x1440 at 100%.
+    wm_monitor_overlay_bounds((WmWorkRect){ 2560, 0, 6400, 2160 }, 2.0f, &ox, &oy, &w, &h);
+    assert(ox == 2560 && oy == 0 && w == 1920u && h == 1080u);
+
+    // D: 3840x2160 at 200%, right of 3840x2160 at 200% (must not land in the [1920, 3840) gap).
+    wm_monitor_overlay_bounds((WmWorkRect){ 3840, 0, 7680, 2160 }, 2.0f, &ox, &oy, &w, &h);
+    assert(ox == 3840 && oy == 0 && w == 1920u && h == 1080u);
+
+    // Vertically stacked scaled displays above and below primary keep physical top.
+    wm_monitor_overlay_bounds((WmWorkRect){ 0, -1440, 2560, 0 }, 1.5f, &ox, &oy, &w, &h);
+    assert(ox == 0 && oy == -1440 && w == 1707u && h == 960u);
+    wm_monitor_overlay_bounds((WmWorkRect){ 0, 2160, 3840, 4320 }, 2.0f, &ox, &oy, &w, &h);
+    assert(ox == 0 && oy == 2160 && w == 1920u && h == 1080u);
+
+    // Controls: 100% secondary and 150% primary at (0, 0).
+    wm_monitor_overlay_bounds((WmWorkRect){ 2560, 0, 4480, 1080 }, 1.0f, &ox, &oy, &w, &h);
+    assert(ox == 2560 && oy == 0 && w == 1920u && h == 1080u);
+    wm_monitor_overlay_bounds((WmWorkRect){ 0, 0, 2560, 1440 }, 1.5f, &ox, &oy, &w, &h);
+    assert(ox == 0 && oy == 0 && w == 1707u && h == 960u);
+
+    // Degenerate rects clamp to 16x16 pt; non-positive or NaN scale falls back to 1.0.
+    wm_monitor_overlay_bounds((WmWorkRect){ 100, 200, 100, 150 }, 1.5f, &ox, &oy, &w, &h);
+    assert(ox == 100 && oy == 200 && w == 16u && h == 16u);
+    wm_monitor_overlay_bounds((WmWorkRect){ 100, 200, 900, 800 }, 0.0f, &ox, &oy, &w, &h);
+    assert(ox == 100 && oy == 200 && w == 800u && h == 600u);
+    wm_monitor_overlay_bounds((WmWorkRect){ 100, 200, 900, 800 }, 0.0f / 0.0f, &ox, &oy, &w, &h);
+    assert(ox == 100 && oy == 200 && w == 800u && h == 600u);
+}
+
 int main(void) {
     test_right_and_bottom_overflow();
     test_negative_origin_and_oversized();
     test_oversized_cross_monitor_anchor();
     test_action_target_resolution();
+    test_clip_maximized_frame();
+    test_menu_items_uia_depth();
+    test_ocr_empty_hstring();
+    test_monitor_overlay_bounds();
     printf("windows_win_core_test: ok\n");
     return 0;
 }

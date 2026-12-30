@@ -198,7 +198,11 @@ static size_t dict_read_cache(const char *slug, char *out, size_t cap) {
     if (n >= cap) n = cap - 1u;
     n = dict_utf8_floor(out, n, cap - 1u);
     out[n] = 0;
-    if (n < 8u || strncmp(out, "DICT_V1\t", 8u) != 0) return 0;
+    // Ignore stale empty/partial entries written without a real definition (mirrors dict_linux.c).
+    if (n < 11u || strncmp(out, "DICT_V1\tOK\t", 11u) != 0 || strstr(out, "\nDEF\t") == NULL) {
+        out[0] = 0;
+        return 0;
+    }
     return n;
 }
 
@@ -365,7 +369,8 @@ static size_t dict_utf8_encode(uint32_t cp, char *out) {
     return 4;
 }
 
-static bool dict_json_str(const char *json, const char *key, char *out, size_t cap) {
+static bool dict_json_str_ex(const char *json, const char *key, char *out, size_t cap,
+                             bool allow_trunc) {
     if (!out || cap == 0) return false;
     out[0] = 0;
     const char *p = dict_json_value(json, key);
@@ -376,8 +381,12 @@ static bool dict_json_str(const char *json, const char *key, char *out, size_t c
         unsigned char b = (unsigned char)*p++;
         if (b != '\\') {
             if (o + 1u >= cap) {
+                if ((b & 0xC0u) == 0x80u) {
+                    while (o > 0 && ((unsigned char)out[o - 1u] & 0xC0u) == 0x80u) o--;
+                    if (o > 0 && (unsigned char)out[o - 1u] >= 0xC0u) o--;
+                }
                 out[o] = 0;
-                return false;
+                return allow_trunc && o > 0;
             }
             out[o++] = (char)b;
             continue;
@@ -414,13 +423,17 @@ static bool dict_json_str(const char *json, const char *key, char *out, size_t c
         size_t en = dict_utf8_encode(cp, enc);
         if (o + en >= cap) {
             out[o] = 0;
-            return false;
+            return allow_trunc && o > 0;
         }
         memcpy(out + o, enc, en);
         o += en;
     }
     out[o] = 0;
     return true;
+}
+
+static bool dict_json_str(const char *json, const char *key, char *out, size_t cap) {
+    return dict_json_str_ex(json, key, out, cap, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -505,40 +518,117 @@ static void dict_add_thes(const char *json, const char *word, DictBuf *b) {
     }
 }
 
+// Parse a MediaWiki heading line in [line, eol). Returns level (2..6) and trimmed title span.
+static int dict_parse_heading(const char *line, const char *eol,
+                              const char **title_out, size_t *tlen_out) {
+    while (line < eol && (*line == ' ' || *line == '\t' || *line == '\r')) line++;
+    while (eol > line && (eol[-1] == ' ' || eol[-1] == '\t' || eol[-1] == '\r')) eol--;
+    int lvl = 0;
+    while (line + lvl < eol && line[lvl] == '=') lvl++;
+    if (lvl < 2 || lvl > 6 || (size_t)(eol - line) <= (size_t)(lvl * 2)) return 0;
+    for (int i = 0; i < lvl; i++) {
+        if (eol[-1 - i] != '=') return 0;
+    }
+    const char *ts = line + lvl;
+    const char *te = eol - lvl;
+    while (ts < te && (*ts == ' ' || *ts == '\t')) ts++;
+    while (te > ts && (te[-1] == ' ' || te[-1] == '\t')) te--;
+    if (ts >= te) return 0;
+    *title_out = ts;
+    *tlen_out = (size_t)(te - ts);
+    return lvl;
+}
+
+static bool dict_is_etym_title(const char *t, size_t n) {
+    if (n == 9u && memcmp(t, "Etymology", 9u) == 0) return true;
+    if (n > 10u && memcmp(t, "Etymology ", 10u) == 0) {
+        for (size_t i = 10u; i < n; i++) {
+            if (t[i] < '0' || t[i] > '9') return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Extract the first English-section Etymology body from a Wiktionary extract (mirrors dict_linux.c).
 static bool dict_find_etymology(const char *ext, char *out, size_t cap) {
-    if (!ext || !out || cap == 0) return false;
+    if (!ext || !out || cap < 2u) return false;
     out[0] = 0;
-    const char *p = strstr(ext, "=== Etymology");
-    if (!p) p = strstr(ext, "===Etymology");
-    if (p) {
-        bool line_start = (p == ext || p[-1] == '\n');
-        if (line_start) {
-            const char *eol = strchr(p, '\n');
-            if (eol) {
-                const char *start = eol + 1;
-                while (*start == '\n' || *start == '\r') start++;
-                const char *end = strstr(start, "\n==");
-                size_t n = end ? (size_t)(end - start) : strlen(start);
-                char body[1024];
-                size_t bn = n < sizeof(body) - 1u ? n : sizeof(body) - 1u;
-                memcpy(body, start, bn);
-                body[bn] = 0;
-                dict_clean_field(body, out, cap);
-                return out[0] != 0;
+    const char *end = ext + strlen(ext);
+    const char *sec_start = NULL;
+    const char *sec_end = end;
+    bool saw_l2 = false;
+
+    for (const char *p = ext; p < end; ) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *eol = nl ? nl : end;
+        const char *next = nl ? nl + 1 : end;
+        const char *t = NULL;
+        size_t tn = 0;
+        if (dict_parse_heading(p, eol, &t, &tn) == 2) {
+            saw_l2 = true;
+            if (sec_start) {
+                sec_end = p;
+                break;
+            }
+            if (tn == 7u && memcmp(t, "English", 7u) == 0) {
+                sec_start = next;
             }
         }
+        p = next;
+    }
+    if (!sec_start) {
+        if (saw_l2) return false;
+        sec_start = ext;
+    }
+
+    for (const char *p = sec_start; p < sec_end; ) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(sec_end - p));
+        const char *eol = nl ? nl : sec_end;
+        const char *next = nl ? nl + 1 : sec_end;
+        const char *t = NULL;
+        size_t tn = 0;
+        int lvl = dict_parse_heading(p, eol, &t, &tn);
+        if (lvl >= 3 && dict_is_etym_title(t, tn)) {
+            const char *body = next;
+            const char *stop = sec_end;
+            for (const char *q = body; q < sec_end; ) {
+                const char *qnl = (const char *)memchr(q, '\n', (size_t)(sec_end - q));
+                const char *qeol = qnl ? qnl : sec_end;
+                const char *qt = NULL;
+                size_t qtn = 0;
+                if (dict_parse_heading(q, qeol, &qt, &qtn) >= 2) {
+                    stop = q;
+                    break;
+                }
+                q = qnl ? qnl + 1 : sec_end;
+            }
+            while (body < stop && (*body == '\n' || *body == '\r' || *body == ' ')) body++;
+            char tmp[1024];
+            size_t limit = cap - 1u < sizeof(tmp) - 1u ? cap - 1u : sizeof(tmp) - 1u;
+            size_t bn = dict_utf8_floor(body, (size_t)(stop - body), limit);
+            if (bn > 0) memcpy(tmp, body, bn);
+            tmp[bn] = 0;
+            dict_clean_field(tmp, out, cap);
+            return out[0] != 0;
+        }
+        p = next;
     }
     return false;
 }
 
 static void dict_add_etym(const char *wik_json, DictBuf *b, bool *any) {
     if (!wik_json) return;
-    char ext[8192];
-    if (!dict_json_str(wik_json, "extract", ext, sizeof(ext))) return;
+    size_t ext_cap = DICT_HTTP_MAX_WIK;
+    char *ext = (char *)malloc(ext_cap);
+    if (!ext) return;
     char body[512];
-    if (!dict_find_etymology(ext, body, sizeof(body))) return;
-    dict_buf_appendf(b, "ETYM\t\t%s\n", body);
-    *any = true;
+    if (dict_json_str_ex(wik_json, "extract", ext, ext_cap, true) &&
+        dict_find_etymology(ext, body, sizeof(body))) {
+        dict_buf_appendf(b, "ETYM\t\t%s\n", body);
+        *any = true;
+    }
+    free(ext);
 }
 
 static bool dict_build_ok(const char *word, const char *def_json, const char *syn_json,
@@ -741,6 +831,18 @@ typedef struct {
     char     slug[DICT_SLUG_CAP];
 } DictJob;
 
+// Only cache complete lookups that received all three replies and a real definition,
+// so a transient outage on any service cannot pin a partial entry for 30 days.
+static bool dict_should_cache(bool ok, const char *tsv, size_t tsv_len,
+                              const char *def_json, const char *syn_json,
+                              const char *wik_json) {
+    return ok && tsv && tsv_len > 0 &&
+           def_json && def_json[0] &&
+           syn_json && syn_json[0] &&
+           wik_json && wik_json[0] &&
+           strstr(tsv, "\nDEF\t") != NULL;
+}
+
 static DWORD WINAPI dict_worker(LPVOID param) {
     DictJob *j = (DictJob *)param;
     if (!j) return 0;
@@ -766,6 +868,7 @@ static DWORD WINAPI dict_worker(LPVOID param) {
     char out[DICT_TSV_CAP];
     size_t out_len = 0;
     bool ok = dict_build_ok(j->word, def_json, syn_json, wik_json, out, sizeof(out), &out_len);
+    bool cache = dict_should_cache(ok, out, out_len, def_json, syn_json, wik_json);
     if (!ok) {
         size_t sug_len = 0;
         char *sug_json = dict_http_get(u_sug, DICT_HTTP_MAX_SUG, &sug_len);
@@ -778,7 +881,7 @@ static DWORD WINAPI dict_worker(LPVOID param) {
     free(syn_json);
     free(wik_json);
 
-    if (ok && out_len > 0) {
+    if (cache) {
         dict_write_cache(j->slug, out, out_len);
         dict_mem_put(j->word, out, out_len);
     }

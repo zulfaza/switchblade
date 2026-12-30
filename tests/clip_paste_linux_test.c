@@ -148,9 +148,9 @@ static bool pid_gone_within_ms(pid_t pid, int timeout_ms) {
 }
 
 static void check_argv(PasteTool tool, bool is_term, const char *const *want, size_t want_n) {
-    char *got[16];
+    char *got[OS_LIN_PASTE_ARGV_CAP];
     memset(got, 0, sizeof(got));
-    size_t n = os_lin_build_paste_argv(tool, is_term, got, 16u);
+    size_t n = os_lin_build_paste_argv(tool, is_term, got, OS_LIN_PASTE_ARGV_CAP);
     CHECK(n == want_n);
     CHECK(got[n] == NULL);
     for (size_t i = 0; i < want_n; i++) {
@@ -198,9 +198,11 @@ static void test_terminal_matching(void) {
 }
 
 static void test_paste_argv_builder(void) {
-    static const char *const wt_norm[] = { "wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl" };
+    static const char *const wt_norm[] = {
+        "wtype", "-M", "ctrl", "-s", "50", "-k", "v", "-m", "ctrl"
+    };
     static const char *const wt_term[] = {
-        "wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"
+        "wtype", "-M", "ctrl", "-M", "shift", "-s", "50", "-k", "v", "-m", "shift", "-m", "ctrl"
     };
     static const char *const yd_norm[] = { "ydotool", "key", "29:1", "47:1", "47:0", "29:0" };
     static const char *const yd_term[] = {
@@ -209,8 +211,8 @@ static void test_paste_argv_builder(void) {
     static const char *const xd_norm[] = { "xdotool", "key", "--clearmodifiers", "ctrl+v" };
     static const char *const xd_term[] = { "xdotool", "key", "--clearmodifiers", "ctrl+shift+v" };
 
-    check_argv(PASTE_TOOL_WTYPE, false, wt_norm, 7u);
-    check_argv(PASTE_TOOL_WTYPE, true, wt_term, 11u);
+    check_argv(PASTE_TOOL_WTYPE, false, wt_norm, 9u);
+    check_argv(PASTE_TOOL_WTYPE, true, wt_term, 13u);
     check_argv(PASTE_TOOL_YDOTOOL, false, yd_norm, 6u);
     check_argv(PASTE_TOOL_YDOTOOL, true, yd_term, 8u);
     check_argv(PASTE_TOOL_XDOTOOL, false, xd_norm, 4u);
@@ -269,7 +271,7 @@ static void test_slow_wl_copy_waits_before_paste(const char *root) {
     snprintf(script, sizeof(script),
              "#!/bin/sh\n"
              "/bin/cat >/dev/null\n"
-             "/bin/sleep 0.22\n"
+             "/bin/sleep 0.35\n"
              "printf 'done' > '%s'\n"
              "exit 0\n", marker);
     write_script(bin, "wl-copy", script);
@@ -285,18 +287,65 @@ static void test_slow_wl_copy_waits_before_paste(const char *root) {
     uint64_t ticket = switchblade_mac_ax_paste_back(1u, (const uint8_t *)"ok", 2u, 0u);
     uint64_t call_ms = (os_lin_mono_ns() - t0) / 1000000uLL;
     CHECK(ticket >= 2u);
-    // UI thread must not block waiting for the 220ms wl-copy.
+    // UI thread must not block waiting for the 350ms wl-copy.
     CHECK(call_ms < 150u);
 
     int32_t ev = wait_paste_event(prev, 2000);
     uint64_t total_ms = (os_lin_mono_ns() - t0) / 1000000uLL;
     CHECK(ev == (int32_t)ticket);
-    CHECK(total_ms >= 200u);
+    CHECK(total_ms >= 320u);
 
     read_file_str(wlog, out, sizeof(out));
-    CHECK(strcmp(out, "MARKER:present\nARGS:-M ctrl -k v -m ctrl\n") == 0);
+    CHECK(strcmp(out, "MARKER:present\nARGS:-M ctrl -s 50 -k v -m ctrl\n") == 0);
     assert_no_children();
     printf("PASS test_slow_wl_copy_waits_before_paste\n");
+}
+
+static void test_paste_waits_for_focus_delay(const char *root) {
+    char bin[256], wlog[256], script[512], out[256];
+    snprintf(bin, sizeof(bin), "%s/bin_delay", root);
+    snprintf(wlog, sizeof(wlog), "%s/wtype_delay.log", root);
+    CHECK(mkdir(bin, 0700) == 0);
+    setenv("PATH", bin, 1);
+    setenv("WAYLAND_DISPLAY", "wayland-test-0", 1);
+    unsetenv("DISPLAY");
+    // Compositors like COSMIC do not expose active app_id, so focus return relies on the delay.
+    set_active_app(NULL, NULL, 0);
+
+    write_script(bin, "wl-copy", "#!/bin/sh\n/bin/cat >/dev/null\nexit 0\n");
+    snprintf(script, sizeof(script), "#!/bin/sh\nprintf '%%s' \"$*\" > '%s'\n", wlog);
+    write_script(bin, "wtype", script);
+
+    CHECK(OS_LIN_PASTE_DELAY_NS >= 200000000L);
+    // Keep worst-case writer/delay wait + focus retries + paste helper timeout under 3s.
+    uint64_t wait_ms = (uint64_t)OS_LIN_PASTE_DELAY_NS / 1000000uLL;
+    if ((uint64_t)OS_LIN_CLIP_WAIT_TIMEOUT_MS > wait_ms) {
+        wait_ms = (uint64_t)OS_LIN_CLIP_WAIT_TIMEOUT_MS;
+    }
+    uint64_t retry_ms = (uint64_t)(OS_LIN_FOCUS_RETRY_MAX - 1) *
+                        ((uint64_t)OS_LIN_FOCUS_RETRY_NS / 1000000uLL);
+    CHECK(wait_ms + retry_ms + (uint64_t)OS_LIN_PASTE_TIMEOUT_MS < 3000uLL);
+
+    int prev = reset_paste_events();
+    uint64_t t0 = os_lin_mono_ns();
+    uint64_t ticket = switchblade_mac_ax_paste_back(1u, (const uint8_t *)"hi", 2u, 0u);
+    uint64_t call_ms = (os_lin_mono_ns() - t0) / 1000000uLL;
+    CHECK(ticket >= 2u);
+    CHECK(call_ms < 150u);
+
+    // Must not dispatch before the focus-return window (guard against host sleep overrun).
+    os_lin_sleep_ns(150000000L);
+    bool early = (access(wlog, F_OK) == 0);
+    if (os_lin_mono_ns() - t0 < (uint64_t)OS_LIN_PASTE_DELAY_NS) CHECK(!early);
+
+    CHECK(wait_paste_event(prev, 2000) == (int32_t)ticket);
+    uint64_t total_ns = os_lin_mono_ns() - t0;
+    CHECK(total_ns >= (uint64_t)OS_LIN_PASTE_DELAY_NS);
+
+    read_file_str(wlog, out, sizeof(out));
+    CHECK(strcmp(out, "-M ctrl -s 50 -k v -m ctrl") == 0);
+    assert_no_children();
+    printf("PASS test_paste_waits_for_focus_delay\n");
 }
 
 static void test_failing_and_timeout_wl_copy_fail_closed(const char *root) {
@@ -389,7 +438,7 @@ static void test_e2e_terminal_chords(const char *root) {
     uint64_t t = switchblade_mac_ax_paste_back(1u, (const uint8_t *)"hi", 2u, 0u);
     CHECK(wait_paste_event(prev, 2000) == (int32_t)t);
     read_file_str(logp, out, sizeof(out));
-    CHECK(strcmp(out, "-M ctrl -M shift -k v -m shift -m ctrl") == 0);
+    CHECK(strcmp(out, "-M ctrl -M shift -s 50 -k v -m shift -m ctrl") == 0);
     unlink(logp);
 
     // Wayland + wtype: focus initially still on switchblade, then returns to foot.
@@ -398,7 +447,7 @@ static void test_e2e_terminal_chords(const char *root) {
     t = switchblade_mac_ax_paste_back(1u, (const uint8_t *)"hi", 2u, 0u);
     CHECK(wait_paste_event(prev, 2000) == (int32_t)t);
     read_file_str(logp, out, sizeof(out));
-    CHECK(strcmp(out, "-M ctrl -M shift -k v -m shift -m ctrl") == 0);
+    CHECK(strcmp(out, "-M ctrl -M shift -s 50 -k v -m shift -m ctrl") == 0);
     unlink(logp);
 
     // Wayland + ydotool: Alacritty -> Ctrl+Shift+V, unknown -> Ctrl+V.
@@ -488,7 +537,7 @@ static void test_paste_back_file_uri_and_fail_closed(const char *root) {
     snprintf(want, sizeof(want), "ARGS:--type text/uri-list\nBODY:file://%s/my%%20report.pdf\r\n", root);
     CHECK(strcmp(out, want) == 0);
     read_file_str(wlog, out, sizeof(out));
-    CHECK(strcmp(out, "present:-M ctrl -k v -m ctrl") == 0);
+    CHECK(strcmp(out, "present:-M ctrl -s 50 -k v -m ctrl") == 0);
     unlink(wlog);
 
     write_script(bin, "wl-copy", "#!/bin/sh\n/bin/cat >/dev/null\nexit 1\n");
@@ -510,6 +559,7 @@ int main(void) {
     test_paste_argv_builder();
     test_explicit_mime_and_standalone_fail(root);
     test_slow_wl_copy_waits_before_paste(root);
+    test_paste_waits_for_focus_delay(root);
     test_failing_and_timeout_wl_copy_fail_closed(root);
     test_e2e_terminal_chords(root);
     test_paste_back_file_uri_and_fail_closed(root);

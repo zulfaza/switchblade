@@ -1259,7 +1259,7 @@ static bool sb_name_is_junk(const wchar_t *name) {
         L"repair", L"remove", L"modify or repair",
     };
     static const wchar_t *suffix_phrase[] = {
-        L"help", L"manual", L"manuals", L"updater", L"support", L"docs",
+        L"help", L"manual", L"manuals", L"updater", L"support",
         L"on the web", L"web site",
     };
     for (size_t i = 0; i < sizeof(any_phrase) / sizeof(any_phrase[0]); i++) {

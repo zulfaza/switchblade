@@ -328,11 +328,28 @@ static void clip_note_source_from_owner(void) {
     ReleaseSRWLockExclusive(&g_clip_lock);
 }
 
-static void clip_mark_seen(uint64_t seq) {
-    AcquireSRWLockExclusive(&g_clip_lock);
+static bool clip_owner_is_self(void) {
+    HWND owner = GetClipboardOwner();
+    if (!owner) return false;
+    AcquireSRWLockShared(&g_clip_lock);
+    HWND self_hwnd = g_owner_hwnd;
+    ReleaseSRWLockShared(&g_clip_lock);
+    if (self_hwnd && owner == self_hwnd) return true;
+    DWORD pid = 0u;
+    return GetWindowThreadProcessId(owner, &pid) != 0u && pid == GetCurrentProcessId();
+}
+
+static void clip_mark_seen_locked(uint64_t seq, uint64_t text_hash, uint64_t img_hash) {
     g_seen_seq = seq;
+    g_last_text_hash = text_hash;
+    g_last_img_hash = img_hash;
     if (g_defer_img_seq == seq) g_defer_img_seq = 0u;
     if (g_text_empty_seq == seq) g_text_empty_seq = 0u;
+}
+
+static void clip_mark_seen(uint64_t seq) {
+    AcquireSRWLockExclusive(&g_clip_lock);
+    clip_mark_seen_locked(seq, 0u, 0u);
     ReleaseSRWLockExclusive(&g_clip_lock);
 }
 
@@ -870,9 +887,13 @@ static uint64_t clip_write_text_internal(HWND owner, const uint8_t *text, uint64
     uint64_t seq = GetClipboardSequenceNumber();
     CloseClipboard();
     if (!ok) return 0u;
+    // CloseClipboard may synthesize CF_TEXT/CF_OEMTEXT/CF_LOCALE and bump the sequence number.
+    if (GetClipboardOwner() == owner) {
+        uint64_t post_seq = GetClipboardSequenceNumber();
+        if (post_seq != 0u) seq = post_seq;
+    }
     AcquireSRWLockExclusive(&g_clip_lock);
-    g_last_text_hash = hash;
-    g_seen_seq = seq;
+    clip_mark_seen_locked(seq, hash, 0u);
     ReleaseSRWLockExclusive(&g_clip_lock);
     return 1u;
 }
@@ -899,13 +920,11 @@ uint64_t switchblade_mac_clipboard_sync(uint64_t host) {
     clip_listener_ensure(host);
     uint8_t tmp[4096];
     uint64_t n = clip_read_text(tmp, sizeof(tmp), NULL, NULL);
-    if (n > 0u) {
-        uint64_t hash = clip_fnv1a_bytes(tmp, (size_t)n);
-        AcquireSRWLockExclusive(&g_clip_lock);
-        g_last_text_hash = hash;
-        ReleaseSRWLockExclusive(&g_clip_lock);
-    }
-    clip_mark_seen(GetClipboardSequenceNumber());
+    uint64_t hash = n > 0u ? clip_fnv1a_bytes(tmp, (size_t)n) : 0u;
+    uint64_t seq = GetClipboardSequenceNumber();
+    AcquireSRWLockExclusive(&g_clip_lock);
+    clip_mark_seen_locked(seq, hash, 0u);
+    ReleaseSRWLockExclusive(&g_clip_lock);
     clip_listener_reset_retry();
     return 1u;
 }
@@ -943,6 +962,7 @@ uint64_t switchblade_mac_clipboard_poll(uint64_t host, uint8_t *buf, uint64_t ca
         }
         return 0u;
     }
+    bool self_owned = clip_owner_is_self();
     // TOCTOU guard: the owner may have republished inside the read window.
     // Leave seq2 unseen and schedule a retry so the next poll captures the newer copy.
     uint64_t seq2 = GetClipboardSequenceNumber();
@@ -954,13 +974,13 @@ uint64_t switchblade_mac_clipboard_poll(uint64_t host, uint8_t *buf, uint64_t ca
     uint64_t h = clip_fnv1a_bytes(buf, (size_t)n);
     bool fresh = false;
     AcquireSRWLockExclusive(&g_clip_lock);
-    if (h != g_last_text_hash) {
-        g_last_text_hash = h;
-        fresh = true;
+    if (seq == 0u || seq != g_seen_seq) {
+        // Every new sequence from another app is a fresh copy (even if identical to the last
+        // text, e.g. after a delete, an image clip, or copying from a second app). Fall back to
+        // hash dedup only for self-owned echoes or when the sequence number is unavailable (0).
+        fresh = (seq != 0u && !self_owned) || h != g_last_text_hash;
     }
-    g_seen_seq = seq;
-    if (g_defer_img_seq == seq) g_defer_img_seq = 0u;
-    if (g_text_empty_seq == seq) g_text_empty_seq = 0u;
+    clip_mark_seen_locked(seq, h, 0u);
     ReleaseSRWLockExclusive(&g_clip_lock);
     clip_listener_reset_retry();
     if (!fresh) return 0u;
@@ -1105,7 +1125,7 @@ static bool clip_wic_encode_png(IWICImagingFactory *factory, IWICBitmapSource *s
         ok = false;
         if (SUCCEEDED(mem->lpVtbl->Stat(mem, &st, STATFLAG_NONAME)) &&
             st.cbSize.QuadPart > 0 &&
-            st.cbSize.QuadPart <= (ULONGLONG)CLIP_IMAGE_CAP * 4uLL &&
+            st.cbSize.QuadPart <= (ULONGLONG)CLIP_IMAGE_CAP &&
             SUCCEEDED(GetHGlobalFromStream(mem, &hg)) && hg) {
             void *d = GlobalLock(hg);
             if (d) {
@@ -1239,6 +1259,7 @@ static uint8_t *clip_png_from_dib_bytes(const uint8_t *dib, size_t len, size_t *
         for (size_t i = (size_t)bih.biSize; i + sizeof(kClipPngSig) <= len; i++) {
             if (memcmp(dib + i, kClipPngSig, sizeof(kClipPngSig)) == 0) {
                 size_t n = len - i;
+                if (n > CLIP_IMAGE_CAP) return NULL;
                 uint8_t *png = (uint8_t *)malloc(n);
                 if (!png) return NULL;
                 memcpy(png, dib + i, n);
@@ -1360,7 +1381,7 @@ static ClipImgResult clip_read_clipboard_png(uint8_t **out_png, size_t *out_len,
     uint8_t *png = clip_png_from_dib_bytes(raw, raw_len, &png_len);
     free(raw);
     if (!png) return CLIP_IMG_NONE;
-    if (!clip_png_dims(png, png_len, &w, &h)) {
+    if (png_len == 0u || png_len > CLIP_IMAGE_CAP || !clip_png_dims(png, png_len, &w, &h)) {
         free(png);
         return CLIP_IMG_NONE;
     }
@@ -1522,6 +1543,7 @@ uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *dir,
         clip_listener_reset_retry();
         return 0u;
     }
+    bool self_owned = clip_owner_is_self();
     // TOCTOU guard: leave a newer sequence unseen and schedule a retry so the next poll captures it.
     uint64_t seq2 = GetClipboardSequenceNumber();
     if (seq2 != seq) {
@@ -1532,13 +1554,10 @@ uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *dir,
     uint64_t hash = clip_fnv1a_bytes(png, png_len);
     bool fresh = false;
     AcquireSRWLockExclusive(&g_clip_lock);
-    if (hash != g_last_img_hash) {
-        g_last_img_hash = hash;
-        fresh = true;
+    if (seq == 0u || seq != g_seen_seq) {
+        fresh = (seq != 0u && !self_owned) || hash != g_last_img_hash;
     }
-    g_seen_seq = seq;
-    if (g_defer_img_seq == seq) g_defer_img_seq = 0u;
-    if (g_text_empty_seq == seq) g_text_empty_seq = 0u;
+    clip_mark_seen_locked(seq, 0u, hash);
     ReleaseSRWLockExclusive(&g_clip_lock);
     clip_listener_reset_retry();
     if (!fresh) {
@@ -1598,8 +1617,7 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *p, 
         uint64_t hash = clip_fnv1a_bytes(img.png, img.png_len);
         uint64_t seq = GetClipboardSequenceNumber();
         AcquireSRWLockExclusive(&g_clip_lock);
-        g_last_img_hash = hash;
-        g_seen_seq = seq;
+        clip_mark_seen_locked(seq, 0u, hash);
         ReleaseSRWLockExclusive(&g_clip_lock);
     }
     clip_decoded_free(&img);

@@ -55,8 +55,31 @@ priv fn bm_join_path(base: str, child: str, is_windows: bool) -> str {
     if last == '/' || (is_windows && last == '\\') { "${b}${child}" } else { "${b}${sep}${child}" }
 }
 
+/// XDG native Firefox profile root on Linux (Firefox 147+): absolute `$XDG_CONFIG_HOME/mozilla/firefox`,
+/// falling back to `~/.config/mozilla/firefox` when unset, empty, or relative per the XDG Base Directory spec.
+priv fn firefox_linux_xdg_root(user_home: str, xdg_config_home: str) -> str {
+    let cfg = std.text.trim(xdg_config_home)
+    if cfg.len() > 0 && cfg.byte(0) == '/' && !bm_has_control_byte(cfg) {
+        bm_join_path(cfg, "mozilla/firefox", false)
+    } else if user_home.len() > 0 {
+        bm_join_path(user_home, ".config/mozilla/firefox", false)
+    } else {
+        ""
+    }
+}
+
+priv fn bm_has_profiles_ini(root: str, is_windows: bool) -> bool needs { std.sys.Fs } {
+    let ini_path = bm_join_path(root, "profiles.ini", is_windows)
+    match (try std.sys.Fs.stat(ini_path)).ok() {
+        .Some(meta) => meta.kind is std.sys.FileKind.File && meta.len > 0
+        .None => false
+    }
+}
+
 /// Standard Firefox profile-root directories for `platform` (each may contain `profiles.ini`).
-priv fn firefox_profile_roots(platform: Platform, user_home: str, win_env: WinEnv) -> Vec<str> {
+/// On Linux, Firefox 147+ keeps `~/.mozilla/firefox` when it already exists or `MOZ_LEGACY_HOME=1`
+/// (`use_legacy_only`), and otherwise uses the XDG config directory.
+priv fn firefox_profile_roots(platform: Platform, user_home: str, win_env: WinEnv, xdg_config_home: str, use_legacy_only: bool) -> Vec<str> {
     let out: Vec<str> = []
     match platform {
         Platform.MacOS => {
@@ -65,8 +88,17 @@ priv fn firefox_profile_roots(platform: Platform, user_home: str, win_env: WinEn
             }
         }
         Platform.Linux => {
+            let legacy = if user_home.len() > 0 { bm_join_path(user_home, ".mozilla/firefox", false) } else { "" }
+            if legacy.len() > 0 {
+                out.push(legacy.clone())
+            }
+            if !use_legacy_only {
+                let xdg = firefox_linux_xdg_root(user_home, xdg_config_home)
+                if xdg.len() > 0 && xdg != legacy {
+                    out.push(xdg)
+                }
+            }
             if user_home.len() > 0 {
-                out.push(bm_join_path(user_home, ".mozilla/firefox", false))
                 out.push(bm_join_path(user_home, ".var/app/org.mozilla.firefox/.mozilla/firefox", false))
                 out.push(bm_join_path(user_home, "snap/firefox/common/.mozilla/firefox", false))
             }
@@ -377,7 +409,11 @@ priv fn bookmarks_refresh_from_roots(mut bs: BookmarksState, roots: Vec<str>, is
 /// Refresh live Firefox bookmarks when `places.sqlite` / `-wal` changed. No-op in demo or headless runs.
 priv fn app_bookmarks_refresh(mut st: LauncherState) -> bool needs { Tabs, std.sys.Fs } {
     if !st.is_live() { return false }
-    let roots = firefox_profile_roots(st.platform, st.rt.user_home, st.rt.win_env)
+    let use_legacy_only = st.platform is Platform.Linux && (
+        st.rt.moz_legacy_home
+        || (st.rt.user_home.len() > 0 && bm_has_profiles_ini(bm_join_path(st.rt.user_home, ".mozilla/firefox", false), false))
+    )
+    let roots = firefox_profile_roots(st.platform, st.rt.user_home, st.rt.win_env, st.rt.xdg_config_home, use_legacy_only)
     if roots.len() == 0 { return false }
     bookmarks_refresh_from_roots(mut st.live.bookmarks, roots, st.platform.is_windows())
 }

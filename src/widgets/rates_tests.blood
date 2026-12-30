@@ -611,3 +611,62 @@ test "the region names the first default currency and anything else falls back t
         assert currency_of_region(unknown) == DEFAULT_CURRENCY
     }
 }
+
+test "legacy or incomplete rates cache is treated as stale while preserving fallback scales" {
+    let day = days_from_civil(2026, 12, 11)
+    let fetched = day * DT_DAY_S + 3_600
+    let now_s = fetched + 60
+
+    // Pre-#254 14-currency cache (missing IDR, HUF, BRL, and all extra fiat codes).
+    let legacy14 = std.bytes.Bytes.with_capacity(512)
+    legacy14.push_str("SWITCHBLADE_RATES_V1\n")
+    legacy14.push_str("FIAT_META\t$day\t$fetched\t$fetched\n")
+    legacy14.push_str("CRYPTO_META\t$fetched\t0\n")
+    for i: u64 in 0..14 {
+        legacy14.push_str("F\t${RATES_FIAT_CODES[i]}\t")
+        if i == 1 { legacy14.push_str("1.25") } else { rates_push_f64(mut legacy14, RATES_FIAT_FALLBACK_USD[i]) }
+        legacy14.push_byte('\n')
+    }
+    // Duplicate core rows must not inflate the distinct core count.
+    legacy14.push_str("F\tEUR\t1.25\nF\tEUR\t1.25\nF\tEUR\t1.25\n")
+    let dec14 = rates_decode_cache_tsv(bytes_into_str(legacy14))
+    assert dec14.table.fiat_fetched_s == 0 && dec14.fiat_attempt_s == 0
+    assert !rates_fiat_is_fresh(dec14.table, now_s)
+    assert dec14.table.fiat_day == day
+    assert dec14.table.fiat_usd_per[1] == 1.25
+    assert dec14.table.fiat_usd_per[16] == RATES_FIAT_FALLBACK_USD[16]
+    assert dec14.table.crypto_fetched_s == fetched
+    assert rconv("100 usd to eur", dec14.table).copy_text == "80"
+
+    // All 17 core codes present, but zero extra fiat rows: still treated as stale.
+    let core_only = RatesState { table: RateTable { fiat_day: day, fiat_fetched_s: fetched, ..RateTable.offline() } }
+    let dec_core = rates_decode_cache_tsv(rates_encode_cache_tsv(core_only))
+    assert dec_core.table.fiat_fetched_s == 0 && !rates_fiat_is_fresh(dec_core.table, now_s)
+
+    // Extra fiat present, but missing a core code (BRL): still treated as stale.
+    let missing_core = std.bytes.Bytes.with_capacity(512)
+    missing_core.push_str("SWITCHBLADE_RATES_V1\nFIAT_META\t$day\t$fetched\t0\n")
+    for i: u64 in 0..(RATES_FIAT_CODES.len() - 1) {
+        missing_core.push_str("F\t${RATES_FIAT_CODES[i]}\t")
+        rates_push_f64(mut missing_core, RATES_FIAT_FALLBACK_USD[i])
+        missing_core.push_byte('\n')
+    }
+    missing_core.push_str("F\tQAR\t0.2747\n")
+    let dec_miss = rates_decode_cache_tsv(bytes_into_str(missing_core))
+    assert dec_miss.table.fiat_fetched_s == 0 && !rates_fiat_is_fresh(dec_miss.table, now_s)
+
+    // An unfetched cache keeps its retry cooldown timestamp intact.
+    let unfetched = rates_decode_cache_tsv("SWITCHBLADE_RATES_V1\nFIAT_META\t0\t0\t$fetched\n")
+    assert unfetched.table.fiat_fetched_s == 0 && unfetched.fiat_attempt_s == fetched
+    assert !rates_cooldown_elapsed(unfetched.fiat_attempt_s, now_s)
+
+    // A cache with all core codes plus extra fiat stays fresh and converts extra pairs.
+    let full = RatesState {}
+    assert rates_apply_wire_record(mut full, "FIAT\t2026-12-11\tEUR=0.80\tQAR=3.64\tPHP=58.24\tXOF=600\n", fetched)
+    let dec_full = rates_decode_cache_tsv(rates_encode_cache_tsv(full))
+    assert dec_full.table.fiat_fetched_s == fetched
+    assert rates_fiat_is_fresh(dec_full.table, now_s)
+    assert rconv("100 usd to eur", dec_full.table).copy_text == "80"
+    assert rconv("1 qar to php", dec_full.table).copy_text == "16"
+    assert rconv("10k USD to XOF", dec_full.table).copy_text == "6000000"
+}

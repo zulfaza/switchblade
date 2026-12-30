@@ -57,9 +57,11 @@ uint64_t switchblade_mac_scan_scripts(const uint8_t *d, uint64_t dl, uint8_t *b,
     return (uint64_t)off;
 }
 
-#define SCRIPT_Q_CAP     16
-#define SCRIPT_STDIN_MAX (256u * 1024u)
-#define SCRIPT_ENV_MAX   (64u * 1024u)
+#define SCRIPT_Q_CAP               16
+#define SCRIPT_OUT_MAX             (32u * 1024u)
+#define SCRIPT_STDIN_MAX           (256u * 1024u)
+#define SCRIPT_ENV_MAX             (64u * 1024u)
+#define LINUX_SCRIPT_TRUNCATED_BIT 4096u
 static char        *g_script_items[SCRIPT_Q_CAP];
 static OsLinStrRing g_script_ring = {
     .mu = PTHREAD_MUTEX_INITIALIZER, .items = g_script_items, .cap = SCRIPT_Q_CAP,
@@ -144,6 +146,21 @@ static void linux_push_script_rec(uint64_t host, uint64_t mode, int exit_code, c
     gui2_linux_shell_post_menu(host, GUI2_MENU_SCRIPT_DONE, 0);
 }
 
+static void linux_run_and_push_script(
+    uint64_t host, uint64_t mode, const char *tag,
+    char *const argv[], const Gui2LinuxChildOpts *opts
+) {
+    // +1 probe byte detects output past 32 KiB; +1 byte for gui2_linux_run_child's NUL.
+    char raw[SCRIPT_OUT_MAX + 2u];
+    int exit_code = 127;
+    size_t raw_n = gui2_linux_run_child(argv, opts, raw, sizeof(raw), &exit_code);
+    if (raw_n > SCRIPT_OUT_MAX) {
+        raw_n = gui2_linux_utf8_floor((const uint8_t *)raw, raw_n, SCRIPT_OUT_MAX);
+        mode |= LINUX_SCRIPT_TRUNCATED_BIT;
+    }
+    linux_push_script_rec(host, mode, exit_code, tag, raw, raw_n);
+}
+
 static bool script_decode_args(
     const uint8_t *arg, uint64_t arg_len, bool argv_nul,
     char *out[LINUX_SCRIPT_MAX_ARGS], size_t *out_n
@@ -195,10 +212,7 @@ static void *script_thread(void *arg) {
         .drain_to_eof = true,
         .scrub_env = true,
     };
-    char raw[32768];
-    int exit_code = 127;
-    size_t raw_n = gui2_linux_run_child(argv, &opts, raw, sizeof(raw), &exit_code);
-    linux_push_script_rec(j->host, j->mode, exit_code, j->path, raw, raw_n);
+    linux_run_and_push_script(j->host, j->mode, j->path, argv, &opts);
     script_job_free(j);
     return NULL;
 }
@@ -435,10 +449,7 @@ static void *ext_argv_thread(void *arg) {
         .drain_to_eof = true,
         .scrub_env = true,
     };
-    char raw[32768];
-    int exit_code = 127;
-    size_t raw_n = gui2_linux_run_child(j->argv, &opts, raw, sizeof(raw), &exit_code);
-    linux_push_script_rec(j->host, j->mode, exit_code, j->tag, raw, raw_n);
+    linux_run_and_push_script(j->host, j->mode, j->tag, j->argv, &opts);
     ext_argv_job_free(j);
     return NULL;
 }

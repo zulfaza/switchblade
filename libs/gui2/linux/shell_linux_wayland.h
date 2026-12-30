@@ -7,6 +7,7 @@
 #define SB_SH_IME_WAYLAND_PROTO
 #define SB_SH_IME_WAYLAND_SHELL
 #include "shell_linux_ime.h"
+#include <dlfcn.h>
 #include <math.h>
 #include <poll.h>
 #include <stdlib.h>
@@ -42,6 +43,8 @@ static inline void sb_sh_wl_bind_ext_global(
     } else if (strcmp(iface, sb_zwp_text_input_manager_v3_interface.name) == 0 && !s->wl_ti_mgr) {
         s->wl_ti_mgr = wl_registry_bind(reg, name, &sb_zwp_text_input_manager_v3_interface, 1u);
         sb_sh_wl_ime_maybe_create(s);
+    } else if (strcmp(iface, sb_wp_cursor_shape_manager_v1_interface.name) == 0 && !s->wl_cursor_shape_mgr) {
+        s->wl_cursor_shape_mgr = wl_registry_bind(reg, name, &sb_wp_cursor_shape_manager_v1_interface, 1u);
     }
 }
 
@@ -411,13 +414,164 @@ static inline void sb_sh_wl_setup_surface_scale(LinuxShell *s, int32_t *out_lw, 
 static inline void sb_sh_wl_destroy_surface_exts(LinuxShell *s) {
     sb_sh_wl_ime_on_hide(s);
     if (s->wl_ptr_surf && s->wl_ptr_surf == s->wl_surf) s->wl_ptr_surf = NULL;
+    s->wl_ptr_down = false;
     if (s->wl_layer_surf) { sb_zwlr_layer_surface_v1_destroy(s->wl_layer_surf); s->wl_layer_surf = NULL; }
     if (s->wl_frac_scale) { sb_wp_fractional_scale_v1_destroy(s->wl_frac_scale); s->wl_frac_scale = NULL; }
     if (s->wl_viewport) { sb_wp_viewport_destroy(s->wl_viewport); s->wl_viewport = NULL; }
     sb_sh_wl_backdrop_destroy(s);
 }
 
+// ---- Wayland default pointer cursor (wp_cursor_shape_v1, with libwayland-cursor fallback) ----
+
+// ABI-frozen libwayland-cursor structs (matches <wayland-cursor.h> since Wayland 1.0).
+typedef struct SbWlCursorImage {
+    uint32_t width;
+    uint32_t height;
+    uint32_t hotspot_x;
+    uint32_t hotspot_y;
+    uint32_t delay;
+} SbWlCursorImage;
+
+typedef struct SbWlCursor {
+    unsigned int      image_count;
+    SbWlCursorImage **images;
+    char             *name;
+} SbWlCursor;
+
+typedef struct SbWlCursorApi {
+    bool probed;
+    bool ready;
+    struct wl_cursor_theme *(*theme_load)(const char *name, int size, struct wl_shm *shm);
+    void                    (*theme_destroy)(struct wl_cursor_theme *theme);
+    SbWlCursor             *(*theme_get_cursor)(struct wl_cursor_theme *theme, const char *name);
+    struct wl_buffer       *(*image_get_buffer)(SbWlCursorImage *image);
+} SbWlCursorApi;
+
+static SbWlCursorApi g_sb_wl_cursor_api = { 0 };
+
+static inline bool sb_sh_wl_cursor_sym(void *dl, const char *name, void *dst, size_t sz) {
+    void *p = dlsym(dl, name);
+    if (!p) return false;
+    memcpy(dst, &p, sz);
+    return true;
+}
+
+static inline const SbWlCursorApi *sb_sh_wl_cursor_api(void) {
+    if (g_sb_wl_cursor_api.probed) return g_sb_wl_cursor_api.ready ? &g_sb_wl_cursor_api : NULL;
+    g_sb_wl_cursor_api.probed = true;
+    // Loaded lazily and intentionally left open so we add no hard DT_NEEDED on libwayland-cursor.
+    void *dl = dlopen("libwayland-cursor.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!dl) return NULL;
+    if (!sb_sh_wl_cursor_sym(dl, "wl_cursor_theme_load", &g_sb_wl_cursor_api.theme_load, sizeof(g_sb_wl_cursor_api.theme_load)) ||
+        !sb_sh_wl_cursor_sym(dl, "wl_cursor_theme_destroy", &g_sb_wl_cursor_api.theme_destroy, sizeof(g_sb_wl_cursor_api.theme_destroy)) ||
+        !sb_sh_wl_cursor_sym(dl, "wl_cursor_theme_get_cursor", &g_sb_wl_cursor_api.theme_get_cursor, sizeof(g_sb_wl_cursor_api.theme_get_cursor)) ||
+        !sb_sh_wl_cursor_sym(dl, "wl_cursor_image_get_buffer", &g_sb_wl_cursor_api.image_get_buffer, sizeof(g_sb_wl_cursor_api.image_get_buffer))) {
+        return NULL;
+    }
+    g_sb_wl_cursor_api.ready = true;
+    return &g_sb_wl_cursor_api;
+}
+
+static inline int sb_sh_wl_cursor_base_size(const char *env_size) {
+    if (!env_size || !env_size[0]) return 24;
+    char *end = NULL;
+    long v = strtol(env_size, &end, 10);
+    if (end == env_size || *end != '\0' || v < 8 || v > 128) return 24;
+    return (int)v;
+}
+
+static inline void sb_sh_wl_cursor_release_ptr(LinuxShell *s) {
+    if (s && s->wl_cursor_shape_dev) {
+        sb_wp_cursor_shape_device_v1_destroy(s->wl_cursor_shape_dev);
+        s->wl_cursor_shape_dev = NULL;
+    }
+}
+
+static inline void sb_sh_wl_cursor_destroy(LinuxShell *s) {
+    if (!s) return;
+    sb_sh_wl_cursor_release_ptr(s);
+    if (s->wl_cursor_shape_mgr) {
+        sb_wp_cursor_shape_manager_v1_destroy(s->wl_cursor_shape_mgr);
+        s->wl_cursor_shape_mgr = NULL;
+    }
+    if (s->wl_cursor_surf) {
+        wl_surface_destroy(s->wl_cursor_surf);
+        s->wl_cursor_surf = NULL;
+    }
+    if (s->wl_cursor_theme) {
+        if (g_sb_wl_cursor_api.ready && g_sb_wl_cursor_api.theme_destroy) {
+            g_sb_wl_cursor_api.theme_destroy(s->wl_cursor_theme);
+        }
+        s->wl_cursor_theme = NULL;
+    }
+    s->wl_cursor_theme_size = 0;
+}
+
+// Wayland leaves the pointer image undefined on wl_pointer.enter; restore the default arrow
+// on both the panel and its click-away backdrop so a hidden or I-beam cursor never leaks in.
+static inline void sb_sh_wl_cursor_set_default(LinuxShell *s, struct wl_pointer *p, uint32_t serial) {
+    if (!s || !p) return;
+    if (s->wl_cursor_shape_mgr) {
+        if (!s->wl_cursor_shape_dev) {
+            s->wl_cursor_shape_dev = sb_wp_cursor_shape_manager_v1_get_pointer(s->wl_cursor_shape_mgr, p);
+        }
+        if (s->wl_cursor_shape_dev) {
+            sb_wp_cursor_shape_device_v1_set_shape(s->wl_cursor_shape_dev, serial, SB_WP_CURSOR_SHAPE_DEFAULT);
+            if (s->wl_dpy) wl_display_flush(s->wl_dpy);
+            return;
+        }
+    }
+    if (!s->wl_comp || !s->wl_shm) return;
+    const SbWlCursorApi *api = sb_sh_wl_cursor_api();
+    if (!api) return;
+    if (!s->wl_cursor_surf) {
+        s->wl_cursor_surf = wl_compositor_create_surface(s->wl_comp);
+        if (!s->wl_cursor_surf) return;
+    }
+    uint32_t surf_ver = wl_surface_get_version(s->wl_cursor_surf);
+    int sc = 1;
+    if (surf_ver >= 3u) {
+        int raw_sc = s->wl_out_scale > 0 ? s->wl_out_scale : (int)lroundf(s->base_scale > 0.0f ? s->base_scale : 1.0f);
+        if (raw_sc < 1) raw_sc = 1;
+        if (raw_sc > 4) raw_sc = 4;
+        sc = raw_sc;
+    }
+    int px = sb_sh_wl_cursor_base_size(getenv("XCURSOR_SIZE")) * sc;
+    if (!s->wl_cursor_theme || s->wl_cursor_theme_size != px) {
+        if (s->wl_cursor_theme) {
+            api->theme_destroy(s->wl_cursor_theme);
+            s->wl_cursor_theme = NULL;
+        }
+        const char *theme = getenv("XCURSOR_THEME");
+        if (theme && !theme[0]) theme = NULL;
+        s->wl_cursor_theme = api->theme_load(theme, px, s->wl_shm);
+        s->wl_cursor_theme_size = s->wl_cursor_theme ? px : 0;
+        if (!s->wl_cursor_theme) return;
+    }
+    SbWlCursor *cur = api->theme_get_cursor(s->wl_cursor_theme, "default");
+    if (!cur || cur->image_count == 0u || !cur->images || !cur->images[0]) {
+        cur = api->theme_get_cursor(s->wl_cursor_theme, "left_ptr");
+    }
+    if (!cur || cur->image_count == 0u || !cur->images || !cur->images[0]) return;
+    SbWlCursorImage *img = cur->images[0];
+    struct wl_buffer *buf = api->image_get_buffer(img);
+    if (!buf) return;
+    int32_t hx = (int32_t)(img->hotspot_x / (uint32_t)sc);
+    int32_t hy = (int32_t)(img->hotspot_y / (uint32_t)sc);
+    wl_pointer_set_cursor(p, serial, s->wl_cursor_surf, hx, hy);
+    if (surf_ver >= 3u) wl_surface_set_buffer_scale(s->wl_cursor_surf, sc);
+    wl_surface_attach(s->wl_cursor_surf, buf, 0, 0);
+    if (surf_ver >= 4u) {
+        wl_surface_damage_buffer(s->wl_cursor_surf, 0, 0, (int32_t)img->width, (int32_t)img->height);
+    } else {
+        wl_surface_damage(s->wl_cursor_surf, 0, 0, (int32_t)img->width, (int32_t)img->height);
+    }
+    wl_surface_commit(s->wl_cursor_surf);
+    if (s->wl_dpy) wl_display_flush(s->wl_dpy);
+}
+
 static inline void sb_sh_wl_destroy_ext_globals(LinuxShell *s) {
+    sb_sh_wl_cursor_destroy(s);
     if (s->wl_frac_mgr) { sb_wp_fractional_scale_manager_v1_destroy(s->wl_frac_mgr); s->wl_frac_mgr = NULL; }
     if (s->wl_viewporter) { sb_wp_viewporter_destroy(s->wl_viewporter); s->wl_viewporter = NULL; }
     if (s->wl_layer_shell) { sb_zwlr_layer_shell_v1_destroy(s->wl_layer_shell); s->wl_layer_shell = NULL; }

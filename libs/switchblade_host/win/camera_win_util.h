@@ -47,6 +47,29 @@ static inline bool sbcam_privacy_value_denied(const wchar_t *value) {
     return value && _wcsicmp(value, L"Deny") == 0;
 }
 
+// Standard COM/Win32 HRESULT codes used without pulling in <windows.h>.
+#define SBCAM_HR_E_FAIL         ((int32_t)0x80004005u)
+#define SBCAM_HR_E_ACCESSDENIED ((int32_t)0x80070005u)
+
+/// True when a Media Foundation/COM HRESULT means Windows denied camera access
+/// (E_ACCESSDENIED and HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) are both 0x80070005).
+static inline bool sbcam_is_access_denied(int32_t hr) {
+    return hr == SBCAM_HR_E_ACCESSDENIED;
+}
+
+/// Preserve a failed COM open HRESULT (such as E_ACCESSDENIED from IMFActivate::ActivateObject or
+/// MFCreateSourceReaderFromMediaSource); only synthesize E_FAIL when a call succeeded with a NULL
+/// output pointer.
+static inline int32_t sbcam_open_hresult(int32_t hr, bool has_object) {
+    if (hr < 0) return hr;
+    return has_object ? hr : SBCAM_HR_E_FAIL;
+}
+
+/// Map a failed camera open, format, or ReadSample HRESULT to the UI status code.
+static inline uint32_t sbcam_failure_status(int32_t hr) {
+    return sbcam_is_access_denied(hr) ? SBCAM_STATUS_DENIED : SBCAM_STATUS_NO_CAMERA;
+}
+
 /// The next device index, wrapping both forwards and backwards without dividing by zero.
 static inline int sbcam_next_device(int index, int count) {
     if (count <= 0) return 0;

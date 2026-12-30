@@ -44,6 +44,7 @@
 #include <wchar.h>
 
 #include "switchblade_abi.h"
+#include "ocr_win_core.h"
 
 // OcrEngine.MaxImageDimension is queried at runtime; this conservative fallback is used only when
 // the query fails. Larger images are downscaled with WIC before recognition.
@@ -455,10 +456,12 @@ static bool ocr_pixels(__x_ABI_CWindows_CMedia_COcr_CIOcrEngine *engine, const u
             hr = ocr_wait_operation(op, &result);
             if (SUCCEEDED(hr) && result) {
                 HSTRING raw = NULL;
-                if (SUCCEEDED(result->lpVtbl->get_Text(result, &raw)) && raw) {
+                bool delete_raw = false;
+                HRESULT text_hr = result->lpVtbl->get_Text(result, &raw);
+                if (sb_ocr_consume_text_result((int32_t)text_hr, raw != NULL, &delete_raw)) {
                     ocr_text_from_hstring(raw, text, cap);
                     ok = true;
-                    WindowsDeleteString(raw);
+                    if (delete_raw) WindowsDeleteString(raw);
                 }
                 result->lpVtbl->Release(result);
             }
@@ -749,10 +752,8 @@ static DWORD WINAPI screen_worker(void *arg) {
                 uint8_t *pixels = screen_bgra(src, r, max_dim, &w, &h);
                 if (src) ReleaseDC(NULL, src);
                 if (pixels) {
-                    if (ocr_pixels(engine, pixels, w, h, record + 3, sizeof(record) - 3)) {
-                        if (record[3]) memcpy(record, "OK\t", 3);
-                        else memcpy(record, "EMPTY", sizeof("EMPTY"));
-                    } else memcpy(record, "ERROR", sizeof("ERROR"));
+                    bool ok = ocr_pixels(engine, pixels, w, h, record + 3, sizeof(record) - 3);
+                    sb_ocr_finish_record(record, sizeof(record), ok);
                     free(pixels);
                 }
                 engine->lpVtbl->Release(engine);

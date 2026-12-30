@@ -231,15 +231,15 @@ static int32_t named_keysym_code(xkb_keysym_t sym) {
     if (sym == XKB_KEY_BackSpace) return 127;
     if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) return 9;
     if (sym == XKB_KEY_space) return 32;
-    if (sym == XKB_KEY_Up) return 0xF700;
-    if (sym == XKB_KEY_Down) return 0xF701;
-    if (sym == XKB_KEY_Left) return 0xF702;
-    if (sym == XKB_KEY_Right) return 0xF703;
-    if (sym == XKB_KEY_Delete) return 0xF728;
-    if (sym == XKB_KEY_Home) return 0xF729;
-    if (sym == XKB_KEY_End) return 0xF72B;
-    if (sym == XKB_KEY_Page_Up) return 0xF72C;
-    if (sym == XKB_KEY_Page_Down) return 0xF72D;
+    if (sym == XKB_KEY_Up || sym == XKB_KEY_KP_Up) return 0xF700;
+    if (sym == XKB_KEY_Down || sym == XKB_KEY_KP_Down) return 0xF701;
+    if (sym == XKB_KEY_Left || sym == XKB_KEY_KP_Left) return 0xF702;
+    if (sym == XKB_KEY_Right || sym == XKB_KEY_KP_Right) return 0xF703;
+    if (sym == XKB_KEY_Delete || sym == XKB_KEY_KP_Delete) return 0xF728;
+    if (sym == XKB_KEY_Home || sym == XKB_KEY_KP_Home) return 0xF729;
+    if (sym == XKB_KEY_End || sym == XKB_KEY_KP_End) return 0xF72B;
+    if (sym == XKB_KEY_Page_Up || sym == XKB_KEY_KP_Page_Up) return 0xF72C;
+    if (sym == XKB_KEY_Page_Down || sym == XKB_KEY_KP_Page_Down) return 0xF72D;
     if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F20) return (int32_t)(0xF704u + (uint32_t)(sym - XKB_KEY_F1));
     return 0;
 }
@@ -388,6 +388,8 @@ void sb_sh_xcb_xkb_init(LinuxShell *s) {
     s->xcb_xkb_rules_atom = XCB_ATOM_NONE;
     s->xcb_rep.detectable = false;
     sb_sh_xcb_repeat_reset(&s->xcb_rep);
+    s->xcb_hk_rep.detectable = false;
+    sb_sh_xcb_hk_reset(&s->xcb_hk_rep, &s->xcb_hk_grab_kc);
     if (!s->xcb_conn) return;
 
     const char *atom_name = "_XKB_RULES_NAMES";
@@ -493,7 +495,9 @@ void sb_sh_xcb_xkb_init(LinuxShell *s) {
                 uint32_t pcf_sup = 0u, pcf_val = 0u;
                 memcpy(&pcf_sup, pcf_rep + 8, sizeof(pcf_sup));
                 memcpy(&pcf_val, pcf_rep + 12, sizeof(pcf_val));
-                s->xcb_rep.detectable = ((pcf_sup & pcf_val) & SB_XKB_PCF_DETECTABLE_REPEAT) != 0u;
+                bool det = ((pcf_sup & pcf_val) & SB_XKB_PCF_DETECTABLE_REPEAT) != 0u;
+                s->xcb_rep.detectable = det;
+                s->xcb_hk_rep.detectable = det;
             }
             free(pcf_rep);
             free(pcf_err);

@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "../../ui/ui_host_abi.h"
+#include "../../ui/win/focus_win_core.h"
 
 extern void *ui_win_hwnd_for_host(uint64_t host);
 extern uint64_t blood_ui_set_theme(uint64_t host, uint64_t light);
@@ -464,6 +465,46 @@ uint64_t switchblade_mac_should_suppress_blur(uint64_t host) {
     return (now >= g_show_tick_ms && (now - g_show_tick_ms) < 180u) ? 1u : 0u;
 }
 
+static HWND panel_thread_focus(HWND hwnd, DWORD owner_tid, DWORD self_tid) {
+    if (!hwnd || owner_tid == 0u) return NULL;
+    if (owner_tid == self_tid) return GetFocus();
+    GUITHREADINFO gti;
+    memset(&gti, 0, sizeof(gti));
+    gti.cbSize = (DWORD)sizeof(gti);
+    return GetGUIThreadInfo(owner_tid, &gti) ? gti.hwndFocus : NULL;
+}
+
+static bool panel_ensure_keyboard_focus(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD self_tid = GetCurrentThreadId();
+    DWORD owner_tid = GetWindowThreadProcessId(hwnd, NULL);
+    bool on_owner = (owner_tid != 0u && owner_tid == self_tid);
+    HWND fg = GetForegroundWindow();
+    HWND focus = panel_thread_focus(hwnd, owner_tid, self_tid);
+    HWND active = on_owner ? GetActiveWindow() : NULL;
+    UiWinFocusState st = {
+        .on_owner_thread = on_owner,
+        .non_activating = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0,
+        .hidden = false,
+        .visible = IsWindowVisible(hwnd) != FALSE,
+        .minimized = IsIconic(hwnd) != FALSE,
+        .enabled = IsWindowEnabled(hwnd) != FALSE,
+        .is_foreground = (fg == hwnd),
+        .other_thread_window_active = (on_owner && active != NULL && active != hwnd),
+        .has_focus = (focus == hwnd),
+    };
+    if (ui_win_should_claim_focus(st)) {
+        if (active == NULL) (void)SetActiveWindow(hwnd);
+        if (IsWindow(hwnd) && GetForegroundWindow() == hwnd && GetFocus() != hwnd) {
+            (void)SetFocus(hwnd);
+        }
+        if (!IsWindow(hwnd)) return false;
+        fg = GetForegroundWindow();
+        focus = GetFocus();
+    }
+    return ui_win_has_key_focus((uintptr_t)hwnd, (uintptr_t)fg, (uintptr_t)focus);
+}
+
 // Retry key once for a shown panel, like makeKeyAndOrderFront: on macOS. Win32 cannot take key
 // without the foreground, so only activate while the foreground is still the window the panel was
 // summoned over (or one of our own windows): a user who moved to an unrelated app between the show
@@ -473,17 +514,23 @@ uint64_t switchblade_mac_reassert_panel_key(uint64_t host) {
     HWND hwnd = ui_win_hwnd_for_host(host);
     if (!hwnd || !IsWindowVisible(hwnd)) return 0u;
     HWND fg = GetForegroundWindow();
-    if (fg == hwnd) return 1u;
-    if (fg != NULL && fg != g_show_foreground && !window_is_ours(fg)) return 0u;
-    (void)SetForegroundWindow(hwnd);
-    if (GetForegroundWindow() == hwnd) return 1u;
-    DWORD fg_tid = (fg && !IsHungAppWindow(fg)) ? GetWindowThreadProcessId(fg, NULL) : 0u;
-    DWORD self_tid = GetCurrentThreadId();
-    if (fg_tid != 0u && fg_tid != self_tid && AttachThreadInput(self_tid, fg_tid, TRUE)) {
-        (void)SetForegroundWindow(hwnd);
-        (void)AttachThreadInput(self_tid, fg_tid, FALSE);
+    if (fg == hwnd) return panel_ensure_keyboard_focus(hwnd) ? 1u : 0u;
+    if (!ui_win_may_reassert_foreground((uintptr_t)hwnd, (uintptr_t)fg,
+                                        (uintptr_t)g_show_foreground, window_is_ours(fg))) {
+        return 0u;
     }
-    return GetForegroundWindow() == hwnd ? 1u : 0u;
+    (void)SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() != hwnd) {
+        DWORD fg_tid = (fg && !IsHungAppWindow(fg)) ? GetWindowThreadProcessId(fg, NULL) : 0u;
+        DWORD self_tid = GetCurrentThreadId();
+        if (fg_tid != 0u && fg_tid != self_tid && AttachThreadInput(self_tid, fg_tid, TRUE)) {
+            (void)SetForegroundWindow(hwnd);
+            (void)AttachThreadInput(self_tid, fg_tid, FALSE);
+        }
+    }
+    // Claim keyboard focus after detaching: AttachThreadInput detach can leave
+    // GetForegroundWindow() == hwnd and hwndActive == hwnd with hwndFocus == NULL.
+    return panel_ensure_keyboard_focus(hwnd) ? 1u : 0u;
 }
 
 // Client-area drag for the header/footer bands: hand the current left-button press to the

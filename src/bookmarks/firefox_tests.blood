@@ -28,26 +28,47 @@ priv layer TabsBookmarkFail: Tabs {
     fn read_firefox_bookmarks(db_path: str) -> str { let _ = db_path; "" }
 }
 
-test "firefox_profile_roots covers macOS, Linux (native/Flatpak/Snap), and Windows APPDATA" {
+test "firefox_profile_roots covers macOS, Linux (native/XDG/Flatpak/Snap), and Windows APPDATA" {
     let empty_env = WinEnv {}
-    let mac = firefox_profile_roots(Platform.MacOS, "/Users/alex", empty_env)
+    let mac = firefox_profile_roots(Platform.MacOS, "/Users/alex", empty_env, "", false)
     assert mac.len() == 1 && mac[0] == "/Users/alex/Library/Application Support/Firefox"
 
-    let lin = firefox_profile_roots(Platform.Linux, "/home/alex", empty_env)
-    assert lin.len() == 3
+    let lin = firefox_profile_roots(Platform.Linux, "/home/alex", empty_env, "", false)
+    assert lin.len() == 4
     assert lin[0] == "/home/alex/.mozilla/firefox"
-    assert lin[1] == "/home/alex/.var/app/org.mozilla.firefox/.mozilla/firefox"
-    assert lin[2] == "/home/alex/snap/firefox/common/.mozilla/firefox"
+    assert lin[1] == "/home/alex/.config/mozilla/firefox"
+    assert lin[2] == "/home/alex/.var/app/org.mozilla.firefox/.mozilla/firefox"
+    assert lin[3] == "/home/alex/snap/firefox/common/.mozilla/firefox"
+
+    let lin_xdg = firefox_profile_roots(Platform.Linux, "/home/alex", empty_env, "/tmp/example-config/", false)
+    assert lin_xdg.len() == 4
+    assert lin_xdg[0] == "/home/alex/.mozilla/firefox"
+    assert lin_xdg[1] == "/tmp/example-config/mozilla/firefox"
+
+    // Relative XDG_CONFIG_HOME is ignored per the XDG Base Directory specification.
+    let lin_rel = firefox_profile_roots(Platform.Linux, "/home/alex", empty_env, "relative/cfg", false)
+    assert lin_rel.len() == 4 && lin_rel[1] == "/home/alex/.config/mozilla/firefox"
+
+    // Legacy-only omits the XDG root when ~/.mozilla/firefox exists or MOZ_LEGACY_HOME=1.
+    let lin_legacy = firefox_profile_roots(Platform.Linux, "/home/alex", empty_env, "/tmp/example-config", true)
+    assert lin_legacy.len() == 3
+    assert lin_legacy[0] == "/home/alex/.mozilla/firefox"
+    assert lin_legacy[1] == "/home/alex/.var/app/org.mozilla.firefox/.mozilla/firefox"
+    assert lin_legacy[2] == "/home/alex/snap/firefox/common/.mozilla/firefox"
+
+    // Absolute XDG_CONFIG_HOME still works when HOME is empty.
+    let lin_no_home = firefox_profile_roots(Platform.Linux, "", empty_env, "/tmp/example-config", false)
+    assert lin_no_home.len() == 1 && lin_no_home[0] == "/tmp/example-config/mozilla/firefox"
 
     let wenv = WinEnv {}
     wenv.vars.insert("APPDATA", "D:\\Roaming")
-    let win_env = firefox_profile_roots(Platform.Windows, "C:\\Users\\alex", wenv)
+    let win_env = firefox_profile_roots(Platform.Windows, "C:\\Users\\alex", wenv, "", false)
     assert win_env.len() == 1 && win_env[0] == "D:\\Roaming\\Mozilla\\Firefox"
 
-    let win_fb = firefox_profile_roots(Platform.Windows, "C:\\Users\\alex", empty_env)
+    let win_fb = firefox_profile_roots(Platform.Windows, "C:\\Users\\alex", empty_env, "", false)
     assert win_fb.len() == 1 && win_fb[0] == "C:\\Users\\alex\\AppData\\Roaming\\Mozilla\\Firefox"
 
-    assert firefox_profile_roots(Platform.MacOS, "", empty_env).len() == 0
+    assert firefox_profile_roots(Platform.MacOS, "", empty_env, "", false).len() == 0
 }
 
 test "firefox_parse_profiles_ini orders Default=1 first, respects IsRelative, rejects traversal, and caps count" {
@@ -196,6 +217,80 @@ test "bookmarks_refresh_from_roots caches by signature, preserves items on trans
         provide { TabsBookmarkFixture } {
             assert !app_bookmarks_refresh(mut st)
             assert !st.live.bookmarks.checked && st.live.bookmarks.items.len() == 0
+        }
+
+        tmp.close()?
+    }
+}
+
+priv layer TabsBookmarkXdgFixture: Tabs {
+    fn request(host: HostHandle) -> bool { let _ = host; false }
+    fn read(host: HostHandle) -> str { let _ = host; "" }
+    fn focus(host: HostHandle, app_id: str, win_idx: u64, tab_idx: u64) -> bool { let _ = host; let _ = app_id; let _ = win_idx; let _ = tab_idx; false }
+    fn close(host: HostHandle, app_id: str, win_idx: u64, tab_idx: u64) -> bool { let _ = host; let _ = app_id; let _ = win_idx; let _ = tab_idx; false }
+    fn read_active(host: HostHandle, mode: RunMode) -> Option<ActiveBrowserTab> { let _ = host; let _ = mode; .None }
+    fn read_firefox_bookmarks(db_path: str) -> str {
+        if db_path.contains("/.mozilla/firefox/") {
+            "BM_V1\nLegacy Bookmark\thttps://example.com/legacy\t\n"
+        } else if db_path.contains("/custom-cfg/mozilla/firefox/") {
+            "BM_V1\nCustom XDG Bookmark\thttps://example.com/custom\t\n"
+        } else if db_path.contains("/.config/mozilla/firefox/") {
+            "BM_V1\nDefault XDG Bookmark\thttps://example.com/xdg\t\n"
+        } else {
+            "BM_V1\n"
+        }
+    }
+}
+
+priv fn ff_write_synthetic_profile(root: str) -> bool needs { std.sys.Fs } {
+    let prof = "${root}/p.default-release"
+    (try std.sys.Fs.make_dir_all(prof)).is_ok()
+        && (try std.sys.write_text("${root}/profiles.ini", "[Profile0]\nIsRelative=1\nPath=p.default-release\nDefault=1\n")).is_ok()
+        && (try std.sys.write_text("${prof}/places.sqlite", "synthetic-db")).is_ok()
+}
+
+test "app_bookmarks_refresh finds Linux Firefox 147+ XDG profiles and honors legacy precedence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-ffxdg-test-")?
+        let home = tmp.path().clone()
+        assert ff_write_synthetic_profile("${home}/.config/mozilla/firefox")
+        assert ff_write_synthetic_profile("${home}/custom-cfg/mozilla/firefox")
+
+        provide { TabsBookmarkXdgFixture } {
+            // Default ~/.config/mozilla/firefox when ~/.mozilla/firefox is absent.
+            let st_xdg = test_launcher(ViewMode.Root, false)
+            st_xdg.platform = Platform.Linux
+            st_xdg.rt.user_home = home.clone()
+            assert app_bookmarks_refresh(mut st_xdg)
+            assert st_xdg.live.bookmarks.items.len() == 1
+            assert st_xdg.live.bookmarks.items[0].title == "Default XDG Bookmark"
+
+            // Custom XDG_CONFIG_HOME overrides ~/.config.
+            let st_custom = test_launcher(ViewMode.Root, false)
+            st_custom.platform = Platform.Linux
+            st_custom.rt.user_home = home.clone()
+            st_custom.rt.xdg_config_home = "${home}/custom-cfg"
+            assert app_bookmarks_refresh(mut st_custom)
+            assert st_custom.live.bookmarks.items.len() == 1
+            assert st_custom.live.bookmarks.items[0].title == "Custom XDG Bookmark"
+
+            // MOZ_LEGACY_HOME=1 ignores XDG even when ~/.mozilla/firefox does not exist yet.
+            let st_forced = test_launcher(ViewMode.Root, false)
+            st_forced.platform = Platform.Linux
+            st_forced.rt.user_home = home.clone()
+            st_forced.rt.moz_legacy_home = true
+            assert !app_bookmarks_refresh(mut st_forced)
+            assert st_forced.live.bookmarks.items.len() == 0
+
+            // Existing ~/.mozilla/firefox/profiles.ini takes precedence over XDG.
+            assert ff_write_synthetic_profile("${home}/.mozilla/firefox")
+            let st_leg = test_launcher(ViewMode.Root, false)
+            st_leg.platform = Platform.Linux
+            st_leg.rt.user_home = home.clone()
+            st_leg.rt.xdg_config_home = "${home}/custom-cfg"
+            assert app_bookmarks_refresh(mut st_leg)
+            assert st_leg.live.bookmarks.items.len() == 1
+            assert st_leg.live.bookmarks.items[0].title == "Legacy Bookmark"
         }
 
         tmp.close()?

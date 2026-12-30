@@ -262,15 +262,17 @@ static bool find_desktop_icon(const char *desktop_path, char *out, size_t out_sz
     FILE *f = fopen(desktop_path, "r");
     if (!f) return false;
     char line[512], icon[256] = { 0 };
+    int icon_rank = 0;
     bool in_entry = false;
+    OsLinDesktopLocale loc;
+    os_lin_desktop_locale_from_env(&loc);
     while (fgets(line, sizeof(line), f)) {
         size_t ll = strlen(line);
         while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
         if (line[0] == '[') { in_entry = (strcmp(line, "[Desktop Entry]") == 0); continue; }
         const char *key = NULL, *val = NULL;
-        if (in_entry && !icon[0] && gui2_linux_desktop_split_kv(line, &key, &val) && strcmp(key, "Icon") == 0) {
-            (void)os_lin_desktop_unescape_string(val, icon, sizeof(icon));
-            break;
+        if (in_entry && gui2_linux_desktop_split_kv(line, &key, &val)) {
+            (void)os_lin_desktop_pick_localized(key, "Icon", val, &loc, &icon_rank, icon, sizeof(icon));
         }
     }
     fclose(f);

@@ -167,65 +167,77 @@ priv fn sched_trim_token(tok: str) -> str {
     }
     while e > s {
         let b = tok.byte(e - 1)
-        if b == '>' || b == '"' || b == '\'' || b == ')' || b == ']' || b == '.' || b == ',' || b == ';' || b == ':' || b == '!' {
-            e = e - 1
-        } else {
-            break ()
-        }
+        if b == '>' || b == '"' || b == '\'' || b == ')' || b == ']' || b == '.' || b == ',' || b == ';' || b == ':' || b == '!' { e = e - 1 } else { break () }
     }
     if e > s { tok[s..e].clone() } else { "" }
 }
 
-/// True when `low` starts with `scheme` and carries a non-empty target after it.
-priv fn sched_has_scheme_target(low: str, scheme: str) -> bool {
-    std.text.starts_with(low, scheme) && low.len() > scheme.len()
+priv fn sched_is_url_delim(b: u8) -> bool { b <= ' ' || b == 0x7f || b == '<' || b == '>' || b == '"' }
+
+priv fn sched_match_ci_at(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() { return false }
+    for j: u64 in 0..lit.len() {
+        let b = s.byte(at + j)
+        if (if b >= 'A' && b <= 'Z' { b + ('a' - 'A') } else { b }) != lit.byte(j) { return false }
+    }
+    true
 }
 
-/// True when `low` contains `marker` followed by a room/path byte (not `/`, `?`, or `#`), so bare
-/// provider homepages or clipped prefixes like `https://meet.google.com/` never count as a room.
-priv fn sched_has_room_after(low: str, marker: str) -> bool {
-    let pos = std.text.find_sub_in(low, 0, low.len(), marker) ?? return false
-    let after = pos + marker.len()
-    if after >= low.len() { return false }
-    let b = low.byte(after)
-    b != '/' && b != '?' && b != '#'
+/// Byte offset of the first scheme in `tok` not preceded by an ASCII alphanumeric (e.g. `Join:https://…`).
+priv fn sched_url_scheme_start(tok: str) -> u64 {
+    let schemes = ["https://", "http://", "zoommtg://", "zoomus://", "msteams://", "facetime://", "facetime-audio://"]
+    for i: u64 in 0..tok.len() {
+        if i > 0 && std.text.is_ascii_alnum(tok.byte(i - 1)) { continue }
+        for sc in schemes { if sched_match_ci_at(tok, i, sc) { return i } }
+    }
+    0
+}
+
+/// Byte offset of `marker` in `tok` when followed by a room/path byte (not `/`, `?`, or `#`).
+priv fn sched_room_pos(tok: str, marker: str) -> Option<u64> {
+    if tok.len() <= marker.len() { return .None }
+    for i: u64 in 0..(tok.len() - marker.len()) {
+        if sched_match_ci_at(tok, i, marker) {
+            let b = tok.byte(i + marker.len())
+            return if b != '/' && b != '?' && b != '#' { .Some(i) } else { .None }
+        }
+    }
+    .None
 }
 
 priv fn sched_classify_url(raw: str) -> (VideoProvider, str) {
-    let tok = sched_trim_token(raw)
+    let trimmed = sched_trim_token(raw)
+    let start = sched_url_scheme_start(trimmed)
+    let tok = if start > 0 { trimmed[start..trimmed.len()].clone() } else { trimmed }
     if tok.len() < 8 { return (VideoProvider.None, "") }
-    let low = std.text.lower(tok)
-    if sched_has_scheme_target(low, "zoommtg://") || sched_has_scheme_target(low, "zoomus://") {
-        (VideoProvider.Zoom, tok)
-    } else if sched_has_scheme_target(low, "msteams://") {
-        (VideoProvider.Teams, tok)
-    } else if sched_has_scheme_target(low, "facetime://") || sched_has_scheme_target(low, "facetime-audio://") {
-        (VideoProvider.FaceTime, tok)
-    } else {
-        let has_scheme = std.text.starts_with(low, "https://") || std.text.starts_with(low, "http://")
-        let url = if has_scheme { tok } else { "https://$tok" }
-        if sched_has_room_after(low, "meet.google.com/") || sched_has_room_after(low, "g.co/meet/") {
-            (VideoProvider.GoogleMeet, url)
-        } else if sched_has_room_after(low, "zoom.us/j/") || sched_has_room_after(low, "zoom.us/w/") || sched_has_room_after(low, "zoom.us/my/") {
-            (VideoProvider.Zoom, url)
-        } else if sched_has_room_after(low, "teams.microsoft.com/") || sched_has_room_after(low, "teams.live.com/") {
-            (VideoProvider.Teams, url)
-        } else if sched_has_room_after(low, "facetime.apple.com/") {
-            (VideoProvider.FaceTime, url)
-        } else {
-            (VideoProvider.None, "")
+    for (sc, prov) in [("zoommtg://", VideoProvider.Zoom), ("zoomus://", VideoProvider.Zoom), ("msteams://", VideoProvider.Teams), ("facetime://", VideoProvider.FaceTime), ("facetime-audio://", VideoProvider.FaceTime)] {
+        if tok.len() > sc.len() && sched_match_ci_at(tok, 0, sc) { return (prov, tok) }
+    }
+    let has_scheme = sched_match_ci_at(tok, 0, "https://") || sched_match_ci_at(tok, 0, "http://")
+    for (marker, prov) in [("meet.google.com/", VideoProvider.GoogleMeet), ("g.co/meet/", VideoProvider.GoogleMeet), ("zoom.us/j/", VideoProvider.Zoom), ("zoom.us/w/", VideoProvider.Zoom), ("zoom.us/my/", VideoProvider.Zoom), ("teams.microsoft.com/", VideoProvider.Teams), ("teams.live.com/", VideoProvider.Teams), ("facetime.apple.com/", VideoProvider.FaceTime)] {
+        if sched_room_pos(tok, marker) is .Some(pos) {
+            if has_scheme { return (prov, tok) }
+            let hs = loop (k: u64 = pos) {
+                if k == 0 { break 0 }
+                let b = tok.byte(k - 1)
+                if std.text.is_ascii_alnum(b) || b == '.' || b == '-' { continue(k - 1) } else { break k }
+            }
+            return (prov, "https://${tok[hs..tok.len()]}")
         }
     }
+    (VideoProvider.None, "")
 }
 
 priv fn sched_scan_text_for_video(text: str) -> (VideoProvider, str) {
     let at: u64 = 0
     while at < text.len() {
-        let (st, end) = std.text.next_word(text, at)
-        if st >= text.len() { break () }
-        let (p, u) = sched_classify_url(text[st..end])
-        if !(p is VideoProvider.None) { return (p, u) }
-        at = end
+        while at < text.len() && sched_is_url_delim(text.byte(at)) { at = at + 1 }
+        let st = at
+        while at < text.len() && !sched_is_url_delim(text.byte(at)) { at = at + 1 }
+        if at > st {
+            let (p, u) = sched_classify_url(text[st..at])
+            if !(p is VideoProvider.None) { return (p, u) }
+        }
     }
     (VideoProvider.None, "")
 }
@@ -623,6 +635,7 @@ pub fn ScheduleState.rebuild_rows(mut sc: ScheduleState, query: str, now_s: i64,
     for i: u64 in 0..sc.events.len() {
         let ev = sc.events[i]
         if !ev.all_day && ev.end_s < now_s - 600 { continue }
+        if ev.all_day && sched_local_day(ev.end_s - 1, ev.end_tz(tz_offset_s)) < today_z { continue }
         let ok = if terms.len() == 0 {
             true
         } else {

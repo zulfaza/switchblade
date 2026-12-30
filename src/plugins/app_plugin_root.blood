@@ -80,7 +80,7 @@ priv fn plugin_root_turn(st: LauncherState, host: HostHandle, ctx: PluginRootEff
 }
 
 /// Apply `outcome.effects` and drain depth-bounded follow-up events on a detached `inst`.
-/// Returns `(ok, want_hide)`; when `!ok`, `inst` trapped and the caller must close it.
+/// Returns `(ok, want_hide, want_yield)`; when `!ok`, `inst` trapped and the caller must close it.
 priv fn plugin_root_drain_outcome(
     mut st: LauncherState,
     host: HostHandle,
@@ -90,9 +90,10 @@ priv fn plugin_root_drain_outcome(
     outcome: plugin.host.TurnOutcome,
     now_ns: u64,
     depth: u32,
-) -> (bool, bool) needs { AppServices, std.sys.Clock } {
+) -> (bool, bool, bool) needs { AppServices, std.sys.Clock } {
     let follow_ups: Vec<plugin.Event> = []
     let want_hide = false
+    let want_yield = false
     for eff in outcome.effects {
         match eff {
             .HttpSend(h) => {
@@ -180,7 +181,7 @@ priv fn plugin_root_drain_outcome(
             }
             .StoreDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, mut inst, false)
             .SecretsDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, mut inst, true)
-            .YieldRequested => ext_call_yielded(mut st, ctx.instance_id)
+            .YieldRequested => { ext_call_yielded(mut st, ctx.instance_id); want_yield = true }
         }
     }
     for ev in outcome.pending_events {
@@ -191,20 +192,23 @@ priv fn plugin_root_drain_outcome(
             let turn = plugin_root_turn(st, host, ctx, now_ns)
             match inst.send_event(ev, turn) {
                 .Ok(next_out) => {
-                    let (ok, sub_hide) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, next_out, now_ns, depth + 1)
+                    let (ok, sub_hide, sub_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, next_out, now_ns, depth + 1)
                     if sub_hide { want_hide = true }
-                    if !ok { return (false, want_hide) }
+                    if sub_yield { want_yield = true }
+                    if !ok { return (false, want_hide, want_yield) }
                 }
-                .Err(_) => return (false, want_hide)
+                .Err(_) => return (false, want_hide, want_yield)
             }
         }
     }
-    (true, want_hide)
+    (true, want_hide, want_yield)
 }
 
 priv fn plugin_root_close_inline_entry(mut st: LauncherState, host: HostHandle, mut p: InlineProvider) needs { Http, Store } {
     plugin_cancel_req_map(mut st.live.http, host, mut p.req_map)
     p.instance_id = 0
+    p.yield_pending = false
+    p.next_timer_ms = .None
     let taken = std.mem.replace(mut p.inst, Option<plugin.host.PluginInstance>.None)
     if taken is .Some(inst) {
         plugin_flush_logs(st.home, p.slug, inst)
@@ -308,25 +312,6 @@ priv fn app_plugin_inline_sync_providers(mut st: LauncherState, host: HostHandle
     st.live.plugin_root.inline_providers = move next
 }
 
-priv fn plugin_inline_store_view(mut p: InlineProvider, view: plugin.View) {
-    match view {
-        .Inline(iv) => {
-            let capped: Vec<plugin.ListItem> = []
-            let n = std.num.min(iv.items.len(), PLUGIN_INLINE_MAX_PER_PROVIDER)
-            for i: u64 in 0..n {
-                capped.push(iv.items[i].clone())
-            }
-            p.items = move capped
-            p.loading = iv.loading
-            p.fallback_only = iv.fallback_only
-        }
-        _ => {
-            p.items.clear()
-            p.loading = false
-            p.fallback_only = false
-        }
-    }
-}
 
 priv fn app_plugin_root_rebuild_preserving_sel(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     if !(st.mode is ViewMode.Root) { return () }
@@ -358,6 +343,7 @@ priv fn app_plugin_inline_put_back(
     move req_map: Vec<(u64, u64)>,
     rendered: Option<plugin.View>,
     query_done: Option<str>,
+    want_yield: bool,
 ) needs { Http, Store } {
     let still_there = idx < st.live.plugin_root.inline_providers.len()
         && st.live.plugin_root.inline_providers[idx].instance_id == instance_id
@@ -369,6 +355,8 @@ priv fn app_plugin_inline_put_back(
             st.live.plugin_root.inline_providers[idx].instance_id = 0
             st.live.plugin_root.inline_providers[idx].items.clear()
             st.live.plugin_root.inline_providers[idx].loading = false
+            st.live.plugin_root.inline_providers[idx].yield_pending = false
+            st.live.plugin_root.inline_providers[idx].next_timer_ms = .None
             st.live.plugin_root.inline_providers[idx].trapped = true
         }
         return ()
@@ -379,6 +367,8 @@ priv fn app_plugin_inline_put_back(
     if query_done is .Some(q) {
         st.live.plugin_root.inline_providers[idx].last_query = q.clone()
     }
+    if want_yield { st.live.plugin_root.inline_providers[idx].yield_pending = true }
+    st.live.plugin_root.inline_providers[idx].next_timer_ms = inst.next_timer_ms()
     st.live.plugin_root.inline_providers[idx].req_map = move req_map
     st.live.plugin_root.inline_providers[idx].inst = .Some(move inst)
 }
@@ -407,6 +397,7 @@ priv fn app_plugin_inline_query_one(
     let taken = std.mem.replace(mut st.live.plugin_root.inline_providers[idx].inst, Option<plugin.host.PluginInstance>.None)
     let instance_id = st.live.plugin_root.inline_providers[idx].instance_id
     let want_hide = false
+    let want_yield = false
     let inst: plugin.host.PluginInstance = match taken {
         .Some(existing) => existing
         .None => {
@@ -419,10 +410,11 @@ priv fn app_plugin_inline_query_one(
                 return ()
             }
             let ctx = PluginRootEffectCtx { slug: slug.clone(), title: title.clone(), instance_id, grants: grants.clone() }
-            let (init_ok, init_hide) = plugin_root_drain_outcome(mut st, host, ctx, mut fresh, mut req_map, init_out, now_ns, 0)
+            let (init_ok, init_hide, init_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut fresh, mut req_map, init_out, now_ns, 0)
             if init_hide { want_hide = true }
+            if init_yield { want_yield = true }
             if !init_ok {
-                app_plugin_inline_put_back(mut st, host, idx, instance_id, slug, false, move fresh, move req_map, .None, .None)
+                app_plugin_inline_put_back(mut st, host, idx, instance_id, slug, false, move fresh, move req_map, .None, .None, false)
                 if want_hide && st.visible { app_hide(mut st, host) }
                 return ()
             }
@@ -434,9 +426,10 @@ priv fn app_plugin_inline_query_one(
     let ok = true
     match inst.send_event(.Query { text: query.clone(), composing: false }, turn) {
         .Ok(out) => {
-            let (ev_ok, ev_hide) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
+            let (ev_ok, ev_hide, ev_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
             ok = ev_ok
             if ev_hide { want_hide = true }
+            if ev_yield { want_yield = true }
         }
         .Err(_) => ok = false
     }
@@ -449,12 +442,39 @@ priv fn app_plugin_inline_query_one(
     } else {
         .None
     }
-    app_plugin_inline_put_back(mut st, host, idx, instance_id, slug, ok, move inst, move req_map, rendered, .Some(query.clone()))
+    app_plugin_inline_put_back(mut st, host, idx, instance_id, slug, ok, move inst, move req_map, rendered, .Some(query.clone()), want_yield)
     if want_hide && st.visible { app_hide(mut st, host) }
 }
 
-/// Run due debounced inline Root queries.
+priv fn app_plugin_inline_tick_providers(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let mono_ms = now_ns / 1_000_000
+    let count = st.live.plugin_root.inline_providers.len()
+    for i: u64 in 0..count {
+        if !st.visible || !(st.mode is ViewMode.Root) || i >= st.live.plugin_root.inline_providers.len() { return () }
+        if st.live.plugin_root.inline_providers[i].trapped || st.live.plugin_root.inline_providers[i].inst is .None { continue }
+        let instance_id = st.live.plugin_root.inline_providers[i].instance_id
+        if st.live.plugin_root.inline_providers[i].yield_pending {
+            st.live.plugin_root.inline_providers[i].yield_pending = false
+            app_plugin_inline_send_event(mut st, host, i, .Continue, now_ns, false)
+        }
+        let fired: u64 = 0
+        while fired < plugin.host.MAX_ACTIVE_TIMERS && st.visible && st.mode is ViewMode.Root {
+            if i >= st.live.plugin_root.inline_providers.len() || st.live.plugin_root.inline_providers[i].instance_id != instance_id || st.live.plugin_root.inline_providers[i].trapped { break () }
+            let .Some(due_ms) = st.live.plugin_root.inline_providers[i].next_timer_ms else { break () }
+            if mono_ms < due_ms { break () }
+            let (popped, next) = plugin_pop_due_timer(mut st.live.plugin_root.inline_providers[i].inst, mono_ms)
+            st.live.plugin_root.inline_providers[i].next_timer_ms = next
+            let .Some((id, dt_ms)) = popped else { break () }
+            fired += 1
+            app_plugin_inline_send_event(mut st, host, i, .Tick { id, now_ms: now_epoch_s() * 1000, mono_ms, dt_ms }, now_ns, false)
+        }
+    }
+}
+
+/// Drain pending inline yields/timers, then run due debounced inline Root queries.
 priv fn app_plugin_root_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.visible || !(st.mode is ViewMode.Root) { return () }
+    app_plugin_inline_tick_providers(mut st, host, now_ns)
     if !st.visible || !(st.mode is ViewMode.Root) { return () }
     let due = st.live.plugin_root.inline_due_ns
     if due == 0 || now_ns < due { return () }
@@ -497,13 +517,15 @@ priv fn app_plugin_inline_send_event(
     let turn = plugin_make_turn(st, host, grants, now_ns)
     let ok = true
     let want_hide = false
+    let want_yield = false
     let dirty = false
     match inst.send_event(event, turn) {
         .Ok(out) => {
             dirty = out.dirty
-            let (ev_ok, ev_hide) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
+            let (ev_ok, ev_hide, ev_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
             ok = ev_ok
             want_hide = ev_hide
+            want_yield = ev_yield
         }
         .Err(_) => ok = false
     }
@@ -517,10 +539,10 @@ priv fn app_plugin_inline_send_event(
         .None
     }
     let did_render = rendered is .Some
-    app_plugin_inline_put_back(mut st, host, idx, instance_id, slug, ok, move inst, move req_map, rendered, .None)
+    app_plugin_inline_put_back(mut st, host, idx, instance_id, slug, ok, move inst, move req_map, rendered, .None, want_yield)
     if want_hide && st.visible {
         app_hide(mut st, host)
-    } else if did_render && st.visible && st.mode is ViewMode.Root {
+    } else if (did_render || !ok) && st.visible && st.mode is ViewMode.Root {
         app_plugin_root_rebuild_preserving_sel(mut st, host)
     }
 }
@@ -718,7 +740,7 @@ priv fn app_plugin_refresh_widgets(
         }
         let req_map: Vec<(u64, u64)> = []
         let ctx = PluginRootEffectCtx { slug: slug.clone(), title, instance_id, grants }
-        let (ok, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, outcome, now_ns, 0)
+        let (ok, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, outcome, now_ns, 0)
         if app_plugin_widget_finish_turn(mut st, host, i, instance_id, slug, ok, move inst, move req_map) {
             changed = true
         }
@@ -743,23 +765,6 @@ priv fn app_plugin_activate_widget(
     }
 }
 
-/// Launch the command `uri` with an argument that the plugin chose; false when it may not start.
-/// Only sandboxed commands start: a sibling `argv`, `applescript` or `url` command would run that
-/// argument outside the sandbox.
-priv fn app_launch_plugin_target(
-    mut st: LauncherState,
-    mut vs: LauncherViewState,
-    host: HostHandle,
-    uri: str,
-    arg: str,
-    now_ns: u64,
-) -> bool needs { AppServices, std.sys.Clock } {
-    if !OverrideStore.ext_allows(st.overrides, uri) { return false }
-    let cmd = st.catalog.exts.find_uri(uri) ?? return false
-    if !(cmd.exec is .Wasm { .. }) { return false }
-    app_launch_ext_cmd(mut st, mut vs, host, cmd, arg, now_ns)
-    true
-}
 
 /// Deliver `event` to the running refresh of widget `idx`, then redraw or close it.
 priv fn app_plugin_widget_send_event(
@@ -783,7 +788,7 @@ priv fn app_plugin_widget_send_event(
     let ctx = PluginRootEffectCtx { slug: slug.clone(), title, instance_id, grants }
     let ok = match inst.send_event(event, turn) {
         .Ok(out) => {
-            let (ev_ok, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
+            let (ev_ok, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
             ev_ok
         }
         .Err(_) => false

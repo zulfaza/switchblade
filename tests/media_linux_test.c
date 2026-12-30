@@ -577,6 +577,112 @@ static void test_empty_artist_array(void) {
     rmdir(tmp);
 }
 
+static void test_dispatch_timeout_no_busctl_fallback(void) {
+    char tmp[] = "/tmp/sb-media-to-XXXXXX";
+    CHECK(mkdtemp(tmp) != NULL);
+    char pctl[512], bctl[512], logp[512], modep[512];
+    snprintf(pctl, sizeof(pctl), "%s/playerctl", tmp);
+    snprintf(bctl, sizeof(bctl), "%s/busctl", tmp);
+    snprintf(logp, sizeof(logp), "%s/calls.log", tmp);
+    snprintf(modep, sizeof(modep), "%s/mode", tmp);
+
+    char body[1024];
+    snprintf(body, sizeof(body),
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--all-players\" ]; then\n"
+        "  printf 'Playing\\037slowplayer\\037slowplayer\\037Track 1\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "printf 'playerctl:%%s\\n' \"$*\" >> '%s'\n"
+        "mode=$(/bin/cat '%s')\n"
+        "case \"$mode\" in\n"
+        "  slow) /bin/sleep 0.6; exit 0 ;;\n"
+        "  fail) exit 1 ;;\n"
+        "  ok)   exit 0 ;;\n"
+        "esac\n", logp, modep);
+    write_exec_file(pctl, body);
+
+    snprintf(body, sizeof(body),
+        "#!/bin/sh\n"
+        "if [ \"$2\" = \"list\" ]; then\n"
+        "  printf 'org.mpris.MediaPlayer2.slowplayer 1 slow u :1.1\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$2\" = \"get-property\" ]; then\n"
+        "  case \"$6\" in\n"
+        "    PlaybackStatus) printf 's \"Playing\"\\n' ;;\n"
+        "    Metadata) printf 'a{sv} 1 \"xesam:title\" s \"Track 1\"\\n' ;;\n"
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"$2\" = \"call\" ]; then\n"
+        "  printf 'busctl:%%s\\n' \"$6\" >> '%s'\n"
+        "  exit 0\n"
+        "fi\n", logp);
+    write_exec_file(bctl, body);
+
+    const char *p = getenv("PATH");
+    char *orig_path = strdup(p ? p : "/usr/bin:/bin");
+    CHECK(orig_path != NULL);
+    CHECK(setenv("PATH", tmp, 1) == 0);
+
+    char buf[512];
+    FILE *f;
+    size_t n;
+
+    // 1. Slow playerctl (>250 ms) times out: must NOT resend via busctl (#846).
+    write_exec_file(modep, "slow");
+    unlink(logp);
+    CHECK(!media_dispatch_command(4u, "")); // Next
+    CHECK(!media_dispatch_command(1u, "")); // PlayPause
+    f = fopen(logp, "r");
+    CHECK(f != NULL);
+    n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    CHECK_STR(buf, "playerctl:--player=slowplayer next\nplayerctl:--player=slowplayer play-pause\n");
+
+    // 2. Fast failing playerctl (exit 1) still falls back to busctl once.
+    write_exec_file(modep, "fail");
+    unlink(logp);
+    CHECK(media_dispatch_command(4u, ""));
+    f = fopen(logp, "r");
+    CHECK(f != NULL);
+    n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    CHECK_STR(buf, "playerctl:--player=slowplayer next\nbusctl:Next\n");
+
+    // 3. Fast succeeding playerctl (exit 0) does not invoke busctl.
+    write_exec_file(modep, "ok");
+    unlink(logp);
+    CHECK(media_dispatch_command(4u, ""));
+    f = fopen(logp, "r");
+    CHECK(f != NULL);
+    n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    CHECK_STR(buf, "playerctl:--player=slowplayer next\n");
+
+    // 4. Missing playerctl uses busctl once.
+    unlink(pctl);
+    unlink(logp);
+    CHECK(media_dispatch_command(4u, ""));
+    f = fopen(logp, "r");
+    CHECK(f != NULL);
+    n = fread(buf, 1, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    CHECK_STR(buf, "busctl:Next\n");
+
+    CHECK(setenv("PATH", orig_path, 1) == 0);
+    free(orig_path);
+    unlink(logp);
+    unlink(modep);
+    unlink(bctl);
+    rmdir(tmp);
+}
+
 int main(void) {
     test_octal_utf8();
     test_c_escapes_and_literals();
@@ -585,6 +691,7 @@ int main(void) {
     test_empty_artist_array();
     test_playback_rate();
     test_playerctl_multi_instance();
+    test_dispatch_timeout_no_busctl_fallback();
     printf("media_linux_test: PASS\n");
     return 0;
 }

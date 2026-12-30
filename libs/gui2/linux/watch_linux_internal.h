@@ -21,7 +21,9 @@
 #define WL_WATCH_DEPTH          6      /* deepest directory watched; its children are depth 7 */
 #define WL_APP_WATCH_DEPTH      8      /* matches OS_LIN_APP_SCAN_MAX_DEPTH */
 #define WL_ENT_CAP              (WL_MAX_FILE_WATCHES + WL_MAX_APP_SUB_WATCHES + 64)
-#define WL_WD_MAP_CAP        65536
+#define WL_WD_MAP_CAP        8192      /* open-addressed wd -> ents index hash table */
+_Static_assert((WL_WD_MAP_CAP & (WL_WD_MAP_CAP - 1)) == 0 && WL_WD_MAP_CAP >= WL_ENT_CAP * 2,
+               "WL_WD_MAP_CAP must be a power of two at least twice WL_ENT_CAP");
 #define WL_APPS_TSV_CAP      (256u * 1024u)
 #define WL_FILES_TSV_CAP     (128u * 1024u)
 #define WL_PENDING_CAP       (64u * 1024u)
@@ -105,3 +107,4 @@ bool sb_watch_set_roots(LinuxWatch *w, const uint8_t *custom_root, uint64_t root
 void sb_watch_free_roots(LinuxWatch *w);
 void sb_watch_walk_root(LinuxWatch *w);
 void sb_watch_read_events(LinuxWatch *w);
+int  sb_watch_wd_find(const LinuxWatch *w, int wd);

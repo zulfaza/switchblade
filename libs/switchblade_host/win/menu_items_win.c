@@ -46,6 +46,7 @@
 #include <wchar.h>
 
 #include "switchblade_abi.h"
+#include "menu_items_win_core.h"
 
 // libs/ui/win/shell_win.c queues a HostEvent for the Blood event loop.
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
@@ -55,7 +56,6 @@ extern DWORD switchblade_win_effective_pid(HWND hwnd);
 
 #define MI_MAX_BYTES         (256u * 1024u)
 #define MI_MAX_ITEMS         1024u
-#define MI_MAX_DEPTH         6u
 #define MI_MAX_CHILDREN      512u
 #define MI_MAX_WALK_NODES    4096u
 #define MI_MAX_PRESS_NODES   4096u
@@ -473,7 +473,7 @@ static void mi_walk_item(MiWalk *w, IUIAutomationElement *item, unsigned depth, 
                 w->truncated = 1;
                 break;
             }
-            mi_walk_item(w, kids.v[i], depth + 1u, (unsigned)i);
+            mi_walk_item(w, kids.v[i], mi_child_depth(depth), (unsigned)i);
         }
     } else if (kids.n == 0u) {
         unsigned flags = (mi_element_enabled(item) ? 1u : 0u) | (mi_checked(item) ? 2u : 0u);
@@ -663,7 +663,7 @@ static int mi_native_enumerate(HWND hwnd, MiWalk *w) {
     mbi.cbSize = sizeof(mbi);
     if (!GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi) || !mbi.hMenu) return 0;
     if (GetMenuItemCount(mbi.hMenu) <= 0) return 0;
-    return mi_native_walk_level(w, mbi.hMenu, 0u) > 0 ? 1 : 0;
+    return mi_native_walk_level(w, mbi.hMenu, mi_top_level_depth()) > 0 ? 1 : 0;
 }
 
 static int mi_native_find_unique(MiWalk *w, HMENU menu, const char *title, int *pos_out) {
@@ -952,8 +952,8 @@ static int mi_msaa_walk_bar(MiWalk *w, IAccessible *bar) {
         memset(&kids, 0, sizeof(kids));
         mi_acc_collect(w, it->popup, &kids, 0);
         if (kids.n > 0u) {
-            mi_sb_addf(w->out, "P\t0\t%zu\t%s\n", i, it->name);
-            mi_msaa_walk_level(w, &kids, 1u);
+            mi_sb_addf(w->out, "P\t%u\t%zu\t%s\n", mi_top_level_depth(), i, it->name);
+            mi_msaa_walk_level(w, &kids, mi_child_depth(mi_top_level_depth()));
         }
         mi_acc_items_free(&kids);
     }
@@ -1152,7 +1152,7 @@ static size_t mi_enumerate(uint64_t seq, HWND target, DWORD pid, unsigned max_de
                             w.truncated = 1;
                             break;
                         }
-                        mi_walk_item(&w, top.v[i], 1u, (unsigned)i);
+                        mi_walk_item(&w, top.v[i], mi_top_level_depth(), (unsigned)i);
                     }
                     mi_elems_free(&top);
                     mi_elems_free(&bars);

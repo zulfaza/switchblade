@@ -132,13 +132,18 @@ priv fn ascii_masks(lower: str) -> (u64, u64) {
     (m, bi)
 }
 
-/// Lowercase a file name, copying it unchanged when it holds no ASCII capital and no non-ASCII byte.
+/// Lowercase and NFC-normalize a search key, copying plain lowercase ASCII unchanged.
 priv fn idx_lower(name: str) -> str {
-    let plain = for i: u64 in 0..name.len() {
+    let has_upper = false
+    let has_non_ascii = for i: u64 in 0..name.len() {
         let b = name.byte(i)
-        if b >= 128 || std.text.is_ascii_upper(b) { break false }
-    } else { true }
-    if plain { name.clone() } else { std.text.lower(name) }
+        if b >= 128 { break true }
+        if std.text.is_ascii_upper(b) { has_upper = true }
+    } else { false }
+    if !has_non_ascii {
+        return if has_upper { std.text.ascii_lower_str(name) } else { name.clone() }
+    }
+    if nfc_needs_work(name) { std.text.lower(unicode_nfc(name)) } else { std.text.lower(name) }
 }
 
 priv fn extract_ext(name_lower: str) -> str {
@@ -387,7 +392,7 @@ priv fn idx_masks_for(entry: FileEntry, raw_lower: str, dir_mask: u64, dir_bigra
         nb: nb,
         pm: dir_mask | raw_mask | SLASH_MASK_BIT,
         pb: dir_bigrams | raw_bi | join_bi,
-        ws: compute_word_starts(entry.name),
+        ws: if entry.name.len() == entry.name_lower.len() { compute_word_starts(entry.name) } else { compute_word_starts(entry.name_lower) },
         fb: if entry.name_lower.len() > 0 { entry.name_lower.byte(0) } else { 0 },
     }
 }
@@ -511,28 +516,34 @@ priv fn idx_put_capped(mut idx: SearchIndex, entry: FileEntry, m: SlotMasks, cap
     }
 }
 
+priv fn idx_remove_descendants(mut idx: SearchIndex, abs_path: str) -> bool {
+    let has_sep = is_path_sep(abs_path.byte(abs_path.len() - 1))
+    let prefix = if has_sep { abs_path.clone() } else { "$abs_path/" }
+    let prefix_bs = if has_sep { abs_path.clone() } else { "$abs_path\\" }
+    let removed = false
+    let n = idx.entries.len()
+    for j: u64 in 0..n {
+        if idx.entries[j].path.len() > 0 && (idx.entries[j].path.starts_with(prefix) || idx.entries[j].path.starts_with(prefix_bs)) {
+            idx_clear_slot(mut idx, j)
+            idx.free_slots.push(j.to_u32())
+            removed = true
+        }
+    }
+    removed
+}
+
 pub fn SearchIndex.remove_path(mut idx: SearchIndex, abs_path: str) -> bool {
-    let target = abs_path.clone()
-    if idx.paths.lookup(target) is .Some(raw) {
+    if abs_path.len() == 0 { return false }
+    if idx.paths.lookup_str(abs_path) is .Some(raw) {
         let i = raw.to_u64()
         let was_dir = idx.entries[i].kind is EntryKind.Dir
         idx_clear_slot(mut idx, i)
         idx.free_slots.push(i.to_u32())
-        if was_dir {
-            let has_sep = abs_path.len() > 0 && is_path_sep(abs_path.byte(abs_path.len() - 1))
-            let prefix = if has_sep { abs_path.clone() } else { "$abs_path/" }
-            let prefix_bs = if has_sep { abs_path.clone() } else { "$abs_path\\" }
-            let n = idx.entries.len()
-            for j: u64 in 0..n {
-                if idx.entries[j].path.len() > 0 && (idx.entries[j].path.starts_with(prefix) || idx.entries[j].path.starts_with(prefix_bs)) {
-                    idx_clear_slot(mut idx, j)
-                    idx.free_slots.push(j.to_u32())
-                }
-            }
-        }
+        if was_dir { let _ = idx_remove_descendants(mut idx, abs_path) }
         true
     } else {
-        false
+        // A folder hidden by a basename ignore pattern is absent from paths while its children stay indexed.
+        idx_remove_descendants(mut idx, abs_path)
     }
 }
 
@@ -570,7 +581,7 @@ pub fn SearchIndex.from_entries(entries: Vec<FileEntry>) -> SearchIndex {
             nb: nb,
             pm: pm,
             pb: pb,
-            ws: compute_word_starts(e.name),
+            ws: if e.name.len() == e.name_lower.len() { compute_word_starts(e.name) } else { compute_word_starts(e.name_lower) },
             fb: if e.name_lower.len() > 0 { e.name_lower.byte(0) } else { 0 },
         })
         idx.paths.insert(e.path.clone(), idx.entries.len().to_u32())

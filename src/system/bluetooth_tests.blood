@@ -434,3 +434,104 @@ test "Bluetooth leaves no phantom slot on empty rows and scales the fill for eac
         assert low_w > 0.0 && high_w > 5.0 * low_w
     } else { assert false }
 }
+
+priv layer Devices.BluetoothRecorder: Devices needs { WindowsSimControl } {
+    fn audio_read() -> str { "" }
+    fn audio_set_default(id: AudioDeviceId, direction: AudioDirection) -> bool { let _ = id; let _ = direction; true }
+    fn audio_set_volume(pct: u32) -> bool { let _ = pct; true }
+    fn audio_set_mute(muted: bool) -> bool { let _ = muted; true }
+    fn media_request(host: HostHandle, art_dir: str) -> bool { let _ = host; let _ = art_dir; false }
+    fn media_read(host: HostHandle) -> str { let _ = host; "" }
+    fn media_command(host: HostHandle, cmd: u64) -> MediaDelivery { let _ = host; let _ = cmd; MediaDelivery.Rejected }
+    fn bluetooth_request(host: HostHandle, ask_perm: bool) -> bool { let _ = host; let _ = ask_perm; true }
+    fn bluetooth_read(host: HostHandle) -> str { let _ = host; WindowsSimControl.get_windows_tsv() }
+    fn bluetooth_connect(host: HostHandle, addr48: u64) -> bool { let _ = host; WindowsSimControl.record_op("connect:${bluetooth_format_addr12(addr48)}") }
+    fn bluetooth_disconnect(host: HostHandle, addr48: u64) -> bool { let _ = host; WindowsSimControl.record_op("disconnect:${bluetooth_format_addr12(addr48)}") }
+    fn camera_start(host: HostHandle) -> CameraStatus { let _ = host; CameraStatus.Live }
+    fn camera_request_permission(host: HostHandle) { let _ = host }
+    fn camera_open_settings() { () }
+    fn camera_stop(host: HostHandle) { let _ = host }
+    fn camera_switch(host: HostHandle) -> CameraStatus { let _ = host; CameraStatus.Live }
+    fn camera_select(host: HostHandle, index: u64) -> CameraStatus { let _ = host; let _ = index; CameraStatus.Live }
+    fn camera_devices(host: HostHandle) -> Vec<str> { let _ = host; [] }
+    fn camera_status(host: HostHandle) -> (CameraStatus, str) { let _ = host; (CameraStatus.Live, "") }
+    fn camera_snap(host: HostHandle, save_dir: str) -> Option<str> { let _ = host; let _ = save_dir; .None }
+    fn camera_scan_read(host: HostHandle) -> str { let _ = host; "" }
+    fn camera_frame_size(host: HostHandle) -> (u32, u32) { let _ = host; (1280, 720) }
+}
+
+test "Bluetooth refresh closes a stale Actions menu when state changes or device leaves" {
+    provide { std.sys.Host, WindowsSimStore, AppTest } {
+        provide { Devices.BluetoothRecorder, Clipboard.None } {
+            let host = HostHandle { raw: 0 }
+            let keyboard = "BT\t021122334402\tKeyboard\tkeyboard\t1\t64\t-\t-\t-\t1764590200\n"
+            let mouse = "BT\t021122334403\tMouse\tmouse\t1\t80\t-\t-\t-\t1764590300\n"
+            let off = "BT\t021122334404\tHeadphones\theadphones\t0\t-\t-\t-\t-\t1764586000\n"
+            let on = "BT\t021122334404\tHeadphones\theadphones\t1\t-\t-\t-\t-\t1764586000\n"
+
+            // 0: Return (connecting) -> ⌘K -> connects; 1: ⌘K -> connects; 2: ⌘K -> removed; 3: ⌘K -> moves row.
+            for case: u64 in 0..4 {
+                WindowsSimControl.set_windows_tsv("BT_V1\nSTATUS\tready\n$keyboard$off")
+                let st = test_launcher(ViewMode.Bluetooth, false)
+                let vs = LauncherViewState.new()
+                st.platform = Platform.MacOS
+                st.visible = true
+                app_bluetooth_refresh(mut st, host, false)
+                app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 90)
+                if case == 0 { app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100) }
+                app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 200)
+                assert st.overlay.actions.open
+                let ops_before = WindowsSimControl.ops().len()
+                WindowsSimControl.set_windows_tsv(match case {
+                    0 => "BT_V1\nSTATUS\tready\n$keyboard$on"
+                    1 => "BT_V1\nSTATUS\tready\n$keyboard$on"
+                    2 => "BT_V1\nSTATUS\tready\n$keyboard"
+                    _ => "BT_V1\nSTATUS\tready\n$keyboard$mouse$off"
+                })
+                app_bluetooth_on_ready(mut st, host, 1002)
+                if case < 3 {
+                    assert !st.overlay.actions.open
+                    assert st.rt.stale_actions_in_batch
+                    assert WindowsSimControl.ops().len() == ops_before
+                    if case == 2 { assert st.selected == 0 }
+                } else {
+                    assert st.overlay.actions.open
+                    assert !st.rt.stale_actions_in_batch
+                    let item = if ActionsMenuState.selected_action(st.overlay.actions) is .Some(a) { a.title.clone() } else { "" }
+                    assert item == "Connect"
+                    app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 300)
+                    let ops = WindowsSimControl.ops()
+                    assert ops.len() == ops_before + 1
+                    assert ops[ops.len() - 1] == "connect:021122334404"
+                    assert st.overlay.toast == "Connecting Headphones…"
+                }
+            }
+
+            // Connected -> disconnected also closes an open "Disconnect" menu.
+            WindowsSimControl.set_windows_tsv("BT_V1\nSTATUS\tready\n$on")
+            let st_disc = test_launcher(ViewMode.Bluetooth, false)
+            let vs_disc = LauncherViewState.new()
+            st_disc.platform = Platform.MacOS
+            st_disc.visible = true
+            app_bluetooth_refresh(mut st_disc, host, false)
+            app_handle_key(mut st_disc, mut vs_disc, host, 'k', MOD_CMD, 200)
+            assert st_disc.overlay.actions.open
+            WindowsSimControl.set_windows_tsv("BT_V1\nSTATUS\tready\n$off")
+            app_bluetooth_on_ready(mut st_disc, host, 1003)
+            assert !st_disc.overlay.actions.open && st_disc.rt.stale_actions_in_batch
+
+            // Empty -> populated closes an open menu built without a selected device.
+            WindowsSimControl.set_windows_tsv("BT_V1\nSTATUS\tready\n")
+            let st_empty = test_launcher(ViewMode.Bluetooth, false)
+            let vs_empty = LauncherViewState.new()
+            st_empty.platform = Platform.MacOS
+            st_empty.visible = true
+            app_bluetooth_refresh(mut st_empty, host, false)
+            app_handle_key(mut st_empty, mut vs_empty, host, 'k', MOD_CMD, 200)
+            assert st_empty.overlay.actions.open
+            WindowsSimControl.set_windows_tsv("BT_V1\nSTATUS\tready\n$keyboard")
+            app_bluetooth_on_ready(mut st_empty, host, 1004)
+            assert !st_empty.overlay.actions.open && st_empty.rt.stale_actions_in_batch
+        }
+    }
+}

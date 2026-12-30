@@ -1,0 +1,151 @@
+/// Regression tests for shared Markdown fence matching, indentation stripping, and inline code
+/// precedence inside Chat answers.
+namespace switchblade
+
+priv fn cmd_t_answer(md: str) -> ChatState {
+    let st = ChatState.new(1)
+    let _ = ChatState.begin_turn(mut st, "q", 1000)
+    let _ = ChatState.apply_batch(mut st, [OcEvent.TextEnded { msg_id: "m", ordinal: 0, text: md.clone() }, OcEvent.Idle], 2000)
+    st
+}
+
+priv fn cmd_t_chips(st: ChatState) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in st.lines {
+        if line.is_user_header { continue }
+        for sp in line.spans {
+            if sp.is_code_chip { out.push(sp.text.clone()) }
+        }
+    }
+    out
+}
+
+test "a longer backtick fence keeps inner fences and strips extra backticks from the label" {
+    let answer = "````markdown\n# Tool\n\n```sh\nnpm i\n```\n\nDone\n````"
+    let st = cmd_t_answer(answer)
+    assert st.fences.len() == 1
+    assert st.fences[0].lang == "markdown"
+    assert ChatState.fence_code(st, 0) == "# Tool\n\n```sh\nnpm i\n```\n\nDone"
+
+    // A closing fence may be longer than the opener and carry trailing spaces or tabs.
+    let longer = cmd_t_answer("```txt\nhi\n`````  \t\nafter")
+    assert longer.fences.len() == 1
+    assert ChatState.fence_code(longer, 0) == "hi"
+}
+
+test "fence lines with info strings, mismatched delimiters, or 4-space indent do not close a block" {
+    let with_lang = cmd_t_answer("```md\n```js\nx\n```")
+    assert with_lang.fences.len() == 1
+    assert ChatState.fence_code(with_lang, 0) == "```js\nx"
+
+    let tilde_outer = cmd_t_answer("~~~markdown\n```sh\necho ok\n```\n~~~")
+    assert tilde_outer.fences.len() == 1
+    assert tilde_outer.fences[0].lang == "markdown"
+    assert ChatState.fence_code(tilde_outer, 0) == "```sh\necho ok\n```"
+
+    let tick_outer = cmd_t_answer("```markdown\n~~~\ninner\n~~~\n```")
+    assert tick_outer.fences.len() == 1
+    assert ChatState.fence_code(tick_outer, 0) == "~~~\ninner\n~~~"
+
+    let indented_inner = cmd_t_answer("```md\n    ```\nstill code\n```")
+    assert indented_inner.fences.len() == 1
+    assert ChatState.fence_code(indented_inner, 0) == "    ```\nstill code"
+
+    // Two separate three-backtick blocks remain two blocks.
+    let two = cmd_t_answer("```sh\na\n```\n\n```sh\nb\n```")
+    assert two.fences.len() == 2
+    assert ChatState.fence_code(two, 0) == "a"
+    assert ChatState.fence_code(two, 1) == "b"
+
+    // A single-line triple-backtick code span does not open a fenced block.
+    let inline_triple = cmd_t_answer("```foo```")
+    assert inline_triple.fences.len() == 0
+    assert cmd_t_chips(inline_triple) == ["foo"]
+}
+
+test "code blocks inside lists strip up to the opening fence indentation" {
+    let plain = cmd_t_answer("Create it:\n\n```python\ndef f():\n    return 1\n```")
+    assert ChatState.fence_code(plain, 0) == "def f():\n    return 1"
+
+    let numbered = cmd_t_answer("1. Create it:\n\n   ```python\n   def f():\n       return 1\n   ```\n\n2. Run it")
+    assert numbered.fences.len() == 1
+    assert ChatState.fence_code(numbered, 0) == "def f():\n    return 1"
+    // Rendered code lines also drop the list's leading spaces.
+    let first_code: str = ""
+    for line in numbered.lines {
+        if line.in_fence && !line.is_fence_header && first_code.len() == 0 {
+            for sp in line.spans { first_code.push(sp.text) }
+        }
+    }
+    assert first_code == "def f():"
+
+    let nested = cmd_t_answer("- Create it:\n  - Here:\n\n    ```yaml\n    a:\n      b: 1\n    ```")
+    assert ChatState.fence_code(nested, 0) == "a:\n  b: 1"
+
+    // Shorter lines, blank lines, and code-level tabs stay accurate.
+    let mixed = cmd_t_answer("1. Go:\n\n   ```go\n   func f() {\n   \treturn\n\n  x\n   ```")
+    assert ChatState.fence_code(mixed, 0) == "func f() {\n\treturn\n\nx"
+
+    // A tab-indented fence strips its leading tab and keeps inner tabs.
+    let tabbed = cmd_t_answer("\t```sh\n\techo 1\n\t\techo 2\n\t```")
+    assert ChatState.fence_code(tabbed, 0) == "echo 1\n\techo 2"
+}
+
+test "inline code inside bold or italic keeps its code chip and hides stars from emphasis" {
+    let bold_code = cmd_t_answer("**`npm install`** adds it")
+    assert cmd_t_chips(bold_code) == ["npm install"]
+
+    let runs_kw = md_inline_runs("**Use `f(**kw)` here** ok", false)
+    assert runs_kw == [
+        MdRun { text: "Use ", style: MdStyle.Strong },
+        MdRun { text: "f(**kw)", style: MdStyle.Code },
+        MdRun { text: " here", style: MdStyle.Strong },
+        MdRun { text: " ok", style: MdStyle.Plain },
+    ]
+
+    let runs_mul = md_inline_runs("Multiply 2*3 with `a*b`", false)
+    assert runs_mul == [
+        MdRun { text: "Multiply 2*3 with ", style: MdStyle.Plain },
+        MdRun { text: "a*b", style: MdStyle.Code },
+    ]
+
+    let runs_em = md_inline_runs("*use `a*b` now*", false)
+    assert runs_em == [
+        MdRun { text: "use ", style: MdStyle.Emphasis },
+        MdRun { text: "a*b", style: MdStyle.Code },
+        MdRun { text: " now", style: MdStyle.Emphasis },
+    ]
+
+    // Unclosed backtick stays literal and does not break surrounding bold; multi-backtick spans match exact length.
+    assert md_inline_runs("**a ` b**", false) == [
+        MdRun { text: "a ` b", style: MdStyle.Strong },
+    ]
+    assert md_inline_runs("`` `x` `` and ``y`", false) == [
+        MdRun { text: "`x`", style: MdStyle.Code },
+        MdRun { text: " and ``y`", style: MdStyle.Plain },
+    ]
+    assert md_inline_runs("**a `b** c`", false) == [
+        MdRun { text: "**a ", style: MdStyle.Plain },
+        MdRun { text: "b** c", style: MdStyle.Code },
+    ]
+
+    // Spaces-only code spans keep their spaces, and `2 * 3 * 4` stays literal.
+    assert md_inline_runs("`  ` and 2 * 3 * 4", false) == [
+        MdRun { text: "  ", style: MdStyle.Code },
+        MdRun { text: " and 2 * 3 * 4", style: MdStyle.Plain },
+    ]
+
+    // Code spans inside bold do not turn URLs into links when links are enabled.
+    assert md_inline_runs("**`https://example.org` and [docs](https://example.org)**", true) == [
+        MdRun { text: "https://example.org", style: MdStyle.Code },
+        MdRun { text: " and ", style: MdStyle.Strong },
+        MdRun { text: "docs", style: MdStyle.Strong, url: "https://example.org" },
+    ]
+
+    // UTF-8 text around stars and code spans does not split multi-byte scalars.
+    assert md_inline_runs("**é界 `a**b` café**", false) == [
+        MdRun { text: "é界 ", style: MdStyle.Strong },
+        MdRun { text: "a**b", style: MdStyle.Code },
+        MdRun { text: " café", style: MdStyle.Strong },
+    ]
+}

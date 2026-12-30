@@ -88,5 +88,27 @@ int main(void) {
     assert(panel_move_is_drag(YES, YES, displays, displays) && panel_move_is_drag(YES, NO, displays, displays));
     assert(panel_move_is_drag(YES, YES, displays, changed) && !panel_move_is_drag(YES, NO, displays, changed));
     assert(!panel_move_is_drag(NO, YES, displays, displays));
+
+    // Pointer-to-screen matching (#851): unflipped AppKit screen coordinates place the
+    // top row at y == NSMaxY(frame), which must belong to that display rather than falling
+    // back to the focused display or spilling onto a display stacked above it.
+    NSRect main_a = NSMakeRect(0, 0, 1440, 900);
+    NSRect side_b = NSMakeRect(1440, -180, 1920, 1080); // tops aligned at y = 900
+    assert(panel_screen_contains_mouse(NSMakePoint(1500, 900), side_b));
+    assert(!panel_screen_contains_mouse(NSMakePoint(1500, 900), main_a));
+    assert(panel_screen_contains_mouse(NSMakePoint(1500, 899), side_b));
+    assert(panel_screen_contains_mouse(NSMakePoint(1500, -179), side_b));
+    assert(!panel_screen_contains_mouse(NSMakePoint(1500, -180), side_b));
+    assert(panel_screen_contains_mouse(NSMakePoint(1440, 900), side_b));
+    assert(!panel_screen_contains_mouse(NSMakePoint(1440, 900), main_a));
+    assert(panel_screen_contains_mouse(NSMakePoint(0, 900), main_a));
+    assert(!panel_screen_contains_mouse(NSMakePoint(3360, 900), side_b));
+
+    NSRect above_b = NSMakeRect(0, 900, 1920, 1080); // stacked above main_a
+    assert(panel_screen_contains_mouse(NSMakePoint(100, 1980), above_b));
+    assert(!panel_screen_contains_mouse(NSMakePoint(100, 1980), main_a));
+    assert(panel_screen_contains_mouse(NSMakePoint(100, 900), main_a));
+    assert(!panel_screen_contains_mouse(NSMakePoint(100, 900), above_b));
+    assert(panel_screen_contains_mouse(NSMakePoint(100, 1), main_a));
     return 0;
 }

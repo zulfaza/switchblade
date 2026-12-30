@@ -534,3 +534,72 @@ test "weather_suggest_net rejects stale generations and cancels independently of
         }
     }
 }
+
+test "MET Norway fallback uses the target city's time zone instead of the host's" {
+    // 2026-12-21T03:00Z is 12:00 noon in Tokyo (UTC+9) and 22:00 on Dec 20 in New York (UTC-5).
+    let now_s = days_from_civil(2026, 12, 21) * DT_DAY_S + 3 * 3600
+    let met = "{\"properties\":{\"timeseries\":["
+    met.push("{\"time\":\"2026-12-21T03:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":9.0}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"cloudy\"},\"details\":{\"precipitation_amount\":0.0}}}},")
+    met.push("{\"time\":\"2026-12-21T04:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":8.0}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"cloudy\"},\"details\":{\"precipitation_amount\":0.0}}}},")
+    met.push("{\"time\":\"2026-12-21T16:00:00Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":3.0}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"lightrain_night\"},\"details\":{\"precipitation_amount\":1.0}}}}")
+    met.push("]}}")
+
+    // Saved coords for Tokyo with no prior cache produce identical output on UTC-5 and UTC+9 hosts.
+    let wx_ny = WeatherNetState { om_cooldown_until: now_s + 600 }
+    let _ = weather_net_begin_place(mut wx_ny, "Tokyo, Japan", 35.6895, 139.6917, "Tokyo, Japan", 0, now_s)
+    let rec_ny = match weather_net_step(mut wx_ny, wx_ny.seq, wx_test_resp(200, met, 0), now_s, -18000) {
+        WxStep.Done { record } => record
+        _ => { assert false; "" }
+    }
+    let wx_tyo = WeatherNetState { om_cooldown_until: now_s + 600 }
+    let _ = weather_net_begin_place(mut wx_tyo, "Tokyo, Japan", 35.6895, 139.6917, "Tokyo, Japan", 0, now_s)
+    let rec_tyo = match weather_net_step(mut wx_tyo, wx_tyo.seq, wx_test_resp(200, met, 0), now_s, 32400) {
+        WxStep.Done { record } => record
+        _ => { assert false; "" }
+    }
+    assert rec_ny == rec_tyo
+    let lines = std.text.split(rec_ny, "\n")
+    let now_cols = std.text.split(lines[0], "\t")
+    // `cloudy` has no day/night suffix; noon in Tokyo must be day (1), not night (0).
+    assert now_cols[5] == "1"
+    let hr0 = std.text.split(lines[1], "\t")
+    assert hr0[1] == "2026-12-21T12:00" && hr0[12] == "32400"
+    let hr2 = std.text.split(lines[3], "\t")
+    assert hr2[1] == "2026-12-22T01:00" && hr2[12] == "32400"
+    assert std.text.starts_with(lines[4], "DAY\t2026-12-21\t")
+    assert std.text.starts_with(lines[5], "DAY\t2026-12-22\t")
+
+    // Geocoded IANA timezone (including DST and aliases) is captured and used on fallback.
+    let summer_s = days_from_civil(2026, 7, 15) * DT_DAY_S + 12 * 3600
+    let wx_geo = WeatherNetState { om_cooldown_until: summer_s + 600 }
+    let _ = weather_net_begin(mut wx_geo, "Burlington", 0, summer_s)
+    let geo_body = "{\"results\":[{\"name\":\"Burlington\",\"admin1\":\"Vermont\",\"country\":\"United States\",\"latitude\":44.4759,\"longitude\":-73.2121,\"timezone\":\"America/New_York\"}]}"
+    let _ = weather_net_step(mut wx_geo, wx_geo.seq, wx_test_resp(200, geo_body, 0), summer_s, 32400)
+    assert wx_geo.tz_name == "America/New_York"
+    assert wx_metno_tz_offset(wx_geo, summer_s, 32400) == -14400
+    assert wx_iana_offset_at("Asia/Kolkata", now_s) == Option<i64>.Some(19800)
+    assert wx_iana_offset_at("Etc/GMT-9", now_s) == Option<i64>.Some(32400)
+    assert wx_iana_offset_at("Etc/GMT+5", now_s) == Option<i64>.Some(-18000)
+
+    // Homonyms are guarded by longitude; unknown cities fall back to mean solar hour, not host TZ.
+    let paris_tx = WeatherNetState { city_arg: "Paris, Texas", label: "Paris, Texas", lat: 33.6609, lon: -95.5555 }
+    assert wx_metno_tz_offset(paris_tx, now_s, 32400) == -21600
+    let portland_me = WeatherNetState { city_arg: "Portland, Maine", label: "Portland, Maine", lat: 43.6591, lon: -70.2568 }
+    assert wx_metno_tz_offset(portland_me, now_s, 32400) == -18000
+    let sapporo = WeatherNetState { city_arg: "Sapporo, Hokkaido", label: "Sapporo, Hokkaido", lat: 43.0618, lon: 141.3545 }
+    assert wx_metno_tz_offset(sapporo, now_s, -18000) == 32400
+
+    // Prior live Open-Meteo offset for the same coordinates is reused (e.g. non-integer zone).
+    let wx_om = WeatherNetState {}
+    let _ = weather_net_begin_place(mut wx_om, "Pokhara", 28.2096, 83.9856, "Pokhara", 0, now_s)
+    let om_ok = "{\"utc_offset_seconds\":20700,\"current\":{\"time\":\"2026-12-21T08:45\",\"temperature_2m\":14.0}}"
+    assert weather_net_step(mut wx_om, wx_om.seq, wx_test_resp(200, om_ok, 0), now_s, -18000) is WxStep.Done { .. }
+    let _ = weather_net_begin_place(mut wx_om, "Pokhara", 28.2096, 83.9856, "Pokhara", 0, now_s + 10)
+    assert wx_metno_tz_offset(wx_om, now_s + 10, -18000) == 20700
+
+    // Current-location (empty city_arg) prefers IP-geo offset, else keeps the host's offset.
+    let ip_loc = wx_parse_ip_geo("{\"success\":true,\"latitude\":35.68,\"longitude\":139.65,\"city\":\"Tokyo\",\"timezone\":{\"id\":\"Asia/Tokyo\",\"offset\":32400}}", true)
+    assert ip_loc is .Some(l) && l.tz_name == "Asia/Tokyo" && l.tz_offset_s == Option<i64>.Some(32400)
+    let auto_local = WeatherNetState { city_arg: "", label: "Local", lat: 40.71, lon: -74.0 }
+    assert wx_metno_tz_offset(auto_local, now_s, -18000) == -18000
+}

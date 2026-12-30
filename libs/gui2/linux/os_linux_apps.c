@@ -67,9 +67,59 @@ static bool linux_is_executable_shebang(const char *p, const struct stat *st) {
     return n == 2 && hdr[0] == '#' && hdr[1] == '!';
 }
 
-// Detached launcher for xdg-open / gio launch that watches up to `watch_ms` (350 ms) for immediate
-// non-zero exit (e.g. exit 3/4 missing MIME handler) while keeping surviving handlers detached with zero zombies.
-static bool linux_spawn_detached_watched(char *const argv[], const char *work_dir, int watch_ms) {
+static bool linux_has_appimage_ext(const char *p) {
+    if (!p) return false;
+    const char *sl = strrchr(p, '/');
+    const char *base = sl ? sl + 1 : p;
+    size_t blen = strlen(base);
+    static const char ext[] = ".appimage";
+    const size_t elen = sizeof(ext) - 1u;
+    if (blen <= elen) return false;
+    const char *tail = base + blen - elen;
+    for (size_t i = 0u; i < elen; i++) {
+        unsigned char c = (unsigned char)tail[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if (c != (unsigned char)ext[i]) return false;
+    }
+    return true;
+}
+
+// Matches an executable regular file ending in .AppImage (ASCII case-insensitive) whose ELF
+// header carries the AppImage Type 1 (AI\x01) or Type 2 (AI\x02) signature at offset 8.
+static bool linux_is_executable_appimage(const char *p, const struct stat *st) {
+    if (!p || !st || !S_ISREG(st->st_mode)) return false;
+    if (!linux_has_appimage_ext(p)) return false;
+    if ((st->st_mode & 0111) == 0 || access(p, X_OK) != 0) return false;
+    int fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || (fst.st_mode & 0111) == 0) {
+        close(fd);
+        return false;
+    }
+    unsigned char hdr[11] = { 0 };
+    size_t got = 0u;
+    while (got < sizeof(hdr)) {
+        ssize_t n = read(fd, hdr + got, sizeof(hdr) - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got < sizeof(hdr)) return false;
+    return hdr[0] == 0x7fu && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
+           hdr[8] == 'A' && hdr[9] == 'I' && (hdr[10] == 0x01u || hdr[10] == 0x02u);
+}
+
+// Detached launcher for xdg-open / gio launch / AppImages that watches up to `watch_ms` (350 ms)
+// for immediate non-zero exit (e.g. missing MIME handler or missing libfuse) while keeping
+// surviving processes detached with zero zombies. When `exact_path` is non-empty, uses execv so
+// PATH is never searched and ENOEXEC never falls back to /bin/sh.
+static bool linux_spawn_detached_watched(const char *exact_path, char *const argv[],
+                                         const char *work_dir, int watch_ms) {
     if (!argv || !argv[0] || !argv[0][0]) return false;
     int status_pipe[2];
     if (pipe2(status_pipe, O_CLOEXEC) != 0) return false;
@@ -122,7 +172,11 @@ static bool linux_spawn_detached_watched(char *const argv[], const char *work_di
                 close(efd);
                 _exit(126);
             }
-            execvp(argv[0], argv);
+            if (exact_path && exact_path[0]) {
+                execv(exact_path, argv);
+            } else {
+                execvp(argv[0], argv);
+            }
             int err = errno ? errno : ENOENT;
             os_lin_write_all_fd(efd, &err, sizeof(err));
             close(efd);
@@ -212,11 +266,11 @@ uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len) {
     if (os_lin_debug_on()) fprintf(stderr, "[switchblade] open_url: %s\n", u);
     if (os_lin_has_cmd("xdg-open")) {
         char *argv[] = { (char *)"xdg-open", u, NULL };
-        return gui2_linux_spawn_detached(argv) ? 1u : 0u;
+        return linux_spawn_detached_watched(NULL, argv, NULL, 350) ? 1u : 0u;
     }
     if (os_lin_has_cmd("gio")) {
         char *argv[] = { (char *)"gio", (char *)"open", u, NULL };
-        return gui2_linux_spawn_detached(argv) ? 1u : 0u;
+        return linux_spawn_detached_watched(NULL, argv, NULL, 350) ? 1u : 0u;
     }
     return 0u;
 }
@@ -231,6 +285,7 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
     char app_name[256] = { 0 };
     int app_name_rank = 0;
     char app_icon[256] = { 0 };
+    int app_icon_rank = 0;
     bool in_terminal = false;
     bool dbus_activatable = false;
     size_t plen = strlen(p);
@@ -259,8 +314,8 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
                 (void)os_lin_unescape_desktop_string(val, work_dir, sizeof(work_dir));
             } else if (os_lin_desktop_pick_localized(key, "Name", val, &loc, &app_name_rank, app_name, sizeof(app_name))) {
                 // Handled by locale precedence.
-            } else if (strcmp(key, "Icon") == 0 && !app_icon[0]) {
-                (void)os_lin_unescape_desktop_string(val, app_icon, sizeof(app_icon));
+            } else if (os_lin_desktop_pick_localized(key, "Icon", val, &loc, &app_icon_rank, app_icon, sizeof(app_icon))) {
+                // Handled by locale precedence.
             } else if (strcmp(key, "Terminal") == 0 && strcmp(val, "true") == 0) {
                 in_terminal = true;
             } else if (strcmp(key, "DBusActivatable") == 0 && strcmp(val, "true") == 0) {
@@ -299,13 +354,13 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
         }
         if (p[0] != '-' && os_lin_has_cmd("gio")) {
             char *gio_argv[] = { (char *)"gio", (char *)"launch", p, NULL };
-            return linux_spawn_detached_watched(gio_argv, work_dir, 350) ? 1u : 0u;
+            return linux_spawn_detached_watched(NULL, gio_argv, work_dir, 350) ? 1u : 0u;
         }
         char dbus_id[256];
         if (dbus_activatable && os_lin_has_cmd("gtk-launch") &&
             os_lin_desktop_path_dbus_id(p, dbus_id, sizeof(dbus_id))) {
             char *gtk_argv[] = { (char *)"gtk-launch", dbus_id, NULL };
-            return linux_spawn_detached_watched(gtk_argv, work_dir, 350) ? 1u : 0u;
+            return linux_spawn_detached_watched(NULL, gtk_argv, work_dir, 350) ? 1u : 0u;
         }
         return 0u;
     }
@@ -320,10 +375,14 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
             char *argv[] = { p, NULL };
             return os_lin_spawn_detached_exec(p, argv, NULL, false, 1u) ? 1u : 0u;
         }
+        if (linux_is_executable_appimage(p, &st)) {
+            char *argv[] = { p, NULL };
+            return linux_spawn_detached_watched(p, argv, NULL, 350) ? 1u : 0u;
+        }
     }
     if (!os_lin_has_cmd("xdg-open")) return 0u;
     char *xdg_argv[] = { (char *)"xdg-open", p, NULL };
-    return linux_spawn_detached_watched(xdg_argv, NULL, 350) ? 1u : 0u;
+    return linux_spawn_detached_watched(NULL, xdg_argv, NULL, 350) ? 1u : 0u;
 }
 
 static void linux_apps_add_dir(Gui2LinuxAppDir *dirs, int *nd, int max_d,
@@ -516,7 +575,7 @@ static bool scan_app_visit(const char *full, const char *file_id, size_t file_id
     if (!f) return true;
     char line[1024];
     char name[256] = { 0 }, generic[256] = { 0 }, keywords[1024] = { 0 }, icon[256] = { 0 }, try_exec[512] = { 0 };
-    int name_rank = 0, generic_rank = 0, keywords_rank = 0;
+    int name_rank = 0, generic_rank = 0, keywords_rank = 0, icon_rank = 0;
     char only_in[256] = { 0 }, not_in[256] = { 0 }, exec_line[512] = { 0 }, wm_class[128] = { 0 };
     bool nodisp = false, has_exec = false, dbus_act = false, has_only_in = false, bad_type = false, in_entry = false;
     while (fgets(line, sizeof(line), f)) {
@@ -529,7 +588,7 @@ static bool scan_app_visit(const char *full, const char *file_id, size_t file_id
         if (os_lin_desktop_pick_localized(key, "Name", val, &c->locale, &name_rank, name, sizeof(name))) {}
         else if (os_lin_desktop_pick_localized(key, "GenericName", val, &c->locale, &generic_rank, generic, sizeof(generic))) {}
         else if (os_lin_desktop_pick_localized_list(key, "Keywords", val, &c->locale, &keywords_rank, keywords, sizeof(keywords), ' ')) {}
-        else if (strcmp(key, "Icon") == 0 && !icon[0]) (void)os_lin_unescape_desktop_string(val, icon, sizeof(icon));
+        else if (os_lin_desktop_pick_localized(key, "Icon", val, &c->locale, &icon_rank, icon, sizeof(icon))) {}
         else if (strcmp(key, "Exec") == 0 && val[0]) {
             has_exec = true;
             if (!exec_line[0]) snprintf(exec_line, sizeof(exec_line), "%s", val);
@@ -546,7 +605,7 @@ static bool scan_app_visit(const char *full, const char *file_id, size_t file_id
     bool dbus_ok = dbus_act && file_id_len > 8u && os_lin_is_valid_dbus_name(file_id, file_id_len - 8u);
     if (nodisp || bad_type || !name[0] || (!has_exec && !dbus_ok)) return true;
     if (!os_lin_desktop_should_show(has_only_in, only_in, not_in, c->cur_desktop)) return true;
-    if (try_exec[0] && !(try_exec[0] == '/' ? access(try_exec, X_OK) == 0 : os_lin_has_cmd(try_exec))) return true;
+    if (try_exec[0] && !os_lin_has_cmd(try_exec)) return true;
 
     char desktop_id[256];
     size_t dl = file_id_len - 8u;

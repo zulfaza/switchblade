@@ -3,7 +3,8 @@
 namespace switchblade
 
 test "ctl_parse_import_cli handles flags in any order and rejects invalid inputs" {
-    let r1 = ctl_parse_import_cli(["import", "/tmp/a.yml", "--dry-run", "--format", "espanso"])
+    let posix = std.path.PathFlavor.Posix
+    let r1 = ctl_parse_import_cli(["import", "/tmp/a.yml", "--dry-run", "--format", "espanso"], posix, "/tmp/work", "/tmp/home")
     assert r1 is .Ok
     if r1 is .Ok(raw) {
         let v = json_parse(raw) ?? std.json.Value.Null
@@ -13,7 +14,7 @@ test "ctl_parse_import_cli handles flags in any order and rejects invalid inputs
         assert json_bool(v, "dry_run", false)
     }
 
-    let r2 = ctl_parse_import_cli(["import", "--format=csv", "/tmp/b.txt"])
+    let r2 = ctl_parse_import_cli(["import", "--format=csv", "/tmp/b.txt"], posix, "/tmp/work", "/tmp/home")
     assert r2 is .Ok
     if r2 is .Ok(raw) {
         let v = json_parse(raw) ?? std.json.Value.Null
@@ -22,12 +23,27 @@ test "ctl_parse_import_cli handles flags in any order and rejects invalid inputs
         assert !json_bool(v, "dry_run", true)
     }
 
-    assert ctl_parse_import_cli(["import"]) is .Err
-    assert ctl_parse_import_cli(["import", "/tmp/a", "/tmp/b"]) is .Err
-    assert ctl_parse_import_cli(["import", "/tmp/a", "--format"]) is .Err
-    assert ctl_parse_import_cli(["import", "/tmp/a", "--format="]) is .Err
-    assert ctl_parse_import_cli(["import", "/tmp/a", "--format", "nope"]) is .Err
-    assert ctl_parse_import_cli(["import", "/tmp/a", "--unknown"]) is .Err
+    let r3 = ctl_parse_import_cli(["import", "snippets.json", "--dry-run"], posix, "/tmp/work", "/tmp/home")
+    assert r3 is .Ok
+    if r3 is .Ok(raw) {
+        let v = json_parse(raw) ?? std.json.Value.Null
+        assert json_str(v, "path") == "/tmp/work/snippets.json"
+    }
+
+    let r4 = ctl_parse_import_cli(["import", "~/export.json"], posix, "/tmp/work", "/tmp/home")
+    assert r4 is .Ok
+    if r4 is .Ok(raw) {
+        let v = json_parse(raw) ?? std.json.Value.Null
+        assert json_str(v, "path") == "/tmp/home/export.json"
+    }
+
+    assert ctl_parse_import_cli(["import"], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "   "], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "/tmp/b"], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "--format"], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "--format="], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "--format", "nope"], posix, "/tmp/work", "/tmp/home") is .Err
+    assert ctl_parse_import_cli(["import", "/tmp/a", "--unknown"], posix, "/tmp/work", "/tmp/home") is .Err
     assert cli_is_subcommand_word("import")
     assert control_parse_op("import") == ControlOp.Import
 }
@@ -115,6 +131,41 @@ test "offline ctl import supports dry-run, mixed JSON, Espanso warnings, dedup, 
             assert ctl_response_is_ok(live_ok)
             assert ctl_find_snippet_by_kw(st.catalog.snippets, ";sbnote") is .Ok
             assert ctl_find_quicklink(st.catalog.quicklinks, "sbdocs") is .Some
+
+            // 8. Relative import resolves against the caller's work folder, not a same-named file
+            // in the app's folder, and keeps rejecting missing files and symlinks (#783).
+            let app_dir = "$tmp/app"
+            let work_dir = "$tmp/work"
+            std.sys.Fs.make_dir_all(app_dir)?
+            std.sys.Fs.make_dir_all(work_dir)?
+            std.sys.write_text("$app_dir/snippets.json", "[{\"name\":\"A\",\"text\":\"a\",\"keyword\":\";a\"},{\"name\":\"B\",\"text\":\"b\",\"keyword\":\";b\"}]")?
+            std.sys.write_text("$work_dir/snippets.json", "[{\"name\":\"Test\",\"text\":\"hello\",\"keyword\":\";test\"}]")?
+            let flavor = std.path.host_flavor()
+            let rel_req = match ctl_parse_import_cli(["import", "snippets.json", "--dry-run"], flavor, work_dir, tmp) {
+                .Ok(raw) => raw
+                .Err(_) => ""
+            }
+            let rel_resp = ctl_dispatch_live(mut st, mut vs, host, rel_req, 2100)
+            assert ctl_response_is_ok(rel_resp)
+            let rel_data = json_get(json_parse(rel_resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(rel_data, "imported", 99) == 1
+
+            let miss_req = match ctl_parse_import_cli(["import", "missing.json", "--dry-run"], flavor, work_dir, tmp) {
+                .Ok(raw) => raw
+                .Err(_) => ""
+            }
+            let miss_resp = ctl_dispatch_live(mut st, mut vs, host, miss_req, 2200)
+            assert !ctl_response_is_ok(miss_resp) && miss_resp.contains("import file not found")
+
+            if !std.os.windows() {
+                std.sys.Fs.symlink("$work_dir/snippets.json", "$work_dir/link.json")?
+                let sym_req = match ctl_parse_import_cli(["import", "./link.json", "--dry-run"], flavor, work_dir, tmp) {
+                    .Ok(raw) => raw
+                    .Err(_) => ""
+                }
+                let sym_resp = ctl_dispatch_live(mut st, mut vs, host, sym_req, 2300)
+                assert !ctl_response_is_ok(sym_resp) && sym_resp.contains("symlink")
+            }
         }
     }
 }

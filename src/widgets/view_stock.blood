@@ -149,10 +149,21 @@ priv fn view_emit_stock_card(
     let ready = q.status is StockStatus.Ready
     let n_pts = q.points.len()
 
+    let use_ts = active_range is StockRange.D1 && stock_has_intraday_times(q)
     let hover_idx: Option<u64> = if ready && n_pts >= 2 && vs.ptr_in && hit_test_rect(plot, 4.0, vs.ptr_x, vs.ptr_y) {
         let frac = clamp_unit((vs.ptr_x - plot.x) / std.num.max(plot.w, 1.0))
-        let hi = (frac * (n_pts - 1).to_f32()).round().to_u64()
-        Option<u64>.Some(std.num.min(hi, n_pts - 1))
+        if use_ts {
+            let best: u64 = 0
+            let best_d: f32 = 2.0
+            for i: u64 in 0..n_pts {
+                let d = (stock_point_x_frac(q, i, true) - frac).abs()
+                if d < best_d { best_d = d; best = i }
+            }
+            Option<u64>.Some(best)
+        } else {
+            let hi = (frac * (n_pts - 1).to_f32()).round().to_u64()
+            Option<u64>.Some(std.num.min(hi, n_pts - 1))
+        }
     } else {
         Option<u64>.None
     }
@@ -161,9 +172,9 @@ priv fn view_emit_stock_card(
         .Some(hi) => q.points[hi]
         .None => q.price_cents
     }
-    let shown_price_s: str = if ready { stock_fmt_price(shown_price_c, q.currency) } else { row.title.clone() }
+    let shown_price_s: str = if ready { stock_fmt_price(shown_price_c, q.decimals, q.currency) } else { row.title.clone() }
     let (delta_s, is_up, is_dn) = if ready {
-        stock_fmt_delta(shown_price_c, q.prev_close_cents, q.currency)
+        stock_fmt_delta(shown_price_c, q.prev_close_cents, q.decimals, q.currency)
     } else {
         (row.subtitle.clone(), false, false)
     }
@@ -230,7 +241,7 @@ priv fn view_emit_stock_card(
         }
     }
     if ready && q.prev_close_cents > 0 {
-        let prev_lbl = "Prev ${stock_fmt_price(q.prev_close_cents, q.currency)}"
+        let prev_lbl = "Prev ${stock_fmt_price(q.prev_close_cents, q.decimals, q.currency)}"
         view_ink_text(mut vs, ui.Rect { x: rx - 160.0, y: card.y + 84.0, w: 160.0, h: 16.0 }, clip, prev_lbl, TYPE_MICRO, WEIGHT_TABULAR, 2, Ink.Faint, State.Rest)
     }
 
@@ -242,26 +253,31 @@ priv fn view_emit_stock_card(
             if p > hi_v { hi_v = p }
         }
         let raw_span = hi_v - lo_v
-        let pad_v: i64 = if raw_span > 0 { std.num.max(raw_span / 10, 5) } else { 50 }
-        let min_v = lo_v - pad_v
+        let pad_v: i64 = if raw_span > 0 {
+            std.num.max(raw_span / 10, if q.decimals <= 2 { 5 } else { 1 })
+        } else if q.decimals <= 2 {
+            50
+        } else {
+            std.num.max(lo_v.abs() / 20, 1)
+        }
+        let min_v = if lo_v > 0 && lo_v - pad_v < 0 { 0 } else { lo_v - pad_v }
         let max_v = hi_v + pad_v
-        let span_f: f32 = std.num.max((max_v - min_v).to_f32(), 1.0)
-        let mid_v = (min_v + max_v) / 2
+        let span_d: f64 = std.num.max((max_v - min_v).to_f64(), 1.0)
+        let mid_v = min_v + (max_v - min_v) / 2
 
         let grid_col = view_glass_themed(vs.th, GlassTone.Hairline)
         let ys: [f32; 3] = [plot.y, plot.y + plot.h * 0.5, plot.bottom()]
         let yvs: [i64; 3] = [max_v, mid_v, min_v]
         for gi: u64 in 0..3 {
             view_rule(mut vs, ui.Rect { x: plot.x, y: ys[gi], w: plot.w, h: RULE_W }, clip, grid_col)
-            view_ink_text(mut vs, ui.Rect { x: plot.right() + 8.0, y: ys[gi] - 7.5, w: 62.0, h: 15.0 }, clip, stock_fmt_price(yvs[gi], q.currency), TYPE_MICRO, WEIGHT_TABULAR, 2, Ink.Faint, State.Rest)
+            view_ink_text(mut vs, ui.Rect { x: plot.right() + 8.0, y: ys[gi] - 7.5, w: 62.0, h: 15.0 }, clip, stock_fmt_price(yvs[gi], q.decimals, q.currency), TYPE_MICRO, WEIGHT_TABULAR, 2, Ink.Faint, State.Rest)
         }
 
         let xs: Vec<f32> = Vec.with_capacity(n_pts)
         let py_arr: Vec<f32> = Vec.with_capacity(n_pts)
-        let step_x = plot.w / (n_pts - 1).to_f32()
         for i: u64 in 0..n_pts {
-            xs.push(plot.x + i.to_f32() * step_x)
-            let f = clamp_unit((q.points[i] - min_v).to_f32() / span_f)
+            xs.push(plot.x + stock_point_x_frac(q, i, use_ts) * plot.w)
+            let f = clamp_unit(((q.points[i] - min_v).to_f64() / span_d).to_f32())
             py_arr.push(plot.bottom() - f * plot.h)
         }
 
@@ -290,7 +306,7 @@ priv fn view_emit_stock_card(
             }
         }
 
-        let prev_f = clamp_unit((q.prev_close_cents - min_v).to_f32() / span_f)
+        let prev_f = clamp_unit(((q.prev_close_cents - min_v).to_f64() / span_d).to_f32())
         let prev_y = plot.bottom() - prev_f * plot.h
         stock_emit_dashed_line(mut vs, plot.x, plot.right(), prev_y, vs.th.ink_color(Ink.Quiet, State.Rest, 0.36))
 
@@ -307,7 +323,7 @@ priv fn view_emit_stock_card(
             stock_emit_dot(mut vs, ex, ey, 3.25, clip, line_col)
         }
 
-        let x_lbls = stock_range_axis_labels(active_range)
+        let x_lbls = stock_axis_labels(q, active_range)
         for xi: u64 in 0..4 {
             let frac = xi.to_f32() / 3.0
             let align: u8 = if xi == 0 { 0 } else if xi == 3 { 2 } else { 1 }
@@ -315,10 +331,11 @@ priv fn view_emit_stock_card(
             view_ink_text(mut vs, ui.Rect { x: tx, y: plot.bottom() + 6.0, w: 56.0, h: 15.0 }, clip, x_lbls[xi], TYPE_MICRO, WEIGHT_TABULAR, align, Ink.Faint, State.Rest)
         }
     } else {
-        let msg = if q.status is StockStatus.Error {
-            if q.error_msg.len() > 0 { q.error_msg.clone() } else { "Quote unavailable" }
-        } else {
-            "Loading chart…"
+        let msg = match q.status {
+            StockStatus.Error => if q.error_msg.len() > 0 { q.error_msg.clone() } else { "Quote unavailable" }
+            StockStatus.Idle => "Quote not loaded"
+            StockStatus.Ready => "Chart unavailable"
+            StockStatus.Loading => "Loading chart…"
         }
         view_ink_text(mut vs, ui.Rect { x: plot.x, y: plot.y + plot.h * 0.5 - 10.0, w: plot.w, h: 20.0 }, clip, msg, TYPE_LABEL, 0, 1, Ink.Faint, State.Rest)
     }
@@ -329,9 +346,9 @@ priv fn view_emit_stock_card(
     let w_prev: f32 = 132.0
     let w_52: f32 = 216.0
     let w_vol: f32 = (rx - lx) - w_day - w_prev - w_52
-    let day_rng = if ready && q.day_lo_cents > 0 { "${stock_fmt_price(q.day_lo_cents, q.currency)} – ${stock_fmt_price(q.day_hi_cents, q.currency)}" } else { "—" }
-    let prev_s = if ready && q.prev_close_cents > 0 { stock_fmt_price(q.prev_close_cents, q.currency) } else { "—" }
-    let w52_rng = if ready && q.w52_lo_cents > 0 { "${stock_fmt_price(q.w52_lo_cents, q.currency)} – ${stock_fmt_price(q.w52_hi_cents, q.currency)}" } else { "—" }
+    let day_rng = if ready && q.day_lo_cents > 0 { "${stock_fmt_price(q.day_lo_cents, q.decimals, q.currency)} – ${stock_fmt_price(q.day_hi_cents, q.decimals, q.currency)}" } else { "—" }
+    let prev_s = if ready && q.prev_close_cents > 0 { stock_fmt_price(q.prev_close_cents, q.decimals, q.currency) } else { "—" }
+    let w52_rng = if ready && q.w52_lo_cents > 0 { "${stock_fmt_price(q.w52_lo_cents, q.decimals, q.currency)} – ${stock_fmt_price(q.w52_hi_cents, q.decimals, q.currency)}" } else { "—" }
     let vol_s = if ready { stock_fmt_volume(q.volume) } else { "—" }
     stock_emit_stat_cell(mut vs, lx, stats_y, w_day - 10.0, "DAY RANGE", day_rng, clip)
     stock_emit_stat_cell(mut vs, lx + w_day, stats_y, w_prev - 10.0, "PREV CLOSE", prev_s, clip)

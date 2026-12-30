@@ -389,6 +389,50 @@ priv fn cli_remove_args(sub_args: Vec<str>) -> Option<CtlKeywordArgs> {
     .Some(CtlKeywordArgs { keyword: words[0].clone(), confirm: words.len() + 2 < sub_args.len() })
 }
 
+/// Resolve a CLI path argument against the caller's `cwd` and `user_home` before sending it over
+/// the control socket, without dereferencing symlinks on the target (so `ctl import` keeps
+/// rejecting symlinked files). Empty or whitespace-only inputs stay empty so handlers report their
+/// normal missing-path error.
+priv fn ctl_resolve_cli_path_in(flavor: std.path.PathFlavor, raw: str, cwd: str, user_home: str) -> str {
+    let p = std.text.trim(raw)
+    if p.len() == 0 { return "" }
+    let win = flavor is std.path.PathFlavor.Windows
+    if p == "~" || p.starts_with("~/") || (win && p.starts_with("~\\")) {
+        let h = std.text.trim(user_home)
+        if h.len() == 0 { return p }
+        let base = h[0..path_trimmed_len_on(h, win)].clone()
+        if p.len() == 1 { return base }
+        let start: u64 = 2
+        while start < p.len() && std.path.is_sep_in(flavor, p.byte(start)) { start += 1 }
+        let tail = p[start..p.len()].clone()
+        return std.path.normalize_in(flavor, std.path.join_in(flavor, base, tail))
+    }
+    if win {
+        if std.path.is_fully_qualified_win(p) || cwd.len() == 0 { return p }
+        let pw = std.path.parse_win_prefix(p)
+        if pw.kind is std.path.WinPrefixKind.DriveRel {
+            let cw = std.path.parse_win_prefix(cwd)
+            if cw.drive != 0 && cw.drive == pw.drive {
+                let tail = p[pw.prefix_end..p.len()].clone()
+                return std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, tail))
+            }
+            return p
+        }
+        if std.path.has_win_prefix(p) { return p }
+        return std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, p))
+    }
+    if std.path.is_abs_in(flavor, p) || cwd.len() == 0 { return p }
+    std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, p))
+}
+
+priv fn cli_caller_cwd() -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(".") ?? ""
+}
+
+priv fn cli_resolve_path(raw: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    ctl_resolve_cli_path_in(std.path.host_flavor(), raw, cli_caller_cwd(), get_home_dir())
+}
+
 priv fn cli_print_ctl(home: str, explicit_sock: str, req_json: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let resp = ctl_send_to_or_offline(home, explicit_sock, req_json)
     let _ = std.os.print("$resp\n") ?? ()
@@ -433,7 +477,7 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
             let _ = std.os.print(ctl_import_cli_help()) ?? ()
             return 0
         }
-        match ctl_parse_import_cli(sub_args) {
+        match ctl_parse_import_cli(sub_args, std.path.host_flavor(), cli_caller_cwd(), get_home_dir()) {
             .Ok(value) => return cli_print_ctl(home, sock, value)
             .Err(error) => {
                 let _ = std.os.eprint("$error\n") ?? ()
@@ -471,7 +515,7 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
             let _ = std.os.eprint("usage: switchblade screenshot <path.png>\n") ?? ()
             return 2
         }
-        return cli_print_ctl(home, sock, ctl_req_json("screenshot", CtlPathArgs { path: sub_args[1].clone() }))
+        return cli_print_ctl(home, sock, ctl_req_json("screenshot", CtlPathArgs { path: cli_resolve_path(sub_args[1]) }))
     }
     if cmd == "logs" {
         let lim_s = cli_opt_flag(sub_args, 1, "--limit")
@@ -485,11 +529,11 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
         return cli_print_ctl(home, sock, ctl_req_json("pin", CtlPinArgs { mode: m }))
     }
     if cmd == "reload" {
-        let path = if sub_args.len() >= 2 { sub_args[1].clone() } else { "" }
+        let path = if sub_args.len() >= 2 { cli_resolve_path(sub_args[1]) } else { "" }
         return cli_print_ctl(home, sock, ctl_req_json("reload", CtlPathArgs { path }))
     }
     if cmd == "reload-shaders" {
-        let args = CtlReloadShadersArgs { dir: cli_opt_flag(sub_args, 1, "--dir") }
+        let args = CtlReloadShadersArgs { dir: cli_resolve_path(cli_opt_flag(sub_args, 1, "--dir")) }
         return cli_print_ctl(home, sock, ctl_req_json("reload_shaders", args))
     }
     if cmd == "mode" {
