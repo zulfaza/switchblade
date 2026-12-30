@@ -1,0 +1,236 @@
+/// Menu items of the front app, audio devices, Keep Awake, the calculator and timers.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum ToolOp {
+    MenuList, MenuPress,
+    AudioList, AudioSwitch, AudioVolume, AudioMute,
+    KeepAwake,
+    Calc, CalcHistory,
+    TimerList, TimerStart, TimerAct,
+}
+
+priv fn ctl_tool_parse(op: str) -> Option<ToolOp> {
+    match op {
+        "menu.list" => .Some(.MenuList)
+        "menu.press" => .Some(.MenuPress)
+        "audio.list" => .Some(.AudioList)
+        "audio.switch" => .Some(.AudioSwitch)
+        "audio.volume" => .Some(.AudioVolume)
+        "audio.mute" => .Some(.AudioMute)
+        "keep_awake" => .Some(.KeepAwake)
+        "calc.eval" => .Some(.Calc)
+        "calc.history" => .Some(.CalcHistory)
+        "timers.list" => .Some(.TimerList)
+        "timers.start" => .Some(.TimerStart)
+        "timers.act" => .Some(.TimerAct)
+        _ => .None
+    }
+}
+
+priv const CTL_LOADING: str = "{\"state\":\"loading\"}"
+
+/// Read the menus of the front app; `.Ok(false)` while the read runs.
+priv fn ctl_menu_ready(mut st: LauncherState, host: HostHandle) -> Result<bool, str> needs { Input, std.sys.Clock } {
+    menu_items_refresh(mut st.live.menu_items, host, st.run_mode(), if st.mode is ViewMode.MenuItems { st.query } else { "" }, false, now_epoch_s())
+    match st.live.menu_items.status {
+        .NeedsPermission => .Err("Switchblade needs Accessibility access to read menus: allow it in System Settings, Privacy & Security")
+        .Unsupported => .Err("menus are unavailable here")
+        .Ignored => .Err("the front app is on the ignored list (menu_search.ignored_apps)")
+        .Failed => .Err("Couldn't read menu items")
+        .Idle | .Loading => .Ok(false)
+        .Ready => .Ok(!st.live.menu_items.pending)
+    }
+}
+
+priv fn ctl_menu_list(st: LauncherState, req: std.json.Value) -> str {
+    let m = st.live.menu_items
+    let limit = json_u64(req, "limit", 200)
+    let hits = m.visible(json_trimmed(req, "query"))
+    let items: Vec<str> = []
+    for i in hits {
+        if items.len() >= limit { break () }
+        let it = m.items[i]
+        items.push("{\"path\":${jstr(it.path)},\"shortcut\":${jstr(it.shortcut)},\"enabled\":${jbool(it.enabled)},\"checked\":${jbool(it.checked)}}")
+    }
+    ctl_ok_json("{\"app\":${jstr(m.app_name)},\"items\":[${std.text.join(items, ",")}],\"total\":${hits.len()}}")
+}
+
+priv fn ctl_menu_press(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock } {
+    let path = json_trimmed(req, "path")
+    let app = json_trimmed(req, "app")
+    if app.len() > 0 && std.text.lower(app) != std.text.lower(st.live.menu_items.app_name) { return ctl_err_json("the front app is ${st.live.menu_items.app_name}, not $app") }
+    let want = std.text.lower(std.text.join(menu_path_segments(path), MENU_PATH_SEP))
+    let item = for it in st.live.menu_items.items { if it.path_lower == want { break it.clone() } } else { return ctl_err_json("${st.live.menu_items.app_name} has no menu item '$path'; see: switchblade menu list") }
+    if !item.enabled { return ctl_err_json("${item.path} is disabled") }
+    if !json_bool(req, "confirm", false) { return ctl_err_json("a menu item can change your work: run it again with --confirm (\"confirm\": true)") }
+    let shown = "{\"app\":${jstr(st.live.menu_items.app_name)},\"path\":${jstr(item.path)}}"
+    if app_menu_item_press(mut st, host, item, now_ns) { ctl_ok_json(shown) } else { ctl_err_json("Menu item unavailable") }
+}
+
+priv fn ctl_audio_json(st: LauncherState) -> str {
+    let a = st.live.audio
+    let items: Vec<str> = ["{\"name\":${jstr(audio_device_display_label(a.devices, i))},\"direction\":${jstr(audio_dir_lower(a.devices[i].direction))},\"default\":${jbool(a.devices[i].is_default)},\"transport\":${jstr(audio_transport_wire(a.devices[i].transport))}}" for i: u64 in 0..a.devices.len()]
+    "{\"volume\":${if a.has_volume { "${a.volume_pct}" } else { "null" }},\"muted\":${jbool(a.muted)},\"devices\":[${std.text.join(items, ",")}]}"
+}
+
+/// The one device in `dir` whose label or name is `name`.
+priv fn ctl_audio_device(st: LauncherState, dir: AudioDirection, name: str) -> Result<u64, str> {
+    let low = std.text.lower(name)
+    let devs = st.live.audio.devices
+    let same: Vec<u64> = []
+    let known: Vec<str> = []
+    for i: u64 in 0..devs.len() {
+        if devs[i].direction != dir { continue }
+        let label = audio_device_display_label(devs, i)
+        if std.text.lower(label) == low { return .Ok(i) }
+        if devs[i].name_lower == low { same.push(i) }
+        known.push(label)
+    }
+    if same.len() == 1 { return .Ok(same[0]) }
+    .Err("no single ${audio_dir_lower(dir)} device has the name '$name'; there are: ${std.text.join(known, ", ")}")
+}
+
+priv fn ctl_audio(mut st: LauncherState, host: HostHandle, op: ToolOp, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    app_audio_reload(mut st)
+    if !st.live.audio.loaded { return .Ok(CTL_LOADING) }
+    if op is .AudioSwitch {
+        let dir = match json_str(req, "direction") {
+            "output" => AudioDirection.Output
+            "input" => AudioDirection.Input
+            _ => return .Err("direction is output or input")
+        }
+        let at = ctl_audio_device(st, dir, json_trimmed(req, "device"))?
+        let (outcome, label) = app_audio_apply_target(mut st, host, at, audio_device_target_at(st.live.audio.devices, at), true)
+        app_audio_after_switch_views(mut st, host)
+        let said = audio_switch_toast(outcome, dir, label)
+        app_audio_notify(mut st, host, said, now_ns)
+        if outcome is .Unavailable | .Failed { return .Err(said) }
+    } else if op is .AudioVolume {
+        if !st.live.audio.has_volume { return .Err("This output has no volume control") }
+        let pct = json_u64(req, "percent", 101)
+        if pct > 100 { return .Err("volume is a number from 0 to 100") }
+        app_audio_set_volume(mut st, host, pct.to_u32(), now_ns)
+    } else if op is .AudioMute {
+        let want = json_bool(req, "on", true)
+        if st.live.audio.muted != want { app_audio_toggle_mute(mut st, host, now_ns) }
+        if st.live.audio.muted != want { return .Err("Couldn't change mute") }
+    }
+    .Ok(ctl_audio_json(st))
+}
+
+priv fn ctl_keep_awake(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    if !cmd_support(SystemAction.KeepAwake).supports(st.platform) { return .Err(st.platform.unavailable()) }
+    if st.is_live() { st.live.sys_cmds.keep_awake = host_system_keep_awake_status() }
+    if json_has(req, "on") {
+        let want = json_bool(req, "on", true)
+        if st.live.sys_cmds.keep_awake != want { app_run_desktop_system_cmd(mut st, mut vs, host, SystemAction.KeepAwake, now_ns) }
+        if st.live.sys_cmds.keep_awake != want { return .Err("Could not change Keep Awake") }
+    }
+    .Ok("{\"keep_awake\":${jbool(st.live.sys_cmds.keep_awake)}}")
+}
+
+priv fn ctl_calc_row(expr: str, title: str, value: str) -> str {
+    "{\"expression\":${jstr(expr)},\"answer\":${jstr(title)},\"value\":${jstr(value)}}"
+}
+
+priv fn ctl_calc(st: LauncherState, req: std.json.Value) -> Result<str, str> needs { Lookup, std.sys.Clock, std.sys.Random } {
+    let expr = json_trimmed(req, "expression")
+    for row in ctl_live_root_rows(st, expr, 10, false) {
+        if row_is_calc_history_candidate(row) || (row.kind is DisplayRowKind.DateTime && row.copy_text.len() > 0) {
+            return .Ok(ctl_calc_row(expr, row.title, row.copy_text))
+        }
+    }
+    .Err("the calculator cannot read '$expr'")
+}
+
+priv fn ctl_calc_history(st: LauncherState, req: std.json.Value) -> Result<str, str> {
+    if st.redacts_private() { return .Err(PRIVACY_GATE) }
+    let items: Vec<str> = []
+    for i in calc_history_filter(st.calc_history.items, json_trimmed(req, "query")) {
+        let it = st.calc_history.items[i]
+        items.push(ctl_calc_row(it.expr, it.title, it.copy_text))
+    }
+    .Ok("{\"history\":[${std.text.join(items, ",")}]}")
+}
+
+priv fn timer_run_name(run: TimerRun) -> str {
+    match run { .Running => "running", .Paused => "paused", .Done => "done" }
+}
+
+priv fn ctl_timers_json(st: LauncherState) -> str needs { std.sys.Clock } {
+    let now_s = now_epoch_s()
+    let hide = st.redacts_private()
+    let items: Vec<str> = ["{\"id\":${t.id},\"label\":${if hide { "null" } else { jstr(t.label) }},\"state\":${jstr(timer_run_name(t.run))},\"left_seconds\":${timer_item_left(t, now_s)},\"total_seconds\":${t.total_s}}" for t in st.live.timers.items]
+    "{\"timers\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn ctl_timer_start(mut st: LauncherState, host: HostHandle, text: str, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    let spec = timer_parse_query(if std.text.lower(text).starts_with("pomodoro") { text.clone() } else { "timer $text" }) ?? return .Err("'$text' is no timer; write it as 10m, 1h 30m tea or pomodoro")
+    app_start_timer_spec(mut st, host, spec, now_epoch_s(), now_ns)
+    .Ok(ctl_timers_json(st))
+}
+
+/// The timer that a request names; without a number, the only one.
+priv fn ctl_timer_named(st: LauncherState, req: std.json.Value) -> Result<TimerItem, str> {
+    let items = st.live.timers.items
+    if !json_has(req, "timer") {
+        return if items.len() == 1 { .Ok(items[0].clone()) } else { .Err(if items.len() == 0 { "there is no timer" } else { "give the number of a timer; see: switchblade timers list" }) }
+    }
+    let id = json_u64(req, "timer", 0)
+    for t in items { if t.id.to_u64() == id { return .Ok(t.clone()) } }
+    .Err("no timer has the number $id")
+}
+
+priv fn ctl_timer_act(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    let action = json_trimmed(req, "action")
+    if action == "clear" {
+        app_exec_timer_action(mut st, host, RowActionKind.TimerClearDone, 0, now_ns)
+        return .Ok(ctl_timers_json(st))
+    }
+    let t = ctl_timer_named(st, req)?
+    let kind: Option<RowActionKind> = match action {
+        "pause" => if t.run is .Running { .Some(.TimerPause) } else { return .Err("timer ${t.id} does not run") }
+        "resume" => if t.run is .Paused { .Some(.TimerResume) } else { return .Err("timer ${t.id} is not paused") }
+        "reset" => .Some(.TimerReset)
+        "remove" => .Some(.TimerRemove)
+        "add" => .None
+        _ => return .Err("no timer action '$action'; use pause, resume, reset, add, remove or clear")
+    }
+    if kind is .Some(kind) {
+        app_exec_timer_action(mut st, host, kind, t.id.to_u64(), now_ns)
+        return .Ok(ctl_timers_json(st))
+    }
+    let secs = json_u64(req, "seconds", 0)
+    if secs == 0 || secs > 86_400 { return .Err("add takes 1 to 86400 seconds") }
+    let now_s = now_epoch_s()
+    if !TimersState.add_seconds(mut st.live.timers, t.id, secs.to_i64(), now_s) { return .Err("timer ${t.id} is done") }
+    app_timers_commit(mut st, host, now_s)
+    .Ok(ctl_timers_json(st))
+}
+
+priv fn ctl_tool(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, op: ToolOp, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if op is .MenuList | .MenuPress {
+        if op is .MenuList && st.redacts_private() { return ctl_err_json(PRIVACY_GATE) }
+        let ready = match ctl_menu_ready(mut st, host) {
+            .Ok(ready) => ready
+            .Err(problem) => return ctl_err_json(problem)
+        }
+        if !ready { return ctl_ok_json(CTL_LOADING) }
+        return if op is .MenuList { ctl_menu_list(st, req) } else { ctl_menu_press(mut st, host, req, now_ns) }
+    }
+    let done = match op {
+        .MenuList | .MenuPress => return ctl_err_json("menus are unavailable here")
+        .AudioList | .AudioSwitch | .AudioVolume | .AudioMute => ctl_audio(mut st, host, op, req, now_ns)
+        .KeepAwake => ctl_keep_awake(mut st, mut vs, host, req, now_ns)
+        .Calc => ctl_calc(st, req)
+        .CalcHistory => ctl_calc_history(st, req)
+        .TimerList => return ctl_ok_json(ctl_timers_json(st))
+        .TimerStart => ctl_timer_start(mut st, host, json_trimmed(req, "text"), now_ns)
+        .TimerAct => ctl_timer_act(mut st, host, req, now_ns)
+    }
+    match done {
+        .Ok(data) => ctl_ok_json(data)
+        .Err(problem) => ctl_err_json(problem)
+    }
+}

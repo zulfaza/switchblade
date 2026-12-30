@@ -696,3 +696,78 @@ test "windows act on one named window and keep titles private" {
         assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$act\"design tokens\",\"action\":\"focus\"}", 4_000))
     }
 }
+
+test "emoji keywords and tones change one named emoji" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.emojis = builtin_emojis()
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.keywords\",\"emoji\":\"rocket\",\"words\":\"liftoffday\"}", 1_000))
+        let found = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.search\",\"query\":\"liftoffday\"}", 1_000)
+        assert found.contains("🚀") && found.contains("\"tone\":null")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.keywords\",\"emoji\":\"🚀\",\"words\":\"\"}", 1_000)) && st.catalog.emoji_keywords.items.len() == 0
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.tone\",\"emoji\":\"👋\",\"tone\":\"dark\"}", 1_000).contains("👋🏿")
+        for bad in ["\"🚀\",\"tone\":\"dark\"", "\"👋\",\"tone\":\"blue\"", "\"👋\",\"tone\":\"dark+light\"", "\"nothing here\""] { assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.tone\",\"emoji\":$bad}", 1_000)) }
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.copy\",\"emoji\":\"👋\"}", 1_000).contains("👋🏿")
+    }
+}
+
+test "menus, audio, keep awake, calculator and timers answer with their new state" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        if !std.os.macos() { return () }
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.cmds = builtin_commands()
+
+        let path = MenuItemsState.demo().items[0].path
+        let press = "{\"op\":\"menu.press\",\"path\":${jstr(path)}"
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$press}", 1_000))
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$press,\"confirm\":true}", 1_000))
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$press,\"confirm\":true,\"app\":\"Another App\"}", 1_000))
+
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.volume\",\"percent\":35}", 1_000).contains("\"volume\":35")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.volume\",\"percent\":101}", 1_000))
+        for _ in 0..2 { assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.mute\",\"on\":true}", 1_000).contains("\"muted\":true") }
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.switch\",\"direction\":\"output\",\"device\":\"nothing\"}", 1_000).contains("there are:")
+        let devices = st.live.audio.devices.clone()
+        let at = for i: u64 in 0..devices.len() { if devices[i].direction is .Input && !devices[i].is_default { break i } } else { 0 }
+        let input = audio_device_display_label(devices, at)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.switch\",\"direction\":\"input\",\"device\":${jstr(input)}}", 1_000))
+        assert st.live.audio.devices[at].is_default
+
+        for _ in 0..2 { assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"keep_awake\",\"on\":true}", 1_000).contains("\"keep_awake\":true") }
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"calc.eval\",\"expression\":\"12 * 12\"}", 1_000).contains("\"value\":\"144\"")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"calc.eval\",\"expression\":\"safari\"}", 1_000)) && st.calc_history.items.len() == 0
+
+        st.live.timers = TimersState.new()
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.start\",\"text\":\"10m tea\"}", 1_000).contains("\"total_seconds\":600")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"resume\"}", 1_000))
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"pause\"}", 1_000).contains("paused")
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"add\",\"seconds\":30}", 1_000).contains("\"total_seconds\":630")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"remove\",\"timer\":77}", 1_000))
+        st.demo = false
+        st.rt.allow_private = false
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.list\"}", 1_000).contains("\"label\":null")
+        for op in ["menu.list", "calc.history"] { assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"$op\"}", 1_000).contains("privacy_gate") }
+    }
+}
+
+test "tool commands build one request each" {
+    let wide: Vec<(Vec<str>, str)> = [
+        (["emoji", "keywords", "rocket", "--set", "launch day"], "{\"op\":\"emoji.keywords\",\"emoji\":\"rocket\",\"words\":\"launch day\"}"),
+        (["menu", "press", "File > Export", "--confirm", "--app", "Preview"], "{\"op\":\"menu.press\",\"path\":\"File > Export\",\"app\":\"Preview\",\"confirm\":true}"),
+        (["audio", "volume", "40"], "{\"op\":\"audio.volume\",\"percent\":40}"),
+        (["keep-awake"], "{\"op\":\"keep_awake\"}"),
+        (["calc", "5", "-", "--2"], "{\"op\":\"calc.eval\",\"expression\":\"5 - --2\"}"),
+        (["timers", "add", "60", "2"], "{\"op\":\"timers.act\",\"action\":\"add\",\"seconds\":60,\"timer\":2}"),
+        (["windows", "layout", "rename", "Two", "Up", "--to", "Desk"], "{\"op\":\"windows.layout_rename\",\"to\":\"Desk\",\"name\":\"Two Up\"}"),
+    ]
+    for (args, want) in wide {
+        let got = if args[0] == "windows" { cli_windows_plan(args) } else { cli_tools_plan(args) }
+        assert got is .Ok(plan) && plan.req == want
+    }
+    let bad: Vec<Vec<str>> = [["emoji"], ["emoji", "copy"], ["audio", "volume", "loud"], ["audio", "list", "x"], ["keep-awake", "maybe"], ["timers", "add"], ["calc"], ["menu", "press"]]
+    for args in bad { assert cli_tools_plan(args) is .Err(_) }
+}
