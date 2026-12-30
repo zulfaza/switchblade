@@ -8,11 +8,11 @@ the commands. `switchblade <command> --help` explains one.
 
 - **Result:** the exit code is `0` only when the command worked. `1` is a refusal or a failure, `2` is a
   wrong command line. Errors go to standard error.
-- **JSON:** the commands from [Extensions](#extensions-and-plugins) to [Snippets](#snippets) print short
+- **JSON:** the commands from [Extensions](#extensions-and-plugins) to [Clipboard history](#clipboard-history) print short
   text, and one JSON line with `--json`: `{"ok":true,"data":...}` or `{"ok":false,"error":"..."}`. The
   other commands print JSON always.
 - **Private data:** window titles, snippets, notes, menus, timer labels, the calculator history and live screenshots
-  need an app that started with `--allow-private` or `--demo`.
+  need an app that started with `--allow-private` or `--demo`. The clipboard history has its own switch.
 - **Confirmation:** a command that deletes, closes or quits something needs `--confirm`.
 - **App not running:** the command says so and exits with `1`. `status`, `search`, `commands`, `config`,
   `quicklinks`, `snippets list|add|set|remove`, `notes`, `import`, `ai-model`, `active-tab` and the `ext`
@@ -170,6 +170,24 @@ switchblade snippets remove ";hi"
 
 `expand` prints the text. `--copy` puts it on the clipboard and `--paste` pastes it into the front app. A
 missing argument is an error that names it. `{selection}` is empty here.
+
+## Clipboard history
+
+```sh
+switchblade clipboard list --limit 5         # number, kind, app and preview
+switchblade clipboard search invoice from:Mail today
+switchblade clipboard get 12                 # the whole text
+switchblade clipboard copy 12
+switchblade clipboard paste 12 --plain
+switchblade clipboard pin 12                 # also: unpin
+switchblade clipboard delete 12 --confirm
+```
+
+These commands are off. Turn them on in Settings › Clipboard › Allow CLI to Read Clipboard. Only that switch
+opens them: `--allow-private` does not, and `config set clipboard.cli_access` can only turn them off. A clip
+that holds a key or a token, matches an ignored pattern, or comes from an ignored app or a password manager
+never shows, also when you turned off the filter for new copies. The number of a clip is good until
+Switchblade restarts.
 
 ## Notes
 

@@ -92,10 +92,11 @@ switchblade keep-awake [on|off]
 switchblade calc <expression> | calc history
 switchblade timers list | start 10m tea | pause|resume|reset|remove [number] | add <seconds> | clear
 switchblade snippets expand <keyword> --set NAME=VALUE [--copy | --paste]
+switchblade clipboard list | search <words> | get|copy|paste|pin|unpin <clip> | delete <clip> --confirm
 switchblade notes list|search|read|create|append|write|rename|trash   # Markdown notes; also without the app
 ```
 
-An item is its key from `search`, or its exact title.
+An item is its key from `search`, or its exact title. `clipboard` is refused until the user turns on Settings › Clipboard › Allow CLI to Read Clipboard; you cannot turn it on. Secrets never show.
 
 ## Settings (`switchblade config`)
 
@@ -117,7 +118,7 @@ Key settings (run `config list` for every key, type, default, allowed values, an
 - `cmd_tab_switcher`, `snippets.auto_expand`, `launch_at_login`, `menu_bar_icon`, `screen_share_private`, `meeting_notifications` (macOS, Windows); `dock_icon` (macOS).
 - `appearance`, `accent`, `ui_scale`, `default_panel`, `default_currency`, `window_gaps`, `auto_updates`, `glass.preset` (macOS, Windows), `glass.backdrop` (Windows), `app_icon`, `app_icon_thread` (macOS, Windows).
 - `search.files`, `search.clipboard`, `search.hide_row_types`, `search.inline_autocomplete`, `search.fallbacks`.
-- `clipboard.enabled`, `clipboard.enter_action`, `clipboard.link_previews`, `clipboard.retention`, `clipboard.max_items`, `clipboard.max_bytes`, `clipboard.ignore_secrets`, `clipboard.ignored_apps`, `clipboard.ignored_patterns`.
+- `clipboard.enabled`, `clipboard.enter_action`, `clipboard.link_previews`, `clipboard.retention`, `clipboard.max_items`, `clipboard.max_bytes`, `clipboard.ignore_secrets`, `clipboard.cli_access` (the CLI can only turn it off), `clipboard.ignored_apps`, `clipboard.ignored_patterns`.
 - `extensions.disabled`, `opencode.url`, `opencode.ai_model`, `opencode.password_set` (read-only), `labs.expand_motion`, `labs.gif_mode`.
 
 `config reset --all` resets all settings (including `summon_hotkey` to `auto` and `hotkey_toggle_visibility` to `false`) while preserving pins, aliases, custom per-item hotkeys, hidden items, `launch_at_login`, and the stored OpenCode password. Use `hotkeys`, `aliases`, `favorites` and `hidden` for those.
@@ -137,6 +138,7 @@ Run `switchblade mcp [--socket PATH]` as a stdio JSON-RPC 2.0 server (protocol `
 - **Status & UI:** `switchblade_status`, `switchblade_inspect`, `switchblade_screenshot`, `switchblade_logs_tail`, `switchblade_show`, `switchblade_hide`, `switchblade_quit`, `switchblade_switch_mode`, `switchblade_toast`
 - **Search & actions:** `switchblade_search`, `switchblade_run`, `switchblade_active_tab`
 - **Quicklinks & snippets:** `switchblade_quicklinks_list`, `switchblade_quicklinks_add` (supports `orig_keyword` to update/rename), `switchblade_quicklinks_remove`, `switchblade_quicklinks_save_active_tab`, `switchblade_snippets_list`, `switchblade_snippets_add`, `switchblade_snippets_remove`, `switchblade_import`
+- **Clipboard:** `switchblade_clipboard_list|get|copy|paste|pin|unpin|delete`
 - **Notes:** `switchblade_notes_list|search|read|create|append|write|rename|trash`
 - **Settings:** `switchblade_config_list`, `switchblade_config_get`, `switchblade_config_set`, `switchblade_config_reset`
 - **Row actions:** `switchblade_actions_list`, `switchblade_actions_run`
