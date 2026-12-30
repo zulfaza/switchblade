@@ -385,7 +385,6 @@ static uint64_t audio_run_write(uint64_t (^op)(void)) {
     return result;
 }
 
-// Re-probe when the default devices or the device list change outside Switchblade.
 static void audio_watch_system(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -402,7 +401,7 @@ static void audio_watch_system(void) {
                     g_audio_dirty = true;
                     bool go = audio_schedule_refresh_locked(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
                     os_unfair_lock_unlock(&g_audio_lock);
-                    if (go) audio_run_refresh();
+                    if (go) dispatch_async(audio_queue(), ^{ audio_run_refresh(); });
                 });
             }
         });

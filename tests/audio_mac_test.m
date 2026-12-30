@@ -175,6 +175,23 @@ static OSStatus fake_set_data(
     return kAudioHardwareUnknownPropertyError;
 }
 
+static AudioObjectPropertyListenerBlock g_listeners[3];
+static UInt32 g_listener_count = 0u;
+
+static OSStatus fake_add_listener(
+    AudioObjectID obj, const AudioObjectPropertyAddress *addr, dispatch_queue_t q, AudioObjectPropertyListenerBlock block
+) {
+    (void)q;
+    assert(!NSThread.isMainThread);
+    assert(obj == kAudioObjectSystemObject);
+    assert(addr->mSelector == kAudioHardwarePropertyDefaultOutputDevice ||
+           addr->mSelector == kAudioHardwarePropertyDefaultInputDevice ||
+           addr->mSelector == kAudioHardwarePropertyDevices);
+    assert(g_listener_count < 3u);
+    g_listeners[g_listener_count++] = block;
+    return noErr;
+}
+
 static uint64_t real_now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
@@ -185,6 +202,7 @@ static uint64_t real_now_ns(void) {
 #define AudioObjectGetPropertyDataSize fake_get_size
 #define AudioObjectGetPropertyData fake_get_data
 #define AudioObjectSetPropertyData fake_set_data
+#define AudioObjectAddPropertyListenerBlock fake_add_listener
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #include "audio_mac.m"
@@ -320,6 +338,24 @@ int main(void) {
         assert(switchblade_mac_audio_set_volume(55) == 1);
         assert([read_snapshot() hasPrefix:@"VOL\t55\t0\t1\n"]);
         drain_audio_queue();
+
+        // 6. A burst of outside changes coalesces into two probes and publishes the new default once.
+        assert(g_listener_count == 3u);
+        int probes_before = atomic_load(&g_probe_count);
+        int notifies_before = atomic_load(&g_notify_count);
+        AudioObjectID other = atomic_load(&g_def_out_id) == 88u ? 71u : 88u;
+        atomic_store(&g_def_out_id, other);
+        dispatch_sync(audio_queue(), ^{
+            for (int i = 0; i < 9; i++) {
+                dispatch_async(audio_queue(), ^{
+                    AudioObjectPropertyAddress addr = audio_addr(kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain);
+                    g_listeners[i % 3](1u, &addr);
+                });
+            }
+        });
+        drain_audio_queue();
+        assert(atomic_load(&g_probe_count) == probes_before + 2);
+        assert(atomic_load(&g_notify_count) == notifies_before + 1);
 
         printf("audio_mac_test: OK\n");
     }
