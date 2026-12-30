@@ -170,32 +170,76 @@ priv fn app_run_win_layout(mut st: LauncherState, mut vs: LauncherViewState, hos
     }
 }
 
-priv fn app_win_layout_begin_save(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
-    if st.live.win_layout.saved.read_failed {
-        app_set_toast(mut st, "Couldn't read saved layouts", now_ns)
-        return ()
+/// Why no layout can be added now.
+priv fn win_layout_save_block(st: LauncherState) -> Option<str> {
+    if st.live.win_layout.saved.read_failed { return .Some("Couldn't read saved layouts") }
+    if st.live.win_layout.saved.items.len() < WIN_LAYOUT_MAX_SAVED { return .None }
+    .Some("Layout limit reached ($WIN_LAYOUT_MAX_SAVED); delete one first")
+}
+
+/// The open windows as layout slots, or why there is nothing to save.
+priv fn app_win_layout_capture(st: LauncherState, host: HostHandle) -> Result<WinLayoutCapture, str> needs { Windows } {
+    let snap = app_win_layout_read_snap(st, host) ?? return .Err("Couldn't read open window frames")
+    let cap = win_layout_capture(snap)
+    if cap.slots.len() > 0 { return .Ok(cap) }
+    .Err(if cap.skipped_ambiguous > 0 { "Skipped ambiguous windows; nothing to save" } else { "No resizable windows on this desktop" })
+}
+
+/// Save `next` and show it; false leaves the current layouts and reads the file again next time.
+priv fn app_win_layouts_commit(mut st: LauncherState, move next: WindowLayoutsStore) -> bool needs { Store, std.sys.Fs } {
+    if st.is_live() && !save_win_layouts_store(st.home, mut next) {
+        st.live.win_layout.saved.loaded = false
+        return false
     }
-    if st.live.win_layout.saved.items.len() >= WIN_LAYOUT_MAX_SAVED {
-        app_set_toast(mut st, "Layout limit reached ($WIN_LAYOUT_MAX_SAVED); delete one first", now_ns)
+    app_win_layouts_set(mut st, next)
+    true
+}
+
+/// Save `cap` as a new layout and return its name.
+priv fn app_win_layout_add(mut st: LauncherState, name: str, cap: WinLayoutCapture) -> Result<str, str> needs { Store, std.sys.Fs } {
+    if win_layout_save_block(st) is .Some(why) { return .Err(why) }
+    match win_layout_validate_name(st.live.win_layout.saved, name) {
+        .Empty => .Err("Give the layout a name first")
+        .Taken => .Err("\"${std.text.trim(name)}\" already exists")
+        .Ok { name: clean } => {
+            let next = st.live.win_layout.saved.clone()
+            if !WindowLayoutsStore.put(mut next, SavedWindowLayout { name: clean.clone(), display_count: cap.display_count, slots: cap.slots.clone() }) { return .Err("Couldn't save layout") }
+            if app_win_layouts_commit(mut st, next) { .Ok(clean) } else { .Err("Couldn't save. Reopen layouts to refresh.") }
+        }
+    }
+}
+
+/// Give layout `idx` another name; its shortcut, alias and favorite follow.
+priv fn app_win_layout_rename(mut st: LauncherState, host: HostHandle, idx: u64, to: str) -> Result<(), str> needs { Store, Input, std.sys.Fs } {
+    if st.live.win_layout.saved.read_failed { return .Err("Couldn't read saved layouts") }
+    let next = st.live.win_layout.saved.clone()
+    let old = next.items[idx].clone()
+    let others = next.clone()
+    let _ = WindowLayoutsStore.remove_at(mut others, idx)
+    let name: str = match win_layout_validate_name(others, to) {
+        .Empty => return .Err("Give the layout a name first")
+        .Taken => return .Err("\"${std.text.trim(to)}\" already exists")
+        .Ok { name } => name
+    }
+    next.items[idx] = SavedWindowLayout { name, display_count: old.display_count, slots: old.slots.clone() }
+    let key = win_layout_key(next.items[idx])
+    if !app_win_layouts_commit(mut st, next) { return .Err("Couldn't save. Reopen layouts to refresh.") }
+    if key != win_layout_key(old) { app_migrate_item_key(mut st, host, (win_layout_key(old), key)) }
+    .Ok(())
+}
+
+priv fn app_win_layout_begin_save(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if win_layout_save_block(st) is .Some(why) {
+        app_set_toast(mut st, why, now_ns)
         return ()
     }
     if app_win_layout_needs_ax(mut st) { return () }
-    let snap = match app_win_layout_read_snap(st, host) {
-        .Some(s) => s
-        .None => {
-            app_set_toast(mut st, "Couldn't read open window frames", now_ns)
+    let cap = match app_win_layout_capture(st, host) {
+        .Ok(cap) => cap
+        .Err(why) => {
+            app_set_toast(mut st, why, now_ns)
             return ()
         }
-    }
-    let cap = win_layout_capture(snap)
-    if cap.slots.len() == 0 {
-        let msg = if cap.skipped_ambiguous > 0 {
-            "Skipped ambiguous windows; nothing to save"
-        } else {
-            "No resizable windows on this desktop"
-        }
-        app_set_toast(mut st, msg, now_ns)
-        return ()
     }
     let suggested = win_layout_suggest_name(st.live.win_layout.saved, cap.slots)
     let summary = win_layout_summary_apps(cap.slots)
@@ -239,12 +283,10 @@ priv fn app_win_layout_delete(mut st: LauncherState, host: HostHandle, idx: u64,
     let next = st.live.win_layout.saved.clone()
     let key = if idx < next.items.len() { win_layout_key(next.items[idx]) } else { "" }
     let removed = WindowLayoutsStore.remove_at(mut next, idx) ?? return ()
-    if st.is_live() && !save_win_layouts_store(st.home, mut next) {
-        st.live.win_layout.saved.loaded = false
+    if !app_win_layouts_commit(mut st, next) {
         app_set_toast(mut st, "Couldn't save. Reopen layouts to refresh.", now_ns)
         return ()
     }
-    app_win_layouts_set(mut st, next)
     app_set_toast(mut st, if app_forget_bindings(mut st, host, key) { "Deleted \"$removed\"" } else { "Couldn’t save shortcuts" }, now_ns)
     st.dirty = true
 }
@@ -271,12 +313,10 @@ priv fn app_win_layout_commit(mut st: LauncherState, now_ns: u64) needs { Store,
                 app_win_layout_set_draft(mut st, draft, false, "Couldn't save layout")
                 return ()
             }
-            if st.is_live() && !save_win_layouts_store(st.home, mut next) {
-                st.live.win_layout.saved.loaded = false
+            if !app_win_layouts_commit(mut st, next) {
                 app_win_layout_set_draft(mut st, draft, false, "Couldn't save. Reopen layouts to refresh.")
                 return ()
             }
-            app_win_layouts_set(mut st, next)
             app_close_win_layout_editor(mut st)
             let noun = if count == 1 { "window" } else { "windows" }
             app_set_toast(mut st, "Saved \"$saved_nm\" ($count $noun)", now_ns)
