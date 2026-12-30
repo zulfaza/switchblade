@@ -172,6 +172,11 @@ static FakePasteboard *g_fake_pb = nil;
 
 #define generalPasteboard testGeneralPasteboard
 #define frontmostApplication testFrontmostApplication
+void blood_mac_set_file_drop_handler(uint64_t host, UiFileDropFn fn, void *ctx) { (void)host; (void)fn; (void)ctx; }
+uint64_t switchblade_mac_write_private_file(const uint8_t *path, uint64_t path_len, const uint8_t *data, uint64_t data_len) {
+    (void)path; (void)path_len; (void)data; (void)data_len;
+    return 0;
+}
 #include "desktop_clip_mac.m"
 #include "clip_rich_mac.m"
 #include "clip_files_mac.m"

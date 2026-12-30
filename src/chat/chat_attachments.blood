@@ -1,0 +1,410 @@
+/// Shared Ask AI attachment model, image validation, OpenCode V2 `files` payload encoding,
+/// paste/drop handlers, and compact removable composer chips (#746; shared with #451 and #748).
+namespace switchblade
+
+/// Maximum raw size of one attached image (10 MiB; ~13.3 MiB base64, under OpenCode V2's 20 MB cap).
+pub const CHAT_ATTACH_MAX_BYTES: u64 = 10_485_760
+/// Maximum combined raw size across all attachments on one prompt (16 MiB; ~21.3 MiB base64, under 32 MiB HTTP cap).
+pub const CHAT_ATTACH_MAX_TOTAL_BYTES: u64 = 16_777_216
+/// Maximum attachments staged on a single prompt (fits one compact sub-header chip row).
+pub const CHAT_ATTACH_MAX_COUNT: u64 = 4
+
+/// Sentinel returned by `switchblade_mac_read_clipboard_image` when the pasteboard image exceeds the native cap.
+priv const CHAT_PASTE_IMG_TOO_LARGE: str = "!too_large"
+priv const CHAT_ATTACH_CHIP_GAP: f32 = 6.0
+priv const CHAT_ATTACH_CHIP_MAX_W: f32 = 174.0
+priv const CHAT_ATTACH_ROW_STEP: f32 = CHAT_CHIP_H + 4.0
+priv const CHAT_ATTACH_LABEL_MAX_BYTES: u64 = 24
+
+@derive(Eq, Copy)
+pub enum ChatAttachmentKind {
+    Image,
+    File,
+}
+
+@derive(Eq, Copy)
+pub enum ChatAttachError {
+    UnsupportedType,
+    Empty,
+    TooLarge,
+    TotalTooLarge,
+    TooMany,
+    Unreadable,
+}
+
+pub fn ChatAttachError.message(err: ChatAttachError) -> str {
+    match err {
+        ChatAttachError.UnsupportedType => "Unsupported image type (use PNG, JPEG, WebP, or GIF)"
+        ChatAttachError.Empty => "Image file is empty"
+        ChatAttachError.TooLarge => "Image is too large (max 10 MiB)"
+        ChatAttachError.TotalTooLarge => "Attachments exceed 16 MiB total"
+        ChatAttachError.TooMany => "You can attach up to 4 files"
+        ChatAttachError.Unreadable => "Couldn't read image file"
+    }
+}
+
+/// One attachment staged for or sent with an Ask AI prompt. `uri` follows OpenCode V2's
+/// `PromptInput.FileAttachment.uri` (`data:<mime>;base64,...` for inline images, or `file://...`).
+@derive(Eq)
+pub struct ChatAttachment {
+    pub kind: ChatAttachmentKind = ChatAttachmentKind.Image
+    pub name: str = ""
+    pub mime: str = ""
+    pub uri: str = ""
+    pub size_bytes: u64 = 0
+    pub source_path: str = ""
+}
+
+/// Detect a supported image MIME type from magic bytes (PNG, JPEG, GIF, WebP).
+pub fn chat_sniff_image_mime(bytes: [u8]) -> Option<str> {
+    let n = bytes.len()
+    if n >= 8
+        && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G'
+        && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A {
+        return .Some("image/png")
+    }
+    if n >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return .Some("image/jpeg")
+    }
+    if n >= 6
+        && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8'
+        && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a' {
+        return .Some("image/gif")
+    }
+    if n >= 12
+        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P' {
+        return .Some("image/webp")
+    }
+    .None
+}
+
+/// Fast extension check before reading a dropped file from disk (magic bytes are still verified after reading).
+pub fn chat_image_mime_for_ext(path: str) -> Option<str> {
+    let base = chat_attachment_basename(path)
+    let dot: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == '.' { dot = .Some(i) }
+    }
+    let at = dot ?? return .None
+    if at == 0 || at + 1 >= base.len() { return .None }
+    match std.text.lower(base[(at + 1)..base.len()]) {
+        "png" => .Some("image/png")
+        "jpg" | "jpeg" => .Some("image/jpeg")
+        "webp" => .Some("image/webp")
+        "gif" => .Some("image/gif")
+        _ => .None
+    }
+}
+
+priv fn chat_image_ext_for_mime(mime: str) -> str {
+    match mime {
+        "image/png" => "png"
+        "image/jpeg" => "jpg"
+        "image/webp" => "webp"
+        "image/gif" => "gif"
+        _ => "bin"
+    }
+}
+
+/// Final path component across POSIX (`/`) and Windows (`\`) separators.
+pub fn chat_attachment_basename(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end = end - 1 }
+    if end == 0 { return "" }
+    let start: u64 = 0
+    for i in 0..end {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { start = i + 1 }
+    }
+    path[start..end].clone()
+}
+
+/// Validate raw image bytes (size + magic header) and encode as an inline `data:` URI attachment.
+pub fn ChatAttachment.from_image_bytes(name: str, bytes: [u8], source_path: str) -> Result<ChatAttachment, ChatAttachError> {
+    if bytes.len() == 0 { return .Err(ChatAttachError.Empty) }
+    if bytes.len() > CHAT_ATTACH_MAX_BYTES { return .Err(ChatAttachError.TooLarge) }
+    let mime = chat_sniff_image_mime(bytes) ?? return .Err(ChatAttachError.UnsupportedType)
+    let clean = std.text.trim(name)
+    let final_name = if clean.len() > 0 { clean } else { "image.${chat_image_ext_for_mime(mime)}" }
+    let uri: str = "data:$mime;base64,"
+    std.enc.push_base64(mut uri, bytes, bytes.len(), std.enc.Base64.Standard)
+    .Ok(ChatAttachment {
+        kind: ChatAttachmentKind.Image,
+        name: final_name,
+        mime,
+        uri,
+        size_bytes: bytes.len(),
+        source_path: source_path.clone(),
+    })
+}
+
+/// Read, validate, and encode an image file on disk. Checks extension and `stat` size before reading.
+pub fn ChatAttachment.from_image_file(path: str, display_name: str, keep_source_path: bool) -> Result<ChatAttachment, ChatAttachError> needs { std.sys.Fs } {
+    if path.len() == 0 || path.len() >= 4096 { return .Err(ChatAttachError.Unreadable) }
+    if chat_image_mime_for_ext(path) is .None { return .Err(ChatAttachError.UnsupportedType) }
+    let meta = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return .Err(ChatAttachError.Unreadable)
+    }
+    if !(meta.kind is std.sys.FileKind.File) { return .Err(ChatAttachError.Unreadable) }
+    if meta.len == 0 { return .Err(ChatAttachError.Empty) }
+    if meta.len > CHAT_ATTACH_MAX_BYTES { return .Err(ChatAttachError.TooLarge) }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return .Err(ChatAttachError.Unreadable)
+    }
+    let name = if display_name.len() > 0 { display_name.clone() } else { chat_attachment_basename(path) }
+    let src = if keep_source_path { path } else { "" }
+    ChatAttachment.from_image_bytes(name, bytes.view_of(), src)
+}
+
+/// Stage an attachment on `st`, enforcing count, per-file, and combined size limits.
+pub fn ChatState.add_attachment(mut st: ChatState, move att: ChatAttachment) -> Result<(), ChatAttachError> {
+    if st.attachments.len() >= CHAT_ATTACH_MAX_COUNT { return .Err(ChatAttachError.TooMany) }
+    if att.size_bytes > CHAT_ATTACH_MAX_BYTES { return .Err(ChatAttachError.TooLarge) }
+    let total: u64 = 0
+    for a in st.attachments { total = total + a.size_bytes }
+    if att.size_bytes > CHAT_ATTACH_MAX_TOTAL_BYTES - std.num.min(total, CHAT_ATTACH_MAX_TOTAL_BYTES) {
+        return .Err(ChatAttachError.TotalTooLarge)
+    }
+    st.attachments.push(move att)
+    .Ok(())
+}
+
+/// Remove the staged attachment at `idx`, preserving the order of remaining items.
+pub fn ChatState.remove_attachment(mut st: ChatState, idx: u64) -> bool {
+    if idx >= st.attachments.len() { return false }
+    let next: Vec<ChatAttachment> = []
+    let old = std.mem.take(mut st.attachments)
+    for i in 0..old.len() {
+        if i != idx { next.push(old[i].clone()) }
+    }
+    st.attachments = next
+    true
+}
+
+/// Remove and return the newest staged attachment, or `.None` when none are staged.
+pub fn ChatState.pop_attachment(mut st: ChatState) -> Option<ChatAttachment> {
+    if st.attachments.len() == 0 { return .None }
+    (try st.attachments.pop()).ok()
+}
+
+/// Remove all staged attachments, returning how many were cleared.
+pub fn ChatState.clear_attachments(mut st: ChatState) -> u64 {
+    let n = st.attachments.len()
+    st.attachments.clear()
+    n
+}
+
+/// Attachments dispatched with the newest turn (for retry), or `[]` when no turn exists.
+pub fn ChatState.last_turn_attachments(st: ChatState) -> Vec<ChatAttachment> {
+    let n = st.turns.len()
+    if n == 0 { [] } else { st.turns[n - 1].attachments.clone() }
+}
+
+/// Compact badge line shown inside a sent user prompt card (e.g. `Image · shot.png`, `2 images · a.png, b.jpg`).
+pub fn chat_attachments_badge_label(atts: Vec<ChatAttachment>) -> str {
+    let n = atts.len()
+    if n == 0 { return "" }
+    let all_img = true
+    let names: Vec<str> = []
+    for a in atts {
+        if !(a.kind is ChatAttachmentKind.Image) { all_img = false }
+        names.push(if a.name.len() > 0 { a.name.clone() } else { "attachment" })
+    }
+    let joined = std.text.join(names, ", ")
+    if n == 1 {
+        let kind_lbl = if all_img { "Image" } else { "File" }
+        "$kind_lbl · $joined"
+    } else {
+        let kind_lbl = if all_img { "images" } else { "files" }
+        "$n $kind_lbl · $joined"
+    }
+}
+
+/// Serialize `POST /api/session/:id/prompt` payload (OpenCode V2 `PromptInput`).
+/// Omits `files` when empty so text-only prompts stay byte-for-byte unchanged.
+pub fn oc_prompt_body(prompt: str, files: Vec<ChatAttachment>) -> str {
+    if files.len() == 0 {
+        return "{\"text\":${jstr(prompt)},\"delivery\":\"steer\",\"resume\":true}"
+    }
+    let out: str = "{\"text\":${jstr(prompt)},\"files\":["
+    for i in 0..files.len() {
+        if i > 0 { out.push(",") }
+        let f = files[i]
+        out.push("{\"uri\":")
+        out.push(jstr(f.uri))
+        if f.name.len() > 0 {
+            out.push(",\"name\":")
+            out.push(jstr(f.name))
+        }
+        out.push("}")
+    }
+    out.push("],\"delivery\":\"steer\",\"resume\":true}")
+    out
+}
+
+priv fn chat_pasted_image_name(path: str, existing: u64) -> str {
+    let ext = match chat_image_mime_for_ext(path) {
+        .Some(m) => chat_image_ext_for_mime(m)
+        .None => "png"
+    }
+    if existing == 0 { "pasted-image.$ext" } else { "pasted-image-${existing + 1}.$ext" }
+}
+
+/// Attach a clipboard image on explicit `Cmd+V` / `Ctrl+V` in Ask AI when no plain text was on the clipboard.
+/// Never reads the real clipboard in `--demo`; always unlinks the temporary `0600` paste file after reading.
+priv fn app_chat_paste_image(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Clipboard, Store, std.sys.Fs } {
+    if !st.is_live() || st.home.len() == 0 { return () }
+    let raw = Clipboard.read_paste_image(host, st.home) ?? return ()
+    if raw == CHAT_PASTE_IMG_TOO_LARGE {
+        app_set_toast(mut st, ChatAttachError.TooLarge.message(), now_ns)
+        return ()
+    }
+    let label = chat_pasted_image_name(raw, st.chat.attachments.len())
+    let loaded = ChatAttachment.from_image_file(raw, label, false)
+    Store.unlink(raw)
+    match loaded {
+        .Ok(att) => {
+            let shown = att.name.clone()
+            match ChatState.add_attachment(mut st.chat, move att) {
+                .Ok(_) => {
+                    app_set_toast(mut st, "Attached $shown", now_ns)
+                    st.dirty = true
+                }
+                .Err(e) => app_set_toast(mut st, e.message(), now_ns)
+            }
+        }
+        .Err(e) => app_set_toast(mut st, e.message(), now_ns)
+    }
+}
+
+/// Attach newline-separated file paths dropped onto the panel. Dropping onto Root opens Ask AI
+/// with the image(s) attached and preserves any typed draft; ignored in `--demo` and other views.
+priv fn app_chat_handle_dropped_files(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    raw: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.is_live() || raw.len() == 0 { return () }
+    if !(st.mode is ViewMode.Chat || st.mode is ViewMode.Root) { return () }
+    let added: u64 = 0
+    let last_name: str = ""
+    let first_err: Option<ChatAttachError> = .None
+    for line in std.text.split(raw, "\n") {
+        let path = strip_cr(line)
+        if path.len() == 0 { continue }
+        match ChatAttachment.from_image_file(path, "", true) {
+            .Ok(att) => {
+                let nm = att.name.clone()
+                match ChatState.add_attachment(mut st.chat, move att) {
+                    .Ok(_) => { added = added + 1; last_name = nm }
+                    .Err(e) => if first_err is .None { first_err = .Some(e) }
+                }
+            }
+            .Err(e) => if first_err is .None { first_err = .Some(e) }
+        }
+    }
+    if added > 0 {
+        if st.mode is ViewMode.Root {
+            let draft = st.query.clone()
+            app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+            if draft.len() > 0 {
+                app_set_query_plain(mut st, draft)
+                app_sync_query_metrics(mut st, host)
+            }
+        }
+        if first_err is .Some(e) {
+            app_set_toast(mut st, "Attached $added · ${e.message()}", now_ns)
+        } else if added == 1 {
+            app_set_toast(mut st, "Attached $last_name", now_ns)
+        } else {
+            app_set_toast(mut st, "Attached $added images", now_ns)
+        }
+        st.dirty = true
+    } else if first_err is .Some(e) {
+        app_set_toast(mut st, e.message(), now_ns)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Compact removable composer chips (shared rects for drawing and hit-testing)
+// -----------------------------------------------------------------------------
+
+priv fn chat_attach_chip_label(att: ChatAttachment) -> str {
+    let raw = if att.name.len() > 0 { att.name.clone() } else { "image" }
+    if raw.len() <= CHAT_ATTACH_LABEL_MAX_BYTES {
+        raw
+    } else {
+        "${raw[0..utf8_floor(raw, CHAT_ATTACH_LABEL_MAX_BYTES - 3)]}…"
+    }
+}
+
+priv fn chat_attach_bar_y(chat: ChatState) -> f32 {
+    if chat_has_context_bar(chat) { CHAT_CHIP_Y + CHAT_ATTACH_ROW_STEP } else { CHAT_CHIP_Y }
+}
+
+/// Rects for every visible staged attachment chip; shared by drawing and dismiss hit-testing.
+priv fn chat_attach_chip_rects(chat: ChatState) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    if chat.attachments.len() == 0 { return out }
+    let y = chat_attach_bar_y(chat)
+    let x: f32 = CHAT_WASH_X
+    let max_x: f32 = CHAT_WASH_X + CHAT_WASH_W
+    for att in chat.attachments {
+        let lbl = chat_attach_chip_label(att)
+        let w = std.num.min(CHAT_CHIP_TEXT_X + chat_chip_text_w(lbl) + 30.0, CHAT_ATTACH_CHIP_MAX_W)
+        if x + w > max_x {
+            out.push(ui.Rect.zero())
+        } else {
+            out.push(ui.Rect { x, y, w, h: CHAT_CHIP_H })
+            x = x + w + CHAT_ATTACH_CHIP_GAP
+        }
+    }
+    out
+}
+
+priv fn chat_attach_dismiss_rect(chip: ui.Rect) -> ui.Rect {
+    if chip.w <= 0.0 { ui.Rect.zero() } else { chip.offset(chip.w - 24.0, 0.0).with_w(24.0) }
+}
+
+/// Hit-test the dismiss (`x`) target on any staged attachment chip; returns its index.
+priv fn hit_test_chat_attach_dismiss(px: f32, py: f32, chat: ChatState) -> Option<u64> {
+    if chat.attachments.len() == 0 { return .None }
+    let rects = chat_attach_chip_rects(chat)
+    for i in 0..rects.len() {
+        let r = chat_attach_dismiss_rect(rects[i])
+        if r.w > 0.0 && px >= r.x - 2.0 && px <= r.x + r.w + 2.0 && py >= r.y - 2.0 && py <= r.y + r.h + 2.0 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn chat_emit_attachment_chips(mut vs: LauncherViewState, chat: ChatState, full_clip: ui.Rect) {
+    let rects = chat_attach_chip_rects(chat)
+    for i in 0..rects.len() {
+        let r = rects[i]
+        if r.w <= 0.0 { continue }
+        let att = chat.attachments[i]
+        let lbl = chat_attach_chip_label(att)
+        let sym = if att.kind is ChatAttachmentKind.Image { "photo" } else { "doc" }
+        view_fill(mut vs, r, full_clip, 11.0, view_glass_themed(vs.th, GlassTone.ChipActive))
+        view_emit_icon(
+            mut vs, r.offset(CHAT_PAD_X - CHAT_WASH_X, 5.0).with_w(12.0).with_h(12.0),
+            full_clip, sym, ICON_SF_SYMBOL, 1, 10.5,
+            IconTint.Role { ink: Ink.AccentSoft, state: State.Rest },
+        )
+        view_ink_text(
+            mut vs, r.offset(CHAT_CHIP_TEXT_X, 1.0).with_w(r.w - CHAT_CHIP_TEXT_X - 24.0).with_h(20.0),
+            full_clip, lbl, TYPE_CHIP, 1, 0, Ink.Quiet, State.Selected,
+        )
+        let dr = chat_attach_dismiss_rect(r)
+        view_emit_icon(
+            mut vs, dr.inset(6.0).with_w(10.0).with_h(10.0),
+            full_clip, "xmark", ICON_SF_SYMBOL, 2, 9.0,
+            IconTint.Role { ink: Ink.Faint, state: State.Selected },
+        )
+    }
+}

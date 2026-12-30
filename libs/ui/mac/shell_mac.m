@@ -94,6 +94,10 @@ typedef struct MacShell {
     NSView            *overlay_metal_view;
     // Left-button drag owner latched at LeftMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling.
     uint8_t            left_drag_owner;
+    // Optional file-URL drag-and-drop hook (main thread only).
+    UiFileDropFn       drop_fn;
+    void              *drop_ctx;
+    bool               drag_hovering;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -1765,11 +1769,19 @@ static void remove_focus_watch(MacShell *s) {
 }
 @end
 
-// Per-window delegate routing focus, close, and display-link ticks strictly to its own shell.
+// Per-window delegate routing focus, close, file drops, and display-link ticks strictly to its own shell.
 @interface UiWinDelegate : NSObject <NSWindowDelegate>
 @property (nonatomic, assign) uint64_t shellHandle;
 - (void)onDisplayLink:(id)link;
 @end
+@interface UiWinDelegate () <NSDraggingDestination>
+@end
+
+static bool ui_drag_has_file_url(id<NSDraggingInfo> sender) {
+    if (!sender || !sender.draggingPasteboard) return false;
+    return [sender.draggingPasteboard canReadObjectForClasses:@[[NSURL class]]
+                                                      options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }] ? true : false;
+}
 
 @implementation UiWinDelegate
 - (void)windowDidResignKey:(NSNotification *)n {
@@ -1782,11 +1794,83 @@ static void remove_focus_watch(MacShell *s) {
             if (s->is_panel && !s->activating && !s->no_key && s->metal_view) {
                 ic = s->metal_view.inputContext;
             }
-            inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
-            post_wakeup_event();
+            if (!s->drag_hovering) {
+                inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
+                post_wakeup_event();
+            }
         }
     }
     if (ic) [ic deactivate];
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    bool has_fn = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->drop_fn) has_fn = true;
+    }
+    if (!has_fn || !ui_drag_has_file_url(sender)) return NSDragOperationNone;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s) s->drag_hovering = true;
+    }
+    return NSDragOperationCopy;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    bool has_fn = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->drop_fn) has_fn = true;
+    }
+    return (has_fn && ui_drag_has_file_url(sender)) ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    BORROW_SHELL(s, self.shellHandle);
+    if (s) s->drag_hovering = false;
+}
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    bool has_fn = false;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s && s->drop_fn) has_fn = true;
+    }
+    return (has_fn && ui_drag_has_file_url(sender)) ? YES : NO;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    UiFileDropFn fn = NULL;
+    void *ctx = NULL;
+    {
+        BORROW_SHELL(s, self.shellHandle);
+        if (s) {
+            s->drag_hovering = false;
+            fn = s->drop_fn;
+            ctx = s->drop_ctx;
+        }
+    }
+    if (!fn || !sender || !sender.draggingPasteboard) return NO;
+    NSArray<NSURL *> *urls = [sender.draggingPasteboard readObjectsForClasses:@[[NSURL class]]
+                                                                      options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
+    if (!urls || urls.count == 0) return NO;
+    NSMutableString *joined = [NSMutableString string];
+    for (NSURL *url in urls) {
+        if (!url.isFileURL) continue;
+        NSString *p = url.path;
+        if (!p || p.length == 0) continue;
+        if ([p rangeOfString:@"\n"].location != NSNotFound ||
+            [p rangeOfString:@"\r"].location != NSNotFound) continue;
+        if (joined.length > 0) [joined appendString:@"\n"];
+        [joined appendString:p];
+    }
+    if (joined.length == 0) return NO;
+    NSData *utf8 = [joined dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8 || utf8.length == 0) return NO;
+    fn(ctx, (const char *)utf8.bytes, (uint64_t)utf8.length);
+    return YES;
+}
+- (void)concludeDragOperation:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    BORROW_SHELL(s, self.shellHandle);
+    if (s) s->drag_hovering = false;
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     (void)n;
@@ -4032,6 +4116,24 @@ void blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx) {
     BORROW_SHELL(s, host);
     if (!s || !s->metal) return;
     ui_metal_set_post_pass(s->metal, fn, ctx);
+}
+
+void blood_mac_set_file_drop_handler(uint64_t host, UiFileDropFn fn, void *ctx) {
+    NSWindow *win = nil;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless) return;
+        s->drop_fn = fn;
+        s->drop_ctx = fn ? ctx : NULL;
+        if (!fn) s->drag_hovering = false;
+        win = s->window;
+    }
+    if (!win) return;
+    if (fn) {
+        [win registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    } else {
+        [win unregisterDraggedTypes];
+    }
 }
 
 uint32_t blood_mac_register_material(

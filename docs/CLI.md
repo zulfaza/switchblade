@@ -100,7 +100,7 @@ switchblade hotkeys set cmd:timers ctrl+opt+t
 switchblade hotkeys set cmd:emoji ctrl+opt+t --replace
 switchblade hotkeys set cmd:emoji cmd+s --force    # takes ⌘S from every app
 switchblade hotkeys remove cmd:emoji
-switchblade aliases set cmd:timers tm       # also: list, remove
+switchblade aliases set cmd:timers 'tm, tmr'  # replaces all its aliases; also: list, remove
 switchblade favorites add cmd:timers --first
 switchblade favorites list                  # also: remove
 switchblade hidden add cmd:weather          # also: list, remove

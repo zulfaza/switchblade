@@ -1,7 +1,8 @@
 // Owned D3D12 renderer for ui on Windows (libs/ui/win/d3d12_win.c):
-// - 1 shared ID3D12Device across windows, selected via IDXGIFactory6::EnumAdapterByGpuPreference
+// - 1 shared ID3D12Device across windows, preferring the hardware adapter whose IDXGIOutput drives
+//   the primary monitor, then IDXGIFactory6::EnumAdapterByGpuPreference
 //   (DXGI_GPU_PREFERENCE_MINIMUM_POWER) + IDXGIAdapter1::GetDesc1 before D3D12CreateDevice
-//   (zero Optimus dGPU wakes), with clean EnumWarpAdapter fallback for headless CI.
+//   (zero Optimus dGPU wakes when the panel is wired to the iGPU), with EnumWarpAdapter fallback.
 // - Tightly bounded descriptor heaps: 1306-slot shader-visible SRV heap, 8-slot RTV heap,
 //   2 static root-signature samplers (0 sampler heap).
 // - Triple-buffered persistently mapped UPLOAD ring, 7 instanced scene PSOs
@@ -28,6 +29,7 @@
 #define COBJMACROS
 #endif
 #include "ui_win.h"
+#include "adapter_select_win.h"
 #include "compat/ui_clips.h"
 #include "shaders_dxil.inc"
 
@@ -222,7 +224,7 @@ typedef struct UiWinShared {
 } UiWinShared;
 
 static SRWLOCK      g_dev_lock = SRWLOCK_INIT;
-static UiWinShared *g_current[2] = { NULL, NULL }; // [0] = default (min-power HW -> WARP), [1] = forced WARP
+static UiWinShared *g_current[2] = { NULL, NULL }; // [0] = default (primary-display HW -> min-power HW -> WARP), [1] = forced WARP
 static uint64_t     g_next_gen[2] = { 1uLL, 1uLL };
 static bool         g_debug_layer_init = false;
 static bool         g_debug_layer_on = false;
@@ -574,6 +576,146 @@ static bool env_is_one(const char *name) {
     return n == 1u && buf[0] == '1';
 }
 
+_Static_assert(
+    UI_WIN_DXGI_ADAPTER_FLAG_SOFTWARE == (uint32_t)DXGI_ADAPTER_FLAG_SOFTWARE,
+    "UI_WIN_DXGI_ADAPTER_FLAG_SOFTWARE must match DXGI_ADAPTER_FLAG_SOFTWARE"
+);
+
+typedef struct DxgiSelectCtx {
+    IDXGIFactory6     *factory;
+    HMONITOR           primary_mon;
+    IDXGIAdapter1     *adapters[UI_WIN_ADAPTER_MAX_SCAN];
+    DXGI_ADAPTER_DESC1 descs[UI_WIN_ADAPTER_MAX_SCAN];
+    bool               desc_ok[UI_WIN_ADAPTER_MAX_SCAN];
+    uint32_t           cached;
+    ID3D12Device      *device;
+    DXGI_ADAPTER_DESC1 chosen_desc;
+    bool               chosen_desc_ok;
+} DxgiSelectCtx;
+
+static bool dxgi_select_get_info(void *raw, uint32_t idx, UiAdapterInfo *out) {
+    DxgiSelectCtx *c = (DxgiSelectCtx *)raw;
+    if (idx >= UI_WIN_ADAPTER_MAX_SCAN) return false;
+    if (idx >= c->cached) {
+        if (idx != c->cached) return false;
+        IDXGIAdapter1 *adapter = NULL;
+        HRESULT hr = IDXGIFactory6_EnumAdapterByGpuPreference(
+            c->factory, (UINT)idx, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+            &IID_IDXGIAdapter1, (void **)&adapter
+        );
+        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !adapter) return false;
+        DXGI_ADAPTER_DESC1 desc;
+        memset(&desc, 0, sizeof(desc));
+        HRESULT hd = IDXGIAdapter1_GetDesc1(adapter, &desc);
+        c->adapters[idx] = adapter;
+        c->descs[idx] = desc;
+        c->desc_ok[idx] = SUCCEEDED(hd);
+        c->cached = idx + 1u;
+    }
+    out->vendor_id = c->descs[idx].VendorId;
+    out->device_id = c->descs[idx].DeviceId;
+    out->flags = c->descs[idx].Flags;
+    out->desc_ok = c->desc_ok[idx];
+    return true;
+}
+
+static bool dxgi_select_drives_primary(void *raw, uint32_t idx) {
+    DxgiSelectCtx *c = (DxgiSelectCtx *)raw;
+    if (idx >= c->cached || !c->adapters[idx] || !c->primary_mon) return false;
+    for (UINT oi = 0u;; oi++) {
+        IDXGIOutput *out = NULL;
+        HRESULT hr = IDXGIAdapter1_EnumOutputs(c->adapters[idx], oi, &out);
+        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !out) break;
+        DXGI_OUTPUT_DESC od;
+        memset(&od, 0, sizeof(od));
+        bool hit = SUCCEEDED(IDXGIOutput_GetDesc(out, &od)) &&
+                   ui_win_output_matches_monitor(
+                       od.AttachedToDesktop != FALSE,
+                       (uintptr_t)od.Monitor,
+                       (uintptr_t)c->primary_mon
+                   );
+        COM_RELEASE(out);
+        if (hit) return true;
+    }
+    return false;
+}
+
+static bool dxgi_select_try_create(void *raw, uint32_t idx) {
+    DxgiSelectCtx *c = (DxgiSelectCtx *)raw;
+    if (idx >= c->cached || !c->adapters[idx]) return false;
+    ID3D12Device *dev = NULL;
+    HRESULT hr = D3D12CreateDevice(
+        (IUnknown *)c->adapters[idx], D3D_FEATURE_LEVEL_11_0,
+        &IID_ID3D12Device, (void **)&dev
+    );
+    if (SUCCEEDED(hr) && dev) {
+        c->device = dev;
+        c->chosen_desc = c->descs[idx];
+        c->chosen_desc_ok = c->desc_ok[idx];
+        return true;
+    }
+    COM_RELEASE(dev);
+    return false;
+}
+
+static bool dxgi_select_try_warp(void *raw) {
+    DxgiSelectCtx *c = (DxgiSelectCtx *)raw;
+    IDXGIAdapter1 *warp = NULL;
+    HRESULT hr = IDXGIFactory6_EnumWarpAdapter(c->factory, &IID_IDXGIAdapter1, (void **)&warp);
+    if (FAILED(hr) || !warp) return false;
+    DXGI_ADAPTER_DESC1 desc;
+    memset(&desc, 0, sizeof(desc));
+    bool ok_desc = SUCCEEDED(IDXGIAdapter1_GetDesc1(warp, &desc));
+    ID3D12Device *dev = NULL;
+    hr = D3D12CreateDevice((IUnknown *)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev);
+    COM_RELEASE(warp);
+    if (SUCCEEDED(hr) && dev) {
+        c->device = dev;
+        c->chosen_desc = desc;
+        c->chosen_desc_ok = ok_desc;
+        return true;
+    }
+    COM_RELEASE(dev);
+    return false;
+}
+
+static void log_chosen_adapter(
+    const DXGI_ADAPTER_DESC1 *desc,
+    bool desc_ok,
+    UiAdapterPickReason reason,
+    bool is_warp,
+    uint64_t generation
+) {
+    char name[256];
+    name[0] = '\0';
+    if (desc_ok && desc) {
+        int n = WideCharToMultiByte(CP_UTF8, 0u, desc->Description, -1, name, (int)sizeof(name), NULL, NULL);
+        if (n <= 0) name[0] = '\0';
+        for (size_t i = 0u; name[i] != '\0'; i++) {
+            unsigned char ch = (unsigned char)name[i];
+            if (ch < 0x20u || ch == '"') name[i] = ' ';
+        }
+    }
+    if (name[0] == '\0') snprintf(name, sizeof(name), "unknown");
+    unsigned vendor = (desc_ok && desc) ? (unsigned)desc->VendorId : 0u;
+    unsigned device = (desc_ok && desc) ? (unsigned)desc->DeviceId : 0u;
+    unsigned long luid_hi = (desc_ok && desc) ? (unsigned long)(uint32_t)desc->AdapterLuid.HighPart : 0ul;
+    unsigned long luid_lo = (desc_ok && desc) ? (unsigned long)desc->AdapterLuid.LowPart : 0ul;
+    int primary = (reason == UI_ADAPTER_PICK_PRIMARY_DISPLAY) ? 1 : 0;
+    char line[512];
+    snprintf(
+        line, sizeof(line),
+        "ui d3d12: adapter=\"%s\" vendor=0x%04x device=0x%04x luid=%08lx:%08lx "
+        "reason=%s primary=%d warp=%d gen=%llu\n",
+        name, vendor, device, luid_hi, luid_lo,
+        ui_win_adapter_reason_name(reason), primary, is_warp ? 1 : 0,
+        (unsigned long long)generation
+    );
+    fputs(line, stderr);
+    fflush(stderr);
+    OutputDebugStringA(line);
+}
+
 static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
     UiWinShared *s = calloc(1u, sizeof(UiWinShared));
     if (!s) return NULL;
@@ -606,51 +748,32 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         }
     }
 
-    s->is_warp = false;
-    if (!prefer_warp) {
-        // Select minimum-power adapter and inspect GetDesc1 BEFORE D3D12CreateDevice so Optimus
-        // dGPUs are never woken by enumeration or device creation.
-        for (UINT idx = 0u;; idx++) {
-            IDXGIAdapter1 *adapter = NULL;
-            hr = IDXGIFactory6_EnumAdapterByGpuPreference(
-                s->factory, idx, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-                &IID_IDXGIAdapter1, (void **)&adapter
-            );
-            if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !adapter) break;
-            DXGI_ADAPTER_DESC1 desc;
-            memset(&desc, 0, sizeof(desc));
-            HRESULT hd = IDXGIAdapter1_GetDesc1(adapter, &desc);
-            // Skip Microsoft Basic Render Driver (0x1414:0x008c) even when Windows omits
-            // DXGI_ADAPTER_FLAG_SOFTWARE on a display-only primary proxy (whose ResizeBuffers
-            // leaks 6 Event handles per resize), falling through to EnumWarpAdapter.
-            bool is_basic_render = (desc.VendorId == 0x1414u && desc.DeviceId == 0x008cu);
-            bool skip = FAILED(hd) || ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) || is_basic_render;
-            if (!skip) {
-                hr = D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&s->device);
-                if (SUCCEEDED(hr) && s->device) {
-                    COM_RELEASE(adapter);
-                    break;
-                }
-                COM_RELEASE(s->device);
-            }
-            COM_RELEASE(adapter);
-        }
+    // Prefer the hardware adapter driving the primary display so multi-GPU desktops with the
+    // monitor wired to the dGPU avoid cross-adapter copies; fall back to MINIMUM_POWER hardware
+    // (never waking an idle Optimus dGPU when the panel is on the iGPU), then WARP last.
+    POINT origin = { 0, 0 };
+    DxgiSelectCtx sel = {
+        .factory = s->factory,
+        .primary_mon = prefer_warp ? NULL : MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY),
+    };
+    UiAdapterOps ops = {
+        .ctx = &sel,
+        .get_info = dxgi_select_get_info,
+        .drives_primary = dxgi_select_drives_primary,
+        .try_create = dxgi_select_try_create,
+        .try_create_warp = dxgi_select_try_warp,
+    };
+    UiAdapterPickReason reason = ui_win_select_adapter(&ops, prefer_warp, sel.primary_mon != NULL, NULL);
+    for (uint32_t i = 0u; i < sel.cached; i++) {
+        COM_RELEASE(sel.adapters[i]);
     }
-
-    if (!s->device) {
-        // Headless CI / software fallback: WARP adapter via IDXGIFactory4::EnumWarpAdapter.
-        IDXGIAdapter1 *warp = NULL;
-        hr = IDXGIFactory6_EnumWarpAdapter(s->factory, &IID_IDXGIAdapter1, (void **)&warp);
-        if (SUCCEEDED(hr) && warp) {
-            hr = D3D12CreateDevice((IUnknown *)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&s->device);
-            COM_RELEASE(warp);
-        }
-        if (FAILED(hr) || !s->device) {
-            shared_destroy(s);
-            return NULL;
-        }
-        s->is_warp = true;
+    s->device = sel.device;
+    if (reason == UI_ADAPTER_PICK_NONE || !s->device) {
+        shared_destroy(s);
+        return NULL;
     }
+    s->is_warp = (reason == UI_ADAPTER_PICK_WARP || reason == UI_ADAPTER_PICK_WARP_FORCED);
+    log_chosen_adapter(&sel.chosen_desc, sel.chosen_desc_ok, reason, s->is_warp, generation);
 
     D3D12_COMMAND_QUEUE_DESC qd = {
         .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,

@@ -8,17 +8,37 @@ pub struct ActiveBrowserTab {
     pub browser: str
 }
 
-/// Replace the quicklinks. A shortcut whose link goes away or comes back is unregistered or registered.
-priv fn app_set_quicklinks(mut st: LauncherState, host: HostHandle, move next: Vec<Quicklink>) needs { Input } {
-    let gone = app_missing_hotkeys(st)
-    st.catalog.quicklinks = next
-    if gone != app_missing_hotkeys(st) && !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
-}
-
 priv fn app_commit_quicklinks(mut st: LauncherState, host: HostHandle, move next: Vec<Quicklink>) -> bool needs { Store, Input, std.sys.Fs } {
     if st.is_live() && !save_quicklink_change(st.home, st.catalog.quicklinks, next) { return false }
-    app_set_quicklinks(mut st, host, move next)
+    app_replace_quicklinks(mut st, host, move next)
     true
+}
+
+/// A removed quicklink releases its chord; restoring it reclaims the saved slot.
+priv fn active_quicklink_hotkeys(st: LauncherState) -> Vec<str> {
+    let out: Vec<str> = []
+    for hk in st.overrides.hotkeys {
+        if hk.key.starts_with("ql:") && app_hotkey_enabled(st, hk.key) { out.push(hk.key.clone()) }
+    }
+    out
+}
+
+/// Replace `st.catalog.quicklinks` and re-sync custom hotkeys only when active `ql:` bindings change.
+priv fn app_replace_quicklinks(mut st: LauncherState, host: HostHandle, move fresh: Vec<Quicklink>) needs { Input } {
+    let before = active_quicklink_hotkeys(st)
+    st.catalog.quicklinks = fresh
+    if !st.overlay.actions.recording() && before != active_quicklink_hotkeys(st) {
+        let _ = app_sync_custom_hotkeys(st, host)
+    }
+}
+
+/// Re-read `quicklinks.tsv` from disk (keeping the current list on read failure) and sync hotkeys.
+priv fn app_reload_quicklinks(mut st: LauncherState, host: HostHandle) needs { Input, std.sys.Fs } {
+    match host_read_config(st.home, "quicklinks.tsv") {
+        ConfigRead.Text { text } => app_replace_quicklinks(mut st, host, merge_quicklinks_tsv(text))
+        ConfigRead.Missing => app_replace_quicklinks(mut st, host, merge_quicklinks_tsv(""))
+        ConfigRead.Failed => ()
+    }
 }
 
 /// Refilter the Quicklinks list; selection follows `keep_keyword` when set, else stays clamped.
@@ -115,7 +135,7 @@ priv fn app_edit_quicklink_from_root(mut st: LauncherState, mut vs: LauncherView
     }
 }
 
-/// Delete `link` and its shortcut, and say what happened; false when the link stays.
+/// Delete `link`, its shortcut and its aliases, and say what happened; false when the link stays.
 priv fn app_delete_quicklink(mut st: LauncherState, host: HostHandle, link: Quicklink, now_ns: u64) -> bool needs { Store, Input, std.sys.Fs } {
     let next = quicklinks_delete(st.catalog.quicklinks, link.keyword)
     if !app_commit_quicklinks(mut st, host, move next) {
@@ -123,7 +143,7 @@ priv fn app_delete_quicklink(mut st: LauncherState, host: HostHandle, link: Quic
         return false
     }
     let key = quicklink_key(link)
-    let forgot = !app_hotkey_missing(st, key) || app_forget_hotkey(mut st, host, key)
+    let forgot = !app_hotkey_missing(st, key) || app_forget_bindings(mut st, host, key)
     if forgot { app_set_toast(mut st, "Deleted quicklink \"${link.keyword}\"", now_ns) } else { app_refuse(mut st, "Couldn’t save shortcuts", now_ns) }
     true
 }
@@ -157,15 +177,35 @@ priv fn quicklink_rename_pair(orig_keyword: str, new_keyword: str) -> Option<(st
 }
 
 /// Move pins, hidden state, aliases, hotkeys, Root fallbacks, and usage after a quicklink keyword rename.
+/// If the source has a hotkey, drop any dormant orphan binding on the destination so the renamed item keeps its chord.
+priv fn quicklink_migrate_overrides(mut ov: OverrideStore, pair: (str, str)) -> bool {
+    let (old_k, new_k) = pair
+    let dropped = OverrideStore.get_hotkey(ov, old_k) is .Some && OverrideStore.clear_hotkey(mut ov, new_k)
+    let pairs: Vec<(str, str)> = [(old_k.clone(), new_k.clone())]
+    OverrideStore.migrate_legacy_keys(mut ov, pairs) || dropped
+}
+
 priv fn app_migrate_item_key(mut st: LauncherState, host: HostHandle, move pair: (str, str)) needs { Store, Input } {
+    let ov_changed = quicklink_migrate_overrides(mut st.overrides, pair)
     let pairs: Vec<(str, str)> = [pair]
-    let ov_changed = OverrideStore.migrate_legacy_keys(mut st.overrides, pairs)
     let us_changed = UsageStore.migrate_legacy_keys(mut st.catalog.usage, pairs)
     if ov_changed {
         if st.is_live() { save_override_store(st.home, st.overrides) }
         if !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
     }
     if us_changed && st.is_live() { save_usage_store(st.home, st.catalog.usage) }
+}
+
+/// Offline counterpart of [[app_forget_bindings]] for `ctl quicklinks remove`.
+priv fn ctl_remove_quicklink_bindings_offline(home: str, key: str) needs { Store, std.sys.Fs } {
+    if (try ctl_lock_offline_config(home, "overrides.tsv")) is .Ok(ov_fd) {
+        defer std.sys.Fs.close_quiet(move ov_fd)
+        if ctl_config_read_overrides(home) is .Ok((_, ov)) {
+            let cleared_hk = OverrideStore.clear_hotkey(mut ov, key)
+            let cleared_al = OverrideStore.clear_aliases(mut ov, key)
+            if cleared_hk || cleared_al { save_override_store(home, ov) }
+        }
+    }
 }
 
 priv fn app_quicklinks_save_editor(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
@@ -282,16 +322,6 @@ priv fn app_quicklinks_open_selected(mut st: LauncherState, mut vs: LauncherView
     app_open_quicklink(mut st, mut vs, host, link, query, now_ns)
 }
 
-/// A quicklink's hotkey: open it, or show the panel first when it asks for a query or fields.
-priv fn app_run_quicklink_hotkey(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    let link = for q in st.catalog.quicklinks { if quicklink_key(q) == key { break q.clone() } } else {
-        app_summon_toast(mut st, mut vs, host, "Quicklink \"${alias_key_tail(key)}\" no longer exists", now_ns)
-        return ()
-    }
-    if !st.visible && (quicklink_takes_query(link) || quicklink_has_args(link)) { app_summon(mut st, mut vs, host, now_ns) }
-    app_open_quicklink(mut st, mut vs, host, link, "", now_ns)
-}
-
 /// Open `link`, which the user found with `query`; "" when no search led to it.
 priv fn app_open_quicklink(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, link: Quicklink, query: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if quicklink_takes_query(link) {
@@ -305,6 +335,44 @@ priv fn app_open_quicklink(mut st: LauncherState, mut vs: LauncherViewState, hos
         if st.is_live() {
             save_usage_store(st.home, st.catalog.usage)
             if st.visible { app_hide(mut st, host) }
+            app_open_quicklink_url(mut st, mut vs, host, url, link, now_ns)
+        } else {
+            app_set_toast(mut st, quicklink_opened_toast(link), now_ns)
+        }
+    }
+}
+
+/// A user hotkey bound to a quicklink (`ql:<keyword>`): open plain URLs, folders and app links
+/// directly without showing Switchblade, or summon and prompt when the link takes `{query}` or `{argument}`.
+priv fn app_run_quicklink_hotkey(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.is_live() && st.home.len() > 0 {
+        app_reload_quicklinks(mut st, host)
+    }
+    let kw = key[3..key.len()].clone()
+    let idx = match quicklink_find_idx(st.catalog.quicklinks, kw) {
+        .Some(i) => i
+        .None => {
+            if !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
+            app_summon_toast(mut st, mut vs, host, "Quicklink \"$kw\" no longer exists", now_ns)
+            return ()
+        }
+    }
+    let link = st.catalog.quicklinks[idx].clone()
+    if quicklink_takes_query(link) || quicklink_has_args(link) {
+        if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+        if template_form_open(st) { app_template_form_close(mut st) }
+        ActionsMenuState.close(mut st.overlay.actions)
+        if quicklink_takes_query(link) {
+            st.scope = SearchScope.Root
+            if st.screenshots.active { app_leave_screenshots(mut st, host) }
+        }
+        app_stage_or_prompt_quicklink(mut st, mut vs, host, link)
+    } else {
+        let url = link.url.clone()
+        UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
+        if st.visible { app_hide(mut st, host) }
+        if st.is_live() {
+            save_usage_store(st.home, st.catalog.usage)
             app_open_quicklink_url(mut st, mut vs, host, url, link, now_ns)
         } else {
             app_set_toast(mut st, quicklink_opened_toast(link), now_ns)

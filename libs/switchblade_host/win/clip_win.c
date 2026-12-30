@@ -1503,6 +1503,45 @@ static bool clip_write_image_to_clipboard(HWND owner, const uint8_t *dib, size_t
     return ok;
 }
 
+uint64_t switchblade_mac_read_clipboard_image(uint64_t host, const uint8_t *dir, uint64_t dir_len,
+                                              uint8_t *out_buf, uint64_t out_cap) {
+    (void)host;
+    if (!dir || dir_len == 0u || dir_len > CLIP_PATH_CAP || !out_buf || out_cap == 0u) return 0u;
+    if (memchr(dir, 0, (size_t)dir_len)) return 0u;
+    uint8_t *png = NULL;
+    size_t png_len = 0u;
+    uint32_t pw = 0u, ph = 0u;
+    bool has_text = false;
+    ClipImgResult r = clip_read_clipboard_png(&png, &png_len, &pw, &ph, &has_text);
+    if (r != CLIP_IMG_OK || !png || png_len == 0u) {
+        if (png) free(png);
+        return 0u;
+    }
+    static uint64_t s_paste_seq = 1u;
+    uint64_t seq = s_paste_seq++;
+    size_t path_cap = (size_t)dir_len + 64u;
+    char *path = (char *)malloc(path_cap);
+    if (!path) { free(png); return 0u; }
+    int pwrote = snprintf(path, path_cap, "%.*s/paste-%llu.png", (int)dir_len, (const char *)dir,
+                          (unsigned long long)seq);
+    uint64_t result = 0u;
+    if (pwrote > 0 && (uint64_t)pwrote < (uint64_t)path_cap && (uint64_t)pwrote < out_cap) {
+        if (switchblade_mac_write_private_file((const uint8_t *)path, (uint64_t)pwrote,
+                                               png, (uint64_t)png_len) != 0u) {
+            memcpy(out_buf, path, (size_t)pwrote);
+            result = (uint64_t)pwrote;
+        }
+    }
+    free(path);
+    free(png);
+    return result;
+}
+
+uint64_t switchblade_mac_drop_read(uint64_t host, uint8_t *out_buf, uint64_t out_cap) {
+    (void)host; (void)out_buf; (void)out_cap;
+    return 0u;
+}
+
 uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *dir, uint64_t dir_len,
                                               uint8_t *out_buf, uint64_t out_cap) {
     clip_listener_ensure(host);

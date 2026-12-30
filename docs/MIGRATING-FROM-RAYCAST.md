@@ -442,8 +442,9 @@ A	sig	snip:;sig
   **Hyperkey** with Shift to keep pressing them with one key.
 - Hotkeys target `app:`, `cmd:`, `snip:`, `script:` and `ext:` only. Not quicklinks, panes or files.
   A hotkey on a command of a pack switched off in Settings › Extensions stays unregistered.
-- macOS: up to 64 custom chords. On Linux, the built-in Summon Hotkey uses X11 or the Wayland
-  `GlobalShortcuts` portal (`Alt+Space` by default); when the portal is unavailable, bind a
+- macOS: up to 64 custom chords. On Linux, the built-in Summon Hotkey uses X11 or a Wayland
+  `GlobalShortcuts` portal that assigns keys (`Alt+Space` by default); on Hyprland (whose portal
+  does not assign keys) or when the portal is unavailable, bind a
   compositor shortcut to `switchblade --toggle` (summon), or bind custom chords to
   `switchblade ctl run "<target>"` when the target is a built-in
   command (`cmd:clipboard`, `cmd:processes`, or its title, "Clipboard"), an extension command

@@ -38,6 +38,11 @@ typedef void (*UiMetalPostPassFn)(void *ctx, void *mtl_device, void *mtl_cmd_buf
 void *blood_mac_nswindow(uint64_t host);
 void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 
+// Optional file-URL drag-and-drop hook on the native window (main thread only).
+// `paths_nl` holds newline-separated UTF-8 POSIX paths (no trailing NUL guaranteed).
+typedef void (*UiFileDropFn)(void *ctx, const char *paths_nl, uint64_t len);
+void  blood_mac_set_file_drop_handler(uint64_t host, UiFileDropFn fn, void *ctx);
+
 // Custom per-material Metal fragment pipeline slots (1..UI_MAX_MATERIALS), selected when
 // QuadInst.kind == UI_QUAD_MATERIAL_BASE + slot (reusing quad_vs and quad_fs's dual-source
 // QuadFOut blend contract; pass msl_src == NULL / msl_len == 0 to clear). Returns slot or 0.

@@ -25,14 +25,16 @@ pub enum SummonHotkey {
     CmdSpace,
     OptSpace,
     CtrlSpace,
+    Copilot,
     Custom { mac_keycode: u32, mods: u32, key_ascii: u32 = 0 },
 }
 
 /// Windows and Linux have no Spotlight, so their normal default is Alt+Space; an explicit
-/// preference still wins. macOS keeps the `Auto` choice.
+/// preference still wins (except Windows-only `Copilot` on other platforms). macOS keeps `Auto`.
 @budget(max_heap_allocs: 0)
 priv fn startup_summon_pref(platform: Platform, pref: SummonHotkey) -> SummonHotkey {
-    if !platform.is_macos() && pref is SummonHotkey.Auto { SummonHotkey.OptSpace } else { pref }
+    let p = if !platform.is_windows() && pref is SummonHotkey.Copilot { SummonHotkey.Auto } else { pref }
+    if !platform.is_macos() && p is SummonHotkey.Auto { SummonHotkey.OptSpace } else { p }
 }
 
 /// True when startup should register `⌘Space` rather than `⌥Space`: never when `OptSpace` was
@@ -40,7 +42,7 @@ priv fn startup_summon_pref(platform: Platform, pref: SummonHotkey) -> SummonHot
 @budget(max_heap_allocs: 0)
 priv fn resolve_summon_hotkey(pref: SummonHotkey, spotlight_active: bool) -> bool {
     match pref {
-        SummonHotkey.OptSpace | SummonHotkey.CtrlSpace | SummonHotkey.Custom { .. } => false
+        SummonHotkey.OptSpace | SummonHotkey.CtrlSpace | SummonHotkey.Copilot | SummonHotkey.Custom { .. } => false
         SummonHotkey.Auto | SummonHotkey.CmdSpace => !spotlight_active
     }
 }
@@ -429,12 +431,46 @@ pub fn OverrideStore.unignore_clip_pattern(mut o: OverrideStore, raw: str) -> bo
     o.ignored_patterns.len() < before
 }
 
-pub fn OverrideStore.set_alias(mut o: OverrideStore, alias_raw: str, key: str) {
+/// Add one alias for `key` without dropping its other aliases. Each alias stays unique across items;
+/// if `key` already owns it, its position is kept, and if another item owns it, `key` takes it over.
+pub fn OverrideStore.add_alias(mut o: OverrideStore, alias_raw: str, key: str) {
     let a = std.text.lower(std.text.trim(alias_raw))
-    o.aliases.retain(|item: UserAlias| -> bool { item.key != key && (a.len() == 0 || item.alias != a) })
-    if a.len() >= 1 && a.len() <= ALIAS_MAX {
-        o.aliases.push(UserAlias { alias: a, key: key.clone() })
+    if key.len() == 0 || a.len() == 0 || a.len() > ALIAS_MAX { return () }
+    for item in o.aliases {
+        if item.alias == a && item.key == key { return () }
     }
+    o.aliases.retain(|item: UserAlias| -> bool { item.alias != a })
+    o.aliases.push(UserAlias { alias: a, key: key.clone() })
+}
+
+/// Replace all of `key`'s aliases with a single alias, or clear them when `alias_raw` is blank.
+pub fn OverrideStore.set_alias(mut o: OverrideStore, alias_raw: str, key: str) {
+    let _ = OverrideStore.clear_aliases(mut o, key)
+    OverrideStore.add_alias(mut o, alias_raw, key)
+}
+
+/// Replace all of `key`'s aliases with `aliases`, keeping order and deduplicating.
+pub fn OverrideStore.set_aliases(mut o: OverrideStore, aliases: Vec<str>, key: str) {
+    let _ = OverrideStore.clear_aliases(mut o, key)
+    for raw in aliases {
+        OverrideStore.add_alias(mut o, raw, key)
+    }
+}
+
+/// Remove one alias from `key`, leaving its other aliases intact; false when `key` did not own it.
+pub fn OverrideStore.remove_alias(mut o: OverrideStore, alias_raw: str, key: str) -> bool {
+    let a = std.text.lower(std.text.trim(alias_raw))
+    if a.len() == 0 { return false }
+    let before = o.aliases.len()
+    o.aliases.retain(|item: UserAlias| -> bool { !(item.key == key && item.alias == a) })
+    o.aliases.len() < before
+}
+
+/// Remove every alias for `key`; false when it had none.
+pub fn OverrideStore.clear_aliases(mut o: OverrideStore, key: str) -> bool {
+    let before = o.aliases.len()
+    o.aliases.retain(|item: UserAlias| -> bool { item.key != key })
+    o.aliases.len() < before
 }
 
 /// Returns 2 on exact alias match, 1 on alias prefix match, 0 otherwise.
@@ -603,10 +639,10 @@ pub fn OverrideStore.migrate_legacy_keys(mut o: OverrideStore, pairs: Vec<(str, 
     o.hidden_keys = next_hid_keys
     ov_rebuild_hidden_file_paths(mut o)
 
-    let seen_alias_keys: Map<str, bool> = Map.new()
+    let seen_aliases: Map<str, bool> = Map.new()
     for item in o.aliases {
         if override_lookup_migration(item.key, pairs) is .None {
-            seen_alias_keys.insert(item.key.clone(), true)
+            seen_aliases.insert(item.alias.clone(), true)
         }
     }
     let next_aliases: Vec<UserAlias> = []
@@ -614,8 +650,8 @@ pub fn OverrideStore.migrate_legacy_keys(mut o: OverrideStore, pairs: Vec<(str, 
         match override_lookup_migration(item.key, pairs) {
             .Some(nk) => {
                 changed = true
-                if !seen_alias_keys.contains(nk) {
-                    seen_alias_keys.insert(nk.clone(), true)
+                if !seen_aliases.contains(item.alias) {
+                    seen_aliases.insert(item.alias.clone(), true)
                     next_aliases.push(UserAlias { alias: item.alias.clone(), key: nk })
                 }
             }

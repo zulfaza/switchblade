@@ -392,3 +392,126 @@ uint64_t switchblade_mac_clipboard_source(uint64_t host, uint8_t *out_buf, uint6
     if (wrote <= 0) return 0;
     return (uint64_t)wrote < out_cap ? (uint64_t)wrote : (out_cap - 1uLL);
 }
+
+#define SB_PASTE_IMG_MAX_BYTES (16u * 1024u * 1024u)
+static _Atomic uint64_t g_paste_img_seq = 1uLL;
+
+static uint64_t pb_copy_too_large(uint8_t *out_buf, uint64_t out_cap) {
+    static const char kTag[] = "!too_large";
+    size_t len = sizeof(kTag) - 1u;
+    if (out_cap <= len) return 0uLL;
+    memcpy(out_buf, kTag, len);
+    return (uint64_t)len;
+}
+
+uint64_t switchblade_mac_read_clipboard_image(uint64_t host, const uint8_t *dir, uint64_t dir_len, uint8_t *out_buf, uint64_t out_cap) {
+    SwitchbladeDesktop *d = desktop_for(host);
+    if (!d || !dir || dir_len == 0 || !out_buf || out_cap == 0 || d->headless) return 0uLL;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (pb_is_blocked_for_paste(pb, front)) return 0uLL;
+        NSInteger cc = pb.changeCount;
+
+        static const struct {
+            __unsafe_unretained NSString *uti;
+            const char *ext;
+        } kTypes[] = {
+            { @"public.png", "png" },
+            { @"public.jpeg", "jpg" },
+            { @"org.webmproject.webp", "webp" },
+            { @"com.compuserve.gif", "gif" },
+        };
+        for (size_t i = 0; i < sizeof(kTypes) / sizeof(kTypes[0]); i++) {
+            if (![pb availableTypeFromArray:@[kTypes[i].uti]]) continue;
+            NSData *data = [pb dataForType:kTypes[i].uti];
+            if (pb.changeCount != cc) return 0uLL;
+            if (!data || data.length == 0) continue;
+            if (data.length > SB_PASTE_IMG_MAX_BYTES) return pb_copy_too_large(out_buf, out_cap);
+            NSString *dir_str = g2_ns_from_utf8(dir, dir_len);
+            if (!dir_str || dir_str.length == 0) return 0uLL;
+            uint64_t seq = atomic_fetch_add(&g_paste_img_seq, 1uLL);
+            NSString *name = [NSString stringWithFormat:@"paste-%llu.%s", (unsigned long long)seq, kTypes[i].ext];
+            NSString *full = [dir_str stringByAppendingPathComponent:name];
+            const char *full_fs = full.fileSystemRepresentation;
+            if (!full_fs) return 0uLL;
+            NSData *utf8 = [full dataUsingEncoding:NSUTF8StringEncoding];
+            if (!utf8 || utf8.length == 0 || (uint64_t)utf8.length > out_cap) return 0uLL;
+            if (!switchblade_mac_write_private_file((const uint8_t *)full_fs, strlen(full_fs),
+                                                    (const uint8_t *)data.bytes, (uint64_t)data.length)) {
+                return 0uLL;
+            }
+            memcpy(out_buf, utf8.bytes, utf8.length);
+            return (uint64_t)utf8.length;
+        }
+
+        if ([pb availableTypeFromArray:@[NSPasteboardTypeTIFF]]) {
+            NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+            if (pb.changeCount != cc) return 0uLL;
+            if (tiff && tiff.length > SB_PASTE_IMG_MAX_BYTES) return pb_copy_too_large(out_buf, out_cap);
+            uint64_t n = gui2_sys_save_pasteboard_image(pb, dir, dir_len, out_buf, out_cap);
+            if (n == 0 || pb.changeCount != cc) return 0uLL;
+            // gui2_sys_save_pasteboard_image emits "<path>\t<w>\t<h>"; return only "<path>".
+            for (uint64_t i = 0; i < n; i++) {
+                if (out_buf[i] == '\t') return i;
+            }
+            return n;
+        }
+        return 0uLL;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Panel file-URL drag-and-drop inbox (macOS; posts SWITCHBLADE_MENU_FILES_DROPPED)
+// -----------------------------------------------------------------------------
+
+#define SB_DROP_BUF_CAP 16384u
+static pthread_mutex_t g_drop_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_drop_host = 0uLL;
+static char g_drop_buf[SB_DROP_BUF_CAP];
+static size_t g_drop_len = 0u;
+
+static void desktop_on_file_drop(void *ctx, const char *paths_nl, uint64_t len) {
+    (void)ctx;
+    if (!paths_nl || len == 0uLL || len > SB_DROP_BUF_CAP) return;
+    if (memchr(paths_nl, 0, (size_t)len) != NULL) return;
+    pthread_mutex_lock(&g_drop_mu);
+    memcpy(g_drop_buf, paths_nl, (size_t)len);
+    g_drop_len = (size_t)len;
+    pthread_mutex_unlock(&g_drop_mu);
+    uint64_t host = atomic_load(&g_drop_host);
+    if (host != 0uLL) {
+        switchblade_desktop_notify_host(host, SWITCHBLADE_MENU_FILES_DROPPED);
+    }
+}
+
+void switchblade_drop_attach(uint64_t host) {
+    if (host == 0uLL) return;
+    atomic_store(&g_drop_host, host);
+    blood_mac_set_file_drop_handler(host, desktop_on_file_drop, NULL);
+}
+
+void switchblade_drop_detach(uint64_t host) {
+    blood_mac_set_file_drop_handler(host, NULL, NULL);
+    uint64_t expected = host;
+    (void)atomic_compare_exchange_strong(&g_drop_host, &expected, 0uLL);
+    pthread_mutex_lock(&g_drop_mu);
+    g_drop_len = 0u;
+    pthread_mutex_unlock(&g_drop_mu);
+}
+
+uint64_t switchblade_mac_drop_read(uint64_t host, uint8_t *out_buf, uint64_t out_cap) {
+    SwitchbladeDesktop *d = desktop_for(host);
+    if (!d || !out_buf || out_cap == 0uLL || d->headless) return 0uLL;
+    pthread_mutex_lock(&g_drop_mu);
+    size_t n = g_drop_len;
+    if (n == 0u || (uint64_t)n > out_cap) {
+        g_drop_len = 0u;
+        pthread_mutex_unlock(&g_drop_mu);
+        return 0uLL;
+    }
+    memcpy(out_buf, g_drop_buf, n);
+    g_drop_len = 0u;
+    pthread_mutex_unlock(&g_drop_mu);
+    return (uint64_t)n;
+}

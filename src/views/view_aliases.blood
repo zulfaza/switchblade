@@ -2,7 +2,50 @@
 namespace switchblade
 
 priv const ALIAS_BADGE_H: f32 = 18.0
+priv const ALIAS_BADGE_GAP: f32 = 4.0
 priv const ALIAS_GAP: f32 = 8.0
+
+/// Width of one alias pill badge.
+priv fn alias_pill_w(label: str) -> f32 needs { TextMeasure } {
+    view_text_w(label, TYPE_CHIP, 1) + 2.0 * PAD_INNER
+}
+
+/// Pill labels to draw for `alias` (single or comma-separated) inside `room`, plus their total
+/// width. Keeps at least 80 pt for the title and collapses overflowing trailing aliases into `+N`.
+priv fn alias_badge_layout(alias: str, room: f32) -> (Vec<str>, f32) needs { TextMeasure } {
+    if alias.len() == 0 || room <= ALIAS_GAP + 80.0 { return ([], 0.0) }
+    let budget = room - ALIAS_GAP - 80.0
+    if !alias.contains(",") {
+        let w = alias_pill_w(alias)
+        return if w <= budget { ([alias.clone()], w) } else { ([], 0.0) }
+    }
+    let parts = alias_parse_list(alias)
+    let n = parts.len()
+    if n == 0 { return ([], 0.0) }
+    let widths: Vec<f32> = Vec.with_capacity(n)
+    let total: f32 = 0.0
+    for i: u64 in 0..n {
+        let w = alias_pill_w(parts[i])
+        widths.push(w)
+        total += w + (if i > 0 { ALIAS_BADGE_GAP } else { 0.0 })
+    }
+    if total <= budget { return (parts, total) }
+    let k = n - 1
+    while k >= 1 {
+        let sum: f32 = 0.0
+        for i: u64 in 0..k { sum += widths[i] + ALIAS_BADGE_GAP }
+        let more = "+${n - k}"
+        let w = sum + alias_pill_w(more)
+        if w <= budget {
+            let out: Vec<str> = Vec.with_capacity(k + 1)
+            for i: u64 in 0..k { out.push(parts[i].clone()) }
+            out.push(more)
+            return (out, w)
+        }
+        k -= 1
+    }
+    ([], 0.0)
+}
 
 /// Root and Settings share one title line. Reserve a whole badge and accessory clearance
 /// before fitting the title. Never let a broken shortcut label squeeze out the title.
@@ -22,8 +65,8 @@ priv fn view_emit_alias_title_fit(
     let ov: u8 = if (layer & ui.QUAD_OVERLAY) != 0 { RUN_OV } else { 0 }
     let state = if selected { State.Selected } else { State.Rest }
     let room = std.num.max(right - x - ALIAS_GAP, 0.0)
-    let badge_w = if alias.len() > 0 { view_text_w(alias, TYPE_CHIP, 1) + 2.0 * PAD_INNER } else { 0.0 }
-    let show = badge_w > 0.0 && room >= badge_w + ALIAS_GAP + 80.0
+    let (badges, badge_w) = alias_badge_layout(alias, room)
+    let show = badge_w > 0.0
     let limit = std.num.min(title_limit, if show { room - badge_w - ALIAS_GAP } else { room })
     let natural = view_text_w(title, TYPE_ROW, 0)
     let (text, hl_mask): (str, u64) = if natural <= limit {
@@ -47,10 +90,16 @@ priv fn view_emit_alias_title_fit(
         view_text(mut vs, r, clip, text, size: TYPE_ROW, align: ov, ink: if selected { Ink.Title } else { Ink.Text }, state: state)
     }
     if !show { return (r.right(), false) }
-    let badge = ui.Rect { x: x + w + ALIAS_GAP, y: cy - ALIAS_BADGE_H * 0.5, w: badge_w, h: ALIAS_BADGE_H }
-    view_layer_box(mut vs, badge, clip, layer & ui.QUAD_OVERLAY, badge.h * 0.5, 0.0, view_glass_themed(vs.th, GlassTone.ChipActive), ui.Color.clear())
-    view_text(mut vs, badge, clip, alias, size: TYPE_CHIP, weight: 1, align: 1 | ov, ink: Ink.Quiet, state: state)
-    (badge.right(), true)
+    let bx = x + w + ALIAS_GAP
+    let fill = view_glass_themed(vs.th, GlassTone.ChipActive)
+    for label in badges {
+        let bw = alias_pill_w(label)
+        let badge = ui.Rect { x: bx, y: cy - ALIAS_BADGE_H * 0.5, w: bw, h: ALIAS_BADGE_H }
+        view_layer_box(mut vs, badge, clip, layer & ui.QUAD_OVERLAY, badge.h * 0.5, 0.0, fill, ui.Color.clear())
+        view_text(mut vs, badge, clip, label, size: TYPE_CHIP, weight: 1, align: 1 | ov, ink: Ink.Quiet, state: state)
+        bx = badge.right() + ALIAS_BADGE_GAP
+    }
+    (bx - ALIAS_BADGE_GAP, true)
 }
 
 /// Wider Edit Alias popover on Windows so `Remove [Ctrl] [Backspace]` clears `Cancel [Esc]` and `Save [Enter]`.
@@ -76,9 +125,20 @@ priv fn alias_prefix_w(draft: str, at: u64) -> f32 needs { TextMeasure } {
     if at == 0 { 0.0 } else { view_text_w(draft[0..at].clone(), TYPE_LABEL, 0) }
 }
 
-/// Snap a click to the closest character boundary in the same font as the field.
-priv fn alias_cursor_at(draft: str, lay: PopLayout, px: f32) -> u64 needs { TextMeasure } {
-    let x = px - alias_input_rect(lay).x - SETTINGS_FIELD_PAD_X
+/// Horizontal scroll offset for the alias field so the caret stays visible on long drafts.
+priv fn alias_field_scroll(draft: str, cursor: u64, line_w: f32) -> (f32, f32) needs { TextMeasure } {
+    if draft.len() == 0 { return (0.0, 0.0) }
+    let full_w = view_text_w(draft, TYPE_LABEL, 0)
+    let cur = ti_clamp(draft, cursor)
+    let cx = if cur == draft.len() { full_w } else { alias_prefix_w(draft, cur) }
+    (full_w, ti_scroll_x(full_w, cx, line_w))
+}
+
+/// Snap a click to the closest character boundary in the same font and scroll offset as the field.
+priv fn alias_cursor_at(draft: str, cursor: u64, lay: PopLayout, px: f32) -> u64 needs { TextMeasure } {
+    let r = alias_input_rect(lay)
+    let (_, sx) = alias_field_scroll(draft, cursor, r.w - SETTINGS_FIELD_PAD_X * 2.0)
+    let x = px - r.x - SETTINGS_FIELD_PAD_X + sx
     let prev: f32 = 0.0
     let i: u64 = 0
     while i < draft.len() {
@@ -95,18 +155,25 @@ priv fn alias_field(mut vs: LauncherViewState, ed: AliasEditorState, lay: PopLay
     let r = alias_input_rect(lay)
     view_layer_box(mut vs, r, clip, LAYER_OV, RADIUS_CONTROL, 1.0, view_glass_themed(vs.th, GlassTone.Control), view_glass_themed(vs.th, GlassTone.AccentStrong))
     let line = r.inset_xy(SETTINGS_FIELD_PAD_X, (r.h - 20.0) * 0.5)
+    let text_clip = r.inset_xy(SETTINGS_FIELD_PAD_X - 3.0, 3.0)
+    let (full_w, sx) = alias_field_scroll(ed.draft, ed.cursor, line.w)
     let (lo, hi) = ti_sel_range(ed.draft, ed.cursor, ed.anchor)
     let x = alias_prefix_w(ed.draft, lo)
     if hi > lo {
-        let sel = line.offset(x - 1.0, 0.0).with_w(alias_prefix_w(ed.draft, hi) - x + 2.0)
-        view_layer_box(mut vs, sel, clip, LAYER_OV, 3.0, 0.0, view_glass_themed(vs.th, GlassTone.AccentFill), ui.Color.clear())
+        let sel = line.offset(x - sx - 1.0, 0.0).with_w(alias_prefix_w(ed.draft, hi) - x + 2.0)
+        view_layer_box(mut vs, sel, text_clip, LAYER_OV, 3.0, 0.0, view_glass_themed(vs.th, GlassTone.AccentFill), ui.Color.clear())
     } else {
-        let caret = line.inset_xy(0.0, 2.0).offset(if lo == 0 { -2.0 } else { x + 1.0 }, 0.0).with_w(1.5)
-        view_layer_box(mut vs, caret, clip, LAYER_OV, 0.75, 0.0, view_glass_themed(vs.th, GlassTone.Caret), ui.Color.clear())
+        let caret = line.inset_xy(0.0, 2.0).offset(if lo == 0 { -2.0 } else { x - sx + 1.0 }, 0.0).with_w(1.5)
+        view_layer_box(mut vs, caret, text_clip, LAYER_OV, 0.75, 0.0, view_glass_themed(vs.th, GlassTone.Caret), ui.Color.clear())
     }
     let empty = ed.draft.len() == 0
-    let shown = if empty { "Alias, e.g. ${alias_example(ed.title)}" } else { ed.draft.clone() }
-    view_text(mut vs, line, clip, shown, size: TYPE_LABEL, align: RUN_OV, ink: if empty { Ink.Faint } else { Ink.Title })
+    if empty {
+        let hint = view_fit_text("Alias, e.g. ${alias_example(ed.title)} (comma-separated)", line.w, TYPE_LABEL, 0)
+        view_text(mut vs, line, text_clip, hint, size: TYPE_LABEL, align: RUN_OV, ink: Ink.Faint)
+    } else {
+        let tr = if full_w > line.w { line.offset(-sx, 0.0).with_w(full_w + 16.0) } else { line }
+        view_text(mut vs, tr, text_clip, ed.draft, size: TYPE_LABEL, align: RUN_OV, ink: Ink.Title)
+    }
     if ed.note.len() > 0 {
         let note = lay.place(POP_SPINE_X, POP_INPUT_H + POP_ROW_H + POP_PAD, r.w, 20.0)
         view_text(mut vs, note, clip, view_fit_text(ed.note, note.w, TYPE_UI, 0), size: TYPE_UI, align: RUN_OV, ink: Ink.Warn)

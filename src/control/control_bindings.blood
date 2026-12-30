@@ -89,7 +89,7 @@ priv fn ctl_binding_stored(mut st: LauncherState, host: HostHandle, text: str, k
     let low = std.text.lower(text)
     for key in binding_keys(st, kind) {
         let (title, _, _) = hotkey_row_label(st, key)
-        if std.text.lower(title) == low || (kind is .Aliases && OverrideStore.get_alias(st.overrides, key) == low) { return .Ok(key.clone()) }
+        if std.text.lower(title) == low || (kind is .Aliases && OverrideStore.get_aliases(st.overrides, key).contains(low)) { return .Ok(key.clone()) }
     }
     ctl_binding_item(mut st, host, text, kind, now_ns)
 }
@@ -97,7 +97,11 @@ priv fn ctl_binding_stored(mut st: LauncherState, host: HostHandle, text: str, k
 priv fn binding_keys(st: LauncherState, kind: BindingKind) -> Vec<str> {
     match kind {
         .Hotkeys => [h.key.clone() for h in st.overrides.hotkeys]
-        .Aliases => [a.key.clone() for a in alias_pairs_sorted(st.overrides)]
+        .Aliases => {
+            let keys: Vec<str> = []
+            for a in alias_pairs_sorted(st.overrides) { if !keys.contains(a.key) { keys.push(a.key.clone()) } }
+            keys
+        }
         .Favorites => st.overrides.pins.clone()
         .Hidden => st.overrides.hidden.clone()
     }
@@ -112,7 +116,7 @@ priv fn ctl_bindings_list(st: LauncherState, kind: BindingKind) -> str {
         let (label, _, _) = hotkey_row_label(st, key)
         let title = if key.starts_with("file:") { path_basename(key[5..key.len()], st.platform) } else { label }
         let extra = match kind {
-            .Aliases => ",\"alias\":${jstr(OverrideStore.get_alias(st.overrides, key))}"
+            .Aliases => ",\"alias\":${jstr(std.text.join(OverrideStore.get_aliases(st.overrides, key), ", "))}"
             .Hotkeys => ctl_hotkey_fields(st, chords, key)
             .Favorites | .Hidden => ""
         }
@@ -192,12 +196,12 @@ priv fn ctl_binding_set(mut st: LauncherState, mut vs: LauncherViewState, host: 
             return .Ok(key)
         }
         .Aliases => {
-            if alias_normalize(value).len() > ALIAS_MAX { return .Err("an alias has $ALIAS_MAX bytes at most") }
             match alias_verdict(st.overrides, key, value) {
                 .Clear => return .Err("give the alias")
                 .Unchanged => return .Ok(key)
-                .Taken { owner } => return .Err("'$value' already opens ${ctl_binding_name(st, owner)}; remove that alias first")
-                .Save { alias } => OverrideStore.set_alias(mut st.overrides, alias, key)
+                .TooLong { .. } => return .Err("an alias has $ALIAS_MAX bytes at most")
+                .Taken { alias, owner } => return .Err("'$alias' already opens ${ctl_binding_name(st, owner)}; remove that alias first")
+                .Save { aliases } => OverrideStore.set_aliases(mut st.overrides, aliases, key)
             }
         }
         .Favorites => {
@@ -221,13 +225,14 @@ priv fn ctl_binding_set(mut st: LauncherState, mut vs: LauncherViewState, host: 
 }
 
 priv fn ctl_binding_remove(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: BindingKind, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let key = ctl_binding_stored(mut st, host, json_trimmed(req, "item"), kind, now_ns)?
+    let text = json_trimmed(req, "item")
+    let key = ctl_binding_stored(mut st, host, text, kind, now_ns)?
     if !binding_keys(st, kind).contains(key) { return .Err("${ctl_binding_name(st, key)} has nothing to remove here") }
     if kind is .Hotkeys && st.overlay.actions.recording() { return .Err("Switchblade records a shortcut now; close the recorder first") }
     let before = st.overrides.clone()
     match kind {
         .Hotkeys => { let _ = OverrideStore.clear_hotkey(mut st.overrides, key) }
-        .Aliases => OverrideStore.set_alias(mut st.overrides, "", key)
+        .Aliases => { if !OverrideStore.remove_alias(mut st.overrides, text, key) { let _ = OverrideStore.clear_aliases(mut st.overrides, key) } }
         .Favorites => { let _ = OverrideStore.toggle_pin(mut st.overrides, key) }
         .Hidden => { let _ = OverrideStore.unhide(mut st.overrides, key) }
     }

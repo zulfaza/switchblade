@@ -200,9 +200,49 @@ static inline bool sb_hk_portal_find_shortcut(const SbDBusApi *a, SbDBusMessageI
     return false;
 }
 
+static inline bool sb_hk_portal_desktop_has_hyprland(const char *desktop) {
+    if (!desktop || !desktop[0]) return false;
+    static const char want[] = "hyprland";
+    const char *p = desktop;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        const char *s = p;
+        const char *e = colon ? colon : p + strlen(p);
+        while (s < e && sb_hk_portal_is_space(*s)) s++;
+        while (e > s && sb_hk_portal_is_space(e[-1])) e--;
+        if ((size_t)(e - s) == 8u) {
+            bool eq = true;
+            for (size_t i = 0u; i < 8u; i++) {
+                char c = s[i];
+                if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+                if (c != want[i]) { eq = false; break; }
+            }
+            if (eq) return true;
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return false;
+}
+
+// Hyprland's GlobalShortcuts portal ignores preferred_trigger and never assigns a key itself (#917),
+// so only treat a shortcut as bound there when the portal reports a non-empty trigger_description.
+static inline bool sb_hk_portal_is_hyprland(void) {
+    const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (sig && sig[0]) return true;
+    return sb_hk_portal_desktop_has_hyprland(getenv("XDG_CURRENT_DESKTOP"));
+}
+
+static inline bool sb_hk_portal_trigger_bound(bool has_trig, const char *trig) {
+    if (trig && trig[0] != '\0') return true;
+    if (has_trig) return false;
+    return !sb_hk_portal_is_hyprland();
+}
+
 // Parse a BindShortcuts Request.Response (ua{sv}). Returns true iff code == 0 and, when the
 // results dict includes a "shortcuts" array, `want_id` appears in it without an empty
-// `trigger_description`. Copies the trimmed `trigger_description` into `out_trigger` when present.
+// `trigger_description` (and with a non-empty one on Hyprland). Copies the trimmed
+// `trigger_description` into `out_trigger` when present.
 static inline bool sb_hk_portal_bind_resp_ok(const SbDBusApi *a, SbDBusMsg *msg, uint32_t want_id,
                                              uint32_t *out_code, char *out_trigger, size_t trig_cap) {
     *out_code = 2u;
@@ -211,7 +251,7 @@ static inline bool sb_hk_portal_bind_resp_ok(const SbDBusApi *a, SbDBusMsg *msg,
     if (!a->iter_init(msg, &it) || a->iter_get_arg_type(&it) != SB_DBUS_TYPE_UINT32) return false;
     a->iter_get_basic(&it, out_code);
     if (*out_code != 0u) return false;
-    if (!a->iter_next(&it) || a->iter_get_arg_type(&it) != SB_DBUS_TYPE_ARRAY) return true;
+    if (!a->iter_next(&it) || a->iter_get_arg_type(&it) != SB_DBUS_TYPE_ARRAY) return !sb_hk_portal_is_hyprland();
     a->iter_recurse(&it, &dict);
     while (a->iter_get_arg_type(&dict) == SB_DBUS_TYPE_DICT_ENTRY) {
         a->iter_recurse(&dict, &entry);
@@ -221,15 +261,15 @@ static inline bool sb_hk_portal_bind_resp_ok(const SbDBusApi *a, SbDBusMsg *msg,
             if (k && strcmp(k, "shortcuts") == 0 && a->iter_next(&entry) &&
                 a->iter_get_arg_type(&entry) == SB_DBUS_TYPE_VARIANT) {
                 a->iter_recurse(&entry, &var);
-                if (a->iter_get_arg_type(&var) != SB_DBUS_TYPE_ARRAY) return true;
+                if (a->iter_get_arg_type(&var) != SB_DBUS_TYPE_ARRAY) return !sb_hk_portal_is_hyprland();
                 bool has_trig = false;
                 if (!sb_hk_portal_find_shortcut(a, &var, want_id, &has_trig, out_trigger, trig_cap)) return false;
-                return !has_trig || (out_trigger && out_trigger[0] != '\0');
+                return sb_hk_portal_trigger_bound(has_trig, out_trigger);
             }
         }
         a->iter_next(&dict);
     }
-    return true;
+    return !sb_hk_portal_is_hyprland();
 }
 
 // Handle GlobalShortcuts.ShortcutsChanged(o session_handle, a(sa{sv}) shortcuts).
@@ -249,7 +289,7 @@ static inline bool sb_hk_portal_handle_shortcuts_changed(SbHkPortal *p, SbDBusMs
     bool has_trig = false;
     char trig[256] = { 0 };
     if (!sb_hk_portal_find_shortcut(a, &it, 1u, &has_trig, trig, sizeof(trig))) return true;
-    bool bound = !has_trig || trig[0] != '\0';
+    bool bound = sb_hk_portal_trigger_bound(has_trig, trig);
     sb_hk_portal_emit_status_ex(p, pend->bind_gen, 1u, bound, trig);
     return true;
 }
