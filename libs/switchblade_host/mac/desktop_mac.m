@@ -291,13 +291,18 @@ uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) {
                 [[NSColorPanel sharedColorPanel] orderOut:nil];
             }
             if (d->knobs_ctrl) gui2_knobs_set_visible(d->knobs_ctrl, false, NSZeroRect);
-            // Return empty libmalloc regions after staying hidden for 5 s; re-showing or a newer hide bumps the gen.
+            // After staying hidden for 5 s, drop full-size previews and return empty libmalloc regions; re-showing
+            // or a newer hide bumps the gen.
+            uint64_t trim_host = d->host;
             uint64_t trim_gen = atomic_fetch_add_explicit(&g_hide_trim_gen, 1uLL, memory_order_acq_rel) + 1uLL;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
-                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                if (atomic_load_explicit(&g_hide_trim_gen, memory_order_acquire) == trim_gen) {
+                           dispatch_get_main_queue(), ^{
+                if (atomic_load_explicit(&g_hide_trim_gen, memory_order_acquire) != trim_gen) return;
+                SwitchbladeDesktop *cur = desktop_for(trim_host);
+                if (cur) switchblade_thumbs_trim_hidden(cur->thumbs);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                     (void)malloc_zone_pressure_relief(NULL, 0);
-                }
+                });
             });
         }
     }
