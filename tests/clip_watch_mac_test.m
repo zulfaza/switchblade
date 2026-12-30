@@ -725,6 +725,41 @@ int main(void) {
             assert(n == (uint64_t)rn && memcmp(out, rec, (size_t)rn) == 0);
         }
 
+        // 21. A copy with only RTF or HTML is read once: RTF as text first, else the HTML itself.
+        {
+            uint8_t out[256];
+            NSPasteboardItem *rtf = [[NSPasteboardItem alloc] init], *html = [[NSPasteboardItem alloc] init];
+            assert([rtf setString:@"{\\rtf1 Gamma \\b bold\\b0}" forType:NSPasteboardTypeRTF]);
+            assert([rtf setString:@"<i>other</i>" forType:NSPasteboardTypeHTML]);
+            assert([html setString:@"<b>Delta</b>" forType:NSPasteboardTypeHTML]);
+            g_fake_items = @[rtf];
+            g_fake_cc++;
+            uint64_t n = switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out));
+            assert(n == 11u && memcmp(out, "tGamma bold", 11u) == 0 && d->pb_last_change_count == g_fake_cc);
+            assert(switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out)) == 0u);
+            assert(switchblade_mac_clipboard_read_rich(7u, 1u, out, sizeof(out)) == 12u);
+            g_fake_items = @[html];
+            g_fake_cc++;
+            n = switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out));
+            assert(n == 13u && memcmp(out, "h<b>Delta</b>", 13u) == 0);
+
+            // Text, an image, a second item and a concealed copy stay with the other polls.
+            NSPasteboardItem *text = [[NSPasteboardItem alloc] init], *image = [[NSPasteboardItem alloc] init];
+            assert([text setString:@"<b>t</b>" forType:NSPasteboardTypeHTML] && [text setString:@"t" forType:NSPasteboardTypeString]);
+            assert([image setString:@"<img>" forType:NSPasteboardTypeHTML] && [image setData:[NSData dataWithBytes:"x" length:1u] forType:NSPasteboardTypePNG]);
+            NSArray<NSArray<NSPasteboardItem *> *> *other = @[@[text], @[image], @[html, rtf]];
+            for (NSArray<NSPasteboardItem *> *items in other) {
+                g_fake_items = items;
+                g_fake_cc++;
+                assert(switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out)) == 0u && d->pb_last_change_count != g_fake_cc);
+            }
+            g_fake_items = @[html];
+            g_fake_extra_types = @[@"org.nspasteboard.ConcealedType"];
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out)) == 0u);
+            g_fake_extra_types = nil;
+        }
+
         g_use_fake_items = false;
         g_fake_items = nil;
         g_last_written_item = nil;

@@ -1,0 +1,169 @@
+/// Plain text of copied HTML, for a copy that carries no text of its own. Reads the markup only: it
+/// never loads what the page names, and it is not a browser, so scripts and styles have no effect.
+namespace switchblade
+
+/// How a tag changes the text around it.
+priv enum HtmlTagText {
+    /// Starts a line of its own.
+    Block,
+    /// Ends the line.
+    Break,
+    /// A table cell: a tab after it.
+    Cell,
+    /// A list item: a line with a dash.
+    Item,
+    /// Keeps the spaces and lines inside it.
+    Pre,
+    /// Drops the text inside it.
+    Hidden,
+    Inline,
+}
+
+priv fn html_tag_text(name: str) -> HtmlTagText {
+    match name {
+        "br" => HtmlTagText.Break
+        "td" | "th" => HtmlTagText.Cell
+        "li" => HtmlTagText.Item
+        "pre" | "textarea" => HtmlTagText.Pre
+        "script" | "style" | "title" | "template" | "noscript" => HtmlTagText.Hidden
+        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "dl" | "dt" | "dd" | "tr" | "table"
+        | "thead" | "tbody" | "blockquote" | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside"
+        | "figure" | "figcaption" | "hr" | "address" | "form" => HtmlTagText.Block
+        _ => HtmlTagText.Inline
+    }
+}
+
+/// Text under construction: white space waits until the next visible byte decides whether it counts.
+priv struct HtmlText {
+    out: std.bytes.Bytes
+    lines: u64 = 0
+    space: bool = false
+    tab: bool = false
+}
+
+priv fn HtmlText.block(mut t: HtmlText) {
+    t.lines = std.num.max(t.lines, 1)
+}
+
+priv fn HtmlText.push(mut t: HtmlText, text: str) {
+    if t.out.len() > 0 {
+        if t.lines > 0 {
+            for _i: u64 in 0..std.num.min(t.lines, 2) { t.out.push_byte('\n') }
+        } else if t.tab {
+            t.out.push_byte('\t')
+        } else if t.space {
+            t.out.push_byte(' ')
+        }
+    }
+    t.lines = 0
+    t.space = false
+    t.tab = false
+    t.out.push_str(text)
+}
+
+/// One past the `>` that ends the tag at `start`, skipping quoted values; none when it never ends.
+priv fn html_tag_end(html: str, start: u64) -> Option<u64> {
+    let quote: u8 = 0
+    for i: u64 in start..html.len() {
+        let c = html.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+/// The character the entity at `start` names and one past its `;`; none when it is not a known one.
+priv fn html_entity(html: str, start: u64) -> Option<(str, u64)> {
+    let end = start + 1
+    let lim = std.num.min(html.len(), start + 12)
+    while end < lim && html.byte(end) != ';' { end = end + 1 }
+    if end >= lim { return .None }
+    let raw = html[start..end + 1].clone()
+    let named = match raw {
+        "&nbsp;" | "&#160;" | "&#xa0;" | "&#xA0;" => " "
+        "&hellip;" => "…"
+        "&lsquo;" => "‘"
+        "&rsquo;" => "’"
+        "&ldquo;" => "“"
+        "&rdquo;" => "”"
+        "&bull;" => "•"
+        "&middot;" => "·"
+        "&copy;" => "©"
+        "&reg;" => "®"
+        "&trade;" => "™"
+        "&euro;" => "€"
+        _ => ""
+    }
+    if named.len() > 0 { return .Some((named, end + 1)) }
+    let decoded = lp_html_decode(raw, 16)
+    if decoded == raw || decoded.len() == 0 { .None } else { .Some((decoded, end + 1)) }
+}
+
+/// The visible text of `html`, "" when it has none.
+pub fn clip_html_text(html: str) -> str {
+    let t = HtmlText { out: std.bytes.Bytes.with_capacity(std.num.min(html.len(), 4096)) }
+    let n = html.len()
+    let pre: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = html.byte(i)
+        if c == '<' && std.text.matches_at(html, i, "<!--") {
+            i = (find_sub_from(html, "-->", i + 4) ?? break ()) + 3
+            continue
+        }
+        let closing = c == '<' && i + 1 < n && html.byte(i + 1) == '/'
+        let name_at = if closing { i + 2 } else { i + 1 }
+        if c == '<' && name_at < n && (std.text.is_ascii_alpha(html.byte(name_at)) || html.byte(name_at) == '!' || html.byte(name_at) == '?') {
+            let after = html_tag_end(html, name_at) ?? break ()
+            let name_end = name_at
+            while name_end < after && std.text.is_ascii_alnum(html.byte(name_end)) { name_end = name_end + 1 }
+            let name = std.text.lower(html[name_at..name_end])
+            i = after
+            match html_tag_text(name) {
+                HtmlTagText.Inline => ()
+                HtmlTagText.Block => HtmlText.block(mut t)
+                HtmlTagText.Break => t.lines = t.lines + 1
+                HtmlTagText.Cell => if closing { t.tab = true }
+                HtmlTagText.Item => {
+                    HtmlText.block(mut t)
+                    if !closing {
+                        HtmlText.push(mut t, "-")
+                        t.space = true
+                    }
+                }
+                HtmlTagText.Pre => {
+                    HtmlText.block(mut t)
+                    pre = if !closing { pre + 1 } else if pre > 0 { pre - 1 } else { 0 }
+                }
+                HtmlTagText.Hidden => if !closing { i = lp_ascii_find_ci(html, "</$name", i) ?? break () }
+            }
+            continue
+        }
+        if c == '&' && html_entity(html, i) is .Some((text, next)) {
+            HtmlText.push(mut t, text)
+            i = next
+            continue
+        }
+        if std.text.is_ascii_space(c) {
+            if pre == 0 {
+                t.space = true
+            } else if c == '\n' {
+                t.lines = t.lines + 1
+            } else if c != '\r' {
+                HtmlText.push(mut t, html[i..i + 1].clone())
+            }
+            i = i + 1
+            continue
+        }
+        let end = i + 1
+        while end < n && html.byte(end) != '<' && html.byte(end) != '&' && !std.text.is_ascii_space(html.byte(end)) { end = end + 1 }
+        HtmlText.push(mut t, html[i..end].clone())
+        i = end
+    }
+    bytes_into_str(t.out)
+}

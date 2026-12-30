@@ -296,6 +296,7 @@ uint64_t switchblade_mac_clipboard_source(uint64_t host, uint8_t *out_buf, uint6
 uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_clipboard_poll_files(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_clipboard_poll_rich(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_clip_files_probe(uint64_t host, const uint8_t *paths, uint64_t len);
 uint64_t switchblade_mac_clip_files_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_clipboard_read_rich(uint64_t host, uint64_t fmt, uint8_t *out_buf, uint64_t out_cap);

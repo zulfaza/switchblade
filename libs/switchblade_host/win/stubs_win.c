@@ -86,6 +86,11 @@ uint64_t switchblade_mac_clipboard_poll_files(uint64_t host, uint8_t *buf, uint6
     return 0;
 }
 
+uint64_t switchblade_mac_clipboard_poll_rich(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0;
+}
+
 uint64_t switchblade_mac_clip_files_probe(uint64_t host, const uint8_t *paths, uint64_t len) {
     (void)host; (void)paths; (void)len;
     return 0;
