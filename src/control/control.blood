@@ -3,7 +3,6 @@ namespace switchblade
 
 @derive(std.Json) priv struct CtlReadinessWire { ready: bool, socket: str, pid: u32, mode: str, demo: bool, headless: bool, viewport: Vec<u32> }
 @derive(std.Json) priv struct CtlQuicklinkWire { keyword: str, name: str, url: str, symbol: str, app: str, takes_query: bool, builtin: bool }
-@derive(std.Json) priv struct CtlSnippetWire { keyword: str, name: str, content: str, symbol: str, tags: Vec<str>, enabled: bool, pinned: bool, output: str, use_count: u64, last_used: Option<i64> }
 @derive(std.Json) priv struct CtlRowWire { kind: str, title: str, subtitle: str, url: str, copy_text: str, key: str, section: str }
 @derive(std.Json) priv struct CtlActiveTabWire { found: bool, url: str, title: str, browser: str }
 
@@ -136,23 +135,6 @@ priv fn ctl_quicklinks_list_json(links: Vec<Quicklink>) -> str {
     std.json.encode<Vec<CtlQuicklinkWire>>(out)
 }
 
-/// `last_used` is in epoch seconds, null for a snippet nobody has used.
-priv fn ctl_snippet_wire(s: Snippet, usage: SnippetUsage) -> CtlSnippetWire {
-    let used = SnippetUsage.find(usage, snippet_key(s))
-    CtlSnippetWire {
-        keyword: s.keyword.clone(), name: s.name.clone(), content: s.content.clone(), symbol: s.symbol.clone(),
-        tags: s.meta.tags.clone(), enabled: s.meta.enabled, pinned: s.meta.pinned, output: s.meta.output.slug(),
-        use_count: if used is .Some(u) { u.count } else { 0 },
-        last_used: if used is .Some(u) { .Some(u.last_s) } else { .None },
-    }
-}
-
-priv fn ctl_snippets_list_json(store: SnippetStore, usage: SnippetUsage) -> str {
-    let out: Vec<CtlSnippetWire> = Vec.with_capacity(store.items.len())
-    for s in store.items { out.push(ctl_snippet_wire(s, usage)) }
-    std.json.encode<Vec<CtlSnippetWire>>(out)
-}
-
 priv fn ctl_row_kind_name(k: DisplayRowKind) -> str {
     match k {
         DisplayRowKind.App => "app", DisplayRowKind.Entry => "file", DisplayRowKind.Command => "command",
@@ -207,42 +189,9 @@ priv fn ctl_find_quicklink(links: Vec<Quicklink>, kw: str) -> Option<Quicklink> 
     .None
 }
 
-/// Resolve a snippet selector for a change or removal: prefer a case-insensitive keyword match over a name
-/// match so row order can never delete a differently-keyed snippet whose name matches, and refuse
-/// ambiguous matches instead of deleting the first row.
-priv fn ctl_find_snippet_by_kw(store: SnippetStore, kw: str) -> Result<SnippetId, str> {
-    let low = std.text.lower(std.text.trim(kw))
-    let kw_hit: Option<SnippetId> = .None
-    for s in store.items {
-        if s.keyword_lower.len() > 0 && s.keyword_lower == low {
-            if kw_hit is .Some { return .Err("ambiguous snippet keyword: $kw") }
-            kw_hit = .Some(s.id)
-        }
-    }
-    if kw_hit is .Some(id) { return .Ok(id) }
-    let name_hit: Option<SnippetId> = .None
-    for s in store.items {
-        if s.name_lower == low {
-            if name_hit is .Some { return .Err("ambiguous snippet name: $kw") }
-            name_hit = .Some(s.id)
-        }
-    }
-    match name_hit {
-        .Some(id) => .Ok(id)
-        .None => .Err("snippet not found: $kw")
-    }
-}
-
 priv fn ctl_ok_saved_quicklink(links: Vec<Quicklink>, kw: str) -> str {
     match ctl_find_quicklink(links, kw) {
         .Some(saved) => ctl_ok_encode(ctl_quicklink_wire(saved))
-        .None => ctl_ok_json("{\"saved\":true}")
-    }
-}
-
-priv fn ctl_ok_saved_snippet(store: SnippetStore, usage: SnippetUsage, id: SnippetId) -> str {
-    match SnippetStore.index_of(store, id) {
-        .Some(idx) => ctl_ok_encode(ctl_snippet_wire(store.items[idx], usage))
         .None => ctl_ok_json("{\"saved\":true}")
     }
 }
@@ -717,22 +666,6 @@ priv fn ctl_offline_mutate_quicklinks(home: str, op: ControlOp, req: std.json.Va
             if OverrideStore.clear_hotkey(mut ov, key) { save_override_store(home, ov) }
         }
     }
-    m.reply
-}
-
-priv fn ctl_offline_mutate_snippets(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, std.sys.Fs } {
-    if home.len() == 0 {
-        return ctl_mutate_snippets(load_snippet_store(home), CtlSnippetEdit { op, req: req.clone(), home: home.clone(), persist: true }).reply
-    }
-    let lock_fd = try { ctl_lock_offline_config(home, "snippets.tsv")? } catch {
-        std.sys.IoError { .. } => return ctl_err_json("failed to lock snippets")
-    }
-    defer std.sys.Fs.close_quiet(move lock_fd)
-    let snips = load_snippet_store(home)
-    if snips.read_failed { return ctl_err_json("Could not read snippets") }
-    let usage = load_snippet_usage(home)
-    let m = ctl_mutate_snippets(move snips, CtlSnippetEdit { op, req: req.clone(), home: home.clone(), persist: true, usage: usage.clone() })
-    if m.removed is .Some(key) && SnippetUsage.forget(mut usage, key) { save_snippet_usage(home, usage) }
     m.reply
 }
 

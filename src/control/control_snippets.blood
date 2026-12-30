@@ -1,6 +1,8 @@
 /// Snippet edits from the running launcher and offline commands share the editor's validation.
 namespace switchblade
 
+@derive(std.Json) priv struct CtlSnippetWire { keyword: str, name: str, content: str, symbol: str, tags: Vec<str>, enabled: bool, pinned: bool, output: str, use_count: u64, last_used: Option<i64> }
+
 priv const SNIPPET_OUTPUT_USAGE: str = "output must be plain or markdown"
 
 priv struct CtlSnippetMutation {
@@ -152,4 +154,70 @@ priv fn cli_snippet_request(sub: str, args: Vec<str>) -> Result<Option<str>, str
     } else {
         .Ok(.None)
     }
+}
+
+/// `last_used` is in epoch seconds, null for a snippet nobody has used.
+priv fn ctl_snippet_wire(s: Snippet, usage: SnippetUsage) -> CtlSnippetWire {
+    let used = SnippetUsage.find(usage, snippet_key(s))
+    CtlSnippetWire {
+        keyword: s.keyword.clone(), name: s.name.clone(), content: s.content.clone(), symbol: s.symbol.clone(),
+        tags: s.meta.tags.clone(), enabled: s.meta.enabled, pinned: s.meta.pinned, output: s.meta.output.slug(),
+        use_count: if used is .Some(u) { u.count } else { 0 },
+        last_used: if used is .Some(u) { .Some(u.last_s) } else { .None },
+    }
+}
+
+priv fn ctl_snippets_list_json(store: SnippetStore, usage: SnippetUsage) -> str {
+    let out: Vec<CtlSnippetWire> = Vec.with_capacity(store.items.len())
+    for s in store.items { out.push(ctl_snippet_wire(s, usage)) }
+    std.json.encode<Vec<CtlSnippetWire>>(out)
+}
+
+/// Resolve a snippet selector for a change or removal: prefer a case-insensitive keyword match over a name
+/// match so row order can never delete a differently-keyed snippet whose name matches, and refuse
+/// ambiguous matches instead of deleting the first row.
+priv fn ctl_find_snippet_by_kw(store: SnippetStore, kw: str) -> Result<SnippetId, str> {
+    let low = std.text.lower(std.text.trim(kw))
+    let kw_hit: Option<SnippetId> = .None
+    for s in store.items {
+        if s.keyword_lower.len() > 0 && s.keyword_lower == low {
+            if kw_hit is .Some { return .Err("ambiguous snippet keyword: $kw") }
+            kw_hit = .Some(s.id)
+        }
+    }
+    if kw_hit is .Some(id) { return .Ok(id) }
+    let name_hit: Option<SnippetId> = .None
+    for s in store.items {
+        if s.name_lower == low {
+            if name_hit is .Some { return .Err("ambiguous snippet name: $kw") }
+            name_hit = .Some(s.id)
+        }
+    }
+    match name_hit {
+        .Some(id) => .Ok(id)
+        .None => .Err("snippet not found: $kw")
+    }
+}
+
+priv fn ctl_ok_saved_snippet(store: SnippetStore, usage: SnippetUsage, id: SnippetId) -> str {
+    match SnippetStore.index_of(store, id) {
+        .Some(idx) => ctl_ok_encode(ctl_snippet_wire(store.items[idx], usage))
+        .None => ctl_ok_json("{\"saved\":true}")
+    }
+}
+
+priv fn ctl_offline_mutate_snippets(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, std.sys.Fs } {
+    if home.len() == 0 {
+        return ctl_mutate_snippets(load_snippet_store(home), CtlSnippetEdit { op, req: req.clone(), home: home.clone(), persist: true }).reply
+    }
+    let lock_fd = try { ctl_lock_offline_config(home, "snippets.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock snippets")
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let snips = load_snippet_store(home)
+    if snips.read_failed { return ctl_err_json("Could not read snippets") }
+    let usage = load_snippet_usage(home)
+    let m = ctl_mutate_snippets(move snips, CtlSnippetEdit { op, req: req.clone(), home: home.clone(), persist: true, usage: usage.clone() })
+    if m.removed is .Some(key) && SnippetUsage.forget(mut usage, key) { save_snippet_usage(home, usage) }
+    m.reply
 }
