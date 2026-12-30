@@ -1,4 +1,4 @@
-/// User locale resolution and formatting for default currency, date order, and
+/// User locale resolution and formatting for default currency, number grouping, date order, and
 /// 12/24-hour clocks. Pure domain logic with zero new Settings rows: `LocaleFormat {}` preserves
 /// the existing `en_US` / `C` / `--demo` output byte-for-byte.
 namespace switchblade
@@ -14,11 +14,25 @@ pub enum DateOrder {
     Ymd,
 }
 
+/// Thousands-grouping and decimal-point convention for formatted currency and crypto amounts.
+@derive(Copy, Eq)
+pub enum NumberStyle {
+    /// `1,234.56` (default).
+    CommaDot,
+    /// `1.234,56`.
+    DotComma,
+    /// `1 234,56`.
+    SpaceComma,
+    /// `1'234.56`.
+    ApostropheDot,
+}
+
 /// Compact, copyable formatting conventions resolved from the host locale at boot.
 @derive(Copy, Eq)
 pub struct LocaleFormat {
     pub date_order: DateOrder = DateOrder.Mdy
     pub hour24: bool = false
+    pub numbers: NumberStyle = NumberStyle.CommaDot
 }
 
 /// POSIX locale environment variables consulted when the host does not report a full locale tag
@@ -26,6 +40,7 @@ pub struct LocaleFormat {
 pub struct LocaleEnv {
     pub lc_all: str = ""
     pub lc_time: str = ""
+    pub lc_numeric: str = ""
     pub lc_monetary: str = ""
     pub lang: str = ""
 }
@@ -168,6 +183,31 @@ priv fn locale_is_hour24(lang: str, reg: str) -> bool {
     }
 }
 
+/// Number grouping/decimal style for `(lowercase_lang, uppercase_region)`. Unknown locales stay `CommaDot`.
+@budget(max_heap_allocs: 0)
+priv fn locale_number_style(lang: str, reg: str) -> NumberStyle {
+    if reg == "CA" {
+        return if lang == "fr" { NumberStyle.SpaceComma } else { NumberStyle.CommaDot }
+    }
+    match reg {
+        "CH" | "LI" => return NumberStyle.ApostropheDot
+        "FR" | "MC" | "SE" | "NO" | "FI" | "PL" | "CZ" | "SK" | "HU" | "RU" | "UA" | "BY" | "BG"
+        | "EE" | "LV" | "LT" | "PT" | "ZA" => return NumberStyle.SpaceComma
+        "DE" | "AT" | "LU" | "BE" | "NL" | "ES" | "AD" | "IT" | "SM" | "VA" | "DK" | "IS" | "GR"
+        | "CY" | "RO" | "HR" | "SI" | "RS" | "BA" | "ME" | "MK" | "AL" | "TR" | "BR" | "AR" | "CL"
+        | "CO" | "UY" | "PY" | "BO" | "VE" | "EC" | "ID" | "VN" => return NumberStyle.DotComma
+        _ => ()
+    }
+    if reg.len() > 0 { return NumberStyle.CommaDot }
+    match lang {
+        "fr" | "sv" | "nb" | "nn" | "no" | "fi" | "pl" | "cs" | "sk" | "hu" | "ru" | "uk" | "bg"
+        | "et" | "lv" | "lt" => NumberStyle.SpaceComma
+        "de" | "nl" | "es" | "it" | "pt" | "da" | "is" | "el" | "ro" | "hr" | "sl" | "sr" | "tr"
+        | "id" | "vi" => NumberStyle.DotComma
+        _ => NumberStyle.CommaDot
+    }
+}
+
 /// Default 3-letter ISO 4217 currency code for an uppercase ISO 3166-1 alpha-2 region,
 /// falling back to `DEFAULT_CURRENCY` (`USD`) when empty or unmapped.
 @budget(max_heap_allocs: 0)
@@ -289,15 +329,16 @@ priv fn locale_resolve(host_raw: str, env: LocaleEnv) -> (LocaleFormat, str) {
     let host_reg_raw = if cols.len() > 1 { std.text.trim(cols[1]) } else { "" }
     let host_loc = if cols.len() > 2 { std.text.trim(cols[2]) } else { "" }
     let host_clk = if cols.len() > 3 { std.text.trim(cols[3]) } else { "" }
-    let (t_lang, t_reg, m_reg) = if host_loc.len() > 0 {
+    let (t_lang, t_reg, n_lang, n_reg, m_reg) = if host_loc.len() > 0 {
         let (hl, hr) = locale_parse_tag(host_loc)
         let (_, cr) = locale_parse_tag(host_reg_raw)
         let reg = if cr.len() > 0 { cr } else { hr }
-        (hl, reg.clone(), reg)
+        (hl.clone(), reg.clone(), hl, reg.clone(), reg)
     } else {
         let (tl, tr) = locale_parse_tag(locale_pick_env(env, env.lc_time, host_reg_raw))
+        let (nl, nr) = locale_parse_tag(locale_pick_env(env, env.lc_numeric, host_reg_raw))
         let (_, mr) = locale_parse_tag(locale_pick_env(env, env.lc_monetary, host_reg_raw))
-        (tl, tr, mr)
+        (tl, tr, nl, nr, mr)
     }
     let hour24 = if host_clk == "24" {
         true
@@ -309,6 +350,7 @@ priv fn locale_resolve(host_raw: str, env: LocaleEnv) -> (LocaleFormat, str) {
     let fmt = LocaleFormat {
         date_order: locale_date_order(t_lang, t_reg),
         hour24,
+        numbers: locale_number_style(n_lang, n_reg),
     }
     (fmt, locale_region_currency(m_reg))
 }
@@ -324,6 +366,34 @@ priv fn locale_apply_default_currency(mut ov: OverrideStore, locale_currency: st
     if !ov.default_currency_set && rates_is_fiat_code(locale_currency) {
         ov.default_currency = locale_currency.clone()
     }
+}
+
+/// Format `digits` (optional `-`, ASCII whole digits, optional `.` + fraction/exponent) with
+/// `style`'s thousands and decimal separators.
+priv fn locale_group_number(digits: str, style: NumberStyle) -> str {
+    let (grp, dec): (u8, u8) = match style {
+        NumberStyle.CommaDot => (',', '.')
+        NumberStyle.DotComma => ('.', ',')
+        NumberStyle.SpaceComma => (' ', ',')
+        NumberStyle.ApostropheDot => ('\'', '.')
+    }
+    let start: u64 = if digits.len() > 0 && digits.byte(0) == '-' { 1 } else { 0 }
+    let end = std.text.skip_bytes(digits, start, std.text.is_ascii_digit)
+    let buf = std.bytes.Bytes.with_capacity(digits.len() + 4)
+    if start > 0 { buf.push_byte('-') }
+    for i: u64 in start..end {
+        if i > start && (end - i) % 3 == 0 { buf.push_byte(grp) }
+        buf.push_byte(digits.byte(i))
+    }
+    if end < digits.len() {
+        if digits.byte(end) == '.' {
+            buf.push_byte(dec)
+            if end + 1 < digits.len() { buf.push_str(digits[(end + 1)..digits.len()]) }
+        } else {
+            buf.push_str(digits[end..digits.len()])
+        }
+    }
+    bytes_into_str(buf)
 }
 
 /// `"3:05 PM"` (12-hour) or `"15:05"` (24-hour) for a minute of the day.

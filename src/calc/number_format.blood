@@ -1,6 +1,7 @@
-/// Settings › General › Number Format: how the calculator reads and shows numbers. Evaluators always
-/// work on English spelling, so a regional query becomes English first (`NumberStyle.canonical`) and the
-/// answer is spelled for the region last (`NumberStyle.localized`).
+/// Settings › General › Number Format: how the calculator reads and shows numbers. Money answers do not use
+/// the setting: they follow the region (`LocaleFormat.numbers`). Evaluators always
+/// work on English spelling, so a regional query becomes English first (`NumberSpelling.canonical`) and the
+/// answer is spelled for the region last (`NumberSpelling.localized`).
 namespace switchblade
 
 /// `Plain` adds no digit groups of its own; `System` follows Language & Region; `English` is `1,234.5`.
@@ -14,7 +15,7 @@ pub struct NumberMarks {
     pub lakh: bool = false
 }
 
-pub enum NumberStyle { Plain, Marked(NumberMarks) }
+pub enum NumberSpelling { Plain, Marked(NumberMarks) }
 
 /// `group` writes digit groups; `arguments` turns the commas between arguments into `;` where the
 /// comma is the decimal mark.
@@ -52,11 +53,11 @@ pub fn NumberFormat.step(f: NumberFormat, forward: bool) -> NumberFormat {
 }
 
 /// The style `f` gives where the host reports `raw` as `DECIMAL<TAB>GROUP<TAB>SECOND_GROUP_SIZE<TAB>CURRENCY`.
-pub fn NumberFormat.style(f: NumberFormat, raw: str) -> NumberStyle {
+pub fn NumberFormat.style(f: NumberFormat, raw: str) -> NumberSpelling {
     match f {
-        .Plain => NumberStyle.Plain
-        .System => NumberStyle.Marked(number_region_marks(raw) ?? NumberMarks {})
-        .English => NumberStyle.Marked(NumberMarks {})
+        .Plain => NumberSpelling.Plain
+        .System => NumberSpelling.Marked(number_region_marks(raw) ?? NumberMarks {})
+        .English => NumberSpelling.Marked(NumberMarks {})
     }
 }
 
@@ -166,7 +167,7 @@ priv fn number_ungroup_lakhs(query: str) -> str {
 
 /// `query` in English spelling, or `.None` when a number in it cannot be read in this style. Clock
 /// parts (`14:30:05.5`) and dotted dates (`17.2.26`) stay as typed.
-pub fn NumberStyle.canonical(style: NumberStyle, query: str) -> Option<str> {
+pub fn NumberSpelling.canonical(style: NumberSpelling, query: str) -> Option<str> {
     let marks = match style {
         .Plain => return .Some(query.clone())
         .Marked(m) => m
@@ -222,7 +223,7 @@ priv fn number_opens_iso_date(s: str, i: u64, end: u64) -> bool {
 }
 
 /// English `text` in the marks of `style`. Clocks, dates, versions and digits inside words stay.
-pub fn NumberStyle.localized(style: NumberStyle, text: str, move options: NumberTextOptions) -> str {
+pub fn NumberSpelling.localized(style: NumberSpelling, text: str, move options: NumberTextOptions) -> str {
     let marks = match style {
         .Plain => return text.clone()
         .Marked(m) => m
@@ -262,13 +263,38 @@ priv fn number_run_localized(run: str, marks: NumberMarks, group: bool) -> str {
     "$whole${if marks.decimal_comma { "," } else { "." }}${parts[1]}"
 }
 
+/// The spelling that reads and writes the marks of `style`.
+pub fn NumberStyle.spelling(style: NumberStyle) -> NumberSpelling {
+    NumberSpelling.Marked(match style {
+        .CommaDot => NumberMarks {}
+        .DotComma => NumberMarks { decimal_comma: true, group: "." }
+        .SpaceComma => NumberMarks { decimal_comma: true, group: " " }
+        .ApostropheDot => NumberMarks { group: "'" }
+    })
+}
+
+/// `answer`, written in English marks, with its money in the marks of the region. The source stays as typed.
+priv fn number_money_answer(move answer: ConvertAnswer, style: NumberStyle) -> ConvertAnswer {
+    if !answer.money || style == NumberStyle.CommaDot { return answer }
+    let spelling = style.spelling()
+    answer.title = spelling.localized(answer.title, group: true)
+    answer.note = spelling.localized(answer.note, group: true)
+    answer
+}
+
 /// `row` with its answer, note and source in `style`. The copied text takes the decimal mark and never
 /// takes digit groups, so it pastes as one number.
-priv fn number_localize_row(move row: DisplayRow, style: NumberStyle) -> DisplayRow {
-    if style is NumberStyle.Plain { return row }
+priv fn number_localize_row(move row: DisplayRow, style: NumberSpelling) -> DisplayRow {
+    if style is NumberSpelling.Plain { return row }
     row.title = style.localized(row.title, group: true)
     row.subtitle = style.localized(row.subtitle, group: true)
     row.answer_from = if row.kind is DisplayRowKind.Calc { style.localized(row.answer_from, group: false, arguments: true) } else { style.localized(row.answer_from, group: true) }
     row.copy_text = style.localized(row.copy_text, group: false)
     row
+}
+
+/// A conversion answer. Money is already in the marks of the region; other numbers take the Number Format setting.
+priv fn res_convert_row(move cv: ConvertAnswer, uri_key: str, numbers: NumberSpelling) -> DisplayRow {
+    let row = row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, uri_key: uri_key.clone(), sf_symbol: "arrow.left.arrow.right")
+    if cv.money { row } else { number_localize_row(row, numbers) }
 }
