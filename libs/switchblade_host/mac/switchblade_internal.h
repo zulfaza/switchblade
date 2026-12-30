@@ -54,6 +54,11 @@ void                   switchblade_thumbs_destroy(SwitchbladeThumbCache *tc);
 CGImageRef switchblade_file_preview_image(NSURL *url, CGFloat max_px);
 // False for a missing file and for one whose contents are only in the cloud, which a read would download.
 bool       switchblade_file_is_local(const char *path);
+// Most of a PDF's text that is kept for search, in UTF-16 units.
+#define SWITCHBLADE_PDF_TEXT_MAX 16000u
+bool       switchblade_file_can_scan(const char *path);
+bool       switchblade_path_is_pdf(NSString *path);
+NSString  *switchblade_pdf_text(NSString *path);
 
 // System helpers (sys_mac.m, sys_media_mac.m, sys_schedule_mac.m).
 typedef void (*Gui2ColorPickCb)(void *ctx, bool picked, uint8_t r, uint8_t g, uint8_t b);
