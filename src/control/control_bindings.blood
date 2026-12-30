@@ -1,0 +1,254 @@
+/// Shortcuts, aliases, favorites and hidden items: `hotkeys.*`, `aliases.*`, `favorites.*`, `hidden.*`.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum BindingKind { Hotkeys, Aliases, Favorites, Hidden }
+
+@derive(Eq, Copy)
+pub enum BindingVerb { List, Set, Remove }
+
+/// The control name of each kind, also its command word.
+priv fn binding_kind_parse(word: str) -> Option<BindingKind> {
+    match word {
+        "hotkeys" => .Some(.Hotkeys)
+        "aliases" => .Some(.Aliases)
+        "favorites" => .Some(.Favorites)
+        "hidden" => .Some(.Hidden)
+        _ => .None
+    }
+}
+
+priv fn ctl_binding_parse(op: str) -> Option<(BindingKind, BindingVerb)> {
+    let dot = (try std.text.find(op, ".")).ok() ?? return .None
+    let kind = binding_kind_parse(op[0..dot]) ?? return .None
+    match op[(dot + 1)..op.len()] {
+        "list" => .Some((kind, .List))
+        "set" => .Some((kind, .Set))
+        "remove" => .Some((kind, .Remove))
+        _ => .None
+    }
+}
+
+/// Whether `key` may hold a value of `kind`, as the row of that item allows it in Root.
+@budget(max_heap_allocs: 0)
+priv fn binding_kind_takes(kind: BindingKind, key: str) -> bool {
+    match kind {
+        .Hotkeys => !key.starts_with("file:")
+        .Aliases => !(key.starts_with("file:") || key.starts_with("pane:") || key.starts_with("setting:"))
+        .Favorites | .Hidden => true
+    }
+}
+
+/// Whether the key names an item whose name or path is private on the live app.
+@budget(max_heap_allocs: 0)
+priv fn binding_key_private(key: str) -> bool { key.starts_with("snip:") || key.starts_with("file:") }
+
+/// How an answer names the item `key`: without its name when that is private.
+priv fn ctl_binding_name(st: LauncherState, key: str) -> str {
+    if st.redacts_private() && binding_key_private(key) { return "a private item" }
+    let (title, _, _) = hotkey_row_label(st, key)
+    if title == key { title } else { "$title ($key)" }
+}
+
+/// Whether an item with this key exists now.
+priv fn binding_key_known(st: LauncherState, key: str) -> bool {
+    st.catalog.cat.apps.any(|a: AppRecord| -> bool { a.uri_key == key })
+        || st.catalog.cmds.any(|c: SystemCmd| -> bool { c.slug == key })
+        || ExtRegistry.find_uri(st.catalog.exts, key) is .Some(_)
+        || st.catalog.quicklinks.any(|q: Quicklink| -> bool { quicklink_key(q) == key })
+        || st.catalog.snippets.items.any(|s: Snippet| -> bool { snippet_key(s) == key })
+        || st.catalog.scripts.items.any(|s: ScriptCmd| -> bool { s.uri_key == key })
+        || st.catalog.panes.any(|p: SettingsPane| -> bool { p.slug == key })
+        || setting_row_for_key(key) is .Some(_)
+        || st.idx.entries.any(|e: FileEntry| -> bool { key.starts_with("file:") && e.path == key[5..key.len()] })
+}
+
+/// The key of the item that `text` names: a key, or the exact title of a search result.
+priv fn ctl_binding_item(mut st: LauncherState, host: HostHandle, text: str, kind: BindingKind, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if text.len() == 0 { return .Err("name an item: its key or its exact title") }
+    let key = if binding_key_known(st, text) { text.clone() } else {
+        app_prepare_root_sources(mut st, host, text, now_ns)
+        let low = std.text.lower(text)
+        let near: Vec<str> = []
+        let hit = for row in ctl_live_root_rows(st, text, 20, false) {
+            let k = root_binding_key(row)
+            if k.len() == 0 || !row_can_pin(row) { continue }
+            if std.text.lower(row.title) == low { break k }
+            if st.redacts_private() && binding_key_private(k) { continue }
+            if near.len() < 5 { near.push("${row.title} ($k)") }
+        } else { "" }
+        if hit.len() == 0 { return .Err(if near.len() > 0 { "no item has the title or key '$text'; near: ${std.text.join(near, ", ")}" } else { "no item has the title or key '$text'" }) }
+        hit
+    }
+    if binding_kind_takes(kind, key) { .Ok(key) } else { .Err("${ctl_binding_name(st, key)} cannot have this setting") }
+}
+
+/// The key that a remove request names: a stored key first, so an item that is gone can go too.
+priv fn ctl_binding_stored(mut st: LauncherState, host: HostHandle, text: str, kind: BindingKind, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if binding_keys(st, kind).contains(text) { return .Ok(text.clone()) }
+    let low = std.text.lower(text)
+    for key in binding_keys(st, kind) {
+        let (title, _, _) = hotkey_row_label(st, key)
+        if std.text.lower(title) == low || (kind is .Aliases && OverrideStore.get_alias(st.overrides, key) == low) { return .Ok(key.clone()) }
+    }
+    ctl_binding_item(mut st, host, text, kind, now_ns)
+}
+
+priv fn binding_keys(st: LauncherState, kind: BindingKind) -> Vec<str> {
+    match kind {
+        .Hotkeys => [h.key.clone() for h in st.overrides.hotkeys]
+        .Aliases => [a.key.clone() for a in alias_pairs_sorted(st.overrides)]
+        .Favorites => st.overrides.pins.clone()
+        .Hidden => st.overrides.hidden.clone()
+    }
+}
+
+priv fn ctl_bindings_list(st: LauncherState, kind: BindingKind) -> str {
+    let items: Vec<str> = []
+    let withheld: u64 = 0
+    let chords = if kind is .Hotkeys { hotkey_list_rows(st) } else { [] }
+    for key in binding_keys(st, kind) {
+        if st.redacts_private() && binding_key_private(key) { withheld += 1; continue }
+        let (label, _, _) = hotkey_row_label(st, key)
+        let title = if key.starts_with("file:") { path_basename(key[5..key.len()], st.platform) } else { label }
+        let extra = match kind {
+            .Aliases => ",\"alias\":${jstr(OverrideStore.get_alias(st.overrides, key))}"
+            .Hotkeys => ctl_hotkey_fields(st, chords, key)
+            .Favorites | .Hidden => ""
+        }
+        items.push("{\"key\":${jstr(key)},\"title\":${jstr(title)},\"exists\":${jbool(binding_key_known(st, key))}$extra}")
+    }
+    ctl_ok_json("{\"items\":[${std.text.join(items, ",")}],\"withheld\":$withheld}")
+}
+
+priv fn ctl_hotkey_fields(st: LauncherState, rows: Vec<HotkeyListRow>, key: str) -> str {
+    let hk = OverrideStore.get_hotkey(st.overrides, key) ?? return ""
+    let row = for r in rows { if r.key == key { break r.clone() } } else { return "" }
+    let chord = summon_hotkey_slug_for(summon_hotkey_from_chord(hotkey_platform_keycode(st.platform, hk.mac_keycode), hk.mods), st.platform)
+    ",\"chord\":${jstr(chord)},\"label\":${jstr(row.label)},\"conflict\":${jstr(row.conflict)},\"active\":${jbool(!row.off && !row.missing)}"
+}
+
+/// Save the changed overrides and show them, or put `before` back.
+priv fn ctl_bindings_commit(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, move before: OverrideStore, key: str) -> Result<(), str> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !app_save_bindings(st) {
+        st.overrides = before
+        return .Err("Switchblade could not save the change")
+    }
+    if st.mode is ViewMode.Root { app_refresh_binding_results(mut st, mut vs, host, key) }
+    st.dirty = true
+    .Ok(())
+}
+
+/// A shortcut that a request wants for an item.
+priv struct CtlHotkeyWish {
+    key: str
+    chord: str
+    /// Take the chord from the item that holds it.
+    replace: bool = false
+    /// Take a common ⌘ chord from every app.
+    force: bool = false
+}
+
+/// Bind the item of `wish` to its chord.
+priv fn app_ctl_set_hotkey(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, wish: CtlHotkeyWish) -> Result<str, str> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let CtlHotkeyWish { key, chord, replace, force } = wish.clone()
+    if st.overlay.actions.recording() { return .Err("Switchblade records a shortcut now; close the recorder first") }
+    let parsed = parse_summon_hotkey(chord, st.platform) ?? return .Err("'$chord' is no usable shortcut; write it as cmd+shift+k or ctrl+opt+left")
+    if parsed is .Auto { return .Err("'$chord' is no usable shortcut; write it as cmd+shift+k or ctrl+opt+left") }
+    let (kc, mods) = summon_hotkey_chord(parsed)
+    if app_recorder_reserved(st, kc, mods) { return .Err("$chord is the shortcut that opens Switchblade") }
+    if hotkey_os_reserved(st.platform, kc, mods) { return .Err("$chord is reserved by the system; add a modifier") }
+    if hotkey_chord_for(st.platform, mods, 0, kc) is .Warn { label, .. } && !force { return .Err("$label is a common shortcut and would stop working in every app; use --force (\"force\": true) to take it") }
+    if !app_hotkey_enabled(st, key) { return .Err("${ctl_binding_name(st, key)} is switched off or not installed") }
+    for h in st.overrides.hotkeys {
+        if h.key == key || !hotkey_chords_match(st.platform, h.mac_keycode, h.mods, kc, mods) { continue }
+        if !replace { return .Err("$chord already runs ${ctl_binding_name(st, h.key)}; use --replace (\"replace\": true) to move it") }
+    }
+    let before = st.overrides.clone()
+    let platform = st.platform
+    st.overrides.hotkeys.retain(|h: UserHotkey| -> bool { !hotkey_chords_match(platform, h.mac_keycode, h.mods, kc, mods) })
+    OverrideStore.set_hotkey(mut st.overrides, key, kc, mods, summon_hotkey_raw_label(parsed))
+    if st.overrides.hotkeys.len() > HOTKEY_CUSTOM_MAX {
+        st.overrides = before
+        return .Err("remove a shortcut first (limit $HOTKEY_CUSTOM_MAX)")
+    }
+    let refused = app_sync_custom_hotkeys(st, host).contains(key)
+    let saved: Result<(), str> = if refused { .Err("$chord is in use by another app") } else { ctl_bindings_commit(mut st, mut vs, host, before.clone(), key) }
+    if saved is .Err(problem) {
+        st.overrides = before
+        let _ = app_sync_custom_hotkeys(st, host)
+        return .Err(problem)
+    }
+    .Ok(summon_hotkey_slug_for(parsed, st.platform))
+}
+
+priv fn ctl_binding_set(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: BindingKind, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key = ctl_binding_item(mut st, host, json_trimmed(req, "item"), kind, now_ns)?
+    let value = json_trimmed(req, "value")
+    let before = st.overrides.clone()
+    match kind {
+        .Hotkeys => {
+            let _ = app_ctl_set_hotkey(mut st, mut vs, host, CtlHotkeyWish { key: key.clone(), chord: value, replace: json_bool(req, "replace", false), force: json_bool(req, "force", false) })?
+            return .Ok(key)
+        }
+        .Aliases => {
+            if alias_normalize(value).len() > ALIAS_MAX { return .Err("an alias has $ALIAS_MAX bytes at most") }
+            match alias_verdict(st.overrides, key, value) {
+                .Clear => return .Err("give the alias")
+                .Unchanged => return .Ok(key)
+                .Taken { owner } => return .Err("'$value' already opens ${ctl_binding_name(st, owner)}; remove that alias first")
+                .Save { alias } => OverrideStore.set_alias(mut st.overrides, alias, key)
+            }
+        }
+        .Favorites => {
+            if !OverrideStore.is_pinned(st.overrides, key) { let _ = OverrideStore.toggle_pin(mut st.overrides, key) }
+            let after = json_trimmed(req, "after")
+            if after.len() > 0 {
+                let prev = match ctl_binding_stored(mut st, host, after, .Favorites, now_ns) {
+                    .Ok(prev) => prev
+                    .Err(problem) => { st.overrides = before; return .Err(problem) }
+                }
+                if !OverrideStore.is_pinned(st.overrides, prev) { st.overrides = before; return .Err("${ctl_binding_name(st, prev)} is no favorite") }
+                let _ = OverrideStore.place_pin(mut st.overrides, key, prev)
+            } else if json_bool(req, "first", false) {
+                let _ = OverrideStore.place_pin(mut st.overrides, key, "")
+            }
+        }
+        .Hidden => { let _ = OverrideStore.hide(mut st.overrides, key) }
+    }
+    ctl_bindings_commit(mut st, mut vs, host, before, key)?
+    .Ok(key)
+}
+
+priv fn ctl_binding_remove(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: BindingKind, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key = ctl_binding_stored(mut st, host, json_trimmed(req, "item"), kind, now_ns)?
+    if !binding_keys(st, kind).contains(key) { return .Err("${ctl_binding_name(st, key)} has nothing to remove here") }
+    if kind is .Hotkeys && st.overlay.actions.recording() { return .Err("Switchblade records a shortcut now; close the recorder first") }
+    let before = st.overrides.clone()
+    match kind {
+        .Hotkeys => { let _ = OverrideStore.clear_hotkey(mut st.overrides, key) }
+        .Aliases => OverrideStore.set_alias(mut st.overrides, "", key)
+        .Favorites => { let _ = OverrideStore.toggle_pin(mut st.overrides, key) }
+        .Hidden => { let _ = OverrideStore.unhide(mut st.overrides, key) }
+    }
+    ctl_bindings_commit(mut st, mut vs, host, before, key)?
+    if kind is .Hotkeys { let _ = app_sync_custom_hotkeys(st, host) }
+    .Ok(key)
+}
+
+priv fn ctl_bindings(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: BindingKind, verb: BindingVerb, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let done = match verb {
+        .List => return ctl_bindings_list(st, kind)
+        .Set => ctl_binding_set(mut st, mut vs, host, kind, req, now_ns)
+        .Remove => ctl_binding_remove(mut st, mut vs, host, kind, req, now_ns)
+    }
+    match done {
+        .Err(problem) => ctl_err_json(problem)
+        .Ok(key) => {
+            let hides = st.redacts_private() && binding_key_private(key)
+            let (title, _, _) = hotkey_row_label(st, key)
+            let shown = !hides || key == json_trimmed(req, "item")
+            ctl_ok_json("{\"key\":${if shown { jstr(key) } else { "null" }},\"title\":${if hides { "null" } else { jstr(title) }}}")
+        }
+    }
+}

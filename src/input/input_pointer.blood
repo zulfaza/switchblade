@@ -10,10 +10,11 @@ priv fn primary_action_for_row(row: DisplayRow, cmd_mod: bool) -> RowActionKind 
         DisplayRowKind.Color | DisplayRowKind.DateTime | DisplayRowKind.Emoji => RowActionKind.CopyResult
         DisplayRowKind.Stock => if cmd_mod { RowActionKind.OpenUrl } else { RowActionKind.CopyResult }
         DisplayRowKind.Dictionary | DisplayRowKind.Timer | DisplayRowKind.BrowserTab | DisplayRowKind.Contact => RowActionKind.Open
-        DisplayRowKind.Quicklink | DisplayRowKind.Pane => RowActionKind.OpenUrl
+        DisplayRowKind.Note => if cmd_mod { RowActionKind.RevealInFinder } else { RowActionKind.Open }
+        DisplayRowKind.Quicklink | DisplayRowKind.Bookmark | DisplayRowKind.Pane => RowActionKind.OpenUrl
         DisplayRowKind.Process => if cmd_mod { RowActionKind.KillForce } else { RowActionKind.KillTerm }
         DisplayRowKind.Command => RowActionKind.RunCommand
-        DisplayRowKind.Snippet => RowActionKind.PasteSnippet
+        DisplayRowKind.Snippet => if cmd_mod { RowActionKind.PasteSnippet } else { snippet_enter_kind(row.snippet_enter) }
         DisplayRowKind.Script => if cmd_mod { RowActionKind.RevealInFinder } else { RowActionKind.RunScript }
         DisplayRowKind.Extension => if row.ext_takes_arg && !row.ext_arg_optional { RowActionKind.StageExtArg } else { RowActionKind.RunExtension }
         DisplayRowKind.PluginInline => RowActionKind.Open
@@ -40,7 +41,7 @@ priv fn drag_band_hit_control(st: LauncherState, vs: LauncherViewState, px: f32,
         return true
     }
     if st.mode is ViewMode.Root {
-        hit_test_scope_pill(vs, px, py) || (st.panel.knobs_open && (hit_test_footer_knobs(px, py) || (hit_test_footer_glass(px, py, st.panel.glass, st.panel.glass_slots) is Option.Some)))
+        hit_test_scope_pill(vs, px, py) || (screenshots_is_active(st) && (hit_test_screenshots_view_toggle(px, py) is .Some)) || (st.panel.knobs_open && (hit_test_footer_knobs(px, py) || (hit_test_footer_glass(px, py, st.panel.glass, st.panel.glass_slots) is Option.Some)))
     } else if st.mode is ViewMode.Camera {
         hit_test_camera_device_pill(px, py, cam_device_label(st.live.cam, st.overlay.toast).len())
     } else if st.mode is ViewMode.Dictionary {
@@ -132,6 +133,7 @@ priv fn footer_hint_key(mode: ViewMode, label: str) -> (u32, u32) {
             _ => (KEY_RETURN, 0)
         }
         ViewMode.CalcHistory => if label == "Paste" { (KEY_RETURN, MOD_CMD) } else { (KEY_RETURN, 0) }
+        ViewMode.Notes => if label == "New Note" { ('n', MOD_CMD) } else if label == "Cancel" { (KEY_ESCAPE, 0) } else { (KEY_RETURN, 0) }
         ViewMode.Emoji => if label == "Remove" { (KEY_BACKSPACE, 0) } else { (KEY_RETURN, 0) }
         ViewMode.Plugin => if label == "Back" || label == "Cancel" { (KEY_ESCAPE, 0) } else { (KEY_RETURN, 0) }
         _ => (KEY_RETURN, 0)
@@ -160,7 +162,7 @@ priv fn app_handle_footer_hint_click(mut st: LauncherState, mut vs: LauncherView
     }
     match st.mode {
         ViewMode.Camera => return false
-        ViewMode.Windows => if label == "Cancel" && st.live.windows.cmd_tab_hold {
+        ViewMode.Windows => if label == "Cancel" && !(st.live.windows.hold is .None) {
             app_cmd_tab_cancel(mut st, host)
             return true
         }
@@ -274,7 +276,7 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
             ActionsMenuState.close(mut st.overlay.actions)
         }
         st.dirty = true
-    } else if app_template_form_click(mut st, mut vs, host, px, py, now_ns) || app_emoji_combo_editor_click(mut st, vs, host, px, py, now_ns) || app_snip_editor_click(mut st, vs, host, px, py, now_ns) || app_win_layout_editor_click(mut st, vs, px, py, now_ns) {
+    } else if app_template_form_click(mut st, mut vs, host, px, py, now_ns) || app_script_output_click(mut st, mut vs, host, px, py, now_ns) || app_emoji_combo_editor_click(mut st, vs, host, px, py, now_ns) || app_snip_editor_click(mut st, vs, host, px, py, now_ns) || app_win_layout_editor_click(mut st, vs, px, py, now_ns) {
         ()
     } else if st.mode is ViewMode.Onboarding {
         if !app_onboarding_click(mut st, mut vs, host, px, py, now_ns) {
@@ -290,6 +292,8 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
         app_return_to_settings(mut st, mut vs, host, row)
     } else if st.mode is ViewMode.Clipboard && st.overlay.paste_deck.open && hit_test_mode_back(px, py) {
         app_exit_paste_deck(mut st, mut vs, host, false)
+    } else if notes_renaming(st) && hit_test_mode_back(px, py) {
+        let _ = app_notes_cancel_rename(mut st, mut vs, host)
     } else if emoji_draft_active(st) && hit_test_mode_back(px, py) {
         let _ = app_cancel_emoji_draft(mut st, mut vs, host)
     } else if st.mode is ViewMode.Weather && hit_test_footer_hint(vs, px, py) is .None && weather_suggest_pointer_down(mut st, host, px, py) {
@@ -325,6 +329,8 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
                     st.panel.labs_root_expanded = false
                     app_set_query_plain(mut st, "")
                     let _ = app_pop_root_pill(mut st, mut vs, host)
+                } else if screenshots_is_active(st) && hit_test_screenshots_view_toggle(px, py) is .Some(want_grid) {
+                    app_set_screenshots_grid(mut st, mut vs, host, want_grid)
                 } else if root_has_staged_create_event(st) {
                     app_calendar_click(mut st, vs, host, px, py)
                 } else if st.panel.knobs_open && hit_test_footer_knobs(px, py) {
@@ -361,6 +367,10 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
                     } else if hit_test_rect(stock_card_rect(), 0.0, px, py) {
                         app_activate_root_row(mut st, mut vs, host, 0, (mods & MOD_CMD) != 0, now_ns)
                     }
+                } else if screenshots_is_grid(st) {
+                    if hit_test_screenshot_tile(px, py, st.scroll_y, st.rows.len()) is .Some(row_i) {
+                        app_activate_root_row(mut st, mut vs, host, row_i, (mods & MOD_CMD) != 0, now_ns)
+                    }
                 } else if hit_test_list_row(root_viewport(st), px, py, st.scroll_y) is .Some(row_i) {
                     // A row that can be dragged waits for the release to act.
                     let cmd = (mods & MOD_CMD) != 0
@@ -379,15 +389,16 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
                     }
                 } else if hit_test_footer_actions(px, py) {
                     app_open_actions(mut st, host)
-                } else if st.selected < st.input.clip_indices.len() && st.clipboard.items[st.input.clip_indices[st.selected]].kind is ClipKind.Image && ui.Rect.contains(clip_preview_card_rect(true), px, py) {
+                } else if app_clip_can_quicklook(st) && ui.Rect.contains(clip_preview_card_rect(app_clip_selected_kind(st) is .Some(ClipKind.Image)), px, py) {
                     app_exec_clip_action(mut st, host, RowActionKind.QuickLook, now_ns)
                 } else if hit_test_clip_row(px, py, st.scroll_y, st.input.clip_indices.len()) is .Some(row_i) {
                     st.selected = row_i
-                    app_exec_clip_action(mut st, host, RowActionKind.PasteClip, now_ns)
+                    app_exec_clip_action(mut st, host, clip_enter_kind(st.overrides.clip_enter_action, st.clipboard.items[st.input.clip_indices[row_i]].kind), now_ns)
                 }
             }
             ViewMode.Processes => {
                 if hit_test_row(px, py, st.scroll_y, st.live.proc_indices.len()) is .Some(row_i) {
+                    if row_i != st.selected { let _ = app_clear_system_confirm(mut st) }
                     st.selected = row_i
                     st.dirty = true
                 }
@@ -414,8 +425,9 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
             ViewMode.Bluetooth => app_bluetooth_handle_click(mut st, host, px, py, now_ns)
             ViewMode.MenuItems => app_menu_items_handle_click(mut st, host, px, py, now_ns)
             ViewMode.CalcHistory => app_calc_history_handle_click(mut st, mut vs, host, px, py, mods, now_ns)
+            ViewMode.Notes => app_notes_handle_click(mut st, mut vs, host, px, py, now_ns)
             ViewMode.Contacts => app_contacts_handle_click(mut st, host, px, py)
-            ViewMode.Plugin => app_plugin_handle_click(mut st, host, px, py, now_ns)
+            ViewMode.Plugin => app_plugin_handle_click(mut st, vs, host, px, py, now_ns)
             ViewMode.SystemMonitor => ()
             ViewMode.Translate => app_tr_handle_click(mut st, host, px, py, mods, now_ns)
             ViewMode.Weather => {
@@ -484,9 +496,9 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
                     app_exec_snippet_action(mut st, host, RowActionKind.CreateSnippet, now_ns)
                 } else if hit_test_footer_actions(px, py) {
                     app_open_actions(mut st, host)
-                } else if hit_test_snip_row(px, py, st.scroll_y, st.catalog.snippet_indices.len()) is .Some(row_i) {
+                } else if hit_test_snip_row(snippets_viewport(st), px, py, st.scroll_y) is .Some(row_i) {
                     st.selected = row_i
-                    app_exec_snippet_action(mut st, host, RowActionKind.PasteSnippet, now_ns)
+                    app_exec_snippet_action(mut st, host, snippet_enter_kind(st.overrides.snippet_enter_action), now_ns)
                 }
             }
             ViewMode.Quicklinks => app_quicklinks_click(mut st, mut vs, px, py)
@@ -623,7 +635,9 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
         HostMenuEvent.SystemWake => {
             app_check_ax_primer(mut st, host, now_ns)
             app_refresh_widget_data(mut st, host, now_epoch_s(), false)
+            app_plugin_background_wake(mut st, now_epoch_s())
         }
+        HostMenuEvent.SystemSleep => app_plugin_background_sleep(mut st, host)
         HostMenuEvent.ScheduleReady => {
             if st.mode is ViewMode.Settings { app_refresh_permissions(mut st, host, now_ns); app_oc_sync_password(mut st); st.dirty = true }
             let raw = host_schedule_read(host)
@@ -631,22 +645,8 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
             app_apply_schedule_ready(mut st, mut vs, host, raw, now_s, now_ns)
         }
         HostMenuEvent.ScheduleCreateDone => app_on_schedule_create_done(mut st, mut vs, host, ev.b, now_ns)
-        HostMenuEvent.ClipOcrReady => {
-            let recs = host_ocr_drain(host)
-            let any_updated = false
-            for rec in recs {
-                if find_sub_from(rec, "\t", 0) is .Some(tab_i) {
-                    let path = rec[0..tab_i].clone()
-                    let text = if tab_i + 1 < rec.len() { rec[(tab_i + 1)..rec.len()].clone() } else { "" }
-                    if ClipboardHistory.set_image_ocr(mut st.clipboard, path, text) {
-                        any_updated = true
-                    }
-                }
-            }
-            if any_updated {
-                app_after_clip_recorded(mut st, app_selected_clip_id(st))
-            }
-        }
+        HostMenuEvent.ClipOcrReady => app_take_clip_texts(mut st, host)
+        HostMenuEvent.ClipFilesReady => app_clip_files_checked(mut st, host, now_ns)
         HostMenuEvent.ScreenOcrReady => {
             let raw = host_screen_ocr_read(host)
             app_finish_screen_ocr(mut st, mut vs, host, raw, now_ns)
@@ -656,12 +656,20 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
         HostMenuEvent.ControlReq => app_handle_control_requests(mut st, mut vs, host, now_ns)
         HostMenuEvent.DictReady => app_dict_on_ready(mut st, mut vs, host)
         HostMenuEvent.HttpReady => app_http_on_ready(mut st, mut vs, host, now_ns)
+        HostMenuEvent.CalendarReadDone => app_plugin_on_calendar(mut st, host, ev.b, now_ns)
+        HostMenuEvent.MenuItemPressed => app_menu_item_pressed(mut st, ev.b, now_ns)
+        HostMenuEvent.PluginMenuBar => app_plugin_menu_bar_click(mut st, mut vs, host, ev.b, now_ns)
         HostMenuEvent.TabsReady => {
             app_apply_tabs_ready(mut st, host, host_tabs_read(host), now_epoch_s())
         }
-        HostMenuEvent.WindowsReady => app_windows_on_ready(mut st, host, now_epoch_s())
+        HostMenuEvent.WindowsReady => {
+            app_windows_on_ready(mut st, host, now_epoch_s())
+            app_win_layout_run_scan(mut st, host, now_ns)
+        }
         HostMenuEvent.BluetoothReady => app_bluetooth_on_ready(mut st, host, now_epoch_s())
         HostMenuEvent.AudioReady => app_audio_on_ready(mut st, host)
+        HostMenuEvent.WindowStuckFullscreen => app_notify_hud(mut st, host, "The window didn't finish its fullscreen change", AUDIO_TOAST_TTL_MS, now_ns)
+        HostMenuEvent.WindowFixed => app_refuse_hud(mut st, host, "This window can't be moved", AUDIO_TOAST_TTL_MS, now_ns)
         HostMenuEvent.MenuItemsReady => app_menu_items_on_ready(mut st, host, now_epoch_s())
         HostMenuEvent.ContactsReady => app_contacts_on_ready(mut st, host)
         HostMenuEvent.CmdTabNext => { app_clear_root_back(mut st); app_cmd_tab_step(mut st, mut vs, host, 1, false, now_ns) }
@@ -676,6 +684,9 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
         }
         HostMenuEvent.StorageReady => app_storage_read(mut st, mut vs, host, now_ns)
         HostMenuEvent.UninstallScanReady => app_uninstall_on_scan_ready(mut st, host)
+        HostMenuEvent.NotesEdited => app_notes_edited(mut st, now_ns)
+        HostMenuEvent.NotesClosed => app_notes_close(mut st, host, now_ns)
+        HostMenuEvent.NotesFocused => app_notes_focused(mut st, host)
         HostMenuEvent.UninstallDone => app_uninstall_on_done(mut st, mut vs, host, now_ns)
         HostMenuEvent.FocusCheck => app_on_focus_check(mut st, host)
         HostMenuEvent.MediaReady => {

@@ -148,14 +148,14 @@ priv fn app_exec_tab_action(mut st: LauncherState, host: HostHandle, act: RowAct
         match act {
             RowActionKind.TabFocus => {
                 if live_io && !host_tab_focus(host, tab.bundle, tab.win_idx, tab.tab_idx) {
-                    app_set_toast(mut st, "Tab unavailable · Refresh the list", now_ns)
+                    app_refuse(mut st, "Tab unavailable · Refresh the list", now_ns)
                 } else {
                     app_hide(mut st, host)
                 }
             }
             RowActionKind.TabClose => {
                 if live_io && !host_tab_close(host, tab.bundle, tab.win_idx, tab.tab_idx) {
-                    app_set_toast(mut st, "Tab unavailable · Refresh the list", now_ns)
+                    app_refuse(mut st, "Tab unavailable · Refresh the list", now_ns)
                     return ()
                 }
                 if live_io && tab.stable_id {
@@ -309,7 +309,7 @@ priv fn app_exec_widget_action(mut st: LauncherState, mut vs: LauncherViewState,
             TimersState.clear_done(mut st.live.timers)
             app_timers_commit(mut st, host, now_s)
         }
-        WidgetAction.MediaToggle => app_set_toast(mut st, media_run_command(host, st.home, st.run_mode(), MEDIA_CMD_TOGGLE), now_ns)
+        WidgetAction.MediaToggle => app_run_media_command(mut st, host, MEDIA_CMD_TOGGLE, now_ns)
         WidgetAction.None => {
             match aw.kind {
                 WidgetKind.Schedule => app_enter_mode(mut st, mut vs, host, ViewMode.Schedule)
@@ -318,7 +318,7 @@ priv fn app_exec_widget_action(mut st: LauncherState, mut vs: LauncherViewState,
                 WidgetKind.Clipboard => app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
                 WidgetKind.OpenCode => app_activate_oc_widget(mut st, mut vs, host, now_ns)
                 WidgetKind.Timer => app_enter_mode(mut st, mut vs, host, ViewMode.Timers)
-                WidgetKind.NowPlaying => app_set_toast(mut st, media_run_command(host, st.home, st.run_mode(), MEDIA_CMD_TOGGLE), now_ns)
+                WidgetKind.NowPlaying => app_run_media_command(mut st, host, MEDIA_CMD_TOGGLE, now_ns)
                 WidgetKind.Plugin => app_plugin_activate_widget(mut st, mut vs, host, aw, now_ns)
             }
         }
@@ -338,8 +338,9 @@ priv fn app_base_wait_ms(st: LauncherState, any_active: bool, has_toast: bool, n
     if st.visible && (st.panel.blur_deferred || FocusRetry.holds_blur(st.panel.focus_retry, now_ns)) { return BLUR_DEFERRED_WAIT_MS }
     if st.visible && (st.mode is ViewMode.Camera) && CameraState.has_scan(st.live.cam) { return 250 }
     let has_live_timer = TimersState.has_live(st.live.timers)
-    let has_live_clock = has_live_timer || NowPlayingState.is_playing_live(st.live.np)
-    let show_live = (st.live.speed.phase is SpeedPhase.Running) || has_live_timer || (st.visible && (st.mode is ViewMode.Root || st.mode is ViewMode.Widgets) && st.live.root_widgets.len() > 0 && has_live_clock)
+    let has_live_np = NowPlayingState.is_playing_live(st.live.np) && root_widgets_shows(st.live.root_widgets, WidgetKind.NowPlaying)
+    let has_live_clock = has_live_timer || has_live_np
+    let show_live = (st.live.speed.phase is SpeedPhase.Running) || has_live_timer || (st.visible && root_widgets_visible(st) && st.live.root_widgets.len() > 0 && has_live_clock)
     if show_live {
         let rem = (now_ns / 1000000) % 1000
         let w = 1004 - rem
@@ -364,7 +365,7 @@ pub struct WaitActivity {
 
 @budget(max_heap_allocs: 0)
 priv fn app_wait_ms_for(st: LauncherState, activity: WaitActivity, now_s: i64, now_ns: u64) -> u64 {
-    if (st.visible && st.panel.pending_summon_refresh) || app_file_scan_due(st) { return 1 }
+    if (st.visible && st.panel.pending_summon_refresh) || app_file_scan_due(st) || app_notes_scan_due(st) { return 1 }
     let base = app_base_wait_ms(st, activity.any_active, activity.has_toast, now_s, now_ns)
     if weather_animating(st) {
         let due = st.scenery.gpu.last + WX_FRAME_NS
@@ -376,13 +377,20 @@ priv fn app_wait_ms_for(st: LauncherState, activity: WaitActivity, now_s: i64, n
         base = std.num.min(base, d)
     }
     base = screenshots_wait_ms(st, base, now_ns)
+    base = gif_anim_wait_ms(st, base, now_ns)
     let tr_due = st.live.translator.due_ns
     if tr_due > 0 && st.visible && st.mode is ViewMode.Translate && st.live.translator.marked.len() == 0 {
         base = if now_ns >= tr_due { 1 } else { std.num.min(base, (tr_due - now_ns + 999_999) / 1_000_000) }
     }
+    if notes_save_due_ns(st.live.notes.window) is .Some(due) {
+        base = if now_ns >= due { 1 } else { std.num.min(base, (due - now_ns + 999_999) / 1_000_000) }
+    }
     let quit_due = st.catalog.quitting.next_ns
     if quit_due > 0 {
         base = if now_ns >= quit_due { 1 } else { std.num.min(base, (quit_due - now_ns + 999_999) / 1_000_000) }
+    }
+    for due in [app_win_layout_run_due(st), app_windows_quit_due(st)] {
+        if due is .Some(at) { base = if now_ns >= at { 1 } else { std.num.min(base, (at - now_ns + 999_999) / 1_000_000) } }
     }
     let w1 = if st.rt.dev_session.pending_save_ns > 0 {
         let rem_ms = if st.rt.dev_session.pending_save_ns > now_ns { (st.rt.dev_session.pending_save_ns - now_ns) / 1000000 + 2 } else { 10 }
@@ -408,6 +416,9 @@ priv fn app_wait_ms_for(st: LauncherState, activity: WaitActivity, now_s: i64, n
     if app_plugin_next_wait_ms(st, now_ns) is .Some(pw) {
         w3 = std.num.min(w3, pw)
     }
+    if plugin_background_wait_ms(st.live.plugin_root, st.visible, now_s, now_ns) is .Some(bw) {
+        w3 = std.num.min(w3, bw)
+    }
     if st.rt.dev_session.shader_dir.len() > 0 {
         std.num.min(w3, 120)
     } else {
@@ -431,10 +442,11 @@ priv fn app_tick_clocks(mut st: LauncherState, host: HostHandle, now_s: i64, now
     if (st.mode is ViewMode.Camera) && !st.is_live() && CameraState.expire_stale_scan(mut st.live.cam, (now_ns / 1000000).to_i64()) {
         st.dirty = true
     }
-    let has_live_clock = TimersState.has_live(st.live.timers) || NowPlayingState.is_playing_live(st.live.np)
+    let has_live_np = NowPlayingState.is_playing_live(st.live.np) && root_widgets_shows(st.live.root_widgets, WidgetKind.NowPlaying)
+    let has_live_clock = TimersState.has_live(st.live.timers) || has_live_np
     if st.visible && has_live_clock && now_s != st.live.last_clock_s {
         st.live.last_clock_s = now_s
-        if st.mode is ViewMode.Timers || ((st.mode is ViewMode.Root || st.mode is ViewMode.Widgets) && st.live.root_widgets.len() > 0) {
+        if st.mode is ViewMode.Timers || (root_widgets_visible(st) && st.live.root_widgets.len() > 0) {
             st.dirty = true
         }
     }

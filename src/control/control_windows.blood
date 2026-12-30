@@ -1,0 +1,312 @@
+/// Open windows, displays, window commands, saved layouts and custom sizes: `windows.*`.
+namespace switchblade
+
+/// A window list older than this is read again before a request uses it.
+priv const CTL_WINDOWS_FRESH_S: i64 = 2
+priv const CTL_WINDOWS_WAIT_S: i64 = 4
+priv const CTL_WINDOWS_AX: str = "Switchblade needs Accessibility access to move windows: allow it in System Settings, Privacy & Security"
+
+@derive(Eq, Copy)
+pub enum WindowsOp {
+    List, Act, Displays, Commands, Run,
+    LayoutList, LayoutApply, LayoutSave, LayoutRename, LayoutDelete,
+    SizeList, SizeSet, SizeDelete,
+}
+
+priv fn ctl_windows_parse(op: str) -> Option<WindowsOp> {
+    match op {
+        "windows.list" => .Some(.List)
+        "windows.act" => .Some(.Act)
+        "windows.displays" => .Some(.Displays)
+        "windows.commands" => .Some(.Commands)
+        "windows.run" => .Some(.Run)
+        "windows.layout_list" => .Some(.LayoutList)
+        "windows.layout_apply" => .Some(.LayoutApply)
+        "windows.layout_save" => .Some(.LayoutSave)
+        "windows.layout_rename" => .Some(.LayoutRename)
+        "windows.layout_delete" => .Some(.LayoutDelete)
+        "windows.size_list" => .Some(.SizeList)
+        "windows.size_set" => .Some(.SizeSet)
+        "windows.size_delete" => .Some(.SizeDelete)
+        _ => .None
+    }
+}
+
+/// What the window list can answer now. The background read answers `Loading` first.
+@derive(Eq, Copy)
+priv enum CtlWindowList { Fresh, Loading, Unsupported }
+
+priv fn ctl_windows_fresh(mut st: LauncherState, host: HostHandle) -> CtlWindowList needs { Windows, std.sys.Clock } {
+    let now_s = now_epoch_s()
+    let age = now_s - st.live.windows.last_fetched_s
+    match st.live.windows.status {
+        .Ready => if !st.is_live() || age <= CTL_WINDOWS_FRESH_S { return .Fresh }
+        .Loading => if age <= CTL_WINDOWS_WAIT_S { return .Loading }
+        .Idle | .Unsupported => ()
+    }
+    windows_refresh(mut st.live.windows, host, st.run_mode(), if st.mode is ViewMode.Windows { st.query } else { "" }, now_s)
+    if st.live.windows.status is .Unsupported { return .Unsupported }
+    if !st.is_live() { return .Fresh }
+    st.live.windows.status = .Loading
+    .Loading
+}
+
+/// The open windows as this request may see them: without titles when they are private.
+priv fn ctl_windows_seen(st: LauncherState) -> Vec<OpenWindow> {
+    if !st.redacts_private() { return st.live.windows.items.clone() }
+    [OpenWindow { title: "", title_lower: "", ..w.clone() } for w in st.live.windows.items]
+}
+
+priv fn ctl_window_json(w: OpenWindow, titles: bool) -> str {
+    "{\"id\":${w.wid},\"pid\":${w.pid},\"app\":${jstr(w.app)},\"bundle\":${jstr(w.bundle)},\"title\":${if titles { jstr(w.title) } else { "null" }},\"frontmost\":${jbool(w.frontmost_app)},\"minimized\":${jbool(w.minimized)},\"hidden\":${jbool(w.hidden_app)}}"
+}
+
+priv fn ctl_windows_list(st: LauncherState, req: std.json.Value) -> str {
+    let seen = ctl_windows_seen(st)
+    let titles = !st.redacts_private()
+    let items: Vec<str> = [ctl_window_json(seen[i], titles) for i in windows_filter(seen, json_trimmed(req, "query"), 0)]
+    ctl_ok_json("{\"windows\":[${std.text.join(items, ",")}],\"titles_withheld\":${jbool(!titles)}}")
+}
+
+/// What `windows.act` does, and whether it takes work away.
+@derive(Copy)
+priv struct CtlWindowAct {
+    kind: RowActionKind
+    /// One window, or every window of its app.
+    whole_app: bool = false
+    confirm: bool = false
+}
+
+priv fn ctl_window_act(name: str) -> Option<CtlWindowAct> {
+    match name {
+        "focus" => .Some(CtlWindowAct { kind: .WinFocus })
+        "minimize" | "unminimize" => .Some(CtlWindowAct { kind: .WinMinimize })
+        "close" => .Some(CtlWindowAct { kind: .WinClose, confirm: true })
+        "hide" | "show" => .Some(CtlWindowAct { kind: .WinHideApp, whole_app: true })
+        "quit" => .Some(CtlWindowAct { kind: .WinQuitApp, whole_app: true, confirm: true })
+        _ => .None
+    }
+}
+
+/// The index of the one window that `target` names: its number, or words of its app and title.
+priv fn ctl_window_target(st: LauncherState, target: str, act: CtlWindowAct) -> Result<u64, str> {
+    if target.len() == 0 { return .Err("name a window: its number or words of its app and title") }
+    let seen = ctl_windows_seen(st)
+    if parse_u64(target) is .Some(id) {
+        for i: u64 in 0..seen.len() { if seen[i].wid == id { return .Ok(i) } }
+        return .Err("no open window has the number $id")
+    }
+    let hits = windows_filter(seen, target, 0)
+    if hits.len() == 0 { return .Err("no open window matches '$target'") }
+    let first = seen[hits[0]]
+    let same = for i in hits { if (if act.whole_app { seen[i].pid != first.pid } else { seen[i].wid != first.wid }) { break false } } else { true }
+    if same || act.kind is .WinFocus { return .Ok(hits[0]) }
+    let named: Vec<str> = ["${seen[i].wid} ${seen[i].app}" for i in hits]
+    .Err("'$target' matches ${hits.len()} windows; give one number: ${std.text.join(named, ", ")}")
+}
+
+priv fn ctl_windows_act(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock } {
+    let name = json_trimmed(req, "action")
+    let act = ctl_window_act(name) ?? return ctl_err_json("no window action '$name'; use focus, minimize, unminimize, hide, show, close or quit")
+    if act.kind is .WinHideApp && !st.platform.is_macos() { return ctl_err_json("$name works only on macOS") }
+    if act.confirm && !json_bool(req, "confirm", false) { return ctl_err_json("$name needs confirmation: run it again with --confirm (\"confirm\": true)") }
+    let at = match ctl_window_target(st, json_trimmed(req, "window"), act) {
+        .Ok(i) => i
+        .Err(problem) => return ctl_err_json(problem)
+    }
+    let win = st.live.windows.items[at].clone()
+    let shown = ctl_window_json(win, !st.redacts_private())
+    let done = match name {
+        "minimize" => win.minimized
+        "unminimize" => !win.minimized
+        "hide" => win.hidden_app
+        "show" => !win.hidden_app
+        _ => false
+    }
+
+    if act.kind is .WinMinimize { st.live.windows.items[at].minimized = name == "unminimize" }
+    if act.kind is .WinHideApp { for i: u64 in 0..st.live.windows.items.len() { if st.live.windows.items[i].pid == win.pid { st.live.windows.items[i].hidden_app = name == "show" } } }
+    let mark = ctl_message_mark(mut st)
+    st.live.windows.filtered = [at]
+    st.live.windows.selected = 0
+    app_exec_window_action(mut st, host, act.kind, now_ns)
+    st.live.windows.filtered = windows_filter(st.live.windows.items, if st.mode is ViewMode.Windows { st.query } else { "" }, st.live.windows.same_app_pid)
+    st.live.windows.selected = 0
+    if st.mode is ViewMode.Windows { st.selected = 0 }
+    let message = match ctl_outcome_since(st, mark) {
+        .Ok(said) => said
+        .Err(reason) => return ctl_err_json(reason)
+    }
+    ctl_ok_json("{\"window\":$shown,\"changed\":${jbool(!done)},\"state\":${jstr(ctl_done_state(st))},\"message\":${if message.len() > 0 { jstr(message) } else { "null" }}}")
+}
+
+priv fn ctl_rect_json(r: ui.Rect) -> str {
+    "{\"x\":${r.x.to_i64()},\"y\":${r.y.to_i64()},\"width\":${r.w.to_i64()},\"height\":${r.h.to_i64()}}"
+}
+
+priv fn ctl_windows_displays(st: LauncherState, host: HostHandle) -> str needs { Windows } {
+    let geom: Option<WinGeometry> = if !st.is_live() { .Some(WinGeometry.demo()) }
+        else if st.platform.is_linux() { win_linux_geometry(win_linux_parse(host_window_metrics_read(host))) }
+        else { win_geometry_parse_tsv(host_window_metrics_read(host)) }
+    let found = geom ?? return ctl_err_json("the displays are unavailable")
+    let items: Vec<str> = ["{\"index\":${d.index},\"frame\":${ctl_rect_json(d.frame)},\"usable\":${ctl_rect_json(d.visible)},\"scale_percent\":${(d.scale * 100.0).to_i64()}}" for d in found.displays]
+    ctl_ok_json("{\"displays\":[${std.text.join(items, ",")}]}")
+}
+
+/// Whether `windows.run` runs this command.
+priv fn ctl_is_window_cmd(c: SystemCmd) -> bool {
+    win_size_is_cmd_slug(c.slug) || (!win_layout_is_key(c.slug) && window_cmd_for_action(c.action) is .Some(_))
+}
+
+/// A title as words, so `left-half` and `Left Half` name one command.
+priv fn window_cmd_words(low: str) -> str { std.text.replace(std.text.replace(low, "-", " "), "_", " ") }
+
+priv fn ctl_windows_commands(st: LauncherState) -> str {
+    let items: Vec<str> = ["{\"key\":${jstr(c.slug)},\"title\":${jstr(c.title)}}" for c in st.catalog.cmds if ctl_is_window_cmd(c)]
+    ctl_ok_json("{\"commands\":[${std.text.join(items, ",")}]}")
+}
+
+priv fn ctl_windows_run(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, name: str, now_ns: u64) -> str needs { AppServices, std.sys.Clock } {
+    let low = std.text.lower(name)
+    let words = window_cmd_words(low)
+    let cmd = for c in st.catalog.cmds {
+        if ctl_is_window_cmd(c) && (std.text.lower(c.slug) == low || window_cmd_words(c.title_lower) == words) { break c.clone() }
+    } else {
+        return ctl_err_json("no window command or size '$name'; see: switchblade windows commands")
+    }
+    if st.platform.is_macos() && win_layout_lacks_ax(st) { return ctl_err_json(CTL_WINDOWS_AX) }
+    let mark = ctl_message_mark(mut st)
+    if win_size_is_cmd_slug(cmd.slug) {
+        app_run_win_size_cmd(mut st, mut vs, host, cmd.slug, now_ns)
+    } else {
+        app_run_window_system_action(mut st, mut vs, host, cmd.action, now_ns)
+    }
+    let message = match ctl_outcome_since(st, mark) {
+        .Ok(said) => said
+        .Err(reason) => return ctl_err_json(reason)
+    }
+    ctl_ok_json("{\"key\":${jstr(cmd.slug)},\"title\":${jstr(cmd.title)},\"state\":${jstr(ctl_done_state(st))},\"message\":${if message.len() > 0 { jstr(message) } else { "null" }}}")
+}
+
+priv fn ctl_layout_json(lay: SavedWindowLayout) -> str {
+    let apps: Vec<str> = [jstr(s.app) for s in lay.slots]
+    "{\"key\":${jstr(win_layout_key(lay))},\"name\":${jstr(lay.name)},\"displays\":${lay.display_count},\"windows\":[${std.text.join(apps, ",")}]}"
+}
+
+priv fn ctl_layout_index(st: LauncherState, name: str) -> Result<u64, str> {
+    if name.len() == 0 { return .Err("name a layout") }
+    let low = std.text.lower(name)
+    let store = st.live.win_layout.saved
+    for i: u64 in 0..store.items.len() {
+        if std.text.lower(store.items[i].name) == low || win_layout_key(store.items[i]) == low { return .Ok(i) }
+    }
+    .Err("no window layout has the name '$name'")
+}
+
+priv fn ctl_windows_layout(mut st: LauncherState, host: HostHandle, op: WindowsOp, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.platform.is_macos() { return .Err("window layouts work only on macOS") }
+    app_win_layouts_ensure_loaded(mut st)
+    if op is .LayoutList {
+        if st.live.win_layout.saved.read_failed { return .Err("Couldn't read saved layouts") }
+        let items: Vec<str> = [ctl_layout_json(l) for l in st.live.win_layout.saved.items]
+        return .Ok("{\"layouts\":[${std.text.join(items, ",")}]}")
+    }
+    let name = json_trimmed(req, "name")
+    if op is .LayoutSave {
+        if win_layout_lacks_ax(st) { return .Err(CTL_WINDOWS_AX) }
+        let cap = app_win_layout_capture(st, host)?
+        let saved = app_win_layout_add(mut st, name, cap)?
+        let at = ctl_layout_index(st, saved)?
+        return .Ok(ctl_layout_json(st.live.win_layout.saved.items[at]))
+    }
+    let at = ctl_layout_index(st, name)?
+    let lay = st.live.win_layout.saved.items[at].clone()
+    if op is .LayoutRename {
+        app_win_layout_rename(mut st, host, at, json_trimmed(req, "to"))?
+        return .Ok(ctl_layout_json(st.live.win_layout.saved.items[at]))
+    }
+    if op is .LayoutApply && win_layout_lacks_ax(st) { return .Err(CTL_WINDOWS_AX) }
+    if op is .LayoutDelete && !json_bool(req, "confirm", false) { return .Err("delete needs confirmation: run it again with --confirm (\"confirm\": true)") }
+    let mark = ctl_message_mark(mut st)
+    if op is .LayoutDelete { app_win_layout_delete(mut st, host, at, now_ns) } else { app_win_layout_apply(mut st, host, at, now_ns) }
+    let message = ctl_outcome_since(st, mark)?
+    .Ok("{\"key\":${jstr(win_layout_key(lay))},\"name\":${jstr(lay.name)},\"state\":${jstr(ctl_done_state(st))},\"message\":${jstr(message)}}")
+}
+
+priv fn ctl_size_json(it: SavedWinSize) -> str {
+    "{\"key\":${jstr(win_size_cmd_slug(it.id))},\"name\":${jstr(it.name)},\"width\":${jstr(it.size.width.text())},\"height\":${jstr(it.size.height.text())},\"position\":${jstr(it.size.at.text())},\"dx\":${it.size.dx},\"dy\":${it.size.dy}}"
+}
+
+priv fn ctl_size_named(st: LauncherState, name: str) -> Option<SavedWinSize> {
+    let low = std.text.lower(name)
+    for it in st.live.win_layout.sizes.items { if std.text.lower(it.name) == low || win_size_cmd_slug(it.id) == low { return .Some(it.clone()) } }
+    .None
+}
+
+/// Add the size `name`, or change the fields of it that the request gives.
+priv fn ctl_size_set(mut st: LauncherState, name: str, req: std.json.Value) -> Result<SavedWinSize, str> needs { Store, std.sys.Fs } {
+    if name.len() == 0 { return .Err("name a size") }
+    let texts: Vec<str> = ["", "", "center", ""]
+    let id: Option<u64> = .None
+    let title = name.clone()
+    if ctl_size_named(st, name) is .Some(cur) {
+        id = .Some(cur.id)
+        title = cur.name.clone()
+        texts = [cur.size.width.text(), cur.size.height.text(), cur.size.at.text(), "${cur.size.dx}, ${cur.size.dy}"]
+    }
+    let given = ["width", "height", "position", "offset"]
+    for i: u64 in 0..given.len() { if json_has(req, given[i]) { texts[i] = json_trimmed(req, given[i]) } }
+    if json_trimmed(req, "rename").len() > 0 { title = json_trimmed(req, "rename") }
+    let size = match win_size_from_text(texts, 0) {
+        .Ok(size) => size
+        .Err(fault) => return .Err(fault.note.clone())
+    }
+    if st.live.win_layout.sizes.name_taken(title, id) { return .Err("\"$title\" already exists") }
+    let next = st.live.win_layout.sizes.clone()
+    let put = WindowSizesStore.put(mut next, id, title, size) ?? return .Err("Couldn't add more than $WIN_SIZE_MAX_SAVED sizes")
+    if !app_win_sizes_commit(mut st, next) { return .Err("Couldn't save. Check $WIN_SIZES_FILE for changes.") }
+    let saved = win_size_for_slug(st.live.win_layout.sizes, win_size_cmd_slug(put)) ?? return .Err("Couldn't save the size")
+    .Ok(saved)
+}
+
+priv fn ctl_windows_size(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, op: WindowsOp, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if op is .SizeList {
+        let items: Vec<str> = [ctl_size_json(it) for it in st.live.win_layout.sizes.items]
+        return .Ok("{\"sizes\":[${std.text.join(items, ",")}]}")
+    }
+    let name = json_trimmed(req, "name")
+    if op is .SizeSet {
+        let saved = ctl_size_set(mut st, name, req)?
+        if st.mode is ViewMode.Root { app_refresh_results(mut st, mut vs, host) }
+        return .Ok(ctl_size_json(saved))
+    }
+    let it = ctl_size_named(st, name) ?? return .Err("no window size has the name '$name'")
+    if !json_bool(req, "confirm", false) { return .Err("delete needs confirmation: run it again with --confirm (\"confirm\": true)") }
+    let mark = ctl_message_mark(mut st)
+    app_delete_win_size(mut st, mut vs, host, win_size_cmd_slug(it.id), now_ns)
+    let message = ctl_outcome_since(st, mark)?
+    .Ok("{\"name\":${jstr(it.name)},\"message\":${jstr(message)}}")
+}
+
+priv fn ctl_windows(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, op: WindowsOp, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if op is .List | .Act {
+        match ctl_windows_fresh(mut st, host) {
+            .Loading => return ctl_ok_json("{\"state\":\"loading\"}")
+            .Unsupported => return ctl_err_json("the window list is unavailable here")
+            .Fresh => ()
+        }
+    }
+    let done = match op {
+        .List => return ctl_windows_list(st, req)
+        .Act => return ctl_windows_act(mut st, host, req, now_ns)
+        .Displays => return ctl_windows_displays(st, host)
+        .Commands => return ctl_windows_commands(st)
+        .Run => return ctl_windows_run(mut st, mut vs, host, json_trimmed(req, "name"), now_ns)
+        .LayoutList | .LayoutApply | .LayoutSave | .LayoutRename | .LayoutDelete => ctl_windows_layout(mut st, host, op, req, now_ns)
+        .SizeList | .SizeSet | .SizeDelete => ctl_windows_size(mut st, mut vs, host, op, req, now_ns)
+    }
+    match done {
+        .Ok(data) => ctl_ok_json(data)
+        .Err(problem) => ctl_err_json(problem)
+    }
+}

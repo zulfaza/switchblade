@@ -1,0 +1,456 @@
+/// Controller for extension commands that control requests run: start, late answers, actions, time
+/// limits and close. A call never changes the open view, the panel or the front app.
+namespace switchblade
+
+priv const PRIVACY_GATE: str = "privacy_gate: pass --allow-private or use --demo"
+
+priv fn ext_call_ctx(call: ExtCall) -> PluginRootEffectCtx {
+    PluginRootEffectCtx { slug: call.module.slug.clone(), title: call.title.clone(), instance_id: call.id, grants: call.module.grants.clone(), origin: .Call { selection: call.selection.clone() } }
+}
+
+priv fn app_ext_call_close_run(mut st: LauncherState, host: HostHandle, slug: str, move run: ExtCallRun) needs { Http, Store } {
+    plugin_cancel_req_map(mut st.live.http, host, mut run.req_map)
+    plugin_flush_logs(st.home, slug, run.inst)
+    run.inst.close()
+}
+
+/// Move call `i` out of `Running` and keep how its last request ended.
+priv fn app_ext_call_finish(mut st: LauncherState, i: u64, state: ExtCallState, now_ns: u64) needs { std.sys.Clock } {
+    let clock_ns = std.sys.Clock.now()
+    let started_ns = st.live.plugin_root.calls[i].started_ns
+    let took_ms = if clock_ns > started_ns { (clock_ns - started_ns) / 1_000_000 } else { 0 }
+    let uri_key = st.live.plugin_root.calls[i].uri_key.clone()
+    let end: PluginRunEnd = if state is .Failed { reason } { .Failed { reason: reason.clone(), took_ms } } else { .Finished { took_ms } }
+    st.live.plugin_root.calls[i].state = state.clone()
+    st.live.plugin_root.calls[i].took_ms = took_ms
+    st.live.plugin_root.calls[i].used_ns = now_ns
+    ext_run_record(mut st.live.plugin_root, uri_key, .Control, end, now_epoch_s())
+}
+
+/// After a turn: draw the view, then keep `run`, or close it when the command ended or failed.
+priv fn app_ext_call_settle(mut st: LauncherState, host: HostHandle, id: u64, ok: bool, move run: ExtCallRun, now_ns: u64) needs { Http, Store, std.sys.Clock } {
+    let i = ext_call_index(st.live.plugin_root, id) ?? {
+        app_ext_call_close_run(mut st, host, "", move run)
+        return ()
+    }
+    let slug = st.live.plugin_root.calls[i].module.slug.clone()
+    let alive = ok
+    if ok && !st.live.plugin_root.calls[i].no_view {
+        match run.inst.render_view(plugin.SLOT_MAIN, now_epoch_s() * 1000) {
+            .Ok(view) => st.live.plugin_root.calls[i].view = view
+            .Err(_) => alive = false
+        }
+    }
+    if !alive {
+        let reason = plugin_trap_reason(run.inst)
+        app_ext_call_close_run(mut st, host, slug, move run)
+        app_ext_call_finish(mut st, i, .Failed { reason }, now_ns)
+    } else if ext_call_busy(st.live.plugin_root.calls[i], run, now_ns) {
+        st.live.plugin_root.calls[i].run = .Some(move run)
+    } else if st.live.plugin_root.calls[i].no_view {
+        app_ext_call_close_run(mut st, host, slug, move run)
+        app_ext_call_finish(mut st, i, .Done, now_ns)
+    } else {
+        st.live.plugin_root.calls[i].run = .Some(move run)
+        if st.live.plugin_root.calls[i].state is .Running { app_ext_call_finish(mut st, i, .Ready, now_ns) }
+    }
+}
+
+/// Deliver `event` to the call `id`. Unknown calls and calls that ended ignore it.
+priv fn app_ext_call_event(mut st: LauncherState, host: HostHandle, id: u64, event: plugin.Event, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ()
+    let taken = std.mem.replace(mut st.live.plugin_root.calls[i].run, Option<ExtCallRun>.None)
+    let .Some(run) = taken else { return () }
+    let ctx = ext_call_ctx(st.live.plugin_root.calls[i])
+    let turn = plugin_root_turn(st, host, ctx, now_ns)
+    let ok = match run.inst.send_event(event, turn) {
+        .Ok(outcome) => {
+            let (drained, _) = plugin_root_drain_outcome(mut st, host, ctx, mut run.inst, mut run.req_map, outcome, now_ns, 0)
+            drained
+        }
+        .Err(_) => false
+    }
+    app_ext_call_settle(mut st, host, id, ok, move run, now_ns)
+}
+
+/// Close the call `id` and forget it.
+priv fn app_ext_call_drop(mut st: LauncherState, host: HostHandle, id: u64) needs { Http, Store } {
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ()
+    let slug = st.live.plugin_root.calls[i].module.slug.clone()
+    let taken = std.mem.replace(mut st.live.plugin_root.calls[i].run, Option<ExtCallRun>.None)
+    if taken is .Some(run) { app_ext_call_close_run(mut st, host, slug, move run) }
+    st.live.plugin_root.calls.retain(|c: ExtCall| -> bool { c.id != id })
+}
+
+priv fn app_ext_call_close_slug(mut st: LauncherState, host: HostHandle, slug: str) needs { Http, Store } {
+    let ids: Vec<u64> = [c.id for c in st.live.plugin_root.calls if c.module.slug == slug]
+    for id in ids { app_ext_call_drop(mut st, host, id) }
+}
+
+/// End the call `id` at its time limit. A view that is not loading stays open. The host cannot stop a
+/// process, so the reply says that it continues.
+priv fn app_ext_call_expire(mut st: LauncherState, host: HostHandle, id: u64, now_ns: u64) needs { Http, Store, std.sys.Clock } {
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ()
+    let usable = st.live.plugin_root.calls[i].run is .Some(run) && run.inst.in_flight_count() == 0
+        && !st.live.plugin_root.calls[i].no_view && !plugin_view_loading(st.live.plugin_root.calls[i].view)
+    if usable {
+        app_ext_call_finish(mut st, i, .Ready, now_ns)
+        return ()
+    }
+    let slug = st.live.plugin_root.calls[i].module.slug.clone()
+    let taken = std.mem.replace(mut st.live.plugin_root.calls[i].run, Option<ExtCallRun>.None)
+    let reason = if taken is .Some { "the command did not end in its time limit, and it was stopped" } else { "the command did not end in its time limit, and it continues: check what it did before you run it again" }
+    if taken is .Some(run) { app_ext_call_close_run(mut st, host, slug, move run) }
+    app_ext_call_finish(mut st, i, .Failed { reason }, now_ns)
+}
+
+/// Run pending turns and due timers of running calls, and drop calls that nobody used for a while.
+priv fn app_ext_call_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ids: Vec<u64> = [c.id for c in st.live.plugin_root.calls]
+    let mono_ms = now_ns / 1_000_000
+    for id in ids {
+        let i = ext_call_index(st.live.plugin_root, id) ?? continue
+        if !(st.live.plugin_root.calls[i].state is .Running) {
+            if now_ns >= st.live.plugin_root.calls[i].used_ns + EXT_CALL_IDLE_NS { app_ext_call_drop(mut st, host, id) }
+            continue
+        }
+        if now_ns >= st.live.plugin_root.calls[i].deadline_ns {
+            app_ext_call_expire(mut st, host, id, now_ns)
+            continue
+        }
+        if st.live.plugin_root.calls[i].yielded {
+            st.live.plugin_root.calls[i].yielded = false
+            app_ext_call_event(mut st, host, id, .Continue, now_ns)
+        }
+        let at = ext_call_index(st.live.plugin_root, id) ?? continue
+        let taken = std.mem.replace(mut st.live.plugin_root.calls[at].run, Option<ExtCallRun>.None)
+        let .Some(run) = taken else { continue }
+        let due = run.inst.drain_due_timers(mono_ms)
+        st.live.plugin_root.calls[at].run = .Some(move run)
+        for (timer, dt_ms) in due {
+            app_ext_call_event(mut st, host, id, .Tick { id: timer, now_ms: now_epoch_s() * 1000, mono_ms, dt_ms }, now_ns)
+        }
+    }
+}
+
+/// Take the output of a process that a call started. True when `res` belongs to a control request.
+priv fn app_ext_call_result(mut st: LauncherState, res: ScriptRunResult, now_ns: u64) -> bool needs { std.sys.Clock } {
+    if !res.path.starts_with(EXT_CALL_TAG) { return false }
+    let id = parse_u64(res.path[EXT_CALL_TAG.len()..res.path.len()]) ?? return true
+    let i = ext_call_index(st.live.plugin_root, id) ?? return true
+    if !(st.live.plugin_root.calls[i].state is .Running) { return true }
+    st.live.plugin_root.calls[i].output = .Some(std.text.trim_end(res.output))
+    app_ext_call_finish(mut st, i, if res.exit_code == 0 { .Done } else { .Failed { reason: "exit code ${res.exit_code}" } }, now_ns)
+    true
+}
+
+/// True when a run of `cmd` can put private data of the user in the reply.
+priv fn ext_call_private(st: LauncherState, cmd: ExtCmd) -> bool {
+    if cmd.sensitive || ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Clipboard) { return true }
+    if !(cmd.exec is .Wasm { .. }) || cmd.pack_id.to_u64() >= st.catalog.exts.packs.len() { return false }
+    let grants = st.catalog.exts.packs[cmd.pack_id.to_u64()].wasm_grants
+    grants.clipboard is .ReadWrite || plugin_shows_private(grants)
+}
+
+/// True when a run of `cmd` reads the clipboard.
+priv fn ext_call_reads_clip(st: LauncherState, cmd: ExtCmd) -> bool {
+    if !(cmd.exec is .Wasm { .. }) { return ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Clipboard) }
+    cmd.pack_id.to_u64() < st.catalog.exts.packs.len() && st.catalog.exts.packs[cmd.pack_id.to_u64()].wasm_grants.clipboard is .ReadWrite
+}
+
+/// The argument that `cmd` needs and does not get, as an error, or `.None`.
+priv fn ext_call_missing_arg(cmd: ExtCmd, arg: str) -> Option<str> {
+    if !cmd.has_arg || cmd.arg_optional || std.text.trim(arg).len() > 0 { return .None }
+    let name = if cmd.arg_placeholder.len() > 0 { cmd.arg_placeholder } else { cmd.arg_name }
+    .Some("${cmd.title} needs an argument: $name. Give it with: switchblade ext run ${cmd.uri_key} <argument>")
+}
+
+/// Why a control request may not run `cmd`, or `.None`.
+priv fn ext_call_refusal(st: LauncherState, host: HostHandle, cmd: ExtCmd) -> Option<str> needs { Clipboard } {
+    if !OverrideStore.ext_allows(st.overrides, cmd.uri_key) { return .Some("${cmd.title} is switched off in Settings › Extensions") }
+    if st.redacts_private() && ext_call_private(st, cmd) { return .Some(PRIVACY_GATE) }
+    if ext_call_reads_clip(st, cmd) && ctl_clip_current(st, host) is .Err(problem) { return .Some(problem) }
+    if cmd.exec is .Prompt { input, .. } {
+        let reads = !(input is ScriptInput.None) || ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Selection) || ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Clipboard)
+        if reads { return .Some("${cmd.title} reads your selection or clipboard; run it in Switchblade") }
+    }
+    .None
+}
+
+/// Make room for one more call: the oldest one that does not run leaves. False when all of them run.
+priv fn app_ext_call_make_room(mut st: LauncherState, host: HostHandle) -> bool needs { Http, Store } {
+    if st.live.plugin_root.calls.len() < EXT_CALLS_MAX { return true }
+    let oldest: Option<(u64, u64)> = .None
+    for c in st.live.plugin_root.calls {
+        if c.state is .Running { continue }
+        if oldest is .Some((_, used)) && used <= c.used_ns { continue }
+        oldest = .Some((c.id, c.used_ns))
+    }
+    let (id, _) = oldest ?? return false
+    app_ext_call_drop(mut st, host, id)
+    true
+}
+
+priv fn ext_call_timeout_ns(req: std.json.Value) -> u64 {
+    std.num.clamp(json_u64(req, "timeout", EXT_CALL_TIMEOUT_S), 1, EXT_CALL_TIMEOUT_MAX_S) * 1_000_000_000
+}
+
+priv fn ext_call_uri(raw: str) -> str {
+    if raw.len() == 0 || raw.starts_with("ext:") { raw.clone() } else { "ext:$raw" }
+}
+
+priv fn app_ext_call_reply(st: LauncherState, id: u64, req: std.json.Value) -> str {
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ctl_err_json("session $id is closed")
+    ext_call_reply(st.live.plugin_root.calls[i], ext_call_page(req))
+}
+
+/// `ext.run`: start a command. The reply comes at once; a client asks `ext.view` while it is `running`.
+priv fn ctl_ext_run(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock } {
+    let key = ext_call_uri(json_trimmed(req, "key"))
+    let cmd = st.catalog.exts.find_uri(key) ?? return ctl_err_json("no extension command has the key '$key'; see: switchblade ext list")
+    let arg = json_str(req, "arg")
+    if ext_call_refusal(st, host, cmd) is .Some(problem) { return ctl_err_json(problem) }
+    if st.redacts_private() && cmd.exec is .Argv { .. } | .AppleScript { .. } { return ctl_err_json("$PRIVACY_GATE; ${cmd.title} replies with the output of a program") }
+    if ext_call_missing_arg(cmd, arg) is .Some(problem) { return ctl_err_json(problem) }
+    if std.text.trim(arg).len() > 0 && !cmd.has_arg && !ext_cmd_is_inline(cmd) { return ctl_err_json("${cmd.title} takes no argument") }
+    if !app_ext_call_make_room(mut st, host) { return ctl_err_json("$EXT_CALLS_MAX extension commands still run; close one with: switchblade ext close <session>") }
+    let id = plugin_alloc_instance_id(mut st.live.plugin_root)
+    let selection = json_str(req, "selection")
+    st.live.plugin_root.calls.push(ExtCall {
+        id,
+        uri_key: key,
+        title: cmd.title.clone(),
+        module: ext_plugin_module(ext_pack_at(st.catalog.exts, cmd.pack_id)),
+        no_view: cmd.exec is .Wasm { no_view, .. } && no_view,
+        selection: selection.clone(),
+        started_ns: std.sys.Clock.now(),
+        deadline_ns: now_ns + ext_call_timeout_ns(req),
+        used_ns: now_ns,
+    })
+    let subst = ExtSubstContext {
+        arg: arg.clone(),
+        arg_name: cmd.arg_name.clone(),
+        selection: selection.clone(),
+        clipboard: if ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Clipboard) { ctl_clip_current(st, host).ok() ?? "" } else { "" },
+    }
+    if speedtest_is_bundled(st.catalog.exts, cmd) || cmd.exec is .Prompt { .. } {
+        let mark = ctl_message_mark(mut st)
+        app_launch_ext_cmd(mut st, mut vs, host, cmd, arg, now_ns)
+        let failure: Option<str> = if ctl_outcome_since(st, mark) is .Err(reason) { .Some(reason) } else { .None }
+        app_ext_call_end(mut st, id, .Launched, failure, now_ns)
+        return app_ext_call_reply(st, id, req)
+    }
+    match cmd.exec {
+        .Url { template } => {
+            let url = ext_expand_url(template, subst)
+            if !ext_url_allowed(url) {
+                app_ext_call_end(mut st, id, .Opened { target: url, ok: false }, .Some("the URL is not allowed"), now_ns)
+            } else {
+                let opened = !st.is_live() || host_open_ext_url(url)
+                app_ext_call_end(mut st, id, .Opened { target: url, ok: opened }, if opened { .None } else { .Some("the URL did not open") }, now_ns)
+            }
+        }
+        .Argv { argv } => app_ext_call_process(mut st, host, id, cmd, ext_expand_argv(argv, subst, cmd.arg_optional), now_ns)
+        .AppleScript { script } => app_ext_call_process(mut st, host, id, cmd, ["/usr/bin/osascript", "-e", ext_expand_applescript(script, subst)], now_ns)
+        .Wasm { command, inline, .. } => {
+            app_ext_call_spawn(mut st, host, id, if inline { .Inline { name: command.clone() } } else { .Command { name: command.clone(), arg: arg.clone() } }, now_ns)
+            let query = if inline { arg.clone() } else { json_str(req, "query") }
+            if query.len() > 0 { app_ext_call_query(mut st, host, id, query, now_ns) }
+        }
+        .Prompt { .. } => ()
+    }
+    app_ext_call_reply(st, id, req)
+}
+
+/// End a call that has no plugin instance.
+priv fn app_ext_call_end(mut st: LauncherState, id: u64, move note: ExtCallNote, failure: Option<str>, now_ns: u64) needs { std.sys.Clock } {
+    ext_call_note(mut st, id, move note)
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ()
+    app_ext_call_finish(mut st, i, if failure is .Some(reason) { .Failed { reason: reason.clone() } } else { .Done }, now_ns)
+}
+
+priv fn app_ext_call_process(mut st: LauncherState, host: HostHandle, id: u64, cmd: ExtCmd, argv: Vec<str>, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        app_ext_call_end(mut st, id, .Toast { text: "Ran ${cmd.title}" }, .None, now_ns)
+        return ()
+    }
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ()
+    let run = ExtRunContext { stdin_text: "", cwd: script_expand_cwd(cmd.cwd, st_user_home(st)), selection: st.live.plugin_root.calls[i].selection.clone(), app_path: cmd.app_path.clone() }
+    if !host_ext_run_argv(host, "$EXT_CALL_TAG$id", argv, script_mode_code(ScriptMode.FullOutput), run) {
+        app_ext_call_finish(mut st, i, .Failed { reason: "the command did not start" }, now_ns)
+    }
+}
+
+priv fn app_ext_call_spawn(mut st: LauncherState, host: HostHandle, id: u64, move trigger: plugin.Trigger, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ()
+    let ctx = ext_call_ctx(st.live.plugin_root.calls[i])
+    let module = st.live.plugin_root.calls[i].module.clone()
+    match plugin_root_spawn(mut st, host, module, PluginRootStart { trigger: move trigger, origin: ctx.origin.clone() }, now_ns) {
+        .Ok((inst, outcome)) => {
+            let req_map: Vec<(u64, u64)> = []
+            let (ok, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, outcome, now_ns, 0)
+            app_ext_call_settle(mut st, host, id, ok, ExtCallRun { inst: move inst, req_map: move req_map }, now_ns)
+        }
+        .Err(reason) => app_ext_call_finish(mut st, i, .Failed { reason: ext_call_spawn_problem(reason, module.slug) }, now_ns)
+    }
+}
+
+priv fn ext_call_spawn_problem(reason: str, slug: str) -> str {
+    if reason == PLUGIN_PREFS_MISSING { "$reason; see: switchblade ext prefs $slug" } else { reason.clone() }
+}
+
+/// Start a new request on an open call: what the last one did leaves the reply.
+priv fn app_ext_call_renew(mut st: LauncherState, i: u64, timeout_ns: u64, now_ns: u64) needs { std.sys.Clock } {
+    st.live.plugin_root.calls[i].state = .Running
+    st.live.plugin_root.calls[i].notes.clear()
+    st.live.plugin_root.calls[i].started_ns = std.sys.Clock.now()
+    st.live.plugin_root.calls[i].deadline_ns = now_ns + timeout_ns
+    st.live.plugin_root.calls[i].used_ns = now_ns
+}
+
+/// Filter the open view. The host filters a view that asks for it; the plugin gets the text otherwise.
+priv fn app_ext_call_query(mut st: LauncherState, host: HostHandle, id: u64, query: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ()
+    st.live.plugin_root.calls[i].query = query.clone()
+    let host_filter = match st.live.plugin_root.calls[i].view {
+        .List(v) => v.filter is .Host
+        .Grid(v) => v.filter is .Host
+        .Inline(_) => false
+        _ => true
+    }
+    if host_filter || st.live.plugin_root.calls[i].run is .None { return () }
+    st.live.plugin_root.calls[i].state = .Running
+    app_ext_call_event(mut st, host, id, .Query { text: query.clone(), composing: false }, now_ns)
+}
+
+/// The open call that `req` names, or why it takes no request now.
+priv fn ext_call_open(st: LauncherState, req: std.json.Value) -> Result<u64, str> {
+    let id = json_u64(req, "session", 0)
+    let i = ext_call_index(st.live.plugin_root, id) ?? return .Err("session $id is closed; start the command again")
+    let call = st.live.plugin_root.calls[i]
+    if !OverrideStore.ext_allows(st.overrides, call.uri_key) { return .Err("${call.title} is switched off in Settings › Extensions") }
+    match call.state {
+        .Ready => .Ok(i)
+        .Running => .Err("${call.title} still runs")
+        .Done | .Failed { .. } => .Err("${call.title} has ended; start it again")
+    }
+}
+
+/// `ext.act`, `ext.submit` and `ext.back`: one user step in the view of an open call.
+priv fn ctl_ext_step(mut st: LauncherState, host: HostHandle, op: CtlFeature, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock } {
+    let i = match ext_call_open(st, req) {
+        .Ok(i) => i
+        .Err(problem) => return ctl_err_json(problem)
+    }
+    let id = st.live.plugin_root.calls[i].id
+    let event: plugin.Event = if op is .ExtSubmit {
+        let .Form(form) = st.live.plugin_root.calls[i].view else { return ctl_err_json("this view is not a form") }
+        match ext_call_fields(form, json_get(req, "fields") ?? std.json.Value.Null, json_get(req, "secrets") ?? std.json.Value.Null) {
+            .Ok(fields) => .Submit { fields }
+            .Err(problem) => return ctl_err_json(problem)
+        }
+    } else if op is .ExtBack {
+        .Back
+    } else {
+        let item_id = json_str(req, "item")
+        match ext_call_pick(st.live.plugin_root.calls[i].view, item_id, json_str(req, "action")) {
+            .Ok(act) => {
+                if (act.destructive || act.confirm.len() > 0) && !json_bool(req, "confirm", false) {
+                    let prompt = if act.confirm.len() > 0 { act.confirm } else { "Run '${act.title}'?" }
+                    return ctl_err_json("$prompt Run it again with --confirm (\"confirm\": true)")
+                }
+                .Action { id: act.id, item_id }
+            }
+            .Err(problem) => return ctl_err_json(problem)
+        }
+    }
+    app_ext_call_renew(mut st, i, ext_call_timeout_ns(req), now_ns)
+    app_ext_call_event(mut st, host, id, event, now_ns)
+    app_ext_call_reply(st, id, req)
+}
+
+/// `ext.view`: the state and the view of a call, with a new filter text when the request has one.
+priv fn ctl_ext_view(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock } {
+    let id = json_u64(req, "session", 0)
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ctl_err_json("session $id is closed; start the command again")
+    st.live.plugin_root.calls[i].used_ns = now_ns
+    if json_get(req, "query") is .Some(std.json.Value.Str { value }) && value != st.live.plugin_root.calls[i].query {
+        if ext_call_open(st, req) is .Err(problem) { return ctl_err_json(problem) }
+        app_ext_call_renew(mut st, i, ext_call_timeout_ns(req), now_ns)
+        st.live.plugin_root.calls[i].state = .Ready
+        app_ext_call_query(mut st, host, id, value, now_ns)
+    }
+    app_ext_call_reply(st, id, req)
+}
+
+/// `ext.refresh`: make the background run of a command due now.
+priv fn ctl_ext_refresh(mut st: LauncherState, host: HostHandle, req: std.json.Value) -> str needs { Http, Store, Notify, std.sys.Clock } {
+    let key = ext_call_uri(json_trimmed(req, "key"))
+    if st.catalog.exts.find_uri(key) is .None { return ctl_err_json("no extension command has the key '$key'; see: switchblade ext list") }
+    if !st.is_live() { return ctl_err_json("extensions do not refresh in demo") }
+    app_plugin_sync_background(mut st, host, now_epoch_s())
+    let i = plugin_background_index(st.live.plugin_root, key) ?? return ctl_err_json("'$key' has no background refresh, or its switch is off in Settings › Extensions")
+    let running = st.live.plugin_root.background[i].run is .Some
+    if !running {
+        st.live.plugin_root.background[i].failures = 0
+        st.live.plugin_root.background[i].due_s = 0
+    }
+    ctl_ok_json("{\"key\":${jstr(key)},\"state\":\"${if running { "running" } else if st.visible { "waits_for_closed_panel" } else { "queued" }}\"}")
+}
+
+/// `ext.status`: schedule, failures and last run of each command that has one of them, and open sessions.
+priv fn ctl_ext_status(st: LauncherState, req: std.json.Value) -> str needs { std.sys.Clock } {
+    let key = ext_call_uri(json_trimmed(req, "key"))
+    let now_s = now_epoch_s()
+    let rows: Vec<str> = []
+    for cmd in st.catalog.exts.items {
+        if key.len() > 0 && cmd.uri_key != key { continue }
+        let last = for r in st.live.plugin_root.runs { if r.uri_key == cmd.uri_key { break Option<ExtRunRecord>.Some(r.clone()) } } else { Option<ExtRunRecord>.None }
+        let schedule = match plugin_background_index(st.live.plugin_root, cmd.uri_key) {
+            .Some(i) => {
+                let job = st.live.plugin_root.background[i]
+                "{\"interval_s\":${job.interval_s},\"next_in_s\":${std.num.max(job.due_s - now_s, 0)},\"failures\":${job.failures},\"running\":${jbool(job.run is .Some)}}"
+            }
+            .None => "null"
+        }
+        if key.len() == 0 && last is .None && schedule == "null" { continue }
+        rows.push("{\"key\":${jstr(cmd.uri_key)},\"title\":${jstr(cmd.title)},\"schedule\":$schedule,\"last_run\":${ext_run_json(last)}}")
+    }
+    if key.len() > 0 && rows.len() == 0 { return ctl_err_json("no extension command has the key '$key'; see: switchblade ext list") }
+    let sessions: Vec<str> = ["{\"session\":${c.id},\"key\":${jstr(c.uri_key)},\"state\":\"${ext_call_state_name(c.state)}\"}" for c in st.live.plugin_root.calls]
+    ctl_ok_json("{\"commands\":${ext_call_json_list(rows)},\"sessions\":${ext_call_json_list(sessions)}}")
+}
+
+/// `ext.menu_bar`: what the extension items in the menu bar show; `press` runs one row like a click.
+priv fn ctl_ext_menu_bar(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock } {
+    let key = ext_call_uri(json_trimmed(req, "key"))
+    let press = json_u64(req, "press", 0)
+    let items: Vec<str> = []
+    for bar in st.live.plugin_root.menu_bars {
+        if key.len() > 0 && bar.uri_key != key { continue }
+        if st.redacts_private() && (plugin_shows_private(bar.module.grants) || bar.module.grants.clipboard is .ReadWrite) {
+            if key.len() > 0 { return ctl_err_json(PRIVACY_GATE) }
+            items.push("{\"key\":${jstr(bar.uri_key)},\"redacted\":true,\"title\":\"\",\"rows\":[]}")
+            continue
+        }
+        items.push("{\"key\":${jstr(bar.uri_key)},\"redacted\":false,\"title\":${jstr(bar.view.title)},\"rows\":${ext_menu_bar_rows_json(bar.view.items)}}")
+        if press == 0 { continue }
+        if press > bar.view.items.len() { return ctl_err_json("the item has no row $press") }
+        let row_key = json_trimmed(req, "row_key")
+        if row_key.len() == 0 { return ctl_err_json("give the row key too, as the list shows it: --row-key KEY (\"row_key\")") }
+        if row_key != ext_menu_bar_row_key(bar.view.items[press - 1]) { return ctl_err_json("the rows changed: row $press does not have this key now; list them again") }
+        return match bar.view.items[press - 1].target {
+            .None => ctl_err_json("row $press only shows text")
+            .OpenUrl { url } => if Extensions.open_url(url) { ctl_ok_json("{\"opened\":${jstr(url)}}") } else { ctl_err_json("the link did not open") }
+            .Command { name, arg } => {
+                let sibling = ext_call_uri("${bar.module.slug}/$name")
+                if !(st.catalog.exts.find_uri(sibling) is .Some(cmd) && cmd.exec is .Wasm { .. }) { return ctl_err_json("row $press opens a command that may not start") }
+                let run_req = json_parse("{\"key\":${jstr(sibling)},\"arg\":${jstr(arg)}}") ?? std.json.Value.Null
+                ctl_ext_run(mut st, mut vs, host, run_req, now_ns)
+            }
+        }
+    }
+    if key.len() > 0 && items.len() == 0 { return ctl_err_json("'$key' has no menu bar item") }
+    if press > 0 { return ctl_err_json("name the menu bar item to press") }
+    ctl_ok_json("{\"items\":${ext_call_json_list(items)}}")
+}

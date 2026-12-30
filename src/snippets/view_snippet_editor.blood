@@ -4,6 +4,8 @@ namespace switchblade
 
 priv const SNIP_ED_X: f32 = 130.0
 priv const SNIP_ED_W: f32 = PANEL_W - SNIP_ED_X - 68.0
+priv const SNIP_ED_SYMBOL_W: f32 = 190.0
+priv const SNIP_ED_TAGS_X: f32 = SNIP_ED_X + SNIP_ED_SYMBOL_W + 62.0
 priv const SNIP_ED_LINE_H: f32 = 18.0
 priv const SNIP_ED_CONTENT_Y: f32 = 146.0
 priv const SNIP_ED_CONTENT_H: f32 = 162.0
@@ -14,8 +16,10 @@ priv fn snip_ed_field_rect(f: SnippetField) -> ui.Rect {
     match f {
         SnippetField.Name => ui.Rect { x: SNIP_ED_X, y: 66.0, w: SNIP_ED_W, h: QL_FORM_FIELD_H },
         SnippetField.Keyword => ui.Rect { x: SNIP_ED_X, y: 106.0, w: SNIP_ED_W, h: QL_FORM_FIELD_H },
-        SnippetField.Symbol => ui.Rect { x: SNIP_ED_X, y: 350.0, w: SNIP_ED_W, h: QL_FORM_FIELD_H },
+        SnippetField.Symbol => ui.Rect { x: SNIP_ED_X, y: 350.0, w: SNIP_ED_SYMBOL_W, h: QL_FORM_FIELD_H },
+        SnippetField.Tags => ui.Rect { x: SNIP_ED_TAGS_X, y: 350.0, w: SNIP_ED_X + SNIP_ED_W - SNIP_ED_TAGS_X, h: QL_FORM_FIELD_H },
         SnippetField.Content => ui.Rect { x: SNIP_ED_X, y: SNIP_ED_CONTENT_Y, w: SNIP_ED_W, h: SNIP_ED_CONTENT_H },
+        SnippetField.Entry => CLIP_EDIT_RECT,
     }
 }
 
@@ -27,7 +31,15 @@ priv fn hit_test_snip_ed_field(px: f32, py: f32) -> Option<SnippetField> {
     .None
 }
 
-priv const SNIP_ED_FIELDS: [SnippetField; 4] = [SnippetField.Name, SnippetField.Keyword, SnippetField.Content, SnippetField.Symbol]
+priv const SNIP_ED_FIELDS: [SnippetField; 5] = [SnippetField.Name, SnippetField.Keyword, SnippetField.Content, SnippetField.Symbol, SnippetField.Tags]
+/// The fields the editor shows for `subject`.
+priv fn snip_ed_fields(subject: SnipEdSubject) -> Vec<SnippetField> {
+    match subject {
+        SnipEdSubject.Clip { .. } => [SnippetField.Entry]
+        SnipEdSubject.Snippet | SnipEdSubject.SnippetFromClip => [f for f in SNIP_ED_FIELDS]
+    }
+}
+
 priv const SNIP_ED_TOKENS: [str; 6] = ["{date}", "{time}", "{day}", "{clipboard}", "{selection}", "{cursor}"]
 priv const SNIP_ED_TOKEN_WIDTHS: [f32; 6] = [74.0, 74.0, 70.0, 104.0, 104.0, 86.0]
 
@@ -46,23 +58,71 @@ priv fn hit_test_snip_token(px: f32, py: f32) -> Option<u64> {
     .None
 }
 
-/// How many Content lines the well shows at once.
-@budget(max_heap_allocs: 0)
-priv fn snip_ed_visible_lines() -> u64 {
-    ((SNIP_ED_CONTENT_H - SNIP_ED_PAD_Y * 2.0) / SNIP_ED_LINE_H).to_u64()
+/// The header switches, right to left from the panel's right spine.
+@derive(Eq, Copy)
+priv enum SnipEdSwitch { Enabled, Pinned, RichText }
+
+priv fn snip_ed_switches(platform: Platform) -> Vec<SnipEdSwitch> {
+    if platform.is_macos() { [SnipEdSwitch.Enabled, SnipEdSwitch.Pinned, SnipEdSwitch.RichText] } else { [SnipEdSwitch.Enabled, SnipEdSwitch.Pinned] }
 }
 
-/// The first Content line drawn: the top, until the caret's line would fall below the well.
 @budget(max_heap_allocs: 0)
-priv fn snip_ed_first_line(caret_line: u64) -> u64 {
-    let shown = snip_ed_visible_lines()
+priv fn snip_ed_switch_rect(s: SnipEdSwitch) -> ui.Rect {
+    let right = SNIP_ED_X + SNIP_ED_W
+    match s {
+        SnipEdSwitch.Enabled => ui.Rect { x: right - 118.0, y: 14.0, w: 118.0, h: HEADER_PILL_H }
+        SnipEdSwitch.Pinned => ui.Rect { x: right - 118.0 - 8.0 - 112.0, y: 14.0, w: 112.0, h: HEADER_PILL_H }
+        SnipEdSwitch.RichText => ui.Rect { x: right - 118.0 - 8.0 - 112.0 - 8.0 - 134.0, y: 14.0, w: 134.0, h: HEADER_PILL_H }
+    }
+}
+
+priv fn snip_ed_switch(ed: SnippetEditorState, s: SnipEdSwitch) -> (str, str, bool) {
+    match s {
+        SnipEdSwitch.Enabled => ("Enabled", "⌘D", ed.enabled)
+        SnipEdSwitch.Pinned => ("Pinned", "⌘P", ed.pinned)
+        SnipEdSwitch.RichText => ("Markdown", "⌘M", ed.output is SnippetOutput.Markdown)
+    }
+}
+
+priv fn hit_test_snip_ed_switch(platform: Platform, px: f32, py: f32) -> Option<SnipEdSwitch> {
+    for s in snip_ed_switches(platform) { if hit_test_rect(snip_ed_switch_rect(s), 0.0, px, py) { break .Some(s) } } else { Option<SnipEdSwitch>.None }
+}
+
+priv fn snip_ed_flip(mut ed: SnippetEditorState, s: SnipEdSwitch) {
+    match s {
+        SnipEdSwitch.Enabled => ed.enabled = !ed.enabled
+        SnipEdSwitch.Pinned => ed.pinned = !ed.pinned
+        SnipEdSwitch.RichText => ed.output = if ed.output is SnippetOutput.Plain { SnippetOutput.Markdown } else { SnippetOutput.Plain }
+    }
+}
+
+priv fn view_emit_snip_ed_switch(mut vs: LauncherViewState, ed: SnippetEditorState, s: SnipEdSwitch, clip: ui.Rect) needs { TextMeasure } {
+    let r = snip_ed_switch_rect(s)
+    let (label, chord, on) = snip_ed_switch(ed, s)
+    let hovered = view_track_hover(mut vs, r)
+    view_fill(mut vs, r, clip, RADIUS_HEADER, view_glass_themed(vs.th, if on || hovered { GlassTone.ControlLit } else { GlassTone.ChipActive }))
+    let dot = ui.Rect { x: r.x + 11.0, y: r.y + r.h * 0.5 - 3.5, w: 7.0, h: 7.0 }
+    view_fill(mut vs, dot, clip, 3.5, vs.th.ink_color(if on { Ink.Ok } else { Ink.Faint }, State.Rest, 1.0))
+    view_text(mut vs, ui.Rect { x: r.x + 25.0, y: r.y + 4.0, w: r.w - 25.0, h: 20.0 }, clip, label, size: TYPE_CHIP, weight: 1, ink: if on { Ink.Title } else { Ink.Quiet })
+    let _ = view_emit_mini_keycaps(mut vs, r.x + r.w - 6.0, r.y + 5.0, chord, clip, LAYER_BASE, false)
+}
+
+/// How many lines the well of a multi-line field shows at once.
+@budget(max_heap_allocs: 0)
+priv fn snip_ed_visible_lines(f: SnippetField) -> u64 {
+    ((snip_ed_field_rect(f).h - SNIP_ED_PAD_Y * 2.0) / SNIP_ED_LINE_H).to_u64()
+}
+
+/// The first line drawn in a well of `shown` lines: the top, until the caret's line would fall below it.
+@budget(max_heap_allocs: 0)
+priv fn snip_ed_first_line(caret_line: u64, shown: u64) -> u64 {
     if caret_line >= shown { caret_line + 1 - shown } else { 0 }
 }
 
 /// A field's label and well: the focused one lit with a rim, the others a calm fill.
 priv fn view_emit_snip_ed_well(mut vs: LauncherViewState, f: SnippetField, label: str, focused: bool, clip: ui.Rect) {
     let r = snip_ed_field_rect(f)
-    let lr = ui.Rect { x: SNIP_ED_X - 14.0 - QL_FORM_LABEL_W, y: r.y + 5.0, w: QL_FORM_LABEL_W, h: 20.0 }
+    let lr = ui.Rect { x: r.x - 14.0 - QL_FORM_LABEL_W, y: r.y + 5.0, w: QL_FORM_LABEL_W, h: 20.0 }
     view_text(mut vs, lr, clip, label, size: TYPE_LABEL, align: 2, ink: if focused { Ink.Title } else { Ink.Quiet })
     let hovered = view_track_hover(mut vs, r)
     if focused {
@@ -105,9 +165,10 @@ priv fn snip_ed_caret_at(fld: SnipEdField, field: SnippetField, focused: bool, p
     let (sx, _) = snip_ed_scroll(fld, start, r.w - QL_FORM_PAD_X * 2.0, focused)
     let x = px - r.x - QL_FORM_PAD_X + sx
     let from: u64 = 0
-    if field is SnippetField.Content {
+    if field.is_multiline() {
+        let shown = snip_ed_visible_lines(field)
         let row = (std.num.max(0.0, py - r.y - SNIP_ED_PAD_Y) / SNIP_ED_LINE_H).to_u64()
-        let target = snip_ed_first_line(line) + std.num.min(row, snip_ed_visible_lines() - 1)
+        let target = snip_ed_first_line(line, shown) + std.num.min(row, shown - 1)
         for _ in 0..target {
             let end = find_byte_at(fld.text, '\n', from) ?? fld.text.len()
             from = std.num.min(end + 1, fld.text.len())
@@ -131,8 +192,9 @@ priv fn snip_ed_place_caret(mut ed: SnippetEditorState, field: SnippetField, foc
     let lo = match field {
         SnippetField.Name => snip_ed_caret_at(ed.name, field, focused, px, py),
         SnippetField.Keyword => snip_ed_caret_at(ed.keyword, field, focused, px, py),
-        SnippetField.Content => snip_ed_caret_at(ed.content, field, focused, px, py),
+        SnippetField.Content | SnippetField.Entry => snip_ed_caret_at(ed.content, field, focused, px, py),
         SnippetField.Symbol => snip_ed_caret_at(ed.symbol, field, focused, px, py),
+        SnippetField.Tags => snip_ed_caret_at(ed.tags, field, focused, px, py),
     }
     SnippetEditorState.focus(mut ed, field)
     SnippetEditorState.set_selection(mut ed, lo, lo)
@@ -142,7 +204,8 @@ priv fn snip_ed_place_caret(mut ed: SnippetEditorState, field: SnippetField, foc
 /// and the caret on the focused field; the placeholder when empty.
 priv fn view_emit_snip_ed_text(mut vs: LauncherViewState, f: SnippetField, fld: SnipEdField, placeholder: str, focused: bool, clip: ui.Rect) needs { TextMeasure } {
     let r = snip_ed_field_rect(f)
-    let multi = f is SnippetField.Content
+    let multi = f.is_multiline()
+    let shown = if multi { snip_ed_visible_lines(f) } else { 1 }
     let pad_y = if multi { SNIP_ED_PAD_Y } else { (r.h - 20.0) * 0.5 }
     // Only horizontal scrolling here: a short clip near the footer triggers list-edge fading.
     let text_clip = ui.Rect { x: r.x, y: clip.y, w: r.w, h: clip.h }.inset_xy(QL_FORM_PAD_X - 3.0, 0.0)
@@ -158,8 +221,8 @@ priv fn view_emit_snip_ed_text(mut vs: LauncherViewState, f: SnippetField, fld: 
     let (caret_line, caret_start) = snip_line_of(fld.text, fld.cursor)
     let (sx, caret_x) = snip_ed_scroll(fld, caret_start, inner_w, focused)
     let (lo, hi): (u64, u64) = if focused { ti_sel_range(fld.text, fld.cursor, fld.anchor) } else { (0, 0) }
-    let first = if multi { snip_ed_first_line(caret_line) } else { 0 }
-    let last = first + (if multi { snip_ed_visible_lines() } else { 1 })
+    let first = if multi { snip_ed_first_line(caret_line, shown) } else { 0 }
+    let last = first + shown
     let line_i: u64 = 0
     let line_start: u64 = 0
     let has_more = true
@@ -186,8 +249,10 @@ priv fn view_emit_snip_ed_text(mut vs: LauncherViewState, f: SnippetField, fld: 
 }
 
 /// Render in place of the originating list.
-priv fn render_snippet_editor_view(mut vs: LauncherViewState, ed: SnippetEditorState, toast: str, clip: ui.Rect) needs { TextMeasure } {
-    let title = if ed.editing is Option.Some { "Edit Snippet" } else if ed.from_clip { "Save as Snippet" } else { "Create Snippet" }
+priv fn render_snippet_editor_view(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    let ed = st.overlay.snip_ed
+    if ed.subject is SnipEdSubject.Clip { rich, .. } { return render_clip_editor(mut vs, st, rich, clip) }
+    let title = if ed.editing is Option.Some { "Edit Snippet" } else if ed.subject is SnipEdSubject.SnippetFromClip { "Save as Snippet" } else { "Create Snippet" }
     view_emit_back_btn(mut vs, clip)
     view_text(mut vs, ui.Rect { x: MODE_SEARCH_X, y: 17.0, w: 300.0, h: 22.0 }, clip, title, size: TYPE_HEADLINE, weight: 1, ink: Ink.Title, state: State.Selected)
     for f in SNIP_ED_FIELDS {
@@ -195,17 +260,21 @@ priv fn render_snippet_editor_view(mut vs: LauncherViewState, ed: SnippetEditorS
             SnippetField.Name => ("Name", "Standup update"),
             SnippetField.Keyword => ("Keyword", "Optional, e.g. ;standup"),
             SnippetField.Content => ("Text", "Type your snippet or insert a placeholder below"),
-            SnippetField.Symbol => ("Symbol", "Optional, e.g. text.quote"),
+            SnippetField.Symbol => ("Symbol", "e.g. text.quote"),
+            SnippetField.Tags => ("Tags", "Optional, e.g. work, email"),
+            SnippetField.Entry => ("Entry", ""),
         }
         let focused = ed.field == f
         view_emit_snip_ed_well(mut vs, f, label, focused, clip)
         match f {
             SnippetField.Name => view_emit_snip_ed_text(mut vs, f, ed.name, placeholder, focused, clip)
             SnippetField.Keyword => view_emit_snip_ed_text(mut vs, f, ed.keyword, placeholder, focused, clip)
-            SnippetField.Content => view_emit_snip_ed_text(mut vs, f, ed.content, placeholder, focused, clip)
+            SnippetField.Content | SnippetField.Entry => view_emit_snip_ed_text(mut vs, f, ed.content, placeholder, focused, clip)
             SnippetField.Symbol => view_emit_snip_ed_text(mut vs, f, ed.symbol, placeholder, focused, clip)
+            SnippetField.Tags => view_emit_snip_ed_text(mut vs, f, ed.tags, placeholder, focused, clip)
         }
     }
+    for s in snip_ed_switches(st.platform) { view_emit_snip_ed_switch(mut vs, ed, s, clip) }
     let hovered_token = Option<u64>.None
     for i in 0..SNIP_ED_TOKENS.len() {
         let r = snip_ed_token_rect(i)
@@ -218,7 +287,7 @@ priv fn render_snippet_editor_view(mut vs: LauncherViewState, ed: SnippetEditorS
     if ed.note.len() > 0 {
         view_text(mut vs, note_r, clip, view_fit_text(ed.note, note_r.w, TYPE_UI, 1), size: TYPE_UI, weight: 1, ink: Ink.Warn)
     } else if ed.preview_valid {
-        view_emit_snip_ed_status(mut vs, note_r, clip, ed.preview_issue, ed.preview_line, hovered_token)
+        view_emit_snip_ed_status(mut vs, note_r, clip, snip_ed_issue(ed), ed.preview_line, hovered_token)
     } else if ed.content.text.len() == 0 {
         view_emit_snip_ed_status(mut vs, note_r, clip, "", "", hovered_token)
     } else {
@@ -231,7 +300,7 @@ priv fn render_snippet_editor_view(mut vs: LauncherViewState, ed: SnippetEditorS
         FooterHint { label: "Cancel", keys: ["⎋"] },
         FooterHint { label: "Save", keys: ["↵"], primary: true },
     ]
-    view_emit_footer(mut vs, FooterLeft { symbol: "text.quote", label: "Snippets" }, toast, hints, clip)
+    view_emit_footer(mut vs, FooterLeft { symbol: "text.quote", label: "Snippets" }, st.overlay.toast, hints, clip)
 }
 
 priv fn view_emit_snip_ed_status(mut vs: LauncherViewState, note_r: ui.Rect, clip: ui.Rect, issue: str, preview: str, hovered_token: Option<u64>) needs { TextMeasure } {
@@ -248,11 +317,15 @@ priv fn view_emit_snip_ed_status(mut vs: LauncherViewState, note_r: ui.Rect, cli
     }
 }
 
+priv fn snip_ed_issue(ed: SnippetEditorState) -> str {
+    if ed.preview_issue.len() > 0 { ed.preview_issue.clone() } else { ed.size_note.clone() }
+}
+
 priv fn snip_ed_note(ed: SnippetEditorState, field: SnippetField, redact: bool) -> str {
     if redact { return "" }
-    if field == SnippetField.Name { return ed.note.clone() }
+    if field is SnippetField.Name || field is SnippetField.Entry { return ed.note.clone() }
     if field is SnippetField.Content {
-        if ed.preview_valid { return ed.preview_issue.clone() }
+        if ed.preview_valid { return snip_ed_issue(ed) }
         if ed.content.text.len() == 0 { return "" }
         return snippet_editor_placeholder_issue(ed.content.text)
     }
@@ -260,13 +333,17 @@ priv fn snip_ed_note(ed: SnippetEditorState, field: SnippetField, redact: bool) 
 }
 
 /// Mirror the visible controls only. Redact clip-derived values in live inspection.
-priv fn ui_emit_snip_editor(ed: SnippetEditorState, redact: bool, vs: LauncherViewState, mut els: Vec<UiElement>) {
-    for f in SNIP_ED_FIELDS {
+priv fn ui_emit_snip_editor(st: LauncherState, redact: bool, vs: LauncherViewState, mut els: Vec<UiElement>) {
+    let ed = st.overlay.snip_ed
+    let is_clip = ed.subject is SnipEdSubject.Clip { .. }
+    for f in snip_ed_fields(ed.subject) {
         let label = match f {
             SnippetField.Name => "Name"
             SnippetField.Keyword => "Keyword"
             SnippetField.Content => "Text"
             SnippetField.Symbol => "Symbol"
+            SnippetField.Tags => "Tags"
+            SnippetField.Entry => "Entry"
         }
         let r = snip_ed_field_rect(f)
         let value = if redact {
@@ -275,17 +352,25 @@ priv fn ui_emit_snip_editor(ed: SnippetEditorState, redact: bool, vs: LauncherVi
             match f {
                 SnippetField.Name => ed.name.text.clone()
                 SnippetField.Keyword => ed.keyword.text.clone()
-                SnippetField.Content => ed.content.text.clone()
+                SnippetField.Content | SnippetField.Entry => ed.content.text.clone()
                 SnippetField.Symbol => ed.symbol.text.clone()
+                SnippetField.Tags => ed.tags.text.clone()
             }
         }
         els.push(UiElement { ref_id: "snip_ed:${std.text.lower(label)}", role: UiRole.SearchBox, label, value,
             subtitle: snip_ed_note(ed, f, redact),
             rect: r, selected: ed.field == f, hovered: view_hovered(vs, r) })
     }
-    for i in 0..SNIP_ED_TOKENS.len() {
-        let r = snip_ed_token_rect(i)
-        els.push(UiElement { ref_id: "snip_ed:token:$i", role: UiRole.Button, label: "Insert ${SNIP_ED_TOKENS[i]}", rect: r, hovered: view_hovered(vs, r) })
+    if !is_clip {
+        for s in snip_ed_switches(st.platform) {
+            let r = snip_ed_switch_rect(s)
+            let (label, chord, on) = snip_ed_switch(ed, s)
+            els.push(UiElement { ref_id: "snip_ed:${std.text.lower(label)}", role: UiRole.Switch, label, shortcut: chord, rect: r, checked: .Some(on), hovered: view_hovered(vs, r) })
+        }
+        for i in 0..SNIP_ED_TOKENS.len() {
+            let r = snip_ed_token_rect(i)
+            els.push(UiElement { ref_id: "snip_ed:token:$i", role: UiRole.Button, label: "Insert ${SNIP_ED_TOKENS[i]}", rect: r, hovered: view_hovered(vs, r) })
+        }
     }
     for h in vs.footer_hits {
         let slug = std.text.replace(std.text.lower(h.label), " ", "_")

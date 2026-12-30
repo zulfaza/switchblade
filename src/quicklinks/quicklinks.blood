@@ -3,6 +3,7 @@ namespace switchblade
 
 priv const QUICKLINK_QUERY_TOKEN: str = "{query}"
 priv const QUICKLINK_DEFAULT_SYMBOL: str = "globe"
+priv const QUICKLINK_INVALID_TARGET_ERR: str = "Enter a valid URL, app link, or file path"
 
 @derive(Eq, Copy)
 pub struct QuicklinkId {
@@ -72,12 +73,16 @@ priv fn quicklink_has_args(link: Quicklink) -> bool {
     tpl_has_args(link.url)
 }
 
-/// The link's URL with every `{query}` replaced by the trimmed, percent-encoded argument.
+/// The link's target with every `{query}` replaced by the trimmed argument (percent-encoded for
+/// URLs, literal for local filesystem paths).
 priv fn quicklink_url_for(link: Quicklink, arg: str) -> str {
-    std.text.replace(link.url, QUICKLINK_QUERY_TOKEN, quicklink_percent_encode(std.text.trim(arg)))
+    let trimmed = std.text.trim(arg)
+    let rep = if quicklink_is_path(link.url) { trimmed } else { quicklink_percent_encode(trimmed) }
+    std.text.replace(link.url, QUICKLINK_QUERY_TOKEN, rep)
 }
 
-/// Single-pass URL expansion for `{query}` and named `{argument ...}` fields, percent-encoded.
+/// Single-pass target expansion for `{query}` and named `{argument ...}` fields (percent-encoded
+/// for URLs, literal for local filesystem paths).
 priv fn quicklink_url_with_args(link: Quicklink, arg: str, fields: Vec<TemplateField>, values: Vec<str>) -> str {
     tpl_expand_quicklink(link.url, arg, fields, values)
 }
@@ -194,10 +199,136 @@ priv fn quicklink_fallback_match(links: Vec<Quicklink>, keyword_lower: str, quer
     }
 }
 
-/// Allow only http:// or https:// quicklink URLs (case-insensitive).
+@budget(max_heap_allocs: 0)
+priv fn quicklink_has_ctrl(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 0x7f { return true }
+    }
+    false
+}
+
+/// True when `url` starts with `http://` or `https://` (case-insensitive).
+priv fn quicklink_is_http_url(url: str) -> bool {
+    let low = std.text.lower(std.text.trim(url))
+    low.starts_with("https://") || low.starts_with("http://")
+}
+
+/// Replace valid `{argument ...}` tokens with `{}` so template spaces and quotes inside field
+/// attributes do not trip URL or Windows-path checks, while `{` still rejects scheme placeholders.
+priv fn quicklink_probe_template(s: str) -> str {
+    if !s.contains("{") { return s.clone() }
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '{' && tpl_parse_arg(s, i) is .Some(a) {
+            if i > run { buf.push_str(s[run..i]) }
+            buf.push_str("{}")
+            i = a.end
+            run = i
+        } else {
+            i = i + 1
+        }
+    }
+    if s.len() > run { buf.push_str(s[run..s.len()]) }
+    bytes_into_str(buf)
+}
+
+/// True when `raw` is a literal local filesystem path (`~`, `~/...`, `~\...`, POSIX `/...`
+/// excluding protocol-relative `//...`, Windows drive `C:\...` / `C:/...`, or UNC `\\server\share`).
+/// `file://` URLs are rejected in favor of plain paths.
+priv fn quicklink_is_path_literal(raw: str) -> bool {
+    let s = std.text.trim(raw)
+    if s.len() == 0 || s.len() >= 4096 || quicklink_has_ctrl(s) { return false }
+    if s == "~" { return true }
+    if s.len() >= 2 && s.byte(0) == '~' {
+        if s.byte(1) == '/' { return true }
+        if s.byte(1) == '\\' { return win_path_chars_ok(s) }
+        return false
+    }
+    if s.byte(0) == '/' {
+        return s.len() == 1 || s.byte(1) != '/'
+    }
+    if s.len() >= 3 && is_win_drive_prefix(s) && is_path_sep(s.byte(2)) {
+        return win_path_chars_ok(s)
+    }
+    win_unc_has_share(s) && win_path_chars_ok(s)
+}
+
+/// True when a quicklink template or literal target names a local filesystem path.
+priv fn quicklink_is_path(raw: str) -> bool {
+    let s = std.text.trim(raw)
+    if s.len() == 0 || s.len() >= 4096 || quicklink_has_ctrl(s) { return false }
+    quicklink_is_path_literal(quicklink_probe_template(s))
+}
+
+/// Expand `~` and normalize a literal quicklink path for `platform`; returns `.None` for invalid
+/// paths, empty `home` on `~`, or paths belonging to another platform's syntax.
+priv fn quicklink_resolve_path(raw: str, platform: Platform, home: str) -> Option<str> {
+    let s = std.text.trim(raw)
+    if !quicklink_is_path_literal(s) { return .None }
+    if platform.is_windows() {
+        if s.byte(0) == '~' {
+            return win_expand_direct_path_unquoted(s, home, true, WinEnv {})
+        }
+        if (s.len() >= 3 && is_win_drive_prefix(s) && is_path_sep(s.byte(2))) || win_unc_has_share(s) {
+            let norm = if s.contains("/") { s.replace("/", "\\") } else { s.clone() }
+            return .Some(norm)
+        }
+        return .None
+    }
+    if s == "~" || s.starts_with("~/") {
+        if home.len() == 0 { return .None }
+        let exp = script_expand_cwd(s, home)
+        if exp.len() == 0 || exp.byte(0) != '/' || (exp.len() >= 2 && exp.byte(1) == '/') || quicklink_has_ctrl(exp) {
+            return .None
+        }
+        return .Some(exp)
+    }
+    if s.byte(0) == '/' && (s.len() == 1 || s.byte(1) != '/') {
+        return .Some(s.clone())
+    }
+    .None
+}
+
+/// Lowercase RFC 3986 scheme (2..=64 bytes) of `raw`, or `""` when absent or malformed.
+priv fn quicklink_url_scheme(raw: str) -> str {
+    let s = std.text.trim(raw)
+    let colon = (try std.text.find(s, ":")).ok() ?? return ""
+    if colon < 2 || colon > 64 { return "" }
+    if !std.text.is_ascii_alpha(s.byte(0)) { return "" }
+    for i: u64 in 1..colon {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return "" }
+    }
+    std.text.lower(s[0..colon])
+}
+
+/// Allow safe web and app URL schemes (via [[ext_url_allowed]]) and plain local file/folder paths.
+/// Accepts `{argument ...}` placeholders in templates; use [[quicklink_expanded_allowed]] before launch.
 priv fn quicklink_url_allowed(url: str) -> bool {
-    let low: str = std.text.lower(url)
-    std.text.starts_with(low, "https://") || std.text.starts_with(low, "http://")
+    let s = std.text.trim(url)
+    if s.len() == 0 || s.len() >= 4096 || quicklink_has_ctrl(s) { return false }
+    let probe = quicklink_probe_template(s)
+    quicklink_is_path_literal(probe) || ext_url_allowed(probe)
+}
+
+/// Re-validate an expanded quicklink target against its template so placeholder substitution can
+/// never inject a control character, switch between path and URL, turn a local path into a UNC
+/// path, or change a URL's scheme.
+priv fn quicklink_expanded_allowed(template: str, expanded: str) -> bool {
+    let tmpl = std.text.trim(template)
+    let exp = std.text.trim(expanded)
+    if !quicklink_url_allowed(tmpl) || exp.len() == 0 || exp.len() >= 4096 || quicklink_has_ctrl(exp) {
+        return false
+    }
+    if quicklink_is_path(tmpl) {
+        return quicklink_is_path_literal(exp) && is_win_unc_path(tmpl) == is_win_unc_path(exp)
+    }
+    if !ext_url_allowed(exp) { return false }
+    let ts = quicklink_url_scheme(tmpl)
+    ts.len() > 0 && ts == quicklink_url_scheme(exp)
 }
 
 /// An app to open with: empty (default browser) or a name/path that can't be read as a command-line flag.
@@ -331,9 +462,19 @@ priv fn quicklink_resolve_app(link_app: str, cat: CatalogIndex, home: str) -> st
 /// URL to the catalog-resolved browser executable directly (`host_desktop` runs it through the
 /// native shell, so no command string is built).
 priv fn quicklink_launch_cmd(url: str, link_app: str, platform: Platform, cat: CatalogIndex, home: str) -> Option<QuicklinkLaunchCmd> {
-    let target = std.text.trim(url)
-    if !quicklink_url_allowed(target) { return .None }
+    let raw = std.text.trim(url)
+    let is_path = quicklink_is_path_literal(raw)
+    let target = if is_path {
+        quicklink_resolve_path(raw, platform, home) ?? return .None
+    } else if ext_url_allowed(raw) {
+        raw.clone()
+    } else {
+        return .None
+    }
     if platform.is_windows() {
+        // Windows `open_file_with` hands off http(s) URLs and local paths; other app schemes use
+        // their registered default handler.
+        if !is_path && !quicklink_is_http_url(target) { return .None }
         let app = quicklink_resolve_windows_app(link_app, cat)
         if app.len() == 0 { return .None }
         return .Some(QuicklinkLaunchCmd { prog: app, args: [target] })
@@ -399,8 +540,14 @@ priv fn quicklink_strip_browser_suffix(title: str) -> str {
     cur
 }
 
-/// Lowercase hostname extracted from a quicklink URL (without `www.`), empty when absent.
+/// Lowercase hostname extracted from a web quicklink URL (without `www.`), empty for local paths,
+/// non-HTTP app URL schemes, or when absent.
 priv fn quicklink_host(url: str) -> str {
+    let trimmed = std.text.trim(url)
+    if quicklink_is_path(trimmed) { return "" }
+    if !quicklink_is_http_url(trimmed) && (std.text.contains(trimmed, "://") || quicklink_has_uri_scheme(trimmed)) {
+        return ""
+    }
     let start: u64 = match find_sub_from(url, "://", 0) {
         .Some(p) => p + 3
         .None => 0

@@ -6,6 +6,8 @@
 
 uint64_t switchblade_desktop_live_host(uint64_t host) { (void)host; assert(false); }
 void switchblade_desktop_notify_host(uint64_t host, int32_t menu) { assert(!host && menu == SWITCHBLADE_MENU_CONTACTS_READY); }
+bool switchblade_file_can_preview(NSURL *url) { (void)url; assert(false); }
+CGImageRef switchblade_file_preview_image(NSURL *url, CGFloat max_px) { (void)url; (void)max_px; assert(false); }
 uint64_t desktop_open_pref_pane(NSString *spec) { (void)spec; assert(false); }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)kind; (void)mods; (void)a; (void)b;

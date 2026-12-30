@@ -14,6 +14,20 @@ commands:
   open <switchblade://...>      open a deep link (same policy as OS URL events)
   commands                      list view, command, and Settings tab IDs as JSON
   toast <message> [--reveal]    set status toast text
+  ext run <key> [argument...] ...   run an extension command and print its result
+  ext view|act|submit|back|close|refresh|status|menu-bar ...  (see ext --help)
+  actions list|run <query...> ...    list or run the ⌘K actions of a search result
+  hotkeys list|set|remove ...   shortcuts of items, with conflict checks
+  aliases list|set|remove ...
+  favorites list|add|remove ... pinned items and their order
+  hidden list|add|remove ...    items that search leaves out
+  windows list|focus|close|displays|run|layout|size ...   (see windows --help)
+  emoji search|copy|keywords|tone ...
+  menu list|press ...           menu items of the front app
+  audio list|output|input|volume|mute|unmute ...
+  keep-awake [on|off]           keep the computer awake
+  calc <expression> | calc history
+  timers list|start|pause|resume|reset|add|remove|clear ...
   logs [--limit N] [--clear]    tail in-memory diagnostic ring buffer
   show | hide | quit            show/hide panel or cleanly stop daemon
   pin [toggle|on|off]           toggle or set dev blur-pin state
@@ -23,9 +37,11 @@ commands:
   ai-model [get|set ID|reset]   default AI command model (see ai-model --help)
   active-tab                    read active browser tab URL and title
   quicklinks list|add|remove|save-tab ...
-  snippets list|add|remove ...
+  snippets list|expand|add|set|remove ...
+  clipboard list|search|get|copy|paste|pin|unpin|delete ... (off until you allow it in Settings)
+  notes list|search|read|create|append|write|rename|trash ... (see notes --help)
   import <path> [--format FMT] [--dry-run]  import snippets/quicklinks
-  ext new|install|remove|logs ...
+  ext new|install|remove|logs|prefs ...
   ext validate <path> | ext list [--demo] [--json] | ext icons [--json]
   '{...}'                       send raw control JSON request (with `ctl`)
 "
@@ -106,7 +122,7 @@ pub fn host_ctl_reply(host: HostHandle, req_id: u64, resp: str) needs { ControlS
     ControlSocket.reply(host, req_id, resp)
 }
 
-priv fn host_ctl_call(path: str, req_json: str) -> Option<str> needs { ControlSocket } {
+priv fn host_ctl_call(path: str, req_json: str) -> CtlCall needs { ControlSocket } {
     ControlSocket.call(path, req_json)
 }
 
@@ -115,13 +131,26 @@ priv fn host_stdin_readline() -> Option<str> needs { ControlSocket } {
     ControlSocket.stdin_readline()
 }
 
+priv const CTL_MAYBE_DONE: str = "The change may be done: check before you try again"
+
+/// The answer to a request that a running app took and did not answer.
+priv fn ctl_no_reply_json(req_json: str) -> str {
+    let changes = ctl_req_changes(json_parse(req_json) ?? std.json.Value.Null)
+    ctl_err_json("Switchblade is running but didn't answer. ${if changes { CTL_MAYBE_DONE } else { "Try again" }}")
+}
+
 /// Send a control request to `explicit_sock` (if non-empty) or the default socket, falling back
-/// to offline config mode only when no explicit `--socket` override was given.
+/// to offline config mode only when no explicit `--socket` override was given and no app runs. A request
+/// that reached the app never runs again offline, so nothing is done twice.
 priv fn ctl_send_to_or_offline(home: str, explicit_sock: str, req_json: str) -> str needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let sock = if explicit_sock.len() > 0 { explicit_sock.clone() } else { ctl_socket_path(home) }
+    let notes = ctl_notes_op(req_json)
+    if notes && req_json.len() > CTL_NOTES_REQUEST_MAX { return ctl_err_json(CTL_NOTES_TOO_LONG) }
     match host_ctl_call(sock, req_json) {
-        .Some(resp) => resp
-        .None => if explicit_sock.len() > 0 {
+        CtlCall.Reply { text } => text
+        CtlCall.NoReply if notes => ctl_err_json("Switchblade is running but didn't answer. The change may be done: check the note before you try again")
+        CtlCall.NoReply => ctl_no_reply_json(req_json)
+        CtlCall.NoServer => if explicit_sock.len() > 0 {
             ctl_err_json("failed to connect to control socket: $sock")
         } else {
             ctl_dispatch_offline(home, req_json)
@@ -198,6 +227,11 @@ priv fn app_drain_control_requests(
                 break ()
             }
         }
+        if json_parse(body) is .Some(req) && control_parse_op(json_str(req, "op")) is ControlOp.NotesSearch {
+            if app_ctl_notes_wait(mut st, req_id, req) { continue }
+        } else if ctl_notes_op(body) && app_notes_hold(mut st, req_id, body, now_ns) {
+            continue
+        }
         let resp = ctl_dispatch_live(mut st, mut vs, host, body, now_ns)
         host_ctl_reply(host, req_id, resp)
     }
@@ -214,7 +248,7 @@ priv fn app_handle_control_requests(mut st: LauncherState, mut vs: LauncherViewS
 priv fn cli_try_forward_startup_url(home: str, explicit_sock: str, raw_url: str) -> Option<u8> needs { ControlSocket, std.os.Libc, std.sys.Env } {
     let sock = if explicit_sock.len() > 0 { explicit_sock.clone() } else { ctl_socket_path(home) }
     let req = ctl_req_json("open_url", CtlOpenUrlArgs { url: raw_url.clone() })
-    match host_ctl_call(sock, req) {
+    match CtlCall.text(host_ctl_call(sock, req)) {
         .Some(resp) => {
             if ctl_response_is_ok(resp) {
                 .Some(0)
@@ -240,7 +274,7 @@ priv fn cli_try_forward_startup_url(home: str, explicit_sock: str, raw_url: str)
 priv fn cli_is_subcommand_word(w: str) -> bool {
     match w {
         "mcp" | "ctl" | "config" | "ai-model" | "status" | "state" | "inspect" | "screenshot" | "logs" | "quit" => true,
-        "show" | "hide" | "pin" | "reload" | "reload-shaders" | "active-tab" | "mode" | "toast" | "search" | "run" | "open" | "commands" | "quicklinks" | "snippets" | "import" | "ext" | "extensions" => true,
+        "show" | "hide" | "pin" | "reload" | "reload-shaders" | "active-tab" | "mode" | "toast" | "search" | "run" | "open" | "commands" | "quicklinks" | "snippets" | "notes" | "import" | "ext" | "extensions" | "actions" | "hotkeys" | "aliases" | "favorites" | "hidden" | "windows" | "emoji" | "menu" | "audio" | "keep-awake" | "calc" | "timers" | "clipboard" => true,
         _ => false,
     }
 }
@@ -348,6 +382,13 @@ priv fn cli_parse_quicklink_add(sub_args: Vec<str>) -> Result<CtlQuicklinkAddArg
     .Ok(CtlQuicklinkAddArgs { keyword: sub_args[2].clone(), url: sub_args[3].clone(), name, symbol, app })
 }
 
+/// `remove <keyword> [--confirm]`. `.None` for other words.
+priv fn cli_remove_args(sub_args: Vec<str>) -> Option<CtlKeywordArgs> {
+    let words: Vec<str> = [a.clone() for a in sub_args[2..sub_args.len()] if a != "--confirm"]
+    if words.len() != 1 { return .None }
+    .Some(CtlKeywordArgs { keyword: words[0].clone(), confirm: words.len() + 2 < sub_args.len() })
+}
+
 priv fn cli_print_ctl(home: str, explicit_sock: str, req_json: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let resp = ctl_send_to_or_offline(home, explicit_sock, req_json)
     let _ = std.os.print("$resp\n") ?? ()
@@ -356,6 +397,11 @@ priv fn cli_print_ctl(home: str, explicit_sock: str, req_json: str) -> u8 needs 
 
 priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
     let cmd = sub_args[0]
+    if sub_args.len() == 2 && (sub_args[1] == "--help" || sub_args[1] == "-h") && cli_help_of(cmd) is .Some(text) {
+        let _ = std.os.print(text) ?? ()
+        return 0
+    }
+    if cli_feature_exec(sub_args, home, sock) is .Some(code) { return code }
     if cmd == "config" {
         if sub_args.len() == 2 && (sub_args[1] == "help" || sub_args[1] == "--help" || sub_args[1] == "-h") {
             let _ = std.os.print(ctl_config_cli_help()) ?? ()
@@ -395,8 +441,21 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
             }
         }
     }
+    if cmd == "notes" {
+        if sub_args.len() == 2 && (sub_args[1] == "help" || sub_args[1] == "--help" || sub_args[1] == "-h") {
+            let _ = std.os.print(CTL_NOTES_USAGE) ?? ()
+            return 0
+        }
+        match ctl_parse_notes_cli(sub_args) {
+            .Ok(value) => return cli_print_ctl(home, sock, value)
+            .Err(error) => {
+                let _ = std.os.eprint("$error\n") ?? ()
+                return 2
+            }
+        }
+    }
     if cmd == "mcp" { return mcp_run_stdio(home, sock) }
-    if cmd == "ext" || cmd == "extensions" { return cli_run_ext_subcommand(sub_args, home) }
+    if cmd == "ext" || cmd == "extensions" { return cli_run_ext_subcommand(sub_args, ExtCliTarget { home: home.clone(), sock: sock.clone() }) }
     if cmd == "status" || cmd == "state" { return cli_print_ctl(home, sock, ctl_op_req_json("status")) }
     if cmd == "inspect" {
         match cli_opt_flag_value(sub_args, 1, "--mode") {
@@ -469,27 +528,26 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
                 }
             }
         }
-        if sub == "remove" && sub_args.len() >= 3 {
-            return cli_print_ctl(home, sock, ctl_req_json("quicklinks.remove", CtlKeywordArgs { keyword: sub_args[2].clone() }))
-        }
+        if sub == "remove" && cli_remove_args(sub_args) is .Some(args) { return cli_print_ctl(home, sock, ctl_req_json("quicklinks.remove", args)) }
         if sub == "save-tab" {
             let args = CtlSaveTabArgs { keyword: cli_opt_flag(sub_args, 2, "--keyword"), name: cli_opt_flag(sub_args, 2, "--name") }
             return cli_print_ctl(home, sock, ctl_req_json("quicklinks.save_tab", args))
         }
-        let _ = std.os.eprint("usage: switchblade quicklinks list | add <keyword> <url> [--name N] [--symbol S] [--app A] | remove <keyword> | save-tab [--keyword K] [--name N]\n") ?? ()
+        let _ = std.os.eprint("usage: switchblade quicklinks list | add <keyword> <url> [--name N] [--symbol S] [--app A] | remove <keyword> --confirm | save-tab [--keyword K] [--name N]\n") ?? ()
         return 2
     }
     if cmd == "snippets" {
         let sub = if sub_args.len() >= 2 { sub_args[1].clone() } else { "list" }
         if sub == "list" { return cli_print_ctl(home, sock, ctl_op_req_json("snippets.list")) }
-        if sub == "add" && sub_args.len() >= 5 {
-            let args = CtlSnippetAddArgs { keyword: sub_args[2].clone(), name: sub_args[3].clone(), content: cli_join_from(sub_args, 4, []) }
-            return cli_print_ctl(home, sock, ctl_req_json("snippets.add", args))
+        if sub == "add" || sub == "set" {
+            match cli_snippet_request(sub, [a.clone() for a in sub_args[2..sub_args.len()]]) {
+                .Ok(.Some(req)) => return cli_print_ctl(home, sock, req)
+                .Ok(.None) => ()
+                .Err(msg) => { let _ = std.os.eprint("$msg\n") ?? (); return 2 }
+            }
         }
-        if sub == "remove" && sub_args.len() >= 3 {
-            return cli_print_ctl(home, sock, ctl_req_json("snippets.remove", CtlKeywordArgs { keyword: sub_args[2].clone() }))
-        }
-        let _ = std.os.eprint("usage: switchblade snippets list | add <keyword> <name> <content> | remove <keyword>\n") ?? ()
+        if sub == "remove" && cli_remove_args(sub_args) is .Some(args) { return cli_print_ctl(home, sock, ctl_req_json("snippets.remove", args)) }
+        let _ = std.os.eprint(SNIPPETS_CLI_USAGE) ?? ()
         return 2
     }
     let _ = std.os.eprint("switchblade: unknown command '$cmd' (try `switchblade ctl --help`)\n") ?? ()

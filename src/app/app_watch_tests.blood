@@ -143,3 +143,46 @@ test "a full rescan replaces cached results without resetting the current file q
         assert st.idx.len() == 0 && st.rt.idx_stale && !app_file_scan_due(st)
     }
 }
+
+test "app_apply_file_changes indexes new files in redirected Windows Documents outside home" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "switchblade-win-docs") ?? ""
+        assert base.len() > 0
+        defer { let _ = (try std.os.remove_all(base)).is_ok() }
+        let home = "$base/home"
+        let docs = "$base/docs"
+        let other = "$base/other"
+        idxt_write_files(["$home/note.txt", "$docs/receipt.txt", "$other/unwatched.txt"])
+
+        let vars: Map<str, str> = Map.new()
+        vars.insert("USERPROFILE", home.clone())
+        vars.insert("SWITCHBLADE_KNOWN_DOCUMENTS", docs.clone())
+
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.Windows
+        st.rt.user_home = home.clone()
+        st.rt.win_env = WinEnv { vars }
+        st.idx = SearchIndex.from_entries([])
+
+        assert app_apply_file_changes(mut st, "U\t$docs/receipt.txt\nU\t$other/unwatched.txt\nU\t$home/note.txt\n")
+        assert !st.rt.idx_stale
+        assert st.idx.paths.contains("$docs/receipt.txt")
+        assert st.idx.paths.contains("$home/note.txt")
+        assert !st.idx.paths.contains("$other/unwatched.txt")
+        assert st.idx.len() == 2
+
+        // Re-delivering the same upsert keeps a single entry.
+        let _ = app_apply_file_changes(mut st, "U\t$docs/receipt.txt\n")
+        assert st.idx.len() == 2
+
+        // Explicit --root and excluded home both ignore redirected Known Folders, matching full scans.
+        st.idx = SearchIndex.from_entries([])
+        st.rt.custom_roots = [home.clone()]
+        assert !app_apply_file_changes(mut st, "U\t$docs/receipt.txt\n")
+        assert st.idx.len() == 0
+
+        st.rt.custom_roots = []
+        let home_ex = FileIgnoreFilter { hidden_paths: [home.clone()], platform: Platform.Windows }
+        assert effective_delta_roots(home, [], [], Platform.Windows, st.rt.win_env, home_ex).len() == 0
+    }
+}

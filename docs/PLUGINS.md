@@ -17,7 +17,7 @@ bash scripts/build-plugin.sh ./plugins/hello-demo
 switchblade ext install ./plugins/hello-demo
 ```
 
-Or build and install one of the four included example plugins (or a GitHub release carrying
+Or build and install one of the five included example plugins (or a GitHub release carrying
 `switchblade.toml` and its `.wasm` asset):
 
 ```sh
@@ -32,6 +32,9 @@ memory and engine limits without executing it, prints a permission summary (flag
 host as `plaintext/LAN`), and prompts for confirmation in an interactive terminal. Pass `--yes`
 (or `-y`) to approve non-interactively.
 
+For an update, `ext install` also lists the permissions that the installed version does not have. A running Switchblade
+loads the new version at once. After `ext remove`, it closes the instances, the schedule and the menu bar item.
+
 Building a plugin requires `wasm-ld` (from LLVM/LLD) alongside the pinned Blood toolchain
 (`scripts/toolchain.sh`). Pass `-o <output.wasm>` to change the output path or `--dev` for a debug
 build. End users
@@ -43,7 +46,7 @@ Manage, validate, or inspect installed plugins:
 switchblade ext list
 switchblade ext validate plugins/uuid
 switchblade ext logs uuid
-switchblade ext remove uuid            # remove installed files, keep stored data
+switchblade ext remove uuid            # remove installed files and switches, keep stored data
 switchblade ext remove uuid --purge    # also delete KV, secrets, and log files
 ```
 
@@ -55,13 +58,14 @@ Included examples under `plugins/`:
 | `plugins/uuid` | `paste` (`no-view`), `generate` (`view`), `inline` (`inline`) | `std.Uuid.v4()`, gesture-gated paste, host-filtered list, inline Root search, `plugin.Store` |
 | `plugins/hackernews` | `top` (`view`), widget `top-story` | Live `plugin.Http` search with cancel, `std.json`, split-pane list, Root widget card |
 | `plugins/github` | `prs` (`view`) | Host-injected `Authorization` secret header, masked `FormField.Secret`, `Back` |
+| `plugins/next-event` | `next` (`view`) | `plugin.Calendar`, `interval`, `menu_bar`, `MenuBarView` with a link row |
 
 ## Writing a plugin
 
 Plugins depend only on `plugin` (`libs/plugin/`; no `ffi` block and no `@export` boilerplate). Time, randomness,
 and logging use Blood's standard services directly (`std.sys.Clock`, `std.sys.Random`, `std.Log`);
 launcher capabilities live in `plugin.Http`, `plugin.Clipboard`, `plugin.Store`, `plugin.Secrets`,
-`plugin.Notify`, `plugin.Shell`, `plugin.Timer`, and `plugin.Budget`.
+`plugin.Notify`, `plugin.Shell`, `plugin.System`, `plugin.Calendar`, `plugin.Timer`, and `plugin.Budget`.
 
 `scripts/build-plugin.sh` stages `libs/plugin/` and the guest runtime `plugins/wasm/`
 (`plugin.wasm.Live`) and generates the WebAssembly ABI v1 entry shim automatically around one of
@@ -103,7 +107,10 @@ store = false               # scoped ordered KV (4 MiB, atomic CAS)
 secrets = false             # scoped private 0600 secret store + outbound HTTP header injection
 notify = true               # attributed footer/HUD toasts
 open = ["https://"]         # allowlisted outbound URL schemes (file:/javascript:/data: always blocked)
-selection = false           # receive selected text on command launch
+selection = false           # receive selected text on command launch and on user actions
+calendar = false            # read calendars and events (macOS; never writes)
+frontmost_app = false       # read the bundle ID and name of the app in front
+open_apps = []              # exact bundle IDs that the plugin may open, at most 32
 sensitive = false           # omit from launch history and frecency
 
 [[commands]]
@@ -111,6 +118,15 @@ name = "top"
 title = "Hacker News"
 mode = "view"               # "view" | "no-view" | "inline"
 keywords = ["hn", "news"]
+interval = "15m"            # optional: also run in the background, "1m" to "7d" (m, h or d)
+menu_bar = true             # optional: can own a menu bar item (macOS); needs interval
+
+[[preferences]]             # optional, at most 32
+name = "topic"              # unique [a-z0-9][a-z0-9_-]*
+title = "Topic"             # optional (defaults to pretty-printed name)
+type = "text"               # "text" | "password" | "checkbox" | "dropdown"
+required = true             # open the form before the first run (default false)
+placeholder = "science"     # text and password only
 
 [[widgets]]                 # optional; schema = 2 also allows widget-only manifests
 name = "top-story"          # unique [a-z0-9][a-z0-9_-]*
@@ -133,7 +149,116 @@ refresh_s = 300             # seconds between refreshes, minimum 60 (default 300
   minimum 60 s). The host caches the returned `View.Widget(WidgetCard)`, closes the instance as soon
   as no HTTP requests remain in flight, and appends cached cards to the empty Root widget strip up to
   the 3-card strip limit. Activating a card with a non-empty `command` launches
-  `ext:<slug>/<command>` with `arg`.
+  `ext:<slug>/<command>` with `arg`. The command must be a WASM command.
+
+### Background refresh (`interval`)
+
+A `view` or `no-view` command with an `interval` also runs with `Trigger.Schedule { name }` while the panel is closed.
+The host makes a new instance for each run, and closes it when no request is in flight. Keep results in `plugin.Store`.
+
+- **Limits:** each event has the normal fuel budget. A run stops after 30 seconds or 64 events. At most 4 runs are
+  active at the same time, and one command never has two. At most 32 commands have a schedule.
+- **Errors:** after a trap, a time limit or an error, the delay doubles for each failure in a row, up to one day. The
+  next good run brings back the interval. The reason is in `switchblade ext logs <slug>`.
+- **Refused calls:** the clipboard, the selection, the frontmost app, toasts, opening URLs or apps, and closing the
+  panel. The host does not read these facts for a background run.
+- **Pauses:** no run starts while the panel is open, while the computer sleeps, while the same command is open, or
+  while a required preference has no value.
+- **Switch:** `ext install` shows the interval. The user turns the refresh off in Settings › Extensions › Background
+  Refresh, or adds `ext:<slug>/<name>#background` to the `extensions.disabled` config key. To disable or remove the
+  extension also stops its runs. Demo mode starts no runs.
+
+### Menu bar item (`menu_bar = true`)
+
+After each good background run, the host draws the view `SLOT_MAIN`. When the plugin returns `View.MenuBar(MenuBarView)`,
+the host shows its `title`, `icon` (an SF Symbol name) and up to 16 `items` in a native menu. Another view keeps the old
+content.
+
+- An item has one target: `.None` (text only), `.Command { name, arg }` (a WASM command of the same extension) or
+  `.OpenUrl { url }` (a scheme from `open`). The host runs the target itself, thus no plugin instance stays open.
+- A click on a menu that the plugin redrew after the menu opened starts nothing.
+- The host cuts the title at 60 bytes and each item at 120 bytes. An `arg` over 1 KiB or a URL over 4 KiB makes the
+  item text only. It adds Refresh Now and Remove from Menu Bar.
+- The item is off until the user turns on Settings › Extensions › Show in Menu Bar, or adds `ext:<slug>/<name>` to the
+  `extensions.menu_bar` config key. At most 8 items show at the same time.
+- Only macOS has these items. On other computers the background refresh runs, but nothing shows.
+
+### Preferences (`[[preferences]]`)
+
+The host draws the form, checks the values and keeps them. The plugin only reads them.
+
+| Type | Value in `InitContext.settings` | Keys |
+| --- | --- | --- |
+| `text` | The text: one line, at most 4096 bytes | `placeholder`, `default` (string) |
+| `password` | None. Read `plugin.Secrets.get("pref.<name>")`, or use that key as `secret_key` | `placeholder`; needs `secrets = true`; no `default` |
+| `checkbox` | `true` or `false` | `default` (boolean) |
+| `dropdown` | One of `options` | `options` (1–64), `labels` (one for each option), `default` |
+
+- The user opens the form with `⌘K` › Extension Preferences on a command, in a plugin view, or on a row in
+  Settings › Extensions. If a required preference has no value, the form opens before the command runs, and Save & Run
+  starts the command. Inline search and widgets wait until the value is there.
+- Passwords stay in the `0600` secret store. All other values are in `plugin-<slug>.prefs`, which is also `0600`.
+- A saved change closes the running instances of the plugin, so the next run starts with the new values. This is also
+  true for `ext prefs`, which sends the change to the running app.
+- `ext remove --purge` and Reset Plugin Data also delete the preferences.
+
+```sh
+switchblade ext prefs hackernews                      # list; a password shows only (set) or (not set)
+switchblade ext prefs hackernews get topic --json
+switchblade ext prefs hackernews set topic science
+printf '%s' "$TOKEN" | switchblade ext prefs hackernews set token --stdin
+switchblade ext prefs hackernews reset topic          # no name: reset all
+```
+
+### Calendar and system facts
+
+These calls are read-only, and the host checks the capability on each call.
+
+| Service call | Capability | Rule |
+| --- | --- | --- |
+| `plugin.Calendar.calendars()` | `calendar` | Answers with `Event.CalendarsDone`. |
+| `plugin.Calendar.events(query)` | `calendar` | Answers with `Event.CalendarEventsDone`. |
+| `plugin.System.frontmost_app()` | `frontmost_app` | Works in each turn. |
+| `plugin.System.selected_text()` | `selection` | Only during a user gesture, at most 64 KiB. |
+| `plugin.System.open_app(bundle_id)` | `open_apps` | Only during a user gesture, and only for a listed bundle ID. |
+
+`CalendarQuery` reads each event that touches `[from_s, to_s)`. The range is at most 366 days, `limit` is 1–500
+(default 100), and `calendar_ids` holds at most 64 IDs (empty reads all calendars). One plugin can have 4 calendar
+reads in flight; all instances of one extension share this limit. `truncated = true` tells you that `limit` or the 256 KiB answer limit cut the list. An event has an
+`id` (the same for each repeat, so join it with `start_s`), title, start, end, UTC offsets, all-day flag, location, meeting URL, status, your response and calendar ID. It has no
+notes and no attendees.
+
+The calendar works on macOS only. On other computers, the answer is an error of kind `Unavailable`. When the user did
+not permit calendar access, the kind is `Denied`. macOS asks for the permission only when the read starts from a user
+gesture, such as a command launch.
+
+These calls are additions to `plugin_abi = 1`: a plugin that does not use them needs no rebuild. An older Switchblade
+rejects a manifest with an unknown capability only in `ext validate` and `ext install`, and it answers an unknown call
+with an error.
+
+### Detail panes and metadata
+
+`detail` on a list item, and the body of `plugin.detail`, are Markdown: headings, bold, italic, inline
+and fenced code, lists, quotes, rules, `[label](url)` and bare links. Put facts in `metadata` instead of
+a bullet list. Rows appear under the body in a split pane, or beside it in a full `Detail` view.
+
+```blood
+plugin.item(story.id, story.title,
+    subtitle: "example.com",
+    accessory: "744",
+    accessory_icon: "bubble.left",
+    metadata: [
+        plugin.meta("Author", story.author, icon: "person.crop.circle.fill"),
+        plugin.meta_link("Discussion", "", story.url),   // empty text shows the URL without its scheme
+        plugin.meta_sep(),
+        plugin.meta_tags("Topics", ["wasm", "macos"]),
+    ])
+```
+
+- The pane already shows the item's title, so skip a leading `# title` (a repeated one is dropped).
+- Links are clickable only for `http://` and `https://` URLs whose scheme `open` lists. Others read as text.
+- The host keeps 32 rows and 12 tags per row, and shortens long titles, values and tags.
+- Rebuild a plugin to use the new rows. Plugins built earlier keep working as they are.
 
 ## Sandbox & ABI (`plugin_abi = 1`)
 
@@ -156,7 +281,7 @@ refresh_s = 300             # seconds between refreshes, minimum 60 (default 300
 
 ## Current limits
 
-- Custom `Decl` UI views, host-brokered OAuth, file/folder handles, alarms/schedules, and `ClipWrite`
+- Custom `Decl` UI views, host-brokered OAuth, file/folder handles, alarms, and `ClipWrite`
   auto-clear TTL are planned follow-ups.
 - Plugin secrets are stored in atomic `0600` files inside Switchblade's data directory
   (not yet the OS keychain).

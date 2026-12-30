@@ -100,7 +100,9 @@ priv fn list_item_to_cbor(it: ListItem) -> Cbor {
     if !it.keywords.is_empty() { push_kv(mut m, "kw", strings_to_cbor(it.keywords)) }
     push_str_if(mut m, "cp", it.completion)
     push_str_if(mut m, "ac", it.accessory)
+    push_str_if(mut m, "ai", it.accessory_icon)
     push_str_if(mut m, "md", it.detail_md)
+    push_metadata_if(mut m, it.metadata)
     if !it.actions.is_empty() { push_kv(mut m, "a", actions_to_cbor(it.actions)) }
     .Map(move m)
 }
@@ -128,7 +130,9 @@ priv fn list_items_from_cbor(c: Cbor, key: str) -> Result<Vec<ListItem>, str> {
             keywords: strings_from_cbor(node, "kw")?,
             completion: opt_str_or(node, "cp", "")?,
             accessory: opt_str_or(node, "ac", "")?,
+            accessory_icon: opt_str_or(node, "ai", "")?,
             detail_md: opt_str_or(node, "md", "")?,
+            metadata: metadata_from_cbor(node)?,
             actions: actions_from_cbor(node, "a")?,
         })
     }
@@ -246,37 +250,19 @@ priv fn encode_detail_view(mut m: Vec<(str, Cbor)>, v: DetailView) {
     push_bool_if(mut m, "ld", v.loading)
     push_str_if(mut m, "er", v.error)
     push_str_if(mut m, "md", v.markdown)
-    if !v.metadata.is_empty() {
-        let rows: Vec<Cbor> = Vec.with_capacity<Cbor>(v.metadata.len())
-        for i in 0..v.metadata.len() {
-            rows.push(.Map([
-                ("l", .Text(v.metadata[i].label.clone())),
-                ("v", .Text(v.metadata[i].value.clone())),
-            ]))
-        }
-        push_kv(mut m, "mt", .Array(move rows))
-    }
+    push_metadata_if(mut m, v.metadata)
     push_bool_if(mut m, "pb", v.pin_bottom)
     push_bool_if(mut m, "bk", v.can_go_back)
     if !v.actions.is_empty() { push_kv(mut m, "a", actions_to_cbor(v.actions)) }
 }
 
 priv fn decode_detail_view(c: Cbor) -> Result<DetailView, str> {
-    let mitems = opt_array(c, "mt")?
-    let metadata: Vec<MetaRow> = Vec.with_capacity<MetaRow>(mitems.len())
-    for i in 0..mitems.len() {
-        expect_map(mitems[i])?
-        metadata.push(MetaRow {
-            label: req_str(mitems[i], "l")?,
-            value: opt_str_or(mitems[i], "v", "")?,
-        })
-    }
     .Ok(DetailView {
         title: opt_str_or(c, "ti", "")?,
         loading: opt_bool_or(c, "ld", false)?,
         error: opt_str_or(c, "er", "")?,
         markdown: opt_str_or(c, "md", "")?,
-        metadata: move metadata,
+        metadata: metadata_from_cbor(c)?,
         pin_bottom: opt_bool_or(c, "pb", false)?,
         can_go_back: opt_bool_or(c, "bk", false)?,
         actions: actions_from_cbor(c, "a")?,
@@ -469,6 +455,10 @@ pub fn encode_view(view: View) -> Vec<u8> {
             push_str_if(mut m, "cm", v.command)
             push_str_if(mut m, "ar", v.arg)
         },
+        .MenuBar(v) => {
+            push_kv(mut m, "t", .Text("menu_bar"))
+            push_menu_bar_view(mut m, v)
+        },
     }
     cbor_encode(.Map(move m))
 }
@@ -491,6 +481,7 @@ pub fn decode_view(data: [u8]) -> Result<View, str> {
             fallback_only: opt_bool_or(c, "fb", false)?,
         }))
     }
+    if tag == "menu_bar" { return .Ok(.MenuBar(menu_bar_view_from_cbor(c)?)) }
     if tag == "widget" {
         return .Ok(.Widget(WidgetCard {
             title: req_str(c, "ti")?,
@@ -563,7 +554,9 @@ priv fn sanitize_list_items(xs: Vec<ListItem>) -> Vec<ListItem> {
             keywords: sanitize_strings(it.keywords),
             completion: sanitize_text(it.completion, false),
             accessory: sanitize_text(it.accessory, false),
+            accessory_icon: sanitize_text(it.accessory_icon, false),
             detail_md: sanitize_text(it.detail_md, true),
+            metadata: sanitize_metadata(it.metadata),
             actions: sanitize_actions(it.actions),
         })
     }
@@ -672,19 +665,12 @@ pub fn sanitize_view(view: View) -> View {
             })
         },
         .Detail(v) => {
-            let rows: Vec<MetaRow> = Vec.with_capacity<MetaRow>(v.metadata.len())
-            for i in 0..v.metadata.len() {
-                rows.push(MetaRow {
-                    label: sanitize_text(v.metadata[i].label, false),
-                    value: sanitize_text(v.metadata[i].value, false),
-                })
-            }
             .Detail(DetailView {
                 title: sanitize_text(v.title, false),
                 loading: v.loading,
                 error: sanitize_text(v.error, true),
                 markdown: sanitize_text(v.markdown, true),
-                metadata: move rows,
+                metadata: sanitize_metadata(v.metadata),
                 pin_bottom: v.pin_bottom,
                 can_go_back: v.can_go_back,
                 actions: sanitize_actions(v.actions),
@@ -710,6 +696,7 @@ pub fn sanitize_view(view: View) -> View {
             loading: v.loading,
             fallback_only: v.fallback_only,
         }),
+        .MenuBar(v) => .MenuBar(sanitize_menu_bar_view(v)),
         .Widget(v) => .Widget(WidgetCard {
             title: sanitize_text(v.title, false),
             value: sanitize_text(v.value, false),

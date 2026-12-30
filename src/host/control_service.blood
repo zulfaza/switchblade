@@ -1,13 +1,28 @@
 /// Swappable local control-socket and stdin line-reader service, plus its live `DesktopHost` implementation.
 namespace switchblade
 
+/// How one request to a control socket ended.
+@derive(Eq)
+pub enum CtlCall {
+    Reply { text: str }
+    /// Nothing took the connection, so the request ran nowhere.
+    NoServer
+    /// A server took the connection and may have run the request, but sent no complete reply.
+    NoReply
+}
+
+/// The reply, for a request that is safe to send again.
+pub fn CtlCall.text(c: CtlCall) -> Option<str> {
+    if c is CtlCall.Reply { text } { .Some(text.clone()) } else { .None }
+}
+
 /// Unix-domain control socket server/client and stdin line-reading operations.
 pub service ControlSocket {
     fn start_at(host: HostHandle, path: str) -> bool
     fn stop(host: HostHandle)
     fn take(host: HostHandle) -> Option<(u64, str)>
     fn reply(host: HostHandle, req_id: u64, resp: str)
-    fn call(path: str, req_json: str) -> Option<str>
+    fn call(path: str, req_json: str) -> CtlCall
     fn stdin_readline() -> Option<str>
     fn hot_request(req_id: u64, path: str) -> bool
 }
@@ -40,10 +55,19 @@ pub layer ControlSocket.Live: ControlSocket needs { switchblade_host.DesktopHost
         let _ = switchblade_host.DesktopHost.ctl_reply(host.raw, req_id, rb.view_of())
     }
 
-    fn call(path: str, req_json: str) -> Option<str> {
-        if path.len() == 0 { return .None }
-        let raw = host_read_str_args(HostReadOp.CtlCall, 0, path, req_json, HostReadOp.CtlCall.default_cap(), false)
-        if raw.len() == 0 { .None } else { .Some(raw) }
+    fn call(path: str, req_json: str) -> CtlCall {
+        if path.len() == 0 { return CtlCall.NoServer }
+        provide { Arena } {
+            let buf: [u8] = std.slice.new<u8>(HostReadOp.CtlCall.default_cap(), 0)
+            let n = host_fill_read_op(HostReadOp.CtlCall, 0, path, req_json, mut buf)
+            if n == 0 {
+                CtlCall.NoServer
+            } else if n == switchblade_host.CTL_CALL_NO_REPLY {
+                CtlCall.NoReply
+            } else {
+                CtlCall.Reply { text: host_bytes_to_str(buf, n, false) }
+            }
+        }
     }
 
     fn stdin_readline() -> Option<str> {

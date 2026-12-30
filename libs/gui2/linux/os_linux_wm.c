@@ -19,6 +19,7 @@
 #define WM_OP_SET_FRAME  0u
 #define WM_OP_EXIT_FS    1u
 #define WM_OP_ENTER_FS   2u
+#define WM_OP_SET_FRAME_KEEP_FS 5u
 #define WM_MAX_MONITORS  16u
 #define WM_MAX_WINDOWS   64u
 #define WM_MAX_CLIENTS   1024u
@@ -188,9 +189,10 @@ static size_t wm_sway_request(uint32_t type, const char *payload, char *out, siz
     uint8_t rhdr[14];
     if (wm_write_all(fd, hdr, sizeof(hdr)) && wm_write_all(fd, payload, plen) &&
         wm_read_exact(fd, rhdr, sizeof(rhdr)) && memcmp(rhdr, "i3-ipc", 6) == 0) {
-        uint32_t rlen = 0;
+        uint32_t rlen = 0, rtype = 0;
         memcpy(&rlen, rhdr + 6, 4);
-        if ((size_t)rlen <= cap && wm_read_exact(fd, out, rlen)) got = rlen;
+        memcpy(&rtype, rhdr + 10, 4);
+        if (rtype == type && (size_t)rlen <= cap && wm_read_exact(fd, out, rlen)) got = rlen;
     }
     close(fd);
     return got;
@@ -609,6 +611,57 @@ static uint64_t wm_hypr_apply(uint64_t addr, float x, float y, float w, float h,
     return 0;
 }
 
+#include "os_linux_wm_active.h"
+
+// Sway IPC RUN_COMMAND (type 0) replies with a non-empty JSON array of objects,
+// one per command, each carrying a boolean "success" field (sway-ipc(7)).
+// Fail closed on empty, malformed, truncated, or partially failed replies.
+static bool wm_sway_reply_ok(const char *reply, size_t len) {
+    if (!reply || len == 0) return false;
+    const char *end = reply + len;
+    const char *p = wm_json_ws(reply, end);
+    if (p >= end || *p != '[') return false;
+    p = wm_json_ws(p + 1, end);
+    size_t count = 0;
+    for (;;) {
+        if (p >= end || *p != '{') return false;
+        p = wm_json_ws(p + 1, end);
+        if (p < end && *p == '}') return false;
+        bool saw_success = false;
+        for (;;) {
+            char key[32];
+            p = wm_json_str(p, end, key, sizeof(key));
+            if (!p) return false;
+            p = wm_json_ws(p, end);
+            if (p >= end || *p != ':') return false;
+            p = wm_json_ws(p + 1, end);
+            if (strcmp(key, "success") == 0) {
+                if (saw_success) return false;
+                if (end - p < 4 || memcmp(p, "true", 4) != 0) return false;
+                p += 4;
+                if (p < end && *p != ',' && *p != '}' &&
+                    *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') return false;
+                saw_success = true;
+            } else {
+                const char *next = wm_json_skip(p, end, 1);
+                if (!next || next == p) return false;
+                p = next;
+            }
+            p = wm_json_ws(p, end);
+            if (p < end && *p == ',') { p = wm_json_ws(p + 1, end); continue; }
+            if (p < end && *p == '}') { p++; break; }
+            return false;
+        }
+        if (!saw_success) return false;
+        count++;
+        p = wm_json_ws(p, end);
+        if (p < end && *p == ',') { p = wm_json_ws(p + 1, end); continue; }
+        if (p < end && *p == ']') { p++; break; }
+        return false;
+    }
+    return count > 0 && wm_json_ws(p, end) == end;
+}
+
 static uint64_t wm_sway_apply(uint64_t con_id, float x, float y, float w, float h, uint64_t op) {
     char cmd[256];
     int n = 0;
@@ -620,8 +673,9 @@ static uint64_t wm_sway_apply(uint64_t con_id, float x, float y, float w, float 
         n = snprintf(cmd, sizeof(cmd), "[con_id=%" PRIu64 "] fullscreen %s", con_id, op == WM_OP_ENTER_FS ? "enable" : "disable");
     }
     if (n <= 0 || (size_t)n >= sizeof(cmd)) return 0;
-    char reply[1024];
-    return wm_sway_request(WM_SWAY_RUN_COMMAND, cmd, reply, sizeof(reply)) > 0 ? 1u : 0u;
+    char reply[2048];
+    size_t rlen = wm_sway_request(WM_SWAY_RUN_COMMAND, cmd, reply, sizeof(reply));
+    return wm_sway_reply_ok(reply, rlen) ? 1u : 0u;
 }
 
 uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8_t *buf, uint64_t cap) {
@@ -652,6 +706,7 @@ uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8
 uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t pid, float x, float y, float w, float h, uint64_t op) {
     if (gui2_linux_shell_is_headless(host) || wid == 0) return 0;
     if (pid != 0 && pid == (uint64_t)getpid()) return 0;
+    if (op == WM_OP_SET_FRAME_KEEP_FS) op = WM_OP_SET_FRAME;
     if (op == WM_OP_SET_FRAME && !wm_rect_ok(x, y, w, h)) return 0;
     switch (wm_backend()) {
         case WM_X11: return wm_x11_apply(wid, x, y, w, h, op);
@@ -661,5 +716,3 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
     }
     return 0;
 }
-
-#include "os_linux_wm_active.h"

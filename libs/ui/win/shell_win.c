@@ -6105,6 +6105,14 @@ static ptrdiff_t reserve_hotkey_slot(WinShell *s) {
 uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {
     BORROW_SHELL(s, host);
     if (!s || id == 0uLL || id > 0xBFFFuLL || key_code >= 128uLL || vk_for_keycode[key_code] == 0u) return 0uLL;
+    UINT fs = MOD_NOREPEAT;
+    if ((mods & UI_MOD_CMD) != 0uLL)   fs |= MOD_CONTROL;
+    if ((mods & UI_MOD_SHIFT) != 0uLL) fs |= MOD_SHIFT;
+    if ((mods & UI_MOD_OPT) != 0uLL)   fs |= MOD_ALT;
+    if ((mods & UI_MOD_CTRL) != 0uLL)  fs |= MOD_WIN;
+    UINT vk = (UINT)vk_for_keycode[key_code];
+    // Windows reserves bare F12 for the debugger at all times; refuse before unregistering the prior slot.
+    if (vk == VK_F12 && fs == MOD_NOREPEAT) return 0uLL;
     bool had_prev = false;
     UINT prev_fs = 0u;
     UINT prev_vk = 0u;
@@ -6119,12 +6127,6 @@ uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code,
     (void)unregister_hotkey_locked_slot(s, (uint32_t)id);
     ptrdiff_t free_i = reserve_hotkey_slot(s);
     if (free_i < 0) return 0uLL;
-    UINT fs = MOD_NOREPEAT;
-    if ((mods & UI_MOD_CMD) != 0uLL)   fs |= MOD_CONTROL;
-    if ((mods & UI_MOD_SHIFT) != 0uLL) fs |= MOD_SHIFT;
-    if ((mods & UI_MOD_OPT) != 0uLL)   fs |= MOD_ALT;
-    if ((mods & UI_MOD_CTRL) != 0uLL)  fs |= MOD_WIN;
-    UINT vk = (UINT)vk_for_keycode[key_code];
     if (!s->headless && s->hwnd) {
         if (!RegisterHotKey(s->hwnd, (int)id, fs, vk)) {
             if (had_prev && prev_vk != 0u && RegisterHotKey(s->hwnd, (int)id, prev_fs, prev_vk)) {

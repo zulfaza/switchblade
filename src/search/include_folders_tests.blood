@@ -1,0 +1,375 @@
+/// Tests for configurable included indexing folders (#594): validation, normalization,
+/// `~` expansion, platform separator/case rules, TSV persistence, overlap deduplication,
+/// filesystem walk precedence, and live watcher root/delta handling.
+namespace switchblade
+
+test "normalize_include_folder_on validates POSIX paths, rejects roots/relatives/controls, and keeps backslashes literal" {
+    for p in [Platform.MacOS, Platform.Linux] {
+        assert normalize_include_folder_on("", p) is .None
+        assert normalize_include_folder_on("   ", p) is .None
+        assert normalize_include_folder_on("code", p) is .None
+        assert normalize_include_folder_on("./code", p) is .None
+        assert normalize_include_folder_on("../code", p) is .None
+        assert normalize_include_folder_on("~other", p) is .None
+        assert normalize_include_folder_on("~\\Pictures", p) is .None
+        assert normalize_include_folder_on("~/../etc", p) is .None
+        assert normalize_include_folder_on("~/a/../../etc", p) is .None
+        assert normalize_include_folder_on("/", p) is .None
+        assert normalize_include_folder_on("///", p) is .None
+        assert normalize_include_folder_on("/.", p) is .None
+        assert normalize_include_folder_on("/tmp/..", p) is .None
+        assert normalize_include_folder_on("C:\\Projects", p) is .None
+        assert normalize_include_folder_on("\\\\server\\share", p) is .None
+        assert normalize_include_folder_on("/tmp/a\nb", p) is .None
+        assert normalize_include_folder_on("/tmp/a\tb", p) is .None
+        assert normalize_include_folder_on("/tmp/a\rb", p) is .None
+        assert normalize_include_folder_on("/tmp/a\0b", p) is .None
+        assert normalize_include_folder_on("\t/tmp/a", p) is .None
+        let del = std.text.from_scalar(0x7f)
+        assert normalize_include_folder_on("/tmp/a${del}b", p) is .None
+
+        assert normalize_include_folder_on("~", p) == .Some("~")
+        assert normalize_include_folder_on("~/", p) == .Some("~")
+        assert normalize_include_folder_on("  ~/Pictures/./2026/  ", p) == .Some("~/Pictures/2026")
+        assert normalize_include_folder_on("~/a/b/../c", p) == .Some("~/a/c")
+        assert normalize_include_folder_on("~/a/..", p) == .Some("~")
+        assert normalize_include_folder_on("~/.config/switchblade/", p) == .Some("~/.config/switchblade")
+        assert normalize_include_folder_on("/mnt//work/./sub/../repo/", p) == .Some("/mnt/work/repo")
+        // POSIX backslashes are literal filename bytes (#588).
+        assert normalize_include_folder_on("/tmp/North\\", p) == .Some("/tmp/North\\")
+        assert normalize_include_folder_on("/tmp/a\\b/", p) == .Some("/tmp/a\\b")
+    }
+
+    // 512-byte cap: 512 accepted, 513 rejected.
+    let buf = std.bytes.Bytes.with_capacity(513)
+    buf.push_byte('/')
+    for _: u64 in 0..511 { buf.push_byte('a') }
+    let ok512 = bytes_into_str(buf)
+    assert ok512.len() == 512
+    assert normalize_include_folder_on(ok512, Platform.Linux) is .Some
+    assert normalize_include_folder_on("${ok512}a", Platform.Linux) is .None
+}
+
+test "normalize_include_folder_on validates Windows drive, UNC, and tilde paths" {
+    let w = Platform.Windows
+    assert normalize_include_folder_on("C:\\", w) is .None
+    assert normalize_include_folder_on("c:/", w) is .None
+    assert normalize_include_folder_on("C:\\.", w) is .None
+    assert normalize_include_folder_on("C:\\Projects\\..", w) is .None
+    assert normalize_include_folder_on("C:Projects", w) is .None
+    assert normalize_include_folder_on("\\Projects", w) is .None
+    assert normalize_include_folder_on("/Projects", w) is .None
+    assert normalize_include_folder_on("Projects", w) is .None
+    assert normalize_include_folder_on("C:\\bad:stream", w) is .None
+    assert normalize_include_folder_on("C:\\bad*glob", w) is .None
+    assert normalize_include_folder_on("C:\\bad?glob", w) is .None
+    assert normalize_include_folder_on("\\\\server", w) is .None
+    assert normalize_include_folder_on("\\\\?\\C:\\Projects", w) is .None
+    assert normalize_include_folder_on("\\\\.\\pipe\\x", w) is .None
+    assert normalize_include_folder_on("\\\\server\\share\\..", w) is .None
+    assert normalize_include_folder_on("~\\..\\outside", w) is .None
+    assert normalize_include_folder_on("~/bad:ads", w) is .None
+
+    assert normalize_include_folder_on("c:/Projects/./App/", w) == .Some("C:\\Projects\\App")
+    assert normalize_include_folder_on("D:\\Work\\old\\..\\new\\", w) == .Some("D:\\Work\\new")
+    assert normalize_include_folder_on("~\\Pictures\\2026\\", w) == .Some("~/Pictures/2026")
+    assert normalize_include_folder_on("\\\\server\\share\\", w) == .Some("\\\\server\\share")
+    assert normalize_include_folder_on("//server/share/team/./docs/", w) == .Some("\\\\server\\share\\team\\docs")
+}
+
+test "include folder equality, deduplication, cap, and FI TSV round-trip respect platform rules" {
+    // Unicode simple case folding on macOS and Windows; exact on Linux.
+    assert include_folders_equal("/tmp/Café", "/tmp/café", Platform.MacOS)
+    assert include_folders_equal("C:\\Café", "c:/café", Platform.Windows)
+    assert !include_folders_equal("/tmp/Café", "/tmp/café", Platform.Linux)
+    // Backslash is literal on POSIX, separator on Windows.
+    assert !include_folders_equal("/tmp/a\\b", "/tmp/a/b", Platform.MacOS)
+    assert !include_folders_equal("/tmp/a\\b", "/tmp/a/b", Platform.Linux)
+    assert include_folders_equal("C:\\a\\b", "C:/a/b", Platform.Windows)
+
+    let o = OverrideStore.new()
+    assert OverrideStore.add_include_folder_on(mut o, "~/Pictures/", Platform.MacOS)
+    assert !OverrideStore.add_include_folder_on(mut o, "~/PICTURES", Platform.MacOS)
+    assert OverrideStore.add_include_folder_on(mut o, "~/.config/switchblade", Platform.MacOS)
+    assert !OverrideStore.add_include_folder_on(mut o, "/", Platform.MacOS)
+    assert !OverrideStore.add_include_folder_on(mut o, "relative/dir", Platform.MacOS)
+    assert o.file_include_folders == ["~/Pictures", "~/.config/switchblade"]
+    assert OverrideStore.has_include_folder_on(o, "~/pictures", Platform.MacOS)
+
+    let encoded = OverrideStore.encode_tsv(o)
+    assert encoded.contains("FI\t~/Pictures\n")
+    assert encoded.contains("FI\t~/.config/switchblade\n")
+    let back = OverrideStore.decode_tsv(encoded)
+    assert back.file_include_folders == ["~/Pictures", "~/.config/switchblade"]
+
+    // Removing matches normalized/folded form on macOS.
+    assert OverrideStore.remove_include_folder_on(mut o, "~/pictures/", Platform.MacOS)
+    assert o.file_include_folders == ["~/.config/switchblade"]
+    assert !OverrideStore.remove_include_folder_on(mut o, "~/Pictures", Platform.MacOS)
+
+    // Invalid FI rows in TSV are dropped on decode.
+    let dirty = OverrideStore.decode_tsv("# switchblade-overrides v2\nFI\t/\nFI\trelative\nFI\t~/Pictures\n")
+    assert dirty.file_include_folders == ["~/Pictures"]
+
+    // 64-entry cap.
+    let full = OverrideStore.new()
+    for i: u64 in 0..64 {
+        assert OverrideStore.add_include_folder_on(mut full, "/mnt/d$i", Platform.Linux)
+    }
+    assert !OverrideStore.add_include_folder_on(mut full, "/mnt/d64", Platform.Linux)
+    assert full.file_include_folders.len() == 64
+    assert include_folder_refusal_note(full, "/mnt/d64", Platform.Linux) == "Folder list is full (64 max)"
+}
+
+test "expand_include_folder_on, resolve_include_folders, and effective_watch_roots deduplicate overlaps" {
+    assert expand_include_folder_on("~/Pictures", "", Platform.Linux) is .None
+    assert expand_include_folder_on("~", "/", Platform.Linux) is .None
+    assert expand_include_folder_on("~", "C:\\", Platform.Windows) is .None
+    assert expand_include_folder_on("~/Pictures", "/home/demo/", Platform.Linux) == .Some("/home/demo/Pictures")
+    assert expand_include_folder_on("~", "/home/demo/", Platform.Linux) == .Some("/home/demo")
+
+    let resolved = resolve_include_folders(
+        ["~", "/mnt/work", "/mnt/work/sub", "/mnt/work/Pictures", "~/Pictures", "/mnt/work/"],
+        "/home/demo",
+        Platform.Linux,
+    )
+    assert resolved == ["/mnt/work", "/mnt/work/Pictures", "/home/demo/Pictures"]
+
+    // POSIX backslash sibling is not treated as a child of /mnt/work.
+    let bs = resolve_include_folders(["/mnt/work", "/mnt/work\\sub"], "/home/demo", Platform.Linux)
+    assert bs == ["/mnt/work", "/mnt/work\\sub"]
+
+    // Watch roots: empty when unset or when every extra folder is already covered by home.
+    assert effective_watch_roots("/home/demo", [], [], Platform.Linux).len() == 0
+    assert effective_watch_roots("/home/demo", [], ["~/code", "~"], Platform.Linux).len() == 0
+    // Uncovered folders (outside home, or behind hardcoded skips like Pictures / .config) prepend home.
+    let wr = effective_watch_roots("/home/demo/", [], ["~/code", "~/Pictures", "~/.config/switchblade", "/mnt/work"], Platform.Linux)
+    assert wr == ["/home/demo", "/home/demo/Pictures", "/home/demo/.config/switchblade", "/mnt/work"]
+    // Windows treats AppData and profile-root scoop as uncovered by home.
+    let wwr = effective_watch_roots("C:\\Users\\demo", [], ["~/AppData", "~/scoop", "~/code"], Platform.Windows)
+    assert wwr == ["C:\\Users\\demo", "C:\\Users\\demo/AppData", "C:\\Users\\demo/scoop"]
+    // CLI --root wins unchanged.
+    let cli = effective_watch_roots("/home/demo", ["/tmp/only"], ["/mnt/work"], Platform.Linux)
+    assert cli == ["/tmp/only"]
+}
+
+/// Drive-absolute on Windows even when `TMPDIR` is unset (unlike `idxt_fixture_root`, which falls
+/// back to `/tmp` and would be rejected by Windows include-folder validation).
+priv fn inc_test_root(name: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let tmp = std.sys.temp_dir()
+    let base = tmp[0..path_trimmed_len_on(tmp, std.os.windows())].clone()
+    path_join_child(base, "sb-inc-${name}-${std.sys.Process.pid()}")
+}
+
+/// Platform-aware index membership check: on Windows `normalize_include_folder_on` normalizes `/`
+/// to `\` while `path_join_child` joins children with `/`, so `idx.paths` keys may differ in
+/// separator style from mixed-separator fixture paths.
+priv fn inc_idx_has(idx: SearchIndex, want: str, platform: Platform) -> bool {
+    for e in idx.entries {
+        if e.path.len() > 0 && include_folders_equal(e.path, want, platform) { return true }
+    }
+    false
+}
+
+test "index_files_soa_configured walks included folders additively, deduplicates overlaps, and lets exclusions win" {
+    provide { std.sys.Host } {
+        let plat = Platform.detect()
+        let base = inc_test_root("walk")
+        provide { std.os.Libc } { idxt_reset(base) }
+        defer { let _ = std.sys.Fs.remove_tree(base) ?? () }
+        let home = "$base/home"
+        let ext = "$base/external"
+        idxt_write_files([
+            "$home/Documents/doc.md",
+            "$home/Documents/work/plan.md",
+            "$home/code/app.blood",
+            "$home/code/sub/lib.blood",
+            "$home/Pictures/cat.png",
+            "$home/Pictures/Private/secret.png",
+            "$home/Pictures/temp.log",
+            "$home/Pictures/.hidden.png",
+            "$home/Pictures/node_modules/pkg.js",
+            "$home/.config/switchblade/notes.toml",
+            "$ext/report.pdf",
+            "$ext/nested/keep.txt",
+            "$ext/nested/skip.log",
+            "$ext/blocked/nope.txt",
+            "$base/excluded_root/item.txt",
+            "$base/unlisted/outside.txt",
+        ])
+
+        // Default (empty include_folders) keeps Pictures, .config, and external out.
+        let def = index_files_soa_configured(home, [], 7, 40000, WinEnv {}, FileIgnoreFilter { platform: plat }, [])
+        assert inc_idx_has(def, "$home/Documents/doc.md", plat)
+        assert inc_idx_has(def, "$home/code/app.blood", plat)
+        assert !inc_idx_has(def, "$home/Pictures/cat.png", plat)
+        assert !inc_idx_has(def, "$home/.config/switchblade/notes.toml", plat)
+        assert !inc_idx_has(def, "$ext/report.pdf", plat)
+
+        let filter = FileIgnoreFilter {
+            hidden_paths: ["$home/Pictures/Private", "$ext/blocked", "$base/excluded_root"],
+            patterns: ["*.log"],
+            platform: plat,
+        }
+        let includes: Vec<str> = [
+            "~/Pictures",
+            "~/.config/switchblade",
+            "~/Documents/work",
+            "~/code",
+            "~/code/sub",
+            ext.clone(),
+            "$ext/nested",
+            "$base/excluded_root",
+            "$base/missing",
+            "$ext/report.pdf",
+        ]
+        let idx = index_files_soa_configured(home, [], 7, 40000, WinEnv {}, filter, includes)
+        // Included folders themselves and their allowed descendants are indexed.
+        assert inc_idx_has(idx, "$home/Pictures", plat)
+        assert inc_idx_has(idx, "$home/Pictures/cat.png", plat)
+        assert inc_idx_has(idx, "$home/.config/switchblade", plat)
+        assert inc_idx_has(idx, "$home/.config/switchblade/notes.toml", plat)
+        assert inc_idx_has(idx, ext, plat)
+        assert inc_idx_has(idx, "$ext/report.pdf", plat)
+        assert inc_idx_has(idx, "$ext/nested/keep.txt", plat)
+        assert inc_idx_has(idx, "$home/Documents/work/plan.md", plat)
+        assert inc_idx_has(idx, "$home/code/app.blood", plat)
+        assert inc_idx_has(idx, "$home/code/sub/lib.blood", plat)
+        // Exclusions (X and FG), hidden files, hardcoded skip dirs, and unlisted dirs stay out.
+        assert !inc_idx_has(idx, "$home/Pictures/Private", plat)
+        assert !inc_idx_has(idx, "$home/Pictures/Private/secret.png", plat)
+        assert !inc_idx_has(idx, "$home/Pictures/temp.log", plat)
+        assert !inc_idx_has(idx, "$home/Pictures/.hidden.png", plat)
+        assert !inc_idx_has(idx, "$home/Pictures/node_modules/pkg.js", plat)
+        assert !inc_idx_has(idx, "$ext/nested/skip.log", plat)
+        assert !inc_idx_has(idx, "$ext/blocked", plat)
+        assert !inc_idx_has(idx, "$ext/blocked/nope.txt", plat)
+        assert !inc_idx_has(idx, "$base/excluded_root", plat)
+        assert !inc_idx_has(idx, "$base/excluded_root/item.txt", plat)
+        assert !inc_idx_has(idx, "$base/unlisted/outside.txt", plat)
+        // No duplicate slots in the SoA index despite overlapping roots.
+        assert idx.entries.len() == idx.paths.len()
+
+        // Excluding home itself still blocks ~/Pictures (exclusions win) while allowing external folders.
+        let home_ex = FileIgnoreFilter { hidden_paths: [home.clone()], patterns: [], platform: plat }
+        let idx_ext = index_files_soa_configured(home, [], 7, 40000, WinEnv {}, home_ex, ["~/Pictures", ext.clone()])
+        assert !inc_idx_has(idx_ext, "$home/Documents/doc.md", plat)
+        assert !inc_idx_has(idx_ext, "$home/Pictures/cat.png", plat)
+        assert inc_idx_has(idx_ext, "$ext/report.pdf", plat)
+
+        // CLI --root overrides include_folders.
+        let only = index_files_soa_configured(home, ["$home/Documents"], 7, 40000, WinEnv {}, FileIgnoreFilter { platform: plat }, [ext.clone()])
+        assert inc_idx_has(only, "$home/Documents/doc.md", plat)
+        assert !inc_idx_has(only, "$ext/report.pdf", plat)
+    }
+}
+
+test "index_files_soa_configured prioritizes included folders ahead of rest of home and skips symlink roots" {
+    provide { std.sys.Host } {
+        let plat = Platform.detect()
+        let base = inc_test_root("prio")
+        provide { std.os.Libc } { idxt_reset(base) }
+        defer { let _ = std.sys.Fs.remove_tree(base) ?? () }
+        let home = "$base/home"
+        let ext = "$base/ext"
+        idxt_write_files([
+            "$home/Documents/prio.txt",
+            "$home/bulk/b1.txt",
+            "$home/bulk/b2.txt",
+            "$home/bulk/b3.txt",
+            "$home/bulk/b4.txt",
+            "$ext/vip.txt",
+        ])
+        // Depth-1 scan of home adds Documents (1) and bulk (2); prio adds prio.txt (3);
+        // extra adds ext (4) and vip.txt (5) before bulk/* is ever drained.
+        let idx = index_files_soa_configured(home, [], 7, 5, WinEnv {}, FileIgnoreFilter { platform: plat }, [ext.clone()])
+        assert idx.entries.len() == 5
+        assert inc_idx_has(idx, "$home/Documents/prio.txt", plat)
+        assert inc_idx_has(idx, ext, plat)
+        assert inc_idx_has(idx, "$ext/vip.txt", plat)
+        assert !inc_idx_has(idx, "$home/bulk/b1.txt", plat)
+
+        // A symlinked included root is skipped (never followed).
+        if !std.os.windows() {
+            let link = "$base/ext_link"
+            let ln_cmd = std.sys.command("/bin/ln")
+            std.sys.arg(mut ln_cmd, "-s")
+            std.sys.arg(mut ln_cmd, ext)
+            std.sys.arg(mut ln_cmd, link)
+            let _ = std.sys.Process.run_status(ln_cmd)?
+            let sym_idx = index_files_soa_configured(home, [], 7, 40000, WinEnv {}, FileIgnoreFilter { platform: plat }, [link.clone()])
+            assert !inc_idx_has(sym_idx, link, plat)
+            assert !inc_idx_has(sym_idx, "$link/vip.txt", plat)
+        }
+    }
+}
+
+test "apply_delta_tsv_filtered routes included-folder upserts and skips excluded paths" {
+    provide { std.sys.Host } {
+        let plat = Platform.detect()
+        let base = inc_test_root("delta")
+        provide { std.os.Libc } { idxt_reset(base) }
+        defer { let _ = std.sys.Fs.remove_tree(base) ?? () }
+        let home = "$base/home"
+        let ext = "$base/ext"
+        idxt_write_files([
+            "$home/Pictures/ok.png",
+            "$home/Pictures/Private/no.png",
+            "$ext/keep.md",
+            "$ext/drop.log",
+        ])
+        let roots = effective_watch_roots(home, [], ["~/Pictures", ext.clone()], plat)
+        let filter = FileIgnoreFilter {
+            hidden_paths: ["$home/Pictures/Private"],
+            patterns: ["*.log"],
+            platform: plat,
+        }
+        let idx = SearchIndex.from_entries([])
+        let (changed, full) = SearchIndex.apply_delta_tsv_filtered(
+            mut idx,
+            "U\t$home/Pictures/ok.png\nU\t$home/Pictures/Private/no.png\nU\t$ext/keep.md\nU\t$ext/drop.log\n",
+            home,
+            roots,
+            7,
+            filter,
+        )
+        assert changed && !full
+        assert inc_idx_has(idx, "$home/Pictures/ok.png", plat)
+        assert inc_idx_has(idx, "$ext/keep.md", plat)
+        assert !inc_idx_has(idx, "$home/Pictures/Private/no.png", plat)
+        assert !inc_idx_has(idx, "$ext/drop.log", plat)
+    }
+}
+
+test "merge_uncovered_delta_roots adds redirected Windows Known Folders outside the profile" {
+    let home = "C:\\Users\\demo"
+    // Known Folders already under home leave the default single-home root list empty.
+    let inside = merge_uncovered_delta_roots(
+        home,
+        [],
+        ["C:\\Users\\demo\\Documents", "C:\\Users\\demo\\OneDrive\\Desktop", "C:\\Users\\demo\\Downloads"],
+        Platform.Windows,
+    )
+    assert inside.len() == 0
+
+    // Redirected Documents on another drive seeds home and appends D:\Docs once.
+    let redirected = merge_uncovered_delta_roots(
+        home,
+        [],
+        ["C:\\Users\\demo\\Desktop", "D:\\Docs\\", "d:\\docs", "E:\\Downloads"],
+        Platform.Windows,
+    )
+    assert redirected == ["C:\\Users\\demo", "D:\\Docs", "E:\\Downloads"]
+    assert idx_match_root("D:\\Docs\\receipt.txt", redirected, home) == Option<str>.Some("D:\\Docs")
+    assert idx_match_root("C:\\Users\\demo\\note.txt", redirected, home) == Option<str>.Some("C:\\Users\\demo")
+    assert idx_match_root("D:\\Other\\ignored.txt", redirected, home) is .None
+
+    // Existing included-folder roots are preserved without duplicating an already-listed folder.
+    let with_inc = merge_uncovered_delta_roots(
+        home,
+        ["C:\\Users\\demo", "D:\\Docs", "F:\\Work"],
+        ["D:\\Docs", "E:\\Downloads"],
+        Platform.Windows,
+    )
+    assert with_inc == ["C:\\Users\\demo", "D:\\Docs", "F:\\Work", "E:\\Downloads"]
+}

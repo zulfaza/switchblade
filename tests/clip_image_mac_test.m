@@ -6,7 +6,7 @@
 //   xcrun clang -std=c23 -fobjc-arc -O2 -Wall -Wextra -Werror \
 //     -Ilibs/switchblade_host/mac -Ilibs/ui/mac \
 //     -framework Cocoa -framework ImageIO -framework UniformTypeIdentifiers \
-//     -framework Quartz -framework Vision \
+//     -framework Quartz -framework Vision -framework AVFoundation -framework CoreMedia -framework CoreVideo \
 //     tests/clip_image_mac_test.m -o /tmp/clip_image_mac_test && /tmp/clip_image_mac_test
 #include "desktop_internal.h"
 #import <ImageIO/ImageIO.h>
@@ -90,6 +90,8 @@ static FakeImagePasteboard *g_fake_pb = nil;
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #include "desktop_clip_mac.m"
 #include "sys_media_mac.m"
+#include "file_preview_mac.m"
+#include "pdf_text_mac.m"
 #pragma clang diagnostic pop
 
 _Atomic(SwitchbladeDesktop *) g_desktop;
@@ -249,6 +251,65 @@ static bool near_u8(uint8_t a, uint8_t b, int tol) {
     return d >= -tol && d <= tol;
 }
 
+static void write_text_pdf(NSString *path, NSArray<NSString *> *pages, NSString *password) {
+    CGRect box = CGRectMake(0, 0, 300, 200);
+    NSDictionary *info = password ? @{ (__bridge NSString *)kCGPDFContextUserPassword: password,
+                                       (__bridge NSString *)kCGPDFContextOwnerPassword: password } : @{};
+    CGContextRef ctx = CGPDFContextCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], &box, (__bridge CFDictionaryRef)info);
+    assert(ctx != NULL);
+    for (NSString *page in pages) {
+        CGPDFContextBeginPage(ctx, NULL);
+        NSAttributedString *s = [[NSAttributedString alloc] initWithString:page attributes:@{ NSFontAttributeName: [NSFont systemFontOfSize:18] }];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)s);
+        CGContextSetTextPosition(ctx, 20, 100);
+        CTLineDraw(line, ctx);
+        CFRelease(line);
+        CGPDFContextEndPage(ctx);
+    }
+    CGPDFContextClose(ctx);
+    CGContextRelease(ctx);
+}
+
+static void write_page_pdf(NSString *path, NSString *password) {
+    CGRect box = CGRectMake(0, 0, 200, 400);
+    NSDictionary *opts = password ? @{ (__bridge id)kCGPDFContextUserPassword: password, (__bridge id)kCGPDFContextOwnerPassword: password } : @{};
+    CGContextRef ctx = CGPDFContextCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], &box, (__bridge CFDictionaryRef)opts);
+    CGPDFContextBeginPage(ctx, NULL);
+    CGContextSetRGBFillColor(ctx, 1, 0, 0, 1);
+    CGContextFillRect(ctx, CGRectMake(0, 0, 200, 200));
+    CGPDFContextEndPage(ctx);
+    CGPDFContextClose(ctx);
+    CGContextRelease(ctx);
+}
+
+static void write_movie(NSString *path) {
+    AVAssetWriter *w = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:path] fileType:AVFileTypeQuickTimeMovie error:nil];
+    AVAssetWriterInput *in = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:@{
+        AVVideoCodecKey: AVVideoCodecTypeJPEG, AVVideoWidthKey: @320, AVVideoHeightKey: @160,
+    }];
+    AVAssetWriterInputPixelBufferAdaptor *ad = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:in sourcePixelBufferAttributes:nil];
+    [w addInput:in];
+    assert([w startWriting]);
+    [w startSessionAtSourceTime:kCMTimeZero];
+    CVPixelBufferRef px = NULL;
+    assert(CVPixelBufferCreate(NULL, 320, 160, kCVPixelFormatType_32BGRA, NULL, &px) == kCVReturnSuccess);
+    assert([ad appendPixelBuffer:px withPresentationTime:kCMTimeZero]);
+    CVPixelBufferRelease(px);
+    [in markAsFinished];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [w finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    assert(w.status == AVAssetWriterStatusCompleted);
+}
+
+static CGSize preview_size(NSString *path) {
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageRef img = switchblade_file_can_preview(url) ? switchblade_file_preview_image(url, 1536) : NULL;
+    CGSize size = img ? CGSizeMake(CGImageGetWidth(img), CGImageGetHeight(img)) : CGSizeZero;
+    if (img) CGImageRelease(img);
+    return size;
+}
+
 int main(void) {
     @autoreleasepool {
         g_fake_pb = [[FakeImagePasteboard alloc] init];
@@ -405,6 +466,38 @@ int main(void) {
                                               kCGColorSpaceSRGB, 6);
             (void)poll_and_recopy(dir, tiff6, NSPasteboardTypePNG, &w, &h, NULL);
             assert(w == sh && h == sw);
+        }
+
+        // 7. A PDF gives the text of its pages; a locked, missing or folder path gives none.
+        {
+            NSString *open_pdf = [dir stringByAppendingPathComponent:@"open.PDF"];
+            NSString *locked_pdf = [dir stringByAppendingPathComponent:@"locked.pdf"];
+            write_text_pdf(open_pdf, @[ @"Harbor manifest", @"Second sheet" ], nil);
+            write_text_pdf(locked_pdf, @[ @"Harbor manifest" ], @"demo");
+            NSString *text = ocr_sanitize(vision_ocr_file(open_pdf, @" "), SWITCHBLADE_PDF_TEXT_MAX);
+            assert([text isEqualToString:@"Harbor manifest Second sheet"]);
+            assert(ocr_sanitize(text, 6u).length == 6u);
+            assert(vision_ocr_file(locked_pdf, @" ").length == 0);
+            assert(vision_ocr_file([dir stringByAppendingPathComponent:@"none.pdf"], @" ").length == 0);
+            assert(vision_ocr_file(dir, @" ").length == 0);
+        }
+
+        // 8. A preview is the first PDF page or a movie frame; a locked, broken, missing, folder or too large file has none.
+        {
+            NSString *(^at)(NSString *) = ^(NSString *name) { return [dir stringByAppendingPathComponent:name]; };
+            write_page_pdf(at(@"page.pdf"), nil);
+            write_page_pdf(at(@"page-locked.pdf"), @"secret");
+            write_movie(at(@"clip.mov"));
+            assert([@"not a movie" writeToFile:at(@"broken.mov") atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            assert(CGSizeEqualToSize(preview_size(at(@"page.pdf")), CGSizeMake(768, 1536)));
+            assert(CGSizeEqualToSize(preview_size(at(@"clip.mov")), CGSizeMake(320, 160)));
+            for (NSString *name in @[ @"page-locked.pdf", @"broken.mov", @"gone.pdf", @"." ]) {
+                assert(CGSizeEqualToSize(preview_size(at(name)), CGSizeZero));
+            }
+            assert(truncate(at(@"page.pdf").fileSystemRepresentation, FILE_PREVIEW_FILE_MAX + 1) == 0);
+            assert(!switchblade_file_can_preview([NSURL fileURLWithPath:at(@"page.pdf")]));
+            assert(truncate(at(@"clip.mov").fileSystemRepresentation, FILE_PREVIEW_FILE_MAX + 1) == 0);
+            assert(switchblade_file_can_preview([NSURL fileURLWithPath:at(@"clip.mov")]));
         }
 
         [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];

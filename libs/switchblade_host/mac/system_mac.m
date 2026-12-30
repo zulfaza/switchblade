@@ -16,6 +16,29 @@ extern char **environ;
 
 #define SYS_MIC_MAX_CHANNELS 8u
 
+static id observe_power(SwitchbladeDesktop *d, NSNotificationName name, int32_t code) {
+    return [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:name
+                                                                       object:nil
+                                                                        queue:NSOperationQueue.mainQueue
+                                                                   usingBlock:^(NSNotification *_Nonnull note) {
+        (void)note;
+        if (desktop_current() == d) switchblade_desktop_notify_host(d->host, code);
+    }];
+}
+
+void desktop_observe_power(SwitchbladeDesktop *d) {
+    d->ws_wake_obs = observe_power(d, NSWorkspaceDidWakeNotification, SWITCHBLADE_MENU_SYSTEM_WAKE);
+    d->ws_sleep_obs = observe_power(d, NSWorkspaceWillSleepNotification, SWITCHBLADE_MENU_SYSTEM_SLEEP);
+}
+
+void desktop_unobserve_power(SwitchbladeDesktop *d) {
+    NSNotificationCenter *nc = NSWorkspace.sharedWorkspace.notificationCenter;
+    if (d->ws_wake_obs) [nc removeObserver:d->ws_wake_obs];
+    if (d->ws_sleep_obs) [nc removeObserver:d->ws_sleep_obs];
+    d->ws_wake_obs = nil;
+    d->ws_sleep_obs = nil;
+}
+
 static pthread_mutex_t g_sys_mu = PTHREAD_MUTEX_INITIALIZER;
 static IOPMAssertionID g_keep_awake_id = 0;
 static bool g_keep_awake = false;

@@ -157,3 +157,93 @@ priv fn sim_clipboard(trace: str) -> str needs { AppServices, std.sys.Fs, std.sy
     }
     ""
 }
+
+test "source filters use only the latest app after a repeated copy" {
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim } {
+        let st = test_launcher(ViewMode.Clipboard, false)
+        st.demo = true
+        st.clipboard = ClipboardHistory.new()
+        st.clipboard.recording = true
+        let host = HostHandle { raw: 0 }
+        let raw = std.bytes.Bytes.zeroed(64)
+        let buf: [u8] = raw.slice_mut(0, 64)
+        ClipboardSimControl.set_source("org.example.alpha", "Alpha")
+        ClipboardSimControl.push_poll_text("sample")
+        app_poll_clipboard(mut st, host, mut buf)
+        assert ClipboardHistory.filter_by(st.clipboard, "from:alpha", ClipFilter.All).len() == 1
+
+        ClipboardSimControl.set_source("", "Bravo")
+        ClipboardSimControl.push_poll_text("sample")
+        app_poll_clipboard(mut st, host, mut buf)
+        assert st.clipboard.items.len() == 1
+        assert st.clipboard.items[0].src_name == "Bravo"
+        assert ClipboardHistory.filter_by(st.clipboard, "from:bravo", ClipFilter.All).len() == 1
+        assert ClipboardHistory.filter_by(st.clipboard, "from:alpha", ClipFilter.All).len() == 0
+        assert ClipboardHistory.filter_by(st.clipboard, "from:alpha from:bravo", ClipFilter.All).len() == 0
+
+        ClipboardSimControl.set_source("org.example.charlie", "")
+        ClipboardSimControl.push_poll_text("sample")
+        app_poll_clipboard(mut st, host, mut buf)
+        assert ClipboardHistory.filter_by(st.clipboard, "from:charlie", ClipFilter.All).len() == 1
+        assert ClipboardHistory.filter_by(st.clipboard, "from:bravo", ClipFilter.All).len() == 0
+    } }
+}
+
+test "top-level app_handle_key drives simulated Clipboard, Windows, and Clock on a live state" {
+    provide { std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock, ClipboardSimStore, Clipboard.Sim, WindowsSimStore, Windows.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = LauncherState {
+                demo: false,
+                headless: false,
+                home: "",
+                visible: true,
+                idx: SearchIndex.from_entries([]),
+                mode: ViewMode.Windows,
+            }
+            assert st.is_live()
+
+            std.sim.ClockCtrl.set_mono(42_000_000_000)
+            assert std.sys.Clock.now() == 42_000_000_000
+
+            // (1) Windows: ⌘W closes the selected window through Windows.Sim; failure keeps it and toasts.
+            let tsv = "WINS_V1\nWIN\t42\t1001\tcom.apple.Terminal\tTerminal\t/System/Applications/Utilities/Terminal.app\tzsh\t5\t0\nWIN\t43\t1002\tcom.apple.Safari\tSafari\t/Applications/Safari.app\tDocs\t1\t1\n"
+            WindowsSimControl.set_windows_tsv(tsv)
+            windows_refresh(mut st.live.windows, host, st.run_mode(), "", 1000)
+            app_windows_on_ready(mut st, host, 1001)
+            assert st.live.windows.items.len() == 2
+
+            app_handle_key(mut st, mut vs, host, 'w', MOD_CMD, 1_000)
+            let ops = WindowsSimControl.ops()
+            assert ops.len() == 1 && ops[0] == "close:42:1001"
+            assert st.live.windows.items.len() == 1 && st.overlay.toast == "Closed window"
+
+            WindowsSimControl.set_fail_ops(true)
+            app_handle_key(mut st, mut vs, host, 'w', MOD_CMD, 2_000)
+            assert st.live.windows.items.len() == 1 && st.overlay.toast == "Couldn't close window"
+            assert WindowsSimControl.ops().len() == 1
+
+            // (2) CalcHistory: ⌘C writes through Clipboard.Sim without any inline Clipboard.Live hijack.
+            st.mode = ViewMode.CalcHistory
+            st.query = ""
+            st.calc_history.items = [calc_history_item(1000, CalcHistoryEntry { category: "Calculator", expr: "2 + 2", title: "4", copy_text: "4" })]
+            st.calc_history.filtered = [0]
+            st.selected = 0
+            app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 3_000)
+            let writes = ClipboardSimControl.writes()
+            assert writes.len() == 1 && writes[0].tag == "text" && writes[0].value == "4" && !writes[0].secret
+            assert ClipboardSimControl.read_text() == "4" && st.overlay.toast == "Copied 4"
+
+            // SimClock governs app_handle_key Escape -> app_hide on Root.
+            st.mode = ViewMode.Root
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+            assert !st.visible && st.panel.last_hidden_ns == 47_000_000_000
+
+            // (3) Store.None and Notify.None from AppTest succeed cleanly without disk or FFI.
+            assert host_write_config_text("/nonexistent-demo-home", "x.tsv", "hi")
+            assert host_notify_meetings_sync(host, "")
+        }
+    }
+}

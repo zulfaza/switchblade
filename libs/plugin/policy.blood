@@ -240,31 +240,49 @@ priv fn host_matches_pattern(host: str, pattern: str) -> bool {
     host == pattern
 }
 
+/// The `(is_https, authority_start, authority_end)` of an `http://` or `https://` URL made only of
+/// visible ASCII without backslashes.
+priv fn split_web_url(url: str) -> Option<(bool, u64, u64)> {
+    if !has_only_visible_ascii_no_backslash(url) { return .None }
+    let is_https = ascii_eq_ignore_case_at(url, 0, "https://")
+    if !is_https && !ascii_eq_ignore_case_at(url, 0, "http://") { return .None }
+    let start: u64 = if is_https { 8 } else { 7 }
+    let end: u64 = start
+    while end < url.len() {
+        let b: u8 = url.byte(end)
+        if b == '/' || b == '?' || b == '#' { break }
+        end += 1
+    }
+    .Some((is_https, start, end))
+}
+
+/// Longest URL a rendered link may carry.
+priv const WEB_URL_MAX_BYTES: u64 = 2048
+
+/// True when a rendered link may open `url`: a bounded `http://` or `https://` URL with a plain host
+/// and no userinfo (`@`), whitespace, control, non-ASCII, or backslash bytes.
+pub fn web_url_valid(url: str) -> bool {
+    if url.len() > WEB_URL_MAX_BYTES { return false }
+    let (is_https, start, end) = split_web_url(url) ?? return false
+    parse_authority(url, start, end, if is_https { 443 } else { 80 }, false) is .Some(_)
+}
+
+/// How a URL reads on screen: `https://www.example.com/a/` becomes `example.com/a`.
+pub fn link_text(url: str) -> str {
+    let from: u64 = if ascii_eq_ignore_case_at(url, 0, "https://") { 8 } else if ascii_eq_ignore_case_at(url, 0, "http://") { 7 } else { return url.clone() }
+    if ascii_eq_ignore_case_at(url, from, "www.") { from += 4 }
+    let to: u64 = url.len()
+    if to > from && url.byte(to - 1) == '/' { to -= 1 }
+    if to > from { url[from..to].clone() } else { url.clone() }
+}
+
 /// Check whether `url` targets a host permitted by `allowlist`.
 /// Rejects empty strings, whitespace/control/non-ASCII bytes, backslashes, and userinfo (`@`).
 /// Entries starting with `http://` match only `http://` URLs by exact lowercase `host:port`
 /// (default port 80). Other entries match only `https://` URLs (default port 443) and support
 /// single-label wildcards such as `*.example.com` (never `*`, `*.com`, or `a.b.example.com`).
 pub fn url_host_allowed(url: str, allowlist: Vec<str>) -> bool {
-    if !has_only_visible_ascii_no_backslash(url) { return false }
-    let is_https: bool = false
-    let auth_start: u64 = 0
-    if ascii_eq_ignore_case_at(url, 0, "https://") {
-        is_https = true
-        auth_start = 8
-    } else if ascii_eq_ignore_case_at(url, 0, "http://") {
-        is_https = false
-        auth_start = 7
-    } else {
-        return false
-    }
-    let n: u64 = url.len()
-    let auth_end: u64 = auth_start
-    while auth_end < n {
-        let b: u8 = url.byte(auth_end)
-        if b == '/' || b == '?' || b == '#' { break }
-        auth_end += 1
-    }
+    let (is_https, auth_start, auth_end) = split_web_url(url) ?? return false
     let default_port: u16 = if is_https { 443 } else { 80 }
     let (host, port) = parse_authority(url, auth_start, auth_end, default_port, false) ?? return false
 

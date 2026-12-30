@@ -63,9 +63,9 @@ pub fn SkinTone.slug(t: SkinTone) -> str {
 pub fn SkinTone.label(t: SkinTone) -> str {
     match t {
         SkinTone.Light => "Light"
-        SkinTone.MediumLight => "Medium Light"
+        SkinTone.MediumLight => "Medium-Light"
         SkinTone.Medium => "Medium"
-        SkinTone.MediumDark => "Medium Dark"
+        SkinTone.MediumDark => "Medium-Dark"
         SkinTone.Dark => "Dark"
     }
 }
@@ -119,7 +119,7 @@ priv fn EmojiTone.from_pair(first: SkinTone, second: SkinTone) -> EmojiTone {
 }
 
 /// Parse `slug()` output; anything else is no tone name.
-priv fn EmojiTone.from_slug(slug: str) -> Option<EmojiTone> {
+pub fn EmojiTone.from_slug(slug: str) -> Option<EmojiTone> {
     if slug == "none" { return .Some(EmojiTone.Untoned) }
     let parts: Vec<str> = std.text.split(slug, "+")
     let first = SkinTone.from_slug(parts[0]) ?? return .None
@@ -129,20 +129,16 @@ priv fn EmojiTone.from_slug(slug: str) -> Option<EmojiTone> {
     .Some(EmojiTone.from_pair(first, second))
 }
 
-/// Everyone in `tone`; none leaves the emoji untoned.
-pub fn EmojiTone.from_default(tone: Option<SkinTone>) -> EmojiTone {
+/// Everyone in the default tone from Settings.
+pub fn EmojiTone.from_default(tone: EmojiSkinTone) -> EmojiTone {
     match tone {
-        .Some(t) => EmojiTone.Same { tone: t }
-        .None => EmojiTone.Untoned
+        .Default => EmojiTone.Untoned
+        .Light => EmojiTone.Same { tone: SkinTone.Light }
+        .MediumLight => EmojiTone.Same { tone: SkinTone.MediumLight }
+        .Medium => EmojiTone.Same { tone: SkinTone.Medium }
+        .MediumDark => EmojiTone.Same { tone: SkinTone.MediumDark }
+        .Dark => EmojiTone.Same { tone: SkinTone.Dark }
     }
-}
-
-/// The next default tone in either direction; no tone sits between the darkest and the lightest.
-priv fn emoji_default_tone_step(tone: Option<SkinTone>, fwd: bool) -> Option<SkinTone> {
-    let n = SKIN_TONES.len() + 1
-    let at: u64 = for i: u64 in 0..SKIN_TONES.len() { if Option<SkinTone>.Some(SKIN_TONES[i]) == tone { break i + 1 } } else { 0 }
-    let next = (at + (if fwd { 1 } else { n - 1 })) % n
-    if next == 0 { .None } else { .Some(SKIN_TONES[next - 1]) }
 }
 
 /// The next tone of the first person, or of everyone while both match; the darkest goes back to untoned.
@@ -162,13 +158,6 @@ priv fn EmojiTone.next_second(t: EmojiTone) -> EmojiTone {
         EmojiTone.Pair { first, second } => (first, second)
     }
     EmojiTone.from_pair(first, second.next() ?? SkinTone.Light)
-}
-
-/// Every default tone name, in step order.
-priv fn emoji_tone_slugs() -> Vec<str> {
-    let out: Vec<str> = ["none"]
-    for t in SKIN_TONES { out.push(t.slug()) }
-    out
 }
 
 /// Unicode's Emoji_Modifier_Base scalars, without the family, and without the dancers
@@ -192,11 +181,12 @@ priv fn emoji_is_person(c: u32) -> bool {
     (c >= 0x1F466 && c <= 0x1F469) || c == 0x1F9D1 || c == 0x1F9D2
 }
 
-/// Who takes a tone in the untoned `glyph`: nobody in a family, both people in a couple or handshake.
+/// Who takes a tone in the untoned `glyph`: nobody in a family, a toned or text-style emoji, both people
+/// in a couple or handshake.
 priv fn emoji_tone_people(glyph: str) -> EmojiTonePeople {
     if glyph.len() == 0 { return EmojiTonePeople.Nobody }
     let (first, n) = combo_scalar_at(glyph, 0)
-    if !emoji_takes_modifier(first) || emoji_clusters(glyph).len() != 1 { return EmojiTonePeople.Nobody }
+    if !emoji_takes_modifier(first) || emoji_clusters(glyph).len() != 1 || glyph.ends_with(EMOJI_ZWJ) { return EmojiTonePeople.Nobody }
     if glyph == "🫱‍🫲" || first == 0x1F91D || (first >= 0x1F46B && first <= 0x1F46D) || first == 0x1F48F || first == 0x1F491 { return EmojiTonePeople.Two }
     let people: u64 = 0
     let beside_person = false
@@ -204,6 +194,7 @@ priv fn emoji_tone_people(glyph: str) -> EmojiTonePeople {
     let prev_person = emoji_is_person(first)
     while i < glyph.len() {
         let (c, k) = combo_scalar_at(glyph, i)
+        if emoji_is_skin_tone_modifier(c) || c == 0xFE0E { return EmojiTonePeople.Nobody }
         if emoji_is_person(c) {
             people = people + 1
             if prev_person { beside_person = true }
@@ -319,7 +310,7 @@ pub fn EmojiToneStore.on_catalog(store: EmojiToneStore, catalog: Vec<EmojiEntry>
 /// Set the glyph every catalog emoji shows, copies and pastes from the default tone and the choices.
 priv fn emoji_catalog_set_tones(mut catalog: Vec<EmojiEntry>, store: EmojiToneStore, default: EmojiTone) {
     for i: u64 in 0..catalog.len() {
-        if catalog[i].category == EmojiCategory.Combos { continue }
+        if catalog[i].category == EmojiCategory.Combos || emoji_category_is_monochrome(catalog[i].category) { continue }
         catalog[i].shown = emoji_with_tone(catalog[i].glyph, EmojiToneStore.tone_for(store, catalog[i].glyph, default))
     }
 }
@@ -352,13 +343,13 @@ priv fn app_next_emoji_tone(mut st: LauncherState, host: HostHandle, person: Emo
     if person is EmojiTonePerson.Second && !(people is EmojiTonePeople.Two) {
         return app_set_toast(mut st, "$glyph has one person", now_ns)
     }
-    let default = EmojiTone.from_default(st.overrides.emoji_tone)
+    let default = EmojiTone.from_default(st.overrides.emoji_skin_tone)
     let cur = EmojiToneStore.tone_for(st.catalog.emoji_tones, glyph, default)
     let tone = if person is EmojiTonePerson.First { cur.next_first() } else { cur.next_second() }
     let next = st.catalog.emoji_tones.clone()
     EmojiToneStore.put(mut next, glyph, tone, default)
     if !app_commit_emoji_tones(mut st, move next) {
-        return app_set_toast(mut st, "Couldn’t save. Check emoji-tones.tsv.", now_ns)
+        return app_refuse(mut st, "Couldn’t save. Check emoji-tones.tsv.", now_ns)
     }
     let shown = emoji_with_tone(glyph, tone)
     st.catalog.emojis[idx].shown = shown.clone()
@@ -367,19 +358,10 @@ priv fn app_next_emoji_tone(mut st: LauncherState, host: HostHandle, person: Emo
     st.dirty = true
 }
 
-/// Settings › Search › Emoji Skin Tone and `config set` put a new default in the catalog here.
+/// Settings › General › Emoji Skin Tone and `config set` put a new default in the catalog here.
 priv fn app_sync_emoji_tones(mut st: LauncherState) {
-    emoji_catalog_set_tones(mut st.catalog.emojis, st.catalog.emoji_tones, EmojiTone.from_default(st.overrides.emoji_tone))
+    emoji_catalog_set_tones(mut st.catalog.emojis, st.catalog.emoji_tones, EmojiTone.from_default(st.overrides.emoji_skin_tone))
     st.dirty = true
-}
-
-priv fn app_step_emoji_tone(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
-    st.overrides.emoji_tone = emoji_default_tone_step(st.overrides.emoji_tone, forward)
-    save_override_store(st.home, st.overrides)
-    app_sync_emoji_tones(mut st)
-    host_haptic(host, HapticKind.Alignment)
-    let tone = EmojiTone.from_default(st.overrides.emoji_tone)
-    app_set_toast(mut st, "${emoji_with_tone("👋", tone)} Default skin tone: ${tone.label()}", now_ns)
 }
 
 /// The saved tone choices, or an empty store before `emoji-tones.tsv` exists.

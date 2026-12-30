@@ -1701,6 +1701,54 @@ static bool sb_app_paths_skip_exe(const wchar_t *base) {
     return false;
 }
 
+// Normalize and validate an App Paths (Default) value into an existing local .exe path.
+// Windows allows (Default) to omit the .exe suffix; append it only when the final path
+// component has no extension, and reject non-.exe targets, directories, ADS, and "..".
+static bool sb_resolve_app_paths_exe(const wchar_t *raw, wchar_t *out, size_t cap) {
+    if (!raw || !out || cap == 0u) return false;
+    out[0] = 0;
+    size_t rl = wcslen(raw);
+    if (rl == 0u || rl >= cap) return false;
+    memcpy(out, raw, (rl + 1u) * sizeof(wchar_t));
+
+    sb_trim_w(out);
+    size_t el = wcslen(out);
+    if (el >= 2u && out[0] == L'"' && out[el - 1u] == L'"') {
+        memmove(out, out + 1, (el - 2u) * sizeof(wchar_t));
+        out[el - 2u] = 0;
+        sb_trim_w(out);
+    }
+    sb_normalize_slashes(out);
+    if (!sb_is_drive_abs_w(out) || wcschr(out + 2, L':') != NULL) goto fail;
+
+    for (const wchar_t *p = out + 3; *p; ) {
+        const wchar_t *sep = wcschr(p, L'\\');
+        size_t slen = sep ? (size_t)(sep - p) : wcslen(p);
+        if (slen == 2u && p[0] == L'.' && p[1] == L'.') goto fail;
+        if (!sep) break;
+        p = sep + 1;
+    }
+
+    const wchar_t *base = sb_base_w(out);
+    if (!base[0]) goto fail;
+    if (!sb_ends_i(out, L".exe")) {
+        if (wcschr(base, L'.') != NULL) goto fail;
+        el = wcslen(out);
+        if (el + 4u >= cap) goto fail;
+        memcpy(out + el, L".exe", 5u * sizeof(wchar_t));
+    } else if (wcslen(base) <= 4u) {
+        goto fail;
+    }
+
+    if (sb_contains_i(out, L"\\WindowsApps\\")) goto fail;
+    if (!sb_path_exists_w(out) || sb_path_isdir_w(out)) goto fail;
+    return true;
+
+fail:
+    out[0] = 0;
+    return false;
+}
+
 static void sb_scan_app_paths_hive(SbU8 *b, HKEY root, const SbRunSet *run, SbScanSeen *seen, size_t *found) {
     HKEY hk = NULL;
     if (RegOpenKeyExW(root, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths",
@@ -1712,21 +1760,12 @@ static void sb_scan_app_paths_hive(SbU8 *b, HKEY root, const SbRunSet *run, SbSc
         if (!sb_ends_i(sub, L".exe") || sb_app_paths_skip_exe(sub)) continue;
         HKEY child = NULL;
         if (RegOpenKeyExW(hk, sub, 0, KEY_READ, &child) != ERROR_SUCCESS || !child) continue;
-        wchar_t exe[SB_WPATH] = {0};
-        bool ok = sb_reg_sz(child, NULL, exe, SB_WPATH);
+        wchar_t raw[SB_WPATH] = {0};
+        bool ok = sb_reg_sz(child, NULL, raw, SB_WPATH);
         RegCloseKey(child);
         if (!ok) continue;
-        sb_trim_w(exe);
-        size_t el = wcslen(exe);
-        if (el >= 2u && exe[0] == L'"' && exe[el - 1u] == L'"') {
-            memmove(exe, exe + 1, (el - 2u) * sizeof(wchar_t));
-            exe[el - 2u] = 0;
-            sb_trim_w(exe);
-        }
-        sb_normalize_slashes(exe);
-        if (!sb_is_drive_abs_w(exe) || !sb_ends_i(exe, L".exe")) continue;
-        if (sb_contains_i(exe, L"\\WindowsApps\\")) continue;
-        if (!sb_path_exists_w(exe) || sb_path_isdir_w(exe)) continue;
+        wchar_t exe[SB_WPATH] = {0};
+        if (!sb_resolve_app_paths_exe(raw, exe, SB_WPATH)) continue;
         const wchar_t *base = sb_base_w(exe);
         if (sb_app_paths_skip_exe(base) || sb_link_is_junk(exe, exe, L"")) continue;
         if (sb_wlist_has_i(&seen->targets, exe) || sb_wlist_has_i(&seen->bids, exe)) continue;
@@ -4267,5 +4306,8 @@ bool sb_apps_win_test_hidden_has(HWND h) { return sb_hidden_has(h); }
 bool sb_apps_win_test_hidden_remove(HWND h) { return sb_hidden_remove(h); }
 bool sb_apps_win_test_assoc_key(const wchar_t *file, wchar_t *out, size_t cap, bool *is_dir) {
     return sb_assoc_key_w(file, out, cap, is_dir);
+}
+bool sb_apps_win_test_resolve_app_paths_exe(const wchar_t *raw, wchar_t *out, size_t cap) {
+    return sb_resolve_app_paths_exe(raw, out, cap);
 }
 #endif

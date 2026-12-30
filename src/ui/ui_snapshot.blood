@@ -6,6 +6,7 @@ namespace switchblade
 
 priv const REDACTED_CLIP: str = "<redacted:live-clipboard>"
 priv const REDACTED_CONTACT: str = "<redacted:live-contact>"
+priv const REDACTED_NOTE: str = "<redacted:live-note>"
 
 priv fn root_has_clipboard(st: LauncherState) -> bool {
     (st.mode is ViewMode.Root) && st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Clipboard })
@@ -13,6 +14,10 @@ priv fn root_has_clipboard(st: LauncherState) -> bool {
 
 priv fn root_has_snippet(st: LauncherState) -> bool {
     (st.mode is ViewMode.Root) && st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Snippet })
+}
+
+priv fn root_has_bookmark(st: LauncherState) -> bool {
+    (st.mode is ViewMode.Root) && st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Bookmark })
 }
 
 priv fn root_has_secret(st: LauncherState) -> bool {
@@ -23,11 +28,13 @@ priv fn ui_redacted_query(st: LauncherState, redact: bool) -> str {
     if !redact || st.query.len() == 0 { return st.query.clone() }
     if st.mode is ViewMode.Contacts || root_has_contact(st) {
         REDACTED_CONTACT
+    } else if st.mode is ViewMode.Notes || root_has_note(st) {
+        REDACTED_NOTE
     } else if st.mode is ViewMode.Clipboard || st.mode is ViewMode.Translate || st.mode is ViewMode.Snippets
         || st.mode is ViewMode.Chat || st.mode is ViewMode.Schedule || st.mode is ViewMode.Storage
-        || (st.mode is ViewMode.Plugin && st.live.plugin.grants.sensitive)
+        || (st.mode is ViewMode.Plugin && st.live.plugin.shows_private())
         || root_has_clipboard(st) || root_has_snippet(st) || root_has_secret(st)
-        || root_has_staged_create_event(st) || template_form_open(st) || st.overlay.dev_inspect.open {
+        || root_has_staged_create_event(st) || template_form_open(st) || script_output_open(st) || st.overlay.dev_inspect.open {
         REDACTED_CLIP
     } else {
         st.query.clone()
@@ -204,7 +211,7 @@ priv fn ui_emit_chrome(
         }
         return ()
     }
-    if template_form_open(st) || emoji_combo_editor_open(st) || snip_editor_open(st) || win_layout_editor_open(st) {
+    if template_form_open(st) || script_output_open(st) || emoji_combo_editor_open(st) || snip_editor_open(st) || win_layout_editor_open(st) {
         els.push(UiElement { ref_id: "chrome:back", role: UiRole.Button, label: "Back", shortcut: "Escape", rect: BACK_BTN_RECT })
         return ()
     }
@@ -224,7 +231,10 @@ priv fn ui_emit_chrome(
         let tab_t = app_root_tab_target(st)
         let top_is_ans = st.rows.len() > 0 && row_is_answer(st.rows[0])
         let ask_on = !st.overlay.dev_inspect.open && (tab_t == RootTabTarget.AskStage || tab_t == RootTabTarget.AskSubmit) && !top_is_ans && !st.overlay.actions.open && (st.overlay.card is PanelCard.None) && (st.scope is SearchScope.Root) && should_show_ask_hint(st.query, st.rows.len())
-        let right = if ask_on {
+        let right = if screenshots_is_active(st) {
+            ui_emit_screenshots_view_toggle(st, vs, mut els)
+            screenshots_search_right()
+        } else if ask_on {
             let aw = view_ask_hint_w_for(vs.linux_keys)
             let ar = ui.Rect.new(PANEL_W - SPINE_X - aw, 16.0, aw, 24.0)
             els.push(UiElement { ref_id: "chrome:ask_hint", role: UiRole.Pill, label: "Ask", shortcut: "Tab", rect: ar, interactive_override: Option<bool>.Some(false) })
@@ -301,7 +311,7 @@ priv fn ui_emit_hotkey_recorder(rec: HotkeyRecorderState, redact: bool, pop_r: u
     let lbl = if redact && rec.key.starts_with("snip:") { REDACTED_CLIP } else { rec.title.clone() }
     els.push(UiElement { ref_id: "popover:hotkey", role: UiRole.Popover, label: lbl, subtitle: if rec.note.len() == 0 && rec.chord().len() == 0 { "Press a shortcut" } else { rec.note.clone() }, value: rec.chord(), rect: pop_r, layer: 1 })
     for h in vs.footer_hits {
-        if h.label != "Cancel" && !(h.label == "Replace" && rec.pending is .Some) && !(h.label == rec.remove_label() && rec.can_remove()) { continue }
+        if h.label != "Cancel" && !(h.label == rec.confirm_label() && rec.pending is .Some) && !(h.label == rec.remove_label() && rec.can_remove()) { continue }
         els.push(UiElement { ref_id: "hotkey:${std.text.lower(h.label)}", parent_ref: "popover:hotkey", role: UiRole.Button, label: h.label.clone(), shortcut: h.key.clone(), rect: h.rect, hovered: vs.ptr_in && hit_test_rect(h.rect, 0.0, vs.ptr_x, vs.ptr_y), layer: 1 })
     }
 }
@@ -420,7 +430,7 @@ priv fn build_ui_snapshot(st: LauncherState, vs: LauncherViewState) -> UiSnapsho
     let redact_clip = st.redacts_private()
     let els: Vec<UiElement> = []
     ui_emit_chrome(st, vs, max_scroll, mut els)
-    if template_form_open(st) { ui_emit_template_form(st, redact_clip, vs, mut els) } else { ui_emit_mode_elements(st, vs, redact_clip, crisp_vp, mut els) }
+    if template_form_open(st) { ui_emit_template_form(st, redact_clip, vs, mut els) } else if script_output_open(st) { ui_emit_script_output(st, vs, mut els) } else { ui_emit_mode_elements(st, vs, redact_clip, crisp_vp, mut els) }
     // The mode can already contain a modal (Paste Deck) and a nested preview.
     // Actions and panel cards draw above them and receive input first.
     let overlay_start = els.len()
@@ -452,10 +462,11 @@ priv fn build_ui_snapshot(st: LauncherState, vs: LauncherViewState) -> UiSnapsho
     let advs = ui_measure_runs(vs)
     let warnings: Vec<ui.AuditWarning> = []
     let cfg = ui.AuditConfig {
-        viewport: ui.Rect.new(0.0, 0.0, PANEL_W, if template_form_open(st) { PANEL_H } else { app_target_panel_height(st) }),
+        viewport: ui.Rect.new(0.0, 0.0, PANEL_W, if script_output_open(st) { PANEL_H } else if template_form_open(st) { template_form_height(st.overlay.tpl_form) } else { app_target_panel_height(st) }),
         list_viewport: list_vp,
         crisp_viewport: crisp_vp,
-        scroll_y,
+        // A plugin's detail pane scrolls apart from its list.
+        scroll_y: std.num.max(scroll_y, vs.plugin_pane.y),
         // Row-local clips are hard masks. The only top feather on Storage
         // is an explicit scroll pass, which is absent at rest.
         top_fade_h: if st.mode is ViewMode.Storage { 0.0 } else { SCROLL_FADE_TOP },

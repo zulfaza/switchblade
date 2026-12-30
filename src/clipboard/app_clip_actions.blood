@@ -17,21 +17,23 @@ priv fn app_paste_back_rich(mut st: LauncherState, host: HostHandle, e: ClipEntr
         app_set_toast(mut st, "Pasted $label", now_ns)
     } else if app_ax_primer_if_untrusted(mut st, host, e.text, false) {
         let _ = host_write_clipboard_rich(host, e.text, e.rtf, e.html)
-    } else if host_ax_paste_back_rich(host, e.text, e.rtf, e.html) {
+    } else if host_ax_paste_back_rich(host, RichPaste { text: e.text.clone(), rtf: e.rtf.clone(), html: e.html.clone() }) {
         app_hide(mut st, host)
     } else if host_write_clipboard_rich(host, e.text, e.rtf, e.html) || host_write_clipboard_as(host, e.text, ClipboardWriteKind.Standard) {
         app_set_toast(mut st, "Copied $label", now_ns)
     } else {
-        app_set_toast(mut st, "Couldn’t copy to clipboard", now_ns)
+        app_refuse(mut st, "Couldn’t copy to clipboard", now_ns)
     }
 }
 
-/// Paste clip `ci` into the app Switchblade was summoned over: an image its file, text with its RTF and
-/// HTML when `style` is Rich and it has them, else its plain text. False when an image file is missing.
+/// Paste clip `ci` into the app Switchblade was summoned over: files as files, an image its file, text with its RTF and
+/// HTML when `style` is Rich and it has them, else its plain text. False when a file is missing.
 priv fn app_paste_clip(mut st: LauncherState, host: HostHandle, ci: u64, style: ClipPasteStyle, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     let e = st.clipboard.items[ci].clone()
     if e.kind is ClipKind.Image {
         app_paste_back_image(mut st, host, e.image_path, now_ns)
+    } else if e.kind is ClipKind.File && style is ClipPasteStyle.Rich {
+        app_paste_back_files(mut st, host, e.files, clip_files_label(e), now_ns)
     } else if style is ClipPasteStyle.Rich && clip_has_rich(e) {
         app_paste_back_rich(mut st, host, e, label, now_ns)
         true
@@ -41,22 +43,36 @@ priv fn app_paste_clip(mut st: LauncherState, host: HostHandle, ci: u64, style: 
     }
 }
 
-/// Copy text clip `ci` with its rich flavors when it has them.
-priv fn app_copy_clip_text(st: LauncherState, host: HostHandle, ci: u64) needs { Clipboard } {
+/// Copy clip `ci`: files as files, an image its file, text with its rich flavors when it has them. False
+/// when a file is missing.
+priv fn app_copy_clip(st: LauncherState, host: HostHandle, ci: u64) -> bool needs { Clipboard } {
     let e = st.clipboard.items[ci].clone()
+    if e.kind is ClipKind.Image { return host_write_clipboard_image(host, e.image_path) }
+    if e.kind is ClipKind.File { return Clipboard.write_files(host, e.files) }
     if !(clip_has_rich(e) && host_write_clipboard_rich(host, e.text, e.rtf, e.html)) {
         host_write_clipboard(host, e.text)
+    }
+    true
+}
+
+/// Say why clip `ci` could not be pasted or copied.
+priv fn app_clip_refused(mut st: LauncherState, ci: u64, now_ns: u64) {
+    if st.clipboard.items[ci].kind is ClipKind.File {
+        app_clip_files_refused(mut st, ci, now_ns)
+    } else {
+        app_refuse(mut st, "Image file missing", now_ns)
     }
 }
 
 /// Save as Snippet: open the snippet editor over Clipboard, prefilled from text clip `ci`.
 priv fn app_clip_save_snippet(mut st: LauncherState, ci: u64, now_ns: u64) {
     let e = st.clipboard.items[ci].clone()
-    if (e.kind is ClipKind.Image) || clip_is_blank(e.text) {
-        app_set_toast(mut st, "No text to save as a snippet", now_ns)
+    if !e.kind.is_text() || clip_is_blank(e.text) {
+        app_refuse(mut st, "No text to save as a snippet", now_ns)
     } else {
         ActionsMenuState.close(mut st.overlay.actions)
         SnippetEditorState.open_from_text(mut st.overlay.snip_ed, st.catalog.snippets, e.text)
+        app_snip_editor_check(mut st)
         st.dirty = true
     }
 }
@@ -72,7 +88,7 @@ priv fn app_clip_ask_selected(mut st: LauncherState, mut vs: LauncherViewState, 
 priv fn app_clip_ask_ai(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ci: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let ctx_text = clip_ai_context(st.clipboard.items[ci])
     if ctx_text.len() == 0 {
-        app_set_toast(mut st, "No text to ask about", now_ns)
+        app_refuse(mut st, "No text to ask about", now_ns)
         return ()
     }
     app_ai_cancel_paste(mut st, host)

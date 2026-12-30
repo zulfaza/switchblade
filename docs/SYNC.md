@@ -33,8 +33,9 @@ All paths below are under `~/.config/switchblade`.
 | File | Format | Holds | Reloaded |
 | --- | --- | --- | --- |
 | `quicklinks.tsv` | `keyword\tname\turl\tsymbol\tapp` (symbol and app optional), `-keyword` removals, `#` comments | Your diff over the ten built-in quicklinks | On summon |
-| `snippets.tsv` | `SWITCHBLADE_SNIPPETS_V1` header then `keyword\tname\tsymbol\tcontent` | Text templates | On summon |
+| `snippets.tsv` | `SWITCHBLADE_SNIPPETS_V1` header then `keyword\tname\tsymbol\tcontent`. A line `#@ keyword` above a record can hold `off`, `pinned`, `markdown` and `tags=a,b`, split by tabs; older versions read it as a comment | Text templates, tags, pins and switched-off snippets | On summon |
 | `emoji-combos.tsv` | `SWITCHBLADE_EMOJI_COMBOS_V1` header then `glyphs\tname` | Saved emoji combos | At boot |
+| `window-sizes.tsv` | `SWITCHBLADE_WIN_SIZES_V1` header, `N\t<next id>`, then `Z\tid\tname\twidth\theight\tposition\toffset` | Custom window sizes | At boot |
 | `emoji-favorites.tsv` | `SWITCHBLADE_EMOJI_FAVORITES_V1` header then one escaped glyph per line | Favorite emojis | At boot |
 | `emoji-keywords.tsv` | `SWITCHBLADE_EMOJI_KEYWORDS_V1` header then `glyph\twords` | Your own emoji search keywords | At boot |
 | `emoji-tones.tsv` | `SWITCHBLADE_EMOJI_TONES_V1` header then `glyph\ttone` or `glyph\tfirst+second` | Skin tones chosen per emoji | At boot |
@@ -46,12 +47,14 @@ All paths below are under `~/.config/switchblade`.
 | `extensions/<slug>/*.wasm` | WebAssembly 2.0 module (typically `plugin.wasm`) | `schema = 2` plugin code; sync or reinstall with `switchblade ext install` (see [PLUGINS.md](PLUGINS.md)) | On summon |
 | `providers.d/*.toml` | Extension provider manifests | Pack-provided commands | On summon |
 | `weather.tsv` | One city string | Weather location | At boot |
-| `gif.tsv` | `library\t<folder>` and `max_kb\t<n>` rows, `#` comments | GIF library folder and size target | Each time GIF opens |
+| `gif.tsv` | `library`, `max_kb`, `provider`, `klipy_key` and `giphy_key` rows (name, tab, value), `#` comments | GIF library folder, size target, online provider and **your API keys** | Each time GIF opens |
 | `gifs/` | `.gif` files, or `gifs/*.gif` plus `gifs.tsv` (`file\ttags\tsource`) | The default GIF library (or point `gif.tsv` at a clone of a shared GIF repo) | Each time GIF opens |
 | `overrides.tsv` | `# switchblade-overrides v2` then tagged rows | Settings, pins, aliases, hotkeys, hidden items, extension switches, fallback commands | At boot — **sync with review** |
 
-Two caveats:
+Three caveats:
 
+- `gif.tsv` holds your KLIPY or GIPHY API key in plain text once you set one. Do not sync it then, not
+  even in a private repo; run `switchblade config set gif.klipy_key` on each machine.
 - `snippets.tsv` and `weather.tsv` are the two config files most likely to contain private detail
   (personal signatures, internal URLs, the city you live in). They are safe to sync in a **private**
   repo; review them before pushing to a public one.
@@ -72,17 +75,23 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `N`, `Y` | App icon finish, Thread variant | Yes |
 | `Z` | UI scale | Yes |
 | `Q`, `QW` | Snippet auto-expand (macOS, Windows) | Yes |
+| `QT`, `QD` | Snippet trigger and delay (macOS) | Yes |
+| `QE` | Return action on a snippet | Yes |
+| `QI` | Apps where snippets never expand (macOS) | Yes between Macs |
 | `CT` | `⌘Tab` window switcher | Yes |
 | `HK` | Hyperkey: on, which key, Shift, what a quick tap sends | Yes between Macs (macOS only) |
 | `HV` | Toggle app visibility when pressing its global hotkey again | Yes between Macs (macOS only) |
-| `WG` | Window gaps | Yes |
+| `WG`, `WA`, `WC` | Window gaps, Almost Maximize size, half-window cycling | Yes |
+| `WW`, `WS`, `WP` | Loop through displays, scale a window to the display, stack tiles on portrait displays | Yes |
+| `NP` | Notes folder | Partly — a `~/` path follows you, an absolute one may not exist elsewhere |
 | `AM` | Default AI Command Model (`provider/model[#variant]`) | Yes, if every machine's OpenCode has that provider |
 | `XE` | Switched-off extension packs and commands | Yes |
 | `FB` | Fallback commands, in order | Yes |
 | `S` | Screen-share privacy | Yes |
 | `U` | Auto-updates | Machine-specific (a shared Mac may want this on) |
 | `V`, `CS`, `LP`, `R`, `M`, `E` | Clipboard enabled, clipboard in Root search, link previews, retention, max items, Return action | Yes |
-| `F`, `L`, `T`, `G`, `GM` | Labs toggles (including GIF mode) | Yes |
+| `CL` | The command line may read the clipboard history | Machine-specific (it opens private data) |
+| `F`, `L`, `T`, `G` | Labs toggles | Yes |
 | `W` | Onboarding completed | Machine-specific (a fresh Mac should see the tour) |
 | `CO` | Contacts view opened once (no contact data is stored) | Machine-specific |
 | `P` | Pinned items (`app:`, `cmd:`, `file:`, …) | Partly — paths differ per machine |
@@ -91,9 +100,12 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `H` | Global hotkeys: `mods`, **macOS virtual keycode**, label | macOS-specific, and `app:` paths inside are absolute |
 | `O` | Custom OpenCode server URL | Often private (a Tailscale host, for example) |
 | `I`, `J` | Clipboard-ignored app identifiers and text patterns | Machine-specific |
+| `FI` | Extra folders indexed for file search alongside home (`~/` or absolute, not disk roots) | Partly — `~/` paths are portable; absolute paths differ per machine |
 | `FG` | File-search ignore glob patterns (separate from Clipboard `J` rows) | Yes (unless anchored to an absolute path) |
 | `AF` | Folders added to the app scan (macOS) | Yes for `~/` paths; an absolute path must exist on each Mac |
-| `IT`, `AN`, `SG` | Coloured icon tiles, animations, suggestions for an empty query | Yes |
+| `IT`, `AN`, `SU` | Coloured icon tiles, animations, suggestions for an empty query | Yes |
+| `SG` | Screenshots view shows a grid | Yes |
+| `ET`, `EZ`, `EL` | Default emoji skin tone, grid size, extra keyword language | Yes |
 | `RR`, `EK` | Return to Root time, Escape key action | Yes |
 | `AK` | ASCII input source while the panel is open (macOS) | Yes |
 
@@ -127,11 +139,14 @@ directory — and all of it is off-limits:
 
 | File | Why syncing it is a bad idea |
 | --- | --- |
-| `clipboard.tsv` | Full clipboard history: copied text, tokens, links, code. Password-manager app identifiers are skipped by default, but plenty of secrets are copied outside one |
+| `clipboard.tsv` | Full clipboard history: copied text, tokens, links, code, paths of copied files. Password-manager app identifiers are skipped by default, but plenty of secrets are copied outside one. A Switchblade version without file entries drops the entries of copied files at its next save |
 | `clip-images/` | Screenshots and images captured from the clipboard |
+| `snippet-usage.tsv` | How often and when you used each snippet |
 | `usage.tsv` | Launch frecency **and the search queries you typed** (query affinity) |
 | `weather-cache.tsv` | Cached forecast payload and coordinates |
 | `calc-history.tsv` | Calculator history: what you computed |
+| `notes-window.tsv` | Position of the notes window and the title of the last note |
+| `notes-unsaved.md` | Text that the notes folder refused when Switchblade quit; it becomes a note the next time |
 | `rates-cache.tsv` | Cached currency and crypto rates |
 | `price-cache.tsv` | Last successful equity price for the Price widget |
 | `translator.tsv` | The Translator's last source and target languages, plus optional OpenCode-only flag |
@@ -149,6 +164,9 @@ directory — and all of it is off-limits:
 `switchblade ext remove <slug> --purge` deletes a plugin's `.kv`, `.secrets`, and `.log` files along
 with its directory under `extensions/`.
 
+Your notes are in `notes/` in the same directory by default. To sync them, put the Notes Folder in a
+folder that you sync. See [Notes](NOTES.md).
+
 ### Disposable caches
 
 | Path | Why |
@@ -156,6 +174,7 @@ with its directory under `extensions/`.
 | `~/.cache/switchblade/link-previews/` | Fetched URL preview images and metadata |
 | `~/.cache/switchblade/media-art/` | Now Playing artwork |
 | `~/.cache/switchblade/gif-work/` | Temporary GIF processing directories |
+| `~/.cache/switchblade/gifs/` | Online GIFs that you saw or pasted, at most 100 MiB |
 
 The dev loop can also write `dev-session.tsv` at the root of a custom `SWITCHBLADE_HOME` (or at
 `--dev-session PATH`): a snapshot of the panel's UI state used to survive reloads. It is a dev
@@ -169,6 +188,7 @@ None of these are needed to rebuild a machine; deleting them costs a refetch.
 # Secrets and atomic-write staging files — never commit
 opencode.password
 opencode.password.tmp.*
+gif.tsv
 *.tmp.*
 .DS_Store
 
@@ -241,7 +261,7 @@ the packs contributed; `ctl status` prints counts so a sync that silently droppe
 
 ## Checklist
 
-- [ ] `opencode.password` is gitignored and set per machine.
+- [ ] `opencode.password` and `gif.tsv` are gitignored and set per machine.
 - [ ] `~/.local/share/switchblade` (including `plugin-*.secrets`) and `~/.cache/switchblade` are outside the repo entirely.
 - [ ] `extensions/` and `providers.d/` contain real files, not per-file symlinks.
 - [ ] `scripts/` files are executable in Git (`100755`).

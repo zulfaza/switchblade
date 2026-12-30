@@ -55,12 +55,11 @@ priv fn json_field_i64(obj: std.json.Value, key: str, fallback: i64) -> i64 {
     }
 }
 
-priv fn cmd_log(path: str, kind: str, ms_s: str, msg: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let ms: i64 = std.num.parse_i64(std.text.trim(ms_s)) ?? 0
+priv fn cmd_log(path: str, entry: Entry) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let ts: i64 = std.sys.Clock.wall().ns / 1_000_000_000
-    let kind_json = std.json.encode<str>(kind)
-    let msg_json = std.json.encode<str>(msg)
-    let line = "{\"ts\": $ts, \"kind\": $kind_json, \"ms\": $ms, \"msg\": $msg_json}\n"
+    let kind_json = std.json.encode<str>(entry.kind)
+    let msg_json = std.json.encode<str>(entry.msg)
+    let line = "{\"ts\": $ts, \"kind\": $kind_json, \"ms\": ${entry.ms}, \"msg\": $msg_json}\n"
     let content: str = if std.sys.Fs.exists(path) ?? false {
         std.sys.Fs.read_text(path) ?? ""
     } else {
@@ -165,23 +164,48 @@ priv fn cmd_audit(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
+priv const USAGE: str = """
+usage: scripts/blood-feedback.sh VERB [ARGS]
+
+  log <kind> <ms> <summary>    append a local entry (kind: refusal|slow|bug|ergonomics|run)
+  audit                        summarize local refusal counts, slowest runs, and logged snags
+  clear                        reset .blood/feedback.jsonl
+"""
+
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = std.sys.Env.var_non_empty("SB_ROOT") ?? (std.sys.Fs.resolve(".") ?? ".")
+    let dir = "$root/.blood"
+    let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+    let path = "$dir/feedback.jsonl"
     let args = std.os.args()
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("usage: feedback.blood <log|audit> <path> [kind ms msg]")
-        return 2
-    }
-    let verb = args[0].clone()
-    let path = args[1].clone()
+    let verb = if args.is_empty() { "audit" } else { args[0].clone() }
     if verb == "log" {
-        let kind = if args.len() > 2 { args[2].clone() } else { "note" }
-        let ms_s = if args.len() > 3 { args[3].clone() } else { "0" }
-        let msg = if args.len() > 4 { args[4].clone() } else { "" }
-        cmd_log(path, kind, ms_s, msg)
+        let kind = if args.len() > 1 { args[1].clone() } else { "note" }
+        let ms_s = if args.len() > 2 { args[2].clone() } else { "0" }
+        let ms: i64 = std.num.parse_i64(std.text.trim(ms_s)) ?? 0
+        let msg = if args.len() > 3 { std.text.join(args.slice(3, args.len()), " ") } else { "" }
+        cmd_log(path, Entry { kind, ms, msg })
     } else if verb == "audit" {
+        let non_empty = match (try std.sys.Fs.stat(path)).ok() {
+            .Some(st) => st.kind is std.sys.FileKind.File && st.len > 0,
+            .None => false,
+        }
+        if !non_empty {
+            println("blood-feedback: no local entries yet (.blood/feedback.jsonl).")
+            println("  Log snags with: ./scripts/blood-feedback.sh log refusal|slow|bug|ergonomics <ms> <note>")
+            println("  File issues with: gh issue create -R anomalyco/switchblade --label blood-feedback")
+            return 0
+        }
         cmd_audit(path)
+    } else if verb == "clear" {
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        println("blood-feedback: cleared .blood/feedback.jsonl")
+        0
+    } else if verb == "-h" || verb == "--help" || verb == "help" {
+        println(USAGE)
+        0
     } else {
-        std.sys.Stdio.eprintln("feedback: unknown verb '$verb'")
+        std.sys.Stdio.eprintln(USAGE)
         2
     }
 }

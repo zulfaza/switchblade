@@ -34,6 +34,9 @@ static int             g_dict_ready = 0;
 
 // Stubs for unrelated shell/http symbols.
 bool gui2_linux_shell_is_headless(uint64_t host) { (void)host; return true; }
+uint64_t gui2_linux_shell_set_panel_height(uint64_t host, uint64_t h_pt, bool sync_tx) {
+    (void)host; (void)h_pt; (void)sync_tx; return 1uLL;
+}
 void gui2_linux_shell_post_menu(uint64_t host, int32_t menu_id, int32_t val) {
     (void)host; (void)val;
     if (menu_id == GUI2_MENU_DICT_READY) {

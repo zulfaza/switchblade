@@ -750,11 +750,11 @@ uint64_t switchblade_mac_ctl_call(
     }
     if (!ctl_write_all(fd, (const char *)req, (size_t)req_len) || !ctl_write_all(fd, "\n", 1)) {
         close(fd);
-        return 0;
+        return UINT64_MAX;
     }
     size_t n = ctl_read_line(fd, (char *)out, (size_t)out_cap);
     close(fd);
-    return (uint64_t)n;
+    return n > 0 ? (uint64_t)n : UINT64_MAX;
 }
 
 uint64_t switchblade_mac_stdin_readline(uint8_t *buf, uint64_t cap) {

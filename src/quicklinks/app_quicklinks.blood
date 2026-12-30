@@ -73,7 +73,7 @@ priv fn app_open_quicklink_from_page(
 
 /// Capture the active browser tab and open the focused full-panel New Quicklink form pre-filled with it.
 priv fn app_save_current_page_as_quicklink(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    if st.overlay.ql_editor.editing { return app_set_toast(mut st, "Finish editing this Quicklink first", now_ns) }
+    if st.overlay.ql_editor.editing { return app_refuse(mut st, "Finish editing this Quicklink first", now_ns) }
     app_close_stale_actions(mut st, host)
     let from_mode = st.mode
     let tab = host_read_active_browser_tab(host, st.run_mode())
@@ -85,7 +85,7 @@ priv fn app_save_current_page_as_quicklink(mut st: LauncherState, mut vs: Launch
             }
             QuicklinkEditorState.open_new(mut st.overlay.ql_editor)
             st.overlay.ql_editor.return_mode = from_mode
-            app_set_toast(mut st, "No active browser tab found", now_ns)
+            app_refuse(mut st, "No active browser tab found", now_ns)
             st.dirty = true
         }
     }
@@ -111,7 +111,7 @@ priv fn app_edit_quicklink_from_root(mut st: LauncherState, mut vs: LauncherView
         st.overlay.ql_editor.return_mode = ViewMode.Root
         st.dirty = true
     } else {
-        app_set_toast(mut st, "Quicklink not found", now_ns)
+        app_refuse(mut st, "Quicklink not found", now_ns)
     }
 }
 
@@ -119,12 +119,12 @@ priv fn app_edit_quicklink_from_root(mut st: LauncherState, mut vs: LauncherView
 priv fn app_delete_quicklink(mut st: LauncherState, host: HostHandle, link: Quicklink, now_ns: u64) -> bool needs { Store, Input, std.sys.Fs } {
     let next = quicklinks_delete(st.catalog.quicklinks, link.keyword)
     if !app_commit_quicklinks(mut st, host, move next) {
-        app_set_toast(mut st, "Couldn't save. Check quicklinks.tsv", now_ns)
+        app_refuse(mut st, "Couldn't save. Check quicklinks.tsv", now_ns)
         return false
     }
     let key = quicklink_key(link)
     let forgot = !app_hotkey_missing(st, key) || app_forget_hotkey(mut st, host, key)
-    app_set_toast(mut st, if forgot { "Deleted quicklink \"${link.keyword}\"" } else { "Couldn’t save shortcuts" }, now_ns)
+    if forgot { app_set_toast(mut st, "Deleted quicklink \"${link.keyword}\"", now_ns) } else { app_refuse(mut st, "Couldn’t save shortcuts", now_ns) }
     true
 }
 
@@ -143,7 +143,7 @@ priv fn app_quicklinks_start_new(mut st: LauncherState) {
 }
 
 priv fn app_quicklinks_start_edit(mut st: LauncherState, now_ns: u64) {
-    let link = app_selected_quicklink(st) ?? return app_set_toast(mut st, "No quicklink selected", now_ns)
+    let link = app_selected_quicklink(st) ?? return app_refuse(mut st, "No quicklink selected", now_ns)
     QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, link)
     st.dirty = true
 }
@@ -157,7 +157,7 @@ priv fn quicklink_rename_pair(orig_keyword: str, new_keyword: str) -> Option<(st
 }
 
 /// Move pins, hidden state, aliases, hotkeys, Root fallbacks, and usage after a quicklink keyword rename.
-priv fn app_migrate_quicklink_key(mut st: LauncherState, host: HostHandle, move pair: (str, str)) needs { Store, Input } {
+priv fn app_migrate_item_key(mut st: LauncherState, host: HostHandle, move pair: (str, str)) needs { Store, Input } {
     let pairs: Vec<(str, str)> = [pair]
     let ov_changed = OverrideStore.migrate_legacy_keys(mut st.overrides, pairs)
     let us_changed = UsageStore.migrate_legacy_keys(mut st.catalog.usage, pairs)
@@ -190,7 +190,7 @@ priv fn app_quicklinks_save_editor(mut st: LauncherState, mut vs: LauncherViewSt
             st.dirty = true
             return ()
         }
-        if renamed is .Some(pair) { app_migrate_quicklink_key(mut st, host, move pair) }
+        if renamed is .Some(pair) { app_migrate_item_key(mut st, host, move pair) }
         QuicklinkEditorState.cancel(mut st.overlay.ql_editor)
         let msg = "Saved quicklink \"$saved_kw\""
         if !(ret_mode is ViewMode.Quicklinks) {
@@ -234,7 +234,7 @@ priv fn st_quicklink_launch_cmd(st: LauncherState, url: str, app: str) -> Option
     quicklink_launch_cmd(url, app, st.platform, st.catalog.cat, st_user_home(st))
 }
 
-/// Report the outcome of opening `link` without stealing focus when the default browser took over.
+/// Report the outcome of opening `link` without stealing focus when the default app took over.
 priv fn app_handle_quicklink_open_outcome(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, outcome: OpenUrlWithAppOutcome, link: Quicklink, now_ns: u64) needs { AppServices, std.sys.Clock } {
     match outcome {
         OpenUrlWithAppOutcome.OpenedInApp => ()
@@ -243,8 +243,9 @@ priv fn app_handle_quicklink_open_outcome(mut st: LauncherState, mut vs: Launche
             if raw_app.len() > 0 {
                 let base = quicklink_path_base_any(raw_app)
                 let app_name = if base.len() > 0 { base } else { raw_app.clone() }
-                host_log(mut st.logs, "switchblade: couldn't use ${link.app}; opened in the default browser")
-                app_notify_hud(mut st, host, "Opened in default browser ($app_name unavailable)", AUDIO_TOAST_TTL_MS, now_ns)
+                let fallback = if quicklink_is_http_url(link.url) { "default browser" } else { "default app" }
+                host_log(mut st.logs, "switchblade: couldn't use ${link.app}; opened in the $fallback")
+                app_notify_hud(mut st, host, "Opened in $fallback ($app_name unavailable)", AUDIO_TOAST_TTL_MS, now_ns)
             }
         }
         OpenUrlWithAppOutcome.Failed => {
@@ -254,9 +255,24 @@ priv fn app_handle_quicklink_open_outcome(mut st: LauncherState, mut vs: Launche
     }
 }
 
-/// The browser takes focus on success, even when a preferred browser was unavailable.
+/// The target app takes focus on success, even when a preferred app was unavailable.
 priv fn app_open_quicklink_url(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, url: str, link: Quicklink, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    let outcome = open_url_with_app(url, st_quicklink_launch_cmd(st, url, link.app))
+    if !quicklink_expanded_allowed(link.url, url) {
+        app_handle_quicklink_open_outcome(mut st, mut vs, host, OpenUrlWithAppOutcome.Failed, link, now_ns)
+        return ()
+    }
+    let target = if quicklink_is_path(link.url) {
+        match quicklink_resolve_path(url, st.platform, st_user_home(st)) {
+            .Some(p) => p
+            .None => {
+                app_handle_quicklink_open_outcome(mut st, mut vs, host, OpenUrlWithAppOutcome.Failed, link, now_ns)
+                return ()
+            }
+        }
+    } else {
+        std.text.trim(url).clone()
+    }
+    let outcome = open_url_with_app(target, st_quicklink_launch_cmd(st, target, link.app))
     app_handle_quicklink_open_outcome(mut st, mut vs, host, outcome, link, now_ns)
 }
 

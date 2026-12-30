@@ -1,6 +1,6 @@
 /// The Settings view: a section tab strip under the search field, then the active tab's rows (or every
 /// match while filtering), each with its symbol tile and title on the left spine and its control on the
-/// right: accent swatches, the glass preset, switches, drill-in chevrons and permission status pills.
+/// right: accent swatches, the glass preset, switches, drill-in chevrons and permission states.
 namespace switchblade
 
 /// Accent swatches: 16 pt discs 10 pt apart, the last ending on the right spine; the active one wears
@@ -78,15 +78,59 @@ priv fn view_emit_app_icon_drill(mut vs: LauncherViewState, ry: f32, summary: st
     )
 }
 
-/// Permission status pill on the right spine: readable, not yet asked, or blocked.
-priv fn view_emit_perm_state_pill(mut vs: LauncherViewState, cy: f32, state: PermState, denied_lbl: str, clip: ui.Rect) needs { TextMeasure } {
+/// A compact control inside a 36 pt row: a label, after a status dot when `dot` is set.
+pub struct RowPill {
+    pub label: str
+    pub dot: Option<Signal> = Option<Signal>.None
+    pub ink: Ink = Ink.Text
+}
+
+/// The rect of a `w` pt wide row pill ending at `right` on the row centred at `cy`.
+@budget(max_heap_allocs: 0)
+priv fn row_pill_rect(right: f32, cy: f32, w: f32) -> ui.Rect {
+    ui.Rect { x: right - w, y: cy - ROW_CONTROL_H * 0.5, w, h: ROW_CONTROL_H }
+}
+
+/// Draw row pill `p` in `r`, lit under the pointer, with corners concentric with the row pill around it.
+priv fn view_emit_row_pill(mut vs: LauncherViewState, r: ui.Rect, p: RowPill, clip: ui.Rect) needs { TextMeasure } {
+    let hov = view_track_hover(mut vs, r)
+    let ink = if hov { Ink.Title } else { p.ink }
+    let st = if hov { State.Selected } else { State.Rest }
+    let fill = view_glass_themed(vs.th, if hov { GlassTone.ControlLit } else { GlassTone.ChipActive })
+    let rim = view_glass_themed(vs.th, if hov { GlassTone.ControlLitRim } else { GlassTone.ChipRim })
+    view_box(mut vs, r, clip, RADIUS_ROW_CONTROL, RULE_W, fill, rim)
+    if p.dot is .Some(signal) {
+        let (dot_x, text_r) = header_pill_lead_layout(r, p.label, STATUS_DOT + STATUS_DOT_GAP)
+        view_emit_status_dot(mut vs, dot_x, r.y + r.h * 0.5, signal, clip)
+        view_text(mut vs, text_r, clip, p.label, size: TYPE_CHIP, weight: 1, ink: ink, state: st)
+    } else {
+        view_text(mut vs, r.offset(0.0, (r.h - 20.0) * 0.5).with_h(20.0), clip, p.label, size: TYPE_CHIP, weight: 1, align: 1, ink: ink, state: st)
+    }
+}
+
+/// Status dot diameter, and the gap before its label.
+priv const STATUS_DOT: f32 = 6.0
+priv const STATUS_DOT_GAP: f32 = 6.0
+
+priv fn view_emit_status_dot(mut vs: LauncherViewState, x: f32, cy: f32, signal: Signal, clip: ui.Rect) {
+    // Layer 0, not `LAYER_BASE`: a squircle corner would flatten the disc.
+    view_layer_box(mut vs, ui.Rect { x, y: cy - STATUS_DOT * 0.5, w: STATUS_DOT, h: STATUS_DOT }, clip, 0, STATUS_DOT * 0.5, 0.0, vs.th.signal(signal, State.Rest), ui.Color.clear())
+}
+
+/// Permission status on the right spine. Access that is settled reads as a quiet value; only a state
+/// the user can act on (allow it, or fix a denial) gets a button.
+priv fn view_emit_perm_state(mut vs: LauncherViewState, cy: f32, state: PermState, denied_lbl: str, is_sel: bool, clip: ui.Rect) needs { TextMeasure } {
+    let right = PANEL_W - SPINE_X
     let label = if state is PermState.Denied { denied_lbl.clone() } else { state.label() }
-    let w = header_pill_lead_w(label)
-    let r = ui.Rect { x: PANEL_W - SPINE_X - w, y: cy - HEADER_PILL_H * 0.5, w, h: HEADER_PILL_H }
     match state {
-        PermState.Granted | PermState.Limited => view_emit_header_pill(mut vs, r, HeaderPill { label, lead: PillLead.Dot { signal: Signal.Ok }, ink: Ink.Quiet }, clip)
-        PermState.NotAsked => view_emit_header_pill(mut vs, r, HeaderPill { label, lead: PillLead.Symbol { name: "plus.circle" }, ink: Ink.Text }, clip)
-        PermState.Denied | PermState.Restricted | PermState.Unavailable => view_emit_header_pill(mut vs, r, HeaderPill { label, lead: PillLead.Dot { signal: Signal.Warn }, ink: Ink.Text }, clip)
+        PermState.Granted | PermState.Limited => {
+            let dot_x = snap_half_pt(right - view_text_w(label, TYPE_LABEL, 0) - STATUS_DOT_GAP - STATUS_DOT)
+            view_emit_status_dot(mut vs, dot_x, cy, Signal.Ok, clip)
+            view_emit_settings_value(mut vs, cy, label, is_sel, clip)
+        }
+        PermState.Restricted | PermState.Unavailable => view_emit_settings_value(mut vs, cy, label, is_sel, clip)
+        PermState.NotAsked => view_emit_row_pill(mut vs, row_pill_rect(right, cy, header_pill_width(label, false)), RowPill { label }, clip)
+        PermState.Denied => view_emit_row_pill(mut vs, row_pill_rect(right, cy, header_pill_width(label, true)), RowPill { label, dot: .Some(Signal.Warn) }, clip)
     }
 }
 
@@ -94,6 +138,14 @@ priv fn view_emit_perm_state_pill(mut vs: LauncherViewState, cy: f32, state: Per
 priv fn view_emit_settings_value(mut vs: LauncherViewState, cy: f32, lbl: str, is_sel: bool, clip: ui.Rect) {
     let right = PANEL_W - SPINE_X
     view_ink_text(mut vs, ui.Rect { x: right - 300.0, y: cy - 10.0, w: 300.0, h: 20.0 }, clip, lbl, TYPE_LABEL, 0, 2, if is_sel { Ink.Title } else { Ink.Quiet }, if is_sel { State.Selected } else { State.Rest })
+}
+
+/// Emoji Skin Tone row control: the tone label beside a waving hand preview in that tone.
+priv fn view_emit_skin_tone_value(mut vs: LauncherViewState, cy: f32, tone: EmojiSkinTone, is_sel: bool, clip: ui.Rect) {
+    let icon_r = ui.Rect { x: PANEL_W - SPINE_X - 18.0, y: cy - 9.0, w: 18.0, h: 18.0 }
+    view_emit_icon(mut vs, icon_r, clip, emoji_with_tone("👋", EmojiTone.from_default(tone)), ICON_EMOJI, 0, 15.0, IconTint.Native)
+    let lbl_right = icon_r.x - 8.0
+    view_ink_text(mut vs, ui.Rect { x: lbl_right - 200.0, y: cy - 10.0, w: 200.0, h: 20.0 }, clip, tone.label(), TYPE_LABEL, 0, 2, if is_sel { Ink.Title } else { Ink.Quiet }, if is_sel { State.Selected } else { State.Rest })
 }
 
 /// Where user extension packs live, as the Extensions Folder row shows it.
@@ -116,6 +168,11 @@ priv fn settings_hidden_menus_label(n: u64) -> str {
 /// How many text patterns the clipboard ignore list holds, for the Settings row.
 priv fn settings_ignored_patterns_label(n: u64) -> str {
     if n == 0 { "None" } else if n == 1 { "1 pattern" } else { "$n patterns" }
+}
+
+/// How many extra included indexing folders are configured, for the Settings row.
+priv fn settings_included_folders_label(n: u64) -> str {
+    if n == 0 { "Default" } else if n == 1 { "1 folder" } else { "$n folders" }
 }
 
 /// Glass theme chips: 16 pt discs 8 pt apart, aligned with the accent swatches. Each is a theme's
@@ -195,7 +252,11 @@ priv fn view_emit_settings_row(mut vs: LauncherViewState, s: SettingsSnapshot, r
         SettingRow.NumberFormat => view_emit_settings_value(mut vs, cy, s.number_format, is_sel, clip)
         SettingRow.HotkeyToggleVisibility => view_emit_widget_switch(mut vs, cy, s.hotkey_toggle_visibility, clip)
         SettingRow.WindowGaps => view_emit_settings_value(mut vs, cy, s.window_gaps, is_sel, clip)
-        SettingRow.EmojiSkinTone => view_emit_settings_value(mut vs, cy, s.emoji_skin_tone, is_sel, clip)
+        SettingRow.AlmostMaximizeSize => view_emit_settings_value(mut vs, cy, s.almost_maximize_size, is_sel, clip)
+        SettingRow.WindowCycling => view_emit_settings_value(mut vs, cy, s.window_cycling, is_sel, clip)
+        SettingRow.WindowDisplayWrap => view_emit_widget_switch(mut vs, cy, s.win_tiling.wrap_displays, clip)
+        SettingRow.WindowDisplayScale => view_emit_widget_switch(mut vs, cy, s.win_tiling.scale_to_display, clip)
+        SettingRow.WindowPortraitTiles => view_emit_widget_switch(mut vs, cy, s.win_tiling.portrait_tiles, clip)
         SettingRow.EmojiSize => view_emit_settings_value(mut vs, cy, s.emoji_size, is_sel, clip)
         SettingRow.MenuSearchApps => view_emit_settings_drill(mut vs, cy, settings_ignored_label(s.menu_search.ignored_apps.len()), is_sel, clip)
         SettingRow.MenuSearchHidden => view_emit_settings_drill(mut vs, cy, settings_hidden_menus_label(s.menu_search.hidden.len()), is_sel, clip)
@@ -218,6 +279,10 @@ priv fn view_emit_settings_row(mut vs: LauncherViewState, s: SettingsSnapshot, r
         SettingRow.MenuBarIcon => view_emit_widget_switch(mut vs, cy, s.menu_bar_icon, clip)
         SettingRow.MeetingNotifications => view_emit_widget_switch(mut vs, cy, s.meeting_notifications, clip)
         SettingRow.SnippetsAutoExpand => view_emit_widget_switch(mut vs, cy, s.snippets_auto_expand, clip)
+        SettingRow.SnippetTrigger => view_emit_settings_value(mut vs, cy, s.snippet_expansion.trigger.label(), is_sel, clip)
+        SettingRow.SnippetEnterAction => view_emit_settings_value(mut vs, cy, s.snippet_enter_action, is_sel, clip)
+        SettingRow.SnippetDelay => view_emit_settings_value(mut vs, cy, snippet_delay_label(s.snippet_expansion.delay_ms), is_sel, clip)
+        SettingRow.SnippetExcludedApps => view_emit_settings_drill(mut vs, cy, settings_ignored_label(s.snippet_expansion.excluded_apps.len()), is_sel, clip)
         SettingRow.ClipboardHistory => view_emit_widget_switch(mut vs, cy, s.clip_recording, clip)
         SettingRow.ClipRetention => view_emit_settings_value(mut vs, cy, s.clip_retention, is_sel, clip)
         SettingRow.ClipMaxItems => view_emit_settings_value(mut vs, cy, s.clip_max_items, is_sel, clip)
@@ -226,12 +291,18 @@ priv fn view_emit_settings_row(mut vs: LauncherViewState, s: SettingsSnapshot, r
         SettingRow.ClipIgnoredApps => view_emit_settings_drill(mut vs, cy, settings_ignored_label(s.clip_ignored_n), is_sel, clip)
         SettingRow.ClipIgnoredPatterns => view_emit_settings_drill(mut vs, cy, settings_ignored_patterns_label(s.clip_ignored_patterns_n), is_sel, clip)
         SettingRow.ClipIgnoreSecrets => view_emit_widget_switch(mut vs, cy, s.ignore_secrets, clip)
+        SettingRow.ClipImageText => view_emit_widget_switch(mut vs, cy, s.clip_text.images, clip)
+        SettingRow.ClipFileText => view_emit_widget_switch(mut vs, cy, s.clip_text.files, clip)
+        SettingRow.ClipCliAccess => view_emit_widget_switch(mut vs, cy, s.clip_cli_access, clip)
         SettingRow.LinkPreviews => view_emit_widget_switch(mut vs, cy, s.link_previews, clip)
         SettingRow.ClipInSearch => view_emit_widget_switch(mut vs, cy, s.clip_in_search, clip)
         SettingRow.FilesInSearch => view_emit_widget_switch(mut vs, cy, s.files_in_search, clip)
+        SettingRow.FileIncludeFolders => view_emit_settings_drill(mut vs, cy, settings_included_folders_label(s.file_include_folders_n), is_sel, clip)
         SettingRow.FileIgnorePatterns => view_emit_settings_drill(mut vs, cy, settings_ignored_patterns_label(s.file_ignore_patterns_n), is_sel, clip)
         SettingRow.AppFolders => view_emit_settings_drill(mut vs, cy, app_folders_label(s.app_folders_n), is_sel, clip)
         SettingRow.DefaultCurrency => view_emit_settings_drill(mut vs, cy, s.default_currency, is_sel, clip)
+        SettingRow.EmojiSkinTone => view_emit_skin_tone_value(mut vs, cy, s.emoji_skin_tone, is_sel, clip)
+        SettingRow.NotesFolder => view_emit_settings_drill(mut vs, cy, view_fit_text(notes_folder_label(s.notes_folder), 320.0, TYPE_LABEL, 0), is_sel, clip)
         SettingRow.ExtensionsFolder => view_emit_settings_drill(mut vs, cy, view_fit_text(extensions_folder_label(s.platform), 320.0, TYPE_LABEL, 0), is_sel, clip)
         SettingRow.OpenCodeUrl => {
             let st_lbl = oc_conn_label(s.opencode_conn)
@@ -240,8 +311,7 @@ priv fn view_emit_settings_row(mut vs: LauncherViewState, s: SettingsSnapshot, r
             if st_lbl.len() > 0 {
                 let pw = header_pill_lead_w(st_lbl)
                 let url_w = view_text_w(url_lbl, TYPE_LABEL, 0) + 26.0
-                let pr = ui.Rect { x: right - url_w - pw, y: cy - HEADER_PILL_H * 0.5, w: pw, h: HEADER_PILL_H }
-                view_emit_header_pill(mut vs, pr, HeaderPill { label: st_lbl, lead: PillLead.Dot { signal: oc_conn_signal(s.opencode_conn) }, ink: Ink.Quiet }, clip)
+                view_emit_row_pill(mut vs, row_pill_rect(right - url_w, cy, pw), RowPill { label: st_lbl, dot: .Some(oc_conn_signal(s.opencode_conn)), ink: Ink.Quiet }, clip)
             }
         }
         SettingRow.OpenCodePassword => view_emit_settings_drill(mut vs, cy, oc_password_state_label(s.opencode_password_set), is_sel, clip)
@@ -252,22 +322,19 @@ priv fn view_emit_settings_row(mut vs: LauncherViewState, s: SettingsSnapshot, r
         SettingRow.CheckUpdates => {
             let lbl = if s.update_pill.len() > 0 { s.update_pill.clone() } else { "v$SWITCHBLADE_VERSION · Local" }
             if s.update_ready {
-                let w = header_pill_lead_w(lbl)
-                let r = ui.Rect { x: right - w, y: cy - HEADER_PILL_H * 0.5, w, h: HEADER_PILL_H }
-                view_emit_header_pill(mut vs, r, HeaderPill { label: lbl, lead: PillLead.Dot { signal: Signal.Ok }, ink: Ink.Title }, clip)
+                view_emit_row_pill(mut vs, row_pill_rect(right, cy, header_pill_lead_w(lbl)), RowPill { label: lbl, dot: .Some(Signal.Ok), ink: Ink.Title }, clip)
             } else {
                 view_emit_settings_value(mut vs, cy, lbl, is_sel, clip)
             }
         }
         SettingRow.SendFeedback => view_emit_settings_drill(mut vs, cy, "GitHub", is_sel, clip)
-        SettingRow.Accessibility => view_emit_perm_state_pill(mut vs, cy, if s.ax_trusted { PermState.Granted } else { PermState.Denied }, "Required", clip)
-        SettingRow.Camera => view_emit_perm_state_pill(mut vs, cy, s.cam_perm, "Denied", clip)
-        SettingRow.Calendar => view_emit_perm_state_pill(mut vs, cy, s.cal_perm, "Denied", clip)
-        SettingRow.Contacts => if s.platform.is_windows() { view_emit_settings_value(mut vs, cy, contacts_perm_label(s.contacts_perm, s.platform), is_sel, clip) } else { view_emit_perm_state_pill(mut vs, cy, s.contacts_perm, "Denied", clip) }
+        SettingRow.Accessibility => view_emit_perm_state(mut vs, cy, if s.ax_trusted { PermState.Granted } else { PermState.Denied }, "Required", is_sel, clip)
+        SettingRow.Camera => view_emit_perm_state(mut vs, cy, s.cam_perm, "Denied", is_sel, clip)
+        SettingRow.Calendar => view_emit_perm_state(mut vs, cy, s.cal_perm, "Denied", is_sel, clip)
+        SettingRow.Contacts => if s.platform.is_windows() { view_emit_settings_value(mut vs, cy, contacts_perm_label(s.contacts_perm, s.platform), is_sel, clip) } else { view_emit_perm_state(mut vs, cy, s.contacts_perm, "Denied", is_sel, clip) }
         SettingRow.LabsExpandMotion => view_emit_settings_value(mut vs, cy, if s.labs_expand_spring { "Spring" } else { "Instant" }, is_sel, clip)
         SettingRow.LabsHideRowTypes => view_emit_widget_switch(mut vs, cy, s.labs_hide_row_types, clip)
         SettingRow.LabsInlineGhost => view_emit_widget_switch(mut vs, cy, s.labs_inline_ghost, clip)
-        SettingRow.LabsGifMode => view_emit_widget_switch(mut vs, cy, s.labs_gif_mode, clip)
     }
 }
 
@@ -275,15 +342,15 @@ priv fn view_emit_settings_row(mut vs: LauncherViewState, s: SettingsSnapshot, r
 @budget(max_heap_allocs: 0)
 priv fn settings_enter_label(row: SettingRow) -> str {
     match row {
-        SettingRow.Appearance | SettingRow.Suggestions | SettingRow.EscapeKey | SettingRow.ReturnToRoot | SettingRow.Accent | SettingRow.UiScale | SettingRow.LabsFocusedSearch | SettingRow.Glass | SettingRow.ClipRetention | SettingRow.ClipMaxItems | SettingRow.ClipMaxBytes | SettingRow.ClipEnterAction | SettingRow.LabsExpandMotion | SettingRow.WindowGaps | SettingRow.NumberFormat | SettingRow.EmojiLanguage | SettingRow.EmojiSkinTone | SettingRow.EmojiSize | SettingRow.MenuSearchDepth => "Next"
-        SettingRow.ClipIgnoredApps | SettingRow.ClipIgnoredPatterns | SettingRow.FileIgnorePatterns | SettingRow.AppFolders | SettingRow.MenuSearchApps | SettingRow.MenuSearchHidden => "Edit"
+        SettingRow.Appearance | SettingRow.Suggestions | SettingRow.EscapeKey | SettingRow.ReturnToRoot | SettingRow.Accent | SettingRow.UiScale | SettingRow.LabsFocusedSearch | SettingRow.Glass | SettingRow.ClipRetention | SettingRow.ClipMaxItems | SettingRow.ClipMaxBytes | SettingRow.ClipEnterAction | SettingRow.LabsExpandMotion | SettingRow.WindowGaps | SettingRow.AlmostMaximizeSize | SettingRow.WindowCycling | SettingRow.NumberFormat | SettingRow.EmojiLanguage | SettingRow.EmojiSkinTone | SettingRow.EmojiSize | SettingRow.MenuSearchDepth | SettingRow.SnippetTrigger | SettingRow.SnippetDelay | SettingRow.SnippetEnterAction => "Next"
+        SettingRow.ClipIgnoredApps | SettingRow.ClipIgnoredPatterns | SettingRow.FileIncludeFolders | SettingRow.FileIgnorePatterns | SettingRow.AppFolders | SettingRow.MenuSearchApps | SettingRow.MenuSearchHidden | SettingRow.SnippetExcludedApps => "Edit"
         SettingRow.OpenCodeUrl => "Edit"
         SettingRow.OpenCodePassword | SettingRow.Hyperkey | SettingRow.Applications | SettingRow.Aliases | SettingRow.FallbackCommands => "Edit"
-        SettingRow.DefaultCurrency => "Choose"
+        SettingRow.DefaultCurrency | SettingRow.NotesFolder => "Choose"
         SettingRow.OpenCodeCliHint => "Copy"
         SettingRow.AiCommandsModel => "Edit"
         SettingRow.SummonHotkey => "Change"
-        SettingRow.IconTiles | SettingRow.CmdTabSwitcher | SettingRow.HotkeyToggleVisibility | SettingRow.Animations | SettingRow.AsciiKeyboard | SettingRow.LoginItem | SettingRow.DockIcon | SettingRow.MenuBarIcon | SettingRow.MeetingNotifications | SettingRow.SnippetsAutoExpand | SettingRow.ClipboardHistory | SettingRow.ClipIgnoreSecrets | SettingRow.LinkPreviews | SettingRow.ClipInSearch | SettingRow.FilesInSearch | SettingRow.ScreenShare | SettingRow.GlassKnobs | SettingRow.AutoUpdates | SettingRow.LabsHideRowTypes | SettingRow.LabsInlineGhost | SettingRow.LabsGifMode | SettingRow.MenuSearchApple | SettingRow.MenuSearchDisabled => "Toggle"
+        SettingRow.IconTiles | SettingRow.CmdTabSwitcher | SettingRow.WindowDisplayWrap | SettingRow.WindowDisplayScale | SettingRow.WindowPortraitTiles | SettingRow.HotkeyToggleVisibility | SettingRow.Animations | SettingRow.AsciiKeyboard | SettingRow.LoginItem | SettingRow.DockIcon | SettingRow.MenuBarIcon | SettingRow.MeetingNotifications | SettingRow.SnippetsAutoExpand | SettingRow.ClipboardHistory | SettingRow.ClipIgnoreSecrets | SettingRow.ClipCliAccess | SettingRow.LinkPreviews | SettingRow.ClipImageText | SettingRow.ClipFileText | SettingRow.ClipInSearch | SettingRow.FilesInSearch | SettingRow.ScreenShare | SettingRow.GlassKnobs | SettingRow.AutoUpdates | SettingRow.LabsHideRowTypes | SettingRow.LabsInlineGhost | SettingRow.MenuSearchApple | SettingRow.MenuSearchDisabled => "Toggle"
         SettingRow.CheckUpdates => "Check"
         SettingRow.ExtensionsFolder | SettingRow.AppIcon | SettingRow.ImportLauncher | SettingRow.SendFeedback | SettingRow.Widgets | SettingRow.Accessibility | SettingRow.Camera | SettingRow.Calendar | SettingRow.Contacts => "Open"
     }

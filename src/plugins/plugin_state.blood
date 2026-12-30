@@ -27,9 +27,9 @@ pub struct PluginState {
     pub flat_grid: Vec<plugin.GridItem> = []
     pub form_focus: u64 = 0
     pub form_first: u64 = 0
-    pub detail_scroll: u64 = 0
-    pub detail_line_count: u64 = 0
-    pub detail_visible_lines: u64 = 0
+    /// Detail pane scroll offset in points, and the list item it belongs to (`view_plugin_detail.blood`).
+    pub detail_y: f32 = 0.0
+    pub detail_item: str = ""
     pub pending_confirm: Option<PendingPluginConfirm> = .None
     /// Masked `Secret` field buffers held ONLY in the host; never echoed in `view` or `FieldChange`,
     /// and cleared on submit, suspend, view exit, or close.
@@ -48,6 +48,8 @@ pub struct PluginState {
     pub menu_actions: Vec<(str, str)> = []
     pub last_arg: str = ""
     pub last_query: str = ""
+    pub prefs: Vec<ExtPrefSpec> = []
+    pub prefs_form: Option<PluginPrefsForm> = .None
 }
 
 /// Metadata supplied when launching or spawning a WASM plugin.
@@ -62,6 +64,7 @@ pub struct PluginLaunchMeta {
     pub tint: ExtTint = ExtTint.Accent
     pub no_view: bool = false
     pub arg: str = ""
+    pub prefs: Vec<ExtPrefSpec> = []
 }
 
 /// Private key-value store file path inside `host_data_dir(home)` (flat, no extra mkdir needed).
@@ -265,6 +268,7 @@ priv fn plugin_push_menu_actions(
 /// Build the `⌘K` actions list for `ViewMode.Plugin` and record `(action_id, item_id)` targets.
 priv fn build_plugin_actions(mut ps: PluginState, selected: u64) -> Vec<RowAction> {
     ps.menu_actions.clear()
+    if ps.prefs_form is .Some { return [act_make(RowActionKind.PluginResetPrefs, "Reset Preferences", "trash", "")] }
     let out: Vec<RowAction> = []
     if ps.last_trap is .None && ps.error_msg.len() == 0 {
         match ps.view {
@@ -291,6 +295,7 @@ priv fn build_plugin_actions(mut ps: PluginState, selected: u64) -> Vec<RowActio
         let reload = act_make(RowActionKind.PluginReload, "Reload Plugin", "arrow.clockwise", "⌘R")
         if out.len() > 0 { reload.divider_before = true }
         out.push(reload)
+        if ps.prefs.len() > 0 { out.push(act_ext_prefs()) }
         out.push(act_make(RowActionKind.PluginResetData, "Reset Plugin Data", "trash", ""))
     }
     out
@@ -333,56 +338,9 @@ priv fn plugin_find_action(ps: PluginState, action_id: str, item_id: str) -> Opt
     }
 }
 
-/// Recompute wrapped line counts and clamp (or pin to bottom) `detail_scroll` for a `DetailView`.
-priv fn plugin_sync_detail(mut ps: PluginState, was_detail: bool) {
-    match ps.view {
-        .Detail(dv) => {
-            let prev_max = plugin_detail_max_scroll(ps.detail_line_count, ps.detail_visible_lines)
-            let was_at_bottom = !was_detail || ps.detail_scroll >= prev_max
-            let vis = plugin_detail_visible_lines()
-            let total = plugin_detail_wrap_lines(dv).len()
-            let max_s = plugin_detail_max_scroll(total, vis)
-            ps.detail_line_count = total
-            ps.detail_visible_lines = vis
-            if !was_detail {
-                ps.detail_scroll = if dv.pin_bottom { max_s } else { 0 }
-            } else if dv.pin_bottom && was_at_bottom {
-                ps.detail_scroll = max_s
-            } else {
-                ps.detail_scroll = std.num.min(ps.detail_scroll, max_s)
-            }
-        }
-        _ => {
-            ps.detail_scroll = 0
-            ps.detail_line_count = 0
-            ps.detail_visible_lines = 0
-        }
-    }
-}
-
-/// Scroll `DetailView` by `delta` lines, clamping to `0..=max_scroll`. Returns true when changed.
-priv fn plugin_detail_scroll_by(mut ps: PluginState, delta: i64) -> bool {
-    let vis = if ps.detail_visible_lines > 0 { ps.detail_visible_lines } else { plugin_detail_visible_lines() }
-    let total = if ps.detail_line_count > 0 {
-        ps.detail_line_count
-    } else if ps.view is .Detail(dv) {
-        let n = plugin_detail_wrap_lines(dv).len()
-        ps.detail_line_count = n
-        ps.detail_visible_lines = vis
-        n
-    } else {
-        0
-    }
-    let max_s = plugin_detail_max_scroll(total, vis)
-    let prev = ps.detail_scroll
-    let next = if delta < 0 {
-        let step = (-delta).to_u64()
-        if prev > step { prev - step } else { 0 }
-    } else {
-        std.num.min(max_s, prev + delta.to_u64())
-    }
-    ps.detail_scroll = next
-    next != prev
+/// True when the plugin view can hold private data: by its capabilities, or as the preferences form.
+pub fn PluginState.shows_private(ps: PluginState) -> bool {
+    ps.prefs_form is .Some || plugin_shows_private(ps.grants)
 }
 
 /// Sync host-side `form_values` with a newly rendered `FormView`, keeping in-progress user edits
@@ -473,38 +431,49 @@ priv fn plugin_mask_secret(raw: str) -> str {
 
 /// Deterministic fixture state for `--demo --mode plugin` and snapshot/walker tests.
 priv fn plugin_demo_state() -> PluginState {
+    let actions: Vec<plugin.Action> = [
+        plugin.Action { id: "open", title: "Open Story", icon: "globe" },
+        plugin.Action { id: "copy", title: "Copy Link", icon: "doc.on.doc" },
+    ]
     let items: Vec<plugin.ListItem> = [
-        plugin.ListItem {
-            id: "story-1",
-            title: "Pure-Blood WebAssembly Sandbox",
-            subtitle: "example.org · 142 points",
+        plugin.item("story-1", "A Fuel-Metered WebAssembly Sandbox for Native Launchers",
+            subtitle: "example.org",
             icon: "newspaper",
             tint: "amber",
             keywords: ["wasm", "sandbox"],
-            accessory: "38",
-            detail_md: "Fuel-metered, zero-FFI WebAssembly plugins running natively inside Switchblade.\n\nEach command declares its exact capabilities in switchblade.toml.",
-            actions: [
-                plugin.Action { id: "open", title: "Open Story", icon: "globe" },
-                plugin.Action { id: "copy", title: "Copy Link", icon: "doc.on.doc" },
+            accessory: "744",
+            accessory_icon: "bubble.left",
+            detail: "Plugins run as **WebAssembly** inside Switchblade, with *no webview* and no shared memory. Read the [design notes](https://example.org/design-notes).\n\n## What a plugin declares\n- Its commands and capabilities in `switchblade.toml`\n- The hosts it may contact, one by one",
+            metadata: [
+                plugin.meta("Points", "1,204"),
+                plugin.meta("Author", "ada"),
+                plugin.meta_link("Discussion", "", "https://example.org/item?id=4021"),
+                plugin.meta_tags("Topics", ["wasm", "macos"]),
             ],
-        },
-        plugin.ListItem {
-            id: "story-2",
-            title: "Deterministic UI Snapshots",
-            subtitle: "example.org · 89 points",
+            actions: actions.clone()),
+        plugin.item("story-2", "Deterministic UI Snapshots Without a Window Server",
+            subtitle: "example.org",
             icon: "newspaper",
             tint: "blue",
             keywords: ["ui", "testing"],
-            accessory: "19",
-            detail_md: "Every plugin view renders through native Switchblade chrome with zero custom webviews.",
-            actions: [
-                plugin.Action { id: "open", title: "Open Story", icon: "globe" },
-            ],
-        },
+            accessory: "89",
+            accessory_icon: "bubble.left",
+            detail: "Every plugin view renders through native Switchblade chrome.\n\n```toml\n[capabilities]\nhttp = [\"example.org\"]\n```",
+            metadata: [plugin.meta("Points", "142"), plugin.meta("Author", "grace")],
+            actions: actions.clone()),
+        // How a plugin built before typed metadata still reads.
+        plugin.item("story-3", "The Quiet Craft of Setting Type on Small Screens",
+            subtitle: "318 pts · alan",
+            icon: "newspaper",
+            tint: "amber",
+            accessory: "56 comments",
+            detail: "# The Quiet Craft of Setting Type on Small Screens\n\n- **Author:** alan\n- **Points:** 318\n- **URL:** https://example.org/essays/typography/setting-type-on-small-screens\n",
+            actions: actions),
     ]
     let ps = PluginState {
         slug: "demo-news",
         title: "Demo Plugin",
+        grants: plugin.Grants { open_schemes: ["https://"] },
         version: "0.1.0",
         command: "top",
         symbol: "newspaper",

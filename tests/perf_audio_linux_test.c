@@ -484,14 +484,23 @@ static void test_clip_gen_gate(const char *root) {
            spawns_no_watch, spawns_with_watch);
 }
 
-// ---- 3. #202 Audio read without default input source ----
+static void read_file_str(const char *path, char *out, size_t cap) {
+    out[0] = 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+    size_t n = fread(out, 1, cap - 1, fp);
+    out[n] = 0;
+    fclose(fp);
+}
+
+// ---- 3. #202 / #657 / #658 Audio read, index-zero mapping, and volume unmute ----
 static void test_audio_read(const char *root) {
-    char bin[256], logp[256], script[1536];
+    char bin[256], logp[256], script[2560], logbuf[1024];
     snprintf(bin, sizeof(bin), "%s/abin", root);
     snprintf(logp, sizeof(logp), "%s/pactl.log", root);
     CHECK(mkdir(bin, 0700) == 0);
 
-    snprintf(script, sizeof(script),
+    int sw = snprintf(script, sizeof(script),
              "#!/bin/sh\n"
              "printf '%%s\\n' \"$*\" >> '%s'\n"
              "case \"$1 $2\" in\n"
@@ -507,29 +516,46 @@ static void test_audio_read(const char *root) {
              "    echo 'Volume: front-left: 47841 /  73%% / -8.20 dB' ;;\n"
              "  'get-sink-mute @DEFAULT_SINK@')\n"
              "    echo 'Mute: yes' ;;\n"
+             "  'set-sink-volume @DEFAULT_SINK@')\n"
+             "    [ \"$SB_VOL_FAIL\" = 1 ] && exit 1; exit 0 ;;\n"
              "  'list sinks')\n"
              "    [ \"$SB_NO_DEVS\" = 1 ] && exit 1\n"
-             "    printf 'Sink #42\\n\\tName: alsa_output.usb-dac\\n\\tDescription: USB DAC\\n' ;;\n"
+             "    if [ \"$SB_ZERO_DEVS\" = 1 ]; then\n"
+             "      printf 'Sink #0\\n\\tName: alsa_output.pci-spk\\n\\tDescription: Speakers\\n'\n"
+             "      printf 'Sink #1\\n\\tName: alsa_output.usb-hs\\n\\tDescription: Headset\\n'\n"
+             "      printf 'Sink #4294967294\\n\\tName: alsa_output.max\\n\\tDescription: Max\\n'\n"
+             "      printf 'Sink #4294967295\\n\\tName: alsa_output.bad-max\\n\\tDescription: Bad Max\\n'\n"
+             "      printf 'Sink #abc\\n\\tName: alsa_output.bad-str\\n\\tDescription: Bad Str\\n'\n"
+             "    else\n"
+             "      printf 'Sink #42\\n\\tName: alsa_output.usb-dac\\n\\tDescription: USB DAC\\n'\n"
+             "    fi ;;\n"
              "  'list sources')\n"
              "    [ \"$SB_NO_DEVS\" = 1 ] && exit 1\n"
-             "    printf 'Source #43\\n\\tName: alsa_output.usb-dac.monitor\\n\\tDescription: Monitor\\n'\n"
-             "    [ \"$SB_HAS_MIC\" = 1 ] && printf 'Source #44\\n\\tName: alsa_input.usb-mic\\n\\tDescription: USB Mic\\n'\n"
+             "    if [ \"$SB_ZERO_DEVS\" = 1 ]; then\n"
+             "      printf 'Source #0\\n\\tName: alsa_input.pci-mic\\n\\tDescription: Built-in Mic\\n'\n"
+             "      printf 'Source #1\\n\\tName: alsa_output.pci-spk.monitor\\n\\tDescription: Monitor\\n'\n"
+             "    else\n"
+             "      printf 'Source #43\\n\\tName: alsa_output.usb-dac.monitor\\n\\tDescription: Monitor\\n'\n"
+             "      [ \"$SB_HAS_MIC\" = 1 ] && printf 'Source #44\\n\\tName: alsa_input.usb-mic\\n\\tDescription: USB Mic\\n'\n"
+             "    fi\n"
              "    exit 0 ;;\n"
              "esac\n", logp);
+    CHECK(sw > 0 && (size_t)sw < sizeof(script));
     write_script(bin, "pactl", script);
     setenv("PATH", bin, 1);
 
     uint8_t buf[2048];
 
-    // No default source (exit 1), monitor-only sources: outputs and volume still returned.
+    // No default source (exit 1), monitor-only sources: outputs and volume still returned (wire ID = index + 1).
     setenv("SB_SINK", "alsa_output.usb-dac", 1);
     setenv("SB_SRC_FAIL", "1", 1);
     unsetenv("SB_SINK_FAIL"); unsetenv("SB_SINK_HANG"); unsetenv("SB_SRC_HANG");
     unsetenv("SB_NO_DEVS"); unsetenv("SB_HAS_MIC"); unsetenv("SB_SRC");
+    unsetenv("SB_ZERO_DEVS"); unsetenv("SB_VOL_FAIL");
     uint64_t n = switchblade_mac_audio_read(buf, sizeof(buf));
     CHECK(n > 0);
     buf[n] = 0;
-    CHECK(strcmp((char *)buf, "VOL\t73\t1\t1\nDEV\t42\tout\t1\tusb\tUSB DAC\n") == 0);
+    CHECK(strcmp((char *)buf, "VOL\t73\t1\t1\nDEV\t43\tout\t1\tusb\tUSB DAC\n") == 0);
 
     // @DEFAULT_SOURCE@ alias treated as unset (mic listed with is_def=0).
     unsetenv("SB_SRC_FAIL");
@@ -539,8 +565,8 @@ static void test_audio_read(const char *root) {
     CHECK(n > 0);
     buf[n] = 0;
     CHECK(strstr((char *)buf, "VOL\t73\t1\t1\n") != NULL);
-    CHECK(strstr((char *)buf, "DEV\t42\tout\t1\tusb\tUSB DAC\n") != NULL);
-    CHECK(strstr((char *)buf, "DEV\t44\tin\t0\tusb\tUSB Mic\n") != NULL);
+    CHECK(strstr((char *)buf, "DEV\t43\tout\t1\tusb\tUSB DAC\n") != NULL);
+    CHECK(strstr((char *)buf, "DEV\t45\tin\t0\tusb\tUSB Mic\n") != NULL);
 
     // @DEFAULT_SINK@ alias treated as unset: has_volume=0, skips volume/mute calls, keeps devices.
     setenv("SB_SINK", "@DEFAULT_SINK@", 1);
@@ -550,9 +576,60 @@ static void test_audio_read(const char *root) {
     CHECK(n > 0);
     buf[n] = 0;
     CHECK(strstr((char *)buf, "VOL\t0\t0\t0\n") != NULL);
-    CHECK(strstr((char *)buf, "DEV\t42\tout\t0\tusb\tUSB DAC\n") != NULL);
-    CHECK(strstr((char *)buf, "DEV\t44\tin\t1\tusb\tUSB Mic\n") != NULL);
+    CHECK(strstr((char *)buf, "DEV\t43\tout\t0\tusb\tUSB DAC\n") != NULL);
+    CHECK(strstr((char *)buf, "DEV\t45\tin\t1\tusb\tUSB Mic\n") != NULL);
     CHECK(count_lines(logp) == 4); // get-default-sink, get-default-source, list sinks, list sources
+
+    // #658: index-0 sink/source map to non-zero wire ID 1, UINT32_MAX/malformed indices are skipped,
+    // and switching resolves wire IDs back to the original pactl device names per direction.
+    setenv("SB_ZERO_DEVS", "1", 1);
+    setenv("SB_SINK", "alsa_output.pci-spk", 1);
+    setenv("SB_SRC", "alsa_input.pci-mic", 1);
+    n = switchblade_mac_audio_read(buf, sizeof(buf));
+    CHECK(n > 0);
+    buf[n] = 0;
+    CHECK(strcmp((char *)buf,
+                 "VOL\t73\t1\t1\n"
+                 "DEV\t1\tout\t1\tbuiltin\tSpeakers\n"
+                 "DEV\t2\tout\t0\tusb\tHeadset\n"
+                 "DEV\t4294967295\tout\t0\tbuiltin\tMax\n"
+                 "DEV\t1\tin\t1\tbuiltin\tBuilt-in Mic\n") == 0);
+    CHECK(switchblade_mac_audio_set_default(0, 0) == 0u);
+    CHECK(switchblade_mac_audio_set_default((uint64_t)UINT32_MAX + 1u, 0) == 0u);
+    CHECK(switchblade_mac_audio_set_default(999, 0) == 0u);
+    unlink(logp);
+    CHECK(switchblade_mac_audio_set_default(2, 0) == 1u);
+    for (int i = 0; i < 200 && count_lines(logp) < 1; i++) sleep_ms(5);
+    CHECK(switchblade_mac_audio_set_default(1, 0) == 1u);
+    for (int i = 0; i < 200 && count_lines(logp) < 2; i++) sleep_ms(5);
+    CHECK(switchblade_mac_audio_set_default(1, 1) == 1u);
+    for (int i = 0; i < 200 && count_lines(logp) < 3; i++) sleep_ms(5);
+    read_file_str(logp, logbuf, sizeof(logbuf));
+    CHECK(strcmp(logbuf,
+                 "set-default-sink alsa_output.usb-hs\n"
+                 "set-default-sink alsa_output.pci-spk\n"
+                 "set-default-source alsa_input.pci-mic\n") == 0);
+    unsetenv("SB_ZERO_DEVS");
+
+    // #657: positive volume unmutes after setting level; 0% and failed writes leave mute untouched.
+    unlink(logp);
+    CHECK(switchblade_mac_audio_set_volume(55) == 1u);
+    read_file_str(logp, logbuf, sizeof(logbuf));
+    CHECK(strcmp(logbuf, "set-sink-volume @DEFAULT_SINK@ 55%\nset-sink-mute @DEFAULT_SINK@ 0\n") == 0);
+    unlink(logp);
+    CHECK(switchblade_mac_audio_set_volume(140) == 1u);
+    read_file_str(logp, logbuf, sizeof(logbuf));
+    CHECK(strcmp(logbuf, "set-sink-volume @DEFAULT_SINK@ 100%\nset-sink-mute @DEFAULT_SINK@ 0\n") == 0);
+    unlink(logp);
+    CHECK(switchblade_mac_audio_set_volume(0) == 1u);
+    read_file_str(logp, logbuf, sizeof(logbuf));
+    CHECK(strcmp(logbuf, "set-sink-volume @DEFAULT_SINK@ 0%\n") == 0);
+    setenv("SB_VOL_FAIL", "1", 1);
+    unlink(logp);
+    CHECK(switchblade_mac_audio_set_volume(55) == 0u);
+    read_file_str(logp, logbuf, sizeof(logbuf));
+    CHECK(strcmp(logbuf, "set-sink-volume @DEFAULT_SINK@ 55%\n") == 0);
+    unsetenv("SB_VOL_FAIL");
 
     // Daemon down (both fail, no devices): returns 0.
     setenv("SB_SINK_FAIL", "1", 1);

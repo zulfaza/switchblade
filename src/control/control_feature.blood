@@ -1,0 +1,107 @@
+/// Control operations that act on one feature of the running app. `ControlOp.Feature` routes them here.
+namespace switchblade
+
+/// A reply over 256 KiB would arrive cut.
+priv const CTL_REPLY_MAX: u64 = 250_000
+
+@derive(Eq, Copy)
+pub enum CtlFeature {
+    ExtRun, ExtView, ExtAct, ExtSubmit, ExtBack, ExtClose, ExtRefresh, ExtStatus, ExtMenuBar,
+    ActionsList, ActionsRun,
+    Bindings { kind: BindingKind, verb: BindingVerb },
+    Windows { op: WindowsOp },
+    Emoji { op: EmojiOp },
+    Tool { op: ToolOp },
+    SnippetExpand,
+    Clipboard { op: ClipOp },
+}
+
+priv fn ctl_feature_parse(op: str) -> Option<CtlFeature> {
+    match op {
+        "ext.run" => .Some(.ExtRun)
+        "ext.view" => .Some(.ExtView)
+        "ext.act" => .Some(.ExtAct)
+        "ext.submit" => .Some(.ExtSubmit)
+        "ext.back" => .Some(.ExtBack)
+        "ext.close" => .Some(.ExtClose)
+        "ext.refresh" => .Some(.ExtRefresh)
+        "ext.status" => .Some(.ExtStatus)
+        "ext.menu_bar" => .Some(.ExtMenuBar)
+        "actions.list" => .Some(.ActionsList)
+        "actions.run" => .Some(.ActionsRun)
+        "snippets.expand" => .Some(.SnippetExpand)
+        _ => match ctl_binding_parse(op) {
+            .Some((kind, verb)) => .Some(.Bindings { kind, verb })
+            .None => ctl_feature_parse_group(op)
+        }
+    }
+}
+
+priv fn ctl_feature_parse_group(op: str) -> Option<CtlFeature> {
+    if ctl_windows_parse(op) is .Some(which) { return .Some(.Windows { op: which }) }
+    if ctl_emoji_parse(op) is .Some(which) { return .Some(.Emoji { op: which }) }
+    if ctl_tool_parse(op) is .Some(which) { return .Some(.Tool { op: which }) }
+    if ctl_clip_parse(op) is .Some(which) { return .Some(.Clipboard { op: which }) }
+    .None
+}
+
+/// Whether the request can change something, so nobody may send it again without a check.
+priv fn ctl_req_changes(req: std.json.Value) -> bool {
+    let op = json_str(req, "op")
+    match op {
+        "status" | "inspect" | "screenshot" | "logs.tail" | "commands" | "active_tab" | "search" | "ext.view" | "ext.status"
+            | "calc.eval" | "calc.history" | "windows.displays" | "windows.commands" | "windows.layout_list" | "windows.size_list" => false
+        "ext.menu_bar" => json_u64(req, "press", 0) > 0
+        "emoji.keywords" => json_has(req, "words")
+        "emoji.tone" => json_has(req, "tone")
+        "keep_awake" => json_has(req, "on")
+        "ai_model" | "opencode_url" | "opencode_password" => cli_among(json_str(req, "action"), ["set", "reset", "clear"])
+        _ => !(op.ends_with(".list") || op.ends_with(".get") || op.ends_with(".search") || op.ends_with(".read"))
+    }
+}
+
+priv fn ctl_reply_bounded(move resp: str, req: std.json.Value) -> str {
+    if resp.len() <= CTL_REPLY_MAX { return resp }
+    ctl_err_json(if ctl_req_changes(req) { "the action was done, so do not run it again; only its reply is too large to show" } else { "the reply is too large; ask for fewer rows" })
+}
+
+priv fn ctl_feature_live(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    op: CtlFeature,
+    req: std.json.Value,
+    now_ns: u64,
+) -> str needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    ctl_reply_bounded(match op {
+        .ExtRun => ctl_ext_run(mut st, mut vs, host, req, now_ns)
+        .ExtView => ctl_ext_view(mut st, host, req, now_ns)
+        .ExtAct | .ExtSubmit | .ExtBack => ctl_ext_step(mut st, host, op, req, now_ns)
+        .ExtClose => {
+            let id = json_u64(req, "session", 0)
+            if ext_call_index(st.live.plugin_root, id) is .None {
+                ctl_err_json("session $id is closed")
+            } else {
+                app_ext_call_drop(mut st, host, id)
+                ctl_ok_json("{\"closed\":$id}")
+            }
+        }
+        .ExtRefresh => ctl_ext_refresh(mut st, host, req)
+        .ExtStatus => ctl_ext_status(st, req)
+        .ExtMenuBar => ctl_ext_menu_bar(mut st, mut vs, host, req, now_ns)
+        .ActionsList => ctl_actions_list(mut st, host, req, now_ns)
+        .ActionsRun => ctl_actions_run(mut st, mut vs, host, req, now_ns)
+        .Bindings { kind, verb } => ctl_bindings(mut st, mut vs, host, kind, verb, req, now_ns)
+        .Windows { op: which } => ctl_windows(mut st, mut vs, host, which, req, now_ns)
+        .Emoji { op: which } => ctl_emoji(mut st, host, which, req, now_ns)
+        .Tool { op: which } => ctl_tool(mut st, mut vs, host, which, req, now_ns)
+        .SnippetExpand => match ctl_snippet_expand(mut st, host, req, now_ns) {
+            .Ok(data) => ctl_ok_json(data)
+            .Err(problem) => ctl_err_json(problem)
+        }
+        .Clipboard { op: which } => match ctl_clipboard(mut st, host, which, req, now_ns) {
+            .Ok(data) => ctl_ok_json(data)
+            .Err(problem) => ctl_err_json(problem)
+        }
+    }, req)
+}

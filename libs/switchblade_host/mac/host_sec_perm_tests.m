@@ -87,6 +87,16 @@ static void test_ae_permission_policy(void) {
 
     // Media fallbacks address targets by bundle id to match the preflight check.
     SEC_CHECK([media_music_source(@"com.spotify.client") containsString:@"tell application id \"com.spotify.client\""]);
+    // Compile-check the AppleScript against installed players without executing it. Music ships
+    // with macOS; guard Spotify so missing-app dictionary lookup cannot prompt in headless runs.
+    NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+    SEC_CHECK([ws URLForApplicationWithBundleIdentifier:@"com.apple.Music"] != nil);
+    for (NSString *app_id in @[@"com.apple.Music", @"com.spotify.client"]) {
+        if (![ws URLForApplicationWithBundleIdentifier:app_id]) continue;
+        NSAppleScript *script = [[NSAppleScript alloc] initWithSource:media_music_source(app_id)];
+        NSDictionary *err = nil;
+        SEC_CHECK(script != nil && [script compileAndReturnError:&err] && err == nil);
+    }
     for (NSString *bundle in @[@"com.brave.Browser", @"com.google.Chrome", @"com.apple.Safari"]) {
         bool is_safari = [bundle isEqualToString:@"com.apple.Safari"];
         NSAppleEventDescriptor *event = media_tab_event(bundle, false);
@@ -100,4 +110,16 @@ static void test_ae_permission_policy(void) {
         NSAppleEventDescriptor *name = [media_tab_event(bundle, true) paramDescriptorForKeyword:keyDirectObject];
         SEC_CHECK([name descriptorForKeyword:keyAEKeyData].typeCodeValue == pName);
     }
+}
+
+// Browser tab Apple Event worker concurrency cap (TABS_MAX_INFLIGHT == 4).
+static void test_tabs_inflight_cap(void) {
+    for (uint32_t i = 0; i < TABS_MAX_INFLIGHT; i++) {
+        SEC_CHECK(tabs_try_acquire_inflight() == true);
+    }
+    SEC_CHECK(tabs_try_acquire_inflight() == false);
+    for (uint32_t i = 0; i < TABS_MAX_INFLIGHT; i++) {
+        atomic_fetch_sub(&g_tabs_total_inflight, 1u);
+    }
+    SEC_CHECK(atomic_load(&g_tabs_total_inflight) == 0u);
 }

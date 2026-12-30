@@ -25,6 +25,7 @@
 #define MENU_ITEMS_WALK_DEADLINE_NS (400u * 1000u * 1000u)
 // Delay after handing focus to the target app before pressing (matches the paste-back handoff).
 #define MENU_ITEMS_PRESS_DELAY_MS 70
+#define MENU_ITEMS_PRESS_TIMEOUT_S 2.0f
 
 static char      g_menu_items_buf[MENU_ITEMS_MAX_BYTES];
 static G2TsvSlot g_menu_items_slot = G2_TSV_SLOT_INIT(g_menu_items_buf, true);
@@ -679,6 +680,22 @@ static AXUIElementRef menu_items_resolve_leaf(pid_t pid, NSArray<NSString *> *fi
     return result;
 }
 
+static int32_t menu_items_press_now(pid_t pid, NSString *spec_str) {
+    NSRunningApplication *now = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!now || now.terminated) return SWITCHBLADE_MENU_PRESS_FAILED;
+    if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
+        (void)[now activateWithOptions:0];
+    }
+    AXUIElementRef leaf = menu_items_resolve_leaf(pid, [spec_str componentsSeparatedByString:@"\t"]);
+    if (!leaf) return SWITCHBLADE_MENU_PRESS_FAILED;
+    AXUIElementSetMessagingTimeout(leaf, MENU_ITEMS_PRESS_TIMEOUT_S);
+    AXError err = AXUIElementPerformAction(leaf, kAXPressAction);
+    CFRelease(leaf);
+    if (err == kAXErrorSuccess) return SWITCHBLADE_MENU_PRESS_DONE;
+    // An item that opens a modal dialog blocks its app, so the press runs but the answer does not come.
+    return err == kAXErrorCannotComplete ? SWITCHBLADE_MENU_PRESS_UNANSWERED : SWITCHBLADE_MENU_PRESS_FAILED;
+}
+
 uint64_t switchblade_mac_menu_items_press(uint64_t host, uint64_t pid_u, const uint8_t *spec, uint64_t spec_len) {
     menu_items_ensure_init();
     if (switchblade_desktop_live_host(host) == 0uLL) return 0uLL;
@@ -701,17 +718,7 @@ uint64_t switchblade_mac_menu_items_press(uint64_t host, uint64_t pid_u, const u
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MENU_ITEMS_PRESS_DELAY_MS * NSEC_PER_MSEC)),
         g_menu_press_q, ^{
         @autoreleasepool {
-            NSRunningApplication *now = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-            if (!now || now.terminated) return;
-            if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) {
-                (void)[now activateWithOptions:0];
-            }
-            NSArray<NSString *> *fields = [spec_str componentsSeparatedByString:@"\t"];
-            AXUIElementRef leaf = menu_items_resolve_leaf(pid, fields);
-            if (leaf) {
-                (void)AXUIElementPerformAction(leaf, kAXPressAction);
-                CFRelease(leaf);
-            }
+            switchblade_desktop_notify_b(host, SWITCHBLADE_MENU_MENU_ITEM_PRESSED, menu_items_press_now(pid, spec_str));
         }
     });
     return 1uLL;

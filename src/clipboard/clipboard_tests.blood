@@ -254,6 +254,26 @@ test "relative time and meta label format seconds, minutes, hours, days, and lin
     assert h.items[0].line_count == 3
 }
 
+test "poll decode accepts exact CLIP_MAX_BYTES and rejects oversized reads before UTF-8 tail trim" {
+    assert CLIP_POLL_CAP == CLIP_MAX_BYTES + 5
+    let raw = std.bytes.Bytes.with_capacity(CLIP_POLL_CAP)
+    for _: u64 in 0..CLIP_MAX_BYTES { raw.push_byte('a') }
+    let exact = clip_decode_poll_text(raw.view_of(), CLIP_MAX_BYTES)
+    assert (exact ?? "").len() == CLIP_MAX_BYTES
+    // Trailing invalid byte must not be trimmed back down to CLIP_MAX_BYTES by host_bytes_to_str.
+    raw.push_byte(0xff)
+    assert clip_decode_poll_text(raw.view_of(), CLIP_MAX_BYTES + 1) is .None
+    // Multi-byte UTF-8 scalars past CLIP_MAX_BYTES are also rejected without storing a prefix.
+    let h = clip_test_history()
+    let base = clip_test_repeat_ascii(CLIP_MAX_BYTES)
+    assert !ClipboardHistory.record(mut h, "${base}Z", 10)
+    assert !ClipboardHistory.record(mut h, "${base}é", 20)
+    assert !ClipboardHistory.record(mut h, "${base}😀", 30)
+    assert h.items.len() == 0
+    assert ClipboardHistory.record(mut h, base, 40)
+    assert h.items.len() == 1 && h.items[0].text.len() == CLIP_MAX_BYTES
+}
+
 test "poll cap exceeds record cap and promote + clip_row_for_id preserve identity" {
     assert CLIP_POLL_CAP > CLIP_MAX_BYTES
     let h = ClipboardHistory.demo(1000)
@@ -267,11 +287,10 @@ test "poll cap exceeds record cap and promote + clip_row_for_id preserve identit
     assert clip_row_for_id(h, rows, h.items[2].id) == 0
 }
 
-test "demo fixtures provide nine distinct synthetic developer and rich-link clips with recording off" {
+test "demo fixtures provide distinct synthetic file, developer and rich-link clips with recording off" {
     let h: ClipboardHistory = ClipboardHistory.demo(CLIP_TEST_NOW)
     assert !h.recording
-    assert h.items.len() == 9
-    for i: u64 in 0..9 {
+    for i: u64 in 0..h.items.len() {
         assert h.items[i].preview.len() > 0
         assert h.items[i].preview.len() <= CLIP_PREVIEW_MAX_BYTES
         if i > 0 {
@@ -369,6 +388,7 @@ test "recorded clips carry their kind and the demo fixtures classify as expected
     assert (d.items[6].kind == ClipKind.Code)
     assert (d.items[7].kind == ClipKind.Color)
     assert (d.items[8].kind == ClipKind.Code)
+    assert (d.items[9].kind == ClipKind.File)
 }
 
 test "clip filters compare, label, cycle and map from tab indices" {
@@ -383,7 +403,14 @@ test "clip filters compare, label, cycle and map from tab indices" {
     assert (clip_filter_next(ClipFilter.Pinned) == ClipFilter.Links)
     assert (clip_filter_next(ClipFilter.Links) == ClipFilter.Code)
     assert (clip_filter_next(ClipFilter.Code) == ClipFilter.Images)
-    assert (clip_filter_next(ClipFilter.Images) == ClipFilter.All)
+    let seen = ClipFilter.All
+    for i: u64 in 0..CLIP_FILTER_COUNT {
+        assert clip_filter_from_idx(i) == seen && clip_filter_prev(clip_filter_next(seen)) == seen
+        assert dev_parse_clip_filter(dev_clip_filter_name(seen)) == seen
+        assert i + 1 == CLIP_FILTER_COUNT || clip_chip_rect(i).right() < clip_chip_rect(i + 1).x
+        seen = clip_filter_next(seen)
+    }
+    assert seen == ClipFilter.All
     assert (clip_filter_from_idx(0) == ClipFilter.All)
     assert (clip_filter_from_idx(1) == ClipFilter.Pinned)
     assert (clip_filter_from_idx(2) == ClipFilter.Links)

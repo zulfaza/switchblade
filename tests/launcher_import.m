@@ -60,7 +60,38 @@ static void test_file_paths(uint8_t *buf, size_t cap) {
     assert(mkfifo(fifoPath.fileSystemRepresentation, 0600) == 0);
 
     assert_prefixed(jsonPath.fileSystemRepresentation, 'J', payload, plen, buf, cap);
-    assert_prefixed(rayPath.fileSystemRepresentation, 'J', payload, plen, buf, cap);
+    assert_prefixed(rayPath.fileSystemRepresentation, 'R', payload, plen, buf, cap);
+
+    // Binary .rayconfig bytes (including NUL and 0xff) are preserved verbatim under "R\n".
+    NSString *rayBinPath = [base stringByAppendingPathComponent:@"Backup.RAYCONFIG"];
+    const uint8_t rayBin[] = { 'R', 'A', 'Y', 'C', 'F', 'G', '3', '\n', 0x02u, 0x00u, 0x00u, 0x00u, 0xffu, 0x00u };
+    assert([[NSData dataWithBytes:rayBin length:sizeof(rayBin)] writeToFile:rayBinPath atomically:YES]);
+    assert_prefixed(rayBinPath.fileSystemRepresentation, 'R', rayBin, sizeof(rayBin), buf, cap);
+    unlink(rayBinPath.fileSystemRepresentation);
+
+    // .rayconfig allows up to LAUNCHER_IMPORT_MAX_INPUT_BYTES (8 MiB) and returns a distinct error above it.
+    size_t rayCap = (size_t)LAUNCHER_IMPORT_MAX_INPUT_BYTES + LAUNCHER_IMPORT_PREFIX_BYTES + 16u;
+    uint8_t *rayBuf = (uint8_t *)malloc(rayCap);
+    uint8_t *rayData = (uint8_t *)malloc((size_t)LAUNCHER_IMPORT_MAX_INPUT_BYTES + 1u);
+    assert(rayBuf != NULL && rayData != NULL);
+    memset(rayData, 0x42, (size_t)LAUNCHER_IMPORT_MAX_INPUT_BYTES + 1u);
+    NSString *midRay = [base stringByAppendingPathComponent:@"mid.rayconfig"];
+    NSString *exactRay = [base stringByAppendingPathComponent:@"exact.rayconfig"];
+    NSString *overRay = [base stringByAppendingPathComponent:@"over.rayconfig"];
+    size_t midLen = (size_t)LAUNCHER_IMPORT_MAX_OUT_BYTES + 16u;
+    assert([[NSData dataWithBytesNoCopy:rayData length:midLen freeWhenDone:NO] writeToFile:midRay atomically:YES]);
+    assert([[NSData dataWithBytesNoCopy:rayData length:LAUNCHER_IMPORT_MAX_INPUT_BYTES freeWhenDone:NO] writeToFile:exactRay atomically:YES]);
+    assert([[NSData dataWithBytesNoCopy:rayData length:(size_t)LAUNCHER_IMPORT_MAX_INPUT_BYTES + 1u freeWhenDone:NO] writeToFile:overRay atomically:YES]);
+    assert_prefixed(midRay.fileSystemRepresentation, 'R', rayData, midLen, rayBuf, rayCap);
+    assert_prefixed(exactRay.fileSystemRepresentation, 'R', rayData, LAUNCHER_IMPORT_MAX_INPUT_BYTES, rayBuf, rayCap);
+    assert(launcher_import_read_path(overRay.fileSystemRepresentation, rayBuf, rayCap) == LAUNCHER_IMPORT_ERR_RAYCONFIG_TOO_LARGE);
+    // Caller buffer smaller than the format cap still reports -1.
+    assert(launcher_import_read_path(midRay.fileSystemRepresentation, buf, cap) == -1);
+    unlink(midRay.fileSystemRepresentation);
+    unlink(exactRay.fileSystemRepresentation);
+    unlink(overRay.fileSystemRepresentation);
+    free(rayData);
+    free(rayBuf);
     assert_prefixed(alfPath.fileSystemRepresentation, 'A', bin, sizeof(bin), buf, cap);
     assert_prefixed(zipPath.fileSystemRepresentation, 'A', bin, sizeof(bin), buf, cap);
 

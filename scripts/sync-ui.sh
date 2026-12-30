@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Import a matched engine, controls, kernels and ABI without replacing the launcher hosts.
-# BLOOD2_ROOT=/path/to/blood scripts/sync-ui.sh [REF]
+# BLOOD_ROOT=/path/to/blood scripts/sync-ui.sh [REF]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BLOOD2_ROOT="${BLOOD2_ROOT:-$HOME/code/open-source/blood2}"
+BLOOD_ROOT="${BLOOD_ROOT:-${BLOOD2_ROOT:-}}"
 # UI is pinned independently of the compiler in scripts/toolchain.sh.
 PIN="b486fbebcea9812275b8c372e6f373eb31a5d8ef"
 check=0
@@ -19,13 +19,26 @@ if [[ "$check" == 1 && "$REF" == --upstream ]]; then
     rsync -a "${2%/}/../$name/" "$TMP/pkg/$name/"
   done
 else
-  git -C "$BLOOD2_ROOT" archive "$REF" pkg/ui pkg/abi "${packages[@]/#/pkg/}" | tar -x -C "$TMP"
+  if [[ -z "$BLOOD_ROOT" ]]; then
+    echo "sync-ui: set BLOOD_ROOT to an upstream Blood checkout (or pass --check --upstream DIR)" >&2
+    exit 1
+  fi
+  if [[ ! -d "$BLOOD_ROOT" ]]; then
+    echo "sync-ui: BLOOD_ROOT is not a directory: $BLOOD_ROOT" >&2
+    exit 1
+  fi
+  git -C "$BLOOD_ROOT" archive "$REF" pkg/ui pkg/abi "${packages[@]/#/pkg/}" | tar -x -C "$TMP"
 fi
 UP="$TMP/pkg/ui"
 # Paths in batch globs and fixtures are relative to the importing workspace.
-find "$TMP/pkg" -type f \( -name '*.blood' -o -name '*.m' -o -name '*.h' -o -name '*.inc' -o -name '*.sh' \) \
-  -exec perl -pi -e 's#pkg/(ui|abi)#libs/$1#g; s#Blood\x{20}2#Blood#g' {} +
-perl -pi -e 's#"spark\x6ces"#"terminal.fill"#g' "$UP/audit_tests.blood"
+# shellcheck source=scripts/toolchain.sh
+. "$ROOT/scripts/toolchain.sh"
+if [ ! -x "$BLOOD" ] && [ ! -f "$BLOOD" ]; then
+  echo "sync-ui: missing compiler ($BLOOD). Run ./scripts/install-toolchain.sh." >&2
+  exit 1
+fi
+ensure_std_store
+"$BLOOD" run "$ROOT/tools/sync_ui.blood" -- "$TMP/pkg"
 
 
 # The launcher has its own gui2 Linux host and pins libs/ui/win from upstream pkg/ui/win.

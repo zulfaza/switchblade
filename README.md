@@ -73,7 +73,9 @@ To report a bug or suggest a feature, [open an issue](https://github.com/anomaly
 
 ## Docs
 
+- [Command line](docs/CLI.md)
 - [Deep links](docs/DEEP-LINKS.md)
+- [Notes](docs/NOTES.md)
 - [Extensions](docs/EXTENSIONS.md)
 - [WebAssembly plugins](docs/PLUGINS.md)
 - [Moving from Raycast or Alfred](docs/MIGRATING-FROM-RAYCAST.md)

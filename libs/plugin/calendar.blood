@@ -1,0 +1,267 @@
+/// Read-only calendar and foreground-app contract types with their CBOR codecs.
+namespace plugin
+
+pub const MAX_CALENDAR_IN_FLIGHT: u64 = 4
+pub const MAX_CALENDAR_SPAN_S: i64 = 31_622_400
+pub const MAX_CALENDAR_EVENTS: u32 = 500
+pub const MAX_CALENDAR_FILTER_IDS: u64 = 64
+pub const MAX_CALENDAR_ID_BYTES: u64 = 256
+pub const MAX_SELECTION_BYTES: u64 = 65_536
+pub const MAX_BUNDLE_ID_BYTES: u64 = 255
+
+/// The app that was in front when the launcher opened.
+@derive(Eq)
+pub struct AppInfo {
+    pub bundle_id: str
+    pub name: str = ""
+}
+
+/// Half-open `[from_s, to_s)` epoch range, at most 366 days. An empty `calendar_ids` reads every calendar.
+@derive(Eq)
+pub struct CalendarQuery {
+    pub from_s: i64
+    pub to_s: i64
+    pub limit: u32 = 100
+    pub calendar_ids: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct CalendarInfo {
+    pub id: str
+    pub title: str
+    pub account: str = ""
+    /// `rrggbb`, or empty when the calendar has no color.
+    pub color: str = ""
+}
+
+@derive(Eq, Copy)
+pub enum EventStatus {
+    Unset
+    Confirmed
+    Tentative
+    Cancelled
+}
+
+/// The user's own reply to the invitation; `NotInvited` for events without attendees.
+@derive(Eq, Copy)
+pub enum EventResponse {
+    NotInvited
+    Pending
+    Accepted
+    Declined
+    Tentative
+}
+
+@derive(Eq)
+pub struct CalendarEvent {
+    /// The same for each repeat of a repeating event, so join it with `start_s` for a unique key.
+    pub id: str = ""
+    pub calendar_id: str
+    pub title: str
+    pub start_s: i64
+    pub end_s: i64
+    /// Local UTC offsets of the user's Mac at the start and the end.
+    pub start_offset_s: i32 = 0
+    pub end_offset_s: i32 = 0
+    pub all_day: bool = false
+    pub location: str = ""
+    pub meeting_url: str = ""
+    pub status: EventStatus = .Unset
+    pub response: EventResponse = .NotInvited
+}
+
+/// Events in start order. `truncated` means that a count or size limit cut the list.
+@derive(Eq)
+pub struct CalendarEvents {
+    pub events: Vec<CalendarEvent> = []
+    pub truncated: bool = false
+}
+
+/// True when `id` has the shape of a bundle identifier (`[A-Za-z0-9._-]`, at least one dot).
+pub fn bundle_id_valid(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_BUNDLE_ID_BYTES { return false }
+    let dots: u64 = 0
+    for i in 0..id.len() {
+        let b: u8 = id.byte(i)
+        if b == '.' {
+            if i == 0 || i + 1 == id.len() || id.byte(i - 1) == '.' { return false }
+            dots += 1
+        } else if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' {
+            return false
+        }
+    }
+    dots > 0
+}
+
+/// True when `query` stays inside the range, count and filter limits of the calendar API.
+pub fn calendar_query_valid(query: CalendarQuery) -> bool {
+    if query.from_s < 0 || query.to_s <= query.from_s { return false }
+    if query.to_s - query.from_s > MAX_CALENDAR_SPAN_S { return false }
+    if query.limit == 0 || query.limit > MAX_CALENDAR_EVENTS { return false }
+    if query.calendar_ids.len() > MAX_CALENDAR_FILTER_IDS { return false }
+    for id in query.calendar_ids {
+        if id.is_empty() || id.len() > MAX_CALENDAR_ID_BYTES { return false }
+        for i in 0..id.len() {
+            if id.byte(i) < ' ' { return false }
+        }
+    }
+    true
+}
+
+priv fn event_status_to_str(status: EventStatus) -> str {
+    match status {
+        .Unset => "unset",
+        .Confirmed => "confirmed",
+        .Tentative => "tentative",
+        .Cancelled => "cancelled",
+    }
+}
+
+/// Parse a wire status name.
+pub fn parse_event_status(s: str) -> Option<EventStatus> {
+    if s == "unset" { return .Some(.Unset) }
+    if s == "confirmed" { return .Some(.Confirmed) }
+    if s == "tentative" { return .Some(.Tentative) }
+    if s == "cancelled" { return .Some(.Cancelled) }
+    .None
+}
+
+priv fn event_response_to_str(response: EventResponse) -> str {
+    match response {
+        .NotInvited => "none",
+        .Pending => "pending",
+        .Accepted => "accepted",
+        .Declined => "declined",
+        .Tentative => "tentative",
+    }
+}
+
+/// Parse a wire response name.
+pub fn parse_event_response(s: str) -> Option<EventResponse> {
+    if s == "none" { return .Some(.NotInvited) }
+    if s == "pending" { return .Some(.Pending) }
+    if s == "accepted" { return .Some(.Accepted) }
+    if s == "declined" { return .Some(.Declined) }
+    if s == "tentative" { return .Some(.Tentative) }
+    .None
+}
+
+priv fn app_info_to_cbor(app: AppInfo) -> Cbor {
+    let m: Vec<(str, Cbor)> = [("b", .Text(app.bundle_id.clone()))]
+    push_str_if(mut m, "n", app.name)
+    .Map(move m)
+}
+
+priv fn app_info_from_cbor(c: Cbor) -> Result<AppInfo, str> {
+    expect_map(c)?
+    .Ok(AppInfo { bundle_id: req_str(c, "b")?, name: opt_str_or(c, "n", "")? })
+}
+
+priv fn push_calendar_query(mut m: Vec<(str, Cbor)>, query: CalendarQuery) {
+    push_kv(mut m, "f", Cbor.int(query.from_s))
+    push_kv(mut m, "u", Cbor.int(query.to_s))
+    push_kv(mut m, "l", .Uint(query.limit.to_u64()))
+    if !query.calendar_ids.is_empty() {
+        push_kv(mut m, "c", .Array([.Text(id.clone()) for id in query.calendar_ids]))
+    }
+}
+
+priv fn calendar_query_from_cbor(c: Cbor) -> Result<CalendarQuery, str> {
+    let items = opt_array(c, "c")?
+    let ids: Vec<str> = Vec.with_capacity<str>(items.len())
+    for item in items {
+        match item.as_str() {
+            .Some(id) => ids.push(id),
+            .None => return .Err("expected text calendar id"),
+        }
+    }
+    .Ok(CalendarQuery {
+        from_s: req_i64(c, "f")?,
+        to_s: req_i64(c, "u")?,
+        limit: req_u32(c, "l")?,
+        calendar_ids: move ids,
+    })
+}
+
+priv fn calendars_to_cbor(calendars: Vec<CalendarInfo>) -> Cbor {
+    let out: Vec<Cbor> = Vec.with_capacity<Cbor>(calendars.len())
+    for cal in calendars {
+        let m: Vec<(str, Cbor)> = [("i", .Text(cal.id.clone())), ("t", .Text(cal.title.clone()))]
+        push_str_if(mut m, "a", cal.account)
+        push_str_if(mut m, "c", cal.color)
+        out.push(.Map(move m))
+    }
+    .Array(move out)
+}
+
+priv fn calendars_from_cbor(c: Cbor, key: str) -> Result<Vec<CalendarInfo>, str> {
+    let items = opt_array(c, key)?
+    let out: Vec<CalendarInfo> = Vec.with_capacity<CalendarInfo>(items.len())
+    for i in 0..items.len() {
+        expect_map(items[i])?
+        out.push(CalendarInfo {
+            id: req_str(items[i], "i")?,
+            title: req_str(items[i], "t")?,
+            account: opt_str_or(items[i], "a", "")?,
+            color: opt_str_or(items[i], "c", "")?,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn opt_i32_or_zero(c: Cbor, key: str) -> Result<i32, str> {
+    let n = opt_i64_or(c, key, 0)?
+    if n > std.i32.MAX.to_i64() || n < std.i32.MIN.to_i64() { return .Err("i32 overflow for field: $key") }
+    .Ok(n.to_i32())
+}
+
+priv fn calendar_event_to_cbor(ev: CalendarEvent) -> Cbor {
+    let m: Vec<(str, Cbor)> = []
+    push_str_if(mut m, "i", ev.id)
+    push_kv(mut m, "c", .Text(ev.calendar_id.clone()))
+    push_kv(mut m, "t", .Text(ev.title.clone()))
+    push_kv(mut m, "s", Cbor.int(ev.start_s))
+    push_kv(mut m, "e", Cbor.int(ev.end_s))
+    if ev.start_offset_s != 0 { push_kv(mut m, "so", Cbor.int(ev.start_offset_s.to_i64())) }
+    if ev.end_offset_s != 0 { push_kv(mut m, "eo", Cbor.int(ev.end_offset_s.to_i64())) }
+    push_bool_if(mut m, "d", ev.all_day)
+    push_str_if(mut m, "l", ev.location)
+    push_str_if(mut m, "m", ev.meeting_url)
+    push_str_unless(mut m, "st", event_status_to_str(ev.status), "unset")
+    push_str_unless(mut m, "r", event_response_to_str(ev.response), "none")
+    .Map(move m)
+}
+
+priv fn calendar_event_from_cbor(c: Cbor) -> Result<CalendarEvent, str> {
+    expect_map(c)?
+    let status_s = opt_str_or(c, "st", "unset")?
+    let response_s = opt_str_or(c, "r", "none")?
+    .Ok(CalendarEvent {
+        id: opt_str_or(c, "i", "")?,
+        calendar_id: req_str(c, "c")?,
+        title: req_str(c, "t")?,
+        start_s: req_i64(c, "s")?,
+        end_s: req_i64(c, "e")?,
+        start_offset_s: opt_i32_or_zero(c, "so")?,
+        end_offset_s: opt_i32_or_zero(c, "eo")?,
+        all_day: opt_bool_or(c, "d", false)?,
+        location: opt_str_or(c, "l", "")?,
+        meeting_url: opt_str_or(c, "m", "")?,
+        status: parse_event_status(status_s) ?? return .Err("unknown event status: $status_s"),
+        response: parse_event_response(response_s) ?? return .Err("unknown event response: $response_s"),
+    })
+}
+
+priv fn push_calendar_events(mut m: Vec<(str, Cbor)>, list: CalendarEvents) {
+    push_kv(mut m, "ok", .Array([calendar_event_to_cbor(ev) for ev in list.events]))
+    push_bool_if(mut m, "x", list.truncated)
+}
+
+priv fn calendar_events_from_cbor(c: Cbor) -> Result<CalendarEvents, str> {
+    let items = opt_array(c, "ok")?
+    let out: Vec<CalendarEvent> = Vec.with_capacity<CalendarEvent>(items.len())
+    for i in 0..items.len() {
+        out.push(calendar_event_from_cbor(items[i])?)
+    }
+    .Ok(CalendarEvents { events: move out, truncated: opt_bool_or(c, "x", false)? })
+}

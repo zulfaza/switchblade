@@ -1,0 +1,61 @@
+/// `switchblade hotkeys|aliases|favorites|hidden list|set|add|remove`.
+namespace switchblade
+
+priv const BINDINGS_CLI_USAGE: str = "usage: switchblade hotkeys|aliases|favorites|hidden <command> [--json]
+  hotkeys list                          list the shortcuts of items, with conflicts
+  hotkeys set <item> <chord> [--replace] [--force]
+                                        bind an item, for example: set cmd:timers cmd+shift+t
+                                        (--force: also a chord that apps use, like cmd+s)
+  hotkeys remove <item>
+  aliases list
+  aliases set <item> <alias>
+  aliases remove <item|alias>
+  favorites list                        list the pinned items in their order
+  favorites add <item> [--first | --after ITEM]
+  favorites remove <item>
+  hidden list                           list the items that search leaves out
+  hidden add <item>
+  hidden remove <item>
+remove works at once, without --confirm: it takes the shortcut, alias, pin or hidden mark away, never the item.
+An item is its key (see: switchblade search) or its exact title.
+"
+
+priv fn cli_bindings_plan(sub_args: Vec<str>) -> Result<CliPlan, str> {
+    let word = sub_args[0]
+    let verb: str = if sub_args.len() > 1 { sub_args[1].clone() } else { "" }
+    let valued = word == "hotkeys" || word == "aliases"
+    let sets = verb == (if valued { "set" } else { "add" })
+    if !(sets || verb == "list" || verb == "remove") { return .Err("$word has no command '$verb'\n$BINDINGS_CLI_USAGE") }
+    let flags = if !sets { CliFlags {} } else {
+        match word {
+            "hotkeys" => CliFlags { switches: ["--replace", "--force"] }
+            "favorites" => CliFlags { values: ["--after"], switches: ["--first"] }
+            _ => CliFlags {}
+        }
+    }
+    let w = cli_words(sub_args, 2, flags)?
+    let json = cli_on(w, "--json")
+    if verb == "list" { return if w.words.len() == 0 { .Ok(CliPlan { req: ctl_req_fields("$word.list", []), json, text: .Bindings }) } else { .Err("$word list takes no argument") } }
+    if w.words.len() < (if sets && valued { 2 } else { 1 }) { return .Err("$word $verb needs ${if sets && valued { "an item and a value" } else { "an item" }}\n$BINDINGS_CLI_USAGE") }
+    let last = w.words.len() - (if sets && valued { 1 } else { 0 })
+    let item = std.text.join([x.clone() for x in w.words[0..last]], " ")
+    let fields: Vec<(str, str)> = [("item", jstr(item))]
+    if sets && valued { fields.push(("value", jstr(w.words[last]))) }
+    if cli_on(w, "--replace") { fields.push(("replace", "true")) }
+    if cli_on(w, "--force") { fields.push(("force", "true")) }
+    if cli_on(w, "--first") { fields.push(("first", "true")) }
+    if cli_value(w, "--after") is .Some(prev) { fields.push(("after", jstr(prev))) }
+    .Ok(CliPlan { req: ctl_req_fields("$word.${if sets { "set" } else { "remove" }}", fields), json, text: .Line { text: "$word: ${if sets { "saved" } else { "removed" }} $item" } })
+}
+
+priv fn cli_bindings_text(data: std.json.Value) -> str {
+    let out = ""
+    for it in json_items(data, "items") {
+        let value = if json_has(it, "chord") { json_str(it, "chord") } else { json_str(it, "alias") }
+        let conflict = if json_str(it, "conflict").len() > 0 { "conflict: ${json_str(it, "conflict")}" } else { "" }
+        out.push(cli_row([json_str(it, "key"), json_str(it, "title"), value, conflict, if json_bool(it, "exists", true) { "" } else { "(gone)" }]))
+    }
+    let withheld = json_u64(data, "withheld", 0)
+    if withheld > 0 { out.push("($withheld private; start the app with --allow-private to show them)\n") }
+    if out.len() == 0 { "none\n" } else { out }
+}

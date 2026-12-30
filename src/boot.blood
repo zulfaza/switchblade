@@ -8,7 +8,7 @@ priv fn register_preferred_hotkey(host: HostHandle, platform: Platform, opts: Cl
     if chosen is SummonHotkey.CtrlSpace | SummonHotkey.Custom { .. } {
         let (kc, mods) = summon_hotkey_chord(chosen)
         let lbl = summon_hotkey_boot_label(platform, chosen)
-        if host_register_summon_hotkey(host, kc.to_u64(), mods) {
+        if !hotkey_os_reserved(platform, kc, mods) && host_register_summon_hotkey(host, kc.to_u64(), mods) {
             return (chosen, lbl)
         }
         let fb = summon_resolve_target(platform, SummonHotkey.Auto, spotlight_active)
@@ -73,7 +73,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             early_quit = true
         } else if platform.is_windows() && !offscreen && sock.len() > 0 {
             let op = if options.start_hidden { "status" } else { "show" }
-            if host_ctl_call(sock, ctl_op_req_json(op)) is .Some {
+            if host_ctl_call(sock, ctl_op_req_json(op)) is CtlCall.Reply { .. } {
                 app_log(mut boot_logs, "switchblade: activated existing instance at $sock")
                 early_quit = true
             }
@@ -93,7 +93,6 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             appearance: options.proof_appearance,
             app_icon: if options.proof_icon.len() > 0 { options.proof_icon.clone() } else { DEFAULT_APP_ICON },
             app_icon_blood: options.proof_blood,
-            labs_gif_mode: options.proof_lab_gif || options.initial_mode is ViewMode.Gif,
             ..base_ov
         }
         if options.proof_fallbacks.len() > 0 { OverrideStore.set_fallback_keys(mut proof_ov, fallback_parse_list(options.proof_fallbacks)) }
@@ -130,7 +129,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     let emoji_tones = if offscreen { EmojiToneStore {} } else { EmojiToneStore.on_catalog(load_emoji_tone_store(home), emojis) }
     emoji_catalog_set_keywords(mut emojis, emoji_keywords)
     emoji_catalog_set_language(mut emojis, overrides.emoji_language)
-    emoji_catalog_set_tones(mut emojis, emoji_tones, EmojiTone.from_default(overrides.emoji_tone))
+    emoji_catalog_set_tones(mut emojis, emoji_tones, EmojiTone.from_default(overrides.emoji_skin_tone))
     let usage_raw = if offscreen || home.len() == 0 { "" } else { std.sys.Fs.read_text(host_data_path(home, "usage.tsv")) ?? "" }
     let first_run = onboarding_first_run(FirstRunCheck {
         offscreen,
@@ -153,7 +152,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     } else if offscreen {
         SearchIndex.from_entries(demo_file_entries())
     } else {
-        index_files_soa_filtered(user_home, custom_roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, win_env, FileIgnoreFilter.from_overrides(overrides, platform))
+        index_files_soa_configured(user_home, custom_roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, win_env, FileIgnoreFilter.from_overrides(overrides, platform), overrides.file_include_folders)
     }
     let t_files1 = std.sys.Clock.now()
     let files_ms = (t_files1 - t_files0) / 1_000_000
@@ -265,6 +264,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         catalog: CatalogRuntimeState {
             cat,
             usage: if usage_raw.len() == 0 { UsageStore.new() } else { UsageStore.decode_tsv(usage_raw) },
+            snippet_usage: if offscreen { SnippetUsage {} } else { load_snippet_usage(home) },
             cmds: builtin_commands_for(platform),
             panes: settings_panes_for(platform),
             emojis,
@@ -299,9 +299,8 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         app_tr_load_prefs(mut st)
         ClipboardHistory.set_recording(mut st.clipboard, st.overrides.clip_enabled)
         host_clipboard_watch(host, st.clipboard.recording)
-        for p in ClipboardHistory.pending_ocr_paths(st.clipboard) {
-            let _ = host_ocr_image(host, p)
-        }
+        app_sync_clip_text_scan(mut st, std.sys.Clock.now())
+        app_queue_clip_text(mut st, host)
     }
     let vs = LauncherViewState.new()
     vs.linux_keys = !platform.is_macos()
@@ -319,6 +318,8 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     app_sync_hotkey_cmds(mut st)
     app_system_boot_sync(mut st)
     app_audio_reload(mut st)
+    app_win_layouts_boot(mut st)
+    app_win_sizes_boot(mut st)
     st.dict.tab = options.initial_dict_tab
     app_enter_mode(mut st, mut vs, host, start_mode)
     if !offscreen && platform.is_windows() && hk_note == "Ctrl+Space (Alt+Space taken)" {
@@ -370,6 +371,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         app_sync_menu_bar_meeting(mut st, host, now_epoch_s())
         if st.overrides.screen_share_private { host_set_screen_share_private(host, true) }
         if !(st.mode is ViewMode.Onboarding) { app_prefetch_live_widgets(mut st, host) }
+        let _ = app_bookmarks_refresh(mut st)
         let _ = host_dict_lookup(" ")
         app_probe_hotkey_apps(mut st)
         for key in app_sync_custom_hotkeys(st, host) {
@@ -418,6 +420,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
                 let page = SettingsPage.Hyperkey { config: cfg, sel, note: note.clone(), platform: st.platform, status }
                 st.panel.settings.page = page
             }
+            if options.proof_settings_page == "extensions-background" { app_ext_background_proof(mut st) }
             if options.proof_settings_page == "extensions-off" { app_settings_select_ext(mut st, "ext:cleanshot/scrolling-capture") }
             if options.proof_settings_page == "extensions-pack-off" { app_settings_select_ext(mut st, "ext:speedtest") }
             if options.proof_settings_page == "applications" {
@@ -427,6 +430,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             if options.proof_settings_page == "fallbacks" { app_open_fallbacks_page(mut st) }
             if options.proof_settings_page == "currency" { app_open_currency_page(mut st) }
             if options.proof_settings_page == "hotkey" { app_open_hotkey_recorder(mut st, host, "cmd:clipboard", "Clipboard") }
+            app_ext_prefs_proof(mut st, mut vs, host, options.proof_settings_page)
             app_settings_hotkeys_proof(mut st, host, options.proof_settings_page)
             if options.proof_settings_page.starts_with("aliases") {
                 if options.proof_settings_page == "aliases-empty" { st.overrides.aliases = [] }
@@ -514,6 +518,8 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             SnippetEditorState.focus(mut st.overlay.snip_ed, SnippetField.Content)
         } else if options.proof_card == "save-snippet" && st.clipboard.items.len() > 0 {
             app_clip_save_snippet(mut st, 0, 0)
+        } else if options.proof_card == "edit-clip" && st.clipboard.items.len() > 0 {
+            app_clip_edit(mut st, 0, 0)
         } else if options.proof_card == "ask-clip" && st.clipboard.items.len() > 0 {
             app_clip_ask_ai(mut st, mut vs, host, 0, 0)
         } else if options.proof_card == "new-quicklink" {

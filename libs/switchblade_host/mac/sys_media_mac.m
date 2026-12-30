@@ -361,8 +361,8 @@ static dispatch_queue_t ocr_queue(void) {
 }
 
 // Tabs, newlines and control characters become single spaces; runs of spaces collapse; trimmed; cut on a
-// composed-character boundary at OCR_TEXT_MAX UTF-16 units.
-static NSString *ocr_sanitize(NSString *s) {
+// composed-character boundary at `max` UTF-16 units.
+static NSString *ocr_sanitize(NSString *s, NSUInteger max) {
     if (!s || s.length == 0) return @"";
     NSUInteger n = s.length;
     unichar *in = malloc(n * sizeof(unichar));
@@ -388,8 +388,8 @@ static NSString *ocr_sanitize(NSString *s) {
     free(in);
     free(buf);
     clean = [clean stringByTrimmingCharactersInSet:ws];
-    if (clean.length > OCR_TEXT_MAX) {
-        NSRange last = [clean rangeOfComposedCharacterSequenceAtIndex:OCR_TEXT_MAX];
+    if (clean.length > max) {
+        NSRange last = [clean rangeOfComposedCharacterSequenceAtIndex:max];
         clean = [[clean substringToIndex:last.location] stringByTrimmingCharactersInSet:ws];
     }
     return clean;
@@ -398,7 +398,8 @@ static NSString *ocr_sanitize(NSString *s) {
 // Accurate Vision OCR of the image file at path: each recognized line's top candidate, joined by
 // joinSep in reading order. Empty when the file is missing, undecodable or holds no text.
 static NSString *vision_ocr_file(NSString *path, NSString *joinSep) {
-    if (path.length == 0) return @"";
+    if (!switchblade_file_can_scan(path.fileSystemRepresentation)) return @"";
+    if (switchblade_path_is_pdf(path)) return switchblade_pdf_text(path);
     CGImageRef cg = NULL;
     const char *fs = path.fileSystemRepresentation;
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)fs, (CFIndex)strlen(fs), false);
@@ -660,12 +661,15 @@ uint64_t switchblade_mac_ocr_image(uint64_t host, const uint8_t *path, uint64_t 
     @autoreleasepool {
         NSString *pstr = g2_ns_from_utf8(path, path_len);
         if (!pstr) return 0;
+        static _Atomic uint64_t requests;
+        uint64_t request = atomic_fetch_add(&requests, 1u) + 1u;
         (void)atomic_fetch_add_explicit(&g_ocr_pending, 1u, memory_order_relaxed);
         dispatch_async(ocr_queue(), ^{
             @autoreleasepool {
-                // A missing or undecodable image still reports "<path>\t" so Blood marks it done.
-                NSString *text = ocr_sanitize(vision_ocr_file_isolated(pstr, NO));
-                NSString *rec = [NSString stringWithFormat:@"%@\t%@", g2_tsv_field_ns(pstr, PATH_MAX - 1u), text ?: @""];
+                // A missing or undecodable image still reports "<request>\t" so Blood marks it done.
+                NSUInteger max = switchblade_path_is_pdf(pstr) ? SWITCHBLADE_PDF_TEXT_MAX : OCR_TEXT_MAX;
+                NSString *text = ocr_sanitize(vision_ocr_file_isolated(pstr, NO), max);
+                NSString *rec = [NSString stringWithFormat:@"%llu\t%@", (unsigned long long)request, text ?: @""];
                 g2_tsv_fifo_push(&g_ocr_fifo, rec);
                 switchblade_desktop_notify_host(h, SWITCHBLADE_MENU_CLIP_OCR_READY);
             }
@@ -673,7 +677,7 @@ uint64_t switchblade_mac_ocr_image(uint64_t host, const uint8_t *path, uint64_t 
                 (void)malloc_zone_pressure_relief(NULL, 0);
             }
         });
-        return 1;
+        return request;
     }
 }
 

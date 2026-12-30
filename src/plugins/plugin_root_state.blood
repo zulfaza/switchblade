@@ -7,6 +7,26 @@ priv const PLUGIN_INLINE_MAX_PROVIDERS: u64 = 8
 priv const PLUGIN_INLINE_MAX_PER_PROVIDER: u64 = 5
 priv const PLUGIN_INLINE_MAX_TOTAL: u64 = 10
 
+/// The installed module that an instance outside `ViewMode.Plugin` runs.
+@derive(Eq)
+pub struct PluginModule {
+    pub slug: str
+    pub version: str
+    pub wasm_path: str
+    pub grants: plugin.Grants
+    pub prefs: Vec<ExtPrefSpec>
+}
+
+priv fn ext_plugin_module(pack: ExtPackSummary) -> PluginModule {
+    PluginModule {
+        slug: pack.slug.clone(),
+        version: pack.version.clone(),
+        wasm_path: pack.wasm_path.clone(),
+        grants: pack.wasm_grants.clone(),
+        prefs: pack.prefs.clone(),
+    }
+}
+
 /// One active or lazily spawned `mode = "inline"` WASM search provider.
 pub struct InlineProvider {
     pub uri_key: str = ""
@@ -18,6 +38,7 @@ pub struct InlineProvider {
     pub symbol: str = EXT_DEFAULT_SYMBOL
     pub tint: ExtTint = ExtTint.Accent
     pub grants: plugin.Grants = plugin.Grants {}
+    pub prefs: Vec<ExtPrefSpec> = []
     pub inst: Option<plugin.host.PluginInstance> = .None
     pub instance_id: u64 = 0
     pub items: Vec<plugin.ListItem> = []
@@ -41,6 +62,7 @@ pub struct PluginWidgetEntry {
     pub symbol: str = EXT_DEFAULT_SYMBOL
     pub tint: ExtTint = ExtTint.Accent
     pub grants: plugin.Grants = plugin.Grants {}
+    pub prefs: Vec<ExtPrefSpec> = []
     pub refresh_s: u32 = 300
     pub last_fetch_s: u64 = 0
     pub card: Option<plugin.WidgetCard> = .None
@@ -60,7 +82,33 @@ pub struct PluginRootState {
     /// `(uri_key, action_id, item_id)` entries indexed by `RowActionKind.PluginAction { index }`.
     pub inline_menu_actions: Vec<(str, str, str)> = []
     pub plugin_widgets: Vec<PluginWidgetEntry> = []
+    pub modules: PluginModules = PluginModules {}
     pub next_instance_id: u64 = 1
+    pub calendar_pending: Vec<PluginCalendarPending> = []
+    pub next_calendar_id: u32 = 1
+    pub background: Vec<PluginBackgroundJob> = []
+    /// Monotonic time of the next job sync; 0 syncs on the next tick.
+    pub background_sync_ns: u64 = 0
+    pub asleep: bool = false
+    pub menu_bars: Vec<PluginMenuBar> = []
+    pub next_menu_slot: u32 = 1
+    /// Commands that control requests run, apart from the open view.
+    pub calls: Vec<ExtCall> = []
+    /// The last finished run of each command, from a schedule or a control request.
+    pub runs: Vec<ExtRunRecord> = []
+}
+
+/// Allocate the next positive `i32` ID for a native calendar read.
+priv fn plugin_alloc_calendar_id(mut pr: PluginRootState) -> u32 {
+    let id = pr.next_calendar_id
+    pr.next_calendar_id = if id >= std.i32.MAX.to_u32() { 1 } else { id + 1 }
+    id
+}
+
+/// True when what a plugin shows can hold the user's private data, so inspection output redacts it.
+@budget(max_heap_allocs: 0)
+priv fn plugin_shows_private(grants: plugin.Grants) -> bool {
+    grants.sensitive || grants.selection || grants.calendar || grants.frontmost_app
 }
 
 /// Allocate a unique non-zero `instance_id` for `HttpOwner.Plugin`.
@@ -83,9 +131,9 @@ priv fn plugin_has_enabled_inline(exts: ExtRegistry, overrides: OverrideStore) -
     false
 }
 
-/// True when `row` is a trailing Root fallback row (Ask AI, web search quicklink, or dictionary fallback).
+/// True when `row` is a trailing Root fallback row (Search Files, Ask AI, web search quicklink, or dictionary fallback).
 priv fn plugin_row_is_fallback(row: DisplayRow) -> bool {
-    if row_fallback_key(row).len() > 0 {
+    if row_is_cmd_fallback(row) {
         return true
     }
     if row.kind is DisplayRowKind.Quicklink && row.uri_key.len() == 0 {
@@ -130,7 +178,7 @@ priv fn plugin_inline_display_row(p: InlineProvider, item: plugin.ListItem) -> D
         run_label,
         ext_tint: tint,
         sf_symbol: sym,
-        sensitive: p.grants.sensitive,
+        sensitive: plugin_shows_private(p.grants),
         plugin_uri: p.uri_key.clone(),
         plugin_item_id: item.id.clone(),
         plugin_completion: item.completion.clone(),
@@ -263,20 +311,45 @@ priv fn plugin_widget_to_active(e: PluginWidgetEntry) -> Option<ActiveWidget> {
         detail,
         trail,
         icon_ink: ink,
+        plugin_key: e.key.clone(),
         plugin_slug: e.slug.clone(),
         plugin_command: card.command.clone(),
         plugin_arg: card.arg.clone(),
+        private: plugin_shows_private(e.grants),
     })
 }
 
-/// Append cached plugin widget cards from enabled packs until `active` reaches `WIDGET_STRIP_MAX`.
+/// Display title for a plugin widget row in Root Widgets and its toggle/reorder toasts.
+priv fn plugin_widget_row_title(e: PluginWidgetEntry) -> str {
+    if e.title.len() > 0 { e.title.clone() }
+    else if e.pack_title.len() > 0 { e.pack_title.clone() }
+    else if e.name.len() > 0 { e.name.clone() }
+    else { widget_kind_title(WidgetKind.Plugin) }
+}
+
+/// Index of an installed, pack-enabled `PluginWidgetEntry` matching `key`, or `.None`.
+priv fn plugin_widget_find_enabled(entries: Vec<PluginWidgetEntry>, overrides: OverrideStore, key: str) -> Option<u64> {
+    if key.len() == 0 { return .None }
+    for i: u64 in 0..entries.len() {
+        let e = entries[i]
+        if e.key == key && OverrideStore.ext_allows(overrides, ext_pack_key(e.slug)) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Append cached plugin widget cards from enabled packs that have no explicit slot in `config`
+/// yet, until `active` reaches `WIDGET_STRIP_MAX`.
 priv fn plugin_append_active_widgets(
     mut active: Vec<ActiveWidget>,
     entries: Vec<PluginWidgetEntry>,
     overrides: OverrideStore,
+    config: WidgetConfig,
 ) {
     for e in entries {
         if active.len() >= WIDGET_STRIP_MAX { break () }
+        if widget_slots_contains_plugin(config.slots, e.key) { continue }
         if !OverrideStore.ext_allows(overrides, ext_pack_key(e.slug)) { continue }
         if plugin_widget_to_active(e) is .Some(aw) {
             active.push(aw)

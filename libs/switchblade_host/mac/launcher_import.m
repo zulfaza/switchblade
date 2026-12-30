@@ -1,6 +1,6 @@
 // Synchronous macOS NSOpenPanel and bounded in-memory raw reader for Raycast JSON, Alfred
 // .alfredsnippets archives, and text exports (YAML, CSV/TSV, plist, TextExpander). Reads only the
-// file chosen by the user and prefixes raw bytes with "J\n", "A\n", "C\n", "V\n", or "T\n" for Blood to validate
+// file chosen by the user and prefixes raw bytes with "J\n", "R\n", "A\n", "C\n", "V\n", or "T\n" for Blood to validate
 // and parse; no extraction, Apple Events, subprocesses,
 // or access to private app directories.
 #if !__has_feature(objc_arc)
@@ -30,7 +30,8 @@ bool launcher_import_panel_active(void) {
     return atomic_load(&g_import_panel_active);
 }
 
-static int64_t li_read_into(const char *path, uint8_t *dst, size_t max_bytes) {
+static int64_t li_read_into(const char *path, uint8_t *dst, size_t max_bytes, bool *too_large) {
+    if (too_large) *too_large = false;
     if (!path || path[0] == '\0' || !dst || max_bytes == 0u) return -1;
     int fd = -1;
     do {
@@ -39,8 +40,12 @@ static int64_t li_read_into(const char *path, uint8_t *dst, size_t max_bytes) {
     if (fd < 0) return -1;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        (uint64_t)st.st_size > (uint64_t)max_bytes) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return -1;
+    }
+    if ((uint64_t)st.st_size > (uint64_t)max_bytes) {
+        if (too_large) *too_large = true;
         close(fd);
         return -1;
     }
@@ -69,6 +74,7 @@ static int64_t li_read_into(const char *path, uint8_t *dst, size_t max_bytes) {
             n = read(fd, &probe, 1u);
         } while (n < 0 && errno == EINTR);
         if (n != 0) {
+            if (n > 0 && too_large) *too_large = true;
             close(fd);
             return -1;
         }
@@ -88,9 +94,12 @@ int64_t launcher_import_read_path(const char *path, uint8_t *buf, uint64_t cap) 
         NSString *ext = p.pathExtension.lowercaseString;
         uint8_t tag = 0u;
         size_t max_bytes = 0u;
-        if ([ext isEqualToString:@"json"] || [ext isEqualToString:@"rayconfig"]) {
+        if ([ext isEqualToString:@"json"]) {
             tag = (uint8_t)'J';
             max_bytes = (size_t)LAUNCHER_IMPORT_MAX_OUT_BYTES;
+        } else if ([ext isEqualToString:@"rayconfig"]) {
+            tag = (uint8_t)'R';
+            max_bytes = (size_t)LAUNCHER_IMPORT_MAX_INPUT_BYTES;
         } else if ([ext isEqualToString:@"alfredsnippets"] || [ext isEqualToString:@"zip"]) {
             tag = (uint8_t)'A';
             max_bytes = (size_t)LAUNCHER_IMPORT_MAX_INPUT_BYTES;
@@ -107,9 +116,16 @@ int64_t launcher_import_read_path(const char *path, uint8_t *buf, uint64_t cap) 
         } else {
             return -1;
         }
+        size_t format_max = max_bytes;
         if (avail < (uint64_t)max_bytes) max_bytes = (size_t)avail;
-        int64_t n = li_read_into(path, buf + LAUNCHER_IMPORT_PREFIX_BYTES, max_bytes);
-        if (n <= 0) return -1;
+        bool too_large = false;
+        int64_t n = li_read_into(path, buf + LAUNCHER_IMPORT_PREFIX_BYTES, max_bytes, &too_large);
+        if (n <= 0) {
+            if (too_large && tag == (uint8_t)'R' && avail >= (uint64_t)format_max) {
+                return LAUNCHER_IMPORT_ERR_RAYCONFIG_TOO_LARGE;
+            }
+            return -1;
+        }
         buf[0] = tag;
         buf[1] = (uint8_t)'\n';
         return n + (int64_t)LAUNCHER_IMPORT_PREFIX_BYTES;
@@ -122,6 +138,7 @@ int64_t launcher_import_pick_modal(uint8_t *buf, uint64_t cap) {
     @autoreleasepool {
         NSOpenPanel *panel = [NSOpenPanel openPanel];
         panel.title = @"Import";
+        panel.message = @"Choose a Raycast Snippets or Quicklinks JSON, Alfred collection, or snippet export. Encrypted .rayconfig backups aren't supported.";
         panel.prompt = @"Import";
         panel.canChooseFiles = YES;
         panel.canChooseDirectories = NO;

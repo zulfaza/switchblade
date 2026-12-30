@@ -17,22 +17,6 @@ priv fn plugin_abi_theme(st: LauncherState) -> plugin.Theme {
     if st.panel.system_dark { .Dark } else { .Light }
 }
 
-priv fn plugin_make_turn(st: LauncherState, host: HostHandle, now_ns: u64) -> plugin.host.TurnInput needs { Clipboard, std.sys.Clock } {
-    let now_ms: i64 = now_epoch_s() * 1000
-    let mono_ms: u64 = now_ns / 1_000_000
-    let clip_text: str = if st.live.plugin.grants.clipboard is .ReadWrite {
-        app_read_clipboard_context(st, host)
-    } else {
-        ""
-    }
-    plugin.host.TurnInput {
-        now_ms,
-        mono_ms,
-        clipboard_text: clip_text,
-        clipboard_html: "",
-    }
-}
-
 priv fn plugin_log_level_tag(level: plugin.LogLevel) -> str {
     match level {
         .Debug => "DEBUG"
@@ -43,9 +27,18 @@ priv fn plugin_log_level_tag(level: plugin.LogLevel) -> str {
 }
 
 priv fn plugin_flush_logs(home: str, slug: str, inst: plugin.host.PluginInstance) needs { Store } {
-    if home.len() == 0 || slug.len() == 0 { return () }
-    let entries = inst.logs()
-    if entries.len() == 0 { return () }
+    plugin_write_log(home, slug, inst.logs())
+}
+
+/// Log why the module of `slug` did not start.
+priv fn plugin_log_failure(home: str, slug: str, reason: str, at_ms: i64) needs { Store } {
+    let ring = plugin.host.LogRing.new()
+    ring.push(.Error, "did not start: $reason", at_ms)
+    plugin_write_log(home, slug, ring.entries())
+}
+
+priv fn plugin_write_log(home: str, slug: str, entries: Vec<plugin.host.LogEntry>) needs { Store } {
+    if home.len() == 0 || slug.len() == 0 || entries.len() == 0 { return () }
     let path = plugin_log_path(home, slug)
     if path.len() == 0 { return () }
     let buf = std.bytes.Bytes.with_capacity(entries.len() * 64)
@@ -132,7 +125,7 @@ priv fn app_plugin_suspend(mut st: LauncherState, host: HostHandle, now_ns: u64)
     if st.live.plugin.suspended || st.live.plugin.inst is .None { return () }
     st.live.plugin.suspended = true
     st.live.plugin.yield_pending = false
-    let turn = plugin_make_turn(st, host, now_ns)
+    let turn = plugin_make_turn(st, host, st.live.plugin.grants, now_ns)
     let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
     let .Some(inst) = taken else { return () }
     let res = inst.send_event(.Suspend, turn)
@@ -144,8 +137,8 @@ priv fn app_plugin_suspend(mut st: LauncherState, host: HostHandle, now_ns: u64)
                 let instance_id = st.live.plugin.instance_id
                 for eff in outcome.effects {
                     match eff {
-                        .StoreDirty => plugin_persist_kv(mut st, slug, instance_id, inst, false)
-                        .SecretsDirty => plugin_persist_kv(mut st, slug, instance_id, inst, true)
+                        .StoreDirty => plugin_persist_kv(mut st, slug, instance_id, mut inst, false)
+                        .SecretsDirty => plugin_persist_kv(mut st, slug, instance_id, mut inst, true)
                         _ => ()
                     }
                 }
@@ -179,7 +172,7 @@ priv fn app_launch_wasm_plugin(
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
     if cmd.pack_id.to_u64() >= st.catalog.exts.packs.len() {
-        app_set_toast(mut st, "Plugin pack not found", now_ns)
+        app_refuse(mut st, "Plugin pack not found", now_ns)
         return ()
     }
     let pack = ext_pack_at(st.catalog.exts, cmd.pack_id)
@@ -194,10 +187,16 @@ priv fn app_launch_wasm_plugin(
         tint: cmd.tint,
         no_view,
         arg: arg.clone(),
+        prefs: pack.prefs.clone(),
     }
     if pack.wasm_path.len() == 0 {
         app_plugin_fail_launch(mut st, mut vs, host, meta, "Plugin has no resolved .wasm module path", now_ns)
         return ()
+    }
+    if plugin_load_prefs(st.home, pack.slug, pack.prefs).incomplete(pack.prefs) {
+        if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+        app_open_ext_prefs(mut st, mut vs, host, pack, .Launch { uri: cmd.uri_key.clone(), arg: arg.clone() })
+        return app_refuse(mut st, PLUGIN_PREFS_MISSING, now_ns)
     }
     let bytes = Extensions.read_wasm(pack.wasm_path)
     if bytes.len() == 0 {
@@ -236,6 +235,7 @@ priv fn app_plugin_fail_launch(
     } else {
         st.dirty = true
     }
+    app_mark_refused(mut st)
 }
 
 /// Spawn a WASM plugin directly from in-memory `.wasm` bytes (shared by live launch and tests).
@@ -272,11 +272,13 @@ priv fn app_plugin_spawn_bytes(
         tint: meta.tint,
         no_view,
         last_arg: meta.arg.clone(),
+        prefs: meta.prefs.clone(),
     }
-    let turn = plugin_make_turn(st, host, now_ns)
+    let turn = plugin_make_turn(st, host, st.live.plugin.grants, now_ns)
     let init_ctx = plugin.InitContext {
         trigger: .Command { name: meta.command.clone(), arg: meta.arg.clone() },
         plugin: plugin.Info { slug: meta.slug.clone(), version: meta.version.clone() },
+        settings: plugin_load_prefs(st.home, meta.slug, meta.prefs).settings(meta.prefs),
         selection: sel,
         env: plugin.Env {
             platform: plugin_abi_platform(st.platform),
@@ -302,21 +304,15 @@ priv fn app_plugin_spawn_bytes(
             if st.live.plugin.inst is .Some {
                 app_plugin_refresh_view(mut st, host, now_ns)
             }
-            if !(st.mode is ViewMode.Plugin) {
-                app_enter_mode(mut st, mut vs, host, ViewMode.Plugin)
-            } else {
-                app_set_query_plain(mut st, "")
-                st.live.plugin.last_query = ""
-                st.selected = 0
-                st.scroll_y = 0.0
-                st.dirty = true
-            }
+            app_plugin_show(mut st, mut vs, host)
         }
         .Err(trap) => {
+            plugin_log_failure(st.home, meta.slug, trap.reason, trap.at_ms)
             app_plugin_record_trap(mut st, host, trap, now_ns)
             if !no_view && !(st.mode is ViewMode.Plugin) {
                 app_enter_mode(mut st, mut vs, host, ViewMode.Plugin)
             }
+            app_mark_refused(mut st)
         }
     }
 }
@@ -328,7 +324,7 @@ priv fn app_plugin_in_flight(st: LauncherState) -> u64 {
     }
 }
 
-/// True when a `no_view` plugin has no in-flight HTTP, pending yield, or scheduled timer left.
+/// True when a `no_view` plugin has no in-flight request, pending yield, or scheduled timer left.
 priv fn app_plugin_no_view_idle(st: LauncherState) -> bool {
     st.live.plugin.no_view
         && app_plugin_in_flight(st) == 0
@@ -404,6 +400,13 @@ priv fn app_plugin_apply_outcome(
             }
             .Toast { message } => app_plugin_toast(mut st, host, message, now_ns)
             .OpenUrl { url } => { let _ = Extensions.open_url(url) }
+            .CalendarRead { req_id, read, may_prompt } => {
+                let ask = PluginCalendarAsk { slug: st.live.plugin.slug.clone(), instance_id: st.live.plugin.instance_id, req_id, read: read.clone(), may_prompt }
+                if app_plugin_read_calendar(mut st, host, ask) is .Some(answer) { follow_ups.push(answer) }
+            }
+            .OpenApp { bundle_id } => {
+                if app_plugin_open_app(st, bundle_id) is .Some(problem) { app_plugin_toast(mut st, host, problem, now_ns) }
+            }
             .ClosePanel => {
                 if st.visible { app_hide(mut st, host) }
             }
@@ -435,7 +438,7 @@ priv fn app_plugin_send_event_depth(
 ) needs { AppServices, std.sys.Clock } {
     if st.live.plugin.inst is .None { return () }
     st.live.plugin.suspended = false
-    let turn = plugin_make_turn(st, host, now_ns)
+    let turn = plugin_make_turn(st, host, st.live.plugin.grants, now_ns)
     let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
     let .Some(inst) = taken else { return () }
     let res = inst.send_event(event, turn)
@@ -551,32 +554,6 @@ priv fn plugin_http_event_to_abi(plugin_req_id: u64, ev: HttpEvent) -> plugin.Ev
     }
 }
 
-/// Deliver one routed `HttpEvent` to the plugin instance matching `instance_id` (ignoring stale IDs).
-priv fn app_plugin_on_http(
-    mut st: LauncherState,
-    host: HostHandle,
-    instance_id: u64,
-    plugin_req_id: u64,
-    ev: HttpEvent,
-    now_ns: u64,
-) needs { AppServices, std.sys.Clock } {
-    if instance_id == 0 { return () }
-    if st.live.plugin.instance_id != instance_id {
-        app_plugin_root_on_http(mut st, host, instance_id, plugin_req_id, ev, now_ns)
-        return ()
-    }
-    let is_terminal = !(ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk)
-    if is_terminal {
-        let _ = plugin_remove_req(mut st.live.plugin.req_map, plugin_req_id)
-    }
-    if st.live.plugin.inst is .None { return () }
-    let msg = plugin_http_event_to_abi(plugin_req_id, ev)
-    app_plugin_send_event(mut st, host, msg, now_ns)
-    if app_plugin_no_view_idle(st) {
-        app_plugin_close(mut st, host)
-    }
-}
-
 /// Sync the active plugin view with `st.query` (called from `app_rebuild_rows`).
 priv fn app_plugin_on_query(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if st.query != st.live.plugin.last_query {
@@ -643,7 +620,7 @@ priv fn app_plugin_reload(mut st: LauncherState, mut vs: LauncherViewState, host
     st.live.plugin.pending_confirm = .None
     let ps = st.live.plugin
     if ps.wasm_path.len() == 0 {
-        app_set_toast(mut st, "No plugin module to reload", now_ns)
+        app_refuse(mut st, "No plugin module to reload", now_ns)
         return ()
     }
     let meta = PluginLaunchMeta {
@@ -657,6 +634,7 @@ priv fn app_plugin_reload(mut st: LauncherState, mut vs: LauncherViewState, host
         tint: ps.tint,
         no_view: ps.no_view,
         arg: ps.last_arg.clone(),
+        prefs: ps.prefs.clone(),
     }
     let bytes = Extensions.read_wasm(meta.wasm_path)
     if bytes.len() == 0 {
@@ -683,16 +661,25 @@ priv fn app_plugin_dispatch_action(
             }
         }
         RowActionKind.PluginReload => app_plugin_reload(mut st, mut vs, host, now_ns)
+        RowActionKind.OpenExtPrefs => {
+            let key = ext_pack_key(st.live.plugin.slug)
+            app_open_ext_prefs_for(mut st, mut vs, host, key, .Root, now_ns)
+        }
+        RowActionKind.PluginResetPrefs => app_plugin_prefs_reset(mut st, host, now_ns)
         RowActionKind.PluginResetData => {
             let slug = st.live.plugin.slug.clone()
             app_plugin_close(mut st, host)
             let kv_p = plugin_kv_path(st.home, slug)
             let sec_p = plugin_secrets_path(st.home, slug)
+            let prefs_p = plugin_prefs_path(st.home, slug)
+            if prefs_p.len() > 0 { Store.unlink(prefs_p) }
             if kv_p.len() > 0 { Store.unlink(kv_p) }
             if sec_p.len() > 0 { Store.unlink(sec_p) }
             plugin_sync_live_kv(mut st, slug, 0, plugin.host.PluginKv.new(), false)
             plugin_sync_live_kv(mut st, slug, 0, plugin.host.PluginKv.new(), true)
-            if st.live.plugin.wasm_path.len() > 0 {
+            if plugin_load_prefs(st.home, slug, st.live.plugin.prefs).incomplete(st.live.plugin.prefs) {
+                app_open_ext_prefs_for(mut st, mut vs, host, ext_pack_key(slug), .Root, now_ns)
+            } else if st.live.plugin.wasm_path.len() > 0 {
                 app_plugin_reload(mut st, mut vs, host, now_ns)
             } else {
                 app_set_toast(mut st, "Plugin data cleared", now_ns)
@@ -705,6 +692,8 @@ priv fn app_plugin_dispatch_action(
 /// Drain pending `YieldRequested` continuations and due plugin timers each frame.
 priv fn app_plugin_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     app_plugin_root_tick(mut st, host, now_ns)
+    app_plugin_background_tick(mut st, host, now_ns)
+    app_ext_call_tick(mut st, host, now_ns)
     if st.live.plugin.inst is .None || st.live.plugin.suspended { return () }
     if st.live.plugin.yield_pending {
         st.live.plugin.yield_pending = false
@@ -744,10 +733,5 @@ priv fn app_plugin_next_wait_ms(st: LauncherState, now_ns: u64) -> Option<u64> {
     } else {
         .None
     }
-    match (active_w, inline_w) {
-        (.Some(a), .Some(b)) => .Some(std.num.min(a, b))
-        (.Some(a), .None) => .Some(a)
-        (.None, .Some(b)) => .Some(b)
-        (.None, .None) => .None
-    }
+    wait_sooner(wait_sooner(active_w, inline_w), ext_call_wait_ms(st.live.plugin_root, now_ns))
 }

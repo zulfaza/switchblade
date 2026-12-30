@@ -1,0 +1,89 @@
+/// Emoji from the command line: `emoji.search`, `emoji.copy`, `emoji.keywords`, `emoji.tone`.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum EmojiOp { Search, Copy, Keywords, Tone }
+
+priv fn ctl_emoji_parse(op: str) -> Option<EmojiOp> {
+    match op {
+        "emoji.search" => .Some(.Search)
+        "emoji.copy" => .Some(.Copy)
+        "emoji.keywords" => .Some(.Keywords)
+        "emoji.tone" => .Some(.Tone)
+        _ => .None
+    }
+}
+
+priv fn ctl_emoji_json(st: LauncherState, i: u64) -> str {
+    let e = st.catalog.emojis[i]
+    let tone = EmojiToneStore.tone_for(st.catalog.emoji_tones, e.glyph, EmojiTone.from_default(st.overrides.emoji_skin_tone))
+    let toned = !(emoji_tone_people(e.glyph) is EmojiTonePeople.Nobody)
+    "{\"emoji\":${jstr(e.shown)},\"name\":${jstr(e.name)},\"category\":${jstr(emoji_category_name(e.category))},\"keywords\":${jstr(e.own_shown)},\"tone\":${if toned { jstr(tone.slug()) } else { "null" }}}"
+}
+
+priv fn ctl_emoji_hits(st: LauncherState, query: str, limit: u64) -> Vec<u64> needs { std.sys.Clock } {
+    [h.emoji_idx for h in search_emojis(st.catalog.emojis, query, st.catalog.usage, now_epoch_s(), limit)]
+}
+
+/// The catalog emoji that `text` is or names exactly.
+priv fn ctl_emoji_named(st: LauncherState, text: str) -> Result<u64, str> needs { std.sys.Clock } {
+    if text.len() == 0 { return .Err("name an emoji: the emoji or its exact name") }
+    if emoji_catalog_find_favorite(st.catalog.emojis, text) is .Some(i) { return .Ok(i) }
+    let low = std.text.lower(text)
+    for i: u64 in 0..st.catalog.emojis.len() { if st.catalog.emojis[i].name_lower == low { return .Ok(i) } }
+    let near: Vec<str> = ["${st.catalog.emojis[i].shown} ${st.catalog.emojis[i].name}" for i in ctl_emoji_hits(st, text, 5)]
+    .Err(if near.len() > 0 { "no emoji has the name '$text'; near: ${std.text.join(near, ", ")}" } else { "no emoji has the name '$text'" })
+}
+
+priv fn ctl_emoji_set_keywords(mut st: LauncherState, host: HostHandle, i: u64, text: str) -> Result<(), str> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.catalog.emojis[i].category is .Combos { return .Err("a saved combo has a name, not keywords") }
+    let next = st.catalog.emoji_keywords.clone()
+    EmojiKeywordStore.put(mut next, st.catalog.emojis[i].glyph, emoji_keywords_normalize(text))
+    if !app_commit_emoji_keywords(mut st, move next) { return .Err("Couldn’t save. Check emoji-keywords.tsv for changes.") }
+    emoji_catalog_set_keywords(mut st.catalog.emojis, st.catalog.emoji_keywords)
+    if st.mode is ViewMode.Emoji { app_rebuild_emoji_rows(mut st, host, now_epoch_s()) }
+    st.dirty = true
+    .Ok(())
+}
+
+priv fn ctl_emoji_set_tone(mut st: LauncherState, i: u64, slug: str) -> Result<(), str> needs { Store, std.sys.Fs } {
+    let glyph = st.catalog.emojis[i].glyph.clone()
+    let default = EmojiTone.from_default(st.overrides.emoji_skin_tone)
+    let people = emoji_tone_people(glyph)
+    if people is EmojiTonePeople.Nobody { return .Err("$glyph has no skin tones") }
+    let tone = EmojiTone.from_slug(if slug == "default" { default.slug() } else { slug }) ?? return .Err("no skin tone '$slug'; use default, none, light, medium-light, medium, medium-dark or dark, or two of them joined with +")
+    if tone is EmojiTone.Pair { .. } && !(people is EmojiTonePeople.Two) { return .Err("$glyph has one person") }
+    let next = st.catalog.emoji_tones.clone()
+    EmojiToneStore.put(mut next, glyph, tone, default)
+    if !app_commit_emoji_tones(mut st, move next) { return .Err("Couldn’t save. Check emoji-tones.tsv.") }
+    st.catalog.emojis[i].shown = emoji_with_tone(glyph, tone)
+    st.dirty = true
+    .Ok(())
+}
+
+priv fn ctl_emoji(mut st: LauncherState, host: HostHandle, op: EmojiOp, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let text = json_trimmed(req, "emoji")
+    if op is .Search {
+        let items: Vec<str> = [ctl_emoji_json(st, i) for i in ctl_emoji_hits(st, json_trimmed(req, "query"), ctl_search_limit(req))]
+        return ctl_ok_json("{\"emojis\":[${std.text.join(items, ",")}]}")
+    }
+    let at = match ctl_emoji_named(st, text) {
+        .Ok(i) => i
+        .Err(problem) => return ctl_err_json(problem)
+    }
+    let done: Result<(), str> = match op {
+        .Search => .Ok(())
+        .Copy => {
+            let mark = ctl_message_mark(mut st)
+            let glyph = st.catalog.emojis[at].shown.clone()
+            app_copy_to_clipboard(mut st, host, glyph, "Copied $glyph", now_ns)
+            match ctl_outcome_since(st, mark) { .Ok(_) => .Ok(()), .Err(reason) => .Err(reason) }
+        }
+        .Keywords => if json_has(req, "words") { ctl_emoji_set_keywords(mut st, host, at, json_trimmed(req, "words")) } else { .Ok(()) }
+        .Tone => if json_has(req, "tone") { ctl_emoji_set_tone(mut st, at, std.text.lower(json_trimmed(req, "tone"))) } else { .Ok(()) }
+    }
+    match done {
+        .Ok(_) => ctl_ok_json(ctl_emoji_json(st, at))
+        .Err(problem) => ctl_err_json(problem)
+    }
+}

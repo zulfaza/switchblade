@@ -1,0 +1,135 @@
+/// Search text inside clips: the words an image shows, and the words of a copied PDF or image file. The host
+/// reads them in a process of its own; the text stays in the 0600 history file and obeys the ignore rules.
+namespace switchblade
+
+/// What may be read for search.
+@derive(Eq, Copy)
+pub struct ClipTextScan {
+    pub images: bool = true
+    pub files: bool = false
+}
+
+/// A file whose text the host was asked for, under the number that its reply carries.
+@derive(Eq)
+pub struct ClipScanJob {
+    pub request: u64
+    pub path: str
+}
+
+/// Texts one save takes when many clips are read in a row.
+priv const CLIP_SCAN_SAVE_EVERY: u64 = 32
+
+/// Whether the text of `e` may be read under `scan`.
+@budget(max_heap_allocs: 0)
+priv fn clip_scan_allowed(scan: ClipTextScan, kind: ClipKind) -> bool {
+    match kind {
+        ClipKind.Image => scan.images
+        ClipKind.File => scan.files
+        ClipKind.Text | ClipKind.Link | ClipKind.Code | ClipKind.Color => false
+    }
+}
+
+/// The file whose text a search can find for `e`: an image clip's own file, or a file clip's only PDF or image.
+priv fn clip_scan_path(e: ClipEntry) -> Option<str> {
+    if e.kind is ClipKind.Image { return if e.image_path.len() > 0 { .Some(e.image_path.clone()) } else { .None } }
+    if e.files.len() != 1 { return .None }
+    if clip_files_all_images(e.files) || file_preview_ext(e.files[0]) == "pdf" { .Some(e.files[0].clone()) } else { .None }
+}
+
+/// True while the text of `e` is still to come.
+priv fn clip_scan_pending(scan: ClipTextScan, e: ClipEntry) -> bool {
+    !e.ocr_done && clip_scan_allowed(scan, e.kind) && clip_scan_path(e) is .Some
+}
+
+priv fn clip_set_scan_text(mut e: ClipEntry, text: str, done: bool) {
+    e.ocr_text = text.clone()
+    e.ocr_done = done
+    e.lower = if e.kind is ClipKind.Image { clip_image_lower(e.img_w, e.img_h, e.image_path, text) } else { clip_files_lower(e.text, text) }
+}
+
+/// Use `scan` from now on and forget the text of clips it no longer allows; how many clips changed.
+pub fn ClipboardHistory.set_text_scan(mut h: ClipboardHistory, scan: ClipTextScan) -> u64 {
+    h.text_scan = scan
+    let changed: u64 = 0
+    for i: u64 in 0..h.items.len() {
+        if h.items[i].ocr_done && !clip_scan_allowed(scan, h.items[i].kind) {
+            clip_set_scan_text(mut h.items[i], "", false)
+            changed += 1
+        }
+    }
+    changed
+}
+
+/// Take the scan setting over from the overrides, and save when that removed stored text.
+priv fn app_sync_clip_text_scan(mut st: LauncherState, now_ns: u64) needs { Store } {
+    let scan = ClipTextScan { images: st.overrides.clip_image_text, files: st.overrides.clip_file_text }
+    if ClipboardHistory.set_text_scan(mut st.clipboard, scan) > 0 && !app_save_clipboard(st) { app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns) }
+    st.dirty = true
+}
+
+/// Ask the host for the text of the newest clip that still needs it, one file at a time, so a clip deleted or
+/// a setting turned off in the meantime is never read. Saves the texts taken over when none is left.
+priv fn app_queue_clip_text(mut st: LauncherState, host: HostHandle) needs { Lookup, Store } {
+    if !st.is_live() || st.clipboard.scan_job is .Some { return () }
+    for path in ClipboardHistory.pending_ocr_paths(st.clipboard) {
+        let request = host_ocr_image(host, path)
+        if request > 0 {
+            st.clipboard.scan_job = .Some(ClipScanJob { request, path: path.clone() })
+            return ()
+        }
+    }
+    app_save_clip_texts(mut st)
+}
+
+priv fn app_save_clip_texts(mut st: LauncherState) needs { Store } {
+    if st.clipboard.scan_unsaved > 0 && app_save_clipboard(st) { st.clipboard.scan_unsaved = 0 }
+}
+
+/// Keep one `request<TAB>text` record from the host; text an ignore rule matches is dropped. False when it
+/// does not answer the file being read, or no clip wants it any more.
+priv fn clip_keep_scan_record(mut h: ClipboardHistory, o: OverrideStore, rec: str) -> bool {
+    let tab = find_sub_from(rec, "\t", 0) ?? return false
+    let request = std.num.parse_u64(rec[0..tab]) ?? return false
+    let job = h.scan_job.clone() ?? return false
+    if job.request != request { return false }
+    h.scan_job = .None
+    let text = rec[(tab + 1)..rec.len()].clone()
+    ClipboardHistory.set_image_ocr(mut h, job.path, if clip_should_skip_text(o, text) { "" } else { text })
+}
+
+priv fn app_take_clip_texts(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    let changed = false
+    for rec in host_ocr_drain(host) {
+        if clip_keep_scan_record(mut st.clipboard, st.overrides, rec) {
+            changed = true
+            st.clipboard.scan_unsaved += 1
+        }
+    }
+    if st.clipboard.scan_unsaved >= CLIP_SCAN_SAVE_EVERY { app_save_clip_texts(mut st) }
+    app_queue_clip_text(mut st, host)
+    if changed { app_show_clip_change(mut st, app_selected_clip_id(st)) }
+}
+
+priv fn app_toggle_clip_image_text(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let next = !st.overrides.clip_image_text
+    st.overrides.clip_image_text = next
+    app_commit_override_toggle(mut st, host, next, "Text in images is searchable", "Text in images is not read", now_ns)
+    app_sync_clip_text_scan(mut st, now_ns)
+    app_queue_clip_text(mut st, host)
+}
+
+priv fn app_toggle_clip_file_text(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let next = !st.overrides.clip_file_text
+    st.overrides.clip_file_text = next
+    app_commit_override_toggle(mut st, host, next, "Text in copied files is searchable", "Text in copied files is not read", now_ns)
+    app_sync_clip_text_scan(mut st, now_ns)
+    app_queue_clip_text(mut st, host)
+}
+
+/// Read back the `text` column of an image or file row.
+priv fn clip_decode_scan_text(mut e: ClipEntry, col: str) {
+    let tag = "OCR1:"
+    if col.len() > 2 * CLIP_MAX_BYTES + tag.len() || !std.text.starts_with(col, tag) { return () }
+    let text = tsv_unescape(col[tag.len()..col.len()].clone())
+    if text.len() <= CLIP_MAX_BYTES { clip_set_scan_text(mut e, text, true) }
+}

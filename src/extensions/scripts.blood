@@ -10,6 +10,14 @@ priv const SCRIPT_DEFAULT_SYMBOL: str = "terminal.fill"
 priv const SCRIPT_PASTE_BACK_BIT: u64 = 256
 /// Per-run wire bit requesting detached `fork+execvp` launch for `$PATH` executables (no 15s watchdog).
 priv const SCRIPT_DETACHED_BIT: u64 = 512
+/// Per-run wire bit requesting copy-to-clipboard on exit 0 (Run on Clipboard & Copy, legacy ext full_output).
+priv const SCRIPT_COPY_BACK_BIT: u64 = 1024
+/// Per-run wire bit marking `arg` as NUL-terminated positional argv entries (up to 3: `$1`..`$3`).
+priv const SCRIPT_ARGV_NUL_BIT: u64 = 2048
+/// Maximum positional arguments parsed from `@raycast.argument1`..`argument3`.
+priv const SCRIPT_MAX_ARGS: u64 = 3
+/// Native captured stdout/stderr cap in bytes (matches macOS, Linux, and Windows runners).
+priv const SCRIPT_OUTPUT_MAX_BYTES: u64 = 32768
 /// Maximum number of `$PATH` executables indexed into `ScriptCatalog` so a full `/usr/bin` fits cleanly.
 priv const SCRIPT_PATH_MAX_COMMANDS: u64 = 8192
 priv const SCRIPT_SCAN_PATH_BUF_CAP: u64 = 524288
@@ -21,7 +29,7 @@ pub struct ScriptId {
 }
 
 /// How a finished script reports back: Compact toasts its first output line, Silent says nothing
-/// unless it fails, FullOutput copies everything it printed, and Paste pastes trimmed stdout back.
+/// unless it fails, FullOutput opens a scrollable output view, and Paste pastes trimmed stdout back.
 @derive(Eq, Copy)
 pub enum ScriptMode {
     Compact,
@@ -36,6 +44,17 @@ pub enum ScriptInput {
     None,
     Selection,
     Clipboard,
+}
+
+/// One positional argument declared by `@switchblade.arg` or `@raycast.argument1`..`argument3`.
+@derive(Eq)
+pub struct ScriptArg {
+    /// 0-based positional slot (0 = `$1`, 1 = `$2`, 2 = `$3`).
+    pub slot: u8 = 0
+    pub placeholder: str
+    pub optional: bool = false
+    pub password: bool = false
+    pub percent_encoded: bool = false
 }
 
 pub struct ScriptCmd {
@@ -59,6 +78,7 @@ pub struct ScriptCmd {
     /// Ask for a second ↵ before every run.
     pub needs_confirm: bool = false
     pub arg_placeholder: str = ""
+    pub args: Vec<ScriptArg> = []
     pub cwd: str = ""
     pub is_path_cmd: bool = false
     pub keywords_lower: str
@@ -75,6 +95,7 @@ pub struct ScriptRunResult {
     pub exit_code: u32
     pub mode: ScriptMode
     pub paste_back: bool = false
+    pub copy_back: bool = false
     pub path: str
     pub output: str
 }
@@ -84,6 +105,7 @@ pub struct ScriptRunResult {
 pub enum ScriptOutcome {
     StayHidden,
     Toast { msg: str },
+    ShowOutput { title: str, text: str, exit_code: u32, truncated: bool },
     CopyOutput { text: str, msg: str },
     PasteOutput { text: str, label: str },
     Failed { msg: str },
@@ -144,26 +166,75 @@ priv fn script_unquote(raw: str) -> str {
     }
 }
 
-/// Parse Raycast `@raycast.argument1 {"type":"text","placeholder":"..."}` JSON (or plain text).
-priv fn script_parse_raycast_arg(raw: str) -> Option<str> {
+@budget(max_heap_allocs: 0)
+priv fn script_arg_slot(key: str) -> Option<u8> {
+    if key == "argument1" { .Some(0) }
+    else if key == "argument2" { .Some(1) }
+    else if key == "argument3" { .Some(2) }
+    else { .None }
+}
+
+/// Parse Raycast `@raycast.argument1`..`argument3` JSON (`text` or `password`; dropdowns ignored) or plain text.
+priv fn script_parse_raycast_arg(raw: str, slot: u8) -> Option<ScriptArg> {
     let trimmed = std.text.trim(raw)
     if trimmed.len() == 0 {
-        Option<str>.None
+        .None
     } else if trimmed.byte(0) == '{' {
-        match json_parse(trimmed) {
-            .Some(obj) => {
-                if obj is std.json.Value.Object { .. } {
-                    let ph = json_trimmed(obj, "placeholder")
-                    Option<str>.Some(if ph.len() > 0 { ph } else { "Argument" })
-                } else {
-                    Option<str>.None
-                }
-            }
-            .None => Option<str>.None
-        }
+        let obj = json_parse(trimmed) ?? return .None
+        if !(obj is std.json.Value.Object { .. }) { return .None }
+        let ty = std.text.lower(json_trimmed(obj, "type"))
+        if ty.len() > 0 && ty != "text" && ty != "password" { return .None }
+        let ph = json_trimmed(obj, "placeholder")
+        .Some(ScriptArg {
+            slot,
+            placeholder: if ph.len() > 0 { ph } else { "Argument" },
+            optional: json_bool(obj, "optional", false),
+            password: ty == "password",
+            percent_encoded: json_bool(obj, "percentEncoded", false),
+        })
     } else {
         let plain = script_unquote(trimmed)
-        Option<str>.Some(if plain.len() > 0 { plain } else { "Argument" })
+        .Some(ScriptArg { slot, placeholder: if plain.len() > 0 { plain } else { "Argument" } })
+    }
+}
+
+/// True when `sc` needs the multi-field form instead of the single inline Root argument chip.
+@budget(max_heap_allocs: 0)
+priv fn script_uses_arg_form(sc: ScriptCmd) -> bool {
+    sc.args.len() > 1 || (sc.args.len() == 1 && (sc.args[0].password || sc.args[0].optional || sc.args[0].slot > 0))
+}
+
+/// Build direct positional `argv` (`$1`..`$3`) from form `values` aligned with `sc.args`.
+/// Preserves empty slots before a later filled slot and drops trailing empty slots.
+priv fn script_build_argv(sc: ScriptCmd, values: Vec<str>) -> Vec<str> {
+    let slots: Vec<str> = ["", "", ""]
+    let n = std.num.min(sc.args.len(), values.len())
+    for i: u64 in 0..n {
+        let spec = sc.args[i]
+        let idx = spec.slot.to_u64()
+        if idx >= SCRIPT_MAX_ARGS { continue }
+        let raw = if spec.password { values[i].clone() } else { std.text.trim(values[i]) }
+        slots[idx] = if spec.percent_encoded && raw.len() > 0 { quicklink_percent_encode(raw) } else { raw }
+    }
+    let keep: u64 = SCRIPT_MAX_ARGS
+    while keep > 0 && slots[keep - 1].len() == 0 { keep = keep - 1 }
+    let out: Vec<str> = []
+    for i: u64 in 0..keep { out.push(slots[i].clone()) }
+    out
+}
+
+/// Encode `ctx` into the `run_script` `arg` byte slice and effective `mode_code`.
+/// Multi-arg runs (or a leading empty slot) use NUL-terminated entries with `SCRIPT_ARGV_NUL_BIT`.
+priv fn script_encode_run_args(mode_code: u64, ctx: ScriptRunContext) -> (Vec<u8>, u64) {
+    if ctx.args.len() > 1 || (ctx.args.len() == 1 && ctx.args[0].len() == 0) {
+        let bounded: Vec<str> = []
+        let n = std.num.min(ctx.args.len(), SCRIPT_MAX_ARGS)
+        for i: u64 in 0..n { bounded.push(ctx.args[i].clone()) }
+        (ext_encode_argv_nul(bounded), mode_code | SCRIPT_ARGV_NUL_BIT)
+    } else if ctx.args.len() == 1 {
+        (std.bytes.of_str(ctx.args[0]), mode_code)
+    } else {
+        (std.bytes.of_str(ctx.arg), mode_code)
     }
 }
 
@@ -260,9 +331,8 @@ priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home:
     let icon_dark_path: str = ""
     let mode = ScriptMode.Compact
     let input = ScriptInput.None
-    let takes_arg = false
-    let arg_placeholder: str = ""
     let needs_confirm = false
+    let arg_slots: Vec<Option<ScriptArg>> = [.None, .None, .None]
     let cwd: str = ""
     let kws: str = ""
     let n: u64 = 0
@@ -271,9 +341,8 @@ priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home:
         n = n + 1
         if script_header_kv(line) is .Some(kv) {
             if kv.key == "arg" {
-                takes_arg = true
                 let ph = script_unquote(kv.value)
-                arg_placeholder = if ph.len() > 0 { ph } else { "Argument" }
+                arg_slots[0] = .Some(ScriptArg { slot: 0, placeholder: if ph.len() > 0 { ph } else { "Argument" } })
                 continue
             }
             if kv.key == "needsconfirmation" {
@@ -284,10 +353,9 @@ priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home:
             if kv.key == "title" { title = kv.value.clone() }
             else if kv.key == "mode" { mode = script_mode_parse(kv.value) }
             else if kv.key == "input" { input = script_input_parse(kv.value) }
-            else if kv.key == "argument1" {
-                if script_parse_raycast_arg(kv.value) is .Some(ph) {
-                    takes_arg = true
-                    arg_placeholder = ph
+            else if script_arg_slot(kv.key) is .Some(slot) {
+                if script_parse_raycast_arg(kv.value, slot) is .Some(spec) {
+                    arg_slots[slot.to_u64()] = .Some(spec)
                 }
             }
             else if kv.key == "cwd" || kv.key == "currentdirectorypath" { cwd = script_unquote(kv.value) }
@@ -321,6 +389,10 @@ priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home:
     let kw_terms = split_query_terms(std.text.replace(kw_low, ",", " "))
     let ws: Vec<u64> = []
     for kw in kw_terms { ws.push(compute_word_starts(kw)) }
+    let args: Vec<ScriptArg> = []
+    for s in arg_slots { if s is .Some(a) { args.push(a.clone()) } }
+    let takes_arg = args.len() > 0
+    let arg_placeholder = if takes_arg { args[0].placeholder.clone() } else { "" }
     let slug = std.text.lower(file)
     ScriptCmd {
         id,
@@ -339,6 +411,7 @@ priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home:
         takes_arg,
         needs_confirm,
         arg_placeholder,
+        args,
         cwd,
         keywords_lower: kw_low,
         kws_lower: kw_terms,
@@ -565,7 +638,8 @@ pub fn ScriptCatalog.parse_result_wire(raw: str) -> Option<ScriptRunResult> {
         } else {
             let m = script_mode_from_code(mode_raw)
             let paste_back = (mode_raw & SCRIPT_PASTE_BACK_BIT) != 0 || (m is ScriptMode.Paste)
-            Option<ScriptRunResult>.Some(ScriptRunResult { exit_code: code.to_u32(), mode: m, paste_back, path, output: tsv_unescape(f[3]) })
+            let copy_back = (mode_raw & SCRIPT_COPY_BACK_BIT) != 0
+            Option<ScriptRunResult>.Some(ScriptRunResult { exit_code: code.to_u32(), mode: m, paste_back, copy_back, path, output: tsv_unescape(f[3]) })
         }
     }
 }
@@ -581,25 +655,30 @@ priv fn script_first_line(output: str) -> str {
     if first.len() <= 120 { first } else { "${first[0..utf8_floor(first, 119)]}…" }
 }
 
-/// What a run of the script titled `title` reports: a failure names its first output line (or exit
-/// code); otherwise Silent stays quiet, Compact toasts its first line, FullOutput copies all of it,
-/// and Paste (or per-run `paste_back`) pastes trimmed stdout back into the frontmost app.
+/// What a run of the script titled `title` reports: FullOutput (without `paste_back`/`copy_back`)
+/// opens the scrollable output view (including non-zero exit status) without changing the clipboard;
+/// other failures name their first output line (or exit code); Silent stays quiet, Compact toasts
+/// its first line, `copy_back` copies trimmed stdout, and Paste pastes it into the frontmost app.
 priv fn script_outcome(res: ScriptRunResult, title: str) -> ScriptOutcome {
+    if (res.mode is ScriptMode.FullOutput) && !res.paste_back && !res.copy_back {
+        let truncated = res.output.len() >= SCRIPT_OUTPUT_MAX_BYTES
+        let text = std.text.trim_end(res.output)
+        return ScriptOutcome.ShowOutput { title: title.clone(), text, exit_code: res.exit_code, truncated }
+    }
     let first = script_first_line(res.output)
     if res.exit_code != 0 {
         ScriptOutcome.Failed { msg: if first.len() > 0 { "Script error: $first" } else { "Script error: $title exited ${res.exit_code}" } }
     } else if res.paste_back || (res.mode is ScriptMode.Paste) {
         let text = std.text.trim(res.output)
         if text.len() == 0 { ScriptOutcome.Toast { msg: "Ran $title" } } else { ScriptOutcome.PasteOutput { text, label: title.clone() } }
+    } else if res.copy_back {
+        let text = std.text.trim_end(res.output)
+        if text.len() == 0 { ScriptOutcome.Toast { msg: "Ran $title" } } else { ScriptOutcome.CopyOutput { msg: "Copied output (${std.text.char_count(text)} chars)", text } }
     } else {
         match res.mode {
             ScriptMode.Silent => ScriptOutcome.StayHidden
             ScriptMode.Compact => ScriptOutcome.Toast { msg: if first.len() > 0 { first } else { "Ran $title" } }
-            ScriptMode.FullOutput => {
-                let text = std.text.trim_end(res.output)
-                if text.len() == 0 { ScriptOutcome.Toast { msg: "Ran $title" } } else { ScriptOutcome.CopyOutput { msg: "Copied output (${std.text.char_count(text)} chars)", text } }
-            }
-            ScriptMode.Paste => ScriptOutcome.Toast { msg: "Ran $title" }
+            ScriptMode.FullOutput | ScriptMode.Paste => ScriptOutcome.Toast { msg: "Ran $title" }
         }
     }
 }

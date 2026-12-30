@@ -265,12 +265,20 @@ test "inline_ghost_suffix computes ASCII case-insensitive completion suffixes cl
     assert inline_ghost_suffix("gho", "Ghostty") == "stty"
 }
 
-test "focused_compact_height, Hide Row Types rules, and panel height spring/instant motion" {
-    assert focused_compact_height(false, 0) == COMPACT_SEARCH_H && COMPACT_SEARCH_H == 56.0
-    assert focused_compact_height(true, 0) == COMPACT_SEARCH_H + ROOT_BANNER_H + COMPACT_BOTTOM_PAD
-    assert focused_compact_height(false, 2) == COMPACT_SEARCH_H + 2.0 * ROOT_ROW_H + COMPACT_BOTTOM_PAD
-    assert focused_compact_height(true, 2) == COMPACT_SEARCH_H + ROOT_BANNER_OFFSET + 2.0 * ROOT_ROW_H + COMPACT_BOTTOM_PAD
-    assert focused_compact_height(false, 9) == focused_compact_height(false, COMPACT_MAX_PINS)
+test "compact panel height, Hide Row Types rules, and panel height spring/instant motion" {
+    assert COMPACT_SEARCH_H == 56.0
+    let cst = test_launcher(ViewMode.Root, true)
+    cst.overrides.labs_focused_search = true
+    assert app_target_panel_height(cst) == COMPACT_SEARCH_H
+    cst.live.root_widgets = [ActiveWidget { kind: WidgetKind.Weather, symbol: "sun.max.fill", title: "72°F", detail: "Clear" }]
+    assert app_target_panel_height(cst) == COMPACT_SEARCH_H
+    cst.rows = [
+        DisplayRow { kind: DisplayRowKind.App, title: "Safari", subtitle: "", kind_label: "Application", copy_text: "", is_pinned: true },
+        DisplayRow { kind: DisplayRowKind.Command, title: "Settings", subtitle: "", kind_label: "Command", copy_text: "", is_pinned: true },
+    ]
+    assert app_target_panel_height(cst) == COMPACT_SEARCH_H
+    cst.panel.labs_root_expanded = true
+    assert app_target_panel_height(cst) == PANEL_H
 
     let app_row = DisplayRow { kind: DisplayRowKind.App, title: "Safari", subtitle: "/Applications", kind_label: "Application", copy_text: "" }
     let file_row = DisplayRow { kind: DisplayRowKind.Entry, title: "call.blood", subtitle: "~/tree-s44/src/check", kind_label: "Document", copy_text: "" }
@@ -436,15 +444,108 @@ test "Widget ink settles in place and switch reversals stay continuous" {
         view_emit_widget_strip(mut vs, cards, .None, GlassConfig {}, WidgetStripOptions {}, 0, vt_full())
     }
     assert !vs.any_active && vt_rect(vs.buffers.quads[0].rect) == anchor
-    assert widget_switch_progress(mut vs, 0, .Weather, false) == 0.0
-    assert widget_switch_progress(mut vs, 0, .Weather, true) == 0.0
+    assert widget_switch_progress(mut vs, 0, .Weather, "", false) == 0.0
+    assert widget_switch_progress(mut vs, 0, .Weather, "", true) == 0.0
     vs.widget_motion.time = 1.12
-    let p = widget_switch_progress(mut vs, 0, .Weather, true)
+    let p = widget_switch_progress(mut vs, 0, .Weather, "", true)
     assert p > 0.4 && p < 1.0
-    assert widget_switch_progress(mut vs, 0, .Weather, false) == p
-    assert widget_switch_progress(mut vs, 0, .Timer, true) == 1.0
+    assert widget_switch_progress(mut vs, 0, .Weather, "", false) == p
+    assert widget_switch_progress(mut vs, 0, .Timer, "", true) == 1.0
+    assert widget_switch_progress(mut vs, 8, .Plugin, "a/one", false) == 0.0
+    assert widget_switch_progress(mut vs, 8, .Plugin, "b/two", true) == 1.0
     vs.frame_snap = true
-    assert widget_switch_progress(mut vs, 0, .Timer, false) == 0.0
+    assert widget_switch_progress(mut vs, 0, .Timer, "", false) == 0.0
     vs.settle_motion()
     assert !vs.widget_motion.ready
+}
+
+test "compact empty Root renders input-only strip without widgets, pinned rows, or hit targets" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let now_s: i64 = 1_700_000_000
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.overrides.labs_focused_search = true
+            st.catalog.cat = CatalogIndex.demo()
+            st.catalog.cmds = builtin_commands()
+            st.weather = WeatherState.demo()
+            st.live.np = NowPlayingState.demo(now_s)
+            st.live.widgets_cfg = WidgetConfig.from_slug_list("weather,now_playing")
+            st.rows = [
+                row_from_app(st.catalog.cat.apps[1], 1, true, RankReceipt {}),
+                DisplayRow { kind: DisplayRowKind.Command, title: "Search Menu Items", subtitle: "", kind_label: "Command", copy_text: "", uri_key: "cmd:menu_items", is_pinned: true },
+                row_from_app(st.catalog.cat.apps[3], 3, false, RankReceipt {}),
+            ]
+            st.live.strip_sel = .Some(0)
+            app_sync_live_widgets(mut st, now_s)
+            assert st.live.root_widgets.len() == 2 && (st.live.strip_sel is .None)
+            assert focused_compact(st) && !root_widgets_visible(st)
+            assert app_target_panel_height(st) == COMPACT_SEARCH_H
+            let lv = root_viewport(st)
+            assert root_visible_count(st) == 0 && lv.count == 0 && lv.h == 0.0 && lv.leading_h == 0.0
+            assert app_running_announcement(mut st) == ""
+            assert !menu_items_command_at(st, 1)
+
+            let wr = root_widget_card_rect(0, 2, root_widgets_wide_first(st.live.root_widgets), LIST_TOP)
+            assert app_hit_root_widget(st, wr.x + 10.0, wr.y + 10.0) is .None
+            assert hit_test_list_row(lv, 100.0, LIST_TOP + 10.0, 0.0) is .None
+            assert app_hit_mode_row(st, 100.0, LIST_TOP + ROOT_BANNER_OFFSET + 10.0) is .None
+
+            let vs = LauncherViewState.new()
+            vs.widget_motion.ready = true
+            let opts = FrameOptions { mode: ViewMode.Root, headless: true }
+            provide { TextMeasure.Fixed } {
+                render_launcher(mut vs, st, opts, now_s, 1_000_000_000)
+                assert vs.panel_h == COMPACT_SEARCH_H && !vs.widget_motion.ready
+                assert vs.footer_hits.len() == 0 && vs.scrollbar_hits.len() == 0
+                let snap = build_ui_snapshot(st, vs)
+                assert snap.elements.len() == 1 && snap.elements[0].ref_id == "chrome:search"
+                assert snap.audit_warnings.len() == 0
+
+                // Clicking where a widget or pinned row would sit does nothing while compact.
+                app_handle_mouse_down(mut st, mut vs, host, wr.x + 10.0, wr.y + 10.0, 0, 1_100_000_000)
+                assert st.visible && (st.mode is ViewMode.Root) && !st.overlay.actions.open
+                app_handle_mouse_down(mut st, mut vs, host, 100.0, LIST_TOP + ROOT_BANNER_OFFSET + 10.0, 0, 1_200_000_000)
+                assert st.visible && (st.mode is ViewMode.Root) && !vs.pin_drag.dragging()
+
+                // Typing expands normally to show results and footer.
+                st.query = "a"
+                assert !focused_compact(st) && app_target_panel_height(st) == PANEL_H
+                render_launcher(mut vs, st, opts, now_s, 2_000_000_000)
+                assert vs.panel_h == PANEL_H && vs.footer_hits.len() > 0
+                let typed = build_ui_snapshot(st, vs)
+                assert typed.elements.any(|e: UiElement| -> bool { e.ref_id == "row:0" })
+
+                // Clearing collapses back to the input-only strip, even mid-spring.
+                st.query = ""
+                assert focused_compact(st) && app_target_panel_height(st) == COMPACT_SEARCH_H
+                let spr = FrameOptions { mode: ViewMode.Root, headless: false, reduced_motion: false, expand_spring: true }
+                render_launcher(mut vs, st, spr, now_s, 2_010_000_000)
+                assert vs.panel_h > HEADER_H + 4.0 && vs.footer_hits.len() == 0 && vs.icons.len() == 0
+                render_launcher(mut vs, st, opts, now_s, 3_000_000_000)
+                assert vs.panel_h == COMPACT_SEARCH_H && vs.footer_hits.len() == 0
+                let cleared = build_ui_snapshot(st, vs)
+                assert cleared.elements.len() == 1 && cleared.elements[0].ref_id == "chrome:search"
+
+                // Sub-views and overlays expand normally.
+                st.panel.knobs_open = true
+                assert !focused_compact(st) && app_target_panel_height(st) == PANEL_H
+                st.panel.knobs_open = false
+                st.mode = ViewMode.Widgets
+                assert !focused_compact(st) && app_target_panel_height(st) == PANEL_H && root_widgets_visible(st)
+                st.mode = ViewMode.Root
+
+                // Non-compact mode keeps widgets, pinned rows, hit targets, and full height.
+                st.overrides.labs_focused_search = false
+                assert !focused_compact(st) && root_widgets_visible(st) && app_target_panel_height(st) == PANEL_H
+                assert root_visible_count(st) == st.rows.len() && menu_items_command_at(st, 1)
+                assert app_hit_root_widget(st, wr.x + 10.0, wr.y + 10.0) == Option<u64>.Some(0)
+                render_launcher(mut vs, st, opts, now_s, 4_000_000_000)
+                let full = build_ui_snapshot(st, vs)
+                assert full.elements.any(|e: UiElement| -> bool { e.ref_id == "widget:0" })
+                assert full.elements.any(|e: UiElement| -> bool { e.ref_id == "row:0" })
+            }
+        }
+    }
 }

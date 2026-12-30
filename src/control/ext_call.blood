@@ -1,0 +1,271 @@
+/// Extension commands that control requests run apart from the open view: their state, the text that
+/// a reply carries, and the record of finished runs.
+namespace switchblade
+
+priv const EXT_CALLS_MAX: u64 = 4
+priv const EXT_CALL_TIMEOUT_S: u64 = 30
+priv const EXT_CALL_TIMEOUT_MAX_S: u64 = 120
+priv const EXT_CALL_IDLE_NS: u64 = 300_000_000_000
+priv const EXT_CALL_SOON_MS: u64 = 1_000
+priv const EXT_CALL_NOTES_MAX: u64 = 64
+priv const EXT_CALL_TAG: str = "ctl:"
+priv const EXT_RUNS_MAX: u64 = 64
+
+/// Who started an instance outside the open view.
+@derive(Eq)
+priv enum PluginRunOrigin {
+    Panel,
+    Schedule,
+    /// A control request. `selection` is the text that the request passed.
+    Call { selection: str },
+}
+
+priv struct PluginRootStart {
+    trigger: plugin.Trigger
+    origin: PluginRunOrigin = .Panel
+}
+
+/// The host facts for one turn. A background run gets the time only, and a control request never
+/// gets the text that the user selected.
+priv fn plugin_origin_turn(st: LauncherState, host: HostHandle, origin: PluginRunOrigin, grants: plugin.Grants, now_ns: u64) -> plugin.host.TurnInput needs { Clipboard, Input, std.sys.Clock } {
+    match origin {
+        .Panel => plugin_make_turn(st, host, grants, now_ns)
+        .Schedule => plugin_time_turn(now_ns)
+        .Call { selection } => plugin.host.TurnInput {
+            selected_text: if grants.selection { selection.clone() } else { "" },
+            clipboard_text: if grants.clipboard is .ReadWrite { ctl_clip_current(st, host).ok() ?? "" } else { "" },
+            ..plugin_make_turn(st, host, plugin.Grants { selection: false, clipboard: .None, ..grants.clone() }, now_ns)
+        }
+    }
+}
+
+/// How one run of a command ended.
+@derive(Eq)
+pub enum PluginRunEnd {
+    /// Nothing ran, for example because a required preference is not set.
+    Skipped,
+    Finished { took_ms: u64 },
+    Failed { reason: str, took_ms: u64 },
+}
+
+@derive(Eq, Copy)
+pub enum ExtRunSource {
+    Schedule,
+    Control,
+}
+
+@derive(Eq)
+pub struct ExtRunRecord {
+    pub uri_key: str
+    pub source: ExtRunSource
+    pub ended_s: i64
+    pub end: PluginRunEnd
+}
+
+/// What a command did instead of drawing it on the panel.
+@derive(Eq)
+pub enum ExtCallNote {
+    Toast { text: str },
+    /// `text` is `.None` for a concealed value.
+    Copied { text: Option<str> },
+    /// Text that the command wanted to type into the front app.
+    Paste { text: str },
+    Opened { target: str, ok: bool },
+    Launched,
+}
+
+@derive(Eq)
+pub enum ExtCallState {
+    Running,
+    /// The command shows a view and accepts actions.
+    Ready,
+    Done,
+    Failed { reason: str },
+}
+
+/// The live plugin instance of a call.
+pub struct ExtCallRun {
+    pub inst: plugin.host.PluginInstance
+    /// `(router_req_id, plugin_req_id)` for in-flight HTTP requests owned by this call.
+    pub req_map: Vec<(u64, u64)>
+}
+
+pub struct ExtCall {
+    /// Session number, and the instance ID for late answers.
+    pub id: u64
+    pub uri_key: str
+    pub title: str
+    pub module: PluginModule
+    pub no_view: bool
+    pub selection: str
+    pub state: ExtCallState = .Running
+    pub query: str = ""
+    pub view: plugin.View = .None
+    pub notes: Vec<ExtCallNote> = []
+    pub output: Option<str> = .None
+    pub yielded: bool = false
+    pub started_ns: u64
+    pub deadline_ns: u64
+    pub took_ms: u64 = 0
+    pub used_ns: u64
+    pub run: Option<ExtCallRun> = .None
+}
+
+priv fn plugin_trap_reason(inst: plugin.host.PluginInstance) -> str {
+    match inst.last_trap() {
+        .Some(trap) => trap.reason
+        .None => "the extension stopped"
+    }
+}
+
+priv fn ext_call_index(pr: PluginRootState, id: u64) -> Option<u64> {
+    for i: u64 in 0..pr.calls.len() {
+        if pr.calls[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ext_call_note(mut st: LauncherState, id: u64, move note: ExtCallNote) {
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ()
+    if st.live.plugin_root.calls[i].notes.len() < EXT_CALL_NOTES_MAX { st.live.plugin_root.calls[i].notes.push(note) }
+}
+
+priv fn ext_call_yielded(mut st: LauncherState, id: u64) {
+    let i = ext_call_index(st.live.plugin_root, id) ?? return ()
+    st.live.plugin_root.calls[i].yielded = true
+}
+
+priv fn plugin_view_loading(view: plugin.View) -> bool {
+    match view {
+        .List(v) => v.loading
+        .Grid(v) => v.loading
+        .Detail(v) => v.loading
+        .Form(v) => v.loading
+        .Inline(v) => v.loading
+        .Widget(v) => v.loading
+        .MenuBar(_) | .None => false
+    }
+}
+
+/// True while `run` still works: it waits for an answer, or a timer changes its view soon. A command
+/// without a view works until its last timer.
+priv fn ext_call_busy(call: ExtCall, run: ExtCallRun, now_ns: u64) -> bool {
+    if call.yielded || run.inst.in_flight_count() > 0 { return true }
+    let due_ms = run.inst.next_timer_ms() ?? return false
+    call.no_view || plugin_view_loading(call.view) || due_ms <= now_ns / 1_000_000 + EXT_CALL_SOON_MS
+}
+
+/// Keep how the last run of `uri_key` ended; the oldest record leaves a full list.
+priv fn ext_run_record(mut pr: PluginRootState, uri_key: str, source: ExtRunSource, end: PluginRunEnd, now_s: i64) {
+    if end is .Skipped { return () }
+    pr.runs.retain(|r: ExtRunRecord| -> bool { r.uri_key != uri_key })
+    if pr.runs.len() >= EXT_RUNS_MAX { let _ = (try pr.runs.remove(0)).ok() }
+    pr.runs.push(ExtRunRecord { uri_key: uri_key.clone(), source, ended_s: now_s, end: end.clone() })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wait_sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) => .Some(x)
+        (.None, other) => other
+    }
+}
+
+/// Delay in milliseconds until a call needs a turn, reaches its time limit or expires, or `.None`.
+@budget(max_heap_allocs: 0)
+priv fn ext_call_wait_ms(pr: PluginRootState, now_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for call in pr.calls {
+        let running = call.state is .Running
+        let end_ns = if running { call.deadline_ns } else { call.used_ns + EXT_CALL_IDLE_NS }
+        best = wait_sooner(best, .Some(if end_ns <= now_ns { 1 } else { (end_ns - now_ns) / 1_000_000 + 1 }))
+        if !running { continue }
+        if call.yielded { best = .Some(1) }
+        if call.run is .Some(run) && run.inst.next_timer_ms() is .Some(due_ms) {
+            let mono_ms = now_ns / 1_000_000
+            best = wait_sooner(best, .Some(if due_ms <= mono_ms { 1 } else { due_ms - mono_ms }))
+        }
+    }
+    best
+}
+
+priv fn ext_call_actions(view: plugin.View, item_id: str) -> Option<Vec<plugin.Action>> {
+    match view {
+        .List(v) => {
+            if item_id.len() == 0 { return .Some(v.actions.clone()) }
+            for sec in v.sections { for it in sec.items { if it.id == item_id { return .Some(ext_call_joined(it.actions, v.actions)) } } }
+            .None
+        }
+        .Grid(v) => {
+            if item_id.len() == 0 { return .Some(v.actions.clone()) }
+            for it in v.items { if it.id == item_id { return .Some(ext_call_joined(it.actions, v.actions)) } }
+            .None
+        }
+        .Inline(v) => {
+            for it in v.items { if it.id == item_id { return .Some(it.actions.clone()) } }
+            .None
+        }
+        .Detail(v) => if item_id.len() == 0 { .Some(v.actions.clone()) } else { .None }
+        .Form(v) => if item_id.len() == 0 { .Some(v.actions.clone()) } else { .None }
+        .Widget(_) | .MenuBar(_) | .None => .None
+    }
+}
+
+priv fn ext_call_joined(own: Vec<plugin.Action>, shared: Vec<plugin.Action>) -> Vec<plugin.Action> {
+    let out = own.clone()
+    out.append_move(shared.clone())
+    out
+}
+
+/// The action that `name` (its ID or title) means on row `item_id`, or the first safe one without a name.
+priv fn ext_call_pick(view: plugin.View, item_id: str, name: str) -> Result<plugin.Action, str> {
+    let actions = ext_call_actions(view, item_id) ?? return .Err(if item_id.len() > 0 { "no row has the ID '$item_id'" } else { "this view has no actions" })
+    if name.len() == 0 {
+        for a in actions { if !a.destructive && a.id.len() > 0 { return .Ok(a.clone()) } }
+        return .Err("no action runs without a name here; name one with --action")
+    }
+    if plugin_find_action_in(actions, name) is .Some(a) { return .Ok(a) }
+    let low = std.text.lower(name)
+    for a in actions { if std.text.lower(a.title) == low { return .Ok(a.clone()) } }
+    let known: Vec<str> = [a.id.clone() for a in actions]
+    .Err("no action '$name' here; available: ${std.text.join(known, ", ")}")
+}
+
+/// The `Submit` fields for `form`: the values of the request over the values of the view. A secret
+/// comes only in `secrets`.
+priv fn ext_call_fields(form: plugin.FormView, values: std.json.Value, secrets: std.json.Value) -> Result<Vec<plugin.FieldEntry>, str> {
+    let out: Vec<plugin.FieldEntry> = []
+    let known: Vec<str> = []
+    for f in form.fields {
+        let (id, value) = match f {
+            .Text { id, value, .. } | .TextArea { id, value, .. } => (id.clone(), plugin.FieldValue.Text(ctl_opt_str(values, id, value)))
+            .Secret { id, .. } => {
+                if json_has(values, id) { return .Err("'$id' is a secret; use --secret $id and give it on standard input") }
+                if json_str(secrets, id).len() == 0 { return .Err("'$id' is a secret without a value; use --secret $id and give it on standard input") }
+                (id.clone(), plugin.FieldValue.Text(json_str(secrets, id)))
+            }
+            .Checkbox { id, value, .. } => {
+                let raw = ctl_opt_str(values, id, if value { "true" } else { "false" })
+                if raw != "true" && raw != "false" { return .Err("'$id' must be true or false") }
+                (id.clone(), plugin.FieldValue.Bool(raw == "true"))
+            }
+            .Dropdown { id, options, value, .. } => {
+                let raw = ctl_opt_str(values, id, value)
+                if raw != value && !options.any(|o: plugin.ChoiceOption| -> bool { o.value == raw }) {
+                    let choices: Vec<str> = [o.value.clone() for o in options]
+                    return .Err("'$id' must be one of: ${std.text.join(choices, ", ")}")
+                }
+                (id.clone(), plugin.FieldValue.Choice(raw))
+            }
+        }
+        known.push(id.clone())
+        out.push(plugin.FieldEntry { id, value })
+    }
+    for given in [values.clone(), secrets.clone()] {
+        if given is std.json.Value.Object { keys, .. } {
+            for k: u64 in 0..keys.len() { if !known.contains(keys[k]) { return .Err("the form has no field '${keys[k]}'") } }
+        }
+    }
+    .Ok(out)
+}

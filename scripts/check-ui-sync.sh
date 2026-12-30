@@ -19,8 +19,9 @@ if [[ -f libs/ui/win/build-dxil.sh ]]; then
   sh libs/ui/win/build-dxil.sh --check
 fi
 sh libs/ui/build-shaders.sh --check
-if [[ $# == 0 && ! -d "${BLOOD2_ROOT:-$HOME/code/open-source/blood2}" ]]; then
-  echo "check-ui-sync: no upstream checkout; checked local hosts and shaders only"
+BLOOD_ROOT="${BLOOD_ROOT:-${BLOOD2_ROOT:-}}"
+if [[ $# == 0 && ( -z "$BLOOD_ROOT" || ! -d "$BLOOD_ROOT" ) ]]; then
+  echo "check-ui-sync: no upstream checkout (set BLOOD_ROOT); checked local hosts and shaders only"
   exit 0
 fi
 changes="$(scripts/sync-ui.sh --check "$@")"

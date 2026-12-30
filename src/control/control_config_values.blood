@@ -105,25 +105,32 @@ priv fn cfg_parse_list_items(key: str, val: std.json.Value) -> Result<Vec<str>, 
     }
 }
 
-priv fn cfg_set_ignored_apps(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
-    let raw = cfg_parse_list_items("clipboard.ignored_apps", val)?
+/// The lowercased, distinct app IDs and names of list setting `key`.
+priv fn cfg_parse_app_list(key: str, val: std.json.Value) -> Result<Vec<str>, str> {
+    let raw = cfg_parse_list_items(key, val)?
     let next: Vec<str> = []
     let seen: Map<str, bool> = Map.new()
     for item in raw {
         let s = std.text.lower(std.text.trim(item))
         if s.len() == 0 || s.len() > CFG_ITEM_MAX || cfg_has_ctrl_ws(s) {
-            return .Err("invalid value for clipboard.ignored_apps: each entry must be 1..$CFG_ITEM_MAX bytes with no tabs or newlines")
+            return .Err("invalid value for $key: each entry must be 1..$CFG_ITEM_MAX bytes with no tabs or newlines")
         }
         if !seen.contains(s) {
             if next.len() >= CFG_LIST_MAX {
-                return .Err("invalid value for clipboard.ignored_apps: at most $CFG_LIST_MAX entries are allowed")
+                return .Err("invalid value for $key: at most $CFG_LIST_MAX entries are allowed")
             }
             seen.insert(s.clone(), true)
             next.push(s)
         }
     }
+    .Ok(next)
+}
+
+priv fn cfg_set_ignored_apps(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    let next = cfg_parse_app_list("clipboard.ignored_apps", val)?
+    ov.clip_ignore_set = Map.new()
+    for app in next { ov.clip_ignore_set.insert(app.clone(), true) }
     ov.clip_ignore = next
-    ov.clip_ignore_set = seen
     ov.ignored_apps_custom = true
     .Ok(())
 }
@@ -160,6 +167,23 @@ priv fn cfg_menu_search_list(key: str, list: MenuSearchList, val: std.json.Value
         }
     }
     .Ok(next.entries(list))
+}
+
+priv fn cfg_set_file_include_folders(mut ov: OverrideStore, val: std.json.Value, platform: Platform) -> Result<(), str> {
+    let raw = cfg_parse_list_items("search.file_include_folders", val)?
+    let next: Vec<str> = []
+    for item in raw {
+        let s = normalize_include_folder_on(item, platform) ?? return .Err("invalid value for search.file_include_folders: each entry must be an absolute or ~/ folder path (1..$FILE_INCLUDE_FOLDER_MAX_BYTES bytes, no control characters, not a disk root)")
+        let seen = for cur in next { if include_folders_equal(cur, s, platform) { break true } } else { false }
+        if !seen {
+            if next.len() >= FILE_INCLUDE_FOLDERS_MAX {
+                return .Err("invalid value for search.file_include_folders: at most $FILE_INCLUDE_FOLDERS_MAX entries are allowed")
+            }
+            next.push(s)
+        }
+    }
+    ov.file_include_folders = next
+    .Ok(())
 }
 
 priv fn cfg_set_file_ignore_patterns(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
@@ -204,25 +228,15 @@ priv fn cfg_set_fallbacks(mut ov: OverrideStore, val: std.json.Value) -> Result<
         return .Ok(())
     }
     let raw = cfg_parse_list_items("search.fallbacks", val)?
-    let ask = fallback_ask_ai_key()
-    let files = fallback_search_files_key()
     let next: Vec<str> = []
     for item in raw {
         let p = std.text.lower(std.text.trim(item))
         if p.len() == 0 || cfg_has_ascii_space(p) {
-            return .Err("invalid value for search.fallbacks: expected quicklink keywords (ql:<keyword>), 'ai' or 'files' without spaces")
+            return .Err("invalid value for search.fallbacks: expected 'files', 'define', 'ai', or quicklink keywords (ql:<keyword>) without spaces")
         }
-        let k = if p == "ai" || p == "ask" {
-            ask.clone()
-        } else if p == "files" {
-            files.clone()
-        } else if p.contains(":") {
-            p
-        } else {
-            "ql:$p"
-        }
-        if k != ask && k != files && !(k.starts_with("ql:") && k.len() > 3) {
-            return .Err("invalid value for search.fallbacks: '$item' must be 'ai', '$ask', 'files', '$files', or 'ql:<keyword>'")
+        let k = fallback_normalize_token(p)
+        if !fallback_is_valid_key(k) {
+            return .Err("invalid value for search.fallbacks: '$item' must be 'files', 'define', 'ai', a built-in fallback key, or 'ql:<keyword>'")
         }
         if !fallback_has(next, k) { next.push(k) }
     }
@@ -230,17 +244,30 @@ priv fn cfg_set_fallbacks(mut ov: OverrideStore, val: std.json.Value) -> Result<
     .Ok(())
 }
 
-priv fn cfg_set_extensions_disabled(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
-    let raw = cfg_parse_list_items("extensions.disabled", val)?
+priv fn cfg_parse_ext_keys(key: str, val: std.json.Value) -> Result<Vec<str>, str> {
+    let raw = cfg_parse_list_items(key, val)?
     let next: Vec<str> = []
     for item in raw {
         let k = std.text.trim(item)
         if !k.starts_with("ext:") || k.len() <= 4 || cfg_has_ascii_space(k) {
-            return .Err("invalid value for extensions.disabled: '$k' must start with 'ext:' and contain no spaces")
+            return .Err("invalid value for $key: '$k' must start with 'ext:' and contain no spaces")
         }
         if !next.contains(k) { next.push(k) }
     }
-    ov.ext_off = next
+    .Ok(next)
+}
+
+priv fn cfg_set_extensions_disabled(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    ov.ext_off = cfg_parse_ext_keys("extensions.disabled", val)?
+    .Ok(())
+}
+
+priv fn cfg_set_extensions_menu_bar(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    let next = cfg_parse_ext_keys("extensions.menu_bar", val)?
+    for k in next {
+        if ext_uri_pack_key(k).len() == 0 { return .Err("invalid value for extensions.menu_bar: '$k' must name a command (ext:<slug>/<name>)") }
+    }
+    ov.ext_menu_bar = next
     .Ok(())
 }
 
@@ -294,6 +321,10 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
             let raw = json_as_str(val) ?? return .Err("invalid value for default_currency: expected a 3-letter ISO fiat currency code")
             ov.default_currency = rates_normalize_fiat_code(raw) ?? return .Err("invalid value for default_currency: expected a 3-letter ISO fiat currency code (for example USD, EUR, PLN)")
         }
+        ConfigKey.EmojiSkinTone => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.emoji_skin_tone = EmojiSkinTone.from_slug(s) ?? EmojiSkinTone.Default
+        }
         ConfigKey.NumberFormat => {
             let s = cfg_parse_enum_str(key, id, val, platform, false)?
             ov.number_format = match s {
@@ -303,6 +334,22 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
             }
         }
         ConfigKey.WindowGaps => ov.window_gaps_pt = cfg_parse_u64_range(key, val, 0, WIN_GAP_MAX_PT)?
+        ConfigKey.NotesFolder => {
+            let raw = std.text.trim(json_as_str(val) ?? return .Err("invalid value for $key: expected a folder path"))
+            if note_folder_setting_error(raw) is .Some(why) { return .Err("invalid value for $key: $why") }
+            ov.notes_folder = raw
+        }
+        ConfigKey.WindowDisplayWrap => ov.win_tiling.wrap_displays = cfg_parse_bool(key, val)?
+        ConfigKey.WindowDisplayScale => ov.win_tiling.scale_to_display = cfg_parse_bool(key, val)?
+        ConfigKey.WindowPortraitTiles => ov.win_tiling.portrait_tiles = cfg_parse_bool(key, val)?
+        ConfigKey.AlmostMaximizeSize => {
+            let s = cfg_parse_enum_str(key, id, val, platform, true)?
+            ov.almost_maximize_pct = win_almost_max_normalize(std.num.parse_u64(s) ?? WIN_ALMOST_MAX_DEFAULT_PCT)
+        }
+        ConfigKey.WindowCycling => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.window_cycling = WinHalfCycle.from_slug(s)
+        }
         ConfigKey.ScreenSharePrivate => ov.screen_share_private = cfg_parse_bool(key, val)?
         ConfigKey.AutoUpdates => { ov.auto_updates = cfg_parse_bool(key, val)?; ov.auto_updates_set = true }
         ConfigKey.Appearance => {
@@ -333,6 +380,7 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
         ConfigKey.Animations => ov.animations = cfg_parse_bool(key, val)?
         ConfigKey.AsciiKeyboard => ov.ascii_keyboard = cfg_parse_bool(key, val)?
         ConfigKey.SearchFiles => ov.files_in_search = cfg_parse_bool(key, val)?
+        ConfigKey.SearchFileIncludeFolders => cfg_set_file_include_folders(mut ov, val, platform)?
         ConfigKey.SearchFileIgnorePatterns => cfg_set_file_ignore_patterns(mut ov, val)?
         ConfigKey.SearchAppFolders => cfg_set_app_folders(mut ov, val)?
         ConfigKey.SearchClipboard => { ov.clip_in_search = cfg_parse_bool(key, val)?; ov.clip_in_search_set = true }
@@ -374,8 +422,14 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
                 ov.snippets_auto_expand_set = true
             }
         }
+        ConfigKey.SnippetsEnterAction => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.snippet_enter_action = if s == "copy" { SnippetEnterAction.Copy } else { SnippetEnterAction.Paste }
+        }
+        ConfigKey.SnippetsTrigger => ov.snippet_expansion.trigger = SnippetTrigger.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
+        ConfigKey.SnippetsDelay => ov.snippet_expansion.delay_ms = cfg_parse_u64_range(key, val, 0, SNIPPET_DELAY_MAX_MS)?
+        ConfigKey.SnippetsExcludedApps => ov.snippet_expansion.excluded_apps = cfg_parse_app_list(key, val)?
         ConfigKey.ClipEnabled => { ov.clip_enabled = cfg_parse_bool(key, val)?; ov.clip_enabled_set = true }
-        ConfigKey.EmojiSkinTone => ov.emoji_tone = SkinTone.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
         ConfigKey.EmojiGridSize => ov.emoji_grid_size = EmojiGridSize.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
         ConfigKey.MenuSearchIgnoredApps => ov.menu_search.ignored_apps = cfg_menu_search_list(key, MenuSearchList.Apps, val)?
         ConfigKey.MenuSearchHidden => ov.menu_search.hidden = cfg_menu_search_list(key, MenuSearchList.Hidden, val)?
@@ -384,9 +438,10 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
         ConfigKey.MenuSearchDepth => ov.menu_search.depth = cfg_parse_u64_range(key, val, 1, MENU_SEARCH_DEPTH_MAX)?
         ConfigKey.EmojiKeywordLanguage => ov.emoji_language = EmojiLanguage.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
         ConfigKey.ClipEnterAction => {
-            let s = cfg_parse_enum_str(key, id, val, platform, false)?
-            ov.clip_enter_action = if s == "copy" { ClipEnterAction.Copy } else { ClipEnterAction.Paste }
+            ov.clip_enter_action = ClipEnterAction.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
         }
+        ConfigKey.ClipImageText => ov.clip_image_text = cfg_parse_bool(key, val)?
+        ConfigKey.ClipFileText => ov.clip_file_text = cfg_parse_bool(key, val)?
         ConfigKey.ClipLinkPreviews => { ov.link_previews = cfg_parse_bool(key, val)?; ov.link_previews_set = true }
         ConfigKey.ClipRetention => {
             let s = cfg_parse_enum_str(key, id, val, platform, false)?
@@ -411,9 +466,15 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
             }
         }
         ConfigKey.ClipIgnoreSecrets => ov.ignore_secrets = cfg_parse_bool(key, val)?
+        ConfigKey.ClipCliAccess => {
+            let on = cfg_parse_bool(key, val)?
+            if on && !ov.clip_cli_access { return .Err("only you can turn on $key: Settings, Clipboard, Allow CLI to Read Clipboard") }
+            ov.clip_cli_access = on
+        }
         ConfigKey.ClipIgnoredApps => cfg_set_ignored_apps(mut ov, val)?
         ConfigKey.ClipIgnoredPatterns => cfg_set_ignored_patterns(mut ov, val)?
         ConfigKey.ExtensionsDisabled => cfg_set_extensions_disabled(mut ov, val)?
+        ConfigKey.ExtensionsMenuBar => cfg_set_extensions_menu_bar(mut ov, val)?
         ConfigKey.OpenCodeUrl => {
             let raw = std.text.trim(json_as_str(val) ?? return .Err("invalid value for opencode.url: expected a URL string"))
             if raw.len() == 0 {
@@ -438,8 +499,8 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
             ov.labs_expand_spring = s == "spring"
             ov.labs_expand_spring_set = true
         }
-        ConfigKey.LabsGifMode => { ov.labs_gif_mode = cfg_parse_bool(key, val)?; ov.labs_gif_mode_set = true }
-        ConfigKey.LaunchAtLogin | ConfigKey.GlassPreset | ConfigKey.GlassBackdrop | ConfigKey.OpenCodePasswordSet => {
+        ConfigKey.LaunchAtLogin | ConfigKey.GlassPreset | ConfigKey.GlassBackdrop | ConfigKey.OpenCodePasswordSet
+            | ConfigKey.GifProvider | ConfigKey.GifKlipyKey | ConfigKey.GifGiphyKey => {
             return .Err("unsupported overrides config key: $key")
         }
     }
@@ -453,8 +514,15 @@ priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform
         ConfigKey.DockIcon => { ov.show_dock_icon = false; ov.show_dock_icon_set = false }
         ConfigKey.MeetingNotifications => { ov.meeting_notifications = false; ov.meeting_notifications_set = false }
         ConfigKey.DefaultCurrency => ov.default_currency = DEFAULT_CURRENCY
+        ConfigKey.EmojiSkinTone => ov.emoji_skin_tone = EmojiSkinTone.Default
         ConfigKey.NumberFormat => ov.number_format = NumberFormat.Plain
         ConfigKey.WindowGaps => ov.window_gaps_pt = 0
+        ConfigKey.AlmostMaximizeSize => ov.almost_maximize_pct = WIN_ALMOST_MAX_DEFAULT_PCT
+        ConfigKey.WindowCycling => ov.window_cycling = WinHalfCycle.Sizes
+        ConfigKey.NotesFolder => ov.notes_folder = ""
+        ConfigKey.WindowDisplayWrap => ov.win_tiling.wrap_displays = true
+        ConfigKey.WindowDisplayScale => ov.win_tiling.scale_to_display = true
+        ConfigKey.WindowPortraitTiles => ov.win_tiling.portrait_tiles = false
         ConfigKey.ScreenSharePrivate => ov.screen_share_private = false
         ConfigKey.AutoUpdates => { ov.auto_updates = true; ov.auto_updates_set = false }
         ConfigKey.Appearance => ov.appearance = AppearanceMode.System
@@ -470,6 +538,7 @@ priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform
         ConfigKey.Animations => ov.animations = true
         ConfigKey.AsciiKeyboard => ov.ascii_keyboard = false
         ConfigKey.SearchFiles => ov.files_in_search = true
+        ConfigKey.SearchFileIncludeFolders => ov.file_include_folders = []
         ConfigKey.SearchFileIgnorePatterns => ov.file_ignore_patterns = []
         ConfigKey.SearchAppFolders => ov.app_folders = []
         ConfigKey.SearchClipboard => { ov.clip_in_search = true; ov.clip_in_search_set = false }
@@ -490,8 +559,11 @@ priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform
             ov.snippets_auto_expand = true
             ov.snippets_auto_expand_set = false
         }
+        ConfigKey.SnippetsEnterAction => ov.snippet_enter_action = SnippetEnterAction.Paste
+        ConfigKey.SnippetsTrigger => ov.snippet_expansion.trigger = SnippetTrigger.Typed
+        ConfigKey.SnippetsDelay => ov.snippet_expansion.delay_ms = 0
+        ConfigKey.SnippetsExcludedApps => ov.snippet_expansion.excluded_apps = []
         ConfigKey.ClipEnabled => { ov.clip_enabled = true; ov.clip_enabled_set = false }
-        ConfigKey.EmojiSkinTone => ov.emoji_tone = .None
         ConfigKey.EmojiGridSize => ov.emoji_grid_size = EmojiGridSize.Medium
         ConfigKey.MenuSearchIgnoredApps => ov.menu_search.ignored_apps = []
         ConfigKey.MenuSearchHidden => ov.menu_search.hidden = []
@@ -500,11 +572,14 @@ priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform
         ConfigKey.MenuSearchDepth => ov.menu_search.depth = MENU_SEARCH_DEPTH_DEFAULT
         ConfigKey.EmojiKeywordLanguage => ov.emoji_language = EmojiLanguage.English
         ConfigKey.ClipEnterAction => ov.clip_enter_action = ClipEnterAction.Paste
+        ConfigKey.ClipImageText => ov.clip_image_text = true
+        ConfigKey.ClipFileText => ov.clip_file_text = false
         ConfigKey.ClipLinkPreviews => { ov.link_previews = true; ov.link_previews_set = false }
         ConfigKey.ClipRetention => ov.clip_retention = ClipRetention.Quarter
         ConfigKey.ClipMaxItems => ov.clip_max_items = ClipMaxItems.TwoThousand
         ConfigKey.ClipMaxBytes => ov.clip_max_bytes = ClipMaxBytes.Mb512
         ConfigKey.ClipIgnoreSecrets => ov.ignore_secrets = true
+        ConfigKey.ClipCliAccess => ov.clip_cli_access = false
         ConfigKey.ClipIgnoredApps => {
             ov.clip_ignore = []
             ov.clip_ignore_set = Map.new()
@@ -512,18 +587,79 @@ priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform
         }
         ConfigKey.ClipIgnoredPatterns => ov.ignored_patterns = []
         ConfigKey.ExtensionsDisabled => ov.ext_off = []
+        ConfigKey.ExtensionsMenuBar => ov.ext_menu_bar = []
         ConfigKey.OpenCodeUrl => ov.opencode_url = ""
         ConfigKey.OpenCodeAiModel => ov.ai_model = ""
         ConfigKey.LabsExpandMotion => { ov.labs_expand_spring = false; ov.labs_expand_spring_set = false }
-        ConfigKey.LabsGifMode => { ov.labs_gif_mode = false; ov.labs_gif_mode_set = false }
-        ConfigKey.LaunchAtLogin | ConfigKey.GlassPreset | ConfigKey.GlassBackdrop | ConfigKey.OpenCodePasswordSet => ()
+        ConfigKey.LaunchAtLogin | ConfigKey.GlassPreset | ConfigKey.GlassBackdrop | ConfigKey.OpenCodePasswordSet
+            | ConfigKey.GifProvider | ConfigKey.GifKlipyKey | ConfigKey.GifGiphyKey => ()
     }
+}
+
+/// Validate and apply one `Gif`-backed key (`gif.tsv`). Never echoes API key values in errors.
+priv fn config_set_on_gif(mut cfg: GifConfig, id: ConfigKey, key: str, val: std.json.Value, platform: Platform) -> Result<(), str> {
+    match id {
+        ConfigKey.GifProvider => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            cfg.provider = GifProvider.parse(s) ?? return .Err("invalid value for gif.provider")
+            .Ok(())
+        }
+        ConfigKey.GifKlipyKey | ConfigKey.GifGiphyKey => {
+            let raw = std.text.trim(json_as_str(val) ?? return .Err("invalid value for $key: expected a string"))
+            if raw.len() > 0 && !gif_api_key_valid(raw) {
+                return .Err("invalid value for $key: must be printable ASCII without spaces (max $GIF_ONLINE_MAX_KEY_LEN chars)")
+            }
+            if id is ConfigKey.GifKlipyKey { cfg.klipy_key = raw } else { cfg.giphy_key = raw }
+            .Ok(())
+        }
+        _ => .Err("unsupported gif config key: $key")
+    }
+}
+
+priv fn config_reset_on_gif(mut cfg: GifConfig, id: ConfigKey) {
+    match id {
+        ConfigKey.GifProvider => cfg.provider = GifProvider.Off
+        ConfigKey.GifKlipyKey => cfg.klipy_key = ""
+        ConfigKey.GifGiphyKey => cfg.giphy_key = ""
+        _ => ()
+    }
+}
+
+/// Why a request may not change `before` to `after`, or `.None`. A request can make a privacy filter
+/// stricter; only Settings can make it weaker.
+priv fn config_filter_refusal(before: OverrideStore, after: OverrideStore) -> Option<str> {
+    let missing = before.clip_ignore.any(|a: str| -> bool { !after.clip_ignore.contains(a) }) || before.ignored_patterns.any(|p: str| -> bool { !after.ignored_patterns.contains(p) })
+    if missing { return .Some("the command line can only add to this list: give the current entries too, or remove entries in Settings › Clipboard") }
+    if before.ignore_secrets && !after.ignore_secrets { return .Some("clipboard.ignore_secrets can be turned off only in Settings › Clipboard") }
+    if before.screen_share_private && !after.screen_share_private { return .Some("screen_share_private can be turned off only in Settings") }
+    .None
+}
+
+/// Put the privacy filters of `before` back into `ov`, and return the keys that kept a value of the user.
+priv fn config_keep_filters(mut ov: OverrideStore, before: OverrideStore) -> Vec<str> {
+    let kept: Vec<str> = []
+    if before.clip_ignore != ov.clip_ignore || before.ignored_apps_custom != ov.ignored_apps_custom {
+        ov.clip_ignore = before.clip_ignore.clone()
+        ov.clip_ignore_set = before.clip_ignore_set.clone()
+        ov.ignored_apps_custom = before.ignored_apps_custom
+        kept.push("clipboard.ignored_apps")
+    }
+    if before.ignored_patterns != ov.ignored_patterns {
+        ov.ignored_patterns = before.ignored_patterns.clone()
+        kept.push("clipboard.ignored_patterns")
+    }
+    if before.screen_share_private {
+        ov.screen_share_private = true
+        kept.push("screen_share_private")
+    }
+    kept
 }
 
 /// Reset every `Overrides`-backed setting while preserving pins, aliases, hotkeys, hidden items,
 /// and internal first-run state (`onboarding_done`, `contacts_opened`). Returns changed key indices.
 priv fn config_reset_all_overrides(mut ov: OverrideStore, platform: Platform) -> Vec<u64> {
     let before = ConfigSnapshot { ov: ov.clone(), glass: GlassConfig {}, platform, login_item: false, oc_password_set: false }
+    let user = ov.clone()
     let changed: Vec<u64> = []
     for i: u64 in 0..CONFIG_SPEC_COUNT {
         if !(CONFIG_SPECS[i].store is ConfigStoreKind.Overrides) { continue }
@@ -537,5 +673,7 @@ priv fn config_reset_all_overrides(mut ov: OverrideStore, platform: Platform) ->
     ov.snippets_auto_expand_set = false
     ov.snippets_auto_expand_windows = false
     ov.snippets_auto_expand_windows_set = false
+    let kept = config_keep_filters(mut ov, user)
+    changed.retain(|i: u64| -> bool { !kept.contains(CONFIG_SPECS[i].key) })
     changed
 }

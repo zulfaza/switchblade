@@ -174,8 +174,26 @@ static FakePasteboard *g_fake_pb = nil;
 #define frontmostApplication testFrontmostApplication
 #include "desktop_clip_mac.m"
 #include "clip_rich_mac.m"
+#include "clip_files_mac.m"
 
 _Atomic(SwitchbladeDesktop *) g_desktop;
+
+static _Atomic unsigned g_files_ready = 0;
+uint64_t switchblade_desktop_live_host(uint64_t host) {
+    SwitchbladeDesktop *d = desktop_for(host);
+    return (d && !d->headless) ? d->host : 0u;
+}
+void switchblade_desktop_notify_host(uint64_t host, int32_t menu_a) {
+    assert(host == 7u && menu_a == SWITCHBLADE_MENU_CLIP_FILES_READY);
+    atomic_fetch_add(&g_files_ready, 1u);
+}
+
+static NSPasteboardItem *file_item(NSString *path, NSPasteboardType also) {
+    NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+    assert([item setString:[NSURL fileURLWithPath:path].absoluteString forType:NSPasteboardTypeFileURL]);
+    if (also) assert([item setString:path.lastPathComponent forType:also]);
+    return item;
+}
 
 bool switchblade_session_on_console(void) { return g_on_console; }
 bool ax_is_password_manager_bundle(NSString *bid) {
@@ -213,6 +231,12 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
     if (!g_post_succeeds) return 0u;
     g_wakes++;
     return 1u;
+}
+
+static void await_files_ready(unsigned count) {
+    CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + 5.0;
+    while (atomic_load(&g_files_ready) < count && CFAbsoluteTimeGetCurrent() < end) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    assert(atomic_load(&g_files_ready) == count);
 }
 
 static void reset_counters(void) {
@@ -648,9 +672,151 @@ int main(void) {
             g_overlap_on_rich_read = true;
             assert(switchblade_mac_clipboard_read_rich(7u, 1u, html, sizeof(html)) == 0u);
         }
+
+        // 20. A copy of files is read as NUL-separated paths before the text poll, once.
+        {
+            uint8_t out[512];
+            NSString *a = @"/tmp/switchblade demo/a.txt", *b = @"/tmp/switchblade demo/b.pdf";
+            const char want[] = "/tmp/switchblade demo/a.txt\0/tmp/switchblade demo/b.pdf";
+            g_fake_items = @[file_item(a, NSPasteboardTypeString), file_item(b, NSPasteboardTypeString)];
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll_files(7u, out, 8u) == 0u && d->pb_last_change_count != g_fake_cc);
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == sizeof(want) - 1u);
+            assert(memcmp(out, want, sizeof(want) - 1u) == 0 && d->pb_last_change_count == g_fake_cc);
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+
+            // Text beside a file, an image that also names its temp file, and blocked copies are left alone.
+            NSPasteboardItem *text = [[NSPasteboardItem alloc] init];
+            assert([text setString:@"note" forType:NSPasteboardTypeString]);
+            NSArray<NSArray<NSPasteboardItem *> *> *other = @[
+                @[file_item(a, NSPasteboardTypeString), text], @[file_item(a, NSPasteboardTypePNG)], @[text],
+            ];
+            for (NSArray<NSPasteboardItem *> *items in other) {
+                g_fake_items = items;
+                g_fake_cc++;
+                assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+                assert(d->pb_last_change_count != g_fake_cc);
+            }
+            g_fake_items = @[file_item(a, nil)];
+            for (NSPasteboardType marker in @[@"org.nspasteboard.ConcealedType", @"org.nspasteboard.TransientType"]) {
+                g_fake_extra_types = @[marker];
+                g_fake_cc++;
+                assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+            }
+            g_fake_extra_types = nil;
+            g_fake_front_bundle = @"com.1password.1password";
+            g_fake_front_is_pm = true;
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+            g_fake_front_bundle = nil;
+            g_fake_front_is_pm = false;
+            d->headless = true;
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == 0u);
+            d->headless = false;
+            assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == strlen(a.UTF8String));
+
+            // A lone missing file is refused and leaves the pasteboard alone.
+            NSInteger cc = g_fake_cc;
+            const char lone[] = "/tmp/switchblade demo/not here";
+            assert(switchblade_mac_write_clipboard_file(7u, (const uint8_t *)lone, sizeof(lone) - 1u) == 0u);
+            assert(g_fake_cc == cc);
+
+            // The check reports a folder, a missing path and one under a file, tagged with its number.
+            const char gone[] = "/tmp\0/tmp/switchblade demo/not here\0/etc/hosts/x";
+            uint64_t seq = switchblade_mac_clip_files_probe(7u, (const uint8_t *)gone, sizeof(gone) - 1u);
+            assert(seq > 0u);
+            await_files_ready(1u);
+            uint64_t n = switchblade_mac_clip_files_read(7u, out, sizeof(out));
+            char rec[32];
+            int rn = snprintf(rec, sizeof(rec), "%llu\tdmm\ts", (unsigned long long)seq);
+            assert(n == (uint64_t)rn && memcmp(out, rec, (size_t)rn) == 0);
+            assert(switchblade_mac_clip_files_read(7u, out, sizeof(out)) == 0u);
+
+            // The record says when the panel or the summon changed while the check ran.
+            seq = switchblade_mac_clip_files_probe(7u, (const uint8_t *)gone, sizeof(gone) - 1u);
+            d->ax.seq++;
+            await_files_ready(2u);
+            n = switchblade_mac_clip_files_read(7u, out, sizeof(out));
+            rn = snprintf(rec, sizeof(rec), "%llu\tdmm\tc", (unsigned long long)seq);
+            assert(n == (uint64_t)rn && memcmp(out, rec, (size_t)rn) == 0);
+        }
+
+        // 21. A copy with only RTF or HTML is read once: RTF as text first, else the HTML itself.
+        {
+            uint8_t out[256];
+            NSPasteboardItem *rtf = [[NSPasteboardItem alloc] init], *html = [[NSPasteboardItem alloc] init];
+            assert([rtf setString:@"{\\rtf1 Gamma \\b bold\\b0}" forType:NSPasteboardTypeRTF]);
+            assert([rtf setString:@"<i>other</i>" forType:NSPasteboardTypeHTML]);
+            assert([html setString:@"<b>Delta</b>" forType:NSPasteboardTypeHTML]);
+            g_fake_items = @[rtf];
+            g_fake_cc++;
+            uint64_t n = switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out));
+            assert(n == 11u && memcmp(out, "tGamma bold", 11u) == 0 && d->pb_last_change_count == g_fake_cc);
+            assert(switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out)) == 0u);
+            assert(switchblade_mac_clipboard_read_rich(7u, 1u, out, sizeof(out)) == 12u);
+            g_fake_items = @[html];
+            g_fake_cc++;
+            n = switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out));
+            assert(n == 13u && memcmp(out, "h<b>Delta</b>", 13u) == 0);
+
+            // Text, an image, a second item and a concealed copy stay with the other polls.
+            NSPasteboardItem *text = [[NSPasteboardItem alloc] init], *image = [[NSPasteboardItem alloc] init];
+            assert([text setString:@"<b>t</b>" forType:NSPasteboardTypeHTML] && [text setString:@"t" forType:NSPasteboardTypeString]);
+            assert([image setString:@"<img>" forType:NSPasteboardTypeHTML] && [image setData:[NSData dataWithBytes:"x" length:1u] forType:NSPasteboardTypePNG]);
+            NSArray<NSArray<NSPasteboardItem *> *> *other = @[@[text], @[image], @[html, rtf]];
+            for (NSArray<NSPasteboardItem *> *items in other) {
+                g_fake_items = items;
+                g_fake_cc++;
+                assert(switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out)) == 0u && d->pb_last_change_count != g_fake_cc);
+            }
+            g_fake_items = @[html];
+            g_fake_extra_types = @[@"org.nspasteboard.ConcealedType"];
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll_rich(7u, out, sizeof(out)) == 0u);
+            g_fake_extra_types = nil;
+        }
+
         g_use_fake_items = false;
         g_fake_items = nil;
         g_last_written_item = nil;
+
+        // 20. #653: clipboard_poll never floors an oversized multi-byte copy down to cap.
+        {
+            const size_t max_bytes = 262144u;
+            const size_t poll_cap = max_bytes + 5u;
+            uint8_t *big = (uint8_t *)malloc(poll_cap);
+            assert(big != NULL);
+            NSString *exact = [@"" stringByPaddingToLength:max_bytes withString:@"a" startingAtIndex:0];
+
+            g_fake_concealed = false;
+            g_fake_extra_types = nil;
+            g_fake_text = exact;
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, max_bytes + 1u) == max_bytes);
+
+            // 262,144 'a' + U+00E9 (262,146 UTF-8 bytes) exceeds cap=262,145: rejected, not floored
+            // to 262,144, and marked seen so a paired PNG is not captured instead.
+            g_fake_text = [exact stringByAppendingString:@"\u00e9"];
+            g_fake_extra_types = @[NSPasteboardTypePNG];
+            g_fake_image_save_ret = 4u;
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, max_bytes + 1u) == 0u);
+            assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)".", 1u, buf, sizeof(buf)) == 0u);
+            g_fake_extra_types = nil;
+            g_fake_image_save_ret = 0u;
+
+            // With CLIP_POLL_CAP (262,149), 262,146 bytes surface (> 262,144) and 262,150 returns 0.
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, poll_cap) == max_bytes + 2u);
+            g_fake_text = [exact stringByAppendingString:@"123456"];
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, poll_cap) == 0u);
+
+            // Follow-up short copy still records.
+            g_fake_text = @"ok";
+            g_fake_cc++;
+            assert(switchblade_mac_clipboard_poll(7u, big, poll_cap) == 2u && memcmp(big, "ok", 2u) == 0);
+            free(big);
+        }
 
         atomic_store(&g_desktop, NULL);
         free(d);

@@ -1,0 +1,102 @@
+/// Controller for plugin menu bar items: match them to the switches, redraw after a run, run clicks.
+namespace switchblade
+
+/// Send item `i` to the host as a new generation.
+@overflow(wrap)
+priv fn app_plugin_menu_bar_draw(mut st: LauncherState, host: HostHandle, i: u64) needs { Notify } {
+    st.live.plugin_root.menu_bars[i].generation += 1
+    host_set_plugin_menu_bar(host, st.live.plugin_root.menu_bars[i].slot, plugin_menu_bar_text(st.live.plugin_root.menu_bars[i]))
+}
+
+/// Remove what the items of `slug` show until the next background run.
+priv fn app_plugin_menu_bar_clear(mut st: LauncherState, host: HostHandle, slug: str) needs { Notify } {
+    for i: u64 in 0..st.live.plugin_root.menu_bars.len() {
+        if st.live.plugin_root.menu_bars[i].module.slug != slug { continue }
+        st.live.plugin_root.menu_bars[i].view = plugin.MenuBarView {}
+        app_plugin_menu_bar_draw(mut st, host, i)
+    }
+}
+
+/// Show an item for each switched-on job and remove the others. A new item, and an item whose
+/// extension changed, stays empty until its first run.
+priv fn app_plugin_sync_menu_bars(mut st: LauncherState, host: HostHandle) needs { Notify } {
+    let old = std.mem.replace(mut st.live.plugin_root.menu_bars, [])
+    let next: Vec<PluginMenuBar> = []
+    let changed: Vec<u64> = []
+    for i: u64 in 0..st.live.plugin_root.background.len() {
+        let job = st.live.plugin_root.background[i]
+        if !job.menu_bar || next.len() >= PLUGIN_MENU_BAR_MAX { continue }
+        let uri_key = job.uri_key.clone()
+        let kept = for k: u64 in 0..old.len() { if old[k].uri_key == uri_key { break Option<u64>.Some(k) } } else { Option<u64>.None }
+        if kept is .Some(k) && old[k].module == job.module && old[k].title == job.title && old[k].symbol == job.symbol {
+            next.push(old[k].clone())
+            continue
+        }
+        let (slot, generation) = match kept {
+            .Some(k) => (old[k].slot, old[k].generation)
+            .None => (st.live.plugin_root.next_menu_slot, 0u8)
+        }
+        next.push(PluginMenuBar {
+            uri_key,
+            module: job.module.clone(),
+            title: job.title.clone(),
+            symbol: job.symbol.clone(),
+            slot,
+            generation,
+            view: plugin.MenuBarView {},
+        })
+        if kept is .None { st.live.plugin_root.next_menu_slot = if slot >= PLUGIN_MENU_BAR_LAST_SLOT { 1 } else { slot + 1 } }
+        st.live.plugin_root.background[i].due_s = 0
+        changed.push(next.len() - 1)
+    }
+    for bar in old {
+        if !next.any(|n: PluginMenuBar| -> bool { n.slot == bar.slot }) { host_set_plugin_menu_bar(host, bar.slot, "") }
+    }
+    st.live.plugin_root.menu_bars = move next
+    for i in changed { app_plugin_menu_bar_draw(mut st, host, i) }
+}
+
+/// Draw what a finished background run returned; false when the plugin failed to draw.
+priv fn app_plugin_menu_bar_render(mut st: LauncherState, host: HostHandle, uri_key: str, grants: plugin.Grants, mut inst: plugin.host.PluginInstance) -> bool needs { Notify, std.sys.Clock } {
+    for i: u64 in 0..st.live.plugin_root.menu_bars.len() {
+        if st.live.plugin_root.menu_bars[i].uri_key != uri_key { continue }
+        match inst.render_view(plugin.SLOT_MAIN, now_epoch_s() * 1000) {
+            .Ok(.MenuBar(view)) => {
+                let bound = plugin_menu_bar_bound(view, grants)
+                if bound == st.live.plugin_root.menu_bars[i].view { continue }
+                st.live.plugin_root.menu_bars[i].view = bound
+                app_plugin_menu_bar_draw(mut st, host, i)
+            }
+            .Ok(_) => ()
+            .Err(_) => return false
+        }
+    }
+    true
+}
+
+/// Run a click on a native menu row.
+priv fn app_plugin_menu_bar_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, packed: i32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let pick = plugin_menu_bar_pick(st.live.plugin_root.menu_bars, packed) ?? return ()
+    match pick {
+        .Refresh { uri_key } => {
+            let i = plugin_background_index(st.live.plugin_root, uri_key) ?? return ()
+            st.live.plugin_root.background[i].failures = 0
+            st.live.plugin_root.background[i].due_s = 0
+        }
+        .Hide { uri_key } => {
+            let _ = OverrideStore.set_ext_menu_bar(mut st.overrides, uri_key, false)
+            save_override_store(st.home, st.overrides)
+            st.live.plugin_root.background_sync_ns = 0
+            st.dirty = true
+        }
+        .Launch { uri_key, arg } => {
+            let was_hidden = !st.visible
+            if !app_launch_plugin_target(mut st, mut vs, host, uri_key, arg, now_ns) { return () }
+            if was_hidden && st.mode is ViewMode.Plugin {
+                app_show_panel(mut st, host)
+                st.panel.opened_via_hotkey = true
+            }
+        }
+        .OpenUrl { url } => if !Extensions.open_url(url) { app_plugin_toast(mut st, host, "Could not open the link", now_ns) }
+    }
+}

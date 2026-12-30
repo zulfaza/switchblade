@@ -12,7 +12,7 @@ test "Latest Clip widget uses ICON_IMAGE_FILE for image clips with a path and fa
     let h = ClipboardHistory.new()
     ClipboardHistory.set_recording(mut h, true)
     assert ClipboardHistory.record_image(mut h, "/fixture/clip-thumb.png", 800, 600, 1700000080)
-    let ws = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg.clone(), schedule: sc.clone() }, wd, h, chat, cat, now_s, 0)
+    let ws = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg.clone(), schedule: sc.clone() }, wd, h, chat, cat, OverrideStore.new(), now_s, 0)
     assert ws.len() == 1
     assert ws[0].kind is WidgetKind.Clipboard
     assert ws[0].icon_kind == ICON_IMAGE_FILE
@@ -20,13 +20,13 @@ test "Latest Clip widget uses ICON_IMAGE_FILE for image clips with a path and fa
     assert ws[0].title == "Image 800×600"
 
     h.items[0].image_path = ""
-    let ws_fallback = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg.clone(), schedule: sc.clone() }, wd, h, chat, cat, now_s, 0)
+    let ws_fallback = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg.clone(), schedule: sc.clone() }, wd, h, chat, cat, OverrideStore.new(), now_s, 0)
     assert ws_fallback.len() == 1
     assert ws_fallback[0].icon_kind == ICON_SF_SYMBOL
     assert ws_fallback[0].symbol == "photo"
 
     assert ClipboardHistory.record(mut h, "https://github.com/anomalyco/switchblade", 1700000095)
-    let ws_link = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg.clone(), schedule: sc.clone() }, wd, h, chat, cat, now_s, 0)
+    let ws_link = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg.clone(), schedule: sc.clone() }, wd, h, chat, cat, OverrideStore.new(), now_s, 0)
     assert ws_link.len() == 1
     assert ws_link[0].icon_kind == ICON_SF_SYMBOL
     assert ws_link[0].symbol == "link"
@@ -213,4 +213,304 @@ test "media_refresh_due always refreshes on summon and throttles visible ticks t
     assert !media_refresh_due(on, 1000, 1010, 1030, false)
     assert !media_refresh_due(on, 1010, 1000, 1030, false)
     assert media_refresh_due(on, 1000, 1000, 1030, false)
+}
+
+test "compact empty Root skips widget ticks, price visibility, and 1 Hz live clock wakeups" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, false)
+            st.headless = false
+            st.visible = true
+            st.rt.pin_dev = true
+            st.clipboard.recording = false
+            st.overrides.labs_focused_search = true
+            st.live.np = NowPlayingState.demo(1000)
+            st.live.widgets_cfg = WidgetConfig.from_slug_list("now_playing,price:AAPL")
+            app_sync_live_widgets(mut st, 1000)
+            assert st.live.root_widgets.len() == 2
+            assert !root_widgets_visible(st) && !widget_tick_visible(st) && !price_visible(st)
+            assert app_base_wait_ms(st, false, false, 1000, 1_000_000_000) == 60000
+
+            st.live.widget_checked_s = 0
+            st.live.last_clock_s = 1000
+            st.dirty = false
+            app_tick_clocks(mut st, host, 1001, 2_000_000_000)
+            assert st.live.widget_checked_s == 0 && !st.dirty
+
+            // Expanding Root re-enables widget ticks, price visibility, and the 1 Hz live clock.
+            st.panel.labs_root_expanded = true
+            assert root_widgets_visible(st) && widget_tick_visible(st) && price_visible(st)
+            assert app_base_wait_ms(st, false, false, 1001, 2_000_000_000) <= 1004
+            app_tick_clocks(mut st, host, 1002, 3_000_000_000)
+            assert st.live.widget_checked_s == 1002 && st.dirty
+
+            // The Widgets preview remains live even when Default Panel is Compact.
+            st.panel.labs_root_expanded = false
+            st.mode = ViewMode.Widgets
+            assert root_widgets_visible(st) && widget_tick_visible(st) && price_visible(st)
+        }
+    }
+}
+
+priv fn wt_make_plugin_pack(slug: str, title: str, widget_name: str, widget_title: str, symbol: str) -> ExtPackSummary {
+    ExtPackSummary {
+        slug: slug.clone(),
+        title: title.clone(),
+        title_lower: std.text.lower(title),
+        source: ExtSourceKind.UserExt,
+        manifest_path: "/fixture/$slug/switchblade.toml",
+        app_bundle_id: "",
+        app_path: "",
+        cmd_count: 1,
+        symbol: symbol.clone(),
+        tint: ExtTint.Amber,
+        version: "0.1.0",
+        wasm_path: "/fixture/$slug/plugin.wasm",
+        widgets: [ExtWidgetSpec { name: widget_name.clone(), title: widget_title.clone(), refresh_s: 300 }],
+    }
+}
+
+test "WidgetConfig TSV round-trips plugin slots, preserves order, and rejects invalid or duplicate keys" {
+    let raw = "SWITCHBLADE_WIDGETS_V1\nPRICE\tETH\nSLOT\tplugin:hackernews/top-story\t1\nSLOT\tweather\t1\nSLOT\tplugin:github/prs\t0\nSLOT\tplugin:hackernews/top-story\t0\nSLOT\tplugin:bad\t1\nSLOT\tplugin:a/b/c\t1\nSLOT\tplugin:Bad/Name\t1\nSLOT\tplugin:\t1\nSLOT\tschedule\t0\n"
+    let cfg = WidgetConfig.decode_tsv(raw)
+    assert cfg.price_symbol == "ETH"
+    assert cfg.slots.len() == 9
+    assert cfg.slots[0].kind is WidgetKind.Plugin && cfg.slots[0].plugin_key == "hackernews/top-story" && cfg.slots[0].enabled
+    assert cfg.slots[1].kind is WidgetKind.Weather && cfg.slots[1].enabled
+    assert cfg.slots[2].kind is WidgetKind.Plugin && cfg.slots[2].plugin_key == "github/prs" && !cfg.slots[2].enabled
+    assert cfg.slots[3].kind is WidgetKind.Schedule && !cfg.slots[3].enabled
+    assert cfg.plugin_enabled("hackernews/top-story")
+    assert !cfg.plugin_enabled("github/prs")
+    assert cfg.plugin_enabled("unseen/widget")
+
+    let encoded = cfg.encode_tsv()
+    let back = WidgetConfig.decode_tsv(encoded)
+    assert back.encode_tsv() == encoded
+
+    // Legacy built-in-only config remains unchanged.
+    let legacy = WidgetConfig.decode_tsv("SWITCHBLADE_WIDGETS_V1\nSLOT\tweather\t1\nSLOT\tschedule\t0\n")
+    assert legacy.slots.len() == 7 && !legacy.slots.any(|s: WidgetSlot| -> bool { s.kind is WidgetKind.Plugin })
+}
+
+test "Root Widgets lists plugin widgets, toggles and reorders them ahead of built-ins within the 3-card cap, and scrolls cleanly" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.visible = true
+            st.live.widgets_cfg = WidgetConfig.from_slug_list("weather,clipboard,opencode")
+            st.weather = WeatherState.demo_in(WeatherUnits.Imperial)
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "fixture clip", 900)
+            st.catalog.exts.packs = [
+                wt_make_plugin_pack("hackernews", "Hacker News", "top-story", "Hacker News", "newspaper"),
+                wt_make_plugin_pack("github", "GitHub", "prs", "Review Requests", "arrow.triangle.branch"),
+            ]
+
+            app_enter_mode(mut st, mut vs, host, ViewMode.Widgets)
+            assert widget_row_count(st) == 9
+            // Populate cached card for Hacker News.
+            st.live.plugin_root.plugin_widgets[0].card = .Some(plugin.WidgetCard {
+                title: "Hacker News",
+                value: "Top Story",
+                detail: "100 pts",
+                command: "top",
+            })
+            app_sync_live_widgets(mut st, 1000)
+
+            // Built-in cards fill all 3 spots; plugin rows sit at 7 and 8 and report overflow.
+            assert st.live.root_widgets.len() == WIDGET_STRIP_MAX
+            assert !st.live.root_widgets.any(|aw: ActiveWidget| -> bool { aw.kind is WidgetKind.Plugin })
+            let hn_row = widget_display_row(st, 7)
+            assert hn_row.kind is WidgetKind.Plugin && hn_row.title == "Hacker News" && hn_row.symbol == "newspaper"
+            assert hn_row.uri_key == "widget:plugin:hackernews/top-story" && hn_row.enabled
+            assert std.text.contains(hn_row.desc, "Move up to show")
+            let gh_row = widget_display_row(st, 8)
+            assert gh_row.title == "Review Requests" && std.text.contains(gh_row.desc, "GitHub plugin")
+
+            // Scrolling to row 8 keeps rendering, hit-testing, and snapshot audit clean.
+            st.selected = 8
+            st.scroll_y = widgets_list_viewport(9).reveal(0.0, 8)
+            assert st.scroll_y > 0.0
+            let ry8 = widgets_list_viewport(9).row_y(st.scroll_y, 8)
+            assert app_hit_mode_row(st, ROW_TEXT_X, ry8 + WIDGET_ROW_H * 0.5) == Option<u64>.Some(8)
+            provide { TextMeasure.Proportional } {
+                LauncherViewState.settle_motion(mut vs)
+                render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Widgets, headless: true }, 1000, 1_000_000_000)
+                let snap = build_ui_snapshot(st, vs)
+                assert snap.audit_warnings.len() == 0
+                assert snap.elements.any(|el: UiElement| -> bool {
+                    el.uri_key == "widget:plugin:github/prs" && el.checked == Option<bool>.Some(true) && !el.offscreen
+                })
+            }
+
+            // Move Hacker News (row 7) up to row 0 with Alt+Up; it now leads the 3-card strip and pushes OpenCode out.
+            st.selected = 7
+            for step: u64 in 0..7 {
+                app_handle_key(mut st, mut vs, host, KEY_UP, MOD_ALT, 10 + step)
+            }
+            assert st.selected == 0 && st.scroll_y == 0.0
+            assert widget_display_row(st, 0).uri_key == "widget:plugin:hackernews/top-story"
+            assert !std.text.contains(widget_display_row(st, 0).desc, "Move up to show")
+            assert st.live.root_widgets.len() == 3
+            assert st.live.root_widgets[0].kind is WidgetKind.Plugin && st.live.root_widgets[0].plugin_key == "hackernews/top-story"
+            assert st.live.root_widgets[1].kind is WidgetKind.Weather
+            assert st.live.root_widgets[2].kind is WidgetKind.Clipboard
+            assert std.text.contains(widget_display_row(st, 3).desc, "Move up to show")
+
+            // Toggle Hacker News off via Space: OpenCode returns to the 3rd slot.
+            app_handle_text(mut st, mut vs, host, ' ', 100)
+            assert !st.live.widgets_cfg.plugin_enabled("hackernews/top-story")
+            assert !widget_display_row(st, 0).enabled
+            assert st.live.root_widgets.len() == 3 && st.live.root_widgets[0].kind is WidgetKind.Weather
+            assert st.live.root_widgets[2].kind is WidgetKind.OpenCode
+            assert std.text.contains(st.overlay.toast, "Hacker News")
+
+            // Toggle back on via Return: Hacker News returns to slot 0.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 110)
+            assert st.live.widgets_cfg.plugin_enabled("hackernews/top-story")
+            assert st.live.root_widgets[0].plugin_key == "hackernews/top-story"
+        }
+    }
+}
+
+test "disabled and uninstalled plugin widget slots stay hidden without shifting built-in indices and restore cleanly" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Widgets, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.visible = true
+            // Slot 0 is an uninstalled plugin, slot 1 is Hacker News (off), slot 2 is Price, slot 3 is Weather.
+            st.live.widgets_cfg = WidgetConfig.decode_tsv(
+                "SWITCHBLADE_WIDGETS_V1\nSLOT\tplugin:gone/card\t1\nSLOT\tplugin:hackernews/top-story\t0\nSLOT\tprice\t1\nSLOT\tweather\t1\n"
+            )
+            st.catalog.exts.packs = [
+                wt_make_plugin_pack("hackernews", "Hacker News", "top-story", "Hacker News", "newspaper"),
+            ]
+            app_plugin_sync_widgets(mut st, host)
+            app_sync_live_widgets(mut st, 1000)
+
+            // Uninstalled plugin is hidden; Hacker News is visible at row 0 (still off); Price is at row 1.
+            assert st.live.widgets_cfg.slots.len() == 9
+            assert widget_row_count(st) == 8
+            assert widget_display_row(st, 0).plugin_key == "hackernews/top-story" && !widget_display_row(st, 0).enabled
+            assert widget_display_row(st, 1).kind is WidgetKind.Price
+            assert settings_widgets_label(st.live.widgets_cfg, st.live.plugin_root.plugin_widgets, st.overrides) == "2 enabled"
+            st.selected = 1
+            assert price_focused(st)
+
+            // Disable the Hacker News pack: it hides, Price moves to visible row 0, saved slot stays in place.
+            let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:hackernews", false)
+            app_plugin_sync_widgets(mut st, host)
+            app_sync_live_widgets(mut st, 1001)
+            assert widget_row_count(st) == 7
+            assert widget_display_row(st, 0).kind is WidgetKind.Price
+            assert widget_display_row(st, 1).kind is WidgetKind.Weather
+            st.selected = 0
+            assert price_focused(st)
+
+            // Moving Weather (visible row 1) up swaps with Price (visible row 0) without clobbering hidden slots.
+            app_move_widget(mut st, 1, true, 200)
+            assert st.selected == 0
+            assert widget_display_row(st, 0).kind is WidgetKind.Weather
+            assert widget_display_row(st, 1).kind is WidgetKind.Price
+            assert st.live.widgets_cfg.slots[0].plugin_key == "gone/card" && st.live.widgets_cfg.slots[0].enabled
+            assert st.live.widgets_cfg.slots[1].plugin_key == "hackernews/top-story" && !st.live.widgets_cfg.slots[1].enabled
+
+            // Re-enabling the pack restores Hacker News at its saved position and disabled state.
+            let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:hackernews", true)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Widgets)
+            assert widget_row_count(st) == 8
+            assert widget_display_row(st, 0).plugin_key == "hackernews/top-story" && !widget_display_row(st, 0).enabled
+            assert widget_display_row(st, 1).kind is WidgetKind.Weather
+            assert widget_display_row(st, 2).kind is WidgetKind.Price
+        }
+    }
+}
+
+test "Now Playing card elapsed time advances on redraw without rebuilding the strip and stays idle when paused or hidden" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, false)
+            st.headless = false
+            st.visible = true
+            st.rt.pin_dev = true
+            st.clipboard.recording = false
+            st.live.widgets_cfg = WidgetConfig.from_slug_list("now_playing")
+            st.live.np = NowPlayingState.parse_tsv("NOW\tplaying\tmpv\torg.mpris.MediaPlayer2.mpv\tA\t\t\t30000\t180000\t\t1000\n", 1000)
+            app_sync_live_widgets(mut st, 1000)
+            assert st.live.root_widgets.len() == 1
+            assert widget_live_trail(st.live.root_widgets[0], 1000) == "0:30 / 3:00"
+            assert widget_live_trail(st.live.root_widgets[0], 1010) == "0:40 / 3:00"
+
+            let vs = LauncherViewState.new()
+            provide { TextMeasure.Fixed } {
+                view_emit_widget_strip(mut vs, st.live.root_widgets, .None, GlassConfig {}, WidgetStripOptions {}, 1000, vt_full())
+            }
+            assert vt_find_run(vs, "0:30 / 3:00") is .Some
+
+            // Ten seconds later, without rebuilding root_widgets, the 1 Hz tick dirties and redraws 0:40 / 3:00.
+            st.live.last_clock_s = 1000
+            st.live.widget_checked_s = 1000
+            st.dirty = false
+            assert app_base_wait_ms(st, false, false, 1000, 1_000_000_000) <= 1004
+            app_tick_clocks(mut st, host, 1010, 11_000_000_000)
+            assert st.dirty
+            let vs2 = LauncherViewState.new()
+            provide { TextMeasure.Fixed } {
+                view_emit_widget_strip(mut vs2, st.live.root_widgets, .None, GlassConfig {}, WidgetStripOptions {}, 1010, vt_full())
+            }
+            assert vt_find_run(vs2, "0:40 / 3:00") is .Some
+            assert vt_find_run(vs2, "0:30 / 3:00") is .None
+
+            // At 2x playback, the same ten-second redraw advances to 0:50 / 2:00 without a rebuild.
+            st.live.np = NowPlayingState.parse_tsv("NOW\tplaying\tmpv\torg.mpris.MediaPlayer2.mpv\tA\t\t\t30000\t120000\t\t2000\n", 1000)
+            app_sync_live_widgets(mut st, 1000)
+            let vs3 = LauncherViewState.new()
+            provide { TextMeasure.Fixed } {
+                view_emit_widget_strip(mut vs3, st.live.root_widgets, .None, GlassConfig {}, WidgetStripOptions {}, 1010, vt_full())
+            }
+            assert vt_find_run(vs3, "0:50 / 2:00") is .Some
+
+            // Hidden panel stays idle while playing.
+            st.visible = false
+            st.dirty = false
+            st.live.last_clock_s = 1010
+            assert app_base_wait_ms(st, false, false, 1010, 11_000_000_000) == 60000
+            app_tick_clocks(mut st, host, 1011, 12_000_000_000)
+            assert !st.dirty
+
+            // Paused snapshot holds 0:30 / 3:00 and does not wake or dirty at 1 Hz.
+            st.visible = true
+            st.live.np = NowPlayingState.parse_tsv("NOW\tpaused\tmpv\torg.mpris.MediaPlayer2.mpv\tA\t\t\t30000\t180000\t\t1000\n", 1000)
+            app_sync_live_widgets(mut st, 1000)
+            st.dirty = false
+            st.live.last_clock_s = 1000
+            assert app_base_wait_ms(st, false, false, 1000, 1_000_000_000) == 60000
+            app_tick_clocks(mut st, host, 1010, 11_000_000_000)
+            assert !st.dirty
+            assert widget_live_trail(st.live.root_widgets[0], 1010) == "0:30 / 3:00"
+            let vs4 = LauncherViewState.new()
+            provide { TextMeasure.Fixed } {
+                view_emit_widget_strip(mut vs4, st.live.root_widgets, .None, GlassConfig {}, WidgetStripOptions {}, 1010, vt_full())
+            }
+            assert vt_find_run(vs4, "0:30 / 3:00") is .Some
+
+            // Playing track does not wake the 1 Hz clock when Now Playing is not shown in the strip.
+            st.live.np = NowPlayingState.demo(1000)
+            st.live.widgets_cfg = WidgetConfig.from_slug_list("weather")
+            st.weather = WeatherState.demo()
+            app_sync_live_widgets(mut st, 1000)
+            assert st.live.root_widgets.len() == 1
+            st.dirty = false
+            st.live.last_clock_s = 1000
+            assert app_base_wait_ms(st, false, false, 1000, 1_000_000_000) == 60000
+            app_tick_clocks(mut st, host, 1001, 2_000_000_000)
+            assert !st.dirty
+        }
+    }
 }

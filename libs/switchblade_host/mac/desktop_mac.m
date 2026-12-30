@@ -43,6 +43,9 @@ void switchblade_desktop_notify_b(uint64_t host, int32_t menu_a, int32_t b) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || desktop_current() != d || d->headless) return;
     desktop_post_menu(d, menu_a, b);
+    if (menu_a == SWITCHBLADE_MENU_CALENDAR_READ_DONE && gui2_sys_schedule_perm_take_refocus()) {
+        desktop_reassert_key(d, false);
+    }
 }
 
 void desktop_yield_window_for_system_ui(void) {
@@ -181,13 +184,7 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
             }
         }];
         NSNotificationCenter *wsnc = NSWorkspace.sharedWorkspace.notificationCenter;
-        d->ws_wake_obs = [wsnc addObserverForName:NSWorkspaceDidWakeNotification
-                                           object:nil
-                                            queue:[NSOperationQueue mainQueue]
-                                       usingBlock:^(NSNotification * _Nonnull note) {
-            (void)note;
-            if (desktop_current() == d) switchblade_desktop_notify_host(d->host, SWITCHBLADE_MENU_SYSTEM_WAKE);
-        }];
+        desktop_observe_power(d);
         d->ws_app_obs = [wsnc addObserverForName:NSWorkspaceDidActivateApplicationNotification
                                           object:nil
                                            queue:[NSOperationQueue mainQueue]
@@ -370,7 +367,7 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
             NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
             if (d->screen_obs) { [nc removeObserver:d->screen_obs]; d->screen_obs = nil; }
             if (d->key_obs) { [nc removeObserver:d->key_obs]; d->key_obs = nil; }
-            if (d->ws_wake_obs) { [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:d->ws_wake_obs]; d->ws_wake_obs = nil; }
+            desktop_unobserve_power(d);
             if (d->ws_app_obs) { [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:d->ws_app_obs]; d->ws_app_obs = nil; }
             if (d->appearance_obs) { [[NSDistributedNotificationCenter defaultCenter] removeObserver:d->appearance_obs]; d->appearance_obs = nil; }
         }
@@ -492,7 +489,6 @@ void switchblade_post_oc_ready(void *host_ctx, int32_t menu_a) {
 }
 
 #define SWITCHBLADE_PASTE_SNAPSHOT_MAX_BYTES (32u * 1024u * 1024u)
-#define SWITCHBLADE_PASTE_RESTORE_DELAY_MS   140
 
 static pthread_mutex_t g_paste_tx_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSArray<NSArray<NSArray *> *> *g_paste_saved_items = nil;

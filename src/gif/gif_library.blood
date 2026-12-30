@@ -1,19 +1,35 @@
-/// The GIF library: a folder of `.gif` files, either flat or laid out like github.com/anomalyco/gifs
-/// (`gifs/*.gif` plus a `gifs.tsv` index with `file`, `tags` and `source` columns). Parsing, merging,
+/// The GIF library: a folder of `.gif` files, either flat or a folder with `gifs/*.gif` and `gifs.tsv`
+/// (an index with `file`, `tags` and `source` columns). Parsing, merging,
 /// search and naming are pure; `app_gif.blood` lists the folder and reads the index.
 namespace switchblade
 
-/// The GIF settings file in the config folder: `library<TAB>path` and `max_kb<TAB>n` lines.
+/// The GIF settings file in the config folder (mode 0600): `library`, `max_kb`, `provider`,
+/// `klipy_key`, and `giphy_key` lines separated by a tab.
 priv const GIF_CONFIG_FILE: str = "gif.tsv"
 priv const GIF_INDEX_FILE: str = "gifs.tsv"
 priv const GIF_INDEX_HEADER: str = "file\ttags\tsource"
-priv const GIF_CONFIG_SEED: str = "# Switchblade GIF settings: one key, a tab, then its value.\n# library: the GIF folder (a flat folder of .gif files, or a clone of github.com/anomalyco/gifs).\n# max_kb: the size each conversion shrinks under (2048 keeps GIFs inline in Slack).\n#library\t~/code/gifs\n#max_kb\t2048\n"
+priv const GIF_CONFIG_SEED: str = "# Switchblade GIF settings (stored 0600): one key, a tab, then its value.\n# library: the GIF folder (a flat folder of .gif files, or a folder with gifs/*.gif and gifs.tsv).\n# max_kb: the size each conversion shrinks under (2048 keeps GIFs inline in Slack).\n# provider: off, klipy, or giphy (bring your own API key from klipy.com or developers.giphy.com).\n#library\t~/code/gifs\n#max_kb\t2048\n#provider\tklipy\n#klipy_key\tYOUR_KLIPY_APP_KEY\n#giphy_key\tYOUR_GIPHY_API_KEY\n"
 
 @derive(Eq)
 pub struct GifConfig {
     /// Empty: the default `~/.config/switchblade/gifs`.
     pub library: str = ""
     pub max_bytes: u64 = GIF_DEFAULT_MAX_BYTES
+    pub provider: GifProvider = GifProvider.Off
+    pub klipy_key: str = ""
+    pub giphy_key: str = ""
+}
+
+pub fn GifConfig.active_key(c: GifConfig) -> str {
+    match c.provider {
+        GifProvider.Off => ""
+        GifProvider.Klipy => c.klipy_key.clone()
+        GifProvider.Giphy => c.giphy_key.clone()
+    }
+}
+
+pub fn GifConfig.online_ready(c: GifConfig) -> bool {
+    !(c.provider is GifProvider.Off) && c.active_key().len() > 0
 }
 
 priv fn gif_config_parse(raw: str) -> GifConfig {
@@ -28,9 +44,27 @@ priv fn gif_config_parse(raw: str) -> GifConfig {
             cfg.library = val.clone()
         } else if key == "max_kb" {
             if parse_u64(val) is .Some(kb) { if kb >= 64 && kb <= 1_048_576 { cfg.max_bytes = kb * 1024 } }
+        } else if key == "provider" {
+            if GifProvider.parse(val) is .Some(p) { cfg.provider = p }
+        } else if key == "klipy_key" {
+            if gif_api_key_valid(val) { cfg.klipy_key = val.clone() }
+        } else if key == "giphy_key" {
+            if gif_api_key_valid(val) { cfg.giphy_key = val.clone() }
         }
     }
     cfg
+}
+
+/// Encode `cfg` to `gif.tsv` text, omitting empty/default rows.
+priv fn gif_config_encode(cfg: GifConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("# Switchblade GIF settings (stored 0600): one key, a tab, then its value.\n")
+    if cfg.library.len() > 0 { out.push_str("library\t${gif_index_field(cfg.library)}\n") }
+    if cfg.max_bytes != GIF_DEFAULT_MAX_BYTES { out.push_str("max_kb\t${cfg.max_bytes / 1024}\n") }
+    if !(cfg.provider is GifProvider.Off) { out.push_str("provider\t${cfg.provider.slug()}\n") }
+    if cfg.klipy_key.len() > 0 && gif_api_key_valid(cfg.klipy_key) { out.push_str("klipy_key\t${cfg.klipy_key}\n") }
+    if cfg.giphy_key.len() > 0 && gif_api_key_valid(cfg.giphy_key) { out.push_str("giphy_key\t${cfg.giphy_key}\n") }
+    bytes_into_str(out)
 }
 
 /// One row of `gifs.tsv`.
@@ -83,16 +117,37 @@ priv fn gif_name_taken(taken: Vec<str>, file: str) -> bool {
     false
 }
 
-/// A GIF in the library.
+/// A GIF in the local library or returned by an online search provider.
 @derive(Eq)
 pub struct GifItem {
+    /// Local file path, or cached preview `.gif` path for online items (empty while downloading).
     pub path: str
-    /// Display name: the file stem with `-`/`_` as spaces.
+    /// Display name: the file stem with `-`/`_` as spaces, or the online title.
     pub name: str
     pub tags: str
     pub source: str
     /// Lowercase name, tags and file name for search.
     pub hay: str
+    /// Logical screen dimensions probed from the 10-byte GIF header or API metadata (0 when unknown).
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Online provider (`Off` for local library GIFs).
+    pub provider: GifProvider = GifProvider.Off
+    pub remote_id: str = ""
+    pub preview_url: str = ""
+    pub full_url: str = ""
+    pub page_url: str = ""
+    pub preview_failed: bool = false
+}
+
+pub fn GifItem.is_online(it: GifItem) -> bool {
+    !(it.provider is GifProvider.Off)
+}
+
+pub fn GifItem.link_url(it: GifItem) -> str {
+    if it.page_url.len() > 0 { it.page_url.clone() }
+    else if it.full_url.len() > 0 { it.full_url.clone() }
+    else { it.source.clone() }
 }
 
 priv fn gif_display_name(file: str) -> str {
@@ -168,13 +223,15 @@ priv fn gif_demo_library(scenario: str) -> Vec<GifItem> {
         ("party-parrot", "dance party celebrate"), ("deal-with-it", "sunglasses cool"), ("slow-clap", "applause sarcastic"),
         ("nodding", "agree yes ok"), ("shrug", "dunno whatever"), ("mic-drop", "done finished boom"),
     ]
+    let dims: Vec<(u32, u32)> = [(480, 270), (360, 360), (400, 300), (320, 420), (480, 240), (360, 270)]
     let n = if scenario == "gif-long" { 40 } else { base.len() }
     let out: Vec<GifItem> = []
     for i: u64 in 0..n {
         let (stem, tags) = base[i % base.len()]
+        let (w, h) = dims[i % dims.len()]
         let file = if scenario == "gif-long" && i % 3 == 0 { "when-the-release-build-finally-goes-green-after-three-days-of-flaky-tests-$i" } else if i >= base.len() { "$stem-${i / base.len() + 1}" } else { stem.clone() }
         let disp = gif_display_name(file)
-        out.push(GifItem { path: thumbs[i % 3].clone(), name: disp.clone(), tags: tags.clone(), source: "https://x.com/anomaly/status/${1800000000000000000 + i}", hay: std.text.lower("$disp $tags $file.gif") })
+        out.push(GifItem { path: thumbs[i % 3].clone(), name: disp.clone(), tags: tags.clone(), source: "https://x.com/anomaly/status/${1800000000000000000 + i}", hay: std.text.lower("$disp $tags $file.gif"), width: w, height: h })
     }
     out
 }

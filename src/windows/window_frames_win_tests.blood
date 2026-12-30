@@ -73,7 +73,7 @@ test "Windows point constants scale by the target monitor DPI but macOS and Linu
         _ => assert false
     }
     // The same plan in points (the macOS/Linux entry point) is untouched.
-    match win_plan_command_units(mut WindowLayoutState {}, WinCommand.LeftHalf, geom, 12.0, 1, false) {
+    match win_plan_command(mut WindowLayoutState {}, WinCommand.LeftHalf, geom, 12.0, 1) {
         WinPlan.SetFrame { rect, .. } => {
             assert rect.x == 12.0 && rect.y == 12.0 && rect.w == 1902.0 && rect.h == 2056.0
             assert rect.right() == 1914.0
@@ -85,7 +85,7 @@ test "Windows point constants scale by the target monitor DPI but macOS and Linu
         WinPlan.SetFrame { rect, .. } => assert rect.x == 60.0 && rect.y == 160.0 && rect.w == 1280.0 && rect.h == 880.0
         _ => assert false
     }
-    match win_plan_command_units(mut WindowLayoutState {}, WinCommand.MakeLarger, geom, 0.0, 1, false) {
+    match win_plan_command(mut WindowLayoutState {}, WinCommand.MakeLarger, geom, 0.0, 1) {
         WinPlan.SetFrame { rect, .. } => assert rect.w == 1240.0 && rect.h == 840.0
         _ => assert false
     }
@@ -124,4 +124,214 @@ test "Windows fullscreen and minimized target flags reach Toggle Fullscreen" {
     assert win_plan_command(mut WindowLayoutState {}, WinCommand.ToggleFullscreen, geom, 0.0, 1) is WinPlan.ToggleFullscreen { enter: false }
     let empty = win_frame_geom("")
     assert win_plan_command(mut WindowLayoutState {}, WinCommand.ToggleFullscreen, empty, 0.0, 1) is WinPlan.NoTarget
+}
+
+test "Windows fixed-size target stays inside the work area and records its preserved expected frame" {
+    let head = "WINFRAME_V1\nPRIMARY\t1080.00\nSCR\t0\t0.00\t0.00\t1920.00\t1080.00\t0.00\t40.00\t1920.00\t1040.00\t1.00\n"
+    let fixed_geom = win_geometry_parse_tsv("${head}TARGET\t4242\t66052\t100.00\t100.00\t1200.00\t700.00\t0\t0\tDialog\t0\n") ?? WinGeometry.demo()
+    match fixed_geom.target {
+        .Some(t) => assert !t.resizable
+        .None => assert false
+    }
+    let layout = WindowLayoutState {}
+    match win_plan_command_units(mut layout, WinCommand.RightHalf, fixed_geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => {
+            assert rect.x == 720.0 && rect.y == 0.0 && rect.w == 1200.0 && rect.h == 700.0
+            assert rect.right() == 1920.0 && rect.bottom() <= 1040.0
+            assert layout.last_expected == rect
+        }
+        _ => assert false
+    }
+    match win_plan_command_units(mut WindowLayoutState {}, WinCommand.BottomHalf, fixed_geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => {
+            assert rect.x == 0.0 && rect.y == 340.0 && rect.w == 1200.0 && rect.h == 700.0
+            assert rect.bottom() == 1040.0
+        }
+        _ => assert false
+    }
+    // Bottom-Right Quarter with a 960x800 fixed-size window fits horizontally and clamps vertically.
+    let tall_geom = win_geometry_parse_tsv("${head}TARGET\t4242\t66052\t100.00\t100.00\t960.00\t800.00\t0\t0\tDialog\t0\n") ?? WinGeometry.demo()
+    let tall_layout = WindowLayoutState {}
+    match win_plan_command_units(mut tall_layout, WinCommand.BottomRightQuarter, tall_geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => {
+            assert rect.x == 960.0 && rect.y == 240.0 && rect.w == 960.0 && rect.h == 800.0
+            assert rect.right() == 1920.0 && rect.bottom() == 1040.0
+            assert tall_layout.last_expected == rect
+        }
+        _ => assert false
+    }
+    // Control: a resizable window with the same starting geometry still fills the right half.
+    let res_geom = win_geometry_parse_tsv("${head}TARGET\t4242\t66052\t100.00\t100.00\t1200.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    let res_layout = WindowLayoutState {}
+    match win_plan_command_units(mut res_layout, WinCommand.RightHalf, res_geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => {
+            assert rect.x == 960.0 && rect.y == 0.0 && rect.w == 960.0 && rect.h == 1040.0
+            assert res_layout.last_expected == rect
+        }
+        _ => assert false
+    }
+}
+
+test "Windows fixed-size Make Larger and Make Smaller keep origin and Restore history" {
+    let head = "WINFRAME_V1\nPRIMARY\t1080.00\nSCR\t0\t0.00\t0.00\t1920.00\t1080.00\t0.00\t40.00\t1920.00\t1040.00\t1.00\n"
+    let fixed_geom = win_geometry_parse_tsv("${head}TARGET\t4242\t66052\t100.00\t100.00\t1200.00\t700.00\t0\t0\tDialog\t0\n") ?? WinGeometry.demo()
+    let original = ui.Rect.new(100.0, 100.0, 1200.0, 700.0)
+    for cmd in [WinCommand.MakeLarger, WinCommand.MakeSmaller] {
+        let layout = WindowLayoutState {}
+        match win_plan_command_units(mut layout, cmd, fixed_geom, 0.0, 1, true) {
+            WinPlan.SetFrame { rect, .. } => {
+                assert rect == original
+                assert layout.last_expected == original
+                assert layout.history.len() == 0
+            }
+            _ => assert false
+        }
+    }
+    // Control: a resizable window still grows and shrinks symmetrically around (700, 450).
+    let res_geom = win_geometry_parse_tsv("${head}TARGET\t4242\t66052\t100.00\t100.00\t1200.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    let big_layout = WindowLayoutState {}
+    match win_plan_command_units(mut big_layout, WinCommand.MakeLarger, res_geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => {
+            assert rect == ui.Rect.new(80.0, 80.0, 1240.0, 740.0)
+            assert big_layout.history.len() == 1 && big_layout.history[0].frames[0] == original
+        }
+        _ => assert false
+    }
+    let small_layout = WindowLayoutState {}
+    match win_plan_command_units(mut small_layout, WinCommand.MakeSmaller, res_geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => {
+            assert rect == ui.Rect.new(120.0, 120.0, 1160.0, 660.0)
+            assert small_layout.history.len() == 1 && small_layout.history[0].frames[0] == original
+        }
+        _ => assert false
+    }
+}
+
+test "Windows tall fixed-size window moves to upper display and restores to primary" {
+    let head = std.text.join([
+        "WINFRAME_V1\nPRIMARY\t2160.00\n",
+        "SCR\t0\t0.00\t0.00\t3840.00\t2160.00\t0.00\t40.00\t3840.00\t2120.00\t1.00\n",
+        "SCR\t1\t0.00\t2160.00\t1280.00\t720.00\t0.00\t2200.00\t1280.00\t680.00\t1.00\n",
+    ], "")
+    let geom = win_geometry_parse_tsv("${head}TARGET\t4242\t66052\t0.00\t0.00\t1000.00\t1600.00\t0\t0\tDialog\t0\n") ?? WinGeometry.demo()
+    let layout = WindowLayoutState {}
+    match win_plan_command_units(mut layout, WinCommand.NextDisplay, geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => {
+            assert rect == ui.Rect.new(0.0, -720.0, 1000.0, 1600.0)
+            assert layout.last_expected == rect && layout.history.len() == 1
+        }
+        _ => assert false
+    }
+    let moved = win_geometry_parse_tsv("${head}TARGET\t4242\t66052\t0.00\t-720.00\t1000.00\t1600.00\t0\t0\tDialog\t0\n") ?? WinGeometry.demo()
+    match win_plan_command_units(mut layout, WinCommand.Restore, moved, 0.0, 2_000_000_000, true) {
+        WinPlan.SetFrame { rect, .. } => {
+            assert rect == ui.Rect.new(0.0, 0.0, 1000.0, 1600.0)
+            assert layout.history.len() == 0
+        }
+        _ => assert false
+    }
+    // Control: a 1000x600 fixed-size window fits entirely inside the upper work area.
+    let fit = win_geometry_parse_tsv("${head}TARGET\t4242\t66052\t0.00\t0.00\t1000.00\t600.00\t0\t0\tDialog\t0\n") ?? WinGeometry.demo()
+    match win_plan_command_units(mut WindowLayoutState {}, WinCommand.NextDisplay, fit, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => {
+            assert rect == ui.Rect.new(0.0, -720.0, 1000.0, 600.0)
+            assert rect.bottom() <= -40.0
+        }
+        _ => assert false
+    }
+}
+
+test "Windows edge moves, Center, and Restore preserve windows spanning two monitors" {
+    // Two 1920x1080 monitors side by side at 100% scale, 40 px bottom taskbar on each.
+    let dual = std.text.join([
+        "WINFRAME_V1\nPRIMARY\t1080.00\n",
+        "SCR\t0\t0.00\t0.00\t1920.00\t1080.00\t0.00\t40.00\t1920.00\t1040.00\t1.00\n",
+        "SCR\t1\t1920.00\t0.00\t1920.00\t1080.00\t1920.00\t40.00\t1920.00\t1040.00\t1.00\n",
+    ], "")
+    let orig = ui.Rect.new(320.0, 100.0, 2400.0, 700.0)
+    let geom = win_geometry_parse_tsv("${dual}TARGET\t4242\t66052\t320.00\t100.00\t2400.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+
+    // Move to Top Edge keeps width 2400 and x = 320; Restore recovers all four coordinates.
+    let edge_layout = WindowLayoutState {}
+    match win_plan_command_units(mut edge_layout, WinCommand.MoveToTopEdge, geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == ui.Rect.new(320.0, 0.0, 2400.0, 700.0)
+        _ => assert false
+    }
+    let at_top = win_geometry_parse_tsv("${dual}TARGET\t4242\t66052\t320.00\t0.00\t2400.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    match win_plan_command_units(mut edge_layout, WinCommand.Restore, at_top, 0.0, 2_000_000_000, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == orig
+        _ => assert false
+    }
+
+    // Center keeps the 2400x700 size without pushing off the left edge; Restore recovers orig.
+    let center_layout = WindowLayoutState {}
+    match win_plan_command_units(mut center_layout, WinCommand.Center, geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == ui.Rect.new(0.0, 170.0, 2400.0, 700.0)
+        _ => assert false
+    }
+    let centered = win_geometry_parse_tsv("${dual}TARGET\t4242\t66052\t0.00\t170.00\t2400.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    match win_plan_command_units(mut center_layout, WinCommand.Restore, centered, 0.0, 2_000_000_000, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == orig
+        _ => assert false
+    }
+
+    // Mostly on the right monitor: Center keeps 2400x700 inside [0, 3840].
+    let right_geom = win_geometry_parse_tsv("${dual}TARGET\t4242\t66052\t1200.00\t100.00\t2400.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    match win_plan_command_units(mut WindowLayoutState {}, WinCommand.Center, right_geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == ui.Rect.new(1440.0, 170.0, 2400.0, 700.0)
+        _ => assert false
+    }
+
+    // Control: a 1200x700 window at the same origin still moves to (320, 0) and restores to (320, 100).
+    let ctrl = win_geometry_parse_tsv("${dual}TARGET\t4242\t66052\t320.00\t100.00\t1200.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    let ctrl_layout = WindowLayoutState {}
+    match win_plan_command_units(mut ctrl_layout, WinCommand.MoveToTopEdge, ctrl, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == ui.Rect.new(320.0, 0.0, 1200.0, 700.0)
+        _ => assert false
+    }
+    let ctrl_top = win_geometry_parse_tsv("${dual}TARGET\t4242\t66052\t320.00\t0.00\t1200.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    match win_plan_command_units(mut ctrl_layout, WinCommand.Restore, ctrl_top, 0.0, 2_000_000_000, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == ui.Rect.new(320.0, 100.0, 1200.0, 700.0)
+        _ => assert false
+    }
+
+    // Disconnecting the second monitor still clamps Restore onto the remaining display.
+    let drop_layout = WindowLayoutState {}
+    let _ = win_plan_command_units(mut drop_layout, WinCommand.MoveToTopEdge, geom, 0.0, 1, true)
+    let single = "WINFRAME_V1\nPRIMARY\t1080.00\nSCR\t0\t0.00\t0.00\t1920.00\t1080.00\t0.00\t40.00\t1920.00\t1040.00\t1.00\n"
+    let single_geom = win_geometry_parse_tsv("${single}TARGET\t4242\t66052\t320.00\t0.00\t2400.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    match win_plan_command_units(mut drop_layout, WinCommand.Restore, single_geom, 0.0, 2_000_000_000, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == ui.Rect.new(0.0, 100.0, 1920.0, 700.0)
+        _ => assert false
+    }
+
+    // Stacked monitors: a tall window spanning across the seam keeps its height and y on Move to Left Edge.
+    let stacked = std.text.join([
+        "WINFRAME_V1\nPRIMARY\t1080.00\n",
+        "SCR\t0\t0.00\t0.00\t1920.00\t1080.00\t0.00\t40.00\t1920.00\t1040.00\t1.00\n",
+        "SCR\t1\t0.00\t-1080.00\t1920.00\t1080.00\t0.00\t-1040.00\t1920.00\t1040.00\t1.00\n",
+    ], "")
+    let tall = win_geometry_parse_tsv("${stacked}TARGET\t4242\t66052\t100.00\t200.00\t800.00\t1400.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    let tall_layout = WindowLayoutState {}
+    match win_plan_command_units(mut tall_layout, WinCommand.MoveToLeftEdge, tall, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == ui.Rect.new(0.0, 200.0, 800.0, 1400.0)
+        _ => assert false
+    }
+    let tall_left = win_geometry_parse_tsv("${stacked}TARGET\t4242\t66052\t0.00\t200.00\t800.00\t1400.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    match win_plan_command_units(mut tall_layout, WinCommand.Restore, tall_left, 0.0, 2_000_000_000, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == ui.Rect.new(100.0, 200.0, 800.0, 1400.0)
+        _ => assert false
+    }
+
+    // A diagonal monitor with no vertical overlap must not expand the horizontal span into empty space.
+    let diag = std.text.join([
+        "WINFRAME_V1\nPRIMARY\t1080.00\n",
+        "SCR\t0\t0.00\t0.00\t1920.00\t1080.00\t0.00\t40.00\t1920.00\t1040.00\t1.00\n",
+        "SCR\t1\t1920.00\t1080.00\t1920.00\t1080.00\t1920.00\t1120.00\t1920.00\t1040.00\t1.00\n",
+    ], "")
+    let diag_geom = win_geometry_parse_tsv("${diag}TARGET\t4242\t66052\t320.00\t100.00\t2400.00\t700.00\t0\t0\tEditor\t1\n") ?? WinGeometry.demo()
+    match win_plan_command_units(mut WindowLayoutState {}, WinCommand.MoveToTopEdge, diag_geom, 0.0, 1, true) {
+        WinPlan.SetFrame { rect, .. } => assert rect == ui.Rect.new(0.0, 0.0, 1920.0, 700.0)
+        _ => assert false
+    }
 }

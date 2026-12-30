@@ -9,6 +9,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -313,6 +314,13 @@ static dispatch_queue_t media_script_queue(void) {
     return q;
 }
 
+static os_log_t media_log(void) {
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ log = os_log_create("com.anomaly.switchblade", "media"); });
+    return log;
+}
+
 static NSString *media_run_script(NSString *source) {
     if (source.length == 0) return @"";
     __block NSString *result = @"";
@@ -322,7 +330,14 @@ static NSString *media_run_script(NSString *source) {
             if (!script) return;
             NSDictionary *err = nil;
             NSAppleEventDescriptor *desc = [script executeAndReturnError:&err];
-            if (!desc || err) return;
+            if (!desc || err) {
+                id code = err[NSAppleScriptErrorNumber];
+                if ([code isKindOfClass:[NSNumber class]]) {
+                    os_log_error(media_log(), "media: AppleScript failed (error=%{public}ld)",
+                                 (long)[(NSNumber *)code integerValue]);
+                }
+                return;
+            }
             NSString *s = [desc stringValue];
             if (s.length > 0) result = s;
         }
@@ -336,13 +351,13 @@ static NSString *media_music_source(NSString *bundle_id) {
          "tell application id \"%@\"\n"
          "  if it is not running then return \"\"\n"
          "  try\n"
-         "    set st to (player state as text)\n"
+         "    set playState to (player state as text)\n"
          "    set tn to (name of current track)\n"
          "    set ar to (artist of current track)\n"
          "    set al to (album of current track)\n"
          "    set p to (player position) as integer\n"
          "    set d to (duration of current track) as integer\n"
-         "    return st & tab & tn & tab & ar & tab & al & tab & (p as text) & tab & (d as text)\n"
+         "    return playState & tab & tn & tab & ar & tab & al & tab & (p as text) & tab & (d as text)\n"
          "  on error\n"
          "    return \"\"\n"
          "  end try\n"

@@ -18,8 +18,17 @@ static uint64_t spawn_detached_pactl(const char *subcmd, const char *arg1, const
     return gui2_linux_spawn_detached(argv) ? 1u : 0u;
 }
 
+static bool run_pactl(const char *subcmd, const char *arg1, const char *arg2) {
+    char *argv[5] = { (char *)"pactl", (char *)subcmd, (char *)arg1, (char *)arg2, NULL };
+    Gui2LinuxChildOpts opts = { .timeout_ms = 200, .merge_stderr = false, .drain_to_eof = false, .force_c_locale = true };
+    char out[64] = { 0 };
+    int code = 127;
+    (void)gui2_linux_run_child(argv, &opts, out, sizeof(out), &code);
+    return code == 0;
+}
+
 uint64_t switchblade_mac_audio_set_default(uint64_t id, uint64_t inp) {
-    if (!os_lin_has_cmd("pactl")) return 0;
+    if (id == 0 || id > UINT32_MAX || !os_lin_has_cmd("pactl")) return 0;
     const char *name = NULL;
     for (uint32_t i = 0; i < g_audio_dev_count; i++) {
         if (g_audio_devs[i].id == id && g_audio_devs[i].is_input == (inp != 0)) {
@@ -35,7 +44,10 @@ uint64_t switchblade_mac_audio_set_volume(uint64_t pct) {
     if (!os_lin_has_cmd("pactl")) return 0;
     if (pct > 100) pct = 100;
     char arg[32]; snprintf(arg, sizeof(arg), "%llu%%", (unsigned long long)pct);
-    return spawn_detached_pactl("set-sink-volume", "@DEFAULT_SINK@", arg);
+    // Wait for the volume write so unmuting never precedes it (and the caller's reload sees both).
+    if (!run_pactl("set-sink-volume", "@DEFAULT_SINK@", arg)) return 0;
+    if (pct > 0) (void)run_pactl("set-sink-mute", "@DEFAULT_SINK@", "0");
+    return 1u;
 }
 
 uint64_t switchblade_mac_audio_set_mute(uint64_t m) {
@@ -48,12 +60,7 @@ uint64_t switchblade_mac_audio_set_mute(uint64_t m) {
 uint64_t switchblade_mac_system_command(uint64_t op) {
     if (op != SWITCHBLADE_SYS_OP_MIC_MUTE_TOGGLE) return 0;
     if (!os_lin_has_cmd("pactl")) return 0;
-    char *argv[5] = { (char *)"pactl", (char *)"set-source-mute", (char *)"@DEFAULT_SOURCE@", (char *)"toggle", NULL };
-    Gui2LinuxChildOpts opts = { .timeout_ms = 200, .merge_stderr = false, .drain_to_eof = false, .force_c_locale = true };
-    char out[64] = { 0 };
-    int code = 127;
-    (void)gui2_linux_run_child(argv, &opts, out, sizeof(out), &code);
-    if (code != 0) return 0;
+    if (!run_pactl("set-source-mute", "@DEFAULT_SOURCE@", "toggle")) return 0;
     char mute_s[128] = { 0 };
     if (!read_pactl_one_line_argv("get-source-mute", "@DEFAULT_SOURCE@", mute_s, sizeof(mute_s), NULL)) return 0;
     if (strstr(mute_s, "yes")) return 2uLL;
@@ -612,11 +619,11 @@ uint64_t switchblade_mac_ctl_call(const uint8_t *p, uint64_t pl, const uint8_t *
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return 0; }
     if (!linux_ctl_write_all(fd, (const char *)r, (size_t)rl) || !linux_ctl_write_all(fd, "\n", 1)) {
         close(fd);
-        return 0;
+        return UINT64_MAX;
     }
     size_t total = linux_ctl_read_line(fd, (char *)o, (size_t)oc);
     close(fd);
-    return (uint64_t)total;
+    return total > 0 ? (uint64_t)total : UINT64_MAX;
 }
 
 // ============================================================================
@@ -628,20 +635,15 @@ static OsLinStrRing g_ocr_ring = {
     .mu = PTHREAD_MUTEX_INITIALIZER, .items = g_ocr_items, .cap = LINUX_OCR_CAP,
 };
 
-static void linux_ocr_push(const char *path, const char *text) {
-    size_t pl = strlen(path), tl = strlen(text);
-    char *rec = (char *)malloc(pl + tl + 2);
+static void linux_ocr_push(uint64_t request, const char *text) {
+    size_t cap = strlen(text) + 24u;
+    char *rec = (char *)malloc(cap);
     if (!rec) return;
-    for (size_t i = 0; i < pl; i++) {
-        char c = path[i];
-        rec[i] = (c == '\t' || c == '\n' || c == '\r') ? ' ' : c;
-    }
-    rec[pl] = '\t';
-    memcpy(rec + pl + 1, text, tl + 1);
+    snprintf(rec, cap, "%llu\t%s", (unsigned long long)request, text);
     os_lin_ring_push(&g_ocr_ring, rec, true);
 }
 
-typedef struct { uint64_t host; char path[1024]; } LinuxOcrJob;
+typedef struct { uint64_t host; uint64_t request; char path[PATH_MAX]; } LinuxOcrJob;
 
 static void *linux_ocr_thread(void *arg) {
     LinuxOcrJob *j = (LinuxOcrJob *)arg;
@@ -656,22 +658,25 @@ static void *linux_ocr_thread(void *arg) {
             text[0] = 0;
         }
     }
-    linux_ocr_push(j->path, text);
+    linux_ocr_push(j->request, text);
     gui2_linux_shell_post_menu(j->host, GUI2_MENU_CLIP_OCR_READY, 0);
     free(j);
     return NULL;
 }
 
 uint64_t switchblade_mac_ocr_image(uint64_t host, const uint8_t *p, uint64_t pl) {
-    if (!host || !p || pl == 0 || pl >= 1024) return 0;
+    if (!host || !p || pl == 0 || pl >= PATH_MAX) return 0;
     LinuxOcrJob *j = (LinuxOcrJob *)calloc(1, sizeof(LinuxOcrJob));
     if (!j) return 0;
+    static _Atomic uint64_t requests;
+    uint64_t request = atomic_fetch_add(&requests, 1u) + 1u;
     j->host = host;
+    j->request = request;
     os_lin_cstr_from_slice(j->path, sizeof(j->path), p, pl);
     pthread_t th;
     if (pthread_create(&th, NULL, linux_ocr_thread, j) != 0) { free(j); return 0; }
     pthread_detach(th);
-    return 1;
+    return request;
 }
 
 uint64_t switchblade_mac_ocr_worker(const uint8_t *p, uint64_t pl, uint64_t nl) {

@@ -221,6 +221,11 @@ priv fn host_set_menu_bar_meeting(host: HostHandle, line: str) needs { Notify } 
     Notify.set_menu_bar_meeting(host, line)
 }
 
+/// Draw the extension menu bar item `slot` ("" removes it; slot 0 with "" removes all).
+priv fn host_set_plugin_menu_bar(host: HostHandle, slot: u32, text: str) needs { Notify } {
+    Notify.set_plugin_menu_bar(host, slot, text)
+}
+
 /// Read the active live camera QR/barcode scan TSV (`<kind>\t<payload>\t<x>\t<y>\t<w>\t<h>`), or empty when none.
 priv fn host_camera_scan_read(host: HostHandle) -> str needs { Devices } {
     if host.raw == 0 { "" } else { Devices.camera_scan_read(host) }
@@ -358,24 +363,41 @@ pub enum OpenUrlWithAppOutcome {
     Failed,
 }
 
-/// Open a quicklink URL with its launch command (`open -a` on macOS, the app's desktop
-/// file on Linux, the catalog-resolved executable through ShellExecute on Windows; see
-/// [[st_quicklink_launch_cmd]]); a blank app uses the default browser. The outcome distinguishes
-/// the requested app from a default-browser fallback and a URL the allowlist cannot open, so a
-/// failed named-app launch is reported as a fallback rather than as a total failure.
-priv fn open_url_with_app(url: str, launch: Option<QuicklinkLaunchCmd>) -> OpenUrlWithAppOutcome needs { Apps, Shell } {
+priv fn open_quicklink_default(target: str, is_path: bool) -> bool needs { Shell, Extensions } {
+    if is_path {
+        open_path_ok(target, false)
+    } else if open_url_allowed(target) {
+        open_url_opened(target)
+    } else {
+        host_open_ext_url(target)
+    }
+}
+
+/// Open a quicklink URL or resolved local path with its launch command (`open -a` on macOS, the
+/// app's desktop file on Linux, `open_file_with` on Windows; see [[st_quicklink_launch_cmd]]); a
+/// blank app uses the default handler. The outcome distinguishes the requested app from a default
+/// fallback and a target that cannot be opened, so a failed named-app launch is reported as a
+/// fallback rather than as a total failure.
+priv fn open_url_with_app(url: str, launch: Option<QuicklinkLaunchCmd>) -> OpenUrlWithAppOutcome needs { Apps, Shell, Extensions } {
+    let target = std.text.trim(url)
+    let is_path = quicklink_is_path_literal(target)
+    if is_path {
+        if target.byte(0) == '~' { return OpenUrlWithAppOutcome.Failed }
+    } else if !ext_url_allowed(target) {
+        return OpenUrlWithAppOutcome.Failed
+    }
     match launch {
         .None => {
-            if open_url_opened(url) { OpenUrlWithAppOutcome.OpenedDefault } else { OpenUrlWithAppOutcome.Failed }
+            if open_quicklink_default(target, is_path) { OpenUrlWithAppOutcome.OpenedDefault } else { OpenUrlWithAppOutcome.Failed }
         }
         .Some(cmd) => {
             let opened_in_app = if std.os.windows() {
-                host_open_file_with(url, cmd.prog)
+                host_open_file_with(target, cmd.prog)
             } else {
                 run_process_ok(cmd.prog, cmd.args)
             }
             if opened_in_app { return OpenUrlWithAppOutcome.OpenedInApp }
-            if open_url_opened(url) { OpenUrlWithAppOutcome.OpenedDefault } else { OpenUrlWithAppOutcome.Failed }
+            if open_quicklink_default(target, is_path) { OpenUrlWithAppOutcome.OpenedDefault } else { OpenUrlWithAppOutcome.Failed }
         }
     }
 }
@@ -407,7 +429,7 @@ priv fn host_write_clipboard_image(host: HostHandle, path: str) -> bool needs { 
 
 /// Copy the real file or directory at `path` onto the system clipboard (`NSURL` on macOS, `text/uri-list` on Linux).
 priv fn host_write_clipboard_file(host: HostHandle, path: str) -> bool needs { Clipboard } {
-    Clipboard.write_file(host, path)
+    Clipboard.write_files(host, [path.clone()])
 }
 
 priv fn host_poll_clipboard_image_raw(host: HostHandle, home: str) -> Option<str> needs { Clipboard } {
@@ -504,11 +526,6 @@ priv fn host_start_paste_image(host: HostHandle, path: str) -> u64 needs { Clipb
     Clipboard.start_paste_image(host, path)
 }
 
-/// Paste the file or folder at `path` into the previous frontmost app via pasteboard + synthetic paste.
-priv fn host_ax_paste_back_file(host: HostHandle, path: str) -> bool needs { Clipboard } {
-    Clipboard.start_paste_file(host, path) != 0
-}
-
 /// Cached macOS standard file-open dialog state for the current summon (no AX IPC on UI thread).
 priv fn host_open_dialog_target(host: HostHandle) -> OpenDialogTarget needs { Shell } {
     if host.raw == 0 { return OpenDialogTarget {} }
@@ -527,7 +544,13 @@ priv fn host_snippets_sync(host: HostHandle, tsv: str) -> bool needs { Input } {
     Input.snippets_sync(host, tsv)
 }
 
-/// Buffer capacity for one `<keyword_len>\n<template>` Windows expansion candidate.
+/// Set how the macOS listener fires typed keywords; false where the platform has no such control.
+priv fn host_snippets_configure(host: HostHandle, expansion: SnippetExpansion) -> bool needs { Input } {
+    if host.raw == 0 { return false }
+    Input.snippets_configure(host, expansion)
+}
+
+/// Buffer capacity for one `<keyword>\n<template>` expansion candidate.
 priv const SNIPPET_PENDING_CAP: u64 = 16640
 
 /// Whether the Windows UIA expander has a matched candidate waiting.
@@ -543,9 +566,19 @@ priv fn host_snippets_take(host: HostHandle, mut buf: [u8]) -> u64 needs { Input
 }
 
 /// Apply a Blood-expanded snippet into the still-focused Windows caret; false when focus changed.
-priv fn host_snippets_apply(host: HostHandle, text: str, cursor_back: u64) -> bool needs { Input } {
+priv fn host_snippets_apply(host: HostHandle, exp: SnippetExpanded) -> bool needs { Input } {
     if host.raw == 0 { return false }
-    Input.snippets_apply(host, text, cursor_back)
+    Input.snippets_apply(host, exp)
+}
+
+/// Keep the taken snippet while the panel asks for its arguments (macOS only); false when it expired.
+priv fn host_snippets_hold(host: HostHandle) -> bool needs { Input } {
+    Input.snippets_hold(host)
+}
+
+/// Return to the app the held snippet was typed in and replace its keyword; false when none is held.
+priv fn host_snippets_apply_held(host: HostHandle, exp: SnippetExpanded) -> bool needs { Input } {
+    Input.snippets_apply_held(host, exp)
 }
 
 /// Read the active tab of the previously frontmost (or topmost visible) macOS browser.

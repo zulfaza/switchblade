@@ -6,6 +6,8 @@ namespace switchblade
 pub service Extensions {
     fn read_manifest(path: str) -> str
     fn read_wasm(path: str) -> Vec<u8>
+    /// Identity of a readable module file; it changes when the file is replaced or written.
+    fn wasm_stamp(path: str) -> Option<WasmStamp>
     fn verify_app_bundle(app_path: str) -> bool
     fn resolve_exec(bin: str, app_path: str) -> str
     fn run_argv(host: HostHandle, tag: str, argv: Vec<str>, mode_code: u64, ctx: ExtRunContext) -> bool
@@ -15,9 +17,31 @@ pub service Extensions {
     fn script_read(host: HostHandle) -> str
 }
 
-/// `Extensions` on the native `DesktopHost` bridge.
 priv const EXT_MAX_WASM_BYTES: u64 = 16_777_216
 
+/// Identity of one version of a module file.
+@derive(Eq, Copy)
+pub struct WasmStamp {
+    pub dev: u64 = 0
+    pub inode: u64 = 0
+    pub inode_hi: u64 = 0
+    pub len: u64 = 0
+    pub modified_ns: i64 = 0
+    pub changed_ns: i64 = 0
+}
+
+priv fn ext_wasm_stamp(path: str) -> Option<WasmStamp> needs { std.sys.Fs } {
+    if path.len() == 0 || path.len() >= 4096 || !std.text.lower(path).ends_with(".wasm") { return .None }
+    // std.sys.Fs.stat uses lstat semantics, so symlinks report FileKind.Symlink.
+    let meta = (try std.sys.Fs.stat(path)).ok() ?? return .None
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > EXT_MAX_WASM_BYTES { return .None }
+    .Some(WasmStamp {
+        dev: meta.dev, inode: meta.inode, inode_hi: meta.inode_hi, len: meta.len,
+        modified_ns: meta.modified.ns, changed_ns: meta.changed.ns,
+    })
+}
+
+/// `Extensions` on the native `DesktopHost` bridge.
 pub layer Extensions.Live: Extensions needs { switchblade_host.DesktopHost, std.sys.Fs } {
     fn read_manifest(path: str) -> str {
         if path.len() == 0 || path.len() >= 4096 { return "" }
@@ -29,11 +53,10 @@ pub layer Extensions.Live: Extensions needs { switchblade_host.DesktopHost, std.
         }
     }
 
+    fn wasm_stamp(path: str) -> Option<WasmStamp> { ext_wasm_stamp(path) }
+
     fn read_wasm(path: str) -> Vec<u8> {
-        if path.len() == 0 || path.len() >= 4096 || !std.text.lower(path).ends_with(".wasm") { return [] }
-        // std.sys.Fs.stat uses lstat semantics, so symlinks report FileKind.Symlink.
-        let meta = (try std.sys.Fs.stat(path)).ok() ?? return []
-        if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > EXT_MAX_WASM_BYTES { return [] }
+        if ext_wasm_stamp(path) is .None { return [] }
         let bytes = std.sys.Fs.read(path) ?? return []
         if bytes.len() > EXT_MAX_WASM_BYTES { [] } else { bytes }
     }
@@ -89,11 +112,11 @@ pub layer Extensions.Live: Extensions needs { switchblade_host.DesktopHost, std.
 
     fn run_script(host: HostHandle, path: str, mode_code: u64, ctx: ScriptRunContext) -> bool {
         let pb = std.bytes.of_str(path)
-        let ab = std.bytes.of_str(ctx.arg)
+        let (ab, wire_mode) = script_encode_run_args(mode_code, ctx)
         let ib = std.bytes.of_str(ctx.stdin_text)
         let cb = std.bytes.of_str(ctx.cwd)
         let sb = std.bytes.of_str(ctx.selection)
-        switchblade_host.DesktopHost.run_script(host.raw, pb.view_of(), mode_code, ab.view_of(), ib.view_of(), cb.view_of(), sb.view_of()) != 0
+        switchblade_host.DesktopHost.run_script(host.raw, pb.view_of(), wire_mode, ab.view_of(), ib.view_of(), cb.view_of(), sb.view_of()) != 0
     }
 
     fn script_read(host: HostHandle) -> str {
@@ -105,6 +128,7 @@ pub layer Extensions.Live: Extensions needs { switchblade_host.DesktopHost, std.
 pub layer Extensions.Demo: Extensions {
     fn read_manifest(path: str) -> str { let _ = path; "" }
     fn read_wasm(path: str) -> Vec<u8> { let _ = path; [] }
+    fn wasm_stamp(path: str) -> Option<WasmStamp> { let _ = path; .None }
     fn verify_app_bundle(app_path: str) -> bool { let _ = app_path; false }
     fn resolve_exec(bin: str, app_path: str) -> str { let _ = bin; let _ = app_path; "" }
     fn run_argv(host: HostHandle, tag: str, argv: Vec<str>, mode_code: u64, ctx: ExtRunContext) -> bool {

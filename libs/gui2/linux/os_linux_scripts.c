@@ -65,11 +65,21 @@ static OsLinStrRing g_script_ring = {
     .mu = PTHREAD_MUTEX_INITIALIZER, .items = g_script_items, .cap = SCRIPT_Q_CAP,
 };
 
+#define LINUX_SCRIPT_MAX_ARGS 3u
+
+static void script_free_args(char *args[LINUX_SCRIPT_MAX_ARGS], size_t n) {
+    for (size_t i = 0; i < n && i < LINUX_SCRIPT_MAX_ARGS; i++) {
+        free(args[i]);
+        args[i] = NULL;
+    }
+}
+
 typedef struct {
     uint64_t host;
     uint64_t mode;
     char     path[1024];
-    char    *arg;
+    char    *args[LINUX_SCRIPT_MAX_ARGS];
+    size_t   argc;
     char    *cwd;
     char    *sel;
     uint8_t *stdin_buf;
@@ -78,7 +88,7 @@ typedef struct {
 
 static void script_job_free(ScriptJob *j) {
     if (!j) return;
-    free(j->arg);
+    script_free_args(j->args, j->argc);
     free(j->cwd);
     free(j->sel);
     free(j->stdin_buf);
@@ -134,15 +144,51 @@ static void linux_push_script_rec(uint64_t host, uint64_t mode, int exit_code, c
     gui2_linux_shell_post_menu(host, GUI2_MENU_SCRIPT_DONE, 0);
 }
 
+static bool script_decode_args(
+    const uint8_t *arg, uint64_t arg_len, bool argv_nul,
+    char *out[LINUX_SCRIPT_MAX_ARGS], size_t *out_n
+) {
+    *out_n = 0;
+    for (size_t i = 0; i < LINUX_SCRIPT_MAX_ARGS; i++) out[i] = NULL;
+    if (!argv_nul) {
+        char *one = script_dup_slice(arg, arg_len, SCRIPT_ENV_MAX);
+        if (one && one[0]) {
+            out[0] = one;
+            *out_n = 1u;
+        } else {
+            free(one);
+        }
+        return true;
+    }
+    if (arg_len == 0) return true;
+    if (!arg || arg_len > SCRIPT_ENV_MAX) return false;
+    uint64_t start = 0;
+    for (uint64_t i = 0; i <= arg_len && *out_n < LINUX_SCRIPT_MAX_ARGS; i++) {
+        if (i == arg_len || arg[i] == 0) {
+            if (i == arg_len && start == arg_len) break;
+            uint64_t seg_len = i - start;
+            char *item = (char *)malloc((size_t)seg_len + 1u);
+            if (!item) { script_free_args(out, *out_n); *out_n = 0; return false; }
+            if (seg_len > 0) memcpy(item, arg + start, (size_t)seg_len);
+            item[seg_len] = '\0';
+            out[(*out_n)++] = item;
+            start = i + 1;
+        }
+    }
+    return true;
+}
+
 static void *script_thread(void *arg) {
     ScriptJob *j = (ScriptJob *)arg;
-    char *argv[3] = { j->path, (j->arg && j->arg[0]) ? j->arg : NULL, NULL };
+    char *argv[LINUX_SCRIPT_MAX_ARGS + 2u] = { j->path, NULL, NULL, NULL, NULL };
+    for (size_t i = 0; i < j->argc && i < LINUX_SCRIPT_MAX_ARGS; i++) argv[i + 1u] = j->args[i];
+    const char *first_arg = (j->argc > 0 && j->args[0] && j->args[0][0]) ? j->args[0] : "";
     Gui2LinuxChildOpts opts = {
         .stdin_buf = j->stdin_buf,
         .stdin_len = j->stdin_len,
         .chdir_script = j->path,
         .cwd = j->cwd,
-        .env_arg = j->arg ? j->arg : "",
+        .env_arg = first_arg,
         .env_sel = j->sel ? j->sel : "",
         .timeout_ms = 15000,
         .merge_stderr = true,
@@ -158,6 +204,7 @@ static void *script_thread(void *arg) {
 }
 
 #define LINUX_SCRIPT_DETACHED_BIT 512u
+#define LINUX_SCRIPT_ARGV_NUL_BIT 2048u
 
 uint64_t switchblade_mac_run_script(
     uint64_t host,
@@ -191,19 +238,25 @@ uint64_t switchblade_mac_run_script(
             struct stat hst;
             if (home && home[0] && stat(home, &hst) == 0 && S_ISDIR(hst.st_mode)) wd = home;
         }
-        char *arg_str = script_dup_slice(arg, arg_len, SCRIPT_ENV_MAX);
+        char *args[LINUX_SCRIPT_MAX_ARGS];
+        size_t n_args = 0;
+        if (!script_decode_args(arg, arg_len, (m & LINUX_SCRIPT_ARGV_NUL_BIT) != 0, args, &n_args)) return 0;
         char *sel_str = script_dup_slice(sel, sel_len, SCRIPT_ENV_MAX);
-        char *argv[3] = { path, (arg_str && arg_str[0]) ? arg_str : NULL, NULL };
-        size_t argc = (arg_str && arg_str[0]) ? 2u : 1u;
-        bool ok = os_lin_spawn_detached_exec_env(path, argv, wd, false, argc, true, arg_str, sel_str);
-        free(arg_str);
+        char *argv[LINUX_SCRIPT_MAX_ARGS + 2u] = { path, NULL, NULL, NULL, NULL };
+        for (size_t i = 0; i < n_args; i++) argv[i + 1u] = args[i];
+        const char *first_arg = (n_args > 0 && args[0] && args[0][0]) ? args[0] : NULL;
+        bool ok = os_lin_spawn_detached_exec_env(path, argv, wd, false, 1u + n_args, true, first_arg, sel_str);
+        script_free_args(args, n_args);
         free(sel_str);
         return ok ? 1u : 0u;
     }
     ScriptJob *j = (ScriptJob *)calloc(1, sizeof(ScriptJob));
     if (!j) return 0;
     j->host = host; j->mode = m; snprintf(j->path, sizeof(j->path), "%s", path);
-    j->arg = script_dup_slice(arg, arg_len, SCRIPT_ENV_MAX);
+    if (!script_decode_args(arg, arg_len, (m & LINUX_SCRIPT_ARGV_NUL_BIT) != 0, j->args, &j->argc)) {
+        script_job_free(j);
+        return 0;
+    }
     j->cwd = script_dup_slice(cwd, cwd_len, 1023u);
     j->sel = script_dup_slice(sel, sel_len, SCRIPT_ENV_MAX);
     if (!script_dup_stdin(stdin_text, stdin_len, &j->stdin_buf, &j->stdin_len)) {

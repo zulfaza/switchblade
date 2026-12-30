@@ -1,0 +1,239 @@
+/// Run one Root row for `ctl run` and `ctl actions run`, and read whether an operation ran, asked or refused.
+namespace switchblade
+
+/// Whether the `ctl run` caller already confirmed a command that asks before it runs.
+@derive(Eq, Copy)
+pub enum CtlConfirm {
+    Ask,
+    Confirmed,
+}
+
+/// The error of a request that destroys something and does not confirm it.
+priv fn ctl_confirm_text(what: str) -> str { "$what needs confirmation: run it again with --confirm (\"confirm\": true)" }
+
+/// One row that `ctl run` or `ctl actions run` runs. Without `action` the row runs as ↵ runs it.
+pub struct CtlRootRun {
+    pub row: DisplayRow
+    pub query: str = ""
+    pub confirm: CtlConfirm = .Ask
+    pub action: Option<RowActionKind> = .None
+    /// The user sees the panel, so the row can ask for its arguments there.
+    pub reveal: bool = false
+}
+
+/// What the run of a row did.
+@derive(Eq)
+pub enum CtlRunOutcome {
+    /// It is done.
+    Ran,
+    /// It continues; the result comes later or not at all.
+    Started,
+    /// The panel shows a view, a form or a prompt that continues it.
+    InPanel,
+    /// Root shows the row and asks; nothing ran.
+    NeedsConfirm,
+    Refused { reason: str },
+}
+
+/// The `state` field of a reply. A refused run has an error reply.
+priv fn ctl_run_state(o: CtlRunOutcome) -> str {
+    match o {
+        .Ran => "done"
+        .Started => "started"
+        .InPanel => "in_panel"
+        .NeedsConfirm | .Refused { .. } => "refused"
+    }
+}
+
+/// Start to watch what an operation says; pass the result to `ctl_outcome_since`.
+priv fn ctl_message_mark(mut st: LauncherState) -> u64 {
+    st.overlay.feedback.outcome = .Done
+    st.overlay.feedback.generation
+}
+
+/// The footer message since `mark`; "" when there is none.
+priv fn ctl_message_since(st: LauncherState, mark: u64) -> str {
+    if st.overlay.feedback.generation == mark { "" } else { st.overlay.toast.clone() }
+}
+
+/// What the operation since `mark` said, or why it was refused. Only `app_mark_refused` makes a refusal.
+priv fn ctl_outcome_since(st: LauncherState, mark: u64) -> Result<str, str> {
+    let message = ctl_message_since(st, mark)
+    if !(st.overlay.feedback.outcome is .Refused) { return .Ok(message) }
+    if message.len() > 0 { return .Err(message) }
+    .Err(if st.overlay.card is PanelCard.AxPrimer { .. } { "Switchblade needs Accessibility access" } else { "Switchblade did not do it" })
+}
+
+/// `state` for an operation that ran since `ctl_message_mark`.
+priv fn ctl_done_state(st: LauncherState) -> str {
+    if st.overlay.feedback.outcome is .Started { "started" } else { "done" }
+}
+
+/// Why a request may not run `act` on `row`, or `.None`. These are the gates of `ext run`, `snippets expand`
+/// and `clipboard paste`, for the rows that do the same.
+priv fn ctl_row_refusal(st: LauncherState, host: HostHandle, row: DisplayRow, act: RowActionKind) -> Option<str> needs { Clipboard } {
+    if row.kind is .Extension && act is .RunExtension { return ext_call_refusal(st, host, ext_at(st.catalog.exts, row.ext_id)) }
+    if row.kind is .Script {
+        return match act {
+            .RunScript => ctl_script_input_refusal(st, host, script_at(st.catalog.scripts, row.script_id).input)
+            .RunScriptSelectionPaste => ctl_script_input_refusal(st, host, .Selection)
+            .RunScriptClipboardCopy => ctl_script_input_refusal(st, host, .Clipboard)
+            _ => .None
+        }
+    }
+    if st.is_live() && row.kind is .Command && row.run is .Catalog && row.uri_key == "cmd:paste_sequence" { return .Some("name the clip to paste: switchblade clipboard paste <number>") }
+    .None
+}
+
+/// The value that `act` on `row` still needs, as an error, or `.None`. The panel asks for it with `--reveal`.
+priv fn ctl_row_missing_value(st: LauncherState, row: DisplayRow, act: RowActionKind) -> Option<str> {
+    if row.kind is .Extension && act is .RunExtension { return ext_call_missing_arg(ext_at(st.catalog.exts, row.ext_id), "") }
+    if row.kind is .Script && act is .RunScript | .RunScriptSelectionPaste | .RunScriptClipboardCopy {
+        let sc = script_at(st.catalog.scripts, row.script_id)
+        if !(if act is .RunScript { sc.takes_arg } else { script_uses_arg_form(sc) }) { return .None }
+        let names: Vec<str> = [a.placeholder.clone() for a in sc.args if a.placeholder.len() > 0]
+        if names.len() == 0 { names.push(if sc.arg_placeholder.len() > 0 { sc.arg_placeholder.clone() } else { "argument" }) }
+        return .Some("${sc.title} needs a value for: ${std.text.join(names, ", ")}. A script takes it in the panel: run it again with --reveal (\"reveal\": true)")
+    }
+    if row.kind is .Quicklink && act is .OpenUrl | .CopyUrl && row.quicklink_id.raw.to_u64() < st.catalog.quicklinks.len() {
+        let ql = quicklink_at(st.catalog.quicklinks, row.quicklink_id)
+        if row.quicklink_takes_arg { return .Some("${ql.name} needs a value for: query. Give it after the keyword: switchblade run '${ql.keyword} <query>'") }
+        let names: Vec<str> = [f.name.clone() for f in tpl_collect_fields(ql.url)]
+        if names.len() > 0 { return .Some("${ql.name} needs a value for: ${std.text.join(names, ", ")}. A quicklink takes it in the panel: run it again with --reveal (\"reveal\": true)") }
+    }
+    .None
+}
+
+/// Run a snippet row as `snippets expand` does. `.None` for other rows, and for a form that the user fills in.
+priv fn ctl_run_snippet_row(mut st: LauncherState, host: HostHandle, run: CtlRootRun, act: RowActionKind, now_ns: u64) -> Option<CtlRunOutcome> needs { AppServices, std.sys.Clock } {
+    if !(run.row.kind is .Snippet) || !(act is .CopySnippet | .PasteSnippet) { return .None }
+    let at = SnippetStore.index_of(st.catalog.snippets, run.row.snippet_id) ?? return .Some(.Refused { reason: "the snippet is gone" })
+    let s = st.catalog.snippets.items[at].clone()
+    if run.reveal && tpl_has_args(SnippetStore.template(st.catalog.snippets, s)) { return .None }
+    let goal = if act is .CopySnippet { SnippetGoal.Copy } else { SnippetGoal.Paste }
+    match ctl_snippet_deliver(mut st, host, s, std.json.Value.Null, goal, now_ns) {
+        .Err(reason) => .Some(.Refused { reason })
+        .Ok(_) => {
+            UsageStore.record_launch(mut st.catalog.usage, snippet_key(s), run.query, now_epoch_s())
+            save_usage_store(st.home, st.catalog.usage)
+            app_record_snippet_use(mut st, snippet_key(s))
+            .Some(.Ran)
+        }
+    }
+}
+
+/// What running `row` must confirm first, if anything.
+priv fn root_row_confirm_target(st: LauncherState, row: DisplayRow) -> Option<ConfirmTarget> {
+    if row.kind is DisplayRowKind.Script {
+        script_confirm_target(script_at(st.catalog.scripts, row.script_id))
+    } else if row.kind is DisplayRowKind.Command && row.run is CommandRun.Catalog && row.uri_key != DIRECT_PATH_URI_KEY {
+        cmd_confirm_target(cmd_at(st.catalog.cmds, row.cmd_id))
+    } else if row.kind is DisplayRowKind.Process && row.proc_port > 0 && app_proc_protected_reason(st.live.procs, row.proc_pid) is .None {
+        .Some(ConfirmTarget.PortKill { pid: row.proc_pid, port: row.proc_port, force: false })
+    } else {
+        .None
+    }
+}
+
+/// Execute `row` through canonical `app_exec_root_action` for `ctl run`, preserving frecency, hide,
+/// and mode-transition semantics without polluting the active search field when staying in place.
+priv fn app_exec_ctl_root_row(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    move run: CtlRootRun,
+    now_ns: u64,
+) -> CtlRunOutcome needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let act = run.action ?? primary_action_for_row(run.row, false)
+    if ctl_row_refusal(st, host, run.row, act) is .Some(reason) { return .Refused { reason } }
+    if ctl_run_snippet_row(mut st, host, run, act, now_ns) is .Some(outcome) { return outcome }
+    if !run.reveal && ctl_row_missing_value(st, run.row, act) is .Some(reason) { return .Refused { reason } }
+    let CtlRootRun { row, query, confirm, action, .. } = run
+    let card_before = !(st.overlay.card is PanelCard.None)
+    let prev_mode = st.mode
+    let prev_scope = st.scope
+    let prev_query = st.query.clone()
+    let prev_cursor = st.input.query_cursor
+    let prev_anchor = st.input.query_anchor
+    let prev_sel_all = st.input.query_sel_all
+    let prev_selected = st.selected
+    let prev_audio = app_audio_selection(st)
+    let prev_uri = root_selected_uri(st)
+    let prev_scroll_y = st.scroll_y
+    let _ = app_clear_system_confirm(mut st)
+    let mark = ctl_message_mark(mut st)
+    let is_script = row.kind is DisplayRowKind.Script
+    if action is .None && root_row_confirm_target(st, row) is .Some(target) {
+        if confirm is CtlConfirm.Ask {
+            match target {
+                ConfirmTarget.System { action } => {
+                    app_show_confirm_command(mut st, mut vs, host, action, row.uri_key.clone(), row.title.clone(), now_ns)
+                    app_run_system_action(mut st, mut vs, host, action, now_ns)
+                }
+                ConfirmTarget.QuitApps { scope } => {
+                    app_show_confirm_row(mut st, mut vs, host, row.title, row.uri_key, now_ns)
+                    app_run_quit_all_apps(mut st, host, scope, now_ns)
+                }
+                ConfirmTarget.PortKill { pid, port, force: _ } => {
+                    app_show_confirm_row(mut st, mut vs, host, ":$port", row.uri_key, now_ns)
+                    st.selected = for i: u64 in 0..st.rows.len() { if st.rows[i].proc_pid == pid && st.rows[i].proc_port == port { break i } } else { st.rows = [row]; 0 }
+                    app_exec_pid_port_action(mut st, mut vs, host, pid, port, RowActionKind.KillTerm, now_ns)
+                }
+                ConfirmTarget.ClearUnpinnedClips | ConfirmTarget.TrashNote { .. } => ()
+                ConfirmTarget.Script { .. } => {
+                    app_show_confirm_row(mut st, mut vs, host, row.title, row.uri_key, now_ns)
+                    app_run_script_cmd(mut st, mut vs, host, row.script_id, now_ns)
+                }
+            }
+            LauncherViewState.settle_motion(mut vs)
+            if ctl_outcome_since(st, mark) is .Err(reason) { return .Refused { reason } }
+            return if is_script || st.overlay.confirm_action is .Some { .NeedsConfirm } else { .Ran }
+        }
+        app_arm_confirm(mut st, move target, "", now_ns)
+    }
+    // `ctl run` resolves `row` from an unstaged Root search, so hide any previously staged
+    // argument chip while running it (otherwise a staged quicklink swallows the new keyword).
+    let prev_active_arg = std.mem.replace(mut st.input.active_arg, Option<StagedRootArg>.None)
+    let exec_q = if query.len() > 0 { query } else { " " }
+    st.query = exec_q.clone()
+    st.input.query_cursor = exec_q.len()
+    st.input.query_anchor = exec_q.len()
+    st.input.query_sel_all = false
+    st.rows = [row]
+    st.selected = 0
+    let armed = app_armed_prompt(st)
+    app_exec_root_action(mut st, mut vs, host, 0, act, now_ns)
+    let asks = action is .Some && app_armed_prompt(st) is .Some
+    if asks && confirm is .Confirmed { app_exec_root_action(mut st, mut vs, host, 0, act, now_ns) }
+    let outcome = ctl_outcome_since(st, mark)
+    if asks && confirm is .Ask { let _ = app_clear_system_confirm(mut st) }
+    app_drop_unrenewed_confirm(mut st, armed)
+    if st.input.active_arg is .Some {
+        st.mode = ViewMode.Root
+    } else if st.mode == prev_mode && st.scope == prev_scope && st.query == exec_q {
+        if !template_form_open(st) { st.input.active_arg = prev_active_arg }
+        st.query = prev_query
+        st.input.query_cursor = prev_cursor
+        st.input.query_anchor = prev_anchor
+        st.input.query_sel_all = prev_sel_all
+        st.selected = prev_selected
+        st.scroll_y = prev_scroll_y
+        if prev_mode is ViewMode.Root {
+            app_refresh_root_selection(mut st, host, prev_uri)
+        } else {
+            st.rows = []
+            if prev_mode is ViewMode.Bluetooth {
+                BluetoothState.rebuild_filtered(mut st.live.bt, st.query)
+            } else if prev_mode is ViewMode.Audio {
+                AudioState.rebuild_filtered(mut st.live.audio, st.query)
+                app_audio_restore_selection(mut st, prev_audio)
+            }
+        }
+    }
+    if st.mode != prev_mode { app_clear_root_back(mut st) }
+    LauncherViewState.settle_motion(mut vs)
+    if outcome is .Err(reason) { return .Refused { reason } }
+    if asks && confirm is .Ask { return .NeedsConfirm }
+    if st.overlay.feedback.outcome is .Started { return .Started }
+    if st.mode != prev_mode || st.input.active_arg is .Some || template_form_open(st) || (!card_before && !(st.overlay.card is PanelCard.None)) { .InPanel } else { .Ran }
+}

@@ -37,7 +37,37 @@ test "network rates sum counted interfaces matched by name and ignore loopback, 
     let (rx, tx) = sysmon_net_rates(prev, cur, 1_000_000_000)
     assert rx == 2_000 && tx == 1_000
     assert sysmon_net_counted("en0") && sysmon_net_counted("wlan0") && sysmon_net_counted("eth0")
-    assert !sysmon_net_counted("lo") && !sysmon_net_counted("lo0") && !sysmon_net_counted("utun3") && !sysmon_net_counted("docker0") && !sysmon_net_counted("")
+    assert sysmon_net_counted("lobby") && sysmon_net_counted("local") && sysmon_net_counted("local area connection") && sysmon_net_counted("Local Area Connection")
+    assert sysmon_net_counted("lo-lan") && sysmon_net_counted("lo2-desk")
+    assert !sysmon_net_counted("lo") && !sysmon_net_counted("lo0") && !sysmon_net_counted("lo12") && !sysmon_net_counted("lo:0") && !sysmon_net_counted("lo0:1")
+    assert !sysmon_net_counted("utun3") && !sysmon_net_counted("docker0") && !sysmon_net_counted("")
+    assert !sysmon_net_counted("bond0") && !sysmon_net_counted("bond12") && !sysmon_net_counted("bond0:1")
+    assert sysmon_net_counted("bond") && sysmon_net_counted("bondi") && sysmon_net_counted("bond-lan") && sysmon_net_counted("bond0-desk")
+}
+
+test "Linux bond master and members count one traffic stream while independent links both count" {
+    let s = SysMonState {}
+    SysMonState.apply(mut s, parse_sysmon_sample("SYSMON_LINUX_V1\t1000000000\nNETDEV\t eth0: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\nNETDEV\t eth1: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\nNETDEV\tbond0: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n") ?? SysMonSample {})
+    SysMonState.apply(mut s, parse_sysmon_sample("SYSMON_LINUX_V1\t2000000000\nNETDEV\t eth0: 1001000 1001 0 0 0 0 0 0 250500 501 0 0 0 0 0 0\nNETDEV\t eth1: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\nNETDEV\tbond0: 1001000 1001 0 0 0 0 0 0 250500 501 0 0 0 0 0 0\n") ?? SysMonSample {})
+    assert sysmon_summary(s) == "CPU: —\nMemory: —\nDisk: —\nBattery: No battery\nNetwork: ↓ 1.0 MB/s ↑ 250 KB/s"
+
+    let dual = SysMonState {}
+    SysMonState.apply(mut dual, parse_sysmon_sample("SYSMON_LINUX_V1\t1000000000\nNETDEV\t eth0: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\nNETDEV\t eth1: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n") ?? SysMonSample {})
+    SysMonState.apply(mut dual, parse_sysmon_sample("SYSMON_LINUX_V1\t2000000000\nNETDEV\t eth0: 1001000 1001 0 0 0 0 0 0 250500 501 0 0 0 0 0 0\nNETDEV\t eth1: 1001000 1001 0 0 0 0 0 0 250500 501 0 0 0 0 0 0\n") ?? SysMonSample {})
+    assert sysmon_summary(dual) == "CPU: —\nMemory: —\nDisk: —\nBattery: No battery\nNetwork: ↓ 2.0 MB/s ↑ 500 KB/s"
+}
+
+test "SYSMON_V1 counts an adapter alias starting with lo identically to Ethernet while excluding loopback" {
+    let lobby = SysMonState {}
+    SysMonState.apply(mut lobby, parse_sysmon_sample("SYSMON_V1\t1000000000\nNET\tlobby\t10000\t4000\nNET\tlo0\t0\t0\n") ?? SysMonSample {})
+    SysMonState.apply(mut lobby, parse_sysmon_sample("SYSMON_V1\t2000000000\nNET\tlobby\t1010000\t254000\nNET\tlo0\t9000000\t9000000\n") ?? SysMonSample {})
+    let eth = SysMonState {}
+    SysMonState.apply(mut eth, parse_sysmon_sample("SYSMON_V1\t1000000000\nNET\tEthernet\t10000\t4000\n") ?? SysMonSample {})
+    SysMonState.apply(mut eth, parse_sysmon_sample("SYSMON_V1\t2000000000\nNET\tEthernet\t1010000\t254000\n") ?? SysMonSample {})
+    assert lobby.rx_bps == 1_000_000 && lobby.tx_bps == 250_000
+    assert lobby.rx_bps == eth.rx_bps && lobby.tx_bps == eth.tx_bps
+    assert lobby.rx_hist == eth.rx_hist && lobby.tx_hist == eth.tx_hist
+    assert sysmon_summary(lobby).contains("Network: ↓ 1.0 MB/s ↑ 250 KB/s")
 }
 
 test "histories keep the newest samples up to their cap, oldest first" {
@@ -89,6 +119,32 @@ test "the macOS snapshot parser reads cores, memory pressure, disk, battery and 
     assert parse_sysmon_sample("") is .None
     assert parse_sysmon_sample("CORE\t1\t2\n") is .None
     assert parse_sysmon_sample("SYSMON_V1\tnope\n") is .None
+}
+
+test "SYSMON_V1 battery keeps unknown percentage distinct from measured 0% in stat and summary" {
+    let unk = parse_sysmon_sample("SYSMON_V1\t1\nBAT\t2\t-1\t-1\t-1\t-1\n") ?? SysMonSample {}
+    assert unk.bat.state is BatState.Charging && unk.bat.pct == -1 && unk.bat.time_min == -1
+    let unk_stat = sysmon_battery(unk.bat)
+    assert unk_stat.value == "—" && unk_stat.note == "Charging" && unk_stat.level is .None
+    let s_unk = SysMonState { ready: true, bat: unk.bat }
+    assert sysmon_summary(s_unk).contains("Battery: Charging\n")
+
+    let zero = parse_sysmon_sample("SYSMON_V1\t2\nBAT\t2\t0\t-1\t-1\t-1\n") ?? SysMonSample {}
+    assert zero.bat.state is BatState.Charging && zero.bat.pct == 0
+    let zero_stat = sysmon_battery(zero.bat)
+    assert zero_stat.value == "0%" && zero_stat.level == Option<u32>.Some(0)
+    let s_zero = SysMonState { ready: true, bat: zero.bat }
+    assert sysmon_summary(s_zero).contains("Battery: 0% Charging\n")
+
+    let dis_unk = parse_sysmon_sample("SYSMON_V1\t3\nBAT\t1\t-1\t-1\t-1\t-1\n") ?? SysMonSample {}
+    let dis_unk_stat = sysmon_battery(dis_unk.bat)
+    assert dis_unk_stat.value == "—" && dis_unk_stat.ink is Ink.Ok && dis_unk_stat.level is .None
+
+    let dis_54 = parse_sysmon_sample("SYSMON_V1\t4\nBAT\t1\t54\t-1\t-1\t60\n") ?? SysMonSample {}
+    let dis_54_stat = sysmon_battery(dis_54.bat)
+    assert dis_54_stat.value == "54%" && dis_54_stat.note == "1h 0m left" && dis_54_stat.level == Option<u32>.Some(540)
+    let s_54 = SysMonState { ready: true, bat: dis_54.bat }
+    assert sysmon_summary(s_54).contains("Battery: 54% On battery\n")
 }
 
 test "Linux /proc/stat lines count I/O wait as idle and IRQ, softirq and steal as busy, skipping the aggregate line" {
@@ -168,6 +224,27 @@ test "Linux battery files give charge, health, cycles and time left from energy 
     assert full.bat.state is BatState.Charged && full.bat.pct == 100
     let none = parse_sysmon_sample("SYSMON_LINUX_V1\t1\nPSU\tac_online\t1\n") ?? SysMonSample {}
     assert none.bat.state is BatState.Absent
+}
+
+test "Linux battery keeps time remaining for negative discharge current and rejects zero or malformed rates" {
+    let neg = parse_sysmon_sample("SYSMON_LINUX_V1\t1\nPSU\tstatus\tDischarging\nPSU\tcapacity\t50\nPSU\tcharge_now\t2000000\nPSU\tcharge_full\t4000000\nPSU\tcurrent_now\t-1000000\n") ?? SysMonSample {}
+    assert neg.bat.state is BatState.Discharging && neg.bat.pct == 50 && neg.bat.time_min == 120
+    let neg_stat = sysmon_battery(neg.bat)
+    assert neg_stat.value == "50%" && neg_stat.note == "2h 0m left"
+
+    let pos = parse_sysmon_sample("SYSMON_LINUX_V1\t1\nPSU\tstatus\tDischarging\nPSU\tcapacity\t50\nPSU\tcharge_now\t2000000\nPSU\tcharge_full\t4000000\nPSU\tcurrent_now\t1000000\n") ?? SysMonSample {}
+    assert pos.bat.state is BatState.Discharging && pos.bat.pct == 50 && pos.bat.time_min == 120
+
+    let missing = parse_sysmon_sample("SYSMON_LINUX_V1\t1\nPSU\tstatus\tDischarging\nPSU\tcapacity\t50\nPSU\tcharge_now\t2000000\nPSU\tcharge_full\t4000000\n") ?? SysMonSample {}
+    assert missing.bat.time_min == -1
+
+    for bad in ["0", "-0", "-", "--1000000", "-abc", "-3000000000"] {
+        let s = parse_sysmon_sample("SYSMON_LINUX_V1\t1\nPSU\tstatus\tDischarging\nPSU\tcapacity\t50\nPSU\tcharge_now\t2000000\nPSU\tcharge_full\t4000000\nPSU\tcurrent_now\t$bad\n") ?? SysMonSample {}
+        assert s.bat.time_min == -1
+    }
+
+    let neg_cap = parse_sysmon_sample("SYSMON_LINUX_V1\t1\nPSU\tstatus\tDischarging\nPSU\tcapacity\t-5\n") ?? SysMonSample {}
+    assert neg_cap.bat.pct == -1
 }
 
 test "formatters print percents, binary memory, decimal disk and link rates, and durations" {

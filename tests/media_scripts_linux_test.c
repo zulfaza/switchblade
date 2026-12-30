@@ -330,6 +330,32 @@ static void test_scripts_and_ext_env(const char *tmp) {
     unlink(dump_path);
     unlink(done_path);
 
+    // 4b. Multi-arg NUL-encoded script argv (#351): preserves empty $1, passes $2/$3 without a shell, caps at 3.
+    char argv_script[1024];
+    snprintf(argv_script, sizeof(argv_script), "%s/argv.sh", tmp);
+    snprintf(body, sizeof(body),
+             "#!/bin/sh\n"
+             "printf 'ARGC=%%s\\nA1=%%s\\nA2=%%s\\nA3=%%s\\nENV1=%%s\\n' \"$#\" \"$1\" \"$2\" \"$3\" \"${SWITCHBLADE_ARG:-NONE}\" > '%s'\n",
+             dump_path);
+    write_bytes(argv_script, body, strlen(body), 0755);
+    prev = g_script_done;
+    const uint8_t multi[] = "\0two words\0$(echo bad)\0fourth\0";
+    CHECK(switchblade_mac_run_script(
+        1u, (const uint8_t *)argv_script, strlen(argv_script), 2048u,
+        multi, sizeof(multi) - 1u, NULL, 0u, NULL, 0u, NULL, 0u) == 1u);
+    CHECK(wait_counter(&g_script_done, prev + 1, 5000));
+    (void)switchblade_mac_script_read(1u, rec, sizeof(rec));
+    CHECK(read_file_str(dump_path, dump, 65536u) > 0u);
+    CHECK(has_line(dump, "ARGC=3"));
+    CHECK(has_line(dump, "A1="));
+    CHECK(has_line(dump, "A2=two words"));
+    CHECK(has_line(dump, "A3=$(echo bad)"));
+    CHECK(has_line(dump, "ENV1=NONE"));
+    CHECK(switchblade_mac_run_script(
+        1u, (const uint8_t *)argv_script, strlen(argv_script), 2048u,
+        multi, (64u * 1024u) + 1u, NULL, 0u, NULL, 0u, NULL, 0u) == 0u);
+    unlink(dump_path);
+
     // 5. Regular app-launch os_lin_spawn_detached_exec keeps SSH_AUTH_SOCK intact.
     char *app_argv[] = { script_path, NULL };
     CHECK(os_lin_spawn_detached_exec(script_path, app_argv, tmp, false, 1u));
@@ -588,7 +614,7 @@ static void test_media_ranking(const char *tmp) {
     write_bytes(mode_file, "vlc_vs_ff", 9u, 0600);
     media_req_sync(art_dir, row, sizeof(row));
     split_tabs(row, f, 12u, &nf);
-    CHECK(nf == 10u);
+    CHECK(nf == 11u);
     CHECK(strcmp(f[1], "playing") == 0);
     CHECK(strcmp(f[3], "org.mpris.MediaPlayer2.firefox.instance_1_99") == 0);
     CHECK(strcmp(f[4], "FF Song") == 0);
@@ -609,7 +635,7 @@ static void test_media_ranking(const char *tmp) {
     CHECK(read_file_str(cmd_log, log_buf, sizeof(log_buf)) > 0u);
     CHECK(has_line(log_buf, "busctl:org.mpris.MediaPlayer2.firefox.instance_1_99:PlayPause"));
     split_tabs(row, f, 12u, &nf);
-    CHECK(nf == 10u);
+    CHECK(nf == 11u);
     CHECK(strcmp(f[3], "org.mpris.MediaPlayer2.vlc") == 0);
     CHECK(strcmp(f[4], "VLC Live") == 0);
 
@@ -623,7 +649,7 @@ static void test_media_ranking(const char *tmp) {
     write_bytes(mode_file, "paused_title", 12u, 0600);
     media_req_sync(art_dir, row, sizeof(row));
     split_tabs(row, f, 12u, &nf);
-    CHECK(nf == 10u);
+    CHECK(nf == 11u);
     CHECK(strcmp(f[1], "paused") == 0);
     CHECK(strcmp(f[3], "org.mpris.MediaPlayer2.bbb") == 0);
     CHECK(strcmp(f[4], "Paused Track") == 0);
@@ -633,7 +659,7 @@ static void test_media_ranking(const char *tmp) {
     write_bytes(mode_file, "tie", 3u, 0600);
     media_req_sync(art_dir, row, sizeof(row));
     split_tabs(row, f, 12u, &nf);
-    CHECK(nf == 10u);
+    CHECK(nf == 11u);
     CHECK(strcmp(f[3], "org.mpris.MediaPlayer2.alpha") == 0);
 
     // 4. playerctl --all-players: playing beats paused, loads artwork, and command uses --player=.
@@ -646,30 +672,30 @@ static void test_media_ranking(const char *tmp) {
              "    *artUrl*)\n"
              "      case \"$MODE\" in\n"
              "        noart)\n"
-             "          printf 'Playing\\037mpv\\037org.mpris.MediaPlayer2.mpv\\037No Art\\037\\037\\0370\\0371000000\\037\\n' ;;\n"
+             "          printf 'Playing\\037mpv\\037mpv\\037No Art\\037\\037\\0370\\0371000000\\037\\n' ;;\n"
              "        vlc_live)\n"
-             "          printf 'Playing\\037vlc\\037org.mpris.MediaPlayer2.vlc\\037VLC New\\037A\\037B\\0370\\0371000000\\037\\n'\n"
-             "          printf 'Paused\\037spotify\\037org.mpris.MediaPlayer2.spotify\\037Live\\037C\\037D\\0372000000\\0379000000\\037\\n' ;;\n"
+             "          printf 'Playing\\037vlc\\037vlc\\037VLC New\\037A\\037B\\0370\\0371000000\\037\\n'\n"
+             "          printf 'Paused\\037spotify\\037spotify\\037Live\\037C\\037D\\0372000000\\0379000000\\037\\n' ;;\n"
              "        spotify_resumed)\n"
-             "          printf 'Playing\\037spotify\\037org.mpris.MediaPlayer2.spotify\\037Resumed\\037C\\037D\\0372000000\\0379000000\\037\\n' ;;\n"
+             "          printf 'Playing\\037spotify\\037spotify\\037Resumed\\037C\\037D\\0372000000\\0379000000\\037\\n' ;;\n"
              "        spotify_stopped)\n"
-             "          printf 'Playing\\037vlc\\037org.mpris.MediaPlayer2.vlc\\037VLC New\\037A\\037B\\0370\\0371000000\\037\\n'\n"
-             "          printf 'Stopped\\037spotify\\037org.mpris.MediaPlayer2.spotify\\037\\037\\037\\0370\\0370\\037\\n' ;;\n"
+             "          printf 'Playing\\037vlc\\037vlc\\037VLC New\\037A\\037B\\0370\\0371000000\\037\\n'\n"
+             "          printf 'Stopped\\037spotify\\037spotify\\037\\037\\037\\0370\\0370\\037\\n' ;;\n"
              "        *)\n"
-             "          printf 'Paused\\037vlc\\037org.mpris.MediaPlayer2.vlc\\037Old\\037A\\037B\\0370\\0371000000\\037\\n'\n"
-             "          printf 'Playing\\037spotify\\037org.mpris.MediaPlayer2.spotify\\037Live\\037C\\037D\\0372000000\\0379000000\\037file://%s\\n' ;;\n"
+             "          printf 'Paused\\037vlc\\037vlc\\037Old\\037A\\037B\\0370\\0371000000\\037\\n'\n"
+             "          printf 'Playing\\037spotify\\037spotify\\037Live\\037C\\037D\\0372000000\\0379000000\\037file://%s\\n' ;;\n"
              "      esac ;;\n"
              "    *)\n"
              "      case \"$MODE\" in\n"
              "        vlc_live)\n"
-             "          printf 'Playing\\037vlc\\037org.mpris.MediaPlayer2.vlc\\037VLC New\\n'\n"
-             "          printf 'Paused\\037spotify\\037org.mpris.MediaPlayer2.spotify\\037Live\\n' ;;\n"
+             "          printf 'Playing\\037vlc\\037vlc\\037VLC New\\n'\n"
+             "          printf 'Paused\\037spotify\\037spotify\\037Live\\n' ;;\n"
              "        spotify_stopped)\n"
-             "          printf 'Playing\\037vlc\\037org.mpris.MediaPlayer2.vlc\\037VLC New\\n'\n"
-             "          printf 'Stopped\\037spotify\\037org.mpris.MediaPlayer2.spotify\\037\\n' ;;\n"
+             "          printf 'Playing\\037vlc\\037vlc\\037VLC New\\n'\n"
+             "          printf 'Stopped\\037spotify\\037spotify\\037\\n' ;;\n"
              "        *)\n"
-             "          printf 'Paused\\037vlc\\037org.mpris.MediaPlayer2.vlc\\037Old\\n'\n"
-             "          printf 'Playing\\037spotify\\037org.mpris.MediaPlayer2.spotify\\037Live\\n' ;;\n"
+             "          printf 'Paused\\037vlc\\037vlc\\037Old\\n'\n"
+             "          printf 'Playing\\037spotify\\037spotify\\037Live\\n' ;;\n"
              "      esac ;;\n"
              "  esac\n"
              "  exit 0\n"
@@ -684,7 +710,7 @@ static void test_media_ranking(const char *tmp) {
     write_bytes(mode_file, "withart", 7u, 0600);
     media_req_sync(art_dir, row, sizeof(row));
     split_tabs(row, f, 12u, &nf);
-    CHECK(nf == 10u);
+    CHECK(nf == 11u);
     CHECK(strcmp(f[1], "playing") == 0);
     CHECK(strcmp(f[2], "spotify") == 0);
     CHECK(strcmp(f[4], "Live") == 0);
@@ -706,7 +732,7 @@ static void test_media_ranking(const char *tmp) {
     CHECK(read_file_str(cmd_log, log_buf, sizeof(log_buf)) > 0u);
     CHECK(has_line(log_buf, "playerctl:--player=spotify play-pause"));
     split_tabs(row, f, 12u, &nf);
-    CHECK(nf == 10u);
+    CHECK(nf == 11u);
     CHECK(strcmp(f[2], "spotify") == 0);
     CHECK(strcmp(f[4], "Resumed") == 0);
 
@@ -728,11 +754,11 @@ static void test_media_ranking(const char *tmp) {
     CHECK(read_file_str(cmd_log, log_buf, sizeof(log_buf)) > 0u);
     CHECK(has_line(log_buf, "playerctl:--player=vlc play-pause"));
 
-    // Empty trailing mpris:artUrl still emits 10 fields with empty art_path.
+    // Empty trailing mpris:artUrl still emits 11 fields with empty art_path.
     write_bytes(mode_file, "noart", 5u, 0600);
     media_req_sync(art_dir, row, sizeof(row));
     split_tabs(row, f, 12u, &nf);
-    CHECK(nf == 10u);
+    CHECK(nf == 11u);
     CHECK(strcmp(f[4], "No Art") == 0);
     CHECK(f[9][0] == '\0');
 }

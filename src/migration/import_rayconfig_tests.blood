@@ -1,0 +1,138 @@
+/// Unit tests for `.rayconfig` unwrapping, encrypted/oversized diagnostics, and category decoding.
+namespace switchblade
+
+priv fn rc_t_gzip(raw: str) -> Vec<u8> {
+    let b = std.bytes.of_str(raw)
+    std.compress.gzip.compress(b.view_of())
+}
+
+priv fn rc_t_build_v3(header_json: str, payload: [u8], gzip_header: bool) -> std.bytes.Bytes {
+    let hdr_raw = std.bytes.of_str(header_json)
+    let hdr_gz = std.compress.gzip.compress(hdr_raw.view_of())
+    let hdr = if gzip_header { hdr_gz.view_of() } else { hdr_raw.view_of() }
+    let out = std.bytes.Bytes.with_capacity(12 + hdr.len() + payload.len())
+    out.push_str("RAYCFG3\n")
+    let n = hdr.len()
+    out.push_byte((n & 0xff).to_u8())
+    out.push_byte(((n >> 8) & 0xff).to_u8())
+    out.push_byte(((n >> 16) & 0xff).to_u8())
+    out.push_byte(((n >> 24) & 0xff).to_u8())
+    out.push_bytes(hdr)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn rc_t_frame(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + LAUNCHER_IMPORT_PREFIX_BYTES)
+    out.push_str("R\n")
+    out.push_bytes(payload)
+    out
+}
+
+test "rayconfig reports encrypted RAYCFG3, v2 envelope, Salted__, and classic CBC exports clearly" {
+    let enc_hdr = "{\"schemaVersion\":3,\"appVersion\":\"2.13.1.0\",\"encryption\":{\"iv\":\"00112233445566778899aabbccddeeff\",\"salt\":\"ffeeddccbbaa99887766554433221100\"}}"
+    let ct = std.bytes.Bytes.zeroed(48)
+    let v3_enc = rc_t_build_v3(enc_hdr, ct.view_of(), true)
+    let v3_framed = launcher_import_decode_framed(rc_t_frame(v3_enc.view_of()).view_of())
+    assert import_items(v3_framed).issue == RAYCONFIG_ENCRYPTED_ISSUE
+    let (fmt, v3_batch) = import_decode_bytes(v3_enc.view_of(), "backup.rayconfig", ImportFormat.Auto)
+    assert fmt == ImportFormat.Raycast && v3_batch.issue == RAYCONFIG_ENCRYPTED_ISSUE
+
+    // Raycast X v2 encrypted gzipped JSON envelope.
+    let v2_env = "{\"schemaVersion\":2,\"data\":\"deadbeef\",\"encryption\":{\"iv\":\"00\",\"salt\":\"11\",\"authTag\":\"22\"}}"
+    let v2_gz = rc_t_gzip(v2_env)
+    let v2_framed = launcher_import_decode_framed(rc_t_frame(v2_gz.view_of()).view_of())
+    assert import_items(v2_framed).issue == RAYCONFIG_ENCRYPTED_ISSUE
+
+    // OpenSSL Salted__ header.
+    let salted = std.bytes.of_str("Salted__01234567ciphertextblocks")
+    assert import_rayconfig_decode_bytes(salted.view_of()).issue == RAYCONFIG_ENCRYPTED_ISSUE
+
+    // Classic Raycast 1.x IV(16) || AES-256-CBC(blocks).
+    let classic = std.bytes.Bytes.zeroed(32)
+    classic.set(0, 0xaa)
+    classic.set(1, 0x55)
+    assert import_rayconfig_decode_bytes(classic.view_of()).issue == RAYCONFIG_ENCRYPTED_ISSUE
+    let (_, cb) = import_decode_bytes(classic.view_of(), "old.rayconfig", ImportFormat.Auto)
+    assert cb.issue == RAYCONFIG_ENCRYPTED_ISSUE
+
+    // Non-block-aligned random bytes are reported as unreadable, not encrypted.
+    let odd = std.bytes.Bytes.zeroed(25)
+    odd.set(0, 0xaa)
+    assert import_rayconfig_decode_bytes(odd.view_of()).issue == RAYCONFIG_INVALID_ISSUE
+}
+
+test "rayconfig decodes unencrypted RAYCFG3, v2 envelope, classic gzip, and plain JSON" {
+    let cats = "{\"settings\":{\"general\":{\"windowMode\":\"compact\"}},\"snippets\":{\"snippets\":[{\"title\":\"Hi\",\"keyword\":\";hi\",\"text\":\"Hello\"}]},\"quicklinks\":{\"quicklinks\":[{\"name\":\"Docs\",\"link\":\"https://example.com/?q={Query}\"}]}}"
+    let cats_gz = rc_t_gzip(cats)
+    let v3 = rc_t_build_v3("{\"schemaVersion\":3,\"encryption\":null}", cats_gz.view_of(), true)
+    let decoded = launcher_import_decode_framed(rc_t_frame(v3.view_of()).view_of())
+    let batch = import_items(decoded)
+    assert batch.issue.len() == 0 && batch.rejected == 0 && batch.items.len() == 2
+    assert batch.items[0].kind == MigrationKind.Snippet && batch.items[0].name == "Hi" && batch.items[0].keyword == ";hi"
+    assert batch.items[1].kind == MigrationKind.Quicklink && batch.items[1].name == "Docs" && batch.items[1].value == "https://example.com/?q={query}"
+
+    // Unencrypted RAYCFG3 with plain (non-gzip) header and extensionless auto-detection.
+    let v3_plain_hdr = rc_t_build_v3("{\"schemaVersion\":3}", cats_gz.view_of(), false)
+    let (afmt, abatch) = import_decode_bytes(v3_plain_hdr.view_of(), "export", ImportFormat.Auto)
+    assert afmt == ImportFormat.Raycast && abatch.items.len() == 2
+
+    // Unencrypted Raycast X v2 hex+gzip envelope.
+    let hex_payload = std.enc.hex_str(cats_gz.view_of())
+    let env_gz = rc_t_gzip("{\"schemaVersion\":2,\"data\":\"$hex_payload\"}")
+    let eb = import_rayconfig_decode_bytes(env_gz.view_of())
+    assert eb.issue.len() == 0 && eb.items.len() == 2
+
+    // Classic Raycast 1.x unencrypted gzip JSON with `alias` on snippets and `url` on quicklinks.
+    let classic = "{\"builtin_package_snippets\":{\"snippets\":[{\"name\":\"Sig\",\"alias\":\";sig\",\"text\":\"Best,\"}]},\"builtin_package_quicklinks\":{\"quicklinks\":[{\"name\":\"Home\",\"url\":\"https://example.org\"}]}}"
+    let classic_gz = rc_t_gzip(classic)
+    let cb = import_rayconfig_decode_bytes(classic_gz.view_of())
+    assert cb.issue.len() == 0 && cb.rejected == 0 && cb.items.len() == 2
+    assert cb.items[0].keyword == ";sig" && cb.items[0].value == "Best,"
+    assert cb.items[1].value == "https://example.org"
+
+    // Plain JSON inside a .rayconfig still works via R\n framing.
+    let plain = std.bytes.of_str("[{\"name\":\"One\",\"text\":\"Two\",\"keyword\":\";1\"}]")
+    let pb = import_items(launcher_import_decode_framed(rc_t_frame(plain.view_of()).view_of()))
+    assert pb.issue.len() == 0 && pb.items.len() == 1 && pb.items[0].name == "One"
+
+    // Valid unencrypted .rayconfig with no snippets or quicklinks yields an empty batch without error.
+    let empty_gz = rc_t_gzip("{\"settings\":{}}")
+    let empty_b = import_rayconfig_decode_bytes(empty_gz.view_of())
+    assert empty_b.issue.len() == 0 && empty_b.items.len() == 0 && empty_b.rejected == 0
+}
+
+test "rayconfig fails closed on truncated, unsupported schema, corrupt gzip, and oversized inputs" {
+    assert import_rayconfig_decode_bytes(std.bytes.of_str("").view_of()).issue == RAYCONFIG_INVALID_ISSUE
+    assert import_rayconfig_decode_bytes(std.bytes.of_str("RAYCFG3\n").view_of()).issue == RAYCONFIG_INVALID_ISSUE
+    assert import_rayconfig_decode_bytes(std.bytes.of_str("RAYCFG3\n\0\0\0\0").view_of()).issue == RAYCONFIG_INVALID_ISSUE
+
+    let trunc = rc_t_build_v3("{\"schemaVersion\":3}", std.bytes.of_str("{}").view_of(), true)
+    assert import_rayconfig_decode_bytes(trunc.view_range(0, 16)).issue == RAYCONFIG_INVALID_ISSUE
+
+    let no_payload = rc_t_build_v3("{\"schemaVersion\":3}", std.bytes.of_str("").view_of(), true)
+    assert import_rayconfig_decode_bytes(no_payload.view_of()).issue == RAYCONFIG_INVALID_ISSUE
+
+    let v4 = rc_t_build_v3("{\"schemaVersion\":4}", std.bytes.of_str("{}").view_of(), true)
+    assert import_rayconfig_decode_bytes(v4.view_of()).issue == RAYCONFIG_UNSUPPORTED_ISSUE
+
+    let bad_gz: [u8; 4] = [0x1f, 0x8b, 0x08, 0xff]
+    assert import_rayconfig_decode_bytes(bad_gz).issue == RAYCONFIG_INVALID_ISSUE
+
+    // Decompressed payload > 16 MiB fails closed with RAYCONFIG_TOO_LARGE_ISSUE.
+    let huge = std.bytes.Bytes.with_capacity(LAUNCHER_IMPORT_MAX_UNCOMP_BYTES + 16)
+    huge.push_byte('[')
+    huge.resize(LAUNCHER_IMPORT_MAX_UNCOMP_BYTES + 15, ' ')
+    huge.push_byte(']')
+    let huge_gz = std.compress.gzip.compress(huge.view_of())
+    assert huge_gz.len() < LAUNCHER_IMPORT_MAX_INPUT_BYTES
+    assert import_rayconfig_decode_bytes(huge_gz.view_of()).issue == RAYCONFIG_TOO_LARGE_ISSUE
+
+    // Raw input > 8 MiB fails closed with RAYCONFIG_TOO_LARGE_ISSUE.
+    let over = std.bytes.Bytes.zeroed(LAUNCHER_IMPORT_MAX_INPUT_BYTES + 1)
+    assert import_rayconfig_decode_bytes(over.view_of()).issue == RAYCONFIG_TOO_LARGE_ISSUE
+
+    // Valid UTF-16 surrogate pair in plain Raycast JSON is accepted (only lone surrogates fail).
+    let emoji_json = std.bytes.of_str("[{\"name\":\"Smile\",\"text\":\"\\ud83d\\ude00\"}]")
+    assert launcher_import_parse_json_bytes(emoji_json.view_of(), LAUNCHER_IMPORT_MAX_OUT_BYTES) is .Some
+}
