@@ -3578,11 +3578,11 @@ uint64_t switchblade_mac_ctl_call(const uint8_t *p, uint64_t pl, const uint8_t *
     if (!wb_ctl_write_all(fd, (const char *)r, (size_t)rl) ||
         !wb_ctl_write_all(fd, "\n", 1u)) {
         closesocket(fd);
-        return 0u;
+        return UINT64_MAX;
     }
     size_t total = wb_ctl_read_line(fd, (char *)o, (size_t)oc);
     closesocket(fd);
-    return (uint64_t)total;
+    return total > 0u ? (uint64_t)total : UINT64_MAX;
 }
 
 #ifdef SCRIPTS_WIN_TEST_HOOKS
