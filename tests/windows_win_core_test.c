@@ -289,6 +289,93 @@ static void test_monitor_overlay_bounds(void) {
     assert(ox == 100 && oy == 200 && w == 800u && h == 600u);
 }
 
+static void test_cross_dpi_move_and_reapply(void) {
+    // Scale-difference detection: standard Windows DPI pairs, 1 DPI step, near-equal, and invalid.
+    assert(wm_scales_differ(1.0f, 1.5f) == 1);
+    assert(wm_scales_differ(1.5f, 1.0f) == 1);
+    assert(wm_scales_differ(2.0f, 1.25f) == 1);
+    assert(wm_scales_differ(1.0f, 97.0f / 96.0f) == 1);
+    assert(wm_scales_differ(1.0f, 1.0f) == 0);
+    assert(wm_scales_differ(1.5f, 1.5f) == 0);
+    assert(wm_scales_differ(1.0f, 1.0005f) == 0);
+    assert(wm_scales_differ(0.0f, 1.5f) == 0);
+    assert(wm_scales_differ(1.0f, -1.0f) == 0);
+    assert(wm_scales_differ(1.0f, 0.0f / 0.0f) == 0);
+    assert(wm_scales_differ(1.0f / 0.0f, 1.0f) == 0);
+
+    // Eligibility: requires a different monitor, different scale, resizable, and not hung.
+    assert(wm_is_cross_dpi_move(1, 1.0f, 1.5f, 1, 0) == 1);
+    assert(wm_is_cross_dpi_move(0, 1.0f, 1.5f, 1, 0) == 0);
+    assert(wm_is_cross_dpi_move(1, 1.0f, 1.0f, 1, 0) == 0);
+    assert(wm_is_cross_dpi_move(1, 1.5f, 1.5f, 1, 0) == 0);
+    assert(wm_is_cross_dpi_move(1, 1.0f, 1.5f, 0, 0) == 0);
+    assert(wm_is_cross_dpi_move(1, 1.0f, 1.5f, 1, 1) == 0);
+
+    // #919: 100% -> 150% Next Display plans 1280x796 on B; WM_DPICHANGED rescales to 1920x1194.
+    // Second pass re-applies the target expanded by the freshly measured 150% DWM inset (10 px).
+    WmWorkRect target_b = { 1920, 318, 3200, 1114 };
+    WmWorkRect scaled_up = { 1920, 318, 3840, 1512 };
+    WmWorkRect inset_150 = { 10, 0, 10, 10 };
+    WmWorkRect outer = { 0, 0, 0, 0 };
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_b, scaled_up, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 1);
+    assert(outer.left == 1910 && outer.top == 318 && outer.right == 3210 && outer.bottom == 1124);
+
+    // Reverse direction: 150% -> 100% shrinks 960x600 to 640x400; second pass restores 960x600
+    // with the freshly measured 100% DWM inset (7 px).
+    WmWorkRect target_a = { 0, 240, 960, 840 };
+    WmWorkRect scaled_down = { 0, 240, 640, 640 };
+    WmWorkRect inset_100 = { 7, 0, 7, 7 };
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_a, scaled_down, inset_100,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 1);
+    assert(outer.left == -7 && outer.top == 240 && outer.right == 967 && outer.bottom == 847);
+
+    // Negative-origin secondary display to the left of primary.
+    WmWorkRect target_left = { -1280, 0, 0, 1380 };
+    WmWorkRect spilled = { -1280, 0, 640, 2070 };
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_left, spilled, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 1);
+    assert(outer.left == -1290 && outer.top == 0 && outer.right == 10 && outer.bottom == 1390);
+
+    // Exact match, 1 px shift, and 1 px single-edge rounding skip the second pass.
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_b, target_b, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 0);
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_b,
+                                     (WmWorkRect){ 1921, 319, 3201, 1115 }, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 0);
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_b,
+                                     (WmWorkRect){ 1920, 318, 3201, 1114 }, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 0);
+
+    // Opposite 1 px inset rounding on both sides (2 px width drift) and 2 px edge drift re-apply.
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_b,
+                                     (WmWorkRect){ 1919, 318, 3201, 1114 }, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 1);
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_b,
+                                     (WmWorkRect){ 1920, 318, 3202, 1114 }, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 1);
+
+    // Same-DPI, fixed-size, hung, and degenerate rects never trigger a second pass.
+    assert(wm_plan_cross_dpi_reapply(0, 1, 0, target_b, scaled_up, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 0);
+    assert(wm_plan_cross_dpi_reapply(1, 0, 0, target_b, scaled_up, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 0);
+    assert(wm_plan_cross_dpi_reapply(1, 1, 1, target_b, scaled_up, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 0);
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, (WmWorkRect){ 0, 0, 0, 100 }, scaled_up, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 0);
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_b, (WmWorkRect){ 0, 0, 100, 0 }, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, &outer) == 0);
+
+    // Out-of-range insets clamp to [0, WM_FRAME_INSET_MAX], and NULL out_outer is safe.
+    WmWorkRect clamped = wm_expand_rect_by_inset((WmWorkRect){ 100, 200, 500, 600 },
+                                                 (WmWorkRect){ -5, 100, 12, 999 });
+    assert(clamped.left == 100 && clamped.top == 200 - WM_FRAME_INSET_MAX &&
+           clamped.right == 512 && clamped.bottom == 600 + WM_FRAME_INSET_MAX);
+    assert(wm_plan_cross_dpi_reapply(1, 1, 0, target_b, scaled_up, inset_150,
+                                     WM_CROSS_DPI_TOLERANCE_PX, NULL) == 1);
+}
+
 int main(void) {
     test_right_and_bottom_overflow();
     test_negative_origin_and_oversized();
@@ -298,6 +385,7 @@ int main(void) {
     test_menu_items_uia_depth();
     test_ocr_empty_hstring();
     test_monitor_overlay_bounds();
+    test_cross_dpi_move_and_reapply();
     printf("windows_win_core_test: ok\n");
     return 0;
 }

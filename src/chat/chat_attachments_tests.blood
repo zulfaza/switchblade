@@ -1,0 +1,356 @@
+/// Regression tests for the shared Ask AI attachment model, image validation, OpenCode V2 `files`
+/// payload serialization, paste-image vs paste-text, file drop, and removable composer chips (#746).
+namespace switchblade
+
+priv fn ca_png_bytes() -> Vec<u8> {
+    [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D]
+}
+
+priv fn ca_jpeg_bytes() -> Vec<u8> {
+    [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]
+}
+
+priv fn ca_gif89_bytes() -> Vec<u8> {
+    ['G', 'I', 'F', '8', '9', 'a', 0x01, 0x00]
+}
+
+priv fn ca_gif87_bytes() -> Vec<u8> {
+    ['G', 'I', 'F', '8', '7', 'a', 0x01, 0x00]
+}
+
+priv fn ca_webp_bytes() -> Vec<u8> {
+    ['R', 'I', 'F', 'F', 0x04, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P']
+}
+
+priv fn ca_make_att(name: str, size_bytes: u64) -> ChatAttachment {
+    ChatAttachment {
+        kind: ChatAttachmentKind.Image,
+        name: name.clone(),
+        mime: "image/png",
+        uri: "data:image/png;base64,iVBORw0KGgo=",
+        size_bytes,
+    }
+}
+
+priv layer CaPasteClip(text: str, img_path: str): Clipboard {
+    fn write_text(host: HostHandle, t: str, kind: ClipboardWriteKind) -> bool { let _ = host; let _ = t; let _ = kind; true }
+    fn write_rich(host: HostHandle, t: str, rtf: str, html: str) -> bool { let _ = host; let _ = t; let _ = rtf; let _ = html; true }
+    fn write_image(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; true }
+    fn sync(host: HostHandle) { let _ = host }
+    fn set_watch(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
+    fn read_paste_line(host: HostHandle) -> str { let _ = host; text.clone() }
+    fn read_paste_text(host: HostHandle) -> str { let _ = host; text.clone() }
+    fn read_context(host: HostHandle) -> str { let _ = host; "" }
+    fn read_context_checked(host: HostHandle) -> (str, bool) { let _ = host; ("", false) }
+    fn read_script(host: HostHandle) -> str { let _ = host; "" }
+    fn read_rich(host: HostHandle, fmt: ClipRichFormat) -> str { let _ = host; let _ = fmt; "" }
+    fn poll_text(host: HostHandle, mut buf: [u8]) -> Option<str> { let _ = host; let _ = buf.len(); .None }
+    fn poll_image_raw(host: HostHandle, home: str) -> Option<str> { let _ = host; let _ = home; .None }
+    fn read_paste_image(host: HostHandle, home: str) -> Option<str> {
+        let _ = host
+        if home.len() == 0 || img_path.len() == 0 { .None } else { .Some(img_path.clone()) }
+    }
+    fn read_dropped_files(host: HostHandle) -> str { let _ = host; "" }
+    fn source(host: HostHandle) -> (str, str) { let _ = host; ("", "") }
+    fn start_paste(host: HostHandle, t: str, cursor_back: u64) -> u64 { let _ = host; let _ = t; let _ = cursor_back; 0 }
+    fn start_paste_secret(host: HostHandle, t: str) -> u64 { let _ = host; let _ = t; 0 }
+    fn start_paste_rich(host: HostHandle, paste: RichPaste) -> u64 { let _ = host; let _ = paste; 0 }
+    fn start_paste_image(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
+    fn write_files(host: HostHandle, paths: Vec<str>) -> bool { let _ = host; let _ = paths; true }
+    fn poll_files(host: HostHandle, mut buf: [u8]) -> Vec<str> { let _ = host; let _ = buf.len(); [] }
+    fn poll_rich(host: HostHandle, mut buf: [u8]) -> Option<str> { let _ = host; let _ = buf.len(); .None }
+    fn probe_files(host: HostHandle, paths: Vec<str>, fresh: bool) -> u64 { let _ = host; let _ = paths; let _ = fresh; 0 }
+    fn read_files_probe(host: HostHandle) -> str { let _ = host; "" }
+    fn start_paste_files(host: HostHandle, paths: Vec<str>) -> u64 { let _ = host; let _ = paths; 0 }
+    fn paste_in_place(host: HostHandle, what: InPlacePaste) -> bool { let _ = host; let _ = what; true }
+}
+
+priv layer CaUnlinkStore: Store needs { std.sys.Fs } {
+    fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; true }
+    fn read_private(path: str) -> str { let _ = path; "" }
+    fn read_private_checked(path: str) -> ConfigRead { let _ = path; ConfigRead.Missing }
+    fn write_private(path: str, text: str) -> bool { let _ = path; let _ = text; true }
+    fn unlink(path: str) { let _ = try std.sys.Fs.remove(path) }
+}
+
+test "chat_sniff_image_mime and extension helpers accept PNG JPEG GIF WebP and reject others" {
+    assert chat_sniff_image_mime(ca_png_bytes().view_of()) == .Some("image/png")
+    assert chat_sniff_image_mime(ca_jpeg_bytes().view_of()) == .Some("image/jpeg")
+    assert chat_sniff_image_mime(ca_gif89_bytes().view_of()) == .Some("image/gif")
+    assert chat_sniff_image_mime(ca_gif87_bytes().view_of()) == .Some("image/gif")
+    assert chat_sniff_image_mime(ca_webp_bytes().view_of()) == .Some("image/webp")
+
+    let riff_wav: Vec<u8> = ['R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E']
+    let short_png: Vec<u8> = [0x89, 'P', 'N', 'G']
+    let plain: Vec<u8> = b"hello world"
+    assert chat_sniff_image_mime(riff_wav.view_of()) is .None
+    assert chat_sniff_image_mime(short_png.view_of()) is .None
+    assert chat_sniff_image_mime(plain.view_of()) is .None
+    let empty: Vec<u8> = []
+    assert chat_sniff_image_mime(empty.view_of()) is .None
+
+    assert chat_image_mime_for_ext("/tmp/shot.PNG") == .Some("image/png")
+    assert chat_image_mime_for_ext("C:\\Users\\demo\\pic.JpEg") == .Some("image/jpeg")
+    assert chat_image_mime_for_ext("a.jpg") == .Some("image/jpeg")
+    assert chat_image_mime_for_ext("a.webp") == .Some("image/webp")
+    assert chat_image_mime_for_ext("a.gif") == .Some("image/gif")
+    assert chat_image_mime_for_ext("a.pdf") is .None
+    assert chat_image_mime_for_ext("a.svg") is .None
+    assert chat_image_mime_for_ext(".png") is .None
+    assert chat_image_mime_for_ext("noext") is .None
+    assert chat_attachment_basename("C:\\dir\\sub\\chart.png") == "chart.png"
+    assert chat_attachment_basename("/a/b/error.webp") == "error.webp"
+}
+
+test "ChatAttachment.from_image_bytes validates size and magic bytes and encodes base64 data URI" {
+    let empty: Vec<u8> = []
+    assert ChatAttachment.from_image_bytes("a.png", empty.view_of(), "") == .Err(ChatAttachError.Empty)
+
+    let txt: Vec<u8> = b"not really a png"
+    assert ChatAttachment.from_image_bytes("fake.png", txt.view_of(), "") == .Err(ChatAttachError.UnsupportedType)
+
+    let raw = ca_png_bytes()
+    let att = match ChatAttachment.from_image_bytes("  ", raw.view_of(), "/tmp/x.png") {
+        .Ok(a) => a
+        .Err(_) => { assert false; return () }
+    }
+    assert att.kind is ChatAttachmentKind.Image
+    assert att.name == "image.png"
+    assert att.mime == "image/png"
+    assert att.size_bytes == raw.len()
+    assert att.source_path == "/tmp/x.png"
+    let prefix = "data:image/png;base64,"
+    assert att.uri.starts_with(prefix)
+    let b64 = att.uri[prefix.len()..att.uri.len()]
+    let decoded = (try std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)).ok() ?? []
+    assert decoded == raw
+
+    let huge = Vec.filled<u8>(CHAT_ATTACH_MAX_BYTES + 1, 0)
+    assert ChatAttachment.from_image_bytes("big.png", huge.view_of(), "") == .Err(ChatAttachError.TooLarge)
+}
+
+test "ChatAttachment.from_image_file validates extension, stat, and magic bytes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sb-chat-att-")?
+        let dir = td.path().clone()
+
+        let ok_path = "$dir/shot.png"
+        let fake_path = "$dir/fake.png"
+        let pdf_path = "$dir/doc.pdf"
+        let empty_path = "$dir/empty.png"
+        let sub_dir = "$dir/folder.png"
+        assert (try std.sys.Fs.write(ok_path, ca_png_bytes())).is_ok()
+        assert (try std.sys.Fs.write(fake_path, std.bytes.of_str("plain text"))).is_ok()
+        assert (try std.sys.Fs.write(pdf_path, std.bytes.of_str("%PDF-1.4"))).is_ok()
+        assert (try std.sys.Fs.write(empty_path, [])).is_ok()
+        assert (try std.sys.Fs.make_dir_all(sub_dir)).is_ok()
+
+        let got = ChatAttachment.from_image_file(ok_path, "", true)
+        assert got is .Ok
+        if got is .Ok(a) {
+            assert a.name == "shot.png" && a.mime == "image/png" && a.source_path == ok_path
+        }
+        assert ChatAttachment.from_image_file(fake_path, "", true) == .Err(ChatAttachError.UnsupportedType)
+        assert ChatAttachment.from_image_file(pdf_path, "", true) == .Err(ChatAttachError.UnsupportedType)
+        assert ChatAttachment.from_image_file(empty_path, "", true) == .Err(ChatAttachError.Empty)
+        assert ChatAttachment.from_image_file(sub_dir, "", true) == .Err(ChatAttachError.Unreadable)
+        assert ChatAttachment.from_image_file("$dir/missing.png", "", true) == .Err(ChatAttachError.Unreadable)
+        std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "ChatState attachment limits, removal, turn capture, and sent-card badge layout" {
+    let st = ChatState.new(1)
+    assert ChatState.add_attachment(mut st, ca_make_att("too-big.png", CHAT_ATTACH_MAX_BYTES + 1)) == .Err(ChatAttachError.TooLarge)
+
+    // Combined 16 MiB cap across two 9 MiB attachments.
+    let nine_mib: u64 = 9 * 1024 * 1024
+    assert ChatState.add_attachment(mut st, ca_make_att("a.png", nine_mib)) is .Ok
+    assert ChatState.add_attachment(mut st, ca_make_att("b.png", nine_mib)) == .Err(ChatAttachError.TotalTooLarge)
+    assert st.attachments.len() == 1
+    assert ChatState.clear_attachments(mut st) == 1
+
+    // Max 4 attachments, order-preserving remove, pop.
+    for i in 0..CHAT_ATTACH_MAX_COUNT {
+        assert ChatState.add_attachment(mut st, ca_make_att("img-$i.png", 100)) is .Ok
+    }
+    assert ChatState.add_attachment(mut st, ca_make_att("extra.png", 100)) == .Err(ChatAttachError.TooMany)
+    assert !ChatState.remove_attachment(mut st, 99)
+    assert ChatState.remove_attachment(mut st, 1)
+    assert st.attachments.len() == 3
+    assert st.attachments[0].name == "img-0.png" && st.attachments[1].name == "img-2.png" && st.attachments[2].name == "img-3.png"
+    let popped = ChatState.pop_attachment(mut st)
+    assert popped is .Some(p) && p.name == "img-3.png"
+    assert st.attachments.len() == 2
+
+    // begin_turn moves staged attachments into the turn and clears the composer list.
+    let _ = ChatState.begin_turn(mut st, "What is wrong here?", 1000)
+    assert st.attachments.len() == 0
+    assert st.turns.len() == 1
+    assert st.turns[0].attachments.len() == 2
+    assert ChatState.last_turn_attachments(st).len() == 2
+    assert chat_attachments_badge_label(st.turns[0].attachments) == "2 images · img-0.png, img-2.png"
+
+    let saw_badge = false
+    for line in st.lines {
+        for sp in line.spans {
+            if sp.text.contains("img-0.png") { saw_badge = true }
+        }
+    }
+    assert saw_badge
+
+    // Single file-kind badge for future #451 callers.
+    let f = ChatAttachment { kind: ChatAttachmentKind.File, name: "notes.md", mime: "text/markdown", uri: "file:///tmp/notes.md", size_bytes: 12 }
+    assert chat_attachments_badge_label([f]) == "File · notes.md"
+    assert chat_attachments_badge_label([ca_make_att("one.png", 10)]) == "Image · one.png"
+}
+
+test "oc_prompt_body serializes OpenCode V2 PromptInput files and omits files when empty" {
+    assert oc_prompt_body("hello", []) == "{\"text\":\"hello\",\"delivery\":\"steer\",\"resume\":true}"
+
+    let a1 = ca_make_att("shot.png", 12)
+    let a2 = ChatAttachment { kind: ChatAttachmentKind.Image, name: "", mime: "image/jpeg", uri: "data:image/jpeg;base64,/9j/", size_bytes: 3 }
+    let body = oc_prompt_body("explain", [a1, a2])
+    assert body == "{\"text\":\"explain\",\"files\":[{\"uri\":\"data:image/png;base64,iVBORw0KGgo=\",\"name\":\"shot.png\"},{\"uri\":\"data:image/jpeg;base64,/9j/\"}],\"delivery\":\"steer\",\"resume\":true}"
+    let parsed = json_parse(body)
+    assert parsed is .Some(v) && json_has(v, "files") && json_as_str(json_get(v, "delivery") ?? std.json.Value.Null) == .Some("steer")
+
+    // oc_net_ask rejects empty prompt without files, accepts empty prompt with an image attachment.
+    let net = OcNetState {}
+    let env = OcEnv { home: "/tmp" }
+    let empty_effs = oc_net_ask(mut net, OcPrompt { sid: "ses_switchblade_quick_1", dir: "/tmp", prompt: "", model: "" }, env)
+    assert empty_effs.len() == 0 && (net.waiting_ask is .None)
+    let _img_effs = oc_net_ask(mut net, OcPrompt { sid: "ses_switchblade_quick_1", dir: "/tmp", prompt: "", model: "", files: [ca_make_att("only.png", 12)] }, env)
+    assert net.waiting_ask is .Some(wa) && wa.files.len() == 1 && wa.prompt == ""
+}
+
+test "Cmd+V in Ask AI prefers text paste, attaches image when text is empty, unlinks temp, and stays demo-safe" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sb-chat-paste-")?
+        let dir = td.path().clone()
+        let paste_png = "$dir/paste-1.png"
+        assert (try std.sys.Fs.write(paste_png, ca_png_bytes())).is_ok()
+        let host = HostHandle { raw: 0 }
+
+        // 1. Text + image on clipboard: text wins, image is NOT attached or unlinked.
+        provide { AppTest } { provide { CaPasteClip("hello text", paste_png.clone()), CaUnlinkStore } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Chat, false)
+            st.home = dir.clone()
+            app_handle_key(mut st, mut vs, host, 'v', MOD_CMD, 100)
+            assert st.query == "hello text"
+            assert st.chat.attachments.len() == 0
+            assert std.sys.Fs.exists(paste_png) ?? false
+        } }
+
+        // 2. Demo mode: never reads clipboard image or unlinks.
+        provide { AppTest } { provide { CaPasteClip("", paste_png.clone()), CaUnlinkStore } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Chat, true)
+            st.home = dir.clone()
+            app_handle_key(mut st, mut vs, host, 'v', MOD_CMD, 110)
+            assert st.chat.attachments.len() == 0
+            assert std.sys.Fs.exists(paste_png) ?? false
+        } }
+
+        // 3. Live mode, image only: attaches and unlinks the temporary 0600 file.
+        provide { AppTest } { provide { CaPasteClip("", paste_png.clone()), CaUnlinkStore } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Chat, false)
+            st.home = dir.clone()
+            app_handle_key(mut st, mut vs, host, 'v', MOD_CMD, 120)
+            assert st.query == ""
+            assert st.chat.attachments.len() == 1
+            assert st.chat.attachments[0].name == "pasted-image.png"
+            assert st.chat.attachments[0].source_path == ""
+            assert !(std.sys.Fs.exists(paste_png) ?? true)
+        } }
+
+        // 4. Oversized sentinel surfaces a clear toast without attaching.
+        provide { AppTest } { provide { CaPasteClip("", "!too_large") } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Chat, false)
+            st.home = dir.clone()
+            app_handle_key(mut st, mut vs, host, 'v', MOD_CMD, 130)
+            assert st.chat.attachments.len() == 0
+            assert st.overlay.toast.contains("too large")
+        } }
+        std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "dropping an image on Root opens Ask AI with draft preserved; unsupported files toast cleanly" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-chat-drop-")?
+        let dir = td.path().clone()
+        let img = "$dir/chart.webp"
+        let bad = "$dir/report.txt"
+        assert (try std.sys.Fs.write(img, ca_webp_bytes())).is_ok()
+        assert (try std.sys.Fs.write(bad, std.bytes.of_str("nope"))).is_ok()
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+
+        // Unsupported file stays in Root and shows a clear message.
+        let st = test_launcher(ViewMode.Root, false)
+        app_chat_handle_dropped_files(mut st, mut vs, host, bad, 200)
+        assert st.mode is ViewMode.Root && st.chat.attachments.len() == 0
+        assert st.overlay.toast.contains("Unsupported image type")
+
+        // Valid image opens Chat, attaches it, and keeps the typed draft.
+        app_set_query_plain(mut st, "summarize this")
+        app_chat_handle_dropped_files(mut st, mut vs, host, img, 210)
+        assert st.mode is ViewMode.Chat
+        assert st.query == "summarize this"
+        assert st.chat.attachments.len() == 1
+        assert st.chat.attachments[0].name == "chart.webp"
+        assert st.chat.attachments[0].mime == "image/webp"
+
+        // Demo mode ignores drops.
+        let demo = test_launcher(ViewMode.Chat, true)
+        app_chat_handle_dropped_files(mut demo, mut vs, host, img, 220)
+        assert demo.chat.attachments.len() == 0
+        std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "attachment chips lay out without overlap, remove via dismiss hit-test, Backspace, and Cmd+K" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Chat, false)
+        assert chat_viewport_top(st.chat) == HEADER_H
+
+        assert ChatState.add_attachment(mut st.chat, ca_make_att("first.png", 10)) is .Ok
+        assert ChatState.add_attachment(mut st.chat, ca_make_att("second-very-long-screenshot-name.png", 20)) is .Ok
+        assert !app_chat_is_empty(st)
+        assert chat_viewport_top(st.chat) == CHAT_VP_TOP_CHIP
+
+        // Adding a Context Chip stacks attachments onto the second row without overlap.
+        st.chat.ctx = ContextAttachment.from_clipboard_text("selected snippet")
+        assert chat_viewport_top(st.chat) == CHAT_VP_TOP_CHIP + CHAT_ATTACH_ROW_STEP
+        let rects = chat_attach_chip_rects(st.chat)
+        assert rects.len() == 2 && rects[0].w > 0.0 && rects[1].w > 0.0
+        assert rects[0].x + rects[0].w < rects[1].x
+        assert rects[0].y == CHAT_CHIP_Y + CHAT_ATTACH_ROW_STEP
+
+        // Dismiss hit-test hits the first chip's x button.
+        let d0 = chat_attach_dismiss_rect(rects[0])
+        assert hit_test_chat_attach_dismiss(d0.x + 12.0, d0.y + 11.0, st.chat) == .Some(0)
+        assert hit_test_chat_attach_dismiss(rects[0].x + 4.0, rects[0].y + 11.0, st.chat) is .None
+
+        // Rendering with both context chip and attachment chips succeeds.
+        let _moving = render_chat_view(mut vs, st.chat, "", 0.0, FrameOptions { mode: ViewMode.Chat, headless: true }, ActionsMenuState {}, "", ChatClock {}, ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H))
+
+        // Backspace on empty query pops the last attachment before dismissing the context chip.
+        app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 300)
+        assert st.chat.attachments.len() == 1 && st.chat.attachments[0].name == "first.png"
+        assert st.chat.ctx.attached
+
+        // Cmd+K action list includes Remove Attachment and clears it.
+        let acts = build_chat_actions(st.chat)
+        assert acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.ChatClearAttachments && a.title == "Remove Attachment" })
+        app_exec_chat_action(mut st, host, RowActionKind.ChatClearAttachments, 310)
+        assert st.chat.attachments.len() == 0
+        assert st.chat.ctx.attached
+    }
+}

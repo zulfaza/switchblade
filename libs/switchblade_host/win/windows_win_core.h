@@ -142,3 +142,89 @@ static inline void wm_monitor_overlay_bounds(
     if (w_pt) *w_pt = w;
     if (h_pt) *h_pt = h;
 }
+
+#define WM_FRAME_INSET_MAX        64
+#define WM_CROSS_DPI_TOLERANCE_PX 1
+
+static inline int32_t wm_clamp_frame_inset(int32_t v) {
+    if (v < 0) return 0;
+    if (v > WM_FRAME_INSET_MAX) return WM_FRAME_INSET_MAX;
+    return v;
+}
+
+static inline int32_t wm_sat_i32(int64_t v) {
+    if (v < (int64_t)INT32_MIN) return INT32_MIN;
+    if (v > (int64_t)INT32_MAX) return INT32_MAX;
+    return (int32_t)v;
+}
+
+// Expand a visible frame by a (clamped) invisible DWM resize-border inset to obtain the outer
+// GetWindowRect / SetWindowPos rectangle.
+static inline WmWorkRect wm_expand_rect_by_inset(WmWorkRect vis, WmWorkRect inset) {
+    WmWorkRect out = {
+        wm_sat_i32((int64_t)vis.left - (int64_t)wm_clamp_frame_inset(inset.left)),
+        wm_sat_i32((int64_t)vis.top - (int64_t)wm_clamp_frame_inset(inset.top)),
+        wm_sat_i32((int64_t)vis.right + (int64_t)wm_clamp_frame_inset(inset.right)),
+        wm_sat_i32((int64_t)vis.bottom + (int64_t)wm_clamp_frame_inset(inset.bottom)),
+    };
+    return out;
+}
+
+// True when both effective monitor scales are finite, positive, and differ by at least 0.1%.
+static inline int wm_scales_differ(float src_scale, float dst_scale) {
+    if (!(src_scale > 0.0f && src_scale < 100.0f) ||
+        !(dst_scale > 0.0f && dst_scale < 100.0f)) {
+        return 0;
+    }
+    double ratio = (double)dst_scale / (double)src_scale;
+    return (ratio > 0.999 && ratio < 1.001) ? 0 : 1;
+}
+
+// True when placing a window crosses between two monitors with different DPI scaling and the
+// window can safely run a synchronous first pass plus optional follow-up on a worker thread.
+// Fixed-size windows (SWP_NOSIZE) and hung windows stay on the single async SetWindowPos path.
+static inline int wm_is_cross_dpi_move(int different_monitor, float src_scale, float dst_scale,
+                                       int resizable, int hung) {
+    if (!different_monitor || !resizable || hung) return 0;
+    return wm_scales_differ(src_scale, dst_scale);
+}
+
+// True when `actual` matches `target` within `tolerance_px` on every edge as well as width and
+// height (so opposite 1 px inset errors that sum to a 2 px size drift are still caught).
+static inline int wm_rect_within_tolerance(WmWorkRect target, WmWorkRect actual,
+                                           int32_t tolerance_px) {
+    uint64_t tol = tolerance_px > 0 ? (uint64_t)tolerance_px : 0u;
+    if (wm_abs_diff_i32(actual.left, target.left) > tol ||
+        wm_abs_diff_i32(actual.top, target.top) > tol ||
+        wm_abs_diff_i32(actual.right, target.right) > tol ||
+        wm_abs_diff_i32(actual.bottom, target.bottom) > tol) {
+        return 0;
+    }
+    int64_t tw = (int64_t)target.right - (int64_t)target.left;
+    int64_t th = (int64_t)target.bottom - (int64_t)target.top;
+    int64_t aw = (int64_t)actual.right - (int64_t)actual.left;
+    int64_t ah = (int64_t)actual.bottom - (int64_t)actual.top;
+    int64_t dw = aw - tw;
+    int64_t dh = ah - th;
+    uint64_t udw = (uint64_t)(dw < 0 ? -dw : dw);
+    uint64_t udh = (uint64_t)(dh < 0 ? -dh : dh);
+    return (udw <= tol && udh <= tol) ? 1 : 0;
+}
+
+// Decide whether a resizable window needs one follow-up SetWindowPos after a cross-DPI move (for
+// example, when the target handled WM_DPICHANGED by rescaling to Windows' suggested rectangle or
+// its invisible DWM resize border changed at the destination DPI). Returns 1 and writes the outer
+// rectangle expanded by the freshly measured `actual_inset` to `out_outer` when a second pass is
+// needed; returns 0 otherwise so callers never loop or issue redundant moves.
+static inline int wm_plan_cross_dpi_reapply(
+    int cross_dpi, int resizable, int hung,
+    WmWorkRect target_vis, WmWorkRect actual_vis, WmWorkRect actual_inset,
+    int32_t tolerance_px, WmWorkRect *out_outer
+) {
+    if (!cross_dpi || !resizable || hung) return 0;
+    if (target_vis.right <= target_vis.left || target_vis.bottom <= target_vis.top) return 0;
+    if (actual_vis.right <= actual_vis.left || actual_vis.bottom <= actual_vis.top) return 0;
+    if (wm_rect_within_tolerance(target_vis, actual_vis, tolerance_px)) return 0;
+    if (out_outer) *out_outer = wm_expand_rect_by_inset(target_vis, actual_inset);
+    return 1;
+}

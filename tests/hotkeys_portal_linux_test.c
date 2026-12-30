@@ -674,12 +674,86 @@ static void test_assigned_trigger_and_shortcuts_changed(void) {
     pthread_cond_destroy(&cl.cv);
     pthread_mutex_destroy(&cl.mu);
 }
+static void test_hyprland_portal_bind(void) {
+    assert(!sb_hk_portal_desktop_has_hyprland(NULL));
+    assert(!sb_hk_portal_desktop_has_hyprland(""));
+    assert(!sb_hk_portal_desktop_has_hyprland("KDE"));
+    assert(!sb_hk_portal_desktop_has_hyprland("Hyprland2:GNOME"));
+    assert(sb_hk_portal_desktop_has_hyprland("Hyprland"));
+    assert(sb_hk_portal_desktop_has_hyprland("uwsm: hyprland :wlroots"));
+
+    assert(setenv("HYPRLAND_INSTANCE_SIGNATURE", "test-hypr-sig", 1) == 0);
+    assert(setenv("XDG_CURRENT_DESKTOP", "Hyprland", 1) == 0);
+
+    DBusError err;
+    dbus_error_init(&err);
+    DBusConnection *sender = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
+    assert(sender && !dbus_error_is_set(&err));
+    dbus_connection_set_exit_on_disconnect(sender, FALSE);
+
+    ClientLog cl = { 0 };
+    pthread_mutex_init(&cl.mu, NULL);
+    pthread_cond_init(&cl.cv, NULL);
+    PortalMock pm;
+    start_mock(&pm, 97, false, 0u, 0u, false);
+    pthread_mutex_lock(&pm.mu);
+    pm.bind_trigger[0] = '\0';
+    pthread_mutex_unlock(&pm.mu);
+
+    SbHotkeyMgr mgr = { 0 };
+    // 1. Hyprland returns code 0 with empty trigger_description: unbound, session stays open,
+    //    and Activated still fires for a user-configured global dispatcher bind (#917).
+    assert(sb_hk_portal_register_ex(&mgr, NULL, on_fire, &cl, on_status, &cl, 1u, 49u, UI_MOD_OPT));
+    assert(wait_status(&cl, 1u, 2000) && !cl.evs[0].bound);
+    assert_trigger_eq(&mgr, "");
+    char ses[256];
+    pthread_mutex_lock(&pm.mu);
+    assert(pm.close_calls == 0);
+    snprintf(ses, sizeof(ses), "%s", pm.last_session);
+    pthread_mutex_unlock(&pm.mu);
+    emit_activated(sender, ses, "sb-1");
+    assert(wait_fired(&cl, 1u, 2000) && cl.fired[0] == 1u);
+
+    // 2. Omitted trigger_description on Hyprland (via XDG_CURRENT_DESKTOP alone) also stays unbound
+    //    while keeping the session open for Activated.
+    assert(unsetenv("HYPRLAND_INSTANCE_SIGNATURE") == 0);
+    pthread_mutex_lock(&pm.mu);
+    pm.bind_omit_trigger = true;
+    pthread_mutex_unlock(&pm.mu);
+    assert(sb_hk_portal_register_ex(&mgr, NULL, on_fire, &cl, on_status, &cl, 1u, 49u, UI_MOD_CMD));
+    assert(wait_status(&cl, 2u, 2000) && !cl.evs[1].bound);
+    assert_trigger_eq(&mgr, "");
+    pthread_mutex_lock(&pm.mu);
+    snprintf(ses, sizeof(ses), "%s", pm.last_session);
+    pthread_mutex_unlock(&pm.mu);
+    emit_activated(sender, ses, "sb-1");
+    assert(wait_fired(&cl, 2u, 2000) && cl.fired[1] == 1u);
+
+    // 3. ShortcutsChanged omitting trigger_description stays unbound; a non-empty one marks bound.
+    emit_shortcuts_changed(sender, ses, "sb-1", "", false);
+    assert(wait_status(&cl, 3u, 2000) && !cl.evs[2].bound);
+    emit_shortcuts_changed(sender, ses, "sb-1", "Alt+Space", true);
+    assert(wait_status(&cl, 4u, 2000) && cl.evs[3].bound);
+    assert_trigger_eq(&mgr, "Alt+Space");
+
+    sb_hk_portal_destroy(mgr.portal);
+    stop_mock(&pm);
+    dbus_connection_close(sender);
+    dbus_connection_unref(sender);
+    pthread_cond_destroy(&cl.cv);
+    pthread_mutex_destroy(&cl.mu);
+    assert(unsetenv("XDG_CURRENT_DESKTOP") == 0);
+}
+
 int main(void) {
+    assert(unsetenv("HYPRLAND_INSTANCE_SIGNATURE") == 0);
+    assert(unsetenv("XDG_CURRENT_DESKTOP") == 0);
     test_stale_gen_suppressed();
     dbus_threads_init_default();
     test_bind_responses();
     test_portal_restart_and_session_closed();
     test_assigned_trigger_and_shortcuts_changed();
+    test_hyprland_portal_bind();
     printf("hotkeys_portal_linux_test: PASS\n");
     return 0;
 }

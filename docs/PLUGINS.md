@@ -30,7 +30,9 @@ switchblade ext install github:owner/repo@v0.1.0   # pinned release tag
 `ext install` strictly validates `switchblade.toml`, compiles the `.wasm` module under the host's
 memory and engine limits without executing it, prints a permission summary (flagging any `http://`
 host as `plaintext/LAN`), and prompts for confirmation in an interactive terminal. Pass `--yes`
-(or `-y`) to approve non-interactively.
+(or `-y`) to approve non-interactively. On macOS, if `switchblade` is not on your `PATH` (for
+example after installing from the disk image or zip), run
+`/Applications/Switchblade.app/Contents/MacOS/switchblade` instead.
 
 For an update, `ext install` also lists the permissions that the installed version does not have. A running Switchblade
 loads the new version at once. After `ext remove`, it closes the instances, the schedule and the menu bar item.
@@ -64,6 +66,21 @@ Included plugins:
 | `plugins/lorem-ipsum` | `paragraphs`, `sentences`, `words` (`no-view`) | Command argument, random bytes read in blocks |
 | `plugins/password-generator` | `generate` (`view`), `copy` (`no-view`) | Concealed clipboard write, remembered form values |
 | `plugins/svgl` | `search`, `request` (`view`), `setup-registry` (`no-view`) | Large `plugin.Http` response read in steps with `Budget.yield_now()` |
+
+## Community plugins
+
+Community plugins are maintained by third parties and are not reviewed or audited by Anomaly.
+Review a plugin's repository and the permission summary printed by `ext install` before approving
+it (see [Current limits](#current-limits)).
+
+| Plugin | Description | Install |
+| --- | --- | --- |
+| [No as a Service](https://github.com/matholamew/switchblade-no-as-a-service) | Get a random reason to say no. | `switchblade ext install github:matholamew/switchblade-no-as-a-service` |
+
+Browse more on GitHub under the [`switchblade-plugin`](https://github.com/topics/switchblade-plugin)
+topic. To share a plugin, tag your repository with `switchblade-plugin`, or
+[open an issue](https://github.com/anomalyco/switchblade/issues) with the repository link and a
+one-line description to list it here.
 
 ## Writing a plugin
 
@@ -137,6 +154,10 @@ placeholder = "science"     # text and password only
 name = "top-story"          # unique [a-z0-9][a-z0-9_-]*
 title = "Hacker News"       # optional (defaults to pretty-printed name)
 refresh_s = 300             # seconds between refreshes, minimum 60 (default 300)
+
+[hooks]                     # optional; opt-in panel lifecycle hooks (hook-only manifests allowed)
+on_show = false             # receive Event.PanelShow { mode } once when the panel opens
+on_hide = false             # receive Event.PanelHide { mode } once before the panel hides
 ```
 
 ### Inline Root search (`mode = "inline"`) and widgets (`[[widgets]]`)
@@ -240,6 +261,32 @@ gesture, such as a command launch.
 These calls are additions to `plugin_abi = 1`: a plugin that does not use them needs no rebuild. An older Switchblade
 rejects a manifest with an unknown capability only in `ext validate` and `ext install`, and it answers an unknown call
 with an error.
+
+### Panel lifecycle hooks (`[hooks]`)
+
+A `schema = 2` plugin can opt in to panel visibility events even when its own view is not open.
+Both flags default to `false`, and `switchblade ext install` lists opted-in hooks in the permission
+summary. Disabled packs are skipped (and pruned immediately when switched off while visible).
+
+- **`on_show = true`:** Spawns the plugin with `Trigger.Lifecycle` and sends
+  `Event.PanelShow { mode }` once when the panel opens, where `mode` is the active view name
+  (such as `"root"` or `"clipboard"`). Navigating inside the panel does not start another pair.
+  An `on_show`-only plugin closes immediately once it has no pending HTTP requests, timers, or
+  yields.
+- **`on_hide = true`:** Sends `Event.PanelHide { mode }` once right before the panel hides
+  (Escape, closing command, hotkey toggle, or focus loss). When `on_show` is also enabled, the
+  same instance stays alive while the panel is visible so in-memory state, timers, and in-flight
+  HTTP requests carry across the pair; after `PanelHide`, the host cancels remaining HTTP requests,
+  flushes logs, and closes and zeros the instance. Outbound HTTP requests started during `on_hide`
+  are ignored because the instance closes immediately.
+- **Budgets and isolation:** Each hook turn is capped at 500,000 fuel (vs. 5,000,000 for
+  interactive commands), up to 8 hook plugins per transition, with a 10 ms total wall-clock budget
+  across plugins. When no pack declares `[hooks]`, show and hide take a zero-allocation fast path.
+  Traps and fuel exhaustion are logged and never prevent the panel from opening or closing.
+- **Privacy and sandbox:** Lifecycle hooks are not user gestures and never receive the search query,
+  selected text, or clipboard contents. Even if declared in `[capabilities]`, `clipboard`,
+  `selection`, and `open` are withheld during hook turns, and `Shell.close()` is ignored. Hooks
+  stay strictly inside the WASM sandbox (no shell execution and no OS input-source APIs).
 
 ### Detail panes and metadata
 

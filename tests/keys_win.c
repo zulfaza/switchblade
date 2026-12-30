@@ -30,7 +30,11 @@ static size_t count_sent(WORD vk, bool up) {
     return n;
 }
 
-static SHORT fake_state(int vk) { (void)vk; return 0; }
+static bool fake_down[256];
+static SHORT fake_state(int vk) {
+    if (vk >= 0 && vk < 256 && fake_down[vk]) return (SHORT)0x8000;
+    return 0;
+}
 static UINT fake_send(UINT count, INPUT *in, int size) {
     assert(count == 1 && size == sizeof(INPUT));
     assert(sent_n < sizeof(sent) / sizeof(sent[0]));
@@ -52,10 +56,14 @@ static LRESULT fake_next(HHOOK h, int code, WPARAM wp, LPARAM lp) {
 #define CallNextHookEx fake_next
 #include "../libs/switchblade_host/win/keys_win.c"
 
+static uint64_t last_kind;
 static int64_t last;
+static size_t post_n;
 uint64_t blood_ui_post_event(uint64_t h, uint64_t k, uint64_t m, int64_t a, int64_t b) {
-    (void)h; (void)k; (void)m; (void)b;
+    (void)h; (void)m; (void)b;
+    last_kind = k;
     last = a;
+    post_n++;
     return 1;
 }
 
@@ -200,25 +208,60 @@ int main(void) {
     assert(!press('T', WM_KEYDOWN, 0) && held == 3);
     h_cmd_tab_active = true;
     h_tab_down = true;
+    h_copilot.f23_down = true;
 
     hk_win_event_proc(NULL, EVENT_SYSTEM_FOREGROUND, NULL, 0, 0, 0, 0);
-    assert(!PeekMessageW(&msg, NULL, SB_HK_MSG_RESET_HYPER, SB_HK_MSG_RESET_CMD_TAB, PM_REMOVE));
+    assert(!PeekMessageW(&msg, NULL, SB_HK_MSG_RESET_HYPER, SB_HK_MSG_RESET_COPILOT, PM_REMOVE));
 
     hk_win_event_proc(NULL, EVENT_SYSTEM_DESKTOPSWITCH, NULL, 0, 0, 0, 0);
     bool got_hyper = false;
     bool got_cmd_tab = false;
-    while (PeekMessageW(&msg, NULL, SB_HK_MSG_RESET_HYPER, SB_HK_MSG_RESET_CMD_TAB, PM_REMOVE)) {
+    bool got_copilot = false;
+    while (PeekMessageW(&msg, NULL, SB_HK_MSG_RESET_HYPER, SB_HK_MSG_RESET_COPILOT, PM_REMOVE)) {
         if (msg.message == SB_HK_MSG_RESET_HYPER) got_hyper = true;
         if (msg.message == SB_HK_MSG_RESET_CMD_TAB) got_cmd_tab = true;
+        if (msg.message == SB_HK_MSG_RESET_COPILOT) got_copilot = true;
         assert(hk_handle_msg(msg.message));
     }
-    assert(got_hyper && got_cmd_tab);
+    assert(got_hyper && got_cmd_tab && got_copilot);
     assert(held == 0 && h_mods_down == 0u);
-    assert(!h_hyper_held && !h_hyper_chorded && !h_cmd_tab_active && !h_tab_down);
+    assert(!h_hyper_held && !h_hyper_chorded && !h_cmd_tab_active && !h_tab_down && !h_copilot.f23_down);
 
-    // 9. Shutdown clears enabled flags cleanly when no hook thread is running.
+    // 9. Opt-in Copilot key (Win+Shift+F23): off passes through; on swallows F23, masks Win,
+    //    posts SWITCHBLADE_EV_HOTKEY on key-down, ignores repeats/injected, and lets Win/Shift up pass.
+    fake_down[VK_LWIN] = true;
+    fake_down[VK_LSHIFT] = true;
+    reset_sent();
+    post_n = 0;
+    last_kind = 0;
+    last = 0;
+    assert(!press(VK_F23, WM_KEYDOWN, 0) && post_n == 0 && sent_n == 0);
+
+    g_hk_copilot_on = true;
+    assert(!press(VK_F23, WM_KEYDOWN, LLKHF_INJECTED) && post_n == 0 && sent_n == 0);
+    assert(!press_ex(VK_F23, WM_KEYDOWN, 0, SB_HK_INJECT_TAG) && post_n == 0 && sent_n == 0);
+
+    fake_down[VK_LCONTROL] = true;
+    assert(!press(VK_F23, WM_KEYDOWN, 0) && post_n == 0 && sent_n == 0);
+    fake_down[VK_LCONTROL] = false;
+
+    assert(press(VK_F23, WM_KEYDOWN, 0));
+    assert(post_n == 1 && last_kind == SWITCHBLADE_EV_HOTKEY && last == SB_HK_HOTKEY_TOGGLE);
+    assert(held == 0 && sent_n == 2);
+    assert(sent[0].vk == SB_HK_MASK_VK && !(sent[0].flags & KEYEVENTF_KEYUP));
+    assert(sent[1].vk == SB_HK_MASK_VK && (sent[1].flags & KEYEVENTF_KEYUP));
+    assert_all_tagged();
+
+    assert(press(VK_F23, WM_KEYDOWN, 0) && post_n == 1 && sent_n == 2);
+    assert(press(VK_F23, WM_KEYUP, 0) && post_n == 1 && sent_n == 2);
+    fake_down[VK_LSHIFT] = false;
+    assert(!press(VK_LSHIFT, WM_KEYUP, 0));
+    fake_down[VK_LWIN] = false;
+    assert(!press(VK_LWIN, WM_KEYUP, 0));
+
+    // 10. Shutdown clears enabled flags cleanly when no hook thread is running.
     switchblade_win_keys_shutdown();
-    assert(!g_hk_hyper_on && !g_hk_cmd_tab_on);
+    assert(!g_hk_hyper_on && !g_hk_cmd_tab_on && !g_hk_copilot_on);
 
-    puts("PASS: Hyperkey deferred tap, chords, extended keys, mask key, Alt+Tab, desktop-switch reset, and shutdown");
+    puts("PASS: Hyperkey deferred tap, chords, extended keys, mask key, Alt+Tab, Copilot key, desktop-switch reset, and shutdown");
 }

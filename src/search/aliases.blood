@@ -1,11 +1,14 @@
-/// Aliases (#178): a short word typed in Root that puts one app, command, snippet, script, extension
-/// command or quicklink first. ⌘K › Set Alias on a Root row opens a popover editor
-/// (`AliasEditorState`); Settings › Search › Aliases lists every alias to edit or remove. They live
-/// in overrides.tsv as `A` rows (`OverrideStore.aliases`), one alias per item.
+/// Aliases (#178, #642): short words typed in Root that put one app, command, snippet, script,
+/// extension command or quicklink first. ⌘K › Set Alias on a Root row opens a popover editor
+/// (`AliasEditorState`) accepting comma-separated aliases; Settings › Search › Aliases lists every
+/// alias to edit or remove individually. They live in overrides.tsv as one `A` row per alias
+/// (`OverrideStore.aliases`), with each alias unique across items.
 namespace switchblade
 
-/// Longest alias `OverrideStore.set_alias` keeps, in bytes.
+/// Longest single alias `OverrideStore` keeps, in bytes.
 priv const ALIAS_MAX: u64 = 16
+/// Longest comma-separated draft the alias editor accepts, in bytes.
+priv const ALIAS_DRAFT_MAX: u64 = 128
 
 /// The ⌘K alias editor over Root or Settings: the item it names, its saved alias, the draft
 /// being typed, and why the last save was refused.
@@ -35,14 +38,16 @@ pub struct AliasListItem {
 
 /// What ↵ in the editor does with its draft.
 pub enum AliasVerdict {
-    /// Save `alias` for the item.
-    Save { alias: str },
-    /// Nothing typed: remove the saved alias, if there is one.
+    /// Save `aliases` for the item, replacing its current set.
+    Save { aliases: Vec<str> },
+    /// Nothing typed: remove the saved aliases, if there are any.
     Clear,
-    /// The draft is the alias the item already has.
+    /// The draft matches the aliases the item already has.
     Unchanged,
-    /// Another item (`owner`) already answers to the draft.
-    Taken { owner: str },
+    /// Another item (`owner`) already answers to `alias`.
+    Taken { alias: str, owner: str },
+    /// One alias in the draft exceeds `ALIAS_MAX` bytes.
+    TooLong { alias: str },
 }
 
 /// Root rows an alias can name: apps, commands, snippets, scripts, extension commands and quicklinks.
@@ -102,11 +107,17 @@ priv fn act_delete_alias() -> RowAction {
     act_make_kw(RowActionKind.ClearAlias, ActionSpec { title: "Delete Alias", symbol: "xmark.circle", shortcut: "", keywords: "remove delete clear unbind alias nickname abbreviation keyword" })
 }
 
+/// Transient fallback or prefix-query rows that expose an already-bound owner hotkey without offering a new one.
+@budget(max_heap_allocs: 0)
+priv fn row_shares_owner_hotkey(row: DisplayRow) -> bool {
+    row_is_cmd_fallback(row) || (row.kind is DisplayRowKind.Quicklink && row.uri_key.len() == 0 && row.quicklink_key.len() > 0)
+}
+
 priv fn push_root_bindings(mut out: Vec<RowAction>, row: DisplayRow, o: OverrideStore) {
     let b = item_bindings(o, root_binding_key(row))
     let named = b.alias.len() > 0
     if row_takes_alias(row) || named { out.push(act_set_alias(named)) }
-    let hotkey = row_takes_hotkey(row) || (row_is_cmd_fallback(row) && b.hotkey is Option.Some)
+    let hotkey = row_takes_hotkey(row) || (row_shares_owner_hotkey(row) && b.hotkey is Option.Some)
     if hotkey {
         for act in build_hotkey_actions(b.hotkey) { out.push(act.clone()) }
     }
@@ -117,12 +128,20 @@ priv fn push_root_bindings(mut out: Vec<RowAction>, row: DisplayRow, o: Override
     }
 }
 
-/// The alias `key` answers to, or "" when it has none.
-pub fn OverrideStore.get_alias(o: OverrideStore, key: str) -> str {
+/// Every alias `key` answers to, in saved order.
+pub fn OverrideStore.get_aliases(o: OverrideStore, key: str) -> Vec<str> {
+    let out: Vec<str> = []
     for item in o.aliases {
-        if item.key == key { return item.alias.clone() }
+        if item.key == key { out.push(item.alias.clone()) }
     }
-    ""
+    out
+}
+
+/// The aliases `key` answers to joined with `", "`, or `""` when it has none.
+pub fn OverrideStore.get_alias(o: OverrideStore, key: str) -> str {
+    if o.aliases.len() == 0 { return "" }
+    let list = OverrideStore.get_aliases(o, key)
+    if list.len() == 0 { "" } else if list.len() == 1 { list[0].clone() } else { std.text.join(list, ", ") }
 }
 
 /// The item that answers to `alias` (already normalized), or "" when none does.
@@ -160,11 +179,70 @@ priv fn alias_normalize(raw: str) -> str {
     std.text.lower(std.text.trim(raw))
 }
 
-/// Replace just the selection. Reserve the suffix first so a long paste never eats existing text.
+/// Split a comma-separated alias draft into normalized, non-empty, deduplicated aliases in order.
+priv fn alias_parse_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(raw, ",") {
+        let a = alias_normalize(part)
+        if a.len() > 0 && !out.contains(a) { out.push(a) }
+    }
+    out
+}
+
+/// Byte offset right after the last `,` in `s[0..end]`, or 0 when there is none.
+@budget(max_heap_allocs: 0)
+priv fn alias_seg_start(s: str, end: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..end {
+        if s.byte(i) == ',' { at = i + 1 }
+    }
+    at
+}
+
+/// Byte offset of the first `,` in `s[from..]`, or `s.len()` when there is none.
+@budget(max_heap_allocs: 0)
+priv fn alias_seg_end(s: str, from: u64) -> u64 {
+    find_byte_at(s, ',', from) ?? s.len()
+}
+
+/// Replace just the selection, keeping each comma-separated alias within `ALIAS_MAX` bytes and the
+/// whole draft within `ALIAS_DRAFT_MAX` bytes without eating the suffix. Deletions always succeed.
 priv fn alias_insert(mut ed: AliasEditorState, text: str) {
     let (lo, hi) = ti_sel_range(ed.draft, ed.cursor, ed.anchor)
-    let room = ALIAS_MAX - (ed.draft.len() - (hi - lo))
-    let ins = draft_append_capped("", text, room)
+    let ins = if text.len() == 0 {
+        ""
+    } else {
+        let kept = ed.draft.len() - (hi - lo)
+        let room = if kept >= ALIAS_DRAFT_MAX { 0 } else { ALIAS_DRAFT_MAX - kept }
+        let cleaned = draft_append_capped("", text, text.len())
+        let seg_pre = ed.draft[alias_seg_start(ed.draft, lo)..lo].clone()
+        let seg_suf = ed.draft[hi..alias_seg_end(ed.draft, hi)].clone()
+        let acc = std.bytes.Bytes.with_capacity(std.num.min(cleaned.len(), room))
+        let cur_seg = seg_pre
+        let skip_seg = false
+        let i: u64 = 0
+        while i < cleaned.len() && acc.len() < room {
+            let next = ti_next_char(cleaned, i)
+            let ch = cleaned[i..next]
+            if ch == "," {
+                acc.push_byte(',')
+                cur_seg = ""
+                skip_seg = false
+            } else if !skip_seg && acc.len() + ch.len() <= room {
+                let cand = if find_byte_at(cleaned, ',', next) is .Some { "$cur_seg$ch" } else { "$cur_seg$ch$seg_suf" }
+                if std.text.trim(cand).len() <= ALIAS_MAX {
+                    acc.push_str(ch)
+                    cur_seg = "$cur_seg$ch"
+                } else {
+                    skip_seg = true
+                }
+            } else if !skip_seg {
+                break ()
+            }
+            i = next
+        }
+        bytes_into_str(acc)
+    }
     if text.len() > 0 && ins.len() == 0 { return () }
     let (draft, cursor, anchor) = ti_replace_sel(ed.draft, lo, hi, ins)
     ed.draft = draft
@@ -178,14 +256,17 @@ priv fn alias_draft_backspace(draft: str) -> str {
     if draft.len() == 0 { "" } else { draft[0..utf8_floor(draft, draft.len() - 1)].clone() }
 }
 
-/// What saving `draft` as `key`'s alias would do.
+/// What saving `draft` as `key`'s aliases would do.
 priv fn alias_verdict(o: OverrideStore, key: str, draft: str) -> AliasVerdict {
-    let a = alias_normalize(draft)
-    if a.len() == 0 { return .Clear }
-    let owner = OverrideStore.alias_owner(o, a)
-    if owner == key { return .Unchanged }
-    if owner.len() > 0 { return .Taken { owner } }
-    .Save { alias: a }
+    let list = alias_parse_list(draft)
+    if list.len() == 0 { return .Clear }
+    for a in list {
+        if a.len() > ALIAS_MAX { return .TooLong { alias: a.clone() } }
+        let owner = OverrideStore.alias_owner(o, a)
+        if owner.len() > 0 && owner != key { return .Taken { alias: a.clone(), owner } }
+    }
+    if list == OverrideStore.get_aliases(o, key) { return .Unchanged }
+    .Save { aliases: list }
 }
 
 /// Every alias, sorted by alias, as `(alias, key)` pairs.

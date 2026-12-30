@@ -571,20 +571,17 @@ test "Windows detects and replaces conflicts between main Enter and keypad Enter
     }
 }
 
-/// Test-only `Input` layer reporting desktop-assigned summon triggers by `host.raw`.
-priv layer Input.PortalTrigger: Input {
+/// Test-only `Input` layer that refuses the Windows Copilot-key sentinel and accepts normal chords.
+priv layer Input.RejectCopilot: Input {
     fn register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool { let _ = host; let _ = keycode; let _ = mods; let _ = hotkey_id; true }
     fn unregister_hotkey(host: HostHandle, hotkey_id: u64) { let _ = host; let _ = hotkey_id }
-    fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool { let _ = host; let _ = keycode; let _ = mods; true }
-    fn unregister_summon_hotkey(host: HostHandle) { let _ = host }
-    fn read_summon_hotkey(host: HostHandle) -> str {
-        match host.raw {
-            1 => "Meta+K"
-            2 => "Alt+Space"
-            3 => "Strg+Leertaste"
-            _ => ""
-        }
+    fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool {
+        let _ = host
+        if keycode == SUMMON_KEY_COPILOT { assert mods == (MOD_CTRL | MOD_SHIFT); return false }
+        true
     }
+    fn unregister_summon_hotkey(host: HostHandle) { let _ = host }
+    fn read_summon_hotkey(host: HostHandle) -> str { let _ = host; "" }
     fn hotkey_recorder(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
     fn hyperkey_read_mapping(host: HostHandle) -> str { let _ = host; "" }
     fn hyperkey_set(host: HostHandle, c: HyperkeyConfig, remap: HyperkeyRemap, marker: str, poll: bool) -> HyperkeyStatus { let _ = host; let _ = c; let _ = remap; let _ = marker; let _ = poll; HyperkeyStatus.Off }
@@ -597,75 +594,132 @@ priv layer Input.PortalTrigger: Input {
     fn permissions_status() -> u64 { 0 }
     fn request_permission(host: HostHandle, kind: PermissionKind) { let _ = host; let _ = kind }
     fn snippets_sync(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; true }
-    fn snippets_configure(host: HostHandle, expansion: SnippetExpansion) -> bool { let _ = host; let _ = expansion.delay_ms; true }
     fn snippets_pending(host: HostHandle) -> bool { let _ = host; false }
     fn snippets_take(host: HostHandle, mut buf: [u8]) -> u64 { let _ = host; let _ = buf.len(); 0 }
     fn snippets_apply(host: HostHandle, exp: SnippetExpanded) -> bool { let _ = host; let _ = exp.cursor_back; true }
-    fn snippets_hold(host: HostHandle) -> bool { let _ = host; true }
-    fn snippets_apply_held(host: HostHandle, exp: SnippetExpanded) -> bool { let _ = host; let _ = exp.cursor_back; true }
     fn ai_capture_selection(host: HostHandle) -> u64 { let _ = host; 0 }
     fn ai_pin_target(host: HostHandle) -> bool { let _ = host; true }
     fn ai_paste_back(host: HostHandle, text: str) -> bool { let _ = host; let _ = text; true }
     fn menu_items_request(host: HostHandle, reuse: u64, prefetch: bool, rules: str) -> str { let _ = host; let _ = reuse; let _ = prefetch; let _ = rules; "" }
     fn menu_items_read(host: HostHandle) -> str { let _ = host; "" }
     fn menu_items_press(host: HostHandle, pid: u64, spec: str) -> bool { let _ = host; let _ = pid; let _ = spec; true }
+    fn snippets_configure(host: HostHandle, expansion: SnippetExpansion) -> bool { let _ = host; let _ = expansion.delay_ms; true }
+    fn snippets_hold(host: HostHandle) -> bool { let _ = host; true }
+    fn snippets_apply_held(host: HostHandle, exp: SnippetExpanded) -> bool { let _ = host; let _ = exp.cursor_back; true }
 }
 
-test "Wayland portal assigned summon trigger updates Settings label and ctl status (#914)" {
-    provide { std.sys.Host, AppTest } {
-        provide { Input.PortalTrigger } {
-            let h_meta = HostHandle { raw: 1 }
-            let h_alt = HostHandle { raw: 2 }
-            let h_loc = HostHandle { raw: 3 }
-            let vs = LauncherViewState.new()
+test "Windows Copilot key summon hotkey preset, parsing, persistence, and registration (#905)" {
+    assert SUMMON_KEY_COPILOT == 0xFFFE && SUMMON_KEY_COPILOT != SUMMON_KEYS_OFF && SUMMON_KEY_COPILOT >= 128
+    assert summon_hotkey_chord(SummonHotkey.Copilot) == (SUMMON_KEY_COPILOT.to_u32(), MOD_CTRL | MOD_SHIFT)
+    let win_kws = SettingRow.SummonHotkey.meta().keywords_on(Platform.Windows)
+    assert win_kws.contains("copilot") && win_kws.contains("f23")
+
+    // Windows accepts copilot and Win+Shift+F23 (any modifier order); rejects partial/extra chords.
+    for ok in ["copilot", "COPILOT", " copilot ", "win+shift+f23", "shift+win+f23"] {
+        assert parse_summon_hotkey(ok, Platform.Windows) == .Some(SummonHotkey.Copilot)
+    }
+    for bad in ["f23", "win+f23", "shift+f23", "ctrl+win+shift+f23", "win+alt+shift+f23", "ctrl+shift+f23"] {
+        assert parse_summon_hotkey(bad, Platform.Windows) is .None
+    }
+    for p in [Platform.MacOS, Platform.Linux] {
+        assert parse_summon_hotkey("copilot", p) is .None
+        assert parse_summon_hotkey("win+shift+f23", p) is .None
+        assert parse_summon_hotkey("super+shift+f23", p) is .None
+    }
+
+    // Labels, single-keycap recorder label, slug, and overrides.tsv round-trip.
+    assert summon_hotkey_raw_label(SummonHotkey.Copilot) == "Copilot"
+    assert shortcut_keycap_labels(summon_hotkey_raw_label(SummonHotkey.Copilot)) == ["Copilot"]
+    assert summon_hotkey_compact_label(Platform.Windows, SummonHotkey.Copilot) == "Copilot Key"
+    assert summon_hotkey_display_label(Platform.Windows, SummonHotkey.Copilot) == "Copilot Key"
+    assert summon_hotkey_boot_label(Platform.Windows, SummonHotkey.Copilot) == "Copilot Key"
+    assert summon_hotkey_slug_for(SummonHotkey.Copilot, Platform.Windows) == "copilot"
+    assert summon_hotkey_encode_tsv(SummonHotkey.Copilot) == "copilot"
+    assert OverrideStore.decode_tsv("K\tcopilot\n").summon_hotkey == SummonHotkey.Copilot
+
+    // Startup preference keeps Copilot on Windows and falls back cleanly on other platforms.
+    assert startup_summon_pref(Platform.Windows, SummonHotkey.Copilot) == SummonHotkey.Copilot
+    assert startup_summon_pref(Platform.MacOS, SummonHotkey.Copilot) == SummonHotkey.Auto
+    assert startup_summon_pref(Platform.Linux, SummonHotkey.Copilot) == SummonHotkey.OptSpace
+    assert !resolve_summon_hotkey(SummonHotkey.Copilot, false)
+
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+
+        // Null host rejects Copilot registration via Input.Live.
+        let null_reg = provide { ui.WindowHost, switchblade_host.DesktopHost, Input.Live } {
+            host_register_summon_hotkey(host, SUMMON_KEY_COPILOT, MOD_CTRL | MOD_SHIFT)
+        }
+        assert !null_reg
+
+        // Summon Hotkey actions offer "Use Copilot Key" on Windows only.
+        for p in [Platform.MacOS, Platform.Linux] {
+            let other = test_launcher(ViewMode.Settings, true)
+            other.platform = p
+            let acts = build_summon_hotkey_actions(other)
+            assert !acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.SummonCopilot })
+            assert app_apply_summon_hotkey(mut other, host, SummonHotkey.Copilot, false) == .Err("Copilot Key is only supported on Windows")
+            other.demo = false
+            other.headless = false
+            assert app_apply_summon_hotkey(mut other, host, SummonHotkey.Copilot, false) == .Err("Copilot Key is only supported on Windows")
+        }
+
+        // Live Windows: select Use Copilot Key, persist, inspect recorder, reset, and test rollback.
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_win_copilot")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
             let st = test_launcher(ViewMode.Settings, false)
-            st.platform = Platform.Linux
+            st.visible = true
+            st.home = home.clone()
+            st.platform = Platform.Windows
             st.panel.settings.tab = SettingsSection.Hotkeys
             st.panel.active_summon_hotkey = SummonHotkey.OptSpace
             st.panel.active_hotkey_registered = true
             st.overrides.summon_hotkey = SummonHotkey.Auto
 
-            // 1. Desktop accepts Alt+Space -> unchanged label and canonical slug.
-            app_dispatch_event(mut st, mut vs, h_alt, ui.HostEvent { kind: 9, a: MENU_HOTKEY_STATUS, b: 1, ..host_event_zero() }, 100)
-            assert settings_snapshot(st).summon_hotkey == "Alt+Space"
-            let d1 = json_get(json_parse(ctl_dispatch_live(mut st, mut vs, h_alt, ctl_op_req_json("status"), 110)) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
-            assert json_str(d1, "summon_hotkey") == "alt+space" && json_bool(d1, "summon_hotkey_bound", false)
+            let acts = build_settings_actions(st)
+            assert acts.len() == 4 && acts[3].kind is RowActionKind.SummonCopilot && acts[3].title == "Use Copilot Key"
 
-            // 2. Desktop assigns Meta+K (dialog or ShortcutsChanged) -> Settings shows Meta+K, status reports super+k.
-            st.dirty = false
-            app_dispatch_event(mut st, mut vs, h_meta, ui.HostEvent { kind: 9, a: MENU_HOTKEY_STATUS, b: 1, ..host_event_zero() }, 200)
-            assert st.dirty && st.panel.active_hotkey_registered
-            assert settings_snapshot(st).summon_hotkey == "Meta+K"
+            // Hook failure rolls back to Alt+Space without changing the saved preference.
+            provide { Input.RejectCopilot } {
+                assert app_apply_summon_hotkey(mut st, host, SummonHotkey.Copilot, false) == .Err("Copilot Key is already in use")
+                assert st.panel.active_summon_hotkey == SummonHotkey.OptSpace && st.panel.active_hotkey_registered
+                assert st.overrides.summon_hotkey == SummonHotkey.Auto
+
+                let (fb, fb_note) = register_preferred_hotkey(host, Platform.Windows, CliOptions {}, SummonHotkey.Copilot, false)
+                assert fb == SummonHotkey.OptSpace && fb_note == "Alt+Space (Copilot Key taken)"
+            }
+
+            // Selecting Use Copilot Key activates and persists K\tcopilot.
+            app_exec_settings_action(mut st, mut vs, host, RowActionKind.SummonCopilot, 100)
+            assert st.panel.active_summon_hotkey == SummonHotkey.Copilot && st.panel.active_hotkey_registered
+            assert st.overrides.summon_hotkey == SummonHotkey.Copilot
+            assert settings_snapshot(st).summon_hotkey == "Copilot Key"
+            assert st.overlay.toast == "Summon hotkey set to Copilot Key"
+            assert OverrideStore.decode_tsv(host_read_config_text(home, "overrides.tsv")).summon_hotkey == SummonHotkey.Copilot
+            assert build_settings_actions(st).len() == 5
+
+            // Startup registers persisted Copilot key on Windows.
+            let (boot_hk, boot_note) = register_preferred_hotkey(host, Platform.Windows, CliOptions {}, SummonHotkey.Copilot, false)
+            assert boot_hk == SummonHotkey.Copilot && boot_note == "Copilot Key"
+
+            // Recorder shows the single Copilot keycap and Backspace resets to default (Alt+Space).
+            app_open_summon_hotkey_recorder(mut st, host)
+            assert st.overlay.actions.rec.existing == "Copilot" && st.overlay.actions.rec.can_remove()
+            hk_key(mut st, mut vs, host, KEY_BACKSPACE, 51, 0, 200)
+            assert !st.overlay.actions.open
             assert st.overrides.summon_hotkey == SummonHotkey.Auto
-            let d2 = json_get(json_parse(ctl_dispatch_live(mut st, mut vs, h_meta, ctl_op_req_json("status"), 210)) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
-            assert json_str(d2, "summon_hotkey") == "super+k" && json_bool(d2, "summon_hotkey_bound", false)
-
-            // Duplicate update does not re-dirty.
-            st.dirty = false
-            app_dispatch_event(mut st, mut vs, h_meta, ui.HostEvent { kind: 9, a: MENU_HOTKEY_STATUS, b: 1, ..host_event_zero() }, 220)
-            assert !st.dirty
-
-            // 3. Desktop clears the shortcut -> Not bound and summon_hotkey_bound: false.
-            app_dispatch_event(mut st, mut vs, h_meta, ui.HostEvent { kind: 9, a: MENU_HOTKEY_STATUS, b: 0, ..host_event_zero() }, 300)
-            assert st.dirty && !st.panel.active_hotkey_registered && st.panel.assigned_summon_trigger == ""
-            assert settings_snapshot(st).summon_hotkey == "Not bound"
-            let d3 = json_get(json_parse(ctl_dispatch_live(mut st, mut vs, h_meta, ctl_op_req_json("status"), 310)) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
-            assert !json_bool(d3, "summon_hotkey_bound", true)
-
-            // 4. Desktop restores Alt+Space; user requests Ctrl+Space, desktop keeps Alt+Space.
-            app_dispatch_event(mut st, mut vs, h_alt, ui.HostEvent { kind: 9, a: MENU_HOTKEY_STATUS, b: 1, ..host_event_zero() }, 400)
-            assert app_apply_summon_hotkey(mut st, h_alt, SummonHotkey.CmdSpace, false) is .Ok
-            app_dispatch_event(mut st, mut vs, h_alt, ui.HostEvent { kind: 9, a: MENU_HOTKEY_STATUS, b: 1, ..host_event_zero() }, 420)
             assert st.panel.active_summon_hotkey == SummonHotkey.OptSpace
-            assert settings_snapshot(st).summon_hotkey == "Alt+Space"
-            let d4 = json_get(json_parse(ctl_dispatch_live(mut st, mut vs, h_alt, ctl_op_req_json("status"), 430)) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
-            assert json_str(d4, "summon_hotkey") == "alt+space" && json_bool(d4, "summon_hotkey_bound", false)
 
-            // 5. Localized / unparseable desktop trigger is shown verbatim instead of the requested key.
-            app_dispatch_event(mut st, mut vs, h_loc, ui.HostEvent { kind: 9, a: MENU_HOTKEY_STATUS, b: 1, ..host_event_zero() }, 500)
-            assert settings_snapshot(st).summon_hotkey == "Strg+Leertaste"
-            let d5 = json_get(json_parse(ctl_dispatch_live(mut st, mut vs, h_loc, ctl_op_req_json("status"), 510)) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
-            assert json_str(d5, "summon_hotkey") == "Strg+Leertaste" && json_bool(d5, "summon_hotkey_bound", false)
+            // ctl config set accepts both copilot and win+shift+f23 on Windows and reports copilot.
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"win+shift+f23\""), 300))
+            assert st.overrides.summon_hotkey == SummonHotkey.Copilot
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 310)), "value") == "copilot"
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 320)), "summon_hotkey") == "copilot"
+            let reapply = cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"copilot\""), 330))
+            assert !json_bool(reapply, "changed", true)
         }
     }
 }

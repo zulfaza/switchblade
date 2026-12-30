@@ -797,8 +797,9 @@ uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t host, uint64_t enabled) {
 // win_geometry_parse_tsv is the reusable parser on every platform.
 //
 // Frame changes post with ShowWindowAsync/SWP_ASYNCWINDOWPOS without blocking on the target's input
-// queue. Maximized/minimized restores run on a worker gated by a per-window sequence number so a
-// delayed restore cannot override a newer command for the same window.
+// queue. Maximized/minimized restores and cross-DPI moves of resizable windows run on a worker
+// gated by a per-window sequence number so a delayed worker cannot override a newer command for
+// the same window.
 //
 // Keep only the target we were summoned over, not a system-wide foreground history. The target is
 // HWND plus process, thread and class, never its user-mutable title.
@@ -1032,11 +1033,9 @@ static void wm_put(WmOut *o, const char *fmt, ...) {
     o->buf[o->len] = 0;
 }
 
-#define WM_INSET_MAX 64
-
 static LONG wm_clamp_inset(LONG v) {
     if (v < 0) return 0;
-    if (v > WM_INSET_MAX) return WM_INSET_MAX;
+    if (v > WM_FRAME_INSET_MAX) return WM_FRAME_INSET_MAX;
     return v;
 }
 
@@ -1052,9 +1051,8 @@ static RECT wm_compute_frame_inset(const RECT *wr, const RECT *ext) {
 }
 
 static RECT wm_scale_inset(RECT inset, float src_scale, float dst_scale) {
-    if (!(src_scale > 0.0f) || !(dst_scale > 0.0f)) return inset;
+    if (!wm_scales_differ(src_scale, dst_scale)) return inset;
     double ratio = (double)dst_scale / (double)src_scale;
-    if (ratio > 0.999 && ratio < 1.001) return inset;
     inset.left   = wm_clamp_inset((LONG)((double)inset.left * ratio + 0.5));
     inset.top    = wm_clamp_inset((LONG)((double)inset.top * ratio + 0.5));
     inset.right  = wm_clamp_inset((LONG)((double)inset.right * ratio + 0.5));
@@ -1063,11 +1061,12 @@ static RECT wm_scale_inset(RECT inset, float src_scale, float dst_scale) {
 }
 
 static RECT wm_expand_by_inset(int32_t x, int32_t y, int32_t w, int32_t h, RECT inset) {
-    RECT out;
-    out.left   = (LONG)x - inset.left;
-    out.top    = (LONG)y - inset.top;
-    out.right  = (LONG)x + (LONG)w + inset.right;
-    out.bottom = (LONG)y + (LONG)h + inset.bottom;
+    WmWorkRect vis = { x, y, x + w, y + h };
+    WmWorkRect ins = { (int32_t)inset.left, (int32_t)inset.top,
+                       (int32_t)inset.right, (int32_t)inset.bottom };
+    WmWorkRect expanded = wm_expand_rect_by_inset(vis, ins);
+    RECT out = { (LONG)expanded.left, (LONG)expanded.top,
+                 (LONG)expanded.right, (LONG)expanded.bottom };
     return out;
 }
 
@@ -1279,7 +1278,22 @@ static int wm_monitor_work_rect(HMONITOR mon, WmWorkRect *out) {
     return 1;
 }
 
-static int wm_set_restored_frame(const WmFrameJob *job, int hung) {
+static int wm_job_is_cross_dpi(const WmFrameJob *job, HWND hwnd, int hung) {
+    if (!job || !hwnd || hung || IsIconic(hwnd) || IsZoomed(hwnd)) return 0;
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    int resizable = (style & WS_THICKFRAME) != 0 ? 1 : 0;
+    if (!resizable) return 0;
+    RECT target_vis = { (LONG)job->x, (LONG)job->y,
+                        (LONG)job->x + (LONG)job->w, (LONG)job->y + (LONG)job->h };
+    HMONITOR src_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    HMONITOR dst_mon = MonitorFromRect(&target_vis, MONITOR_DEFAULTTONEAREST);
+    int diff_mon = (src_mon && dst_mon && src_mon != dst_mon) ? 1 : 0;
+    if (!diff_mon) return 0;
+    return wm_is_cross_dpi_move(diff_mon, wm_monitor_scale(src_mon),
+                                wm_monitor_scale(dst_mon), resizable, hung);
+}
+
+static int wm_set_restored_frame(const WmFrameJob *job, int hung, int async_pos) {
     if (!job || !IsWindow(job->id.hwnd) || !wm_ident_alive(&job->id)) return 0;
     HWND hwnd = job->id.hwnd;
     RECT target_vis = { (LONG)job->x, (LONG)job->y, (LONG)job->x + (LONG)job->w, (LONG)job->y + (LONG)job->h };
@@ -1295,7 +1309,8 @@ static int wm_set_restored_frame(const WmFrameJob *job, int hung) {
         }
     }
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    UINT flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    UINT flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+    if (async_pos || hung) flags |= SWP_ASYNCWINDOWPOS;
     int32_t x = job->x;
     int32_t y = job->y;
     int32_t w = job->w;
@@ -1333,15 +1348,51 @@ static int wm_set_restored_frame(const WmFrameJob *job, int hung) {
                         flags) != 0;
 }
 
+// After a synchronous cross-DPI SetWindowPos returns, the target has handled WM_DPICHANGED and may
+// have rescaled itself to Windows' suggested rectangle or changed its invisible DWM resize border.
+// Re-measure once at the new DPI and post a single corrective SetWindowPos if the visible frame
+// drifted beyond WM_CROSS_DPI_TOLERANCE_PX.
+static int wm_reapply_cross_dpi_frame(const WmFrameJob *job) {
+    if (!job || !IsWindow(job->id.hwnd) || !wm_ident_alive(&job->id)) return 0;
+    HWND hwnd = job->id.hwnd;
+    int hung = IsHungAppWindow(hwnd) ? 1 : 0;
+    if (hung || IsIconic(hwnd) || IsZoomed(hwnd)) return 0;
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    int resizable = (style & WS_THICKFRAME) != 0 ? 1 : 0;
+    if (!resizable) return 0;
+    RECT after_vis = { 0, 0, 0, 0 };
+    RECT after_inset = { 0, 0, 0, 0 };
+    if (!wm_query_visible_frame(hwnd, &after_vis, &after_inset)) {
+        if (!GetWindowRect(hwnd, &after_vis)) return 0;
+        memset(&after_inset, 0, sizeof(after_inset));
+    }
+    WmWorkRect target = { job->x, job->y, job->x + job->w, job->y + job->h };
+    WmWorkRect actual = { (int32_t)after_vis.left, (int32_t)after_vis.top,
+                          (int32_t)after_vis.right, (int32_t)after_vis.bottom };
+    WmWorkRect inset = { (int32_t)after_inset.left, (int32_t)after_inset.top,
+                         (int32_t)after_inset.right, (int32_t)after_inset.bottom };
+    WmWorkRect outer = { 0, 0, 0, 0 };
+    if (!wm_plan_cross_dpi_reapply(1, resizable, hung, target, actual, inset,
+                                   WM_CROSS_DPI_TOLERANCE_PX, &outer)) {
+        return 0;
+    }
+    UINT flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    return SetWindowPos(hwnd, NULL, (int)outer.left, (int)outer.top,
+                        (int)(outer.right - outer.left), (int)(outer.bottom - outer.top),
+                        flags) != 0;
+}
+
 // Serializes per-window frame sequence checks with non-blocking SetWindowPos/ShowWindowAsync posts
-// so a delayed restore worker cannot place a stale frame after a newer command for the same HWND.
-// Never held across synchronous ShowWindow(SW_RESTORE).
+// so a delayed worker cannot place a stale frame after a newer command for the same HWND.
+// Never held across synchronous ShowWindow(SW_RESTORE) or synchronous SetWindowPos.
 static SRWLOCK    g_wm_frame_lock = SRWLOCK_INIT;
 static WmSeqTable g_wm_seq;
 
-// Run cross-process ShowWindow(SW_RESTORE) off the UI thread so a target stalled for <5s (before
-// IsHungAppWindow flips) or hanging inside WM_SIZE cannot freeze Switchblade. Once restored,
-// re-query DWMWA_EXTENDED_FRAME_BOUNDS so the restored resize-border inset is applied.
+// Run cross-process ShowWindow(SW_RESTORE) and the synchronous first pass of a cross-DPI move off
+// the UI thread so a target stalled for <5s (before IsHungAppWindow flips) or hanging inside
+// WM_SIZE/WM_DPICHANGED cannot freeze Switchblade. Once restored (and, on cross-DPI moves, after
+// WM_DPICHANGED settles), re-query DWMWA_EXTENDED_FRAME_BOUNDS so the actual resize-border inset
+// is applied.
 static DWORD WINAPI wm_restore_and_place_thread(LPVOID param) {
     WmFrameJob *job = (WmFrameJob *)param;
     if (!job) return 0u;
@@ -1352,15 +1403,33 @@ static DWORD WINAPI wm_restore_and_place_thread(LPVOID param) {
     ReleaseSRWLockShared(&g_wm_frame_lock);
     if (current && IsWindow(hwnd) && wm_ident_alive(&job->id)) {
         int hung = IsHungAppWindow(hwnd) ? 1 : 0;
-        if (hung) {
-            (void)ShowWindowAsync(hwnd, SW_RESTORE);
-        } else {
-            (void)ShowWindow(hwnd, SW_RESTORE);
+        if (IsIconic(hwnd) || IsZoomed(hwnd)) {
+            if (hung) {
+                (void)ShowWindowAsync(hwnd, SW_RESTORE);
+            } else {
+                (void)ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+        AcquireSRWLockShared(&g_wm_frame_lock);
+        current = wm_seq_is_current(&g_wm_seq, key, job->seq);
+        ReleaseSRWLockShared(&g_wm_frame_lock);
+        int cross_dpi = 0;
+        int pass1_ok = 0;
+        if (current && IsWindow(hwnd) && wm_ident_alive(&job->id)) {
+            hung = hung || (IsHungAppWindow(hwnd) ? 1 : 0);
+            cross_dpi = wm_job_is_cross_dpi(job, hwnd, hung);
+            if (cross_dpi) {
+                pass1_ok = wm_set_restored_frame(job, 0, 0);
+            }
         }
         AcquireSRWLockExclusive(&g_wm_frame_lock);
         if (wm_seq_is_current(&g_wm_seq, key, job->seq) &&
             IsWindow(hwnd) && wm_ident_alive(&job->id)) {
-            (void)wm_set_restored_frame(job, hung || IsHungAppWindow(hwnd));
+            if (cross_dpi) {
+                if (pass1_ok) (void)wm_reapply_cross_dpi_frame(job);
+            } else {
+                (void)wm_set_restored_frame(job, hung || IsHungAppWindow(hwnd), 1);
+            }
         }
         wm_seq_release(&g_wm_seq, key, job->seq);
         ReleaseSRWLockExclusive(&g_wm_frame_lock);
@@ -1375,23 +1444,26 @@ static DWORD WINAPI wm_restore_and_place_thread(LPVOID param) {
 
 // Expand the requested visible frame by the (DPI-scaled) invisible DWM resize-border inset and
 // post the move/resize with SWP_ASYNCWINDOWPOS so the UI thread never blocks on the target.
-// Maximized/minimized non-hung windows restore, re-query insets, and move on a detached worker.
+// Non-hung maximized/minimized restores and cross-DPI moves of resizable windows run on a
+// detached, sequence-gated worker so DWM insets are re-queried and WM_DPICHANGED rescaling gets
+// one corrective pass.
 static int wm_frame_apply(const WmFrameJob *job) {
     if (!job || !wm_ident_alive(&job->id)) return 0;
     HWND hwnd = job->id.hwnd;
     uint64_t key = (uint64_t)(uintptr_t)hwnd;
     if (job->op == 0u) {
         int hung = IsHungAppWindow(hwnd) ? 1 : 0;
-        if (IsIconic(hwnd) || IsZoomed(hwnd)) {
-            if (hung) {
-                AcquireSRWLockExclusive(&g_wm_frame_lock);
-                uint64_t seq = wm_seq_next(&g_wm_seq, key);
-                (void)ShowWindowAsync(hwnd, SW_RESTORE);
-                int ok = wm_set_restored_frame(job, 1);
-                wm_seq_release(&g_wm_seq, key, seq);
-                ReleaseSRWLockExclusive(&g_wm_frame_lock);
-                return ok;
-            }
+        int needs_restore = (IsIconic(hwnd) || IsZoomed(hwnd)) ? 1 : 0;
+        if (needs_restore && hung) {
+            AcquireSRWLockExclusive(&g_wm_frame_lock);
+            uint64_t seq = wm_seq_next(&g_wm_seq, key);
+            (void)ShowWindowAsync(hwnd, SW_RESTORE);
+            int ok = wm_set_restored_frame(job, 1, 1);
+            wm_seq_release(&g_wm_seq, key, seq);
+            ReleaseSRWLockExclusive(&g_wm_frame_lock);
+            return ok;
+        }
+        if (!hung && (needs_restore || wm_job_is_cross_dpi(job, hwnd, 0))) {
             WmFrameJob *copy = (WmFrameJob *)malloc(sizeof(*copy));
             if (!copy) return 0;
             *copy = *job;
@@ -1411,7 +1483,7 @@ static int wm_frame_apply(const WmFrameJob *job) {
         }
         AcquireSRWLockExclusive(&g_wm_frame_lock);
         uint64_t seq = wm_seq_next(&g_wm_seq, key);
-        int ok = wm_set_restored_frame(job, hung);
+        int ok = wm_set_restored_frame(job, hung, 1);
         wm_seq_release(&g_wm_seq, key, seq);
         ReleaseSRWLockExclusive(&g_wm_frame_lock);
         return ok;

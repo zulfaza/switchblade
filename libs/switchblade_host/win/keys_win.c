@@ -1,6 +1,6 @@
-// Windows shortcut hooks: Hyperkey and the opt-in Alt+Tab window switcher.
+// Windows shortcut hooks: Hyperkey, the opt-in Alt+Tab window switcher, and the opt-in Copilot key.
 //
-// One WH_KEYBOARD_LL hook serves both features and exists only while at least one is on:
+// One WH_KEYBOARD_LL hook serves all three features and exists only while at least one is on:
 // - Hyperkey turns Caps Lock (or Right Ctrl / Right Alt) into Ctrl+Alt+Win (optionally +Shift).
 //   Its own key is swallowed; pressing it injects the missing modifiers so the chord
 //   reaches the focused app, and releasing the Hyper key lifts them again. A quick tap can send
@@ -9,8 +9,12 @@
 //   are swallowed and posted to the Blood loop as SWITCHBLADE_MENU_CMD_TAB_*; Alt release commits,
 //   Escape cancels. Ctrl+Alt+Tab and every other shortcut pass through untouched, and the hook is
 //   removed entirely when the setting is off again.
+// - The Copilot key (Win+Shift+F23) is off by default. Windows reserves it from RegisterHotKey
+//   (error 1409), so when selected as the Summon Hotkey, only VK_F23 down/up is swallowed while
+//   Win+Shift are held; a mask key suppresses the Start menu on Win release, Win and Shift pass
+//   through so neither can stick, and SWITCHBLADE_EV_HOTKEY toggles Switchblade on key-down.
 //
-// Low-level hooks do not see input aimed at higher-integrity (elevated) processes, so both features
+// Low-level hooks do not see input aimed at higher-integrity (elevated) processes, so these features
 // follow the same limitation as other non-elevated Windows shortcut helpers.
 #define WIN32_LEAN_AND_MEAN 1
 #define _WIN32_WINNT 0x0A00
@@ -20,7 +24,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "keys_win_core.h"
 #include "switchblade_abi.h"
+
+_Static_assert(SB_WIN_VK_F23 == VK_F23, "SB_WIN_VK_F23 must match VK_F23");
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
@@ -33,6 +40,8 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 
 #define SB_HK_MSG_RESET_HYPER (WM_APP + 21)
 #define SB_HK_MSG_RESET_CMD_TAB (WM_APP + 22)
+#define SB_HK_MSG_RESET_COPILOT (WM_APP + 23)
+#define SB_HK_HOTKEY_TOGGLE 1
 
 #define SB_HK_MOD_CTRL 1u
 #define SB_HK_MOD_ALT 2u
@@ -56,6 +65,7 @@ void switchblade_win_keys_shutdown(void);
 static uint64_t g_hk_host;
 static bool g_hk_hyper_on;
 static bool g_hk_cmd_tab_on;
+static bool g_hk_copilot_on;
 static uint32_t g_hk_hyper_shift;
 static uint32_t g_hk_hyper_quick;
 static uint32_t g_hk_hyper_key;
@@ -67,10 +77,12 @@ static ULONGLONG h_hyper_down_ms;
 static uint32_t h_mods_down;
 static bool h_cmd_tab_active;
 static bool h_tab_down;
+static SbCopilotState h_copilot;
 
 typedef struct {
     bool on;
     bool cmd_tab;
+    bool copilot;
     uint32_t shift;
     uint32_t quick;
     uint32_t key;
@@ -82,6 +94,7 @@ static HkConfig hk_config(void) {
     AcquireSRWLockShared(&g_hk_lock);
     c.on = g_hk_hyper_on;
     c.cmd_tab = g_hk_cmd_tab_on;
+    c.copilot = g_hk_copilot_on;
     c.shift = g_hk_hyper_shift;
     c.quick = g_hk_hyper_quick;
     c.key = g_hk_hyper_key;
@@ -163,6 +176,10 @@ static void hk_reset_cmd_tab(void) {
     h_tab_down = false;
 }
 
+static void hk_reset_copilot(void) {
+    sb_copilot_reset(&h_copilot);
+}
+
 static WORD hk_hyper_vk(uint32_t key) {
     if (key == 1u) return VK_RCONTROL;
     if (key == 2u) return VK_RMENU;
@@ -195,6 +212,26 @@ static LRESULT CALLBACK hk_proc(int code, WPARAM wp, LPARAM lp) {
 
     bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
     HkConfig c = hk_config();
+
+    if (c.copilot && k->vkCode == VK_F23) {
+        SbCopilotEvent ev = {
+            .vk = k->vkCode,
+            .down = down,
+            .injected = false,
+            .win_down = hk_phys_down(VK_LWIN) || hk_phys_down(VK_RWIN),
+            .shift_down = hk_phys_down(VK_SHIFT) || hk_phys_down(VK_LSHIFT) || hk_phys_down(VK_RSHIFT),
+            .ctrl_down = hk_phys_down(VK_CONTROL) || hk_phys_down(VK_LCONTROL) || hk_phys_down(VK_RCONTROL),
+            .alt_down = (k->flags & LLKHF_ALTDOWN) != 0u || hk_phys_down(VK_MENU)
+                || hk_phys_down(VK_LMENU) || hk_phys_down(VK_RMENU),
+            .hyper_held = h_hyper_held,
+        };
+        SbCopilotAction act = sb_copilot_step(&h_copilot, true, ev);
+        if (act.send_mask) hk_send_mask();
+        if (act.toggle && c.host != 0u) {
+            (void)blood_ui_post_event(c.host, SWITCHBLADE_EV_HOTKEY, 0u, SB_HK_HOTKEY_TOGGLE, 0);
+        }
+        if (act.swallow) return 1;
+    }
 
     if (c.cmd_tab) {
         if (down && k->vkCode == VK_TAB) {
@@ -269,6 +306,10 @@ static bool hk_handle_msg(UINT msg) {
         hk_reset_cmd_tab();
         return true;
     }
+    if (msg == SB_HK_MSG_RESET_COPILOT) {
+        hk_reset_copilot();
+        return true;
+    }
     return false;
 }
 
@@ -287,6 +328,7 @@ static void CALLBACK hk_win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwn
     DWORD tid = GetCurrentThreadId();
     (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_HYPER, 0u, 0u);
     (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_CMD_TAB, 0u, 0u);
+    (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_COPILOT, 0u, 0u);
 }
 
 static DWORD WINAPI hk_thread_proc(LPVOID param) {
@@ -309,6 +351,7 @@ static DWORD WINAPI hk_thread_proc(LPVOID param) {
     g_hk_hook = NULL;
     hk_reset_hyper();
     hk_reset_cmd_tab();
+    hk_reset_copilot();
     return 0u;
 }
 
@@ -360,6 +403,7 @@ void switchblade_win_keys_shutdown(void) {
     AcquireSRWLockExclusive(&g_hk_lock);
     g_hk_hyper_on = false;
     g_hk_cmd_tab_on = false;
+    g_hk_copilot_on = false;
     ReleaseSRWLockExclusive(&g_hk_lock);
     AcquireSRWLockExclusive(&g_hk_lifecycle);
     hk_stop_locked();
@@ -370,7 +414,7 @@ static bool hk_refresh(void) {
     bool want;
     bool live = false;
     AcquireSRWLockShared(&g_hk_lock);
-    want = g_hk_hyper_on || g_hk_cmd_tab_on;
+    want = sb_win_keys_hook_wanted(g_hk_hyper_on, g_hk_cmd_tab_on, g_hk_copilot_on);
     ReleaseSRWLockShared(&g_hk_lock);
     AcquireSRWLockExclusive(&g_hk_lifecycle);
     if (want) {
@@ -382,7 +426,7 @@ static bool hk_refresh(void) {
     return live;
 }
 
-static void hk_post_reset(bool hyper, bool cmd_tab) {
+static void hk_post_reset(bool hyper, bool cmd_tab, bool copilot) {
     DWORD tid;
     AcquireSRWLockShared(&g_hk_lifecycle);
     tid = g_hk_thread_id;
@@ -391,6 +435,7 @@ static void hk_post_reset(bool hyper, bool cmd_tab) {
     if (!running || tid == 0u) return;
     if (hyper) (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_HYPER, 0u, 0u);
     if (cmd_tab) (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_CMD_TAB, 0u, 0u);
+    if (copilot) (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_COPILOT, 0u, 0u);
 }
 
 uint64_t switchblade_mac_hyperkey_set(uint64_t host, uint64_t config, const uint8_t *apply,
@@ -417,7 +462,7 @@ uint64_t switchblade_mac_hyperkey_set(uint64_t host, uint64_t config, const uint
     if (host != 0u) g_hk_host = host;
     ReleaseSRWLockExclusive(&g_hk_lock);
     // A key change while Hyperkey is held lets go of the old chord before the new key takes over.
-    hk_post_reset(true, false);
+    hk_post_reset(true, false, false);
     bool live = hk_refresh();
     if (!on) return 0u;
     return live ? SWITCHBLADE_HYPERKEY_ACTIVE : SWITCHBLADE_HYPERKEY_FAILED;
@@ -442,7 +487,24 @@ uint64_t switchblade_win_keys_set_cmd_tab(uint64_t host, uint64_t enabled) {
     g_hk_cmd_tab_on = on;
     if (host != 0u) g_hk_host = host;
     ReleaseSRWLockExclusive(&g_hk_lock);
-    if (!on) hk_post_reset(false, true);
+    if (!on) hk_post_reset(false, true, false);
     bool live = hk_refresh();
     return on && live ? 1u : 0u;
+}
+
+uint64_t switchblade_win_keys_set_copilot(uint64_t host, uint64_t enabled) {
+    bool on = enabled != 0u;
+    AcquireSRWLockExclusive(&g_hk_lock);
+    g_hk_copilot_on = on;
+    if (host != 0u) g_hk_host = host;
+    ReleaseSRWLockExclusive(&g_hk_lock);
+    if (!on) hk_post_reset(false, false, true);
+    bool live = hk_refresh();
+    if (on && !live) {
+        AcquireSRWLockExclusive(&g_hk_lock);
+        g_hk_copilot_on = false;
+        ReleaseSRWLockExclusive(&g_hk_lock);
+        return 0u;
+    }
+    return on ? 1u : 0u;
 }

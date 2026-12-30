@@ -266,13 +266,13 @@ priv fn app_chat_reset_state(st: LauncherState, gen: u64) -> ChatState {
     next
 }
 
-priv fn app_chat_dispatch_ask(mut st: LauncherState, host: HostHandle, sid: str, prompt: str) needs { Http } {
+priv fn app_chat_dispatch_ask(mut st: LauncherState, host: HostHandle, sid: str, prompt: str, files: Vec<ChatAttachment>) needs { Http } {
     app_ai_cancel_paste(mut st, host)
     if st.is_live() {
         let dir: str = ContextAttachment.workspace_dir(st.chat.ctx, st_user_home(st))
         st.chat.configured_model = st.overrides.ai_model.clone()
         let model = if ChatState.is_adopted(st.chat) { "" } else { ChatState.active_model(st.chat) }
-        if !app_oc_ask(mut st, host, OcPrompt { sid: sid.clone(), dir, prompt: prompt.clone(), model }) {
+        if !app_oc_ask(mut st, host, OcPrompt { sid: sid.clone(), dir, prompt: prompt.clone(), model, files: files.clone() }) {
             st.chat.phase = ChatPhase.Failed
             st.chat.error_msg = oc_conn_error_msg(st.live.http.oc.status.conn, "OpenCode server isn't reachable")
         }
@@ -281,7 +281,7 @@ priv fn app_chat_dispatch_ask(mut st: LauncherState, host: HostHandle, sid: str,
 
 priv fn app_chat_submit(mut st: LauncherState, host: HostHandle, prompt: str, now_ns: u64) needs { Http, Store } {
     let trimmed: str = std.text.trim(prompt)
-    if trimmed.len() > 0 {
+    if trimmed.len() > 0 || st.chat.attachments.len() > 0 {
         if app_ai_result_open(st) { app_ai_continue_in_chat(mut st, host, now_ns) }
         app_set_query_plain(mut st, "")
         st.input.query_w = 0.0
@@ -306,7 +306,8 @@ priv fn app_chat_submit(mut st: LauncherState, host: HostHandle, prompt: str, no
             // Reserve the next slot on disk before creating this one so a restart never reuses it.
             save_chat_gen(st.home, st.chat.gen + 1)
         }
-        app_chat_dispatch_ask(mut st, host, sid, sent)
+        let files = ChatState.last_turn_attachments(st.chat)
+        app_chat_dispatch_ask(mut st, host, sid, sent, files)
         st.dirty = true
     }
 }
@@ -332,7 +333,8 @@ priv fn app_chat_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) nee
         if AiRunState.retry_prompt(st.live.ai, sid, st.chat.turns.len()) is .Some(full) {
             app_ai_retry(mut st, host, sid, full)
         } else {
-            app_chat_dispatch_ask(mut st, host, sid, prompt)
+            let files = ChatState.last_turn_attachments(st.chat)
+            app_chat_dispatch_ask(mut st, host, sid, prompt, files)
         }
         st.dirty = true
     }
@@ -541,6 +543,7 @@ priv fn app_chat_is_empty(st: LauncherState) -> bool {
     st.chat.turns.len() == 0
         && !ChatState.is_live(st.chat)
         && st.query.len() == 0
+        && st.chat.attachments.len() == 0
         && !app_ai_result_open(st)
         && !ChatState.is_adopted(st.chat)
 }
@@ -579,6 +582,13 @@ priv fn app_exec_chat_action(mut st: LauncherState, host: HostHandle, act_kind: 
         RowActionKind.ChatCopyAnswer => app_chat_copy_or_attach(mut st, host, now_ns)
         RowActionKind.ChatOpenInOpenCode | RowActionKind.OcOpenInOpenCode => app_chat_graduate(mut st, host)
         RowActionKind.ChatSwitchModel => app_chat_picker_open(mut st)
+        RowActionKind.ChatClearAttachments => {
+            let n = ChatState.clear_attachments(mut st.chat)
+            if n > 0 {
+                app_set_toast(mut st, if n == 1 { "Removed attachment" } else { "Removed $n attachments" }, now_ns)
+                st.dirty = true
+            }
+        }
         RowActionKind.ChatNewThread => app_chat_new_thread(mut st, host, now_ns)
         RowActionKind.AiContinueInChat => app_ai_continue_in_chat(mut st, host, now_ns)
         RowActionKind.OcApprovePermission | RowActionKind.OcDenyPermission => {

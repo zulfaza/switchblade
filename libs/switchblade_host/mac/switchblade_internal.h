@@ -133,6 +133,8 @@ bool     switchblade_ctl_enqueue_url(const char *json, size_t len);
 bool     switchblade_ctl_has_pending_url(void);
 void     switchblade_url_attach(uint64_t host);
 void     switchblade_url_detach(uint64_t host);
+void     switchblade_drop_attach(uint64_t host);
+void     switchblade_drop_detach(uint64_t host);
 
 // Desktop host state & wake-up helpers (desktop_mac.m).
 uint64_t switchblade_desktop_attached_host(uint64_t host);

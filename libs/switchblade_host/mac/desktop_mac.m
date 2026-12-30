@@ -137,6 +137,7 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
 
     gui2_notify_install_delegate();
     switchblade_url_attach(host);
+    switchblade_drop_attach(host);
 
     @autoreleasepool {
         dispatch_async(ax_serial_queue(), ^{ ax_init_global_timeout(); });
@@ -365,6 +366,7 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
         switchblade_clip_watch_shutdown(d);
         ax_access_unwatch(d);
         switchblade_url_detach(host);
+        switchblade_drop_detach(host);
         @autoreleasepool {
             (void)switchblade_mac_set_menu_bar_visible(host, 0uLL);
             desktop_ascii_detach();
