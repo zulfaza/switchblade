@@ -30,6 +30,14 @@ typedef struct {
     bool    delay_first_pos_commit;
     CGPoint pending_pos;
     CGSize  readback_drift;
+    CGSize  min_size;
+    int     size_lag;
+    CGSize  late_size;
+    bool    fullscreen;
+    bool    fullscreen_sticks;
+    CGRect  windowed;
+    int     exit_polls;
+    int     fs_waits;
     bool    eui;
     bool    fail_clear_eui;
     int     eui_set_calls;
@@ -110,7 +118,9 @@ static bool fake_set_size(void *ctx, CGSize sz) {
         sz.width = fmin(sz.width, max_w);
         sz.height = fmin(sz.height, max_h);
     }
-    f->frame.size = sz;
+    CGSize got = CGSizeMake(fmax(sz.width, f->min_size.width), fmax(sz.height, f->min_size.height));
+    if (f->size_lag > 0) f->late_size = got;
+    else f->frame.size = got;
     return true;
 }
 
@@ -138,6 +148,7 @@ static void fake_settle(void *ctx) {
         f->async_pos_pending = false;
         f->frame.origin = f->pending_pos;
     }
+    if (f->size_lag > 0 && --f->size_lag == 0) f->frame.size = f->late_size;
 }
 
 static SbWinFrameIo make_io(FakeWin *f) {
@@ -227,7 +238,7 @@ static void test_apply_right_half_to_maximize(void) {
         .drop_duplicate_size = true,
     };
     SbWinFrameIo io = make_io(&f);
-    assert(sb_win_apply_frame(&io, dst, &disp, 1u));
+    assert(sb_win_apply_frame(&io, dst, &disp, 1u, CGRectZero));
     assert(strcmp(f.log, "PSP") == 0);
     assert(CGRectEqualToRect(f.frame, dst));
     assert(f.settle_calls == 0);
@@ -243,7 +254,7 @@ static void test_apply_maximize_to_right_half(void) {
         .has_clamp = true,
     };
     SbWinFrameIo io = make_io(&f);
-    assert(sb_win_apply_frame(&io, dst, &disp, 1u));
+    assert(sb_win_apply_frame(&io, dst, &disp, 1u, CGRectZero));
     assert(strcmp(f.log, "SPS") == 0);
     assert(CGRectEqualToRect(f.frame, dst));
     assert(f.settle_calls == 0);
@@ -260,7 +271,7 @@ static void test_apply_async_position_race_retries_once(void) {
         .eui = true,
     };
     SbWinFrameIo io = make_io(&f);
-    assert(sb_win_apply_frame(&io, dst, &disp, 1u));
+    assert(sb_win_apply_frame(&io, dst, &disp, 1u, CGRectZero));
     // EUI stays disabled across the settle + follow-up write, then is restored at the end.
     assert(strcmp(f.log, "ePSPWPSPE") == 0);
     assert(f.settle_calls == 1);
@@ -278,7 +289,7 @@ static void test_apply_tolerance_and_eui_and_errors(void) {
         .readback_drift = CGSizeMake(-1.5, 0.0),
     };
     SbWinFrameIo io_within = make_io(&within);
-    assert(sb_win_apply_frame(&io_within, dst, &disp, 1u));
+    assert(sb_win_apply_frame(&io_within, dst, &disp, 1u, CGRectZero));
     assert(strcmp(within.log, "PSP") == 0);
     assert(within.settle_calls == 0);
 
@@ -288,7 +299,7 @@ static void test_apply_tolerance_and_eui_and_errors(void) {
         .readback_drift = CGSizeMake(-3.0, 0.0),
     };
     SbWinFrameIo io_beyond = make_io(&beyond);
-    assert(sb_win_apply_frame(&io_beyond, dst, &disp, 1u));
+    assert(sb_win_apply_frame(&io_beyond, dst, &disp, 1u, CGRectZero));
     assert(strcmp(beyond.log, "PSPWS") == 0);
     assert(beyond.settle_calls == 1);
 
@@ -299,7 +310,7 @@ static void test_apply_tolerance_and_eui_and_errors(void) {
         .fail_clear_eui = true,
     };
     SbWinFrameIo io_eui_fail = make_io(&eui_fail);
-    assert(sb_win_apply_frame(&io_eui_fail, dst, &disp, 1u));
+    assert(sb_win_apply_frame(&io_eui_fail, dst, &disp, 1u, CGRectZero));
     assert(strcmp(eui_fail.log, "xPSP") == 0);
     assert(eui_fail.eui_set_calls == 1);
 
@@ -310,7 +321,7 @@ static void test_apply_tolerance_and_eui_and_errors(void) {
         .fail_set_size = true,
     };
     SbWinFrameIo io_sz_fail = make_io(&sz_fail);
-    assert(!sb_win_apply_frame(&io_sz_fail, dst, &disp, 1u));
+    assert(!sb_win_apply_frame(&io_sz_fail, dst, &disp, 1u, CGRectZero));
     assert(strcmp(sz_fail.log, "ePSPE") == 0);
     assert(CGRectEqualToRect(sz_fail.frame, CGRectMake(720, 25, 720, 805)));
     assert(sz_fail.eui == true);
@@ -322,7 +333,7 @@ static void test_apply_tolerance_and_eui_and_errors(void) {
         .read_fails = true,
     };
     SbWinFrameIo io_no_read = make_io(&no_read);
-    assert(sb_win_apply_frame(&io_no_read, dst, &disp, 1u));
+    assert(sb_win_apply_frame(&io_no_read, dst, &disp, 1u, CGRectZero));
     assert(strcmp(no_read.log, "SPS") == 0);
     assert(no_read.settle_calls == 0);
 }
@@ -342,7 +353,7 @@ static void test_apply_cross_display_duplicate_size(void) {
                 .drop_duplicate_size = (drop != 0),
             };
             SbWinFrameIo io_cross = make_io(&cross);
-            assert(sb_win_apply_frame(&io_cross, big_dst, pair, 2u));
+            assert(sb_win_apply_frame(&io_cross, big_dst, pair, 2u, CGRectZero));
             assert(strcmp(cross.log, "PSP") == 0);
             assert(CGRectEqualToRect(cross.frame, big_dst));
             assert(cross.settle_calls == 0);
@@ -360,7 +371,7 @@ static void test_apply_cross_display_duplicate_size(void) {
         .drop_duplicate_size = true,
     };
     SbWinFrameIo io_shrink = make_io(&shrink);
-    assert(sb_win_apply_frame(&io_shrink, small_dst, pair, 2u));
+    assert(sb_win_apply_frame(&io_shrink, small_dst, pair, 2u, CGRectZero));
     assert(strcmp(shrink.log, "SPS") == 0);
     assert(CGRectEqualToRect(shrink.frame, small_dst));
 
@@ -376,7 +387,7 @@ static void test_apply_cross_display_duplicate_size(void) {
         .drop_duplicate_size = true,
     };
     SbWinFrameIo io_mixed = make_io(&mixed);
-    assert(sb_win_apply_frame(&io_mixed, mixed_dst, mixed_pair, 2u));
+    assert(sb_win_apply_frame(&io_mixed, mixed_dst, mixed_pair, 2u, CGRectZero));
     assert(strcmp(mixed.log, "SPS") == 0);
     assert(CGRectEqualToRect(mixed.frame, mixed_dst));
     assert(mixed.settle_calls == 0);
@@ -391,13 +402,13 @@ static void test_apply_partial_failure_reverts(void) {
     // POS_FIRST: failed resize reverts the moved origin back to start.
     FakeWin f_sz = { .frame = start, .fail_set_size = true };
     SbWinFrameIo io_sz = make_io(&f_sz);
-    assert(!sb_win_apply_frame(&io_sz, right, &disp, 1u));
+    assert(!sb_win_apply_frame(&io_sz, right, &disp, 1u, CGRectZero));
     assert(CGRectEqualToRect(f_sz.frame, start));
 
     // Best-effort mode (non-strict single-window move) preserves the move for fixed-size windows.
     FakeWin f_best = { .frame = start, .fail_set_size = true };
     SbWinFrameIo io_best = make_io(&f_best);
-    assert(!sb_win_apply_frame_mode(&io_best, right, &disp, 1u, false));
+    assert(!sb_win_apply_frame_mode(&io_best, right, &disp, 1u, CGRectZero, false));
     assert(CGRectEqualToRect(f_best.frame, CGRectMake(720, 25, 640, 480)));
 
     // POS_FIRST: second position write fails after resize -> reverts size then position.
@@ -408,19 +419,19 @@ static void test_apply_partial_failure_reverts(void) {
         .fail_set_pos_call = 2,
     };
     SbWinFrameIo io_pos2 = make_io(&f_pos2);
-    assert(!sb_win_apply_frame(&io_pos2, max_r, &disp, 1u));
+    assert(!sb_win_apply_frame(&io_pos2, max_r, &disp, 1u, CGRectZero));
     assert(CGRectEqualToRect(f_pos2.frame, right));
 
     // SIZE_FIRST: failed position write reverts the initial shrink.
     FakeWin f_pos = { .frame = max_r, .clamp_bounds = disp, .has_clamp = true, .fail_set_pos = true };
     SbWinFrameIo io_pos = make_io(&f_pos);
-    assert(!sb_win_apply_frame(&io_pos, right, &disp, 1u));
+    assert(!sb_win_apply_frame(&io_pos, right, &disp, 1u, CGRectZero));
     assert(CGRectEqualToRect(f_pos.frame, max_r));
 
     // SIZE_FIRST: failed resize reverts the position write.
     FakeWin f_s_sz = { .frame = max_r, .fail_set_size = true };
     SbWinFrameIo io_s_sz = make_io(&f_s_sz);
-    assert(!sb_win_apply_frame(&io_s_sz, right, &disp, 1u));
+    assert(!sb_win_apply_frame(&io_s_sz, right, &disp, 1u, CGRectZero));
     assert(CGRectEqualToRect(f_s_sz.frame, max_r));
 
     // SIZE_FIRST: second size write fails after move -> reverts position then size.
@@ -431,8 +442,117 @@ static void test_apply_partial_failure_reverts(void) {
         .fail_set_size_call = 2,
     };
     SbWinFrameIo io_sz2 = make_io(&f_sz2);
-    assert(!sb_win_apply_frame(&io_sz2, right, &disp, 1u));
+    assert(!sb_win_apply_frame(&io_sz2, right, &disp, 1u, CGRectZero));
     assert(CGRectEqualToRect(f_sz2.frame, max_r));
+}
+
+static bool fake_is_fullscreen(void *ctx) {
+    return ((FakeWin *)ctx)->fullscreen;
+}
+
+static bool fake_set_fullscreen(void *ctx, bool enabled) {
+    FakeWin *f = (FakeWin *)ctx;
+    if (!f->fullscreen_sticks) f->fullscreen = enabled;
+    return true;
+}
+
+static void fake_fs_wait(FakeWin *f) {
+    f->fs_waits++;
+    if (f->fullscreen) return;
+    if (f->fs_waits >= f->exit_polls) f->frame = f->windowed;
+}
+
+static SbWinFullscreenIo make_fs_io(FakeWin *f) {
+    return (SbWinFullscreenIo){
+        .ctx = f,
+        .is_fullscreen = fake_is_fullscreen,
+        .set_fullscreen = fake_set_fullscreen,
+        .read_frame = fake_read_frame,
+    };
+}
+
+static bool leave_fullscreen(FakeWin *f) {
+    SbWinFullscreenIo io = make_fs_io(f);
+    SbWinFsExit st;
+    SbWinFsStep step = sb_win_fs_exit_begin(&io, &st);
+    while (step == SB_WIN_FS_WAIT) {
+        fake_fs_wait(f);
+        step = sb_win_fs_exit_poll(&io, &st);
+    }
+    return step == SB_WIN_FS_LEFT;
+}
+
+static void test_minimum_size_keeps_the_side_of_the_tile(void) {
+    CGRect disp = CGRectMake(0, 0, 1440, 900);
+    CGRect vis = CGRectMake(0, 25, 1440, 805);
+    struct { CGRect dst; CGRect want; } cases[] = {
+        { CGRectMake(960, 25, 480, 805), CGRectMake(640, 25, 800, 805) },
+        { CGRectMake(0, 25, 480, 805), CGRectMake(0, 25, 800, 805) },
+        { CGRectMake(480, 25, 480, 805), CGRectMake(320, 25, 800, 805) },
+        { CGRectMake(720, 427, 720, 403), CGRectMake(640, 230, 800, 600) },
+        { CGRectMake(360, 125, 720, 605), CGRectMake(320, 125, 800, 605) },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        FakeWin f = { .frame = CGRectMake(100, 100, 900, 700), .min_size = CGSizeMake(800, 600) };
+        SbWinFrameIo io = make_io(&f);
+        assert(sb_win_apply_frame(&io, cases[i].dst, &disp, 1u, vis));
+        assert(CGRectEqualToRect(f.frame, cases[i].want));
+    }
+
+    // A window larger than the display starts at the top left, so its title bar stays in reach.
+    FakeWin big = { .frame = CGRectMake(100, 100, 1600, 1000), .min_size = CGSizeMake(1600, 1000) };
+    SbWinFrameIo io_big = make_io(&big);
+    assert(sb_win_apply_frame(&io_big, CGRectMake(720, 25, 720, 805), &disp, 1u, vis));
+    assert(CGPointEqualToPoint(big.frame.origin, vis.origin));
+
+    // A window with a fixed size still goes to its side, but a strict write puts it back.
+    FakeWin fixed = { .frame = CGRectMake(100, 100, 600, 500), .fail_set_size = true };
+    SbWinFrameIo io_fixed = make_io(&fixed);
+    assert(sb_win_apply_frame_mode(&io_fixed, CGRectMake(720, 25, 720, 805), &disp, 1u, vis, false));
+    assert(CGRectEqualToRect(fixed.frame, CGRectMake(840, 25, 600, 500)));
+
+    // A size step, as in Terminal, leaves a full-height tile at the top, also with a window gap.
+    CGFloat gaps[] = { 0.0, 24.0 };
+    for (size_t i = 0u; i < 2u; i++) {
+        FakeWin step = { .frame = CGRectMake(100, 100, 600, 400), .readback_drift = CGSizeMake(0, -9) };
+        SbWinFrameIo io_step = make_io(&step);
+        assert(sb_win_apply_frame(&io_step, CGRectMake(gaps[i], 25 + gaps[i], 700, 805 - 2 * gaps[i]), &disp, 1u, vis));
+        assert(CGPointEqualToPoint(step.frame.origin, CGPointMake(gaps[i], 25 + gaps[i])));
+    }
+
+    // A size that the app reports late, even after the follow-up write, never moves the window off its tile.
+    for (int lag = 1; lag <= 5; lag++) {
+        FakeWin late = { .frame = CGRectMake(100, 100, 900, 700), .size_lag = lag };
+        SbWinFrameIo io_late = make_io(&late);
+        CGRect right = CGRectMake(720, 25, 720, 805);
+        assert(sb_win_apply_frame(&io_late, right, &disp, 1u, vis));
+        assert(CGPointEqualToPoint(late.frame.origin, right.origin));
+    }
+
+    fixed.frame = CGRectMake(100, 100, 600, 500);
+    assert(!sb_win_apply_frame(&io_fixed, CGRectMake(720, 25, 720, 805), &disp, 1u, vis));
+    assert(CGRectEqualToRect(fixed.frame, CGRectMake(100, 100, 600, 500)));
+}
+
+static void test_leave_fullscreen_waits_for_the_animation(void) {
+    CGRect full = CGRectMake(0, 0, 1440, 900);
+    CGRect windowed = CGRectMake(200, 150, 800, 600);
+
+    FakeWin slow = { .frame = full, .windowed = windowed, .fullscreen = true, .exit_polls = 10 };
+    assert(leave_fullscreen(&slow));
+    assert(CGRectEqualToRect(slow.frame, windowed));
+
+    FakeWin same = { .frame = full, .windowed = full, .fullscreen = true };
+    assert(leave_fullscreen(&same));
+    assert(same.fs_waits > (int)SB_WIN_FS_POLL_MIN && same.fs_waits < (int)SB_WIN_FS_POLL_MAX);
+
+    FakeWin stuck = { .frame = full, .fullscreen = true, .fullscreen_sticks = true };
+    assert(!leave_fullscreen(&stuck));
+    assert(stuck.fs_waits == (int)SB_WIN_FS_POLL_MAX);
+
+    FakeWin plain = { .frame = windowed };
+    assert(leave_fullscreen(&plain));
+    assert(plain.fs_waits == 0);
 }
 
 int main(void) {
@@ -441,6 +561,8 @@ int main(void) {
     test_apply_maximize_to_right_half();
     test_apply_async_position_race_retries_once();
     test_apply_tolerance_and_eui_and_errors();
+    test_minimum_size_keeps_the_side_of_the_tile();
+    test_leave_fullscreen_waits_for_the_animation();
     test_apply_cross_display_duplicate_size();
     test_apply_partial_failure_reverts();
     printf("window_frame_write_test: PASSED\n");

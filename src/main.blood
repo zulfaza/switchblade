@@ -207,14 +207,14 @@ priv fn app_present(host: HostHandle, mut st: LauncherState, mut vs: LauncherVie
 priv fn app_hit_mode_row(st: LauncherState, px: f32, py: f32) -> Option<u64> {
     if snip_editor_open(st) || template_form_open(st) || root_has_staged_create_event(st) { return .None }
     match st.mode {
-        ViewMode.Emoji => if st.overlay.combo_ed.open { .None } else { hit_test_emoji_tile(px, py, st.scroll_y, st.catalog.emoji_hits.len(), emoji_draft_active(st)) }
+        ViewMode.Emoji => if st.overlay.combo_ed.open { .None } else { hit_test_emoji_tile(EmojiGrid { fav: 0, ..emoji_grid_for(st) }, px, py, st.scroll_y) }
         ViewMode.Clipboard => if st.overlay.paste_deck.open { .None } else { hit_test_clip_row(px, py, st.scroll_y, st.input.clip_indices.len()) }
         ViewMode.Schedule => hit_test_list_row(sched_viewport(st.live.schedule), px, py, st.scroll_y)
         ViewMode.Root => if st.overlay.dev_inspect.open { app_hit_dev_inspect_row(st, px, py) } else { hit_test_list_row(root_viewport(st), px, py, st.scroll_y) }
         ViewMode.Widgets => hit_test_widget_row(px, py, widget_row_count(st))
         ViewMode.Processes => hit_test_row(px, py, st.scroll_y, st.live.proc_indices.len())
         ViewMode.Audio => hit_test_list_row(audio_viewport(st.live.audio, st.query), px, py, st.scroll_y)
-        ViewMode.Snippets => hit_test_snip_row(px, py, st.scroll_y, st.catalog.snippet_indices.len())
+        ViewMode.Snippets => hit_test_snip_row(snippets_viewport(st), px, py, st.scroll_y)
         ViewMode.Quicklinks => if ql_picker_open(st) {
             hit_test_list_row(ql_picker_viewport(st.overlay.ql_editor.picker), px, py, st.scroll_y)
         } else if st.overlay.ql_editor.editing { .None }
@@ -233,6 +233,7 @@ priv fn app_hit_mode_row(st: LauncherState, px: f32, py: f32) -> Option<u64> {
         ViewMode.Bluetooth => hit_test_bluetooth_row(st.live.bt, st.query, px, py, st.scroll_y)
         ViewMode.MenuItems => hit_test_menu_item_row(px, py, st.scroll_y, st.live.menu_items.filtered.len())
         ViewMode.CalcHistory => hit_test_calc_history_row(px, py, st.scroll_y, st.calc_history.filtered.len())
+        ViewMode.Notes => hit_test_note_row(px, py, st.scroll_y, st.live.notes.list.hits.len())
         ViewMode.Contacts => hit_test_contact_row(px, py, st.scroll_y, st.live.contacts.filtered.len())
         ViewMode.Uninstall => uninstall_hit(st.live.uninstall, px, py, st.scroll_y)
         ViewMode.Plugin => hit_test_plugin_row(st.live.plugin, st.scroll_y, px, py)
@@ -510,6 +511,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
                 st.release_cmd()
             }
             if st.overlay.actions.recording() { app_recorder_mods(mut st, ev.mods) }
+            app_windows_mods(mut st, host, ev.mods)
         }
         HostEventKind.Up => if st.visible {
             let px = ev.a.to_f32() / 16.0
@@ -574,6 +576,11 @@ priv fn app_next_wait_ms(st: LauncherState, vs: LauncherViewState) -> u64 needs 
 /// Keep one owner of scan scheduling across the normal and resident dev loops.
 pub fn app_step_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, wait_ms: u64, mut ev_buf: [ui.HostEvent], mut clip_buf: [u8]) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
     app_pump_frame(host, mut st, mut vs, wait_ms, mut ev_buf, mut clip_buf)
+    app_notes_save_step(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+    if app_notes_scan_due(st) {
+        app_run_notes_scan(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+        if !st.should_quit && st.visible && st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+    }
     if app_file_scan_due(st) {
         app_run_file_scan(host, mut st, mut vs, mut ev_buf, mut clip_buf)
         if !st.should_quit && st.visible && st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
@@ -613,7 +620,7 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
     } else if app_wants_ax_watch(st) && app_sync_ax_trust(mut st, host, latest_t) && st.panel.ax_trusted {
         app_menu_items_on_focus(mut st, host, now_epoch_s())
     }
-    app_poll_snippet_candidate(mut st, host)
+    app_poll_snippet_candidate(mut st, mut vs, host, latest_t)
     app_sync_cmd_badges(mut st, latest_t)
     if !st.should_quit && st.visible && !st.panel.pending_show {
         app_recheck_focus(mut st, host, suppressed: host_should_suppress_blur(host), has_key_focus: host_panel_has_key_focus(host))
@@ -628,8 +635,9 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
     app_tick_clocks(mut st, host, now_epoch_s(), latest_t)
     app_hyperkey_tick(mut st, host, latest_t)
     app_gif_tick(mut st)
-    app_notes_tick(mut st, host, latest_t)
     app_quit_tick(mut st, mut vs, host, latest_t)
+    app_win_layout_run_tick(mut st, host, latest_t)
+    app_windows_quit_tick(mut st, host, latest_t)
     app_speedtest_tick(mut st, latest_t)
     app_plugin_tick(mut st, host, latest_t)
     weather_suggest_tick(mut st, host, latest_t)
@@ -658,11 +666,12 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
 }
 
 /// Release application resources; a schema reset retains the native panel and control socket.
-pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewState, close_host: bool) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Fs, std.sys.Clock } {
-    app_notes_shutdown(mut st, host, std.sys.Clock.now())
+pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewState, close_host: bool) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    app_notes_shutdown(host, mut st, vs)
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
     app_dev_session_flush(mut st, vs, host)
     app_watch_stop(mut st, host)
+    app_save_panel_positions(mut st, host)
     if close_host && st.rt.ctl_started { host_ctl_stop(host) }
     app_oc_shutdown(mut st, host)
     if st.chat.session_created && !ChatState.is_adopted(st.chat) {
@@ -670,7 +679,7 @@ pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewSta
         app_oc_delete(mut st, host, sid)
     }
     app_system_shutdown(mut st)
-    if close_host { host_close(host) }
+    if close_host { host_close(host) } else { host_set_plugin_menu_bar(host, 0, "") }
 }
 
 priv fn app_boot_and_run(host: HostHandle, args: Vec<str>, options: CliOptions) -> u8 needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
@@ -742,7 +751,7 @@ priv fn app_main(args: Vec<str>) -> u8 needs { AppServices, ui.WindowHost, switc
             let sock = ctl_resolve_daemon_socket(sub_home, opts.socket_path, SessionFlags { demo: false, headless: false }, std.sys.Process.pid())
             if sock.len() > 0 {
                 let op = if opts.start_hidden { "status" } else { "show" }
-                if host_ctl_call(sock, ctl_op_req_json(op)) is .Some {
+                if host_ctl_call(sock, ctl_op_req_json(op)) is CtlCall.Reply { .. } {
                     return 0
                 }
             }

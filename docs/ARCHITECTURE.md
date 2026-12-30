@@ -34,7 +34,7 @@ edits do not invalidate main batches.
 | Control and updates | `src/control/`, `src/updater/` | Control socket commands, `config`/`import`/`ai-model` handlers, `switchblade://` deep links, stdio MCP JSON-RPC, release protocol, and updater |
 | Effect boundary | `src/host/` | `app_services.blood` (`AppServices`, `AppLive`, `AppDemo`) composing 20 desktop services (`Http`, `Clipboard`, `Windows`, `Apps`, `Store`, `Notify`, `TextMeasure`, `Shell`, `Input`, `Calendar`, `Contacts`, `Tabs`, `Devices`, `System`, `Lookup`, `Extensions`, `Updater`, `Panel`, `ControlSocket`, `Notes`) plus `plugin.host.Entropy`, alongside `*_service.blood` and `host_*.blood` wrappers |
 | Tests and simulation | `src/**/*_tests.blood`, `src/simulation/` | Unit tests per area; `main_tests.blood` pins CLI parsing; `abi_tests.blood` pins the C/Metal ABI and event/menu codes; `abi_native_tests.blood` compiles and runs the macOS security harness; `src/simulation/` holds `AppTest` and end-to-end simulation suites |
-| Repo tools | `tools/*.blood` | Standalone zero-FFI Blood scripts (`gen_icons`, `bench_check`, `feedback`, `dev_watch`, `snap_sheet`, `hot_dev`, `hot_proof`, `hot_runner`), invoked with `blood run`. `tools/web/` compiles the launcher to WebAssembly for the website |
+| Repo tools | `tools/*.blood` | Standalone zero-FFI Blood scripts (`gen_icons`, `gen_emoji_keywords`, `bench_check`, `feedback`, `dev_watch`, `snap_sheet`, `hot_dev`, `hot_proof`, `hot_runner`), invoked with `blood run`. `tools/web/` compiles the launcher to WebAssembly for the website |
 
 `LauncherState` (`src/main.blood`) keeps its core spine fields (platform, index, mode, query,
 selection, rows, scroll) and groups the rest into six domain sub-states defined in
@@ -111,8 +111,8 @@ Sandboxed `schema = 2` plugins run inside the launcher with no JIT and no WebVie
   (decode, validate, fuel-metered execution, SIMD, linear memory).
 - `plugins/` (outside `workspace.blood`): `plugins/wasm/` (package `plugin.wasm`, guest-side
   `plugin.wasm.Live` layer bridging `std.sys.Random`, `std.sys.Clock`, `std.Log`, and `plugin.*`
-  services over the four `env` imports) plus four example plugins (`coin-flip`, `uuid`, `hackernews`,
-  `github`). `scripts/build-plugin.sh` stages `libs/plugin`, `plugins/wasm`, the guest, and a
+  services over the four `env` imports) plus five example plugins (`coin-flip`, `uuid`, `hackernews`,
+  `github`, `next-event`). `scripts/build-plugin.sh` stages `libs/plugin`, `plugins/wasm`, the guest, and a
   generated entry shim into a temporary workspace and compiles `wasm32-unknown-unknown`.
 
 ### Desktop OS host (`libs/switchblade_host/`)

@@ -1,7 +1,6 @@
 // Switchblade macOS panel lifecycle, screen placement, headless stepper & transient pasteboard transaction
 // (libs/switchblade_host/mac/desktop_mac.m).
 #include "desktop_internal.h"
-#include "panel_placement.h"
 #include "launcher_import.h"
 #include "import_review.h"
 #include <crt_externs.h>
@@ -44,6 +43,9 @@ void switchblade_desktop_notify_b(uint64_t host, int32_t menu_a, int32_t b) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || desktop_current() != d || d->headless) return;
     desktop_post_menu(d, menu_a, b);
+    if (menu_a == SWITCHBLADE_MENU_CALENDAR_READ_DONE && gui2_sys_schedule_perm_take_refocus()) {
+        desktop_reassert_key(d, false);
+    }
 }
 
 void desktop_yield_window_for_system_ui(void) {
@@ -92,26 +94,6 @@ static void desktop_schedule_focus_check(SwitchbladeDesktop *d) {
         if (!cur || cur->headless || !atomic_load(&cur->visible) || cur->focus_check_gen != gen) return;
         desktop_post_menu(cur, SWITCHBLADE_MENU_FOCUS_CHECK, 0);
     });
-}
-
-void desktop_position_panel_on_active_screen(SwitchbladeDesktop *d) {
-    NSWindow *win = desktop_window(d);
-    if (!win) return;
-    NSPoint mouse = [NSEvent mouseLocation];
-    NSScreen *target = [NSScreen mainScreen];
-    for (NSScreen *scr in [NSScreen screens]) {
-        if (NSPointInRect(mouse, scr.frame)) {
-            target = scr;
-            break;
-        }
-    }
-    if (!target) return;
-    NSRect frame = panel_placement(target.visibleFrame, NSMakeSize(d->w_pt, d->h_pt),
-                                   blood_ui_ui_scale(d->host), win.frame, &d->automatic_frame);
-    blood_ui_set_logical_size(d->host, d->w_pt, d->h_pt);
-    [win setFrame:frame display:NO];
-    CGFloat sc = win.backingScaleFactor;
-    if (sc >= 1.0) d->scale = (float)sc;
 }
 
 // ============================================================================
@@ -173,6 +155,8 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
         win.animationBehavior = NSWindowAnimationBehaviorNone;
         win.movableByWindowBackground = NO;
         desktop_position_panel_on_active_screen(d);
+        desktop_ascii_attach(win);
+        desktop_watch_panel_moves(d, win);
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         d->screen_obs = [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification
@@ -200,13 +184,7 @@ uint64_t switchblade_mac_attach_panel(uint64_t host, uint64_t corner_radius_q4, 
             }
         }];
         NSNotificationCenter *wsnc = NSWorkspace.sharedWorkspace.notificationCenter;
-        d->ws_wake_obs = [wsnc addObserverForName:NSWorkspaceDidWakeNotification
-                                           object:nil
-                                            queue:[NSOperationQueue mainQueue]
-                                       usingBlock:^(NSNotification * _Nonnull note) {
-            (void)note;
-            if (desktop_current() == d) switchblade_desktop_notify_host(d->host, SWITCHBLADE_MENU_SYSTEM_WAKE);
-        }];
+        desktop_observe_power(d);
         d->ws_app_obs = [wsnc addObserverForName:NSWorkspaceDidActivateApplicationNotification
                                           object:nil
                                            queue:[NSOperationQueue mainQueue]
@@ -384,10 +362,12 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
         switchblade_url_detach(host);
         @autoreleasepool {
             (void)switchblade_mac_set_menu_bar_visible(host, 0uLL);
+            desktop_ascii_detach();
+            desktop_unwatch_panel_moves();
             NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
             if (d->screen_obs) { [nc removeObserver:d->screen_obs]; d->screen_obs = nil; }
             if (d->key_obs) { [nc removeObserver:d->key_obs]; d->key_obs = nil; }
-            if (d->ws_wake_obs) { [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:d->ws_wake_obs]; d->ws_wake_obs = nil; }
+            desktop_unobserve_power(d);
             if (d->ws_app_obs) { [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:d->ws_app_obs]; d->ws_app_obs = nil; }
             if (d->appearance_obs) { [[NSDistributedNotificationCenter defaultCenter] removeObserver:d->appearance_obs]; d->appearance_obs = nil; }
         }

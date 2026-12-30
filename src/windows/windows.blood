@@ -36,15 +36,46 @@ pub struct OpenWindow {
     pub mru_rank: u64 = 0
 }
 
+/// Which held keys switch to the selected window on release.
+@derive(Eq, Copy)
+pub enum WinHold {
+    None,
+    /// ⌘Tab on macOS or Alt+Tab on Windows, watched by the native hook.
+    AppSwitcher,
+    /// A custom shortcut that stepped the open list; `mods` are its modifiers.
+    Shortcut { mods: u32 },
+}
+
+/// When the next background window scan starts. A new one starts only after the last one ends.
+@derive(Eq, Copy)
+pub enum WinScanWait {
+    Due { at_ns: u64 },
+    Reading,
+}
+
+/// The next time to act on `wait`, at `limit_ns` at the latest.
+@budget(max_heap_allocs: 0)
+priv fn win_scan_due(wait: WinScanWait, limit_ns: u64) -> u64 {
+    match wait { .Due { at_ns } => std.num.min(at_ns, limit_ns), .Reading => limit_ns }
+}
+
+pub struct WinQuitWait {
+    pub pid: u64
+    pub app: str
+    pub bundle: str
+    pub limit_ns: u64
+}
+
 pub struct WindowsState {
     pub status: WindowsStatus = WindowsStatus.Idle
     pub items: Vec<OpenWindow> = []
     pub filtered: Vec<u64> = []
     pub selected: u64 = 0
     pub last_fetched_s: i64 = 0
-    /// True while the user is holding Cmd (macOS) or Alt (Windows) during an opt-in app-switcher
-    /// gesture: releasing it focuses the selected window and hides the panel unless pinned open.
-    pub cmd_tab_hold: bool = false
+    pub hold: WinHold = .None
+    /// Apps asked to quit that still run.
+    pub quitting: Vec<WinQuitWait> = []
+    pub quit_scan: WinScanWait = .Reading
     /// When non-zero, filters to windows belonging to this process (Cmd+` same-app switcher).
     pub same_app_pid: u64 = 0
     /// Deferred selection step for an ultra-fast Cmd+Tab before the first enumeration lands.
@@ -224,7 +255,7 @@ pub fn WindowsState.remove_window(mut w: WindowsState, wid: u64, pid: u64) {
     windows_drop_matching(mut w, wid, pid, false)
 }
 
-/// Optimistically remove every window belonging to a quit application.
+/// Remove every window of an application that quit.
 pub fn WindowsState.remove_app(mut w: WindowsState, pid: u64) {
     windows_drop_matching(mut w, 0, pid, true)
 }
@@ -236,6 +267,17 @@ pub fn WindowsState.toggle_minimized(mut w: WindowsState, wid: u64, pid: u64) {
             w.items[i].minimized = !w.items[i].minimized
             if w.items[i].minimized { w.items[i].on_screen = false } else { w.items[i].on_screen = true }
             break ()
+        }
+    }
+}
+
+/// Optimistically hide or show every window of an application.
+pub fn WindowsState.toggle_hidden(mut w: WindowsState, pid: u64) {
+    for i: u64 in 0..w.items.len() {
+        if w.items[i].pid == pid {
+            let hidden = !w.items[i].hidden_app
+            w.items[i].hidden_app = hidden
+            w.items[i].on_screen = !hidden && !w.items[i].minimized
         }
     }
 }

@@ -74,6 +74,7 @@ To report a bug or suggest a feature, [open an issue](https://github.com/anomaly
 ## Docs
 
 - [Deep links](docs/DEEP-LINKS.md)
+- [Notes](docs/NOTES.md)
 - [Extensions](docs/EXTENSIONS.md)
 - [WebAssembly plugins](docs/PLUGINS.md)
 - [Moving from Raycast or Alfred](docs/MIGRATING-FROM-RAYCAST.md)
@@ -82,4 +83,5 @@ To report a bug or suggest a feature, [open an issue](https://github.com/anomaly
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The emoji keywords in other languages come from Unicode CLDR, under the
+[Unicode License](src/emoji/UNICODE-LICENSE).
