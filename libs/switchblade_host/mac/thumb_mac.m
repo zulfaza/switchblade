@@ -504,9 +504,7 @@ void switchblade_thumbs_sync(SwitchbladeThumbCache *tc) {
         bool have = false;
         pthread_mutex_lock(&tc->mu);
         if (tc->ready_count > 0) {
-            rt = tc->ready[--tc->ready_count];
-            tc->ready[tc->ready_count].rgba = NULL;
-            clear_inflight_locked(tc, rt.key);
+            rt = take_ready_locked(tc, 0u);
             have = true;
         }
         pthread_mutex_unlock(&tc->mu);
@@ -715,7 +713,7 @@ uint64_t switchblade_thumbs_resolve(
 }
 
 void switchblade_thumbs_trim_hidden(SwitchbladeThumbCache *tc) {
-    if (tc) release_slots_over(tc, THUMB_KEEP_HIDDEN_BYTES);
+    if (tc) release_images_over(tc, THUMB_KEEP_HIDDEN_BYTES);
 }
 
 uint64_t switchblade_thumbs_evict(SwitchbladeThumbCache *tc, const uint8_t *path, uint64_t path_len) {
