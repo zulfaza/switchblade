@@ -1,0 +1,123 @@
+/// `switchblade ext` and the running app: the CLI writes the files, and the app reloads or drops the
+/// extension at once. Preferences go through the app, which holds live copies of the secret store.
+namespace switchblade
+
+/// The data directory and the control socket that one `switchblade ext` call works on.
+priv struct ExtCliTarget {
+    home: str
+    /// `--socket`, or empty for the default socket.
+    sock: str
+}
+
+/// What the running app did with a request.
+@derive(Eq)
+priv enum ExtLiveReply {
+    NotRunning,
+    Done,
+    Refused { message: str },
+}
+
+priv fn ctl_ext_req_json(op: str, slug: str) -> str {
+    "{\"op\":${jstr(op)},\"slug\":${jstr(slug)}}"
+}
+
+/// The request that saves (`.Some`) or resets (`.None`) one preference; an empty `name` resets all.
+priv fn ctl_ext_prefs_req_json(slug: str, name: str, value: Option<str>) -> str {
+    let action = if value is .Some { "set" } else { "reset" }
+    let tail = match value {
+        .Some(v) => ",\"value\":${jstr(v)}"
+        .None => ""
+    }
+    "{\"op\":\"ext.prefs\",\"slug\":${jstr(slug)},\"action\":\"$action\",\"name\":${jstr(name)}$tail}"
+}
+
+priv fn ext_live_reply(resp: str) -> ExtLiveReply {
+    if ctl_response_is_ok(resp) { return .Done }
+    let reply = json_parse(resp) ?? return .Refused { message: "unreadable reply" }
+    .Refused { message: json_str(reply, "error") }
+}
+
+priv fn ext_live_call(target: ExtCliTarget, req_json: str) -> ExtLiveReply needs { ControlSocket, std.sys.Env } {
+    let sock = if target.sock.len() > 0 { target.sock.clone() } else { ctl_socket_path(target.home) }
+    match host_ctl_call(sock, req_json) {
+        .Some(resp) => ext_live_reply(resp)
+        .None => if target.sock.len() > 0 { .Refused { message: "failed to connect to control socket: $sock" } } else { .NotRunning }
+    }
+}
+
+/// Close every instance of `slug`. An open view goes back to Root.
+priv fn app_plugin_close_slug(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, slug: str) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin.slug == slug {
+        let shown = st.mode is ViewMode.Plugin
+        app_plugin_close(mut st, host)
+        st.live.plugin = PluginState {}
+        if shown { app_back_to_root(mut st, mut vs, host) }
+    }
+    app_plugin_restart_background(mut st, host, slug)
+}
+
+/// Handle `ext.reload`, `ext.removed` and `ext.prefs` in the running app.
+priv fn ctl_ext_dispatch_live(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    op: ControlOp,
+    req: std.json.Value,
+    now_ns: u64,
+) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let slug = json_trimmed(req, "slug")
+    if !ext_slug_valid(slug) { return ctl_err_json("slug is not valid") }
+    if !st.is_live() { return ctl_err_json("extensions do not change in demo") }
+    if op is ControlOp.ExtPrefs { return ctl_ext_prefs_live(mut st, mut vs, host, slug, req, now_ns) }
+    app_plugin_close_slug(mut st, mut vs, host, slug)
+    app_plugin_menu_bar_clear(mut st, host, slug)
+    app_reload_extensions(mut st, host)
+    if op is ControlOp.ExtRemoved && OverrideStore.forget_ext(mut st.overrides, slug)
+        && !host_write_config_text(st.home, "overrides.tsv", OverrideStore.encode_tsv(st.overrides)) {
+        return ctl_err_json("could not save the switches")
+    }
+    app_plugin_sync_background(mut st, host, now_epoch_s())
+    app_refresh_catalog_targets(mut st, host, now_ns)
+    st.dirty = true
+    ctl_ok_json("{\"slug\":${jstr(slug)}}")
+}
+
+priv fn ctl_ext_prefs_live(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    slug: str,
+    req: std.json.Value,
+    now_ns: u64,
+) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.catalog.exts.find_pack(slug) is .None { app_reload_extensions(mut st, host) }
+    let pack = st.catalog.exts.find_pack(slug) ?? return ctl_err_json("extension '$slug' is not installed")
+    let name = json_str(req, "name")
+    let cmd: ExtPrefsCmd = match json_str(req, "action") {
+        "set" => .Set { name, value: .Some(json_str(req, "value")) }
+        "reset" => .Reset { name }
+        _ => return ctl_err_json("action must be set or reset")
+    }
+    let changes = match ext_prefs_changes(pack.prefs, slug, cmd) {
+        .Ok(changes) => changes
+        .Err(message) => return ctl_err_json(message)
+    }
+    if plugin_save_prefs(st.home, slug, changes) is .Err(message) { return ctl_err_json(message) }
+    let secrets = plugin_load_kv(plugin_secrets_path(st.home, slug))
+    if !secrets.is_corrupt() { plugin_sync_live_kv(mut st, slug, 0, secrets, true) }
+    app_plugin_restart_background(mut st, host, slug)
+    app_plugin_restart_view(mut st, mut vs, host, slug, now_ns)
+    st.dirty = true
+    ctl_ok_json("{\"slug\":${jstr(slug)},\"changed\":${changes.len()}}")
+}
+
+/// Drop the switches of a removed extension while no app runs.
+priv fn ctl_ext_forget_offline(home: str, slug: str) -> Result<(), str> needs { Store, std.sys.Fs } {
+    let fd = try { ctl_lock_offline_config(home, "overrides.tsv")? } catch {
+        std.sys.IoError { .. } => return .Err("failed to lock overrides")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (expected, ov) = ctl_config_read_overrides(home)?
+    if !OverrideStore.forget_ext(mut ov, slug) { return .Ok(()) }
+    if save_config_if_unchanged(home, "overrides.tsv", expected, OverrideStore.encode_tsv(ov)) { .Ok(()) } else { .Err("failed to save overrides") }
+}
