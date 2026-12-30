@@ -1,0 +1,132 @@
+/// The SVGL catalog: its JSON format and search.
+namespace svgl
+
+priv const MAX_JSON_DEPTH: u64 = 16
+
+/// An image with one file, or with one file for each theme.
+pub struct Artwork {
+    pub light: str
+    pub dark: str
+}
+
+pub struct Logo {
+    pub id: str
+    pub title: str
+    /// The lowercase title, for the search.
+    pub key: str
+    pub categories: Vec<str>
+    pub route: Artwork
+    pub wordmark: Option<Artwork>
+    pub website: str
+    pub brand: str
+}
+
+priv fn json_get(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    (try value.get(key)).ok()
+}
+
+priv fn json_str(value: std.json.Value, key: str) -> str {
+    match json_get(value, key) {
+        .Some(std.json.Value.Str { value: text }) => text.clone(),
+        _ => "",
+    }
+}
+
+priv fn json_artwork(value: std.json.Value, key: str) -> Option<Artwork> {
+    match json_get(value, key) {
+        .Some(std.json.Value.Str { value: url }) => .Some(Artwork { light: url.clone(), dark: url.clone() }),
+        .Some(themes) => {
+            let art = Artwork { light: json_str(themes, "light"), dark: json_str(themes, "dark") }
+            if art.light.is_empty() || art.dark.is_empty() { .None } else { .Some(art) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn json_categories(value: std.json.Value) -> Vec<str> {
+    match json_get(value, "category") {
+        .Some(std.json.Value.Str { value: name }) => [name.clone()],
+        .Some(std.json.Value.List { items }) => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                if items[i] is std.json.Value.Str { value: name } { out.push(name.clone()) }
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+priv fn logo_from(entry: std.json.Value) -> Option<Logo> {
+    let title = std.text.trim(json_str(entry, "title"))
+    let route = json_artwork(entry, "route") ?? return .None
+    if title.is_empty() { return .None }
+    .Some(Logo {
+        id: route.light.clone(),
+        key: std.text.lower(title),
+        title,
+        categories: json_categories(entry),
+        route,
+        wordmark: json_artwork(entry, "wordmark"),
+        website: json_str(entry, "url"),
+        brand: json_str(entry, "brandUrl"),
+    })
+}
+
+/// The range of the next `{…}` in `body` from `from`, or `.None` when no complete object is left.
+priv fn next_object(body: Vec<u8>, from: u64) -> Option<(u64, u64)> {
+    let start = from
+    while start < body.len() && body[start] != '{' { start += 1 }
+    let depth: u64 = 0
+    let in_string = false
+    let at = start
+    while at < body.len() {
+        let byte = body[at]
+        if in_string {
+            if byte == '\\' { at += 1 } else if byte == '"' { in_string = false }
+        } else if byte == '"' {
+            in_string = true
+        } else if byte == '{' {
+            depth += 1
+        } else if byte == '}' {
+            depth -= 1
+            if depth == 0 { return .Some((start, at + 1)) }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// The indexes of at most `limit` logos for `query`: titles that start with it, titles that contain
+/// it, then categories that start with it.
+priv fn search_logos(logos: Vec<Logo>, query: str, limit: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let inside: Vec<u64> = []
+    let by_category: Vec<u64> = []
+    for i in 0..logos.len() {
+        if logos[i].key.starts_with(query) {
+            found.push(i)
+        } else if logos[i].key.contains(query) {
+            inside.push(i)
+        } else if logos[i].categories.any(|name: str| -> bool { std.text.ascii_lower_str(name).starts_with(query) }) {
+            by_category.push(i)
+        }
+    }
+    for i in inside { found.push(i) }
+    for i in by_category { found.push(i) }
+    if found.len() > limit { found.slice(0, limit) } else { found }
+}
+
+/// The name of the logo in the shadcn/ui registry.
+priv fn registry_name(title: str) -> str {
+    let out: str = ""
+    for c in std.text.chars(std.text.lower(title)) {
+        let base = match std.text.decompose(c) { .Some(.Single(first)) | .Some(.Pair(first, _)) => first, .None => c }
+        if base < 128 && (std.text.is_ascii_alpha(base.to_u8()) || std.text.is_ascii_digit(base.to_u8())) {
+            std.text.push_char(mut out, base)
+        } else if !out.is_empty() && !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    if out.ends_with("-") { out[0..(out.len() - 1)].clone() } else { out }
+}
