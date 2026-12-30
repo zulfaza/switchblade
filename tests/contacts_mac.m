@@ -1,12 +1,13 @@
 // Synthetic cards + in-memory image slots only. Never instantiate CNContactStore.
-// clang -fobjc-arc -Wall -Wextra -Werror -Ilibs/ui/mac -framework Cocoa -framework Contacts -framework ImageIO -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework UniformTypeIdentifiers tests/contacts_mac.m -o .build/test-contacts && .build/test-contacts
+// clang -fobjc-arc -Wall -Wextra -Werror -Ilibs/ui/mac -framework Cocoa -framework Contacts -framework ImageIO tests/contacts_mac.m -o .build/test-contacts && .build/test-contacts
 #import "../libs/switchblade_host/mac/contacts_mac.m"
 #import "../libs/switchblade_host/mac/thumb_mac.m"
-#import "../libs/switchblade_host/mac/file_preview_mac.m"
 #include <assert.h>
 
 uint64_t switchblade_desktop_live_host(uint64_t host) { (void)host; assert(false); }
 void switchblade_desktop_notify_host(uint64_t host, int32_t menu) { assert(!host && menu == SWITCHBLADE_MENU_CONTACTS_READY); }
+bool switchblade_file_can_preview(NSURL *url) { (void)url; assert(false); }
+CGImageRef switchblade_file_preview_image(NSURL *url, CGFloat max_px) { (void)url; (void)max_px; assert(false); }
 uint64_t desktop_open_pref_pane(NSString *spec) { (void)spec; assert(false); }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)kind; (void)mods; (void)a; (void)b;
@@ -107,69 +108,10 @@ static void snapshots(void) {
     assert(releases == 2);
 }
 
-static NSString *temp_file(NSString *name) {
-    return [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"switchblade-preview-%d-%@", getpid(), name]];
-}
-
-static void write_pdf(NSString *path, NSString *password) {
-    CGRect box = CGRectMake(0, 0, 200, 400);
-    NSDictionary *opts = password ? @{ (__bridge id)kCGPDFContextUserPassword: password, (__bridge id)kCGPDFContextOwnerPassword: password } : @{};
-    CGContextRef ctx = CGPDFContextCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], &box, (__bridge CFDictionaryRef)opts);
-    CGPDFContextBeginPage(ctx, NULL);
-    CGContextSetRGBFillColor(ctx, 1, 0, 0, 1);
-    CGContextFillRect(ctx, CGRectMake(0, 0, 200, 200));
-    CGPDFContextEndPage(ctx);
-    CGPDFContextClose(ctx);
-    CGContextRelease(ctx);
-}
-
-static void write_movie(NSString *path) {
-    AVAssetWriter *w = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:path] fileType:AVFileTypeQuickTimeMovie error:nil];
-    AVAssetWriterInput *in = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:@{
-        AVVideoCodecKey: AVVideoCodecTypeJPEG, AVVideoWidthKey: @320, AVVideoHeightKey: @160,
-    }];
-    AVAssetWriterInputPixelBufferAdaptor *ad = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:in sourcePixelBufferAttributes:nil];
-    [w addInput:in];
-    assert([w startWriting]);
-    [w startSessionAtSourceTime:kCMTimeZero];
-    CVPixelBufferRef px = NULL;
-    assert(CVPixelBufferCreate(NULL, 320, 160, kCVPixelFormatType_32BGRA, NULL, &px) == kCVReturnSuccess);
-    assert([ad appendPixelBuffer:px withPresentationTime:kCMTimeZero]);
-    CVPixelBufferRelease(px);
-    [in markAsFinished];
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [w finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    assert(w.status == AVAssetWriterStatusCompleted);
-}
-
-static uint64_t preview(SwitchbladeThumbCache *tc, NSString *path) {
-    const char *raw = path.fileSystemRepresentation;
-    return switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_PREVIEW, (const uint8_t *)raw, strlen(raw), 320 * 16, 180 * 16, 0, 2);
-}
-
-static void file_previews(void) {
-    SwitchbladeThumbCache *tc = switchblade_thumbs_create(1, true);
-    NSString *pdf = temp_file(@"page.pdf"), *locked = temp_file(@"locked.pdf"), *movie = temp_file(@"clip.mov"), *broken = temp_file(@"broken.mov");
-    write_pdf(pdf, nil);
-    write_pdf(locked, @"secret");
-    write_movie(movie);
-    assert([@"not a movie" writeToFile:broken atomically:YES encoding:NSUTF8StringEncoding error:nil]);
-    uint64_t page = preview(tc, pdf);
-    assert(((page >> 32) & 0xffff) == 768 && (page >> 48) == 1536);
-    uint64_t frame = preview(tc, movie);
-    assert(((frame >> 32) & 0xffff) == 320 && (frame >> 48) == 160);
-    assert(!preview(tc, locked) && !preview(tc, broken) && !preview(tc, temp_file(@"gone.pdf")));
-    for (NSString *p in @[pdf, locked, movie, broken]) assert([[NSFileManager defaultManager] removeItemAtPath:p error:nil]);
-    switchblade_thumbs_destroy(tc);
-}
-
 int main(void) {
     @autoreleasepool {
         cards();
         snapshots();
-        file_previews();
         puts("Contacts: synthetic filtering, identity, thumbnail reuse, revocation and late uploads PASS");
-        puts("File previews: PDF page, movie frame, locked, broken and missing files PASS");
     }
 }

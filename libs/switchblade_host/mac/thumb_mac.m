@@ -300,8 +300,6 @@ static uint8_t *raster_favicon_straight_rgba(NSData *data, uint16_t pw, uint16_t
     return rgba;
 }
 
-#define THUMB_PREVIEW_MAX_PX 1536
-
 static CGImageRef decode_thumb_image(uint64_t kind, const uint8_t *bytes, size_t len, uint16_t req_pw, float scale) {
     CGImageSourceRef src;
     if (kind == SWITCHBLADE_THUMB_CONTACT) {
@@ -310,7 +308,7 @@ static CGImageRef decode_thumb_image(uint64_t kind, const uint8_t *bytes, size_t
         NSURL *url = CFBridgingRelease(CFURLCreateFromFileSystemRepresentation(NULL, bytes, (CFIndex)len, false));
         if (!url) return NULL;
         if (kind == SWITCHBLADE_THUMB_PREVIEW) {
-            if (!switchblade_file_is_local(url.fileSystemRepresentation)) return NULL;
+            if (!switchblade_file_can_preview(url)) return NULL;
             CGImageRef page = switchblade_file_preview_image(url, THUMB_PREVIEW_MAX_PX);
             if (page) return page;
         }
@@ -480,6 +478,7 @@ SwitchbladeThumbCache *switchblade_thumbs_create(uint64_t host, bool headless) {
     atomic_init(&tc->shutdown, false);
     pthread_mutex_init(&tc->mu, NULL);
     tc->q = g2_serial_queue("com.kitlangton.switchblade.thumbs", QOS_CLASS_USER_INITIATED);
+    tc->preview_q = g2_serial_queue("com.kitlangton.switchblade.previews", QOS_CLASS_USER_INITIATED);
     tc->favicon_grp = dispatch_group_create();
     if (!tc->no_network) {
         NSOperationQueue *oq = [[NSOperationQueue alloc] init];
@@ -698,7 +697,7 @@ uint64_t switchblade_thumbs_resolve(
             }
         });
     } else {
-        dispatch_async(tc->q, ^{
+        dispatch_async(kind == SWITCHBLADE_THUMB_PREVIEW ? tc->preview_q : tc->q, ^{
             @autoreleasepool {
                 if (atomic_load(&tc->shutdown)) return;
                 uint16_t out_w = 0, out_h = 0;
@@ -791,7 +790,8 @@ void switchblade_thumbs_destroy(SwitchbladeThumbCache *tc) {
     }
     if (tc->q) {
         dispatch_sync(tc->q, ^{});
-        tc->q = nil;
+        dispatch_sync(tc->preview_q, ^{});
+        tc->q = tc->preview_q = nil;
     }
     tc->favicon_grp = nil;
     (void)switchblade_thumbs_evict(tc, NULL, 0);
