@@ -79,30 +79,12 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             }
         }
     }
-    let t_idx0 = std.sys.Clock.now()
-    let cat = if early_quit {
-        CatalogIndex.new()
-    } else if options.synthetic_catalog {
-        CatalogIndex.synthetic()
-    } else if offscreen {
-        CatalogIndex.demo_for(platform)
-    } else {
-        host_scan_apps_catalog_for(home, user_home)
-    }
-    let t_apps1 = std.sys.Clock.now()
-    let apps_ms = (t_apps1 - t_idx0) / 1_000_000
-    // Snapshot after scan_apps so SWITCHBLADE_KNOWN_* populated by apps_win.c are visible.
-    let win_env = if platform.is_windows() && !offscreen && !early_quit { WinEnv.from_env() } else { WinEnv {} }
-    let custom_roots = host_resolve_custom_roots(options.custom_roots)
     let overrides_read = if offscreen { ConfigRead.Missing } else { host_read_config(home, "overrides.tsv") }
     let (overrides_raw, overrides_present): (str, u64) = match overrides_read {
         ConfigRead.Text { text } => { let n = text.len(); (text, n) }
         ConfigRead.Failed => ("", 1)
         ConfigRead.Missing => ("", 0)
     }
-    let emoji_combos = if offscreen { EmojiComboStore.starter() } else { load_emoji_combo_store(home) }
-    let emoji_favorites = if offscreen { EmojiFavoriteStore {} } else { load_emoji_favorite_store(home) }
-    let usage_raw = if offscreen || home.len() == 0 { "" } else { std.sys.Fs.read_text(host_data_path(home, "usage.tsv")) ?? "" }
     let personal_ai = offscreen && options.proof_settings_page == "personal-ai"
     let overrides = if offscreen {
         let base_ov = if options.synthetic_catalog { OverrideStore.synthetic_demo() } else { OverrideStore.with_demo_ext_toggles(OverrideStore.with_demo_aliases_for(OverrideStore.demo_for(platform), platform)) }
@@ -125,6 +107,31 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     } else {
         OverrideStore.decode_tsv(overrides_raw)
     }
+    let t_idx0 = std.sys.Clock.now()
+    let cat = if early_quit {
+        CatalogIndex.new()
+    } else if options.synthetic_catalog {
+        CatalogIndex.synthetic()
+    } else if offscreen {
+        CatalogIndex.demo_for(platform)
+    } else {
+        let _ = host_set_app_folders(app_folder_paths(overrides.app_folders, user_home))
+        host_scan_apps_catalog_for(home, user_home)
+    }
+    let t_apps1 = std.sys.Clock.now()
+    let apps_ms = (t_apps1 - t_idx0) / 1_000_000
+    // Snapshot after scan_apps so SWITCHBLADE_KNOWN_* populated by apps_win.c are visible.
+    let win_env = if platform.is_windows() && !offscreen && !early_quit { WinEnv.from_env() } else { WinEnv {} }
+    let custom_roots = host_resolve_custom_roots(options.custom_roots)
+    let emoji_combos = if offscreen { EmojiComboStore.starter() } else { load_emoji_combo_store(home) }
+    let emoji_favorites = if offscreen { EmojiFavoriteStore {} } else { load_emoji_favorite_store(home) }
+    let emojis = emoji_catalog_with_combos(emoji_combos)
+    let emoji_keywords = if offscreen { EmojiKeywordStore {} } else { EmojiKeywordStore.on_catalog(load_emoji_keyword_store(home), emojis) }
+    let emoji_tones = if offscreen { EmojiToneStore {} } else { EmojiToneStore.on_catalog(load_emoji_tone_store(home), emojis) }
+    emoji_catalog_set_keywords(mut emojis, emoji_keywords)
+    emoji_catalog_set_language(mut emojis, overrides.emoji_language)
+    emoji_catalog_set_tones(mut emojis, emoji_tones, EmojiTone.from_default(overrides.emoji_tone))
+    let usage_raw = if offscreen || home.len() == 0 { "" } else { std.sys.Fs.read_text(host_data_path(home, "usage.tsv")) ?? "" }
     let first_run = onboarding_first_run(FirstRunCheck {
         offscreen,
         dev_mode,
@@ -201,6 +208,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     host_sync_glass(host, glass, glass_slots)
     let knobs_open = if options.start_knobs && !options.headless { host_toggle_knobs(host, 1) } else { false }
     let upd_mode = if options.demo { UpdateRunMode.Demo } else if options.headless { UpdateRunMode.Headless } else { UpdateRunMode.Live }
+    let menu_search = overrides.menu_search.clone()
     let updater = if dev_mode { UpdateState.new_off() } else { app_init_updater(home, overrides, upd_mode, now_epoch_s(), std.sys.Clock.now()) }
     let dev_sess_mode = if !dev_mode { DevSessionMode.Off } else if options.headless && !options.headless_daemon { DevSessionMode.HeadlessOneshot } else { DevSessionMode.InteractiveDev }
     let dev_sess_path = resolve_dev_session_path(options.dev_session_path, home, dev_sess_mode)
@@ -245,7 +253,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             updater,
         },
         panel: PanelSessionState {
-            reduced_motion: if options.headless { false } else { host_should_reduce_motion() },
+            reduced_motion: !overrides.animations || (!options.headless && host_should_reduce_motion()),
             glass,
             glass_slots, system_dark,
             knobs_open,
@@ -260,15 +268,18 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             snippet_usage: if offscreen { SnippetUsage {} } else { load_snippet_usage(home) },
             cmds: builtin_commands_for(platform),
             panes: settings_panes_for(platform),
-            emojis: emoji_catalog_with_combos(emoji_combos),
+            emojis,
             emoji_combos,
             emoji_favorites,
+            emoji_keywords,
+            emoji_tones,
             quicklinks: if offscreen { demo_quicklinks() } else { merge_quicklinks_tsv(load_quicklinks_tsv_raw(home)) },
             snippets: if offscreen { SnippetStore.demo() } else { load_snippet_store(home) },
             scripts: if offscreen { ScriptCatalog.demo() } else { ScriptCatalog.load_from_dir(home) },
             exts: if offscreen || options.synthetic_catalog { ext_demo_registry(platform, personal_ai) } else { ExtRegistry.load_for(home, cat, platform) },
         },
         live: LiveWidgetsState {
+            menu_items: MenuItemsState { hidden_keys: menu_hidden_keys(menu_search), rules: menu_search },
             widgets_cfg,
             contacts: if offscreen && contacts_platform_supported(platform) { ContactsState.demo(now_epoch_s(), host_tz_offset_s()) } else { ContactsState.new() },
             oc_sessions: if options.demo { oc_demo_sessions(now_epoch_s()) } else { [] },
@@ -309,6 +320,8 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     app_sync_hotkey_cmds(mut st)
     app_system_boot_sync(mut st)
     app_audio_reload(mut st)
+    app_win_layouts_boot(mut st)
+    app_win_sizes_boot(mut st)
     st.dict.tab = options.initial_dict_tab
     app_enter_mode(mut st, mut vs, host, start_mode)
     if !offscreen && platform.is_windows() && hk_note == "Ctrl+Space (Alt+Space taken)" {
@@ -344,6 +357,9 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         st.panel.ax_trusted = !st.platform.is_macos() || host_ax_is_trusted()
         app_sync_snippet_expander(st, host)
         app_hyperkey_boot(mut st, host)
+        app_restore_panel_positions(mut st, host)
+        app_refresh_reduced_motion(mut st)
+        if st.overrides.ascii_keyboard { let _ = host_set_ascii_keyboard(host, true) }
         if st.overrides.cmd_tab_switcher {
             let _ = host_set_cmd_tab_switcher(host, true)
             let _ = host_windows_request(host)
@@ -478,6 +494,13 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             app_open_emoji_combo_editor(mut st, "🌍👨‍🚀🔫👨‍🚀")
         } else if options.proof_card == "combo-new" {
             app_open_emoji_combo_editor(mut st, "🦆🔪")
+        } else if st.mode is ViewMode.Emoji && options.proof_card == "emoji-keywords" {
+            app_set_query_plain(mut st, "party popper")
+            app_rebuild_emoji_rows(mut st, host, now_epoch_s())
+            app_edit_emoji_keywords(mut st)
+            app_emoji_combo_set_draft(mut st, "launch shipped", "")
+        } else if st.mode is ViewMode.Emoji && options.proof_card == "emoji-category" {
+            app_show_emoji_category(mut st, host, .Some(EmojiCategory.Food))
         } else if options.proof_card == "combo-offer" {
             app_set_query_plain(mut st, "🦆🔪")
             app_rebuild_emoji_rows(mut st, host, now_epoch_s())

@@ -162,6 +162,8 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 // The system switched between Dark and Light Mode: b is 1 for Dark, 0 for Light.
 #define SWITCHBLADE_MENU_APPEARANCE_CHANGED 334
 #define SWITCHBLADE_MENU_AUDIO_READY        335
+#define SWITCHBLADE_MENU_WINDOW_STUCK_FULLSCREEN 340
+#define SWITCHBLADE_MENU_WINDOW_FIXED       341
 #define SWITCHBLADE_MENU_CONTEXT_READY      401
 #define SWITCHBLADE_MENU_EMOJI_SEMANTIC_READY 411
 // A scheduled paste returns a ticket (>1). Event b is +ticket for dispatch or -ticket for cancellation.
@@ -204,6 +206,7 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_WIN_OP_CLOSE      2u
 #define SWITCHBLADE_WIN_OP_MINIMIZE   3u
 #define SWITCHBLADE_WIN_OP_QUIT       4u
+#define SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN 5u
 
 // Host-side system command operations for switchblade_mac_system_command.
 #define SWITCHBLADE_SYS_OP_KEEP_AWAKE_STATUS     1u
@@ -260,6 +263,9 @@ uint64_t switchblade_mac_should_suppress_blur(uint64_t host);
 uint64_t switchblade_mac_reassert_panel_key(uint64_t host);
 uint64_t switchblade_mac_start_drag(uint64_t host);
 uint64_t switchblade_mac_reset_panel_position(uint64_t host);
+uint64_t switchblade_mac_read_panel_positions(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_restore_panel_positions(uint64_t host, const uint8_t *rows, uint64_t len);
+uint64_t switchblade_mac_set_ascii_keyboard(uint64_t host, uint64_t on);
 uint64_t switchblade_mac_headless_step(uint64_t host);
 uint64_t switchblade_mac_sync_frame(uint64_t host);
 uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKnobs *knobs, uint64_t count);
@@ -272,6 +278,7 @@ uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len);
 uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slug_len, uint8_t *out, uint64_t out_cap);
 float    switchblade_mac_measure_text_active(const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight);
 uint64_t switchblade_mac_should_reduce_motion(void);
+uint64_t switchblade_mac_set_animations(uint64_t on);
 
 // Thumbnail, favicon & clipboard preview image slots (1..256 in libs/ui via blood_ui_image).
 uint64_t switchblade_mac_resolve_thumb(uint64_t host, uint64_t kind, const uint8_t *spec, uint64_t spec_len, uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli);
@@ -368,6 +375,7 @@ uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t ca
 uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_kill_process(uint64_t host, uint64_t pid, uint64_t force);
 uint64_t switchblade_mac_scan_apps(const uint8_t *cache_path, uint64_t cache_len, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_set_app_folders(const uint8_t *paths, uint64_t len);
 uint64_t switchblade_mac_running_apps(uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_watch_start(uint64_t host, const uint8_t *home, uint64_t home_len, const uint8_t *custom_root, uint64_t root_len, const uint8_t *cache_path, uint64_t cache_len);
 uint64_t switchblade_mac_watch_stop(uint64_t host);
@@ -440,6 +448,8 @@ uint64_t switchblade_mac_snippets_configure(uint64_t host, uint64_t trigger, uin
 uint64_t switchblade_mac_snippets_pending(uint64_t host);
 uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
+uint64_t switchblade_mac_snippets_hold(uint64_t host);
+uint64_t switchblade_mac_snippets_apply_held(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
 // Holds keys typed right after the summon hotkey (`key_code` + exactly `mods`, UI_MOD_* bits) until
 // the panel takes them; key_code >= 128 disarms. 1 while the event tap is live.
 uint64_t switchblade_mac_set_summon_keys(uint64_t host, uint64_t key_code, uint64_t mods);
@@ -453,7 +463,7 @@ uint64_t switchblade_mac_hyperkey_set(uint64_t host, uint64_t config, const uint
 // Baseline UserKeyMapping array as JSON; bytes written, zero on failure.
 uint64_t switchblade_mac_hyperkey_read_mapping(uint64_t host, uint8_t *buf, uint64_t cap);
 // Open Windows switcher: enumerate real windows (WINS_V1 TSV -> SWITCHBLADE_MENU_WINDOWS_READY) and focus/close/minimize/quit.
-uint64_t switchblade_mac_windows_request(uint64_t host);
+uint64_t switchblade_mac_windows_request(uint64_t host, uint64_t scan);
 uint64_t switchblade_mac_windows_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pid, uint64_t op);
 // Storage: a scan supersedes its predecessor, and an empty path cancels it.
@@ -475,7 +485,7 @@ uint64_t switchblade_mac_bluetooth_request(uint64_t host, uint64_t ask_perm);
 uint64_t switchblade_mac_bluetooth_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_bluetooth_action(uint64_t host, uint64_t addr48, uint64_t op);
 // Search Menu Items: resolve a target app and walk its menu bar into MENU_ITEMS_V1, then press a leaf.
-uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_menu_items_request(uint64_t host, uint64_t reuse, uint64_t prefetch, const uint8_t *rules, uint64_t rules_len, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_menu_items_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_menu_items_press(uint64_t host, uint64_t pid, const uint8_t *spec, uint64_t spec_len);
 

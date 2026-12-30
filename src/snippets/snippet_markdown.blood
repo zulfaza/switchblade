@@ -1,5 +1,5 @@
 /// Markdown snippets: the HTML and the plain text that one expanded snippet pastes. Every source line
-/// stays one line of the output, so the caret distance after `{cursor}` is the same in both.
+/// stays one line of the output. The caret moves back only when that takes as many steps in both.
 /// Inline: `**bold**`, `*italic*`, `~~strike~~`, `` `code` `` and `[text](url)`. Blocks: headings, lists,
 /// quotes, rules and fenced code. Everything else stays as written.
 namespace switchblade
@@ -9,13 +9,20 @@ namespace switchblade
 priv const SNIP_MD_LITERAL: str = "\u{FDD0}"
 priv const SNIP_MD_CARET: str = "\u{FDD1}"
 
+/// Where `{cursor}` was, as byte offsets into `plain` and `steps`.
+@derive(Copy)
+priv struct SnipMdCaret {
+    plain: u64
+    steps: u64
+}
+
 /// The rendered snippet. `steps` is the text that the caret crosses in a rich editor: `plain` without
 /// list markers and link addresses.
 priv struct SnipMdOut {
     html: std.bytes.Bytes
     plain: std.bytes.Bytes
     steps: std.bytes.Bytes
-    caret: Option<u64> = .None
+    caret: Option<SnipMdCaret> = .None
     open: Vec<SnipMdBlock> = []
 }
 
@@ -81,13 +88,17 @@ priv fn snip_md_render(source: str) -> SnippetExpanded {
         }
     }
     snip_md_blocks(mut out, [])
+    let caret = out.caret
+    let text = bytes_into_str(out.plain)
     let steps = bytes_into_str(out.steps)
-    let from = out.caret ?? steps.len()
-    SnippetExpanded {
-        text: bytes_into_str(out.plain),
-        cursor_back: if from < steps.len() { steps[from..steps.len()].grapheme_count() } else { 0 },
-        html: bytes_into_str(out.html),
-    }
+    let cursor_back = if caret is .Some(at) { snip_md_same_distance(text[at.plain..text.len()], steps[at.steps..steps.len()]) } else { 0 }
+    SnippetExpanded { text, cursor_back, html: bytes_into_str(out.html) }
+}
+
+/// The caret steps over `plain`, or 0 when a rich editor takes another number of steps over `rich`.
+priv fn snip_md_same_distance(plain: str, rich: str) -> u64 {
+    let n = plain.grapheme_count()
+    if n == rich.grapheme_count() { n } else { 0 }
 }
 
 priv fn snip_md_line(mut out: SnipMdOut, line: str, only: bool) {
@@ -271,13 +282,36 @@ priv fn snip_md_styled_with(line: str, i: u64, mark: str, style: SnipMdStyle) ->
 }
 
 priv fn snip_md_link(line: str, i: u64) -> Option<SnipMdSpan> {
-    let mid = snip_md_close(line, "](", i + 1) ?? return .None
-    let close = snip_md_close(line, ")", mid + 2) ?? return .None
+    let mid = snip_md_bracket(line, i, ']') ?? return .None
+    if mid + 1 >= line.len() || line.byte(mid + 1) != '(' { return .None }
+    let close = snip_md_bracket(line, mid + 1, ')') ?? return .None
     let url = std.text.trim(snip_md_unmarked(line[mid + 2..close].clone()))
     let low = std.text.lower(url)
     let safe = ["https://", "http://", "mailto:", "tel:"].any(|scheme: str| -> bool { low.starts_with(scheme) })
     if mid == i + 1 || !safe { return .None }
     .Some(SnipMdSpan.Link { inner: line[i + 1..mid].clone(), url, end: close + 1 })
+}
+
+/// The `close` that pairs with the bracket at `at`. Skips literal characters, escapes and code spans.
+priv fn snip_md_bracket(line: str, at: u64, close: u8) -> Option<u64> {
+    let open = line.byte(at)
+    let depth: u64 = 1
+    let i = at + 1
+    while i < line.len() {
+        if snip_md_at(line, i, SNIP_MD_LITERAL) {
+            i = i + SNIP_MD_LITERAL.len() + 1
+        } else if snip_md_escape_at(line, i) {
+            i = i + 2
+        } else if line.byte(i) == '`' && snip_md_close(line, "`", i + 1) is .Some(end) {
+            i = end + 1
+        } else {
+            if line.byte(i) == open { depth = depth + 1 }
+            if line.byte(i) == close { depth = depth - 1 }
+            if depth == 0 { return .Some(i) }
+            i = i + 1
+        }
+    }
+    .None
 }
 
 /// Where `mark` next closes a span at or after `from`. Skips literal characters, `**` when `mark` is
@@ -305,7 +339,7 @@ priv fn snip_md_close(line: str, mark: str, from: u64) -> Option<u64> {
 priv fn snip_md_text(mut out: SnipMdOut, text: str) {
     let parts = std.text.split(text, SNIP_MD_CARET)
     for k: u64 in 0..parts.len() {
-        if k > 0 && out.caret is .None { out.caret = .Some(out.steps.len()) }
+        if k > 0 && out.caret is .None { out.caret = .Some(SnipMdCaret { plain: out.plain.len(), steps: out.steps.len() }) }
         let shown = std.text.replace(parts[k], SNIP_MD_LITERAL, "")
         out.plain.push_str(shown)
         out.steps.push_str(shown)

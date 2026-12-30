@@ -246,7 +246,7 @@ test "snippet_encode_expander_tsv escapes control chars and skips empty or 1-byt
     let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";empty", name: "Empty Body", symbol: "", content: "" })
     let _ = SnippetStore.add(mut st, SnippetInput { keyword: "  ;t\\k  ", name: "Escaped", symbol: "", content: "line1\tcol2\nline2\r\npath\\dir" })
     let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";dt", name: "Date", symbol: "", content: "{date} {time}" })
-    let tsv = snippet_encode_expander_tsv(st)
+    let tsv = snippet_encode_expander_tsv(st, Platform.Windows)
     let lines = std.text.split(std.text.trim(tsv), "\n")
     assert lines.len() == 2
     let cols0 = std.text.split(lines[0], "\t")
@@ -255,7 +255,7 @@ test "snippet_encode_expander_tsv escapes control chars and skips empty or 1-byt
     assert tsv_unescape(cols0[1]) == "line1\tcol2\nline2\r\npath\\dir"
     let cols1 = std.text.split(lines[1], "\t")
     assert cols1.len() == 2 && tsv_unescape(cols1[0]) == ";dt" && tsv_unescape(cols1[1]) == "{date} {time}"
-    assert snippet_encode_expander_tsv(SnippetStore.new()) == ""
+    assert snippet_encode_expander_tsv(SnippetStore.new(), Platform.Windows) == ""
 }
 
 /// A ZWJ family emoji: 25 UTF-8 bytes, 11 UTF-16 units, one extended grapheme cluster.
@@ -363,8 +363,26 @@ test "nested snippets expand by name or keyword, stop at cycles and at five leve
         let _ = SnippetStore.add(mut deep, SnippetInput { keyword: "", name: "n$i", symbol: "", content: "$i{snippet:n${i + 1}}" })
     }
     assert SnippetStore.template(deep, deep.items[0]) == "012345{snippet:n6}"
-    let tsv = snippet_encode_expander_tsv(st)
+    let tsv = snippet_encode_expander_tsv(st, Platform.Windows)
     assert !tsv.contains(";mail") && tsv.contains(";a\tab{snippet:A}\n")
+}
+
+test "nested text stays bounded, and the editor says when a typed keyword cannot expand" {
+    let st = SnippetStore.new()
+    let big = std.text.repeat("x", 40_000)
+    let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";big", name: "Big", symbol: "", content: big.clone() })
+    let twice = SnippetStore.add(mut st, SnippetInput { keyword: ";two", name: "Two", symbol: "", content: "{snippet:Big}{snippet:Big}" })
+    let i = SnippetStore.index_of(st, twice) ?? 0
+    assert SnippetStore.template(st, st.items[i]) == "$big{snippet:Big}"
+
+    let ed = SnippetEditorState {}
+    SnippetEditorState.open_edit(mut ed, st.items[i])
+    assert snippet_size_note(st, ed).contains("typing ;two does not expand it")
+    ed.keyword.text = ""
+    assert snippet_size_note(st, ed) == ""
+    ed.keyword.text = ";two"
+    ed.content.text = std.text.repeat("x", SNIPPET_MAX_TEMPLATE_UTF8)
+    assert snippet_size_note(st, ed) == ""
 }
 
 test "offsets cross month, leap-year, year and midnight boundaries" {
@@ -537,29 +555,25 @@ test "the Windows QW opt-in round-trips without changing the Mac Q setting" {
 }
 
 test "a Windows UIA candidate expands through Blood placeholders and cursor distance" {
-    if snippet_pending_expand("5\n;date -> {date} {time} {cursor}!", snip_test_ctx()) is .Some(exp) {
+    if snippet_pending_expand(snip_typed(";k\n;date -> {date} {time} {cursor}!"), snip_test_ctx()) is .Some(exp) {
         assert exp.text == ";date -> 2026-11-28 09:05 !"
         assert exp.cursor_back == 1
     } else {
         assert false
     }
-    if snippet_pending_expand("4\n;bug: {clipboard}", snip_test_ctx()) is .Some(clip) {
+    if snippet_pending_expand(snip_typed(";k\n;bug: {clipboard}"), snip_test_ctx()) is .Some(clip) {
         assert clip.text == ";bug: hello clip" && clip.cursor_back == 0
     } else {
         assert false
     }
     let padded = SnippetExpandContext { now_s: snip_test_now(), tz_offset_s: 0, clipboard: "  a  b\n" }
-    if snippet_pending_expand("5\n<{clipboard | trim}>", padded) is .Some(trimmed) {
+    if snippet_pending_expand(snip_typed(";k\n<{clipboard | trim}>"), padded) is .Some(trimmed) {
         assert trimmed.text == "<a  b>" && trimmed.cursor_back == 0
     } else {
         assert false
     }
-    assert snippet_pending_expand("\n;date {date}", snip_test_ctx()) is .None
-    assert snippet_pending_expand("1\n;date {date}", snip_test_ctx()) is .None
-    assert snippet_pending_expand("33\n;date {date}", snip_test_ctx()) is .None
-    assert snippet_pending_expand("5\n", snip_test_ctx()) is .None
-    assert snippet_pending_expand("5", snip_test_ctx()) is .None
-    if snippet_pending_expand("5\nplain", snip_test_ctx()) is .Some(plain) {
+    for damaged in ["\n;date {date}", ";k\n", ";k", ""] { assert snippet_parse_typed(damaged) is .None }
+    if snippet_pending_expand(snip_typed(";k\nplain"), snip_test_ctx()) is .Some(plain) {
         assert plain.text == "plain" && plain.cursor_back == 0
     } else {
         assert false
@@ -567,17 +581,17 @@ test "a Windows UIA candidate expands through Blood placeholders and cursor dist
     let no_sel = SnippetExpandContext { now_s: snip_test_now(), tz_offset_s: 0, clipboard: "clip", selection: "" }
     assert snippet_expand("{selection}", no_sel) == ""
     assert snippet_expand_with_cursor("{date}", no_sel).cursor_back == 0
-    if snippet_pending_expand("4\n{selection}", no_sel) is .Some(empty_sel) {
+    if snippet_pending_expand(snip_typed(";k\n{selection}"), no_sel) is .Some(empty_sel) {
         assert empty_sel.text == "" && empty_sel.cursor_back == 0
     } else {
         assert false
     }
-    if snippet_pending_expand("2\na\nb", snip_plain_ctx()) is .Some(ml) {
+    if snippet_pending_expand(snip_typed(";k\na\nb"), snip_plain_ctx()) is .Some(ml) {
         assert ml.text == "a\nb" && ml.cursor_back == 0
     } else {
         assert false
     }
-    assert snippet_pending_expand("32\nok", snip_plain_ctx()) is .Some
+    assert snippet_pending_expand(snip_typed(";k\nok"), snip_plain_ctx()) is .Some
 }
 
 test "the demo Follow-up snippet previews its formatted due date and cursor" {
@@ -603,8 +617,7 @@ test "macOS global snippet expansion routes through the pending/take/apply ABI w
             "switchblade_desktop_expand_snippet_for_pid",
             "g_snip_pending",
             "g_snip_in_flight",
-            "SNIP_MAX_TEMPLATE_UTF8",
-            "SNIP_KW_MAX_UTF16",
+            "SNIP_MAX_PAYLOAD_UTF8",
             "switchblade_mac_snippets_configure",
             "snip_app_allows_expansion",
             "IsSecureEventInputEnabled()",
@@ -632,7 +645,7 @@ test "macOS global snippet expansion routes through the pending/take/apply ABI w
         let app: str = std.sys.Fs.read_text("src/snippets/app_snippets.blood")?
         assert app.contains("if !host_snippets_pending(host) { return }")
         assert app.contains("host_snippets_take") && app.contains("snippet_pending_expand") && app.contains("host_snippets_apply")
-        assert app.contains("snippet_uses_clipboard(payload)")
+        assert app.contains("snippet_uses_clipboard(typed.template)")
     }
 }
 
@@ -668,6 +681,10 @@ test "tags, the enable switch and the pin live on a #@ line that older versions 
     assert SnippetStore.decode_tsv("#@ ;b\toff\n;c\tGamma\t\tthree\n").items[0].meta == SnippetMeta {}
 }
 
+priv fn snip_typed(payload: str) -> SnippetTyped {
+    snippet_parse_typed(payload) ?? SnippetTyped { keyword: "", template: "" }
+}
+
 priv fn snip_tag_store() -> SnippetStore {
     let st = SnippetStore.new()
     let _ = SnippetStore.add(mut st, SnippetInput { keyword: ";a", name: "Alpha note", symbol: "", content: "one", meta: SnippetMeta { tags: ["work", "email"] } })
@@ -682,9 +699,12 @@ test "#tag words narrow the snippet search, and a disabled snippet sinks, never 
     assert SnippetStore.filter(st, "#work") == [0, 1] && SnippetStore.filter(st, "#wo #em") == [0]
     assert SnippetStore.filter(st, "#work beta") == [1] && SnippetStore.filter(st, "#none").len() == 0
     assert SnippetStore.filter(st, "#").len() == 4 && SnippetStore.filter(st, "work").len() == 0
+    let named = SnippetStore.add(mut st, SnippetInput { keyword: ";e", name: "#include guard", symbol: "", content: "five" })
+    assert SnippetStore.filter(st, "#include") == [4] && SnippetStore.filter(st, "#include guard") == [4]
+    let _ = SnippetStore.delete(mut st, named)
     let notes = SnippetStore.filter(st, "note")
     assert notes.len() == 4 && notes[3] == 1
-    let tsv = snippet_encode_expander_tsv(st)
+    let tsv = snippet_encode_expander_tsv(st, Platform.Windows)
     assert tsv.contains(";a\t") && !tsv.contains(";b\t")
     let ranked: Vec<DisplayRow> = []
     let ctx = RootQueryContext { now_s: 0, limit: 8 }
@@ -729,16 +749,23 @@ test "snippet use counts round-trip, follow a new keyword and skip damaged lines
     assert SnippetUsage.find(back, "snip:;z") is .Some(moved) && moved.count == 2
     assert SnippetUsage.forget(mut back, "snip:;z") && back.items.len() == 0
     let st = snip_tag_store()
-    assert snippet_typed(st, "2\nfour") is .Some(typed) && snippet_key(typed) == "snip:;d"
-    assert snippet_typed(st, "3\nfour") is .None && snippet_typed(st, "2\ntwo") is .None
+    st.items[2].content = "four"
+    assert snippet_typed(st, snip_typed(";d\nfour")) is .Some(typed) && snippet_key(typed) == "snip:;d"
+    assert snippet_typed(st, snip_typed(";e\nfour")) is .None && snippet_typed(st, snip_typed(";b\ntwo")) is .None
 }
 
-test "a Markdown snippet pastes HTML and clean text with one caret distance for both" {
+test "a Markdown snippet pastes HTML and clean text and moves the caret only when both agree" {
     let ctx = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: "*not* <b>", output: SnippetOutput.Markdown }
     let page = snippet_expand_with_cursor("# Hi {clipboard}\n\n- **bold** {cursor}x\n  1. *it*\n[site](https://a.b)", ctx)
     assert page.html == "<meta charset=\"utf-8\"><h1>Hi *not* &lt;b&gt;</h1><div><br></div><ul><li><strong>bold</strong> x</li><ol start=\"1\"><li><em>it</em></li></ol></ul><div><a href=\"https://a.b\">site</a></div>"
     assert page.text == "Hi *not* <b>\n\n- bold x\n  1. it\nsite (https://a.b)"
-    assert page.cursor_back == 9
+    assert page.cursor_back == 0
+    assert snippet_expand_with_cursor("- one\n- **two** {cursor}x\nend", ctx).cursor_back == 5
+    assert snippet_expand_with_cursor("{cursor}x\n> quote", ctx).cursor_back == 0
+
+    let open_task = snippet_expand_with_cursor("- [ ] see [docs](https://x.y/a_(b)) [a [b] c](https://d.e)", ctx)
+    assert open_task.html == "<meta charset=\"utf-8\"><ul><li>[ ] see <a href=\"https://x.y/a_(b)\">docs</a> <a href=\"https://d.e\">a [b] c</a></li></ul>"
+    assert open_task.text == "- [ ] see docs (https://x.y/a_(b)) a [b] c (https://d.e)"
 
     let kept = snippet_expand_with_cursor("2 * 3 * 4, snake_case, ~a, \\*x\\*, `a*b`, [x](javascript:y)", ctx)
     assert kept.html == "<meta charset=\"utf-8\">2 * 3 * 4, snake_case, ~a, *x*, <code>a*b</code>, [x](javascript:y)"
