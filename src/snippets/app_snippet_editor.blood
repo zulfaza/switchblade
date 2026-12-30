@@ -3,7 +3,20 @@ namespace switchblade
 
 @budget(max_heap_allocs: 0)
 priv fn snip_editor_open(st: LauncherState) -> bool {
-    st.overlay.snip_ed.open && (st.mode is ViewMode.Clipboard | ViewMode.Snippets)
+    st.overlay.snip_ed.open && !st.overlay.paste_deck.open && st.mode == SnipEdSubject.view(st.overlay.snip_ed.subject)
+}
+
+/// Whether the editor shows a draft with unsaved changes, which the next summon opens again.
+priv fn app_snip_draft_showing(st: LauncherState) -> bool {
+    snip_editor_open(st) && SnippetEditorState.has_changes(st.overlay.snip_ed)
+}
+
+/// True, with the reason in the footer, when a draft with unsaved changes holds the only editor.
+priv fn app_snip_draft_refuses(mut st: LauncherState, now_ns: u64) -> bool {
+    if !SnippetEditorState.has_changes(st.overlay.snip_ed) { return false }
+    let place = if SnipEdSubject.view(st.overlay.snip_ed.subject) is ViewMode.Clipboard { "Clipboard" } else { "Snippets" }
+    app_refuse(mut st, "Save or cancel the open draft in $place first", now_ns)
+    true
 }
 
 priv fn app_open_snippet_editor(mut st: LauncherState, editing: Option<SnippetId>) {
@@ -24,15 +37,25 @@ priv fn app_snip_editor_check(mut st: LauncherState) {
     st.dirty = true
 }
 
-priv fn app_snippet_from_root(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, editing: Option<SnippetId>) needs { AppServices, std.sys.Clock } {
+/// Open the editor over Snippets for a new snippet or for `editing`, or go back to its unsaved draft.
+priv fn app_snippet_from_root(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, editing: Option<SnippetId>, now_ns: u64) needs { AppServices, std.sys.Clock } {
     app_enter_mode(mut st, mut vs, host, ViewMode.Snippets)
     app_refilter_snippets(mut st, editing)
+    let draft_of: Option<SnippetId> = if st.overlay.snip_ed.editing is .Some(original) { .Some(original.id) } else { .None }
+    if snip_editor_open(st) && draft_of == editing { return () }
+    if app_snip_draft_refuses(mut st, now_ns) { return () }
     app_open_snippet_editor(mut st, editing)
 }
 
-/// Mode changes discard a draft, and hiding discards a snippet started from a clip.
+/// Leaving the editor drops it, but a draft with unsaved changes waits until its view shows again.
 priv fn app_snip_editor_reset(mut st: LauncherState) {
-    if st.overlay.snip_ed.open { st.overlay.snip_ed = SnippetEditorState {} }
+    if !SnippetEditorState.has_changes(st.overlay.snip_ed) { app_snip_editor_close(mut st) }
+}
+
+/// Close the editor, after a second press when that loses unsaved changes.
+priv fn app_snip_editor_cancel(mut st: LauncherState, now_ns: u64) {
+    if SnippetEditorState.has_changes(st.overlay.snip_ed) && app_try_arm_confirm(mut st, ConfirmTarget.DiscardDraft, "Press ⎋ or click again to discard your changes", now_ns) { return () }
+    app_snip_editor_close(mut st)
 }
 
 priv fn app_snip_editor_close(mut st: LauncherState) {
@@ -110,7 +133,7 @@ priv fn app_snip_editor_key(mut st: LauncherState, host: HostHandle, key: u32, m
     if !snip_editor_open(st) || (m.cmd && key == 'q') { return false }
     let is_clip = st.overlay.snip_ed.subject is SnipEdSubject.Clip { .. }
     if key == KEY_ESCAPE {
-        app_snip_editor_close(mut st)
+        app_snip_editor_cancel(mut st, now_ns)
     } else if key == KEY_RETURN && (m.shift || m.alt) {
         let _ = SnippetEditorState.newline(mut st.overlay.snip_ed)
     } else if key == KEY_RETURN || (m.only_cmd() && key == 's') {
@@ -161,7 +184,7 @@ priv fn app_snip_editor_click(mut st: LauncherState, vs: LauncherViewState, host
     if !snip_editor_open(st) { return false }
     let hint = hit_test_footer_hint(vs, px, py) ?? ""
     if hit_test_mode_back(px, py) || hint == "Cancel" {
-        app_snip_editor_close(mut st)
+        app_snip_editor_cancel(mut st, now_ns)
     } else if hint == "Next Field" {
         SnippetEditorState.step_field(mut st.overlay.snip_ed, false)
         st.dirty = true
