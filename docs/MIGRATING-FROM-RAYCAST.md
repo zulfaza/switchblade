@@ -64,6 +64,8 @@ keywords can expand automatically. You can still find every snippet by name.
 | Window management | Built in (macOS, Windows; Linux on X11, Hyprland or sway) | Rebind its hotkeys |
 | Reset window position | **Reset Switchblade Window Position** | Nothing to migrate |
 | Translate, System Monitor, Contacts, Search Menu Items, Bluetooth | Built in (the last three on macOS, Windows; on Windows, Bluetooth shows paired devices and battery only, with no connect or disconnect) | Nothing to migrate |
+| Coffee | Built in (macOS, Windows): **Keep Awake**, `caffeinate for 2h` or `keep awake until 5pm` in Root | Nothing to migrate |
+| Clean Keyboard | Built in (macOS): **Clean Keyboard** | Allow Accessibility |
 | Cloud Sync | Dotfiles | See [SYNC.md](SYNC.md) |
 | Store extensions | No equivalent | Rebuild as a Script Command, extension pack, or WebAssembly plugin, or keep Raycast for it |
 

@@ -490,3 +490,76 @@ test "ctl run replies with the reason when a command refuses, and asks before it
         }
     }
 }
+
+test "Keep Awake reads a length or a clock time after its name" {
+    let now: i64 = 86_400 + 14 * 3600 + 30 * 60
+    let day: i64 = 86_400
+    let cases: Vec<(str, Option<i64>)> = [
+        ("caffeinate for 2h", .Some(now + 7200)),
+        ("Keep Awake 45m", .Some(now + 2700)),
+        ("stay awake for 1h 30m", .Some(now + 5400)),
+        ("caffeinate until 5pm", .Some(day + 17 * 3600)),
+        ("caffeinate until 5", .Some(day + 17 * 3600)),
+        ("caffeinate until 2:45", .Some(day + 14 * 3600 + 45 * 60)),
+        ("caffeinate until 17:30", .Some(day + 17 * 3600 + 30 * 60)),
+        ("caffeinate until 9am", .Some(2 * day + 9 * 3600)),
+        ("caffeinate until 12", .Some(2 * day)),
+        ("caffeinate until 14:30", .Some(2 * day + 14 * 3600 + 30 * 60)),
+        ("caffeinate", .None),
+        ("caffeinate until", .None),
+        ("caffeinate until 25", .None),
+        ("caffeinate until lunch", .None),
+        ("caffeinate for ever", .None),
+        ("caffeinate for 2h please", .None),
+    ]
+    for (query, want) in cases { assert "$query ${keep_awake_parse_query(query, now, 0) ?? 0}" == "$query ${want ?? 0}" }
+    assert keep_awake_parse_query("caffeinate until 5pm", now, 7200) is .Some(at) && at == day + 15 * 3600
+}
+
+test "Keep Awake for a time ends by itself" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = sys_test_launcher(sys_test_catalog())
+            app_set_query_plain(mut st, "caffeinate for 2h")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].kind is DisplayRowKind.KeepAwake && row_primary_label(st.rows[0]) == "Prevent Sleep"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000)
+            let .Until { at_s } = st.live.sys_cmds.keep_awake else { assert false; return () }
+            assert st.overlay.toast.starts_with("Your Mac will stay awake until ")
+            app_keep_awake_tick(mut st, host, at_s - 1, 2000)
+            assert st.live.sys_cmds.keep_awake.is_on()
+            app_keep_awake_tick(mut st, host, at_s, 3000)
+            assert st.live.sys_cmds.keep_awake is .Off && st.overlay.toast == "Your Mac can sleep again"
+        }
+    }
+}
+
+test "Clean Keyboard locks for the chosen time and never outlives its view" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = sys_test_launcher(sys_test_catalog())
+            app_run_system_action(mut st, mut vs, host, SystemAction.OpenCleanKeyboard, 1000)
+            assert st.mode is ViewMode.CleanKeyboard && st.live.keyboard is .Open
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1000)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000)
+            let .Locked { ends_s: .Some(at) } = st.live.keyboard else { assert false; return () }
+            assert !st.should_hide_on_blur()
+            app_clean_tick(mut st, at - 1, 2000)
+            assert st.live.keyboard is .Locked
+            app_clean_tick(mut st, at, 3000)
+            assert st.live.keyboard is .Open && st.overlay.toast == "Keyboard unlocked"
+
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 4000)
+            app_handle_key(mut st, mut vs, host, 'u', MOD_CTRL, 4000)
+            assert st.live.keyboard is .Open && st.mode is ViewMode.CleanKeyboard
+
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 5000)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            assert st.live.keyboard is .Open
+        }
+    }
+}

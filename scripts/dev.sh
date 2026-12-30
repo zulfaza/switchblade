@@ -84,16 +84,8 @@ echo "[dev] SWITCHBLADE_HOME=$SWITCHBLADE_HOME"
 # Resolve fast signing identity once for inner-loop .blood rebuilds.
 SIGN_ID=""
 if [ "$UNSIGNED" != "1" ]; then
-  if [ -n "${SWITCHBLADE_CODESIGN_ID:-}" ]; then
-    SIGN_ID="$SWITCHBLADE_CODESIGN_ID"
-  else
-    ANOMALY_DEV="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:.*\(5NZ4Q7NXJ4\)/ {print $2; exit}')"
-    if [ -n "$ANOMALY_DEV" ]; then
-      SIGN_ID="$ANOMALY_DEV"
-    elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Switchblade Local Dev"'; then
-      SIGN_ID="Switchblade Local Dev"
-    fi
-  fi
+  . "$ROOT/scripts/signing.sh"
+  SIGN_ID="$(local_sign_id)"
 fi
 
 now_ms() {

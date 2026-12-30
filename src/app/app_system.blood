@@ -10,9 +10,9 @@ priv fn app_sync_system_cmds(mut st: LauncherState) {
         if act is SystemAction.KeepAwake {
             let c = st.catalog.cmds[i].clone()
             st.catalog.cmds[i] = SystemCmd {
-                subtitle: keep_awake_subtitle(st.platform, s.keep_awake),
-                run_label: keep_awake_action(s.keep_awake),
-                symbol: if s.keep_awake { "cup.and.saucer.fill" } else { "cup.and.saucer" },
+                subtitle: keep_awake_subtitle(st.platform, s.keep_awake, st.rt.tz_offset_s),
+                run_label: keep_awake_action(s.keep_awake.is_on()),
+                symbol: if s.keep_awake.is_on() { "cup.and.saucer.fill" } else { "cup.and.saucer" },
                 ..c
             }
         } else if act is SystemAction.ToggleHiddenFiles {
@@ -36,7 +36,7 @@ priv fn app_sync_system_cmds(mut st: LauncherState) {
 /// Read the live Keep Awake and hidden files state once at boot so Root opens with truthful subtitles.
 priv fn app_system_boot_sync(mut st: LauncherState) needs { System } {
     if !st.platform.is_linux() {
-        st.live.sys_cmds.keep_awake = host_system_keep_awake_status()
+        st.live.sys_cmds.keep_awake = if host_system_keep_awake_status() { KeepAwake.On } else { KeepAwake.Off }
         if host_system_hidden_files_status() is .Some(shown) {
             st.live.sys_cmds.hidden_files = shown
         }
@@ -46,10 +46,26 @@ priv fn app_system_boot_sync(mut st: LauncherState) needs { System } {
 
 /// Release a Keep Awake assertion when Switchblade exits so the computer can sleep again.
 priv fn app_system_shutdown(mut st: LauncherState) needs { System } {
-    if st.live.sys_cmds.keep_awake && host_system_keep_awake_status() {
+    if st.live.sys_cmds.keep_awake.is_on() && host_system_keep_awake_status() {
         let _ = host_system_toggle_keep_awake()
     }
-    st.live.sys_cmds.keep_awake = false
+    st.live.sys_cmds.keep_awake = .Off
+}
+
+/// Change Keep Awake to `next` and show the result.
+priv fn app_set_keep_awake(mut st: LauncherState, host: HostHandle, next: KeepAwake, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.is_live() && host_system_keep_awake_status() != next.is_on() && host_system_toggle_keep_awake() is .None {
+        app_refuse(mut st, "Could not change Keep Awake", now_ns)
+        return ()
+    }
+    st.live.sys_cmds.keep_awake = next
+    app_sync_system_cmds(mut st)
+    if st.mode is ViewMode.Root { app_rebuild_rows(mut st, host) }
+    app_set_toast(mut st, keep_awake_toast(st.platform, next, st.rt.tz_offset_s), now_ns)
+}
+
+priv fn app_keep_awake_tick(mut st: LauncherState, host: HostHandle, now_s: i64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.sys_cmds.keep_awake is .Until { at_s } && now_s >= at_s { app_set_keep_awake(mut st, host, .Off, now_ns) }
 }
 
 /// Drop a pending two-step confirmation and its toast; Esc, typing, moving the selection and hiding
@@ -219,19 +235,7 @@ priv fn app_run_desktop_system_cmd(
     }
     let live_io = st.is_live()
     if act is SystemAction.KeepAwake {
-        let next = if live_io {
-            match host_system_toggle_keep_awake() {
-                .Some(on) => on
-                .None => {
-                    app_refuse(mut st, "Could not change Keep Awake", now_ns)
-                    return ()
-                }
-            }
-        } else { !st.live.sys_cmds.keep_awake }
-        st.live.sys_cmds.keep_awake = next
-        app_sync_system_cmds(mut st)
-        if st.mode is ViewMode.Root { app_rebuild_rows(mut st, host) }
-        app_set_toast(mut st, keep_awake_toast(st.platform, next), now_ns)
+        app_set_keep_awake(mut st, host, if st.live.sys_cmds.keep_awake.is_on() { .Off } else { .On }, now_ns)
     } else if act is SystemAction.ToggleHiddenFiles {
         let next = if live_io {
             match host_system_toggle_hidden_files() {

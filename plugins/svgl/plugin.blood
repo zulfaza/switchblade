@@ -1,0 +1,375 @@
+/// SVGL logo search plugin (`search`, `request` and `setup-registry` commands).
+namespace svgl
+
+priv const CATALOG_URL: str = "https://api.svgl.app"
+priv const REQUEST_URL: str = "https://github.com/pheralb/svgl/issues/new"
+priv const REGISTRY_JSON: str = "{\n  \"registries\": {\n    \"@svgl\": \"https://svgl.app/r/{name}.json\"\n  }\n}"
+priv const PINNED_KEY: str = "pinned"
+priv const RECENT_KEY: str = "recent"
+priv const MAX_RECENT: u64 = 12
+priv const MAX_SHOWN: u64 = 30
+/// The catalog is too large for the fuel of one event, so a step stops when less than this is left.
+priv const FUEL_RESERVE: u64 = 1_500_000
+
+@derive(Eq, Copy)
+pub enum Screen { Hidden, Search, Request }
+
+/// The work in progress: a request for the catalog or an SVG file, or the catalog that is being read.
+pub enum Fetch {
+    Idle
+    Catalog(plugin.ReqId)
+    Reading { body: Vec<u8>, at: u64 }
+    Svg(plugin.ReqId)
+}
+
+pub struct RequestForm {
+    pub name: str = ""
+    pub svg: str = ""
+    pub dark: str = ""
+    pub product: str = ""
+}
+
+pub struct State {
+    pub screen: Screen = Screen.Hidden
+    pub wordmark: bool = true
+    pub package_manager: str = "pnpm"
+    pub fetch: Fetch = Fetch.Idle
+    pub query: str = ""
+    pub logos: Vec<Logo> = []
+    /// Indexes in `logos` for the current query, found in `on` because a view has little fuel.
+    pub found: Vec<u64> = []
+    pub pinned: Vec<str> = []
+    pub recent: Vec<str> = []
+    pub request: RequestForm = RequestForm {}
+    pub error: str = ""
+}
+
+priv fn setting(ctx: plugin.InitContext, id: str) -> str {
+    for entry in ctx.settings {
+        if entry.id == id { return entry.value.clone() }
+    }
+    ""
+}
+
+priv fn load_ids(key: str) -> Vec<str> needs { plugin.Store } {
+    match try plugin.Store.get_text(key) {
+        .Ok(.Some(text)) => std.text.lines(text),
+        _ => [],
+    }
+}
+
+priv fn save_ids(key: str, ids: Vec<str>) needs { plugin.Store } fails { plugin.Error } {
+    let _ = plugin.Store.set_text(key, std.text.join(ids, "\n"))?
+}
+
+priv fn without(ids: Vec<str>, id: str) -> Vec<str> {
+    [other.clone() for other in ids if other != id]
+}
+
+priv fn cancel_fetch(mut s: State) needs { plugin.Http } {
+    match s.fetch {
+        .Catalog(id) | .Svg(id) => plugin.Http.cancel(id),
+        .Idle | .Reading { .. } => (),
+    }
+    s.fetch = .Idle
+}
+
+priv fn load_catalog(mut s: State) needs { plugin.Http } {
+    cancel_fetch(mut s)
+    match try plugin.Http.get(CATALOG_URL) {
+        .Ok(id) => { s.fetch = .Catalog(id); s.error = "" }
+        .Err(err) => s.error = err.message("Could not load the SVGL catalog"),
+    }
+}
+
+priv fn copy_svg(mut s: State, url: str) needs { plugin.Http } {
+    cancel_fetch(mut s)
+    match try plugin.Http.get(url) {
+        .Ok(id) => { s.fetch = .Svg(id); s.error = "" }
+        .Err(err) => s.error = err.message("Could not load the SVG"),
+    }
+}
+
+pub fn init(ctx: plugin.InitContext) -> State
+    needs { plugin.Http, plugin.Clipboard, plugin.Store, plugin.Notify }
+    fails { plugin.Error }
+{
+    let s = State {
+        wordmark: setting(ctx, "wordmark") != "false",
+        package_manager: setting(ctx, "package-manager"),
+    }
+    let command = match ctx.trigger { .Command { name, .. } => name.clone(), _ => "" }
+    match command {
+        "setup-registry" => {
+            plugin.Clipboard.copy(REGISTRY_JSON)?
+            plugin.Notify.toast("Copied. Add it to components.json")
+        }
+        "request" => s.screen = .Request,
+        _ => {
+            s.screen = .Search
+            s.pinned = load_ids(PINNED_KEY)
+            s.recent = load_ids(RECENT_KEY)
+            load_catalog(mut s)
+        }
+    }
+    s
+}
+
+priv fn logo_at(s: State, id: str) -> Option<u64> {
+    for i in 0..s.logos.len() {
+        if s.logos[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn install_command(package_manager: str, title: str) -> str {
+    let runner = match package_manager {
+        "npm" => "npx",
+        "yarn" => "yarn",
+        "bun" => "bunx --bun",
+        _ => "pnpm dlx",
+    }
+    "$runner shadcn@latest add @svgl/${registry_name(title)}"
+}
+
+priv fn remember(mut s: State, id: str) needs { plugin.Store } fails { plugin.Error } {
+    let recent: Vec<str> = [id.clone()]
+    for other in without(s.recent, id) {
+        if recent.len() < MAX_RECENT { recent.push(other.clone()) }
+    }
+    s.recent = move recent
+    save_ids(RECENT_KEY, s.recent)?
+}
+
+priv fn copy_text(text: str, message: str) needs { plugin.Clipboard, plugin.Notify } fails { plugin.Error } {
+    plugin.Clipboard.copy(text)?
+    plugin.Notify.toast(message)
+}
+
+priv fn act(mut s: State, action: str, id: str)
+    needs { plugin.Http, plugin.Clipboard, plugin.Store, plugin.Notify, plugin.Shell }
+    fails { plugin.Error }
+{
+    let logo = s.logos[logo_at(s, id) ?? return].clone()
+    match action {
+        "pin" => {
+            s.pinned.push(id.clone())
+            save_ids(PINNED_KEY, s.pinned)?
+            return
+        }
+        "unpin" => {
+            s.pinned = without(s.pinned, id)
+            save_ids(PINNED_KEY, s.pinned)?
+            return
+        }
+        "website" => return plugin.Shell.open(logo.website)?,
+        "brand" => return plugin.Shell.open(logo.brand)?,
+        "open" => return plugin.Shell.open(logo.route.light)?,
+        "title" => return copy_text(logo.title, "Copied title")?,
+        _ => (),
+    }
+    remember(mut s, id)?
+    match action {
+        "copy" => copy_svg(mut s, logo.route.light),
+        "copy-dark" => copy_svg(mut s, logo.route.dark),
+        "copy-url" => copy_text(logo.route.light, "Copied SVG URL")?,
+        "copy-install" => copy_text(install_command(s.package_manager, logo.title), "Copied install command")?,
+        "copy-wordmark" => if logo.wordmark is .Some(art) { copy_svg(mut s, art.light) },
+        "copy-wordmark-dark" => if logo.wordmark is .Some(art) { copy_svg(mut s, art.dark) },
+        "copy-wordmark-url" => if logo.wordmark is .Some(art) { copy_text(art.light, "Copied wordmark URL")? },
+        _ => (),
+    }
+}
+
+/// Read logos until the fuel is low, then continue in the next event.
+priv fn read_catalog(mut s: State) needs { plugin.Budget } {
+    let .Reading { body, at } = s.fetch else { return }
+    let next = at
+    while next_object(body, next) is .Some((start, end)) {
+        if (try std.json.decode_value_bytes(body.view_of()[start..end], MAX_JSON_DEPTH)).ok() is .Some(entry) {
+            if logo_from(entry) is .Some(logo) { s.logos.push(logo) }
+        }
+        next = end
+        if plugin.Budget.remaining() < FUEL_RESERVE {
+            s.fetch = .Reading { body: body.clone(), at: next }
+            plugin.Budget.yield_now()
+            return
+        }
+    }
+    s.fetch = .Idle
+    s.found = search_logos(s.logos, s.query, MAX_SHOWN)
+    if s.logos.is_empty() { s.error = "SVGL sent an unexpected answer" }
+}
+
+priv fn finish_fetch(mut s: State, id: plugin.ReqId, result: Result<plugin.HttpResponse, plugin.Error>)
+    needs { plugin.Clipboard, plugin.Notify, plugin.Budget }
+    fails { plugin.Error }
+{
+    let is_catalog = match s.fetch {
+        .Catalog(current) if current == id => true,
+        .Svg(current) if current == id => false,
+        _ => return,
+    }
+    s.fetch = .Idle
+    let response = match result {
+        .Ok(response) => response,
+        .Err(err) => {
+            s.error = err.message("Could not reach SVGL")
+            return
+        }
+    }
+    if response.status < 200 || response.status >= 300 {
+        s.error = "SVGL returned HTTP ${response.status}"
+    } else if is_catalog {
+        s.logos = []
+        s.found = []
+        s.fetch = .Reading { body: response.body.clone(), at: 0 }
+        read_catalog(mut s)
+    } else {
+        copy_text(std.text.from_utf8_lossy(response.body), "Copied SVG")?
+    }
+}
+
+priv fn read_request(fields: Vec<plugin.FieldEntry>) -> RequestForm {
+    let form = RequestForm {}
+    for field in fields {
+        let text = match field.value { .Text(text) => std.text.trim(text), _ => continue }
+        match field.id {
+            "name" => form.name = text,
+            "svg" => form.svg = text,
+            "dark" => form.dark = text,
+            "product" => form.product = text,
+            _ => (),
+        }
+    }
+    form
+}
+
+priv fn request_url(form: RequestForm) -> str {
+    let url: str = "$REQUEST_URL?labels=request&template=request-svg.yml"
+    for (key, value) in [
+        ("title", "🔔 [Request]: Add ${form.name} icon"),
+        ("svg-name", form.name.clone()),
+        ("svg-url", form.svg.clone()),
+        ("svg-url-dark", form.dark.clone()),
+        ("svg-product-url", form.product.clone()),
+    ] {
+        url.push("&$key=")
+        std.url.encode_component(mut url, value)
+    }
+    url
+}
+
+pub fn on(mut s: State, ev: plugin.Event)
+    needs { plugin.Http, plugin.Clipboard, plugin.Store, plugin.Notify, plugin.Shell, plugin.Budget }
+    fails { plugin.Error }
+{
+    match ev {
+        .Continue => read_catalog(mut s),
+        .Query { text, composing } => if !composing {
+            s.query = std.text.lower(std.text.trim(text))
+            s.found = search_logos(s.logos, s.query, MAX_SHOWN)
+        },
+        .HttpDone { id, result } => finish_fetch(mut s, id, result)?,
+        .Action { id, item_id } => act(mut s, id, item_id)?,
+        .Refresh { .. } => if s.screen is .Search { load_catalog(mut s) },
+        .Submit { fields } => {
+            s.request = read_request(fields)
+            if s.request.name.is_empty() || s.request.svg.is_empty() || s.request.product.is_empty() {
+                s.error = "Enter the icon name, the SVG URL and the product URL"
+                return
+            }
+            s.error = ""
+            plugin.Shell.open(request_url(s.request))?
+            plugin.Shell.close()
+        }
+        _ => (),
+    }
+}
+
+priv fn logo_actions(s: State, logo: Logo) -> Vec<plugin.Action> {
+    let out: Vec<plugin.Action> = [plugin.action("copy", "Copy SVG", icon: "doc.on.doc")]
+    if logo.route.dark != logo.route.light { out.push(plugin.action("copy-dark", "Copy Dark SVG", icon: "doc.on.doc", shortcut: "primary+d")) }
+    if s.wordmark && logo.wordmark is .Some(art) {
+        out.push(plugin.action("copy-wordmark", "Copy SVG Wordmark", icon: "doc.on.doc"))
+        if art.dark != art.light { out.push(plugin.action("copy-wordmark-dark", "Copy Dark SVG Wordmark", icon: "doc.on.doc")) }
+        out.push(plugin.action("copy-wordmark-url", "Copy SVG Wordmark URL", icon: "link"))
+    }
+    out.push(plugin.action("copy-url", "Copy SVG URL", icon: "link"))
+    out.push(plugin.action("copy-install", "Copy shadcn/ui Install Command", icon: "terminal"))
+    out.push(plugin.action("title", "Copy SVG Title", icon: "textformat"))
+    out.push(plugin.action("open", "Open SVG in Browser", icon: "safari", shortcut: "primary+o"))
+    if !logo.website.is_empty() { out.push(plugin.action("website", "Visit Website", icon: "globe")) }
+    if !logo.brand.is_empty() { out.push(plugin.action("brand", "Visit Brand Website", icon: "globe")) }
+    out.push(if s.pinned.contains(logo.id) {
+        plugin.action("unpin", "Unpin SVG", icon: "pin.slash", shortcut: "primary+shift+p")
+    } else {
+        plugin.action("pin", "Pin SVG", icon: "pin", shortcut: "primary+shift+p")
+    })
+    out
+}
+
+priv fn logo_item(s: State, logo: Logo) -> plugin.ListItem {
+    plugin.item(logo.id, logo.title,
+        subtitle: std.text.join(logo.categories, ", "),
+        icon: "photo",
+        tint: "teal",
+        actions: logo_actions(s, logo))
+}
+
+priv fn items_for(s: State, ids: Vec<str>) -> Vec<plugin.ListItem> {
+    let out: Vec<plugin.ListItem> = []
+    for id in ids {
+        if logo_at(s, id) is .Some(at) { out.push(logo_item(s, s.logos[at])) }
+    }
+    out
+}
+
+priv fn search_sections(s: State) -> Vec<plugin.Section> {
+    if s.fetch is .Reading { .. } { return [] }
+    let sections: Vec<plugin.Section> = []
+    let used: Vec<str> = []
+    if s.query.is_empty() {
+        let recent: Vec<str> = [id.clone() for id in s.recent if !s.pinned.contains(id)]
+        for (title, ids) in [("Pinned", s.pinned.clone()), ("Recently Used", recent)] {
+            let items = items_for(s, ids)
+            if !items.is_empty() { sections.push(plugin.section(title, items)) }
+            for id in ids { used.push(id.clone()) }
+        }
+    }
+    let rest: Vec<plugin.ListItem> = []
+    for i in s.found {
+        if used.len() + rest.len() < MAX_SHOWN && !used.contains(s.logos[i].id) { rest.push(logo_item(s, s.logos[i])) }
+    }
+    if !rest.is_empty() { sections.push(plugin.section("Logos", rest)) }
+    sections
+}
+
+priv fn request_view(s: State) -> plugin.View {
+    plugin.form(
+        [
+            .Text { id: "name", label: "Icon Name", placeholder: "Enter the icon name", value: s.request.name.clone(), error: "" },
+            .Text { id: "svg", label: "SVG URL", placeholder: "https://…", value: s.request.svg.clone(), error: "" },
+            .Text { id: "dark", label: "Dark Mode SVG URL (optional)", placeholder: "https://…", value: s.request.dark.clone(), error: "" },
+            .Text { id: "product", label: "Product URL", placeholder: "https://…", value: s.request.product.clone(), error: "" },
+        ],
+        title: "Request SVG Logo",
+        submit_label: "Open GitHub Issue",
+        error: s.error.clone())
+}
+
+pub fn draw(s: State) -> plugin.View {
+    match s.screen {
+        .Hidden => .None,
+        .Request => request_view(s),
+        .Search => {
+            let loading = !(s.fetch is .Idle)
+            plugin.list(
+                placeholder: "Search SVG logos or a category…",
+                loading: loading,
+                error: s.error.clone(),
+                sections: search_sections(s),
+                empty: .Some(plugin.empty(if loading { "Loading logos…" } else { "No logos found" }, icon: "photo")))
+        }
+    }
+}

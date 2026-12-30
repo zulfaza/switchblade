@@ -39,10 +39,20 @@ pub enum DismissNotifOutcome {
     },
 }
 
+@derive(Eq, Copy)
+pub enum KeepAwake {
+    Off
+    On
+    Until { at_s: i64 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn KeepAwake.is_on(k: KeepAwake) -> bool { !(k is .Off) }
+
 /// Live state behind the stateful system commands.
 @derive(Copy)
 pub struct SystemCmdsState {
-    pub keep_awake: bool = false
+    pub keep_awake: KeepAwake = KeepAwake.Off
     pub hidden_files: bool = false
     pub mic_muted: bool = false
     pub mic_known: bool = false
@@ -102,17 +112,60 @@ priv fn keep_awake_action(active: bool) -> str {
     if active { "Allow Sleep" } else { "Prevent Sleep" }
 }
 
-priv fn keep_awake_subtitle(platform: Platform, active: bool) -> str {
-    if platform.is_windows() {
-        if active { "Your PC stays awake when idle" } else { KEEP_AWAKE_PC_IDLE }
-    } else {
-        if active { "Your Mac stays awake when idle" } else { KEEP_AWAKE_MAC_IDLE }
+priv fn keep_awake_subtitle(platform: Platform, state: KeepAwake, tz_offset_s: i64) -> str {
+    let device = if platform.is_windows() { "PC" } else { "Mac" }
+    match state {
+        .Off => if platform.is_windows() { KEEP_AWAKE_PC_IDLE } else { KEEP_AWAKE_MAC_IDLE }
+        .On => "Your $device stays awake when idle"
+        .Until { at_s } => "Your $device stays awake until ${timer_format_wall_clock(at_s, tz_offset_s)}"
     }
 }
 
-priv fn keep_awake_toast(platform: Platform, active: bool) -> str {
+priv fn keep_awake_toast(platform: Platform, state: KeepAwake, tz_offset_s: i64) -> str {
     let device = if platform.is_windows() { "PC" } else { "Mac" }
-    if active { "Your $device will stay awake" } else { "Your $device can sleep again" }
+    match state {
+        .Off => "Your $device can sleep again"
+        .On => "Your $device will stay awake"
+        .Until { at_s } => "Your $device will stay awake until ${timer_format_wall_clock(at_s, tz_offset_s)}"
+    }
+}
+
+/// The next time after `now_s` that the clock shows `text`: `5pm`, `17:30` or `5`. Without am or pm,
+/// an hour from 1 to 12 is the nearest one, morning or evening.
+priv fn keep_awake_clock(text: str, now_s: i64, tz_offset_s: i64) -> Option<i64> {
+    let minutes: i64 = match dt_parse_clock(text) {
+        .Some(clock) => if clock.end == text.len() { clock.minutes } else { return .None }
+        .None => {
+            let (hour, end) = timer_read_digits(text, 0) ?? return .None
+            if end != text.len() || hour > 23 { return .None }
+            hour * 60
+        }
+    }
+    let either_half = !text.ends_with("m") && !text.starts_with("0") && minutes >= 60 && minutes < 13 * 60
+    let step: i64 = if either_half { 43_200 } else { 86_400 }
+    let local = now_s + tz_offset_s
+    let at = dt_floor_div(local, 86_400) * 86_400 + minutes * 60
+    while at - step > local { at -= step }
+    while at <= local { at += step }
+    .Some(at - tz_offset_s)
+}
+
+/// When Keep Awake must end for `for 2h`, `2h` or `until 5pm`.
+priv fn keep_awake_parse_end(text: str, now_s: i64, tz_offset_s: i64) -> Option<i64> {
+    let low = std.text.lower(std.text.trim(text))
+    if low.starts_with("until ") { return keep_awake_clock(std.text.trim(low[6..low.len()]), now_s, tz_offset_s) }
+    let span = if low.starts_with("for ") { std.text.trim(low[4..low.len()]) } else { low }
+    let (secs, end) = timer_read_span(span, 0) ?? return .None
+    if end == span.len() { .Some(now_s + secs) } else { .None }
+}
+
+/// The end time in a Root query such as `keep awake for 2h` or `caffeinate until 5pm`.
+priv fn keep_awake_parse_query(query: str, now_s: i64, tz_offset_s: i64) -> Option<i64> {
+    let low = std.text.lower(std.text.trim(query))
+    for word in ["keep awake ", "caffeinate ", "stay awake "] {
+        if low.starts_with(word) { return keep_awake_parse_end(low[word.len()..low.len()], now_s, tz_offset_s) }
+    }
+    .None
 }
 
 priv fn hidden_files_subtitle(showing: bool) -> str {

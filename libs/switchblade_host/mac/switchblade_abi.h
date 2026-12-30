@@ -239,6 +239,15 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_SYS_OP_LOGIN_ITEM_DISABLE    20u
 #define SWITCHBLADE_SYS_OP_LOCK_SCREEN           21u
 
+// Operations and replies of switchblade_mac_keyboard_lock.
+#define SWITCHBLADE_KEYBOARD_OP_UNLOCK 0u
+#define SWITCHBLADE_KEYBOARD_OP_LOCK   1u
+#define SWITCHBLADE_KEYBOARD_OP_STATUS 2u
+#define SWITCHBLADE_KEYBOARD_UNLOCKED  0u
+#define SWITCHBLADE_KEYBOARD_LOCKED    1u
+#define SWITCHBLADE_KEYBOARD_NEEDS_AX  2u
+#define SWITCHBLADE_KEYBOARD_FAILED    3u
+
 // Bluetooth device operations for switchblade_mac_bluetooth_action.
 #define SWITCHBLADE_BT_OP_CONNECT      1u
 #define SWITCHBLADE_BT_OP_DISCONNECT   2u
@@ -426,6 +435,7 @@ uint64_t switchblade_mac_apps_for_file(const uint8_t *path, uint64_t path_len, u
 uint64_t switchblade_mac_open_file_with(const uint8_t *file_path, uint64_t file_len, const uint8_t *app_path, uint64_t app_len);
 int64_t  switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, uint64_t op);
 uint64_t switchblade_mac_system_command(uint64_t op);
+uint64_t switchblade_mac_keyboard_lock(uint64_t op, uint64_t seconds);
 uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len);
 
 // Weather locale, shared async HTTP, schedule, TCC permissions.

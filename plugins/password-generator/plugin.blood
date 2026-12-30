@@ -1,0 +1,173 @@
+/// Random password generator plugin (`generate` and `copy` commands).
+namespace password_generator
+
+priv const LETTERS: str = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"
+priv const NUMBERS: str = "23456789"
+priv const SYMBOLS: str = "!@#$*^&%"
+priv const MIN_LENGTH: u64 = 5
+priv const MAX_LENGTH: u64 = 64
+priv const LENGTH_KEY: str = "length"
+priv const NUMBERS_KEY: str = "numbers"
+priv const SYMBOLS_KEY: str = "symbols"
+
+pub struct Recipe {
+    pub length: str = ""
+    pub numbers: bool = true
+    pub symbols: bool = true
+}
+
+pub struct State {
+    pub no_view: bool = false
+    pub remember_length: bool = true
+    pub remember_options: bool = false
+    pub recipe: Recipe = Recipe {}
+    pub length_error: str = ""
+    pub error: str = ""
+}
+
+priv fn random_byte(alphabet: str) -> u8 needs { std.sys.Random } fails { std.os.Errno } {
+    alphabet.byte(std.rand.below(std.rand.Bound(alphabet.len()))?)
+}
+
+/// A password with at least one character of each selected group, in random order.
+priv fn new_password(length: u64, recipe: Recipe) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let alphabet: str = LETTERS.clone()
+    let chars: Vec<u8> = []
+    if recipe.numbers {
+        alphabet.push(NUMBERS)
+        chars.push(random_byte(NUMBERS)?)
+    }
+    if recipe.symbols {
+        alphabet.push(SYMBOLS)
+        chars.push(random_byte(SYMBOLS)?)
+    }
+    while chars.len() < length { chars.push(random_byte(alphabet)?) }
+    let left = chars.len()
+    while left > 1 {
+        let pick = std.rand.below(std.rand.Bound(left))?
+        left -= 1
+        let held = chars[left]
+        chars[left] = chars[pick]
+        chars[pick] = held
+    }
+    std.text.from_utf8_lossy(chars)
+}
+
+priv fn parse_length(text: str) -> Option<u64> {
+    let length = (try std.text.parse_u64(std.text.trim(text))).ok() ?? return .None
+    if length >= MIN_LENGTH && length <= MAX_LENGTH { .Some(length) } else { .None }
+}
+
+priv fn length_message() -> str {
+    "Enter a number from $MIN_LENGTH to $MAX_LENGTH"
+}
+
+priv fn copy_password(length: u64, recipe: Recipe)
+    needs { std.sys.Random, plugin.Clipboard, plugin.Notify }
+    fails { std.os.Errno, plugin.Error }
+{
+    let password = new_password(length, recipe)?
+    plugin.Clipboard.write(plugin.Clip { text: password, concealed: true }, 0)?
+    plugin.Notify.toast("Copied password")
+}
+
+priv fn setting(ctx: plugin.InitContext, id: str) -> str {
+    for entry in ctx.settings {
+        if entry.id == id { return entry.value.clone() }
+    }
+    ""
+}
+
+priv fn stored(key: str) -> Option<str> needs { plugin.Store } {
+    (try plugin.Store.get_text(key)).ok() ?? .None
+}
+
+pub fn init(ctx: plugin.InitContext) -> State
+    needs { std.sys.Random, plugin.Clipboard, plugin.Store, plugin.Notify }
+    fails { std.os.Errno, plugin.Error }
+{
+    let s = State {
+        remember_length: setting(ctx, "remember-length") == "true",
+        remember_options: setting(ctx, "remember-options") == "true",
+    }
+    if ctx.trigger is .Command { name, .. } && name == "copy" {
+        s.no_view = true
+        let recipe = Recipe {
+            length: setting(ctx, "length"),
+            numbers: setting(ctx, "numbers") == "true",
+            symbols: setting(ctx, "symbols") == "true",
+        }
+        match parse_length(recipe.length) {
+            .Some(length) => copy_password(length, recipe)?,
+            .None => plugin.Notify.toast(length_message()),
+        }
+        return s
+    }
+    if s.remember_length { s.recipe.length = stored(LENGTH_KEY) ?? "" }
+    if s.remember_options {
+        s.recipe.numbers = (stored(NUMBERS_KEY) ?? "true") == "true"
+        s.recipe.symbols = (stored(SYMBOLS_KEY) ?? "true") == "true"
+    }
+    s
+}
+
+priv fn read_recipe(fields: Vec<plugin.FieldEntry>) -> Recipe {
+    let recipe = Recipe {}
+    for field in fields {
+        match field.value {
+            .Text(text) if field.id == LENGTH_KEY => recipe.length = std.text.trim(text),
+            .Bool(on) if field.id == NUMBERS_KEY => recipe.numbers = on,
+            .Bool(on) if field.id == SYMBOLS_KEY => recipe.symbols = on,
+            _ => (),
+        }
+    }
+    recipe
+}
+
+priv fn remember(s: State) needs { plugin.Store } fails { plugin.Error } {
+    if s.remember_length { let _ = plugin.Store.set_text(LENGTH_KEY, s.recipe.length)? }
+    if s.remember_options {
+        let _ = plugin.Store.set_text(NUMBERS_KEY, "${s.recipe.numbers}")?
+        let _ = plugin.Store.set_text(SYMBOLS_KEY, "${s.recipe.symbols}")?
+    }
+}
+
+pub fn on(mut s: State, ev: plugin.Event)
+    needs { std.sys.Random, plugin.Clipboard, plugin.Store, plugin.Notify }
+    fails { std.os.Errno, plugin.Error }
+{
+    match ev {
+        .Submit { fields } => {
+            s.recipe = read_recipe(fields)
+            s.error = ""
+            s.length_error = ""
+            let length = parse_length(s.recipe.length) ?? {
+                s.length_error = length_message()
+                return
+            }
+            remember(s)?
+            copy_password(length, s.recipe)?
+        }
+        _ => (),
+    }
+}
+
+pub fn draw(s: State) -> plugin.View {
+    if s.no_view { return .None }
+    plugin.form(
+        [
+            .Text {
+                id: LENGTH_KEY,
+                label: "Number of characters",
+                placeholder: length_message(),
+                value: s.recipe.length.clone(),
+                error: s.length_error.clone(),
+            },
+            .Checkbox { id: NUMBERS_KEY, label: "Use numbers", value: s.recipe.numbers, error: "" },
+            .Checkbox { id: SYMBOLS_KEY, label: "Use special characters", value: s.recipe.symbols, error: "" },
+        ],
+        title: "Password Generator",
+        submit_label: "Generate Password",
+        error: s.error.clone(),
+    )
+}

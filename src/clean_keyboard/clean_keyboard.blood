@@ -1,0 +1,104 @@
+/// Clean Keyboard: block the keys for a chosen time so the user can wipe the keyboard. The host owns
+/// the lock and always ends it by itself; this side starts it, shows the time left and ends it early.
+namespace switchblade
+
+/// What the host answers to a lock request.
+@derive(Eq, Copy)
+pub enum KeyboardLockReply { Locked, NeedsAccessibility, Failed }
+
+@derive(Eq, Copy)
+pub enum KeyboardLock {
+    Open
+    /// `ends_s` is `.None` for a lock that stays until the user ends it.
+    Locked { ends_s: Option<i64> }
+}
+
+pub struct CleanDuration {
+    pub title: str
+    /// 0 for no limit.
+    pub secs: u64
+}
+
+priv fn clean_durations() -> Vec<CleanDuration> {
+    [
+        CleanDuration { title: "15 seconds", secs: 15 },
+        CleanDuration { title: "30 seconds", secs: 30 },
+        CleanDuration { title: "1 minute", secs: 60 },
+        CleanDuration { title: "2 minutes", secs: 120 },
+        CleanDuration { title: "5 minutes", secs: 300 },
+        CleanDuration { title: "1 hour", secs: 3600 },
+        CleanDuration { title: "Until I unlock it", secs: 0 },
+    ]
+}
+
+/// The rows of the view: none while the keyboard is locked.
+priv fn clean_row_count(lock: KeyboardLock) -> u64 {
+    if lock is .Open { clean_durations().len() } else { 0 }
+}
+
+priv fn clean_viewport(lock: KeyboardLock) -> ListViewport {
+    ListViewport.standard(LIST_TOP, clean_row_count(lock))
+}
+
+priv fn build_clean_actions(lock: KeyboardLock) -> Vec<RowAction> {
+    [if lock is .Open {
+        act_make(RowActionKind.KeyboardLock, "Lock Keyboard", "lock", "↵")
+    } else {
+        act_make(RowActionKind.KeyboardUnlock, "Unlock Keyboard", "lock.open", "⌃U")
+    }]
+}
+
+priv fn app_clean_lock(mut st: LauncherState, now_ns: u64) needs { System, std.sys.Clock } {
+    let choices = clean_durations()
+    if !(st.live.keyboard is .Open) || st.selected >= choices.len() { return () }
+    let secs = choices[st.selected].secs
+    match if st.is_live() { System.keyboard_lock(secs) } else { KeyboardLockReply.Locked } {
+        .Locked => {
+            let ends_s: Option<i64> = if secs == 0 { .None } else { .Some(now_epoch_s() + secs.to_i64()) }
+            st.live.keyboard = .Locked { ends_s }
+            ActionsMenuState.close(mut st.overlay.actions)
+            app_clear_toast(mut st)
+            st.dirty = true
+        }
+        .NeedsAccessibility => app_refuse(mut st, "Allow Accessibility in Settings to lock the keyboard", now_ns)
+        .Failed => app_refuse(mut st, "Couldn't lock the keyboard", now_ns)
+    }
+}
+
+/// End the lock, if there is one. Leaving or hiding the view always goes through here.
+priv fn app_clean_unlock(mut st: LauncherState) needs { System } {
+    if st.live.keyboard is .Open { return () }
+    if st.is_live() { System.keyboard_unlock() }
+    st.live.keyboard = .Open
+    st.dirty = true
+}
+
+priv fn app_clean_action(mut st: LauncherState, act: RowActionKind, now_ns: u64) needs { System, std.sys.Clock } {
+    match act {
+        RowActionKind.KeyboardLock => app_clean_lock(mut st, now_ns)
+        RowActionKind.KeyboardUnlock => app_clean_unlock(mut st)
+        _ => ()
+    }
+}
+
+priv fn app_clean_key(mut st: LauncherState, mut vs: LauncherViewState, key: u32, mods: KeyMods, now_ns: u64) needs { System, std.sys.Clock } {
+    if mods.ctrl && !mods.cmd && !mods.alt && key == 'u' {
+        app_clean_unlock(mut st)
+    } else if key == KEY_RETURN {
+        app_clean_lock(mut st, now_ns)
+    } else if st.live.keyboard is .Open {
+        app_step_list(mut st, mut vs, clean_viewport(st.live.keyboard), key, mods, now_ns)
+    }
+}
+
+/// Follow the lock that the host ended: at its limit, with ⌃U, or because the screen locked.
+priv fn app_clean_tick(mut st: LauncherState, now_s: i64, now_ns: u64) needs { System } {
+    let .Locked { ends_s } = st.live.keyboard else { return () }
+    let done = if st.is_live() { !System.keyboard_locked() } else { now_s >= (ends_s ?? now_s + 1) }
+    if done {
+        app_clean_unlock(mut st)
+        app_set_toast(mut st, "Keyboard unlocked", now_ns)
+    } else if st.visible {
+        st.dirty = true
+    }
+}
