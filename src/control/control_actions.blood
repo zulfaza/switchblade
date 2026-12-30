@@ -1,0 +1,176 @@
+/// Actions of one search result: `actions.list` and `actions.run`.
+namespace switchblade
+
+priv const CTL_ACTION_ROWS: u64 = 50
+
+/// What an action needs before the command line may run it.
+@derive(Eq, Copy)
+priv enum CtlActionGate {
+    Free,
+    /// It destroys something or stops work.
+    Confirm,
+    /// It continues in the panel.
+    Panel,
+    /// It reads the selection or the clipboard.
+    Private,
+}
+
+/// The ID and gate of an action. `.None` for an action that has its own command or needs the open panel.
+priv fn ctl_action_spec(kind: RowActionKind) -> Option<(str, CtlActionGate)> {
+    match kind {
+        .Open => .Some(("open", .Free))
+        .OpenUrl => .Some(("open-url", .Free))
+        .RunCommand | .RunScript | .RunExtension => .Some(("run", .Free))
+        .RevealInFinder => .Some(("reveal", .Free))
+        .OpenInTerminal => .Some(("open-in-terminal", .Free))
+        .OpenInEditor => .Some(("open-in-editor", .Free))
+        .HideApp => .Some(("hide", .Free))
+        .CopyFile => .Some(("copy-file", .Free))
+        .PasteFile => .Some(("paste-file", .Free))
+        .CopyPath => .Some(("copy-path", .Free))
+        .CopyName => .Some(("copy-name", .Free))
+        .CopyResult => .Some(("copy", .Free))
+        .PasteClip => .Some(("paste", .Free))
+        .CopyRgb => .Some(("copy-rgb", .Free))
+        .CopyHsl => .Some(("copy-hsl", .Free))
+        .CopyOklch => .Some(("copy-oklch", .Free))
+        .CopyUrl => .Some(("copy-url", .Free))
+        .CopyEmoji => .Some(("copy-emoji", .Free))
+        .CopyPid => .Some(("copy-pid", .Free))
+        .CopyCurl => .Some(("copy-curl", .Free))
+        .OpenPortUrl => .Some(("open-port-url", .Free))
+        .RefreshQuote => .Some(("refresh-price", .Free))
+        .CopySnippet => .Some(("copy-snippet", .Free))
+        .PasteSnippet => .Some(("paste-snippet", .Free))
+        .ToggleFavorite => .Some(("favorite", .Free))
+        .HideItem => .Some(("hide-item", .Free))
+        .AudioSetBoth => .Some(("switch-output-and-input", .Free))
+        .OcOpenInOpenCode => .Some(("open-in-opencode", .Free))
+        .OcCopySessionId => .Some(("copy-session-id", .Free))
+        .RunAsAdmin => .Some(("run-as-admin", .Confirm))
+        .QuitApp => .Some(("quit", .Confirm))
+        .RestartApp => .Some(("restart", .Confirm))
+        .ForceQuitApp => .Some(("force-quit", .Confirm))
+        .KillTerm => .Some(("kill", .Confirm))
+        .KillForce => .Some(("force-kill", .Confirm))
+        .DeleteQuicklink => .Some(("delete-quicklink", .Confirm))
+        .DeleteWindowSize => .Some(("delete-window-size", .Confirm))
+        .ResetItemRanking => .Some(("reset-ranking", .Confirm))
+        .ResetQueryRanking => .Some(("reset-query-ranking", .Confirm))
+        .OcApprovePermission => .Some(("approve-permission", .Confirm))
+        .OcDenyPermission => .Some(("deny-permission", .Confirm))
+        .OcInterruptSession => .Some(("interrupt-session", .Confirm))
+        .OpenWith => .Some(("open-with", .Panel))
+        .QuickLook => .Some(("quick-look", .Panel))
+        .UninstallApp => .Some(("uninstall", .Panel))
+        .AnalyzeStorage => .Some(("analyze-storage", .Panel))
+        .UseAnswer => .Some(("use-answer", .Panel))
+        .StageExtArg => .Some(("type-argument", .Panel))
+        .EditSnippet => .Some(("edit-snippet", .Panel))
+        .EditQuicklink => .Some(("edit-quicklink", .Panel))
+        .EditWindowSize => .Some(("edit-window-size", .Panel))
+        .OpenExtPrefs => .Some(("preferences", .Panel))
+        .OcQuickSteer => .Some(("steer", .Panel))
+        .RunScriptSelectionPaste => .Some(("run-on-selection", .Private))
+        .RunScriptClipboardCopy => .Some(("run-on-clipboard", .Private))
+        _ => .None
+    }
+}
+
+/// The row that `target` names: a command by title or key, an extension key, or the best search result.
+/// The second value is the query that the row learns from.
+priv fn ctl_run_target(mut st: LauncherState, host: HostHandle, target: str, now_ns: u64) -> Result<(DisplayRow, str), str> needs { AppServices, std.sys.Clock, std.sys.Random } {
+    let low = std.text.lower(target)
+    let audio = audio_is_cmd_slug(low) || (st.platform.is_macos() && (low.starts_with("input: ") || low.starts_with("output: ")))
+    if audio && st.platform.is_macos() && st.is_live() {
+        app_audio_reload(mut st)
+        if st.mode is ViewMode.Root {
+            let keep_uri = root_selected_uri(st)
+            app_refresh_root_selection(mut st, host, keep_uri)
+        }
+    }
+    if ctl_find_exact_cmd(st.catalog.cmds, target) is .Some((cid, by_slug)) {
+        let c = st.catalog.cmds[cid.raw.to_u64()]
+        let row = row_from_cmd_rc(st.catalog.cmds, cid, OverrideStore.is_pinned(st.overrides, c.slug), RankReceipt {})
+        return .Ok((row, if by_slug { "" } else { target.clone() }))
+    }
+    if audio { return .Err("Audio device unavailable") }
+    if OverrideStore.ext_allows(st.overrides, target) && ExtRegistry.find_uri(st.catalog.exts, target) is .Some(ecmd) {
+        let row = row_from_ext(ecmd, RowBuildFlags { pinned: OverrideStore.is_pinned(st.overrides, ecmd.uri_key), has_sel: app_script_selection(st).len() > 0 }, RankReceipt {})
+        return .Ok((row, ""))
+    }
+    app_prepare_root_sources(mut st, host, target, now_ns)
+    let rows = ctl_live_root_rows(st, target, 5, false)
+    if rows.len() == 0 { .Err("no matching command, app, or quicklink for: $target") } else { .Ok((rows[0].clone(), target.clone())) }
+}
+
+/// The row of an `actions` request: row number `row` of the search results, or the row that `run` runs.
+priv fn ctl_actions_target(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> Result<(DisplayRow, str), str> needs { AppServices, std.sys.Clock, std.sys.Random } {
+    let query = json_trimmed(req, "query")
+    if query.len() == 0 { return .Err("query is required") }
+    if !json_has(req, "row") { return ctl_run_target(mut st, host, query, now_ns) }
+    let n = json_u64(req, "row", 0)
+    if n == 0 || n > CTL_ACTION_ROWS { return .Err("row is a number from 1 to $CTL_ACTION_ROWS") }
+    app_prepare_root_sources(mut st, host, query, now_ns)
+    let rows = ctl_live_root_rows(st, query, CTL_ACTION_ROWS, false)
+    if n > rows.len() { return .Err("the search '$query' has ${rows.len()} results") }
+    .Ok((rows[n - 1].clone(), query))
+}
+
+priv struct CtlAction {
+    id: str
+    title: str
+    kind: RowActionKind
+    gate: CtlActionGate
+}
+
+priv fn ctl_row_actions(st: LauncherState, row: DisplayRow, query: str) -> Vec<CtlAction> needs { std.sys.Clock } {
+    let out: Vec<CtlAction> = []
+    for a in root_row_actions(st, row, query, now_epoch_s()) {
+        if ctl_action_spec(a.kind) is .Some((id, gate)) { out.push(CtlAction { id, title: a.title.clone(), kind: a.kind, gate }) }
+    }
+    out
+}
+
+priv fn ctl_actions_row_json(row: DisplayRow) -> str {
+    "{\"kind\":${jstr(ctl_row_kind_name(row.kind))},\"title\":${jstr(row.title)},\"key\":${jstr(if row.uri_key.len() > 0 { row.uri_key } else { row.quicklink_key })}}"
+}
+
+priv fn ctl_actions_list(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock, std.sys.Random } {
+    match ctl_actions_target(mut st, host, req, now_ns) {
+        .Err(problem) => ctl_err_json(problem)
+        .Ok((row, query)) => {
+            let items: Vec<str> = ["{\"id\":${jstr(a.id)},\"title\":${jstr(a.title)},\"confirm\":${jbool(a.gate is .Confirm)},\"reveal\":${jbool(a.gate is .Panel)},\"private\":${jbool(a.gate is .Private)}}" for a in ctl_row_actions(st, row, query)]
+            ctl_ok_json("{\"row\":${ctl_actions_row_json(row)},\"actions\":[${std.text.join(items, ",")}]}")
+        }
+    }
+}
+
+priv fn ctl_actions_run(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (row, query) = match ctl_actions_target(mut st, host, req, now_ns) {
+        .Ok(hit) => hit
+        .Err(problem) => return ctl_err_json(problem)
+    }
+    let name = std.text.lower(json_trimmed(req, "action"))
+    let actions = ctl_row_actions(st, row, query)
+    let known: Vec<str> = [a.id.clone() for a in actions]
+    let act = for a in actions { if a.id == name || std.text.lower(a.title) == name { break a.clone() } } else { return ctl_err_json("${row.title} has no action '$name'; it has: ${std.text.join(known, ", ")}") }
+    let confirmed = json_bool(req, "confirm", false)
+    let reveal = json_bool(req, "reveal", false)
+    match act.gate {
+        .Confirm => if !confirmed { return ctl_err_json("${act.title} on ${row.title} needs confirmation: run it again with --confirm (\"confirm\": true)") }
+        .Panel => if !reveal { return ctl_err_json("${act.title} continues in Switchblade: run it again with --reveal (\"reveal\": true)") }
+        .Private => if st.redacts_private() { return ctl_err_json(PRIVACY_GATE) }
+        .Free => ()
+    }
+    if reveal && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+    let shown = ctl_actions_row_json(row)
+    let title = row.title.clone()
+    let mark = ctl_message_mark(st)
+    if !app_exec_ctl_root_row(mut st, mut vs, host, CtlRootRun { row, query, confirm: if confirmed { .Confirmed } else { .Ask }, action: .Some(act.kind) }, now_ns) {
+        return ctl_err_json("${act.title} on $title needs confirmation: run it again with --confirm (\"confirm\": true)")
+    }
+    let message = ctl_message_since(st, mark)
+    if ctl_message_refuses(message) { return ctl_err_json(message) }
+    ctl_ok_json("{\"row\":$shown,\"action\":${jstr(act.id)},\"message\":${if message.len() > 0 { jstr(message) } else { "null" }},\"visible\":${jbool(st.visible)}}")
+}

@@ -578,3 +578,37 @@ test "feature tools list a schema and refuse wrong arguments" {
     assert mcp_build_ctl_request("switchblade_ext_run", json_test_value("{\"key\":\"uuid/generate\",\"limit\":3.0}")) == .Some("{\"op\":\"ext.run\",\"key\":\"uuid/generate\",\"limit\":3}")
     for bad in ["{}", "{\"key\":4}", "{\"key\":\"a\",\"secrets\":{}}", "[]"] { assert mcp_build_ctl_request("switchblade_ext_run", json_test_value(bad)) is .None }
 }
+
+test "actions list and run the choices of one result behind their gates" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.cat = CatalogIndex.demo()
+        st.catalog.quicklinks = builtin_quicklinks()
+        app_set_query_plain(mut st, "keepme")
+        app_rebuild_rows(mut st, host)
+        for ai: u64 in 0..st.catalog.cat.apps.len() { if st.catalog.cat.apps[ai].title == "Safari" { st.catalog.cat.apps[ai].is_running = true } }
+
+        let listed = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"actions.list\",\"query\":\"safari\"}", 2_000)
+        for id in ["open", "reveal", "copy-path", "quit", "favorite", "hide-item"] { assert listed.contains("\"id\":\"$id\"") }
+        assert !listed.contains("alias")
+
+        let run = "{\"op\":\"actions.run\",\"query\":\"safari\",\"action\":"
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$run\"explode\"}", 2_000))
+        assert ctl_dispatch_live(mut st, mut vs, host, "$run\"force-quit\"}", 2_000).contains("--confirm")
+        let copied = ctl_dispatch_live(mut st, mut vs, host, "$run\"copy-path\"}", 2_000)
+        assert copied.contains("\"message\":\"Copied path\"") && st.query == "keepme"
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$run\"favorite\"}", 3_000))
+        assert OverrideStore.is_pinned(st.overrides, "app:/Applications/Safari.app") == ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"actions.list\",\"query\":\"safari\"}", 3_000).contains("Unpin Favorite")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$run\"hide-item\"}", 4_000))
+        assert OverrideStore.is_hidden(st.overrides, "app:/Applications/Safari.app")
+
+        // A quicklink goes away only with the confirmation.
+        let del = "{\"op\":\"actions.run\",\"query\":\"gh\",\"action\":\"delete-quicklink\""
+        let before = st.catalog.quicklinks.len()
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$del}", 5_000)) && st.catalog.quicklinks.len() == before
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"actions.run\",\"query\":\"gh\",\"action\":\"edit-quicklink\"}", 5_000).contains("--reveal")
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"actions.list\",\"query\":\"safari\",\"row\":51}", 5_000).contains("from 1 to 50")
+    }
+}
