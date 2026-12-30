@@ -32,6 +32,9 @@ memory and engine limits without executing it, prints a permission summary (flag
 host as `plaintext/LAN`), and prompts for confirmation in an interactive terminal. Pass `--yes`
 (or `-y`) to approve non-interactively.
 
+For an update, `ext install` also lists the permissions that the installed version does not have. A running Switchblade
+loads the new version at once. After `ext remove`, it closes the instances, the schedule and the menu bar item.
+
 Building a plugin requires `wasm-ld` (from LLVM/LLD) alongside the pinned Blood toolchain
 (`scripts/toolchain.sh`). Pass `-o <output.wasm>` to change the output path or `--dev` for a debug
 build. End users
@@ -43,7 +46,7 @@ Manage, validate, or inspect installed plugins:
 switchblade ext list
 switchblade ext validate plugins/uuid
 switchblade ext logs uuid
-switchblade ext remove uuid            # remove installed files, keep stored data
+switchblade ext remove uuid            # remove installed files and switches, keep stored data
 switchblade ext remove uuid --purge    # also delete KV, secrets, and log files
 ```
 
@@ -146,7 +149,7 @@ refresh_s = 300             # seconds between refreshes, minimum 60 (default 300
   minimum 60 s). The host caches the returned `View.Widget(WidgetCard)`, closes the instance as soon
   as no HTTP requests remain in flight, and appends cached cards to the empty Root widget strip up to
   the 3-card strip limit. Activating a card with a non-empty `command` launches
-  `ext:<slug>/<command>` with `arg`.
+  `ext:<slug>/<command>` with `arg`. The command must be a WASM command.
 
 ### Background refresh (`interval`)
 
@@ -157,9 +160,10 @@ The host makes a new instance for each run, and closes it when no request is in 
   active at the same time, and one command never has two. At most 32 commands have a schedule.
 - **Errors:** after a trap, a time limit or an error, the delay doubles for each failure in a row, up to one day. The
   next good run brings back the interval. The reason is in `switchblade ext logs <slug>`.
-- **Refused calls:** the clipboard, the selection, the frontmost app, opening URLs or apps, and closing the panel.
-- **Pauses:** no run starts while the computer sleeps, while the same command is open, or while a required preference
-  has no value.
+- **Refused calls:** the clipboard, the selection, the frontmost app, toasts, opening URLs or apps, and closing the
+  panel. The host does not read these facts for a background run.
+- **Pauses:** no run starts while the panel is open, while the computer sleeps, while the same command is open, or
+  while a required preference has no value.
 - **Switch:** `ext install` shows the interval. The user turns the refresh off in Settings › Extensions › Background
   Refresh, or adds `ext:<slug>/<name>#background` to the `extensions.disabled` config key. To disable or remove the
   extension also stops its runs. Demo mode starts no runs.
@@ -170,9 +174,11 @@ After each good background run, the host draws the view `SLOT_MAIN`. When the pl
 the host shows its `title`, `icon` (an SF Symbol name) and up to 16 `items` in a native menu. Another view keeps the old
 content.
 
-- An item has one target: `.None` (text only), `.Command { name, arg }` (a command of the same extension) or
+- An item has one target: `.None` (text only), `.Command { name, arg }` (a WASM command of the same extension) or
   `.OpenUrl { url }` (a scheme from `open`). The host runs the target itself, thus no plugin instance stays open.
-- The host cuts the title at 60 bytes and each item at 120 bytes. It adds Refresh Now and Remove from Menu Bar.
+- A click on a menu that the plugin redrew after the menu opened starts nothing.
+- The host cuts the title at 60 bytes and each item at 120 bytes. An `arg` over 1 KiB or a URL over 4 KiB makes the
+  item text only. It adds Refresh Now and Remove from Menu Bar.
 - The item is off until the user turns on Settings › Extensions › Show in Menu Bar, or adds `ext:<slug>/<name>` to the
   `extensions.menu_bar` config key. At most 8 items show at the same time.
 - Only macOS has these items. On other computers the background refresh runs, but nothing shows.
@@ -192,7 +198,8 @@ The host draws the form, checks the values and keeps them. The plugin only reads
   Settings › Extensions. If a required preference has no value, the form opens before the command runs, and Save & Run
   starts the command. Inline search and widgets wait until the value is there.
 - Passwords stay in the `0600` secret store. All other values are in `plugin-<slug>.prefs`, which is also `0600`.
-- A saved change closes the running instances of the plugin, so the next run starts with the new values.
+- A saved change closes the running instances of the plugin, so the next run starts with the new values. This is also
+  true for `ext prefs`, which sends the change to the running app.
 - `ext remove --purge` and Reset Plugin Data also delete the preferences.
 
 ```sh
@@ -217,8 +224,8 @@ These calls are read-only, and the host checks the capability on each call.
 
 `CalendarQuery` reads each event that touches `[from_s, to_s)`. The range is at most 366 days, `limit` is 1–500
 (default 100), and `calendar_ids` holds at most 64 IDs (empty reads all calendars). One plugin can have 4 calendar
-reads in flight. `truncated = true` tells you that `limit` or the 256 KiB answer limit cut the list. An event has a
-title, start, end, UTC offsets, all-day flag, location, meeting URL, status, your response and calendar ID. It has no
+reads in flight; all instances of one extension share this limit. `truncated = true` tells you that `limit` or the 256 KiB answer limit cut the list. An event has an
+`id` (the same for each repeat, so join it with `start_s`), title, start, end, UTC offsets, all-day flag, location, meeting URL, status, your response and calendar ID. It has no
 notes and no attendees.
 
 The calendar works on macOS only. On other computers, the answer is an error of kind `Unavailable`. When the user did
