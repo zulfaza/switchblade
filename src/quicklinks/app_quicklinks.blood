@@ -71,14 +71,22 @@ priv fn app_open_quicklinks_view(mut st: LauncherState, mut vs: LauncherViewStat
     app_enter_mode(mut st, mut vs, host, ViewMode.Quicklinks)
 }
 
+/// Whether the form shows. A draft that waits behind another view does not count.
+priv fn ql_editor_open(st: LauncherState) -> bool {
+    st.mode is ViewMode.Quicklinks && st.overlay.ql_editor.editing
+}
+
 /// Whether the form shows unsaved changes, which the next summon opens again.
 priv fn app_ql_draft_showing(st: LauncherState) -> bool {
     st.mode is ViewMode.Quicklinks && QuicklinkEditorState.has_changes(st.overlay.ql_editor)
 }
 
-/// Leaving the form drops it, but unsaved changes wait until Quicklinks shows again.
+/// Leaving the form drops it, but unsaved changes wait until Quicklinks shows again. The view that opened the
+/// form is gone by then, so the draft closes to the list, and its application picker is closed.
 priv fn app_ql_editor_reset(mut st: LauncherState) {
-    if !QuicklinkEditorState.has_changes(st.overlay.ql_editor) { QuicklinkEditorState.cancel(mut st.overlay.ql_editor) }
+    if !QuicklinkEditorState.has_changes(st.overlay.ql_editor) { return QuicklinkEditorState.cancel(mut st.overlay.ql_editor) }
+    st.overlay.ql_editor.picker = QuicklinkAppPicker {}
+    st.overlay.ql_editor.return_mode = ViewMode.Quicklinks
 }
 
 /// True, with the reason in the footer, when unsaved changes hold the only form.
@@ -146,7 +154,10 @@ priv fn app_edit_quicklink_from_root(mut st: LauncherState, mut vs: LauncherView
     if idx < st.catalog.quicklinks.len() {
         let link = st.catalog.quicklinks[idx].clone()
         app_enter_mode(mut st, mut vs, host, ViewMode.Quicklinks)
-        if app_ql_draft_showing(st) && st.overlay.ql_editor.original is .Some(original) && same_quicklink(original, link) { return () }
+        if app_ql_draft_showing(st) && st.overlay.ql_editor.original is .Some(original) && same_quicklink(original, link) {
+            st.overlay.ql_editor.return_mode = ViewMode.Root
+            return ()
+        }
         if app_ql_draft_refuses(mut st, now_ns) { return () }
         QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, link)
         st.overlay.ql_editor.return_mode = ViewMode.Root
@@ -229,11 +240,12 @@ priv fn ctl_remove_quicklink_bindings_offline(home: str, key: str) needs { Store
     }
 }
 
+/// Save the form. A link that was deleted while its draft waited comes back; one that changed is refused.
 priv fn app_quicklinks_save_editor(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if st.overlay.ql_editor.original is .Some(original) {
         let found = for link in st.catalog.quicklinks { if same_quicklink(link, original) { break true } } else { false }
-        if !found {
-            st.overlay.ql_editor.error = "This link changed elsewhere. Reopen it to edit the latest version."
+        if !found && quicklink_find_idx(st.catalog.quicklinks, original.keyword_lower) is .Some(_) {
+            st.overlay.ql_editor.error = "This link changed elsewhere. Copy your edits, then cancel."
             st.dirty = true
             return ()
         }
