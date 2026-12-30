@@ -1,0 +1,175 @@
+/// What `switchblade ext install` shows before it asks: the permissions of a manifest, and which of
+/// them the installed version does not have.
+namespace switchblade
+
+/// One thing that an extension may do. `key` changes when the thing itself changes.
+priv struct ExtPermission {
+    key: str
+    label: str
+}
+
+/// The extension that an install replaces.
+priv enum ExtInstalled {
+    Absent,
+    Unreadable,
+    Present { manifest: ExtManifest },
+}
+
+priv fn ext_push_joined(mut buf: std.bytes.Bytes, items: Vec<str>) {
+    for i: u64 in 0..items.len() {
+        if i > 0 { buf.push_str(", ") }
+        buf.push_str(ext_consent_text(items[i]))
+    }
+}
+
+/// Manifest text on one line, so that it cannot add or hide lines of the question.
+priv fn ext_consent_text(s: str) -> str { plugin.sanitize_text(s, false) }
+
+priv fn ext_permission(kind: str, detail: str) -> ExtPermission {
+    ExtPermission { key: "$kind:$detail", label: "$kind: ${ext_consent_text(detail)}" }
+}
+
+/// Commands that start a program, a script or a URL without the WebAssembly sandbox.
+priv fn ext_target_permissions(m: ExtManifest) -> Vec<ExtPermission> {
+    let out: Vec<ExtPermission> = []
+    for c in m.commands {
+        if c.argv.len() > 0 {
+            out.push(ExtPermission { key: "argv:${c.name}:${std.text.join(c.argv, "\n")}", label: ext_consent_text("argv: ${c.name} (${c.argv[0]})") })
+        } else if c.applescript.len() > 0 {
+            out.push(ExtPermission { key: "applescript:${c.name}:${c.applescript}", label: ext_consent_text("applescript: ${c.name}") })
+        } else if c.prompt.len() > 0 {
+            out.push(ExtPermission { key: "prompt:${c.name}:${c.prompt}", label: ext_consent_text("prompt: ${c.name}") })
+        } else if c.url.len() > 0 {
+            out.push(ExtPermission { key: "url:${c.name}:${c.url}", label: ext_consent_text("url: ${c.name} (${c.url})") })
+        }
+    }
+    out
+}
+
+/// Every permission of `m`, one entry for each host, scheme, app and command.
+priv fn ext_permissions(m: ExtManifest) -> Vec<ExtPermission> {
+    let out = ext_target_permissions(m)
+    if m.schema != 2 { return out }
+    let g = m.wasm_grants
+    for host in g.http { out.push(ext_permission("http", host)) }
+    if !(g.clipboard is .None) { out.push(ext_permission("clipboard", "write")) }
+    if g.clipboard is .ReadWrite { out.push(ext_permission("clipboard", "read")) }
+    if g.store { out.push(ext_permission("store", "scoped key-value storage")) }
+    if g.secrets { out.push(ext_permission("secrets", "scoped private secret storage")) }
+    if g.notify { out.push(ext_permission("notify", "toasts")) }
+    for scheme in g.open_schemes { out.push(ext_permission("open", scheme)) }
+    if g.selection { out.push(ext_permission("selection", "read selected text")) }
+    if g.calendar { out.push(ext_permission("calendar", "read calendars and events")) }
+    if g.frontmost_app { out.push(ext_permission("frontmost_app", "read the name of the app in front")) }
+    for app in g.open_apps { out.push(ext_permission("open_apps", app)) }
+    for c in m.commands {
+        if c.interval_s is .Some(seconds) { out.push(ext_permission("background", "${c.name} every ${ext_interval_label(seconds)}")) }
+        if c.menu_bar { out.push(ext_permission("menu bar", c.name)) }
+    }
+    out
+}
+
+/// What `next` may do that the installed version may not, as text for the install question.
+priv fn ext_update_notice(installed: ExtInstalled, next: ExtManifest) -> str {
+    let old = match installed {
+        .Absent => return ""
+        .Unreadable => return "The installed version cannot be read, so treat each permission as new.\n"
+        .Present { manifest } => manifest.clone()
+    }
+    let had = ext_permissions(old)
+    let added: Vec<str> = [p.label.clone() for p in ext_permissions(next) if !had.any(|h: ExtPermission| -> bool { h.key == p.key })]
+    if next.schema == 2 && (old.schema != 2 || next.wasm_grants.memory_mb > old.wasm_grants.memory_mb) {
+        added.push("memory: ${next.wasm_grants.memory_mb} MiB")
+    }
+    let from = if old.version.len() > 0 { ext_consent_text("version ${old.version}") } else { "the installed version" }
+    if added.len() == 0 { return "No new permissions since $from.\n" }
+    "New since $from:\n  + ${std.text.join(added, "\n  + ")}\n"
+}
+
+/// Format a human-readable permission summary for `switchblade ext install`.
+priv fn ext_format_permissions(m: ExtManifest) -> str {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let title = if m.title.len() > 0 { m.title.clone() } else { m.slug.clone() }
+    buf.push_str(ext_consent_text("$title (${m.slug})"))
+    if m.version.len() > 0 { buf.push_str(ext_consent_text(" v${m.version}")) }
+    buf.push_str(" [schema ${m.schema}]\n")
+
+    let names: Vec<str> = Vec.with_capacity<str>(m.commands.len())
+    for c in m.commands { names.push(c.name.clone()) }
+    buf.push_str("Commands (${m.commands.len()}): ")
+    if names.len() == 0 { buf.push_str("none") } else { ext_push_joined(mut buf, names) }
+    buf.push_byte('\n')
+
+    if m.schema == 2 {
+        let g = m.wasm_grants
+        buf.push_str("Memory: ${g.memory_mb} MiB\n")
+        buf.push_str("Permissions:\n")
+        let any_cap = false
+        if g.http.len() > 0 {
+            any_cap = true
+            buf.push_str("  - http: ")
+            for i: u64 in 0..g.http.len() {
+                if i > 0 { buf.push_str(", ") }
+                let host = g.http[i]
+                buf.push_str(ext_consent_text(host))
+                if std.text.lower(host).starts_with("http://") {
+                    buf.push_str(" (plaintext/LAN)")
+                }
+            }
+            buf.push_byte('\n')
+        }
+        match g.clipboard {
+            .None => ()
+            .Write => { any_cap = true; buf.push_str("  - clipboard: write\n") }
+            .ReadWrite => { any_cap = true; buf.push_str("  - clipboard: read_write\n") }
+        }
+        if g.store { any_cap = true; buf.push_str("  - store: scoped key-value storage\n") }
+        if g.secrets { any_cap = true; buf.push_str("  - secrets: scoped private secret storage\n") }
+        if g.notify { any_cap = true; buf.push_str("  - notify: toasts\n") }
+        if g.open_schemes.len() > 0 {
+            any_cap = true
+            buf.push_str("  - open: ")
+            ext_push_joined(mut buf, g.open_schemes)
+            buf.push_byte('\n')
+        }
+        if g.selection { any_cap = true; buf.push_str("  - selection: read selected text on launch and on your actions\n") }
+        if g.calendar { any_cap = true; buf.push_str("  - calendar: read calendars and events\n") }
+        if g.frontmost_app { any_cap = true; buf.push_str("  - frontmost_app: read the name of the app in front\n") }
+        if g.open_apps.len() > 0 {
+            any_cap = true
+            buf.push_str("  - open_apps: ")
+            ext_push_joined(mut buf, g.open_apps)
+            buf.push_byte('\n')
+        }
+        if g.sensitive { any_cap = true; buf.push_str("  - sensitive: omit from history and frecency\n") }
+        if !any_cap {
+            buf.push_str("  - none (fully isolated)\n")
+        }
+        for c in m.commands {
+            if c.interval_s is .Some(seconds) { buf.push_str("Background: ${ext_consent_text(c.name)} every ${ext_interval_label(seconds)}\n") }
+            if c.menu_bar { buf.push_str("Menu bar: ${ext_consent_text(c.name)} (off until you turn it on, macOS only)\n") }
+        }
+        let targets = ext_target_permissions(m)
+        if targets.len() > 0 {
+            buf.push_str("Commands outside the sandbox:\n")
+            for t in targets { buf.push_str("  - ${t.label}\n") }
+        }
+        if m.prefs.len() > 0 {
+            let labels: Vec<str> = ["${p.title} (${ext_pref_type_name(p.kind)}${if p.required { ", required" } else { "" }})" for p in m.prefs]
+            buf.push_str("Preferences (${m.prefs.len()}): ")
+            ext_push_joined(mut buf, labels)
+            buf.push_byte('\n')
+        }
+    } else {
+        buf.push_str("Targets:\n")
+        let targets = ext_target_permissions(m)
+        for t in targets { buf.push_str("  - ${t.label}\n") }
+        if m.caps.sensitive {
+            buf.push_str("  - sensitive: omit from history and frecency\n")
+        }
+        if targets.len() == 0 {
+            buf.push_str("  - none\n")
+        }
+    }
+    bytes_into_str(buf)
+}

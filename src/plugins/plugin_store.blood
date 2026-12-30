@@ -39,6 +39,11 @@ priv fn plugin_has_sibling_instance(st: LauncherState, slug: str, source_instanc
             return true
         }
     }
+    for i: u64 in 0..st.live.plugin_root.background.len() {
+        if st.live.plugin_root.background[i].module.slug == slug && st.live.plugin_root.background[i].run is .Some(run) && run.instance_id != source_instance_id {
+            return true
+        }
+    }
     false
 }
 
@@ -78,39 +83,59 @@ priv fn plugin_sync_live_kv(
             plugin_apply_kv_to_slot(mut st.live.plugin_root.plugin_widgets[i].inst, kv, is_secrets)
         }
     }
+    for i: u64 in 0..st.live.plugin_root.background.len() {
+        if st.live.plugin_root.background[i].module.slug != slug { continue }
+        let taken = std.mem.replace(mut st.live.plugin_root.background[i].run, Option<PluginBackgroundRun>.None)
+        if taken is .Some(run) {
+            if run.instance_id != source_instance_id {
+                if is_secrets { run.inst.replace_secrets(kv.clone()) } else { run.inst.replace_kv(kv.clone()) }
+            }
+            st.live.plugin_root.background[i].run = .Some(move run)
+        }
+    }
 }
 
-/// Persist `inst`'s KV or secrets store (refusing to overwrite a corrupt load) and sync sibling instances.
+/// Write what `inst` changed in its KV or secrets store onto the saved file, and give the result to
+/// `inst` and its siblings. A value that another writer saved in the meantime stays.
 priv fn plugin_persist_kv(
     mut st: LauncherState,
     slug: str,
     source_instance_id: u64,
-    inst: plugin.host.PluginInstance,
+    mut inst: plugin.host.PluginInstance,
     is_secrets: bool,
-) needs { Store } {
+) needs { Store, std.sys.Clock } {
     if slug.len() == 0 { return () }
     let corrupt = if is_secrets { inst.secrets_is_corrupt() } else { inst.kv_is_corrupt() }
     if corrupt { return () }
-    if st.home.len() > 0 {
-        let path = if is_secrets { plugin_secrets_path(st.home, slug) } else { plugin_kv_path(st.home, slug) }
-        if path.len() > 0 {
-            let text = if is_secrets { inst.secrets_text() } else { inst.kv_text() }
-            let _ = Store.write_private(path, text)
+    let changes = if is_secrets { inst.secrets_changes() } else { inst.kv_changes() }
+    let snap = if is_secrets { inst.secrets_snapshot() } else { inst.kv_snapshot() }
+    let path = if st.home.len() == 0 { "" } else if is_secrets { plugin_secrets_path(st.home, slug) } else { plugin_kv_path(st.home, slug) }
+    if path.len() > 0 && changes.len() > 0 {
+        let saved = plugin_load_kv(path)
+        if saved.commit(changes, .None) is .Err(e) {
+            inst.log_host_error("the store was not saved: ${e.detail}", now_epoch_s() * 1000)
+            return ()
         }
+        saved.raise_rev(snap.rev())
+        if !Store.write_private(path, saved.encode_text()) {
+            inst.log_host_error("the store was not saved", now_epoch_s() * 1000)
+            return ()
+        }
+        if is_secrets { inst.replace_secrets(saved.clone()) } else { inst.replace_kv(saved.clone()) }
+        snap = move saved
     }
     if plugin_has_sibling_instance(st, slug, source_instance_id) {
-        let snap = if is_secrets { inst.secrets_snapshot() } else { inst.kv_snapshot() }
         plugin_sync_live_kv(mut st, slug, source_instance_id, snap, is_secrets)
     }
 }
 
 /// Persist and sync the active `ViewMode.Plugin` instance's KV or secrets store.
-priv fn app_plugin_persist_store(mut st: LauncherState, is_secrets: bool) needs { Store } {
+priv fn app_plugin_persist_store(mut st: LauncherState, is_secrets: bool) needs { Store, std.sys.Clock } {
     let slug = st.live.plugin.slug.clone()
     if slug.len() == 0 { return () }
     let instance_id = st.live.plugin.instance_id
     let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
     let .Some(inst) = taken else { return () }
-    plugin_persist_kv(mut st, slug, instance_id, inst, is_secrets)
+    plugin_persist_kv(mut st, slug, instance_id, mut inst, is_secrets)
     st.live.plugin.inst = .Some(move inst)
 }

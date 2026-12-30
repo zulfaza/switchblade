@@ -6,10 +6,6 @@ priv const HOST_OUTPUT_WRITE: u32 = 2
 priv const HOST_CALL: u32 = 3
 priv const HOST_REPLY: u32 = 4
 
-priv const MIN_MEMORY_MB: u32 = 16
-priv const MAX_MEMORY_MB: u32 = 64
-priv const PAGES_PER_MB: u32 = 16
-
 /// Source of random bytes for `OP_RANDOM_BYTES` host calls.
 pub service Entropy {
     fn bytes(count: u32) -> Vec<u8>
@@ -43,6 +39,8 @@ pub struct Config {
     pub max_payload_bytes: u64 = 4_194_304u64
     pub max_call_depth: u32 = 512u32
     pub max_table_elements: u32 = 65_536u32
+    /// A run without the user: the host refuses the clipboard, the selection, the frontmost app, toasts, and all opens.
+    pub background: bool = false
 }
 
 /// Per-turn host snapshot supplied to `spawn` and `send_event`.
@@ -52,6 +50,8 @@ pub struct TurnInput {
     pub mono_ms: u64
     pub clipboard_text: str = ""
     pub clipboard_html: str = ""
+    pub frontmost: Option<plugin.AppInfo> = .None
+    pub selected_text: str = ""
 }
 
 /// Validated outbound HTTP request ready for the embedding host to execute.
@@ -66,6 +66,13 @@ pub struct OutboundHttp {
     pub timeout_ms: u32
 }
 
+/// What one calendar request reads.
+@derive(Eq)
+pub enum CalendarRead {
+    Calendars
+    Events(plugin.CalendarQuery)
+}
+
 /// Side effect emitted by a plugin during `spawn` or `send_event`.
 @derive(Eq)
 pub enum Effect {
@@ -75,6 +82,9 @@ pub enum Effect {
     ClipPaste { req_id: plugin.ReqId, clip: plugin.Clip, hide: bool }
     Toast { message: str }
     OpenUrl { url: str }
+    /// `may_prompt` is true only during a user gesture: the system may then ask for permission.
+    CalendarRead { req_id: plugin.ReqId, read: CalendarRead, may_prompt: bool }
+    OpenApp { bundle_id: str }
     ClosePanel
     StoreDirty
     SecretsDirty
@@ -98,10 +108,13 @@ pub struct PluginInstance {
     priv config: Config
     priv kv: PluginKv
     priv secrets: PluginKv
+    priv kv_journal: KvJournal
+    priv secrets_journal: KvJournal
     priv timers: PluginTimers
     priv logs: LogRing
     priv next_req_id: u64
     priv in_flight_http: Vec<u64>
+    priv in_flight_calendar: Vec<u64>
     priv trapped: bool
     priv last_trap: Option<plugin.TrapInfo>
     priv closed: bool
@@ -111,32 +124,6 @@ pub struct PluginInstance {
     priv cur_input: Vec<u8>
     priv cur_output: Vec<u8>
     priv last_reply: Vec<u8>
-}
-
-priv fn make_engine_config(memory_mb: u32, config: Config) -> bwasm.Config {
-    let clamped_mb: u32 = std.num.clamp(memory_mb, MIN_MEMORY_MB, MAX_MEMORY_MB)
-    let engine_config = bwasm.Config.default()
-    engine_config.fuel_metering = true
-    engine_config.enable_threaded_dispatch = false
-    engine_config.max_memory_pages = clamped_mb * PAGES_PER_MB
-    engine_config.max_call_depth = config.max_call_depth
-    engine_config.max_table_elements = config.max_table_elements
-    engine_config
-}
-
-/// Validate and compile a WebAssembly module under the plugin host's memory and fuel limits
-/// without instantiating it or executing guest code.
-pub fn validate_wasm(wasm_bytes: [u8], memory_mb: u32) -> Result<(), str> {
-    if wasm_bytes.len() < 8
-        || wasm_bytes[0] != 0x00 || wasm_bytes[1] != 0x61 || wasm_bytes[2] != 0x73 || wasm_bytes[3] != 0x6d
-        || wasm_bytes[4] != 0x01 || wasm_bytes[5] != 0x00 || wasm_bytes[6] != 0x00 || wasm_bytes[7] != 0x00 {
-        return .Err("invalid WebAssembly header (expected \\0asm version 1)")
-    }
-    let engine_config = make_engine_config(memory_mb, Config {})
-    let _compiled: bwasm.Module = try { bwasm.compile_with(wasm_bytes, engine_config)? } catch {
-        error => return .Err(bwasm.wasm_error_message(error)),
-    }
-    .Ok(())
 }
 
 /// Compile, instantiate, verify exports and ABI version, run optional constructors, and invoke
@@ -150,16 +137,27 @@ pub fn PluginInstance.spawn(
     init_context: plugin.InitContext,
     turn: TurnInput,
 ) -> Result<(PluginInstance, TurnOutcome), plugin.TrapInfo> needs { Entropy } {
-    let engine_config = make_engine_config(grants.memory_mb, config)
-
-    let compiled: bwasm.Module = try { bwasm.compile_with(wasm_bytes, engine_config)? } catch {
-        error => return .Err(make_trap(bwasm.wasm_error_message(error), 0, turn.now_ms)),
+    match CompiledModule.compile(wasm_bytes, grants.memory_mb, config) {
+        .Ok(compiled) => PluginInstance.spawn_compiled(compiled, grants, config, kv, secrets, init_context, turn),
+        .Err(reason) => .Err(make_trap(reason, 0, turn.now_ms)),
     }
+}
 
-    let store = bwasm.Store.new(engine_config)
+/// `PluginInstance.spawn` for a module that `CompiledModule.compile` already accepted. The memory
+/// limit of `compiled` applies.
+pub fn PluginInstance.spawn_compiled(
+    compiled: CompiledModule,
+    grants: plugin.Grants,
+    config: Config,
+    kv: PluginKv,
+    secrets: PluginKv,
+    init_context: plugin.InitContext,
+    turn: TurnInput,
+) -> Result<(PluginInstance, TurnOutcome), plugin.TrapInfo> needs { Entropy } {
+    let store = bwasm.Store.new(compiled.module.config)
     let linker = bwasm.Linker.new()
     define_abi_imports(mut store, mut linker)
-    let module_id: u32 = store.add_module(move compiled)
+    let module_id: u32 = store.add_module(compiled.module.clone())
 
     let (inst_id, start_addr) = try { store.instantiate_no_start(module_id, linker)? } catch {
         error => {
@@ -221,10 +219,13 @@ pub fn PluginInstance.spawn(
         config: config,
         kv: kv.clone(),
         secrets: secrets.clone(),
+        kv_journal: KvJournal.new(),
+        secrets_journal: KvJournal.new(),
         timers: PluginTimers.new(),
         logs: LogRing.new(),
         next_req_id: 1,
         in_flight_http: [],
+        in_flight_calendar: [],
         trapped: false,
         last_trap: .None,
         closed: false,
@@ -292,8 +293,8 @@ pub fn PluginInstance.spawn(
 }
 
 /// Deliver a single `Event` to `plugin_update`.
-/// Suppresses stale or cancelled `HttpHead`, `Chunk`, and `HttpDone` events whose request ID is
-/// not currently in flight. On trap or error return, zeros guest memory and marks `inst` trapped.
+/// Suppresses stale or cancelled HTTP and calendar events whose request ID is not currently in
+/// flight. On trap or error return, zeros guest memory and marks `inst` trapped.
 pub fn PluginInstance.send_event(
     mut inst: PluginInstance,
     event: plugin.Event,
@@ -304,17 +305,22 @@ pub fn PluginInstance.send_event(
     }
     match event {
         .HttpHead { id, .. } => {
-            if !has_in_flight_http(inst, id.raw) {
+            if !inst.in_flight_http.contains(id.raw) {
                 return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
             }
         },
         .Chunk { id, .. } => {
-            if !has_in_flight_http(inst, id.raw) {
+            if !inst.in_flight_http.contains(id.raw) {
                 return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
             }
         },
         .HttpDone { id, .. } => {
-            if !remove_in_flight_http(mut inst, id.raw) {
+            if !remove_in_flight(mut inst.in_flight_http, id.raw) {
+                return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
+            }
+        },
+        .CalendarsDone { id, .. } | .CalendarEventsDone { id, .. } => {
+            if !remove_in_flight(mut inst.in_flight_calendar, id.raw) {
                 return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
             }
         },
@@ -398,11 +404,12 @@ pub fn PluginInstance.render_view(
     .Ok(plugin.sanitize_view(decoded))
 }
 
-/// Close the instance, cancelling timers and in-flight HTTP tracking, clearing scratch buffers,
+/// Close the instance, cancelling timers and in-flight request tracking, clearing scratch buffers,
 /// and zeroing every byte of guest linear memory.
 pub fn PluginInstance.close(mut inst: PluginInstance) {
     inst.timers.clear()
     inst.in_flight_http.clear()
+    inst.in_flight_calendar.clear()
     inst.cur_input.clear()
     inst.cur_output.clear()
     inst.last_reply.clear()
@@ -430,19 +437,33 @@ pub fn PluginInstance.last_trap(inst: PluginInstance) -> Option<plugin.TrapInfo>
     inst.last_trap.clone()
 }
 
-/// Return the number of currently in-flight HTTP requests.
+/// Return the number of currently in-flight HTTP and calendar requests.
 pub fn PluginInstance.in_flight_count(inst: PluginInstance) -> u64 {
-    inst.in_flight_http.len()
+    inst.in_flight_http.len() + inst.in_flight_calendar.len()
 }
 
-/// Serialize the plugin's key-value store as lowercase hex-encoded CBOR.
-pub fn PluginInstance.kv_text(inst: PluginInstance) -> str {
-    inst.kv.encode_text()
+/// Apply `ops` to the key-value store and remember them as unsaved.
+pub fn PluginInstance.commit_kv(mut inst: PluginInstance, ops: Vec<plugin.StoreOp>, expect_rev: Option<u64>) -> Result<u64, plugin.Error> {
+    let result = inst.kv.commit(ops, expect_rev)
+    if result is .Ok(_) { for op in ops { inst.kv_journal.note(op.key) } }
+    result
 }
 
-/// Serialize the plugin's secrets store as lowercase hex-encoded CBOR.
-pub fn PluginInstance.secrets_text(inst: PluginInstance) -> str {
-    inst.secrets.encode_text()
+/// Apply `ops` to the secrets store and remember them as unsaved.
+pub fn PluginInstance.commit_secrets(mut inst: PluginInstance, ops: Vec<plugin.StoreOp>) -> Result<u64, plugin.Error> {
+    let result = inst.secrets.commit(ops, .None)
+    if result is .Ok(_) { for op in ops { inst.secrets_journal.note(op.key) } }
+    result
+}
+
+/// What the plugin changed in its key-value store since the last `replace_kv`.
+pub fn PluginInstance.kv_changes(inst: PluginInstance) -> Vec<plugin.StoreOp> {
+    inst.kv_journal.ops(inst.kv)
+}
+
+/// What the plugin changed in its secrets store since the last `replace_secrets`.
+pub fn PluginInstance.secrets_changes(inst: PluginInstance) -> Vec<plugin.StoreOp> {
+    inst.secrets_journal.ops(inst.secrets)
 }
 
 /// True when the plugin's key-value store failed to load and must not overwrite disk.
@@ -468,11 +489,18 @@ pub fn PluginInstance.secrets_snapshot(inst: PluginInstance) -> PluginKv {
 /// Replace the plugin's in-memory key-value store with a newer snapshot from a sibling instance.
 pub fn PluginInstance.replace_kv(mut inst: PluginInstance, move kv: PluginKv) {
     inst.kv = move kv
+    inst.kv_journal = KvJournal.new()
 }
 
 /// Replace the plugin's in-memory secrets store with a newer snapshot from a sibling instance.
 pub fn PluginInstance.replace_secrets(mut inst: PluginInstance, move secrets: PluginKv) {
     inst.secrets = move secrets
+    inst.secrets_journal = KvJournal.new()
+}
+
+/// Add a line from the host, such as why it stopped the plugin, to the plugin's log.
+pub fn PluginInstance.log_host_error(mut inst: PluginInstance, message: str, now_ms: i64) {
+    inst.logs.push(.Error, message, now_ms)
 }
 
 /// Return retained log entries ordered from oldest to newest.
@@ -758,6 +786,7 @@ priv fn record_trap_with_fuel(mut inst: PluginInstance, reason: str, fuel_used: 
     let info = make_trap(reason, fuel_used, at_ms)
     inst.trapped = true
     inst.last_trap = .Some(info.clone())
+    inst.log_host_error("stopped: $reason", at_ms)
     inst.cur_input.clear()
     inst.cur_output.clear()
     inst.last_reply.clear()

@@ -59,6 +59,16 @@ test "saving symlinked config files updates the target and keeps symlinks intact
             assert std.sys.Fs.read_text("$dots/overrides.tsv")?.contains("A\taa\tsnip:;a")
             assert (std.sys.Fs.lstat("$dots/overrides.tsv")?.mode & 511u16) == 384u16
 
+            let words = EmojiKeywordStore {}
+            EmojiKeywordStore.put(mut words, "🎉", "ship")
+            assert app_commit_emoji_keywords(mut st, move words)
+            let tones = EmojiToneStore {}
+            EmojiToneStore.put(mut tones, "👍", EmojiTone.Same { tone: SkinTone.Dark }, EmojiTone.Untoned)
+            assert app_commit_emoji_tones(mut st, move tones)
+            for file in [EMOJI_KEYWORDS_FILE, EMOJI_TONES_FILE] {
+                assert (std.sys.Fs.lstat("$cfg/$file")?.mode & 511u16) == 384u16
+            }
+
             // 5. Directory-level symlink of config/ keeps working.
             let dir_store = "$tmp/dir-store"
             std.sys.Fs.make_dir_all(dir_store)?
@@ -182,9 +192,45 @@ test "a note another program changed keeps both versions" {
         assert std.sys.Fs.read_text(file)? == "theirs" && std.sys.Fs.read_text("${t.path()}/Plan (conflict).md")? == "mine, longer"
 
         std.sys.Fs.remove(file)?
-        assert note_write(folder, "Plan", "back", NoteBase.Rev { rev: second }) is .Ok(NoteSaved.Saved { .. })
+        assert note_write(folder, "Plan", "back", NoteBase.Rev { rev: second }) is .Err(NoteFault.Missing { .. })
+        assert note_write(folder, "Plan", "back", NoteBase.Overwrite) is .Err(NoteFault.Missing { .. })
+        assert note_write(folder, "Plan", "back", NoteBase.Autosave { rev: second }) is .Ok(NoteSaved.Saved { .. })
         assert std.sys.Fs.read_text(file)? == "back" && std.sys.Fs.lstat(t.path())?.mode == mode
-        assert note_dir(note_folder("/Users/demo", "/Users/demo", "${t.path()}/missing/notes")) is .Err(NoteFault.NoFolder { .. })
+        match note_write(folder, "Plan", "new", NoteBase.Overwrite) {
+            .Ok(NoteSaved.Overwrote { previous, .. }) => {
+                assert previous == "Plan (previous)" && note_read(folder, previous)?.text == "back" && note_read(folder, "Plan")?.text == "new"
+            }
+            _ => assert false
+        }
+        let gone = note_folder("/Users/demo", "/Users/demo", "${t.path()}/missing/notes")
+        assert note_dir(gone) is .Err(NoteFault.NoFolder { .. }) && note_list(gone) is .Err(NoteFault.NoFolder { .. })
+        assert note_read(gone, "Plan") is .Err(NoteFault.NoFolder { .. }) && note_create(gone, "Plan", "x") is .Err(NoteFault.NoFolder { .. })
+        assert !std.sys.Fs.exists("${t.path()}/missing")?
+    }
+}
+
+test "a read-only note is never replaced and the list keeps the newest notes" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("notes")?
+        defer std.test.TempDir.close_quiet(move t)
+        let folder = note_folder("/Users/demo", "/Users/demo", t.path())
+        for i: u64 in 0..(NOTES_MAX + 2) { std.sys.Fs.write("${t.path()}/n$i.md", std.bytes.of_str("$i"))? }
+        std.sys.Fs.remove("${t.path()}/n5.md")?
+        std.sys.Fs.rename(note_stage(t.path(), "5", 256)?, "${t.path()}/n5.md")?
+        let list = note_list(folder)?
+        let newest = "n${NOTES_MAX + 1}"
+        assert list.truncated && list.notes.len() == NOTES_MAX && list.notes.any(|n: Note| -> bool { n.title == newest })
+        for i: u64 in 1..list.notes.len() { assert list.notes[i - 1].modified_ns >= list.notes[i].modified_ns }
+        assert note_create(folder, "One more", "x") is .Err(NoteFault.TooMany)
+        assert note_write(folder, "n6", "x", NoteBase.Overwrite) is .Err(NoteFault.TooMany) && note_read(folder, "n6")?.text == "6"
+        for i: u64 in 10..20 { std.sys.Fs.remove("${t.path()}/n$i.md")? }
+
+        let locked = note_read(folder, "n5")?
+        assert note_write(folder, "n5", "x", NoteBase.Rev { rev: locked.rev }) is .Err(NoteFault.ReadOnly { .. })
+        assert note_write(folder, "n5", "x", NoteBase.Overwrite) is .Err(NoteFault.ReadOnly { .. })
+        assert note_write(folder, "n5", "typed", NoteBase.Autosave { rev: locked.rev }) is .Ok(NoteSaved.KeptBoth { title, .. }) && title == "n5 (conflict)"
+        assert note_read(folder, "n5")?.text == "5"
     }
 }
 
@@ -196,6 +242,7 @@ test "notes never follow a symlink and only leave through the Trash" {
             defer std.test.TempDir.close_quiet(move t)
             let root = "${t.path()}/notes"
             let folder = NoteFolder.Chosen { path: root.clone() }
+            std.sys.Fs.make_dir_all(root)?
             assert note_create(folder, "Keep", "k") is .Ok(_)
             std.sys.Fs.write("${t.path()}/secret.md", std.bytes.of_str("secret"))?
             std.sys.Fs.symlink("${t.path()}/secret.md", "$root/Link.md")?
@@ -204,12 +251,303 @@ test "notes never follow a symlink and only leave through the Trash" {
             let titles = notes_test_titles(folder)
             assert titles.len() == 2 && titles.contains("Keep") && titles.contains("bytes")
             assert note_read(folder, "Link") is .Err(NoteFault.NotPlain { .. }) && note_read(folder, "bytes") is .Err(NoteFault.NotPlain { .. })
-            assert note_write(folder, "Link", "x", NoteBase.Latest) is .Err(NoteFault.NotPlain { .. })
+            assert note_write(folder, "Link", "x", NoteBase.Overwrite) is .Err(NoteFault.NotPlain { .. })
             assert note_rename(folder, "Link", "Other") is .Err(NoteFault.NotPlain { .. }) && note_trash(folder, "Link") is .Err(NoteFault.NotPlain { .. })
             assert std.sys.Fs.read_text("${t.path()}/secret.md")? == "secret"
             assert note_trash(folder, "Keep") is .Ok(_) && note_read(folder, "Keep") is .Err(NoteFault.Missing { .. })
             assert std.sys.Fs.read_text("${t.path()}/notes-trash/Keep.md")? == "k"
             provide { Notes.None } { assert note_trash(folder, "bytes") is .Err(NoteFault.TrashUnavailable) }
+        }
+    }
+}
+
+test "the notes window saves after a delay, on switch, on hide and on quit" {
+    let host = HostHandle { raw: 0 }
+    let ms: u64 = 1_000_000
+    provide { std.sys.Host, NotesSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Notes.Sim, std.tasks.PoolTasks, std.os.Libc, Arena } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            st.home = resolve_store_home("", t.path())
+            let folder = app_notes_folder(st) ?? NoteFolder.Chosen { path: "" }
+            assert folder is NoteFolder.AppData { .. }
+
+            app_notes_toggle(mut st, host, 0)
+            assert NotesSimControl.shown() && NotesSimControl.title() == "New Note" && notes_test_titles(folder).len() == 0
+            NotesSimControl.type_text("first")
+            app_notes_edited(mut st, 100 * ms)
+            app_notes_edited(mut st, 700 * ms)
+            assert notes_save_due_ns(st.live.notes.window) == Option<u64>.Some(900 * ms) && notes_test_titles(folder).len() == 0
+            app_notes_save_step(host, mut st, mut vs, mut events, mut clip)
+            assert note_read(folder, "Untitled")?.text == "first" && NotesSimControl.title() == "Untitled"
+            assert notes_save_due_ns(st.live.notes.window) is .None
+
+            NotesSimControl.type_text("second")
+            app_notes_open(mut st, host, NotesTarget.New, 1000 * ms)
+            assert NotesSimControl.text() == "second"
+            app_notes_save_step(host, mut st, mut vs, mut events, mut clip)
+            assert note_read(folder, "Untitled")?.text == "second" && NotesSimControl.text() == ""
+            app_notes_toggle(mut st, host, 1100 * ms)
+            assert !NotesSimControl.shown() && notes_test_titles(folder).len() == 1
+
+            app_notes_toggle(mut st, host, 1200 * ms)
+            assert NotesSimControl.title() == "Untitled" && NotesSimControl.text() == "second"
+            NotesSimControl.type_text("mine")
+            assert note_write(folder, "Untitled", "theirs", NoteBase.Overwrite) is .Ok(NoteSaved.Overwrote { .. })
+            app_notes_shutdown(host, mut st, vs)
+            assert note_read(folder, "Untitled")?.text == "theirs" && notes_test_titles(folder).len() == 3
+            app_notes_toggle(mut st, host, 1400 * ms)
+            assert NotesSimControl.text() == "mine"
+
+            NotesSimControl.type_text("mine, changed")
+            app_notes_toggle(mut st, host, 1500 * ms)
+            assert !NotesSimControl.shown() && !(st.live.notes.window is NotesWindow.Hidden)
+            app_notes_toggle(mut st, host, 1600 * ms)
+            app_notes_save_step(host, mut st, mut vs, mut events, mut clip)
+            assert NotesSimControl.shown() && NotesSimControl.text() == "mine, changed" && notes_save_due_ns(st.live.notes.window) is .None
+        }
+    }
+}
+
+test "text the notes folder refuses stays in the window and survives a quit" {
+    if std.os.windows() { return () }
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, NotesSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Notes.Sim, std.tasks.PoolTasks, std.os.Libc, Arena } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            st.home = resolve_store_home("", t.path())
+            app_notes_open(mut st, host, NotesTarget.New, 0)
+            let folder = app_notes_folder(st) ?? NoteFolder.Chosen { path: "" }
+            let dir = note_dir(folder)?
+            std.sys.Fs.remove(dir)?
+            std.sys.Fs.write(dir, std.bytes.of_str("in the way"))?
+            NotesSimControl.type_text("keep me")
+            app_notes_toggle(mut st, host, 10)
+            app_notes_save_step(host, mut st, mut vs, mut events, mut clip)
+            assert NotesSimControl.shown() && NotesSimControl.title().contains("not saved") && NotesSimControl.text() == "keep me"
+            assert notes_save_due_ns(st.live.notes.window) is .Some(_)
+            app_notes_shutdown(host, mut st, vs)
+            std.sys.Fs.remove(dir)?
+            app_notes_toggle(mut st, host, 30)
+            assert NotesSimControl.text() == "keep me" && note_read(folder, "Untitled")?.text == "keep me"
+            app_notes_toggle(mut st, host, 40)
+            app_notes_open(mut st, host, NotesTarget.New, 50)
+            assert notes_test_titles(folder).len() == 1
+
+            let big = "é".repeat(NOTE_MAX_BYTES / 2 + 100)
+            NotesSimControl.type_text(big)
+            app_notes_shutdown(host, mut st, vs)
+            assert std.sys.Fs.read_text(host_data_path(st.home, NOTES_RESCUE_FILE))? == big
+            app_notes_open(mut st, host, NotesTarget.New, 60)
+            let parts = "${note_read(folder, "Untitled 2")?.text}${note_read(folder, "Untitled 3")?.text}"
+            assert parts == big && notes_test_titles(folder).len() == 3
+            assert std.sys.Fs.read_text(host_data_path(st.home, NOTES_RESCUE_FILE))? == ""
+        }
+    }
+}
+
+test "the notes window keeps a byte order mark, follows its file and skips notes it can't open" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, NotesSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Notes.Sim, std.tasks.PoolTasks, std.os.Libc, Arena } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            st.home = resolve_store_home("", t.path())
+            let folder = app_notes_folder(st) ?? NoteFolder.Chosen { path: "" }
+            assert note_create(folder, "Older", "${NOTES_BOM}old") is .Ok(_)
+            assert note_create(folder, "Newest", "") is .Ok(_)
+            let newest = "${folder.path()}/Newest.md"
+            std.sys.Fs.write(newest, [255, 254, 0])?
+            app_notes_toggle(mut st, host, 0)
+            assert NotesSimControl.title() == "Older" && NotesSimControl.text() == "old"
+            app_notes_edited(mut st, 0)
+            app_notes_save_step(host, mut st, mut vs, mut events, mut clip)
+            assert note_read(folder, "Older")?.text == "${NOTES_BOM}old" && notes_test_titles(folder).len() == 2
+            NotesSimControl.type_text("older")
+            app_notes_edited(mut st, 0)
+            app_notes_save_step(host, mut st, mut vs, mut events, mut clip)
+            assert note_read(folder, "Older")?.text == "${NOTES_BOM}older"
+
+            std.sys.Fs.write("${folder.path()}/Older.md", std.bytes.of_str("elsewhere"))?
+            NotesSimControl.type_text("typed")
+            app_notes_focused(mut st, host)
+            assert NotesSimControl.text() == "typed"
+            NotesSimControl.type_text("older")
+            app_notes_focused(mut st, host)
+            assert NotesSimControl.text() == "elsewhere"
+
+            app_notes_toggle(mut st, host, 1)
+            std.sys.Fs.write("${folder.path()}/Older.md", [255, 254, 0])?
+            app_notes_toggle(mut st, host, 2)
+            assert NotesSimControl.shown() && NotesSimControl.title() == "New Note"
+        }
+    }
+}
+
+test "a changed notes list or folder never leaves an old row behind" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, NotesSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Notes.Sim } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let st = test_launcher(ViewMode.Notes, true)
+            let vs = LauncherViewState.new()
+            st.home = resolve_store_home("", t.path())
+            let folder = app_notes_folder(st) ?? NoteFolder.Chosen { path: "" }
+            for title in ["Alpha", "Beta", "Gamma"] { assert note_create(folder, title, title) is .Ok(_) }
+            st.live.notes.list.scan = NotesScan.Running
+            app_notes_scan_finish(mut st, host, notes_load(folder, []))
+            let beta = NoteRef { folder: folder.clone(), title: "Beta" }
+            st.selected = NotesIndex.row_of(st.live.notes.list, beta) ?? 9
+            app_notes_begin_rename(mut st, mut vs, host, beta)
+            assert notes_renaming(st)
+
+            provide { Notes.Demo } {
+                assert app_notes_apply(mut st, host, folder, NoteChange.Trash { title: "Alpha" }, 1) is .Ok(_)
+                assert st.live.notes.list.hits.len() == 2 && notes_selected(st) == Option<NoteRef>.Some(beta) && notes_renaming(st)
+                assert app_notes_apply(mut st, host, folder, NoteChange.Rename { title: "Beta", to: "Zulu" }, 2) is .Ok(_)
+                assert notes_selected(st) is .Some(sel) && sel.title == "Zulu" && notes_renaming(st)
+            }
+            st.live.notes.list.scan = NotesScan.Running
+            app_notes_scan_finish(mut st, host, .Err(NoteFault.NoFolder { path: folder.path() }))
+            assert !notes_renaming(st) && notes_selected(st) is .None && st.live.notes.list.hits.len() == 0
+
+            let other = "${t.path()}/other"
+            std.sys.Fs.make_dir_all(other)?
+            std.sys.Fs.write("$other/Gamma.md", std.bytes.of_str("other"))?
+            st.live.notes.list.scan = NotesScan.Running
+            app_notes_scan_finish(mut st, host, notes_load(folder, []))
+            assert st.live.notes.list.hits.len() == 2
+            st.demo = false
+            st.headless = false
+            assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"config.set\",\"key\":\"notes.folder\",\"value\":${jstr(other)}}", 3).contains("\"ok\":true")
+            assert st.live.notes.list.items.len() == 0 && st.live.notes.list.scan is NotesScan.Due
+            app_exec_note_action(mut st, mut vs, host, NoteRef { folder: folder.clone(), title: "Gamma" }, RowActionKind.MoveToTrash, 4)
+            assert st.overlay.toast == NOTES_FOLDER_MOVED && note_read(folder, "Gamma")?.text == "Gamma"
+            app_notes_open(mut st, host, NotesTarget.Titled { note: NoteRef { folder, title: "Gamma" } }, 5)
+            assert !NotesSimControl.shown()
+        }
+    }
+}
+
+test "note search puts titles first, needs every word and shows the matching line" {
+    let items: Vec<NoteEntry> = [
+        note_entry("Garden", "Plant beans\n\n  Water the TOMATO bed in the evening\n", 3),
+        note_entry("My tomato list", "", 2),
+        note_entry("Tomato soup", "Onions", 1),
+    ]
+    let hits = notes_search(items, " tomato ")
+    assert hits.len() == 3 && hits[0].index == 2 && hits[1].index == 1 && hits[2].index == 0
+    assert note_line(items[0], hits[2].at) == "Water the TOMATO bed in the evening" && note_line(items[0], 0) == "Plant beans"
+    assert notes_search(items, "tomato evening").len() == 1 && notes_search(items, "tomato zebra").len() == 0 && notes_search(items, "").len() == 3
+    let long = note_entry("Long", "${"é".repeat(400)}x", 0)
+    let line = note_line(long, notes_search([long.clone()], "éx")[0].at)
+    assert line.len() > 0 && line.len() <= NOTE_LINE_MAX_BYTES && line.contains("éx")
+    let rows: Vec<DisplayRow> = []
+    inject_root_note_hits(mut rows, items, "tomato", 12)
+    assert rows.len() == 3 && rows[0].uri_key == "note:Tomato soup" && rows[2].subtitle.contains("TOMATO")
+}
+
+test "the notes CLI builds typed requests and works with no app running" {
+    assert ctl_parse_notes_cli(["notes", "write", "Plan", "a", "b", "--rev", "12"]) is .Ok(w) && w == "{\"op\":\"notes.write\",\"title\":\"Plan\",\"text\":\"a b\",\"rev\":\"12\",\"overwrite\":false}"
+    assert ctl_parse_notes_cli(["notes", "trash", "Plan"]) is .Ok(tr) && tr.contains("\"confirm\":false")
+    assert ctl_parse_notes_cli(["notes", "read"]) is .Err(_) && ctl_parse_notes_cli(["notes", "list", "--limit", "x"]) is .Err(_)
+    assert ctl_parse_notes_cli(["notes", "append", "Plan", "x".repeat(66_000)]) is .Err(_)
+    assert ctl_parse_notes_cli(["notes", "write", "Plan", "a"]) is .Err(_)
+    assert ctl_parse_notes_cli(["notes", "write", "Plan", "a", "--overwrite"]) is .Ok(ow) && ow == "{\"op\":\"notes.write\",\"title\":\"Plan\",\"text\":\"a\",\"overwrite\":true}"
+    provide { std.sys.Host, AppTest } {
+        provide { Notes.Demo } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let home = resolve_store_home("", t.path())
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.create\",\"title\":\"Plan\",\"text\":\"one\"}").contains("\"title\":\"Plan\"")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.append\",\"title\":\"Plan\",\"text\":\"two\"}").contains("\"ok\":true")
+            let read = ctl_dispatch_offline(home, "{\"op\":\"notes.read\",\"title\":\"Plan\"}")
+            assert read.contains("one\\ntwo") && read.contains("/share/notes/Plan.md")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.write\",\"title\":\"Plan\",\"text\":\"mine\",\"rev\":\"1\"}").contains("\"kept_both\":true")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.write\",\"title\":\"Plan\",\"text\":\"blind\"}").contains("\"ok\":false")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.write\",\"title\":\"Gone\",\"text\":\"x\",\"rev\":\"1\"}").contains("No note named")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.rename\",\"title\":\"Plan\",\"new_title\":\"a/b\"}").contains("\"ok\":false")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.rename\",\"title\":\"Plan\",\"new_title\":\"Road map\"}").contains("Road map")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.search\",\"query\":\"two\"}").contains("\"total\":1")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.trash\",\"title\":\"Road map\"}").contains("needs confirmation")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.trash\",\"title\":\"Road map\",\"confirm\":true}").contains("\"ok\":true")
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.list\"}").contains("\"total\":1")
+            std.sys.Fs.make_dir_all(host_config_path(home, "overrides.tsv"))?
+            assert ctl_dispatch_offline(home, "{\"op\":\"notes.create\",\"title\":\"Lost\",\"text\":\"x\"}").contains("overrides.tsv")
+            assert !std.sys.Fs.exists("${host_data_path(home, "notes")}/Lost.md")?
+        }
+    }
+}
+
+test "the running app keeps notes private, and its window and list follow each change" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, NotesSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Notes.Sim } {
+            let t = std.test.TempDir.with_prefix("notes")?
+            defer std.test.TempDir.close_quiet(move t)
+            let st = test_launcher(ViewMode.Notes, true)
+            let vs = LauncherViewState.new()
+            st.home = resolve_store_home("", t.path())
+            let folder = app_notes_folder(st) ?? NoteFolder.Chosen { path: "" }
+            assert note_create(folder, "Plan", "one") is .Ok(_)
+
+            st.demo = false
+            st.headless = true
+            for op in ["notes.list", "notes.search", "notes.read"] {
+                assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"$op\",\"title\":\"Plan\",\"query\":\"one\"}", 0).contains("privacy_gate")
+            }
+            assert !app_ctl_notes_wait(mut st, 1, std.json.Value.Null)
+            let blind = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"notes.append\",\"title\":\"Plan\",\"text\":\"two\"}", 0)
+            assert blind.contains("\"ok\":true") && !blind.contains("\"rev\"")
+            assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"notes.write\",\"title\":\"Plan\",\"text\":\"x\"}", 0).contains("overwrite")
+            assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"notes.write\",\"title\":\"Plan\",\"text\":\"one\",\"overwrite\":true}", 0).contains("Plan (previous)")
+            assert note_read(folder, "Plan (previous)")?.text == "one\ntwo"
+            std.sys.Fs.remove("${folder.path()}/Plan (previous).md")?
+            assert !ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"notes.append\",\"title\":\"Secret\",\"text\":\"x\"}", 0).contains("Secret")
+            st.demo = true
+
+            app_notes_open(mut st, host, NotesTarget.Titled { note: NoteRef { folder: folder.clone(), title: "Plan" } }, 0)
+            NotesSimControl.type_text("typed")
+            assert !app_notes_hold(mut st, 7, "{}", 1)
+            app_notes_edited(mut st, 1)
+            assert app_notes_hold(mut st, 7, "{}", 1) && st.live.notes.held.len() == 1
+            app_notes_drop_expired(mut st, host, 1 + NOTES_HOLD_NS)
+            assert st.live.notes.held.len() == 0
+            assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"notes.append\",\"title\":\"Plan\",\"text\":\"added\"}", 1).contains("\"kept_both\":false")
+            assert NotesSimControl.text() == "typed\nadded"
+
+            assert app_ctl_notes_wait(mut st, 1, std.json.Value.Null) && app_notes_scan_due(st)
+            st.live.notes.list.scan = NotesScan.Running
+            app_notes_scan_finish(mut st, host, notes_load(folder, []))
+            assert st.live.notes.list.waiters.len() == 0 && !app_notes_scan_due(st) && st.live.notes.list.hits.len() == 1
+
+            app_notes_handle_key(mut st, mut vs, host, 'e', KeyMods.from_bits(MOD_CMD), 2)
+            assert notes_renaming(st) && st.query == "Plan"
+            st.query = "Road map"
+            app_notes_handle_key(mut st, mut vs, host, KEY_RETURN, KeyMods.from_bits(0), 3)
+            assert !notes_renaming(st) && notes_selected(st) is .Some(sel) && sel.title == "Road map" && NotesSimControl.title() == "Road map"
+
+            provide { Notes.Demo } {
+                app_exec_notes_view_action(mut st, mut vs, host, RowActionKind.MoveToTrash, 4)
+                assert notes_test_titles(folder).len() == 1 && st.overlay.toast.contains("Press ↵")
+                assert note_trash(folder, "Road map") is .Ok(_)
+            }
+            app_notes_window_follow(mut st, host, folder, .None)
+            assert !NotesSimControl.shown() && st.live.notes.window == NotesWindow.Hidden
         }
     }
 }

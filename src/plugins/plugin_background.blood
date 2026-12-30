@@ -1,0 +1,107 @@
+/// Pure schedule for background runs of plugin commands with an `interval`.
+namespace switchblade
+
+priv const PLUGIN_BG_MAX_JOBS: u64 = 32
+priv const PLUGIN_BG_MAX_RUNS: u64 = 4
+priv const PLUGIN_BG_MAX_EVENTS: u32 = 64
+priv const PLUGIN_BG_RUN_NS: u64 = 30_000_000_000
+priv const PLUGIN_BG_SYNC_NS: u64 = 2_000_000_000
+priv const PLUGIN_BG_SETTLE_S: i64 = 10
+priv const PLUGIN_BG_MAX_BACKOFF_S: u64 = 86_400
+
+/// One background run that waits for an answer.
+pub struct PluginBackgroundRun {
+    pub inst: plugin.host.PluginInstance
+    pub instance_id: u64
+    /// `(router_req_id, plugin_req_id)` for in-flight HTTP requests owned by this run.
+    pub req_map: Vec<(u64, u64)>
+    pub deadline_ns: u64
+    pub events: u32
+}
+
+/// One enabled command with an `interval`. `run` keeps two runs of one command from overlapping.
+pub struct PluginBackgroundJob {
+    pub uri_key: str
+    pub command: str
+    pub title: str
+    pub symbol: str
+    pub menu_bar: bool
+    pub module: PluginModule
+    pub interval_s: u32
+    pub due_s: i64
+    pub failures: u32 = 0
+    pub run: Option<PluginBackgroundRun> = .None
+}
+
+/// Seconds to the next run: the interval, doubled for each failure in a row, up to one day.
+@budget(max_heap_allocs: 0)
+priv fn plugin_background_delay_s(interval_s: u32, failures: u32) -> i64 {
+    let base = interval_s.to_u64()
+    let doubled = base << std.num.min(failures, 10).to_u64()
+    std.num.max(base, std.num.min(doubled, PLUGIN_BG_MAX_BACKOFF_S)).to_i64()
+}
+
+/// Due time after a run ends. It never lies further ahead than the delay, so a clock change cannot stop a job.
+@budget(max_heap_allocs: 0)
+priv fn plugin_background_is_due(job: PluginBackgroundJob, now_s: i64) -> bool {
+    job.due_s <= now_s || job.due_s - now_s > plugin_background_delay_s(job.interval_s, job.failures)
+}
+
+/// Delay in milliseconds until a job starts or a run reaches its time limit, or `.None`.
+/// No job starts while the panel is open.
+@budget(max_heap_allocs: 0)
+priv fn plugin_background_wait_ms(pr: PluginRootState, panel_open: bool, now_s: i64, now_ns: u64) -> Option<u64> {
+    if pr.asleep { return .None }
+    let best: Option<u64> = .None
+    for i: u64 in 0..pr.background.len() {
+        let job = pr.background[i]
+        let ms = match job.run {
+            .Some(run) => if run.deadline_ns <= now_ns { 1 } else { (run.deadline_ns - now_ns) / 1_000_000 + 1 }
+            .None => if panel_open { continue } else if plugin_background_is_due(job, now_s) { 250 } else { (job.due_s - now_s).to_u64() * 1000 }
+        }
+        best = match best {
+            .Some(b) => .Some(std.num.min(b, ms))
+            .None => .Some(ms)
+        }
+    }
+    best
+}
+
+/// The wanted job list: enabled commands with an interval, in catalog order.
+priv fn plugin_background_plan(exts: ExtRegistry, overrides: OverrideStore, due_s: i64) -> Vec<PluginBackgroundJob> {
+    let out: Vec<PluginBackgroundJob> = []
+    for cmd in exts.items {
+        if out.len() >= PLUGIN_BG_MAX_JOBS { break () }
+        let interval_s = cmd.interval_s ?? continue
+        let command = match cmd.exec {
+            ExtExec.Wasm { command, .. } => command.clone()
+            _ => continue
+        }
+        let pi = cmd.pack_id.to_u64()
+        if pi >= exts.packs.len() || exts.packs[pi].wasm_path.len() == 0 { continue }
+        if !OverrideStore.ext_background_allows(overrides, cmd.uri_key) { continue }
+        out.push(PluginBackgroundJob {
+            uri_key: cmd.uri_key.clone(),
+            command,
+            title: cmd.title.clone(),
+            symbol: cmd.symbol.clone(),
+            menu_bar: cmd.menu_bar && OverrideStore.ext_menu_bar_on(overrides, cmd.uri_key),
+            module: ext_plugin_module(exts.packs[pi]),
+            interval_s,
+            due_s,
+        })
+    }
+    out
+}
+
+/// True when a job of the running list can go on as `next` without a new schedule.
+priv fn plugin_background_same(a: PluginBackgroundJob, next: PluginBackgroundJob) -> bool {
+    a.uri_key == next.uri_key && a.interval_s == next.interval_s && a.module == next.module
+}
+
+priv fn plugin_background_index(pr: PluginRootState, uri_key: str) -> Option<u64> {
+    for i: u64 in 0..pr.background.len() {
+        if pr.background[i].uri_key == uri_key { return .Some(i) }
+    }
+    .None
+}

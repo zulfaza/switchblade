@@ -1,0 +1,165 @@
+/// `switchblade ext prefs <slug> [list | get | set | reset]`. Passwords are never printed.
+namespace switchblade
+
+priv const EXT_PREFS_CLI_USAGE: str = "usage: switchblade ext prefs <slug> [list | get <name> | set <name> <value> | set <name> --stdin | reset [<name>]] [--json]\n"
+
+@derive(Eq)
+priv enum ExtPrefsCmd {
+    List,
+    Get { name: str },
+    Set { name: str, value: Option<str> },
+    Reset { name: str },
+}
+
+/// Parse the words after `ext prefs <slug>`; `value` is `.None` when it comes from standard input.
+priv fn ext_prefs_cli_parse(words: Vec<str>, from_stdin: bool) -> Option<ExtPrefsCmd> {
+    let verb = if words.len() > 0 { words[0].clone() } else { "list" }
+    if from_stdin && verb != "set" { return .None }
+    let count = words.len()
+    match verb {
+        "list" => if count <= 1 { .Some(.List) } else { .None }
+        "get" => if count == 2 { .Some(.Get { name: words[1].clone() }) } else { .None }
+        "set" => if from_stdin && count == 2 {
+            .Some(.Set { name: words[1].clone(), value: .None })
+        } else if !from_stdin && count == 3 {
+            .Some(.Set { name: words[1].clone(), value: .Some(words[2].clone()) })
+        } else {
+            .None
+        }
+        "reset" => if count == 1 { .Some(.Reset { name: "" }) } else if count == 2 { .Some(.Reset { name: words[1].clone() }) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn ext_prefs_unknown(slug: str, name: str) -> str {
+    "'$slug' has no preference '$name'"
+}
+
+/// The changes that a `set` or `reset` makes. `reset` without a name covers each preference.
+priv fn ext_prefs_changes(prefs: Vec<ExtPrefSpec>, slug: str, cmd: ExtPrefsCmd) -> Result<Vec<ExtPrefChange>, str> {
+    match cmd {
+        .List | .Get { .. } => .Ok([])
+        .Set { name, value } => {
+            let pref = for p in prefs { if p.name == name { break p.clone() } } else { return .Err(ext_prefs_unknown(slug, name)) }
+            match ext_pref_parse(pref, value ?? "") {
+                .Ok(v) => .Ok([ext_pref_change(pref, v)])
+                .Err(reason) => .Err("$name: $reason")
+            }
+        }
+        .Reset { name } => {
+            let out: Vec<ExtPrefChange> = [ExtPrefChange { pref: p.clone(), value: .None } for p in prefs if name.len() == 0 || p.name == name]
+            if name.len() > 0 && out.len() == 0 { .Err(ext_prefs_unknown(slug, name)) } else { .Ok(out) }
+        }
+    }
+}
+
+/// What the CLI shows for a value: a password shows only whether it is set.
+priv fn ext_pref_public_value(p: ExtPrefSpec, store: ExtPrefStore) -> str {
+    match store.value(p) {
+        .Some(v) => if p.kind is .Password { .. } { "(set)" } else { v }
+        .None => "(not set)"
+    }
+}
+
+priv fn ext_pref_json(p: ExtPrefSpec, store: ExtPrefStore) -> str {
+    let value = store.value(p)
+    let shown = match value {
+        .Some(v) => if p.kind is .Password { .. } { "null" } else { jstr(v) }
+        .None => "null"
+    }
+    let options = if p.kind is .Dropdown { options, .. } {
+        let quoted: Vec<str> = [jstr(o.value) for o in options]
+        ",\"options\":[${std.text.join(quoted, ",")}]"
+    } else {
+        ""
+    }
+    "{\"name\":${jstr(p.name)},\"title\":${jstr(p.title)},\"type\":${jstr(ext_pref_type_name(p.kind))},\"required\":${jbool(p.required)},\"set\":${jbool(value is .Some)},\"value\":$shown$options}"
+}
+
+priv fn ext_prefs_list_text(prefs: Vec<ExtPrefSpec>, store: ExtPrefStore, slug: str, want_json: bool) -> str {
+    if want_json {
+        let rows: Vec<str> = [ext_pref_json(p, store) for p in prefs]
+        return "${ctl_ok_json("{\"slug\":${jstr(slug)},\"preferences\":[${std.text.join(rows, ",")}]}")}\n"
+    }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for p in prefs {
+        buf.push_str("${p.name}\t${ext_pref_type_name(p.kind)}\t${ext_pref_public_value(p, store)}")
+        if p.required { buf.push_str("\trequired") }
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+priv fn ext_prefs_cli_fail(message: str) -> u8 needs { std.os.Libc } {
+    let _ = std.os.eprint("error: $message\n") ?? ()
+    1
+}
+
+/// Handle `switchblade ext prefs ...`.
+priv fn ext_cli_prefs(sub_args: Vec<str>, target: ExtCliTarget) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let home = target.home.clone()
+    let words: Vec<str> = []
+    let want_json = false
+    let from_stdin = false
+    for i: u64 in 2..sub_args.len() {
+        if sub_args[i] == "--json" { want_json = true }
+        else if sub_args[i] == "--stdin" { from_stdin = true }
+        else { words.push(sub_args[i].clone()) }
+    }
+    let slug = (try words.remove(0)).ok() ?? ""
+    let parsed = ext_prefs_cli_parse(words, from_stdin)
+    if !ext_slug_valid(slug) || parsed is .None {
+        let _ = std.os.eprint(EXT_PREFS_CLI_USAGE) ?? ()
+        return 2
+    }
+    let cmd = parsed ?? return 2
+    let reg = ExtRegistry.load(home, host_scan_apps_catalog_for(home, get_home_dir()))
+    let pack = reg.find_pack(slug) ?? return ext_prefs_cli_fail("extension '$slug' is not installed")
+    let store = plugin_load_prefs(home, slug, pack.prefs)
+    if plugin_prefs_problem(store) is .Some(problem) { return ext_prefs_cli_fail(problem) }
+    let name = match cmd {
+        .List => ""
+        .Get { name } | .Set { name, .. } | .Reset { name } => name.clone()
+    }
+    let targets: Vec<ExtPrefSpec> = [p.clone() for p in pack.prefs if name.len() == 0 || p.name == name]
+    if name.len() > 0 && targets.len() == 0 { return ext_prefs_cli_fail(ext_prefs_unknown(slug, name)) }
+    let new_value: Option<str> = match cmd {
+        .List => {
+            let _ = std.os.print(ext_prefs_list_text(targets, store, slug, want_json)) ?? ()
+            return 0
+        }
+        .Get { .. } => {
+            let text = if want_json { "${ctl_ok_json(ext_pref_json(targets[0], store))}\n" } else { "${ext_pref_public_value(targets[0], store)}\n" }
+            let _ = std.os.print(text) ?? ()
+            return 0
+        }
+        .Set { value, .. } => {
+            if value is .Some && targets[0].kind is .Password { .. } {
+                return ext_prefs_cli_fail("a password in a command stays in the shell history; use: switchblade ext prefs $slug set $name --stdin")
+            }
+            if value is .Some(given) { .Some(given.clone()) } else { .Some(strip_cr(host_stdin_readline() ?? "")) }
+        }
+        .Reset { .. } => .None
+    }
+    let edit: ExtPrefsCmd = if new_value is .Some { .Set { name: name.clone(), value: new_value.clone() } } else { .Reset { name: name.clone() } }
+    let changes = match ext_prefs_changes(pack.prefs, slug, edit) {
+        .Ok(changes) => changes
+        .Err(problem) => return ext_prefs_cli_fail(problem)
+    }
+    match ext_live_call(target, ctl_ext_prefs_req_json(slug, name, new_value)) {
+        .Done => ()
+        .Refused { message } => return ext_prefs_cli_fail(message)
+        .NotRunning => if plugin_save_prefs(home, slug, changes) is .Err(problem) { return ext_prefs_cli_fail(problem) }
+    }
+    let text = if want_json {
+        ext_prefs_list_text(targets, plugin_load_prefs(home, slug, pack.prefs), slug, true)
+    } else if cmd is .Set { .. } {
+        "Saved $name for $slug\n"
+    } else if name.len() > 0 {
+        "Reset $name for $slug\n"
+    } else {
+        "Reset the preferences of $slug\n"
+    }
+    let _ = std.os.print(text) ?? ()
+    0
+}
