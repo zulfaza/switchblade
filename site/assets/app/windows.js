@@ -140,7 +140,7 @@ function terminal({ close, launch, flood }) {
         '      /\\      you@switchblade',
         '     / /      ---------------',
         '    / /       App: Switchblade 0.1.0',
-        '   /_/        Lang: Blood 0.0.26',
+        '   /_/        Lang: Blood 0.0.27',
         '  [=]         Host: WebAssembly + WebGPU',
         '              Theme: Dark (non-negotiable)',
       ].join('\n')
