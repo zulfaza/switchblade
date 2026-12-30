@@ -107,6 +107,7 @@ typedef struct {
     HWND target;
     bool multiline;
     uint32_t kw_len;
+    char kw[SNIP_MAX_KEYWORD_UTF16];
     char *tpl;
     uint32_t tpl_len;
 } SnipPendingUi;
@@ -773,6 +774,7 @@ static bool snip_worker_pending_store(SnipWorker *w, const SnipRule *rule,
         g_pending.target = target;
         g_pending.multiline = multiline;
         g_pending.kw_len = rule->kw_len;
+        for (uint32_t i = 0u; i < rule->kw_len; i++) g_pending.kw[i] = (char)rule->kw[i];
         g_pending.tpl = tpl;
         g_pending.tpl_len = rule->tpl_len;
         tpl = NULL;
@@ -1408,15 +1410,12 @@ uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap
 
     AcquireSRWLockExclusive(&g_lock);
     if (g_pending.active && !g_pending.taken) {
-        char hdr[4];
-        int hlen = 0;
-        if (g_pending.kw_len >= 10u) hdr[hlen++] = (char)('0' + (g_pending.kw_len / 10u) % 10u);
-        hdr[hlen++] = (char)('0' + g_pending.kw_len % 10u);
+        uint32_t hlen = g_pending.kw_len;
         uint64_t total = (uint64_t)hlen + 1u + (uint64_t)g_pending.tpl_len;
         if (total > cap) {
             old_tpl = snip_pending_ui_take_clear_locked();
         } else {
-            memcpy(buf, hdr, (size_t)hlen);
+            memcpy(buf, g_pending.kw, (size_t)hlen);
             buf[hlen] = '\n';
             if (g_pending.tpl_len > 0u) memcpy(buf + hlen + 1, g_pending.tpl, g_pending.tpl_len);
             g_pending.taken = true;
