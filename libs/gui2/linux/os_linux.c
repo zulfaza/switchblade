@@ -766,6 +766,7 @@ uint64_t switchblade_mac_menu_items_request(uint64_t h, uint64_t reuse, uint64_t
 uint64_t switchblade_mac_menu_items_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_menu_items_press(uint64_t h, uint64_t p, const uint8_t *s, uint64_t l) { (void)h;(void)p;(void)s;(void)l; return 0; }
 uint64_t switchblade_mac_hyperkey_set(uint64_t h, uint64_t c, const uint8_t *a, uint64_t al, const uint8_t *r, uint64_t rl, const uint8_t *m, uint64_t ml) { (void)h;(void)c;(void)a;(void)al;(void)r;(void)rl;(void)m;(void)ml; return 0; }
+uint64_t switchblade_mac_keyboard_lock(uint64_t o, uint64_t s) { (void)o;(void)s; return 0; }
 uint64_t switchblade_mac_hyperkey_read_mapping(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_confetti_fire(uint64_t h, const ConfettiParticle *p, uint64_t pc, const ConfettiUniforms *u, uint64_t uc) { (void)h;(void)p;(void)pc;(void)u;(void)uc; return 0; }
 int64_t switchblade_mac_pick_import(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }

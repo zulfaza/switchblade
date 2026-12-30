@@ -423,6 +423,12 @@ uint64_t switchblade_mac_hyperkey_set(uint64_t host, uint64_t config, const uint
     return live ? SWITCHBLADE_HYPERKEY_ACTIVE : SWITCHBLADE_HYPERKEY_FAILED;
 }
 
+uint64_t switchblade_mac_keyboard_lock(uint64_t op, uint64_t seconds) {
+    (void)op;
+    (void)seconds;
+    return 0u;
+}
+
 uint64_t switchblade_mac_hyperkey_read_mapping(uint64_t host, uint8_t *buf, uint64_t cap) {
     (void)host;
     (void)buf;
