@@ -101,3 +101,15 @@ static void test_ae_permission_policy(void) {
         SEC_CHECK([name descriptorForKeyword:keyAEKeyData].typeCodeValue == pName);
     }
 }
+
+// Browser tab Apple Event worker concurrency cap (TABS_MAX_INFLIGHT == 4).
+static void test_tabs_inflight_cap(void) {
+    for (uint32_t i = 0; i < TABS_MAX_INFLIGHT; i++) {
+        SEC_CHECK(tabs_try_acquire_inflight() == true);
+    }
+    SEC_CHECK(tabs_try_acquire_inflight() == false);
+    for (uint32_t i = 0; i < TABS_MAX_INFLIGHT; i++) {
+        atomic_fetch_sub(&g_tabs_total_inflight, 1u);
+    }
+    SEC_CHECK(atomic_load(&g_tabs_total_inflight) == 0u);
+}

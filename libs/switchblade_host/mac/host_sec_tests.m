@@ -785,16 +785,7 @@ int main(void) {
         test_ae_permission_policy();
         SEC_CHECK(switchblade_mac_screenshots_search(0, 1, NULL, 0) == 0);
         test_audio_names();
-
-        // Browser tab Apple Event worker concurrency cap (TABS_MAX_INFLIGHT == 4).
-        for (uint32_t i = 0; i < TABS_MAX_INFLIGHT; i++) {
-            SEC_CHECK(tabs_try_acquire_inflight() == true);
-        }
-        SEC_CHECK(tabs_try_acquire_inflight() == false);
-        for (uint32_t i = 0; i < TABS_MAX_INFLIGHT; i++) {
-            atomic_fetch_sub(&g_tabs_total_inflight, 1u);
-        }
-        SEC_CHECK(atomic_load(&g_tabs_total_inflight) == 0u);
+        test_tabs_inflight_cap();
 
         [[NSFileManager defaultManager] removeItemAtPath:tmp_root error:nil];
         printf("host_sec_tests: %u/%u checks PASSED\n", g_checks_passed, g_checks_total);
