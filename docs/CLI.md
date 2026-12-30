@@ -248,4 +248,4 @@ switchblade config set gif.klipy_key YOUR_KEY    # or gif.giphy_key
 
 Online search is off until you set a provider and your own API key. Then Search GIFs sends the text that
 you type there, and your key, to that provider only. `config` shows a key as `set` or `unset`, never its
-value. The keys are in `gif.tsv` (mode 0600), and `config reset --all` keeps them.
+value. The keys are in `gif.tsv` (mode 0600). `config reset --all` turns online search off and keeps the keys.

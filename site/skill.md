@@ -122,7 +122,7 @@ Key settings (run `config list` for every key, type, default, allowed values, an
 - `extensions.disabled`, `opencode.url`, `opencode.ai_model`, `opencode.password_set` (read-only), `labs.expand_motion`.
 - `gif.provider` (`off` by default, `klipy`, `giphy`), `gif.klipy_key`, `gif.giphy_key`: online GIF search with your own API key. A read shows only `set` or `unset`.
 
-`config reset --all` resets all settings (including `summon_hotkey` to `auto` and `hotkey_toggle_visibility` to `false`) while preserving pins, aliases, custom per-item hotkeys, hidden items, `launch_at_login`, the stored OpenCode password, and the GIF API keys. Use `hotkeys`, `aliases`, `favorites` and `hidden` for those.
+`config reset --all` resets all settings (including `summon_hotkey` to `auto`, `hotkey_toggle_visibility` to `false` and `gif.provider` to `off`) while preserving pins, aliases, custom per-item hotkeys, hidden items, `launch_at_login`, the stored OpenCode password, and the GIF API keys. Use `hotkeys`, `aliases`, `favorites` and `hidden` for those.
 
 Related OpenCode helpers:
 

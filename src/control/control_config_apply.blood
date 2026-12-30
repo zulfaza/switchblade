@@ -342,6 +342,13 @@ priv fn ctl_config_mutate_one_live(mut st: LauncherState, host: HostHandle, idx:
 }
 
 priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let gif = if st.is_live() {
+        match ctl_config_read_gif(st.home) { .Ok((_, c)) => c, .Err(e) => return ctl_err_json(e) }
+    } else {
+        st.live.gif.config.clone()
+    }
+    let gif_changed = !(gif.provider is GifProvider.Off)
+    let next_gif = GifConfig { provider: GifProvider.Off, ..gif }
     let prev_ov_tsv = OverrideStore.encode_tsv(st.overrides)
     let next_ov = st.overrides.clone()
     let changed_ix = config_reset_all_overrides(mut next_ov, st.platform)
@@ -366,25 +373,22 @@ priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_n
         }
     }
     let wrote_ov = st.is_live() && next_ov_tsv != prev_ov_tsv
-    if wrote_ov && !host_write_config_text(st.home, "overrides.tsv", next_ov_tsv) {
-        if summon_changed {
-            app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
-        }
-        return ctl_err_json("failed to persist overrides")
-    }
-    if st.is_live() && glass_changed {
-        if !host_write_config_text(st.home, "glass.tsv", GlassConfig.encode_tsv(next_g)) {
-            if wrote_ov {
-                let _ = host_write_config_text(st.home, "overrides.tsv", prev_ov_tsv)
-            }
-            if summon_changed {
-                app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
-            }
-            return ctl_err_json("failed to persist glass config")
-        }
+    let problem = if wrote_ov && !host_write_config_text(st.home, "overrides.tsv", next_ov_tsv) {
+        "failed to persist overrides"
+    } else if st.is_live() && glass_changed && !host_write_config_text(st.home, "glass.tsv", GlassConfig.encode_tsv(next_g)) {
+        "failed to persist glass config"
+    } else if st.is_live() && gif_changed && !host_write_private_config(st.home, GIF_CONFIG_FILE, gif_config_encode(next_gif)) {
+        "failed to persist gif config"
+    } else { "" }
+    if problem.len() > 0 {
+        if wrote_ov { let _ = host_write_config_text(st.home, "overrides.tsv", prev_ov_tsv) }
+        if st.is_live() && glass_changed { let _ = host_write_config_text(st.home, "glass.tsv", GlassConfig.encode_tsv(st.panel.glass)) }
+        if summon_changed { app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp) }
+        return ctl_err_json(problem)
     }
     let prev_hotkeys = std.mem.replace(mut st.overrides, next_ov).hotkeys
     if glass_changed { st.panel.glass = next_g }
+    if gif_changed { st.live.gif.config = next_gif }
 
     let names: Vec<str> = []
     for ix in changed_ix {
@@ -394,7 +398,9 @@ priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_n
     }
     if glass_preset_changed { names.push("glass.preset") }
     if glass_bd_changed { names.push("glass.backdrop") }
+    if gif_changed { names.push("gif.provider") }
     if glass_changed { ctl_config_apply_live_effect(mut st, host, ConfigKey.GlassPreset, now_ns) }
+    if gif_changed { ctl_config_apply_live_effect(mut st, host, ConfigKey.GifProvider, now_ns) }
     let any_changed = names.len() > 0 || next_ov_tsv != prev_ov_tsv
     ctl_config_reset_all_reply(names, any_changed)
 }
@@ -603,6 +609,10 @@ priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs
         std.sys.IoError { .. } => return ctl_err_json("failed to lock glass config")
     }
     defer std.sys.Fs.close_quiet(move g_fd)
+    let gif_fd = try { ctl_lock_offline_config(home, GIF_CONFIG_FILE)? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock gif config")
+    }
+    defer std.sys.Fs.close_quiet(move gif_fd)
 
     let (ov_expected, ov) = match ctl_config_read_overrides(home) {
         .Ok(pair) => pair
@@ -612,6 +622,12 @@ priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs
         .Ok(pair) => pair
         .Err(msg) => return ctl_err_json(msg)
     }
+    let (gif_expected, gif) = match ctl_config_read_gif(home) {
+        .Ok(pair) => pair
+        .Err(msg) => return ctl_err_json(msg)
+    }
+    let gif_changed = !(gif.provider is GifProvider.Off)
+    let next_gif = GifConfig { provider: GifProvider.Off, ..gif }
     let prev_ov_tsv = OverrideStore.encode_tsv(ov)
     let changed_ix = config_reset_all_overrides(mut ov, platform)
     let next_ov_tsv = OverrideStore.encode_tsv(ov)
@@ -622,6 +638,9 @@ priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs
     let glass_changed = glass_preset_changed || glass_bd_changed
     let next_g = GlassConfig.for_preset_in(GlassPreset.Dusk, Theme.Dark)
 
+    if gif_changed && !save_config_if_unchanged(home, GIF_CONFIG_FILE, gif_expected, gif_config_encode(next_gif)) {
+        return ctl_err_json("failed to persist gif config (file changed or unreadable)")
+    }
     if ov_need_write && !save_config_if_unchanged(home, "overrides.tsv", ov_expected, next_ov_tsv) {
         return ctl_err_json("failed to persist overrides (file changed or unreadable)")
     }
@@ -632,6 +651,7 @@ priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs
     for ix in changed_ix { names.push(CONFIG_SPECS[ix].key.clone()) }
     if glass_preset_changed { names.push("glass.preset") }
     if glass_bd_changed { names.push("glass.backdrop") }
+    if gif_changed { names.push("gif.provider") }
     ctl_config_reset_all_reply(names, names.len() > 0 || ov_need_write)
 }
 
