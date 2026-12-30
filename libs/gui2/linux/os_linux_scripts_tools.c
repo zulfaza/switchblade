@@ -628,20 +628,15 @@ static OsLinStrRing g_ocr_ring = {
     .mu = PTHREAD_MUTEX_INITIALIZER, .items = g_ocr_items, .cap = LINUX_OCR_CAP,
 };
 
-static void linux_ocr_push(const char *path, const char *text) {
-    size_t pl = strlen(path), tl = strlen(text);
-    char *rec = (char *)malloc(pl + tl + 2);
+static void linux_ocr_push(uint64_t request, const char *text) {
+    size_t cap = strlen(text) + 24u;
+    char *rec = (char *)malloc(cap);
     if (!rec) return;
-    for (size_t i = 0; i < pl; i++) {
-        char c = path[i];
-        rec[i] = (c == '\t' || c == '\n' || c == '\r') ? ' ' : c;
-    }
-    rec[pl] = '\t';
-    memcpy(rec + pl + 1, text, tl + 1);
+    snprintf(rec, cap, "%llu\t%s", (unsigned long long)request, text);
     os_lin_ring_push(&g_ocr_ring, rec, true);
 }
 
-typedef struct { uint64_t host; char path[1024]; } LinuxOcrJob;
+typedef struct { uint64_t host; uint64_t request; char path[PATH_MAX]; } LinuxOcrJob;
 
 static void *linux_ocr_thread(void *arg) {
     LinuxOcrJob *j = (LinuxOcrJob *)arg;
@@ -656,22 +651,25 @@ static void *linux_ocr_thread(void *arg) {
             text[0] = 0;
         }
     }
-    linux_ocr_push(j->path, text);
+    linux_ocr_push(j->request, text);
     gui2_linux_shell_post_menu(j->host, GUI2_MENU_CLIP_OCR_READY, 0);
     free(j);
     return NULL;
 }
 
 uint64_t switchblade_mac_ocr_image(uint64_t host, const uint8_t *p, uint64_t pl) {
-    if (!host || !p || pl == 0 || pl >= 1024) return 0;
+    if (!host || !p || pl == 0 || pl >= PATH_MAX) return 0;
     LinuxOcrJob *j = (LinuxOcrJob *)calloc(1, sizeof(LinuxOcrJob));
     if (!j) return 0;
+    static _Atomic uint64_t requests;
+    uint64_t request = atomic_fetch_add(&requests, 1u) + 1u;
     j->host = host;
+    j->request = request;
     os_lin_cstr_from_slice(j->path, sizeof(j->path), p, pl);
     pthread_t th;
     if (pthread_create(&th, NULL, linux_ocr_thread, j) != 0) { free(j); return 0; }
     pthread_detach(th);
-    return 1;
+    return request;
 }
 
 uint64_t switchblade_mac_ocr_worker(const uint8_t *p, uint64_t pl, uint64_t nl) {

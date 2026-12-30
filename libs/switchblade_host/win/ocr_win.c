@@ -38,6 +38,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -52,7 +53,7 @@
 #define OCR_TEXT_MAX             4096u
 #define OCR_FIFO_CAP             256u
 #define OCR_WAIT_MS              30000u
-#define OCR_MAX_PATH_BYTES       (8192u - OCR_TEXT_MAX - 1u) // HostDrainOp.Ocr record minus tab and text
+#define OCR_MAX_PATH_BYTES       (8192u - OCR_TEXT_MAX - 1u) // The longest path that the worker opens
 
 // WinRT C headers only declare parameterized IIDs; define the ones this file activates or queries.
 // (The literal GUIDs are the MIDL_INTERFACE values in windows.media.ocr.h and friends.)
@@ -491,7 +492,7 @@ typedef struct OcrJob {
     struct OcrJob *next;
     uint64_t host;
     wchar_t *path;
-    char *path_utf8;
+    uint64_t request;
 } OcrJob;
 
 static SRWLOCK g_ocr_lock = SRWLOCK_INIT;
@@ -499,12 +500,12 @@ static CONDITION_VARIABLE g_ocr_cv = CONDITION_VARIABLE_INIT;
 static OcrJob *g_ocr_head = NULL;
 static OcrJob *g_ocr_tail = NULL;
 static size_t g_ocr_pending;
+static uint64_t g_ocr_requests;
 static bool g_ocr_worker_started = false;
 
 static void ocr_job_free(OcrJob *job) {
     if (!job) return;
     free(job->path);
-    free(job->path_utf8);
     free(job);
 }
 
@@ -533,14 +534,10 @@ static DWORD WINAPI ocr_worker_thread(LPVOID param) {
         text[0] = '\0';
         if (ro_ready) ocr_recognize(job->path, text, sizeof(text));
 
-        size_t plen = strlen(job->path_utf8);
-        size_t tlen = strlen(text);
-        char *rec = (char *)malloc(plen + 1u + tlen + 1u);
+        size_t cap = strlen(text) + 24u;
+        char *rec = (char *)malloc(cap);
         if (rec) {
-            memcpy(rec, job->path_utf8, plen);
-            rec[plen] = '\t';
-            memcpy(rec + plen + 1u, text, tlen);
-            rec[plen + 1u + tlen] = '\0';
+            (void)snprintf(rec, cap, "%llu\t%s", (unsigned long long)job->request, text);
             ocr_fifo_push(rec);
         }
         ocr_notify(job->host);
@@ -551,23 +548,15 @@ static DWORD WINAPI ocr_worker_thread(LPVOID param) {
 
 uint64_t switchblade_mac_ocr_image(uint64_t host, const uint8_t *path, uint64_t path_len) {
     if (host == 0u || !path || path_len == 0u || path_len > OCR_MAX_PATH_BYTES) return 0u;
-    // Results are keyed by the complete path. Never rewrite or truncate it.
-    for (size_t i = 0; i < path_len; ++i) if (path[i] < 0x20u) return 0u;
     wchar_t *wpath = ocr_wide_path(path, path_len);
     if (!wpath) return 0u;
     OcrJob *job = (OcrJob *)calloc(1u, sizeof(OcrJob));
-    char *raw = (char *)malloc((size_t)path_len + 1u);
-    if (!job || !raw) {
+    if (!job) {
         free(wpath);
-        free(raw);
-        free(job);
         return 0u;
     }
-    memcpy(raw, path, (size_t)path_len);
-    raw[path_len] = '\0';
     job->host = host;
     job->path = wpath;
-    job->path_utf8 = raw;
 
     AcquireSRWLockExclusive(&g_ocr_lock);
     if (g_ocr_pending >= OCR_FIFO_CAP) {
@@ -588,10 +577,12 @@ uint64_t switchblade_mac_ocr_image(uint64_t host, const uint8_t *path, uint64_t 
     if (g_ocr_tail) g_ocr_tail->next = job;
     else g_ocr_head = job;
     g_ocr_tail = job;
+    uint64_t request = ++g_ocr_requests;
+    job->request = request;
     g_ocr_pending++;
     WakeConditionVariable(&g_ocr_cv);
     ReleaseSRWLockExclusive(&g_ocr_lock);
-    return 1u;
+    return request;
 }
 
 uint64_t switchblade_mac_ocr_drain(uint64_t host, uint8_t *buf, uint64_t cap) {

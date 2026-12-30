@@ -661,13 +661,15 @@ uint64_t switchblade_mac_ocr_image(uint64_t host, const uint8_t *path, uint64_t 
     @autoreleasepool {
         NSString *pstr = g2_ns_from_utf8(path, path_len);
         if (!pstr) return 0;
+        static _Atomic uint64_t requests;
+        uint64_t request = atomic_fetch_add(&requests, 1u) + 1u;
         (void)atomic_fetch_add_explicit(&g_ocr_pending, 1u, memory_order_relaxed);
         dispatch_async(ocr_queue(), ^{
             @autoreleasepool {
-                // A missing or undecodable image still reports "<path>\t" so Blood marks it done.
+                // A missing or undecodable image still reports "<request>\t" so Blood marks it done.
                 NSUInteger max = switchblade_path_is_pdf(pstr) ? SWITCHBLADE_PDF_TEXT_MAX : OCR_TEXT_MAX;
                 NSString *text = ocr_sanitize(vision_ocr_file_isolated(pstr, NO), max);
-                NSString *rec = [NSString stringWithFormat:@"%@\t%@", g2_tsv_field_ns(pstr, PATH_MAX - 1u), text ?: @""];
+                NSString *rec = [NSString stringWithFormat:@"%llu\t%@", (unsigned long long)request, text ?: @""];
                 g2_tsv_fifo_push(&g_ocr_fifo, rec);
                 switchblade_desktop_notify_host(h, SWITCHBLADE_MENU_CLIP_OCR_READY);
             }
@@ -675,7 +677,7 @@ uint64_t switchblade_mac_ocr_image(uint64_t host, const uint8_t *path, uint64_t 
                 (void)malloc_zone_pressure_relief(NULL, 0);
             }
         });
-        return 1;
+        return request;
     }
 }
 
