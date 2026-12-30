@@ -492,7 +492,6 @@ void switchblade_post_oc_ready(void *host_ctx, int32_t menu_a) {
 }
 
 #define SWITCHBLADE_PASTE_SNAPSHOT_MAX_BYTES (32u * 1024u * 1024u)
-#define SWITCHBLADE_PASTE_RESTORE_DELAY_MS   140
 
 static pthread_mutex_t g_paste_tx_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSArray<NSArray<NSArray *> *> *g_paste_saved_items = nil;

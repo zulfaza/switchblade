@@ -122,8 +122,9 @@ static inline SwitchbladeDesktop *desktop_for(uint64_t host) {
     return d;
 }
 
-static inline bool desktop_post_synth_key(
-    CGEventSourceRef src, CGKeyCode kc, CGEventFlags flags,
+// `pid` 0 posts to the focused app through the event taps; any other goes to that process alone.
+static inline bool desktop_post_synth_key_to(
+    pid_t pid, CGEventSourceRef src, CGKeyCode kc, CGEventFlags flags,
     const UniChar *uni, UniCharCount uni_len
 ) {
     // Prepare both events before posting either, so an allocation failure cannot leave a key down.
@@ -136,10 +137,18 @@ static inline bool desktop_post_synth_key(
         CGEventSetFlags(ev, flags);
         if (uni && uni_len > 0) CGEventKeyboardSetUnicodeString(ev, uni_len, uni);
         CGEventSetIntegerValueField(ev, kCGEventSourceUserData, (int64_t)SWITCHBLADE_SYNTH_EVENT_TAG);
-        CGEventPost(kCGHIDEventTap, ev);
+        if (pid > 0) CGEventPostToPid(pid, ev);
+        else CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
     return true;
+}
+
+static inline bool desktop_post_synth_key(
+    CGEventSourceRef src, CGKeyCode kc, CGEventFlags flags,
+    const UniChar *uni, UniCharCount uni_len
+) {
+    return desktop_post_synth_key_to(0, src, kc, flags, uni, uni_len);
 }
 
 static inline SwitchbladeDesktop *desktop_from_oc_ctx(void *host_ctx) {
@@ -181,6 +190,9 @@ DESKTOP_INTERNAL void ax_access_unwatch(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL void ax_access_on_key(void);
 DESKTOP_INTERNAL void ax_request_access(void);
 
+// Time for the front app to read the pasteboard after ⌘V, before the old contents go back.
+#define SWITCHBLADE_PASTE_RESTORE_DELAY_MS 140
+
 // desktop_mac.m
 DESKTOP_INTERNAL void     desktop_position_panel_on_active_screen(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL void     desktop_begin_panel_drag(void);
@@ -218,6 +230,8 @@ DESKTOP_INTERNAL bool pasteboard_items_have_lazy_promises(NSArray<NSPasteboardIt
 DESKTOP_INTERNAL bool pasteboard_has_lazy_promises(NSPasteboard *pb);
 DESKTOP_INTERNAL void switchblade_clip_watch_shutdown(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL bool pb_is_blocked(NSPasteboard *pb, NSRunningApplication *front);
+DESKTOP_INTERNAL NSArray<NSURL *> *desktop_existing_file_urls(const uint8_t *paths, uint64_t len);
+DESKTOP_INTERNAL bool desktop_write_files_pb(NSPasteboard *pb, NSArray<NSURL *> *urls);
 DESKTOP_INTERNAL void clip_poll_take(SwitchbladeDesktop *d, NSInteger cc, NSRunningApplication *front);
 // Path lists cross the ABI as UTF-8 paths separated by one NUL byte, the only byte a path cannot hold.
 #define CLIP_FILES_MAX 512u

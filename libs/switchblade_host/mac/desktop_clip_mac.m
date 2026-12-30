@@ -256,7 +256,7 @@ NSArray<NSString *> *clip_files_split(const uint8_t *paths, uint64_t len) {
     return out;
 }
 
-static NSArray<NSURL *> *desktop_existing_file_urls(const uint8_t *paths, uint64_t len) {
+NSArray<NSURL *> *desktop_existing_file_urls(const uint8_t *paths, uint64_t len) {
     NSArray<NSString *> *list = clip_files_split(paths, len);
     if (!list) return nil;
     NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:list.count];
@@ -267,7 +267,7 @@ static NSArray<NSURL *> *desktop_existing_file_urls(const uint8_t *paths, uint64
     return urls;
 }
 
-static bool desktop_write_files_pb(NSPasteboard *pb, NSArray<NSURL *> *urls) {
+bool desktop_write_files_pb(NSPasteboard *pb, NSArray<NSURL *> *urls) {
     [pb clearContents];
     return [pb writeObjects:urls] ? true : false;
 }

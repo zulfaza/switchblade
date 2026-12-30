@@ -663,6 +663,11 @@ uint64_t switchblade_mac_clipboard_poll_rich(uint64_t host, uint8_t *buf, uint64
     return 0;
 }
 
+uint64_t switchblade_mac_paste_in_place(uint64_t host, uint64_t kind, const uint8_t *body, uint64_t body_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len) {
+    (void)host; (void)kind; (void)body; (void)body_len; (void)rtf; (void)rtf_len; (void)html; (void)html_len;
+    return 0;
+}
+
 uint64_t switchblade_mac_clip_files_probe(uint64_t host, const uint8_t *paths, uint64_t len) {
     (void)host; (void)paths; (void)len;
     return 0;
