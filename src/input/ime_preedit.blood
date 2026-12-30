@@ -1,0 +1,141 @@
+/// Inline IME preedit state and native cursor anchoring for the shared search bar.
+namespace switchblade
+
+/// True when uncommitted IME text belongs in `st.query`'s shared search bar rather than
+/// Translate, an overlay, a card, a sub-editor, or a non-text mode.
+priv fn app_query_ime_target(st: LauncherState) -> bool {
+    if !st.visible || st.overlay.actions.open || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) {
+        return false
+    }
+    if alias_editor_open(st) || template_form_open(st) || script_output_open(st)
+        || emoji_combo_editor_open(st) || snip_editor_open(st) || win_layout_editor_open(st)
+        || settings_has_page(st) {
+        return false
+    }
+    if (st.mode is ViewMode.Quicklinks && st.overlay.ql_editor.editing)
+        || (st.mode is ViewMode.Chat && st.chat.picker.open)
+        || (st.mode is ViewMode.Storage && st.storage.cleanup.reviewing)
+        || (st.mode is ViewMode.Clipboard && st.overlay.paste_deck.open)
+        || (st.mode is ViewMode.Plugin && (plugin_is_form(st.live.plugin) || !plugin_has_search(st.live.plugin))) {
+        return false
+    }
+    !(st.mode is ViewMode.Translate | ViewMode.Onboarding | ViewMode.Camera | ViewMode.AppIcon | ViewMode.Uninstall | ViewMode.SystemMonitor | ViewMode.Speedtest)
+}
+
+/// Clear any displayed search-bar preedit without touching the native input context.
+priv fn app_clear_query_preedit(mut st: LauncherState) {
+    if st.input.preedit.marked.len() == 0 { return () }
+    st.input.preedit = QueryPreedit {}
+    st.dirty = true
+}
+
+/// Clear displayed search-bar preedit and tell the native host to discard active marked text.
+/// The next `app_present` re-activates the IME cursor if the new focus still accepts text.
+priv fn app_discard_query_preedit(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    if st.input.preedit.marked.len() == 0 { return () }
+    st.input.preedit = QueryPreedit {}
+    st.dirty = true
+    if !st.headless { host_tr_ime_cursor(host, ui.ImeCursor.inactive()) }
+}
+
+/// Splice uncommitted `text` over `st.query`'s current selection for display only and measure
+/// its underline span and caret without mutating `st.query` or refreshing results.
+priv fn app_set_query_preedit(mut st: LauncherState, host: HostHandle, text: str, cursor_byte: u64) needs { Panel } {
+    if text.len() == 0 {
+        app_clear_query_preedit(mut st)
+        return ()
+    }
+    let mcur = ti_clamp(text, cursor_byte)
+    let (preview, end, _) = ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, text)
+    let start = end - text.len()
+    let caret = start + mcur
+    let pw = host_measure_pt(host, preview, QUERY_SIZE_X16)
+    let x0 = if start == 0 { 0.0 } else { host_measure_pt(host, preview[0..start], QUERY_SIZE_X16) }
+    let x1 = if end == preview.len() { pw } else { host_measure_pt(host, preview[0..end], QUERY_SIZE_X16) }
+    let cx = if caret == end { x1 } else if caret == start { x0 } else { host_measure_pt(host, preview[0..caret], QUERY_SIZE_X16) }
+    st.input.preedit = QueryPreedit {
+        marked: text.clone(),
+        cursor: mcur,
+        preview,
+        preview_w: pw,
+        x0,
+        x1,
+        caret_x: cx,
+    }
+    st.dirty = true
+}
+
+/// Route a host `Preedit` or `Commit` event. Always drains the host buffer so the commit FIFO
+/// stays in sync even when dropping stale or ignored input.
+priv fn app_handle_ime_event(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    commit: bool,
+    ev: ui.HostEvent,
+    latest_t: u64,
+) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let text = host_tr_ime_text(host, commit, ev.mods)
+    if st.rt.stale_actions_in_batch { return () }
+    if app_tr_editing(st) {
+        app_clear_query_preedit(mut st)
+        app_tr_ime(mut st, mut vs, host, commit, text)
+        return ()
+    }
+    if commit {
+        app_clear_query_preedit(mut st)
+        if st.visible && text.len() > 0 && !st.overlay.actions.recording() {
+            if st.overlay.card is PanelCard.OpenWith { .. } {
+                app_open_with_append(mut st, text)
+            } else if st.overlay.card is PanelCard.None {
+                for ch: u32 in text.chars() {
+                    app_handle_text(mut st, mut vs, host, ch.to_i32(), latest_t)
+                }
+            }
+        }
+        return ()
+    }
+    if text.len() > 0 && app_query_ime_target(st) {
+        let cur = if ev.b > 0 { ev.b.to_u64() } else if ev.a > 0 { ev.a.to_u64() } else { 0 }
+        app_set_query_preedit(mut st, host, text, cur)
+    } else {
+        app_clear_query_preedit(mut st)
+    }
+}
+
+/// Compute the native IME cursor snapshot for non-Translate modes. While composing, the rect
+/// anchors at the visible start of the marked span while UTF-16 selection offsets stay anchored
+/// at `st.query`'s original replacement range (AppKit adds the marked text range on top).
+priv fn app_ime_cursor_for(st: LauncherState) -> ui.ImeCursor {
+    if st.visible && !st.overlay.actions.recording() && st.overlay.card is PanelCard.OpenWith { shown } {
+        return app_open_with_ime_cursor(st.overlay.open_with, shown)
+    }
+    let no_text = !st.overlay.actions.open && (
+        (st.mode is ViewMode.Camera | ViewMode.AppIcon | ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Uninstall)
+        || (st.mode is ViewMode.Onboarding && !(st.onb_step() is OnbStep.TryIt))
+        || (st.mode is ViewMode.Clipboard && st.overlay.paste_deck.open)
+        || (st.mode is ViewMode.Settings && (st.panel.settings.page is SettingsPage.Hyperkey { .. } | SettingsPage.Aliases { .. } | SettingsPage.Fallbacks { .. }))
+    )
+    if !st.visible || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) || no_text {
+        return ui.ImeCursor.inactive()
+    }
+    let base_x: f32 = if st.mode is ViewMode.Root { SPINE_X } else { MODE_SEARCH_X }
+    let input_w: f32 = PANEL_W - base_x - SPINE_X
+    let has_pre = st.input.preedit.marked.len() > 0 && app_query_ime_target(st)
+    let total_w = if has_pre { st.input.preedit.preview_w } else { st.input.query_w }
+    let caret_x = if has_pre { st.input.preedit.caret_x } else { st.input.query_caret_x }
+    let sc_x = ti_scroll_x(total_w, caret_x, input_w)
+    let anchor_x = if has_pre { st.input.preedit.x0 } else { caret_x }
+    let cx = base_x + std.num.clamp(anchor_x - sc_x, 0.0, input_w)
+    let rect = ui.Rect { x: cx, y: 16.0, w: 1.5, h: 24.0 }
+    let (lo, hi) = ti_sel_range(st.query, st.input.query_cursor, st.input.query_anchor)
+    let start = tr_utf16_len(st.query[0..lo])
+    let end = start + tr_utf16_len(st.query[lo..hi])
+    ui.ImeCursor.at(rect, start, end)
+}
+
+/// Keep the native IME context (macOS NSTextInputClient, Windows IMM32, Linux Wayland text-input-v3)
+/// active and anchored at the search caret in text-accepting modes.
+priv fn app_ime_cursor(st: LauncherState, host: HostHandle) needs { Panel } {
+    host_tr_ime_cursor(host, app_ime_cursor_for(st))
+}

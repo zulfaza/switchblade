@@ -142,34 +142,6 @@ priv fn app_running_announcement(mut st: LauncherState) -> str {
     ""
 }
 
-/// Keep the native IME context (macOS NSTextInputClient, Windows IMM32, Linux Wayland text-input-v3)
-/// active and anchored at the search caret in text-accepting modes.
-priv fn app_ime_cursor(st: LauncherState, host: HostHandle) needs { Panel } {
-    if st.visible && !st.overlay.actions.recording() && st.overlay.card is PanelCard.OpenWith { shown } {
-        host_tr_ime_cursor(host, app_open_with_ime_cursor(st.overlay.open_with, shown))
-        return ()
-    }
-    let no_text = !st.overlay.actions.open && (
-        (st.mode is ViewMode.Camera | ViewMode.AppIcon | ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Uninstall)
-        || (st.mode is ViewMode.Onboarding && !(st.onb_step() is OnbStep.TryIt))
-        || (st.mode is ViewMode.Clipboard && st.overlay.paste_deck.open)
-        || (st.mode is ViewMode.Settings && (st.panel.settings.page is SettingsPage.Hyperkey { .. } | SettingsPage.Aliases { .. } | SettingsPage.Fallbacks { .. }))
-    )
-    if !st.visible || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None) || no_text {
-        host_tr_ime_cursor(host, ui.ImeCursor.inactive())
-        return ()
-    }
-    let base_x: f32 = if st.mode is ViewMode.Root { SPINE_X } else { MODE_SEARCH_X }
-    let input_w: f32 = PANEL_W - base_x - SPINE_X
-    let sc_x = ti_scroll_x(st.input.query_w, st.input.query_caret_x, input_w)
-    let cx = base_x + std.num.clamp(st.input.query_caret_x - sc_x, 0.0, input_w)
-    let rect = ui.Rect { x: cx, y: 16.0, w: 1.5, h: 24.0 }
-    let (lo, hi) = ti_sel_range(st.query, st.input.query_cursor, st.input.query_anchor)
-    let start = tr_utf16_len(st.query[0..lo])
-    let end = start + tr_utf16_len(st.query[lo..hi])
-    host_tr_ime_cursor(host, ui.ImeCursor.at(rect, start, end))
-}
-
 priv fn app_present(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, t_ns: u64) needs { AppServices, std.sys.Clock } {
     let r0 = std.sys.Clock.now()
     if st.mode is ViewMode.Root && vs.ptr_in && !st.overlay.actions.open {
@@ -439,22 +411,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
             if st.mode is ViewMode.Schedule { app_maybe_extend_schedule(mut st, host) }
         }
         HostEventKind.Preedit | HostEventKind.Commit => {
-            let commit = kind is HostEventKind.Commit
-            // Always read so the host's commit FIFO stays in sync even when dropping stale input.
-            let text = host_tr_ime_text(host, commit, ev.mods)
-            if st.rt.stale_actions_in_batch {
-                ()
-            } else if app_tr_editing(st) {
-                app_tr_ime(mut st, mut vs, host, commit, text)
-            } else if commit && st.visible && text.len() > 0 && !st.overlay.actions.recording() {
-                if st.overlay.card is PanelCard.OpenWith { .. } {
-                    app_open_with_append(mut st, text)
-                } else if st.overlay.card is PanelCard.None {
-                    for ch: u32 in text.chars() {
-                        app_handle_text(mut st, mut vs, host, ch.to_i32(), latest_t)
-                    }
-                }
-            }
+            app_handle_ime_event(mut st, mut vs, host, kind is HostEventKind.Commit, ev, latest_t)
         }
         HostEventKind.Text => if st.visible {
             if st.overlay.card is PanelCard.None && !st.overlay.actions.recording() {
@@ -553,6 +510,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
     }
     // Some system commands switch directly to Root without going through app_enter_mode.
     if was_translate && !(st.mode is ViewMode.Translate) { app_tr_leave(mut st, host) }
+    if !app_query_ime_target(st) { app_discard_query_preedit(mut st, host) }
     if was_onboarding != (st.mode is ViewMode.Onboarding) { app_sync_window_level(st, host) }
     app_resume_hotkeys_after_recorder(mut st, host)
 }

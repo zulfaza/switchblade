@@ -1580,6 +1580,12 @@ static void shell_push_pointer_move(MacShell *s, NSPoint win_pt, uint64_t ts) {
     (void)point;
     return NSNotFound;
 }
+
+- (NSInteger)windowLevel {
+    // InputMethodKit defaults candidate panels to NSFloatingWindowLevel unless a client in a
+    // higher window (such as the NSStatusWindowLevel launcher panel) reports its own level.
+    return self.window ? self.window.level : NSNormalWindowLevel;
+}
 @end
 
 static void fan_out_quit(void) {
@@ -3964,8 +3970,12 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     if (!s || !cursor || count == 0u) return 0u;
     UiImeCursor next = cursor[0];
     bool deactivated = false;
+    bool moved_while_marked = false;
     pthread_mutex_lock(&s->mu);
     deactivated = (s->ime_cursor.active != 0u && next.active == 0u);
+    moved_while_marked = (next.active != 0u && s->ime_preedit_len > 0u &&
+        (s->ime_cursor.x != next.x || s->ime_cursor.y != next.y ||
+         s->ime_cursor.w != next.w || s->ime_cursor.h != next.h));
     s->ime_cursor = next;
     if (next.active == 0u) {
         s->ime_preedit_len = 0u;
@@ -3975,9 +3985,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
         s->ime_had_preedit = false;
     }
     pthread_mutex_unlock(&s->mu);
-    if (deactivated && !s->headless && s->metal_view) {
+    if (!s->headless && s->metal_view && (deactivated || moved_while_marked)) {
         @autoreleasepool {
-            [s->metal_view.inputContext discardMarkedText];
+            if (deactivated) [s->metal_view.inputContext discardMarkedText];
+            else [s->metal_view.inputContext invalidateCharacterCoordinates];
         }
     }
     return 1u;
