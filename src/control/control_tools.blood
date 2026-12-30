@@ -29,6 +29,7 @@ priv fn ctl_tool_parse(op: str) -> Option<ToolOp> {
 }
 
 priv const CTL_LOADING: str = "{\"state\":\"loading\"}"
+priv const CTL_MENU_UNKNOWN: str = "the item was not pressed. $PRIVACY_GATE to see why"
 
 /// Read the menus of the front app; `.Ok(false)` while the read runs.
 priv fn ctl_menu_ready(mut st: LauncherState, host: HostHandle) -> Result<bool, str> needs { Input, std.sys.Clock } {
@@ -53,21 +54,64 @@ priv fn ctl_menu_list(st: LauncherState, req: std.json.Value) -> str {
         let it = m.items[i]
         items.push("{\"path\":${jstr(it.path)},\"shortcut\":${jstr(it.shortcut)},\"enabled\":${jbool(it.enabled)},\"checked\":${jbool(it.checked)}}")
     }
-    ctl_ok_json("{\"app\":${jstr(m.app_name)},\"items\":[${std.text.join(items, ",")}],\"total\":${hits.len()}}")
+    ctl_ok_json("{\"app\":${jstr(m.app_name)},\"pid\":${m.pid},\"items\":[${std.text.join(items, ",")}],\"total\":${hits.len()}}")
 }
 
-priv fn ctl_menu_press(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock } {
+priv const CTL_MENU_PRESS_WAIT_NS: u64 = 3_000_000_000
+priv const CTL_MENU_PRESS_KEEP_NS: u64 = 2_000_000_000
+priv const CTL_MENU_MAYBE: str = "The app did not answer. The item may have run: check before you press it again"
+
+priv fn ctl_menu_pressed_json(st: LauncherState, path: str, state: str) -> str {
+    "{\"app\":${jstr(st.live.menu_items.app_name)},\"path\":${jstr(path)},\"state\":${jstr(state)},\"message\":${if state == "done" { "null" } else { jstr(CTL_MENU_MAYBE) }}}"
+}
+
+/// How the press of `want` that an earlier request sent ended. `.None` when no request sent it.
+priv fn ctl_menu_press_end(mut st: LauncherState, want: str, now_ns: u64) -> Option<Result<str, str>> {
+    match st.live.menu_items.press.clone() {
+        .None => .None
+        .Sent { path, at_ns } => {
+            if std.text.lower(path) != want { return .None }
+            if now_ns < at_ns + CTL_MENU_PRESS_WAIT_NS { return .Some(.Ok(CTL_LOADING)) }
+            st.live.menu_items.press = .None
+            .Some(.Err(CTL_MENU_MAYBE))
+        }
+        .Ended { path, end, at_ns } => {
+            if std.text.lower(path) != want { return .None }
+            st.live.menu_items.press = .None
+            if now_ns >= at_ns + CTL_MENU_PRESS_KEEP_NS { return .None }
+            .Some(match end {
+                .Done => .Ok(ctl_menu_pressed_json(st, path, "done"))
+                .Failed => .Err("the app refused the menu item")
+                .Unanswered => .Ok(ctl_menu_pressed_json(st, path, "started"))
+            })
+        }
+    }
+}
+
+/// Press one menu item and wait for the answer of the app: the client repeats the request while it loads.
+priv fn ctl_menu_press(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    if !json_bool(req, "confirm", false) { return .Err("a menu item can change your work: run it again with --confirm (\"confirm\": true)") }
     let path = json_trimmed(req, "path")
     let app = json_trimmed(req, "app")
-    if app.len() > 0 && std.text.lower(app) != std.text.lower(st.live.menu_items.app_name) { return ctl_err_json("the front app is ${st.live.menu_items.app_name}, not $app") }
+    let pid = json_u64(req, "pid", 0)
+    if path.len() == 0 { return .Err("path is required") }
+    if app.len() == 0 && pid == 0 { return .Err("name the app of the menu item with --app NAME or --pid N, as menu list shows them") }
     let want = std.text.lower(std.text.join(menu_path_segments(path), MENU_PATH_SEP))
-    let item = for it in st.live.menu_items.items { if it.path_lower == want { break it.clone() } } else { return ctl_err_json("${st.live.menu_items.app_name} has no menu item '$path'; see: switchblade menu list") }
-    if !item.enabled { return ctl_err_json("${item.path} is disabled") }
-    if !json_bool(req, "confirm", false) { return ctl_err_json("a menu item can change your work: run it again with --confirm (\"confirm\": true)") }
-    let shown = "{\"app\":${jstr(st.live.menu_items.app_name)},\"path\":${jstr(item.path)}}"
+    if ctl_menu_press_end(mut st, want, now_ns) is .Some(ended) { return ended }
+    if !ctl_menu_ready(mut st, host)? { return .Ok(CTL_LOADING) }
+    let front = st.live.menu_items.app_name.clone()
+    if app.len() > 0 && std.text.lower(app) != std.text.lower(front) { return .Err("the front app is $front, not $app") }
+    if pid > 0 && pid != st.live.menu_items.pid { return .Err("the front app is $front (${st.live.menu_items.pid}), not process $pid") }
+    let hides = st.redacts_private()
+    let item = for it in st.live.menu_items.items { if it.path_lower == want { break it.clone() } } else { return .Err(if hides { CTL_MENU_UNKNOWN } else { "$front has no menu item '$path'; see: switchblade menu list" }) }
+    if !item.enabled { return .Err(if hides { CTL_MENU_UNKNOWN } else { "${item.path} is disabled" }) }
+    let shown = item.path.clone()
     let mark = ctl_message_mark(mut st)
     app_menu_item_press(mut st, host, item, now_ns)
-    match ctl_outcome_since(st, mark) { .Ok(_) => ctl_ok_json(shown), .Err(reason) => ctl_err_json(reason) }
+    let _ = ctl_outcome_since(st, mark)?
+    if !st.is_live() { return .Ok(ctl_menu_pressed_json(st, shown, "done")) }
+    st.live.menu_items.press = .Sent { path: shown, at_ns: now_ns }
+    .Ok(CTL_LOADING)
 }
 
 priv fn ctl_audio_json(st: LauncherState) -> str {
@@ -187,6 +231,7 @@ priv fn ctl_timer_named(st: LauncherState, req: std.json.Value) -> Result<TimerI
 priv fn ctl_timer_act(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
     let action = json_trimmed(req, "action")
     if action == "clear" {
+        if !json_bool(req, "confirm", false) { return .Err(ctl_confirm_text("clear of the timers that are done")) }
         app_exec_timer_action(mut st, host, RowActionKind.TimerClearDone, 0, now_ns)
         return .Ok(ctl_timers_json(st))
     }
@@ -212,17 +257,18 @@ priv fn ctl_timer_act(mut st: LauncherState, host: HostHandle, req: std.json.Val
 }
 
 priv fn ctl_tool(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, op: ToolOp, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock, std.sys.Random } {
-    if op is .MenuList | .MenuPress {
-        if op is .MenuList && st.redacts_private() { return ctl_err_json(PRIVACY_GATE) }
+    if op is .MenuList {
+        if st.redacts_private() { return ctl_err_json(PRIVACY_GATE) }
         let ready = match ctl_menu_ready(mut st, host) {
             .Ok(ready) => ready
             .Err(problem) => return ctl_err_json(problem)
         }
         if !ready { return ctl_ok_json(CTL_LOADING) }
-        return if op is .MenuList { ctl_menu_list(st, req) } else { ctl_menu_press(mut st, host, req, now_ns) }
+        return ctl_menu_list(st, req)
     }
     let done = match op {
-        .MenuList | .MenuPress => return ctl_err_json("menus are unavailable here")
+        .MenuList => return ctl_err_json("menus are unavailable here")
+        .MenuPress => ctl_menu_press(mut st, host, req, now_ns)
         .AudioList | .AudioSwitch | .AudioVolume | .AudioMute => ctl_audio(mut st, host, op, req, now_ns)
         .KeepAwake => ctl_keep_awake(mut st, mut vs, host, req, now_ns)
         .Calc => ctl_calc(st, req)

@@ -131,9 +131,17 @@ priv fn host_stdin_readline() -> Option<str> needs { ControlSocket } {
     ControlSocket.stdin_readline()
 }
 
+priv const CTL_MAYBE_DONE: str = "The change may be done: check before you try again"
+
+/// The answer to a request that a running app took and did not answer.
+priv fn ctl_no_reply_json(req_json: str) -> str {
+    let changes = ctl_req_changes(json_parse(req_json) ?? std.json.Value.Null)
+    ctl_err_json("Switchblade is running but didn't answer. ${if changes { CTL_MAYBE_DONE } else { "Try again" }}")
+}
+
 /// Send a control request to `explicit_sock` (if non-empty) or the default socket, falling back
-/// to offline config mode only when no explicit `--socket` override was given. A `notes.*` request that
-/// reached the app never runs again offline, so no text is added twice.
+/// to offline config mode only when no explicit `--socket` override was given and no app runs. A request
+/// that reached the app never runs again offline, so nothing is done twice.
 priv fn ctl_send_to_or_offline(home: str, explicit_sock: str, req_json: str) -> str needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let sock = if explicit_sock.len() > 0 { explicit_sock.clone() } else { ctl_socket_path(home) }
     let notes = ctl_notes_op(req_json)
@@ -141,7 +149,8 @@ priv fn ctl_send_to_or_offline(home: str, explicit_sock: str, req_json: str) -> 
     match host_ctl_call(sock, req_json) {
         CtlCall.Reply { text } => text
         CtlCall.NoReply if notes => ctl_err_json("Switchblade is running but didn't answer. The change may be done: check the note before you try again")
-        CtlCall.NoServer | CtlCall.NoReply => if explicit_sock.len() > 0 {
+        CtlCall.NoReply => ctl_no_reply_json(req_json)
+        CtlCall.NoServer => if explicit_sock.len() > 0 {
             ctl_err_json("failed to connect to control socket: $sock")
         } else {
             ctl_dispatch_offline(home, req_json)
@@ -373,6 +382,13 @@ priv fn cli_parse_quicklink_add(sub_args: Vec<str>) -> Result<CtlQuicklinkAddArg
     .Ok(CtlQuicklinkAddArgs { keyword: sub_args[2].clone(), url: sub_args[3].clone(), name, symbol, app })
 }
 
+/// `remove <keyword> [--confirm]`. `.None` for other words.
+priv fn cli_remove_args(sub_args: Vec<str>) -> Option<CtlKeywordArgs> {
+    let words: Vec<str> = [a.clone() for a in sub_args[2..sub_args.len()] if a != "--confirm"]
+    if words.len() != 1 { return .None }
+    .Some(CtlKeywordArgs { keyword: words[0].clone(), confirm: words.len() + 2 < sub_args.len() })
+}
+
 priv fn cli_print_ctl(home: str, explicit_sock: str, req_json: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let resp = ctl_send_to_or_offline(home, explicit_sock, req_json)
     let _ = std.os.print("$resp\n") ?? ()
@@ -512,14 +528,12 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
                 }
             }
         }
-        if sub == "remove" && sub_args.len() >= 3 {
-            return cli_print_ctl(home, sock, ctl_req_json("quicklinks.remove", CtlKeywordArgs { keyword: sub_args[2].clone() }))
-        }
+        if sub == "remove" && cli_remove_args(sub_args) is .Some(args) { return cli_print_ctl(home, sock, ctl_req_json("quicklinks.remove", args)) }
         if sub == "save-tab" {
             let args = CtlSaveTabArgs { keyword: cli_opt_flag(sub_args, 2, "--keyword"), name: cli_opt_flag(sub_args, 2, "--name") }
             return cli_print_ctl(home, sock, ctl_req_json("quicklinks.save_tab", args))
         }
-        let _ = std.os.eprint("usage: switchblade quicklinks list | add <keyword> <url> [--name N] [--symbol S] [--app A] | remove <keyword> | save-tab [--keyword K] [--name N]\n") ?? ()
+        let _ = std.os.eprint("usage: switchblade quicklinks list | add <keyword> <url> [--name N] [--symbol S] [--app A] | remove <keyword> --confirm | save-tab [--keyword K] [--name N]\n") ?? ()
         return 2
     }
     if cmd == "snippets" {
@@ -532,9 +546,7 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
                 .Err(msg) => { let _ = std.os.eprint("$msg\n") ?? (); return 2 }
             }
         }
-        if sub == "remove" && sub_args.len() >= 3 {
-            return cli_print_ctl(home, sock, ctl_req_json("snippets.remove", CtlKeywordArgs { keyword: sub_args[2].clone() }))
-        }
+        if sub == "remove" && cli_remove_args(sub_args) is .Some(args) { return cli_print_ctl(home, sock, ctl_req_json("snippets.remove", args)) }
         let _ = std.os.eprint(SNIPPETS_CLI_USAGE) ?? ()
         return 2
     }

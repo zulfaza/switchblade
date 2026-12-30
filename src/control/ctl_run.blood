@@ -8,26 +8,46 @@ pub enum CtlConfirm {
     Confirmed,
 }
 
+/// The error of a request that destroys something and does not confirm it.
+priv fn ctl_confirm_text(what: str) -> str { "$what needs confirmation: run it again with --confirm (\"confirm\": true)" }
+
 /// One row that `ctl run` or `ctl actions run` runs. Without `action` the row runs as ↵ runs it.
 pub struct CtlRootRun {
     pub row: DisplayRow
     pub query: str = ""
     pub confirm: CtlConfirm = .Ask
     pub action: Option<RowActionKind> = .None
+    /// The user sees the panel, so the row can ask for its arguments there.
+    pub reveal: bool = false
 }
 
 /// What the run of a row did.
 @derive(Eq)
 pub enum CtlRunOutcome {
+    /// It is done.
     Ran,
+    /// It continues; the result comes later or not at all.
+    Started,
+    /// The panel shows a view, a form or a prompt that continues it.
+    InPanel,
     /// Root shows the row and asks; nothing ran.
     NeedsConfirm,
     Refused { reason: str },
 }
 
+/// The `state` field of a reply. A refused run has an error reply.
+priv fn ctl_run_state(o: CtlRunOutcome) -> str {
+    match o {
+        .Ran => "done"
+        .Started => "started"
+        .InPanel => "in_panel"
+        .NeedsConfirm | .Refused { .. } => "refused"
+    }
+}
+
 /// Start to watch what an operation says; pass the result to `ctl_outcome_since`.
 priv fn ctl_message_mark(mut st: LauncherState) -> u64 {
-    st.overlay.feedback.refused = false
+    st.overlay.feedback.outcome = .Done
     st.overlay.feedback.generation
 }
 
@@ -39,9 +59,67 @@ priv fn ctl_message_since(st: LauncherState, mark: u64) -> str {
 /// What the operation since `mark` said, or why it was refused. Only `app_mark_refused` makes a refusal.
 priv fn ctl_outcome_since(st: LauncherState, mark: u64) -> Result<str, str> {
     let message = ctl_message_since(st, mark)
-    if !st.overlay.feedback.refused { return .Ok(message) }
+    if !(st.overlay.feedback.outcome is .Refused) { return .Ok(message) }
     if message.len() > 0 { return .Err(message) }
-    .Err(if st.overlay.card is PanelCard.AxPrimer { .. } { "Switchblade needs Accessibility access" } else { "Switchblade cannot do this now; try again" })
+    .Err(if st.overlay.card is PanelCard.AxPrimer { .. } { "Switchblade needs Accessibility access" } else { "Switchblade did not do it" })
+}
+
+/// `state` for an operation that ran since `ctl_message_mark`.
+priv fn ctl_done_state(st: LauncherState) -> str {
+    if st.overlay.feedback.outcome is .Started { "started" } else { "done" }
+}
+
+/// Why a request may not run `act` on `row`, or `.None`. These are the gates of `ext run`, `snippets expand`
+/// and `clipboard paste`, for the rows that do the same.
+priv fn ctl_row_refusal(st: LauncherState, host: HostHandle, row: DisplayRow, act: RowActionKind) -> Option<str> needs { Clipboard } {
+    if row.kind is .Extension && act is .RunExtension { return ext_call_refusal(st, host, ext_at(st.catalog.exts, row.ext_id)) }
+    if row.kind is .Script {
+        return match act {
+            .RunScript => ctl_script_input_refusal(st, host, script_at(st.catalog.scripts, row.script_id).input)
+            .RunScriptSelectionPaste => ctl_script_input_refusal(st, host, .Selection)
+            .RunScriptClipboardCopy => ctl_script_input_refusal(st, host, .Clipboard)
+            _ => .None
+        }
+    }
+    if st.is_live() && row.kind is .Command && row.run is .Catalog && row.uri_key == "cmd:paste_sequence" { return .Some("name the clip to paste: switchblade clipboard paste <number>") }
+    .None
+}
+
+/// The value that `act` on `row` still needs, as an error, or `.None`. The panel asks for it with `--reveal`.
+priv fn ctl_row_missing_value(st: LauncherState, row: DisplayRow, act: RowActionKind) -> Option<str> {
+    if row.kind is .Extension && act is .RunExtension { return ext_call_missing_arg(ext_at(st.catalog.exts, row.ext_id), "") }
+    if row.kind is .Script && act is .RunScript | .RunScriptSelectionPaste | .RunScriptClipboardCopy {
+        let sc = script_at(st.catalog.scripts, row.script_id)
+        if !(if act is .RunScript { sc.takes_arg } else { script_uses_arg_form(sc) }) { return .None }
+        let names: Vec<str> = [a.placeholder.clone() for a in sc.args if a.placeholder.len() > 0]
+        if names.len() == 0 { names.push(if sc.arg_placeholder.len() > 0 { sc.arg_placeholder.clone() } else { "argument" }) }
+        return .Some("${sc.title} needs a value for: ${std.text.join(names, ", ")}. A script takes it in the panel: run it again with --reveal (\"reveal\": true)")
+    }
+    if row.kind is .Quicklink && act is .OpenUrl | .CopyUrl && row.quicklink_id.raw.to_u64() < st.catalog.quicklinks.len() {
+        let ql = quicklink_at(st.catalog.quicklinks, row.quicklink_id)
+        if row.quicklink_takes_arg { return .Some("${ql.name} needs a value for: query. Give it after the keyword: switchblade run '${ql.keyword} <query>'") }
+        let names: Vec<str> = [f.name.clone() for f in tpl_collect_fields(ql.url)]
+        if names.len() > 0 { return .Some("${ql.name} needs a value for: ${std.text.join(names, ", ")}. A quicklink takes it in the panel: run it again with --reveal (\"reveal\": true)") }
+    }
+    .None
+}
+
+/// Run a snippet row as `snippets expand` does. `.None` for other rows, and for a form that the user fills in.
+priv fn ctl_run_snippet_row(mut st: LauncherState, host: HostHandle, run: CtlRootRun, act: RowActionKind, now_ns: u64) -> Option<CtlRunOutcome> needs { AppServices, std.sys.Clock } {
+    if !(run.row.kind is .Snippet) || !(act is .CopySnippet | .PasteSnippet) { return .None }
+    let at = SnippetStore.index_of(st.catalog.snippets, run.row.snippet_id) ?? return .Some(.Refused { reason: "the snippet is gone" })
+    let s = st.catalog.snippets.items[at].clone()
+    if run.reveal && tpl_has_args(SnippetStore.template(st.catalog.snippets, s)) { return .None }
+    let goal = if act is .CopySnippet { SnippetGoal.Copy } else { SnippetGoal.Paste }
+    match ctl_snippet_deliver(mut st, host, s, std.json.Value.Null, goal, now_ns) {
+        .Err(reason) => .Some(.Refused { reason })
+        .Ok(_) => {
+            UsageStore.record_launch(mut st.catalog.usage, snippet_key(s), run.query, now_epoch_s())
+            save_usage_store(st.home, st.catalog.usage)
+            app_record_snippet_use(mut st, snippet_key(s))
+            .Some(.Ran)
+        }
+    }
 }
 
 /// What running `row` must confirm first, if anything.
@@ -66,7 +144,12 @@ priv fn app_exec_ctl_root_row(
     move run: CtlRootRun,
     now_ns: u64,
 ) -> CtlRunOutcome needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    let CtlRootRun { row, query, confirm, action } = run
+    let act = run.action ?? primary_action_for_row(run.row, false)
+    if ctl_row_refusal(st, host, run.row, act) is .Some(reason) { return .Refused { reason } }
+    if ctl_run_snippet_row(mut st, host, run, act, now_ns) is .Some(outcome) { return outcome }
+    if !run.reveal && ctl_row_missing_value(st, run.row, act) is .Some(reason) { return .Refused { reason } }
+    let CtlRootRun { row, query, confirm, action, .. } = run
+    let card_before = !(st.overlay.card is PanelCard.None)
     let prev_mode = st.mode
     let prev_scope = st.scope
     let prev_query = st.query.clone()
@@ -116,7 +199,6 @@ priv fn app_exec_ctl_root_row(
     st.input.query_cursor = exec_q.len()
     st.input.query_anchor = exec_q.len()
     st.input.query_sel_all = false
-    let act = action ?? primary_action_for_row(row, false)
     st.rows = [row]
     st.selected = 0
     let armed = app_armed_prompt(st)
@@ -151,5 +233,7 @@ priv fn app_exec_ctl_root_row(
     if st.mode != prev_mode { app_clear_root_back(mut st) }
     LauncherViewState.settle_motion(mut vs)
     if outcome is .Err(reason) { return .Refused { reason } }
-    if asks && confirm is .Ask { .NeedsConfirm } else { .Ran }
+    if asks && confirm is .Ask { return .NeedsConfirm }
+    if st.overlay.feedback.outcome is .Started { return .Started }
+    if st.mode != prev_mode || st.input.active_arg is .Some || template_form_open(st) || (!card_before && !(st.overlay.card is PanelCard.None)) { .InPanel } else { .Ran }
 }

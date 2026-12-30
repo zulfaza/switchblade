@@ -43,6 +43,13 @@ priv fn binding_kind_takes(kind: BindingKind, key: str) -> bool {
 @budget(max_heap_allocs: 0)
 priv fn binding_key_private(key: str) -> bool { key.starts_with("snip:") || key.starts_with("file:") }
 
+/// How an answer names the item `key`: without its name when that is private.
+priv fn ctl_binding_name(st: LauncherState, key: str) -> str {
+    if st.redacts_private() && binding_key_private(key) { return "a private item" }
+    let (title, _, _) = hotkey_row_label(st, key)
+    if title == key { title } else { "$title ($key)" }
+}
+
 /// Whether an item with this key exists now.
 priv fn binding_key_known(st: LauncherState, key: str) -> bool {
     st.catalog.cat.apps.any(|a: AppRecord| -> bool { a.uri_key == key })
@@ -67,12 +74,13 @@ priv fn ctl_binding_item(mut st: LauncherState, host: HostHandle, text: str, kin
             let k = root_binding_key(row)
             if k.len() == 0 || !row_can_pin(row) { continue }
             if std.text.lower(row.title) == low { break k }
+            if st.redacts_private() && binding_key_private(k) { continue }
             if near.len() < 5 { near.push("${row.title} ($k)") }
         } else { "" }
         if hit.len() == 0 { return .Err(if near.len() > 0 { "no item has the title or key '$text'; near: ${std.text.join(near, ", ")}" } else { "no item has the title or key '$text'" }) }
         hit
     }
-    if binding_kind_takes(kind, key) { .Ok(key) } else { .Err("$key cannot have this setting") }
+    if binding_kind_takes(kind, key) { .Ok(key) } else { .Err("${ctl_binding_name(st, key)} cannot have this setting") }
 }
 
 /// The key that a remove request names: a stored key first, so an item that is gone can go too.
@@ -131,18 +139,29 @@ priv fn ctl_bindings_commit(mut st: LauncherState, mut vs: LauncherViewState, ho
     .Ok(())
 }
 
-/// Bind `key` to `chord`. A chord that another item holds moves only with `replace`.
-priv fn app_ctl_set_hotkey(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, chord: str, replace: bool) -> Result<str, str> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+/// A shortcut that a request wants for an item.
+priv struct CtlHotkeyWish {
+    key: str
+    chord: str
+    /// Take the chord from the item that holds it.
+    replace: bool = false
+    /// Take a common ⌘ chord from every app.
+    force: bool = false
+}
+
+/// Bind the item of `wish` to its chord.
+priv fn app_ctl_set_hotkey(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, wish: CtlHotkeyWish) -> Result<str, str> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let CtlHotkeyWish { key, chord, replace, force } = wish.clone()
     if st.overlay.actions.recording() { return .Err("Switchblade records a shortcut now; close the recorder first") }
     let parsed = parse_summon_hotkey(chord, st.platform) ?? return .Err("'$chord' is no usable shortcut; write it as cmd+shift+k or ctrl+opt+left")
     if parsed is .Auto { return .Err("'$chord' is no usable shortcut; write it as cmd+shift+k or ctrl+opt+left") }
     let (kc, mods) = summon_hotkey_chord(parsed)
     if app_recorder_reserved(st, kc, mods) { return .Err("$chord is the shortcut that opens Switchblade") }
-    if !app_hotkey_enabled(st, key) { return .Err("$key is switched off or not installed") }
+    if hotkey_chord(mods, 0, kc) is .Warn { label, .. } && !force { return .Err("$label is a common shortcut and would stop working in every app; use --force (\"force\": true) to take it") }
+    if !app_hotkey_enabled(st, key) { return .Err("${ctl_binding_name(st, key)} is switched off or not installed") }
     for h in st.overrides.hotkeys {
         if h.key == key || h.mac_keycode != kc || h.mods != mods { continue }
-        let (owner, _, _) = hotkey_row_label(st, h.key)
-        if !replace { return .Err("$chord already runs $owner (${h.key}); use --replace (\"replace\": true) to move it") }
+        if !replace { return .Err("$chord already runs ${ctl_binding_name(st, h.key)}; use --replace (\"replace\": true) to move it") }
     }
     let before = st.overrides.clone()
     OverrideStore.set_hotkey(mut st.overrides, key, kc, mods, summon_hotkey_raw_label(parsed))
@@ -166,7 +185,7 @@ priv fn ctl_binding_set(mut st: LauncherState, mut vs: LauncherViewState, host: 
     let before = st.overrides.clone()
     match kind {
         .Hotkeys => {
-            let _ = app_ctl_set_hotkey(mut st, mut vs, host, key, value, json_bool(req, "replace", false))?
+            let _ = app_ctl_set_hotkey(mut st, mut vs, host, CtlHotkeyWish { key: key.clone(), chord: value, replace: json_bool(req, "replace", false), force: json_bool(req, "force", false) })?
             return .Ok(key)
         }
         .Aliases => {
@@ -174,7 +193,7 @@ priv fn ctl_binding_set(mut st: LauncherState, mut vs: LauncherViewState, host: 
             match alias_verdict(st.overrides, key, value) {
                 .Clear => return .Err("give the alias")
                 .Unchanged => return .Ok(key)
-                .Taken { owner } => return .Err("'$value' already opens $owner; remove that alias first")
+                .Taken { owner } => return .Err("'$value' already opens ${ctl_binding_name(st, owner)}; remove that alias first")
                 .Save { alias } => OverrideStore.set_alias(mut st.overrides, alias, key)
             }
         }
@@ -186,7 +205,7 @@ priv fn ctl_binding_set(mut st: LauncherState, mut vs: LauncherViewState, host: 
                     .Ok(prev) => prev
                     .Err(problem) => { st.overrides = before; return .Err(problem) }
                 }
-                if !OverrideStore.is_pinned(st.overrides, prev) { st.overrides = before; return .Err("$prev is no favorite") }
+                if !OverrideStore.is_pinned(st.overrides, prev) { st.overrides = before; return .Err("${ctl_binding_name(st, prev)} is no favorite") }
                 let _ = OverrideStore.place_pin(mut st.overrides, key, prev)
             } else if json_bool(req, "first", false) {
                 let _ = OverrideStore.place_pin(mut st.overrides, key, "")
@@ -200,7 +219,7 @@ priv fn ctl_binding_set(mut st: LauncherState, mut vs: LauncherViewState, host: 
 
 priv fn ctl_binding_remove(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: BindingKind, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let key = ctl_binding_stored(mut st, host, json_trimmed(req, "item"), kind, now_ns)?
-    if !binding_keys(st, kind).contains(key) { return .Err("$key has nothing to remove here") }
+    if !binding_keys(st, kind).contains(key) { return .Err("${ctl_binding_name(st, key)} has nothing to remove here") }
     if kind is .Hotkeys && st.overlay.actions.recording() { return .Err("Switchblade records a shortcut now; close the recorder first") }
     let before = st.overrides.clone()
     match kind {
@@ -223,8 +242,10 @@ priv fn ctl_bindings(mut st: LauncherState, mut vs: LauncherViewState, host: Hos
     match done {
         .Err(problem) => ctl_err_json(problem)
         .Ok(key) => {
+            let hides = st.redacts_private() && binding_key_private(key)
             let (title, _, _) = hotkey_row_label(st, key)
-            ctl_ok_json("{\"key\":${jstr(key)},\"title\":${jstr(title)}}")
+            let shown = !hides || key == json_trimmed(req, "item")
+            ctl_ok_json("{\"key\":${if shown { jstr(key) } else { "null" }},\"title\":${if hides { "null" } else { jstr(title) }}}")
         }
     }
 }
