@@ -445,9 +445,59 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     app_save_panel_positions(mut st, host)
 }
 
+/// What ⌘K offers for the Root row `row`, before the actions that need the open panel.
+priv fn root_row_actions(st: LauncherState, row: DisplayRow, query: str, now_s: i64) -> Vec<RowAction> {
+    let out = build_actions_for_row(row, st.idx, st.catalog.usage, st.overrides, std.text.lower(std.text.trim(query)), now_s, st.platform)
+    if st.platform.is_windows() {
+        let is_packaged = is_win_apps_folder_path(row.copy_text)
+        let can_preview = (row.kind is DisplayRowKind.Entry) && !is_packaged && row.copy_text.len() > 0
+        out.retain(|a: RowAction| -> bool {
+            if a.kind is RowActionKind.QuickLook { can_preview }
+            else if a.kind is RowActionKind.RevealInFinder { !is_packaged }
+            else { true }
+        })
+        for i: u64 in 0..out.len() {
+            if out[i].kind is RowActionKind.RevealInFinder {
+                out[i].title = "Show in File Explorer"
+                out[i].title_lower = "show in file explorer"
+            } else if out[i].kind is RowActionKind.QuickLook {
+                out[i].title = "Preview"
+                out[i].title_lower = "preview"
+            }
+        }
+    }
+    if st.platform.is_linux() {
+        out.retain(|a: RowAction| -> bool {
+            !(a.kind is RowActionKind.OpenWith | RowActionKind.QuickLook | RowActionKind.UninstallApp)
+        })
+        for i: u64 in 0..out.len() {
+            if out[i].kind is RowActionKind.RevealInFinder {
+                out[i].title = "Show in Folder"
+                out[i].title_lower = "show in folder"
+            }
+        }
+    }
+    if row.kind is DisplayRowKind.Command && audio_is_cmd_slug(row.uri_key) {
+        if audio_parse_cmd_slug(row.uri_key) is .Some(target) {
+            if audio_target_resolve(st.live.audio.devices, target) is .Some(idx) {
+                if audio_paired_device_index(st.live.audio.devices, idx) is .Some {
+                    let act = act_make_kw(RowActionKind.AudioSetBoth, ActionSpec { title: "Switch Output & Input", symbol: "arrow.left.arrow.right", shortcut: "", keywords: "audio both output input paired headset" })
+                    if out.len() > 0 { let _ = (try out.insert(1, move act)).ok() } else { out.push(act) }
+                }
+            }
+        }
+    }
+    if row.kind is DisplayRowKind.Command && win_size_is_cmd_slug(row.uri_key) {
+        out.push(act_with_divider(act_make(RowActionKind.EditWindowSize, "Edit Window Size…", "pencil", "⌘E")))
+        out.push(act_make(RowActionKind.DeleteWindowSize, "Delete Window Size", "trash", "⌘⌫"))
+    }
+    if row.kind is DisplayRowKind.Stock || row.is_crypto_quote() { push_follow_price(mut out, query) }
+    if row.kind is DisplayRowKind.Extension && ext_prefs_pack(st.catalog.exts, row.uri_key) is .Some { out.push(act_ext_prefs()) }
+    out
+}
+
 priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     let now_s = now_epoch_s()
-    let q_low = std.text.lower(std.text.trim(st.query))
     let od_target = OpenDialogTarget {}
     let acts: Vec<RowAction> = match st.mode {
         ViewMode.Root => {
@@ -461,53 +511,8 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
                 let out = if row.kind is DisplayRowKind.PluginInline {
                     build_plugin_inline_actions(mut st.live.plugin_root, row.plugin_uri, row.plugin_item_id)
                 } else {
-                    build_actions_for_row(row, st.idx, st.catalog.usage, st.overrides, q_low, now_s, st.platform)
+                    root_row_actions(st, row, st.query, now_s)
                 }
-                if st.platform.is_windows() {
-                    let is_packaged = is_win_apps_folder_path(row.copy_text)
-                    let can_preview = (row.kind is DisplayRowKind.Entry) && !is_packaged && row.copy_text.len() > 0
-                    out.retain(|a: RowAction| -> bool {
-                        if a.kind is RowActionKind.QuickLook { can_preview }
-                        else if a.kind is RowActionKind.RevealInFinder { !is_packaged }
-                        else { true }
-                    })
-                    for i: u64 in 0..out.len() {
-                        if out[i].kind is RowActionKind.RevealInFinder {
-                            out[i].title = "Show in File Explorer"
-                            out[i].title_lower = "show in file explorer"
-                        } else if out[i].kind is RowActionKind.QuickLook {
-                            out[i].title = "Preview"
-                            out[i].title_lower = "preview"
-                        }
-                    }
-                }
-                if st.platform.is_linux() {
-                    out.retain(|a: RowAction| -> bool {
-                        !(a.kind is RowActionKind.OpenWith | RowActionKind.QuickLook | RowActionKind.UninstallApp)
-                    })
-                    for i: u64 in 0..out.len() {
-                        if out[i].kind is RowActionKind.RevealInFinder {
-                            out[i].title = "Show in Folder"
-                            out[i].title_lower = "show in folder"
-                        }
-                    }
-                }
-                if row.kind is DisplayRowKind.Command && audio_is_cmd_slug(row.uri_key) {
-                    if audio_parse_cmd_slug(row.uri_key) is .Some(target) {
-                        if audio_target_resolve(st.live.audio.devices, target) is .Some(idx) {
-                            if audio_paired_device_index(st.live.audio.devices, idx) is .Some {
-                                let act = act_make_kw(RowActionKind.AudioSetBoth, ActionSpec { title: "Switch Output & Input", symbol: "arrow.left.arrow.right", shortcut: "", keywords: "audio both output input paired headset" })
-                                if out.len() > 0 { let _ = (try out.insert(1, move act)).ok() } else { out.push(act) }
-                            }
-                        }
-                    }
-                }
-                if row.kind is DisplayRowKind.Command && win_size_is_cmd_slug(row.uri_key) {
-                    out.push(act_with_divider(act_make(RowActionKind.EditWindowSize, "Edit Window Size…", "pencil", "⌘E")))
-                    out.push(act_make(RowActionKind.DeleteWindowSize, "Delete Window Size", "trash", "⌘⌫"))
-                }
-                if row.kind is DisplayRowKind.Stock || row.is_crypto_quote() { push_follow_price(mut out, st.query) }
-                if row.kind is DisplayRowKind.Extension && ext_prefs_pack(st.catalog.exts, row.uri_key) is .Some { out.push(act_ext_prefs()) }
                 push_pin_moves(mut out, st)
                 od_target = app_open_dialog_augment(st, host, row, mut out)
                 out.push(act_make(RowActionKind.OpenWidgets, "Customize Root Widgets", "square.grid.2x2", ""))
