@@ -11,6 +11,9 @@
 #define THUMB_READY_CAP    128u
 #define THUMB_INFLIGHT_CAP 256u
 #define THUMB_PREVIEW_MAX_PX 1536
+#define THUMB_CACHE_MAX_BYTES (48uLL * 1024uLL * 1024uLL)
+// Larger slots are full previews; rows and cards stay under it and survive a hide.
+#define THUMB_KEEP_HIDDEN_BYTES (1024uLL * 1024uLL)
 
 typedef struct {
     bool     used;
@@ -67,24 +70,46 @@ static uint64_t thumb_cache_key(uint64_t kind, uint16_t pw, uint16_t ph, uint16_
     return h ? h : 1uLL;
 }
 
-static uint32_t alloc_or_evict_slot(SwitchbladeThumbCache *tc) {
+static uint64_t thumb_slot_bytes(const ThumbSlot *s) {
+    return s->used ? (uint64_t)s->w * (uint64_t)s->h * 4u : 0u;
+}
+
+static void release_slot(SwitchbladeThumbCache *tc, uint32_t ix) {
+    if (!tc->slots[ix].used) return;
+    if (tc->host != 0) (void)blood_ui_image_release(tc->host, (uint64_t)(ix + 1u));
+    tc->slots[ix] = (ThumbSlot){ 0 };
+}
+
+static void release_slots_over(SwitchbladeThumbCache *tc, uint64_t bytes) {
     for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
-        if (!tc->slots[i].used) return i;
+        if (thumb_slot_bytes(&tc->slots[i]) > bytes) release_slot(tc, i);
     }
-    uint32_t oldest = 0;
-    uint64_t min_seq = tc->slots[0].lru_seq;
-    for (uint32_t i = 1; i < THUMB_SLOT_CAP; i++) {
-        if (tc->slots[i].lru_seq < min_seq) {
-            min_seq = tc->slots[i].lru_seq;
-            oldest = i;
+}
+
+// A free slot with room for `incoming` bytes, evicting the least recently used images to make it.
+static uint32_t alloc_or_evict_slot(SwitchbladeThumbCache *tc, uint64_t incoming) {
+    for (;;) {
+        uint32_t free_ix = THUMB_SLOT_CAP, oldest = THUMB_SLOT_CAP;
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
+            const ThumbSlot *s = &tc->slots[i];
+            if (!s->used) {
+                if (free_ix == THUMB_SLOT_CAP) free_ix = i;
+                continue;
+            }
+            total += thumb_slot_bytes(s);
+            if (oldest == THUMB_SLOT_CAP || s->lru_seq < tc->slots[oldest].lru_seq) oldest = i;
         }
+        bool fits = total + incoming <= THUMB_CACHE_MAX_BYTES;
+        if (free_ix != THUMB_SLOT_CAP && (fits || oldest == THUMB_SLOT_CAP)) return free_ix;
+        release_slot(tc, oldest);
     }
-    return oldest;
 }
 
 static uint32_t upload_into_cache(SwitchbladeThumbCache *tc, uint64_t key, uint64_t phash, uint16_t w, uint16_t h, const uint8_t *rgba) {
-    uint32_t ix = alloc_or_evict_slot(tc);
-    uint64_t got = blood_ui_image(tc->host, (uint64_t)(ix + 1u), rgba, (uint64_t)w * (uint64_t)h * 4u, w, h);
+    uint64_t bytes = (uint64_t)w * (uint64_t)h * 4u;
+    uint32_t ix = alloc_or_evict_slot(tc, bytes);
+    uint64_t got = blood_ui_image(tc->host, (uint64_t)(ix + 1u), rgba, bytes, w, h);
     if (got == 0) return 0;
     tc->slots[ix] = (ThumbSlot){
         .used = true,
@@ -184,8 +209,7 @@ static void discard_stale_contacts(SwitchbladeThumbCache *tc, uint64_t generatio
     tc->contact_generation = generation;
     for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
         if (tc->slots[i].used && !current_thumb(tc->slots[i].key, generation)) {
-            (void)blood_ui_image_release(tc->host, i + 1u);
-            tc->slots[i] = (ThumbSlot){ 0 };
+            release_slot(tc, i);
         }
     }
     pthread_mutex_lock(&tc->mu);

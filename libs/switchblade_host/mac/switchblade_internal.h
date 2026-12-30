@@ -48,6 +48,7 @@ SwitchbladeThumbCache *switchblade_thumbs_create(uint64_t host, bool headless);
 void                   switchblade_thumbs_sync(SwitchbladeThumbCache *tc);
 uint64_t               switchblade_thumbs_resolve(SwitchbladeThumbCache *tc, uint64_t kind, const uint8_t *spec, uint64_t spec_len, uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli, float scale);
 uint64_t               switchblade_thumbs_evict(SwitchbladeThumbCache *tc, const uint8_t *path, uint64_t path_len);
+void                   switchblade_thumbs_trim_hidden(SwitchbladeThumbCache *tc);
 void                   switchblade_thumbs_destroy(SwitchbladeThumbCache *tc);
 
 // File previews (file_preview_mac.m): a retained first page or frame, NULL for other types or on failure.

@@ -714,16 +714,17 @@ uint64_t switchblade_thumbs_resolve(
     return 0;
 }
 
+void switchblade_thumbs_trim_hidden(SwitchbladeThumbCache *tc) {
+    if (tc) release_slots_over(tc, THUMB_KEEP_HIDDEN_BYTES);
+}
+
 uint64_t switchblade_thumbs_evict(SwitchbladeThumbCache *tc, const uint8_t *path, uint64_t path_len) {
     if (!tc) return 0;
     uint64_t evicted = 0;
     if (!path || path_len == 0) {
         for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
-            if (tc->slots[i].used) {
-                if (tc->host != 0) (void)blood_ui_image_release(tc->host, (uint64_t)(i + 1u));
-                tc->slots[i] = (ThumbSlot){ 0 };
-                evicted++;
-            }
+            evicted += tc->slots[i].used;
+            release_slot(tc, i);
         }
         pthread_mutex_lock(&tc->mu);
         for (uint32_t i = 0; i < tc->ready_count; i++) {
@@ -740,11 +741,9 @@ uint64_t switchblade_thumbs_evict(SwitchbladeThumbCache *tc, const uint8_t *path
 
     uint64_t phash = g2_fnv1a64_nonzero(path, (size_t)path_len);
     for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
-        if (tc->slots[i].used && tc->slots[i].path_hash == phash) {
-            if (tc->host != 0) (void)blood_ui_image_release(tc->host, (uint64_t)(i + 1u));
-            tc->slots[i] = (ThumbSlot){ 0 };
-            evicted++;
-        }
+        if (!tc->slots[i].used || tc->slots[i].path_hash != phash) continue;
+        release_slot(tc, i);
+        evicted++;
     }
     pthread_mutex_lock(&tc->mu);
     for (uint32_t i = 0; i < tc->ready_count; ) {
