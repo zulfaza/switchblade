@@ -130,7 +130,7 @@ test "snippet_expand_with_args keeps built-in tokens, cursor_back, and never exp
     assert exp.cursor_back == 4
 }
 
-test "snippet expansion leaves unknown fields literal and auto-expand excludes argument snippets" {
+test "snippet expansion leaves unknown fields literal and only macOS auto-expands argument snippets" {
     let tpl = "{argument name=\"A\"}-{argument name=\"B\"}-{argument name=\"C\"}-{argument name=\"D\"}"
     let fields = tpl_collect_fields(tpl)
     assert snippet_expand_with_args(tpl, tf_ctx(), fields, ["1", "2", "3", "4"]).text == "1-2-3-4"
@@ -141,12 +141,13 @@ test "snippet expansion leaves unknown fields literal and auto-expand excludes a
     let _ = SnippetStore.add(mut store, SnippetInput { keyword: ";plain", name: "Plain", symbol: "", content: "Hello {date}" })
     let _ = SnippetStore.add(mut store, SnippetInput { keyword: ";ask", name: "Ask", symbol: "", content: "Hello {argument name=\"Name\"}" })
     let _ = SnippetStore.add(mut store, SnippetInput { keyword: ";opt", name: "Opt", symbol: "", content: "Note {argument name=\"N\" default=\"x\"}" })
-    let tsv = snippet_encode_expander_tsv(store)
+    let tsv = snippet_encode_expander_tsv(store, Platform.Windows)
     assert std.text.contains(tsv, ";plain\tHello {date}")
     assert !std.text.contains(tsv, ";ask")
     assert !std.text.contains(tsv, ";opt")
-    assert snippet_pending_expand("4\n;ask {argument name=\"Name\"}", tf_ctx()) is .None
-    assert snippet_pending_expand("6\n;plain {date}", tf_ctx()) is .Some
+    assert snippet_encode_expander_tsv(store, Platform.MacOS).contains(";ask\tHello {argument")
+    assert snippet_pending_expand(snip_typed(";k\n;ask {argument name=\"Name\"}"), tf_ctx()) is .None
+    assert snippet_pending_expand(snip_typed(";k\n;plain {date}"), tf_ctx()) is .Some
 }
 
 test "quicklink_url_with_args percent-encodes arguments and query in a single pass" {
@@ -214,10 +215,38 @@ test "snippet template form supports Tab, Shift-Tab, required/optional validatio
     }
 }
 
+test "a typed keyword with arguments opens a small prompt that returns to its app" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, false)
+        st.platform = Platform.MacOS
+        let _ = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";hi", name: "Greet", symbol: "", content: "Hi {argument name=\"Name\"}" })
+        let vs = LauncherViewState.new()
+        st.visible = false
+        st.query = "safari"
+        app_prompt_typed_snippet(mut st, mut vs, host, snip_typed(";hi\nHi {argument name=\"Other\"}"), 10)
+        assert !st.visible && !template_form_open(st)
+
+        app_prompt_typed_snippet(mut st, mut vs, host, snip_typed(";hi\nHi {argument name=\"Name\"}"), 11)
+        assert st.visible && TemplateFormState.is_prompt(st.overlay.tpl_form) && template_form_height(st.overlay.tpl_form) < PANEL_H
+        assert ui_warnings_json(tf_snapshot(mut vs, st).audit_warnings) == "[]"
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 12)
+        assert !st.visible && !template_form_open(st) && st.catalog.snippet_usage.items.len() == 0
+
+        app_prompt_typed_snippet(mut st, mut vs, host, snip_typed(";hi\nHi {argument name=\"Name\"}"), 13)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 14)
+        assert st.visible && st.overlay.tpl_form.note == "Enter Name"
+        tf_type(mut st, mut vs, host, "Ada")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 15)
+        assert !st.visible && !template_form_open(st) && st.catalog.snippet_usage.items.len() == 1
+        assert st.catalog.usage.stats.len() == 1 && st.catalog.usage.affs.len() == 0
+    }
+}
+
 test "a pick list starts on its default or first option and keeps a value for optional fields" {
     let tpl = "{argument name=\"Env\" options=\"dev, staging ,, prod, dev\"} {argument name=\"Region\" options=\"eu, us\" default=\"ap\"} {argument name=\"Tag\" options=\"a, b\" optional} {argument name=\"Env\"}"
     let form = TemplateFormState {}
-    TemplateFormState.open_snippet(mut form, snippet_record(SnippetId { raw: 1 }, SnippetInput { keyword: ";d", name: "Deploy", symbol: "", content: tpl.clone() }), tpl, false)
+    TemplateFormState.open_snippet(mut form, snippet_record(SnippetId { raw: 1 }, SnippetInput { keyword: ";d", name: "Deploy", symbol: "", content: tpl.clone() }), tpl, SnippetDelivery.Paste)
     assert TemplateFormState.values(form) == ["dev", "ap", ""]
     assert form.fields[0].input == TemplateFieldInput.Choice { options: ["dev", "staging", "prod"] }
     assert form.fields[1].input == TemplateFieldInput.Choice { options: ["ap", "eu", "us"] }

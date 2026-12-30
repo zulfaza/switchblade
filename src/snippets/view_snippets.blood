@@ -67,11 +67,35 @@ priv fn view_emit_snip_row(mut vs: LauncherViewState, s: Snippet, ry: f32, is_se
     view_emit_split_keyword_row(mut vs, ry, s.name, s.keyword, is_sel, clip)
 }
 
+/// The expanded text of one snippet and what it was made from.
+pub struct SnippetPreview {
+    pub items: Vec<Snippet> = []
+    pub id: Option<SnippetId> = .None
+    pub template: str = ""
+    pub ctx: Option<SnippetExpandContext> = .None
+    pub text: str = ""
+}
+
+/// Bring `p` up to date with snippet `s` as it would paste now.
+priv fn SnippetPreview.update(mut p: SnippetPreview, st: LauncherState, s: Snippet, now_s: i64) {
+    let store = st.catalog.snippets
+    if p.id != Option<SnippetId>.Some(s.id) || p.items != store.items {
+        p = SnippetPreview { items: store.items.clone(), id: .Some(s.id), template: SnippetStore.template(store, s) }
+    }
+    let ctx = app_snippet_preview_ctx(st, now_s, p.template)
+    ctx.output = snippet_output_on(st.platform, s.meta.output)
+    if p.ctx is .Some(made) && made == ctx { return () }
+    p.text = snippet_expand(p.template, ctx)
+    p.ctx = .Some(ctx)
+}
+
 /// The preview card with the snippet expanded as it would paste, and its metadata rows under it.
-priv fn view_emit_snip_preview(mut vs: LauncherViewState, s: Snippet, template: str, ctx: SnippetExpandContext, used: Option<SnippetUse>, full_clip: ui.Rect) {
+priv fn view_emit_snip_preview(mut vs: LauncherViewState, st: LauncherState, s: Snippet, now_s: i64, full_clip: ui.Rect) {
+    SnippetPreview.update(mut vs.snip_preview, st, s, now_s)
+    let used = SnippetUsage.find(st.catalog.snippet_usage, snippet_key(s))
     let card = snip_preview_card_rect()
     view_fill(mut vs, card, full_clip, RADIUS_INNER, view_glass_themed(vs.th, GlassTone.Card))
-    let text = snippet_expand(template, ctx)
+    let text = vs.snip_preview.text
     let lines = clip_preview_lines(text, SNIP_PREVIEW_LINES, SNIP_PREVIEW_COLS)
     let ly: f32 = card.y + 12.0
     for ln in lines {
@@ -86,9 +110,17 @@ priv fn view_emit_snip_preview(mut vs: LauncherViewState, s: Snippet, template: 
     vm_emit_clip_meta_row(mut vs, meta_y, "Keyword", if s.keyword.len() > 0 { s.keyword } else { "None" }, full_clip)
     vm_emit_clip_meta_row(mut vs, meta_y + 20.0, "Tokens", snip_tokens_label(s.content), full_clip)
     vm_emit_clip_meta_row(mut vs, meta_y + 40.0, "Length", if chars == 1 { "1 char" } else { "$chars chars" }, full_clip)
-    vm_emit_clip_meta_row(mut vs, meta_y + 60.0, "Used", snippet_use_label(used, SnippetClock { now_s: ctx.now_s, tz_offset_s: ctx.tz_offset_s }), full_clip)
-    if s.meta.tags.len() > 0 { vm_emit_clip_meta_row(mut vs, meta_y + 80.0, "Tags", snippet_tags_text(s.meta.tags), full_clip) }
-    if !s.meta.enabled { vm_emit_clip_meta_row(mut vs, meta_y + 100.0, "Status", "Disabled", full_clip) }
+    vm_emit_clip_meta_row(mut vs, meta_y + 60.0, "Used", snippet_use_label(used, SnippetClock { now_s, tz_offset_s: st.rt.tz_offset_s }), full_clip)
+    let extra_y = meta_y + 80.0
+    if snippet_output_on(st.platform, s.meta.output) is SnippetOutput.Markdown {
+        vm_emit_clip_meta_row(mut vs, extra_y, "Output", "Rich text", full_clip)
+        extra_y = extra_y + 20.0
+    }
+    if s.meta.tags.len() > 0 {
+        vm_emit_clip_meta_row(mut vs, extra_y, "Tags", snippet_tags_text(s.meta.tags), full_clip)
+        extra_y = extra_y + 20.0
+    }
+    if !s.meta.enabled { vm_emit_clip_meta_row(mut vs, extra_y, "Status", "Disabled", full_clip) }
 }
 
 /// Render the Snippets view: search header, the list, the live preview, and the footer.
@@ -114,10 +146,7 @@ priv fn render_snippets_view(mut vs: LauncherViewState, st: LauncherState, now_s
             },
         )
         if st.selected < cnt {
-            let s = store.items[indices[st.selected]]
-            let template = SnippetStore.template(store, s)
-            let ctx = app_snippet_preview_ctx(st, now_s, template)
-            view_emit_snip_preview(mut vs, s, template, ctx, SnippetUsage.find(st.catalog.snippet_usage, snippet_key(s)), full_clip)
+            view_emit_snip_preview(mut vs, st, store.items[indices[st.selected]], now_s, full_clip)
         }
     }
     let hints: Vec<FooterHint> = if cnt == 0 {
@@ -135,4 +164,37 @@ priv fn render_snippets_view(mut vs: LauncherViewState, st: LauncherState, now_s
         hints,
         full_clip,
     )
+}
+
+/// Snippets mode: the footer hints, the empty state, the sections with their rows, and the preview.
+priv fn ui_emit_snippets(
+    st: LauncherState,
+    vs: LauncherViewState,
+    redact_clip: bool,
+    mod_p: str,
+    crisp_vp: ui.Rect,
+    mut els: Vec<UiElement>,
+) {
+    for h in vs.footer_hits {
+        if h.label == "Actions" { continue }
+        let shortcut = if h.label == "Edit" { "${mod_p}E" } else if h.key == "↵" { "Return" } else if h.label == "Copy" { "${mod_p}C" } else { "${mod_p}Return" }
+        els.push(UiElement { ref_id: "snip:${std.text.lower(h.label)}", role: UiRole.Button, label: h.label.clone(), shortcut, rect: h.rect })
+    }
+    let cnt = st.catalog.snippet_indices.len()
+    if cnt == 0 && st.query.len() == 0 {
+        let r = snip_empty_create_rect()
+        els.push(UiElement { ref_id: "snip:empty_create", role: UiRole.Button, label: "Create Snippet", shortcut: "${mod_p}N", rect: r, hovered: view_hovered(vs, r) })
+    }
+    let lv = snippets_viewport(st)
+    ui_emit_sections(lv, st.scroll_y, mut els)
+    for i: u64 in 0..cnt {
+        let sn = st.catalog.snippets.items[st.catalog.snippet_indices[i]]
+        let rect = ui_lv_row_rect(lv, st.scroll_y, i, SPLIT_ROW_W)
+        let lbl = if redact_clip { REDACTED_CLIP } else { sn.name.clone() }
+        let kw = if redact_clip { REDACTED_CLIP } else { sn.keyword.clone() }
+        els.push(UiElement.list_row(i, lbl, rect, crisp_vp, i == st.selected, vs.hover_row, value: kw))
+    }
+    if st.selected < cnt {
+        els.push(UiElement { ref_id: "snip:preview_card", role: UiRole.Widget, label: "Preview", rect: snip_preview_card_rect(), interactive_override: Option<bool>.Some(false) })
+    }
 }
