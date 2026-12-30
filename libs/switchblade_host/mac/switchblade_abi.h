@@ -162,6 +162,10 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 // The system switched between Dark and Light Mode: b is 1 for Dark, 0 for Light.
 #define SWITCHBLADE_MENU_APPEARANCE_CHANGED 334
 #define SWITCHBLADE_MENU_AUDIO_READY        335
+// A plugin calendar read finished: b is the request id for switchblade_mac_calendar_take.
+#define SWITCHBLADE_MENU_CALENDAR_READ_DONE 336
+#define SWITCHBLADE_MENU_SYSTEM_SLEEP       337
+#define SWITCHBLADE_MENU_PLUGIN_MENU_BAR    338
 #define SWITCHBLADE_MENU_WINDOW_STUCK_FULLSCREEN 340
 #define SWITCHBLADE_MENU_WINDOW_FIXED       341
 #define SWITCHBLADE_MENU_CONTEXT_READY      401
@@ -172,7 +176,10 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_MENU_PASTE_PARTIAL 413
 #define SWITCHBLADE_MENU_HTTP_READY 414
 // A finished check of a file clip's paths (switchblade_mac_clip_files_read).
-#define SWITCHBLADE_MENU_CLIP_FILES_READY 415
+#define SWITCHBLADE_MENU_CLIP_FILES_READY 418
+#define SWITCHBLADE_MENU_NOTES_EDITED 415
+#define SWITCHBLADE_MENU_NOTES_CLOSED 416
+#define SWITCHBLADE_MENU_NOTES_FOCUSED 417
 
 // HostEvent.a codes on a Tick event (SWITCHBLADE_EV_TICK == 1u).
 #define SWITCHBLADE_TICK_CAMERA_FRAME 2
@@ -276,6 +283,7 @@ uint64_t switchblade_mac_toggle_knobs(uint64_t host, uint64_t mode);
 uint64_t switchblade_mac_set_menu_bar_visible(uint64_t host, uint64_t visible);
 uint64_t switchblade_mac_set_menu_bar_title(uint64_t host, const uint8_t *title, uint64_t title_len);
 uint64_t switchblade_mac_set_menu_bar_meeting(uint64_t host, const uint8_t *line, uint64_t line_len);
+uint64_t switchblade_mac_plugin_menu_bar_set(uint64_t host, uint64_t slot, const uint8_t *data, uint64_t len);
 uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len);
 uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slug_len, uint8_t *out, uint64_t out_cap);
 float    switchblade_mac_measure_text_active(const uint8_t *text, uint64_t text_len, float size_pt, uint64_t weight);
@@ -345,6 +353,18 @@ uint64_t switchblade_mac_quicklook(uint64_t host, const uint8_t *path, uint64_t 
 uint64_t switchblade_mac_pick_color(uint64_t host);
 int64_t  switchblade_mac_pick_import(uint64_t host, uint8_t *buf, uint64_t cap);
 
+// Notes: one floating text window, system Trash and folder picker (-1 = unavailable on this platform).
+int64_t  switchblade_mac_notes_window_load(uint64_t host, const uint8_t *title, uint64_t title_len, const uint8_t *text, uint64_t text_len, const uint8_t *frame, uint64_t frame_len);
+int64_t  switchblade_mac_notes_window_show(uint64_t host);
+uint64_t switchblade_mac_notes_window_hide(uint64_t host);
+uint64_t switchblade_mac_notes_window_title(uint64_t host, const uint8_t *title, uint64_t len);
+// Returns the full length of the text, and copies it only when it fits in `cap`.
+int64_t  switchblade_mac_notes_window_text(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_notes_window_frame(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_notes_window_private(uint64_t host, uint64_t hidden);
+int64_t  switchblade_mac_notes_trash(const uint8_t *path, uint64_t len);
+int64_t  switchblade_mac_notes_pick_folder(uint64_t host, uint8_t *buf, uint64_t cap);
+
 // Script commands & Tier 0 extensions.
 uint64_t switchblade_mac_scan_scripts(const uint8_t *dir, uint64_t dir_len, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_run_script(uint64_t host, const uint8_t *path, uint64_t path_len, uint64_t mode_code, const uint8_t *arg, uint64_t arg_len, const uint8_t *stdin_text, uint64_t stdin_len, const uint8_t *cwd, uint64_t cwd_len, const uint8_t *sel, uint64_t sel_len);
@@ -368,6 +388,8 @@ uint64_t switchblade_mac_ctl_start(uint64_t host, const uint8_t *path, uint64_t 
 uint64_t switchblade_mac_ctl_take(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_ctl_reply(uint64_t host, uint64_t req_id, const uint8_t *resp, uint64_t resp_len);
 uint64_t switchblade_mac_ctl_stop(uint64_t host);
+// 0 = no server took the connection. UINT64_MAX = a server did, so it may have run the request, but no
+// complete reply came back.
 uint64_t switchblade_mac_ctl_call(const uint8_t *path, uint64_t path_len, const uint8_t *req, uint64_t req_len, uint8_t *out, uint64_t out_cap);
 uint64_t switchblade_mac_stdin_readline(uint8_t *buf, uint64_t cap);
 
@@ -408,6 +430,11 @@ uint64_t switchblade_mac_image_to_png(uint64_t host, uint64_t req_id, const uint
 uint64_t switchblade_mac_schedule_request(uint64_t host, uint64_t days, uint64_t ask_perm);
 uint64_t switchblade_mac_schedule_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_schedule_create(uint64_t host, const uint8_t *title, uint64_t title_len, int64_t year, uint64_t month, uint64_t day, uint64_t hour, uint64_t minute, uint64_t duration_min, uint64_t recur_packed);
+// Plugin calendar reads (macOS; other hosts return 0, unavailable). The answer is TSV with a STATUS row
+// (ok, prompt or denied), CAL or EV rows and a last TRUNCATED row when a limit cut the list.
+uint64_t switchblade_mac_calendar_list(uint64_t host, uint32_t req_id, uint64_t ask);
+uint64_t switchblade_mac_calendar_events(uint64_t host, uint32_t req_id, uint64_t ask, int64_t from_s, int64_t to_s, uint64_t limit, const uint8_t *ids, uint64_t ids_len);
+uint64_t switchblade_mac_calendar_take(uint32_t req_id, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_open_calendar_settings(void);
 uint64_t switchblade_mac_open_calendar_app(void);
 uint64_t switchblade_mac_contacts_request(uint64_t host, uint64_t ask_perm);

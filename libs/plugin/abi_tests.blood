@@ -215,6 +215,24 @@ test "every event variant round-trips and user gesture classification" {
         .HttpDone { id: ReqId { raw: 10 }, result: .Err(Error { kind: .RateLimited, detail: "retry later" }) },
         .PasteDone { id: ReqId { raw: 11 }, result: .Ok(()) },
         .PasteDone { id: ReqId { raw: 12 }, result: .Err(Error { kind: .Denied, detail: "no grant" }) },
+        .CalendarsDone { id: ReqId { raw: 13 }, result: .Ok([
+            CalendarInfo { id: "c1", title: "Work", account: "Office", color: "60a5fa" },
+            CalendarInfo { id: "c2", title: "Home" },
+        ]) },
+        .CalendarsDone { id: ReqId { raw: 14 }, result: .Err(Error { kind: .Unavailable }) },
+        .CalendarEventsDone { id: ReqId { raw: 15 }, result: .Ok(CalendarEvents {
+            events: [
+                CalendarEvent {
+                    id: "e1", calendar_id: "c1", title: "Review", start_s: 1_800_000_000, end_s: 1_800_001_800,
+                    start_offset_s: -18_000, end_offset_s: 3_600, location: "Room 4",
+                    meeting_url: "https://meet.google.com/aaa-bbbb-ccc", status: .Tentative, response: .Declined,
+                },
+                CalendarEvent { calendar_id: "c2", title: "Holiday", start_s: -86_400, end_s: 0, all_day: true },
+            ],
+            truncated: true,
+        }) },
+        .CalendarEventsDone { id: ReqId { raw: 16 }, result: .Ok(CalendarEvents {}) },
+        .CalendarEventsDone { id: ReqId { raw: 17 }, result: .Err(Error { kind: .Denied, detail: "no access" }) },
         .Refresh { reason: .User },
         .Refresh { reason: .Poll },
         .SettingsChanged { settings: [SettingEntry { id: "k", value: "v" }] },
@@ -332,6 +350,15 @@ test "every view variant round-trips and sanitize_view cleans strings" {
             actions: [act],
         }),
         .Inline(InlineView { items: [item], loading: true, fallback_only: true }),
+        .MenuBar(MenuBarView {
+            title: "Review in 5m",
+            icon: "calendar",
+            items: [
+                MenuBarItem { title: "Room 4" },
+                MenuBarItem { title: "Open", target: .Command { name: "next", arg: "today" } },
+                MenuBarItem { title: "Join", target: .OpenUrl { url: "https://example.com" } },
+            ],
+        }),
         .Widget(WidgetCard {
             title: "CPU",
             value: "12%",
@@ -403,6 +430,12 @@ test "every host call and host reply round-trips" {
         .SecretGet { key: "tok" },
         .SecretSet { key: "tok", value: "val" },
         .SecretDelete { key: "tok" },
+        .SystemFrontmostApp,
+        .SystemSelectedText,
+        .SystemOpenApp { bundle_id: "com.example.editor" },
+        .CalendarList,
+        .CalendarEvents(CalendarQuery { from_s: 1_800_000_000, to_s: 1_800_086_400, limit: 20, calendar_ids: ["c1", "c2"] }),
+        .CalendarEvents(CalendarQuery { from_s: 0, to_s: 1 }),
     ]
     for i in 0..calls.len() {
         let op = host_call_op(calls[i])
@@ -435,6 +468,8 @@ test "every host call and host reply round-trips" {
         .Clip(Clip { text: "t", html: "", concealed: false }),
         .Clock { now_ms: -1_000, mono_ms: 42 },
         .Fuel(123_456),
+        .OptApp(.None),
+        .OptApp(.Some(AppInfo { bundle_id: "com.example.editor", name: "Editor" })),
     ]
     for i in 0..replies.len() {
         let encoded = encode_host_reply(replies[i])
@@ -566,6 +601,25 @@ test "url_scheme_allowed, append_query_params, and header checks" {
     assert header_is_reserved("Transfer-Encoding")
     assert header_is_reserved("CONNECTION")
     assert !header_is_reserved("Authorization")
+}
+
+test "calendar queries and bundle identifiers stay inside their limits" {
+    let day = CalendarQuery { from_s: 1_800_000_000, to_s: 1_800_086_400 }
+    assert calendar_query_valid(day)
+    assert calendar_query_valid(CalendarQuery { to_s: day.from_s + MAX_CALENDAR_SPAN_S, ..day.clone() })
+    assert !calendar_query_valid(CalendarQuery { to_s: day.from_s + MAX_CALENDAR_SPAN_S + 1, ..day.clone() })
+    assert !calendar_query_valid(CalendarQuery { to_s: day.from_s, ..day.clone() })
+    assert !calendar_query_valid(CalendarQuery { from_s: -1, ..day.clone() })
+    assert !calendar_query_valid(CalendarQuery { limit: 0, ..day.clone() })
+    assert !calendar_query_valid(CalendarQuery { limit: MAX_CALENDAR_EVENTS + 1, ..day.clone() })
+    assert !calendar_query_valid(CalendarQuery { calendar_ids: ["a\nb"], ..day.clone() })
+    assert !calendar_query_valid(CalendarQuery { calendar_ids: [""], ..day.clone() })
+    assert !calendar_query_valid(CalendarQuery { calendar_ids: ["x" for _ in 0..(MAX_CALENDAR_FILTER_IDS + 1)], ..day })
+
+    for good in ["com.example.editor", "org.example_a.b-2"] { assert bundle_id_valid(good) }
+    for bad in ["", "editor", ".com.example", "com.example.", "com..example", "com.example/x", "com.example app"] {
+        assert !bundle_id_valid(bad)
+    }
 }
 
 test "view builders and typed service helpers" {

@@ -15,6 +15,7 @@
 #include <string.h>
 
 static int g_notify_count = 0;
+static int32_t g_calendar_read_done = 0;
 
 uint64_t switchblade_mac_ax_is_trusted(void) { return 0; }
 uint64_t gui2_contacts_perm_bits(void) { return 0; }
@@ -25,7 +26,8 @@ void switchblade_desktop_notify_host(uint64_t host, int32_t menu_a) {
     g_notify_count++;
 }
 void switchblade_desktop_notify_b(uint64_t host, int32_t menu_a, int32_t b) {
-    (void)host; (void)menu_a; (void)b;
+    (void)host;
+    if (menu_a == SWITCHBLADE_MENU_CALENDAR_READ_DONE) g_calendar_read_done = b;
 }
 
 static NSString *make_teams_url(NSUInteger total_len, NSString *suffix) {
@@ -381,6 +383,34 @@ static void test_search_window_across_dst(void) {
     assert([fmt_date_in_tz(e, berlin) isEqualToString:@"2027-04-01 00:00 +0200"]);
 }
 
+static void test_plugin_calendar_rows(void) {
+    NSString *row = switchblade_calendar_event_row((SwitchbladeCalendarEventRow){
+        .event_id = @"event\t1", .cal_id = @"cal-1", .title = @"Plan\treview\n", .location = @"Room 4",
+        .notes = @"Join <https://meet.google.com/aaa-bbbb-ccc>.", .status = @"confirmed", .response = @"accepted",
+        .start_s = 1800000000LL, .end_s = 1800001800LL, .start_offset_s = 3600, .end_offset_s = 7200,
+    });
+    NSArray<NSString *> *f = [[row substringToIndex:row.length - 1u] componentsSeparatedByString:@"\t"];
+    assert(f.count == 13);
+    assert([f[1] isEqualToString:@"cal-1"] && [f[2] hasPrefix:@"Plan review"]);
+    assert([f[3] isEqualToString:@"1800000000"] && [f[4] isEqualToString:@"1800001800"]);
+    assert([f[5] isEqualToString:@"3600"] && [f[6] isEqualToString:@"7200"] && [f[7] isEqualToString:@"0"]);
+    assert([f[9] isEqualToString:@"https://meet.google.com/aaa-bbbb-ccc"]);
+    assert([f[10] isEqualToString:@"confirmed"] && [f[11] isEqualToString:@"accepted"] && [f[12] isEqualToString:@"event 1"]);
+
+    NSMutableString *out = [NSMutableString stringWithString:@"STATUS\tok\n"];
+    NSUInteger rows = 0;
+    while (switchblade_calendar_append(out, row)) rows++;
+    assert(rows > 1000 && [out hasSuffix:@"TRUNCATED\t1\n"]);
+    assert([out lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= SB_CAL_READ_MAX_BYTES);
+
+    static uint8_t buf[SB_CAL_READ_MAX_BYTES];
+    switchblade_calendar_answer(1, 7, out);
+    assert(g_calendar_read_done == 7);
+    assert(switchblade_mac_calendar_take(8, buf, sizeof(buf)) == 0);
+    assert(switchblade_mac_calendar_take(7, buf, sizeof(buf)) == [out lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+    assert(switchblade_mac_calendar_take(7, buf, sizeof(buf)) == 0);
+}
+
 int main(void) {
     @autoreleasepool {
         test_gregorian_draft_date();
@@ -389,6 +419,7 @@ int main(void) {
         test_meeting_url_preserved_across_preview_caps();
         test_draft_end_date_across_dst();
         test_search_window_across_dst();
+        test_plugin_calendar_rows();
         printf("calendar_mac_test (%s): OK\n",
             [NSCalendar currentCalendar].calendarIdentifier.UTF8String);
     }

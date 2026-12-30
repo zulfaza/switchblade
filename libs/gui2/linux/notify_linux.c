@@ -157,3 +157,8 @@ uint64_t switchblade_mac_notify(uint64_t host, const uint8_t *title, uint64_t ti
     }
     return 0u;
 }
+
+uint64_t switchblade_mac_plugin_menu_bar_set(uint64_t host, uint64_t slot, const uint8_t *data, uint64_t len) { (void)host; (void)slot; (void)data; (void)len; return 0; }
+uint64_t switchblade_mac_calendar_list(uint64_t h, uint32_t r, uint64_t a) { (void)h;(void)r;(void)a; return 0; }
+uint64_t switchblade_mac_calendar_events(uint64_t h, uint32_t r, uint64_t a, int64_t f, int64_t t, uint64_t l, const uint8_t *i, uint64_t il) { (void)h;(void)r;(void)a;(void)f;(void)t;(void)l;(void)i;(void)il; return 0; }
+uint64_t switchblade_mac_calendar_take(uint32_t r, uint8_t *b, uint64_t c) { (void)r;(void)b;(void)c; return 0; }
