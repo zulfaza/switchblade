@@ -17,7 +17,7 @@
 - (void)onPick:(NSMenuItem *)sender {
     SwitchbladeDesktop *d = desktop_for(self.host);
     if (!d || d->headless) return;
-    desktop_post_menu(d, SWITCHBLADE_MENU_PLUGIN_MENU_BAR, (int32_t)((self.slot << 8) | (uint32_t)(sender.tag & 0xFF)));
+    desktop_post_menu(d, SWITCHBLADE_MENU_PLUGIN_MENU_BAR, (int32_t)((self.slot << 16) | (uint32_t)(sender.tag & 0xFFFF)));
 }
 @end
 
@@ -43,7 +43,8 @@ static void plugin_menu_remove(NSNumber *key) {
     [plugin_menu_bars() removeObjectForKey:key];
 }
 
-static void plugin_menu_apply(uint64_t host, uint32_t slot, NSArray<NSString *> *lines) {
+/// `generation` goes into each row's tag, so that a click tells which content the menu showed.
+static void plugin_menu_apply(uint64_t host, uint32_t slot, NSInteger generation, NSArray<NSString *> *lines) {
     NSNumber *key = @(slot);
     SwitchbladePluginMenuBar *bar = plugin_menu_bars()[key];
     if (!bar) {
@@ -70,17 +71,17 @@ static void plugin_menu_apply(uint64_t host, uint32_t slot, NSArray<NSString *> 
     for (NSUInteger i = 0; i < count; i++) {
         NSString *line = lines[i + 3];
         if (line.length < 2) continue;
-        plugin_menu_add(menu, bar, [line substringFromIndex:1], (NSInteger)i, [line characterAtIndex:0] == '1');
+        plugin_menu_add(menu, bar, [line substringFromIndex:1], (generation << 8) | (NSInteger)i, [line characterAtIndex:0] == '1');
     }
     if (menu.numberOfItems > 0) [menu addItem:NSMenuItem.separatorItem];
-    plugin_menu_add(menu, bar, @"Refresh Now", PLUGIN_MENU_REFRESH, true);
-    plugin_menu_add(menu, bar, @"Remove from Menu Bar", PLUGIN_MENU_HIDE, true);
+    plugin_menu_add(menu, bar, @"Refresh Now", (generation << 8) | PLUGIN_MENU_REFRESH, true);
+    plugin_menu_add(menu, bar, @"Remove from Menu Bar", (generation << 8) | PLUGIN_MENU_HIDE, true);
     bar.item.menu = menu;
 }
 
 uint64_t switchblade_mac_plugin_menu_bar_set(uint64_t host, uint64_t slot, const uint8_t *data, uint64_t len) {
     SwitchbladeDesktop *d = desktop_for(host);
-    if (!d || d->headless || slot > 0x7FFFFFuLL || len > PLUGIN_MENU_MAX_BYTES || !NSThread.isMainThread) return 0;
+    if (!d || d->headless || slot > 0x7FFFuLL || len > PLUGIN_MENU_MAX_BYTES || !NSThread.isMainThread) return 0;
     @autoreleasepool {
         if (len == 0) {
             if (slot > 0) {
@@ -93,8 +94,8 @@ uint64_t switchblade_mac_plugin_menu_bar_set(uint64_t host, uint64_t slot, const
         if (!data || slot == 0) return 0;
         NSString *text = [[NSString alloc] initWithBytes:data length:(NSUInteger)len encoding:NSUTF8StringEncoding];
         NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-        if (lines.count < 3) return 0;
-        plugin_menu_apply(host, (uint32_t)slot, lines);
+        if (lines.count < 4) return 0;
+        plugin_menu_apply(host, (uint32_t)slot, lines[0].integerValue & 0xFF, [lines subarrayWithRange:NSMakeRange(1, lines.count - 1)]);
     }
     return 1uLL;
 }
