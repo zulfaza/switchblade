@@ -63,6 +63,10 @@ echo "=== preview_win_test ==="
   -lole32 -lwindowscodecs -luuid -lgdi32 -luser32 -ldwmapi -lshell32 -ladvapi32
 "$WORK/preview_win_test.exe"
 
+echo "=== icons_win_core_test ==="
+"$CC" "${CFLAGS[@]}" tests/icons_win_core_test.c -o "$WORK/icons_win_core_test.exe"
+"$WORK/icons_win_core_test.exe"
+
 echo "=== icons_win_test ==="
 "$CC" "${CFLAGS[@]}" -DICONS_WIN_TEST_HOOKS tests/icons_win_test.c libs/switchblade_host/win/icons_win.c \
   -o "$WORK/icons_win_test.exe" \
@@ -99,4 +103,4 @@ echo "=== apps_win_test (apps_win + watch_win, headless) ==="
 "$CC" "${CFLAGS[@]}" -DAPPS_WIN_TEST_HOOKS -DWATCH_WIN_TEST_HOOKS -DSB_APPS_OWNS_LAUNCHERS tests/apps_win_test.c libs/switchblade_host/win/apps_win.c libs/switchblade_host/win/watch_win.c -o "$WORK/apps_win_test.exe" -lole32 -loleaut32 -luuid -lshell32 -lshlwapi -luser32 -ladvapi32 -liphlpapi -ldwmapi -lversion -lws2_32
 "$WORK/apps_win_test.exe"
 
-echo "test-win-host.sh: all 14 suites passed"
+echo "test-win-host.sh: all 15 suites passed"

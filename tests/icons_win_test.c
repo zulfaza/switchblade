@@ -27,8 +27,11 @@ uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint
     return image ? image : 1u;
 }
 uint64_t blood_ui_image_release(uint64_t host, uint64_t image) { (void)host; (void)image; return 1u; }
+static volatile LONG g_posted_events = 0;
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
-    (void)host; (void)kind; (void)mods; (void)a; (void)b; return 1u;
+    (void)host; (void)kind; (void)mods; (void)a; (void)b;
+    InterlockedIncrement(&g_posted_events);
+    return 1u;
 }
 float blood_ui_ui_scale(uint64_t host) { (void)host; return 1.0f; }
 void *ui_win_hwnd_for_host(uint64_t host) { (void)host; return NULL; }
@@ -60,7 +63,13 @@ bool blood_win_icon_atlas_lookup(UiWinIconAtlas *a, uint8_t base_kind, uint8_t w
                                  const uint8_t *spec, uint32_t spec_len,
                                  uint32_t px_w, uint32_t px_h, uint16_t size_milli, float scale,
                                  UiWinIconTile *out);
+void blood_win_icon_atlas_set_async(UiWinIconAtlas *a, uint64_t host, bool enabled);
+void blood_win_icon_atlas_begin_frame(UiWinIconAtlas *a);
 const uint8_t *blood_win_icon_atlas_take_dirty(UiWinIconAtlas *a, bool force_all, uint32_t *out_dim);
+const uint8_t *blood_win_icon_atlas_take_dirty_rect(
+    UiWinIconAtlas *a, bool force_all, uint32_t *out_dim,
+    uint32_t *out_x, uint32_t *out_y, uint32_t *out_w, uint32_t *out_h,
+    bool *out_full);
 
 static size_t count_visible(const uint8_t *rgba, uint32_t w, uint32_t h) {
     size_t c = 0u;
@@ -249,6 +258,30 @@ int main(void) {
         uint32_t sy = (uint32_t)(ts.v0 * (float)dim + 0.5f);
         const uint8_t *g = px + ((size_t)(sy - 1u) * dim + sx) * 4u;
         assert(g[0] == 255u && g[1] == 255u && g[2] == 255u && g[3] == 0u);
+
+        // Subsequent single-tile insert reports only its tight dirty rect (plus 1px gutter when tintable).
+        uint32_t dx = 0u, dy = 0u, dw = 0u, dh = 0u;
+        bool full = true;
+        assert(blood_win_icon_atlas_take_dirty_rect(a, false, &dim, &dx, &dy, &dw, &dh, &full) == NULL);
+        UiWinIconTile ts2 = { 0 };
+        assert(blood_win_icon_atlas_lookup(a, GUI2_ICON_SF_SYMBOL, 2, (const uint8_t *)"gear", 4u, 20, 20, 0, 1.0f, &ts2));
+        assert(blood_win_icon_atlas_take_dirty_rect(a, false, &dim, &dx, &dy, &dw, &dh, &full) != NULL);
+        assert(!full && dim == 2048u && dw == 22u && dh == 22u);
+
+        // Async mode returns miss immediately for uncached file icons, wakes host, and drains on begin_frame.
+        InterlockedExchange(&g_posted_events, 0);
+        blood_win_icon_atlas_set_async(a, 1u, true);
+        UiWinIconTile ta = { 0 };
+        const char *pa = "C:\\Windows\\System32\\notepad.exe";
+        assert(!blood_win_icon_atlas_lookup(a, GUI2_ICON_FILE_PATH, 0, (const uint8_t *)pa, (uint32_t)strlen(pa), 32, 32, 0, 1.0f, &ta));
+        for (int tries = 0; tries < 500 && InterlockedCompareExchange(&g_posted_events, 0, 0) == 0; tries++) {
+            Sleep(10u);
+        }
+        assert(InterlockedCompareExchange(&g_posted_events, 0, 0) > 0);
+        blood_win_icon_atlas_begin_frame(a);
+        assert(blood_win_icon_atlas_lookup(a, GUI2_ICON_FILE_PATH, 0, (const uint8_t *)pa, (uint32_t)strlen(pa), 32, 32, 0, 1.0f, &ta));
+        assert(blood_win_icon_atlas_take_dirty_rect(a, false, &dim, &dx, &dy, &dw, &dh, &full) != NULL);
+        assert(!full && dw == 32u && dh == 32u);
         blood_win_icon_atlas_destroy(a);
     }
 

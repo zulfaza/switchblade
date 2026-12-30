@@ -92,6 +92,9 @@ static UINT    g_default_icon_dpi;
 static bool    g_default_icon_owned;
 static HICON   g_app_big;
 static HICON   g_app_small;
+static wchar_t g_app_icon_path[SB_PATH_MAX];
+static int     g_app_big_sz;
+static int     g_app_sm_sz;
 
 void switchblade_win_tray_shutdown(void);
 
@@ -527,6 +530,9 @@ void switchblade_win_tray_shutdown(void) {
     HICON old_sm = g_app_small;
     g_app_big = NULL;
     g_app_small = NULL;
+    g_app_icon_path[0] = L'\0';
+    g_app_big_sz = 0;
+    g_app_sm_sz = 0;
     g_tray_visible = false;
     ReleaseSRWLockExclusive(&g_tray_mu);
     if (old_big) (void)DestroyIcon(old_big);
@@ -685,42 +691,17 @@ static bool resolve_app_icon(const uint8_t *slug, uint64_t slug_len, wchar_t *ou
 // PNG/ICO -> HICON (the shipped art is PNG; LoadImageW only understands ICO/BMP, so WIC decodes).
 // ---------------------------------------------------------------------------
 
-static HICON hicon_from_wic(const wchar_t *path, int size) {
-    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    bool uninit = (hr == S_OK || hr == S_FALSE);
+static HICON hicon_from_wic_source(IWICImagingFactory *fac, IWICBitmapSource *base,
+                                   UINT sw, UINT sh, int size) {
     HICON icon = NULL;
-    IWICImagingFactory *fac = NULL;
-    IWICBitmapDecoder *dec = NULL;
-    IWICBitmapFrameDecode *frame = NULL;
-    IWICFormatConverter *conv = NULL;
     IWICBitmapScaler *scaler = NULL;
     IWICBitmap *bmp = NULL;
     IWICBitmapLock *lock = NULL;
+    IWICBitmapSource *src = base;
 
-    if (!(hr == S_OK || hr == S_FALSE || hr == RPC_E_CHANGED_MODE)) return NULL;
-    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
-                                &IID_IWICImagingFactory, (void **)&fac))) {
-        goto done;
-    }
-    if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(fac, path, NULL, GENERIC_READ,
-                                                            WICDecodeMetadataCacheOnDemand, &dec))) {
-        goto done;
-    }
-    if (FAILED(IWICBitmapDecoder_GetFrame(dec, 0u, &frame))) goto done;
-    if (FAILED(IWICImagingFactory_CreateFormatConverter(fac, &conv))) goto done;
-    if (FAILED(IWICFormatConverter_Initialize(conv, (IWICBitmapSource *)frame,
-                                              &GUID_WICPixelFormat32bppBGRA,
-                                              WICBitmapDitherTypeNone, NULL, 0.0,
-                                              WICBitmapPaletteTypeCustom))) {
-        goto done;
-    }
-    IWICBitmapSource *src = (IWICBitmapSource *)conv;
-    UINT sw = 0u;
-    UINT sh = 0u;
-    if (size > 0 && size <= 4096 && SUCCEEDED(IWICFormatConverter_GetSize(conv, &sw, &sh))
-        && (sw != (UINT)size || sh != (UINT)size)) {
+    if (size > 0 && size <= 4096 && (sw != (UINT)size || sh != (UINT)size)) {
         if (FAILED(IWICImagingFactory_CreateBitmapScaler(fac, &scaler))) goto done;
-        if (FAILED(IWICBitmapScaler_Initialize(scaler, src, (UINT)size, (UINT)size,
+        if (FAILED(IWICBitmapScaler_Initialize(scaler, base, (UINT)size, (UINT)size,
                                                WICBitmapInterpolationModeHighQualityCubic))) {
             goto done;
         }
@@ -783,19 +764,81 @@ done:
     if (lock) IWICBitmapLock_Release(lock);
     if (bmp) IWICBitmap_Release(bmp);
     if (scaler) IWICBitmapScaler_Release(scaler);
+    return icon;
+}
+
+// Decode a PNG once through one WIC factory/decoder/frame, cache the 32bpp BGRA pixels in memory,
+// and scale that single decoded bitmap to both requested icon sizes.
+static void hicons_from_wic(const wchar_t *path, int big_sz, int sm_sz,
+                            HICON *out_big, HICON *out_sm) {
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool uninit = (hr == S_OK || hr == S_FALSE);
+    IWICImagingFactory *fac = NULL;
+    IWICBitmapDecoder *dec = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICFormatConverter *conv = NULL;
+    IWICBitmap *cached = NULL;
+
+    if (!(hr == S_OK || hr == S_FALSE || hr == RPC_E_CHANGED_MODE)) return;
+    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                &IID_IWICImagingFactory, (void **)&fac))) {
+        goto done;
+    }
+    if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(fac, path, NULL, GENERIC_READ,
+                                                            WICDecodeMetadataCacheOnDemand, &dec))) {
+        goto done;
+    }
+    if (FAILED(IWICBitmapDecoder_GetFrame(dec, 0u, &frame))) goto done;
+    if (FAILED(IWICImagingFactory_CreateFormatConverter(fac, &conv))) goto done;
+    if (FAILED(IWICFormatConverter_Initialize(conv, (IWICBitmapSource *)frame,
+                                              &GUID_WICPixelFormat32bppBGRA,
+                                              WICBitmapDitherTypeNone, NULL, 0.0,
+                                              WICBitmapPaletteTypeCustom))) {
+        goto done;
+    }
+    UINT sw = 0u;
+    UINT sh = 0u;
+    if (FAILED(IWICFormatConverter_GetSize(conv, &sw, &sh)) || sw == 0u || sh == 0u) goto done;
+    IWICBitmapSource *base = (IWICBitmapSource *)conv;
+    if (sw <= 4096u && sh <= 4096u
+        && SUCCEEDED(IWICImagingFactory_CreateBitmapFromSource(fac, base, WICBitmapCacheOnLoad, &cached))) {
+        base = (IWICBitmapSource *)cached;
+    }
+    *out_big = hicon_from_wic_source(fac, base, sw, sh, big_sz);
+    if (sm_sz != big_sz) *out_sm = hicon_from_wic_source(fac, base, sw, sh, sm_sz);
+
+done:
+    if (cached) IWICBitmap_Release(cached);
     if (conv) IWICFormatConverter_Release(conv);
     if (frame) IWICBitmapFrameDecode_Release(frame);
     if (dec) IWICBitmapDecoder_Release(dec);
     if (fac) IWICImagingFactory_Release(fac);
     if (uninit) CoUninitialize();
-    return icon;
 }
 
-static HICON load_app_icon_file(const wchar_t *path, int size) {
-    HICON icon = (HICON)LoadImageW(NULL, path, IMAGE_ICON, size, size, LR_LOADFROMFILE);
-    if (icon) return icon;
-    if (path && (wcsstr(path, L".png") || wcsstr(path, L".PNG"))) return hicon_from_wic(path, size);
-    return NULL;
+static bool path_has_png_ext(const wchar_t *path) {
+    if (!path) return false;
+    size_t n = wcslen(path);
+    if (n < 4u || path[n - 4u] != L'.') return false;
+    wchar_t c0 = path[n - 3u];
+    wchar_t c1 = path[n - 2u];
+    wchar_t c2 = path[n - 1u];
+    return (c0 == L'p' || c0 == L'P') && (c1 == L'n' || c1 == L'N') && (c2 == L'g' || c2 == L'G');
+}
+
+static void load_app_icon_pair(const wchar_t *path, int big_sz, int sm_sz,
+                               HICON *out_big, HICON *out_sm) {
+    *out_big = NULL;
+    *out_sm = NULL;
+    if (!path || !path[0]) return;
+    if (path_has_png_ext(path)) {
+        hicons_from_wic(path, big_sz, sm_sz, out_big, out_sm);
+        return;
+    }
+    *out_big = (HICON)LoadImageW(NULL, path, IMAGE_ICON, big_sz, big_sz, LR_LOADFROMFILE);
+    if (sm_sz != big_sz) {
+        *out_sm = (HICON)LoadImageW(NULL, path, IMAGE_ICON, sm_sz, sm_sz, LR_LOADFROMFILE);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -892,21 +935,38 @@ SB_WEAK uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slu
 typedef struct {
     HICON big;
     HICON sm;
+    HWND tray_hwnd;
+    DWORD pid;
+    DWORD tid;
 } IconApply;
 
 static BOOL CALLBACK apply_icon_window(HWND hwnd, LPARAM lp) {
+    const IconApply *ia = (const IconApply *)lp;
+    // The tray window is hidden and receives its icon through Shell_NotifyIconW (SBWM_TRAY_REFRESH).
+    if (hwnd == ia->tray_hwnd) return TRUE;
     DWORD pid = 0u;
-    (void)GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == GetCurrentProcessId()) {
-        const IconApply *ia = (const IconApply *)lp;
-        if (ia->big) {
-            (void)SendMessageTimeoutW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)ia->big,
-                                      SMTO_ABORTIFHUNG, 100u, NULL);
-        }
-        if (ia->sm) {
-            (void)SendMessageTimeoutW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)ia->sm,
-                                      SMTO_ABORTIFHUNG, 100u, NULL);
-        }
+    DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ia->pid) return TRUE;
+    if (tid == ia->tid) {
+        // Same-thread windows dispatch directly without waiting on a message pump, including the
+        // launcher window while hidden before its first summon.
+        if (ia->big) (void)SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)ia->big);
+        if (ia->sm) (void)SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)ia->sm);
+        return TRUE;
+    }
+    // Skip hidden or tool-only cross-thread windows (COM/IME/GDI+ helpers, overlays) so a busy or
+    // non-pumping worker thread cannot stall the UI thread for 100 ms per WM_SETICON.
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0) return TRUE;
+    // Keep cross-thread delivery synchronous so replaced HICONs can be destroyed after EnumWindows.
+    if (ia->big) {
+        (void)SendMessageTimeoutW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)ia->big,
+                                  SMTO_ABORTIFHUNG, 100u, NULL);
+    }
+    if (ia->sm) {
+        (void)SendMessageTimeoutW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)ia->sm,
+                                  SMTO_ABORTIFHUNG, 100u, NULL);
     }
     return TRUE;
 }
@@ -929,12 +989,25 @@ uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len) {
     int sm_sz = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
     if (big_sz <= 0) big_sz = 32;
     if (sm_sz <= 0) sm_sz = 16;
-    HICON big = load_app_icon_file(path, big_sz);
-    HICON sm = load_app_icon_file(path, sm_sz);
+
+    AcquireSRWLockShared(&g_tray_mu);
+    bool already_applied = (g_app_big != NULL || g_app_small != NULL)
+        && g_app_big_sz == big_sz
+        && g_app_sm_sz == sm_sz
+        && wcscmp(g_app_icon_path, path) == 0;
+    ReleaseSRWLockShared(&g_tray_mu);
+    if (already_applied) return 1u;
+
+    HICON big = NULL;
+    HICON sm = NULL;
+    load_app_icon_pair(path, big_sz, sm_sz, &big, &sm);
     if (!big && !sm) return 0u;
     IconApply ia;
     ia.big = big ? big : sm;
     ia.sm = sm ? sm : big;
+    ia.tray_hwnd = tray_hwnd;
+    ia.pid = GetCurrentProcessId();
+    ia.tid = GetCurrentThreadId();
     (void)EnumWindows(apply_icon_window, (LPARAM)&ia);
 
     HWND hwnd;
@@ -943,6 +1016,9 @@ uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len) {
     HICON old_sm = g_app_small;
     g_app_big = ia.big;
     g_app_small = ia.sm;
+    wcscpy_s(g_app_icon_path, ARRAYSIZE(g_app_icon_path), path);
+    g_app_big_sz = big_sz;
+    g_app_sm_sz = sm_sz;
     hwnd = g_tray_hwnd;
     ReleaseSRWLockExclusive(&g_tray_mu);
     if (hwnd) (void)PostMessageW(hwnd, SBWM_TRAY_REFRESH, 0u, 0u);

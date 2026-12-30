@@ -1,0 +1,207 @@
+// clang -std=c23 -O2 -Wall -Wextra -Werror tests/icons_win_core_test.c -o .build/icons_win_core_test
+// Pure C23 tests for Windows icon-atlas dirty-rect tracking and LIFO queue deduplication.
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "../libs/switchblade_host/win/icons_win_core.h"
+
+static void test_dirty_rect_basic_and_union(void) {
+    const uint32_t dim = 2048u;
+    SbwDirtyRect d;
+    sbw_dirty_reset(&d);
+
+    uint32_t x = 9u, y = 9u, w = 9u, h = 9u;
+    bool full = true;
+    assert(!sbw_dirty_take(&d, dim, false, &x, &y, &w, &h, &full));
+    assert(x == 0u && y == 0u && w == 0u && h == 0u && !full);
+
+    // force_all returns the entire atlas even when clean.
+    assert(sbw_dirty_take(&d, dim, true, &x, &y, &w, &h, &full));
+    assert(x == 0u && y == 0u && w == dim && h == dim && full);
+    assert(!d.dirty && !d.full);
+
+    // Degenerate / out-of-bounds marks are ignored.
+    sbw_dirty_mark_rect(&d, dim, 10u, 10u, 0u, 32u);
+    sbw_dirty_mark_rect(&d, dim, 10u, 10u, 32u, 0u);
+    sbw_dirty_mark_rect(&d, dim, dim, 0u, 16u, 16u);
+    sbw_dirty_mark_rect(&d, dim, 0u, dim + 5u, 16u, 16u);
+    assert(!d.dirty);
+
+    // Single tile without gutter.
+    sbw_dirty_mark_tile(&d, dim, 1u, 1u, 32u, 32u, false);
+    assert(sbw_dirty_take(&d, dim, false, &x, &y, &w, &h, &full));
+    assert(x == 1u && y == 1u && w == 32u && h == 32u && !full);
+    assert(!sbw_dirty_take(&d, dim, false, &x, &y, &w, &h, &full));
+
+    // Union of two tiles, second with a 1px tintable gutter ring.
+    sbw_dirty_mark_tile(&d, dim, 100u, 50u, 24u, 24u, false);
+    sbw_dirty_mark_tile(&d, dim, 10u, 80u, 16u, 16u, true);
+    assert(sbw_dirty_take(&d, dim, false, &x, &y, &w, &h, &full));
+    assert(x == 9u && y == 50u && w == (124u - 9u) && h == (97u - 50u) && !full);
+
+    // Gutter and oversized rect clamp cleanly without uint32 overflow.
+    sbw_dirty_mark_tile(&d, dim, 0u, 0u, 8u, 8u, true);
+    assert(sbw_dirty_take(&d, dim, false, &x, &y, &w, &h, &full));
+    assert(x == 0u && y == 0u && w == 9u && h == 9u && !full);
+
+    sbw_dirty_mark_tile(&d, dim, 2040u, 2040u, UINT32_MAX, UINT32_MAX, true);
+    assert(sbw_dirty_take(&d, dim, false, &x, &y, &w, &h, &full));
+    assert(x == 2039u && y == 2039u && w == 9u && h == 9u && !full);
+
+    // Covering the full atlas promotes to full = true; mark_full sticks across later marks.
+    sbw_dirty_mark_rect(&d, dim, 0u, 0u, 1024u, 2048u);
+    sbw_dirty_mark_rect(&d, dim, 1024u, 0u, 1024u, 2048u);
+    assert(d.full);
+    assert(sbw_dirty_take(&d, dim, false, &x, &y, &w, &h, &full));
+    assert(x == 0u && y == 0u && w == dim && h == dim && full);
+
+    sbw_dirty_mark_full(&d, dim);
+    sbw_dirty_mark_tile(&d, dim, 5u, 5u, 16u, 16u, false);
+    assert(sbw_dirty_take(&d, dim, false, &x, &y, &w, &h, &full));
+    assert(x == 0u && y == 0u && w == dim && h == dim && full);
+}
+
+static SbwIconJob make_job(uint64_t key, uint64_t hash) {
+    return (SbwIconJob){
+        .key = key,
+        .src_hash = hash,
+        .gen = 1u,
+        .px_w = 32u,
+        .px_h = 32u,
+        .scale = 1.0f,
+    };
+}
+
+static void test_queue_lifo_dedup_and_promote(void) {
+    SbwIconQueue q = { 0 };
+    SbwIconJob ev = { 0 }, out = { 0 };
+    bool did_ev = false;
+
+    SbwIconJob j1 = make_job(1u, 10u);
+    SbwIconJob j2 = make_job(2u, 20u);
+    SbwIconJob j3 = make_job(3u, 30u);
+    assert(sbw_icon_queue_push(&q, &j1, &ev, &did_ev) == SBW_ICON_PUSH_ADDED && !did_ev);
+    assert(sbw_icon_queue_push(&q, &j2, &ev, &did_ev) == SBW_ICON_PUSH_ADDED && !did_ev);
+    assert(sbw_icon_queue_push(&q, &j3, &ev, &did_ev) == SBW_ICON_PUSH_ADDED && !did_ev);
+
+    // Re-requesting j1 promotes it to newest without growing the queue.
+    assert(sbw_icon_queue_push(&q, &j1, &ev, &did_ev) == SBW_ICON_PUSH_DUP_PENDING && !did_ev);
+    assert(q.count == 3u);
+
+    // LIFO order is now j1, j3, j2.
+    assert(sbw_icon_queue_pop_newest(&q, &out) && out.key == 1u);
+    // While j1 is active, pushing/touching j1 deduplicates against active.
+    assert(sbw_icon_queue_touch(&q, 1u));
+    assert(sbw_icon_queue_push(&q, &j1, &ev, &did_ev) == SBW_ICON_PUSH_DUP_ACTIVE && !did_ev);
+    assert(sbw_icon_queue_finish_active(&q, 1u));
+    assert(!sbw_icon_queue_touch(&q, 1u));
+
+    assert(sbw_icon_queue_pop_newest(&q, &out) && out.key == 3u);
+    assert(sbw_icon_queue_finish_active(&q, 3u));
+    assert(sbw_icon_queue_pop_newest(&q, &out) && out.key == 2u);
+    assert(sbw_icon_queue_finish_active(&q, 2u));
+    assert(!sbw_icon_queue_pop_newest(&q, &out));
+}
+
+static void test_queue_bounded_evicts_oldest_and_wraps(void) {
+    SbwIconQueue q = { 0 };
+    SbwIconJob ev = { 0 }, out = { 0 };
+    bool did_ev = false;
+
+    for (uint64_t k = 1u; k <= SBW_ICON_JOB_CAP; k++) {
+        SbwIconJob j = make_job(k, k * 100u);
+        assert(sbw_icon_queue_push(&q, &j, &ev, &did_ev) == SBW_ICON_PUSH_ADDED && !did_ev);
+    }
+    assert(q.count == SBW_ICON_JOB_CAP);
+
+    // Push 5 more (simulating typing past stale prefixes): keys 1..5 are evicted oldest-first.
+    for (uint64_t k = 1u; k <= 5u; k++) {
+        SbwIconJob j = make_job(SBW_ICON_JOB_CAP + k, (SBW_ICON_JOB_CAP + k) * 100u);
+        assert(sbw_icon_queue_push(&q, &j, &ev, &did_ev) == SBW_ICON_PUSH_ADDED && did_ev);
+        assert(ev.key == k);
+    }
+    assert(q.count == SBW_ICON_JOB_CAP);
+
+    // Promote the wrapped oldest key (6) to newest and verify it pops first.
+    assert(sbw_icon_queue_touch(&q, 6u));
+    assert(sbw_icon_queue_pop_newest(&q, &out) && out.key == 6u);
+    assert(sbw_icon_queue_finish_active(&q, 6u));
+
+    // Remaining pop in strict reverse order from CAP+5 down to 7.
+    for (uint64_t k = SBW_ICON_JOB_CAP + 5u; k >= 7u; k--) {
+        assert(sbw_icon_queue_pop_newest(&q, &out) && out.key == k);
+        assert(sbw_icon_queue_finish_active(&q, k));
+    }
+    assert(q.count == 0u);
+}
+
+static void test_queue_evict_hash_and_failed_set(void) {
+    SbwIconQueue q = { 0 };
+    SbwIconJob ev = { 0 }, out = { 0 };
+    bool did_ev = false;
+
+    // Advance head so eviction exercises ring wrap-around.
+    for (uint64_t k = 1u; k <= 10u; k++) {
+        SbwIconJob j = make_job(k, k);
+        assert(sbw_icon_queue_push(&q, &j, &ev, &did_ev) == SBW_ICON_PUSH_ADDED);
+    }
+    for (uint32_t i = 0u; i < 10u; i++) {
+        assert(sbw_icon_queue_pop_oldest_raw(&q, &out));
+    }
+
+    SbwIconJob a = make_job(101u, 0xAAAu);
+    SbwIconJob b = make_job(102u, 0xBBBu);
+    SbwIconJob c = make_job(103u, 0xAAAu);
+    SbwIconJob d = make_job(104u, 0xCCCu);
+    SbwIconJob e = make_job(105u, 0xAAAu);
+    assert(sbw_icon_queue_push(&q, &a, &ev, &did_ev) == SBW_ICON_PUSH_ADDED);
+    assert(sbw_icon_queue_push(&q, &b, &ev, &did_ev) == SBW_ICON_PUSH_ADDED);
+    assert(sbw_icon_queue_push(&q, &c, &ev, &did_ev) == SBW_ICON_PUSH_ADDED);
+    assert(sbw_icon_queue_push(&q, &d, &ev, &did_ev) == SBW_ICON_PUSH_ADDED);
+    assert(sbw_icon_queue_push(&q, &e, &ev, &did_ev) == SBW_ICON_PUSH_ADDED);
+
+    // Pop e as active, then evict hash 0xAAA: a and c removed, e flagged evicted.
+    assert(sbw_icon_queue_pop_newest(&q, &out) && out.key == 105u);
+    SbwIconJob removed[SBW_ICON_JOB_CAP];
+    uint32_t rn = sbw_icon_queue_evict_hash(&q, 0xAAAu, 0xAAAu, removed);
+    assert(rn == 2u && removed[0].key == 101u && removed[1].key == 103u);
+    assert(q.count == 2u);
+
+    // Evicted active key can be re-queued immediately, and finishing the stale one returns false.
+    assert(!sbw_icon_queue_touch(&q, 105u));
+    assert(sbw_icon_queue_push(&q, &e, &ev, &did_ev) == SBW_ICON_PUSH_ADDED);
+    assert(!sbw_icon_queue_finish_active(&q, 105u));
+
+    assert(sbw_icon_queue_pop_newest(&q, &out) && out.key == 105u);
+    assert(sbw_icon_queue_finish_active(&q, 105u));
+    assert(sbw_icon_queue_pop_newest(&q, &out) && out.key == 104u);
+    assert(sbw_icon_queue_finish_active(&q, 104u));
+    assert(sbw_icon_queue_pop_newest(&q, &out) && out.key == 102u);
+    assert(sbw_icon_queue_finish_active(&q, 102u));
+    assert(q.count == 0u);
+
+    // Failed set dedup, wrap-around, hash eviction, and clear.
+    SbwIconFailedSet fs = { 0 };
+    for (uint64_t k = 1u; k <= SBW_ICON_FAILED_CAP; k++) {
+        sbw_icon_failed_add(&fs, k, k & 1u ? 0x11u : 0x22u);
+    }
+    sbw_icon_failed_add(&fs, 1u, 0x11u);
+    assert(fs.count == SBW_ICON_FAILED_CAP && sbw_icon_failed_contains(&fs, 1u));
+    sbw_icon_failed_add(&fs, 9999u, 0x33u);
+    assert(!sbw_icon_failed_contains(&fs, 1u) && sbw_icon_failed_contains(&fs, 9999u));
+    sbw_icon_failed_evict_hash(&fs, 0x22u, 0x33u);
+    assert(!sbw_icon_failed_contains(&fs, 2u) && !sbw_icon_failed_contains(&fs, 9999u));
+    assert(sbw_icon_failed_contains(&fs, 3u));
+    sbw_icon_failed_clear(&fs);
+    assert(fs.count == 0u && !sbw_icon_failed_contains(&fs, 3u));
+}
+
+int main(void) {
+    test_dirty_rect_basic_and_union();
+    test_queue_lifo_dedup_and_promote();
+    test_queue_bounded_evicts_oldest_and_wraps();
+    test_queue_evict_hash_and_failed_set();
+    printf("icons_win_core_test: ok\n");
+    return 0;
+}

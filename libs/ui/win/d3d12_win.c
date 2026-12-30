@@ -749,6 +749,7 @@ typedef struct TexSlot {
     size_t          shadow_bytes;
     uint32_t        w;
     uint32_t        h;
+    DXGI_FORMAT     fmt;
     uint32_t        srv_slot;
     uint64_t        upload_batch_id;
     uint64_t        upload_fence;
@@ -1973,7 +1974,7 @@ static bool upload_and_bind_slot(
     TexSlot old = *slot;
     *slot = (TexSlot){
         .tex = tex, .shadow = old.shadow, .shadow_bytes = old.shadow_bytes,
-        .w = w, .h = h, .srv_slot = new_srv,
+        .w = w, .h = h, .fmt = fmt, .srv_slot = new_srv,
         .upload_batch_id = batch_id, .upload_fence = upload_fence,
     };
     write_tex_srv(g->shared->device, tex, fmt, srv_cpu(g, new_srv));
@@ -1981,6 +1982,96 @@ static bool upload_and_bind_slot(
     if (old.tex)
         (void)retire_res(g, old.tex, old.upload_batch_id, old.upload_fence, old.draw_fence);
     if (!reuse_srv) retire_srv(g, old.srv_slot, old.draw_fence);
+    return true;
+}
+
+// Copies a sub-rectangle [rx, rx+rw) x [ry, ry+rh) from the full image buffer `pixels` into
+// `slot->tex` in place on g->upload_cmd. Both g->upload_cmd and frame draws submit to the single
+// g->shared->queue (and flush_uploads runs before each draw), so the PIXEL_SHADER_RESOURCE <->
+// COPY_DEST barriers serialize against prior and subsequent draws without reallocating slot->tex
+// or rewriting its SRV descriptor.
+static bool upload_rgba_rect_to_slot(
+    UiGpu *g, TexSlot *slot, const uint8_t *pixels, uint32_t src_row_bytes,
+    DXGI_FORMAT fmt, uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh
+) {
+    if (!g || g->device_lost || device_is_removed(g) || !g->shared->queue || !g->fence ||
+        !g->upload_cmd || !slot || !slot->tex || !pixels || rw == 0u || rh == 0u ||
+        rx >= slot->w || ry >= slot->h || rw > slot->w - rx || rh > slot->h - ry) {
+        return false;
+    }
+    reap_retired(g);
+
+    uint64_t pitch = align_up((uint64_t)rw * 4uLL, (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    uint32_t aligned_pitch = (uint32_t)pitch;
+    uint64_t stage_bytes = pitch * (uint64_t)rh;
+    uint64_t est_bytes = align_up_sat(stage_bytes, (uint64_t)D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+
+    if (upload_batch_full(g, est_bytes) && !flush_uploads(g)) return false;
+
+    ID3D12Resource *stage = create_upload_res(g, 0u, 0u, DXGI_FORMAT_UNKNOWN, stage_bytes);
+    if (!stage) return false;
+
+    uint8_t *mapped = NULL;
+    D3D12_RANGE zero_r = { 0u, 0u };
+    if (FAILED(ID3D12Resource_Map(stage, 0u, &zero_r, (void **)&mapped)) || !mapped) {
+        COM_RELEASE(stage);
+        return false;
+    }
+    const uint8_t *src_base = pixels + (size_t)ry * src_row_bytes + (size_t)rx * 4u;
+    uint32_t tight = rw * 4u;
+    for (uint32_t y = 0u; y < rh; y++) {
+        memcpy(mapped + (size_t)y * aligned_pitch, src_base + (size_t)y * src_row_bytes, tight);
+    }
+    ID3D12Resource_Unmap(stage, 0u, NULL);
+
+    bool reserved = reserve_retired_res(g, 1u) ||
+        (drain_uploads_and_reap(g) && reserve_retired_res(g, 1u));
+    if (!reserved || !ensure_upload_cmd_open(g)) {
+        COM_RELEASE(stage);
+        return false;
+    }
+
+    D3D12_TEXTURE_COPY_LOCATION dst_loc = {
+        .pResource = slot->tex,
+        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        .SubresourceIndex = 0u,
+    };
+    D3D12_TEXTURE_COPY_LOCATION src_loc = {
+        .pResource = stage,
+        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        .PlacedFootprint = {
+            .Offset = 0uLL,
+            .Footprint = {
+                .Format = fmt,
+                .Width = rw,
+                .Height = rh,
+                .Depth = 1u,
+                .RowPitch = aligned_pitch,
+            },
+        },
+    };
+    barrier_transition(g->upload_cmd, slot->tex,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12GraphicsCommandList_CopyTextureRegion(
+        g->upload_cmd, &dst_loc, rx, ry, 0u, &src_loc, NULL);
+    barrier_transition(g->upload_cmd, slot->tex,
+                       D3D12_RESOURCE_STATE_COPY_DEST,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    g->retired_res[g->retired_res_len++] = (RetiredRes){ .res = stage, .fence = FENCE_PENDING };
+    g->upload_pending_bytes = (est_bytes > UINT64_MAX - g->upload_pending_bytes)
+        ? UINT64_MAX : (g->upload_pending_bytes + est_bytes);
+    g->upload_pending_ops++;
+    slot->upload_batch_id = g->upload_batch_id;
+
+    if (upload_batch_full(g, 0uLL)) {
+        if (!flush_uploads(g)) {
+            slot->upload_batch_id = 0uLL;
+            slot->upload_fence = FENCE_PENDING;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -4770,6 +4861,33 @@ bool ui_gpu_upload_external_pixels(
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     if (!upload_and_bind_slot(g, &g->externals[slot - 1u], pixels, w, h, rb, fmt))
         return false;
+    invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
+    return true;
+}
+
+bool ui_gpu_upload_external_pixels_rect(
+    UiGpu *g, uint32_t slot,
+    const uint8_t *pixels, uint64_t pixels_len,
+    uint32_t w, uint32_t h, uint32_t row_bytes, uint32_t order,
+    uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh
+) {
+    if (!g || slot == 0u || slot > UI_MAX_EXTERNAL || !pixels ||
+        w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM ||
+        rw == 0u || rh == 0u || rx >= w || ry >= h || rw > w - rx || rh > h - ry) {
+        return false;
+    }
+    uint32_t rb = row_bytes >= w * 4u ? row_bytes : w * 4u;
+    uint64_t min_len = (uint64_t)(h - 1u) * (uint64_t)rb + (uint64_t)w * 4uLL;
+    if (min_len > pixels_len) return false;
+    if (!check_device_ok(g)) return false;
+    DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    TexSlot *ts = &g->externals[slot - 1u];
+    bool can_reuse = ts->tex != NULL && ts->srv_slot >= SRV_SLOT_TEX_POOL &&
+                     ts->w == w && ts->h == h && ts->fmt == fmt;
+    bool ok = can_reuse
+        ? upload_rgba_rect_to_slot(g, ts, pixels, rb, fmt, rx, ry, rw, rh)
+        : upload_and_bind_slot(g, ts, pixels, w, h, rb, fmt);
+    if (!ok) return false;
     invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
     return true;
 }

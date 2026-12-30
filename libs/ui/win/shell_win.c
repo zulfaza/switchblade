@@ -46,6 +46,9 @@
 uint32_t ui_win_icon_provider_present_default(void) { return 0u; }
 UiWinIconAtlas *ui_win_icon_atlas_create_default(void) { return NULL; }
 void ui_win_icon_atlas_destroy_default(UiWinIconAtlas *a) { (void)a; }
+void ui_win_icon_atlas_set_async_default(UiWinIconAtlas *a, uint64_t host, bool enabled) {
+    (void)a; (void)host; (void)enabled;
+}
 void ui_win_icon_atlas_begin_frame_default(UiWinIconAtlas *a) { (void)a; }
 bool ui_win_icon_atlas_lookup_default(
     UiWinIconAtlas *a, uint8_t base_kind, uint8_t weight,
@@ -61,6 +64,25 @@ const uint8_t *ui_win_icon_atlas_take_dirty_default(UiWinIconAtlas *a, bool forc
     (void)a; (void)force_all; (void)out_dim;
     return NULL;
 }
+const uint8_t *ui_win_icon_atlas_take_dirty_rect_default(
+    UiWinIconAtlas *a, bool force_all, uint32_t *out_dim,
+    uint32_t *out_x, uint32_t *out_y, uint32_t *out_w, uint32_t *out_h,
+    bool *out_full
+) {
+    if (out_x) *out_x = 0u;
+    if (out_y) *out_y = 0u;
+    if (out_w) *out_w = 0u;
+    if (out_h) *out_h = 0u;
+    if (out_full) *out_full = false;
+    uint32_t dim = 0u;
+    const uint8_t *px = blood_win_icon_atlas_take_dirty(a, force_all, &dim);
+    if (out_dim) *out_dim = dim;
+    if (!px || dim == 0u) return NULL;
+    if (out_w) *out_w = dim;
+    if (out_h) *out_h = dim;
+    if (out_full) *out_full = true;
+    return px;
+}
 void ui_win_icon_atlas_evict_default(UiWinIconAtlas *a, const uint8_t *key, uint32_t key_len) {
     (void)a; (void)key; (void)key_len;
 }
@@ -69,9 +91,11 @@ void ui_win_on_appearance_change_default(uint64_t host) { (void)host; }
 #pragma comment(linker, "/alternatename:blood_win_icon_provider_present=ui_win_icon_provider_present_default")
 #pragma comment(linker, "/alternatename:blood_win_icon_atlas_create=ui_win_icon_atlas_create_default")
 #pragma comment(linker, "/alternatename:blood_win_icon_atlas_destroy=ui_win_icon_atlas_destroy_default")
+#pragma comment(linker, "/alternatename:blood_win_icon_atlas_set_async=ui_win_icon_atlas_set_async_default")
 #pragma comment(linker, "/alternatename:blood_win_icon_atlas_begin_frame=ui_win_icon_atlas_begin_frame_default")
 #pragma comment(linker, "/alternatename:blood_win_icon_atlas_lookup=ui_win_icon_atlas_lookup_default")
 #pragma comment(linker, "/alternatename:blood_win_icon_atlas_take_dirty=ui_win_icon_atlas_take_dirty_default")
+#pragma comment(linker, "/alternatename:blood_win_icon_atlas_take_dirty_rect=ui_win_icon_atlas_take_dirty_rect_default")
 #pragma comment(linker, "/alternatename:blood_win_icon_atlas_evict=ui_win_icon_atlas_evict_default")
 #pragma comment(linker, "/alternatename:blood_win_on_appearance_change=ui_win_on_appearance_change_default")
 
@@ -5115,6 +5139,7 @@ static void win_lower_icons_atlas(
         s->icon_atlas_uploaded = false;
         if (!s->icon_atlas) return;
     }
+    blood_win_icon_atlas_set_async(s->icon_atlas, s->self_handle, !s->headless && s->self_handle != 0uLL);
     blood_win_icon_atlas_begin_frame(s->icon_atlas);
     float sc = effective_scale(s);
     if (!(sc > 0.25f && isfinite(sc))) sc = 1.0f;
@@ -5214,17 +5239,29 @@ static void win_lower_icons_atlas(
         };
     }
 
-    uint64_t dev_gen = ui_gpu_device_removed_count(s->gpu);
-    bool force_upload = !s->icon_atlas_uploaded || (dev_gen != s->icon_atlas_dev_gen);
-    uint32_t dim = 0u;
-    const uint8_t *px = blood_win_icon_atlas_take_dirty(s->icon_atlas, force_upload && img_out > 0u, &dim);
-    if (px && dim > 0u) {
-        if (ui_gpu_upload_external_pixels(
-                s->gpu, UI_WIN_ICON_ATLAS_SLOT, px,
-                (uint64_t)dim * (uint64_t)dim * 4uLL,
-                dim, dim, dim * 4u, PixelOrder_Rgba8)) {
-            s->icon_atlas_uploaded = true;
-            s->icon_atlas_dev_gen = dev_gen;
+    if (img_out > 0u) {
+        uint64_t dev_gen = ui_gpu_device_removed_count(s->gpu);
+        bool force_upload = !s->icon_atlas_uploaded || (dev_gen != s->icon_atlas_dev_gen);
+        uint32_t dim = 0u, dx = 0u, dy = 0u, dw = 0u, dh = 0u;
+        bool full = false;
+        const uint8_t *px = blood_win_icon_atlas_take_dirty_rect(
+            s->icon_atlas, force_upload, &dim, &dx, &dy, &dw, &dh, &full);
+        if (px && dim > 0u && dw > 0u && dh > 0u) {
+            uint32_t rx = (force_upload || full) ? 0u : dx;
+            uint32_t ry = (force_upload || full) ? 0u : dy;
+            uint32_t rw = (force_upload || full) ? dim : dw;
+            uint32_t rh = (force_upload || full) ? dim : dh;
+            if (ui_gpu_upload_external_pixels_rect(
+                    s->gpu, UI_WIN_ICON_ATLAS_SLOT, px,
+                    (uint64_t)dim * (uint64_t)dim * 4uLL,
+                    dim, dim, dim * 4u, PixelOrder_Rgba8,
+                    rx, ry, rw, rh)) {
+                s->icon_atlas_uploaded = true;
+                s->icon_atlas_dev_gen = dev_gen;
+            } else {
+                // Force a full re-upload on the next frame so the consumed dirty rect is not lost.
+                s->icon_atlas_uploaded = false;
+            }
         }
     }
 
