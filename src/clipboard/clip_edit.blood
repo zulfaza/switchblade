@@ -8,19 +8,21 @@ priv const CLIP_EDIT_RECT: ui.Rect = ui.Rect { x: 24.0, y: 66.0, w: PANEL_W - 48
 
 /// Why a new text for a clip was refused.
 @derive(Eq, Copy)
-pub enum ClipEditRefusal { Gone, Blank, TooLong, Ignored, Duplicate }
+pub enum ClipEditRefusal { Gone, Blank, TooLong, NoRoom, Ignored, Duplicate }
 
 priv fn ClipEditRefusal.note(r: ClipEditRefusal) -> str {
     match r {
         ClipEditRefusal.Gone => "This entry changed or is gone. Close the editor and try again."
         ClipEditRefusal.Blank => "The entry needs some text"
         ClipEditRefusal.TooLong => "The text is too long"
+        ClipEditRefusal.NoRoom => "History is full. This longer text would remove other entries."
         ClipEditRefusal.Ignored => "An ignore rule stops history from keeping this text"
         ClipEditRefusal.Duplicate => "Another entry already has this text"
     }
 }
 
 /// Give text clip `id`, which held `before`, the text `text`. Its RTF and HTML go, as they show the old text.
+/// A text that would push other entries out of the history is refused.
 pub fn ClipboardHistory.edit_text(mut h: ClipboardHistory, id: ClipId, before: str, text: str) -> Option<ClipEditRefusal> {
     let ix = clip_find_id(h.items, id) ?? return .Some(ClipEditRefusal.Gone)
     let old = h.items[ix].clone()
@@ -33,9 +35,11 @@ pub fn ClipboardHistory.edit_text(mut h: ClipboardHistory, id: ClipId, before: s
     next.pinned = old.pinned
     next.src_bundle = old.src_bundle.clone()
     next.src_name = old.src_name.clone()
-    h.items[ix] = next
-    clip_queue_entry_files(mut h.evicted_image_paths, old)
-    let _ = ClipboardHistory.enforce_limits(mut h)
+    let after = h.clone()
+    after.items[ix] = next
+    clip_queue_entry_files(mut after.evicted_image_paths, old)
+    if ClipboardHistory.enforce_limits(mut after) > 0 { return .Some(ClipEditRefusal.NoRoom) }
+    h = after
     .None
 }
 
@@ -58,21 +62,37 @@ priv fn app_clip_edit(mut st: LauncherState, ci: u64, now_ns: u64) {
     }
 }
 
-/// Save the editor's text to clip `id`; a refusal keeps the draft and says why.
+/// Forget a draft whose clip is gone or no longer holds the text it started from.
+priv fn app_clip_edit_drop_stale(mut st: LauncherState) {
+    let subject = st.overlay.snip_ed.subject.clone()
+    if subject is SnipEdSubject.Clip { id, before, .. } {
+        let held = clip_find_id(st.clipboard.items, id) is .Some(ix) && st.clipboard.items[ix].text == before
+        if !held { app_snip_editor_reset(mut st) }
+    }
+}
+
+/// Save the editor's text to clip `id`; a refusal or a failed save keeps the draft and says why.
 priv fn app_clip_edit_commit(mut st: LauncherState, id: ClipId, before: str, now_ns: u64) needs { Store, std.sys.Clock } {
     let text = st.overlay.snip_ed.content.text.clone()
-    let refusal = if text != before && clip_should_skip_text(st.overrides, text) { Option<ClipEditRefusal>.Some(ClipEditRefusal.Ignored) }
+    if text == before { return app_snip_editor_close(mut st) }
+    let prev = st.clipboard.clone()
+    let refusal = if clip_should_skip_text(st.overrides, text) { Option<ClipEditRefusal>.Some(ClipEditRefusal.Ignored) }
         else { ClipboardHistory.edit_text(mut st.clipboard, id, before, text) }
     if refusal is .Some(why) {
         st.overlay.snip_ed.note = why.note()
         st.dirty = true
         return ()
     }
-    app_snip_editor_close(mut st)
-    if text != before {
-        app_after_clip_recorded(mut st, .Some(id))
-        app_set_toast(mut st, "Entry saved", now_ns)
+    if !app_save_clipboard(st) {
+        st.clipboard = prev
+        st.overlay.snip_ed.note = CLIP_SAVE_FAILED_TOAST
+        st.dirty = true
+        return ()
     }
+    app_snip_editor_close(mut st)
+    app_unlink_evicted_clip_files(mut st)
+    app_show_clip_change(mut st, .Some(id))
+    app_set_toast(mut st, "Entry saved", now_ns)
 }
 
 priv fn render_clip_editor(mut vs: LauncherViewState, st: LauncherState, rich: bool, clip: ui.Rect) needs { TextMeasure } {

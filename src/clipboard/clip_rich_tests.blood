@@ -107,13 +107,13 @@ test "⌥⇧↵ pastes the selected clip as plain text and ↵ pastes it with it
             assert st.clipboard.paste_stack.len() == 0
             app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 200)
             assert st.overlay.toast == "Pasted clip"
-            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_ALT | MOD_CMD, 300)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_ALT, 300)
             assert st.clipboard.paste_stack.len() == 1
         }
     }
 }
 
-test "⌥↵ pastes behind the open panel and keeps the list, its order and the selection" {
+test "⌥⌘↵ pastes behind the open panel and keeps the list, its order and the selection" {
     provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim } {
         let host = HostHandle { raw: 0 }
         let vs = LauncherViewState.new()
@@ -125,16 +125,35 @@ test "⌥↵ pastes behind the open panel and keeps the list, its order and the 
         app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 100)
         let row = st.selected
         let want = st.clipboard.items[st.input.clip_indices[row]].text.clone()
-        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_ALT, 1_000_000_000)
-        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_ALT, 1_000_000_001)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_ALT | MOD_CMD, 1_000_000_000)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_ALT | MOD_CMD, 1_000_000_001)
         let sent = ClipboardSimControl.writes()
         assert sent.len() == 1 && sent[0].tag == "in-place" && sent[0].value == want
-        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_ALT, 1_000_000_000 + IN_PLACE_SETTLE_NS)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_ALT | MOD_CMD, 1_000_000_000 + IN_PLACE_SETTLE_NS)
         assert ClipboardSimControl.writes().len() == 2
         assert st.visible && st.selected == row && st.clipboard.paste_stack.len() == 0
         assert order.len() == st.clipboard.items.len()
         for i: u64 in 0..order.len() { assert st.clipboard.items[i].id == order[i] }
     } }
+}
+
+test "a click on a clip runs what Return is set to, and a file's preview card opens Quick Look" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = cr_launcher()
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        assert ClipboardHistory.record_files(mut st.clipboard, ["/tmp/demo/plan.pdf"], 900)
+        st.overrides.clip_enter_action = ClipEnterAction.Copy
+        app_refresh_results(mut st, mut vs, host)
+        let row = st.input.clip_indices.find_index(|ix: u64| -> bool { st.clipboard.items[ix].kind is ClipKind.File }) ?? 99
+        st.selected = row
+        let snap = build_ui_snapshot(st, vs)
+        assert snap.elements.any(|el: UiElement| -> bool { el.ref_id == "clip:preview_card" && el.interactive_override == Option<bool>.Some(true) })
+        let r = ui_lv_row_rect(clip_list_viewport(st.input.clip_indices.len()), st.scroll_y, row, SPLIT_ROW_W)
+        app_handle_mouse_down(mut st, mut vs, host, r.x + 20.0, r.y + r.h * 0.5, 0, 100)
+        assert st.overlay.toast == "Copied plan.pdf"
+    }
 }
 
 test "Ask AI About This Clip opens a fresh Ask AI thread with the clip attached as clipboard context" {
@@ -274,7 +293,9 @@ test "a file clip offers plain paths but no transforms, snippet or AI, and no ri
     for k in [RowActionKind.ClipTrim, RowActionKind.SaveClipSnippet, RowActionKind.AskAiAboutClip] {
         assert !acts.any(|a: RowAction| -> bool { a.kind == k })
     }
-    assert !clip_has_rich(e) && clip_ai_context(e) == ""
+    let read = e.clone()
+    read.ocr_text = "words of the file"
+    assert !clip_has_rich(e) && clip_ai_context(read) == ""
 
     let h = cr_history()
     assert ClipboardHistory.record_files(mut h, e.files, 10)
@@ -302,10 +323,14 @@ test "a file clip opens, reveals and copies its path, and a group only reveals a
         st.input.clip_indices = ClipboardHistory.filter_by(st.clipboard, "", ClipFilter.All)
         app_exec_clip_action(mut st, host, RowActionKind.CopyPath, 1_000)
         assert Clipboard.read_context(host) == clip_files_text(group.files)
-        st.clipboard.files_probe = ClipFilesProbe.Ready { id: st.clipboard.items[0].id, states: [ClipFileState.Missing, ClipFileState.File] }
+        ClipboardSimControl.set_missing_files([group.files[0].clone()])
         st.visible = true
         app_exec_clip_action(mut st, host, RowActionKind.RevealInFinder, 2_000)
-        assert st.visible && st.clipboard.files_probe is ClipFilesProbe.Idle
+        app_clip_files_checked(mut st, host, 2_001)
+        assert st.visible && st.overlay.toast == "Some of these files are no longer there"
+        assert st.clipboard.files_probe is ClipFilesProbe.Idle
+        assert clip_files_refusal(one, [ClipFileState.Missing]) == "plan.pdf is no longer there"
+        assert clip_files_refusal(one, [ClipFileState.Unknown]) == "Couldn’t open plan.pdf"
     } }
 }
 
@@ -333,19 +358,28 @@ test "copied files are recorded under the ignore rules, pasted as files, and ref
         ClipboardSimControl.set_missing_files(["/tmp/demo/b.txt"])
         app_clip_files_check_selected(mut st, host)
         assert st.clipboard.files_probe is ClipFilesProbe.Checking { .. }
-        app_clip_files_checked(mut st, host)
+        app_clip_files_checked(mut st, host, 90)
         let states = clip_files_states(st.clipboard, st.clipboard.items[0].id)
         assert states == [ClipFileState.File, ClipFileState.Missing] && clip_missing_label(states) == "1 of 2 missing"
 
-        ClipboardSimControl.set_reject_writes(true)
         app_exec_clip_action(mut st, host, RowActionKind.PasteClip, 100)
+        app_clip_files_checked(mut st, host, 101)
         assert st.visible && st.overlay.toast == "Some of these files are no longer there"
-        assert st.clipboard.files_probe is ClipFilesProbe.Idle
+        assert st.clipboard.files_probe is ClipFilesProbe.Idle && ClipboardSimControl.writes().len() == 0
 
-        ClipboardSimControl.set_reject_writes(false)
+        ClipboardSimControl.set_missing_files([])
+        ClipboardSimControl.set_probe_moved(true)
+        app_exec_clip_action(mut st, host, RowActionKind.PasteClip, 150)
+        app_clip_files_checked(mut st, host, 151)
+        assert st.visible && st.overlay.toast.contains("changed") && ClipboardSimControl.writes().len() == 0
+
+        ClipboardSimControl.set_probe_moved(false)
         app_exec_clip_action(mut st, host, RowActionKind.CopyResult, 200)
+        assert ClipboardSimControl.writes().len() == 0
+        app_clip_files_checked(mut st, host, 201)
         assert st.overlay.toast == "Copied 2 files"
         app_exec_clip_action(mut st, host, RowActionKind.PasteClip, 300)
+        app_clip_files_checked(mut st, host, 301)
         let writes = ClipboardSimControl.writes()
         assert writes[0].tag == "file" && writes[1].tag == "paste_file" && writes[1].value == clip_files_text(group)
         assert !st.visible
@@ -356,7 +390,39 @@ priv fn cr_run_sequence(mut st: LauncherState, mut vs: LauncherViewState, host: 
     let before = ClipboardSimControl.writes().len()
     app_run_system_action(mut st, mut vs, host, SystemAction.PasteSequence, now_ns)
     let sent = ClipboardSimControl.writes()
-    if sent.len() == before { "" } else { sent[sent.len() - 1].value.clone() }
+    if sent.len() == before { return "" }
+    app_paste_dispatched(mut st, host, st.rt.pending_paste.ticket, false, now_ns)
+    sent[sent.len() - 1].value.clone()
+}
+
+test "a sequence moves on only when the paste went out" {
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.clipboard = cr_history()
+        for t in ["two", "one"] { assert ClipboardHistory.record(mut st.clipboard, t, 10) }
+        let sec: u64 = 1_000_000_000
+        app_run_system_action(mut st, mut vs, host, SystemAction.PasteSequence, sec)
+        let ticket = st.rt.pending_paste.ticket
+        assert ticket > 0 && st.rt.paste_sequence is PasteSequence.Idle
+        app_paste_dispatched(mut st, host, -ticket, false, sec + 1)
+        assert st.rt.paste_sequence is PasteSequence.Idle && st.overlay.toast.contains("Couldn’t paste")
+        ClipboardSimControl.set_reject_pastes(true)
+        assert cr_run_sequence(mut st, mut vs, host, 2 * sec) == "one"
+        assert st.rt.paste_sequence is PasteSequence.Idle && st.overlay.toast.contains("Copied clip 1 of 2")
+        ClipboardSimControl.set_reject_pastes(false)
+        assert cr_run_sequence(mut st, mut vs, host, 3 * sec) == "one"
+        assert cr_run_sequence(mut st, mut vs, host, 4 * sec) == "two"
+
+        assert ClipboardHistory.record_files(mut st.clipboard, ["/tmp/demo/gone.txt"], 20)
+        ClipboardSimControl.set_missing_files(["/tmp/demo/gone.txt"])
+        let before = ClipboardSimControl.writes().len()
+        app_run_system_action(mut st, mut vs, host, SystemAction.PasteSequence, 5 * sec)
+        assert ClipboardSimControl.writes().len() == before && app_paste_busy(mut st, 5 * sec + 1)
+        app_clip_files_checked(mut st, host, 5 * sec + 1)
+        assert ClipboardSimControl.writes()[before].value == "one"
+    } }
 }
 
 test "each sequence run pastes the next older clip and a new copy or a pause starts again" {
@@ -385,6 +451,24 @@ test "each sequence run pastes the next older clip and a new copy or a pause sta
     } }
 }
 
+/// The host's reply for `path`, taken over as the answer to the running request.
+priv fn cr_scan(mut h: ClipboardHistory, o: OverrideStore, path: str, text: str) -> bool {
+    h.scan_job = .Some(ClipScanJob { request: 7, path: path.clone() })
+    clip_keep_scan_record(mut h, o, "7\t$text")
+}
+
+test "a text is matched by its request number, whatever the path holds" {
+    let o = OverrideStore.new()
+    let h = cr_history()
+    let path = "/tmp/demo/${std.text.repeat("long", 300)}\ta\nb.png"
+    assert ClipboardHistory.record_image(mut h, path, 10, 10, 1)
+    h.scan_job = .Some(ClipScanJob { request: 3, path: path.clone() })
+    assert !clip_keep_scan_record(mut h, o, "2\tLate") && h.scan_job is .Some
+    assert clip_keep_scan_record(mut h, o, "3\tMeridian") && h.scan_job is .None
+    assert cr_hits(h, "meridian") == 1 && ClipboardHistory.pending_ocr_paths(h).len() == 0
+    assert !clip_keep_scan_record(mut h, o, "3\tAgain")
+}
+
 priv fn cr_hits(h: ClipboardHistory, query: str) -> u64 {
     ClipboardHistory.filter_by(h, query, ClipFilter.All).len()
 }
@@ -397,12 +481,12 @@ test "the text of images is searchable, that of files only when allowed, and tur
     assert ClipboardHistory.record_files(mut h, ["/tmp/demo/a.pdf", "/tmp/demo/b.pdf"], 3)
     assert ClipboardHistory.record_files(mut h, ["/tmp/demo/song.mp3"], 4)
     assert ClipboardHistory.pending_ocr_paths(h) == ["/tmp/demo/shot.png"]
-    assert clip_keep_scan_record(mut h, o, "/tmp/demo/shot.png\tMeridian") && cr_hits(h, "meridian") == 1
-    assert !clip_keep_scan_record(mut h, o, "/tmp/demo/plan.pdf\tQuarterly") && cr_hits(h, "quarterly") == 0
+    assert cr_scan(mut h, o, "/tmp/demo/shot.png", "Meridian") && cr_hits(h, "meridian") == 1
+    assert !cr_scan(mut h, o, "/tmp/demo/plan.pdf", "Quarterly") && cr_hits(h, "quarterly") == 0
 
     assert ClipboardHistory.set_text_scan(mut h, ClipTextScan { images: true, files: true }) == 0
     assert ClipboardHistory.pending_ocr_paths(h) == ["/tmp/demo/plan.pdf"]
-    assert clip_keep_scan_record(mut h, o, "/tmp/demo/plan.pdf\tQuarterly") && cr_hits(h, "quarterly plan.pdf") == 1
+    assert cr_scan(mut h, o, "/tmp/demo/plan.pdf", "Quarterly") && cr_hits(h, "quarterly plan.pdf") == 1
     let back = ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(h))
     assert back.items.len() == 4 && cr_hits(back, "quarterly") == 1 && cr_hits(back, "meridian") == 1
 
@@ -417,7 +501,7 @@ test "text that an ignore rule matches is not kept from an image" {
     o.ignored_patterns = ["*classified*"]
     let h = cr_history()
     assert ClipboardHistory.record_image(mut h, "/tmp/demo/shot.png", 10, 10, 1)
-    assert clip_keep_scan_record(mut h, o, "/tmp/demo/shot.png\tthis is classified")
+    assert cr_scan(mut h, o, "/tmp/demo/shot.png", "this is classified")
     assert h.items[0].ocr_text == "" && ClipboardHistory.pending_ocr_paths(h).len() == 0
 }
 
@@ -450,6 +534,39 @@ test "an edit is refused when the clip changed, or the text is blank, too long o
     assert ClipboardHistory.edit_text(mut h, id, "two", std.text.repeat("a", CLIP_MAX_BYTES + 1)) == Option<ClipEditRefusal>.Some(ClipEditRefusal.TooLong)
     assert ClipboardHistory.edit_text(mut h, id, "two", "one") == Option<ClipEditRefusal>.Some(ClipEditRefusal.Duplicate)
     assert h.items[0].text == "two" && h.items[1].text == "one"
+}
+
+test "an edit that would push other entries out is refused" {
+    let h = cr_history()
+    h.max_bytes = ClipMaxBytes.from_ix(0)
+    let cap = h.max_bytes.cap()
+    assert cap > 0
+    assert ClipboardHistory.record_image_sized(mut h, "/tmp/demo/big.png", 10, 10, cap - 100, 100)
+    assert ClipboardHistory.record(mut h, "short", 200)
+    let id = h.items[0].id
+    assert ClipboardHistory.edit_text(mut h, id, "short", std.text.repeat("a", 200)) == Option<ClipEditRefusal>.Some(ClipEditRefusal.NoRoom)
+    assert h.items.len() == 2 && h.items[0].text == "short"
+    assert ClipboardHistory.edit_text(mut h, id, "short", "shorter") is .None && h.items.len() == 2
+}
+
+test "a hidden panel keeps the edit draft until its entry changes" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = cr_launcher()
+        app_refresh_results(mut st, mut vs, host)
+        let ix = st.input.clip_indices[0]
+        app_handle_key(mut st, mut vs, host, 'e', MOD_CMD, 100)
+        SnippetEditorState.insert_text(mut st.overlay.snip_ed, " draft")
+        let draft = st.overlay.snip_ed.content.text.clone()
+        app_hide(mut st, host)
+        app_summon(mut st, mut vs, host, 200)
+        assert snip_editor_open(st) && st.overlay.snip_ed.content.text == draft
+        app_hide(mut st, host)
+        assert ClipboardHistory.delete(mut st.clipboard, st.clipboard.items[ix].id)
+        app_summon(mut st, mut vs, host, 300)
+        assert !snip_editor_open(st)
+    }
 }
 
 test "⌘E edits the selected text clip in place and keeps the draft when an ignore rule matches" {

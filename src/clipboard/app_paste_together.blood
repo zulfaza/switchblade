@@ -149,16 +149,25 @@ priv fn app_paste_together_open(mut st: LauncherState, format: PasteTogetherForm
     }
 }
 
+/// What a sent paste moves on once its receipt says that it went out.
+@derive(Copy)
+pub enum PasteReceiptUse {
+    WholeStack,
+    StackCard { index: u64 },
+    Sequence { next: PasteSequence },
+}
+
 /// Only a matching dispatch receipt may consume cards. The host never receives queue identifiers.
 @derive(Copy)
 pub struct PendingPaste {
     pub ticket: i32 = 0
     pub started_ns: u64 = 0
     pub revision: u64 = 0
-    pub single: Option<u64> = .None
+    pub then: PasteReceiptUse = PasteReceiptUse.WholeStack
 }
 
 priv fn app_paste_busy(mut st: LauncherState, now_ns: u64) -> bool {
+    if app_clip_files_waiting(st, now_ns) { return true }
     if st.rt.pending_paste.ticket == 0 { return false }
     if now_ns >= st.rt.pending_paste.started_ns && now_ns - st.rt.pending_paste.started_ns > 3_000_000_000 {
         // A dropped host event must not lock the queue. Keep every card and allow another try.
@@ -168,9 +177,9 @@ priv fn app_paste_busy(mut st: LauncherState, now_ns: u64) -> bool {
     true
 }
 
-priv fn app_await_paste(mut st: LauncherState, host: HostHandle, ticket: u64, single: Option<u64>, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    st.rt.pending_paste = PendingPaste { ticket: ticket.to_i32(), started_ns: now_ns, revision: st.clipboard.stack_revision, single }
-    if st.is_live() { app_hide(mut st, host) }
+priv fn app_await_paste(mut st: LauncherState, host: HostHandle, ticket: u64, then: PasteReceiptUse, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.rt.pending_paste = PendingPaste { ticket: ticket.to_i32(), started_ns: now_ns, revision: st.clipboard.stack_revision, then }
+    if st.is_live() && st.visible { app_hide(mut st, host) }
 }
 
 /// Positive means the host sent the paste. The receiving app does not report insertions.
@@ -179,8 +188,15 @@ priv fn app_paste_dispatched(mut st: LauncherState, host: HostHandle, receipt: i
     let _ = app_paste_busy(mut st, now_ns)
     let ticket = st.rt.pending_paste.ticket
     let matched = ticket > 0 && (receipt == ticket || receipt == -ticket)
+    let then = st.rt.pending_paste.then
+    if matched && then is PasteReceiptUse.Sequence { next } {
+        st.rt.pending_paste = PendingPaste {}
+        if partial { return app_say_over_apps(mut st, host, "Partial paste · Check the text before the next run", now_ns) }
+        if receipt < 0 { return app_say_over_apps(mut st, host, "Couldn’t paste · Run again to try the same clip", now_ns) }
+        st.rt.paste_sequence = next
+        return ()
+    }
     let unchanged = matched && st.rt.pending_paste.revision == st.clipboard.stack_revision
-    let single = st.rt.pending_paste.single
     if matched { st.rt.pending_paste = PendingPaste {} }
     // Partial delivery can also happen for a one-off paste or after the queue changed.
     // Warn without acknowledging an unrelated ticket or consuming any cards.
@@ -193,8 +209,8 @@ priv fn app_paste_dispatched(mut st: LauncherState, host: HostHandle, receipt: i
         return app_set_toast(mut st, msg, now_ns)
     }
     if !unchanged { return () }
-    if single is .Some(idx) {
-        let cid = paste_deck_pop_at(mut st.clipboard, idx) ?? return ()
+    if then is PasteReceiptUse.StackCard { index } {
+        let cid = paste_deck_pop_at(mut st.clipboard, index) ?? return ()
         // A new summon may already be displaying results. Do not reorder them or steal selection.
         if !st.visible {
             let _ = ClipboardHistory.promote(mut st.clipboard, cid, now_epoch_s())
@@ -221,7 +237,7 @@ priv fn app_paste_together_apply_outcome(
 ) needs { AppServices, std.sys.Clock } {
     let msg = paste_together_outcome_toast(format, count, outcome)
     match outcome {
-        PasteTogetherOutcome.Pending { ticket } => app_await_paste(mut st, host, ticket, .None, now_ns)
+        PasteTogetherOutcome.Pending { ticket } => app_await_paste(mut st, host, ticket, PasteReceiptUse.WholeStack, now_ns)
         PasteTogetherOutcome.Pasted => {
             clip_stack_clear(mut st.clipboard)
             PasteDeckState.reset_gesture(mut st.overlay.paste_deck)
@@ -376,7 +392,7 @@ priv fn app_stack_paste_next_apply(
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
     match outcome {
-        PasteTogetherOutcome.Pending { ticket } => app_await_paste(mut st, host, ticket, .Some(0), now_ns)
+        PasteTogetherOutcome.Pending { ticket } => app_await_paste(mut st, host, ticket, PasteReceiptUse.StackCard { index: 0 }, now_ns)
         PasteTogetherOutcome.Pasted => {
             if st.clipboard.paste_stack.len() == 0 || st.clipboard.paste_stack[0] != cid { return () }
             if clip_stack_pop_front(mut st.clipboard) is .None { return () }
@@ -406,6 +422,7 @@ priv fn app_exec_deck_action(mut st: LauncherState, host: HostHandle, action: Ro
             } else if st.clipboard.paste_stack.len() > 0 {
                 let nid = st.clipboard.paste_stack[0]
                 if clip_find_id(st.clipboard.items, nid) is .Some(idx) {
+                    if !app_clip_files_ready(mut st, host, idx, ClipFilesStep.StackNext, now_ns) { return true }
                     let entry = st.clipboard.items[idx].clone()
                     let kind = entry.kind
                     let outcome = app_deliver_queued_clip(mut st, host, entry)

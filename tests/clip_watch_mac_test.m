@@ -233,6 +233,12 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
     return 1u;
 }
 
+static void await_files_ready(unsigned count) {
+    CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + 5.0;
+    while (atomic_load(&g_files_ready) < count && CFAbsoluteTimeGetCurrent() < end) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    assert(atomic_load(&g_files_ready) == count);
+}
+
 static void reset_counters(void) {
     g_cc_reads = 0;
     g_content_reads = 0;
@@ -708,20 +714,29 @@ int main(void) {
             d->headless = false;
             assert(switchblade_mac_clipboard_poll_files(7u, out, sizeof(out)) == strlen(a.UTF8String));
 
-            // A group with one missing file is refused whole and leaves the pasteboard alone.
+            // A lone missing file is refused and leaves the pasteboard alone.
             NSInteger cc = g_fake_cc;
-            const char gone[] = "/tmp\0/tmp/switchblade demo/not here";
-            assert(switchblade_mac_write_clipboard_file(7u, (const uint8_t *)gone, sizeof(gone) - 1u) == 0u);
+            const char lone[] = "/tmp/switchblade demo/not here";
+            assert(switchblade_mac_write_clipboard_file(7u, (const uint8_t *)lone, sizeof(lone) - 1u) == 0u);
             assert(g_fake_cc == cc);
 
-            // The check reports a folder and a missing path, tagged with its number.
+            // The check reports a folder, a missing path and one under a file, tagged with its number.
+            const char gone[] = "/tmp\0/tmp/switchblade demo/not here\0/etc/hosts/x";
             uint64_t seq = switchblade_mac_clip_files_probe(7u, (const uint8_t *)gone, sizeof(gone) - 1u);
             assert(seq > 0u);
-            dispatch_sync(clip_files_queue(), ^{});
-            assert(atomic_load(&g_files_ready) == 1u);
+            await_files_ready(1u);
             uint64_t n = switchblade_mac_clip_files_read(7u, out, sizeof(out));
             char rec[32];
-            int rn = snprintf(rec, sizeof(rec), "%llu\tdm", (unsigned long long)seq);
+            int rn = snprintf(rec, sizeof(rec), "%llu\tdmm\ts", (unsigned long long)seq);
+            assert(n == (uint64_t)rn && memcmp(out, rec, (size_t)rn) == 0);
+            assert(switchblade_mac_clip_files_read(7u, out, sizeof(out)) == 0u);
+
+            // The record says when the panel or the summon changed while the check ran.
+            seq = switchblade_mac_clip_files_probe(7u, (const uint8_t *)gone, sizeof(gone) - 1u);
+            d->ax.seq++;
+            await_files_ready(2u);
+            n = switchblade_mac_clip_files_read(7u, out, sizeof(out));
+            rn = snprintf(rec, sizeof(rec), "%llu\tdmm\tc", (unsigned long long)seq);
             assert(n == (uint64_t)rn && memcmp(out, rec, (size_t)rn) == 0);
         }
 
