@@ -1,0 +1,152 @@
+/// Clipboard history from the command line: `clipboard.list`, `clipboard.get`, `clipboard.copy`,
+/// `clipboard.paste`, `clipboard.pin`, `clipboard.unpin`, `clipboard.delete`. All of them need the setting
+/// `clipboard.cli_access`, and none of them knows a clip that `ctl_clip_is_secret` hides.
+namespace switchblade
+
+priv const CTL_CLIP_GATE: str = "the command line may not use the clipboard history: turn on Settings, Clipboard, Allow CLI to Read Clipboard"
+priv const CTL_CLIP_LIST_DEFAULT: u64 = 20
+priv const CTL_CLIP_LIST_MAX: u64 = 200
+priv const CTL_CLIP_TEXT_MAX: u64 = 200_000
+/// The step between two secret scans of one text. It is shorter than one scan, so a key on the border is found.
+priv const CTL_CLIP_SCAN_STEP: u64 = 60_000
+
+@derive(Eq, Copy)
+pub enum ClipOp { List, Get, Copy, Paste, Pin, Unpin, Delete }
+
+priv fn ctl_clip_parse(op: str) -> Option<ClipOp> {
+    match op {
+        "clipboard.list" => .Some(.List)
+        "clipboard.get" => .Some(.Get)
+        "clipboard.copy" => .Some(.Copy)
+        "clipboard.paste" => .Some(.Paste)
+        "clipboard.pin" => .Some(.Pin)
+        "clipboard.unpin" => .Some(.Unpin)
+        "clipboard.delete" => .Some(.Delete)
+        _ => .None
+    }
+}
+
+/// `clip_contains_secret` over the whole text, not only its start.
+priv fn ctl_text_has_secret(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let rest = text[at..text.len()]
+        if clip_contains_secret(rest) { return true }
+        at += clip_utf8_cap(rest, CTL_CLIP_SCAN_STEP)
+    }
+    false
+}
+
+priv fn ctl_clip_text_hidden(o: OverrideStore, text: str) -> bool {
+    ctl_text_has_secret(text) || clip_should_ignore_text(text, o.ignored_patterns)
+}
+
+/// Whether the command line must not know that `e` exists: it holds a secret, matches an ignore rule, or
+/// comes from an ignored app or a password manager. The recording settings do not relax this.
+priv fn ctl_clip_is_secret(o: OverrideStore, e: ClipEntry) -> bool {
+    if clip_should_skip_source(o, e.src_bundle, e.src_name) { return true }
+    let managers = default_clip_ignored_apps()
+    let (bundle, name) = (std.text.lower(e.src_bundle), std.text.lower(e.src_name))
+    for app in managers {
+        let low = std.text.lower(app)
+        if low == bundle || low == name { return true }
+    }
+    ctl_clip_text_hidden(o, e.text) || ctl_clip_text_hidden(o, e.ocr_text) || ctl_clip_text_hidden(o, e.link_meta.title) || ctl_clip_text_hidden(o, e.link_meta.body)
+}
+
+priv fn ctl_clip_kind(k: ClipKind) -> str {
+    match k {
+        .Text => "text"
+        .Link => "link"
+        .Code => "code"
+        .Color => "color"
+        .Image => "image"
+        .File => "file"
+    }
+}
+
+/// The fields that every reply about one clip has, without the braces.
+priv fn ctl_clip_fields(e: ClipEntry) -> str {
+    "\"clip\":${e.id.raw},\"kind\":${jstr(ctl_clip_kind(e.kind))},\"preview\":${jstr(e.preview)},\"source\":${if e.src_name.len() > 0 { jstr(e.src_name) } else { "null" }},\"copied_at_s\":${e.copied_at_s},\"pinned\":${jbool(e.pinned)},\"chars\":${e.char_count},\"lines\":${e.line_count}"
+}
+
+priv fn ctl_clip_list(st: LauncherState, req: std.json.Value) -> str needs { std.sys.Clock } {
+    let limit = std.num.clamp(json_u64(req, "limit", CTL_CLIP_LIST_DEFAULT), 1, CTL_CLIP_LIST_MAX)
+    let items: Vec<str> = []
+    let more = false
+    for i in ClipboardHistory.filter_by_local(st.clipboard, json_trimmed(req, "query"), ClipFilter.All, now_epoch_s(), st.rt.tz_offset_s) {
+        let e = st.clipboard.items[i]
+        if ctl_clip_is_secret(st.overrides, e) { continue }
+        if items.len() >= limit {
+            more = true
+            break ()
+        }
+        items.push("{${ctl_clip_fields(e)}}")
+    }
+    "{\"clips\":[${std.text.join(items, ",")}],\"more\":${jbool(more)}}"
+}
+
+priv fn ctl_clip_get(e: ClipEntry) -> Result<str, str> {
+    if e.text.len() + e.ocr_text.len() > CTL_CLIP_TEXT_MAX { return .Err("clip ${e.id.raw} is too large to print: use copy or paste") }
+    let path = if e.image_path.len() > 0 { jstr(e.image_path) } else { "null" }
+    let text = if e.kind is ClipKind.Image { e.ocr_text } else { e.text }
+    .Ok("{${ctl_clip_fields(e)},\"text\":${jstr(text)},\"image_path\":$path,\"files\":${std.json.encode<Vec<str>>(e.files)}}")
+}
+
+/// Copy or paste clip `at`, and move it to the top as the panel does. The answer is what was done.
+priv fn ctl_clip_use(mut st: LauncherState, host: HostHandle, at: u64, req: std.json.Value, paste: bool, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    if paste && st.is_live() && !host_ax_is_trusted() { return .Err("Switchblade needs Accessibility access to paste: allow it in System Settings, Privacy & Security") }
+    let id = st.clipboard.items[at].id
+    let mark = ctl_message_mark(st)
+    let style = if json_bool(req, "plain", false) { ClipPasteStyle.Plain } else { ClipPasteStyle.Rich }
+    let done = if paste { app_paste_clip(mut st, host, at, style, "clip", now_ns) } else { app_copy_clip(st, host, at) }
+    if !done {
+        app_clip_refused(mut st, at, now_ns)
+        return .Err(ctl_message_since(st, mark))
+    }
+    let message = ctl_message_since(st, mark)
+    if ctl_message_refuses(message) { return .Err(message) }
+    let keep = app_selected_clip_id(st)
+    let _ = ClipboardHistory.promote(mut st.clipboard, id, now_epoch_s())
+    app_after_clip_recorded(mut st, keep)
+    .Ok(if message.len() > 0 { message } else if paste { "Pasted clip" } else { "Copied clip" })
+}
+
+priv fn ctl_clip_pin(mut st: LauncherState, at: u64, on: bool) -> Result<str, str> needs { Store, std.sys.Clock } {
+    let id = st.clipboard.items[at].id
+    if st.clipboard.items[at].pinned != on {
+        let keep = app_selected_clip_id(st)
+        if !app_clip_flip_pin(mut st, id) { return .Err(CLIP_SAVE_FAILED_TOAST) }
+        if st.mode is ViewMode.Clipboard { app_refresh_clip_keep(mut st, keep) }
+        st.dirty = true
+    }
+    .Ok(if on { "Pinned" } else { "Unpinned" })
+}
+
+priv fn ctl_clip_delete(mut st: LauncherState, at: u64, req: std.json.Value) -> Result<str, str> needs { Store, std.sys.Clock } {
+    let id = st.clipboard.items[at].id
+    if !json_bool(req, "confirm", false) { return .Err("delete of clip ${id.raw} needs confirmation: run it again with --confirm (\"confirm\": true)") }
+    let keep = app_selected_clip_id(st)
+    if !app_clip_remove(mut st, id) { return .Err(CLIP_SAVE_FAILED_TOAST) }
+    if st.mode is ViewMode.Clipboard { app_refresh_clip_keep(mut st, keep) }
+    st.dirty = true
+    .Ok("Deleted")
+}
+
+/// The data of the reply to `op`.
+priv fn ctl_clipboard(mut st: LauncherState, host: HostHandle, op: ClipOp, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    if !st.demo && !st.overrides.clip_cli_access { return .Err(CTL_CLIP_GATE) }
+    if op is .List { return .Ok(ctl_clip_list(st, req)) }
+    let raw = json_u64(req, "clip", 0)
+    let at = for i: u64 in 0..st.clipboard.items.len() { if st.clipboard.items[i].id.raw.to_u64() == raw { break i } } else { return .Err("no clip has the number $raw; see: switchblade clipboard list") }
+    if ctl_clip_is_secret(st.overrides, st.clipboard.items[at]) { return .Err("no clip has the number $raw; see: switchblade clipboard list") }
+    let message = match op {
+        .List | .Get => return ctl_clip_get(st.clipboard.items[at])
+        .Copy => ctl_clip_use(mut st, host, at, req, false, now_ns)?
+        .Paste => ctl_clip_use(mut st, host, at, req, true, now_ns)?
+        .Pin => ctl_clip_pin(mut st, at, true)?
+        .Unpin => ctl_clip_pin(mut st, at, false)?
+        .Delete => ctl_clip_delete(mut st, at, req)?
+    }
+    .Ok("{\"clip\":$raw,\"message\":${jstr(message)}}")
+}
