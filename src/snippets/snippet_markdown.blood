@@ -1,0 +1,387 @@
+/// Markdown snippets: the HTML and the plain text that one expanded snippet pastes. Every source line
+/// stays one line of the output. The caret moves back only when that takes as many steps in both.
+/// Inline: `**bold**`, `*italic*`, `~~strike~~`, `` `code` `` and `[text](url)`. Blocks: headings, lists,
+/// quotes, rules and fenced code. Everything else stays as written.
+namespace switchblade
+
+/// Unicode noncharacters, which no real text holds. The first makes the next character plain text and
+/// the second is where `{cursor}` was.
+priv const SNIP_MD_LITERAL: str = "\u{FDD0}"
+priv const SNIP_MD_CARET: str = "\u{FDD1}"
+
+/// Where `{cursor}` was, as byte offsets into `plain` and `steps`.
+@derive(Copy)
+priv struct SnipMdCaret {
+    plain: u64
+    steps: u64
+}
+
+/// The rendered snippet. `steps` is the text that the caret crosses in a rich editor: `plain` without
+/// list markers and link addresses.
+priv struct SnipMdOut {
+    html: std.bytes.Bytes
+    plain: std.bytes.Bytes
+    steps: std.bytes.Bytes
+    caret: Option<SnipMdCaret> = .None
+    open: Vec<SnipMdBlock> = []
+}
+
+/// A container that holds one or more lines.
+@derive(Eq, Copy)
+priv enum SnipMdBlock {
+    Bullets,
+    Numbers { start: u64 },
+    Quote,
+    Fence,
+}
+
+@derive(Copy)
+priv enum SnipMdStyle {
+    Bold,
+    Italic,
+    Strike,
+}
+
+priv enum SnipMdSpan {
+    Styled { style: SnipMdStyle, inner: str, end: u64 },
+    Code { inner: str, end: u64 },
+    Link { inner: str, url: str, end: u64 },
+}
+
+/// `value` as Markdown that renders as exactly `value`.
+priv fn snip_md_literal(value: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(value.len() + 16)
+    for i: u64 in 0..value.len() {
+        if snip_md_punct(value.byte(i)) || std.text.is_ascii_digit(value.byte(i)) { buf.push_str(SNIP_MD_LITERAL) }
+        buf.push_byte(value.byte(i))
+    }
+    bytes_into_str(buf)
+}
+
+/// Render `source`, whose substituted values went through `snip_md_literal`.
+priv fn snip_md_render(source: str) -> SnippetExpanded {
+    let out = SnipMdOut {
+        html: std.bytes.Bytes.with_capacity(source.len() * 2),
+        plain: std.bytes.Bytes.with_capacity(source.len()),
+        steps: std.bytes.Bytes.with_capacity(source.len()),
+    }
+    out.html.push_str("<meta charset=\"utf-8\">")
+    let lines = std.text.split(source, "\n")
+    let written = false
+    for raw in lines {
+        let line = strip_cr(raw)
+        let in_fence = out.open.len() > 0 && out.open[0] == SnipMdBlock.Fence
+        if std.text.trim(line).starts_with("```") {
+            snip_md_blocks(mut out, if in_fence { [] } else { [SnipMdBlock.Fence] })
+            continue
+        }
+        if written {
+            out.plain.push_byte('\n')
+            out.steps.push_byte('\n')
+        }
+        written = true
+        if in_fence {
+            snip_md_text(mut out, line)
+            out.html.push_byte('\n')
+        } else {
+            snip_md_line(mut out, line, lines.len() == 1)
+        }
+    }
+    snip_md_blocks(mut out, [])
+    let caret = out.caret
+    let text = bytes_into_str(out.plain)
+    let steps = bytes_into_str(out.steps)
+    let cursor_back = if caret is .Some(at) { snip_md_same_distance(text[at.plain..text.len()], steps[at.steps..steps.len()]) } else { 0 }
+    SnippetExpanded { text, cursor_back, html: bytes_into_str(out.html) }
+}
+
+/// The caret steps over `plain`, or 0 when a rich editor takes another number of steps over `rich`.
+priv fn snip_md_same_distance(plain: str, rich: str) -> u64 {
+    let n = plain.grapheme_count()
+    if n == rich.grapheme_count() { n } else { 0 }
+}
+
+priv fn snip_md_line(mut out: SnipMdOut, line: str, only: bool) {
+    let lead: u64 = 0
+    while lead < line.len() && line.byte(lead) == ' ' { lead = lead + 1 }
+    let body = line[lead..line.len()]
+    let hashes: u64 = 0
+    while hashes < body.len() && body.byte(hashes) == '#' { hashes = hashes + 1 }
+    if snip_md_list_marker(body) is .Some((block, marker)) {
+        snip_md_blocks(mut out, snip_md_list_path(out.open, lead / 2, block))
+        out.plain.push_str(line[0..lead + marker])
+        out.html.push_str("<li>")
+        snip_md_inline(mut out, body[marker..body.len()])
+        out.html.push_str("</li>")
+    } else if body.starts_with(">") {
+        snip_md_blocks(mut out, [SnipMdBlock.Quote])
+        out.plain.push_str("> ")
+        snip_md_div(mut out, std.text.trim_start(body[1..body.len()]))
+    } else {
+        snip_md_blocks(mut out, [])
+        if hashes >= 1 && hashes <= 6 && hashes < body.len() && body.byte(hashes) == ' ' {
+            out.html.push_str("<h$hashes>")
+            snip_md_inline(mut out, body[hashes + 1..body.len()])
+            out.html.push_str("</h$hashes>")
+        } else if snip_md_is_rule(body) {
+            out.plain.push_str(body)
+            out.html.push_str("<hr>")
+        } else if only {
+            snip_md_inline(mut out, line)
+        } else {
+            snip_md_div(mut out, line)
+        }
+    }
+}
+
+priv fn snip_md_div(mut out: SnipMdOut, line: str) {
+    out.html.push_str("<div>")
+    snip_md_inline(mut out, line)
+    out.html.push_str(if std.text.trim(std.text.replace(line, SNIP_MD_CARET, "")).len() == 0 { "<br></div>" } else { "</div>" })
+}
+
+priv fn snip_md_is_rule(body: str) -> bool {
+    body.len() >= 3 && (body == std.text.repeat("-", body.len()) || body == std.text.repeat("*", body.len()) || body == std.text.repeat("_", body.len()))
+}
+
+/// The list that `body` is an item of, and the length of its marker with the space.
+priv fn snip_md_list_marker(body: str) -> Option<(SnipMdBlock, u64)> {
+    if body.starts_with("- ") || body.starts_with("* ") || body.starts_with("+ ") { return .Some((SnipMdBlock.Bullets, 2)) }
+    let digits: u64 = 0
+    while digits < body.len() && digits < 9 && std.text.is_ascii_digit(body.byte(digits)) { digits = digits + 1 }
+    if digits == 0 || !body[digits..body.len()].starts_with(". ") { return .None }
+    .Some((SnipMdBlock.Numbers { start: std.num.parse_u64(body[0..digits]) ?? 1 }, digits + 2))
+}
+
+/// The containers of a list item `level` deep, which keeps the lists already open around it.
+priv fn snip_md_list_path(open: Vec<SnipMdBlock>, level: u64, block: SnipMdBlock) -> Vec<SnipMdBlock> {
+    let path: Vec<SnipMdBlock> = []
+    for b in open {
+        if path.len() > level || !(b is SnipMdBlock.Bullets || b is SnipMdBlock.Numbers) { break () }
+        path.push(b)
+    }
+    if path.len() > level {
+        let same = match path[level] {
+            SnipMdBlock.Numbers => block is SnipMdBlock.Numbers
+            SnipMdBlock.Bullets => block is SnipMdBlock.Bullets
+            SnipMdBlock.Quote | SnipMdBlock.Fence => false
+        }
+        if !same { path[level] = block }
+    } else {
+        path.push(block)
+    }
+    path
+}
+
+/// Close and open containers until exactly `want` is open.
+priv fn snip_md_blocks(mut out: SnipMdOut, want: Vec<SnipMdBlock>) {
+    let keep: u64 = 0
+    while keep < out.open.len() && keep < want.len() && out.open[keep] == want[keep] { keep = keep + 1 }
+    while out.open.len() > keep {
+        out.html.push_str(match out.open[out.open.len() - 1] {
+            SnipMdBlock.Bullets => "</ul>"
+            SnipMdBlock.Numbers => "</ol>"
+            SnipMdBlock.Quote => "</blockquote>"
+            SnipMdBlock.Fence => "</code></pre>"
+        })
+        let _ = out.open.try_pop()
+    }
+    for k: u64 in keep..want.len() {
+        out.html.push_str(match want[k] {
+            SnipMdBlock.Bullets => "<ul>"
+            SnipMdBlock.Numbers { start } => "<ol start=\"$start\">"
+            SnipMdBlock.Quote => "<blockquote>"
+            SnipMdBlock.Fence => "<pre><code>"
+        })
+        out.open.push(want[k])
+    }
+}
+
+priv fn snip_md_inline(mut out: SnipMdOut, line: str) {
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if snip_md_at(line, i, SNIP_MD_LITERAL) {
+            i = std.num.min(line.len(), i + SNIP_MD_LITERAL.len() + 1)
+        } else if snip_md_escape_at(line, i) {
+            snip_md_text(mut out, line[run..i])
+            run = i + 1
+            i = i + 2
+        } else if snip_md_span_at(line, i) is .Some(span) {
+            snip_md_text(mut out, line[run..i])
+            i = snip_md_span(mut out, span)
+            run = i
+        } else {
+            i = i + 1
+        }
+    }
+    snip_md_text(mut out, line[run..line.len()])
+}
+
+/// Write `span` and return the byte just past it.
+priv fn snip_md_span(mut out: SnipMdOut, span: SnipMdSpan) -> u64 {
+    match span {
+        SnipMdSpan.Styled { style, inner, end } => {
+            let tag = match style {
+                SnipMdStyle.Bold => "strong"
+                SnipMdStyle.Italic => "em"
+                SnipMdStyle.Strike => "s"
+            }
+            out.html.push_str("<$tag>")
+            snip_md_inline(mut out, inner)
+            out.html.push_str("</$tag>")
+            end
+        }
+        SnipMdSpan.Code { inner, end } => {
+            out.html.push_str("<code>")
+            snip_md_text(mut out, inner)
+            out.html.push_str("</code>")
+            end
+        }
+        SnipMdSpan.Link { inner, url, end } => {
+            out.html.push_str("<a href=\"")
+            out.html.push_str(snip_md_html(url))
+            out.html.push_str("\">")
+            snip_md_inline(mut out, inner)
+            out.html.push_str("</a>")
+            out.plain.push_str(" ($url)")
+            end
+        }
+    }
+}
+
+priv fn snip_md_span_at(line: str, i: u64) -> Option<SnipMdSpan> {
+    match line.byte(i) {
+        '`' => {
+            let close = snip_md_close(line, "`", i + 1) ?? return .None
+            if close == i + 1 { return .None }
+            .Some(SnipMdSpan.Code { inner: line[i + 1..close].clone(), end: close + 1 })
+        }
+        '*' | '_' => snip_md_styled(line, i, line[i..i + 1])
+        '~' => if line[i..line.len()].starts_with("~~") { snip_md_styled_with(line, i, "~~", SnipMdStyle.Strike) } else { .None }
+        '[' => snip_md_link(line, i)
+        _ => .None
+    }
+}
+
+priv fn snip_md_styled(line: str, i: u64, mark: str) -> Option<SnipMdSpan> {
+    if i > 0 && mark == "_" && snip_md_word(line.byte(i - 1)) { return .None }
+    let twice = "$mark$mark"
+    if line[i..line.len()].starts_with(twice) { snip_md_styled_with(line, i, twice, SnipMdStyle.Bold) } else { snip_md_styled_with(line, i, mark, SnipMdStyle.Italic) }
+}
+
+/// The text between two `mark`s that touch it: `2 * 3 * 4` and `snake_case` stay as written.
+priv fn snip_md_styled_with(line: str, i: u64, mark: str, style: SnipMdStyle) -> Option<SnipMdSpan> {
+    let from = i + mark.len()
+    if from >= line.len() || line.byte(from) == ' ' { return .None }
+    let close = snip_md_close(line, mark, from) ?? return .None
+    let end = close + mark.len()
+    if close == from || line.byte(close - 1) == ' ' { return .None }
+    if mark.byte(0) == '_' && end < line.len() && snip_md_word(line.byte(end)) { return .None }
+    .Some(SnipMdSpan.Styled { style, inner: line[from..close].clone(), end })
+}
+
+priv fn snip_md_link(line: str, i: u64) -> Option<SnipMdSpan> {
+    let mid = snip_md_bracket(line, i, ']') ?? return .None
+    if mid + 1 >= line.len() || line.byte(mid + 1) != '(' { return .None }
+    let close = snip_md_bracket(line, mid + 1, ')') ?? return .None
+    let url = std.text.trim(snip_md_unmarked(line[mid + 2..close].clone()))
+    let low = std.text.lower(url)
+    let safe = ["https://", "http://", "mailto:", "tel:"].any(|scheme: str| -> bool { low.starts_with(scheme) })
+    if mid == i + 1 || !safe { return .None }
+    .Some(SnipMdSpan.Link { inner: line[i + 1..mid].clone(), url, end: close + 1 })
+}
+
+/// The `close` that pairs with the bracket at `at`. Skips literal characters, escapes and code spans.
+priv fn snip_md_bracket(line: str, at: u64, close: u8) -> Option<u64> {
+    let open = line.byte(at)
+    let depth: u64 = 1
+    let i = at + 1
+    while i < line.len() {
+        if snip_md_at(line, i, SNIP_MD_LITERAL) {
+            i = i + SNIP_MD_LITERAL.len() + 1
+        } else if snip_md_escape_at(line, i) {
+            i = i + 2
+        } else if line.byte(i) == '`' && snip_md_close(line, "`", i + 1) is .Some(end) {
+            i = end + 1
+        } else {
+            if line.byte(i) == open { depth = depth + 1 }
+            if line.byte(i) == close { depth = depth - 1 }
+            if depth == 0 { return .Some(i) }
+            i = i + 1
+        }
+    }
+    .None
+}
+
+/// Where `mark` next closes a span at or after `from`. Skips literal characters, `**` when `mark` is
+/// one star, and the inner star of `***`.
+priv fn snip_md_close(line: str, mark: str, from: u64) -> Option<u64> {
+    let emphasis = mark.byte(0) == '*' || mark.byte(0) == '_' || mark.byte(0) == '~'
+    let i = from
+    while i + mark.len() <= line.len() {
+        let same: u64 = 1
+        while emphasis && line.byte(i) == mark.byte(0) && i + same < line.len() && line.byte(i + same) == mark.byte(0) { same = same + 1 }
+        if snip_md_at(line, i, SNIP_MD_LITERAL) {
+            i = i + SNIP_MD_LITERAL.len() + 1
+        } else if mark != "`" && snip_md_escape_at(line, i) {
+            i = i + 2
+        } else if snip_md_at(line, i, mark) && !(emphasis && mark.len() == 1 && same == 2) {
+            return .Some(if emphasis { i + same - mark.len() } else { i })
+        } else {
+            i = i + same
+        }
+    }
+    .None
+}
+
+/// Write `text` as it is, without its marks, and remember where the caret mark was.
+priv fn snip_md_text(mut out: SnipMdOut, text: str) {
+    let parts = std.text.split(text, SNIP_MD_CARET)
+    for k: u64 in 0..parts.len() {
+        if k > 0 && out.caret is .None { out.caret = .Some(SnipMdCaret { plain: out.plain.len(), steps: out.steps.len() }) }
+        let shown = std.text.replace(parts[k], SNIP_MD_LITERAL, "")
+        out.plain.push_str(shown)
+        out.steps.push_str(shown)
+        out.html.push_str(snip_md_html(shown))
+    }
+}
+
+priv fn snip_md_unmarked(text: str) -> str {
+    std.text.replace(std.text.replace(text, SNIP_MD_LITERAL, ""), SNIP_MD_CARET, "")
+}
+
+priv fn snip_md_html(text: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 16)
+    for i: u64 in 0..text.len() {
+        match text.byte(i) {
+            '&' => buf.push_str("&amp;")
+            '<' => buf.push_str("&lt;")
+            '>' => buf.push_str("&gt;")
+            '"' => buf.push_str("&quot;")
+            _ => buf.push_byte(text.byte(i))
+        }
+    }
+    bytes_into_str(buf)
+}
+
+/// True when `mark` starts at byte `i`, which can be inside a character.
+@budget(max_heap_allocs: 0)
+priv fn snip_md_at(line: str, i: u64, mark: str) -> bool {
+    if i + mark.len() > line.len() { return false }
+    for k: u64 in 0..mark.len() { if line.byte(i + k) != mark.byte(k) { break false } } else { true }
+}
+
+priv fn snip_md_escape_at(line: str, i: u64) -> bool {
+    line.byte(i) == '\\' && i + 1 < line.len() && snip_md_punct(line.byte(i + 1))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snip_md_punct(b: u8) -> bool {
+    b > ' ' && b < 0x7f && !std.text.is_ascii_digit(b) && !std.text.is_ascii_alpha(b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snip_md_word(b: u8) -> bool {
+    b >= 0x80 || std.text.is_ascii_digit(b) || std.text.is_ascii_alpha(b)
+}

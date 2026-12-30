@@ -124,8 +124,16 @@ static CFMachPortRef fake_tap(CGEventTapOptions options, CGEventMask mask, CGEve
 #include "snippets_mac.m"
 
 bool ax_is_password_manager_bundle(NSString *bid) { (void)bid; abort(); }
-void switchblade_desktop_expand_snippet_for_pid(pid_t pid, NSUInteger count, NSString *text, uint64_t back) {
-    (void)pid; (void)count; (void)text; (void)back;
+void switchblade_desktop_expand_snippet_for_pid(pid_t pid, SwitchbladeSnippetPaste paste) {
+    (void)pid; (void)paste;
+    abort();
+}
+
+uint64_t switchblade_mac_on_set_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; abort(); }
+uint64_t blood_ui_hide_to_app(uint64_t host, int32_t pid) { (void)host; (void)pid; abort(); }
+uint64_t switchblade_mac_ai_toast(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ttl_ms) { (void)host; (void)text; (void)len; (void)ttl_ms; abort(); }
+uint64_t switchblade_mac_write_clipboard_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len) {
+    (void)host; (void)text; (void)text_len; (void)rtf; (void)rtf_len; (void)html; (void)html_len;
     abort();
 }
 
@@ -323,6 +331,85 @@ static void check_console_switching(SwitchbladeDesktop *desktop) {
     wakes = 0;
 }
 
+static uint32_t matched_len(const char *typed, bool boundary_before) {
+    static const uint8_t tsv[] = ";hi\thello\n;hiya\tlonger\nsig\tregards\n";
+    NSString *text = @(typed);
+    unichar buf[SNIP_RING_UTF16_CAP];
+    [text getCharacters:buf range:NSMakeRange(0, text.length)];
+    return (uint32_t)snip_match_rule(snip_parse_tsv(tsv, sizeof(tsv) - 1), buf, (uint32_t)text.length, boundary_before).kwLen;
+}
+
+static void check_expansion_rules(void) {
+    assert(matched_len("x;hi", true) == 3 && matched_len(";hiya", true) == 5 && matched_len(";h", true) == 0);
+    assert(matched_len("sig", true) == 3 && matched_len("sig", false) == 0 && matched_len("design", true) == 0);
+    for (const char *c = " .,;:!?)]}/+$"; *c; c++) assert(snip_is_delimiter((unichar)*c));
+    assert(!snip_is_delimiter('a') && !snip_is_delimiter('7') && !snip_is_delimiter(0x00E9) && !snip_is_delimiter('\r') && !snip_is_delimiter('\t'));
+
+    const uint8_t apps[] = "com.example.editor\nterminal";
+    NSSet<NSString *> *excluded = snip_parse_apps(apps, sizeof(apps) - 1);
+    assert(snip_app_is_excluded(excluded, @"com.example.Editor", @"Editor"));
+    assert(snip_app_is_excluded(excluded, @"com.apple.Terminal", @"Terminal"));
+    assert(!snip_app_is_excluded(excluded, @"com.apple.TextEdit", @"TextEdit") && !snip_app_is_excluded(excluded, nil, nil));
+    assert(!snip_app_is_excluded(snip_parse_apps(NULL, 0), @"", nil));
+
+    assert(switchblade_mac_snippets_configure(1, SNIP_TRIGGER_DELIMITER, 0, apps, sizeof(apps) - 1) == 1);
+    assert(g_snip_trigger == SNIP_TRIGGER_DELIMITER && g_snip_delay_ms == SNIP_DELAY_MIN_MS && g_snip_excluded.count == 2);
+    assert(!switchblade_mac_snippets_configure(1, 3, 0, NULL, 0) && !switchblade_mac_snippets_configure(1, 0, SNIP_DELAY_MAX_MS + 1, NULL, 0));
+    assert(g_snip_trigger == SNIP_TRIGGER_DELIMITER);
+
+    SnipInFlight typed = { .active = true, .pid = 7, .kw_len = 3, .delimiter = ' ' };
+    NSData *html = [NSData dataWithBytes:"<b>x</b>" length:8];
+    SwitchbladeSnippetPaste plain = snip_paste(typed, @"x", nil, 2), rich = snip_paste(typed, @"x", html, 2);
+    assert(plain.erase_utf16 == 4 && !plain.keep_next && [plain.text isEqualToString:@"x "] && plain.cursor_back == 3);
+    assert(rich.erase_utf16 == 3 && rich.keep_next && [rich.text isEqualToString:@"x"] && rich.cursor_back == 2);
+    assert(switchblade_mac_snippets_configure(1, SNIP_TRIGGER_DELIMITER_REMOVED, 0, NULL, 0) == 1);
+    rich = snip_paste(typed, @"x", html, 0);
+    assert(rich.erase_utf16 == 4 && !rich.keep_next && snip_paste(typed, @"x", nil, 0).text.length == 1);
+    typed.delimiter = '.';
+    plain = snip_paste(typed, @"x", nil, 0);
+    assert(plain.erase_utf16 == 4 && [plain.text isEqualToString:@"x."] && snip_paste(typed, @"x", html, 0).keep_next);
+    assert(switchblade_mac_snippets_hold(1) == 0 && switchblade_mac_snippets_apply_held(1, apps, 3, NULL, 0, 0) == 0);
+
+    assert(switchblade_mac_snippets_configure(1, SNIP_TRIGGER_TYPED, 250, NULL, 0) == 1 && g_snip_delay_ms == 250 && g_snip_excluded.count == 0);
+}
+
+static bool held_is_touched(NSTimeInterval at, bool on_panel) {
+    SnipHeld held = snip_held_make((SnipInFlight){ .active = true, .pid = 7, .kw_len = 3 });
+    held.panel_shown = 10.0;
+    held.panel_hidden = 20.0;
+    snip_held_note(&held, at, on_panel);
+    return held.touched;
+}
+
+static void check_held_keyword(void) {
+    // Keys and clicks for the panel leave the keyword alone; the ones before, after or beside it do not.
+    assert(!held_is_touched(10.0, true) && !held_is_touched(20.0, true));
+    assert(held_is_touched(9.9, true) && held_is_touched(20.1, true) && held_is_touched(15.0, false));
+    SnipHeld none = { 0 };
+    snip_held_note(&none, 1.0, false);
+    assert(!none.touched);
+
+    // A key during the wait for the focus reaches the target.
+    g_snip_held = snip_held_make((SnipInFlight){ .active = true, .pid = 7, .kw_len = 3 });
+    g_snip_held.phase = SNIP_HELD_PASTING;
+    g_snip_held.panel_shown = 0.0;
+    g_snip_held.panel_hidden = 0.0;
+    switchblade_snippets_on_panel_visible(false);
+    assert(g_snip_held.phase == SNIP_HELD_PASTING && !g_snip_held.touched);
+    CGEventRef key = CGEventCreateKeyboardEvent(NULL, 0, true);
+    CGEventSetTimestamp(key, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    snip_note_held_event(key, false);
+    CFRelease(key);
+    assert(g_snip_held.touched);
+    g_snip_held.phase = SNIP_HELD_PROMPT;
+    switchblade_snippets_on_panel_visible(false);
+    assert(g_snip_held.phase == SNIP_HELD_NONE);
+
+    static const uint8_t tsv[] = ";hi\thello\\nthere\n";
+    NSData *payload = snip_parse_tsv(tsv, sizeof(tsv) - 1)[0].payloadUtf8;
+    assert([payload isEqualToData:[@";hi\nhello\nthere" dataUsingEncoding:NSUTF8StringEncoding]]);
+}
+
 static void drain_main(void) {
     __block bool done = false;
     dispatch_async(dispatch_get_main_queue(), ^{ done = true; });
@@ -419,6 +506,8 @@ int main(void) {
         ax_access_watch(&desktop);
         refresh(false);
         check_posting(false, 0);
+        check_expansion_rules();
+    check_held_keyword();
         check_listeners(&desktop);
         check_console_switching(&desktop);
         check_hyper_quick_summon();
