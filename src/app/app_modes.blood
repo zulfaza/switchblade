@@ -17,6 +17,26 @@ priv fn app_after_clip_used(mut st: LauncherState, cid: ClipId, toast: str, now_
     if toast.len() > 0 { app_set_toast(mut st, toast, now_ns) }
 }
 
+/// Pin or unpin clip `cid` and save; false when the save failed, and then the clip stays as it was.
+priv fn app_clip_flip_pin(mut st: LauncherState, cid: ClipId) -> bool needs { Store } {
+    if !ClipboardHistory.toggle_pin(mut st.clipboard, cid) { return false }
+    if app_save_clipboard(st) { return true }
+    let _ = ClipboardHistory.toggle_pin(mut st.clipboard, cid)
+    false
+}
+
+/// Delete clip `cid` and its files and save; false when the save failed, and then the clip stays.
+priv fn app_clip_remove(mut st: LauncherState, cid: ClipId) -> bool needs { Store } {
+    let prev = st.clipboard.clone()
+    if !ClipboardHistory.delete(mut st.clipboard, cid) { return false }
+    if !app_save_clipboard(st) {
+        st.clipboard = prev
+        return false
+    }
+    app_unlink_evicted_clip_files(mut st)
+    true
+}
+
 /// Toggle pin on the selected Clipboard row and glide the list to its new order.
 priv fn app_toggle_clip_pin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let ci = clip_selected_item_idx(st) ?? return ()
@@ -45,7 +65,7 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
             let unpinned: u64 = 0
             for e in st.clipboard.items { if !e.pinned { unpinned = unpinned + 1 } }
             if unpinned == 0 {
-                app_set_toast(mut st, "No unpinned clips", now_ns)
+                app_refuse(mut st, "No unpinned clips", now_ns)
                 return ()
             }
             let noun = if unpinned == 1 { "clip" } else { "clips" }
@@ -112,7 +132,7 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
                 app_copy_to_clipboard(mut st, host, otxt, "Copied image text", now_ns)
                 host_haptic(host, HapticKind.Alignment)
             } else {
-                app_set_toast(mut st, "No text found in image", now_ns)
+                app_refuse(mut st, "No text found in image", now_ns)
             }
         }
         RowActionKind.OpenUrl => if ckind is ClipKind.Link {
@@ -136,9 +156,7 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
             }
         }
         RowActionKind.PinClip => {
-            if !ClipboardHistory.toggle_pin(mut st.clipboard, cid) { return () }
-            if !app_save_clipboard(st) {
-                let _ = ClipboardHistory.toggle_pin(mut st.clipboard, cid)
+            if !app_clip_flip_pin(mut st, cid) {
                 app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
                 return ()
             }
@@ -148,14 +166,10 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
             app_set_toast(mut st, if now_pin { "Pinned" } else { "Unpinned" }, now_ns)
         }
         RowActionKind.DeleteClip => {
-            let prev = st.clipboard.clone()
-            if !ClipboardHistory.delete(mut st.clipboard, cid) { return () }
-            if !app_save_clipboard(st) {
-                st.clipboard = prev
+            if !app_clip_remove(mut st, cid) {
                 app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
                 return ()
             }
-            app_unlink_evicted_clip_files(mut st)
             app_refresh_clip_keep(mut st, .None)
             let n = st.input.clip_indices.len()
             if n == 0 {
@@ -384,7 +398,7 @@ priv fn app_exec_emoji_action(mut st: LauncherState, host: HostHandle, action: R
 
 priv fn app_snap_camera(mut st: LauncherState, host: HostHandle, snap_mode: CameraSnapMode, now_ns: u64) needs { Devices } {
     if st.demo {
-        app_set_toast(mut st, "Camera disabled in demo", now_ns)
+        app_refuse(mut st, "Camera disabled in demo", now_ns)
     } else if st.live.cam.status is CameraStatus.Live {
         let save_to_disk = snap_mode is CameraSnapMode.SaveAndCopy
         let dir = if save_to_disk { camera_save_dir(st.home, st.platform) } else { "" }
@@ -529,7 +543,7 @@ priv fn app_exec_schedule_action(mut st: LauncherState, mut vs: LauncherViewStat
                 } else if host_open_calendar_app() {
                     app_hide(mut st, host)
                 } else {
-                    app_set_toast(mut st, "Couldn't open calendar", now_ns)
+                    app_refuse(mut st, "Couldn't open calendar", now_ns)
                 }
             }
         }
@@ -557,7 +571,7 @@ priv fn app_exec_schedule_action(mut st: LauncherState, mut vs: LauncherViewStat
             if host_open_calendar_app() {
                 app_hide(mut st, host)
             } else {
-                app_set_toast(mut st, "Couldn't open calendar", now_ns)
+                app_refuse(mut st, "Couldn't open calendar", now_ns)
             }
         }
         _ => ()

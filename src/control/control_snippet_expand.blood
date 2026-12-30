@@ -1,0 +1,54 @@
+/// `snippets.expand`: a snippet with its arguments filled in, as text, on the clipboard or pasted.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum SnippetGoal { Text, Copy, Paste }
+
+/// The value of each field: the given one, else its default.
+priv fn snippet_given_values(fields: Vec<TemplateField>, given: std.json.Value) -> Result<Vec<str>, str> {
+    let known: Vec<str> = [f.name.clone() for f in fields]
+    if given is std.json.Value.Object { keys, .. } {
+        for i: u64 in 0..keys.len() {
+            if !known.contains(keys[i]) { return .Err(if known.len() == 0 { "the snippet has no argument" } else { "the snippet has no argument '${keys[i]}'; it has: ${std.text.join(known, ", ")}" }) }
+        }
+    }
+    let out: Vec<str> = []
+    for f in fields {
+        let value = if json_has(given, f.name) { json_str(given, f.name) } else { tpl_start_value(f) }
+        if f.required && std.text.trim(value).len() == 0 { return .Err("give a value for: ${f.name} (--set '${f.name}=...')") }
+        if f.input is TemplateFieldInput.Choice { options } && !options.contains(value) { return .Err("${f.name} is one of: ${std.text.join(options, ", ")}") }
+        out.push(value)
+    }
+    .Ok(out)
+}
+
+priv fn ctl_snippet_expand(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    if st.redacts_private() { return .Err(PRIVACY_GATE) }
+    let goal = match json_str(req, "to") {
+        "" | "text" => SnippetGoal.Text
+        "copy" => SnippetGoal.Copy
+        "paste" => SnippetGoal.Paste
+        _ => return .Err("to is text, copy or paste")
+    }
+    let id = ctl_find_snippet_by_kw(st.catalog.snippets, json_trimmed(req, "keyword"))?
+    let at = SnippetStore.index_of(st.catalog.snippets, id) ?? return .Err("snippet not found")
+    let s = st.catalog.snippets.items[at].clone()
+    let content = SnippetStore.template(st.catalog.snippets, s)
+    if goal is .Text && st.is_live() && snippet_uses_clipboard(content) { return .Err("${s.name} reads the clipboard: use --copy or --paste") }
+    let fields = tpl_collect_fields(content)
+    let values = snippet_given_values(fields, json_get(req, "values") ?? std.json.Value.Null)?
+    if goal is .Paste && st.is_live() && !host_ax_is_trusted() { return .Err("Switchblade needs Accessibility access to paste: allow it in System Settings, Privacy & Security") }
+    let ctx = app_snippet_global_ctx(mut st, host, content)
+    ctx.output = if goal is .Text { SnippetOutput.Plain } else { snippet_output_on(st.platform, s.meta.output) }
+    let exp = snippet_expand_with_args(content, ctx, fields, values)
+    if exp.text.len() == 0 { return .Err("${s.name} is empty") }
+    if goal is .Text { return .Ok("{\"name\":${jstr(s.name)},\"text\":${jstr(exp.text)},\"message\":null}") }
+    let mark = ctl_message_mark(mut st)
+    if goal is .Copy {
+        app_copy_expanded(mut st, host, exp, "Copied ${s.name}", now_ns)
+    } else {
+        app_paste_back_snippet(mut st, host, exp, s.name, false, now_ns)
+    }
+    let message = ctl_outcome_since(st, mark)?
+    .Ok("{\"name\":${jstr(s.name)},\"text\":null,\"message\":${jstr(if message.len() > 0 { message } else { "Pasted ${s.name}" })}}")
+}

@@ -1,4 +1,4 @@
-/// `ctl run`: run one Root row, and say whether it ran, asked or refused.
+/// Run one Root row for `ctl run` and `ctl actions run`, and read whether an operation ran, asked or refused.
 namespace switchblade
 
 /// Whether the `ctl run` caller already confirmed a command that asks before it runs.
@@ -8,7 +8,15 @@ pub enum CtlConfirm {
     Confirmed,
 }
 
-/// What `ctl run` did with a row.
+/// One row that `ctl run` or `ctl actions run` runs. Without `action` the row runs as ↵ runs it.
+pub struct CtlRootRun {
+    pub row: DisplayRow
+    pub query: str = ""
+    pub confirm: CtlConfirm = .Ask
+    pub action: Option<RowActionKind> = .None
+}
+
+/// What the run of a row did.
 @derive(Eq)
 pub enum CtlRunOutcome {
     Ran,
@@ -17,11 +25,22 @@ pub enum CtlRunOutcome {
     Refused { reason: str },
 }
 
-/// Why the action after toast `generation` did not run, if it says so.
-priv fn app_ctl_refusal(st: LauncherState, generation: u64) -> Option<str> {
-    if !st.overlay.feedback.refused { return .None }
-    if st.overlay.feedback.generation == generation || st.overlay.toast.len() == 0 { return .Some("Switchblade needs Accessibility access") }
-    .Some(st.overlay.toast.clone())
+/// Start to watch what an operation says; pass the result to `ctl_outcome_since`.
+priv fn ctl_message_mark(mut st: LauncherState) -> u64 {
+    st.overlay.feedback.refused = false
+    st.overlay.feedback.generation
+}
+
+/// The footer message since `mark`; "" when there is none.
+priv fn ctl_message_since(st: LauncherState, mark: u64) -> str {
+    if st.overlay.feedback.generation == mark { "" } else { st.overlay.toast.clone() }
+}
+
+/// What the operation since `mark` said, or why it was refused. Only `app_mark_refused` makes a refusal.
+priv fn ctl_outcome_since(st: LauncherState, mark: u64) -> Result<str, str> {
+    let message = ctl_message_since(st, mark)
+    if !st.overlay.feedback.refused { return .Ok(message) }
+    .Err(if message.len() > 0 { message } else { "Switchblade needs Accessibility access" })
 }
 
 /// What running `row` must confirm first, if anything.
@@ -43,11 +62,10 @@ priv fn app_exec_ctl_root_row(
     mut st: LauncherState,
     mut vs: LauncherViewState,
     host: HostHandle,
-    move row: DisplayRow,
-    aff_query: str,
-    confirm: CtlConfirm,
+    move run: CtlRootRun,
     now_ns: u64,
 ) -> CtlRunOutcome needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let CtlRootRun { row, query, confirm, action } = run
     let prev_mode = st.mode
     let prev_scope = st.scope
     let prev_query = st.query.clone()
@@ -59,10 +77,9 @@ priv fn app_exec_ctl_root_row(
     let prev_uri = root_selected_uri(st)
     let prev_scroll_y = st.scroll_y
     let _ = app_clear_system_confirm(mut st)
-    st.overlay.feedback.refused = false
-    let shown = st.overlay.feedback.generation
+    let mark = ctl_message_mark(mut st)
     let is_script = row.kind is DisplayRowKind.Script
-    if root_row_confirm_target(st, row) is .Some(target) {
+    if action is .None && root_row_confirm_target(st, row) is .Some(target) {
         if confirm is CtlConfirm.Ask {
             match target {
                 ConfirmTarget.System { action } => {
@@ -85,7 +102,7 @@ priv fn app_exec_ctl_root_row(
                 }
             }
             LauncherViewState.settle_motion(mut vs)
-            if app_ctl_refusal(st, shown) is .Some(reason) { return .Refused { reason } }
+            if ctl_outcome_since(st, mark) is .Err(reason) { return .Refused { reason } }
             return if is_script || st.overlay.confirm_action is .Some { .NeedsConfirm } else { .Ran }
         }
         app_arm_confirm(mut st, move target, "", now_ns)
@@ -93,17 +110,20 @@ priv fn app_exec_ctl_root_row(
     // `ctl run` resolves `row` from an unstaged Root search, so hide any previously staged
     // argument chip while running it (otherwise a staged quicklink swallows the new keyword).
     let prev_active_arg = std.mem.replace(mut st.input.active_arg, Option<StagedRootArg>.None)
-    let exec_q = if aff_query.len() > 0 { aff_query } else { " " }
+    let exec_q = if query.len() > 0 { query } else { " " }
     st.query = exec_q.clone()
     st.input.query_cursor = exec_q.len()
     st.input.query_anchor = exec_q.len()
     st.input.query_sel_all = false
-    let act = primary_action_for_row(row, false)
+    let act = action ?? primary_action_for_row(row, false)
     st.rows = [row]
     st.selected = 0
     let armed = app_armed_prompt(st)
     app_exec_root_action(mut st, mut vs, host, 0, act, now_ns)
-    let refusal = app_ctl_refusal(st, shown)
+    let asks = action is .Some && app_armed_prompt(st) is .Some
+    if asks && confirm is .Confirmed { app_exec_root_action(mut st, mut vs, host, 0, act, now_ns) }
+    let outcome = ctl_outcome_since(st, mark)
+    if asks && confirm is .Ask { let _ = app_clear_system_confirm(mut st) }
     app_drop_unrenewed_confirm(mut st, armed)
     if st.input.active_arg is .Some {
         st.mode = ViewMode.Root
@@ -129,5 +149,6 @@ priv fn app_exec_ctl_root_row(
     }
     if st.mode != prev_mode { app_clear_root_back(mut st) }
     LauncherViewState.settle_motion(mut vs)
-    if refusal is .Some(reason) { .Refused { reason } } else { .Ran }
+    if outcome is .Err(reason) { return .Refused { reason } }
+    if asks && confirm is .Ask { .NeedsConfirm } else { .Ran }
 }

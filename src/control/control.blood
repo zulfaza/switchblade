@@ -98,6 +98,7 @@ pub enum ControlOp {
     NotesList, NotesSearch, NotesRead, NotesCreate, NotesAppend, NotesWrite, NotesRename, NotesTrash,
     SnippetsList, SnippetsAdd, SnippetsSet, SnippetsRemove, Import, OpenCodeUrl, OpenCodePassword, AiModel,
     ConfigList, ConfigGet, ConfigSet, ConfigReset, ExtReload, ExtRemoved, ExtPrefs, Unknown,
+    Feature(CtlFeature),
 }
 
 /// Map a control request's `op` string onto the verb it names; anything else is `Unknown`.
@@ -124,7 +125,7 @@ priv fn control_parse_op(op: str) -> ControlOp {
         "ai_model" | "ai-model" => ControlOp.AiModel,
         "opencode_url" | "opencode-url" | "opencode.url" => ControlOp.OpenCodeUrl,
         "opencode_password" | "opencode-password" | "opencode.password" => ControlOp.OpenCodePassword,
-        _ => ControlOp.Unknown,
+        _ => if ctl_feature_parse(op) is .Some(feature) { ControlOp.Feature(feature) } else { ControlOp.Unknown },
     }
 }
 
@@ -478,34 +479,14 @@ priv fn ctl_dispatch_live(
             let target = json_trimmed(req, "command")
             let q_target = if target.len() > 0 { target } else { json_trimmed(req, "query") }
             if q_target.len() == 0 { return ctl_err_json("command or query is required") }
-            let low = std.text.lower(q_target)
-            let audio = audio_is_cmd_slug(low) || (st.platform.is_macos() && (low.starts_with("input: ") || low.starts_with("output: ")))
-            if audio && st.platform.is_macos() && st.is_live() {
-                app_audio_reload(mut st)
-                if st.mode is ViewMode.Root {
-                    let keep_uri = root_selected_uri(st)
-                    app_refresh_root_selection(mut st, host, keep_uri)
-                }
+            let (top, aff_q) = match ctl_run_target(mut st, host, q_target, now_ns) {
+                .Ok(hit) => hit
+                .Err(problem) => return ctl_err_json(problem)
             }
-            let resolved: Option<(DisplayRow, str)> = if ctl_find_exact_cmd(st.catalog.cmds, q_target) is .Some((cid, by_slug)) {
-                let c = st.catalog.cmds[cid.raw.to_u64()]
-                let row = row_from_cmd_rc(st.catalog.cmds, cid, OverrideStore.is_pinned(st.overrides, c.slug), RankReceipt {})
-                .Some((row, if by_slug { "" } else { q_target.clone() }))
-            } else if audio {
-                return ctl_err_json("Audio device unavailable")
-            } else if OverrideStore.ext_allows(st.overrides, q_target) && ExtRegistry.find_uri(st.catalog.exts, q_target) is .Some(ecmd) {
-                let row = row_from_ext(ecmd, RowBuildFlags { pinned: OverrideStore.is_pinned(st.overrides, ecmd.uri_key), has_sel: app_script_selection(st).len() > 0 }, RankReceipt {})
-                .Some((row, ""))
-            } else {
-                app_prepare_root_sources(mut st, host, q_target, now_ns)
-                let rows = ctl_live_root_rows(st, q_target, 5, false)
-                if rows.len() == 0 { .None } else { .Some((rows[0].clone(), q_target.clone())) }
-            }
-            let (top, aff_q) = resolved ?? return ctl_err_json("no matching command, app, or quicklink for: $q_target")
             if json_bool(req, "reveal", false) && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
             let snap = top.clone()
             let confirm = if json_bool(req, "confirm", false) { CtlConfirm.Confirmed } else { CtlConfirm.Ask }
-            match app_exec_ctl_root_row(mut st, mut vs, host, top, aff_q, confirm, now_ns) {
+            match app_exec_ctl_root_row(mut st, mut vs, host, CtlRootRun { row: top, query: aff_q, confirm }, now_ns) {
                 .Ran => ctl_run_reply_json(snap, st.visible)
                 .NeedsConfirm => ctl_err_json("${snap.title} needs confirmation: press ↵ in Switchblade, or run it again with --confirm (\"confirm\": true)")
                 .Refused { reason } => ctl_err_json(reason)
@@ -520,7 +501,7 @@ priv fn ctl_dispatch_live(
                 app_set_quicklinks(mut st, host, m.next.clone())
                 let forgot = if m.removed is .Some(key) { app_forget_hotkey(mut st, host, key) } else { true }
                 if !forgot { app_set_toast(mut st, "Couldn’t save shortcuts", now_ns) }
-                if m.renamed is .Some(pair) { app_migrate_quicklink_key(mut st, host, move pair) }
+                if m.renamed is .Some(pair) { app_migrate_item_key(mut st, host, move pair) }
                 app_refresh_catalog_targets(mut st, host, now_ns)
                 if st.mode is ViewMode.Quicklinks { app_refilter_quicklinks(mut st, m.select_kw) }
                 if m.toast_kw.len() > 0 && st.visible { app_set_toast(mut st, "Saved quicklink \"${m.toast_kw}\"", now_ns) }
@@ -586,6 +567,7 @@ priv fn ctl_dispatch_live(
             reply
         }
         ControlOp.ExtReload | ControlOp.ExtRemoved | ControlOp.ExtPrefs => ctl_ext_dispatch_live(mut st, mut vs, host, parsed_op, req, now_ns),
+        ControlOp.Feature(feature) => ctl_feature_live(mut st, mut vs, host, feature, req, now_ns),
         ControlOp.Unknown => ctl_err_json("unknown op: $op_str"),
     }
 }
@@ -743,7 +725,7 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
         ControlOp.Inspect | ControlOp.Screenshot | ControlOp.LogsTail | ControlOp.Quit
             | ControlOp.Show | ControlOp.Hide | ControlOp.Pin | ControlOp.Reload | ControlOp.ReloadShaders | ControlOp.DevSet
             | ControlOp.Mode | ControlOp.Toast | ControlOp.Run | ControlOp.OpenUrl
-            | ControlOp.ExtReload | ControlOp.ExtRemoved | ControlOp.ExtPrefs | ControlOp.Unknown => {
+            | ControlOp.ExtReload | ControlOp.ExtRemoved | ControlOp.ExtPrefs | ControlOp.Feature(_) | ControlOp.Unknown => {
             let app = if std.os.macos() { "Switchblade.app" } else { "Switchblade" }
             ctl_err_json("Switchblade is not running — launch $app or --headless-daemon to run '$op_str'")
         }

@@ -1,0 +1,191 @@
+/// `switchblade emoji|menu|audio|keep-awake|calc|timers ...`.
+namespace switchblade
+
+priv const EMOJI_CLI_USAGE: str = "usage: switchblade emoji <command> [--json]
+  search <query...> [--limit N]         find emoji by name, keyword or meaning
+  copy <emoji|name>                     copy it in its skin tone
+  keywords <emoji|name> [--set WORDS | --clear]
+                                        show or change your own search keywords
+  tone <emoji|name> [--set TONE]        default, none, light, medium-light, medium, medium-dark or dark
+"
+priv const MENU_CLI_USAGE: str = "usage: switchblade menu <command> [--json]
+  list [query...] [--limit N]           menu items of the front app
+  press <path> --confirm [--app NAME]   press one, for example: press 'File > Export' --app Preview
+"
+priv const AUDIO_CLI_USAGE: str = "usage: switchblade audio <command> [--json]
+  list                                  devices, volume and mute
+  output <device>                       set the default output
+  input <device>                        set the default input
+  volume <0-100>
+  mute | unmute
+"
+priv const KEEP_AWAKE_CLI_USAGE: str = "usage: switchblade keep-awake [on|off] [--json]
+"
+priv const CALC_CLI_USAGE: str = "usage: switchblade calc <expression...> [--json]
+       switchblade calc history [query...] [--json]
+  for example: calc 15% of 240, calc 3 miles in km, calc days until 1 March
+"
+priv const TIMERS_CLI_USAGE: str = "usage: switchblade timers <command> [--json]
+  list
+  start <time> [label...]               for example: start 10m tea, start pomodoro
+  pause|resume|reset|remove [number]    the number is optional with one timer
+  add <seconds> [number]
+  clear                                 remove the timers that are done
+"
+
+priv fn cli_tool_usage(word: str) -> str {
+    match word {
+        "emoji" => EMOJI_CLI_USAGE
+        "menu" => MENU_CLI_USAGE
+        "audio" => AUDIO_CLI_USAGE
+        "keep-awake" => KEEP_AWAKE_CLI_USAGE
+        "calc" => CALC_CLI_USAGE
+        _ => TIMERS_CLI_USAGE
+    }
+}
+
+priv fn cli_among(word: str, words: Vec<str>) -> bool { words.contains(word) }
+
+priv fn cli_tools_plan(sub_args: Vec<str>) -> Result<CliPlan, str> {
+    let word = sub_args[0]
+    let verb: str = if sub_args.len() > 1 { sub_args[1].clone() } else { "" }
+    let wrong = "$word: wrong command or argument\n${cli_tool_usage(word)}"
+    if word == "calc" { return cli_calc_plan(sub_args, wrong) }
+    let flags = match "$word $verb" {
+        "emoji search" | "menu list" => CliFlags { values: ["--limit"] }
+        "emoji keywords" => CliFlags { values: ["--set"], switches: ["--clear"] }
+        "emoji tone" => CliFlags { values: ["--set"] }
+        "menu press" => CliFlags { values: ["--app"], switches: ["--confirm"] }
+        _ => CliFlags {}
+    }
+    let w = cli_words(sub_args, if word == "keep-awake" { 1 } else { 2 }, flags)?
+    let rest = std.text.join(w.words, " ")
+    let fields: Vec<(str, str)> = []
+    cli_push_number(mut fields, w, "--limit")?
+    let (op, text): (str, CliText) = match word {
+        "emoji" => {
+            if rest.len() == 0 { return .Err(wrong) }
+            fields.push((if verb == "search" { "query" } else { "emoji" }, jstr(rest)))
+            if cli_value(w, "--set") is .Some(value) { fields.push((if verb == "tone" { "tone" } else { "words" }, jstr(value))) }
+            if cli_on(w, "--clear") { fields.push(("words", "\"\"")) }
+            if !cli_among(verb, ["search", "copy", "keywords", "tone"]) { return .Err(wrong) }
+            ("emoji.$verb", .Emoji)
+        }
+        "menu" => {
+            if verb == "list" { if rest.len() > 0 { fields.push(("query", jstr(rest))) } }
+            else if verb == "press" && rest.len() > 0 { fields.push(("path", jstr(rest))) }
+            else { return .Err(wrong) }
+            if cli_value(w, "--app") is .Some(app) { fields.push(("app", jstr(app))) }
+            if cli_on(w, "--confirm") { fields.push(("confirm", "true")) }
+            ("menu.$verb", if verb == "list" { .MenuItems } else { .Line { text: "pressed $rest" } })
+        }
+        "audio" => cli_audio_plan(verb, rest, mut fields) ?? return .Err(wrong)
+        "keep-awake" => {
+            if !cli_among(rest, ["", "on", "off"]) { return .Err(wrong) }
+            if rest.len() > 0 { fields.push(("on", jbool(rest == "on"))) }
+            ("keep_awake", .KeepAwake)
+        }
+        _ => (cli_timers_plan(verb, w.words, mut fields) ?? return .Err(wrong), .Timers)
+    }
+    .Ok(CliPlan { req: ctl_req_fields(op, fields), json: cli_on(w, "--json"), text })
+}
+
+priv fn cli_calc_plan(sub_args: Vec<str>, wrong: str) -> Result<CliPlan, str> {
+    let history = sub_args.len() > 1 && sub_args[1] == "history"
+    let words: Vec<str> = []
+    let json = false
+    for a in sub_args[(if history { 2 } else { 1 })..sub_args.len()] { if a == "--json" { json = true } else { words.push(a.clone()) } }
+    let text = std.text.join(words, " ")
+    if !history && text.len() == 0 { return .Err(wrong.clone()) }
+    .Ok(CliPlan { req: ctl_req_fields(if history { "calc.history" } else { "calc.eval" }, [(if history { "query" } else { "expression" }, jstr(text))]), json, text: .Calc })
+}
+
+priv fn cli_audio_plan(verb: str, rest: str, mut fields: Vec<(str, str)>) -> Option<(str, CliText)> {
+    let takes = cli_among(verb, ["output", "input", "volume"])
+    if takes != (rest.len() > 0) { return .None }
+    match verb {
+        "list" => .Some(("audio.list", .Audio))
+        "output" | "input" => {
+            fields.push(("direction", jstr(verb)))
+            fields.push(("device", jstr(rest)))
+            .Some(("audio.switch", .Audio))
+        }
+        "volume" => {
+            fields.push(("percent", "${parse_u64(rest) ?? return .None}"))
+            .Some(("audio.volume", .Audio))
+        }
+        "mute" | "unmute" => {
+            fields.push(("on", jbool(verb == "mute")))
+            .Some(("audio.mute", .Audio))
+        }
+        _ => .None
+    }
+}
+
+priv fn cli_timers_plan(verb: str, words: Vec<str>, mut fields: Vec<(str, str)>) -> Option<str> {
+    match verb {
+        "list" => if words.len() == 0 { .Some("timers.list") } else { .None }
+        "start" => {
+            if words.len() == 0 { return .None }
+            fields.push(("text", jstr(std.text.join(words, " "))))
+            .Some("timers.start")
+        }
+        "pause" | "resume" | "reset" | "remove" | "clear" | "add" => {
+            let at: u64 = if verb == "add" { 1 } else { 0 }
+            if words.len() < at || words.len() > at + 1 || (verb == "clear" && words.len() > 0) { return .None }
+            fields.push(("action", jstr(verb)))
+            if verb == "add" { fields.push(("seconds", "${parse_u64(words[0]) ?? return .None}")) }
+            if words.len() > at { fields.push(("timer", "${parse_u64(words[at]) ?? return .None}")) }
+            .Some("timers.act")
+        }
+        _ => .None
+    }
+}
+
+priv fn cli_emoji_row(e: std.json.Value) -> str {
+    let tone = json_str(e, "tone")
+    let own = json_str(e, "keywords")
+    cli_row([json_str(e, "emoji"), json_str(e, "name"), if own.len() > 0 { "keywords: $own" } else { "" }, if tone.len() > 0 && tone != "none" { "tone: $tone" } else { "" }])
+}
+
+priv fn cli_emoji_text(data: std.json.Value) -> str {
+    if json_has(data, "emoji") { return cli_emoji_row(data) }
+    let out = ""
+    for e in json_items(data, "emojis") { out.push(cli_emoji_row(e)) }
+    if out.len() == 0 { "none\n" } else { out }
+}
+
+priv fn cli_menu_text(data: std.json.Value) -> str {
+    let out = "${json_str(data, "app")}\n"
+    let items = json_items(data, "items")
+    for it in items {
+        out.push(cli_row([json_str(it, "path"), json_str(it, "shortcut"), if json_bool(it, "checked", false) { "checked" } else { "" }, if json_bool(it, "enabled", true) { "" } else { "disabled" }]))
+    }
+    let total = json_u64(data, "total", 0)
+    if total > items.len() { out.push("(${items.len()} of $total; use --limit or a query)\n") }
+    out
+}
+
+priv fn cli_audio_text(data: std.json.Value) -> str {
+    let level = if json_has(data, "volume") { json_whole_text(data, "volume") } else { "" }
+    let out = "volume ${if level.len() > 0 { "$level%" } else { "fixed" }}${if json_bool(data, "muted", false) { ", muted" } else { "" }}\n"
+    for d in json_items(data, "devices") {
+        out.push(cli_row([json_str(d, "direction"), json_str(d, "name"), if json_bool(d, "default", false) { "default" } else { "" }]))
+    }
+    out
+}
+
+priv fn cli_calc_text(data: std.json.Value) -> str {
+    if json_has(data, "answer") { return "${json_str(data, "answer")}\n" }
+    let out = ""
+    for it in json_items(data, "history") { out.push(cli_row([json_str(it, "expression"), json_str(it, "answer")])) }
+    if out.len() == 0 { "none\n" } else { out }
+}
+
+priv fn cli_timers_text(data: std.json.Value) -> str {
+    let out = ""
+    for t in json_items(data, "timers") {
+        out.push(cli_row(["${json_u64(t, "id", 0)}", timer_format_clock(json_u64(t, "left_seconds", 0).to_i64()), json_str(t, "state"), json_str(t, "label")]))
+    }
+    if out.len() == 0 { "none\n" } else { out }
+}

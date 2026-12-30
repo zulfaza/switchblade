@@ -1,0 +1,207 @@
+/// Command line for the feature operations: flags, the request, the wait for a result, and text output.
+namespace switchblade
+
+priv const CLI_POLL_FIRST_NS: i64 = 30_000_000
+priv const CLI_POLL_LAST_NS: i64 = 250_000_000
+/// A safety limit over the longest time limit that the app gives one command.
+priv const CLI_POLL_TOTAL_NS: u64 = 150_000_000_000
+/// How long to wait for a list that the app reads in the background.
+priv const CLI_LIST_WAIT_NS: u64 = 6_000_000_000
+
+/// The flags that one command knows. `--json` is always known.
+priv struct CliFlags {
+    values: Vec<str> = []
+    switches: Vec<str> = []
+}
+
+priv struct CliWords {
+    words: Vec<str> = []
+    values: Vec<(str, str)> = []
+    switches: Vec<str> = []
+}
+
+/// How the reply looks without `--json`.
+@derive(Eq)
+priv enum CliText {
+    ExtCall,
+    ExtStatus,
+    ExtMenuBar,
+    Actions,
+    Bindings,
+    Windows,
+    Emoji,
+    MenuItems,
+    Audio,
+    KeepAwake,
+    Calc,
+    Timers,
+    Snippet,
+    Clips,
+    Clip,
+    /// What an operation said, or `text` when it said nothing.
+    Done { text: str },
+    /// One short line for the user.
+    Line { text: str },
+}
+
+/// One request that a command line asks for.
+@derive(Eq)
+priv struct CliPlan {
+    req: str
+    json: bool
+    text: CliText
+}
+
+/// Split `args` from `start` into words and known flags. `--` ends the flags.
+priv fn cli_words(args: Vec<str>, start: u64, flags: CliFlags) -> Result<CliWords, str> {
+    let out = CliWords {}
+    let i = start
+    let open = true
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if !open || !a.starts_with("--") {
+            out.words.push(a.clone())
+        } else if a == "--" {
+            open = false
+        } else if a == "--json" || flags.switches.contains(a) {
+            out.switches.push(a.clone())
+        } else if flags.values.contains(a) {
+            if i >= args.len() { return .Err("$a needs a value") }
+            out.values.push((a.clone(), args[i].clone()))
+            i += 1
+        } else {
+            return .Err("unknown flag '$a'")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn cli_value(w: CliWords, flag: str) -> Option<str> {
+    for (name, value) in w.values { if name == flag { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn cli_on(w: CliWords, flag: str) -> bool { w.switches.contains(flag) }
+
+/// Encode a control request from its fields; each value is already JSON.
+priv fn ctl_req_fields(op: str, fields: Vec<(str, str)>) -> str {
+    let out = "{\"op\":${jstr(op)}"
+    for (name, value) in fields { out.push(",${jstr(name)}:$value") }
+    "$out}"
+}
+
+/// Add a number flag to `fields`.
+priv fn cli_push_number(mut fields: Vec<(str, str)>, w: CliWords, flag: str) -> Result<(), str> {
+    let raw = cli_value(w, flag) ?? return .Ok(())
+    let n = parse_u64(raw) ?? return .Err("$flag needs a whole number")
+    fields.push((flag[2..flag.len()].clone(), "$n"))
+    .Ok(())
+}
+
+/// Send `req` and, while an extension command still runs, ask for its state until it settles.
+priv fn ctl_send_settled(home: str, sock: str, req: str) -> str needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let resp = ctl_send_to_or_offline(home, sock, req)
+    let asked = json_parse(req) ?? std.json.Value.Null
+    let started = std.sys.Clock.now()
+    let pause = CLI_POLL_FIRST_NS
+    while ctl_reply_loads(resp) {
+        if std.sys.Clock.now() - started > CLI_LIST_WAIT_NS { return ctl_err_json("Switchblade did not read the list in time; try again") }
+        std.sys.Clock.sleep(std.time.Duration { ns: pause })
+        pause = std.num.min(pause * 3 / 2, CLI_POLL_LAST_NS)
+        resp = ctl_send_to_or_offline(home, sock, req)
+    }
+    while std.sys.Clock.now() - started < CLI_POLL_TOTAL_NS {
+        let session = ctl_running_session(resp) ?? break ()
+        std.sys.Clock.sleep(std.time.Duration { ns: pause })
+        pause = std.num.min(pause * 3 / 2, CLI_POLL_LAST_NS)
+        let page: Vec<(str, str)> = [("session", "$session")]
+        for name in ["offset", "limit"] { if json_has(asked, name) { page.push((name.clone(), "${json_u64(asked, name, 0)}")) } }
+        resp = ctl_send_to_or_offline(home, sock, ctl_req_fields("ext.view", page))
+    }
+    resp
+}
+
+/// Whether the app still reads what the request needs. The request did nothing yet, so it can go again.
+priv fn ctl_reply_loads(resp: str) -> bool {
+    let data = json_get(json_parse(resp) ?? return false, "data") ?? return false
+    json_str(data, "state") == "loading"
+}
+
+/// The session of a reply that says a command still runs.
+priv fn ctl_running_session(resp: str) -> Option<u64> {
+    let data = json_get(json_parse(resp) ?? return .None, "data") ?? return .None
+    if json_str(data, "state") != "running" || !json_has(data, "session") { return .None }
+    .Some(json_u64(data, "session", 0))
+}
+
+/// One line of the non-empty `cells`, split by tabs. A cell keeps one line.
+priv fn cli_row(cells: Vec<str>) -> str {
+    let shown: Vec<str> = [std.text.replace(std.text.replace(c, "\n", " "), "\t", " ") for c in cells if c.len() > 0]
+    "${std.text.join(shown, "\t")}\n"
+}
+
+priv fn cli_reply_text(shape: CliText, data: std.json.Value) -> str {
+    match shape {
+        .Line { text } => "$text\n"
+        .ExtCall => cli_ext_call_text(data)
+        .ExtStatus => cli_ext_status_text(data)
+        .ExtMenuBar => cli_ext_menu_bar_text(data)
+        .Actions => cli_actions_text(data)
+        .Bindings => cli_bindings_text(data)
+        .Windows => cli_windows_text(data)
+        .Emoji => cli_emoji_text(data)
+        .MenuItems => cli_menu_text(data)
+        .Audio => cli_audio_text(data)
+        .KeepAwake => if json_bool(data, "keep_awake", false) { "on\n" } else { "off\n" }
+        .Calc => cli_calc_text(data)
+        .Timers => cli_timers_text(data)
+        .Snippet => "${json_str(data, "text")}\n"
+        .Clips => cli_clips_text(data)
+        .Clip => cli_clip_text(data)
+        .Done { text } => if json_str(data, "message").len() > 0 { "${json_str(data, "message")}\n" } else { "$text\n" }
+    }
+}
+
+priv fn cli_run_plan(home: str, sock: str, plan: CliPlan) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let resp = ctl_send_settled(home, sock, plan.req)
+    let ok = ctl_response_is_ok(resp)
+    let reply = json_parse(resp) ?? std.json.Value.Null
+    let data = json_get(reply, "data") ?? std.json.Value.Null
+    if ok {
+        let _ = std.os.print(if plan.json { "$resp\n" } else { cli_reply_text(plan.text, data) }) ?? ()
+        return 0
+    }
+    if plan.json {
+        let _ = std.os.eprint("$resp\n") ?? ()
+        return 1
+    }
+    let _ = std.os.eprint("switchblade: ${json_str(reply, "error")}\n") ?? ()
+    if !(data is std.json.Value.Null) { let _ = std.os.eprint(cli_reply_text(plan.text, data)) ?? () }
+    1
+}
+
+priv fn cli_feature_plan(sub_args: Vec<str>) -> Option<Result<CliPlan, str>> needs { ControlSocket } {
+    match sub_args[0] {
+        "ext" | "extensions" => cli_ext_plan(sub_args)
+        "actions" => .Some(cli_actions_plan(sub_args))
+        "hotkeys" | "aliases" | "favorites" | "hidden" => .Some(cli_bindings_plan(sub_args))
+        "snippets" => if sub_args.len() > 1 && sub_args[1] == "expand" { .Some(cli_snippet_expand_plan(sub_args)) } else { .None }
+        "windows" => .Some(cli_windows_plan(sub_args))
+        "clipboard" => .Some(cli_clipboard_plan(sub_args))
+        "emoji" | "menu" | "audio" | "keep-awake" | "calc" | "timers" => .Some(cli_tools_plan(sub_args))
+        _ => .None
+    }
+}
+
+/// Run `sub_args` when it is a feature command; `.None` when another handler owns it.
+priv fn cli_feature_exec(sub_args: Vec<str>, home: str, sock: str) -> Option<u8> needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let planned = cli_feature_plan(sub_args) ?? return .None
+    match planned {
+        .Ok(plan) => .Some(cli_run_plan(home, sock, plan))
+        .Err(problem) => {
+            let _ = std.os.eprint("switchblade: $problem\n") ?? ()
+            .Some(2)
+        }
+    }
+}

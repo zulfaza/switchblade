@@ -1,0 +1,55 @@
+/// `switchblade clipboard ...`.
+namespace switchblade
+
+priv const CLIPBOARD_CLI_USAGE: str = "usage: switchblade clipboard <command> [--json]
+  list [--limit N]                      clips and their numbers, pinned first, then newest first
+  search <query...> [--limit N]         words, from:App, today, yesterday, type:link|code|image|file|color|text
+  get <clip>                            print its text
+  copy <clip>                           put it on the clipboard again
+  paste <clip> [--plain]                paste it into the front app
+  pin <clip> | unpin <clip>
+  delete <clip> --confirm
+
+Turn it on first: Settings, Clipboard, Allow CLI to Read Clipboard. Secrets and clips from password
+managers never show. The number of a clip is good until Switchblade restarts.
+"
+
+priv fn cli_clipboard_plan(sub_args: Vec<str>) -> Result<CliPlan, str> {
+    let verb: str = if sub_args.len() > 1 { sub_args[1].clone() } else { "" }
+    let wrong = "clipboard: wrong command or argument\n$CLIPBOARD_CLI_USAGE"
+    let flags = match verb {
+        "list" | "search" => CliFlags { values: ["--limit"] }
+        "paste" => CliFlags { switches: ["--plain"] }
+        "delete" => CliFlags { switches: ["--confirm"] }
+        _ => CliFlags {}
+    }
+    let w = cli_words(sub_args, 2, flags)?
+    let json = cli_on(w, "--json")
+    let fields: Vec<(str, str)> = []
+    if verb == "list" || verb == "search" {
+        if (verb == "search") != (w.words.len() > 0) { return .Err(wrong) }
+        if verb == "search" { fields.push(("query", jstr(std.text.join(w.words, " ")))) }
+        cli_push_number(mut fields, w, "--limit")?
+        return .Ok(CliPlan { req: ctl_req_fields("clipboard.list", fields), json, text: .Clips })
+    }
+    if w.words.len() != 1 || !cli_among(verb, ["get", "copy", "paste", "pin", "unpin", "delete"]) { return .Err(wrong) }
+    fields.push(("clip", "${parse_u64(w.words[0]) ?? return .Err("'${w.words[0]}' is not a clip number; see: switchblade clipboard list")}"))
+    for flag in ["--plain", "--confirm"] { if cli_on(w, flag) { fields.push((flag[2..flag.len()].clone(), "true")) } }
+    .Ok(CliPlan { req: ctl_req_fields("clipboard.$verb", fields), json, text: if verb == "get" { .Clip } else { .Done { text: verb } } })
+}
+
+priv fn cli_clips_text(data: std.json.Value) -> str {
+    let out = ""
+    for c in json_items(data, "clips") {
+        out.push(cli_row(["${json_u64(c, "clip", 0)}", json_str(c, "kind"), json_str(c, "source"), if json_bool(c, "pinned", false) { "pinned" } else { "" }, json_str(c, "preview")]))
+    }
+    if out.len() == 0 { return "none\n" }
+    if json_bool(data, "more", false) { out.push("(there are more; use --limit or a query)\n") }
+    out
+}
+
+/// The text of a clip; the file of an image that has no text.
+priv fn cli_clip_text(data: std.json.Value) -> str {
+    let text = json_str(data, "text")
+    "${if text.len() > 0 { text } else { json_str(data, "image_path") }}\n"
+}

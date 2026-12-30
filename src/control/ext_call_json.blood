@@ -1,0 +1,202 @@
+/// JSON of an extension call: its state, what it did, and its view.
+namespace switchblade
+
+/// A reply over the 256 KiB limit of the control socket would arrive cut, so each part has a limit.
+priv const EXT_CALL_ROWS_DEFAULT: u64 = 50
+priv const EXT_CALL_ROWS_MAX: u64 = 200
+priv const EXT_CALL_ROWS_BYTES: u64 = 120_000
+priv const EXT_CALL_TEXT_BYTES: u64 = 60_000
+priv const EXT_CALL_NOTE_BYTES: u64 = 4_000
+
+/// The rows that a reply shows.
+@derive(Copy)
+priv struct ExtCallPage {
+    offset: u64 = 0
+    limit: u64 = EXT_CALL_ROWS_DEFAULT
+}
+
+priv struct ExtCallRowJson {
+    id: str
+    title: str
+    subtitle: str
+    accessory: str = ""
+    section: str = ""
+    detail: str = ""
+    actions: Vec<plugin.Action>
+}
+
+priv fn ext_call_page(req: std.json.Value) -> ExtCallPage {
+    let limit = json_u64(req, "limit", EXT_CALL_ROWS_DEFAULT)
+    ExtCallPage { offset: json_u64(req, "offset", 0), limit: std.num.clamp(limit, 1, EXT_CALL_ROWS_MAX) }
+}
+
+priv fn ext_call_cut(s: str, max: u64) -> str {
+    if s.len() <= max { s.clone() } else { "${s[0..utf8_floor(s, max)]}…" }
+}
+
+priv fn ext_call_json_list(parts: Vec<str>) -> str {
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn ext_call_action_json(a: plugin.Action) -> str {
+    "{\"id\":${jstr(a.id)},\"title\":${jstr(a.title)},\"confirm\":${jbool(a.destructive || a.confirm.len() > 0)}}"
+}
+
+priv fn ext_call_actions_json(actions: Vec<plugin.Action>) -> str {
+    ext_call_json_list([ext_call_action_json(a) for a in actions])
+}
+
+priv fn ext_call_row_json(row: ExtCallRowJson) -> str {
+    let out = "{\"id\":${jstr(row.id)},\"title\":${jstr(row.title)},\"subtitle\":${jstr(row.subtitle)}"
+    if row.accessory.len() > 0 { out.push(",\"accessory\":${jstr(row.accessory)}") }
+    if row.section.len() > 0 { out.push(",\"section\":${jstr(row.section)}") }
+    if row.detail.len() > 0 { out.push(",\"detail\":${jstr(ext_call_cut(row.detail, EXT_CALL_NOTE_BYTES))}") }
+    "$out,\"actions\":${ext_call_actions_json(row.actions)}}"
+}
+
+priv fn ext_call_list_rows(items: Vec<plugin.ListItem>, section: str) -> Vec<ExtCallRowJson> {
+    [ExtCallRowJson {
+        id: it.id.clone(), title: it.title.clone(), subtitle: it.subtitle.clone(), accessory: it.accessory.clone(),
+        section: section.clone(), detail: it.detail_md.clone(), actions: it.actions.clone(),
+    } for it in items]
+}
+
+/// `"total":…,"offset":…,"more":…,"rows":[…]` for the page of `rows`.
+priv fn ext_call_rows_json(rows: Vec<ExtCallRowJson>, page: ExtCallPage) -> str {
+    let shown: Vec<str> = []
+    let bytes: u64 = 0
+    let at = std.num.min(page.offset, rows.len())
+    while at < rows.len() && shown.len() < page.limit {
+        let one = ext_call_row_json(rows[at])
+        if bytes + one.len() > EXT_CALL_ROWS_BYTES && shown.len() > 0 { break () }
+        bytes += one.len()
+        shown.push(one)
+        at += 1
+    }
+    "\"total\":${rows.len()},\"offset\":${page.offset},\"more\":${jbool(at < rows.len())},\"rows\":${ext_call_json_list(shown)}"
+}
+
+priv fn ext_call_empty_text(empty: Option<plugin.EmptyState>) -> str {
+    match empty {
+        .Some(e) => if e.message.len() > 0 { "${e.title}: ${e.message}" } else { e.title.clone() }
+        .None => ""
+    }
+}
+
+priv fn ext_call_field_json(f: plugin.FormField) -> str {
+    match f {
+        .Text { id, label, value, error, .. } => "{\"id\":${jstr(id)},\"type\":\"text\",\"label\":${jstr(label)},\"value\":${jstr(value)},\"error\":${jstr(error)}}"
+        .TextArea { id, label, value, error, .. } => "{\"id\":${jstr(id)},\"type\":\"textarea\",\"label\":${jstr(label)},\"value\":${jstr(value)},\"error\":${jstr(error)}}"
+        .Secret { id, label, error, .. } => "{\"id\":${jstr(id)},\"type\":\"secret\",\"label\":${jstr(label)},\"value\":null,\"error\":${jstr(error)}}"
+        .Checkbox { id, label, value, error } => "{\"id\":${jstr(id)},\"type\":\"checkbox\",\"label\":${jstr(label)},\"value\":${jbool(value)},\"error\":${jstr(error)}}"
+        .Dropdown { id, label, options, value, error } => {
+            let choices: Vec<str> = ["{\"value\":${jstr(o.value)},\"label\":${jstr(o.label)}}" for o in options]
+            "{\"id\":${jstr(id)},\"type\":\"dropdown\",\"label\":${jstr(label)},\"value\":${jstr(value)},\"options\":${ext_call_json_list(choices)},\"error\":${jstr(error)}}"
+        }
+    }
+}
+
+/// The view as the user would see it for `query`.
+priv fn ext_call_view_json(view: plugin.View, query: str, page: ExtCallPage) -> str {
+    let q_low = std.text.lower(std.text.trim(query))
+    match view {
+        .None => "null"
+        .List(v) => {
+            let rows: Vec<ExtCallRowJson> = []
+            for sec in v.sections {
+                let items: Vec<plugin.ListItem> = [it.clone() for it in sec.items if !(v.filter is .Host) || plugin_matches_query(it.title, it.subtitle, it.keywords, q_low)]
+                rows.append_move(ext_call_list_rows(items, sec.title))
+            }
+            "{\"type\":\"list\",\"loading\":${jbool(v.loading)},\"error\":${jstr(v.error)},\"empty\":${jstr(ext_call_empty_text(v.empty))},${ext_call_rows_json(rows, page)},\"actions\":${ext_call_actions_json(v.actions)}}"
+        }
+        .Grid(v) => {
+            let rows: Vec<ExtCallRowJson> = [ExtCallRowJson { id: it.id.clone(), title: it.title.clone(), subtitle: it.subtitle.clone(), actions: it.actions.clone() }
+                for it in v.items if !(v.filter is .Host) || plugin_matches_query(it.title, it.subtitle, it.keywords, q_low)]
+            "{\"type\":\"grid\",\"loading\":${jbool(v.loading)},\"error\":${jstr(v.error)},\"empty\":${jstr(ext_call_empty_text(v.empty))},${ext_call_rows_json(rows, page)},\"actions\":${ext_call_actions_json(v.actions)}}"
+        }
+        .Detail(v) => {
+            let meta: Vec<str> = ["{\"label\":${jstr(m.label)},\"value\":${jstr(ext_call_cut(m.value, EXT_CALL_NOTE_BYTES))}}" for m in v.metadata]
+            "{\"type\":\"detail\",\"loading\":${jbool(v.loading)},\"error\":${jstr(v.error)},\"title\":${jstr(v.title)},\"markdown\":${jstr(ext_call_cut(v.markdown, EXT_CALL_TEXT_BYTES))},\"truncated\":${jbool(v.markdown.len() > EXT_CALL_TEXT_BYTES)},\"metadata\":${ext_call_json_list(meta)},\"actions\":${ext_call_actions_json(v.actions)}}"
+        }
+        .Form(v) => "{\"type\":\"form\",\"loading\":${jbool(v.loading)},\"error\":${jstr(v.error)},\"title\":${jstr(v.title)},\"submit\":${jstr(v.submit_label)},\"fields\":${ext_call_json_list([ext_call_field_json(f) for f in v.fields])},\"actions\":${ext_call_actions_json(v.actions)}}"
+        .Inline(v) => "{\"type\":\"list\",\"loading\":${jbool(v.loading)},\"error\":\"\",\"empty\":\"\",${ext_call_rows_json(ext_call_list_rows(v.items, ""), page)},\"actions\":[]}"
+        .Widget(v) => "{\"type\":\"widget\",\"loading\":${jbool(v.loading)},\"error\":${jstr(v.error)},\"title\":${jstr(v.title)},\"value\":${jstr(v.value)},\"detail\":${jstr(v.detail)}}"
+        .MenuBar(v) => "{\"type\":\"menu_bar\",\"title\":${jstr(v.title)},\"rows\":${ext_menu_bar_rows_json(v.items)}}"
+    }
+}
+
+priv fn ext_menu_bar_row_json(it: plugin.MenuBarItem, index: u64) -> str {
+    let target = match it.target {
+        .None => "null"
+        .Command { name, arg } => "{\"command\":${jstr(name)},\"arg\":${jstr(arg)}}"
+        .OpenUrl { url } => "{\"url\":${jstr(url)}}"
+    }
+    "{\"row\":${index + 1},\"title\":${jstr(it.title)},\"target\":$target}"
+}
+
+priv fn ext_menu_bar_rows_json(items: Vec<plugin.MenuBarItem>) -> str {
+    let rows: Vec<str> = []
+    for i: u64 in 0..items.len() { rows.push(ext_menu_bar_row_json(items[i], i)) }
+    ext_call_json_list(rows)
+}
+
+priv fn ext_call_note_json(note: ExtCallNote) -> str {
+    match note {
+        .Toast { text } => "{\"kind\":\"toast\",\"text\":${jstr(ext_call_cut(text, EXT_CALL_NOTE_BYTES))}}"
+        .Copied { text } => match text {
+            .Some(t) => "{\"kind\":\"copied\",\"text\":${jstr(ext_call_cut(t, EXT_CALL_NOTE_BYTES))},\"concealed\":false}"
+            .None => "{\"kind\":\"copied\",\"text\":null,\"concealed\":true}"
+        }
+        .Paste { text } => "{\"kind\":\"paste\",\"text\":${jstr(ext_call_cut(text, EXT_CALL_NOTE_BYTES))}}"
+        .Opened { target, ok } => "{\"kind\":\"opened\",\"target\":${jstr(ext_call_cut(target, EXT_CALL_NOTE_BYTES))},\"ok\":${jbool(ok)}}"
+        .Launched => "{\"kind\":\"launched\"}"
+    }
+}
+
+priv fn ext_call_state_name(state: ExtCallState) -> str {
+    match state {
+        .Running => "running"
+        .Ready => "ready"
+        .Done => "done"
+        .Failed { .. } => "failed"
+    }
+}
+
+/// The reply about `call`. A failed call is an error reply that also carries what the command did.
+priv fn ext_call_reply(call: ExtCall, page: ExtCallPage) -> str {
+    let output = match call.output {
+        .Some(text) => jstr(ext_call_cut(text, EXT_CALL_TEXT_BYTES))
+        .None => "null"
+    }
+    let data = "{\"session\":${call.id},\"key\":${jstr(call.uri_key)},\"title\":${jstr(call.title)},\"state\":\"${ext_call_state_name(call.state)}\",\"duration_ms\":${call.took_ms},\"events\":${ext_call_json_list([ext_call_note_json(n) for n in call.notes])},\"output\":$output,\"view\":${ext_call_view_json(call.view, call.query, page)}}"
+    match call.state {
+        .Failed { reason } => "{\"ok\":false,\"error\":${jstr("${call.title}: $reason")},\"data\":$data}"
+        .Running | .Ready | .Done => ctl_ok_json(data)
+    }
+}
+
+priv fn ext_run_json(run: Option<ExtRunRecord>) -> str {
+    let r = run ?? return "null"
+    let (took_ms, error) = match r.end {
+        .Finished { took_ms } => (took_ms, "null")
+        .Failed { reason, took_ms } => (took_ms, jstr(reason))
+        .Skipped => (0u64, "null")
+    }
+    "{\"at\":${r.ended_s},\"source\":\"${if r.source is .Schedule { "schedule" } else { "cli" }}\",\"duration_ms\":$took_ms,\"ok\":${jbool(error == "null")},\"error\":$error}"
+}
+
+/// The items of the list at `key`, none when it is no list.
+priv fn json_items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if json_get(v, key) is .Some(std.json.Value.List { items }) {
+        for i: u64 in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+/// The strings of the list at `key`.
+priv fn json_texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in json_items(v, key) { if item is std.json.Value.Str { value } { out.push(value.clone()) } }
+    out
+}

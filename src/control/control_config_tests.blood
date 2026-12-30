@@ -592,3 +592,83 @@ test "ctl config emoji_skin_tone defaults to default, sets all tones, rejects in
         assert ctl_response_is_ok(rst) && st.overrides.emoji_skin_tone == EmojiSkinTone.Default
     }
 }
+
+priv fn clip_test_ask(mut st: LauncherState, op: str, rest: str) -> str needs { AppServices, std.sys.Host, std.os.Libc } {
+    let vs = LauncherViewState.new()
+    ctl_dispatch_live(mut st, mut vs, HostHandle { raw: 0 }, "{\"op\":\"clipboard.$op\"$rest}", 1_000)
+}
+
+test "the clipboard commands need their own setting, which the command line cannot turn on" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.clipboard = ClipboardHistory.new()
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        let _ = ClipboardHistory.record(mut st.clipboard, "plum jam recipe", 1_000)
+        assert clip_test_ask(mut st, "list", "").contains("plum jam recipe")
+
+        st.demo = false
+        st.rt.allow_private = true
+        let set_on = cfg_test_set_req("clipboard.cli_access", "true")
+        for op in ["list", "get", "copy", "paste", "pin", "unpin", "delete"] {
+            let refused = clip_test_ask(mut st, op, ",\"clip\":1,\"confirm\":true")
+            assert !ctl_response_is_ok(refused) && refused.contains("Allow CLI to Read Clipboard") && !refused.contains("plum")
+        }
+        assert st.clipboard.items.len() == 1 && !st.clipboard.items[0].pinned
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set_on, 1_000)) && !st.overrides.clip_cli_access
+
+        st.rt.allow_private = false
+        st.overrides.clip_cli_access = true
+        assert clip_test_ask(mut st, "list", "").contains("plum jam recipe")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set_on, 1_000))
+        st.demo = true
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("clipboard.cli_access", "false"), 1_000)) && !st.overrides.clip_cli_access
+    }
+}
+
+test "clipboard commands act on one clip and never know a secret one" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.clipboard = ClipboardHistory.new()
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        let token = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+        assert clip_contains_secret(token)
+        let far = ""
+        for _ in 0..7_000 { far.push("long words ") }
+        assert far.len() > 65_536 && !clip_contains_secret("$far$token")
+        let _ = ClipboardHistory.record(mut st.clipboard, "plum jam recipe", 1_000)
+        let _ = ClipboardHistory.record(mut st.clipboard, "quince tart", 1_001)
+        let _ = ClipboardHistory.record(mut st.clipboard, "key $token", 1_002)
+        let _ = ClipboardHistory.record(mut st.clipboard, "$far$token", 1_003)
+        let _ = ClipboardHistory.record(mut st.clipboard, "hunter-vault", 1_004)
+        clip_set_top_source(mut st.clipboard, default_clip_ignored_apps()[0], "Vault")
+        let _ = ClipboardHistory.record(mut st.clipboard, "internal zebra", 1_005)
+        st.overrides.ignore_secrets = false
+        st.overrides.clip_ignore = []
+        st.overrides.clip_ignore_set = Map.new()
+        st.overrides.ignored_patterns = ["zebra"]
+
+        let all = clip_test_ask(mut st, "list", "")
+        assert all.contains("plum jam") && all.contains("quince") && all.contains("\"more\":false")
+        for hidden in [token, "long words", "vault", "Vault", "zebra"] { assert !all.contains(hidden) }
+        assert clip_test_ask(mut st, "list", ",\"limit\":1").contains("\"more\":true")
+        for query in ["ghp_a1", "zebra", "hunter"] { assert clip_test_ask(mut st, "list", ",\"query\":${jstr(query)}").contains("\"clips\":[]") }
+        for clip: u64 in [3u64, 4, 5, 6, 77] {
+            for op in ["get", "copy", "delete"] { assert clip_test_ask(mut st, op, ",\"clip\":$clip,\"confirm\":true").contains("no clip has the number $clip") }
+        }
+        assert st.clipboard.items.len() == 6
+
+        assert clip_test_ask(mut st, "get", ",\"clip\":1").contains("\"text\":\"plum jam recipe\"")
+        for _ in 0..2 { assert ctl_response_is_ok(clip_test_ask(mut st, "pin", ",\"clip\":1")) && ClipboardHistory.is_pinned(st.clipboard, ClipId { raw: 1 }) }
+        assert ctl_response_is_ok(clip_test_ask(mut st, "unpin", ",\"clip\":1")) && !ClipboardHistory.is_pinned(st.clipboard, ClipId { raw: 1 })
+        assert clip_test_ask(mut st, "copy", ",\"clip\":1").contains("Copied clip") && st.clipboard.items[0].id == ClipId { raw: 1 }
+        assert clip_test_ask(mut st, "paste", ",\"clip\":2").contains("Pasted clip")
+        assert !ctl_response_is_ok(clip_test_ask(mut st, "delete", ",\"clip\":2")) && st.clipboard.items.len() == 6
+        assert ctl_response_is_ok(clip_test_ask(mut st, "delete", ",\"clip\":2,\"confirm\":true")) && st.clipboard.items.len() == 5
+    }
+    assert cli_clipboard_plan(["clipboard", "search", "plum", "from:Notes", "--limit", "3"]) is .Ok(plan) && plan.req == "{\"op\":\"clipboard.list\",\"query\":\"plum from:Notes\",\"limit\":3}"
+    assert cli_clipboard_plan(["clipboard", "delete", "2", "--confirm"]) is .Ok(plan) && plan.req == "{\"op\":\"clipboard.delete\",\"clip\":2,\"confirm\":true}"
+    let bad: Vec<Vec<str>> = [["clipboard"], ["clipboard", "search"], ["clipboard", "get"], ["clipboard", "get", "x"], ["clipboard", "copy", "1", "2"], ["clipboard", "get", "1", "--confirm"]]
+    for args in bad { assert cli_clipboard_plan(args) is .Err(_) }
+}

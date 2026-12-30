@@ -1,0 +1,85 @@
+/// `switchblade windows ...`: open windows, displays, commands, layouts and sizes.
+namespace switchblade
+
+priv const WINDOWS_CLI_USAGE: str = "usage: switchblade windows <command> [--json]
+  list [query...]                       open windows: number, app, title, state
+  focus|minimize|unminimize <window>    window: its number, or words of its app and title
+  close <window> --confirm
+  hide|show <window>                    the app of the window (macOS)
+  quit <window> --confirm               the app of the window
+  displays                              displays with their frames in points
+  commands                              window commands and custom sizes
+  run <command>                         run one on the frontmost window, for example: run left-half
+  layout list                           saved layouts (macOS)
+  layout apply <name>
+  layout save <name>                    save the windows that are open now
+  layout rename <name> --to NAME
+  layout delete <name> --confirm
+  size list                             custom sizes
+  size set <name> [--width W] [--height H] [--position P] [--offset X,Y] [--rename NAME]
+                                        add or change one: W and H are points (1200) or percent (50%)
+  size delete <name> --confirm
+"
+
+priv fn cli_windows_plan(sub_args: Vec<str>) -> Result<CliPlan, str> {
+    let word: str = if sub_args.len() > 1 { sub_args[1].clone() } else { "" }
+    let nested = word == "layout" || word == "size"
+    let verb: str = if nested { if sub_args.len() > 2 { "${word}_${sub_args[2]}" } else { "" } } else { word.clone() }
+    let flags = match verb {
+        "close" | "quit" | "layout_delete" | "size_delete" => CliFlags { switches: ["--confirm"] }
+        "layout_rename" => CliFlags { values: ["--to"] }
+        "size_set" => CliFlags { values: ["--width", "--height", "--position", "--offset", "--rename"] }
+        _ => CliFlags {}
+    }
+    let w = cli_words(sub_args, if nested { 3 } else { 2 }, flags)?
+    let name = std.text.join(w.words, " ")
+    let fields: Vec<(str, str)> = []
+    for (flag, value) in w.values { fields.push((flag[2..flag.len()].clone(), jstr(value))) }
+    if cli_on(w, "--confirm") { fields.push(("confirm", "true")) }
+    let (op, text, arg): (str, CliText, str) = match verb {
+        "list" => ("list", .Windows, "query")
+        "displays" | "commands" | "layout_list" | "size_list" => (verb.clone(), .Windows, "")
+        "focus" | "minimize" | "unminimize" | "close" | "hide" | "show" | "quit" => {
+            fields.push(("action", jstr(verb)))
+            ("act", .Done { text: "$verb: done" }, "window")
+        }
+        "run" | "layout_apply" | "layout_save" | "layout_rename" | "layout_delete" | "size_set" | "size_delete" => {
+            let said = match verb { "layout_save" | "size_set" => "saved $name", "layout_rename" => "renamed $name", _ => "$name: done" }
+            (verb.clone(), .Done { text: said }, "name")
+        }
+        _ => return .Err("windows has no command '${std.text.replace(verb, "_", " ")}'\n$WINDOWS_CLI_USAGE")
+    }
+    if arg.len() == 0 && name.len() > 0 { return .Err("windows ${std.text.replace(verb, "_", " ")} takes no argument") }
+    if arg.len() > 0 && arg != "query" && name.len() == 0 { return .Err("windows ${std.text.replace(verb, "_", " ")} needs a $arg\n$WINDOWS_CLI_USAGE") }
+    if verb == "layout_rename" && cli_value(w, "--to") is .None { return .Err("windows layout rename needs --to NAME") }
+    if name.len() > 0 { fields.push((arg.clone(), jstr(name))) }
+    .Ok(CliPlan { req: ctl_req_fields("windows.$op", fields), json: cli_on(w, "--json"), text })
+}
+
+priv fn json_whole_text(v: std.json.Value, key: str) -> str {
+    if json_get(v, key) is .Some(std.json.Value.Number { value }) { value.text.clone() } else { "0" }
+}
+
+priv fn cli_rect_text(v: std.json.Value) -> str {
+    "${json_whole_text(v, "width")}x${json_whole_text(v, "height")} at ${json_whole_text(v, "x")},${json_whole_text(v, "y")}"
+}
+
+priv fn cli_windows_text(data: std.json.Value) -> str {
+    let out = ""
+    for w in json_items(data, "windows") {
+        let state = if json_bool(w, "minimized", false) { "minimized" } else if json_bool(w, "hidden", false) { "hidden" } else if json_bool(w, "frontmost", false) { "frontmost" } else { "" }
+        out.push(cli_row(["${json_u64(w, "id", 0)}", json_str(w, "app"), json_str(w, "title"), state]))
+    }
+    for d in json_items(data, "displays") {
+        out.push(cli_row(["${json_u64(d, "index", 0)}", cli_rect_text(json_get(d, "frame") ?? std.json.Value.Null), "usable ${cli_rect_text(json_get(d, "usable") ?? std.json.Value.Null)}"]))
+    }
+    for c in json_items(data, "commands") { out.push(cli_row([json_str(c, "key"), json_str(c, "title")])) }
+    for l in json_items(data, "layouts") {
+        out.push(cli_row([json_str(l, "name"), "${json_u64(l, "displays", 0)} display(s)", std.text.join(json_texts(l, "windows"), ", ")]))
+    }
+    for s in json_items(data, "sizes") {
+        out.push(cli_row([json_str(s, "key"), json_str(s, "name"), "${json_str(s, "width")} x ${json_str(s, "height")}", json_str(s, "position")]))
+    }
+    if json_bool(data, "titles_withheld", false) { out.push("(titles are private; start the app with --allow-private to show them)\n") }
+    if out.len() == 0 { "none\n" } else { out }
+}

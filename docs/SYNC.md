@@ -88,6 +88,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `S` | Screen-share privacy | Yes |
 | `U` | Auto-updates | Machine-specific (a shared Mac may want this on) |
 | `V`, `CS`, `LP`, `R`, `M`, `E` | Clipboard enabled, clipboard in Root search, link previews, retention, max items, Return action | Yes |
+| `CL` | The command line may read the clipboard history | Machine-specific (it opens private data) |
 | `F`, `L`, `T`, `G`, `GM` | Labs toggles (including GIF mode) | Yes |
 | `W` | Onboarding completed | Machine-specific (a fresh Mac should see the tour) |
 | `CO` | Contacts view opened once (no contact data is stored) | Machine-specific |

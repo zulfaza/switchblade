@@ -536,3 +536,256 @@ test "ctl status reports summon_hotkey and summon_hotkey_bound live and offline,
     assert raw.contains("switchblade --toggle")
     assert raw.contains("custom per-item hotkeys")
 }
+
+priv fn ext_test_plan(line: str) -> Option<Result<CliPlan, str>> needs { ControlSocket } {
+    cli_ext_plan([w.clone() for w in std.text.split(line, " ")])
+}
+
+test "ext call commands build one request each, and refuse unknown flags and values" {
+    provide { ControlSocket.None } {
+        assert ext_test_plan("ext list") is .None && ext_test_plan("config list") is .None
+        assert ext_test_plan("ext run uuid/generate two words --limit 5 --json") is .Some(.Ok(p)) && p.json && p.req == "{\"op\":\"ext.run\",\"limit\":5,\"key\":\"uuid/generate\",\"arg\":\"two words\"}"
+        assert ext_test_plan("ext run a/b -- --limit") is .Some(.Ok(p)) && p.req.contains("\"arg\":\"--limit\"")
+        assert ext_test_plan("ext act 4 row --action trash") is .Some(.Ok(p)) && p.req == "{\"op\":\"ext.act\",\"session\":4,\"item\":\"row\",\"action\":\"trash\",\"confirm\":false}"
+        assert ext_test_plan("ext submit 4 name=a=b") is .Some(.Ok(p)) && p.req.contains("\"fields\":{\"name\":\"a=b\"}")
+        for bad in ["ext run", "ext run a/b --loud", "ext run a/b --limit x", "ext act row", "ext submit 4 name"] { assert ext_test_plan(bad) is .Some(.Err(_)) }
+    }
+}
+
+priv fn json_test_value(text: str) -> std.json.Value {
+    json_parse(text) ?? std.json.Value.Null
+}
+
+test "a form takes its secret only as a secret, and checks each other value" {
+    let form = plugin.FormView { fields: [
+        .Text { id: "name", label: "Name", placeholder: "", value: "old", error: "" },
+        .Secret { id: "token", label: "Token", placeholder: "", error: "" },
+        .Checkbox { id: "on", label: "On", value: false, error: "" },
+        .Dropdown { id: "size", label: "Size", options: [plugin.ChoiceOption { value: "s", label: "Small" }], value: "s", error: "" },
+    ] }
+    assert ext_call_fields(form, json_test_value("{\"on\":\"true\"}"), json_test_value("{\"token\":\"hush\"}")) == .Ok([
+        plugin.FieldEntry { id: "name", value: .Text("old") }, plugin.FieldEntry { id: "token", value: .Text("hush") },
+        plugin.FieldEntry { id: "on", value: .Bool(true) }, plugin.FieldEntry { id: "size", value: .Choice("s") },
+    ])
+    for bad in ["{\"token\":\"x\"}", "{\"on\":\"maybe\"}", "{\"size\":\"xl\"}", "{\"other\":\"x\"}"] { assert ext_call_fields(form, json_test_value(bad), json_test_value("{}")) is .Err(_) }
+    assert !ext_call_view_json(.Form(form), "", ExtCallPage {}).contains("hush")
+}
+
+test "feature tools list a schema and refuse wrong arguments" {
+    let raw = mcp_tools_list_json()
+    let tools = json_items(json_parse(raw) ?? std.json.Value.Null, "tools")
+    assert tools.len() == MCP_TOOLS.len() + mcp_feature_tools().len()
+    assert mcp_build_ctl_request("switchblade_ext_run", json_test_value("{\"key\":\"uuid/generate\",\"limit\":3.0}")) == .Some("{\"op\":\"ext.run\",\"key\":\"uuid/generate\",\"limit\":3}")
+    for bad in ["{}", "{\"key\":4}", "{\"key\":\"a\",\"secrets\":{}}", "[]"] { assert mcp_build_ctl_request("switchblade_ext_run", json_test_value(bad)) is .None }
+}
+
+test "actions list and run the choices of one result behind their gates" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.cat = CatalogIndex.demo()
+        st.catalog.quicklinks = builtin_quicklinks()
+        app_set_query_plain(mut st, "keepme")
+        app_rebuild_rows(mut st, host)
+        for ai: u64 in 0..st.catalog.cat.apps.len() { if st.catalog.cat.apps[ai].title == "Safari" { st.catalog.cat.apps[ai].is_running = true } }
+
+        let listed = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"actions.list\",\"query\":\"safari\"}", 2_000)
+        for id in ["open", "reveal", "copy-path", "quit", "favorite", "hide-item"] { assert listed.contains("\"id\":\"$id\"") }
+        assert !listed.contains("alias")
+
+        let run = "{\"op\":\"actions.run\",\"query\":\"safari\",\"action\":"
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$run\"explode\"}", 2_000))
+        assert ctl_dispatch_live(mut st, mut vs, host, "$run\"force-quit\"}", 2_000).contains("--confirm")
+        let copied = ctl_dispatch_live(mut st, mut vs, host, "$run\"copy-path\"}", 2_000)
+        assert copied.contains("\"message\":\"Copied path\"") && st.query == "keepme"
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$run\"favorite\"}", 3_000))
+        assert OverrideStore.is_pinned(st.overrides, "app:/Applications/Safari.app") == ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"actions.list\",\"query\":\"safari\"}", 3_000).contains("Unpin Favorite")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$run\"hide-item\"}", 4_000))
+        assert OverrideStore.is_hidden(st.overrides, "app:/Applications/Safari.app")
+
+        // A quicklink goes away only with the confirmation.
+        let del = "{\"op\":\"actions.run\",\"query\":\"gh\",\"action\":\"delete-quicklink\""
+        let before = st.catalog.quicklinks.len()
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$del}", 5_000)) && st.catalog.quicklinks.len() == before
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"actions.run\",\"query\":\"gh\",\"action\":\"edit-quicklink\"}", 5_000).contains("--reveal")
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"actions.list\",\"query\":\"safari\",\"row\":51}", 5_000).contains("from 1 to 50")
+    }
+}
+
+test "bindings set, move and remove with their conflicts" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.rt.allow_private = false
+        st.home = "${std.sys.temp_dir()}/sb-ctl-bindings-none"
+        st.catalog.cat = CatalogIndex.demo()
+        st.catalog.cmds = builtin_commands()
+        st.overrides = OverrideStore.new()
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hotkeys.set\",\"item\":\"cmd:timers\",\"value\":\"ctrl+opt+t\"}", 1_000))
+        let taken = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hotkeys.set\",\"item\":\"safari\",\"value\":\"opt+ctrl+t\"}", 1_000)
+        assert taken.contains("cmd:timers") && taken.contains("--replace")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hotkeys.set\",\"item\":\"safari\",\"value\":\"opt+ctrl+t\",\"replace\":true}", 1_000))
+        assert OverrideStore.get_hotkey(st.overrides, "cmd:timers") is .None && st.overrides.hotkeys.len() == 1
+        for bad in ["t", "cmd+q", "auto", "cmd+nokey"] { assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hotkeys.set\",\"item\":\"safari\",\"value\":\"$bad\"}", 1_000)) }
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hotkeys.list\"}", 1_000).contains("app:/Applications/Safari.app")
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"aliases.set\",\"item\":\"safari\",\"value\":\"Web\"}", 2_000))
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"aliases.set\",\"item\":\"cmd:timers\",\"value\":\"web\"}", 2_000))
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"aliases.set\",\"item\":\"cmd:timers\",\"value\":\"much-too-long-alias\"}", 2_000))
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"aliases.remove\",\"item\":\"web\"}", 2_000)) && st.overrides.aliases.len() == 0
+
+        for item in ["cmd:timers", "cmd:emoji", "cmd:weather"] { assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"favorites.set\",\"item\":\"$item\"}", 3_000)) }
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"favorites.set\",\"item\":\"cmd:weather\",\"after\":\"cmd:timers\"}", 3_000))
+        assert st.overrides.pins == ["cmd:timers", "cmd:weather", "cmd:emoji"]
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"favorites.set\",\"item\":\"cmd:clipboard\",\"after\":\"safari\"}", 3_000)) && st.overrides.pins.len() == 3
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"favorites.set\",\"item\":\"safar\"}", 3_000))
+
+        // A hidden file is listed only as a count, and an item that is gone can still be removed.
+        let _ = OverrideStore.hide(mut st.overrides, "file:/tmp/plan.txt")
+        let _ = OverrideStore.hide(mut st.overrides, "app:/Applications/Gone.app")
+        let hidden = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hidden.list\"}", 4_000)
+        assert !hidden.contains("plan.txt") && hidden.contains("\"withheld\":1") && hidden.contains("\"exists\":false")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hidden.remove\",\"item\":\"app:/Applications/Gone.app\"}", 4_000))
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hidden.remove\",\"item\":\"app:/Applications/Gone.app\"}", 4_000))
+    }
+}
+
+test "windows act on one named window and keep titles private" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        if !std.os.macos() { return () }
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.cmds = builtin_commands()
+        app_win_layouts_boot(mut st)
+        app_win_sizes_boot(mut st)
+
+        assert json_items(json_get(json_test_value(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"windows.list\"}", 1_000)), "data") ?? std.json.Value.Null, "windows").len() == 5
+        let act = "{\"op\":\"windows.act\",\"window\":"
+        assert ctl_dispatch_live(mut st, mut vs, host, "$act\"terminal\",\"action\":\"minimize\"}", 1_000).contains("give one number: 101 Terminal, 104 Terminal")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$act\"102\",\"action\":\"close\"}", 1_000)) && st.live.windows.items.len() == 5
+        assert ctl_dispatch_live(mut st, mut vs, host, "$act\"105\",\"action\":\"minimize\"}", 1_000).contains("\"changed\":false")
+
+        let layout = "{\"op\":\"windows.layout_"
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "${layout}save\",\"name\":\"writing desk\"}", 2_000))
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "${layout}save\",\"name\":\"Review\"}", 2_000))
+        let _ = OverrideStore.toggle_pin(mut st.overrides, "layout:review")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "${layout}rename\",\"name\":\"review\",\"to\":\"Writing Desk\"}", 2_000))
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "${layout}rename\",\"name\":\"review\",\"to\":\"Code Review\"}", 2_000))
+        assert OverrideStore.is_pinned(st.overrides, "layout:code review")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "${layout}apply\",\"name\":\"code review\"}", 2_000))
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "${layout}delete\",\"name\":\"code review\"}", 2_000))
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "${layout}delete\",\"name\":\"code review\",\"confirm\":true}", 2_000)) && st.live.win_layout.saved.items.len() == 1
+
+        let size = "{\"op\":\"windows.size_set\",\"name\":\"Notes Pane\""
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$size}", 3_000))
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$size,\"width\":\"640\",\"height\":\"80%\"}", 3_000))
+        let wider = ctl_dispatch_live(mut st, mut vs, host, "$size,\"width\":\"700\"}", 3_000)
+        assert wider.contains("\"width\":\"700 pt\"") && wider.contains("\"height\":\"80%\"")
+        for name in ["notes pane", "left-half", "cmd:window_left_half", "Left Half"] { assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"windows.run\",\"name\":\"$name\"}", 3_000)) }
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"windows.run\",\"name\":\"restart\"}", 3_000))
+
+        st.demo = false
+        st.rt.allow_private = false
+        st.live.windows = WindowsState { last_fetched_s: now_epoch_s(), ..WindowsState.demo() }
+        let seen = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"windows.list\"}", 4_000)
+        assert seen.contains("Safari") && !seen.contains("Design Tokens") && seen.contains("\"titles_withheld\":true")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$act\"design tokens\",\"action\":\"focus\"}", 4_000))
+    }
+}
+
+test "emoji keywords and tones change one named emoji" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.emojis = builtin_emojis()
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.keywords\",\"emoji\":\"rocket\",\"words\":\"liftoffday\"}", 1_000))
+        let found = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.search\",\"query\":\"liftoffday\"}", 1_000)
+        assert found.contains("🚀") && found.contains("\"tone\":null")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.keywords\",\"emoji\":\"🚀\",\"words\":\"\"}", 1_000)) && st.catalog.emoji_keywords.items.len() == 0
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.tone\",\"emoji\":\"👋\",\"tone\":\"dark\"}", 1_000).contains("👋🏿")
+        for bad in ["\"🚀\",\"tone\":\"dark\"", "\"👋\",\"tone\":\"blue\"", "\"👋\",\"tone\":\"dark+light\"", "\"nothing here\""] { assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.tone\",\"emoji\":$bad}", 1_000)) }
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"emoji.copy\",\"emoji\":\"👋\"}", 1_000).contains("👋🏿")
+    }
+}
+
+test "menus, audio, keep awake, calculator and timers answer with their new state" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        if !std.os.macos() { return () }
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.cmds = builtin_commands()
+
+        let path = MenuItemsState.demo().items[0].path
+        let press = "{\"op\":\"menu.press\",\"path\":${jstr(path)}"
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$press}", 1_000))
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$press,\"confirm\":true}", 1_000))
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$press,\"confirm\":true,\"app\":\"Another App\"}", 1_000))
+
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.volume\",\"percent\":35}", 1_000).contains("\"volume\":35")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.volume\",\"percent\":101}", 1_000))
+        for _ in 0..2 { assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.mute\",\"on\":true}", 1_000).contains("\"muted\":true") }
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.switch\",\"direction\":\"output\",\"device\":\"nothing\"}", 1_000).contains("there are:")
+        let devices = st.live.audio.devices.clone()
+        let at = for i: u64 in 0..devices.len() { if devices[i].direction is .Input && !devices[i].is_default { break i } } else { 0 }
+        let input = audio_device_display_label(devices, at)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"audio.switch\",\"direction\":\"input\",\"device\":${jstr(input)}}", 1_000))
+        assert st.live.audio.devices[at].is_default
+
+        for _ in 0..2 { assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"keep_awake\",\"on\":true}", 1_000).contains("\"keep_awake\":true") }
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"calc.eval\",\"expression\":\"12 * 12\"}", 1_000).contains("\"value\":\"144\"")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"calc.eval\",\"expression\":\"safari\"}", 1_000)) && st.calc_history.items.len() == 0
+
+        st.live.timers = TimersState.new()
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.start\",\"text\":\"10m tea\"}", 1_000).contains("\"total_seconds\":600")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"resume\"}", 1_000))
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"pause\"}", 1_000).contains("paused")
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"add\",\"seconds\":30}", 1_000).contains("\"total_seconds\":630")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"remove\",\"timer\":77}", 1_000))
+        st.demo = false
+        st.rt.allow_private = false
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.list\"}", 1_000).contains("\"label\":null")
+        for op in ["menu.list", "calc.history"] { assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"$op\"}", 1_000).contains("privacy_gate") }
+    }
+}
+
+test "tool commands build one request each" {
+    let wide: Vec<(Vec<str>, str)> = [
+        (["emoji", "keywords", "rocket", "--set", "launch day"], "{\"op\":\"emoji.keywords\",\"emoji\":\"rocket\",\"words\":\"launch day\"}"),
+        (["menu", "press", "File > Export", "--confirm", "--app", "Preview"], "{\"op\":\"menu.press\",\"path\":\"File > Export\",\"app\":\"Preview\",\"confirm\":true}"),
+        (["audio", "volume", "40"], "{\"op\":\"audio.volume\",\"percent\":40}"),
+        (["keep-awake"], "{\"op\":\"keep_awake\"}"),
+        (["calc", "5", "-", "--2"], "{\"op\":\"calc.eval\",\"expression\":\"5 - --2\"}"),
+        (["timers", "add", "60", "2"], "{\"op\":\"timers.act\",\"action\":\"add\",\"seconds\":60,\"timer\":2}"),
+        (["windows", "layout", "rename", "Two", "Up", "--to", "Desk"], "{\"op\":\"windows.layout_rename\",\"to\":\"Desk\",\"name\":\"Two Up\"}"),
+    ]
+    for (args, want) in wide {
+        let got = if args[0] == "windows" { cli_windows_plan(args) } else { cli_tools_plan(args) }
+        assert got is .Ok(plan) && plan.req == want
+    }
+    let bad: Vec<Vec<str>> = [["emoji"], ["emoji", "copy"], ["audio", "volume", "loud"], ["audio", "list", "x"], ["keep-awake", "maybe"], ["timers", "add"], ["calc"], ["menu", "press"]]
+    for args in bad { assert cli_tools_plan(args) is .Err(_) }
+}
+
+test "snippets expand with arguments, and every command explains itself" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        let _ = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";hi", name: "Greeting", symbol: "", content: "Hello {argument name=\"who\"}, {argument name=\"mood\" options=\"glad, sorry\"} to {argument name=\"verb\" default=\"meet\"} you" })
+        let ask = "{\"op\":\"snippets.expand\",\"keyword\":\";hi\",\"values\":"
+        assert ctl_dispatch_live(mut st, mut vs, host, "$ask{\"who\":\"{date}\",\"mood\":\"sorry\"}}", 1_000).contains("Hello {date}, sorry to meet you")
+        for bad in ["{}", "{\"who\":\"Ada\",\"mood\":\"angry\"}", "{\"who\":\"Ada\",\"place\":\"x\"}"] { assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$ask$bad}", 1_000)) }
+        let pasted = ctl_dispatch_live(mut st, mut vs, host, "$ask{\"who\":\"Ada\"},\"to\":\"paste\"}", 1_000)
+        assert pasted.contains("Pasted Greeting") && !pasted.contains("Ada")
+        st.demo = false
+        st.rt.allow_private = false
+        assert ctl_dispatch_live(mut st, mut vs, host, "$ask{\"who\":\"Ada\"}}", 1_000).contains("privacy_gate")
+    }
+    for word in ["windows", "snippets", "hidden", "calc", "run", "hide", "quit"] { assert cli_help_of(word) is .Some(text) && text.contains(word) && text.starts_with("usage: switchblade") && text != CTL_USAGE }
+}
