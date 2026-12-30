@@ -18,29 +18,28 @@ priv fn plugin_make_turn(
     }
 }
 
+/// What a run without the user gets: the time and nothing about the user.
+priv fn plugin_time_turn(now_ns: u64) -> plugin.host.TurnInput needs { std.sys.Clock } {
+    plugin.host.TurnInput { now_ms: now_epoch_s() * 1000, mono_ms: now_ns / 1_000_000 }
+}
+
 priv fn plugin_frontmost_app(st: LauncherState, host: HostHandle) -> Option<plugin.AppInfo> needs { Input } {
     let (bundle_id, name) = app_resolve_frontmost_app(st, host)
     if bundle_id.is_empty() && name.is_empty() { return .None }
     .Some(plugin.AppInfo { bundle_id, name })
 }
 
-/// Start one calendar read for `instance_id`. Returns the answer when the host already has it.
-priv fn app_plugin_read_calendar(
-    mut st: LauncherState,
-    host: HostHandle,
-    instance_id: u64,
-    req_id: plugin.ReqId,
-    read: plugin.host.CalendarRead,
-    may_prompt: bool,
-) -> Option<plugin.Event> needs { Calendar } {
+/// Start one calendar read. Returns the answer when the host already has it.
+priv fn app_plugin_read_calendar(mut st: LauncherState, host: HostHandle, ask: PluginCalendarAsk) -> Option<plugin.Event> needs { Calendar } {
+    let PluginCalendarAsk { slug, instance_id, req_id, read, may_prompt } = ask
     let kind = plugin_calendar_kind(read)
-    if st.live.plugin_root.calendar_pending.len() >= PLUGIN_CALENDAR_MAX_PENDING {
+    if !plugin_calendar_has_room(st.live.plugin_root.calendar_pending, slug) {
         return .Some(plugin_calendar_failed(kind, req_id, plugin.Error { kind: .RateLimited, detail: "Too many calendar reads are active" }))
     }
     let host_id = plugin_alloc_calendar_id(mut st.live.plugin_root)
     match Calendar.plugin_read(host, host_id, read, may_prompt) {
         CalendarReadStart.Started => {
-            st.live.plugin_root.calendar_pending.push(PluginCalendarPending { host_id, instance_id, plugin_req: req_id, kind })
+            st.live.plugin_root.calendar_pending.push(PluginCalendarPending { host_id, slug: slug.clone(), instance_id, plugin_req: req_id, kind })
             .None
         }
         CalendarReadStart.Answered { tsv } => .Some(plugin_calendar_answered(kind, req_id, tsv))
@@ -55,7 +54,7 @@ priv fn app_plugin_on_calendar(mut st: LauncherState, host: HostHandle, host_id:
     let found: Option<PluginCalendarPending> = .None
     let kept: Vec<PluginCalendarPending> = []
     for p in st.live.plugin_root.calendar_pending {
-        if p.host_id == host_id.to_u32() { found = .Some(p) } else { kept.push(p) }
+        if p.host_id == host_id.to_u32() { found = .Some(p.clone()) } else { kept.push(p.clone()) }
     }
     st.live.plugin_root.calendar_pending = move kept
     let p = found ?? return ()
@@ -101,6 +100,12 @@ priv fn app_plugin_deliver(
             return ()
         }
     }
+    for i: u64 in 0..st.live.plugin_root.background.len() {
+        if st.live.plugin_root.background[i].run is .Some(run) && run.instance_id == instance_id {
+            app_plugin_background_send_event(mut st, host, i, event, now_ns)
+            return ()
+        }
+    }
 }
 
 /// Forget the finished HTTP request `plugin_req_id` of the instance `instance_id`.
@@ -118,6 +123,16 @@ priv fn plugin_finish_http(mut st: LauncherState, instance_id: u64, plugin_req_i
     for i: u64 in 0..st.live.plugin_root.plugin_widgets.len() {
         if st.live.plugin_root.plugin_widgets[i].instance_id == instance_id {
             let _ = plugin_remove_req(mut st.live.plugin_root.plugin_widgets[i].req_map, plugin_req_id)
+            return ()
+        }
+    }
+    for i: u64 in 0..st.live.plugin_root.background.len() {
+        if st.live.plugin_root.background[i].run is .Some(run) && run.instance_id == instance_id {
+            let taken = std.mem.replace(mut st.live.plugin_root.background[i].run, Option<PluginBackgroundRun>.None)
+            if taken is .Some(owned) {
+                let _ = plugin_remove_req(mut owned.req_map, plugin_req_id)
+                st.live.plugin_root.background[i].run = .Some(move owned)
+            }
             return ()
         }
     }

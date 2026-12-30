@@ -31,6 +31,28 @@ priv fn ext_prefs_cli_parse(words: Vec<str>, from_stdin: bool) -> Option<ExtPref
     }
 }
 
+priv fn ext_prefs_unknown(slug: str, name: str) -> str {
+    "'$slug' has no preference '$name'"
+}
+
+/// The changes that a `set` or `reset` makes. `reset` without a name covers each preference.
+priv fn ext_prefs_changes(prefs: Vec<ExtPrefSpec>, slug: str, cmd: ExtPrefsCmd) -> Result<Vec<ExtPrefChange>, str> {
+    match cmd {
+        .List | .Get { .. } => .Ok([])
+        .Set { name, value } => {
+            let pref = for p in prefs { if p.name == name { break p.clone() } } else { return .Err(ext_prefs_unknown(slug, name)) }
+            match ext_pref_parse(pref, value ?? "") {
+                .Ok(v) => .Ok([ext_pref_change(pref, v)])
+                .Err(reason) => .Err("$name: $reason")
+            }
+        }
+        .Reset { name } => {
+            let out: Vec<ExtPrefChange> = [ExtPrefChange { pref: p.clone(), value: .None } for p in prefs if name.len() == 0 || p.name == name]
+            if name.len() > 0 && out.len() == 0 { .Err(ext_prefs_unknown(slug, name)) } else { .Ok(out) }
+        }
+    }
+}
+
 /// What the CLI shows for a value: a password shows only whether it is set.
 priv fn ext_pref_public_value(p: ExtPrefSpec, store: ExtPrefStore) -> str {
     match store.value(p) {
@@ -74,7 +96,8 @@ priv fn ext_prefs_cli_fail(message: str) -> u8 needs { std.os.Libc } {
 }
 
 /// Handle `switchblade ext prefs ...`.
-priv fn ext_cli_prefs(sub_args: Vec<str>, home: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env } {
+priv fn ext_cli_prefs(sub_args: Vec<str>, target: ExtCliTarget) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let home = target.home.clone()
     let words: Vec<str> = []
     let want_json = false
     let from_stdin = false
@@ -99,9 +122,8 @@ priv fn ext_cli_prefs(sub_args: Vec<str>, home: str) -> u8 needs { AppServices, 
         .Get { name } | .Set { name, .. } | .Reset { name } => name.clone()
     }
     let targets: Vec<ExtPrefSpec> = [p.clone() for p in pack.prefs if name.len() == 0 || p.name == name]
-    if name.len() > 0 && targets.len() == 0 { return ext_prefs_cli_fail("'$slug' has no preference '$name'") }
-    let changes: Vec<ExtPrefChange> = []
-    match cmd {
+    if name.len() > 0 && targets.len() == 0 { return ext_prefs_cli_fail(ext_prefs_unknown(slug, name)) }
+    let new_value: Option<str> = match cmd {
         .List => {
             let _ = std.os.print(ext_prefs_list_text(targets, store, slug, want_json)) ?? ()
             return 0
@@ -115,15 +137,20 @@ priv fn ext_cli_prefs(sub_args: Vec<str>, home: str) -> u8 needs { AppServices, 
             if value is .Some && targets[0].kind is .Password { .. } {
                 return ext_prefs_cli_fail("a password in a command stays in the shell history; use: switchblade ext prefs $slug set $name --stdin")
             }
-            let raw = value ?? strip_cr(host_stdin_readline() ?? "")
-            match ext_pref_parse(targets[0], raw) {
-                .Ok(v) => changes.push(ext_pref_change(targets[0], v))
-                .Err(reason) => return ext_prefs_cli_fail("$name: $reason")
-            }
+            if value is .Some(given) { .Some(given.clone()) } else { .Some(strip_cr(host_stdin_readline() ?? "")) }
         }
-        .Reset { .. } => for p in targets { changes.push(ExtPrefChange { pref: p.clone(), value: .None }) }
+        .Reset { .. } => .None
     }
-    if plugin_save_prefs(home, slug, changes) is .Err(problem) { return ext_prefs_cli_fail(problem) }
+    let edit: ExtPrefsCmd = if new_value is .Some { .Set { name: name.clone(), value: new_value.clone() } } else { .Reset { name: name.clone() } }
+    let changes = match ext_prefs_changes(pack.prefs, slug, edit) {
+        .Ok(changes) => changes
+        .Err(problem) => return ext_prefs_cli_fail(problem)
+    }
+    match ext_live_call(target, ctl_ext_prefs_req_json(slug, name, new_value)) {
+        .Done => ()
+        .Refused { message } => return ext_prefs_cli_fail(message)
+        .NotRunning => if plugin_save_prefs(home, slug, changes) is .Err(problem) { return ext_prefs_cli_fail(problem) }
+    }
     let text = if want_json {
         ext_prefs_list_text(targets, plugin_load_prefs(home, slug, pack.prefs), slug, true)
     } else if cmd is .Set { .. } {

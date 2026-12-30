@@ -271,6 +271,13 @@ static inline bool sk_recorder_edge(const SkCore *c, bool was_held, const SkInpu
     return true;
 }
 
+// The host that gets this Hyperkey edge, or 0: an open recorder gets both edges, and a visible panel
+// gets the release, which ends a hold started by a Hyperkey shortcut.
+static inline uint64_t sk_edge_host(const SkCore *c, uint64_t recorder, uint64_t panel) {
+    if (recorder) return recorder;
+    return c->hyper_held ? 0u : panel;
+}
+
 // Clears an in-flight Cmd+Tab gesture (e.g. when the panel hides or switches out of Windows mode).
 static inline void sk_cmd_tab_reset(SkCore *c) {
     c->cmd_tab_active = false;

@@ -29,8 +29,8 @@ priv fn cfg_parse_bool(key: str, val: std.json.Value) -> Result<bool, str> {
     }
 }
 
-priv fn cfg_parse_u64_range(key: str, val: std.json.Value, max_val: u64) -> Result<u64, str> {
-    let err = "invalid value for $key: expected an integer from 0 to $max_val"
+priv fn cfg_parse_u64_range(key: str, val: std.json.Value, min_val: u64, max_val: u64) -> Result<u64, str> {
+    let err = "invalid value for $key: expected an integer from $min_val to $max_val"
     let digits = match val {
         std.json.Value.Number { value } => mcp_normalize_u32_json(value.text) ?? return .Err(err)
         std.json.Value.Str { value } => {
@@ -44,7 +44,7 @@ priv fn cfg_parse_u64_range(key: str, val: std.json.Value, max_val: u64) -> Resu
         _ => return .Err(err)
     }
     let n = (try std.num.parse_u64(digits)).ok() ?? return .Err(err)
-    if n > max_val { return .Err(err) }
+    if n < min_val || n > max_val { return .Err(err) }
     .Ok(n)
 }
 
@@ -105,25 +105,32 @@ priv fn cfg_parse_list_items(key: str, val: std.json.Value) -> Result<Vec<str>, 
     }
 }
 
-priv fn cfg_set_ignored_apps(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
-    let raw = cfg_parse_list_items("clipboard.ignored_apps", val)?
+/// The lowercased, distinct app IDs and names of list setting `key`.
+priv fn cfg_parse_app_list(key: str, val: std.json.Value) -> Result<Vec<str>, str> {
+    let raw = cfg_parse_list_items(key, val)?
     let next: Vec<str> = []
     let seen: Map<str, bool> = Map.new()
     for item in raw {
         let s = std.text.lower(std.text.trim(item))
         if s.len() == 0 || s.len() > CFG_ITEM_MAX || cfg_has_ctrl_ws(s) {
-            return .Err("invalid value for clipboard.ignored_apps: each entry must be 1..$CFG_ITEM_MAX bytes with no tabs or newlines")
+            return .Err("invalid value for $key: each entry must be 1..$CFG_ITEM_MAX bytes with no tabs or newlines")
         }
         if !seen.contains(s) {
             if next.len() >= CFG_LIST_MAX {
-                return .Err("invalid value for clipboard.ignored_apps: at most $CFG_LIST_MAX entries are allowed")
+                return .Err("invalid value for $key: at most $CFG_LIST_MAX entries are allowed")
             }
             seen.insert(s.clone(), true)
             next.push(s)
         }
     }
+    .Ok(next)
+}
+
+priv fn cfg_set_ignored_apps(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    let next = cfg_parse_app_list("clipboard.ignored_apps", val)?
+    ov.clip_ignore_set = Map.new()
+    for app in next { ov.clip_ignore_set.insert(app.clone(), true) }
     ov.clip_ignore = next
-    ov.clip_ignore_set = seen
     ov.ignored_apps_custom = true
     .Ok(())
 }
@@ -147,6 +154,21 @@ priv fn cfg_set_ignored_patterns(mut ov: OverrideStore, val: std.json.Value) -> 
     .Ok(())
 }
 
+/// The entries of a `menu_search.*` list, cleaned and without repeats.
+priv fn cfg_menu_search_list(key: str, list: MenuSearchList, val: std.json.Value) -> Result<Vec<str>, str> {
+    let raw = cfg_parse_list_items(key, val)?
+    let next = MenuSearchRules {}
+    for item in raw {
+        if menu_search_entry(list, item) is .None {
+            return .Err("invalid value for $key: each entry must be 1..$MENU_SEARCH_ENTRY_MAX bytes with no tabs or newlines")
+        }
+        if !next.add(list, item) && next.entries(list).len() >= MENU_SEARCH_ENTRIES_MAX {
+            return .Err("invalid value for $key: at most $MENU_SEARCH_ENTRIES_MAX entries are allowed")
+        }
+    }
+    .Ok(next.entries(list))
+}
+
 priv fn cfg_set_file_ignore_patterns(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
     let raw = cfg_parse_list_items("search.file_ignore_patterns", val)?
     let next: Vec<str> = []
@@ -166,6 +188,23 @@ priv fn cfg_set_file_ignore_patterns(mut ov: OverrideStore, val: std.json.Value)
     .Ok(())
 }
 
+priv fn cfg_set_app_folders(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    let raw = cfg_parse_list_items("search.app_folders", val)?
+    let prev = std.mem.replace(mut ov.app_folders, [])
+    for item in raw {
+        let folder = normalize_app_folder(item) ?? {
+            ov.app_folders = prev
+            return .Err("invalid value for search.app_folders: each folder must be an absolute or ~/ path (max $APP_FOLDER_MAX_BYTES bytes)")
+        }
+        if ov.app_folders.contains(folder) { continue }
+        if !OverrideStore.add_app_folder(mut ov, folder) {
+            ov.app_folders = prev
+            return .Err("invalid value for search.app_folders: at most $APP_FOLDERS_MAX entries are allowed")
+        }
+    }
+    .Ok(())
+}
+
 priv fn cfg_set_fallbacks(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
     if val is std.json.Value.Str { value } && std.text.lower(std.text.trim(value)) == "none" {
         OverrideStore.set_fallback_keys(mut ov, [])
@@ -173,21 +212,24 @@ priv fn cfg_set_fallbacks(mut ov: OverrideStore, val: std.json.Value) -> Result<
     }
     let raw = cfg_parse_list_items("search.fallbacks", val)?
     let ask = fallback_ask_ai_key()
+    let files = fallback_search_files_key()
     let next: Vec<str> = []
     for item in raw {
         let p = std.text.lower(std.text.trim(item))
         if p.len() == 0 || cfg_has_ascii_space(p) {
-            return .Err("invalid value for search.fallbacks: expected quicklink keywords (ql:<keyword>) or 'ai' without spaces")
+            return .Err("invalid value for search.fallbacks: expected quicklink keywords (ql:<keyword>), 'ai' or 'files' without spaces")
         }
         let k = if p == "ai" || p == "ask" {
             ask.clone()
+        } else if p == "files" {
+            files.clone()
         } else if p.contains(":") {
             p
         } else {
             "ql:$p"
         }
-        if k != ask && !(k.starts_with("ql:") && k.len() > 3) {
-            return .Err("invalid value for search.fallbacks: '$item' must be 'ai', '$ask', or 'ql:<keyword>'")
+        if k != ask && k != files && !(k.starts_with("ql:") && k.len() > 3) {
+            return .Err("invalid value for search.fallbacks: '$item' must be 'ai', '$ask', 'files', '$files', or 'ql:<keyword>'")
         }
         if !fallback_has(next, k) { next.push(k) }
     }
@@ -195,17 +237,30 @@ priv fn cfg_set_fallbacks(mut ov: OverrideStore, val: std.json.Value) -> Result<
     .Ok(())
 }
 
-priv fn cfg_set_extensions_disabled(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
-    let raw = cfg_parse_list_items("extensions.disabled", val)?
+priv fn cfg_parse_ext_keys(key: str, val: std.json.Value) -> Result<Vec<str>, str> {
+    let raw = cfg_parse_list_items(key, val)?
     let next: Vec<str> = []
     for item in raw {
         let k = std.text.trim(item)
         if !k.starts_with("ext:") || k.len() <= 4 || cfg_has_ascii_space(k) {
-            return .Err("invalid value for extensions.disabled: '$k' must start with 'ext:' and contain no spaces")
+            return .Err("invalid value for $key: '$k' must start with 'ext:' and contain no spaces")
         }
         if !next.contains(k) { next.push(k) }
     }
-    ov.ext_off = next
+    .Ok(next)
+}
+
+priv fn cfg_set_extensions_disabled(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    ov.ext_off = cfg_parse_ext_keys("extensions.disabled", val)?
+    .Ok(())
+}
+
+priv fn cfg_set_extensions_menu_bar(mut ov: OverrideStore, val: std.json.Value) -> Result<(), str> {
+    let next = cfg_parse_ext_keys("extensions.menu_bar", val)?
+    for k in next {
+        if ext_uri_pack_key(k).len() == 0 { return .Err("invalid value for extensions.menu_bar: '$k' must name a command (ext:<slug>/<name>)") }
+    }
+    ov.ext_menu_bar = next
     .Ok(())
 }
 
@@ -267,7 +322,11 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
                 _ => NumberFormat.Plain
             }
         }
-        ConfigKey.WindowGaps => ov.window_gaps_pt = cfg_parse_u64_range(key, val, WIN_GAP_MAX_PT)?
+        ConfigKey.WindowGaps => ov.window_gaps_pt = cfg_parse_u64_range(key, val, 0, WIN_GAP_MAX_PT)?
+        ConfigKey.WindowRepeat => ov.win_tiling.repeat = WinRepeatPress.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?) ?? .ChangeSize
+        ConfigKey.WindowDisplayWrap => ov.win_tiling.wrap_displays = cfg_parse_bool(key, val)?
+        ConfigKey.WindowDisplayScale => ov.win_tiling.scale_to_display = cfg_parse_bool(key, val)?
+        ConfigKey.WindowPortraitTiles => ov.win_tiling.portrait_tiles = cfg_parse_bool(key, val)?
         ConfigKey.ScreenSharePrivate => ov.screen_share_private = cfg_parse_bool(key, val)?
         ConfigKey.AutoUpdates => { ov.auto_updates = cfg_parse_bool(key, val)?; ov.auto_updates_set = true }
         ConfigKey.Appearance => {
@@ -291,8 +350,15 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
         }
         ConfigKey.AppIcon => ov.app_icon = cfg_parse_enum_str(key, id, val, platform, false)?
         ConfigKey.AppIconThread => ov.app_icon_blood = cfg_parse_bool(key, val)?
+        ConfigKey.IconTiles => ov.colored_icon_tiles = cfg_parse_bool(key, val)?
+        ConfigKey.ReturnToRoot => ov.return_to_root = ReturnToRoot.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
+        ConfigKey.EscapeKey => ov.escape_action = EscapeAction.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
+        ConfigKey.Suggestions => ov.suggestions = Suggestions.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
+        ConfigKey.Animations => ov.animations = cfg_parse_bool(key, val)?
+        ConfigKey.AsciiKeyboard => ov.ascii_keyboard = cfg_parse_bool(key, val)?
         ConfigKey.SearchFiles => ov.files_in_search = cfg_parse_bool(key, val)?
         ConfigKey.SearchFileIgnorePatterns => cfg_set_file_ignore_patterns(mut ov, val)?
+        ConfigKey.SearchAppFolders => cfg_set_app_folders(mut ov, val)?
         ConfigKey.SearchClipboard => { ov.clip_in_search = cfg_parse_bool(key, val)?; ov.clip_in_search_set = true }
         ConfigKey.SearchHideRowTypes => { ov.labs_hide_row_types = cfg_parse_bool(key, val)?; ov.labs_hide_row_types_set = true }
         ConfigKey.SearchInlineAutocomplete => { ov.labs_inline_ghost = cfg_parse_bool(key, val)?; ov.labs_inline_ghost_set = true }
@@ -332,7 +398,22 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
                 ov.snippets_auto_expand_set = true
             }
         }
+        ConfigKey.SnippetsEnterAction => {
+            let s = cfg_parse_enum_str(key, id, val, platform, false)?
+            ov.snippet_enter_action = if s == "copy" { ClipEnterAction.Copy } else { ClipEnterAction.Paste }
+        }
+        ConfigKey.SnippetsTrigger => ov.snippet_expansion.trigger = SnippetTrigger.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
+        ConfigKey.SnippetsDelay => ov.snippet_expansion.delay_ms = cfg_parse_u64_range(key, val, 0, SNIPPET_DELAY_MAX_MS)?
+        ConfigKey.SnippetsExcludedApps => ov.snippet_expansion.excluded_apps = cfg_parse_app_list(key, val)?
         ConfigKey.ClipEnabled => { ov.clip_enabled = cfg_parse_bool(key, val)?; ov.clip_enabled_set = true }
+        ConfigKey.EmojiSkinTone => ov.emoji_tone = SkinTone.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
+        ConfigKey.EmojiGridSize => ov.emoji_grid_size = EmojiGridSize.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
+        ConfigKey.MenuSearchIgnoredApps => ov.menu_search.ignored_apps = cfg_menu_search_list(key, MenuSearchList.Apps, val)?
+        ConfigKey.MenuSearchHidden => ov.menu_search.hidden = cfg_menu_search_list(key, MenuSearchList.Hidden, val)?
+        ConfigKey.MenuSearchAppleMenu => ov.menu_search.apple_menu = cfg_parse_bool(key, val)?
+        ConfigKey.MenuSearchShowDisabled => ov.menu_search.show_disabled = cfg_parse_bool(key, val)?
+        ConfigKey.MenuSearchDepth => ov.menu_search.depth = cfg_parse_u64_range(key, val, 1, MENU_SEARCH_DEPTH_MAX)?
+        ConfigKey.EmojiKeywordLanguage => ov.emoji_language = EmojiLanguage.from_slug(cfg_parse_enum_str(key, id, val, platform, false)?)
         ConfigKey.ClipEnterAction => {
             let s = cfg_parse_enum_str(key, id, val, platform, false)?
             ov.clip_enter_action = if s == "copy" { ClipEnterAction.Copy } else { ClipEnterAction.Paste }
@@ -364,6 +445,7 @@ priv fn config_set_on_overrides(mut ov: OverrideStore, idx: u64, val: std.json.V
         ConfigKey.ClipIgnoredApps => cfg_set_ignored_apps(mut ov, val)?
         ConfigKey.ClipIgnoredPatterns => cfg_set_ignored_patterns(mut ov, val)?
         ConfigKey.ExtensionsDisabled => cfg_set_extensions_disabled(mut ov, val)?
+        ConfigKey.ExtensionsMenuBar => cfg_set_extensions_menu_bar(mut ov, val)?
         ConfigKey.OpenCodeUrl => {
             let raw = std.text.trim(json_as_str(val) ?? return .Err("invalid value for opencode.url: expected a URL string"))
             if raw.len() == 0 {
@@ -405,6 +487,10 @@ priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform
         ConfigKey.DefaultCurrency => ov.default_currency = DEFAULT_CURRENCY
         ConfigKey.NumberFormat => ov.number_format = NumberFormat.Plain
         ConfigKey.WindowGaps => ov.window_gaps_pt = 0
+        ConfigKey.WindowRepeat => ov.win_tiling.repeat = .ChangeSize
+        ConfigKey.WindowDisplayWrap => ov.win_tiling.wrap_displays = true
+        ConfigKey.WindowDisplayScale => ov.win_tiling.scale_to_display = true
+        ConfigKey.WindowPortraitTiles => ov.win_tiling.portrait_tiles = false
         ConfigKey.ScreenSharePrivate => ov.screen_share_private = false
         ConfigKey.AutoUpdates => { ov.auto_updates = true; ov.auto_updates_set = false }
         ConfigKey.Appearance => ov.appearance = AppearanceMode.System
@@ -413,8 +499,15 @@ priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform
         ConfigKey.DefaultPanel => { ov.labs_focused_search = false; ov.labs_focused_search_set = false }
         ConfigKey.AppIcon => ov.app_icon = DEFAULT_APP_ICON
         ConfigKey.AppIconThread => ov.app_icon_blood = false
+        ConfigKey.IconTiles => ov.colored_icon_tiles = true
+        ConfigKey.ReturnToRoot => ov.return_to_root = ReturnToRoot.from_slug("automatic")
+        ConfigKey.EscapeKey => ov.escape_action = EscapeAction.from_slug("back")
+        ConfigKey.Suggestions => ov.suggestions = Suggestions.from_slug("all")
+        ConfigKey.Animations => ov.animations = true
+        ConfigKey.AsciiKeyboard => ov.ascii_keyboard = false
         ConfigKey.SearchFiles => ov.files_in_search = true
         ConfigKey.SearchFileIgnorePatterns => ov.file_ignore_patterns = []
+        ConfigKey.SearchAppFolders => ov.app_folders = []
         ConfigKey.SearchClipboard => { ov.clip_in_search = true; ov.clip_in_search_set = false }
         ConfigKey.SearchHideRowTypes => { ov.labs_hide_row_types = true; ov.labs_hide_row_types_set = false }
         ConfigKey.SearchInlineAutocomplete => { ov.labs_inline_ghost = true; ov.labs_inline_ghost_set = false }
@@ -433,7 +526,19 @@ priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform
             ov.snippets_auto_expand = true
             ov.snippets_auto_expand_set = false
         }
+        ConfigKey.SnippetsEnterAction => ov.snippet_enter_action = ClipEnterAction.Paste
+        ConfigKey.SnippetsTrigger => ov.snippet_expansion.trigger = SnippetTrigger.Typed
+        ConfigKey.SnippetsDelay => ov.snippet_expansion.delay_ms = 0
+        ConfigKey.SnippetsExcludedApps => ov.snippet_expansion.excluded_apps = []
         ConfigKey.ClipEnabled => { ov.clip_enabled = true; ov.clip_enabled_set = false }
+        ConfigKey.EmojiSkinTone => ov.emoji_tone = .None
+        ConfigKey.EmojiGridSize => ov.emoji_grid_size = EmojiGridSize.Medium
+        ConfigKey.MenuSearchIgnoredApps => ov.menu_search.ignored_apps = []
+        ConfigKey.MenuSearchHidden => ov.menu_search.hidden = []
+        ConfigKey.MenuSearchAppleMenu => ov.menu_search.apple_menu = false
+        ConfigKey.MenuSearchShowDisabled => ov.menu_search.show_disabled = true
+        ConfigKey.MenuSearchDepth => ov.menu_search.depth = MENU_SEARCH_DEPTH_DEFAULT
+        ConfigKey.EmojiKeywordLanguage => ov.emoji_language = EmojiLanguage.English
         ConfigKey.ClipEnterAction => ov.clip_enter_action = ClipEnterAction.Paste
         ConfigKey.ClipLinkPreviews => { ov.link_previews = true; ov.link_previews_set = false }
         ConfigKey.ClipRetention => ov.clip_retention = ClipRetention.Quarter
@@ -447,6 +552,7 @@ priv fn config_reset_on_overrides(mut ov: OverrideStore, id: ConfigKey, platform
         }
         ConfigKey.ClipIgnoredPatterns => ov.ignored_patterns = []
         ConfigKey.ExtensionsDisabled => ov.ext_off = []
+        ConfigKey.ExtensionsMenuBar => ov.ext_menu_bar = []
         ConfigKey.OpenCodeUrl => ov.opencode_url = ""
         ConfigKey.OpenCodeAiModel => ov.ai_model = ""
         ConfigKey.LabsExpandMotion => { ov.labs_expand_spring = false; ov.labs_expand_spring_set = false }

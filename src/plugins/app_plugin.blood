@@ -27,9 +27,18 @@ priv fn plugin_log_level_tag(level: plugin.LogLevel) -> str {
 }
 
 priv fn plugin_flush_logs(home: str, slug: str, inst: plugin.host.PluginInstance) needs { Store } {
-    if home.len() == 0 || slug.len() == 0 { return () }
-    let entries = inst.logs()
-    if entries.len() == 0 { return () }
+    plugin_write_log(home, slug, inst.logs())
+}
+
+/// Log why the module of `slug` did not start.
+priv fn plugin_log_failure(home: str, slug: str, reason: str, at_ms: i64) needs { Store } {
+    let ring = plugin.host.LogRing.new()
+    ring.push(.Error, "did not start: $reason", at_ms)
+    plugin_write_log(home, slug, ring.entries())
+}
+
+priv fn plugin_write_log(home: str, slug: str, entries: Vec<plugin.host.LogEntry>) needs { Store } {
+    if home.len() == 0 || slug.len() == 0 || entries.len() == 0 { return () }
     let path = plugin_log_path(home, slug)
     if path.len() == 0 { return () }
     let buf = std.bytes.Bytes.with_capacity(entries.len() * 64)
@@ -128,8 +137,8 @@ priv fn app_plugin_suspend(mut st: LauncherState, host: HostHandle, now_ns: u64)
                 let instance_id = st.live.plugin.instance_id
                 for eff in outcome.effects {
                     match eff {
-                        .StoreDirty => plugin_persist_kv(mut st, slug, instance_id, inst, false)
-                        .SecretsDirty => plugin_persist_kv(mut st, slug, instance_id, inst, true)
+                        .StoreDirty => plugin_persist_kv(mut st, slug, instance_id, mut inst, false)
+                        .SecretsDirty => plugin_persist_kv(mut st, slug, instance_id, mut inst, true)
                         _ => ()
                     }
                 }
@@ -297,6 +306,7 @@ priv fn app_plugin_spawn_bytes(
             app_plugin_show(mut st, mut vs, host)
         }
         .Err(trap) => {
+            plugin_log_failure(st.home, meta.slug, trap.reason, trap.at_ms)
             app_plugin_record_trap(mut st, host, trap, now_ns)
             if !no_view && !(st.mode is ViewMode.Plugin) {
                 app_enter_mode(mut st, mut vs, host, ViewMode.Plugin)
@@ -389,8 +399,8 @@ priv fn app_plugin_apply_outcome(
             .Toast { message } => app_plugin_toast(mut st, host, message, now_ns)
             .OpenUrl { url } => { let _ = Extensions.open_url(url) }
             .CalendarRead { req_id, read, may_prompt } => {
-                let instance_id = st.live.plugin.instance_id
-                if app_plugin_read_calendar(mut st, host, instance_id, req_id, read, may_prompt) is .Some(answer) { follow_ups.push(answer) }
+                let ask = PluginCalendarAsk { slug: st.live.plugin.slug.clone(), instance_id: st.live.plugin.instance_id, req_id, read: read.clone(), may_prompt }
+                if app_plugin_read_calendar(mut st, host, ask) is .Some(answer) { follow_ups.push(answer) }
             }
             .OpenApp { bundle_id } => {
                 if app_plugin_open_app(st, bundle_id) is .Some(problem) { app_plugin_toast(mut st, host, problem, now_ns) }
@@ -680,6 +690,7 @@ priv fn app_plugin_dispatch_action(
 /// Drain pending `YieldRequested` continuations and due plugin timers each frame.
 priv fn app_plugin_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     app_plugin_root_tick(mut st, host, now_ns)
+    app_plugin_background_tick(mut st, host, now_ns)
     if st.live.plugin.inst is .None || st.live.plugin.suspended { return () }
     if st.live.plugin.yield_pending {
         st.live.plugin.yield_pending = false

@@ -397,7 +397,7 @@ uint64_t switchblade_mac_schedule_read(uint64_t host, uint8_t *buf, uint64_t cap
 #define SB_CAL_READ_MAX_BYTES 262144u
 
 typedef struct {
-    NSString *cal_id, *title, *location, *url, *notes, *status, *response;
+    NSString *event_id, *cal_id, *title, *location, *url, *notes, *status, *response;
     long long start_s, end_s, start_offset_s, end_offset_s;
     bool all_day;
 } SwitchbladeCalendarEventRow;
@@ -466,11 +466,11 @@ static NSString *switchblade_calendar_event_row(SwitchbladeCalendarEventRow r) {
     NSString *link = switchblade_schedule_extract_meeting_url(r.url)
         ?: switchblade_schedule_extract_meeting_url(r.location)
         ?: switchblade_schedule_extract_meeting_url(r.notes);
-    return [NSString stringWithFormat:@"EV\t%@\t%@\t%lld\t%lld\t%lld\t%lld\t%d\t%@\t%@\t%@\t%@\n",
+    return [NSString stringWithFormat:@"EV\t%@\t%@\t%lld\t%lld\t%lld\t%lld\t%d\t%@\t%@\t%@\t%@\t%@\n",
         g2_tsv_field_ns(r.cal_id ?: @"", 256), g2_tsv_field_ns(r.title ?: @"", 512),
         r.start_s, r.end_s, r.start_offset_s, r.end_offset_s, r.all_day ? 1 : 0,
         g2_tsv_field_ns(r.location ?: @"", 512), g2_tsv_field_ns(link ?: @"", SB_SCHED_URL_MAX_BYTES),
-        r.status, r.response];
+        r.status, r.response, g2_tsv_field_ns(r.event_id ?: @"", 256)];
 }
 
 static NSString *switchblade_calendar_list_tsv(EKEventStore *store) {
@@ -509,7 +509,7 @@ static NSString *switchblade_calendar_events_tsv(EKEventStore *store, NSDate *fr
         }
         NSDate *end = ev.endDate ?: ev.startDate;
         NSString *row = switchblade_calendar_event_row((SwitchbladeCalendarEventRow){
-            .cal_id = ev.calendar.calendarIdentifier, .title = ev.title, .location = ev.location,
+            .event_id = ev.eventIdentifier, .cal_id = ev.calendar.calendarIdentifier, .title = ev.title, .location = ev.location,
             .url = ev.URL.absoluteString, .notes = ev.notes,
             .status = switchblade_calendar_status_name(ev.status),
             .response = switchblade_calendar_my_response(ev),

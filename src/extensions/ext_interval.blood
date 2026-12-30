@@ -1,0 +1,71 @@
+/// `interval` of a `schema = 2` command: how often the command also runs in the background.
+namespace switchblade
+
+priv const EXT_INTERVAL_MIN_S: u32 = 60
+priv const EXT_INTERVAL_MAX_S: u32 = 604_800
+
+/// Parse `<count>m`, `<count>h` or `<count>d` into seconds, from one minute to seven days.
+priv fn ext_interval_parse(raw: str) -> Option<u32> {
+    if raw.len() < 2 || raw.len() > 6 { return .None }
+    let unit: u64 = match raw.byte(raw.len() - 1) {
+        'm' => 60
+        'h' => 3600
+        'd' => 86_400
+        _ => return .None
+    }
+    let count: u64 = 0
+    for i: u64 in 0..(raw.len() - 1) {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        count = count * 10 + (b - '0').to_u64()
+    }
+    let seconds = count * unit
+    if seconds < EXT_INTERVAL_MIN_S.to_u64() || seconds > EXT_INTERVAL_MAX_S.to_u64() { return .None }
+    .Some(seconds.to_u32())
+}
+
+/// `15 minutes`, `1 hour`: the largest unit that divides `seconds`.
+priv fn ext_interval_label(seconds: u32) -> str {
+    let (count, unit) = if seconds % 86_400 == 0 { (seconds / 86_400, "day") }
+        else if seconds % 3600 == 0 { (seconds / 3600, "hour") }
+        else { (seconds / 60, "minute") }
+    if count == 1 { "1 $unit" } else { "$count ${unit}s" }
+}
+
+/// Check each command's `interval` and `menu_bar` against the resolved schema and command shape.
+priv fn ext_validate_intervals(mut m: ExtManifest, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    for i: u64 in 0..m.commands.len() {
+        if m.commands[i].menu_bar && m.schema != 2 {
+            ext_push_unknown_key(mut diags, strict, m.commands[i].line, "[[commands]]", "menu_bar")
+            m.commands[i].menu_bar = false
+        }
+        let c = m.commands[i]
+        if c.menu_bar && c.interval_raw is .None {
+            ext_push_err(mut diags, c.line, "ext.manifest.menu_bar_requires_interval", "command '${c.name}' sets menu_bar, which needs an interval")
+        }
+        let .Some((line, raw)) = c.interval_raw else { continue }
+        if m.schema != 2 {
+            ext_push_unknown_key(mut diags, strict, line, "[[commands]]", "interval")
+            continue
+        }
+        let runs_wasm = m.wasm.len() > 0 && c.url.len() == 0 && c.argv.len() == 0 && c.applescript.len() == 0 && c.prompt.len() == 0
+        if !runs_wasm || c.wasm_inline {
+            ext_push_err(mut diags, line, "ext.manifest.invalid_interval", "command '${c.name}' sets interval, which only applies to view and no-view WASM commands")
+            continue
+        }
+        match ext_interval_parse(raw) {
+            .Some(seconds) => m.commands[i].interval_s = .Some(seconds)
+            .None => ext_push_err(mut diags, line, "ext.manifest.invalid_interval", "invalid interval '$raw' (expected 1m to 7d, for example 15m, 2h or 1d)")
+        }
+    }
+}
+
+/// The key of a command's background switch in `extensions.disabled`.
+priv fn ext_background_key(uri_key: str) -> str {
+    "$uri_key#background"
+}
+
+/// True when the pack, the command and its background switch are all on.
+pub fn OverrideStore.ext_background_allows(o: OverrideStore, uri_key: str) -> bool {
+    OverrideStore.ext_allows(o, uri_key) && OverrideStore.ext_allows(o, ext_background_key(uri_key))
+}

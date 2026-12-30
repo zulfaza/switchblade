@@ -1,0 +1,90 @@
+/// Menu bar item that a command with `menu_bar = true` returns from `SLOT_MAIN` in a background run.
+namespace plugin
+
+pub const MAX_MENU_BAR_ITEMS: u64 = 16
+
+/// What a click on a menu row does. The host starts it after the instance is closed.
+@derive(Eq)
+pub enum MenuBarTarget {
+    /// A row that only shows text.
+    None
+    /// Launch another command of the same plugin.
+    Command { name: str, arg: str }
+    /// Open a URL whose scheme is in the `open` capability.
+    OpenUrl { url: str }
+}
+
+@derive(Eq)
+pub struct MenuBarItem {
+    pub title: str
+    pub target: MenuBarTarget = .None
+}
+
+/// `title` stands beside `icon` in the menu bar. An empty `icon` shows the extension's own icon.
+@derive(Eq)
+pub struct MenuBarView {
+    pub title: str = ""
+    pub icon: str = ""
+    pub items: Vec<MenuBarItem> = []
+}
+
+priv fn menu_bar_item_to_cbor(item: MenuBarItem) -> Cbor {
+    let m: Vec<(str, Cbor)> = [("t", .Text(item.title.clone()))]
+    match item.target {
+        .None => (),
+        .Command { name, arg } => {
+            push_kv(mut m, "c", .Text(name.clone()))
+            push_str_if(mut m, "a", arg)
+        },
+        .OpenUrl { url } => push_kv(mut m, "u", .Text(url.clone())),
+    }
+    .Map(move m)
+}
+
+priv fn menu_bar_item_from_cbor(c: Cbor) -> Result<MenuBarItem, str> {
+    expect_map(c)?
+    let command = opt_str_or(c, "c", "")?
+    let url = opt_str_or(c, "u", "")?
+    if command.len() > 0 && url.len() > 0 { return .Err("menu bar item has two targets") }
+    let arg = opt_str_or(c, "a", "")?
+    let target: MenuBarTarget = if command.len() > 0 {
+        .Command { name: command, arg }
+    } else if url.len() > 0 {
+        .OpenUrl { url }
+    } else {
+        .None
+    }
+    .Ok(MenuBarItem { title: req_str(c, "t")?, target })
+}
+
+priv fn push_menu_bar_view(mut m: Vec<(str, Cbor)>, v: MenuBarView) {
+    push_str_if(mut m, "ti", v.title)
+    push_str_if(mut m, "ic", v.icon)
+    if !v.items.is_empty() { push_kv(mut m, "it", .Array([menu_bar_item_to_cbor(it) for it in v.items])) }
+}
+
+priv fn menu_bar_view_from_cbor(c: Cbor) -> Result<MenuBarView, str> {
+    let raw = opt_array(c, "it")?
+    if raw.len() > MAX_MENU_BAR_ITEMS { return .Err("menu bar has more than $MAX_MENU_BAR_ITEMS items") }
+    let items: Vec<MenuBarItem> = Vec.with_capacity<MenuBarItem>(raw.len())
+    for i in 0..raw.len() {
+        items.push(menu_bar_item_from_cbor(raw[i])?)
+    }
+    .Ok(MenuBarView { title: opt_str_or(c, "ti", "")?, icon: opt_str_or(c, "ic", "")?, items: move items })
+}
+
+priv fn sanitize_menu_bar_target(target: MenuBarTarget) -> MenuBarTarget {
+    match target {
+        .None => .None,
+        .Command { name, arg } => .Command { name: sanitize_text(name, false), arg: sanitize_text(arg, false) },
+        .OpenUrl { url } => .OpenUrl { url: sanitize_text(url, false) },
+    }
+}
+
+priv fn sanitize_menu_bar_view(v: MenuBarView) -> MenuBarView {
+    let items: Vec<MenuBarItem> = Vec.with_capacity<MenuBarItem>(v.items.len())
+    for it in v.items {
+        items.push(MenuBarItem { title: sanitize_text(it.title, false), target: sanitize_menu_bar_target(it.target) })
+    }
+    MenuBarView { title: sanitize_text(v.title, false), icon: sanitize_text(v.icon, false), items: move items }
+}

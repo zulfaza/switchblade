@@ -153,6 +153,15 @@ priv fn dispatch_calendar_read(
     .Req(req_id)
 }
 
+/// Calls that act on, read from, or interrupt what the user does at the moment.
+priv fn needs_foreground(call: plugin.HostCall) -> bool {
+    match call {
+        .ClipRead { .. } | .ClipWrite { .. } | .ClipPaste { .. } | .ShellOpenUrl { .. } | .ShellClosePanel
+        | .SystemFrontmostApp | .SystemSelectedText | .SystemOpenApp { .. } | .NotifyToast { .. } => true,
+        _ => false,
+    }
+}
+
 /// Execute a decoded `HostCall` against `inst`, enforcing capability grants and recording effects.
 priv fn dispatch_host_call(
     mut inst: PluginInstance,
@@ -161,6 +170,9 @@ priv fn dispatch_host_call(
     user_gesture: bool,
     mut outcome: TurnOutcome,
 ) -> plugin.HostReply needs { Entropy } {
+    if inst.config.background && needs_foreground(call) {
+        return err_reply(.Denied, "not available in a background run")
+    }
     match call {
         .HttpSend(request) => dispatch_http_send(mut inst, request, mut outcome),
         .HttpCancel(req_id) => {
@@ -215,7 +227,7 @@ priv fn dispatch_host_call(
             if !inst.grants.store {
                 return err_reply(.Denied, "store capability not granted")
             }
-            match inst.kv.commit(ops, expect_rev) {
+            match inst.commit_kv(ops, expect_rev) {
                 .Ok(rev) => {
                     outcome.effects.push(.StoreDirty)
                     .Rev(rev)
@@ -240,6 +252,7 @@ priv fn dispatch_host_call(
                 return err_reply(.Io, inst.kv.load_error())
             }
             let previous: u64 = inst.kv.rev()
+            for key in inst.kv.keys_with(prefix) { inst.kv_journal.note(key) }
             let updated: u64 = inst.kv.clear_prefix(prefix)
             if updated != previous {
                 outcome.effects.push(.StoreDirty)
@@ -335,7 +348,7 @@ priv fn dispatch_host_call(
                     value: .Some(std.bytes.of_str(value)),
                 },
             ]
-            match inst.secrets.commit(ops, .None) {
+            match inst.commit_secrets(ops) {
                 .Ok(_) => {
                     outcome.effects.push(.SecretsDirty)
                     .Ok
@@ -354,7 +367,7 @@ priv fn dispatch_host_call(
                     value: .None,
                 },
             ]
-            match inst.secrets.commit(ops, .None) {
+            match inst.commit_secrets(ops) {
                 .Ok(_) => {
                     if existed {
                         outcome.effects.push(.SecretsDirty)

@@ -104,20 +104,20 @@ test "tpl_parse_arg parses name, default, optional/required, escaping, and rejec
     assert !tpl_has_args("{date format=\"{argument name=\\\"X\\\"}\"}")
 }
 
-test "tpl_collect_fields deduplicates repeated names, merges defaults, and caps at 3" {
+test "tpl_collect_fields deduplicates repeated names, merges defaults, and keeps every name" {
     let tpl = "Hi {argument name=\"Who\"} ({argument name=\"Who\" default=\"team\"}), {argument name=\"A\"} {argument name=\"B\" optional} {argument name=\"C\"}"
-    let spec = tpl_collect_fields(tpl)
-    assert spec.fields.len() == 3 && spec.overflow
-    assert spec.fields[0].name == "Who" && spec.fields[0].default_value == "team" && !spec.fields[0].required
-    assert spec.fields[1].name == "A" && spec.fields[1].required
-    assert spec.fields[2].name == "B" && !spec.fields[2].required
+    let fields = tpl_collect_fields(tpl)
+    assert fields.len() == 4 && fields[3].name == "C"
+    assert fields[0].name == "Who" && fields[0].default_value == "team" && !fields[0].required
+    assert fields[1].name == "A" && fields[1].required
+    assert fields[2].name == "B" && !fields[2].required
     assert tpl_has_args("{argument name=\"A\"}{argument name=\"B\"}{argument name=\"C\"}{argument name=\"D\"}")
 }
 
 test "snippet_expand_with_args keeps built-in tokens, cursor_back, and never expands recursively" {
     let tpl = "Hi {argument name=\"Who\"} / {argument name=\"Who\"} on {date} {time} {day} | {selection} | {clipboard} | {cursor}{argument name=\"Tail\"}"
-    let spec = tpl_collect_fields(tpl)
-    assert spec.fields.len() == 2 && !spec.overflow
+    let fields = tpl_collect_fields(tpl)
+    assert fields.len() == 2
     let vals: Vec<str> = ["{date}{cursor}{argument name=\"Tail\"}", "end!"]
     let ctx = SnippetExpandContext {
         now_s: tf_ctx().now_s,
@@ -125,36 +125,38 @@ test "snippet_expand_with_args keeps built-in tokens, cursor_back, and never exp
         clipboard: "{argument name=\"Who\"}",
         selection: "sel",
     }
-    let exp = snippet_expand_with_args(tpl, ctx, spec.fields, vals)
+    let exp = snippet_expand_with_args(tpl, ctx, fields, vals)
     assert exp.text == "Hi {date}{cursor}{argument name=\"Tail\"} / {date}{cursor}{argument name=\"Tail\"} on 2026-11-28 09:05 Saturday | sel | {argument name=\"Who\"} | end!"
     assert exp.cursor_back == 4
 }
 
-test "snippet expansion leaves fields past 3 literal and auto-expand excludes argument snippets" {
+test "snippet expansion leaves unknown fields literal and only macOS auto-expands argument snippets" {
     let tpl = "{argument name=\"A\"}-{argument name=\"B\"}-{argument name=\"C\"}-{argument name=\"D\"}"
-    let spec = tpl_collect_fields(tpl)
-    let exp = snippet_expand_with_args(tpl, tf_ctx(), spec.fields, ["1", "2", "3"])
-    assert exp.text == "1-2-3-{argument name=\"D\"}"
+    let fields = tpl_collect_fields(tpl)
+    assert snippet_expand_with_args(tpl, tf_ctx(), fields, ["1", "2", "3", "4"]).text == "1-2-3-4"
+    let first = tpl_collect_fields("{argument name=\"A\"}")
+    assert snippet_expand_with_args(tpl, tf_ctx(), first, ["1"]).text == "1-{argument name=\"B\"}-{argument name=\"C\"}-{argument name=\"D\"}"
 
     let store = SnippetStore.new()
     let _ = SnippetStore.add(mut store, SnippetInput { keyword: ";plain", name: "Plain", symbol: "", content: "Hello {date}" })
     let _ = SnippetStore.add(mut store, SnippetInput { keyword: ";ask", name: "Ask", symbol: "", content: "Hello {argument name=\"Name\"}" })
     let _ = SnippetStore.add(mut store, SnippetInput { keyword: ";opt", name: "Opt", symbol: "", content: "Note {argument name=\"N\" default=\"x\"}" })
-    let tsv = snippet_encode_expander_tsv(store)
+    let tsv = snippet_encode_expander_tsv(store, Platform.Windows)
     assert std.text.contains(tsv, ";plain\tHello {date}")
     assert !std.text.contains(tsv, ";ask")
     assert !std.text.contains(tsv, ";opt")
-    assert snippet_pending_expand("4\n;ask {argument name=\"Name\"}", tf_ctx()) is .None
-    assert snippet_pending_expand("6\n;plain {date}", tf_ctx()) is .Some
+    assert snippet_encode_expander_tsv(store, Platform.MacOS).contains(";ask\tHello {argument")
+    assert snippet_pending_expand(snip_typed(";k\n;ask {argument name=\"Name\"}"), tf_ctx()) is .None
+    assert snippet_pending_expand(snip_typed(";k\n;plain {date}"), tf_ctx()) is .Some
 }
 
 test "quicklink_url_with_args percent-encodes arguments and query in a single pass" {
     let links = merge_quicklinks_tsv("iss\tIssues\thttps://github.com/{argument name=\"Owner\" default=\"anomalyco\"}/{argument name=\"Repo\"}/{argument name=\"Owner\"}?q={query}\tlink\n")
     let ql = links[links.len() - 1].clone()
     assert quicklink_takes_query(ql) && quicklink_has_args(ql)
-    let spec = tpl_collect_fields(ql.url)
-    assert spec.fields.len() == 2 && !spec.overflow
-    let out = quicklink_url_with_args(ql, "{argument name=\"Owner\"} bug", spec.fields, ["my org", "a&b/c {query}"])
+    let fields = tpl_collect_fields(ql.url)
+    assert fields.len() == 2
+    let out = quicklink_url_with_args(ql, "{argument name=\"Owner\"} bug", fields, ["my org", "a&b/c {query}"])
     assert out == "https://github.com/my%20org/a%26b%2Fc%20%7Bquery%7D/my%20org?q=%7Bargument%20name%3D%22Owner%22%7D%20bug"
     assert match_quicklink_keyword(links, "iss") is .Some
 
@@ -210,6 +212,103 @@ test "snippet template form supports Tab, Shift-Tab, required/optional validatio
         assert st.overlay.tpl_form.active == 0
         app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 17)
         assert !template_form_open(st) && st.overlay.toast == "Pasted Greet" && st.catalog.usage.stats.len() == 1
+    }
+}
+
+test "a typed keyword with arguments opens a small prompt that returns to its app" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, false)
+        st.platform = Platform.MacOS
+        let _ = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";hi", name: "Greet", symbol: "", content: "Hi {argument name=\"Name\"}" })
+        let vs = LauncherViewState.new()
+        st.visible = false
+        st.query = "safari"
+        app_prompt_typed_snippet(mut st, mut vs, host, snip_typed(";hi\nHi {argument name=\"Other\"}"), 10)
+        assert !st.visible && !template_form_open(st)
+
+        app_prompt_typed_snippet(mut st, mut vs, host, snip_typed(";hi\nHi {argument name=\"Name\"}"), 11)
+        assert st.visible && TemplateFormState.is_prompt(st.overlay.tpl_form) && template_form_height(st.overlay.tpl_form) < PANEL_H
+        assert ui_warnings_json(tf_snapshot(mut vs, st).audit_warnings) == "[]"
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 12)
+        assert !st.visible && !template_form_open(st) && st.catalog.snippet_usage.items.len() == 0
+
+        app_prompt_typed_snippet(mut st, mut vs, host, snip_typed(";hi\nHi {argument name=\"Name\"}"), 13)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 14)
+        assert st.visible && st.overlay.tpl_form.note == "Enter Name"
+        tf_type(mut st, mut vs, host, "Ada")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 15)
+        assert !st.visible && !template_form_open(st) && st.catalog.snippet_usage.items.len() == 1
+        assert st.catalog.usage.stats.len() == 1 && st.catalog.usage.affs.len() == 0
+    }
+}
+
+test "a pick list starts on its default or first option and keeps a value for optional fields" {
+    let tpl = "{argument name=\"Env\" options=\"dev, staging ,, prod, dev\"} {argument name=\"Region\" options=\"eu, us\" default=\"ap\"} {argument name=\"Tag\" options=\"a, b\" optional} {argument name=\"Env\"}"
+    let form = TemplateFormState {}
+    TemplateFormState.open_snippet(mut form, snippet_record(SnippetId { raw: 1 }, SnippetInput { keyword: ";d", name: "Deploy", symbol: "", content: tpl.clone() }), tpl, SnippetDelivery.Paste)
+    assert TemplateFormState.values(form) == ["dev", "ap", ""]
+    assert form.fields[0].input == TemplateFieldInput.Choice { options: ["dev", "staging", "prod"] }
+    assert form.fields[1].input == TemplateFieldInput.Choice { options: ["ap", "eu", "us"] }
+    assert form.fields[2].input == TemplateFieldInput.Choice { options: ["", "a", "b"] }
+    assert tpl_parse_arg("{argument name=\"X\" options=\" , \"}", 0) is .None
+    assert tpl_parse_arg("{argument name=\"X\" options=\"a\" options=\"b\"}", 0) is .None
+    assert snippet_editor_placeholder_issue("{argument name=\"X\" options=\"\"}").contains("options=")
+}
+
+test "a pick list changes with the arrow keys, a letter, Backspace and its arrows, and submits its choice" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = tf_launcher(ViewMode.Snippets)
+        let id = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";dep", name: "Deploy", symbol: "", content: "{argument name=\"Env\" options=\"dev, staging, prod\"}/{argument name=\"Tag\" options=\"stable, beta\" optional}" })
+        app_refilter_snippets(mut st, .Some(id))
+        let vs = LauncherViewState.new()
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 10)
+        app_handle_key(mut st, mut vs, host, KEY_LEFT, 0, 11)
+        assert view_tpl_preview_text(st, st.overlay.tpl_form, 0) == "prod/"
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 12)
+        assert view_tpl_preview_text(st, st.overlay.tpl_form, 0) == "dev/"
+        tf_type(mut st, mut vs, host, "Sx")
+        assert view_tpl_preview_text(st, st.overlay.tpl_form, 0) == "staging/"
+        app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 13)
+        assert view_tpl_preview_text(st, st.overlay.tpl_form, 0) == "staging/"
+
+        let snap = tf_snapshot(mut vs, st)
+        assert ui_warnings_json(snap.audit_warnings) == "[]"
+        assert tf_find(snap, "tpl:field:0") is .Some(UiElement { value: "staging", .. })
+        let next = tpl_next_rect(tpl_field_rect(1))
+        let _ = app_template_form_click(mut st, mut vs, host, next.x + 4.0, next.y + 4.0, 14)
+        assert st.overlay.tpl_form.active == 1
+        assert view_tpl_preview_text(st, st.overlay.tpl_form, 0) == "staging/stable"
+        app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 15)
+        assert view_tpl_preview_text(st, st.overlay.tpl_form, 0) == "staging/"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 16)
+        assert !template_form_open(st) && st.overlay.toast == "Pasted Deploy"
+    }
+}
+
+test "a long form scrolls to the active field and to the first missing one" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = tf_launcher(ViewMode.Snippets)
+        let content = ""
+        for i: u64 in 0..8 { content = content.concat("{argument name=\"F$i\"}") }
+        let id = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";long", name: "Long", symbol: "", content })
+        app_refilter_snippets(mut st, .Some(id))
+        let vs = LauncherViewState.new()
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 10)
+        app_handle_key(mut st, mut vs, host, KEY_TAB, MOD_SHIFT, 11)
+        assert st.overlay.tpl_form.active == 7
+        let snap = tf_snapshot(mut vs, st)
+        assert ui_warnings_json(snap.audit_warnings) == "[]"
+        assert tf_find(snap, "tpl:field:2") is .None
+        assert tf_find(snap, "tpl:field:7") is .Some(UiElement { selected: true, .. })
+        let well = tpl_field_rect(0)
+        let _ = app_template_form_click(mut st, mut vs, host, well.x + 4.0, well.y + 4.0, 12)
+        assert st.overlay.tpl_form.active == 3
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 13)
+        assert st.overlay.tpl_form.active == 0 && st.overlay.tpl_form.note == "Enter F0"
+        assert tf_find(tf_snapshot(mut vs, st), "tpl:field:0") is .Some
     }
 }
 

@@ -406,17 +406,6 @@ static AXUIElementRef wins_find_ax_window_mode(pid_t pid, uint32_t wid, bool exa
 static AXUIElementRef wins_find_ax_window(pid_t pid, uint32_t wid) { return wins_find_ax_window_mode(pid, wid, false); }
 static AXUIElementRef wins_find_ax_window_exact(pid_t pid, uint32_t wid32) { return wins_find_ax_window_mode(pid, wid32, true); }
 
-uint64_t switchblade_mac_windows_request(uint64_t host) {
-    wins_ensure_init();
-    uint64_t target = switchblade_desktop_live_host(host);
-    if (!target) return 0uLL;
-    dispatch_async(g_wins_enum_q, ^{
-        wins_enumerate_into_slot();
-        switchblade_desktop_notify_host(target, SWITCHBLADE_MENU_WINDOWS_READY);
-    });
-    return 1uLL;
-}
-
 uint64_t switchblade_mac_windows_read(uint64_t host, uint8_t *buf, uint64_t cap) {
     (void)host;
     return g2_tsv_slot_read(&g_wins_slot, buf, cap, false);
@@ -426,7 +415,7 @@ uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pi
     (void)host;
     wins_ensure_init();
     if (pid_u == 0uLL || pid_u > 0x7FFFFFFFuLL) return 0uLL;
-    if (op < SWITCHBLADE_WIN_OP_FOCUS || op > SWITCHBLADE_WIN_OP_QUIT) return 0uLL;
+    if (op < SWITCHBLADE_WIN_OP_FOCUS || op > SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN) return 0uLL;
     pid_t pid = (pid_t)pid_u;
     if (pid == getpid()) return 0uLL;
     uint32_t wid32 = (uint32_t)wid;
@@ -438,6 +427,11 @@ uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pi
 
             if (op == SWITCHBLADE_WIN_OP_QUIT) {
                 (void)[app terminate];
+                return;
+            }
+
+            if (op == SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN) {
+                (void)(app.isHidden ? [app unhide] : [app hide]);
                 return;
             }
 
@@ -636,7 +630,7 @@ static void wins_append_metrics_win(NSMutableString *out, pid_t pid, uint32_t wi
 
 #include "window_frame_write.h"
 
-static bool wins_apply_frame_strict(pid_t pid, uint32_t wid32, float x, float y, float w, float h) {
+static bool wins_apply_frame_strict(pid_t pid, uint32_t wid32, CGRect dst, CGRect visible) {
     if (!AXIsProcessTrusted()) return false;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     if (!app || app.terminated || app.isHidden || app.activationPolicy != NSApplicationActivationPolicyRegular) return false;
@@ -645,32 +639,47 @@ static bool wins_apply_frame_strict(pid_t pid, uint32_t wid32, float x, float y,
     AXUIElementRef win = wins_find_ax_window_exact(pid, wid32);
     if (!win) return false;
     AXUIElementSetMessagingTimeout(win, 0.15f);
-    bool ok = (wins_ax_caps_flags(win, true, false) == (1u | 16u | 32u | 64u)) && wins_ax_write_frame(pid, win, x, y, w, h);
+    bool ok = (wins_ax_caps_flags(win, true, false) == (1u | 16u | 32u | 64u)) && wins_ax_write_frame(pid, win, dst, visible);
     CFRelease(win);
     return ok;
 }
 
 // Request a bounded scan only for a pairing or saved-layout operation.
 #include "window_layouts.h"
+#include "window_place.h"
+
+uint64_t switchblade_mac_windows_request(uint64_t host, uint64_t scan) {
+    wins_ensure_init();
+    uint64_t target = switchblade_desktop_live_host(host);
+    if (!target) return 0uLL;
+    NSMutableString *frames = nil;
+    if (scan == (uint64_t)SB_WM_REQ_WFRAME) {
+        frames = [NSMutableString stringWithCapacity:4096u];
+        wins_append_displays(frames);
+    }
+    dispatch_async(g_wins_enum_q, ^{
+        @autoreleasepool {
+            wins_enumerate_into_slot();
+            if (frames) {
+                if (AXIsProcessTrusted()) wins_append_layout_frames(frames);
+                (void)g2_tsv_slot_store(&g_wins_frames_slot, g2_tsv_slot_next_seq(&g_wins_frames_slot), frames);
+            }
+            switchblade_desktop_notify_host(target, SWITCHBLADE_MENU_WINDOWS_READY);
+        }
+    });
+    return 1uLL;
+}
 
 uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8_t *buf, uint64_t cap) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!switchblade_desktop_live_host(host) || !d || !buf || cap == 0) return 0uLL;
+    if (scan == (uint64_t)SB_WM_READ_FRAMES) return g2_tsv_slot_read(&g_wins_frames_slot, buf, cap, true);
     uint32_t req_flags = (uint32_t)(scan & (SB_WM_REQ_WIN | SB_WM_REQ_WFRAME));
     bool want_win = (req_flags & SB_WM_REQ_WIN) != 0u;
     @autoreleasepool {
         NSMutableString *resp = [NSMutableString stringWithCapacity:(req_flags != 0u) ? 4096u : 1024u];
-        [resp appendString:@"WINFRAME_V1\n"];
-        NSArray<NSScreen *> *screens = NSScreen.screens;
-        double primary_h = screens.count > 0 ? (double)screens.firstObject.frame.size.height : (double)CGRectGetHeight(CGDisplayBounds(CGMainDisplayID()));
-        [resp appendFormat:@"PRIMARY\t%.2f\n", primary_h];
-        for (NSUInteger i = 0; i < screens.count; i++) {
-            NSScreen *scr = screens[i];
-            NSRect f = scr.frame, v = scr.visibleFrame;
-            [resp appendFormat:@"SCR\t%lu\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t%.2f\n",
-                (unsigned long)i, (double)f.origin.x, (double)f.origin.y, (double)f.size.width, (double)f.size.height,
-                (double)v.origin.x, (double)v.origin.y, (double)v.size.width, (double)v.size.height, (double)scr.backingScaleFactor];
-        }
+        wins_append_displays(resp);
+        wins_append_placed(resp);
         if (AXIsProcessTrusted()) {
             pid_t target_pid = wins_resolve_prev_target_pid(d);
             bool got = false;
@@ -709,8 +718,11 @@ uint64_t switchblade_mac_window_metrics_read(uint64_t host, uint64_t scan, uint8
 }
 
 uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t pid_u, float x, float y, float w, float h, uint64_t op) {
-    if (!switchblade_desktop_live_host(host) || pid_u == 0uLL || pid_u > 0x7FFFFFFFuLL || (pid_t)pid_u == getpid() || op > 4uLL) return 0uLL;
+    uint64_t target = switchblade_desktop_live_host(host);
+    if (!target || pid_u == 0uLL || pid_u > 0x7FFFFFFFuLL || (pid_t)pid_u == getpid() || op > 5uLL) return 0uLL;
     wins_ensure_init();
+    CGRect dst = CGRectMake((CGFloat)x, (CGFloat)y, (CGFloat)w, (CGFloat)h);
+    CGRect visible = wins_visible_rect(dst);
     pid_t pid = (pid_t)pid_u;
     uint32_t wid32 = (uint32_t)wid;
     if (op == 4uLL) {
@@ -722,7 +734,7 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
         dispatch_async(g_wins_action_q, ^{
             @autoreleasepool {
                 if (!box.cancelled) {
-                    box.ok = wins_apply_frame_strict(pid, wid32, x, y, w, h) ? YES : NO;
+                    box.ok = wins_apply_frame_strict(pid, wid32, dst, visible) ? YES : NO;
                 }
                 atomic_store(&g_wins_strict_busy, false);
                 dispatch_semaphore_signal(sem);
@@ -761,10 +773,17 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
             if (!win) win = wins_find_ax_window(pid, wid32);
             if (!win) return;
             AXUIElementSetMessagingTimeout(win, 0.15f);
-            if (op == 0uLL) {
-                if (wins_ax_is_bool_true(win, kAXFullScreenAttribute)) (void)AXUIElementSetAttributeValue(win, kAXFullScreenAttribute, kCFBooleanFalse);
+            if (op == 0uLL || op == 5uLL) {
                 if (wins_ax_is_bool_true(win, kAXMinimizedAttribute)) (void)AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, kCFBooleanFalse);
-                (void)wins_ax_write_frame_mode(pid, win, x, y, w, h, false);
+                SbWinPlace *place = [[SbWinPlace alloc] init];
+                place->win = (AXUIElementRef)CFRetain(win);
+                place->pid = pid;
+                place->wid = wid32;
+                place->host = target;
+                place->dst = dst;
+                place->visible = visible;
+                place->keep_fullscreen = op == 5uLL;
+                wins_place_start(place);
             } else {
                 bool want = (op == 3uLL) ? !wins_ax_is_bool_true(win, kAXFullScreenAttribute) : (op == 2uLL);
                 (void)AXUIElementSetAttributeValue(win, kAXFullScreenAttribute, want ? kCFBooleanTrue : kCFBooleanFalse);

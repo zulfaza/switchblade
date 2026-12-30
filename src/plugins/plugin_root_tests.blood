@@ -37,7 +37,7 @@ priv fn prt_fallback_row(query: str) -> DisplayRow {
         subtitle: "OpenCode",
         kind_label: "Ask AI",
         copy_text: query.clone(),
-        ask_prompt: query.clone(),
+        run: CommandRun.AskAi { prompt: query.clone() },
     }
 }
 
@@ -238,13 +238,13 @@ test "plugin_merge_inline_rows caps per provider, ignores stale query, and gates
         // First non-destructive action label is "Copy" (skips destructive "Delete").
         assert rows[i].run_label == "Copy"
     }
-    assert rows[6].ask_prompt == "uuid"
+    assert rows[6].run == CommandRun.AskAi { prompt: "uuid" }
 
     // With 0 non-fallback regular rows (only an Ask AI fallback): fallback_only items are appended.
     let fb_only_rows: Vec<DisplayRow> = [prt_fallback_row("uuid")]
     plugin_merge_inline_rows(mut fb_only_rows, [p_fb.clone()], "uuid")
     assert fb_only_rows.len() == 3
-    assert fb_only_rows[0].ask_prompt == "uuid"
+    assert fb_only_rows[0].run == CommandRun.AskAi { prompt: "uuid" }
     assert fb_only_rows[1].plugin_uri == "ext:c/inline" && fb_only_rows[1].plugin_item_id == "fb-0"
     assert fb_only_rows[2].plugin_uri == "ext:c/inline" && fb_only_rows[2].plugin_item_id == "fb-1"
 
@@ -402,13 +402,193 @@ test "HttpOwner.Plugin ignores stale instance_id across view, inline, and widget
     }
 }
 
+priv fn prt_background_catalog(keys: str) -> ExtRegistry {
+    let parsed = parse_ext_manifest("schema = 2\nslug = \"feeds\"\ntitle = \"Feeds\"\nwasm = \"p.wasm\"\n[[commands]]\nname = \"top\"\ntitle = \"Top\"\n$keys", true)
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert parsed.ok && ExtRegistry.register_manifest(mut reg, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/cfg/extensions/feeds/switchblade.toml", "", "")
+    reg
+}
+
+test "interval accepts one minute to seven days on view and no-view commands" {
+    assert ext_interval_parse("1m") == .Some(60) && ext_interval_parse("7d") == .Some(604_800) && ext_interval_parse("2h") == .Some(7_200)
+    for bad in ["0m", "30s", "8d", "m", "15", "-1m", "1.5h", ""] { assert ext_interval_parse(bad) is .None }
+    assert ext_interval_label(900) == "15 minutes" && ext_interval_label(3_600) == "1 hour"
+    assert !parse_ext_manifest("schema = 2\nslug = \"x\"\nwasm = \"p.wasm\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\nmode = \"inline\"\ninterval = \"5m\"\n", true).ok
+    assert !parse_ext_manifest("schema = 1\nslug = \"x\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\nurl = \"https://example.com\"\ninterval = \"5m\"\n", true).ok
+
+    // `menu_bar` is a schema 2 key too: a schema 1 manifest gets no switch for it.
+    let v1 = "schema = 1\nslug = \"x\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\nurl = \"https://example.com\"\ninterval = \"5m\"\nmenu_bar = true\n"
+    assert parse_ext_manifest(v1, true).diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.unknown_key" && d.message.contains("menu_bar") })
+    let lenient = parse_ext_manifest(v1, false)
+    assert lenient.ok && !lenient.manifest.commands[0].menu_bar
+}
+
+test "background jobs follow the pack, command and refresh switches and back off after failures" {
+    let reg = prt_background_catalog("interval = \"15m\"\n")
+    let ov = OverrideStore.new()
+    let jobs = plugin_background_plan(reg, ov, 100)
+    assert jobs.len() == 1 && jobs[0].uri_key == "ext:feeds/top" && jobs[0].interval_s == 900 && jobs[0].due_s == 100
+    for key in ["ext:feeds", "ext:feeds/top", "ext:feeds/top#background"] {
+        let off = OverrideStore.new()
+        assert OverrideStore.set_ext_on(mut off, key, false)
+        assert plugin_background_plan(reg, off, 100).len() == 0
+    }
+    assert ext_toggle_rows(reg, ov).any(|r: ExtToggleRow| -> bool { r.key == "ext:feeds/top#background" && r.on })
+    assert plugin_background_plan(prt_background_catalog(""), ov, 100).len() == 0
+
+    assert plugin_background_delay_s(60, 0) == 60 && plugin_background_delay_s(60, 1) == 120 && plugin_background_delay_s(60, 3) == 480
+    assert plugin_background_delay_s(3_600, 30) == 86_400 && plugin_background_delay_s(604_800, 5) == 604_800
+
+    // A job waits for its time, and a clock that went back does not stop it.
+    assert !plugin_background_is_due(jobs[0], 99) && plugin_background_is_due(jobs[0], 100)
+    let late = plugin_background_plan(reg, ov, 100_000)
+    assert plugin_background_is_due(late[0], 100)
+}
+
+test "a menu bar item exists only while its switch is on, and its clicks stay inside the extension's grants" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, false)
+        st.visible = false
+        st.catalog.exts = prt_background_catalog("interval = \"1h\"\nmenu_bar = true\n")
+        app_plugin_sync_background(mut st, host, 0)
+        assert st.live.plugin_root.background.len() == 1 && st.live.plugin_root.menu_bars.len() == 0
+        assert ext_toggle_rows(st.catalog.exts, st.overrides).any(|r: ExtToggleRow| -> bool { r.key == "ext:feeds/top#menubar" && !r.on })
+
+        assert OverrideStore.set_ext_row(mut st.overrides, "ext:feeds/top#menubar", true)
+        app_plugin_sync_background(mut st, host, 0)
+        assert st.live.plugin_root.menu_bars.len() == 1 && st.live.plugin_root.background[0].due_s == 0
+        let slot = st.live.plugin_root.menu_bars[0].slot
+
+        let long = std.text.repeat("x", 400)
+        st.live.plugin_root.menu_bars[0].view = plugin_menu_bar_bound(plugin.MenuBarView {
+            title: long.clone(),
+            items: [
+                plugin.MenuBarItem { title: "Open", target: .Command { name: "top", arg: "a" } },
+                plugin.MenuBarItem { title: "Text only" },
+                plugin.MenuBarItem { title: "Blocked", target: .OpenUrl { url: "ssh://example.com" } },
+                plugin.MenuBarItem { title: "Site", target: .OpenUrl { url: "https://example.com" } },
+            ],
+        }, plugin.Grants { open_schemes: ["https://"] })
+        let bars = st.live.plugin_root.menu_bars.clone()
+        assert bars[0].view.title.len() < 70 && bars[0].view.items.len() == 4
+        assert plugin_menu_bar_text(bars[0]).ends_with("\n1Open\n0Text only\n0Blocked\n1Site")
+        let base = ((slot << 16) | (bars[0].generation.to_u32() << 8)).to_i32()
+        assert plugin_menu_bar_pick(bars, base) == .Some(.Launch { uri_key: "ext:feeds/top", arg: "a" })
+        assert plugin_menu_bar_pick(bars, base + 1) is .None && plugin_menu_bar_pick(bars, base + 2) is .None
+        assert plugin_menu_bar_pick(bars, base + 3) == .Some(.OpenUrl { url: "https://example.com" })
+        assert plugin_menu_bar_pick(bars, base + 9) is .None && plugin_menu_bar_pick(bars, base + 256) is .None && plugin_menu_bar_pick(bars, -1) is .None
+
+        // Texts over their limits lose their target, and the icon its name.
+        let over = plugin_menu_bar_bound(plugin.MenuBarView {
+            icon: long.clone(),
+            items: [
+                plugin.MenuBarItem { title: "Name", target: .Command { name: long.clone(), arg: "" } },
+                plugin.MenuBarItem { title: "Argument", target: .Command { name: "top", arg: std.text.repeat("x", 2_000) } },
+                plugin.MenuBarItem { title: "Link", target: .OpenUrl { url: "https://example.com/${std.text.repeat("x", 5_000)}" } },
+            ],
+        }, plugin.Grants { open_schemes: ["https://"] })
+        assert over.icon == "" && over.items.len() == 3 && !over.items.any(|it: plugin.MenuBarItem| -> bool { !(it.target is .None) })
+
+        // A finished run draws the item, closes its instance and plans the next run.
+        let drawn = plugin.encode_view(.MenuBar(plugin.MenuBarView { title: "Review", items: [plugin.MenuBarItem { title: "Room 4" }] }))
+        let body: Vec<u8> = [0x41, 0x00, 0x41]
+        pt_push_sleb_i32(mut body, drawn.len().to_i32())
+        body.push(0x10)
+        body.push(0x00)
+        body.push(0x41)
+        body.push(0x00)
+        let ctx = plugin.InitContext { trigger: .Schedule { name: "top" }, plugin: plugin.Info { slug: "feeds", version: "0.1.0" } }
+        let turn = plugin.host.TurnInput { now_ms: 1_000, mono_ms: 1, clipboard_text: "", clipboard_html: "" }
+        let spawned = plugin.host.PluginInstance.spawn(pt_build_wasm([0x42, 0x01], body, drawn).view_of(), plugin.Grants {}, plugin.host.Config { background: true }, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, turn)
+        let .Ok((inst, _)) = spawned else { assert false; return }
+        st.live.plugin_root.background[0].failures = 3
+        app_plugin_background_settle(mut st, host, "ext:feeds/top", true, PluginBackgroundRun { inst: move inst, instance_id: 9, req_map: [], deadline_ns: 1, events: 1 })
+        assert st.live.plugin_root.menu_bars[0].view.title == "Review" && st.live.plugin_root.menu_bars[0].view.items.len() == 1
+        assert st.live.plugin_root.background[0].failures == 0 && st.live.plugin_root.background[0].run is .None
+        assert st.live.plugin_root.background[0].due_s >= now_epoch_s() + 3_590
+
+        // The menu that was open during the redraw starts nothing; its own rows still work.
+        assert plugin_menu_bar_pick(st.live.plugin_root.menu_bars, base) is .None
+        assert plugin_menu_bar_pick(st.live.plugin_root.menu_bars, base + 254) == .Some(.Refresh { uri_key: "ext:feeds/top" })
+
+        // A new version clears what the old one drew and keeps the item in its place.
+        st.catalog.exts.packs[0].version = "9.9.9"
+        app_plugin_sync_background(mut st, host, 0)
+        let renewed = st.live.plugin_root.menu_bars[0]
+        assert renewed.slot == slot && renewed.view == plugin.MenuBarView {} && st.live.plugin_root.background[0].due_s == 0
+
+        let vs = LauncherViewState.new()
+        app_plugin_menu_bar_click(mut st, mut vs, host, base + 255, 1_000)
+        assert !OverrideStore.ext_menu_bar_on(st.overrides, "ext:feeds/top")
+        app_plugin_sync_background(mut st, host, 0)
+        assert st.live.plugin_root.menu_bars.len() == 0 && st.live.plugin_root.background.len() == 1
+    }
+}
+
+test "a plugin starts only sandboxed sibling commands, and a launch from outside the panel gets no old selection" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.catalog.exts = prt_background_catalog("[[commands]]\nname = \"tool\"\ntitle = \"Tool\"\nargv = [\"/bin/echo\", \"{arg}\"]\n[[commands]]\nname = \"say\"\ntitle = \"Say\"\napplescript = \"beep\"\n[[commands]]\nname = \"web\"\ntitle = \"Web\"\nurl = \"https://example.com/?q={arg}\"\n")
+        st.visible = false
+        for name in ["tool", "say", "web", "missing"] {
+            assert !app_launch_plugin_target(mut st, mut vs, host, "ext:feeds/$name", "--chosen", 1_000)
+        }
+
+        st.input.context_sel = "from the last summon"
+        st.chat.ctx = ContextAttachment { status: AxStatus.Ready, app_name: "Editor", selected_text: "from the last summon", attached: true }
+        assert app_launch_plugin_target(mut st, mut vs, host, "ext:feeds/top", "", 2_000)
+        assert app_script_selection(st) == ""
+        assert OverrideStore.set_ext_on(mut st.overrides, "ext:feeds/top", false)
+        assert !app_launch_plugin_target(mut st, mut vs, host, "ext:feeds/top", "", 3_000)
+    }
+}
+
+test "a background run that cannot start counts as a failure, and sleep starts no run" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, false)
+        st.visible = false
+        st.catalog.exts = prt_background_catalog("interval = \"1m\"\n")
+        app_plugin_background_tick(mut st, host, 1_000)
+        assert st.live.plugin_root.background.len() == 1 && st.live.plugin_root.background[0].failures == 0
+
+        st.live.plugin_root.background[0].due_s = 0
+        app_plugin_background_sleep(mut st, host)
+        app_plugin_background_tick(mut st, host, 2_000)
+        assert st.live.plugin_root.background[0].failures == 0 && plugin_background_wait_ms(st.live.plugin_root, false, 0, 0) is .None
+
+        app_plugin_background_wake(mut st, 0)
+        st.live.plugin_root.background[0].due_s = 0
+
+        // An open panel starts no run and does not wake the event loop for one.
+        st.visible = true
+        app_plugin_background_tick(mut st, host, 2_500)
+        assert st.live.plugin_root.background[0].failures == 0 && plugin_background_wait_ms(st.live.plugin_root, true, 0, 0) is .None
+        assert plugin_background_wait_ms(st.live.plugin_root, false, 0, 0) == .Some(250)
+        st.visible = false
+        app_plugin_background_tick(mut st, host, 3_000)
+        let job = st.live.plugin_root.background[0]
+        assert job.failures == 1 && job.run is .None && job.due_s >= now_epoch_s() + 100
+
+        // Switching the refresh off removes the job on the next tick.
+        assert OverrideStore.set_ext_on(mut st.overrides, "ext:feeds/top#background", false)
+        st.live.plugin_root.background_sync_ns = 0
+        app_plugin_background_tick(mut st, host, 4_000)
+        assert st.live.plugin_root.background.len() == 0
+    }
+}
+
 test "native calendar answers become plugin events and reject refused or broken rows" {
     let id = plugin.ReqId { raw: 5 }
-    let row = "EV\tc1\tReview\t1800000000\t1800001800\t3600\t7200\t0\tRoom 4\thttps://meet.google.com/aaa-bbbb-ccc\tconfirmed\taccepted\n"
-    let tsv = "STATUS\tok\n${row}EV\tc1\tBroken\tx\t1\t0\t0\t0\t\t\tconfirmed\tnone\nTRUNCATED\t1\n"
+    let row = "EV\tc1\tReview\t1800000000\t1800001800\t3600\t7200\t0\tRoom 4\thttps://meet.google.com/aaa-bbbb-ccc\tconfirmed\taccepted\te1\n"
+    let tsv = "STATUS\tok\n${row}EV\tc1\tBroken\tx\t1\t0\t0\t0\t\t\tconfirmed\tnone\te2\nTRUNCATED\t1\n"
     let assert .CalendarEventsDone { result: .Ok(list), .. } = plugin_calendar_answered(PluginCalendarKind.Events, id, tsv)
     assert list.truncated && list.events == [plugin.CalendarEvent {
-        calendar_id: "c1", title: "Review", start_s: 1_800_000_000, end_s: 1_800_001_800,
+        id: "e1", calendar_id: "c1", title: "Review", start_s: 1_800_000_000, end_s: 1_800_001_800,
         start_offset_s: 3_600, end_offset_s: 7_200, location: "Room 4",
         meeting_url: "https://meet.google.com/aaa-bbbb-ccc", status: .Confirmed, response: .Accepted,
     }]
@@ -425,16 +605,28 @@ test "calendar reads answer from the demo layer and stay bounded while the host 
         let st = test_launcher(ViewMode.Root, true)
         let id = plugin.ReqId { raw: 1 }
         let read: plugin.host.CalendarRead = .Events(plugin.CalendarQuery { from_s: 1_800_000_000, to_s: 1_800_086_400, limit: 1 })
-        let answer = app_plugin_read_calendar(mut st, host, 4, id, read, false)
+        let ask = PluginCalendarAsk { slug: "feeds", instance_id: 4, req_id: id, read, may_prompt: false }
+        let answer = app_plugin_read_calendar(mut st, host, ask)
         assert answer is .Some(.CalendarEventsDone { result: .Ok(list), .. }) && list.events.len() == 1 && list.truncated
         assert st.live.plugin_root.calendar_pending.is_empty()
 
-        for i in 0..PLUGIN_CALENDAR_MAX_PENDING {
+        // Two instances of one extension share its limit; another extension still reads.
+        for i in 0..PLUGIN_CALENDAR_MAX_PER_SLUG {
             st.live.plugin_root.calendar_pending.push(PluginCalendarPending {
-                host_id: (i + 50).to_u32(), instance_id: 4, plugin_req: id, kind: PluginCalendarKind.Events,
+                host_id: (i + 20).to_u32(), slug: "feeds", instance_id: 7 + i, plugin_req: id, kind: PluginCalendarKind.Events,
             })
         }
-        assert app_plugin_read_calendar(mut st, host, 4, id, read, false) is .Some(.CalendarEventsDone { result: .Err(e), .. }) && e.kind is .RateLimited
+        assert app_plugin_read_calendar(mut st, host, ask) is .Some(.CalendarEventsDone { result: .Err(e), .. }) && e.kind is .RateLimited
+        let other = PluginCalendarAsk { slug: "agenda", ..ask.clone() }
+        assert app_plugin_read_calendar(mut st, host, other) is .Some(.CalendarEventsDone { result: .Ok(_), .. })
+
+        st.live.plugin_root.calendar_pending.clear()
+        for i in 0..PLUGIN_CALENDAR_MAX_PENDING {
+            st.live.plugin_root.calendar_pending.push(PluginCalendarPending {
+                host_id: (i + 50).to_u32(), slug: "s${i / 4}", instance_id: 4, plugin_req: id, kind: PluginCalendarKind.Events,
+            })
+        }
+        assert app_plugin_read_calendar(mut st, host, other) is .Some(.CalendarEventsDone { result: .Err(e), .. }) && e.kind is .RateLimited
         app_plugin_on_calendar(mut st, host, 50, 1_000)
         app_plugin_on_calendar(mut st, host, 50, 1_000)
         app_plugin_on_calendar(mut st, host, -1, 1_000)
