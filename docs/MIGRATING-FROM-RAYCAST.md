@@ -24,7 +24,8 @@ choose **⌘K → Undo Last Import**. An intervening edit to that file blocks un
 
 You can also start from the ⌘K menu in Snippets, Quicklinks, or Clipboard (for a clipboard-only
 import from a Raycast 2.x `.rayconfig`), or run `switchblade ctl import backup.rayconfig --clipboard-only --password-stdin --dry-run`
-from a terminal (drop `--dry-run` to apply). Clipboard import preserves pins, copy timestamps, text,
+from a terminal (drop `--dry-run` to apply). The command needs Settings › Clipboard ›
+Allow CLI to Read Clipboard. Clipboard import preserves pins, copy timestamps, text,
 links, and existing local PNG image references (with OCR text when present), deduplicates without
 removing existing pins, and warns when current retention or item/storage limits will drop older
 unpinned clips. Missing image files, non-PNG images, and copied-file entries are skipped and counted;

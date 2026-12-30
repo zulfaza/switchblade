@@ -67,6 +67,15 @@ pub struct PluginImageState {
     pub pending_clip: Option<PluginPendingClip> = .None
 }
 
+/// What became of a clip that a plugin wrote.
+@derive(Eq)
+pub enum PluginClipResult {
+    Copied,
+    /// The image downloads first.
+    Started,
+    Refused { reason: str },
+}
+
 /// Caller metadata shared by `plugin_apply_clip_write` and `plugin_apply_clip_paste`.
 priv struct PluginClipCtx {
     slug: str
@@ -505,11 +514,11 @@ priv fn plugin_stage_image_clip(
     hide: bool,
     paste_req_id: plugin.ReqId,
     now_ns: u64,
-) -> (Option<plugin.Event>, bool) needs { AppServices, std.sys.Clock } {
+) -> (Option<plugin.Event>, bool, PluginClipResult) needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         plugin_clip_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Plugin image downloads are disabled in demo", now_ns)
         let ev: Option<plugin.Event> = if is_paste { .Some(.PasteDone { id: paste_req_id, result: .Ok(()) }) } else { .None }
-        return (ev, false)
+        return (ev, false, .Refused { reason: "Plugin image downloads are disabled in demo" })
     }
     if ctx.slug.len() == 0 || !plugin_image_url_permitted(url, ctx.grants.http) {
         plugin_clip_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Image URL is not allowed", now_ns)
@@ -518,7 +527,7 @@ priv fn plugin_stage_image_clip(
         } else {
             .None
         }
-        return (ev, false)
+        return (ev, false, .Refused { reason: "Image URL is not allowed" })
     }
     app_plugin_images_cancel_pending_clip(mut st, host)
     if !ctx.is_root && st.live.plugin.slug == ctx.slug {
@@ -532,7 +541,7 @@ priv fn plugin_stage_image_clip(
                 } else {
                     .None
                 }
-                return (ev, want_hide)
+                return (ev, want_hide, if ok { .Copied } else { .Refused { reason: "Couldn’t copy image" } })
             }
         }
     }
@@ -549,7 +558,7 @@ priv fn plugin_stage_image_clip(
     })
     plugin_clip_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Downloading image…", now_ns)
     st.dirty = true
-    (.None, false)
+    (.None, false, .Started)
 }
 
 /// Apply a `HostEffect.ClipWrite` for either the active plugin view or an inline/widget plugin.
@@ -559,10 +568,9 @@ priv fn plugin_apply_clip_write(
     ctx: PluginClipCtx,
     clip: plugin.Clip,
     now_ns: u64,
-) needs { AppServices, std.sys.Clock } {
+) -> PluginClipResult needs { AppServices, std.sys.Clock } {
     if clip.image_url.len() > 0 {
-        let _ = plugin_stage_image_clip(mut st, host, ctx, clip.image_url, false, false, plugin.ReqId { raw: 0 }, now_ns)
-        return ()
+        return plugin_stage_image_clip(mut st, host, ctx, clip.image_url, false, false, plugin.ReqId { raw: 0 }, now_ns).2
     }
     if clip.html.len() > 0 && !clip.concealed {
         let _ = Clipboard.write_rich(host, clip.text, "", clip.html)
@@ -570,6 +578,7 @@ priv fn plugin_apply_clip_write(
         let kind = if clip.concealed { ClipboardWriteKind.ConcealedSecret } else { ClipboardWriteKind.Standard }
         let _ = Clipboard.write_text(host, clip.text, kind)
     }
+    .Copied
 }
 
 /// Apply a `HostEffect.ClipPaste`, returning `(immediate_paste_done, want_hide)`.
@@ -583,7 +592,8 @@ priv fn plugin_apply_clip_paste(
     now_ns: u64,
 ) -> (Option<plugin.Event>, bool) needs { AppServices, std.sys.Clock } {
     if clip.image_url.len() > 0 {
-        return plugin_stage_image_clip(mut st, host, ctx, clip.image_url, true, hide, req_id, now_ns)
+        let (done, want_hide, _) = plugin_stage_image_clip(mut st, host, ctx, clip.image_url, true, hide, req_id, now_ns)
+        return (done, want_hide)
     }
     let want_hide = if clip.concealed {
         let _ = Clipboard.write_text(host, clip.text, ClipboardWriteKind.ConcealedSecret)

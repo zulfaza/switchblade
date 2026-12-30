@@ -171,13 +171,14 @@ switchblade calc "15% of 240"
 switchblade calc 3 miles in km
 switchblade calc history
 switchblade timers start 10m tea
-switchblade timers list
+switchblade timers list                     # number, time, kind, state and label
 switchblade timers add 60                   # seconds
 switchblade timers pause                    # also: resume, reset, remove
 switchblade timers clear --confirm          # remove the timers that are done
 ```
 
-With more than one timer, give the number that `timers list` prints.
+With more than one timer, give the number that `timers list` prints. A stopwatch shows its elapsed time and
+refuses `add`. An alarm or reminder refuses `reset`.
 
 ## Snippets
 
