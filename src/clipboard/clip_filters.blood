@@ -1,5 +1,5 @@
 /// Clipboard search syntax: ANDed free terms plus optional from:App, today/yesterday
-/// local calendar-day, and type:link|code|image|file|color|text filters. Quoted or backslash-escaped
+/// local calendar-day, and type:link|code|image|file|email|color|text filters. Quoted or backslash-escaped
 /// tokens stay literal, so escaped today or quoted from:Slack search for their text.
 namespace switchblade
 
@@ -20,6 +20,7 @@ pub struct ClipSearchQuery {
     pub terms: Vec<str>
     pub sources: Vec<str>
     pub kinds: Vec<ClipKind>
+    pub emails: bool
     pub unknown_kind: bool
     pub date: ClipDateFilter
     pub date_conflict: bool
@@ -86,6 +87,7 @@ priv fn clip_parse_search_query(query: str) -> ClipSearchQuery {
         terms: Vec.new(),
         sources: Vec.new(),
         kinds: Vec.new(),
+        emails: false,
         unknown_kind: false,
         date: ClipDateFilter.Any,
         date_conflict: false,
@@ -108,7 +110,9 @@ priv fn clip_parse_search_query(query: str) -> ClipSearchQuery {
             }
             if std.text.starts_with(tok.word, "type:") && tok.word.len() > 5 {
                 let value = tok.word[5..tok.word.len()].clone()
-                if clip_query_kind(value) is .Some(k) {
+                if value == "email" || value == "emails" {
+                    q.emails = true
+                } else if clip_query_kind(value) is .Some(k) {
                     q.kinds.push(k)
                 } else {
                     q.unknown_kind = true
@@ -119,6 +123,56 @@ priv fn clip_parse_search_query(query: str) -> ClipSearchQuery {
         q.terms.push(tok.word.clone())
     }
     q
+}
+
+/// Whether the `kind` filter keeps `e`: its own kind, and for images also a copy of only image files.
+priv fn clip_has_kind(e: ClipEntry, kind: ClipKind) -> bool {
+    e.kind == kind || (kind is ClipKind.Image && clip_files_all_images(e.files))
+}
+
+/// Longest clip read as a list of email addresses.
+priv const CLIP_EMAILS_MAX_BYTES: u64 = 4096
+
+/// True for a text clip that is only email addresses, apart by spaces, lines, commas or semicolons.
+@budget(max_heap_allocs: 0)
+priv fn clip_is_emails(e: ClipEntry) -> bool {
+    if !(e.kind is ClipKind.Text) || e.text.len() > CLIP_EMAILS_MAX_BYTES { return false }
+    let found = false
+    let start: u64 = 0
+    for i: u64 in 0..e.text.len() + 1 {
+        if i < e.text.len() && !clip_email_gap(e.text.byte(i)) { continue }
+        if i > start {
+            if !clip_email_ok(e.text, start, i) { return false }
+            found = true
+        }
+        start = i + 1
+    }
+    found
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_email_gap(c: u8) -> bool {
+    std.text.is_ascii_space(c) || c == ',' || c == ';'
+}
+
+/// Whether `text[start..end]` is one address: a name, one `@` and a domain with a dot inside it.
+@budget(max_heap_allocs: 0)
+priv fn clip_email_ok(text: str, start: u64, end: u64) -> bool {
+    let at = end
+    let dot = end
+    for i: u64 in start..end {
+        let c = text.byte(i)
+        if c == '@' {
+            if at != end || i == start { return false }
+            at = i
+        } else if c == '.' {
+            if i == start || i == at + 1 || text.byte(i - 1) == '.' { return false }
+            if at != end { dot = i }
+        } else if !(std.text.is_ascii_alnum(c) || c == '-' || c >= 128 || (at == end && (c == '_' || c == '+' || c == '%' || c == '\''))) {
+            return false
+        }
+    }
+    at != end && dot != end && end - dot > 2
 }
 
 priv fn clip_text_has(hay: str, needle: str) -> bool {
@@ -146,9 +200,9 @@ priv fn clip_entry_matches_non_date(entry: ClipEntry, q: ClipSearchQuery) -> boo
         }
     }
     for k in q.kinds {
-        if !(entry.kind == k) { return false }
+        if !clip_has_kind(entry, k) { return false }
     }
-    true
+    !q.emails || clip_is_emails(entry)
 }
 
 priv fn clip_entry_matches_date(copied_at_s: i64, date: ClipDateFilter, now_s: i64, now_offset_s: i64, entry_offset_s: i64) -> bool {

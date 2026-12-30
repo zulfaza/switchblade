@@ -56,6 +56,70 @@ priv fn clip_path_folder(path: str) -> str {
     if path.len() > name.len() + 1 { path[0..path.len() - name.len() - 1].clone() } else { "" }
 }
 
+priv fn clip_files_all_images(paths: Vec<str>) -> bool {
+    paths.len() > 0 && paths.all(|p: str| -> bool { file_preview_kind(p) is FilePreviewKind.Image })
+}
+
+/// The file of a single-file clip whose picture, first page or frame the preview card draws.
+priv fn clip_file_picture(e: ClipEntry) -> Option<str> {
+    if e.files.len() != 1 { return .None }
+    let ext = file_preview_ext(e.files[0])
+    let drawn = match ext {
+        "pdf" | "mov" | "mp4" | "m4v" => true
+        _ => ext.len() > 0 && file_preview_kind(e.files[0]) is FilePreviewKind.Image
+    }
+    if drawn { .Some(e.files[0].clone()) } else { .None }
+}
+
+/// The path Quick Look opens for a clip: an image clip's own file or the only file of a file clip.
+priv fn clip_quicklook_path(e: ClipEntry) -> Option<str> {
+    match e.kind {
+        ClipKind.Image => .Some(e.image_path.clone())
+        ClipKind.File => if e.files.len() == 1 { .Some(e.files[0].clone()) } else { .None }
+        _ => .None
+    }
+}
+
+/// A file clip's own ⌘K actions; the ones that need one file are left out for a group.
+priv fn clip_file_actions(e: ClipEntry) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if e.files.len() == 1 {
+        out.push(act_preview_item())
+        out.push(act_make(RowActionKind.Open, "Open", "arrow.up.forward.app", "⌘O"))
+    }
+    out.push(act_make(RowActionKind.RevealInFinder, act_reveal_label(), "folder", "⌘↵"))
+    out.push(act_make(RowActionKind.CopyPath, if e.files.len() == 1 { "Copy Path" } else { "Copy Paths" }, "doc.on.doc", "⌘⇧C"))
+    out
+}
+
+/// Run one of [[clip_file_actions]] on clip `ci`.
+priv fn app_clip_file_action(mut st: LauncherState, host: HostHandle, ci: u64, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let clip = st.clipboard.items[ci].clone()
+    if !(clip.kind is ClipKind.File) { return () }
+    let path = clip.files[0].clone()
+    if action is RowActionKind.CopyPath {
+        app_copy_to_clipboard(mut st, host, clip_files_text(clip.files), if clip.files.len() == 1 { "Copied path" } else { "Copied ${clip.files.len()} paths" }, now_ns)
+        host_haptic(host, HapticKind.Alignment)
+        return ()
+    }
+    if clip_first_missing(clip_files_states(st.clipboard, clip.id)) {
+        app_clip_files_refused(mut st, ci, now_ns)
+    } else if action is RowActionKind.QuickLook {
+        if clip.files.len() != 1 { return () }
+        if !st.is_live() {
+            app_set_toast(mut st, "Quick Look disabled in demo", now_ns)
+        } else if !app_quicklook_toggle(mut st, host, path) {
+            app_clip_files_refused(mut st, ci, now_ns)
+        }
+    } else if action is RowActionKind.RevealInFinder || clip.files.len() == 1 {
+        if open_path_ok(path, action is RowActionKind.RevealInFinder) {
+            app_hide(mut st, host)
+        } else {
+            app_clip_files_refused(mut st, ci, now_ns)
+        }
+    }
+}
+
 priv fn clip_files_preview(paths: Vec<str>) -> str {
     let names: Vec<str> = []
     for p in paths {
@@ -158,6 +222,11 @@ priv fn clip_missing_count(states: Vec<ClipFileState>) -> u64 {
     n
 }
 
+@budget(max_heap_allocs: 0)
+priv fn clip_first_missing(states: Vec<ClipFileState>) -> bool {
+    states.len() > 0 && states[0] is ClipFileState.Missing
+}
+
 /// The Status value for a clip with missing files, "" when all are there.
 priv fn clip_missing_label(states: Vec<ClipFileState>) -> str {
     let gone = clip_missing_count(states)
@@ -172,6 +241,18 @@ priv fn clip_files_label(e: ClipEntry) -> str {
 /// Why a file clip was neither pasted nor copied.
 priv fn clip_files_missing_toast(e: ClipEntry) -> str {
     if e.files.len() == 1 { "${clip_path_name(e.files[0])} is no longer there" } else { "Some of these files are no longer there" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_clip_selected_kind(st: LauncherState) -> Option<ClipKind> {
+    let ci = clip_selected_item_idx(st) ?? return .None
+    .Some(st.clipboard.items[ci].kind)
+}
+
+/// Whether Space and a click on the preview card open the selected clip in Quick Look.
+priv fn app_clip_can_quicklook(st: LauncherState) -> bool {
+    let ci = clip_selected_item_idx(st) ?? return false
+    clip_quicklook_path(st.clipboard.items[ci]) is .Some
 }
 
 /// The file clip behind Root row `row_idx`, which pastes and copies files instead of the row's text.
@@ -220,9 +301,14 @@ priv fn app_clip_files_refused(mut st: LauncherState, ci: u64, now_ns: u64) {
     app_set_toast(mut st, clip_files_missing_toast(st.clipboard.items[ci]), now_ns)
 }
 
-/// The preview card of a file clip: one row per file with its icon, name and whether it is gone.
+/// The preview card of a file clip: one row per file with its icon, name and whether it is gone, and a
+/// single file's picture below its row.
 priv fn vm_emit_clip_files_card(mut vs: LauncherViewState, clip: ClipEntry, states: Vec<ClipFileState>, card_r: ui.Rect) needs { TextMeasure } {
     let rows = clip_files_card_rows(clip.files.len())
+    if clip_file_picture(clip) is .Some(path) && !clip_first_missing(states) {
+        let pic = ui.Rect { x: card_r.x, y: card_r.y + 10.0 + CLIP_FILE_ROW_H, w: card_r.w, h: card_r.h - 10.0 - CLIP_FILE_ROW_H }
+        view_emit_icon(mut vs, pic, card_r, path, ICON_IMAGE_FILE, 0, RADIUS_ICON, IconTint.Native)
+    }
     for i: u64 in 0..rows {
         let row = ui.Rect { x: card_r.x + 12.0, y: card_r.y + 10.0 + i.to_f32() * CLIP_FILE_ROW_H, w: card_r.w - 24.0, h: CLIP_FILE_ROW_H }
         let gone = i < states.len() && states[i] is ClipFileState.Missing
