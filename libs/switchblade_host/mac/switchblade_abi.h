@@ -303,7 +303,7 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *pat
 uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_clipboard_read_rich(uint64_t host, uint64_t fmt, uint8_t *out_buf, uint64_t out_cap);
 uint64_t switchblade_mac_write_clipboard_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
-uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
+uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
 
 // Vision OCR & Screen OCR.
 uint64_t switchblade_mac_ocr_image(uint64_t host, const uint8_t *path, uint64_t path_len);
@@ -452,9 +452,14 @@ uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, 
 uint64_t switchblade_mac_open_dialog_status(uint64_t host);
 uint64_t switchblade_mac_open_dialog_use(uint64_t host, uint64_t expected_seq, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_snippets_sync(uint64_t host, const uint8_t *tsv, uint64_t tsv_len);
+// How typed keywords fire (SNIP_TRIGGER_*), the wait before they expand, and newline-separated
+// lowercase bundle IDs or app names they never expand in. 1 when applied, 0 off macOS.
+uint64_t switchblade_mac_snippets_configure(uint64_t host, uint64_t trigger, uint64_t delay_ms, const uint8_t *apps, uint64_t apps_len);
 uint64_t switchblade_mac_snippets_pending(uint64_t host);
 uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap);
-uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t cursor_back);
+uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
+uint64_t switchblade_mac_snippets_hold(uint64_t host);
+uint64_t switchblade_mac_snippets_apply_held(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
 // Holds keys typed right after the summon hotkey (`key_code` + exactly `mods`, UI_MOD_* bits) until
 // the panel takes them; key_code >= 128 disarms. 1 while the event tap is live.
 uint64_t switchblade_mac_set_summon_keys(uint64_t host, uint64_t key_code, uint64_t mods);

@@ -3,7 +3,7 @@ namespace switchblade
 
 @derive(std.Json) priv struct CtlReadinessWire { ready: bool, socket: str, pid: u32, mode: str, demo: bool, headless: bool, viewport: Vec<u32> }
 @derive(std.Json) priv struct CtlQuicklinkWire { keyword: str, name: str, url: str, symbol: str, app: str, takes_query: bool, builtin: bool }
-@derive(std.Json) priv struct CtlSnippetWire { keyword: str, name: str, content: str, symbol: str }
+@derive(std.Json) priv struct CtlSnippetWire { keyword: str, name: str, content: str, symbol: str, tags: Vec<str>, enabled: bool, pinned: bool, output: str, use_count: u64, last_used: Option<i64> }
 @derive(std.Json) priv struct CtlRowWire { kind: str, title: str, subtitle: str, url: str, copy_text: str, key: str, section: str }
 @derive(std.Json) priv struct CtlActiveTabWire { found: bool, url: str, title: str, browser: str }
 
@@ -94,7 +94,7 @@ pub enum ControlOp {
     Status, Inspect, Screenshot, LogsTail, Quit, Show, Hide, Pin, ReloadShaders, Reload, DevSet,
     Mode, Toast, ActiveTab, Search, Run, OpenUrl, Commands,
     QuicklinksList, QuicklinksAdd, QuicklinksRemove, QuicklinksSaveTab,
-    SnippetsList, SnippetsAdd, SnippetsRemove, Import, OpenCodeUrl, OpenCodePassword, AiModel,
+    SnippetsList, SnippetsAdd, SnippetsSet, SnippetsRemove, Import, OpenCodeUrl, OpenCodePassword, AiModel,
     ConfigList, ConfigGet, ConfigSet, ConfigReset, ExtReload, ExtRemoved, ExtPrefs, Unknown,
 }
 
@@ -111,7 +111,7 @@ priv fn control_parse_op(op: str) -> ControlOp {
         "commands" => ControlOp.Commands, "quicklinks.list" => ControlOp.QuicklinksList,
         "quicklinks.add" => ControlOp.QuicklinksAdd, "quicklinks.remove" => ControlOp.QuicklinksRemove,
         "quicklinks.save_tab" => ControlOp.QuicklinksSaveTab, "snippets.list" => ControlOp.SnippetsList,
-        "snippets.add" => ControlOp.SnippetsAdd, "snippets.remove" => ControlOp.SnippetsRemove,
+        "snippets.add" => ControlOp.SnippetsAdd, "snippets.set" => ControlOp.SnippetsSet, "snippets.remove" => ControlOp.SnippetsRemove,
         "import" => ControlOp.Import,
         "config.list" => ControlOp.ConfigList, "config.get" => ControlOp.ConfigGet,
         "config.set" => ControlOp.ConfigSet, "config.reset" => ControlOp.ConfigReset,
@@ -136,13 +136,20 @@ priv fn ctl_quicklinks_list_json(links: Vec<Quicklink>) -> str {
     std.json.encode<Vec<CtlQuicklinkWire>>(out)
 }
 
-priv fn ctl_snippet_wire(s: Snippet) -> CtlSnippetWire {
-    CtlSnippetWire { keyword: s.keyword.clone(), name: s.name.clone(), content: s.content.clone(), symbol: s.symbol.clone() }
+/// `last_used` is in epoch seconds, null for a snippet nobody has used.
+priv fn ctl_snippet_wire(s: Snippet, usage: SnippetUsage) -> CtlSnippetWire {
+    let used = SnippetUsage.find(usage, snippet_key(s))
+    CtlSnippetWire {
+        keyword: s.keyword.clone(), name: s.name.clone(), content: s.content.clone(), symbol: s.symbol.clone(),
+        tags: s.meta.tags.clone(), enabled: s.meta.enabled, pinned: s.meta.pinned, output: s.meta.output.slug(),
+        use_count: if used is .Some(u) { u.count } else { 0 },
+        last_used: if used is .Some(u) { .Some(u.last_s) } else { .None },
+    }
 }
 
-priv fn ctl_snippets_list_json(store: SnippetStore) -> str {
+priv fn ctl_snippets_list_json(store: SnippetStore, usage: SnippetUsage) -> str {
     let out: Vec<CtlSnippetWire> = Vec.with_capacity(store.items.len())
-    for s in store.items { out.push(ctl_snippet_wire(s)) }
+    for s in store.items { out.push(ctl_snippet_wire(s, usage)) }
     std.json.encode<Vec<CtlSnippetWire>>(out)
 }
 
@@ -200,7 +207,7 @@ priv fn ctl_find_quicklink(links: Vec<Quicklink>, kw: str) -> Option<Quicklink> 
     .None
 }
 
-/// Resolve a snippet selector for removal: prefer a case-insensitive keyword match over a name
+/// Resolve a snippet selector for a change or removal: prefer a case-insensitive keyword match over a name
 /// match so row order can never delete a differently-keyed snippet whose name matches, and refuse
 /// ambiguous matches instead of deleting the first row.
 priv fn ctl_find_snippet_by_kw(store: SnippetStore, kw: str) -> Result<SnippetId, str> {
@@ -233,9 +240,9 @@ priv fn ctl_ok_saved_quicklink(links: Vec<Quicklink>, kw: str) -> str {
     }
 }
 
-priv fn ctl_ok_saved_snippet(store: SnippetStore, id: SnippetId) -> str {
+priv fn ctl_ok_saved_snippet(store: SnippetStore, usage: SnippetUsage, id: SnippetId) -> str {
     match SnippetStore.index_of(store, id) {
-        .Some(idx) => ctl_ok_encode(ctl_snippet_wire(store.items[idx]))
+        .Some(idx) => ctl_ok_encode(ctl_snippet_wire(store.items[idx], usage))
         .None => ctl_ok_json("{\"saved\":true}")
     }
 }
@@ -566,12 +573,13 @@ priv fn ctl_dispatch_live(
         ControlOp.SnippetsList => if st.redacts_private() {
             ctl_err_json("privacy_gate: pass --allow-private or use --demo")
         } else {
-            ctl_ok_json(ctl_snippets_list_json(st.catalog.snippets))
+            ctl_ok_json(ctl_snippets_list_json(st.catalog.snippets, st.catalog.snippet_usage))
         },
-        ControlOp.SnippetsAdd | ControlOp.SnippetsRemove => {
-            let m = ctl_mutate_snippets(st.catalog.snippets.clone(), parsed_op, req, st.home, st.is_live())
+        ControlOp.SnippetsAdd | ControlOp.SnippetsSet | ControlOp.SnippetsRemove => {
+            let m = ctl_mutate_snippets(st.catalog.snippets.clone(), CtlSnippetEdit { op: parsed_op, req: req.clone(), home: st.home.clone(), persist: st.is_live(), usage: st.catalog.snippet_usage.clone(), redact: st.redacts_private() })
             if m.ok {
                 st.catalog.snippets = m.next
+                if m.removed is .Some(key) && SnippetUsage.forget(mut st.catalog.snippet_usage, key) { app_save_snippet_usage(st) }
                 app_refresh_catalog_targets(mut st, host, now_ns)
                 app_sync_snippet_expander(st, host)
                 if st.mode is ViewMode.Snippets { app_refilter_snippets(mut st, m.select_id) }
@@ -714,7 +722,7 @@ priv fn ctl_offline_mutate_quicklinks(home: str, op: ControlOp, req: std.json.Va
 
 priv fn ctl_offline_mutate_snippets(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, std.sys.Fs } {
     if home.len() == 0 {
-        return ctl_mutate_snippets(load_snippet_store(home), op, req, home, true).reply
+        return ctl_mutate_snippets(load_snippet_store(home), CtlSnippetEdit { op, req: req.clone(), home: home.clone(), persist: true }).reply
     }
     let lock_fd = try { ctl_lock_offline_config(home, "snippets.tsv")? } catch {
         std.sys.IoError { .. } => return ctl_err_json("failed to lock snippets")
@@ -722,7 +730,10 @@ priv fn ctl_offline_mutate_snippets(home: str, op: ControlOp, req: std.json.Valu
     defer std.sys.Fs.close_quiet(move lock_fd)
     let snips = load_snippet_store(home)
     if snips.read_failed { return ctl_err_json("Could not read snippets") }
-    ctl_mutate_snippets(move snips, op, req, home, true).reply
+    let usage = load_snippet_usage(home)
+    let m = ctl_mutate_snippets(move snips, CtlSnippetEdit { op, req: req.clone(), home: home.clone(), persist: true, usage: usage.clone() })
+    if m.removed is .Some(key) && SnippetUsage.forget(mut usage, key) { save_snippet_usage(home, usage) }
+    m.reply
 }
 
 /// Offline control fallback when Switchblade.app is not running: config-backed quicklinks/snippets, OpenCode URL/password, active browser tab, and status.
@@ -755,9 +766,9 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
         }
         ControlOp.SnippetsList => {
             let snips = load_snippet_store(home)
-            if snips.read_failed { ctl_err_json("Could not read snippets") } else { ctl_ok_json(ctl_snippets_list_json(snips)) }
+            if snips.read_failed { ctl_err_json("Could not read snippets") } else { ctl_ok_json(ctl_snippets_list_json(snips, load_snippet_usage(home))) }
         }
-        ControlOp.SnippetsAdd | ControlOp.SnippetsRemove => {
+        ControlOp.SnippetsAdd | ControlOp.SnippetsSet | ControlOp.SnippetsRemove => {
             ctl_offline_mutate_snippets(home, parsed_op, req)
         }
         ControlOp.Import => ctl_import_offline(home, req),
