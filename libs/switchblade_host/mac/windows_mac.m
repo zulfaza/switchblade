@@ -415,7 +415,7 @@ uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pi
     (void)host;
     wins_ensure_init();
     if (pid_u == 0uLL || pid_u > 0x7FFFFFFFuLL) return 0uLL;
-    if (op < SWITCHBLADE_WIN_OP_FOCUS || op > SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN) return 0uLL;
+    if (op < SWITCHBLADE_WIN_OP_FOCUS || op > SWITCHBLADE_WIN_OP_SHOW_APP) return 0uLL;
     pid_t pid = (pid_t)pid_u;
     if (pid == getpid()) return 0uLL;
     uint32_t wid32 = (uint32_t)wid;
@@ -430,8 +430,8 @@ uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pi
                 return;
             }
 
-            if (op == SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN) {
-                (void)(app.isHidden ? [app unhide] : [app hide]);
+            if (op == SWITCHBLADE_WIN_OP_HIDE_APP || op == SWITCHBLADE_WIN_OP_SHOW_APP) {
+                (void)(op == SWITCHBLADE_WIN_OP_SHOW_APP ? [app unhide] : [app hide]);
                 return;
             }
 
@@ -484,12 +484,11 @@ uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pi
                 return;
             }
 
-            if (op == SWITCHBLADE_WIN_OP_MINIMIZE) {
+            if (op == SWITCHBLADE_WIN_OP_MINIMIZE || op == SWITCHBLADE_WIN_OP_UNMINIMIZE) {
                 AXUIElementRef win = wins_find_ax_window(pid, wid32);
                 if (win) {
                     AXUIElementSetMessagingTimeout(win, 0.15f);
-                    bool cur = wins_ax_is_bool_true(win, kAXMinimizedAttribute);
-                    (void)AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, cur ? kCFBooleanFalse : kCFBooleanTrue);
+                    (void)AXUIElementSetAttributeValue(win, kAXMinimizedAttribute, op == SWITCHBLADE_WIN_OP_MINIMIZE ? kCFBooleanTrue : kCFBooleanFalse);
                     CFRelease(win);
                 }
             }

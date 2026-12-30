@@ -668,7 +668,9 @@ static void win_action_run(WinAction *a) {
     } else if (a->op == SWITCHBLADE_WIN_OP_CLOSE) {
         (void)PostMessageW(hwnd, WM_CLOSE, 0u, 0);
     } else if (a->op == SWITCHBLADE_WIN_OP_MINIMIZE) {
-        ShowWindowAsync(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_MINIMIZE);
+        ShowWindowAsync(hwnd, SW_MINIMIZE);
+    } else if (a->op == SWITCHBLADE_WIN_OP_UNMINIMIZE && IsIconic(hwnd)) {
+        ShowWindowAsync(hwnd, SW_RESTORE);
     }
 }
 
@@ -684,7 +686,7 @@ static DWORD WINAPI win_action_thread(LPVOID param) {
 uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pid, uint64_t op) {
     (void)host;
     if (pid == 0u || pid > 0xFFFFFFFFULL) return 0u;
-    if (op < SWITCHBLADE_WIN_OP_FOCUS || op > SWITCHBLADE_WIN_OP_QUIT) return 0u;
+    if ((op < SWITCHBLADE_WIN_OP_FOCUS || op > SWITCHBLADE_WIN_OP_QUIT) && op != SWITCHBLADE_WIN_OP_UNMINIMIZE) return 0u;
     if (pid == (uint64_t)GetCurrentProcessId()) return 0u;
     if (op == SWITCHBLADE_WIN_OP_FOCUS) {
         // Suppress panel focus restore and transfer foreground now, while Switchblade still owns
