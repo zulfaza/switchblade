@@ -57,10 +57,10 @@ switchblade ctl '{"op":"status"}'       # raw JSON control request
 
 ```sh
 switchblade ctl quicklinks add <keyword> <url> [--name N] [--symbol S] [--app A]
-switchblade ctl quicklinks remove <keyword>
+switchblade ctl quicklinks remove <keyword> --confirm
 switchblade ctl quicklinks save-tab [--keyword K] [--name N]
 switchblade ctl snippets add <keyword> <name> <content>
-switchblade ctl snippets remove <keyword>
+switchblade ctl snippets remove <keyword> --confirm
 switchblade ctl import <path> [--format FMT] [--dry-run]
 ```
 
@@ -68,15 +68,15 @@ Include `{query}` in a quicklink URL to make it searchable. `import` formats: `a
 
 ## Features
 
-These need the running app. Errors go to stderr, and the exit code is `0` only on success. Private data (window titles, snippets, notes, menus, timer labels, calculator history) needs an app started with `--allow-private` or `--demo`. Anything that deletes, closes or quits needs `--confirm`.
+These need the running app. Errors go to stderr, and the exit code is `0` only on success. Private data (window titles, snippets, notes, menus, timer labels, calculator history) needs an app started with `--allow-private` or `--demo`. Most commands that delete, close or quit need `--confirm`; `quit`, `ext remove`, `timers remove`, `hotkeys|aliases|favorites|hidden remove` and `emoji keywords --clear` work at once. A reply with `"state":"started"` is not done yet, and `"in_panel"` waits for the user. When an error says that the change may be done, check before you try again.
 
 ```sh
 switchblade actions list <query> [--row N]                 # the ⌘K actions of a search result
-switchblade actions run <query> --action <id> [--confirm]  # copy-path, reveal, quit, hide-item, ...
+switchblade actions run <query> --action <id> [--key KEY] [--confirm]  # KEY: from the list; stops when the result changed
 switchblade ext run <pack/command> [args...] [--query TEXT] [--json]
 switchblade ext act <session> [row] [--action ID]          # a list or form stays open as a session
 switchblade ext submit <session> field=value               # also: view, back, close, refresh, status, menu-bar
-switchblade hotkeys list | set <item> <chord> [--replace] | remove <item>
+switchblade hotkeys list | set <item> <chord> [--replace] [--force] | remove <item>
 switchblade aliases list | set <item> <alias> | remove <item>
 switchblade favorites list | add <item> [--first] | remove <item>
 switchblade hidden list | add <item> | remove <item>
@@ -86,17 +86,17 @@ switchblade windows displays | commands | run <command>    # run left-half, or a
 switchblade windows layout list|apply|save|rename|delete <name>
 switchblade windows size list|set|delete <name> [--width 50%] [--height 800] [--position right]
 switchblade emoji search|copy|keywords|tone <text>
-switchblade menu list [query] | press "File > Save" --confirm
+switchblade menu list [query] | press "File > Save" --app NAME --confirm
 switchblade audio list | output <device> | input <device> | volume <0-100> | mute | unmute
 switchblade keep-awake [on|off]
 switchblade calc <expression> | calc history
-switchblade timers list | start 10m tea | pause|resume|reset|remove [number] | add <seconds> | clear
+switchblade timers list | start 10m tea | pause|resume|reset|remove [number] | add <seconds> | clear --confirm
 switchblade snippets expand <keyword> --set NAME=VALUE [--copy | --paste]
 switchblade clipboard list | search <words> | get|copy|paste|pin|unpin <clip> | delete <clip> --confirm
 switchblade notes list|search|read|create|append|write|rename|trash   # Markdown notes; also without the app
 ```
 
-An item is its key from `search`, or its exact title. `clipboard` is refused until the user turns on Settings › Clipboard › Allow CLI to Read Clipboard; you cannot turn it on. Secrets never show.
+An item is its key from `search`, or its exact title. `clipboard` is refused until the user turns on Settings › Clipboard › Allow CLI to Read Clipboard; you cannot turn it on. The same switch guards clips in `search`, `inspect` and `screenshot`, and snippets, scripts and extensions that read the clipboard. Secrets never show. You can add ignored apps and patterns, never remove them.
 
 ## Settings (`switchblade config`)
 

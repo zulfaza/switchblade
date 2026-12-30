@@ -13,7 +13,16 @@ the commands. `switchblade <command> --help` explains one.
   other commands print JSON always.
 - **Private data:** window titles, snippets, notes, menus, timer labels, the calculator history and live screenshots
   need an app that started with `--allow-private` or `--demo`. The clipboard history has its own switch.
-- **Confirmation:** a command that deletes, closes or quits something needs `--confirm`.
+- **State:** `run`, `actions run`, `open`, `menu press`, `windows <action>|run|layout apply` reply with `state`.
+  `done`: it is done. `started`: it continues and the result comes later, so check it. `in_panel`: the
+  panel asks you for the rest.
+- **No answer:** when the app takes a request and does not answer, the command fails and says that the
+  change may be done. Check before you try again.
+- **Confirmation:** these need `--confirm`: `quicklinks remove`, `snippets remove`, `clipboard delete`,
+  `notes trash`, `timers clear`, `windows close|quit`, `windows layout|size delete`, `menu press`, and each
+  action or extension action that the lists mark with `confirm`. These work at once: `quit`, `ext remove`,
+  `timers remove`, `hotkeys|aliases|favorites|hidden remove`, `emoji keywords --clear`, `config reset` and
+  `opencode-password clear`.
 - **App not running:** the command says so and exits with `1`. `status`, `search`, `commands`, `config`,
   `quicklinks`, `snippets list|add|set|remove`, `notes`, `import`, `ai-model`, `active-tab` and the `ext`
   pack commands also work without the app.
@@ -47,9 +56,13 @@ switchblade actions list safari             # the ⌘K actions of the best resul
 switchblade actions list safari --row 2     # of result 2
 switchblade actions run safari --action copy-path
 switchblade actions run safari --action quit --confirm
+switchblade actions run :3000 --action kill --key proc:4821:3000 --confirm
 ```
 
-An action that continues in the panel needs `--reveal`.
+An action that continues in the panel needs `--reveal`. A missing argument is an error that names it.
+`actions list` prints the key of the result. With `--key`, nothing runs when the result is another item now.
+An action that needs `--confirm` also needs `--key`, unless the query is the exact name or key of the item. No
+command approves or denies a permission request of OpenCode: only you do, in Switchblade.
 
 ## Extensions and plugins
 
@@ -63,13 +76,16 @@ switchblade ext submit 3 title=Plan --secret token < token.txt
 switchblade ext back 3                      # also: close
 switchblade ext refresh weather/now
 switchblade ext status                      # schedule, last run and failure
-switchblade ext menu-bar                    # what the menu bar items show
+switchblade ext menu-bar                    # what the menu bar items show, with the key of each row
+switchblade ext menu-bar feeds/top --press 2 --row-key "command:open:42"
 switchblade ext new my-pack                 # also: install, remove, validate, icons, logs
 switchblade ext prefs weather list          # also: get, set, reset
 ```
 
 A list or a form stays open as a session for five minutes. A secret goes through standard input, never
-through an argument. See [Extensions](EXTENSIONS.md) and [Plugins](PLUGINS.md).
+through an argument, and an empty secret is refused. A command that runs a program or AppleScript prints
+private output, so it needs `--allow-private`. After the time limit such a program continues, and the error
+says so. See [Extensions](EXTENSIONS.md) and [Plugins](PLUGINS.md).
 
 ## Settings, hotkeys and favorites
 
@@ -82,6 +98,7 @@ switchblade ai-model get
 switchblade hotkeys list                    # shortcuts of items, with conflicts
 switchblade hotkeys set cmd:timers ctrl+opt+t
 switchblade hotkeys set cmd:emoji ctrl+opt+t --replace
+switchblade hotkeys set cmd:emoji cmd+s --force    # takes ⌘S from every app
 switchblade hotkeys remove cmd:emoji
 switchblade aliases set cmd:timers tm       # also: list, remove
 switchblade favorites add cmd:timers --first
@@ -92,6 +109,10 @@ switchblade hidden add cmd:weather          # also: list, remove
 An item is its key from `switchblade search`, or its exact title. The order of fallback searches, the app
 folders and the ignored apps are `config` keys: `search.fallbacks`, `search.app_folders`,
 `clipboard.ignored_apps` and `menu_search.ignored_apps`.
+
+A privacy filter can only get stricter here. `config` adds entries to `clipboard.ignored_apps` and
+`clipboard.ignored_patterns`, and turns on `clipboard.ignore_secrets` and `screen_share_private`. Only Settings
+removes entries or turns them off, and `config reset --all` keeps them.
 
 ## Windows
 
@@ -133,7 +154,7 @@ switchblade emoji tone 👋 --set medium
 
 ```sh
 switchblade menu list save                  # menu items of the front app
-switchblade menu press "File > Save" --confirm
+switchblade menu press "File > Save" --app Preview --confirm   # or: --pid N from the list
 switchblade audio list                      # devices, volume and mute
 switchblade audio output "Mac Studio Speakers"
 switchblade audio input "Shure MV7"
@@ -152,7 +173,7 @@ switchblade timers start 10m tea
 switchblade timers list
 switchblade timers add 60                   # seconds
 switchblade timers pause                    # also: resume, reset, remove
-switchblade timers clear                    # remove the timers that are done
+switchblade timers clear --confirm          # remove the timers that are done
 ```
 
 With more than one timer, give the number that `timers list` prints.
@@ -165,11 +186,12 @@ switchblade snippets add ";hi" Greeting 'Hello {argument name="who"}'
 switchblade snippets expand ";hi" --set who=Ada
 switchblade snippets expand ";hi" --set who=Ada --paste
 switchblade snippets set --pin ";hi"
-switchblade snippets remove ";hi"
+switchblade snippets remove ";hi" --confirm
 ```
 
 `expand` prints the text. `--copy` puts it on the clipboard and `--paste` pastes it into the front app. A
-missing argument is an error that names it. `{selection}` is empty here.
+missing argument is an error that names it. `{selection}` is empty here. A snippet that reads the clipboard
+needs the switch below, and only copies or pastes.
 
 ## Clipboard history
 
@@ -186,7 +208,9 @@ switchblade clipboard delete 12 --confirm
 These commands are off. Turn them on in Settings › Clipboard › Allow CLI to Read Clipboard. Only that switch
 opens them: `--allow-private` does not, and `config set clipboard.cli_access` can only turn them off. A clip
 that holds a key or a token, matches an ignored pattern, or comes from an ignored app or a password manager
-never shows, also when you turned off the filter for new copies. The number of a clip is good until
+never shows, also when you turned off the filter for new copies. The same switch guards each other way to
+clipboard text: `search`, `inspect`, `screenshot`, the clip count in `status`, and snippets, scripts and
+extensions that read the clipboard. The number of a clip is good until
 Switchblade restarts.
 
 ## Notes
@@ -209,7 +233,7 @@ Each reply is JSON. See [Notes](NOTES.md) for the rules.
 ```sh
 switchblade quicklinks list
 switchblade quicklinks add shop "https://example.com/?q={query}" --name Shop
-switchblade quicklinks remove shop
+switchblade quicklinks remove shop --confirm
 switchblade quicklinks save-tab --keyword now
 switchblade import export.json --dry-run    # Raycast, Alfred, Espanso and other formats
 ```
