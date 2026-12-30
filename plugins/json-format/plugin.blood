@@ -1,0 +1,219 @@
+/// JSON formatter plugin for the clipboard, the selected text or typed input.
+namespace json_format
+
+priv const MAX_JSON_DEPTH: u64 = 128
+/// Measured upper limits of the fuel for one byte, one bracket or comma, and one level of indentation.
+priv const FUEL_PER_BYTE: u64 = 100
+priv const FUEL_PER_MARK: u64 = 1_100
+priv const FUEL_PER_LEVEL: u64 = 100
+priv const MAX_INPUT_BYTES: u64 = 40_000
+priv const MAX_CLIP_BYTES: u32 = 65_536
+priv const MAX_SHOWN_BYTES: u64 = 60_000
+priv const TOO_LARGE: str = "The text is too large to format"
+priv const INPUT_KEY: str = "input"
+
+@derive(Eq, Copy)
+pub enum Task { Format, Lines, ToValue }
+
+pub enum Screen {
+    Hidden
+    Input { task: Task, text: str, error: str }
+    Output { task: Task, text: str }
+}
+
+pub struct State {
+    pub paste: bool = false
+    /// Spaces for each level, or `.None` for tabs.
+    pub spaces: Option<u64> = .None
+    pub screen: Screen = Screen.Hidden
+}
+
+priv fn parse(text: str) -> Option<std.json.Value> {
+    (try std.json.decode_value_bytes(std.bytes.of_str(text), MAX_JSON_DEPTH)).ok()
+}
+
+/// The text inside a JSON string, or inside a document that has escaped quotes only.
+priv fn unescape(text: str) -> Option<str> {
+    match parse(if text.starts_with("\"") { text.clone() } else { "\"$text\"" }) {
+        .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn spaces_to_tabs(text: str) -> str {
+    let tabs = std.text.repeat("\t", MAX_JSON_DEPTH)
+    let out: str = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '\n' {
+            i += 1
+            continue
+        }
+        i += 1
+        out.push(text[start..i])
+        start = i
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        let depth = i - start
+        out.push(if depth <= tabs.len() { tabs[0..depth].clone() } else { std.text.repeat("\t", depth) })
+        start = i
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+/// True when the fuel left in this event is sufficient to format `text` `passes` times.
+priv fn has_fuel(text: str, passes: u64) -> bool needs { plugin.Budget } {
+    if text.len() > MAX_INPUT_BYTES { return false }
+    let cost = text.len() * FUEL_PER_BYTE
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ',' || c == '[' || c == ']' || c == '{' || c == '}' {
+            if c == '[' || c == '{' { depth += 1 }
+            cost += FUEL_PER_MARK + depth * FUEL_PER_LEVEL
+            if depth > 0 && (c == ']' || c == '}') { depth -= 1 }
+        }
+    }
+    passes * cost < plugin.Budget.remaining()
+}
+
+priv fn format_json(raw: str, spaces: Option<u64>) -> Result<str, str> needs { plugin.Budget } {
+    let text = std.text.trim(raw)
+    if !has_fuel(text, 1) { return .Err(TOO_LARGE) }
+    let options = std.json.PrettyOptions { indent: spaces ?? 1 }
+    let plain: Option<str> = if text.starts_with("\"") { .None } else { (try std.json.format_pretty_with(text, options)).ok() }
+    if plain is .None && !has_fuel(text, 2) { return .Err(TOO_LARGE) }
+    let formatted = plain ?? match try std.json.format_pretty_with(unescape(text) ?? text, options) {
+        .Ok(inner) => inner,
+        .Err(bad) => return .Err("This is not valid JSON: ${bad.format()}"),
+    }
+    .Ok(if spaces is .None { spaces_to_tabs(formatted) } else { formatted })
+}
+
+priv fn format_lines(raw: str) -> Result<str, str> needs { plugin.Budget } {
+    if !has_fuel(raw, 1) { return .Err(TOO_LARGE) }
+    match parse(std.text.trim(raw)) {
+        .Some(std.json.Value.List { items }) => {
+            let lines: Vec<str> = []
+            for i in 0..items.len() { lines.push(std.json.encode(items[i])) }
+            .Ok(std.text.join(lines, "\n"))
+        }
+        _ => .Err("Enter a valid JSON array"),
+    }
+}
+
+priv fn run_task(task: Task, text: str, spaces: Option<u64>) -> Result<str, str> needs { plugin.Budget } {
+    match task {
+        .Format => format_json(text, spaces),
+        .Lines => format_lines(text),
+        .ToValue => if !has_fuel(text, 1) { .Err(TOO_LARGE) } else { .Ok(std.json.encode(text)) },
+    }
+}
+
+priv fn deliver(text: str, paste: bool) needs { plugin.Clipboard, plugin.Notify } fails { plugin.Error } {
+    if paste {
+        let _ = plugin.Clipboard.paste(text)?
+        plugin.Notify.toast("Pasted")
+    } else {
+        plugin.Clipboard.copy(text)?
+        plugin.Notify.toast("Copied to clipboard")
+    }
+}
+
+priv fn setting(ctx: plugin.InitContext, id: str) -> str {
+    for entry in ctx.settings {
+        if entry.id == id { return entry.value.clone() }
+    }
+    ""
+}
+
+pub fn init(ctx: plugin.InitContext) -> State
+    needs { plugin.Clipboard, plugin.Notify, plugin.Budget }
+    fails { plugin.Error }
+{
+    let s = State {
+        paste: setting(ctx, "autopaste") == "true",
+        spaces: (try std.text.parse_u64(setting(ctx, "indent"))).ok(),
+    }
+    let command = match ctx.trigger { .Command { name, .. } => name.clone(), _ => "" }
+    let selection = ctx.selection.clone() ?? ""
+    match command {
+        "format-clipboard" | "format-selection" => {
+            let source = if command == "format-selection" { selection } else { plugin.Clipboard.read_text(MAX_CLIP_BYTES)? }
+            match format_json(source, s.spaces) {
+                .Ok(text) => deliver(text, s.paste)?,
+                .Err(message) => plugin.Notify.toast(message),
+            }
+        }
+        "show-selection" => s.screen = match format_json(selection, s.spaces) {
+            .Ok(text) => .Output { task: .Format, text },
+            .Err(error) => .Input { task: .Format, text: editable(selection), error },
+        },
+        "lines" => s.screen = .Input { task: .Lines, text: "", error: "" },
+        "to-value" => s.screen = .Input { task: .ToValue, text: "", error: "" },
+        _ => s.screen = .Input { task: .Format, text: "", error: "" },
+    }
+    s
+}
+
+/// The text to show again after an error; very large text uses too much of the view fuel.
+priv fn editable(text: str) -> str { if text.len() <= MAX_INPUT_BYTES { text.clone() } else { "" } }
+
+priv fn submitted_text(fields: Vec<plugin.FieldEntry>) -> str {
+    for field in fields {
+        if field.id == INPUT_KEY && field.value is .Text(text) { return text.clone() }
+    }
+    ""
+}
+
+pub fn on(mut s: State, ev: plugin.Event)
+    needs { plugin.Clipboard, plugin.Notify, plugin.Budget }
+    fails { plugin.Error }
+{
+    match ev {
+        .Submit { fields } => if s.screen is .Input { task, .. } {
+            let text = submitted_text(fields)
+            s.screen = match run_task(task, text, s.spaces) {
+                .Ok(result) => .Output { task, text: result },
+                .Err(error) => .Input { task, text: editable(text), error },
+            }
+        },
+        .Action { id, .. } => if s.screen is .Output { text, .. } { deliver(text, id == "paste")? },
+        .Back => if s.screen is .Output { task, .. } {
+            s.screen = .Input { task, text: "", error: "" }
+        },
+        _ => (),
+    }
+}
+
+priv fn shown(text: str) -> str {
+    if text.len() <= MAX_SHOWN_BYTES { return "```json\n$text\n```" }
+    let cut = std.text.floor_char_boundary(text, MAX_SHOWN_BYTES)
+    "```json\n${text[0..cut]}\n```\n\nOnly the first part shows. Copy and Paste use the full text."
+}
+
+pub fn draw(s: State) -> plugin.View {
+    match s.screen {
+        .Hidden => .None,
+        .Input { task, text, error } => {
+            let (title, placeholder) = match task {
+                .Format => ("Format JSON", "Paste JSON here…"),
+                .Lines => ("Format JSON Lines", "Paste a JSON array here…"),
+                .ToValue => ("Format to JSON Value", "Enter text to format…"),
+            }
+            plugin.form(
+                [.TextArea { id: INPUT_KEY, label: "Input", placeholder, value: text.clone(), error: error.clone() }],
+                title: title,
+                submit_label: "Format")
+        }
+        .Output { text, .. } => {
+            let paste = plugin.action("paste", "Paste", icon: "doc.on.clipboard")
+            let copy = plugin.action("copy", "Copy to Clipboard", icon: "doc.on.doc", shortcut: "primary+c")
+            plugin.detail(shown(text),
+                title: "Formatted JSON",
+                can_go_back: true,
+                actions: if s.paste { [paste, copy] } else { [copy, paste] })
+        }
+    }
+}

@@ -17,7 +17,7 @@ bash scripts/build-plugin.sh ./plugins/hello-demo
 switchblade ext install ./plugins/hello-demo
 ```
 
-Or build and install one of the five included example plugins (or a GitHub release carrying
+Or build and install one of the included plugins (or a GitHub release carrying
 `switchblade.toml` and its `.wasm` asset):
 
 ```sh
@@ -50,7 +50,7 @@ switchblade ext remove uuid            # remove installed files and switches, ke
 switchblade ext remove uuid --purge    # also delete KV, secrets, and log files
 ```
 
-Included examples under `plugins/`:
+Included plugins:
 
 | Plugin | Commands | Demonstrates |
 | --- | --- | --- |
@@ -59,6 +59,11 @@ Included examples under `plugins/`:
 | `plugins/hackernews` | `top` (`view`), widget `top-story` | Live `plugin.Http` search with cancel, `std.json`, split-pane list, Root widget card |
 | `plugins/github` | `prs` (`view`) | Host-injected `Authorization` secret header, masked `FormField.Secret`, `Back` |
 | `plugins/next-event` | `next` (`view`) | `plugin.Calendar`, `interval`, `menu_bar`, `MenuBarView` with a link row |
+| `plugins/change-case` | `change-case` (`view`), 21 `convert-*` (`no-view`) | Selection with clipboard fallback, pinned and recent rows, `plugin.Budget` checks |
+| `plugins/json-format` | `format`, `lines`, `to-value`, `show-selection` (`view`), `format-clipboard`, `format-selection` (`no-view`) | `TextArea` form, detail view, `Back`, `plugin.Budget` checks |
+| `plugins/lorem-ipsum` | `paragraphs`, `sentences`, `words` (`no-view`) | Command argument, random bytes read in blocks |
+| `plugins/password-generator` | `generate` (`view`), `copy` (`no-view`) | Concealed clipboard write, remembered form values |
+| `plugins/svgl` | `search`, `request` (`view`), `setup-registry` (`no-view`) | Large `plugin.Http` response read in steps with `Budget.yield_now()` |
 
 ## Writing a plugin
 

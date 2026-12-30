@@ -1,0 +1,108 @@
+/// Lorem ipsum generator plugin (`paragraphs`, `sentences` and `words` commands).
+namespace lorem_ipsum
+
+priv const WORDS: str = "ad adipisicing aliqua aliquip amet anim aute cillum commodo consectetur consequat culpa cupidatat deserunt do dolor dolore duis ea eiusmod elit enim esse est et eu ex excepteur exercitation fugiat id in incididunt ipsum irure labore laboris laborum lorem magna minim mollit nisi non nostrud nulla occaecat officia pariatur proident qui quis reprehenderit sint sit sunt tempor ullamco ut velit veniam voluptate"
+/// More text than this uses all the fuel of one plugin event.
+priv const MAX_WORD_COUNT: u64 = 1000
+priv const MAX_SENTENCE_COUNT: u64 = 500
+priv const MAX_PARAGRAPHS: u64 = 100
+priv const DICE_BLOCK: u64 = 4096
+priv const MIN_WORDS: u64 = 4
+priv const MAX_WORDS: u64 = 16
+priv const MIN_SENTENCES: u64 = 4
+priv const MAX_SENTENCES: u64 = 8
+
+/// Random bytes that come from the host in blocks, because each host call uses much of the fuel budget.
+priv struct Dice {
+    priv bytes: Vec<u8> = []
+    priv used: u64 = 0
+}
+
+/// A number from `low` to `high`, for a range of at most 256 numbers.
+priv fn roll(mut dice: Dice, low: u64, high: u64) -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    if dice.used == dice.bytes.len() {
+        dice.bytes = std.sys.Random.bytes(DICE_BLOCK)?
+        dice.used = 0
+    }
+    let byte = dice.bytes[dice.used].to_u64()
+    dice.used += 1
+    low + byte % (high - low + 1)
+}
+
+priv fn push_words(mut out: str, mut dice: Dice, dictionary: Vec<str>, count: u64) needs { std.sys.Random } fails { std.os.Errno } {
+    for i in 0..count {
+        if i > 0 { out.push(" ") }
+        out.push(dictionary[roll(mut dice, 0, dictionary.len() - 1)?])
+    }
+}
+
+priv fn push_sentences(mut out: str, mut dice: Dice, dictionary: Vec<str>, count: u64) needs { std.sys.Random } fails { std.os.Errno } {
+    for i in 0..count {
+        if i > 0 { out.push(" ") }
+        let first = dictionary[roll(mut dice, 0, dictionary.len() - 1)?].clone()
+        out.push_byte(std.text.ascii_upper(first.byte(0)))
+        out.push(first[1..first.len()])
+        out.push(" ")
+        let rest = roll(mut dice, MIN_WORDS, MAX_WORDS)? - 1
+        push_words(mut out, mut dice, dictionary, rest)?
+        out.push(".")
+    }
+}
+
+priv fn push_paragraphs(mut out: str, mut dice: Dice, dictionary: Vec<str>, count: u64) needs { std.sys.Random } fails { std.os.Errno } {
+    for i in 0..count {
+        if i > 0 { out.push("\n\n") }
+        let sentences = roll(mut dice, MIN_SENTENCES, MAX_SENTENCES)?
+        push_sentences(mut out, mut dice, dictionary, sentences)?
+    }
+}
+
+/// The typed count: 1 when empty, `.None` when it is not a number from 1 to `limit`.
+priv fn parse_count(arg: str, limit: u64) -> Option<u64> {
+    let text = std.text.trim(arg)
+    if text.is_empty() { return .Some(1) }
+    let count = (try std.text.parse_u64(text)).ok() ?? return .None
+    if count >= 1 && count <= limit { .Some(count) } else { .None }
+}
+
+priv fn setting(ctx: plugin.InitContext, id: str) -> str {
+    for entry in ctx.settings {
+        if entry.id == id { return entry.value.clone() }
+    }
+    ""
+}
+
+pub fn run(ctx: plugin.InitContext)
+    needs { std.sys.Random, plugin.Clipboard, plugin.Notify }
+    fails { std.os.Errno, plugin.Error }
+{
+    let (name, arg) = match ctx.trigger {
+        .Command { name, arg } => (name.clone(), arg.clone()),
+        _ => return,
+    }
+    let limit = match name {
+        "paragraphs" => MAX_PARAGRAPHS,
+        "sentences" => MAX_SENTENCE_COUNT,
+        _ => MAX_WORD_COUNT,
+    }
+    let count = parse_count(arg, limit) ?? {
+        plugin.Notify.toast("Enter a number from 1 to $limit")
+        return
+    }
+    let dictionary = std.text.split(WORDS, " ")
+    let text: str = ""
+    let dice = Dice {}
+    match name {
+        "paragraphs" => push_paragraphs(mut text, mut dice, dictionary, count)?,
+        "sentences" => push_sentences(mut text, mut dice, dictionary, count)?,
+        _ => push_words(mut text, mut dice, dictionary, count)?,
+    }
+    let action = setting(ctx, "action")
+    if action != "paste" { plugin.Clipboard.copy(text)? }
+    if action == "paste" || action == "paste-and-copy" {
+        let _ = plugin.Clipboard.paste(text)?
+        plugin.Notify.toast("Pasted $count $name")
+    } else {
+        plugin.Notify.toast("Copied $count $name")
+    }
+}

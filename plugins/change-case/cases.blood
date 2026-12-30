@@ -1,0 +1,370 @@
+/// The text transformations. Each one works on a single line.
+namespace change_case
+
+priv const SMALL_WORDS: str = "a an and as at because but by en for if in neither nor of on only or over per so some than that the to up upon v versus via vs when with without yet"
+/// Measured upper limit of the fuel to convert one byte.
+priv const FUEL_PER_BYTE: u64 = 2_000
+priv const FUEL_RESERVE: u64 = 500_000
+
+pub struct Rules {
+    pub preserve_case: bool = true
+    pub preserve_punctuation: bool = false
+    pub exceptions: Vec<str> = []
+    pub prefix: str = ""
+    pub suffix: str = ""
+}
+
+@derive(Eq, Copy)
+pub enum Case {
+    Camel
+    Capital
+    Constant
+    Dot
+    Header
+    Lower
+    LowerFirst
+    No
+    Kebab
+    KebabUpper
+    Pascal
+    PascalSnake
+    Path
+    Random
+    Sentence
+    Snake
+    Alternating
+    Swap
+    Title
+    Upper
+    UpperFirst
+}
+
+@derive(Eq, Copy)
+priv enum WordStyle { Lower, Upper, Capital, Camel, Pascal }
+
+/// A line cut into the kept prefix, the words and the kept suffix.
+priv struct Parts {
+    priv prefix: str
+    priv words: Vec<str>
+    priv suffix: str
+}
+
+priv fn chars_of(text: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in std.text.chars(text) { out.push(c) }
+    out
+}
+
+priv fn text_of(chars: [std.text.Char]) -> str {
+    let out: str = ""
+    for c in chars { std.text.push_char(mut out, c) }
+    out
+}
+
+priv fn is_digit(c: std.text.Char) -> bool { c >= '0' && c <= '9' }
+priv fn is_upper(c: std.text.Char) -> bool { if c < 0x80 { c >= 'A' && c <= 'Z' } else { std.text.lower_char(c) != c } }
+priv fn is_lower(c: std.text.Char) -> bool { if c < 0x80 { c >= 'a' && c <= 'z' } else { std.text.upper_char(c) != c } }
+priv fn is_word(c: std.text.Char) -> bool {
+    if c < 0x80 { is_lower(c) || is_upper(c) || is_digit(c) } else { std.text.is_alphabetic(c) }
+}
+
+priv fn has_char(chars: Vec<std.text.Char>, wanted: std.text.Char) -> bool {
+    for c in chars {
+        if c == wanted { return true }
+    }
+    false
+}
+
+/// True when a new word starts at `at`: `fooBar`, `foo2Bar` or the last capital of `HTTPServer`.
+priv fn starts_word(chars: Vec<std.text.Char>, at: u64) -> bool {
+    if at == 0 || !is_upper(chars[at]) { return false }
+    let before = chars[at - 1]
+    if is_lower(before) || is_digit(before) { return true }
+    is_upper(before) && at + 1 < chars.len() && is_lower(chars[at + 1])
+}
+
+priv fn split_words(chars: Vec<std.text.Char>) -> Vec<str> {
+    let words: Vec<str> = []
+    let word: str = ""
+    for i in 0..chars.len() {
+        let boundary = !is_word(chars[i]) || starts_word(chars, i)
+        if boundary && !word.is_empty() {
+            words.push(word.clone())
+            word = ""
+        }
+        if is_word(chars[i]) { std.text.push_char(mut word, chars[i]) }
+    }
+    if !word.is_empty() { words.push(word) }
+    words
+}
+
+priv fn split_line(line: str, rules: Rules) -> Parts {
+    let chars = chars_of(line)
+    let keep_front = chars_of(rules.prefix)
+    let keep_back = chars_of(rules.suffix)
+    let start: u64 = 0
+    while start < chars.len() && has_char(keep_front, chars[start]) { start += 1 }
+    let end = chars.len()
+    while end > start && has_char(keep_back, chars[end - 1]) { end -= 1 }
+    Parts {
+        prefix: text_of(chars.slice(0, start)),
+        words: split_words(chars.slice(start, end)),
+        suffix: text_of(chars.slice(end, chars.len())),
+    }
+}
+
+priv fn capitalize(word: str) -> str {
+    let chars = chars_of(word)
+    if chars.is_empty() { return "" }
+    let out: str = ""
+    std.text.push_char(mut out, std.text.upper_char(chars[0]))
+    out.push(std.text.lower(text_of(chars.slice(1, chars.len()))))
+    out
+}
+
+priv fn style_word(word: str, at: u64, style: WordStyle) -> str {
+    match style {
+        .Lower => std.text.lower(word),
+        .Upper => std.text.upper(word),
+        .Capital => capitalize(word),
+        .Camel if at == 0 => std.text.lower(word),
+        .Camel | .Pascal => {
+            let joined = capitalize(word)
+            if at > 0 && std.text.is_ascii_digit(word.byte(0)) { "_$joined" } else { joined }
+        }
+    }
+}
+
+priv fn join_words(line: str, rules: Rules, style: WordStyle, delimiter: str) -> str {
+    let parts = split_line(line, rules)
+    let styled: Vec<str> = []
+    for i in 0..parts.words.len() { styled.push(style_word(parts.words[i], i, style)) }
+    "${parts.prefix}${std.text.join(styled, delimiter)}${parts.suffix}"
+}
+
+/// Capitals after a space, `-` or `_`; all other characters stay.
+priv fn capital_in_place(line: str) -> str {
+    let out: str = ""
+    let at_start = true
+    for c in std.text.chars(line) {
+        std.text.push_char(mut out, if at_start { std.text.upper_char(c) } else { c })
+        at_start = std.text.is_whitespace(c) || c == '-' || c == '_'
+    }
+    out
+}
+
+priv fn change_first(line: str, upper: bool) -> str {
+    let out: str = ""
+    let done = false
+    for c in std.text.chars(line) {
+        if done || !std.text.is_alphabetic(c) {
+            std.text.push_char(mut out, c)
+        } else {
+            done = true
+            std.text.push_char(mut out, if upper { std.text.upper_char(c) } else { std.text.lower_char(c) })
+        }
+    }
+    out
+}
+
+priv fn alternate(line: str) -> str {
+    let out: str = ""
+    let upper = false
+    for c in std.text.chars(line) {
+        if std.text.is_alphabetic(c) {
+            upper = !upper
+            std.text.push_char(mut out, if upper { std.text.upper_char(c) } else { std.text.lower_char(c) })
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn swap(line: str) -> str {
+    let out: str = ""
+    for c in std.text.chars(line) {
+        std.text.push_char(mut out, if is_upper(c) { std.text.lower_char(c) } else { std.text.upper_char(c) })
+    }
+    out
+}
+
+priv fn randomize(line: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bits = std.sys.Random.bytes(line.len())?
+    let at: u64 = 0
+    let out: str = ""
+    for c in std.text.chars(line) {
+        let upper = std.text.is_alphabetic(c) && bits[at] < 128
+        at += 1
+        std.text.push_char(mut out, if upper { std.text.upper_char(c) } else { std.text.lower_char(c) })
+    }
+    out
+}
+
+priv fn ends_phrase(c: std.text.Char, sentence: bool) -> bool {
+    if c == '.' || c == '!' || c == '?' { return true }
+    !sentence && (c == ':' || c == '"' || c == '\'' || c == 0x201d)
+}
+
+priv fn separates_words(c: std.text.Char) -> bool {
+    c == '-' || c == '/' || c == 0x2013 || c == 0x2014 || c == 0x2015
+}
+
+/// True for a dot or `#` inside a token, as in `example.com`: such a token keeps its case.
+priv fn is_address(chars: Vec<std.text.Char>, from: u64, to: u64) -> bool {
+    for i in from + 1..to {
+        if (chars[i - 1] == '.' || chars[i - 1] == '#') && is_word(chars[i]) { return true }
+    }
+    false
+}
+
+priv fn has_inner_capital(word: Vec<std.text.Char>) -> bool {
+    for i in 1..word.len() {
+        if is_lower(word[i - 1]) && is_upper(word[i]) { return true }
+    }
+    false
+}
+
+/// The index after the last dot of an acronym such as `U.S.`, or `.None` for another token.
+priv fn acronym_end(chars: Vec<std.text.Char>, from: u64, to: u64) -> Option<u64> {
+    let at = from
+    while at < to && !std.text.is_alphabetic(chars[at]) { at += 1 }
+    let letters: u64 = 0
+    while at + 1 < to && std.text.is_alphabetic(chars[at]) && chars[at + 1] == '.' {
+        letters += 1
+        at += 2
+    }
+    if letters < 2 { return .None }
+    for i in at..to {
+        if std.text.is_alphabetic(chars[i]) { return .None }
+    }
+    .Some(at)
+}
+
+/// Title Case, or Sentence case when `sentence` is true. `small` holds the words that stay as they are.
+priv fn capitalize_text(line: str, sentence: bool, small: Vec<str>) -> str {
+    let chars = chars_of(line)
+    let phrase_start = true
+    let at: u64 = 0
+    while at < chars.len() {
+        if std.text.is_whitespace(chars[at]) {
+            at += 1
+            continue
+        }
+        let end = at
+        while end < chars.len() && !std.text.is_whitespace(chars[end]) { end += 1 }
+        if acronym_end(chars, at, end) is .Some(after) {
+            if phrase_start || !sentence { capitalize_first(mut chars, at, end) }
+            phrase_start = after < end && ends_phrase(chars[end - 1], sentence)
+            at = end
+            continue
+        }
+        if !is_address(chars, at, end) {
+            let word_count = count_words(chars, at, end)
+            let i = at
+            while i < end {
+                if !is_word(chars[i]) {
+                    i += 1
+                    continue
+                }
+                let stop = i
+                while stop < end && is_word(chars[stop]) { stop += 1 }
+                let word = chars.slice(i, stop)
+                let before_mark = stop < end && ends_phrase(chars[stop], sentence)
+                let keep = if phrase_start {
+                    false
+                } else if sentence || has_inner_capital(word) {
+                    true
+                } else if word_count == 1 {
+                    end != chars.len() && !before_mark && small.contains(text_of(word))
+                } else if i > at && has_word_before(chars, at, i) {
+                    !separates_words(chars[i - 1]) || (stop < end && separates_words(chars[stop]) && small.contains(text_of(word)))
+                } else {
+                    false
+                }
+                phrase_start = false
+                if !keep { chars[i] = std.text.upper_char(chars[i]) }
+                i = stop
+            }
+        }
+        phrase_start = ends_phrase(chars[end - 1], sentence)
+        at = end
+    }
+    text_of(chars)
+}
+
+priv fn capitalize_first(mut chars: Vec<std.text.Char>, from: u64, to: u64) {
+    for i in from..to {
+        if std.text.is_alphabetic(chars[i]) {
+            chars[i] = std.text.upper_char(chars[i])
+            return
+        }
+    }
+}
+
+priv fn has_word_before(chars: Vec<std.text.Char>, from: u64, to: u64) -> bool {
+    for i in from..to {
+        if is_word(chars[i]) { return true }
+    }
+    false
+}
+
+priv fn count_words(chars: Vec<std.text.Char>, from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    for i in from..to {
+        if is_word(chars[i]) && (i == from || !is_word(chars[i - 1])) { count += 1 }
+    }
+    count
+}
+
+priv fn small_words(rules: Rules) -> Vec<str> {
+    let words = std.text.split(SMALL_WORDS, " ")
+    for word in rules.exceptions { words.push(word.clone()) }
+    words
+}
+
+priv fn keeps_input_case(kind: Case) -> bool {
+    kind is .Swap || kind is .Alternating || kind is .Random || kind is .LowerFirst || kind is .UpperFirst
+}
+
+priv fn convert_line(raw: str, kind: Case, rules: Rules) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let line = if rules.preserve_case || keeps_input_case(kind) { raw.clone() } else { std.text.lower(raw) }
+    match kind {
+        .Camel => join_words(line, rules, .Camel, ""),
+        .Pascal => join_words(line, rules, .Pascal, ""),
+        .Capital if rules.preserve_punctuation => capital_in_place(line),
+        .Capital => join_words(line, rules, .Capital, " "),
+        .Constant => join_words(line, rules, .Upper, "_"),
+        .Dot => join_words(line, rules, .Lower, "."),
+        .Header => join_words(line, rules, .Capital, "-"),
+        .Lower if rules.preserve_punctuation => std.text.lower(line),
+        .Lower | .No => join_words(line, rules, .Lower, " "),
+        .Upper if rules.preserve_punctuation => std.text.upper(line),
+        .Upper => join_words(line, rules, .Upper, " "),
+        .Kebab => join_words(line, rules, .Lower, "-"),
+        .KebabUpper => join_words(line, rules, .Upper, "-"),
+        .PascalSnake => join_words(line, rules, .Capital, "_"),
+        .Path => join_words(line, rules, .Lower, "/"),
+        .Snake => join_words(line, rules, .Lower, "_"),
+        .Random => randomize(line)?,
+        .Alternating => alternate(line),
+        .Swap => swap(line),
+        .LowerFirst => change_first(line, false),
+        .UpperFirst => change_first(line, true),
+        .Sentence => capitalize_text(line, true, []),
+        .Title => capitalize_text(line, false, small_words(rules)),
+    }
+}
+
+/// `text` in the given case, line by line, or `.None` when the fuel left in this event is not sufficient.
+pub fn convert(text: str, kind: Case, rules: Rules) -> Option<str>
+    needs { std.sys.Random, plugin.Budget }
+    fails { std.os.Errno }
+{
+    let out: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        if line.len() * FUEL_PER_BYTE + FUEL_RESERVE > plugin.Budget.remaining() { return .None }
+        out.push(convert_line(line, kind, rules)?)
+    }
+    .Some(std.text.join(out, "\n"))
+}

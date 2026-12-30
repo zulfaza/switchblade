@@ -1,0 +1,271 @@
+/// Case converter plugin: the `change-case` list and one `convert-…` command for each case.
+namespace change_case
+
+priv const COMMAND_PREFIX: str = "convert-"
+priv const PINNED_KEY: str = "pinned"
+priv const RECENT_KEY: str = "recent"
+priv const MAX_RECENT: u64 = 4
+priv const MAX_CLIP_BYTES: u32 = 65_536
+priv const NO_TEXT: str = "Select or copy some text first"
+priv const TOO_LARGE: str = "The text is too large to convert"
+priv const MAX_INPUT_BYTES: u64 = 16_384
+priv const PREVIEW_BYTES: u64 = 80
+
+priv struct CaseInfo {
+    priv kind: Case
+    priv id: str
+    priv title: str
+}
+
+pub struct Preview {
+    pub id: str
+    pub title: str
+    pub text: str
+}
+
+pub struct State {
+    pub no_view: bool = false
+    pub paste_first: bool = true
+    pub from_clipboard: bool = false
+    pub rules: Rules = Rules {}
+    pub input: str = ""
+    pub previews: Vec<Preview> = []
+    pub pinned: Vec<str> = []
+    pub recent: Vec<str> = []
+    pub error: str = ""
+}
+
+priv fn case_info(kind: Case, id: str, title: str) -> CaseInfo {
+    CaseInfo { kind, id: id.clone(), title: title.clone() }
+}
+
+priv fn all_cases() -> Vec<CaseInfo> {
+    [
+        case_info(.Camel, "camel-case", "Camel Case"),
+        case_info(.Capital, "capital-case", "Capital Case"),
+        case_info(.Constant, "constant-case", "Constant Case"),
+        case_info(.Dot, "dot-case", "Dot Case"),
+        case_info(.Header, "header-case", "Header Case"),
+        case_info(.Lower, "lower-case", "Lower Case"),
+        case_info(.LowerFirst, "lower-first", "Lower First"),
+        case_info(.No, "no-case", "No Case"),
+        case_info(.Kebab, "kebab-case", "Kebab Case"),
+        case_info(.KebabUpper, "kebab-upper-case", "Kebab Upper Case"),
+        case_info(.Pascal, "pascal-case", "Pascal Case"),
+        case_info(.PascalSnake, "pascal-snake-case", "Pascal Snake Case"),
+        case_info(.Path, "path-case", "Path Case"),
+        case_info(.Random, "random-case", "Random Case"),
+        case_info(.Sentence, "sentence-case", "Sentence Case"),
+        case_info(.Snake, "snake-case", "Snake Case"),
+        case_info(.Alternating, "alternating-case", "Alternating Case"),
+        case_info(.Swap, "swap-case", "Swap Case"),
+        case_info(.Title, "title-case", "Title Case"),
+        case_info(.Upper, "upper-case", "Upper Case"),
+        case_info(.UpperFirst, "upper-first", "Upper First"),
+    ]
+}
+
+priv fn setting(ctx: plugin.InitContext, id: str) -> str {
+    for entry in ctx.settings {
+        if entry.id == id { return entry.value.clone() }
+    }
+    ""
+}
+
+priv fn comma_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(text, ",") {
+        let word = std.text.trim(part)
+        if !word.is_empty() { out.push(word) }
+    }
+    out
+}
+
+priv fn load_ids(key: str) -> Vec<str> needs { plugin.Store } {
+    match try plugin.Store.get_text(key) {
+        .Ok(.Some(text)) => comma_list(text),
+        _ => [],
+    }
+}
+
+priv fn save_ids(key: str, ids: Vec<str>) needs { plugin.Store } fails { plugin.Error } {
+    let _ = plugin.Store.set_text(key, std.text.join(ids, ","))?
+}
+
+/// The selected text or the clipboard text, with the other one as the fallback.
+priv fn read_input(from_clipboard: bool, selection: Option<str>) -> str needs { plugin.Clipboard } {
+    let selected = selection.clone() ?? ""
+    if !from_clipboard && !selected.is_empty() { return selected }
+    let copied = (try plugin.Clipboard.read_text(MAX_CLIP_BYTES)).ok() ?? ""
+    if copied.is_empty() { selected } else { copied }
+}
+
+/// Why `input` cannot be converted, or an empty string.
+priv fn input_problem(input: str) -> str {
+    if input.is_empty() { return NO_TEXT.clone() }
+    if input.len() > MAX_INPUT_BYTES { TOO_LARGE.clone() } else { "" }
+}
+
+priv fn show_input(mut s: State, input: str) needs { std.sys.Random, plugin.Budget } fails { std.os.Errno } {
+    s.previews = []
+    s.error = input_problem(input)
+    s.input = input.clone()
+    if !s.error.is_empty() { return }
+    let start = input[0..std.text.floor_char_boundary(input, PREVIEW_BYTES)].clone()
+    for info in all_cases() {
+        let text = std.text.replace(convert(start, info.kind, s.rules)? ?? "", "\n", " ")
+        s.previews.push(Preview { id: info.id.clone(), title: info.title.clone(), text })
+    }
+}
+
+priv fn deliver(text: str, title: str, paste: bool) needs { plugin.Clipboard, plugin.Notify } fails { plugin.Error } {
+    if paste {
+        let _ = plugin.Clipboard.paste(text)?
+        plugin.Notify.toast("Pasted as $title")
+    } else {
+        plugin.Clipboard.copy(text)?
+        plugin.Notify.toast("Copied as $title")
+    }
+}
+
+priv fn convert_and_deliver(input: str, info: CaseInfo, rules: Rules, paste: bool)
+    needs { std.sys.Random, plugin.Clipboard, plugin.Notify, plugin.Budget }
+    fails { std.os.Errno, plugin.Error }
+{
+    match convert(input, info.kind, rules)? {
+        .Some(text) => deliver(text, info.title, paste)?,
+        .None => plugin.Notify.toast(TOO_LARGE),
+    }
+}
+
+pub fn init(ctx: plugin.InitContext) -> State
+    needs { std.sys.Random, plugin.Clipboard, plugin.Store, plugin.Notify, plugin.Budget }
+    fails { std.os.Errno, plugin.Error }
+{
+    let s = State {
+        paste_first: setting(ctx, "action") != "copy",
+        from_clipboard: setting(ctx, "source") == "clipboard",
+        rules: Rules {
+            preserve_case: setting(ctx, "preserve-case") != "false",
+            preserve_punctuation: setting(ctx, "preserve-punctuation") == "true",
+            exceptions: comma_list(setting(ctx, "exceptions")),
+            prefix: setting(ctx, "prefix-characters"),
+            suffix: setting(ctx, "suffix-characters"),
+        },
+    }
+    let input = read_input(s.from_clipboard, ctx.selection)
+    let command = match ctx.trigger { .Command { name, .. } => name.clone(), _ => "" }
+    if !command.starts_with(COMMAND_PREFIX) {
+        s.pinned = load_ids(PINNED_KEY)
+        s.recent = load_ids(RECENT_KEY)
+        show_input(mut s, input)?
+        return s
+    }
+    s.no_view = true
+    let problem = input_problem(input)
+    if !problem.is_empty() {
+        plugin.Notify.toast(problem)
+        return s
+    }
+    let id = command[COMMAND_PREFIX.len()..command.len()]
+    for info in all_cases() {
+        if info.id == id { convert_and_deliver(input, info, s.rules, s.paste_first)? }
+    }
+    s
+}
+
+priv fn without(ids: Vec<str>, id: str) -> Vec<str> {
+    [other.clone() for other in ids if other != id]
+}
+
+priv fn use_case(mut s: State, id: str, paste: bool)
+    needs { std.sys.Random, plugin.Clipboard, plugin.Store, plugin.Notify, plugin.Budget }
+    fails { std.os.Errno, plugin.Error }
+{
+    let recent: Vec<str> = [id.clone()]
+    for other in without(s.recent, id) {
+        if recent.len() < MAX_RECENT { recent.push(other.clone()) }
+    }
+    s.recent = move recent
+    save_ids(RECENT_KEY, s.recent)?
+    for info in all_cases() {
+        if info.id == id { convert_and_deliver(s.input, info, s.rules, paste)? }
+    }
+}
+
+pub fn on(mut s: State, ev: plugin.Event)
+    needs { std.sys.Random, plugin.Clipboard, plugin.Store, plugin.Notify, plugin.Budget, plugin.System }
+    fails { std.os.Errno, plugin.Error }
+{
+    match ev {
+        .Action { id, item_id } => match id {
+            "paste" => use_case(mut s, item_id, true)?,
+            "copy" => use_case(mut s, item_id, false)?,
+            "pin" => {
+                let pinned = without(s.pinned, item_id)
+                pinned.push(item_id.clone())
+                s.pinned = move pinned
+                save_ids(PINNED_KEY, s.pinned)?
+            }
+            "unpin" => {
+                s.pinned = without(s.pinned, item_id)
+                save_ids(PINNED_KEY, s.pinned)?
+            }
+            "clear-recent" => {
+                s.recent = []
+                save_ids(RECENT_KEY, s.recent)?
+            }
+            _ => (),
+        }
+        .Refresh { .. } => {
+            let selection = (try plugin.System.selected_text()).ok() ?? .None
+            let input = read_input(s.from_clipboard, selection)
+            show_input(mut s, input)?
+        }
+        _ => (),
+    }
+}
+
+priv fn case_item(s: State, preview: Preview) -> plugin.ListItem {
+    let paste = plugin.action("paste", "Paste", icon: "doc.on.clipboard")
+    let copy = plugin.action("copy", "Copy to Clipboard", icon: "doc.on.doc", shortcut: "primary+c")
+    let actions: Vec<plugin.Action> = if s.paste_first { [paste, copy] } else { [copy, paste] }
+    actions.push(if s.pinned.contains(preview.id) {
+        plugin.action("unpin", "Unpin Case", icon: "pin.slash", shortcut: "primary+shift+p")
+    } else {
+        plugin.action("pin", "Pin Case", icon: "pin", shortcut: "primary+shift+p")
+    })
+    if !s.recent.is_empty() { actions.push(plugin.action("clear-recent", "Clear Recent Cases", icon: "xmark.circle")) }
+    plugin.item(preview.id.clone(), preview.title.clone(), subtitle: preview.text.clone(), icon: "textformat", tint: "blue", actions: actions)
+}
+
+priv fn items_for(s: State, ids: Vec<str>) -> Vec<plugin.ListItem> {
+    let out: Vec<plugin.ListItem> = []
+    for id in ids {
+        for preview in s.previews {
+            if preview.id == id { out.push(case_item(s, preview)) }
+        }
+    }
+    out
+}
+
+pub fn draw(s: State) -> plugin.View {
+    if s.no_view { return .None }
+    let recent: Vec<str> = [id.clone() for id in s.recent if !s.pinned.contains(id)]
+    let rest: Vec<str> = []
+    for preview in s.previews {
+        if !s.pinned.contains(preview.id) && !recent.contains(preview.id) { rest.push(preview.id.clone()) }
+    }
+    let sections: Vec<plugin.Section> = []
+    for (title, ids) in [("Pinned", s.pinned.clone()), ("Recent", recent), ("All Cases", rest)] {
+        let items = items_for(s, ids)
+        if !items.is_empty() { sections.push(plugin.section(title, items)) }
+    }
+    plugin.list(
+        placeholder: "Filter cases…",
+        filter: .Host,
+        error: s.error.clone(),
+        sections: sections,
+        empty: .Some(plugin.empty("No text", icon: "textformat", message: "Select or copy some text, then refresh.")),
+    )
+}
