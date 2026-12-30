@@ -1,0 +1,52 @@
+/// Compiled plugin modules kept between runs, so that a background run or a Root query does not
+/// read and compile its file again.
+namespace switchblade
+
+priv const PLUGIN_MODULES_MAX: u64 = 8
+priv const PLUGIN_MODULES_MAX_BYTES: u64 = 33_554_432
+
+priv struct PluginModuleEntry {
+    path: str
+    stamp: WasmStamp
+    memory_mb: u32
+    compiled: plugin.host.CompiledModule
+}
+
+/// The oldest entry comes first. The file sizes together stay in `PLUGIN_MODULES_MAX_BYTES`.
+pub struct PluginModules {
+    priv entries: Vec<PluginModuleEntry> = []
+}
+
+priv fn plugin_modules_find(cache: PluginModules, path: str, stamp: WasmStamp, memory_mb: u32) -> Option<u64> {
+    for i: u64 in 0..cache.entries.len() {
+        let e = cache.entries[i]
+        if e.path == path && e.stamp == stamp && e.memory_mb == memory_mb { return .Some(i) }
+    }
+    .None
+}
+
+priv fn plugin_modules_push(mut cache: PluginModules, move entry: PluginModuleEntry) {
+    cache.entries.retain(|e: PluginModuleEntry| -> bool { e.path != entry.path || e.memory_mb != entry.memory_mb })
+    let bytes = entry.stamp.len
+    for e in cache.entries { bytes += e.stamp.len }
+    while cache.entries.len() > 0 && (cache.entries.len() >= PLUGIN_MODULES_MAX || bytes > PLUGIN_MODULES_MAX_BYTES) {
+        bytes -= cache.entries[0].stamp.len
+        let _ = (try cache.entries.remove(0)).ok()
+    }
+    cache.entries.push(move entry)
+}
+
+/// Index of the compiled module of `path`, or why it cannot run. A new file version compiles once.
+priv fn plugin_modules_load(mut cache: PluginModules, path: str, memory_mb: u32) -> Result<u64, str> needs { Extensions } {
+    let stamp = Extensions.wasm_stamp(path) ?? return .Err("could not read the module file")
+    if plugin_modules_find(cache, path, stamp, memory_mb) is .Some(i) { return .Ok(i) }
+    let bytes = Extensions.read_wasm(path)
+    if bytes.len() == 0 { return .Err("could not read the module file") }
+    match plugin.host.CompiledModule.compile(bytes.view_of(), memory_mb, plugin.host.Config {}) {
+        .Err(reason) => .Err(reason)
+        .Ok(compiled) => {
+            plugin_modules_push(mut cache, PluginModuleEntry { path: path.clone(), stamp, memory_mb, compiled: move compiled })
+            .Ok(cache.entries.len() - 1)
+        }
+    }
+}
