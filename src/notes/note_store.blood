@@ -12,6 +12,8 @@ priv const NOTE_NAME_TRIES: u64 = 10_000
 /// Octal 0600 and 0700, for the files and the folder the app creates.
 priv const NOTE_FILE_MODE: u32 = 384
 priv const NOTE_DIR_MODE: u32 = 448
+/// Octal 0200, the owner's write permission.
+priv const NOTE_OWNER_WRITE: u32 = 128
 
 @derive(Eq)
 pub enum NoteFault {
@@ -19,6 +21,7 @@ pub enum NoteFault {
     Exists { title: str }
     Missing { title: str }
     NotPlain { title: str }
+    ReadOnly { title: str }
     TooLarge
     TooMany
     NoFolder { path: str }
@@ -32,11 +35,25 @@ pub fn NoteFault.message(f: NoteFault) -> str {
         NoteFault.Exists { title } => "A note named \"$title\" already exists"
         NoteFault.Missing { title } => "No note named \"$title\""
         NoteFault.NotPlain { title } => "\"$title\" isn't a plain UTF-8 text file"
+        NoteFault.ReadOnly { title } => "\"$title\" is read-only"
         NoteFault.TooLarge => "The note is larger than ${NOTE_MAX_BYTES / 1024} KB"
         NoteFault.TooMany => "The notes folder already holds $NOTES_MAX notes"
-        NoteFault.NoFolder { path } => "Can't use the notes folder $path"
+        NoteFault.NoFolder { path } => "The notes folder $path isn't available. Connect its disk or choose another folder"
         NoteFault.Disk { what } => "Couldn't $what"
         NoteFault.TrashUnavailable => "Moving notes to the Trash is unavailable here"
+    }
+}
+
+/// `message` without titles and paths, for a client that may not read notes.
+pub fn NoteFault.private_message(f: NoteFault) -> str {
+    match f {
+        NoteFault.Exists { .. } => "A note with this title already exists"
+        NoteFault.Missing { .. } => "No note with this title"
+        NoteFault.NotPlain { .. } => "The note isn't a plain UTF-8 text file"
+        NoteFault.ReadOnly { .. } => "The note is read-only"
+        NoteFault.NoFolder { .. } => "The notes folder isn't available"
+        NoteFault.Disk { .. } => "Couldn't complete the change"
+        NoteFault.BadTitle { .. } | NoteFault.TooLarge | NoteFault.TooMany | NoteFault.TrashUnavailable => f.message()
     }
 }
 
@@ -49,6 +66,13 @@ pub enum NoteFolder {
 
 pub fn NoteFolder.path(f: NoteFolder) -> str {
     match f { NoteFolder.AppData { path } | NoteFolder.Chosen { path } => path.clone() }
+}
+
+/// One note, also after the notes folder changed.
+@derive(Eq)
+pub struct NoteRef {
+    pub folder: NoteFolder
+    pub title: str
 }
 
 @derive(Eq)
@@ -65,11 +89,16 @@ pub struct NoteText {
     pub rev: u64
 }
 
-/// What `note_write` expects to replace.
+/// What `note_write` may replace.
 @derive(Eq, Copy)
 pub enum NoteBase {
-    Latest
+    /// The notes window's save of text read at `rev`: a note that is gone is written again, and one that
+    /// can't be replaced keeps its file while the text goes to a second note.
+    Autosave { rev: u64 }
+    /// Only the text read at `rev`.
     Rev { rev: u64 }
+    /// Any text, which first goes to a second note.
+    Overwrite
 }
 
 @derive(Eq)
@@ -77,6 +106,8 @@ pub enum NoteSaved {
     Saved { rev: u64 }
     /// The file changed on disk since it was read, so this text went to a second note, `title`.
     KeptBoth { title: str, rev: u64 }
+    /// The text that was replaced without a revision is now the note `previous`.
+    Overwrote { previous: str, rev: u64 }
 }
 
 pub struct NoteList {
@@ -163,16 +194,25 @@ priv fn note_path(dir: str, title: str) -> Result<str, NoteFault> {
     .Ok("$dir/$title$NOTE_EXT")
 }
 
-/// The real path of `folder`. The app's own folder is created, private, on first use; a chosen folder is
-/// created only inside a parent that exists, so an unmounted volume never becomes a plain folder.
+/// The real path of `folder` for a write. Only the app's own folder is created, private, on first use: a
+/// chosen one that is missing was moved, or its disk isn't connected.
 pub fn note_dir(folder: NoteFolder) -> Result<str, NoteFault> needs { std.sys.Fs } {
-    let path = folder.path()
+    if folder is NoteFolder.AppData { path } {
+        try {
+            if !std.sys.Fs.exists(path)? {
+                std.sys.Fs.make_dir_all(path_parent_dir(path))?
+                std.sys.Fs.create_dir_mode(path, NOTE_DIR_MODE)?
+            }
+        } catch {
+            std.sys.IoError { .. } => return .Err(NoteFault.NoFolder { path: path.clone() })
+        }
+    }
+    note_dir_real(folder.path())
+}
+
+priv fn note_dir_real(path: str) -> Result<str, NoteFault> needs { std.sys.Fs } {
     let bad = NoteFault.NoFolder { path: path.clone() }
     try {
-        if !std.sys.Fs.exists(path)? {
-            if folder is NoteFolder.AppData { .. } { std.sys.Fs.make_dir_all(path_parent_dir(path))? }
-            std.sys.Fs.create_dir_mode(path, NOTE_DIR_MODE)?
-        }
         let real = std.sys.Fs.resolve(path)?
         if std.sys.Fs.lstat(real)?.kind is std.sys.FileKind.Dir { .Ok(real) } else { .Err(bad) }
     } catch {
@@ -180,12 +220,12 @@ pub fn note_dir(folder: NoteFolder) -> Result<str, NoteFault> needs { std.sys.Fs
     }
 }
 
-/// The folder's real path when it exists already; None when no note was ever made there.
+/// The folder's real path for a read, which never creates it; None before the first note of the app's own folder.
 priv fn note_dir_existing(folder: NoteFolder) -> Result<Option<str>, NoteFault> needs { std.sys.Fs } {
     if folder is NoteFolder.AppData { path } {
         if !(std.sys.Fs.exists(path) ?? true) { return .Ok(.None) }
     }
-    .Ok(.Some(note_dir(folder)?))
+    .Ok(.Some(note_dir_real(folder.path())?))
 }
 
 /// Titles of the visible `.md` entries of `dir`, whatever they turn out to be.
@@ -201,20 +241,21 @@ priv fn note_titles(dir: str) -> Result<Vec<str>, NoteFault> needs { std.sys.Fs 
     .Ok(out)
 }
 
-/// Every note, newest first. Hidden files, folders, symlinks and other extensions are not notes.
+/// The newest `NOTES_MAX` notes, newest first. Hidden files, folders, symlinks and other extensions are not notes.
 pub fn note_list(folder: NoteFolder) -> Result<NoteList, NoteFault> needs { std.sys.Fs } {
     let dir = note_dir_existing(folder)? ?? return .Ok(NoteList { notes: [], truncated: false })
     let notes: Vec<Note> = []
-    let truncated = for title in note_titles(dir)? {
+    for title in note_titles(dir)? {
         let meta = (try std.sys.Fs.lstat("$dir/$title$NOTE_EXT")).ok() ?? continue
         if !(meta.kind is std.sys.FileKind.File) { continue }
-        if notes.len() >= NOTES_MAX { break true }
         notes.push(Note { title: title.clone(), modified_ns: meta.modified.ns, bytes: meta.len })
-    } else { false }
+    }
     notes.sort_by(|a: Note, b: Note| -> std.Ordering {
         let by_time = std.Ord.cmp(b.modified_ns, a.modified_ns)
         if by_time is std.Ordering.Equal { std.Ord.cmp(a.title, b.title) } else { by_time }
     })
+    let truncated = notes.len() > NOTES_MAX
+    if truncated { notes.truncate(NOTES_MAX) }
     .Ok(NoteList { notes, truncated })
 }
 
@@ -313,6 +354,7 @@ priv fn note_publish_new(dir: str, title: str, text: str) -> Result<(), NoteFaul
 priv fn note_create_numbered(dir: str, stem: str, text: str) -> Result<str, NoteFault> needs { std.sys.Fs } {
     let taken: Vec<str> = []
     for t in note_titles(dir)? { taken.push(std.text.lower(t)) }
+    if taken.len() >= NOTES_MAX { return .Err(NoteFault.TooMany) }
     for n: u64 in 1..NOTE_NAME_TRIES {
         let title = if n == 1 { stem.clone() } else { "$stem $n" }
         if taken.contains(std.text.lower(title)) { continue }
@@ -346,29 +388,53 @@ priv fn note_require_free(titles: Vec<str>, want: str) -> Result<(), NoteFault> 
     .Ok(())
 }
 
-/// Save `text` as `title`. When the file no longer matches `base`, the file stays and `text` becomes a
-/// second note; when the file is gone, it is written again.
+/// Save `text` as the existing note `title`, as far as `base` allows. No version is lost: text that may not
+/// replace the file, or that a `NoteBase.Overwrite` replaces, becomes a second note.
 pub fn note_write(folder: NoteFolder, title: str, text: str, base: NoteBase) -> Result<NoteSaved, NoteFault> needs { std.sys.Fs } {
     if text.len() > NOTE_MAX_BYTES { return .Err(NoteFault.TooLarge) }
     let dir = note_dir(folder)?
     let path = note_path(dir, title)?
-    let rev = note_rev(text)
-    match note_load(path, title) {
-        .Ok(NoteOnDisk.Absent) => match note_publish_new(dir, title, text) {
-            .Ok(_) => .Ok(NoteSaved.Saved { rev })
-            .Err(f) => if f is NoteFault.Exists { .. } { note_keep_both(dir, title, text) } else { .Err(f) }
-        }
-        .Ok(NoteOnDisk.Found { note, mode }) => {
-            if note.rev == rev { return .Ok(NoteSaved.Saved { rev }) }
-            let expected = match base { NoteBase.Latest => note.rev, NoteBase.Rev { rev: seen } => seen }
-            if note.rev == expected && note_replace(NoteReplace { dir: dir.clone(), title: title.clone(), text: text.clone(), expected, mode })? {
-                .Ok(NoteSaved.Saved { rev })
-            } else {
-                note_keep_both(dir, title, text)
-            }
-        }
-        .Err(f) => if base is NoteBase.Latest { .Err(f) } else { note_keep_both(dir, title, text) }
+    let autosave = base is NoteBase.Autosave { .. }
+    let (note, mode) = match note_load(path, title) {
+        .Ok(NoteOnDisk.Found { note, mode }) => (note.clone(), mode)
+        .Ok(NoteOnDisk.Absent) => return if autosave { note_write_again(dir, title, text) } else { .Err(NoteFault.Missing { title: title.clone() }) }
+        .Err(f) => return if autosave { note_keep_both(dir, title, text) } else { .Err(f) }
     }
+    let rev = note_rev(text)
+    if note.rev == rev { return .Ok(NoteSaved.Saved { rev }) }
+    if (mode & NOTE_OWNER_WRITE) == 0 {
+        return if autosave { note_keep_both(dir, title, text) } else { .Err(NoteFault.ReadOnly { title: title.clone() }) }
+    }
+    let swap = NoteReplace { dir: dir.clone(), title: title.clone(), text: text.clone(), expected: note.rev, mode }
+    match base {
+        NoteBase.Autosave { rev: seen } | NoteBase.Rev { rev: seen } => {
+            if note.rev == seen && note_replace(swap)? { .Ok(NoteSaved.Saved { rev }) } else { note_keep_both(dir, title, text) }
+        }
+        NoteBase.Overwrite => {
+            let previous = note_create_numbered(dir, note_copy_stem(title, "previous"), note.text)?
+            if note_replace(swap)? { .Ok(NoteSaved.Overwrote { previous, rev }) } else { note_keep_both(dir, title, text) }
+        }
+    }
+}
+
+/// Write a note whose file is gone, under a title that the rules for a new note allow.
+priv fn note_write_again(dir: str, title: str, text: str) -> Result<NoteSaved, NoteFault> needs { std.sys.Fs } {
+    let rev = note_rev(text)
+    if note_titles(dir)?.len() >= NOTES_MAX { return .Err(NoteFault.TooMany) }
+    let want = match note_new_title(title) {
+        .Ok(t) => t
+        .Err(_) => return .Ok(NoteSaved.KeptBoth { title: note_create_numbered(dir, NOTE_UNTITLED, text)?, rev })
+    }
+    match note_publish_new(dir, want, text) {
+        .Ok(_) => .Ok(if want == title { NoteSaved.Saved { rev } } else { NoteSaved.KeptBoth { title: want, rev } })
+        .Err(f) => if f is NoteFault.Exists { .. } { note_keep_both(dir, title, text) } else { .Err(f) }
+    }
+}
+
+/// A name for a copy of `title`; a title from another app can break the rules for a new note.
+priv fn note_copy_stem(title: str, kind: str) -> str {
+    let stem = "${title[0..utf8_floor(title, NOTE_TITLE_MAX_BYTES - 24)]} ($kind)"
+    match note_new_title(stem) { .Ok(t) => t, .Err(_) => NOTE_UNTITLED }
 }
 
 priv struct NoteReplace {
@@ -410,8 +476,7 @@ priv fn note_replace(r: NoteReplace) -> Result<bool, NoteFault> needs { std.sys.
 }
 
 priv fn note_keep_both(dir: str, title: str, text: str) -> Result<NoteSaved, NoteFault> needs { std.sys.Fs } {
-    let stem = "${title[0..utf8_floor(title, NOTE_TITLE_MAX_BYTES)]} (conflict)"
-    let kept = note_create_numbered(dir, stem, text)?
+    let kept = note_create_numbered(dir, note_copy_stem(title, "conflict"), text)?
     .Ok(NoteSaved.KeptBoth { title: kept, rev: note_rev(text) })
 }
 
