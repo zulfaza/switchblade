@@ -168,6 +168,11 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_MENU_PLUGIN_MENU_BAR    338
 #define SWITCHBLADE_MENU_WINDOW_STUCK_FULLSCREEN 340
 #define SWITCHBLADE_MENU_WINDOW_FIXED       341
+// The last switchblade_mac_menu_items_press ended: b is a SWITCHBLADE_MENU_PRESS_* code.
+#define SWITCHBLADE_MENU_MENU_ITEM_PRESSED  342
+#define SWITCHBLADE_MENU_PRESS_DONE       1
+#define SWITCHBLADE_MENU_PRESS_FAILED     2
+#define SWITCHBLADE_MENU_PRESS_UNANSWERED 3
 #define SWITCHBLADE_MENU_CONTEXT_READY      401
 #define SWITCHBLADE_MENU_EMOJI_SEMANTIC_READY 411
 // A scheduled paste returns a ticket (>1). Event b is +ticket for dispatch or -ticket for cancellation.
@@ -215,7 +220,9 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_WIN_OP_CLOSE      2u
 #define SWITCHBLADE_WIN_OP_MINIMIZE   3u
 #define SWITCHBLADE_WIN_OP_QUIT       4u
-#define SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN 5u
+#define SWITCHBLADE_WIN_OP_HIDE_APP   5u
+#define SWITCHBLADE_WIN_OP_UNMINIMIZE 6u
+#define SWITCHBLADE_WIN_OP_SHOW_APP   7u
 
 // Host-side system command operations for switchblade_mac_system_command.
 #define SWITCHBLADE_SYS_OP_KEEP_AWAKE_STATUS     1u

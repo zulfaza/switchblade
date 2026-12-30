@@ -87,7 +87,8 @@ priv fn app_ext_call_close_slug(mut st: LauncherState, host: HostHandle, slug: s
     for id in ids { app_ext_call_drop(mut st, host, id) }
 }
 
-/// Stop the call `id` at its time limit. A view that is not loading stays open.
+/// End the call `id` at its time limit. A view that is not loading stays open. The host cannot stop a
+/// process, so the reply says that it continues.
 priv fn app_ext_call_expire(mut st: LauncherState, host: HostHandle, id: u64, now_ns: u64) needs { Http, Store, std.sys.Clock } {
     let i = ext_call_index(st.live.plugin_root, id) ?? return ()
     let usable = st.live.plugin_root.calls[i].run is .Some(run) && run.inst.in_flight_count() == 0
@@ -98,8 +99,9 @@ priv fn app_ext_call_expire(mut st: LauncherState, host: HostHandle, id: u64, no
     }
     let slug = st.live.plugin_root.calls[i].module.slug.clone()
     let taken = std.mem.replace(mut st.live.plugin_root.calls[i].run, Option<ExtCallRun>.None)
+    let reason = if taken is .Some { "the command did not end in its time limit, and it was stopped" } else { "the command did not end in its time limit, and it continues: check what it did before you run it again" }
     if taken is .Some(run) { app_ext_call_close_run(mut st, host, slug, move run) }
-    app_ext_call_finish(mut st, i, .Failed { reason: "the command did not end in its time limit" }, now_ns)
+    app_ext_call_finish(mut st, i, .Failed { reason }, now_ns)
 }
 
 /// Run pending turns and due timers of running calls, and drop calls that nobody used for a while.
@@ -150,13 +152,24 @@ priv fn ext_call_private(st: LauncherState, cmd: ExtCmd) -> bool {
     grants.clipboard is .ReadWrite || plugin_shows_private(grants)
 }
 
+/// True when a run of `cmd` reads the clipboard.
+priv fn ext_call_reads_clip(st: LauncherState, cmd: ExtCmd) -> bool {
+    if !(cmd.exec is .Wasm { .. }) { return ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Clipboard) }
+    cmd.pack_id.to_u64() < st.catalog.exts.packs.len() && st.catalog.exts.packs[cmd.pack_id.to_u64()].wasm_grants.clipboard is .ReadWrite
+}
+
+/// The argument that `cmd` needs and does not get, as an error, or `.None`.
+priv fn ext_call_missing_arg(cmd: ExtCmd, arg: str) -> Option<str> {
+    if !cmd.has_arg || cmd.arg_optional || std.text.trim(arg).len() > 0 { return .None }
+    let name = if cmd.arg_placeholder.len() > 0 { cmd.arg_placeholder } else { cmd.arg_name }
+    .Some("${cmd.title} needs an argument: $name. Give it with: switchblade ext run ${cmd.uri_key} <argument>")
+}
+
 /// Why a control request may not run `cmd`, or `.None`.
-priv fn ext_call_refusal(st: LauncherState, cmd: ExtCmd, arg: str) -> Option<str> {
+priv fn ext_call_refusal(st: LauncherState, host: HostHandle, cmd: ExtCmd) -> Option<str> needs { Clipboard } {
     if !OverrideStore.ext_allows(st.overrides, cmd.uri_key) { return .Some("${cmd.title} is switched off in Settings › Extensions") }
     if st.redacts_private() && ext_call_private(st, cmd) { return .Some(PRIVACY_GATE) }
-    let given = std.text.trim(arg).len() > 0
-    if cmd.has_arg && !cmd.arg_optional && !given { return .Some("${cmd.title} needs an argument: ${cmd.arg_placeholder}") }
-    if given && !cmd.has_arg && !ext_cmd_is_inline(cmd) { return .Some("${cmd.title} takes no argument") }
+    if ext_call_reads_clip(st, cmd) && ctl_clip_current(st, host) is .Err(problem) { return .Some(problem) }
     if cmd.exec is .Prompt { input, .. } {
         let reads = !(input is ScriptInput.None) || ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Selection) || ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Clipboard)
         if reads { return .Some("${cmd.title} reads your selection or clipboard; run it in Switchblade") }
@@ -196,7 +209,10 @@ priv fn ctl_ext_run(mut st: LauncherState, mut vs: LauncherViewState, host: Host
     let key = ext_call_uri(json_trimmed(req, "key"))
     let cmd = st.catalog.exts.find_uri(key) ?? return ctl_err_json("no extension command has the key '$key'; see: switchblade ext list")
     let arg = json_str(req, "arg")
-    if ext_call_refusal(st, cmd, arg) is .Some(problem) { return ctl_err_json(problem) }
+    if ext_call_refusal(st, host, cmd) is .Some(problem) { return ctl_err_json(problem) }
+    if st.redacts_private() && cmd.exec is .Argv { .. } | .AppleScript { .. } { return ctl_err_json("$PRIVACY_GATE; ${cmd.title} replies with the output of a program") }
+    if ext_call_missing_arg(cmd, arg) is .Some(problem) { return ctl_err_json(problem) }
+    if std.text.trim(arg).len() > 0 && !cmd.has_arg && !ext_cmd_is_inline(cmd) { return ctl_err_json("${cmd.title} takes no argument") }
     if !app_ext_call_make_room(mut st, host) { return ctl_err_json("$EXT_CALLS_MAX extension commands still run; close one with: switchblade ext close <session>") }
     let id = plugin_alloc_instance_id(mut st.live.plugin_root)
     let selection = json_str(req, "selection")
@@ -215,11 +231,13 @@ priv fn ctl_ext_run(mut st: LauncherState, mut vs: LauncherViewState, host: Host
         arg: arg.clone(),
         arg_name: cmd.arg_name.clone(),
         selection: selection.clone(),
-        clipboard: if ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Clipboard) { app_read_clipboard_context(st, host) } else { "" },
+        clipboard: if ext_exec_uses_token(cmd.exec, cmd.arg_name, ExtToken.Clipboard) { ctl_clip_current(st, host).ok() ?? "" } else { "" },
     }
     if speedtest_is_bundled(st.catalog.exts, cmd) || cmd.exec is .Prompt { .. } {
+        let mark = ctl_message_mark(mut st)
         app_launch_ext_cmd(mut st, mut vs, host, cmd, arg, now_ns)
-        app_ext_call_end(mut st, id, .Launched, .None, now_ns)
+        let failure: Option<str> = if ctl_outcome_since(st, mark) is .Err(reason) { .Some(reason) } else { .None }
+        app_ext_call_end(mut st, id, .Launched, failure, now_ns)
         return app_ext_call_reply(st, id, req)
     }
     match cmd.exec {
@@ -418,6 +436,9 @@ priv fn ctl_ext_menu_bar(mut st: LauncherState, mut vs: LauncherViewState, host:
         items.push("{\"key\":${jstr(bar.uri_key)},\"redacted\":false,\"title\":${jstr(bar.view.title)},\"rows\":${ext_menu_bar_rows_json(bar.view.items)}}")
         if press == 0 { continue }
         if press > bar.view.items.len() { return ctl_err_json("the item has no row $press") }
+        let row_key = json_trimmed(req, "row_key")
+        if row_key.len() == 0 { return ctl_err_json("give the row key too, as the list shows it: --row-key KEY (\"row_key\")") }
+        if row_key != ext_menu_bar_row_key(bar.view.items[press - 1]) { return ctl_err_json("the rows changed: row $press does not have this key now; list them again") }
         return match bar.view.items[press - 1].target {
             .None => ctl_err_json("row $press only shows text")
             .OpenUrl { url } => if Extensions.open_url(url) { ctl_ok_json("{\"opened\":${jstr(url)}}") } else { ctl_err_json("the link did not open") }

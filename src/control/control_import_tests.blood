@@ -118,3 +118,121 @@ test "offline ctl import supports dry-run, mixed JSON, Espanso warnings, dedup, 
         }
     }
 }
+
+test "no control request takes clipboard text without the access of the user, and none takes a hidden clip" {
+    provide { std.sys.Host, std.os.Libc, ClipboardSimStore, AppTest } { provide { Clipboard.Sim } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.rt.allow_private = true
+        st.clipboard = ClipboardHistory.new()
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        let token = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+        for (i, text) in [(1i64, "plum jam recipe"), (2i64, token.clone()), (3i64, "quince tart")] { let _ = ClipboardHistory.record(mut st.clipboard, text, i) }
+        let _ = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";old", name: "Old Clip", symbol: "", content: "was {clipboard offset=1}" })
+
+        for req in [
+            "{\"op\":\"snippets.expand\",\"keyword\":\";old\",\"to\":\"copy\"}",
+            "{\"op\":\"snippets.expand\",\"keyword\":\";old\",\"to\":\"paste\"}",
+            "{\"op\":\"run\",\"command\":\";old\"}",
+            "{\"op\":\"actions.run\",\"query\":\";old\",\"action\":\"copy-snippet\"}",
+        ] { assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, req, 1_000)) }
+        assert ClipboardSimControl.writes().len() == 0
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"status\"}", 1_000).contains("\"clipboard_count\":null")
+        for req in ["{\"op\":\"search\",\"query\":\"quince\"}", "{\"op\":\"inspect\",\"mode\":\"clipboard\"}"] { assert !ctl_dispatch_live(mut st, mut vs, host, req, 1_000).contains("quince tart") }
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"screenshot\",\"path\":\"/tmp/none.png\"}", 1_000).contains("Allow CLI to Read Clipboard")
+
+        st.overrides.clip_cli_access = true
+        assert ctl_clip_earlier(st, "quince tart", 3) == ["plum jam recipe"]
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"status\"}", 1_000).contains("\"clipboard_count\":2")
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"search\",\"query\":\"quince\"}", 1_000).contains("quince tart")
+        assert !ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"search\",\"query\":\"ghp_a1\"}", 1_000).contains(token)
+        assert !ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"inspect\",\"mode\":\"clipboard\"}", 1_000).contains(token)
+
+        assert ClipboardSimControl.record_write("text", token, false, "", "")
+        assert ctl_clip_current(st, host) is .Err(_)
+        assert ClipboardSimControl.record_write("text", "quince tart", false, "", "")
+        assert ctl_clip_current(st, host) == Result<str, str>.Ok("quince tart")
+        let copied = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"snippets.expand\",\"keyword\":\";old\",\"to\":\"copy\"}", 1_000)
+        assert ctl_response_is_ok(copied) && ClipboardSimControl.read_text() == "was plum jam recipe"
+    } }
+}
+
+test "a control request takes a result by its key and never answers a permission request" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        assert ctl_action_spec(.OcApprovePermission) is .None && ctl_action_spec(.OcDenyPermission) is .None
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.quicklinks = builtin_quicklinks()
+        let listed = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"actions.list\",\"query\":\"gh\"}", 1_000)
+        assert listed.contains("\"key\":\"ql:gh\"")
+        let count = st.catalog.quicklinks.len()
+        let del = "{\"op\":\"actions.run\",\"query\":\"gh\",\"row\":1,\"action\":\"delete-quicklink\",\"confirm\":true"
+        assert ctl_dispatch_live(mut st, mut vs, host, "$del}", 1_000).contains("--key 'ql:gh'")
+        assert ctl_dispatch_live(mut st, mut vs, host, "$del,\"key\":\"ql:yt\"}", 1_000).contains("the results changed")
+        assert st.catalog.quicklinks.len() == count
+        assert ctl_dispatch_live(mut st, mut vs, host, "$del,\"key\":\"ql:gh\"}", 1_000).contains("\"state\":\"done\"")
+        assert st.catalog.quicklinks.len() == count - 1
+
+        let left = st.catalog.quicklinks[0].keyword.clone()
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"quicklinks.remove\",\"keyword\":\"$left\"}", 1_000).contains("--confirm")
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"clear\"}", 1_000).contains("--confirm")
+        assert st.catalog.quicklinks.len() == count - 1
+    }
+}
+
+test "menu.press waits for the answer of the app and says when nobody knows it" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, false)
+        let sent = MenuPress.Sent { path: "File > Export", at_ns: 10 }
+        assert ctl_menu_press_end(mut st, "file > export", 20) is .None
+        for (code, ok, said) in [(MENU_PRESS_DONE, true, "\"state\":\"done\""), (MENU_PRESS_FAILED, false, "refused"), (3i32, true, "\"state\":\"started\"")] {
+            st.live.menu_items.press = sent.clone()
+            assert ctl_menu_press_end(mut st, "file > save", 20) is .None
+            assert ctl_menu_press_end(mut st, "file > export", 20) == Option<Result<str, str>>.Some(.Ok(CTL_LOADING))
+            app_menu_item_pressed(mut st, code, 30)
+            let end = ctl_menu_press_end(mut st, "file > export", 40) ?? .Err("no answer")
+            assert (end is .Ok(_)) == ok
+            assert (match end { .Ok(data) => data, .Err(reason) => reason }).contains(said)
+            assert ctl_menu_press_end(mut st, "file > export", 41) is .None
+        }
+        st.live.menu_items.press = sent
+        assert ctl_menu_press_end(mut st, "file > export", 11 + CTL_MENU_PRESS_WAIT_NS) == Option<Result<str, str>>.Some(.Err(CTL_MENU_MAYBE))
+    }
+}
+
+test "a shortcut that apps use needs --force, and an answer keeps private item names" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        if !std.os.macos() { return () }
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.catalog.cmds = builtin_commands()
+        st.rt.allow_private = false
+        let set = "{\"op\":\"hotkeys.set\",\"item\":\"cmd:timers\",\"value\":\"cmd+s\""
+        assert ctl_dispatch_live(mut st, mut vs, host, "$set}", 1_000).contains("--force")
+        assert OverrideStore.get_hotkey(st.overrides, "cmd:timers") is .None
+
+        let _ = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";plum", name: "Plum Letter", symbol: "", content: "x" })
+        let key = snippet_key(st.catalog.snippets.items[st.catalog.snippets.items.len() - 1])
+        OverrideStore.set_hotkey(mut st.overrides, key, 40, MOD_CMD | MOD_SHIFT, "⇧⌘K")
+        OverrideStore.set_alias(mut st.overrides, "plm", key)
+        let taken = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"hotkeys.set\",\"item\":\"cmd:timers\",\"value\":\"cmd+shift+k\"}", 1_000)
+        let alias = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"aliases.set\",\"item\":\"cmd:timers\",\"value\":\"plm\"}", 1_000)
+        for reply in [taken, alias] { assert !ctl_response_is_ok(reply) && reply.contains("a private item") && !reply.contains("plum") && !reply.contains("Plum") }
+        assert !ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"aliases.remove\",\"item\":\"plm\"}", 1_000).contains("lum")
+    }
+}
+
+test "a request that can change something never says that it can go again" {
+    for op in ["status", "windows.list", "notes.read", "config.get", "search", "ext.view", "emoji.keywords"] { assert !ctl_req_changes(json_parse("{\"op\":\"$op\"}") ?? std.json.Value.Null) }
+    for op in ["run", "actions.run", "menu.press", "snippets.add", "config.set", "timers.start", "ext.run", "quit"] {
+        assert ctl_no_reply_json("{\"op\":\"$op\"}").contains(CTL_MAYBE_DONE)
+    }
+    let long = ""
+    for _ in 0..CTL_REPLY_MAX { long.push("x") }
+    let act = json_parse("{\"op\":\"ext.act\"}") ?? std.json.Value.Null
+    assert ctl_reply_bounded(ctl_ok_json(jstr(long)), act).contains("was done")
+    assert cli_remove_args(["snippets", "remove", ";a"]) is .Some(args) && !args.confirm
+}

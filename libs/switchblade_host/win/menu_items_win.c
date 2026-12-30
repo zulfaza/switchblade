@@ -73,6 +73,9 @@ extern DWORD switchblade_win_effective_pid(HWND hwnd);
 
 #define MI_EV_MENU           9u
 #define MI_MENU_ITEMS_READY  326
+#define MI_MENU_ITEM_PRESSED 342
+#define MI_PRESS_DONE        1
+#define MI_PRESS_FAILED      2
 
 #define MI_CT_MENU           50009
 #define MI_CT_MENU_BAR       50010
@@ -551,6 +554,7 @@ static void mi_top_items(MiWalk *w, MiElems *bars, MiElems *out) {
 }
 
 typedef struct {
+    uint64_t host;
     HWND hwnd;
     DWORD pid;
     wchar_t cls[MI_CLASS_CAP];
@@ -1847,34 +1851,30 @@ static uint64_t mi_press_resolve(const MiPressSpec *spec) {
     return result;
 }
 
-static DWORD WINAPI mi_press_thread(LPVOID param) {
-    MiPressSpec *spec = (MiPressSpec *)param;
-    if (!spec) return 0u;
+static uint64_t mi_press_run(const MiPressSpec *spec) {
     Sleep(MI_PRESS_DELAY_MS);
-    if (!mi_target_still_matches(spec)) {
-        free(spec);
-        return 0u;
-    }
+    if (!mi_target_still_matches(spec)) return 0u;
     HWND fg = GetForegroundWindow();
     if (fg && fg != spec->hwnd) {
         DWORD fg_pid = 0u;
         (void)GetWindowThreadProcessId(fg, &fg_pid);
         // If the user switched to another application while the panel was hiding, never steal
         // focus or press a menu item they did not choose.
-        if (fg_pid != 0u && fg_pid != GetCurrentProcessId()) {
-            free(spec);
-            return 0u;
-        }
+        if (fg_pid != 0u && fg_pid != GetCurrentProcessId()) return 0u;
     }
     if (fg != spec->hwnd) {
         mi_focus_window(spec->hwnd);
         Sleep(MI_FOCUS_GRACE_MS);
     }
-    if (GetForegroundWindow() != spec->hwnd || !mi_target_still_matches(spec)) {
-        free(spec);
-        return 0u;
-    }
-    (void)mi_press_resolve(spec);
+    if (GetForegroundWindow() != spec->hwnd || !mi_target_still_matches(spec)) return 0u;
+    return mi_press_resolve(spec);
+}
+
+static DWORD WINAPI mi_press_thread(LPVOID param) {
+    MiPressSpec *spec = (MiPressSpec *)param;
+    if (!spec) return 0u;
+    int32_t ended = mi_press_run(spec) != 0u ? MI_PRESS_DONE : MI_PRESS_FAILED;
+    if (spec->host != 0u) (void)blood_ui_post_event(spec->host, MI_EV_MENU, 0u, MI_MENU_ITEM_PRESSED, ended);
     free(spec);
     return 0u;
 }
@@ -1889,7 +1889,6 @@ static int mi_snapshot_target(MiTargetState *out) {
 }
 
 uint64_t switchblade_mac_menu_items_press(uint64_t host, uint64_t pid, const uint8_t *spec_bytes, uint64_t spec_len) {
-    (void)host;
     if (pid == 0u || pid > 0xFFFFFFFFuLL || !spec_bytes || spec_len == 0u) return 0u;
     MiPressSpec parsed;
     if (!mi_parse_spec(spec_bytes, spec_len, &parsed)) return 0u;
@@ -1898,6 +1897,7 @@ uint64_t switchblade_mac_menu_items_press(uint64_t host, uint64_t pid, const uin
     if (target.pid != (DWORD)pid || target.hwnd == 0u) return 0u;
     MiPressSpec spec;
     memset(&spec, 0, sizeof(spec));
+    spec.host = host;
     spec.hwnd = target.hwnd;
     spec.pid = target.pid;
     memcpy(spec.cls, target.cls, sizeof(spec.cls));

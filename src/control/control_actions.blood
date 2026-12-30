@@ -57,8 +57,7 @@ priv fn ctl_action_spec(kind: RowActionKind) -> Option<(str, CtlActionGate)> {
         .DeleteWindowSize => .Some(("delete-window-size", .Confirm))
         .ResetItemRanking => .Some(("reset-ranking", .Confirm))
         .ResetQueryRanking => .Some(("reset-query-ranking", .Confirm))
-        .OcApprovePermission => .Some(("approve-permission", .Confirm))
-        .OcDenyPermission => .Some(("deny-permission", .Confirm))
+
         .OcInterruptSession => .Some(("interrupt-session", .Confirm))
         .OpenWith => .Some(("open-with", .Panel))
         .QuickLook => .Some(("quick-look", .Panel))
@@ -104,6 +103,29 @@ priv fn ctl_run_target(mut st: LauncherState, host: HostHandle, target: str, now
     if rows.len() == 0 { .Err("no matching command, app, or quicklink for: $target") } else { .Ok((rows[0].clone(), target.clone())) }
 }
 
+/// The key that names the item of `row` from one request to the next, also when the results change.
+priv fn ctl_row_key(row: DisplayRow) -> str {
+    if row.kind is .Process { return "proc:${row.proc_pid}:${row.proc_port}" }
+    if row.uri_key.len() > 0 { return row.uri_key.clone() }
+    if row.quicklink_key.len() > 0 { return row.quicklink_key.clone() }
+    let what = if row.copy_text.len() > 0 { row.copy_text } else { row.title }
+    "${ctl_row_kind_name(row.kind)}:$what"
+}
+
+/// Why `row` may not be the item that the request means, or `.None`. The results can change between two
+/// requests, so an action that destroys something needs the key, or the exact name of the item.
+priv fn ctl_row_mismatch(row: DisplayRow, req: std.json.Value, destroys: bool) -> Option<str> {
+    let key = ctl_row_key(row)
+    let given = json_trimmed(req, "key")
+    if given.len() > 0 {
+        return if given == key { .None } else { .Some("the results changed: this is now ${row.title} ($key), not $given; list the actions again") }
+    }
+    if !destroys { return .None }
+    let query = std.text.lower(json_trimmed(req, "query"))
+    let named = !json_has(req, "row") && !(row.kind is .Process) && (std.text.lower(row.title) == query || std.text.lower(key) == query)
+    if named { .None } else { .Some("name the item with its key from actions list: --key '$key' (\"key\")") }
+}
+
 /// The row of an `actions` request: row number `row` of the search results, or the row that `run` runs.
 priv fn ctl_actions_target(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> Result<(DisplayRow, str), str> needs { AppServices, std.sys.Clock, std.sys.Random } {
     let query = json_trimmed(req, "query")
@@ -133,7 +155,7 @@ priv fn ctl_row_actions(st: LauncherState, row: DisplayRow, query: str) -> Vec<C
 }
 
 priv fn ctl_actions_row_json(row: DisplayRow) -> str {
-    "{\"kind\":${jstr(ctl_row_kind_name(row.kind))},\"title\":${jstr(row.title)},\"key\":${jstr(if row.uri_key.len() > 0 { row.uri_key } else { row.quicklink_key })}}"
+    "{\"kind\":${jstr(ctl_row_kind_name(row.kind))},\"title\":${jstr(row.title)},\"key\":${jstr(ctl_row_key(row))}}"
 }
 
 priv fn ctl_actions_list(mut st: LauncherState, host: HostHandle, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Clock, std.sys.Random } {
@@ -157,6 +179,8 @@ priv fn ctl_actions_run(mut st: LauncherState, mut vs: LauncherViewState, host: 
     let act = for a in actions { if a.id == name || std.text.lower(a.title) == name { break a.clone() } } else { return ctl_err_json("${row.title} has no action '$name'; it has: ${std.text.join(known, ", ")}") }
     let confirmed = json_bool(req, "confirm", false)
     let reveal = json_bool(req, "reveal", false)
+    let destroys = act.gate is .Confirm || (act.kind == primary_action_for_row(row, false) && root_row_confirm_target(st, row) is .Some)
+    if ctl_row_mismatch(row, req, destroys) is .Some(problem) { return ctl_err_json(problem) }
     match act.gate {
         .Confirm => if !confirmed { return ctl_err_json("${act.title} on ${row.title} needs confirmation: run it again with --confirm (\"confirm\": true)") }
         .Panel => if !reveal { return ctl_err_json("${act.title} continues in Switchblade: run it again with --reveal (\"reveal\": true)") }
@@ -167,10 +191,11 @@ priv fn ctl_actions_run(mut st: LauncherState, mut vs: LauncherViewState, host: 
     let shown = ctl_actions_row_json(row)
     let title = row.title.clone()
     let mark = st.overlay.feedback.generation
-    match app_exec_ctl_root_row(mut st, mut vs, host, CtlRootRun { row, query, confirm: if confirmed { .Confirmed } else { .Ask }, action: .Some(act.kind) }, now_ns) {
-        .Ran => {
+    let outcome = app_exec_ctl_root_row(mut st, mut vs, host, CtlRootRun { row, query, confirm: if confirmed { .Confirmed } else { .Ask }, action: .Some(act.kind), reveal }, now_ns)
+    match outcome {
+        .Ran | .Started | .InPanel => {
             let message = ctl_message_since(st, mark)
-            ctl_ok_json("{\"row\":$shown,\"action\":${jstr(act.id)},\"message\":${if message.len() > 0 { jstr(message) } else { "null" }},\"visible\":${jbool(st.visible)}}")
+            ctl_ok_json("{\"row\":$shown,\"action\":${jstr(act.id)},\"state\":${jstr(ctl_run_state(outcome))},\"message\":${if message.len() > 0 { jstr(message) } else { "null" }},\"visible\":${jbool(st.visible)}}")
         }
         .NeedsConfirm => ctl_err_json("${act.title} on $title needs confirmation: run it again with --confirm (\"confirm\": true)")
         .Refused { reason } => ctl_err_json(reason)

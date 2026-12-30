@@ -257,6 +257,7 @@ priv fn ctl_mutate_quicklinks(
             if ctl_find_quicklink(links, kw) is .None {
                 return CtlQuicklinkMutation { reply: ctl_err_json("quicklink not found: $kw") }
             }
+            if !json_bool(req, "confirm", false) { return CtlQuicklinkMutation { reply: ctl_err_json(ctl_confirm_text("remove of quicklink $kw")) } }
             (quicklinks_delete(links, kw), "", "", ctl_ok_json("{\"removed\":${jstr(kw)}}"))
         }
         ControlOp.QuicklinksSaveTab => {
@@ -349,10 +350,11 @@ priv fn ctl_live_root_rows(st: LauncherState, q: str, limit: u64, include_clips:
             rows.truncate(limit)
         }
     }
+    ctl_drop_hidden_clips(st, mut rows)
     rows
 }
 
-priv fn ctl_run_reply_json(row: DisplayRow, visible: bool) -> str {
+priv fn ctl_run_reply_json(row: DisplayRow, state: str, visible: bool) -> str {
     let kind = if (row.kind is DisplayRowKind.App) && (row.app_lifecycle is .Some) {
         "app_lifecycle"
     } else {
@@ -365,7 +367,7 @@ priv fn ctl_run_reply_json(row: DisplayRow, visible: bool) -> str {
     if (row.kind is DisplayRowKind.OpenCodeSession) && row.copy_text.len() > 0 {
         out.push_str(",\"session_id\":${jstr(row.copy_text)}")
     }
-    out.push_str(",\"visible\":${jbool(visible)}}")
+    out.push_str(",\"state\":${jstr(state)},\"visible\":${jbool(visible)}}")
     ctl_ok_json(bytes_into_str(out))
 }
 
@@ -384,7 +386,7 @@ priv fn ctl_dispatch_live(
         ControlOp.Status => {
             let mode = ctl_mode_name(st.mode)
             let summon = summon_hotkey_slug(st.panel.active_summon_hotkey)
-            ctl_ok_json("{\"running\":true,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"socket\":${jstr(st.rt.ctl_sock)},\"demo\":${jbool(st.demo)},\"headless\":${jbool(st.headless)},\"visible\":${jbool(st.visible)},\"pinned\":${jbool(st.rt.pin_dev)},\"shader_reload_gen\":${st.rt.dev_session.ui_watch.reload_gen},\"mode\":${jstr(mode)},\"summon_hotkey\":${jstr(summon)},\"summon_hotkey_bound\":${jbool(st.panel.active_hotkey_registered)},\"quicklinks\":${st.catalog.quicklinks.len()},\"snippets\":${st.catalog.snippets.items.len()},\"apps\":${st.catalog.cat.apps.len()},\"files\":${SearchIndex.len(st.idx)},\"clipboard_count\":${st.clipboard.items.len()}}")
+            ctl_ok_json("{\"running\":true,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"socket\":${jstr(st.rt.ctl_sock)},\"demo\":${jbool(st.demo)},\"headless\":${jbool(st.headless)},\"visible\":${jbool(st.visible)},\"pinned\":${jbool(st.rt.pin_dev)},\"shader_reload_gen\":${st.rt.dev_session.ui_watch.reload_gen},\"mode\":${jstr(mode)},\"summon_hotkey\":${jstr(summon)},\"summon_hotkey_bound\":${jbool(st.panel.active_hotkey_registered)},\"quicklinks\":${st.catalog.quicklinks.len()},\"snippets\":${st.catalog.snippets.items.len()},\"apps\":${st.catalog.cat.apps.len()},\"files\":${SearchIndex.len(st.idx)},\"clipboard_count\":${ctl_clip_count_json(st)}}")
         }
         ControlOp.Inspect => {
             let m_opt = json_trimmed(req, "mode")
@@ -392,8 +394,7 @@ priv fn ctl_dispatch_live(
                 return ctl_err_json("unknown mode: $m_opt")
             }
             if st.dirty || !st.visible { app_encode_frame(mut st, mut vs, now_ns) }
-            let snap = build_ui_snapshot(st, vs)
-            ctl_ok_json(ui_snapshot_json(snap))
+            ctl_ok_json(ctl_inspect_json(mut st, vs))
         }
         ControlOp.Screenshot => {
             let path = json_trimmed(req, "path")
@@ -401,14 +402,16 @@ priv fn ctl_dispatch_live(
             let private_mode = st.mode is ViewMode.Clipboard || st.mode is ViewMode.Notes || st.mode is ViewMode.Contacts || st.mode is ViewMode.Translate || st.mode is ViewMode.Snippets || st.mode is ViewMode.Chat || st.mode is ViewMode.Schedule || st.mode is ViewMode.Storage
                 || (st.mode is ViewMode.Plugin && st.live.plugin.shows_private())
             if st.redacts_private() && (private_mode || root_has_contact(st) || root_has_note(st) || root_has_bookmark(st) || root_has_clipboard(st) || root_has_snippet(st) || root_has_secret(st) || st.overlay.paste_deck.open || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
-                return ctl_err_json("privacy_gate: pass --allow-private or use --demo")
+                return ctl_err_json(PRIVACY_GATE)
             }
-            let masked_root_clip = st.redacts_private() && (st.mode is ViewMode.Root || st.mode is ViewMode.Widgets)
+            let hides_clip = ctl_screen_hides_clip(st)
+            if hides_clip && !ctl_clip_only_in_widget(st) { return ctl_err_json(CTL_CLIP_GATE) }
+            let masked_root_clip = (st.redacts_private() || hides_clip) && (st.mode is ViewMode.Root || st.mode is ViewMode.Widgets)
             let saved_widgets: Vec<ActiveWidget> = if masked_root_clip { st.live.root_widgets.clone() } else { [] }
             if masked_root_clip {
                 for wi in 0..st.live.root_widgets.len() {
                     let wk = st.live.root_widgets[wi].kind
-                    if ActiveWidget.shows_private(st.live.root_widgets[wi]) {
+                    if ActiveWidget.shows_private(st.live.root_widgets[wi]) && (st.redacts_private() || wk is WidgetKind.Clipboard) {
                         st.live.root_widgets[wi].title = REDACTED_CLIP
                         st.live.root_widgets[wi].detail = REDACTED_CLIP
                         st.live.root_widgets[wi].trail = ""
@@ -486,8 +489,9 @@ priv fn ctl_dispatch_live(
             if json_bool(req, "reveal", false) && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
             let snap = top.clone()
             let confirm = if json_bool(req, "confirm", false) { CtlConfirm.Confirmed } else { CtlConfirm.Ask }
-            match app_exec_ctl_root_row(mut st, mut vs, host, CtlRootRun { row: top, query: aff_q, confirm }, now_ns) {
-                .Ran => ctl_run_reply_json(snap, st.visible)
+            let outcome = app_exec_ctl_root_row(mut st, mut vs, host, CtlRootRun { row: top, query: aff_q, confirm, reveal: json_bool(req, "reveal", false) }, now_ns)
+            match outcome {
+                .Ran | .Started | .InPanel => ctl_run_reply_json(snap, ctl_run_state(outcome), st.visible)
                 .NeedsConfirm => ctl_err_json("${snap.title} needs confirmation: press ↵ in Switchblade, or run it again with --confirm (\"confirm\": true)")
                 .Refused { reason } => ctl_err_json(reason)
             }

@@ -1,0 +1,128 @@
+/// What a control request may take from the clipboard and its history. Every request that expands, copies,
+/// pastes, shows or passes on clipboard text asks here first.
+namespace switchblade
+
+priv const CTL_CLIP_NOW_HIDDEN: str = "the command line may not use what is on the clipboard now: copy the text again with Switchblade open, or run it in Switchblade"
+
+/// Why no request may use clipboard text now, or `.None`.
+priv fn ctl_clip_refusal(st: LauncherState) -> Option<str> {
+    if !st.demo && !st.overrides.clip_cli_access { .Some(CTL_CLIP_GATE) } else { .None }
+}
+
+/// The text on the clipboard for a request. The history must know the text as a clip that
+/// `ctl_clip_is_secret` does not hide, because only the history knows the app that it came from.
+priv fn ctl_clip_current(st: LauncherState, host: HostHandle) -> Result<str, str> needs { Clipboard } {
+    if st.demo { return .Ok(app_demo_clip_text(st)) }
+    if ctl_clip_refusal(st) is .Some(problem) { return .Err(problem) }
+    let text = app_read_clipboard_context(st, host)
+    if text.len() == 0 { return .Ok("") }
+    for e in st.clipboard.items {
+        if !e.kind.is_text() || e.text != text { continue }
+        return if ctl_clip_is_secret(st.overrides, e) { .Err(CTL_CLIP_NOW_HIDDEN) } else { .Ok(text) }
+    }
+    .Err(CTL_CLIP_NOW_HIDDEN)
+}
+
+/// The `depth` texts copied before `current` that a request may know, newest first.
+priv fn ctl_clip_earlier(st: LauncherState, current: str, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let newest = true
+    for e in st.clipboard.items {
+        if out.len() >= depth { break () }
+        if !e.kind.is_text() || (!st.demo && ctl_clip_is_secret(st.overrides, e)) { continue }
+        if !(newest && e.text == current) { out.push(e.text.clone()) }
+        newest = false
+    }
+    out
+}
+
+/// The context of a snippet that a request expands. A snippet that reads no clipboard needs no access.
+priv fn ctl_snippet_ctx(mut st: LauncherState, host: HostHandle, content: str) -> Result<SnippetExpandContext, str> needs { Clipboard, System, plugin.host.Entropy, std.sys.Clock } {
+    let reads = snippet_uses_clipboard(content)
+    let clip = if reads { ctl_clip_current(st, host)? } else { "" }
+    st.rt.tz_offset_s = host_tz_offset_s()
+    .Ok(SnippetExpandContext {
+        now_s: now_epoch_s(),
+        tz_offset_s: st.rt.tz_offset_s,
+        earlier_clips: if reads { ctl_clip_earlier(st, clip, snippet_clip_depth(content)) } else { [] },
+        clipboard: clip,
+        uuids: snippet_fresh_uuids(snippet_uuid_count(content)),
+    })
+}
+
+/// Why a request may not give `input` to a script or an AI command, or `.None`.
+priv fn ctl_script_input_refusal(st: LauncherState, host: HostHandle, input: ScriptInput) -> Option<str> needs { Clipboard } {
+    if input is .None { return .None }
+    if st.redacts_private() { return .Some(PRIVACY_GATE) }
+    if input is .Selection && app_script_selection(st).len() > 0 { return .None }
+    if ctl_clip_current(st, host) is .Err(problem) { .Some(problem) } else { .None }
+}
+
+/// Whether a request may not know clip `id` of a row.
+priv fn ctl_clip_hides(st: LauncherState, id: ClipId) -> bool {
+    let at = clip_find_id(st.clipboard.items, id) ?? return true
+    ctl_clip_is_secret(st.overrides, st.clipboard.items[at])
+}
+
+/// Leave the clips out of `rows` that a request may not know.
+priv fn ctl_drop_hidden_clips(st: LauncherState, mut rows: Vec<DisplayRow>) {
+    if st.demo { return () }
+    let open = st.rt.allow_private && st.overrides.clip_cli_access
+    rows.retain(|r: DisplayRow| -> bool { !(r.kind is DisplayRowKind.Clipboard) || (open && !ctl_clip_hides(st, r.clip_id)) })
+}
+
+/// The number of clips that a request may know, as JSON.
+priv fn ctl_clip_count_json(st: LauncherState) -> str {
+    if st.demo { return "${st.clipboard.items.len()}" }
+    if !st.overrides.clip_cli_access { return "null" }
+    let known: u64 = 0
+    for e in st.clipboard.items { if !ctl_clip_is_secret(st.overrides, e) { known += 1 } }
+    "$known"
+}
+
+/// The UI tree. It is masked when the panel shows clipboard text that a request may not see.
+priv fn ctl_inspect_json(mut st: LauncherState, vs: LauncherViewState) -> str needs { TextMeasure } {
+    let before = st.rt.allow_private
+    if ctl_screen_hides_clip(st) { st.rt.allow_private = false }
+    let snap = build_ui_snapshot(st, vs)
+    st.rt.allow_private = before
+    ui_snapshot_json(snap)
+}
+
+/// Whether only a widget shows clipboard text. A screenshot masks it there and needs no refusal.
+priv fn ctl_clip_only_in_widget(st: LauncherState) -> bool {
+    st.mode is .Root | .Widgets && !st.overlay.paste_deck.open && !st.overlay.dev_inspect.open && !template_form_open(st) && !root_has_clipboard(st)
+}
+
+/// Whether the panel can show clipboard text now.
+priv fn ctl_screen_has_clip(st: LauncherState) -> bool {
+    if st.overlay.paste_deck.open || st.overlay.dev_inspect.open || template_form_open(st) || root_has_clipboard(st) { return true }
+    match st.mode {
+        .Clipboard | .Translate | .Snippets => true
+        .Chat => st.chat.ctx.from_clipboard
+        .Plugin => st.live.plugin.grants.clipboard is .ReadWrite
+        .Root | .Widgets => st.live.root_widgets.any(|w: ActiveWidget| -> bool { w.kind is WidgetKind.Clipboard })
+        _ => false
+    }
+}
+
+priv fn ctl_clip_row_hidden(st: LauncherState, row: u64) -> bool {
+    if row >= st.input.clip_indices.len() || st.input.clip_indices[row] >= st.clipboard.items.len() { return false }
+    ctl_clip_is_secret(st.overrides, st.clipboard.items[st.input.clip_indices[row]])
+}
+
+/// Whether the panel shows clipboard text that a request may not see: access is off, or a shown clip is hidden.
+priv fn ctl_screen_hides_clip(st: LauncherState) -> bool {
+    if st.demo || !ctl_screen_has_clip(st) { return false }
+    if !st.overrides.clip_cli_access { return true }
+    if st.mode is .Clipboard && !st.overlay.paste_deck.open {
+        let shown = clip_list_viewport(st.input.clip_indices.len())
+        for row: u64 in shown.first_row(st.scroll_y)..shown.end_row(st.scroll_y) { if ctl_clip_row_hidden(st, row) { return true } }
+        return ctl_clip_row_hidden(st, st.selected)
+    }
+    if st.mode is .Root && !st.overlay.dev_inspect.open && !st.overlay.paste_deck.open && root_has_clipboard(st) {
+        return st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Clipboard && ctl_clip_hides(st, r.clip_id) })
+    }
+    for text in [st.query.clone(), st.catalog.snippet_clip.clone(), st.chat.ctx.selected_text.clone()] { if ctl_clip_text_hidden(st.overrides, text) { return true } }
+    st.clipboard.items.any(|e: ClipEntry| -> bool { ctl_clip_is_secret(st.overrides, e) })
+}
