@@ -173,6 +173,7 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_MENU_HTTP_READY 414
 #define SWITCHBLADE_MENU_NOTES_EDITED 415
 #define SWITCHBLADE_MENU_NOTES_CLOSED 416
+#define SWITCHBLADE_MENU_NOTES_FOCUSED 417
 
 // HostEvent.a codes on a Tick event (SWITCHBLADE_EV_TICK == 1u).
 #define SWITCHBLADE_TICK_CAMERA_FRAME 2
@@ -345,8 +346,10 @@ int64_t  switchblade_mac_notes_window_load(uint64_t host, const uint8_t *title, 
 int64_t  switchblade_mac_notes_window_show(uint64_t host);
 uint64_t switchblade_mac_notes_window_hide(uint64_t host);
 uint64_t switchblade_mac_notes_window_title(uint64_t host, const uint8_t *title, uint64_t len);
+// Returns the full length of the text, and copies it only when it fits in `cap`.
 int64_t  switchblade_mac_notes_window_text(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_notes_window_frame(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_notes_window_private(uint64_t host, uint64_t hidden);
 int64_t  switchblade_mac_notes_trash(const uint8_t *path, uint64_t len);
 int64_t  switchblade_mac_notes_pick_folder(uint64_t host, uint8_t *buf, uint64_t cap);
 
@@ -373,6 +376,8 @@ uint64_t switchblade_mac_ctl_start(uint64_t host, const uint8_t *path, uint64_t 
 uint64_t switchblade_mac_ctl_take(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_ctl_reply(uint64_t host, uint64_t req_id, const uint8_t *resp, uint64_t resp_len);
 uint64_t switchblade_mac_ctl_stop(uint64_t host);
+// 0 = no server took the connection. UINT64_MAX = a server did, so it may have run the request, but no
+// complete reply came back.
 uint64_t switchblade_mac_ctl_call(const uint8_t *path, uint64_t path_len, const uint8_t *req, uint64_t req_len, uint8_t *out, uint64_t out_cap);
 uint64_t switchblade_mac_stdin_readline(uint8_t *buf, uint64_t cap);
 
