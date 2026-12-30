@@ -1,0 +1,266 @@
+/// Typed extension preferences: `[[preferences]]` parsing for `schema = 2` manifests, value checks,
+/// and the effective values that a plugin receives.
+namespace switchblade
+
+priv const EXT_PREFS_MAX: u64 = 32
+priv const EXT_PREF_OPTIONS_MAX: u64 = 64
+priv const EXT_PREF_LABEL_MAX: u64 = 200
+priv const EXT_PREF_VALUE_MAX: u64 = 4096
+
+@derive(Eq)
+pub struct ExtPrefOption {
+    pub value: str
+    pub label: str
+}
+
+@derive(Eq)
+pub enum ExtPrefKind {
+    Text { placeholder: str, initial: str },
+    Password { placeholder: str },
+    Checkbox { initial: bool },
+    Dropdown { options: Vec<ExtPrefOption>, initial: str },
+}
+
+/// One validated `[[preferences]]` entry.
+@derive(Eq)
+pub struct ExtPrefSpec {
+    pub name: str
+    pub title: str
+    pub required: bool
+    pub kind: ExtPrefKind
+}
+
+/// One `[[preferences]]` table as written, before its keys are checked against its type.
+priv struct ExtPrefDraft {
+    line: u32
+    name: str = ""
+    title: str = ""
+    kind: str = ""
+    placeholder: str = ""
+    required: bool = false
+    initial: Option<TomlVal> = .None
+    options: Vec<str> = []
+    labels: Vec<str> = []
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ext_pref_type_name(kind: ExtPrefKind) -> str {
+    match kind {
+        .Text { .. } => "text"
+        .Password { .. } => "password"
+        .Checkbox { .. } => "checkbox"
+        .Dropdown { .. } => "dropdown"
+    }
+}
+
+/// True for text of at most `max` bytes without line breaks or other control characters.
+@budget(max_heap_allocs: 0)
+priv fn ext_pref_line_ok(s: str, max: u64) -> bool {
+    if s.len() > max { return false }
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b == 0x7f { return false }
+    }
+    true
+}
+
+/// Apply a key inside a `schema = 2` `[[preferences]]` table.
+priv fn ext_apply_pref_kv(
+    mut d: ExtPrefDraft,
+    key: str,
+    val: TomlVal,
+    line: u32,
+    strict: bool,
+    mut diags: Vec<ExtDiagnostic>,
+) {
+    match key {
+        "name" => if ext_expect_str(val, line, key, mut diags) is .Some(s) { d.name = std.text.trim(s) }
+        "title" => if ext_expect_str(val, line, key, mut diags) is .Some(s) { d.title = std.text.trim(s) }
+        "type" => if ext_expect_str(val, line, key, mut diags) is .Some(s) { d.kind = std.text.lower(std.text.trim(s)) }
+        "placeholder" => if ext_expect_str(val, line, key, mut diags) is .Some(s) { d.placeholder = std.text.trim(s) }
+        "required" => if ext_expect_bool(val, line, key, mut diags) is .Some(b) { d.required = b }
+        "default" => if !(val is TomlVal.Invalid) { d.initial = .Some(val.clone()) }
+        "options" => if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { d.options = xs }
+        "labels" => if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { d.labels = xs }
+        _ => ext_push_unknown_key(mut diags, strict, line, "[[preferences]]", key)
+    }
+}
+
+priv fn ext_pref_dropdown(d: ExtPrefDraft) -> Result<ExtPrefKind, str> {
+    if d.options.len() == 0 || d.options.len() > EXT_PREF_OPTIONS_MAX {
+        return .Err("a dropdown needs 1 to $EXT_PREF_OPTIONS_MAX options")
+    }
+    if d.labels.len() > 0 && d.labels.len() != d.options.len() {
+        return .Err("labels must have one entry for each option")
+    }
+    let options: Vec<ExtPrefOption> = []
+    for i: u64 in 0..d.options.len() {
+        let value = d.options[i].clone()
+        let label = if d.labels.len() > 0 { d.labels[i].clone() } else { value.clone() }
+        if value.len() == 0 || !ext_pref_line_ok(value, EXT_PREF_LABEL_MAX) || !ext_pref_line_ok(label, EXT_PREF_LABEL_MAX) {
+            return .Err("each option must be one line of 1 to $EXT_PREF_LABEL_MAX bytes")
+        }
+        if options.any(|o: ExtPrefOption| -> bool { o.value == value }) { return .Err("duplicate option '$value'") }
+        options.push(ExtPrefOption { value, label })
+    }
+    match d.initial {
+        .None => .Ok(.Dropdown { options, initial: "" })
+        .Some(TomlVal.Str { v }) => if options.any(|o: ExtPrefOption| -> bool { o.value == v }) {
+            .Ok(.Dropdown { options, initial: v.clone() })
+        } else {
+            .Err("default '$v' is not one of the options")
+        }
+        .Some(_) => .Err("default must be one of the options")
+    }
+}
+
+/// Check that a draft's keys fit its type.
+priv fn ext_pref_kind(d: ExtPrefDraft) -> Result<ExtPrefKind, str> {
+    if d.kind != "dropdown" && (d.options.len() > 0 || d.labels.len() > 0) {
+        return .Err("only a dropdown takes options and labels")
+    }
+    match d.kind {
+        "text" => match d.initial {
+            .None => .Ok(.Text { placeholder: d.placeholder.clone(), initial: "" })
+            .Some(TomlVal.Str { v }) => if ext_pref_line_ok(v, EXT_PREF_VALUE_MAX) {
+                .Ok(.Text { placeholder: d.placeholder.clone(), initial: v.clone() })
+            } else {
+                .Err("default must be one line of at most $EXT_PREF_VALUE_MAX bytes")
+            }
+            .Some(_) => .Err("default must be a string")
+        }
+        "password" => if d.initial is .Some { .Err("a password cannot have a default") } else { .Ok(.Password { placeholder: d.placeholder.clone() }) }
+        "checkbox" => match d.initial {
+            .None => .Ok(.Checkbox { initial: false })
+            .Some(TomlVal.Bool { v }) => .Ok(.Checkbox { initial: v })
+            .Some(_) => .Err("default must be true or false")
+        }
+        "dropdown" => ext_pref_dropdown(d)
+        _ => .Err("unsupported type '${d.kind}' (expected text|password|checkbox|dropdown)")
+    }
+}
+
+/// Turn drafts into specs, reporting each problem on its table's line.
+priv fn ext_resolve_prefs(mut m: ExtManifest, drafts: Vec<ExtPrefDraft>, mut diags: Vec<ExtDiagnostic>) {
+    if drafts.len() == 0 { return () }
+    if m.wasm.len() == 0 {
+        ext_push_err(mut diags, drafts[0].line, "ext.manifest.pref_requires_wasm", "[[preferences]] requires a top-level 'wasm' module")
+    }
+    if drafts.len() > EXT_PREFS_MAX {
+        ext_push_err(mut diags, drafts[EXT_PREFS_MAX].line, "ext.manifest.too_many_prefs", "manifest defines ${drafts.len()} preferences (expected at most $EXT_PREFS_MAX)")
+        return ()
+    }
+    for d in drafts {
+        if !ext_slug_valid(d.name) {
+            ext_push_err(mut diags, d.line, "ext.manifest.invalid_pref_name", "preference name '${d.name}' must match [a-z0-9][a-z0-9_-]*")
+            continue
+        }
+        if m.prefs.any(|p: ExtPrefSpec| -> bool { p.name == d.name }) {
+            ext_push_err(mut diags, d.line, "ext.manifest.duplicate_pref", "duplicate preference name '${d.name}'")
+            continue
+        }
+        if !ext_pref_line_ok(d.title, EXT_PREF_LABEL_MAX) || !ext_pref_line_ok(d.placeholder, EXT_PREF_LABEL_MAX) {
+            ext_push_err(mut diags, d.line, "ext.manifest.invalid_pref", "preference '${d.name}' title and placeholder must be one line of at most $EXT_PREF_LABEL_MAX bytes")
+            continue
+        }
+        match ext_pref_kind(d) {
+            .Err(reason) => ext_push_err(mut diags, d.line, "ext.manifest.invalid_pref", "preference '${d.name}': $reason")
+            .Ok(kind) => {
+                if kind is .Password { .. } && !m.wasm_grants.secrets {
+                    ext_push_err(mut diags, d.line, "ext.manifest.pref_requires_secrets", "password preference '${d.name}' requires the capability secrets = true")
+                }
+                let title = if d.title.len() > 0 { d.title.clone() } else { script_pretty_title(d.name) }
+                m.prefs.push(ExtPrefSpec { name: d.name.clone(), title, required: d.required, kind })
+            }
+        }
+    }
+}
+
+/// Check one typed value and return the text to store.
+priv fn ext_pref_parse(p: ExtPrefSpec, raw: str) -> Result<str, str> {
+    match p.kind {
+        .Text { .. } | .Password { .. } => if !ext_pref_line_ok(raw, EXT_PREF_VALUE_MAX) {
+            .Err("Use one line of at most $EXT_PREF_VALUE_MAX bytes")
+        } else if raw.len() == 0 && (p.required || p.kind is .Password { .. }) {
+            .Err("Enter a value")
+        } else {
+            .Ok(raw.clone())
+        }
+        .Checkbox { .. } => match std.text.lower(std.text.trim(raw)) {
+            "true" | "on" | "yes" | "1" => .Ok("true")
+            "false" | "off" | "no" | "0" => .Ok("false")
+            _ => .Err("Use true or false")
+        }
+        .Dropdown { options, .. } => if options.any(|o: ExtPrefOption| -> bool { o.value == raw }) {
+            .Ok(raw.clone())
+        } else {
+            .Err("Choose one of the options")
+        }
+    }
+}
+
+/// The manifest's own value for a preference, if it has one.
+priv fn ext_pref_initial(p: ExtPrefSpec) -> Option<str> {
+    match p.kind {
+        .Text { initial, .. } | .Dropdown { initial, .. } => if initial.len() > 0 { .Some(initial.clone()) } else { .None }
+        .Password { .. } => .None
+        .Checkbox { initial } => .Some(if initial { "true" } else { "false" })
+    }
+}
+
+/// The saved preferences of one extension. Passwords stay in the plugin's secret store.
+pub struct ExtPrefStore {
+    pub plain: plugin.host.PluginKv
+    pub secret: plugin.host.PluginKv
+}
+
+pub fn ExtPrefStore.new() -> ExtPrefStore {
+    ExtPrefStore { plain: plugin.host.PluginKv.new(), secret: plugin.host.PluginKv.new() }
+}
+
+/// The store key of a preference. A plugin reads its password with this key from `plugin.Secrets`.
+priv fn ext_pref_key(p: ExtPrefSpec) -> str {
+    if p.kind is .Password { .. } { "pref.${p.name}" } else { p.name.clone() }
+}
+
+/// The value in effect: the saved one while it still fits the manifest, else the manifest default.
+pub fn ExtPrefStore.value(s: ExtPrefStore, p: ExtPrefSpec) -> Option<str> {
+    let kv = if p.kind is .Password { .. } { s.secret } else { s.plain }
+    let raw = kv.get(ext_pref_key(p)) ?? return ext_pref_initial(p)
+    let text = (try std.text.from_utf8(raw)).ok() ?? return ext_pref_initial(p)
+    match ext_pref_parse(p, text) {
+        .Ok(v) => .Some(v)
+        .Err(_) => ext_pref_initial(p)
+    }
+}
+
+/// True when a required preference has no value yet.
+pub fn ExtPrefStore.incomplete(s: ExtPrefStore, prefs: Vec<ExtPrefSpec>) -> bool {
+    for p in prefs {
+        if p.required && s.value(p) is .None { break true }
+    } else {
+        false
+    }
+}
+
+/// The non-secret values that a plugin receives in `InitContext.settings`.
+pub fn ExtPrefStore.settings(s: ExtPrefStore, prefs: Vec<ExtPrefSpec>) -> Vec<plugin.SettingEntry> {
+    let out: Vec<plugin.SettingEntry> = []
+    for p in prefs {
+        if p.kind is .Password { .. } { continue }
+        if s.value(p) is .Some(value) { out.push(plugin.SettingEntry { id: p.name.clone(), value }) }
+    }
+    out
+}
+
+/// Set (`.Some`) or reset (`.None`) one preference.
+pub struct ExtPrefChange {
+    pub pref: ExtPrefSpec
+    pub value: Option<str>
+}
+
+/// A change to `value`, which resets the preference when the manifest default says the same.
+priv fn ext_pref_change(p: ExtPrefSpec, value: str) -> ExtPrefChange {
+    let same = ext_pref_initial(p) is .Some(initial) && initial == value
+    ExtPrefChange { pref: p.clone(), value: if same { .None } else { .Some(value.clone()) } }
+}

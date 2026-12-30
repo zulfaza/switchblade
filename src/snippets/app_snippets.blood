@@ -19,13 +19,46 @@ priv fn app_script_selection(st: LauncherState) -> str {
     if st.input.context_sel.len() > 0 { st.input.context_sel.clone() } else { app_live_selection(st) }
 }
 
-priv fn app_snippet_preview_ctx(st: LauncherState, now_s: i64) -> SnippetExpandContext {
+/// Drop the selection of the last summon, so that a launch from outside the panel does not read it.
+priv fn app_forget_selection(mut st: LauncherState) {
+    st.input.context_sel = ""
+    if !st.chat.ctx.from_clipboard { st.chat.ctx = ContextAttachment.empty() }
+}
+
+/// Up to `depth` texts copied before `current`, newest first, from the clipboard history.
+priv fn snippet_earlier_clips(history: ClipboardHistory, current: str, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let newest = true
+    for clip in history.items {
+        if out.len() >= depth { break () }
+        if clip.kind is ClipKind.Image { continue }
+        if !(newest && clip.text == current) { out.push(clip.text.clone()) }
+        newest = false
+    }
+    out
+}
+
+/// What the template `content` expands to in a preview.
+priv fn app_snippet_preview_ctx(st: LauncherState, now_s: i64, content: str) -> SnippetExpandContext {
     SnippetExpandContext {
         now_s,
         tz_offset_s: st.rt.tz_offset_s,
         clipboard: st.catalog.snippet_clip.clone(),
+        earlier_clips: snippet_earlier_clips(st.clipboard, st.catalog.snippet_clip, snippet_clip_depth(content)),
         selection: app_script_selection(st),
     }
+}
+
+/// `count` version 4 UUIDs; fewer when the system has no random bytes.
+priv fn snippet_fresh_uuids(count: u64) -> SnippetUuids needs { plugin.host.Entropy } {
+    let raw: Vec<u8> = if count > 0 { plugin.host.Entropy.bytes((count * 16).to_u32()) } else { [] }
+    let values: Vec<str> = []
+    for k: u64 in 0..raw.len() / 16 {
+        let hex = std.enc.hex_str(raw.view_of()[k * 16..k * 16 + 16])
+        let variant = ["8", "9", "a", "b"][(raw[k * 16 + 8] & 3).to_u64()]
+        values.push("${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-$variant${hex[17..20]}-${hex[20..32]}")
+    }
+    SnippetUuids.Fresh(values)
 }
 
 priv const SNIPPET_HUD_TOAST_MS: u64 = 2400
@@ -46,22 +79,27 @@ priv fn app_snippets_refresh_clip(mut st: LauncherState, host: HostHandle) needs
     }
 }
 
-priv fn app_snippet_live_ctx(mut st: LauncherState, host: HostHandle) -> SnippetExpandContext needs { Clipboard, std.sys.Clock } {
+priv fn app_snippet_live_ctx(mut st: LauncherState, host: HostHandle, content: str) -> SnippetExpandContext needs { Clipboard, plugin.host.Entropy, std.sys.Clock } {
     app_snippets_refresh_clip(mut st, host)
-    app_snippet_preview_ctx(st, now_epoch_s())
+    SnippetExpandContext {
+        uuids: snippet_fresh_uuids(snippet_uuid_count(content)),
+        ..app_snippet_preview_ctx(st, now_epoch_s(), content)
+    }
 }
 
 /// Context for a global (typed-keyword) expansion: current clipboard (read only when the template
 /// references a clipboard placeholder so lazy-promised pasteboards stay untouched), local clock, and empty
 /// selection. Both the macOS tap and Windows UIA listener match at a collapsed caret.
-priv fn app_snippet_global_ctx(mut st: LauncherState, host: HostHandle, read_clip: bool) -> SnippetExpandContext needs { AppServices, std.sys.Clock } {
+priv fn app_snippet_global_ctx(mut st: LauncherState, host: HostHandle, content: str) -> SnippetExpandContext needs { AppServices, std.sys.Clock } {
+    let read_clip = snippet_uses_clipboard(content)
     if read_clip { app_snippets_refresh_clip(mut st, host) }
     st.rt.tz_offset_s = host_tz_offset_s()
     SnippetExpandContext {
         now_s: now_epoch_s(),
         tz_offset_s: st.rt.tz_offset_s,
         clipboard: if read_clip { st.catalog.snippet_clip.clone() } else { "" },
-        selection: "",
+        earlier_clips: if read_clip { snippet_earlier_clips(st.clipboard, st.catalog.snippet_clip, snippet_clip_depth(content)) } else { [] },
+        uuids: snippet_fresh_uuids(snippet_uuid_count(content)),
     }
 }
 
@@ -84,35 +122,58 @@ priv fn app_sync_snippet_expander(st: LauncherState, host: HostHandle) needs { I
     if st.platform.is_macos() || st.platform.is_windows() {
         let enabled = snippet_auto_expand_enabled(st.platform, st.overrides)
             && (!st.platform.is_macos() || !st.is_live() || st.panel.ax_trusted)
-        let tsv = if enabled { snippet_encode_expander_tsv(st.catalog.snippets) } else { "" }
+        let tsv = if enabled { snippet_encode_expander_tsv(st.catalog.snippets, st.platform) } else { "" }
+        let _ = host_snippets_configure(host, st.overrides.snippet_expansion)
         let _ = host_snippets_sync(host, tsv)
     }
 }
 
-/// Expand a pending global snippet payload, reading the clipboard only when the template parses a
-/// clipboard placeholder.
-priv fn app_expand_pending_snippet(mut st: LauncherState, host: HostHandle, payload: str) -> Option<SnippetExpanded> needs { AppServices, std.sys.Clock } {
-    let ctx = app_snippet_global_ctx(mut st, host, snippet_uses_clipboard(payload))
-    snippet_pending_expand(payload, ctx)
+/// Expand a typed snippet, reading the clipboard only when the template parses a clipboard placeholder.
+priv fn app_expand_pending_snippet(mut st: LauncherState, host: HostHandle, typed: SnippetTyped) -> Option<SnippetExpanded> needs { AppServices, std.sys.Clock } {
+    let ctx = app_snippet_global_ctx(mut st, host, typed.template)
+    if snippet_typed(st.catalog.snippets, typed) is .Some(s) { ctx.output = snippet_output_on(st.platform, s.meta.output) }
+    snippet_pending_expand(typed, ctx)
 }
 
 /// Drain one pending global snippet candidate (macOS tap or Windows UIA; Linux stubs return 0),
 /// expand it through the shared Blood formatter, and apply it back. The native host re-checks focus
 /// and target safety guards before replacing anything.
-priv fn app_poll_snippet_candidate(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+priv fn app_poll_snippet_candidate(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !host_snippets_pending(host) { return }
     provide { std.mem.Arena } {
         let buf: [u8] = std.slice.new<u8>(SNIPPET_PENDING_CAP, 0)
         let n = host_snippets_take(host, mut buf)
         if n == 0 { return }
-        let payload = host_bytes_to_str(buf, n, false)
-        if app_expand_pending_snippet(mut st, host, payload) is .Some(exp) {
-            let _ = host_snippets_apply(host, exp.text, exp.cursor_back)
-            if snippet_uses_clipboard(payload) && st.catalog.snippet_clip_truncated {
+        let typed = snippet_parse_typed(host_bytes_to_str(buf, n, false)) ?? return
+        if tpl_has_args(typed.template) { return app_prompt_typed_snippet(mut st, mut vs, host, typed, now_ns) }
+        if app_expand_pending_snippet(mut st, host, typed) is .Some(exp) {
+            if host_snippets_apply(host, exp) && snippet_typed(st.catalog.snippets, typed) is .Some(s) {
+                app_record_snippet_use(mut st, snippet_key(s))
+            }
+            if snippet_uses_clipboard(typed.template) && st.catalog.snippet_clip_truncated {
                 Notify.hud_toast(host, "Clipboard trimmed to 256 KB", SNIPPET_HUD_TOAST_MS)
             }
         }
     }
+}
+
+/// Ask for the arguments of a typed snippet. The host keeps the target app and the keyword until the
+/// form submits.
+priv fn app_prompt_typed_snippet(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, typed: SnippetTyped, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let s = snippet_typed(st.catalog.snippets, typed) ?? return ()
+    if !host_snippets_hold(host) { return () }
+    app_summon(mut st, mut vs, host, now_ns)
+    let _ = app_try_open_snippet_template(mut st, host, s.id, SnippetDelivery.Typed)
+}
+
+/// Count one use of the snippet `key`, pasted, copied or typed.
+priv fn app_record_snippet_use(mut st: LauncherState, key: str) needs { Store, std.sys.Clock } {
+    SnippetUsage.record(mut st.catalog.snippet_usage, key, now_epoch_s())
+    app_save_snippet_usage(st)
+}
+
+priv fn app_save_snippet_usage(st: LauncherState) needs { Store } {
+    if st.is_live() { save_snippet_usage(st.home, st.catalog.snippet_usage) }
 }
 
 /// Commit before publishing: neither the list nor global expansion can see a failed write.
@@ -123,9 +184,16 @@ priv fn app_commit_snippets(mut st: LauncherState, host: HostHandle, move next: 
     true
 }
 
+/// List the snippets that match the query, grouped while nothing is typed.
+priv fn app_browse_snippets(mut st: LauncherState, now_s: i64) {
+    let listing = SnippetStore.browse(st.catalog.snippets, st.catalog.snippet_usage, st.query, SnippetClock { now_s, tz_offset_s: st.rt.tz_offset_s })
+    st.catalog.snippet_indices = listing.indices
+    st.catalog.snippet_sections = listing.sections
+}
+
 /// Refilter the Snippets list; the selection follows `keep` when set, else stays on its row.
-priv fn app_refilter_snippets(mut st: LauncherState, keep: Option<SnippetId>) {
-    st.catalog.snippet_indices = SnippetStore.filter(st.catalog.snippets, st.query)
+priv fn app_refilter_snippets(mut st: LauncherState, keep: Option<SnippetId>) needs { std.sys.Clock } {
+    app_browse_snippets(mut st, now_epoch_s())
     let n = st.catalog.snippet_indices.len()
     let row: u64 = match keep {
         .Some(id) => {
@@ -134,12 +202,12 @@ priv fn app_refilter_snippets(mut st: LauncherState, keep: Option<SnippetId>) {
         .None => st.selected
     }
     st.selected = if n == 0 { 0 } else if row < n { row } else { n - 1 }
-    st.scroll_y = if n == 0 { 0.0 } else { snip_list_viewport(n).reveal(st.scroll_y, st.selected) }
+    st.scroll_y = if n == 0 { 0.0 } else { snippets_viewport(st).reveal(st.scroll_y, st.selected) }
     st.dirty = true
 }
 
 /// Re-read the hand-edited quicklinks and snippets on summon, including external changes.
-priv fn app_reload_user_config(mut st: LauncherState, host: HostHandle) needs { Input, std.sys.Fs } {
+priv fn app_reload_user_config(mut st: LauncherState, host: HostHandle) needs { Input, std.sys.Fs, std.sys.Clock } {
     app_set_quicklinks(mut st, host, merge_quicklinks_tsv(load_quicklinks_tsv_raw(st.home)))
     match host_read_config(st.home, "snippets.tsv") {
         ConfigRead.Text { text } => {
@@ -168,6 +236,12 @@ priv fn app_selected_snippet_id(st: LauncherState) -> Option<SnippetId> {
     }
 }
 
+priv fn app_selected_snippet(st: LauncherState) -> Option<Snippet> {
+    let id = app_selected_snippet_id(st) ?? return .None
+    let i = SnippetStore.index_of(st.catalog.snippets, id) ?? return .None
+    .Some(st.catalog.snippets.items[i].clone())
+}
+
 /// Snippet `id` expanded now, with its name and whether `{clipboard}` was trimmed; None when it is gone.
 /// Using it teaches ranking.
 priv fn app_expand_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId) -> Option<(SnippetExpanded, str, bool)> needs { AppServices, std.sys.Clock } {
@@ -175,10 +249,12 @@ priv fn app_expand_snippet(mut st: LauncherState, host: HostHandle, id: SnippetI
         .Some(i) => {
             let key = snippet_key(st.catalog.snippets.items[i])
             let name = st.catalog.snippets.items[i].name.clone()
-            let content = st.catalog.snippets.items[i].content.clone()
+            let content = SnippetStore.template(st.catalog.snippets, st.catalog.snippets.items[i])
             UsageStore.record_launch(mut st.catalog.usage, key, st.query, now_epoch_s())
             save_usage_store(st.home, st.catalog.usage)
-            let ctx = app_snippet_live_ctx(mut st, host)
+            app_record_snippet_use(mut st, key)
+            let ctx = app_snippet_live_ctx(mut st, host, content)
+            ctx.output = snippet_output_on(st.platform, st.catalog.snippets.items[i].meta.output)
             let clip_truncated = snippet_uses_clipboard(content) && st.catalog.snippet_clip_truncated
             Option<(SnippetExpanded, str, bool)>.Some((snippet_expand_with_cursor(content, ctx), name, clip_truncated))
         }
@@ -186,27 +262,42 @@ priv fn app_expand_snippet(mut st: LauncherState, host: HostHandle, id: SnippetI
     }
 }
 
+priv fn app_start_snippet_paste(host: HostHandle, exp: SnippetExpanded) -> bool needs { Clipboard } {
+    if exp.html.len() == 0 { return host_ax_paste_back_cursor(host, exp.text, exp.cursor_back) }
+    host_ax_paste_back_rich(host, RichPaste { text: exp.text.clone(), html: exp.html.clone(), cursor_back: exp.cursor_back })
+}
+
+/// Put an expanded snippet on the clipboard, as rich text when it has HTML.
+priv fn app_write_snippet(host: HostHandle, exp: SnippetExpanded) -> bool needs { Clipboard } {
+    (exp.html.len() > 0 && host_write_clipboard_rich(host, exp.text, "", exp.html)) || host_write_clipboard_as(host, exp.text, ClipboardWriteKind.Standard)
+}
+
+priv fn app_copy_expanded(mut st: LauncherState, host: HostHandle, exp: SnippetExpanded, msg: str, now_ns: u64) needs { Clipboard } {
+    app_set_toast(mut st, if app_write_snippet(host, exp) { msg } else { "Couldn’t copy to clipboard" }, now_ns)
+}
+
 /// Paste expanded snippet text into the app Switchblade was summoned over and step the caret back
 /// over the text that followed `{cursor}`; without the Accessibility grant the primer copies it.
 priv fn app_paste_back_snippet(mut st: LauncherState, host: HostHandle, exp: SnippetExpanded, label: str, clip_truncated: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         app_set_toast(mut st, snippet_clip_toast("Pasted $label", clip_truncated), now_ns)
-    } else if app_ax_primer_if_untrusted(mut st, host, exp.text, false) {
-        ()
-    } else if host_ax_paste_back_cursor(host, exp.text, exp.cursor_back) {
+    } else if !host_ax_is_trusted() {
+        let _ = app_write_snippet(host, exp)
+        st.overlay.card = PanelCard.AxPrimer { copied: "it", emoji: false, window_mgmt: false }
+        st.dirty = true
+    } else if app_start_snippet_paste(host, exp) {
         app_hide(mut st, host)
         if clip_truncated {
             Notify.hud_toast(host, snippet_clip_toast("Pasted $label", true), SNIPPET_HUD_TOAST_MS)
         }
     } else {
-        host_write_clipboard(host, exp.text)
-        app_set_toast(mut st, snippet_clip_toast("Copied $label", clip_truncated), now_ns)
+        app_copy_expanded(mut st, host, exp, snippet_clip_toast("Copied $label", clip_truncated), now_ns)
     }
 }
 
 /// Paste snippet `id`, expanded, into the app Switchblade was summoned over.
 priv fn app_paste_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    if app_try_open_snippet_template(mut st, host, id, false) { return () }
+    if app_try_open_snippet_template(mut st, host, id, SnippetDelivery.Paste) { return () }
     if app_expand_snippet(mut st, host, id) is .Some((exp, name, clip_truncated)) {
         if exp.text.len() == 0 {
             app_set_toast(mut st, "$name is empty", now_ns)
@@ -218,13 +309,12 @@ priv fn app_paste_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId
 
 /// Copy snippet `id`, expanded, to the clipboard (a `{cursor}` marker leaves no trace).
 priv fn app_copy_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    if app_try_open_snippet_template(mut st, host, id, true) { return () }
+    if app_try_open_snippet_template(mut st, host, id, SnippetDelivery.Copy) { return () }
     if app_expand_snippet(mut st, host, id) is .Some((exp, name, clip_truncated)) {
         if exp.text.len() == 0 {
             app_set_toast(mut st, "$name is empty", now_ns)
         } else {
-            host_write_clipboard(host, exp.text)
-            app_set_toast(mut st, snippet_clip_toast("Copied $name", clip_truncated), now_ns)
+            app_copy_expanded(mut st, host, exp, snippet_clip_toast("Copied $name", clip_truncated), now_ns)
         }
     }
 }
@@ -237,6 +327,7 @@ priv fn app_snippet_new_from_clip(mut st: LauncherState, host: HostHandle, now_n
         app_set_toast(mut st, "Copy some text first", now_ns)
     } else {
         SnippetEditorState.open_from_text(mut st.overlay.snip_ed, st.catalog.snippets, text)
+        app_snip_editor_check(mut st)
         if st.catalog.snippet_clip_truncated {
             app_set_toast(mut st, "Clipboard trimmed to 256 KB", now_ns)
         }
@@ -244,17 +335,32 @@ priv fn app_snippet_new_from_clip(mut st: LauncherState, host: HostHandle, now_n
     }
 }
 
-priv fn app_delete_selected_snippet(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
+priv fn app_delete_selected_snippet(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if app_selected_snippet_id(st) is .Some(id) {
         let name = st.catalog.snippets.items[st.catalog.snippet_indices[st.selected]].name.clone()
         let next = st.catalog.snippets.clone()
         let index = st.catalog.snippet_indices[st.selected]
+        let key = snippet_key(st.catalog.snippets.items[index])
         if SnippetStore.delete(mut next, id) && app_commit_snippets(mut st, host, move next, .Remove { index }) {
+            if SnippetUsage.forget(mut st.catalog.snippet_usage, key) { app_save_snippet_usage(st) }
             app_refilter_snippets(mut st, .None)
             app_set_toast(mut st, "Deleted $name", now_ns)
         } else {
             app_set_toast(mut st, "Couldn't save snippets.tsv", now_ns)
         }
+    }
+}
+
+/// Change only the tags, enable switch or pin of snippet `id`, and keep it selected.
+priv fn app_set_snippet_meta(mut st: LauncherState, host: HostHandle, id: SnippetId, move meta: SnippetMeta, toast: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let index = SnippetStore.index_of(st.catalog.snippets, id) ?? return ()
+    let next = st.catalog.snippets.clone()
+    next.items[index].meta = meta
+    if app_commit_snippets(mut st, host, move next, .Replace { index }) {
+        app_refilter_snippets(mut st, .Some(id))
+        app_set_toast(mut st, toast, now_ns)
+    } else {
+        app_set_toast(mut st, "Couldn't save snippets.tsv", now_ns)
     }
 }
 
@@ -278,6 +384,19 @@ priv fn app_exec_snippet_action(mut st: LauncherState, host: HostHandle, action:
         RowActionKind.NewSnippetFromClip => app_snippet_new_from_clip(mut st, host, now_ns)
         RowActionKind.CreateSnippet => app_open_snippet_editor(mut st, .None)
         RowActionKind.EditSnippet => if sel is .Some { app_open_snippet_editor(mut st, sel) }
+        RowActionKind.PinSnippet | RowActionKind.EnableSnippet => if sel is .Some(id) {
+            let i = SnippetStore.index_of(st.catalog.snippets, id) ?? return ()
+            let s = st.catalog.snippets.items[i].clone()
+            let meta = s.meta.clone()
+            let verb = if action is RowActionKind.PinSnippet {
+                meta.pinned = !meta.pinned
+                if meta.pinned { "Pinned" } else { "Unpinned" }
+            } else {
+                meta.enabled = !meta.enabled
+                if meta.enabled { "Enabled" } else { "Disabled" }
+            }
+            app_set_snippet_meta(mut st, host, id, move meta, "$verb ${s.name}", now_ns)
+        }
         RowActionKind.DeleteSnippet => app_delete_selected_snippet(mut st, host, now_ns)
         _ => ()
     }
@@ -320,6 +439,10 @@ priv fn app_exec_root_item_action(mut st: LauncherState, mut vs: LauncherViewSta
             RowActionKind.OpenInEditor => {
                 if is_script { app_open_script_in_editor(mut st, host, scid, now_ns) }
                 else if is_ext { app_open_ext_manifest_in_editor(mut st, host, exid, now_ns) }
+            }
+            RowActionKind.OpenExtPrefs => if is_ext {
+                let key = st.rows[row_idx].uri_key.clone()
+                app_open_ext_prefs_for(mut st, mut vs, host, key, .Root, now_ns)
             }
             _ => ()
         }
@@ -555,7 +678,7 @@ priv fn app_run_item_hotkey(mut st: LauncherState, mut vs: LauncherViewState, ho
             app_reload_user_config(mut st, host)
             if st.catalog.snippets.read_failed { return () }
         }
-        let found = for s in st.catalog.snippets.items { if snippet_key(s) == key { break Option<SnippetId>.Some(s.id) } } else { Option<SnippetId>.None }
+        let found = for s in st.catalog.snippets.items { if s.meta.enabled && snippet_key(s) == key { break Option<SnippetId>.Some(s.id) } } else { Option<SnippetId>.None }
         if found is .Some(id) {
             if !st.visible && app_snippet_has_args(st, id) { app_summon(mut st, mut vs, host, now_ns) }
             app_paste_snippet(mut st, host, id, now_ns)

@@ -16,6 +16,8 @@ pub enum NoteBody {
 
 @derive(Eq)
 pub struct NoteEntry {
+    /// Where the entry was read, so an action never reaches a note with the same title elsewhere.
+    pub folder: NoteFolder
     pub title: str
     pub title_lower: str
     pub modified_ns: i64
@@ -53,27 +55,30 @@ pub struct NotesWaiter {
     pub limit: u64
 }
 
+/// Change `items` only through the methods below: `hits` points into it.
 pub struct NotesIndex {
     pub items: Vec<NoteEntry> = []
-    /// Where `items` were read.
-    pub folder: Option<NoteFolder> = .None
     pub hits: Vec<NoteHit> = []
+    /// The search `hits` answers.
+    pub query: str = ""
     pub load: NotesLoad = NotesLoad.Pending
     pub scan: NotesScan = NotesScan.Due
     pub waiters: Vec<NotesWaiter> = []
     /// The note the Notes view renames: its search field then holds the new title.
-    pub renaming: Option<str> = .None
+    pub renaming: Option<NoteRef> = .None
 }
 
+pub fn NoteEntry.note(e: NoteEntry) -> NoteRef { NoteRef { folder: e.folder.clone(), title: e.title.clone() } }
+
 priv fn note_entry(title: str, text: str, modified_ns: i64) -> NoteEntry {
-    NoteEntry { title: title.clone(), title_lower: std.text.lower(title), modified_ns, bytes: text.len(), body: NoteBody.Text { text: text.clone(), lower: std.text.lower(text) } }
+    NoteEntry { folder: NoteFolder.AppData { path: "" }, title: title.clone(), title_lower: std.text.lower(title), modified_ns, bytes: text.len(), body: NoteBody.Text { text: text.clone(), lower: std.text.lower(text) } }
 }
 
 /// Read every note of `folder`, keeping the entries of `prev` that did not change.
 priv fn notes_load(folder: NoteFolder, prev: Vec<NoteEntry>) -> Result<(Vec<NoteEntry>, bool), NoteFault> needs { std.sys.Fs } {
     let list = note_list(folder)?
     let known: Map<str, u64> = Map.new()
-    for i: u64 in 0..prev.len() { known.insert(prev[i].title.clone(), i) }
+    for i: u64 in 0..prev.len() { if prev[i].folder == folder { known.insert(prev[i].title.clone(), i) } }
     let out: Vec<NoteEntry> = Vec.with_capacity(list.notes.len())
     let left = NOTES_TEXT_BUDGET
     for n in list.notes {
@@ -92,7 +97,7 @@ priv fn notes_load(folder: NoteFolder, prev: Vec<NoteEntry>) -> Result<(Vec<Note
             }
         }
         if body is NoteBody.Text { text, .. } { left = left - std.num.min(left, text.len()) }
-        out.push(NoteEntry { title: n.title.clone(), title_lower: std.text.lower(n.title), modified_ns: n.modified_ns, bytes: n.bytes, body })
+        out.push(NoteEntry { folder: folder.clone(), title: n.title.clone(), title_lower: std.text.lower(n.title), modified_ns: n.modified_ns, bytes: n.bytes, body })
     }
     .Ok((out, list.truncated))
 }
@@ -170,6 +175,7 @@ priv fn inject_root_note_hits(mut rows: Vec<DisplayRow>, items: Vec<NoteEntry>, 
             kind_label: "Note",
             copy_text: e.title.clone(),
             uri_key: note_key(e.title),
+            note: .Some(NoteEntry.note(e)),
             rank_key: rk,
             receipt: RankReceipt { rank_key: rk, stratum },
             sf_symbol: "note.text",
@@ -181,7 +187,28 @@ priv fn root_has_note(st: LauncherState) -> bool {
     (st.mode is ViewMode.Root) && st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Note })
 }
 
-pub fn NotesIndex.refilter(mut ix: NotesIndex, query: str) { ix.hits = notes_search(ix.items, query) }
+pub fn NotesIndex.refilter(mut ix: NotesIndex, query: str) {
+    ix.query = query.clone()
+    ix.hits = notes_search(ix.items, query)
+}
+
+pub fn NotesIndex.set_items(mut ix: NotesIndex, move items: Vec<NoteEntry>) {
+    ix.items = items
+    ix.hits = notes_search(ix.items, ix.query)
+}
+
+/// The place of `note` in the results.
+pub fn NotesIndex.row_of(ix: NotesIndex, note: NoteRef) -> Option<u64> {
+    for i: u64 in 0..ix.hits.len() {
+        if NoteEntry.note(ix.items[ix.hits[i].index]) == note { return .Some(i) }
+    }
+    .None
+}
+
+pub fn NotesIndex.note_at(ix: NotesIndex, row: u64) -> Option<NoteRef> {
+    if row >= ix.hits.len() { return .None }
+    .Some(NoteEntry.note(ix.items[ix.hits[row].index]))
+}
 
 pub fn NotesIndex.mark_stale(mut ix: NotesIndex) {
     ix.scan = match ix.scan {
@@ -191,17 +218,20 @@ pub fn NotesIndex.mark_stale(mut ix: NotesIndex) {
 }
 
 /// Show a rename at once; the scan that follows reads the folder again.
-pub fn NotesIndex.renamed(mut ix: NotesIndex, from: str, to: str) {
+pub fn NotesIndex.renamed(mut ix: NotesIndex, from: NoteRef, to: str) {
     for i: u64 in 0..ix.items.len() {
-        if ix.items[i].title == from {
+        if NoteEntry.note(ix.items[i]) == from {
             ix.items[i].title = to.clone()
             ix.items[i].title_lower = std.text.lower(to)
         }
     }
+    if ix.renaming == Option<NoteRef>.Some(from.clone()) { ix.renaming = .Some(NoteRef { folder: from.folder.clone(), title: to.clone() }) }
+    ix.hits = notes_search(ix.items, ix.query)
 }
 
-pub fn NotesIndex.removed(mut ix: NotesIndex, title: str) {
-    ix.items.retain(|e: NoteEntry| -> bool { e.title != title })
+pub fn NotesIndex.removed(mut ix: NotesIndex, note: NoteRef) {
+    ix.items.retain(|e: NoteEntry| -> bool { NoteEntry.note(e) != note })
+    ix.hits = notes_search(ix.items, ix.query)
 }
 
 /// Sample notes for a demo without its own folder.
@@ -213,8 +243,8 @@ pub fn NotesIndex.demo(now_s: i64) -> NotesIndex {
         note_entry("Book ideas", "A short history of maps\nThe garden in winter\n", now_ns - 90_000 * 1_000_000_000),
         note_entry("Pasta sauce", "Two tins of tomatoes, garlic, basil. Simmer for 40 minutes.\n", now_ns - 400_000 * 1_000_000_000),
     ]
-    let ix = NotesIndex { items, load: NotesLoad.Ready { truncated: false } }
-    ix.refilter("")
+    let ix = NotesIndex { load: NotesLoad.Ready { truncated: false } }
+    NotesIndex.set_items(mut ix, move items)
     ix
 }
 
@@ -230,8 +260,7 @@ priv fn app_notes_scan_due(st: LauncherState) -> bool {
 /// Read the notes on a worker while the main thread keeps pumping input, as `app_run_file_scan` does.
 priv fn app_run_notes_scan(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
     let folder = app_notes_folder(st) ?? return ()
-    let prev: Vec<NoteEntry> = if st.live.notes.list.folder == Option<NoteFolder>.Some(folder.clone()) { st.live.notes.list.items.clone() } else { [] }
-    st.live.notes.list.folder = .Some(folder.clone())
+    let prev = st.live.notes.list.items.clone()
     st.live.notes.list.scan = NotesScan.Running
     let done = std.sync.WaitFlag.new()
     let result = scope {
@@ -243,10 +272,16 @@ priv fn app_run_notes_scan(host: HostHandle, mut st: LauncherState, mut vs: Laun
         while !done.is_set() && !st.should_quit {
             let wait = std.num.min<u64>(app_next_wait_ms(st, vs), 8)
             app_pump_frame(host, mut st, mut vs, wait, mut events, mut clip)
+            app_notes_save_step(host, mut st, mut vs, mut events, mut clip)
+        }
+        if st.should_quit {
+            app_notes_shutdown(host, mut st, vs)
+            if !done.wait_timeout(NOTES_QUIT_WAIT_NS) { app_quit_stuck(host, mut st, vs) }
         }
         std.tasks.Task.join(move job)
     }
     std.sync.WaitFlag.close(move done)
+    if st.should_quit { return () }
     let loaded = match result {
         .Ok(next) => next
         .Err(_) => Result<(Vec<NoteEntry>, bool), NoteFault>.Err(NoteFault.Disk { what: "read the notes" })
@@ -262,24 +297,18 @@ priv fn app_notes_scan_finish(mut st: LauncherState, host: HostHandle, move load
         return ()
     }
     st.live.notes.list.scan = NotesScan.Fresh
+    let keep = notes_selected(st)
     match loaded {
         .Ok((items, truncated)) => {
-            st.live.notes.list.items = items
+            NotesIndex.set_items(mut st.live.notes.list, items)
             st.live.notes.list.load = NotesLoad.Ready { truncated }
         }
         .Err(f) => {
-            st.live.notes.list.items = []
+            NotesIndex.set_items(mut st.live.notes.list, [])
             st.live.notes.list.load = NotesLoad.Failed { message: f.message() }
         }
     }
     for w in st.live.notes.list.waiters { host_ctl_reply(host, w.req_id, ctl_notes_search_json(st.live.notes.list, w.query, w.limit)) }
     st.live.notes.list.waiters = []
-    match st.mode {
-        ViewMode.Notes => app_notes_refilter(mut st)
-        ViewMode.Root => if st.query.len() > 0 {
-            let keep = root_selected_uri(st)
-            app_refresh_root_selection(mut st, host, keep)
-        }
-        _ => ()
-    }
+    app_notes_items_changed(mut st, host, keep)
 }

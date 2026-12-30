@@ -16,7 +16,9 @@ pub struct CtlLogsArgs { pub limit: u32 = 50, pub clear: bool = false }
 @derive(std.Json) pub struct CtlQuicklinkAddArgs { pub keyword: str, pub url: str, pub name: str = "", pub symbol: str = "", pub app: str = "", @std.Json(omit_empty: true) pub orig_keyword: str = "" }
 @derive(std.Json) pub struct CtlKeywordArgs { pub keyword: str }
 @derive(std.Json) pub struct CtlSaveTabArgs { pub keyword: str = "", pub name: str = "" }
-@derive(std.Json) pub struct CtlSnippetAddArgs { pub name: str, pub content: str, pub keyword: str = "" }
+@derive(std.Json) pub struct CtlSnippetAddArgs { pub name: str, pub content: str, pub keyword: str = "", pub tags: str = "", pub enabled: bool = true, pub pinned: bool = false, pub output: str = "plain" }
+/// An absent field stays as it is.
+@derive(std.Json) pub struct CtlSnippetSetArgs { pub keyword: str, pub tags: Option<str> = .None, pub enabled: Option<bool> = .None, pub pinned: Option<bool> = .None, pub output: Option<str> = .None }
 @derive(std.Json) pub struct CtlImportArgs { pub path: str, @std.Json(omit_empty: true) pub format: str = "auto", pub dry_run: bool = false }
 @derive(std.Json) pub struct CtlConfigGetArgs { pub key: str }
 @derive(std.Json) pub struct CtlConfigResetArgs { @std.Json(omit_empty: true) pub key: str = "", pub all: bool = false }
@@ -60,11 +62,11 @@ priv fn mcp_response_is_error(ctl_resp: str) -> bool {
 }
 
 @derive(Copy)
-priv enum McpArgShape { Empty, Inspect, Path, Logs, Mode, Search, Run, Toast, QuicklinkAdd, Keyword, SaveTab, SnippetAdd, NoteList, NoteTitle, NoteCreate, NoteAppend, NoteWrite, NoteRename, NoteTrash, Import, ConfigGet, ConfigSet, ConfigReset }
+priv enum McpArgShape { Empty, Inspect, Path, Logs, Mode, Search, Run, Toast, QuicklinkAdd, Keyword, SaveTab, SnippetAdd, SnippetSet, NoteList, NoteTitle, NoteCreate, NoteAppend, NoteWrite, NoteRename, NoteTrash, Import, ConfigGet, ConfigSet, ConfigReset }
 
 priv struct McpToolSpec { name: str, op: str, shape: McpArgShape, desc: str }
 
-priv const MCP_TOOLS: [McpToolSpec; 32] = [
+priv const MCP_TOOLS: [McpToolSpec; 33] = [
     McpToolSpec { name: "switchblade_status", op: "status", shape: McpArgShape.Empty, desc: "Read Switchblade's version, running status, socket, visibility, active view mode, summon_hotkey, summon_hotkey_bound, and catalog counts. Works offline (reports running: false, the saved summon_hotkey preference, and summon_hotkey_bound: false)." },
     McpToolSpec { name: "switchblade_inspect", op: "inspect", shape: McpArgShape.Inspect, desc: "Read Switchblade's semantic UI tree, exact control rects, state flags, and GPU frame-buffer layout audit." },
     McpToolSpec { name: "switchblade_screenshot", op: "screenshot", shape: McpArgShape.Path, desc: "Render an offscreen 1500x920 Display-P3 PNG without screen capture or focus theft and return frame stats and layout audit warnings. Refuses private views on live instances unless started with --allow-private or --demo." },
@@ -83,13 +85,14 @@ priv const MCP_TOOLS: [McpToolSpec; 32] = [
     McpToolSpec { name: "switchblade_quicklinks_save_active_tab", op: "quicklinks.save_tab", shape: McpArgShape.SaveTab, desc: "Save the currently active browser tab as a Switchblade quicklink with an auto-suggested or custom keyword." },
     McpToolSpec { name: "switchblade_snippets_list", op: "snippets.list", shape: McpArgShape.Empty, desc: "List all saved text snippets in Switchblade. Refused on live instances unless started with --allow-private or --demo." },
     McpToolSpec { name: "switchblade_snippets_add", op: "snippets.add", shape: McpArgShape.SnippetAdd, desc: "Add a reusable text snippet to Switchblade." },
+    McpToolSpec { name: "switchblade_snippets_set", op: "snippets.set", shape: McpArgShape.SnippetSet, desc: "Change the tags, enabled state or pin of the snippet with this keyword or name. Omitted fields stay the same." },
     McpToolSpec { name: "switchblade_snippets_remove", op: "snippets.remove", shape: McpArgShape.Keyword, desc: "Delete a snippet by keyword or name." },
     McpToolSpec { name: "switchblade_notes_list", op: "notes.list", shape: McpArgShape.NoteList, desc: "List the notes, newest first: title, modified_s and bytes, plus the folder. Refused on live instances unless started with --allow-private or --demo." },
     McpToolSpec { name: "switchblade_notes_search", op: "notes.search", shape: McpArgShape.Search, desc: "Find notes whose title or text holds every word of query, with the matching line. limit defaults to 10. Refused on live instances unless started with --allow-private or --demo." },
-    McpToolSpec { name: "switchblade_notes_read", op: "notes.read", shape: McpArgShape.NoteTitle, desc: "Read one note by exact title: text, file path and rev. Pass rev to switchblade_notes_write to avoid replacing a newer edit. Refused on live instances unless started with --allow-private or --demo." },
+    McpToolSpec { name: "switchblade_notes_read", op: "notes.read", shape: McpArgShape.NoteTitle, desc: "Read one note by exact title: text, file path and rev. Pass rev to switchblade_notes_write to replace exactly this text. Refused on live instances unless started with --allow-private or --demo." },
     McpToolSpec { name: "switchblade_notes_create", op: "notes.create", shape: McpArgShape.NoteCreate, desc: "Create a Markdown note. Without a title it gets the next free Untitled name." },
-    McpToolSpec { name: "switchblade_notes_append", op: "notes.append", shape: McpArgShape.NoteAppend, desc: "Add text on a new line at the end of an existing note." },
-    McpToolSpec { name: "switchblade_notes_write", op: "notes.write", shape: McpArgShape.NoteWrite, desc: "Replace the whole text of an existing note. With rev, a note changed since it was read is kept and this text goes to a second note (kept_both: true)." },
+    McpToolSpec { name: "switchblade_notes_append", op: "notes.append", shape: McpArgShape.NoteAppend, desc: "Add text on a new line at the end of an existing note, without reading it first. When the reply says that Switchblade did not answer, check the note before a second try." },
+    McpToolSpec { name: "switchblade_notes_write", op: "notes.write", shape: McpArgShape.NoteWrite, desc: "Replace the whole text of an existing note. Read the note first and pass its rev: a note changed since then stays and this text goes to a second note (kept_both: true). Only when the note cannot be read, pass overwrite: true instead: the old text first goes to a second note, named in previous. A call with neither is refused. To add text, use switchblade_notes_append." },
     McpToolSpec { name: "switchblade_notes_rename", op: "notes.rename", shape: McpArgShape.NoteRename, desc: "Rename a note. Refused when another note has the new title." },
     McpToolSpec { name: "switchblade_notes_trash", op: "notes.trash", shape: McpArgShape.NoteTrash, desc: "Move a note to the system Trash. Needs confirm: true. macOS only." },
     McpToolSpec { name: "switchblade_import", op: "import", shape: McpArgShape.Import, desc: "Import snippets and quicklinks from a local export file (Raycast, Alfred, Espanso YAML, CSV/TSV, macOS Text Replacements plist/JSON, TextExpander plist, or JSON). Supports format override and dry_run preview." },
@@ -112,12 +115,13 @@ priv fn mcp_shape_schema(shape: McpArgShape) -> str {
         McpArgShape.QuicklinkAdd => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"app\":{\"type\":\"string\"},\"orig_keyword\":{\"type\":\"string\"}},\"required\":[\"keyword\",\"url\"],\"additionalProperties\":false}"
         McpArgShape.Keyword => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"}},\"required\":[\"keyword\"],\"additionalProperties\":false}"
         McpArgShape.SaveTab => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"additionalProperties\":false}"
-        McpArgShape.SnippetAdd => "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"keyword\":{\"type\":\"string\"}},\"required\":[\"name\",\"content\"],\"additionalProperties\":false}"
+        McpArgShape.SnippetAdd => "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"keyword\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\",\"description\":\"Tags split by commas\"},\"enabled\":{\"type\":\"boolean\"},\"pinned\":{\"type\":\"boolean\"},\"output\":{\"type\":\"string\",\"enum\":[\"plain\",\"markdown\"]}},\"required\":[\"name\",\"content\"],\"additionalProperties\":false}"
+        McpArgShape.SnippetSet => "{\"type\":\"object\",\"properties\":{\"keyword\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\",\"description\":\"Tags split by commas\"},\"enabled\":{\"type\":\"boolean\"},\"pinned\":{\"type\":\"boolean\"},\"output\":{\"type\":\"string\",\"enum\":[\"plain\",\"markdown\"]}},\"required\":[\"keyword\"],\"additionalProperties\":false}"
         McpArgShape.NoteList => "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295}},\"additionalProperties\":false}"
         McpArgShape.NoteTitle => "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}},\"required\":[\"title\"],\"additionalProperties\":false}"
         McpArgShape.NoteCreate => "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"additionalProperties\":false}"
         McpArgShape.NoteAppend => "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"title\",\"text\"],\"additionalProperties\":false}"
-        McpArgShape.NoteWrite => "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"rev\":{\"type\":\"string\"}},\"required\":[\"title\",\"text\"],\"additionalProperties\":false}"
+        McpArgShape.NoteWrite => "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"rev\":{\"type\":\"string\"},\"overwrite\":{\"type\":\"boolean\"}},\"required\":[\"title\",\"text\"],\"additionalProperties\":false}"
         McpArgShape.NoteRename => "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"new_title\":{\"type\":\"string\"}},\"required\":[\"title\",\"new_title\"],\"additionalProperties\":false}"
         McpArgShape.NoteTrash => "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"confirm\":{\"type\":\"boolean\"}},\"required\":[\"title\"],\"additionalProperties\":false}"
         McpArgShape.Import => "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"auto\",\"raycast\",\"alfred\",\"espanso\",\"csv\",\"macos-plist\",\"textexpander\",\"json\"]},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"path\"],\"additionalProperties\":false}"
@@ -160,12 +164,13 @@ priv fn mcp_shape_allows_key(shape: McpArgShape, key: str) -> bool {
         McpArgShape.QuicklinkAdd => key == "keyword" || key == "url" || key == "name" || key == "symbol" || key == "app" || key == "orig_keyword"
         McpArgShape.Keyword => key == "keyword"
         McpArgShape.SaveTab => key == "keyword" || key == "name"
-        McpArgShape.SnippetAdd => key == "name" || key == "content" || key == "keyword"
+        McpArgShape.SnippetAdd => key == "name" || key == "content" || key == "keyword" || key == "tags" || key == "enabled" || key == "pinned" || key == "output"
+        McpArgShape.SnippetSet => key == "keyword" || key == "tags" || key == "enabled" || key == "pinned" || key == "output"
         McpArgShape.NoteList => key == "limit"
         McpArgShape.NoteTitle => key == "title"
         McpArgShape.NoteCreate => key == "title" || key == "text"
         McpArgShape.NoteAppend => key == "title" || key == "text"
-        McpArgShape.NoteWrite => key == "title" || key == "text" || key == "rev"
+        McpArgShape.NoteWrite => key == "title" || key == "text" || key == "rev" || key == "overwrite"
         McpArgShape.NoteRename => key == "title" || key == "new_title"
         McpArgShape.NoteTrash => key == "title" || key == "confirm"
         McpArgShape.Import => key == "path" || key == "format" || key == "dry_run"
@@ -304,6 +309,7 @@ priv fn mcp_encode_tool_idx(idx: u64, args: std.json.Value) -> Option<str> {
         McpArgShape.Keyword => mcp_decode_req<CtlKeywordArgs>(op, raw)
         McpArgShape.SaveTab => mcp_decode_req<CtlSaveTabArgs>(op, raw)
         McpArgShape.SnippetAdd => mcp_decode_req<CtlSnippetAddArgs>(op, raw)
+        McpArgShape.SnippetSet => mcp_decode_req<CtlSnippetSetArgs>(op, raw)
         McpArgShape.NoteList => mcp_decode_req<CtlNoteListArgs>(op, raw)
         McpArgShape.NoteTitle => mcp_decode_req<CtlNoteTitleArgs>(op, raw)
         McpArgShape.NoteCreate => mcp_decode_req<CtlNoteCreateArgs>(op, raw)

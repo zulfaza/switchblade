@@ -246,6 +246,63 @@ mode = "view"
     assert ext_resolve_wasm_path("switchblade.toml", "plugin.wasm", ExtSourceKind.UserExt) == ""
 }
 
+test "schema = 2 capabilities cover the calendar, the frontmost app and an app allowlist" {
+    let manifest = "schema = 2\nslug = \"x\"\nwasm = \"p.wasm\"\n[capabilities]\ncalendar = true\nfrontmost_app = true\nopen_apps = [IDS]\n[[commands]]\nname = \"a\"\ntitle = \"A\"\n"
+    let good = parse_ext_manifest(std.text.replace(manifest, "IDS", "\"com.example.editor\""), true)
+    assert good.ok
+    let grants = good.manifest.wasm_grants
+    assert grants.calendar && grants.frontmost_app && grants.open_apps == ["com.example.editor"]
+    assert !parse_ext_manifest(std.text.replace(manifest, "IDS", "\"/Applications/Editor.app\""), true).ok
+    let many = ["\"com.example.app$i\"" for i in 0..(EXT_WASM_MAX_OPEN_APPS + 1)]
+    assert !parse_ext_manifest(std.text.replace(manifest, "IDS", std.text.join(many, ", ")), true).ok
+}
+
+test "[[preferences]] parses four types and refuses values that do not fit them" {
+    let head = "schema = 2\nslug = \"x\"\nwasm = \"p.wasm\"\n[capabilities]\nsecrets = true\n[[commands]]\nname = \"a\"\ntitle = \"A\"\n"
+    let fields = """
+[[preferences]]
+name = "region"
+type = "dropdown"
+options = ["north", "south"]
+labels = ["Northern", "Southern"]
+default = "south"
+[[preferences]]
+name = "topic"
+type = "text"
+required = true
+[[preferences]]
+name = "token"
+type = "password"
+[[preferences]]
+name = "images"
+type = "checkbox"
+default = true
+"""
+    let good = parse_ext_manifest("$head$fields", true)
+    assert good.ok && good.manifest.prefs.len() == 4
+    let prefs = good.manifest.prefs
+    let store = ExtPrefStore.new()
+    assert store.value(prefs[0]) == .Some("south") && store.value(prefs[3]) == .Some("true")
+    assert store.value(prefs[1]) is .None && prefs[1].title == "topic" && store.incomplete(prefs)
+    assert ext_pref_parse(prefs[0], "east") is .Err(_) && ext_pref_parse(prefs[0], "north") == .Ok("north")
+    assert ext_pref_parse(prefs[1], "a\nb") is .Err(_) && ext_pref_parse(prefs[1], "") is .Err(_)
+    assert ext_pref_parse(prefs[3], "Off") == .Ok("false") && ext_pref_parse(prefs[3], "maybe") is .Err(_)
+
+    for bad in [
+        "name = \"a\"\ntype = \"number\"\n",
+        "name = \"a\"\ntype = \"dropdown\"\n",
+        "name = \"a\"\ntype = \"dropdown\"\noptions = [\"x\"]\ndefault = \"y\"\n",
+        "name = \"a\"\ntype = \"password\"\ndefault = \"y\"\n",
+        "name = \"a\"\ntype = \"checkbox\"\ndefault = \"yes\"\n",
+        "name = \"A b\"\ntype = \"text\"\n",
+        "name = \"a\"\ntype = \"text\"\n[[preferences]]\nname = \"a\"\ntype = \"text\"\n",
+    ] {
+        assert !parse_ext_manifest("$head[[preferences]]\n$bad", true).ok
+    }
+    let no_secrets = std.text.replace(head, "secrets = true", "secrets = false")
+    assert !parse_ext_manifest("$no_secrets[[preferences]]\nname = \"a\"\ntype = \"password\"\n", true).ok
+}
+
 test "parse_ext_manifest rejects invalid schema = 2 manifests and v2 keys in schema = 1" {
     let bad_dotdot = parse_ext_manifest("schema = 2\nslug = \"x\"\nwasm = \"../evil.wasm\"\n[[commands]]\nname = \"a\"\ntitle = \"A\"\n", true)
     assert !bad_dotdot.ok

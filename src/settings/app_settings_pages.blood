@@ -89,33 +89,108 @@ priv fn app_settings_leave(mut st: LauncherState) {
     st.panel.settings.return_row = .None
 }
 
-/// Open the ignored-apps editor with the current list.
-priv fn app_open_ignored_apps_page(mut st: LauncherState) {
-    st.panel.settings.page = SettingsPage.IgnoredApps { draft: "", note: "", items: st.overrides.clip_ignore.clone() }
-    app_ignored_page_show_newest(mut st)
+/// The lists the ignore-list editor can hold.
+@derive(Eq, Copy)
+priv enum IgnoreList {
+    ClipApps,
+    ClipPatterns,
+    FilePatterns,
+    SnippetApps,
+    AppFolders,
+    Menu { list: MenuSearchList },
 }
 
-/// Open the ignored-patterns editor with the current list.
-priv fn app_open_ignored_patterns_page(mut st: LauncherState) {
-    st.panel.settings.page = SettingsPage.IgnoredPatterns { draft: "", note: "", items: st.overrides.ignored_patterns.clone() }
-    app_ignored_page_show_newest(mut st)
+/// The list `page` edits, or None for a page of another kind.
+@budget(max_heap_allocs: 0)
+priv fn settings_ignore_list(page: SettingsPage) -> Option<IgnoreList> {
+    match page {
+        SettingsPage.IgnoredApps { owner, .. } => .Some(match owner { IgnoredAppsOwner.Clipboard => IgnoreList.ClipApps, IgnoredAppsOwner.Snippets => IgnoreList.SnippetApps })
+        SettingsPage.IgnoredPatterns { .. } => .Some(IgnoreList.ClipPatterns)
+        SettingsPage.FileIgnorePatterns { .. } => .Some(IgnoreList.FilePatterns)
+        SettingsPage.AppFolders { .. } => .Some(IgnoreList.AppFolders)
+        SettingsPage.MenuSearch { list, .. } => .Some(IgnoreList.Menu { list })
+        _ => .None
+    }
 }
 
-/// Open the file-search ignore-patterns editor with the current list.
-priv fn app_open_file_ignore_patterns_page(mut st: LauncherState) {
-    st.panel.settings.page = SettingsPage.FileIgnorePatterns { draft: "", note: "", items: st.overrides.file_ignore_patterns.clone() }
-    app_ignored_page_show_newest(mut st)
+priv fn IgnoreList.items(list: IgnoreList, o: OverrideStore) -> Vec<str> {
+    match list {
+        IgnoreList.ClipApps => o.clip_ignore.clone()
+        IgnoreList.ClipPatterns => o.ignored_patterns.clone()
+        IgnoreList.FilePatterns => o.file_ignore_patterns.clone()
+        IgnoreList.SnippetApps => o.snippet_expansion.excluded_apps.clone()
+        IgnoreList.AppFolders => o.app_folders.clone()
+        IgnoreList.Menu { list: menu } => o.menu_search.entries(menu)
+    }
 }
 
-/// Open the app-folders editor with the current list.
-priv fn app_open_app_folders_page(mut st: LauncherState) {
-    st.panel.settings.page = SettingsPage.AppFolders { draft: "", note: "", items: st.overrides.app_folders.clone() }
-    app_ignored_page_show_newest(mut st)
+priv fn IgnoreList.add(list: IgnoreList, mut o: OverrideStore, raw: str) -> bool {
+    match list {
+        IgnoreList.ClipApps => OverrideStore.ignore_clip_source(mut o, raw)
+        IgnoreList.ClipPatterns => OverrideStore.ignore_clip_pattern(mut o, raw)
+        IgnoreList.FilePatterns => OverrideStore.ignore_file_pattern(mut o, raw)
+        IgnoreList.SnippetApps => SnippetExpansion.exclude(mut o.snippet_expansion, raw)
+        IgnoreList.AppFolders => OverrideStore.add_app_folder(mut o, raw)
+        IgnoreList.Menu { list: menu } => o.menu_search.add(menu, raw)
+    }
 }
 
-/// Open one of the Search Menu Items lists.
-priv fn app_open_menu_search_page(mut st: LauncherState, list: MenuSearchList) {
-    st.panel.settings.page = SettingsPage.MenuSearch { list, draft: "", note: "", items: st.overrides.menu_search.entries(list) }
+/// Remove entry `idx` and return it, or None when there is no such entry.
+priv fn IgnoreList.remove(list: IgnoreList, mut o: OverrideStore, idx: u64) -> Option<str> {
+    let items = list.items(o)
+    if idx >= items.len() { return .None }
+    let entry = items[idx].clone()
+    let removed = match list {
+        IgnoreList.ClipApps => OverrideStore.unignore_clip_source(mut o, entry)
+        IgnoreList.ClipPatterns => OverrideStore.unignore_clip_pattern(mut o, entry)
+        IgnoreList.FilePatterns => OverrideStore.unignore_file_pattern(mut o, entry)
+        IgnoreList.SnippetApps => SnippetExpansion.include(mut o.snippet_expansion, entry)
+        IgnoreList.AppFolders => (try o.app_folders.remove(idx)).ok() is .Some
+        IgnoreList.Menu { list: menu } => o.menu_search.remove(menu, idx) is .Some
+    }
+    if removed { .Some(entry) } else { .None }
+}
+
+/// The refusal shown for an empty draft, then the one for a draft the list won't take.
+priv fn IgnoreList.refusals(list: IgnoreList) -> (str, str) {
+    match list {
+        IgnoreList.ClipApps | IgnoreList.SnippetApps => ("Type a bundle ID or app name", "Already ignored, or not a valid ID")
+        IgnoreList.ClipPatterns | IgnoreList.FilePatterns => ("Type a pattern to ignore", "Already ignored, or empty pattern")
+        IgnoreList.AppFolders => ("Type the path of a folder", "Already added, or not a path that starts with / or ~/")
+        IgnoreList.Menu { list: menu } => match menu {
+            MenuSearchList.Apps => ("Type a bundle ID or app name", "Already ignored, or not a valid name")
+            MenuSearchList.Hidden => ("Type a menu or item title", "Already hidden, or not a valid title")
+        }
+    }
+}
+
+/// What the user has typed and removed in an ignore-list editor.
+priv struct IgnoreEdit {
+    draft: str = ""
+    note: str = ""
+    scroll: f32 = 0.0
+    undo: Vec<str> = []
+    caret: u64 = 0
+    anchor: u64 = 0
+}
+
+/// The editor of `list` on the entries `o` holds now.
+priv fn IgnoreList.page(list: IgnoreList, o: OverrideStore, move e: IgnoreEdit) -> SettingsPage {
+    let items = list.items(o)
+    let IgnoreEdit { draft, note, scroll, undo, caret, anchor } = move e
+    match list {
+        IgnoreList.ClipApps => SettingsPage.IgnoredApps { draft, note, items, scroll, undo, caret, anchor }
+        IgnoreList.SnippetApps => SettingsPage.IgnoredApps { draft, note, items, scroll, undo, caret, anchor, owner: IgnoredAppsOwner.Snippets }
+        IgnoreList.ClipPatterns => SettingsPage.IgnoredPatterns { draft, note, items, scroll, undo, caret, anchor }
+        IgnoreList.FilePatterns => SettingsPage.FileIgnorePatterns { draft, note, items, scroll, undo, caret, anchor }
+        IgnoreList.AppFolders => SettingsPage.AppFolders { draft, note, items, scroll, undo, caret, anchor }
+        IgnoreList.Menu { list: menu } => SettingsPage.MenuSearch { list: menu, draft, note, items, scroll, undo, caret, anchor }
+    }
+}
+
+/// Open the ignore-list editor on the entries `list` holds now.
+priv fn app_open_ignore_list_page(mut st: LauncherState, list: IgnoreList) {
+    st.panel.settings.page = list.page(st.overrides, IgnoreEdit {})
     app_ignored_page_show_newest(mut st)
 }
 
@@ -156,20 +231,9 @@ priv fn settings_ignored_undo(st: LauncherState) -> Vec<str> {
 }
 
 priv fn app_ignored_page_put_at(mut st: LauncherState, draft: str, caret: u64, anchor: u64, note: str, move undo: Vec<str>) {
+    let list = settings_ignore_list(st.panel.settings.page) ?? return ()
     let scroll: f32 = if settings_page_list(st.panel.settings.page) is .Some((_, y)) { y } else { 0.0 }
-    let c = ti_clamp(draft, caret)
-    let a = ti_clamp(draft, anchor)
-    if st.panel.settings.page is SettingsPage.IgnoredApps { .. } {
-        st.panel.settings.page = SettingsPage.IgnoredApps { draft: draft.clone(), note: note.clone(), items: st.overrides.clip_ignore.clone(), scroll, undo, caret: c, anchor: a }
-    } else if st.panel.settings.page is SettingsPage.IgnoredPatterns { .. } {
-        st.panel.settings.page = SettingsPage.IgnoredPatterns { draft: draft.clone(), note: note.clone(), items: st.overrides.ignored_patterns.clone(), scroll, undo, caret: c, anchor: a }
-    } else if st.panel.settings.page is SettingsPage.FileIgnorePatterns { .. } {
-        st.panel.settings.page = SettingsPage.FileIgnorePatterns { draft: draft.clone(), note: note.clone(), items: st.overrides.file_ignore_patterns.clone(), scroll, undo, caret: c, anchor: a }
-    } else if st.panel.settings.page is SettingsPage.AppFolders { .. } {
-        st.panel.settings.page = SettingsPage.AppFolders { draft: draft.clone(), note: note.clone(), items: st.overrides.app_folders.clone(), scroll, undo, caret: c, anchor: a }
-    } else if st.panel.settings.page is SettingsPage.MenuSearch { list, .. } {
-        st.panel.settings.page = SettingsPage.MenuSearch { list, draft: draft.clone(), note: note.clone(), items: st.overrides.menu_search.entries(list), scroll, undo, caret: c, anchor: a }
-    }
+    st.panel.settings.page = list.page(st.overrides, IgnoreEdit { draft: draft.clone(), note: note.clone(), scroll, undo, caret: ti_clamp(draft, caret), anchor: ti_clamp(draft, anchor) })
     st.dirty = true
 }
 
@@ -185,6 +249,13 @@ priv fn app_ignored_page_set(mut st: LauncherState, draft: str, note: str) {
     app_ignored_page_put(mut st, draft, note, move undo)
 }
 
+/// Show the entries `list` holds now when its editor is open, keeping the draft.
+priv fn app_ignored_page_refresh(mut st: LauncherState, list: IgnoreList) {
+    if settings_ignore_list(st.panel.settings.page) != .Some(list) { return () }
+    let d = settings_ignored_draft(st) ?? return ()
+    app_ignored_page_set(mut st, d, "")
+}
+
 priv fn app_ignored_page_set_edit(mut st: LauncherState, draft: str, caret: u64, anchor: u64, note: str) {
     let undo = settings_ignored_undo(st)
     app_ignored_page_put_at(mut st, draft, caret, anchor, note, move undo)
@@ -193,10 +264,10 @@ priv fn app_ignored_page_set_edit(mut st: LauncherState, draft: str, caret: u64,
 priv fn app_ignored_page_set_caret(mut st: LauncherState, caret: u64, anchor: u64) {
     let page = std.mem.replace(mut st.panel.settings.page, SettingsPage.None)
     st.panel.settings.page = match move page {
-        SettingsPage.IgnoredApps { draft, note, items, scroll, undo, .. } => {
+        SettingsPage.IgnoredApps { draft, note, items, scroll, undo, owner, .. } => {
             let c = ti_clamp(draft, caret)
             let a = ti_clamp(draft, anchor)
-            SettingsPage.IgnoredApps { draft, note, items, scroll, undo, caret: c, anchor: a }
+            SettingsPage.IgnoredApps { draft, note, items, scroll, undo, caret: c, anchor: a, owner }
         }
         SettingsPage.IgnoredPatterns { draft, note, items, scroll, undo, .. } => {
             let c = ti_clamp(draft, caret)
@@ -223,82 +294,31 @@ priv fn app_ignored_page_set_caret(mut st: LauncherState, caret: u64, anchor: u6
     st.dirty = true
 }
 
-/// Which list the open ignore-list editor changes.
-@derive(Eq, Copy)
-priv enum IgnoreList {
-    ClipApps,
-    ClipPatterns,
-    FilePatterns,
-    AppFolders,
-    Menu { list: MenuSearchList },
-}
-
-priv fn settings_ignore_list(st: LauncherState) -> Option<IgnoreList> {
-    match st.panel.settings.page {
-        SettingsPage.IgnoredApps { .. } => .Some(IgnoreList.ClipApps)
-        SettingsPage.IgnoredPatterns { .. } => .Some(IgnoreList.ClipPatterns)
-        SettingsPage.FileIgnorePatterns { .. } => .Some(IgnoreList.FilePatterns)
-        SettingsPage.AppFolders { .. } => .Some(IgnoreList.AppFolders)
-        SettingsPage.MenuSearch { list, .. } => .Some(IgnoreList.Menu { list })
-        _ => .None
-    }
-}
-
-priv fn ignore_list_items(o: OverrideStore, l: IgnoreList) -> Vec<str> {
-    match l {
-        IgnoreList.ClipApps => o.clip_ignore.clone()
-        IgnoreList.ClipPatterns => o.ignored_patterns.clone()
-        IgnoreList.FilePatterns => o.file_ignore_patterns.clone()
-        IgnoreList.AppFolders => o.app_folders.clone()
-        IgnoreList.Menu { list } => o.menu_search.entries(list)
-    }
-}
-
-priv fn ignore_list_add(mut o: OverrideStore, l: IgnoreList, raw: str) -> bool {
-    match l {
-        IgnoreList.ClipApps => OverrideStore.ignore_clip_source(mut o, raw)
-        IgnoreList.ClipPatterns => OverrideStore.ignore_clip_pattern(mut o, raw)
-        IgnoreList.FilePatterns => OverrideStore.ignore_file_pattern(mut o, raw)
-        IgnoreList.AppFolders => OverrideStore.add_app_folder(mut o, raw)
-        IgnoreList.Menu { list } => o.menu_search.add(list, raw)
-    }
-}
-
-/// The refusal shown for an empty draft, then the one for a draft the list won't take.
-priv fn ignore_list_refusals(l: IgnoreList) -> (str, str) {
-    match l {
-        IgnoreList.ClipApps => ("Type a bundle ID or app name", "Already ignored, or not a valid ID")
-        IgnoreList.ClipPatterns | IgnoreList.FilePatterns => ("Type a pattern to ignore", "Already ignored, or empty pattern")
-        IgnoreList.AppFolders => ("Type the path of a folder", "Already added, or not a path that starts with / or ~/")
-        IgnoreList.Menu { list } => match list {
-            MenuSearchList.Apps => ("Type a bundle ID or app name", "Already ignored, or not a valid name")
-            MenuSearchList.Hidden => ("Type a menu or item title", "Already hidden, or not a valid title")
-        }
-    }
-}
-
-/// Persist overrides after an edit of `l` and let what it filters catch up; demo and headless runs keep
-/// them in memory.
-priv fn app_save_ignored(mut st: LauncherState, host: HostHandle, l: IgnoreList) needs { AppServices, std.sys.Fs } {
+/// Persist overrides after an edit of `list` and let what it filters catch up; demo and headless runs
+/// keep them in memory.
+priv fn app_save_ignored(mut st: LauncherState, host: HostHandle, list: IgnoreList) needs { AppServices, std.sys.Fs } {
     save_override_store(st.home, st.overrides)
-    if l is IgnoreList.Menu { .. } {
-        MenuItemsState.set_rules(mut st.live.menu_items, st.overrides.menu_search)
-        MenuItemsState.forget_walks(mut st.live.menu_items)
-    } else if l is IgnoreList.AppFolders {
-        app_sync_app_folders(mut st, host)
+    match list {
+        IgnoreList.SnippetApps => app_sync_snippet_expander(st, host)
+        IgnoreList.AppFolders => app_sync_app_folders(mut st, host)
+        IgnoreList.Menu { .. } => {
+            MenuItemsState.set_rules(mut st.live.menu_items, st.overrides.menu_search)
+            MenuItemsState.forget_walks(mut st.live.menu_items)
+        }
+        IgnoreList.ClipApps | IgnoreList.ClipPatterns | IgnoreList.FilePatterns => ()
     }
 }
 
 /// Return in an ignore-list editor: add the trimmed draft, or explain the refusal.
 priv fn app_ignored_page_commit(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Fs } {
     let d = settings_ignored_draft(st) ?? return ()
-    let l = settings_ignore_list(st) ?? return ()
-    let (empty, refused) = ignore_list_refusals(l)
+    let list = settings_ignore_list(st.panel.settings.page) ?? return ()
+    let (empty, refused) = list.refusals()
     if d.len() == 0 {
         app_ignored_page_set(mut st, "", empty)
-    } else if ignore_list_add(mut st.overrides, l, d) {
-        if l is IgnoreList.FilePatterns { app_prune_excluded_file_rows(mut st) }
-        app_save_ignored(mut st, host, l)
+    } else if list.add(mut st.overrides, d) {
+        if list is IgnoreList.FilePatterns { app_prune_excluded_file_rows(mut st) }
+        app_save_ignored(mut st, host, list)
         app_ignored_page_set(mut st, "", "")
         app_ignored_page_show_newest(mut st)
     } else {
@@ -309,23 +329,13 @@ priv fn app_ignored_page_commit(mut st: LauncherState, host: HostHandle) needs {
 /// Remove entry `idx` of the open ignore list, keeping the draft and saving it for undo.
 priv fn app_ignored_page_remove(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs } {
     let d = settings_ignored_draft(st) ?? return ()
-    let l = settings_ignore_list(st) ?? return ()
-    let items = ignore_list_items(st.overrides, l)
-    if idx >= items.len() { return () }
-    let entry = items[idx].clone()
-    let removed = match l {
-        IgnoreList.ClipApps => OverrideStore.unignore_clip_source(mut st.overrides, entry)
-        IgnoreList.ClipPatterns => OverrideStore.unignore_clip_pattern(mut st.overrides, entry)
-        IgnoreList.FilePatterns => OverrideStore.unignore_file_pattern(mut st.overrides, entry)
-        IgnoreList.AppFolders => (try st.overrides.app_folders.remove(idx)).ok() is .Some
-        IgnoreList.Menu { list } => st.overrides.menu_search.remove(list, idx) is .Some
-    }
-    if !removed { return () }
-    if l is IgnoreList.FilePatterns { st.rt.idx_stale = true }
+    let list = settings_ignore_list(st.panel.settings.page) ?? return ()
+    let entry = list.remove(mut st.overrides, idx) ?? return ()
+    if list is IgnoreList.FilePatterns { st.rt.idx_stale = true }
     let undo = settings_ignored_undo(st)
     if undo.len() >= SETTINGS_IGNORED_UNDO_MAX { let _ = (try undo.remove(0)).ok() }
     undo.push(entry.clone())
-    app_save_ignored(mut st, host, l)
+    app_save_ignored(mut st, host, list)
     app_ignored_page_put(mut st, d, "", move undo)
     app_set_toast(mut st, "Removed $entry · ${st.platform.mod_symbol()}Z to undo", now_ns)
 }
@@ -333,22 +343,22 @@ priv fn app_ignored_page_remove(mut st: LauncherState, host: HostHandle, idx: u6
 /// Restore the most recently removed entry on the open ignore list (⌘Z / Ctrl+Z).
 priv fn app_ignored_page_undo(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
     let d = settings_ignored_draft(st) ?? return ()
-    let l = settings_ignore_list(st) ?? return ()
+    let list = settings_ignore_list(st.panel.settings.page) ?? return ()
     let undo = settings_ignored_undo(st)
     if undo.len() == 0 { return () }
     while undo.len() > 0 {
         let entry = undo.pop() ?? break
-        if ignore_list_items(st.overrides, l).contains(entry) { continue }
-        if ignore_list_add(mut st.overrides, l, entry) {
-            if l is IgnoreList.FilePatterns { app_prune_excluded_file_rows(mut st) }
-            app_save_ignored(mut st, host, l)
+        if list.items(st.overrides).contains(entry) { continue }
+        if list.add(mut st.overrides, entry) {
+            if list is IgnoreList.FilePatterns { app_prune_excluded_file_rows(mut st) }
+            app_save_ignored(mut st, host, list)
             app_ignored_page_put(mut st, d, "", move undo)
             app_ignored_page_show_newest(mut st)
             app_set_toast(mut st, "Restored $entry", now_ns)
             return ()
         }
         undo.push(entry)
-        app_ignored_page_put(mut st, d, if l is IgnoreList.AppFolders { "The list is full (64 max)" } else { "Ignore list is full (64 max)" }, move undo)
+        app_ignored_page_put(mut st, d, if list is IgnoreList.AppFolders { "The list is full (64 max)" } else { "Ignore list is full (64 max)" }, move undo)
         return ()
     }
     app_ignored_page_put(mut st, d, "", move undo)
@@ -549,6 +559,7 @@ priv fn app_settings_click(mut st: LauncherState, mut vs: LauncherViewState, hos
     st.selected = row_i
     st.dirty = true
     let ry = lv.row_y(st.scroll_y, row_i)
+    st.scroll_y = lv.reveal(st.scroll_y, row_i)
     if row_i < rows.len() && rows[row_i] == SettingRow.Accent {
         if hit_test_accent_swatch(ry, px, py) is .Some(acc) {
             app_settings_set_accent(mut st, host, acc)

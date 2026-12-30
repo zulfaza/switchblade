@@ -6,6 +6,7 @@ namespace switchblade
 priv const CTL_NOTES_REPLY_MAX: u64 = 260_000
 /// The socket refuses a longer request (`CTL_MAX_REQ` in ctl_mac.m).
 priv const CTL_NOTES_REQUEST_MAX: u64 = 65_000
+priv const CTL_NOTES_TOO_LONG: str = "the text is too long for one call (about 64 KB): append it in parts"
 priv const CTL_NOTES_USAGE: str = "usage: switchblade ctl notes <command>
 
   list [--limit N]                  titles, newest first
@@ -13,19 +14,34 @@ priv const CTL_NOTES_USAGE: str = "usage: switchblade ctl notes <command>
   read <title>                      text, path and rev of one note
   create <title> [text...]          new note; an empty title picks a free one
   append <title> <text...>          add a line of text at the end
-  write <title> <text...> [--rev R] replace the text; with the rev from read, a note
-                                    changed since then is kept and yours gets a new title
+  write <title> <text...> --rev R   replace the text that read returned with rev R; a note
+                                    changed since then stays and yours gets a new title
+  write <title> <text...> --overwrite
+                                    replace any text; the old text goes to a second note
   rename <title> <new title>
   trash <title> --confirm           move to the system Trash (macOS)
 
 The running app answers list, search and read only with --allow-private or --demo.
 "
 
+/// Whether the caller may see the user's notes. `Blind` can still add and change notes, but learns nothing
+/// about them and gets no revision that would let it replace text it never read.
+@derive(Eq, Copy)
+priv enum NotesClient { Reader, Blind }
+
+priv fn ctl_notes_fault_json(f: NoteFault, client: NotesClient) -> str {
+    ctl_err_json(match client { NotesClient.Reader => f.message(), NotesClient.Blind => f.private_message() })
+}
+
+priv fn ctl_notes_op(req_json: str) -> bool {
+    match json_parse(req_json) { .Some(req) => json_str(req, "op").starts_with("notes."), .None => false }
+}
+
 @derive(std.Json, Copy) pub struct CtlNoteListArgs { pub limit: u32 = 200 }
 @derive(std.Json) pub struct CtlNoteTitleArgs { pub title: str }
 @derive(std.Json) pub struct CtlNoteCreateArgs { pub title: str = "", pub text: str = "" }
 @derive(std.Json) pub struct CtlNoteAppendArgs { pub title: str, pub text: str }
-@derive(std.Json) pub struct CtlNoteWriteArgs { pub title: str, pub text: str, @std.Json(omit_empty: true) pub rev: str = "" }
+@derive(std.Json) pub struct CtlNoteWriteArgs { pub title: str, pub text: str, @std.Json(omit_empty: true) pub rev: str = "", pub overwrite: bool = false }
 @derive(std.Json) pub struct CtlNoteRenameArgs { pub title: str, pub new_title: str }
 @derive(std.Json) pub struct CtlNoteTrashArgs { pub title: str, pub confirm: bool = false }
 
@@ -34,7 +50,7 @@ The running app answers list, search and read only with --allow-private or --dem
 @derive(std.Json) priv struct CtlNoteHitWire { title: str, modified_s: i64, bytes: u64, line: str }
 @derive(std.Json) priv struct CtlNoteSearchWire { total: u64, notes: Vec<CtlNoteHitWire> }
 @derive(std.Json) priv struct CtlNoteTextWire { title: str, path: str, rev: str, text: str }
-@derive(std.Json) priv struct CtlNoteChangedWire { title: str, @std.Json(omit_empty: true) rev: str, kept_both: bool }
+@derive(std.Json) priv struct CtlNoteChangedWire { title: str, @std.Json(omit_empty: true) rev: str, kept_both: bool, @std.Json(omit_empty: true) previous: str }
 
 priv fn note_rev_text(rev: u64) -> str { "$rev" }
 
@@ -86,7 +102,10 @@ priv fn ctl_notes_change(op: ControlOp, req: std.json.Value) -> Result<NoteChang
         ControlOp.NotesWrite => {
             if !json_has(req, "text") { return .Err("text is required") }
             let rev = json_trimmed(req, "rev")
-            let base = if rev.len() == 0 { NoteBase.Latest } else { NoteBase.Rev { rev: parse_u64(rev) ?? return .Err("rev must be the one read returned") } }
+            let overwrite = json_bool(req, "overwrite", false)
+            if overwrite && rev.len() > 0 { return .Err("pass rev or overwrite, not both") }
+            if !overwrite && rev.len() == 0 { return .Err("write needs the rev that read returned, or overwrite: true, which keeps the old text as a second note") }
+            let base = if overwrite { NoteBase.Overwrite } else { NoteBase.Rev { rev: parse_u64(rev) ?? return .Err("rev must be the one read returned") } }
             .Ok(NoteChange.Write { title, text, base })
         }
         ControlOp.NotesRename => .Ok(NoteChange.Rename { title, to: json_str(req, "new_title") })
@@ -99,10 +118,13 @@ priv fn ctl_notes_change(op: ControlOp, req: std.json.Value) -> Result<NoteChang
     }
 }
 
-priv fn ctl_notes_changed_json(done: Result<NoteChanged, NoteFault>) -> str {
+priv fn ctl_notes_changed_json(done: Result<NoteChanged, NoteFault>, client: NotesClient) -> str {
     match done {
-        .Ok(c) => ctl_ok_encode(CtlNoteChangedWire { title: c.title.clone(), rev: match c.rev { .Some(rev) => note_rev_text(rev), .None => "" }, kept_both: c.kept_both })
-        .Err(f) => ctl_err_json(f.message())
+        .Ok(c) => {
+            let rev = match c.rev { .Some(rev) => if client is NotesClient.Reader { note_rev_text(rev) } else { "" }, .None => "" }
+            ctl_ok_encode(CtlNoteChangedWire { title: c.title.clone(), rev, kept_both: c.kept_both, previous: c.previous.clone() })
+        }
+        .Err(f) => ctl_notes_fault_json(f, client)
     }
 }
 
@@ -111,9 +133,10 @@ priv fn ctl_notes_result(r: Result<str, NoteFault>) -> str {
 }
 
 /// Answer a `notes.*` request in the running app.
-priv fn ctl_notes_live(mut st: LauncherState, host: HostHandle, op: ControlOp, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Fs } {
+priv fn ctl_notes_live(mut st: LauncherState, host: HostHandle, op: ControlOp, req: std.json.Value, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let reads = op is ControlOp.NotesList | ControlOp.NotesSearch | ControlOp.NotesRead
     if reads && st.redacts_private() { return ctl_err_json("privacy_gate: pass --allow-private or use --demo") }
+    let client = if st.redacts_private() { NotesClient.Blind } else { NotesClient.Reader }
     if op is ControlOp.NotesSearch { return ctl_notes_search_json(st.live.notes.list, json_str(req, "query"), ctl_notes_limit(req, 50)) }
     let folder = app_notes_folder(st) ?? return ctl_err_json("notes are disabled in this preview: set SWITCHBLADE_HOME to a folder of its own")
     if reads {
@@ -121,7 +144,7 @@ priv fn ctl_notes_live(mut st: LauncherState, host: HostHandle, op: ControlOp, r
         return ctl_notes_result(if op is ControlOp.NotesList { ctl_notes_list_json(folder, ctl_notes_limit(req, 200)) } else { ctl_notes_read_json(folder, json_str(req, "title")) })
     }
     match ctl_notes_change(op, req) {
-        .Ok(change) => ctl_notes_changed_json(app_notes_apply(mut st, host, folder, change, now_ns))
+        .Ok(change) => ctl_notes_changed_json(app_notes_apply(mut st, host, folder, change, now_ns), client)
         .Err(msg) => ctl_err_json(msg)
     }
 }
@@ -136,7 +159,11 @@ priv fn app_ctl_notes_wait(mut st: LauncherState, req_id: u64, req: std.json.Val
 
 /// Answer a `notes.*` request with no app running.
 priv fn ctl_notes_offline(home: str, user_home: str, op: ControlOp, req: std.json.Value) -> str needs { Notes, std.sys.Fs } {
-    let folder = note_folder(home, user_home, load_override_store(home).notes_folder)
+    let folder = match host_read_config(home, "overrides.tsv") {
+        ConfigRead.Text { text } => note_folder(home, user_home, OverrideStore.decode_tsv(text).notes_folder)
+        ConfigRead.Missing => note_folder(home, user_home, "")
+        ConfigRead.Failed => return ctl_err_json("couldn't read overrides.tsv, so the notes folder is unknown")
+    }
     match op {
         ControlOp.NotesList => ctl_notes_result(ctl_notes_list_json(folder, ctl_notes_limit(req, 200)))
         ControlOp.NotesRead => ctl_notes_result(ctl_notes_read_json(folder, json_str(req, "title")))
@@ -145,7 +172,7 @@ priv fn ctl_notes_offline(home: str, user_home: str, op: ControlOp, req: std.jso
             .Err(f) => ctl_err_json(f.message())
         }
         _ => match ctl_notes_change(op, req) {
-            .Ok(change) => ctl_notes_changed_json(note_apply(folder, change))
+            .Ok(change) => ctl_notes_changed_json(note_apply(folder, change), NotesClient.Reader)
             .Err(msg) => ctl_err_json(msg)
         }
     }
@@ -180,14 +207,16 @@ priv fn ctl_parse_notes_cli(args: Vec<str>) -> Result<str, str> {
         "write" => {
             if args.len() < 4 { return .Err(CTL_NOTES_USAGE) }
             let has_rev = args.len() >= 6 && args[args.len() - 2] == "--rev"
+            let overwrite = args.len() >= 5 && args[args.len() - 1] == "--overwrite"
+            if !has_rev && !overwrite { return .Err(CTL_NOTES_USAGE) }
             let words: Vec<str> = []
-            for i: u64 in 3..(if has_rev { args.len() - 2 } else { args.len() }) { words.push(args[i].clone()) }
-            ctl_req_json("notes.write", CtlNoteWriteArgs { title: args[2].clone(), text: cli_join_from(words, 0, []), rev: if has_rev { args[args.len() - 1].clone() } else { "" } })
+            for i: u64 in 3..(if has_rev { args.len() - 2 } else { args.len() - 1 }) { words.push(args[i].clone()) }
+            ctl_req_json("notes.write", CtlNoteWriteArgs { title: args[2].clone(), text: cli_join_from(words, 0, []), rev: if has_rev { args[args.len() - 1].clone() } else { "" }, overwrite })
         }
         "rename" => if args.len() == 4 { ctl_req_json("notes.rename", CtlNoteRenameArgs { title: args[2].clone(), new_title: args[3].clone() }) } else { return .Err(CTL_NOTES_USAGE) }
         "trash" => if args.len() == 3 || (args.len() == 4 && args[3] == "--confirm") { ctl_req_json("notes.trash", CtlNoteTrashArgs { title: args[2].clone(), confirm: args.len() == 4 }) } else { return .Err(CTL_NOTES_USAGE) }
         _ => return .Err(CTL_NOTES_USAGE)
     }
-    if req.len() > CTL_NOTES_REQUEST_MAX { return .Err("switchblade: the text is too long for one call (about 64 KB): append it in parts") }
+    if req.len() > CTL_NOTES_REQUEST_MAX { return .Err("switchblade: $CTL_NOTES_TOO_LONG") }
     .Ok(req)
 }

@@ -1,26 +1,26 @@
-/// The floating notes window: which note it shows, autosave, and where it was. The native window owns the
-/// text while it is open; every save goes through `note_write`, so a file changed elsewhere is kept.
+/// The floating notes window: which note it shows and where it was. The native window owns the text while
+/// it is open; app_notes_save.blood stores it.
 namespace switchblade
 
-/// The longest an edit stays unsaved, counted from the first change after a save.
-priv const NOTES_SAVE_DELAY_NS: u64 = 800_000_000
-priv const NOTES_RETRY_DELAY_NS: u64 = 5_000_000_000
 priv const NOTES_WINDOW_FILE: str = "notes-window.tsv"
-/// Text that no save could store when the app stopped.
-priv const NOTES_RESCUE_FILE: str = "notes-unsaved.md"
+priv const NOTES_HUD_MS: u64 = 4000
 priv const NOTES_DRAFT_TITLE: str = "New Note"
 
 /// A draft has no file until it holds text.
 @derive(Eq)
 pub enum NotesDoc {
     Draft
-    File { title: str, rev: u64 }
+    /// `shown` is the revision of the text as the window returned it right after the load, which can differ
+    /// from the file's `rev`. `bom` keeps a byte order mark that the window doesn't show.
+    File { title: str, rev: u64, shown: u64, bom: bool }
 }
 
 @derive(Eq, Copy)
 pub enum NotesEdit {
     Clean
     Due { at_ns: u64 }
+    /// A worker writes the text; no other save may start until it ends.
+    Saving
 }
 
 @derive(Eq)
@@ -33,11 +33,21 @@ pub enum NotesWindow {
 pub enum NotesTarget {
     Last
     New
-    Titled { title: str }
+    Titled { note: NoteRef }
+}
+
+/// What the window does once its text is stored.
+@derive(Eq)
+pub enum NotesStep {
+    Open { target: NotesTarget }
+    Close
 }
 
 pub struct NotesState {
     pub window: NotesWindow = NotesWindow.Hidden
+    pub next: Option<NotesStep> = .None
+    /// Control requests that wait for the running save.
+    pub held: Vec<NotesHeld> = []
     pub list: NotesIndex = NotesIndex {}
 }
 
@@ -72,161 +82,147 @@ priv fn notes_doc_title(doc: NotesDoc) -> str {
     match doc { NotesDoc.Draft => NOTES_DRAFT_TITLE, NotesDoc.File { title, .. } => title.clone() }
 }
 
+/// A toast in the launcher, or on the screen while the launcher is hidden.
+priv fn app_notes_say(mut st: LauncherState, host: HostHandle, msg: str, now_ns: u64) needs { Notify } {
+    app_notify_hud(mut st, host, msg, NOTES_HUD_MS, now_ns)
+}
+
 /// Command and hotkey: hide the window when it shows, or show the last note.
 priv fn app_notes_toggle(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if st.live.notes.window is NotesWindow.Open { .. } {
-        Notes.window_hide(host)
-        app_notes_close(mut st, host, now_ns)
-    } else {
-        app_notes_open(mut st, host, NotesTarget.Last, now_ns)
-    }
-}
-
-/// Show `target` in the window. The note already there is saved first, and stays when that fails.
-priv fn app_notes_open(mut st: LauncherState, host: HostHandle, target: NotesTarget, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    let folder = app_notes_folder(st) ?? return app_set_toast(mut st, "Notes are disabled in this preview", now_ns)
-    if !app_notes_save(mut st, host, now_ns) { return Notes.window_show(host) }
-    if notes_restore_rescued(st.home, folder) is .Err(f) { return app_set_toast(mut st, f.message(), now_ns) }
-    let memory = notes_window_memory(st.home)
-    let (doc, text) = match notes_load_target(folder, target, memory.title) {
-        .Ok(found) => found
-        .Err(f) => return app_set_toast(mut st, f.message(), now_ns)
-    }
-    if !Notes.window_load(host, NotesWindowDoc { title: notes_doc_title(doc), text, frame: memory.frame }) {
-        return app_set_toast(mut st, "The notes window is unavailable here", now_ns)
-    }
-    st.live.notes.window = NotesWindow.Open { folder, doc, edit: NotesEdit.Clean }
-    if st.visible { app_hide(mut st, host) }
-    Notes.window_show(host)
-}
-
-/// Turn text rescued at the last quit into a note again.
-priv fn notes_restore_rescued(home: str, folder: NoteFolder) -> Result<(), NoteFault> needs { Store, std.sys.Fs } {
-    let text = host_read_data_text(home, NOTES_RESCUE_FILE)
-    if text.len() == 0 { return .Ok(()) }
-    let _title = note_create(folder, "", text)?
-    if host_write_private_data(home, NOTES_RESCUE_FILE, "") { .Ok(()) } else { .Err(NoteFault.Disk { what: "clear the rescued note" }) }
-}
-
-/// The last save before the app stops. Text the notes folder refuses goes to the private data folder.
-priv fn app_notes_shutdown(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Notes, Store, std.sys.Fs } {
-    if !app_notes_save(mut st, host, now_ns) {
-        if Notes.window_text(host) is .Some(text) { let _ = host_write_private_data(st.home, NOTES_RESCUE_FILE, text) }
-        st.live.notes.window = NotesWindow.Hidden
+    if st.live.notes.window is NotesWindow.Hidden { return app_notes_open(mut st, host, NotesTarget.Last, now_ns) }
+    if st.live.notes.next is .Some(NotesStep.Close) {
+        st.live.notes.next = .None
+        return Notes.window_show(host)
     }
     Notes.window_hide(host)
     app_notes_close(mut st, host, now_ns)
 }
 
-/// The document for `target`: the last shown note, else the newest one, else a draft.
-priv fn notes_load_target(folder: NoteFolder, target: NotesTarget, last: str) -> Result<(NotesDoc, str), NoteFault> needs { std.sys.Fs } {
-    let title = match target {
-        NotesTarget.New => return .Ok((NotesDoc.Draft, ""))
-        NotesTarget.Titled { title } => title.clone()
+/// Show `target` in the window, after the note already there is stored. That note stays when it can't be.
+priv fn app_notes_open(mut st: LauncherState, host: HostHandle, target: NotesTarget, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if app_notes_folder(st) is .None { return app_notes_say(mut st, host, "Notes are disabled in this preview", now_ns) }
+    app_notes_request(mut st, host, NotesStep.Open { target: target.clone() }, now_ns)
+}
+
+/// Forget the note once its window is hidden and its text is stored. Otherwise the window comes back.
+priv fn app_notes_close(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    app_notes_request(mut st, host, NotesStep.Close, now_ns)
+}
+
+/// Do `step` now when the window holds nothing new, else right after a save.
+priv fn app_notes_request(mut st: LauncherState, host: HostHandle, step: NotesStep, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let .Open { folder, doc, edit } = st.live.notes.window.clone() else { return app_notes_perform(mut st, host, step, now_ns) }
+    if edit is NotesEdit.Saving {
+        st.live.notes.next = .Some(step.clone())
+    } else if notes_unsaved(host, folder, doc) is .Ok(.None) {
+        app_notes_perform(mut st, host, step, now_ns)
+    } else {
+        st.live.notes.next = .Some(step.clone())
+        st.live.notes.window = NotesWindow.Open { folder, doc, edit: NotesEdit.Due { at_ns: now_ns } }
+    }
+}
+
+priv fn app_notes_perform(mut st: LauncherState, host: HostHandle, step: NotesStep, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    st.live.notes.next = .None
+    match step {
+        NotesStep.Open { target } => app_notes_show(mut st, host, target, now_ns)
+        NotesStep.Close => {
+            app_notes_remember(st, host)
+            st.live.notes.window = NotesWindow.Hidden
+        }
+    }
+}
+
+priv fn app_notes_remember(st: LauncherState, host: HostHandle) needs { Notes, Store } {
+    let .Open { doc, .. } = st.live.notes.window else { return () }
+    let title = match doc { NotesDoc.Draft => "", NotesDoc.File { title, .. } => title.clone() }
+    notes_window_remember(st.home, NotesWindowMemory { frame: Notes.window_frame(host), title })
+}
+
+priv fn app_notes_show(mut st: LauncherState, host: HostHandle, target: NotesTarget, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let folder = app_notes_folder(st) ?? return ()
+    if notes_restore_rescued(st.home, folder) is .Err(f) { return app_notes_say(mut st, host, f.message(), now_ns) }
+    let memory = notes_window_memory(st.home)
+    let found = match notes_load_target(folder, target, memory.title) {
+        .Ok(found) => found
+        .Err(f) => return app_notes_say(mut st, host, f.message(), now_ns)
+    }
+    let doc = notes_window_put(host, found, memory.frame) ?? return app_notes_say(mut st, host, "The notes window is unavailable here", now_ns)
+    st.live.notes.window = NotesWindow.Open { folder, doc, edit: NotesEdit.Clean }
+    if st.visible { app_hide(mut st, host) }
+    Notes.window_show(host)
+}
+
+/// A note to show; None is an empty draft.
+priv struct NotesFound { title: str, note: NoteText }
+
+/// Put `found` in the native window and return the document to compare later text with.
+priv fn notes_window_put(host: HostHandle, found: Option<NotesFound>, frame: str) -> Option<NotesDoc> needs { Notes } {
+    let .Some(f) = found else {
+        return if Notes.window_load(host, NotesWindowDoc { title: NOTES_DRAFT_TITLE, text: "", frame: frame.clone() }) { .Some(NotesDoc.Draft) } else { .None }
+    }
+    let bom = f.note.text.starts_with(NOTES_BOM)
+    let text = if bom { f.note.text[NOTES_BOM.len()..f.note.text.len()].clone() } else { f.note.text.clone() }
+    if !Notes.window_load(host, NotesWindowDoc { title: f.title.clone(), text, frame: frame.clone() }) { return .None }
+    let shown = Notes.window_text(host) ?? return .None
+    .Some(NotesDoc.File { title: f.title.clone(), rev: f.note.rev, shown: note_rev(shown), bom })
+}
+
+/// The document for `target`: the last shown note, else the newest one that opens, else a draft.
+priv fn notes_load_target(folder: NoteFolder, target: NotesTarget, last: str) -> Result<Option<NotesFound>, NoteFault> needs { std.sys.Fs } {
+    match target {
+        NotesTarget.New => .Ok(.None)
+        NotesTarget.Titled { note } => {
+            if note.folder != folder { return .Err(NoteFault.Missing { title: note.title.clone() }) }
+            .Ok(.Some(NotesFound { title: note.title.clone(), note: note_read(folder, note.title)? }))
+        }
         NotesTarget.Last => {
             if last.len() > 0 {
-                if note_read(folder, last) is .Ok(note) { return .Ok((NotesDoc.File { title: last.clone(), rev: note.rev }, note.text)) }
+                if note_read(folder, last) is .Ok(note) { return .Ok(.Some(NotesFound { title: last.clone(), note: note.clone() })) }
             }
-            let all = note_list(folder)?.notes
-            if all.len() == 0 { return .Ok((NotesDoc.Draft, "")) }
-            all[0].title.clone()
-        }
-    }
-    let note = note_read(folder, title)?
-    .Ok((NotesDoc.File { title, rev: note.rev }, note.text))
-}
-
-/// The native window reported a change; save soon, but never later than the delay from the first one.
-priv fn app_notes_edited(mut st: LauncherState, now_ns: u64) {
-    if st.live.notes.window is NotesWindow.Open { folder, doc, edit } {
-        if edit is NotesEdit.Clean {
-            st.live.notes.window = NotesWindow.Open { folder: folder.clone(), doc: doc.clone(), edit: NotesEdit.Due { at_ns: now_ns + NOTES_SAVE_DELAY_NS } }
-        }
-    }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn notes_save_due_ns(w: NotesWindow) -> Option<u64> {
-    if w is NotesWindow.Open { edit: NotesEdit.Due { at_ns }, .. } { .Some(at_ns) } else { .None }
-}
-
-priv fn app_notes_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Notes, std.sys.Fs } {
-    if notes_save_due_ns(st.live.notes.window) is .Some(due) {
-        if now_ns >= due { let _ = app_notes_save(mut st, host, now_ns) }
-    }
-}
-
-/// Write the window's text if it differs from what the file held. False keeps the text in the window, says
-/// so in its title, and tries again later.
-priv fn app_notes_save(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bool needs { Notes, std.sys.Fs } {
-    let (folder, doc) = match st.live.notes.window {
-        NotesWindow.Hidden => return true
-        NotesWindow.Open { folder, doc, .. } => (folder.clone(), doc.clone())
-    }
-    let saved: Result<NotesDoc, NoteFault> = match Notes.window_text(host) {
-        .Some(text) => notes_save_doc(folder, doc, text)
-        .None => .Err(NoteFault.Disk { what: "read the window" })
-    }
-    match saved {
-        .Ok(next) => {
-            if next != doc { NotesIndex.mark_stale(mut st.live.notes.list) }
-            Notes.window_title(host, notes_doc_title(next))
-            st.live.notes.window = NotesWindow.Open { folder, doc: next, edit: NotesEdit.Clean }
-            true
-        }
-        .Err(f) => {
-            Notes.window_title(host, "${notes_doc_title(doc)} (not saved: ${f.message()})")
-            st.live.notes.window = NotesWindow.Open { folder, doc, edit: NotesEdit.Due { at_ns: now_ns + NOTES_RETRY_DELAY_NS } }
-            false
-        }
-    }
-}
-
-priv fn notes_save_doc(folder: NoteFolder, doc: NotesDoc, text: str) -> Result<NotesDoc, NoteFault> needs { std.sys.Fs } {
-    match doc {
-        NotesDoc.Draft => {
-            if std.text.trim(text).len() == 0 { return .Ok(NotesDoc.Draft) }
-            .Ok(NotesDoc.File { title: note_create(folder, "", text)?, rev: note_rev(text) })
-        }
-        NotesDoc.File { title, rev } => {
-            if note_rev(text) == rev { return .Ok(doc.clone()) }
-            match note_write(folder, title, text, NoteBase.Rev { rev })? {
-                NoteSaved.Saved { rev: now } => .Ok(NotesDoc.File { title: title.clone(), rev: now })
-                NoteSaved.KeptBoth { title: kept, rev: now } => .Ok(NotesDoc.File { title: kept, rev: now })
+            for n in note_list(folder)?.notes {
+                if note_read(folder, n.title) is .Ok(note) { return .Ok(.Some(NotesFound { title: n.title.clone(), note: note.clone() })) }
             }
+            .Ok(.None)
         }
     }
 }
 
-/// Save and forget the note once its window is hidden. When the save fails the window comes back.
-priv fn app_notes_close(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Notes, Store, std.sys.Fs } {
-    if !app_notes_save(mut st, host, now_ns) { return Notes.window_show(host) }
-    if st.live.notes.window is NotesWindow.Open { doc, .. } {
-        let title = match doc { NotesDoc.Draft => "", NotesDoc.File { title, .. } => title.clone() }
-        notes_window_remember(st.home, NotesWindowMemory { frame: Notes.window_frame(host), title })
+/// The window took the keyboard: show the file's newer text when nothing was typed since the last save.
+priv fn app_notes_focused(mut st: LauncherState, host: HostHandle) needs { Notes, std.sys.Fs } {
+    let .Open { folder, doc, edit } = st.live.notes.window.clone() else { return () }
+    let .File { title, rev, .. } = doc else { return () }
+    if !(edit is NotesEdit.Clean) || !(notes_unsaved(host, folder, doc) is .Ok(.None)) { return () }
+    let .Ok(note) = note_read(folder, title) else { return () }
+    if note.rev == rev { return () }
+    if notes_window_put(host, .Some(NotesFound { title: title.clone(), note: note.clone() }), "") is .Some(next) {
+        st.live.notes.window = NotesWindow.Open { folder, doc: next, edit: NotesEdit.Clean }
+        NotesIndex.mark_stale(mut st.live.notes.list)
     }
-    st.live.notes.window = NotesWindow.Hidden
 }
 
-/// After a note changed outside the window: show its new title and text, or hide the window when the note
-/// is gone. The caller saved the window's own text first.
-priv fn app_notes_window_follow(mut st: LauncherState, host: HostHandle, renamed: Option<(str, str)>) needs { Notes, std.sys.Fs } {
-    let NotesWindow.Open { folder, doc: NotesDoc.File { title: shown, rev }, .. } = st.live.notes.window.clone() else { return () }
+/// After a note of `changed` changed outside the window: show its new title and text, or hide the window
+/// when the note is gone. The caller stored the window's own text first.
+priv fn app_notes_window_follow(mut st: LauncherState, host: HostHandle, changed: NoteFolder, renamed: Option<(str, str)>) needs { Notes, std.sys.Fs } {
+    let .Open { folder, doc: NotesDoc.File { title: shown_title, rev, shown, bom }, .. } = st.live.notes.window.clone() else { return () }
+    if folder != changed { return () }
     let title = match renamed {
-        .Some((from, to)) => if from == shown { to.clone() } else { shown.clone() }
-        .None => shown.clone()
+        .Some((from, to)) => if from == shown_title { to.clone() } else { shown_title.clone() }
+        .None => shown_title.clone()
     }
     match note_read(folder, title) {
         .Ok(note) => {
-            if note.rev != rev {
-                let _loaded = Notes.window_load(host, NotesWindowDoc { title: title.clone(), text: note.text, frame: "" })
-            } else if title != shown {
-                Notes.window_title(host, title)
+            let next = if note.rev != rev {
+                notes_window_put(host, .Some(NotesFound { title: title.clone(), note: note.clone() }), "") ?? return ()
+            } else {
+                if title != shown_title { Notes.window_title(host, title) }
+                NotesDoc.File { title, rev, shown, bom }
             }
-            st.live.notes.window = NotesWindow.Open { folder, doc: NotesDoc.File { title, rev: note.rev }, edit: NotesEdit.Clean }
+            st.live.notes.window = NotesWindow.Open { folder, doc: next, edit: NotesEdit.Clean }
         }
         .Err(f) => if f is NoteFault.Missing { .. } {
             Notes.window_hide(host)
+            st.live.notes.next = .None
             st.live.notes.window = NotesWindow.Hidden
         }
     }

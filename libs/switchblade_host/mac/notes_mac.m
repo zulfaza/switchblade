@@ -96,6 +96,7 @@ int64_t switchblade_mac_notes_pick_folder(uint64_t host, uint8_t *buf, uint64_t 
     _panel.releasedWhenClosed = NO;
     _panel.floatingPanel = YES;
     _panel.hidesOnDeactivate = NO;
+    _panel.canHide = NO;
     _panel.level = NSFloatingWindowLevel;
     _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
     _panel.minSize = NSMakeSize(240, 160);
@@ -127,13 +128,13 @@ int64_t switchblade_mac_notes_pick_folder(uint64_t host, uint8_t *buf, uint64_t 
 }
 
 - (BOOL)textView:(NSTextView *)view shouldChangeTextInRange:(NSRange)range replacementString:(NSString *)added {
-    if (added.length <= range.length) return YES;
+    if (!added) return YES;
     const NSUInteger units = view.string.length - range.length + added.length;
     if (units * 3u <= NOTES_TEXT_MAX_BYTES) return YES;
-    const NSUInteger bytes = [view.string lengthOfBytesUsingEncoding:NSUTF8StringEncoding]
-        - [[view.string substringWithRange:range] lengthOfBytesUsingEncoding:NSUTF8StringEncoding]
-        + [added lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-    if (bytes <= NOTES_TEXT_MAX_BYTES) return YES;
+    const NSUInteger before = [view.string lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    const NSUInteger cut = [[view.string substringWithRange:range] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    const NSUInteger put = [added lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (put <= cut || before - cut + put <= NOTES_TEXT_MAX_BYTES) return YES;
     NSBeep();
     return NO;
 }
@@ -143,6 +144,11 @@ int64_t switchblade_mac_notes_pick_folder(uint64_t host, uint8_t *buf, uint64_t 
     if (command != @selector(cancelOperation:)) return NO;
     [self.panel performClose:self];
     return YES;
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)note {
+    (void)note;
+    desktop_post_menu(desktop_current(), SWITCHBLADE_MENU_NOTES_FOCUSED, 0);
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
@@ -231,8 +237,8 @@ int64_t switchblade_mac_notes_window_text(uint64_t host, uint8_t *buf, uint64_t 
     if (!notes_desktop(host) || !g_notes || !buf) return -1;
     @autoreleasepool {
         NSData *data = [g_notes.text.string dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
-        if (!data || data.length > cap) return -1;
-        memcpy(buf, data.bytes, data.length);
+        if (!data) return -1;
+        if (data.length <= cap) memcpy(buf, data.bytes, data.length);
         return (int64_t)data.length;
     }
 }
@@ -245,4 +251,10 @@ uint64_t switchblade_mac_notes_window_frame(uint64_t host, uint8_t *buf, uint64_
         memcpy(buf, data.bytes, data.length);
         return data.length;
     }
+}
+
+uint64_t switchblade_mac_notes_window_private(uint64_t host, uint64_t hidden) {
+    if (!notes_desktop(host) || !g_notes) return 0;
+    g_notes.panel.sharingType = hidden ? NSWindowSharingNone : NSWindowSharingReadOnly;
+    return 1;
 }

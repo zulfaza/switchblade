@@ -1,0 +1,135 @@
+/// Saved extension preferences and the native form that edits them (`ViewMode.Plugin` without an instance).
+namespace switchblade
+
+/// Where the launcher goes after the form saves.
+@derive(Eq)
+pub enum PluginPrefsNext {
+    Root,
+    /// Back to the row `key` in Settings › Extensions.
+    Settings { key: str },
+    /// Run the command that waits for its preferences.
+    Launch { uri: str, arg: str },
+}
+
+/// The preferences form that `PluginState.view` shows while no plugin instance runs.
+pub struct PluginPrefsForm {
+    pub prefs: Vec<ExtPrefSpec>
+    pub next: PluginPrefsNext
+}
+
+/// Non-secret preferences file path inside `host_data_dir(home)`.
+priv fn plugin_prefs_path(home: str, slug: str) -> str {
+    if home.len() == 0 || !ext_slug_valid(slug) { "" } else { host_data_path(home, "plugin-$slug.prefs") }
+}
+
+/// Load only the files that `prefs` needs.
+priv fn plugin_load_prefs(home: str, slug: str, prefs: Vec<ExtPrefSpec>) -> ExtPrefStore needs { Store } {
+    let secret = prefs.any(|p: ExtPrefSpec| -> bool { p.kind is .Password { .. } })
+    let plain = prefs.any(|p: ExtPrefSpec| -> bool { !(p.kind is .Password { .. }) })
+    let store = ExtPrefStore.new()
+    if plain { store.plain = plugin_load_kv(plugin_prefs_path(home, slug)) }
+    if secret { store.secret = plugin_load_kv(plugin_secrets_path(home, slug)) }
+    store
+}
+
+/// Why the saved preferences cannot be used, or `.None` when both files loaded.
+priv fn plugin_prefs_problem(store: ExtPrefStore) -> Option<str> {
+    if store.plain.is_corrupt() || store.secret.is_corrupt() { .Some("The saved preferences could not be read") } else { .None }
+}
+
+priv fn plugin_commit_prefs(path: str, ops: Vec<plugin.StoreOp>) -> Result<(), str> needs { Store } {
+    if ops.len() == 0 { return .Ok(()) }
+    if path.len() == 0 { return .Err("Preferences are not saved in demo") }
+    let kv = plugin_load_kv(path)
+    match kv.commit(ops, .None) {
+        .Err(e) => .Err(e.detail.clone())
+        .Ok(_) => if Store.write_private(path, kv.encode_text()) { .Ok(()) } else { .Err("Couldn't save the preferences") }
+    }
+}
+
+/// Apply `changes` to the 0600 files of `slug`.
+priv fn plugin_save_prefs(home: str, slug: str, changes: Vec<ExtPrefChange>) -> Result<(), str> needs { Store } {
+    let plain: Vec<plugin.StoreOp> = []
+    let secret: Vec<plugin.StoreOp> = []
+    for c in changes {
+        let value: Option<Vec<u8>> = match c.value {
+            .Some(v) => .Some(std.bytes.of_str(v))
+            .None => .None
+        }
+        let op = plugin.StoreOp { key: ext_pref_key(c.pref), value }
+        if c.pref.kind is .Password { .. } { secret.push(op) } else { plain.push(op) }
+    }
+    match plugin_commit_prefs(plugin_secrets_path(home, slug), secret) {
+        .Err(problem) => .Err(problem)
+        .Ok(_) => plugin_commit_prefs(plugin_prefs_path(home, slug), plain)
+    }
+}
+
+priv fn plugin_pref_field(p: ExtPrefSpec, store: ExtPrefStore, error: str) -> plugin.FormField {
+    let id = p.name.clone()
+    let label = p.title.clone()
+    let value = store.value(p) ?? ""
+    match p.kind {
+        .Text { placeholder, .. } => .Text { id, label, placeholder: placeholder.clone(), value, error: error.clone() }
+        .Password { placeholder } => .Secret {
+            id, label, error: error.clone(),
+            placeholder: if value.len() > 0 { "Saved. Type to replace it" } else { placeholder.clone() },
+        }
+        .Checkbox { .. } => .Checkbox { id, label, value: value == "true", error: error.clone() }
+        .Dropdown { options, .. } => .Dropdown {
+            id, label, value, error: error.clone(),
+            options: [plugin.ChoiceOption { value: o.value.clone(), label: o.label.clone() } for o in options],
+        }
+    }
+}
+
+/// Build the form. `errors` holds `(preference name, message)` pairs.
+priv fn plugin_prefs_view(form: PluginPrefsForm, title: str, store: ExtPrefStore, errors: Vec<(str, str)>) -> plugin.FormView {
+    let fields: Vec<plugin.FormField> = []
+    for p in form.prefs {
+        let error: str = for e in errors { if e.0 == p.name { break e.1.clone() } } else { "" }
+        fields.push(plugin_pref_field(p, store, error))
+    }
+    let runs = form.next is .Launch { .. }
+    plugin.FormView {
+        title: if runs { "Set Up $title" } else { "$title Preferences" },
+        submit_label: if runs { "Save & Run" } else { "Save" },
+        fields,
+        error: plugin_prefs_problem(store) ?? "",
+    }
+}
+
+/// What the user entered for `p` in the open form.
+priv fn plugin_prefs_typed(ps: PluginState, p: ExtPrefSpec) -> str {
+    if p.kind is .Password { .. } { return plugin_form_get_secret(ps, p.name) }
+    match plugin_form_get_value(ps, p.name) {
+        .Some(.Text(s)) | .Some(.Choice(s)) => s
+        .Some(.Bool(b)) => if b { "true" } else { "false" }
+        .None => ""
+    }
+}
+
+/// Check the open form: the changes to save, or the `(preference name, message)` pairs to show.
+priv fn plugin_prefs_collect(ps: PluginState, prefs: Vec<ExtPrefSpec>, store: ExtPrefStore) -> Result<Vec<ExtPrefChange>, Vec<(str, str)>> {
+    let changes: Vec<ExtPrefChange> = []
+    let errors: Vec<(str, str)> = []
+    for p in prefs {
+        let raw = plugin_prefs_typed(ps, p)
+        let keeps_password = p.kind is .Password { .. } && raw.len() == 0
+        if keeps_password && (!p.required || store.value(p) is .Some) { continue }
+        match ext_pref_parse(p, raw) {
+            .Ok(v) => changes.push(ext_pref_change(p, v))
+            .Err(reason) => errors.push((p.name.clone(), reason))
+        }
+    }
+    if errors.len() > 0 { .Err(errors) } else { .Ok(changes) }
+}
+
+/// Index of the first required preference without a value, or 0.
+priv fn plugin_prefs_first_open(prefs: Vec<ExtPrefSpec>, store: ExtPrefStore) -> u64 {
+    for i: u64 in 0..prefs.len() {
+        if prefs[i].required && store.value(prefs[i]) is .None { break i }
+    } else {
+        0
+    }
+}

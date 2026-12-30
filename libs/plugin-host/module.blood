@@ -1,0 +1,44 @@
+/// Compile step of the plugin host, kept apart from instances so that a host can cache its result.
+namespace plugin.host
+
+priv const MIN_MEMORY_MB: u32 = 16
+priv const MAX_MEMORY_MB: u32 = 64
+priv const PAGES_PER_MB: u32 = 16
+
+priv fn make_engine_config(memory_mb: u32, config: Config) -> bwasm.Config {
+    let clamped_mb: u32 = std.num.clamp(memory_mb, MIN_MEMORY_MB, MAX_MEMORY_MB)
+    let engine_config = bwasm.Config.default()
+    engine_config.fuel_metering = true
+    engine_config.enable_threaded_dispatch = false
+    engine_config.max_memory_pages = clamped_mb * PAGES_PER_MB
+    engine_config.max_call_depth = config.max_call_depth
+    engine_config.max_table_elements = config.max_table_elements
+    engine_config
+}
+
+/// Validate and compile a WebAssembly module under the plugin host's memory and fuel limits
+/// without instantiating it or executing guest code.
+pub fn validate_wasm(wasm_bytes: [u8], memory_mb: u32) -> Result<(), str> {
+    match CompiledModule.compile(wasm_bytes, memory_mb, Config {}) {
+        .Ok(_) => .Ok(()),
+        .Err(reason) => .Err(reason),
+    }
+}
+
+/// A validated module that many instances can start from without another compile.
+pub struct CompiledModule {
+    priv module: bwasm.Module
+}
+
+/// Validate and compile `wasm_bytes` under the plugin host's memory and call limits.
+pub fn CompiledModule.compile(wasm_bytes: [u8], memory_mb: u32, config: Config) -> Result<CompiledModule, str> {
+    if wasm_bytes.len() < 8
+        || wasm_bytes[0] != 0x00 || wasm_bytes[1] != 0x61 || wasm_bytes[2] != 0x73 || wasm_bytes[3] != 0x6d
+        || wasm_bytes[4] != 0x01 || wasm_bytes[5] != 0x00 || wasm_bytes[6] != 0x00 || wasm_bytes[7] != 0x00 {
+        return .Err("invalid WebAssembly header (expected \\0asm version 1)")
+    }
+    let module: bwasm.Module = try { bwasm.compile_with(wasm_bytes, make_engine_config(memory_mb, config))? } catch {
+        error => return .Err(bwasm.wasm_error_message(error)),
+    }
+    .Ok(CompiledModule { module: move module })
+}
