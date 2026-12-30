@@ -1,0 +1,173 @@
+/// How often and when each snippet was used, and the Snippets view's groups built from it: pinned
+/// snippets, then the time of the last use, then disabled snippets. The counts stay on this machine in
+/// `snippet-usage.tsv`, apart from the synced `snippets.tsv`.
+namespace switchblade
+
+priv const SNIPPET_USAGE_HEADER: str = "SWITCHBLADE_SNIPPET_USAGE_V1"
+
+@derive(Eq)
+pub struct SnippetUse {
+    pub key: str
+    pub count: u64
+    pub last_s: i64
+}
+
+pub struct SnippetUsage {
+    pub items: Vec<SnippetUse> = []
+}
+
+pub fn SnippetUsage.find(u: SnippetUsage, key: str) -> Option<SnippetUse> {
+    for use_of in u.items { if use_of.key == key { break .Some(use_of.clone()) } } else { Option<SnippetUse>.None }
+}
+
+pub fn SnippetUsage.record(mut u: SnippetUsage, key: str, now_s: i64) {
+    for i: u64 in 0..u.items.len() {
+        if u.items[i].key == key {
+            u.items[i].count = u.items[i].count + 1
+            u.items[i].last_s = now_s
+            return ()
+        }
+    }
+    u.items.push(SnippetUse { key: key.clone(), count: 1, last_s: now_s })
+}
+
+/// Follow a snippet whose key changed. False when it was never used.
+pub fn SnippetUsage.rename(mut u: SnippetUsage, from: str, to: str) -> bool {
+    let moved = SnippetUsage.find(u, from) ?? return false
+    u.items.retain(|x: SnippetUse| -> bool { x.key != from && x.key != to })
+    u.items.push(SnippetUse { key: to.clone(), count: moved.count, last_s: moved.last_s })
+    true
+}
+
+/// False when it was never used.
+pub fn SnippetUsage.forget(mut u: SnippetUsage, key: str) -> bool {
+    let before = u.items.len()
+    u.items.retain(|x: SnippetUse| -> bool { x.key != key })
+    u.items.len() < before
+}
+
+/// The header, then one `key\tcount\tlast use in epoch seconds` line per used snippet.
+pub fn SnippetUsage.encode_tsv(u: SnippetUsage) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + u.items.len() * 40)
+    buf.push_str("$SNIPPET_USAGE_HEADER\n")
+    for x in u.items {
+        tsv_push_escaped(mut buf, x.key)
+        buf.push_str("\t${x.count}\t${x.last_s}\n")
+    }
+    bytes_into_str(buf)
+}
+
+pub fn SnippetUsage.decode_tsv(raw: str) -> SnippetUsage {
+    let u = SnippetUsage {}
+    for part in std.text.split(raw, "\n") {
+        let fields = std.text.split(strip_cr(part), "\t")
+        if fields.len() != 3 { continue }
+        let count = std.num.parse_u64(fields[1]) ?? continue
+        let last = std.num.parse_u64(fields[2]) ?? continue
+        if count > 0 { u.items.push(SnippetUse { key: tsv_unescape(fields[0]), count, last_s: last.to_i64() }) }
+    }
+    u
+}
+
+/// The groups of the Snippets view, in the order they show.
+@derive(Eq, Copy)
+pub enum SnippetGroup { Pinned, Today, Yesterday, ThisWeek, ThisMonth, Older, NeverUsed, Disabled }
+
+priv const SNIPPET_GROUPS: [SnippetGroup; 8] = [
+    SnippetGroup.Pinned, SnippetGroup.Today, SnippetGroup.Yesterday, SnippetGroup.ThisWeek,
+    SnippetGroup.ThisMonth, SnippetGroup.Older, SnippetGroup.NeverUsed, SnippetGroup.Disabled,
+]
+
+pub fn SnippetGroup.title(g: SnippetGroup) -> str {
+    match g {
+        SnippetGroup.Pinned => "Pinned",
+        SnippetGroup.Today => "Today",
+        SnippetGroup.Yesterday => "Yesterday",
+        SnippetGroup.ThisWeek => "This Week",
+        SnippetGroup.ThisMonth => "This Month",
+        SnippetGroup.Older => "Older",
+        SnippetGroup.NeverUsed => "Never Used",
+        SnippetGroup.Disabled => "Disabled",
+    }
+}
+
+/// The local time the groups are relative to.
+@derive(Copy)
+pub struct SnippetClock {
+    pub now_s: i64
+    pub tz_offset_s: i64
+}
+
+/// The group of a last use: weeks start on Monday, and a month is a calendar month.
+pub fn SnippetGroup.from_last_use(last_s: i64, clock: SnippetClock) -> SnippetGroup {
+    let today = sched_local_day(clock.now_s, clock.tz_offset_s)
+    let day = sched_local_day(last_s, clock.tz_offset_s)
+    let monday = today - ((weekday_index(today) + 6) % 7).to_i64()
+    let (y, m, _) = civil_from_days(today)
+    if day >= today {
+        SnippetGroup.Today
+    } else if day == today - 1 {
+        SnippetGroup.Yesterday
+    } else if day >= monday {
+        SnippetGroup.ThisWeek
+    } else if day >= days_from_civil(y, m, 1) {
+        SnippetGroup.ThisMonth
+    } else {
+        SnippetGroup.Older
+    }
+}
+
+/// The rows of the Snippets view, with a titled section per group when they are grouped.
+pub struct SnippetListing {
+    pub indices: Vec<u64> = []
+    pub sections: Vec<ListSection> = []
+}
+
+/// The snippets that match `query`. Without search text they are grouped, the last used first in each
+/// group; a list that nobody has used, pinned or disabled anything in stays one flat run.
+pub fn SnippetStore.browse(st: SnippetStore, usage: SnippetUsage, query: str, clock: SnippetClock) -> SnippetListing {
+    let found = SnippetStore.filter(st, query)
+    if snippet_split_query(st, query).text.len() > 0 { return SnippetListing { indices: found } }
+    let placed: Vec<(u64, SnippetGroup, i64)> = []
+    for i in found {
+        let s = st.items[i]
+        let used = SnippetUsage.find(usage, snippet_key(s))
+        let last: i64 = if used is .Some(u) { u.last_s } else { 0 }
+        let group = if !s.meta.enabled { SnippetGroup.Disabled }
+            else if s.meta.pinned { SnippetGroup.Pinned }
+            else if used is .Some { SnippetGroup.from_last_use(last, clock) }
+            else { SnippetGroup.NeverUsed }
+        placed.push((i, group, last))
+    }
+    let out = SnippetListing {}
+    for group in SNIPPET_GROUPS {
+        let rows: Vec<(u64, i64)> = []
+        for p in placed {
+            if p.1 == group { rows.insert_top_k(move (p.0, if group is SnippetGroup.Pinned | SnippetGroup.Disabled { 0 } else { p.2 }), placed.len(), |a: (u64, i64), b: (u64, i64)| -> bool { a.1 > b.1 }) }
+        }
+        if rows.len() == 0 { continue }
+        out.sections.push(ListSection { start_row: out.indices.len(), title: group.title() })
+        for r in rows { out.indices.push(r.0) }
+    }
+    if out.sections.len() == 1 && out.sections[0].title == SnippetGroup.NeverUsed.title() { out.sections = [] }
+    out
+}
+
+/// "3 times, last today", or "Never" for a snippet nobody has used.
+priv fn snippet_use_label(used: Option<SnippetUse>, clock: SnippetClock) -> str {
+    let u = used ?? return "Never"
+    let times = if u.count == 1 { "Once" } else { "${u.count} times" }
+    let when = match SnippetGroup.from_last_use(u.last_s, clock) {
+        SnippetGroup.Today => "today"
+        SnippetGroup.Yesterday => "yesterday"
+        _ => dt_ymd(sched_local_day(u.last_s, clock.tz_offset_s))
+    }
+    if u.count == 1 { "$times, $when" } else { "$times, last $when" }
+}
+
+/// The snippet that a typed keyword matched.
+priv fn snippet_typed(store: SnippetStore, typed: SnippetTyped) -> Option<Snippet> {
+    for s in store.items {
+        if s.meta.enabled && mig_trim_ws(s.keyword) == typed.keyword && SnippetStore.template(store, s) == typed.template { break .Some(s.clone()) }
+    } else { Option<Snippet>.None }
+}

@@ -96,6 +96,8 @@ install -Dm644 "$icon_src" "$root/usr/$icon_512_2x"
 install -Dm644 "$repo_root/LICENSE" "$root/usr/$copyright"
 printf '\nWebAssembly runtime\n\n' >> "$root/usr/$copyright"
 cat "$repo_root/libs/bwasm/LICENSE" >> "$root/usr/$copyright"
+printf '\nEmoji keywords (Unicode CLDR)\n\n' >> "$root/usr/$copyright"
+cat "$repo_root/src/emoji/UNICODE-LICENSE" >> "$root/usr/$copyright"
 mkdir -p "$root/usr/share/applications"
 cat > "$root/usr/$desktop" <<'EOF'
 [Desktop Entry]
