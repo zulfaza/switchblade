@@ -1,0 +1,226 @@
+/// Regression tests for inline IME preedit in the shared search bar and native cursor anchoring (#153).
+namespace switchblade
+
+priv fn ime_preedit_at(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    text: str,
+    sel_s: u64,
+    sel_e: u64,
+    t_ns: u64,
+) needs { AppServices, OnbPanelSpyControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    OnbPanelSpyControl.set_ime_preedit(text)
+    app_dispatch_event(mut st, mut vs, host, ui.HostEvent {
+        kind: ui.EV_PREEDIT,
+        mods: text.len().to_u32(),
+        a: sel_s.to_i32(),
+        b: sel_e.to_i32(),
+        ..host_event_zero()
+    }, t_ns)
+}
+
+priv fn ime_has_quad(vs: LauncherViewState, want: ui.Rect) -> bool {
+    for q in vs.buffers.quads {
+        if vt_rect(q.rect) == want { return true }
+    }
+    false
+}
+
+test "Root IME preedit stays out of st.query, updates preview, and clears on empty preedit or commit" {
+    provide { std.sys.Host, OnbPanelSpyStore, AppTest } {
+        provide { OnbPanelSpy } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            st.headless = false
+            st.visible = true
+
+            // Chinese Pinyin composition on an empty Root query.
+            ime_preedit_at(mut st, mut vs, host, "nihao", 5, 5, 100)
+            assert st.query == ""
+            assert st.input.preedit.marked == "nihao"
+            assert st.input.preedit.preview == "nihao"
+            assert st.input.preedit.cursor == 5
+            assert st.dirty
+
+            // Empty preedit cancels cleanly without touching st.query.
+            ime_preedit_at(mut st, mut vs, host, "", 0, 0, 200)
+            assert st.query == "" && st.input.preedit.marked == ""
+
+            // Commit clears preedit and inserts the composed UTF-8 text.
+            ime_preedit_at(mut st, mut vs, host, "nihao", 5, 5, 300)
+            ime_dispatch_commit(mut st, mut vs, host, "你好", true, 400)
+            assert st.query == "你好" && st.input.preedit.marked == ""
+
+            // Vietnamese Simple Telex composing over a trailing selection without mutating st.query.
+            app_set_query_plain(mut st, "go old")
+            st.input.query_anchor = 3
+            st.input.query_cursor = 6
+            ime_preedit_at(mut st, mut vs, host, "việ", 5, 5, 500)
+            assert st.query == "go old"
+            assert st.input.preedit.preview == "go việ"
+            assert st.input.preedit.cursor == 5
+            // Mid-preedit caret offset stays clamped to a UTF-8 boundary.
+            ime_preedit_at(mut st, mut vs, host, "việ", 3, 3, 550)
+            assert st.input.preedit.cursor == 2
+            ime_dispatch_commit(mut st, mut vs, host, "việt", true, 600)
+            assert st.query == "go việt" && st.input.preedit.marked == ""
+        }
+    }
+}
+
+test "Root IME preedit clears on Escape, hide, mode switch, query reset, blur, and overlay open" {
+    provide { std.sys.Host, OnbPanelSpyStore, AppTest } {
+        provide { OnbPanelSpy } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            st.headless = false
+            st.visible = true
+            app_set_query_plain(mut st, "abc")
+
+            // Stray Backspace / Down / Return while composing do not mutate query or selection.
+            ime_preedit_at(mut st, mut vs, host, "ni", 2, 2, 100)
+            let sel_before = st.selected
+            app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 110)
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 120)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 130)
+            assert st.query == "abc" && st.selected == sel_before && st.input.preedit.marked == "ni"
+
+            // Escape falling through discards preedit without clearing st.query or hiding the panel.
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 140)
+            assert st.visible && st.query == "abc" && st.input.preedit.marked == ""
+
+            // Mode switch discards preedit.
+            ime_preedit_at(mut st, mut vs, host, "ni", 2, 2, 200)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+            assert st.input.preedit.marked == ""
+
+            // Secondary mode sharing the search bar also accepts preedit; query reset clears it.
+            ime_preedit_at(mut st, mut vs, host, "hao", 3, 3, 250)
+            assert st.input.preedit.marked == "hao"
+            app_set_query_plain(mut st, "")
+            assert st.input.preedit.marked == ""
+
+            // Hide clears preedit.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            ime_preedit_at(mut st, mut vs, host, "ni", 2, 2, 300)
+            app_hide(mut st, host)
+            assert st.input.preedit.marked == ""
+
+            // Blur clears preedit even when pin_dev keeps the panel visible.
+            st.visible = true
+            st.rt.pin_dev = true
+            ime_preedit_at(mut st, mut vs, host, "ni", 2, 2, 400)
+            app_apply_blur(mut st, host, false)
+            assert st.visible && st.input.preedit.marked == ""
+            st.rt.pin_dev = false
+
+            // Overlays and non-query targets (Actions, OpenWith, Settings sub-page) do not capture query preedit.
+            st.overlay.actions.open = true
+            ime_preedit_at(mut st, mut vs, host, "ni", 2, 2, 500)
+            assert st.input.preedit.marked == ""
+            st.overlay.actions.open = false
+
+            st.overlay.card = PanelCard.OpenWith { shown: 0 }
+            ime_preedit_at(mut st, mut vs, host, "ni", 2, 2, 550)
+            assert st.input.preedit.marked == ""
+            st.overlay.card = PanelCard.None
+
+            st.mode = ViewMode.Settings
+            sc_open(mut st, 0)
+            ime_preedit_at(mut st, mut vs, host, "ni", 2, 2, 600)
+            assert st.input.preedit.marked == ""
+        }
+    }
+}
+
+test "view_emit_search_input renders preedit, hides placeholder and ghost, and draws underline and caret" {
+    // Empty query with active preedit hides placeholder and draws underline + caret at end.
+    let vs = LauncherViewState.new()
+    vs.query_preedit = QueryPreedit {
+        marked: "nihao",
+        cursor: 5,
+        preview: "nihao",
+        preview_w: 50.0,
+        x0: 0.0,
+        x1: 50.0,
+        caret_x: 50.0,
+    }
+    view_emit_search_input(mut vs, "", 0.0, ROOT_SEARCH_PLACEHOLDER, SPINE_X, 400.0, SearchInputOptions { ghost: " ignored" }, vt_full())
+    assert vt_find_run(vs, ROOT_SEARCH_PLACEHOLDER) is .None
+    assert vt_find_run(vs, " ignored") is .None
+    assert vt_find_run(vs, "nihao") is .Some(_)
+    assert ime_has_quad(vs, ui.Rect { x: SPINE_X, y: 38.0, w: 50.0, h: 1.5 })
+    assert ime_has_quad(vs, ui.Rect { x: SPINE_X + 50.5, y: 16.5, w: 1.5, h: 23.0 })
+
+    // Mid-query preedit with mid-preedit caret suppresses sel_all highlight and anchors caret inside span.
+    let mid = LauncherViewState.new()
+    mid.query_preedit = QueryPreedit {
+        marked: "ni",
+        cursor: 1,
+        preview: "abnicd",
+        preview_w: 60.0,
+        x0: 20.0,
+        x1: 40.0,
+        caret_x: 30.0,
+    }
+    view_emit_search_input(mut mid, "abcd", 40.0, ROOT_SEARCH_PLACEHOLDER, SPINE_X, 400.0, SearchInputOptions { sel_all: true, ghost: "ef" }, vt_full())
+    assert vt_find_run(mid, "abnicd") is .Some(_)
+    assert vt_find_run(mid, "ef") is .None
+    assert mid.buffers.quads.len() == 2
+    assert ime_has_quad(mid, ui.Rect { x: SPINE_X + 20.0, y: 38.0, w: 20.0, h: 1.5 })
+    assert ime_has_quad(mid, ui.Rect { x: SPINE_X + 30.5, y: 16.5, w: 1.5, h: 23.0 })
+}
+
+test "app_ime_cursor_for stays active in Root and anchors at marked start with original UTF-16 range" {
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.query = "hi"
+    st.input.query_cursor = 2
+    st.input.query_anchor = 2
+    st.input.query_w = 20.0
+    st.input.query_caret_x = 20.0
+
+    let base = app_ime_cursor_for(st)
+    assert base.active == 1
+    assert base.x == SPINE_X + 20.0 && base.y == 16.0 && base.w == 1.5 && base.h == 24.0
+    assert base.sel_start == 2 && base.sel_end == 2
+
+    // During composition, rect stays anchored at x0 and UTF-16 offsets stay at st.query's range.
+    st.input.preedit = QueryPreedit {
+        marked: "nihao",
+        cursor: 5,
+        preview: "hinihao",
+        preview_w: 70.0,
+        x0: 20.0,
+        x1: 70.0,
+        caret_x: 70.0,
+    }
+    let composing = app_ime_cursor_for(st)
+    assert composing.active == 1
+    assert composing.x == SPINE_X + 20.0 && composing.y == 16.0 && composing.w == 1.5 && composing.h == 24.0
+    assert composing.sel_start == 2 && composing.sel_end == 2
+
+    // Secondary search-bar mode uses MODE_SEARCH_X.
+    st.mode = ViewMode.Clipboard
+    let clip = app_ime_cursor_for(st)
+    assert clip.active == 1 && clip.x == MODE_SEARCH_X + 20.0
+
+    // Long scrolled preedit clamps x inside the visible search bar.
+    st.mode = ViewMode.Root
+    st.input.preedit = QueryPreedit {
+        marked: "x",
+        cursor: 1,
+        preview: "x",
+        preview_w: 2000.0,
+        x0: 0.0,
+        x1: 2000.0,
+        caret_x: 2000.0,
+    }
+    let scrolled = app_ime_cursor_for(st)
+    assert scrolled.active == 1 && scrolled.x == SPINE_X
+}
