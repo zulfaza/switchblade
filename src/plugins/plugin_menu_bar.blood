@@ -1,0 +1,95 @@
+/// Menu bar items of plugin commands: bounded content, the text sent to the native item, and clicks.
+namespace switchblade
+
+priv const PLUGIN_MENU_BAR_MAX: u64 = 8
+priv const PLUGIN_MENU_BAR_TITLE_MAX: u64 = 60
+priv const PLUGIN_MENU_BAR_ITEM_MAX: u64 = 120
+priv const PLUGIN_MENU_BAR_REFRESH: u64 = 254
+priv const PLUGIN_MENU_BAR_HIDE: u64 = 255
+priv const PLUGIN_MENU_BAR_SYMBOL_MAX: u64 = 100
+priv const PLUGIN_MENU_BAR_ARG_MAX: u64 = 1024
+priv const PLUGIN_MENU_BAR_URL_MAX: u64 = 4096
+priv const PLUGIN_MENU_BAR_LAST_SLOT: u32 = 0x7fff
+
+/// One command that the user keeps in the menu bar, with what its last background run returned.
+pub struct PluginMenuBar {
+    pub uri_key: str
+    pub module: PluginModule
+    pub title: str
+    pub symbol: str
+    pub slot: u32
+    /// Counts the redraws, so that a click on a menu that is no longer current does nothing.
+    pub generation: u8
+    pub view: plugin.MenuBarView
+}
+
+/// What a click on a native menu row asks for.
+@derive(Eq)
+priv enum PluginMenuBarPick {
+    Refresh { uri_key: str },
+    Hide { uri_key: str },
+    Launch { uri_key: str, arg: str },
+    OpenUrl { url: str },
+}
+
+priv fn plugin_menu_bar_cut(s: str, max: u64) -> str {
+    if s.len() <= max { s.clone() } else { "${s[0..utf8_floor(s, max)]}…" }
+}
+
+/// Keep a target only when its texts are in their limits and the extension may open its URL.
+priv fn plugin_menu_bar_target(target: plugin.MenuBarTarget, grants: plugin.Grants) -> plugin.MenuBarTarget {
+    let ok = match target {
+        .None => false
+        .Command { name, arg } => ext_slug_valid(name) && arg.len() <= PLUGIN_MENU_BAR_ARG_MAX
+        .OpenUrl { url } => url.len() <= PLUGIN_MENU_BAR_URL_MAX && plugin.url_scheme_allowed(url, grants.open_schemes)
+    }
+    if ok { target.clone() } else { plugin.MenuBarTarget.None }
+}
+
+/// Cut each text to its limit, and drop an icon or a target that is over its limit.
+priv fn plugin_menu_bar_bound(view: plugin.MenuBarView, grants: plugin.Grants) -> plugin.MenuBarView {
+    let items: Vec<plugin.MenuBarItem> = []
+    for it in view.items {
+        if items.len() >= plugin.MAX_MENU_BAR_ITEMS { break () }
+        if it.title.len() == 0 { continue }
+        let target = plugin_menu_bar_target(it.target, grants)
+        items.push(plugin.MenuBarItem { title: plugin_menu_bar_cut(it.title, PLUGIN_MENU_BAR_ITEM_MAX), target })
+    }
+    plugin.MenuBarView {
+        title: plugin_menu_bar_cut(view.title, PLUGIN_MENU_BAR_TITLE_MAX),
+        icon: if view.icon.len() <= PLUGIN_MENU_BAR_SYMBOL_MAX { view.icon.clone() } else { "" },
+        items,
+    }
+}
+
+/// Native text, one line each: generation, title, symbol, extension title, then `1` or `0` (clickable) and the row's title.
+priv fn plugin_menu_bar_text(bar: PluginMenuBar) -> str {
+    let symbol = if bar.view.icon.len() > 0 { bar.view.icon.clone() } else { bar.symbol.clone() }
+    let out = "${bar.generation}\n${bar.view.title}\n$symbol\n${plugin_menu_bar_cut(bar.title, PLUGIN_MENU_BAR_TITLE_MAX)}"
+    for it in bar.view.items {
+        out.push(if it.target is .None { "\n0" } else { "\n1" })
+        out.push(it.title)
+    }
+    out
+}
+
+/// Resolve a native click, packed as `slot << 16 | generation << 8 | row`. `.None` for a text-only row
+/// and for a row of a menu that the plugin redrew after it opened.
+priv fn plugin_menu_bar_pick(bars: Vec<PluginMenuBar>, packed: i32) -> Option<PluginMenuBarPick> {
+    if packed < 0 { return .None }
+    let slot = packed.to_u32() >> 16
+    let generation = (packed.to_u32() >> 8) & 255
+    let row = (packed & 255).to_u64()
+    for bar in bars {
+        if bar.slot != slot { continue }
+        if row == PLUGIN_MENU_BAR_REFRESH { return .Some(.Refresh { uri_key: bar.uri_key.clone() }) }
+        if row == PLUGIN_MENU_BAR_HIDE { return .Some(.Hide { uri_key: bar.uri_key.clone() }) }
+        if generation != bar.generation.to_u32() || row >= bar.view.items.len() { return .None }
+        return match bar.view.items[row].target {
+            .None => .None
+            .Command { name, arg } => .Some(.Launch { uri_key: "ext:${bar.module.slug}/$name", arg: arg.clone() })
+            .OpenUrl { url } => .Some(.OpenUrl { url: url.clone() })
+        }
+    }
+    .None
+}

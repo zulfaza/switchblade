@@ -130,6 +130,7 @@ copy_if_newer() {
   fi
 }
 
+copy_if_newer "$ROOT/src/emoji/UNICODE-LICENSE" "$APP/Contents/Resources/LICENSE.unicode"
 if [ -f "$ROOT/assets/AppIcon.icns" ]; then
   copy_if_newer "$ROOT/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 fi

@@ -9,7 +9,7 @@ priv fn app_plugin_background_close(mut st: LauncherState, host: HostHandle, slu
 }
 
 /// Match the job list to the enabled commands. Jobs that left the list stop at once.
-priv fn app_plugin_sync_background(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Http, Store } {
+priv fn app_plugin_sync_background(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Http, Store, Notify } {
     let next = plugin_background_plan(st.catalog.exts, st.overrides, now_s + PLUGIN_BG_SETTLE_S)
     let old = std.mem.replace(mut st.live.plugin_root.background, [])
     for i: u64 in 0..next.len() {
@@ -25,6 +25,7 @@ priv fn app_plugin_sync_background(mut st: LauncherState, host: HostHandle, now_
         if left is .Some(run) { app_plugin_background_close(mut st, host, old[j].module.slug, move run) }
     }
     st.live.plugin_root.background = move next
+    app_plugin_sync_menu_bars(mut st, host)
 }
 
 /// Plan the next run of the job `uri_key` after a run ended.
@@ -38,14 +39,19 @@ priv fn app_plugin_background_done(mut st: LauncherState, uri_key: str, ok: bool
 }
 
 /// Keep `run` while it waits for an answer, else close it and plan the next one.
-priv fn app_plugin_background_settle(mut st: LauncherState, host: HostHandle, uri_key: str, ok: bool, move run: PluginBackgroundRun) needs { Http, Store, std.sys.Clock } {
+priv fn app_plugin_background_settle(mut st: LauncherState, host: HostHandle, uri_key: str, ok: bool, move run: PluginBackgroundRun) needs { Http, Store, Notify, std.sys.Clock } {
     let at = plugin_background_index(st.live.plugin_root, uri_key)
     let waits = ok && run.events < PLUGIN_BG_MAX_EVENTS && run.inst.in_flight_count() > 0
     if at is .Some(i) && waits {
         st.live.plugin_root.background[i].run = .Some(move run)
         return ()
     }
-    let finished = ok && run.inst.in_flight_count() == 0
+    let grants = match at {
+        .Some(i) => st.live.plugin_root.background[i].module.grants.clone()
+        .None => plugin.Grants {}
+    }
+    if ok && run.inst.in_flight_count() > 0 { run.inst.log_host_error("stopped: too many answers in one run", now_epoch_s() * 1000) }
+    let finished = ok && run.inst.in_flight_count() == 0 && app_plugin_menu_bar_render(mut st, host, uri_key, grants, mut run.inst)
     let slug = match at {
         .Some(i) => st.live.plugin_root.background[i].module.slug.clone()
         .None => ""
@@ -64,11 +70,11 @@ priv fn app_plugin_background_start(mut st: LauncherState, host: HostHandle, idx
         return ()
     }
     let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
-    let .Some((inst, outcome)) = plugin_root_spawn(st, host, module, .Schedule { name: command }, now_ns) else {
+    let .Some((inst, outcome)) = plugin_root_spawn(mut st, host, module, .Schedule { name: command }, now_ns) else {
         app_plugin_background_done(mut st, uri_key, false)
         return ()
     }
-    let ctx = PluginRootEffectCtx { slug: module.slug.clone(), title, instance_id, grants: module.grants.clone() }
+    let ctx = PluginRootEffectCtx { slug: module.slug.clone(), title, instance_id, grants: module.grants.clone(), background: true }
     let req_map: Vec<(u64, u64)> = []
     let (ok, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, outcome, now_ns, 0)
     let run = PluginBackgroundRun { inst: move inst, instance_id, req_map: move req_map, deadline_ns: now_ns + PLUGIN_BG_RUN_NS, events: 1 }
@@ -82,8 +88,8 @@ priv fn app_plugin_background_send_event(mut st: LauncherState, host: HostHandle
     let uri_key = st.live.plugin_root.background[idx].uri_key.clone()
     let module = st.live.plugin_root.background[idx].module.clone()
     let title = st.live.plugin_root.background[idx].title.clone()
-    let ctx = PluginRootEffectCtx { slug: module.slug.clone(), title, instance_id: run.instance_id, grants: module.grants.clone() }
-    let turn = plugin_make_turn(st, host, module.grants, now_ns)
+    let ctx = PluginRootEffectCtx { slug: module.slug.clone(), title, instance_id: run.instance_id, grants: module.grants.clone(), background: true }
+    let turn = plugin_root_turn(st, host, ctx, now_ns)
     run.events += 1
     let ok = match run.inst.send_event(event, turn) {
         .Ok(outcome) => {
@@ -100,7 +106,7 @@ priv fn plugin_background_in_front(st: LauncherState, job: PluginBackgroundJob) 
     st.live.plugin.inst is .Some && st.live.plugin.slug == job.module.slug && st.live.plugin.command == job.command
 }
 
-/// Stop runs over their time limit and start at most one due job.
+/// Stop runs over their time limit and, while the panel is closed, start at most one due job.
 priv fn app_plugin_background_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.is_live() || (st.live.plugin_root.asleep && !st.visible) { return () }
     st.live.plugin_root.asleep = false
@@ -117,11 +123,14 @@ priv fn app_plugin_background_tick(mut st: LauncherState, host: HostHandle, now_
             let taken = std.mem.replace(mut st.live.plugin_root.background[i].run, Option<PluginBackgroundRun>.None)
             let slug = st.live.plugin_root.background[i].module.slug.clone()
             let uri_key = st.live.plugin_root.background[i].uri_key.clone()
-            if taken is .Some(run) { app_plugin_background_close(mut st, host, slug, move run) }
+            if taken is .Some(run) {
+                run.inst.log_host_error("stopped: the run did not end in ${PLUGIN_BG_RUN_NS / 1_000_000_000} seconds", now_s * 1000)
+                app_plugin_background_close(mut st, host, slug, move run)
+            }
             app_plugin_background_done(mut st, uri_key, false)
         } else if st.live.plugin_root.background[i].run is .Some {
             running += 1
-        } else if start is .None && plugin_background_is_due(st.live.plugin_root.background[i], now_s) {
+        } else if start is .None && !st.visible && plugin_background_is_due(st.live.plugin_root.background[i], now_s) {
             if plugin_background_in_front(st, st.live.plugin_root.background[i]) {
                 st.live.plugin_root.background[i].due_s = now_s + PLUGIN_BG_SETTLE_S
             } else {
