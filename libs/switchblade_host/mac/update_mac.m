@@ -461,6 +461,8 @@ static BOOL upd_swap_bundles(NSString *staged, NSString *dest, NSString **err_ou
 }
 
 static BOOL upd_relaunch_and_exit(NSString *dest_app, NSString **err_out) {
+    // launchctl kickstart -k and _exit skip the panel's detach.
+    switchblade_restore_input_source();
     NSString *svc = [NSString stringWithFormat:@"gui/%u/%@", (unsigned)getuid(), kReleaseBundleId];
     if (upd_run_tool(@"/bin/launchctl", @[@"print", svc], UPD_LAUNCHCTL_TIMEOUT_S, @"launchctl print", nil)
         && upd_run_tool(@"/bin/launchctl", @[@"kickstart", @"-k", svc], UPD_LAUNCHCTL_TIMEOUT_S, @"launchctl kickstart", nil)) {

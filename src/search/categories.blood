@@ -1,0 +1,117 @@
+/// Category search: a Root query that is the name of a category (`snippets`, `quicklinks`) keeps its
+/// results in order and also lists the rest of that category under its own header. The list has no
+/// length limit, and items that the user hid stay out.
+namespace switchblade
+
+/// One group of Root items that its name lists in full.
+@derive(Eq, Copy)
+pub enum RootCategory {
+    Apps,
+    Commands,
+    Quicklinks,
+    Snippets,
+    Scripts,
+    Extensions,
+    SystemSettings,
+    Settings,
+}
+
+/// The section header above a category's rows.
+@budget(max_heap_allocs: 0)
+pub fn RootCategory.title(c: RootCategory) -> str {
+    match c {
+        .Apps => "Applications"
+        .Commands => "Commands"
+        .Quicklinks => "Quicklinks"
+        .Snippets => "Snippets"
+        .Scripts => "Scripts"
+        .Extensions => "Extensions"
+        .SystemSettings => "System Settings"
+        .Settings => "Switchblade Settings"
+    }
+}
+
+priv const ROOT_CATEGORY_NAMES: [(str, RootCategory); 11] = [
+    ("apps", .Apps), ("applications", .Apps), ("commands", .Commands), ("quicklinks", .Quicklinks), ("quick links", .Quicklinks),
+    ("snippets", .Snippets), ("scripts", .Scripts), ("extensions", .Extensions), ("system settings", .SystemSettings),
+    ("settings", .Settings), ("switchblade settings", .Settings),
+]
+
+/// The category that `query` names in full, in any case.
+@budget(max_heap_allocs: 0)
+priv fn root_category(query: str) -> Option<RootCategory> {
+    let start: u64 = 0
+    let end = query.len()
+    while start < end && query.byte(start) == ' ' { start = start + 1 }
+    while end > start && query.byte(end - 1) == ' ' { end = end - 1 }
+    for (name, category) in ROOT_CATEGORY_NAMES {
+        if end - start == name.len() && std.text.eq_ignore_ascii_case(query[start..end], name) { return .Some(category) }
+    }
+    .None
+}
+
+/// Where a category goes in `rows`: above the trailing files and fallbacks, below everything else.
+@budget(max_heap_allocs: 0)
+priv fn root_category_at(rows: Vec<DisplayRow>) -> u64 {
+    let at = rows.len()
+    while at > 0 {
+        let r = rows[at - 1]
+        let file = r.kind is DisplayRowKind.Entry && r.receipt.stratum < 4
+        if !file && !plugin_row_is_fallback(r) { break () }
+        at = at - 1
+    }
+    at
+}
+
+/// The category's items that `shown` does not hold yet, the most used first and then by title.
+priv fn root_category_rows(st: LauncherState, category: RootCategory, shown: Vec<DisplayRow>, now_s: i64) -> Vec<DisplayRow> {
+    let out: Vec<DisplayRow> = []
+    let flags = RowBuildFlags { has_sel: app_script_selection(st).len() > 0 }
+    let rc = RankReceipt {}
+    match category {
+        .Apps => for i: u64 in 0..st.catalog.cat.apps.len() { out.push(row_from_app(st.catalog.cat.apps[i], i, false, rc)) }
+        .Commands => for i: u64 in 0..st.catalog.cmds.len() { out.push(row_from_cmd_rc(st.catalog.cmds, CmdId { raw: i.to_u32() }, false, rc)) }
+        .Quicklinks => for q in st.catalog.quicklinks { out.push(row_from_quicklink_rc(q, false, rc)) }
+        .Snippets => for s in st.catalog.snippets.items { out.push(row_from_snippet(s, false, rc)) }
+        .Scripts => for sc in st.catalog.scripts.items { if !sc.is_path_cmd { out.push(row_from_script(sc, flags, rc)) } }
+        .Extensions => for cmd in st.catalog.exts.items {
+            if !ext_cmd_is_inline(cmd) && OverrideStore.ext_allows(st.overrides, cmd.uri_key) { out.push(row_from_ext(cmd, flags, rc)) }
+        }
+        .SystemSettings => for p in st.catalog.panes { out.push(row_from_pane_rc(p, st.platform, false, rc)) }
+        .Settings => for i: u64 in 0..SETTING_ROW_COUNT {
+            let r = SettingRow.from_ix(i)
+            let m = r.meta()
+            if m.support.supports(st.platform) && m.section.support().supports(st.platform) { out.push(row_from_setting_rc(r, st.platform, false, rc)) }
+        }
+    }
+    let seen: Map<str, bool> = Map.new()
+    for r in shown { if r.uri_key.len() > 0 { seen.insert(r.uri_key.clone(), true) } }
+    out.retain(|r: DisplayRow| -> bool { !seen.contains_str(r.uri_key) && !OverrideStore.is_hidden(st.overrides, r.uri_key) })
+    for i: u64 in 0..out.len() {
+        out[i].category = .Some(category)
+        out[i].is_pinned = OverrideStore.is_pinned(st.overrides, out[i].uri_key)
+        out[i].receipt.frecency_cb = UsageStore.frecency_cb(st.catalog.usage, out[i].uri_key, now_s)
+    }
+    out.sort_by(|a: DisplayRow, b: DisplayRow| -> std.Ordering {
+        let by_use = std.Ord.cmp(b.receipt.frecency_cb, a.receipt.frecency_cb)
+        if by_use == std.Ordering.Equal { std.Ord.cmp(std.text.lower(a.title), std.text.lower(b.title)) } else { by_use }
+    })
+    out
+}
+
+/// Put `items` into `rows` at the place of a category.
+priv fn root_insert_category(mut rows: Vec<DisplayRow>, move items: Vec<DisplayRow>) {
+    if items.len() == 0 { return () }
+    let at = root_category_at(rows)
+    let tail: Vec<DisplayRow> = []
+    while rows.len() > at { if (try rows.pop()).ok() is .Some(r) { tail.push(move r) } }
+    rows.append_move(move items)
+    while (try tail.pop()).ok() is .Some(r) { rows.push(move r) }
+}
+
+/// Add the category that Root's query names, if it names one.
+priv fn app_add_root_category(mut st: LauncherState, now_s: i64) {
+    let category = root_category(st.query) ?? return ()
+    let items = root_category_rows(st, category, st.rows, now_s)
+    root_insert_category(mut st.rows, move items)
+}
