@@ -6,6 +6,16 @@ namespace switchblade
 priv const SNIPPET_NEST_DEPTH: u64 = 5
 /// References one template may resolve in total, so a library that fans out cannot stall expansion.
 priv const SNIPPET_NEST_REFS: u64 = 256
+/// Bytes that references may add to one template.
+priv const SNIPPET_NEST_BYTES: u64 = 65_536
+
+/// A template while its references are inlined: `path` holds the snippets around the current text.
+priv struct SnippetNesting {
+    path: Vec<SnippetId>
+    refs: u64 = 0
+    bytes: u64 = 0
+    out: std.bytes.Bytes
+}
 
 /// The snippet `name` refers to, ignoring case: by name first, then by keyword; the first row wins.
 priv fn snippet_index_named(st: SnippetStore, name: str) -> Option<u64> {
@@ -15,20 +25,24 @@ priv fn snippet_index_named(st: SnippetStore, name: str) -> Option<u64> {
     .None
 }
 
-/// Append the text of row `index` with its references inlined. `path` holds the rows being inlined.
-priv fn snippet_inline_into(st: SnippetStore, index: u64, mut path: Vec<u64>, mut refs: u64, mut out: std.bytes.Bytes) {
-    path.push(index)
-    let content = st.items[index].content
+/// Append `content` with its references inlined.
+priv fn snippet_inline_into(st: SnippetStore, content: str, mut n: SnippetNesting) {
     let run: u64 = 0
     let i: u64 = 0
     while i < content.len() {
         if content.byte(i) == '{' && snippet_parse_placeholder(content, i) is .Some(p) {
-            if p.token is SnippetToken.Nested(name) && path.len() <= SNIPPET_NEST_DEPTH && refs < SNIPPET_NEST_REFS {
-                if snippet_index_named(st, name) is .Some(target) && !path.contains(target) {
-                    refs = refs + 1
-                    out.push_str(content[run..i])
-                    snippet_inline_into(st, target, mut path, mut refs, mut out)
-                    run = p.end
+            if p.token is SnippetToken.Nested(name) && n.path.len() <= SNIPPET_NEST_DEPTH && n.refs < SNIPPET_NEST_REFS {
+                if snippet_index_named(st, name) is .Some(target) {
+                    let inner = st.items[target]
+                    if !n.path.contains(inner.id) && n.bytes + inner.content.len() <= SNIPPET_NEST_BYTES {
+                        n.refs = n.refs + 1
+                        n.bytes = n.bytes + inner.content.len()
+                        n.out.push_str(content[run..i])
+                        n.path.push(inner.id)
+                        snippet_inline_into(st, inner.content, mut n)
+                        n.path.truncate(n.path.len() - 1)
+                        run = p.end
+                    }
                 }
             }
             i = p.end
@@ -36,18 +50,28 @@ priv fn snippet_inline_into(st: SnippetStore, index: u64, mut path: Vec<u64>, mu
             i = i + 1
         }
     }
-    out.push_str(content[run..content.len()])
-    path.truncate(path.len() - 1)
+    n.out.push_str(content[run..content.len()])
 }
 
 /// The text of snippet `s` with nested snippets inlined. A reference that is missing, points back into
 /// its own chain, or goes past the limits stays as written.
 pub fn SnippetStore.template(st: SnippetStore, s: Snippet) -> str {
-    if !std.text.contains(s.content, "{snippet") { return s.content.clone() }
-    let index = SnippetStore.index_of(st, s.id) ?? return s.content.clone()
-    let out = std.bytes.Bytes.with_capacity(s.content.len() + 256)
-    let path: Vec<u64> = []
-    let refs: u64 = 0
-    snippet_inline_into(st, index, mut path, mut refs, mut out)
-    bytes_into_str(out)
+    snippet_inlined(st, s.id, s.content)
+}
+
+/// `content` with nested snippets inlined, as the text of snippet `id`.
+priv fn snippet_inlined(st: SnippetStore, id: SnippetId, content: str) -> str {
+    if !std.text.contains(content, "{snippet") { return content.clone() }
+    let n = SnippetNesting { path: [id], out: std.bytes.Bytes.with_capacity(content.len() + 256) }
+    snippet_inline_into(st, content, mut n)
+    bytes_into_str(n.out)
+}
+
+/// Why a typed keyword cannot expand the draft `ed`, or "" when it can.
+priv fn snippet_size_note(st: SnippetStore, ed: SnippetEditorState) -> str {
+    let kw = mig_trim_ws(ed.keyword.text)
+    if kw.len() < 2 || !ed.enabled { return "" }
+    let id = if ed.editing is .Some(s) { s.id } else { SnippetId { raw: 0 } }
+    if snippet_inlined(st, id, ed.content.text).len() <= SNIPPET_MAX_TEMPLATE_UTF8 { return "" }
+    "Over 16 KB, so typing $kw does not expand it. Paste it from the list."
 }

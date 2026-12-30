@@ -740,7 +740,7 @@ uint64_t switchblade_mac_emoji_semantic_query(const uint8_t *q, uint64_t ql, uin
 uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled);
 uint64_t switchblade_mac_set_summon_keys(uint64_t h, uint64_t k, uint64_t m) { (void)h;(void)k;(void)m; return 0; }
 uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t h, uint64_t e) { (void)h;(void)e; return 0; }
-uint64_t switchblade_mac_windows_request(uint64_t h) { (void)h; return 0; }
+uint64_t switchblade_mac_windows_request(uint64_t h, uint64_t scan) { (void)h; (void)scan; return 0; }
 uint64_t switchblade_mac_windows_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_windows_action(uint64_t h, uint64_t w, uint64_t p, uint64_t o) { (void)h;(void)w;(void)p;(void)o; return 0; }
 uint64_t switchblade_mac_storage_scan(uint64_t h, const uint8_t *p, uint64_t l) { (void)h;(void)p;(void)l; return 0; }
