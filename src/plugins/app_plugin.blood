@@ -124,7 +124,6 @@ priv fn app_plugin_suspend(mut st: LauncherState, host: HostHandle, now_ns: u64)
     st.live.plugin.pending_confirm = .None
     if st.live.plugin.suspended || st.live.plugin.inst is .None { return () }
     st.live.plugin.suspended = true
-    st.live.plugin.yield_pending = false
     let turn = plugin_make_turn(st, host, st.live.plugin.grants, now_ns)
     let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
     let .Some(inst) = taken else { return () }
@@ -145,6 +144,7 @@ priv fn app_plugin_suspend(mut st: LauncherState, host: HostHandle, now_ns: u64)
             }
             if st.live.plugin.no_view && inst.in_flight_count() == 0 {
                 inst.close()
+                st.live.plugin.yield_pending = false
                 st.live.plugin.next_timer_ms = .None
             } else {
                 st.live.plugin.next_timer_ms = inst.next_timer_ms()
@@ -154,10 +154,17 @@ priv fn app_plugin_suspend(mut st: LauncherState, host: HostHandle, now_ns: u64)
         .Err(trap) => {
             inst.close()
             app_plugin_cancel_all_http(mut st, host)
+            st.live.plugin.yield_pending = false
             st.live.plugin.next_timer_ms = .None
             st.live.plugin.last_trap = .Some(trap)
         }
     }
+}
+
+/// Resume a suspended `ViewMode.Plugin` instance when the panel reopens into it.
+priv fn app_plugin_resume(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.live.plugin.suspended || st.live.plugin.no_view || st.live.plugin.inst is .None { return () }
+    app_plugin_send_event(mut st, host, .Resume, now_ns)
 }
 
 /// Launch a WASM plugin command from a registered `ExtCmd`.
@@ -340,6 +347,19 @@ priv fn app_plugin_apply_outcome(
     now_ns: u64,
     depth: u32,
 ) needs { AppServices, std.sys.Clock } {
+    // Persist committed KV/secret writes before running other effects: ClosePanel or
+    // ClipPaste can hide the panel and close a no-view instance (or trap in Suspend).
+    let store_dirty = false
+    let secrets_dirty = false
+    for eff in outcome.effects {
+        match eff {
+            .StoreDirty => store_dirty = true
+            .SecretsDirty => secrets_dirty = true
+            _ => ()
+        }
+    }
+    if store_dirty { app_plugin_persist_store(mut st, false) }
+    if secrets_dirty { app_plugin_persist_store(mut st, true) }
     let follow_ups: Vec<plugin.Event> = []
     for eff in outcome.effects {
         match eff {
@@ -410,8 +430,7 @@ priv fn app_plugin_apply_outcome(
             .ClosePanel => {
                 if st.visible { app_hide(mut st, host) }
             }
-            .StoreDirty => app_plugin_persist_store(mut st, false)
-            .SecretsDirty => app_plugin_persist_store(mut st, true)
+            .StoreDirty | .SecretsDirty => ()
             .YieldRequested => st.live.plugin.yield_pending = true
         }
     }
@@ -698,20 +717,20 @@ priv fn app_plugin_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) ne
     if st.live.plugin.yield_pending {
         st.live.plugin.yield_pending = false
         app_plugin_send_event(mut st, host, .Continue, now_ns)
-        if st.live.plugin.inst is .None { return () }
+        if st.live.plugin.inst is .None || st.live.plugin.suspended { return () }
     }
     let mono_ms = now_ns / 1_000_000
     if st.live.plugin.next_timer_ms is .Some(next_ms) && mono_ms >= next_ms {
-        let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
-        if taken is .Some(inst) {
-            let due = inst.drain_due_timers(mono_ms)
-            st.live.plugin.next_timer_ms = inst.next_timer_ms()
-            st.live.plugin.inst = .Some(move inst)
-            let now_ms: i64 = now_epoch_s() * 1000
-            for (id, dt_ms) in due {
-                if st.live.plugin.inst is .None { break () }
-                app_plugin_send_event(mut st, host, .Tick { id, now_ms, mono_ms, dt_ms }, now_ns)
-            }
+        let now_ms: i64 = now_epoch_s() * 1000
+        let fired: u64 = 0
+        while fired < plugin.host.MAX_ACTIVE_TIMERS && st.live.plugin.inst is .Some && !st.live.plugin.suspended {
+            let .Some(due_ms) = st.live.plugin.next_timer_ms else { break () }
+            if mono_ms < due_ms { break () }
+            let (popped, next) = plugin_pop_due_timer(mut st.live.plugin.inst, mono_ms)
+            st.live.plugin.next_timer_ms = next
+            let .Some((id, dt_ms)) = popped else { break () }
+            fired += 1
+            app_plugin_send_event(mut st, host, .Tick { id, now_ms, mono_ms, dt_ms }, now_ns)
         }
     }
     if st.live.plugin.inst is .Some && app_plugin_no_view_idle(st) {

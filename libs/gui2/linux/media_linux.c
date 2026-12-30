@@ -40,13 +40,14 @@ static size_t media_capture(char *const argv[], char *out, size_t cap, int timeo
     return got;
 }
 
-static bool media_run_cmd(char *const argv[]) {
-    if (!argv || !argv[0]) return false;
+// Returns the child's exit code (0 = ok, 124 = timed out after kill/reap), or -1 on invalid argv.
+static int media_run_cmd(char *const argv[]) {
+    if (!argv || !argv[0]) return -1;
     Gui2LinuxChildOpts opts = { .timeout_ms = MEDIA_TIMEOUT_MS, .merge_stderr = false, .drain_to_eof = false };
     char sink[16];
     int code = -1;
     (void)gui2_linux_run_child(argv, &opts, sink, sizeof(sink), &code);
-    return code == 0;
+    return code;
 }
 
 static void media_trim(char *s) {
@@ -620,15 +621,19 @@ static bool media_dispatch_command(uint64_t cmd, const char *preferred_bus) {
     if (!verb || !method) return false;
     if (gui2_linux_has_cmd("playerctl")) {
         char inst[MEDIA_NAME_MAX];
+        int rc;
         if (media_playerctl_pick(preferred_bus, inst, sizeof(inst))) {
             char flag[MEDIA_NAME_MAX + 16u];
             snprintf(flag, sizeof(flag), "--player=%s", inst);
             char *argv[] = { (char *)"playerctl", flag, (char *)verb, NULL };
-            if (media_run_cmd(argv)) return true;
+            rc = media_run_cmd(argv);
         } else {
             char *argv[] = { (char *)"playerctl", (char *)verb, NULL };
-            if (media_run_cmd(argv)) return true;
+            rc = media_run_cmd(argv);
         }
+        // On timeout (124), playerctl may already have sent the MPRIS call before being killed
+        // waiting for the player's reply; do not resend it through busctl.
+        if (rc == 0 || rc == 124) return rc == 0;
     }
     char name[MEDIA_NAME_MAX];
     if (!media_bus_player(preferred_bus, name, sizeof(name))) return false;
@@ -637,7 +642,7 @@ static bool media_dispatch_command(uint64_t cmd, const char *preferred_bus) {
         name, (char *)"/org/mpris/MediaPlayer2",
         (char *)"org.mpris.MediaPlayer2.Player", (char *)method, NULL,
     };
-    return media_run_cmd(argv);
+    return media_run_cmd(argv) == 0;
 }
 
 // ============================================================================

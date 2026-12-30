@@ -125,16 +125,17 @@ static void *color_pick_thread(void *arg) {
     bool is_wl = (wl && wl[0]) || (st && strcmp(st, "wayland") == 0);
     bool is_gnome = de && (strcasestr(de, "GNOME") || strcasestr(de, "Unity") ||
                            strcasestr(de, "Pantheon") || strcasestr(de, "Budgie"));
-    typedef struct { char *const *argv; bool exit1_is_cancel; } PickerCand;
+    typedef struct { char *const *argv; int cancel_code; } PickerCand;
     PickerCand cands[6];
     size_t nc = 0;
-    if (color_pick_is_hyprland(is_wl)) cands[nc++] = (PickerCand){ argv_hp, false };
-    if (!is_wl && x11 && x11[0]) cands[nc++] = (PickerCand){ argv_xc, true };
-    if (is_gnome) cands[nc++] = (PickerCand){ argv_zn, true };
-    cands[nc++] = (PickerCand){ argv_kd, true };
-    cands[nc++] = (PickerCand){ argv_kc, true };
-    if (!is_gnome) cands[nc++] = (PickerCand){ argv_zn, true };
-    cands[nc++] = (PickerCand){ argv_gp, true };
+    // hyprpicker >= 0.4.6 exits 2 on Escape (older releases exit 0) and 1 on errors.
+    if (color_pick_is_hyprland(is_wl)) cands[nc++] = (PickerCand){ argv_hp, 2 };
+    if (!is_wl && x11 && x11[0]) cands[nc++] = (PickerCand){ argv_xc, 1 };
+    if (is_gnome) cands[nc++] = (PickerCand){ argv_zn, 1 };
+    cands[nc++] = (PickerCand){ argv_kd, 1 };
+    cands[nc++] = (PickerCand){ argv_kc, 1 };
+    if (!is_gnome) cands[nc++] = (PickerCand){ argv_zn, 1 };
+    cands[nc++] = (PickerCand){ argv_gp, 1 };
 
     Gui2LinuxChildOpts opts = { .timeout_ms = 120000, .merge_stderr = false, .drain_to_eof = true };
     for (size_t i = 0; i < nc; i++) {
@@ -150,9 +151,9 @@ static void *color_pick_thread(void *arg) {
                 return NULL;
             }
         }
-        // Stop on user cancel (exit 0 with no color, or exit 1 for dialog pickers) and timeout;
+        // Stop on user cancel (exit 0 with no color, or the picker's cancel exit code) and timeout;
         // fall through when hyprpicker or a broken backend fails to run.
-        if (code == 0 || code == 124 || (code == 1 && cands[i].exit1_is_cancel)) break;
+        if (code == 0 || code == 124 || (cands[i].cancel_code > 0 && code == cands[i].cancel_code)) break;
     }
     gui2_linux_shell_post_menu(host, GUI2_MENU_COLOR_CANCELLED, 0);
     return NULL;

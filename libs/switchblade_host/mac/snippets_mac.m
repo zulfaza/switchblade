@@ -270,10 +270,15 @@ static CGEventRef snip_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGE
         return event;
     }
 
-    // Backspace pops one character (or UTF-16 surrogate pair) from the sliding buffer.
+    // Plain Backspace pops one character (or UTF-16 surrogate pair). Modified Backspace
+    // (Option+Delete, Shift+Delete, Fn+Delete) deletes an app-defined span or forward, so clear.
     if (kc == (CGKeyCode)51) {
+        const CGEventFlags mod_delete = kCGEventFlagMaskAlternate |
+                                        kCGEventFlagMaskShift |
+                                        kCGEventFlagMaskSecondaryFn;
         pthread_mutex_lock(&g_snip_mu);
-        if (g_snip_last_key_ns > 0uLL && now_ns > g_snip_last_key_ns && (now_ns - g_snip_last_key_ns) > SNIP_IDLE_RESET_NS) {
+        if ((flags & mod_delete) != 0 ||
+            (g_snip_last_key_ns > 0uLL && now_ns > g_snip_last_key_ns && (now_ns - g_snip_last_key_ns) > SNIP_IDLE_RESET_NS)) {
             snip_clear_buffer_locked();
         } else {
             if (g_snip_buf_len > 0u) {

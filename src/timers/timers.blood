@@ -135,6 +135,15 @@ priv fn timer_read_clock(s: str, at: u64) -> Option<(i64, u64)> {
 /// Fixed-point scale for sub-second duration runs (exact for `timer_read_digits`'s 5-digit cap).
 priv const TIMER_FRAC_SCALE: i64 = 100_000
 
+/// True when `s` at `at` is punctuation separating a duration from the next run or label.
+/// A hyphen counts only before whitespace or end of input so words like `second-half` stay intact.
+@budget(max_heap_allocs: 0)
+priv fn timer_is_sep_at(s: str, at: u64) -> bool {
+    let b = s.byte(at)
+    if b == ',' || b == ':' || b == ';' { return true }
+    b == '-' && (at + 1 == s.len() || std.text.is_ascii_space(s.byte(at + 1)))
+}
+
 /// One duration run at `at` in `1 / TIMER_FRAC_SCALE` seconds: a clock (`1:30`) or a whole/decimal
 /// number and its optional unit, attached (`45s`, `1.5h`) or space-separated (`30 seconds`, `2 hours`).
 priv fn timer_scan_run(s: str, at: u64) -> Option<(i64, u64)> {
@@ -164,7 +173,7 @@ priv fn timer_scan_run(s: str, at: u64) -> Option<(i64, u64)> {
     let (mult, end): (i64, u64) = if !spaced {
         let m = timer_unit_secs(s, num_end, u_end) ?? return Option<(i64, u64)>.None
         (m, u_end)
-    } else if u_end > u_start && (u_end == s.len() || s.byte(u_end) == ' ' || s.byte(u_end) == '\t') {
+    } else if u_end > u_start && (u_end == s.len() || std.text.is_ascii_space(s.byte(u_end)) || timer_is_sep_at(s, u_end)) {
         match timer_unit_secs(s, u_start, u_end) {
             .Some(m) => (m, u_end)
             .None => (60, num_end)
@@ -176,9 +185,9 @@ priv fn timer_scan_run(s: str, at: u64) -> Option<(i64, u64)> {
     Option<(i64, u64)>.Some((scaled, end))
 }
 
-/// Sum the duration runs from `at`, across spaces (`1h 20m`) and without them (`1h30m`), rounding
-/// once at the end; returns the seconds and where a trailing label starts. None when nothing parses
-/// or the total leaves 1s .. 24h.
+/// Sum the duration runs from `at`, across spaces (`1h 20m`), commas (`1 hour, 30 minutes`), and
+/// without them (`1h30m`), rounding once at the end; returns the seconds and where a trailing label
+/// starts. None when nothing parses or the total leaves 1s .. 24h.
 priv fn timer_read_span(s: str, at: u64) -> Option<(i64, u64)> {
     let i: u64 = at
     let total_scaled: i64 = 0
@@ -204,6 +213,13 @@ priv fn timer_read_span(s: str, at: u64) -> Option<(i64, u64)> {
             } else {
                 scanning = false
             }
+        } else if s.byte(i) == ',' {
+            let next: u64 = skip_spaces(s, i + 1)
+            if next > i + 1 && next < s.len() && std.text.is_ascii_digit(s.byte(next)) {
+                i = next
+            } else {
+                scanning = false
+            }
         } else if !std.text.is_ascii_digit(s.byte(i)) {
             scanning = false
         }
@@ -216,10 +232,16 @@ priv fn timer_read_span(s: str, at: u64) -> Option<(i64, u64)> {
     }
 }
 
-/// The trailing label from `at`, trimmed and cut on a code point at 40 bytes; empty when there is none.
+/// The trailing label from `at`, trimmed of a leading separator and whitespace and cut on a code
+/// point at 40 bytes; empty when there is none.
 priv fn timer_label_of(s: str, at: u64) -> str {
     if at >= s.len() { return "" }
-    let rest = std.text.trim(s[at..s.len()])
+    let start: u64 = skip_spaces(s, at)
+    if start >= s.len() { return "" }
+    let spaced_sep: bool = start == at || start + 1 == s.len() || std.text.is_ascii_space(s.byte(start + 1))
+    let from: u64 = if timer_is_sep_at(s, start) && spaced_sep { start + 1 } else { start }
+    if from >= s.len() { return "" }
+    let rest = std.text.trim(s[from..s.len()])
     if rest.len() == 0 { return "" }
     rest[0..utf8_floor(rest, TIMER_LABEL_MAX_BYTES)].clone()
 }

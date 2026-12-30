@@ -110,6 +110,66 @@ static void test_ae_permission_policy(void) {
         NSAppleEventDescriptor *name = [media_tab_event(bundle, true) paramDescriptorForKeyword:keyDirectObject];
         SEC_CHECK([name descriptorForKeyword:keyAEKeyData].typeCodeValue == pName);
     }
+
+    // Native Now Playing fallback prefers playing > paused > stopped (#830).
+    SEC_CHECK(media_status_rank("playing") > media_status_rank("paused"));
+    SEC_CHECK(media_status_rank("paused") > media_status_rank("stopped"));
+    struct {
+        const char *spotify;
+        const char *music;
+        const char *want_app;
+        const char *want_status;
+        bool want_early_stop;
+    } cases[] = {
+        { "playing", "paused",  "Spotify", "playing", true },
+        { "paused",  NULL,      "Spotify", "paused",  false },
+        { NULL,      "playing", "Music",   "playing", false },
+        { "paused",  "playing", "Music",   "playing", false },
+        { "paused",  "paused",  "Spotify", "paused",  false },
+        { "stopped", "paused",  "Music",   "paused",  false },
+        { NULL,      NULL,      NULL,      NULL,      false },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        MediaSnap snap;
+        media_snap_reset(&snap);
+        int best_rank = -1;
+        bool early = false;
+        const char *states[2] = { cases[i].spotify, cases[i].music };
+        NSString *names[2] = { @"Spotify", @"Music" };
+        NSString *bundles[2] = { @"com.spotify.client", @"com.apple.Music" };
+        for (int p = 0; p < 2; p++) {
+            ScriptMedia sm;
+            memset(&sm, 0, sizeof(sm));
+            if (states[p]) {
+                snprintf(sm.status, sizeof(sm.status), "%s", states[p]);
+                snprintf(sm.title, sizeof(sm.title), "%s song", p == 0 ? "Spotify" : "Music");
+                snprintf(sm.artist, sizeof(sm.artist), "%s artist", p == 0 ? "Spotify" : "Music");
+                snprintf(sm.album, sizeof(sm.album), "%s album", p == 0 ? "Spotify" : "Music");
+                sm.pos_ms = p == 0 ? 1000 : 2000;
+                sm.dur_ms = p == 0 ? 10000 : 20000;
+                sm.ok = true;
+            }
+            if (media_consider_native(&snap, &best_rank, names[p], bundles[p], &sm)) {
+                if (p == 0) early = true;
+                break;
+            }
+        }
+        SEC_CHECK(early == cases[i].want_early_stop);
+        if (!cases[i].want_app) {
+            SEC_CHECK(best_rank < 0);
+        } else {
+            SEC_CHECK(best_rank >= 0);
+            SEC_CHECK(strcmp(snap.app, cases[i].want_app) == 0);
+            SEC_CHECK(strcmp(snap.status, cases[i].want_status) == 0);
+            bool is_music = strcmp(cases[i].want_app, "Music") == 0;
+            SEC_CHECK(strcmp(snap.bundle, is_music ? "com.apple.Music" : "com.spotify.client") == 0);
+            SEC_CHECK(strcmp(snap.title, is_music ? "Music song" : "Spotify song") == 0);
+            SEC_CHECK(strcmp(snap.artist, is_music ? "Music artist" : "Spotify artist") == 0);
+            SEC_CHECK(strcmp(snap.album, is_music ? "Music album" : "Spotify album") == 0);
+            SEC_CHECK(snap.pos_ms == (is_music ? 2000 : 1000));
+            SEC_CHECK(snap.dur_ms == (is_music ? 20000 : 10000));
+        }
+    }
 }
 
 // Browser tab Apple Event worker concurrency cap (TABS_MAX_INFLIGHT == 4).

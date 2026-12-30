@@ -83,6 +83,32 @@ test "stock_parse_chart_json keeps DAY RANGE unchanged across multi-day historic
     assert !rendered.contains("$240.00 – $265.00")
 }
 
+test "stock card and root row label GBp quotes in pence while keeping GBP in pounds" {
+    let vod_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"VOD.L\",\"shortName\":\"VODAFONE GRP\",\"currency\":\"GBp\",\"exchangeName\":\"LSE\",\"regularMarketPrice\":125.95,\"chartPreviousClose\":127.05,\"regularMarketDayLow\":125.02,\"regularMarketDayHigh\":127.25,\"fiftyTwoWeekLow\":96.92,\"fiftyTwoWeekHigh\":132.07,\"regularMarketVolume\":1000000},\"indicators\":{\"quote\":[{\"close\":[127.05,125.02,125.95]}]}}]}}"
+    let vod_rec = stock_parse_chart_json(vod_json, "VOD.L", 0) ?? ""
+    let vod = stock_parse_tsv(vod_rec, 1000) ?? StockQuote {}
+    let vod_row = stock_build_root_row(vod, "VOD.L")
+    assert vod_row.title == "125.95p" && vod_row.copy_text == "125.95p"
+    assert vod_row.subtitle == "▼ -1.10p (-0.87%)"
+
+    let sv = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv, GlassConfig {}, vod_row, vod, StockRange.D1, vt_full())
+    }
+    let rendered = bytes_into_str(sv.text)
+    assert rendered.contains("125.95p")
+    assert rendered.contains("125.02p – 127.25p")
+    assert rendered.contains("127.05p")
+    assert rendered.contains("96.92p – 132.07p")
+    assert !rendered.contains("£")
+
+    let vusa_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"VUSA.L\",\"shortName\":\"VANGUARD S&P\",\"currency\":\"GBP\",\"exchangeName\":\"LSE\",\"regularMarketPrice\":109.887,\"chartPreviousClose\":109.60}}]}}"
+    let vusa_rec = stock_parse_chart_json(vusa_json, "VUSA.L", 0) ?? ""
+    let vusa = stock_parse_tsv(vusa_rec, 1000) ?? StockQuote {}
+    let vusa_row = stock_build_root_row(vusa, "VUSA.L")
+    assert vusa_row.title == "£109.89" && vusa_row.copy_text == "£109.89"
+}
+
 test "stock_parse_chart_json handles fallback fields, rounding, bounds, and errors" {
     // Non-object roots and invalid JSON return None to trigger query2 fallback.
     assert stock_parse_chart_json("{bad json", "AAPL", 0) is .None
@@ -120,9 +146,9 @@ test "stock_parse_chart_json handles fallback fields, rounding, bounds, and erro
     assert stock_parse_chart_json(zero_prev, "BAR", 2)
         == Option<str>.Some("OK\tBAR\tBAR\tUSD\t\t2000\t0\t2000\t2000\t2000\t2000\t0\t2\t1500\n")
     // Negative half-cent rounding rounds away from zero.
-    let neg_json = "{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":-0.125,\"chartPreviousClose\":0.0}}]}}"
+    let neg_json = "{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":-1.125,\"chartPreviousClose\":0.0}}]}}"
     assert stock_parse_chart_json(neg_json, "NEG", 0)
-        == Option<str>.Some("OK\tNEG\tNEG\tUSD\t\t-13\t0\t-13\t-13\t-13\t-13\t0\t0\t\n")
+        == Option<str>.Some("OK\tNEG\tNEG\tUSD\t\t-113\t0\t-113\t-113\t-113\t-113\t0\t0\t\n")
 }
 
 test "stock_parse_chart_json strips control chars, truncates UTF-8 at 256 bytes, and downsamples to 48 points" {
@@ -233,4 +259,83 @@ test "stock_net_step and stock_net_on_event sequence fallback, ignore stale seq,
             == Option<str>.Some("ERR\tZZZZ\t0\tNo market price\n")
         assert !http.stock.active && http.stock.req_id == 0
     }
+}
+
+test "stock_parse_chart_json preserves sub-dollar precision, deltas, and chart points" {
+    let shib_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"SHIB-USD\",\"shortName\":\"SHIBA INU USD\",\"currency\":\"USD\",\"exchangeName\":\"CCC\",\"regularMarketPrice\":0.0000031,\"chartPreviousClose\":0.0000030513,\"regularMarketDayLow\":0.0000030,\"regularMarketDayHigh\":0.0000032,\"fiftyTwoWeekLow\":0.0000025,\"fiftyTwoWeekHigh\":0.0000090},\"indicators\":{\"quote\":[{\"close\":[0.00000305,0.00000312,0.0000031]}]}}]}}"
+    let shib = stock_parse_tsv(stock_parse_chart_json(shib_json, "SHIB-USD", 0) ?? "", 1000) ?? StockQuote {}
+    assert shib.status is StockStatus.Ready && shib.points.len() == 3
+    let shib_row = stock_build_root_row(shib, "SHIB-USD")
+    assert shib_row.title == "$0.0000031" && shib_row.copy_text == "$0.0000031"
+    assert shib_row.subtitle.contains("(+1.60%)")
+    let sv_shib = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv_shib, GlassConfig {}, shib_row, shib, StockRange.D1, vt_full())
+    }
+    let shib_txt = bytes_into_str(sv_shib.text)
+    assert !shib_txt.contains("Loading chart")
+    assert shib_txt.contains("$0.000003 – $0.0000032")
+    assert shib_txt.contains("$0.0000030513")
+
+    let doge_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"DOGE-USD\",\"currency\":\"USD\",\"regularMarketPrice\":0.04662,\"chartPreviousClose\":0.046232108},\"indicators\":{\"quote\":[{\"close\":[0.04623,0.04662]}]}}]}}"
+    let doge = stock_parse_tsv(stock_parse_chart_json(doge_json, "DOGE-USD", 0) ?? "", 1000) ?? StockQuote {}
+    let doge_row = stock_build_root_row(doge, "DOGE-USD")
+    assert doge_row.title == "$0.04662" && doge_row.subtitle.contains("(+0.84%)")
+    let sv_doge = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv_doge, GlassConfig {}, doge_row, doge, StockRange.D1, vt_full())
+    }
+    assert !bytes_into_str(sv_doge.text).contains("-$")
+
+    let buru_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"BURU\",\"currency\":\"USD\",\"regularMarketPrice\":0.042,\"chartPreviousClose\":0.0477}}]}}"
+    let buru = stock_parse_tsv(stock_parse_chart_json(buru_json, "BURU", 0) ?? "", 1000) ?? StockQuote {}
+    let buru_row = stock_build_root_row(buru, "BURU")
+    assert buru_row.title == "$0.042" && buru_row.subtitle == "▼ -$0.0057 (-11.95%)"
+
+    let penny_gbp = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AIM.L\",\"currency\":\"GBp\",\"regularMarketPrice\":0.425,\"chartPreviousClose\":0.40}}]}}"
+    let aim = stock_parse_tsv(stock_parse_chart_json(penny_gbp, "AIM.L", 0) ?? "", 1000) ?? StockQuote {}
+    assert stock_build_root_row(aim, "AIM.L").title == "0.425p"
+}
+
+test "1D stock chart uses Yahoo timestamps and gmtoffset for axis labels and point spacing" {
+    // Base midnight UTC: 2026-12-30 00:00:00 UTC = 1798588800 (exact multiple of 86400).
+    let day: i64 = 1_798_588_800
+    // BTC-USD: 00:00 to 05:28 UTC.
+    let btc_json = "{\"chart\":{\"result\":[{\"meta\":{\"currency\":\"USD\",\"gmtoffset\":0,\"regularMarketPrice\":90000.0,\"chartPreviousClose\":89000.0},\"timestamp\":[${day},${day + 10_000},${day + 5 * 3_600 + 28 * 60}],\"indicators\":{\"quote\":[{\"close\":[89000,89500,90000]}]}}]}}"
+    let btc = stock_parse_tsv(stock_parse_chart_json(btc_json, "BTC-USD", 0) ?? "", day) ?? StockQuote {}
+    let btc_lbls = stock_axis_labels(btc, StockRange.D1)
+    assert btc_lbls[0] == "12:00a" && btc_lbls[3] == "5:28a"
+    let sv = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv, GlassConfig {}, stock_build_root_row(btc, "BTC-USD"), btc, StockRange.D1, vt_full())
+    }
+    let btc_txt = bytes_into_str(sv.text)
+    assert btc_txt.contains("12:00a") && btc_txt.contains("5:28a") && !btc_txt.contains("4:00p")
+
+    // VOD.L: 08:00 to 16:30 London (UTC+0).
+    let vod_json = "{\"chart\":{\"result\":[{\"meta\":{\"currency\":\"GBp\",\"gmtoffset\":0,\"regularMarketPrice\":125.95,\"chartPreviousClose\":127.05},\"timestamp\":[${day + 8 * 3_600},${day + 16 * 3_600 + 1_800}],\"indicators\":{\"quote\":[{\"close\":[127.05,125.95]}]}}]}}"
+    let vod = stock_parse_tsv(stock_parse_chart_json(vod_json, "VOD.L", 0) ?? "", day) ?? StockQuote {}
+    let vod_lbls = stock_axis_labels(vod, StockRange.D1)
+    assert vod_lbls[0] == "8:00a" && vod_lbls[3] == "4:30p"
+
+    // ^HSI: 09:30 to 13:13 HKT (UTC+8 = 28800), with a null lunch-break bar between 12:00 and 13:00.
+    let hkt: i64 = 28_800
+    let t_open = day + 9 * 3_600 + 1_800 - hkt
+    let t_noon = day + 12 * 3_600 - hkt
+    let t_lunch = day + 12 * 3_600 + 1_800 - hkt
+    let t_pm = day + 13 * 3_600 - hkt
+    let t_last = day + 13 * 3_600 + 13 * 60 - hkt
+    let hsi_json = "{\"chart\":{\"result\":[{\"meta\":{\"currency\":\"HKD\",\"gmtoffset\":28800,\"regularMarketPrice\":20100.0,\"chartPreviousClose\":20000.0},\"timestamp\":[${t_open},${t_noon},${t_lunch},${t_pm},${t_last}],\"indicators\":{\"quote\":[{\"close\":[20000,20050,null,20080,20100]}]}}]}}"
+    let hsi = stock_parse_tsv(stock_parse_chart_json(hsi_json, "^HSI", 0) ?? "", day) ?? StockQuote {}
+    let hsi_lbls = stock_axis_labels(hsi, StockRange.D1)
+    assert hsi_lbls[0] == "9:30a" && hsi_lbls[3] == "1:13p"
+    // 13:00 is 210/223 (~0.94) of the way from 09:30 to 13:13, not 2/3 (~0.67).
+    assert hsi.points.len() == 4 && stock_point_x_frac(hsi, 2, true) > 0.90
+
+    // AAPL: 09:30 to 16:00 EST (UTC-5 = -18000).
+    let est: i64 = -18_000
+    let aapl_json = "{\"chart\":{\"result\":[{\"meta\":{\"currency\":\"USD\",\"gmtoffset\":-18000,\"regularMarketPrice\":250.0,\"chartPreviousClose\":248.0},\"timestamp\":[${day + 9 * 3_600 + 1_800 - est},${day + 16 * 3_600 - est}],\"indicators\":{\"quote\":[{\"close\":[248,250]}]}}]}}"
+    let aapl = stock_parse_tsv(stock_parse_chart_json(aapl_json, "AAPL", 0) ?? "", day) ?? StockQuote {}
+    let aapl_lbls = stock_axis_labels(aapl, StockRange.D1)
+    assert aapl_lbls[0] == "9:30a" && aapl_lbls[3] == "4:00p"
 }

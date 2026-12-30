@@ -6,7 +6,9 @@
 
 #define OS_LIN_LEFT_KEYS_MAX        1024uLL
 #define OS_LIN_LEFT_KEY_CHUNK       64u
-#define OS_LIN_PASTE_DELAY_NS       90000000L
+#define OS_LIN_PASTE_DELAY_NS       220000000L
+#define OS_LIN_WTYPE_MOD_DELAY_MS   "50"
+#define OS_LIN_PASTE_ARGV_CAP       16u
 #define OS_LIN_ARROW_DELAY_NS       50000000L
 #define OS_LIN_FOCUS_RETRY_NS       20000000L
 #define OS_LIN_FOCUS_RETRY_MAX      4
@@ -146,18 +148,21 @@ static inline bool os_lin_active_app_is_terminal(void) {
 
 // Populate a NULL-terminated argv for Ctrl+V (or Ctrl+Shift+V in terminals; Shift+Insert is
 // avoided because several terminals paste PRIMARY instead of CLIPBOARD). Returns argc, or 0 on
-// error. ydotool keycodes match <linux/input-event-codes.h>: KEY_LEFTCTRL=29, KEY_LEFTSHIFT=42,
-// KEY_V=47.
+// error. wtype pauses briefly after pressing modifiers so compositors (e.g. COSMIC) do not drop
+// Ctrl before the key press on a newly focused window. ydotool keycodes match
+// <linux/input-event-codes.h>: KEY_LEFTCTRL=29, KEY_LEFTSHIFT=42, KEY_V=47.
 static inline size_t os_lin_build_paste_argv(PasteTool tool, bool is_terminal, char **out, size_t cap) {
     if (!out || cap == 0) return 0;
     size_t k = 0;
     if (tool == PASTE_TOOL_WTYPE) {
-        size_t need = is_terminal ? 12u : 8u;
+        size_t need = is_terminal ? 14u : 10u;
         if (cap < need) return 0;
         out[k++] = (char *)"wtype";
         out[k++] = (char *)"-M";
         out[k++] = (char *)"ctrl";
         if (is_terminal) { out[k++] = (char *)"-M"; out[k++] = (char *)"shift"; }
+        out[k++] = (char *)"-s";
+        out[k++] = (char *)OS_LIN_WTYPE_MOD_DELAY_MS;
         out[k++] = (char *)"-k";
         out[k++] = (char *)"v";
         if (is_terminal) { out[k++] = (char *)"-m"; out[k++] = (char *)"shift"; }
@@ -259,9 +264,11 @@ static inline void os_lin_inject_left_keys(uint64_t host, PasteTool tool, uint64
 }
 
 // Wait for the clipboard writer to claim the selection (failing closed on error or timeout so
-// stale clipboard contents are never pasted) and for at least 90ms so Switchblade hides and focus
-// returns to the target window, then dispatch Ctrl+V (or Ctrl+Shift+V for terminals), step the
-// caret back for {cursor} when requested, and post one signed PasteDispatched event.
+// stale clipboard contents are never pasted) and for at least OS_LIN_PASTE_DELAY_NS (220ms) so
+// Switchblade hides and focus returns to the target window (including newly opened windows on
+// compositors such as COSMIC where focus return can take ~170ms), then dispatch Ctrl+V (or
+// Ctrl+Shift+V for terminals), step the caret back for {cursor} when requested, and post one
+// signed PasteDispatched event.
 static inline void *paste_dispatch_thread(void *arg) {
     LinuxPasteJob job = *(LinuxPasteJob *)arg;
     free(arg);
@@ -290,7 +297,7 @@ static inline void *paste_dispatch_thread(void *arg) {
     if (gui2_linux_shell_is_headless(job.host)) return NULL;
 
     bool is_terminal = os_lin_active_app_is_terminal();
-    char *argv[12];
+    char *argv[OS_LIN_PASTE_ARGV_CAP];
     bool ok = os_lin_build_paste_argv(job.tool, is_terminal, argv, sizeof(argv) / sizeof(argv[0])) > 0 &&
               os_lin_run_paste_cmd(argv);
     if (ok && job.cursor_back > 0uLL && job.cursor_back <= OS_LIN_LEFT_KEYS_MAX) {

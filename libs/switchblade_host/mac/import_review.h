@@ -1,5 +1,21 @@
 #pragma once
 
+// Lower the launcher panel below NSModalPanelWindowLevel while a modal import dialog runs.
+// AppKit's -[NSAlert runModal] resets the alert window to NSModalPanelWindowLevel, which would
+// otherwise sit behind the launcher panel at NSStatusWindowLevel.
+static inline void launcher_import_prepare_modal(NSWindow *launcher_panel, bool launcher_visible,
+                                                 NSWindow *modal_window) {
+    if (launcher_panel && (launcher_visible || launcher_panel.isVisible)) {
+        launcher_panel.level = NSNormalWindowLevel;
+    }
+    if (modal_window) {
+        modal_window.level = MAX(NSModalPanelWindowLevel, NSStatusWindowLevel + 1);
+        modal_window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+                                          NSWindowCollectionBehaviorFullScreenAuxiliary;
+        modal_window.hidesOnDeactivate = NO;
+    }
+}
+
 // The native chooser has closed. Show the complete Blood plan before the only write.
 // Cancel is the default; Return carried over from the picker must never accept it.
 static uint64_t launcher_import_review(uint64_t host, const uint8_t *lines, uint64_t len,
@@ -39,10 +55,12 @@ static uint64_t launcher_import_review(uint64_t host, const uint8_t *lines, uint
             accept.keyEquivalent = @"\r";
             accept.keyEquivalentModifierMask = NSEventModifierFlagCommand;
         }
-        NSWindow *panel = desktop_window(d);
-        a.window.level = MAX(NSModalPanelWindowLevel, panel.level + 1);
         if (!launcher_import_begin()) return 0;
+        NSWindow *panel = desktop_window(d);
+        [a layout];
+        launcher_import_prepare_modal(panel, atomic_load(&d->visible), a.window);
         [NSApp activate];
+        [a.window orderFrontRegardless];
         NSModalResponse choice = [a runModal];
         launcher_import_end();
         if (desktop_current() != d) return 0;

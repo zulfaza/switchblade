@@ -302,3 +302,75 @@ static inline void sb_zwlr_layer_surface_v1_destroy(struct sb_zwlr_layer_surface
     wl_proxy_marshal_flags((struct wl_proxy *)ls, SB_WLR_LAYER_SURFACE_DESTROY, NULL,
                            wl_proxy_get_version((struct wl_proxy *)ls), WL_MARSHAL_FLAG_DESTROY);
 }
+
+// ---- wp_cursor_shape_manager_v1 / wp_cursor_shape_device_v1 (staging, v1) ----
+
+struct sb_wp_cursor_shape_manager_v1;
+struct sb_wp_cursor_shape_device_v1;
+
+enum {
+    SB_WP_CURSOR_SHAPE_MGR_DESTROY     = 0,
+    SB_WP_CURSOR_SHAPE_MGR_GET_POINTER = 1,
+    SB_WP_CURSOR_SHAPE_DEV_DESTROY     = 0,
+    SB_WP_CURSOR_SHAPE_DEV_SET_SHAPE   = 1,
+    SB_WP_CURSOR_SHAPE_DEFAULT         = 1,
+};
+
+static const struct wl_message sb_wp_cursor_shape_device_v1_requests[] = {
+    { "destroy",   "",   (const struct wl_interface **)sb_wl_null_types },
+    { "set_shape", "uu", (const struct wl_interface **)sb_wl_null_types },
+};
+
+static const struct wl_interface sb_wp_cursor_shape_device_v1_interface = {
+    "wp_cursor_shape_device_v1", 1,
+    2, sb_wp_cursor_shape_device_v1_requests,
+    0, NULL,
+};
+
+static const struct wl_interface *const sb_wp_cursor_shape_mgr_ptr_types[] = {
+    &sb_wp_cursor_shape_device_v1_interface,
+    &wl_pointer_interface,
+};
+
+static const struct wl_interface *const sb_wp_cursor_shape_mgr_tool_types[] = {
+    &sb_wp_cursor_shape_device_v1_interface,
+    NULL,
+};
+
+static const struct wl_message sb_wp_cursor_shape_manager_v1_requests[] = {
+    { "destroy",            "",   (const struct wl_interface **)sb_wl_null_types },
+    { "get_pointer",        "no", (const struct wl_interface **)sb_wp_cursor_shape_mgr_ptr_types },
+    { "get_tablet_tool_v2", "no", (const struct wl_interface **)sb_wp_cursor_shape_mgr_tool_types },
+};
+
+static const struct wl_interface sb_wp_cursor_shape_manager_v1_interface = {
+    "wp_cursor_shape_manager_v1", 1,
+    3, sb_wp_cursor_shape_manager_v1_requests,
+    0, NULL,
+};
+
+static inline void sb_wp_cursor_shape_manager_v1_destroy(struct sb_wp_cursor_shape_manager_v1 *mgr) {
+    wl_proxy_marshal_flags((struct wl_proxy *)mgr, SB_WP_CURSOR_SHAPE_MGR_DESTROY, NULL,
+                           wl_proxy_get_version((struct wl_proxy *)mgr), WL_MARSHAL_FLAG_DESTROY);
+}
+
+static inline struct sb_wp_cursor_shape_device_v1 *sb_wp_cursor_shape_manager_v1_get_pointer(
+    struct sb_wp_cursor_shape_manager_v1 *mgr, struct wl_pointer *pointer
+) {
+    return (struct sb_wp_cursor_shape_device_v1 *)wl_proxy_marshal_flags(
+        (struct wl_proxy *)mgr, SB_WP_CURSOR_SHAPE_MGR_GET_POINTER,
+        &sb_wp_cursor_shape_device_v1_interface,
+        wl_proxy_get_version((struct wl_proxy *)mgr), 0, NULL, pointer);
+}
+
+static inline void sb_wp_cursor_shape_device_v1_destroy(struct sb_wp_cursor_shape_device_v1 *dev) {
+    wl_proxy_marshal_flags((struct wl_proxy *)dev, SB_WP_CURSOR_SHAPE_DEV_DESTROY, NULL,
+                           wl_proxy_get_version((struct wl_proxy *)dev), WL_MARSHAL_FLAG_DESTROY);
+}
+
+static inline void sb_wp_cursor_shape_device_v1_set_shape(
+    struct sb_wp_cursor_shape_device_v1 *dev, uint32_t serial, uint32_t shape
+) {
+    wl_proxy_marshal_flags((struct wl_proxy *)dev, SB_WP_CURSOR_SHAPE_DEV_SET_SHAPE, NULL,
+                           wl_proxy_get_version((struct wl_proxy *)dev), 0, serial, shape);
+}

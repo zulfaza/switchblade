@@ -301,6 +301,45 @@ static void run_unit_tests(void) {
     sb_sh_xcb_repeat_reset(&xr);
     assert(!sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 900u));
 
+    // 11. Keypad navigation keys match dedicated keys with Num Lock off, and type digits/dot with Num Lock on.
+    _Static_assert(XKB_KEY_KP_Prior == XKB_KEY_KP_Page_Up, "KP_Prior and KP_Page_Up share a keysym");
+    _Static_assert(XKB_KEY_KP_Next == XKB_KEY_KP_Page_Down, "KP_Next and KP_Page_Down share a keysym");
+    init_layout(&s, "us", NULL, NULL);
+    xkb_mod_mask_t num = mod_bit(s.xkb_map, XKB_MOD_NAME_NUM);
+    assert(num != 0u);
+    press(&s, KEY_KP8, 0, 0);     expect_key("kp Up (numlock off)", 0xF700, 0);
+    press(&s, KEY_KP2, 0, 0);     expect_key("kp Down (numlock off)", 0xF701, 0);
+    press(&s, KEY_KP4, 0, 0);     expect_key("kp Left (numlock off)", 0xF702, 0);
+    press(&s, KEY_KP6, 0, 0);     expect_key("kp Right (numlock off)", 0xF703, 0);
+    press(&s, KEY_KPDOT, 0, 0);   expect_key("kp Delete (numlock off)", 0xF728, 0);
+    press(&s, KEY_KP7, 0, 0);     expect_key("kp Home (numlock off)", 0xF729, 0);
+    press(&s, KEY_KP1, 0, 0);     expect_key("kp End (numlock off)", 0xF72B, 0);
+    press(&s, KEY_KP9, 0, 0);     expect_key("kp Page_Up (numlock off)", 0xF72C, 0);
+    press(&s, KEY_KP3, 0, 0);     expect_key("kp Page_Down (numlock off)", 0xF72D, 0);
+    press(&s, KEY_KPENTER, 0, 0); expect_key("kp Enter (numlock off)", 13, 0);
+
+    // Num Lock locked: keypad keys emit digits/decimal while KP_Enter still submits.
+    const struct { uint32_t ev; uint32_t cp; const char *label; } kp_num[] = {
+        { KEY_KP1, '1', "kp 1 (numlock on)" },
+        { KEY_KP2, '2', "kp 2 (numlock on)" },
+        { KEY_KP3, '3', "kp 3 (numlock on)" },
+        { KEY_KP4, '4', "kp 4 (numlock on)" },
+        { KEY_KP6, '6', "kp 6 (numlock on)" },
+        { KEY_KP7, '7', "kp 7 (numlock on)" },
+        { KEY_KP8, '8', "kp 8 (numlock on)" },
+        { KEY_KP9, '9', "kp 9 (numlock on)" },
+        { KEY_KPDOT, '.', "kp . (numlock on)" },
+    };
+    for (size_t i = 0; i < sizeof(kp_num) / sizeof(kp_num[0]); i++) {
+        xkb_state_update_mask(s.xkb_st, 0, 0, num, 0, 0, 0);
+        sb_sh_push_xkb_key(&s, KC(kp_num[i].ev), 0, false, false);
+        expect_text(kp_num[i].label, kp_num[i].cp);
+    }
+    xkb_state_update_mask(s.xkb_st, 0, 0, num, 0, 0, 0);
+    sb_sh_push_xkb_key(&s, KC(KEY_KPENTER), 0, false, false);
+    expect_key("kp Enter (numlock on)", 13, 0);
+    sb_sh_xkb_cleanup(&s);
+
     printf("keys_linux_test: unit tests passed\n");
 }
 

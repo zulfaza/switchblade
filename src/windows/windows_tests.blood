@@ -419,15 +419,308 @@ test "live Windows Close and Quit wait for a fresh snapshot before dropping rows
     } }
 }
 
+test "live macOS Close and Quit wait for a fresh snapshot before dropping rows or reporting success" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, WindowsSimStore, AppTest } { provide { Windows.Sim, Clipboard.None, Apps.None } {
+        let app = "1001\tcom.apple.Terminal\tTerminal\t/System/Applications/Utilities/Terminal.app"
+        let row_a = "WIN\t42\t${app}\tsleep\t5\t0\n"
+        let row_b = "WIN\t43\t${app}\tzsh\t1\t1\n"
+        let row_c = "WIN\t44\t1002\tcom.apple.Safari\tSafari\t/Applications/Safari.app\tDocs\t1\t2\n"
+        let all_three = "WINS_V1\n${row_a}${row_b}${row_c}"
+        let two_left = "WINS_V1\n${row_b}${row_c}"
+        let one_left = "WINS_V1\n${row_c}"
+
+        WindowsSimControl.set_windows_tsv(all_three)
+        let st = test_launcher(ViewMode.Windows, false)
+        st.platform = Platform.MacOS
+        st.visible = true
+        windows_refresh(mut st.live.windows, host, st.run_mode(), "", 1000)
+        app_windows_on_ready(mut st, host, 1001)
+        assert st.live.windows.items.len() == 3
+
+        // Declined Close keeps both Terminal rows and reports the window is still open.
+        app_exec_window_action(mut st, host, RowActionKind.WinClose, 100)
+        assert st.live.windows.items.len() == 3 && st.overlay.toast == "Closing window…"
+        assert st.live.windows.closing.len() == 1 && st.live.windows.closing[0].wid == 42
+        app_windows_on_ready(mut st, host, 1002)
+        assert st.live.windows.items.len() == 3 && st.overlay.toast == "Closing window…"
+        app_windows_quit_tick(mut st, host, 100 + WIN_CLOSE_LIMIT_NS)
+        assert st.overlay.toast == "Window is still open" && app_windows_quit_due(st) is .None
+
+        // Accepted Close drops the row and confirms.
+        app_exec_window_action(mut st, host, RowActionKind.WinClose, 200)
+        WindowsSimControl.set_windows_tsv(two_left)
+        app_windows_on_ready(mut st, host, 1003)
+        assert st.live.windows.items.len() == 2 && st.live.windows.items[0].wid == 43
+        assert st.overlay.toast == "Closed window"
+
+        // Declined Quit keeps Terminal's row and says it is still open.
+        app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, 300)
+        assert st.live.windows.items.len() == 2 && st.overlay.toast == "Quitting Terminal…"
+        assert windows_quitting(st.live.windows, 1001)
+        app_windows_on_ready(mut st, host, 1004)
+        assert st.live.windows.items.len() == 2 && st.overlay.toast == "Quitting Terminal…"
+        app_windows_quit_tick(mut st, host, 300 + WIN_QUIT_LIMIT_NS)
+        assert st.overlay.toast == "Terminal is still running" && app_windows_quit_due(st) is .None
+
+        // Accepted Quit drops Terminal's rows and confirms.
+        app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, 400)
+        WindowsSimControl.set_windows_tsv(one_left)
+        app_windows_on_ready(mut st, host, 1005)
+        assert st.live.windows.items.len() == 1 && st.live.windows.items[0].wid == 44
+        assert st.overlay.toast == "Quit Terminal"
+
+        // Rejected Close/Minimize on live macOS queues a refresh to drop stale rows.
+        let reqs_before = WindowsSimControl.request_count()
+        st.live.windows.items[0].pid = 0
+        app_exec_window_action(mut st, host, RowActionKind.WinClose, 500)
+        assert st.overlay.toast == "Couldn't close window" && WindowsSimControl.request_count() == reqs_before + 1
+        app_exec_window_action(mut st, host, RowActionKind.WinMinimize, 600)
+        assert st.overlay.toast == "Couldn't update window" && WindowsSimControl.request_count() == reqs_before + 2
+
+        // Demo mode on macOS stays optimistic because no native worker runs.
+        let demo = test_launcher(ViewMode.Windows, true)
+        demo.platform = Platform.MacOS
+        demo.live.windows = WindowsState.demo()
+        app_exec_window_action(mut demo, host, RowActionKind.WinClose, 700)
+        assert demo.live.windows.items.len() == 4 && demo.overlay.toast == "Closed window"
+    } }
+}
+
+test "reopened Switch Window refreshes and drops a window closed while hidden" {
+    provide { std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock, WindowsSimStore, Windows.Sim, Clipboard.None, Apps.None } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Windows, false)
+            st.overrides.return_to_root = ReturnToRoot.Automatic
+            st.platform = Platform.MacOS
+            st.visible = true
+            std.sim.ClockCtrl.set_mono(1_000_000_000)
+            let draft = "WIN\t42\t1001\tcom.apple.TextEdit\tTextEdit\t/System/Applications/TextEdit.app\tDraft.txt\t5\t0\n"
+            let notes = "WIN\t43\t1001\tcom.apple.TextEdit\tTextEdit\t/System/Applications/TextEdit.app\tNotes.txt\t1\t1\n"
+            WindowsSimControl.set_windows_tsv("WINS_V1\n${draft}${notes}")
+            windows_refresh(mut st.live.windows, host, st.run_mode(), "", 1000)
+            app_windows_on_ready(mut st, host, 1000)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+            assert !st.visible
+
+            // Draft.txt closes while hidden; reopening within the 60s grace period refreshes.
+            WindowsSimControl.set_windows_tsv("WINS_V1\n${notes}")
+            let reqs_before = WindowsSimControl.request_count()
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.mode is ViewMode.Windows
+            assert WindowsSimControl.request_count() == reqs_before + 1
+            assert st.live.windows.items.len() == 1 && st.live.windows.items[0].wid == 43
+            assert st.selected == 0 && st.live.windows.selected == 0
+        }
+    }
+}
+
+test "open Switch Window Actions menu closes when its target disappears or changes" {
+    provide { std.sys.Host, WindowsSimStore, AppTest } { provide { Windows.Sim, Clipboard.None, Apps.None } {
+        let host = HostHandle { raw: 0 }
+        let notepad = "WIN\t42\t1001\tnotepad.exe\tNotepad\tC:\\Windows\\notepad.exe\tDraft\t5\t0\n"
+        let notepad_min = "WIN\t42\t1001\tnotepad.exe\tNotepad\tC:\\Windows\\notepad.exe\tDraft\t2\t0\n"
+        let reused_wid = "WIN\t42\t1002\teditor.exe\tEditor\tC:\\Apps\\editor.exe\tMain\t1\t0\n"
+        let editor = "WIN\t44\t1002\teditor.exe\tEditor\tC:\\Apps\\editor.exe\tMain\t1\t1\n"
+
+        // Cases 0..2: target disappears (Windows after Ctrl+W, macOS, Windows); menu closes.
+        for case: u64 in 0..3 {
+            WindowsSimControl.set_windows_tsv("WINS_V1\n${notepad}${editor}")
+            let st = test_launcher(ViewMode.Windows, false)
+            let vs = LauncherViewState.new()
+            st.platform = if case == 1 { Platform.MacOS } else { Platform.Windows }
+            st.visible = true
+            windows_refresh(mut st.live.windows, host, st.run_mode(), "", 1000)
+            if case == 0 { app_handle_key(mut st, mut vs, host, 'w', MOD_CMD, 100) }
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 200)
+            assert st.overlay.actions.open
+            st.rt.stale_actions_in_batch = false
+            WindowsSimControl.set_windows_tsv("WINS_V1\n${editor}")
+            app_windows_on_ready(mut st, host, 1002)
+            assert !st.overlay.actions.open && st.rt.stale_actions_in_batch
+        }
+
+        // Control: Notepad moves to another row; menu stays open and still quits Notepad (1001).
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${notepad}${editor}")
+        let st = test_launcher(ViewMode.Windows, false)
+        let vs = LauncherViewState.new()
+        st.platform = Platform.Windows
+        st.visible = true
+        windows_refresh(mut st.live.windows, host, st.run_mode(), "", 1000)
+        app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 200)
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${editor}${notepad}")
+        app_windows_on_ready(mut st, host, 1002)
+        assert st.overlay.actions.open && st.live.windows.selected == 1
+        app_set_actions_query(mut st, host, "quit")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 300)
+        let ops = WindowsSimControl.ops()
+        assert ops[ops.len() - 1] == "quit:1001" && st.overlay.toast == "Quitting Notepad…"
+
+        // Reused wid owned by another pid closes the menu instead of transferring it.
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${notepad}${editor}")
+        let st_reuse = test_launcher(ViewMode.Windows, false)
+        st_reuse.platform = Platform.Windows
+        st_reuse.visible = true
+        windows_refresh(mut st_reuse.live.windows, host, st_reuse.run_mode(), "", 1000)
+        app_open_actions(mut st_reuse, host)
+        assert st_reuse.overlay.actions.open
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${reused_wid}")
+        app_windows_on_ready(mut st_reuse, host, 1003)
+        assert !st_reuse.overlay.actions.open
+
+        // Minimized state flipping closes the menu so Minimize/Restore label cannot go stale.
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${notepad}")
+        let st_min = test_launcher(ViewMode.Windows, false)
+        st_min.visible = true
+        windows_refresh(mut st_min.live.windows, host, st_min.run_mode(), "", 1000)
+        app_open_actions(mut st_min, host)
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${notepad_min}")
+        app_windows_on_ready(mut st_min, host, 1004)
+        assert !st_min.overlay.actions.open
+
+        // Empty list gaining a row closes the menu; synthetic macOS wid changing title closes it.
+        WindowsSimControl.set_windows_tsv("WINS_V1\n")
+        let st_empty = test_launcher(ViewMode.Windows, false)
+        st_empty.visible = true
+        windows_refresh(mut st_empty.live.windows, host, st_empty.run_mode(), "", 1000)
+        app_open_actions(mut st_empty, host)
+        assert st_empty.overlay.actions.open
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${editor}")
+        app_windows_on_ready(mut st_empty, host, 1005)
+        assert !st_empty.overlay.actions.open
+
+        let syn_a = "WIN\t2147483648\t1001\tcom.apple.TextEdit\tTextEdit\t/System/Applications/TextEdit.app\tDraft\t2\t0\n"
+        let syn_b = "WIN\t2147483648\t1001\tcom.apple.TextEdit\tTextEdit\t/System/Applications/TextEdit.app\tNotes\t2\t0\n"
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${syn_a}")
+        let st_syn = test_launcher(ViewMode.Windows, false)
+        st_syn.platform = Platform.MacOS
+        st_syn.visible = true
+        windows_refresh(mut st_syn.live.windows, host, st_syn.run_mode(), "", 1000)
+        app_open_actions(mut st_syn, host)
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${syn_b}")
+        app_windows_on_ready(mut st_syn, host, 1006)
+        assert !st_syn.overlay.actions.open
+    } }
+}
+
 test "windows_mac.m exposes the frame-management ops and never prints or captures the screen" {
     provide { std.sys.Host } {
         let m: str = std.sys.Fs.read_text("libs/switchblade_host/mac/windows_mac.m")?
         for needle in [
             "kAXPositionAttribute", "kAXSizeAttribute", "kAXFullScreenAttribute",
             "switchblade_mac_window_metrics_read", "switchblade_mac_window_set_frame",
+            "#include \"window_actions.h\"", "sb_win_mac_run_mutation(op, app, pid, wid32, target, wins_find_ax_window_exact,",
         ] {
             assert m.contains(needle)
         }
         assert !m.contains("NSLog") && !m.contains("printf") && !m.contains("CGWindowListCreateImage")
+        let h: str = std.sys.Fs.read_text("libs/switchblade_host/mac/window_actions.h")?
+        assert !h.contains("NSLog") && !h.contains("printf") && !h.contains("CGWindowListCreateImage")
     }
+}
+
+priv fn collect_windows_hold_text(platform: Platform, linux_keys: bool) -> str needs { TextMeasure } {
+    let vs = LauncherViewState.new()
+    vs.linux_keys = linux_keys
+    let w = WindowsState.demo()
+    w.hold = .AppSwitcher
+    render_windows_view(
+        mut vs, GlassConfig {}, w, "", 0.0, 0.0,
+        FrameOptions { mode: ViewMode.Windows, platform: platform },
+        ActionsMenuState {}, "",
+        ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H },
+    )
+    let text = bytes_into_str(vs.text)
+    let shown: Vec<str> = []
+    for run in vs.buffers.runs {
+        let from = run.byte_off.to_u64()
+        shown.push(text[from..(from + run.byte_len.to_u64())].clone())
+    }
+    let out = ""
+    for s in shown {
+        if s.contains("to switch, or") { out = s.clone() }
+    }
+    let start = if shown.len() > 10 { shown.len() - 10 } else { 0 }
+    for i: u64 in start..shown.len() {
+        out.push(" | ${shown[i]}")
+    }
+    out
+}
+
+test "held Alt+Tab switcher names Alt on Windows and Cmd on macOS" {
+    provide { std.sys.Host, SizeEchoMeasure } {
+        let win_out = collect_windows_hold_text(Platform.Windows, true)
+        assert win_out.contains("Release Alt to switch, or Alt+F to search…")
+        assert win_out.contains("Alt | W | Close")
+        assert win_out.contains("Alt | F | Search")
+        assert win_out.contains("Alt | Release to Switch")
+        assert !win_out.contains("⌘") && !win_out.contains("Ctrl")
+
+        let mac_out = collect_windows_hold_text(Platform.MacOS, false)
+        assert mac_out.contains("Release ⌘ to switch, or ⌘F to search…")
+        assert mac_out.contains("⌘ | W | Close")
+        assert mac_out.contains("⌘ | F | Search")
+        assert mac_out.contains("⌘ | Release to Switch")
+        assert !mac_out.contains("Alt")
+    }
+}
+
+priv fn make_windows_hold_state(platform: Platform, hold: bool) -> LauncherState {
+    let st = test_launcher(ViewMode.Windows, false)
+    st.platform = platform
+    st.visible = true
+    st.live.windows = WindowsState.demo()
+    st.live.windows.hold = if hold { .AppSwitcher } else { .None }
+    st
+}
+
+test "held Alt+Tab switcher answers Alt+F, Alt+W, and Search/Close footer clicks on Windows" {
+    provide { std.sys.Host, WindowsSimStore, AppTest } { provide { Windows.Sim, Clipboard.None, Apps.None } {
+        let host = HostHandle { raw: 0 }
+
+        // Windows: Alt+F and clicking Search pin the switcher open; Ctrl+F and Ctrl+Alt+F do not.
+        let vs = LauncherViewState.new()
+        let st_af = make_windows_hold_state(Platform.Windows, true)
+        app_handle_key(mut st_af, mut vs, host, 'f', MOD_ALT, 100)
+        assert st_af.live.windows.hold is .None
+
+        let st_cs = make_windows_hold_state(Platform.Windows, true)
+        assert app_handle_footer_hint_click(mut st_cs, mut vs, host, "Search", 100)
+        assert st_cs.live.windows.hold is .None
+
+        let st_cf = make_windows_hold_state(Platform.Windows, true)
+        app_handle_key(mut st_cf, mut vs, host, 'f', MOD_CMD, 100)
+        assert st_cf.live.windows.hold is .AppSwitcher
+        app_handle_key(mut st_cf, mut vs, host, 'f', MOD_CMD | MOD_ALT, 110)
+        assert st_cf.live.windows.hold is .AppSwitcher
+
+        // Windows: Alt+W and clicking Close close while Alt is held; Ctrl+Alt+W and unheld Alt+W do not.
+        let st_aw = make_windows_hold_state(Platform.Windows, true)
+        app_handle_key(mut st_aw, mut vs, host, 'w', MOD_ALT, 100)
+        assert st_aw.overlay.toast.len() > 0
+
+        let st_cc = make_windows_hold_state(Platform.Windows, true)
+        assert app_handle_footer_hint_click(mut st_cc, mut vs, host, "Close", 100)
+        assert st_cc.overlay.toast.len() > 0
+
+        let st_caw = make_windows_hold_state(Platform.Windows, true)
+        app_handle_key(mut st_caw, mut vs, host, 'w', MOD_CMD | MOD_ALT, 100)
+        assert st_caw.overlay.toast.len() == 0
+
+        let st_unheld = make_windows_hold_state(Platform.Windows, false)
+        app_handle_key(mut st_unheld, mut vs, host, 'w', MOD_ALT, 100)
+        assert st_unheld.overlay.toast.len() == 0
+
+        // macOS control: Cmd+F and clicking Search still pin the switcher open.
+        let st_mac_f = make_windows_hold_state(Platform.MacOS, true)
+        app_handle_key(mut st_mac_f, mut vs, host, 'f', MOD_CMD, 100)
+        assert st_mac_f.live.windows.hold is .None
+
+        let st_mac_cs = make_windows_hold_state(Platform.MacOS, true)
+        assert app_handle_footer_hint_click(mut st_mac_cs, mut vs, host, "Search", 100)
+        assert st_mac_cs.live.windows.hold is .None
+    } }
 }

@@ -70,7 +70,7 @@ static const struct wl_keyboard_listener kbd_l = {
 };
 
 static void wl_ptr_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)p;(void)s; LinuxShell *sh = (LinuxShell *)d;
+    LinuxShell *sh = (LinuxShell *)d; if (sf) sb_sh_wl_cursor_set_default(sh, p, s);
     sh->wl_ptr_surf = sf;
     if (sf != sh->wl_surf) return;
     sh->ptr_x = wl_fixed_to_double(x); sh->ptr_y = wl_fixed_to_double(y);
@@ -81,6 +81,10 @@ static void wl_ptr_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_su
     (void)p;(void)s; LinuxShell *sh = (LinuxShell *)d;
     if (sh->wl_ptr_surf == sf) sh->wl_ptr_surf = NULL;
     sb_sh_wl_scroll_reset(&sh->wl_scroll);
+    if (sf && sf == sh->wl_surf) {
+        if (!sh->wl_ptr_down) sb_sh_push_ev(sh, (HostEvent){ .kind = GUI2_EV_MOVE, .a = -16, .b = -16, .t_ns = sb_sh_mono_ns() });
+        sh->wl_ptr_down = false;
+    }
 }
 static void wl_ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)p;(void)t; LinuxShell *sh = (LinuxShell *)d;
@@ -100,8 +104,11 @@ static void wl_ptr_btn(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, ui
     if (sh->wl_ptr_surf != sh->wl_surf) return;
     uint32_t mods = sb_sh_normalize_mods(sb_sh_xkb_mods(sh->xkb_st));
     double inv_ui = (sh->ui_scale > 0.0f) ? (1.0 / (double)sh->ui_scale) : 1.0;
-    if (btn == 272u) sb_sh_push_ev(sh, (HostEvent){ .kind = (st == WL_POINTER_BUTTON_STATE_PRESSED ? GUI2_EV_DOWN : GUI2_EV_UP),
-                                                    .mods = mods, .a = (int32_t)lround(sh->ptr_x * inv_ui * 16.0), .b = (int32_t)lround(sh->ptr_y * inv_ui * 16.0), .t_ns = sb_sh_mono_ns() });
+    if (btn == 272u) {
+        sh->wl_ptr_down = (st == WL_POINTER_BUTTON_STATE_PRESSED);
+        sb_sh_push_ev(sh, (HostEvent){ .kind = (sh->wl_ptr_down ? GUI2_EV_DOWN : GUI2_EV_UP),
+                                       .mods = mods, .a = (int32_t)lround(sh->ptr_x * inv_ui * 16.0), .b = (int32_t)lround(sh->ptr_y * inv_ui * 16.0), .t_ns = sb_sh_mono_ns() });
+    }
 }
 static void wl_ptr_flush_scroll(LinuxShell *sh) {
     int32_t dx16 = 0, dy16 = 0;
@@ -130,7 +137,6 @@ static const struct wl_pointer_listener ptr_l = {
 #endif
 };
 
-
 static void wl_seat_caps(void *d, struct wl_seat *st, uint32_t caps) {
     LinuxShell *s = (LinuxShell *)d;
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !s->wl_kbd) {
@@ -146,6 +152,7 @@ static void wl_seat_caps(void *d, struct wl_seat *st, uint32_t caps) {
         s->wl_ptr = wl_seat_get_pointer(st);
         wl_pointer_add_listener(s->wl_ptr, &ptr_l, s);
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && s->wl_ptr) {
+        sb_sh_wl_cursor_release_ptr(s);
         if (wl_pointer_get_version(s->wl_ptr) >= WL_POINTER_RELEASE_SINCE_VERSION) wl_pointer_release(s->wl_ptr);
         else wl_pointer_destroy(s->wl_ptr);
         s->wl_ptr = NULL;
@@ -295,6 +302,7 @@ static void wayland_cleanup(LinuxShell *s) {
     sb_sh_wl_destroy_surface_exts(s);
     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
     if (s->wl_kbd) { wl_keyboard_destroy(s->wl_kbd); s->wl_kbd = NULL; }
+    sb_sh_wl_cursor_release_ptr(s);
     if (s->wl_ptr) { wl_pointer_destroy(s->wl_ptr); s->wl_ptr = NULL; }
     sb_sh_wl_ime_destroy(s);
     if (s->wl_seat) { wl_seat_destroy(s->wl_seat); s->wl_seat = NULL; }
@@ -311,6 +319,8 @@ static void xcb_cleanup(LinuxShell *s) {
     sb_sh_focus_reset(&s->focus);
     s->xcb_rep.detectable = false;
     sb_sh_xcb_repeat_reset(&s->xcb_rep);
+    s->xcb_hk_rep.detectable = false;
+    sb_sh_xcb_hk_reset(&s->xcb_hk_rep, &s->xcb_hk_grab_kc);
     if (s->xcb_cmap && s->xcb_conn) { xcb_free_colormap(s->xcb_conn, s->xcb_cmap); s->xcb_cmap = 0; }
     if (s->xcb_conn) { xcb_disconnect(s->xcb_conn); s->xcb_conn = NULL; }
     s->xcb_win = 0;
@@ -447,10 +457,7 @@ bool sb_sh_try_xcb(LinuxShell *s) {
     xcb_visualid_t visual = scr->root_visual;
     uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
     uint32_t vals[4];
-    uint32_t ev_mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY |
-                       XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_BUTTON_PRESS |
-                       XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
-                       XCB_EVENT_MASK_BUTTON_MOTION | XCB_EVENT_MASK_FOCUS_CHANGE;
+    uint32_t ev_mask = SB_SH_XCB_WIN_EVENT_MASK;
 
     if (argb_vis != 0) {
         depth = 32;
@@ -597,7 +604,8 @@ static void pump_xcb_events(LinuxShell *s) {
             xcb_key_press_event_t *kp = (xcb_key_press_event_t *)ev;
             uint32_t hk_id = 0u;
             if (sb_hk_x11_handle_key_press(s->hk, kp, s->xcb_root, s->hk_recording, &hk_id)) {
-                if (hk_id != 0u) sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_HOTKEY, .a = (int32_t)hk_id, .t_ns = sb_sh_mono_ns() });
+                if (sb_sh_xcb_hk_should_fire(&s->xcb_hk_rep, &s->xcb_hk_grab_kc, hk_id, kp->detail, kp->time))
+                    sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_HOTKEY, .a = (int32_t)hk_id, .t_ns = sb_sh_mono_ns() });
             } else if (s->xkb_st) {
                 uint32_t mask = kp->state & 0xFFu;
                 uint32_t locked = mask & (uint32_t)(XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2);
@@ -609,10 +617,14 @@ static void pump_xcb_events(LinuxShell *s) {
         } else if (rt == XCB_KEY_RELEASE) {
             xcb_key_release_event_t *kr = (xcb_key_release_event_t *)ev;
             if (kr->event == s->xcb_win) sb_sh_xcb_repeat_release(&s->xcb_rep, kr->detail, kr->time);
+            else if (kr->event == s->xcb_root) sb_sh_xcb_hk_release(&s->xcb_hk_rep, &s->xcb_hk_grab_kc, kr->detail, kr->time);
         } else if (rt == XCB_MOTION_NOTIFY) {
             xcb_motion_notify_event_t *mn = (xcb_motion_notify_event_t *)ev;
             sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_MOVE, .a = (int32_t)((float)mn->event_x / s->scale * 16.0f),
                                           .b = (int32_t)((float)mn->event_y / s->scale * 16.0f), .t_ns = sb_sh_mono_ns() });
+        } else if (rt == XCB_LEAVE_NOTIFY) {
+            if (sb_sh_xcb_should_clear_hover((const xcb_leave_notify_event_t *)ev, s->xcb_win))
+                sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_MOVE, .a = -16, .b = -16, .t_ns = sb_sh_mono_ns() });
         } else if (rt == XCB_BUTTON_PRESS || rt == XCB_BUTTON_RELEASE) {
             xcb_button_press_event_t *bp = (xcb_button_press_event_t *)ev;
             if (bp->detail == 1) {

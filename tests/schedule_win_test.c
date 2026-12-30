@@ -103,6 +103,8 @@ typedef struct {
     double start_date;
     double end_date;
     bool all_day;
+    const wchar_t *location;
+    const wchar_t *body;
 } MockApptSpec;
 
 typedef struct {
@@ -335,9 +337,12 @@ static HRESULT STDMETHODCALLTYPE mock_invoke(IDispatch *self, DISPID id, REFIID 
             V_BSTR(out) = SysAllocString(a->subject);
             return S_OK;
         case DID_LOCATION:
+            V_VT(out) = VT_BSTR;
+            V_BSTR(out) = SysAllocString(a->location ? a->location : L"");
+            return S_OK;
         case DID_BODY:
             V_VT(out) = VT_BSTR;
-            V_BSTR(out) = SysAllocString(L"");
+            V_BSTR(out) = SysAllocString(a->body ? a->body : L"");
             return S_OK;
         default:
             break;
@@ -480,16 +485,21 @@ static void test_fetch_skips_canceled_and_keeps_ongoing(void) {
 
     const MockApptSpec specs[] = {
         // #662: multi-day ongoing event started 2 days ago, control, past, and beyond horizon.
-        { L"EndedEarly", 0, midnight - 3.5, midnight - 1.5, false },
-        { L"Workshop", 0, midnight - 1.5, midnight + 2.5, false },
-        { L"Control", 0, midnight - 0.5, midnight + 1.5, false },
+        { L"EndedEarly", 0, midnight - 3.5, midnight - 1.5, false, NULL, NULL },
+        // #843: all-day events ending at or before today's midnight are dropped; today's stay.
+        { L"EndedOffsite", 0, midnight - 3.0, midnight, true, NULL, NULL },
+        { L"OngoingOffsite", 0, midnight - 2.0, midnight + 1.0, true, NULL, NULL },
+        { L"YesterdayAllDay", 0, midnight - 1.0, midnight, true, NULL, NULL },
+        { L"TodayAllDay", 0, midnight, midnight + 1.0, true, NULL, NULL },
+        { L"Workshop", 0, midnight - 1.5, midnight + 2.5, false, NULL, NULL },
+        { L"Control", 0, midnight - 0.5, midnight + 1.5, false, NULL, NULL },
         // #659: every OlMeetingStatus value (0, 1, 3 kept; 5 and 7 skipped).
-        { L"Solo", 0, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
-        { L"Organized", 1, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
-        { L"ActiveInvite", 3, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
-        { L"CanceledByOrg", 5, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
-        { L"CanceledInvite", 7, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false },
-        { L"BeyondHorizon", 0, midnight + 40.5, midnight + 40.5 + 1.0 / 24.0, false },
+        { L"Solo", 0, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false, NULL, NULL },
+        { L"Organized", 1, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false, NULL, NULL },
+        { L"ActiveInvite", 3, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false, NULL, NULL },
+        { L"CanceledByOrg", 5, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false, NULL, NULL },
+        { L"CanceledInvite", 7, midnight + 1.5, midnight + 1.5 + 0.5 / 24.0, false, NULL, NULL },
+        { L"BeyondHorizon", 0, midnight + 40.5, midnight + 40.5 + 1.0 / 24.0, false, NULL, NULL },
     };
 
     g_app = (MockDisp){ { &g_mock_vtbl }, MOCK_APP, 1u, NULL };
@@ -522,6 +532,10 @@ static void test_fetch_skips_canceled_and_keeps_ongoing(void) {
     assert(strstr(tsv, "\tWorkshop\t") != NULL);
     assert(strstr(tsv, "\tControl\t") != NULL);
     assert(strstr(tsv, "\tEndedEarly\t") == NULL);
+    assert(strstr(tsv, "\tEndedOffsite\t") == NULL);
+    assert(strstr(tsv, "\tYesterdayAllDay\t") == NULL);
+    assert(strstr(tsv, "\tOngoingOffsite\t") != NULL);
+    assert(strstr(tsv, "\tTodayAllDay\t") != NULL);
     assert(strstr(tsv, "\tBeyondHorizon\t") == NULL);
 
     assert(strstr(tsv, "\tSolo\t") != NULL);
@@ -534,6 +548,156 @@ static void test_fetch_skips_canceled_and_keeps_ongoing(void) {
 
     assert(g_app.refs == 1u && g_session.refs == 1u && g_folder.refs == 1u &&
            g_items.refs == 1u && g_range.refs == 1u);
+    for (size_t i = 0u; i < g_appt_count; i++) {
+        assert(g_appts[i].refs == 1u);
+        g_appts[i].appt = NULL;
+    }
+}
+
+static void assert_row_url(const char *tsv, const char *title, const char *want_url) {
+    char needle[128];
+    int nn = snprintf(needle, sizeof(needle), "\t%s\t", title);
+    assert(nn > 0 && (size_t)nn < sizeof(needle));
+    const char *hit = strstr(tsv, needle);
+    assert(hit != NULL);
+    // Walk back to start of line, then inspect TSV column 10 (URL) and column 11 (notes).
+    const char *line = hit;
+    while (line > tsv && line[-1] != '\n') line--;
+    const char *eol = strchr(line, '\n');
+    assert(eol != NULL);
+    const char *p = line;
+    for (int col = 0; col < 10; col++) {
+        const char *tab = memchr(p, '\t', (size_t)(eol - p));
+        assert(tab != NULL);
+        p = tab + 1;
+    }
+    const char *url_end = memchr(p, '\t', (size_t)(eol - p));
+    assert(url_end != NULL);
+    size_t got_len = (size_t)(url_end - p);
+    assert(got_len == strlen(want_url) && memcmp(p, want_url, got_len) == 0);
+}
+
+// #784: promote the first complete meeting URL from untruncated Location/Body before preview caps.
+static void test_fetch_extracts_long_meeting_links(void) {
+    SYSTEMTIME today;
+    GetLocalTime(&today);
+    today.wHour = 0; today.wMinute = 0; today.wSecond = 0; today.wMilliseconds = 0;
+    double midnight = 0.0;
+    assert(SystemTimeToVariantTime(&today, &midnight));
+    g_window_from = midnight - 1.0;
+    g_window_to = midnight + 32.0;
+
+    static const char *const k_zoom =
+        "https://us02web.zoom.us/j/81234567890?pwd=EXAMPLEexampleEXAMPLEexample0123.1";
+    static const wchar_t *const k_zoom_w =
+        L"https://us02web.zoom.us/j/81234567890?pwd=EXAMPLEexampleEXAMPLEexample0123.1";
+    static const wchar_t *const k_agenda =
+        L"Agenda\r\n1. Review the open release blockers and agree owners for each one.\r\n"
+        L"2. Walk through the customer feedback from last week and pick three items.\r\n"
+        L"3. Decide whether the beta goes out on Thursday or waits for the next train.\r\n"
+        L"4. Any other business, then five minutes for questions.\r\n\r\n";
+    static const wchar_t *const k_bg =
+        L"Background: this session continues the planning thread from the previous two weeks, "
+        L"so please read the shared notes first.\r\n";
+
+    wchar_t short_body[256], cross_body[1024], after_body[1024], long_loc[512];
+    assert(swprintf(short_body, 256u, L"Join Zoom Meeting\r\n%ls\r\n", k_zoom_w) > 0);
+    assert(swprintf(cross_body, 1024u, L"%lsJoin Zoom Meeting\r\n%ls\r\n", k_agenda, k_zoom_w) > 0);
+    assert(swprintf(after_body, 1024u, L"%ls%lsJoin Zoom Meeting\r\n%ls\r\n", k_bg, k_agenda, k_zoom_w) > 0);
+    assert(swprintf(long_loc, 512u,
+                    L"Building 4, Floor 3, North Wing Conference Room (near the east elevator bank, "
+                    L"ask reception for a visitor badge, sign in at the desk, and bring a laptop and charger) - overflow link: "
+                    L"https://meet.google.com/abc-defg-hij") > 0);
+
+    // A ~1900-byte Teams URL must fit in the emitted EV row without tripping sched_out_put's cap.
+    static const char *const k_teams_prefix = "https://teams.microsoft.com/l/meetup-join/demo?ctx=";
+    char long_url[1920];
+    wchar_t long_body[2200];
+    size_t plen = strlen(k_teams_prefix);
+    memcpy(long_url, k_teams_prefix, plen);
+    memset(long_url + plen, 'a', 1900u - plen - 1u);
+    long_url[1899] = 'Z';
+    long_url[1900] = 0;
+    const wchar_t *lead = L"Join the meeting now<";
+    size_t llen = wcslen(lead);
+    memcpy(long_body, lead, llen * sizeof(wchar_t));
+    for (size_t i = 0u; i < 1900u; i++) long_body[llen + i] = (wchar_t)(unsigned char)long_url[i];
+    long_body[llen + 1900u] = L'>';
+    long_body[llen + 1901u] = 0;
+
+    double s = midnight + 1.5;
+    double e = s + 0.5 / 24.0;
+    const MockApptSpec specs[] = {
+        { L"LinkShort", 0, s, e, false, NULL, short_body },
+        { L"LinkCross", 0, s, e, false, NULL, cross_body },
+        { L"LinkAfter", 0, s, e, false, NULL, after_body },
+        { L"LinkLongLoc", 0, s, e, false, long_loc, after_body },
+        { L"LinkBareLoc", 0, s, e, false, L"https://meet.google.com/", after_body },
+        { L"LinkGlued", 0, s, e, false, NULL, L"Join:https://zoom.us/j/123456789" },
+        { L"LinkHuge", 0, s, e, false, NULL, long_body },
+        { L"LinkNone", 0, s, e, false, L"Room B", L"No meeting link here." },
+    };
+
+    g_app = (MockDisp){ { &g_mock_vtbl }, MOCK_APP, 1u, NULL };
+    g_session = (MockDisp){ { &g_mock_vtbl }, MOCK_SESSION, 1u, NULL };
+    g_folder = (MockDisp){ { &g_mock_vtbl }, MOCK_FOLDER, 1u, NULL };
+    g_items = (MockDisp){ { &g_mock_vtbl }, MOCK_ITEMS, 1u, NULL };
+    g_range = (MockDisp){ { &g_mock_vtbl }, MOCK_RANGE, 1u, NULL };
+    g_appt_count = sizeof(specs) / sizeof(specs[0]);
+    for (size_t i = 0u; i < g_appt_count; i++) {
+        g_appts[i] = (MockDisp){ { &g_mock_vtbl }, MOCK_APPT, 1u, &specs[i] };
+    }
+    mock_active_app = (IUnknown *)&g_app.disp;
+    size_t len = 0u;
+    char *tsv = sched_fetch_outlook(30u, false, &len);
+    mock_active_app = NULL;
+    assert(tsv && len == strlen(tsv));
+
+    assert_row_url(tsv, "LinkShort", k_zoom);
+    assert_row_url(tsv, "LinkCross", k_zoom);
+    assert_row_url(tsv, "LinkAfter", k_zoom);
+    assert_row_url(tsv, "LinkLongLoc", "https://meet.google.com/abc-defg-hij");
+    assert_row_url(tsv, "LinkBareLoc", k_zoom);
+    assert_row_url(tsv, "LinkGlued", "https://zoom.us/j/123456789");
+    assert_row_url(tsv, "LinkHuge", long_url);
+    assert_row_url(tsv, "LinkNone", "");
+
+    free(tsv);
+    for (size_t i = 0u; i < g_appt_count; i++) {
+        assert(g_appts[i].refs == 1u);
+        g_appts[i].appt = NULL;
+    }
+
+    // #808: keep simultaneous same-title meetings with distinct links (including past the 383-byte
+    // notes preview), rooms, or notes, while collapsing exact duplicates (case-insensitive title).
+    wchar_t after_b[1024];
+    assert(swprintf(after_b, 1024u, L"%ls%lshttps://meet.google.com/bbb-bbbb-bbb\r\n", k_bg, k_agenda) > 0);
+    const MockApptSpec dup_specs[] = {
+        { L"Standup", 0, s, e, false, NULL, L"https://meet.google.com/aaa-aaaa-aaa" },
+        { L"Standup", 0, s, e, false, NULL, L"https://meet.google.com/bbb-bbbb-bbb" },
+        { L"standup", 0, s, e, false, NULL, L"https://meet.google.com/aaa-aaaa-aaa" },
+        { L"Standup", 0, s, e, false, L"Room A", L"In person" },
+        { L"Standup", 0, s, e, false, L"Room B", L"In person" },
+        { L"DeepSync", 0, s, e, false, NULL, after_body },
+        { L"DeepSync", 0, s, e, false, NULL, after_b },
+    };
+    g_appt_count = sizeof(dup_specs) / sizeof(dup_specs[0]);
+    for (size_t i = 0u; i < g_appt_count; i++) {
+        g_appts[i] = (MockDisp){ { &g_mock_vtbl }, MOCK_APPT, 1u, &dup_specs[i] };
+    }
+    mock_active_app = (IUnknown *)&g_app.disp;
+    tsv = sched_fetch_outlook(30u, false, &len);
+    mock_active_app = NULL;
+    assert(tsv && len == strlen(tsv));
+    size_t rows = 0u;
+    for (const char *p = tsv; (p = strstr(p, "\nEV\t")) != NULL; p += 4) rows++;
+    assert(rows == 6u);
+    assert(strstr(tsv, "https://meet.google.com/aaa-aaaa-aaa") != NULL);
+    assert(strstr(tsv, "https://meet.google.com/bbb-bbbb-bbb") != NULL);
+    assert(strstr(tsv, "\tstandup\t") == NULL);
+    assert(strstr(tsv, "\tRoom A\t") != NULL && strstr(tsv, "\tRoom B\t") != NULL);
+    assert(strstr(tsv, k_zoom) != NULL);
+    free(tsv);
     for (size_t i = 0u; i < g_appt_count; i++) {
         assert(g_appts[i].refs == 1u);
         g_appts[i].appt = NULL;
@@ -620,6 +784,7 @@ int main(void) {
 
     test_make_restrict_bounds();
     test_fetch_skips_canceled_and_keeps_ongoing();
+    test_fetch_extracts_long_meeting_links();
     test_create_recurrence();
     return 0;
 }

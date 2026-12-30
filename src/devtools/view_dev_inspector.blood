@@ -95,16 +95,20 @@ priv fn dev_inspect_body_max_scroll_for(has_swatch: bool, line_count: u64) -> f3
     if total_h > vis_h { total_h - vis_h + 8.0 } else { 0.0 }
 }
 
-/// Ensure `st.overlay.dev_inspect`'s cached model and wrapped/highlighted body match
-/// `(st.query, now_s, st.rt.tz_offset_s)`. Returns true when a model is present.
-priv fn app_dev_inspect_ensure(mut st: LauncherState, now_s: i64) -> bool {
-    if now_s > 0 { st.live.last_clock_s = now_s }
-    let eff_now_s = app_dev_inspect_now_s(st)
-    let tz = st.rt.tz_offset_s
-    if dev_inspect_cache_matches(st.overlay.dev_inspect, st.query, eff_now_s, tz) {
+priv fn dev_inspect_cached_target_tz(di: DevInspectState, query: str, tz_offset_s: i64) -> Option<i64> {
+    if di.cache_valid && di.cache_query == query && di.cache_tz_offset_s == tz_offset_s {
+        di.cache_target_tz_offset_s
+    } else {
+        .None
+    }
+}
+
+priv fn app_dev_inspect_ensure_with_target(mut st: LauncherState, eff_now_s: i64, tz: i64, target_tz: Option<i64>) -> bool {
+    if dev_inspect_cache_matches(st.overlay.dev_inspect, st.query, eff_now_s, tz)
+        && st.overlay.dev_inspect.cache_target_tz_offset_s == target_tz {
         return st.overlay.dev_inspect.cache_model is .Some
     }
-    let built = dev_inspect_build_tz(st.query, eff_now_s, tz)
+    let built = dev_inspect_build_tz(st.query, eff_now_s, tz, target_tz)
     let has_model = built is .Some
     if built is .Some(m) {
         let is_code = m.kind_badge == "JWT" || m.kind_badge == "JSON"
@@ -131,7 +135,27 @@ priv fn app_dev_inspect_ensure(mut st: LauncherState, now_s: i64) -> bool {
     st.overlay.dev_inspect.cache_query = st.query.clone()
     st.overlay.dev_inspect.cache_now_s = eff_now_s
     st.overlay.dev_inspect.cache_tz_offset_s = tz
+    st.overlay.dev_inspect.cache_target_tz_offset_s = target_tz
     has_model
+}
+
+/// Ensure `st.overlay.dev_inspect`'s cached model and wrapped/highlighted body match
+/// `(st.query, now_s, st.rt.tz_offset_s)` and any target-instant DST offset. Returns true when a model is present.
+priv fn app_dev_inspect_ensure(mut st: LauncherState, now_s: i64) -> bool needs { std.sys.Clock } {
+    if now_s > 0 { st.live.last_clock_s = now_s }
+    let eff_now_s = app_dev_inspect_now_s(st)
+    let tz = st.rt.tz_offset_s
+    let target_tz = di_timestamp_target_offset_s(st.query, eff_now_s, tz)
+    app_dev_inspect_ensure_with_target(mut st, eff_now_s, tz, target_tz)
+}
+
+/// Pure cache ensure for scroll handlers without `std.sys.Clock`; preserves any cached target DST
+/// offset for the same `(query, tz_offset_s)`.
+priv fn app_dev_inspect_ensure_cached(mut st: LauncherState) -> bool {
+    let eff_now_s = app_dev_inspect_now_s(st)
+    let tz = st.rt.tz_offset_s
+    let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, tz)
+    app_dev_inspect_ensure_with_target(mut st, eff_now_s, tz, target_tz)
 }
 
 priv fn app_dev_inspect_model(st: LauncherState) -> Option<DevInspectModel> {
@@ -142,7 +166,8 @@ priv fn app_dev_inspect_model(st: LauncherState) -> Option<DevInspectModel> {
             .None => .None
         }
     }
-    dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s)
+    let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, st.rt.tz_offset_s)
+    dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz)
 }
 
 priv fn app_hit_dev_inspect_row(st: LauncherState, px: f32, py: f32) -> Option<u64> {
@@ -154,12 +179,13 @@ priv fn app_hit_dev_inspect_row(st: LauncherState, px: f32, py: f32) -> Option<u
             .None => .None
         }
     }
-    let m = dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s) ?? return .None
+    let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, st.rt.tz_offset_s)
+    let m = dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz) ?? return .None
     hit_test_dev_inspect_row(m.fields, px, py, sy)
 }
 
 /// Synchronize `st.overlay.dev_inspect` whenever Root's query, scope, or mode changes.
-priv fn app_dev_inspect_sync(mut st: LauncherState, now_s: i64) {
+priv fn app_dev_inspect_sync(mut st: LauncherState, now_s: i64) needs { std.sys.Clock } {
     if now_s > 0 { st.live.last_clock_s = now_s }
     if !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) || st.input.active_arg is .Some {
         DevInspectState.close(mut st.overlay.dev_inspect)
@@ -194,7 +220,7 @@ priv fn app_dev_inspect_sync(mut st: LauncherState, now_s: i64) {
 }
 
 /// Toggle `st.overlay.dev_inspect.open` on `⇥` in Root.
-priv fn app_dev_inspect_toggle(mut st: LauncherState, mut vs: LauncherViewState, now_s: i64) {
+priv fn app_dev_inspect_toggle(mut st: LauncherState, mut vs: LauncherViewState, now_s: i64) needs { std.sys.Clock } {
     if now_s > 0 { st.live.last_clock_s = now_s }
     if st.overlay.dev_inspect.open {
         DevInspectState.close(mut st.overlay.dev_inspect)
@@ -208,7 +234,7 @@ priv fn app_dev_inspect_toggle(mut st: LauncherState, mut vs: LauncherViewState,
     st.dirty = true
 }
 
-priv fn app_dev_inspect_copy_selected(mut st: LauncherState, host: HostHandle, now_ns: u64, reveal: bool) needs { AppServices } {
+priv fn app_dev_inspect_copy_selected(mut st: LauncherState, host: HostHandle, now_ns: u64, reveal: bool) needs { AppServices, std.sys.Clock } {
     if !app_dev_inspect_ensure(mut st, 0) { return () }
     let toast_msg: str = ""
     let sel = st.overlay.dev_inspect.selected
@@ -233,12 +259,12 @@ priv fn app_dev_inspect_copy_selected(mut st: LauncherState, host: HostHandle, n
 }
 
 /// Copy the currently selected left-pane field value (revealing it if scrolled offscreen) with alignment haptic + toast.
-priv fn app_dev_inspect_copy_field(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+priv fn app_dev_inspect_copy_field(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     app_dev_inspect_copy_selected(mut st, host, now_ns, true)
 }
 
 /// Copy the full pretty-printed right-pane payload (`copy_all`) with alignment haptic + toast.
-priv fn app_dev_inspect_copy_all(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+priv fn app_dev_inspect_copy_all(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !app_dev_inspect_ensure(mut st, 0) { return () }
     let toast_msg: str = ""
     if st.overlay.dev_inspect.cache_model is .Some(m) && m.copy_all.len() > 0 {
@@ -259,7 +285,7 @@ priv fn app_dev_inspect_key(
     key: u32,
     mods: KeyMods,
     now_ns: u64,
-) needs { AppServices } {
+) needs { AppServices, std.sys.Clock } {
     if !app_dev_inspect_ensure(mut st, 0) { return () }
     if key == KEY_RETURN {
         app_dev_inspect_copy_field(mut st, host, now_ns)
@@ -284,7 +310,7 @@ priv fn app_dev_inspect_key(
     }
 }
 
-priv fn app_dev_inspect_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices } {
+priv fn app_dev_inspect_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if !app_dev_inspect_ensure(mut st, 0) { return false }
     let sy = st.overlay.dev_inspect.scroll_y
     let hit: Option<u64> = if st.overlay.dev_inspect.cache_model is .Some(m) {
@@ -300,7 +326,7 @@ priv fn app_dev_inspect_click(mut st: LauncherState, host: HostHandle, px: f32, 
 }
 
 priv fn app_dev_inspect_scroll(mut st: LauncherState, mut vs: LauncherViewState, dy: f32, now_ns: u64) {
-    if !app_dev_inspect_ensure(mut st, 0) { return () }
+    if !app_dev_inspect_ensure_cached(mut st) { return () }
     if vs.ptr_in && vs.ptr_x >= CLIP_SPLIT_X {
         let line_count = st.overlay.dev_inspect.cache_body.line_count
         let max_bs: f32 = if st.overlay.dev_inspect.cache_model is .Some(m) {
@@ -533,7 +559,8 @@ priv fn app_render_dev_inspector_cached(
             .None => false
         }
     }
-    if dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s) is .Some(dev_m) {
+    let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, st.rt.tz_offset_s)
+    if dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz) is .Some(dev_m) {
         let sopts = SearchInputOptions { sel_all: options.query_sel_all, hide_caret: st.overlay.actions.open || card_open }
         view_emit_search_input(mut vs, st.query, st.input.query_w, ROOT_SEARCH_PLACEHOLDER, SPINE_X, PANEL_W - SPINE_X * 2.0, sopts, full_clip)
         let body = dev_inspect_build_body(dev_m, DEV_INSPECT_BODY_COLS)

@@ -1,10 +1,12 @@
 // Focused regression tests for Linux empty battery slot skipping (#721),
-// escaped semicolons in .desktop Keywords lists (#728), and escaped spaces in
-// .desktop Icon paths (#731) (no display required):
+// escaped semicolons in .desktop Keywords lists (#728), escaped spaces in
+// .desktop Icon paths (#731), TryExec rejecting directories (#758), and
+// localized .desktop Icon keys (#760) (no display required):
 //   clang-23 -std=c11 -O2 -Wall -Wextra -Werror \
 //     -Ilibs/gui2/linux -Ilibs/ui/mac -Ilibs/switchblade_host/mac \
 //     $(pkg-config --cflags freetype2 harfbuzz fontconfig cairo) \
 //     tests/desktop_meta_linux_test.c \
+//     libs/gui2/linux/os_linux.c \
 //     libs/gui2/linux/os_linux_sysmon.c \
 //     libs/gui2/linux/os_linux_apps.c \
 //     libs/gui2/linux/os_linux_procs.c \
@@ -16,26 +18,17 @@
 #include "os_linux_desktop.h"
 #include "icon_linux_internal.h"
 #include <assert.h>
+#include <time.h>
 
-// Minimal link stubs for unrelated host and icon-render modules.
-bool gui2_linux_has_cmd(const char *cmd) {
-    if (!cmd || !cmd[0]) return false;
-    if (strcmp(cmd, "/bin/true") == 0) return true;
-    return cmd[0] == '/' && os_lin_file_is_regular_exec(cmd);
+// Minimal link stubs for unrelated shell, clipboard, and icon-render modules.
+uint64_t gui2_linux_shell_set_panel_height(uint64_t host, uint64_t h_pt, bool sync_tx) {
+    (void)host; (void)h_pt; (void)sync_tx; return 1uLL;
 }
-bool gui2_linux_spawn_detached(char *const argv[]) { (void)argv; return false; }
-void os_lin_detach_stdio(void) {}
-void os_lin_write_all_fd(int fd, const void *buf, size_t len) { (void)fd; (void)buf; (void)len; }
-int  os_lin_move_fd_above_stdio_cloexec(int fd) { return fd; }
-bool os_lin_has_terminal(void) { return true; }
-bool os_lin_spawn_detached_exec(const char *p, char *const argv[], const char *wd, bool term, size_t argc) {
-    (void)p; (void)argv; (void)wd; (void)term; (void)argc; return false;
+void gui2_linux_shell_post_menu(uint64_t host, int32_t menu_id, int32_t val) {
+    (void)host; (void)menu_id; (void)val;
 }
-size_t gui2_linux_run_child(char *const argv[], const Gui2LinuxChildOpts *opts,
-                            char *out, size_t cap, int *out_exit_code) {
-    (void)argv; (void)opts; (void)out; (void)cap;
-    if (out_exit_code) *out_exit_code = -1;
-    return 0u;
+uint64_t switchblade_mac_ax_paste_back(uint64_t h, const uint8_t *b, uint64_t l, uint64_t cb) {
+    (void)h; (void)b; (void)l; (void)cb; return 0u;
 }
 void sb_icon_cairo_rrect(cairo_t *cr, double x, double y, double w, double h, double r) {
     (void)cr; (void)x; (void)y; (void)w; (void)h; (void)r;
@@ -172,7 +165,7 @@ static void test_sysmon_battery_skips_empty_slot(void) {
     rm_rf(base);
 }
 
-static bool find_tsv_keywords(const char *tsv, const char *want_id, char *kw_out, size_t kw_cap) {
+static bool find_tsv_col(const char *tsv, const char *want_id, int col, char *out, size_t cap) {
     const char *line = tsv;
     while (*line) {
         const char *nl = strchr(line, '\n');
@@ -192,8 +185,8 @@ static bool find_tsv_keywords(const char *tsv, const char *want_id, char *kw_out
                 *tab = '\0';
                 p = tab + 1;
             }
-            if (ncols == 11 && strcmp(cols[3], want_id) == 0) {
-                snprintf(kw_out, kw_cap, "%s", cols[6]);
+            if (ncols == 11 && col >= 0 && col < ncols && strcmp(cols[3], want_id) == 0) {
+                snprintf(out, cap, "%s", cols[col]);
                 return true;
             }
         }
@@ -201,6 +194,10 @@ static bool find_tsv_keywords(const char *tsv, const char *want_id, char *kw_out
         line = nl + 1;
     }
     return false;
+}
+
+static bool find_tsv_keywords(const char *tsv, const char *want_id, char *kw_out, size_t kw_cap) {
+    return find_tsv_col(tsv, want_id, 6, kw_out, kw_cap);
 }
 
 static void test_desktop_keywords_escaped_semicolon(void) {
@@ -355,10 +352,271 @@ static void test_desktop_icon_escaped_space(void) {
     rm_rf(base);
 }
 
+static void check_tryexec_case(const char *entry, const char *try_exec, uint8_t *scan, size_t cap, bool want_ok) {
+    char body[1024], kw[64];
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=TryExec Probe\nExec=/bin/true\nTryExec=%s\n",
+             try_exec);
+    write_file(entry, body);
+    memset(scan, 0, cap);
+    uint64_t n = gui2_linux_scan_apps_buf(scan, cap);
+    scan[n < cap ? n : cap - 1u] = '\0';
+    assert(find_tsv_keywords((const char *)scan, "org.example.TryExecProbe", kw, sizeof(kw)) == want_ok);
+    assert(switchblade_mac_open_app_url((const uint8_t *)entry, strlen(entry)) == (want_ok ? 1u : 0u));
+}
+
+static void test_desktop_tryexec_requires_regular_exec(void) {
+    // #758: catalog scan and launcher share os_lin_has_cmd so TryExec rejects directories.
+    char base[] = "/tmp/sb-tryexec-XXXXXX";
+    assert(mkdtemp(base) != NULL);
+
+    char apps[512], empty_dirs[512], entry[640];
+    char dir[512], dir_link[512], nonexec[512], dangling[512], missing[512], real_exec[512], exec_link[512];
+    char path1[512], path2[512], p1_dir[640], p1_dlink[640], p2_exec[640], p2_elink[640], both_path[1100];
+    snprintf(apps, sizeof(apps), "%s/applications", base);
+    snprintf(empty_dirs, sizeof(empty_dirs), "%s/empty", base);
+    snprintf(entry, sizeof(entry), "%s/org.example.TryExecProbe.desktop", apps);
+    snprintf(dir, sizeof(dir), "%s/dir", base);
+    snprintf(dir_link, sizeof(dir_link), "%s/dir_link", base);
+    snprintf(nonexec, sizeof(nonexec), "%s/nonexec", base);
+    snprintf(dangling, sizeof(dangling), "%s/dangling", base);
+    snprintf(missing, sizeof(missing), "%s/does_not_exist", base);
+    snprintf(real_exec, sizeof(real_exec), "%s/real_exec", base);
+    snprintf(exec_link, sizeof(exec_link), "%s/exec_link", base);
+    snprintf(path1, sizeof(path1), "%s/path1", base);
+    snprintf(path2, sizeof(path2), "%s/path2", base);
+    snprintf(p1_dir, sizeof(p1_dir), "%s/sbprobe", path1);
+    snprintf(p1_dlink, sizeof(p1_dlink), "%s/sbprobe_link", path1);
+    snprintf(p2_exec, sizeof(p2_exec), "%s/sbprobe", path2);
+    snprintf(p2_elink, sizeof(p2_elink), "%s/sbprobe_link", path2);
+    snprintf(both_path, sizeof(both_path), "%s:%s", path1, path2);
+
+    assert(mkdir(apps, 0700) == 0 && mkdir(empty_dirs, 0700) == 0 && mkdir(dir, 0700) == 0);
+    assert(mkdir(path1, 0700) == 0 && mkdir(path2, 0700) == 0 && mkdir(p1_dir, 0700) == 0);
+    write_file(nonexec, "#!/bin/sh\nexit 0\n");
+    write_file(real_exec, "#!/bin/sh\nexit 0\n");
+    assert(chmod(real_exec, 0700) == 0);
+    write_file(p2_exec, "#!/bin/sh\nexit 0\n");
+    assert(chmod(p2_exec, 0700) == 0);
+    assert(symlink(dir, dir_link) == 0);
+    assert(symlink(missing, dangling) == 0);
+    assert(symlink(real_exec, exec_link) == 0);
+    assert(symlink(dir, p1_dlink) == 0);
+    assert(symlink(p2_exec, p2_elink) == 0);
+
+    const char *env_names[3] = { "XDG_DATA_HOME", "XDG_DATA_DIRS", "PATH" };
+    char *saved[3];
+    for (int i = 0; i < 3; i++) saved[i] = getenv(env_names[i]) ? strdup(getenv(env_names[i])) : NULL;
+    set_or_unset("XDG_DATA_HOME", base);
+    set_or_unset("XDG_DATA_DIRS", empty_dirs);
+
+    const size_t cap = 131072u;
+    uint8_t *scan = (uint8_t *)calloc(1u, cap);
+    assert(scan != NULL);
+
+    // Absolute paths: reject searchable dirs, symlinks to dirs, non-exec files, and broken links.
+    check_tryexec_case(entry, "/tmp", scan, cap, false);
+    check_tryexec_case(entry, dir, scan, cap, false);
+    check_tryexec_case(entry, dir_link, scan, cap, false);
+    check_tryexec_case(entry, nonexec, scan, cap, false);
+    check_tryexec_case(entry, dangling, scan, cap, false);
+    check_tryexec_case(entry, real_exec, scan, cap, true);
+    check_tryexec_case(entry, exec_link, scan, cap, true);
+
+    // PATH lookup: reject a dir-only match, and skip an earlier dir to find a later executable.
+    set_or_unset("PATH", path1);
+    check_tryexec_case(entry, "sbprobe", scan, cap, false);
+    check_tryexec_case(entry, "sbprobe_link", scan, cap, false);
+    set_or_unset("PATH", both_path);
+    check_tryexec_case(entry, "sbprobe", scan, cap, true);
+    check_tryexec_case(entry, "sbprobe_link", scan, cap, true);
+
+    free(scan);
+    for (int i = 0; i < 3; i++) { set_or_unset(env_names[i], saved[i]); free(saved[i]); }
+    rm_rf(base);
+}
+
+static void launch_and_read_args(const char *desk, const char *args_out, char *buf, size_t cap) {
+    unlink(args_out);
+    assert(switchblade_mac_open_app_url((const uint8_t *)desk, strlen(desk)) == 1u);
+    const struct timespec step = { .tv_sec = 0, .tv_nsec = 5 * 1000 * 1000 };
+    int fd = -1;
+    for (int i = 0; i < 1000; i++) {
+        fd = open(args_out, O_RDONLY);
+        if (fd >= 0) break;
+        nanosleep(&step, NULL);
+    }
+    assert(fd >= 0);
+    ssize_t n = read(fd, buf, cap - 1u);
+    assert(n >= 0);
+    buf[n] = '\0';
+    assert(close(fd) == 0);
+}
+
+static void assert_launch_icon(const char *desk, const char *args_out, const char *want_icon) {
+    char got[1024], want[1024];
+    launch_and_read_args(desk, args_out, got, sizeof(got));
+    if (want_icon) snprintf(want, sizeof(want), "--icon\n%s\n", want_icon);
+    else want[0] = '\0';
+    assert(strcmp(got, want) == 0);
+}
+
+static void test_desktop_icon_localized(void) {
+    // #760: resolve localized Icon[locale] in icon lookup, catalog scan, and Exec %i.
+    static const uint8_t png_sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+    char base[] = "/tmp/sb-licon-XXXXXX";
+    assert(mkdtemp(base) != NULL);
+
+    char apps[512], empty_dirs[512], rec[512], args_out[512];
+    char png_def[512], png_fr[512], png_fr_fr[512], png_fr_sp[512];
+    char desk[640], desk_only[640], desk_empty[640], body[2048], out[512];
+    snprintf(apps, sizeof(apps), "%s/applications", base);
+    snprintf(empty_dirs, sizeof(empty_dirs), "%s/empty", base);
+    snprintf(rec, sizeof(rec), "%s/record.sh", base);
+    snprintf(args_out, sizeof(args_out), "%s/args.out", base);
+    snprintf(png_def, sizeof(png_def), "%s/default.png", base);
+    snprintf(png_fr, sizeof(png_fr), "%s/french.png", base);
+    snprintf(png_fr_fr, sizeof(png_fr_fr), "%s/french-fr.png", base);
+    snprintf(png_fr_sp, sizeof(png_fr_sp), "%s/Icone Francaise.png", base);
+    snprintf(desk, sizeof(desk), "%s/org.example.LocIcon.desktop", apps);
+    snprintf(desk_only, sizeof(desk_only), "%s/org.example.LocOnly.desktop", apps);
+    snprintf(desk_empty, sizeof(desk_empty), "%s/org.example.LocEmpty.desktop", apps);
+    assert(mkdir(apps, 0700) == 0 && mkdir(empty_dirs, 0700) == 0);
+    write_bytes(png_def, png_sig, sizeof(png_sig));
+    write_bytes(png_fr, png_sig, sizeof(png_sig));
+    write_bytes(png_fr_fr, png_sig, sizeof(png_sig));
+    write_bytes(png_fr_sp, png_sig, sizeof(png_sig));
+    write_file(rec, "#!/bin/sh\nout=\"$1\"\nshift\ntmp=\"${out}.tmp.$$\"\n: > \"$tmp\"\n"
+                    "for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$tmp\"; done\n"
+                    "mv \"$tmp\" \"$out\"\n");
+    assert(chmod(rec, 0700) == 0);
+
+    const char *env_names[5] = { "XDG_DATA_HOME", "XDG_DATA_DIRS", "LC_ALL", "LC_MESSAGES", "LANG" };
+    char *saved[5];
+    for (int i = 0; i < 5; i++) saved[i] = getenv(env_names[i]) ? strdup(getenv(env_names[i])) : NULL;
+    set_or_unset("XDG_DATA_HOME", base);
+    set_or_unset("XDG_DATA_DIRS", empty_dirs);
+    set_or_unset("LC_ALL", "fr_FR.UTF-8");
+    set_or_unset("LC_MESSAGES", NULL);
+    set_or_unset("LANG", NULL);
+
+    // Icon[fr] after Icon= must win (no early break on unlocalized Icon=).
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=Probe\nExec=%s %s %%i\n"
+             "Icon=%s\nIcon[fr]=%s\n",
+             rec, args_out, png_def, png_fr);
+    write_file(desk, body);
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, png_fr) == 0);
+    assert_launch_icon(desk, args_out, png_fr);
+
+    // C and POSIX fall back to the unlocalized Icon=.
+    set_or_unset("LC_ALL", "C");
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, png_def) == 0);
+    assert_launch_icon(desk, args_out, png_def);
+    set_or_unset("LC_ALL", "POSIX");
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, png_def) == 0);
+    assert_launch_icon(desk, args_out, png_def);
+
+    // LC_MESSAGES takes precedence over LANG when LC_ALL is unset; Icon[fr] before Icon=.
+    set_or_unset("LC_ALL", NULL);
+    set_or_unset("LC_MESSAGES", "fr_FR.UTF-8");
+    set_or_unset("LANG", "C");
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=Probe\nExec=%s %s %%i\n"
+             "Icon[fr]=%s\nIcon=%s\n",
+             rec, args_out, png_fr, png_def);
+    write_file(desk, body);
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, png_fr) == 0);
+    assert_launch_icon(desk, args_out, png_fr);
+
+    // More specific Icon[fr_FR] beats Icon[fr], and Icon[fr_FR] in another group is ignored.
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=Probe\nExec=%s %s %%i\n"
+             "Icon=%s\nIcon[fr]=%s\nIcon[fr_FR]=%s\n",
+             rec, args_out, png_def, png_fr, png_fr_fr);
+    write_file(desk, body);
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, png_fr_fr) == 0);
+    assert_launch_icon(desk, args_out, png_fr_fr);
+
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=Probe\nExec=%s %s %%i\n"
+             "Icon=%s\n[Desktop Action Alt]\nIcon[fr_FR]=%s\n",
+             rec, args_out, png_def, png_fr_fr);
+    write_file(desk, body);
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, png_def) == 0);
+    assert_launch_icon(desk, args_out, png_def);
+
+    // Empty Icon[fr]= keeps the default Icon= regardless of key order.
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=Probe\nExec=%s %s %%i\n"
+             "Icon=%s\nIcon[fr]=\n",
+             rec, args_out, png_def);
+    write_file(desk, body);
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, png_def) == 0);
+    assert_launch_icon(desk, args_out, png_def);
+
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=Probe\nExec=%s %s %%i\n"
+             "Icon[fr]=\nIcon=%s\n",
+             rec, args_out, png_def);
+    write_file(desk, body);
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, png_def) == 0);
+    assert_launch_icon(desk, args_out, png_def);
+
+    // Escaped \s in localized Icon[fr] unescapes for both lookup and Exec %i.
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=Probe\nExec=%s %s %%i\n"
+             "Icon=%s\nIcon[fr]=%s/Icone\\sFrancaise.png\n",
+             rec, args_out, png_def, base);
+    write_file(desk, body);
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, png_fr_sp) == 0);
+    assert_launch_icon(desk, args_out, png_fr_sp);
+
+    // Catalog scan (column 8 = has_icon) and Exec %i when only Icon[fr] is present.
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=OnlyFr\nExec=%s %s %%i\n"
+             "Icon[fr]=%s\n",
+             rec, args_out, png_fr);
+    write_file(desk_only, body);
+    snprintf(body, sizeof(body),
+             "[Desktop Entry]\nType=Application\nName=EmptyFr\nExec=/bin/true\n"
+             "Icon=%s\nIcon[fr]=\n",
+             png_def);
+    write_file(desk_empty, body);
+
+    const size_t cap = 131072u;
+    uint8_t *scan = (uint8_t *)calloc(1u, cap);
+    assert(scan != NULL);
+    char has_icon[16];
+    uint64_t n = gui2_linux_scan_apps_buf(scan, cap);
+    scan[n < cap ? n : cap - 1u] = '\0';
+    assert(find_tsv_col((const char *)scan, "org.example.LocOnly", 8, has_icon, sizeof(has_icon)));
+    assert(strcmp(has_icon, "1") == 0);
+    assert(find_tsv_col((const char *)scan, "org.example.LocEmpty", 8, has_icon, sizeof(has_icon)));
+    assert(strcmp(has_icon, "1") == 0);
+    assert(gui2_linux_find_desktop_icon(desk_only, out, sizeof(out)) && strcmp(out, png_fr) == 0);
+    assert_launch_icon(desk_only, args_out, png_fr);
+
+    set_or_unset("LC_ALL", "C");
+    memset(scan, 0, cap);
+    n = gui2_linux_scan_apps_buf(scan, cap);
+    scan[n < cap ? n : cap - 1u] = '\0';
+    assert(find_tsv_col((const char *)scan, "org.example.LocOnly", 8, has_icon, sizeof(has_icon)));
+    assert(strcmp(has_icon, "0") == 0);
+    assert(!gui2_linux_find_desktop_icon(desk_only, out, sizeof(out)));
+    assert_launch_icon(desk_only, args_out, NULL);
+
+    free(scan);
+    for (int i = 0; i < 5; i++) { set_or_unset(env_names[i], saved[i]); free(saved[i]); }
+    rm_rf(base);
+}
+
 int main(void) {
     test_sysmon_battery_skips_empty_slot();
     test_desktop_keywords_escaped_semicolon();
     test_desktop_icon_escaped_space();
+    test_desktop_tryexec_requires_regular_exec();
+    test_desktop_icon_localized();
     printf("desktop_meta_linux_test: ok\n");
     return 0;
 }

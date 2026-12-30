@@ -152,7 +152,7 @@ static void test_dictionary(void) {
     CHECK(mkdir(bin, 0700) == 0);
     CHECK(mkdir(home, 0700) == 0);
 
-    char script[4096];
+    char script[8192];
     snprintf(script, sizeof(script),
         "#!/bin/sh\n"
         "for last; do :; done\n"
@@ -160,10 +160,19 @@ static void test_dictionary(void) {
         "case \"$last\" in\n"
         "  *dictionaryapi.dev*/ephemeral)\n"
         "    [ -f '%s' ] && exit 22\n"
-        "    printf '[{\"word\":\"ephemeral\",\"phonetic\":\"/x/\",\"meanings\":[{\"partOfSpeech\":\"adjective\",\"definitions\":[{\"definition\":\"Lasting for a very short time.\"}]}]}]'\n"
+        "    printf '%%s' '[{\"word\":\"ephemeral\",\"phonetic\":\"/əˈfɛ.mə.ɹəl/\",\"meanings\":[{\"partOfSpeech\":\"adjective\",\"definitions\":[{\"definition\":\"Lasting for a very short time.\"}]}]}]'\n"
         "    ;;\n"
         "  *dictionaryapi.dev*/run)\n"
-        "    printf '[{\"word\":\"run\",\"meanings\":[{\"partOfSpeech\":\"verb\",\"definitions\":[{\"definition\":\"To move swiftly.\"}]}]}]'\n"
+        "    printf '%%s' '[{\"word\":\"run\",\"phonetic\":\"[ɹʌn]\",\"meanings\":[{\"partOfSpeech\":\"verb\",\"definitions\":[{\"definition\":\"To move swiftly.\"}]}]}]'\n"
+        "    ;;\n"
+        "  *dictionaryapi.dev*/hello)\n"
+        "    printf '%%s' '[{\"word\":\"hello\",\"phonetics\":[{\"audio\":\"https://example.invalid/hello-au.mp3\"},{\"text\":\"/həˈləʊ/\",\"audio\":\"https://example.invalid/hello-uk.mp3\"},{\"text\":\"/həˈloʊ/\",\"audio\":\"\"}],\"meanings\":[{\"partOfSpeech\":\"noun\",\"definitions\":[{\"definition\":\"A greeting.\"}]}]}]'\n"
+        "    ;;\n"
+        "  *dictionaryapi.dev*/happy)\n"
+        "    printf '%%s' '[{\"word\":\"happy\",\"phonetic\":\"\",\"phonetics\":[{\"text\":\"\"},{\"text\":\"//\"},{\"text\":\"[ˈhæpi]\"}],\"meanings\":[{\"partOfSpeech\":\"adjective\",\"definitions\":[{\"definition\":\"Joyful.\"}]}]}]'\n"
+        "    ;;\n"
+        "  *dictionaryapi.dev*/nophon)\n"
+        "    printf '%%s' '[{\"word\":\"nophon\",\"phonetics\":[{\"audio\":\"https://example.invalid/x.mp3\"}],\"meanings\":[{\"partOfSpeech\":\"noun\",\"text\":\"/wrong/\",\"definitions\":[{\"definition\":\"No IPA.\"}]}]}]'\n"
         "    ;;\n"
         "  *dictionaryapi.dev*/na%%C3%%AFve)\n"
         "    printf '[{\"word\":\"na\\u00efve\",\"meanings\":[{\"partOfSpeech\":\"noun\",\"definitions\":[{\"definition\":\"A naive person; a greenhorn.\"}]}]}]'\n"
@@ -233,23 +242,51 @@ static void test_dictionary(void) {
     CHECK(unlink(mode_p) == 0);
     dict_req_and_read("ephemeral", out, sizeof(out));
     CHECK(strncmp(out, "DICT_V1\tOK\t", 11) == 0);
+    // #778: outer phonetic slashes are stripped so the UI never renders //…//.
+    CHECK(strstr(out, "HEAD\tephemeral\t\təˈfɛ.mə.ɹəl\t\n") != NULL);
     CHECK(strstr(out, "Lasting for a very short time.") != NULL);
     CHECK(strstr(out, "ETYM\t\tFrom New Latin ephemerus, from Ancient Greek.\n") != NULL);
     CHECK(strstr(out, "ETYM\t\tEtymology\n") == NULL);
     CHECK(strstr(out, "IPA here") == NULL);
     CHECK(switchblade_mac_dict_lookup((const uint8_t *)"ephemeral", 9, (uint8_t *)cached, sizeof(cached)) > 0);
+    CHECK(strstr(cached, "HEAD\tephemeral\t\təˈfɛ.mə.ɹəl\t\n") != NULL);
 
-    // #155: poisoned legacy cache file without DEF is ignored on read.
+    // #155: poisoned cache files without DEF (legacy and v2) are ignored on read.
     char bad_cache[768];
     snprintf(bad_cache, sizeof(bad_cache), "%s/.cache/switchblade/dict/poisoned.tsv", home);
     write_file_mode(bad_cache, "DICT_V1\tOK\tWiktionary · Datamuse\nHEAD\tpoisoned\t\t\t\n", 0600);
     CHECK(switchblade_mac_dict_lookup((const uint8_t *)"poisoned", 8, (uint8_t *)cached, sizeof(cached)) == 0);
+    write_file_mode(bad_cache, "#sb-dict-cache-v2\nDICT_V1\tOK\tWiktionary · Datamuse\nHEAD\tpoisoned\t\t\t\n", 0600);
+    CHECK(switchblade_mac_dict_lookup((const uint8_t *)"poisoned", 8, (uint8_t *)cached, sizeof(cached)) == 0);
 
     // #154: "run" skips Translingual etymology and returns the English Etymology 1 body.
     dict_req_and_read("run", out, sizeof(out));
+    CHECK(strstr(out, "HEAD\trun\t\tɹʌn\t\n") != NULL);
     CHECK(strstr(out, "ETYM\t\tFrom Middle English ronnen.\n") != NULL);
     CHECK(strstr(out, "Kirundi") == NULL);
     CHECK(strstr(out, "Borrowed from English") == NULL);
+
+    // #785: legacy cached "hello" without the v2 marker misses so phonetics[].text is fetched.
+    char hello_cache[768];
+    snprintf(hello_cache, sizeof(hello_cache), "%s/.cache/switchblade/dict/hello.tsv", home);
+    write_file_mode(hello_cache,
+        "DICT_V1\tOK\tWiktionary · Datamuse\nHEAD\thello\t\t\t\nPOS\tnoun\t\nDEF\t1\t0\t\tA greeting.\t\t\n",
+        0600);
+    CHECK(switchblade_mac_dict_lookup((const uint8_t *)"hello", 5, (uint8_t *)cached, sizeof(cached)) == 0);
+    dict_req_and_read("hello", out, sizeof(out));
+    CHECK(strstr(out, "HEAD\thello\t\thəˈləʊ\t\n") != NULL);
+    CHECK(switchblade_mac_dict_lookup((const uint8_t *)"hello", 5, (uint8_t *)cached, sizeof(cached)) > 0);
+    CHECK(strncmp(cached, "DICT_V1\tOK\t", 11) == 0);
+    CHECK(strstr(cached, "HEAD\thello\t\thəˈləʊ\t\n") != NULL);
+
+    // #785: empty top-level phonetic and empty/delimiter-only phonetics[].text entries are skipped.
+    dict_req_and_read("happy", out, sizeof(out));
+    CHECK(strstr(out, "HEAD\thappy\t\tˈhæpi\t\n") != NULL);
+
+    // #785: unrelated "text" keys outside phonetics[] are never treated as a pronunciation.
+    dict_req_and_read("nophon", out, sizeof(out));
+    CHECK(strstr(out, "HEAD\tnophon\t\t\t\n") != NULL);
+    CHECK(strstr(out, "wrong") == NULL);
 
     // #157: accented UTF-8 words are sanitized, lowercased, percent-encoded, and cached.
     const char *naive = "Na\xC3\xAFve";

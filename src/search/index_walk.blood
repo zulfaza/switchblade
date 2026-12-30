@@ -44,7 +44,7 @@ priv fn idx_path_allowed(comps: Vec<str>, is_dir: bool, depth: u32, max_depth: u
         let lower = idx_lower(c)
         if k == last {
             if lower.ends_with(".app") { return false }
-            if is_dir && (is_excluded_dir(c) || idx_is_bundle(lower)) { return false }
+            if is_dir && is_excluded_dir(c) { return false }
         } else if idx_is_bundle(lower) || is_excluded_dir(c) {
             return false
         }
@@ -66,7 +66,7 @@ priv struct ParentDirCache {
 priv fn idx_resolve_parent_cache(mut cache: ParentDirCache, parent: str, home: str) {
     if cache.parent != parent || cache.home != home {
         let disp = format_dir_display(parent, home)
-        let low = std.text.lower(disp)
+        let low = idx_lower(disp)
         let (dm, dbi) = ascii_masks(low)
         cache.parent = parent.clone()
         cache.home = home.clone()
@@ -109,17 +109,25 @@ priv fn idx_upsert_cached(mut idx: SearchIndex, abs_path: str, home: str, root: 
     let name = comps[comps.len() - 1].clone()
     let last_slash = abs_path.len() - name.len() - 1
     if !idx_path_allowed(comps, is_dir, depth, max_depth) { return false }
-    let has_filter = !filter.is_empty()
-    if has_filter && is_dir && filter.excludes_dir_subtree(abs_path) { return false }
-    if has_filter && filter.excludes(abs_path, is_dir) { return false }
-    let parent = if last_slash == 0 { "/" } else if last_slash == 2 && is_win_drive_prefix(abs_path) { abs_path[0..3].clone() } else { abs_path[0..last_slash].clone() }
-    idx_resolve_parent_cache(mut cache, parent, home)
     let lower = idx_lower(name)
-    let entry = new_entry_prelowered(name, lower, IndexDir { path: parent.clone(), lower: cache.dir_lower.clone(), disp: cache.dir_disp.clone() }, is_dir, depth)
-    let m = idx_masks_for(entry, lower, cache.dir_mask, cache.dir_bi, cache.dir_last)
-    let added = idx_put(mut idx, entry, m)
-    if added && is_dir && depth < max_depth {
+    // Package folders (e.g. .xcodeproj, .framework) are indexed as single leaf entries without descending.
+    let entry_is_dir = is_dir && !idx_is_bundle(lower)
+    let has_filter = !filter.is_empty()
+    if has_filter && entry_is_dir && filter.excludes_dir_subtree(abs_path) { return false }
+    let self_excluded = has_filter && filter.excludes(abs_path, entry_is_dir)
+    if self_excluded && !entry_is_dir { return false }
+    let added = false
+    if !self_excluded {
+        let parent = if last_slash == 0 { "/" } else if last_slash == 2 && is_win_drive_prefix(abs_path) { abs_path[0..3].clone() } else { abs_path[0..last_slash].clone() }
+        idx_resolve_parent_cache(mut cache, parent, home)
+        let entry = new_entry_prelowered(name, lower, IndexDir { path: parent.clone(), lower: cache.dir_lower.clone(), disp: cache.dir_disp.clone() }, entry_is_dir, depth)
+        let m = idx_masks_for(entry, lower, cache.dir_mask, cache.dir_bi, cache.dir_last)
+        added = idx_put(mut idx, entry, m)
+    }
+    if (added || self_excluded) && entry_is_dir && depth < max_depth {
+        let before = idx.paths.len()
         idx_walk_new_dir(mut idx, abs_path, home, base, max_depth, filter, mut cache)
+        if idx.paths.len() != before { added = true }
     }
     added
 }
@@ -167,7 +175,8 @@ priv fn idx_root_covers(parent: str, child: str, win: bool) -> bool {
         for c in comps { if is_excluded_dir_win(c) { return false } }
     }
     let depth = comps.len().to_u32()
-    depth < INDEX_MAX_DEPTH && idx_path_allowed(comps, true, depth, INDEX_MAX_DEPTH)
+    let leaf = comps[comps.len() - 1]
+    depth < INDEX_MAX_DEPTH && !idx_is_bundle(idx_lower(leaf)) && idx_path_allowed(comps, true, depth, INDEX_MAX_DEPTH)
 }
 
 /// Normalizes explicit `--root` folders, drops empty/duplicate entries, and removes child roots
@@ -280,7 +289,7 @@ priv fn idx_scan_dir_files_only(
     let items: Vec<std.sys.DirEntry> = std.sys.Fs.list(cur_dir) ?? []
     if items.len() > 0 {
         let dir_disp = format_dir_display(cur_dir, home)
-        let dir_lower = std.text.lower(dir_disp)
+        let dir_lower = idx_lower(dir_disp)
         let (dir_mask, dir_bi) = ascii_masks(dir_lower)
         let dir_last: u8 = if dir_lower.len() > 0 { dir_lower.byte(dir_lower.len() - 1) } else { 0 }
         let dir_info = IndexDir { path: cur_dir.clone(), lower: dir_lower, disp: dir_disp }

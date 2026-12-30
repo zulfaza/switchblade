@@ -45,6 +45,7 @@
 #include <wctype.h>
 
 #include "switchblade_abi.h"
+#include "scripts_win_core.h"
 
 // libs/ui/win/shell_win.c exports the event queue; kept as a plain extern so this slice stays
 // linkable in a standalone harness. A weak host->HWND hook lets us refuse work in headless mode
@@ -55,8 +56,9 @@ extern void *ui_win_hwnd_for_host(uint64_t host) __attribute__((weak));
 #define WB_SCRIPT_OUT_MAX      (32u * 1024u)
 #define WB_SCRIPT_TIMEOUT_MS   15000u
 #define WB_EXT_NET_TIMEOUT_MS  120000u
-#define WB_SCRIPT_DETACHED_BIT 512u
-#define WB_SCRIPT_ARGV_NUL_BIT 2048u
+#define WB_SCRIPT_DETACHED_BIT  512u
+#define WB_SCRIPT_ARGV_NUL_BIT  2048u
+#define WB_SCRIPT_TRUNCATED_BIT 4096u
 #define WB_SCRIPT_MAX_ARGS     3
 #define WB_SCRIPT_RING_CAP     16
 #define WB_SCRIPT_PATH_MAX     1024u
@@ -157,18 +159,6 @@ static bool wb_file_plain(const wchar_t *path) {
     return a != INVALID_FILE_ATTRIBUTES &&
            (a & FILE_ATTRIBUTE_DIRECTORY) == 0u &&
            (a & FILE_ATTRIBUTE_REPARSE_POINT) == 0u;
-}
-
-static wchar_t *wb_join(const wchar_t *a, const wchar_t *b) {
-    if (!a || !b) return NULL;
-    size_t al = wcslen(a), bl = wcslen(b);
-    bool sep = al > 0u && (a[al - 1u] == L'\\' || a[al - 1u] == L'/');
-    wchar_t *out = (wchar_t *)malloc((al + bl + 2u) * sizeof(wchar_t));
-    if (!out) return NULL;
-    memcpy(out, a, al * sizeof(wchar_t));
-    if (!sep) out[al++] = L'\\';
-    memcpy(out + al, b, (bl + 1u) * sizeof(wchar_t));
-    return out;
 }
 
 static wchar_t *wb_parent(const wchar_t *path) {
@@ -866,7 +856,9 @@ static char *wb_last_error_utf8(DWORD err) {
 }
 
 // Decode captured bytes: UTF-16LE BOM, valid UTF-8, else the OEM console code page (cmd.exe).
-static char *wb_decode_output(const uint8_t *raw, size_t n) {
+// When `truncated` is true, a single incomplete trailing UTF-8 scalar (or lone UTF-16LE high
+// surrogate) split by the capture cap is dropped so the whole buffer is not misread as OEM text.
+static char *wb_decode_output(const uint8_t *raw, size_t n, bool truncated) {
     if (!raw || n == 0u) {
         char *empty = (char *)malloc(1u);
         if (empty) empty[0] = 0;
@@ -879,34 +871,22 @@ static char *wb_decode_output(const uint8_t *raw, size_t n) {
             for (size_t i = 0; i < units; i++) {
                 w[i] = (wchar_t)((uint16_t)raw[2u + i * 2u] | ((uint16_t)raw[3u + i * 2u] << 8));
             }
+            if (truncated && units > 0u &&
+                (uint16_t)w[units - 1u] >= 0xD800u && (uint16_t)w[units - 1u] <= 0xDBFFu) {
+                units--;
+            }
             w[units] = 0;
             char *out = wb_utf8_alloc(w);
             free(w);
             if (out) return out;
         }
     }
-    bool valid_utf8 = true;
-    size_t i = 0u;
-    while (i < n) {
-        unsigned char c = raw[i];
-        size_t extra;
-        if (c < 0x80u) extra = 0u;
-        else if ((c & 0xE0u) == 0xC0u) extra = 1u;
-        else if ((c & 0xF0u) == 0xE0u) extra = 2u;
-        else if ((c & 0xF8u) == 0xF0u) extra = 3u;
-        else { valid_utf8 = false; break; }
-        if (i + extra >= n) { valid_utf8 = false; break; }
-        for (size_t k = 1u; k <= extra; k++) {
-            if ((raw[i + k] & 0xC0u) != 0x80u) { valid_utf8 = false; break; }
-        }
-        if (!valid_utf8) break;
-        i += extra + 1u;
-    }
-    if (valid_utf8) {
-        char *out = (char *)malloc(n + 1u);
+    size_t utf8_n = 0u;
+    if (wb_utf8_valid_prefix(raw, n, truncated, &utf8_n)) {
+        char *out = (char *)malloc(utf8_n + 1u);
         if (!out) return NULL;
-        memcpy(out, raw, n);
-        out[n] = 0;
+        if (utf8_n > 0u) memcpy(out, raw, utf8_n);
+        out[utf8_n] = 0;
         return out;
     }
     static const UINT kPages[3] = { CP_OEMCP, CP_ACP, 437u };
@@ -997,9 +977,11 @@ static void wb_kill_captured(HANDLE job, HANDLE proc, UINT code) {
 // Returns false only when the process could not be started; *out_text then holds the error.
 static bool wb_run_capture_timeout(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
                                    const wchar_t *env, const uint8_t *stdin_buf, size_t stdin_len,
-                                   DWORD timeout_ms, char **out_text, int *out_code) {
+                                   DWORD timeout_ms, char **out_text, int *out_code,
+                                   bool *out_truncated) {
     *out_text = NULL;
     *out_code = 127;
+    if (out_truncated) *out_truncated = false;
     // Fail closed so CreateProcessW never inherits the unscrubbed parent environment.
     if (!env) {
         *out_text = wb_last_error_utf8(ERROR_NOT_ENOUGH_MEMORY);
@@ -1039,16 +1021,10 @@ static bool wb_run_capture_timeout(const wchar_t *app, wchar_t *cmdline, const w
         return false;
     }
 
+    // Keep the script tree in a job so timeout and spawn-failure paths can terminate it via
+    // TerminateJobObject. Omit JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so apps launched by a script
+    // that exits normally (e.g. Start-Process or `start ""`) stay alive after CloseHandle(job).
     HANDLE job = CreateJobObjectW(NULL, NULL);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
-        memset(&jeli, 0, sizeof(jeli));
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, (DWORD)sizeof(jeli))) {
-            CloseHandle(job);
-            job = NULL;
-        }
-    }
 
     STARTUPINFOEXW si;
     memset(&si, 0, sizeof(si));
@@ -1116,6 +1092,7 @@ static bool wb_run_capture_timeout(const wchar_t *app, wchar_t *cmdline, const w
 
     uint8_t *raw = (uint8_t *)malloc(WB_SCRIPT_OUT_MAX);
     size_t got = 0u;
+    bool truncated = false;
     bool timed_out = false;
     uint64_t deadline = GetTickCount64() + (uint64_t)timeout_ms;
     for (;;) {
@@ -1131,6 +1108,7 @@ static bool wb_run_capture_timeout(const wchar_t *app, wchar_t *cmdline, const w
                 memcpy(raw + got, tmp, copy);
                 got += copy;
             }
+            if ((size_t)read_n > copy) truncated = true;
             continue;
         }
         if (WaitForSingleObject(pi.hProcess, 0u) == WAIT_OBJECT_0) {
@@ -1156,18 +1134,21 @@ static bool wb_run_capture_timeout(const wchar_t *app, wchar_t *cmdline, const w
     (void)GetExitCodeProcess(pi.hProcess, &exit_code);
     if (timed_out) exit_code = 124u;
     CloseHandle(pi.hProcess);
-    // Closing the job before waiting on the stdin writer kills any lingering grandchild holding
-    // the read end of the pipe open so the writer unblocks immediately.
+    // On normal exit, closing the job handle leaves launched child apps running; timeout paths
+    // already called wb_kill_captured above. If a surviving grandchild still holds the stdin pipe
+    // open without reading, cancel the writer thread's synchronous WriteFile so we never hang.
     if (job) CloseHandle(job);
     if (writer) {
-        if (WaitForSingleObject(writer, 2000u) == WAIT_TIMEOUT) {
-            (void)CancelSynchronousIo(writer);
-            (void)WaitForSingleObject(writer, 2000u);
+        if (WaitForSingleObject(writer, 200u) == WAIT_TIMEOUT) {
+            for (int attempt = 0; attempt < 10; attempt++) {
+                (void)CancelSynchronousIo(writer);
+                if (WaitForSingleObject(writer, 200u) != WAIT_TIMEOUT) break;
+            }
         }
         CloseHandle(writer);
     }
 
-    char *text = wb_decode_output(raw, got);
+    char *text = wb_decode_output(raw, got, truncated);
     free(raw);
     if (!text) {
         text = (char *)malloc(1u);
@@ -1187,14 +1168,15 @@ static bool wb_run_capture_timeout(const wchar_t *app, wchar_t *cmdline, const w
     }
     *out_text = text;
     *out_code = (int)exit_code;
+    if (out_truncated) *out_truncated = truncated;
     return true;
 }
 
 static bool wb_run_capture(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
                            const wchar_t *env, const uint8_t *stdin_buf, size_t stdin_len,
-                           char **out_text, int *out_code) {
+                           char **out_text, int *out_code, bool *out_truncated) {
     return wb_run_capture_timeout(app, cmdline, cwd, env, stdin_buf, stdin_len,
-                                  WB_SCRIPT_TIMEOUT_MS, out_text, out_code);
+                                  WB_SCRIPT_TIMEOUT_MS, out_text, out_code, out_truncated);
 }
 
 static bool wb_spawn_detached(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
@@ -1292,12 +1274,15 @@ static DWORD WINAPI wb_script_thread(LPVOID ptr) {
     WbScriptJob *j = (WbScriptJob *)ptr;
     char *text = NULL;
     int code = 127;
-    if (!wb_run_capture(j->app, j->cmdline, j->cwd, j->env, j->stdin_buf, j->stdin_len, &text, &code)) {
+    bool truncated = false;
+    if (!wb_run_capture(j->app, j->cmdline, j->cwd, j->env, j->stdin_buf, j->stdin_len,
+                        &text, &code, &truncated)) {
         code = 127;
         if (!text) text = wb_utf8_alloc(L"Could not start command");
     }
     if (!text) text = wb_utf8_alloc(L"Out of memory");
-    char *rec = wb_record(code, j->mode, j->tag, text ? text : "");
+    uint64_t mode = j->mode | (truncated ? WB_SCRIPT_TRUNCATED_BIT : 0u);
+    char *rec = wb_record(code, mode, j->tag, text ? text : "");
     wb_ring_push(&g_script_ring, rec);
     wb_post_menu(j->host, SWITCHBLADE_MENU_SCRIPT_DONE, 0);
     free(text);
@@ -1480,33 +1465,13 @@ uint64_t switchblade_mac_ext_verify_app_bundle(const uint8_t *app_path, uint64_t
     return 1u;
 }
 
-// Try dir\name, then dir\name<ext> for each PATHEXT entry when name has no extension.
+static bool wb_file_regular_cb(const wchar_t *path, void *ctx) {
+    (void)ctx;
+    return wb_file_regular(path);
+}
+
 static wchar_t *wb_try_candidate(const wchar_t *dir, const wchar_t *name, const wchar_t *pathext) {
-    wchar_t *cand = wb_join(dir, name);
-    if (cand && wb_file_regular(cand)) return cand;
-    free(cand);
-    if (!pathext) return NULL;
-    const wchar_t *p = pathext;
-    while (*p) {
-        const wchar_t *semi = wcschr(p, L';');
-        size_t el = semi ? (size_t)(semi - p) : wcslen(p);
-        if (el > 0u) {
-            size_t nl = wcslen(name);
-            wchar_t *joined = (wchar_t *)malloc((nl + el + 1u) * sizeof(wchar_t));
-            if (joined) {
-                memcpy(joined, name, nl * sizeof(wchar_t));
-                memcpy(joined + nl, p, el * sizeof(wchar_t));
-                joined[nl + el] = 0;
-                cand = wb_join(dir, joined);
-                free(joined);
-                if (cand && wb_file_regular(cand)) return cand;
-                free(cand);
-            }
-        }
-        if (!semi) break;
-        p = semi + 1;
-    }
-    return NULL;
+    return wb_try_candidate_with(dir, name, pathext, wb_file_regular_cb, NULL);
 }
 
 // Regular-file PATH + PATHEXT resolution (used by ext_check_exec and ext_run_argv).
@@ -1951,6 +1916,7 @@ static DWORD WINAPI wb_ext_thread(LPVOID ptr) {
         return 0u;
     }
     wchar_t *app = NULL, *cmd = NULL;
+    bool truncated = false;
     if (!wb_build_argv_command(exe, j->argv + 1, j->argc - 1, &app, &cmd)) {
         text = wb_utf8_alloc(L"Could not build command line");
         code = 127;
@@ -1958,7 +1924,8 @@ static DWORD WINAPI wb_ext_thread(LPVOID ptr) {
         wchar_t *cwd = wb_choose_cwd(j->cwd, exe, false);
         wchar_t *env = wb_build_env(NULL, j->sel);
         uint32_t timeout_ms = is_speedtest ? WB_EXT_NET_TIMEOUT_MS : WB_SCRIPT_TIMEOUT_MS;
-        if (!wb_run_capture_timeout(app, cmd, cwd, env, j->stdin_buf, j->stdin_len, timeout_ms, &text, &code)) {
+        if (!wb_run_capture_timeout(app, cmd, cwd, env, j->stdin_buf, j->stdin_len,
+                                    timeout_ms, &text, &code, &truncated)) {
             code = 127;
         }
         free(cwd);
@@ -1968,7 +1935,8 @@ static DWORD WINAPI wb_ext_thread(LPVOID ptr) {
     free(cmd);
     free(exe);
     if (!text) text = wb_utf8_alloc(L"Out of memory");
-    char *rec = wb_record(code, j->mode, j->tag, text ? text : "");
+    uint64_t mode = j->mode | (truncated ? WB_SCRIPT_TRUNCATED_BIT : 0u);
+    char *rec = wb_record(code, mode, j->tag, text ? text : "");
     wb_ring_push(&g_script_ring, rec);
     wb_post_menu(j->host, SWITCHBLADE_MENU_SCRIPT_DONE, 0);
     free(text);
@@ -3646,7 +3614,20 @@ wchar_t *sb_scripts_win_test_build_env(const wchar_t *arg, const wchar_t *sel) {
 bool sb_scripts_win_test_run_capture(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
                                      const wchar_t *env, DWORD timeout_ms,
                                      char **out_text, int *out_code) {
-    return wb_run_capture_timeout(app, cmdline, cwd, env, NULL, 0u, timeout_ms, out_text, out_code);
+    return wb_run_capture_timeout(app, cmdline, cwd, env, NULL, 0u, timeout_ms, out_text, out_code, NULL);
+}
+bool sb_scripts_win_test_run_capture_ex(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
+                                        const wchar_t *env, const uint8_t *stdin_buf, size_t stdin_len,
+                                        DWORD timeout_ms, char **out_text, int *out_code,
+                                        bool *out_truncated) {
+    return wb_run_capture_timeout(app, cmdline, cwd, env, stdin_buf, stdin_len,
+                                  timeout_ms, out_text, out_code, out_truncated);
+}
+wchar_t *sb_scripts_win_test_resolve_exec(const wchar_t *bin, const wchar_t *app_path) {
+    return wb_resolve_exec(bin, app_path);
+}
+char *sb_scripts_win_test_decode_output(const uint8_t *raw, size_t n, bool truncated) {
+    return wb_decode_output(raw, n, truncated);
 }
 bool sb_scripts_win_test_spawn_detached(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
                                         const wchar_t *env) {

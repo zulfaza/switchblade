@@ -27,6 +27,12 @@ if [ ! -x "$BLOOD" ]; then
 fi
 ensure_std_store || { echo "build-linux.sh: stdlib setup failed." >&2; exit 1; }
 
+# Blood defaults to x86-64-v3 (AVX2/BMI) on x86_64; target x86-64-v2 so older
+# CPUs (such as Ivy Bridge) do not SIGILL, while keeping BLOOD_CPU overridable.
+if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+  export BLOOD_CPU="${BLOOD_CPU:-x86-64-v2}"
+fi
+
 "$ROOT/scripts/style-lint.sh"
 
 DEFAULT_VER="0.1.0"

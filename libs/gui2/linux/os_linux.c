@@ -449,6 +449,7 @@ static void exec_in_terminal(char *const *cmd_argv, size_t cmd_argc) {
         if (strcmp(base, "xdg-terminal-exec") == 0 || strcmp(base, "foot") == 0) f1 = NULL;
         else if (strcmp(base, "wezterm") == 0) { f1 = "start"; f2 = "--"; }
         else if (strcmp(base, "gnome-terminal") == 0) f1 = "--";
+        else if (strcmp(base, "xfce4-terminal") == 0) f1 = "-x";
         exec_term_prefix(tparts, nt, f1, f2, cmd_argv, cmd_argc);
     }
     if (os_lin_has_cmd("xdg-terminal-exec")) exec_term_with_argv("xdg-terminal-exec", NULL, NULL, cmd_argv, cmd_argc);

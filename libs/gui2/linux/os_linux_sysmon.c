@@ -4,7 +4,12 @@
 // the Processes list (os_lin_proc_cpu_x10).
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
+#include <linux/if_bridge.h>
+#include <linux/sockios.h>
+#include <net/if.h>
 #include <stdarg.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/statvfs.h>
 
 #define SYSMON_LIN_MAX_CORES 64
@@ -186,23 +191,94 @@ static void sysmon_lin_disk(SysmonLinOut *o) {
     sysmon_lin_put(o, "DISK\t%llu\t%llu\n", (unsigned long long)free_b, (unsigned long long)total_b);
 }
 
-// True when `iface` is a Linux bonding master (has `<sys_net_root>/<iface>/bonding`).
-// The bonding driver folds member counters into the master, so skipping the master
-// avoids counting bonded traffic twice regardless of how the bond is named.
-static bool sysmon_lin_is_bond_master(const char *sys_net_root, const char *iface, size_t len) {
-    if (!sys_net_root || !sys_net_root[0] || !iface || len == 0u || len >= 64u) return false;
+typedef struct {
+    bool loaded;
+    int  count;
+    int  ifindex[256];
+} SysmonLinBridges;
+
+static bool sysmon_lin_uevent_is_stacked(const char *path, bool *opened) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    if (opened) *opened = true;
+    char line[128];
+    bool stacked = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "DEVTYPE=", 8) != 0) continue;
+        sysmon_lin_chomp(line);
+        const char *dt = line + 8;
+        stacked = strcmp(dt, "bond") == 0 || strcmp(dt, "bridge") == 0 || strcmp(dt, "vlan") == 0;
+        break;
+    }
+    fclose(f);
+    return stacked;
+}
+
+static bool sysmon_lin_netns_is_bridge(SysmonLinBridges *br, const char *iface, size_t len) {
+    if (len >= IFNAMSIZ) return false;
+    if (!br->loaded) {
+        br->loaded = true;
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd >= 0) {
+            unsigned long args[3] = {
+                BRCTL_GET_BRIDGES, (unsigned long)br->ifindex,
+                (unsigned long)(sizeof(br->ifindex) / sizeof(br->ifindex[0])),
+            };
+            int n = ioctl(fd, SIOCGIFBR, args);
+            if (n > 0) br->count = n;
+            close(fd);
+        }
+    }
+    if (br->count <= 0) return false;
+    char name[IFNAMSIZ];
+    memcpy(name, iface, len);
+    name[len] = '\0';
+    unsigned int idx = if_nametoindex(name);
+    if (idx == 0u) return false;
+    for (int i = 0; i < br->count; i++) {
+        if (br->ifindex[i] > 0 && (unsigned int)br->ifindex[i] == idx) return true;
+    }
+    return false;
+}
+
+// True when `iface` is a Linux bond master, bridge, or 802.1Q VLAN interface.
+// Their counters duplicate the underlying port's bytes, so skipping them avoids
+// double-counting regardless of name. Also checks `<proc_net_dir>/vlan/<iface>`
+// and (for live `/sys/class/net` when an interface is absent from sysfs, e.g.
+// inside a network namespace without a remounted /sys) SIOCGIFBR.
+static bool sysmon_lin_is_stacked_iface(const char *sys_net_root, const char *proc_net_dir,
+                                        size_t proc_dir_len, bool live_netns,
+                                        SysmonLinBridges *br, const char *iface, size_t len) {
+    if (!iface || len == 0u || len >= 64u) return false;
     if (memchr(iface, '/', len) != NULL) return false;
     if ((len == 1u && iface[0] == '.') || (len == 2u && iface[0] == '.' && iface[1] == '.')) return false;
     char path[640];
-    int pn = snprintf(path, sizeof(path), "%s/%.*s/bonding", sys_net_root, (int)len, iface);
-    if (pn <= 0 || (size_t)pn >= sizeof(path)) return false;
     struct stat st;
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    bool in_sysfs = false;
+    if (sys_net_root && sys_net_root[0]) {
+        int pn = snprintf(path, sizeof(path), "%s/%.*s/bonding", sys_net_root, (int)len, iface);
+        if (pn > 0 && (size_t)pn < sizeof(path) && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+        pn = snprintf(path, sizeof(path), "%s/%.*s/bridge", sys_net_root, (int)len, iface);
+        if (pn > 0 && (size_t)pn < sizeof(path) && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+        pn = snprintf(path, sizeof(path), "%s/%.*s/uevent", sys_net_root, (int)len, iface);
+        if (pn > 0 && (size_t)pn < sizeof(path) && sysmon_lin_uevent_is_stacked(path, &in_sysfs)) return true;
+    }
+    if (proc_net_dir && proc_dir_len > 0u && !(len == 6u && memcmp(iface, "config", 6u) == 0)) {
+        int pn = snprintf(path, sizeof(path), "%.*s/vlan/%.*s",
+                          (int)proc_dir_len, proc_net_dir, (int)len, iface);
+        if (pn > 0 && (size_t)pn < sizeof(path) && stat(path, &st) == 0 && S_ISREG(st.st_mode)) return true;
+    }
+    if (live_netns && !in_sysfs && sysmon_lin_netns_is_bridge(br, iface, len)) return true;
+    return false;
 }
 
 static void sysmon_lin_net_from(SysmonLinOut *o, const char *proc_net_dev, const char *sys_net_root) {
     FILE *f = fopen(proc_net_dev, "r");
     if (!f) return;
+    const char *sl = strrchr(proc_net_dev, '/');
+    size_t proc_dir_len = sl ? (size_t)(sl - proc_net_dev) : 0u;
+    bool live_netns = sys_net_root && strcmp(sys_net_root, "/sys/class/net") == 0;
+    SysmonLinBridges br = { 0 };
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         const char *colon = strchr(line, ':');
@@ -211,7 +287,8 @@ static void sysmon_lin_net_from(SysmonLinOut *o, const char *proc_net_dev, const
         while (name < colon && (*name == ' ' || *name == '\t')) name++;
         const char *end = colon;
         while (end > name && (end[-1] == ' ' || end[-1] == '\t')) end--;
-        if (sysmon_lin_is_bond_master(sys_net_root, name, (size_t)(end - name))) continue;
+        if (sysmon_lin_is_stacked_iface(sys_net_root, proc_net_dev, proc_dir_len,
+                                        live_netns, &br, name, (size_t)(end - name))) continue;
         sysmon_lin_chomp(line);
         sysmon_lin_put(o, "NETDEV\t%s\n", line);
     }

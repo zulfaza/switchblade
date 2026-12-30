@@ -9,6 +9,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <objbase.h>
 #include <assert.h>
 #include <stdbool.h>
@@ -266,6 +267,12 @@ extern wchar_t *sb_scripts_win_test_build_env(const wchar_t *arg, const wchar_t 
 extern bool sb_scripts_win_test_run_capture(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
                                             const wchar_t *env, DWORD timeout_ms,
                                             char **out_text, int *out_code);
+extern bool sb_scripts_win_test_run_capture_ex(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
+                                               const wchar_t *env, const uint8_t *stdin_buf, size_t stdin_len,
+                                               DWORD timeout_ms, char **out_text, int *out_code,
+                                               bool *out_truncated);
+extern wchar_t *sb_scripts_win_test_resolve_exec(const wchar_t *bin, const wchar_t *app_path);
+extern char *sb_scripts_win_test_decode_output(const uint8_t *raw, size_t n, bool truncated);
 extern bool sb_scripts_win_test_spawn_detached(const wchar_t *app, wchar_t *cmdline, const wchar_t *cwd,
                                                const wchar_t *env);
 extern bool sb_scripts_win_test_startup_approved_disabled(const uint8_t *data, size_t len);
@@ -795,7 +802,337 @@ static void test_reg_sz_and_color_picker_helpers(void) {
     sb_scripts_win_test_set_color_busy(0);
 }
 
+static void touch_file_w(const wchar_t *path) {
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+}
+
+static void delete_file_retry_w(const wchar_t *path) {
+    for (int i = 0; i < 20; i++) {
+        if (DeleteFileW(path) || GetLastError() == ERROR_FILE_NOT_FOUND) break;
+        Sleep(10u);
+    }
+}
+
+static bool wait_for_file_w(const wchar_t *path, int tries, DWORD step_ms) {
+    for (int i = 0; i < tries; i++) {
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return true;
+        Sleep(step_ms);
+    }
+    return false;
+}
+
+static wchar_t *dup_env_w(const wchar_t *name) {
+    DWORD n = GetEnvironmentVariableW(name, NULL, 0u);
+    if (n == 0u) return NULL;
+    wchar_t *buf = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    assert(buf != NULL);
+    DWORD got = GetEnvironmentVariableW(name, buf, n);
+    if (got == 0u || got >= n) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static void test_resolve_exec_pathext(void) {
+    wchar_t tmp_dir[MAX_PATH];
+    DWORD tn = GetTempPathW(MAX_PATH, tmp_dir);
+    assert(tn > 0u && tn < MAX_PATH);
+    DWORD pid = GetCurrentProcessId();
+
+    wchar_t dir1[MAX_PATH + 64], dir2[MAX_PATH + 64];
+    swprintf(dir1, MAX_PATH + 64, L"%lssb-win-pe1-%lu", tmp_dir, (unsigned long)pid);
+    swprintf(dir2, MAX_PATH + 64, L"%lssb-win-pe2-%lu", tmp_dir, (unsigned long)pid);
+    assert(CreateDirectoryW(dir1, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+    assert(CreateDirectoryW(dir2, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+
+    static const wchar_t *const d1_files[] = {
+        L"npm", L"npm.cmd", L"npx", L"npx.cmd", L"code", L"code.cmd",
+        L"node.exe", L"only-cmd.cmd", L"both.exe", L"both.cmd",
+        L"tool.ps1", L"py3.12", L"py3.12.exe", L"unix-only", L"nowhere-shim",
+    };
+    wchar_t pbuf[MAX_PATH + 128];
+    for (size_t i = 0u; i < sizeof(d1_files) / sizeof(d1_files[0]); i++) {
+        swprintf(pbuf, sizeof(pbuf) / sizeof(pbuf[0]), L"%ls\\%ls", dir1, d1_files[i]);
+        touch_file_w(pbuf);
+    }
+    swprintf(pbuf, sizeof(pbuf) / sizeof(pbuf[0]), L"%ls\\unix-only.cmd", dir2);
+    touch_file_w(pbuf);
+
+    wchar_t *old_path = dup_env_w(L"PATH");
+    wchar_t *old_pathext = dup_env_w(L"PATHEXT");
+
+    wchar_t test_path[MAX_PATH * 2 + 160];
+    swprintf(test_path, sizeof(test_path) / sizeof(test_path[0]), L"%ls;%ls", dir1, dir2);
+    assert(SetEnvironmentVariableW(L"PATH", test_path));
+    assert(SetEnvironmentVariableW(L"PATHEXT", L".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC"));
+
+    struct {
+        const wchar_t *query;
+        const wchar_t *dir;
+        const wchar_t *want_name;
+    } cases[] = {
+        { L"npm", dir1, L"npm.cmd" },
+        { L"npx", dir1, L"npx.cmd" },
+        { L"code", dir1, L"code.cmd" },
+        { L"npm.cmd", dir1, L"npm.cmd" },
+        { L"node", dir1, L"node.exe" },
+        { L"only-cmd", dir1, L"only-cmd.cmd" },
+        { L"both", dir1, L"both.exe" },
+        { L"tool.ps1", dir1, L"tool.ps1" },
+        { L"py3.12", dir1, L"py3.12.exe" },
+        { L"unix-only", dir2, L"unix-only.cmd" },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        wchar_t want[MAX_PATH + 128];
+        swprintf(want, sizeof(want) / sizeof(want[0]), L"%ls\\%ls", cases[i].dir, cases[i].want_name);
+        wchar_t *got = sb_scripts_win_test_resolve_exec(cases[i].query, NULL);
+        assert(got != NULL);
+        assert(_wcsicmp(got, want) == 0);
+        if (i == 0u) {
+            // Resolved npm.cmd must be dispatched through cmd.exe, not directly to CreateProcessW.
+            wchar_t *app = NULL, *cmd = NULL;
+            wchar_t *tail[] = { L"--version" };
+            assert(sb_scripts_win_test_build_argv_cmd(got, tail, 1, &app, &cmd));
+            assert(app != NULL && wcsstr(app, L"cmd.exe") != NULL);
+            free(app);
+            free(cmd);
+        }
+        free(got);
+    }
+    assert(sb_scripts_win_test_resolve_exec(L"nowhere-shim", NULL) == NULL);
+
+    // Stray "." and empty PATHEXT segments must not fold onto an extensionless Unix shim.
+    assert(SetEnvironmentVariableW(L"PATHEXT", L";.;.CMD;;"));
+    assert(sb_scripts_win_test_resolve_exec(L"nowhere-shim", NULL) == NULL);
+    wchar_t *npm2 = sb_scripts_win_test_resolve_exec(L"npm", NULL);
+    swprintf(pbuf, sizeof(pbuf) / sizeof(pbuf[0]), L"%ls\\npm.cmd", dir1);
+    assert(npm2 != NULL && _wcsicmp(npm2, pbuf) == 0);
+    free(npm2);
+
+    assert(SetEnvironmentVariableW(L"PATH", old_path));
+    assert(SetEnvironmentVariableW(L"PATHEXT", old_pathext));
+    free(old_path);
+    free(old_pathext);
+
+    for (size_t i = 0u; i < sizeof(d1_files) / sizeof(d1_files[0]); i++) {
+        swprintf(pbuf, sizeof(pbuf) / sizeof(pbuf[0]), L"%ls\\%ls", dir1, d1_files[i]);
+        delete_file_retry_w(pbuf);
+    }
+    swprintf(pbuf, sizeof(pbuf) / sizeof(pbuf[0]), L"%ls\\unix-only.cmd", dir2);
+    delete_file_retry_w(pbuf);
+    (void)RemoveDirectoryW(dir1);
+    (void)RemoveDirectoryW(dir2);
+}
+
+static void test_capture_child_lifetime_and_utf8_cap(void) {
+    wchar_t sys[MAX_PATH];
+    UINT sn = GetSystemDirectoryW(sys, MAX_PATH);
+    assert(sn > 0u && sn < MAX_PATH);
+    wchar_t cmd_exe[MAX_PATH + 16];
+    swprintf(cmd_exe, MAX_PATH + 16, L"%ls\\cmd.exe", sys);
+
+    wchar_t self_exe[MAX_PATH];
+    DWORD en = GetModuleFileNameW(NULL, self_exe, MAX_PATH);
+    assert(en > 0u && en < MAX_PATH);
+
+    wchar_t tmp_dir[MAX_PATH];
+    DWORD tn = GetTempPathW(MAX_PATH, tmp_dir);
+    assert(tn > 0u && tn < MAX_PATH);
+    DWORD pid = GetCurrentProcessId();
+
+    wchar_t *env = sb_scripts_win_test_build_env(NULL, NULL);
+    assert(env != NULL);
+
+    // 1. A child launched by a script that exits normally must outlive the script (#815).
+    wchar_t go1[MAX_PATH + 64], done1[MAX_PATH + 64];
+    swprintf(go1, MAX_PATH + 64, L"%lssb-win-go1-%lu.tmp", tmp_dir, (unsigned long)pid);
+    swprintf(done1, MAX_PATH + 64, L"%lssb-win-done1-%lu.tmp", tmp_dir, (unsigned long)pid);
+    delete_file_retry_w(go1);
+    delete_file_retry_w(done1);
+
+    wchar_t launch[MAX_PATH * 4 + 256];
+    swprintf(launch, sizeof(launch) / sizeof(launch[0]),
+             L"\"%ls\" /d /s /c \"start \"\" /b \"%ls\" --wait-marker \"%ls\" \"%ls\"\"",
+             cmd_exe, self_exe, go1, done1);
+    char *out = NULL;
+    int code = -1;
+    bool trunc = true;
+    assert(sb_scripts_win_test_run_capture_ex(cmd_exe, launch, tmp_dir, env, NULL, 0u,
+                                              5000u, &out, &code, &trunc));
+    assert(code == 0 && !trunc);
+    free(out);
+    assert(GetFileAttributesW(done1) == INVALID_FILE_ATTRIBUTES);
+    touch_file_w(go1);
+    assert(wait_for_file_w(done1, 250, 20u));
+    delete_file_retry_w(go1);
+    delete_file_retry_w(done1);
+
+    // 2. A surviving grandchild holding stdin open must not hang capture cleanup (#815).
+    wchar_t go2[MAX_PATH + 64], done2[MAX_PATH + 64];
+    swprintf(go2, MAX_PATH + 64, L"%lssb-win-go2-%lu.tmp", tmp_dir, (unsigned long)pid);
+    swprintf(done2, MAX_PATH + 64, L"%lssb-win-done2-%lu.tmp", tmp_dir, (unsigned long)pid);
+    delete_file_retry_w(go2);
+    delete_file_retry_w(done2);
+
+    size_t big_len = 128u * 1024u;
+    uint8_t *big_in = (uint8_t *)malloc(big_len);
+    assert(big_in != NULL);
+    memset(big_in, 'x', big_len);
+    swprintf(launch, sizeof(launch) / sizeof(launch[0]),
+             L"\"%ls\" /d /s /c \"start \"\" /b \"%ls\" --wait-marker \"%ls\" \"%ls\"\"",
+             cmd_exe, self_exe, go2, done2);
+    out = NULL;
+    code = -1;
+    trunc = true;
+    assert(sb_scripts_win_test_run_capture_ex(cmd_exe, launch, tmp_dir, env, big_in, big_len,
+                                              5000u, &out, &code, &trunc));
+    free(big_in);
+    assert(code == 0 && !trunc);
+    free(out);
+    touch_file_w(go2);
+    assert(wait_for_file_w(done2, 250, 20u));
+    delete_file_retry_w(go2);
+    delete_file_retry_w(done2);
+
+    // 3. A timed-out script must still terminate its grandchild via the Job Object (#815).
+    wchar_t go3[MAX_PATH + 64], done3[MAX_PATH + 64], ready3[MAX_PATH + 64], never3[MAX_PATH + 64];
+    swprintf(go3, MAX_PATH + 64, L"%lssb-win-go3-%lu.tmp", tmp_dir, (unsigned long)pid);
+    swprintf(done3, MAX_PATH + 64, L"%lssb-win-done3-%lu.tmp", tmp_dir, (unsigned long)pid);
+    swprintf(ready3, MAX_PATH + 64, L"%lssb-win-rdy3-%lu.tmp", tmp_dir, (unsigned long)pid);
+    swprintf(never3, MAX_PATH + 64, L"%lssb-win-nvr3-%lu.tmp", tmp_dir, (unsigned long)pid);
+    delete_file_retry_w(go3);
+    delete_file_retry_w(done3);
+    delete_file_retry_w(ready3);
+    delete_file_retry_w(never3);
+
+    wchar_t to_cmd[MAX_PATH * 8 + 512];
+    swprintf(to_cmd, sizeof(to_cmd) / sizeof(to_cmd[0]),
+             L"\"%ls\" /d /s /c \"start \"\" /b \"%ls\" --wait-marker \"%ls\" \"%ls\""
+             L" & echo ok>\"%ls\" & \"%ls\" --wait-marker \"%ls\" \"%ls\"\"",
+             cmd_exe, self_exe, go3, done3, ready3, self_exe, never3, never3);
+    out = NULL;
+    code = -1;
+    assert(sb_scripts_win_test_run_capture(cmd_exe, to_cmd, tmp_dir, env, 1500u, &out, &code));
+    assert(code == 124);
+    free(out);
+    assert(GetFileAttributesW(ready3) != INVALID_FILE_ATTRIBUTES);
+    touch_file_w(go3);
+    Sleep(250u);
+    assert(GetFileAttributesW(done3) == INVALID_FILE_ATTRIBUTES);
+    delete_file_retry_w(go3);
+    delete_file_retry_w(done3);
+    delete_file_retry_w(ready3);
+    delete_file_retry_w(never3);
+
+    // 4. UTF-8 output exceeding 32 KiB split mid-character stays UTF-8 and reports truncated (#850).
+    wchar_t emit_cmd[MAX_PATH + 64];
+    swprintf(emit_cmd, sizeof(emit_cmd) / sizeof(emit_cmd[0]), L"\"%ls\" --emit-utf8-32k", self_exe);
+    out = NULL;
+    code = -1;
+    trunc = false;
+    assert(sb_scripts_win_test_run_capture_ex(self_exe, emit_cmd, tmp_dir, env, NULL, 0u,
+                                              5000u, &out, &code, &trunc));
+    assert(code == 0 && trunc && out != NULL);
+    size_t olen = strlen(out);
+    assert(olen == 32767u);
+    const char *want_head = "abc\nCaf\xC3\xA9 Z\xC3\xBCrich, open daily from 8 to 6\n";
+    const char *want_tail = "Caf\xC3\xA9 Z";
+    assert(strncmp(out, want_head, strlen(want_head)) == 0);
+    assert(strcmp(out + olen - strlen(want_tail), want_tail) == 0);
+    free(out);
+    free(env);
+}
+
+static void test_decode_output_utf8_truncation(void) {
+    // 2-byte, 3-byte, and 4-byte UTF-8 scalars split at the end of a truncated buffer.
+    const uint8_t s2[] = { 'C', 'a', 'f', 0xC3u };
+    char *d = sb_scripts_win_test_decode_output(s2, sizeof(s2), true);
+    assert(d != NULL && strcmp(d, "Caf") == 0);
+    free(d);
+
+    // When not truncated, an incomplete trailing byte falls back to OEM decoding instead of dropping.
+    d = sb_scripts_win_test_decode_output(s2, sizeof(s2), false);
+    assert(d != NULL && strncmp(d, "Caf", 3u) == 0 && strlen(d) > 3u);
+    free(d);
+
+    const uint8_t s3[] = { 'o', 'k', 0xE3u, 0x81u, 0x82u };
+    for (size_t cut = 3u; cut <= 4u; cut++) {
+        d = sb_scripts_win_test_decode_output(s3, cut, true);
+        assert(d != NULL && strcmp(d, "ok") == 0);
+        free(d);
+    }
+    d = sb_scripts_win_test_decode_output(s3, sizeof(s3), true);
+    assert(d != NULL && strcmp(d, "ok\xE3\x81\x82") == 0);
+    free(d);
+
+    const uint8_t s4[] = { 'h', 'i', 0xF0u, 0x9Fu, 0x98u, 0x80u };
+    for (size_t cut = 3u; cut <= 5u; cut++) {
+        d = sb_scripts_win_test_decode_output(s4, cut, true);
+        assert(d != NULL && strcmp(d, "hi") == 0);
+        free(d);
+    }
+
+    // Invalid UTF-8 prefixes (overlong, surrogate, > U+10FFFF) must not be treated as UTF-8.
+    const uint8_t bad_c0[] = { 'a', 0xC0u };
+    const uint8_t bad_e0[] = { 'a', 0xE0u, 0x80u };
+    const uint8_t bad_ed[] = { 'a', 0xEDu, 0xA0u };
+    const uint8_t bad_f4[] = { 'a', 0xF4u, 0x90u };
+    const struct { const uint8_t *p; size_t n; } bads[] = {
+        { bad_c0, sizeof(bad_c0) }, { bad_e0, sizeof(bad_e0) },
+        { bad_ed, sizeof(bad_ed) }, { bad_f4, sizeof(bad_f4) },
+    };
+    for (size_t i = 0u; i < sizeof(bads) / sizeof(bads[0]); i++) {
+        d = sb_scripts_win_test_decode_output(bads[i].p, bads[i].n, true);
+        assert(d != NULL && d[0] == 'a' && strlen(d) > 1u);
+        free(d);
+    }
+
+    // Genuine OEM text (CP437 "Café.txt") continues to decode via the OEM code page, even when
+    // truncated at 32 KiB.
+    const uint8_t oem[] = { 'C', 'a', 'f', 0x82u, '.', 't', 'x', 't' };
+    d = sb_scripts_win_test_decode_output(oem, sizeof(oem), true);
+    assert(d != NULL && strncmp(d, "Caf", 3u) == 0 && strstr(d, ".txt") != NULL);
+    if (GetOEMCP() == 437u) assert(strcmp(d, "Caf\xC3\xA9.txt") == 0);
+    free(d);
+
+    // UTF-16LE BOM truncated after a high surrogate drops the lone surrogate.
+    const uint8_t u16[] = { 0xFFu, 0xFEu, 'A', 0x00u, 0x3Du, 0xD8u };
+    d = sb_scripts_win_test_decode_output(u16, sizeof(u16), true);
+    assert(d != NULL && strcmp(d, "A") == 0);
+    free(d);
+}
+
+static int run_helper_mode(void) {
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return -1;
+    int rc = -1;
+    if (argc == 4 && wcscmp(argv[1], L"--wait-marker") == 0) {
+        rc = 1;
+        if (wait_for_file_w(argv[2], 500, 20u)) {
+            touch_file_w(argv[3]);
+            rc = 0;
+        }
+    } else if (argc == 2 && wcscmp(argv[1], L"--emit-utf8-32k") == 0) {
+        HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+        const char head[] = "abc\n";
+        const char line[] = "Caf\xC3\xA9 Z\xC3\xBCrich, open daily from 8 to 6\n";
+        DWORD wrote = 0u;
+        rc = WriteFile(h, head, (DWORD)(sizeof(head) - 1u), &wrote, NULL) ? 0 : 1;
+        for (int i = 0; i < 1000 && rc == 0; i++) {
+            if (!WriteFile(h, line, (DWORD)(sizeof(line) - 1u), &wrote, NULL)) rc = 1;
+        }
+    }
+    LocalFree(argv);
+    return rc;
+}
 int main(void) {
+    int helper_rc = run_helper_mode();
+    if (helper_rc >= 0) return helper_rc;
     WSADATA wsa;
     assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
     test_public_ip_guard();
@@ -809,6 +1146,9 @@ int main(void) {
     test_fo_delete_bounds();
     test_env_scrubbing();
     test_handle_dedup_and_capture();
+    test_resolve_exec_pathext();
+    test_capture_child_lifetime_and_utf8_cap();
+    test_decode_output_utf8_truncation();
     test_startup_approved_and_run_cmd();
     test_ctl_integrity_and_sun_path();
     test_reg_sz_and_color_picker_helpers();

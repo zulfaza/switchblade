@@ -457,7 +457,25 @@ fn preserve_local_aliases(mut c: Compiler, loc_reg: u16, ty: u8) fails { WasmErr
     }
 }
 
-/// Preserve all local aliases across an entire stack (used rarely; mainly `preserve_local_aliases` suffices).
+/// Before entering a control-flow frame (`block`, `loop`, `if`), materialize any live
+/// `SLOT_LOCAL` entries left on `vstack` below the frame's parameters. Otherwise a later
+/// `local.set` or `local.tee` inside the frame emits its preserving `MOV` only on that inner
+/// path (skipped by an untaken branch or early `br`, or overwritten on later loop iterations).
+fn preserve_all_local_aliases(mut c: Compiler) fails { WasmError } {
+    let start = c.ctrls[c.ctrls.len() - 1u64].stack_height.to_u64()
+    let n = c.vstack.len()
+    let i: u64 = start
+    while i < n {
+        if c.vstack[i].kind == SLOT_LOCAL {
+            let lreg = c.vstack[i].reg
+            let lty = c.vstack[i].ty
+            preserve_local_aliases(mut c, lreg, lty)?
+        }
+        i = i + 1u64
+    }
+}
+
+/// Copy `slots` into contiguous registers starting at `dst_base`, staging through scratch on overlap.
 fn copy_slots_to(mut c: Compiler, slots: [VSlot], dst_base: u16) fails { WasmError } {
     if is_dead(c) || slots.len() == 0u64 { return }
     let k = slots.len()
@@ -2605,6 +2623,9 @@ fn compile_body(data: [u8], m: Module, mut c: Compiler, local_func_idx: u32, spa
                 let pslots = pop_sig(mut c, bp_off, bp_len)?
                 let dead_in = is_dead(c)
                 let saved_floor = c.temp_floor
+                if !dead_in {
+                    preserve_all_local_aliases(mut c)?
+                }
                 recompute_temp_top(mut c)
                 let base = c.temp_top
                 let span_w = if bp_w > br_w { bp_w } else { br_w }
@@ -2635,6 +2656,9 @@ fn compile_body(data: [u8], m: Module, mut c: Compiler, local_func_idx: u32, spa
                 let (bp_off, bp_len, bp_w, br_off, br_len, br_w) = read_block_type(data, mut r, m, mut c)?
                 let pslots = pop_sig(mut c, bp_off, bp_len)?
                 let dead_in = is_dead(c)
+                if !dead_in {
+                    preserve_all_local_aliases(mut c)?
+                }
                 flush_fuel(mut c)
                 let saved_floor = c.temp_floor
                 recompute_temp_top(mut c)
@@ -2671,6 +2695,9 @@ fn compile_body(data: [u8], m: Module, mut c: Compiler, local_func_idx: u32, spa
                 let pslots = pop_sig(mut c, bp_off, bp_len)?
                 let dead_in = is_dead(c)
                 let saved_floor = c.temp_floor
+                if !dead_in {
+                    preserve_all_local_aliases(mut c)?
+                }
                 let cond_cr: u16 = 0u16
                 if !dead_in && bp_len > 0u32 {
                     cond_cr = mat_reg(mut c, cond)?

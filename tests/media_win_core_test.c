@@ -111,11 +111,50 @@ static void test_rate_scaled_interpolation(void) {
         0, 120 * SEC, 118 * SEC, 97 * SEC, 100 * SEC, true, 2000);
     assert(clamped.pos_ms == 120000);
 
-    // Stale (>= 5 s), missing (0), and future timestamps do not advance.
-    SbMediaTimelineMs stale = sb_media_timeline_compute(
-        0, 120 * SEC, 10 * SEC, 95 * SEC, 100 * SEC, true, 2000);
-    assert(stale.pos_ms == 10000);
+    // #825: samples 5 s or older still advance by rate-scaled age and clamp to duration.
+    const int64_t now = 1000000 * SEC;
+    SbMediaTimelineMs a49 = sb_media_timeline_compute(
+        0, 240 * SEC, 10 * SEC, now - 4900 * SB_MEDIA_TICKS_PER_MS, now, true, 1000);
+    assert(a49.pos_ms == 14900);
 
+    SbMediaTimelineMs a5 = sb_media_timeline_compute(
+        0, 240 * SEC, 10 * SEC, now - 5 * SEC, now, true, 1000);
+    assert(a5.pos_ms == 15000);
+
+    SbMediaTimelineMs a5_2x = sb_media_timeline_compute(
+        0, 240 * SEC, 10 * SEC, now - 5 * SEC, now, true, 2000);
+    assert(a5_2x.pos_ms == 20000);
+
+    SbMediaTimelineMs a60 = sb_media_timeline_compute(
+        0, 240 * SEC, 10 * SEC, now - 60 * SEC, now, true, 1000);
+    assert(a60.pos_ms == 70000);
+
+    SbMediaTimelineMs a60_15x = sb_media_timeline_compute(
+        0, 240 * SEC, 10 * SEC, now - 60 * SEC, now, true, 1500);
+    assert(a60_15x.pos_ms == 100000);
+
+    SbMediaTimelineMs a120 = sb_media_timeline_compute(
+        0, 240 * SEC, 10 * SEC, now - 120 * SEC, now, true, 1000);
+    assert(a120.pos_ms == 130000);
+
+    SbMediaTimelineMs a60_paused = sb_media_timeline_compute(
+        0, 240 * SEC, 10 * SEC, now - 60 * SEC, now, false, 1000);
+    assert(a60_paused.pos_ms == 10000);
+
+    SbMediaTimelineMs a300 = sb_media_timeline_compute(
+        0, 240 * SEC, 10 * SEC, now - 300 * SEC, now, true, 1000);
+    assert(a300.pos_ms == 240000);
+
+    // Huge sample age at max rate saturates without signed overflow.
+    SbMediaTimelineMs huge_age_dur = sb_media_timeline_compute(
+        0, 240 * SEC, 10 * SEC, 1, INT64_MAX, true, SB_MEDIA_RATE_MAX);
+    assert(huge_age_dur.pos_ms == 240000);
+
+    SbMediaTimelineMs huge_age_open = sb_media_timeline_compute(
+        0, 0, 10 * SEC, 1, INT64_MAX, true, SB_MEDIA_RATE_MAX);
+    assert(huge_age_open.pos_ms == INT64_MAX / SB_MEDIA_TICKS_PER_MS);
+
+    // Missing (0) and future timestamps do not advance.
     SbMediaTimelineMs missing = sb_media_timeline_compute(
         0, 120 * SEC, 10 * SEC, 0, 100 * SEC, true, 2000);
     assert(missing.pos_ms == 10000);

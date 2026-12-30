@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
 #include "os_linux_desktop.h"
+#include "os_linux_procs.h"
 
 #define OS_LIN_MAX_RUNNING_PROCS 512u
 #define OS_LIN_COMM_MAX          15u   // Linux TASK_COMM_LEN - 1
@@ -56,7 +57,7 @@ static bool str_in(const char *s, const char *const *list, size_t n) {
     return false;
 }
 
-static bool parse_flatpak_run_id(char *const *argv, size_t argc, size_t i, char *out, size_t out_sz) {
+static bool parse_flatpak_run_id(char *const *argv, size_t argc, size_t i, char *out, size_t out_sz, size_t *next_out) {
     static const char *const k_glob[] = { "--user", "--system", "-v", "--verbose", "--ostree-verbose" };
     static const char *const k_bool[] = {
         "--user", "--system", "-v", "--verbose", "--ostree-verbose", "-d", "--devel",
@@ -85,6 +86,7 @@ static bool parse_flatpak_run_id(char *const *argv, size_t argc, size_t i, char 
     size_t len = strlen(argv[i]);
     if (len >= out_sz || !is_valid_id_chars(argv[i], len, 2)) return false;
     memcpy(out, argv[i], len + 1u);
+    if (next_out) *next_out = i + 1u;
     return true;
 }
 
@@ -97,8 +99,7 @@ static bool copy_snap_pkg(const char *tok, char *out, size_t out_sz) {
     return true;
 }
 
-
-static bool parse_snap_run_pkg(char *const *argv, size_t argc, size_t i, char *out, size_t out_sz) {
+static bool parse_snap_run_pkg(char *const *argv, size_t argc, size_t i, char *out, size_t out_sz, size_t *next_out) {
     if (i >= argc || !argv[i] || strcmp(argv[i], "run") != 0) return false;
     i++;
     while (i < argc && argv[i] && argv[i][0] == '-') {
@@ -111,7 +112,9 @@ static bool parse_snap_run_pkg(char *const *argv, size_t argc, size_t i, char *o
             return false;
         }
     }
-    return (i < argc && argv[i]) ? copy_snap_pkg(argv[i], out, out_sz) : false;
+    if (i >= argc || !argv[i] || !copy_snap_pkg(argv[i], out, out_sz)) return false;
+    if (next_out) *next_out = i + 1u;
+    return true;
 }
 
 // Unwrap transparent prefix wrappers (env, nohup, nice, setsid, dbus-launch, systemd-run, etc.),
@@ -170,19 +173,22 @@ static void parse_exec_target_argv(char *const *argv, size_t argc, OsLinAppTarge
     if (i >= argc || !argv[i] || !argv[i][0]) return;
     const char *tok = argv[i];
     const char *base = path_base(tok);
+    size_t next = 0u;
     if (strcmp(base, "flatpak") == 0) {
         out->is_sandbox_wrapper = true;
         out->wm_class[0] = 0;
-        if (parse_flatpak_run_id(argv, argc, i + 1u, out->value, sizeof(out->value))) {
-            out->kind = OS_LIN_TARGET_FLATPAK;
+        if (parse_flatpak_run_id(argv, argc, i + 1u, out->value, sizeof(out->value), &next)) {
+            if (os_lin_is_chromium_webapp_argv(out->value, true, argv, argc, next)) out->value[0] = 0;
+            else out->kind = OS_LIN_TARGET_FLATPAK;
         }
         return;
     }
     if (strcmp(base, "snap") == 0) {
         out->is_sandbox_wrapper = true;
         out->wm_class[0] = 0;
-        if (parse_snap_run_pkg(argv, argc, i + 1u, out->value, sizeof(out->value))) {
+        if (parse_snap_run_pkg(argv, argc, i + 1u, out->value, sizeof(out->value), &next)) {
             if (is_self_bin(out->value)) { out->is_self = true; out->value[0] = 0; }
+            else if (os_lin_is_chromium_webapp_argv(out->value, false, argv, argc, next)) out->value[0] = 0;
             else out->kind = OS_LIN_TARGET_SNAP;
         }
         return;
@@ -192,11 +198,13 @@ static void parse_exec_target_argv(char *const *argv, size_t argc, OsLinAppTarge
         out->wm_class[0] = 0;
         if (copy_snap_pkg(tok + 10, out->value, sizeof(out->value))) {
             if (is_self_bin(out->value)) { out->is_self = true; out->value[0] = 0; }
+            else if (os_lin_is_chromium_webapp_argv(out->value, false, argv, argc, i + 1u)) out->value[0] = 0;
             else out->kind = OS_LIN_TARGET_SNAP;
         }
         return;
     }
     if (is_self_bin(base)) { out->is_self = true; out->wm_class[0] = 0; return; }
+    if (os_lin_is_chromium_webapp_argv(base, false, argv, argc, i + 1u)) { out->wm_class[0] = 0; return; }
     if (!os_lin_is_generic_bin(base)) {
         out->kind = OS_LIN_TARGET_BIN;
         snprintf(out->value, sizeof(out->value), "%s", base);
@@ -402,9 +410,9 @@ static void parse_proc_wrapper_cmdline(char *const *argv, size_t argc, OsLinProc
     if (argc < 3u) return;
     const char *b0 = path_base(argv[0]);
     if (!cur->flatpak_id[0] && strcmp(b0, "flatpak") == 0) {
-        (void)parse_flatpak_run_id(argv, argc, 1u, cur->flatpak_id, sizeof(cur->flatpak_id));
+        (void)parse_flatpak_run_id(argv, argc, 1u, cur->flatpak_id, sizeof(cur->flatpak_id), NULL);
     } else if (!cur->snap_pkg[0] && strcmp(b0, "snap") == 0) {
-        (void)parse_snap_run_pkg(argv, argc, 1u, cur->snap_pkg, sizeof(cur->snap_pkg));
+        (void)parse_snap_run_pkg(argv, argc, 1u, cur->snap_pkg, sizeof(cur->snap_pkg), NULL);
     }
 }
 
@@ -420,6 +428,7 @@ static void read_proc_identity(const char *proc_root, uint64_t pid, OsLinProcNam
             size_t dlen = sizeof(k_del) - 1u;
             if ((size_t)el > dlen && strcmp(exe + (size_t)el - dlen, k_del) == 0) exe[(size_t)el - dlen] = 0;
             snprintf(cur->exe_base, sizeof(cur->exe_base), "%s", path_base(exe));
+            os_lin_copy_exe_tail(exe, cur->exe_path, sizeof(cur->exe_path));
             const char *sp = NULL;
             if (strncmp(exe, "/snap/", 6) == 0) sp = exe + 6;
             else if (strncmp(exe, "/var/lib/snapd/snap/", 20) == 0) sp = exe + 20;
@@ -476,7 +485,10 @@ bool os_lin_proc_matches_app(const OsLinProcName *proc, const OsLinAppTarget *t)
         return proc->snap_pkg[0] && strcmp(proc->snap_pkg, t->value) == 0;
     }
     if (t->is_sandbox_wrapper) return false;
-    if (t->kind == OS_LIN_TARGET_BIN && proc_matches_name(proc, t->value, false)) return true;
+    if (t->kind == OS_LIN_TARGET_BIN &&
+        (proc_matches_name(proc, t->value, false) || os_lin_proc_matches_launcher_alias(proc, t->value))) {
+        return true;
+    }
     if (t->wm_class[0] && proc_matches_name(proc, t->wm_class, true)) return true;
     return false;
 }
@@ -502,8 +514,8 @@ size_t os_lin_collect_running_procs(const char *proc_root, uid_t uid, pid_t self
         if (!cur.exe_base[0] && !cur.comm[0] && !cur.flatpak_id[0] && !cur.snap_pkg[0]) continue;
         bool dup = false;
         for (size_t i = 0; i < n; i++) {
-            if (strcmp(out[i].exe_base, cur.exe_base) == 0 && strcmp(out[i].comm, cur.comm) == 0 &&
-                strcmp(out[i].cmd_base, cur.cmd_base) == 0 &&
+            if (strcmp(out[i].exe_base, cur.exe_base) == 0 && strcmp(out[i].exe_path, cur.exe_path) == 0 &&
+                strcmp(out[i].comm, cur.comm) == 0 && strcmp(out[i].cmd_base, cur.cmd_base) == 0 &&
                 strcmp(out[i].flatpak_id, cur.flatpak_id) == 0 && strcmp(out[i].snap_pkg, cur.snap_pkg) == 0) {
                 dup = true;
                 break;

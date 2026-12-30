@@ -39,6 +39,8 @@ pub struct WeatherNetState {
     pub auto_lat: f64 = 0.0
     pub auto_lon: f64 = 0.0
     pub auto_label: str = ""
+    pub auto_tz_name: str = ""
+    pub auto_tz_offset_s: Option<i64> = .None
     pub om_cooldown_until: i64 = 0
     pub seq: u64 = 0
     pub req_id: u64 = 0
@@ -50,6 +52,11 @@ pub struct WeatherNetState {
     pub lat: f64 = 0.0
     pub lon: f64 = 0.0
     pub label: str = ""
+    pub tz_name: str = ""
+    pub tz_offset_s: Option<i64> = .None
+    pub cached_tz_lat: f64 = 0.0
+    pub cached_tz_lon: f64 = 0.0
+    pub cached_tz_offset_s: Option<i64> = .None
 }
 
 /// Independent autocomplete geocoding slot on `HttpRouter` so typing never cancels a forecast fetch.
@@ -178,12 +185,98 @@ priv fn wx_finish_err(mut wx: WeatherNetState, record: str) -> WxStep {
     WxStep.Done { record: record.clone() }
 }
 
+priv const WX_LABEL_TZ_MAX_SKEW_S: i64 = 9_000
+priv const WX_TZ_COORD_EPS: f64 = 0.01
+
+/// Resolve an IANA time zone name (e.g. `Asia/Tokyo`, `America/New_York`, `Etc/GMT-9`) to its
+/// UTC offset in seconds at `now_s` using the built-in zone and DST table.
+priv fn wx_iana_offset_at(tz_name: str, now_s: i64) -> Option<i64> {
+    let low = std.text.lower(std.text.trim(tz_name))
+    if low.len() == 0 { return .None }
+    if dt_zone(low) is .Some(z) { return .Some(dt_offset_at(z, now_s)) }
+    if low == "america/halifax" {
+        return .Some(dt_offset_at(DtZone { name: "Atlantic", std_offset_s: -14400, rule: DtRule.Us }, now_s))
+    }
+    if low == "america/st_johns" {
+        return .Some(dt_offset_at(DtZone { name: "Newfoundland", std_offset_s: -12600, rule: DtRule.Us }, now_s))
+    }
+    let alias = match low {
+        "asia/kolkata" | "asia/calcutta" => "india"
+        "asia/saigon" => "ho chi minh"
+        "asia/katmandu" => "kathmandu"
+        "europe/kiev" => "kyiv"
+        "america/indiana/indianapolis" | "america/kentucky/louisville" => "eastern"
+        "america/boise" => "mountain"
+        "america/edmonton" => "calgary"
+        "america/winnipeg" => "central"
+        "etc/utc" | "etc/gmt" | "etc/gmt+0" | "etc/gmt-0" | "etc/gmt0" => "utc"
+        _ => ""
+    }
+    if alias.len() > 0 {
+        if dt_zone(alias) is .Some(z) { return .Some(dt_offset_at(z, now_s)) }
+    }
+    if low.starts_with("etc/gmt+") || low.starts_with("etc/gmt-") {
+        // POSIX Etc/GMT signs are inverted relative to ISO UTC offsets (Etc/GMT-9 is UTC+9).
+        let sign: i64 = if low.byte(7) == '+' { -1 } else { 1 }
+        let hrs = (try std.num.parse_u64(low[8..low.len()])).ok() ?? return .None
+        if hrs > 14 { return .None }
+        return wx_valid_tz_offset(sign * hrs.to_i64() * 3600)
+    }
+    let slash = (try std.text.rfind(low, "/")).ok() ?? return .None
+    let leaf = std.text.replace(low[(slash + 1)..low.len()].clone(), "_", " ")
+    if dt_zone(leaf) is .Some(z) { .Some(dt_offset_at(z, now_s)) } else { .None }
+}
+
+/// Match a comma-separated place label (e.g. `Tokyo, Japan`, `Paris, Texas`) against `dt_zone`,
+/// rejecting homonyms whose standard offset diverges from mean solar time at `lon` by over 2.5 h.
+priv fn wx_label_offset_at(label: str, lon: f64, now_s: i64) -> Option<i64> {
+    let solar_s = wx_round_i64(lon * 240.0)
+    for part in std.text.split(label, ",") {
+        let key = std.text.lower(std.text.trim(part))
+        if key.len() == 0 { continue }
+        if dt_zone(key) is .Some(z) {
+            let diff = z.std_offset_s - solar_s
+            let abs_diff = if diff < 0 { -diff } else { diff }
+            if abs_diff <= WX_LABEL_TZ_MAX_SKEW_S {
+                return .Some(dt_offset_at(z, now_s))
+            }
+        }
+    }
+    .None
+}
+
+/// Choose the UTC offset for formatting a MET Norway fallback reply (which carries only UTC times).
+/// Explicit cities never inherit the computer's `host_tz_s` when their location is known.
+priv fn wx_metno_tz_offset(wx: WeatherNetState, now_s: i64, host_tz_s: i64) -> i64 {
+    if wx.tz_offset_s is .Some(off) { return off }
+    if wx.tz_name.len() > 0 {
+        if wx_iana_offset_at(wx.tz_name, now_s) is .Some(off) { return off }
+    }
+    if wx.cached_tz_offset_s is .Some(off)
+        && (wx.lat - wx.cached_tz_lat).abs() <= WX_TZ_COORD_EPS
+        && (wx.lon - wx.cached_tz_lon).abs() <= WX_TZ_COORD_EPS
+    {
+        return off
+    }
+    if wx.city_arg.len() == 0 { return host_tz_s }
+    if wx_label_offset_at(wx.label, wx.lon, now_s) is .Some(off) { return off }
+    if wx.city_arg != wx.label {
+        if wx_label_offset_at(wx.city_arg, wx.lon, now_s) is .Some(off) { return off }
+    }
+    if wx_valid_location(wx.lat, wx.lon) {
+        return std.num.clamp(wx_round_i64(wx.lon / 15.0), -12, 14) * 3600
+    }
+    host_tz_s
+}
+
 priv fn wx_finish_ok(mut wx: WeatherNetState, record: str) -> WxStep {
     if wx.save_auto && std.text.starts_with(record, "NOW\t") {
         let clean = wx_tsv_field(wx.label, WX_AUTO_LABEL_MAX_BYTES)
         wx.auto_lat = wx.lat
         wx.auto_lon = wx.lon
         wx.auto_label = clean
+        wx.auto_tz_name = wx.tz_name.clone()
+        wx.auto_tz_offset_s = wx.tz_offset_s
     }
     wx.active = false
     wx.phase = WxPhase.Idle
@@ -194,6 +287,8 @@ priv fn wx_start_forecast_step(mut wx: WeatherNetState, loc: WxLocation, now_s: 
     wx.lat = loc.lat
     wx.lon = loc.lon
     wx.label = loc.label.clone()
+    wx.tz_name = loc.tz_name.clone()
+    wx.tz_offset_s = loc.tz_offset_s
     let spec = wx_enter_forecast(mut wx, now_s)
     WxStep.Send { spec, on_send_fail: WX_ERR_SERVICE }
 }
@@ -236,11 +331,15 @@ priv fn weather_net_begin(mut wx: WeatherNetState, city: str, flags: u64, now_s:
         wx.lat = wx.auto_lat
         wx.lon = wx.auto_lon
         wx.label = wx.auto_label.clone()
+        wx.tz_name = wx.auto_tz_name.clone()
+        wx.tz_offset_s = wx.auto_tz_offset_s
         return .Some(wx_enter_forecast(mut wx, now_s))
     }
     wx.lat = 0.0
     wx.lon = 0.0
     wx.label = "Local"
+    wx.tz_name = ""
+    wx.tz_offset_s = .None
     if wx.city_arg.len() > 0 {
         let query = wx.city_arg.clone()
         wx.phase = WxPhase.GeoPrimary
@@ -264,6 +363,8 @@ priv fn weather_net_begin_place(mut wx: WeatherNetState, city: str, lat: f64, lo
     wx.lat = lat
     wx.lon = lon
     wx.label = if label.len() > 0 { label.clone() } else { wx.city_arg.clone() }
+    wx.tz_name = ""
+    wx.tz_offset_s = .None
     wx.active = true
     .Some(wx_enter_forecast(mut wx, now_s))
 }
@@ -329,12 +430,24 @@ priv fn weather_net_step(mut wx: WeatherNetState, seq: u64, ev: HttpEvent, now_s
         WxPhase.ForecastOm => {
             let label = wx.label.clone()
             let imperial = wx.imperial
-            let tsv_opt: Option<str> = match body_opt {
-                .Some(raw) => wx_format_openmeteo(raw, label, imperial, now_s)
-                .None => Option<str>.None
+            let (tsv_opt, om_tz): (Option<str>, Option<i64>) = match body_opt {
+                .Some(raw) => {
+                    let formatted = wx_format_openmeteo(raw, label, imperial, now_s)
+                    let off: Option<i64> = if formatted is .Some { wx_parse_om_utc_offset(raw) } else { .None }
+                    (formatted, off)
+                }
+                .None => (Option<str>.None, Option<i64>.None)
             }
             match tsv_opt {
-                .Some(tsv) => wx_finish_ok(mut wx, tsv)
+                .Some(tsv) => {
+                    if om_tz is .Some(off) {
+                        wx.cached_tz_lat = wx.lat
+                        wx.cached_tz_lon = wx.lon
+                        wx.cached_tz_offset_s = .Some(off)
+                        wx.tz_offset_s = .Some(off)
+                    }
+                    wx_finish_ok(mut wx, tsv)
+                }
                 .None => {
                     let lat = wx.lat
                     let lon = wx.lon
@@ -347,8 +460,9 @@ priv fn weather_net_step(mut wx: WeatherNetState, seq: u64, ev: HttpEvent, now_s
         WxPhase.ForecastMetno => {
             let label = wx.label.clone()
             let imperial = wx.imperial
+            let target_tz = wx_metno_tz_offset(wx, now_s, tz_offset_s)
             let tsv_opt: Option<str> = match body_opt {
-                .Some(raw) => wx_format_metno(raw, label, imperial, now_s, tz_offset_s)
+                .Some(raw) => wx_format_metno(raw, label, imperial, now_s, target_tz)
                 .None => Option<str>.None
             }
             match tsv_opt {
@@ -369,6 +483,8 @@ priv fn wx_clone_state(wx: WeatherNetState) -> WeatherNetState {
         auto_lat: wx.auto_lat,
         auto_lon: wx.auto_lon,
         auto_label: wx.auto_label.clone(),
+        auto_tz_name: wx.auto_tz_name.clone(),
+        auto_tz_offset_s: wx.auto_tz_offset_s,
         om_cooldown_until: wx.om_cooldown_until,
         seq: wx.seq,
         req_id: wx.req_id,
@@ -380,6 +496,11 @@ priv fn wx_clone_state(wx: WeatherNetState) -> WeatherNetState {
         lat: wx.lat,
         lon: wx.lon,
         label: wx.label.clone(),
+        tz_name: wx.tz_name.clone(),
+        tz_offset_s: wx.tz_offset_s,
+        cached_tz_lat: wx.cached_tz_lat,
+        cached_tz_lon: wx.cached_tz_lon,
+        cached_tz_offset_s: wx.cached_tz_offset_s,
     }
 }
 

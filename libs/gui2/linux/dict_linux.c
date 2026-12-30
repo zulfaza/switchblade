@@ -40,6 +40,18 @@ static void dict_trim_clean(char *s) {
     s[o] = 0;
 }
 
+static void dict_clean_phonetic(char *s) {
+    if (!s) return;
+    dict_trim_clean(s);
+    size_t n = strlen(s);
+    if (n >= 2u && ((s[0] == '/' && s[n - 1u] == '/') ||
+                    (s[0] == '[' && s[n - 1u] == ']'))) {
+        memmove(s, s + 1, n - 2u);
+        s[n - 2u] = 0;
+        dict_trim_clean(s);
+    }
+}
+
 static const char *dict_json_find_key(const char *json, const char *key) {
     if (!json || !key) return NULL;
     char pat[128];
@@ -145,6 +157,55 @@ static bool dict_json_str(const char *json, const char *key, char *out, size_t c
     return dict_json_str_ex(json, key, out, cap, false);
 }
 
+static const char *dict_json_array_end(const char *p) {
+    if (!p || *p != '[') return NULL;
+    int depth = 0;
+    bool in_str = false;
+    for (; *p; p++) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) p++;
+            else if (*p == '"') in_str = false;
+            continue;
+        }
+        if (*p == '"') in_str = true;
+        else if (*p == '[') depth++;
+        else if (*p == ']' && --depth == 0) return p;
+    }
+    return NULL;
+}
+
+// Read top-level "phonetic", falling back to the first non-empty phonetics[].text.
+static void ldict_extract_phonetic(const char *j_def, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!j_def) return;
+    if (dict_json_str(j_def, "phonetic", out, cap)) {
+        dict_clean_phonetic(out);
+        if (out[0]) return;
+    }
+    const char *cur = j_def;
+    const char *arr = NULL;
+    while ((arr = dict_json_find_key(cur, "phonetics")) != NULL) {
+        if (!*arr) break;
+        if (*arr != '[') { cur = arr + 1; continue; }
+        const char *end = dict_json_array_end(arr);
+        if (!end) break;
+        const char *p = arr + 1;
+        while (p < end) {
+            const char *k = strstr(p, "\"text\"");
+            if (!k || k >= end) break;
+            const char *v = dict_json_find_key(k, "text");
+            if (v && v < end && dict_json_str(k, "text", out, cap)) {
+                dict_clean_phonetic(out);
+                if (out[0]) return;
+            }
+            p = k + 6;
+        }
+        cur = end + 1;
+    }
+    out[0] = 0;
+}
+
 static pthread_mutex_t g_ldict_mu = PTHREAD_MUTEX_INITIALIZER;
 static char            g_ldict_tsv[65536];
 static size_t          g_ldict_len = 0;
@@ -238,6 +299,9 @@ static bool ldict_cache_path(const char *slug, char *out, size_t cap) {
     return w > 0 && (size_t)w < cap;
 }
 
+// On-disk marker (stripped on read) so entries cached before phonetics[].text fallback refresh once.
+#define LDICT_CACHE_MAGIC "#sb-dict-cache-v2\n"
+
 static size_t ldict_read_cache(const char *slug, char *out, size_t cap) {
     if (!out || cap < 2u) return 0;
     char p[768];
@@ -247,6 +311,12 @@ static size_t ldict_read_cache(const char *slug, char *out, size_t cap) {
     if (time(NULL) - st.st_mtime > 30 * 86400) return 0;
     FILE *f = fopen(p, "rb");
     if (!f) return 0;
+    const size_t mlen = sizeof(LDICT_CACHE_MAGIC) - 1u;
+    char hdr[sizeof(LDICT_CACHE_MAGIC) - 1u];
+    if (fread(hdr, 1, mlen, f) != mlen || memcmp(hdr, LDICT_CACHE_MAGIC, mlen) != 0) {
+        fclose(f);
+        return 0;
+    }
     size_t n = fread(out, 1, cap - 1u, f);
     bool hit_cap = (n == cap - 1u && fgetc(f) != EOF);
     fclose(f);
@@ -266,7 +336,13 @@ static size_t ldict_read_cache(const char *slug, char *out, size_t cap) {
 static void ldict_write_cache(const char *slug, const char *data, size_t len) {
     char p[768];
     if (!slug || !data || len == 0 || !ldict_cache_path(slug, p, sizeof(p))) return;
-    (void)gui2_linux_write_private_bytes(p, (const uint8_t *)data, len);
+    const size_t mlen = sizeof(LDICT_CACHE_MAGIC) - 1u;
+    uint8_t *buf = (uint8_t *)malloc(mlen + len);
+    if (!buf) return;
+    memcpy(buf, LDICT_CACHE_MAGIC, mlen);
+    memcpy(buf + mlen, data, len);
+    (void)gui2_linux_write_private_bytes(p, buf, mlen + len);
+    free(buf);
 }
 
 static char *ldict_curl_get(const char *url, size_t max_b) {
@@ -439,7 +515,7 @@ static void *ldict_thread(void *arg) {
 
     if (j_def || j_syn || j_wik) {
         char phon[96] = {0};
-        if (j_def) dict_json_str(j_def, "phonetic", phon, sizeof(phon));
+        ldict_extract_phonetic(j_def, phon, sizeof(phon));
         pos = ldict_append(out, sizeof(out), pos, "DICT_V1\tOK\tWiktionary · Datamuse\n");
         char hline[320];
         snprintf(hline, sizeof(hline), "HEAD\t%s\t\t%s\t\n", j->word, phon);

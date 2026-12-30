@@ -421,3 +421,74 @@ test "a call reply gives the link and the tags of each metadata row" {
     assert ext_call_view_json(plugin.detail("# A", metadata: facts.clone()), "", ExtCallPage {}).contains(want)
     assert ext_call_view_json(plugin.list(items: [plugin.item("a", "A", metadata: facts)]), "", ExtCallPage {}).contains(want)
 }
+
+priv fn pst_init_calls_wasm(calls: Vec<plugin.HostCall>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    let init_body: Vec<u8> = []
+    for call in calls {
+        ptt_push_call(mut init_body, mut data, call)
+    }
+    init_body.push(0x42)
+    init_body.push(0x01)
+    ptt_build_wasm(init_body, [0x41, 0x00], [0x41, 0x00], data)
+}
+
+priv fn pst_store_set_call(key: str, val: str) -> plugin.HostCall {
+    .StoreCommit {
+        ops: [plugin.StoreOp { key: key.clone(), value: .Some(std.bytes.of_str(val)) }],
+        expect_rev: .None,
+    }
+}
+
+test "no-view plugin persists Store and Secrets writes after ClosePanel or ClipPaste" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-pst-order-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            let grants = plugin.Grants { clipboard: .Write, store: true, secrets: true }
+
+            let cases: Vec<(str, Vec<plugin.HostCall>)> = [
+                ("save-close", [pst_store_set_call("save-close", "saved"), .ShellClosePanel]),
+                ("close-save", [.ShellClosePanel, pst_store_set_call("close-save", "saved")]),
+                ("paste-save", [.ClipPaste { clip: plugin.Clip { text: "hello" }, hide: true }, pst_store_set_call("paste-save", "saved")]),
+                ("close-secret", [.ShellClosePanel, .SecretSet { key: "close-secret", value: "saved" }]),
+                ("paste-secret", [.ClipPaste { clip: plugin.Clip { text: "hello", concealed: true }, hide: true }, .SecretSet { key: "paste-secret", value: "saved" }]),
+            ]
+            for i in 0..cases.len() {
+                let name = cases[i].0.clone()
+                let wasm = pst_init_calls_wasm(cases[i].1)
+                let meta = PluginLaunchMeta {
+                    slug: "order-demo",
+                    title: "Order Demo",
+                    version: "0.1.0",
+                    command: name,
+                    grants: grants.clone(),
+                    no_view: true,
+                }
+                st.visible = true
+                app_plugin_spawn_bytes(mut st, mut vs, host, meta, wasm.view_of(), (i + 1) * 1_000_000)
+                assert !st.visible
+                assert st.live.plugin.inst is .None
+            }
+
+            let kv = plugin_load_kv(plugin_kv_path(home, "order-demo"))
+            let expected: Option<Vec<u8>> = .Some(std.bytes.of_str("saved"))
+            assert !kv.is_corrupt() && kv.len() == 3
+            assert kv.get("save-close") == expected
+            assert kv.get("close-save") == expected
+            assert kv.get("paste-save") == expected
+
+            let secrets = plugin_load_kv(plugin_secrets_path(home, "order-demo"))
+            assert !secrets.is_corrupt() && secrets.len() == 2
+            assert secrets.get("close-secret") == expected
+            assert secrets.get("paste-secret") == expected
+        }
+    }
+}

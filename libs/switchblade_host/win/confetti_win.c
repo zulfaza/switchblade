@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "switchblade_abi.h"
+#include "windows_win_core.h"
 #include "../../ui/ui_host_abi.h"
 
 // Extra libs/ui/win exports (not part of the cross-platform ABI).
@@ -525,10 +526,13 @@ static uint64_t cf_start_live(uint64_t parent, const ConfettiParticle *parts, ui
     UINT dpi = src ? GetDpiForWindow(src) : 96u;
     if (dpi < 48u) dpi = 96u;
     float scale = (float)dpi / 96.0f;
-    uint32_t w_pt = (uint32_t)llround((double)(mi.rcMonitor.right - mi.rcMonitor.left) / (double)scale);
-    uint32_t h_pt = (uint32_t)llround((double)(mi.rcMonitor.bottom - mi.rcMonitor.top) / (double)scale);
-    if (w_pt < 16u) w_pt = 16u;
-    if (h_pt < 16u) h_pt = 16u;
+    WmWorkRect mon_rect = {
+        (int32_t)mi.rcMonitor.left, (int32_t)mi.rcMonitor.top,
+        (int32_t)mi.rcMonitor.right, (int32_t)mi.rcMonitor.bottom,
+    };
+    int32_t origin_x = 0, origin_y = 0;
+    uint32_t w_pt = 0u, h_pt = 0u;
+    wm_monitor_overlay_bounds(mon_rect, scale, &origin_x, &origin_y, &w_pt, &h_pt);
 
     CfLive *l = (CfLive *)calloc(1u, sizeof(CfLive));
     if (!l) return 0u;
@@ -538,8 +542,8 @@ static uint64_t cf_start_live(uint64_t parent, const ConfettiParticle *parts, ui
     l->u = *u;
     l->w_pt = w_pt;
     l->h_pt = h_pt;
-    l->origin_x = (int32_t)llround((double)mi.rcMonitor.left / (double)scale);
-    l->origin_y = (int32_t)llround((double)mi.rcMonitor.top / (double)scale);
+    l->origin_x = origin_x;
+    l->origin_y = origin_y;
     l->u.viewport_w = (float)w_pt;
     l->u.viewport_h = (float)h_pt;
     l->u.gravity = u->gravity * sy;

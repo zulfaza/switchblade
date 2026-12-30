@@ -42,6 +42,23 @@ priv fn windows_selected_win(w: WindowsState) -> Option<OpenWindow> {
     Option<OpenWindow>.None
 }
 
+/// True when live Close and Quit wait for a fresh `WINS_V1` snapshot from the native worker.
+priv fn windows_confirms_async(st: LauncherState) -> bool {
+    st.is_live() && (st.platform.is_windows() || st.platform.is_macos())
+}
+
+/// Refresh a resumed live Switch Window view so windows closed while hidden are dropped promptly.
+priv fn app_windows_resume(mut st: LauncherState, host: HostHandle, now_s: i64) needs { AppServices } {
+    let prev_sel = windows_selected_win(st.live.windows)
+    windows_refresh(mut st.live.windows, host, st.run_mode(), st.query, now_s)
+    if st.overlay.actions.open
+        && !windows_same_action_target(prev_sel, windows_selected_win(st.live.windows), st.platform.is_macos()) {
+        app_close_stale_actions(mut st, host)
+    }
+    st.selected = st.live.windows.selected
+    st.scroll_y = windows_list_viewport(st.live.windows.filtered.len()).reveal(st.scroll_y, st.selected)
+}
+
 /// Apply a finished `MENU_WINDOWS_READY` pass; honours deferred Cmd+Tab steps and ultra-fast
 /// tap-and-release commits that arrived before the first enumeration completed.
 priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64) needs { AppServices, std.sys.Clock } {
@@ -52,9 +69,10 @@ priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64
         st.live.windows.commit_on_ready = false
         return ()
     }
-    let prev_sel_wid: u64 = match windows_selected_win(st.live.windows) {
-        .Some(win) => win.wid
-        .None => 0
+    let prev_sel = windows_selected_win(st.live.windows)
+    let (prev_sel_wid, prev_sel_pid): (u64, u64) = match prev_sel {
+        .Some(win) => (win.wid, win.pid)
+        .None => (0, 0)
     }
     let parsed = windows_parse_tsv(raw)
     st.live.windows.items = parsed
@@ -73,7 +91,8 @@ priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64
     } else if prev_sel_wid != 0 && cnt > 0 {
         // Keep the user's highlighted window selected across background refresh if still present.
         let kept = for i: u64 in 0..cnt {
-            if st.live.windows.items[st.live.windows.filtered[i]].wid == prev_sel_wid { break Option<u64>.Some(i) }
+            let it = st.live.windows.items[st.live.windows.filtered[i]]
+            if it.wid == prev_sel_wid && it.pid == prev_sel_pid { break Option<u64>.Some(i) }
         } else { Option<u64>.None }
         st.live.windows.selected = match kept {
             .Some(i) => i
@@ -81,6 +100,10 @@ priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64
         }
     } else if st.live.windows.selected >= cnt {
         st.live.windows.selected = 0
+    }
+    if st.mode is ViewMode.Windows && st.overlay.actions.open
+        && !windows_same_action_target(prev_sel, windows_selected_win(st.live.windows), st.platform.is_macos()) {
+        app_close_stale_actions(mut st, host)
     }
     if st.live.windows.commit_on_ready {
         st.live.windows.commit_on_ready = false
@@ -222,12 +245,13 @@ priv fn app_exec_window_action(mut st: LauncherState, host: HostHandle, act: Row
             }
             RowActionKind.WinPairCurrent => app_windows_pair_with_current(mut st, host, win, now_ns)
             RowActionKind.WinClose => {
+                let async_confirm = windows_confirms_async(st)
                 if !host_window_close(host, win.wid, win.pid) {
                     app_refuse(mut st, "Couldn't close window", now_ns)
-                    if st.is_live() && st.platform.is_windows() {
+                    if async_confirm {
                         let _ = host_windows_request(host)
                     }
-                } else if st.is_live() && st.platform.is_windows() {
+                } else if async_confirm {
                     app_windows_close_wait(mut st, win, now_ns)
                     app_set_toast(mut st, "Closing window…", now_ns)
                     app_mark_started(mut st)
@@ -244,7 +268,7 @@ priv fn app_exec_window_action(mut st: LauncherState, host: HostHandle, act: Row
             RowActionKind.WinMinimize => {
                 if !(if win.minimized { host_window_unminimize(host, win.wid, win.pid) } else { host_window_minimize(host, win.wid, win.pid) }) {
                     app_refuse(mut st, "Couldn't update window", now_ns)
-                    if st.is_live() && st.platform.is_windows() {
+                    if windows_confirms_async(st) {
                         let _ = host_windows_request(host)
                     }
                 } else {
@@ -267,6 +291,8 @@ priv fn app_exec_window_action(mut st: LauncherState, host: HostHandle, act: Row
 }
 
 priv fn app_windows_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let win_hold = st.platform.is_windows() && st.live.windows.hold is .AppSwitcher
+    let only_alt = mods.alt && !mods.cmd && !mods.ctrl && !mods.shift
     let pin_mod = if st.platform.is_windows() { mods.alt && !mods.cmd && !mods.ctrl } else { mods.cmd }
     if pin_mod && (key == 'f' || key == '/') && !(st.live.windows.hold is .None) {
         // Pin the Cmd+Tab / Alt+Tab switcher open so the user can release the modifier and type to search.
@@ -274,7 +300,7 @@ priv fn app_windows_handle_key(mut st: LauncherState, mut vs: LauncherViewState,
         st.dirty = true
     } else if mods.only_cmd() && key == 'r' {
         app_exec_window_action(mut st, host, RowActionKind.WinRefresh, now_ns)
-    } else if mods.only_cmd() && key == 'w' {
+    } else if (mods.only_cmd() || (win_hold && only_alt)) && key == 'w' {
         app_exec_window_action(mut st, host, RowActionKind.WinClose, now_ns)
     } else if mods.only_cmd() && key == 'h' && st.platform.is_macos() {
         app_exec_window_action(mut st, host, RowActionKind.WinHideApp, now_ns)

@@ -61,9 +61,9 @@ keywords can expand automatically. You can still find every snippet by name.
 | Search Screenshots | Built in (macOS; includes **Move to Trash**, `⌘⌫`) | Nothing to migrate |
 | Emoji picker | Built in: `⌘⇧E` | Nothing to migrate |
 | Calculator / conversions | Built into Root search | Nothing to migrate |
-| Window management | Built in (macOS; Linux on X11, Hyprland or sway) | Rebind its hotkeys |
+| Window management | Built in (macOS, Windows; Linux on X11, Hyprland or sway) | Rebind its hotkeys |
 | Reset window position | **Reset Switchblade Window Position** | Nothing to migrate |
-| Translate, System Monitor, Contacts, Search Menu Items, Bluetooth | Built in (the last three on macOS) | Nothing to migrate |
+| Translate, System Monitor, Contacts, Search Menu Items, Bluetooth | Built in (the last three on macOS, Windows; on Windows, Bluetooth shows paired devices and battery only, with no connect or disconnect) | Nothing to migrate |
 | Cloud Sync | Dotfiles | See [SYNC.md](SYNC.md) |
 | Store extensions | No equivalent | Rebuild as a Script Command, extension pack, or WebAssembly plugin, or keep Raycast for it |
 

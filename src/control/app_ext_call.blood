@@ -65,7 +65,7 @@ priv fn app_ext_call_event(mut st: LauncherState, host: HostHandle, id: u64, eve
     let turn = plugin_root_turn(st, host, ctx, now_ns)
     let ok = match run.inst.send_event(event, turn) {
         .Ok(outcome) => {
-            let (drained, _) = plugin_root_drain_outcome(mut st, host, ctx, mut run.inst, mut run.req_map, outcome, now_ns, 0)
+            let (drained, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut run.inst, mut run.req_map, outcome, now_ns, 0)
             drained
         }
         .Err(_) => false
@@ -122,12 +122,15 @@ priv fn app_ext_call_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) 
             st.live.plugin_root.calls[i].yielded = false
             app_ext_call_event(mut st, host, id, .Continue, now_ns)
         }
-        let at = ext_call_index(st.live.plugin_root, id) ?? continue
-        let taken = std.mem.replace(mut st.live.plugin_root.calls[at].run, Option<ExtCallRun>.None)
-        let .Some(run) = taken else { continue }
-        let due = run.inst.drain_due_timers(mono_ms)
-        st.live.plugin_root.calls[at].run = .Some(move run)
-        for (timer, dt_ms) in due {
+        let fired: u64 = 0
+        while fired < plugin.host.MAX_ACTIVE_TIMERS {
+            let at = ext_call_index(st.live.plugin_root, id) ?? break ()
+            let taken = std.mem.replace(mut st.live.plugin_root.calls[at].run, Option<ExtCallRun>.None)
+            let .Some(run) = taken else { break () }
+            let popped = run.inst.pop_due_timer(mono_ms)
+            st.live.plugin_root.calls[at].run = .Some(move run)
+            let .Some((timer, dt_ms)) = popped else { break () }
+            fired += 1
             app_ext_call_event(mut st, host, id, .Tick { id: timer, now_ms: now_epoch_s() * 1000, mono_ms, dt_ms }, now_ns)
         }
     }
@@ -288,7 +291,7 @@ priv fn app_ext_call_spawn(mut st: LauncherState, host: HostHandle, id: u64, mov
     match plugin_root_spawn(mut st, host, module, PluginRootStart { trigger: move trigger, origin: ctx.origin.clone() }, now_ns) {
         .Ok((inst, outcome)) => {
             let req_map: Vec<(u64, u64)> = []
-            let (ok, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, outcome, now_ns, 0)
+            let (ok, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, outcome, now_ns, 0)
             app_ext_call_settle(mut st, host, id, ok, ExtCallRun { inst: move inst, req_map: move req_map }, now_ns)
         }
         .Err(reason) => app_ext_call_finish(mut st, i, .Failed { reason: ext_call_spawn_problem(reason, module.slug) }, now_ns)

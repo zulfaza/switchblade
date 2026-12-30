@@ -521,3 +521,50 @@ test "create_event deep link opens an empty editor regardless of prior query" {
         }
     }
 }
+
+priv layer DeepLinkHttpAccept: Http {
+    fn send(host: HostHandle, req_id: u64, spec: HttpSpec, body: [u8]) -> bool {
+        let _ = host; let _ = req_id; let _ = spec; let _ = body
+        true
+    }
+    fn cancel(host: HostHandle, req_id: u64) -> bool { let _ = host; let _ = req_id; true }
+    fn drain(host: HostHandle) -> Vec<HttpEvent> { let _ = host; [] }
+}
+
+test "ticker search deep link stays Idle without claiming to fetch until the user submits" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { DeepLinkHttpAccept } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.catalog.cmds = builtin_commands()
+
+            assert app_handle_deep_link_url(mut st, mut vs, host, "switchblade://search?q=%24AAPL", 100) == .Ok(DeepLinkOutcome.Opened)
+            assert st.live.stocks.active_symbol == ""
+            assert !st.live.http.stock.active
+            assert st.live.stocks.quote.status is StockStatus.Idle
+            assert st.rows.len() >= 1 && st.rows[0].kind is DisplayRowKind.Stock
+            assert st.rows[0].title == "—"
+            assert !st.rows[0].subtitle.contains("Fetching")
+            assert primary_action_for_row(st.rows[0], false) is RowActionKind.RefreshQuote
+            assert row_primary_label(st.rows[0]) == "Fetch"
+            assert app_copy_shortcut_action(st, false) is .None
+
+            let sv = LauncherViewState.new()
+            provide { TextMeasure.Proportional } {
+                view_emit_stock_card(mut sv, GlassConfig {}, st.rows[0], st.live.stocks.quote, StockRange.D1, vt_full())
+            }
+            let card_txt = bytes_into_str(sv.text)
+            assert card_txt.contains("Quote not loaded")
+            assert !card_txt.contains("Fetching live quote")
+            assert !card_txt.contains("Loading chart")
+
+            // Explicit Return starts the live quote fetch and switches the card to Loading.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 200)
+            assert st.live.stocks.active_symbol == "AAPL"
+            assert st.live.http.stock.active
+            assert st.live.stocks.quote.status is StockStatus.Loading
+            assert st.rows[0].subtitle == "Fetching live quote…"
+        }
+    }
+}

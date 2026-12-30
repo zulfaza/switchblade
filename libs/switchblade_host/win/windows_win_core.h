@@ -84,6 +84,22 @@ static inline void wm_clamp_fixed_origin_best(int32_t *x, int32_t *y, int32_t w,
     }
 }
 
+// Clip a maximized window's raw GetWindowRect (which overhangs its monitor by the invisible resize
+// border on all four sides, e.g. 8 px at 100% DPI) to its monitor's work area so the reported
+// visible frame never spills onto an adjacent monitor or under the taskbar. Returns `frame`
+// unchanged when `work` is degenerate or does not overlap `frame`.
+static inline WmWorkRect wm_clip_maximized_frame(WmWorkRect frame, WmWorkRect work) {
+    if (work.right <= work.left || work.bottom <= work.top) return frame;
+    WmWorkRect out = {
+        frame.left > work.left ? frame.left : work.left,
+        frame.top > work.top ? frame.top : work.top,
+        frame.right < work.right ? frame.right : work.right,
+        frame.bottom < work.bottom ? frame.bottom : work.bottom,
+    };
+    if (out.right <= out.left || out.bottom <= out.top) return frame;
+    return out;
+}
+
 // Only Focus may fall back to another visible window of the same process when the selected handle
 // is stale. Close and Minimize must target the exact (wid, pid) window so a closed selection never
 // redirects to a sibling window.
@@ -100,4 +116,29 @@ static inline uint64_t wm_resolve_action_target(uint64_t op, uint64_t wid, uint3
     if (wid != 0u && wid_alive && wid_pid == expected_pid) return wid;
     if (wm_action_allows_pid_fallback(op)) return fallback_wid;
     return 0u;
+}
+
+// Compute a full-monitor overlay's panel-origin coordinates and logical size (pt) for
+// blood_ui_set_panel_origin / ui_win_resolve_panel_origin: each monitor is anchored at its
+// physical rcMonitor.left/top and only its extents are scaled by 1/scale.
+static inline void wm_monitor_overlay_bounds(
+    WmWorkRect mon, float scale,
+    int32_t *origin_x, int32_t *origin_y,
+    uint32_t *w_pt, uint32_t *h_pt
+) {
+    double sc = (scale > 0.0f && scale < 100.0f) ? (double)scale : 1.0;
+    int64_t pw = (int64_t)mon.right - (int64_t)mon.left;
+    int64_t ph = (int64_t)mon.bottom - (int64_t)mon.top;
+    if (pw < 0) pw = 0;
+    if (ph < 0) ph = 0;
+    double dw = (double)pw / sc + 0.5;
+    double dh = (double)ph / sc + 0.5;
+    uint32_t w = dw >= (double)UINT32_MAX ? UINT32_MAX : (uint32_t)dw;
+    uint32_t h = dh >= (double)UINT32_MAX ? UINT32_MAX : (uint32_t)dh;
+    if (w < 16u) w = 16u;
+    if (h < 16u) h = 16u;
+    if (origin_x) *origin_x = mon.left;
+    if (origin_y) *origin_y = mon.top;
+    if (w_pt) *w_pt = w;
+    if (h_pt) *h_pt = h;
 }

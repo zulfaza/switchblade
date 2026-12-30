@@ -91,6 +91,66 @@ priv fn quicklink_tsv_clean(s: str) -> str {
     std.text.trim(bytes_into_str(out))
 }
 
+/// True when `scheme` is a known URI scheme that stays a scheme even when followed by digits in `1..=65535`.
+@budget(max_heap_allocs: 0)
+priv fn quicklink_is_reserved_scheme(scheme: str) -> bool {
+    std.text.eq_ignore_ascii_case(scheme, "tel")
+        || std.text.eq_ignore_ascii_case(scheme, "sms")
+        || std.text.eq_ignore_ascii_case(scheme, "fax")
+        || std.text.eq_ignore_ascii_case(scheme, "callto")
+        || std.text.eq_ignore_ascii_case(scheme, "sip")
+        || std.text.eq_ignore_ascii_case(scheme, "sips")
+        || std.text.eq_ignore_ascii_case(scheme, "facetime")
+        || std.text.eq_ignore_ascii_case(scheme, "facetime-audio")
+        || std.text.eq_ignore_ascii_case(scheme, "http")
+        || std.text.eq_ignore_ascii_case(scheme, "https")
+        || std.text.eq_ignore_ascii_case(scheme, "file")
+        || std.text.eq_ignore_ascii_case(scheme, "javascript")
+        || std.text.eq_ignore_ascii_case(scheme, "data")
+        || std.text.eq_ignore_ascii_case(scheme, "vbscript")
+        || std.text.eq_ignore_ascii_case(scheme, "about")
+        || std.text.eq_ignore_ascii_case(scheme, "blob")
+        || std.text.eq_ignore_ascii_case(scheme, "mailto")
+}
+
+/// True when `s` starts with a bare `host:port` (TCP port `1..=65535`, no leading zero),
+/// such as `localhost:3000`, `nas:5000/docs`, `127.0.0.1:8080`, or `example.com:8080/x`.
+@budget(max_heap_allocs: 0)
+priv fn quicklink_is_bare_host_port(s: str) -> bool {
+    if s.len() < 4 || !std.text.is_ascii_alnum(s.byte(0)) { return false }
+    let colon: u64 = 0
+    let has_alpha = std.text.is_ascii_alpha(s.byte(0))
+    let has_dot = false
+    for i: u64 in 1..s.len() {
+        let b = s.byte(i)
+        if b == ':' { colon = i; break () }
+        if std.text.is_ascii_alpha(b) {
+            has_alpha = true
+        } else if b == '.' {
+            has_dot = true
+        } else if !std.text.is_ascii_digit(b) && b != '-' {
+            return false
+        }
+    }
+    if colon < 2 || (!has_alpha && !has_dot) || !std.text.is_ascii_alnum(s.byte(colon - 1)) {
+        return false
+    }
+    if !has_dot && quicklink_is_reserved_scheme(s[0..colon]) { return false }
+    let p = colon + 1
+    if p >= s.len() || s.byte(p) == '0' { return false }
+    let port: u64 = 0
+    let digits: u64 = 0
+    while p < s.len() {
+        let b = s.byte(p)
+        if b == '/' || b == '?' || b == '#' { break () }
+        if !std.text.is_ascii_digit(b) || digits >= 5 { return false }
+        port = port * 10 + (b - '0').to_u64()
+        digits = digits + 1
+        p = p + 1
+    }
+    digits > 0 && port >= 1 && port <= 65535
+}
+
 /// True when `s` starts with an RFC 3986 `scheme:` rather than a bare `host:port`.
 @budget(max_heap_allocs: 0)
 priv fn quicklink_has_uri_scheme(s: str) -> bool {
@@ -105,21 +165,12 @@ priv fn quicklink_has_uri_scheme(s: str) -> bool {
         if !ok { return false }
     }
     if colon == 0 { return false }
-    // Keep bare host:port (e.g. example.com:8080/x, localhost:3000/a.b) eligible for https://.
-    let p = colon + 1
-    let digits: u64 = 0
-    while p < s.len() {
-        let b = s.byte(p)
-        if b == '/' || b == '?' || b == '#' { break () }
-        if b < '0' || b > '9' { return true }
-        digits = digits + 1
-        p = p + 1
-    }
-    digits == 0
+    // Keep bare host:port (e.g. localhost:3000, nas:5000, example.com:8080/x) eligible for https://.
+    !quicklink_is_bare_host_port(s)
 }
 
 /// Normalize a user-entered quicklink target: auto-prefixes `https://` for bare `host.tld/...`
-/// inputs while leaving paths, path-like prefixes, and explicit URI schemes untouched.
+/// and `host:port` inputs while leaving paths, path-like prefixes, and explicit URI schemes untouched.
 priv fn quicklinks_normalize_url(raw: str) -> str {
     let trimmed = quicklink_tsv_clean(raw)
     if trimmed.len() == 0 || quicklink_is_path(trimmed) || std.text.contains(trimmed, "://") || quicklink_has_uri_scheme(trimmed) {
@@ -127,7 +178,8 @@ priv fn quicklinks_normalize_url(raw: str) -> str {
     } else {
         let b0 = trimmed.byte(0)
         let path_like = b0 == '/' || b0 == '\\' || b0 == '~' || b0 == '.'
-        if !path_like && std.text.contains(trimmed, ".") && !std.text.contains(trimmed, " ") {
+        let has_host = std.text.contains(trimmed, ".") || quicklink_is_bare_host_port(trimmed)
+        if !path_like && has_host && !std.text.contains(trimmed, " ") {
             "https://$trimmed"
         } else {
             trimmed

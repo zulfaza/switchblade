@@ -173,6 +173,8 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_MENU_PRESS_DONE       1
 #define SWITCHBLADE_MENU_PRESS_FAILED     2
 #define SWITCHBLADE_MENU_PRESS_UNANSWERED 3
+// Async summon-hotkey bind result (e.g. Wayland GlobalShortcuts portal): b is 1 if bound, 0 if refused.
+#define SWITCHBLADE_MENU_HOTKEY_STATUS      343
 #define SWITCHBLADE_MENU_CONTEXT_READY      401
 #define SWITCHBLADE_MENU_EMOJI_SEMANTIC_READY 411
 // A scheduled paste returns a ticket (>1). Event b is +ticket for dispatch or -ticket for cancellation.

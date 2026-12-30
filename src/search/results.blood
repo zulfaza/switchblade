@@ -367,7 +367,7 @@ priv fn build_root_rows_borrowed(
     if q_trim.len() == 0 {
         return res_build_empty_suggestions(cat, idx, cmds, quicklinks, snippets, scripts, panes, exts, usage, overrides, scope, ctx)
     }
-    let q_low = std.text.lower(q_trim)
+    let q_low = idx_lower(q_trim)
     let alias_owner = if scope is SearchScope.Root && overrides.aliases.len() > 0 { OverrideStore.alias_owner(overrides, q_low) } else { "" }
     let has_alias = alias_owner.len() > 0 && !OverrideStore.is_key_hidden_on(overrides, alias_owner, ctx.platform)
     if scope is SearchScope.Root {
@@ -491,7 +491,8 @@ priv fn build_root_rows_borrowed(
                     tot = tot + m.lexical_cb
                     hl = hl | m.hl_mask64
                 }
-                if ok && tot >= min_lex { MatchReceipt { class: MatchClass.Prefix, lexical_cb: tot, hl_mask64: hl } } else { MatchReceipt {} }
+                let raw_mr = if ok { res_promote_exact_title(ql.name, ql.name_lower, ws, terms, MatchReceipt { class: MatchClass.Prefix, lexical_cb: tot, hl_mask64: hl }) } else { MatchReceipt {} }
+                if raw_mr.lexical_cb >= min_lex { raw_mr } else { MatchReceipt {} }
             }
             let has_aliases = overrides.aliases.len() > 0
             if mr.lexical_cb == 0 && !has_aliases { continue }
@@ -560,11 +561,11 @@ priv fn build_root_rows_borrowed(
         let fres = search_files_two_phase_visible(idx, terms, in_files, catalog_hits, file_cap, overrides.hidden_file_paths, overrides.file_ignore_patterns, ctx.platform)
         let has_scripts = !in_files && scripts.len() > 0
         let cold_file_state = usage.stats.len() == 0 && usage.affs.len() == 0 && overrides.hidden.len() == 0 && overrides.aliases.len() == 0
-        for fh in fres.hits {
-            let slot = fh.id.raw.to_u64()
-            if has_scripts && res_scripts_has_path(scripts, idx.entries[slot].path) { continue }
-            let lpen = std.num.min(idx.entries[slot].name.len(), 40).to_i64()
-            if cold_file_state {
+        if cold_file_state {
+            for fh in fres.hits {
+                let slot = fh.id.raw.to_u64()
+                if has_scripts && res_scripts_has_path(scripts, idx.entries[slot].path) { continue }
+                let lpen = std.num.min(idx.entries[slot].name.len(), 40).to_i64()
                 let lex = if fh.lexical_cb > 0 { fh.lexical_cb } else { 2000 }
                 let post = fh.prior_cb + lex - lpen
                 let rk = pack_rank_key(3, post, lex, 0, 0)
@@ -581,23 +582,9 @@ priv fn build_root_rows_borrowed(
                     class: fh.class,
                 }
                 res_insert_ranked(mut ranked, row_from_entry_rc(e, fh.id, move uk, is_pin, rc), limit)
-            } else {
-                let fe = idx.entries[slot]
-                if OverrideStore.is_file_excluded(overrides, fe.path, fe.kind is EntryKind.Dir, ctx.platform) { continue }
-                let uk = "file:${fe.path}"
-                let cand = RankCandidate {
-                    mr: MatchReceipt { class: fh.class, lexical_cb: fh.lexical_cb, hl_mask64: fh.hl_mask64 },
-                    prior_cb: fh.prior_cb,
-                    len_pen: lpen,
-                    alias_tier: OverrideStore.alias_match_tier(overrides, uk, q_low),
-                    entry_id: .Some(fh.id),
-                }
-                if res_rank_candidate(ranked, usage, uk, q_low, cand, ctx) is .Some(rc) {
-                    let is_pin = OverrideStore.is_pinned(overrides, uk)
-                    let e = idx.entries[slot]
-                    res_insert_ranked(mut ranked, row_from_entry_rc(e, fh.id, move uk, is_pin, rc), limit)
-                }
             }
+        } else {
+            res_rank_file_hits(mut ranked, idx, fres, terms, in_files, file_cap, scripts, has_scripts, usage, overrides, q_low, ctx)
         }
     }
 
@@ -700,7 +687,7 @@ priv fn build_actions_for_row(
             act_push_use_answer(mut out, row)
             out
         }
-        DisplayRowKind.Stock => build_stock_root_actions()
+        DisplayRowKind.Stock => build_stock_root_actions(row.copy_text.len() == 0)
         DisplayRowKind.Color => build_color_actions(row.color_contrast)
         DisplayRowKind.DateTime => build_copy_actions()
         DisplayRowKind.Dictionary => build_dict_root_actions()
@@ -771,7 +758,8 @@ priv fn row_primary_label(row: DisplayRow) -> str {
             .None => "Open"
         }
         DisplayRowKind.Entry => "Open"
-        DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Stock | DisplayRowKind.Color | DisplayRowKind.DateTime => "Copy"
+        DisplayRowKind.Stock => if row.copy_text.len() == 0 { "Fetch" } else { "Copy" }
+        DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Color | DisplayRowKind.DateTime => "Copy"
         DisplayRowKind.Dictionary => if row.answer_from.len() == 0 { "Define" } else { "Open" }
         DisplayRowKind.Timer => "Start"
         DisplayRowKind.BrowserTab | DisplayRowKind.Bookmark => "Open"

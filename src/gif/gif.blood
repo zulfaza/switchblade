@@ -94,12 +94,24 @@ priv fn gif_url_parts(url: str) -> Option<(str, str)> {
 
 /// What `token` names as a video source, or `None` when it reads as a library search instead.
 priv fn gif_parse_source(raw: str) -> Option<GifSource> {
+    gif_parse_source_on(raw, std.os.windows())
+}
+
+/// Platform-parameterized `gif_parse_source`: on Windows, strips the leading `/` from
+/// drive-letter `file:///D:/...` URLs so the path is `D:/...`.
+priv fn gif_parse_source_on(raw: str, win: bool) -> Option<GifSource> {
     let t = std.text.trim(raw)
     if t.len() == 0 || t.contains("\n") || t.contains("\x00") { return .None }
     let low = std.text.lower(t)
     if low.starts_with("file://") {
         let path = percent_decode_forgiving(t[7..t.len()].clone(), false)
-        return if path.starts_with("/") { .Some(GifSource.Local { path }) } else { .None }
+        if !path.starts_with("/") { return .None }
+        let local = if win && path.len() >= 4 && is_win_drive_prefix(path[1..path.len()]) && is_path_sep(path.byte(3)) {
+            path[1..path.len()].clone()
+        } else {
+            path
+        }
+        return .Some(GifSource.Local { path: local })
     }
     if t.starts_with("/") || t.starts_with("~/") || windows_path_absolute(t) { return .Some(GifSource.Local { path: t.clone() }) }
     let url = if low.starts_with("http://") || low.starts_with("https://") { t.clone() }
@@ -182,6 +194,11 @@ priv fn gif_unquote(s: str) -> str {
 
 /// Parse `<source> [start-end] [caption…]`. A source with spaces goes in double quotes.
 priv fn gif_parse_request(query: str) -> Option<GifRequest> {
+    gif_parse_request_on(query, std.os.windows())
+}
+
+/// Platform-parameterized `gif_parse_request` for testing Windows and POSIX `file://` URLs.
+priv fn gif_parse_request_on(query: str, win: bool) -> Option<GifRequest> {
     let q = std.text.trim(query)
     if q.len() == 0 { return .None }
     let (head, rest) = if q.starts_with("\"") {
@@ -193,7 +210,7 @@ priv fn gif_parse_request(query: str) -> Option<GifRequest> {
             .None => (q.clone(), "")
         }
     }
-    let source = gif_parse_source(head) ?? return .None
+    let source = gif_parse_source_on(head, win) ?? return .None
     .Some(gif_request_with_tail(source, rest))
 }
 
@@ -224,18 +241,28 @@ pub fn GifRequest.duration_ms(r: GifRequest) -> u64 {
 
 /// A short label for the footer and toasts: `@user's post`, the link's host, or the file name.
 pub fn GifSource.label(s: GifSource) -> str {
+    GifSource.label_on(s, std.os.windows())
+}
+
+/// Platform-parameterized `GifSource.label` (`\` separates local path components only when `win`).
+pub fn GifSource.label_on(s: GifSource, win: bool) -> str {
     match s {
         GifSource.XPost { user, media, .. } => if media > 1 { "@$user · video $media" } else { "@$user" }
         GifSource.Direct { url } | GifSource.Site { url } => match gif_url_parts(url) {
             .Some((host, _)) => host
             .None => "link"
         }
-        GifSource.Local { path } => gif_file_leaf(path)
+        GifSource.Local { path } => gif_file_leaf_on(path, win)
     }
 }
 
 /// The library name a conversion saves under before deduplication: the caption, else the source.
 priv fn gif_base_name(r: GifRequest) -> str {
+    gif_base_name_on(r, std.os.windows())
+}
+
+/// Platform-parameterized `gif_base_name` (`\` separates local path components only when `win`).
+priv fn gif_base_name_on(r: GifRequest, win: bool) -> str {
     if r.caption.len() > 0 {
         let s = gif_slug(r.caption)
         if s.len() > 0 { return s }
@@ -244,14 +271,14 @@ priv fn gif_base_name(r: GifRequest) -> str {
         GifSource.XPost { user, id, media } => if media > 1 { "$user-$id-$media" } else { "$user-$id" }
         GifSource.Direct { url } | GifSource.Site { url } => {
             let (host, path) = gif_url_parts(url) ?? ("gif", "")
-            let leaf = gif_file_stem(path)
+            let leaf = gif_file_stem_on(path, false)
             let site = match (try std.text.find(host, ".")).ok() {
                 .Some(dot) => host[0..dot].clone()
                 .None => host.clone()
             }
             if leaf == "watch" { "$site-${gif_query_param(url, "v")}" } else if leaf.len() > 0 { leaf } else { host }
         }
-        GifSource.Local { path } => gif_file_stem(path)
+        GifSource.Local { path } => gif_file_stem_on(path, win)
     }
     let s = gif_slug(raw)
     if s.len() > 0 { s } else { "gif" }
@@ -270,22 +297,33 @@ priv fn gif_query_param(url: str, key: str) -> str {
     ""
 }
 
-/// The last path component.
-priv fn gif_file_leaf(path: str) -> str {
-    let p = trim_trailing_slash(path)
-    match (try std.text.rfind(p, "/")).ok() {
-        .Some(i) => p[(i + 1)..p.len()].clone()
-        .None => p
-    }
+/// The last path component, treating `\` as a separator only when `win` is true.
+/// Returns `""` for a bare root such as `/` or `C:\`.
+priv fn gif_file_leaf_on(path: str, win: bool) -> str {
+    let s = std.text.trim(path)
+    let end = path_trimmed_len_on(s, win)
+    let i = end
+    while i > 0 && !is_path_sep_on(s.byte(i - 1), win) { i = i - 1 }
+    s[i..end].clone()
 }
 
-/// The last path component without its extension.
-priv fn gif_file_stem(path: str) -> str {
-    let leaf = gif_file_leaf(path)
+/// The last path component using the host platform's separator rule.
+priv fn gif_file_leaf(path: str) -> str {
+    gif_file_leaf_on(path, std.os.windows())
+}
+
+/// The last path component without its extension, treating `\` as a separator only when `win`.
+priv fn gif_file_stem_on(path: str, win: bool) -> str {
+    let leaf = gif_file_leaf_on(path, win)
     match (try std.text.rfind(leaf, ".")).ok() {
         .Some(i) => if i > 0 { leaf[0..i].clone() } else { leaf }
         .None => leaf
     }
+}
+
+/// The last path component without its extension using the host platform's separator rule.
+priv fn gif_file_stem(path: str) -> str {
+    gif_file_stem_on(path, std.os.windows())
 }
 
 /// Lowercase ASCII words joined by `-`, at most 60 bytes: `"When it Builds!"` -> `when-it-builds`.

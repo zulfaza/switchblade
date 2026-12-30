@@ -386,25 +386,42 @@ static ScriptMedia media_script_snapshot(NSString *bundle_id, bool spotify) {
     return out;
 }
 
+// Higher rank wins: playing (2) > paused (1) > stopped (0).
+static int media_status_rank(const char *status) {
+    if (strcmp(status, "playing") == 0) return 2;
+    if (strcmp(status, "paused") == 0) return 1;
+    return 0;
+}
+
+// Returns true once a playing track is selected so callers can skip polling remaining apps.
+static bool media_consider_native(MediaSnap *snap, int *best_rank,
+                                  NSString *name, NSString *bundle, const ScriptMedia *sm) {
+    if (!sm || !sm->ok) return false;
+    int rank = media_status_rank(sm->status);
+    if (rank <= *best_rank) return false;
+    *best_rank = rank;
+    snprintf(snap->status, sizeof(snap->status), "%s", sm->status);
+    g2_copy_tsv_field(name, snap->app, sizeof(snap->app));
+    g2_copy_tsv_field(bundle, snap->bundle, sizeof(snap->bundle));
+    memcpy(snap->title, sm->title, sizeof(snap->title));
+    memcpy(snap->artist, sm->artist, sizeof(snap->artist));
+    memcpy(snap->album, sm->album, sizeof(snap->album));
+    snap->pos_ms = sm->pos_ms;
+    snap->dur_ms = sm->dur_ms;
+    return rank == 2;
+}
+
 static bool media_try_native_apps(MediaSnap *snap) {
     NSString *bundles[2] = { @"com.spotify.client", @"com.apple.Music" };
     NSString *names[2] = { @"Spotify", @"Music" };
+    int best_rank = -1;
     for (int i = 0; i < 2; i++) {
         // Background Now Playing polls must never trigger an Automation TCC prompt.
         if (g2_ae_decide(g2_ae_permission(bundles[i], false), false) != G2AeRun) continue;
         ScriptMedia sm = media_script_snapshot(bundles[i], i == 0);
-        if (!sm.ok) continue;
-        snprintf(snap->status, sizeof(snap->status), "%s", sm.status);
-        g2_copy_tsv_field(names[i], snap->app, sizeof(snap->app));
-        g2_copy_tsv_field(bundles[i], snap->bundle, sizeof(snap->bundle));
-        memcpy(snap->title, sm.title, sizeof(snap->title));
-        memcpy(snap->artist, sm.artist, sizeof(snap->artist));
-        memcpy(snap->album, sm.album, sizeof(snap->album));
-        snap->pos_ms = sm.pos_ms;
-        snap->dur_ms = sm.dur_ms;
-        return true;
+        if (media_consider_native(snap, &best_rank, names[i], bundles[i], &sm)) break;
     }
-    return false;
+    return best_rank >= 0;
 }
 
 // ============================================================================

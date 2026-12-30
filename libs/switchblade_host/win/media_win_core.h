@@ -12,8 +12,6 @@
 #define SB_MEDIA_TICKS_PER_MS   10000LL
 // 7 days keeps the 100 ns span arithmetic well inside int64 for any real track/podcast.
 #define SB_MEDIA_MS_MAX         (7LL * 24LL * 3600LL * 1000LL)
-// Only extrapolate a playing position when the sample is fresher than 5 seconds.
-#define SB_MEDIA_MAX_AGE_TICKS  (5LL * 1000LL * SB_MEDIA_TICKS_PER_MS)
 // Matches src/audio/now_playing.blood (1000 = 1.0x, capped at 100.0x).
 #define SB_MEDIA_RATE_DEFAULT   1000LL
 #define SB_MEDIA_RATE_MAX       100000LL
@@ -40,7 +38,8 @@ static inline int64_t sb_media_rate_x1000(double rate) {
 
 // Convert SMTC timeline properties (all in 100 ns ticks) into elapsed position and duration in ms.
 // When start >= 0, position is measured relative to start and clamped at 0 for pos <= start.
-// While playing, a fresh sample (0 <= now - updated < 5 s) advances by age scaled by rate_x1000.
+// While playing, a valid sample (0 < updated <= now) advances by age scaled by rate_x1000,
+// saturating on overflow and clamping to duration when known.
 static inline SbMediaTimelineMs sb_media_timeline_compute(int64_t start, int64_t end, int64_t pos,
                                                           int64_t updated, int64_t now,
                                                           bool playing, int64_t rate_x1000) {
@@ -64,12 +63,18 @@ static inline SbMediaTimelineMs sb_media_timeline_compute(int64_t start, int64_t
 
     if (playing && updated > 0 && updated <= now) {
         int64_t age = now - updated;
-        if (age < SB_MEDIA_MAX_AGE_TICKS) {
-            int64_t rate = sb_media_rate_clamp(rate_x1000);
-            // age < 5e7 and rate <= 1e5, so age * rate < 5e12 (well within int64_t).
-            int64_t adv = (age * rate) / 1000LL;
-            if (rel <= INT64_MAX - adv) rel += adv;
+        int64_t rate = sb_media_rate_clamp(rate_x1000);
+        // Split age by 1000 so (age * rate) / 1000 never overflows int64_t for arbitrarily old
+        // samples (rate is in [1, 100000], r is in [0, 999]).
+        int64_t q = age / 1000LL;
+        int64_t r = age % 1000LL;
+        int64_t adv = INT64_MAX;
+        if (q <= INT64_MAX / rate) {
+            int64_t hi = q * rate;
+            int64_t lo = (r * rate) / 1000LL;
+            adv = hi <= INT64_MAX - lo ? hi + lo : INT64_MAX;
         }
+        rel = rel <= INT64_MAX - adv ? rel + adv : INT64_MAX;
     }
 
     if (out.dur_ms > 0) {

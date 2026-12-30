@@ -181,7 +181,7 @@ static bool files_path_allowed(const WatchState *w, const char *p, FSEventStream
         if (ci_ends_with(c, n, ".app", 4u)) return false;
         if (++depth > WATCH_MAX_DEPTH) return false;
         if (!slash) {
-            if (is_dir && (excluded_dir_name(c, n) || bundle_suffix(c, n))) return false;
+            if (is_dir && excluded_dir_name(c, n)) return false;
             return true;
         }
         if (bundle_suffix(c, n)) return false;

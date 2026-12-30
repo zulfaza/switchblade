@@ -47,6 +47,9 @@
 #define SCHED_MAX_EVENTS 800u
 #define SCHED_MAX_DAYS 1460u
 #define SCHED_MAX_FIELD_CHARS 8192u
+#define SCHED_MAX_BODY_CHARS 65536u
+// Matches SB_SCHED_URL_MAX_BYTES in libs/switchblade_host/mac/sys_schedule_mac.m.
+#define SCHED_URL_MAX_BYTES 2048u
 
 // Outlook object model constants (OlRecurrenceType: 3 is olRecursMonthNth, 4 is unused).
 #define OL_FOLDER_CALENDAR 9
@@ -95,7 +98,7 @@ static void sched_sanitize(char *s) {
 static void sched_out_put(SchedOut *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void sched_out_put(SchedOut *o, const char *fmt, ...) {
     if (o->full) return;
-    char line[2048];
+    char line[4096];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(line, sizeof(line), fmt, ap);
@@ -325,36 +328,209 @@ static wchar_t *sched_wide_from_utf8(const uint8_t *src, uint64_t len) {
     return w;
 }
 
-static void sched_field_from_bstr(BSTR b, char *dst, size_t cap) {
-    if (!dst || cap == 0u) return;
-    dst[0] = 0;
-    if (!b) return;
+static char *sched_utf8_from_bstr(BSTR b, UINT max_chars, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!b) return NULL;
     UINT chars = SysStringLen(b);
-    if (chars > SCHED_MAX_FIELD_CHARS) chars = SCHED_MAX_FIELD_CHARS;
+    if (chars > max_chars) {
+        chars = max_chars;
+        if (chars > 0u && (uint32_t)b[chars - 1u] >= 0xD800u && (uint32_t)b[chars - 1u] <= 0xDBFFu) chars--;
+    }
+    if (chars == 0u) return NULL;
     int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, b, (int)chars, NULL, 0, NULL,
                                    NULL);
     if (need <= 0) need = WideCharToMultiByte(CP_UTF8, 0, b, (int)chars, NULL, 0, NULL, NULL);
-    if (need <= 0) return;
+    if (need <= 0) return NULL;
     char *tmp = (char *)malloc((size_t)need + 1u);
-    if (!tmp) return;
+    if (!tmp) return NULL;
     int got = WideCharToMultiByte(CP_UTF8, 0, b, (int)chars, tmp, need, NULL, NULL);
-    if (got > 0) {
-        tmp[got] = 0;
-        size_t limit = cap - 1u;
-        size_t n = sched_utf8_floor(tmp, (size_t)got, limit);
-        memcpy(dst, tmp, n);
-        dst[n] = 0;
-        sched_sanitize(dst);
+    if (got <= 0) {
+        free(tmp);
+        return NULL;
     }
+    tmp[got] = 0;
+    if (out_len) *out_len = (size_t)got;
+    return tmp;
+}
+
+static void sched_copy_field(const char *src, size_t src_len, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    dst[0] = 0;
+    if (!src || src_len == 0u) return;
+    size_t n = sched_utf8_floor(src, src_len, cap - 1u);
+    memcpy(dst, src, n);
+    dst[n] = 0;
+    sched_sanitize(dst);
+}
+
+static void sched_field_from_bstr(BSTR b, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    dst[0] = 0;
+    size_t len = 0u;
+    char *tmp = sched_utf8_from_bstr(b, SCHED_MAX_FIELD_CHARS, &len);
+    if (!tmp) return;
+    sched_copy_field(tmp, len, dst, cap);
     free(tmp);
+}
+
+static uint8_t sched_ascii_lower(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+}
+
+static bool sched_is_ascii_alnum(uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool sched_is_url_delim(uint8_t c) {
+    return c <= 0x20u || c == 0x7Fu || c == '<' || c == '>' || c == '"';
+}
+
+static bool sched_is_lead_trim(uint8_t c) {
+    return c == '<' || c == '"' || c == '\'' || c == '(' || c == '[';
+}
+
+static bool sched_is_trail_trim(uint8_t c) {
+    return c == '>' || c == '"' || c == '\'' || c == ')' || c == ']' ||
+           c == '.' || c == ',' || c == ';' || c == ':' || c == '!';
+}
+
+static bool sched_match_ci_at(const uint8_t *s, size_t n, size_t at, const char *lit) {
+    size_t llen = strlen(lit);
+    if (at > n || n - at < llen) return false;
+    for (size_t i = 0u; i < llen; i++) {
+        if (sched_ascii_lower(s[at + i]) != (uint8_t)lit[i]) return false;
+    }
+    return true;
+}
+
+static size_t sched_url_scheme_start(const uint8_t *s, size_t n) {
+    static const char *const k_schemes[] = {
+        "https://", "http://", "zoommtg://", "zoomus://",
+        "msteams://", "facetime://", "facetime-audio://"
+    };
+    for (size_t i = 0u; i < n; i++) {
+        if (i > 0u && sched_is_ascii_alnum(s[i - 1u])) continue;
+        for (size_t k = 0u; k < sizeof(k_schemes) / sizeof(k_schemes[0]); k++) {
+            if (sched_match_ci_at(s, n, i, k_schemes[k])) return i;
+        }
+    }
+    return 0u;
+}
+
+static bool sched_has_room_after(const uint8_t *s, size_t n, const char *marker, size_t *out_pos) {
+    size_t mlen = strlen(marker);
+    if (n <= mlen) return false;
+    for (size_t i = 0u; i < n - mlen; i++) {
+        if (sched_match_ci_at(s, n, i, marker)) {
+            uint8_t b = s[i + mlen];
+            if (b == '/' || b == '?' || b == '#') return false;
+            if (out_pos) *out_pos = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Mirrors `sched_classify_url` in src/calendar/schedule.blood so the first complete meeting URL
+// is promoted from untruncated Location or Body before the 191/383-byte display previews clip it.
+static bool sched_extract_meeting_url(const char *text, size_t len, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return false;
+    dst[0] = 0;
+    if (!text || len == 0u) return false;
+    static const char *const k_app_schemes[] = {
+        "zoommtg://", "zoomus://", "msteams://", "facetime://", "facetime-audio://"
+    };
+    static const char *const k_markers[] = {
+        "meet.google.com/", "g.co/meet/",
+        "zoom.us/j/", "zoom.us/w/", "zoom.us/my/",
+        "teams.microsoft.com/", "teams.live.com/",
+        "facetime.apple.com/"
+    };
+    const uint8_t *p = (const uint8_t *)text;
+    size_t at = 0u;
+    while (at < len) {
+        while (at < len && sched_is_url_delim(p[at])) at++;
+        size_t st = at;
+        while (at < len && !sched_is_url_delim(p[at])) at++;
+        size_t end = at;
+        while (st < end && sched_is_lead_trim(p[st])) st++;
+        while (end > st && sched_is_trail_trim(p[end - 1u])) end--;
+        if (end <= st) continue;
+        st += sched_url_scheme_start(p + st, end - st);
+        size_t n = end - st;
+        if (n < 8u) continue;
+        const uint8_t *tok = p + st;
+        bool matched = false;
+        for (size_t i = 0u; i < sizeof(k_app_schemes) / sizeof(k_app_schemes[0]); i++) {
+            size_t slen = strlen(k_app_schemes[i]);
+            if (n > slen && sched_match_ci_at(tok, n, 0u, k_app_schemes[i])) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            bool has_http = sched_match_ci_at(tok, n, 0u, "https://") ||
+                            sched_match_ci_at(tok, n, 0u, "http://");
+            for (size_t i = 0u; i < sizeof(k_markers) / sizeof(k_markers[0]); i++) {
+                size_t mpos = 0u;
+                if (sched_has_room_after(tok, n, k_markers[i], &mpos)) {
+                    if (!has_http) {
+                        while (mpos > 0u && (sched_is_ascii_alnum(tok[mpos - 1u]) ||
+                                             tok[mpos - 1u] == '.' || tok[mpos - 1u] == '-')) {
+                            mpos--;
+                        }
+                        tok += mpos;
+                        n -= mpos;
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (matched) {
+            sched_copy_field((const char *)tok, n, dst, cap);
+            return dst[0] != 0;
+        }
+    }
+    return false;
+}
+
+static uint64_t sched_hash_byte(uint64_t h, uint8_t b) {
+    h ^= (uint64_t)b;
+    return h * 1099511628211ull;
 }
 
 static uint64_t sched_hash_add(uint64_t h, const char *s) {
     if (!s) return h;
     for (size_t i = 0u; s[i] != 0; i++) {
-        h ^= (uint64_t)(unsigned char)s[i];
-        h *= 1099511628211ull;
+        h = sched_hash_byte(h, (uint8_t)s[i]);
     }
+    return h;
+}
+
+// Mirrors switchblade_schedule_dedupe_key on macOS: collapse identical copies while keeping
+// simultaneous same-title meetings with distinct links, rooms, notes, or all-day flags.
+// URL, location, and notes stay case-sensitive for link tokens; NUL separates every field.
+static uint64_t sched_dedupe_hash(int64_t start_s, int64_t end_s, bool all_day,
+                                  const char *title, const char *url,
+                                  const char *location, const char *notes) {
+    uint64_t h = 1469598103934665603ull;
+    h ^= (uint64_t)start_s;
+    h *= 1099511628211ull;
+    h ^= (uint64_t)end_s;
+    h *= 1099511628211ull;
+    h = sched_hash_byte(h, all_day ? 1u : 0u);
+    if (title) {
+        for (size_t i = 0u; title[i] != 0; i++) {
+            h = sched_hash_byte(h, sched_ascii_lower((uint8_t)title[i]));
+        }
+    }
+    h = sched_hash_byte(h, 0u);
+    h = sched_hash_add(h, url);
+    h = sched_hash_byte(h, 0u);
+    h = sched_hash_add(h, location);
+    h = sched_hash_byte(h, 0u);
+    h = sched_hash_add(h, notes);
     return h;
 }
 
@@ -583,6 +759,14 @@ static char *sched_fetch_outlook(uint64_t days, bool allow_launch, size_t *out_l
     time_t now_t = time(NULL);
     int64_t now = (int64_t)now_t;
     int64_t horizon = now + (int64_t)clamped_days * 86400ll;
+    SYSTEMTIME today_st;
+    GetLocalTime(&today_st);
+    today_st.wHour = 0;
+    today_st.wMinute = 0;
+    today_st.wSecond = 0;
+    today_st.wMilliseconds = 0;
+    int64_t today_tz = 0;
+    int64_t today_start_s = sched_local_epoch(&today_st, &today_tz);
     uint64_t seen[SCHED_MAX_EVENTS];
     size_t seen_count = 0u;
     uint64_t count = 0u;
@@ -630,7 +814,8 @@ static char *sched_fetch_outlook(uint64_t days, bool allow_launch, size_t *out_l
                 end_tz = start_tz;
             }
         }
-        if (!keep || end_s < now - 86400ll) {
+        if (!keep || end_s < now - 86400ll ||
+            (all_day && today_start_s >= 0 && end_s <= today_start_s)) {
             sched_release(item);
             item = next;
             continue;
@@ -644,9 +829,11 @@ static char *sched_fetch_outlook(uint64_t days, bool allow_launch, size_t *out_l
 
         char title[144];
         char location[192];
+        char url[SCHED_URL_MAX_BYTES + 1u];
         char notes[384];
         title[0] = 0;
         location[0] = 0;
+        url[0] = 0;
         notes[0] = 0;
         BSTR subject = NULL;
         BSTR where = NULL;
@@ -656,23 +843,32 @@ static char *sched_fetch_outlook(uint64_t days, bool allow_launch, size_t *out_l
             SysFreeString(subject);
         }
         if (sched_get_bstr(item, L"Location", &where)) {
-            sched_field_from_bstr(where, location, sizeof(location));
+            size_t wlen = 0u;
+            char *wutf8 = sched_utf8_from_bstr(where, SCHED_MAX_FIELD_CHARS, &wlen);
+            if (wutf8) {
+                sched_copy_field(wutf8, wlen, location, sizeof(location));
+                (void)sched_extract_meeting_url(wutf8, wlen, url, sizeof(url));
+                free(wutf8);
+            }
             SysFreeString(where);
         }
         if (sched_get_bstr(item, L"Body", &body)) {
-            sched_field_from_bstr(body, notes, sizeof(notes));
+            size_t blen = 0u;
+            char *butf8 = sched_utf8_from_bstr(body, SCHED_MAX_BODY_CHARS, &blen);
+            if (butf8) {
+                sched_copy_field(butf8, blen, notes, sizeof(notes));
+                if (url[0] == 0) {
+                    (void)sched_extract_meeting_url(butf8, blen, url, sizeof(url));
+                }
+                free(butf8);
+            }
             SysFreeString(body);
         }
         if (title[0] == 0) {
             memcpy(title, "(Untitled)", 11u);
         }
 
-        uint64_t hash = 1469598103934665603ull;
-        hash ^= (uint64_t)start_s;
-        hash *= 1099511628211ull;
-        hash ^= (uint64_t)end_s;
-        hash *= 1099511628211ull;
-        hash = sched_hash_add(hash, title);
+        uint64_t hash = sched_dedupe_hash(start_s, end_s, all_day, title, url, location, notes);
         bool duplicate = false;
         for (size_t i = 0u; i < seen_count; i++) {
             if (seen[i] == hash) {
@@ -687,9 +883,9 @@ static char *sched_fetch_outlook(uint64_t days, bool allow_launch, size_t *out_l
         }
         if (seen_count < SCHED_MAX_EVENTS) seen[seen_count++] = hash;
 
-        (void)sched_out_put(&out, "EV\t%lld\t%lld\t%d\t96\t165\t250\t%s\t%s\t%s\t\t%s\t\t%lld\t%lld\n",
+        (void)sched_out_put(&out, "EV\t%lld\t%lld\t%d\t96\t165\t250\t%s\t%s\t%s\t%s\t%s\t\t%lld\t%lld\n",
                             (long long)start_s, (long long)end_s, all_day ? 1 : 0, cal_name,
-                            title, location, notes, (long long)start_tz, (long long)end_tz);
+                            title, location, url, notes, (long long)start_tz, (long long)end_tz);
         count++;
         sched_release(item);
         item = next;

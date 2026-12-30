@@ -108,30 +108,57 @@ priv fn stock_first_obj(parent: std.json.Value, key: str) -> Option<std.json.Val
     }
 }
 
-priv fn stock_to_cents_val(v: std.json.Value) -> Option<i64> {
+priv fn stock_json_f64_val(v: std.json.Value) -> Option<f64> {
     let txt = json_as_num_text(v) ?? return .None
     let d = (try std.num.parse_f64(txt)).ok() ?? return .None
     if !stock_is_finite_f64(d) { return .None }
-    let scaled = d * 100.0
+    .Some(d)
+}
+
+priv fn stock_json_f64_key(obj: std.json.Value, key: str) -> Option<f64> {
+    let sub = json_get(obj, key) ?? return .None
+    stock_json_f64_val(sub)
+}
+
+priv fn stock_scale_f64(d: f64, scale: f64) -> Option<i64> {
+    let scaled = d * scale
     if !stock_is_finite_f64(scaled) { return .None }
     let rounded = std.f64.round(scaled)
     if !stock_is_finite_f64(rounded) || rounded.abs() > STOCK_MAX_SAFE_I64_F { return .None }
     .Some(rounded.to_i64())
 }
 
-priv fn stock_to_cents_key(obj: std.json.Value, key: str) -> Option<i64> {
-    let sub = json_get(obj, key) ?? return .None
-    stock_to_cents_val(sub)
+/// Choose fixed-point decimal places for a quote. Prices at or above 1 keep cents (2);
+/// sub-unit prices keep at least 5 significant digits (up to `STOCK_MAX_DECIMALS`) so
+/// cheap coins and penny stocks don't collapse to zero or distort percentage change.
+priv fn stock_pick_decimals(price: f64, max_abs: f64) -> u8 {
+    let a = price.abs()
+    if !(a > 0.0) || a >= 1.0 { return 2 }
+    let d: u8 = 2
+    let scaled = a * 100.0
+    while scaled < 10_000.0 && d < STOCK_MAX_DECIMALS {
+        scaled = scaled * 10.0
+        d = d + 1
+    }
+    while d > 2 && max_abs * stock_pow10_i64(d).to_f64() > STOCK_MAX_SAFE_I64_F {
+        d = d - 1
+    }
+    d
+}
+
+priv fn stock_json_i64_val(v: std.json.Value) -> Option<i64> {
+    let txt = json_as_num_text(v) ?? return .None
+    if (try std.num.parse_i64(txt)).ok() is .Some(n) {
+        return .Some(n)
+    }
+    let d = (try std.num.parse_f64(txt)).ok() ?? return .None
+    if !stock_is_finite_f64(d) || d.abs() > STOCK_MAX_SAFE_I64_F { return .None }
+    .Some(d.to_i64())
 }
 
 priv fn stock_json_i64(obj: std.json.Value, key: str) -> i64 {
-    let txt = json_num_text(obj, key) ?? return 0
-    if (try std.num.parse_i64(txt)).ok() is .Some(n) {
-        return n
-    }
-    let d = (try std.num.parse_f64(txt)).ok() ?? return 0
-    if !stock_is_finite_f64(d) || d.abs() > STOCK_MAX_SAFE_I64_F { return 0 }
-    d.to_i64()
+    let sub = json_get(obj, key) ?? return 0
+    stock_json_i64_val(sub) ?? 0
 }
 
 priv fn stock_clean_field(obj: std.json.Value, key: str) -> str {
@@ -174,43 +201,61 @@ priv fn stock_parse_chart_json(raw: str, sym_upper: str, range_code: u64) -> Opt
     let first = stock_first_obj(chart, "result") ?? return .Some(stock_err_tsv(sym_upper, range_code, "Ticker not found"))
     let meta = stock_get_obj(first, "meta") ?? return .Some(stock_err_tsv(sym_upper, range_code, "Ticker not found"))
 
-    let price_c = stock_to_cents_key(meta, "regularMarketPrice") ?? return .Some(stock_err_tsv(sym_upper, range_code, "No market price"))
+    let price_f = stock_json_f64_key(meta, "regularMarketPrice") ?? return .Some(stock_err_tsv(sym_upper, range_code, "No market price"))
+    let prev_f = match stock_json_f64_key(meta, "chartPreviousClose") {
+        .Some(v) => Option<f64>.Some(v)
+        .None => stock_json_f64_key(meta, "previousClose")
+    }
+    let lo_f = stock_json_f64_key(meta, "regularMarketDayLow")
+    let hi_f = stock_json_f64_key(meta, "regularMarketDayHigh")
+    let w52_lo_f = stock_json_f64_key(meta, "fiftyTwoWeekLow")
+    let w52_hi_f = stock_json_f64_key(meta, "fiftyTwoWeekHigh")
+
+    let max_abs = price_f.abs()
+    let max_cent_safe = STOCK_MAX_SAFE_I64_F / 100.0
+    for opt in [prev_f, lo_f, hi_f, w52_lo_f, w52_hi_f] {
+        if opt is .Some(v) && v.abs() <= max_cent_safe && v.abs() > max_abs {
+            max_abs = v.abs()
+        }
+    }
+    let decimals = stock_pick_decimals(price_f, max_abs)
+    let scale = stock_pow10_i64(decimals).to_f64()
+
+    let price_c = stock_scale_f64(price_f, scale) ?? return .Some(stock_err_tsv(sym_upper, range_code, "No market price"))
 
     let has_prev = false
     let prev_c = price_c
-    if stock_to_cents_key(meta, "chartPreviousClose") is .Some(v) {
-        prev_c = v
-        has_prev = true
-    } else if stock_to_cents_key(meta, "previousClose") is .Some(v) {
+    if prev_f is .Some(pf) && stock_scale_f64(pf, scale) is .Some(v) {
         prev_c = v
         has_prev = true
     }
 
     let has_lo = false
     let lo_c: i64 = 0
-    if stock_to_cents_key(meta, "regularMarketDayLow") is .Some(v) {
+    if lo_f is .Some(lf) && stock_scale_f64(lf, scale) is .Some(v) {
         lo_c = v
         has_lo = true
     }
     let has_hi = false
     let hi_c: i64 = 0
-    if stock_to_cents_key(meta, "regularMarketDayHigh") is .Some(v) {
+    if hi_f is .Some(hf) && stock_scale_f64(hf, scale) is .Some(v) {
         hi_c = v
         has_hi = true
     }
     let has_52_lo = false
     let w52_lo: i64 = 0
-    if stock_to_cents_key(meta, "fiftyTwoWeekLow") is .Some(v) {
+    if w52_lo_f is .Some(lf) && stock_scale_f64(lf, scale) is .Some(v) {
         w52_lo = v
         has_52_lo = true
     }
     let has_52_hi = false
     let w52_hi: i64 = 0
-    if stock_to_cents_key(meta, "fiftyTwoWeekHigh") is .Some(v) {
+    if w52_hi_f is .Some(hf) && stock_scale_f64(hf, scale) is .Some(v) {
         w52_hi = v
         has_52_hi = true
     }
     let vol = stock_json_i64(meta, "regularMarketVolume")
+    let gmt_offset_s = stock_json_i64(meta, "gmtoffset")
 
     let sym_out = sym_upper.clone()
     let name_s = stock_clean_field(meta, "shortName")
@@ -221,13 +266,30 @@ priv fn stock_parse_chart_json(raw: str, sym_upper: str, range_code: u64) -> Opt
     let exch = stock_clean_field(meta, "exchangeName")
 
     let is_intraday = stock_range_from_code(range_code) is StockRange.D1
+    let all_ts: Vec<i64> = []
+    if is_intraday && json_get(first, "timestamp") is .Some(std.json.Value.List { items: ts_list }) {
+        for i in 0..ts_list.len() {
+            let t = stock_json_i64_val(ts_list[i]) ?? 0
+            all_ts.push(if t > 0 { t } else { 0 })
+        }
+    }
     let raw_pts: Vec<i64> = []
+    let raw_ts: Vec<i64> = []
+    let ts_ok = is_intraday && all_ts.len() > 0
     if stock_get_obj(first, "indicators") is .Some(ind) {
         if stock_first_obj(ind, "quote") is .Some(q0) {
             if json_get(q0, "close") is .Some(std.json.Value.List { items }) {
                 for i in 0..items.len() {
-                    if stock_to_cents_val(items[i]) is .Some(c) && c > 0 {
+                    if stock_json_f64_val(items[i]) is .Some(cf) && stock_scale_f64(cf, scale) is .Some(c) && c > 0 {
                         raw_pts.push(c)
+                        if ts_ok {
+                            let t = if i < all_ts.len() { all_ts[i] } else { 0 }
+                            if t > 0 && (raw_ts.len() == 0 || t >= raw_ts[raw_ts.len() - 1]) {
+                                raw_ts.push(t)
+                            } else {
+                                ts_ok = false
+                            }
+                        }
                         if is_intraday {
                             if !has_lo || c < lo_c {
                                 lo_c = c
@@ -243,6 +305,7 @@ priv fn stock_parse_chart_json(raw: str, sym_upper: str, range_code: u64) -> Opt
             }
         }
     }
+    let emit_ts = ts_ok && raw_ts.len() == raw_pts.len() && raw_ts.len() >= 2
     if !has_lo { lo_c = price_c }
     if !has_hi { hi_c = price_c }
     if !has_52_lo { w52_lo = lo_c }
@@ -278,6 +341,14 @@ priv fn stock_parse_chart_json(raw: str, sym_upper: str, range_code: u64) -> Opt
     out.push_u64(range_code)
     out.push_byte('\t')
     stock_push_points_csv(mut out, raw_pts)
+    if decimals != 2 || emit_ts {
+        out.push_byte('\t')
+        out.push_u64(decimals.to_u64())
+        out.push_byte('\t')
+        out.push_i64(gmt_offset_s)
+        out.push_byte('\t')
+        if emit_ts { stock_push_points_csv(mut out, raw_ts) }
+    }
     out.push_byte('\n')
     .Some(bytes_into_str(out))
 }

@@ -152,10 +152,6 @@ static bool camera_headless(uint64_t host) {
     return ui_win_hwnd_for_host(host) == NULL;
 }
 
-static bool camera_is_access_denied(HRESULT hr) {
-    return hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
-}
-
 static void camera_wstr_copy(wchar_t *dst, size_t cap, const wchar_t *src) {
     if (!dst || cap == 0u) return;
     dst[0] = 0;
@@ -557,11 +553,11 @@ static DWORD WINAPI camera_worker(LPVOID param) {
             if (!camera_stop_requested(job)) {
                 hr = devs[pick]->lpVtbl->ActivateObject(
                     devs[pick], &IID_IMFMediaSource, (void **)&source);
-                if (SUCCEEDED(hr) && source) {
+                hr = (HRESULT)sbcam_open_hresult((int32_t)hr, source != NULL);
+                if (SUCCEEDED(hr)) {
                     hr = MFCreateSourceReaderFromMediaSource(source, attrs, &reader);
                     source->lpVtbl->Release(source);
-                } else {
-                    hr = E_FAIL;
+                    hr = (HRESULT)sbcam_open_hresult((int32_t)hr, reader != NULL);
                 }
             }
             if (!camera_stop_requested(job) && SUCCEEDED(hr) && reader) {
@@ -592,8 +588,7 @@ static DWORD WINAPI camera_worker(LPVOID param) {
                             break;
                         }
                         if (FAILED(hr)) {
-                            failure = camera_is_access_denied(hr)
-                                ? SBCAM_STATUS_DENIED : SBCAM_STATUS_NO_CAMERA;
+                            failure = sbcam_failure_status((int32_t)hr);
                             break;
                         }
                         if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0u &&
@@ -647,11 +642,10 @@ static DWORD WINAPI camera_worker(LPVOID param) {
                         sample->lpVtbl->Release(sample);
                     }
                 } else {
-                    failure = camera_is_access_denied(hr)
-                        ? SBCAM_STATUS_DENIED : SBCAM_STATUS_NO_CAMERA;
+                    failure = sbcam_failure_status((int32_t)hr);
                 }
             } else {
-                failure = SBCAM_STATUS_NO_CAMERA;
+                failure = sbcam_failure_status((int32_t)hr);
             }
         }
     }

@@ -123,10 +123,35 @@ test "Dev Inspector schedules next 5 Cron runs accurately including weekday and 
     assert runs[3] == 1700470800
     assert runs[4] == 1700557200
 
-    let leap = cron_next_runs(CronFields { minute: "0", hour: "0", dom: "29", month: "2", dow: "*" }, 1700000000, 0, 2)
-    assert leap.len() == 2
-    assert dt_ymd(dt_floor_div(leap[0], DT_DAY_S)) == "2024-02-29"
-    assert dt_ymd(dt_floor_div(leap[1], DT_DAY_S)) == "2028-02-29"
+    let leap = cron_next_runs(CronFields { minute: "0", hour: "0", dom: "29", month: "2", dow: "*" }, 1700000000, 0, 5)
+    let want_leap = ["2024-02-29", "2028-02-29", "2032-02-29", "2036-02-29", "2040-02-29"]
+    assert leap.len() == 5
+    for i: u64 in 0..5 { assert dt_ymd(dt_floor_div(leap[i], DT_DAY_S)) == want_leap[i] }
+    if dev_inspect_build("0 0 29 2 *", 1700000000) is .Some(lm) {
+        assert lm.body_lines.len() == 5
+        for d in want_leap { assert lm.copy_all.contains(d) }
+    } else {
+        assert false
+    }
+
+    // Leap-day runs across the non-leap century 2100, and Feb 29 on Sunday (40-year gap 2088 -> 2128).
+    let after_2096 = days_from_civil(2096, 3, 1) * DT_DAY_S
+    let century_leap = cron_next_runs(CronFields { minute: "0", hour: "0", dom: "29", month: "2", dow: "*" }, after_2096, 0, 5)
+    let want_century = ["2104-02-29", "2108-02-29", "2112-02-29", "2116-02-29", "2120-02-29"]
+    assert century_leap.len() == 5
+    for i: u64 in 0..5 { assert dt_ymd(dt_floor_div(century_leap[i], DT_DAY_S)) == want_century[i] }
+
+    let leap_sun = cron_next_runs(CronFields { minute: "0", hour: "0", dom: "29", month: "2", dow: "*/7" }, 1700000000, 0, 5)
+    let want_sun = ["2032-02-29", "2060-02-29", "2088-02-29", "2128-02-29", "2156-02-29"]
+    assert leap_sun.len() == 5
+    for i: u64 in 0..5 { assert dt_ymd(dt_floor_div(leap_sun[i], DT_DAY_S)) == want_sun[i] }
+
+    // Impossible calendar dates return 0 runs immediately; explicit dom + dow keeps OR semantics.
+    assert cron_next_runs(CronFields { minute: "0", hour: "0", dom: "31", month: "2", dow: "*" }, 1700000000, 0, 5).len() == 0
+    assert cron_next_runs(CronFields { minute: "0", hour: "0", dom: "30", month: "2", dow: "*" }, 1700000000, 0, 5).len() == 0
+    assert cron_next_runs(CronFields { minute: "0", hour: "0", dom: "31", month: "4,6,9,11", dow: "*" }, 1700000000, 0, 5).len() == 0
+    let feb_mon_or = cron_next_runs(CronFields { minute: "0", hour: "0", dom: "31", month: "2", dow: "1" }, 1700000000, 0, 1)
+    assert feb_mon_or.len() == 1 && dt_ymd(dt_floor_div(feb_mon_or[0], DT_DAY_S)) == "2024-02-05"
 
     // Star-prefixed day fields (including */1 and */2) intersect with the other day field.
     let mon_star = cron_next_runs(CronFields { minute: "0", hour: "9", dom: "*", month: "*", dow: "1" }, 1700000000, 0, 5)
@@ -431,4 +456,61 @@ test "Dev Inspector Home, Cmd+Up, End, Cmd+Down, and Cmd+1 reveal offscreen sele
         app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 500)
         assert ClipboardSimControl.read_text() == "2"
     } }
+}
+
+test "Dev Inspector formats and copies timestamps using the target instant's local DST offset" {
+    let dec_2026: i64 = days_from_civil(2026, 12, 28) * DT_DAY_S + 12 * 3600
+    let jul_2026: i64 = days_from_civil(2026, 7, 1) * DT_DAY_S + 12 * 3600
+    let est: i64 = -18000
+    let edt: i64 = -14400
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        provide { DttNewYorkClock, Clipboard.Sim } {
+            // Winter (EST, UTC-5) inspecting a summer timestamp (EDT, UTC-4).
+            let vs_w = LauncherViewState.new()
+            let st_w = di_test_launcher("1720000000")
+            st_w.live.last_clock_s = dec_2026
+            st_w.rt.tz_offset_s = est
+            app_handle_key(mut st_w, mut vs_w, host, KEY_TAB, 0, 100)
+            assert st_w.overlay.dev_inspect.open
+            if st_w.overlay.dev_inspect.cache_model is .Some(m) {
+                assert di_find_field(m, "Local") is .Some(DevInspectField {
+                    value: "Wed Jul 3, 2024 05:46:40 (UTC-4)",
+                    copy_value: "Wed Jul 3, 2024 05:46:40",
+                    ..
+                })
+            } else {
+                assert false
+            }
+            app_handle_key(mut st_w, mut vs_w, host, KEY_RETURN, 0, 200)
+            assert ClipboardSimControl.read_text() == "Wed Jul 3, 2024 05:46:40"
+            app_handle_key(mut st_w, mut vs_w, host, 'c', MOD_CMD | MOD_SHIFT, 300)
+            assert ClipboardSimControl.read_text().contains("Local      Wed Jul 3, 2024 05:46:40 (UTC-4)")
+
+            // Summer (EDT, UTC-4) inspecting a winter timestamp (EST, UTC-5).
+            let vs_s = LauncherViewState.new()
+            let st_s = di_test_launcher("1700000000")
+            st_s.live.last_clock_s = jul_2026
+            st_s.rt.tz_offset_s = edt
+            app_handle_key(mut st_s, mut vs_s, host, KEY_TAB, 0, 400)
+            assert st_s.overlay.dev_inspect.open
+            if st_s.overlay.dev_inspect.cache_model is .Some(m) {
+                assert di_find_field(m, "Local") is .Some(DevInspectField {
+                    value: "Tue Nov 14, 2023 17:13:20 (UTC-5)",
+                    copy_value: "Tue Nov 14, 2023 17:13:20",
+                    ..
+                })
+            } else {
+                assert false
+            }
+            app_handle_key(mut st_s, mut vs_s, host, KEY_RETURN, 0, 500)
+            assert ClipboardSimControl.read_text() == "Tue Nov 14, 2023 17:13:20"
+            app_handle_key(mut st_s, mut vs_s, host, 'c', MOD_CMD | MOD_SHIFT, 600)
+            assert ClipboardSimControl.read_text().contains("Local      Tue Nov 14, 2023 17:13:20 (UTC-5)")
+
+            // ISO date (UTC midnight) also uses the target instant's offset; synthetic offsets stay honored.
+            assert di_timestamp_target_offset_s("2026-07-01", dec_2026, est) == Option<i64>.Some(edt)
+            assert di_timestamp_target_offset_s("1720000000", dec_2026, 32400) is .None
+        }
+    }
 }

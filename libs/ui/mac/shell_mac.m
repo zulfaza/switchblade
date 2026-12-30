@@ -3618,7 +3618,7 @@ uint64_t blood_ui_display_at_pointer(uint64_t host, UiDisplayMetrics *out, uint6
         NSScreen *target = nil;
         NSArray<NSScreen *> *screens = [NSScreen screens];
         for (NSScreen *scr in screens) {
-            if (NSPointInRect(mouse, scr.frame)) {
+            if (NSMouseInRect(mouse, scr.frame, NO)) {
                 target = scr;
                 break;
             }
@@ -3803,7 +3803,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
             NSPoint mouse = [NSEvent mouseLocation];
             NSScreen *target = s->window.screen ?: [NSScreen mainScreen];
             for (NSScreen *scr in [NSScreen screens]) {
-                if (NSPointInRect(mouse, scr.frame)) {
+                if (NSMouseInRect(mouse, scr.frame, NO)) {
                     target = scr;
                     break;
                 }

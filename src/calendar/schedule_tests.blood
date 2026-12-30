@@ -49,6 +49,34 @@ test "extract_video_link rejects bare provider homepages and prefers promoted fu
     assert !ScheduleState.join_ambiguous(same, same.events[0], now)
 }
 
+test "schedule extracts meeting links when text touches the URL" {
+    let now: i64 = 1805068800
+    let teams = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_EXAMPLE%40thread.v2/0"
+    let zoom = "https://zoom.us/j/123456789"
+    let cases = [
+        ("", "Join the meeting now <$teams>", teams.clone()),
+        ("", "Join the meeting now<$teams>", teams.clone()),
+        ("", "Join the meeting now<$teams>Meeting", teams.clone()),
+        ("now<$teams", "", teams.clone()),
+        ("", "Join:$zoom", zoom.clone()),
+        ("", "[Join]($zoom)", zoom.clone()),
+        ("", "href=\"$zoom\"", zoom.clone()),
+        ("", "Join:zoom.us/j/123456789", zoom.clone()),
+        ("", "Join:us02web.zoom.us/j/123456789", "https://us02web.zoom.us/j/123456789"),
+        ("", "Dial in: zoom.us/j/123456789", zoom.clone()),
+        ("", "Open<msteams://teams.microsoft.com/l/meetup-join/xyz>", "msteams://teams.microsoft.com/l/meetup-join/xyz"),
+    ]
+    for (url, notes, want) in cases {
+        let sc = ScheduleState.new()
+        ScheduleState.parse_tsv(mut sc, "STATUS\tok\nEV\t${now + 600}\t${now + 2400}\t0\t96\t165\t250\tWork\tSync\t\t$url\t$notes\n", now)
+        assert sc.events.len() == 1
+        assert sc.events[0].video_url == want
+        let notices = sc.plan_meeting_notices(now, 0)
+        assert notices.len() == 1
+        assert notices[0].url == want
+    }
+}
+
 test "schedule TSV parses permission status, events, relative badges, and day filtering" {
     let sc = ScheduleState.new()
     let now = 1795626000
@@ -624,4 +652,45 @@ test "birthday dedupe matches whole names on birthday events and ignores partial
     ScheduleState.apply_birthdays(mut sc, [ann], now_s, 0)
     assert sc.events.len() == 3
     assert sc.events.any(|ev: ScheduleEvent| -> bool { ev.is_birthday && ev.title == "Ann's Birthday" })
+}
+
+test "rebuild_rows drops ended all-day events and keeps today and ongoing multi-day ones" {
+    // Wed, Mar 31, 2027, 09:00:00 in America/New_York (EDT, UTC-4).
+    let tz: i64 = -14400
+    let today_s: i64 = 1806465600
+    let now_s: i64 = today_s + 9 * 3600
+    let r1 = "EV\t${today_s - 3 * DT_DAY_S}\t$today_s\t1\t96\t165\t250\tCalendar\tThree-day offsite\t\t\t\t\t$tz\t$tz\n"
+    let r2 = "EV\t${today_s - DT_DAY_S}\t$today_s\t1\t96\t165\t250\tCalendar\tYesterday holiday\t\t\t\t\t$tz\t$tz\n"
+    let r3 = "EV\t${today_s - DT_DAY_S + 15 * 3600}\t${today_s - DT_DAY_S + 16 * 3600}\t0\t96\t165\t250\tCalendar\tYesterday 3 PM call\t\t\t\t\t$tz\t$tz\n"
+    let r4 = "EV\t$today_s\t${today_s + DT_DAY_S}\t1\t96\t165\t250\tCalendar\tToday holiday\t\t\t\t\t$tz\t$tz\n"
+    let r5 = "EV\t${today_s + 10 * 3600}\t${today_s + 11 * 3600}\t0\t96\t165\t250\tCalendar\tToday 10 AM call\t\t\t\t\t$tz\t$tz\n"
+    let raw = "STATUS\tok\n$r1$r2$r3$r4$r5"
+    let sc = ScheduleState.new()
+    ScheduleState.parse_tsv(mut sc, raw, now_s)
+    ScheduleState.rebuild_rows(mut sc, "", now_s, tz)
+    assert sc.days.len() == 1 && sc.days[0].title == "Today"
+    assert sc.rows.len() == 2
+    assert sc.events[sc.rows[0].event_idx].title == "Today holiday"
+    assert sc.events[sc.rows[1].event_idx].title == "Today 10 AM call"
+    assert sc.root_preview(now_s, tz) == "Today · Today holiday"
+
+    // Searching by title must also omit ended all-day events.
+    ScheduleState.rebuild_rows(mut sc, "yesterday", now_s, tz)
+    assert sc.rows.len() == 0
+    ScheduleState.rebuild_rows(mut sc, "offsite", now_s, tz)
+    assert sc.rows.len() == 0
+
+    // A multi-day all-day event whose last day is today stays listed until day's end.
+    let ongoing = ScheduleEvent {
+        start_s: today_s - 2 * DT_DAY_S, end_s: today_s + DT_DAY_S, all_day: true,
+        has_tz_offset: true, tz_offset_s: tz, end_tz_offset_s: tz,
+        cal_name: "Calendar", title: "Ongoing summit", location: "", url: "", notes: "",
+        video_provider: VideoProvider.None, video_url: "",
+    }
+    let sc2 = sched_test_sc([ongoing])
+    ScheduleState.rebuild_rows(mut sc2, "", today_s + DT_DAY_S - 1, tz)
+    assert sc2.rows.len() == 1 && sc2.events[sc2.rows[0].event_idx].title == "Ongoing summit"
+    // Once midnight rolls over to tomorrow, it disappears without needing a re-fetch.
+    ScheduleState.rebuild_rows(mut sc2, "", today_s + DT_DAY_S, tz)
+    assert sc2.rows.len() == 0
 }

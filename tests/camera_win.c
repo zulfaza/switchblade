@@ -144,6 +144,22 @@ static void test_pure_helpers(void) {
     assert(!sbcam_privacy_value_denied(L"Allow"));
     assert(!sbcam_privacy_value_denied(L""));
     assert(!sbcam_privacy_value_denied(NULL));
+
+    // Open-time HRESULTs: preserve E_ACCESSDENIED from ActivateObject / MFCreateSourceReaderFromMediaSource
+    // instead of collapsing it to E_FAIL, and map only access-denied errors to SBCAM_STATUS_DENIED.
+    static_assert((int32_t)E_ACCESSDENIED == SBCAM_HR_E_ACCESSDENIED, "E_ACCESSDENIED value");
+    static_assert((int32_t)E_FAIL == SBCAM_HR_E_FAIL, "E_FAIL value");
+    assert((int32_t)HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) == SBCAM_HR_E_ACCESSDENIED);
+    assert(sbcam_open_hresult((int32_t)E_ACCESSDENIED, false) == (int32_t)E_ACCESSDENIED);
+    assert(sbcam_failure_status(sbcam_open_hresult((int32_t)E_ACCESSDENIED, false)) == SBCAM_STATUS_DENIED);
+    assert(sbcam_failure_status(sbcam_open_hresult((int32_t)HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED), false)) == SBCAM_STATUS_DENIED);
+    assert(sbcam_open_hresult((int32_t)S_OK, false) == (int32_t)E_FAIL);
+    assert(sbcam_failure_status(sbcam_open_hresult((int32_t)S_OK, false)) == SBCAM_STATUS_NO_CAMERA);
+    assert(sbcam_open_hresult((int32_t)S_OK, true) == (int32_t)S_OK);
+    assert(sbcam_failure_status(sbcam_open_hresult((int32_t)E_FAIL, false)) == SBCAM_STATUS_NO_CAMERA);
+    assert(sbcam_failure_status(sbcam_open_hresult((int32_t)E_OUTOFMEMORY, false)) == SBCAM_STATUS_NO_CAMERA);
+    // MF_E_HW_MFT_FAILED_START_STREAMING (0xC00D3704) is a busy/hardware failure, not a privacy denial.
+    assert(sbcam_failure_status(sbcam_open_hresult((int32_t)0xC00D3704u, false)) == SBCAM_STATUS_NO_CAMERA);
 }
 
 static bool file_is_png(const wchar_t *path, DWORD *size_out) {

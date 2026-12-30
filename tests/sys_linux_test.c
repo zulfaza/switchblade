@@ -1315,20 +1315,29 @@ static void test_watch_regular_package_suffix_files(void) {
     sb_watch_read_events(w);
     for (size_t i = 0; i < 5u; i++) assert(pending_has(w, keep_paths[i]));
     assert(!pending_has(w, app_file));
-    assert(!pending_has(w, fw_dir));
+    assert(pending_has(w, fw_dir));
     assert(!pending_has(w, fw_inner));
-    assert(!pending_has(w, b_dir));
-    assert(!pending_has(w, p_dir));
+    assert(pending_has(w, b_dir));
+    assert(pending_has(w, p_dir));
 
-    // Deletions of those regular files are queued too.
+    // Deletions of those regular files and package directories are queued too, while files inside
+    // a package directory are never watched or queued.
     w->pending_len = 0;
     w->files_dirty = false;
     for (size_t i = 0; i < 5u; i++) assert(unlink(keep_paths[i]) == 0);
+    assert(unlink(fw_inner) == 0);
+    assert(rmdir(fw_dir) == 0);
+    assert(rmdir(b_dir) == 0);
+    assert(rmdir(p_dir) == 0);
     sb_watch_read_events(w);
     for (size_t i = 0; i < 5u; i++) assert(pending_has(w, keep_paths[i]));
+    assert(pending_has(w, fw_dir));
+    assert(!pending_has(w, fw_inner));
+    assert(pending_has(w, b_dir));
+    assert(pending_has(w, p_dir));
 
-    // Moved-in directory (watch_and_queue_tree) keeps regular .bundle/.pkg files and skips
-    // package directories and .app entries.
+    // Moved-in directory (watch_and_queue_tree) queues package directories as leaves without
+    // descending into them, and still skips .app entries.
     w->pending_len = 0;
     w->files_dirty = false;
     assert(mkdir(stage, 0700) == 0);
@@ -1356,7 +1365,7 @@ static void test_watch_regular_package_suffix_files(void) {
     assert(pending_has(w, m_b));
     assert(pending_has(w, m_p));
     assert(!pending_has(w, m_app));
-    assert(!pending_has(w, m_fw));
+    assert(pending_has(w, m_fw));
     assert(!pending_has(w, m_fwi));
 
     free_test_watch(w);
