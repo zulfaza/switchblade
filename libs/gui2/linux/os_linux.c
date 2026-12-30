@@ -574,8 +574,8 @@ uint64_t switchblade_mac_toggle_knobs(uint64_t host, uint64_t mode) { (void)host
 uint64_t switchblade_mac_set_menu_bar_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 1; }
 uint64_t switchblade_mac_set_menu_bar_title(uint64_t host, const uint8_t *title, uint64_t title_len) { (void)host; (void)title; (void)title_len; return 1; }
 uint64_t switchblade_mac_set_menu_bar_meeting(uint64_t host, const uint8_t *line, uint64_t line_len) { (void)host; (void)line; (void)line_len; return 1; }
-uint64_t switchblade_mac_plugin_menu_bar_set(uint64_t host, uint64_t slot, const uint8_t *data, uint64_t len) { (void)host; (void)slot; (void)data; (void)len; return 0; }
 uint64_t switchblade_mac_should_reduce_motion(void) { return os_lin_should_reduce_motion(); }
+uint64_t switchblade_mac_set_animations(uint64_t on) { (void)on; return 0u; }
 
 bool os_lin_mkdir_p_0700(const char *dir) {
     if (!dir || !dir[0]) return false;
@@ -702,9 +702,6 @@ uint64_t switchblade_mac_number_region(uint8_t *b, uint64_t c) {
 uint64_t switchblade_mac_read_active_browser_tab(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_schedule_request(uint64_t h, uint64_t d, uint64_t a) { (void)h;(void)d;(void)a; return 0; }
 uint64_t switchblade_mac_schedule_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
-uint64_t switchblade_mac_calendar_list(uint64_t h, uint32_t r, uint64_t a) { (void)h;(void)r;(void)a; return 0; }
-uint64_t switchblade_mac_calendar_events(uint64_t h, uint32_t r, uint64_t a, int64_t f, int64_t t, uint64_t l, const uint8_t *i, uint64_t il) { (void)h;(void)r;(void)a;(void)f;(void)t;(void)l;(void)i;(void)il; return 0; }
-uint64_t switchblade_mac_calendar_take(uint32_t r, uint8_t *b, uint64_t c) { (void)r;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_schedule_create(uint64_t h, const uint8_t *t, uint64_t tl, int64_t y, uint64_t mo, uint64_t d, uint64_t hr, uint64_t mi, uint64_t dur, uint64_t r) { (void)h;(void)t;(void)tl;(void)y;(void)mo;(void)d;(void)hr;(void)mi;(void)dur;(void)r; return 0; }
 uint64_t switchblade_mac_notify_meetings_sync(uint64_t h, const uint8_t *t, uint64_t tl) { (void)h;(void)t;(void)tl; return 0; }
 uint64_t switchblade_mac_open_calendar_settings(void) { return 0; }
@@ -740,14 +737,10 @@ uint64_t switchblade_mac_ai_pin_target(uint64_t h) { (void)h; return 1; }
 uint64_t switchblade_mac_ai_paste_back(uint64_t h, const uint8_t *t, uint64_t tl) { return switchblade_mac_ax_paste_back(h, t, tl, 0); }
 uint64_t switchblade_mac_emoji_semantic_init(uint64_t h, const uint8_t *t, uint64_t tl) { (void)h;(void)t;(void)tl; return 0; }
 uint64_t switchblade_mac_emoji_semantic_query(const uint8_t *q, uint64_t ql, uint8_t *o, uint64_t oc) { (void)q;(void)ql;(void)o;(void)oc; return 0; }
-uint64_t switchblade_mac_snippets_sync(uint64_t h, const uint8_t *t, uint64_t tl) { (void)h;(void)t;(void)tl; return 0; }
-uint64_t switchblade_mac_snippets_pending(uint64_t h) { (void)h; return 0; }
-uint64_t switchblade_mac_snippets_take(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
-uint64_t switchblade_mac_snippets_apply(uint64_t h, const uint8_t *t, uint64_t tl, uint64_t cb) { (void)h;(void)t;(void)tl;(void)cb; return 0; }
 uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled);
 uint64_t switchblade_mac_set_summon_keys(uint64_t h, uint64_t k, uint64_t m) { (void)h;(void)k;(void)m; return 0; }
 uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t h, uint64_t e) { (void)h;(void)e; return 0; }
-uint64_t switchblade_mac_windows_request(uint64_t h) { (void)h; return 0; }
+uint64_t switchblade_mac_windows_request(uint64_t h, uint64_t scan) { (void)h; (void)scan; return 0; }
 uint64_t switchblade_mac_windows_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_windows_action(uint64_t h, uint64_t w, uint64_t p, uint64_t o) { (void)h;(void)w;(void)p;(void)o; return 0; }
 uint64_t switchblade_mac_storage_scan(uint64_t h, const uint8_t *p, uint64_t l) { (void)h;(void)p;(void)l; return 0; }
@@ -756,6 +749,10 @@ uint64_t switchblade_mac_import_review(uint64_t h, const uint8_t *p, uint64_t n,
     return 0;
 }
 
+uint64_t switchblade_mac_set_app_folders(const uint8_t *p, uint64_t l) { (void)p; (void)l; return 0; }
+uint64_t switchblade_mac_read_panel_positions(uint64_t h, uint8_t *b, uint64_t c) { (void)h; (void)b; (void)c; return 0; }
+uint64_t switchblade_mac_restore_panel_positions(uint64_t h, const uint8_t *r, uint64_t l) { (void)h; (void)r; (void)l; return 0; }
+uint64_t switchblade_mac_set_ascii_keyboard(uint64_t h, uint64_t o) { (void)h; (void)o; return 0; }
 uint64_t switchblade_mac_storage_trash(uint64_t h, const uint8_t *p, uint64_t l) { (void)h;(void)p;(void)l; return 0; }
 uint64_t switchblade_mac_system_is_dark(void) { return os_lin_theme_at_launch() ? 1u : 0u; }
 uint64_t switchblade_mac_storage_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
@@ -786,7 +783,7 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
 uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_clipboard_read_rich(uint64_t host, uint64_t fmt, uint8_t *out_buf, uint64_t out_cap);
 uint64_t switchblade_mac_write_clipboard_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
-uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len);
+uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back);
 uint64_t switchblade_mac_ax_paste_back_secret(uint64_t host, const uint8_t *buf, uint64_t len);
 uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_mac_apps_for_file(const uint8_t *path, uint64_t path_len, uint8_t *out, uint64_t out_cap);
