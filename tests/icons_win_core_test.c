@@ -197,11 +197,74 @@ static void test_queue_evict_hash_and_failed_set(void) {
     assert(fs.count == 0u && !sbw_icon_failed_contains(&fs, 3u));
 }
 
+static char drive_of(const char *s) {
+    return sbw_path_local_drive_letter_utf8((const uint8_t *)s, strlen(s));
+}
+
+static void test_row_image_thumb_policy(void) {
+    // Local drive path parsing (standard, forward-slash, extended-length).
+    assert(drive_of("C:\\Users\\alex\\Pictures\\pfp.jpg") == 'C');
+    assert(drive_of("d:/photos/cat.png") == 'D');
+    assert(drive_of("\\\\?\\C:\\Users\\alex\\pfp.jpg") == 'C');
+    assert(drive_of("\\\\?\\z:/long/path/pfp.webp") == 'Z');
+    assert(drive_of("C:\\") == 'C');
+
+    // Remote/UNC, device, scheme, relative, drive-relative, ADS, and degenerate paths.
+    assert(sbw_path_local_drive_letter_utf8(NULL, 0u) == 0);
+    assert(drive_of("") == 0);
+    assert(drive_of("C:") == 0);
+    assert(drive_of("C:pfp.jpg") == 0);
+    assert(drive_of("1:\\pfp.jpg") == 0);
+    assert(drive_of("assets/icons/vamp.png") == 0);
+    assert(drive_of("\\\\server\\share\\pfp.jpg") == 0);
+    assert(drive_of("//server/share/pfp.jpg") == 0);
+    assert(drive_of("\\\\?\\UNC\\server\\share\\pfp.jpg") == 0);
+    assert(drive_of("\\\\.\\pipe\\pfp.jpg") == 0);
+    assert(drive_of("\\\\?\\C:") == 0);
+    assert(drive_of("shell:AppsFolder\\Foo!App") == 0);
+    assert(drive_of("https://example.com/pfp.jpg") == 0);
+    assert(drive_of("C:\\photos\\pfp.jpg:Zone.Identifier") == 0);
+    const uint8_t with_nul[] = { 'C', ':', '\\', 'a', 0u, '.', 'p', 'n', 'g' };
+    assert(sbw_path_local_drive_letter_utf8(with_nul, sizeof(with_nul)) == 0);
+
+    // Drive types: fixed, removable, ramdisk are local; unknown/no-root/remote/cdrom are not.
+    assert(sbw_drive_type_is_local(SBW_DRIVE_FIXED));
+    assert(sbw_drive_type_is_local(SBW_DRIVE_REMOVABLE));
+    assert(sbw_drive_type_is_local(SBW_DRIVE_RAMDISK));
+    assert(!sbw_drive_type_is_local(0u)); // DRIVE_UNKNOWN
+    assert(!sbw_drive_type_is_local(1u)); // DRIVE_NO_ROOT_DIR
+    assert(!sbw_drive_type_is_local(4u)); // DRIVE_REMOTE
+    assert(!sbw_drive_type_is_local(5u)); // DRIVE_CDROM
+
+    // Cloud-only / offline placeholder detection.
+    const uint32_t normal = 0x80u; // FILE_ATTRIBUTE_NORMAL
+    assert(!sbw_attrs_is_cloud_only(SBW_ATTR_INVALID));
+    assert(!sbw_attrs_is_cloud_only(normal));
+    assert(sbw_attrs_is_cloud_only(normal | SBW_ATTR_OFFLINE));
+    assert(sbw_attrs_is_cloud_only(normal | SBW_ATTR_RECALL_ON_OPEN));
+    assert(sbw_attrs_is_cloud_only(normal | SBW_ATTR_RECALL_ON_DATA_ACCESS));
+
+    // Thumbnail policy decisions.
+    assert(sbw_image_thumb_policy(false, normal, 4096u) == SBW_THUMB_SKIP);
+    assert(sbw_image_thumb_policy(true, SBW_ATTR_INVALID, 4096u) == SBW_THUMB_SKIP);
+    assert(sbw_image_thumb_policy(true, SBW_ATTR_DIRECTORY, 0u) == SBW_THUMB_SKIP);
+    assert(sbw_image_thumb_policy(true, SBW_ATTR_DIRECTORY, 4096u) == SBW_THUMB_SKIP);
+    assert(sbw_image_thumb_policy(true, normal | SBW_ATTR_OFFLINE, 4096u) == SBW_THUMB_SKIP);
+    assert(sbw_image_thumb_policy(true, normal | SBW_ATTR_RECALL_ON_OPEN, 4096u) == SBW_THUMB_SKIP);
+    assert(sbw_image_thumb_policy(true, normal | SBW_ATTR_RECALL_ON_DATA_ACCESS, 4096u) == SBW_THUMB_SKIP);
+    assert(sbw_image_thumb_policy(true, normal, 0u) == SBW_THUMB_SKIP);
+    assert(sbw_image_thumb_policy(true, normal, 1u) == SBW_THUMB_EXTRACT);
+    assert(sbw_image_thumb_policy(true, normal, SBW_ROW_THUMB_MAX_BYTES) == SBW_THUMB_EXTRACT);
+    assert(sbw_image_thumb_policy(true, normal, SBW_ROW_THUMB_MAX_BYTES + 1u) == SBW_THUMB_CACHE_ONLY);
+    assert(sbw_image_thumb_policy(true, normal, UINT64_MAX) == SBW_THUMB_CACHE_ONLY);
+}
+
 int main(void) {
     test_dirty_rect_basic_and_union();
     test_queue_lifo_dedup_and_promote();
     test_queue_bounded_evicts_oldest_and_wraps();
     test_queue_evict_hash_and_failed_set();
+    test_row_image_thumb_policy();
     printf("icons_win_core_test: ok\n");
     return 0;
 }

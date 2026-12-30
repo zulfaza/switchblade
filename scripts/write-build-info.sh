@@ -35,3 +35,12 @@ priv const SWITCHBLADE_RELEASE_TEAM: str = "5NZ4Q7NXJ4"
 priv const SWITCHBLADE_LINUX_TEAM: str = "linux"
 priv const SWITCHBLADE_WINDOWS_TEAM: str = "windows"
 BUILDINFO
+
+# Keep the embedded offline release notes in sync with changelog/*.md across all platform builds.
+if [ -f "$ROOT/tools/gen_changelog.blood" ] && [ -d "$ROOT/changelog" ]; then
+  # shellcheck source=scripts/toolchain.sh
+  . "$ROOT/scripts/toolchain.sh"
+  if { [ -x "$BLOOD" ] || [ -f "$BLOOD" ]; } && ensure_std_store; then
+    (cd "$ROOT" && "$BLOOD" run tools/gen_changelog.blood)
+  fi
+fi

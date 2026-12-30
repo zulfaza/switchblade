@@ -6,7 +6,7 @@
 
 // menu_items_parse_tsv expects top-level menu bar parents at depth 0 and their items at >= 1.
 #define MI_MENU_BAR_DEPTH 0u
-#define MI_MAX_DEPTH      4u
+#define MI_MAX_DEPTH      6u
 
 static inline unsigned mi_top_level_depth(void) {
     return MI_MENU_BAR_DEPTH;

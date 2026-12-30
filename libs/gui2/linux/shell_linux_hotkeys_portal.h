@@ -120,6 +120,7 @@ typedef struct SbHkPortal {
     uint64_t         dirty_at_ns;
     uint32_t         n_desired;
     SbHkPortalEntry  desired[SB_HK_MAX_SLOTS];
+    char             summon_trigger[256];
     SbHkPortalFireFn   on_fire;
     void              *on_fire_ctx;
     SbHkPortalStatusFn on_status;
@@ -360,14 +361,16 @@ static inline void sb_hk_portal_handle_msg(SbHkPortal *p, SbDBusMsg *msg,
                                            bool *session_bound, SbHkPortalEvents *ev) {
     const SbDBusApi *a = &p->api;
     if (sb_hk_portal_handle_lifecycle(a, msg, pend, session_path, session_bound, ev)) return;
+    if (sb_hk_portal_handle_shortcuts_changed(p, msg, pend, session_path, *session_bound)) return;
     if (pend->bind_req[0] && a->msg_is_signal(msg, SB_PORTAL_REQ_IFACE, "Response")) {
         const char *path = a->msg_get_path(msg);
         if (path && strcmp(path, pend->bind_req) == 0) {
             pend->bind_req[0] = '\0';
             uint32_t code = 2u;
-            bool summon_ok = sb_hk_portal_bind_resp_ok(a, msg, 1u, &code);
+            char trig[256] = { 0 };
+            bool summon_ok = sb_hk_portal_bind_resp_ok(a, msg, 1u, &code, trig, sizeof(trig));
             if (code != 0u) ev->bind_failed = true;
-            if (pend->bind_has_summon) sb_hk_portal_emit_status(p, pend->bind_gen, 1u, summon_ok);
+            if (pend->bind_has_summon) sb_hk_portal_emit_status_ex(p, pend->bind_gen, 1u, summon_ok, trig);
             return;
         }
     }
@@ -707,6 +710,7 @@ static inline void sb_hk_portal_sync(SbHotkeyMgr *mgr) {
         }
     }
     p->n_desired = n;
+    if (!sb_hk_portal_has_summon(p->desired, n)) p->summon_trigger[0] = '\0';
     p->gen++;
     p->dirty_at_ns = sb_hk_portal_mono_ns();
     pthread_mutex_unlock(&p->mu);

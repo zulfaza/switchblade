@@ -56,7 +56,6 @@ extern DWORD switchblade_win_effective_pid(HWND hwnd);
 
 #define MI_MAX_BYTES         (256u * 1024u)
 #define MI_MAX_ITEMS         1024u
-#define MI_MAX_DEPTH         6u
 #define MI_MAX_CHILDREN      512u
 #define MI_MAX_WALK_NODES    4096u
 #define MI_MAX_PRESS_NODES   4096u

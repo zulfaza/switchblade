@@ -172,6 +172,9 @@ priv fn summon_hotkey_settings_label(st: LauncherState) -> str {
     if !st.panel.active_hotkey_registered {
         return if st.platform.is_linux() { "Not bound" } else { "None (unavailable)" }
     }
+    if st.panel.assigned_summon_trigger.len() > 0 {
+        return st.panel.assigned_summon_trigger.clone()
+    }
     let hk = st.panel.active_summon_hotkey
     if st.platform.is_macos() && hk is SummonHotkey.Custom { .. } {
         return app_hotkey_label(st, summon_hotkey_raw_label(hk))
@@ -247,6 +250,18 @@ priv fn summon_hotkey_slug_for(hk: SummonHotkey, platform: Platform) -> str {
     if (m & MOD_SHIFT) != 0 { parts.push("shift") }
     parts.push(key_slug)
     std.text.join(parts, "+")
+}
+
+/// Live `ctl status` `summon_hotkey` value, honoring a desktop-assigned Wayland trigger when present.
+priv fn summon_hotkey_status_slug(st: LauncherState) -> str {
+    let trig = st.panel.assigned_summon_trigger
+    if st.panel.active_hotkey_registered && trig.len() > 0 {
+        if parse_summon_hotkey(trig, st.platform) is .Some(hk) && !(hk is SummonHotkey.Auto) {
+            return summon_hotkey_slug_for(hk, st.platform)
+        }
+        return trig.clone()
+    }
+    summon_hotkey_slug_for(st.panel.active_summon_hotkey, st.platform)
 }
 
 /// Portable canonical slug (`auto`, `cmd+space`, `opt+space`, `ctrl+space`, `cmd+shift+space`, `f13`)
@@ -403,6 +418,7 @@ priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: S
         if target is SummonHotkey.CmdSpace && st.platform.is_macos() { st.panel.spotlight_owns_cmd_space = false }
         st.panel.active_summon_hotkey = target
         st.panel.active_hotkey_registered = true
+        st.panel.assigned_summon_trigger = ""
         st.overrides.summon_hotkey = next
         app_sync_hotkey_cmds(mut st)
         let lbl = app_summon_hotkey_compact_label(st, target)
@@ -425,6 +441,7 @@ priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: S
         if !host_register_summon_hotkey(host, next_kc.to_u64(), next_mods) {
             let restored = prev_reg && host_register_summon_hotkey(host, prev_kc.to_u64(), prev_mods)
             st.panel.active_hotkey_registered = restored
+            if !restored { st.panel.assigned_summon_trigger = "" }
             if st.platform.is_linux() {
                 return .Err(if restored {
                     "$next_lbl is unavailable — staying on $prev_lbl"
@@ -436,6 +453,7 @@ priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: S
         }
         st.panel.active_summon_hotkey = target
         st.panel.active_hotkey_registered = true
+        st.panel.assigned_summon_trigger = ""
         st.overrides.summon_hotkey = next
         app_sync_hotkey_cmds(mut st)
         return .Ok(if next is SummonHotkey.Auto { "Summon hotkey reset to $next_lbl" } else { "Summon hotkey set to $next_lbl" })
@@ -468,10 +486,26 @@ priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: S
     .Err(if restored { "$next_lbl is held by another app — staying on $prev_lbl" } else { "$next_lbl is unavailable — no summon shortcut active" })
 }
 
-/// Apply an async host confirmation or refusal for the summon hotkey (e.g. Wayland GlobalShortcuts portal).
-priv fn app_on_summon_hotkey_status(mut st: LauncherState, bound: bool) {
-    if st.panel.active_hotkey_registered == bound { return () }
+/// Apply an async host confirmation, reassignment, or refusal for the summon hotkey
+/// (e.g. Wayland GlobalShortcuts portal `BindShortcuts` response or `ShortcutsChanged`).
+priv fn app_on_summon_hotkey_status(mut st: LauncherState, bound: bool, trigger: str) {
+    let next_trig = if bound { std.text.trim(trigger) } else { "" }
+    let next_hk = if next_trig.len() > 0 {
+        match parse_summon_hotkey(next_trig, st.platform) {
+            .Some(hk) => if hk is SummonHotkey.Auto { st.panel.active_summon_hotkey } else { hk }
+            .None => st.panel.active_summon_hotkey
+        }
+    } else {
+        st.panel.active_summon_hotkey
+    }
+    if st.panel.active_hotkey_registered == bound
+        && st.panel.assigned_summon_trigger == next_trig
+        && st.panel.active_summon_hotkey == next_hk {
+        return ()
+    }
     st.panel.active_hotkey_registered = bound
+    st.panel.assigned_summon_trigger = next_trig
+    st.panel.active_summon_hotkey = next_hk
     app_sync_hotkey_cmds(mut st)
     st.dirty = true
 }
@@ -480,6 +514,7 @@ priv fn app_on_summon_hotkey_status(mut st: LauncherState, bound: bool) {
 priv fn app_rollback_summon_hotkey(mut st: LauncherState, host: HostHandle, prev_pref: SummonHotkey, prev_active: SummonHotkey, prev_reg: bool, prev_sp: bool) needs { AppServices } {
     st.overrides.summon_hotkey = prev_pref
     st.panel.active_summon_hotkey = prev_active
+    st.panel.assigned_summon_trigger = ""
     st.panel.spotlight_owns_cmd_space = prev_sp
     if st.is_live() {
         host_unregister_summon_hotkey(host)
@@ -505,7 +540,7 @@ priv fn app_open_summon_recorder(mut st: LauncherState, host: HostHandle) needs 
     app_open_actions(mut st, host)
     if !st.overlay.actions.open { ActionsMenuState.open_with(mut st.overlay.actions, []) }
     st.overlay.actions.rec = HotkeyRecorderState.for_item(HotkeyRecorderTarget { key: SUMMON_RECORDER_KEY, title: SUMMON_HOTKEY_TITLE, existing: existing.clone(), icon_path: "", symbol: "command.square" })
-    st.overlay.actions.rec.existing = app_hotkey_label(st, existing)
+    st.overlay.actions.rec.existing = if st.panel.active_hotkey_registered && st.panel.assigned_summon_trigger.len() > 0 { st.panel.assigned_summon_trigger.clone() } else { app_hotkey_label(st, existing) }
     st.overlay.actions.rec.summon_can_reset = !(st.overrides.summon_hotkey is SummonHotkey.Auto)
     app_suspend_custom_hotkeys(host)
     host_hotkey_recorder(host, true)

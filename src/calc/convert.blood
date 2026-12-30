@@ -162,7 +162,8 @@ priv fn conv_lookup_with(word: str, rates: RateTable) -> Option<ConvUnit> {
     conv_match_extra_fiat(word, rates)
 }
 
-/// Read the leading number: optional sign, "," thousands separators, and a decimal part.
+/// Read a signed decimal literal using the shared calculator scanner (supports `.` and unambiguous
+/// `,` decimals, `,` thousands separators, and dot-grouped `1.234,56`).
 priv fn conv_parse_number(s: str, at: u64) -> Option<ConvNumber> {
     let i: u64 = at
     let negative: bool = false
@@ -172,39 +173,11 @@ priv fn conv_parse_number(s: str, at: u64) -> Option<ConvNumber> {
     } else if i < s.len() && s.byte(i) == '+' {
         i = i + 1
     }
-    let whole: f64 = 0.0
-    let digits: u64 = 0
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        if std.text.is_ascii_digit(b) {
-            whole = whole * 10.0 + (b - '0').to_f64()
-            digits = digits + 1
-            i = i + 1
-        } else if b == ',' && digits > 0 && i + 3 < s.len()
-            && std.text.is_ascii_digit(s.byte(i + 1)) && std.text.is_ascii_digit(s.byte(i + 2)) && std.text.is_ascii_digit(s.byte(i + 3))
-            && (i + 4 >= s.len() || !std.text.is_ascii_digit(s.byte(i + 4))) {
-            i = i + 1
-        } else {
-            break ()
-        }
-    }
-    if i < s.len() && s.byte(i) == '.' {
-        i = i + 1
-        let frac: f64 = 0.0
-        let scale: f64 = 1.0
-        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
-            frac = frac * 10.0 + (s.byte(i) - '0').to_f64()
-            scale = scale * 10.0
-            digits = digits + 1
-            i = i + 1
-        }
-        whole = whole + frac / scale
-    }
-    if digits == 0 {
-        return Option<ConvNumber>.None
-    }
-    let value: f64 = if negative { -whole } else { whole }
-    Option<ConvNumber>.Some(ConvNumber { value, end: i })
+    let span = calc_scan_decimal(s, i, false, true) ?? return .None
+    let mag = calc_parse_span(s, i, span, 0) ?? return .None
+    if !is_finite_f64(mag) { return .None }
+    let value: f64 = if negative { -mag } else { mag }
+    .Some(ConvNumber { value, end: span.end })
 }
 
 priv fn conv_parse_token(s: str, at: u64) -> Option<ConvToken> {
@@ -448,7 +421,7 @@ priv fn conv_parse_query(raw: str, lower: str, rates: RateTable, default_currenc
         let from_unit = conv_match_with(code, rates) ?? return Option<ConvQuery>.None
         return conv_tail_query(raw, lower, num, from_unit, skip_spaces(lower, num.end), rates, default_currency, false)
     }
-    if conv_parse_shorthand_money(raw, lower, rates) is .Some((num, from_unit, after, need_explicit)) {
+    if conv_parse_shorthand_money(raw, lower, 0, rates) is .Some((num, from_unit, after, need_explicit)) {
         return conv_tail_query(raw, lower, num, from_unit, after, rates, default_currency, need_explicit)
     }
     let num = conv_parse_number(lower, 0) ?? return Option<ConvQuery>.None
@@ -561,11 +534,11 @@ priv fn conv_money_precise(v: f64) -> str {
     if sub == "0" { fmt_sci(v, 3) } else { sub }
 }
 
-/// Whether `query` at `lead` can start a conversion: a digit, sign, decimal point, or currency symbol.
+/// Whether `query` at `lead` can start a conversion: a digit, sign, decimal point, `(`, or currency symbol.
 @budget(max_heap_allocs: 0)
 priv fn conv_number_start(query: str, lead: u64) -> bool {
     let b = query.byte(lead)
-    std.text.is_ascii_digit(b) || b == '-' || b == '+' || b == '.'
+    std.text.is_ascii_digit(b) || b == '-' || b == '+' || b == '.' || b == '('
         || conv_currency_symbol_at(query, lead) is .Some
 }
 
@@ -644,7 +617,10 @@ priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str)
     if conv_parse_feet_inches(text, lower, rates, default_currency) is .Some(fi) {
         return Option<ConvertAnswer>.Some(fi)
     }
-    let parts = conv_parse_query(text, lower, rates, default_currency) ?? return Option<ConvertAnswer>.None
+    let (parts, exact_lit) = match conv_parse_query(text, lower, rates, default_currency) {
+        .Some(q) => (q, true)
+        .None => (conv_parse_expr_query(text, lower, rates) ?? return .None, false)
+    }
     let result: f64 = if parts.from.kind is ConvKind.Temp && parts.to.kind is ConvKind.Temp {
         conv_temp(parts.value, parts.from.label, parts.to.label)
     } else if parts.from.kind is ConvKind.Fuel {
@@ -699,7 +675,7 @@ priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str)
         let crypto_title: str = "${conv_group_thousands(crypto_copy)} $to_code"
         return Option<ConvertAnswer>.Some(ConvertAnswer { title: crypto_title, subtitle, copy_text: crypto_copy, category, note })
     }
-    let copy_text: str = conv_exact_pow10(lower, parts.from, parts.to) ?? conv_format(result)
+    let copy_text: str = if exact_lit { conv_exact_pow10(lower, parts.from, parts.to) ?? conv_format(result) } else { conv_format(result) }
     let title: str = "$copy_text ${parts.to.label}"
     let subtitle: str = "${conv_format(parts.value)} ${parts.from.label}"
     let note: str = if parts.implicit && parts.from.label == "B" { conv_bytes_note(parts.value, parts.to.label) } else { "" }
@@ -721,7 +697,10 @@ priv fn eval_convert_crypto_status(query: str, rates: RateTable, loading: bool, 
     let text: str = std.text.trim(query)
     let lower: str = std.text.lower(text)
     let probe = RateTable { fiat_usd_per: rates.fiat_usd_per, extra_fiat: rates.extra_fiat.clone(), crypto_usd_per: [1.0; 14] }
-    let parts = conv_parse_query(text, lower, probe, default_currency) ?? return .None
+    let parts = match conv_parse_query(text, lower, probe, default_currency) {
+        .Some(q) => q
+        .None => conv_parse_expr_query(text, lower, probe) ?? return .None
+    }
     let missing = match conv_missing_crypto_index(parts.from, rates) {
         .Some(i) => i
         .None => conv_missing_crypto_index(parts.to, rates) ?? return .None

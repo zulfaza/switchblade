@@ -754,6 +754,12 @@ uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled) {
     return 1uLL;
 }
 
+uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || s->kind != GUI2_LINUX_SURFACE_WAYLAND || !s->hk) return 0uLL;
+    return sb_hk_portal_read_summon_trigger(s->hk, buf, cap);
+}
+
 static void destroy_shell(LinuxShell *s) {
     // Join the portal thread and release X11 grabs before closing wake_w, display, or inbox_mu.
     shutdown_hotkeys(s);

@@ -42,6 +42,8 @@ typedef struct {
     uint32_t        create_code;
     uint32_t        bind_code;
     bool            bind_empty_shortcuts;
+    bool            bind_omit_trigger;
+    char            bind_trigger[128];
     int             create_calls;
     int             bind_calls;
     int             close_calls;
@@ -81,7 +83,8 @@ static void sleep_ms(int ms) {
     nanosleep(&ts, NULL);
 }
 
-static void send_bind_response(DBusConnection *c, const char *req_p, uint32_t code, bool empty_list) {
+static void send_bind_response(DBusConnection *c, const char *req_p, uint32_t code, bool empty_list,
+                               bool omit_trigger, const char *trigger) {
     DBusMessage *sig = dbus_message_new_signal(req_p, SB_PORTAL_REQ_IFACE, "Response");
     assert(sig != NULL);
     DBusMessageIter it, dict, ent, var, arr, st, sdict, sent, svar;
@@ -96,16 +99,18 @@ static void send_bind_response(DBusConnection *c, const char *req_p, uint32_t co
         dbus_message_iter_open_container(&ent, DBUS_TYPE_VARIANT, "a(sa{sv})", &var);
         dbus_message_iter_open_container(&var, DBUS_TYPE_ARRAY, "(sa{sv})", &arr);
         if (!empty_list) {
-            const char *sid = "sb-1", *tk = "trigger_description", *tv = "CTRL+space";
+            const char *sid = "sb-1", *tk = "trigger_description", *tv = trigger ? trigger : "";
             dbus_message_iter_open_container(&arr, DBUS_TYPE_STRUCT, NULL, &st);
             dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &sid);
             dbus_message_iter_open_container(&st, DBUS_TYPE_ARRAY, "{sv}", &sdict);
-            dbus_message_iter_open_container(&sdict, DBUS_TYPE_DICT_ENTRY, NULL, &sent);
-            dbus_message_iter_append_basic(&sent, DBUS_TYPE_STRING, &tk);
-            dbus_message_iter_open_container(&sent, DBUS_TYPE_VARIANT, "s", &svar);
-            dbus_message_iter_append_basic(&svar, DBUS_TYPE_STRING, &tv);
-            dbus_message_iter_close_container(&sent, &svar);
-            dbus_message_iter_close_container(&sdict, &sent);
+            if (!omit_trigger) {
+                dbus_message_iter_open_container(&sdict, DBUS_TYPE_DICT_ENTRY, NULL, &sent);
+                dbus_message_iter_append_basic(&sent, DBUS_TYPE_STRING, &tk);
+                dbus_message_iter_open_container(&sent, DBUS_TYPE_VARIANT, "s", &svar);
+                dbus_message_iter_append_basic(&svar, DBUS_TYPE_STRING, &tv);
+                dbus_message_iter_close_container(&sent, &svar);
+                dbus_message_iter_close_container(&sdict, &sent);
+            }
             dbus_message_iter_close_container(&st, &sdict);
             dbus_message_iter_close_container(&arr, &st);
         }
@@ -247,13 +252,16 @@ static void *portal_thread(void *arg) {
                 pthread_mutex_lock(&pm->mu);
                 uint32_t bc = pm->bind_code;
                 bool empty = pm->bind_empty_shortcuts;
+                bool omit_trig = pm->bind_omit_trigger;
+                char trig[128];
+                snprintf(trig, sizeof(trig), "%s", pm->bind_trigger);
                 pm->bind_calls++;
                 pm->last_bound_count = n_bound;
                 snprintf(pm->last_session, sizeof(pm->last_session), "%s", ses_p);
                 pthread_cond_broadcast(&pm->cv);
                 pthread_mutex_unlock(&pm->mu);
 
-                send_bind_response(c, req_p, bc, empty);
+                send_bind_response(c, req_p, bc, empty, omit_trig, trig);
             } else if (dbus_message_is_method_call(m, SB_PORTAL_SES_IFACE, "Close")) {
                 pthread_mutex_lock(&pm->mu);
                 pm->close_calls++;
@@ -313,6 +321,7 @@ static void start_mock(PortalMock *pm, int inst_id, bool allow_replace,
     pm->allow_replace = allow_replace;
     pm->create_code = create_code;
     pm->bind_code = bind_code;
+    snprintf(pm->bind_trigger, sizeof(pm->bind_trigger), "CTRL+space");
     pm->hold_create_resp = hold_create;
     assert(pthread_create(&pm->th, NULL, portal_thread, pm) == 0);
     assert(wait_mock(pm, 0, 0, 0, 2000));
@@ -336,10 +345,11 @@ static void test_stale_gen_suppressed(void) {
     p.gen = 3u;
     p.on_status = on_status;
     p.on_status_ctx = &cl;
-    sb_hk_portal_emit_status(&p, 2u, 1u, false);
-    assert(cl.n_evs == 0u);
+    snprintf(p.summon_trigger, sizeof(p.summon_trigger), "Meta+K");
+    sb_hk_portal_emit_status_ex(&p, 2u, 1u, true, "Alt+X");
+    assert(cl.n_evs == 0u && strcmp(p.summon_trigger, "Meta+K") == 0);
     sb_hk_portal_emit_status(&p, 3u, 1u, false);
-    assert(cl.n_evs == 1u && cl.evs[0].id == 1u && !cl.evs[0].bound);
+    assert(cl.n_evs == 1u && cl.evs[0].id == 1u && !cl.evs[0].bound && p.summon_trigger[0] == '\0');
     pthread_mutex_destroy(&p.mu);
     pthread_cond_destroy(&cl.cv);
     pthread_mutex_destroy(&cl.mu);
@@ -532,11 +542,144 @@ static void test_portal_restart_and_session_closed(void) {
     pthread_mutex_destroy(&cl.mu);
 }
 
+static void emit_shortcuts_changed(DBusConnection *c, const char *session,
+                                   const char *sid, const char *trigger, bool include_trigger) {
+    DBusMessage *sig = dbus_message_new_signal(SB_PORTAL_OBJ_PATH, SB_PORTAL_GS_IFACE, "ShortcutsChanged");
+    assert(sig != NULL);
+    DBusMessageIter it, arr, st, sdict, sent, svar;
+    dbus_message_iter_init_append(sig, &it);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &session);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "(sa{sv})", &arr);
+    dbus_message_iter_open_container(&arr, DBUS_TYPE_STRUCT, NULL, &st);
+    dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &sid);
+    dbus_message_iter_open_container(&st, DBUS_TYPE_ARRAY, "{sv}", &sdict);
+    if (include_trigger) {
+        const char *tk = "trigger_description";
+        dbus_message_iter_open_container(&sdict, DBUS_TYPE_DICT_ENTRY, NULL, &sent);
+        dbus_message_iter_append_basic(&sent, DBUS_TYPE_STRING, &tk);
+        dbus_message_iter_open_container(&sent, DBUS_TYPE_VARIANT, "s", &svar);
+        dbus_message_iter_append_basic(&svar, DBUS_TYPE_STRING, &trigger);
+        dbus_message_iter_close_container(&sent, &svar);
+        dbus_message_iter_close_container(&sdict, &sent);
+    }
+    dbus_message_iter_close_container(&st, &sdict);
+    dbus_message_iter_close_container(&arr, &st);
+    dbus_message_iter_close_container(&it, &arr);
+    dbus_connection_send(c, sig, NULL);
+    dbus_connection_flush(c);
+    dbus_message_unref(sig);
+}
+
+static void assert_trigger_eq(SbHotkeyMgr *mgr, const char *want) {
+    uint8_t buf[256] = { 0 };
+    uint64_t n = sb_hk_portal_read_summon_trigger(mgr, buf, sizeof(buf) - 1u);
+    buf[n] = '\0';
+    assert(n == strlen(want) && strcmp((const char *)buf, want) == 0);
+}
+
+static void test_assigned_trigger_and_shortcuts_changed(void) {
+    DBusError err;
+    dbus_error_init(&err);
+    DBusConnection *sender = dbus_bus_get_private(DBUS_BUS_SESSION, &err);
+    assert(sender && !dbus_error_is_set(&err));
+    dbus_connection_set_exit_on_disconnect(sender, FALSE);
+
+    ClientLog cl = { 0 };
+    pthread_mutex_init(&cl.mu, NULL);
+    pthread_cond_init(&cl.cv, NULL);
+    PortalMock pm;
+    start_mock(&pm, 90, false, 0u, 0u, false);
+    pthread_mutex_lock(&pm.mu);
+    snprintf(pm.bind_trigger, sizeof(pm.bind_trigger), "Meta+K");
+    pthread_mutex_unlock(&pm.mu);
+
+    SbHotkeyMgr mgr = { 0 };
+    // 1. User picks Meta+K in the portal dialog instead of requested Alt+Space.
+    assert(sb_hk_portal_register_ex(&mgr, NULL, NULL, NULL, on_status, &cl, 1u, 49u, UI_MOD_OPT));
+    assert(wait_status(&cl, 1u, 2000) && cl.evs[0].bound);
+    assert_trigger_eq(&mgr, "Meta+K");
+
+    char ses[256];
+    pthread_mutex_lock(&pm.mu);
+    snprintf(ses, sizeof(ses), "%s", pm.last_session);
+    pthread_mutex_unlock(&pm.mu);
+
+    // 2. Unrelated session and unrelated shortcut id are ignored.
+    emit_shortcuts_changed(sender, "/org/freedesktop/portal/desktop/session/other/1", "sb-1", "Alt+X", true);
+    emit_shortcuts_changed(sender, ses, "sb-100", "", true);
+    sleep_ms(50);
+    assert(cl.n_evs == 1u);
+    assert_trigger_eq(&mgr, "Meta+K");
+
+    // 3. ShortcutsChanged reassigns sb-1 (trimmed).
+    emit_shortcuts_changed(sender, ses, "sb-1", "  Ctrl+Alt+K \n", true);
+    assert(wait_status(&cl, 2u, 2000) && cl.evs[1].bound);
+    assert_trigger_eq(&mgr, "Ctrl+Alt+K");
+
+    // 4. ShortcutsChanged clears sb-1 -> unbound and empty trigger.
+    emit_shortcuts_changed(sender, ses, "sb-1", "", true);
+    assert(wait_status(&cl, 3u, 2000) && !cl.evs[2].bound);
+    assert_trigger_eq(&mgr, "");
+
+    // 5. ShortcutsChanged restores Alt+Space on the same open session.
+    emit_shortcuts_changed(sender, ses, "sb-1", "Alt+Space", true);
+    assert(wait_status(&cl, 4u, 2000) && cl.evs[3].bound);
+    assert_trigger_eq(&mgr, "Alt+Space");
+
+    // 6. Client requests Ctrl+Space, portal keeps stored Alt+Space.
+    pthread_mutex_lock(&pm.mu);
+    snprintf(pm.bind_trigger, sizeof(pm.bind_trigger), "Alt+Space");
+    pthread_mutex_unlock(&pm.mu);
+    assert(sb_hk_portal_register_ex(&mgr, NULL, NULL, NULL, on_status, &cl, 1u, 49u, UI_MOD_CMD));
+    assert(wait_status(&cl, 5u, 2000) && cl.evs[4].bound);
+    assert_trigger_eq(&mgr, "Alt+Space");
+
+    // 7. BindShortcuts returns code 0 with empty trigger_description -> unbound, session stays open.
+    pthread_mutex_lock(&pm.mu);
+    pm.bind_trigger[0] = '\0';
+    pthread_mutex_unlock(&pm.mu);
+    assert(sb_hk_portal_register_ex(&mgr, NULL, NULL, NULL, on_status, &cl, 1u, 49u, UI_MOD_OPT));
+    assert(wait_status(&cl, 6u, 2000) && !cl.evs[5].bound);
+    assert_trigger_eq(&mgr, "");
+    pthread_mutex_lock(&pm.mu);
+    snprintf(ses, sizeof(ses), "%s", pm.last_session);
+    pthread_mutex_unlock(&pm.mu);
+    emit_shortcuts_changed(sender, ses, "sb-1", "Meta+K", true);
+    assert(wait_status(&cl, 7u, 2000) && cl.evs[6].bound);
+    assert_trigger_eq(&mgr, "Meta+K");
+
+    // 8. BindShortcuts omits trigger_description -> bound with empty override.
+    pthread_mutex_lock(&pm.mu);
+    pm.bind_omit_trigger = true;
+    pthread_mutex_unlock(&pm.mu);
+    assert(sb_hk_portal_register_ex(&mgr, NULL, NULL, NULL, on_status, &cl, 1u, 49u, UI_MOD_OPT));
+    assert(wait_status(&cl, 8u, 2000) && cl.evs[7].bound);
+    assert_trigger_eq(&mgr, "");
+
+    // 9. Unregister clears any stored trigger.
+    pthread_mutex_lock(&pm.mu);
+    pm.bind_omit_trigger = false;
+    snprintf(pm.bind_trigger, sizeof(pm.bind_trigger), "Meta+K");
+    pthread_mutex_unlock(&pm.mu);
+    assert(sb_hk_portal_register_ex(&mgr, NULL, NULL, NULL, on_status, &cl, 1u, 49u, UI_MOD_CMD));
+    assert(wait_status(&cl, 9u, 2000) && cl.evs[8].bound);
+    assert_trigger_eq(&mgr, "Meta+K");
+    assert(sb_hk_portal_unregister(&mgr, 1u));
+    assert_trigger_eq(&mgr, "");
+
+    sb_hk_portal_destroy(mgr.portal);
+    stop_mock(&pm);
+    dbus_connection_close(sender);
+    dbus_connection_unref(sender);
+    pthread_cond_destroy(&cl.cv);
+    pthread_mutex_destroy(&cl.mu);
+}
 int main(void) {
     test_stale_gen_suppressed();
     dbus_threads_init_default();
     test_bind_responses();
     test_portal_restart_and_session_closed();
+    test_assigned_trigger_and_shortcuts_changed();
     printf("hotkeys_portal_linux_test: PASS\n");
     return 0;
 }

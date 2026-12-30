@@ -75,6 +75,15 @@
 #define SIIGBF_ICONBACKGROUND 0x00000080
 #endif
 
+_Static_assert(SBW_ATTR_INVALID == INVALID_FILE_ATTRIBUTES, "SBW_ATTR_INVALID mismatch");
+_Static_assert(SBW_ATTR_DIRECTORY == FILE_ATTRIBUTE_DIRECTORY, "SBW_ATTR_DIRECTORY mismatch");
+_Static_assert(SBW_ATTR_OFFLINE == FILE_ATTRIBUTE_OFFLINE, "SBW_ATTR_OFFLINE mismatch");
+_Static_assert(SBW_ATTR_RECALL_ON_OPEN == FILE_ATTRIBUTE_RECALL_ON_OPEN, "SBW_ATTR_RECALL_ON_OPEN mismatch");
+_Static_assert(SBW_ATTR_RECALL_ON_DATA_ACCESS == FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, "SBW_ATTR_RECALL_ON_DATA_ACCESS mismatch");
+_Static_assert(SBW_DRIVE_REMOVABLE == DRIVE_REMOVABLE, "SBW_DRIVE_REMOVABLE mismatch");
+_Static_assert(SBW_DRIVE_FIXED == DRIVE_FIXED, "SBW_DRIVE_FIXED mismatch");
+_Static_assert(SBW_DRIVE_RAMDISK == DRIVE_RAMDISK, "SBW_DRIVE_RAMDISK mismatch");
+
 // ----------------------------------------------------------------------------
 // UTF-8 <-> UTF-16
 // ----------------------------------------------------------------------------
@@ -156,9 +165,7 @@ static bool sbw_ends_ci(const wchar_t *s, const wchar_t *suffix) {
 }
 
 static bool sbw_is_cloud_only_attrs(DWORD attrs) {
-    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
-    return (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS |
-                     FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0u;
+    return sbw_attrs_is_cloud_only((uint32_t)attrs);
 }
 
 static bool sbw_is_cloud_only_wide(const wchar_t *path) {
@@ -714,14 +721,14 @@ static void sbw_add_subtle_plate(uint8_t *rgba, uint32_t w, uint32_t h) {
 }
 
 static bool sbw_shell_image_wide_ex(const wchar_t *parse, bool icon_only, bool thumb_only,
-                                    uint32_t want_w, uint32_t want_h,
+                                    bool cache_only, uint32_t want_w, uint32_t want_h,
                                     uint8_t **out, uint32_t *ow, uint32_t *oh) {
     SbwCom com = sbw_com_enter();
     IShellItemImageFactory *fac = NULL;
     HBITMAP hbm = NULL;
     bool ok = false;
     bool cloud = sbw_is_cloud_only_wide(parse);
-    SIIGBF extra = cloud ? SIIGBF_INCACHEONLY : 0;
+    SIIGBF extra = (cache_only || cloud) ? SIIGBF_INCACHEONLY : 0;
     HRESULT hr = SHCreateItemFromParsingName(parse, NULL, &IID_IShellItemImageFactory, (void **)&fac);
     if (FAILED(hr) || !fac) { sbw_com_leave(com); return false; }
     uint32_t cap = icon_only ? SBW_MAX_ICON_PX : 2048u;
@@ -771,7 +778,7 @@ static bool sbw_shell_image_wide_ex(const wchar_t *parse, bool icon_only, bool t
 
 static bool sbw_shell_image_wide(const wchar_t *parse, bool icon_only, uint32_t want_w, uint32_t want_h,
                                  uint8_t **out, uint32_t *ow, uint32_t *oh) {
-    return sbw_shell_image_wide_ex(parse, icon_only, false, want_w, want_h, out, ow, oh);
+    return sbw_shell_image_wide_ex(parse, icon_only, false, false, want_w, want_h, out, ow, oh);
 }
 
 // ----------------------------------------------------------------------------
@@ -1359,6 +1366,57 @@ static bool sbw_icon_fallback_rgba(const uint8_t *spec, uint64_t spec_len, const
     return true;
 }
 
+// Extracts a row-sized thumbnail for a local, hydrated image file without touching
+// remote/UNC shares, hydrating cloud-only placeholders, or decoding huge files.
+// Sets *out_avoid_io when callers should fall back straight to the extension's
+// association icon (SHGFI_USEFILEATTRIBUTES) without touching the path again.
+static bool sbw_extract_row_image_thumb(const uint8_t *spec, uint64_t spec_len,
+                                        const wchar_t *w, uint32_t fw, uint32_t fh,
+                                        uint8_t **out, uint32_t *ow, uint32_t *oh,
+                                        bool *out_avoid_io) {
+    *out_avoid_io = false;
+    char drive = sbw_path_local_drive_letter_utf8(spec, (size_t)spec_len);
+    bool is_local = false;
+    if (drive != 0) {
+        wchar_t root[4] = { (wchar_t)drive, L':', L'\\', 0 };
+        is_local = sbw_drive_type_is_local((uint32_t)GetDriveTypeW(root));
+    }
+    if (!is_local) {
+        *out_avoid_io = true;
+        return false;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    memset(&fad, 0, sizeof(fad));
+    uint32_t attrs = SBW_ATTR_INVALID;
+    uint64_t file_size = 0u;
+    if (GetFileAttributesExW(w, GetFileExInfoStandard, &fad)) {
+        attrs = (uint32_t)fad.dwFileAttributes;
+        file_size = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+    }
+    SbwThumbPolicy pol = sbw_image_thumb_policy(true, attrs, file_size);
+    if (pol == SBW_THUMB_SKIP) {
+        if (sbw_attrs_is_cloud_only(attrs)) *out_avoid_io = true;
+        return false;
+    }
+    // Prefer Explorer's disk thumbnail cache first so already-cached photos avoid a full decode.
+    // Skip the cache probe for .ico so WIC picks the crispest embedded icon frame.
+    bool is_ico = sbw_ends_ci(w, L".ico");
+    if (!is_ico && sbw_shell_image_wide_ex(w, false, true, true, fw, fh, out, ow, oh) && *out) {
+        return true;
+    }
+    if (pol == SBW_THUMB_CACHE_ONLY) return false;
+
+    uint32_t fmx = fw > fh ? fw : fh;
+    uint32_t limit = fmx < 256u ? 256u : (fmx > 2048u ? 2048u : fmx);
+    uint8_t *src = sbw_wic_decode_wide(w, limit, ow, oh);
+    if (src) {
+        *out = src;
+        return true;
+    }
+    // Fall back to a registered shell thumbnail provider (e.g. HEIC/AVIF/JXL extensions).
+    return sbw_shell_image_wide_ex(w, false, true, false, fw, fh, out, ow, oh) && *out != NULL;
+}
+
 // Extracts an icon/thumbnail at its best native size (without a redundant pre-blit) so callers
 // such as the icon atlas can downsample and apply SBW_FIT_APP_ICON in a single pass.
 static bool sbw_extract_icon_raw(const uint8_t *spec, uint64_t spec_len,
@@ -1404,19 +1462,24 @@ static bool sbw_extract_icon_raw(const uint8_t *spec, uint64_t spec_len,
         return true;
     }
 
-    if (sbw_wide_is_image(w) &&
-        (!icon_only || GetFileAttributesW(w) != INVALID_FILE_ATTRIBUTES) &&
-        !sbw_is_cloud_only_wide(w)) {
-        uint32_t limit = 0u;
-        if (want_w && want_h) {
-            limit = fmx * 2u;
-            if (limit < 256u) limit = 256u;
-            if (limit > 2048u) limit = 2048u;
-        }
-        src = sbw_wic_decode_wide(w, limit, &sw, &sh);
-        ok = src != NULL;
-    }
     bool skip_shell = false;
+    bool avoid_io = false;
+    if (sbw_wide_is_image(w)) {
+        if (icon_only) {
+            ok = sbw_extract_row_image_thumb(spec, spec_len, w, fw, fh, &src, &sw, &sh, &avoid_io);
+            if (!ok) src = NULL;
+            if (avoid_io) skip_shell = true;
+        } else if (!sbw_is_cloud_only_wide(w)) {
+            uint32_t limit = 0u;
+            if (want_w && want_h) {
+                limit = fmx * 2u;
+                if (limit < 256u) limit = 256u;
+                if (limit > 2048u) limit = 2048u;
+            }
+            src = sbw_wic_decode_wide(w, limit, &sw, &sh);
+            ok = src != NULL;
+        }
+    }
     if (!src && icon_only && sbw_ends_ci(w, L".url")) {
         ok = sbw_url_icon_wide(w, fmx, &src, &sw, &sh, &skip_shell);
     }
@@ -1431,7 +1494,11 @@ static bool sbw_extract_icon_raw(const uint8_t *spec, uint64_t spec_len,
     if (!src && icon_only && sbw_ends_ci(w, L".lnk")) {
         ok = sbw_lnk_icon_wide(w, fmx, &src, &sw, &sh);
     }
-    if (!src) {
+    if (!src && avoid_io) {
+        ok = sbw_shell_assoc_wide(w, fw, fh, &src, &sw, &sh);
+        if (!ok || !src) ok = sbw_stock_icon_rgba(SIID_DOCNOASSOC, fw, fh, &src, &sw, &sh);
+    }
+    if (!src && !avoid_io) {
         ok = sbw_icon_fallback_rgba(spec, spec_len, w, fw, fh, &src, &sw, &sh);
     }
     free(w);
@@ -1716,7 +1783,7 @@ static bool sbw_decode_thumb(uint64_t kind, const uint8_t *spec, uint32_t spec_l
         if (want < 128u) want = 128u;
         // For image files, keep SIIGBF_THUMBNAILONLY so an undecodable/empty file (e.g. a failed
         // link-preview OG download) never renders as a stretched generic Photos association icon.
-        if (!sbw_missing_app_bundle(w)) (void)sbw_shell_image_wide_ex(w, false, is_img, want, want, &src, &sw, &sh);
+        if (!sbw_missing_app_bundle(w)) (void)sbw_shell_image_wide_ex(w, false, is_img, false, want, want, &src, &sw, &sh);
         if (!src && !is_img) (void)sbw_icon_fallback_rgba(spec, spec_len, w, want, want, &src, &sw, &sh);
     }
     free(w);
@@ -2224,7 +2291,7 @@ static bool sbw_render_icon_kind(uint8_t kind, uint8_t weight, const uint8_t *st
             if (GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES) { free(w); return false; }
             src = sbw_wic_decode_wide(w, limit, &sw, &sh);
         }
-        if (!src) (void)sbw_shell_image_wide_ex(w, false, is_img, pw, ph, &src, &sw, &sh);
+        if (!src) (void)sbw_shell_image_wide_ex(w, false, is_img, false, pw, ph, &src, &sw, &sh);
         if (!src && !is_img) (void)sbw_icon_fallback_rgba(str, slen, w, pw, ph, &src, &sw, &sh);
         free(w);
         if (!src) return false;

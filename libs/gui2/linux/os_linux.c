@@ -693,7 +693,6 @@ uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
     if (n <= 0) return 0;
     return (uint64_t)n < c ? (uint64_t)n : c - 1u;
 }
-
 uint64_t switchblade_mac_number_region(uint8_t *b, uint64_t c) { (void)b; (void)c; return 0; }
 
 // ============================================================================
@@ -738,6 +737,7 @@ uint64_t switchblade_mac_ai_paste_back(uint64_t h, const uint8_t *t, uint64_t tl
 uint64_t switchblade_mac_emoji_semantic_init(uint64_t h, const uint8_t *t, uint64_t tl) { (void)h;(void)t;(void)tl; return 0; }
 uint64_t switchblade_mac_emoji_semantic_query(const uint8_t *q, uint64_t ql, uint8_t *o, uint64_t oc) { (void)q;(void)ql;(void)o;(void)oc; return 0; }
 uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled);
+uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_set_summon_keys(uint64_t h, uint64_t k, uint64_t m) { (void)h;(void)k;(void)m; return 0; }
 uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t h, uint64_t e) { (void)h;(void)e; return 0; }
 uint64_t switchblade_mac_windows_request(uint64_t h, uint64_t scan) { (void)h; (void)scan; return 0; }

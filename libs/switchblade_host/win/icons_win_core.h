@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -306,4 +307,77 @@ static inline void sbw_icon_failed_clear(SbwIconFailedSet *s) {
     if (!s) return;
     s->count = 0u;
     s->next = 0u;
+}
+
+// ----------------------------------------------------------------------------
+// Row image-thumbnail eligibility policy (no OS headers)
+// ----------------------------------------------------------------------------
+
+// Skip full-file decode above 32 MiB for row-sized icons (shell cache only).
+#define SBW_ROW_THUMB_MAX_BYTES (32uLL * 1024uLL * 1024uLL)
+
+#define SBW_ATTR_INVALID               0xFFFFFFFFu
+#define SBW_ATTR_DIRECTORY             0x00000010u
+#define SBW_ATTR_OFFLINE               0x00001000u
+#define SBW_ATTR_RECALL_ON_OPEN        0x00040000u
+#define SBW_ATTR_RECALL_ON_DATA_ACCESS 0x00400000u
+
+#define SBW_DRIVE_REMOVABLE 2u
+#define SBW_DRIVE_FIXED     3u
+#define SBW_DRIVE_RAMDISK   6u
+
+typedef enum SbwThumbPolicy {
+    SBW_THUMB_SKIP       = 0, // fall back to normal file icon without reading file
+    SBW_THUMB_CACHE_ONLY = 1, // try SIIGBF_INCACHEONLY only (e.g. huge local file)
+    SBW_THUMB_EXTRACT    = 2, // try shell cache, then WIC / shell thumbnail provider
+} SbwThumbPolicy;
+
+static inline bool sbw_attrs_is_cloud_only(uint32_t attrs) {
+    if (attrs == SBW_ATTR_INVALID) return false;
+    return (attrs & (SBW_ATTR_OFFLINE | SBW_ATTR_RECALL_ON_DATA_ACCESS |
+                     SBW_ATTR_RECALL_ON_OPEN)) != 0u;
+}
+
+static inline bool sbw_drive_type_is_local(uint32_t drive_type) {
+    return drive_type == SBW_DRIVE_FIXED ||
+           drive_type == SBW_DRIVE_REMOVABLE ||
+           drive_type == SBW_DRIVE_RAMDISK;
+}
+
+// Returns the uppercase ASCII drive letter ('A'..'Z') for an absolute local
+// drive path ("C:\...", "C:/...", "\\?\C:\..."), or 0 for UNC, device,
+// scheme, relative, drive-relative, or NTFS alternate-data-stream paths.
+static inline char sbw_path_local_drive_letter_utf8(const uint8_t *s, size_t len) {
+    if (!s || len < 3u) return 0;
+    size_t off = 0u;
+    if (len >= 7u &&
+        (s[0] == '\\' || s[0] == '/') &&
+        (s[1] == '\\' || s[1] == '/') &&
+        s[2] == '?' &&
+        (s[3] == '\\' || s[3] == '/')) {
+        off = 4u;
+    }
+    if (len - off < 3u) return 0;
+    uint8_t c = s[off];
+    if (c >= 'a' && c <= 'z') c = (uint8_t)(c - ('a' - 'A'));
+    if (c < 'A' || c > 'Z') return 0;
+    if (s[off + 1u] != ':') return 0;
+    if (s[off + 2u] != '\\' && s[off + 2u] != '/') return 0;
+    for (size_t i = off + 3u; i < len; i++) {
+        if (s[i] == ':' || s[i] == 0u) return 0;
+    }
+    return (char)c;
+}
+
+static inline SbwThumbPolicy sbw_image_thumb_policy(
+    bool is_local_drive, uint32_t attrs, uint64_t file_size
+) {
+    if (!is_local_drive) return SBW_THUMB_SKIP;
+    if (attrs == SBW_ATTR_INVALID || (attrs & SBW_ATTR_DIRECTORY) != 0u) {
+        return SBW_THUMB_SKIP;
+    }
+    if (sbw_attrs_is_cloud_only(attrs)) return SBW_THUMB_SKIP;
+    if (file_size == 0u) return SBW_THUMB_SKIP;
+    if (file_size > SBW_ROW_THUMB_MAX_BYTES) return SBW_THUMB_CACHE_ONLY;
+    return SBW_THUMB_EXTRACT;
 }
