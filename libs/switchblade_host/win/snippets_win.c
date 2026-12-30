@@ -1,5 +1,5 @@
 // Windows global snippet auto-expansion over UI Automation (libs/switchblade_host/win/snippets_win.c).
-// - Opt-in through Settings > General > Auto-Expand Snippets; an empty TSV tears every listener down.
+// - Opt-in through Settings > Snippets > Auto-Expand Snippets; an empty TSV tears every listener down.
 // - Runs UIA (CUIAutomation8 / IUIAutomation2 with bounded timeouts, falling back to CUIAutomation)
 //   on a dedicated MTA worker thread so the UI thread never blocks on UIA calls or sleeps.
 // - Tracks focus with AddFocusChangedEventHandler and attaches text/value listeners with
