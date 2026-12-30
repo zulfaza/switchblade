@@ -96,6 +96,7 @@ typedef struct SwitchbladeDesktop {
     id                 ax_active_obs;
     id                 ws_app_obs;
     id                 ws_wake_obs;
+    id                 ws_sleep_obs;
     id                 ws_session_resign_obs;
     id                 ws_session_active_obs;
     id                 appearance_obs;
@@ -225,6 +226,10 @@ DESKTOP_INTERNAL bool clip_rich_write_item(NSPasteboard *pb, NSString *text, con
 DESKTOP_INTERNAL void     desktop_cancel_summon_motion(NSWindow *win, bool reset_alpha);
 DESKTOP_INTERNAL void     desktop_begin_summon_lift(SwitchbladeDesktop *d, NSWindow *win);
 DESKTOP_INTERNAL uint64_t desktop_open_pref_pane(NSString *spec);
+
+// system_mac.m
+DESKTOP_INTERNAL void     desktop_observe_power(SwitchbladeDesktop *d);
+DESKTOP_INTERNAL void     desktop_unobserve_power(SwitchbladeDesktop *d);
 
 // desktop_dispatch_mac.m
 DESKTOP_INTERNAL void     parse_headless_argv(SwitchbladeDesktop *d);
