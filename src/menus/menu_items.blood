@@ -11,6 +11,8 @@ pub enum MenuItemsStatus {
     Failed,
     NeedsPermission,
     Unsupported,
+    /// The app is on the user's ignored list, so its menus were not read.
+    Ignored,
 }
 
 /// How long a cached bundle's menu tree stays fresh before a background walk refreshes it.
@@ -28,8 +30,12 @@ pub struct MenuItem {
     pub title_lower: str = ""
     pub path: str = ""
     pub path_lower: str = ""
+    /// The titles of `path` as `menu_title_key` writes them, for the user's hidden menus.
+    pub keys: Vec<str> = []
     pub shortcut: str = ""
     pub press_spec: str = ""
+    /// How many menus lead to the item: 1 for `File › Save`.
+    pub level: u64 = 1
     pub enabled: bool = true
     pub checked: bool = false
 }
@@ -57,6 +63,10 @@ pub struct MenuItemsCacheEntry {
 
 /// Live menu search state: status, target app metadata, parsed items, filtered indices, and the cache.
 pub struct MenuItemsState {
+    /// The user's menu search settings, copied from `OverrideStore.menu_search` by `set_rules`.
+    pub rules: MenuSearchRules = MenuSearchRules {}
+    /// `rules.hidden`, split and lowercased once.
+    pub hidden_keys: Vec<Vec<str>> = []
     pub root_focused: bool = false
     pub walk_id: u64 = 0
     pub requested_s: i64 = 0
@@ -86,6 +96,7 @@ pub enum MenuTargetStatus {
     Ok,
     NoAx,
     NoTarget,
+    Ignored,
     Unsupported,
 }
 
@@ -98,7 +109,7 @@ pub struct MenuItemsTarget {
     pub app_path: str = ""
 }
 
-/// Parse the request reply: an OK / NO_AX / NONE target line, empty or unknown meaning unsupported.
+/// Parse the request reply: an OK / NO_AX / NONE / IGNORED target line, empty or unknown meaning unsupported.
 priv fn menu_items_parse_target(raw: str) -> MenuItemsTarget {
     if raw.len() == 0 { return MenuItemsTarget {} }
     let f = std.text.split(raw, "\t")
@@ -106,6 +117,7 @@ priv fn menu_items_parse_target(raw: str) -> MenuItemsTarget {
     let status = if f[0] == "OK" { MenuTargetStatus.Ok }
         else if f[0] == "NO_AX" { MenuTargetStatus.NoAx }
         else if f[0] == "NONE" { MenuTargetStatus.NoTarget }
+        else if f[0] == "IGNORED" { MenuTargetStatus.Ignored }
         else { MenuTargetStatus.Unsupported }
     let pid: u64 = if f.len() > 1 { std.num.parse_u64(f[1]) ?? 0 } else { 0 }
     let bundle_id = if f.len() > 2 { f[2].clone() } else { "" }
@@ -165,6 +177,7 @@ priv fn menu_shortcut_label(mods: u64, cmd_key: str) -> str {
 priv fn menu_items_parse_tsv(raw: str) -> Option<MenuItemsPayload> {
     if raw.len() == 0 { return .None }
     let ancestors: Vec<str> = []
+    let ancestor_keys: Vec<str> = []
     let indices: Vec<u64> = []
     let items: Vec<MenuItem> = []
     let payload: Option<MenuItemsPayload> = .None
@@ -197,9 +210,11 @@ priv fn menu_items_parse_tsv(raw: str) -> Option<MenuItemsPayload> {
             if depth > ancestors.len() { continue }
             while ancestors.len() > depth {
                 let _ = (try ancestors.pop()).ok()
+                let _ = (try ancestor_keys.pop()).ok()
                 let _ = (try indices.pop()).ok()
             }
             ancestors.push(title.clone())
+            ancestor_keys.push(menu_title_key(title))
             indices.push(child_idx)
             continue
         }
@@ -218,19 +233,24 @@ priv fn menu_items_parse_tsv(raw: str) -> Option<MenuItemsPayload> {
             if depth > ancestors.len() { continue }
             while ancestors.len() > depth {
                 let _ = (try ancestors.pop()).ok()
+                let _ = (try ancestor_keys.pop()).ok()
                 let _ = (try indices.pop()).ok()
             }
             if ancestors.len() != depth { continue }
             if items.len() >= MENU_ITEMS_MAX_ITEMS { break () }
             let path = menu_build_path(ancestors, title.clone())
             let spec = menu_build_press_spec(indices, child_idx, ancestors, title.clone())
+            let keys = ancestor_keys.clone()
+            keys.push(menu_title_key(title))
             items.push(MenuItem {
                 title: title.clone(),
                 title_lower: std.text.lower(title),
                 path: path.clone(),
                 path_lower: std.text.lower(path),
+                keys,
                 shortcut: menu_shortcut_label(mods, cmd_key),
                 press_spec: spec,
+                level: depth,
                 enabled: (flags & 1) != 0,
                 checked: (flags & 2) != 0,
             })
@@ -303,6 +323,19 @@ priv fn menu_items_filter(items: Vec<MenuItem>, query: str) -> Vec<u64> {
     let out: Vec<u64> = []
     for h in hits { out.push(h.idx) }
     out
+}
+
+/// The items `query` finds among those the user's rules let through.
+pub fn MenuItemsState.visible(m: MenuItemsState, query: str) -> Vec<u64> {
+    [i for i in menu_items_filter(m.items, query) if m.shows(m.items[i])]
+}
+
+/// Drop every cached app and the current walk, so the next open reads the menus again.
+pub fn MenuItemsState.forget_walks(mut m: MenuItemsState) {
+    m.cache = Map.new()
+    m.cache_order = []
+    m.walk_id = 0
+    m.pending = false
 }
 
 /// Remove a bundle's cached entry, if present.

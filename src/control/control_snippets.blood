@@ -1,22 +1,32 @@
 /// Snippet edits from the running launcher and offline commands share the editor's validation.
 namespace switchblade
 
+priv const SNIPPET_OUTPUT_USAGE: str = "output must be plain or markdown"
+
 priv struct CtlSnippetMutation {
     ok: bool = false
     reply: str = ""
     next: SnippetStore = SnippetStore.new()
     select_id: Option<SnippetId> = Option<SnippetId>.None
+    /// The usage key of a removed snippet.
+    removed: Option<str> = Option<str>.None
 }
 
-priv fn ctl_mutate_snippets(
-    move store: SnippetStore,
-    op: ControlOp,
-    req: std.json.Value,
-    home: str,
-    persist: bool,
-) -> CtlSnippetMutation needs { Store, std.sys.Fs } {
+priv struct CtlSnippetEdit {
+    op: ControlOp
+    req: std.json.Value
+    home: str
+    persist: bool
+    usage: SnippetUsage = SnippetUsage {}
+    /// Reply without the text of a stored snippet.
+    redact: bool = false
+}
+
+priv fn ctl_mutate_snippets(move store: SnippetStore, edit: CtlSnippetEdit) -> CtlSnippetMutation needs { Store, std.sys.Fs } {
+    let req = edit.req
     let change = SnippetChange.Append
-    let (select_id, reply) = match op {
+    let removed: Option<str> = .None
+    let (select_id, reply) = match edit.op {
         ControlOp.SnippetsAdd => {
             let content = json_str(req, "content")
             if std.text.trim(content).len() == 0 {
@@ -27,27 +37,52 @@ priv fn ctl_mutate_snippets(
             let kw_in = mig_trim_ws(json_str(req, "keyword"))
             let kw = if kw_in.len() > 0 { kw_in } else { SnippetStore.fresh_keyword(store, content) }
             let nm = if name.len() > 0 { name } else { snippet_preview_line(content) }
+            let output = match json_get(req, "output") {
+                .Some(std.json.Value.Str { value }) => SnippetOutput.parse(value) ?? return CtlSnippetMutation { reply: ctl_err_json(SNIPPET_OUTPUT_USAGE) }
+                _ => SnippetOutput.Plain
+            }
             let ed = SnippetEditorState {
+                output,
                 keyword: SnipEdField { text: kw },
                 name: SnipEdField { text: nm },
                 symbol: SnipEdField { text: json_str(req, "symbol") },
                 content: SnipEdField { text: content },
+                tags: SnipEdField { text: json_str(req, "tags") },
+                enabled: json_bool(req, "enabled", true),
+                pinned: json_bool(req, "pinned", false),
             }
             let id = match snippet_edit_verdict(store, ed) {
                 SnippetEditVerdict.Refused { note, .. } => return CtlSnippetMutation { reply: ctl_err_json(note) }
-                SnippetEditVerdict.Save { keyword, name, symbol, content } => {
-                    let kw_low = std.text.lower(keyword)
+                SnippetEditVerdict.Save { input } => {
+                    let kw_low = std.text.lower(input.keyword)
                     if kw_low.len() > 0 {
                         for s in store.items {
                             if std.text.lower(mig_trim_ws(s.keyword)) == kw_low {
-                                return CtlSnippetMutation { reply: ctl_err_json("\"$keyword\" already expands ${s.name}") }
+                                return CtlSnippetMutation { reply: ctl_err_json("\"${input.keyword}\" already expands ${s.name}") }
                             }
                         }
                     }
-                    SnippetStore.add(mut store, SnippetInput { keyword: keyword.clone(), name: name.clone(), symbol: symbol.clone(), content: content.clone() })
+                    SnippetStore.add(mut store, input)
                 }
             }
-            (Option<SnippetId>.Some(id), ctl_ok_saved_snippet(store, id))
+            (Option<SnippetId>.Some(id), ctl_ok_saved_snippet(store, edit.usage, id))
+        }
+        ControlOp.SnippetsSet => {
+            let kw = json_trimmed(req, "keyword")
+            if kw.len() == 0 { return CtlSnippetMutation { reply: ctl_err_json("keyword is required") } }
+            let id = match ctl_find_snippet_by_kw(store, kw) {
+                .Ok(found) => found
+                .Err(msg) => return CtlSnippetMutation { reply: ctl_err_json(msg) }
+            }
+            let index = SnippetStore.index_of(store, id) ?? return CtlSnippetMutation { reply: ctl_err_json("snippet not found: $kw") }
+            if json_get(req, "tags") is .Some(std.json.Value.Str { value }) { store.items[index].meta.tags = snippet_parse_tags(value) }
+            store.items[index].meta.enabled = json_bool(req, "enabled", store.items[index].meta.enabled)
+            store.items[index].meta.pinned = json_bool(req, "pinned", store.items[index].meta.pinned)
+            if json_get(req, "output") is .Some(std.json.Value.Str { value }) {
+                store.items[index].meta.output = SnippetOutput.parse(value) ?? return CtlSnippetMutation { reply: ctl_err_json(SNIPPET_OUTPUT_USAGE) }
+            }
+            change = SnippetChange.Replace { index }
+            (Option<SnippetId>.Some(id), if edit.redact { ctl_ok_json("{\"saved\":true}") } else { ctl_ok_saved_snippet(store, edit.usage, id) })
         }
         ControlOp.SnippetsRemove => {
             let kw = json_trimmed(req, "keyword")
@@ -58,13 +93,63 @@ priv fn ctl_mutate_snippets(
             }
             let index = SnippetStore.index_of(store, id) ?? return CtlSnippetMutation { reply: ctl_err_json("snippet not found: $kw") }
             change = SnippetChange.Remove { index }
+            removed = .Some(snippet_key(store.items[index]))
             let _ = SnippetStore.delete(mut store, id)
             (Option<SnippetId>.None, ctl_ok_json("{\"removed\":${jstr(kw)}}"))
         }
         _ => return CtlSnippetMutation { reply: ctl_err_json("unsupported snippet mutation") }
     }
-    if persist && !save_snippet_change(home, mut store, change) {
+    if edit.persist && !save_snippet_change(edit.home, mut store, change) {
         return CtlSnippetMutation { reply: ctl_err_json("failed to persist snippets") }
     }
-    CtlSnippetMutation { ok: true, reply, next: store, select_id }
+    CtlSnippetMutation { ok: true, reply, next: store, select_id, removed }
+}
+
+/// The options before the first positional argument: `--tags LIST`, `--enable`, `--disable`, `--pin`,
+/// `--unpin`, `--output plain|markdown`. Everything from that argument on stays literal, so a snippet body
+/// can hold flags; `--` ends the options, so a keyword can start with `--`.
+priv fn cli_snippet_options(args: Vec<str>) -> Result<(CtlSnippetSetArgs, Vec<str>), str> {
+    let out = CtlSnippetSetArgs { keyword: "" }
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("--") {
+        if args[i] == "--" {
+            i = i + 1
+            break
+        }
+        match args[i] {
+            "--tags" => {
+                if i + 1 >= args.len() { return .Err("switchblade: --tags needs a value") }
+                i = i + 1
+                out.tags = .Some(args[i].clone())
+            }
+            "--output" => {
+                if i + 1 >= args.len() { return .Err("switchblade: --output needs a value") }
+                i = i + 1
+                out.output = .Some(args[i].clone())
+            }
+            "--enable" => out.enabled = .Some(true)
+            "--disable" => out.enabled = .Some(false)
+            "--pin" => out.pinned = .Some(true)
+            "--unpin" => out.pinned = .Some(false)
+            _ => return .Err("switchblade: unknown flag '${args[i]}'")
+        }
+        i = i + 1
+    }
+    .Ok((out, [a.clone() for a in args[i..args.len()]]))
+}
+
+/// The control request of `snippets add` and `snippets set`; None when the arguments do not fit.
+priv fn cli_snippet_request(sub: str, args: Vec<str>) -> Result<Option<str>, str> {
+    let (opts, rest) = cli_snippet_options(args)?
+    if sub == "add" && rest.len() >= 3 {
+        let add = CtlSnippetAddArgs {
+            keyword: rest[0].clone(), name: rest[1].clone(), content: cli_join_from(rest, 2, []),
+            tags: opts.tags ?? "", enabled: opts.enabled ?? true, pinned: opts.pinned ?? false, output: opts.output ?? SnippetOutput.Plain.slug(),
+        }
+        .Ok(.Some(ctl_req_json("snippets.add", add)))
+    } else if sub == "set" && rest.len() == 1 {
+        .Ok(.Some(ctl_req_json("snippets.set", CtlSnippetSetArgs { keyword: rest[0].clone(), ..opts })))
+    } else {
+        .Ok(.None)
+    }
 }

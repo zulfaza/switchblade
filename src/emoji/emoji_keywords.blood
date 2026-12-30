@@ -1,0 +1,193 @@
+/// Own search keywords for an emoji: words the user adds so Emoji search and `:shortcode` find it by them,
+/// ranked right under an exact emoji name. They live in `emoji-keywords.tsv` as `glyph\twords` rows. The
+/// combo editor card edits them (`EmojiEditorPurpose.Keywords`); demo and headless runs keep them in memory.
+namespace switchblade
+
+priv const EMOJI_KEYWORDS_TSV_HEADER: str = "SWITCHBLADE_EMOJI_KEYWORDS_V1"
+/// The config file own keywords save to.
+priv const EMOJI_KEYWORDS_FILE: str = "emoji-keywords.tsv"
+/// Longest keyword list one emoji keeps, in bytes.
+priv const EMOJI_KEYWORDS_MAX: u64 = 96
+
+pub struct EmojiKeywords {
+    pub glyph: str
+    /// Lowercase words, one space apart, each once.
+    pub words: str
+}
+
+pub struct EmojiKeywordStore {
+    pub source: Option<str> = .None
+    pub items: Vec<EmojiKeywords> = []
+    /// Set when the keywords file exists but failed to read; blocks saves from overwriting it.
+    pub read_failed: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emoji_keyword_sep(b: u8) -> bool {
+    std.text.is_ascii_space(b) || b == ',' || b == ';' || b == ':'
+}
+
+/// `text` as saved keywords: lowercase, split on spaces, commas, semicolons and colons, repeats dropped.
+priv fn emoji_keywords_normalize(text: str) -> str {
+    let low = std.text.lower(text)
+    let words: Vec<str> = []
+    let start = 0
+    for i: u64 in 0..low.len() + 1 {
+        if i < low.len() && !emoji_keyword_sep(low.byte(i)) { continue }
+        if i > start {
+            let word = low[start..i].clone()
+            if !words.contains(word) { words.push(word) }
+        }
+        start = i + 1
+    }
+    std.text.join(words, " ")
+}
+
+/// The saved keywords of `glyph`, or "" when it has none.
+pub fn EmojiKeywordStore.words_for(st: EmojiKeywordStore, glyph: str) -> str {
+    for k in st.items { if k.glyph == glyph { return k.words.clone() } }
+    ""
+}
+
+/// Save `text` as the keywords of `glyph`; no words removes the row.
+pub fn EmojiKeywordStore.put(mut st: EmojiKeywordStore, glyph: str, text: str) {
+    let words = emoji_keywords_normalize(text)
+    if words.len() == 0 {
+        st.items.retain(|k: EmojiKeywords| -> bool { k.glyph != glyph })
+        return ()
+    }
+    for i: u64 in 0..st.items.len() {
+        if st.items[i].glyph == glyph {
+            st.items[i].words = words
+            return ()
+        }
+    }
+    st.items.push(EmojiKeywords { glyph: glyph.clone(), words })
+}
+
+/// The header line, then one `glyph\twords` line per emoji with both fields escaped.
+pub fn EmojiKeywordStore.encode_tsv(st: EmojiKeywordStore) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + st.items.len() * 48)
+    buf.push_str(EMOJI_KEYWORDS_TSV_HEADER)
+    buf.push_byte('\n')
+    for k in st.items {
+        tsv_push_escaped(mut buf, k.glyph)
+        buf.push_byte('\t')
+        tsv_push_escaped(mut buf, k.words)
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+/// Parse `encode_tsv` output. The header, blank and `#` comment lines are skipped (rows starting with the
+/// `#️⃣` keycap stay), and so is a line without words or whose glyph is no single emoji or symbol; a later
+/// line for the same glyph replaces its words.
+pub fn EmojiKeywordStore.decode_tsv(raw: str) -> EmojiKeywordStore {
+    let st = EmojiKeywordStore {}
+    for line_raw in std.text.split(raw, "\n") {
+        let line = strip_cr(line_raw)
+        let trimmed = std.text.trim(line)
+        let is_comment = trimmed.len() > 0 && trimmed.byte(0) == '#' && !combo_starts_with_hash_keycap(trimmed)
+        if trimmed.len() == 0 || is_comment || trimmed == EMOJI_KEYWORDS_TSV_HEADER { continue }
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if fields.len() < 2 { continue }
+        let glyph = std.text.trim(tsv_unescape(fields[0]))
+        let words = emoji_keywords_normalize(tsv_unescape(fields[1]))
+        if words.len() == 0 || !emoji_favorite_glyph_valid(glyph) { continue }
+        EmojiKeywordStore.put(mut st, glyph, words)
+    }
+    st
+}
+
+/// `store` with every row under its catalog glyph, so a row typed by hand can be found, changed and removed.
+pub fn EmojiKeywordStore.on_catalog(store: EmojiKeywordStore, catalog: Vec<EmojiEntry>) -> EmojiKeywordStore {
+    let out = EmojiKeywordStore { source: store.source.clone(), read_failed: store.read_failed }
+    for k in store.items { EmojiKeywordStore.put(mut out, emoji_catalog_glyph(catalog, k.glyph), k.words) }
+    out
+}
+
+/// Give each catalog emoji the own keywords `store` has for it, and take away those it no longer has.
+priv fn emoji_catalog_set_keywords(mut catalog: Vec<EmojiEntry>, store: EmojiKeywordStore) {
+    for i: u64 in 0..catalog.len() {
+        if catalog[i].own.len() > 0 {
+            catalog[i].own = ""
+            catalog[i].own_shown = ""
+            emoji_reindex(mut catalog[i])
+        }
+    }
+    for k in store.items {
+        if emoji_catalog_find_exact(catalog, k.glyph) is .Some(i) {
+            catalog[i].own = emoji_fold(k.words)
+            catalog[i].own_shown = k.words.clone()
+            emoji_reindex(mut catalog[i])
+        }
+    }
+}
+
+/// Persist `next` to `emoji-keywords.tsv` in live mode (in-memory only in demo and headless runs).
+priv fn app_commit_emoji_keywords(mut st: LauncherState, move next: EmojiKeywordStore) -> bool needs { Store, std.sys.Fs } {
+    if st.is_live() {
+        if next.read_failed { return false }
+        let raw = EmojiKeywordStore.encode_tsv(next)
+        if !save_config_if_unchanged(st.home, EMOJI_KEYWORDS_FILE, next.source, raw) { return false }
+        next.source = .Some(raw)
+    }
+    st.catalog.emoji_keywords = next
+    true
+}
+
+/// Open the editor card on the selected emoji's own keywords. A saved combo has a name instead.
+priv fn app_edit_emoji_keywords(mut st: LauncherState) {
+    if st.selected >= st.catalog.emoji_hits.len() { return () }
+    let e = st.catalog.emojis[st.catalog.emoji_hits[st.selected].emoji_idx]
+    if e.category == EmojiCategory.Combos { return () }
+    let current = EmojiKeywordStore.words_for(st.catalog.emoji_keywords, e.glyph)
+    ActionsMenuState.close(mut st.overlay.actions)
+    st.overlay.combo_ed = EmojiComboEditorState {
+        open: true,
+        purpose: .Keywords { name: e.name.clone() },
+        glyphs: e.glyph.clone(),
+        current: current.clone(),
+        draft: current,
+    }
+    st.dirty = true
+}
+
+/// Save `text` as the edited emoji's keywords (none removes them), close the editor and keep the emoji
+/// selected while the current search still finds it.
+priv fn app_save_emoji_keywords(mut st: LauncherState, host: HostHandle, text: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let glyph = st.overlay.combo_ed.glyphs.clone()
+    let words = emoji_keywords_normalize(text)
+    if words.len() == 0 && st.overlay.combo_ed.current.len() == 0 {
+        return app_emoji_combo_set_draft(mut st, "", "Type at least one word first")
+    }
+    if words == st.overlay.combo_ed.current { return app_close_emoji_combo_editor(mut st) }
+    let next = st.catalog.emoji_keywords.clone()
+    EmojiKeywordStore.put(mut next, glyph, words)
+    if !app_commit_emoji_keywords(mut st, move next) {
+        return app_emoji_combo_set_draft(mut st, text, "Couldn’t save. Check emoji-keywords.tsv for changes.")
+    }
+    emoji_catalog_set_keywords(mut st.catalog.emojis, st.catalog.emoji_keywords)
+    app_close_emoji_combo_editor(mut st)
+    app_rebuild_emoji_rows(mut st, host, now_epoch_s())
+    let n = st.catalog.emoji_hits.len()
+    let at = for i: u64 in 0..n { if st.catalog.emojis[st.catalog.emoji_hits[i].emoji_idx].glyph == glyph { break i } } else { st.selected }
+    st.selected = if n == 0 { 0 } else { std.num.min(at, n - 1) }
+    let (row, _) = emoji_tile_row_col(emoji_grid_for(st), st.selected)
+    let lv = emoji_viewport_for(st)
+    st.scroll_y = lv.reveal(lv.clamp(st.scroll_y), row)
+    app_set_toast(mut st, if words.len() == 0 { "Removed your keywords from $glyph" } else { "Search \"$words\" to find $glyph" }, now_ns)
+}
+
+/// The saved own keywords, or an empty store before `emoji-keywords.tsv` exists.
+priv fn load_emoji_keyword_store(home: str) -> EmojiKeywordStore needs { std.sys.Fs } {
+    match host_read_config(home, EMOJI_KEYWORDS_FILE) {
+        ConfigRead.Missing => EmojiKeywordStore {}
+        ConfigRead.Text { text } => {
+            let store = EmojiKeywordStore.decode_tsv(text)
+            store.source = .Some(text)
+            store
+        }
+        ConfigRead.Failed => EmojiKeywordStore { read_failed: true }
+    }
+}
