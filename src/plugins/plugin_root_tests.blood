@@ -324,7 +324,7 @@ test "PluginWidgetEntry maps to ActiveWidget, respects WIDGET_STRIP_MAX, and kee
         ActiveWidget { kind: WidgetKind.Weather, symbol: "sun.max.fill", title: "72°F", detail: "Clear" },
     ]
     let ov = OverrideStore.new()
-    plugin_append_active_widgets(mut active, [e_val.clone(), e_load.clone(), e_err.clone()], ov)
+    plugin_append_active_widgets(mut active, [e_val.clone(), e_load.clone(), e_err.clone()], ov, cfg)
     assert active.len() == WIDGET_STRIP_MAX
     assert active[0].kind is WidgetKind.Weather
     assert active[1].plugin_slug == "hackernews"
@@ -333,7 +333,7 @@ test "PluginWidgetEntry maps to ActiveWidget, respects WIDGET_STRIP_MAX, and kee
     // Disabled pack is skipped.
     let _ = OverrideStore.set_ext_on(mut ov, "ext:hackernews", false)
     let active2: Vec<ActiveWidget> = []
-    plugin_append_active_widgets(mut active2, [e_val, e_load], ov)
+    plugin_append_active_widgets(mut active2, [e_val, e_load], ov, cfg)
     assert active2.len() == 1 && active2[0].plugin_slug == "one"
 }
 
@@ -632,5 +632,114 @@ test "calendar reads answer from the demo layer and stay bounded while the host 
         app_plugin_on_calendar(mut st, host, -1, 1_000)
         assert st.live.plugin_root.calendar_pending.len() == PLUGIN_CALENDAR_MAX_PENDING - 1
         assert app_plugin_open_app(st, "com.example.missing") is .Some(msg) && msg.contains("not installed")
+    }
+}
+
+priv fn prt_spawn_view(slug: str, view: plugin.View) -> Option<plugin.host.PluginInstance> needs { plugin.host.Entropy } {
+    let encoded = plugin.encode_view(view)
+    let view_body: Vec<u8> = [0x41, 0x00, 0x41]
+    pt_push_sleb_i32(mut view_body, encoded.len().to_i32())
+    view_body.push(0x10)
+    view_body.push(0x00)
+    view_body.push(0x41)
+    view_body.push(0x00)
+    let wasm = pt_build_wasm([0x42, 0x01], view_body, encoded)
+    prt_spawn_wasm(slug, wasm)
+}
+
+priv fn prt_spawn_wasm(slug: str, wasm: Vec<u8>) -> Option<plugin.host.PluginInstance> needs { plugin.host.Entropy } {
+    let ctx = plugin.InitContext {
+        trigger: .Widget { name: "top-story" },
+        plugin: plugin.Info { slug: slug.clone(), version: "0.1.0" },
+        selection: .None,
+        env: plugin.Env { platform: .Linux, theme: .Dark, reduced_motion: false },
+        now_ms: 1_000,
+        mono_ms: 1,
+        last_trap: .None,
+    }
+    let turn = plugin.host.TurnInput { now_ms: 1_000, mono_ms: 1, clipboard_text: "", clipboard_html: "" }
+    match plugin.host.PluginInstance.spawn(wasm.view_of(), plugin.Grants {}, plugin.host.Config {}, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, turn) {
+        .Ok((inst, _)) => .Some(inst)
+        .Err(_) => .None
+    }
+}
+
+test "app_plugin_widget_finish_turn clears a previously shown card on View.None and keeps it on render error" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        st.live.plugin_root.plugin_widgets = [PluginWidgetEntry {
+            key: "hackernews/top-story",
+            slug: "hackernews",
+            name: "top-story",
+            title: "Hacker News",
+            symbol: "newspaper",
+        }]
+
+        // 1. Returning .Widget populates the card and surfaces it on Root.
+        let id1 = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin_root.plugin_widgets[0].instance_id = id1
+        let .Some(inst1) = prt_spawn_view("hackernews", .Widget(plugin.WidgetCard { title: "Hacker News", value: "Story 1" })) else { assert false; return () }
+        assert app_plugin_widget_finish_turn(mut st, host, 0, id1, "hackernews", true, move inst1, [])
+        app_sync_live_widgets(mut st, 1000)
+        assert st.live.root_widgets.len() == 1 && st.live.root_widgets[0].detail == "Story 1"
+
+        // 2. A render_view error/trap marks trapped without clearing the existing card.
+        let id_err = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin_root.plugin_widgets[0].instance_id = id_err
+        let err_wasm = pt_build_wasm([0x42, 0x01], [0x00], [])
+        let .Some(inst_err) = prt_spawn_wasm("hackernews", err_wasm) else { assert false; return () }
+        assert !app_plugin_widget_finish_turn(mut st, host, 0, id_err, "hackernews", true, move inst_err, [])
+        assert st.live.plugin_root.plugin_widgets[0].trapped
+        assert st.live.plugin_root.plugin_widgets[0].card is .Some
+        st.live.plugin_root.plugin_widgets[0].trapped = false
+
+        // 3. Returning .None clears the stale card and reports changed so callers sync root_widgets.
+        let id2 = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin_root.plugin_widgets[0].instance_id = id2
+        let .Some(inst2) = prt_spawn_view("hackernews", .None) else { assert false; return () }
+        assert app_plugin_widget_finish_turn(mut st, host, 0, id2, "hackernews", true, move inst2, [])
+        assert st.live.plugin_root.plugin_widgets[0].card is .None
+        assert !st.live.plugin_root.plugin_widgets[0].trapped
+        app_sync_live_widgets(mut st, 1001)
+        assert st.live.root_widgets.len() == 0
+
+        // 4. Returning .None when already empty is a no-op.
+        let id3 = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin_root.plugin_widgets[0].instance_id = id3
+        let .Some(inst3) = prt_spawn_view("hackernews", .None) else { assert false; return () }
+        assert !app_plugin_widget_finish_turn(mut st, host, 0, id3, "hackernews", true, move inst3, [])
+    }
+}
+
+test "app_plugin_refresh_widgets skips disabled plugin widgets and closes in-flight requests" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, false)
+        st.headless = false
+        st.visible = true
+        st.catalog.exts.packs = [
+            wt_make_plugin_pack("hackernews", "Hacker News", "top-story", "Hacker News", "newspaper"),
+        ]
+        st.live.widgets_cfg = WidgetConfig.decode_tsv(
+            "SWITCHBLADE_WIDGETS_V1\nSLOT\tschedule\t1\nSLOT\tplugin:hackernews/top-story\t0\n"
+        )
+        app_plugin_sync_widgets(mut st, host)
+        st.live.plugin_root.plugin_widgets[0].instance_id = 42
+        st.live.plugin_root.plugin_widgets[0].req_map = [(500, 1)]
+
+        // Disabled: no fetch attempted, not marked trapped, and in-flight request is closed.
+        app_plugin_refresh_widgets(mut st, host, 2000, 2_000_000_000)
+        assert st.live.plugin_root.plugin_widgets[0].last_fetch_s == 0
+        assert !st.live.plugin_root.plugin_widgets[0].trapped
+        assert st.live.plugin_root.plugin_widgets[0].instance_id == 0
+        assert st.live.plugin_root.plugin_widgets[0].req_map.len() == 0
+
+        // Re-enabled: refresh proceeds (AppTest returns empty WASM bytes, so last_fetch_s advances and trapped is set).
+        let _ = WidgetConfig.toggle(mut st.live.widgets_cfg, 1)
+        assert st.live.widgets_cfg.plugin_enabled("hackernews/top-story")
+        app_plugin_refresh_widgets(mut st, host, 2001, 2_001_000_000)
+        assert st.live.plugin_root.plugin_widgets[0].last_fetch_s == 2001
+        assert st.live.plugin_root.plugin_widgets[0].trapped
     }
 }

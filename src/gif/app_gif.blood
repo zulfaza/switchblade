@@ -9,6 +9,8 @@ priv const GIF_TAG_PREFIX: str = "gif:"
 pub struct GifState {
     pub items: Vec<GifItem> = []
     pub hits: Vec<u64> = []
+    pub layout: GifMasonryLayout = GifMasonryLayout {}
+    pub anim: GifAnimPool = GifAnimPool {}
     pub loaded: bool = false
     pub root: str = ""
     pub repo_layout: bool = false
@@ -52,17 +54,22 @@ priv fn gif_file_size(path: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
-/// The saved GIF's logical screen width in pixels, or 0 if the header can't be read.
-priv fn gif_file_width(path: str) -> u64 needs { std.sys.Fs } {
+/// Probe a GIF file's 10-byte header for `(width, height)` without reading the body.
+priv fn gif_file_dims(path: str) -> (u32, u32) needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
         let head = std.bytes.Bytes.with_capacity(10)
         let _: u64 = std.sys.Fs.read_at(fd, 0, 10, mut head) ?? 0
         let _ = std.sys.Fs.close(move fd) ?? ()
-        gif_header_width(head.view_of())
+        gif_probe_dims(head.view_of()) ?? (0, 0)
     } catch {
-        std.sys.IoError { .. } => 0
+        std.sys.IoError { .. } => (0, 0)
     }
+}
+
+/// The saved GIF's logical screen width in pixels, or 0 if the header can't be read.
+priv fn gif_file_width(path: str) -> u64 needs { std.sys.Fs } {
+    gif_file_dims(path).0.to_u64()
 }
 
 /// Read the settings and list the library: flat `*.gif`, plus `gifs/*.gif` and `gifs.tsv` when present.
@@ -74,7 +81,13 @@ priv fn gif_load_library(mut g: GifState, home: str, user_home: str) needs { std
     let index_read: Option<str> = try std.sys.Fs.read_text("${g.root}/$GIF_INDEX_FILE")
     let index = index_read ?? ""
     g.repo_layout = has_sub || index.len() > 0
-    g.items = gif_library_merge(g.root, top, sub, gif_index_parse(index))
+    let items = gif_library_merge(g.root, top, sub, gif_index_parse(index))
+    for i in 0..items.len() {
+        let (w, h) = gif_file_dims(items[i].path)
+        items[i].width = w
+        items[i].height = h
+    }
+    g.items = items
     g.loaded = true
 }
 
@@ -241,6 +254,7 @@ priv fn app_gif_rebuild(mut st: LauncherState) {
         if !matches_job { st.live.gif.job = GifJob {} }
     }
     st.live.gif.hits = if st.live.gif.request is .Some { [] } else { gif_library_filter(st.live.gif.items, st.query) }
+    st.live.gif.layout = gif_build_layout(st.live.gif.items, st.live.gif.hits)
 }
 
 /// List a live library the first frame GIF mode shows (or after Reload), and resolve unquoted
@@ -259,6 +273,7 @@ priv fn app_gif_tick(mut st: LauncherState) needs { std.sys.Fs } {
         if !gif_opt_request_eq(resolved, st.live.gif.request) {
             st.live.gif.request = resolved
             st.live.gif.hits = if st.live.gif.request is .Some { [] } else { gif_library_filter(st.live.gif.items, st.query) }
+            st.live.gif.layout = gif_build_layout(st.live.gif.items, st.live.gif.hits)
             st.dirty = true
         }
     }
@@ -325,6 +340,7 @@ priv fn app_gif_imported(mut st: LauncherState, host: HostHandle, done_req: GifR
                 st.live.gif.request = cur_req
                 st.live.gif.resolved_query = st.query.clone()
                 st.live.gif.hits = if st.live.gif.request is .Some { [] } else { gif_library_filter(st.live.gif.items, st.query) }
+                st.live.gif.layout = gif_build_layout(st.live.gif.items, st.live.gif.hits)
             }
             st.selected = gif_restore_selection(st.live.gif, st.selected, prev_path)
         }
@@ -368,10 +384,11 @@ priv fn build_gif_actions(st: LauncherState) -> Vec<RowAction> {
     if st.live.gif.request is .Some(req) {
         if !st.live.gif.job.busy() { out.push(act_make(RowActionKind.GifConvert, "Convert to GIF · ${req.source.label()}", "play.rectangle.on.rectangle", "↵")) }
     } else if GifState.selected_item(st.live.gif, st.selected) is .Some(it) {
-        out.push(act_make(RowActionKind.CopyFile, "Copy GIF", "doc.on.doc", "↵"))
+        out.push(act_make(RowActionKind.PasteFile, "Paste GIF", "doc.on.clipboard", "↵"))
+        out.push(act_make(RowActionKind.CopyFile, "Copy GIF", "doc.on.doc", "⌘↵"))
         out.push(act_make(RowActionKind.CopyPath, "Copy Path", "link", "⌘⇧C"))
         if it.source.starts_with("https://") { out.push(act_make(RowActionKind.CopyUrl, "Copy Source Link", "link", "")) }
-        out.push(act_make(RowActionKind.RevealInFinder, if st.platform.is_macos() { "Show in Finder" } else { "Show in Folder" }, "folder", "⌘↵"))
+        out.push(act_make(RowActionKind.RevealInFinder, if st.platform.is_macos() { "Show in Finder" } else { "Show in Folder" }, "folder", "⌘⇧↵"))
     }
     act_push_refresh(mut out, RowActionKind.GifRefresh, "Reload Library")
     out.push(act_make(RowActionKind.OpenInEditor, "Edit GIF Settings", "gearshape", ""))
@@ -395,6 +412,7 @@ priv fn app_gif_action(mut st: LauncherState, host: HostHandle, kind: RowActionK
         RowActionKind.GifConvert => return app_gif_convert(mut st, host, now_ns)
         RowActionKind.GifRefresh => {
             let prev_path = if GifState.selected_item(st.live.gif, st.selected) is .Some(it) { it.path.clone() } else { "" }
+            app_gif_leave(mut st, host)
             st.live.gif.loaded = false
             app_gif_on_enter(mut st)
             app_gif_rebuild(mut st)
@@ -413,11 +431,14 @@ priv fn app_gif_action(mut st: LauncherState, host: HostHandle, kind: RowActionK
         _ => ()
     }
     if st.live.gif.request is .Some {
-        if kind is RowActionKind.CopyFile | RowActionKind.CopyResult { app_gif_convert(mut st, host, now_ns) }
+        if kind is RowActionKind.PasteFile | RowActionKind.CopyFile | RowActionKind.CopyResult { app_gif_convert(mut st, host, now_ns) }
         return ()
     }
     let it = GifState.selected_item(st.live.gif, st.selected) ?? return ()
     match kind {
+        RowActionKind.PasteFile => {
+            if !app_paste_back_file(mut st, host, it.path, it.name, now_ns) { app_set_toast(mut st, "Couldn’t paste ${it.name}", now_ns) }
+        }
         RowActionKind.CopyFile | RowActionKind.CopyResult => {
             if !host_write_clipboard_file(host, it.path) { app_set_toast(mut st, "Couldn’t copy ${it.name}", now_ns) }
             else { app_set_toast(mut st, "Copied ${it.name}", now_ns) }
@@ -432,23 +453,33 @@ priv fn app_gif_action(mut st: LauncherState, host: HostHandle, kind: RowActionK
 priv fn app_gif_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if mods.only_cmd() && key == 'r' {
         app_gif_action(mut st, host, RowActionKind.GifRefresh, now_ns)
-    } else if key == KEY_RETURN && mods.only_cmd() {
+    } else if key == KEY_RETURN && mods.cmd && mods.shift && !mods.alt && !mods.ctrl {
         app_gif_action(mut st, host, RowActionKind.RevealInFinder, now_ns)
-    } else if key == KEY_RETURN {
+    } else if key == KEY_RETURN && mods.only_cmd() {
         app_gif_action(mut st, host, RowActionKind.CopyFile, now_ns)
+    } else if key == KEY_RETURN {
+        app_gif_action(mut st, host, RowActionKind.PasteFile, now_ns)
     } else {
-        let lv = gif_grid_viewport(st.live.gif.hits.len())
-        let next = step_grid_index(st.selected, st.live.gif.hits.len(), GIF_COLS, lv.first_full_row(st.scroll_y), lv.page_rows(), key, mods)
-        app_move_selection(mut st, mut vs, lv, next, next / GIF_COLS, now_ns)
+        let lv = gif_grid_viewport(st.live.gif.layout.content_h)
+        let next = gif_nav_step(st.live.gif.layout, st.selected, lv.h, key, mods, st.platform)
+        if next != st.selected && next < st.live.gif.layout.tiles.len() {
+            let _ = app_clear_system_confirm(mut st)
+            st.selected = next
+            let new_sy = gif_reveal_tile(lv, st.scroll_y, st.live.gif.layout.tiles[next])
+            if (new_sy - st.scroll_y).abs() > 0.1 { st.input.scroll_last_ns = now_ns }
+            st.scroll_y = new_sy
+            vs.hover_row = .None
+            st.dirty = true
+        }
     }
 }
 
 priv fn app_gif_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if hit_test_footer_actions(px, py) {
         app_open_actions(mut st, host)
-    } else if hit_test_gif_tile(px, py, st.scroll_y, st.live.gif.hits.len()) is .Some(i) {
+    } else if hit_test_gif_tile(px, py, st.scroll_y, st.live.gif.layout) is .Some(i) {
         st.selected = i
-        app_gif_action(mut st, host, RowActionKind.CopyFile, now_ns)
+        app_gif_action(mut st, host, RowActionKind.PasteFile, now_ns)
     }
 }
 

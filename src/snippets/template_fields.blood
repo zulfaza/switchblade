@@ -32,6 +32,7 @@ pub struct TemplateField {
     pub input: TemplateFieldInput = TemplateFieldInput.Text
     /// Shown while the field is empty, in place of "Required" or "Optional".
     pub hint: str = ""
+    pub secret: bool = false
 }
 
 /// Where the filled snippet goes. `Typed` replaces the keyword that opened the form.
@@ -49,6 +50,7 @@ pub enum TemplateTarget {
     Quicklink { ql: Quicklink, query: str, copy_only: bool },
     /// The editor of a custom window size; `id` is the size it changes.
     WindowSize { id: Option<u64> },
+    Script { sc: ScriptCmd, stdin_text: str, run: ScriptRun },
 }
 
 /// Transient form overlay state for filling named fields before pasting, copying, or opening a
@@ -249,11 +251,13 @@ priv fn tpl_settle_choice(mut field: TemplateField) {
     field.input = TemplateFieldInput.Choice { options: all }
 }
 
-/// Expand a Quicklink URL in a single pass, replacing `{query}` and matching `{argument ...}`
-/// placeholders with trimmed, RFC 3986 percent-encoded values without ever rescanning values.
-/// Unmatched `{argument ...}` tokens stay as written.
+/// Expand a Quicklink target in a single pass, replacing `{query}` and matching `{argument ...}`
+/// placeholders with trimmed values (RFC 3986 percent-encoded for URLs, literal for local paths)
+/// without ever rescanning values. Unmatched `{argument ...}` tokens stay as written.
 priv fn tpl_expand_quicklink(url: str, query: str, fields: Vec<TemplateField>, values: Vec<str>) -> str {
-    let q_enc: str = quicklink_percent_encode(std.text.trim(query))
+    let encode = !quicklink_is_path(url)
+    let q_trim = std.text.trim(query)
+    let q_enc: str = if encode { quicklink_percent_encode(q_trim) } else { q_trim }
     let buf = std.bytes.Bytes.with_capacity(url.len() + 32)
     let run: u64 = 0
     let i: u64 = 0
@@ -269,7 +273,7 @@ priv fn tpl_expand_quicklink(url: str, query: str, fields: Vec<TemplateField>, v
                     if tpl_find_field(fields, a.name) is .Some(k) && k < values.len() {
                         if i > run { buf.push_str(url[run..i]) }
                         let value = snippet_apply_modifiers(std.text.trim(values[k]), a.modifiers)
-                        buf.push_str(if a.modifiers.contains(SnippetModifier.PercentEncode) { value } else { quicklink_percent_encode(value) })
+                        buf.push_str(if !encode || a.modifiers.contains(SnippetModifier.PercentEncode) { value } else { quicklink_percent_encode(value) })
                         i = a.end
                         run = i
                     } else {
@@ -327,6 +331,16 @@ pub fn TemplateFormState.open_quicklink(mut form: TemplateFormState, ql: Quickli
         fields.push(TemplateField { name: "Search query" })
     }
     let target = TemplateTarget.Quicklink { ql: ql.clone(), query: query.clone(), copy_only }
+    tpl_open_fields(mut form, move target, move fields)
+}
+
+/// Open the form for the positional arguments of Script Command `sc`.
+pub fn TemplateFormState.open_script(mut form: TemplateFormState, sc: ScriptCmd, stdin_text: str, run: ScriptRun) {
+    let fields: Vec<TemplateField> = []
+    for a in sc.args {
+        fields.push(TemplateField { name: a.placeholder.clone(), required: !a.optional, secret: a.password })
+    }
+    let target = TemplateTarget.Script { sc: sc.clone(), stdin_text: stdin_text.clone(), run }
     tpl_open_fields(mut form, move target, move fields)
 }
 
@@ -427,10 +441,11 @@ pub fn TemplateFormState.backspace(mut form: TemplateFormState, mods: KeyMods) {
     }
     let i = form.active
     if i >= form.inputs.len() { return () }
+    let secret = i < form.fields.len() && form.fields[i].secret
     let f = form.inputs[i].clone()
     let (s, c, a) = if ti_has_sel(f.text, f.cursor, f.anchor) {
         ti_replace_sel(f.text, f.cursor, f.anchor, "")
-    } else if mods.cmd {
+    } else if mods.cmd || (mods.alt && secret) {
         ti_delete_range(f.text, 0, f.cursor)
     } else if mods.alt {
         ti_delete_range(f.text, ti_prev_word(f.text, f.cursor), f.cursor)
@@ -444,8 +459,9 @@ pub fn TemplateFormState.move_cursor(mut form: TemplateFormState, right: bool, m
     if TemplateFormState.active_choice(form) is .Some { return TemplateFormState.step_choice(mut form, right) }
     let i = form.active
     if i >= form.inputs.len() { return () }
+    let secret = i < form.fields.len() && form.fields[i].secret
     let f = form.inputs[i].clone()
-    let target: u64 = if mods.cmd {
+    let target: u64 = if mods.cmd || (mods.alt && secret) {
         if right { f.text.len() } else { 0 }
     } else if mods.alt {
         if right { ti_next_word(f.text, f.cursor) } else { ti_prev_word(f.text, f.cursor) }
@@ -469,9 +485,11 @@ pub fn TemplateFormState.select_all(mut form: TemplateFormState) {
     TemplateFormState.set_active(mut form, f.text, n, 0)
 }
 
+/// Selected text (or whole field) for `⌘C`; always empty for masked password fields.
 pub fn TemplateFormState.selected_text(form: TemplateFormState) -> str {
     let i = form.active
     if i >= form.inputs.len() { return "" }
+    if i < form.fields.len() && form.fields[i].secret { return "" }
     let f = form.inputs[i].clone()
     if ti_has_sel(f.text, f.cursor, f.anchor) { ti_selected_text(f.text, f.cursor, f.anchor) } else { f.text }
 }
@@ -483,12 +501,13 @@ pub fn TemplateFormState.values(form: TemplateFormState) -> Vec<str> {
     out
 }
 
-/// First required field whose trimmed input is blank, if any.
+/// First required field whose input is empty (trimmed for plain text, raw for passwords), if any.
 pub fn TemplateFormState.first_missing(form: TemplateFormState) -> Option<u64> {
     let n = std.num.min(form.fields.len(), form.inputs.len())
     for i: u64 in 0..n {
-        if form.fields[i].required && std.text.trim(form.inputs[i].text).len() == 0 {
-            return .Some(i)
+        if form.fields[i].required {
+            let empty = if form.fields[i].secret { form.inputs[i].text.len() == 0 } else { std.text.trim(form.inputs[i].text).len() == 0 }
+            if empty { return .Some(i) }
         }
     }
     .None
@@ -506,6 +525,7 @@ pub fn TemplateFormState.primary_label(form: TemplateFormState) -> str {
         TemplateTarget.Snippet { delivery, .. } => if delivery is SnippetDelivery.Copy { "Copy" } else { "Paste" }
         TemplateTarget.Quicklink { copy_only, .. } => if copy_only { "Copy URL" } else { "Open" }
         TemplateTarget.WindowSize { .. } => "Save"
+        TemplateTarget.Script { .. } => "Run"
         TemplateTarget.None => "Continue"
     }
 }

@@ -125,7 +125,7 @@ priv fn app_encode_frame(mut st: LauncherState, mut vs: LauncherViewState, t_ns:
 
 /// Announce the focused app once, not on every animation frame or background launch.
 priv fn app_running_announcement(mut st: LauncherState) -> str {
-    if st.mode is ViewMode.Root && st.selected < st.rows.len() && st.live.strip_sel is .None
+    if st.mode is ViewMode.Root && st.selected < root_visible_count(st) && st.live.strip_sel is .None
         && !st.overlay.actions.open && !st.overlay.dev_inspect.open && st.overlay.card is PanelCard.None {
         let row = st.rows[st.selected]
         if row.is_running_app() {
@@ -205,13 +205,13 @@ priv fn app_present(host: HostHandle, mut st: LauncherState, mut vs: LauncherVie
 
 /// The row under the pointer in the active mode's list; modes that draw no rows return `.None`.
 priv fn app_hit_mode_row(st: LauncherState, px: f32, py: f32) -> Option<u64> {
-    if snip_editor_open(st) || template_form_open(st) || root_has_staged_create_event(st) { return .None }
+    if snip_editor_open(st) || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) { return .None }
     match st.mode {
         ViewMode.Emoji => if st.overlay.combo_ed.open { .None } else { hit_test_emoji_tile(EmojiGrid { fav: 0, ..emoji_grid_for(st) }, px, py, st.scroll_y) }
         ViewMode.Clipboard => if st.overlay.paste_deck.open { .None } else { hit_test_clip_row(px, py, st.scroll_y, st.input.clip_indices.len()) }
         ViewMode.Schedule => hit_test_list_row(sched_viewport(st.live.schedule), px, py, st.scroll_y)
-        ViewMode.Root => if st.overlay.dev_inspect.open { app_hit_dev_inspect_row(st, px, py) } else { hit_test_list_row(root_viewport(st), px, py, st.scroll_y) }
-        ViewMode.Widgets => hit_test_widget_row(px, py, widget_row_count(st))
+        ViewMode.Root => if st.overlay.dev_inspect.open { app_hit_dev_inspect_row(st, px, py) } else if screenshots_is_grid(st) { hit_test_screenshot_tile(px, py, st.scroll_y, st.rows.len()) } else { hit_test_list_row(root_viewport(st), px, py, st.scroll_y) }
+        ViewMode.Widgets => hit_test_widget_row(px, py, st.scroll_y, widget_row_count(st))
         ViewMode.Processes => hit_test_row(px, py, st.scroll_y, st.live.proc_indices.len())
         ViewMode.Audio => hit_test_list_row(audio_viewport(st.live.audio, st.query), px, py, st.scroll_y)
         ViewMode.Snippets => hit_test_snip_row(snippets_viewport(st), px, py, st.scroll_y)
@@ -224,7 +224,7 @@ priv fn app_hit_mode_row(st: LauncherState, px: f32, py: f32) -> Option<u64> {
         } else if settings_has_page(st) { settings_page_hit_row(st.panel.settings.page, px, py) } else { hit_test_list_row(settings_state_viewport(st), px, py, st.scroll_y) }
         ViewMode.AppIcon => hit_test_studio3d_finish_card(px, py)
         ViewMode.Timers => hit_test_timer_row(px, py, st.scroll_y, st.live.timers.items.len())
-        ViewMode.Gif => hit_test_gif_tile(px, py, st.scroll_y, st.live.gif.hits.len())
+        ViewMode.Gif => hit_test_gif_tile(px, py, st.scroll_y, st.live.gif.layout)
         ViewMode.Tabs => hit_test_tab_row(px, py, st.scroll_y, st.live.tabs.filtered.len())
         ViewMode.Storage => if st.storage.cleanup.reviewing {
             hit_test_list_row(storage_review_viewport(st.storage.cleanup.marks.len()), px, py, st.scroll_y)
@@ -240,9 +240,9 @@ priv fn app_hit_mode_row(st: LauncherState, px: f32, py: f32) -> Option<u64> {
     }
 }
 
-/// The Root widget under the pointer, or `.None` when the strip is empty.
+/// The Root widget under the pointer, or `.None` when the strip is empty or hidden in compact mode.
 priv fn app_hit_root_widget(st: LauncherState, px: f32, py: f32) -> Option<u64> {
-    if !st.overlay.dev_inspect.open && st.live.root_widgets.len() > 0 {
+    if !focused_compact(st) && !st.overlay.dev_inspect.open && st.live.root_widgets.len() > 0 {
         hit_test_root_widget(px, py, st.live.root_widgets.len(), root_widgets_wide_first(st.live.root_widgets), st.scroll_y)
     } else {
         .None
@@ -629,6 +629,7 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
     app_tick_clocks(mut st, host, now_epoch_s(), latest_t)
     app_hyperkey_tick(mut st, host, latest_t)
     app_gif_tick(mut st)
+    app_gif_anim_tick(mut st, host, latest_t)
     app_quit_tick(mut st, mut vs, host, latest_t)
     app_win_layout_run_tick(mut st, host, latest_t)
     app_windows_quit_tick(mut st, host, latest_t)
@@ -662,6 +663,7 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
 /// Release application resources; a schema reset retains the native panel and control socket.
 pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewState, close_host: bool) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc } {
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
+    app_gif_leave(mut st, host)
     app_dev_session_flush(mut st, vs, host)
     app_watch_stop(mut st, host)
     app_save_panel_positions(mut st, host)

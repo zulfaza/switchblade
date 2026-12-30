@@ -1,0 +1,123 @@
+/// Window Management presets and cross-display half-window cycling helpers (pure Blood).
+namespace switchblade
+
+priv const WIN_ALMOST_MAX_DEFAULT_PCT: u64 = 90
+priv const WIN_ALMOST_MAX_PRESETS: [u64; 4] = [60, 70, 80, 90]
+priv const WIN_ALMOST_MAX_PRESET_COUNT: u64 = 4
+
+/// What repeating a half-window command (Left/Right/Top/Bottom Half) does.
+@derive(Eq, Copy)
+pub enum WinHalfCycle { Sizes, Displays, None }
+
+@budget(max_heap_allocs: 0)
+pub fn WinHalfCycle.slug(c: WinHalfCycle) -> str {
+    match c { .Sizes => "sizes", .Displays => "displays", .None => "none" }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WinHalfCycle.label(c: WinHalfCycle) -> str {
+    match c { .Sizes => "Cycle ½, ⅔, ⅓", .Displays => "Cycle Displays", .None => "None" }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WinHalfCycle.from_slug(s: str) -> WinHalfCycle {
+    match s { "displays" => .Displays, "none" => .None, _ => .Sizes }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WinHalfCycle.step(c: WinHalfCycle, forward: bool) -> WinHalfCycle {
+    if forward {
+        match c { .Sizes => .Displays, .Displays => .None, .None => .Sizes }
+    } else {
+        match c { .Sizes => .None, .Displays => .Sizes, .None => .Displays }
+    }
+}
+
+/// Normalize a persisted Almost Maximize percentage to 60 / 70 / 80 / 90 (default 90).
+@budget(max_heap_allocs: 0)
+priv fn win_almost_max_normalize(pct: u64) -> u64 {
+    if pct == 60 || pct == 70 || pct == 80 || pct == 90 { pct } else { WIN_ALMOST_MAX_DEFAULT_PCT }
+}
+
+/// Step the Almost Maximize preset forward or back, wrapping across 60 / 70 / 80 / 90%.
+priv fn win_almost_max_step(cur_pct: u64, forward: bool) -> u64 {
+    let norm = win_almost_max_normalize(cur_pct)
+    let ix: u64 = 0
+    for i: u64 in 0..WIN_ALMOST_MAX_PRESET_COUNT {
+        if WIN_ALMOST_MAX_PRESETS[i] == norm { ix = i }
+    }
+    let n = WIN_ALMOST_MAX_PRESET_COUNT
+    WIN_ALMOST_MAX_PRESETS[if forward { (ix + 1) % n } else { (ix + n - 1) % n }]
+}
+
+/// Human-readable Almost Maximize size label, e.g. "80%".
+priv fn win_almost_max_label(pct: u64) -> str {
+    "${win_almost_max_normalize(pct)}%"
+}
+
+/// Move cur to one edge of the gap-inset visible rect, keeping its size and other-axis position.
+@budget(max_heap_allocs: 0)
+priv fn win_move_to_edge(cur: ui.Rect, vis: ui.Rect, cmd: WinCommand, gap: f32) -> ui.Rect {
+    let work = vis.inset(gap)
+    match cmd {
+        WinCommand.MoveToLeftEdge => ui.Rect { x: work.x, y: cur.y, w: cur.w, h: cur.h }
+        WinCommand.MoveToRightEdge => ui.Rect { x: std.num.max(work.x, work.right() - cur.w), y: cur.y, w: cur.w, h: cur.h }
+        WinCommand.MoveToTopEdge => ui.Rect { x: cur.x, y: work.y, w: cur.w, h: cur.h }
+        _ => ui.Rect { x: cur.x, y: std.num.max(work.y, work.bottom() - cur.h), w: cur.w, h: cur.h }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn win_display_before_y(displays: Vec<WinDisplay>, i: u64, j: u64) -> bool {
+    let a = displays[i].frame
+    let b = displays[j].frame
+    if a.y != b.y { a.y < b.y } else if a.x != b.x { a.x < b.x } else { i < j }
+}
+
+/// Step one display up/down in (frame.y, frame.x) order. `.None` with one display, or past the last one when `wraps` is off.
+@budget(max_heap_allocs: 0)
+priv fn win_display_step_y(displays: Vec<WinDisplay>, cur: u64, forward: bool, wraps: bool) -> Option<u64> {
+    let n = displays.len()
+    if n <= 1 { return .None }
+    let best: u64 = n
+    let wrap: u64 = 0
+    for i: u64 in 0..n {
+        if forward {
+            if win_display_before_y(displays, i, wrap) { wrap = i }
+            if win_display_before_y(displays, cur, i) && (best == n || win_display_before_y(displays, i, best)) { best = i }
+        } else {
+            if win_display_before_y(displays, wrap, i) { wrap = i }
+            if win_display_before_y(displays, i, cur) && (best == n || win_display_before_y(displays, best, i)) { best = i }
+        }
+    }
+    if best < n { .Some(best) } else if wraps { .Some(wrap) } else { .None }
+}
+
+/// Whether cur already occupies the requested half slot, including when an app's minimum size kept
+/// the immediately preceding identical half command from shrinking all the way to half.
+@budget(max_heap_allocs: 0)
+priv fn win_on_half_slot(cur: ui.Rect, half: ui.Rect, cmd: WinCommand, tol: f32, repeated: bool) -> bool {
+    if win_rects_close(cur, half, tol) { return true }
+    if !repeated { return false }
+    let same_y = (cur.y - half.y).abs() <= tol && (cur.h - half.h).abs() <= tol
+    let same_x = (cur.x - half.x).abs() <= tol && (cur.w - half.w).abs() <= tol
+    match cmd {
+        WinCommand.LeftHalf => same_y && (cur.x - half.x).abs() <= tol && cur.w > half.w
+        WinCommand.RightHalf => same_y && ((cur.right() - half.right()).abs() <= tol || (cur.x - half.x).abs() <= tol) && cur.w > half.w
+        WinCommand.TopHalf => same_x && (cur.y - half.y).abs() <= tol && cur.h > half.h
+        WinCommand.BottomHalf => same_x && ((cur.bottom() - half.bottom()).abs() <= tol || (cur.y - half.y).abs() <= tol) && cur.h > half.h
+        _ => false
+    }
+}
+
+/// Resolve the destination (display index, half command) when cycling half-slots across displays.
+@budget(max_heap_allocs: 0)
+priv fn win_half_next_display_slot(displays: Vec<WinDisplay>, cur_idx: u64, cmd: WinCommand, wraps: bool) -> (u64, WinCommand) {
+    let n = displays.len()
+    match cmd {
+        WinCommand.LeftHalf => (win_display_step(cur_idx, n, false, wraps) ?? return (cur_idx, cmd), WinCommand.RightHalf)
+        WinCommand.RightHalf => (win_display_step(cur_idx, n, true, wraps) ?? return (cur_idx, cmd), WinCommand.LeftHalf)
+        WinCommand.TopHalf => (win_display_step_y(displays, cur_idx, false, wraps) ?? return (cur_idx, cmd), WinCommand.BottomHalf)
+        _ => (win_display_step_y(displays, cur_idx, true, wraps) ?? return (cur_idx, cmd), WinCommand.TopHalf)
+    }
+}

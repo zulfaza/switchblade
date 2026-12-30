@@ -70,6 +70,11 @@ void sb_icon_draw_sf_symbol(cairo_t *cr, const char *name, uint32_t px_w, uint32
         cairo_move_to(cr, 16.8, 8.0); cairo_line_to(cr, 21.0, 12.0); cairo_line_to(cr, 16.8, 16.0);
         cairo_move_to(cr, 13.8, 6.2); cairo_line_to(cr, 10.2, 17.8);
         cairo_stroke(cr);
+    } else if (sym_eq(name, "bookmark") || sym_eq(name, "bookmark.fill")) {
+        cairo_move_to(cr, 6.5, 4.0); cairo_line_to(cr, 17.5, 4.0);
+        cairo_line_to(cr, 17.5, 20.0); cairo_line_to(cr, 12.0, 15.8);
+        cairo_line_to(cr, 6.5, 20.0); cairo_close_path(cr);
+        if (sym_has(name, "fill")) cairo_fill(cr); else cairo_stroke(cr);
     } else if (sym_eq(name, "link") || sym_eq(name, "link.badge.plus")) {
         cairo_save(cr);
         cairo_translate(cr, 12.0, 12.0); cairo_rotate(cr, -pi * 0.25); cairo_translate(cr, -12.0, -12.0);

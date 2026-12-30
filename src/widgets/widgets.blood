@@ -22,10 +22,10 @@ pub enum WidgetAction {
     MediaToggle,
 }
 
-@derive(Copy)
 pub struct WidgetSlot {
     pub kind: WidgetKind
     pub enabled: bool
+    pub plugin_key: str = ""
 }
 
 pub struct WidgetConfig {
@@ -60,6 +60,7 @@ pub struct ActiveWidget {
     pub progress: f32 = -1.0
     pub icon_kind: u8 = ICON_SF_SYMBOL
     pub action: WidgetAction = WidgetAction.None
+    pub plugin_key: str = ""
     pub plugin_slug: str = ""
     pub plugin_command: str = ""
     pub plugin_arg: str = ""
@@ -175,6 +176,25 @@ pub fn WidgetConfig.is_enabled(config: WidgetConfig, kind: WidgetKind) -> bool {
     false
 }
 
+/// True when plugin widget `key` (`<slug>/<name>`) is enabled; newly installed widgets default on.
+@budget(max_heap_allocs: 0)
+pub fn WidgetConfig.plugin_enabled(config: WidgetConfig, key: str) -> bool {
+    for s in config.slots {
+        if s.kind is WidgetKind.Plugin && s.plugin_key == key { return s.enabled }
+    }
+    true
+}
+
+/// Append slots (enabled by default) for newly discovered plugin widgets while keeping saved slots
+/// for temporarily disabled or uninstalled packs in place.
+pub fn WidgetConfig.sync_plugins(mut config: WidgetConfig, entries: Vec<PluginWidgetEntry>) {
+    for e in entries {
+        if e.key.len() > 0 && !widget_slots_contains_plugin(config.slots, e.key) {
+            config.slots.push(WidgetSlot { kind: WidgetKind.Plugin, enabled: true, plugin_key: e.key.clone() })
+        }
+    }
+}
+
 pub fn WidgetConfig.toggle(mut config: WidgetConfig, idx: u64) -> bool {
     if idx < config.slots.len() {
         config.slots[idx].enabled = !config.slots[idx].enabled
@@ -184,36 +204,46 @@ pub fn WidgetConfig.toggle(mut config: WidgetConfig, idx: u64) -> bool {
     }
 }
 
-/// Swap slot `idx` one position up or down; returns the new index.
-pub fn WidgetConfig.move_slot(mut config: WidgetConfig, idx: u64, up: bool) -> u64 {
+/// Swap two slots by index in `config.slots`.
+pub fn WidgetConfig.swap_slots(mut config: WidgetConfig, a: u64, b: u64) {
     let n = config.slots.len()
-    if up && idx > 0 && idx < n {
-        let tmp = config.slots[idx - 1]
-        config.slots[idx - 1] = config.slots[idx]
-        config.slots[idx] = tmp
-        idx - 1
-    } else if !up && idx + 1 < n {
-        let tmp = config.slots[idx + 1]
-        config.slots[idx + 1] = config.slots[idx]
-        config.slots[idx] = tmp
-        idx + 1
-    } else {
-        idx
-    }
+    if a >= n || b >= n || a == b { return () }
+    let tmp = config.slots[a].clone()
+    config.slots[a] = config.slots[b].clone()
+    config.slots[b] = tmp
 }
+
 
 pub fn WidgetConfig.encode_tsv(config: WidgetConfig) -> str {
     let out = "SWITCHBLADE_WIDGETS_V1\nPRICE\t${config.price_symbol}\n"
     for s in config.slots {
+        let slug = if s.kind is WidgetKind.Plugin {
+            if !widget_plugin_key_valid(s.plugin_key) { continue }
+            "plugin:${s.plugin_key}"
+        } else {
+            widget_kind_slug(s.kind)
+        }
         let en = if s.enabled { "1" } else { "0" }
-        out = "${out}SLOT\t${widget_kind_slug(s.kind)}\t$en\n"
+        out = "${out}SLOT\t$slug\t$en\n"
     }
     out
+}
+
+priv fn widget_plugin_key_valid(key: str) -> bool {
+    let .Some(slash) = find_sub_from(key, "/", 0) else { return false }
+    if slash == 0 || slash + 1 >= key.len() { return false }
+    ext_slug_valid(key[0..slash]) && ext_slug_valid(key[slash + 1..key.len()])
 }
 
 priv fn widget_slots_contains(slots: Vec<WidgetSlot>, k: WidgetKind) -> bool {
     for s in slots {
         if s.kind == k { break true }
+    } else { false }
+}
+
+priv fn widget_slots_contains_plugin(slots: Vec<WidgetSlot>, key: str) -> bool {
+    for s in slots {
+        if s.kind is WidgetKind.Plugin && s.plugin_key == key { break true }
     } else { false }
 }
 
@@ -226,7 +256,13 @@ pub fn WidgetConfig.decode_tsv(raw: str) -> WidgetConfig {
         let cols: Vec<str> = std.text.split(trimmed, "\t")
         if cols.len() == 2 && cols[0] == "PRICE" { symbol = price_symbol(cols[1]) ?? continue }
         if cols.len() >= 3 && cols[0] == "SLOT" {
-            if widget_kind_from_slug(cols[1]) is .Some(k) {
+            let slug = std.text.trim(cols[1])
+            if slug.starts_with("plugin:") {
+                let key = slug[7..slug.len()].clone()
+                if widget_plugin_key_valid(key) && !widget_slots_contains_plugin(slots, key) {
+                    slots.push(WidgetSlot { kind: WidgetKind.Plugin, enabled: cols[2] == "1", plugin_key: key })
+                }
+            } else if widget_kind_from_slug(slug) is .Some(k) {
                 if !widget_slots_contains(slots, k) {
                     slots.push(WidgetSlot { kind: k, enabled: cols[2] == "1" })
                 }
@@ -294,6 +330,7 @@ priv fn build_active_root_widgets(
     clip: ClipboardHistory,
     chat: ChatState,
     cat: CatalogIndex,
+    overrides: OverrideStore,
     now_s: i64,
     tz_offset_s: i64,
 ) -> Vec<ActiveWidget> {
@@ -465,9 +502,16 @@ priv fn build_active_root_widgets(
             WidgetKind.NowPlaying => {
                 if build_now_playing_widget(live.np, now_s) is .Some(aw) { out.push(aw) }
             }
-            WidgetKind.Plugin => ()
+            WidgetKind.Plugin => {
+                if plugin_widget_find_enabled(live.plugin_root.plugin_widgets, overrides, slot.plugin_key) is .Some(ei) {
+                    if plugin_widget_to_active(live.plugin_root.plugin_widgets[ei]) is .Some(aw) {
+                        out.push(aw)
+                    }
+                }
+            }
         }
     }
+    plugin_append_active_widgets(mut out, live.plugin_root.plugin_widgets, overrides, live.widgets_cfg)
     out
 }
 
@@ -535,6 +579,86 @@ priv fn root_widgets_shows(widgets: Vec<ActiveWidget>, k: WidgetKind) -> bool {
     for aw in widgets {
         if aw.kind == k { break true }
     } else { false }
+}
+
+priv fn root_widgets_shows_slot(widgets: Vec<ActiveWidget>, slot: WidgetSlot) -> bool {
+    for aw in widgets {
+        if aw.kind == slot.kind && (!(slot.kind is WidgetKind.Plugin) || aw.plugin_key == slot.plugin_key) {
+            break true
+        }
+    } else { false }
+}
+
+priv fn widget_active_uri(aw: ActiveWidget) -> str {
+    if aw.kind is WidgetKind.Plugin && aw.plugin_key.len() > 0 {
+        "widget:plugin:${aw.plugin_key}"
+    } else {
+        "widget:${widget_kind_slug(aw.kind)}"
+    }
+}
+
+priv fn widget_slot_visible(slot: WidgetSlot, entries: Vec<PluginWidgetEntry>, overrides: OverrideStore) -> bool {
+    if !(slot.kind is WidgetKind.Plugin) { return true }
+    plugin_widget_find_enabled(entries, overrides, slot.plugin_key) is .Some
+}
+
+/// Indices into `st.live.widgets_cfg.slots` shown in Root Widgets (hiding disabled or uninstalled plugin packs).
+priv fn widget_visible_slot_indices(st: LauncherState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i: u64 in 0..st.live.widgets_cfg.slots.len() {
+        if widget_slot_visible(st.live.widgets_cfg.slots[i], st.live.plugin_root.plugin_widgets, st.overrides) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn widget_visible_slot_at(st: LauncherState, row_i: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for i: u64 in 0..st.live.widgets_cfg.slots.len() {
+        if widget_slot_visible(st.live.widgets_cfg.slots[i], st.live.plugin_root.plugin_widgets, st.overrides) {
+            if seen == row_i { return .Some(i) }
+            seen = seen + 1
+        }
+    }
+    .None
+}
+
+priv fn widget_visible_row_for_slot(st: LauncherState, slot_i: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for i: u64 in 0..st.live.widgets_cfg.slots.len() {
+        if widget_slot_visible(st.live.widgets_cfg.slots[i], st.live.plugin_root.plugin_widgets, st.overrides) {
+            if i == slot_i { return .Some(seen) }
+            seen = seen + 1
+        }
+    }
+    .None
+}
+
+priv fn widget_slot_title(st: LauncherState, slot_i: u64) -> str {
+    let slot = st.live.widgets_cfg.slots[slot_i]
+    if slot.kind is WidgetKind.Plugin {
+        if plugin_widget_find_enabled(st.live.plugin_root.plugin_widgets, st.overrides, slot.plugin_key) is .Some(ei) {
+            return plugin_widget_row_title(st.live.plugin_root.plugin_widgets[ei])
+        }
+    }
+    widget_kind_title(slot.kind)
+}
+
+/// True when an enabled slot sits past the three cards currently filling the Root strip.
+priv fn widget_slot_overflowed(st: LauncherState, slot_i: u64) -> bool {
+    if slot_i >= st.live.widgets_cfg.slots.len() || st.live.root_widgets.len() < WIDGET_STRIP_MAX {
+        return false
+    }
+    let slot = st.live.widgets_cfg.slots[slot_i]
+    if !slot.enabled || root_widgets_shows_slot(st.live.root_widgets, slot) { return false }
+    let shown_before: u64 = 0
+    for i: u64 in 0..slot_i {
+        if root_widgets_shows_slot(st.live.root_widgets, st.live.widgets_cfg.slots[i]) {
+            shown_before = shown_before + 1
+        }
+    }
+    shown_before >= WIDGET_STRIP_MAX
 }
 
 /// True when the first card is a Schedule widget with a Join pill beside a second widget (gets 62% width).

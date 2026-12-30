@@ -1,9 +1,14 @@
 /// Fallback commands: the rows Root ends a search with when nothing answers it inline, chosen and
-/// ordered in Settings › Search › Fallback Commands from every quicklink plus Ask AI and Search Files. A
-/// quicklink's key is its `ql:<keyword>` key, the others' their command's slug. overrides.tsv keeps one `FB` row
-/// per chosen key in order (a lone `FB` row for none); a file without any keeps Google, then GitHub.
+/// ordered in Settings › Search › Fallback Commands from Search Files, Define, Ask AI, and every
+/// quicklink. A quicklink's key is `ql:<keyword>`; built-ins use their command slug. overrides.tsv
+/// keeps one `FB` row per chosen key in order (a lone `FB` row for none); a file without any uses
+/// Search Files, Define, Google, then GitHub.
 namespace switchblade
 
+priv const FALLBACK_SEARCH_FILES_TITLE: str = "Search Files"
+priv const FALLBACK_SEARCH_FILES_SYMBOL: str = "folder.fill"
+priv const FALLBACK_DEFINE_TITLE: str = "Define"
+priv const FALLBACK_DEFINE_SYMBOL: str = "book.closed.fill"
 priv const FALLBACK_ASK_AI_TITLE: str = "Ask AI"
 priv const FALLBACK_ASK_AI_SYMBOL: str = "bubble.left.and.text.bubble.right"
 /// Settings › Search › Fallback Commands' symbol, on its row and its page's footer.
@@ -18,7 +23,7 @@ pub enum CommandRun {
     OpenUrl { url: str }
 }
 
-/// One Settings › Fallback Commands row: a quicklink, Ask AI or Search Files, and whether Root shows it.
+/// One Settings › Fallback Commands row: a built-in command or quicklink, and whether Root shows it.
 pub struct FallbackItem {
     pub key: str
     pub title: str
@@ -27,17 +32,22 @@ pub struct FallbackItem {
     pub on: bool = false
 }
 
-/// Ask AI's fallback key: the Ask AI command's slug.
-priv fn fallback_ask_ai_key() -> str {
-    cmd_slug(SystemAction.OpenChat)
-}
-
 /// Search Files' fallback key: the Search Files command's slug.
 priv fn fallback_search_files_key() -> str {
     cmd_slug(SystemAction.SearchFiles)
 }
 
-/// The fallback that `row` is, or "" when it is a quicklink or not a fallback.
+/// Define's fallback key: the Dictionary command's slug.
+priv fn fallback_define_key() -> str {
+    cmd_slug(SystemAction.OpenDictionary)
+}
+
+/// Ask AI's fallback key: the Ask AI command's slug.
+priv fn fallback_ask_ai_key() -> str {
+    cmd_slug(SystemAction.OpenChat)
+}
+
+/// The command fallback that `row` is, or "" when it is a quicklink or not a fallback.
 priv fn row_fallback_key(row: DisplayRow) -> str {
     match row.run {
         .AskAi { .. } => fallback_ask_ai_key()
@@ -46,9 +56,20 @@ priv fn row_fallback_key(row: DisplayRow) -> str {
     }
 }
 
-/// The fallbacks before anyone picks their own: Google, then GitHub.
+/// Built-in fallback keys in the order Settings offers them when switched off.
+priv fn fallback_builtin_keys() -> Vec<str> {
+    [fallback_search_files_key(), fallback_define_key(), fallback_ask_ai_key()]
+}
+
+/// The fallbacks before anyone picks their own: Search Files, Define, Google, then GitHub.
 priv fn fallback_default_keys() -> Vec<str> {
-    ["ql:g", "ql:gh"]
+    [fallback_search_files_key(), fallback_define_key(), "ql:g", "ql:gh"]
+}
+
+/// True when `row` is a Root command fallback (Ask AI or Search Files) carrying the query.
+@budget(max_heap_allocs: 0)
+priv fn row_is_cmd_fallback(row: DisplayRow) -> bool {
+    row.run is CommandRun.AskAi || row.run is CommandRun.SearchFiles
 }
 
 priv fn fallback_has(keys: Vec<str>, key: str) -> bool {
@@ -100,13 +121,35 @@ priv fn fallbacks_encode(mut buf: std.bytes.Bytes, o: OverrideStore) {
     }
 }
 
-/// Keys from a comma-separated list (`--fallbacks ai,g,wiki`): `ai` or `ask` is Ask AI, `files`
-/// is Search Files, a bare keyword is that quicklink, a full key stays as written, and `none` (or nothing) chooses none.
+/// Normalize one lowercased, trimmed fallback token (`files`, `define`, `ai`, full key, or bare
+/// quicklink keyword) into its canonical key.
+priv fn fallback_normalize_token(p: str) -> str {
+    if p == "files" || p == "search_files" {
+        fallback_search_files_key()
+    } else if p == "define" || p == "dict" || p == "dictionary" {
+        fallback_define_key()
+    } else if p == "ai" || p == "ask" {
+        fallback_ask_ai_key()
+    } else if p.len() == 0 || p == "none" || std.text.contains(p, ":") {
+        p.clone()
+    } else {
+        "ql:$p"
+    }
+}
+
+/// True when `key` is a known built-in fallback key or a non-empty `ql:<keyword>` key.
+priv fn fallback_is_valid_key(key: str) -> bool {
+    fallback_has(fallback_builtin_keys(), key) || (key.starts_with("ql:") && key.len() > 3)
+}
+
+/// Keys from a comma-separated list (`--fallbacks files,define,ai,g`): shorthand names map to their
+/// built-in command, a bare keyword is that quicklink, a full key stays as written, and `none`
+/// (or nothing) chooses none.
 priv fn fallback_parse_list(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     for part in std.text.split(raw, ",") {
         let p = std.text.lower(std.text.trim(part))
-        let k: str = if p == "ai" || p == "ask" { fallback_ask_ai_key() } else if p == "files" { fallback_search_files_key() } else if p.len() == 0 || p == "none" || std.text.contains(p, ":") { p.clone() } else { "ql:$p" }
+        let k = fallback_normalize_token(p)
         if k.len() > 0 && k != "none" && !fallback_has(out, k) { out.push(k) }
     }
     out
@@ -114,6 +157,12 @@ priv fn fallback_parse_list(raw: str) -> Vec<str> {
 
 /// The row `key` names, or None when it names nothing there is (a removed quicklink).
 priv fn fallback_item_for(links: Vec<Quicklink>, key: str, on: bool) -> Option<FallbackItem> {
+    if key == fallback_search_files_key() {
+        return .Some(FallbackItem { key: key.clone(), title: FALLBACK_SEARCH_FILES_TITLE, detail: "Files", symbol: FALLBACK_SEARCH_FILES_SYMBOL, on })
+    }
+    if key == fallback_define_key() {
+        return .Some(FallbackItem { key: key.clone(), title: FALLBACK_DEFINE_TITLE, detail: "Dictionary", symbol: FALLBACK_DEFINE_SYMBOL, on })
+    }
     if key == fallback_ask_ai_key() {
         return .Some(FallbackItem { key: key.clone(), title: FALLBACK_ASK_AI_TITLE, detail: "OpenCode", symbol: FALLBACK_ASK_AI_SYMBOL, on })
     }
@@ -128,16 +177,16 @@ priv fn fallback_item_for(links: Vec<Quicklink>, key: str, on: bool) -> Option<F
     .None
 }
 
-/// Every fallback Settings offers: the chosen ones first in their order, then Ask AI, Search Files
-/// and each other quicklink in the Quicklinks list's order.
+/// Every fallback Settings offers: the chosen ones first in their order, then the remaining built-in
+/// fallbacks and each other quicklink in the Quicklinks list's order.
 priv fn fallback_items(links: Vec<Quicklink>, keys: Vec<str>) -> Vec<FallbackItem> {
     let out: Vec<FallbackItem> = []
     for k in keys {
         if fallback_item_for(links, k, true) is .Some(it) { out.push(it) }
     }
-    for k in [fallback_ask_ai_key(), fallback_search_files_key()] {
-        if !fallback_has(keys, k) {
-            if fallback_item_for(links, k, false) is .Some(it) { out.push(it) }
+    for bk in fallback_builtin_keys() {
+        if !fallback_has(keys, bk) {
+            if fallback_item_for(links, bk, false) is .Some(it) { out.push(it) }
         }
     }
     for l in links {
@@ -213,31 +262,53 @@ priv fn fallback_summary(items: Vec<FallbackItem>) -> str {
     if n == 0 { "None" } else if n == 1 { names[0].clone() } else if n == 2 { "${names[0]}, ${names[1]}" } else { "${names[0]}, ${names[1]} +${n - 2}" }
 }
 
-/// Root's fallback row for the command `key`: Ask AI asks `q` itself, Search Files searches it.
-priv fn fallback_command_row(cmds: Vec<SystemCmd>, key: str, q: str) -> Option<DisplayRow> {
+priv fn fallback_find_cmd(cmds: Vec<SystemCmd>, slug: str) -> Option<u64> {
     for i: u64 in 0..cmds.len() {
-        if cmds[i].slug == key {
-            let rc = RankReceipt { rank_key: pack_rank_key(1, 10000, 10000, 0, 0), stratum: 1 }
-            let row = DisplayRow { copy_text: q.clone(), uri_key: "", ..row_from_cmd_rc(cmds, CmdId { raw: i.to_u32() }, false, rc) }
-            return .Some(if key == fallback_ask_ai_key() {
-                DisplayRow { title: "Ask AI \"$q\"", subtitle: "OpenCode", kind_label: FALLBACK_ASK_AI_TITLE, run: CommandRun.AskAi { prompt: q.clone() }, run_label: "Ask", ..row }
-            } else {
-                DisplayRow { title: "Search Files for \"$q\"", subtitle: "", kind_label: "Search Files", run: CommandRun.SearchFiles { query: q.clone() }, run_label: "Search", ..row }
-            })
-        }
+        if cmds[i].slug == slug { return .Some(i) }
     }
     .None
 }
 
-/// Root's fallback rows for `query` in the chosen order: a quicklink searches it (or opens, when its
-/// URL takes no query), Ask AI asks it and Search Files looks for it. A blank or multi-line query gets none.
+/// Root's Search Files fallback row: ↵ opens Search Files with the query pre-filled.
+priv fn fallback_search_files_row(cmds: Vec<SystemCmd>, q: str) -> Option<DisplayRow> {
+    let i = fallback_find_cmd(cmds, fallback_search_files_key()) ?? return .None
+    let rc = RankReceipt { rank_key: pack_rank_key(1, 10000, 10000, 0, 0), stratum: 1 }
+    let row = row_from_cmd_rc(cmds, CmdId { raw: i.to_u32() }, false, rc)
+    .Some(DisplayRow { title: "Search Files for \"$q\"", subtitle: "Files", kind_label: FALLBACK_SEARCH_FILES_TITLE, run_label: "Search", copy_text: q.clone(), uri_key: "", run: CommandRun.SearchFiles { query: q.clone() }, ..row })
+}
+
+/// Root's Define fallback row for a qualifying single-word query when Dictionary is available.
+priv fn fallback_define_row(cmds: Vec<SystemCmd>, q: str) -> Option<DisplayRow> {
+    let _ = fallback_find_cmd(cmds, fallback_define_key()) ?? return .None
+    let w = dict_fallback_word(q) ?? return .None
+    .Some(dict_fallback_row(w))
+}
+
+/// Root's Ask AI fallback row: asks the query itself (↵ opens Ask AI and sends it).
+priv fn fallback_ask_ai_row(cmds: Vec<SystemCmd>, q: str) -> Option<DisplayRow> {
+    let i = fallback_find_cmd(cmds, fallback_ask_ai_key()) ?? return .None
+    let rc = RankReceipt { rank_key: pack_rank_key(1, 10000, 10000, 0, 0), stratum: 1 }
+    let row = row_from_cmd_rc(cmds, CmdId { raw: i.to_u32() }, false, rc)
+    .Some(DisplayRow { title: "Ask AI \"$q\"", subtitle: "OpenCode", kind_label: FALLBACK_ASK_AI_TITLE, run_label: "Ask", copy_text: q.clone(), uri_key: "", run: CommandRun.AskAi { prompt: q.clone() }, ..row })
+}
+
+/// Root's fallback rows for `query` in the chosen order: Search Files opens with it, Define looks up
+/// a qualifying single word, Ask AI asks it, and a quicklink searches it (or opens, when its URL
+/// takes no query). A blank or multi-line query gets none.
 priv fn fallback_rows(links: Vec<Quicklink>, cmds: Vec<SystemCmd>, keys: Vec<str>, query: str) -> Vec<DisplayRow> {
     let out: Vec<DisplayRow> = []
     let q = std.text.trim(query)
     if q.len() == 0 || std.text.contains(query, "\n") || std.text.contains(query, "\r") { return out }
+    let files = fallback_search_files_key()
+    let def = fallback_define_key()
+    let ask = fallback_ask_ai_key()
     for k in keys {
-        if k == fallback_ask_ai_key() || k == fallback_search_files_key() {
-            if fallback_command_row(cmds, k, q) is .Some(row) { out.push(row) }
+        if k == files {
+            if fallback_search_files_row(cmds, q) is .Some(row) { out.push(row) }
+        } else if k == def {
+            if fallback_define_row(cmds, q) is .Some(row) { out.push(row) }
+        } else if k == ask {
+            if fallback_ask_ai_row(cmds, q) is .Some(row) { out.push(row) }
         } else if k.starts_with("ql:") {
             if quicklink_fallback_match(links, k[3..k.len()].clone(), q) is .Some(m) { out.push(row_from_quicklink_match(m, 1)) }
         }
@@ -249,7 +320,7 @@ priv fn fallback_rows(links: Vec<Quicklink>, cmds: Vec<SystemCmd>, keys: Vec<str
 priv fn build_command_run_actions(row: DisplayRow) -> Vec<RowAction> {
     match row.run {
         .AskAi { .. } => [act_make(RowActionKind.RunCommand, "Ask AI", FALLBACK_ASK_AI_SYMBOL, "↵")]
-        .SearchFiles { .. } => [act_make(RowActionKind.RunCommand, "Search Files", "folder", "↵")]
+        .SearchFiles { .. } => [act_make(RowActionKind.RunCommand, FALLBACK_SEARCH_FILES_TITLE, FALLBACK_SEARCH_FILES_SYMBOL, "↵")]
         .OpenUrl { .. } => build_typed_url_actions()
         .Catalog => if row.uri_key == DIRECT_PATH_URI_KEY { build_direct_path_actions() } else { build_command_actions(row.run_label) }
     }

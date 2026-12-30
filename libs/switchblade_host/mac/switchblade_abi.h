@@ -285,7 +285,7 @@ float    switchblade_mac_measure_text_active(const uint8_t *text, uint64_t text_
 uint64_t switchblade_mac_should_reduce_motion(void);
 uint64_t switchblade_mac_set_animations(uint64_t on);
 
-// Thumbnail, favicon & clipboard preview image slots (1..256 in libs/ui via blood_ui_image).
+// Thumbnail, favicon & clipboard preview image slots (1..240 in libs/ui via blood_ui_image; 241..256 are reserved for animated GIFs).
 uint64_t switchblade_mac_resolve_thumb(uint64_t host, uint64_t kind, const uint8_t *spec, uint64_t spec_len, uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli);
 uint64_t switchblade_mac_evict_thumb(uint64_t host, const uint8_t *path, uint64_t path_len);
 
@@ -329,6 +329,7 @@ uint64_t switchblade_mac_tabs_request(uint64_t host);
 uint64_t switchblade_mac_tabs_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_tab_focus(uint64_t host, const uint8_t *bundle, uint64_t bundle_len, uint64_t win_idx, uint64_t tab_idx);
 uint64_t switchblade_mac_tab_close(uint64_t host, const uint8_t *bundle, uint64_t bundle_len, uint64_t win_idx, uint64_t tab_idx);
+uint64_t switchblade_mac_firefox_bookmarks_read(const uint8_t *db_path, uint64_t db_path_len, uint8_t *buf, uint64_t cap);
 
 // Media transport & Now Playing.
 uint64_t switchblade_mac_media_request(uint64_t host, const uint8_t *art_dir, uint64_t art_dir_len);

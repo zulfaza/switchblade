@@ -338,7 +338,176 @@ test "proc_is_protected guards pid <= 1 and local OpenCode server on port 4096 w
 
             st.selected = 1
             app_exec_proc_action(mut st, mut vs, host, RowActionKind.KillTerm, 500)
+            assert st.overlay.confirm_action == .Some(ConfirmTarget.PortKill { pid: 4821, port: 3000, force: false })
+            assert st.overlay.toast == "Press ↵ or click again to quit node :3000 (PID 4821)"
+            app_exec_proc_action(mut st, mut vs, host, RowActionKind.KillTerm, 600)
+            assert st.overlay.confirm_action is .None
             assert st.overlay.toast == "Sent SIGTERM to PID 4821"
+
+            // Protected process refuses immediately without arming, and clears any prior arm.
+            app_exec_proc_action(mut st, mut vs, host, RowActionKind.KillTerm, 700)
+            assert st.overlay.confirm_action is .Some
+            st.selected = 0
+            app_exec_proc_action(mut st, mut vs, host, RowActionKind.KillTerm, 800)
+            assert st.overlay.confirm_action is .None
+            assert st.overlay.toast == "Protected process (OpenCode server)"
+        }
+    }
+}
+
+priv fn port_kill_test_launcher() -> LauncherState {
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.catalog.cmds = builtin_commands()
+    st.live.procs = [
+        proc_test_entry(4821, "node", 142, 218, 3000u16, "node next dev -p 3000"),
+        proc_test_entry(4822, "bun", 80, 140, 3000u16, "bun run dev --port 3000"),
+        proc_test_entry(5104, "vite", 60, 120, 3001u16, "vite --port 3001"),
+        proc_test_entry(7402, "worker", 10, 64, 0u16, "worker --loop"),
+    ]
+    st
+}
+
+test "root :port kill requires two-step confirm on click and Return, and keys on PID, port, and kind" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = port_kill_test_launcher()
+
+            app_set_query_plain(mut st, ":3000")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() == 2
+            assert st.rows[0].proc_pid == 4821 && st.rows[1].proc_pid == 4822
+
+            let lv = root_viewport(st)
+            let y0 = lv.row_y(st.scroll_y, 0) + lv.row_height(0) * 0.5
+            let y1 = lv.row_y(st.scroll_y, 1) + lv.row_height(1) * 0.5
+
+            // First click arms without killing; toast stays visible for the full confirm window.
+            app_handle_mouse_down(mut st, mut vs, host, 120.0, y0, 0, 1000)
+            assert st.overlay.confirm_action == .Some(ConfirmTarget.PortKill { pid: 4821, port: 3000, force: false })
+            assert st.overlay.toast_until_ns == 1000 + CONFIRM_ARM_TTL_NS
+            assert st.overlay.toast == "Press ↵ or click again to quit node :3000 (PID 4821)"
+
+            // Clicking a different PID on the same port re-arms instead of killing it.
+            app_handle_mouse_down(mut st, mut vs, host, 120.0, y1, 0, 1500)
+            assert st.selected == 1
+            assert st.overlay.confirm_action == .Some(ConfirmTarget.PortKill { pid: 4822, port: 3000, force: false })
+            assert st.overlay.toast == "Press ↵ or click again to quit bun :3000 (PID 4822)"
+
+            // Second click on that same row confirms and terminates it.
+            app_handle_mouse_down(mut st, mut vs, host, 120.0, y1, 0, 2000)
+            assert st.overlay.confirm_action is .None
+            assert st.overlay.toast == "Sent SIGTERM to PID 4822"
+
+            // First Return arms; switching to KillForce re-arms instead of killing; second KillForce kills.
+            st.selected = 0
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3000)
+            assert st.overlay.confirm_action == .Some(ConfirmTarget.PortKill { pid: 4821, port: 3000, force: false })
+            st.platform = Platform.Linux
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 3500)
+            assert st.overlay.confirm_action == .Some(ConfirmTarget.PortKill { pid: 4821, port: 3000, force: true })
+            assert st.overlay.toast == "Press Ctrl+↵ again to force kill node :3000 (PID 4821)"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 4000)
+            assert st.overlay.confirm_action is .None
+            assert st.overlay.toast == "Force killed PID 4821"
+
+            // macOS force-kill toast and missing-name fallback.
+            assert proc_kill_confirm_toast("node", 4821, 3000, true, Platform.MacOS) == "Press ⌘↵ again to force kill node :3000 (PID 4821)"
+            assert proc_kill_confirm_toast("", 9999, 8080, false, Platform.Linux) == "Press ↵ or click again to quit :8080 (PID 9999)"
+
+            // Same PID on a different port re-arms instead of confirming.
+            app_exec_pid_port_action(mut st, mut vs, host, 4821, 3000, RowActionKind.KillTerm, 5000)
+            app_exec_pid_port_action(mut st, mut vs, host, 4821, 3001, RowActionKind.KillTerm, 5100)
+            assert st.overlay.confirm_action == .Some(ConfirmTarget.PortKill { pid: 4821, port: 3001, force: false })
+
+            // Non-port process (port 0) still terminates immediately and clears any stale port arm.
+            app_exec_pid_port_action(mut st, mut vs, host, 7402, 0, RowActionKind.KillTerm, 5200)
+            assert st.overlay.confirm_action is .None
+            assert st.overlay.toast == "Sent SIGTERM to PID 7402"
+        }
+    }
+}
+
+test "port kill confirm disarms on Esc, query edit, selection change, timeout, hide, and instant actions" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = port_kill_test_launcher()
+
+            app_set_query_plain(mut st, ":3000")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() == 2
+
+            // Timeout re-arms instead of killing; next Return inside the new window kills.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000)
+            let expired = 1000 + CONFIRM_ARM_TTL_NS + 1
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, expired)
+            assert st.overlay.confirm_action == .Some(ConfirmTarget.PortKill { pid: 4821, port: 3000, force: false })
+            assert st.overlay.toast_until_ns == expired + CONFIRM_ARM_TTL_NS
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, expired + 200)
+            assert st.overlay.confirm_action is .None && st.overlay.toast == "Sent SIGTERM to PID 4821"
+
+            // Esc disarms without clearing the query or hiding the panel.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 10_000)
+            assert st.overlay.confirm_action is .Some
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 10_500)
+            assert st.overlay.confirm_action is .None
+            assert st.overlay.toast == "" && st.visible && st.query == ":3000"
+
+            // Moving selection disarms.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 11_000)
+            assert st.overlay.confirm_action is .Some
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 11_500)
+            assert st.selected == 1 && st.overlay.confirm_action is .None && st.overlay.toast == ""
+
+            // Typing into the query disarms.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 12_000)
+            assert st.overlay.confirm_action is .Some
+            app_handle_text(mut st, mut vs, host, '1', 12_500)
+            assert st.query == ":30001" && st.overlay.confirm_action is .None && st.overlay.toast == ""
+
+            // CopyPid, CopyCurl, and OpenPortUrl remain instant and clear any prior arm.
+            app_set_query_plain(mut st, ":3000")
+            app_refresh_results(mut st, mut vs, host)
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.KillTerm, 13_000)
+            assert st.overlay.confirm_action is .Some
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyPid, 13_100)
+            assert st.overlay.confirm_action is .None && st.overlay.toast == "Copied PID 4821"
+
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.KillTerm, 13_200)
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyCurl, 13_300)
+            assert st.overlay.confirm_action is .None && st.overlay.toast == "Copied curl -s http://localhost:3000"
+
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.KillTerm, 13_400)
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.OpenPortUrl, 13_500)
+            assert !st.visible && st.overlay.confirm_action is .None
+
+            // Mutual exclusion with destructive system-command confirmation, and hide disarms.
+            st.visible = true
+            app_run_system_action(mut st, mut vs, host, SystemAction.ShutDown, 14_000)
+            assert st.overlay.confirm_action == .Some(ConfirmTarget.System { action: SystemAction.ShutDown })
+            app_exec_pid_port_action(mut st, mut vs, host, 4821, 3000, RowActionKind.KillTerm, 14_100)
+            assert st.overlay.confirm_action is .Some(ConfirmTarget.PortKill { .. })
+            app_run_system_action(mut st, mut vs, host, SystemAction.Restart, 14_200)
+            assert st.overlay.confirm_action == .Some(ConfirmTarget.System { action: SystemAction.Restart })
+            app_exec_pid_port_action(mut st, mut vs, host, 4821, 3000, RowActionKind.KillTerm, 14_300)
+            app_hide(mut st, host)
+            assert st.overlay.confirm_action is .None
+
+            // Clicking a different row in Processes mode disarms an armed port kill.
+            st.visible = true
+            app_enter_mode(mut st, mut vs, host, ViewMode.Processes)
+            app_refresh_results(mut st, mut vs, host)
+            st.selected = 0
+            app_exec_proc_action(mut st, mut vs, host, RowActionKind.KillTerm, 15_000)
+            assert st.overlay.confirm_action is .Some
+            let plv = root_list_viewport(st.live.proc_indices.len())
+            let py1 = plv.row_y(st.scroll_y, 1) + plv.row_height(1) * 0.5
+            app_handle_mouse_down(mut st, mut vs, host, 120.0, py1, 0, 15_100)
+            assert st.selected == 1 && st.overlay.confirm_action is .None && st.overlay.toast == ""
         }
     }
 }

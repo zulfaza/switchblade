@@ -12,7 +12,8 @@
 #define SB_IMAGE_MAX_DIM        8192u
 #define SB_IMAGE_MAX_PIXELS     25165824uLL
 
-#define SB_THUMB_SLOT_CAP       256u
+// Slots 241..256 are reserved for animated GIF playback (src/gif/gif_anim.blood).
+#define SB_THUMB_SLOT_CAP       240u
 #define SB_THUMB_MAX_BYTES      (48u * 1024u * 1024u)
 #define SB_THUMB_QUEUE_CAP      64u
 #define SB_THUMB_READY_CAP      64u

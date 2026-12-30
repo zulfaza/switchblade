@@ -42,7 +42,7 @@ void     gui2_camera_destroy(void *h);
 // Async notification callback typedef shared across macOS host modules.
 typedef void (*Gui2AsyncNotifyCb)(void *ctx, int32_t menu_a);
 
-// Thumbnail, favicon & clipboard preview loader (thumb_mac.m) onto blood_ui_image slots 1..256.
+// Thumbnail, favicon & clipboard preview loader (thumb_mac.m) onto blood_ui_image slots 1..240 (241..256 reserved for GIFs).
 typedef struct SwitchbladeThumbCache SwitchbladeThumbCache;
 SwitchbladeThumbCache *switchblade_thumbs_create(uint64_t host, bool headless);
 void                   switchblade_thumbs_sync(SwitchbladeThumbCache *tc);

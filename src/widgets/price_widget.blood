@@ -111,7 +111,7 @@ priv fn price_widget(live: LiveWidgetsState, now_s: i64) -> ActiveWidget {
 
 /// The widget never issues requests for hidden slots, typed drafts, or synthetic sessions.
 priv fn price_visible(st: LauncherState) -> bool {
-    st.visible && (root_is_empty(st) || st.mode is ViewMode.Widgets)
+    st.visible && root_widgets_visible(st)
         && st.live.widgets_cfg.is_enabled(WidgetKind.Price) && root_widgets_shows(st.live.root_widgets, WidgetKind.Price)
 }
 
@@ -172,8 +172,13 @@ priv fn app_price_accept_stock(mut st: LauncherState, q: StockQuote, now_s: i64)
 
 /// A draft replaces the switches with one local follow action, or validation help.
 priv fn widget_row_count(st: LauncherState) -> u64 {
-    if st.query.len() == 0 { st.live.widgets_cfg.slots.len() }
-    else if price_symbol(st.query) is .Some { 1 } else { 0 }
+    if st.query.len() == 0 {
+        let n: u64 = 0
+        for slot in st.live.widgets_cfg.slots {
+            if widget_slot_visible(slot, st.live.plugin_root.plugin_widgets, st.overrides) { n = n + 1 }
+        }
+        n
+    } else if price_symbol(st.query) is .Some { 1 } else { 0 }
 }
 
 priv fn price_follow_labels(sym: str) -> (str, str) {
@@ -187,23 +192,50 @@ pub struct WidgetRow {
     pub kind: WidgetKind
     pub title: str
     pub desc: str
+    pub symbol: str
+    pub uri_key: str
+    pub plugin_key: str = ""
     pub enabled: bool
 }
 
 priv fn widget_display_row(st: LauncherState, i: u64) -> WidgetRow {
     if price_symbol(st.query) is .Some(sym) {
         let (title, desc) = price_follow_labels(sym)
-        return WidgetRow { kind: WidgetKind.Price, title, desc, enabled: true }
+        return WidgetRow { kind: WidgetKind.Price, title, desc, symbol: PRICE_ICON, uri_key: "widget:follow", enabled: true }
     }
-    let slot = st.live.widgets_cfg.slots[i]
-    let title = if slot.kind is WidgetKind.Price { "Price · ${st.live.widgets_cfg.price_symbol}" } else { widget_kind_title(slot.kind) }
-    WidgetRow { kind: slot.kind, title, desc: widget_kind_desc(slot.kind), enabled: slot.enabled }
+    let slot_i = widget_visible_slot_at(st, i) ?? return WidgetRow {
+        kind: WidgetKind.Plugin, title: "", desc: "", symbol: EXT_DEFAULT_SYMBOL, uri_key: "widget:plugin", enabled: false,
+    }
+    let slot = st.live.widgets_cfg.slots[slot_i]
+    let (title, base_desc, symbol, uri_key) = if slot.kind is WidgetKind.Plugin {
+        match plugin_widget_find_enabled(st.live.plugin_root.plugin_widgets, st.overrides, slot.plugin_key) {
+            .Some(ei) => {
+                let e = st.live.plugin_root.plugin_widgets[ei]
+                let t = plugin_widget_row_title(e)
+                let d = if e.pack_title.len() > 0 && e.pack_title != t {
+                    "${e.pack_title} plugin"
+                } else {
+                    widget_kind_desc(WidgetKind.Plugin)
+                }
+                let sym = if e.symbol.len() > 0 { e.symbol.clone() } else { EXT_DEFAULT_SYMBOL }
+                (t, d, sym, "widget:plugin:${e.key}")
+            }
+            .None => (widget_kind_title(slot.kind), widget_kind_desc(slot.kind), EXT_DEFAULT_SYMBOL, "widget:plugin:${slot.plugin_key}")
+        }
+    } else {
+        let t = if slot.kind is WidgetKind.Price { "Price · ${st.live.widgets_cfg.price_symbol}" } else { widget_kind_title(slot.kind) }
+        (t, widget_kind_desc(slot.kind), widget_kind_symbol(slot.kind), "widget:${widget_kind_slug(slot.kind)}")
+    }
+    let desc = if widget_slot_overflowed(st, slot_i) { "$base_desc · Move up to show" } else { base_desc }
+    WidgetRow { kind: slot.kind, title, desc, symbol, uri_key, plugin_key: slot.plugin_key.clone(), enabled: slot.enabled }
 }
 
 priv fn price_focused(st: LauncherState) -> bool {
     if !price_visible(st) { return false }
     if st.mode is ViewMode.Widgets {
-        return st.query.len() == 0 && st.selected < st.live.widgets_cfg.slots.len() && st.live.widgets_cfg.slots[st.selected].kind is WidgetKind.Price
+        if st.query.len() > 0 { return false }
+        let slot_i = widget_visible_slot_at(st, st.selected) ?? return false
+        return st.live.widgets_cfg.slots[slot_i].kind is WidgetKind.Price
     }
     let i = st.live.strip_sel ?? return false
     i < st.live.root_widgets.len() && st.live.root_widgets[i].kind is WidgetKind.Price
@@ -278,7 +310,10 @@ priv fn app_follow_price(mut st: LauncherState, mut vs: LauncherViewState, host:
     }
     app_set_query_plain(mut st, "")
     app_refresh_results(mut st, mut vs, host)
-    if st.mode is ViewMode.Widgets { st.selected = idx }
+    if st.mode is ViewMode.Widgets {
+        st.selected = widget_visible_row_for_slot(st, idx) ?? 0
+        st.scroll_y = widgets_list_viewport(widget_row_count(st)).reveal(st.scroll_y, st.selected)
+    }
     let msg = if root_widgets_shows(st.live.root_widgets, WidgetKind.Price) { "Following $sym" } else { "Following $sym · Move Price up in Widgets to show it" }
     app_set_toast(mut st, msg, now_ns)
 }

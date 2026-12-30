@@ -56,6 +56,8 @@ extern void *ui_win_hwnd_for_host(uint64_t host) __attribute__((weak));
 #define WB_SCRIPT_TIMEOUT_MS   15000u
 #define WB_EXT_NET_TIMEOUT_MS  120000u
 #define WB_SCRIPT_DETACHED_BIT 512u
+#define WB_SCRIPT_ARGV_NUL_BIT 2048u
+#define WB_SCRIPT_MAX_ARGS     3
 #define WB_SCRIPT_RING_CAP     16
 #define WB_SCRIPT_PATH_MAX     1024u
 #define WB_EXT_PATH_MAX        4096u
@@ -1332,34 +1334,67 @@ uint64_t switchblade_mac_run_script(
         free(wpath);
         return 0u;
     }
-    wchar_t *warg = (arg && arg_len > 0u) ? wb_wide_n(arg, wb_utf8_floor(arg, (size_t)arg_len, WB_ENV_MAX)) : NULL;
+    bool argv_nul = (m & WB_SCRIPT_ARGV_NUL_BIT) != 0u;
+    wchar_t *wargs[WB_SCRIPT_MAX_ARGS] = { NULL, NULL, NULL };
+    int wargc = 0;
+    wchar_t *warg = NULL;
+    if (argv_nul) {
+        if (arg_len > WB_ENV_MAX || (arg_len > 0u && !arg)) {
+            free(wpath);
+            return 0u;
+        }
+        uint64_t start = 0u;
+        for (uint64_t i = 0u; i <= arg_len && wargc < WB_SCRIPT_MAX_ARGS; i++) {
+            if (i == arg_len || arg[i] == 0u) {
+                if (i == arg_len && start == arg_len) break;
+                uint64_t seg = i - start;
+                wchar_t *item = seg > 0u ? wb_wide_n(arg + start, seg) : wb_wcsdup(L"");
+                if (!item) {
+                    for (int k = 0; k < wargc; k++) free(wargs[k]);
+                    free(wpath);
+                    return 0u;
+                }
+                wargs[wargc++] = item;
+                start = i + 1u;
+            }
+        }
+    } else if (arg && arg_len > 0u) {
+        warg = wb_wide_n(arg, wb_utf8_floor(arg, (size_t)arg_len, WB_ENV_MAX));
+    }
+    const wchar_t *env_arg = argv_nul ? ((wargc > 0 && wargs[0][0]) ? wargs[0] : NULL) : warg;
     wchar_t *wcwd = (cwd && cwd_len > 0u) ? wb_wide_n(cwd, cwd_len) : NULL;
     wchar_t *wsel = (sel && sel_len > 0u) ? wb_wide_n(sel, wb_utf8_floor(sel, (size_t)sel_len, WB_ENV_MAX)) : NULL;
     bool detached = (m & WB_SCRIPT_DETACHED_BIT) != 0u;
     wchar_t *app = NULL, *cmdline = NULL;
-    if (!wb_build_script_cmd(wpath, warg, &app, &cmdline)) {
+    bool built = argv_nul
+        ? wb_build_argv_command(wpath, wargs, wargc, &app, &cmdline)
+        : wb_build_script_cmd(wpath, warg, &app, &cmdline);
+    if (!built) {
+        for (int k = 0; k < wargc; k++) free(wargs[k]);
         free(wpath); free(warg); free(wcwd); free(wsel);
         return 0u;
     }
     wchar_t *job_cwd = wb_choose_cwd(wcwd, wpath, detached);
-    wchar_t *env = wb_build_env(warg, wsel);
+    wchar_t *env = wb_build_env(env_arg, wsel);
+    for (int k = 0; k < wargc; k++) free(wargs[k]);
+    free(warg);
     if (!env) {
         free(app); free(cmdline); free(job_cwd);
-        free(wpath); free(warg); free(wcwd); free(wsel);
+        free(wpath); free(wcwd); free(wsel);
         return 0u;
     }
 
     if (detached) {
         bool ok = wb_spawn_detached(app, cmdline, job_cwd, env);
         free(app); free(cmdline); free(job_cwd); free(env);
-        free(wpath); free(warg); free(wcwd); free(wsel);
+        free(wpath); free(wcwd); free(wsel);
         return ok ? 1u : 0u;
     }
 
     WbScriptJob *j = (WbScriptJob *)calloc(1u, sizeof(WbScriptJob));
     if (!j) {
         free(app); free(cmdline); free(job_cwd); free(env);
-        free(wpath); free(warg); free(wcwd); free(wsel);
+        free(wpath); free(wcwd); free(wsel);
         return 0u;
     }
     j->host = host;
@@ -1377,7 +1412,6 @@ uint64_t switchblade_mac_run_script(
     j->env = env;
     j->stdin_buf = wb_dup_stdin(stdin_text, stdin_len, &j->stdin_len);
     free(wpath);
-    free(warg);
     free(wcwd);
     free(wsel);
     return wb_start_job_thread(j) ? 1u : 0u;

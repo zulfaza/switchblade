@@ -18,8 +18,17 @@ static uint64_t spawn_detached_pactl(const char *subcmd, const char *arg1, const
     return gui2_linux_spawn_detached(argv) ? 1u : 0u;
 }
 
+static bool run_pactl(const char *subcmd, const char *arg1, const char *arg2) {
+    char *argv[5] = { (char *)"pactl", (char *)subcmd, (char *)arg1, (char *)arg2, NULL };
+    Gui2LinuxChildOpts opts = { .timeout_ms = 200, .merge_stderr = false, .drain_to_eof = false, .force_c_locale = true };
+    char out[64] = { 0 };
+    int code = 127;
+    (void)gui2_linux_run_child(argv, &opts, out, sizeof(out), &code);
+    return code == 0;
+}
+
 uint64_t switchblade_mac_audio_set_default(uint64_t id, uint64_t inp) {
-    if (!os_lin_has_cmd("pactl")) return 0;
+    if (id == 0 || id > UINT32_MAX || !os_lin_has_cmd("pactl")) return 0;
     const char *name = NULL;
     for (uint32_t i = 0; i < g_audio_dev_count; i++) {
         if (g_audio_devs[i].id == id && g_audio_devs[i].is_input == (inp != 0)) {
@@ -35,7 +44,10 @@ uint64_t switchblade_mac_audio_set_volume(uint64_t pct) {
     if (!os_lin_has_cmd("pactl")) return 0;
     if (pct > 100) pct = 100;
     char arg[32]; snprintf(arg, sizeof(arg), "%llu%%", (unsigned long long)pct);
-    return spawn_detached_pactl("set-sink-volume", "@DEFAULT_SINK@", arg);
+    // Wait for the volume write so unmuting never precedes it (and the caller's reload sees both).
+    if (!run_pactl("set-sink-volume", "@DEFAULT_SINK@", arg)) return 0;
+    if (pct > 0) (void)run_pactl("set-sink-mute", "@DEFAULT_SINK@", "0");
+    return 1u;
 }
 
 uint64_t switchblade_mac_audio_set_mute(uint64_t m) {
@@ -48,12 +60,7 @@ uint64_t switchblade_mac_audio_set_mute(uint64_t m) {
 uint64_t switchblade_mac_system_command(uint64_t op) {
     if (op != SWITCHBLADE_SYS_OP_MIC_MUTE_TOGGLE) return 0;
     if (!os_lin_has_cmd("pactl")) return 0;
-    char *argv[5] = { (char *)"pactl", (char *)"set-source-mute", (char *)"@DEFAULT_SOURCE@", (char *)"toggle", NULL };
-    Gui2LinuxChildOpts opts = { .timeout_ms = 200, .merge_stderr = false, .drain_to_eof = false, .force_c_locale = true };
-    char out[64] = { 0 };
-    int code = 127;
-    (void)gui2_linux_run_child(argv, &opts, out, sizeof(out), &code);
-    if (code != 0) return 0;
+    if (!run_pactl("set-source-mute", "@DEFAULT_SOURCE@", "toggle")) return 0;
     char mute_s[128] = { 0 };
     if (!read_pactl_one_line_argv("get-source-mute", "@DEFAULT_SOURCE@", mute_s, sizeof(mute_s), NULL)) return 0;
     if (strstr(mute_s, "yes")) return 2uLL;

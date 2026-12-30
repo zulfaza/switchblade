@@ -79,7 +79,8 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `CT` | `⌘Tab` window switcher | Yes |
 | `HK` | Hyperkey: on, which key, Shift, what a quick tap sends | Yes between Macs (macOS only) |
 | `HV` | Toggle app visibility when pressing its global hotkey again | Yes between Macs (macOS only) |
-| `WG` | Window gaps | Yes |
+| `WG`, `WA`, `WC` | Window gaps, Almost Maximize size, half-window cycling | Yes |
+| `WW`, `WS`, `WP` | Loop through displays, scale a window to the display, stack tiles on portrait displays | Yes |
 | `AM` | Default AI Command Model (`provider/model[#variant]`) | Yes, if every machine's OpenCode has that provider |
 | `XE` | Switched-off extension packs and commands | Yes |
 | `FB` | Fallback commands, in order | Yes |
@@ -95,9 +96,12 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `H` | Global hotkeys: `mods`, **macOS virtual keycode**, label | macOS-specific, and `app:` paths inside are absolute |
 | `O` | Custom OpenCode server URL | Often private (a Tailscale host, for example) |
 | `I`, `J` | Clipboard-ignored app identifiers and text patterns | Machine-specific |
+| `FI` | Extra folders indexed for file search alongside home (`~/` or absolute, not disk roots) | Partly — `~/` paths are portable; absolute paths differ per machine |
 | `FG` | File-search ignore glob patterns (separate from Clipboard `J` rows) | Yes (unless anchored to an absolute path) |
 | `AF` | Folders added to the app scan (macOS) | Yes for `~/` paths; an absolute path must exist on each Mac |
-| `IT`, `AN`, `SG` | Coloured icon tiles, animations, suggestions for an empty query | Yes |
+| `IT`, `AN`, `SU` | Coloured icon tiles, animations, suggestions for an empty query | Yes |
+| `SG` | Screenshots view shows a grid | Yes |
+| `ET`, `EZ`, `EL` | Default emoji skin tone, grid size, extra keyword language | Yes |
 | `RR`, `EK` | Return to Root time, Escape key action | Yes |
 | `AK` | ASCII input source while the panel is open (macOS) | Yes |
 

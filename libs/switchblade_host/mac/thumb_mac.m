@@ -1,6 +1,6 @@
 // Async & headless image/favicon/thumbnail loader for Switchblade (libs/switchblade_host/mac/thumb_mac.m).
 // Decodes straight-alpha sRGB RGBA8 rasters off the main thread and uploads them into libs/ui's
-// 256 image slots via blood_ui_image (unpremultiplying CGBitmapContext output so image_fs's
+// image slots 1..240 via blood_ui_image (unpremultiplying CGBitmapContext output so image_fs's
 // straight-alpha premultiply produces zero dark fringes on antialiased rounded corners).
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>

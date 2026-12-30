@@ -6,7 +6,8 @@
 #define CONTACT_KEY (UINT64_C(1) << 63)
 #define CONTACT_DEMO_TOKEN 1u
 
-#define THUMB_SLOT_CAP     256u
+// Slots 241..256 are reserved for animated GIF playback (src/gif/gif_anim.blood).
+#define THUMB_SLOT_CAP     240u
 #define THUMB_READY_CAP    128u
 #define THUMB_INFLIGHT_CAP 256u
 
