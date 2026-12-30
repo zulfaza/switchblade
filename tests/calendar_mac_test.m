@@ -385,17 +385,17 @@ static void test_search_window_across_dst(void) {
 
 static void test_plugin_calendar_rows(void) {
     NSString *row = switchblade_calendar_event_row((SwitchbladeCalendarEventRow){
-        .cal_id = @"cal-1", .title = @"Plan\treview\n", .location = @"Room 4",
+        .event_id = @"event\t1", .cal_id = @"cal-1", .title = @"Plan\treview\n", .location = @"Room 4",
         .notes = @"Join <https://meet.google.com/aaa-bbbb-ccc>.", .status = @"confirmed", .response = @"accepted",
         .start_s = 1800000000LL, .end_s = 1800001800LL, .start_offset_s = 3600, .end_offset_s = 7200,
     });
     NSArray<NSString *> *f = [[row substringToIndex:row.length - 1u] componentsSeparatedByString:@"\t"];
-    assert(f.count == 12);
+    assert(f.count == 13);
     assert([f[1] isEqualToString:@"cal-1"] && [f[2] hasPrefix:@"Plan review"]);
     assert([f[3] isEqualToString:@"1800000000"] && [f[4] isEqualToString:@"1800001800"]);
     assert([f[5] isEqualToString:@"3600"] && [f[6] isEqualToString:@"7200"] && [f[7] isEqualToString:@"0"]);
     assert([f[9] isEqualToString:@"https://meet.google.com/aaa-bbbb-ccc"]);
-    assert([f[10] isEqualToString:@"confirmed"] && [f[11] isEqualToString:@"accepted"]);
+    assert([f[10] isEqualToString:@"confirmed"] && [f[11] isEqualToString:@"accepted"] && [f[12] isEqualToString:@"event 1"]);
 
     NSMutableString *out = [NSMutableString stringWithString:@"STATUS\tok\n"];
     NSUInteger rows = 0;
