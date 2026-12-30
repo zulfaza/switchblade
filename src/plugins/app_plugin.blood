@@ -74,6 +74,7 @@ priv fn plugin_cancel_req_map(mut http: HttpRouter, host: HostHandle, mut req_ma
 
 priv fn app_plugin_cancel_all_http(mut st: LauncherState, host: HostHandle) needs { Http } {
     plugin_cancel_req_map(mut st.live.http, host, mut st.live.plugin.req_map)
+    app_plugin_images_cancel_all(mut st, host)
 }
 
 priv fn plugin_remove_req(mut req_map: Vec<(u64, u64)>, plugin_req_id: u64) -> Option<u64> {
@@ -122,6 +123,7 @@ priv fn app_plugin_record_trap(mut st: LauncherState, host: HostHandle, trap: pl
 priv fn app_plugin_suspend(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     st.live.plugin.form_secrets.clear()
     st.live.plugin.pending_confirm = .None
+    app_plugin_images_cancel_previews(mut st, host)
     if st.live.plugin.suspended || st.live.plugin.inst is .None { return () }
     st.live.plugin.suspended = true
     let turn = plugin_make_turn(st, host, st.live.plugin.grants, now_ns)
@@ -337,6 +339,7 @@ priv fn app_plugin_no_view_idle(st: LauncherState) -> bool {
         && app_plugin_in_flight(st) == 0
         && !st.live.plugin.yield_pending
         && st.live.plugin.next_timer_ms is .None
+        && st.live.plugin.images.pending_clip is .None
 }
 
 /// Execute every `HostEffect` from a plugin turn and deliver queued follow-up events (depth-bounded).
@@ -397,26 +400,14 @@ priv fn app_plugin_apply_outcome(
             }
             .ClipWrite { clip, ttl_ms } => {
                 let _ = ttl_ms
-                if clip.html.len() > 0 && !clip.concealed {
-                    let _ = Clipboard.write_rich(host, clip.text, "", clip.html)
-                } else {
-                    let kind = if clip.concealed { ClipboardWriteKind.ConcealedSecret } else { ClipboardWriteKind.Standard }
-                    let _ = Clipboard.write_text(host, clip.text, kind)
-                }
+                let cctx = PluginClipCtx { slug: st.live.plugin.slug.clone(), title: st.live.plugin.title.clone(), instance_id: st.live.plugin.instance_id, grants: st.live.plugin.grants.clone(), is_root: false }
+                let _ = plugin_apply_clip_write(mut st, host, cctx, clip, now_ns)
             }
             .ClipPaste { req_id, clip, hide } => {
-                if clip.concealed {
-                    let _ = Clipboard.write_text(host, clip.text, ClipboardWriteKind.ConcealedSecret)
-                    app_plugin_toast(mut st, host, "Copied secret", now_ns)
-                    if hide && st.visible && st.is_live() { app_hide(mut st, host) }
-                } else {
-                    let label = if st.live.plugin.title.len() > 0 { st.live.plugin.title.clone() } else { "plugin text" }
-                    app_paste_back_text(mut st, host, clip.text, label, false, now_ns)
-                    if hide && st.visible && st.is_live() && (st.overlay.card is PanelCard.None) {
-                        app_hide(mut st, host)
-                    }
-                }
-                follow_ups.push(.PasteDone { id: req_id, result: .Ok(()) })
+                let cctx = PluginClipCtx { slug: st.live.plugin.slug.clone(), title: st.live.plugin.title.clone(), instance_id: st.live.plugin.instance_id, grants: st.live.plugin.grants.clone(), is_root: false }
+                let (done, want_hide) = plugin_apply_clip_paste(mut st, host, cctx, req_id, clip, hide, now_ns)
+                if want_hide { app_hide(mut st, host) }
+                if done is .Some(ev) { follow_ups.push(ev) }
             }
             .Toast { message } => app_plugin_toast(mut st, host, message, now_ns)
             .OpenUrl { url } => { let _ = Extensions.open_url(url) }

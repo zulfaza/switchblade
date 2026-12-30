@@ -1,0 +1,428 @@
+/// `@`-triggered inline file picker for Ask AI (#451). Queries the in-memory `SearchIndex` with
+/// zero I/O while typing, respects hidden paths and ignore patterns, and stages chosen files as
+/// `ChatAttachment` items (reusing `#933`'s chips, removal, and OpenCode V2 `files` payload).
+namespace switchblade
+
+/// Maximum visible rows in the compact `@` file picker popover.
+priv const CHAT_FILE_PICKER_ROWS: u64 = 6
+/// Maximum ranked matches retained for keyboard scrolling inside the popover.
+priv const CHAT_FILE_PICKER_LIMIT: u64 = 24
+/// Ignore pasted `@...` runs longer than this so huge tokens never pop open the picker.
+priv const CHAT_FILE_PICKER_QUERY_MAX: u64 = 128
+priv const CHAT_FILE_PICKER_X: f32 = INSET_OUTER
+priv const CHAT_FILE_PICKER_W: f32 = 460.0
+priv const CHAT_FILE_PICKER_ROW_H: f32 = 32.0
+priv const CHAT_FILE_PICKER_PAD: f32 = 6.0
+priv const CHAT_FILE_PICKER_GAP_Y: f32 = 2.0
+
+/// One `@query` mention token found at the composer caret.
+@derive(Eq)
+pub struct ChatAtToken {
+    /// Byte offset of the leading `@` in `query`.
+    pub start: u64 = 0
+    /// Byte offset immediately after the full whitespace-delimited `@...` token.
+    pub end: u64 = 0
+    /// Text between `@` and the caret (empty right after typing `@`).
+    pub term: str = ""
+}
+
+/// One indexed file candidate shown in the Ask AI `@` picker.
+@derive(Eq)
+pub struct ChatFileChoice {
+    pub name: str = ""
+    pub path: str = ""
+    pub dir_display: str = ""
+    pub kind: EntryKind = EntryKind.File
+}
+
+/// Inline `@` file picker state stored on `ChatState`.
+pub struct ChatFilePicker {
+    pub open: bool = false
+    pub token_start: u64 = 0
+    pub token_end: u64 = 0
+    pub query: str = ""
+    pub sel: u64 = 0
+    pub items: Vec<ChatFileChoice> = []
+    /// Byte offset of an `@` token dismissed with `Esc` or an outside click so typing a literal
+    /// `@foo` stays dismissed until the caret leaves that token or the `@` is removed.
+    pub dismissed_at: Option<u64> = .None
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn chat_is_at_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Locate an active `@query` token touching `cursor`. Only triggers when `@` is at the start of
+/// `query` or immediately preceded by ASCII whitespace, so addresses like `a@b.com` never trigger.
+pub fn chat_find_at_token(query: str, cursor: u64) -> Option<ChatAtToken> {
+    let n = query.len()
+    if n == 0 { return .None }
+    let cur = utf8_floor(query, std.num.min(cursor, n))
+    if cur == 0 { return .None }
+    let start: u64 = cur
+    while start > 0 && !chat_is_at_ws(query.byte(start - 1)) {
+        start = start - 1
+    }
+    if start >= cur || query.byte(start) != '@' { return .None }
+    // Skip `@@` escapes / double-at literals.
+    if start + 1 < cur && query.byte(start + 1) == '@' { return .None }
+    let term_len = cur - (start + 1)
+    if term_len > CHAT_FILE_PICKER_QUERY_MAX { return .None }
+    let end: u64 = cur
+    while end < n && !chat_is_at_ws(query.byte(end)) {
+        end = end + 1
+    }
+    .Some(ChatAtToken { start, end, term: query[(start + 1)..cur].clone() })
+}
+
+/// Remove `query[start..end]` cleanly, collapsing a redundant space when joining text on both
+/// sides (or dropping a stray leading space when `@token` started the prompt). Returns `(text, cursor)`.
+pub fn chat_strip_at_token(query: str, start: u64, end: u64) -> (str, u64) {
+    let n = query.len()
+    let s = utf8_floor(query, std.num.min(start, n))
+    let e = utf8_floor(query, std.num.clamp(end, s, n))
+    let before = query[0..s]
+    let after_start: u64 = e
+    let before_empty_or_ws = s == 0 || chat_is_at_ws(query.byte(s - 1))
+    if before_empty_or_ws && after_start < n && query.byte(after_start) == ' ' {
+        after_start = after_start + 1
+    }
+    let after = query[after_start..n]
+    ("$before$after", s)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn chat_file_entry_eligible(e: FileEntry) -> bool {
+    e.path.len() > 0 && !(e.kind is EntryKind.App) && !(e.kind is EntryKind.Dir)
+}
+
+priv fn chat_file_choice_from_entry(e: FileEntry) -> ChatFileChoice {
+    ChatFileChoice {
+        name: e.name.clone(),
+        path: e.path.clone(),
+        dir_display: e.dir_display.clone(),
+        kind: e.kind,
+    }
+}
+
+/// Query the in-memory `SearchIndex` for attachable files (no apps, directories, or freed slots),
+/// honoring hidden `file:` paths and ignore patterns with zero filesystem I/O.
+pub fn chat_file_picker_search(
+    idx: SearchIndex,
+    term: str,
+    hidden_paths: Vec<str>,
+    ignore_patterns: Vec<str>,
+    platform: Platform,
+) -> Vec<ChatFileChoice> {
+    let out: Vec<ChatFileChoice> = []
+    let n = idx.entries.len()
+    if n == 0 { return out }
+    let terms = split_query_terms(term)
+    if terms.len() == 0 {
+        for i in 0..n {
+            if (idx.name_masks[i] & APP_MASK_BIT) != 0 { continue }
+            let e = idx.entries[i]
+            if !chat_file_entry_eligible(e) { continue }
+            if f2p_is_excluded(hidden_paths, ignore_patterns, platform, e) { continue }
+            out.push(chat_file_choice_from_entry(e))
+            if out.len() >= CHAT_FILE_PICKER_LIMIT { break () }
+        }
+        return out
+    }
+    // Request 2x headroom so skipping matched directories still fills the picker.
+    let res = search_files_two_phase_visible(
+        idx, terms, true, 0, CHAT_FILE_PICKER_LIMIT * 2,
+        hidden_paths, ignore_patterns, platform,
+    )
+    for h in res.hits {
+        let slot = h.id.raw.to_u64()
+        if slot >= n { continue }
+        let e = idx.entries[slot]
+        if !chat_file_entry_eligible(e) { continue }
+        out.push(chat_file_choice_from_entry(e))
+        if out.len() >= CHAT_FILE_PICKER_LIMIT { break () }
+    }
+    out
+}
+
+/// True when the `@` file picker is actively shown above the Chat transcript.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn chat_file_picker_visible(chat: ChatState) -> bool {
+    chat.file_picker.open && !chat.picker.open
+}
+
+/// Synchronize `st.chat.file_picker` with `st.query` and the current caret position.
+priv fn app_chat_file_picker_sync(mut st: LauncherState) {
+    if !(st.mode is ViewMode.Chat) || st.chat.picker.open || st.input.query_cursor != st.input.query_anchor {
+        if st.chat.file_picker.open {
+            st.chat.file_picker.open = false
+            st.chat.file_picker.items.clear()
+            st.chat.file_picker.sel = 0
+            st.dirty = true
+        }
+        return ()
+    }
+    let .Some(tok) = chat_find_at_token(st.query, st.input.query_cursor) else {
+        let was_open = st.chat.file_picker.open
+        st.chat.file_picker = ChatFilePicker {}
+        if was_open { st.dirty = true }
+        return ()
+    }
+    if st.chat.file_picker.dismissed_at == .Some(tok.start) {
+        if st.chat.file_picker.open {
+            st.chat.file_picker.open = false
+            st.chat.file_picker.items.clear()
+            st.dirty = true
+        }
+        return ()
+    }
+    if st.chat.file_picker.open && st.chat.file_picker.token_start == tok.start && st.chat.file_picker.query == tok.term {
+        st.chat.file_picker.token_end = tok.end
+        return ()
+    }
+    let items = chat_file_picker_search(
+        st.idx, tok.term,
+        st.overrides.hidden_file_paths, st.overrides.file_ignore_patterns, st.platform,
+    )
+    st.chat.file_picker = ChatFilePicker {
+        open: true,
+        token_start: tok.start,
+        token_end: tok.end,
+        query: tok.term,
+        sel: 0,
+        items,
+        dismissed_at: .None,
+    }
+    st.dirty = true
+}
+
+/// Dismiss the `@` file picker for the current `@` token without altering the query or closing Chat.
+priv fn app_chat_file_picker_dismiss(mut st: LauncherState) {
+    if !st.chat.file_picker.open { return () }
+    let at = st.chat.file_picker.token_start
+    st.chat.file_picker = ChatFilePicker { dismissed_at: .Some(at) }
+    st.dirty = true
+}
+
+priv fn app_chat_file_picker_remove_token(mut st: LauncherState, host: HostHandle, start: u64, end: u64) needs { Panel } {
+    let (next_q, next_cur) = chat_strip_at_token(st.query, start, end)
+    app_clear_query_preedit(mut st)
+    st.query = next_q
+    st.input.query_cursor = next_cur
+    st.input.query_anchor = next_cur
+    st.input.query_sel_all = false
+    app_sync_query_metrics(mut st, host)
+}
+
+/// Synthetic in-memory attachment for `--demo` so picking a demo entry never touches real disk files.
+priv fn chat_demo_file_attachment(choice: ChatFileChoice) -> Result<ChatAttachment, ChatAttachError> {
+    let label = if choice.name.len() > 0 { choice.name.clone() } else { chat_attachment_basename(choice.path) }
+    let sample = std.bytes.of_str("Demo preview for $label\n")
+    ChatAttachment.from_file_bytes(label, sample.view_of(), choice.path)
+}
+
+/// Attach `choice` from the `@` file picker, stripping the `@query` token on success (or duplicate).
+priv fn app_chat_file_picker_apply(
+    mut st: LauncherState,
+    host: HostHandle,
+    choice: ChatFileChoice,
+    now_ns: u64,
+) needs { Panel, std.sys.Fs } {
+    let tok_start = st.chat.file_picker.token_start
+    let tok_end = st.chat.file_picker.token_end
+    if chat_has_attachment_path(st.chat, choice.path) {
+        st.chat.file_picker = ChatFilePicker {}
+        app_chat_file_picker_remove_token(mut st, host, tok_start, tok_end)
+        app_set_toast(mut st, "Already attached ${choice.name}", now_ns)
+        st.dirty = true
+        return ()
+    }
+    if st.chat.attachments.len() >= CHAT_ATTACH_MAX_COUNT {
+        app_chat_file_picker_dismiss(mut st)
+        app_set_toast(mut st, ChatAttachError.TooMany.file_message(), now_ns)
+        return ()
+    }
+    let loaded = if st.is_live() {
+        ChatAttachment.from_file(choice.path)
+    } else {
+        chat_demo_file_attachment(choice)
+    }
+    match loaded {
+        .Ok(att) => {
+            let shown = att.name.clone()
+            match ChatState.add_attachment(mut st.chat, move att) {
+                .Ok(_) => {
+                    st.chat.file_picker = ChatFilePicker {}
+                    app_chat_file_picker_remove_token(mut st, host, tok_start, tok_end)
+                    app_set_toast(mut st, "Attached $shown", now_ns)
+                    st.dirty = true
+                }
+                .Err(e) => {
+                    app_chat_file_picker_dismiss(mut st)
+                    app_set_toast(mut st, e.file_message(), now_ns)
+                }
+            }
+        }
+        .Err(e) => {
+            app_chat_file_picker_dismiss(mut st)
+            app_set_toast(mut st, e.file_message(), now_ns)
+        }
+    }
+}
+
+/// Handle `Up`/`Down`/`Return`/`Tab`/`Esc` while the `@` file picker is open in Ask AI.
+/// When zero files match, `Return` and `Tab` fall through so literal `@mention` prompts still send.
+priv fn app_chat_file_picker_key(
+    mut st: LauncherState,
+    host: HostHandle,
+    key: u32,
+    m: KeyMods,
+    now_ns: u64,
+) -> bool needs { Panel, std.sys.Fs } {
+    if m.cmd || m.alt || m.ctrl { return false }
+    if !(st.mode is ViewMode.Chat) || !chat_file_picker_visible(st.chat) { return false }
+    if key == KEY_ESCAPE {
+        app_chat_file_picker_dismiss(mut st)
+        return true
+    }
+    let n = st.chat.file_picker.items.len()
+    if n == 0 { return false }
+    if key == KEY_DOWN {
+        st.chat.file_picker.sel = if st.chat.file_picker.sel + 1 < n { st.chat.file_picker.sel + 1 } else { 0 }
+        st.dirty = true
+        return true
+    }
+    if key == KEY_UP {
+        st.chat.file_picker.sel = if st.chat.file_picker.sel > 0 { st.chat.file_picker.sel - 1 } else { n - 1 }
+        st.dirty = true
+        return true
+    }
+    if key == KEY_RETURN || (key == KEY_TAB && !m.shift) {
+        let idx = std.num.min(st.chat.file_picker.sel, n - 1)
+        let choice = st.chat.file_picker.items[idx].clone()
+        app_chat_file_picker_apply(mut st, host, choice, now_ns)
+        return true
+    }
+    false
+}
+
+/// Handle a pointer press while the `@` file picker is open.
+priv fn app_chat_file_picker_click(
+    mut st: LauncherState,
+    host: HostHandle,
+    px: f32,
+    py: f32,
+    now_ns: u64,
+) -> bool needs { Panel, std.sys.Fs } {
+    if !chat_file_picker_visible(st.chat) { return false }
+    let (start, shown) = oc_picker_window(st.chat.file_picker.items.len(), st.chat.file_picker.sel, CHAT_FILE_PICKER_ROWS)
+    let top_y = chat_viewport_top(st.chat)
+    let box = chat_file_picker_rect(top_y, shown)
+    if hit_test_rect(box, 0.0, px, py) {
+        for vi in 0..shown {
+            if hit_test_rect(chat_file_picker_row_rect(box, vi), 0.0, px, py) {
+                let choice = st.chat.file_picker.items[start + vi].clone()
+                app_chat_file_picker_apply(mut st, host, choice, now_ns)
+                return true
+            }
+        }
+        return true
+    }
+    app_chat_file_picker_dismiss(mut st)
+    // Let header controls and existing context/attachment chips handle their click in one press.
+    py >= top_y
+}
+
+// -----------------------------------------------------------------------------
+// Layout and rendering (shared rects for drawing and hit-testing)
+// -----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn chat_file_picker_rect(vp_top: f32, shown: u64) -> ui.Rect {
+    let rows = std.num.max(shown, 1)
+    let h = CHAT_FILE_PICKER_PAD * 2.0 + rows.to_f32() * CHAT_FILE_PICKER_ROW_H
+    ui.Rect.new(CHAT_FILE_PICKER_X, vp_top + CHAT_FILE_PICKER_GAP_Y, CHAT_FILE_PICKER_W, h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_file_picker_row_rect(box: ui.Rect, vi: u64) -> ui.Rect {
+    ui.Rect.new(
+        box.x + CHAT_FILE_PICKER_PAD,
+        box.y + CHAT_FILE_PICKER_PAD + vi.to_f32() * CHAT_FILE_PICKER_ROW_H,
+        std.num.max(box.w - CHAT_FILE_PICKER_PAD * 2.0, 0.0),
+        CHAT_FILE_PICKER_ROW_H,
+    )
+}
+
+priv fn chat_file_choice_symbol(kind: EntryKind) -> str {
+    match kind {
+        EntryKind.Code => "chevron.left.forwardslash.chevron.right"
+        EntryKind.Doc => "doc.text"
+        EntryKind.Media => "photo"
+        EntryKind.App | EntryKind.Dir | EntryKind.File => "doc"
+    }
+}
+
+priv fn chat_emit_file_picker(mut vs: LauncherViewState, chat: ChatState, full_clip: ui.Rect) needs { TextMeasure } {
+    if vs.card_open { return () }
+    let p = chat.file_picker
+    let (start, shown) = oc_picker_window(p.items.len(), p.sel, CHAT_FILE_PICKER_ROWS)
+    let box = chat_file_picker_rect(chat_viewport_top(chat), shown)
+    view_emit_glass_sheet(mut vs, box, full_clip, RADIUS_PILL, glass_sheet(vs.th, true), 16.0, 6.0, 0.75, 1.0)
+    if shown == 0 {
+        let msg = if p.query.len() == 0 { "No indexed files" } else { "No matching files" }
+        let row = chat_file_picker_row_rect(box, 0)
+        view_text(
+            mut vs, ui.Rect.new(row.x + 12.0, row.y + (row.h - 18.0) * 0.5, std.num.max(row.w - 24.0, 0.0), 18.0),
+            box, msg, size: TYPE_LABEL, weight: 0, align: RUN_OV, ink: Ink.Faint, state: State.Rest,
+        )
+        return ()
+    }
+    let gap: f32 = 12.0
+    for vi in 0..shown {
+        let idx = start + vi
+        let item = p.items[idx]
+        let row = chat_file_picker_row_rect(box, vi)
+        let sel = idx == p.sel
+        let hov = view_track_hover(mut vs, row)
+        if sel {
+            view_layer_box(mut vs, row, full_clip, LAYER_OV, RADIUS_CONTROL, 0.5, view_glass_themed(vs.th, GlassTone.ChipActive), view_glass_themed(vs.th, GlassTone.ChipRim))
+        } else if hov {
+            view_layer_box(mut vs, row, full_clip, LAYER_OV, RADIUS_CONTROL, 0.0, view_glass_themed(vs.th, GlassTone.Control), ui.Color.clear())
+        }
+        let st_role = if sel { State.Selected } else { State.Rest }
+        let ic_r = ui.Rect.new(row.x + 10.0, row.y + (row.h - 14.0) * 0.5, 14.0, 14.0)
+        view_emit_icon(
+            mut vs, ic_r, box, chat_file_choice_symbol(item.kind), ICON_SF_SYMBOL | RUN_OV, 1, 12.0,
+            IconTint.Role { ink: if sel { Ink.Title } else { Ink.Quiet }, state: st_role },
+        )
+        let text_x = row.x + 32.0
+        let text_r = row.right() - 12.0
+        let avail = std.num.max(text_r - text_x, 0.0)
+        let ty = row.y + (row.h - 18.0) * 0.5
+        if item.dir_display.len() > 0 {
+            let raw_name_w = view_text_w(item.name, TYPE_LABEL, 1)
+            let raw_dir_w = view_text_w(item.dir_display, TYPE_UI, 0)
+            let name_max = if raw_name_w + gap + raw_dir_w + 4.0 <= avail {
+                raw_name_w + 2.0
+            } else {
+                std.num.max(avail * 0.52, avail - gap - raw_dir_w)
+            }
+            let name_txt = view_fit_text(item.name, name_max, TYPE_LABEL, 1)
+            let name_w = std.num.min(name_max, view_text_w(name_txt, TYPE_LABEL, 1) + 2.0)
+            view_text(mut vs, ui.Rect.new(text_x, ty, name_w, 18.0), box, name_txt, size: TYPE_LABEL, weight: 1, align: RUN_OV, ink: if sel { Ink.Title } else { Ink.Text }, state: st_role)
+            let dir_max = std.num.max(avail - name_w - gap, 0.0)
+            if dir_max > 24.0 {
+                let dir_txt = view_fit_text(item.dir_display, dir_max - 2.0, TYPE_UI, 0)
+                view_text(mut vs, ui.Rect.new(text_r - dir_max, ty, dir_max, 18.0), box, dir_txt, size: TYPE_UI, weight: 0, align: 2 | RUN_OV, ink: if sel { Ink.Text } else { Ink.Quiet }, state: st_role)
+            }
+        } else {
+            let name_txt = view_fit_text(item.name, avail, TYPE_LABEL, 1)
+            view_text(mut vs, ui.Rect.new(text_x, ty, avail, 18.0), box, name_txt, size: TYPE_LABEL, weight: 1, align: RUN_OV, ink: if sel { Ink.Title } else { Ink.Text }, state: st_role)
+        }
+    }
+}

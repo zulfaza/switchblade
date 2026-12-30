@@ -1,0 +1,231 @@
+/// Tests for double-tap modifier summon hotkeys (#765).
+namespace switchblade
+
+/// Test-only `Input` layer that refuses `SUMMON_KEY_DOUBLE_TAP` and accepts normal chords.
+priv layer Input.RejectDoubleTap: Input {
+    fn register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool { let _ = host; let _ = keycode; let _ = mods; let _ = hotkey_id; true }
+    fn unregister_hotkey(host: HostHandle, hotkey_id: u64) { let _ = host; let _ = hotkey_id }
+    fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool {
+        let _ = host
+        if keycode == SUMMON_KEY_DOUBLE_TAP {
+            assert mods == MOD_CMD || mods == MOD_ALT || mods == MOD_CTRL || mods == MOD_SHIFT
+            return false
+        }
+        true
+    }
+    fn unregister_summon_hotkey(host: HostHandle) { let _ = host }
+    fn read_summon_hotkey(host: HostHandle) -> str { let _ = host; "" }
+    fn hotkey_recorder(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
+    fn hyperkey_read_mapping(host: HostHandle) -> str { let _ = host; "" }
+    fn hyperkey_set(host: HostHandle, c: HyperkeyConfig, remap: HyperkeyRemap, marker: str, poll: bool) -> HyperkeyStatus { let _ = host; let _ = c; let _ = remap; let _ = marker; let _ = poll; HyperkeyStatus.Off }
+    fn spotlight_cmd_space_active() -> bool { false }
+    fn set_spotlight_cmd_space(enabled: bool) -> bool { let _ = enabled; true }
+    fn open_keyboard_shortcuts() { () }
+    fn ax_is_trusted() -> bool { true }
+    fn open_accessibility_settings() { () }
+    fn ax_read_context(host: HostHandle) -> str { let _ = host; "" }
+    fn permissions_status() -> u64 { 0 }
+    fn request_permission(host: HostHandle, kind: PermissionKind) { let _ = host; let _ = kind }
+    fn snippets_sync(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; true }
+    fn snippets_pending(host: HostHandle) -> bool { let _ = host; false }
+    fn snippets_take(host: HostHandle, mut buf: [u8]) -> u64 { let _ = host; let _ = buf.len(); 0 }
+    fn snippets_apply(host: HostHandle, exp: SnippetExpanded) -> bool { let _ = host; let _ = exp; true }
+    fn ai_capture_selection(host: HostHandle) -> u64 { let _ = host; 0 }
+    fn ai_pin_target(host: HostHandle) -> bool { let _ = host; true }
+    fn ai_paste_back(host: HostHandle, text: str) -> bool { let _ = host; let _ = text; true }
+    fn menu_items_request(host: HostHandle, reuse: u64, prefetch: bool, rules: str) -> str { let _ = host; let _ = reuse; let _ = prefetch; let _ = rules; "" }
+    fn menu_items_read(host: HostHandle) -> str { let _ = host; "" }
+    fn menu_items_press(host: HostHandle, pid: u64, spec: str) -> bool { let _ = host; let _ = pid; let _ = spec; true }
+    fn snippets_configure(host: HostHandle, expansion: SnippetExpansion) -> bool { let _ = host; let _ = expansion; true }
+    fn snippets_hold(host: HostHandle) -> bool { let _ = host; true }
+    fn snippets_apply_held(host: HostHandle, exp: SnippetExpanded) -> bool { let _ = host; let _ = exp; true }
+}
+
+priv fn is_double_tap_action(kind: RowActionKind) -> bool {
+    kind is RowActionKind.SummonDoubleCmd | RowActionKind.SummonDoubleOpt
+        | RowActionKind.SummonDoubleCtrl | RowActionKind.SummonDoubleShift
+}
+
+test "double-tap modifier parsing, labels, slugs, TSV round-trip, and startup fallback (#765)" {
+    assert SUMMON_KEY_DOUBLE_TAP == 0xFFFD
+    assert SUMMON_KEY_DOUBLE_TAP != SUMMON_KEY_COPILOT && SUMMON_KEY_DOUBLE_TAP != SUMMON_KEYS_OFF
+    assert SUMMON_KEY_DOUBLE_TAP >= 128
+
+    let mac_kws = SettingRow.SummonHotkey.meta().keywords_on(Platform.MacOS)
+    let win_kws = SettingRow.SummonHotkey.meta().keywords_on(Platform.Windows)
+    let lin_kws = SettingRow.SummonHotkey.meta().keywords_on(Platform.Linux)
+    assert mac_kws.contains("double tap") && mac_kws.contains("shift")
+    assert win_kws.contains("double tap") && win_kws.contains("shift")
+    assert !lin_kws.contains("double tap")
+
+    // macOS accepts all four modifiers (slugs, aliases, and doubled glyphs).
+    let mac_cases = [
+        ("double-cmd", MOD_CMD, "⌘⌘", "⌘", "double-cmd"),
+        ("DOUBLE-COMMAND", MOD_CMD, "⌘⌘", "⌘", "double-cmd"),
+        (" ⌘⌘ ", MOD_CMD, "⌘⌘", "⌘", "double-cmd"),
+        ("double-opt", MOD_ALT, "⌥⌥", "⌥", "double-opt"),
+        ("double-option", MOD_ALT, "⌥⌥", "⌥", "double-opt"),
+        ("double-alt", MOD_ALT, "⌥⌥", "⌥", "double-opt"),
+        ("⌥⌥", MOD_ALT, "⌥⌥", "⌥", "double-opt"),
+        ("double-ctrl", MOD_CTRL, "⌃⌃", "⌃", "double-ctrl"),
+        ("double-control", MOD_CTRL, "⌃⌃", "⌃", "double-ctrl"),
+        ("⌃⌃", MOD_CTRL, "⌃⌃", "⌃", "double-ctrl"),
+        ("double-shift", MOD_SHIFT, "⇧⇧", "⇧", "double-shift"),
+        ("⇧⇧", MOD_SHIFT, "⇧⇧", "⇧", "double-shift"),
+    ]
+    for c in mac_cases {
+        let (raw, bit, lbl, cap, slug) = c
+        let hk = SummonHotkey.DoubleTap { mods: bit }
+        assert parse_summon_hotkey(raw, Platform.MacOS) == .Some(hk)
+        assert summon_hotkey_chord(hk) == (SUMMON_KEY_DOUBLE_TAP.to_u32(), bit)
+        assert summon_hotkey_raw_label(hk) == lbl
+        assert shortcut_keycap_labels(lbl) == [cap.clone(), cap.clone()]
+        assert summon_hotkey_compact_label(Platform.MacOS, hk) == lbl
+        assert summon_hotkey_display_label(Platform.MacOS, hk) == lbl
+        assert summon_hotkey_boot_label(Platform.MacOS, hk) == slug
+        assert summon_hotkey_slug_for(hk, Platform.MacOS) == slug
+        assert summon_hotkey_encode_tsv(hk) == slug
+        assert OverrideStore.decode_tsv("K\t$slug\n").summon_hotkey == hk
+        assert startup_summon_pref(Platform.MacOS, hk) == hk
+        assert startup_summon_pref(Platform.Linux, hk) == SummonHotkey.OptSpace
+        assert !resolve_summon_hotkey(hk, false)
+        assert !startup_wants_cmd_space(hk, SummonHotkey.CmdSpace, false)
+    }
+
+    // Windows accepts Ctrl (MOD_CMD), Alt (MOD_ALT), and Shift (MOD_SHIFT), rejecting Win (MOD_CTRL).
+    let win_cases = [
+        ("double-ctrl", MOD_CMD, "Double-Tap Ctrl", "double-ctrl"),
+        ("double-control", MOD_CMD, "Double-Tap Ctrl", "double-ctrl"),
+        ("double-alt", MOD_ALT, "Double-Tap Alt", "double-alt"),
+        ("double-opt", MOD_ALT, "Double-Tap Alt", "double-alt"),
+        ("double-shift", MOD_SHIFT, "Double-Tap Shift", "double-shift"),
+    ]
+    for c in win_cases {
+        let (raw, bit, lbl, slug) = c
+        let hk = SummonHotkey.DoubleTap { mods: bit }
+        assert parse_summon_hotkey(raw, Platform.Windows) == .Some(hk)
+        assert summon_hotkey_compact_label(Platform.Windows, hk) == lbl
+        assert summon_hotkey_display_label(Platform.Windows, hk) == lbl
+        assert summon_hotkey_boot_label(Platform.Windows, hk) == lbl
+        assert summon_hotkey_slug_for(hk, Platform.Windows) == slug
+        assert startup_summon_pref(Platform.Windows, hk) == hk
+    }
+    assert startup_summon_pref(Platform.Windows, SummonHotkey.DoubleTap { mods: MOD_CTRL }) == SummonHotkey.OptSpace
+    for bad_win in ["double-win", "double-super", "double-meta", "double-hyper", "double-", "double-space", "double-cmd+shift", "⌘⌘"] {
+        assert parse_summon_hotkey(bad_win, Platform.Windows) is .None
+    }
+    for bad_mac in ["double-hyper", "double-", "double-space", "double-f1", "double-cmd+shift", "⌘"] {
+        assert parse_summon_hotkey(bad_mac, Platform.MacOS) is .None
+    }
+    for bad_lin in ["double-cmd", "double-opt", "double-alt", "double-ctrl", "double-shift", "double-super", "⌘⌘"] {
+        assert parse_summon_hotkey(bad_lin, Platform.Linux) is .None
+    }
+    assert !summon_double_tap_supported(Platform.MacOS, 0)
+    assert !summon_double_tap_supported(Platform.MacOS, MOD_CMD | MOD_SHIFT)
+    assert !summon_double_tap_supported(Platform.Windows, MOD_CTRL)
+}
+
+test "double-tap modifier actions, persistence, rollback, recorder, and ctl config (#765)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+
+        // Null host rejects double-tap registration via Input.Live.
+        let null_reg = provide { ui.WindowHost, switchblade_host.DesktopHost, Input.Live } {
+            host_register_summon_hotkey(host, SUMMON_KEY_DOUBLE_TAP, MOD_CMD)
+        }
+        assert !null_reg
+
+        // Linux offers no double-tap actions and rejects apply in both demo and live modes.
+        let lin = test_launcher(ViewMode.Settings, true)
+        lin.platform = Platform.Linux
+        assert !build_summon_hotkey_actions(lin).any(|a: RowAction| -> bool { is_double_tap_action(a.kind) })
+        assert app_apply_summon_hotkey(mut lin, host, SummonHotkey.DoubleTap { mods: MOD_CMD }, false) == .Err("Double-tap modifier hotkeys are not supported on Linux")
+        lin.demo = false
+        lin.headless = false
+        assert app_apply_summon_hotkey(mut lin, host, SummonHotkey.DoubleTap { mods: MOD_SHIFT }, false) == .Err("Double-tap modifier hotkeys are not supported on Linux")
+
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_double_tap")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            // Live macOS: 4 double-tap presets, rollback on failure, persist, boot, recorder, reset, ctl.
+            let st = test_launcher(ViewMode.Settings, false)
+            st.visible = true
+            st.home = home.clone()
+            st.platform = Platform.MacOS
+            st.panel.settings.tab = SettingsSection.Hotkeys
+            st.panel.active_summon_hotkey = SummonHotkey.OptSpace
+            st.panel.active_hotkey_registered = true
+            st.overrides.summon_hotkey = SummonHotkey.Auto
+
+            let mac_acts = build_settings_actions(st)
+            assert mac_acts.len() == 8
+            assert mac_acts[4].kind is RowActionKind.SummonDoubleCmd && mac_acts[4].title == "Use Double-Tap ⌘" && mac_acts[4].divider_before
+            assert mac_acts[5].kind is RowActionKind.SummonDoubleOpt && mac_acts[5].title == "Use Double-Tap ⌥"
+            assert mac_acts[6].kind is RowActionKind.SummonDoubleCtrl && mac_acts[6].title == "Use Double-Tap ⌃"
+            assert mac_acts[7].kind is RowActionKind.SummonDoubleShift && mac_acts[7].title == "Use Double-Tap ⇧"
+
+            let dt_cmd = SummonHotkey.DoubleTap { mods: MOD_CMD }
+            provide { Input.RejectDoubleTap } {
+                assert app_apply_summon_hotkey(mut st, host, dt_cmd, false) == .Err("⌘⌘ is held by another app — staying on ⌥Space")
+                assert st.panel.active_summon_hotkey == SummonHotkey.OptSpace && st.panel.active_hotkey_registered
+                assert st.overrides.summon_hotkey == SummonHotkey.Auto
+
+                let (fb, fb_note) = register_preferred_hotkey(host, Platform.MacOS, CliOptions {}, dt_cmd, true)
+                assert fb == SummonHotkey.OptSpace && fb_note == "Opt+Space (double-cmd taken)"
+            }
+
+            app_exec_settings_action(mut st, mut vs, host, RowActionKind.SummonDoubleCmd, 100)
+            assert st.panel.active_summon_hotkey == dt_cmd && st.panel.active_hotkey_registered
+            assert st.overrides.summon_hotkey == dt_cmd
+            assert settings_snapshot(st).summon_hotkey == "⌘⌘"
+            assert st.overlay.toast == "Summon hotkey set to ⌘⌘"
+            assert OverrideStore.decode_tsv(host_read_config_text(home, "overrides.tsv")).summon_hotkey == dt_cmd
+            assert build_settings_actions(st).len() == 9
+
+            let (boot_hk, boot_note) = register_preferred_hotkey(host, Platform.MacOS, CliOptions {}, dt_cmd, true)
+            assert boot_hk == dt_cmd && boot_note == "double-cmd"
+
+            app_open_summon_hotkey_recorder(mut st, host)
+            assert st.overlay.actions.rec.existing == "⌘⌘" && st.overlay.actions.rec.can_remove()
+            hk_key(mut st, mut vs, host, KEY_BACKSPACE, 51, 0, 200)
+            assert !st.overlay.actions.open && st.overrides.summon_hotkey == SummonHotkey.Auto
+
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"double-opt\""), 300))
+            assert st.overrides.summon_hotkey == SummonHotkey.DoubleTap { mods: MOD_ALT }
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 310)), "value") == "double-opt"
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 320)), "summon_hotkey") == "double-opt"
+            let reapply = cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"double-alt\""), 330))
+            assert !json_bool(reapply, "changed", true)
+
+            // Live Windows: 3 double-tap presets (no Win), rejects MOD_CTRL, round-trips double-ctrl / double-alt.
+            let wst = test_launcher(ViewMode.Settings, false)
+            wst.visible = true
+            wst.home = home.clone()
+            wst.platform = Platform.Windows
+            wst.panel.settings.tab = SettingsSection.Hotkeys
+            wst.panel.active_summon_hotkey = SummonHotkey.OptSpace
+            wst.panel.active_hotkey_registered = true
+            wst.overrides.summon_hotkey = SummonHotkey.Auto
+
+            let win_acts = build_settings_actions(wst)
+            assert win_acts.len() == 7
+            assert win_acts[4].kind is RowActionKind.SummonDoubleCmd && win_acts[4].title == "Use Double-Tap Ctrl" && win_acts[4].divider_before
+            assert win_acts[5].kind is RowActionKind.SummonDoubleOpt && win_acts[5].title == "Use Double-Tap Alt"
+            assert win_acts[6].kind is RowActionKind.SummonDoubleShift && win_acts[6].title == "Use Double-Tap Shift"
+            assert !win_acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.SummonDoubleCtrl })
+            assert app_apply_summon_hotkey(mut wst, host, SummonHotkey.DoubleTap { mods: MOD_CTRL }, false) == .Err("Double-Tap Win is not supported on Windows")
+
+            app_exec_settings_action(mut wst, mut vs, host, RowActionKind.SummonDoubleShift, 400)
+            assert settings_snapshot(wst).summon_hotkey == "Double-Tap Shift"
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut wst, mut vs, host, cfg_test_get_req("summon_hotkey"), 410)), "value") == "double-shift"
+            assert ctl_response_is_ok(ctl_dispatch_live(mut wst, mut vs, host, cfg_test_set_req("summon_hotkey", "\"double-ctrl\""), 420))
+            assert wst.overrides.summon_hotkey == SummonHotkey.DoubleTap { mods: MOD_CMD }
+            assert settings_snapshot(wst).summon_hotkey == "Double-Tap Ctrl"
+            assert json_str(cfg_test_data(ctl_dispatch_live(mut wst, mut vs, host, cfg_test_get_req("summon_hotkey"), 430)), "value") == "double-ctrl"
+            assert !ctl_response_is_ok(ctl_dispatch_live(mut wst, mut vs, host, cfg_test_set_req("summon_hotkey", "\"double-win\""), 440))
+        }
+    }
+}

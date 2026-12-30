@@ -751,7 +751,7 @@ uint64_t switchblade_mac_should_reduce_motion(void) {
     return [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceMotion ? 1uLL : 0uLL;
 }
 
-// Language & Region: the Temperature setting ("Fahrenheit"/"Celsius") when set, and the region.
+// Language & Region: temperature pref ("F"/"C"/"-"), region, locale identifier, and clock ("24"/"12"/"-").
 uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0) return 0;
     @autoreleasepool {
@@ -759,9 +759,15 @@ uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap) {
         const char *pref = "-";
         if ([unit isEqualToString:@"Fahrenheit"]) pref = "F";
         else if ([unit isEqualToString:@"Celsius"]) pref = "C";
-        id region = [[NSLocale currentLocale] objectForKey:NSLocaleCountryCode];
+        NSLocale *cur = [NSLocale currentLocale];
+        id region = [cur objectForKey:NSLocaleCountryCode];
         const char *rc = [region isKindOfClass:[NSString class]] ? [(NSString *)region UTF8String] : "";
-        int n = snprintf((char *)buf, (size_t)cap, "%s\t%s", pref, rc ? rc : "");
+        const char *lc = cur.localeIdentifier ? [cur.localeIdentifier UTF8String] : "";
+        NSString *jfmt = [NSDateFormatter dateFormatFromTemplate:@"j" options:0 locale:cur];
+        const char *clk = "-";
+        if (jfmt && ([jfmt rangeOfString:@"H"].location != NSNotFound || [jfmt rangeOfString:@"k"].location != NSNotFound)) clk = "24";
+        else if (jfmt && ([jfmt rangeOfString:@"h"].location != NSNotFound || [jfmt rangeOfString:@"K"].location != NSNotFound)) clk = "12";
+        int n = snprintf((char *)buf, (size_t)cap, "%s\t%s\t%s\t%s", pref, rc ? rc : "", lc ? lc : "", clk);
         if (n <= 0) return 0;
         return (uint64_t)n < cap ? (uint64_t)n : cap - 1;
     }

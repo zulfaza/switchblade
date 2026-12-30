@@ -59,11 +59,15 @@ static inline SnipExeClass snip_exe_class(const char *exe_or_path) {
         "switchblade-dev.exe",
         "switchblade dev.exe",
     };
+    // Keep aligned with clip_exe_is_password_manager() in clip_win.c and
+    // default_clip_ignored_apps_for() in src/clipboard/clip_policy.blood.
     static const char *const password_managers[] = {
-        "1password.exe", "1password7.exe", "1password8.exe",
-        "bitwarden.exe", "dashlane.exe", "enpass.exe", "keepass.exe", "keepassxc.exe",
-        "keeper.exe", "lastpass.exe", "nordpass.exe", "protonpass.exe", "roboform.exe",
-        "passwordsafe.exe", "sticky-password.exe",
+        "1password.exe", "1password7.exe", "1password8.exe", "1password-beta.exe",
+        "keepass.exe", "keepass2.exe", "keepassxc.exe", "keepassxc-proxy.exe",
+        "bitwarden.exe", "lastpass.exe", "dashlane.exe", "enpass.exe",
+        "keeper.exe", "keepersecurity.exe", "roboform.exe", "stickypassword.exe",
+        "sticky_password.exe", "sticky-password.exe", "passwords.exe", "passwordsafe.exe",
+        "deadbolt.exe", "protonpass.exe", "nordpass.exe", "buttercup.exe", "pass.exe",
     };
     static const char *const editors[] = {
         "notepad.exe", "notepad++.exe", "wordpad.exe", "sublime_text.exe",

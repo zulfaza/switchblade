@@ -49,7 +49,7 @@ static pthread_mutex_t g_sel_mu = PTHREAD_MUTEX_INITIALIZER;
 static OsLinSelSnap    g_sel    = { 0 };
 
 // Case-insensitive match against known password-manager app_id / WM_CLASS values
-// (aligned with desktop_ax_mac.m and src/clipboard/clip_policy.blood).
+// (aligned with switchblade_mac_util.h and src/clipboard/clip_policy.blood).
 static bool os_lin_sel_is_password_manager(const char *app_id) {
     if (!app_id || !app_id[0]) return false;
     size_t len = os_lin_strip_desktop_suffix(app_id);
@@ -62,16 +62,18 @@ static bool os_lin_sel_is_password_manager(const char *app_id) {
         "ly.anoma.deadbolt", "anomaly.deadbolt",
         "protonpass", "proton-pass", "me.proton.pass",
         "enpass", "in.sinew.enpass",
-        "dashlane", "lastpass", "nordpass", "keeper",
+        "dashlane", "lastpass", "nordpass", "com.nordsec.nordpass",
+        "keeper", "keepersecurity", "roboform", "stickypassword",
+        "sticky_password", "passwords", "buttercup", "pw.buttercup.desktop", "pass",
         "org.gnome.world.secrets",
         "seahorse", "org.gnome.seahorse.application",
         "kwalletmanager", "kwalletmanager5", "org.kde.kwalletmanager", "org.kde.kwalletmanager5",
     };
     static const char *const kPrefix[] = {
         "com.1password.", "com.agilebits.", "com.bitwarden.", "org.keepassxc.",
-        "com.anomaly.deadbolt.", "com.kitlangton.deadbolt.", "ly.anoma.deadbolt.",
+        "anomaly.deadbolt.", "com.anomaly.deadbolt.", "com.kitlangton.deadbolt.", "ly.anoma.deadbolt.",
         "me.proton.pass.", "in.sinew.enpass.", "com.dashlane.", "com.lastpass.",
-        "com.keepersecurity.", "com.nordpass.",
+        "com.keepersecurity.", "com.nordpass.", "com.nordsec.nordpass.", "pw.buttercup.",
     };
     for (size_t i = 0; i < sizeof(kExact) / sizeof(kExact[0]); i++) {
         size_t n = strlen(kExact[i]);

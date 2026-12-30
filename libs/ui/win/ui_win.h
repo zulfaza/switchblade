@@ -282,6 +282,10 @@ uint64_t ui_gpu_swapchain_gen(const UiGpu *g);
 // device-lost, non-waitable, or already acquired), and marks that token acquired after a wait.
 void    *ui_gpu_frame_latency_handle(const UiGpu *g);
 void     ui_gpu_note_frame_latency_ready(UiGpu *g);
+bool     ui_gpu_try_acquire_frame_latency(UiGpu *g);
+// Formats the most recent onscreen (or headless) frame's stage timings into buf (NUL-terminated).
+// Returns ASCII bytes written excluding NUL, or 0 if no frame has completed yet.
+uint64_t ui_gpu_format_present_diag(const UiGpu *g, char *buf, size_t cap);
 // Diagnostics & DXGI_ERROR_DEVICE_REMOVED recovery hook.
 bool     ui_gpu_is_warp(const UiGpu *g);
 uint64_t ui_gpu_device_removed_count(const UiGpu *g);
@@ -326,6 +330,8 @@ void     blood_win_wake_ui(void);
 // Returns the live Win32 HWND (opaque void*) owning host, or NULL when invalid or headless.
 // Safe to pass to blood_win_set_titlebar, blood_win_set_window_opacity, and blood_win_set_window_icon.
 void    *blood_win_hwnd_for_host(uint64_t host);
+// Copies the latest D3D12 present-stage timing summary for host into buf; returns byte length or 0.
+uint64_t blood_win_present_diag(uint64_t host, uint8_t *buf, uint64_t cap);
 // Sets whole-window opacity in [0.0f, 1.0f] for the live Blood UI window owning hwnd (opaque HWND)
 // via DirectComposition (IDCompositionEffectGroup) or layered-window alpha on the HWND fallback.
 // Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.

@@ -21,6 +21,8 @@ pub enum DisplayRowKind {
     KeepAwake,
     BrowserTab,
     Bookmark,
+    SshHost,
+    RecentProject,
     Quicklink,
     Process,
     Command,
@@ -110,6 +112,7 @@ pub struct RootQueryContext {
     pub now_s: i64 = 0
     pub tz_offset_s: i64 = 0
     pub dt_target_tz_offset_s: Option<i64> = .None
+    pub locale: LocaleFormat = LocaleFormat {}
     pub platform: Platform = Platform.MacOS
     pub limit: u64 = 48
     pub panes: Vec<SettingsPane> = []
@@ -117,7 +120,7 @@ pub struct RootQueryContext {
     pub dict_loading: bool = false
     pub stock_quote: StockQuote = StockQuote {}
     pub dt_memo: DevToolMemo = DevToolMemo {}
-    pub numbers: NumberStyle = NumberStyle.Plain
+    pub numbers: NumberSpelling = NumberSpelling.Plain
     pub crypto_in_flight: bool = false
     pub context_sel: str = ""
     pub oc_sessions: Vec<OpenCodeSession> = []
@@ -295,9 +298,8 @@ priv fn res_collect_inline_answers(
     if stock_parse_query(query) is .Some(sym) {
         pinned_inline.push(stock_build_root_row(ctx.stock_quote, sym))
     }
-    if timer_parse_query(query) is .Some(spec) {
-        let prev = timer_build_root_row(spec)
-        pinned_inline.push(row_inline(DisplayRowKind.Timer, prev.title, "Timer", prev.copy_text, subtitle: prev.subtitle, answer_from: "Timer", uri_key: "timer:inline", sf_symbol: "timer", prior_cb: 9850))
+    if timer_parse_entry_query(query, ctx.now_s, ctx.tz_offset_s) is .Some(entry) {
+        pinned_inline.push(timer_entry_display_row(entry, ctx.now_s, ctx.tz_offset_s))
     }
     if PlatformSupport.MacAndWindows.supports(ctx.platform) && keep_awake_parse_query(query, ctx.now_s, ctx.tz_offset_s) is .Some(at_s) {
         let title = "Until ${timer_format_wall_clock(at_s, ctx.tz_offset_s)}"
@@ -311,7 +313,7 @@ priv fn res_collect_inline_answers(
         .Some(col) => pinned_inline.push(row_from_color(col)),
         .None => ()
     }
-    match eval_datetime_with_target(query, ctx.now_s, ctx.tz_offset_s, ctx.dt_target_tz_offset_s) {
+    match eval_datetime_in(query, ctx.now_s, ctx.tz_offset_s, ctx.dt_target_tz_offset_s, ctx.locale) {
         .Some(dt) => {
             let sym = if dt.category == "Date" { "calendar" } else { "clock" }
             pinned_inline.push(row_inline(DisplayRowKind.DateTime, dt.title, dt.category, dt.copy_text, subtitle: dt.subtitle, sf_symbol: sym))
@@ -320,7 +322,7 @@ priv fn res_collect_inline_answers(
     }
     if ctx.platform is Platform.MacOS {
         if parse_calendar_root_query(query, ctx.now_s, ctx.tz_offset_s) is .Some(draft) {
-            pinned_inline.push(calendar_draft_row(draft, ctx.now_s, ctx.tz_offset_s, false))
+            pinned_inline.push(calendar_draft_row_in(draft, ctx.now_s, ctx.tz_offset_s, false, ctx.locale))
         } else if cal_trigger_len(q_low) > 0 {
             pinned_inline.push(row_inline(DisplayRowKind.CalendarCreate, "Edit Event Draft", "New Event", cal_strip_trigger(query), subtitle: "Check the title, date and time", uri_key: "calendar:create", sf_symbol: "calendar.badge.plus", prior_cb: 9825))
         }
@@ -330,10 +332,10 @@ priv fn res_collect_inline_answers(
             let copy_fmt = ans.formatted.clone()
             pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Calc, ans.formatted, "Calculator", copy_fmt, answer_from: ans.expr, sf_symbol: "equal"), ctx.numbers))
         }
-        match eval_convert_with(math, rates, default_currency) {
-            .Some(cv) => pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, sf_symbol: "arrow.left.arrow.right"), ctx.numbers)),
-            .None => if eval_convert_crypto_status(math, rates, ctx.crypto_in_flight, default_currency) is .Some((cv, code)) {
-                pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text, subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:$code", sf_symbol: "arrow.left.arrow.right"), ctx.numbers))
+        match eval_convert_in(math, rates, default_currency, ctx.locale) {
+            .Some(cv) => pinned_inline.push(res_convert_row(cv, "", ctx.numbers)),
+            .None => if eval_convert_crypto_status_in(math, rates, ctx.crypto_in_flight, default_currency, ctx.locale) is .Some((cv, code)) {
+                pinned_inline.push(res_convert_row(cv, "crypto:$code", ctx.numbers))
             }
         }
     }
@@ -418,9 +420,9 @@ priv fn build_root_rows_borrowed(
 
     if scope is SearchScope.Root {
         if rates_cashtag(q_trim) is .Some(coin) {
-            let cv = crypto_quote(coin, rates, ctx.now_s, ctx.crypto_in_flight)
-            pinned_inline.push(number_localize_row(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text,
-                subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:${rates_crypto_code(coin)}", sf_symbol: "chart.line.uptrend.xyaxis"), ctx.numbers))
+            let cv = crypto_quote_in(coin, rates, ctx.now_s, ctx.crypto_in_flight, ctx.locale)
+            pinned_inline.push(row_inline(DisplayRowKind.Convert, cv.title, cv.category, cv.copy_text,
+                subtitle: cv.note, answer_from: cv.subtitle, uri_key: "crypto:${rates_crypto_code(coin)}", sf_symbol: "chart.line.uptrend.xyaxis"))
         }
         if match_quicklink_prefix(quicklinks, query) is .Some(qm) && !OverrideStore.is_hidden(overrides, qm.key) {
             emitted_qls.push(qm.id.raw)
@@ -657,7 +659,7 @@ priv fn row_can_pin(row: DisplayRow) -> bool {
         DisplayRowKind.App => row.app_lifecycle is .None
         DisplayRowKind.Command => row.uri_key != DIRECT_PATH_URI_KEY && row.uri_key != WHATS_NEW_NOTICE_URI_KEY
         DisplayRowKind.Entry | DisplayRowKind.Quicklink | DisplayRowKind.Snippet | DisplayRowKind.Script | DisplayRowKind.Extension | DisplayRowKind.Pane => true
-        DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Stock | DisplayRowKind.Color | DisplayRowKind.DateTime | DisplayRowKind.Dictionary | DisplayRowKind.Timer | DisplayRowKind.KeepAwake | DisplayRowKind.BrowserTab | DisplayRowKind.Bookmark | DisplayRowKind.Process | DisplayRowKind.Emoji | DisplayRowKind.Clipboard | DisplayRowKind.Transform | DisplayRowKind.OpenCodeSession | DisplayRowKind.CalendarCreate | DisplayRowKind.Contact | DisplayRowKind.Note | DisplayRowKind.PluginInline => false
+        DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Stock | DisplayRowKind.Color | DisplayRowKind.DateTime | DisplayRowKind.Dictionary | DisplayRowKind.Timer | DisplayRowKind.KeepAwake | DisplayRowKind.BrowserTab | DisplayRowKind.Bookmark | DisplayRowKind.SshHost | DisplayRowKind.RecentProject | DisplayRowKind.Process | DisplayRowKind.Emoji | DisplayRowKind.Clipboard | DisplayRowKind.Transform | DisplayRowKind.OpenCodeSession | DisplayRowKind.CalendarCreate | DisplayRowKind.Contact | DisplayRowKind.Note | DisplayRowKind.PluginInline => false
     }
 }
 
@@ -699,10 +701,12 @@ priv fn build_actions_for_row(
         DisplayRowKind.Color => build_color_actions(row.color_contrast)
         DisplayRowKind.DateTime => build_copy_actions()
         DisplayRowKind.Dictionary => build_dict_root_actions()
-        DisplayRowKind.Timer => build_timer_root_actions()
+        DisplayRowKind.Timer => build_timer_root_actions(row.answer_from)
         DisplayRowKind.KeepAwake => build_keep_awake_root_actions()
         DisplayRowKind.BrowserTab => build_tab_root_actions()
         DisplayRowKind.Bookmark => build_bookmark_actions()
+        DisplayRowKind.SshHost => build_ssh_host_actions()
+        DisplayRowKind.RecentProject => build_recent_project_actions(row.run_label)
         DisplayRowKind.Quicklink => build_quicklink_actions(row.quicklink_takes_arg)
         DisplayRowKind.Process => build_process_port_actions(row.proc_port)
         DisplayRowKind.Emoji => build_emoji_actions()
@@ -770,9 +774,10 @@ priv fn row_primary_label(row: DisplayRow) -> str {
         DisplayRowKind.Stock => if row.copy_text.len() == 0 { "Fetch" } else { "Copy" }
         DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Color | DisplayRowKind.DateTime => "Copy"
         DisplayRowKind.Dictionary => if row.answer_from.len() == 0 { "Define" } else { "Open" }
-        DisplayRowKind.Timer => "Start"
+        DisplayRowKind.Timer => if row.answer_from == "Alarm" || row.answer_from == "Reminder" { "Set" } else { "Start" }
         DisplayRowKind.KeepAwake => "Prevent Sleep"
-        DisplayRowKind.BrowserTab | DisplayRowKind.Bookmark => "Open"
+        DisplayRowKind.BrowserTab | DisplayRowKind.Bookmark | DisplayRowKind.RecentProject => "Open"
+        DisplayRowKind.SshHost => "Connect"
         DisplayRowKind.Emoji => "Paste"
         DisplayRowKind.Quicklink => if row.quicklink_takes_arg { "Focus" } else { "Open" }
         DisplayRowKind.Process => "Quit"

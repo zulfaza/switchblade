@@ -170,6 +170,48 @@ static void test_ae_permission_policy(void) {
             SEC_CHECK(snap.dur_ms == (is_music ? 20000 : 10000));
         }
     }
+
+    // Password-manager app ID guard covers all Deadbolt IDs and major managers without false positives.
+    NSArray<NSString *> *blocked_ids = @[
+        @"anomaly.deadbolt",
+        @"anomaly.deadbolt.helper",
+        @"ly.anoma.deadbolt",
+        @"ly.anoma.deadbolt.helper",
+        @"com.anomaly.deadbolt",
+        @"com.kitlangton.deadbolt",
+        @"com.1password",
+        @"com.1password.1password",
+        @"com.agilebits.onepassword7",
+        @"com.bitwarden.desktop",
+        @"com.apple.Passwords",
+        @"com.apple.passwords",
+        @"com.apple.keychainaccess",
+        @"org.keepassxc.keepassxc",
+        @"me.proton.pass.electron",
+        @"in.sinew.Enpass-Desktop.App",
+        @"com.dashlane.Dashlane",
+        @"com.lastpass.lastpassmacdesktop",
+        @"com.keepersecurity.passwordmanager",
+        @"com.nordpass.macos.NordPass",
+        @"com.nordsec.nordpass",
+        @"com.SiberSystems.RoboForm",
+        @"pw.buttercup.desktop",
+    ];
+    for (NSString *app_id in blocked_ids) {
+        SEC_CHECK(g2_is_password_manager_app_id(app_id));
+    }
+    SEC_CHECK(!g2_is_password_manager_app_id(nil));
+    for (NSString *app_id in @[
+        @"",
+        @"com.apple.Safari",
+        @"com.anomaly.switchblade",
+        @"com.1passwordfake",
+        @"com.bitwardenfake",
+        @"com.example.compass",
+        @"com.example.passport",
+    ]) {
+        SEC_CHECK(!g2_is_password_manager_app_id(app_id));
+    }
 }
 
 // Browser tab Apple Event worker concurrency cap (TABS_MAX_INFLIGHT == 4).

@@ -379,7 +379,9 @@ uint64_t switchblade_mac_set_menu_bar_meeting(uint64_t host, const uint8_t *line
 }
 
 static bool is_known_app_icon_base(NSString *s) {
-    return [s isEqualToString:@"vamp"] || [s isEqualToString:@"velvet"];
+    return [s isEqualToString:@"vamp"] || [s isEqualToString:@"velvet"] ||
+           [s isEqualToString:@"comb"] || [s isEqualToString:@"spork"] ||
+           [s isEqualToString:@"bubble-wand"] || [s isEqualToString:@"tulip"];
 }
 
 static NSString *find_bundled_icon_stem(NSString *stem) {

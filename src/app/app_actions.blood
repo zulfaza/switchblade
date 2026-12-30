@@ -41,33 +41,6 @@ priv fn app_selected_clip_id(st: LauncherState) -> Option<ClipId> {
     }
 }
 
-priv fn app_apply_clip_indices(mut st: LauncherState, move indices: Vec<u64>, keep: Option<ClipId>) {
-    st.input.clip_indices = indices
-    if st.overlay.paste_deck.open { app_sync_paste_deck_scope(mut st) }
-    if keep is .Some(id) {
-        st.selected = clip_row_for_id(st.clipboard, st.input.clip_indices, id)
-        app_reveal_clip_selection(mut st)
-    }
-    st.dirty = true
-}
-
-/// Refilter the Clipboard list after its history changed, using per-clip local DST offsets for
-/// `today`/`yesterday`. With `keep` set, the selection follows that clip to its new row.
-priv fn app_refresh_clip_keep(mut st: LauncherState, keep: Option<ClipId>) needs { std.sys.Clock } {
-    app_refresh_clip_keep_local(mut st, keep, now_epoch_s())
-}
-
-priv fn app_refresh_clip_keep_local(mut st: LauncherState, keep: Option<ClipId>, now_s: i64) needs { std.sys.Clock } {
-    let indices = ClipboardHistory.filter_by_local(st.clipboard, st.query, st.input.clip_filter, now_s, st.rt.tz_offset_s)
-    app_apply_clip_indices(mut st, move indices, keep)
-}
-
-/// Same refresh with an explicit clock and fixed offset for pure callers.
-priv fn app_refresh_clip_keep_at(mut st: LauncherState, keep: Option<ClipId>, now_s: i64) {
-    let indices = ClipboardHistory.filter_by_at(st.clipboard, st.query, st.input.clip_filter, now_s, st.rt.tz_offset_s)
-    app_apply_clip_indices(mut st, move indices, keep)
-}
-
 /// Paste `text` into the app Switchblade was summoned over and hide. Without the Accessibility grant the
 /// primer opens instead (with `text` on the clipboard); when the paste itself fails `text` is copied
 /// and the toast says so. `label` names the text in toasts; demo and headless runs only toast.
@@ -159,8 +132,10 @@ priv fn app_paste_back_files(mut st: LauncherState, host: HostHandle, paths: Vec
 }
 
 /// Persist clipboard history in live runs; demo and headless runs stay in memory.
+/// Refuses to overwrite an existing `clipboard.tsv` that failed to read at startup.
 priv fn app_save_clipboard(st: LauncherState) -> bool needs { Store } {
-    !st.is_live() || save_clipboard_tsv_raw(st.home, ClipboardHistory.encode_tsv(st.clipboard))
+    if !st.is_live() { return true }
+    !st.clipboard.read_failed && save_clipboard_tsv_raw(st.home, ClipboardHistory.encode_tsv(st.clipboard))
 }
 
 /// Rebuild the active mode's filtered rows while preserving and clamping `selected` / `scroll_y`.
@@ -209,6 +184,8 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
                     inject_root_contact_hits(mut st.rows, st.live.contacts, st.overrides.contacts_opened, st.platform, st.query, MAX_RESULTS)
                     if st.platform.is_macos() { inject_root_note_hits(mut st.rows, st.live.notes.list.items, st.query, MAX_RESULTS) }
                     inject_root_bookmark_hits(mut st.rows, st.live.bookmarks, st.catalog.usage, st.query, now_s, MAX_RESULTS)
+                    inject_root_ssh_hits(mut st.rows, st.live.ssh_hosts, st.catalog.usage, st.query, now_s, MAX_RESULTS)
+                    inject_root_project_hits(mut st.rows, st.live.projects, st.catalog.usage, st.query, now_s, MAX_RESULTS)
                     app_add_root_category(mut st, now_s)
                     app_plugin_inline_prepare(mut st, now_ns)
                     app_plugin_merge_inline_rows(mut st)
@@ -246,9 +223,11 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
             st.live.contacts.filtered = contacts_filter_state(st.live.contacts, st.query)
         }
         ViewMode.Translate => app_tr_sync(mut st, host, now_ns)
+        ViewMode.Scratchpad => app_scratchpad_sync(mut st)
         ViewMode.Plugin => app_plugin_on_query(mut st, host, now_ns)
         ViewMode.Weather => weather_suggest_tick(mut st, host, now_ns)
-        ViewMode.Uninstall | ViewMode.CleanKeyboard | ViewMode.Speedtest | ViewMode.Camera | ViewMode.Chat | ViewMode.Settings | ViewMode.AppIcon | ViewMode.SystemMonitor | ViewMode.Timers | ViewMode.Onboarding => ()
+        ViewMode.Chat => app_chat_file_picker_sync(mut st)
+        ViewMode.Uninstall | ViewMode.CleanKeyboard | ViewMode.Speedtest | ViewMode.Camera | ViewMode.Settings | ViewMode.AppIcon | ViewMode.SystemMonitor | ViewMode.Timers | ViewMode.Onboarding => ()
     }
     if st.query.len() > 0 || !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) || (st.input.active_arg is .Some) {
         st.live.strip_sel = Option<u64>.None
@@ -275,6 +254,7 @@ priv fn app_refresh_results(mut st: LauncherState, mut vs: LauncherViewState, ho
 priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next_mode: ViewMode) needs { AppServices, std.sys.Clock } {
     app_discard_query_preedit(mut st, host)
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
+    if st.mode is ViewMode.Scratchpad { app_scratchpad_leave(mut st, host) }
     if st.mode is ViewMode.Plugin && !(next_mode is ViewMode.Plugin) {
         app_plugin_suspend(mut st, host, std.sys.Clock.now())
     }
@@ -381,6 +361,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         ViewMode.Chat => {
             st.chat.configured_model = st.overrides.ai_model.clone()
             st.chat.picker = OcModelPicker {}
+            st.chat.file_picker = ChatFilePicker {}
             if st.is_live() { st.live.http.oc_pending_probe = true }
             if !st.demo && st.chat.turns.len() > 0 { ChatState.follow(mut st.chat, chat_viewport_h(st.chat)) }
         }
@@ -388,6 +369,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         ViewMode.Contacts => app_contacts_on_enter(mut st, host)
         ViewMode.SystemMonitor => app_sysmon_refresh(mut st, host, std.sys.Clock.now())
         ViewMode.Translate => app_tr_on_enter(mut st, host, std.sys.Clock.now())
+        ViewMode.Scratchpad => app_scratchpad_on_enter(mut st, std.sys.Clock.now())
         ViewMode.Storage => app_storage_enter(mut st, host)
         ViewMode.Uninstall | ViewMode.CleanKeyboard | ViewMode.Speedtest | ViewMode.Root | ViewMode.Clipboard | ViewMode.Emoji | ViewMode.Quicklinks => ()
         ViewMode.Gif => app_gif_on_enter(mut st)
@@ -423,6 +405,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     app_windows_leave(mut st)
     app_clear_query_preedit(mut st)
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
+    else if st.mode is ViewMode.Scratchpad { app_scratchpad_leave(mut st, host) }
     else if st.visible && !st.headless { host_tr_ime_cursor(host, ui.ImeCursor.inactive()) }
     if st.live.plugin.inst is .Some || st.live.plugin.form_secrets.len() > 0 {
         app_plugin_suspend(mut st, host, std.sys.Clock.now())
@@ -579,16 +562,19 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
         ViewMode.CleanKeyboard => build_clean_actions(st.live.keyboard)
         ViewMode.SystemMonitor => build_sysmon_actions(st.live.sysmon.ready)
         ViewMode.Translate => build_translator_actions(st.live.translator, st.query)
+        ViewMode.Scratchpad => build_scratchpad_actions(st.live.scratchpad, st.query, st.is_live() && st.home.len() > 0)
         ViewMode.Settings => if st.platform.is_linux() && !settings_has_page(st) && settings_selected_row(st) is .Some(SettingRow.SummonHotkey) { build_summon_hotkey_actions(st) } else { build_settings_actions(st) }
         ViewMode.MenuItems => [act_make(RowActionKind.MenuItemsRefresh, "Refresh Menu Items", "arrow.clockwise", "⌘R")]
         ViewMode.Widgets => widget_actions(st)
-        ViewMode.AppIcon => build_studio3d_actions(st.overrides.app_icon_blood)
+        ViewMode.AppIcon => build_studio3d_actions(st.overrides.app_icon, st.overrides.app_icon_blood)
         ViewMode.Onboarding => []
     }
     if acts.len() == 0 { return () }
     let bindings = selected_bindings(st)
     if st.mode is ViewMode.Quicklinks | ViewMode.Snippets {
         push_list_bindings(mut acts, st, bindings)
+        import_actions(st, mut acts)
+    } else if st.mode is ViewMode.Clipboard {
         import_actions(st, mut acts)
     }
     ActionsMenuState.open_with(mut st.overlay.actions, acts)
@@ -645,6 +631,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.OpenCleanKeyboard => app_enter_mode(mut st, mut vs, host, ViewMode.CleanKeyboard)
         SystemAction.OpenSystemMonitor => app_enter_mode(mut st, mut vs, host, ViewMode.SystemMonitor)
         SystemAction.OpenTranslator => app_enter_mode(mut st, mut vs, host, ViewMode.Translate)
+        SystemAction.OpenScratchpad => app_enter_mode(mut st, mut vs, host, ViewMode.Scratchpad)
         SystemAction.MediaPlayPause | SystemAction.MediaNext | SystemAction.MediaPrev => {
             let cmd = match act {
                 SystemAction.MediaNext => MEDIA_CMD_NEXT

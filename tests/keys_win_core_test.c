@@ -28,11 +28,12 @@ static void test_sentinel_and_hook_wanted(void) {
     assert(!sb_win_is_copilot_summon(SB_WIN_SUMMON_KEY_COPILOT, win_shift | SB_WIN_MOD_CMD));
     assert(!sb_win_is_copilot_summon(SB_WIN_SUMMON_KEY_COPILOT, win_shift | SB_WIN_MOD_ALT));
 
-    assert(!sb_win_keys_hook_wanted(false, false, false));
-    assert(sb_win_keys_hook_wanted(true, false, false));
-    assert(sb_win_keys_hook_wanted(false, true, false));
-    assert(sb_win_keys_hook_wanted(false, false, true));
-    assert(sb_win_keys_hook_wanted(true, true, true));
+    assert(!sb_win_keys_hook_wanted(false, false, false, 0u));
+    assert(sb_win_keys_hook_wanted(true, false, false, 0u));
+    assert(sb_win_keys_hook_wanted(false, true, false, 0u));
+    assert(sb_win_keys_hook_wanted(false, false, true, 0u));
+    assert(sb_win_keys_hook_wanted(false, false, false, SB_WIN_MOD_CMD));
+    assert(sb_win_keys_hook_wanted(true, true, true, SB_WIN_MOD_SHIFT));
 }
 
 static void test_copilot_press_repeat_release(void) {
@@ -141,10 +142,244 @@ static void test_unrelated_injected_and_reset(void) {
     assert(!st.f23_down);
 }
 
+static void test_double_tap_targets_and_vks(void) {
+    assert(SB_SUMMON_KEY_DOUBLE_TAP == 0xFFFDu);
+    assert(SB_SUMMON_KEY_DOUBLE_TAP != SB_WIN_SUMMON_KEY_COPILOT);
+    assert(SB_SUMMON_KEY_DOUBLE_TAP != 0xFFFFu);
+
+    const uint32_t all[4] = { SB_DT_MOD_CMD, SB_DT_MOD_SHIFT, SB_DT_MOD_ALT, SB_DT_MOD_CTRL };
+    for (int i = 0; i < 4; i++) {
+        assert(sb_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, all[i]) == all[i]);
+        assert(sb_double_tap_target(0xFFFFu, all[i]) == 0u);
+        assert(sb_double_tap_target(SB_WIN_SUMMON_KEY_COPILOT, all[i]) == 0u);
+        assert(sb_double_tap_target(49u, all[i]) == 0u);
+    }
+    assert(sb_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, 0u) == 0u);
+    assert(sb_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, SB_DT_MOD_CMD | SB_DT_MOD_SHIFT) == 0u);
+    assert(sb_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, SB_DT_MOD_MASK) == 0u);
+
+    // Windows accepts Ctrl, Alt, and Shift; rejects Win (MOD_CTRL) and multi-bit masks.
+    assert(sb_win_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, SB_WIN_MOD_CMD) == SB_WIN_MOD_CMD);
+    assert(sb_win_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, SB_WIN_MOD_ALT) == SB_WIN_MOD_ALT);
+    assert(sb_win_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, SB_WIN_MOD_SHIFT) == SB_WIN_MOD_SHIFT);
+    assert(sb_win_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, SB_WIN_MOD_CTRL) == 0u);
+    assert(sb_win_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, SB_WIN_MOD_CMD | SB_WIN_MOD_ALT) == 0u);
+    assert(sb_win_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, 0u) == 0u);
+
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_CONTROL) == SB_WIN_MOD_CMD);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_LCONTROL) == SB_WIN_MOD_CMD);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_RCONTROL) == SB_WIN_MOD_CMD);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_SHIFT) == SB_WIN_MOD_SHIFT);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_LSHIFT) == SB_WIN_MOD_SHIFT);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_RSHIFT) == SB_WIN_MOD_SHIFT);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_MENU) == SB_WIN_MOD_ALT);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_LMENU) == SB_WIN_MOD_ALT);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_RMENU) == SB_WIN_MOD_ALT);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_LWIN) == SB_WIN_MOD_CTRL);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_RWIN) == SB_WIN_MOD_CTRL);
+    assert(sb_win_vk_mod_bit('C') == 0u);
+    assert(sb_win_vk_mod_bit(SB_WIN_VK_F23) == 0u);
+}
+
+static void test_double_tap_timing_and_repeats(void) {
+    const uint32_t all[4] = { SB_DT_MOD_CMD, SB_DT_MOD_SHIFT, SB_DT_MOD_ALT, SB_DT_MOD_CTRL };
+    for (int i = 0; i < 4; i++) {
+        uint32_t t = all[i];
+        SbDoubleTapState st = { 0 };
+        assert(!sb_double_tap_on_mods(&st, t, t, 100));
+        assert(!sb_double_tap_on_mods(&st, t, t, 150)); // auto-repeat ignored
+        assert(!sb_double_tap_on_mods(&st, t, 0, 180));
+        assert(st.phase == SB_DT_WAIT_SECOND);
+        assert(!sb_double_tap_on_mods(&st, t, t, 300)); // does not fire on 2nd press
+        assert(!sb_double_tap_on_mods(&st, t, t, 340)); // auto-repeat ignored
+        assert(sb_double_tap_on_mods(&st, t, 0, 380));  // fires on 2nd release
+        assert(st.phase == SB_DT_IDLE);
+
+        // A 3rd tap starts a fresh sequence; a 4th tap fires again.
+        assert(!sb_double_tap_on_mods(&st, t, t, 450));
+        assert(!sb_double_tap_on_mods(&st, t, 0, 500));
+        assert(!sb_double_tap_on_mods(&st, t, t, 560));
+        assert(sb_double_tap_on_mods(&st, t, 0, 610));
+    }
+
+    // Exact inclusive boundaries: tap == 250 ms, gap == 300 ms, tap == 250 ms.
+    SbDoubleTapState st = { 0 };
+    uint32_t c = SB_DT_MOD_CMD;
+    assert(!sb_double_tap_on_mods(&st, c, c, 1000));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 1000 + SB_DT_MAX_TAP_MS));
+    uint64_t t2 = 1000 + SB_DT_MAX_TAP_MS + SB_DT_MAX_GAP_MS;
+    assert(!sb_double_tap_on_mods(&st, c, c, t2));
+    assert(sb_double_tap_on_mods(&st, c, 0, t2 + SB_DT_MAX_TAP_MS));
+
+    // First tap 1 ms too long: rejected; next single tap does not trigger.
+    assert(!sb_double_tap_on_mods(&st, c, c, 2000));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 2000 + SB_DT_MAX_TAP_MS + 1));
+    assert(st.phase == SB_DT_IDLE);
+    assert(!sb_double_tap_on_mods(&st, c, c, 2300));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 2350));
+
+    // Gap 1 ms too long: second tap becomes a new first tap, so the following tap fires.
+    uint64_t late = 2350 + SB_DT_MAX_GAP_MS + 1;
+    assert(!sb_double_tap_on_mods(&st, c, c, late));
+    assert(st.phase == SB_DT_FIRST_DOWN);
+    assert(!sb_double_tap_on_mods(&st, c, 0, late + 50));
+    assert(!sb_double_tap_on_mods(&st, c, c, late + 150));
+    assert(sb_double_tap_on_mods(&st, c, 0, late + 200));
+
+    // Second tap 1 ms too long: rejected and returns to IDLE.
+    assert(!sb_double_tap_on_mods(&st, c, c, 4000));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 4050));
+    assert(!sb_double_tap_on_mods(&st, c, c, 4150));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 4150 + SB_DT_MAX_TAP_MS + 1));
+    assert(st.phase == SB_DT_IDLE);
+
+    // Non-monotonic timestamps never underflow or false-trigger.
+    assert(!sb_double_tap_on_mods(&st, c, c, 5000));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 4999));
+    assert(st.phase == SB_DT_IDLE);
+    assert(!sb_double_tap_on_mods(&st, c, c, 5000));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 5050));
+    assert(!sb_double_tap_on_mods(&st, c, c, 5040));
+    assert(st.phase == SB_DT_FIRST_DOWN);
+    assert(!sb_double_tap_on_mods(&st, c, 0, 5060));
+
+    // Invalid target resets state.
+    assert(!sb_double_tap_on_mods(&st, 0u, c, 5100));
+    assert(st.phase == SB_DT_IDLE);
+}
+
+static void test_double_tap_chords_and_key_counter(void) {
+    SbDoubleTapState st = { 0 };
+    uint32_t c = SB_DT_MOD_CMD;
+    uint32_t s = SB_DT_MOD_SHIFT;
+
+    // Cmd+C (cancel while held), auto-repeat, release, then bare Cmd tap: no trigger.
+    assert(!sb_double_tap_on_mods(&st, c, c, 100));
+    sb_double_tap_cancel(&st);
+    assert(st.phase == SB_DT_WAIT_RELEASE);
+    assert(!sb_double_tap_on_mods(&st, c, c, 120));
+    assert(st.phase == SB_DT_WAIT_RELEASE);
+    assert(!sb_double_tap_on_mods(&st, c, 0, 150));
+    assert(st.phase == SB_DT_IDLE);
+    assert(!sb_double_tap_on_mods(&st, c, c, 200));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 250));
+
+    // Cmd tap, then Cmd+C during second tap: no trigger.
+    assert(!sb_double_tap_on_mods(&st, c, c, 300));
+    sb_double_tap_cancel(&st);
+    assert(!sb_double_tap_on_mods(&st, c, 0, 350));
+    assert(st.phase == SB_DT_IDLE);
+
+    // Cmd tap, then cancel during gap (key or click), then Cmd tap: no trigger.
+    assert(!sb_double_tap_on_mods(&st, c, c, 400));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 450));
+    sb_double_tap_cancel(&st);
+    assert(st.phase == SB_DT_IDLE);
+    assert(!sb_double_tap_on_mods(&st, c, c, 500));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 550));
+
+    // Cmd then Shift, release Shift first, then release Cmd: no trigger on next Cmd tap.
+    sb_double_tap_reset(&st);
+    assert(!sb_double_tap_on_mods(&st, c, c, 600));
+    assert(!sb_double_tap_on_mods(&st, c, c | s, 620));
+    assert(st.phase == SB_DT_WAIT_RELEASE);
+    assert(!sb_double_tap_on_mods(&st, c, c, 640));
+    assert(st.phase == SB_DT_WAIT_RELEASE);
+    assert(!sb_double_tap_on_mods(&st, c, 0, 660));
+    assert(st.phase == SB_DT_IDLE);
+    assert(!sb_double_tap_on_mods(&st, c, c, 700));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 740));
+
+    // Shift then Cmd, release Shift first, then release Cmd: no trigger on next Cmd tap.
+    sb_double_tap_reset(&st);
+    assert(!sb_double_tap_on_mods(&st, c, s, 800));
+    assert(!sb_double_tap_on_mods(&st, c, c | s, 820));
+    assert(st.phase == SB_DT_WAIT_RELEASE);
+    assert(!sb_double_tap_on_mods(&st, c, c, 840));
+    assert(!sb_double_tap_on_mods(&st, c, 0, 860));
+    assert(st.phase == SB_DT_IDLE);
+
+    // Hard reset clears WAIT_RELEASE (e.g. missed key-up on desktop switch).
+    assert(!sb_double_tap_on_mods(&st, c, c, 900));
+    sb_double_tap_cancel(&st);
+    sb_double_tap_reset(&st);
+    assert(st.phase == SB_DT_IDLE);
+
+    // Session key-down counter (macOS without Accessibility): Cmd+C and Cmd, A, Cmd cancel,
+    // including uint32_t wraparound.
+    uint32_t last = UINT32_MAX;
+    sb_double_tap_on_key_counter(&st, &last, UINT32_MAX);
+    assert(!sb_double_tap_on_mods(&st, c, c, 1000));
+    sb_double_tap_on_key_counter(&st, &last, 0u); // wrapped: key pressed while Cmd held
+    assert(!sb_double_tap_on_mods(&st, c, 0, 1050));
+    assert(st.phase == SB_DT_IDLE);
+    sb_double_tap_on_key_counter(&st, &last, 0u);
+    assert(!sb_double_tap_on_mods(&st, c, c, 1100));
+    sb_double_tap_on_key_counter(&st, &last, 0u);
+    assert(!sb_double_tap_on_mods(&st, c, 0, 1150));
+    sb_double_tap_on_key_counter(&st, &last, 1u); // key pressed during gap
+    assert(!sb_double_tap_on_mods(&st, c, c, 1200));
+    assert(st.phase == SB_DT_FIRST_DOWN);
+    sb_double_tap_on_key_counter(&st, &last, 1u);
+    assert(!sb_double_tap_on_mods(&st, c, 0, 1250));
+    sb_double_tap_on_key_counter(&st, &last, 1u);
+    assert(!sb_double_tap_on_mods(&st, c, c, 1300));
+    sb_double_tap_on_key_counter(&st, &last, 1u);
+    assert(sb_double_tap_on_mods(&st, c, 0, 1350));
+}
+
+static void test_win_double_tap_step(void) {
+    SbDoubleTapState st = { 0 };
+    uint32_t t = SB_WIN_MOD_CMD;
+
+    // Overlapping LCTRL + RCTRL counts as a single hold until both lift.
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = true, .now_ms = 100 }));
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_RCONTROL, .down = true, .other_side_down = true, .now_ms = 120 }));
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = false, .other_side_down = true, .now_ms = 140 }));
+    assert(st.phase == SB_DT_FIRST_DOWN);
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_RCONTROL, .down = false, .now_ms = 160 }));
+    assert(st.phase == SB_DT_WAIT_SECOND);
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_RCONTROL, .down = true, .now_ms = 220 }));
+    assert(sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_RCONTROL, .down = false, .now_ms = 260 }));
+
+    // Releasing Ctrl while a mouse button is still held cancels and returns to IDLE (not stuck).
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = true, .now_ms = 400 }));
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = false, .mouse_down = true, .now_ms = 450 }));
+    assert(st.phase == SB_DT_IDLE);
+
+    // Injected, Hyper-held, Hyper-key (e.g. Right Ctrl remapped), and non-modifier VKs cancel.
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = true, .now_ms = 500 }));
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = false, .now_ms = 540 }));
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = true, .injected = true, .now_ms = 580 }));
+    assert(st.phase == SB_DT_IDLE);
+
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_RCONTROL, .down = true, .is_hyper_key = true, .now_ms = 600 }));
+    assert(st.phase == SB_DT_IDLE);
+
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = true, .hyper_held = true, .now_ms = 620 }));
+    assert(st.phase == SB_DT_IDLE);
+
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = true, .now_ms = 700 }));
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = 'C', .down = true, .now_ms = 720 }));
+    assert(st.phase == SB_DT_WAIT_RELEASE);
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = false, .now_ms = 750 }));
+    assert(st.phase == SB_DT_IDLE);
+
+    // Other modifier held (e.g. Shift+Ctrl) cancels.
+    assert(!sb_win_double_tap_step(&st, t, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LCONTROL, .down = true, .other_mods = SB_WIN_MOD_SHIFT, .now_ms = 800 }));
+    assert(st.phase == SB_DT_WAIT_RELEASE);
+    assert(!sb_win_double_tap_step(&st, SB_WIN_MOD_CTRL, (SbWinDoubleTapEvent){ .vk = SB_WIN_VK_LWIN, .down = true, .now_ms = 820 }));
+    assert(st.phase == SB_DT_IDLE);
+}
+
 int main(void) {
     test_sentinel_and_hook_wanted();
     test_copilot_press_repeat_release();
     test_unrelated_injected_and_reset();
+    test_double_tap_targets_and_vks();
+    test_double_tap_timing_and_repeats();
+    test_double_tap_chords_and_key_counter();
+    test_win_double_tap_step();
     printf("keys_win_core_test: ok\n");
     return 0;
 }

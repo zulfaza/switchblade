@@ -312,6 +312,27 @@ plugin.item(story.id, story.title,
 - The host keeps 32 rows and 12 tags per row, and shortens long titles, values and tags.
 - Rebuild a plugin to use the new rows. Plugins built earlier keep working as they are.
 
+### Images and copying image files
+
+`plugin.item` (`ListItem`) and `plugin.grid_item` (`GridItem`) accept an optional `image:` URL
+(CBOR key `im`). Switchblade fetches and decodes images on the host for visible rows and tiles only,
+falling back to `icon` while loading, on error, or in `--demo`.
+
+To copy or paste an image file from a URL, call `plugin.Clipboard.copy_image(url)` or
+`plugin.Clipboard.paste_image(url)` (or set `Clip.image_url`, CBOR key `im`). Both require
+`clipboard = "write"` (or `"read_write"`) and a direct user gesture. GIFs are validated and copied
+or pasted as `.gif` files so animation is preserved; PNG, JPEG, and WebP images are transcoded to
+PNG off the UI thread (on Linux, the host transcoder currently accepts PNG and GIF).
+
+- **URL policy:** Only public `https://` URLs (up to 2,048 bytes) whose host matches `[capabilities].http`
+  are allowed. Plaintext `http://`, `file://`, `data:`, userinfo, IP literals, `localhost`, and
+  local/intranet suffixes are rejected, and redirects are not followed.
+- **Limits:** Up to 4 concurrent preview fetches, 4 MiB max per preview (scaled to 512 px), 8 MiB
+  max per copied/pasted image (scaled to 2,048 px; GIF headers up to 4,096 px), and a per-plugin-keyed
+  `0600` LRU disk cache capped at 64 MiB and 512 files.
+- **Previews:** Plugin list rows and grid tiles currently show still previews; animated GIF playback
+  inside plugin grids is not yet enabled.
+
 ## Sandbox & ABI (`plugin_abi = 1`)
 
 - **Isolation:** bounded linear memory (16–64 MiB), separate per-event and per-view fuel budgets,

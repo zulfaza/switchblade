@@ -1,6 +1,6 @@
-// Windows shortcut hooks: Hyperkey, the opt-in Alt+Tab window switcher, and the opt-in Copilot key.
+// Windows shortcut hooks: Hyperkey, Alt+Tab switcher, Copilot key, and double-tap modifier summon.
 //
-// One WH_KEYBOARD_LL hook serves all three features and exists only while at least one is on:
+// One WH_KEYBOARD_LL hook serves all four features and exists only while at least one is on:
 // - Hyperkey turns Caps Lock (or Right Ctrl / Right Alt) into Ctrl+Alt+Win (optionally +Shift).
 //   Its own key is swallowed; pressing it injects the missing modifiers so the chord
 //   reaches the focused app, and releasing the Hyper key lifts them again. A quick tap can send
@@ -13,6 +13,8 @@
 //   (error 1409), so when selected as the Summon Hotkey, only VK_F23 down/up is swallowed while
 //   Win+Shift are held; a mask key suppresses the Start menu on Win release, Win and Shift pass
 //   through so neither can stick, and SWITCHBLADE_EV_HOTKEY toggles Switchblade on key-down.
+// - Double-tap modifier summon (Ctrl, Alt, or Shift) is off by default. It never swallows any key;
+//   a companion WH_MOUSE_LL hook is installed only while active so modifier+click cancels the tap.
 //
 // Low-level hooks do not see input aimed at higher-integrity (elevated) processes, so these features
 // follow the same limitation as other non-elevated Windows shortcut helpers.
@@ -27,7 +29,13 @@
 #include "keys_win_core.h"
 #include "switchblade_abi.h"
 
-_Static_assert(SB_WIN_VK_F23 == VK_F23, "SB_WIN_VK_F23 must match VK_F23");
+_Static_assert(SB_WIN_VK_SHIFT == VK_SHIFT && SB_WIN_VK_CONTROL == VK_CONTROL
+               && SB_WIN_VK_MENU == VK_MENU && SB_WIN_VK_LWIN == VK_LWIN
+               && SB_WIN_VK_RWIN == VK_RWIN && SB_WIN_VK_F23 == VK_F23
+               && SB_WIN_VK_LSHIFT == VK_LSHIFT && SB_WIN_VK_RSHIFT == VK_RSHIFT
+               && SB_WIN_VK_LCONTROL == VK_LCONTROL && SB_WIN_VK_RCONTROL == VK_RCONTROL
+               && SB_WIN_VK_LMENU == VK_LMENU && SB_WIN_VK_RMENU == VK_RMENU,
+               "SB_WIN_VK_* must match Win32 VK_*");
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
@@ -41,6 +49,8 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 #define SB_HK_MSG_RESET_HYPER (WM_APP + 21)
 #define SB_HK_MSG_RESET_CMD_TAB (WM_APP + 22)
 #define SB_HK_MSG_RESET_COPILOT (WM_APP + 23)
+#define SB_HK_MSG_RESET_DOUBLE_TAP (WM_APP + 24)
+#define SB_HK_MSG_SYNC_MOUSE (WM_APP + 25)
 #define SB_HK_HOTKEY_TOGGLE 1
 
 #define SB_HK_MOD_CTRL 1u
@@ -60,12 +70,14 @@ static DWORD g_hk_thread_id;
 static HANDLE g_hk_ready;
 static bool g_hk_atexit;
 static HHOOK g_hk_hook;
+static HHOOK g_hk_mouse_hook;
 
 void switchblade_win_keys_shutdown(void);
 static uint64_t g_hk_host;
 static bool g_hk_hyper_on;
 static bool g_hk_cmd_tab_on;
 static bool g_hk_copilot_on;
+static uint32_t g_hk_double_tap_mod;
 static uint32_t g_hk_hyper_shift;
 static uint32_t g_hk_hyper_quick;
 static uint32_t g_hk_hyper_key;
@@ -78,11 +90,13 @@ static uint32_t h_mods_down;
 static bool h_cmd_tab_active;
 static bool h_tab_down;
 static SbCopilotState h_copilot;
+static SbDoubleTapState h_double_tap;
 
 typedef struct {
     bool on;
     bool cmd_tab;
     bool copilot;
+    uint32_t double_tap_mod;
     uint32_t shift;
     uint32_t quick;
     uint32_t key;
@@ -95,6 +109,7 @@ static HkConfig hk_config(void) {
     c.on = g_hk_hyper_on;
     c.cmd_tab = g_hk_cmd_tab_on;
     c.copilot = g_hk_copilot_on;
+    c.double_tap_mod = g_hk_double_tap_mod;
     c.shift = g_hk_hyper_shift;
     c.quick = g_hk_hyper_quick;
     c.key = g_hk_hyper_key;
@@ -180,6 +195,68 @@ static void hk_reset_copilot(void) {
     sb_copilot_reset(&h_copilot);
 }
 
+static void hk_reset_double_tap(void) {
+    sb_double_tap_reset(&h_double_tap);
+}
+
+static bool hk_other_side_down(DWORD vk) {
+    switch (vk) {
+    case VK_LCONTROL: return hk_phys_down(VK_RCONTROL);
+    case VK_RCONTROL: return hk_phys_down(VK_LCONTROL);
+    case VK_LMENU:    return hk_phys_down(VK_RMENU);
+    case VK_RMENU:    return hk_phys_down(VK_LMENU);
+    case VK_LSHIFT:   return hk_phys_down(VK_RSHIFT);
+    case VK_RSHIFT:   return hk_phys_down(VK_LSHIFT);
+    case VK_LWIN:     return hk_phys_down(VK_RWIN);
+    case VK_RWIN:     return hk_phys_down(VK_LWIN);
+    default:          return false;
+    }
+}
+
+static uint32_t hk_other_mods_down(uint32_t exclude_bit) {
+    uint32_t m = 0u;
+    if (exclude_bit != SB_WIN_MOD_CMD
+        && (hk_phys_down(VK_CONTROL) || hk_phys_down(VK_LCONTROL) || hk_phys_down(VK_RCONTROL))) {
+        m |= SB_WIN_MOD_CMD;
+    }
+    if (exclude_bit != SB_WIN_MOD_SHIFT
+        && (hk_phys_down(VK_SHIFT) || hk_phys_down(VK_LSHIFT) || hk_phys_down(VK_RSHIFT))) {
+        m |= SB_WIN_MOD_SHIFT;
+    }
+    if (exclude_bit != SB_WIN_MOD_ALT
+        && (hk_phys_down(VK_MENU) || hk_phys_down(VK_LMENU) || hk_phys_down(VK_RMENU))) {
+        m |= SB_WIN_MOD_ALT;
+    }
+    if (exclude_bit != SB_WIN_MOD_CTRL
+        && (hk_phys_down(VK_LWIN) || hk_phys_down(VK_RWIN))) {
+        m |= SB_WIN_MOD_CTRL;
+    }
+    return m;
+}
+
+static bool hk_mouse_down(void) {
+    return hk_phys_down(VK_LBUTTON) || hk_phys_down(VK_RBUTTON) || hk_phys_down(VK_MBUTTON)
+        || hk_phys_down(VK_XBUTTON1) || hk_phys_down(VK_XBUTTON2);
+}
+
+static LRESULT CALLBACK hk_mouse_proc(int code, WPARAM wp, LPARAM lp) {
+    if (code >= 0 && (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN
+                      || wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN)) {
+        sb_double_tap_cancel(&h_double_tap);
+    }
+    return CallNextHookEx(g_hk_mouse_hook, code, wp, lp);
+}
+
+static void hk_sync_mouse_hook(void) {
+    bool want = hk_config().double_tap_mod != 0u;
+    if (want && !g_hk_mouse_hook) {
+        g_hk_mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, hk_mouse_proc, GetModuleHandleW(NULL), 0u);
+    } else if (!want && g_hk_mouse_hook) {
+        (void)UnhookWindowsHookEx(g_hk_mouse_hook);
+        g_hk_mouse_hook = NULL;
+    }
+}
+
 static WORD hk_hyper_vk(uint32_t key) {
     if (key == 1u) return VK_RCONTROL;
     if (key == 2u) return VK_RMENU;
@@ -207,11 +284,30 @@ static LRESULT CALLBACK hk_proc(int code, WPARAM wp, LPARAM lp) {
     }
     const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
     if (!k || (k->flags & LLKHF_INJECTED) != 0u || k->dwExtraInfo == SB_HK_INJECT_TAG) {
+        sb_double_tap_cancel(&h_double_tap);
         return CallNextHookEx(g_hk_hook, code, wp, lp);
     }
 
     bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
     HkConfig c = hk_config();
+
+    if (c.double_tap_mod != 0u) {
+        uint32_t vk_mod = sb_win_vk_mod_bit(k->vkCode);
+        SbWinDoubleTapEvent dev = {
+            .vk = k->vkCode,
+            .down = down,
+            .injected = false,
+            .hyper_held = h_hyper_held,
+            .is_hyper_key = c.on && k->vkCode == hk_hyper_vk(c.key),
+            .mouse_down = vk_mod != 0u && hk_mouse_down(),
+            .other_side_down = vk_mod != 0u && hk_other_side_down(k->vkCode),
+            .other_mods = vk_mod != 0u ? hk_other_mods_down(vk_mod) : 0u,
+            .now_ms = (uint64_t)GetTickCount64(),
+        };
+        if (sb_win_double_tap_step(&h_double_tap, c.double_tap_mod, dev) && c.host != 0u) {
+            (void)blood_ui_post_event(c.host, SWITCHBLADE_EV_HOTKEY, 0u, SB_HK_HOTKEY_TOGGLE, 0);
+        }
+    }
 
     if (c.copilot && k->vkCode == VK_F23) {
         SbCopilotEvent ev = {
@@ -310,6 +406,14 @@ static bool hk_handle_msg(UINT msg) {
         hk_reset_copilot();
         return true;
     }
+    if (msg == SB_HK_MSG_RESET_DOUBLE_TAP) {
+        hk_reset_double_tap();
+        return true;
+    }
+    if (msg == SB_HK_MSG_SYNC_MOUSE) {
+        hk_sync_mouse_hook();
+        return true;
+    }
     return false;
 }
 
@@ -329,6 +433,7 @@ static void CALLBACK hk_win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwn
     (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_HYPER, 0u, 0u);
     (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_CMD_TAB, 0u, 0u);
     (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_COPILOT, 0u, 0u);
+    (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_DOUBLE_TAP, 0u, 0u);
 }
 
 static DWORD WINAPI hk_thread_proc(LPVOID param) {
@@ -337,6 +442,7 @@ static DWORD WINAPI hk_thread_proc(LPVOID param) {
     // Force this thread's input queue before the UI thread may PostThreadMessage WM_QUIT.
     (void)PeekMessageW(&msg, NULL, 0u, 0u, PM_NOREMOVE);
     g_hk_hook = SetWindowsHookExW(WH_KEYBOARD_LL, hk_proc, GetModuleHandleW(NULL), 0u);
+    if (g_hk_hook) hk_sync_mouse_hook();
     (void)SetEvent(g_hk_ready);
     if (!g_hk_hook) return 0u;
     HWINEVENTHOOK ev_hook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH,
@@ -347,11 +453,14 @@ static DWORD WINAPI hk_thread_proc(LPVOID param) {
         (void)DispatchMessageW(&msg);
     }
     if (ev_hook) (void)UnhookWinEvent(ev_hook);
+    if (g_hk_mouse_hook) (void)UnhookWindowsHookEx(g_hk_mouse_hook);
+    g_hk_mouse_hook = NULL;
     if (g_hk_hook) (void)UnhookWindowsHookEx(g_hk_hook);
     g_hk_hook = NULL;
     hk_reset_hyper();
     hk_reset_cmd_tab();
     hk_reset_copilot();
+    hk_reset_double_tap();
     return 0u;
 }
 
@@ -404,6 +513,7 @@ void switchblade_win_keys_shutdown(void) {
     g_hk_hyper_on = false;
     g_hk_cmd_tab_on = false;
     g_hk_copilot_on = false;
+    g_hk_double_tap_mod = 0u;
     ReleaseSRWLockExclusive(&g_hk_lock);
     AcquireSRWLockExclusive(&g_hk_lifecycle);
     hk_stop_locked();
@@ -414,7 +524,8 @@ static bool hk_refresh(void) {
     bool want;
     bool live = false;
     AcquireSRWLockShared(&g_hk_lock);
-    want = sb_win_keys_hook_wanted(g_hk_hyper_on, g_hk_cmd_tab_on, g_hk_copilot_on);
+    want = sb_win_keys_hook_wanted(g_hk_hyper_on, g_hk_cmd_tab_on, g_hk_copilot_on,
+                                   g_hk_double_tap_mod);
     ReleaseSRWLockShared(&g_hk_lock);
     AcquireSRWLockExclusive(&g_hk_lifecycle);
     if (want) {
@@ -426,7 +537,7 @@ static bool hk_refresh(void) {
     return live;
 }
 
-static void hk_post_reset(bool hyper, bool cmd_tab, bool copilot) {
+static void hk_post_reset(bool hyper, bool cmd_tab, bool copilot, bool double_tap, bool sync_mouse) {
     DWORD tid;
     AcquireSRWLockShared(&g_hk_lifecycle);
     tid = g_hk_thread_id;
@@ -436,6 +547,8 @@ static void hk_post_reset(bool hyper, bool cmd_tab, bool copilot) {
     if (hyper) (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_HYPER, 0u, 0u);
     if (cmd_tab) (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_CMD_TAB, 0u, 0u);
     if (copilot) (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_COPILOT, 0u, 0u);
+    if (double_tap) (void)PostThreadMessageW(tid, SB_HK_MSG_RESET_DOUBLE_TAP, 0u, 0u);
+    if (sync_mouse) (void)PostThreadMessageW(tid, SB_HK_MSG_SYNC_MOUSE, 0u, 0u);
 }
 
 uint64_t switchblade_mac_hyperkey_set(uint64_t host, uint64_t config, const uint8_t *apply,
@@ -462,7 +575,7 @@ uint64_t switchblade_mac_hyperkey_set(uint64_t host, uint64_t config, const uint
     if (host != 0u) g_hk_host = host;
     ReleaseSRWLockExclusive(&g_hk_lock);
     // A key change while Hyperkey is held lets go of the old chord before the new key takes over.
-    hk_post_reset(true, false, false);
+    hk_post_reset(true, false, false, false, false);
     bool live = hk_refresh();
     if (!on) return 0u;
     return live ? SWITCHBLADE_HYPERKEY_ACTIVE : SWITCHBLADE_HYPERKEY_FAILED;
@@ -487,24 +600,28 @@ uint64_t switchblade_win_keys_set_cmd_tab(uint64_t host, uint64_t enabled) {
     g_hk_cmd_tab_on = on;
     if (host != 0u) g_hk_host = host;
     ReleaseSRWLockExclusive(&g_hk_lock);
-    if (!on) hk_post_reset(false, true, false);
+    if (!on) hk_post_reset(false, true, false, false, false);
     bool live = hk_refresh();
     return on && live ? 1u : 0u;
 }
 
-uint64_t switchblade_win_keys_set_copilot(uint64_t host, uint64_t enabled) {
-    bool on = enabled != 0u;
+uint64_t switchblade_win_keys_set_summon(uint64_t host, uint64_t copilot, uint32_t double_tap_mod) {
+    bool cop_on = copilot != 0u;
+    uint32_t dt_mod = sb_win_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, double_tap_mod);
+    bool want = cop_on || dt_mod != 0u;
     AcquireSRWLockExclusive(&g_hk_lock);
-    g_hk_copilot_on = on;
+    g_hk_copilot_on = cop_on;
+    g_hk_double_tap_mod = dt_mod;
     if (host != 0u) g_hk_host = host;
     ReleaseSRWLockExclusive(&g_hk_lock);
-    if (!on) hk_post_reset(false, false, true);
+    hk_post_reset(false, false, !cop_on, true, true);
     bool live = hk_refresh();
-    if (on && !live) {
+    if (want && !live) {
         AcquireSRWLockExclusive(&g_hk_lock);
         g_hk_copilot_on = false;
+        g_hk_double_tap_mod = 0u;
         ReleaseSRWLockExclusive(&g_hk_lock);
         return 0u;
     }
-    return on ? 1u : 0u;
+    return want ? 1u : 0u;
 }

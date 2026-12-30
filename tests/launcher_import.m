@@ -20,6 +20,7 @@
 @property (nonatomic) NSWindowCollectionBehavior collectionBehavior;
 @property (nonatomic) BOOL hidesOnDeactivate;
 @property (nonatomic) BOOL orderedFront;
+@property (nonatomic, weak) NSResponder *initialFirstResponder;
 @end
 @implementation FakeImportWindow
 - (void)orderFrontRegardless { self.orderedFront = YES; }
@@ -43,6 +44,11 @@ static BOOL g_seen_layout_before_modal = NO;
 static bool g_seen_guard_active = false;
 static int g_reassert_calls = 0;
 static bool g_guard_active_on_reassert = true;
+static NSString *g_fake_password = nil;
+static NSString *g_seen_informative = nil;
+static BOOL g_seen_secure_field = NO;
+static BOOL g_seen_first_responder_is_field = NO;
+static NSSecureTextField *g_last_secure_field = nil;
 
 static SwitchbladeDesktop *desktop_for(uint64_t host) { return host == 1u ? &g_fake_desktop : NULL; }
 static SwitchbladeDesktop *desktop_current(void) { return &g_fake_desktop; }
@@ -89,6 +95,13 @@ static uint64_t switchblade_mac_reassert_panel_key(uint64_t host) {
     g_seen_alert_behavior = self.fakeWindow.collectionBehavior;
     g_seen_alert_hides = self.fakeWindow.hidesOnDeactivate;
     g_seen_alert_ordered_front = self.fakeWindow.orderedFront;
+    g_seen_informative = [self.informativeText copy];
+    g_seen_secure_field = [self.accessoryView isKindOfClass:[NSSecureTextField class]];
+    g_seen_first_responder_is_field = (self.fakeWindow.initialFirstResponder == self.accessoryView);
+    if (g_seen_secure_field) {
+        g_last_secure_field = (NSSecureTextField *)self.accessoryView;
+        if (g_fake_password) g_last_secure_field.stringValue = g_fake_password;
+    }
     // Simulate AppKit resetting the alert window to NSModalPanelWindowLevel inside runModal.
     self.fakeWindow.level = NSModalPanelWindowLevel;
     g_seen_alert_level_during_modal = self.fakeWindow.level;
@@ -141,6 +154,66 @@ static void test_import_review_window_level(void) {
     }
 }
 
+static void test_import_password_modal(void) {
+    @autoreleasepool {
+        g_fake_desktop.headless = false;
+        atomic_store(&g_fake_desktop.visible, true);
+        g_fake_panel = [[FakeImportWindow alloc] init];
+        g_fake_panel.level = NSStatusWindowLevel;
+        g_fake_panel.visible = YES;
+        g_reassert_calls = 0;
+
+        uint8_t buf[32];
+        memset(buf, 0xaa, sizeof(buf));
+        g_fake_password = @"correct-horse-99";
+        g_fake_choice = NSAlertFirstButtonReturn;
+        int64_t n = launcher_import_password(1u, 0u, buf, sizeof(buf));
+        assert(n == 16);
+        assert(memcmp(buf, "correct-horse-99", 16u) == 0);
+        assert(g_seen_secure_field);
+        assert(g_seen_first_responder_is_field);
+        assert(g_seen_panel_level == NSNormalWindowLevel);
+        assert(g_seen_alert_level_before_reset > NSStatusWindowLevel);
+        assert(g_seen_alert_level_during_modal > g_seen_panel_level);
+        assert(!launcher_import_panel_active());
+        assert(g_fake_panel.level == NSStatusWindowLevel);
+        assert(g_last_secure_field && g_last_secure_field.stringValue.length == 0u);
+        assert(![g_seen_informative containsString:@"Incorrect passphrase"]);
+
+        // Retry prompt displays incorrect-passphrase hint.
+        g_fake_password = @"";
+        g_fake_choice = NSAlertFirstButtonReturn;
+        assert(launcher_import_password(1u, 1u, buf, sizeof(buf)) == -2);
+        assert([g_seen_informative containsString:@"Incorrect passphrase"]);
+
+        // Cancel returns 0 and zeroes caller buffer.
+        memset(buf, 0x55, sizeof(buf));
+        g_fake_password = @"secret";
+        g_fake_choice = NSAlertSecondButtonReturn;
+        assert(launcher_import_password(1u, 0u, buf, sizeof(buf)) == 0);
+        for (size_t i = 0; i < sizeof(buf); i++) assert(buf[i] == 0u);
+        assert(g_last_secure_field && g_last_secure_field.stringValue.length == 0u);
+
+        // Overflow returns -1 and zeroes caller buffer completely.
+        uint8_t tiny[4];
+        memset(tiny, 0x77, sizeof(tiny));
+        g_fake_password = @"too-long-passphrase";
+        g_fake_choice = NSAlertFirstButtonReturn;
+        assert(launcher_import_password(1u, 0u, tiny, sizeof(tiny)) == -1);
+        for (size_t i = 0; i < sizeof(tiny); i++) assert(tiny[i] == 0u);
+
+        // Re-entrant call while another import modal is active returns 0 without lowering panel.
+        assert(launcher_import_begin());
+        assert(launcher_import_password(1u, 0u, buf, sizeof(buf)) == 0);
+        assert(g_fake_panel.level == NSStatusWindowLevel);
+        launcher_import_end();
+
+        g_fake_password = nil;
+        g_last_secure_field = nil;
+        g_seen_informative = nil;
+        g_fake_panel = nil;
+    }
+}
 static void test_guard_state(void) {
     assert(!launcher_import_panel_active());
     assert(launcher_import_begin());
@@ -315,6 +388,7 @@ int main(void) {
     assert(buf != NULL);
     test_guard_state();
     test_import_review_window_level();
+    test_import_password_modal();
     test_file_paths(buf, cap);
     free(buf);
     printf("launcher_import tests passed\n");

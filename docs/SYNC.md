@@ -12,8 +12,8 @@ gitignore. If you are migrating from Raycast first, read
 
 | Root | `SWITCHBLADE_HOME` set | What lives there | Sync? |
 | --- | --- | --- | --- |
-| `~/.config/switchblade` | `$SWITCHBLADE_HOME/config` | Hand-editable TSVs, scripts, extension manifests, installed plugins, one secret | Mostly yes |
-| `~/.local/share/switchblade` | `$SWITCHBLADE_HOME/share` | Clipboard history, usage, plugin state and secrets, local caches, the control socket | **Never** |
+| `~/.config/switchblade` | `$SWITCHBLADE_HOME/config` | Hand-editable TSVs and TOML, scripts, extension manifests, installed plugins, two secret-bearing files (`opencode.password`, `gif.tsv`) | Mostly yes |
+| `~/.local/share/switchblade` | `$SWITCHBLADE_HOME/share` | Clipboard history, scratchpad, usage, plugin state and secrets, local caches, the control socket | **Never** |
 | `~/.cache/switchblade/<sub>` | `$SWITCHBLADE_HOME/cache/<sub>` | Disposable network and artwork caches | **Never** |
 
 `SWITCHBLADE_HOME` moves all three under one directory (the control socket then sits at
@@ -42,13 +42,14 @@ All paths below are under `~/.config/switchblade`.
 | `widgets.tsv` | `SWITCHBLADE_WIDGETS_V1` then `PRICE\t<symbol>` and `SLOT\t<slug>\t0\|1` | Root widget strip order, enabled flags and chosen ticker | At boot |
 | `glass.tsv` | Glass preset parameters | Chosen Liquid Glass preset | At boot |
 | `glass-custom-1.tsv` … `glass-custom-6.tsv` | Glass preset parameters | The six saved custom slots | At boot |
+| `theme.toml` | Flat TOML (also accepts `[colors]` and `[theme]` tables) | Optional runtime color overrides (and `follow_omarchy` on Linux) | On summon |
+| `window-layouts.tsv` | `SWITCHBLADE_WIN_LAYOUTS_V1` header then `L` and `S` rows (app identifiers and relative frames, no titles or PIDs) | Saved named Switch Window layouts (macOS) | Lazily on first use |
 | `scripts/` | Flat folder of executable files | Script Commands | At boot, or `switchblade ctl run cmd:reload_scripts` |
 | `extensions/<slug>/switchblade.toml` | Extension manifest (legacy name `manifest.toml` also read) | Tier 0 (`schema = 1`) extensions including AI `prompt` commands, and `schema = 2` plugin manifests | On summon |
 | `extensions/<slug>/*.wasm` | WebAssembly 2.0 module (typically `plugin.wasm`) | `schema = 2` plugin code; sync or reinstall with `switchblade ext install` (see [PLUGINS.md](PLUGINS.md)) | On summon |
 | `providers.d/*.toml` | Extension provider manifests | Pack-provided commands | On summon |
-| `weather.tsv` | One city string | Weather location | At boot |
-| `gif.tsv` | `library`, `max_kb`, `provider`, `klipy_key` and `giphy_key` rows (name, tab, value), `#` comments | GIF library folder, size target, online provider and **your API keys** | Each time GIF opens |
-| `gifs/` | `.gif` files, or `gifs/*.gif` plus `gifs.tsv` (`file\ttags\tsource`) | The default GIF library (or point `gif.tsv` at a clone of a shared GIF repo) | Each time GIF opens |
+| `weather.tsv` | City on line 1, then optional `units\tF\|C` and `coords\tlat\tlon[\tlabel]` rows | Weather location and chosen temperature unit | At boot |
+| `gifs/` | `.gif` files, or `gifs/*.gif` plus `gifs.tsv` (`file\ttags\tsource`) | The default GIF library (or point your per-machine `gif.tsv` at a clone of a shared GIF repo) | Each time GIF opens |
 | `overrides.tsv` | `# switchblade-overrides v2` then tagged rows | Settings, pins, aliases, hotkeys, hidden items, extension switches, fallback commands | At boot — **sync with review** |
 
 Three caveats:
@@ -122,15 +123,18 @@ Notes:
 
 ## Never sync
 
-### The secret
+### Secrets
 
 | File | Why |
 | --- | --- |
 | `~/.config/switchblade/opencode.password` | HTTP Basic-Auth password for OpenCode Quick Chat. Written `0600`, refuses symlinks, and tightens the config directory to `0700` |
 | `opencode.password.tmp.*` | Atomic-write staging file; may hold the secret mid-write |
+| `~/.config/switchblade/gif.tsv` | GIF settings (`library`, `max_kb`, `provider`, `klipy_key`, `giphy_key`, tab-separated, written `0600`). Stores `klipy_key` and `giphy_key` API keys in plain text |
+| `gif.tsv.tmp.*` | Atomic-write staging file; may hold GIF API keys mid-write |
 
-Set the password per machine through Settings or `switchblade ctl opencode-password <value>` (use
-`--clear` to remove it). It is a credential, not configuration.
+Set the OpenCode password per machine through Settings or `switchblade ctl opencode-password <value>`
+(use `--clear` to remove it). Configure `gif.tsv` per machine as well, and keep it gitignored even
+if you only set `library` and `max_kb` today so adding a Klipy or Giphy API key later cannot leak it.
 
 ### Private local state
 
@@ -152,6 +156,8 @@ directory — and all of it is off-limits:
 | `translator.tsv` | The Translator's last source and target languages, plus optional OpenCode-only flag |
 | `hyperkey-restore.json` | The undo for a live Caps Lock remap, replayed after a crash; on another machine it would restore the wrong thing |
 | `chat-gen.txt` | Local Chat session generation counter |
+| `scratchpad.md` | Persistent quick-note scratchpad text (private `0600` user note) |
+| `last-seen-version` | Last launched Switchblade version, used to decide whether to show the What's New notice on upgrade |
 | `rollout-seed` | Per-install `0..99` auto-update rollout bucket |
 | `timers.tsv` | Live countdown state, including what each timer was for |
 | `plugin-<slug>.secrets` | Scoped secret store for `schema = 2` WebAssembly plugins (atomic `0600` file, not yet in the OS keychain) |
@@ -189,6 +195,7 @@ None of these are needed to rebuild a machine; deleting them costs a refetch.
 opencode.password
 opencode.password.tmp.*
 gif.tsv
+gif.tsv.tmp.*
 *.tmp.*
 .DS_Store
 
@@ -239,9 +246,9 @@ with `ls -l` after applying.
 
 | What changed | What to do |
 | --- | --- |
-| `quicklinks.tsv`, `snippets.tsv`, `extensions/`, `providers.d/` | Nothing — reloaded on the next summon |
+| `quicklinks.tsv`, `snippets.tsv`, `theme.toml`, `extensions/`, `providers.d/` | Nothing (reloaded on the next summon) |
 | `scripts/` | `switchblade ctl run cmd:reload_scripts` (or restart) |
-| `overrides.tsv`, `widgets.tsv`, `glass*.tsv`, `weather.tsv`, `emoji-combos.tsv`, `emoji-favorites.tsv`, `emoji-keywords.tsv`, `emoji-tones.tsv` | `switchblade ctl quit` first, then pull, then relaunch |
+| `overrides.tsv`, `widgets.tsv`, `glass*.tsv`, `window-layouts.tsv`, `weather.tsv`, `emoji-combos.tsv`, `emoji-favorites.tsv`, `emoji-keywords.tsv`, `emoji-tones.tsv` | `switchblade ctl quit` first, then pull, then relaunch |
 
 The boot-only files are held in memory from launch, so pulling them under a running app either does
 nothing or gets overwritten the next time the app saves. Quitting first avoids both.

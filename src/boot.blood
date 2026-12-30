@@ -5,7 +5,7 @@ priv fn register_preferred_hotkey(host: HostHandle, platform: Platform, opts: Cl
     let pc = !platform.is_macos()
     let preferred = startup_summon_pref(platform, pref)
     let chosen = if !(opts.cli_hotkey is SummonHotkey.Auto) { opts.cli_hotkey } else { preferred }
-    if chosen is SummonHotkey.CtrlSpace | SummonHotkey.Copilot | SummonHotkey.Custom { .. } {
+    if chosen is SummonHotkey.CtrlSpace | SummonHotkey.Copilot | SummonHotkey.DoubleTap { .. } | SummonHotkey.Custom { .. } {
         let (kc, mods) = summon_hotkey_chord(chosen)
         let lbl = summon_hotkey_boot_label(platform, chosen)
         if !hotkey_os_reserved(platform, kc, mods) && host_register_summon_hotkey(host, kc.to_u64(), mods) {
@@ -53,6 +53,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     let offscreen = options.demo || options.headless
     let user_home = get_home_dir()
     let xdg_config_home = std.os.env("XDG_CONFIG_HOME") ?? ""
+    let xdg_state_home = std.os.env("XDG_STATE_HOME") ?? ""
     let moz_legacy_home = (std.os.env("MOZ_LEGACY_HOME") ?? "") == "1"
     let home = get_store_home_dir()
     let is_dev_bin = args.len() > 0 && (args[0].ends_with("switchblade-dev") || args[0].ends_with("switchblade-dev.exe"))
@@ -142,7 +143,6 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         done: overrides.onboarding_done,
     })
     apply_first_run_defaults(mut overrides, platform, first_run)
-    if first_run { overrides.default_currency = currency_of_region(host_number_region()) }
     let start_mode = if first_run { ViewMode.Onboarding } else { options.initial_mode }
     let defer_file_index = onboarding_defers_file_index(offscreen, start_mode)
     // On a visible live Windows launch of the default home root, defer the initial 40k-file walk to
@@ -193,17 +193,32 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     let clipboard = if offscreen {
         ClipboardHistory.demo(now_epoch_s())
     } else {
-        let raw = load_clipboard_tsv_raw(home)
-        if raw.len() > 0 { ClipboardHistory.decode_tsv(raw) } else { ClipboardHistory.new() }
+        let loaded = load_clipboard_history(home)
+        if loaded.read_failed {
+            app_log(mut boot_logs, "switchblade: could not read clipboard.tsv; leaving file and cached images untouched")
+        }
+        loaded
     }
     let weather = WeatherState.new()
-    if offscreen {
+    let (locale, locale_currency) = if offscreen {
         weather.units = options.proof_weather_units
+        (LocaleFormat {}, DEFAULT_CURRENCY)
     } else {
-        WeatherState.apply_prefs(mut weather, load_weather_prefs_tsv(home), host_weather_locale())
+        let locale_raw = host_weather_locale()
+        WeatherState.apply_prefs(mut weather, load_weather_prefs_tsv(home), locale_raw)
         let cached_wx = load_weather_cache_tsv(home)
         if cached_wx.len() > 0 { WeatherState.restore_cache(mut weather, cached_wx) }
+        let loc_env = LocaleEnv {
+            lc_all: std.os.env("LC_ALL") ?? "",
+            lc_time: std.os.env("LC_TIME") ?? "",
+            lc_numeric: std.os.env("LC_NUMERIC") ?? "",
+            lc_monetary: std.os.env("LC_MONETARY") ?? "",
+            lang: std.os.env("LANG") ?? "",
+        }
+        let (fmt, region_currency) = locale_resolve(locale_raw, loc_env)
+        (fmt, currency_of_region(host_number_region()) ?? region_currency)
     }
+    if !offscreen { locale_apply_default_currency(mut overrides, locale_currency) }
     let chat = if options.demo && options.initial_mode is ViewMode.Chat {
         ChatState.demo()
     } else {
@@ -218,7 +233,12 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         save_glass_slot(home, 1, glass)
         save_glass_config(home, glass)
     }
-    host_sync_glass(host, glass, glass_slots)
+    let custom_theme = if offscreen {
+        CustomTheme {}
+    } else {
+        load_custom_theme(ThemePaths { home: home.clone(), user_home: user_home.clone(), xdg_state_home: xdg_state_home.clone(), xdg_config_home: xdg_config_home.clone() }, platform, CustomTheme {})
+    }
+    host_sync_glass(host, custom_theme.apply_glass(glass), glass_slots)
     let knobs_open = if options.start_knobs && !options.headless { host_toggle_knobs(host, 1) } else { false }
     let upd_mode = if options.demo { UpdateRunMode.Demo } else if options.headless { UpdateRunMode.Headless } else { UpdateRunMode.Live }
     let menu_search = overrides.menu_search.clone()
@@ -255,11 +275,14 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         rt: HostRuntimeState {
             user_home: user_home.clone(),
             xdg_config_home,
+            xdg_state_home,
             moz_legacy_home,
             custom_roots,
             win_env,
             tz_offset_s: host_tz_offset_s(),
             number_region: host_number_region(),
+            locale,
+            locale_currency,
             headless_daemon: options.headless_daemon,
             allow_private: options.allow_private,
             dev_mode,
@@ -273,6 +296,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             reduced_motion: !overrides.animations || (!options.headless && host_should_reduce_motion()),
             glass,
             glass_slots, system_dark,
+            custom_theme,
             knobs_open,
             active_summon_hotkey,
             active_hotkey_registered: offscreen || (!summon_hyprland && hk_note != "Hotkey unavailable"),
@@ -299,7 +323,10 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         live: LiveWidgetsState {
             menu_items: MenuItemsState { hidden_keys: menu_hidden_keys(menu_search), rules: menu_search },
             widgets_cfg,
+            schedule: ScheduleState { locale },
             contacts: if offscreen && contacts_platform_supported(platform) { ContactsState.demo(now_epoch_s(), host_tz_offset_s()) } else { ContactsState.new() },
+            ssh_hosts: if options.demo { SshHostsState.demo() } else { SshHostsState {} },
+            projects: if options.demo { RecentProjectsState.demo(platform) } else { RecentProjectsState {} },
             oc_sessions: if options.demo { oc_demo_sessions(now_epoch_s()) } else { [] },
             rates: rates_state,
         },
@@ -309,17 +336,20 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     if !reuse_host && st.visible && panel_launch(options, platform).start_hidden {
         st.panel.pending_show = true
     } else if st.visible { FocusRetry.arm(mut st.panel.focus_retry, st.is_live() && focus_retry_supported(st.platform), std.sys.Clock.now()) }
+    let missed_toast: str = ""
     if !offscreen {
         st.live.http.wx.env_location = std.os.env("SWITCHBLADE_WEATHER_LOCATION") ?? ""
         if widgets_follow_stock(st.live.widgets_cfg) { st.live.price = load_price_cache(home, st.live.widgets_cfg.price_symbol) }
         host_clipboard_sync(host)
-        app_clip_apply_limits(mut st, host, now_epoch_s())
-        st.live.timers = timers_load_from_disk(st.home, now_epoch_s())
+        let boot_now_s = now_epoch_s()
+        app_clip_apply_limits(mut st, host, boot_now_s)
+        st.live.timers = timers_load_from_disk(st.home, boot_now_s)
+        missed_toast = timers_notify_missed(mut st.live.timers, host, st.run_mode(), boot_now_s, st.rt.tz_offset_s)
+        if missed_toast.len() > 0 { timers_save_to_disk(st.home, st.live.timers) }
         app_tr_load_prefs(mut st)
         ClipboardHistory.set_recording(mut st.clipboard, st.overrides.clip_enabled)
         host_clipboard_watch(host, st.clipboard.recording)
-        app_sync_clip_text_scan(mut st, std.sys.Clock.now())
-        app_queue_clip_text(mut st, host)
+        app_restart_clip_text_scan(mut st, host, std.sys.Clock.now())
     }
     let vs = LauncherViewState.new()
     vs.linux_keys = !platform.is_macos()
@@ -341,6 +371,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     app_win_sizes_boot(mut st)
     st.dict.tab = options.initial_dict_tab
     app_enter_mode(mut st, mut vs, host, start_mode)
+    if missed_toast.len() > 0 { app_set_toast(mut st, missed_toast, std.sys.Clock.now()) }
     if !offscreen && platform.is_windows() && hk_note == "Ctrl+Space (Alt+Space taken)" {
         app_set_toast(mut st, "Alt+Space is taken — using Ctrl+Space", std.sys.Clock.now())
     }
@@ -391,6 +422,8 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         if st.overrides.screen_share_private { host_set_screen_share_private(host, true) }
         if !(st.mode is ViewMode.Onboarding) { app_prefetch_live_widgets(mut st, host) }
         let _ = app_bookmarks_refresh(mut st)
+        let _ = app_ssh_hosts_refresh(mut st)
+        let _ = app_projects_refresh(mut st)
         let _ = host_dict_lookup(" ")
         app_probe_hotkey_apps(mut st)
         for key in app_sync_custom_hotkeys(st, host) {

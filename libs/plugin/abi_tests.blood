@@ -667,3 +667,108 @@ test "view builders and typed service helpers" {
     let err2 = Error { kind: .Denied, detail: "no grant" }
     assert err2.message("blocked") == "no grant"
 }
+
+test "plugin image URLs round-trip in CBOR and sanitize_view enforces https and grants" {
+    let ok_url = "https://cdn.example.com/art/cover.png?size=256"
+    let sub_url = "https://img.media.example.org/a.gif"
+    let lv = list(items: [item("1", "Track", icon: "music.note", image: ok_url.clone())])
+    let lv_rt = decode_view(encode_view(lv))
+    assert lv_rt is .Ok(v) && v == lv
+
+    let gv = grid(items: [grid_item("g1", title: "Cat", icon: "photo", image: sub_url.clone())], columns: 4)
+    let gv_rt = decode_view(encode_view(gv))
+    assert gv_rt is .Ok(v) && v == gv
+
+    // Empty image field is omitted on the wire.
+    let bare_call = HostCall.ClipWrite { clip: Clip { text: "hi" }, ttl_ms: 0 }
+    let img_call = HostCall.ClipWrite { clip: Clip { image_url: ok_url.clone() }, ttl_ms: 0 }
+    assert encode_host_call(bare_call).len() < encode_host_call(img_call).len()
+    let img_rt = decode_host_call(OP_CLIP_WRITE, encode_host_call(img_call))
+    assert img_rt is .Ok(c) && c == img_call
+
+    let paste_call = HostCall.ClipPaste { clip: Clip { image_url: sub_url.clone() }, hide: true }
+    let paste_rt = decode_host_call(OP_CLIP_PASTE, encode_host_call(paste_call))
+    assert paste_rt is .Ok(c) && c == paste_call
+
+    // Oversized URL (> 2048 bytes) is rejected.
+    let long_url: str = "https://cdn.example.com/"
+    for _i in 0..2040 { long_url.push("a") }
+    assert !image_url_valid(long_url)
+
+    let bad_urls: Vec<str> = [
+        "",
+        "http://cdn.example.com/a.png",
+        "file:///etc/passwd",
+        "file://../../etc/passwd",
+        "data:image/png;base64,AAAA",
+        "javascript:alert(1)",
+        "blob:https://cdn.example.com/1",
+        "https://user:pass@cdn.example.com/a.png",
+        "https://cdn.example.com\\@evil.com/a.png",
+        "https://cdn.example.com/a b.png",
+        "https://cdn.example.com/a\n.png",
+        "https://localhost/a.png",
+        "https://sub.localhost/a.png",
+        "https://127.0.0.1/a.png",
+        "https://10.0.0.1/a.png",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/a.png",
+        "https://intranet/a.png",
+        "https://box.local/a.png",
+        "https://svc.internal/a.png",
+        "https://node.ts.net/a.png",
+        long_url.clone(),
+    ]
+    for u in bad_urls {
+        assert !image_url_valid(u)
+        assert !image_url_allowed(u, ["cdn.example.com", "http://cdn.example.com", "localhost", "127.0.0.1"])
+    }
+
+    let grants = Grants { http: ["cdn.example.com", "*.media.example.org"] }
+    assert image_url_allowed(ok_url, grants.http)
+    assert image_url_allowed(sub_url, grants.http)
+    assert !image_url_allowed("https://a.b.media.example.org/x.png", grants.http)
+    assert !image_url_allowed("https://evil.example.net/x.png", grants.http)
+
+    let dirty_list = list(items: [
+        item("ok", "OK", image: ok_url.clone()),
+        item("evil", "Evil", image: "https://evil.example.net/leak.png?q=secret"),
+        item("http", "Http", image: "http://cdn.example.com/a.png"),
+        item("file", "File", image: "file:///../../etc/passwd"),
+        item("long", "Long", image: long_url.clone()),
+    ])
+    match sanitize_view(dirty_list) {
+        .List(v) => {
+            assert v.sections[0].items[0].image == ok_url
+            assert v.sections[0].items[1].image == "https://evil.example.net/leak.png?q=secret"
+            assert v.sections[0].items[2].image == ""
+            assert v.sections[0].items[3].image == ""
+            assert v.sections[0].items[4].image == ""
+        }
+        _ => assert false,
+    }
+    match sanitize_view_for_grants(dirty_list, grants) {
+        .List(v) => {
+            assert v.sections[0].items[0].image == ok_url
+            assert v.sections[0].items[1].image == ""
+            assert v.sections[0].items[2].image == ""
+            assert v.sections[0].items[3].image == ""
+            assert v.sections[0].items[4].image == ""
+        }
+        _ => assert false,
+    }
+
+    let dirty_grid = grid(items: [
+        grid_item("ok", image: sub_url.clone()),
+        grid_item("evil", image: "https://evil.example.net/x.gif"),
+        grid_item("local", image: "https://127.0.0.1/x.gif"),
+    ])
+    match sanitize_view_for_grants(dirty_grid, grants) {
+        .Grid(v) => {
+            assert v.items[0].image == sub_url
+            assert v.items[1].image == ""
+            assert v.items[2].image == ""
+        }
+        _ => assert false,
+    }
+}

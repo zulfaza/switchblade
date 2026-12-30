@@ -170,3 +170,8 @@ uint64_t switchblade_mac_sync_frame(uint64_t host) {
     }
     return 1uLL;
 }
+
+uint64_t switchblade_mac_present_diag(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0uLL;
+}

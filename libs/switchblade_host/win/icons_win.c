@@ -3144,6 +3144,8 @@ static bool sbw_slug_ok(const uint8_t *slug, uint64_t len) {
 
 static bool sbw_known_icon_base(const wchar_t *s) {
     return _wcsicmp(s, L"vamp") == 0 || _wcsicmp(s, L"velvet") == 0 ||
+           _wcsicmp(s, L"comb") == 0 || _wcsicmp(s, L"spork") == 0 ||
+           _wcsicmp(s, L"bubble-wand") == 0 || _wcsicmp(s, L"tulip") == 0 ||
            _wcsicmp(s, L"titanium") == 0 || _wcsicmp(s, L"silver") == 0 ||
            _wcsicmp(s, L"stealth") == 0 || _wcsicmp(s, L"copper") == 0 ||
            _wcsicmp(s, L"amber") == 0;

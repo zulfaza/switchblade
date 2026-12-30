@@ -130,30 +130,22 @@ priv fn plugin_root_drain_outcome(
             }
             .ClipWrite { clip, ttl_ms } => {
                 let _ = ttl_ms
-                if clip.html.len() > 0 && !clip.concealed {
-                    let _ = Clipboard.write_rich(host, clip.text, "", clip.html)
-                } else {
-                    let kind = if clip.concealed { ClipboardWriteKind.ConcealedSecret } else { ClipboardWriteKind.Standard }
-                    let _ = Clipboard.write_text(host, clip.text, kind)
-                }
-                if ctx.origin is .Call { .. } { ext_call_note(mut st, ctx.instance_id, .Copied { text: if clip.concealed { .None } else { .Some(clip.text.clone()) } }) }
+                let cctx = PluginClipCtx { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
+                let copied = plugin_apply_clip_write(mut st, host, cctx, clip, now_ns)
+                if ctx.origin is .Call { .. } { ext_call_note(mut st, ctx.instance_id, ext_call_clip_note(copied, clip)) }
             }
             .ClipPaste { req_id, clip, hide } => {
+                let cctx = PluginClipCtx { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
                 if ctx.origin is .Call { .. } {
-                    if clip.concealed { let _ = Clipboard.write_text(host, clip.text, ClipboardWriteKind.ConcealedSecret) }
-                    ext_call_note(mut st, ctx.instance_id, if clip.concealed { .Copied { text: .None } } else { .Paste { text: clip.text.clone() } })
-                } else if clip.concealed {
-                    let _ = Clipboard.write_text(host, clip.text, ClipboardWriteKind.ConcealedSecret)
-                    plugin_root_toast(mut st, host, ctx.title, ctx.slug, "Copied secret", now_ns)
-                    if hide && st.visible && st.is_live() { want_hide = true }
+                    let private_clip = clip.concealed || clip.image_url.len() > 0
+                    let copied = if private_clip { plugin_apply_clip_write(mut st, host, cctx, clip, now_ns) } else { PluginClipResult.Copied }
+                    ext_call_note(mut st, ctx.instance_id, if private_clip { ext_call_clip_note(copied, clip) } else { .Paste { text: clip.text.clone() } })
+                    follow_ups.push(.PasteDone { id: req_id, result: if copied is .Refused { reason } { .Err(plugin.Error { kind: .Denied, detail: reason.clone() }) } else { .Ok(()) } })
                 } else {
-                    let label = if ctx.title.len() > 0 { ctx.title } else { "plugin text" }
-                    app_paste_back_text(mut st, host, clip.text, label, false, now_ns)
-                    if hide && st.visible && st.is_live() && (st.overlay.card is PanelCard.None) {
-                        want_hide = true
-                    }
+                    let (done, sub_hide) = plugin_apply_clip_paste(mut st, host, cctx, req_id, clip, hide, now_ns)
+                    if sub_hide { want_hide = true }
+                    if done is .Some(ev) { follow_ups.push(ev) }
                 }
-                follow_ups.push(.PasteDone { id: req_id, result: .Ok(()) })
             }
             .Toast { message } => if ctx.origin is .Call { .. } {
                 ext_call_note(mut st, ctx.instance_id, .Toast { text: message.clone() })

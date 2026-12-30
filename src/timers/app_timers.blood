@@ -16,7 +16,7 @@ priv fn timers_save_to_disk(home: str, timers: TimersState) needs { Store } {
 }
 /// What one timer row offers in the ⌘K popover. Phase 2 maps each kind onto a `RowActionKind`.
 @derive(Eq, Copy)
-pub enum TimerActionKind { Pause, Resume, AddMinute, Reset, Remove, ClearDone }
+pub enum TimerActionKind { Pause, Resume, AddMinute, Reset, Remove, ClearDone, Lap, Copy, CopyLaps, Snooze }
 
 pub struct TimerAction {
     pub kind: TimerActionKind
@@ -27,22 +27,38 @@ pub struct TimerAction {
     pub label: str
 }
 
-/// The actions for the current timers: pause or resume and extend each one, reset, remove, and clear
-/// finished timers when any is done.
+/// The actions for the current timers: countdowns keep pause/resume, +1m, reset, remove; stopwatches
+/// offer lap, copy time/laps, reset, remove; alarms/reminders offer snooze and dismiss/remove.
 priv fn timers_build_actions(timers: TimersState) -> Vec<TimerAction> {
     let out: Vec<TimerAction> = []
     for it in timers.items {
-        let name = if it.label.len() > 0 { it.label.clone() } else { "Timer" }
+        let name = timer_item_name(it)
         if it.run == TimerRun.Running {
             out.push(TimerAction { kind: TimerActionKind.Pause, title: "Pause $name", symbol: "pause.fill", shortcut: "Space", id: it.id, label: name.clone() })
         } else if it.run == TimerRun.Paused {
             out.push(TimerAction { kind: TimerActionKind.Resume, title: "Resume $name", symbol: "play.fill", shortcut: "Space", id: it.id, label: name.clone() })
         }
-        if it.run != TimerRun.Done {
-            out.push(TimerAction { kind: TimerActionKind.AddMinute, title: "Add 1 Minute to $name", symbol: "plus.circle", shortcut: "", id: it.id, label: name.clone() })
+        if it.kind == TimerKind.Stopwatch {
+            if it.run == TimerRun.Running {
+                out.push(TimerAction { kind: TimerActionKind.Lap, title: "Lap $name", symbol: "plus.circle", shortcut: "⌘L", id: it.id, label: name.clone() })
+            }
+            out.push(TimerAction { kind: TimerActionKind.Copy, title: "Copy Time", symbol: "doc.on.doc", shortcut: "⌘C", id: it.id, label: name.clone() })
+            if it.laps.len() > 0 {
+                out.push(TimerAction { kind: TimerActionKind.CopyLaps, title: "Copy Laps", symbol: "doc.on.doc", shortcut: "⌘⇧C", id: it.id, label: name.clone() })
+            }
+            out.push(TimerAction { kind: TimerActionKind.Reset, title: "Reset $name", symbol: "arrow.counterclockwise", shortcut: "⌘R", id: it.id, label: name.clone() })
+            out.push(TimerAction { kind: TimerActionKind.Remove, title: "Remove $name", symbol: "xmark.circle", shortcut: "", id: it.id, label: name.clone() })
+        } else if it.kind.is_scheduled() {
+            out.push(TimerAction { kind: TimerActionKind.Snooze, title: "Snooze 5 Minutes", symbol: "clock", shortcut: "⌘S", id: it.id, label: name.clone() })
+            let rm_title = if it.run == TimerRun.Done { "Dismiss $name" } else { "Remove $name" }
+            out.push(TimerAction { kind: TimerActionKind.Remove, title: rm_title, symbol: "xmark.circle", shortcut: "", id: it.id, label: name.clone() })
+        } else {
+            if it.run != TimerRun.Done {
+                out.push(TimerAction { kind: TimerActionKind.AddMinute, title: "Add 1 Minute to $name", symbol: "plus.circle", shortcut: "", id: it.id, label: name.clone() })
+            }
+            out.push(TimerAction { kind: TimerActionKind.Reset, title: "Reset $name", symbol: "arrow.counterclockwise", shortcut: "", id: it.id, label: name.clone() })
+            out.push(TimerAction { kind: TimerActionKind.Remove, title: "Remove $name", symbol: "xmark.circle", shortcut: "", id: it.id, label: name.clone() })
         }
-        out.push(TimerAction { kind: TimerActionKind.Reset, title: "Reset $name", symbol: "arrow.counterclockwise", shortcut: "", id: it.id, label: name.clone() })
-        out.push(TimerAction { kind: TimerActionKind.Remove, title: "Remove $name", symbol: "xmark.circle", shortcut: "", id: it.id, label: name.clone() })
     }
     for it in timers.items {
         if it.run == TimerRun.Done {
@@ -52,23 +68,24 @@ priv fn timers_build_actions(timers: TimersState) -> Vec<TimerAction> {
     }
     out
 }
-/// What Enter does in the Timers view: start the typed duration, else restart or pause/resume the
-/// selected timer, else start the first preset. Returns whether anything ran and the toast to show.
-priv fn timers_handle_enter(mut timers: TimersState, query: str, now_s: i64) -> (bool, str) {
-    let prefixed = timer_parse_query(query)
-    let parsed: Option<TimerSpec> = if prefixed is .None { timer_parse_bare_spec(query) } else { prefixed }
-    if parsed is .Some(spec) {
-        let _ = TimersState.start(mut timers, spec.secs, spec.label, now_s)
-        let dur = timer_format_duration(spec.secs)
-        let name = std.text.trim(spec.label)
-        return (true, if name.len() > 0 { "Started $dur · $name" } else { "Started $dur" })
+/// What Enter does in the Timers view: start the typed entry (countdown, alarm, reminder, or
+/// stopwatch), else dismiss/restart/pause/resume the selected item, else start the highlighted preset.
+priv fn timers_handle_enter(mut timers: TimersState, query: str, now_s: i64, tz_offset_s: i64) -> (bool, str) {
+    if timer_parse_view_entry(query, now_s, tz_offset_s) is .Some(entry) {
+        let _ = TimersState.start_entry(mut timers, entry, now_s)
+        return (true, timer_entry_start_toast(entry, now_s, tz_offset_s))
     }
     if timers.selected < timers.items.len() {
         let idx: u64 = timers.selected
         let id: u32 = timers.items[idx].id
-        let name: str = timers.items[idx].label.clone()
+        let name: str = timer_item_name(timers.items[idx])
         let run: TimerRun = timers.items[idx].run
+        let kind: TimerKind = timers.items[idx].kind
         if run == TimerRun.Done {
+            if kind.is_scheduled() {
+                TimersState.remove(mut timers, id)
+                return (true, "Dismissed $name")
+            }
             TimersState.reset(mut timers, id, now_s)
             return (true, "Restarted $name")
         }
@@ -86,34 +103,59 @@ priv fn timers_handle_enter(mut timers: TimersState, query: str, now_s: i64) -> 
     (false, "")
 }
 
-/// Post one silent notification per finished timer, but only for a real, visible run: demo frames and
+/// Post one silent notification per finished item, but only for a real, visible run: demo frames and
 /// headless renders never reach the platform. Returns the toast for the footer either way.
-priv fn timers_notify_finished(host: HostHandle, run_mode: RunMode, finished_labels: Vec<str>) -> str needs { Notify } {
-    let n: u64 = finished_labels.len()
+priv fn timers_notify_finished(host: HostHandle, run_mode: RunMode, fired: Vec<(TimerKind, str)>) -> str needs { Notify } {
+    let n: u64 = fired.len()
     if n == 0 { return "" }
     if run_mode is RunMode.Live {
-        for label in finished_labels {
-            let _ = host_notify_timer(host, "Timer", "$label finished")
+        for (kind, label) in fired {
+            match kind {
+                TimerKind.Alarm => { let _ = host_notify_timer(host, "Alarm", label) }
+                TimerKind.Reminder => { let _ = host_notify_timer(host, "Reminder", label) }
+                _ => { let _ = host_notify_timer(host, "Timer", "$label finished") }
+            }
         }
     }
-    let first: str = finished_labels[0].clone()
-    if n == 1 { "$first finished" } else { "${n} timers finished" }
+    if n == 1 {
+        let (kind, first) = fired[0]
+        match kind {
+            TimerKind.Alarm => "Alarm · $first"
+            TimerKind.Reminder => "Reminder · $first"
+            _ => "$first finished"
+        }
+    } else {
+        "${n} timers finished"
+    }
 }
 
-/// True when `act` is an intentional timer state confirmation (pause, resume, or reset).
+/// Drain any alarms/reminders that came due while Switchblade was closed and post one combined
+/// notification (live runs only). Returns the toast string, empty when nothing was missed.
+priv fn timers_notify_missed(mut timers: TimersState, host: HostHandle, run_mode: RunMode, now_s: i64, tz_offset_s: i64) -> str needs { Notify } {
+    if timers.missed.len() == 0 { return "" }
+    let missed = std.mem.replace(mut timers.missed, [])
+    let (title, body, toast) = timers_format_missed(missed, now_s, tz_offset_s)
+    if run_mode is RunMode.Live && title.len() > 0 {
+        let _ = host_notify_timer(host, title, body)
+    }
+    toast
+}
+
+/// True when `act` is an intentional timer state confirmation (pause, resume, reset, lap, or snooze).
 @budget(max_heap_allocs: 0)
 priv fn timer_action_has_haptic(act: RowActionKind) -> bool {
     act is RowActionKind.TimerPause || act is RowActionKind.TimerResume || act is RowActionKind.TimerReset
+        || act is RowActionKind.TimerLap || act is RowActionKind.TimerSnooze
 }
 
-/// Run `timers_handle_enter` and fire a crisp Force Touch tick when a timer starts, pauses, resumes, or resets.
+/// Run `timers_handle_enter` and fire a crisp Force Touch tick when an item starts, pauses, resumes, or resets.
 priv fn timers_handle_enter_live(mut st: LauncherState, host: HostHandle, now_s: i64) -> (bool, str) needs { Notify } {
-    let (acted, msg) = timers_handle_enter(mut st.live.timers, st.query, now_s)
+    let (acted, msg) = timers_handle_enter(mut st.live.timers, st.query, now_s, st.rt.tz_offset_s)
     if acted { host_haptic(host, HapticKind.Alignment) }
     (acted, msg)
 }
 
-/// Fire a crisp Force Touch tick when executing a timer pause, resume, or reset action.
+/// Fire a crisp Force Touch tick when executing a timer pause, resume, reset, lap, or snooze action.
 priv fn timers_exec_action_haptic(st: LauncherState, host: HostHandle, act: RowActionKind) needs { Notify } {
     let _ = st
     if timer_action_has_haptic(act) { host_haptic(host, HapticKind.Alignment) }
@@ -122,6 +164,12 @@ priv fn timers_exec_action_haptic(st: LauncherState, host: HostHandle, act: RowA
 /// One frame step for the app loop: advance the timers, then notify for whatever finished. Returns the
 /// toast string, empty when nothing finished.
 priv fn timers_tick_and_notify(mut timers: TimersState, host: HostHandle, run_mode: RunMode, now_s: i64) -> str needs { Notify } {
-    let fired: Vec<str> = TimersState.tick(mut timers, now_s)
-    timers_notify_finished(host, run_mode, fired)
+    let due: Vec<(TimerKind, str)> = []
+    for it in timers.items {
+        if it.run == TimerRun.Running && it.kind != TimerKind.Stopwatch && now_s >= it.ends_s {
+            due.push((it.kind, timer_item_name(it)))
+        }
+    }
+    let _ = TimersState.tick(mut timers, now_s)
+    timers_notify_finished(host, run_mode, due)
 }

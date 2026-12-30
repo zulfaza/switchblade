@@ -52,8 +52,8 @@ priv fn ctl_mode_name(m: ViewMode) -> str {
         ViewMode.Dictionary => "dictionary", ViewMode.Timers => "timers", ViewMode.Tabs => "tabs", ViewMode.Storage => "storage", ViewMode.Windows => "windows", ViewMode.MenuItems => "menu_items",
         ViewMode.Bluetooth => "bluetooth",
         ViewMode.CalcHistory => "calc-history",
-        ViewMode.Notes => "notes",
-        ViewMode.Schedule => "schedule", ViewMode.Chat => "chat", ViewMode.Widgets => "widgets", ViewMode.Contacts => "contacts", ViewMode.SystemMonitor => "monitor", ViewMode.Translate => "translate",
+        ViewMode.Notes => "search-notes",
+        ViewMode.Schedule => "schedule", ViewMode.Chat => "chat", ViewMode.Widgets => "widgets", ViewMode.Contacts => "contacts", ViewMode.SystemMonitor => "monitor", ViewMode.Translate => "translate", ViewMode.Scratchpad => "scratchpad",
         ViewMode.Audio => "audio", ViewMode.Snippets => "snippets", ViewMode.Quicklinks => "quicklinks",
         ViewMode.Settings => "settings", ViewMode.AppIcon => "studio3d", ViewMode.Onboarding => "onboarding",
         ViewMode.Plugin => "plugin",
@@ -72,8 +72,9 @@ pub fn ViewMode.parse(raw: str) -> Option<ViewMode> {
         "timers" | "timer" | "countdown" => .Some(ViewMode.Timers), "tabs" | "tab" => .Some(ViewMode.Tabs),
         "windows" | "window" | "win" | "switcher" => .Some(ViewMode.Windows),"menu_items" | "menu-items" | "menuitems" | "menus" | "menu" => .Some(ViewMode.MenuItems),
         "calc-history" | "calc_history" | "calchistory" => .Some(ViewMode.CalcHistory),
-        "notes" | "note" => .Some(ViewMode.Notes),
+        "search-notes" | "search_notes" => .Some(ViewMode.Notes),
         "schedule" | "calendar" | "cal" => .Some(ViewMode.Schedule), "contacts" | "contact" | "people" | "addressbook" => .Some(ViewMode.Contacts), "monitor" | "system-monitor" | "system_monitor" | "sysmon" => .Some(ViewMode.SystemMonitor), "translate" | "translator" | "translation" => .Some(ViewMode.Translate), "chat" | "opencode" | "ask" => .Some(ViewMode.Chat),
+        "scratchpad" | "note" | "notes" | "quick-note" | "quick_note" => .Some(ViewMode.Scratchpad),
         "storage" | "disk" => .Some(ViewMode.Storage),
         "widgets" | "widget" => .Some(ViewMode.Widgets), "audio" | "sound" | "volume" => .Some(ViewMode.Audio),
         "bluetooth" | "bt" => .Some(ViewMode.Bluetooth),
@@ -151,6 +152,7 @@ priv fn ctl_row_kind_name(k: DisplayRowKind) -> str {
         DisplayRowKind.Convert => "convert", DisplayRowKind.Stock => "stock",
         DisplayRowKind.DateTime => "datetime", DisplayRowKind.Dictionary => "dictionary",
         DisplayRowKind.Timer => "timer", DisplayRowKind.KeepAwake => "keep_awake", DisplayRowKind.BrowserTab => "tab", DisplayRowKind.Bookmark => "bookmark",
+        DisplayRowKind.SshHost => "ssh_host", DisplayRowKind.RecentProject => "recent_project",
         DisplayRowKind.Color => "color", DisplayRowKind.Process => "process",
         DisplayRowKind.Emoji => "emoji", DisplayRowKind.Clipboard => "clipboard",
         DisplayRowKind.Transform => "transform", DisplayRowKind.OpenCodeSession => "opencode_session", DisplayRowKind.Contact => "contact", DisplayRowKind.Note => "note",
@@ -346,6 +348,8 @@ priv fn ctl_live_root_rows(st: LauncherState, q: str, limit: u64, use: CtlRowUse
         inject_root_contact_hits(mut rows, st.live.contacts, st.overrides.contacts_opened, st.platform, q, limit)
         inject_root_bookmark_hits(mut rows, st.live.bookmarks, st.catalog.usage, q, now_s, limit)
         if st.platform.is_macos() { inject_root_note_hits(mut rows, st.live.notes.list.items, q, limit) }
+        inject_root_ssh_hits(mut rows, st.live.ssh_hosts, st.catalog.usage, q, now_s, limit)
+        inject_root_project_hits(mut rows, st.live.projects, st.catalog.usage, q, now_s, limit)
     }
     if root_category(q) is .Some(category) {
         if allow_priv || category != RootCategory.Snippets {
@@ -403,9 +407,9 @@ priv fn ctl_dispatch_live(
         ControlOp.Screenshot => {
             let path = json_trimmed(req, "path")
             if path.len() == 0 { return ctl_err_json("path is required") }
-            let private_mode = st.mode is ViewMode.Clipboard || st.mode is ViewMode.Notes || st.mode is ViewMode.Contacts || st.mode is ViewMode.Translate || st.mode is ViewMode.Snippets || st.mode is ViewMode.Chat || st.mode is ViewMode.Schedule || st.mode is ViewMode.Storage
+            let private_mode = st.mode is ViewMode.Clipboard || st.mode is ViewMode.Notes || st.mode is ViewMode.Contacts || st.mode is ViewMode.Translate || st.mode is ViewMode.Scratchpad || st.mode is ViewMode.Snippets || st.mode is ViewMode.Chat || st.mode is ViewMode.Schedule || st.mode is ViewMode.Storage
                 || (st.mode is ViewMode.Plugin && st.live.plugin.shows_private())
-            if st.redacts_private() && (private_mode || root_has_contact(st) || root_has_note(st) || root_has_bookmark(st) || root_has_clipboard(st) || root_has_snippet(st) || root_has_secret(st) || st.overlay.paste_deck.open || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
+            if st.redacts_private() && (private_mode || root_has_contact(st) || root_has_note(st) || root_has_private_place(st) || root_has_clipboard(st) || root_has_snippet(st) || root_has_secret(st) || st.overlay.paste_deck.open || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
                 return ctl_err_json(PRIVACY_GATE)
             }
             let hides_clip = ctl_screen_hides_clip(st)
@@ -589,10 +593,12 @@ priv fn ctl_offline_search_rows(home: str, req: std.json.Value, platform: Platfo
     let now_s = now_epoch_s()
     let tz_offset_s = host_tz_offset_s()
     let saved_ov = load_override_store(home)
+    let (locale, loc_ccy) = locale_from_host(host_weather_locale())
     let ctx = RootQueryContext {
         now_s,
         tz_offset_s,
         dt_target_tz_offset_s: dt_query_target_offset_s(q, now_s, tz_offset_s),
+        locale,
         platform,
         limit: ctl_search_limit(req),
         dt_memo: memo,
@@ -602,6 +608,8 @@ priv fn ctl_offline_search_rows(home: str, req: std.json.Value, platform: Platfo
     ov.fallbacks = saved_ov.fallbacks
     ov.fallbacks_set = saved_ov.fallbacks_set
     ov.default_currency = saved_ov.default_currency.clone()
+    ov.default_currency_set = saved_ov.default_currency_set
+    locale_apply_default_currency(mut ov, currency_of_region(host_number_region()) ?? loc_ccy)
     build_root_rows_borrowed(
         CatalogIndex.new(), SearchIndex.from_entries([]), builtin_commands_for(platform), [],
         links, snips.items, [], [], [], [], [], rates, UsageStore.new(), ov, q, SearchScope.Root, ctx,

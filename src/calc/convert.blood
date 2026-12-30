@@ -33,6 +33,8 @@ pub struct ConvertAnswer {
     pub copy_text: str,
     pub category: str,
     pub note: str = "",
+    /// The numbers are money or coins, already in the marks of the region.
+    pub money: bool = false,
 }
 
 pub struct ConvUnit {
@@ -256,12 +258,13 @@ priv const CONV_PFX_SPEED: [(str, str); 8] = [
     ("mps", "mps"), ("m/s", "mps"), ("knots", "kt"), ("kt", "kt"),
 ]
 priv const CONV_PFX_CSS: [(str, str); 5] = [("pixels", "px"), ("px", "px"), ("pt", "csspt"), ("rem", "rem"), ("em", "em")]
-priv const CONV_PFX_MONEY: [(str, str); 25] = [
+priv const CONV_PFX_MONEY: [(str, str); 27] = [
     ("usd", "usd"), ("dollars", "usd"), ("eur", "eur"), ("euros", "eur"),
     ("gbp", "gbp"), ("sterling", "gbp"), ("jpy", "jpy"), ("yen", "jpy"),
     ("cad", "cad"), ("aud", "aud"), ("chf", "chf"), ("cny", "cny"), ("rmb", "rmb"),
     ("krw", "krw"), ("inr", "inr"), ("mxn", "mxn"), ("sek", "sek"), ("sgd", "sgd"), ("hkd", "hkd"),
     ("idr", "idr"), ("rupiah", "idr"), ("huf", "huf"), ("forints", "huf"), ("brl", "brl"), ("reais", "brl"),
+    ("ngn", "ngn"), ("naira", "ngn"),
 ]
 priv const CONV_PFX_CRYPTO: [(str, str); 18] = [
     ("bitcoin", "btc"), ("btc", "btc"), ("ethereum", "eth"), ("eth", "eth"),
@@ -483,20 +486,6 @@ priv fn conv_format(x: f64) -> str {
     if out == "0" { fmt_sci(x, 3) } else { out }
 }
 
-/// `digits` (an optional sign, whole digits, then anything) with a comma between each thousand.
-priv fn conv_group_thousands(digits: str) -> str {
-    let start: u64 = if digits.len() > 0 && digits.byte(0) == '-' { 1 } else { 0 }
-    let end = std.text.skip_bytes(digits, start, std.text.is_ascii_digit)
-    let buf = std.bytes.Bytes.with_capacity(digits.len() + 4)
-    if start > 0 { buf.push_byte('-') }
-    for i: u64 in start..end {
-        if i > start && (end - i) % 3 == 0 { buf.push_byte(',') }
-        buf.push_byte(digits.byte(i))
-    }
-    if end < digits.len() { buf.push_str(digits[end..digits.len()]) }
-    bytes_into_str(buf)
-}
-
 /// The sign a currency is written with ahead of its amount, or "" for one shown by its code.
 priv fn conv_money_symbol(code: str) -> str {
     match code {
@@ -506,13 +495,15 @@ priv fn conv_money_symbol(code: str) -> str {
         "JPY" => "¥"
         "IDR" => "Rp"
         "BRL" => "R$"
+        "NGN" => "₦"
         _ => ""
     }
 }
 
-/// An amount the way the currency writes it: `$1,250`, `-€8.40`, or `72 CAD` for one without a sign of its own.
-priv fn conv_money_text(amount: str, code: str) -> str {
-    let grouped: str = conv_group_thousands(amount)
+/// An amount the way the currency writes it: `$1,250`, `-€8.40`, or `72 CAD` for one without a sign
+/// of its own, grouped with the thousands and decimal separators of `style`.
+priv fn conv_money_text_in(amount: str, code: str, style: NumberStyle) -> str {
+    let grouped: str = locale_group_number(amount, style)
     let sym: str = conv_money_symbol(code)
     if sym.len() == 0 { return "$grouped $code" }
     if grouped.len() > 0 && grouped.byte(0) == '-' { "-$sym${grouped[1..grouped.len()]}" } else { "$sym$grouped" }
@@ -553,23 +544,27 @@ priv fn conv_crypto_amount(v: f64) -> str {
 }
 
 /// Shared USD display and copy values for cashtags and the price widget.
-priv fn crypto_usd_price(usd: f64) -> (str, str) {
+priv fn crypto_usd_price_in(usd: f64, style: NumberStyle) -> (str, str) {
     let cents = fmt_decimal_trimmed(usd, 2)
     let copy_text = if usd < 100.0 { conv_crypto_amount(usd) } else { cents.clone() }
     let digits = if copy_text == cents { conv_money_amount(usd, "USD") } else { copy_text.clone() }
-    (conv_money_text(digits, "USD"), copy_text)
+    (conv_money_text_in(digits, "USD", style), copy_text)
+}
+
+priv fn crypto_usd_price(usd: f64) -> (str, str) {
+    crypto_usd_price_in(usd, NumberStyle.CommaDot)
 }
 
 /// A cashtag quotes one coin directly in USD, independent of the fiat table. Small coins and
 /// stablecoins can move by fractions of a cent, so keep those digits when present.
-priv fn crypto_quote(idx: u64, rates: RateTable, now_s: i64, loading: bool) -> ConvertAnswer {
+priv fn crypto_quote_in(idx: u64, rates: RateTable, now_s: i64, loading: bool, fmt: LocaleFormat) -> ConvertAnswer {
     let coin = RATES_CRYPTO_NAMES[idx]
     let code = rates_crypto_code(idx)
     let usd = rates.crypto_usd_per[idx]
     if !(usd > 0.0) || usd == (1.0 / 0.0) {
         return ConvertAnswer {
             title: if loading { "Fetching USD price" } else { "USD price unavailable" },
-            subtitle: "1 $code", copy_text: "", category: "Crypto", note: coin,
+            subtitle: "1 $code", copy_text: "", category: "Crypto", note: coin, money: true,
         }
     }
     let fetched = rates.crypto_updated_s[idx]
@@ -579,11 +574,11 @@ priv fn crypto_quote(idx: u64, rates: RateTable, now_s: i64, loading: bool) -> C
         let status = if now_s - fetched >= RATES_CRYPTO_TTL_S { "Stale" } else { "Fetched" }
         "$status · ${dt_ymd(fetched / DT_DAY_S)} ${dt_hm24(fetched % DT_DAY_S)} UTC"
     }
-    let (display, copy_text) = crypto_usd_price(usd)
+    let (display, copy_text) = crypto_usd_price_in(usd, fmt.numbers)
     let note = if loading { "$coin · Refreshing · $freshness" } else { "$coin · $freshness" }
     ConvertAnswer {
         title: "$display USD", subtitle: "1 $code", copy_text,
-        category: "Crypto", note,
+        category: "Crypto", note, money: true,
     }
 }
 
@@ -603,12 +598,18 @@ priv fn conv_temp(value: f64, from: str, to: str) -> f64 {
 /// answering None when it isn't a conversion. Money without a target lands in `default_currency`, and
 /// money and crypto answers carry a "Rate · date" note.
 priv fn eval_convert_with(query: str, rates: RateTable, default_currency: str) -> Option<ConvertAnswer> {
-    if eval_convert_single(query, rates, default_currency) is .Some(ans) { return .Some(ans) }
-    if eval_quantity(query, rates) is .Some(ans) { return .Some(ans) }
-    eval_calc_phrase(query, rates, default_currency)
+    eval_convert_in(query, rates, default_currency, LocaleFormat {})
 }
 
-priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str) -> Option<ConvertAnswer> {
+/// Locale-aware form of `eval_convert_with`, formatting displayed currency and crypto amounts
+/// with `fmt.numbers` while keeping `copy_text` as a plain ungrouped dot-decimal value.
+priv fn eval_convert_in(query: str, rates: RateTable, default_currency: str, fmt: LocaleFormat) -> Option<ConvertAnswer> {
+    if eval_convert_single(query, rates, default_currency, fmt) is .Some(ans) { return .Some(ans) }
+    if eval_quantity(query, rates) is .Some(ans) { return .Some(number_money_answer(ans, fmt.numbers)) }
+    eval_calc_phrase(query, rates, default_currency, fmt)
+}
+
+priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str, fmt: LocaleFormat) -> Option<ConvertAnswer> {
     let lead = skip_spaces(query, 0)
     if lead >= query.len() || !conv_number_start(query, lead) { return .None }
     let text: str = std.text.trim(query)
@@ -654,26 +655,27 @@ priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str)
         }
         let note: str = if rate_day > 0 { "Rate · ${dt_ymd(rate_day)}" } else { "Reference rate" }
         let subtitle: str = if parts.from.kind is ConvKind.Money {
-            conv_money_text(conv_money_precise(parts.value), from_code)
+            conv_money_text_in(conv_money_precise(parts.value), from_code, fmt.numbers)
         } else {
-            "${conv_group_thousands(conv_crypto_amount(parts.value))} $from_code"
+            "${locale_group_number(conv_crypto_amount(parts.value), fmt.numbers)} $from_code"
         }
         if to_money {
             if result == 0.0 || result.abs() >= 0.01 || conv_money_is_whole(to_code) {
                 return Option<ConvertAnswer>.Some(ConvertAnswer {
-                        title: conv_money_text(conv_money_amount(result, to_code), to_code),
+                        title: conv_money_text_in(conv_money_amount(result, to_code), to_code, fmt.numbers),
                         subtitle,
                         copy_text: fmt_decimal_trimmed(result, if conv_money_is_whole(to_code) { 0 } else { 2 }),
                         category,
+                        money: true,
                         note,
                     })
             }
             let copy_text: str = conv_money_precise(result)
-            return Option<ConvertAnswer>.Some(ConvertAnswer { title: conv_money_text(copy_text, to_code), subtitle, copy_text, category, note })
+            return Option<ConvertAnswer>.Some(ConvertAnswer { title: conv_money_text_in(copy_text, to_code, fmt.numbers), subtitle, copy_text, category, note, money: true })
         }
         let crypto_copy: str = conv_crypto_amount(result)
-        let crypto_title: str = "${conv_group_thousands(crypto_copy)} $to_code"
-        return Option<ConvertAnswer>.Some(ConvertAnswer { title: crypto_title, subtitle, copy_text: crypto_copy, category, note })
+        let crypto_title: str = "${locale_group_number(crypto_copy, fmt.numbers)} $to_code"
+        return Option<ConvertAnswer>.Some(ConvertAnswer { title: crypto_title, subtitle, copy_text: crypto_copy, category, note, money: true })
     }
     let copy_text: str = if exact_lit { conv_exact_pow10(lower, parts.from, parts.to) ?? conv_format(result) } else { conv_format(result) }
     let title: str = "$copy_text ${parts.to.label}"
@@ -692,6 +694,10 @@ priv fn conv_missing_crypto_index(unit: ConvUnit, rates: RateTable) -> Option<u6
 /// Non-copyable status answer for a valid crypto conversion whose coin rate is missing in `rates`,
 /// paired with the missing coin's ticker code for its `crypto:<code>` row key.
 priv fn eval_convert_crypto_status(query: str, rates: RateTable, loading: bool, default_currency: str) -> Option<(ConvertAnswer, str)> {
+    eval_convert_crypto_status_in(query, rates, loading, default_currency, LocaleFormat {})
+}
+
+priv fn eval_convert_crypto_status_in(query: str, rates: RateTable, loading: bool, default_currency: str, fmt: LocaleFormat) -> Option<(ConvertAnswer, str)> {
     let lead = skip_spaces(query, 0)
     if lead >= query.len() || !conv_number_start(query, lead) { return .None }
     let text: str = std.text.trim(query)
@@ -706,15 +712,16 @@ priv fn eval_convert_crypto_status(query: str, rates: RateTable, loading: bool, 
         .None => conv_missing_crypto_index(parts.to, rates) ?? return .None
     }
     let subtitle: str = if parts.from.kind is ConvKind.Money {
-        conv_money_text(conv_money_precise(parts.value), parts.from.label)
+        conv_money_text_in(conv_money_precise(parts.value), parts.from.label, fmt.numbers)
     } else {
-        "${conv_group_thousands(conv_crypto_amount(parts.value))} ${parts.from.label}"
+        "${locale_group_number(conv_crypto_amount(parts.value), fmt.numbers)} ${parts.from.label}"
     }
     let ans = ConvertAnswer {
         title: if loading { "Fetching USD price" } else { "USD price unavailable" },
         subtitle,
         copy_text: "",
         category: "Crypto",
+        money: true,
         note: RATES_CRYPTO_NAMES[missing],
     }
     .Some((ans, rates_crypto_code(missing)))

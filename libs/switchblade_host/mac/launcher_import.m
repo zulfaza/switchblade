@@ -138,7 +138,7 @@ int64_t launcher_import_pick_modal(uint8_t *buf, uint64_t cap) {
     @autoreleasepool {
         NSOpenPanel *panel = [NSOpenPanel openPanel];
         panel.title = @"Import";
-        panel.message = @"Choose a Raycast Snippets or Quicklinks JSON, Alfred collection, or snippet export. Encrypted .rayconfig backups aren't supported.";
+        panel.message = @"Choose a Raycast .rayconfig backup (2.x encrypted supported), Snippets or Quicklinks JSON, Alfred collection, or snippet export.";
         panel.prompt = @"Import";
         panel.canChooseFiles = YES;
         panel.canChooseDirectories = NO;

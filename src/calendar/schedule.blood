@@ -75,6 +75,7 @@ pub struct ScheduleState {
     pub last_notices_tsv: str = ""
     /// When a hidden-panel background refresh was last requested (0 when never).
     pub refresh_asked_s: i64 = 0
+    pub locale: LocaleFormat = LocaleFormat {}
 }
 
 pub fn ScheduleState.can_create_event(sc: ScheduleState, platform: Platform) -> bool {
@@ -266,24 +267,32 @@ priv fn ScheduleEvent.end_tz(ev: ScheduleEvent, fallback_tz_s: i64) -> i64 {
     if ev.has_tz_offset { ev.end_tz_offset_s } else { fallback_tz_s }
 }
 
-priv fn sched_fmt_clock(epoch_s: i64, tz_offset_s: i64) -> str {
-    dt_clock12(dt_floor_div(epoch_s + tz_offset_s, 60))
+priv fn sched_fmt_clock(epoch_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> str {
+    dt_clock_in(dt_floor_div(epoch_s + tz_offset_s, 60), fmt)
 }
 
 /// A draft to paste anywhere. Keep the event name, invite and attendees private.
-priv fn schedule_late_message(ev: ScheduleEvent, tz_offset_s: i64) -> str {
-    let at = sched_fmt_clock(ev.start_s, ev.start_tz(tz_offset_s))
+priv fn schedule_late_message_in(ev: ScheduleEvent, tz_offset_s: i64, fmt: LocaleFormat) -> str {
+    let at = sched_fmt_clock(ev.start_s, ev.start_tz(tz_offset_s), fmt)
     "I’m running a few minutes late for our $at meeting. Please go ahead without me."
 }
 
-priv fn schedule_time_range(ev: ScheduleEvent, tz_offset_s: i64) -> str {
+priv fn schedule_late_message(ev: ScheduleEvent, tz_offset_s: i64) -> str {
+    schedule_late_message_in(ev, tz_offset_s, LocaleFormat {})
+}
+
+priv fn schedule_time_range_in(ev: ScheduleEvent, tz_offset_s: i64, fmt: LocaleFormat) -> str {
     if ev.all_day {
         "All Day"
     } else {
         let s_tz = ev.start_tz(tz_offset_s)
         let e_tz = ev.end_tz(tz_offset_s)
-        "${sched_fmt_clock(ev.start_s, s_tz)} – ${sched_fmt_clock(ev.end_s, e_tz)}"
+        "${sched_fmt_clock(ev.start_s, s_tz, fmt)} – ${sched_fmt_clock(ev.end_s, e_tz, fmt)}"
     }
+}
+
+priv fn schedule_time_range(ev: ScheduleEvent, tz_offset_s: i64) -> str {
+    schedule_time_range_in(ev, tz_offset_s, LocaleFormat {})
 }
 
 priv fn sched_fmt_duration_m(mins: i64) -> str {
@@ -390,7 +399,7 @@ pub fn ScheduleState.menu_bar_meeting_line(sc: ScheduleState, now_s: i64, tz_off
         "${cut}…"
     }
     let ev_tz = if ev.has_tz_offset { ev.tz_offset_s } else { tz_offset_s }
-    "${short_title} · ${sched_fmt_clock(ev.start_s, ev_tz)}"
+    "${short_title} · ${sched_fmt_clock(ev.start_s, ev_tz, sc.locale)}"
 }
 
 /// Plan up to MEETING_NOTIFY_MAX actionable meeting banners: a scheduled future one at
@@ -410,7 +419,7 @@ pub fn ScheduleState.plan_meeting_notices(sc: ScheduleState, now_s: i64, tz_offs
         let key = "${ev.start_s}-${sched_fnv1a_hex(ev.video_url)}"
         let fire_at_s = ev.start_s - MEETING_NOTIFY_LEAD_S
         let ev_tz = if ev.has_tz_offset { ev.tz_offset_s } else { tz_offset_s }
-        let body = "${video_provider_join_label(ev.video_provider)} · Starts at ${sched_fmt_clock(ev.start_s, ev_tz)}"
+        let body = "${video_provider_join_label(ev.video_provider)} · Starts at ${sched_fmt_clock(ev.start_s, ev_tz, sc.locale)}"
         if fire_at_s <= now_s {
             let seen = for ki in 0..keys.len() { if keys[ki] == key { break true } } else { false }
             if seen { continue }
@@ -482,18 +491,8 @@ pub fn ScheduleState.should_extend(sc: ScheduleState, scroll_y: f32, max_scroll:
     selected + 5 >= sc.rows.len()
 }
 
-priv fn sched_day_header(day_z: i64, today_z: i64) -> str {
-    if day_z == today_z {
-        "Today"
-    } else if day_z == today_z + 1 {
-        "Tomorrow"
-    } else {
-        let (y, m, d) = civil_from_days(day_z)
-        let (ty, _, _) = civil_from_days(today_z)
-        let wd = weekday_name(day_z)
-        let mn = month_name(m)
-        if y != ty { "$wd, $mn $d, $y" } else { "$wd, $mn $d" }
-    }
+priv fn sched_day_header(day_z: i64, today_z: i64, fmt: LocaleFormat) -> str {
+    locale_day_header(day_z, today_z, fmt)
 }
 
 /// An EventKit calendar color column: exactly six hex digits `rrggbb` in either case as sRGB
@@ -610,14 +609,14 @@ pub fn ScheduleState.root_preview(sc: ScheduleState, now_s: i64, tz_offset_s: i6
                 let ev_tz = ev.start_tz(tz_offset_s)
                 let rel = schedule_relative_badge(ev, now_s)
                 if ev.all_day {
-                    let dh = sched_day_header(sched_local_day(ev.start_s, ev_tz), today_z)
+                    let dh = sched_day_header(sched_local_day(ev.start_s, ev_tz), today_z, sc.locale)
                     "$dh · ${ev.title}"
                 } else if rel.len() > 0 {
-                    let clk = sched_fmt_clock(ev.start_s, ev_tz)
+                    let clk = sched_fmt_clock(ev.start_s, ev_tz, sc.locale)
                     "${ev.title} · $rel ($clk)"
                 } else {
-                    let dh = sched_day_header(sched_local_day(ev.start_s, ev_tz), today_z)
-                    let clk = sched_fmt_clock(ev.start_s, ev_tz)
+                    let dh = sched_day_header(sched_local_day(ev.start_s, ev_tz), today_z, sc.locale)
+                    let clk = sched_fmt_clock(ev.start_s, ev_tz, sc.locale)
                     "$dh $clk · ${ev.title}"
                 }
             }
@@ -650,7 +649,7 @@ pub fn ScheduleState.rebuild_rows(mut sc: ScheduleState, query: str, now_s: i64,
             let dz = sched_local_day(ev.start_s, ev.start_tz(tz_offset_s))
             if dz != last_day {
                 last_day = dz
-                days.push(ListSection { start_row: out.len(), title: sched_day_header(dz, today_z) })
+                days.push(ListSection { start_row: out.len(), title: sched_day_header(dz, today_z, sc.locale) })
             }
             out.push(ScheduleRow { event_idx: i })
         }

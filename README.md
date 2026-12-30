@@ -17,7 +17,7 @@ A small, sharp launcher for macOS, Windows and Linux, written in [Blood](https:/
 Or install with a package manager:
 
 ```sh
-brew install --cask anomalyco/tap/switchblade   # macOS
+brew install --cask anomalyco/tap/switchblade   # macOS and Linux x64
 yay -S switchblade-bin                          # Arch Linux (AUR)
 ```
 

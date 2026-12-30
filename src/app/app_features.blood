@@ -1,8 +1,14 @@
 /// Glue controllers wiring Timers, Browser Tabs, and Media Controls into LauncherState.
 namespace switchblade
 
-priv fn build_timer_root_actions() -> Vec<RowAction> {
-    [act_make(RowActionKind.Open, "Start Timer", "timer", "↵")]
+priv fn build_timer_root_actions(category: str) -> Vec<RowAction> {
+    let (lbl, sym) = match category {
+        "Alarm" => ("Set Alarm", "clock")
+        "Reminder" => ("Set Reminder", "clock")
+        "Stopwatch" => ("Start Stopwatch", "timer")
+        _ => ("Start Timer", "timer")
+    }
+    [act_make(RowActionKind.Open, lbl, sym, "↵")]
 }
 
 priv fn build_keep_awake_root_actions() -> Vec<RowAction> {
@@ -38,6 +44,10 @@ priv fn build_timers_view_actions(timers: TimersState) -> Vec<RowAction> {
             TimerActionKind.Reset => RowActionKind.TimerReset
             TimerActionKind.Remove => RowActionKind.TimerRemove
             TimerActionKind.ClearDone => RowActionKind.TimerClearDone
+            TimerActionKind.Lap => RowActionKind.TimerLap
+            TimerActionKind.Copy => RowActionKind.TimerCopy
+            TimerActionKind.CopyLaps => RowActionKind.TimerCopyLaps
+            TimerActionKind.Snooze => RowActionKind.TimerSnooze
         }
         let action = act_make(rk, a.title, a.symbol, a.shortcut)
         action.payload_idx = a.id.to_u64()
@@ -87,18 +97,27 @@ priv fn app_timers_commit(mut st: LauncherState, host: HostHandle, now_s: i64) n
     st.dirty = true
 }
 
-/// Start a timer from a parsed spec, request silent notification auth once, save, and sync strip.
-priv fn app_start_timer_spec(mut st: LauncherState, host: HostHandle, spec: TimerSpec, now_s: i64, now_ns: u64) needs { AppServices } {
-    app_timers_ensure_notify_auth(mut st, host)
-    let _ = TimersState.start(mut st.live.timers, spec.secs, spec.label, now_s)
+/// Start a countdown, alarm, reminder, or stopwatch; ask notification auth once for alerting kinds.
+priv fn app_start_timer_entry(mut st: LauncherState, host: HostHandle, entry: TimerEntrySpec, now_s: i64, now_ns: u64) needs { AppServices } {
+    if entry.kind != TimerKind.Stopwatch { app_timers_ensure_notify_auth(mut st, host) }
+    let _ = TimersState.start_entry(mut st.live.timers, entry, now_s)
     if st.mode is ViewMode.Timers {
         st.selected = st.live.timers.selected
         st.scroll_y = timers_reveal_scroll(st.scroll_y, st.live.timers.items.len(), st.live.timers.selected)
     }
     app_timers_commit(mut st, host, now_s)
-    let dur = timer_format_duration(spec.secs)
-    let msg = if spec.label.len() > 0 { "Started $dur timer · ${spec.label}" } else { "Started $dur timer" }
+    let msg = if entry.kind == TimerKind.Countdown {
+        let dur = timer_format_duration(entry.secs)
+        if entry.label.len() > 0 { "Started $dur timer · ${entry.label}" } else { "Started $dur timer" }
+    } else {
+        timer_entry_start_toast(entry, now_s, st.rt.tz_offset_s)
+    }
     app_set_toast(mut st, msg, now_ns)
+}
+
+/// Start a countdown from a preset or parsed `TimerSpec`.
+priv fn app_start_timer_spec(mut st: LauncherState, host: HostHandle, spec: TimerSpec, now_s: i64, now_ns: u64) needs { AppServices } {
+    app_start_timer_entry(mut st, host, TimerEntrySpec { kind: TimerKind.Countdown, secs: spec.secs, ends_s: now_s + spec.secs, label: spec.label.clone() }, now_s, now_ns)
 }
 
 priv fn app_exec_timer_action(mut st: LauncherState, host: HostHandle, act: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
@@ -117,9 +136,36 @@ priv fn app_exec_timer_action(mut st: LauncherState, host: HostHandle, act: RowA
         RowActionKind.TimerAddMinute => if sel_id > 0 && TimersState.add_seconds(mut st.live.timers, sel_id, 60, now_s) {
             app_set_toast(mut st, "+1 minute", now_ns)
         }
+        RowActionKind.TimerLap => if sel_id > 0 {
+            if TimersState.lap(mut st.live.timers, sel_id, now_s) is .Some((n, split)) {
+                app_set_toast(mut st, "Lap $n · ${timer_format_clock(split)}", now_ns)
+            }
+        }
+        RowActionKind.TimerCopy | RowActionKind.TimerCopyLaps => {
+            let copied: Option<(str, str)> = .None
+            if sel_id > 0 {
+                for it in st.live.timers.items {
+                    if it.id == sel_id && it.kind == TimerKind.Stopwatch {
+                        let with_laps = act is RowActionKind.TimerCopyLaps && it.laps.len() > 0
+                        let text = if with_laps { stopwatch_format_laps(it, now_s) } else { timer_format_clock(timer_item_elapsed(it, now_s)) }
+                        let msg = if with_laps { "Copied stopwatch laps" } else { "Copied $text" }
+                        copied = .Some((text, msg))
+                        break ()
+                    }
+                }
+            }
+            if copied is .Some((text, msg)) { app_copy_to_clipboard(mut st, host, text, msg, now_ns) }
+            return ()
+        }
+        RowActionKind.TimerSnooze => if sel_id > 0 && TimersState.snooze(mut st.live.timers, sel_id, ALARM_SNOOZE_S, now_s) {
+            app_set_toast(mut st, "Snoozed 5 minutes", now_ns)
+        }
         RowActionKind.TimerReset => if sel_id > 0 {
-            TimersState.reset(mut st.live.timers, sel_id, now_s)
-            app_set_toast(mut st, "Reset timer", now_ns)
+            let is_sched = st.live.timers.items.any(|t: TimerItem| -> bool { t.id == sel_id && t.kind.is_scheduled() })
+            if !is_sched {
+                TimersState.reset(mut st.live.timers, sel_id, now_s)
+                app_set_toast(mut st, "Reset timer", now_ns)
+            }
         }
         RowActionKind.TimerRemove => if sel_id > 0 {
             TimersState.remove(mut st.live.timers, sel_id)
@@ -197,7 +243,10 @@ priv fn app_timers_handle_key(mut st: LauncherState, host: HostHandle, key: u32,
         } else {
             let (acted, msg) = timers_handle_enter_live(mut st, host, now_s)
             if acted {
-                app_timers_ensure_notify_auth(mut st, host)
+                let sel_i = st.live.timers.selected
+                if sel_i < st.live.timers.items.len() && st.live.timers.items[sel_i].kind != TimerKind.Stopwatch {
+                    app_timers_ensure_notify_auth(mut st, host)
+                }
                 if st.query.len() > 0 {
                     app_set_query_plain(mut st, "")
                     app_sync_query_metrics(mut st, host)
@@ -213,6 +262,10 @@ priv fn app_timers_handle_key(mut st: LauncherState, host: HostHandle, key: u32,
         if pi < presets.len() { app_start_timer_spec(mut st, host, presets[pi], now_s, now_ns) }
     } else if cmd && key == '=' {
         app_exec_timer_action(mut st, host, RowActionKind.TimerAddMinute, 0, now_ns)
+    } else if cmd && key == 'l' {
+        app_exec_timer_action(mut st, host, RowActionKind.TimerLap, 0, now_ns)
+    } else if cmd && key == 's' {
+        app_exec_timer_action(mut st, host, RowActionKind.TimerSnooze, 0, now_ns)
     } else if cmd && key == 'r' {
         app_exec_timer_action(mut st, host, RowActionKind.TimerReset, 0, now_ns)
     } else if cmd && key == KEY_BACKSPACE {
@@ -233,18 +286,21 @@ priv fn app_timers_handle_key(mut st: LauncherState, host: HostHandle, key: u32,
 
 priv fn app_timers_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let now_s = now_epoch_s()
-    if hit_test_timer_hero_action(px, py, st.live.timers, st.query) is .Some(act) {
+    if hit_test_timer_hero_action(px, py, st.live.timers, st.query, now_s, st.rt.tz_offset_s) is .Some(act) {
         match act {
             TimerHeroAction.StartGhost => {
-                if timer_parse_bare_spec(st.query) is .Some(spec) {
-                    app_start_timer_spec(mut st, host, spec, now_s, now_ns)
+                if timer_parse_view_entry(st.query, now_s, st.rt.tz_offset_s) is .Some(entry) {
+                    app_start_timer_entry(mut st, host, entry, now_s, now_ns)
                     app_set_query_plain(mut st, "")
+                    app_sync_query_metrics(mut st, host)
                 }
             }
             TimerHeroAction.PauseToggle => app_exec_timer_action(mut st, host, RowActionKind.TimerPause, 0, now_ns),
             TimerHeroAction.Reset => app_exec_timer_action(mut st, host, RowActionKind.TimerReset, 0, now_ns),
             TimerHeroAction.AddMinute => app_exec_timer_action(mut st, host, RowActionKind.TimerAddMinute, 0, now_ns),
             TimerHeroAction.Dismiss => app_exec_timer_action(mut st, host, RowActionKind.TimerRemove, 0, now_ns),
+            TimerHeroAction.Lap => app_exec_timer_action(mut st, host, RowActionKind.TimerLap, 0, now_ns),
+            TimerHeroAction.Snooze => app_exec_timer_action(mut st, host, RowActionKind.TimerSnooze, 0, now_ns),
         }
         return ()
     }
@@ -341,7 +397,7 @@ priv fn app_base_wait_ms(st: LauncherState, any_active: bool, has_toast: bool, n
     if st.visible && (any_active || st.live.cam.shutter_flash > 0.0) { return 8 }
     if st.visible && (st.panel.blur_deferred || FocusRetry.holds_blur(st.panel.focus_retry, now_ns)) { return BLUR_DEFERRED_WAIT_MS }
     if st.visible && (st.mode is ViewMode.Camera) && CameraState.has_scan(st.live.cam) { return 250 }
-    let has_live_timer = TimersState.has_live(st.live.timers)
+    let has_live_timer = TimersState.needs_tick_hz(st.live.timers, st.visible)
     let has_live_np = NowPlayingState.is_playing_live(st.live.np) && root_widgets_shows(st.live.root_widgets, WidgetKind.NowPlaying)
     let has_live_clock = has_live_timer || has_live_np
     let show_live = (st.live.speed.phase is SpeedPhase.Running) || has_live_timer || (st.visible && root_widgets_visible(st) && st.live.root_widgets.len() > 0 && has_live_clock)
