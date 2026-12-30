@@ -339,10 +339,12 @@ uint64_t switchblade_mac_clipboard_poll(uint64_t host, uint8_t *buf, uint64_t ca
             return 0;
         }
         d->pb_last_change_count = cc;
-        uint64_t n = g2_copy_utf8_out(str, buf, cap, false);
-        if (n == 0) return 0;
+        NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
+        // Never emit a UTF-8-floored prefix as a complete clip when the copy exceeds cap.
+        if (!utf8 || utf8.length == 0 || (uint64_t)utf8.length > cap) return 0;
+        memcpy(buf, utf8.bytes, utf8.length);
         pasteboard_capture_source_app(d, front);
-        return n;
+        return (uint64_t)utf8.length;
     }
 }
 

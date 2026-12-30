@@ -1,49 +1,19 @@
 // Linux .desktop application catalog scanner, launcher, doctor diagnostics, and /proc lifecycle.
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
+#include "os_linux_desktop.h"
 
 // ============================================================================
 // URL / App launching & .desktop scanning + /proc processes
 // ============================================================================
 // Undo the Freedesktop Desktop Entry general string-value escapes (\s, \n, \t, \r, \\).
-// Unknown \x sequences are kept verbatim so non-conforming single-escaped Exec lines still parse.
 size_t os_lin_unescape_desktop_string(const char *src, char *dst, size_t dst_sz) {
-    if (!dst || dst_sz == 0u) return 0u;
-    if (!src) { dst[0] = '\0'; return 0u; }
-    size_t o = 0u;
-    for (size_t i = 0u; src[i] && o + 1u < dst_sz; ) {
-        if (src[i] == '\\' && src[i + 1u]) {
-            char n = src[i + 1u];
-            char rep = 0;
-            if (n == 's') rep = ' ';
-            else if (n == 'n') rep = '\n';
-            else if (n == 't') rep = '\t';
-            else if (n == 'r') rep = '\r';
-            else if (n == '\\') rep = '\\';
-            if (rep != 0) {
-                dst[o++] = rep;
-                i += 2u;
-                continue;
-            }
-        }
-        dst[o++] = src[i++];
-    }
-    dst[o] = '\0';
-    return o;
+    return os_lin_desktop_unescape_string(src, dst, dst_sz);
 }
 
-static bool is_desktop_drop_field_code(char c) {
-    return c == 'f' || c == 'F' || c == 'u' || c == 'U' ||
-           c == 'd' || c == 'D' || c == 'n' || c == 'N' ||
-           c == 'v' || c == 'm';
-}
-
-static void exec_pool_append(char *pool, size_t pool_sz, size_t *p, const char *s) {
-    for (size_t k = 0u; s[k] && *p + 1u < pool_sz; k++) pool[(*p)++] = s[k];
-}
-
-// Parse a raw Freedesktop Desktop Entry Exec= value directly into argv[] (no Bourne shell).
-// Applies the spec's general string-value unescaping first, then Exec quoting and field codes.
+// Fixed-buffer wrapper around os_lin_parse_desktop_exec_argv_alloc (no Bourne shell).
+// Returns 0 with argv[0] = NULL if the parsed arguments do not fit in pool_sz / max_args,
+// rather than silently dropping trailing arguments or truncating tokens.
 size_t os_lin_parse_desktop_exec_argv_ex(
     const char *exec_line, const char *name, const char *icon, const char *desktop_path,
     char *pool, size_t pool_sz, char **argv, size_t max_args
@@ -51,118 +21,19 @@ size_t os_lin_parse_desktop_exec_argv_ex(
     if (!argv || max_args == 0u) return 0u;
     argv[0] = NULL;
     if (!exec_line || !pool || pool_sz == 0u) return 0u;
-
-    char stack_buf[2048];
-    char *heap_buf = NULL;
-    size_t raw_len = strlen(exec_line);
-    char *line = stack_buf;
-    size_t line_sz = sizeof(stack_buf);
-    if (raw_len + 1u > sizeof(stack_buf)) {
-        heap_buf = (char *)malloc(raw_len + 1u);
-        if (!heap_buf) return 0u;
-        line = heap_buf;
-        line_sz = raw_len + 1u;
+    OsLinExecArgv parsed = { 0 };
+    if (!os_lin_parse_desktop_exec_argv_alloc(exec_line, name, icon, desktop_path, &parsed)) return 0u;
+    if (parsed.argc + 1u > max_args || parsed.pool_len > pool_sz) {
+        os_lin_exec_argv_free(&parsed);
+        return 0u;
     }
-    (void)os_lin_unescape_desktop_string(exec_line, line, line_sz);
-
-    size_t argc = 0u;
-    size_t p = 0u;
-    size_t i = 0u;
-    while (line[i] && argc + 1u < max_args) {
-        while (line[i] == ' ' || line[i] == '\t') i++;
-        if (!line[i]) break;
-        size_t tok_start = p;
-        char quote = 0;
-        bool drop_tok = false;
-        bool has_literal = false;
-        bool emit_icon = false;
-        while (line[i]) {
-            char c = line[i];
-            if (quote) {
-                if (quote == '"' && c == '\\' && line[i + 1u]) {
-                    char next = line[i + 1u];
-                    if (next == '"' || next == '`' || next == '$' || next == '\\') {
-                        if (p + 1u < pool_sz) pool[p++] = next;
-                        has_literal = true;
-                        i += 2u;
-                        continue;
-                    }
-                }
-                if (c == quote) { quote = 0; i++; continue; }
-            } else {
-                if (c == ' ' || c == '\t') break;
-                if (c == '"' || c == '\'') { quote = c; i++; continue; }
-                if (c == '\\' && line[i + 1u]) {
-                    if (p + 1u < pool_sz) pool[p++] = line[i + 1u];
-                    has_literal = true;
-                    i += 2u;
-                    continue;
-                }
-            }
-            if (c == '%' && line[i + 1u]) {
-                char fc = line[i + 1u];
-                if (fc == '%') {
-                    if (p + 1u < pool_sz) pool[p++] = '%';
-                    has_literal = true;
-                    i += 2u;
-                    continue;
-                }
-                if (fc == 'i') {
-                    char after = line[i + 2u];
-                    if (icon && icon[0] && !quote && !has_literal &&
-                        (after == '\0' || after == ' ' || after == '\t')) {
-                        emit_icon = true;
-                    } else {
-                        drop_tok = true;
-                    }
-                    i += 2u;
-                    continue;
-                }
-                if (fc == 'c') {
-                    if (name && name[0]) { exec_pool_append(pool, pool_sz, &p, name); has_literal = true; }
-                    else drop_tok = true;
-                    i += 2u;
-                    continue;
-                }
-                if (fc == 'k') {
-                    if (desktop_path && desktop_path[0]) { exec_pool_append(pool, pool_sz, &p, desktop_path); has_literal = true; }
-                    else drop_tok = true;
-                    i += 2u;
-                    continue;
-                }
-                if (is_desktop_drop_field_code(fc)) {
-                    drop_tok = true;
-                    i += 2u;
-                    continue;
-                }
-            }
-            if (p + 1u < pool_sz) pool[p++] = c;
-            has_literal = true;
-            i++;
-        }
-        if (emit_icon) {
-            p = tok_start;
-            size_t ilen = strlen(icon);
-            if (argc + 2u < max_args && p + 7u + ilen + 1u <= pool_sz) {
-                memcpy(pool + p, "--icon", 7u);
-                argv[argc++] = pool + p;
-                p += 7u;
-                memcpy(pool + p, icon, ilen + 1u);
-                argv[argc++] = pool + p;
-                p += ilen + 1u;
-            }
-            continue;
-        }
-        if (drop_tok) {
-            p = tok_start;
-            continue;
-        }
-        if (p >= pool_sz) break;
-        pool[p++] = '\0';
-        argv[argc++] = pool + tok_start;
+    if (parsed.pool_len > 0u) memcpy(pool, parsed.pool, parsed.pool_len);
+    for (size_t i = 0u; i < parsed.argc; i++) {
+        argv[i] = pool + (size_t)(parsed.argv[i] - parsed.pool);
     }
-    argv[argc] = NULL;
-    free(heap_buf);
+    argv[parsed.argc] = NULL;
+    size_t argc = parsed.argc;
+    os_lin_exec_argv_free(&parsed);
     return argc;
 }
 
@@ -171,24 +42,15 @@ size_t os_lin_parse_desktop_exec_argv(const char *exec_line, char *pool, size_t 
 }
 
 static bool linux_desktop_argv_ok(char *const *argv, size_t argc) {
-    if (!argv || argc == 0 || !argv[0] || !argv[0][0]) return false;
-    if (!os_lin_has_cmd(argv[0])) return false;
-    if (strcmp(argv[0], "env") == 0 || strcmp(argv[0], "/usr/bin/env") == 0) {
-        size_t i = 1u;
-        while (i < argc && argv[i]) {
-            if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--ignore-environment") == 0) {
-                i++;
-            } else if (strcmp(argv[i], "-u") == 0 && i + 1u < argc) {
-                i += 2u;
-            } else if (argv[i][0] != '=' && strchr(argv[i], '=') != NULL) {
-                i++;
-            } else {
-                break;
-            }
-        }
-        if (i >= argc || !argv[i] || !os_lin_has_cmd(argv[i])) return false;
+    if (!argv || argc == 0u || !argv[0] || !argv[0][0]) return false;
+    size_t i = 0u;
+    for (;;) {
+        if (i >= argc || !argv[i] || !argv[i][0] || !os_lin_has_cmd(argv[i])) return false;
+        const char *sl = strrchr(argv[i], '/');
+        const char *base = sl ? sl + 1 : argv[i];
+        if (strcmp(base, "env") != 0) return true;
+        if (!os_lin_skip_env_args(argv, argc, &i)) return false;
     }
-    return true;
 }
 
 static bool linux_is_executable_shebang(const char *p, const struct stat *st) {
@@ -362,57 +224,90 @@ uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len) {
 uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
     char p[1024]; os_lin_cstr_from_slice(p, sizeof(p), path, path_len);
     if (!p[0]) return 0u;
-    char exec_line[1024] = { 0 };
+    char *exec_line = NULL;
+    bool exec_too_long = false;
     char try_exec[512] = { 0 };
     char work_dir[1024] = { 0 };
     char app_name[256] = { 0 };
+    int app_name_rank = 0;
     char app_icon[256] = { 0 };
     bool in_terminal = false;
+    bool dbus_activatable = false;
     size_t plen = strlen(p);
     if (plen > 8 && strcmp(p + plen - 8, ".desktop") == 0) {
         FILE *f = fopen(p, "r");
         if (!f) return 0u;
-        char line[1024];
+        char *line = NULL;
+        size_t line_cap = 0u;
+        ssize_t nread;
         bool in_entry = false;
-        while (fgets(line, sizeof(line), f)) {
-            size_t ll = strlen(line);
+        OsLinDesktopLocale loc;
+        os_lin_desktop_locale_from_env(&loc);
+        while ((nread = getline(&line, &line_cap, f)) >= 0) {
+            size_t ll = (size_t)nread;
             while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
             if (line[0] == '[') { in_entry = (strcmp(line, "[Desktop Entry]") == 0); continue; }
             if (!in_entry) continue;
-            if (strncmp(line, "Exec=", 5) == 0 && !exec_line[0]) {
-                snprintf(exec_line, sizeof(exec_line), "%s", line + 5);
-            } else if (strncmp(line, "TryExec=", 8) == 0 && !try_exec[0]) {
-                snprintf(try_exec, sizeof(try_exec), "%s", line + 8);
-            } else if (strncmp(line, "Path=", 5) == 0 && !work_dir[0]) {
-                snprintf(work_dir, sizeof(work_dir), "%s", line + 5);
-            } else if (strncmp(line, "Name=", 5) == 0 && !app_name[0]) {
-                (void)os_lin_unescape_desktop_string(line + 5, app_name, sizeof(app_name));
-            } else if (strncmp(line, "Icon=", 5) == 0 && !app_icon[0]) {
-                (void)os_lin_unescape_desktop_string(line + 5, app_icon, sizeof(app_icon));
-            } else if (strcmp(line, "Terminal=true") == 0) {
+            const char *key = NULL, *val = NULL;
+            if (!gui2_linux_desktop_split_kv(line, &key, &val)) continue;
+            if (strcmp(key, "Exec") == 0 && !exec_line && !exec_too_long && val[0]) {
+                if (strlen(val) > OS_LIN_DESKTOP_EXEC_MAX_BYTES) exec_too_long = true;
+                else { exec_line = strdup(val); if (!exec_line) exec_too_long = true; }
+            } else if (strcmp(key, "TryExec") == 0 && !try_exec[0]) {
+                (void)os_lin_unescape_desktop_string(val, try_exec, sizeof(try_exec));
+            } else if (strcmp(key, "Path") == 0 && !work_dir[0]) {
+                (void)os_lin_unescape_desktop_string(val, work_dir, sizeof(work_dir));
+            } else if (os_lin_desktop_pick_localized(key, "Name", val, &loc, &app_name_rank, app_name, sizeof(app_name))) {
+                // Handled by locale precedence.
+            } else if (strcmp(key, "Icon") == 0 && !app_icon[0]) {
+                (void)os_lin_unescape_desktop_string(val, app_icon, sizeof(app_icon));
+            } else if (strcmp(key, "Terminal") == 0 && strcmp(val, "true") == 0) {
                 in_terminal = true;
+            } else if (strcmp(key, "DBusActivatable") == 0 && strcmp(val, "true") == 0) {
+                dbus_activatable = true;
             }
         }
+        free(line);
         fclose(f);
         if (os_lin_debug_on()) {
-            fprintf(stderr, "[switchblade] open_app: path=%s terminal=%d exec=%s\n", p, in_terminal ? 1 : 0, exec_line);
+            fprintf(stderr, "[switchblade] open_app: path=%s terminal=%d exec=%s\n",
+                    p, in_terminal ? 1 : 0, exec_line ? exec_line : "");
         }
-        if (try_exec[0] && !os_lin_has_cmd(try_exec)) return 0u;
+        if (exec_too_long || (try_exec[0] && !os_lin_has_cmd(try_exec))) {
+            free(exec_line);
+            return 0u;
+        }
         if (work_dir[0]) {
             struct stat wd_st;
-            if (stat(work_dir, &wd_st) != 0 || !S_ISDIR(wd_st.st_mode)) return 0u;
+            if (stat(work_dir, &wd_st) != 0 || !S_ISDIR(wd_st.st_mode)) {
+                free(exec_line);
+                return 0u;
+            }
         }
-        if (exec_line[0]) {
-            char pool[1024];
-            char *argv[64];
-            size_t argc = os_lin_parse_desktop_exec_argv_ex(exec_line, app_name, app_icon, p, pool, sizeof(pool), argv, 64u);
-            if (!linux_desktop_argv_ok(argv, argc)) return 0u;
-            if (in_terminal && !os_lin_has_terminal()) return 0u;
-            return os_lin_spawn_detached_exec(NULL, argv, work_dir, in_terminal, argc) ? 1u : 0u;
+        if (exec_line) {
+            OsLinExecArgv parsed = { 0 };
+            bool ok = os_lin_parse_desktop_exec_argv_alloc(exec_line, app_name, app_icon, p, &parsed);
+            free(exec_line);
+            if (!ok || !linux_desktop_argv_ok(parsed.argv, parsed.argc) ||
+                (in_terminal && !os_lin_has_terminal())) {
+                os_lin_exec_argv_free(&parsed);
+                return 0u;
+            }
+            bool spawned = os_lin_spawn_detached_exec(NULL, parsed.argv, work_dir, in_terminal, parsed.argc);
+            os_lin_exec_argv_free(&parsed);
+            return spawned ? 1u : 0u;
         }
-        if (!os_lin_has_cmd("gio")) return 0u;
-        char *gio_argv[] = { (char *)"gio", (char *)"launch", p, NULL };
-        return linux_spawn_detached_watched(gio_argv, work_dir, 350) ? 1u : 0u;
+        if (p[0] != '-' && os_lin_has_cmd("gio")) {
+            char *gio_argv[] = { (char *)"gio", (char *)"launch", p, NULL };
+            return linux_spawn_detached_watched(gio_argv, work_dir, 350) ? 1u : 0u;
+        }
+        char dbus_id[256];
+        if (dbus_activatable && os_lin_has_cmd("gtk-launch") &&
+            os_lin_desktop_path_dbus_id(p, dbus_id, sizeof(dbus_id))) {
+            char *gtk_argv[] = { (char *)"gtk-launch", dbus_id, NULL };
+            return linux_spawn_detached_watched(gtk_argv, work_dir, 350) ? 1u : 0u;
+        }
+        return 0u;
     }
 
     if (os_lin_debug_on()) {
@@ -497,15 +392,14 @@ int gui2_linux_collect_app_dirs(const char *home_override, bool existing_only,
     return nd;
 }
 
-// One TSV field: tabs/CR/LF become spaces (the wire format is line oriented), and Keywords=';'
-// separators become spaces so the catalog can split on whitespace.
-static void linux_tsv_field(char *dst, size_t cap, const char *src, bool keywords) {
+// One TSV field: tabs/CR/LF become spaces (the wire format is line oriented).
+// Keywords list separators are already turned into spaces while unescaping so literal '\;' stays ';'.
+static void linux_tsv_field(char *dst, size_t cap, const char *src) {
     if (!dst || cap == 0) return;
     size_t o = 0;
     if (!src) src = "";
     for (size_t i = 0; src[i] && o + 1u < cap; i++) {
         char ch = src[i];
-        if (keywords && ch == ';') ch = ' ';
         if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
         dst[o++] = ch;
     }
@@ -520,9 +414,9 @@ static size_t linux_apps_append(
 ) {
     if (off >= cap) return off;
     char f_name[512], f_generic[512], f_kws[1024];
-    linux_tsv_field(f_name, sizeof(f_name), name, false);
-    linux_tsv_field(f_generic, sizeof(f_generic), generic, false);
-    linux_tsv_field(f_kws, sizeof(f_kws), keywords, true);
+    linux_tsv_field(f_name, sizeof(f_name), name);
+    linux_tsv_field(f_generic, sizeof(f_generic), generic);
+    linux_tsv_field(f_kws, sizeof(f_kws), keywords);
     int w = snprintf(
         (char *)buf + off, cap - off, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%lld\n",
         full, canon, parent, desktop_id, f_name, f_generic, f_kws, prio,
@@ -530,21 +424,6 @@ static size_t linux_apps_append(
     );
     if (w > 0 && (size_t)w < cap - off) return off + (size_t)w;
     return off;
-}
-
-// True when ';'-separated OnlyShowIn/NotShowIn matches any ':'-separated XDG_CURRENT_DESKTOP entry.
-static bool desktop_list_matches(const char *list, const char *cur) {
-    if (!list || !list[0] || !cur || !cur[0]) return false;
-    for (const char *p = list; *p; ) {
-        size_t pl = strcspn(p, ";");
-        for (const char *c = cur; pl > 0 && *c; ) {
-            size_t cl = strcspn(c, ":");
-            if (cl == pl && memcmp(p, c, pl) == 0) return true;
-            c += cl + (c[cl] == ':' ? 1u : 0u);
-        }
-        p += pl + (p[pl] == ';' ? 1u : 0u);
-    }
-    return false;
 }
 
 typedef struct {
@@ -620,52 +499,53 @@ typedef struct {
     const char          *root_dir;
     int                  prio;
     const char          *cur_desktop;
+    OsLinDesktopLocale   locale;
     const OsLinProcName *procs;
     size_t               nprocs;
-    uint64_t            *seen_ids;
-    uint32_t             seen_n;
+    OsLinDesktopIdSet    seen_ids;
 } AppScanCtx;
 
 static bool scan_app_visit(const char *full, const char *file_id, size_t file_id_len,
                            const struct stat *st, void *ud) {
     AppScanCtx *c = (AppScanCtx *)ud;
     uint64_t id_hash = os_lin_fnv1a_bytes((const uint8_t *)file_id, file_id_len);
-    for (uint32_t si = 0; si < c->seen_n; si++) {
-        if (c->seen_ids[si] == id_hash) return true;
-    }
-    if (c->seen_n < 2048u) c->seen_ids[c->seen_n++] = id_hash;
+    OsLinDesktopIdStatus id_st = os_lin_desktop_id_set_add(&c->seen_ids, id_hash);
+    if (id_st == OS_LIN_DESKTOP_ID_SEEN) return true;
+    if (id_st == OS_LIN_DESKTOP_ID_FULL) return false; // fail closed so unrecorded masks cannot leak
     FILE *f = fopen(full, "r");
     if (!f) return true;
     char line[1024];
-    char name[256] = { 0 }, generic[256] = { 0 }, keywords[1024] = { 0 }, icon[256] = { 0 }, try_exec[256] = { 0 };
+    char name[256] = { 0 }, generic[256] = { 0 }, keywords[1024] = { 0 }, icon[256] = { 0 }, try_exec[512] = { 0 };
+    int name_rank = 0, generic_rank = 0, keywords_rank = 0;
     char only_in[256] = { 0 }, not_in[256] = { 0 }, exec_line[512] = { 0 }, wm_class[128] = { 0 };
-    bool nodisp = false, has_exec = false, bad_type = false, in_entry = false;
+    bool nodisp = false, has_exec = false, dbus_act = false, has_only_in = false, bad_type = false, in_entry = false;
     while (fgets(line, sizeof(line), f)) {
         size_t ll = strlen(line);
         while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
         if (line[0] == '[') { in_entry = (strcmp(line, "[Desktop Entry]") == 0); continue; }
         if (!in_entry) continue;
-        if (strncmp(line, "Name=", 5) == 0 && !name[0]) snprintf(name, sizeof(name), "%s", line + 5);
-        else if (strncmp(line, "GenericName=", 12) == 0 && !generic[0]) snprintf(generic, sizeof(generic), "%s", line + 12);
-        else if (strncmp(line, "Keywords=", 9) == 0 && !keywords[0]) snprintf(keywords, sizeof(keywords), "%s", line + 9);
-        else if (strncmp(line, "Icon=", 5) == 0 && !icon[0]) snprintf(icon, sizeof(icon), "%s", line + 5);
-        else if (strncmp(line, "Exec=", 5) == 0 && line[5]) {
+        const char *key = NULL, *val = NULL;
+        if (!gui2_linux_desktop_split_kv(line, &key, &val)) continue;
+        if (os_lin_desktop_pick_localized(key, "Name", val, &c->locale, &name_rank, name, sizeof(name))) {}
+        else if (os_lin_desktop_pick_localized(key, "GenericName", val, &c->locale, &generic_rank, generic, sizeof(generic))) {}
+        else if (os_lin_desktop_pick_localized_list(key, "Keywords", val, &c->locale, &keywords_rank, keywords, sizeof(keywords), ' ')) {}
+        else if (strcmp(key, "Icon") == 0 && !icon[0]) (void)os_lin_unescape_desktop_string(val, icon, sizeof(icon));
+        else if (strcmp(key, "Exec") == 0 && val[0]) {
             has_exec = true;
-            if (!exec_line[0]) snprintf(exec_line, sizeof(exec_line), "%s", line + 5);
+            if (!exec_line[0]) snprintf(exec_line, sizeof(exec_line), "%s", val);
         }
-        else if (strncmp(line, "StartupWMClass=", 15) == 0 && !wm_class[0]) snprintf(wm_class, sizeof(wm_class), "%s", line + 15);
-        else if (strncmp(line, "TryExec=", 8) == 0 && !try_exec[0]) snprintf(try_exec, sizeof(try_exec), "%s", line + 8);
-        else if (strncmp(line, "OnlyShowIn=", 11) == 0 && !only_in[0]) snprintf(only_in, sizeof(only_in), "%s", line + 11);
-        else if (strncmp(line, "NotShowIn=", 10) == 0 && !not_in[0]) snprintf(not_in, sizeof(not_in), "%s", line + 10);
-        else if (strncmp(line, "Type=", 5) == 0 && strcmp(line + 5, "Application") != 0) bad_type = true;
-        else if (strcmp(line, "NoDisplay=true") == 0 || strcmp(line, "Hidden=true") == 0) nodisp = true;
+        else if (strcmp(key, "StartupWMClass") == 0 && !wm_class[0]) snprintf(wm_class, sizeof(wm_class), "%s", val);
+        else if (strcmp(key, "TryExec") == 0 && !try_exec[0]) (void)os_lin_unescape_desktop_string(val, try_exec, sizeof(try_exec));
+        else if (strcmp(key, "DBusActivatable") == 0 && strcmp(val, "true") == 0) dbus_act = true;
+        else if (strcmp(key, "OnlyShowIn") == 0 && !has_only_in) { has_only_in = true; snprintf(only_in, sizeof(only_in), "%s", val); }
+        else if (strcmp(key, "NotShowIn") == 0 && !not_in[0]) snprintf(not_in, sizeof(not_in), "%s", val);
+        else if (strcmp(key, "Type") == 0 && strcmp(val, "Application") != 0) bad_type = true;
+        else if ((strcmp(key, "NoDisplay") == 0 || strcmp(key, "Hidden") == 0) && strcmp(val, "true") == 0) nodisp = true;
     }
     fclose(f);
-    if (nodisp || bad_type || !name[0] || !has_exec) return true;
-    if (c->cur_desktop && c->cur_desktop[0]) {
-        if (only_in[0] && !desktop_list_matches(only_in, c->cur_desktop)) return true;
-        if (not_in[0] && desktop_list_matches(not_in, c->cur_desktop)) return true;
-    }
+    bool dbus_ok = dbus_act && file_id_len > 8u && os_lin_is_valid_dbus_name(file_id, file_id_len - 8u);
+    if (nodisp || bad_type || !name[0] || (!has_exec && !dbus_ok)) return true;
+    if (!os_lin_desktop_should_show(has_only_in, only_in, not_in, c->cur_desktop)) return true;
     if (try_exec[0] && !(try_exec[0] == '/' ? access(try_exec, X_OK) == 0 : os_lin_has_cmd(try_exec))) return true;
 
     char desktop_id[256];
@@ -703,16 +583,17 @@ uint64_t gui2_linux_scan_apps_buf(uint8_t *buf, uint64_t cap) {
     size_t nprocs = procs ? os_lin_collect_running_procs("/proc", geteuid(), getpid(), procs, 512u) : 0u;
 
     // Track seen desktop-file-ids in precedence order so a user Hidden=true/NoDisplay=true masks system entries.
-    uint64_t seen_ids[2048];
     AppScanCtx ctx = {
         .buf = buf, .cap = (size_t)cap, .cur_desktop = getenv("XDG_CURRENT_DESKTOP"),
-        .procs = procs, .nprocs = nprocs, .seen_ids = seen_ids,
+        .procs = procs, .nprocs = nprocs,
     };
+    os_lin_desktop_locale_from_env(&ctx.locale);
     for (int di = 0; di < nd; di++) {
         ctx.root_dir = dirs[di].dir;
         ctx.prio = dirs[di].prio;
         if (!os_lin_walk_desktop_dir(dirs[di].dir, scan_app_visit, &ctx)) break;
     }
+    os_lin_desktop_id_set_free(&ctx.seen_ids);
     free(procs);
     if (os_lin_debug_on()) fprintf(stderr, "[switchblade] scan_apps: dirs=%d apps=%u bytes=%zu\n", nd, ctx.found, ctx.off);
     return (uint64_t)ctx.off;

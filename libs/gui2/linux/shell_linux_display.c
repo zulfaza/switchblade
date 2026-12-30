@@ -40,7 +40,7 @@ static void wl_kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl
     LinuxShell *s = (LinuxShell *)d;
     // libwayland delivers sf == NULL for an in-flight leave of an already-destroyed surface.
     if (!sf || sf != s->wl_surf) return;
-    s->rep_active = false;
+    sb_sh_wl_repeat_stop(&s->wl_rep);
     sb_sh_xkb_compose_reset(s);
     sb_sh_focus_on_leave(&s->focus, sb_sh_mono_ns(), s->daemon_mode, s->visible, s->shown_at_ns);
 }
@@ -49,15 +49,11 @@ static void wl_kbd_key(void *data, struct wl_keyboard *k, uint32_t ser, uint32_t
     LinuxShell *s = (LinuxShell *)data;
     uint32_t kc = key + 8u;
     if (state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-        sb_sh_push_xkb_key(s, kc, 0, false);
-        if (s->xkb_map && s->rep_rate_hz > 0 && xkb_keymap_key_repeats(s->xkb_map, kc)) {
-            s->rep_active = true;
-            s->rep_kc_xkb = kc;
-            int32_t dl = s->rep_delay_ms > 0 ? s->rep_delay_ms : 350;
-            s->rep_next_ns = sb_sh_mono_ns() + (uint64_t)dl * 1000000uLL;
-        }
+        sb_sh_push_xkb_key(s, kc, 0, false, false);
+        bool repeats = s->xkb_map && xkb_keymap_key_repeats(s->xkb_map, kc);
+        sb_sh_wl_repeat_press(&s->wl_rep, kc, repeats, sb_sh_mono_ns());
     } else if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
-        if (s->rep_active && s->rep_kc_xkb == kc) s->rep_active = false;
+        sb_sh_wl_repeat_release(&s->wl_rep, kc);
     }
 }
 static void wl_kbd_mods(void *data, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
@@ -65,10 +61,8 @@ static void wl_kbd_mods(void *data, struct wl_keyboard *k, uint32_t ser, uint32_
     if (s->xkb_st) xkb_state_update_mask(s->xkb_st, dep, lat, lock, 0, 0, grp);
 }
 static void wl_kbd_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
-    (void)k; LinuxShell *s = (LinuxShell *)d;
-    // Per wl_keyboard::repeat_info, rate == 0 explicitly disables key repeat.
-    s->rep_rate_hz = rate >= 0 ? rate : 0;
-    s->rep_delay_ms = delay > 0 ? delay : 350;
+    (void)k;
+    sb_sh_wl_repeat_set_info(&((LinuxShell *)d)->wl_rep, rate, delay);
 }
 static const struct wl_keyboard_listener kbd_l = {
     .keymap = wl_kbd_keymap, .enter = wl_kbd_enter, .leave = wl_kbd_leave,
@@ -143,7 +137,7 @@ static void wl_seat_caps(void *d, struct wl_seat *st, uint32_t caps) {
         s->wl_kbd = wl_seat_get_keyboard(st);
         wl_keyboard_add_listener(s->wl_kbd, &kbd_l, s);
     } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && s->wl_kbd) {
-        s->rep_active = false;
+        sb_sh_wl_repeat_stop(&s->wl_rep);
         if (wl_keyboard_get_version(s->wl_kbd) >= WL_KEYBOARD_RELEASE_SINCE_VERSION) wl_keyboard_release(s->wl_kbd);
         else wl_keyboard_destroy(s->wl_kbd);
         s->wl_kbd = NULL;
@@ -213,7 +207,7 @@ static void reg_rem(void *d, struct wl_registry *r, uint32_t n) { (void)r; sb_sh
 static const struct wl_registry_listener reg_l = { .global = reg_global, .global_remove = reg_rem };
 
 static void wayland_destroy_window(LinuxShell *s) {
-    s->rep_active = false;
+    sb_sh_wl_repeat_stop(&s->wl_rep);
     sb_sh_focus_reset(&s->focus);
     sb_sh_wl_scroll_reset(&s->wl_scroll);
     if (s->gpu) gui2_linux_gpu_rebind_surface(s->gpu, NULL, s->w_pt, s->h_pt, s->scale);
@@ -293,7 +287,7 @@ static bool wayland_create_window(LinuxShell *s, bool want_backdrop) {
 }
 
 static void wayland_cleanup(LinuxShell *s) {
-    s->rep_active = false;
+    sb_sh_wl_repeat_stop(&s->wl_rep);
     sb_sh_focus_reset(&s->focus);
     if (s->xdg_top) { xdg_toplevel_destroy(s->xdg_top); s->xdg_top = NULL; }
     s->wl_bounds_w = 0; s->wl_bounds_h = 0;
@@ -315,6 +309,8 @@ static void wayland_cleanup(LinuxShell *s) {
 
 static void xcb_cleanup(LinuxShell *s) {
     sb_sh_focus_reset(&s->focus);
+    s->xcb_rep.detectable = false;
+    sb_sh_xcb_repeat_reset(&s->xcb_rep);
     if (s->xcb_cmap && s->xcb_conn) { xcb_free_colormap(s->xcb_conn, s->xcb_cmap); s->xcb_cmap = 0; }
     if (s->xcb_conn) { xcb_disconnect(s->xcb_conn); s->xcb_conn = NULL; }
     s->xcb_win = 0;
@@ -335,8 +331,7 @@ bool sb_sh_try_wayland(LinuxShell *s) {
     s->wl_dpy = wl_display_connect(NULL);
     if (!s->wl_dpy) return false;
     s->wl_out_scale = 1;
-    s->rep_rate_hz = 30;
-    s->rep_delay_ms = 350;
+    sb_sh_wl_repeat_init(&s->wl_rep);
     s->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     sb_sh_xkb_compose_init(s);
     s->wl_reg = wl_display_get_registry(s->wl_dpy);
@@ -453,7 +448,7 @@ bool sb_sh_try_xcb(LinuxShell *s) {
     uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
     uint32_t vals[4];
     uint32_t ev_mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY |
-                       XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_BUTTON_PRESS |
+                       XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_BUTTON_PRESS |
                        XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
                        XCB_EVENT_MASK_BUTTON_MOTION | XCB_EVENT_MASK_FOCUS_CHANGE;
 
@@ -567,13 +562,15 @@ static void pump_xcb_events(LinuxShell *s) {
         } else if (rt == XCB_FOCUS_IN) {
             xcb_focus_in_event_t *fi = (xcb_focus_in_event_t *)ev;
             if (fi->detail != XCB_NOTIFY_DETAIL_INFERIOR && fi->detail != XCB_NOTIFY_DETAIL_POINTER) {
+                sb_sh_xcb_repeat_reset(&s->xcb_rep);
                 sb_sh_focus_on_enter(&s->focus);
             }
             sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_FOCUS, .t_ns = sb_sh_mono_ns() });
         } else if (rt == XCB_FOCUS_OUT) {
             xcb_focus_out_event_t *fo = (xcb_focus_out_event_t *)ev;
-            bool real_blur = (fo->mode == XCB_NOTIFY_MODE_NORMAL || fo->mode == XCB_NOTIFY_MODE_WHILE_GRABBED) &&
-                             fo->detail != XCB_NOTIFY_DETAIL_INFERIOR && fo->detail != XCB_NOTIFY_DETAIL_POINTER;
+            bool non_ptr = fo->detail != XCB_NOTIFY_DETAIL_INFERIOR && fo->detail != XCB_NOTIFY_DETAIL_POINTER;
+            if (non_ptr) sb_sh_xcb_repeat_reset(&s->xcb_rep);
+            bool real_blur = non_ptr && (fo->mode == XCB_NOTIFY_MODE_NORMAL || fo->mode == XCB_NOTIFY_MODE_WHILE_GRABBED);
             if (real_blur) {
                 sb_sh_xkb_compose_reset(s);
                 sb_sh_focus_on_leave(&s->focus, sb_sh_mono_ns(), s->daemon_mode, s->visible, s->shown_at_ns);
@@ -606,8 +603,12 @@ static void pump_xcb_events(LinuxShell *s) {
                 uint32_t locked = mask & (uint32_t)(XCB_MOD_MASK_LOCK | XCB_MOD_MASK_2);
                 uint32_t group = ((uint32_t)kp->state >> 13) & 3u;
                 xkb_state_update_mask(s->xkb_st, mask & ~locked, 0, locked, 0, 0, group);
-                sb_sh_push_xkb_key(s, kp->detail, sb_hk_xcb_state_to_mods(kp->state), true);
+                bool is_rep = sb_sh_xcb_repeat_press(&s->xcb_rep, kp->detail, kp->time);
+                sb_sh_push_xkb_key(s, kp->detail, sb_hk_xcb_state_to_mods(kp->state), true, is_rep);
             }
+        } else if (rt == XCB_KEY_RELEASE) {
+            xcb_key_release_event_t *kr = (xcb_key_release_event_t *)ev;
+            if (kr->event == s->xcb_win) sb_sh_xcb_repeat_release(&s->xcb_rep, kr->detail, kr->time);
         } else if (rt == XCB_MOTION_NOTIFY) {
             xcb_motion_notify_event_t *mn = (xcb_motion_notify_event_t *)ev;
             sb_sh_push_ev(s, (HostEvent){ .kind = GUI2_EV_MOVE, .a = (int32_t)((float)mn->event_x / s->scale * 16.0f),
@@ -638,6 +639,7 @@ bool sb_sh_display_show(LinuxShell *s) {
         return ready;
     }
     if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn) {
+        sb_sh_xcb_repeat_reset(&s->xcb_rep);
         if (s->gpu) gui2_linux_gpu_resize(s->gpu, s->w_pt, s->h_pt, s->scale);
         xcb_recenter_window(s);
         xcb_map_window(s->xcb_conn, s->xcb_win);
@@ -665,6 +667,7 @@ void sb_sh_display_hide(LinuxShell *s) {
     if (s->kind == GUI2_LINUX_SURFACE_WAYLAND) {
         wayland_destroy_window(s);
     } else if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn) {
+        sb_sh_xcb_repeat_reset(&s->xcb_rep);
         xcb_unmap_window(s->xcb_conn, s->xcb_win);
         xcb_flush(s->xcb_conn);
         if (s->gpu) gui2_linux_gpu_release_hidden(s->gpu);
@@ -721,20 +724,17 @@ void sb_sh_display_flush_present(LinuxShell *s) {
 }
 
 void sb_sh_display_pump(LinuxShell *s) {
-    // Check Wayland key repeat timer
-    if (s->kind == GUI2_LINUX_SURFACE_WAYLAND && s->rep_active && s->visible) {
-        uint64_t now = sb_sh_mono_ns();
-        if (now >= s->rep_next_ns) {
-            sb_sh_push_xkb_key(s, s->rep_kc_xkb, 0, false);
-            uint64_t interval_ns = 1000000000uLL / (uint64_t)(s->rep_rate_hz > 0 ? s->rep_rate_hz : 30);
-            s->rep_next_ns = now + interval_ns;
-        }
-    }
+    // Drain pending Wayland events first so a queued release, leave, or rate == 0 stops repeat.
     if (s->kind == GUI2_LINUX_SURFACE_WAYLAND && s->wl_dpy) {
         wl_display_dispatch_pending(s->wl_dpy);
         wl_display_flush(s->wl_dpy);
     } else if (s->kind == GUI2_LINUX_SURFACE_XCB && s->xcb_conn) {
         pump_xcb_events(s);
+    }
+    uint32_t rep_kc = 0u;
+    if (s->kind == GUI2_LINUX_SURFACE_WAYLAND && s->visible &&
+        sb_sh_wl_repeat_take(&s->wl_rep, sb_sh_mono_ns(), &rep_kc)) {
+        sb_sh_push_xkb_key(s, rep_kc, 0, false, true);
     }
     sb_sh_flush_pending_blur(s, true);
 }

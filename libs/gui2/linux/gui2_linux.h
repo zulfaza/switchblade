@@ -10,6 +10,11 @@
 extern "C" {
 #endif
 
+// HostEvent.mods bit set on held-key auto-repeat (matches macOS and Windows).
+#ifndef UI_MOD_REPEAT
+#define UI_MOD_REPEAT 16u
+#endif
+
 #define GUI2_LINUX_GLYPH_ATLAS_DIM 2048u
 #define GUI2_LINUX_ICON_ATLAS_DIM  2048u
 #define GUI2_QUAD_FROST            16u
@@ -190,6 +195,23 @@ static inline int64_t gui2_parse_i64(const char *s, const char **end_out) {
     if (*s == '-') { neg = 1; s++; } else if (*s == '+') { s++; }
     int64_t v = (int64_t)gui2_parse_u64(s, end_out);
     return neg ? -v : v;
+}
+// Split a .desktop `Key = Value` line (trailing CR/LF already stripped) in place,
+// ignoring space/tab around '=' per Desktop Entry Spec 1.5 section 3.3.
+static inline bool gui2_linux_desktop_split_kv(char *line, const char **key_out, const char **val_out) {
+    if (!line || line[0] == '\0' || line[0] == '#' || line[0] == '[') return false;
+    char *eq = line;
+    while (*eq && *eq != '=') eq++;
+    if (*eq != '=') return false;
+    char *ke = eq;
+    while (ke > line && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+    if (ke == line) return false;
+    *ke = '\0';
+    char *vs = eq + 1;
+    while (*vs == ' ' || *vs == '\t') vs++;
+    *key_out = line;
+    *val_out = vs;
+    return true;
 }
 bool gui2_linux_rasterize_svg_rgba(const char *path, uint32_t px_w, uint32_t px_h, uint8_t *out_rgba);
 void     gui2_linux_shell_post_menu(uint64_t host, int32_t a, int32_t b);

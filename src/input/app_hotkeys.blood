@@ -85,7 +85,7 @@ priv fn app_sync_custom_hotkeys(st: LauncherState, host: HostHandle) -> Vec<str>
     for i: u64 in 0..st.overrides.hotkeys.len() {
         let hk = st.overrides.hotkeys[i]
         if !app_hotkey_enabled(st, hk.key) { continue }
-        if i >= HOTKEY_CUSTOM_MAX || !host_register_hotkey(host, hk.mac_keycode.to_u64(), hk.mods, HOTKEY_CUSTOM_BASE + i) {
+        if i >= HOTKEY_CUSTOM_MAX || hotkey_os_reserved(st.platform, hk.mac_keycode, hk.mods) || !host_register_hotkey(host, hk.mac_keycode.to_u64(), hk.mods, HOTKEY_CUSTOM_BASE + i) {
             failed.push(hk.key.clone())
         }
     }
@@ -409,9 +409,9 @@ priv fn app_recorder_warn(mut st: LauncherState, kc: u32, mods: u32, label: str)
 }
 
 priv fn app_recorder_reserved(st: LauncherState, kc: u32, mods: u32) -> bool {
-    if st.platform.is_linux() || !st.panel.active_hotkey_registered { return false }
+    if !st.panel.active_hotkey_registered { return false }
     let summon = summon_user_hotkey(st.panel.active_summon_hotkey)
-    kc == summon.mac_keycode && mods == summon.mods
+    hotkey_chords_match(st.platform, kc, mods, summon.mac_keycode, summon.mods)
 }
 
 /// Commit or restore the entire vector, including its registration slot order.
@@ -448,7 +448,7 @@ priv fn app_recorder_bind_summon(mut st: LauncherState, host: HostHandle, kc: u3
     }
     let owners: Vec<str> = []
     for h in st.overrides.hotkeys {
-        if h.mac_keycode == kc && h.mods == mods { owners.push(h.key.clone()) }
+        if hotkey_chords_match(st.platform, h.mac_keycode, h.mods, kc, mods) { owners.push(h.key.clone()) }
     }
     if owners.len() > 1 {
         app_set_recorder_note(mut st, "Multiple owners. Remove duplicates in Hotkeys.")
@@ -498,7 +498,7 @@ priv fn app_recorder_reset_summon(mut st: LauncherState, host: HostHandle, now_n
     let sp = if st.platform.is_macos() && st.is_live() { host_spotlight_cmd_space_active() } else { st.panel.spotlight_owns_cmd_space }
     let target = summon_resolve_target(st.platform, SummonHotkey.Auto, sp)
     let (kc, mods) = summon_hotkey_chord(target)
-    if OverrideStore.find_hotkey_key(st.overrides, kc, mods) is .Some(key) {
+    if OverrideStore.find_hotkey_key(st.overrides, st.platform, kc, mods) is .Some(key) {
         let (title, _, _) = hotkey_row_label(st, key)
         app_set_recorder_note(mut st, "Default is used by $title")
         return ()
@@ -532,7 +532,7 @@ priv fn app_recorder_bind(mut st: LauncherState, mut vs: LauncherViewState, host
     }
     let owners: Vec<str> = []
     for h in st.overrides.hotkeys {
-        if h.key != key && h.mac_keycode == kc && h.mods == mods { owners.push(h.key.clone()) }
+        if h.key != key && hotkey_chords_match(st.platform, h.mac_keycode, h.mods, kc, mods) { owners.push(h.key.clone()) }
     }
     if owners.len() > 1 {
         app_set_recorder_note(mut st, "Multiple owners. Remove duplicates in Hotkeys.")
@@ -558,6 +558,7 @@ priv fn app_recorder_bind(mut st: LauncherState, mut vs: LauncherViewState, host
         }
     }
     let original = st.overrides.hotkeys.clone()
+    if owners.len() == 1 { let _ = OverrideStore.clear_hotkey(mut st.overrides, owners[0]) }
     OverrideStore.set_hotkey(mut st.overrides, key, kc, mods, label)
     app_probe_hotkey_apps(mut st)
     if confirm && !app_hotkey_enabled(st, key) {
@@ -571,7 +572,8 @@ priv fn app_recorder_bind(mut st: LauncherState, mut vs: LauncherViewState, host
 }
 
 priv fn app_recorder_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mac_keycode: u32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if !st.overlay.actions.recording() { return () }
+    // Ignore held-key auto-repeats so holding a chord or Return cannot confirm a warning or conflict.
+    if !st.overlay.actions.recording() || (mods & MOD_REPEAT) != 0 { return () }
     let bare = (mods & (MOD_HYPER | MOD_SHIFT)) == 0
     if st.platform.is_macos() && st.overrides.hyperkey.enabled && (key == KEY_F18 || mac_keycode == 79) { return () }
     if key == KEY_ESCAPE && bare {
@@ -590,11 +592,14 @@ priv fn app_recorder_key(mut st: LauncherState, mut vs: LauncherViewState, host:
             app_clear_hotkey(mut st, mut vs, host, st.overlay.actions.rec.key.clone(), st.overlay.actions.rec.title.clone(), now_ns)
         } else { app_set_recorder_note(mut st, "No shortcut to remove") }
     } else {
-        match hotkey_chord(mods, key, mac_keycode) {
+        match hotkey_chord_for(st.platform, mods, key, mac_keycode) {
             HotkeyChord.NeedsModifier => app_set_recorder_note(mut st, if st.platform.is_windows() { "Add Ctrl, Alt, or Win" } else if st.platform.is_linux() { "Add Ctrl, Alt, or Super (F-keys work bare)" } else { "Add ⌘, ⌥, or ⌃ (F-keys work bare)" })
             HotkeyChord.Unsupported => app_set_recorder_note(mut st, "Unsupported key for a shortcut")
             HotkeyChord.Reserved { label } => {
-                let note = if st.platform.is_windows() { "${shortcut_text(st.platform, label)} is reserved — try adding Shift or Alt" } else { "$label is reserved — try adding ⇧ or ⌥" }
+                let note = if st.platform.is_windows() {
+                    if label == "F12" { "F12 is reserved by Windows — try adding Ctrl or Alt" }
+                    else { "${shortcut_text(st.platform, label)} is reserved — try adding Shift or Alt" }
+                } else { "$label is reserved — try adding ⇧ or ⌥" }
                 app_set_recorder_note(mut st, note)
             }
             HotkeyChord.Warn { mac_keycode: kc, mods: m, label } => {

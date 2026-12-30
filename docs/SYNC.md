@@ -47,12 +47,14 @@ All paths below are under `~/.config/switchblade`.
 | `extensions/<slug>/*.wasm` | WebAssembly 2.0 module (typically `plugin.wasm`) | `schema = 2` plugin code; sync or reinstall with `switchblade ext install` (see [PLUGINS.md](PLUGINS.md)) | On summon |
 | `providers.d/*.toml` | Extension provider manifests | Pack-provided commands | On summon |
 | `weather.tsv` | One city string | Weather location | At boot |
-| `gif.tsv` | `library\t<folder>` and `max_kb\t<n>` rows, `#` comments | GIF library folder and size target | Each time GIF opens |
+| `gif.tsv` | `library`, `max_kb`, `provider`, `klipy_key` and `giphy_key` rows (name, tab, value), `#` comments | GIF library folder, size target, online provider and **your API keys** | Each time GIF opens |
 | `gifs/` | `.gif` files, or `gifs/*.gif` plus `gifs.tsv` (`file\ttags\tsource`) | The default GIF library (or point `gif.tsv` at a clone of a shared GIF repo) | Each time GIF opens |
 | `overrides.tsv` | `# switchblade-overrides v2` then tagged rows | Settings, pins, aliases, hotkeys, hidden items, extension switches, fallback commands | At boot — **sync with review** |
 
-Two caveats:
+Three caveats:
 
+- `gif.tsv` holds your KLIPY or GIPHY API key in plain text once you set one. Do not sync it then, not
+  even in a private repo; run `switchblade config set gif.klipy_key` on each machine.
 - `snippets.tsv` and `weather.tsv` are the two config files most likely to contain private detail
   (personal signatures, internal URLs, the city you live in). They are safe to sync in a **private**
   repo; review them before pushing to a public one.
@@ -89,7 +91,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `U` | Auto-updates | Machine-specific (a shared Mac may want this on) |
 | `V`, `CS`, `LP`, `R`, `M`, `E` | Clipboard enabled, clipboard in Root search, link previews, retention, max items, Return action | Yes |
 | `CL` | The command line may read the clipboard history | Machine-specific (it opens private data) |
-| `F`, `L`, `T`, `G`, `GM` | Labs toggles (including GIF mode) | Yes |
+| `F`, `L`, `T`, `G` | Labs toggles | Yes |
 | `W` | Onboarding completed | Machine-specific (a fresh Mac should see the tour) |
 | `CO` | Contacts view opened once (no contact data is stored) | Machine-specific |
 | `P` | Pinned items (`app:`, `cmd:`, `file:`, …) | Partly — paths differ per machine |
@@ -172,6 +174,7 @@ folder that you sync. See [Notes](NOTES.md).
 | `~/.cache/switchblade/link-previews/` | Fetched URL preview images and metadata |
 | `~/.cache/switchblade/media-art/` | Now Playing artwork |
 | `~/.cache/switchblade/gif-work/` | Temporary GIF processing directories |
+| `~/.cache/switchblade/gifs/` | Online GIFs that you saw or pasted, at most 100 MiB |
 
 The dev loop can also write `dev-session.tsv` at the root of a custom `SWITCHBLADE_HOME` (or at
 `--dev-session PATH`): a snapshot of the panel's UI state used to survive reloads. It is a dev
@@ -185,6 +188,7 @@ None of these are needed to rebuild a machine; deleting them costs a refetch.
 # Secrets and atomic-write staging files — never commit
 opencode.password
 opencode.password.tmp.*
+gif.tsv
 *.tmp.*
 .DS_Store
 
@@ -257,7 +261,7 @@ the packs contributed; `ctl status` prints counts so a sync that silently droppe
 
 ## Checklist
 
-- [ ] `opencode.password` is gitignored and set per machine.
+- [ ] `opencode.password` and `gif.tsv` are gitignored and set per machine.
 - [ ] `~/.local/share/switchblade` (including `plugin-*.secrets`) and `~/.cache/switchblade` are outside the repo entirely.
 - [ ] `extensions/` and `providers.d/` contain real files, not per-file symlinks.
 - [ ] `scripts/` files are executable in Git (`100755`).

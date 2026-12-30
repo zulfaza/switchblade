@@ -99,7 +99,7 @@ static xkb_mod_mask_t mod_bit(struct xkb_keymap *map, const char *name) {
 
 static void press(LinuxShell *s, uint32_t evdev_key, xkb_mod_mask_t dep, uint32_t group) {
     xkb_state_update_mask(s->xkb_st, dep, 0, 0, 0, 0, group);
-    sb_sh_push_xkb_key(s, KC(evdev_key), 0, false);
+    sb_sh_push_xkb_key(s, KC(evdev_key), 0, false, false);
 }
 
 static void run_unit_tests(void) {
@@ -219,6 +219,87 @@ static void run_unit_tests(void) {
     press(&s, KEY_1, ctrl, 0);           expect_key("ara Ctrl+1", '1', MOD_CMD);
     press(&s, KEY_A, ctrl, 0);           expect_key("ara Ctrl+A", 'a', MOD_CMD);
     sb_sh_xkb_cleanup(&s);
+
+    // 8. UI_MOD_REPEAT is set on repeated EV_KEY (named and shortcut), never on EV_TEXT.
+    assert(UI_MOD_REPEAT == 16u);
+    init_layout(&s, "us", NULL, NULL);
+    ctrl = mod_bit(s.xkb_map, XKB_MOD_NAME_CTRL);
+    xkb_state_update_mask(s.xkb_st, 0, 0, 0, 0, 0, 0);
+    sb_sh_push_xkb_key(&s, KC(KEY_BACKSPACE), 0, false, false);
+    expect_key("us Backspace fresh", 127, 0);
+    sb_sh_push_xkb_key(&s, KC(KEY_BACKSPACE), 0, false, true);
+    expect_key("us Backspace repeat", 127, UI_MOD_REPEAT);
+    xkb_state_update_mask(s.xkb_st, ctrl, 0, 0, 0, 0, 0);
+    sb_sh_push_xkb_key(&s, KC(KEY_BACKSPACE), 0, false, false);
+    expect_key("us Ctrl+Backspace fresh", 127, MOD_CMD);
+    sb_sh_push_xkb_key(&s, KC(KEY_BACKSPACE), 0, false, true);
+    expect_key("us Ctrl+Backspace repeat", 127, MOD_CMD | UI_MOD_REPEAT);
+    sb_sh_push_xkb_key(&s, KC(KEY_C), 0, false, true);
+    expect_key("us Ctrl+C repeat", 'c', MOD_CMD | UI_MOD_REPEAT);
+    xkb_state_update_mask(s.xkb_st, 0, 0, 0, 0, 0, 0);
+    sb_sh_push_xkb_key(&s, KC(KEY_A), 0, false, true);
+    assert(g_nev == 1 && g_evs[0].kind == GUI2_EV_TEXT && g_evs[0].b == 'a' && g_evs[0].mods == 0u);
+    clear_evs();
+    sb_sh_xkb_cleanup(&s);
+
+    // 9. Wayland repeat state machine: rate <= 0 stops immediately and does not re-arm without a fresh press.
+    const uint64_t ms = 1000000uLL;
+    SbWlKeyRepeat wr;
+    uint32_t out_kc = 0u;
+    sb_sh_wl_repeat_init(&wr);
+    sb_sh_wl_repeat_set_info(&wr, 25, 400);
+    sb_sh_wl_repeat_press(&wr, KC(KEY_BACKSPACE), true, 0uLL);
+    assert(wr.active && wr.next_ns == 400uLL * ms);
+    assert(!sb_sh_wl_repeat_take(&wr, 399uLL * ms, &out_kc));
+    assert(sb_sh_wl_repeat_take(&wr, 400uLL * ms, &out_kc) && out_kc == KC(KEY_BACKSPACE));
+    assert(!sb_sh_wl_repeat_take(&wr, 439uLL * ms, &out_kc));
+    assert(sb_sh_wl_repeat_take(&wr, 440uLL * ms, &out_kc) && out_kc == KC(KEY_BACKSPACE));
+    // Non-repeating key press and unrelated release leave the active key alone.
+    sb_sh_wl_repeat_press(&wr, KC(KEY_LEFTCTRL), false, 450uLL * ms);
+    sb_sh_wl_repeat_release(&wr, KC(KEY_A));
+    assert(wr.active && wr.kc_xkb == KC(KEY_BACKSPACE));
+    // rate == 0 stops immediately, and a later positive rate does not re-arm the held key.
+    sb_sh_wl_repeat_set_info(&wr, 0, 400);
+    assert(!wr.active && wr.rate_hz == 0 && wr.kc_xkb == 0u && wr.next_ns == 0uLL);
+    assert(!sb_sh_wl_repeat_take(&wr, 480uLL * ms, &out_kc));
+    sb_sh_wl_repeat_press(&wr, KC(KEY_A), true, 500uLL * ms);
+    assert(!wr.active);
+    sb_sh_wl_repeat_set_info(&wr, 25, 400);
+    assert(!wr.active && !sb_sh_wl_repeat_take(&wr, 1000uLL * ms, &out_kc));
+    // Fresh press after positive rate arms again; negative rate also disables immediately.
+    sb_sh_wl_repeat_press(&wr, KC(KEY_BACKSPACE), true, 1000uLL * ms);
+    assert(wr.active);
+    sb_sh_wl_repeat_set_info(&wr, -5, 400);
+    assert(!wr.active && wr.rate_hz == 0);
+    // Defense-in-depth: no 30 Hz fallback if active were ever set with rate_hz <= 0.
+    wr.active = true;
+    wr.kc_xkb = KC(KEY_BACKSPACE);
+    wr.next_ns = 1000uLL * ms;
+    assert(!sb_sh_wl_repeat_take(&wr, 2000uLL * ms, &out_kc) && !wr.active);
+
+    // 10. XCB repeat tracker: detectable auto-repeat and legacy same-timestamp release/press pairs.
+    SbXcbKeyRepeat xr = { 0 };
+    xr.detectable = true;
+    assert(!sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 100u));
+    assert(sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 500u));
+    assert(sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 540u));
+    sb_sh_xcb_repeat_release(&xr, (uint8_t)KC(KEY_BACKSPACE), 600u);
+    assert(!sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 700u));
+    sb_sh_xcb_repeat_reset(&xr);
+    assert(!sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 800u));
+
+    memset(&xr, 0, sizeof(xr));
+    xr.detectable = false;
+    assert(!sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 100u));
+    sb_sh_xcb_repeat_release(&xr, (uint8_t)KC(KEY_BACKSPACE), 500u);
+    assert(sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 500u));
+    sb_sh_xcb_repeat_release(&xr, (uint8_t)KC(KEY_BACKSPACE), 540u);
+    assert(!sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 700u));
+    sb_sh_xcb_repeat_release(&xr, (uint8_t)KC(KEY_BACKSPACE), 800u);
+    assert(!sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_A), 800u));
+    sb_sh_xcb_repeat_release(&xr, (uint8_t)KC(KEY_BACKSPACE), 900u);
+    sb_sh_xcb_repeat_reset(&xr);
+    assert(!sb_sh_xcb_repeat_press(&xr, (uint8_t)KC(KEY_BACKSPACE), 900u));
 
     printf("keys_linux_test: unit tests passed\n");
 }

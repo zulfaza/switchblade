@@ -242,4 +242,10 @@ switchblade import export.json --dry-run    # Raycast, Alfred, Espanso and other
 
 ```sh
 switchblade gif ./clip.mp4 0:02-0:05 "Hello"
+switchblade config set gif.provider klipy        # off (default), klipy or giphy
+switchblade config set gif.klipy_key YOUR_KEY    # or gif.giphy_key
 ```
+
+Online search is off until you set a provider and your own API key. Then Search GIFs sends the text that
+you type there, and your key, to that provider only. `config` shows a key as `set` or `unset`, never its
+value. The keys are in `gif.tsv` (mode 0600), and `config reset --all` keeps them.

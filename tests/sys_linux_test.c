@@ -1279,6 +1279,90 @@ static void test_watch_multiple_roots(void) {
     rm_rf(base);
 }
 
+static void test_watch_regular_package_suffix_files(void) {
+    char base[] = "/tmp/sb_watch_pkg_XXXXXX";
+    assert(mkdtemp(base) != NULL);
+    char root[WL_PATH_CAP], stage[WL_PATH_CAP];
+    snprintf(root, sizeof(root), "%s/root", base);
+    snprintf(stage, sizeof(stage), "%s/stage", base);
+    assert(mkdir(root, 0700) == 0);
+
+    LinuxWatch *w = make_test_watch(root);
+    sb_watch_walk_root(w);
+
+    static const char *const keep_names[] = {
+        "backup.bundle", "backup.BUNDLE", "installer.pkg", "main.framework", "notes.txt",
+    };
+    char keep_paths[5][WL_PATH_CAP];
+    for (size_t i = 0; i < 5u; i++) {
+        snprintf(keep_paths[i], sizeof(keep_paths[i]), "%s/%s", root, keep_names[i]);
+        write_file(keep_paths[i], "x");
+    }
+
+    char app_file[WL_PATH_CAP], fw_dir[WL_PATH_CAP], fw_inner[WL_PATH_CAP];
+    char b_dir[WL_PATH_CAP], p_dir[WL_PATH_CAP];
+    snprintf(app_file, sizeof(app_file), "%s/Foo.app", root);
+    snprintf(fw_dir, sizeof(fw_dir), "%s/Kit.framework", root);
+    snprintf(fw_inner, sizeof(fw_inner), "%s/Kit.framework/inside.txt", root);
+    snprintf(b_dir, sizeof(b_dir), "%s/dir.bundle", root);
+    snprintf(p_dir, sizeof(p_dir), "%s/dir.pkg", root);
+    write_file(app_file, "x");
+    assert(mkdir(fw_dir, 0700) == 0);
+    write_file(fw_inner, "x");
+    assert(mkdir(b_dir, 0700) == 0);
+    assert(mkdir(p_dir, 0700) == 0);
+
+    sb_watch_read_events(w);
+    for (size_t i = 0; i < 5u; i++) assert(pending_has(w, keep_paths[i]));
+    assert(!pending_has(w, app_file));
+    assert(!pending_has(w, fw_dir));
+    assert(!pending_has(w, fw_inner));
+    assert(!pending_has(w, b_dir));
+    assert(!pending_has(w, p_dir));
+
+    // Deletions of those regular files are queued too.
+    w->pending_len = 0;
+    w->files_dirty = false;
+    for (size_t i = 0; i < 5u; i++) assert(unlink(keep_paths[i]) == 0);
+    sb_watch_read_events(w);
+    for (size_t i = 0; i < 5u; i++) assert(pending_has(w, keep_paths[i]));
+
+    // Moved-in directory (watch_and_queue_tree) keeps regular .bundle/.pkg files and skips
+    // package directories and .app entries.
+    w->pending_len = 0;
+    w->files_dirty = false;
+    assert(mkdir(stage, 0700) == 0);
+    char s_b[WL_PATH_CAP], s_p[WL_PATH_CAP], s_app[WL_PATH_CAP], s_fw[WL_PATH_CAP], s_fwi[WL_PATH_CAP];
+    snprintf(s_b, sizeof(s_b), "%s/nested.bundle", stage);
+    snprintf(s_p, sizeof(s_p), "%s/nested.pkg", stage);
+    snprintf(s_app, sizeof(s_app), "%s/Nested.app", stage);
+    snprintf(s_fw, sizeof(s_fw), "%s/Sub.framework", stage);
+    snprintf(s_fwi, sizeof(s_fwi), "%s/Sub.framework/secret.txt", stage);
+    write_file(s_b, "x");
+    write_file(s_p, "x");
+    write_file(s_app, "x");
+    assert(mkdir(s_fw, 0700) == 0);
+    write_file(s_fwi, "x");
+
+    char moved[WL_PATH_CAP], m_b[WL_PATH_CAP], m_p[WL_PATH_CAP], m_app[WL_PATH_CAP], m_fw[WL_PATH_CAP], m_fwi[WL_PATH_CAP];
+    snprintf(moved, sizeof(moved), "%s/moved", root);
+    snprintf(m_b, sizeof(m_b), "%s/nested.bundle", moved);
+    snprintf(m_p, sizeof(m_p), "%s/nested.pkg", moved);
+    snprintf(m_app, sizeof(m_app), "%s/Nested.app", moved);
+    snprintf(m_fw, sizeof(m_fw), "%s/Sub.framework", moved);
+    snprintf(m_fwi, sizeof(m_fwi), "%s/Sub.framework/secret.txt", moved);
+    assert(rename(stage, moved) == 0);
+    sb_watch_read_events(w);
+    assert(pending_has(w, m_b));
+    assert(pending_has(w, m_p));
+    assert(!pending_has(w, m_app));
+    assert(!pending_has(w, m_fw));
+    assert(!pending_has(w, m_fwi));
+
+    free_test_watch(w);
+    rm_rf(base);
+}
+
 int main(void) {
     test_shader_bevel_present();
     test_x11_panel_placement();
@@ -1295,6 +1379,7 @@ int main(void) {
     test_desktop_exec_unescaping_and_fields();
     test_watch_nested_and_renamed_dirs();
     test_watch_multiple_roots();
+    test_watch_regular_package_suffix_files();
     test_desktop_subfolder_scan_and_watch();
     printf("sys_linux_test: ok\n");
     return 0;

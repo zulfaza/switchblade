@@ -212,9 +212,34 @@ static bool linux_write_clipboard_argv(char *const argv[], const uint8_t *data, 
     return os_lin_wait_clip_writer_until(child, wait_deadline);
 }
 
-static uint64_t linux_read_clipboard_text(uint8_t *buf, uint64_t cap, bool *out_empty_ok) {
+// Convert ISO-8859-1 (ICCCM X11 STRING) bytes to UTF-8 into dst[0..max_out], never splitting a
+// 2-byte sequence. Sets *out_truncated when any input byte does not fit in max_out.
+static size_t clip_latin1_to_utf8(const uint8_t *src, size_t src_len,
+                                  uint8_t *dst, size_t max_out, bool *out_truncated) {
+    size_t o = 0;
+    bool trunc = false;
+    for (size_t i = 0; i < src_len; i++) {
+        uint8_t b = src[i];
+        if (b < 0x80u) {
+            if (o >= max_out) { trunc = true; break; }
+            dst[o++] = b;
+        } else {
+            if (max_out - o < 2u) { trunc = true; break; }
+            dst[o++] = (uint8_t)(0xC0u | (b >> 6));
+            dst[o++] = (uint8_t)(0x80u | (b & 0x3Fu));
+        }
+    }
+    if (out_truncated) *out_truncated = trunc;
+    return o;
+}
+
+// Read up to cap - 1 UTF-8 bytes (always NUL-terminated). Reads into a cap + 1 scratch buffer
+// (one sentinel byte past cap - 1 plus NUL) so exact-fit clips are distinguished from truncation.
+static uint64_t linux_read_clipboard_text(uint8_t *buf, uint64_t cap,
+                                          bool *out_empty_ok, bool *out_truncated) {
     if (out_empty_ok) *out_empty_ok = false;
-    if (!buf || cap < 2u) return 0;
+    if (out_truncated) *out_truncated = false;
+    if (!buf || cap < 2u || cap > (uint64_t)(SIZE_MAX - 1u)) return 0;
     ClipBackend be = pick_clip_read_backend();
     if (be == CLIP_BACKEND_NONE) return 0;
     ClipTypesSnap snap = linux_clipboard_inspect(be);
@@ -224,23 +249,43 @@ static uint64_t linux_read_clipboard_text(uint8_t *buf, uint64_t cap, bool *out_
     char *argv_xc[] = { (char *)"xclip", (char *)"-o", (char *)"-selection", (char *)"clipboard", (char *)"-t", snap.text_type, NULL };
     char *const *argv = (be == CLIP_BACKEND_WL) ? argv_wl : argv_xc;
 
+    size_t max_out = (size_t)cap - 1u;
+    size_t raw_cap = (size_t)cap + 1u;
+    uint8_t *raw = (uint8_t *)malloc(raw_cap);
+    if (!raw) return 0;
+
     Gui2LinuxChildOpts opts = { .timeout_ms = 150, .merge_stderr = false, .drain_to_eof = false };
     int code = 127;
-    size_t got = gui2_linux_run_child((char *const *)argv, &opts, (char *)buf, (size_t)cap, &code);
-    if (code == 124 || (code != 0 && got + 1u < (size_t)cap)) return 0;
+    size_t got = gui2_linux_run_child((char *const *)argv, &opts, (char *)raw, raw_cap, &code);
+    if (code == 124 || (code != 0 && got + 1u < raw_cap)) { free(raw); return 0; }
     // TOCTOU guard: a password manager may have republished a concealed clip inside the 120 ms
     // inspect window. Re-read TARGETS now and discard the bytes rather than record a secret.
     g_clip_snap.until_ns = 0;
     ClipTypesSnap after = linux_clipboard_inspect(be);
-    if (!after.valid || after.concealed) return 0;
-    uint64_t n = (uint64_t)gui2_linux_utf8_floor(buf, got, (size_t)cap);
-    if (n == 0 && code == 0 && out_empty_ok) *out_empty_ok = true;
-    return n;
+    if (!after.valid || after.concealed) { free(raw); return 0; }
+
+    bool raw_trunc = (got > max_out);
+    bool truncated = raw_trunc;
+    size_t n = 0;
+    if (strcmp(snap.text_type, "STRING") == 0) {
+        bool conv_trunc = false;
+        n = clip_latin1_to_utf8(raw, got, buf, max_out, &conv_trunc);
+        truncated = raw_trunc || conv_trunc;
+    } else {
+        n = gui2_linux_utf8_floor(raw, got, max_out);
+        if (n > 0) memcpy(buf, raw, n);
+        truncated = raw_trunc || (n < got);
+    }
+    buf[n] = '\0';
+    free(raw);
+    if (out_truncated) *out_truncated = truncated;
+    if (got == 0 && code == 0 && out_empty_ok) *out_empty_ok = true;
+    return (uint64_t)n;
 }
 
 uint64_t switchblade_mac_read_clipboard(uint64_t host, uint8_t *buf, uint64_t cap) {
     (void)host;
-    return linux_read_clipboard_text(buf, cap, NULL);
+    return linux_read_clipboard_text(buf, cap, NULL, NULL);
 }
 
 uint64_t switchblade_mac_read_clipboard_for_paste(uint64_t host, uint8_t *buf, uint64_t cap) {
@@ -254,6 +299,7 @@ uint64_t switchblade_mac_read_clipboard_for_paste(uint64_t host, uint8_t *buf, u
 #define OS_LIN_CLIP_SELF_ECHO_NS    2000000000uLL
 
 static uint64_t g_last_clip_hash         = 0;
+static bool     g_last_clip_oversize     = false;
 static uint64_t g_last_img_hash          = 0;
 static OsLinClipGenGate g_clip_gate      = { 0 };
 static uint64_t g_self_text_hash         = 0;
@@ -269,6 +315,7 @@ static bool linux_clip_begin_poll(ClipBackend be, bool is_img, uint64_t *out_gen
     if (changed) {
         g_clip_snap.until_ns = 0;
         g_last_clip_hash = g_last_img_hash = g_img_backoff_until_ns = 0;
+        g_last_clip_oversize = false;
         g_img_oversize_logged = false;
     }
     return skip;
@@ -333,6 +380,7 @@ static bool linux_write_clipboard_text(const uint8_t *text, uint64_t text_len, p
         g_img_oversize_logged = false;
         g_last_img_hash = 0;
         g_self_img_hash = 0;
+        g_last_clip_oversize = false;
         g_last_clip_hash = (text && text_len > 0) ? os_lin_fnv1a_bytes(text, (size_t)text_len) : 0;
         g_self_text_hash = g_last_clip_hash;
         g_self_write_until_ns = g_last_clip_hash ? (os_lin_mono_ns() + OS_LIN_CLIP_SELF_ECHO_NS) : 0;
@@ -348,6 +396,7 @@ uint64_t switchblade_mac_write_clipboard(uint64_t host, const uint8_t *text, uin
 uint64_t switchblade_mac_clipboard_sync(uint64_t host) {
     ClipBackend be = pick_clip_read_backend();
     g_last_clip_hash = 0;
+    g_last_clip_oversize = false;
     g_last_img_hash = 0;
     g_self_text_hash = 0;
     g_self_img_hash = 0;
@@ -384,22 +433,38 @@ uint64_t switchblade_mac_clipboard_poll(uint64_t host, uint8_t *buf, uint64_t ca
     ClipTypesSnap snap = linux_clipboard_inspect(be);
     if (snap.empty || (snap.valid && snap.concealed)) {
         g_last_clip_hash = g_last_img_hash = 0;
+        g_last_clip_oversize = false;
         os_lin_clip_gate_done(&g_clip_gate, gen, true, true);
         return 0;
     }
     if (!snap.valid) return 0;
     if (!snap.has_text) {
         g_last_clip_hash = 0;
+        g_last_clip_oversize = false;
         os_lin_clip_gate_done(&g_clip_gate, gen, true, !snap.has_png);
         return 0;
     }
     if (!snap.has_png) { g_last_img_hash = 0; os_lin_clip_gate_done(&g_clip_gate, gen, false, true); }
-    bool empty_ok = false;
-    uint64_t n = linux_read_clipboard_text(buf, cap, &empty_ok);
-    if (n == 0) {
-        if (empty_ok) { g_last_clip_hash = 0; os_lin_clip_gate_done(&g_clip_gate, gen, true, false); }
+    bool empty_ok = false, truncated = false;
+    uint64_t n = linux_read_clipboard_text(buf, cap, &empty_ok, &truncated);
+    if (truncated) {
+        // Never emit a truncated prefix as a complete clip; clear the hash so a later exact-cap
+        // copy still records, and suppress the paired image fallback for this selection.
+        buf[0] = '\0';
+        g_last_clip_hash = 0;
+        g_last_clip_oversize = true;
+        os_lin_clip_gate_done(&g_clip_gate, gen, true, true);
         return 0;
     }
+    if (n == 0) {
+        if (empty_ok) {
+            g_last_clip_hash = 0;
+            g_last_clip_oversize = false;
+            os_lin_clip_gate_done(&g_clip_gate, gen, true, false);
+        }
+        return 0;
+    }
+    g_last_clip_oversize = false;
     os_lin_clip_gate_done(&g_clip_gate, gen, true, false);
     uint64_t h = os_lin_fnv1a_bytes(buf, (size_t)n);
     if (h == g_last_clip_hash) return 0;
@@ -419,6 +484,7 @@ uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *d, u
     ClipTypesSnap snap = linux_clipboard_inspect(be);
     if (snap.empty || (snap.valid && snap.concealed)) {
         g_last_clip_hash = g_last_img_hash = 0;
+        g_last_clip_oversize = false;
         os_lin_clip_gate_done(&g_clip_gate, gen, true, true);
         return 0;
     }
@@ -429,8 +495,8 @@ uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *d, u
         }
         return 0;
     }
-    if (!snap.has_text) g_last_clip_hash = 0;
-    else if (g_last_clip_hash != 0) { os_lin_clip_gate_done(&g_clip_gate, gen, false, true); return 0; }
+    if (!snap.has_text) { g_last_clip_hash = 0; g_last_clip_oversize = false; }
+    else if (g_last_clip_hash != 0 || g_last_clip_oversize) { os_lin_clip_gate_done(&g_clip_gate, gen, false, true); return 0; }
     if (g_img_backoff_until_ns > os_lin_mono_ns()) return 0;
 
     size_t n = 0;

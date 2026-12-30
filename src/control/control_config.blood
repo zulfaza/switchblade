@@ -68,7 +68,7 @@ priv fn ctl_parse_config_cli(args: Vec<str>) -> Result<str, str> {
 priv enum ConfigType { Bool, Enum, Int, String, List }
 
 @derive(Eq, Copy)
-priv enum ConfigStoreKind { Overrides, Glass, LoginItem, ReadOnly }
+priv enum ConfigStoreKind { Overrides, Glass, Gif, LoginItem, ReadOnly }
 
 @derive(Eq, Copy)
 priv enum ConfigKey {
@@ -83,7 +83,8 @@ priv enum ConfigKey {
     ClipIgnoreSecrets, ClipCliAccess, ClipIgnoredApps, ClipIgnoredPatterns,
     ExtensionsDisabled, ExtensionsMenuBar,
     OpenCodeUrl, OpenCodeAiModel, OpenCodePasswordSet,
-    LabsExpandMotion, LabsGifMode,
+    GifProvider, GifKlipyKey, GifGiphyKey,
+    LabsExpandMotion,
 }
 
 priv struct ConfigSpec {
@@ -95,9 +96,9 @@ priv struct ConfigSpec {
     desc: str
 }
 
-priv const CONFIG_SPEC_COUNT: u64 = 76
+priv const CONFIG_SPEC_COUNT: u64 = 78
 
-priv const CONFIG_SPECS: [ConfigSpec; 76] = [
+priv const CONFIG_SPECS: [ConfigSpec; 78] = [
     ConfigSpec { id: ConfigKey.LaunchAtLogin, key: "launch_at_login", kind: ConfigType.Bool, store: ConfigStoreKind.LoginItem, platform: "macos,windows", desc: "Start Switchblade automatically when you sign in." },
     ConfigSpec { id: ConfigKey.MenuBarIcon, key: "menu_bar_icon", kind: ConfigType.Bool, store: ConfigStoreKind.Overrides, platform: "macos,windows", desc: "Show the menu bar or system tray icon." },
     ConfigSpec { id: ConfigKey.DockIcon, key: "dock_icon", kind: ConfigType.Bool, store: ConfigStoreKind.Overrides, platform: "macos", desc: "Show Switchblade in the macOS Dock." },
@@ -182,8 +183,11 @@ priv const CONFIG_SPECS: [ConfigSpec; 76] = [
     ConfigSpec { id: ConfigKey.OpenCodeAiModel, key: "opencode.ai_model", kind: ConfigType.String, store: ConfigStoreKind.Overrides, platform: "", desc: "Default AI command model as provider/model[#variant] (empty uses server default)." },
     ConfigSpec { id: ConfigKey.OpenCodePasswordSet, key: "opencode.password_set", kind: ConfigType.Bool, store: ConfigStoreKind.ReadOnly, platform: "", desc: "Whether an OpenCode server password is stored (read-only; never exposes the secret)." },
 
+    ConfigSpec { id: ConfigKey.GifProvider, key: "gif.provider", kind: ConfigType.Enum, store: ConfigStoreKind.Gif, platform: "", desc: "Online GIF search provider (off, klipy, or giphy; stored in 0600 gif.tsv)." },
+    ConfigSpec { id: ConfigKey.GifKlipyKey, key: "gif.klipy_key", kind: ConfigType.String, store: ConfigStoreKind.Gif, platform: "", desc: "KLIPY API key in 0600 gif.tsv (write-only; reads report set or unset, never the secret)." },
+    ConfigSpec { id: ConfigKey.GifGiphyKey, key: "gif.giphy_key", kind: ConfigType.String, store: ConfigStoreKind.Gif, platform: "", desc: "GIPHY API key in 0600 gif.tsv (write-only; reads report set or unset, never the secret)." },
+
     ConfigSpec { id: ConfigKey.LabsExpandMotion, key: "labs.expand_motion", kind: ConfigType.Enum, store: ConfigStoreKind.Overrides, platform: "", desc: "Panel height transition when expanding from compact mode." },
-    ConfigSpec { id: ConfigKey.LabsGifMode, key: "labs.gif_mode", kind: ConfigType.Bool, store: ConfigStoreKind.Overrides, platform: "", desc: "Offer the experimental GIF command and view." },
 ]
 
 priv struct ConfigSnapshot {
@@ -192,6 +196,9 @@ priv struct ConfigSnapshot {
     platform: Platform
     login_item: bool
     oc_password_set: bool
+    gif_provider: GifProvider = GifProvider.Off
+    gif_klipy_key_set: bool = false
+    gif_giphy_key_set: bool = false
 }
 
 priv fn config_type_name(k: ConfigType) -> str {
@@ -263,6 +270,7 @@ priv fn config_allowed(id: ConfigKey, platform: Platform) -> Vec<str> {
         ConfigKey.ClipRetention => ["7d", "30d", "3m", "1y", "forever"]
         ConfigKey.ClipMaxItems => ["500", "2000", "5000", "unlimited"]
         ConfigKey.ClipMaxBytes => ["512mb", "2gb", "5gb", "unlimited"]
+        ConfigKey.GifProvider => ["off", "klipy", "giphy"]
         ConfigKey.LabsExpandMotion => ["instant", "spring"]
         _ => []
     }
@@ -289,8 +297,8 @@ priv fn cfg_glass_preset_slug(p: GlassPreset) -> str {
     }
 }
 
-priv fn cfg_summon_slug(s: SummonHotkey) -> str {
-    summon_hotkey_slug(s)
+priv fn cfg_summon_slug(s: SummonHotkey, platform: Platform) -> str {
+    summon_hotkey_slug_for(s, platform)
 }
 
 priv fn cfg_retention_slug(r: ClipRetention) -> str {
@@ -375,7 +383,7 @@ priv fn config_value_json(id: ConfigKey, snap: ConfigSnapshot) -> str {
         ConfigKey.AsciiKeyboard => jbool(ov.ascii_keyboard)
         ConfigKey.SearchInlineAutocomplete => jbool(ov.labs_inline_ghost)
         ConfigKey.SearchFallbacks => std.json.encode<Vec<str>>(OverrideStore.fallback_keys(ov))
-        ConfigKey.SummonHotkey => jstr(cfg_summon_slug(ov.summon_hotkey))
+        ConfigKey.SummonHotkey => jstr(cfg_summon_slug(ov.summon_hotkey, snap.platform))
         ConfigKey.CmdTabSwitcher => jbool(ov.cmd_tab_switcher)
         ConfigKey.HyperkeyEnabled => jbool(ov.hyperkey.enabled)
         ConfigKey.HyperkeyKey => jstr(ov.hyperkey.key.slug())
@@ -411,8 +419,10 @@ priv fn config_value_json(id: ConfigKey, snap: ConfigSnapshot) -> str {
         ConfigKey.OpenCodeUrl => jstr(if ov.opencode_url == OPENCODE_DEFAULT_URL { "" } else { ov.opencode_url.clone() })
         ConfigKey.OpenCodeAiModel => jstr(ov.ai_model)
         ConfigKey.OpenCodePasswordSet => jbool(snap.oc_password_set)
+        ConfigKey.GifProvider => jstr(snap.gif_provider.slug())
+        ConfigKey.GifKlipyKey => jstr(if snap.gif_klipy_key_set { "set" } else { "unset" })
+        ConfigKey.GifGiphyKey => jstr(if snap.gif_giphy_key_set { "set" } else { "unset" })
         ConfigKey.LabsExpandMotion => jstr(if ov.labs_expand_spring { "spring" } else { "instant" })
-        ConfigKey.LabsGifMode => jbool(ov.labs_gif_mode)
     }
 }
 
@@ -421,7 +431,7 @@ priv fn config_default_json(id: ConfigKey, platform: Platform) -> str {
         ConfigKey.LaunchAtLogin | ConfigKey.MenuBarIcon | ConfigKey.DockIcon | ConfigKey.AsciiKeyboard
             | ConfigKey.ScreenSharePrivate | ConfigKey.AppIconThread | ConfigKey.CmdTabSwitcher
             | ConfigKey.HyperkeyEnabled | ConfigKey.HyperkeyShift | ConfigKey.HotkeyToggleVisibility | ConfigKey.OpenCodePasswordSet
-            | ConfigKey.ClipFileText | ConfigKey.ClipCliAccess | ConfigKey.WindowPortraitTiles | ConfigKey.LabsGifMode => "false"
+            | ConfigKey.ClipFileText | ConfigKey.ClipCliAccess | ConfigKey.WindowPortraitTiles => "false"
         ConfigKey.AutoUpdates | ConfigKey.SearchFiles | ConfigKey.SearchClipboard
             | ConfigKey.WindowDisplayWrap | ConfigKey.WindowDisplayScale
             | ConfigKey.SearchHideRowTypes | ConfigKey.SearchInlineAutocomplete
@@ -466,6 +476,8 @@ priv fn config_default_json(id: ConfigKey, platform: Platform) -> str {
         ConfigKey.ClipIgnoredApps => std.json.encode<Vec<str>>(cfg_default_ignored_apps())
         ConfigKey.SearchFileIncludeFolders | ConfigKey.SearchFileIgnorePatterns | ConfigKey.SearchAppFolders | ConfigKey.ClipIgnoredPatterns | ConfigKey.ExtensionsDisabled | ConfigKey.ExtensionsMenuBar => "[]"
         ConfigKey.OpenCodeUrl | ConfigKey.OpenCodeAiModel | ConfigKey.NotesFolder => "\"\""
+        ConfigKey.GifProvider => "\"off\""
+        ConfigKey.GifKlipyKey | ConfigKey.GifGiphyKey => "\"unset\""
         ConfigKey.LabsExpandMotion => "\"instant\""
     }
 }

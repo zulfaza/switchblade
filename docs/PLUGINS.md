@@ -236,6 +236,30 @@ These calls are additions to `plugin_abi = 1`: a plugin that does not use them n
 rejects a manifest with an unknown capability only in `ext validate` and `ext install`, and it answers an unknown call
 with an error.
 
+### Detail panes and metadata
+
+`detail` on a list item, and the body of `plugin.detail`, are Markdown: headings, bold, italic, inline
+and fenced code, lists, quotes, rules, `[label](url)` and bare links. Put facts in `metadata` instead of
+a bullet list. Rows appear under the body in a split pane, or beside it in a full `Detail` view.
+
+```blood
+plugin.item(story.id, story.title,
+    subtitle: "example.com",
+    accessory: "744",
+    accessory_icon: "bubble.left",
+    metadata: [
+        plugin.meta("Author", story.author, icon: "person.crop.circle.fill"),
+        plugin.meta_link("Discussion", "", story.url),   // empty text shows the URL without its scheme
+        plugin.meta_sep(),
+        plugin.meta_tags("Topics", ["wasm", "macos"]),
+    ])
+```
+
+- The pane already shows the item's title, so skip a leading `# title` (a repeated one is dropped).
+- Links are clickable only for `http://` and `https://` URLs whose scheme `open` lists. Others read as text.
+- The host keeps 32 rows and 12 tags per row, and shortens long titles, values and tags.
+- Rebuild a plugin to use the new rows. Plugins built earlier keep working as they are.
+
 ## Sandbox & ABI (`plugin_abi = 1`)
 
 - **Isolation:** bounded linear memory (16–64 MiB), separate per-event and per-view fuel budgets,

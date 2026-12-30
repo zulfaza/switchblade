@@ -138,6 +138,55 @@ priv fn hotkey_resolve_special(key_ascii: u32, mac_keycode: u32) -> Option<Speci
     .None
 }
 
+priv const KEYCODE_RETURN: u32 = 36
+priv const KEYCODE_KEYPAD_ENTER: u32 = 76
+priv const KEYCODE_F12: u32 = 111
+
+/// True when `platform` reserves `(mac_keycode, mods)` at the OS hotkey layer.
+/// Windows reserves bare F12 (`VK_F12` with no modifiers) for the debugger at all times.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_os_reserved(platform: Platform, mac_keycode: u32, mods: u32) -> bool {
+    platform.is_windows() && mac_keycode == KEYCODE_F12 && (mods & (MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL)) == 0
+}
+
+/// Canonicalize `mac_keycode` for OS hotkey registration and conflict checks on `platform`.
+/// Windows `RegisterHotKey` maps both main Return (36) and keypad Enter (76) to `VK_RETURN`
+/// with no extended-key flag; macOS and Linux keep them distinct.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_platform_keycode(platform: Platform, mac_keycode: u32) -> u32 {
+    if platform.is_windows() && mac_keycode == KEYCODE_KEYPAD_ENTER { KEYCODE_RETURN } else { mac_keycode }
+}
+
+/// True when two chords register as the same global shortcut on `platform`.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_chords_match(platform: Platform, a_kc: u32, a_mods: u32, b_kc: u32, b_mods: u32) -> bool {
+    a_mods == b_mods && hotkey_platform_keycode(platform, a_kc) == hotkey_platform_keycode(platform, b_kc)
+}
+
+/// Platform-aware `hotkey_chord`: rejects OS-reserved chords (bare F12 on Windows) and
+/// canonicalizes keycodes that share one OS registration (keypad Enter -> Return on Windows).
+priv fn hotkey_chord_for(platform: Platform, mods_raw: u32, key_ascii: u32, mac_keycode: u32) -> HotkeyChord {
+    match hotkey_chord(mods_raw, key_ascii, mac_keycode) {
+        HotkeyChord.Bind { mac_keycode: kc, mods, label } => {
+            let canon_kc = hotkey_platform_keycode(platform, kc)
+            if hotkey_os_reserved(platform, canon_kc, mods) {
+                HotkeyChord.Reserved { label }
+            } else {
+                HotkeyChord.Bind { mac_keycode: canon_kc, mods, label }
+            }
+        }
+        HotkeyChord.Warn { mac_keycode: kc, mods, label } => {
+            let canon_kc = hotkey_platform_keycode(platform, kc)
+            if hotkey_os_reserved(platform, canon_kc, mods) {
+                HotkeyChord.Reserved { label }
+            } else {
+                HotkeyChord.Warn { mac_keycode: canon_kc, mods, label }
+            }
+        }
+        other => other
+    }
+}
+
 /// True when `mac_keycode` is an F1-F20 Carbon virtual keycode, the only key a bare (modifier-free) chord may bind.
 @budget(max_heap_allocs: 0)
 priv fn hotkey_keycode_allows_bare(mac_keycode: u32) -> bool {

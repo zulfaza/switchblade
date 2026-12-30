@@ -376,8 +376,8 @@ test "physical Hyper with either Shift setting records, releases, cancels and tr
                     assert st.overrides.hyperkey.key == source && st.overrides.hyperkey.shift == shift
                     assert st.overrides.hotkeys.len() == 1 && st.overrides.hotkeys[0].key == "cmd:clipboard"
                     assert st.overrides.hotkeys[0].label == "${stored_caps}O" && st.overrides.hotkeys[0].mods == mods
-                    assert OverrideStore.find_hotkey_key(st.overrides, 31, mods) is .Some(k) && k == "cmd:clipboard"
-                    assert OverrideStore.find_hotkey_key(st.overrides, 9, MOD_CMD | MOD_SHIFT) is .None
+                    assert OverrideStore.find_hotkey_key(st.overrides, st.platform, 31, mods) is .Some(k) && k == "cmd:clipboard"
+                    assert OverrideStore.find_hotkey_key(st.overrides, st.platform, 9, MOD_CMD | MOD_SHIFT) is .None
                     st.visible = false
                     app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 11, mods: 0, a: HOTKEY_CUSTOM_BASE.to_i32(), b: 0, t_ns: 50 }, 50)
                     assert st.visible && st.mode is ViewMode.Clipboard
@@ -494,7 +494,7 @@ test "soft-reserved Cmd chords warn first, confirm on repeat press, Return, or B
             assert st.overlay.actions.rec.pending_warn()
             rec_key(mut st, mut vs, host, 'p', 35, MOD_CMD, 43)
             assert !st.overlay.actions.open && !st.overlay.actions.rec.suspended
-            assert OverrideStore.find_hotkey_key(st.overrides, 35, MOD_CMD) is .Some(k) && k == "cmd:windows"
+            assert OverrideStore.find_hotkey_key(st.overrides, st.platform, 35, MOD_CMD) is .Some(k) && k == "cmd:windows"
 
             // Return confirms a soft-reserved chord; if another item owns it, it asks to Replace instead of stealing.
             app_open_hotkey_recorder(mut st, host, "cmd:clipboard", "Clipboard")
@@ -509,7 +509,7 @@ test "soft-reserved Cmd chords warn first, confirm on repeat press, Return, or B
             let bind_r = rec_hint_rect(vs, "Bind")
             app_handle_mouse_down(mut st, mut vs, host, bind_r.x + bind_r.w * 0.5, bind_r.y + bind_r.h * 0.5, 0, 53)
             assert !st.overlay.actions.open
-            assert OverrideStore.find_hotkey_key(st.overrides, 15, MOD_CMD) is .Some(kr) && kr == "cmd:clipboard"
+            assert OverrideStore.find_hotkey_key(st.overrides, st.platform, 15, MOD_CMD) is .Some(kr) && kr == "cmd:clipboard"
 
             // Hard-blocked ⌘Q clears a pending warning and never binds even on repeat press.
             app_open_hotkey_recorder(mut st, host, "cmd:emoji", "Emoji")
@@ -523,6 +523,85 @@ test "soft-reserved Cmd chords warn first, confirm on repeat press, Return, or B
             st.platform = Platform.Windows
             rec_key(mut st, mut vs, host, 'p', 35, MOD_CMD, 70)
             assert st.overlay.actions.rec.note == "Ctrl+P is used by many apps — press again or ↵"
+        }
+    }
+}
+
+test "hotkey recorder ignores MOD_REPEAT so holding a chord or Return cannot confirm warnings or conflicts (#722)" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let platforms: Vec<Platform> = [Platform.Windows, Platform.MacOS, Platform.Linux]
+            for plat in platforms {
+                let vs = LauncherViewState.new()
+                let st = rec_launcher()
+                st.platform = plat
+                st.catalog.cmds = builtin_commands_for(plat)
+                st.panel.active_summon_hotkey = SummonHotkey.OptSpace
+                st.panel.active_hotkey_registered = true
+
+                // Holding Ctrl+P / ⌘P through auto-repeats keeps the warning pending; Esc leaves Emoji unbound.
+                app_open_hotkey_recorder(mut st, host, "cmd:emoji", "Emoji")
+                rec_key(mut st, mut vs, host, KEY_RETURN.to_i32(), 36, MOD_REPEAT, 5)
+                assert st.overlay.actions.recording()
+                rec_mods(mut st, mut vs, host, MOD_CMD, 9)
+                rec_key(mut st, mut vs, host, 'p', 35, MOD_CMD, 10)
+                assert st.overlay.actions.recording() && st.overlay.actions.rec.pending_warn()
+                let warn_note = st.overlay.actions.rec.note.clone()
+                if plat.is_windows() {
+                    assert warn_note == "Ctrl+P is used by many apps — press again or ↵"
+                }
+                for i: u64 in 0..3 {
+                    rec_key(mut st, mut vs, host, 'p', 35, MOD_CMD | MOD_REPEAT, 11 + i)
+                }
+                rec_key(mut st, mut vs, host, KEY_RETURN.to_i32(), 36, MOD_REPEAT, 15)
+                assert st.overlay.actions.recording() && st.overlay.actions.rec.pending_warn()
+                assert st.overlay.actions.rec.note == warn_note
+                assert OverrideStore.get_hotkey(st.overrides, "cmd:emoji") is .None
+                rec_mods(mut st, mut vs, host, 0, 16)
+                rec_key(mut st, mut vs, host, KEY_ESCAPE.to_i32(), 53, 0, 17)
+                assert !st.overlay.actions.recording() && OverrideStore.get_hotkey(st.overrides, "cmd:emoji") is .None
+
+                // Releasing P and pressing it again with Ctrl/⌘ still held confirms and saves.
+                app_open_hotkey_recorder(mut st, host, "cmd:emoji", "Emoji")
+                rec_mods(mut st, mut vs, host, MOD_CMD, 20)
+                rec_key(mut st, mut vs, host, 'p', 35, MOD_CMD, 21)
+                rec_key(mut st, mut vs, host, 'p', 35, MOD_CMD | MOD_REPEAT, 22)
+                rec_key(mut st, mut vs, host, 'p', 35, MOD_CMD | MOD_REPEAT, 23)
+                assert st.overlay.actions.recording() && st.overlay.actions.rec.pending_warn()
+                rec_key(mut st, mut vs, host, 'p', 35, MOD_CMD, 24)
+                assert !st.overlay.actions.open && !st.overlay.actions.rec.suspended
+                assert OverrideStore.find_hotkey_key(st.overrides, plat, 35, MOD_CMD) is .Some(k) && k == "cmd:emoji"
+
+                // Holding Return past a warning into a conflict prompt must not auto-confirm Replace.
+                app_open_hotkey_recorder(mut st, host, "cmd:clipboard", "Clipboard")
+                rec_key(mut st, mut vs, host, 'p', 35, MOD_CMD, 30)
+                assert st.overlay.actions.rec.pending_warn()
+                rec_key(mut st, mut vs, host, KEY_RETURN.to_i32(), 36, 0, 31)
+                assert st.overlay.actions.recording() && !st.overlay.actions.rec.pending_warn()
+                assert st.overlay.actions.rec.confirm_label() == "Replace"
+                rec_key(mut st, mut vs, host, KEY_RETURN.to_i32(), 36, MOD_REPEAT, 32)
+                assert st.overlay.actions.recording() && st.overlay.actions.rec.confirm_label() == "Replace"
+                assert OverrideStore.find_hotkey_key(st.overrides, plat, 35, MOD_CMD) is .Some(ke) && ke == "cmd:emoji"
+                assert OverrideStore.get_hotkey(st.overrides, "cmd:clipboard") is .None
+                rec_key(mut st, mut vs, host, KEY_RETURN.to_i32(), 36, 0, 33)
+                assert !st.overlay.actions.open
+                assert OverrideStore.find_hotkey_key(st.overrides, plat, 35, MOD_CMD) is .Some(kc) && kc == "cmd:clipboard"
+                assert OverrideStore.get_hotkey(st.overrides, "cmd:emoji") is .None
+
+                // Summon hotkey recorder also ignores MOD_REPEAT on soft-reserved warnings.
+                if !plat.is_linux() {
+                    let prev_summon = st.overrides.summon_hotkey
+                    app_open_summon_hotkey_recorder(mut st, host)
+                    rec_key(mut st, mut vs, host, 'r', 15, MOD_CMD, 40)
+                    rec_key(mut st, mut vs, host, 'r', 15, MOD_CMD | MOD_REPEAT, 41)
+                    assert st.overlay.actions.recording() && st.overlay.actions.rec.pending_warn()
+                    assert st.overrides.summon_hotkey == prev_summon
+                    rec_key(mut st, mut vs, host, 'r', 15, MOD_CMD, 42)
+                    assert !st.overlay.actions.open
+                    assert st.overrides.summon_hotkey == summon_hotkey_from_chord_key(15, MOD_CMD, 'r')
+                }
+            }
         }
     }
 }

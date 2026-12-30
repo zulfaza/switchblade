@@ -430,3 +430,87 @@ test "disabled and uninstalled plugin widget slots stay hidden without shifting 
         }
     }
 }
+
+test "Now Playing card elapsed time advances on redraw without rebuilding the strip and stays idle when paused or hidden" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, false)
+            st.headless = false
+            st.visible = true
+            st.rt.pin_dev = true
+            st.clipboard.recording = false
+            st.live.widgets_cfg = WidgetConfig.from_slug_list("now_playing")
+            st.live.np = NowPlayingState.parse_tsv("NOW\tplaying\tmpv\torg.mpris.MediaPlayer2.mpv\tA\t\t\t30000\t180000\t\t1000\n", 1000)
+            app_sync_live_widgets(mut st, 1000)
+            assert st.live.root_widgets.len() == 1
+            assert widget_live_trail(st.live.root_widgets[0], 1000) == "0:30 / 3:00"
+            assert widget_live_trail(st.live.root_widgets[0], 1010) == "0:40 / 3:00"
+
+            let vs = LauncherViewState.new()
+            provide { TextMeasure.Fixed } {
+                view_emit_widget_strip(mut vs, st.live.root_widgets, .None, GlassConfig {}, WidgetStripOptions {}, 1000, vt_full())
+            }
+            assert vt_find_run(vs, "0:30 / 3:00") is .Some
+
+            // Ten seconds later, without rebuilding root_widgets, the 1 Hz tick dirties and redraws 0:40 / 3:00.
+            st.live.last_clock_s = 1000
+            st.live.widget_checked_s = 1000
+            st.dirty = false
+            assert app_base_wait_ms(st, false, false, 1000, 1_000_000_000) <= 1004
+            app_tick_clocks(mut st, host, 1010, 11_000_000_000)
+            assert st.dirty
+            let vs2 = LauncherViewState.new()
+            provide { TextMeasure.Fixed } {
+                view_emit_widget_strip(mut vs2, st.live.root_widgets, .None, GlassConfig {}, WidgetStripOptions {}, 1010, vt_full())
+            }
+            assert vt_find_run(vs2, "0:40 / 3:00") is .Some
+            assert vt_find_run(vs2, "0:30 / 3:00") is .None
+
+            // At 2x playback, the same ten-second redraw advances to 0:50 / 2:00 without a rebuild.
+            st.live.np = NowPlayingState.parse_tsv("NOW\tplaying\tmpv\torg.mpris.MediaPlayer2.mpv\tA\t\t\t30000\t120000\t\t2000\n", 1000)
+            app_sync_live_widgets(mut st, 1000)
+            let vs3 = LauncherViewState.new()
+            provide { TextMeasure.Fixed } {
+                view_emit_widget_strip(mut vs3, st.live.root_widgets, .None, GlassConfig {}, WidgetStripOptions {}, 1010, vt_full())
+            }
+            assert vt_find_run(vs3, "0:50 / 2:00") is .Some
+
+            // Hidden panel stays idle while playing.
+            st.visible = false
+            st.dirty = false
+            st.live.last_clock_s = 1010
+            assert app_base_wait_ms(st, false, false, 1010, 11_000_000_000) == 60000
+            app_tick_clocks(mut st, host, 1011, 12_000_000_000)
+            assert !st.dirty
+
+            // Paused snapshot holds 0:30 / 3:00 and does not wake or dirty at 1 Hz.
+            st.visible = true
+            st.live.np = NowPlayingState.parse_tsv("NOW\tpaused\tmpv\torg.mpris.MediaPlayer2.mpv\tA\t\t\t30000\t180000\t\t1000\n", 1000)
+            app_sync_live_widgets(mut st, 1000)
+            st.dirty = false
+            st.live.last_clock_s = 1000
+            assert app_base_wait_ms(st, false, false, 1000, 1_000_000_000) == 60000
+            app_tick_clocks(mut st, host, 1010, 11_000_000_000)
+            assert !st.dirty
+            assert widget_live_trail(st.live.root_widgets[0], 1010) == "0:30 / 3:00"
+            let vs4 = LauncherViewState.new()
+            provide { TextMeasure.Fixed } {
+                view_emit_widget_strip(mut vs4, st.live.root_widgets, .None, GlassConfig {}, WidgetStripOptions {}, 1010, vt_full())
+            }
+            assert vt_find_run(vs4, "0:30 / 3:00") is .Some
+
+            // Playing track does not wake the 1 Hz clock when Now Playing is not shown in the strip.
+            st.live.np = NowPlayingState.demo(1000)
+            st.live.widgets_cfg = WidgetConfig.from_slug_list("weather")
+            st.weather = WeatherState.demo()
+            app_sync_live_widgets(mut st, 1000)
+            assert st.live.root_widgets.len() == 1
+            st.dirty = false
+            st.live.last_clock_s = 1000
+            assert app_base_wait_ms(st, false, false, 1000, 1_000_000_000) == 60000
+            app_tick_clocks(mut st, host, 1001, 2_000_000_000)
+            assert !st.dirty
+        }
+    }
+}

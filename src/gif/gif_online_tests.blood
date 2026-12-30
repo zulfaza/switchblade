@@ -1,0 +1,400 @@
+/// Regression tests for online GIF search (KLIPY/GIPHY), secret redaction, bounded disk cache,
+/// debounced async HTTP lifecycle, `All | Library | Online` filtering, and Save to Library.
+/// Uses `Http.Sim`, synthetic JSON, and synthetic GIF89a bytes only — never touches the network.
+namespace switchblade
+
+priv const GIF_TEST_KEY: str = "test-key-placeholder"
+priv const GIF_TEST_KEY_2: str = "test-key-placeholder-2"
+
+priv fn gif_test_bytes_resp(req_id: u64, status: u16, data: Vec<u8>) -> HttpEvent {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    if data.len() > 0 { b.push_bytes(data.view_of()) }
+    HttpEvent { kind: HttpEventKind.Response, status, req_id, body: b }
+}
+
+priv fn gif_test_klipy_json() -> str {
+    let s = "{\"result\":true,\"data\":{\"data\":["
+    s.push("{\"id\":101,\"type\":\"ad\",\"title\":\"Sponsored\",\"file\":{\"sm\":{\"gif\":{\"url\":\"https://static.klipy.com/ad.gif\",\"width\":200,\"height\":200,\"size\":1000}}}},")
+    s.push("{\"id\":202,\"type\":\"gif\",\"slug\":\"happy-cat\",\"title\":\"Happy Cat\",\"tags\":[\"cat\",\"joy\"],\"file\":{")
+    s.push("\"hd\":{\"gif\":{\"url\":\"https://static.klipy.com/hd.gif\",\"width\":600,\"height\":400,\"size\":5000000}},")
+    s.push("\"md\":{\"gif\":{\"url\":\"https://static.klipy.com/md.gif\",\"width\":400,\"height\":266,\"size\":1200000}},")
+    s.push("\"sm\":{\"gif\":{\"url\":\"https://static.klipy.com/sm.gif\",\"width\":220,\"height\":146,\"size\":180000}}")
+    s.push("}},")
+    s.push("{\"id\":303,\"type\":\"gif\",\"slug\":\"big-md\",\"title\":\"Big Medium\",\"file\":{")
+    s.push("\"md\":{\"gif\":{\"url\":\"https://static.klipy.com/big-md.gif\",\"width\":480,\"height\":360,\"size\":3500000}},")
+    s.push("\"sm\":{\"gif\":{\"url\":\"https://static.klipy.com/big-sm.gif\",\"width\":220,\"height\":165,\"size\":250000}}")
+    s.push("}},")
+    s.push("{\"id\":404,\"type\":\"gif\",\"title\":\"Insecure\",\"file\":{\"sm\":{\"gif\":{\"url\":\"http://static.klipy.com/bad.gif\",\"width\":200,\"height\":200,\"size\":1000}}}},")
+    s.push("{\"id\":505,\"type\":\"gif\",\"title\":\"Huge Dim\",\"file\":{\"sm\":{\"gif\":{\"url\":\"https://static.klipy.com/huge.gif\",\"width\":9999,\"height\":200,\"size\":1000}}}}")
+    s.push("],\"current_page\":1,\"per_page\":24,\"has_next\":false}}")
+    s
+}
+
+priv fn gif_test_giphy_json() -> str {
+    let s = "{\"data\":["
+    s.push("{\"type\":\"ad\",\"id\":\"ad1\",\"title\":\"Ad\",\"images\":{\"fixed_width\":{\"url\":\"https://media0.giphy.com/ad.gif\",\"width\":\"200\",\"height\":\"200\",\"size\":\"1000\"}}},")
+    s.push("{\"type\":\"gif\",\"id\":\"abc123\",\"url\":\"https://giphy.com/gifs/ship-it-abc123\",\"title\":\"Ship It\",\"images\":{")
+    s.push("\"fixed_width\":{\"url\":\"https://media1.giphy.com/media/abc123/200w.gif\",\"width\":\"200\",\"height\":\"150\",\"size\":\"45000\"},")
+    s.push("\"downsized\":{\"url\":\"https://media1.giphy.com/media/abc123/giphy-downsized.gif\",\"width\":\"400\",\"height\":\"300\",\"size\":\"950000\"},")
+    s.push("\"original\":{\"url\":\"https://media1.giphy.com/media/abc123/giphy.gif\",\"width\":\"800\",\"height\":\"600\",\"size\":\"6000000\"}")
+    s.push("}},")
+    s.push("{\"type\":\"gif\",\"id\":\"bad1\",\"url\":\"http://giphy.com/bad\",\"title\":\"Bad URL\",\"images\":{")
+    s.push("\"fixed_width\":{\"url\":\"https://user:pass@media1.giphy.com/x.gif\",\"width\":\"200\",\"height\":\"200\",\"size\":\"100\"}")
+    s.push("}},")
+    s.push("{\"type\":\"gif\",\"id\":\"ctrl1\",\"title\":\"Ctrl\",\"images\":{")
+    s.push("\"fixed_width\":{\"url\":\"https://media1.giphy.com/a\\nb.gif\",\"width\":\"200\",\"height\":\"200\",\"size\":\"100\"}")
+    s.push("}}")
+    s.push("],\"meta\":{\"status\":200,\"msg\":\"OK\"}}")
+    s
+}
+
+test "online GIF API specs pin HTTPS provider origins, disable redirects, and omit ad params" {
+    assert gif_online_api_spec(GifProvider.Off, GIF_TEST_KEY, "cat") is .None
+    assert gif_online_api_spec(GifProvider.Klipy, "", "cat") is .None
+    assert gif_online_api_spec(GifProvider.Klipy, "bad key", "cat") is .None
+    assert gif_online_api_spec(GifProvider.Giphy, "bad\nkey", "cat") is .None
+
+    let ks = gif_online_api_spec(GifProvider.Klipy, GIF_TEST_KEY, "happy cat") ?? return ()
+    assert ks.url == "https://api.klipy.com/api/v1/test-key-placeholder/gifs/search?q=happy%20cat&page=1&per_page=24&content_filter=medium&format_filter=gif"
+    assert (ks.flags & HTTP_NO_REDIRECT) != 0 && (ks.flags & HTTP_PUBLIC_ONLY) != 0
+    assert !ks.url.contains("ad-min") && !ks.url.contains("customer_id")
+
+    let kt = gif_online_api_spec(GifProvider.Klipy, GIF_TEST_KEY, "   ") ?? return ()
+    assert kt.url == "https://api.klipy.com/api/v1/test-key-placeholder/gifs/trending?page=1&per_page=24&content_filter=medium&format_filter=gif"
+
+    let gs = gif_online_api_spec(GifProvider.Giphy, GIF_TEST_KEY, "ship it") ?? return ()
+    assert gs.url == "https://api.giphy.com/v1/gifs/search?api_key=test-key-placeholder&q=ship%20it&limit=24&offset=0&rating=pg-13"
+    assert (gs.flags & HTTP_NO_REDIRECT) != 0 && (gs.flags & HTTP_PUBLIC_ONLY) != 0
+
+    let gt = gif_online_api_spec(GifProvider.Giphy, GIF_TEST_KEY, "") ?? return ()
+    assert gt.url == "https://api.giphy.com/v1/gifs/trending?api_key=test-key-placeholder&limit=24&offset=0&rating=pg-13"
+
+    // GIPHY caps q at 50 characters; keys with `/` are percent-encoded so they cannot alter the host/path.
+    let long_q = std.text.repeat("a", 80)
+    let gl = gif_online_api_spec(GifProvider.Giphy, GIF_TEST_KEY, long_q) ?? return ()
+    let want_q = std.text.repeat("a", 50)
+    assert gl.url.contains("q=$want_q&")
+    let ke = gif_online_api_spec(GifProvider.Klipy, "k/1?x=2", "cat") ?? return ()
+    assert ke.url.starts_with("https://api.klipy.com/api/v1/k%2F1%3Fx%3D2/gifs/search?")
+    assert gif_url_host_is(ke.url, "api.klipy.com")
+
+    assert gif_online_media_spec("http://static.klipy.com/a.gif", false) is .None
+    assert gif_online_media_spec("https://localhost/a.gif", false) is .None
+    assert gif_online_media_spec("https://static.klipy.com/a.gif", true) is .Some
+}
+
+test "KLIPY and GIPHY parsers skip ads, reject unsafe URLs, and pick small preview + <=2 MiB full" {
+    let .Ok(k_items) = gif_parse_klipy_response(gif_test_klipy_json()) else { assert false; return () }
+    assert k_items.len() == 2
+    assert k_items[0].remote_id == "202" && k_items[0].name == "Happy Cat" && k_items[0].tags == "cat joy"
+    assert k_items[0].preview_url == "https://static.klipy.com/sm.gif"
+    assert k_items[0].full_url == "https://static.klipy.com/md.gif"
+    assert k_items[0].page_url == "https://klipy.com/gifs/happy-cat"
+    assert k_items[0].width == 220 && k_items[0].height == 146 && k_items[0].is_online()
+    // When md exceeds 2 MiB, fall back to sm (<= 2 MiB) for inline chat embeds.
+    assert k_items[1].remote_id == "303" && k_items[1].full_url == "https://static.klipy.com/big-sm.gif"
+    assert gif_parse_klipy_response("{\"result\":false}") is .Err
+    assert gif_parse_klipy_response("{bad") is .Err
+
+    let .Ok(g_items) = gif_parse_giphy_response(gif_test_giphy_json()) else { assert false; return () }
+    assert g_items.len() == 1
+    assert g_items[0].remote_id == "abc123" && g_items[0].name == "Ship It"
+    assert g_items[0].preview_url == "https://media1.giphy.com/media/abc123/200w.gif"
+    assert g_items[0].full_url == "https://media1.giphy.com/media/abc123/giphy-downsized.gif"
+    assert g_items[0].page_url == "https://giphy.com/gifs/ship-it-abc123"
+    assert g_items[0].width == 200 && g_items[0].height == 150
+    assert gif_parse_giphy_response("{\"data\":[],\"meta\":{\"status\":403}}") is .Err
+}
+
+test "gif.tsv config and ctl config redact API keys as set/unset and never leak secrets" {
+    let cfg = gif_config_parse("provider\tklipy\nklipy_key\t$GIF_TEST_KEY\ngiphy_key\tbad key\nmax_kb\t1024\n")
+    assert cfg.provider is GifProvider.Klipy && cfg.klipy_key == GIF_TEST_KEY && cfg.giphy_key == ""
+    assert cfg.online_ready() && cfg.max_bytes == 1024 * 1024
+    let back = gif_config_parse(gif_config_encode(cfg))
+    assert back == cfg
+
+    let redacted = gif_redact_secrets("failed https://api.klipy.com/api/v1/$GIF_TEST_KEY/gifs/search", cfg)
+    assert !redacted.contains(GIF_TEST_KEY) && redacted.contains("[redacted]")
+    assert !gif_online_http_error(GifProvider.Klipy, 401).contains(GIF_TEST_KEY)
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Gif, true)
+        let r_set = ctl_config_dispatch_live(mut st, host, ControlOp.ConfigSet, json_parse("{\"key\":\"gif.klipy_key\",\"value\":\"$GIF_TEST_KEY\"}") ?? std.json.Value.Null, 10)
+        assert !r_set.contains(GIF_TEST_KEY) && r_set.contains("\"value\":\"set\"") && r_set.contains("\"previous\":\"unset\"") && r_set.contains("\"changed\":true")
+
+        // Replacing an existing key still reports changed:true without revealing either secret.
+        let r_rot = ctl_config_dispatch_live(mut st, host, ControlOp.ConfigSet, json_parse("{\"key\":\"gif.klipy_key\",\"value\":\"$GIF_TEST_KEY_2\"}") ?? std.json.Value.Null, 20)
+        assert !r_rot.contains(GIF_TEST_KEY) && !r_rot.contains(GIF_TEST_KEY_2) && r_rot.contains("\"changed\":true")
+
+        let r_get = ctl_config_dispatch_live(mut st, host, ControlOp.ConfigGet, json_parse("{\"key\":\"gif.klipy_key\"}") ?? std.json.Value.Null, 30)
+        assert !r_get.contains(GIF_TEST_KEY_2) && r_get.contains("\"value\":\"set\"")
+
+        let r_list = ctl_config_dispatch_live(mut st, host, ControlOp.ConfigList, std.json.Value.Null, 40)
+        assert !r_list.contains(GIF_TEST_KEY_2) && !r_list.contains("labs.gif_mode")
+
+        let r_bad = ctl_config_dispatch_live(mut st, host, ControlOp.ConfigSet, json_parse("{\"key\":\"gif.giphy_key\",\"value\":\"secret with space\"}") ?? std.json.Value.Null, 50)
+        assert !r_bad.contains("secret with space") && r_bad.contains("\"ok\":false")
+
+        let r_prov = ctl_config_dispatch_live(mut st, host, ControlOp.ConfigSet, json_parse("{\"key\":\"gif.provider\",\"value\":\"klipy\"}") ?? std.json.Value.Null, 60)
+        assert r_prov.contains("\"value\":\"klipy\"") && st.live.gif.config.online_ready()
+
+        // UI snapshot elements never include the API key.
+        let els: Vec<UiElement> = []
+        ui_emit_gif_tiles(st, ui.Rect.new(0.0, LIST_TOP, PANEL_W, LIST_BOTTOM - LIST_TOP), .None, mut els)
+        for el in els {
+            assert !el.label.contains(GIF_TEST_KEY_2) && !el.subtitle.contains(GIF_TEST_KEY_2) && !el.value.contains(GIF_TEST_KEY_2)
+        }
+
+        let r_rst = ctl_config_dispatch_live(mut st, host, ControlOp.ConfigReset, json_parse("{\"key\":\"gif.klipy_key\"}") ?? std.json.Value.Null, 70)
+        assert r_rst.contains("\"value\":\"unset\"") && !st.live.gif.config.online_ready()
+    }
+}
+
+test "GIF disk cache validates magic bytes, uses safe hex keys, sets 0700/0600, and evicts LRU" {
+    provide { std.sys.Host } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-cache-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let dir = "$tmp/gifs"
+
+        let key = gif_cache_key("https://static.klipy.com/../../etc/passwd?x=1")
+        assert key.len() == 64 && !key.contains("/") && !key.contains(".")
+        assert GIF_CACHE_MAX_BYTES == 100 * 1024 * 1024 && GIF_CACHE_MAX_FILES == 1000
+
+        // Non-GIF bytes and zero-dimension headers are refused before writing.
+        let not_gif = std.bytes.of_str("not a gif at all!!")
+        assert gif_cache_write_in(dir, "https://static.klipy.com/bad.gif", not_gif.view_of(), 1_000_000, 10) is .None
+        let zero_gif: [u8; 10] = ['G', 'I', 'F', '8', '9', 'a', 0, 0, 2, 0]
+        assert gif_cache_write_in(dir, "https://static.klipy.com/zero.gif", zero_gif, 1_000_000, 10) is .None
+
+        let sample = gif_make_single_frame(true)
+        let sz = sample.len()
+        let u1 = "https://static.klipy.com/1.gif"
+        let u2 = "https://static.klipy.com/2.gif"
+        let u3 = "https://static.klipy.com/3.gif"
+        let p1 = gif_cache_write_in(dir, u1, sample.view_of(), sz * 2, 10) ?? return ()
+        let p2 = gif_cache_write_in(dir, u2, sample.view_of(), sz * 2, 10) ?? return ()
+
+        if !std.os.windows() {
+            let dm = std.sys.Fs.lstat(dir)?
+            let fm = std.sys.Fs.lstat(p1)?
+            if dm.mode != 0 { assert (dm.mode & 511) == 448 }
+            if fm.mode != 0 { assert (fm.mode & 511) == 384 }
+        }
+
+        // Make u1 older than u2, then touch u1 via lookup so u2 becomes the LRU victim when u3 arrives.
+        std.sys.Fs.set_times_nofollow(p1, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+        std.sys.Fs.set_times_nofollow(p2, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 2_000_000_000 } })?
+        assert gif_cache_lookup_in(dir, u1) is .Some
+        let p3 = gif_cache_write_in(dir, u3, sample.view_of(), sz * 2, 10) ?? return ()
+        assert (try std.sys.Fs.lstat(p1)).is_ok()
+        assert !(try std.sys.Fs.lstat(p2)).is_ok()
+        assert (try std.sys.Fs.lstat(p3)).is_ok()
+
+        // File-count cap also evicts oldest.
+        std.sys.Fs.set_times_nofollow(p1, std.sys.FileTime.Omit, std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+        let p4 = gif_cache_write_in(dir, "https://static.klipy.com/4.gif", sample.view_of(), 1_000_000, 2) ?? return ()
+        assert !(try std.sys.Fs.lstat(p1)).is_ok()
+        assert (try std.sys.Fs.lstat(p4)).is_ok()
+    }
+}
+
+test "online GIF zero-network default, debounce, stale-seq cancel, filters, and preview cap" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-net-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        let lib = host_config_path(home, "gifs")
+        std.sys.Fs.make_dir_all(lib)?
+        std.sys.Fs.write("$lib/local-cat.gif", gif_make_single_frame(true))?
+
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Gif, false)
+        st.home = home.clone()
+        st.rt.user_home = tmp.clone()
+        st.visible = true
+        app_gif_tick(mut st)
+
+        // Unconfigured: zero network calls even with a query or on Online tab.
+        let t0: u64 = 10_000_000_000
+        app_gif_online_tick(mut st, host, t0)
+        st.query = "cat"
+        app_gif_on_query(mut st, host)
+        app_gif_online_tick(mut st, host, t0 + 1_000_000_000)
+        assert HttpSimControl.requests().len() == 0
+
+        // Unconfigured Online tab shows the setup empty state.
+        app_gif_set_filter(mut st, host, GifFilter.Online)
+        assert gif_empty_state(st.live.gif).headline == "Search GIFs online"
+        assert gif_empty_state(st.live.gif).hint_label == "Configure"
+
+        // Configure KLIPY; empty All with non-empty local library still makes zero network calls.
+        st.live.gif.config.provider = GifProvider.Klipy
+        st.live.gif.config.klipy_key = GIF_TEST_KEY
+        st.query = ""
+        app_gif_set_filter(mut st, host, GifFilter.All)
+        app_gif_on_query(mut st, host)
+        app_gif_online_tick(mut st, host, t0 + 2_000_000_000)
+        assert HttpSimControl.requests().len() == 0
+
+        // Video conversion URL never triggers online search.
+        st.query = "https://x.com/anomaly/status/1866000000000000000"
+        app_gif_on_query(mut st, host)
+        app_gif_online_tick(mut st, host, t0 + 3_000_000_000)
+        assert HttpSimControl.requests().len() == 0
+
+        // Typing "ca" debounces 220 ms; local match is already shown at 0 ms.
+        st.query = "ca"
+        app_gif_on_query(mut st, host)
+        assert st.live.gif.hits.len() == 1
+        let t1: u64 = t0 + 4_000_000_000
+        app_gif_online_tick(mut st, host, t1)
+        assert HttpSimControl.requests().len() == 0
+        assert gif_anim_wait_ms(st, 60_000, t1) == 220
+        app_gif_online_tick(mut st, host, t1 + 100_000_000)
+        assert HttpSimControl.requests().len() == 0
+
+        // After debounce, search fires; changing to "cat" cancels the stale request.
+        app_gif_online_tick(mut st, host, t1 + GIF_ONLINE_DEBOUNCE_NS)
+        let reqs1 = HttpSimControl.requests()
+        assert reqs1.len() == 1
+        let stale_id = reqs1[0].req_id
+
+        st.query = "cat"
+        app_gif_on_query(mut st, host)
+        let t2 = t1 + 300_000_000
+        app_gif_online_tick(mut st, host, t2)
+        assert sim_http_has_id(HttpSimControl.cancelled_ids(), stale_id)
+        app_gif_online_tick(mut st, host, t2 + GIF_ONLINE_DEBOUNCE_NS)
+        let reqs2 = HttpSimControl.requests()
+        assert reqs2.len() == 2
+        let cur_id = reqs2[1].req_id
+
+        // A late stale response is ignored.
+        HttpSimControl.push_event(sim_http_resp(stale_id, 200, gif_test_klipy_json(), 0), true)
+        app_http_on_ready(mut st, mut vs, host, t2 + 400_000_000)
+        assert st.live.gif.online.items.len() == 0
+
+        // Current response populates 2 online items after the 1 local item and starts preview downloads.
+        HttpSimControl.push_event(sim_http_resp(cur_id, 200, gif_test_klipy_json(), 0), false)
+        app_http_on_ready(mut st, mut vs, host, t2 + 500_000_000)
+        assert st.live.gif.hits.len() == 3 && st.live.gif.layout.tiles.len() == 3
+        assert st.live.gif.online.previews.len() == 2
+        assert gif_showing_online(st.live.gif)
+        let sel0 = GifState.selected_item(st.live.gif, 0) ?? return ()
+        assert gif_footer_label(sel0, st.live.gif).contains("via KLIPY")
+
+        // Filter pill: Library shows only local (1), Online shows only online (2), All shows 3.
+        app_gif_set_filter(mut st, host, GifFilter.Library)
+        assert st.live.gif.hits.len() == 1 && !gif_showing_online(st.live.gif)
+        app_gif_set_filter(mut st, host, GifFilter.Online)
+        assert st.live.gif.hits.len() == 2
+        let sr = gif_filter_seg_rect(GifFilter.All)
+        assert hit_test_gif_filter_pill(sr.x + 10.0, sr.y + 10.0) == .Some(GifFilter.All)
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, t2 + 600_000_000)
+        assert st.live.gif.filter is GifFilter.All && st.live.gif.hits.len() == 3
+
+        // Hiding the panel cancels in-flight preview downloads.
+        app_hide(mut st, host)
+        assert st.live.gif.online.previews.len() == 0
+
+        // Demo mode never triggers network or touches the disk cache.
+        let demo_home = resolve_store_home(tmp, "$tmp/demo-sb")
+        let demo = test_launcher(ViewMode.Gif, true)
+        demo.home = demo_home.clone()
+        demo.visible = true
+        demo.live.gif.config.provider = GifProvider.Klipy
+        demo.live.gif.config.klipy_key = GIF_TEST_KEY
+        demo.live.gif.filter = GifFilter.Online
+        app_gif_on_enter(mut demo)
+        let before_n = HttpSimControl.requests().len()
+        app_gif_online_tick(mut demo, host, t2 + 900_000_000)
+        assert HttpSimControl.requests().len() == before_n
+        assert !(try std.sys.Fs.lstat(gif_cache_dir(demo_home))).is_ok()
+    } }
+}
+
+test "online GIF download-then-copy, cancel on Esc, Copy Link, and Save to Library" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-act-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        let lib = host_config_path(home, "gifs")
+        std.sys.Fs.make_dir_all("$lib/gifs")?
+        std.sys.Fs.write("$lib/$GIF_INDEX_FILE", std.bytes.of_str("$GIF_INDEX_HEADER\n"))?
+
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Gif, false)
+        st.home = home.clone()
+        st.rt.user_home = tmp.clone()
+        st.visible = true
+        app_gif_tick(mut st)
+        assert st.live.gif.repo_layout
+
+        st.live.gif.config.provider = GifProvider.Giphy
+        st.live.gif.config.giphy_key = GIF_TEST_KEY
+        st.query = "ship"
+        st.live.gif.online.last_query = "ship"
+        st.live.gif.online.has_fetched = true
+        st.live.gif.online.fetched_provider = GifProvider.Giphy
+        st.live.gif.online.fetched_query = "ship"
+        st.live.gif.online.items = [GifItem {
+            path: "",
+            name: "../../Ship It!!",
+            tags: "",
+            source: "https://giphy.com/gifs/ship-it-abc123",
+            hay: "ship it",
+            width: 200,
+            height: 150,
+            provider: GifProvider.Giphy,
+            remote_id: "abc123",
+            preview_url: "https://media1.giphy.com/media/abc123/200w.gif",
+            full_url: "https://media1.giphy.com/media/abc123/giphy-downsized.gif",
+            page_url: "https://giphy.com/gifs/ship-it-abc123",
+        }]
+        app_gif_rebuild_hits(mut st.live.gif, st.query)
+        assert st.live.gif.hits.len() == 1
+        assert gif_copy_shortcut_action(st, true) == .Some(RowActionKind.CopyUrl)
+
+        let acts = build_gif_actions(st)
+        assert acts[0].kind is RowActionKind.PasteFile && acts[1].kind is RowActionKind.CopyFile
+        assert acts[2].kind is RowActionKind.CopyUrl && acts[2].title == "Copy Link" && acts[2].shortcut == "⌘⇧C"
+        assert acts[3].kind is RowActionKind.GifSaveToLibrary && acts[3].shortcut == "⌘S"
+
+        // Copy Link is instant (no HTTP request).
+        app_gif_action(mut st, host, RowActionKind.CopyUrl, 10)
+        assert st.overlay.toast == "Copied link" && HttpSimControl.requests().len() == 0
+
+        // Start download-then-paste, then cancel with Esc (keeps query & view intact).
+        app_gif_action(mut st, host, RowActionKind.PasteFile, 20)
+        assert st.live.gif.online.pending_action is .Some && st.overlay.toast == "Downloading GIF…"
+        let dl1 = HttpSimControl.requests()[0].req_id
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 30)
+        assert st.live.gif.online.pending_action is .None
+        assert sim_http_has_id(HttpSimControl.cancelled_ids(), dl1)
+        assert st.query == "ship" && st.mode is ViewMode.Gif && st.overlay.toast == "Cancelled download"
+
+        // Start download-then-copy and complete it with valid GIF89a bytes.
+        app_gif_action(mut st, host, RowActionKind.CopyFile, 40)
+        let dl2 = HttpSimControl.requests()[1].req_id
+        HttpSimControl.push_event(gif_test_bytes_resp(dl2, 200, gif_make_single_frame(true)), false)
+        app_http_on_ready(mut st, mut vs, host, 50)
+        assert st.live.gif.online.pending_action is .None
+        assert st.overlay.toast == "Copied ../../Ship It!!"
+
+        // ⌘S Save to Library hits the disk cache immediately, sanitizes filename, and appends gifs.tsv.
+        let before_reqs = HttpSimControl.requests().len()
+        app_gif_handle_key(mut st, mut vs, host, 's', KeyMods { cmd: true }, 60)
+        assert HttpSimControl.requests().len() == before_reqs
+        assert st.overlay.toast == "Saved ship-it.gif"
+        assert (try std.sys.Fs.lstat("$lib/gifs/ship-it.gif")).is_ok()
+        let idx_txt = std.sys.Fs.read_text("$lib/$GIF_INDEX_FILE")?
+        assert idx_txt.contains("gifs/ship-it.gif\t") && idx_txt.contains("https://giphy.com/gifs/ship-it-abc123")
+        assert st.live.gif.items.len() == 1
+    } }
+}

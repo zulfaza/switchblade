@@ -56,6 +56,7 @@ extern void     sb_apps_win_test_hidden_add(HWND h);
 extern bool     sb_apps_win_test_hidden_has(HWND h);
 extern bool     sb_apps_win_test_hidden_remove(HWND h);
 extern bool     sb_apps_win_test_assoc_key(const wchar_t *file, wchar_t *out, size_t cap, bool *is_dir);
+extern bool     sb_apps_win_test_resolve_app_paths_exe(const wchar_t *raw, wchar_t *out, size_t cap);
 
 // watch_win.c test hooks.
 extern size_t ww_test_apps_tsv_cap(void);
@@ -518,6 +519,113 @@ static void test_watch_win(const wchar_t *tmp) {
     assert(switchblade_mac_watch_stop(1u) == 1u);
 }
 
+static void test_app_paths_resolve(const wchar_t *tmp) {
+    wchar_t notes_exe[MAX_PATH], notes_noext[MAX_PATH], notes_upper[MAX_PATH];
+    wchar_t vdir[MAX_PATH], vapp_exe[MAX_PATH], vapp_noext[MAX_PATH];
+    wchar_t plain[MAX_PATH], bat[MAX_PATH], bat_exe[MAX_PATH], bare_exe[MAX_PATH];
+    wchar_t only_dir[MAX_PATH], dir_exe[MAX_PATH], dir_noext[MAX_PATH];
+    wchar_t wa_dir[MAX_PATH], wa_exe[MAX_PATH], wa_noext[MAX_PATH];
+    wchar_t in[MAX_PATH + 32], out[MAX_PATH + 32];
+
+    swprintf(notes_exe, MAX_PATH, L"%ls\\Notes.exe", tmp);
+    swprintf(notes_noext, MAX_PATH, L"%ls\\Notes", tmp);
+    swprintf(notes_upper, MAX_PATH, L"%ls\\Notes.EXE", tmp);
+    swprintf(vdir, MAX_PATH, L"%ls\\v1.2", tmp);
+    swprintf(vapp_exe, MAX_PATH, L"%ls\\App.exe", vdir);
+    swprintf(vapp_noext, MAX_PATH, L"%ls\\App", vdir);
+    swprintf(plain, MAX_PATH, L"%ls\\PlainFile", tmp);
+    swprintf(bat, MAX_PATH, L"%ls\\Script.bat", tmp);
+    swprintf(bat_exe, MAX_PATH, L"%ls\\Script.bat.exe", tmp);
+    swprintf(bare_exe, MAX_PATH, L"%ls\\.exe", tmp);
+    swprintf(only_dir, MAX_PATH, L"%ls\\OnlyDir", tmp);
+    swprintf(dir_exe, MAX_PATH, L"%ls\\DirExe.exe", tmp);
+    swprintf(dir_noext, MAX_PATH, L"%ls\\DirExe", tmp);
+    swprintf(wa_dir, MAX_PATH, L"%ls\\WindowsApps", tmp);
+    swprintf(wa_exe, MAX_PATH, L"%ls\\PkgApp.exe", wa_dir);
+    swprintf(wa_noext, MAX_PATH, L"%ls\\PkgApp", wa_dir);
+
+    touch_file(notes_exe);
+    assert(CreateDirectoryW(vdir, NULL));
+    touch_file(vapp_exe);
+    touch_file(plain);
+    touch_file(bat);
+    touch_file(bat_exe);
+    touch_file(bare_exe);
+    assert(CreateDirectoryW(only_dir, NULL));
+    assert(CreateDirectoryW(dir_exe, NULL));
+    assert(CreateDirectoryW(wa_dir, NULL));
+    touch_file(wa_exe);
+
+    // Explicit .exe (any case) and omitted .exe resolve to the same executable.
+    assert(sb_apps_win_test_resolve_app_paths_exe(notes_exe, out, MAX_PATH + 32));
+    assert(_wcsicmp(out, notes_exe) == 0);
+    assert(sb_apps_win_test_resolve_app_paths_exe(notes_upper, out, MAX_PATH + 32));
+    assert(_wcsicmp(out, notes_exe) == 0);
+    assert(sb_apps_win_test_resolve_app_paths_exe(notes_noext, out, MAX_PATH + 32));
+    assert(_wcsicmp(out, notes_exe) == 0);
+
+    // Quoted, padded, forward-slash value omitting .exe.
+    swprintf(in, MAX_PATH + 32, L"  \"  %ls  \"  ", notes_noext);
+    for (wchar_t *p = in; *p; p++) if (*p == L'\\') *p = L'/';
+    assert(sb_apps_win_test_resolve_app_paths_exe(in, out, MAX_PATH + 32));
+    assert(_wcsicmp(out, notes_exe) == 0);
+
+    // Dot in a parent directory does not count as a filename extension.
+    assert(sb_apps_win_test_resolve_app_paths_exe(vapp_noext, out, MAX_PATH + 32));
+    assert(_wcsicmp(out, vapp_exe) == 0);
+
+    // Exact buffer boundary when appending ".exe" + NUL.
+    size_t need = wcslen(notes_noext) + 5u;
+    assert(!sb_apps_win_test_resolve_app_paths_exe(notes_noext, out, need - 1u) && out[0] == 0);
+    assert(sb_apps_win_test_resolve_app_paths_exe(notes_noext, out, need));
+    assert(_wcsicmp(out, notes_exe) == 0);
+
+    // Missing targets, extensionless non-.exe files, other extensions, trailing dot, bare ".exe".
+    swprintf(in, MAX_PATH + 32, L"%ls\\Missing", tmp);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(in, out, MAX_PATH + 32) && out[0] == 0);
+    swprintf(in, MAX_PATH + 32, L"%ls\\Missing.exe", tmp);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(in, out, MAX_PATH + 32) && out[0] == 0);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(plain, out, MAX_PATH + 32) && out[0] == 0);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(bat, out, MAX_PATH + 32) && out[0] == 0);
+    swprintf(in, MAX_PATH + 32, L"%ls\\Notes.", tmp);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(in, out, MAX_PATH + 32) && out[0] == 0);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(bare_exe, out, MAX_PATH + 32) && out[0] == 0);
+
+    // Directories and trailing separator are rejected.
+    assert(!sb_apps_win_test_resolve_app_paths_exe(only_dir, out, MAX_PATH + 32) && out[0] == 0);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(dir_exe, out, MAX_PATH + 32) && out[0] == 0);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(dir_noext, out, MAX_PATH + 32) && out[0] == 0);
+    swprintf(in, MAX_PATH + 32, L"%ls\\", tmp);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(in, out, MAX_PATH + 32) && out[0] == 0);
+
+    // Traversal, relative, UNC, ADS, and WindowsApps are rejected.
+    swprintf(in, MAX_PATH + 32, L"%ls\\..\\Notes", vdir);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(in, out, MAX_PATH + 32) && out[0] == 0);
+    swprintf(in, MAX_PATH + 32, L"%ls\\..\\Notes.exe", vdir);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(in, out, MAX_PATH + 32) && out[0] == 0);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(L"Notes", out, MAX_PATH + 32));
+    assert(!sb_apps_win_test_resolve_app_paths_exe(L"Notes.exe", out, MAX_PATH + 32));
+    assert(!sb_apps_win_test_resolve_app_paths_exe(L"\\\\server\\share\\Notes", out, MAX_PATH + 32));
+    swprintf(in, MAX_PATH + 32, L"%ls:stream", notes_noext);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(in, out, MAX_PATH + 32));
+    swprintf(in, MAX_PATH + 32, L"%ls:stream.exe", notes_exe);
+    assert(!sb_apps_win_test_resolve_app_paths_exe(in, out, MAX_PATH + 32));
+    assert(!sb_apps_win_test_resolve_app_paths_exe(wa_exe, out, MAX_PATH + 32));
+    assert(!sb_apps_win_test_resolve_app_paths_exe(wa_noext, out, MAX_PATH + 32));
+
+    DeleteFileW(wa_exe);
+    RemoveDirectoryW(wa_dir);
+    RemoveDirectoryW(dir_exe);
+    RemoveDirectoryW(only_dir);
+    DeleteFileW(bare_exe);
+    DeleteFileW(bat_exe);
+    DeleteFileW(bat);
+    DeleteFileW(plain);
+    DeleteFileW(vapp_exe);
+    RemoveDirectoryW(vdir);
+    DeleteFileW(notes_exe);
+}
+
 int main(void) {
     wchar_t base[MAX_PATH], tmp[MAX_PATH];
     DWORD bn = GetTempPathW(MAX_PATH, base);
@@ -530,6 +638,7 @@ int main(void) {
     test_bid_urls_alts_hosts();
     test_lifecycle_denylist_and_runas();
     test_uninstall_split(tmp);
+    test_app_paths_resolve(tmp);
     test_cpu_delta_and_hidden_and_assoc(tmp);
     test_scan_apps_contract(tmp);
     test_watch_win(tmp);

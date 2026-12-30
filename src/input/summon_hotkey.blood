@@ -219,32 +219,40 @@ priv fn summon_keycode_slug(mac_keycode: u32) -> Option<str> {
     .None
 }
 
-/// Portable canonical slug (`auto`, `cmd+space`, `opt+space`, `ctrl+space`, `cmd+shift+space`, `f13`).
-priv fn summon_hotkey_slug(hk: SummonHotkey) -> str {
-    match hk {
-        SummonHotkey.Auto => "auto"
-        SummonHotkey.CmdSpace => "cmd+space"
-        SummonHotkey.OptSpace => "opt+space"
-        SummonHotkey.CtrlSpace => "ctrl+space"
-        SummonHotkey.Custom { mac_keycode, mods, .. } => {
-            let m = mods & SUMMON_MOD_MASK
-            let layout = summon_hotkey_layout_ascii(hk)
-            let key_slug = if layout == ' ' {
-                "space"
-            } else if layout != 0 {
-                std.text.from_scalar(layout)
-            } else {
-                summon_keycode_slug(mac_keycode) ?? return "custom:$m:$mac_keycode"
-            }
-            let parts: Vec<str> = []
-            if (m & MOD_CTRL) != 0 { parts.push("ctrl") }
-            if (m & MOD_ALT) != 0 { parts.push("opt") }
-            if (m & MOD_CMD) != 0 { parts.push("cmd") }
-            if (m & MOD_SHIFT) != 0 { parts.push("shift") }
-            parts.push(key_slug)
-            std.text.join(parts, "+")
-        }
+/// Canonical lowercase slug for `hk` using `platform`'s modifier names so it round-trips
+/// through `parse_summon_hotkey(_, platform)` (`super+space` on Linux, `win+space` on Windows,
+/// `ctrl+space` on macOS for `CtrlSpace`).
+priv fn summon_hotkey_slug_for(hk: SummonHotkey, platform: Platform) -> str {
+    if hk is SummonHotkey.Auto { return "auto" }
+    let (mac_keycode, mods) = summon_hotkey_chord(hk)
+    let m = mods & SUMMON_MOD_MASK
+    let layout = summon_hotkey_layout_ascii(hk)
+    let key_slug = if layout == ' ' {
+        "space"
+    } else if layout != 0 {
+        std.text.from_scalar(layout)
+    } else {
+        summon_keycode_slug(mac_keycode) ?? return "custom:$m:$mac_keycode"
     }
+    let parts: Vec<str> = []
+    if platform.is_macos() {
+        if (m & MOD_CTRL) != 0 { parts.push("ctrl") }
+        if (m & MOD_ALT) != 0 { parts.push("opt") }
+        if (m & MOD_CMD) != 0 { parts.push("cmd") }
+    } else {
+        if (m & MOD_CTRL) != 0 { parts.push(if platform.is_windows() { "win" } else { "super" }) }
+        if (m & MOD_CMD) != 0 { parts.push("ctrl") }
+        if (m & MOD_ALT) != 0 { parts.push("alt") }
+    }
+    if (m & MOD_SHIFT) != 0 { parts.push("shift") }
+    parts.push(key_slug)
+    std.text.join(parts, "+")
+}
+
+/// Portable canonical slug (`auto`, `cmd+space`, `opt+space`, `ctrl+space`, `cmd+shift+space`, `f13`)
+/// used by `overrides.tsv` and macOS startup logs.
+priv fn summon_hotkey_slug(hk: SummonHotkey) -> str {
+    summon_hotkey_slug_for(hk, Platform.MacOS)
 }
 
 /// Encode the payload after `K\t` in `overrides.tsv` (caller omits `Auto`).
@@ -375,7 +383,7 @@ priv fn parse_summon_hotkey(raw: str, platform: Platform) -> Option<SummonHotkey
         mods = mods | bit
     }
     let (key_ascii, kc) = summon_parse_key_token(parts[parts.len() - 1]) ?? return .None
-    match hotkey_chord(mods, key_ascii, kc) {
+    match hotkey_chord_for(platform, mods, key_ascii, kc) {
         HotkeyChord.Bind { mac_keycode, mods: m, .. } => .Some(summon_hotkey_from_chord(mac_keycode, m))
         HotkeyChord.Warn { mac_keycode, mods: m, .. } => .Some(summon_hotkey_from_chord(mac_keycode, m))
         _ => .None
@@ -387,6 +395,10 @@ priv fn parse_summon_hotkey(raw: str, platform: Platform) -> Option<SummonHotkey
 priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: SummonHotkey, open_settings_on_spotlight_fail: bool) -> Result<str, str> needs { AppServices } {
     if !st.is_live() {
         let target = summon_resolve_target(st.platform, next, st.panel.spotlight_owns_cmd_space)
+        let (demo_kc, demo_mods) = summon_hotkey_chord(target)
+        if hotkey_os_reserved(st.platform, demo_kc, demo_mods) {
+            return .Err("${app_summon_hotkey_compact_label(st, target)} is reserved by Windows")
+        }
         let disabled_sp = st.platform.is_macos() && target is SummonHotkey.CmdSpace && st.panel.spotlight_owns_cmd_space
         if target is SummonHotkey.CmdSpace && st.platform.is_macos() { st.panel.spotlight_owns_cmd_space = false }
         st.panel.active_summon_hotkey = target
@@ -406,6 +418,9 @@ priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: S
     let (prev_kc, prev_mods) = summon_hotkey_chord(prev)
     let next_lbl = app_summon_hotkey_compact_label(st, target)
     let prev_lbl = app_summon_hotkey_compact_label(st, prev)
+    if hotkey_os_reserved(st.platform, next_kc, next_mods) {
+        return .Err("$next_lbl is reserved by Windows")
+    }
     if !st.platform.is_macos() {
         if !host_register_summon_hotkey(host, next_kc.to_u64(), next_mods) {
             let restored = prev_reg && host_register_summon_hotkey(host, prev_kc.to_u64(), prev_mods)
@@ -494,7 +509,7 @@ priv fn app_set_summon_hotkey(mut st: LauncherState, host: HostHandle, next: Sum
     let sp = if st.platform.is_macos() && st.is_live() { host_spotlight_cmd_space_active() } else { st.panel.spotlight_owns_cmd_space }
     let target = summon_resolve_target(st.platform, next, sp)
     let (kc, mods) = summon_hotkey_chord(target)
-    if OverrideStore.find_hotkey_key(st.overrides, kc, mods) is .Some(key) {
+    if OverrideStore.find_hotkey_key(st.overrides, st.platform, kc, mods) is .Some(key) {
         let (title, _, _) = hotkey_row_label(st, key)
         let chord = app_summon_hotkey_compact_label(st, target)
         app_refuse(mut st, "$chord is already assigned to $title", now_ns)

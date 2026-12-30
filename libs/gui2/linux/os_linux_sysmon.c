@@ -50,19 +50,90 @@ static bool sysmon_lin_read_line(const char *path, char *out, size_t cap) {
     return ok && out[0];
 }
 
-static void sysmon_lin_stat(SysmonLinOut *o) {
-    FILE *f = fopen("/proc/stat", "r");
+// Parse the first 8 numeric tick columns (user, nice, system, idle, iowait, irq, softirq, steal)
+// of a chomped `/proc/stat` `cpuN ...` line, matching sysmon_parse_proc_stat_line in Blood.
+static bool sysmon_lin_parse_cpu_cols(const char *line, uint64_t out[8]) {
+    if (strncmp(line, "cpu", 3) != 0 || line[3] < '0' || line[3] > '9') return false;
+    const char *p = line + 4;
+    while (*p >= '0' && *p <= '9') p++;
+    if (*p != ' ' && *p != '\t') return false;
+    uint64_t cols[8] = { 0 };
+    size_t n = 0;
+    while (n < 8u) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        if (*p < '0' || *p > '9') return false;
+        const char *end = NULL;
+        uint64_t v = gui2_parse_u64(p, &end);
+        if (end == p || (*end != '\0' && *end != ' ' && *end != '\t')) return false;
+        cols[n++] = v;
+        p = end;
+    }
+    if (n < 4u) return false;
+    memcpy(out, cols, sizeof(cols));
+    return true;
+}
+
+// Emit up to SYSMON_LIN_MAX_CORES `STAT` rows (matching SYSMON_MAX_CORES in
+// src/system/system_monitor.blood and sysmon_win.c). Beyond the cap, fold every
+// remaining `cpuN` row into the final row so total CPU usage covers all CPUs
+// without overflowing the 32 KiB snapshot buffer.
+static void sysmon_lin_stat_file(SysmonLinOut *o, const char *path) {
+    FILE *f = fopen(path, "r");
     if (!f) return;
     char line[512];
+    char tail_line[512] = { 0 };
+    uint64_t tail[8] = { 0 };
+    bool have_tail = false;
+    bool have_tail_vals = false;
+    bool folded = false;
     int cores = 0;
     while (fgets(line, sizeof(line), f)) {
+        if (strchr(line, '\n') == NULL && !feof(f)) {
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+        }
         if (strncmp(line, "cpu", 3) != 0) break;
         if (line[3] < '0' || line[3] > '9') continue;
-        if (++cores > SYSMON_LIN_MAX_CORES) break;
         sysmon_lin_chomp(line);
-        sysmon_lin_put(o, "STAT\t%s\n", line);
+        cores++;
+        if (cores < SYSMON_LIN_MAX_CORES) {
+            sysmon_lin_put(o, "STAT\t%s\n", line);
+        } else if (cores == SYSMON_LIN_MAX_CORES) {
+            snprintf(tail_line, sizeof(tail_line), "%s", line);
+            have_tail = true;
+            have_tail_vals = sysmon_lin_parse_cpu_cols(line, tail);
+        } else {
+            uint64_t cols[8];
+            if (sysmon_lin_parse_cpu_cols(line, cols)) {
+                for (size_t i = 0; i < 8u; i++) tail[i] += cols[i];
+                have_tail_vals = true;
+                folded = true;
+            }
+        }
     }
     fclose(f);
+    if (folded && have_tail_vals) {
+        sysmon_lin_put(o, "STAT\tcpu%d %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                       SYSMON_LIN_MAX_CORES - 1,
+                       (unsigned long long)tail[0], (unsigned long long)tail[1],
+                       (unsigned long long)tail[2], (unsigned long long)tail[3],
+                       (unsigned long long)tail[4], (unsigned long long)tail[5],
+                       (unsigned long long)tail[6], (unsigned long long)tail[7]);
+    } else if (have_tail) {
+        sysmon_lin_put(o, "STAT\t%s\n", tail_line);
+    }
+}
+
+static void sysmon_lin_stat(SysmonLinOut *o) {
+    sysmon_lin_stat_file(o, "/proc/stat");
+}
+
+size_t os_lin_sysmon_stat_from(const char *path, char *buf, size_t cap) {
+    if (!path || !buf || cap == 0) return 0;
+    SysmonLinOut o = { buf, cap, 0, false };
+    sysmon_lin_stat_file(&o, path);
+    return o.len;
 }
 
 static void sysmon_lin_meminfo(SysmonLinOut *o) {
@@ -115,50 +186,145 @@ static void sysmon_lin_disk(SysmonLinOut *o) {
     sysmon_lin_put(o, "DISK\t%llu\t%llu\n", (unsigned long long)free_b, (unsigned long long)total_b);
 }
 
-static void sysmon_lin_net(SysmonLinOut *o) {
-    FILE *f = fopen("/proc/net/dev", "r");
+// True when `iface` is a Linux bonding master (has `<sys_net_root>/<iface>/bonding`).
+// The bonding driver folds member counters into the master, so skipping the master
+// avoids counting bonded traffic twice regardless of how the bond is named.
+static bool sysmon_lin_is_bond_master(const char *sys_net_root, const char *iface, size_t len) {
+    if (!sys_net_root || !sys_net_root[0] || !iface || len == 0u || len >= 64u) return false;
+    if (memchr(iface, '/', len) != NULL) return false;
+    if ((len == 1u && iface[0] == '.') || (len == 2u && iface[0] == '.' && iface[1] == '.')) return false;
+    char path[640];
+    int pn = snprintf(path, sizeof(path), "%s/%.*s/bonding", sys_net_root, (int)len, iface);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static void sysmon_lin_net_from(SysmonLinOut *o, const char *proc_net_dev, const char *sys_net_root) {
+    FILE *f = fopen(proc_net_dev, "r");
     if (!f) return;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
-        if (!strchr(line, ':') || strchr(line, '|')) continue;
+        const char *colon = strchr(line, ':');
+        if (!colon || strchr(line, '|')) continue;
+        const char *name = line;
+        while (name < colon && (*name == ' ' || *name == '\t')) name++;
+        const char *end = colon;
+        while (end > name && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (sysmon_lin_is_bond_master(sys_net_root, name, (size_t)(end - name))) continue;
         sysmon_lin_chomp(line);
         sysmon_lin_put(o, "NETDEV\t%s\n", line);
     }
     fclose(f);
 }
 
-static void sysmon_lin_battery(SysmonLinOut *o) {
+static void sysmon_lin_net(SysmonLinOut *o) {
+    sysmon_lin_net_from(o, "/proc/net/dev", "/sys/class/net");
+}
+
+size_t os_lin_sysmon_net_from(const char *proc_net_dev, const char *sys_net_root, char *buf, size_t cap) {
+    if (!proc_net_dev || !buf || cap == 0u) return 0u;
+    SysmonLinOut o = { buf, cap, 0u, false };
+    sysmon_lin_net_from(&o, proc_net_dev, sys_net_root);
+    return o.len;
+}
+
+static bool sysmon_lin_parse_u64(const char *s, uint64_t *out) {
+    if (!s || s[0] < '0' || s[0] > '9') return false;
+    uint64_t v = 0u;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    *out = v;
+    return true;
+}
+
+static uint32_t sysmon_lin_ratio_pct(uint64_t now, uint64_t full) {
+    if (full == 0u) return 0u;
+    if (now >= full) return 100u;
+    uint64_t pct = (now <= UINT64_MAX / 100u) ? (now * 100u) / full : now / (full / 100u);
+    return pct > 100u ? 100u : (uint32_t)pct;
+}
+
+static void sysmon_lin_battery_from(SysmonLinOut *o, const char *root) {
     static const char *const files[] = {
         "status", "capacity", "cycle_count", "energy_now", "energy_full", "energy_full_design", "power_now",
         "charge_now", "charge_full", "charge_full_design", "current_now",
     };
-    DIR *d = opendir("/sys/class/power_supply");
+    DIR *d = opendir(root);
     if (!d) return;
-    char bat_dir[320] = { 0 };
+    char bat_dir[512] = { 0 };
     bool ac_online = false;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
-        char path[384], val[64];
-        snprintf(path, sizeof(path), "/sys/class/power_supply/%s/type", de->d_name);
+        char path[640], val[64];
+        int pn = snprintf(path, sizeof(path), "%s/%s/type", root, de->d_name);
+        if (pn <= 0 || (size_t)pn >= sizeof(path)) continue;
         if (!sysmon_lin_read_line(path, val, sizeof(val))) continue;
         if (strcmp(val, "Mains") == 0) {
-            snprintf(path, sizeof(path), "/sys/class/power_supply/%s/online", de->d_name);
-            if (sysmon_lin_read_line(path, val, sizeof(val)) && strcmp(val, "1") == 0) ac_online = true;
+            pn = snprintf(path, sizeof(path), "%s/%s/online", root, de->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(path) &&
+                sysmon_lin_read_line(path, val, sizeof(val)) && strcmp(val, "1") == 0) {
+                ac_online = true;
+            }
         } else if (strcmp(val, "Battery") == 0 && !bat_dir[0]) {
-            snprintf(path, sizeof(path), "/sys/class/power_supply/%s/scope", de->d_name);
-            if (sysmon_lin_read_line(path, val, sizeof(val)) && strcmp(val, "Device") == 0) continue;
-            snprintf(bat_dir, sizeof(bat_dir), "/sys/class/power_supply/%s", de->d_name);
+            pn = snprintf(path, sizeof(path), "%s/%s/scope", root, de->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(path) &&
+                sysmon_lin_read_line(path, val, sizeof(val)) && strcmp(val, "Device") == 0) {
+                continue;
+            }
+            pn = snprintf(path, sizeof(path), "%s/%s/present", root, de->d_name);
+            if (pn > 0 && (size_t)pn < sizeof(path) &&
+                sysmon_lin_read_line(path, val, sizeof(val)) && strcmp(val, "0") == 0) {
+                continue;
+            }
+            int bn = snprintf(bat_dir, sizeof(bat_dir), "%s/%s", root, de->d_name);
+            if (bn <= 0 || (size_t)bn >= sizeof(bat_dir)) bat_dir[0] = '\0';
         }
     }
     closedir(d);
     if (ac_online) sysmon_lin_put(o, "PSU\tac_online\t1\n");
     if (!bat_dir[0]) return;
+    bool has_cap = false, has_e_now = false, has_e_full = false, has_c_now = false, has_c_full = false;
+    uint64_t e_now = 0u, e_full = 0u, c_now = 0u, c_full = 0u;
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-        char path[400], val[64];
-        snprintf(path, sizeof(path), "%s/%s", bat_dir, files[i]);
-        if (sysmon_lin_read_line(path, val, sizeof(val))) sysmon_lin_put(o, "PSU\t%s\t%s\n", files[i], val);
+        char path[640], val[64];
+        int pn = snprintf(path, sizeof(path), "%s/%s", bat_dir, files[i]);
+        if (pn <= 0 || (size_t)pn >= sizeof(path)) continue;
+        if (!sysmon_lin_read_line(path, val, sizeof(val))) continue;
+        sysmon_lin_put(o, "PSU\t%s\t%s\n", files[i], val);
+        uint64_t v = 0u;
+        if (strcmp(files[i], "capacity") == 0) has_cap = sysmon_lin_parse_u64(val, &v);
+        else if (strcmp(files[i], "energy_now") == 0) has_e_now = sysmon_lin_parse_u64(val, &e_now);
+        else if (strcmp(files[i], "energy_full") == 0) has_e_full = sysmon_lin_parse_u64(val, &e_full);
+        else if (strcmp(files[i], "charge_now") == 0) has_c_now = sysmon_lin_parse_u64(val, &c_now);
+        else if (strcmp(files[i], "charge_full") == 0) has_c_full = sysmon_lin_parse_u64(val, &c_full);
     }
+    // Some power_supply drivers omit `capacity` while exposing energy_* or charge_* counters.
+    // Derive it only when a valid pair is readable; otherwise omit it so unknown stays distinct
+    // from a measured 0%.
+    if (!has_cap) {
+        if (has_e_now && has_e_full && e_full > 0u) {
+            sysmon_lin_put(o, "PSU\tcapacity\t%u\n", sysmon_lin_ratio_pct(e_now, e_full));
+        } else if (has_c_now && has_c_full && c_full > 0u) {
+            sysmon_lin_put(o, "PSU\tcapacity\t%u\n", sysmon_lin_ratio_pct(c_now, c_full));
+        }
+    }
+}
+
+static void sysmon_lin_battery(SysmonLinOut *o) {
+    sysmon_lin_battery_from(o, "/sys/class/power_supply");
+}
+
+size_t os_lin_sysmon_battery_from(const char *root, char *buf, size_t cap) {
+    if (!root || !buf || cap == 0u) return 0u;
+    SysmonLinOut o = { buf, cap, 0u, false };
+    sysmon_lin_battery_from(&o, root);
+    return o.len;
 }
 
 uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap) {
@@ -175,17 +341,44 @@ uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap) 
 }
 
 // Per-process CPU share between two Processes reads, from /proc/<pid>/stat utime + stime.
-#define PROC_CPU_SLOTS 2048u
+// Open-addressed table with bounded linear probing and oldest-sample eviction so colliding
+// PIDs (e.g. differing by 2048) do not evict each other across scans; starttime (field 22)
+// guards against computing a delta across PID reuse.
+#define PROC_CPU_SLOTS 4096u
+#define PROC_CPU_PROBE 64u
 typedef struct {
     uint64_t pid;
+    uint64_t starttime;
     uint64_t cpu_ns;
     uint64_t wall_ns;
 } ProcCpuSlot;
 static ProcCpuSlot g_proc_cpu[PROC_CPU_SLOTS];
 
-uint32_t os_lin_proc_cpu_x10(uint64_t pid, uint64_t now_ns) {
-    char path[64], sbuf[640];
-    snprintf(path, sizeof(path), "/proc/%llu/stat", (unsigned long long)pid);
+static const char *proc_stat_skip_fields(const char *p, int count) {
+    for (int field = 0; field < count && *p; field++) {
+        while (*p == ' ') p++;
+        while (*p && *p != ' ') p++;
+    }
+    return p;
+}
+
+static ProcCpuSlot *proc_cpu_slot(uint64_t pid) {
+    uint64_t h = pid * 11400714819323198485uLL;
+    uint32_t base = (uint32_t)((h ^ (h >> 32)) & (PROC_CPU_SLOTS - 1u));
+    ProcCpuSlot *oldest = NULL;
+    for (uint32_t i = 0; i < PROC_CPU_PROBE; i++) {
+        ProcCpuSlot *c = &g_proc_cpu[(base + i) & (PROC_CPU_SLOTS - 1u)];
+        if (c->pid == pid || c->pid == 0) return c;
+        if (!oldest || c->wall_ns < oldest->wall_ns) oldest = c;
+    }
+    return oldest;
+}
+
+uint32_t os_lin_proc_cpu_x10_from(const char *proc_root, uint64_t pid, uint64_t now_ns) {
+    if (!proc_root || !proc_root[0] || pid == 0) return 0;
+    char path[1024], sbuf[640];
+    int pn = snprintf(path, sizeof(path), "%s/%llu/stat", proc_root, (unsigned long long)pid);
+    if (pn <= 0 || (size_t)pn >= sizeof(path)) return 0;
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     size_t n = fread(sbuf, 1, sizeof(sbuf) - 1, f);
@@ -193,29 +386,32 @@ uint32_t os_lin_proc_cpu_x10(uint64_t pid, uint64_t now_ns) {
     sbuf[n] = 0;
     const char *p = strrchr(sbuf, ')');
     if (!p) return 0;
-    p++;
-    for (int field = 0; field < 11 && *p; field++) {
-        while (*p == ' ') p++;
-        while (*p && *p != ' ') p++;
-    }
+    p = proc_stat_skip_fields(p + 1, 11); // fields 3..13 -> field 14 (utime)
     const char *after = p;
     uint64_t utime = gui2_parse_u64(p, &after);
-    uint64_t stime = gui2_parse_u64(after, NULL);
+    uint64_t stime = gui2_parse_u64(after, &after);
+    p = proc_stat_skip_fields(after, 6);  // fields 16..21 -> field 22 (starttime)
+    uint64_t starttime = gui2_parse_u64(p, NULL);
     long tck = sysconf(_SC_CLK_TCK);
     if (tck <= 0) tck = 100;
     uint64_t cpu_ns = (utime + stime) * (1000000000uLL / (uint64_t)tck);
-    ProcCpuSlot *s = &g_proc_cpu[(pid * 2654435761uLL) & (PROC_CPU_SLOTS - 1u)];
+    ProcCpuSlot *s = proc_cpu_slot(pid);
     uint32_t out = 0;
-    if (s->pid == pid && now_ns > s->wall_ns && cpu_ns >= s->cpu_ns) {
+    if (s->pid == pid && s->starttime == starttime && now_ns > s->wall_ns && cpu_ns >= s->cpu_ns) {
         uint64_t dw = now_ns - s->wall_ns;
         if (dw < 50000000uLL) return 0;
         uint64_t pct = ((cpu_ns - s->cpu_ns) * 1000uLL) / dw;
         out = pct > 9999uLL ? 9999u : (uint32_t)pct;
     }
     s->pid = pid;
+    s->starttime = starttime;
     s->cpu_ns = cpu_ns;
     s->wall_ns = now_ns;
     return out;
+}
+
+uint32_t os_lin_proc_cpu_x10(uint64_t pid, uint64_t now_ns) {
+    return os_lin_proc_cpu_x10_from("/proc", pid, now_ns);
 }
 
 // ============================================================================

@@ -468,14 +468,14 @@ static void watch_and_queue_tree(LinuxWatch *w, const char *path, int depth, int
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         const char *nm = de->d_name;
-        if (nm[0] == '.' || !name_is_plain(nm) || is_bundle_name(nm)) continue;
+        if (nm[0] == '.' || !name_is_plain(nm) || name_has_suffix_ci(nm, ".app")) continue;
         char child[WL_PATH_CAP];
         int cl = snprintf(child, sizeof(child), "%s/%s", path, nm);
         if (cl <= 0 || (size_t)cl >= sizeof(child)) continue;
         struct stat cst;
         if (lstat(child, &cst) != 0 || S_ISLNK(cst.st_mode)) continue;
         bool cdir = S_ISDIR(cst.st_mode);
-        if (cdir && is_excluded_dir(nm)) continue;
+        if (cdir && (is_excluded_dir(nm) || is_bundle_name(nm))) continue;
         if (!cdir && !S_ISREG(cst.st_mode)) continue;
         if (*queued_budget > 0) {
             queue_path(w, child);
@@ -507,8 +507,8 @@ static void evict_record(LinuxWatch *w, const char *path) {
 static bool child_ignored(const char *name, bool is_dir) {
     if (name[0] == '.') return true;
     if (!name_is_plain(name)) return true;
-    if (is_bundle_name(name)) return true;
-    if (is_dir && is_excluded_dir(name)) return true;
+    if (name_has_suffix_ci(name, ".app")) return true;
+    if (is_dir && (is_excluded_dir(name) || is_bundle_name(name))) return true;
     return false;
 }
 

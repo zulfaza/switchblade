@@ -28,6 +28,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "sysmon_win_core.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -324,41 +325,15 @@ static void sysmon_disk(SysmonOut *o, uint64_t now) {
     sysmon_put(o, "DISK\t%llu\t%llu\n", (unsigned long long)g_disk_free, (unsigned long long)g_disk_total);
 }
 
-typedef struct {
-    int state;
-    int pct;
-    int health;
-    int cycles;
-    int minutes;
-} SysmonBattery;
-
 static uint64_t g_bat_at_ns;
 static SysmonBattery g_bat = { 0, 0, -1, -1, -1 };
 
-// Real battery state, charge and runtime from GetSystemPowerStatus. Windows exposes neither the
-// design capacity (health) nor the cycle count through this API, so both stay at the wire's -1
-// unknown marker rather than an estimate.
+// Real battery state, charge and runtime from GetSystemPowerStatus.
 static SysmonBattery sysmon_battery_from_status(const SYSTEM_POWER_STATUS *st) {
-    SysmonBattery b = { 0, 0, -1, -1, -1 };
-    if (st->BatteryFlag != 255 && (st->BatteryFlag & 128) != 0) return b; // no system battery (desktops)
-    if (st->BatteryFlag == 255 && st->BatteryLifePercent == 255) return b;
-    int pct = st->BatteryLifePercent <= 100 ? (int)st->BatteryLifePercent : 0;
-    bool charging = (st->BatteryFlag & 8) != 0;
-    bool ac = st->ACLineStatus == 1;
-    bool ac_known = st->ACLineStatus != 255;
-    if (charging) {
-        b.state = 2;
-    } else if (ac) {
-        b.state = pct >= 100 ? 3 : 4;
-    } else {
-        b.state = 1;
-    }
-    b.pct = pct;
-    if (b.state == 1 && ac_known && st->BatteryLifeTime != 0xFFFFFFFFu) {
-        uint64_t mins = (uint64_t)st->BatteryLifeTime / 60u;
-        if (mins <= 6000u) b.minutes = (int)mins;
-    }
-    return b;
+    return sysmon_battery_from_fields((uint8_t)st->ACLineStatus,
+                                      (uint8_t)st->BatteryFlag,
+                                      (uint8_t)st->BatteryLifePercent,
+                                      (uint32_t)st->BatteryLifeTime);
 }
 
 static SysmonBattery sysmon_read_battery(void) {

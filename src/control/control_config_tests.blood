@@ -3,15 +3,15 @@
 /// secret non-leakage, live side effects, and strict MCP argument validation.
 namespace switchblade
 
-priv fn cfg_test_data(resp: str) -> std.json.Value {
+fn cfg_test_data(resp: str) -> std.json.Value {
     json_get(json_parse(resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
 }
 
-priv fn cfg_test_set_req(key: str, val_json: str) -> str {
+fn cfg_test_set_req(key: str, val_json: str) -> str {
     "{\"op\":\"config.set\",\"key\":${jstr(key)},\"value\":$val_json}"
 }
 
-priv fn cfg_test_get_req(key: str) -> str {
+fn cfg_test_get_req(key: str) -> str {
     ctl_req_json("config.get", CtlConfigGetArgs { key: key.clone() })
 }
 
@@ -480,17 +480,17 @@ test "ctl config summon_hotkey accepts presets and custom chords, rejects invali
     let ix = config_find_idx("summon_hotkey") ?? 999
     assert ix < CONFIG_SPEC_COUNT
     assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "ctrl+space" }, Platform.MacOS) is .Ok
-    assert ov.summon_hotkey == SummonHotkey.CtrlSpace && cfg_summon_slug(ov.summon_hotkey) == "ctrl+space"
+    assert ov.summon_hotkey == SummonHotkey.CtrlSpace && cfg_summon_slug(ov.summon_hotkey, Platform.MacOS) == "ctrl+space"
     assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "ctrl+space" }, Platform.Windows) is .Ok
     assert ov.summon_hotkey == SummonHotkey.CmdSpace
     assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "alt+space" }, Platform.Windows) is .Ok
     assert ov.summon_hotkey == SummonHotkey.OptSpace
     assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "cmd+shift+space" }, Platform.MacOS) is .Ok
     assert ov.summon_hotkey == SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CMD | MOD_SHIFT }
-    assert cfg_summon_slug(ov.summon_hotkey) == "cmd+shift+space"
+    assert cfg_summon_slug(ov.summon_hotkey, Platform.MacOS) == "cmd+shift+space"
     assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "f13" }, Platform.MacOS) is .Ok
     assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "cmd+p" }, Platform.MacOS) is .Ok
-    assert ov.summon_hotkey == SummonHotkey.Custom { mac_keycode: 35, mods: MOD_CMD } && cfg_summon_slug(ov.summon_hotkey) == "cmd+p"
+    assert ov.summon_hotkey == SummonHotkey.Custom { mac_keycode: 35, mods: MOD_CMD } && cfg_summon_slug(ov.summon_hotkey, Platform.MacOS) == "cmd+p"
     assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "ctrl+p" }, Platform.Windows) is .Ok
     assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "cmd+q" }, Platform.MacOS) is .Err
     assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "cmd+w" }, Platform.MacOS) is .Err
@@ -677,4 +677,120 @@ test "clipboard commands act on one clip and never know a secret one" {
     assert cli_clipboard_plan(["clipboard", "delete", "2", "--confirm"]) is .Ok(plan) && plan.req == "{\"op\":\"clipboard.delete\",\"clip\":2,\"confirm\":true}"
     let bad: Vec<Vec<str>> = [["clipboard"], ["clipboard", "search"], ["clipboard", "get"], ["clipboard", "get", "x"], ["clipboard", "copy", "1", "2"], ["clipboard", "get", "1", "--confirm"]]
     for args in bad { assert cli_clipboard_plan(args) is .Err(_) }
+}
+
+test "summon_hotkey config and status slugs round-trip on macOS, Linux, and Windows (#681)" {
+    let chords: Vec<SummonHotkey> = [
+        SummonHotkey.Auto,
+        SummonHotkey.CmdSpace,
+        SummonHotkey.OptSpace,
+        SummonHotkey.CtrlSpace,
+        SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CMD | MOD_SHIFT },
+        SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CTRL | MOD_CMD },
+        SummonHotkey.Custom { mac_keycode: 40, mods: MOD_CTRL | MOD_ALT },
+        SummonHotkey.Custom { mac_keycode: 40, mods: MOD_HYPER },
+        SummonHotkey.Custom { mac_keycode: 105, mods: 0 },
+    ]
+    for p in [Platform.MacOS, Platform.Linux, Platform.Windows] {
+        for hk in chords {
+            let slug = summon_hotkey_slug_for(hk, p)
+            assert parse_summon_hotkey(slug, p) == .Some(hk)
+        }
+    }
+    assert summon_hotkey_slug_for(SummonHotkey.CtrlSpace, Platform.MacOS) == "ctrl+space"
+    assert summon_hotkey_slug_for(SummonHotkey.CtrlSpace, Platform.Linux) == "super+space"
+    assert summon_hotkey_slug_for(SummonHotkey.CtrlSpace, Platform.Windows) == "win+space"
+    assert summon_hotkey_slug_for(SummonHotkey.CmdSpace, Platform.Linux) == "ctrl+space"
+    assert summon_hotkey_slug_for(SummonHotkey.CmdSpace, Platform.Windows) == "ctrl+space"
+    assert summon_hotkey_slug_for(SummonHotkey.OptSpace, Platform.Linux) == "alt+space"
+    assert summon_hotkey_slug_for(SummonHotkey.OptSpace, Platform.Windows) == "alt+space"
+    // Portable overrides.tsv encoding stays on macOS-bit names.
+    assert summon_hotkey_encode_tsv(SummonHotkey.CtrlSpace) == "ctrl+space"
+    assert summon_hotkey_encode_tsv(SummonHotkey.CmdSpace) == "cmd+space"
+
+    let ix = config_find_idx("summon_hotkey") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+
+    // Offline set -> get -> set(returned value) preserves Super/Win+Space and Ctrl+Space distinctly.
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ctl_hk")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            for case_pair in [(Platform.Linux, "super+space"), (Platform.Windows, "win+space")] {
+                let (p, want_super) = case_pair
+                let s1 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "super+space" }), p)
+                assert ctl_response_is_ok(s1) && json_str(cfg_test_data(s1), "value") == want_super
+                let got1 = match ctl_config_offline_snapshot(home, p) {
+                    .Ok(snap1) => {
+                        assert snap1.ov.summon_hotkey == SummonHotkey.CtrlSpace
+                        json_str(json_parse(config_entry_json(ix, snap1)) ?? std.json.Value.Null, "value")
+                    }
+                    .Err(_) => { assert false; "" }
+                }
+                assert got1 == want_super
+
+                // Reapplying the exact reported value is a no-op and keeps CtrlSpace (Super/Win+Space).
+                let s2 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: got1 }), p)
+                assert ctl_response_is_ok(s2)
+                assert !json_bool(cfg_test_data(s2), "changed", true)
+                assert json_str(cfg_test_data(s2), "value") == want_super
+                assert ctl_config_offline_snapshot(home, p) is .Ok(snap2) && snap2.ov.summon_hotkey == SummonHotkey.CtrlSpace
+
+                // Physical Ctrl+Space stays distinct and also round-trips with changed: false.
+                let c1 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "ctrl+space" }), p)
+                assert ctl_response_is_ok(c1) && json_bool(cfg_test_data(c1), "changed", false)
+                assert json_str(cfg_test_data(c1), "value") == "ctrl+space"
+                let c2 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "ctrl+space" }), p)
+                assert ctl_response_is_ok(c2) && !json_bool(cfg_test_data(c2), "changed", true)
+                assert ctl_config_offline_snapshot(home, p) is .Ok(snap3) && snap3.ov.summon_hotkey == SummonHotkey.CmdSpace
+
+                // Combined Super/Win+Ctrl+Space must not emit ctrl+cmd+space on Linux/Windows.
+                let want_sc = if p.is_windows() { "win+ctrl+space" } else { "super+ctrl+space" }
+                let want_sc_hk = SummonHotkey.Custom { mac_keycode: 49, mods: MOD_CTRL | MOD_CMD }
+                let sc1 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "super+ctrl+space" }), p)
+                assert ctl_response_is_ok(sc1) && json_str(cfg_test_data(sc1), "value") == want_sc
+                let got_sc = match ctl_config_offline_snapshot(home, p) {
+                    .Ok(snap_sc) => {
+                        assert snap_sc.ov.summon_hotkey == want_sc_hk
+                        json_str(json_parse(config_entry_json(ix, snap_sc)) ?? std.json.Value.Null, "value")
+                    }
+                    .Err(_) => { assert false; "" }
+                }
+                assert got_sc == want_sc
+                let sc2 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: got_sc }), p)
+                assert ctl_response_is_ok(sc2) && !json_bool(cfg_test_data(sc2), "changed", true)
+                assert ctl_config_offline_snapshot(home, p) is .Ok(snap_sc2) && snap_sc2.ov.summon_hotkey == want_sc_hk
+            }
+
+            // Offline config rejects bare F12 on Windows only.
+            let wf12 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "f12" }), Platform.Windows)
+            assert !ctl_response_is_ok(wf12)
+            let lf12 = ctl_config_mutate_overrides_offline(home, ix, .Some(std.json.Value.Str { value: "f12" }), Platform.Linux)
+            assert ctl_response_is_ok(lf12)
+        }
+
+        // Live ctl status and config report platform-native slugs and catch Windows keypad Enter conflicts.
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        for case_pair in [(Platform.Linux, "super+space"), (Platform.Windows, "win+space")] {
+            let (p, want_super) = case_pair
+            st.platform = p
+            st.panel.active_summon_hotkey = SummonHotkey.CtrlSpace
+            st.overrides.summon_hotkey = SummonHotkey.CtrlSpace
+            let status_d = cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json("status"), 10))
+            assert json_str(status_d, "summon_hotkey") == want_super
+            let get_d = cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("summon_hotkey"), 20))
+            let val = json_str(get_d, "value")
+            assert val == want_super
+            let reapply = cfg_test_data(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", jstr(val)), 30))
+            assert !json_bool(reapply, "changed", true) && st.overrides.summon_hotkey == SummonHotkey.CtrlSpace
+        }
+        st.platform = Platform.Windows
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", KEYCODE_KEYPAD_ENTER, MOD_CMD, "⌘↵")
+        let conflict = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("summon_hotkey", "\"ctrl+return\""), 40)
+        assert !ctl_response_is_ok(conflict) && conflict.contains("conflicts")
+    }
 }
