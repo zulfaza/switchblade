@@ -1,0 +1,188 @@
+# Command line
+
+`switchblade <command>` controls the running app. `switchblade ctl <command>` is the same, and
+`switchblade mcp` gives the same operations to an agent as MCP tools. `switchblade ctl --help` lists
+the commands. `switchblade <command> --help` explains one.
+
+## Rules
+
+- **Result:** the exit code is `0` only when the command worked. `1` is a refusal or a failure, `2` is a
+  wrong command line. Errors go to standard error.
+- **JSON:** the commands from [Extensions](#extensions-and-plugins) to [Snippets](#snippets) print short
+  text, and one JSON line with `--json`: `{"ok":true,"data":...}` or `{"ok":false,"error":"..."}`. The
+  other commands in [The app](#the-app) print JSON always.
+- **Private data:** window titles, snippets, menus, timer labels, the calculator history and live screenshots
+  need an app that started with `--allow-private` or `--demo`.
+- **Confirmation:** a command that deletes, closes or quits something needs `--confirm`.
+- **App not running:** the command says so and exits with `1`. `status`, `search`, `commands`, `config`,
+  `quicklinks`, `snippets list|add|set|remove`, `import`, `ai-model`, `active-tab` and the `ext` pack
+  commands also work without the app.
+- **Socket:** put `--socket PATH` before the command to reach one instance: `switchblade ctl --socket PATH status`.
+
+## The app
+
+```sh
+switchblade status                          # version, mode, visibility and counts
+switchblade show                            # also: hide, quit
+switchblade mode timers --reveal            # switch the view
+switchblade toast "Build done" --reveal
+switchblade pin toggle                      # keep the panel open when it loses focus
+switchblade commands                        # view, command and Settings tab IDs
+switchblade open "switchblade://mode/emoji"
+switchblade active-tab                      # URL and title of the active browser tab
+switchblade inspect --mode timers           # UI tree and layout audit
+switchblade screenshot /tmp/switchblade.png
+switchblade logs --limit 20
+switchblade reload-shaders                  # for development; also: reload [path.dylib]
+switchblade ctl '{"op":"status"}'           # one raw control request
+```
+
+## Search and actions
+
+```sh
+switchblade search "safari"                 # ranked results, does nothing else
+switchblade run "cmd:window_left_half"      # a command, app or quicklink
+switchblade run "Restart" --confirm         # one that asks first
+switchblade actions list safari             # the ⌘K actions of the best result
+switchblade actions list safari --row 2     # of result 2
+switchblade actions run safari --action copy-path
+switchblade actions run safari --action quit --confirm
+```
+
+An action that continues in the panel needs `--reveal`.
+
+## Extensions and plugins
+
+```sh
+switchblade ext list                        # packs and their commands
+switchblade ext run uuid/generate           # run a command and print its result
+switchblade ext run notes/search --query plan --limit 5
+switchblade ext view 3 --offset 20          # read session 3 again
+switchblade ext act 3 row-1 --action copy
+switchblade ext submit 3 title=Plan --secret token < token.txt
+switchblade ext back 3                      # also: close
+switchblade ext refresh weather/now
+switchblade ext status                      # schedule, last run and failure
+switchblade ext menu-bar                    # what the menu bar items show
+switchblade ext new my-pack                 # also: install, remove, validate, icons, logs
+switchblade ext prefs weather list          # also: get, set, reset
+```
+
+A list or a form stays open as a session for five minutes. A secret goes through standard input, never
+through an argument. See [Extensions](EXTENSIONS.md) and [Plugins](PLUGINS.md).
+
+## Settings, hotkeys and favorites
+
+```sh
+switchblade config list                     # every setting, its value and its allowed values
+switchblade config get search.fallbacks
+switchblade config set window_gaps 8
+switchblade config reset window_gaps
+switchblade ai-model get
+switchblade hotkeys list                    # shortcuts of items, with conflicts
+switchblade hotkeys set cmd:timers ctrl+opt+t
+switchblade hotkeys set cmd:emoji ctrl+opt+t --replace
+switchblade hotkeys remove cmd:emoji
+switchblade aliases set cmd:timers tm       # also: list, remove
+switchblade favorites add cmd:timers --first
+switchblade favorites list                  # also: remove
+switchblade hidden add cmd:weather          # also: list, remove
+```
+
+An item is its key from `switchblade search`, or its exact title. The order of fallback searches, the app
+folders and the ignored apps are `config` keys: `search.fallbacks`, `search.app_folders`,
+`clipboard.ignored_apps` and `menu_search.ignored_apps`.
+
+## Windows
+
+```sh
+switchblade windows list                    # number, app, title and state
+switchblade windows focus notes             # words of the app and title
+switchblade windows minimize 102            # or the number; also: unminimize
+switchblade windows hide music              # the app of the window; also: show
+switchblade windows close 102 --confirm
+switchblade windows quit music --confirm
+switchblade windows displays
+switchblade windows commands                # what `windows run` takes
+switchblade windows run left-half           # on the frontmost window
+switchblade windows layout save "Two Up"
+switchblade windows layout list
+switchblade windows layout apply "Two Up"
+switchblade windows layout rename "Two Up" --to Desk
+switchblade windows layout delete Desk --confirm
+switchblade windows size set "Tall Note" --width 480 --height 90% --position right
+switchblade windows size list
+switchblade windows size delete "Tall Note" --confirm
+```
+
+`hide`, `show` and layouts work only on macOS.
+
+## Emoji
+
+```sh
+switchblade emoji search party --limit 3
+switchblade emoji copy "waving hand"
+switchblade emoji keywords rocket --set "launch day"
+switchblade emoji keywords rocket --clear
+switchblade emoji tone 👋 --set medium
+```
+
+`config set emoji.skin_tone medium` sets the tone of every emoji.
+
+## Menus, audio and sleep
+
+```sh
+switchblade menu list save                  # menu items of the front app
+switchblade menu press "File > Save" --confirm
+switchblade audio list                      # devices, volume and mute
+switchblade audio output "Mac Studio Speakers"
+switchblade audio input "Shure MV7"
+switchblade audio volume 40
+switchblade audio mute                      # also: unmute
+switchblade keep-awake on                   # also: off; without a word it prints the state
+```
+
+## Calculator and timers
+
+```sh
+switchblade calc "15% of 240"
+switchblade calc 3 miles in km
+switchblade calc history
+switchblade timers start 10m tea
+switchblade timers list
+switchblade timers add 60                   # seconds
+switchblade timers pause                    # also: resume, reset, remove
+switchblade timers clear                    # remove the timers that are done
+```
+
+With more than one timer, give the number that `timers list` prints.
+
+## Snippets
+
+```sh
+switchblade snippets list
+switchblade snippets add ";hi" Greeting 'Hello {argument name="who"}'
+switchblade snippets expand ";hi" --set who=Ada
+switchblade snippets expand ";hi" --set who=Ada --paste
+switchblade snippets set --pin ";hi"
+switchblade snippets remove ";hi"
+```
+
+`expand` prints the text. `--copy` puts it on the clipboard and `--paste` pastes it into the front app. A
+missing argument is an error that names it. `{selection}` is empty here.
+
+## Quicklinks and import
+
+```sh
+switchblade quicklinks list
+switchblade quicklinks add wiki "https://example.com/?q={query}" --name Wiki
+switchblade quicklinks remove wiki
+switchblade quicklinks save-tab --keyword now
+switchblade import export.json --dry-run    # Raycast, Alfred, Espanso and other formats
+```
+
+## GIFs
+
+```sh
+switchblade gif ./clip.mp4 0:02-0:05 "Hello"
+```

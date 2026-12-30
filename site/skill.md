@@ -1,6 +1,6 @@
 ---
 name: switchblade
-description: "Control the Switchblade launcher from the CLI or MCP: inspect state, search, run commands, manage settings, quicklinks, snippets, imports, extensions, and GIFs."
+description: "Control the Switchblade launcher from the CLI or MCP: search and run anything, act on results, run extensions, manage windows, hotkeys, favorites, settings, quicklinks and snippets, and use emoji, menus, audio, timers and the calculator."
 ---
 
 # Switchblade
@@ -22,7 +22,7 @@ On Linux, the built-in Summon Hotkey defaults to `Alt+Space` using X11 or the Wa
 
 ## Control CLI (`switchblade ctl`)
 
-Most subcommands work with or without `ctl` and print one JSON line: `{"ok":true,"data":...}` (exit `0`) or `{"ok":false,"error":"..."}` (exit `1`). Invalid CLI arguments exit `2`.
+Every subcommand works with or without `ctl`, and `switchblade <command> --help` explains it. The commands in this section print one JSON line. The commands in [Features](#features) print short text, or the same JSON with `--json`: `{"ok":true,"data":...}` (exit `0`) or `{"ok":false,"error":"..."}` (exit `1`). Invalid CLI arguments exit `2`.
 
 Pass `--socket PATH` before the subcommand (or set `SWITCHBLADE_CONTROL_SOCK`) to target a specific instance. Without `--socket`, `status`, `search` (commands, quicklinks, snippets, inline answers), `commands`, `config`, `quicklinks`, `snippets`, `import`, `ai-model`, `opencode-url`, `opencode-password`, and `active-tab` fall back to offline execution when Switchblade is not running.
 
@@ -66,6 +66,36 @@ switchblade ctl import <path> [--format FMT] [--dry-run]
 
 Include `{query}` in a quicklink URL to make it searchable. `import` formats: `auto`, `raycast`, `alfred`, `espanso`, `csv`, `macos-plist`, `textexpander`, `json`.
 
+## Features
+
+These need the running app. Errors go to stderr, and the exit code is `0` only on success. Private data (window titles, snippets, menus, timer labels, calculator history) needs an app started with `--allow-private` or `--demo`. Anything that deletes, closes or quits needs `--confirm`.
+
+```sh
+switchblade actions list <query> [--row N]                 # the ⌘K actions of a search result
+switchblade actions run <query> --action <id> [--confirm]  # copy-path, reveal, quit, hide-item, ...
+switchblade ext run <pack/command> [args...] [--query TEXT] [--json]
+switchblade ext act <session> [row] [--action ID]          # a list or form stays open as a session
+switchblade ext submit <session> field=value               # also: view, back, close, refresh, status, menu-bar
+switchblade hotkeys list | set <item> <chord> [--replace] | remove <item>
+switchblade aliases list | set <item> <alias> | remove <item>
+switchblade favorites list | add <item> [--first] | remove <item>
+switchblade hidden list | add <item> | remove <item>
+switchblade windows list [query]                           # numbers, apps, titles
+switchblade windows focus|minimize|close|hide|quit <number or words> [--confirm]
+switchblade windows displays | commands | run <command>    # run left-half, or a custom size
+switchblade windows layout list|apply|save|rename|delete <name>
+switchblade windows size list|set|delete <name> [--width 50%] [--height 800] [--position right]
+switchblade emoji search|copy|keywords|tone <text>
+switchblade menu list [query] | press "File > Save" --confirm
+switchblade audio list | output <device> | input <device> | volume <0-100> | mute | unmute
+switchblade keep-awake [on|off]
+switchblade calc <expression> | calc history
+switchblade timers list | start 10m tea | pause|resume|reset|remove [number] | add <seconds> | clear
+switchblade snippets expand <keyword> --set NAME=VALUE [--copy | --paste]
+```
+
+An item is its key from `search`, or its exact title.
+
 ## Settings (`switchblade config`)
 
 Applies immediately when running, or writes atomically under an advisory lock when offline. Never prints secrets.
@@ -89,7 +119,7 @@ Key settings (run `config list` for every key, type, default, allowed values, an
 - `clipboard.enabled`, `clipboard.enter_action`, `clipboard.link_previews`, `clipboard.retention`, `clipboard.max_items`, `clipboard.max_bytes`, `clipboard.ignore_secrets`, `clipboard.ignored_apps`, `clipboard.ignored_patterns`.
 - `extensions.disabled`, `opencode.url`, `opencode.ai_model`, `opencode.password_set` (read-only), `labs.expand_motion`, `labs.gif_mode`.
 
-`config reset --all` resets all settings (including `summon_hotkey` to `auto` and `hotkey_toggle_visibility` to `false`) while preserving pins, aliases, custom per-item hotkeys, hidden items, `launch_at_login`, and the stored OpenCode password. There is no `ctl` verb for aliases or custom per-item hotkeys; edit those in Settings or via `⌘K` on a row.
+`config reset --all` resets all settings (including `summon_hotkey` to `auto` and `hotkey_toggle_visibility` to `false`) while preserving pins, aliases, custom per-item hotkeys, hidden items, `launch_at_login`, and the stored OpenCode password. Use `hotkeys`, `aliases`, `favorites` and `hidden` for those.
 
 Related OpenCode helpers:
 
@@ -101,12 +131,17 @@ switchblade ctl opencode-password [<password> | --clear]
 
 ## MCP server (`switchblade mcp`)
 
-Run `switchblade mcp [--socket PATH]` as a stdio JSON-RPC 2.0 server (protocol `2024-11-05`). It exposes 24 tools backed by the same control protocol and offline fallback:
+Run `switchblade mcp [--socket PATH]` as a stdio JSON-RPC 2.0 server (protocol `2024-11-05`). Its tools use the same control protocol and offline fallback. `tools/list` gives the arguments of each:
 
 - **Status & UI:** `switchblade_status`, `switchblade_inspect`, `switchblade_screenshot`, `switchblade_logs_tail`, `switchblade_show`, `switchblade_hide`, `switchblade_quit`, `switchblade_switch_mode`, `switchblade_toast`
 - **Search & actions:** `switchblade_search`, `switchblade_run`, `switchblade_active_tab`
 - **Quicklinks & snippets:** `switchblade_quicklinks_list`, `switchblade_quicklinks_add` (supports `orig_keyword` to update/rename), `switchblade_quicklinks_remove`, `switchblade_quicklinks_save_active_tab`, `switchblade_snippets_list`, `switchblade_snippets_add`, `switchblade_snippets_remove`, `switchblade_import`
 - **Settings:** `switchblade_config_list`, `switchblade_config_get`, `switchblade_config_set`, `switchblade_config_reset`
+- **Row actions:** `switchblade_actions_list`, `switchblade_actions_run`
+- **Extensions:** `switchblade_ext_run`, `_view`, `_act`, `_submit`, `_back`, `_close`, `_refresh`, `_status`, `_menu_bar`
+- **Items:** `switchblade_hotkeys_list|set|remove`, `switchblade_aliases_list|set|remove`, `switchblade_favorites_list|add|remove`, `switchblade_hidden_list|add|remove`
+- **Windows:** `switchblade_windows_list|act|displays|commands|run`, `switchblade_layouts_list|apply|save|rename|delete`, `switchblade_sizes_list|set|delete`
+- **Tools:** `switchblade_emoji_search|copy|keywords|tone`, `switchblade_menu_list|press`, `switchblade_audio_list|switch|volume|mute`, `switchblade_keep_awake`, `switchblade_calc`, `switchblade_calc_history`, `switchblade_timers_list|start|act`, `switchblade_snippets_expand`
 
 ## Extensions (`switchblade ext`)
 
