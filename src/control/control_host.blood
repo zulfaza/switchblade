@@ -107,7 +107,7 @@ pub fn host_ctl_reply(host: HostHandle, req_id: u64, resp: str) needs { ControlS
     ControlSocket.reply(host, req_id, resp)
 }
 
-priv fn host_ctl_call(path: str, req_json: str) -> Option<str> needs { ControlSocket } {
+priv fn host_ctl_call(path: str, req_json: str) -> CtlCall needs { ControlSocket } {
     ControlSocket.call(path, req_json)
 }
 
@@ -117,12 +117,16 @@ priv fn host_stdin_readline() -> Option<str> needs { ControlSocket } {
 }
 
 /// Send a control request to `explicit_sock` (if non-empty) or the default socket, falling back
-/// to offline config mode only when no explicit `--socket` override was given.
+/// to offline config mode only when no explicit `--socket` override was given. A `notes.*` request that
+/// reached the app never runs again offline, so no text is added twice.
 priv fn ctl_send_to_or_offline(home: str, explicit_sock: str, req_json: str) -> str needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let sock = if explicit_sock.len() > 0 { explicit_sock.clone() } else { ctl_socket_path(home) }
+    let notes = ctl_notes_op(req_json)
+    if notes && req_json.len() > CTL_NOTES_REQUEST_MAX { return ctl_err_json(CTL_NOTES_TOO_LONG) }
     match host_ctl_call(sock, req_json) {
-        .Some(resp) => resp
-        .None => if explicit_sock.len() > 0 {
+        CtlCall.Reply { text } => text
+        CtlCall.NoReply if notes => ctl_err_json("Switchblade is running but didn't answer. The change may be done: check the note before you try again")
+        CtlCall.NoServer | CtlCall.NoReply => if explicit_sock.len() > 0 {
             ctl_err_json("failed to connect to control socket: $sock")
         } else {
             ctl_dispatch_offline(home, req_json)
@@ -201,6 +205,8 @@ priv fn app_drain_control_requests(
         }
         if json_parse(body) is .Some(req) && control_parse_op(json_str(req, "op")) is ControlOp.NotesSearch {
             if app_ctl_notes_wait(mut st, req_id, req) { continue }
+        } else if ctl_notes_op(body) && app_notes_hold(mut st, req_id, body, now_ns) {
+            continue
         }
         let resp = ctl_dispatch_live(mut st, mut vs, host, body, now_ns)
         host_ctl_reply(host, req_id, resp)
@@ -218,7 +224,7 @@ priv fn app_handle_control_requests(mut st: LauncherState, mut vs: LauncherViewS
 priv fn cli_try_forward_startup_url(home: str, explicit_sock: str, raw_url: str) -> Option<u8> needs { ControlSocket, std.os.Libc, std.sys.Env } {
     let sock = if explicit_sock.len() > 0 { explicit_sock.clone() } else { ctl_socket_path(home) }
     let req = ctl_req_json("open_url", CtlOpenUrlArgs { url: raw_url.clone() })
-    match host_ctl_call(sock, req) {
+    match CtlCall.text(host_ctl_call(sock, req)) {
         .Some(resp) => {
             if ctl_response_is_ok(resp) {
                 .Some(0)
