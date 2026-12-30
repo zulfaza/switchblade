@@ -135,6 +135,7 @@ static void test_action_target_resolution(void) {
     assert(wm_action_allows_pid_fallback(SWITCHBLADE_WIN_OP_FOCUS) == 1);
     assert(wm_action_allows_pid_fallback(SWITCHBLADE_WIN_OP_CLOSE) == 0);
     assert(wm_action_allows_pid_fallback(SWITCHBLADE_WIN_OP_MINIMIZE) == 0);
+    assert(wm_action_allows_pid_fallback(SWITCHBLADE_WIN_OP_UNMINIMIZE) == 0);
     assert(wm_action_allows_pid_fallback(SWITCHBLADE_WIN_OP_QUIT) == 0);
     assert(wm_action_allows_pid_fallback(0u) == 0);
 
@@ -142,15 +143,18 @@ static void test_action_target_resolution(void) {
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_FOCUS, win_a, pid, 1, pid, win_b) == win_a);
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_CLOSE, win_a, pid, 1, pid, win_b) == win_a);
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_MINIMIZE, win_a, pid, 1, pid, win_b) == win_a);
+    assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_UNMINIMIZE, win_a, pid, 1, pid, win_b) == win_a);
 
     // Once A closes, Close and Minimize must never redirect to sibling window B in the same process.
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_CLOSE, win_a, pid, 0, 0u, win_b) == 0u);
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_MINIMIZE, win_a, pid, 0, 0u, win_b) == 0u);
+    assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_UNMINIMIZE, win_a, pid, 0, 0u, win_b) == 0u);
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_FOCUS, win_a, pid, 0, 0u, win_b) == win_b);
 
     // A handle recycled by another process is also rejected for Close and Minimize.
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_CLOSE, win_a, pid, 1, other_pid, win_b) == 0u);
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_MINIMIZE, win_a, pid, 1, other_pid, win_b) == 0u);
+    assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_UNMINIMIZE, win_a, pid, 1, other_pid, win_b) == 0u);
     assert(wm_resolve_action_target(SWITCHBLADE_WIN_OP_FOCUS, win_a, pid, 1, other_pid, win_b) == win_b);
 
     // Missing wid or pid never targets a sibling for Close or Minimize.

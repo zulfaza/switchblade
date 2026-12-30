@@ -722,7 +722,7 @@ static void win_action_run(WinAction *a) {
     }
     HWND hwnd = win_find_window_for_op(pid, a->wid, a->op);
     if (!hwnd) {
-        if (a->op == SWITCHBLADE_WIN_OP_CLOSE || a->op == SWITCHBLADE_WIN_OP_MINIMIZE) {
+        if (a->op == SWITCHBLADE_WIN_OP_CLOSE || a->op == SWITCHBLADE_WIN_OP_MINIMIZE || a->op == SWITCHBLADE_WIN_OP_UNMINIMIZE) {
             win_publish_snapshot(a->host);
         }
         return;
@@ -760,7 +760,7 @@ uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pi
         switchblade_win_suppress_focus_restore();
         return win_apply_focus(hwnd) ? 1u : 0u;
     }
-    if ((op == SWITCHBLADE_WIN_OP_CLOSE || op == SWITCHBLADE_WIN_OP_MINIMIZE) &&
+    if ((op == SWITCHBLADE_WIN_OP_CLOSE || op == SWITCHBLADE_WIN_OP_MINIMIZE || op == SWITCHBLADE_WIN_OP_UNMINIMIZE) &&
         !win_find_window_for_op((DWORD)pid, wid, op)) {
         return 0u;
     }
