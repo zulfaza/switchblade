@@ -12,6 +12,21 @@ pub enum ClipFileState {
     File,
     Folder,
     Missing,
+    /// Not readable, or on a volume that did not answer in time.
+    Unknown,
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ClipFileState.is_there(s: ClipFileState) -> bool {
+    s is ClipFileState.File | ClipFileState.Folder
+}
+
+/// One finished check of a clip's paths.
+pub struct ClipFilesCheck {
+    pub seq: u64
+    pub states: Vec<ClipFileState>
+    /// Whether the app in front and the panel were still the same as at the start.
+    pub same_target: bool
 }
 
 /// The newest background check of a file clip's paths. Session-local, like the paste stack.
@@ -102,9 +117,7 @@ priv fn app_clip_file_action(mut st: LauncherState, host: HostHandle, ci: u64, a
         host_haptic(host, HapticKind.Alignment)
         return ()
     }
-    if clip_first_missing(clip_files_states(st.clipboard, clip.id)) {
-        app_clip_files_refused(mut st, ci, now_ns)
-    } else if action is RowActionKind.QuickLook {
+    if action is RowActionKind.QuickLook {
         if clip.files.len() != 1 { return () }
         if !st.is_live() {
             app_refuse(mut st, "Quick Look disabled in demo", now_ns)
@@ -196,20 +209,21 @@ priv fn clip_files_from_column(col: str) -> Vec<str> {
     if clip_files_ok(out) { out } else { [] }
 }
 
-/// A finished check: its number and one state per path.
-priv fn clip_files_parse_probe(raw: str) -> Option<(u64, Vec<ClipFileState>)> {
+/// The host's record of a finished check: its number, one letter per path and `s` for the same target.
+priv fn clip_files_parse_probe(raw: str) -> Option<ClipFilesCheck> {
     let cols: Vec<str> = std.text.split(raw, "\t")
-    if cols.len() != 2 { return .None }
+    if cols.len() != 3 { return .None }
     let seq = std.num.parse_u64(cols[0]) ?? return .None
     let states: Vec<ClipFileState> = []
     for i: u64 in 0..cols[1].len() {
         states.push(match cols[1].byte(i) {
             'f' => ClipFileState.File
             'd' => ClipFileState.Folder
-            _ => ClipFileState.Missing
+            'm' => ClipFileState.Missing
+            _ => ClipFileState.Unknown
         })
     }
-    .Some((seq, states))
+    .Some(ClipFilesCheck { seq, states, same_target: cols[2] == "s" })
 }
 
 /// What the last check found for clip `id`, one state per file; none while it is unknown.
@@ -243,9 +257,13 @@ priv fn clip_files_label(e: ClipEntry) -> str {
     if e.files.len() == 1 { clip_path_name(e.files[0]) } else { "${e.files.len()} files" }
 }
 
-/// Why a file clip was neither pasted nor copied.
-priv fn clip_files_missing_toast(e: ClipEntry) -> str {
-    if e.files.len() == 1 { "${clip_path_name(e.files[0])} is no longer there" } else { "Some of these files are no longer there" }
+/// Why the files of a clip were not used: gone when the check found one missing, else not opened.
+priv fn clip_files_refusal(e: ClipEntry, states: Vec<ClipFileState>) -> str {
+    let gone = clip_missing_count(states) > 0
+    if e.files.len() == 1 {
+        let name = clip_path_name(e.files[0])
+        if gone { "$name is no longer there" } else { "Couldn’t open $name" }
+    } else if gone { "Some of these files are no longer there" } else { "Couldn’t open some of these files" }
 }
 
 @budget(max_heap_allocs: 0)
@@ -288,22 +306,15 @@ priv fn app_clip_files_check_selected(mut st: LauncherState, host: HostHandle) n
         ClipFilesProbe.Idle => false
     }
     if known { return () }
-    st.clipboard.files_probe = ClipFilesProbe.Checking { id, seq: Clipboard.probe_files(host, st.clipboard.items[ci].files) }
+    st.clipboard.files_probe = ClipFilesProbe.Checking { id, seq: Clipboard.probe_files(host, st.clipboard.items[ci].files, true) }
 }
 
-/// Take a finished check when it answers the one in flight.
-priv fn app_clip_files_checked(mut st: LauncherState, host: HostHandle) needs { Clipboard } {
-    let (seq, states) = clip_files_parse_probe(Clipboard.read_files_probe(host)) ?? return ()
-    if st.clipboard.files_probe is ClipFilesProbe.Checking { id, seq: want } && want == seq {
-        st.clipboard.files_probe = ClipFilesProbe.Ready { id, states }
-        st.dirty = true
-    }
-}
-
-/// Say that files of clip `ci` are gone, and check them again so the view shows which.
+/// Say why the files of clip `ci` were not used, and check them again so the view shows which.
 priv fn app_clip_files_refused(mut st: LauncherState, ci: u64, now_ns: u64) {
+    let e = st.clipboard.items[ci].clone()
+    let why = clip_files_refusal(e, clip_files_states(st.clipboard, e.id))
     st.clipboard.files_probe = ClipFilesProbe.Idle
-    app_set_toast(mut st, clip_files_missing_toast(st.clipboard.items[ci]), now_ns)
+    app_refuse(mut st, why, now_ns)
 }
 
 /// The preview card of a file clip: one row per file with its icon, name and whether it is gone, and a

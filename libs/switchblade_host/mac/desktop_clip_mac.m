@@ -256,14 +256,16 @@ NSArray<NSString *> *clip_files_split(const uint8_t *paths, uint64_t len) {
     return out;
 }
 
-NSArray<NSURL *> *desktop_existing_file_urls(const uint8_t *paths, uint64_t len) {
+// Only a lone path is looked up here. A group is checked first by switchblade_mac_clip_files_probe, off the
+// main thread, so its URLs are made without a file access.
+NSArray<NSURL *> *desktop_file_urls(const uint8_t *paths, uint64_t len) {
     NSArray<NSString *> *list = clip_files_split(paths, len);
     if (!list) return nil;
-    NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:list.count];
-    for (NSString *p in list) {
-        if (![[NSFileManager defaultManager] fileExistsAtPath:p]) return nil;
-        [urls addObject:[NSURL fileURLWithPath:p]];
+    if (list.count == 1) {
+        return [[NSFileManager defaultManager] fileExistsAtPath:list[0]] ? @[[NSURL fileURLWithPath:list[0]]] : nil;
     }
+    NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:list.count];
+    for (NSString *p in list) [urls addObject:[NSURL fileURLWithPath:p isDirectory:NO]];
     return urls;
 }
 
@@ -276,7 +278,7 @@ uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *path
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || !path || path_len == 0 || d->headless) return 0uLL;
     @autoreleasepool {
-        NSArray<NSURL *> *urls = desktop_existing_file_urls(path, path_len);
+        NSArray<NSURL *> *urls = desktop_file_urls(path, path_len);
         if (!urls) return 0uLL;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         bool ok = desktop_write_files_pb(pb, urls);
@@ -289,7 +291,7 @@ uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, 
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || !path || path_len == 0 || d->headless) return 0uLL;
     @autoreleasepool {
-        NSArray<NSURL *> *urls = desktop_existing_file_urls(path, path_len);
+        NSArray<NSURL *> *urls = desktop_file_urls(path, path_len);
         if (!urls) return 0uLL;
         return desktop_run_paste_back_tx(host, d, true, 0uLL, ^bool(NSPasteboard *pb) {
             return desktop_write_files_pb(pb, urls);

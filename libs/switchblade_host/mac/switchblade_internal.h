@@ -52,6 +52,8 @@ void                   switchblade_thumbs_destroy(SwitchbladeThumbCache *tc);
 
 // File previews (file_preview_mac.m): a retained first page or frame, NULL for other types or on failure.
 CGImageRef switchblade_file_preview_image(NSURL *url, CGFloat max_px);
+// False for a file that is missing, only in the cloud, or too large to draw as a preview.
+bool       switchblade_file_can_preview(NSURL *url);
 // False for a missing file and for one whose contents are only in the cloud, which a read would download.
 bool       switchblade_file_is_local(const char *path);
 // Most of a PDF's text that is kept for search, in UTF-16 units.

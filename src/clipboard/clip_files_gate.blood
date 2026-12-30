@@ -1,0 +1,118 @@
+/// Runs a step that uses the files of a clip only after the host found them. The check runs off the main
+/// thread, and the step is dropped when the app in front, the panel or the selection changed meanwhile.
+namespace switchblade
+
+/// What waits for the check.
+@derive(Copy)
+pub enum ClipFilesStep {
+    Action { action: RowActionKind },
+    RootPaste,
+    RootCopy,
+    StackNext,
+    DeckCard { index: u64 },
+    Sequence { index: u64 },
+    CommandLine { paste: bool },
+}
+
+@derive(Copy)
+pub struct ClipFilesWait {
+    pub seq: u64
+    pub id: ClipId
+    pub step: ClipFilesStep
+    pub visible: bool
+    pub mode: ViewMode
+    pub started_ns: u64
+}
+
+/// What came of a `CommandLine` step, for the next request about the same clip.
+pub struct ClipFilesAnswer {
+    pub id: ClipId
+    pub paste: bool
+    pub outcome: Result<str, str>
+    pub at_ns: u64
+}
+
+/// The host answers within two seconds, so a later answer was lost.
+priv const CLIP_FILES_WAIT_NS: u64 = 4_000_000_000
+
+/// Whether `action` opens, pastes or copies the files themselves.
+@budget(max_heap_allocs: 0)
+priv fn clip_action_uses_files(action: RowActionKind) -> bool {
+    action is RowActionKind.PasteClip | RowActionKind.CopyResult | RowActionKind.PasteStay | RowActionKind.Open | RowActionKind.RevealInFinder | RowActionKind.QuickLook
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_clip_files_waiting(st: LauncherState, now_ns: u64) -> bool {
+    st.rt.files_wait is .Some(w) && now_ns >= w.started_ns && now_ns - w.started_ns < CLIP_FILES_WAIT_NS
+}
+
+/// True when `step` may use the files of clip `ci` now. Otherwise the check starts and runs `step` when the
+/// files are there. Hosts without the check look the files up themselves.
+priv fn app_clip_files_ready(mut st: LauncherState, host: HostHandle, ci: u64, step: ClipFilesStep, now_ns: u64) -> bool needs { AppServices } {
+    let e = st.clipboard.items[ci].clone()
+    if !(e.kind is ClipKind.File) || !st.is_live() || st.rt.files_found == Option<ClipId>.Some(e.id) { return true }
+    if app_clip_files_waiting(st, now_ns) { return false }
+    let seq = Clipboard.probe_files(host, e.files, false)
+    if seq == 0 {
+        if !st.platform.is_macos() { return true }
+        app_refuse_over_apps(mut st, host, clip_files_refusal(e, []), now_ns)
+        return false
+    }
+    st.rt.files_wait = .Some(ClipFilesWait { seq, id: e.id, step, visible: st.visible, mode: st.mode, started_ns: now_ns })
+    false
+}
+
+/// Take the finished checks: for the view of the selected clip, and for the step that waits.
+priv fn app_clip_files_checked(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    while clip_files_parse_probe(Clipboard.read_files_probe(host)) is .Some(check) {
+        if st.clipboard.files_probe is ClipFilesProbe.Checking { id, seq } && seq == check.seq {
+            st.clipboard.files_probe = ClipFilesProbe.Ready { id, states: check.states.clone() }
+            st.dirty = true
+        }
+        if st.rt.files_wait is .Some(w) && w.seq == check.seq {
+            st.rt.files_wait = .None
+            let mark = ctl_message_mark(mut st)
+            app_clip_files_go_on(mut st, host, w, check, now_ns)
+            if w.step is ClipFilesStep.CommandLine { paste } {
+                st.rt.files_answer = .Some(ClipFilesAnswer { id: w.id, paste, outcome: ctl_outcome_since(st, mark), at_ns: now_ns })
+            }
+        }
+    }
+}
+
+priv fn app_clip_files_go_on(mut st: LauncherState, host: HostHandle, w: ClipFilesWait, check: ClipFilesCheck, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_find_id(st.clipboard.items, w.id) ?? return app_refuse_over_apps(mut st, host, "Clip no longer in history", now_ns)
+    let same_row = !(w.step is ClipFilesStep.Action { .. }) || clip_selected_item_idx(st) == Option<u64>.Some(ci)
+    if !check.same_target || st.visible != w.visible || st.mode != w.mode || !same_row {
+        return app_refuse_over_apps(mut st, host, "Cancelled · The app or the window changed", now_ns)
+    }
+    let first_only = w.step is ClipFilesStep.Action { action: RowActionKind.Open | RowActionKind.RevealInFinder | RowActionKind.QuickLook }
+    let found = if first_only { check.states.len() > 0 && check.states[0].is_there() } else { check.states.all(|s: ClipFileState| -> bool { s.is_there() }) }
+    if !found && !(w.step is ClipFilesStep.Sequence { .. }) {
+        st.clipboard.files_probe = ClipFilesProbe.Ready { id: w.id, states: check.states.clone() }
+        return app_clip_files_refused(mut st, ci, now_ns)
+    }
+    st.rt.files_found = .Some(w.id)
+    match w.step {
+        ClipFilesStep.Action { action } => app_exec_clip_action(mut st, host, action, now_ns)
+        ClipFilesStep.RootPaste | ClipFilesStep.RootCopy => app_root_file_clip(mut st, host, ci, w.step, now_ns)
+        ClipFilesStep.StackNext => { let _ = app_exec_deck_action(mut st, host, RowActionKind.StackPasteNext, now_ns) }
+        ClipFilesStep.DeckCard { index } => app_paste_deck_paste_at(mut st, host, index, 0.0, 0.0, now_ns)
+        ClipFilesStep.CommandLine { paste } => { let _ = ctl_clip_apply(mut st, host, ci, ClipPasteStyle.Rich, paste, now_ns) }
+        ClipFilesStep.Sequence { index } => app_paste_sequence_from(mut st, host, if found { index } else { index + 1 }, now_ns)
+    }
+    st.rt.files_found = .None
+}
+
+/// Paste or copy file clip `ci` from its Root row.
+priv fn app_root_file_clip(mut st: LauncherState, host: HostHandle, ci: u64, step: ClipFilesStep, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !app_clip_files_ready(mut st, host, ci, step, now_ns) { return () }
+    if step is ClipFilesStep.RootPaste {
+        if !app_paste_clip(mut st, host, ci, ClipPasteStyle.Rich, "clip", now_ns) { app_clip_refused(mut st, ci, now_ns) }
+    } else if app_copy_clip(st, host, ci) {
+        host_haptic(host, HapticKind.Alignment)
+        app_set_toast(mut st, "Copied ${clip_files_label(st.clipboard.items[ci])}", now_ns)
+    } else {
+        app_clip_refused(mut st, ci, now_ns)
+    }
+}

@@ -1,5 +1,6 @@
 /// Paste Clips in Sequence: each run pastes the next older clip, so one hotkey fills a form with several
-/// copies. A new copy or a pause starts again from the newest clip. History order does not change.
+/// copies. A new copy or a pause starts again from the newest clip. History order does not change, and only a
+/// paste that the host sent moves the sequence on.
 namespace switchblade
 
 /// Longest pause between two runs of one sequence.
@@ -55,14 +56,19 @@ priv fn clip_as_return_pastes(e: ClipEntry, enter: ClipEnterAction) -> ClipEntry
 }
 
 /// Say `msg` in the panel, or over the other app while the panel is hidden.
-priv fn app_paste_sequence_say(mut st: LauncherState, host: HostHandle, msg: str, now_ns: u64) needs { AppServices } {
+priv fn app_say_over_apps(mut st: LauncherState, host: HostHandle, msg: str, now_ns: u64) needs { AppServices } {
     if !st.visible && st.is_live() { host_ai_toast(host, msg, 1500) }
     app_set_toast(mut st, msg, now_ns)
 }
 
+priv fn app_refuse_over_apps(mut st: LauncherState, host: HostHandle, reason: str, now_ns: u64) needs { AppServices } {
+    app_say_over_apps(mut st, host, reason, now_ns)
+    app_mark_refused(mut st)
+}
+
 /// Paste the next clip of the sequence. A clip whose file is missing is passed over.
 priv fn app_paste_sequence_run(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    if app_paste_busy(mut st, now_ns) || paste_sequence_too_soon(st.rt.paste_sequence, now_ns) { return () }
+    if app_paste_busy(mut st, now_ns) || paste_sequence_too_soon(st.rt.paste_sequence, now_ns) { return app_mark_refused(mut st) }
     if st.is_live() {
         provide { Arena } {
             let buf: [u8] = std.slice.new<u8>(CLIP_POLL_CAP, 0)
@@ -70,28 +76,37 @@ priv fn app_paste_sequence_run(mut st: LauncherState, mut vs: LauncherViewState,
         }
         if !st.visible && !host_ax_is_trusted() { app_summon(mut st, mut vs, host, now_ns) }
     }
+    if st.clipboard.items.len() == 0 { return app_refuse_over_apps(mut st, host, "No copied items to paste yet", now_ns) }
+    app_paste_sequence_from(mut st, host, paste_sequence_next(st.rt.paste_sequence, st.clipboard, now_ns), now_ns)
+}
+
+/// Paste the first clip at `first` or later whose file is there.
+priv fn app_paste_sequence_from(mut st: LauncherState, host: HostHandle, first: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let total = st.clipboard.items.len()
-    if total == 0 { return app_paste_sequence_say(mut st, host, "No copied items to paste yet", now_ns) }
-    for ix: u64 in paste_sequence_next(st.rt.paste_sequence, st.clipboard, now_ns)..total {
+    for ix: u64 in first..total {
+        if !app_clip_files_ready(mut st, host, ix, ClipFilesStep.Sequence { index: ix }, now_ns) { return () }
         let e = clip_as_return_pastes(st.clipboard.items[ix], st.overrides.clip_enter_action)
         let outcome = app_deliver_queued_clip(mut st, host, e)
         if outcome is PasteTogetherOutcome.Failed && !e.kind.is_text() { continue }
         if outcome is PasteTogetherOutcome.PrimerOpened { return () }
-        if outcome is PasteTogetherOutcome.Failed { return app_paste_sequence_say(mut st, host, "Couldn’t paste the clip", now_ns) }
-        st.rt.paste_sequence = PasteSequence.Walking {
+        if outcome is PasteTogetherOutcome.Failed { return app_refuse_over_apps(mut st, host, "Couldn’t paste the clip", now_ns) }
+        let next = PasteSequence.Walking {
             newest: st.clipboard.items[0].id,
             newest_at_s: st.clipboard.items[0].copied_at_s,
             last: e.id,
             last_ix: ix,
             ran_ns: now_ns,
         }
-        if outcome is PasteTogetherOutcome.Pending { .. } {
-            if st.visible { app_hide(mut st, host) }
+        let place = "clip ${ix + 1} of $total"
+        if outcome is PasteTogetherOutcome.Pending { ticket } {
+            app_await_paste(mut st, host, ticket, PasteReceiptUse.Sequence { next }, now_ns)
+        } else if outcome is PasteTogetherOutcome.Pasted {
+            st.rt.paste_sequence = next
+            app_say_over_apps(mut st, host, "Pasted $place", now_ns)
         } else {
-            let done = if outcome is PasteTogetherOutcome.Pasted { "Pasted" } else { "Copied" }
-            app_paste_sequence_say(mut st, host, "$done clip ${ix + 1} of $total", now_ns)
+            app_refuse_over_apps(mut st, host, "Couldn’t paste · Copied $place", now_ns)
         }
         return ()
     }
-    app_paste_sequence_say(mut st, host, "No older clip to paste", now_ns)
+    app_refuse_over_apps(mut st, host, "No older clip to paste", now_ns)
 }

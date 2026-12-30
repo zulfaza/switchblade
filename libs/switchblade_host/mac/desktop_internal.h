@@ -231,7 +231,7 @@ DESKTOP_INTERNAL bool pasteboard_items_have_lazy_promises(NSArray<NSPasteboardIt
 DESKTOP_INTERNAL bool pasteboard_has_lazy_promises(NSPasteboard *pb);
 DESKTOP_INTERNAL void switchblade_clip_watch_shutdown(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL bool pb_is_blocked(NSPasteboard *pb, NSRunningApplication *front);
-DESKTOP_INTERNAL NSArray<NSURL *> *desktop_existing_file_urls(const uint8_t *paths, uint64_t len);
+DESKTOP_INTERNAL NSArray<NSURL *> *desktop_file_urls(const uint8_t *paths, uint64_t len);
 DESKTOP_INTERNAL bool desktop_write_files_pb(NSPasteboard *pb, NSArray<NSURL *> *urls);
 DESKTOP_INTERNAL void clip_poll_take(SwitchbladeDesktop *d, NSInteger cc, NSRunningApplication *front);
 // Path lists cross the ABI as UTF-8 paths separated by one NUL byte, the only byte a path cannot hold.

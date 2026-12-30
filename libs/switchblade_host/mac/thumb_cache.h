@@ -10,6 +10,7 @@
 #define THUMB_SLOT_CAP     240u
 #define THUMB_READY_CAP    128u
 #define THUMB_INFLIGHT_CAP 256u
+#define THUMB_PREVIEW_MAX_PX 1536
 
 typedef struct {
     bool     used;
@@ -39,6 +40,7 @@ struct SwitchbladeThumbCache {
     bool             no_network;
     _Atomic bool     shutdown;
     dispatch_queue_t q;
+    dispatch_queue_t preview_q; // files of any size and place, so icons never wait for one
     dispatch_group_t favicon_grp;
     NSURLSession    *favicon_sess;
     pthread_mutex_t  mu;

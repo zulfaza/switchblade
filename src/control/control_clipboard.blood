@@ -91,22 +91,47 @@ priv fn ctl_clip_get(e: ClipEntry) -> Result<str, str> {
     .Ok("{${ctl_clip_fields(e)},\"text\":${jstr(text)},\"image_path\":$path,\"files\":${std.json.encode<Vec<str>>(e.files)}}")
 }
 
-/// Copy or paste clip `at`, and move it to the top as the panel does. The answer is what was done.
-priv fn ctl_clip_use(mut st: LauncherState, host: HostHandle, at: u64, req: std.json.Value, paste: bool, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+/// Copy or paste clip `at`, and move it to the top as the panel does. The answer is what was done, or
+/// `.None` while the background check looks for the files of the clip.
+priv fn ctl_clip_use(mut st: LauncherState, host: HostHandle, at: u64, req: std.json.Value, paste: bool, now_ns: u64) -> Result<Option<str>, str> needs { AppServices, std.sys.Clock } {
     if paste && st.is_live() && !host_ax_is_trusted() { return .Err("Switchblade needs Accessibility access to paste: allow it in System Settings, Privacy & Security") }
+    let style = if json_bool(req, "plain", false) { ClipPasteStyle.Plain } else { ClipPasteStyle.Rich }
+    if st.clipboard.items[at].kind is ClipKind.File && (!paste || style is ClipPasteStyle.Rich) {
+        if ctl_clip_answer(mut st, st.clipboard.items[at].id, paste, now_ns) is .Some(outcome) {
+            let said = outcome?
+            return .Ok(.Some(ctl_clip_done_text(move said, paste)))
+        }
+        let mark = ctl_message_mark(mut st)
+        if !app_clip_files_ready(mut st, host, at, ClipFilesStep.CommandLine { paste }, now_ns) {
+            let _ = ctl_outcome_since(st, mark)?
+            return .Ok(.None)
+        }
+    }
+    let said = ctl_clip_apply(mut st, host, at, style, paste, now_ns)?
+    .Ok(.Some(ctl_clip_done_text(move said, paste)))
+}
+
+/// Take what the file check of an earlier request did with clip `id`.
+priv fn ctl_clip_answer(mut st: LauncherState, id: ClipId, paste: bool, now_ns: u64) -> Option<Result<str, str>> {
+    let answer = std.mem.replace(mut st.rt.files_answer, Option<ClipFilesAnswer>.None) ?? return .None
+    if answer.id != id || answer.paste != paste || now_ns < answer.at_ns || now_ns - answer.at_ns >= CLIP_FILES_WAIT_NS { return .None }
+    .Some(answer.outcome)
+}
+
+priv fn ctl_clip_done_text(move said: str, paste: bool) -> str {
+    if said.len() > 0 { said } else if paste { "Pasted clip" } else { "Copied clip" }
+}
+
+priv fn ctl_clip_apply(mut st: LauncherState, host: HostHandle, at: u64, style: ClipPasteStyle, paste: bool, now_ns: u64) -> Result<str, str> needs { AppServices, std.sys.Clock } {
     let id = st.clipboard.items[at].id
     let mark = ctl_message_mark(mut st)
-    let style = if json_bool(req, "plain", false) { ClipPasteStyle.Plain } else { ClipPasteStyle.Rich }
     let done = if paste { app_paste_clip(mut st, host, at, style, "clip", now_ns) } else { app_copy_clip(st, host, at) }
-    if !done {
-        app_clip_refused(mut st, at, now_ns)
-        return .Err(ctl_message_since(st, mark))
-    }
+    if !done { app_clip_refused(mut st, at, now_ns) }
     let message = ctl_outcome_since(st, mark)?
     let keep = app_selected_clip_id(st)
     let _ = ClipboardHistory.promote(mut st.clipboard, id, now_epoch_s())
     app_after_clip_recorded(mut st, keep)
-    .Ok(if message.len() > 0 { message } else if paste { "Pasted clip" } else { "Copied clip" })
+    .Ok(message)
 }
 
 priv fn ctl_clip_pin(mut st: LauncherState, at: u64, on: bool) -> Result<str, str> needs { Store, std.sys.Clock } {
@@ -139,8 +164,10 @@ priv fn ctl_clipboard(mut st: LauncherState, host: HostHandle, op: ClipOp, req: 
     if ctl_clip_is_secret(st.overrides, st.clipboard.items[at]) { return .Err("no clip has the number $raw; see: switchblade clipboard list") }
     let message = match op {
         .List | .Get => return ctl_clip_get(st.clipboard.items[at])
-        .Copy => ctl_clip_use(mut st, host, at, req, false, now_ns)?
-        .Paste => ctl_clip_use(mut st, host, at, req, true, now_ns)?
+        .Copy | .Paste => match ctl_clip_use(mut st, host, at, req, op is .Paste, now_ns)? {
+            .Some(said) => said
+            .None => return .Ok(CTL_LOADING)
+        }
         .Pin => ctl_clip_pin(mut st, at, true)?
         .Unpin => ctl_clip_pin(mut st, at, false)?
         .Delete => ctl_clip_delete(mut st, at, req)?

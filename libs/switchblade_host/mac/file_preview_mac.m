@@ -7,6 +7,13 @@
 #include "switchblade_internal.h"
 
 #define FILE_PREVIEW_WAIT_S 4
+// A movie gives one frame without a read of the whole file; a PDF or an image can be read whole.
+#define FILE_PREVIEW_MOVIE_MAX (4ll * 1024 * 1024 * 1024)
+#define FILE_PREVIEW_FILE_MAX (64ll * 1024 * 1024)
+
+static UTType *file_preview_type(NSURL *url) {
+    return url.pathExtension.length > 0 ? [UTType typeWithFilenameExtension:url.pathExtension] : nil;
+}
 
 static CGImageRef file_preview_pdf(NSURL *url, CGFloat max_px) {
     CGPDFDocumentRef doc = CGPDFDocumentCreateWithURL((__bridge CFURLRef)url);
@@ -65,8 +72,15 @@ bool switchblade_file_is_local(const char *path) {
     return stat(path, &st) == 0 && (st.st_flags & SF_DATALESS) == 0;
 }
 
+bool switchblade_file_can_preview(NSURL *url) {
+    struct stat st;
+    const char *path = url.fileSystemRepresentation;
+    off_t max = [file_preview_type(url) conformsToType:UTTypeMovie] ? FILE_PREVIEW_MOVIE_MAX : FILE_PREVIEW_FILE_MAX;
+    return path && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= max && switchblade_file_is_local(path);
+}
+
 CGImageRef switchblade_file_preview_image(NSURL *url, CGFloat max_px) {
-    UTType *type = url.pathExtension.length > 0 ? [UTType typeWithFilenameExtension:url.pathExtension] : nil;
+    UTType *type = file_preview_type(url);
     if ([type conformsToType:UTTypePDF]) return file_preview_pdf(url, max_px);
     if ([type conformsToType:UTTypeMovie]) return file_preview_movie(url, max_px);
     return NULL;

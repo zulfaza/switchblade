@@ -9,6 +9,16 @@ pub struct ClipTextScan {
     pub files: bool = false
 }
 
+/// A file whose text the host was asked for, under the number that its reply carries.
+@derive(Eq)
+pub struct ClipScanJob {
+    pub request: u64
+    pub path: str
+}
+
+/// Texts one save takes when many clips are read in a row.
+priv const CLIP_SCAN_SAVE_EVERY: u64 = 32
+
 /// Whether the text of `e` may be read under `scan`.
 @budget(max_heap_allocs: 0)
 priv fn clip_scan_allowed(scan: ClipTextScan, kind: ClipKind) -> bool {
@@ -51,53 +61,69 @@ pub fn ClipboardHistory.set_text_scan(mut h: ClipboardHistory, scan: ClipTextSca
 }
 
 /// Take the scan setting over from the overrides, and save when that removed stored text.
-priv fn app_sync_clip_text_scan(mut st: LauncherState) needs { Store } {
+priv fn app_sync_clip_text_scan(mut st: LauncherState, now_ns: u64) needs { Store } {
     let scan = ClipTextScan { images: st.overrides.clip_image_text, files: st.overrides.clip_file_text }
-    if ClipboardHistory.set_text_scan(mut st.clipboard, scan) > 0 { let _ = app_save_clipboard(st) }
+    if ClipboardHistory.set_text_scan(mut st.clipboard, scan) > 0 && !app_save_clipboard(st) { app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns) }
     st.dirty = true
 }
 
-/// Ask the host for the text of every clip that has none yet.
-priv fn app_queue_clip_text(st: LauncherState, host: HostHandle) needs { Lookup } {
-    if !st.is_live() { return () }
-    for p in ClipboardHistory.pending_ocr_paths(st.clipboard) { let _ = host_ocr_image(host, p) }
+/// Ask the host for the text of the newest clip that still needs it, one file at a time, so a clip deleted or
+/// a setting turned off in the meantime is never read. Saves the texts taken over when none is left.
+priv fn app_queue_clip_text(mut st: LauncherState, host: HostHandle) needs { Lookup, Store } {
+    if !st.is_live() || st.clipboard.scan_job is .Some { return () }
+    for path in ClipboardHistory.pending_ocr_paths(st.clipboard) {
+        let request = host_ocr_image(host, path)
+        if request > 0 {
+            st.clipboard.scan_job = .Some(ClipScanJob { request, path: path.clone() })
+            return ()
+        }
+    }
+    app_save_clip_texts(mut st)
 }
 
-/// Ask the host for the text of the clip that was just recorded.
-priv fn app_queue_top_clip_text(st: LauncherState, host: HostHandle) needs { Lookup } {
-    if st.clipboard.items.len() == 0 || !clip_scan_pending(st.clipboard.text_scan, st.clipboard.items[0]) { return () }
-    if clip_scan_path(st.clipboard.items[0]) is .Some(p) { let _ = host_ocr_image(host, p) }
+priv fn app_save_clip_texts(mut st: LauncherState) needs { Store } {
+    if st.clipboard.scan_unsaved > 0 && app_save_clipboard(st) { st.clipboard.scan_unsaved = 0 }
 }
 
-/// Keep one `path<TAB>text` record from the host; text an ignore rule matches is dropped. False when no clip wants it.
+/// Keep one `request<TAB>text` record from the host; text an ignore rule matches is dropped. False when it
+/// does not answer the file being read, or no clip wants it any more.
 priv fn clip_keep_scan_record(mut h: ClipboardHistory, o: OverrideStore, rec: str) -> bool {
     let tab = find_sub_from(rec, "\t", 0) ?? return false
+    let request = std.num.parse_u64(rec[0..tab]) ?? return false
+    let job = h.scan_job.clone() ?? return false
+    if job.request != request { return false }
+    h.scan_job = .None
     let text = rec[(tab + 1)..rec.len()].clone()
-    ClipboardHistory.set_image_ocr(mut h, rec[0..tab].clone(), if clip_should_skip_text(o, text) { "" } else { text })
+    ClipboardHistory.set_image_ocr(mut h, job.path, if clip_should_skip_text(o, text) { "" } else { text })
 }
 
 priv fn app_take_clip_texts(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     let changed = false
     for rec in host_ocr_drain(host) {
-        if clip_keep_scan_record(mut st.clipboard, st.overrides, rec) { changed = true }
+        if clip_keep_scan_record(mut st.clipboard, st.overrides, rec) {
+            changed = true
+            st.clipboard.scan_unsaved += 1
+        }
     }
-    if changed { app_after_clip_recorded(mut st, app_selected_clip_id(st)) }
+    if st.clipboard.scan_unsaved >= CLIP_SCAN_SAVE_EVERY { app_save_clip_texts(mut st) }
+    app_queue_clip_text(mut st, host)
+    if changed { app_show_clip_change(mut st, app_selected_clip_id(st)) }
 }
 
 priv fn app_toggle_clip_image_text(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     let next = !st.overrides.clip_image_text
     st.overrides.clip_image_text = next
     app_commit_override_toggle(mut st, host, next, "Text in images is searchable", "Text in images is not read", now_ns)
-    app_sync_clip_text_scan(mut st)
-    app_queue_clip_text(st, host)
+    app_sync_clip_text_scan(mut st, now_ns)
+    app_queue_clip_text(mut st, host)
 }
 
 priv fn app_toggle_clip_file_text(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     let next = !st.overrides.clip_file_text
     st.overrides.clip_file_text = next
     app_commit_override_toggle(mut st, host, next, "Text in copied files is searchable", "Text in copied files is not read", now_ns)
-    app_sync_clip_text_scan(mut st)
-    app_queue_clip_text(st, host)
+    app_sync_clip_text_scan(mut st, now_ns)
+    app_queue_clip_text(mut st, host)
 }
 
 /// Read back the `text` column of an image or file row.

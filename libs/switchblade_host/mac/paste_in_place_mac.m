@@ -24,7 +24,7 @@ uint64_t switchblade_mac_paste_in_place(
     if (!d || !body || body_len == 0 || kind > InPlaceFiles || d->headless) return 0;
     @autoreleasepool {
         NSString *text = kind == InPlaceText ? g2_ns_from_utf8(body, body_len) : nil;
-        NSArray<NSURL *> *urls = kind == InPlaceFiles ? desktop_existing_file_urls(body, body_len) : nil;
+        NSArray<NSURL *> *urls = kind == InPlaceFiles ? desktop_file_urls(body, body_len) : nil;
         if ((kind == InPlaceText && text.length == 0) || (kind == InPlaceFiles && !urls)) return 0;
         pid_t pid = 0;
         uint64_t seq = 0;
