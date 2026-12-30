@@ -162,6 +162,8 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 // The system switched between Dark and Light Mode: b is 1 for Dark, 0 for Light.
 #define SWITCHBLADE_MENU_APPEARANCE_CHANGED 334
 #define SWITCHBLADE_MENU_AUDIO_READY        335
+#define SWITCHBLADE_MENU_WINDOW_STUCK_FULLSCREEN 340
+#define SWITCHBLADE_MENU_WINDOW_FIXED       341
 #define SWITCHBLADE_MENU_CONTEXT_READY      401
 #define SWITCHBLADE_MENU_EMOJI_SEMANTIC_READY 411
 // A scheduled paste returns a ticket (>1). Event b is +ticket for dispatch or -ticket for cancellation.
@@ -204,6 +206,7 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_WIN_OP_CLOSE      2u
 #define SWITCHBLADE_WIN_OP_MINIMIZE   3u
 #define SWITCHBLADE_WIN_OP_QUIT       4u
+#define SWITCHBLADE_WIN_OP_TOGGLE_HIDDEN 5u
 
 // Host-side system command operations for switchblade_mac_system_command.
 #define SWITCHBLADE_SYS_OP_KEEP_AWAKE_STATUS     1u
@@ -460,7 +463,7 @@ uint64_t switchblade_mac_hyperkey_set(uint64_t host, uint64_t config, const uint
 // Baseline UserKeyMapping array as JSON; bytes written, zero on failure.
 uint64_t switchblade_mac_hyperkey_read_mapping(uint64_t host, uint8_t *buf, uint64_t cap);
 // Open Windows switcher: enumerate real windows (WINS_V1 TSV -> SWITCHBLADE_MENU_WINDOWS_READY) and focus/close/minimize/quit.
-uint64_t switchblade_mac_windows_request(uint64_t host);
+uint64_t switchblade_mac_windows_request(uint64_t host, uint64_t scan);
 uint64_t switchblade_mac_windows_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_windows_action(uint64_t host, uint64_t wid, uint64_t pid, uint64_t op);
 // Storage: a scan supersedes its predecessor, and an empty path cancels it.

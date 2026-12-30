@@ -1,0 +1,165 @@
+/// Window tiling choices from Settings › General: what a repeated shortcut does, how a window moves
+/// between displays, and which way ordered tiles run on a portrait display.
+namespace switchblade
+
+priv const WIN_LAST_DISPLAY_TOAST: str = "No further display that way"
+
+@derive(Eq, Copy)
+pub enum WinRepeatPress { ChangeSize, MoveDisplay, Off }
+
+/// The defaults keep the behavior of a fresh install.
+@derive(Eq, Copy)
+pub struct WinTilingPrefs {
+    pub repeat: WinRepeatPress = .ChangeSize
+    pub wrap_displays: bool = true
+    pub scale_to_display: bool = true
+    pub portrait_tiles: bool = false
+}
+
+@derive(Copy)
+pub struct WinPlanOptions {
+    /// True when the snapshot measures frames in physical pixels (Windows WINFRAME_V1).
+    pub physical: bool = false
+    pub tiling: WinTilingPrefs = WinTilingPrefs {}
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WinRepeatPress.slug(r: WinRepeatPress) -> str {
+    match r { .ChangeSize => "size", .MoveDisplay => "display", .Off => "off" }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WinRepeatPress.label(r: WinRepeatPress) -> str {
+    match r { .ChangeSize => "Change Size", .MoveDisplay => "Change Display", .Off => "Off" }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WinRepeatPress.from_slug(slug: str) -> Option<WinRepeatPress> {
+    match slug {
+        "size" => .Some(.ChangeSize)
+        "display" => .Some(.MoveDisplay)
+        "off" => .Some(.Off)
+        _ => .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn WinRepeatPress.step(r: WinRepeatPress, forward: bool) -> WinRepeatPress {
+    match r {
+        .ChangeSize => if forward { .MoveDisplay } else { .Off }
+        .MoveDisplay => if forward { .Off } else { .ChangeSize }
+        .Off => if forward { .ChangeSize } else { .MoveDisplay }
+    }
+}
+
+/// True for commands that give the window a fixed place on its display.
+@budget(max_heap_allocs: 0)
+priv fn WinCommand.tiles(cmd: WinCommand) -> bool {
+    match cmd {
+        .LeftHalf | .RightHalf | .TopHalf | .BottomHalf | .FirstThird | .CenterThird | .LastThird
+            | .FirstTwoThirds | .LastTwoThirds | .TopLeftQuarter | .TopRightQuarter
+            | .BottomLeftQuarter | .BottomRightQuarter | .Maximize | .AlmostMaximize | .Place { .. } | .Size { .. } => true
+        .MaximizeWidth | .MaximizeHeight | .Center | .ReasonableSize | .Restore | .NextDisplay
+            | .PreviousDisplay | .MakeLarger | .MakeSmaller | .MoveUp | .MoveDown | .MoveLeft
+            | .MoveRight | .ToggleFullscreen | .ToEdge { .. } => false
+    }
+}
+
+/// True for tiles whose name gives an order, not a side, so they can run down a portrait display.
+@budget(max_heap_allocs: 0)
+pub fn WinCommand.is_ordered_tile(cmd: WinCommand) -> bool {
+    match cmd {
+        .FirstThird | .CenterThird | .LastThird | .FirstTwoThirds | .LastTwoThirds => true
+        .Place { at } => match at {
+            .FirstFourth | .SecondFourth | .ThirdFourth | .LastFourth | .FirstThreeFourths
+                | .CenterThreeFourths | .LastThreeFourths | .CenterHalf | .CenterTwoThirds => true
+            .TopThird | .MiddleThird | .BottomThird | .TopTwoThirds | .BottomTwoThirds
+                | .TopLeftSixth | .TopCenterSixth | .TopRightSixth | .BottomLeftSixth
+                | .BottomCenterSixth | .BottomRightSixth => false
+        }
+        _ => false
+    }
+}
+
+/// Swap the axes of `r`; twice gives `r` again.
+@budget(max_heap_allocs: 0)
+priv fn win_swap_axes(r: ui.Rect) -> ui.Rect {
+    ui.Rect { x: r.y, y: r.x, w: r.h, h: r.w }
+}
+
+/// The display next to `cur` among `n`. `.None` with one display, or past the last one when `wrap` is off.
+@budget(max_heap_allocs: 0)
+priv fn win_display_step(cur: u64, n: u64, forward: bool, wrap: bool) -> Option<u64> {
+    if n < 2 { return .None }
+    if forward {
+        if cur + 1 < n { .Some(cur + 1) } else if wrap { .Some(0) } else { .None }
+    } else {
+        if cur > 0 { .Some(cur - 1) } else if wrap { .Some(n - 1) } else { .None }
+    }
+}
+
+/// Where the current press of a command puts the window.
+@derive(Copy)
+pub struct WinPress {
+    pub display: u64
+    /// Half-size stage: 0 is 1/2, 1 is 2/3, 2 is 1/3.
+    pub stage: u64 = 0
+    /// Left Half lands on the right half, or the reverse, on its way across displays.
+    pub mirrored: bool = false
+}
+
+/// Resolve a repeated press of `cmd` on display `cur` of `n`. Left and Right Half visit each half of
+/// each display in their direction; other tiles keep their place and take the next display.
+@budget(max_heap_allocs: 0)
+priv fn win_repeat_press(layout: WindowLayoutState, cmd: WinCommand, cur: u64, n: u64, tiling: WinTilingPrefs) -> WinPress {
+    let same = WinPress { display: cur }
+    match tiling.repeat {
+        .Off => same
+        .ChangeSize => if cmd.cycles_halves() { WinPress { display: cur, stage: (layout.cycle_stage + 1) % 3 } } else { same }
+        .MoveDisplay => {
+            if !cmd.tiles() { return same }
+            let sideways = cmd is WinCommand.LeftHalf | WinCommand.RightHalf
+            if sideways && layout.mirrored { return same }
+            match win_display_step(cur, n, !(cmd is WinCommand.LeftHalf), tiling.wrap_displays) {
+                .Some(display) => WinPress { display, mirrored: sideways }
+                .None => same
+            }
+        }
+    }
+}
+
+/// Move `cur` between usable areas with its size and offset, cut to what fits. `ratio` converts
+/// physical pixels of the source display to those of the target.
+@budget(max_heap_allocs: 0)
+priv fn win_move_same_size(cur: ui.Rect, src: ui.Rect, dst: ui.Rect, ratio: f32) -> ui.Rect {
+    win_clamp_into(ui.Rect {
+        x: dst.x + (cur.x - src.x) * ratio, y: dst.y + (cur.y - src.y) * ratio,
+        w: cur.w * ratio, h: cur.h * ratio,
+    }, dst)
+}
+
+priv fn app_step_window_repeat(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
+    st.overrides.win_tiling.repeat = st.overrides.win_tiling.repeat.step(forward)
+    save_override_store(st.home, st.overrides)
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, "Repeated window shortcut: ${st.overrides.win_tiling.repeat.label()}", now_ns)
+    st.dirty = true
+}
+
+priv fn app_toggle_window_wrap(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let on = !st.overrides.win_tiling.wrap_displays
+    st.overrides.win_tiling.wrap_displays = on
+    app_commit_override_toggle(mut st, host, on, "Display moves wrap around", "Display moves stop at the last display", now_ns)
+}
+
+priv fn app_toggle_window_scale(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let on = !st.overrides.win_tiling.scale_to_display
+    st.overrides.win_tiling.scale_to_display = on
+    app_commit_override_toggle(mut st, host, on, "Windows scale to the new display", "Windows keep their size on the new display", now_ns)
+}
+
+priv fn app_toggle_window_portrait(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let on = !st.overrides.win_tiling.portrait_tiles
+    st.overrides.win_tiling.portrait_tiles = on
+    app_commit_override_toggle(mut st, host, on, "Thirds and fourths stack on portrait displays", "Thirds and fourths stay side by side", now_ns)
+}
