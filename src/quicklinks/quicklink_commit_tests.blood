@@ -194,3 +194,66 @@ test "a quicklink opened by its shortcut does not learn the text in the search f
         assert !UsageStore.has_query_affinity(st.catalog.usage, "ql:board", "invoice", now_epoch_s())
     }
 }
+
+test "a changed Quicklink draft survives hiding and other views, and an unchanged form does not" {
+    provide { std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            std.sim.ClockCtrl.set_mono(10_000_000_000)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.catalog.quicklinks = builtin_quicklinks()
+            let link = st.catalog.quicklinks[0].clone()
+
+            // No change: the form closes with the panel.
+            app_edit_quicklink_from_root(mut st, mut vs, host, link.id, std.sys.Clock.now())
+            st.panel.reset_to_root_on_show = true
+            app_hide(mut st, host)
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.mode is ViewMode.Root && !st.overlay.ql_editor.editing
+
+            // A change: the panel shows the form again, also after a long time.
+            app_edit_quicklink_from_root(mut st, mut vs, host, link.id, std.sys.Clock.now())
+            st.overlay.ql_editor.name = "Draft"
+            st.panel.reset_to_root_on_show = true
+            app_hide(mut st, host)
+            std.sim.ClockCtrl.advance(90_000_000_000)
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.mode is ViewMode.Quicklinks && st.overlay.ql_editor.editing && st.overlay.ql_editor.name == "Draft"
+
+            // Another view hides the draft, another link cannot replace it, and its own link opens it.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            app_edit_quicklink_from_root(mut st, mut vs, host, st.catalog.quicklinks[1].id, std.sys.Clock.now())
+            assert st.overlay.toast == "Save or cancel the open draft in Quicklinks first" && st.overlay.ql_editor.name == "Draft"
+            app_enter_mode(mut st, mut vs, host, ViewMode.Snippets)
+            assert !ql_editor_open(st) && QuicklinkEditorState.has_changes(st.overlay.ql_editor)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            app_edit_quicklink_from_root(mut st, mut vs, host, link.id, std.sys.Clock.now())
+            assert st.mode is ViewMode.Quicklinks && st.overlay.ql_editor.name == "Draft"
+
+            // A picker that was open does not wait with the draft.
+            st.overlay.ql_editor.picker.open = true
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Quicklinks)
+            assert st.overlay.ql_editor.editing && !ql_picker_open(st)
+
+            // One Escape asks and the next one drops the draft.
+            let t = std.sys.Clock.now()
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, t)
+            assert st.overlay.ql_editor.editing && st.overlay.confirm_action == .Some(ConfirmTarget.DiscardDraft)
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, t)
+            assert !st.overlay.ql_editor.editing
+            assert st.catalog.quicklinks[0].name == link.name
+
+            // A link deleted while its draft waits comes back with the edits.
+            app_edit_quicklink_from_root(mut st, mut vs, host, link.id, t)
+            st.overlay.ql_editor.name = "Draft"
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            let _ = (try st.catalog.quicklinks.remove(0)).ok()
+            app_enter_mode(mut st, mut vs, host, ViewMode.Quicklinks)
+            app_quicklinks_save_editor(mut st, mut vs, host, t)
+            let back = quicklink_find_idx(st.catalog.quicklinks, link.keyword_lower) ?? { assert false; return }
+            assert !st.overlay.ql_editor.editing && st.catalog.quicklinks[back].name == "Draft"
+        }
+    }
+}

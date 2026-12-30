@@ -406,7 +406,7 @@ and Search Screenshots). Pressing `Esc` on a view opened directly by a hotkey (o
 sub-pages, and query text are cleared) opens Root, and `Esc` on Root closes the panel. Settings ›
 General › **Escape Key** can close the panel from the view instead. The next summon opens Root. Settings
 › General › **Return to Root** can give a view that you opened from Root more time while hidden. An
-unsaved snippet draft, Speedtest and Onboarding always open again. On macOS, enable
+unsaved snippet or Quicklink draft, Speedtest and Onboarding always open again. On macOS, enable
 **Toggle App Visibility** in Settings › **Hotkeys** (off by default; config key
 `hotkey_toggle_visibility`) to hide the frontmost app when you press its global hotkey again.
 
