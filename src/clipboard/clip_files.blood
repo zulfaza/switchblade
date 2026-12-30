@@ -1,0 +1,348 @@
+/// File clips: a copied file, folder or group of them kept as one entry that pastes as files again.
+/// History keeps only the paths, never the contents, so a clip can outlive its files; a background check
+/// of the selected clip tells the view which ones are gone.
+namespace switchblade
+
+/// Most files one clip keeps; a larger copy is recorded as the text its app put beside the files.
+priv const CLIP_FILES_MAX: u64 = 512
+priv const CLIP_PATH_SEP: str = "\u{0}"
+
+@derive(Eq, Copy)
+pub enum ClipFileState {
+    File,
+    Folder,
+    Missing,
+}
+
+/// The newest background check of a file clip's paths. Session-local, like the paste stack.
+@derive(Eq)
+pub enum ClipFilesProbe {
+    Idle,
+    Checking { id: ClipId, seq: u64 },
+    Ready { id: ClipId, states: Vec<ClipFileState> },
+}
+
+/// True for the kinds whose `text` is what the user copied, not a stand-in for an image or files.
+@budget(max_heap_allocs: 0)
+pub fn ClipKind.is_text(k: ClipKind) -> bool {
+    match k {
+        ClipKind.Text | ClipKind.Link | ClipKind.Code | ClipKind.Color => true
+        ClipKind.Image | ClipKind.File => false
+    }
+}
+
+/// `paths` as the host takes them, and [[clip_files_unwire]] reads them back.
+pub fn clip_files_wire(paths: Vec<str>) -> str {
+    std.text.join(paths, CLIP_PATH_SEP)
+}
+
+pub fn clip_files_unwire(raw: str) -> Vec<str> {
+    if raw.len() == 0 { [] } else { std.text.split(raw, CLIP_PATH_SEP) }
+}
+
+/// The paths as text, one per line: what Paste as Plain Text pastes.
+pub fn clip_files_text(paths: Vec<str>) -> str {
+    std.text.join(paths, "\n")
+}
+
+priv fn clip_path_name(path: str) -> str {
+    let name = path_basename(path, Platform.detect())
+    if name.len() > 0 { name } else { path.clone() }
+}
+
+/// The folder that holds `path`, "" for a top-level one.
+priv fn clip_path_folder(path: str) -> str {
+    let name = path_basename(path, Platform.detect())
+    if path.len() > name.len() + 1 { path[0..path.len() - name.len() - 1].clone() } else { "" }
+}
+
+priv fn clip_files_all_images(paths: Vec<str>) -> bool {
+    paths.len() > 0 && paths.all(|p: str| -> bool { file_preview_kind(p) is FilePreviewKind.Image })
+}
+
+/// The file of a single-file clip whose picture, first page or frame the preview card draws.
+priv fn clip_file_picture(e: ClipEntry) -> Option<str> {
+    if e.files.len() != 1 { return .None }
+    let ext = file_preview_ext(e.files[0])
+    let drawn = match ext {
+        "pdf" | "mov" | "mp4" | "m4v" => true
+        _ => ext.len() > 0 && file_preview_kind(e.files[0]) is FilePreviewKind.Image
+    }
+    if drawn { .Some(e.files[0].clone()) } else { .None }
+}
+
+/// The path Quick Look opens for a clip: an image clip's own file or the only file of a file clip.
+priv fn clip_quicklook_path(e: ClipEntry) -> Option<str> {
+    match e.kind {
+        ClipKind.Image => .Some(e.image_path.clone())
+        ClipKind.File => if e.files.len() == 1 { .Some(e.files[0].clone()) } else { .None }
+        _ => .None
+    }
+}
+
+/// A file clip's own ⌘K actions; the ones that need one file are left out for a group.
+priv fn clip_file_actions(e: ClipEntry) -> Vec<RowAction> {
+    let out: Vec<RowAction> = []
+    if e.files.len() == 1 {
+        out.push(act_preview_item())
+        out.push(act_make(RowActionKind.Open, "Open", "arrow.up.forward.app", "⌘O"))
+    }
+    out.push(act_make(RowActionKind.RevealInFinder, act_reveal_label(), "folder", "⌘↵"))
+    out.push(act_make(RowActionKind.CopyPath, if e.files.len() == 1 { "Copy Path" } else { "Copy Paths" }, "doc.on.doc", "⌘⇧C"))
+    out
+}
+
+/// Run one of [[clip_file_actions]] on clip `ci`.
+priv fn app_clip_file_action(mut st: LauncherState, host: HostHandle, ci: u64, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let clip = st.clipboard.items[ci].clone()
+    if !(clip.kind is ClipKind.File) { return () }
+    let path = clip.files[0].clone()
+    if action is RowActionKind.CopyPath {
+        app_copy_to_clipboard(mut st, host, clip_files_text(clip.files), if clip.files.len() == 1 { "Copied path" } else { "Copied ${clip.files.len()} paths" }, now_ns)
+        host_haptic(host, HapticKind.Alignment)
+        return ()
+    }
+    if clip_first_missing(clip_files_states(st.clipboard, clip.id)) {
+        app_clip_files_refused(mut st, ci, now_ns)
+    } else if action is RowActionKind.QuickLook {
+        if clip.files.len() != 1 { return () }
+        if !st.is_live() {
+            app_set_toast(mut st, "Quick Look disabled in demo", now_ns)
+        } else if !app_quicklook_toggle(mut st, host, path) {
+            app_clip_files_refused(mut st, ci, now_ns)
+        }
+    } else if action is RowActionKind.RevealInFinder || clip.files.len() == 1 {
+        if open_path_ok(path, action is RowActionKind.RevealInFinder) {
+            app_hide(mut st, host)
+        } else {
+            app_clip_files_refused(mut st, ci, now_ns)
+        }
+    }
+}
+
+priv fn clip_files_preview(paths: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for p in paths {
+        if names.len() == 4 { break () }
+        names.push(clip_path_name(p))
+    }
+    let joined = std.text.join(names, ", ")
+    clip_make_preview(if paths.len() == 1 { joined } else { "${paths.len()} files: $joined" })
+}
+
+priv fn clip_files_ok(paths: Vec<str>) -> bool {
+    let bytes: u64 = 0
+    for p in paths {
+        if p.len() == 0 || p.byte(0) != '/' { return false }
+        bytes = bytes + p.len() + 1
+    }
+    paths.len() > 0 && paths.len() <= CLIP_FILES_MAX && bytes <= CLIP_MAX_BYTES
+}
+
+priv fn clip_files_lower(paths_text: str, scan_text: str) -> str {
+    std.text.lower(if scan_text.len() > 0 { "file $paths_text $scan_text" } else { "file $paths_text" })
+}
+
+priv fn clip_make_files_entry(id: ClipId, paths: Vec<str>, now_s: i64) -> ClipEntry {
+    let text = clip_files_text(paths)
+    ClipEntry {
+        id,
+        lower: clip_files_lower(text, ""),
+        preview: clip_files_preview(paths),
+        text,
+        copied_at_s: now_s,
+        char_count: 0,
+        line_count: 0,
+        kind: ClipKind.File,
+        files: paths.clone(),
+    }
+}
+
+priv fn clip_find_files(items: Vec<ClipEntry>, paths: Vec<str>) -> Option<u64> {
+    items.find_index(|e: ClipEntry| -> bool { (e.kind is ClipKind.File) && e.files == paths })
+}
+
+priv fn clip_record_files(mut h: ClipboardHistory, paths: Vec<str>, now_s: i64) -> bool {
+    if !clip_files_ok(paths) { return false }
+    if clip_find_files(h.items, paths) is .Some(idx) {
+        h.items[idx].ocr_done = false
+        clip_move_to_front(mut h.items, idx, now_s)
+    } else {
+        let id = clip_next_id(mut h)
+        clip_insert_front(mut h.items, clip_make_files_entry(id, paths, now_s))
+    }
+    clip_finish_record(mut h, now_s)
+}
+
+/// Records one copy of files when recording is enabled; `false` when paused, relative or over the limits.
+pub fn ClipboardHistory.record_files(mut h: ClipboardHistory, paths: Vec<str>, now_s: i64) -> bool {
+    h.recording && clip_record_files(mut h, paths, now_s)
+}
+
+/// The history column a file clip keeps its paths in: each path escaped, one per line.
+priv fn clip_files_column(paths: Vec<str>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(128)
+    for i: u64 in 0..paths.len() {
+        if i > 0 { buf.push_byte('\n') }
+        tsv_push_escaped(mut buf, paths[i])
+    }
+    bytes_into_str(buf)
+}
+
+/// Reads [[clip_files_column]] back; none when a path is not absolute or the list is over the limits.
+priv fn clip_files_from_column(col: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(col, "\n") { out.push(tsv_unescape(line)) }
+    if clip_files_ok(out) { out } else { [] }
+}
+
+/// A finished check: its number and one state per path.
+priv fn clip_files_parse_probe(raw: str) -> Option<(u64, Vec<ClipFileState>)> {
+    let cols: Vec<str> = std.text.split(raw, "\t")
+    if cols.len() != 2 { return .None }
+    let seq = std.num.parse_u64(cols[0]) ?? return .None
+    let states: Vec<ClipFileState> = []
+    for i: u64 in 0..cols[1].len() {
+        states.push(match cols[1].byte(i) {
+            'f' => ClipFileState.File
+            'd' => ClipFileState.Folder
+            _ => ClipFileState.Missing
+        })
+    }
+    .Some((seq, states))
+}
+
+/// What the last check found for clip `id`, one state per file; none while it is unknown.
+priv fn clip_files_states(h: ClipboardHistory, id: ClipId) -> Vec<ClipFileState> {
+    match h.files_probe {
+        ClipFilesProbe.Ready { id: ready_id, states } => if ready_id == id { states.clone() } else { [] }
+        ClipFilesProbe.Idle | ClipFilesProbe.Checking { .. } => []
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_missing_count(states: Vec<ClipFileState>) -> u64 {
+    let n: u64 = 0
+    for s in states { if s is ClipFileState.Missing { n = n + 1 } }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_first_missing(states: Vec<ClipFileState>) -> bool {
+    states.len() > 0 && states[0] is ClipFileState.Missing
+}
+
+/// The Status value for a clip with missing files, "" when all are there.
+priv fn clip_missing_label(states: Vec<ClipFileState>) -> str {
+    let gone = clip_missing_count(states)
+    if gone == 0 { "" } else if states.len() == 1 { "Missing" } else { "$gone of ${states.len()} missing" }
+}
+
+/// How a toast names a pasted or copied file clip.
+priv fn clip_files_label(e: ClipEntry) -> str {
+    if e.files.len() == 1 { clip_path_name(e.files[0]) } else { "${e.files.len()} files" }
+}
+
+/// Why a file clip was neither pasted nor copied.
+priv fn clip_files_missing_toast(e: ClipEntry) -> str {
+    if e.files.len() == 1 { "${clip_path_name(e.files[0])} is no longer there" } else { "Some of these files are no longer there" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_clip_selected_kind(st: LauncherState) -> Option<ClipKind> {
+    let ci = clip_selected_item_idx(st) ?? return .None
+    .Some(st.clipboard.items[ci].kind)
+}
+
+/// Whether Space and a click on the preview card open the selected clip in Quick Look.
+priv fn app_clip_can_quicklook(st: LauncherState) -> bool {
+    let ci = clip_selected_item_idx(st) ?? return false
+    clip_quicklook_path(st.clipboard.items[ci]) is .Some
+}
+
+/// The file clip behind Root row `row_idx`, which pastes and copies files instead of the row's text.
+priv fn root_file_clip(st: LauncherState, row_idx: u64) -> Option<u64> {
+    if !(st.rows[row_idx].kind is DisplayRowKind.Clipboard) { return .None }
+    let ci = clip_find_id(st.clipboard.items, st.rows[row_idx].clip_id) ?? return .None
+    if st.clipboard.items[ci].kind is ClipKind.File { .Some(ci) } else { .None }
+}
+
+/// The names of the files, one per line, for a Paste Deck card.
+priv fn clip_files_names(paths: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for p in paths { names.push(clip_path_name(p)) }
+    std.text.join(names, "\n")
+}
+
+/// Check the selected file clip's paths once per selection and per time the view opens.
+priv fn app_clip_files_check_selected(mut st: LauncherState, host: HostHandle) needs { Clipboard } {
+    let ci: u64 = if st.visible && st.is_live() && st.mode is ViewMode.Clipboard && clip_selected_item_idx(st) is .Some(i) && st.clipboard.items[i].kind is ClipKind.File {
+        i
+    } else {
+        st.clipboard.files_probe = ClipFilesProbe.Idle
+        return ()
+    }
+    let id = st.clipboard.items[ci].id
+    let known = match st.clipboard.files_probe {
+        ClipFilesProbe.Checking { id: cur, .. } | ClipFilesProbe.Ready { id: cur, .. } => cur == id
+        ClipFilesProbe.Idle => false
+    }
+    if known { return () }
+    st.clipboard.files_probe = ClipFilesProbe.Checking { id, seq: Clipboard.probe_files(host, st.clipboard.items[ci].files) }
+}
+
+/// Take a finished check when it answers the one in flight.
+priv fn app_clip_files_checked(mut st: LauncherState, host: HostHandle) needs { Clipboard } {
+    let (seq, states) = clip_files_parse_probe(Clipboard.read_files_probe(host)) ?? return ()
+    if st.clipboard.files_probe is ClipFilesProbe.Checking { id, seq: want } && want == seq {
+        st.clipboard.files_probe = ClipFilesProbe.Ready { id, states }
+        st.dirty = true
+    }
+}
+
+/// Say that files of clip `ci` are gone, and check them again so the view shows which.
+priv fn app_clip_files_refused(mut st: LauncherState, ci: u64, now_ns: u64) {
+    st.clipboard.files_probe = ClipFilesProbe.Idle
+    app_set_toast(mut st, clip_files_missing_toast(st.clipboard.items[ci]), now_ns)
+}
+
+/// The preview card of a file clip: one row per file with its icon, name and whether it is gone, and a
+/// single file's picture below its row.
+priv fn vm_emit_clip_files_card(mut vs: LauncherViewState, clip: ClipEntry, states: Vec<ClipFileState>, card_r: ui.Rect) needs { TextMeasure } {
+    let rows = clip_files_card_rows(clip.files.len())
+    if clip_file_picture(clip) is .Some(path) && !clip_first_missing(states) {
+        let pic = ui.Rect { x: card_r.x, y: card_r.y + 10.0 + CLIP_FILE_ROW_H, w: card_r.w, h: card_r.h - 10.0 - CLIP_FILE_ROW_H }
+        view_emit_icon(mut vs, pic, card_r, path, ICON_IMAGE_FILE, 0, RADIUS_ICON, IconTint.Native)
+    }
+    for i: u64 in 0..rows {
+        let row = ui.Rect { x: card_r.x + 12.0, y: card_r.y + 10.0 + i.to_f32() * CLIP_FILE_ROW_H, w: card_r.w - 24.0, h: CLIP_FILE_ROW_H }
+        let gone = i < states.len() && states[i] is ClipFileState.Missing
+        view_emit_icon(mut vs, ui.Rect { x: row.x, y: row.y + 4.0, w: 16.0, h: 16.0 }, card_r, clip.files[i], ICON_FILE_PATH, 0, 0.0, IconTint.Native)
+        let tag_w: f32 = if gone { 56.0 } else { 0.0 }
+        let name_w = row.w - 24.0 - tag_w
+        view_ink_text(mut vs, ui.Rect { x: row.x + 24.0, y: row.y + 3.0, w: name_w, h: 18.0 }, card_r, view_fit_text(clip_path_name(clip.files[i]), name_w, TYPE_UI, 0), TYPE_UI, 0, 0, if gone { Ink.Faint } else { Ink.Text }, State.Rest)
+        if gone {
+            view_ink_text(mut vs, ui.Rect { x: row.right() - tag_w, y: row.y + 4.0, w: tag_w, h: 16.0 }, card_r, "Missing", TYPE_MICRO, 1, 2, Ink.Quiet, State.Selected)
+        }
+    }
+    if rows < clip.files.len() {
+        view_ink_text(mut vs, ui.Rect { x: card_r.x + 36.0, y: card_r.bottom() - 24.0, w: card_r.w - 48.0, h: 16.0 }, card_r, "and ${clip.files.len() - rows} more", TYPE_MICRO, 0, 0, Ink.Faint, State.Rest)
+    }
+}
+
+priv const CLIP_FILE_ROW_H: f32 = 24.0
+
+/// Files listed on the card: all when they fit, else one row fewer to leave room for the count of the rest.
+@budget(max_heap_allocs: 0)
+priv fn clip_files_card_rows(count: u64) -> u64 {
+    if count <= 8 { count } else { 7 }
+}
+
+/// The detail pane's Type value for a file clip.
+priv fn clip_files_type_label(e: ClipEntry, states: Vec<ClipFileState>) -> str {
+    let folders: u64 = 0
+    for s in states { if s is ClipFileState.Folder { folders = folders + 1 } }
+    let n = e.files.len()
+    if n > 1 { if folders == n { "$n folders" } else if folders > 0 { "$n items" } else { "$n files" } }
+    else if folders == 1 { "Folder" } else { "File" }
+}

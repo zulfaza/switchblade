@@ -619,11 +619,11 @@ uint64_t switchblade_mac_ctl_call(const uint8_t *p, uint64_t pl, const uint8_t *
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return 0; }
     if (!linux_ctl_write_all(fd, (const char *)r, (size_t)rl) || !linux_ctl_write_all(fd, "\n", 1)) {
         close(fd);
-        return 0;
+        return UINT64_MAX;
     }
     size_t total = linux_ctl_read_line(fd, (char *)o, (size_t)oc);
     close(fd);
-    return (uint64_t)total;
+    return total > 0 ? (uint64_t)total : UINT64_MAX;
 }
 
 // ============================================================================

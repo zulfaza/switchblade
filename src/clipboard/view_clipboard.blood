@@ -23,25 +23,24 @@ priv fn hit_test_clip_stack_pill(px: f32, py: f32, stack_n: u64) -> bool {
 
 
 priv fn clip_chip_rect(idx: u64) -> ui.Rect {
-    let x: f32 = if idx == 0 { SPINE_X }
-        else if idx == 1 { SPINE_X + 40.0 }
-        else if idx == 2 { SPINE_X + 102.0 }
-        else if idx == 3 { SPINE_X + 156.0 }
-        else { SPINE_X + 208.0 }
-    let w: f32 = if idx == 0 { 34.0 }
-        else if idx == 1 { 56.0 }
-        else if idx == 2 { 48.0 }
-        else if idx == 3 { 46.0 }
-        else { 56.0 }
-    ui.Rect { x, y: CLIP_CHIP_Y, w, h: CLIP_CHIP_H }
+    let (dx, w): (f32, f32) = match clip_filter_from_idx(idx) {
+        ClipFilter.All => (0.0, 34.0)
+        ClipFilter.Pinned => (40.0, 56.0)
+        ClipFilter.Links => (102.0, 48.0)
+        ClipFilter.Code => (156.0, 46.0)
+        ClipFilter.Images => (208.0, 56.0)
+        ClipFilter.Files => (270.0, 46.0)
+        ClipFilter.Emails => (322.0, 56.0)
+    }
+    ui.Rect { x: SPINE_X + dx, y: CLIP_CHIP_Y, w, h: CLIP_CHIP_H }
 }
 
-/// Hit-test the 5 Clipboard filter chips (All, Pinned, Links, Code, Images).
+/// Hit-test the Clipboard filter chips.
 priv fn hit_test_clip_filter(px: f32, py: f32) -> Option<ClipFilter> {
     if py < CLIP_CHIP_Y - 2.0 || py > CLIP_CHIP_Y + CLIP_CHIP_H + 2.0 {
         Option<ClipFilter>.None
     } else {
-        for i: u64 in 0..5 {
+        for i: u64 in 0..CLIP_FILTER_COUNT {
             let r = clip_chip_rect(i)
             if px >= r.x && px <= r.right() {
                 break Option<ClipFilter>.Some(clip_filter_from_idx(i))
@@ -83,9 +82,9 @@ priv fn clip_preview_hidden_lines(text: str, max_lines: u64, cols: u64) -> u64 {
 priv fn clip_query_empty_state(query: str) -> EmptyState {
     let parsed = clip_parse_search_query(query)
     if parsed.unknown_kind && parsed.date_conflict {
-        EmptyState { symbol: "doc.on.clipboard", headline: "Invalid search filters", message: "Use type:text, link, code, color, or image, and only one of today or yesterday" }
+        EmptyState { symbol: "doc.on.clipboard", headline: "Invalid search filters", message: "Use type:text, link, code, color, image, file, or email, and only one of today or yesterday" }
     } else if parsed.unknown_kind {
-        EmptyState { symbol: "doc.on.clipboard", headline: "Unknown type filter", message: "Use type:text, type:link, type:code, type:color, or type:image" }
+        EmptyState { symbol: "doc.on.clipboard", headline: "Unknown type filter", message: "Use type:text, type:link, type:code, type:color, type:image, type:file, or type:email" }
     } else if parsed.date_conflict {
         EmptyState { symbol: "doc.on.clipboard", headline: "Conflicting date filters", message: "Use either today or yesterday, not both" }
     } else {
@@ -121,7 +120,7 @@ priv fn vm_emit_syntax_line(
     }
 }
 
-priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, headless: bool, now_s: i64, full_clip: ui.Rect) needs { TextMeasure } {
+priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, file_states: Vec<ClipFileState>, scanning: bool, headless: bool, now_s: i64, full_clip: ui.Rect) needs { TextMeasure } {
     let is_img = clip.kind is ClipKind.Image
     let card_r = clip_preview_card_rect(is_img)
     let px = card_r.x
@@ -134,6 +133,8 @@ priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, he
     }
     if is_img {
         ()
+    } else if clip.kind is ClipKind.File {
+        vm_emit_clip_files_card(mut vs, clip, file_states, card_r)
     } else if clip.kind is ClipKind.Link {
         vm_emit_link_card(mut vs, clip, headless, card_r)
     } else if clip.kind is ClipKind.Color && eval_color(clip.text) is .Some(col) {
@@ -186,7 +187,7 @@ priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, he
             vm_emit_clip_meta_row(mut vs, next_y, "Status", "Pinned", full_clip)
             next_y = next_y + step_y
         }
-        if !clip.ocr_done && next_y + 17.0 <= LIST_BOTTOM {
+        if scanning && next_y + 17.0 <= LIST_BOTTOM {
             vm_emit_clip_meta_row(mut vs, next_y, "Text", "Scanning…", full_clip)
         } else if clip.ocr_text.len() > 0 && next_y + 17.0 <= LIST_BOTTOM {
             let ocr_lines = clip_preview_lines(clip.ocr_text, 3, 46)
@@ -211,6 +212,12 @@ priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, he
                 vm_emit_clip_meta_row(mut vs, next_y, "Host", clip.link_meta.domain, full_clip)
                 next_y = next_y + 20.0
             }
+        } else if clip.kind is ClipKind.File {
+            vm_emit_clip_meta_row(mut vs, next_y, "Type", clip_files_type_label(clip, file_states), full_clip)
+            next_y = next_y + 20.0
+            let folder = view_fit_text_middle(clip_path_folder(clip.files[0]), SPLIT_DETAIL_W - 108.0, TYPE_MICRO, 0)
+            vm_emit_clip_meta_row(mut vs, next_y, "Folder", folder, full_clip)
+            next_y = next_y + 20.0
         } else {
             let size_val = if clip.line_count > 1 { "${clip.line_count} lines · ${clip.char_count} chars" } else { "${clip.char_count} chars" }
             vm_emit_clip_meta_row(mut vs, next_y, "Type", clip_type_label(clip), full_clip)
@@ -220,6 +227,11 @@ priv fn vm_emit_clip_preview_pane(mut vs: LauncherViewState, clip: ClipEntry, he
         }
         vm_emit_clip_meta_row(mut vs, next_y, "Copied", clip_relative_time(clip.copied_at_s, now_s), full_clip)
         next_y = next_y + 20.0
+        let missing = clip_missing_label(file_states)
+        if missing.len() > 0 {
+            vm_emit_clip_meta_row(mut vs, next_y, "Files", missing, full_clip)
+            next_y = next_y + 20.0
+        }
         if clip.pinned && next_y + 17.0 <= LIST_BOTTOM {
             vm_emit_clip_meta_row(mut vs, next_y, "Status", "Pinned", full_clip)
         }
@@ -252,6 +264,8 @@ priv fn vm_emit_clip_list_row(
     } else if clip.kind is ClipKind.Image && clip.image_path.len() > 0 {
         view_fill(mut vs, icon_r, list_clip, RADIUS_ICON, view_glass_themed(vs.th, if is_sel { GlassTone.CardActive } else { GlassTone.Card }))
         view_emit_icon(mut vs, icon_r, list_clip, clip.image_path, ICON_IMAGE_FILE, 0, RADIUS_ICON, IconTint.Native)
+    } else if clip.kind is ClipKind.File {
+        view_emit_icon(mut vs, icon_r, list_clip, clip.files[0], ICON_FILE_PATH, 0, 0.0, IconTint.Native)
     } else {
         let app_path = if !clip.pinned { clip_source_app_path(cat, clip.src_bundle) } else { "" }
         if app_path.len() > 0 {
@@ -335,7 +349,7 @@ priv fn vm_emit_clip_flip_frame(
     view_emit_list_scrollbar(mut vs, lv, CLIP_SPLIT_X - SCROLLBAR_X_INSET, scroll_y, vs.sb_alpha, full_clip)
 }
 
-/// Render Clipboard History v2 with 5 filter chips, left clip list, right split detail preview pane, and Cmd+K actions.
+/// Render Clipboard History v2 with its filter chips, left clip list, right split detail preview pane, and Cmd+K actions.
 /// Returns true while a pin/unpin reorder glide is still animating.
 priv fn render_clipboard_view(
     mut vs: LauncherViewState,
@@ -363,7 +377,7 @@ priv fn render_clipboard_view(
         view_emit_header_pill(mut vs, clip_stack_pill_rect(), HeaderPill { label: "Deck · $stack_n", lead: PillLead.Symbol { name: "square.stack.3d.up" }, shortcut: "⌘D", fill: GlassTone.ChipActive, ink: Ink.Accent }, full_clip)
     }
 
-    for fi: u64 in 0..5 {
+    for fi: u64 in 0..CLIP_FILTER_COUNT {
         let f = clip_filter_from_idx(fi)
         let r = clip_chip_rect(fi)
         let active = (f == clip_filter)
@@ -384,7 +398,7 @@ priv fn render_clipboard_view(
         let es = if query.len() > 0 {
             clip_query_empty_state(query)
         } else if clip_filter != ClipFilter.All {
-            EmptyState { symbol: "doc.on.clipboard", headline: "No clips in this filter", message: "Copy text, links, code, or images to build history" }
+            EmptyState { symbol: "doc.on.clipboard", headline: "No clips in this filter", message: "Copy text, links, code, images, or files to build history" }
         } else if rec_on {
             EmptyState { symbol: "doc.on.clipboard", headline: "Clipboard is empty", message: "Copy text, links, or images to build history" }
         } else {
@@ -404,21 +418,26 @@ priv fn render_clipboard_view(
             )
         }
         if selected < cnt {
-            vm_emit_clip_preview_pane(mut vs, history.items[clip_indices[selected]], options.headless, now_s, full_clip)
+            let clip = history.items[clip_indices[selected]]
+            vm_emit_clip_preview_pane(mut vs, clip, clip_files_states(history, clip.id), clip_scan_pending(history.text_scan, clip), options.headless, now_s, full_clip)
         }
     }
-    let sel_is_img = selected < cnt && (history.items[clip_indices[selected]].kind is ClipKind.Image)
-    let enter_lbl = if history.enter_action is ClipEnterAction.Copy { "Copy" } else { "Paste" }
+    let can_look = selected < cnt && clip_quicklook_path(history.items[clip_indices[selected]]) is .Some
+    let enter_lbl = match history.enter_action {
+        ClipEnterAction.Paste => "Paste"
+        ClipEnterAction.Copy => "Copy"
+        ClipEnterAction.PastePlain => if selected < cnt && history.items[clip_indices[selected]].kind is ClipKind.Image { "Paste" } else { "Paste Plain" }
+    }
     let paste_hint = FooterHint { label: enter_lbl, keys: ["↵"], primary: true }
     let copy_hint = FooterHint { label: "Copy", keys: ["⌘", "C"] }
     let hints: Vec<FooterHint> = if stack_n > 0 {
         let out: Vec<FooterHint> = [FooterHint { label: "Paste Next", keys: ["⇧", "↵"], primary: true }, FooterHint { label: "Deck", keys: ["⌘", "D"] }]
-        if cnt > 0 { out.push(FooterHint { label: "Stack", keys: ["⌥", "↵"] }) }
+        if cnt > 0 { out.push(FooterHint { label: "Stack", keys: if paste_in_place_supported(options.platform) { ["⌥", "⌘", "↵"] } else { ["⌥", "↵"] } }) }
         out.push(footer_actions_hint())
         out
     } else if cnt == 0 {
         []
-    } else if sel_is_img {
+    } else if can_look {
         [FooterHint { label: if options.platform.is_windows() { "Preview" } else { "Quick Look" }, keys: ["⌘", "Y"] }, copy_hint, paste_hint, footer_actions_hint()]
     } else {
         [copy_hint, paste_hint, footer_actions_hint()]

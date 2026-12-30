@@ -20,6 +20,7 @@ pub enum ClipKind {
     Code,
     Color,
     Image,
+    File,
 }
 
 /// Filter tabs above the clipboard list, in tab order.
@@ -30,9 +31,12 @@ pub enum ClipFilter {
     Links,
     Code,
     Images,
+    Files,
+    Emails,
 }
 
-/// One clip. Image clips keep their file path in both `text` and `image_path` and count zero chars and lines.
+/// One clip. Image clips keep their file path in both `text` and `image_path` and count zero chars and lines;
+/// file clips keep their paths in `files` and, one per line, in `text`.
 pub struct ClipEntry {
     pub id: ClipId
     pub text: str
@@ -44,6 +48,7 @@ pub struct ClipEntry {
     pub line_count: u64
     pub kind: ClipKind = ClipKind.Text
     pub image_path: str = ""
+    pub files: Vec<str> = []
     pub img_w: u32 = 0
     pub img_h: u32 = 0
     pub image_bytes: u64 = 0
@@ -73,6 +78,8 @@ pub struct ClipboardHistory {
     pub enter_action: ClipEnterAction = ClipEnterAction.Paste
     /// Non-header, non-empty rows rejected or omitted past the decode cap (blocks orphan cache sweep).
     pub skipped_rows: u64 = 0
+    pub files_probe: ClipFilesProbe = ClipFilesProbe.Idle
+    pub text_scan: ClipTextScan = ClipTextScan {}
 }
 
 priv fn clip_kind_label(k: ClipKind) -> str {
@@ -82,6 +89,7 @@ priv fn clip_kind_label(k: ClipKind) -> str {
         ClipKind.Code => "Code",
         ClipKind.Color => "Color",
         ClipKind.Image => "Image",
+        ClipKind.File => "File",
     }
 }
 
@@ -93,6 +101,7 @@ priv fn clip_kind_symbol(k: ClipKind) -> str {
         ClipKind.Code => "chevron.left.forwardslash.chevron.right",
         ClipKind.Color => "paintpalette",
         ClipKind.Image => "photo",
+        ClipKind.File => "doc",
     }
 }
 
@@ -103,6 +112,8 @@ priv fn clip_filter_label(f: ClipFilter) -> str {
         ClipFilter.Links => "Links",
         ClipFilter.Code => "Code",
         ClipFilter.Images => "Images",
+        ClipFilter.Files => "Files",
+        ClipFilter.Emails => "Emails",
     }
 }
 
@@ -113,20 +124,27 @@ priv fn clip_filter_next(f: ClipFilter) -> ClipFilter {
         ClipFilter.Pinned => ClipFilter.Links,
         ClipFilter.Links => ClipFilter.Code,
         ClipFilter.Code => ClipFilter.Images,
-        ClipFilter.Images => ClipFilter.All,
+        ClipFilter.Images => ClipFilter.Files,
+        ClipFilter.Files => ClipFilter.Emails,
+        ClipFilter.Emails => ClipFilter.All,
     }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn clip_filter_prev(f: ClipFilter) -> ClipFilter {
     match f {
-        ClipFilter.All => ClipFilter.Images,
+        ClipFilter.All => ClipFilter.Emails,
         ClipFilter.Pinned => ClipFilter.All,
         ClipFilter.Links => ClipFilter.Pinned,
         ClipFilter.Code => ClipFilter.Links,
         ClipFilter.Images => ClipFilter.Code,
+        ClipFilter.Files => ClipFilter.Images,
+        ClipFilter.Emails => ClipFilter.Files,
     }
 }
+
+/// Tabs above the list, one per [[ClipFilter]].
+priv const CLIP_FILTER_COUNT: u64 = 7
 
 /// Tab index to filter; out-of-range indices fall back to `All`.
 @budget(max_heap_allocs: 0)
@@ -136,18 +154,21 @@ priv fn clip_filter_from_idx(idx: u64) -> ClipFilter {
         2 => ClipFilter.Links,
         3 => ClipFilter.Code,
         4 => ClipFilter.Images,
+        5 => ClipFilter.Files,
+        6 => ClipFilter.Emails,
         _ => ClipFilter.All,
     }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn clip_passes_filter(e: ClipEntry, filt: ClipFilter) -> bool {
     match filt {
         ClipFilter.All => true,
         ClipFilter.Pinned => e.pinned,
         ClipFilter.Links => e.kind is ClipKind.Link,
         ClipFilter.Code => e.kind is ClipKind.Code,
-        ClipFilter.Images => e.kind is ClipKind.Image,
+        ClipFilter.Images => clip_has_kind(e, ClipKind.Image),
+        ClipFilter.Files => e.kind is ClipKind.File,
+        ClipFilter.Emails => clip_is_emails(e),
     }
 }
 
@@ -287,9 +308,9 @@ priv fn clip_next_id(mut h: ClipboardHistory) -> ClipId {
     id
 }
 
-/// Text clips only, so a copied path never merges into the image clip that stores the same path.
+/// Text clips only, so a copied path never merges into the image or file clip that stores the same path.
 priv fn clip_find_text(items: Vec<ClipEntry>, text: str) -> Option<u64> {
-    items.find_index(|e: ClipEntry| -> bool { !(e.kind is ClipKind.Image) && e.text == text })
+    items.find_index(|e: ClipEntry| -> bool { e.kind.is_text() && e.text == text })
 }
 
 priv fn clip_find_image(items: Vec<ClipEntry>, image_path: str) -> Option<u64> {
@@ -470,9 +491,15 @@ priv fn clip_record_demo_link(mut h: ClipboardHistory, url: str, at_s: i64, meta
     let _ = ClipboardHistory.set_link_preview(mut h, url, meta)
 }
 
-/// Nine synthetic developer & rich-link clips (the newest copied from an editor with RTF and HTML) for `--demo` and `--headless-render`, never real clipboard data.
+/// Synthetic files, developer and rich-link clips (the newest copied from an editor with RTF and HTML) for `--demo` and `--headless-render`, never real clipboard data.
 pub fn ClipboardHistory.demo(now_s: i64) -> ClipboardHistory {
     let h = ClipboardHistory.new()
+    let _ = clip_record_files(mut h, ["/System/Library/CoreServices/DefaultDesktop.heic"], now_s - 4 * CLIP_DAY_S)
+    let _ = clip_record_files(
+        mut h,
+        ["/Projects/Lighthouse/Launch plan.pdf", "/Projects/Lighthouse/Cover art.png", "/Projects/Lighthouse/Teaser.mov"],
+        now_s - 3 * CLIP_DAY_S,
+    )
     let _ = clip_record_text(
         mut h,
         "SELECT id, slug, updated_at\nFROM builds\nWHERE status = 'passed'\nORDER BY updated_at DESC\nLIMIT 25;",
@@ -527,22 +554,23 @@ pub fn ClipboardHistory.refresh_image_bytes(mut h: ClipboardHistory) -> u64 need
     updated
 }
 
-/// Attach Apple Vision OCR text to an image clip by `image_path` and mark OCR complete.
-pub fn ClipboardHistory.set_image_ocr(mut h: ClipboardHistory, image_path: str, ocr_text: str) -> bool {
-    let idx = clip_find_image(h.items, image_path) ?? return false
-    h.items[idx].ocr_text = ocr_text.clone()
-    h.items[idx].ocr_done = true
-    h.items[idx].lower = clip_image_lower(h.items[idx].img_w, h.items[idx].img_h, h.items[idx].image_path, ocr_text)
-    true
+/// Keep the text read from the file at `path` on every clip of it whose text may still be read.
+pub fn ClipboardHistory.set_image_ocr(mut h: ClipboardHistory, path: str, text: str) -> bool {
+    let found = false
+    for i: u64 in 0..h.items.len() {
+        if clip_scan_allowed(h.text_scan, h.items[i].kind) && clip_scan_path(h.items[i]) is .Some(p) && p == path {
+            clip_set_scan_text(mut h.items[i], text, true)
+            found = true
+        }
+    }
+    found
 }
 
-/// Image clip paths whose Vision OCR has not completed yet.
+/// Files of the clips whose text is still to be read.
 pub fn ClipboardHistory.pending_ocr_paths(h: ClipboardHistory) -> Vec<str> {
     let out: Vec<str> = []
     for e in h.items {
-        if (e.kind is ClipKind.Image) && !e.ocr_done && e.image_path.len() > 0 {
-            out.push(e.image_path.clone())
-        }
+        if clip_scan_pending(h.text_scan, e) && clip_scan_path(e) is .Some(path) { out.push(path) }
     }
     out
 }

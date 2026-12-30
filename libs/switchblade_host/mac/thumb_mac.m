@@ -300,29 +300,24 @@ static uint8_t *raster_favicon_straight_rgba(NSData *data, uint16_t pw, uint16_t
     return rgba;
 }
 
-static uint8_t *decode_thumb_straight_rgba(
-    uint64_t kind,
-    const uint8_t *bytes,
-    size_t len,
-    uint16_t req_pw,
-    uint16_t req_ph,
-    uint16_t rad_milli,
-    float scale,
-    uint16_t *out_w,
-    uint16_t *out_h
-) {
+#define THUMB_PREVIEW_MAX_PX 1536
+
+static CGImageRef decode_thumb_image(uint64_t kind, const uint8_t *bytes, size_t len, uint16_t req_pw, float scale) {
     CGImageSourceRef src;
     if (kind == SWITCHBLADE_THUMB_CONTACT) {
         src = contact_thumb_source(bytes, len);
     } else {
-        CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, bytes, (CFIndex)len, false);
+        NSURL *url = CFBridgingRelease(CFURLCreateFromFileSystemRepresentation(NULL, bytes, (CFIndex)len, false));
         if (!url) return NULL;
-        src = CGImageSourceCreateWithURL(url, (__bridge CFDictionaryRef)@{ (__bridge NSString *)kCGImageSourceShouldCache: @NO });
-        CFRelease(url);
+        if (kind == SWITCHBLADE_THUMB_PREVIEW) {
+            if (!switchblade_file_is_local(url.fileSystemRepresentation)) return NULL;
+            CGImageRef page = switchblade_file_preview_image(url, THUMB_PREVIEW_MAX_PX);
+            if (page) return page;
+        }
+        src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)@{ (__bridge NSString *)kCGImageSourceShouldCache: @NO });
     }
     if (!src) return NULL;
-
-    NSInteger max_px = (kind == SWITCHBLADE_THUMB_PREVIEW) ? 1536 : ((kind == SWITCHBLADE_THUMB_CARD) ? 512 : 128);
+    NSInteger max_px = (kind == SWITCHBLADE_THUMB_PREVIEW) ? THUMB_PREVIEW_MAX_PX : ((kind == SWITCHBLADE_THUMB_CARD) ? 512 : 128);
     NSDictionary *opts = @{
         (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
         (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
@@ -337,6 +332,21 @@ static uint8_t *decode_thumb_straight_rgba(
     }
     CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, frame, (__bridge CFDictionaryRef)opts);
     CFRelease(src);
+    return cg;
+}
+
+static uint8_t *decode_thumb_straight_rgba(
+    uint64_t kind,
+    const uint8_t *bytes,
+    size_t len,
+    uint16_t req_pw,
+    uint16_t req_ph,
+    uint16_t rad_milli,
+    float scale,
+    uint16_t *out_w,
+    uint16_t *out_h
+) {
+    CGImageRef cg = decode_thumb_image(kind, bytes, len, req_pw, scale);
     if (!cg) return NULL;
 
     size_t sw = CGImageGetWidth(cg);

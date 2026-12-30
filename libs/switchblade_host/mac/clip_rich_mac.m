@@ -1,10 +1,13 @@
 // Rich clipboard flavors (libs/switchblade_host/mac/clip_rich_mac.m, #182):
 // - Reads the RTF or HTML an app put beside the text the last poll returned, only while the pasteboard
 //   is still that change, not concealed and not from a password manager; an oversized flavor is skipped.
+// - Reads a copy that has RTF or HTML but no text: the RTF as text, or the HTML itself.
 // - Writes or pastes a clip back with its RTF and HTML on one pasteboard item, so rich editors keep the
 //   formatting and plain-text fields still read the string.
 #include "desktop_internal.h"
 #include <string.h>
+
+#define CLIP_RICH_ONLY_MAX 262144u
 
 static NSPasteboardType clip_rich_type(uint64_t fmt) {
     return fmt == 0uLL ? NSPasteboardTypeRTF : NSPasteboardTypeHTML;
@@ -30,6 +33,46 @@ uint64_t switchblade_mac_clipboard_read_rich(uint64_t host, uint64_t fmt, uint8_
         if (!data || data.length == 0 || (uint64_t)data.length > out_cap) return 0;
         memcpy(out_buf, data.bytes, data.length);
         return (uint64_t)data.length;
+    }
+}
+
+static NSString *clip_rich_rtf_text(NSData *rtf) {
+    if (rtf.length == 0) return nil;
+    return [[NSAttributedString alloc] initWithRTF:rtf documentAttributes:nil].string;
+}
+
+static NSData *clip_rich_only_payload(NSPasteboard *pb) {
+    NSArray<NSPasteboardItem *> *items = pb.pasteboardItems;
+    if (items.count != 1 || pasteboard_items_have_lazy_promises(items)) return nil;
+    NSPasteboardItem *item = items[0];
+    for (NSPasteboardType type in @[NSPasteboardTypePNG, NSPasteboardTypeTIFF, NSPasteboardTypeFileURL]) {
+        if ([item.types containsObject:type]) return nil;
+    }
+    if ([item stringForType:NSPasteboardTypeString].length > 0) return nil;
+    NSData *rtf = [item dataForType:NSPasteboardTypeRTF];
+    NSString *text = rtf.length <= CLIP_RICH_ONLY_MAX ? clip_rich_rtf_text(rtf) : nil;
+    bool is_rtf = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+    NSData *body = is_rtf ? [text dataUsingEncoding:NSUTF8StringEncoding] : [item dataForType:NSPasteboardTypeHTML];
+    if (body.length == 0 || body.length > CLIP_RICH_ONLY_MAX) return nil;
+    NSMutableData *out = [NSMutableData dataWithBytes:is_rtf ? "t" : "h" length:1u];
+    [out appendData:body];
+    return out;
+}
+
+uint64_t switchblade_mac_clipboard_poll_rich(uint64_t host, uint8_t *buf, uint64_t cap) {
+    SwitchbladeDesktop *d = desktop_for(host);
+    if (!d || !buf || cap == 0 || d->headless) return 0;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSInteger cc = pb.changeCount;
+        if (cc == d->pb_last_change_count) return 0;
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (pb_is_blocked(pb, front)) return 0;
+        NSData *payload = clip_rich_only_payload(pb);
+        if (!payload || (uint64_t)payload.length >= cap || pb.changeCount != cc) return 0;
+        clip_poll_take(d, cc, front);
+        memcpy(buf, payload.bytes, payload.length);
+        return (uint64_t)payload.length;
     }
 }
 

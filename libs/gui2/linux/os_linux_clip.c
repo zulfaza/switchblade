@@ -543,7 +543,7 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *p, 
 
 static uint64_t linux_write_clipboard_file(const uint8_t *p, uint64_t pl, pid_t *out_pid) {
     if (out_pid) *out_pid = -1;
-    if (!p || pl == 0 || pl >= 2048u) return 0;
+    if (!p || pl == 0 || pl >= 2048u || memchr(p, 0, pl)) return 0;
     ClipBackend be = pick_clip_write_backend();
     if (be != CLIP_BACKEND_WL && be != CLIP_BACKEND_XCLIP) return 0;
     char raw_path[2048];
@@ -651,6 +651,31 @@ uint64_t switchblade_mac_ax_paste_back_file(uint64_t h, const uint8_t *p, uint64
     pid_t writer_pid = -1;
     if (!linux_write_clipboard_file(p, pl, &writer_pid)) return 0;
     return spawn_delayed_ctrl_v(h, tool, 0uLL, writer_pid);
+}
+
+uint64_t switchblade_mac_clipboard_poll_files(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0;
+}
+
+uint64_t switchblade_mac_clipboard_poll_rich(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0;
+}
+
+uint64_t switchblade_mac_paste_in_place(uint64_t host, uint64_t kind, const uint8_t *body, uint64_t body_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len) {
+    (void)host; (void)kind; (void)body; (void)body_len; (void)rtf; (void)rtf_len; (void)html; (void)html_len;
+    return 0;
+}
+
+uint64_t switchblade_mac_clip_files_probe(uint64_t host, const uint8_t *paths, uint64_t len) {
+    (void)host; (void)paths; (void)len;
+    return 0;
+}
+
+uint64_t switchblade_mac_clip_files_read(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0;
 }
 
 // Rich flavors (#182): Linux keeps plain text only, so nothing is read and writes and pastes carry the text alone.

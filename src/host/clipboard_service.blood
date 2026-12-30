@@ -7,7 +7,8 @@ pub service Clipboard {
     fn write_text(host: HostHandle, text: str, kind: ClipboardWriteKind) -> bool
     fn write_rich(host: HostHandle, text: str, rtf: str, html: str) -> bool
     fn write_image(host: HostHandle, path: str) -> bool
-    fn write_file(host: HostHandle, path: str) -> bool
+    /// Put real files or folders on the pasteboard; false when one is missing.
+    fn write_files(host: HostHandle, paths: Vec<str>) -> bool
     fn sync(host: HostHandle)
     fn set_watch(host: HostHandle, enabled: bool)
     /// Read single-line text for an explicit user paste (allows transient/auto-generated, blocks concealed).
@@ -21,12 +22,22 @@ pub service Clipboard {
     fn read_rich(host: HostHandle, fmt: ClipRichFormat) -> str
     fn poll_text(host: HostHandle, mut buf: [u8]) -> Option<str>
     fn poll_image_raw(host: HostHandle, home: str) -> Option<str>
+    /// The paths of a new copy that holds only files, else none; ask before `poll_text`.
+    fn poll_files(host: HostHandle, mut buf: [u8]) -> Vec<str>
+    /// Take a new copy that has only RTF or HTML, as its plain text; None otherwise.
+    fn poll_rich(host: HostHandle, mut buf: [u8]) -> Option<str>
+    /// Check in the background which `paths` exist; returns the check's number, 0 when it did not start.
+    fn probe_files(host: HostHandle, paths: Vec<str>) -> u64
+    /// The newest finished check, as [[clip_files_parse_probe]] reads it.
+    fn read_files_probe(host: HostHandle) -> str
     fn source(host: HostHandle) -> (str, str)
     fn start_paste(host: HostHandle, text: str, cursor_back: u64) -> u64
     fn start_paste_secret(host: HostHandle, text: str) -> u64
     fn start_paste_rich(host: HostHandle, paste: RichPaste) -> u64
     fn start_paste_image(host: HostHandle, path: str) -> u64
-    fn start_paste_file(host: HostHandle, path: str) -> u64
+    fn start_paste_files(host: HostHandle, paths: Vec<str>) -> u64
+    /// Paste behind the open panel, which stays; false when nothing was sent.
+    fn paste_in_place(host: HostHandle, what: InPlacePaste) -> bool
 }
 
 /// Read cap for `Clipboard.Live.read_context_checked`: `CLIP_MAX_BYTES` plus 4 bytes so a trailing
@@ -78,9 +89,9 @@ pub layer Clipboard.Live: Clipboard needs { switchblade_host.DesktopHost } {
         switchblade_host.DesktopHost.write_clipboard_image(host.raw, b.view_of()) != 0
     }
 
-    fn write_file(host: HostHandle, path: str) -> bool {
-        if host.raw == 0 || path.len() == 0 { return false }
-        let b = std.bytes.of_str(path)
+    fn write_files(host: HostHandle, paths: Vec<str>) -> bool {
+        if host.raw == 0 || paths.len() == 0 { return false }
+        let b = std.bytes.of_str(clip_files_wire(paths))
         switchblade_host.DesktopHost.write_clipboard_file(host.raw, b.view_of()) != 0
     }
 
@@ -142,6 +153,30 @@ pub layer Clipboard.Live: Clipboard needs { switchblade_host.DesktopHost } {
         if raw.len() == 0 { .None } else { .Some(raw) }
     }
 
+    fn poll_files(host: HostHandle, mut buf: [u8]) -> Vec<str> {
+        let n = switchblade_host.DesktopHost.clipboard_poll_files(host.raw, mut buf)
+        clip_files_unwire(host_bytes_to_str(buf, n, false))
+    }
+
+    fn poll_rich(host: HostHandle, mut buf: [u8]) -> Option<str> {
+        let n = switchblade_host.DesktopHost.clipboard_poll_rich(host.raw, mut buf)
+        let raw = host_bytes_to_str(buf, n, false)
+        if raw.len() < 2 { return .None }
+        let body = raw[1..raw.len()].clone()
+        .Some(if raw.byte(0) == 'h' { clip_html_text(body) } else { body })
+    }
+
+    fn probe_files(host: HostHandle, paths: Vec<str>) -> u64 {
+        if host.raw == 0 || paths.len() == 0 { return 0 }
+        if paths.len() == 1 { let _ = switchblade_host.DesktopHost.evict_thumb(host.raw, std.bytes.of_str(paths[0]).view_of()) }
+        let b = std.bytes.of_str(clip_files_wire(paths))
+        switchblade_host.DesktopHost.clip_files_probe(host.raw, b.view_of())
+    }
+
+    fn read_files_probe(host: HostHandle) -> str {
+        HostReadOp.ClipFilesProbe.read(host.raw)
+    }
+
     fn source(host: HostHandle) -> (str, str) {
         let raw = HostReadOp.ClipboardSource.read(host.raw)
         if raw.len() == 0 { return ("", "") }
@@ -175,9 +210,30 @@ pub layer Clipboard.Live: Clipboard needs { switchblade_host.DesktopHost } {
         switchblade_host.DesktopHost.ax_paste_back_image(host.raw, b.view_of())
     }
 
-    fn start_paste_file(host: HostHandle, path: str) -> u64 {
-        if host.raw == 0 || path.len() == 0 { return 0 }
-        let b = std.bytes.of_str(path)
+    fn paste_in_place(host: HostHandle, what: InPlacePaste) -> bool {
+        if host.raw == 0 { return false }
+        let empty = std.bytes.of_str("")
+        match what {
+            InPlacePaste.Text { paste } => {
+                let text = std.bytes.of_str(paste.text)
+                let rtf = std.bytes.of_str(paste.rtf)
+                let html = std.bytes.of_str(paste.html)
+                switchblade_host.DesktopHost.paste_in_place(host.raw, 0, text.view_of(), rtf.view_of(), html.view_of()) != 0
+            }
+            InPlacePaste.Image { path } => {
+                let raw = std.bytes.of_str(path)
+                switchblade_host.DesktopHost.paste_in_place(host.raw, 1, raw.view_of(), empty.view_of(), empty.view_of()) != 0
+            }
+            InPlacePaste.Files { paths } => {
+                let raw = std.bytes.of_str(clip_files_wire(paths))
+                switchblade_host.DesktopHost.paste_in_place(host.raw, 2, raw.view_of(), empty.view_of(), empty.view_of()) != 0
+            }
+        }
+    }
+
+    fn start_paste_files(host: HostHandle, paths: Vec<str>) -> u64 {
+        if host.raw == 0 || paths.len() == 0 { return 0 }
+        let b = std.bytes.of_str(clip_files_wire(paths))
         switchblade_host.DesktopHost.ax_paste_back_file(host.raw, b.view_of())
     }
 }
@@ -187,7 +243,7 @@ pub layer Clipboard.Demo: Clipboard {
     fn write_text(host: HostHandle, text: str, kind: ClipboardWriteKind) -> bool { let _ = host; let _ = text; let _ = kind; true }
     fn write_rich(host: HostHandle, text: str, rtf: str, html: str) -> bool { let _ = host; let _ = text; let _ = rtf; let _ = html; true }
     fn write_image(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; true }
-    fn write_file(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; true }
+    fn write_files(host: HostHandle, paths: Vec<str>) -> bool { let _ = host; let _ = paths.len(); true }
     fn sync(host: HostHandle) { let _ = host }
     fn set_watch(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
     fn read_paste_line(host: HostHandle) -> str { let _ = host; "" }
@@ -198,10 +254,15 @@ pub layer Clipboard.Demo: Clipboard {
     fn read_rich(host: HostHandle, fmt: ClipRichFormat) -> str { let _ = host; let _ = fmt; "" }
     fn poll_text(host: HostHandle, mut buf: [u8]) -> Option<str> { let _ = host; let _ = buf.len(); .None }
     fn poll_image_raw(host: HostHandle, home: str) -> Option<str> { let _ = host; let _ = home; .None }
+    fn poll_files(host: HostHandle, mut buf: [u8]) -> Vec<str> { let _ = host; let _ = buf.len(); [] }
+    fn poll_rich(host: HostHandle, mut buf: [u8]) -> Option<str> { let _ = host; let _ = buf.len(); .None }
+    fn probe_files(host: HostHandle, paths: Vec<str>) -> u64 { let _ = host; let _ = paths.len(); 0 }
+    fn read_files_probe(host: HostHandle) -> str { let _ = host; "" }
     fn source(host: HostHandle) -> (str, str) { let _ = host; ("", "") }
     fn start_paste(host: HostHandle, text: str, cursor_back: u64) -> u64 { let _ = host; let _ = text; let _ = cursor_back; 0 }
     fn start_paste_secret(host: HostHandle, text: str) -> u64 { let _ = host; let _ = text; 0 }
     fn start_paste_rich(host: HostHandle, paste: RichPaste) -> u64 { let _ = host; let _ = paste.cursor_back; 0 }
     fn start_paste_image(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
-    fn start_paste_file(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
+    fn paste_in_place(host: HostHandle, what: InPlacePaste) -> bool { let _ = host; let _ = what; false }
+    fn start_paste_files(host: HostHandle, paths: Vec<str>) -> u64 { let _ = host; let _ = paths.len(); 0 }
 }
