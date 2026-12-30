@@ -18,6 +18,7 @@
 #import <Carbon/Carbon.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include <dispatch/dispatch.h>
+#include <float.h>
 #include <mach/mach_time.h>
 #include <pthread/qos.h>
 #include <pthread.h>
@@ -54,6 +55,9 @@ static _Atomic uint16_t   g_sk_hot_key = SK_NO_KEY;
 static _Atomic bool       g_sk_cmd_tab_on = false;
 static _Atomic uint64_t   g_sk_recorder = 0uLL;
 static _Atomic uint64_t   g_sk_host = 0uLL;
+static pthread_mutex_t    g_sk_loop_mu = PTHREAD_MUTEX_INITIALIZER;
+static CFRunLoopRef       g_sk_loop;
+static CFRunLoopSourceRef g_sk_wake;
 static uint64_t sk_now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
@@ -99,6 +103,20 @@ static _Atomic uint64_t g_sk_safe_until;
 static _Atomic uint64_t g_sk_session;
 static uint64_t g_sk_confirmed_down;
 static uint64_t g_sk_missed_release;
+static _Atomic uint64_t g_sk_last_input;
+static _Atomic bool g_sk_sampling;
+
+#define SK_SAMPLE_TRUST_NS (500 * NSEC_PER_MSEC)
+#define SK_SAMPLE_PARK_NS  NSEC_PER_SEC
+
+// Sampling runs only while keys arrive or are held. The event that finds it parked gets the same
+// trust window as a fresh sample, and starts one.
+static bool sk_sampler_parks(uint64_t now, bool busy) {
+    if (busy || now - atomic_load(&g_sk_last_input) < SK_SAMPLE_PARK_NS) return false;
+    atomic_store(&g_sk_sampling, false);
+    // An event that landed before the store saw a running sampler and started none.
+    return sk_now_ns() - atomic_load(&g_sk_last_input) >= SK_SAMPLE_PARK_NS || atomic_exchange(&g_sk_sampling, true);
+}
 
 static void sk_sample_input(uint64_t session) {
     if (session != atomic_load(&g_sk_session)) return;
@@ -106,6 +124,7 @@ static void sk_sample_input(uint64_t session) {
     bool secure = IsSecureEventInputEnabled();
     pthread_mutex_lock(&g_sk_mu);
     uint64_t press = g_sk.hyper_held ? g_sk.hyper_down_ns : 0;
+    bool capturing = g_sk.capturing;
     pthread_mutex_unlock(&g_sk_mu);
     bool down = press && CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, SK_KEY_F18);
     if (session != atomic_load(&g_sk_session)) return;
@@ -115,11 +134,20 @@ static void sk_sample_input(uint64_t session) {
         else if (g_sk_confirmed_down == press) g_sk_missed_release = press;
         pthread_mutex_unlock(&g_sk_mu);
     }
-    atomic_store(&g_sk_safe_until, secure ? 0 : now + 500 * NSEC_PER_MSEC);
+    atomic_store(&g_sk_safe_until, secure ? 0 : now + SK_SAMPLE_TRUST_NS);
+    if (sk_sampler_parks(now, press || capturing)) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (press ? 50 : 200) * NSEC_PER_MSEC),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         sk_sample_input(session);
     });
+}
+
+static void sk_note_input(uint64_t now) {
+    atomic_store(&g_sk_last_input, now);
+    if (atomic_exchange(&g_sk_sampling, true)) return;
+    atomic_store(&g_sk_safe_until, now + SK_SAMPLE_TRUST_NS);
+    uint64_t session = atomic_load(&g_sk_session);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ sk_sample_input(session); });
 }
 
 // Transfer ownership to one serial queue. Even the buffer-full path must
@@ -252,6 +280,7 @@ static CGEventRef sk_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef 
         atomic_store(&g_sk_live, false);
         atomic_store(&g_sk_retry, tap_retry_deadline(atomic_load(&g_sk_retry), in.t_ns,
                                                     type == kCGEventTapDisabledByTimeout));
+        CFRunLoopStop(CFRunLoopGetCurrent());
         return event;
     case kCGEventKeyDown: in.kind = SK_IN_KEY_DOWN; break;
     case kCGEventKeyUp: in.kind = SK_IN_KEY_UP; break;
@@ -266,6 +295,7 @@ static CGEventRef sk_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     if (!event || !atomic_load(&g_sk_live) || !atomic_load(&g_sk_trusted) ||
         !switchblade_session_on_console() || atomic_load(&g_sk_shutdown)) return event;
     if ((uint64_t)CGEventGetIntegerValueField(event, kCGEventSourceUserData) == SWITCHBLADE_SYNTH_EVENT_TAG) return event;
+    sk_note_input(in.t_ns);
     in.mods = sk_mods(CGEventGetFlags(event));
     if (in.kind != SK_IN_MOUSE_DOWN) {
         int64_t kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
@@ -358,6 +388,49 @@ static CGEventMask sk_event_mask(bool hyper) {
 
 static void sk_start(void);
 
+static void sk_stop_loop(void *info) {
+    (void)info;
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+
+// The tap thread checks its state again. A signal stays pending until the loop runs, so one sent
+// between the check and the run is not lost.
+static void sk_wake_tap(void) {
+    pthread_mutex_lock(&g_sk_loop_mu);
+    if (g_sk_loop) {
+        CFRunLoopSourceSignal(g_sk_wake);
+        CFRunLoopWakeUp(g_sk_loop);
+    }
+    pthread_mutex_unlock(&g_sk_loop_mu);
+}
+
+static void sk_port_died(CFMachPortRef port, void *info) {
+    (void)port, (void)info;
+    sk_wake_tap();
+}
+
+static bool sk_open_wake(void) {
+    CFRunLoopSourceContext ctx = { .perform = sk_stop_loop };
+    CFRunLoopSourceRef wake = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx);
+    if (!wake) return false;
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), wake, kCFRunLoopDefaultMode);
+    pthread_mutex_lock(&g_sk_loop_mu);
+    g_sk_wake = wake;
+    g_sk_loop = CFRunLoopGetCurrent();
+    pthread_mutex_unlock(&g_sk_loop_mu);
+    return true;
+}
+
+static void sk_close_wake(void) {
+    pthread_mutex_lock(&g_sk_loop_mu);
+    CFRunLoopSourceRef wake = g_sk_wake;
+    g_sk_wake = NULL;
+    g_sk_loop = NULL;
+    pthread_mutex_unlock(&g_sk_loop_mu);
+    CFRunLoopSourceInvalidate(wake);
+    CFRelease(wake);
+}
+
 static void *sk_thread_main(void *arg) {
     (void)arg;
     pthread_setname_np("switchblade.summon-keys");
@@ -377,13 +450,16 @@ static void *sk_thread_main(void *arg) {
     CFMachPortRef tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, sk_tap_cb, NULL);
     if (!tap) tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, sk_tap_cb, NULL);
     CFRunLoopSourceRef src = tap ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) : NULL;
-    if (!src) {
+    if (!src || !sk_open_wake()) {
+        if (src) CFRelease(src);
         if (tap) { CFMachPortInvalidate(tap); CFRelease(tap); }
         atomic_store(&g_sk_running, false);
         return NULL;
     }
     uint64_t session = atomic_fetch_add(&g_sk_session, 1) + 1;
     atomic_store(&g_sk_safe_until, 0);
+    atomic_store(&g_sk_sampling, true);
+    CFMachPortSetInvalidationCallBack(tap, sk_port_died);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ sk_sample_input(session); });
     CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
     atomic_store(&g_sk_live, true);
@@ -395,10 +471,13 @@ static void *sk_thread_main(void *arg) {
         }
         if (hyper) switchblade_hyperkey_on_tap(true);
         @autoreleasepool {
-            if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, false) == kCFRunLoopRunFinished) break;
+            // Only the Hyperkey heartbeat needs a clock.
+            if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, hyper ? 0.2 : DBL_MAX, false) == kCFRunLoopRunFinished) break;
         }
     }
     atomic_store(&g_sk_live, false);
+    sk_close_wake();
+    CFMachPortSetInvalidationCallBack(tap, NULL);
     atomic_fetch_add(&g_sk_session, 1);
     switchblade_hyperkey_on_tap(false);
     CGEventTapEnable(tap, false);
@@ -480,6 +559,7 @@ static void sk_on_main(void (^block)(void)) {
 }
 
 static void sk_sync_tap_on_main(void) {
+    sk_wake_tap();
     pthread_mutex_lock(&g_sk_mu);
     bool needed = g_sk.armed || g_sk.cmd_tab_enabled || g_sk.hyper_on;
     pthread_mutex_unlock(&g_sk_mu);
@@ -647,6 +727,7 @@ uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t host, uint64_t enabled) {
 void switchblade_summon_keys_request_hyper(bool on) {
     atomic_store(&g_sk_hyper_requested, on);
     if (on) sk_start();
+    sk_wake_tap();
 }
 
 bool switchblade_summon_keys_set_hyper(bool on, bool shift, uint32_t quick) {
@@ -659,6 +740,7 @@ bool switchblade_summon_keys_set_hyper(bool on, bool shift, uint32_t quick) {
 
 void switchblade_summon_keys_on_console(bool on_console) {
     sb_double_tap_reset(&g_dt);
+    sk_wake_tap();
     if (!on_console) {
         pthread_mutex_lock(&g_sk_mu);
         sk_hyper_reset(&g_sk);
@@ -677,6 +759,7 @@ void switchblade_summon_keys_on_trust(bool trusted) {
     atomic_store(&g_sk_trusted, trusted);
     uint32_t dt_mod = atomic_load(&g_dt_mod);
     if (dt_mod != 0u) (void)dt_sync_on_main(dt_mod);
+    sk_wake_tap();
     if (!trusted) {
         sk_uninstall_on_main();
         return;
@@ -705,6 +788,7 @@ void switchblade_summon_keys_on_visible(bool visible) {
 
 void switchblade_summon_keys_shutdown(void) {
     atomic_store(&g_sk_shutdown, true);
+    sk_wake_tap();
     switchblade_hyperkey_shutdown();
     atomic_store(&g_dt_mod, 0u);
     @autoreleasepool {
