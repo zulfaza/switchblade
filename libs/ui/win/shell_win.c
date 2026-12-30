@@ -42,6 +42,7 @@
 #include "compat/ui_clips.h"
 #include "ui_win.h"
 #include "focus_win_core.h"
+#include "frame_pacing_win.h"
 
 // Optional desktop-host hooks (resolved via /alternatename so standalone libs/ui binaries link cleanly).
 uint32_t ui_win_icon_provider_present_default(void) { return 0u; }
@@ -126,8 +127,8 @@ _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT
 
 #define INBOX_CAP         256u
 #define BENCH_MAX         4096u
-#define TICK_NS                   8333333uLL // ~120 Hz fallback pacing while animating
-#define FRAME_LATENCY_POLL_CAP_MS 50u        // Bounds waitable-swapchain poll sleep if occluded
+#define TICK_NS                   UI_WIN_TICK_NS
+#define FRAME_LATENCY_POLL_CAP_MS UI_WIN_FRAME_LATENCY_POLL_CAP_MS
 #define WM_APP_WAKE       (WM_APP + 1u)
 
 #ifndef DWMWA_TRANSITIONS_FORCEDISABLED
@@ -689,6 +690,7 @@ typedef struct WinShell {
     // Animation, live --frames limit & headless script
     bool              animating;
     uint64_t          next_tick_ns;
+    uint64_t          frame_fallback_ns;
     int               script_step;
     int               script_len;
     // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
@@ -2177,6 +2179,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     s->hidden = now_hidden;
                     if (now_hidden) {
                         s->animating = false;
+                        s->frame_fallback_ns = 0uLL;
                         s->pending_activate = false;
                         s->nc_hover = 0;
                         s->nc_pressed = 0;
@@ -3756,6 +3759,13 @@ void *blood_win_hwnd_for_host(uint64_t host) {
     return ui_win_hwnd_for_host(host);
 }
 
+uint64_t blood_win_present_diag(uint64_t host, uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0uLL) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu) return 0uLL;
+    return ui_gpu_format_present_diag(s->gpu, (char *)buf, (size_t)cap);
+}
+
 uint32_t blood_win_set_window_opacity(void *hwnd, float alpha) {
     if (!hwnd || isnan(alpha)) return 0u;
     if (alpha < 0.0f) alpha = 0.0f;
@@ -4374,6 +4384,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
         if (s->hidden) return 0uLL;
         s->hidden = true;
         s->animating = false;
+        s->frame_fallback_ns = 0uLL;
         s->pending_activate = false;
         s->nc_hover = 0;
         s->nc_pressed = 0;
@@ -4621,8 +4632,9 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     ReleaseSRWLockExclusive(&s->mu);
 
     bool drive_ticks = s->animating || (s->live_frame_limit > 0 && !s->live_quit_sent);
-    if (drive_ticks && s->next_tick_ns == 0uLL) {
-        s->next_tick_ns = now;
+    if (drive_ticks) {
+        if (s->next_tick_ns == 0uLL) s->next_tick_ns = now;
+        if (s->frame_fallback_ns == 0uLL) s->frame_fallback_ns = now + UI_WIN_FRAME_LATENCY_POLL_CAP_NS;
     }
     bool frame_ready_woke = false;
     bool sibling_pending = empty && !explicit_wake && any_live_inbox_pending();
@@ -4634,7 +4646,9 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
                 frame_ev = (HANDLE)ui_gpu_frame_latency_handle(s->gpu);
             }
             if (frame_ev) {
-                if (timeout > FRAME_LATENCY_POLL_CAP_MS) timeout = FRAME_LATENCY_POLL_CAP_MS;
+                DWORD t = ms_until(s->frame_fallback_ns, now);
+                if (t > FRAME_LATENCY_POLL_CAP_MS) t = FRAME_LATENCY_POLL_CAP_MS;
+                if (t < timeout) timeout = t;
             } else {
                 DWORD t = ms_until(s->next_tick_ns, now);
                 if (t < timeout) timeout = t;
@@ -4738,9 +4752,22 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     }
 
     now = mono_ns();
-    if (drive_ticks && (frame_ready_woke || now >= s->next_tick_ns)) {
+    bool waiting_on_sc = false;
+    if (drive_ticks && !frame_ready_woke && !s->hidden && (!s->hwnd || !IsIconic(s->hwnd)) &&
+        ui_gpu_frame_latency_handle(s->gpu) != NULL) {
+        // Pick up a token that signaled alongside another handle (or when timeout == 0 / inbox
+        // was non-empty) without blocking or marking the swapchain stalled.
+        if (ui_gpu_try_acquire_frame_latency(s->gpu)) {
+            frame_ready_woke = true;
+        } else {
+            waiting_on_sc = true;
+        }
+    }
+    if (ui_win_should_emit_tick(drive_ticks, frame_ready_woke, waiting_on_sc,
+                                now, s->next_tick_ns, s->frame_fallback_ns)) {
         (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
+        s->frame_fallback_ns = now + UI_WIN_FRAME_LATENCY_POLL_CAP_NS;
     }
     return drain_inbox(s, ev_buf, ev_cap);
 }
@@ -5856,7 +5883,13 @@ uint64_t blood_ui_present_frame(
     bool offscreen_only = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
     if (!offscreen_only) {
         bool active = (flags & 1uLL) != 0uLL;
-        if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
+        if (active && !s->animating) {
+            uint64_t now = mono_ns();
+            s->next_tick_ns = now + TICK_NS;
+            s->frame_fallback_ns = now + UI_WIN_FRAME_LATENCY_POLL_CAP_NS;
+        } else if (!active) {
+            s->frame_fallback_ns = 0uLL;
+        }
         s->animating = active;
     }
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
@@ -5983,6 +6016,9 @@ uint64_t blood_ui_present_frame(
     );
     s->in_present = false;
     if (!offscreen_only) {
+        if (s->animating && us > 0uLL) {
+            s->frame_fallback_ns = mono_ns() + UI_WIN_FRAME_LATENCY_POLL_CAP_NS;
+        }
         if (us == 0uLL) {
             s->cap_frame.valid = false;
         }

@@ -77,7 +77,71 @@ priv fn summon_hotkey_chord(hk: SummonHotkey) -> (u32, u32) {
         SummonHotkey.OptSpace | SummonHotkey.Auto => (KEYCODE_SPACE.to_u32(), MOD_ALT)
         SummonHotkey.CtrlSpace => (KEYCODE_SPACE.to_u32(), MOD_CTRL)
         SummonHotkey.Copilot => (SUMMON_KEY_COPILOT.to_u32(), MOD_CTRL | MOD_SHIFT)
+        SummonHotkey.DoubleTap { mods } => (SUMMON_KEY_DOUBLE_TAP.to_u32(), mods & SUMMON_MOD_MASK)
         SummonHotkey.Custom { mac_keycode, mods, .. } => (mac_keycode, mods & SUMMON_MOD_MASK)
+    }
+}
+
+/// True when `platform` supports double-tapping the single portable modifier bit `mods` (#765).
+/// Windows excludes `MOD_CTRL` (Win) because bare Win taps open the Start menu; Linux cannot
+/// observe global bare modifier taps under Wayland.
+@budget(max_heap_allocs: 0)
+priv fn summon_double_tap_supported(platform: Platform, mods: u32) -> bool {
+    if platform.is_macos() {
+        mods == MOD_CMD || mods == MOD_ALT || mods == MOD_CTRL || mods == MOD_SHIFT
+    } else if platform.is_windows() {
+        mods == MOD_CMD || mods == MOD_ALT || mods == MOD_SHIFT
+    } else {
+        false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_double_tap_raw_label(mods: u32) -> str {
+    if mods == MOD_CMD { "⌘⌘" }
+    else if mods == MOD_ALT { "⌥⌥" }
+    else if mods == MOD_CTRL { "⌃⌃" }
+    else if mods == MOD_SHIFT { "⇧⇧" }
+    else { "" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_double_tap_label(platform: Platform, mods: u32) -> str {
+    if platform.is_macos() { return summon_double_tap_raw_label(mods) }
+    if mods == MOD_CMD { "Double-Tap Ctrl" }
+    else if mods == MOD_ALT { "Double-Tap Alt" }
+    else if mods == MOD_SHIFT { "Double-Tap Shift" }
+    else if mods == MOD_CTRL { if platform.is_windows() { "Double-Tap Win" } else { "Double-Tap Super" } }
+    else { "" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_double_tap_slug(platform: Platform, mods: u32) -> str {
+    if platform.is_macos() {
+        if mods == MOD_CMD { return "double-cmd" }
+        if mods == MOD_ALT { return "double-opt" }
+        if mods == MOD_CTRL { return "double-ctrl" }
+        if mods == MOD_SHIFT { return "double-shift" }
+        return "auto"
+    }
+    if mods == MOD_CMD { "double-ctrl" }
+    else if mods == MOD_ALT { "double-alt" }
+    else if mods == MOD_SHIFT { "double-shift" }
+    else if mods == MOD_CTRL { if platform.is_windows() { "double-win" } else { "double-super" } }
+    else { "auto" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_unsupported_error(platform: Platform, hk: SummonHotkey) -> Option<str> {
+    match hk {
+        SummonHotkey.Copilot => if platform.is_windows() { .None } else { .Some("Copilot Key is only supported on Windows") }
+        SummonHotkey.DoubleTap { mods } => {
+            if summon_double_tap_supported(platform, mods) { .None }
+            else if platform.is_linux() { .Some("Double-tap modifier hotkeys are not supported on Linux") }
+            else if platform.is_windows() && mods == MOD_CTRL { .Some("Double-Tap Win is not supported on Windows") }
+            else { .Some("Invalid double-tap modifier hotkey") }
+        }
+        _ => .None
     }
 }
 
@@ -108,6 +172,7 @@ priv fn summon_chord_valid(mac_keycode: u32, mods_raw: u32, key_ascii: u32) -> b
 /// Portable keycap label (no space before `Space`, e.g. `⌘Space`, `⌃Space`, `⌘⇧Space`, `F13`).
 priv fn summon_hotkey_raw_label(hk: SummonHotkey) -> str {
     if hk is SummonHotkey.Copilot { return "Copilot" }
+    if hk is SummonHotkey.DoubleTap { mods } { return summon_double_tap_raw_label(mods) }
     let (kc, mods) = summon_hotkey_chord(hk)
     if hotkey_special_by_mac(kc) is .Some(sp) {
         return format_hotkey_key_label(mods, sp.label)
@@ -156,6 +221,7 @@ priv fn summon_hotkey_linux_note(registered: bool, hyprland: bool) -> str {
 /// Compact platform label for toasts and command subtitles (`⌘Space`, `⌃Space`, `Ctrl+Space`).
 priv fn summon_hotkey_compact_label(platform: Platform, hk: SummonHotkey) -> str {
     if hk is SummonHotkey.Copilot { return "Copilot Key" }
+    if hk is SummonHotkey.DoubleTap { mods } { return summon_double_tap_label(platform, mods) }
     if platform.is_linux() { return summon_hotkey_linux_label(hk) }
     shortcut_text(platform, summon_hotkey_raw_label(hk))
 }
@@ -169,6 +235,7 @@ priv fn app_summon_hotkey_compact_label(st: LauncherState, hk: SummonHotkey) -> 
 /// Display label for Settings and onboarding (`⌘ Space`, `⌥ Space`, `⌃ Space`, `⌘⇧Space`, `Alt+Space`).
 priv fn summon_hotkey_display_label(platform: Platform, hk: SummonHotkey) -> str {
     if hk is SummonHotkey.Copilot { return "Copilot Key" }
+    if hk is SummonHotkey.DoubleTap { mods } { return summon_double_tap_label(platform, mods) }
     if platform.is_linux() { return summon_hotkey_linux_label(hk) }
     if platform.is_windows() {
         return match hk {
@@ -182,6 +249,7 @@ priv fn summon_hotkey_display_label(platform: Platform, hk: SummonHotkey) -> str
         SummonHotkey.OptSpace | SummonHotkey.Auto => "⌥ Space"
         SummonHotkey.CtrlSpace => "⌃ Space"
         SummonHotkey.Copilot => "Copilot Key"
+        SummonHotkey.DoubleTap { mods } => summon_double_tap_raw_label(mods)
         SummonHotkey.Custom { .. } => summon_hotkey_raw_label(hk)
     }
 }
@@ -211,6 +279,7 @@ priv fn summon_hotkey_boot_label(platform: Platform, hk: SummonHotkey) -> str {
         SummonHotkey.OptSpace | SummonHotkey.Auto => "Opt+Space"
         SummonHotkey.CtrlSpace => "Ctrl+Space"
         SummonHotkey.Copilot => "copilot"
+        SummonHotkey.DoubleTap { mods } => summon_double_tap_slug(platform, mods)
         SummonHotkey.Custom { .. } => summon_hotkey_slug(hk)
     }
 }
@@ -248,6 +317,7 @@ priv fn summon_keycode_slug(mac_keycode: u32) -> Option<str> {
 priv fn summon_hotkey_slug_for(hk: SummonHotkey, platform: Platform) -> str {
     if hk is SummonHotkey.Auto { return "auto" }
     if hk is SummonHotkey.Copilot { return "copilot" }
+    if hk is SummonHotkey.DoubleTap { mods } { return summon_double_tap_slug(platform, mods) }
     let (mac_keycode, mods) = summon_hotkey_chord(hk)
     let m = mods & SUMMON_MOD_MASK
     let layout = summon_hotkey_layout_ascii(hk)
@@ -412,6 +482,20 @@ priv fn parse_summon_hotkey(raw: str, platform: Platform) -> Option<SummonHotkey
     if s.len() == 0 { return .None }
     if s == "auto" { return .Some(SummonHotkey.Auto) }
     if s == "copilot" { return if platform.is_windows() { .Some(SummonHotkey.Copilot) } else { .None } }
+    if s.starts_with("double-") {
+        let bit = summon_parse_mod_token(s[7..s.len()], platform) ?? return .None
+        return if summon_double_tap_supported(platform, bit) { .Some(SummonHotkey.DoubleTap { mods: bit }) } else { .None }
+    }
+    if platform.is_macos() {
+        let dt = match s {
+            "⌘⌘" => MOD_CMD
+            "⌥⌥" => MOD_ALT
+            "⌃⌃" => MOD_CTRL
+            "⇧⇧" => MOD_SHIFT
+            _ => 0
+        }
+        if dt != 0 { return .Some(SummonHotkey.DoubleTap { mods: dt }) }
+    }
     let parts: Vec<str> = std.text.split(s, "+")
     if parts.len() == 0 { return .None }
     let mods: u32 = 0
@@ -437,8 +521,8 @@ priv fn parse_summon_hotkey(raw: str, platform: Platform) -> Option<SummonHotkey
 priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: SummonHotkey, open_settings_on_spotlight_fail: bool) -> Result<str, str> needs { AppServices } {
     if !st.is_live() {
         let target = summon_resolve_target(st.platform, next, st.panel.spotlight_owns_cmd_space)
-        if target is SummonHotkey.Copilot && !st.platform.is_windows() {
-            return .Err("Copilot Key is only supported on Windows")
+        if summon_unsupported_error(st.platform, target) is .Some(err) {
+            return .Err(err)
         }
         let (demo_kc, demo_mods) = summon_hotkey_chord(target)
         if hotkey_os_reserved(st.platform, demo_kc, demo_mods) {
@@ -464,8 +548,8 @@ priv fn app_apply_summon_hotkey(mut st: LauncherState, host: HostHandle, next: S
     let (prev_kc, prev_mods) = summon_hotkey_chord(prev)
     let next_lbl = app_summon_hotkey_compact_label(st, target)
     let prev_lbl = app_summon_hotkey_compact_label(st, prev)
-    if target is SummonHotkey.Copilot && !st.platform.is_windows() {
-        return .Err("Copilot Key is only supported on Windows")
+    if summon_unsupported_error(st.platform, target) is .Some(err) {
+        return .Err(err)
     }
     if hotkey_os_reserved(st.platform, next_kc, next_mods) {
         return .Err("$next_lbl is reserved by Windows")
@@ -613,6 +697,9 @@ priv fn build_summon_hotkey_actions(st: LauncherState) -> Vec<RowAction> {
         out.push(act_with_divider(act_make(RowActionKind.SummonOptSpace, "Use Alt+Space", "command.square", "")))
         out.push(act_make(RowActionKind.SummonCmdSpace, "Use Ctrl+Space", "command.square", ""))
         out.push(act_make_kw(RowActionKind.SummonCopilot, ActionSpec { title: "Use Copilot Key", symbol: "command.square", shortcut: "", keywords: "copilot key win shift f23 summon hotkey" }))
+        out.push(act_with_divider(act_make_kw(RowActionKind.SummonDoubleCmd, ActionSpec { title: "Use Double-Tap Ctrl", symbol: "command.square", shortcut: "", keywords: "double tap ctrl control modifier summon hotkey" })))
+        out.push(act_make_kw(RowActionKind.SummonDoubleOpt, ActionSpec { title: "Use Double-Tap Alt", symbol: "command.square", shortcut: "", keywords: "double tap alt option modifier summon hotkey" }))
+        out.push(act_make_kw(RowActionKind.SummonDoubleShift, ActionSpec { title: "Use Double-Tap Shift", symbol: "command.square", shortcut: "", keywords: "double tap shift modifier summon hotkey" }))
     } else if st.platform.is_linux() {
         out.push(act_with_divider(act_make(RowActionKind.SummonOptSpace, "Use Alt+Space", "command.square", "")))
         out.push(act_make(RowActionKind.SummonCmdSpace, "Use Ctrl+Space", "command.square", ""))
@@ -622,6 +709,10 @@ priv fn build_summon_hotkey_actions(st: LauncherState) -> Vec<RowAction> {
         out.push(act_with_divider(act_make(RowActionKind.SummonCmdSpace, cmd_title, "command.square", "")))
         out.push(act_make(RowActionKind.SummonOptSpace, "Use ⌥Space", "command.square", ""))
         out.push(act_make(RowActionKind.SummonCtrlSpace, "Use ⌃Space", "command.square", ""))
+        out.push(act_with_divider(act_make_kw(RowActionKind.SummonDoubleCmd, ActionSpec { title: "Use Double-Tap ⌘", symbol: "command.square", shortcut: "", keywords: "double tap cmd command modifier summon hotkey" })))
+        out.push(act_make_kw(RowActionKind.SummonDoubleOpt, ActionSpec { title: "Use Double-Tap ⌥", symbol: "command.square", shortcut: "", keywords: "double tap opt option alt modifier summon hotkey" }))
+        out.push(act_make_kw(RowActionKind.SummonDoubleCtrl, ActionSpec { title: "Use Double-Tap ⌃", symbol: "command.square", shortcut: "", keywords: "double tap ctrl control modifier summon hotkey" }))
+        out.push(act_make_kw(RowActionKind.SummonDoubleShift, ActionSpec { title: "Use Double-Tap ⇧", symbol: "command.square", shortcut: "", keywords: "double tap shift modifier summon hotkey" }))
     }
     if !(st.overrides.summon_hotkey is SummonHotkey.Auto) {
         out.push(act_with_divider(act_make_kw(RowActionKind.SummonReset, ActionSpec { title: "Reset to Default", symbol: "arrow.counterclockwise", shortcut: "⌘⌫", keywords: "reset default auto clear restore summon hotkey" })))

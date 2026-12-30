@@ -43,6 +43,18 @@ pub fn ChatAttachError.message(err: ChatAttachError) -> str {
     }
 }
 
+/// User-facing error copy for general file attachments (text, code, PDF, and images).
+pub fn ChatAttachError.file_message(err: ChatAttachError) -> str {
+    match err {
+        ChatAttachError.UnsupportedType => "Unsupported file type (use text, code, PDF, or images)"
+        ChatAttachError.Empty => "File is empty"
+        ChatAttachError.TooLarge => "File is too large (max 10 MiB)"
+        ChatAttachError.TotalTooLarge => "Attachments exceed 16 MiB total"
+        ChatAttachError.TooMany => "You can attach up to 4 files"
+        ChatAttachError.Unreadable => "Couldn't read file"
+    }
+}
+
 /// One attachment staged for or sent with an Ask AI prompt. `uri` follows OpenCode V2's
 /// `PromptInput.FileAttachment.uri` (`data:<mime>;base64,...` for inline images, or `file://...`).
 @derive(Eq)
@@ -79,8 +91,7 @@ pub fn chat_sniff_image_mime(bytes: [u8]) -> Option<str> {
     .None
 }
 
-/// Fast extension check before reading a dropped file from disk (magic bytes are still verified after reading).
-pub fn chat_image_mime_for_ext(path: str) -> Option<str> {
+priv fn chat_attachment_ext(path: str) -> Option<str> {
     let base = chat_attachment_basename(path)
     let dot: Option<u64> = .None
     for i in 0..base.len() {
@@ -88,13 +99,76 @@ pub fn chat_image_mime_for_ext(path: str) -> Option<str> {
     }
     let at = dot ?? return .None
     if at == 0 || at + 1 >= base.len() { return .None }
-    match std.text.lower(base[(at + 1)..base.len()]) {
+    .Some(std.text.lower(base[(at + 1)..base.len()]))
+}
+
+/// Fast extension check before reading a dropped file from disk (magic bytes are still verified after reading).
+pub fn chat_image_mime_for_ext(path: str) -> Option<str> {
+    let ext = chat_attachment_ext(path) ?? return .None
+    match ext {
         "png" => .Some("image/png")
         "jpg" | "jpeg" => .Some("image/jpeg")
         "webp" => .Some("image/webp")
         "gif" => .Some("image/gif")
         _ => .None
     }
+}
+
+priv fn chat_is_textual_mime(mime: str) -> bool {
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime.ends_with("+json")
+        || mime == "application/xml"
+        || mime.ends_with("+xml")
+        || mime == "application/javascript"
+        || mime == "application/toml"
+        || mime == "application/yaml"
+}
+
+/// Map a verified UTF-8 text/source file's extension to a clean textual MIME type.
+/// Non-textual MIME entries (such as `video/mp2t` for `.ts`) fall back to `text/plain`.
+pub fn chat_text_mime_for_path(path: str) -> str {
+    let ext = chat_attachment_ext(path) ?? return "text/plain"
+    match ext {
+        "md" | "markdown" => "text/markdown"
+        "toml" => "application/toml"
+        "yaml" | "yml" => "text/yaml"
+        "json" | "jsonc" => "application/json"
+        "csv" => "text/csv"
+        "tsv" => "text/tab-separated-values"
+        "ts" | "tsx" | "mts" | "cts" => "text/plain"
+        _ => {
+            if std.mime.from_extension(ext) is .Some(m) {
+                if chat_is_textual_mime(m) { return m }
+            }
+            "text/plain"
+        }
+    }
+}
+
+priv fn chat_is_pdf_bytes(bytes: [u8]) -> bool {
+    bytes.len() >= 5
+        && bytes[0] == '%' && bytes[1] == 'P' && bytes[2] == 'D' && bytes[3] == 'F' && bytes[4] == '-'
+}
+
+/// Matches OpenCode V2's text sniffer: no NUL bytes, valid UTF-8, and at most 30% control bytes.
+priv fn chat_is_utf8_text(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n == 0 { return false }
+    let controls: u64 = 0
+    for i in 0..n {
+        let b = bytes[i]
+        if b == 0 { return false }
+        if b < 9 || (b > 13 && b < 32) { controls = controls + 1 }
+    }
+    if controls * 10 > n * 3 { return false }
+    std.bytes.is_valid_utf8(bytes)
+}
+
+priv fn chat_encode_data_uri(mime: str, bytes: [u8]) -> str {
+    let uri: str = "data:$mime;base64,"
+    std.enc.push_base64(mut uri, bytes, bytes.len(), std.enc.Base64.Standard)
+    uri
 }
 
 priv fn chat_image_ext_for_mime(mime: str) -> str {
@@ -127,22 +201,46 @@ pub fn ChatAttachment.from_image_bytes(name: str, bytes: [u8], source_path: str)
     let mime = chat_sniff_image_mime(bytes) ?? return .Err(ChatAttachError.UnsupportedType)
     let clean = std.text.trim(name)
     let final_name = if clean.len() > 0 { clean } else { "image.${chat_image_ext_for_mime(mime)}" }
-    let uri: str = "data:$mime;base64,"
-    std.enc.push_base64(mut uri, bytes, bytes.len(), std.enc.Base64.Standard)
     .Ok(ChatAttachment {
         kind: ChatAttachmentKind.Image,
         name: final_name,
-        mime,
-        uri,
+        mime: mime.clone(),
+        uri: chat_encode_data_uri(mime, bytes),
         size_bytes: bytes.len(),
         source_path: source_path.clone(),
     })
 }
 
-/// Read, validate, and encode an image file on disk. Checks extension and `stat` size before reading.
-pub fn ChatAttachment.from_image_file(path: str, display_name: str, keep_source_path: bool) -> Result<ChatAttachment, ChatAttachError> needs { std.sys.Fs } {
+/// Validate raw file bytes (supported image, PDF, or UTF-8 text/code) and encode as an inline
+/// `data:` URI so attachments work with both local and remote OpenCode V2 servers.
+pub fn ChatAttachment.from_file_bytes(name: str, bytes: [u8], source_path: str) -> Result<ChatAttachment, ChatAttachError> {
+    if bytes.len() == 0 { return .Err(ChatAttachError.Empty) }
+    if bytes.len() > CHAT_ATTACH_MAX_BYTES { return .Err(ChatAttachError.TooLarge) }
+    if chat_sniff_image_mime(bytes) is .Some {
+        return ChatAttachment.from_image_bytes(name, bytes, source_path)
+    }
+    let clean = std.text.trim(name)
+    let final_name = if clean.len() > 0 { clean } else { "file" }
+    let mime = if chat_is_pdf_bytes(bytes) {
+        "application/pdf"
+    } else if chat_is_utf8_text(bytes) {
+        let hint = if source_path.len() > 0 { source_path } else { final_name }
+        chat_text_mime_for_path(hint)
+    } else {
+        return .Err(ChatAttachError.UnsupportedType)
+    }
+    .Ok(ChatAttachment {
+        kind: ChatAttachmentKind.File,
+        name: final_name,
+        mime: mime.clone(),
+        uri: chat_encode_data_uri(mime, bytes),
+        size_bytes: bytes.len(),
+        source_path: source_path.clone(),
+    })
+}
+
+priv fn chat_read_regular_file(path: str) -> Result<Vec<u8>, ChatAttachError> needs { std.sys.Fs } {
     if path.len() == 0 || path.len() >= 4096 { return .Err(ChatAttachError.Unreadable) }
-    if chat_image_mime_for_ext(path) is .None { return .Err(ChatAttachError.UnsupportedType) }
     let meta = try { std.sys.Fs.stat(path)? } catch {
         std.sys.IoError { .. } => return .Err(ChatAttachError.Unreadable)
     }
@@ -152,9 +250,39 @@ pub fn ChatAttachment.from_image_file(path: str, display_name: str, keep_source_
     let bytes = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { .. } => return .Err(ChatAttachError.Unreadable)
     }
+    .Ok(bytes)
+}
+
+/// Read, validate, and encode an image file on disk. Checks extension and `stat` size before reading.
+pub fn ChatAttachment.from_image_file(path: str, display_name: str, keep_source_path: bool) -> Result<ChatAttachment, ChatAttachError> needs { std.sys.Fs } {
+    if path.len() == 0 || path.len() >= 4096 { return .Err(ChatAttachError.Unreadable) }
+    if chat_image_mime_for_ext(path) is .None { return .Err(ChatAttachError.UnsupportedType) }
+    let bytes = match chat_read_regular_file(path) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
     let name = if display_name.len() > 0 { display_name.clone() } else { chat_attachment_basename(path) }
     let src = if keep_source_path { path } else { "" }
     ChatAttachment.from_image_bytes(name, bytes.view_of(), src)
+}
+
+/// Read, validate, and encode a regular file (text, code, PDF, or supported image) on disk.
+/// Skips directories and non-regular files, and checks `stat` size before reading.
+pub fn ChatAttachment.from_file(path: str) -> Result<ChatAttachment, ChatAttachError> needs { std.sys.Fs } {
+    let bytes = match chat_read_regular_file(path) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    ChatAttachment.from_file_bytes(chat_attachment_basename(path), bytes.view_of(), path)
+}
+
+/// True when `path` is already staged on `chat`.
+priv fn chat_has_attachment_path(chat: ChatState, path: str) -> bool {
+    if path.len() == 0 { return false }
+    for a in chat.attachments {
+        if a.source_path == path { return true }
+    }
+    false
 }
 
 /// Stage an attachment on `st`, enforcing count, per-file, and combined size limits.
@@ -333,7 +461,7 @@ priv fn app_chat_handle_dropped_files(
 // -----------------------------------------------------------------------------
 
 priv fn chat_attach_chip_label(att: ChatAttachment) -> str {
-    let raw = if att.name.len() > 0 { att.name.clone() } else { "image" }
+    let raw = if att.name.len() > 0 { att.name.clone() } else if att.kind is ChatAttachmentKind.Image { "image" } else { "file" }
     if raw.len() <= CHAT_ATTACH_LABEL_MAX_BYTES {
         raw
     } else {

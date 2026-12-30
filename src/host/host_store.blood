@@ -108,6 +108,23 @@ priv fn host_read_config_text(home: str, name: str) -> str needs { std.sys.Fs } 
     }
 }
 
+/// Read data file `name` through `store_read_private_checked`, distinguishing missing files from
+/// I/O, UTF-8, non-regular-file, or >16 MiB errors so callers never overwrite unreadable user data.
+priv fn host_read_data(home: str, name: str) -> ConfigRead needs { std.sys.Fs } {
+    if home.len() == 0 { ConfigRead.Missing } else { store_read_private_checked(host_data_path(home, name)) }
+}
+
+/// Atomically replace data file `file` (mode `0600`) only when its current contents match `expected`.
+priv fn save_data_if_unchanged(home: str, file: str, expected: Option<str>, next: str) -> bool needs { Store, std.sys.Fs } {
+    if home.len() == 0 { return false }
+    let current = match host_read_data(home, file) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return false
+    }
+    current == expected && host_write_private_data(home, file, next)
+}
+
 /// The text of data file `name`, empty when `home` is unknown or the file is missing.
 priv fn host_read_data_text(home: str, name: str) -> str needs { std.sys.Fs } {
     if home.len() == 0 { "" } else { std.sys.Fs.read_text(host_data_path(home, name)) ?? "" }
@@ -342,8 +359,14 @@ priv fn host_read_text_head(path: str, max_bytes: u64) -> str needs { std.sys.Fs
     if text.len() <= max_bytes { text } else { text[0..utf8_floor(text, max_bytes)].clone() }
 }
 
-priv fn load_clipboard_tsv_raw(home: str) -> str needs { std.sys.Fs } {
-    host_read_data_text(home, "clipboard.tsv")
+/// The saved clipboard history, empty when missing, or an empty `read_failed` store on I/O, UTF-8, or size error.
+priv fn load_clipboard_history(home: str) -> ClipboardHistory needs { std.sys.Fs } {
+    if home.len() == 0 { return ClipboardHistory.new() }
+    match store_read_private_checked(host_data_path(home, "clipboard.tsv")) {
+        ConfigRead.Missing => ClipboardHistory.new()
+        ConfigRead.Text { text } => if text.len() > 0 { ClipboardHistory.decode_tsv(text) } else { ClipboardHistory.new() }
+        ConfigRead.Failed => ClipboardHistory { items: Vec.new(), read_failed: true }
+    }
 }
 
 priv fn save_clipboard_tsv_raw(home: str, raw: str) -> bool needs { Store } {

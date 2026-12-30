@@ -1,0 +1,342 @@
+/// Regression tests for the Ask AI `@`-triggered file picker and general file attachments (#451).
+namespace switchblade
+
+priv fn cfp_type(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    text: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for i in 0..text.len() {
+        app_handle_text(mut st, mut vs, host, text.byte(i).to_i32(), now_ns + i)
+    }
+}
+
+priv fn cfp_entry(dir: str, disp: str, name: str, kind: EntryKind, depth: u32) -> FileEntry {
+    let low = std.text.lower(name)
+    let path = "$dir/$name"
+    let path_lower = std.text.lower(path)
+    FileEntry {
+        name: name.clone(),
+        name_lower: low,
+        path,
+        path_lower,
+        dir_display: disp.clone(),
+        ext: "",
+        kind_label: "File",
+        kind,
+        depth,
+    }
+}
+
+test "chat_find_at_token triggers at start or after whitespace and ignores emails" {
+    assert chat_find_at_token("", 0) is .None
+    assert chat_find_at_token("hello", 5) is .None
+    assert chat_find_at_token("@", 0) is .None
+    assert chat_find_at_token("@", 1) == .Some(ChatAtToken { start: 0, end: 1, term: "" })
+    assert chat_find_at_token("@main.blood", 11) == .Some(ChatAtToken { start: 0, end: 11, term: "main.blood" })
+    assert chat_find_at_token("explain @main", 13) == .Some(ChatAtToken { start: 8, end: 13, term: "main" })
+    assert chat_find_at_token("explain\t@src/lib", 16) == .Some(ChatAtToken { start: 8, end: 16, term: "src/lib" })
+
+    // Email addresses, embedded `@`, and `@@` do not trigger.
+    assert chat_find_at_token("a@b.com", 7) is .None
+    assert chat_find_at_token("email user@example.org", 22) is .None
+    assert chat_find_at_token("foo@", 4) is .None
+    assert chat_find_at_token("@@foo", 5) is .None
+
+    // Caret after trailing space exits the token; caret inside captures full token end.
+    assert chat_find_at_token("@main ", 6) is .None
+    assert chat_find_at_token("@main please", 12) is .None
+    assert chat_find_at_token("@main please", 5) == .Some(ChatAtToken { start: 0, end: 5, term: "main" })
+    assert chat_find_at_token("@main please", 3) == .Some(ChatAtToken { start: 0, end: 5, term: "ma" })
+
+    // Multi-byte UTF-8 before `@` stays boundary-safe.
+    let utf8_q = "café @readme"
+    assert chat_find_at_token(utf8_q, utf8_q.len()) == .Some(ChatAtToken { start: 6, end: utf8_q.len(), term: "readme" })
+
+    // Overlong pasted `@...` run is ignored.
+    let huge = "@${std.text.repeat("a", CHAT_FILE_PICKER_QUERY_MAX + 1)}"
+    assert chat_find_at_token(huge, huge.len()) is .None
+}
+
+test "chat_strip_at_token removes token cleanly without double or leading spaces" {
+    assert chat_strip_at_token("@main", 0, 5) == ("", 0)
+    assert chat_strip_at_token("explain @main", 8, 13) == ("explain ", 8)
+    assert chat_strip_at_token("@main please", 0, 5) == ("please", 0)
+    assert chat_strip_at_token("explain @main please", 8, 13) == ("explain please", 8)
+    assert chat_strip_at_token("check @a, now", 6, 8) == ("check , now", 6)
+}
+
+test "ChatAttachment.from_file_bytes and from_file handle text, code, PDF, images, and reject binary/dirs" {
+    // Text/code MIME mapping (including `.ts` staying `text/plain`, never `video/mp2t`).
+    assert chat_text_mime_for_path("README.md") == "text/markdown"
+    assert chat_text_mime_for_path("config.toml") == "application/toml"
+    assert chat_text_mime_for_path("ci.yaml") == "text/yaml"
+    assert chat_text_mime_for_path("data.json") == "application/json"
+    assert chat_text_mime_for_path("rows.csv") == "text/csv"
+    assert chat_text_mime_for_path("index.ts") == "text/plain"
+    assert chat_text_mime_for_path("main.blood") == "text/plain"
+    assert chat_text_mime_for_path("Makefile") == "text/plain"
+
+    // Inline UTF-8 text encodes as canonical base64 data URI and serializes into PromptInput.files.
+    let md = ChatAttachment.from_file_bytes("notes.md", std.bytes.of_str("# Hi\n").view_of(), "/tmp/notes.md")
+    assert md is .Ok
+    if md is .Ok(a) {
+        assert a.kind is ChatAttachmentKind.File
+        assert a.mime == "text/markdown"
+        assert a.uri == "data:text/markdown;base64,IyBIaQo="
+        assert a.size_bytes == 5
+        let body = oc_prompt_body("summarize", [a.clone()])
+        assert body == "{\"text\":\"summarize\",\"files\":[{\"uri\":\"data:text/markdown;base64,IyBIaQo=\",\"name\":\"notes.md\"}],\"delivery\":\"steer\",\"resume\":true}"
+        assert chat_attachments_badge_label([a]) == "File · notes.md"
+    }
+
+    // PDF magic bytes are recognized as application/pdf.
+    let pdf = ChatAttachment.from_file_bytes("spec.pdf", std.bytes.of_str("%PDF-1.7\n").view_of(), "/tmp/spec.pdf")
+    assert pdf is .Ok
+    if pdf is .Ok(a) {
+        assert a.kind is ChatAttachmentKind.File && a.mime == "application/pdf"
+        assert a.uri.starts_with("data:application/pdf;base64,")
+    }
+
+    // Image magic bytes become ChatAttachmentKind.Image.
+    let png = ChatAttachment.from_file_bytes("shot.png", ca_png_bytes().view_of(), "/tmp/shot.png")
+    assert png is .Ok
+    if png is .Ok(a) {
+        assert a.kind is ChatAttachmentKind.Image && a.mime == "image/png"
+    }
+
+    // Binary (NUL byte), invalid UTF-8, and mostly-control bytes are rejected.
+    let nul: Vec<u8> = ['a', 0, 'b']
+    let bad_utf8: Vec<u8> = [0xFF, 0xFE, 0xFD]
+    let ctrl: Vec<u8> = [1, 2, 3, 4, 'a']
+    assert ChatAttachment.from_file_bytes("a.bin", nul.view_of(), "") == .Err(ChatAttachError.UnsupportedType)
+    assert ChatAttachment.from_file_bytes("b.txt", bad_utf8.view_of(), "") == .Err(ChatAttachError.UnsupportedType)
+    assert ChatAttachment.from_file_bytes("c.dat", ctrl.view_of(), "") == .Err(ChatAttachError.UnsupportedType)
+    let empty: Vec<u8> = []
+    assert ChatAttachment.from_file_bytes("empty.txt", empty.view_of(), "") == .Err(ChatAttachError.Empty)
+
+    // Oversized file bytes are rejected.
+    let big: Vec<u8> = Vec.filled(CHAT_ATTACH_MAX_BYTES + 1, 'x')
+    assert ChatAttachment.from_file_bytes("big.txt", big.view_of(), "") == .Err(ChatAttachError.TooLarge)
+
+    // File-specific error messages stay clear and distinct from image-only copy.
+    assert ChatAttachError.UnsupportedType.file_message().contains("text, code, PDF, or images")
+    assert ChatAttachError.TooLarge.file_message().contains("10 MiB")
+    assert ChatAttachError.Empty.file_message() == "File is empty"
+    assert ChatAttachError.Unreadable.file_message() == "Couldn't read file"
+
+    // Disk checks: regular file ok; directory, missing, empty, and oversized rejected.
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sb-chat-file-")?
+        let dir = td.path().clone()
+        let sub = "$dir/subdir"
+        assert (try std.sys.Fs.make_dir_all(sub)).is_ok()
+        let ok_p = "$dir/hello.blood"
+        let empty_p = "$dir/empty.txt"
+        let bin_p = "$dir/blob.bin"
+        assert (try std.sys.Fs.write(ok_p, std.bytes.of_str("pub fn hi() {}\n"))).is_ok()
+        assert (try std.sys.Fs.write(empty_p, [])).is_ok()
+        assert (try std.sys.Fs.write(bin_p, [0x7F, 'E', 'L', 'F', 0x00, 0x01])).is_ok()
+
+        assert ChatAttachment.from_file(ok_p) is .Ok
+        assert ChatAttachment.from_file(sub) == .Err(ChatAttachError.Unreadable)
+        assert ChatAttachment.from_file("$dir/missing.txt") == .Err(ChatAttachError.Unreadable)
+        assert ChatAttachment.from_file("") == .Err(ChatAttachError.Unreadable)
+        assert ChatAttachment.from_file(empty_p) == .Err(ChatAttachError.Empty)
+        assert ChatAttachment.from_file(bin_p) == .Err(ChatAttachError.UnsupportedType)
+        std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "chat_file_picker_search skips apps, dirs, freed slots, hidden paths, and ignored patterns" {
+    let idx = SearchIndex.from_entries([
+        cfp_entry("/Applications", "/Applications", "Notes.app", EntryKind.App, 1),
+        cfp_entry("/work", "~/work", "src", EntryKind.Dir, 1),
+        cfp_entry("/work/src", "~/work/src", "main.blood", EntryKind.Code, 2),
+        cfp_entry("/work/src", "~/work/src", "secret.log", EntryKind.Doc, 2),
+        cfp_entry("/work/hidden", "~/work/hidden", "private.md", EntryKind.Doc, 2),
+        cfp_entry("/work/src", "~/work/src", "removed.txt", EntryKind.Doc, 2),
+    ])
+    assert SearchIndex.remove_path(mut idx, "/work/src/removed.txt")
+
+    let all = chat_file_picker_search(idx, "", ["/work/hidden"], ["*.log"], Platform.MacOS)
+    assert all.len() == 1 && all[0].name == "main.blood"
+
+    let hit = chat_file_picker_search(idx, "main", ["/work/hidden"], ["*.log"], Platform.MacOS)
+    assert hit.len() == 1 && hit[0].path == "/work/src/main.blood"
+
+    let ignored = chat_file_picker_search(idx, "secret", ["/work/hidden"], ["*.log"], Platform.MacOS)
+    assert ignored.len() == 0
+
+    let hidden = chat_file_picker_search(idx, "private", ["/work/hidden"], ["*.log"], Platform.MacOS)
+    assert hidden.len() == 0
+
+    let dir_only = chat_file_picker_search(idx, "src", ["/work/hidden"], ["*.log"], Platform.MacOS)
+    for c in dir_only {
+        assert !(c.kind is EntryKind.Dir) && !(c.kind is EntryKind.App)
+    }
+}
+
+test "Ask AI @ picker keyboard flow: trigger, email skip, nav, Return/Tab attach, dedup, Esc literal, and 0-match send" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-chat-picker-")?
+        let dir = td.path().clone()
+        let p_alpha = "$dir/alpha.blood"
+        let p_beta = "$dir/beta.md"
+        let p_bin = "$dir/data.bin"
+        assert (try std.sys.Fs.write(p_alpha, std.bytes.of_str("fn alpha() {}\n"))).is_ok()
+        assert (try std.sys.Fs.write(p_beta, std.bytes.of_str("# Beta\n"))).is_ok()
+        assert (try std.sys.Fs.write(p_bin, [0x00, 0x01, 0x02])).is_ok()
+
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Chat, false)
+        st.idx = SearchIndex.from_entries([
+            cfp_entry(dir, "~/proj", "alpha.blood", EntryKind.Code, 1),
+            cfp_entry(dir, "~/proj", "beta.md", EntryKind.Doc, 1),
+            cfp_entry(dir, "~/proj", "data.bin", EntryKind.File, 1),
+        ])
+
+        // Email address does not open the picker.
+        cfp_type(mut st, mut vs, host, "mail a@b.com ", 100)
+        assert !st.chat.file_picker.open
+
+        // Typing `@` after whitespace opens the picker with all 3 indexed files.
+        cfp_type(mut st, mut vs, host, "@", 200)
+        assert st.chat.file_picker.open && st.chat.file_picker.items.len() == 3
+        assert st.chat.file_picker.sel == 0
+
+        // Up wraps to last, Down wraps back to 0, Down moves to 1 (`beta.md`).
+        app_handle_key(mut st, mut vs, host, KEY_UP, 0, 210)
+        assert st.chat.file_picker.sel == 2
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 211)
+        assert st.chat.file_picker.sel == 0
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 212)
+        assert st.chat.file_picker.sel == 1
+
+        // Return attaches `beta.md` and strips `@` leaving the clean trailing space.
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 220)
+        assert !st.chat.file_picker.open
+        assert st.query == "mail a@b.com "
+        assert st.chat.attachments.len() == 1
+        assert st.chat.attachments[0].name == "beta.md"
+        assert st.chat.attachments[0].mime == "text/markdown"
+        assert st.chat.turns.len() == 0
+
+        // Tab attaches a filtered match (`alpha.blood`).
+        cfp_type(mut st, mut vs, host, "@alp", 230)
+        assert st.chat.file_picker.open && st.chat.file_picker.items.len() == 1
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 240)
+        assert !st.chat.file_picker.open
+        assert st.query == "mail a@b.com "
+        assert st.chat.attachments.len() == 2
+        assert st.chat.attachments[1].name == "alpha.blood"
+
+        // Picking an already-attached file does not duplicate it.
+        cfp_type(mut st, mut vs, host, "@beta", 250)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 260)
+        assert st.chat.attachments.len() == 2
+        assert st.overlay.toast.contains("Already attached")
+
+        // Unsupported binary file shows a clear toast and does not attach.
+        cfp_type(mut st, mut vs, host, "@data", 270)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 280)
+        assert st.chat.attachments.len() == 2
+        assert !st.chat.file_picker.open
+        assert st.overlay.toast.contains("Unsupported file type")
+
+        // Esc dismisses without closing Ask AI or clearing query, and literal `@foo` stays dismissed.
+        app_commit_query_edit(mut st, mut vs, host, ("", 0, 0))
+        cfp_type(mut st, mut vs, host, "hi @", 300)
+        assert st.chat.file_picker.open
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 310)
+        assert st.mode is ViewMode.Chat && !st.chat.file_picker.open && st.query == "hi @"
+        cfp_type(mut st, mut vs, host, "foo", 320)
+        assert !st.chat.file_picker.open && st.query == "hi @foo"
+
+        // Space clears dismissal; a new `@` opens the picker again.
+        cfp_type(mut st, mut vs, host, " @", 330)
+        assert st.chat.file_picker.open
+
+        // Moving caret before `@` closes the picker; opening model picker closes it too.
+        app_handle_key(mut st, mut vs, host, KEY_LEFT, 0, 340)
+        assert !st.chat.file_picker.open
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 341)
+        assert st.chat.file_picker.open
+        app_chat_picker_open(mut st)
+        assert st.chat.picker.open && !st.chat.file_picker.open
+        app_chat_picker_close(mut st)
+
+        // Zero-match `@nobody` lets Return submit the prompt instead of swallowing it.
+        app_commit_query_edit(mut st, mut vs, host, ("", 0, 0))
+        cfp_type(mut st, mut vs, host, "ping @zzzznope", 400)
+        assert st.chat.file_picker.open && st.chat.file_picker.items.len() == 0
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 410)
+        assert !st.chat.file_picker.open
+        assert st.chat.turns.len() == 1
+        assert st.chat.turns[0].user_prompt == "ping @zzzznope"
+        assert st.chat.turns[0].attachments.len() == 2
+
+        std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "Ask AI @ picker click, outside dismiss, layout bounds, and --demo safety" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-chat-demo-")?
+        let dir = td.path().clone()
+        let real_p = "$dir/secret.txt"
+        assert (try std.sys.Fs.write(real_p, std.bytes.of_str("TOP_SECRET_REAL_BYTES"))).is_ok()
+
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let demo = test_launcher(ViewMode.Chat, true)
+        demo.idx = SearchIndex.from_entries([
+            cfp_entry(dir, "~/demo", "secret.txt", EntryKind.Doc, 1),
+            cfp_entry("/nonexistent/demo", "~/demo", "roadmap.md", EntryKind.Doc, 1),
+        ])
+
+        // Open picker with context chip + attachment chip to verify bounds stay above LIST_BOTTOM.
+        demo.chat.ctx = ContextAttachment.from_clipboard_text("snippet")
+        assert ChatState.add_attachment(mut demo.chat, ca_make_att("shot.png", 10)) is .Ok
+        cfp_type(mut demo, mut vs, host, "read @", 100)
+        assert demo.chat.file_picker.open && demo.chat.file_picker.items.len() == 2
+
+        let box = chat_file_picker_rect(chat_viewport_top(demo.chat), CHAT_FILE_PICKER_ROWS)
+        assert box.x >= 0.0 && box.right() <= PANEL_W && box.bottom() < LIST_BOTTOM
+
+        // Render with items and verify Attach/Dismiss footer hints are emitted.
+        let full = ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H)
+        let _ = render_chat_view(mut vs, demo.chat, demo.query, 40.0, FrameOptions { mode: ViewMode.Chat, headless: true }, ActionsMenuState {}, "", ChatClock {}, full)
+        assert vs.footer_hits.any(|h: FooterHit| -> bool { h.label == "Attach" })
+        assert vs.footer_hits.any(|h: FooterHit| -> bool { h.label == "Dismiss" })
+
+        // Clicking row 0 in --demo attaches synthetic content and NEVER reads real disk bytes.
+        let shown_box = chat_file_picker_rect(chat_viewport_top(demo.chat), 2)
+        let r0 = chat_file_picker_row_rect(shown_box, 0)
+        app_handle_mouse_down(mut demo, mut vs, host, r0.x + 20.0, r0.y + 10.0, 0, 120)
+        assert !demo.chat.file_picker.open
+        assert demo.query == "read "
+        assert demo.chat.attachments.len() == 2
+        let secret_uri = chat_encode_data_uri("text/plain", std.bytes.of_str("TOP_SECRET_REAL_BYTES").view_of())
+        assert demo.chat.attachments[1].uri != secret_uri
+        let want_demo = chat_encode_data_uri("text/plain", std.bytes.of_str("Demo preview for secret.txt\n").view_of())
+        assert demo.chat.attachments[1].uri == want_demo
+
+        // Clicking outside below the header dismisses the picker without clearing the query.
+        cfp_type(mut demo, mut vs, host, "@road", 130)
+        assert demo.chat.file_picker.open
+        app_handle_mouse_down(mut demo, mut vs, host, PANEL_W - 20.0, LIST_BOTTOM - 20.0, 0, 140)
+        assert !demo.chat.file_picker.open && demo.query == "read @road"
+
+        // Empty-state render succeeds cleanly.
+        app_commit_query_edit(mut demo, mut vs, host, ("", 0, 0))
+        cfp_type(mut demo, mut vs, host, "@nomatch", 150)
+        assert demo.chat.file_picker.open && demo.chat.file_picker.items.len() == 0
+        let _ = render_chat_view(mut vs, demo.chat, demo.query, 60.0, FrameOptions { mode: ViewMode.Chat, headless: true }, ActionsMenuState {}, "", ChatClock {}, full)
+
+        std.r#test.TempDir.close(move td)?
+    }
+}

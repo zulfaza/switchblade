@@ -216,3 +216,154 @@ test "plugin.host.validate_wasm rejects bad headers and accepts valid minimal mo
     let minimal: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
     assert plugin.host.validate_wasm(minimal.view_of(), 16) is .Ok(())
 }
+
+priv layer Store.ExtLogsTest: Store needs { std.sys.Fs } {
+    fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; false }
+    fn read_private(path: str) -> str {
+        match store_read_private_checked(path) {
+            ConfigRead.Text { text } => text
+            ConfigRead.Missing | ConfigRead.Failed => ""
+        }
+    }
+    fn read_private_checked(path: str) -> ConfigRead { store_read_private_checked(path) }
+    fn write_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
+    fn unlink(path: str) { let _ = path }
+}
+
+priv fn ext_cli_test_manifest(slug: str, title: str, version: str, wasm: str) -> (str, ExtManifest) {
+    let text = "schema = 2\nabi = 1\nslug = \"$slug\"\ntitle = \"$title\"\nversion = \"$version\"\nwasm = \"$wasm\"\n\n[[commands]]\nname = \"open\"\ntitle = \"$title\"\n"
+    let parsed = parse_ext_manifest(text, true)
+    (text, parsed.manifest)
+}
+
+test "ext install and remove reject symlinked extensions root and slug entries" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-ext-cli-sym-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+
+        let outside = "$tmp/outside"
+        let outside_plug = "$outside/demo"
+        std.sys.Fs.make_dir_all(outside_plug)?
+        std.sys.Fs.write("$outside_plug/keep.txt", std.bytes.of_str("keep"))?
+
+        let store_root = "$tmp/store"
+        let home = resolve_store_home("", store_root)
+        let target = ExtCliTarget { home: home.clone(), sock: "" }
+        let cfg = host_config_dir(home)
+        let ext_root = host_extensions_dir(home)
+        std.sys.Fs.make_dir_all(cfg)?
+
+        let (toml, manifest) = ext_cli_test_manifest("demo", "Demo", "0.1.0", "plugin.wasm")
+        let minimal: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+
+        // Symlinked extensions/ root (pointing to a real directory) is rejected by install and remove.
+        std.sys.Fs.symlink(outside, ext_root)?
+        assert !ext_cli_ensure_real_dir(ext_root)
+        assert ext_cli_finish_install(target, toml, manifest, minimal, true) == 1
+        assert ext_cli_remove(["ext", "remove", "demo"], target) == 1
+        assert std.sys.Fs.read_text("$outside_plug/keep.txt")? == "keep"
+        assert (try std.sys.Fs.lstat("$outside_plug/switchblade.toml")).ok() is .None
+        assert std.sys.Fs.lstat(ext_root)?.kind is std.sys.FileKind.Symlink
+
+        // Replace symlinked root with a real extensions/ directory.
+        std.sys.Fs.remove(ext_root)?
+        std.sys.Fs.make_dir_all(ext_root)?
+
+        // Symlinked extensions/<slug> pointing to a real directory is rejected by install and remove.
+        let dest = "$ext_root/demo"
+        std.sys.Fs.symlink(outside_plug, dest)?
+        assert ext_cli_finish_install(target, toml, manifest, minimal, true) == 1
+        assert ext_cli_remove(["ext", "remove", "demo"], target) == 1
+        assert std.sys.Fs.read_text("$outside_plug/keep.txt")? == "keep"
+        assert std.sys.Fs.lstat(dest)?.kind is std.sys.FileKind.Symlink
+
+        // Dangling symlink at extensions/<slug> is also rejected.
+        std.sys.Fs.remove(dest)?
+        std.sys.Fs.symlink("$tmp/does-not-exist", dest)?
+        assert ext_cli_finish_install(target, toml, manifest, minimal, true) == 1
+        assert ext_cli_remove(["ext", "remove", "demo"], target) == 1
+        assert std.sys.Fs.lstat(dest)?.kind is std.sys.FileKind.Symlink
+
+        // Regular file at extensions/<slug> is rejected.
+        std.sys.Fs.remove(dest)?
+        std.sys.Fs.write(dest, std.bytes.of_str("not a dir"))?
+        assert ext_cli_finish_install(target, toml, manifest, minimal, true) == 1
+        assert ext_cli_remove(["ext", "remove", "demo"], target) == 1
+        assert std.sys.Fs.read_text(dest)? == "not a dir"
+    }
+}
+
+test "ext install stages upgrades cleanly, rolls back on swap failure, and removes real dirs" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-ext-cli-swap-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+
+        let home = resolve_store_home("", "$tmp/store")
+        let target = ExtCliTarget { home: home.clone(), sock: "" }
+        let ext_root = host_extensions_dir(home)
+        let dest = "$ext_root/demo"
+        let minimal: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+
+        // Fresh install.
+        let (v1_toml, v1_manifest) = ext_cli_test_manifest("demo", "Demo V1", "0.1.0", "plugin.wasm")
+        assert ext_cli_finish_install(target, v1_toml, v1_manifest, minimal, true) == 0
+        assert std.sys.Fs.read_text("$dest/switchblade.toml")? == v1_toml
+        std.sys.Fs.write("$dest/stale.txt", std.bytes.of_str("old"))?
+
+        // Swap failure with a missing staging directory rolls back the previous install intact.
+        let swap_err = ext_cli_swap_staged_dir(ext_root, "$ext_root/.missing-stage", dest, true)
+        assert swap_err is .Err(_)
+        assert std.sys.Fs.read_text("$dest/switchblade.toml")? == v1_toml
+        assert std.sys.Fs.read_text("$dest/stale.txt")? == "old"
+        assert std.sys.Fs.list(ext_root)?.len() == 1
+
+        // Upgrade replaces the directory atomically via staging, dropping stale files and temp dirs.
+        let (v2_toml, v2_manifest) = ext_cli_test_manifest("demo", "Demo V2", "0.2.0", "bin/plugin.wasm")
+        assert ext_cli_finish_install(target, v2_toml, v2_manifest, minimal, true) == 0
+        assert std.sys.Fs.read_text("$dest/switchblade.toml")? == v2_toml
+        assert std.sys.Fs.lstat("$dest/bin/plugin.wasm")?.kind is std.sys.FileKind.File
+        assert (try std.sys.Fs.lstat("$dest/plugin.wasm")).ok() is .None
+        assert (try std.sys.Fs.lstat("$dest/stale.txt")).ok() is .None
+        assert std.sys.Fs.list(ext_root)?.len() == 1
+
+        // Remove deletes the real directory and reports missing on a second call.
+        assert ext_cli_remove(["ext", "remove", "demo"], target) == 0
+        assert (try std.sys.Fs.lstat(dest)).ok() is .None
+        assert ext_cli_remove(["ext", "remove", "demo"], target) == 1
+    }
+}
+
+test "ext logs distinguishes missing or empty logs from read failures" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { Store.ExtLogsTest } {
+            let tmp = "${std.sys.temp_dir()}/sb-ext-cli-logs-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+
+            let home = resolve_store_home("", "$tmp/store")
+            let target = ExtCliTarget { home: home.clone(), sock: "" }
+            let log_path = plugin_log_path(home, "demo")
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+
+            // Missing log returns 0.
+            assert cli_run_ext_subcommand(["ext", "logs", "demo"], target) == 0
+
+            // Non-regular file (directory) at the log path returns 1 instead of reporting "No logs".
+            std.sys.Fs.make_dir_all(log_path)?
+            assert cli_run_ext_subcommand(["ext", "logs", "demo"], target) == 1
+            std.sys.Fs.remove_tree(log_path)?
+
+            // Invalid UTF-8 at the log path returns 1.
+            let bad_utf8: Vec<u8> = [0xff, 0xfe, 0x00]
+            std.sys.Fs.write(log_path, bad_utf8)?
+            assert cli_run_ext_subcommand(["ext", "logs", "demo"], target) == 1
+
+            // Valid log returns 0.
+            std.sys.Fs.write(log_path, std.bytes.of_str("started\n"))?
+            assert cli_run_ext_subcommand(["ext", "logs", "demo"], target) == 0
+        }
+    }
+}

@@ -16,9 +16,20 @@ static void test_exe_policy(void) {
     assert(snip_exe_class("windowsterminal.exe") == SNIP_EXE_UNSUPPORTED);
     assert(snip_multiline_editor("notepad.exe"));
     assert(!snip_multiline_editor("chrome.exe") && !snip_multiline_editor("slack.exe"));
-    assert(snip_exe_class("1password.exe") == SNIP_EXE_PASSWORD_MANAGER);
-    assert(snip_exe_class("KeePassXC.exe") == SNIP_EXE_PASSWORD_MANAGER);
-    assert(snip_exe_class("bitwarden.exe") == SNIP_EXE_PASSWORD_MANAGER);
+    const char *const pw_exes[] = {
+        "1password.exe", "1password7.exe", "1password8.exe", "1password-beta.exe",
+        "keepass.exe", "keepass2.exe", "KeePassXC.exe", "keepassxc-proxy.exe",
+        "bitwarden.exe", "lastpass.exe", "dashlane.exe", "enpass.exe",
+        "keeper.exe", "keepersecurity.exe", "roboform.exe", "stickypassword.exe",
+        "sticky_password.exe", "sticky-password.exe", "passwords.exe", "passwordsafe.exe",
+        "deadbolt.exe", "C:\\Program Files\\Deadbolt\\Deadbolt.EXE",
+        "protonpass.exe", "nordpass.exe", "buttercup.exe", "pass.exe",
+    };
+    for (size_t i = 0; i < sizeof(pw_exes) / sizeof(pw_exes[0]); i++) {
+        assert(snip_exe_class(pw_exes[i]) == SNIP_EXE_PASSWORD_MANAGER);
+    }
+    assert(snip_exe_class("compass.exe") == SNIP_EXE_UNSUPPORTED);
+    assert(snip_exe_class("passport.exe") == SNIP_EXE_UNSUPPORTED);
     assert(snip_exe_class("switchblade.exe") == SNIP_EXE_SELF);
     assert(snip_exe_class("C:\\Apps\\Switchblade-Dev.exe") == SNIP_EXE_SELF);
     assert(snip_exe_class("evil.exe") == SNIP_EXE_UNSUPPORTED);

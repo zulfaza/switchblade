@@ -35,25 +35,7 @@ dispatch_queue_t ax_serial_queue(void) {
 }
 
 bool ax_is_password_manager_bundle(NSString *bid) {
-    if (!bid || bid.length == 0) return false;
-    return [bid isEqualToString:@"com.1password"] ||
-           [bid hasPrefix:@"com.1password."] ||
-           [bid isEqualToString:@"com.agilebits"] ||
-           [bid hasPrefix:@"com.agilebits."] ||
-           [bid isEqualToString:@"com.bitwarden"] ||
-           [bid hasPrefix:@"com.bitwarden."] ||
-           [bid isEqualToString:@"com.apple.Passwords"] ||
-           [bid isEqualToString:@"com.apple.keychainaccess"] ||
-           [bid isEqualToString:@"org.keepassxc.keepassxc"] ||
-           [bid hasPrefix:@"org.keepassxc."] ||
-           [bid hasPrefix:@"com.anomaly.deadbolt"] ||
-           [bid hasPrefix:@"com.kitlangton.deadbolt"] ||
-           [bid hasPrefix:@"me.proton.pass"] ||
-           [bid hasPrefix:@"in.sinew.Enpass"] ||
-           [bid hasPrefix:@"com.dashlane."] ||
-           [bid hasPrefix:@"com.lastpass."] ||
-           [bid hasPrefix:@"com.keepersecurity."] ||
-           [bid hasPrefix:@"com.nordpass."];
+    return g2_is_password_manager_app_id(bid);
 }
 
 static void ax_copy_attr_str(AXUIElementRef el, CFStringRef attr, char *dst, size_t dst_cap) {

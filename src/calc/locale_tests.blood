@@ -1,0 +1,246 @@
+/// Regression tests for locale-aware default currency, NGN/naira formatting,
+/// date order, 12/24-hour clocks, explicit currency override precedence, and demo determinism.
+namespace switchblade
+
+priv fn lt_fmt(tag: str) -> (LocaleFormat, str) {
+    locale_resolve("", LocaleEnv { lang: tag.clone() })
+}
+
+priv fn lt_dt(query: str, fmt: LocaleFormat) -> DateTimeAnswer {
+    // 2026-11-25 12:00:00 UTC, PST (-08:00) -> 04:00 local.
+    let now_s: i64 = days_from_civil(2026, 11, 25) * DT_DAY_S + 12 * 3600
+    eval_datetime_in(query, now_s, -8 * 3600, .None, fmt) ?? {
+        assert false
+        DateTimeAnswer { title: "", subtitle: "", copy_text: "", category: "" }
+    }
+}
+
+priv fn lt_conv(query: str, dc: str) -> ConvertAnswer {
+    eval_convert_with(query, RateTable.demo(), dc) ?? {
+        assert false
+        ConvertAnswer { title: "", subtitle: "", copy_text: "", category: "", note: "" }
+    }
+}
+
+test "locale_resolve maps representative locales and falls back cleanly on empty, C, and unknown" {
+    let (us, us_c) = lt_fmt("en_US.UTF-8")
+    assert us == LocaleFormat { date_order: DateOrder.Mdy, hour24: false }
+    assert us_c == "USD"
+
+    let (gb, gb_c) = lt_fmt("en_GB.UTF-8")
+    assert gb == LocaleFormat { date_order: DateOrder.Dmy, hour24: true }
+    assert gb_c == "GBP"
+
+    let (de, de_c) = lt_fmt("de_DE.UTF-8")
+    assert de == LocaleFormat { date_order: DateOrder.Dmy, hour24: true }
+    assert de_c == "EUR"
+
+    let (fr, fr_c) = lt_fmt("fr_FR.UTF-8")
+    assert fr == LocaleFormat { date_order: DateOrder.Dmy, hour24: true }
+    assert fr_c == "EUR"
+
+    let (jp, jp_c) = lt_fmt("ja_JP.UTF-8")
+    assert jp == LocaleFormat { date_order: DateOrder.Ymd, hour24: true }
+    assert jp_c == "JPY"
+
+    let (ng, ng_c) = lt_fmt("en_NG.UTF-8")
+    assert ng == LocaleFormat { date_order: DateOrder.Dmy, hour24: true }
+    assert ng_c == "NGN"
+
+    let (ch, ch_c) = lt_fmt("de_CH.UTF-8")
+    assert ch == LocaleFormat { date_order: DateOrder.Dmy, hour24: true }
+    assert ch_c == "CHF"
+
+    let (fr_ca, ca_c) = lt_fmt("fr-CA")
+    assert fr_ca == LocaleFormat { date_order: DateOrder.Ymd, hour24: true }
+    assert ca_c == "CAD"
+
+    let (en_ca, _) = lt_fmt("en-CA")
+    assert en_ca == LocaleFormat { date_order: DateOrder.Mdy, hour24: false }
+
+    let (mx, mx_c) = lt_fmt("es_MX.UTF-8")
+    assert mx == LocaleFormat { date_order: DateOrder.Dmy, hour24: false }
+    assert mx_c == "MXN"
+
+    let (cn, cn_c) = lt_fmt("zh-Hans-CN")
+    assert cn == LocaleFormat { date_order: DateOrder.Ymd, hour24: true }
+    assert cn_c == "CNY"
+
+    // BCP-47 singleton extension does not masquerade as a region.
+    assert locale_parse_tag("en-u-hc-h23") == ("en", "")
+    assert locale_parse_tag("NG") == ("", "NG")
+    assert locale_parse_tag("de") == ("de", "")
+
+    // Empty, C, POSIX, and unknown locales keep the deterministic default.
+    for raw in ["", "   ", "C", "C.UTF-8", "POSIX", "xx_ZZ.UTF-8", "999_99"] {
+        let (f, c) = lt_fmt(raw)
+        assert f == LocaleFormat {}
+        assert c == "USD"
+    }
+}
+
+test "locale_resolve honors 4-column host lines, explicit OS clock, and POSIX env precedence" {
+    // macOS/Windows: explicit OS 24h toggle overrides en_US, and explicit 12h overrides de_DE.
+    let (us24, us_c) = locale_from_host("F\tUS\ten_US\t24")
+    assert us24 == LocaleFormat { date_order: DateOrder.Mdy, hour24: true }
+    assert us_c == "USD"
+
+    let (de12, de_c) = locale_from_host("C\tDE\tde-DE\t12")
+    assert de12 == LocaleFormat { date_order: DateOrder.Dmy, hour24: false }
+    assert de_c == "EUR"
+
+    // English UI language with Region = Nigeria (e.g. macOS en_US@rg=ngzzzz with country code NG).
+    let (en_ng, ng_c) = locale_from_host("C\tNG\ten_US@rg=ngzzzz\t12")
+    assert en_ng == LocaleFormat { date_order: DateOrder.Dmy, hour24: false }
+    assert ng_c == "NGN"
+
+    // Existing weather_locale_units remains unaffected by the trailing columns.
+    assert weather_locale_units("-\tUS\ten_US\t24") is WeatherUnits.Imperial
+    assert weather_locale_units("-\tNG\ten_NG\t12") is WeatherUnits.Metric
+    assert weather_locale_units("C\tUS\ten_US\t12") is WeatherUnits.Metric
+
+    // Linux 2-column host line: LC_TIME and LC_MONETARY override LANG independently,
+    // and LC_ALL beats every category.
+    let mixed = LocaleEnv {
+        lc_time: "ja_JP.UTF-8",
+        lc_monetary: "en_NG.UTF-8",
+        lang: "en_US.UTF-8",
+    }
+    let (mf, mc) = locale_resolve("-\tde_DE.UTF-8", mixed)
+    assert mf == LocaleFormat { date_order: DateOrder.Ymd, hour24: true }
+    assert mc == "NGN"
+
+    let all_c = LocaleEnv {
+        lc_all: "C.UTF-8",
+        lc_time: "de_DE.UTF-8",
+        lc_monetary: "en_NG.UTF-8",
+        lang: "ja_JP.UTF-8",
+    }
+    let (cf, cc) = locale_resolve("-\tde_DE.UTF-8", all_c)
+    assert cf == LocaleFormat {} && cc == "USD"
+}
+
+test "explicit stored currency overrides stay ahead of locale defaults without freezing unset defaults" {
+    // Unset: adopts NGN from locale, and saving unrelated settings does not emit a DC row.
+    let fresh = OverrideStore.new()
+    locale_apply_default_currency(mut fresh, "NGN")
+    assert fresh.default_currency == "NGN" && !fresh.default_currency_set
+    fresh.files_in_search = false
+    let encoded = OverrideStore.encode_tsv(fresh)
+    assert !encoded.contains("DC\t")
+
+    // Re-loading after changing OS region to GB follows GBP.
+    let moved = OverrideStore.decode_tsv(encoded)
+    locale_apply_default_currency(mut moved, "GBP")
+    assert moved.default_currency == "GBP" && !moved.default_currency_set
+
+    // Explicit stored EUR or USD stays ahead of NGN and survives round-trip.
+    let eur = OverrideStore.decode_tsv("DC\tEUR\n")
+    locale_apply_default_currency(mut eur, "NGN")
+    assert eur.default_currency == "EUR" && eur.default_currency_set
+
+    let usd = OverrideStore.decode_tsv("DC\tUSD\n")
+    locale_apply_default_currency(mut usd, "NGN")
+    assert usd.default_currency == "USD" && usd.default_currency_set
+    assert OverrideStore.encode_tsv(usd).contains("DC\tUSD\n")
+}
+
+test "NGN formats with naira symbol and converts by code, name, and symbol" {
+    // NGN symbol output and input (prefix, suffix, code, and "naira").
+    let to_ngn = lt_conv("100 usd", "NGN")
+    assert to_ngn.title.starts_with("₦") && to_ngn.title == "₦153,846.15"
+    assert to_ngn.copy_text == "153846.15"
+    assert lt_conv("100 usd to ngn", "USD").title == "₦153,846.15"
+    assert lt_conv("100 usd to naira", "USD").title == "₦153,846.15"
+    assert lt_conv("₦10000 to usd", "USD").title == "$6.50"
+    assert lt_conv("10000₦", "USD").title == "$6.50"
+    assert lt_conv("10000 ngn", "NGN").title == "$6.50"
+    assert stock_fmt_price(150025, 2, "NGN") == "₦1,500.25"
+    assert currency_matches("naira", []) == [17]
+}
+
+test "datetime, schedule, and calendar draft formatting follow date order and 12/24-hour clock" {
+    let (us, _) = lt_fmt("en_US.UTF-8")
+    let (gb, _) = lt_fmt("en_GB.UTF-8")
+    let (de, _) = lt_fmt("de_DE.UTF-8")
+    let (jp, _) = lt_fmt("ja_JP.UTF-8")
+
+    // World clock & zone conversion.
+    let wc_us = lt_dt("time in tokyo", us)
+    assert wc_us.title == "9:00 PM  ·  Wed Nov 25" && wc_us.copy_text == "9:00 PM, Wed Nov 25, 2026"
+    let wc_gb = lt_dt("time in tokyo", gb)
+    assert wc_gb.title == "21:00  ·  Wed 25 Nov" && wc_gb.copy_text == "21:00, Wed 25 Nov 2026"
+    let wc_jp = lt_dt("time in tokyo", jp)
+    assert wc_jp.title == "21:00  ·  Wed Nov 25" && wc_jp.copy_text == "21:00, 2026 Nov 25, Wed"
+
+    assert lt_dt("3pm pst to est", us).title == "6:00 PM EST"
+    assert lt_dt("3pm pst to est", de).title == "18:00 EST"
+    assert lt_dt("3pm pst to est", de).subtitle == "15:00 PST  →  EST (+3h)"
+
+    // Date cards, shifts, and natural date queries.
+    assert lt_dt("2026-12-09", us).title == "Wed Dec 9, 2026"
+    assert lt_dt("2026-12-09", gb).title == "Wed 9 Dec 2026"
+    assert lt_dt("2026-12-09", jp).title == "2026 Dec 9, Wed"
+    assert lt_dt("now + 10h", us).title == "Wed Nov 25, 2026 2:00 PM"
+    assert lt_dt("now + 10h", de).title == "Wed 25 Nov 2026 14:00"
+    assert lt_dt("now + 10h", jp).title == "2026 Nov 25, Wed 14:00"
+    assert lt_dt("in 2 days", gb).title == "Fri 27 Nov 2026"
+    assert lt_dt("what day is 2026-12-09", gb).subtitle == "9 December 2026  ·  Week 50"
+    assert lt_dt("what day is 2026-12-09", jp).subtitle == "2026 December 9  ·  Week 50"
+
+    // Schedule & calendar draft formatting.
+    let today_z = days_from_civil(2026, 11, 25)
+    let ev_start = days_from_civil(2026, 11, 30) * DT_DAY_S + 14 * 3600 + 30 * 60
+    let ev = ScheduleEvent {
+        start_s: ev_start,
+        end_s: ev_start + 3600,
+        all_day: false,
+        cal_name: "Work",
+        title: "Design Sync",
+        location: "",
+        url: "",
+        notes: "",
+        video_provider: VideoProvider.Zoom,
+        video_url: "https://zoom.us/j/123",
+    }
+    assert schedule_time_range_in(ev, 0, us) == "2:30 PM – 3:30 PM"
+    assert schedule_time_range_in(ev, 0, de) == "14:30 – 15:30"
+    assert schedule_late_message_in(ev, 0, de) == "I’m running a few minutes late for our 14:30 meeting. Please go ahead without me."
+
+    let sc = ScheduleState { status: ScheduleStatus.Ready, events: [ev], locale: gb }
+    let now_s = today_z * DT_DAY_S + 10 * 3600
+    assert ScheduleState.root_preview(sc, now_s, 0) == "Mon, 30 Nov 14:30 · Design Sync"
+    assert ScheduleState.menu_bar_meeting_line(sc, now_s, 0) == "Design Sync · 14:30"
+    ScheduleState.rebuild_rows(mut sc, "", now_s, 0)
+    assert sc.days.len() == 1 && sc.days[0].title == "Mon, 30 Nov"
+    assert locale_day_header(days_from_civil(2027, 1, 1), today_z, jp) == "2027 Jan 1, Fri"
+
+    let draft = CalendarDraft { title: "Lunch", year: 2026, month: 11, day: 30, hour: 13, minute: 0, duration_min: 60 }
+    assert CalendarDraft.summary(draft, today_z, us) == "Mon, Nov 30 · 1:00 PM – 2:00 PM (1h)"
+    assert CalendarDraft.summary(draft, today_z, gb) == "Mon, 30 Nov · 13:00 – 14:00 (1h)"
+    assert locale_full_date(days_from_civil(2026, 11, 25), 2026, 11, 25, gb) == "Wednesday, 25 November 2026"
+    assert locale_full_date(days_from_civil(2026, 11, 25), 2026, 11, 25, jp) == "2026 November 25, Wednesday"
+}
+
+test "demo and default RootQueryContext stay deterministic en_US" {
+    let ctx = RootQueryContext { now_s: days_from_civil(2026, 11, 25) * DT_DAY_S + 12 * 3600, tz_offset_s: 0, limit: 8 }
+    assert ctx.locale == LocaleFormat {}
+    let rows = build_root_rows_borrowed(
+        CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], [],
+        RateTable.demo(), UsageStore.new(), OverrideStore.new(), "1000 eur to usd", SearchScope.Root, ctx,
+    )
+    assert rows.len() >= 1 && rows[0].title == "$1,080.00"
+
+    let de_ctx = RootQueryContext { now_s: ctx.now_s, tz_offset_s: 0, numbers: NumberFormat.System.style(",\t.\t0\tEUR"), limit: 8 }
+    let de_rows = build_root_rows_borrowed(
+        CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], [],
+        RateTable.demo(), UsageStore.new(), OverrideStore.new(), "1000 eur to usd", SearchScope.Root, de_ctx,
+    )
+    assert de_rows.len() >= 1 && de_rows[0].title == "$1.080,00"
+
+    // Demo schedule and default runtime state always stay on LocaleFormat {} and USD.
+    let demo_sc = ScheduleState.demo(ctx.now_s, 0)
+    assert demo_sc.locale == LocaleFormat {}
+    let rt = HostRuntimeState {}
+    assert rt.locale == LocaleFormat {} && rt.locale_currency == "USD"
+}

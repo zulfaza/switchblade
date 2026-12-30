@@ -287,3 +287,124 @@ test "a request that can change something never says that it can go again" {
     assert ctl_reply_bounded(ctl_ok_json(jstr(long)), act).contains("was done")
     assert cli_remove_args(["snippets", "remove", ";a"]) is .Some(args) && !args.confirm
 }
+
+test "ctl import supports --clipboard-only, --password-stdin, encrypted RAYCFG3, 0600 writes, and rejects argv/MCP passwords" {
+    let posix = std.path.PathFlavor.Posix
+    let opts = ctl_parse_import_cli_opts(["import", "/tmp/b.rayconfig", "--clipboard-only", "--password-stdin", "--dry-run"], posix, "/tmp", "/tmp")
+    assert opts is .Ok
+    if opts is .Ok(o) {
+        assert o.path == "/tmp/b.rayconfig" && o.clipboard_only && o.password_stdin && o.dry_run
+    }
+    let bad_pw = ctl_parse_import_cli_opts(["import", "/tmp/b.rayconfig", "--password", "secret"], posix, "/tmp", "/tmp")
+    assert bad_pw is .Err
+    if bad_pw is .Err(msg) { assert msg.contains("--password-stdin") }
+    assert ctl_parse_import_cli_opts(["import", "/tmp/b.rayconfig", "--password=secret"], posix, "/tmp", "/tmp") is .Err
+    assert ctl_import_strip_eol("  keep spaces  \r\n") == "  keep spaces  "
+    assert ctl_import_strip_eol("abc\n") == "abc"
+    assert ctl_import_strip_eol("abc") == "abc"
+
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ctl_rc")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let rc_path = "$tmp/backup.rayconfig"
+            let rc_bytes = std.enc.hex_decode_vec(RC_TEST_V3_IV16_HEX)?
+            std.sys.Fs.write(rc_path, rc_bytes)?
+
+            // Missing passphrase fails closed with actionable message.
+            let no_pw = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs { path: rc_path.clone() }))
+            assert !ctl_response_is_ok(no_pw) && no_pw.contains("--password-stdin")
+
+            // Wrong passphrase fails closed and never echoes the passphrase.
+            let wrong = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                password: "never-echo-this-secret",
+            }))
+            assert !ctl_response_is_ok(wrong) && wrong.contains("Incorrect passphrase")
+            assert !wrong.contains("never-echo-this-secret")
+
+            // MCP switchblade_import refuses `password` so secrets stay out of tool calls.
+            let mcp_pw = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_import\",\"arguments\":{\"path\":${jstr(rc_path)},\"password\":\"secret\"}}}"
+            let mcp_resp = mcp_handle_line(home, "", mcp_pw) ?? ""
+            assert mcp_resp.contains("\"error\"") && mcp_resp.contains("-32602") && !mcp_resp.contains("secret")
+
+            // Dry-run clipboard-only previews counts without writing files or leaking clip text/passphrase.
+            let dry = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                dry_run: true,
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }))
+            assert ctl_response_is_ok(dry)
+            assert !dry.contains("correct-horse-99") && !dry.contains("Meet at the north entrance")
+            let dd = json_get(json_parse(dry) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(dd, "imported", 99) == 2
+            assert json_u64(dd, "imported_snippets", 99) == 0
+            assert json_u64(dd, "imported_quicklinks", 99) == 0
+            assert json_u64(dd, "imported_clipboard", 99) == 2
+            assert json_u64(dd, "imported_clipboard_pinned", 99) == 1
+            assert json_u64(dd, "imported_clipboard_unpinned", 99) == 1
+            assert json_u64(dd, "clipboard_unavailable_images", 99) == 1
+            assert host_read_data(home, "clipboard.tsv") is ConfigRead.Missing
+            assert host_read_config(home, "snippets.tsv") is ConfigRead.Missing
+
+            // Real clipboard-only import writes 0600 clipboard.tsv and leaves snippets/quicklinks untouched.
+            let run = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }))
+            assert ctl_response_is_ok(run)
+            assert !run.contains("correct-horse-99") && !run.contains("Meet at the north entrance")
+            assert host_read_config(home, "snippets.tsv") is ConfigRead.Missing
+            assert host_read_config(home, "quicklinks.tsv") is ConfigRead.Missing
+            let clip_lock = "${host_cache_dir(home, "locks")}/clipboard.tsv.lock"
+            assert (try std.sys.Fs.lstat(clip_lock)).is_ok()
+            let clip_path = host_data_path(home, "clipboard.tsv")
+            if !std.os.windows() {
+                let meta = std.sys.Fs.lstat(clip_path)?
+                assert (meta.mode & 0o777) == 0o600
+            }
+            let saved = load_clipboard_history(home)
+            assert !saved.read_failed
+            assert saved.items.len() == 2
+            assert ClipboardHistory.filter_by(saved, "", ClipFilter.Pinned).len() == 1
+
+            // Re-import is idempotent.
+            let again = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }))
+            assert ctl_response_is_ok(again)
+            let ad = json_get(json_parse(again) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(ad, "imported", 99) == 0
+            assert json_u64(ad, "clipboard_duplicates", 99) == 2
+
+            // Unreadable clipboard.tsv fails closed instead of overwriting.
+            let bad_utf8: Vec<u8> = [0xff, 0xfe, 0xfd]
+            std.sys.Fs.write(clip_path, bad_utf8)?
+            let bad_r = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: rc_path.clone(),
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }))
+            assert !ctl_response_is_ok(bad_r) && bad_r.contains("Could not read clipboard history")
+
+            // Live demo dispatch updates in-memory clipboard without touching disk.
+            let st = test_launcher(ViewMode.Clipboard, true)
+            st.clipboard = ClipboardHistory.new()
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            let live_r = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("import", CtlImportArgs {
+                path: rc_path,
+                clipboard_only: true,
+                password: "correct-horse-99",
+            }), 3000)
+            assert ctl_response_is_ok(live_r)
+            assert st.clipboard.items.len() == 2
+            assert st.catalog.snippets.items.len() == 0
+        }
+    }
+}

@@ -1,0 +1,334 @@
+/// Stopwatch, wall-clock alarms, and reminders: parsing, timezone rollover, lifecycle, laps,
+/// snooze/dismiss, TSV persistence, missed-on-restart summary, widgets, and app/UI wiring.
+namespace switchblade
+
+/// Monday 2027-03-15 10:00:00 UTC — deterministic weekday-stable anchor.
+priv fn sw_test_now() -> i64 {
+    days_from_civil(2027, 3, 15) * DT_DAY_S + 10 * 3600
+}
+
+priv fn sw_test_local(y: i64, m: u64, d: u64, h: i64, mi: i64, tz_s: i64) -> i64 {
+    days_from_civil(y, m, d) * DT_DAY_S + h * 3600 + mi * 60 - tz_s
+}
+
+test "stopwatch: start, pause, resume, lap, reset, copy formatting, and tick immunity" {
+    let st = TimersState.new()
+    let id = TimersState.start_stopwatch(mut st, "Sprints", 1000)
+    assert st.items.len() == 1 && st.items[0].kind == TimerKind.Stopwatch
+    assert st.items[0].run == TimerRun.Running
+    assert timer_item_elapsed(st.items[0], 1000) == 0
+    assert timer_item_elapsed(st.items[0], 1045) == 45
+    assert timer_item_left(st.items[0], 1045) == 45
+    assert timer_item_progress(st.items[0], 1045) == 0.0
+    assert TimersState.soonest_due_ms(st, 1045) == 0xFFFF_FFFF_FFFF_FFFF
+    assert TimersState.menu_bar_title(st, 1045) == "00:45"
+    assert !TimersState.add_seconds(mut st, id, 60, 1045)
+
+    // Tick never finishes a stopwatch.
+    assert TimersState.tick(mut st, 999_999).len() == 0
+    assert st.items[0].run == TimerRun.Running
+
+    // Laps record cumulative elapsed and return split durations.
+    let l1 = TimersState.lap(mut st, id, 1045)
+    assert l1 is .Some((1, 45))
+    let l2 = TimersState.lap(mut st, id, 1095)
+    assert l2 is .Some((2, 50))
+    assert stopwatch_format_laps(st.items[0], 1135) == "02:15\nLap 1: 00:45 (00:45)\nLap 2: 00:50 (01:35)"
+
+    // Pause freezes elapsed and rejects laps.
+    TimersState.pause_toggle(mut st, id, 1100)
+    assert st.items[0].run == TimerRun.Paused
+    assert timer_item_elapsed(st.items[0], 5000) == 100
+    assert TimersState.lap(mut st, id, 5000) is .None
+    assert TimersState.menu_bar_title(st, 5000) == ""
+
+    // Resume continues from banked elapsed time.
+    TimersState.pause_toggle(mut st, id, 5000)
+    assert st.items[0].run == TimerRun.Running
+    assert timer_item_elapsed(st.items[0], 5025) == 125
+    let l3 = TimersState.lap(mut st, id, 5025)
+    assert l3 is .Some((3, 30))
+
+    // Reset stops at 00:00 and clears laps.
+    TimersState.reset(mut st, id, 5030)
+    assert st.items[0].run == TimerRun.Paused
+    assert timer_item_elapsed(st.items[0], 6000) == 0
+    assert st.items[0].laps.len() == 0
+    assert stopwatch_format_laps(st.items[0], 6000) == "00:00"
+
+    // Blank label defaults to "Stopwatch".
+    let id2 = TimersState.start_stopwatch(mut st, "  ", 6000)
+    assert id2 == id + 1 && st.items[1].label == "Stopwatch"
+}
+
+test "stopwatch: lap count is capped at STOPWATCH_MAX_LAPS" {
+    let st = TimersState.new()
+    let id = TimersState.start_stopwatch(mut st, "", 1000)
+    for i: u64 in 0..STOPWATCH_MAX_LAPS {
+        assert TimersState.lap(mut st, id, 1000 + i.to_i64() + 1) is .Some
+    }
+    assert st.items[0].laps.len() == STOPWATCH_MAX_LAPS
+    assert TimersState.lap(mut st, id, 2000) is .None
+}
+
+test "stopwatch: TSV round-trip preserves running and paused state and laps across restart" {
+    let st = TimersState.new()
+    let run_id = TimersState.start_stopwatch(mut st, "Build", 1000)
+    let _ = TimersState.lap(mut st, run_id, 1030)
+    let _ = TimersState.lap(mut st, run_id, 1075)
+    let pause_id = TimersState.start_stopwatch(mut st, "Plank", 1000)
+    TimersState.pause_toggle(mut st, pause_id, 1060)
+
+    let raw = TimersState.encode_tsv(st)
+    assert std.text.contains(raw, "SWITCHBLADE_TIMERS_V1")
+    let back = TimersState.decode_tsv(raw, 1500)
+    assert back.items.len() == 2 && back.missed.len() == 0
+    assert back.items[0].kind == TimerKind.Stopwatch && back.items[0].run == TimerRun.Running
+    assert timer_item_elapsed(back.items[0], 1500) == 500
+    assert back.items[0].laps.len() == 2 && back.items[0].laps[0] == 30 && back.items[0].laps[1] == 75
+    assert back.items[1].kind == TimerKind.Stopwatch && back.items[1].run == TimerRun.Paused
+    assert timer_item_elapsed(back.items[1], 1500) == 60
+}
+
+test "alarms and reminders: query parsing covers times, rollover, days, dates, durations, and timezones" {
+    let now = sw_test_now() // Mon 2027-03-15 10:00 UTC
+
+    // Stopwatch triggers
+    if timer_parse_entry_query("stopwatch", now, 0) is .Some(e) {
+        assert e.kind == TimerKind.Stopwatch && e.label == ""
+    } else { assert false }
+    if timer_parse_entry_query("stopwatch track laps", now, 0) is .Some(e) {
+        assert e.kind == TimerKind.Stopwatch && e.label == "track laps"
+    } else { assert false }
+    if timer_parse_entry_query("start stopwatch", now, 0) is .Some(e) {
+        assert e.kind == TimerKind.Stopwatch && e.label == ""
+    } else { assert false }
+
+    let cases: Vec<(str, TimerKind, i64, str)> = [
+        // Earlier today rolls to tomorrow; exact now also rolls to tomorrow.
+        ("alarm 7am", TimerKind.Alarm, sw_test_local(2027, 3, 16, 7, 0, 0), ""),
+        ("alarm 7:30am", TimerKind.Alarm, sw_test_local(2027, 3, 16, 7, 30, 0), ""),
+        ("alarm 7:30 am wake up", TimerKind.Alarm, sw_test_local(2027, 3, 16, 7, 30, 0), "wake up"),
+        ("alarm 10:00", TimerKind.Alarm, sw_test_local(2027, 3, 16, 10, 0, 0), ""),
+        // Later today stays today.
+        ("alarm 14:30 standup", TimerKind.Alarm, sw_test_local(2027, 3, 15, 14, 30, 0), "standup"),
+        ("alarm at 6:45pm gym", TimerKind.Alarm, sw_test_local(2027, 3, 15, 18, 45, 0), "gym"),
+        ("alarm noon lunch", TimerKind.Alarm, sw_test_local(2027, 3, 15, 12, 0, 0), "lunch"),
+        // Date + time in either order, and day-only defaults to 9:00 AM.
+        ("alarm tomorrow 8am flight", TimerKind.Alarm, sw_test_local(2027, 3, 16, 8, 0, 0), "flight"),
+        ("alarm tomorrow at 8am flight", TimerKind.Alarm, sw_test_local(2027, 3, 16, 8, 0, 0), "flight"),
+        ("alarm 7am tomorrow", TimerKind.Alarm, sw_test_local(2027, 3, 16, 7, 0, 0), ""),
+        ("alarm friday 9am dentist", TimerKind.Alarm, sw_test_local(2027, 3, 19, 9, 0, 0), "dentist"),
+        ("alarm friday", TimerKind.Alarm, sw_test_local(2027, 3, 19, 9, 0, 0), ""),
+        ("alarm 2027-04-01 10:00", TimerKind.Alarm, sw_test_local(2027, 4, 1, 10, 0, 0), ""),
+        ("alarm mar 20 3pm sync", TimerKind.Alarm, sw_test_local(2027, 3, 20, 15, 0, 0), "sync"),
+        // Reminders (leading and trailing clauses, relative durations including days).
+        ("remind me at 5pm to call mom", TimerKind.Reminder, sw_test_local(2027, 3, 15, 17, 0, 0), "call mom"),
+        ("remind at 3pm standup", TimerKind.Reminder, sw_test_local(2027, 3, 15, 15, 0, 0), "standup"),
+        ("remind me in 20 minutes to stretch", TimerKind.Reminder, now + 1200, "stretch"),
+        ("remind in 1h 30m check oven", TimerKind.Reminder, now + 5400, "check oven"),
+        ("remind me in 3 days to water plants", TimerKind.Reminder, now + 3 * DT_DAY_S, "water plants"),
+        ("remind me friday to pay rent", TimerKind.Reminder, sw_test_local(2027, 3, 19, 9, 0, 0), "pay rent"),
+        ("remind me on friday at 2pm to pay rent", TimerKind.Reminder, sw_test_local(2027, 3, 19, 14, 0, 0), "pay rent"),
+        ("remind me tomorrow to buy milk", TimerKind.Reminder, sw_test_local(2027, 3, 16, 9, 0, 0), "buy milk"),
+        ("remind me to call mom at 5pm", TimerKind.Reminder, sw_test_local(2027, 3, 15, 17, 0, 0), "call mom"),
+        ("remind me to stretch in 20m", TimerKind.Reminder, now + 1200, "stretch"),
+        ("remind me to pay rent on friday", TimerKind.Reminder, sw_test_local(2027, 3, 19, 9, 0, 0), "pay rent"),
+        ("remind me to pack tomorrow at 8am", TimerKind.Reminder, sw_test_local(2027, 3, 16, 8, 0, 0), "pack"),
+        ("reminder 4pm sync", TimerKind.Reminder, sw_test_local(2027, 3, 15, 16, 0, 0), "sync"),
+    ]
+    for (q, want_kind, want_end, want_lbl) in cases {
+        if timer_parse_entry_query(q, now, 0) is .Some(e) {
+            assert e.kind == want_kind && e.ends_s == want_end && e.label == want_lbl
+        } else {
+            assert false
+        }
+    }
+
+    // Negative timezone offset: 10:00 UTC is 05:00 local at UTC-5, so 7:30am is still today.
+    let tz = -5 * 3600
+    if timer_parse_entry_query("alarm 7:30am", now, tz) is .Some(e) {
+        assert e.ends_s == sw_test_local(2027, 3, 15, 7, 30, tz)
+    } else { assert false }
+
+    // Rejections
+    for bad in ["alarm", "remind", "remind me", "alarm 25:00", "alarm 13pm", "alarm 7", "alarm foo", "alarm today 7am", "alarm 2020-01-01 9am", "alarm 2035-01-01 9am", "remind me in 400 days to wave", "7:30am"] {
+        assert timer_parse_entry_query(bad, now, 0) is .None
+    }
+
+    // Inside the Timers view, bare am/pm and `at <clock>` work while `1:30` stays a 90s countdown.
+    if timer_parse_view_entry("7:30am coffee", now, 0) is .Some(e) {
+        assert e.kind == TimerKind.Alarm && e.label == "coffee"
+    } else { assert false }
+    if timer_parse_view_entry("at 14:30 sync", now, 0) is .Some(e) {
+        assert e.kind == TimerKind.Alarm && e.ends_s == sw_test_local(2027, 3, 15, 14, 30, 0)
+    } else { assert false }
+    if timer_parse_view_entry("1:30", now, 0) is .Some(e) {
+        assert e.kind == TimerKind.Countdown && e.secs == 90
+    } else { assert false }
+    assert timer_parse_view_entry("pasta", now, 0) is .None
+}
+
+test "alarms: multi-day span, wall-clock pause/resume, snooze, dismiss, and hidden sleep" {
+    let now = sw_test_now()
+    let st = TimersState.new()
+    let fri = sw_test_local(2027, 3, 19, 9, 0, 0)
+    let id = TimersState.start_alarm(mut st, TimerKind.Reminder, fri, "Pay rent", now)
+    assert st.items[0].ends_s == fri && st.items[0].total_s > TIMER_MAX_S
+    // Far-away alarm doesn't clutter the menu bar or force 1 Hz wakes while hidden.
+    assert TimersState.menu_bar_title(st, now) == ""
+    assert !TimersState.needs_tick_hz(st, false)
+    assert TimersState.needs_tick_hz(st, true)
+    assert TimersState.soonest_due_ms(st, now) == (fri - now).to_u64() * 1000
+
+    // Snoozing an upcoming alarm pushes its target forward by 5m instead of pulling it to now+5m.
+    assert TimersState.snooze(mut st, id, ALARM_SNOOZE_S, now)
+    assert st.items[0].ends_s == fri + 300
+
+    // Pausing and resuming before target keeps the exact wall-clock target.
+    TimersState.pause_toggle(mut st, id, now + 60)
+    assert st.items[0].run == TimerRun.Paused
+    TimersState.pause_toggle(mut st, id, now + 3600)
+    assert st.items[0].run == TimerRun.Running && st.items[0].ends_s == fri + 300
+
+    // Resuming after target has passed rolls forward by whole days.
+    TimersState.pause_toggle(mut st, id, fri)
+    TimersState.pause_toggle(mut st, id, fri + 600)
+    assert st.items[0].ends_s == fri + 300 + DT_DAY_S
+
+    // Reset is a no-op on scheduled items.
+    let kept = st.items[0].ends_s
+    TimersState.reset(mut st, id, fri + 600)
+    assert st.items[0].ends_s == kept
+
+    // Fires once when due, then snooze re-arms from now_s, then Enter on Done dismisses.
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let toast = timers_tick_and_notify(mut st, host, RunMode.Synthetic, kept)
+        assert toast == "Reminder · Pay rent"
+        assert st.items[0].run == TimerRun.Done && st.items[0].notified
+        assert timers_tick_and_notify(mut st, host, RunMode.Synthetic, kept + 1) == ""
+
+        assert TimersState.snooze(mut st, id, ALARM_SNOOZE_S, kept + 120)
+        assert st.items[0].run == TimerRun.Running && st.items[0].ends_s == kept + 420 && !st.items[0].notified
+
+        let _ = TimersState.tick(mut st, kept + 420)
+        let (acted, msg) = timers_handle_enter(mut st, "", kept + 425, 0)
+        assert acted && msg == "Dismissed Pay rent" && st.items.len() == 0
+    }
+}
+
+test "alarms: missed alarms and reminders summarize once on reload while countdowns stay silent" {
+    let now = sw_test_now()
+    let st = TimersState.new()
+    let _ = TimersState.start(mut st, 60, "Tea", now)
+    let _ = TimersState.start_alarm(mut st, TimerKind.Alarm, now + 120, "Standup", now)
+    let _ = TimersState.start_alarm(mut st, TimerKind.Reminder, now + 180, "Call mom", now)
+    let paused_id = TimersState.start_alarm(mut st, TimerKind.Alarm, now + 240, "Paused one", now)
+    TimersState.pause_toggle(mut st, paused_id, now + 10)
+
+    let raw = TimersState.encode_tsv(st)
+    let back = TimersState.decode_tsv(raw, now + 600)
+    assert back.missed.len() == 2
+    assert back.missed[0].label == "Standup" && back.missed[1].label == "Call mom"
+    assert back.items[0].run == TimerRun.Done && back.items[0].notified
+    assert back.items[1].run == TimerRun.Done && back.items[1].notified
+    assert back.items[2].run == TimerRun.Done && back.items[2].notified
+    assert back.items[3].run == TimerRun.Paused
+
+    let (title, body, toast) = timers_format_missed(back.missed, now + 600, 0)
+    assert title == "2 Missed Alerts" && body == "Standup, Call mom" && toast == "Missed 2: Standup, Call mom"
+
+    // Re-saving and reloading does not report them as missed a second time.
+    let again = TimersState.decode_tsv(TimersState.encode_tsv(back), now + 900)
+    assert again.missed.len() == 0
+
+    // Single missed reminder includes due time.
+    let one: Vec<TimerMissed> = [TimerMissed { kind: TimerKind.Reminder, label: "Pay rent", ends_s: now + 120 }]
+    let (t1, b1, m1) = timers_format_missed(one, now + 600, 0)
+    assert t1 == "Missed Reminder" && b1 == "Pay rent (10:02 AM)" && m1 == "Missed reminder: Pay rent (10:02 AM)"
+
+    // Legacy 8-column TSV row decodes as Countdown.
+    let legacy = TimersState.decode_tsv("SWITCHBLADE_TIMERS_V1\nS\t0\n7\tEggs\t300\t1000\t1300\t300\t0\t0\n", 1100)
+    assert legacy.items.len() == 1 && legacy.items[0].kind == TimerKind.Countdown && legacy.items[0].left_s == 200
+}
+
+test "stopwatch and alarms: Root rows, widget strip, keyboard flow, and snapshot audit" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        let now = now_epoch_s()
+
+        // Root inline display rows
+        let sw_entry = timer_parse_entry_query("stopwatch", now, 0) ?? TimerEntrySpec { kind: TimerKind.Stopwatch }
+        let sw_row = timer_entry_display_row(sw_entry, now, 0)
+        assert sw_row.answer_from == "Stopwatch" && row_primary_label(sw_row) == "Start"
+        let al_entry = timer_parse_entry_query("alarm 7:30am standup", sw_test_now(), 0) ?? TimerEntrySpec { kind: TimerKind.Alarm }
+        let al_row = timer_entry_display_row(al_entry, sw_test_now(), 0)
+        assert al_row.answer_from == "Alarm" && row_primary_label(al_row) == "Set"
+        assert al_row.title == "Tomorrow 7:30 AM · standup"
+
+        // Activating `stopwatch` from Root starts it and opens Timers.
+        st.live.timers = TimersState.new()
+        app_set_query_plain(mut st, "stopwatch")
+        st.rows = [sw_row]
+        st.selected = 0
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.Open, 100)
+        assert st.mode is ViewMode.Timers
+        assert st.live.timers.items.len() == 1 && st.live.timers.items[0].kind == TimerKind.Stopwatch
+        assert st.live.timers.items[0].run == TimerRun.Running
+        assert !st.live.asked_notify
+
+        // Cmd+L records a lap, Cmd+C and Cmd+Shift+C copy, Return pauses/resumes, Cmd+R resets.
+        app_handle_key(mut st, mut vs, host, 'l', MOD_CMD, 200)
+        assert st.live.timers.items[0].laps.len() == 1
+        app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 300)
+        assert std.text.starts_with(st.overlay.toast, "Copied ")
+        app_handle_key(mut st, mut vs, host, 'c', MOD_CMD | MOD_SHIFT, 400)
+        assert st.overlay.toast == "Copied stopwatch laps"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 500)
+        assert st.live.timers.items[0].run == TimerRun.Paused
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 600)
+        assert st.live.timers.items[0].run == TimerRun.Running
+
+        // Survives panel hide and reopen.
+        app_hide(mut st, host)
+        st.visible = true
+        assert st.live.timers.items.len() == 1 && st.live.timers.items[0].run == TimerRun.Running
+
+        // Widget card counts up live for stopwatch and shows due badge for far-away alarm.
+        let sw_w = timer_build_active_widget(st.live.timers.items[0], now, 0)
+        let (sw_badge, sw_live) = widget_live_badge(sw_w, st.live.timers.items[0].started_s + 75)
+        assert sw_live && sw_badge == "01:15"
+
+        let _ = TimersState.start_alarm(mut st.live.timers, TimerKind.Alarm, now + 5 * 3600, "Standup", now)
+        let al_w = timer_build_active_widget(st.live.timers.items[1], now, 0)
+        let (_, al_live) = widget_live_badge(al_w, now + 10)
+        assert !al_live && al_w.symbol == "clock"
+
+        // Cmd+S snoozes the selected alarm by 5 minutes.
+        let before_end = st.live.timers.items[1].ends_s
+        app_handle_key(mut st, mut vs, host, 's', MOD_CMD, 700)
+        assert st.live.timers.items[1].ends_s == before_end + ALARM_SNOOZE_S
+        assert st.overlay.toast == "Snoozed 5 minutes"
+
+        // Snapshot audit has zero warnings with both stopwatch and alarm present.
+        assert al_snapshot(mut vs, st).audit_warnings.len() == 0
+        st.live.timers.selected = 0
+        assert al_snapshot(mut vs, st).audit_warnings.len() == 0
+
+        // Reset stopwatch via Cmd+R.
+        app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 800)
+        assert st.live.timers.items[0].run == TimerRun.Paused && st.live.timers.items[0].laps.len() == 0
+
+        // Hidden launcher with only a far-away alarm sleeps 60s instead of 1 Hz.
+        let idle_st = test_launcher(ViewMode.Root, false)
+        idle_st.visible = false
+        idle_st.live.timers = TimersState.new()
+        let _ = TimersState.start_alarm(mut idle_st.live.timers, TimerKind.Alarm, 1000 + 7200, "Later", 1000)
+        assert app_base_wait_ms(idle_st, false, false, 1000, 1_000_000_000) == 60000
+        assert app_base_wait_ms(idle_st, false, false, 1000 + 7190, 1_000_000_000) == 10004
+    }
+}

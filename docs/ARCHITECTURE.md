@@ -34,7 +34,7 @@ edits do not invalidate main batches.
 | Control and updates | `src/control/`, `src/updater/` | Control socket commands, `config`/`import`/`ai-model` handlers, `switchblade://` deep links, stdio MCP JSON-RPC, release protocol, and updater |
 | Effect boundary | `src/host/` | `app_services.blood` (`AppServices`, `AppLive`, `AppDemo`) composing 20 desktop services (`Http`, `Clipboard`, `Windows`, `Apps`, `Store`, `Notify`, `TextMeasure`, `Shell`, `Input`, `Calendar`, `Contacts`, `Tabs`, `Devices`, `System`, `Lookup`, `Extensions`, `Updater`, `Panel`, `ControlSocket`, `Notes`) plus `plugin.host.Entropy`, alongside `*_service.blood` and `host_*.blood` wrappers |
 | Tests and simulation | `src/**/*_tests.blood`, `src/simulation/` | Unit tests per area; `main_tests.blood` pins CLI parsing; `abi_tests.blood` pins the C/Metal ABI and event/menu codes; `abi_native_tests.blood` compiles and runs the macOS security harness; `src/simulation/` holds `AppTest` and end-to-end simulation suites |
-| Repo tools | `tools/*.blood` | Standalone zero-FFI Blood scripts (`gen_icons`, `gen_emoji_keywords`, `bench_check`, `feedback`, `dev_watch`, `snap_sheet`, `hot_dev`, `hot_proof`, `hot_runner`), invoked with `blood run`. `tools/web/` compiles the launcher to WebAssembly for the website |
+| Repo tools | `tools/*.blood` | Standalone zero-FFI Blood scripts (`gen_icons`, `gen_changelog`, `gen_emoji_keywords`, `bench_check`, `build_plugin`, `build_shaders`, `feedback`, `dev_watch`, `snap_sheet`, `style_lint`, `sync_ui`, `hot_dev`, `hot_proof`, `hot_runner`), invoked with `blood run`. `tools/web/` compiles the launcher to WebAssembly for the website |
 
 `LauncherState` (`src/main.blood`) keeps its core spine fields (platform, index, mode, query,
 selection, rows, scroll) and groups the rest into six domain sub-states defined in
@@ -154,7 +154,7 @@ Sandboxed `schema = 2` plugins run inside the launcher with no JIT and no WebVie
   them to the app the user came from. The platform-free core is tested by
   `scripts/test-summon-keys.sh` (plain, ASan+UBSan, TSan), which `src/app/summon_keys_tests.blood`
   runs.
-- `host_sec_tests.m` (with `host_sec_catalog_tests.m`, `host_sec_speedtest_tests.m`, and
+- `host_sec_tests.m` (with `host_sec_catalog_tests.m`, `host_sec_perm_tests.m`, `host_sec_speedtest_tests.m`, and
   `host_sec_uninstall_tests.m`): an executable C/ObjC security suite compiled and run by
   `src/host/abi_native_tests.blood` with `xcrun clang -fobjc-arc -Wall -Wextra -Werror`, covering
   updater zip/tree bounds, link-preview SSRF gates, detached-script env scrubbing, OCR worker

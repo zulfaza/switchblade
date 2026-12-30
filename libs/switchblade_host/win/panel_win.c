@@ -18,6 +18,7 @@
 #include "../../ui/win/focus_win_core.h"
 
 extern void *ui_win_hwnd_for_host(uint64_t host);
+extern uint64_t blood_win_present_diag(uint64_t host, uint8_t *buf, uint64_t cap);
 extern uint64_t blood_ui_set_theme(uint64_t host, uint64_t light);
 extern void switchblade_win_http_shutdown(uint64_t host);
 extern void switchblade_win_capture_target(HWND panel);
@@ -581,6 +582,10 @@ uint64_t switchblade_mac_headless_step(uint64_t host) {
 
 uint64_t switchblade_mac_sync_frame(uint64_t host) {
     return switchblade_win_camera_sync(host);
+}
+
+uint64_t switchblade_mac_present_diag(uint64_t host, uint8_t *buf, uint64_t cap) {
+    return blood_win_present_diag(host, buf, cap);
 }
 
 uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKnobs *knobs, uint64_t count) {

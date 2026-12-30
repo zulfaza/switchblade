@@ -68,3 +68,71 @@ static uint64_t launcher_import_review(uint64_t host, const uint8_t *lines, uint
         return ready && choice == NSAlertSecondButtonReturn;
     }
 }
+
+// Prompt for a Raycast .rayconfig passphrase with an NSSecureTextField while keeping the alert
+// above the lowered launcher panel. Returns UTF-8 bytes written (> 0), 0 on cancel, -2 on empty
+// submission, or -1 on error / passphrase exceeding cap. Never logs or persists the passphrase.
+static inline void launcher_import_zero(uint8_t *buf, uint64_t cap) {
+    volatile uint8_t *p = buf;
+    for (uint64_t i = 0; i < cap; i++) p[i] = 0;
+}
+
+static int64_t launcher_import_password(uint64_t host, uint64_t retry, uint8_t *buf, uint64_t cap) {
+    SwitchbladeDesktop *d = desktop_for(host);
+    if (!d || d->headless || !buf || cap == 0 || !NSThread.isMainThread) return -1;
+    launcher_import_zero(buf, cap);
+    @autoreleasepool {
+        NSAlert *a = [[NSAlert alloc] init];
+        a.messageText = @"Enter Backup Passphrase";
+        a.informativeText = retry
+            ? @"Incorrect passphrase. Enter the passphrase for this Raycast backup."
+            : @"This Raycast .rayconfig backup is encrypted. The passphrase is used only in memory and is not saved.";
+        NSSecureTextField *field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 300, 24)];
+        field.placeholderString = @"Passphrase";
+        [field setAccessibilityLabel:@"Backup passphrase"];
+        a.accessoryView = field;
+        NSButton *unlock = [a addButtonWithTitle:@"Unlock"];
+        unlock.keyEquivalent = @"\r";
+        NSButton *cancel = [a addButtonWithTitle:@"Cancel"];
+        cancel.keyEquivalent = @"\x1b";
+        if (!launcher_import_begin()) return 0;
+        NSWindow *panel = desktop_window(d);
+        [a layout];
+        launcher_import_prepare_modal(panel, atomic_load(&d->visible), a.window);
+        a.window.initialFirstResponder = field;
+        [NSApp activate];
+        [a.window orderFrontRegardless];
+        NSModalResponse choice = [a runModal];
+        launcher_import_end();
+        if (desktop_current() != d) {
+            field.stringValue = @"";
+            return 0;
+        }
+        (void)switchblade_mac_reassert_panel_key(host);
+        if (choice != NSAlertFirstButtonReturn) {
+            field.stringValue = @"";
+            return 0;
+        }
+        NSString *pw = field.stringValue ?: @"";
+        if (pw.length == 0) {
+            field.stringValue = @"";
+            return -2;
+        }
+        NSUInteger used = 0;
+        NSRange rem = NSMakeRange(0, 0);
+        BOOL ok = [pw getBytes:buf
+                     maxLength:(NSUInteger)cap
+                    usedLength:&used
+                      encoding:NSUTF8StringEncoding
+                       options:0
+                         range:NSMakeRange(0, pw.length)
+                remainingRange:&rem];
+        field.stringValue = @"";
+        pw = nil;
+        if (!ok || rem.length > 0 || used == 0) {
+            launcher_import_zero(buf, cap);
+            return -1;
+        }
+        return (int64_t)used;
+    }
+}

@@ -438,8 +438,11 @@ int main(void) {
     // 10. Password-manager active app -> status 4 without spawning wl-paste.
     const char *pw_apps[] = {
         "org.keepassxc.KeePassXC", "1Password.desktop", "com.bitwarden.desktop", "deadbolt",
+        "anomaly.deadbolt", "anomaly.deadbolt.helper", "ly.anoma.deadbolt",
+        "ly.anoma.deadbolt.helper", "keepersecurity", "roboform", "stickypassword",
+        "sticky_password", "passwords", "buttercup", "pass", "pass.desktop",
     };
-    for (size_t i = 0; i < 4u; i++) {
+    for (size_t i = 0; i < sizeof(pw_apps) / sizeof(pw_apps[0]); i++) {
         reset_env_flags(read_mark, toctou_flag);
         set_active_app(pw_apps[i], "Vault");
         write_str(types_file, "text/plain;charset=utf-8\n", 0600);
@@ -449,6 +452,16 @@ int main(void) {
         size_t log_after = read_file_str(g_log, logbuf, sizeof(logbuf));
         CHECK(w.status == 4 && w.sel_len == 0 && w.body_len == 0);
         CHECK(log_after == log_before);
+    }
+    // Unrelated names containing "pass" must not match the exact "pass" entry.
+    const char *non_pw_apps[] = { "compass", "passport", "compass.desktop" };
+    for (size_t i = 0; i < sizeof(non_pw_apps) / sizeof(non_pw_apps[0]); i++) {
+        reset_env_flags(read_mark, toctou_flag);
+        set_active_app(non_pw_apps[i], non_pw_apps[i]);
+        write_str(types_file, "text/plain;charset=utf-8\n", 0600);
+        write_str(data_file, "plain-note", 0600);
+        (void)capture_and_read(host, buf, sizeof(buf), &w);
+        CHECK(w.status == 2 && w.sel_len == 10u && memcmp(w.body, "plain-note", 10u) == 0);
     }
 
     // 11. Timeouts on hung --list-types and hung payload read -> status 6 promptly.

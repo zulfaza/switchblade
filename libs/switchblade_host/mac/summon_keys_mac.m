@@ -26,9 +26,14 @@
 #include <stdint.h>
 
 #include "desktop_internal.h"
+#include "double_tap_core.h"
 #include "summon_keys_core.h"
 #include "tap_guard.h"
 #include "../../ui/mac/shortcut_mac.h"
+
+_Static_assert(SB_DT_MOD_CMD == SK_MOD_CMD && SB_DT_MOD_SHIFT == SK_MOD_SHIFT
+               && SB_DT_MOD_ALT == SK_MOD_OPT && SB_DT_MOD_CTRL == SK_MOD_CTRL,
+               "SB_DT_MOD_* must match SK_MOD_*");
 
 static pthread_mutex_t    g_sk_mu = PTHREAD_MUTEX_INITIALIZER;
 static SkCore             g_sk = { .hot_key = SK_NO_KEY };
@@ -482,20 +487,128 @@ static void sk_sync_tap_on_main(void) {
     else sk_uninstall_on_main();
 }
 
+// Opt-in double-tap modifier summon (#765). Uses passive NSEvent global + local monitors
+// installed only while a double-tap binding is active. Global flagsChanged and mouse-down
+// monitors work without Accessibility; keyDown is watched globally when trusted, locally
+// always, and via CGEventSourceCounterForEventType so chords like Cmd+C cancel cleanly
+// even without Accessibility (and without ever inspecting which key was pressed).
+static _Atomic uint32_t g_dt_mod = 0u;
+static SbDoubleTapState g_dt;
+static uint32_t         g_dt_key_count;
+static id               g_dt_global_obs = nil;
+static id               g_dt_local_obs = nil;
+static bool             g_dt_global_has_keydown = false;
+
+static uint32_t dt_ns_mods(NSEventModifierFlags flags) {
+    uint32_t m = 0u;
+    if (flags & NSEventModifierFlagCommand) m |= SB_DT_MOD_CMD;
+    if (flags & NSEventModifierFlagShift)   m |= SB_DT_MOD_SHIFT;
+    if (flags & NSEventModifierFlagOption)  m |= SB_DT_MOD_ALT;
+    if (flags & NSEventModifierFlagControl) m |= SB_DT_MOD_CTRL;
+    return m;
+}
+
+static uint32_t dt_key_down_counter(void) {
+    return CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, kCGEventKeyDown);
+}
+
+static void dt_uninstall_on_main(void) {
+    if (g_dt_global_obs) { [NSEvent removeMonitor:g_dt_global_obs]; g_dt_global_obs = nil; }
+    if (g_dt_local_obs) { [NSEvent removeMonitor:g_dt_local_obs]; g_dt_local_obs = nil; }
+    g_dt_global_has_keydown = false;
+    sb_double_tap_reset(&g_dt);
+}
+
+static void dt_handle_event_on_main(NSEvent *ev) {
+    uint32_t target = atomic_load(&g_dt_mod);
+    if (target == 0u || atomic_load(&g_sk_shutdown) || !switchblade_session_on_console() ||
+        IsSecureEventInputEnabled() || atomic_load(&g_sk_recorder) != 0uLL) {
+        sb_double_tap_reset(&g_dt);
+        return;
+    }
+    CGEventRef cg = ev.CGEvent;
+    if (cg && (uint64_t)CGEventGetIntegerValueField(cg, kCGEventSourceUserData) == SWITCHBLADE_SYNTH_EVENT_TAG) {
+        sb_double_tap_cancel(&g_dt);
+        return;
+    }
+    if (ev.type != NSEventTypeFlagsChanged) {
+        sb_double_tap_cancel(&g_dt);
+        return;
+    }
+    if (ev.keyCode == kVK_CapsLock || ev.keyCode == kVK_Function) {
+        sb_double_tap_cancel(&g_dt);
+        return;
+    }
+    sb_double_tap_on_key_counter(&g_dt, &g_dt_key_count, dt_key_down_counter());
+    NSEventModifierFlags flags = ev.modifierFlags;
+    if ((flags & NSEventModifierFlagFunction) != 0) {
+        if ((dt_ns_mods(flags) & target) != 0u) sb_double_tap_cancel(&g_dt);
+        else sb_double_tap_reset(&g_dt);
+        return;
+    }
+    uint64_t now_ms = sk_now_ns() / NSEC_PER_MSEC;
+    if (sb_double_tap_on_mods(&g_dt, target, dt_ns_mods(flags), now_ms)) {
+        SwitchbladeDesktop *d = desktop_current();
+        uint64_t host = (d && !d->headless) ? d->host : 0uLL;
+        if (host) (void)blood_ui_post_event(host, SWITCHBLADE_EV_HOTKEY, 0u, 1, 0);
+    }
+}
+
+static bool dt_sync_on_main(uint32_t target) {
+    atomic_store(&g_dt_mod, target);
+    sb_double_tap_reset(&g_dt);
+    if (target == 0u || switchblade_desktop_is_headless() || atomic_load(&g_sk_shutdown)) {
+        dt_uninstall_on_main();
+        return false;
+    }
+    NSEventMask base = NSEventMaskFlagsChanged | NSEventMaskLeftMouseDown |
+                       NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+    bool want_kd = atomic_load(&g_sk_trusted);
+    if (g_dt_global_obs && g_dt_global_has_keydown != want_kd) {
+        [NSEvent removeMonitor:g_dt_global_obs];
+        g_dt_global_obs = nil;
+        g_dt_global_has_keydown = false;
+    }
+    if (!g_dt_global_obs) {
+        NSEventMask gmask = want_kd ? (base | NSEventMaskKeyDown) : base;
+        g_dt_global_obs = [NSEvent addGlobalMonitorForEventsMatchingMask:gmask handler:^(NSEvent *ev) {
+            dt_handle_event_on_main(ev);
+        }];
+        g_dt_global_has_keydown = g_dt_global_obs != nil && want_kd;
+    }
+    if (!g_dt_local_obs) {
+        g_dt_local_obs = [NSEvent addLocalMonitorForEventsMatchingMask:(base | NSEventMaskKeyDown)
+                                                               handler:^NSEvent *(NSEvent *ev) {
+            dt_handle_event_on_main(ev);
+            return ev;
+        }];
+    }
+    if (!g_dt_global_obs || !g_dt_local_obs) {
+        dt_uninstall_on_main();
+        atomic_store(&g_dt_mod, 0u);
+        return false;
+    }
+    g_dt_key_count = dt_key_down_counter();
+    return true;
+}
+
 uint64_t switchblade_mac_set_summon_keys(uint64_t host, uint64_t key_code, uint64_t mods) {
     if (host) atomic_store(&g_sk_host, host);
+    uint32_t dt_mod = sb_double_tap_target(key_code, mods);
     bool arm = key_code < 128uLL;
     uint16_t hk = arm ? (uint16_t)key_code : (uint16_t)SK_NO_KEY;
     atomic_store(&g_sk_hot_key, hk);
     pthread_mutex_lock(&g_sk_mu);
     sk_arm(&g_sk, hk, (uint32_t)(mods & SK_MOD_MASK));
     pthread_mutex_unlock(&g_sk_mu);
-    if (host == 0uLL && !arm && !atomic_load(&g_sk_live) && atomic_load(&g_sk_host) == 0uLL) return 0uLL;
+    if (host == 0uLL && !arm && dt_mod == 0u && !atomic_load(&g_sk_live) &&
+        atomic_load(&g_dt_mod) == 0u && atomic_load(&g_sk_host) == 0uLL) return 0uLL;
     __block bool live = false;
     @autoreleasepool {
         sk_on_main(^{
             sk_sync_tap_on_main();
-            live = atomic_load(&g_sk_live);
+            bool dt_live = dt_sync_on_main(dt_mod);
+            live = dt_mod != 0u ? dt_live : atomic_load(&g_sk_live);
         });
     }
     return live ? 1uLL : 0uLL;
@@ -545,6 +658,7 @@ bool switchblade_summon_keys_set_hyper(bool on, bool shift, uint32_t quick) {
 }
 
 void switchblade_summon_keys_on_console(bool on_console) {
+    sb_double_tap_reset(&g_dt);
     if (!on_console) {
         pthread_mutex_lock(&g_sk_mu);
         sk_hyper_reset(&g_sk);
@@ -561,6 +675,8 @@ void switchblade_summon_keys_on_console(bool on_console) {
 
 void switchblade_summon_keys_on_trust(bool trusted) {
     atomic_store(&g_sk_trusted, trusted);
+    uint32_t dt_mod = atomic_load(&g_dt_mod);
+    if (dt_mod != 0u) (void)dt_sync_on_main(dt_mod);
     if (!trusted) {
         sk_uninstall_on_main();
         return;
@@ -590,7 +706,11 @@ void switchblade_summon_keys_on_visible(bool visible) {
 void switchblade_summon_keys_shutdown(void) {
     atomic_store(&g_sk_shutdown, true);
     switchblade_hyperkey_shutdown();
+    atomic_store(&g_dt_mod, 0u);
     @autoreleasepool {
-        sk_on_main(^{ sk_uninstall_on_main(); });
+        sk_on_main(^{
+            dt_uninstall_on_main();
+            sk_uninstall_on_main();
+        });
     }
 }

@@ -15,6 +15,9 @@ pub struct TimerItem {
     pub left_s: i64 = 0
     pub run: TimerRun = TimerRun.Running
     pub notified: bool = false
+    pub kind: TimerKind = TimerKind.Countdown
+    /// Cumulative elapsed seconds recorded at each lap (Stopwatch only).
+    pub laps: Vec<i64> = []
 }
 
 pub struct TimersState {
@@ -24,6 +27,8 @@ pub struct TimersState {
     pub selected: u64 = 0
     /// Last focused timer index, kept in the hero while a preset pill is selected.
     pub last_timer: u64 = 0
+    /// Alarms/reminders that expired while Switchblade was closed (populated by `decode_tsv`).
+    pub missed: Vec<TimerMissed> = []
 }
 
 pub struct TimerSpec {
@@ -339,19 +344,36 @@ pub fn TimersState.start(mut st: TimersState, secs: i64, label: str, now_s: i64)
     id
 }
 
-/// Pause a running timer (freezing its remainder) or resume a paused one; a done timer is left alone.
+/// Pause a running item or resume a paused one; a done item is left alone. Stopwatches bank their
+/// elapsed segment; alarms/reminders keep their wall-clock target (rolling forward by whole days if passed).
 pub fn TimersState.pause_toggle(mut st: TimersState, id: u32, now_s: i64) {
     for i: u64 in 0..st.items.len() {
         if st.items[i].id == id {
             let run: TimerRun = st.items[i].run
+            let kind: TimerKind = st.items[i].kind
             match run {
                 TimerRun.Running => {
-                    let left: i64 = st.items[i].ends_s - now_s
-                    st.items[i].left_s = if left < 0 { 0 } else { left }
+                    st.items[i].left_s = if kind == TimerKind.Stopwatch {
+                        timer_item_elapsed(st.items[i], now_s)
+                    } else {
+                        std.num.max(st.items[i].ends_s - now_s, 0)
+                    }
                     st.items[i].run = TimerRun.Paused
                 }
                 TimerRun.Paused => {
-                    st.items[i].ends_s = now_s + st.items[i].left_s
+                    if kind == TimerKind.Stopwatch {
+                        st.items[i].started_s = now_s
+                    } else if kind.is_scheduled() {
+                        if st.items[i].ends_s <= now_s {
+                            let days = (now_s - st.items[i].ends_s) / DT_DAY_S + 1
+                            st.items[i].ends_s = st.items[i].ends_s + days * DT_DAY_S
+                            st.items[i].started_s = now_s
+                            st.items[i].total_s = st.items[i].ends_s - now_s
+                        }
+                        st.items[i].left_s = st.items[i].ends_s - now_s
+                    } else {
+                        st.items[i].ends_s = now_s + st.items[i].left_s
+                    }
                     st.items[i].run = TimerRun.Running
                     st.items[i].notified = false
                 }
@@ -362,13 +384,13 @@ pub fn TimersState.pause_toggle(mut st: TimersState, id: u32, now_s: i64) {
     }
 }
 
-/// Extend or shorten a live timer by `delta_s`; `total_s` grows with it so the bar stays a fraction.
-/// Returns true when a live timer was updated, false when missing or already finished.
+/// Extend or shorten a live countdown/alarm by `delta_s`; `total_s` grows with it so the bar stays a fraction.
+/// Returns true when updated, false when missing, a stopwatch, or already finished.
 pub fn TimersState.add_seconds(mut st: TimersState, id: u32, delta_s: i64, now_s: i64) -> bool {
     for i: u64 in 0..st.items.len() {
         if st.items[i].id == id {
             let run: TimerRun = st.items[i].run
-            if run == TimerRun.Done { return false }
+            if run == TimerRun.Done || st.items[i].kind == TimerKind.Stopwatch { return false }
             let total: i64 = st.items[i].total_s + delta_s
             st.items[i].total_s = if total < 1 { 1 } else { total }
             if run == TimerRun.Running {
@@ -378,6 +400,7 @@ pub fn TimersState.add_seconds(mut st: TimersState, id: u32, delta_s: i64, now_s
             } else {
                 let left: i64 = st.items[i].left_s + delta_s
                 st.items[i].left_s = if left < 0 { 0 } else { left }
+                if st.items[i].kind.is_scheduled() { st.items[i].ends_s = st.items[i].ends_s + delta_s }
             }
             return true
         }
@@ -385,10 +408,19 @@ pub fn TimersState.add_seconds(mut st: TimersState, id: u32, delta_s: i64, now_s
     false
 }
 
-/// Restart a timer from its full span, running, and armed to notify again.
+/// Restart a countdown from its full span (running), or zero and pause a stopwatch (clearing laps).
+/// Scheduled alarms/reminders are left alone (use `snooze` instead).
 pub fn TimersState.reset(mut st: TimersState, id: u32, now_s: i64) {
     for i: u64 in 0..st.items.len() {
         if st.items[i].id == id {
+            if st.items[i].kind == TimerKind.Stopwatch {
+                st.items[i].started_s = now_s
+                st.items[i].left_s = 0
+                st.items[i].laps = []
+                st.items[i].run = TimerRun.Paused
+                return ()
+            }
+            if st.items[i].kind.is_scheduled() { return () }
             let total: i64 = if st.items[i].total_s < 1 { 1 } else { st.items[i].total_s }
             st.items[i].started_s = now_s
             st.items[i].ends_s = now_s + total
@@ -452,7 +484,7 @@ pub fn TimersState.clear_done(mut st: TimersState) {
 pub fn TimersState.tick(mut st: TimersState, now_s: i64) -> Vec<str> {
     let fired: Vec<str> = []
     for i: u64 in 0..st.items.len() {
-        if st.items[i].run == TimerRun.Running {
+        if st.items[i].run == TimerRun.Running && st.items[i].kind != TimerKind.Stopwatch {
             if now_s >= st.items[i].ends_s {
                 st.items[i].run = TimerRun.Done
                 st.items[i].left_s = 0
@@ -475,38 +507,53 @@ pub fn TimersState.has_live(st: TimersState) -> bool {
     false
 }
 
-/// Crisp menu-bar countdown (`"04:59"` / `"1:02:03"`) for the soonest actively running timer,
-/// or empty when all timers are paused, finished, expired, or cleared.
+/// Crisp menu-bar clock (`"04:59"` / `"1:02:03"`) for the soonest running countdown, else the first
+/// running stopwatch; scheduled alarms/reminders stay quiet so multi-day alerts don't clutter the bar.
 pub fn TimersState.menu_bar_title(st: TimersState, now_s: i64) -> str {
     let found = false
     let best_end: i64 = 0
     for it in st.items {
-        if it.run == TimerRun.Running && it.ends_s > now_s {
+        if it.run == TimerRun.Running && it.kind == TimerKind.Countdown && it.ends_s > now_s {
             if !found || it.ends_s < best_end {
                 found = true
                 best_end = it.ends_s
             }
         }
     }
-    if found { timer_format_clock(best_end - now_s) } else { "" }
+    if found { return timer_format_clock(best_end - now_s) }
+    for it in st.items {
+        if it.run == TimerRun.Running && it.kind == TimerKind.Stopwatch {
+            return timer_format_clock(timer_item_elapsed(it, now_s))
+        }
+    }
+    ""
 }
 
-/// The timer the Root strip shows: the soonest running one, else the first paused, else the first done.
+/// The item the Root strip shows: soonest running countdown, else first running stopwatch,
+/// else soonest running alarm/reminder, else first paused, else first done.
 pub fn TimersState.primary_index(st: TimersState) -> Option<u64> {
-    let best: Option<u64> = Option<u64>.None
-    let best_end: i64 = 0
+    let best_cd: Option<u64> = .None
+    let best_cd_end: i64 = 0
+    let first_sw: Option<u64> = .None
+    let best_al: Option<u64> = .None
+    let best_al_end: i64 = 0
     for i: u64 in 0..st.items.len() {
-        if st.items[i].run == TimerRun.Running {
-            if best is .None {
-                best = Option<u64>.Some(i)
-                best_end = st.items[i].ends_s
-            } else if st.items[i].ends_s < best_end {
-                best = Option<u64>.Some(i)
-                best_end = st.items[i].ends_s
+        if st.items[i].run != TimerRun.Running { continue }
+        match st.items[i].kind {
+            TimerKind.Countdown => if best_cd is .None || st.items[i].ends_s < best_cd_end {
+                best_cd = .Some(i)
+                best_cd_end = st.items[i].ends_s
+            }
+            TimerKind.Stopwatch => if first_sw is .None { first_sw = .Some(i) }
+            TimerKind.Alarm | TimerKind.Reminder => if best_al is .None || st.items[i].ends_s < best_al_end {
+                best_al = .Some(i)
+                best_al_end = st.items[i].ends_s
             }
         }
     }
-    if best is .Some { return best }
+    if best_cd is .Some { return best_cd }
+    if first_sw is .Some { return first_sw }
+    if best_al is .Some { return best_al }
     for i: u64 in 0..st.items.len() {
         if st.items[i].run == TimerRun.Paused { return Option<u64>.Some(i) }
     }
@@ -516,21 +563,22 @@ pub fn TimersState.primary_index(st: TimersState) -> Option<u64> {
     Option<u64>.None
 }
 
-/// Milliseconds until the next timer finishes, or all-ones when none is running so the loop sleeps.
+/// Milliseconds until the next countdown/alarm finishes, or all-ones when none is running.
 pub fn TimersState.soonest_due_ms(st: TimersState, now_s: i64) -> u64 {
     let best: u64 = 0xFFFF_FFFF_FFFF_FFFF
     for it in st.items {
-        if it.run == TimerRun.Running {
+        if it.run == TimerRun.Running && it.kind != TimerKind.Stopwatch {
             let left: i64 = it.ends_s - now_s
-            let ms: u64 = if left <= 0 { 0 } else { left.to_u64() * 1000 }
+            let ms: u64 = if left <= 0 { 0 } else if left > 1_000_000_000 { 0xFFFF_FFFF_FFFF_FFFF } else { left.to_u64() * 1000 }
             if ms < best { best = ms }
         }
     }
     best
 }
 
-/// Seconds a timer shows right now: a running one counts down from its end, a paused one holds.
+/// Seconds an item shows right now: elapsed for a stopwatch, remaining for countdowns and alarms.
 priv fn timer_item_left(it: TimerItem, now_s: i64) -> i64 {
+    if it.kind == TimerKind.Stopwatch { return timer_item_elapsed(it, now_s) }
     if it.run == TimerRun.Running {
         std.num.max(it.ends_s - now_s, 0)
     } else if it.run == TimerRun.Paused {
@@ -542,6 +590,7 @@ priv fn timer_item_left(it: TimerItem, now_s: i64) -> i64 {
 
 /// How far through its span a timer is, 0 .. 1, for the progress bar under its clock.
 priv fn timer_item_progress(it: TimerItem, now_s: i64) -> f32 {
+    if it.kind == TimerKind.Stopwatch { return 0.0 }
     if it.run == TimerRun.Done { return 1.0 }
     if it.total_s <= 0 { return 0.0 }
     let done: i64 = it.total_s - timer_item_left(it, now_s)
@@ -630,13 +679,18 @@ pub fn TimersState.encode_tsv(st: TimersState) -> str {
         let notif_word: str = if it.notified { "1" } else { "0" }
         buf.push_str("${it.id}\t")
         tsv_push_escaped(mut buf, it.label)
-        buf.push_str("\t${it.total_s}\t${it.started_s}\t${it.ends_s}\t${it.left_s}\t$run_word\t$notif_word\n")
+        buf.push_str("\t${it.total_s}\t${it.started_s}\t${it.ends_s}\t${it.left_s}\t$run_word\t$notif_word")
+        if it.kind != TimerKind.Countdown {
+            buf.push_str("\t${it.kind.code()}\t${stopwatch_encode_laps(it.laps)}")
+        }
+        buf.push_str("\n")
     }
     bytes_into_str(buf)
 }
 
-/// Parse `encode_tsv` output. A timer that ran out while Switchblade was closed comes back Done and already
-/// notified, so reopening the launcher never fires a burst of stale alerts.
+/// Parse `encode_tsv` output. A countdown that ran out while Switchblade was closed comes back Done and
+/// silent; missed alarms/reminders are also marked Done/notified and collected in `st.missed` for one
+/// combined startup notice. Stopwatches keep counting across restarts.
 pub fn TimersState.decode_tsv(raw: str, now_s: i64) -> TimersState {
     let st = TimersState.new()
     let max_id: u32 = 0
@@ -660,30 +714,26 @@ pub fn TimersState.decode_tsv(raw: str, now_s: i64) -> TimersState {
         let saved_left: i64 = timer_field_i64(fields[5])
         let run_code: i64 = timer_field_i64(fields[6])
         let saved_notified: bool = timer_field_i64(fields[7]) != 0
+        let kind: TimerKind = if fields.len() >= 9 { timer_kind_from_code(fields[8]) } else { TimerKind.Countdown }
+        let laps: Vec<i64> = if kind == TimerKind.Stopwatch && fields.len() >= 10 { stopwatch_decode_laps(fields[9]) } else { [] }
+        let name = if label.len() > 0 { label } else { kind.default_label() }
         let run: TimerRun = if run_code == 0 { TimerRun.Running } else if run_code == 1 { TimerRun.Paused } else { TimerRun.Done }
-        let stale: bool = run == TimerRun.Running && now_s >= ends
-        let final_run: TimerRun = if stale { TimerRun.Done } else { run }
-        let run_left: i64 = ends - now_s
-        let left = if stale {
-            0
-        } else if final_run == TimerRun.Running {
-            std.num.max(run_left, 0)
+        if kind == TimerKind.Stopwatch {
+            let sw_run = if run == TimerRun.Running { TimerRun.Running } else { TimerRun.Paused }
+            st.items.push(TimerItem { id, label: name, total_s: 0, started_s: started, ends_s: 0, left_s: std.num.max(saved_left, 0), run: sw_run, notified: false, kind, laps })
         } else {
-            std.num.max(saved_left, 0)
+            let stale: bool = run == TimerRun.Running && now_s >= ends
+            if stale && !saved_notified && kind.is_scheduled() {
+                st.missed.push(TimerMissed { kind, label: name.clone(), ends_s: ends })
+            }
+            let final_run: TimerRun = if stale { TimerRun.Done } else { run }
+            let left = if stale { 0 } else if final_run == TimerRun.Running { std.num.max(ends - now_s, 0) } else { std.num.max(saved_left, 0) }
+            st.items.push(TimerItem { id, label: name, total_s: if total < 1 { 1 } else { total }, started_s: started, ends_s: ends, left_s: left, run: final_run, notified: if stale { true } else { saved_notified }, kind })
         }
-        st.items.push(TimerItem {
-            id,
-            label: if label.len() > 0 { label } else { "Timer" },
-            total_s: if total < 1 { 1 } else { total },
-            started_s: started,
-            ends_s: ends,
-            left_s: left,
-            run: final_run,
-            notified: if stale { true } else { saved_notified },
-        })
         if id > max_id { max_id = id }
     }
     st.next_id = max_id + 1
     if st.items.len() > 0 && st.selected >= st.items.len() { st.selected = st.items.len() - 1 }
+    st.last_timer = st.selected
     st
 }

@@ -458,9 +458,8 @@ uint64_t switchblade_mac_reassert_panel_key(uint64_t host) {
     }
 }
 
-uint64_t switchblade_mac_import_review(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ready, uint64_t skipped, uint64_t expanding) {
-    return launcher_import_review(host, text, len, ready, skipped, expanding);
-}
+uint64_t switchblade_mac_import_review(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ready, uint64_t skipped, uint64_t expanding) { return launcher_import_review(host, text, len, ready, skipped, expanding); }
+int64_t switchblade_mac_import_password(uint64_t host, uint64_t retry, uint8_t *buf, uint64_t cap) { return launcher_import_password(host, retry, buf, cap); }
 int64_t switchblade_mac_pick_import(uint64_t host, uint8_t *buf, uint64_t cap) {
     if (host == 0) return 0;
     SwitchbladeDesktop *d = desktop_for(host);

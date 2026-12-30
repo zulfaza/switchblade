@@ -40,6 +40,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "frame_pacing_win.h"
 
 // Exact IID_IDXGIFactory6 from Windows SDK dxgi1_6.h (older Windows 10 SDKs such as
 // 10.0.19041.0 may not export it from dxguid.lib).
@@ -50,6 +51,7 @@ static const GUID UI_IID_IDXGIFactory6 = {
 #define RING_COUNT            3u
 #define SWAPCHAIN_BUFFERS     3u
 #define SWAPCHAIN_MAX_LATENCY 1u
+_Static_assert(SWAPCHAIN_MAX_LATENCY == 1u, "ui_fl_drain_surplus assumes MaxFrameLatency == 1");
 #define FRAME_LATENCY_WAIT_MS  100u
 #define FENCE_WAIT_TIMEOUT_MS  5000u
 #define MAX_QUADS          4096u
@@ -1042,9 +1044,10 @@ struct UiGpu {
     ID3D12Resource             *readback_buf;
     uint64_t                    readback_cap;
     IDXGISwapChain3            *swapchain;
-    HANDLE                      frame_waitable;
+    UiFrameLatency              frame_latency;
     bool                        swapchain_waitable;
-    bool                        frame_latency_ready;
+    bool                        trace_present;
+    UiWinFrameStats             last_stats;
     ID3D12Resource             *sc_bufs[SWAPCHAIN_BUFFERS];
 
     // CPU staging buffers + DirectWrite text engine.
@@ -1572,12 +1575,8 @@ static void drop_targets(UiGpu *g) {
 
 static void release_swapchain(UiGpu *g) {
     if (!g) return;
-    if (g->frame_waitable) {
-        CloseHandle(g->frame_waitable);
-        g->frame_waitable = NULL;
-    }
+    ui_fl_close(&g->frame_latency);
     g->swapchain_waitable = false;
-    g->frame_latency_ready = false;
     COM_RELEASE(g->swapchain);
 }
 
@@ -1599,14 +1598,14 @@ static HRESULT create_swapchain_with_flags(
     return E_FAIL;
 }
 
-// Consumes one token from the DXGI frame-latency semaphore before starting an onscreen frame so
-// waiting for VSync sleeps in the kernel instead of spin-waiting inside IDXGISwapChain3::Present.
-// Bounded timeout ensures occluded, minimized, or unbound composition swapchains cannot hang.
-static void wait_frame_latency(UiGpu *g, DWORD timeout_ms) {
-    if (!g || !g->frame_waitable || g->frame_latency_ready) return;
-    if (WaitForSingleObject(g->frame_waitable, timeout_ms) == WAIT_OBJECT_0) {
-        g->frame_latency_ready = true;
-    }
+static void log_frame_latency_recovery(const UiGpu *g, uint32_t drained) {
+    fprintf(
+        stderr,
+        "ui d3d12: frame-latency wait recovered (drained=%u, total_drained=%llu, skipped=%llu)\n",
+        (unsigned int)drained,
+        (unsigned long long)g->frame_latency.surplus_drained,
+        (unsigned long long)g->frame_latency.stalled_skips
+    );
 }
 
 static bool configure_targets(UiGpu *g) {
@@ -1688,14 +1687,11 @@ static bool configure_targets(UiGpu *g) {
         // Record the creation flag even if querying the handle fails: DXGI requires ResizeBuffers
         // to pass the exact same DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT bit.
         g->swapchain_waitable = waitable;
-        g->frame_latency_ready = false;
+        ui_fl_close(&g->frame_latency);
         if (waitable) {
             HRESULT lhr = IDXGISwapChain3_SetMaximumFrameLatency(g->swapchain, SWAPCHAIN_MAX_LATENCY);
             if (SUCCEEDED(lhr)) {
-                HANDLE fh = IDXGISwapChain3_GetFrameLatencyWaitableObject(g->swapchain);
-                if (fh != NULL && fh != INVALID_HANDLE_VALUE) {
-                    g->frame_waitable = fh;
-                }
+                ui_fl_bind(&g->frame_latency, IDXGISwapChain3_GetFrameLatencyWaitableObject(g->swapchain));
             }
         }
         g->swapchain_gen++;
@@ -2587,6 +2583,7 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     InitializeConditionVariable(&g->shader_cv);
     if (surf) g->surf = *surf;
     if (env_is_one("BLOOD_UI_FORCE_WARP")) g->surf.prefer_warp = true;
+    g->trace_present = env_is_one("BLOOD_UI_TRACE_PRESENT");
     ui_gpu_refresh_cleartype();
     g->headless = (!surf || surf->kind == UI_WIN_SURFACE_HEADLESS);
     g->theme_light = g->surf.theme_light;
@@ -2649,7 +2646,7 @@ void ui_gpu_destroy(UiGpu *g) {
         for (uint32_t i = 0u; i < MAX_IMAGES; i++) free(g->images[i].shadow);
         shader_blobs_release(&g->override_blobs);
         free(g->retired_res);
-        if (g->frame_waitable) CloseHandle(g->frame_waitable);
+        ui_fl_close(&g->frame_latency);
     }
     if (g->fence_ev) {
         CloseHandle(g->fence_ev);
@@ -4262,12 +4259,12 @@ uint64_t ui_gpu_render(
     uint32_t ic_prefix = g->icon_run_prefix;
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
-    if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
-    bool theme_light = g->theme_light;
+    uint64_t t_enter = now_us();
     bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
-    if (!use_offscreen) {
-        wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);
-    }
+    if (!use_offscreen || g->headless) g->last_stats.valid = false;
+    if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
+    uint64_t t_shape0 = now_us();
+    bool theme_light = g->theme_light;
     UiLastFrame *lf = &g->last_frame;
     lf->valid = false;
     lf->theme_light = theme_light;
@@ -4469,14 +4466,38 @@ uint64_t ui_gpu_render(
     }
     g->prev_clip_count = cn;
 
-    // 7. Acquire ring slot (wait for GPU to finish with this slot's previous submission).
-    uint64_t t0 = now_us();
+    // 7. Acquire frame-latency token (after CPU partitioning/shaping so CPU work overlaps the
+    // in-flight VSync; input was already sampled before ui_gpu_render), then acquire ring slot.
+    uint64_t t_shape1 = now_us();
+    uint64_t shape_us = t_shape1 > t_shape0 ? (t_shape1 - t_shape0) : 0uLL;
+    UiFrameWaitResult wait_rc = UI_FRAME_WAIT_NONE;
+    uint64_t wait_us = 0uLL;
+    uint64_t t_fence0 = t_shape1;
+    if (!use_offscreen) {
+        bool was_stalled = g->frame_latency.stalled;
+        uint32_t drained_now = 0u;
+        wait_rc = ui_fl_acquire(&g->frame_latency, FRAME_LATENCY_WAIT_MS, &drained_now);
+        t_fence0 = now_us();
+        wait_us = t_fence0 > t_shape1 ? (t_fence0 - t_shape1) : 0uLL;
+        if (wait_rc == UI_FRAME_WAIT_TIMEOUT) {
+            fprintf(
+                stderr,
+                "ui d3d12: frame-latency wait timed out (%llu us, timeouts=%llu); probing non-blocking until signaled\n",
+                (unsigned long long)wait_us,
+                (unsigned long long)g->frame_latency.timeouts
+            );
+        } else if (was_stalled && !g->frame_latency.stalled) {
+            log_frame_latency_recovery(g, drained_now);
+        }
+    }
     uint32_t ri = g->ring_ix;
     if (!wait_fence_value(g, g->ring_fence[ri])) {
         g->device_lost = true;
         note_recover_failed(g);
         return 0uLL;
     }
+    uint64_t t_fence1 = now_us();
+    uint64_t fence_us = t_fence1 > t_fence0 ? (t_fence1 - t_fence0) : 0uLL;
     // Slot ri is now GPU-idle: retire any override PSO refs held by its previous submission.
     release_ring_psos(g, ri);
     reap_retired(g);
@@ -4823,17 +4844,20 @@ uint64_t ui_gpu_render(
         g->ring_psos[ri][i] = psos.owned[i] ? psos.pso[i] : NULL;
     }
 
+    uint64_t t_exec = now_us();
+    uint64_t record_us = t_exec > t_fence1 ? (t_exec - t_fence1) : 0uLL;
+    uint64_t present_us = 0uLL;
+    HRESULT phr = S_OK;
     if (!use_offscreen && g->swapchain) {
-        HRESULT phr = IDXGISwapChain3_Present(g->swapchain, 1u, 0u);
+        phr = IDXGISwapChain3_Present(g->swapchain, 1u, 0u);
+        uint64_t t_pres1 = now_us();
+        present_us = t_pres1 > t_exec ? (t_pres1 - t_exec) : 0uLL;
+        ui_fl_after_present(&g->frame_latency, phr);
         if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
-            g->frame_latency_ready = false;
             g->device_lost = true;
             g->target_fresh = false;
             note_recover_failed(g);
             return 0uLL;
-        }
-        if (SUCCEEDED(phr)) {
-            g->frame_latency_ready = false;
         }
     }
 
@@ -4892,7 +4916,34 @@ uint64_t ui_gpu_render(
             g->healthy_presents = 0u;
         }
     }
-    return t1 > t0 ? (t1 - t0) : 1uLL;
+    uint64_t total_us = t1 > t_enter ? (t1 - t_enter) : 1uLL;
+    if (!use_offscreen || g->headless) {
+        g->last_stats = (UiWinFrameStats){
+            .valid = true,
+            .warp = g->shared && g->shared->is_warp,
+            .has_in_flight = false,
+            .wait_result = wait_rc,
+            .unwaited = g->frame_latency.unwaited,
+            .in_flight = 0u,
+            .present_hr = (uint32_t)phr,
+            .total_us = total_us,
+            .shape_us = shape_us,
+            .wait_us = wait_us,
+            .fence_us = fence_us,
+            .record_us = record_us,
+            .present_us = present_us,
+            .timeouts = g->frame_latency.timeouts,
+            .stalled_skips = g->frame_latency.stalled_skips,
+            .surplus_drained = g->frame_latency.surplus_drained,
+        };
+        if (g->trace_present && !use_offscreen) {
+            char line[256];
+            if (ui_gpu_format_present_diag(g, line, sizeof(line)) > 0uLL) {
+                fprintf(stderr, "ui d3d12: present %s\n", line);
+            }
+        }
+    }
+    return total_us;
 }
 
 // -----------------------------------------------------------------------------
@@ -5480,15 +5531,43 @@ void   *ui_gpu_swapchain(UiGpu *g) { return g ? (void *)g->swapchain : NULL; }
 uint64_t ui_gpu_swapchain_gen(const UiGpu *g) { return g ? g->swapchain_gen : 0uLL; }
 
 void *ui_gpu_frame_latency_handle(const UiGpu *g) {
-    if (!g || g->device_lost || !g->swapchain_waitable || !g->frame_waitable || g->frame_latency_ready) {
+    if (!g || g->device_lost || !g->swapchain_waitable || !g->frame_latency.handle || g->frame_latency.ready) {
         return NULL;
     }
-    return (void *)g->frame_waitable;
+    return (void *)g->frame_latency.handle;
 }
 
 void ui_gpu_note_frame_latency_ready(UiGpu *g) {
-    if (!g || g->device_lost || !g->frame_waitable) return;
-    g->frame_latency_ready = true;
+    if (!g || g->device_lost || !g->frame_latency.handle) return;
+    bool was_stalled = g->frame_latency.stalled;
+    uint32_t drained = ui_fl_note_ready(&g->frame_latency);
+    if (was_stalled) log_frame_latency_recovery(g, drained);
+}
+
+bool ui_gpu_try_acquire_frame_latency(UiGpu *g) {
+    if (!g || g->device_lost || !g->swapchain_waitable) return false;
+    bool was_stalled = g->frame_latency.stalled;
+    uint32_t drained = 0u;
+    if (!ui_fl_try_acquire(&g->frame_latency, &drained)) return false;
+    if (was_stalled) log_frame_latency_recovery(g, drained);
+    return true;
+}
+
+uint64_t ui_gpu_format_present_diag(const UiGpu *g, char *buf, size_t cap) {
+    if (!g || !g->last_stats.valid || !buf || cap == 0u) return 0uLL;
+    UiWinFrameStats st = g->last_stats;
+    if (g->swapchain && !g->device_lost) {
+        UINT lpc = 0u;
+        DXGI_FRAME_STATISTICS fs;
+        memset(&fs, 0, sizeof(fs));
+        if (SUCCEEDED(IDXGISwapChain3_GetLastPresentCount(g->swapchain, &lpc)) &&
+            SUCCEEDED(IDXGISwapChain3_GetFrameStatistics(g->swapchain, &fs)) &&
+            lpc >= fs.PresentCount) {
+            st.has_in_flight = true;
+            st.in_flight = (uint32_t)(lpc - fs.PresentCount);
+        }
+    }
+    return ui_win_format_frame_stats(&st, buf, cap);
 }
 bool    ui_gpu_is_warp(const UiGpu *g) { return g && g->shared && g->shared->is_warp; }
 uint64_t ui_gpu_device_removed_count(const UiGpu *g) { return g ? g->device_removed_count : 0uLL; }

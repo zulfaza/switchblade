@@ -348,6 +348,51 @@ static inline const G2BrowserSpec *g2_topmost_browser_spec(pid_t *out_pid) {
     return found;
 }
 
+// Case-insensitive match against known password-manager app identifiers.
+// Keep aligned with default_clip_ignored_apps_for() in src/clipboard/clip_policy.blood
+// and os_lin_sel_is_password_manager() in libs/gui2/linux/os_linux_selection.h.
+static inline bool g2_is_password_manager_app_id(NSString *bid) {
+    if (!bid || bid.length == 0) return false;
+    static NSString *const kExact[] = {
+        @"com.1password",
+        @"com.agilebits",
+        @"com.bitwarden",
+        @"com.apple.Passwords",
+        @"com.apple.keychainaccess",
+        @"org.keepassxc",
+        @"org.keepassxc.keepassxc",
+        @"pw.buttercup.desktop",
+    };
+    static NSString *const kPrefix[] = {
+        @"com.1password.",
+        @"com.agilebits.",
+        @"com.bitwarden.",
+        @"org.keepassxc.",
+        @"anomaly.deadbolt",
+        @"ly.anoma.deadbolt",
+        @"com.anomaly.deadbolt",
+        @"com.kitlangton.deadbolt",
+        @"me.proton.pass",
+        @"in.sinew.Enpass",
+        @"com.dashlane.",
+        @"com.lastpass.",
+        @"com.keepersecurity.",
+        @"com.nordpass.",
+        @"com.nordsec.nordpass",
+        @"com.SiberSystems.RoboForm",
+        @"pw.buttercup.",
+    };
+    for (size_t i = 0; i < sizeof(kExact) / sizeof(kExact[0]); i++) {
+        if ([bid caseInsensitiveCompare:kExact[i]] == NSOrderedSame) return true;
+    }
+    for (size_t i = 0; i < sizeof(kPrefix) / sizeof(kPrefix[0]); i++) {
+        if ([bid rangeOfString:kPrefix[i] options:NSCaseInsensitiveSearch | NSAnchoredSearch].location == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static inline bool g2_pasteboard_type_blocks_paste(NSPasteboardType t) {
     return [t isEqualToString:@"org.nspasteboard.ConcealedType"] ||
            [t isEqualToString:@"org.nspasteboard.RestoredType"] ||
