@@ -4,12 +4,45 @@ namespace switchblade
 
 /// Maximum keyword length (UTF-16 code units) accepted by native auto-expansion.
 priv const SNIPPET_MAX_KEYWORD_UTF16: u64 = 32
+/// Longest template that native auto-expansion accepts: `SNIP_MAX_TEMPLATE_UTF8` in the native hosts.
+priv const SNIPPET_MAX_TEMPLATE_UTF8: u64 = 16_384
 priv const SNIPPETS_TSV_HEADER: str = "SWITCHBLADE_SNIPPETS_V1"
 priv const SNIPPET_DEFAULT_SYMBOL: str = "text.quote"
 
 @derive(Eq, Copy)
 pub struct SnippetId {
     pub raw: u32
+}
+
+/// How a snippet pastes: its text as written, or its Markdown as rich text with a plain fallback.
+@derive(Eq, Copy)
+pub enum SnippetOutput {
+    Plain,
+    Markdown,
+}
+
+pub fn SnippetOutput.slug(o: SnippetOutput) -> str {
+    match o { SnippetOutput.Plain => "plain", SnippetOutput.Markdown => "markdown" }
+}
+
+pub fn SnippetOutput.parse(slug: str) -> Option<SnippetOutput> {
+    match slug { "plain" => .Some(SnippetOutput.Plain), "markdown" => .Some(SnippetOutput.Markdown), _ => .None }
+}
+
+/// Only macOS pastes rich text; elsewhere a Markdown snippet pastes its text as written.
+priv fn snippet_output_on(platform: Platform, output: SnippetOutput) -> SnippetOutput {
+    if platform.is_macos() { output } else { SnippetOutput.Plain }
+}
+
+/// What a snippet carries beside its text. Defaults write nothing to `snippets.tsv`.
+@derive(Eq)
+pub struct SnippetMeta {
+    pub tags: Vec<str> = []
+    /// A disabled snippet does not expand and stays out of Root.
+    pub enabled: bool = true
+    /// Pinned snippets lead the Snippets view.
+    pub pinned: bool = false
+    pub output: SnippetOutput = SnippetOutput.Plain
 }
 
 @derive(Eq)
@@ -22,6 +55,7 @@ pub struct Snippet {
     pub ws_mask: u64
     pub symbol: str
     pub content: str
+    pub meta: SnippetMeta = SnippetMeta {}
     /// Disambiguates exact-duplicate keywordless rows (same name and content) in `snippet_key`.
     pub dup_seq: u32 = 0
 }
@@ -38,6 +72,7 @@ pub struct SnippetStore {
 priv const SNIPPET_SAMPLE_UUID: str = "00000000-0000-4000-8000-000000000000"
 
 /// Previews show a fixed sample; a real expansion brings one fresh value per `{uuid}`.
+@derive(Eq)
 pub enum SnippetUuids {
     Sample,
     Fresh { values: Vec<str> },
@@ -45,6 +80,7 @@ pub enum SnippetUuids {
 
 /// What a placeholder expands to: the local clock (`now_s` shifted by `tz_offset_s`), the clipboard
 /// text, the texts copied before it (newest first), and the text selected in the frontmost app.
+@derive(Eq)
 pub struct SnippetExpandContext {
     pub now_s: i64
     pub tz_offset_s: i64
@@ -52,6 +88,7 @@ pub struct SnippetExpandContext {
     pub earlier_clips: Vec<str> = []
     pub selection: str = ""
     pub uuids: SnippetUuids = SnippetUuids.Sample
+    pub output: SnippetOutput = SnippetOutput.Plain
 }
 
 pub fn SnippetStore.new() -> SnippetStore {
@@ -71,7 +108,8 @@ pub fn SnippetStore.demo() -> SnippetStore {
 }
 
 /// Append a snippet and return its id; an empty symbol falls back to `text.quote`.
-pub struct SnippetInput { pub keyword: str, pub name: str, pub symbol: str, pub content: str }
+@derive(Eq)
+pub struct SnippetInput { pub keyword: str, pub name: str, pub symbol: str, pub content: str, pub meta: SnippetMeta = SnippetMeta {} }
 
 /// Smallest unused `dup_seq` for a keywordless snippet among `items` (ignoring `item.id`).
 priv fn snippet_next_dup_seq(items: Vec<Snippet>, item: Snippet) -> u32 {
@@ -108,6 +146,7 @@ priv fn snippet_record(id: SnippetId, input: SnippetInput) -> Snippet {
         name: nm,
         symbol: if sym_t.len() > 0 { sym_t.clone() } else { SNIPPET_DEFAULT_SYMBOL },
         content: input.content.clone(),
+        meta: input.meta.clone(),
     }
 }
 
@@ -145,22 +184,23 @@ priv fn snippet_view_score(s: Snippet, q_low: str, terms: Vec<str>) -> i64 {
     }
 }
 
-/// Indices into `st.items` that match `query`, best first; every snippet in order for a blank query.
+/// Indices into `st.items` that match `query`, best first and disabled snippets last; every snippet
+/// in order for a blank query. Each `#tag` word must match a tag of the snippet by prefix.
 pub fn SnippetStore.filter(st: SnippetStore, query: str) -> Vec<u64> {
-    let q_low = std.text.lower(std.text.trim(query))
-    if q_low.len() == 0 {
-        [i for i: u64 in 0..st.items.len()]
-    } else {
-        let terms = split_query_terms(q_low)
-        let scored: Vec<(u64, i64)> = []
-        for i: u64 in 0..st.items.len() {
-            let sc = snippet_view_score(st.items[i], q_low, terms)
-            if sc > 0 {
-                scored.insert_top_k(move (i, sc), st.items.len(), |a: (u64, i64), b: (u64, i64)| -> bool { a.1 > b.1 })
-            }
+    let q = snippet_split_query(st, query)
+    let tagged = [i for i: u64 in 0..st.items.len() if snippet_has_tags(st.items[i], q.tags)]
+    if q.text.len() == 0 { return tagged }
+    let terms = split_query_terms(q.text)
+    let scored: Vec<(u64, i64)> = []
+    for i in tagged {
+        let sc = snippet_view_score(st.items[i], q.text, terms)
+        if sc > 0 {
+            scored.insert_top_k(move (i, sc), tagged.len(), |a: (u64, i64), b: (u64, i64)| -> bool { a.1 > b.1 })
         }
-        [pair.0 for pair in scored]
     }
+    let out = [pair.0 for pair in scored if st.items[pair.0].meta.enabled]
+    for pair in scored { if !st.items[pair.0].meta.enabled { out.push(pair.0) } }
+    out
 }
 
 /// The usage, pin and hotkey key of a snippet: its lowercased keyword, or a stable `snip:#<hex>`
@@ -181,13 +221,18 @@ pub fn SnippetStore.encode_tsv(st: SnippetStore) -> str {
     buf.push_str(SNIPPETS_TSV_HEADER)
     buf.push_byte(10)
     for s in st.items {
-        snippet_push_record(mut buf, s)
+        snippet_push_record(mut buf, s, "\n")
         buf.push_byte('\n')
     }
     bytes_into_str(buf)
 }
 
-priv fn snippet_push_record(mut buf: std.bytes.Bytes, s: Snippet) {
+/// The record, after its `#@` line when `s.meta` is not the default. `eol` ends that line only.
+priv fn snippet_push_record(mut buf: std.bytes.Bytes, s: Snippet, eol: str) {
+    if s.meta != (SnippetMeta {}) {
+        snippet_push_meta(mut buf, s)
+        buf.push_str(eol)
+    }
     tsv_push_escaped(mut buf, s.keyword)
     buf.push_byte('\t')
     tsv_push_escaped(mut buf, s.name)
@@ -219,14 +264,14 @@ priv fn snippet_auto_expand_enabled(platform: Platform, overrides: OverrideStore
 
 /// Encode active auto-expanding snippets as `keyword\ttemplate\n` TSV for the mac and Windows hosts
 /// (nested snippets inlined, `\\`, `\t`, `\n`, `\r` escaped, empty templates and keywords shorter than
-/// 2 bytes skipped).
-priv fn snippet_encode_expander_tsv(store: SnippetStore) -> str {
+/// 2 bytes skipped, as are disabled snippets). Only macOS can ask for the arguments of a typed snippet.
+priv fn snippet_encode_expander_tsv(store: SnippetStore, platform: Platform) -> str {
     let buf = std.bytes.Bytes.with_capacity(store.items.len() * 64)
     for s in store.items {
         let kw = std.text.trim(s.keyword)
-        if kw.len() < 2 || s.content.len() == 0 { continue }
+        if !s.meta.enabled || kw.len() < 2 || s.content.len() == 0 { continue }
         let template = SnippetStore.template(store, s)
-        if tpl_has_args(template) { continue }
+        if tpl_has_args(template) && !platform.is_macos() { continue }
         tsv_push_escaped(mut buf, kw)
         buf.push_byte('\t')
         tsv_push_escaped(mut buf, template)
@@ -235,28 +280,39 @@ priv fn snippet_encode_expander_tsv(store: SnippetStore) -> str {
     bytes_into_str(buf)
 }
 
-/// Parse a native auto-expand candidate (`<keyword_len>\n<template>`) and expand it through the shared
-/// placeholder grammar. None when the header is malformed or the template is empty.
-priv fn snippet_pending_expand(payload: str, ctx: SnippetExpandContext) -> Option<SnippetExpanded> {
-    let nl = (try std.text.find(payload, "\n")).ok() ?? return Option<SnippetExpanded>.None
-    if nl == 0 || nl > 2 || nl + 1 >= payload.len() { return Option<SnippetExpanded>.None }
-    let kw_len = std.num.parse_u64(payload[0..nl]) ?? return Option<SnippetExpanded>.None
-    if kw_len < 2 || kw_len > SNIPPET_MAX_KEYWORD_UTF16 { return Option<SnippetExpanded>.None }
-    let tpl = payload[nl + 1..payload.len()].clone()
-    if tpl_has_args(tpl) { return Option<SnippetExpanded>.None }
-    Option<SnippetExpanded>.Some(snippet_expand_with_cursor(tpl, ctx))
+/// A native auto-expand candidate, `<keyword>\n<template>`.
+priv struct SnippetTyped {
+    keyword: str
+    template: str
+}
+
+priv fn snippet_parse_typed(payload: str) -> Option<SnippetTyped> {
+    let pair = (try std.text.split_once(payload, "\n")).ok() ?? return .None
+    if pair.before.len() == 0 || pair.after.len() == 0 { return .None }
+    .Some(SnippetTyped { keyword: pair.before.clone(), template: pair.after.clone() })
+}
+
+/// Expand a typed candidate through the shared placeholder grammar. None when it asks for arguments.
+priv fn snippet_pending_expand(typed: SnippetTyped, ctx: SnippetExpandContext) -> Option<SnippetExpanded> {
+    if tpl_has_args(typed.template) { return .None }
+    .Some(snippet_expand_with_cursor(typed.template, ctx))
 }
 
 /// Parse `encode_tsv` output. The header, blank and `#` lines are skipped, a line without a name is
-/// dropped, and raw tabs a hand edit left in the content are kept as tabs.
+/// dropped, and raw tabs a hand edit left in the content are kept as tabs. A `#@` line applies to the
+/// record right under it when it names that record.
 pub fn SnippetStore.decode_tsv(raw: str) -> SnippetStore {
     let st = SnippetStore { source: .Some(raw.clone()) }
-    for line in std.text.split(raw, "\n") {
-        if snippet_parse_record(strip_cr(line), st.next_id) is .Some(item) {
+    let above: Option<SnippetMetaLine> = .None
+    for part in std.text.split(raw, "\n") {
+        let line = strip_cr(part)
+        if snippet_parse_record(line, st.next_id) is .Some(item) {
+            if above is .Some(m) && m.subject == snippet_meta_subject(item) { item.meta = m.meta.clone() }
             item.dup_seq = snippet_next_dup_seq(st.items, item)
             st.items.push(item)
             st.next_id = st.next_id + 1
         }
+        above = snippet_parse_meta(line)
     }
     st
 }
@@ -298,7 +354,7 @@ pub fn SnippetStore.changed_tsv(st: SnippetStore, change: SnippetChange) -> Opti
                 buf.push_str(raw)
                 if !raw.ends_with("\n") { buf.push_str(eol) }
             }
-            snippet_push_record(mut buf, st.items[st.items.len() - 1])
+            snippet_push_record(mut buf, st.items[st.items.len() - 1], eol)
             buf.push_str(eol)
             return .Some(bytes_into_str(buf))
         }
@@ -307,20 +363,26 @@ pub fn SnippetStore.changed_tsv(st: SnippetStore, change: SnippetChange) -> Opti
     }
     let offset: u64 = 0
     let row: u64 = 0
+    let above: Option<(u64, SnippetMetaLine)> = .None
     for part in std.text.split(raw, "\n") {
         let line = strip_cr(part)
         let next = std.num.min(raw.len(), offset + part.len() + 1)
-        if snippet_parse_record(line, 0) is Option.Some {
+        if snippet_parse_record(line, 0) is .Some(item) {
             if row == target {
-                buf.push_str(raw[0..offset])
+                let start = if above is .Some((at, m)) && m.subject == snippet_meta_subject(item) { at } else { offset }
+                buf.push_str(raw[0..start])
                 if change is SnippetChange.Replace { .. } {
-                    snippet_push_record(mut buf, st.items[target])
+                    snippet_push_record(mut buf, st.items[target], if raw.contains("\r\n") { "\r\n" } else { "\n" })
                     buf.push_str(raw[(offset + line.len())..next])
                 }
                 buf.push_str(raw[next..raw.len()])
                 return .Some(bytes_into_str(buf))
             }
             row = row + 1
+        }
+        above = match snippet_parse_meta(line) {
+            .Some(m) => .Some((offset, m))
+            .None => .None
         }
         offset = next
     }
@@ -415,7 +477,7 @@ priv fn rank_root_snippets(mut ranked: Vec<DisplayRow>, snippets: Vec<Snippet>, 
     let hits: u64 = 0
     for s in snippets {
         let uk = snippet_key(s)
-        if OverrideStore.is_hidden(overrides, uk) { continue }
+        if !s.meta.enabled || OverrideStore.is_hidden(overrides, uk) { continue }
         let alias_tier = OverrideStore.alias_match_tier(overrides, uk, q_low)
         let has_kw = s.keyword_lower.len() > 0
         let exact = has_kw && q_low == s.keyword_lower
@@ -437,7 +499,7 @@ priv fn rank_root_snippets(mut ranked: Vec<DisplayRow>, snippets: Vec<Snippet>, 
                 kw_tier: if exact { 2 } else if prefix { 1 } else { 0 },
             }
             if res_rank_candidate(ranked, usage, uk, q_low, cand, ctx) is .Some(rc) {
-                res_insert_ranked(mut ranked, row_from_snippet(s, OverrideStore.is_pinned(overrides, uk), rc), ctx.limit)
+                res_insert_ranked(mut ranked, DisplayRow { snippet_enter: overrides.snippet_enter_action, ..row_from_snippet(s, OverrideStore.is_pinned(overrides, uk), rc) }, ctx.limit)
             }
             hits = hits + 1
         }
@@ -448,8 +510,9 @@ priv fn rank_root_snippets(mut ranked: Vec<DisplayRow>, snippets: Vec<Snippet>, 
 /// Pinned and recently used snippets for the blank Root list.
 priv fn suggest_root_snippets(mut out: Vec<DisplayRow>, snippets: Vec<Snippet>, usage: UsageStore, overrides: OverrideStore, ctx: RootQueryContext) {
     for s in snippets {
+        if !s.meta.enabled { continue }
         if res_suggestion_receipt(out, usage, overrides, snippet_key(s), ctx) is .Some(rc) {
-            res_insert_ranked(mut out, row_from_snippet(s, rc.stratum == 6, rc), ctx.limit)
+            res_insert_ranked(mut out, DisplayRow { snippet_enter: overrides.snippet_enter_action, ..row_from_snippet(s, rc.stratum == 6, rc) }, ctx.limit)
         }
     }
 }

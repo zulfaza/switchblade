@@ -33,7 +33,7 @@ uint64_t switchblade_mac_clipboard_read_rich(uint64_t host, uint64_t fmt, uint8_
     }
 }
 
-static bool clip_rich_write_item(NSPasteboard *pb, NSString *text, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len) {
+bool clip_rich_write_item(NSPasteboard *pb, NSString *text, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len) {
     NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
     if (![item setString:text forType:NSPasteboardTypeString]) return false;
     if (rtf && rtf_len > 0) [item setData:[NSData dataWithBytes:rtf length:(NSUInteger)rtf_len] forType:NSPasteboardTypeRTF];
@@ -55,7 +55,7 @@ uint64_t switchblade_mac_write_clipboard_rich(uint64_t host, const uint8_t *text
     }
 }
 
-uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len) {
+uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, uint64_t text_len, const uint8_t *rtf, uint64_t rtf_len, const uint8_t *html, uint64_t html_len, uint64_t cursor_back) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || !text || text_len == 0 || d->headless) return 0;
     @autoreleasepool {
@@ -63,7 +63,7 @@ uint64_t switchblade_mac_ax_paste_back_rich(uint64_t host, const uint8_t *text, 
         if (!str || str.length == 0) return 0;
         NSData *rtf_data = (rtf && rtf_len > 0) ? [NSData dataWithBytes:rtf length:(NSUInteger)rtf_len] : nil;
         NSData *html_data = (html && html_len > 0) ? [NSData dataWithBytes:html length:(NSUInteger)html_len] : nil;
-        return desktop_run_paste_back_tx(host, d, true, 0uLL, ^bool(NSPasteboard *pb) {
+        return desktop_run_paste_back_tx(host, d, true, cursor_back, ^bool(NSPasteboard *pb) {
             return clip_rich_write_item(pb, str, rtf_data.bytes, (uint64_t)rtf_data.length, html_data.bytes, (uint64_t)html_data.length);
         });
     }

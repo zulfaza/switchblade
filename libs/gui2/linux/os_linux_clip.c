@@ -664,9 +664,9 @@ uint64_t switchblade_mac_write_clipboard_rich(uint64_t h, const uint8_t *t, uint
     return switchblade_mac_write_clipboard(h, t, tl);
 }
 
-uint64_t switchblade_mac_ax_paste_back_rich(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *r, uint64_t rl, const uint8_t *m, uint64_t ml) {
+uint64_t switchblade_mac_ax_paste_back_rich(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *r, uint64_t rl, const uint8_t *m, uint64_t ml, uint64_t cursor_back) {
     (void)r; (void)rl; (void)m; (void)ml;
-    return switchblade_mac_ax_paste_back(h, t, tl, 0uLL);
+    return switchblade_mac_ax_paste_back(h, t, tl, cursor_back);
 }
 
 uint64_t switchblade_mac_ax_paste_back_secret(uint64_t h, const uint8_t *b, uint64_t l) {
@@ -676,3 +676,11 @@ uint64_t switchblade_mac_ax_paste_back_secret(uint64_t h, const uint8_t *b, uint
     if (tool == PASTE_TOOL_NONE || !linux_write_clipboard_secret(b, l, &writer_pid)) return 0;
     return spawn_delayed_ctrl_v(h, tool, 0uLL, writer_pid);
 }
+
+uint64_t switchblade_mac_snippets_sync(uint64_t h, const uint8_t *t, uint64_t tl) { (void)h;(void)t;(void)tl; return 0; }
+uint64_t switchblade_mac_snippets_configure(uint64_t h, uint64_t t, uint64_t d, const uint8_t *a, uint64_t al) { (void)h;(void)t;(void)d;(void)a;(void)al; return 0; }
+uint64_t switchblade_mac_snippets_pending(uint64_t h) { (void)h; return 0; }
+uint64_t switchblade_mac_snippets_take(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
+uint64_t switchblade_mac_snippets_apply(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *m, uint64_t ml, uint64_t cb) { (void)h;(void)t;(void)tl;(void)m;(void)ml;(void)cb; return 0; }
+uint64_t switchblade_mac_snippets_hold(uint64_t h) { (void)h; return 0; }
+uint64_t switchblade_mac_snippets_apply_held(uint64_t h, const uint8_t *t, uint64_t tl, const uint8_t *m, uint64_t ml, uint64_t cb) { (void)h;(void)t;(void)tl;(void)m;(void)ml;(void)cb; return 0; }

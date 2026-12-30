@@ -12,6 +12,7 @@
 #define SNIP_RING_UTF16_CAP    64u
 #define SNIP_KW_MAX_UTF16      32u
 #define SNIP_MAX_TEMPLATE_UTF8 16384u
+#define SNIP_MAX_PAYLOAD_UTF8  (SNIP_MAX_TEMPLATE_UTF8 + SNIP_KW_MAX_UTF16 * 3u + 1u)
 #define SNIP_MAX_RULES         512u
 #define SNIP_DELAY_MIN_MS      10uLL
 #define SNIP_DELAY_MAX_MS      2000uLL
@@ -28,7 +29,8 @@ static inline bool snip_unichar_is_ascii_alnum(unichar c) {
 }
 
 @interface SwitchbladeSnippetRule : NSObject
-@property (nonatomic, copy) NSData *templateUtf8;
+// "<keyword>\n<template>", what snippets_take hands to Blood.
+@property (nonatomic, copy) NSData *payloadUtf8;
 @property (nonatomic, assign) NSUInteger kwLen;
 @property (nonatomic, assign) bool requiresWordBoundary;
 - (const unichar *)kwChars;
@@ -38,10 +40,10 @@ static inline bool snip_unichar_is_ascii_alnum(unichar c) {
     unichar _kwBuf[SNIP_KW_MAX_UTF16];
 }
 
-- (instancetype)initWithKeyword:(NSString *)kw templateUtf8:(NSData *)tplUtf8 {
+- (instancetype)initWithKeyword:(NSString *)kw template:(NSString *)tpl {
     self = [super init];
     if (self) {
-        _templateUtf8 = [tplUtf8 copy];
+        _payloadUtf8 = [[NSString stringWithFormat:@"%@\n%@", kw, tpl] dataUsingEncoding:NSUTF8StringEncoding];
         _kwLen = kw.length;
         [kw getCharacters:_kwBuf range:NSMakeRange(0, _kwLen)];
         unichar c0 = _kwBuf[0];
@@ -127,9 +129,9 @@ static NSArray<SwitchbladeSnippetRule *> *snip_parse_tsv(const uint8_t *tsv, uin
             tpl = joined;
         }
         if (!tpl || tpl.length == 0) continue;
-        NSData *tplData = [tpl dataUsingEncoding:NSUTF8StringEncoding];
-        if (!tplData || tplData.length == 0u || tplData.length > SNIP_MAX_TEMPLATE_UTF8) continue;
-        [rules addObject:[[SwitchbladeSnippetRule alloc] initWithKeyword:kw templateUtf8:tplData]];
+        if ([tpl lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > SNIP_MAX_TEMPLATE_UTF8) continue;
+        SwitchbladeSnippetRule *rule = [[SwitchbladeSnippetRule alloc] initWithKeyword:kw template:tpl];
+        if (rule.payloadUtf8) [rules addObject:rule];
     }
 
     [rules sortUsingComparator:^NSComparisonResult(SwitchbladeSnippetRule *a, SwitchbladeSnippetRule *b) {
@@ -161,6 +163,11 @@ static SwitchbladeSnippetRule *snip_match_rule(NSArray<SwitchbladeSnippetRule *>
         return rule;
     }
     return nil;
+}
+
+// The delimiter-removed trigger takes away a space only: punctuation belongs to the sentence.
+static inline bool snip_removes_delimiter(SnipTrigger trigger, unichar delimiter) {
+    return trigger == SNIP_TRIGGER_DELIMITER_REMOVED && (delimiter == ' ' || delimiter == 0x00A0u);
 }
 
 static NSSet<NSString *> *snip_parse_apps(const uint8_t *apps, uint64_t apps_len) {
