@@ -48,6 +48,9 @@
 // before dropping itself. A submitted command buffer signals a permit on completion, so a wait
 // that times out means the GPU stalled, never that the caller is early.
 #define FRAME_WAIT_NS     (2ull * 1000000000ull)
+// The driver keeps about 60 MB of render memory for a command queue until 2 s after its last frame.
+// A window that draws nothing for this long gives the queue back; the next frame makes a new one.
+#define QUEUE_IDLE_NS     (300ull * 1000000ull)
 #define MAX_CLIPS         16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define ATLAS_SIZE        2048
@@ -255,9 +258,21 @@ typedef struct {
     InstanceBuffer quads, tris, glyphs, icons, clips, strokes, images;
 } InstanceSlot;
 
+// Texels staged for one frame's atlas upload. The upload frees them.
+typedef struct {
+    uint8_t *bytes;
+    size_t   cap;
+} UploadStage;
+
 struct UiMetal {
     id<MTLDevice>              device;
+    // A window's first frame after an idle period makes the queue. queue_mu guards these fields.
+    pthread_mutex_t            queue_mu;
     id<MTLCommandQueue>        queue;
+    uint64_t                   queue_used_ns;
+    bool                       idle_armed;
+    dispatch_queue_t           idle_q;
+    dispatch_source_t          idle_timer;
     UiMetalPipelines           pipelines;
     UiMaterialPipelines        materials;
     // Frosted backdrops use a separable blur ping-pong at half-point resolution.
@@ -389,20 +404,17 @@ struct UiMetal {
     uint32_t                   icon_seq;
     struct { uint64_t key; uint64_t khash; uint32_t seq; bool urgent; } inflight_icons[ICON_INFLIGHT_CAP];
 
-    // New icon texels never reach icon_atlas_tex from the CPU: each frame stages them in its ring
-    // slot and blits them in its own command buffer, which the queue orders after every earlier
-    // frame's reads of the atlas. icon_upload_n left over at the next frame means a dropped frame.
-    id<MTLBuffer>              icon_stage[RING_COUNT];
-    uint8_t                   *icon_stage_dst;
+    // New texels wait in icon_stage until the frame is shaped, then reach icon_atlas_tex once no
+    // earlier frame reads the atlas. icon_upload_n left over at the next frame means a dropped frame.
+    UploadStage                icon_stage;
     uint32_t                   icon_stage_used;
     uint32_t                   icon_upload_n;
     bool                       icon_stage_short;
     struct { uint16_t x; uint16_t y; uint16_t w; uint16_t h; uint32_t off; } icon_uploads[ICON_UPLOAD_CAP];
 
-    // Per-ring staging buffers for small R8 glyph uploads blitted before the frame's render pass.
-    // glyph_blit_n left over at the next frame means the previous frame dropped before commit.
-    id<MTLBuffer>              glyph_stage[RING_COUNT];
-    uint8_t                   *glyph_stage_dst;
+    // Small R8 glyphs wait here the same way. glyph_blit_n left over at the next frame means the
+    // previous frame dropped before its upload.
+    UploadStage                glyph_stage;
     uint32_t                   glyph_stage_used;
     GlyphBlit                 *glyph_blits;
     uint32_t                   glyph_blit_n;
@@ -1454,7 +1466,7 @@ static bool ensure_glyph_atlas(UiMetal *m) {
     if (m->atlas_tex) return true;
     MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:ATLAS_SIZE height:ATLAS_INITIAL_ROWS mipmapped:NO];
     ad.usage = MTLTextureUsageShaderRead;
-    ad.storageMode = MTLStorageModePrivate;
+    ad.storageMode = cpu_tex_storage_mode(m->device);
     id<MTLTexture> atlas = [m->device newTextureWithDescriptor:ad];
     MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:16 height:24 mipmapped:NO];
     fd.usage = MTLTextureUsageShaderRead;
@@ -1470,31 +1482,30 @@ static bool ensure_glyph_atlas(UiMetal *m) {
     return true;
 }
 
-// A ring slot is GPU-idle while we shape a frame. Grow only the staging buffers
-// that receive new tiles, preserving bytes referenced by earlier blits this frame.
-static bool reserve_upload(UiMetal *m, id<MTLBuffer> __strong *buffer, uint8_t **dst,
-                           size_t used, size_t need, size_t limit) {
+static bool reserve_upload(UploadStage *stage, size_t need, size_t limit) {
     if (need > limit) return false;
-    if (*dst && (*buffer).length >= need) return true;
+    if (stage->cap >= need) return true;
     size_t cap = 64u << 10;
     while (cap < need) cap *= 2u;
-    id<MTLBuffer> grown = [m->device newBufferWithLength:MIN(cap, limit) options:MTLResourceStorageModeShared];
-    if (!grown.contents) return false;
-    if (used) memcpy(grown.contents, *dst, used);
-    *buffer = grown;
-    *dst = grown.contents;
+    cap = MIN(cap, limit);
+    uint8_t *grown = realloc(stage->bytes, cap);
+    if (!grown) return false;
+    *stage = (UploadStage){ grown, cap };
     return true;
 }
 
-// Reserves 4-byte-aligned staging bytes in the current (GPU-idle) ring slot's glyph_stage buffer.
+static void free_upload(UploadStage *stage) {
+    free(stage->bytes);
+    *stage = (UploadStage){0};
+}
+
+// Reserves 4-byte-aligned staging bytes in glyph_stage.
 static bool glyph_stage_reserve(UiMetal *m, uint16_t w, uint16_t h, uint32_t *out_off) {
-    uint32_t ri = m->ring_ix;
     uint32_t off = (m->glyph_stage_used + 3u) & ~3u;
     size_t bytes = (size_t)w * (size_t)h;
     if (bytes > GLYPH_STAGE_MAX_BYTES || off > GLYPH_STAGE_MAX_BYTES - bytes) return false;
     size_t need = (size_t)off + bytes;
-    if (!reserve_upload(m, &m->glyph_stage[ri], &m->glyph_stage_dst, m->glyph_stage_used,
-                        need, GLYPH_STAGE_MAX_BYTES)) return false;
+    if (!reserve_upload(&m->glyph_stage, need, GLYPH_STAGE_MAX_BYTES)) return false;
     if (m->glyph_blit_n == m->glyph_blit_cap) {
         uint32_t ncap = m->glyph_blit_cap ? m->glyph_blit_cap * 2u : 512u;
         if (ncap > GLYPH_HASH_SIZE) ncap = GLYPH_HASH_SIZE;
@@ -1645,7 +1656,7 @@ miss:;
         // never CPU-write atlas_tex tiles while earlier command buffers are still sampling them.
         uint32_t stage_off = 0u;
         if (!glyph_stage_reserve(m, (uint16_t)gw, (uint16_t)gh, &stage_off)) goto fallback;
-        memcpy(m->glyph_stage_dst + stage_off, raster, bytes);
+        memcpy(m->glyph_stage.bytes + stage_off, raster, bytes);
         m->glyph_blits[m->glyph_blit_n++] = (GlyphBlit){
             .x = ax, .y = ay, .w = (uint16_t)gw, .h = (uint16_t)gh, .off = stage_off,
         };
@@ -2134,10 +2145,24 @@ static void clear_icon_atlas(UiMetal *m) {
     }
 }
 
+static bool copy_atlas_rows(id<MTLTexture> from, id<MTLTexture> to, size_t texel_bytes) {
+    const NSUInteger chunk = 64;
+    const size_t row_bytes = from.width * texel_bytes;
+    uint8_t *rows = malloc(row_bytes * chunk);
+    if (!rows) return false;
+    for (NSUInteger y = 0; y < from.height; y += chunk) {
+        MTLRegion band = MTLRegionMake2D(0, y, from.width, MIN(chunk, from.height - y));
+        [from getBytes:rows bytesPerRow:row_bytes fromRegion:band mipmapLevel:0];
+        [to replaceRegion:band mipmapLevel:0 withBytes:rows bytesPerRow:row_bytes];
+    }
+    free(rows);
+    return true;
+}
+
 // Shelves keep their full width and stable pixel coordinates. Once shaping
-// finishes, grow to fit all new rows in one blit before the tile uploads.
+// finishes, grow to fit all new rows in one copy before the tile uploads.
 // Earlier frames retain the old texture through their own command buffers.
-static bool fit_atlas(UiMetal *m, id<MTLBlitCommandEncoder> blit, id<MTLTexture> __strong *atlas,
+static bool fit_atlas(UiMetal *m, id<MTLTexture> __strong *atlas,
                       NSUInteger rows, GlyphInst *instances, uint32_t count, const uint16_t *textures) {
     id<MTLTexture> old = *atlas;
     if (rows <= old.height) return true;
@@ -2149,11 +2174,13 @@ static bool fit_atlas(UiMetal *m, id<MTLBlitCommandEncoder> blit, id<MTLTexture>
     td.usage = old.usage;
     id<MTLTexture> next = [m->device newTextureWithDescriptor:td];
     if (!next) return false;
+    bool icons = old.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
     *atlas = next;
-    if (old.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) clear_icon_atlas(m);
-    [blit copyFromTexture:old sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(old.width, old.height, 1) toTexture:next destinationSlice:0
-         destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (icons) clear_icon_atlas(m);
+    if (!copy_atlas_rows(old, next, icons ? 4u : 1u)) {
+        *atlas = old;
+        return false;
+    }
     // Only this frame used the old height. Dedicated glyphs occupy a whole texture.
     float scale = (float)old.height / (float)height;
     for (uint32_t i = 0; i < count; i++) {
@@ -2329,22 +2356,21 @@ static void icon_clear_inflight_locked(UiMetal *m, uint64_t key) {
     if (i < m->inflight_icon_count) icon_drop_inflight_at_locked(m, i);
 }
 
-// Room in this frame's staging slot for one w x h icon; a frame that runs out asks for another.
+// Room in this frame's stage for one w x h icon; a frame that runs out asks for another.
 static bool icon_stage_fits(UiMetal *m, uint16_t w, uint16_t h) {
     size_t need = (size_t)m->icon_stage_used + (size_t)w * h * 4u;
     bool fits = m->icon_upload_n < ICON_UPLOAD_CAP &&
-                reserve_upload(m, &m->icon_stage[m->ring_ix], &m->icon_stage_dst,
-                               m->icon_stage_used, need, ICON_STAGE_BYTES);
+                reserve_upload(&m->icon_stage, need, ICON_STAGE_BYTES);
     if (!fits) m->icon_stage_short = true;
     return fits;
 }
 
-// Places a w x h BGRA icon on the atlas shelf and stages its texels for this frame's blit; the
+// Places a w x h BGRA icon on the atlas shelf and stages its texels for this frame's upload; the
 // caller checked icon_stage_fits, so only a full atlas refuses it.
 static bool icon_upload(UiMetal *m, uint16_t w, uint16_t h, const uint8_t *bgra, uint16_t *ax, uint16_t *ay) {
     if (!icon_stage_fits(m, w, h)) return false;
     if (!icon_shelf_alloc(m, w, h, ax, ay)) { m->icon_atlas_full = true; return false; }
-    memcpy(m->icon_stage_dst + m->icon_stage_used, bgra, (size_t)w * h * 4u);
+    memcpy(m->icon_stage.bytes + m->icon_stage_used, bgra, (size_t)w * h * 4u);
     m->icon_uploads[m->icon_upload_n++] = (__typeof__(m->icon_uploads[0])){ *ax, *ay, w, h, m->icon_stage_used };
     m->icon_stage_used += (uint32_t)w * h * 4u;
     return true;
@@ -3406,6 +3432,44 @@ static id<MTLDevice> ui_default_device(void) {
     return MTLCreateSystemDefaultDevice();
 }
 
+static void arm_idle_timer_locked(UiMetal *m, uint64_t delay_ns) {
+    m->idle_armed = true;
+    dispatch_source_set_timer(m->idle_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ns),
+                              DISPATCH_TIME_FOREVER, QUEUE_IDLE_NS / 10u);
+}
+
+static void release_idle_queue(UiMetal *m) {
+    pthread_mutex_lock(&m->queue_mu);
+    m->idle_armed = false;
+    uint64_t quiet = now_ns(m) - m->queue_used_ns;
+    if (quiet < QUEUE_IDLE_NS) {
+        arm_idle_timer_locked(m, QUEUE_IDLE_NS - quiet);
+    } else {
+        m->queue = nil;
+    }
+    pthread_mutex_unlock(&m->queue_mu);
+}
+
+static bool open_idle_timer(UiMetal *m) {
+    m->idle_q = dispatch_queue_create("blood.ui.metal.idle", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    m->idle_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, m->idle_q);
+    if (!m->idle_timer) return false;
+    dispatch_source_set_event_handler(m->idle_timer, ^{ release_idle_queue(m); });
+    dispatch_source_set_timer(m->idle_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+    dispatch_resume(m->idle_timer);
+    return true;
+}
+
+static id<MTLCommandQueue> frame_queue(UiMetal *m) {
+    pthread_mutex_lock(&m->queue_mu);
+    if (!m->queue) m->queue = [m->device newCommandQueue];
+    id<MTLCommandQueue> queue = m->queue;
+    m->queue_used_ns = now_ns(m);
+    if (m->idle_timer && !m->idle_armed) arm_idle_timer_locked(m, QUEUE_IDLE_NS);
+    pthread_mutex_unlock(&m->queue_mu);
+    return queue;
+}
+
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
@@ -3430,15 +3494,21 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         free(m);
         return NULL;
     }
+    if (pthread_mutex_init(&m->queue_mu, NULL) != 0) {
+        pthread_mutex_destroy(&m->pso_mu);
+        pthread_mutex_destroy(&m->post_pass_mu);
+        pthread_mutex_destroy(&m->icon_mu);
+        free(m);
+        return NULL;
+    }
     m->icon_mu_init = true;
     m->pso_mu_init = true;
 
     m->device = ui_default_device();
     if (!m->device) { ui_metal_destroy(m); return NULL; }
-    m->queue = [m->device newCommandQueue];
     m->inflight = dispatch_semaphore_create(RING_COUNT);
-    if (!m->queue || !m->inflight) {
-        fprintf(stderr, "ui metal: no command queue or frame semaphore\n");
+    if (!m->inflight || (!headless && !open_idle_timer(m))) {
+        fprintf(stderr, "ui metal: no frame semaphore or idle timer\n");
         ui_metal_destroy(m);
         return NULL;
     }
@@ -3796,11 +3866,54 @@ uint64_t ui_metal_gpu_fence(UiMetal *m, uint64_t ticket) {
     return 0;
 }
 
+// The caller holds one in-flight permit. With every other permit back, no frame reads the atlas.
+static bool wait_other_frames(UiMetal *m) {
+    dispatch_time_t idle_by = dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS);
+    uint32_t held = 0;
+    while (held < RING_COUNT - 1u && dispatch_semaphore_wait(m->inflight, idle_by) == 0) held++;
+    for (uint32_t i = 0; i < held; i++) dispatch_semaphore_signal(m->inflight);
+    return held == RING_COUNT - 1u;
+}
+
+// Writes this frame's staged tiles from the CPU. A blit pass of any size makes the driver hold
+// another 40 MB next to its render memory.
+static bool upload_atlas_tiles(UiMetal *m, InstanceSlot *slot, uint32_t icon_count, uint32_t glyph_count) {
+    if (m->icon_upload_n == 0 && m->glyph_blit_n == 0) return true;
+    if (!wait_other_frames(m)) return false;
+    if (m->icon_upload_n && !fit_atlas(m, &m->icon_atlas_tex, m->icon_shelf_y + m->icon_shelf_h + 4,
+                                       slot->icons.items, icon_count, NULL)) return false;
+    if (m->glyph_blit_n && !fit_atlas(m, &m->atlas_tex, m->shelf_y + m->shelf_h + 1,
+                                      slot->glyphs.items, glyph_count, glyph_textures(&slot->glyphs))) return false;
+    for (uint32_t i = 0; i < m->icon_upload_n; i++) {
+        NSUInteger w = m->icon_uploads[i].w, h = m->icon_uploads[i].h;
+        [m->icon_atlas_tex replaceRegion:MTLRegionMake2D(m->icon_uploads[i].x, m->icon_uploads[i].y, w, h) mipmapLevel:0
+                               withBytes:m->icon_stage.bytes + m->icon_uploads[i].off bytesPerRow:w * 4u];
+    }
+    for (uint32_t i = 0; i < m->glyph_blit_n; i++) {
+        NSUInteger w = m->glyph_blits[i].w, h = m->glyph_blits[i].h;
+        [m->atlas_tex replaceRegion:MTLRegionMake2D(m->glyph_blits[i].x, m->glyph_blits[i].y, w, h) mipmapLevel:0
+                          withBytes:m->glyph_stage.bytes + m->glyph_blits[i].off bytesPerRow:w];
+    }
+    m->icon_upload_n = 0;
+    m->glyph_blit_n = 0;
+    free_upload(&m->icon_stage);
+    free_upload(&m->glyph_stage);
+    return true;
+}
+
+// Icons this frame had no staging room for draw next frame: make sure an idle window has one.
+static void wake_for_short_stage(UiMetal *m) {
+    if (!m->icon_stage_short || !m->icon_mu_init) return;
+    pthread_mutex_lock(&m->icon_mu);
+    void (*wake)(void *) = m->icon_ready_cb;
+    void *wake_ctx = m->icon_ready_ctx;
+    pthread_mutex_unlock(&m->icon_mu);
+    if (wake) wake(wake_ctx);
+}
+
 // Only after taking an in-flight permit. A failed encode keeps the slot free;
-// pending blits still mark the atlas for reset before its next use.
+// pending uploads still mark the atlas for reset before its next use.
 static uint64_t drop_frame(UiMetal *m) {
-    m->icon_stage_dst = NULL;
-    m->glyph_stage_dst = NULL;
     m->dropped_frames++;
     dispatch_semaphore_signal(m->inflight);
     return 0;
@@ -3825,8 +3938,8 @@ uint64_t ui_metal_render_frame(
     if (!m) return 0;
     bool prewarm = target == UI_METAL_PREWARM;
     bool offscreen_only = target == UI_METAL_OFFSCREEN;
-    // Without a queue and its permits every frame would wait forever for a signal nothing sends.
-    if (!m->queue || !m->inflight) return 0;
+    // Without its permits every frame would wait forever for a signal nothing sends.
+    if (!m->inflight) return 0;
     @autoreleasepool {
         // Icons or glyphs staged by a frame that never committed name unwritten atlas texels: start over.
         if (m->icon_upload_n > 0) m->icon_atlas_full = true;
@@ -3914,11 +4027,9 @@ uint64_t ui_metal_render_frame(
         if (icon_count > 0 && icons && !m->icon_atlas_tex) {
             (void)ensure_icon_atlas(m);
         }
-        m->icon_stage_dst = (m->icon_atlas_tex && m->icon_stage[ri]) ? (uint8_t *)m->icon_stage[ri].contents : NULL;
         m->icon_stage_used = 0;
         m->icon_upload_n = 0;
         m->icon_stage_short = false;
-        m->glyph_stage_dst = m->glyph_stage[ri] ? (uint8_t *)m->glyph_stage[ri].contents : NULL;
         m->glyph_stage_used = 0;
         m->glyph_blit_n = 0;
         flush_ready_icons(m);
@@ -4066,8 +4177,18 @@ uint64_t ui_metal_render_frame(
             }
         }
 
-        // Measure pure Metal encode + submit latency (matches ui target <= 50 us).
+        // Measure atlas upload + Metal encode + submit latency (matches ui target <= 50 us).
         uint64_t t_sub0 = now_ns(m);
+        if (!upload_atlas_tiles(m, slot, ic_n, gn)) return drop_frame(m);
+        if (prewarm) {
+            // A hidden launch only needs the uploads. The first summon submits
+            // a fresh frame synchronously before ordering the panel front.
+            m->last_frame.valid = false;
+            atomic_store(&m->offscreen_fresh, false);
+            dispatch_semaphore_signal(m->inflight);
+            wake_for_short_stage(m);
+            return MAX((now_ns(m) - t_sub0) / 1000uLL, 1uLL);
+        }
         id<CAMetalDrawable> drawable = nil;
         id<CAMetalDrawable> ov_drawable = nil;
         id<MTLTexture> target_tex = nil;
@@ -4078,7 +4199,7 @@ uint64_t ui_metal_render_frame(
                 return drop_frame(m);
             }
             target_tex = m->offscreen_tex;
-        } else if (!prewarm) {
+        } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
             drawable = [m->layer nextDrawable];
             if (!drawable) {
@@ -4101,44 +4222,12 @@ uint64_t ui_metal_render_frame(
 
         FrameUniforms u = { { (float)m->width_pt, (float)m->height_pt }, m->scale, m->frame_ix++ };
 
-        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [frame_queue(m) commandBuffer];
         if (!cb) {
             // Nothing will run this frame, so no completion handler will ever fire: return the
             // permit here or the fourth frame waits forever on a semaphore nothing signals.
             return drop_frame(m);
         }
-        if (m->icon_upload_n > 0 || m->glyph_blit_n > 0) {
-            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-            if (!blit) {
-                return drop_frame(m);
-            }
-            if ((m->icon_upload_n && !fit_atlas(m, blit, &m->icon_atlas_tex, m->icon_shelf_y + m->icon_shelf_h + 4,
-                                               icdst, ic_n, NULL)) ||
-                (m->glyph_blit_n && !fit_atlas(m, blit, &m->atlas_tex, m->shelf_y + m->shelf_h + 1,
-                                              slot->glyphs.items, gn, glyph_textures(&slot->glyphs)))) {
-                [blit endEncoding];
-                return drop_frame(m);
-            }
-            if (m->icon_atlas_tex && m->icon_stage[ri]) {
-                for (uint32_t i = 0; i < m->icon_upload_n; i++) {
-                    NSUInteger w = m->icon_uploads[i].w, h = m->icon_uploads[i].h;
-                    [blit copyFromBuffer:m->icon_stage[ri] sourceOffset:m->icon_uploads[i].off sourceBytesPerRow:w * 4u
-                         sourceBytesPerImage:w * h * 4u sourceSize:MTLSizeMake(w, h, 1) toTexture:m->icon_atlas_tex
-                            destinationSlice:0 destinationLevel:0
-                           destinationOrigin:MTLOriginMake(m->icon_uploads[i].x, m->icon_uploads[i].y, 0)];
-                }
-            }
-            for (uint32_t i = 0; i < m->glyph_blit_n; i++) {
-                NSUInteger w = m->glyph_blits[i].w, h = m->glyph_blits[i].h;
-                [blit copyFromBuffer:m->glyph_stage[ri] sourceOffset:m->glyph_blits[i].off sourceBytesPerRow:w
-                     sourceBytesPerImage:w * h sourceSize:MTLSizeMake(w, h, 1) toTexture:m->atlas_tex
-                        destinationSlice:0 destinationLevel:0
-                       destinationOrigin:MTLOriginMake(m->glyph_blits[i].x, m->glyph_blits[i].y, 0)];
-            }
-            [blit endEncoding];
-        }
-        m->icon_stage_dst = NULL;
-        m->glyph_stage_dst = NULL;
         UiLastFrame lf = {
             .valid = true,
             .ri = ri,
@@ -4162,7 +4251,7 @@ uint64_t ui_metal_render_frame(
             .uniforms = u,
         };
         if (frost_n > 0) memcpy(lf.frost, frost, (size_t)frost_n * sizeof(FrostUniforms));
-        if (!prewarm && !encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on)) {
+        if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on)) {
             return drop_frame(m);
         }
         // Holding an inflight permit guarantees one unused group. Don't
@@ -4178,12 +4267,6 @@ uint64_t ui_metal_render_frame(
         if (!gpu_done) {
             return drop_frame(m);
         }
-        // This command buffer commits below, and its icon + glyph blits with it.
-        m->icon_upload_n = 0;
-        m->glyph_blit_n = 0;
-        // A hidden launch only needs the uploads. The first summon submits
-        // a fresh frame synchronously before ordering the panel front.
-        lf.valid = !prewarm;
         m->last_frame = lf;
 
         // The permit this frame took comes back exactly when the GPU finishes the command buffer.
@@ -4202,8 +4285,8 @@ uint64_t ui_metal_render_frame(
             dispatch_semaphore_signal(sem);
         }];
 
-        if (!use_offscreen) atomic_store(&m->offscreen_fresh, false);
-        if (!use_offscreen && !prewarm) {
+        if (!use_offscreen) {
+            atomic_store(&m->offscreen_fresh, false);
             if (sync_transaction) {
                 [cb commit];
                 [cb waitUntilScheduled];
@@ -4235,13 +4318,8 @@ uint64_t ui_metal_render_frame(
             // The completion handler still owns the in-flight permit. A caller
             // timing a headless frame must not count a timeout as a receipt.
             if (!completed) { m->dropped_frames++; return 0; }
-        } else if (m->icon_stage_short && m->icon_mu_init) {
-            // Icons this frame had no staging room for draw next frame: make sure an idle window has one.
-            pthread_mutex_lock(&m->icon_mu);
-            void (*wake)(void *) = m->icon_ready_cb;
-            void *wake_ctx = m->icon_ready_ctx;
-            pthread_mutex_unlock(&m->icon_mu);
-            if (wake) wake(wake_ctx);
+        } else {
+            wake_for_short_stage(m);
         }
         return (t_sub1 - t_sub0) / 1000uLL;
     }
@@ -4331,7 +4409,7 @@ bool ui_metal_save_png(UiMetal *m, const char *path) {
 static bool ensure_offscreen_rendered(UiMetal *m) {
     if (!m) return false;
     if (atomic_load(&m->offscreen_fresh)) return m->offscreen_tex != nil;
-    if (!m->last_frame.valid || !m->queue || !m->inflight) return false;
+    if (!m->last_frame.valid || !m->inflight) return false;
     dispatch_time_t idle_by = dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS);
     uint32_t held = 0;
     while (held < RING_COUNT && dispatch_semaphore_wait(m->inflight, idle_by) == 0) held++;
@@ -4343,7 +4421,7 @@ static bool ensure_offscreen_rendered(UiMetal *m) {
     bool handed_permit_to_cb = false;
     @autoreleasepool {
         if (m->last_frame.valid && ensure_offscreen_texture(m)) {
-            id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+            id<MTLCommandBuffer> cb = [frame_queue(m) commandBuffer];
             pthread_mutex_lock(&m->post_pass_mu);
             bool post_on = m->post_pass_fn != NULL;
             pthread_mutex_unlock(&m->post_pass_mu);
@@ -4432,6 +4510,12 @@ void ui_metal_destroy(UiMetal *m) {
     }
     if (m->icon_urgent_q) { dispatch_sync(m->icon_urgent_q, ^{}); m->icon_urgent_q = nil; }
     if (m->icon_prewarm_q) { dispatch_sync(m->icon_prewarm_q, ^{}); m->icon_prewarm_q = nil; }
+    if (m->idle_timer) {
+        dispatch_source_cancel(m->idle_timer);
+        dispatch_sync(m->idle_q, ^{});
+        m->idle_timer = nil;
+        m->idle_q = nil;
+    }
     // Drain in-flight GPU work up to FRAME_WAIT_NS, returning only the permits we actually acquired.
     // Completion blocks retain only the semaphore (never m), so if a stalled GPU leaves permits out,
     // libdispatch keeps the semaphore alive until those late blocks signal it back to RING_COUNT.
@@ -4447,6 +4531,7 @@ void ui_metal_destroy(UiMetal *m) {
     // Every permit is back, so no frame is on the GPU and no completion handler can take the
     // post-pass lock: only now is destroying it safe.
     pthread_mutex_destroy(&m->post_pass_mu);
+    pthread_mutex_destroy(&m->queue_mu);
     if (m->pso_mu_init) {
         pthread_mutex_destroy(&m->pso_mu);
         m->pso_mu_init = false;
@@ -4493,6 +4578,8 @@ void ui_metal_destroy(UiMetal *m) {
     free(m->large_raster_buf);
     free(m->glyph_blits);
     m->glyph_blits = NULL;
+    free_upload(&m->icon_stage);
+    free_upload(&m->glyph_stage);
     txb_frame_cache_clear(m);
     if (m->txb_raster_ctx) {
         CGContextRelease(m->txb_raster_ctx);
@@ -4508,8 +4595,6 @@ void ui_metal_destroy(UiMetal *m) {
     m->inflight = nil;
     for (uint32_t i = 0; i < RING_COUNT; i++) {
         m->slots[i] = (InstanceSlot){0};
-        m->icon_stage[i] = nil;
-        m->glyph_stage[i] = nil;
     }
     free(m);
 }
