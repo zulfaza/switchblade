@@ -161,6 +161,7 @@ switchblade audio input "Shure MV7"
 switchblade audio volume 40
 switchblade audio mute                      # also: unmute
 switchblade keep-awake on                   # also: off; without a word it prints the state
+switchblade keep-awake for 2h               # also: until 5pm
 ```
 
 ## Calculator and timers
