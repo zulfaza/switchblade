@@ -150,8 +150,13 @@ uint64_t gui2_sys_pick_color(void *ctx, Gui2ColorPickCb cb, bool headless) {
         return 1;
     }
     @autoreleasepool {
+        // One loupe at a time: a second sampler leaves a full-screen window that swallows every click.
+        static bool sampling = false;
+        if (sampling) return 1;
+        sampling = true;
         NSColorSampler *sampler = [[NSColorSampler alloc] init];
         [sampler showSamplerWithSelectionHandler:^(NSColor * _Nullable selectedColor) {
+            sampling = false;
             if (!cb) return;
             uint8_t r = 0, g = 0, b = 0;
             if (selectedColor && g2_nscolor_to_srgb_u8(selectedColor, &r, &g, &b)) {

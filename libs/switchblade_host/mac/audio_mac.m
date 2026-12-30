@@ -385,8 +385,32 @@ static uint64_t audio_run_write(uint64_t (^op)(void)) {
     return result;
 }
 
+static void audio_watch_system(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(audio_queue(), ^{
+            const AudioObjectPropertySelector watched[] = {
+                kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices,
+            };
+            for (size_t i = 0; i < sizeof(watched) / sizeof(watched[0]); i++) {
+                AudioObjectPropertyAddress a = audio_addr(watched[i], kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain);
+                (void)AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &a, audio_queue(), ^(UInt32 n, const AudioObjectPropertyAddress *addrs) {
+                    (void)n;
+                    (void)addrs;
+                    os_unfair_lock_lock(&g_audio_lock);
+                    g_audio_dirty = true;
+                    bool go = audio_schedule_refresh_locked(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+                    os_unfair_lock_unlock(&g_audio_lock);
+                    if (go) dispatch_async(audio_queue(), ^{ audio_run_refresh(); });
+                });
+            }
+        });
+    });
+}
+
 uint64_t switchblade_mac_audio_read(uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0) return 0;
+    audio_watch_system();
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSData *snap = nil;
     bool should_dispatch = false;
