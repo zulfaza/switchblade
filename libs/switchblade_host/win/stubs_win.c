@@ -45,6 +45,11 @@ uint64_t switchblade_mac_calendar_take(uint32_t req_id, uint8_t *buf, uint64_t c
     return 0u;
 }
 
+uint64_t switchblade_mac_plugin_menu_bar_set(uint64_t host, uint64_t slot, const uint8_t *data, uint64_t len) {
+    (void)host; (void)slot; (void)data; (void)len;
+    return 0u;
+}
+
 uint64_t switchblade_mac_open_dialog_status(uint64_t host) {
     (void)host;
     return 0u;
@@ -72,6 +77,23 @@ uint64_t switchblade_mac_storage_scan(uint64_t host, const uint8_t *path, uint64
 
 uint64_t switchblade_mac_storage_read(uint64_t host, uint8_t *buf, uint64_t cap) {
     (void)host; (void)buf; (void)cap;
+    return 0u;
+}
+
+uint64_t switchblade_mac_read_panel_positions(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0;
+}
+uint64_t switchblade_mac_restore_panel_positions(uint64_t host, const uint8_t *rows, uint64_t len) {
+    (void)host; (void)rows; (void)len;
+    return 0;
+}
+uint64_t switchblade_mac_set_ascii_keyboard(uint64_t host, uint64_t on) {
+    (void)host; (void)on;
+    return 0;
+}
+uint64_t switchblade_mac_set_app_folders(const uint8_t *paths, uint64_t len) {
+    (void)paths; (void)len;
     return 0u;
 }
 

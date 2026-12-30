@@ -202,6 +202,7 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
                 if st.scope is SearchScope.Root {
                     inject_root_clipboard_hits(mut st.rows, st.clipboard, st.overrides.clip_in_search, st.query, now_s, MAX_RESULTS)
                     inject_root_contact_hits(mut st.rows, st.live.contacts, st.overrides.contacts_opened, st.platform, st.query, MAX_RESULTS)
+                    app_add_root_category(mut st, now_s)
                     app_plugin_inline_prepare(mut st, now_ns)
                     app_plugin_merge_inline_rows(mut st)
                 }
@@ -224,7 +225,7 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
         ViewMode.Storage => st.storage.page.filter(st.query)
         ViewMode.Audio => AudioState.rebuild_filtered(mut st.live.audio, st.query)
         ViewMode.Bluetooth => BluetoothState.rebuild_filtered(mut st.live.bt, st.query)
-        ViewMode.Snippets => st.catalog.snippet_indices = SnippetStore.filter(st.catalog.snippets, st.query)
+        ViewMode.Snippets => app_browse_snippets(mut st, now_s)
         ViewMode.Quicklinks => st.catalog.quicklink_indices = quicklinks_filter(st.catalog.quicklinks, st.query)
         ViewMode.Dictionary => app_dict_lookup(mut st, host, st.query, search: false)
         ViewMode.Gif => app_gif_rebuild(mut st)
@@ -236,7 +237,7 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
             st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, st.live.windows.same_app_pid)
             st.live.windows.selected = 0
         }
-        ViewMode.MenuItems => st.live.menu_items.filtered = menu_items_filter(st.live.menu_items.items, st.query)
+        ViewMode.MenuItems => st.live.menu_items.filtered = st.live.menu_items.visible(st.query)
         ViewMode.CalcHistory => { st.calc_history.filtered = calc_history_filter(st.calc_history.items, st.query) }
         ViewMode.Contacts => {
             st.live.contacts.filtered = contacts_filter_state(st.live.contacts, st.query)
@@ -286,7 +287,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
     app_emoji_combo_editor_reset(mut st)
     app_snip_editor_reset(mut st)
     app_template_form_reset(mut st)
-    app_win_layout_editor_reset(mut st)
+    app_windows_leave(mut st)
     if st.mode is ViewMode.Uninstall && !(st.live.uninstall.status is UninstallStatus.Working) {
         st.live.uninstall = UninstallState {}
     }
@@ -307,6 +308,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
     st.live.strip_sel = .None
     app_clear_staged_root_args(mut st)
     st.input.clip_filter = ClipFilter.All
+    st.input.emoji_category = .None
     paste_deck_close(mut st.overlay.paste_deck)
     let _ = app_clear_system_confirm(mut st)
     app_clear_toast(mut st)
@@ -327,7 +329,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         }
         ViewMode.Tabs => tabs_refresh(mut st.live.tabs, host, st.run_mode(), st.query, now_epoch_s())
         ViewMode.Windows => {
-            st.live.windows.cmd_tab_hold = false
+            st.live.windows.hold = .None
             st.live.windows.same_app_pid = 0
             st.live.windows.pending_step = 0
             st.live.windows.commit_on_ready = false
@@ -399,7 +401,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     app_emoji_combo_editor_reset(mut st)
     if st.overlay.snip_ed.from_clip { app_snip_editor_reset(mut st) }
     app_template_form_reset(mut st)
-    app_win_layout_editor_reset(mut st)
+    app_windows_leave(mut st)
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
     else if st.visible && !st.headless { host_tr_ime_cursor(host, ui.ImeCursor.inactive()) }
     if st.live.plugin.inst is .Some || st.live.plugin.form_secrets.len() > 0 {
@@ -417,7 +419,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
         CameraState.reset(mut st.live.cam)
         st.mode = ViewMode.Root
     }
-    st.live.windows.cmd_tab_hold = false
+    st.live.windows.hold = .None
     st.live.windows.pending_step = 0
     st.live.windows.commit_on_ready = false
     st.live.windows.same_app_pid = 0
@@ -440,6 +442,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     ActionsMenuState.close(mut st.overlay.actions)
     app_resume_hotkeys_after_recorder(mut st, host)
     host_set_visible(host, false)
+    app_save_panel_positions(mut st, host)
 }
 
 priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
@@ -499,7 +502,12 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
                         }
                     }
                 }
+                if row.kind is DisplayRowKind.Command && win_size_is_cmd_slug(row.uri_key) {
+                    out.push(act_with_divider(act_make(RowActionKind.EditWindowSize, "Edit Window Size…", "pencil", "⌘E")))
+                    out.push(act_make(RowActionKind.DeleteWindowSize, "Delete Window Size", "trash", "⌘⌫"))
+                }
                 if row.kind is DisplayRowKind.Stock || row.is_crypto_quote() { push_follow_price(mut out, st.query) }
+                if row.kind is DisplayRowKind.Extension && ext_prefs_pack(st.catalog.exts, row.uri_key) is .Some { out.push(act_ext_prefs()) }
                 push_pin_moves(mut out, st)
                 od_target = app_open_dialog_augment(st, host, row, mut out)
                 out.push(act_make(RowActionKind.OpenWidgets, "Customize Root Widgets", "square.grid.2x2", ""))
@@ -531,7 +539,7 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
         ViewMode.Chat => build_chat_actions(st.chat)
         ViewMode.Audio => build_audio_actions(st.live.audio, st.overrides, st.selected)
         ViewMode.Bluetooth => build_bluetooth_actions(st.live.bt, st.selected, st.platform)
-        ViewMode.Snippets => build_snippet_actions(st.selected < st.catalog.snippet_indices.len())
+        ViewMode.Snippets => build_snippet_actions(app_selected_snippet(st), st.overrides.snippet_enter_action)
         ViewMode.Quicklinks => build_quicklinks_actions(st.selected < st.catalog.quicklink_indices.len(), st.overlay.ql_editor, st.platform)
         ViewMode.Contacts => build_contacts_view_actions(st.live.contacts, st.selected, st.platform)
         ViewMode.Uninstall => build_uninstall_actions(st.live.uninstall)
@@ -580,6 +588,10 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.OpenTabs => app_enter_mode(mut st, mut vs, host, ViewMode.Tabs)
         SystemAction.OpenStorage => app_enter_mode(mut st, mut vs, host, ViewMode.Storage)
         SystemAction.OpenWindows => app_enter_mode(mut st, mut vs, host, ViewMode.Windows)
+        SystemAction.OpenWindowsBackward => {
+            app_enter_mode(mut st, mut vs, host, ViewMode.Windows)
+            app_windows_step(mut st, -1)
+        }
         SystemAction.OpenMenuItems => app_enter_mode(mut st, mut vs, host, ViewMode.MenuItems)
         SystemAction.OpenCalcHistory => app_enter_mode(mut st, mut vs, host, ViewMode.CalcHistory)
         SystemAction.OpenSystemMonitor => app_enter_mode(mut st, mut vs, host, ViewMode.SystemMonitor)
@@ -632,6 +644,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         }
         SystemAction.OpenSchedule => app_enter_mode(mut st, mut vs, host, ViewMode.Schedule)
         SystemAction.JoinNextMeeting => app_join_next_meeting(mut st, mut vs, host, now_ns)
+        SystemAction.CreateWindowSize => app_open_win_size_form(mut st, "")
         SystemAction.CreateEvent => app_stage_create_event(mut st, mut vs, host, now_ns)
         SystemAction.OpenContacts => if st.platform.is_linux() { app_set_toast(mut st, "Unavailable on Linux", now_ns) } else { app_enter_mode(mut st, mut vs, host, ViewMode.Contacts) }
         SystemAction.OpenChat => app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
@@ -681,13 +694,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.ToggleMenuBarIcon => if st.platform.is_linux() { app_set_toast(mut st, "Unavailable on Linux", now_ns) } else { app_toggle_menu_bar_icon(mut st, host, now_ns) }
         SystemAction.ResetWindowPosition => app_set_toast(mut st, if host_reset_panel_position(host) { "Window position reset" } else { "Couldn't reset window position" }, now_ns)
         SystemAction.SearchFiles => {
-            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
-            if !(st.mode is ViewMode.Root) { return () }
-            app_clear_root_back(mut st)
-            st.scope = SearchScope.Files
-            app_clear_staged_root_args(mut st)
-            app_set_query_plain(mut st, "")
-            app_refresh_results(mut st, mut vs, host)
+            app_search_files(mut st, mut vs, host, "")
         }
         SystemAction.SearchScreenshots => app_enter_screenshots(mut st, mut vs, host, now_ns)
         SystemAction.PickColor => {
@@ -739,7 +746,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
             app_set_toast(mut st, if cnt > 0 { "Restored $cnt hidden items" } else { "No hidden items" }, now_ns)
         }
         SystemAction.EjectAllDisks | SystemAction.ToggleMicMute | SystemAction.KeepAwake | SystemAction.ToggleHiddenFiles | SystemAction.HideOtherApps | SystemAction.UnhideAllApps | SystemAction.RestartFrontmostApp | SystemAction.DismissNotifications => app_run_desktop_system_cmd(mut st, mut vs, host, act, now_ns)
-        SystemAction.WindowLeftHalf | SystemAction.WindowRightHalf | SystemAction.WindowTopHalf | SystemAction.WindowBottomHalf | SystemAction.WindowFirstThird | SystemAction.WindowCenterThird | SystemAction.WindowLastThird | SystemAction.WindowFirstTwoThirds | SystemAction.WindowLastTwoThirds | SystemAction.WindowTopLeftQuarter | SystemAction.WindowTopRightQuarter | SystemAction.WindowBottomLeftQuarter | SystemAction.WindowBottomRightQuarter | SystemAction.WindowMaximize | SystemAction.WindowAlmostMaximize | SystemAction.WindowMaximizeWidth | SystemAction.WindowMaximizeHeight | SystemAction.WindowCenter | SystemAction.WindowReasonableSize | SystemAction.WindowRestore | SystemAction.WindowNextDisplay | SystemAction.WindowPreviousDisplay | SystemAction.WindowMakeLarger | SystemAction.WindowMakeSmaller | SystemAction.WindowMoveUp | SystemAction.WindowMoveDown | SystemAction.WindowMoveLeft | SystemAction.WindowMoveRight | SystemAction.WindowToggleFullscreen => app_run_window_system_action(mut st, mut vs, host, act, now_ns)
+        SystemAction.WindowLeftHalf | SystemAction.WindowRightHalf | SystemAction.WindowTopHalf | SystemAction.WindowBottomHalf | SystemAction.WindowFirstThird | SystemAction.WindowCenterThird | SystemAction.WindowLastThird | SystemAction.WindowFirstTwoThirds | SystemAction.WindowLastTwoThirds | SystemAction.WindowTopLeftQuarter | SystemAction.WindowTopRightQuarter | SystemAction.WindowBottomLeftQuarter | SystemAction.WindowBottomRightQuarter | SystemAction.WindowMaximize | SystemAction.WindowAlmostMaximize | SystemAction.WindowMaximizeWidth | SystemAction.WindowMaximizeHeight | SystemAction.WindowCenter | SystemAction.WindowReasonableSize | SystemAction.WindowRestore | SystemAction.WindowNextDisplay | SystemAction.WindowPreviousDisplay | SystemAction.WindowMakeLarger | SystemAction.WindowMakeSmaller | SystemAction.WindowMoveUp | SystemAction.WindowMoveDown | SystemAction.WindowMoveLeft | SystemAction.WindowMoveRight | SystemAction.WindowToggleFullscreen | SystemAction.WindowPlace { .. } | SystemAction.WindowToEdge { .. } => app_run_window_system_action(mut st, mut vs, host, act, now_ns)
         SystemAction.Restart | SystemAction.ShutDown | SystemAction.LogOut | SystemAction.Sleep | SystemAction.ShowDesktop | SystemAction.OpenTrash | SystemAction.SleepDisplays | SystemAction.LockScreen | SystemAction.StartScreenSaver | SystemAction.ToggleDarkMode | SystemAction.EmptyTrash => app_run_session_action(mut st, host, act, now_ns)
     }
 }

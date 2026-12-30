@@ -1,7 +1,7 @@
 /// CLI handlers and pure helpers for `switchblade ext new | install | remove`.
 namespace switchblade
 
-priv const EXT_CLI_USAGE: str = "usage: switchblade ext <new <slug> [--dir <parent>] | install <source> [--yes] | remove <slug> [--purge] | validate <path> [--json] | list [--demo] [--json] | icons [--json] | logs <slug>>\n"
+priv const EXT_CLI_USAGE: str = "usage: switchblade ext <new <slug> [--dir <parent>] | install <source> [--yes] | remove <slug> [--purge] | validate <path> [--json] | list [--demo] [--json] | icons [--json] | logs <slug> | prefs <slug> [list|get|set|reset]>\n"
 priv const EXT_GITHUB_PART_MAX: u64 = 100
 priv const EXT_CURL_MAX_FILESIZE: str = "16777216"
 
@@ -181,100 +181,6 @@ priv fn ext_github_asset_url(release: ExtGithubRelease, file: str) -> str {
     }
 }
 
-priv fn ext_push_joined(mut buf: std.bytes.Bytes, items: Vec<str>) {
-    for i: u64 in 0..items.len() {
-        if i > 0 { buf.push_str(", ") }
-        buf.push_str(items[i])
-    }
-}
-
-/// Format a human-readable permission summary for `switchblade ext install`.
-priv fn ext_format_permissions(m: ExtManifest) -> str {
-    let buf = std.bytes.Bytes.with_capacity(512)
-    let title = if m.title.len() > 0 { m.title.clone() } else { m.slug.clone() }
-    buf.push_str("$title (${m.slug})")
-    if m.version.len() > 0 { buf.push_str(" v${m.version}") }
-    buf.push_str(" [schema ${m.schema}]\n")
-
-    let names: Vec<str> = Vec.with_capacity<str>(m.commands.len())
-    for c in m.commands { names.push(c.name.clone()) }
-    buf.push_str("Commands (${m.commands.len()}): ")
-    if names.len() == 0 { buf.push_str("none") } else { ext_push_joined(mut buf, names) }
-    buf.push_byte('\n')
-
-    if m.schema == 2 {
-        let g = m.wasm_grants
-        buf.push_str("Memory: ${g.memory_mb} MiB\n")
-        buf.push_str("Permissions:\n")
-        let any_cap = false
-        if g.http.len() > 0 {
-            any_cap = true
-            buf.push_str("  - http: ")
-            for i: u64 in 0..g.http.len() {
-                if i > 0 { buf.push_str(", ") }
-                let host = g.http[i]
-                buf.push_str(host)
-                if std.text.lower(host).starts_with("http://") {
-                    buf.push_str(" (plaintext/LAN)")
-                }
-            }
-            buf.push_byte('\n')
-        }
-        match g.clipboard {
-            .None => ()
-            .Write => { any_cap = true; buf.push_str("  - clipboard: write\n") }
-            .ReadWrite => { any_cap = true; buf.push_str("  - clipboard: read_write\n") }
-        }
-        if g.store { any_cap = true; buf.push_str("  - store: scoped key-value storage\n") }
-        if g.secrets { any_cap = true; buf.push_str("  - secrets: scoped private secret storage\n") }
-        if g.notify { any_cap = true; buf.push_str("  - notify: toasts\n") }
-        if g.open_schemes.len() > 0 {
-            any_cap = true
-            buf.push_str("  - open: ")
-            ext_push_joined(mut buf, g.open_schemes)
-            buf.push_byte('\n')
-        }
-        if g.selection { any_cap = true; buf.push_str("  - selection: read selected text on launch and on your actions\n") }
-        if g.calendar { any_cap = true; buf.push_str("  - calendar: read calendars and events\n") }
-        if g.frontmost_app { any_cap = true; buf.push_str("  - frontmost_app: read the name of the app in front\n") }
-        if g.open_apps.len() > 0 {
-            any_cap = true
-            buf.push_str("  - open_apps: ")
-            ext_push_joined(mut buf, g.open_apps)
-            buf.push_byte('\n')
-        }
-        if g.sensitive { any_cap = true; buf.push_str("  - sensitive: omit from history and frecency\n") }
-        if !any_cap {
-            buf.push_str("  - none (fully isolated)\n")
-        }
-    } else {
-        buf.push_str("Targets:\n")
-        let any_target = false
-        for c in m.commands {
-            if c.argv.len() > 0 {
-                any_target = true
-                buf.push_str("  - argv: ${c.name} (${c.argv[0]})\n")
-            } else if c.applescript.len() > 0 {
-                any_target = true
-                buf.push_str("  - applescript: ${c.name}\n")
-            } else if c.prompt.len() > 0 {
-                any_target = true
-                buf.push_str("  - prompt: ${c.name}\n")
-            } else if c.url.len() > 0 {
-                any_target = true
-                buf.push_str("  - url: ${c.name} (${c.url})\n")
-            }
-        }
-        if m.caps.sensitive {
-            buf.push_str("  - sensitive: omit from history and frecency\n")
-        }
-        if !any_target {
-            buf.push_str("  - none\n")
-        }
-    }
-    bytes_into_str(buf)
-}
-
 priv fn ext_cli_print_diagnostics(diags: Vec<ExtDiagnostic>) needs { std.os.Libc } {
     for d in diags {
         let prefix = if d.severity is ExtDiagSeverity.Warning { "warning: " } else { "" }
@@ -353,13 +259,21 @@ priv fn ext_cli_new(sub_args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Fs } 
     0
 }
 
+priv fn ext_cli_installed(home: str, slug: str) -> ExtInstalled needs { AppServices, std.sys.Fs } {
+    let dest = "${host_extensions_dir(home)}/$slug"
+    if (try std.sys.Fs.stat(dest)).ok() is .None { return .Absent }
+    let parsed = parse_ext_manifest(host_ext_read_manifest(ext_cli_resolve_manifest_path(dest)), false)
+    if parsed.ok { .Present { manifest: parsed.manifest } } else { .Unreadable }
+}
+
 priv fn ext_cli_finish_install(
-    home: str,
+    target: ExtCliTarget,
     manifest_text: str,
     manifest: ExtManifest,
     wasm_bytes: Vec<u8>,
     assume_yes: bool,
-) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home = target.home.clone()
     let slug = manifest.slug.clone()
     if !ext_slug_valid(slug) {
         let _ = std.os.eprint("error: manifest slug '$slug' is invalid\n") ?? ()
@@ -378,6 +292,7 @@ priv fn ext_cli_finish_install(
     }
 
     let _ = std.os.print(ext_format_permissions(manifest)) ?? ()
+    let _ = std.os.print(ext_update_notice(ext_cli_installed(home, slug), manifest)) ?? ()
     if !assume_yes {
         if std.sys.Stdio.is_tty(0) {
             let _ = std.os.print("Install '$slug'? [y/N] ") ?? ()
@@ -429,10 +344,14 @@ priv fn ext_cli_finish_install(
     }
     let title = if manifest.title.len() > 0 { manifest.title.clone() } else { slug.clone() }
     let _ = std.os.print("Installed $title ($slug) to $dest\n") ?? ()
+    if ext_live_call(target, ctl_ext_req_json("ext.reload", slug)) is .Refused { message } {
+        let _ = std.os.eprint("warning: the running Switchblade did not load it ($message). Restart Switchblade.\n") ?? ()
+    }
     0
 }
 
-priv fn ext_cli_install_github(source: str, home: str, assume_yes: bool) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+priv fn ext_cli_install_github(source: str, target: ExtCliTarget, assume_yes: bool) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home = target.home.clone()
     let (owner, repo, tag) = match ext_parse_github_spec(source) {
         .Ok(parts) => parts
         .Err(reason) => {
@@ -485,11 +404,12 @@ priv fn ext_cli_install_github(source: str, home: str, assume_yes: bool) -> u8 n
     } else {
         []
     }
-    ext_cli_finish_install(home, text, parsed.manifest, wasm_bytes, assume_yes)
+    ext_cli_finish_install(target, text, parsed.manifest, wasm_bytes, assume_yes)
 }
 
 /// Handle `switchblade ext install <source> [--yes]`.
-priv fn ext_cli_install(sub_args: Vec<str>, home: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+priv fn ext_cli_install(sub_args: Vec<str>, target: ExtCliTarget) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let home = target.home.clone()
     let source: str = ""
     let assume_yes = false
     for i: u64 in 2..sub_args.len() {
@@ -512,7 +432,7 @@ priv fn ext_cli_install(sub_args: Vec<str>, home: str) -> u8 needs { AppServices
         return 1
     }
     if source.starts_with("github:") {
-        return ext_cli_install_github(source, home, assume_yes)
+        return ext_cli_install_github(source, target, assume_yes)
     }
     let manifest_path = ext_cli_resolve_manifest_path(source)
     let text = host_ext_read_manifest(manifest_path)
@@ -536,11 +456,12 @@ priv fn ext_cli_install(sub_args: Vec<str>, home: str) -> u8 needs { AppServices
     } else {
         []
     }
-    ext_cli_finish_install(home, text, parsed.manifest, wasm_bytes, assume_yes)
+    ext_cli_finish_install(target, text, parsed.manifest, wasm_bytes, assume_yes)
 }
 
 /// Handle `switchblade ext remove <slug> [--purge]`.
-priv fn ext_cli_remove(sub_args: Vec<str>, home: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs } {
+priv fn ext_cli_remove(sub_args: Vec<str>, target: ExtCliTarget) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let home = target.home.clone()
     let slug: str = ""
     let purge = false
     for i: u64 in 2..sub_args.len() {
@@ -577,12 +498,27 @@ priv fn ext_cli_remove(sub_args: Vec<str>, home: str) -> u8 needs { AppServices,
         let _ = std.os.eprint("error: failed to remove '$dest'\n") ?? ()
         return 1
     }
+    let problem = match ext_live_call(target, ctl_ext_req_json("ext.removed", slug)) {
+        .Done => ""
+        .Refused { message } => message.clone()
+        .NotRunning => match ctl_ext_forget_offline(home, slug) {
+            .Ok(_) => ""
+            .Err(message) => message
+        }
+    }
+    if problem.len() > 0 {
+        let kept = if purge { " Its data stays." } else { "" }
+        let _ = std.os.eprint("error: removed the files of $slug, but not its switches: $problem.$kept\n") ?? ()
+        return 1
+    }
     if purge {
         let kv_path = plugin_kv_path(home, slug)
         let secrets_path = plugin_secrets_path(home, slug)
+        let prefs_path = plugin_prefs_path(home, slug)
         let log_path = plugin_log_path(home, slug)
         if kv_path.len() > 0 { Store.unlink(kv_path) }
         if secrets_path.len() > 0 { Store.unlink(secrets_path) }
+        if prefs_path.len() > 0 { Store.unlink(prefs_path) }
         if log_path.len() > 0 { Store.unlink(log_path) }
         let _ = std.os.print("Removed $slug (and purged plugin data)\n") ?? ()
     } else {

@@ -3,8 +3,7 @@ namespace switchblade
 
 @derive(std.Json) priv struct CtlReadinessWire { ready: bool, socket: str, pid: u32, mode: str, demo: bool, headless: bool, viewport: Vec<u32> }
 @derive(std.Json) priv struct CtlQuicklinkWire { keyword: str, name: str, url: str, symbol: str, app: str, takes_query: bool, builtin: bool }
-@derive(std.Json) priv struct CtlSnippetWire { keyword: str, name: str, content: str, symbol: str }
-@derive(std.Json) priv struct CtlRowWire { kind: str, title: str, subtitle: str, url: str, copy_text: str, key: str }
+@derive(std.Json) priv struct CtlRowWire { kind: str, title: str, subtitle: str, url: str, copy_text: str, key: str, section: str }
 @derive(std.Json) priv struct CtlActiveTabWire { found: bool, url: str, title: str, browser: str }
 
 pub fn ctl_ok_json(data_json: str) -> str {
@@ -94,8 +93,8 @@ pub enum ControlOp {
     Status, Inspect, Screenshot, LogsTail, Quit, Show, Hide, Pin, ReloadShaders, Reload, DevSet,
     Mode, Toast, ActiveTab, Search, Run, OpenUrl, Commands,
     QuicklinksList, QuicklinksAdd, QuicklinksRemove, QuicklinksSaveTab,
-    SnippetsList, SnippetsAdd, SnippetsRemove, Import, OpenCodeUrl, OpenCodePassword, AiModel,
-    ConfigList, ConfigGet, ConfigSet, ConfigReset, Unknown,
+    SnippetsList, SnippetsAdd, SnippetsSet, SnippetsRemove, Import, OpenCodeUrl, OpenCodePassword, AiModel,
+    ConfigList, ConfigGet, ConfigSet, ConfigReset, ExtReload, ExtRemoved, ExtPrefs, Unknown,
 }
 
 /// Map a control request's `op` string onto the verb it names; anything else is `Unknown`.
@@ -111,10 +110,11 @@ priv fn control_parse_op(op: str) -> ControlOp {
         "commands" => ControlOp.Commands, "quicklinks.list" => ControlOp.QuicklinksList,
         "quicklinks.add" => ControlOp.QuicklinksAdd, "quicklinks.remove" => ControlOp.QuicklinksRemove,
         "quicklinks.save_tab" => ControlOp.QuicklinksSaveTab, "snippets.list" => ControlOp.SnippetsList,
-        "snippets.add" => ControlOp.SnippetsAdd, "snippets.remove" => ControlOp.SnippetsRemove,
+        "snippets.add" => ControlOp.SnippetsAdd, "snippets.set" => ControlOp.SnippetsSet, "snippets.remove" => ControlOp.SnippetsRemove,
         "import" => ControlOp.Import,
         "config.list" => ControlOp.ConfigList, "config.get" => ControlOp.ConfigGet,
         "config.set" => ControlOp.ConfigSet, "config.reset" => ControlOp.ConfigReset,
+        "ext.reload" => ControlOp.ExtReload, "ext.removed" => ControlOp.ExtRemoved, "ext.prefs" => ControlOp.ExtPrefs,
         "ai_model" | "ai-model" => ControlOp.AiModel,
         "opencode_url" | "opencode-url" | "opencode.url" => ControlOp.OpenCodeUrl,
         "opencode_password" | "opencode-password" | "opencode.password" => ControlOp.OpenCodePassword,
@@ -133,16 +133,6 @@ priv fn ctl_quicklinks_list_json(links: Vec<Quicklink>) -> str {
     let out: Vec<CtlQuicklinkWire> = Vec.with_capacity(links.len())
     for l in links { out.push(ctl_quicklink_wire(l)) }
     std.json.encode<Vec<CtlQuicklinkWire>>(out)
-}
-
-priv fn ctl_snippet_wire(s: Snippet) -> CtlSnippetWire {
-    CtlSnippetWire { keyword: s.keyword.clone(), name: s.name.clone(), content: s.content.clone(), symbol: s.symbol.clone() }
-}
-
-priv fn ctl_snippets_list_json(store: SnippetStore) -> str {
-    let out: Vec<CtlSnippetWire> = Vec.with_capacity(store.items.len())
-    for s in store.items { out.push(ctl_snippet_wire(s)) }
-    std.json.encode<Vec<CtlSnippetWire>>(out)
 }
 
 priv fn ctl_row_kind_name(k: DisplayRowKind) -> str {
@@ -178,6 +168,7 @@ priv fn ctl_rows_json(rows: Vec<DisplayRow>) -> str {
         out.push(CtlRowWire {
             kind: ctl_row_kind_name(r.kind), title: r.title.clone(), subtitle: r.subtitle.clone(),
             url: r.url.clone(), copy_text, key,
+            section: match r.category { .Some(c) => c.title(), .None => "" },
         })
     }
     std.json.encode<Vec<CtlRowWire>>(out)
@@ -198,42 +189,9 @@ priv fn ctl_find_quicklink(links: Vec<Quicklink>, kw: str) -> Option<Quicklink> 
     .None
 }
 
-/// Resolve a snippet selector for removal: prefer a case-insensitive keyword match over a name
-/// match so row order can never delete a differently-keyed snippet whose name matches, and refuse
-/// ambiguous matches instead of deleting the first row.
-priv fn ctl_find_snippet_by_kw(store: SnippetStore, kw: str) -> Result<SnippetId, str> {
-    let low = std.text.lower(std.text.trim(kw))
-    let kw_hit: Option<SnippetId> = .None
-    for s in store.items {
-        if s.keyword_lower.len() > 0 && s.keyword_lower == low {
-            if kw_hit is .Some { return .Err("ambiguous snippet keyword: $kw") }
-            kw_hit = .Some(s.id)
-        }
-    }
-    if kw_hit is .Some(id) { return .Ok(id) }
-    let name_hit: Option<SnippetId> = .None
-    for s in store.items {
-        if s.name_lower == low {
-            if name_hit is .Some { return .Err("ambiguous snippet name: $kw") }
-            name_hit = .Some(s.id)
-        }
-    }
-    match name_hit {
-        .Some(id) => .Ok(id)
-        .None => .Err("snippet not found: $kw")
-    }
-}
-
 priv fn ctl_ok_saved_quicklink(links: Vec<Quicklink>, kw: str) -> str {
     match ctl_find_quicklink(links, kw) {
         .Some(saved) => ctl_ok_encode(ctl_quicklink_wire(saved))
-        .None => ctl_ok_json("{\"saved\":true}")
-    }
-}
-
-priv fn ctl_ok_saved_snippet(store: SnippetStore, id: SnippetId) -> str {
-    match SnippetStore.index_of(store, id) {
-        .Some(idx) => ctl_ok_encode(ctl_snippet_wire(store.items[idx]))
         .None => ctl_ok_json("{\"saved\":true}")
     }
 }
@@ -245,6 +203,8 @@ priv struct CtlQuicklinkMutation {
     select_kw: str = ""
     toast_kw: str = ""
     renamed: Option<(str, str)> = Option<(str, str)>.None
+    /// The key of the link that `QuicklinksRemove` deleted.
+    removed: Option<str> = .None
 }
 
 priv fn ctl_opt_str(req: std.json.Value, key: str, fallback: str) -> str {
@@ -309,7 +269,12 @@ priv fn ctl_mutate_quicklinks(
     if persist && !save_quicklink_change(home, links, next) {
         return CtlQuicklinkMutation { reply: ctl_err_json("failed to persist quicklinks") }
     }
-    CtlQuicklinkMutation { ok: true, reply, next, select_kw, toast_kw, renamed }
+    let removed: Option<str> = if op is ControlOp.QuicklinksRemove {
+        for q in links { if !next.any(|n: Quicklink| -> bool { n.keyword_lower == q.keyword_lower }) { break Option<str>.Some(quicklink_key(q)) } } else { Option<str>.None }
+    } else {
+        .None
+    }
+    CtlQuicklinkMutation { ok: true, reply, next, select_kw, toast_kw, renamed, removed }
 }
 
 /// Switch to `raw_mode` (any `ViewMode` alias or onboarding step), returning its canonical mode name.
@@ -368,6 +333,13 @@ priv fn ctl_live_root_rows(st: LauncherState, q: str, limit: u64, include_clips:
         inject_root_clipboard_hits(mut rows, st.clipboard, st.overrides.clip_in_search, q, now_s, limit)
         inject_root_contact_hits(mut rows, st.live.contacts, st.overrides.contacts_opened, st.platform, q, limit)
     }
+    if root_category(q) is .Some(category) {
+        if allow_priv || category != RootCategory.Snippets {
+            let items = root_category_rows(st, category, rows, now_s)
+            root_insert_category(mut rows, move items)
+            rows.truncate(limit)
+        }
+    }
     rows
 }
 
@@ -418,7 +390,7 @@ priv fn ctl_dispatch_live(
             let path = json_trimmed(req, "path")
             if path.len() == 0 { return ctl_err_json("path is required") }
             let private_mode = st.mode is ViewMode.Clipboard || st.mode is ViewMode.Contacts || st.mode is ViewMode.Translate || st.mode is ViewMode.Snippets || st.mode is ViewMode.Chat || st.mode is ViewMode.Schedule || st.mode is ViewMode.Storage
-                || (st.mode is ViewMode.Plugin && plugin_shows_private(st.live.plugin.grants))
+                || (st.mode is ViewMode.Plugin && st.live.plugin.shows_private())
             if st.redacts_private() && (private_mode || root_has_contact(st) || root_has_clipboard(st) || root_has_snippet(st) || root_has_secret(st) || st.overlay.paste_deck.open || template_form_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
                 return ctl_err_json("privacy_gate: pass --allow-private or use --demo")
             }
@@ -536,7 +508,9 @@ priv fn ctl_dispatch_live(
         ControlOp.QuicklinksAdd | ControlOp.QuicklinksRemove | ControlOp.QuicklinksSaveTab => {
             let m = ctl_mutate_quicklinks(st.catalog.quicklinks, parsed_op, req, st.home, st.is_live(), host, st.run_mode())
             if m.ok {
-                st.catalog.quicklinks = m.next
+                app_set_quicklinks(mut st, host, m.next.clone())
+                let forgot = if m.removed is .Some(key) { app_forget_hotkey(mut st, host, key) } else { true }
+                if !forgot { app_set_toast(mut st, "Couldn’t save shortcuts", now_ns) }
                 if m.renamed is .Some(pair) { app_migrate_quicklink_key(mut st, host, move pair) }
                 app_refresh_catalog_targets(mut st, host, now_ns)
                 if st.mode is ViewMode.Quicklinks { app_refilter_quicklinks(mut st, m.select_kw) }
@@ -548,12 +522,13 @@ priv fn ctl_dispatch_live(
         ControlOp.SnippetsList => if st.redacts_private() {
             ctl_err_json("privacy_gate: pass --allow-private or use --demo")
         } else {
-            ctl_ok_json(ctl_snippets_list_json(st.catalog.snippets))
+            ctl_ok_json(ctl_snippets_list_json(st.catalog.snippets, st.catalog.snippet_usage))
         },
-        ControlOp.SnippetsAdd | ControlOp.SnippetsRemove => {
-            let m = ctl_mutate_snippets(st.catalog.snippets.clone(), parsed_op, req, st.home, st.is_live())
+        ControlOp.SnippetsAdd | ControlOp.SnippetsSet | ControlOp.SnippetsRemove => {
+            let m = ctl_mutate_snippets(st.catalog.snippets.clone(), CtlSnippetEdit { op: parsed_op, req: req.clone(), home: st.home.clone(), persist: st.is_live(), usage: st.catalog.snippet_usage.clone(), redact: st.redacts_private() })
             if m.ok {
                 st.catalog.snippets = m.next
+                if m.removed is .Some(key) && SnippetUsage.forget(mut st.catalog.snippet_usage, key) { app_save_snippet_usage(st) }
                 app_refresh_catalog_targets(mut st, host, now_ns)
                 app_sync_snippet_expander(st, host)
                 if st.mode is ViewMode.Snippets { app_refilter_snippets(mut st, m.select_id) }
@@ -599,6 +574,7 @@ priv fn ctl_dispatch_live(
             }
             reply
         }
+        ControlOp.ExtReload | ControlOp.ExtRemoved | ControlOp.ExtPrefs => ctl_ext_dispatch_live(mut st, mut vs, host, parsed_op, req, now_ns),
         ControlOp.Unknown => ctl_err_json("unknown op: $op_str"),
     }
 }
@@ -685,21 +661,12 @@ priv fn ctl_offline_mutate_quicklinks(home: str, op: ControlOp, req: std.json.Va
     let m = ctl_mutate_quicklinks(links, op, req, home, true, HostHandle { raw: 0 }, RunMode.Live)
     if m.ok {
         if m.renamed is .Some(pair) { ctl_migrate_quicklink_key_offline(home, move pair) }
+        if m.removed is .Some(key) && host_read_config(home, "overrides.tsv") is ConfigRead.Text { text } {
+            let ov = OverrideStore.decode_tsv(text)
+            if OverrideStore.clear_hotkey(mut ov, key) { save_override_store(home, ov) }
+        }
     }
     m.reply
-}
-
-priv fn ctl_offline_mutate_snippets(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, std.sys.Fs } {
-    if home.len() == 0 {
-        return ctl_mutate_snippets(load_snippet_store(home), op, req, home, true).reply
-    }
-    let lock_fd = try { ctl_lock_offline_config(home, "snippets.tsv")? } catch {
-        std.sys.IoError { .. } => return ctl_err_json("failed to lock snippets")
-    }
-    defer std.sys.Fs.close_quiet(move lock_fd)
-    let snips = load_snippet_store(home)
-    if snips.read_failed { return ctl_err_json("Could not read snippets") }
-    ctl_mutate_snippets(move snips, op, req, home, true).reply
 }
 
 /// Offline control fallback when Switchblade.app is not running: config-backed quicklinks/snippets, OpenCode URL/password, active browser tab, and status.
@@ -732,9 +699,9 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
         }
         ControlOp.SnippetsList => {
             let snips = load_snippet_store(home)
-            if snips.read_failed { ctl_err_json("Could not read snippets") } else { ctl_ok_json(ctl_snippets_list_json(snips)) }
+            if snips.read_failed { ctl_err_json("Could not read snippets") } else { ctl_ok_json(ctl_snippets_list_json(snips, load_snippet_usage(home))) }
         }
-        ControlOp.SnippetsAdd | ControlOp.SnippetsRemove => {
+        ControlOp.SnippetsAdd | ControlOp.SnippetsSet | ControlOp.SnippetsRemove => {
             ctl_offline_mutate_snippets(home, parsed_op, req)
         }
         ControlOp.Import => ctl_import_offline(home, req),
@@ -762,7 +729,8 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
         ControlOp.Commands => ctl_ok_json(deep_link_catalog_json(Platform.detect())),
         ControlOp.Inspect | ControlOp.Screenshot | ControlOp.LogsTail | ControlOp.Quit
             | ControlOp.Show | ControlOp.Hide | ControlOp.Pin | ControlOp.Reload | ControlOp.ReloadShaders | ControlOp.DevSet
-            | ControlOp.Mode | ControlOp.Toast | ControlOp.Run | ControlOp.OpenUrl | ControlOp.Unknown => {
+            | ControlOp.Mode | ControlOp.Toast | ControlOp.Run | ControlOp.OpenUrl
+            | ControlOp.ExtReload | ControlOp.ExtRemoved | ControlOp.ExtPrefs | ControlOp.Unknown => {
             let app = if std.os.macos() { "Switchblade.app" } else { "Switchblade" }
             ctl_err_json("Switchblade is not running — launch $app or --headless-daemon to run '$op_str'")
         }

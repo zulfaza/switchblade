@@ -290,7 +290,8 @@ static CGEventRef sk_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     if (fx & SK_FX_HYPER_MODS) CGEventSetFlags(event, CGEventGetFlags(event) | ui_shortcut_flags(sk_hyper_mods(&g_sk)));
     uint64_t recorder = visible ? atomic_load(&g_sk_recorder) : 0;
     uint32_t held_mods = 0;
-    bool edge = recorder && sk_recorder_edge(&g_sk, was_held, &in, &held_mods);
+    uint64_t edge_host = sk_recorder_edge(&g_sk, was_held, &in, &held_mods)
+        ? sk_edge_host(&g_sk, recorder, visible ? atomic_load(&g_sk_host) : 0) : 0;
     if (!recorder && (fx & SK_FX_HYPER_QUICK)) quick = g_sk.hyper_quick;
     SkBatch batch;
     batch.count = 0;
@@ -311,9 +312,9 @@ static CGEventRef sk_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef 
     }
     pthread_mutex_unlock(&g_sk_mu);
     if (batch.count) sk_finish_batch(batch, (fx & SK_FX_SPILL) != 0);
-    if (edge) dispatch_async(dispatch_get_main_queue(), ^{
+    if (edge_host) dispatch_async(dispatch_get_main_queue(), ^{
         if (atomic_load(&g_sk_recorder) == recorder && !atomic_load(&g_sk_shutdown))
-            (void)blood_ui_post_event(recorder, SWITCHBLADE_EV_MODS, held_mods, 0, 0);
+            (void)blood_ui_post_event(edge_host, SWITCHBLADE_EV_MODS, held_mods, 0, 0);
     });
     uint64_t target_host = atomic_load(&g_sk_host);
     // No desktop pointer crosses shutdown; the main queue resolves the host.

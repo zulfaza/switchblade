@@ -1,0 +1,77 @@
+/// `{snippet:Name}` references: each becomes the text of the snippet it names before anything else
+/// reads the template, so arguments, the cursor and the clipboard behave as if the text was typed there.
+namespace switchblade
+
+/// How many references deep a snippet may go.
+priv const SNIPPET_NEST_DEPTH: u64 = 5
+/// References one template may resolve in total, so a library that fans out cannot stall expansion.
+priv const SNIPPET_NEST_REFS: u64 = 256
+/// Bytes that references may add to one template.
+priv const SNIPPET_NEST_BYTES: u64 = 65_536
+
+/// A template while its references are inlined: `path` holds the snippets around the current text.
+priv struct SnippetNesting {
+    path: Vec<SnippetId>
+    refs: u64 = 0
+    bytes: u64 = 0
+    out: std.bytes.Bytes
+}
+
+/// The snippet `name` refers to, ignoring case: by name first, then by keyword; the first row wins.
+priv fn snippet_index_named(st: SnippetStore, name: str) -> Option<u64> {
+    let low = std.text.lower(std.text.trim(name))
+    for i: u64 in 0..st.items.len() { if st.items[i].name_lower == low { return .Some(i) } }
+    for i: u64 in 0..st.items.len() { if st.items[i].keyword_lower == low { return .Some(i) } }
+    .None
+}
+
+/// Append `content` with its references inlined.
+priv fn snippet_inline_into(st: SnippetStore, content: str, mut n: SnippetNesting) {
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) == '{' && snippet_parse_placeholder(content, i) is .Some(p) {
+            if p.token is SnippetToken.Nested(name) && n.path.len() <= SNIPPET_NEST_DEPTH && n.refs < SNIPPET_NEST_REFS {
+                if snippet_index_named(st, name) is .Some(target) {
+                    let inner = st.items[target]
+                    if !n.path.contains(inner.id) && n.bytes + inner.content.len() <= SNIPPET_NEST_BYTES {
+                        n.refs = n.refs + 1
+                        n.bytes = n.bytes + inner.content.len()
+                        n.out.push_str(content[run..i])
+                        n.path.push(inner.id)
+                        snippet_inline_into(st, inner.content, mut n)
+                        n.path.truncate(n.path.len() - 1)
+                        run = p.end
+                    }
+                }
+            }
+            i = p.end
+        } else {
+            i = i + 1
+        }
+    }
+    n.out.push_str(content[run..content.len()])
+}
+
+/// The text of snippet `s` with nested snippets inlined. A reference that is missing, points back into
+/// its own chain, or goes past the limits stays as written.
+pub fn SnippetStore.template(st: SnippetStore, s: Snippet) -> str {
+    snippet_inlined(st, s.id, s.content)
+}
+
+/// `content` with nested snippets inlined, as the text of snippet `id`.
+priv fn snippet_inlined(st: SnippetStore, id: SnippetId, content: str) -> str {
+    if !std.text.contains(content, "{snippet") { return content.clone() }
+    let n = SnippetNesting { path: [id], out: std.bytes.Bytes.with_capacity(content.len() + 256) }
+    snippet_inline_into(st, content, mut n)
+    bytes_into_str(n.out)
+}
+
+/// Why a typed keyword cannot expand the draft `ed`, or "" when it can.
+priv fn snippet_size_note(st: SnippetStore, ed: SnippetEditorState) -> str {
+    let kw = mig_trim_ws(ed.keyword.text)
+    if kw.len() < 2 || !ed.enabled { return "" }
+    let id = if ed.editing is .Some(s) { s.id } else { SnippetId { raw: 0 } }
+    if snippet_inlined(st, id, ed.content.text).len() <= SNIPPET_MAX_TEMPLATE_UTF8 { return "" }
+    "Over 16 KB, so typing $kw does not expand it. Paste it from the list."
+}
