@@ -50,6 +50,11 @@ uint64_t               switchblade_thumbs_resolve(SwitchbladeThumbCache *tc, uin
 uint64_t               switchblade_thumbs_evict(SwitchbladeThumbCache *tc, const uint8_t *path, uint64_t path_len);
 void                   switchblade_thumbs_destroy(SwitchbladeThumbCache *tc);
 
+// File previews (file_preview_mac.m): a retained first page or frame, NULL for other types or on failure.
+CGImageRef switchblade_file_preview_image(NSURL *url, CGFloat max_px);
+// False for a missing file and for one whose contents are only in the cloud, which a read would download.
+bool       switchblade_file_is_local(const char *path);
+
 // System helpers (sys_mac.m, sys_media_mac.m, sys_schedule_mac.m).
 typedef void (*Gui2ColorPickCb)(void *ctx, bool picked, uint8_t r, uint8_t g, uint8_t b);
 typedef void (*Gui2QuickLookCloseCb)(void *ctx);
