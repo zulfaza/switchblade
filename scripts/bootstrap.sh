@@ -30,7 +30,8 @@ fi
 ensure_std_store
 
 # 2. Persistent local codesigning cert (never ad-hoc, so Accessibility/Camera/Calendar permissions stick)
-if [ -n "${SWITCHBLADE_CODESIGN_ID:-}" ] || grep -Eq '(5NZ4Q7NXJ4|"Switchblade Local Dev")' < <(security find-identity -v -p codesigning 2>/dev/null); then
+. "$ROOT/scripts/signing.sh"
+if [ -n "$(local_sign_id)" ]; then
   echo "bootstrap.sh: persistent codesign identity already present in Keychain."
 else
   echo "bootstrap.sh: creating persistent self-signed code-signing cert 'Switchblade Local Dev' in login Keychain..."
