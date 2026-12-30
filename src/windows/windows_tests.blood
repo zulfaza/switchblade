@@ -351,21 +351,23 @@ test "live Windows Close and Quit wait for a fresh snapshot before dropping rows
         app_exec_window_action(mut st, host, RowActionKind.WinClose, 100)
         assert st.live.windows.items.len() == 3 && st.live.windows.selected == 0
         assert st.overlay.toast == "Closing window…"
-        assert st.live.windows.pending_action is PendingWindowAction.Close { wid: 42, pid: 1001 }
+        assert st.live.windows.closing.len() == 1 && st.live.windows.closing[0].wid == 42
 
-        // App declines WM_CLOSE: worker snapshot still includes row 42, so no false success toast.
+        // App declines WM_CLOSE: snapshots still include row 42, and the wait goes on to its limit.
         app_windows_on_ready(mut st, host, 1002)
         assert st.live.windows.items.len() == 3 && st.live.windows.items[st.live.windows.filtered[st.live.windows.selected]].wid == 42
-        assert st.overlay.toast == "Window is still open"
-        assert st.live.windows.pending_action is PendingWindowAction.None
+        app_windows_quit_tick(mut st, host, 100 + WIN_CLOSE_LIMIT_NS - 1)
+        app_windows_on_ready(mut st, host, 1002)
+        assert st.overlay.toast == "Closing window…" && st.live.windows.closing.len() == 1
+        app_windows_quit_tick(mut st, host, 100 + WIN_CLOSE_LIMIT_NS)
+        assert st.overlay.toast == "Window is still open" && app_windows_quit_due(st) is .None
 
         // App accepts WM_CLOSE: worker snapshot omits row 42, row disappears and toast confirms.
         app_exec_window_action(mut st, host, RowActionKind.WinClose, 200)
         WindowsSimControl.set_windows_tsv(two_left)
         app_windows_on_ready(mut st, host, 1003)
         assert st.live.windows.items.len() == 2 && st.live.windows.items[0].wid == 43
-        assert st.overlay.toast == "Closed window"
-        assert st.live.windows.pending_action is PendingWindowAction.None
+        assert st.overlay.toast == "Closed window" && st.live.windows.closing.len() == 0
 
         // Quit keeps all rows for the process, and a declined Quit is not reported as done.
         app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, 300)
@@ -379,6 +381,22 @@ test "live Windows Close and Quit wait for a fresh snapshot before dropping rows
         app_windows_on_ready(mut st, host, 1005)
         assert st.live.windows.items.len() == 1 && st.live.windows.items[0].wid == 44
         assert st.overlay.toast == "Quit Notepad" && !windows_quitting(st.live.windows, 1001)
+
+        // The snapshots for a quit app do not end the wait for another window.
+        WindowsSimControl.set_windows_tsv(two_left)
+        app_windows_on_ready(mut st, host, 1006)
+        st.live.windows.selected = 0
+        app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, 400)
+        st.live.windows.selected = 1
+        app_exec_window_action(mut st, host, RowActionKind.WinClose, 410)
+        app_windows_on_ready(mut st, host, 1007)
+        assert st.overlay.toast == "Closing window…" && st.live.windows.closing.len() == 1 && windows_quitting(st.live.windows, 1001)
+        WindowsSimControl.set_windows_tsv("WINS_V1\n${row_b}")
+        app_windows_on_ready(mut st, host, 1008)
+        assert st.overlay.toast == "Closed window" && st.live.windows.closing.len() == 0 && windows_quitting(st.live.windows, 1001)
+        WindowsSimControl.set_windows_tsv(one_left)
+        app_windows_on_ready(mut st, host, 1009)
+        assert st.live.windows.items.len() == 1 && app_windows_quit_due(st) is .None
 
         // Rejected Close/Minimize (pid 0 forces false without disabling Windows.Sim.request)
         // keeps the list untouched and queues a refresh to drop stale rows.
