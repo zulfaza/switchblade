@@ -72,7 +72,8 @@ test "Clipboard ⌘K offers Paste as Plain Text, Save as Snippet and Ask AI for 
     let plain_i = acts.find_index(|a: RowAction| -> bool { a.kind is RowActionKind.PastePlainClip }) ?? 0
     assert plain_i >= 2 && acts[plain_i].shortcut == "⌥⇧↵" && acts[plain_i].divider_before
     let save_i = acts.find_index(|a: RowAction| -> bool { a.kind is RowActionKind.SaveClipSnippet }) ?? 0
-    assert save_i > plain_i && acts[save_i].shortcut == "⌘S" && acts[save_i].divider_before
+    assert save_i > plain_i && acts[save_i].shortcut == "⌘S"
+    assert acts[save_i - 1].kind is RowActionKind.EditClip && acts[save_i - 1].shortcut == "⌘E" && acts[save_i - 1].divider_before
     assert acts[save_i + 1].kind is RowActionKind.AskAiAboutClip && acts[save_i + 1].shortcut == "⌘J"
     assert acts[save_i + 2].kind is RowActionKind.PinClip
     assert filter_actions(acts, "plain").len() >= 1 && filter_actions(acts, "snippet").len() == 1
@@ -418,4 +419,69 @@ test "text that an ignore rule matches is not kept from an image" {
     assert ClipboardHistory.record_image(mut h, "/tmp/demo/shot.png", 10, 10, 1)
     assert clip_keep_scan_record(mut h, o, "/tmp/demo/shot.png\tthis is classified")
     assert h.items[0].ocr_text == "" && ClipboardHistory.pending_ocr_paths(h).len() == 0
+}
+
+test "a new text keeps the id, place, pin, time and source of a clip, and drops its formatting" {
+    let h = cr_history()
+    assert ClipboardHistory.record(mut h, "first draft", 100)
+    h.items[0].src_bundle = "com.demo.notes"
+    h.items[0].src_name = "Notes"
+    assert ClipboardHistory.set_top_rich(mut h, "", "<b>first draft</b>")
+    h.items[0].pinned = true
+    assert ClipboardHistory.record(mut h, "newer", 200)
+    let id = h.items[1].id
+    assert ClipboardHistory.edit_text(mut h, id, "first draft", "https://example.com/a") is .None
+    let back = ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(h))
+    for e in [h.items[1].clone(), back.items[1].clone()] {
+        assert e.text == "https://example.com/a" && e.kind is ClipKind.Link
+        assert e.pinned && e.copied_at_s == 100 && e.src_bundle == "com.demo.notes" && e.src_name == "Notes"
+        assert !clip_has_rich(e)
+    }
+    assert h.items[1].id == id && h.items.len() == 2
+}
+
+test "an edit is refused when the clip changed, or the text is blank, too long or already an entry" {
+    let h = cr_history()
+    assert ClipboardHistory.record(mut h, "one", 100)
+    assert ClipboardHistory.record(mut h, "two", 200)
+    let id = h.items[0].id
+    assert ClipboardHistory.edit_text(mut h, id, "old", "three") == Option<ClipEditRefusal>.Some(ClipEditRefusal.Gone)
+    assert ClipboardHistory.edit_text(mut h, id, "two", " \n") == Option<ClipEditRefusal>.Some(ClipEditRefusal.Blank)
+    assert ClipboardHistory.edit_text(mut h, id, "two", std.text.repeat("a", CLIP_MAX_BYTES + 1)) == Option<ClipEditRefusal>.Some(ClipEditRefusal.TooLong)
+    assert ClipboardHistory.edit_text(mut h, id, "two", "one") == Option<ClipEditRefusal>.Some(ClipEditRefusal.Duplicate)
+    assert h.items[0].text == "two" && h.items[1].text == "one"
+}
+
+test "⌘E edits the selected text clip in place and keeps the draft when an ignore rule matches" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = cr_launcher()
+        st.overrides.ignored_patterns = ["*hush*"]
+        app_refresh_results(mut st, mut vs, host)
+        let ix = st.input.clip_indices[0]
+        let old = st.clipboard.items[ix].clone()
+        assert old.kind.is_text() && cr_offers(old, RowActionKind.EditClip)
+        app_handle_key(mut st, mut vs, host, 'e', MOD_CMD, 100)
+        assert snip_editor_open(st) && st.overlay.snip_ed.content.text == old.text
+        SnippetEditorState.insert_text(mut st.overlay.snip_ed, " hush")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 110)
+        assert snip_editor_open(st) && st.overlay.snip_ed.note.len() > 0
+        assert st.clipboard.items[ix].text == old.text
+        SnippetEditorState.select_all(mut st.overlay.snip_ed)
+        SnippetEditorState.insert_text(mut st.overlay.snip_ed, "fixed")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_SHIFT, 120)
+        SnippetEditorState.insert_text(mut st.overlay.snip_ed, "text")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 130)
+        assert !snip_editor_open(st) && st.mode is ViewMode.Clipboard
+        assert st.clipboard.items[ix].text == "fixed\ntext" && st.clipboard.items[ix].id == old.id
+
+        app_handle_key(mut st, mut vs, host, 'e', MOD_CMD, 140)
+        SnippetEditorState.insert_text(mut st.overlay.snip_ed, "lost")
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 150)
+        assert !snip_editor_open(st) && st.clipboard.items[ix].text == "fixed\ntext"
+        for e in st.clipboard.items {
+            if !e.kind.is_text() { assert !cr_offers(e, RowActionKind.EditClip) }
+        }
+    }
 }
