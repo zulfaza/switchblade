@@ -28,14 +28,22 @@ priv fn app_plugin_sync_background(mut st: LauncherState, host: HostHandle, now_
     app_plugin_sync_menu_bars(mut st, host)
 }
 
-/// Plan the next run of the job `uri_key` after a run ended.
-priv fn app_plugin_background_done(mut st: LauncherState, uri_key: str, ok: bool) needs { std.sys.Clock } {
+/// Plan the next run of the job `uri_key` after a run ended, and keep how the run ended.
+priv fn app_plugin_background_done(mut st: LauncherState, uri_key: str, end: PluginRunEnd) needs { std.sys.Clock } {
+    let ok = !(end is .Failed { .. })
+    ext_run_record(mut st.live.plugin_root, uri_key, .Schedule, end, now_epoch_s())
     let i = plugin_background_index(st.live.plugin_root, uri_key) ?? return ()
     let failures = if ok { 0 } else { std.num.min(st.live.plugin_root.background[i].failures + 1, 32) }
     let delay = plugin_background_delay_s(st.live.plugin_root.background[i].interval_s, failures)
     st.live.plugin_root.background[i].failures = failures
     st.live.plugin_root.background[i].due_s = now_epoch_s() + delay
     if !ok { host_log(mut st.logs, "switchblade: background run of $uri_key failed ($failures in a row), next in ${delay}s") }
+}
+
+priv fn plugin_background_took_ms(run: PluginBackgroundRun) -> u64 needs { std.sys.Clock } {
+    let started_ns = if run.deadline_ns > PLUGIN_BG_RUN_NS { run.deadline_ns - PLUGIN_BG_RUN_NS } else { 0 }
+    let now_ns = std.sys.Clock.now()
+    if now_ns > started_ns { (now_ns - started_ns) / 1_000_000 } else { 0 }
 }
 
 /// Keep `run` while it waits for an answer, else close it and plan the next one.
@@ -50,14 +58,17 @@ priv fn app_plugin_background_settle(mut st: LauncherState, host: HostHandle, ur
         .Some(i) => st.live.plugin_root.background[i].module.grants.clone()
         .None => plugin.Grants {}
     }
-    if ok && run.inst.in_flight_count() > 0 { run.inst.log_host_error("stopped: too many answers in one run", now_epoch_s() * 1000) }
+    let flooded = ok && run.inst.in_flight_count() > 0
+    if flooded { run.inst.log_host_error("stopped: too many answers in one run", now_epoch_s() * 1000) }
     let finished = ok && run.inst.in_flight_count() == 0 && app_plugin_menu_bar_render(mut st, host, uri_key, grants, mut run.inst)
     let slug = match at {
         .Some(i) => st.live.plugin_root.background[i].module.slug.clone()
         .None => ""
     }
+    let took_ms = plugin_background_took_ms(run)
+    let end: PluginRunEnd = if finished { .Finished { took_ms } } else { .Failed { reason: if flooded { "too many answers in one run" } else { plugin_trap_reason(run.inst) }, took_ms } }
     app_plugin_background_close(mut st, host, slug, move run)
-    app_plugin_background_done(mut st, uri_key, finished)
+    app_plugin_background_done(mut st, uri_key, end)
 }
 
 priv fn app_plugin_background_start(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
@@ -66,15 +77,18 @@ priv fn app_plugin_background_start(mut st: LauncherState, host: HostHandle, idx
     let title = st.live.plugin_root.background[idx].title.clone()
     let command = st.live.plugin_root.background[idx].command.clone()
     if plugin_load_prefs(st.home, module.slug, module.prefs).incomplete(module.prefs) {
-        app_plugin_background_done(mut st, uri_key, true)
+        app_plugin_background_done(mut st, uri_key, .Skipped)
         return ()
     }
     let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
-    let .Some((inst, outcome)) = plugin_root_spawn(mut st, host, module, .Schedule { name: command }, now_ns) else {
-        app_plugin_background_done(mut st, uri_key, false)
-        return ()
+    let (inst, outcome) = match plugin_root_spawn(mut st, host, module, PluginRootStart { trigger: .Schedule { name: command }, origin: .Schedule }, now_ns) {
+        .Ok(pair) => pair
+        .Err(reason) => {
+            app_plugin_background_done(mut st, uri_key, .Failed { reason, took_ms: 0 })
+            return ()
+        }
     }
-    let ctx = PluginRootEffectCtx { slug: module.slug.clone(), title, instance_id, grants: module.grants.clone(), background: true }
+    let ctx = PluginRootEffectCtx { slug: module.slug.clone(), title, instance_id, grants: module.grants.clone(), origin: .Schedule }
     let req_map: Vec<(u64, u64)> = []
     let (ok, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, outcome, now_ns, 0)
     let run = PluginBackgroundRun { inst: move inst, instance_id, req_map: move req_map, deadline_ns: now_ns + PLUGIN_BG_RUN_NS, events: 1 }
@@ -88,7 +102,7 @@ priv fn app_plugin_background_send_event(mut st: LauncherState, host: HostHandle
     let uri_key = st.live.plugin_root.background[idx].uri_key.clone()
     let module = st.live.plugin_root.background[idx].module.clone()
     let title = st.live.plugin_root.background[idx].title.clone()
-    let ctx = PluginRootEffectCtx { slug: module.slug.clone(), title, instance_id: run.instance_id, grants: module.grants.clone(), background: true }
+    let ctx = PluginRootEffectCtx { slug: module.slug.clone(), title, instance_id: run.instance_id, grants: module.grants.clone(), origin: .Schedule }
     let turn = plugin_root_turn(st, host, ctx, now_ns)
     run.events += 1
     let ok = match run.inst.send_event(event, turn) {
@@ -127,7 +141,7 @@ priv fn app_plugin_background_tick(mut st: LauncherState, host: HostHandle, now_
                 run.inst.log_host_error("stopped: the run did not end in ${PLUGIN_BG_RUN_NS / 1_000_000_000} seconds", now_s * 1000)
                 app_plugin_background_close(mut st, host, slug, move run)
             }
-            app_plugin_background_done(mut st, uri_key, false)
+            app_plugin_background_done(mut st, uri_key, .Failed { reason: "the run did not end in ${PLUGIN_BG_RUN_NS / 1_000_000_000} seconds", took_ms: PLUGIN_BG_RUN_NS / 1_000_000 })
         } else if st.live.plugin_root.background[i].run is .Some {
             running += 1
         } else if start is .None && !st.visible && plugin_background_is_due(st.live.plugin_root.background[i], now_s) {

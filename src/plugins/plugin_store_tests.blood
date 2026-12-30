@@ -297,7 +297,7 @@ test "a module compiles once for each file version, and the log tells why a run 
             std.sys.Fs.write(path, pt_build_wasm([0x42, 0x01], [0x41, 0x00], []))?
             let module = PluginModule { slug: "feeds", version: "1", wasm_path: path.clone(), grants: plugin.Grants {}, prefs: [] }
             for _ in 0..2 {
-                let .Some((inst, _)) = plugin_root_spawn(mut st, host, module, .Schedule { name: "top" }, 1_000) else { assert false; return }
+                let .Ok((inst, _)) = plugin_root_spawn(mut st, host, module, PluginRootStart { trigger: .Schedule { name: "top" }, origin: .Schedule }, 1_000) else { assert false; return }
                 inst.close()
                 assert st.live.plugin_root.modules.entries.len() == 1
             }
@@ -305,12 +305,98 @@ test "a module compiles once for each file version, and the log tells why a run 
 
             // The new file traps in plugin_init.
             std.sys.Fs.write(path, pt_build_wasm([0x00, 0x42, 0x01], [0x41, 0x00], []))?
-            assert plugin_root_spawn(mut st, host, module, .Schedule { name: "top" }, 1_000) is .None
+            assert plugin_root_spawn(mut st, host, module, PluginRootStart { trigger: .Schedule { name: "top" }, origin: .Schedule }, 1_000) is .Err(_)
             assert st.live.plugin_root.modules.entries.len() == 1 && st.live.plugin_root.modules.entries[0].stamp != first
             assert Store.read_private(plugin_log_path(st.home, "feeds")).contains("[ERROR] did not start: ")
             std.sys.Fs.remove(path)?
-            assert plugin_root_spawn(mut st, host, module, .Schedule { name: "top" }, 1_000) is .None
+            assert plugin_root_spawn(mut st, host, module, PluginRootStart { trigger: .Schedule { name: "top" }, origin: .Schedule }, 1_000) is .Err(_)
             assert Store.read_private(plugin_log_path(st.home, "feeds")).contains("could not read the module file")
         }
+    }
+}
+
+test "a control request runs a plugin command in its own session and asks before a destructive action" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Extensions.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-pst-call-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.catalog.exts = prt_background_catalog("")
+            let path = "$tmp/p.wasm"
+            st.catalog.exts.packs[0].wasm_path = path.clone()
+            let drawn = plugin.encode_view(plugin.list(plugin.ListOptions {
+                filter: .Host,
+                items: [
+                    plugin.item("a", "Alder", plugin.ItemOptions { actions: [plugin.action("open", "Open")] }),
+                    plugin.item("b", "Birch", plugin.ItemOptions { actions: [plugin.action("cut", "Cut Down", plugin.ActionOptions { destructive: true })] }),
+                ],
+            }))
+            let body: Vec<u8> = [0x41, 0x00, 0x41]
+            pt_push_sleb_i32(mut body, drawn.len().to_i32())
+            for b in [0x10u8, 0x00, 0x41, 0x00] { body.push(b) }
+            std.sys.Fs.write(path, pt_build_wasm([0x42, 0x01], body, drawn))?
+
+            let ran = json_get(json_parse(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"ext.run\",\"key\":\"feeds/top\"}", 1_000)) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            let id = json_u64(ran, "session", 0)
+            assert json_str(ran, "state") == "ready" && id > 0
+            assert json_items(json_get(ran, "view") ?? std.json.Value.Null, "rows").len() == 2
+            assert st.mode is ViewMode.Root && st.live.plugin.inst is .None
+
+            let cut = "{\"op\":\"ext.act\",\"session\":$id,\"item\":\"b\",\"action\":\"cut down\""
+            assert ctl_dispatch_live(mut st, mut vs, host, "$cut}", 2_000).contains("--confirm")
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "$cut,\"confirm\":true}", 3_000))
+            assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"ext.act\",\"session\":$id,\"item\":\"b\"}", 3_000).contains("--action")
+            let filtered = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"ext.view\",\"session\":$id,\"query\":\"ald\"}", 4_000)
+            assert filtered.contains("Alder") && !filtered.contains("Birch")
+            assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"ext.submit\",\"session\":$id}", 4_000))
+
+            // Nobody asks for the session any more.
+            app_plugin_tick(mut st, host, 5_000 + EXT_CALL_IDLE_NS)
+            assert st.live.plugin_root.calls.len() == 0
+
+            // A module that stops is an error reply, and `ext.status` keeps the reason.
+            std.sys.Fs.write(path, pt_build_wasm([0x00, 0x42, 0x01], [0x41, 0x00], []))?
+            assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"ext.run\",\"key\":\"ext:feeds/top\"}", 6_000))
+            let status = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"ext.status\",\"key\":\"ext:feeds/top\"}", 6_000)
+            assert status.contains("\"source\":\"cli\"") && status.contains("\"ok\":false")
+        }
+    }
+}
+
+test "a control request keeps the switches, the privacy gate and the arguments of an extension" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.catalog.exts = prt_background_catalog("[[commands]]\nname = \"tool\"\ntitle = \"Tool\"\nargv = [\"/bin/echo\", \"{arg}\"]\n[[commands.arguments]]\nname = \"word\"\nplaceholder = \"a word\"\n")
+        let run = "{\"op\":\"ext.run\",\"key\":\"feeds/top\"}"
+        st.catalog.exts.packs[0].wasm_grants = plugin.Grants { selection: true }
+        assert ctl_dispatch_live(mut st, mut vs, host, run, 1_000).contains("privacy_gate")
+        st.catalog.exts.packs[0].wasm_grants = plugin.Grants { clipboard: .ReadWrite }
+        assert ctl_dispatch_live(mut st, mut vs, host, run, 1_000).contains("privacy_gate")
+        st.catalog.exts.packs[0].wasm_grants = plugin.Grants {}
+        assert OverrideStore.set_ext_on(mut st.overrides, "ext:feeds/top", false)
+        assert ctl_dispatch_live(mut st, mut vs, host, run, 1_000).contains("switched off")
+        assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"ext.run\",\"key\":\"feeds/none\"}", 1_000).contains("ext:feeds/none")
+        assert st.live.plugin_root.calls.len() == 0
+    }
+}
+
+test "the output of a process reaches only the call that started it" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, false)
+        let module = PluginModule { slug: "tools", version: "1", wasm_path: "", grants: plugin.Grants {}, prefs: [] }
+        st.live.plugin_root.calls.push(ExtCall { id: 7, uri_key: "ext:tools/say", title: "Say", module, no_view: false, selection: "", started_ns: 0, deadline_ns: 9_000, used_ns: 0 })
+        assert !app_ext_call_result(mut st, ScriptRunResult { exit_code: 0, mode: ScriptMode.FullOutput, path: "ext:tools/say", output: "x" }, 1)
+        assert app_ext_call_result(mut st, ScriptRunResult { exit_code: 0, mode: ScriptMode.FullOutput, path: "ctl:9", output: "x" }, 1)
+        assert st.live.plugin_root.calls[0].state is .Running
+        assert app_ext_call_result(mut st, ScriptRunResult { exit_code: 3, mode: ScriptMode.FullOutput, path: "ctl:7", output: "no such word\n" }, 2)
+        let reply = ext_call_reply(st.live.plugin_root.calls[0], ExtCallPage {})
+        assert !ctl_response_is_ok(reply) && reply.contains("exit code 3") && reply.contains("\"output\":\"no such word\"")
     }
 }

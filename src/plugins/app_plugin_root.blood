@@ -2,6 +2,8 @@
 /// and Root widget strip refreshes (`[[widgets]]`).
 namespace switchblade
 
+priv const PLUGIN_PREFS_MISSING: str = "required preferences are not set"
+
 priv fn plugin_root_toast(
     mut st: LauncherState,
     host: HostHandle,
@@ -19,34 +21,33 @@ priv fn plugin_root_toast(
     }
 }
 
-/// Start an instance outside `ViewMode.Plugin`. It never opens the preferences form.
+/// Start an instance outside `ViewMode.Plugin`, or say why it did not start. It never opens the preferences form.
 priv fn plugin_root_spawn(
     mut st: LauncherState,
     host: HostHandle,
     module: PluginModule,
-    trigger: plugin.Trigger,
+    start: PluginRootStart,
     now_ns: u64,
-) -> Option<(plugin.host.PluginInstance, plugin.host.TurnOutcome)> needs { AppServices, std.sys.Clock } {
+) -> Result<(plugin.host.PluginInstance, plugin.host.TurnOutcome), str> needs { AppServices, std.sys.Clock } {
     let PluginModule { slug, version, wasm_path, grants, prefs } = module
-    if wasm_path.len() == 0 { return .None }
+    if wasm_path.len() == 0 { return .Err("the extension has no module file") }
     let saved = plugin_load_prefs(st.home, slug, prefs)
-    if saved.incomplete(prefs) { return .None }
+    if saved.incomplete(prefs) { return .Err(PLUGIN_PREFS_MISSING) }
     let at = match plugin_modules_load(mut st.live.plugin_root.modules, wasm_path, grants.memory_mb) {
         .Ok(i) => i
         .Err(reason) => {
             plugin_log_failure(st.home, slug, reason, now_epoch_s() * 1000)
-            return .None
+            return .Err(reason)
         }
     }
     let kv = if grants.store { plugin_load_kv(plugin_kv_path(st.home, slug)) } else { plugin.host.PluginKv.new() }
     let secrets = if grants.secrets { plugin_load_kv(plugin_secrets_path(st.home, slug)) } else { plugin.host.PluginKv.new() }
-    let background = trigger is .Schedule { .. }
-    let turn = if background { plugin_time_turn(now_ns) } else { plugin_make_turn(st, host, grants, now_ns) }
+    let turn = plugin_origin_turn(st, host, start.origin, grants, now_ns)
     let init_ctx = plugin.InitContext {
-        trigger: trigger.clone(),
+        trigger: start.trigger.clone(),
         plugin: plugin.Info { slug: slug.clone(), version: version.clone() },
         settings: saved.settings(prefs),
-        selection: .None,
+        selection: if start.origin is .Call { .. } && turn.selected_text.len() > 0 { .Some(turn.selected_text.clone()) } else { .None },
         env: plugin.Env {
             platform: plugin_abi_platform(st.platform),
             theme: plugin_abi_theme(st),
@@ -56,12 +57,12 @@ priv fn plugin_root_spawn(
         mono_ms: turn.mono_ms,
         last_trap: .None,
     }
-    let cfg = plugin.host.Config { background }
+    let cfg = plugin.host.Config { background: start.origin is .Schedule }
     match plugin.host.PluginInstance.spawn_compiled(st.live.plugin_root.modules.entries[at].compiled, grants, cfg, kv, secrets, init_ctx, turn) {
-        .Ok(pair) => .Some(pair)
+        .Ok(pair) => .Ok(pair)
         .Err(trap) => {
             plugin_log_failure(st.home, slug, trap.reason, trap.at_ms)
-            .None
+            .Err(trap.reason.clone())
         }
     }
 }
@@ -71,12 +72,11 @@ priv struct PluginRootEffectCtx {
     title: str
     instance_id: u64
     grants: plugin.Grants
-    background: bool = false
+    origin: PluginRunOrigin = .Panel
 }
 
-/// The host facts for one turn of `ctx`. A background run gets the time only.
 priv fn plugin_root_turn(st: LauncherState, host: HostHandle, ctx: PluginRootEffectCtx, now_ns: u64) -> plugin.host.TurnInput needs { Clipboard, Input, std.sys.Clock } {
-    if ctx.background { plugin_time_turn(now_ns) } else { plugin_make_turn(st, host, ctx.grants, now_ns) }
+    plugin_origin_turn(st, host, ctx.origin, ctx.grants, now_ns)
 }
 
 /// Apply `outcome.effects` and drain depth-bounded follow-up events on a detached `inst`.
@@ -135,9 +135,13 @@ priv fn plugin_root_drain_outcome(
                     let kind = if clip.concealed { ClipboardWriteKind.ConcealedSecret } else { ClipboardWriteKind.Standard }
                     let _ = Clipboard.write_text(host, clip.text, kind)
                 }
+                if ctx.origin is .Call { .. } { ext_call_note(mut st, ctx.instance_id, .Copied { text: if clip.concealed { .None } else { .Some(clip.text.clone()) } }) }
             }
             .ClipPaste { req_id, clip, hide } => {
-                if clip.concealed {
+                if ctx.origin is .Call { .. } {
+                    if clip.concealed { let _ = Clipboard.write_text(host, clip.text, ClipboardWriteKind.ConcealedSecret) }
+                    ext_call_note(mut st, ctx.instance_id, if clip.concealed { .Copied { text: .None } } else { .Paste { text: clip.text.clone() } })
+                } else if clip.concealed {
                     let _ = Clipboard.write_text(host, clip.text, ClipboardWriteKind.ConcealedSecret)
                     plugin_root_toast(mut st, host, ctx.title, ctx.slug, "Copied secret", now_ns)
                     if hide && st.visible && st.is_live() { want_hide = true }
@@ -150,21 +154,33 @@ priv fn plugin_root_drain_outcome(
                 }
                 follow_ups.push(.PasteDone { id: req_id, result: .Ok(()) })
             }
-            .Toast { message } => plugin_root_toast(mut st, host, ctx.title, ctx.slug, message, now_ns)
-            .OpenUrl { url } => { let _ = Extensions.open_url(url) }
+            .Toast { message } => if ctx.origin is .Call { .. } {
+                ext_call_note(mut st, ctx.instance_id, .Toast { text: message.clone() })
+            } else {
+                plugin_root_toast(mut st, host, ctx.title, ctx.slug, message, now_ns)
+            }
+            .OpenUrl { url } => {
+                let opened = Extensions.open_url(url)
+                if ctx.origin is .Call { .. } { ext_call_note(mut st, ctx.instance_id, .Opened { target: url.clone(), ok: opened }) }
+            }
             .CalendarRead { req_id, read, may_prompt } => {
-                let ask = PluginCalendarAsk { slug: ctx.slug.clone(), instance_id: ctx.instance_id, req_id, read: read.clone(), may_prompt }
+                let ask = PluginCalendarAsk { slug: ctx.slug.clone(), instance_id: ctx.instance_id, req_id, read: read.clone(), may_prompt: may_prompt && !(ctx.origin is .Call { .. }) }
                 if app_plugin_read_calendar(mut st, host, ask) is .Some(answer) { follow_ups.push(answer) }
             }
             .OpenApp { bundle_id } => {
-                if app_plugin_open_app(st, bundle_id) is .Some(problem) { plugin_root_toast(mut st, host, ctx.title, ctx.slug, problem, now_ns) }
+                let failed = app_plugin_open_app(st, bundle_id)
+                if ctx.origin is .Call { .. } {
+                    ext_call_note(mut st, ctx.instance_id, .Opened { target: bundle_id.clone(), ok: failed is .None })
+                } else if failed is .Some(problem) {
+                    plugin_root_toast(mut st, host, ctx.title, ctx.slug, problem, now_ns)
+                }
             }
             .ClosePanel => {
                 if st.visible { want_hide = true }
             }
             .StoreDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, mut inst, false)
             .SecretsDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, mut inst, true)
-            .YieldRequested => ()
+            .YieldRequested => ext_call_yielded(mut st, ctx.instance_id)
         }
     }
     for ev in outcome.pending_events {
@@ -396,8 +412,8 @@ priv fn app_plugin_inline_query_one(
         .None => {
             instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
             st.live.plugin_root.inline_providers[idx].instance_id = instance_id
-            let spawned = plugin_root_spawn(mut st, host, module, .Inline { name: command }, now_ns)
-            let .Some((fresh, init_out)) = spawned else {
+            let spawned = plugin_root_spawn(mut st, host, module, PluginRootStart { trigger: .Inline { name: command } }, now_ns)
+            let .Ok((fresh, init_out)) = spawned else {
                 st.live.plugin_root.inline_providers[idx].instance_id = 0
                 st.live.plugin_root.inline_providers[idx].trapped = true
                 return ()
@@ -679,8 +695,8 @@ priv fn app_plugin_refresh_widgets(
         if plugin_load_prefs(st.home, slug, module.prefs).incomplete(module.prefs) { continue }
         let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
         st.live.plugin_root.plugin_widgets[i].instance_id = instance_id
-        let spawned = plugin_root_spawn(mut st, host, module, .Widget { name }, now_ns)
-        let .Some((inst, outcome)) = spawned else {
+        let spawned = plugin_root_spawn(mut st, host, module, PluginRootStart { trigger: .Widget { name } }, now_ns)
+        let .Ok((inst, outcome)) = spawned else {
             st.live.plugin_root.plugin_widgets[i].instance_id = 0
             st.live.plugin_root.plugin_widgets[i].trapped = true
             continue
