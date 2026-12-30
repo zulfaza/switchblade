@@ -12,7 +12,7 @@
 //     -Ilibs/switchblade_host/mac -Ilibs/ui/mac \
 //     -framework Cocoa -framework Security -framework IOKit -framework ImageIO \
 //     -framework UniformTypeIdentifiers -framework Quartz -framework AVFoundation \
-//     -framework CoreAudio -framework Contacts \
+//     -framework CoreAudio -framework CoreMedia -framework Contacts \
 //     -framework EventKit -framework Vision \
 //     libs/switchblade_host/mac/host_sec_tests.m -o /tmp/switchblade_host_sec_tests && \
 //   /tmp/switchblade_host_sec_tests
@@ -31,6 +31,8 @@
 #include "app_folders_mac.m"
 #include "sys_mac.m"
 #include "sys_media_mac.m"
+#include "file_preview_mac.m"
+#include "pdf_text_mac.m"
 #include "sys_schedule_mac.m"
 #include "contacts_mac.m"
 #include "audio_mac.m"
