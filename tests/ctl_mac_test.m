@@ -64,6 +64,12 @@ void switchblade_desktop_notify_host(uint64_t host, int32_t menu_a) {
     (void)menu_a;
 }
 
+OSStatus g2_ae_permission(NSString *target_id, bool ask_user) {
+    (void)target_id;
+    (void)ask_user;
+    return procNotFound;
+}
+
 NSString *gui2_subtask_run_blocking(
     NSString *exe_path,
     NSArray<NSString *> *args,

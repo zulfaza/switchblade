@@ -122,6 +122,12 @@ bool     gui2_bluetooth_perm_prompt_active(void);
 // Open Browser Tabs Automation prompt (tabs_mac.m).
 bool     gui2_tabs_perm_prompt_active(void);
 
+// Shared Automation (Apple Events) permission preflight for a running app identifier (media_mac.m,
+// backed by ae_perm_mac.h). Returns procNotFound without touching TCC when the target is not
+// running, demotes ask_user on the main thread, and bounds silent checks with a single process-wide
+// probe pool so a wedged target returns errAETimeout instead of stalling callers.
+OSStatus g2_ae_permission(NSString *target_id, bool ask_user);
+
 // Bounded blur-suppression guard for async/non-modal permission prompts (matches the 60 s AX cap).
 // Prevents an ignored notification banner or stalled TCC callback from keeping the panel open forever.
 #define DESKTOP_PERM_SUPPRESS_MAX_NS (60uLL * 1000000000uLL)

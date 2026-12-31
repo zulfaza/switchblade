@@ -51,10 +51,25 @@ priv fn quit_path_is_bg_helper(p_low: str) -> bool {
         && !std.text.starts_with(p_low, "/system/library/coreservices/applications/")
 }
 
-/// True when `a` is Switchblade itself, Finder, core desktop shell infrastructure, or a nested background helper.
-priv fn app_is_protected_from_quit_all(a: AppRecord) -> bool {
-    if app_is_switchblade_self(a) { return true }
-    let bid = std.text.lower(std.text.trim(a.bundle_id))
+priv fn quit_strip_win_ext(low: str) -> str {
+    if (std.text.ends_with(low, ".exe") || std.text.ends_with(low, ".lnk")) && low.len() >= 4 {
+        std.text.trim(low[0..low.len() - 4])
+    } else {
+        low
+    }
+}
+
+priv struct QuitIdentity {
+    app_id: str = ""
+    title: str = ""
+    path: str = ""
+    canon_path: str = ""
+    is_windows: bool = false
+}
+
+/// Shared protection check for Finder, core desktop shell infrastructure, and nested background helpers.
+priv fn quit_identity_is_protected(id: QuitIdentity) -> bool {
+    let bid = std.text.lower(std.text.trim(id.app_id))
     for sys_bid in [
         "com.apple.finder", "com.apple.dock", "com.apple.windowserver",
         "com.apple.systemuiserver", "com.apple.controlcenter",
@@ -65,8 +80,8 @@ priv fn app_is_protected_from_quit_all(a: AppRecord) -> bool {
     ] {
         if bid == sys_bid { return true }
     }
-    let t_low = std.text.lower(std.text.trim(a.title))
-    let stem = quit_app_stem_lower(a.path)
+    let t_low = std.text.lower(std.text.trim(id.title))
+    let stem = quit_app_stem_lower(id.path)
     for sys_name in [
         "finder", "dock", "windowserver", "systemuiserver",
         "controlcenter", "control center",
@@ -76,18 +91,20 @@ priv fn app_is_protected_from_quit_all(a: AppRecord) -> bool {
         if t_low == sys_name || stem == sys_name { return true }
     }
     // Windows shell processes: quitting them would take the desktop with it.
-    let p_low = std.text.lower(a.path)
-    let c_low = std.text.lower(a.canon_path)
-    let win_like = quit_path_is_windows(a.path)
-        || quit_path_is_windows(a.canon_path)
-        || quit_path_is_windows(a.bundle_id)
-        || is_win_apps_folder_path(a.path)
+    let p_low = std.text.lower(id.path)
+    let c_low = std.text.lower(id.canon_path)
+    let win_like = id.is_windows
+        || quit_path_is_windows(id.path)
+        || quit_path_is_windows(id.canon_path)
+        || quit_path_is_windows(id.app_id)
+        || is_win_apps_folder_path(id.path)
         || std.text.ends_with(p_low, ".lnk")
         || std.text.ends_with(p_low, ".exe")
         || std.text.ends_with(c_low, ".exe")
     if win_like {
-        let canon_stem = quit_app_stem_lower(a.canon_path)
-        let bid_stem = quit_app_stem_lower(a.bundle_id)
+        let win_stem = quit_strip_win_ext(stem)
+        let canon_stem = quit_strip_win_ext(quit_app_stem_lower(id.canon_path))
+        let bid_stem = quit_strip_win_ext(quit_app_stem_lower(id.app_id))
         for sys_name in [
             "explorer", "file explorer", "windows explorer", "dwm", "sihost",
             "ctfmon", "taskhostw", "searchhost", "startmenuexperiencehost",
@@ -96,12 +113,35 @@ priv fn app_is_protected_from_quit_all(a: AppRecord) -> bool {
             "services", "lsass", "smss", "wininit", "fontdrvhost",
             "switchblade", "switchblade-dev", "switchblade dev",
         ] {
-            if t_low == sys_name || stem == sys_name || canon_stem == sys_name || bid_stem == sys_name {
+            if t_low == sys_name || win_stem == sys_name || canon_stem == sys_name || bid_stem == sys_name {
                 return true
             }
         }
     }
-    quit_path_is_bg_helper(std.text.lower(a.path)) || quit_path_is_bg_helper(std.text.lower(a.canon_path))
+    quit_path_is_bg_helper(p_low) || quit_path_is_bg_helper(c_low)
+}
+
+/// True when `a` is Switchblade itself, Finder, core desktop shell infrastructure, or a nested background helper.
+priv fn app_is_protected_from_quit_all(a: AppRecord) -> bool {
+    if app_is_switchblade_self(a) { return true }
+    let bid = std.text.lower(std.text.trim(a.bundle_id))
+    quit_identity_is_protected(QuitIdentity {
+        app_id: bid,
+        title: a.title.clone(),
+        path: a.path.clone(),
+        canon_path: a.canon_path.clone(),
+    })
+}
+
+/// True when a resolved frontmost app (even if absent from the catalog) must not be quit.
+priv fn quit_front_is_protected(front_bid: str, front_name: str, is_windows: bool) -> bool {
+    quit_front_is_self(front_bid, front_name)
+        || quit_identity_is_protected(QuitIdentity {
+            app_id: front_bid.clone(),
+            title: front_name.clone(),
+            path: front_bid.clone(),
+            is_windows,
+        })
 }
 
 priv fn quit_front_is_self(front_bid: str, front_name: str) -> bool {

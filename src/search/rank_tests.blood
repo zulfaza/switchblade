@@ -626,3 +626,61 @@ test "exact multi-word title outranks same words in another order across Root so
     let spaced = build_root_rows_borrowed(cat, idx, [], [], links, snips.items, scripts, [], [], [], exts, rates, usage, ov, "  yaml   to  json ", SearchScope.Root, ctx)
     assert spaced.len() >= 2 && spaced[0].title == "YAML to JSON" && (spaced[0].receipt.class is MatchClass.Exact)
 }
+
+test "short prefix command beats mid-word substring app on em while prefix apps keep leading (#1553)" {
+    let idx = SearchIndex.from_entries([])
+    let cmds = builtin_commands_for(Platform.MacOS)
+    let ov = OverrideStore.new()
+    let now = 1795608000
+    let ctx = RootQueryContext { now_s: now, tz_offset_s: 0, platform: Platform.MacOS, limit: 12 }
+
+    for running in ["0", "1"] {
+        let tsv = std.text.join([
+            "/System/Applications/Reminders.app\t/System/Applications/Reminders.app\t/System/Applications\tcom.apple.reminders\tReminders\t\t\t2\t1\t$running\t1795500000",
+            "/Applications/Safari.app\t/Applications/Safari.app\t/Applications\tcom.apple.Safari\tSafari\t\t\t3\t1\t0\t1795500000",
+            "/Applications/Chrome.app\t/Applications/Chrome.app\t/Applications\tcom.google.Chrome\tChrome\t\t\t3\t1\t0\t1795500000",
+        ], "\n")
+        let cat = CatalogIndex.parse_tsv("$tsv\n", "/Users/alex")
+
+        // Cold: title-prefix Empty Trash beats mid-word R[em]inders whether idle or running.
+        let cold_em = build_root_rows(cat, idx, cmds, [], [], [], [], [], UsageStore.new(), ov, "em", SearchScope.Root, ctx)
+        assert rk_pos(cold_em, "Empty Trash") < rk_pos(cold_em, "Reminders")
+
+        // Cold prefix apps still beat prefix commands on shared 2-char prefixes.
+        let cold_sa = build_root_rows(cat, idx, cmds, [], [], [], [], [], UsageStore.new(), ov, "sa", SearchScope.Root, ctx)
+        assert cold_sa.len() >= 1 && cold_sa[0].title == "Safari"
+        let cold_ch = build_root_rows(cat, idx, cmds, [], [], [], [], [], UsageStore.new(), ov, "ch", SearchScope.Root, ctx)
+        assert cold_ch.len() >= 1 && cold_ch[0].title == "Chrome"
+        let cold_re = build_root_rows(cat, idx, cmds, [], [], [], [], [], UsageStore.new(), ov, "re", SearchScope.Root, ctx)
+        assert cold_re.len() >= 1 && cold_re[0].title == "Reminders"
+
+        // Repeated launches of Empty Trash via any of these queries put it at #1 on "em",
+        // even when Reminders has also been opened repeatedly via "re".
+        for q in ["em", "emp", "empty", "empty trash"] {
+            let usage = UsageStore.new()
+            for i: i64 in 0..3 {
+                UsageStore.record_launch(mut usage, "app:/System/Applications/Reminders.app", "re", now - 300 + i * 10)
+                UsageStore.record_launch(mut usage, "cmd:empty_trash", q, now - 100 + i * 10)
+            }
+            let warm_em = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "em", SearchScope.Root, ctx)
+            assert warm_em.len() >= 2 && warm_em[0].uri_key == "cmd:empty_trash"
+            let warm_re = build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, "re", SearchScope.Root, ctx)
+            assert warm_re.len() >= 1 && warm_re[0].title == "Reminders"
+        }
+    }
+
+    // A single launch of Empty Trash does not hijack a well-used prefix app on "em".
+    let emacs_cat = CatalogIndex.parse_tsv(
+        "/Applications/Emacs.app\t/Applications/Emacs.app\t/Applications\torg.gnu.Emacs\tEmacs\t\t\t3\t1\t0\t1795500000\n",
+        "/Users/alex",
+    )
+    for q in ["em", "emp", "empty", "empty trash"] {
+        let usage = UsageStore.new()
+        for i: i64 in 0..5 {
+            UsageStore.record_launch(mut usage, "app:/Applications/Emacs.app", "emacs", now - 300 + i * 10)
+        }
+        UsageStore.record_launch(mut usage, "cmd:empty_trash", q, now - 10)
+        let rows = build_root_rows(emacs_cat, idx, cmds, [], [], [], [], [], usage, ov, "em", SearchScope.Root, ctx)
+        assert rows.len() >= 2 && rows[0].title == "Emacs"
+    }
+}

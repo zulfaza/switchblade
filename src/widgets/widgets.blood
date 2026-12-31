@@ -285,20 +285,86 @@ pub fn WidgetConfig.decode_tsv(raw: str) -> WidgetConfig {
     }
 }
 
-priv fn build_weather_widget(w: WeatherState) -> Option<ActiveWidget> {
+priv fn weather_cached_trail(city: str) -> str {
+    if city.len() > 0 { "$city · Cached" } else { "Cached" }
+}
+
+/// True once a cached forecast has aged past its fetch hour (1 h) or crossed local midnight.
+/// Synthetic demo forecasts carry `epoch_s == 0` and keep `"Now"`/`"Today"` untouched.
+priv fn weather_widget_aged(w: WeatherState, now_s: i64) -> bool {
+    if !w.has_forecast { return false }
+    if w.fetched_s <= 0 { return true }
+    if (w.hourly.len() > 0 && w.hourly[0].label != "Now")
+        || (w.daily.len() > 0 && w.daily[0].day_label != "Today")
+    {
+        return true
+    }
+    if now_s <= w.fetched_s { return false }
+    let has_parsed_hours = w.hourly.len() > 0 && w.hourly[0].epoch_s > 0
+    if has_parsed_hours || (w.hourly.len() == 0 && w.daily.len() == 0) {
+        let off_s = if w.hourly.len() > 0 { w.hourly[0].offset_s } else { 0 }
+        let fetched_day = dt_floor_div(w.fetched_s + off_s, DT_DAY_S)
+        let now_day = dt_floor_div(now_s + off_s, DT_DAY_S)
+        return now_day != fetched_day || now_s - w.fetched_s > 3600
+    }
+    false
+}
+
+priv fn build_weather_widget(w: WeatherState, now_s: i64) -> Option<ActiveWidget> {
     if !w.has_forecast { return .None }
-    let (cond, sym, ink) = weather_cond_info(w.code, w.is_day)
     let city = if find_sub_from(w.location_label, ",", 0) is .Some(ci) {
         w.location_label[0..ci].clone()
     } else {
         w.location_label.clone()
     }
+    let aged = weather_widget_aged(w, now_s)
+    if aged && w.fetched_s > 0 && now_s > w.fetched_s {
+        for i: u64 in 1..w.hourly.len() {
+            let h = w.hourly[i]
+            if h.epoch_s > 0 && now_s >= h.epoch_s && now_s < h.epoch_s + 3600 {
+                let (cond, sym, ink) = weather_cond_info(h.code, h.is_day)
+                return .Some(ActiveWidget {
+                    kind: WidgetKind.Weather,
+                    symbol: sym,
+                    title: weather_fmt_temp(h.temp_x10, w.units),
+                    detail: cond,
+                    trail: weather_cached_trail(city),
+                    icon_ink: ink,
+                })
+            }
+        }
+        let off_s = if w.hourly.len() > 0 { w.hourly[0].offset_s } else { 0 }
+        let now_day = dt_floor_div(now_s + off_s, DT_DAY_S)
+        let today_iso = dt_ymd(now_day)
+        for d in w.daily {
+            if d.iso_date == today_iso {
+                let local_h = ((now_s + off_s) - now_day * DT_DAY_S).to_f32() / 3600.0
+                let (rise, set_h): (f32, f32) = if w.hourly.len() > 0 && w.hourly[0].sunrise < w.hourly[0].sunset {
+                    (w.hourly[0].sunrise, w.hourly[0].sunset)
+                } else {
+                    (6.0, 18.0)
+                }
+                let (cond, sym, ink) = weather_cond_info(d.code, local_h >= rise && local_h < set_h)
+                let hi = weather_fmt_temp(d.hi_x10, w.units)
+                let lo = weather_fmt_temp(d.lo_x10, w.units)
+                return .Some(ActiveWidget {
+                    kind: WidgetKind.Weather,
+                    symbol: sym,
+                    title: "H:$hi L:$lo",
+                    detail: cond,
+                    trail: weather_cached_trail(city),
+                    icon_ink: ink,
+                })
+            }
+        }
+    }
+    let (cond, sym, ink) = weather_cond_info(w.code, w.is_day)
     .Some(ActiveWidget {
             kind: WidgetKind.Weather,
             symbol: sym,
             title: weather_fmt_temp(w.temp_x10, w.units),
             detail: cond,
-            trail: city,
+            trail: if aged { weather_cached_trail(city) } else { city },
             icon_ink: ink,
         })
 }
@@ -376,7 +442,7 @@ priv fn build_active_root_widgets(
                 }
             }
             WidgetKind.Weather => {
-                if build_weather_widget(w) is .Some(aw) { out.push(aw) }
+                if build_weather_widget(w, now_s) is .Some(aw) { out.push(aw) }
             }
             WidgetKind.Clipboard => {
                 if clip.items.len() > 0 {

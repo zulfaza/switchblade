@@ -94,7 +94,7 @@ typedef void (STDMETHODCALLTYPE *SbwDwDrawLayoutFn)(void *, SbwD2DPointF, void *
 typedef HRESULT (STDMETHODCALLTYPE *SbwDwEndDrawFn)(void *, UINT64 *, UINT64 *);
 
 __declspec(dllimport) HRESULT WINAPI DWriteCreateFactory(UINT32 type, const IID *iid, IUnknown **factory);
-__declspec(dllimport) HRESULT WINAPI D2D1CreateFactory(UINT32 type, const IID *iid, const void *options, void **factory);
+typedef HRESULT (WINAPI *SbwD2D1CreateFactoryFn)(UINT32 type, const IID *iid, const void *options, void **factory);
 
 static const IID sbw_iid_dwrite_factory = {
     0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 }
@@ -123,6 +123,7 @@ typedef struct {
 
 static SbwDwState g_sbw_dw;
 static INIT_ONCE g_sbw_dw_once = INIT_ONCE_STATIC_INIT;
+static INIT_ONCE g_sbw_d2d_once = INIT_ONCE_STATIC_INIT;
 
 static inline bool sbw_dw_family_index(SbwDwState *st, const WCHAR *name, UINT32 *ix) {
     if (!st->fonts || !name) return false;
@@ -158,13 +159,8 @@ static inline BOOL CALLBACK sbw_dw_init_once(PINIT_ONCE once, PVOID param, PVOID
                                    (IUnknown **)&st->dwrite)) || !st->dwrite) {
         return TRUE;
     }
-    if (FAILED(D2D1CreateFactory(SBW_D2D_FACTORY_MULTI, &sbw_iid_d2d1_factory, NULL, &st->d2d))) {
-        st->d2d = NULL; // GDI icons still work; only color emoji is unavailable.
-    }
     if (FAILED(SBW_DW_CALL(st->dwrite, 3, SbwDwGetSystemFontsFn, &st->fonts, FALSE)) || !st->fonts) {
-        sbw_dw_rel(st->d2d);
         sbw_dw_rel(st->dwrite);
-        st->d2d = NULL;
         st->dwrite = NULL;
         return TRUE;
     }
@@ -180,6 +176,30 @@ static inline BOOL CALLBACK sbw_dw_init_once(PINIT_ONCE once, PVOID param, PVOID
 static inline SbwDwState *sbw_dw_state(void) {
     InitOnceExecuteOnce(&g_sbw_dw_once, sbw_dw_init_once, NULL, NULL);
     return &g_sbw_dw;
+}
+
+// Load d2d1.dll only when color emoji rendering actually needs CreateWicBitmapRenderTarget;
+// GDI symbol and text-mask icons never touch Direct2D (or its WARP software rasterizer).
+static inline BOOL CALLBACK sbw_d2d_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    HMODULE mod = LoadLibraryExW(L"d2d1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod) return TRUE;
+    SbwD2D1CreateFactoryFn create_fn =
+        (SbwD2D1CreateFactoryFn)(void *)GetProcAddress(mod, "D2D1CreateFactory");
+    void *factory = NULL;
+    if (!create_fn ||
+        FAILED(create_fn(SBW_D2D_FACTORY_MULTI, &sbw_iid_d2d1_factory, NULL, &factory)) ||
+        !factory) {
+        FreeLibrary(mod);
+        return TRUE;
+    }
+    g_sbw_dw.d2d = factory;
+    return TRUE;
+}
+
+static inline void *sbw_d2d_factory(void) {
+    InitOnceExecuteOnce(&g_sbw_d2d_once, sbw_d2d_init_once, NULL, NULL);
+    return g_sbw_dw.d2d;
 }
 
 static inline bool sbw_dw_pick_icon_family(uint32_t cp, WCHAR *out, size_t cap) {
@@ -277,7 +297,9 @@ static inline bool sbw_dw_render_utf16(const WCHAR *text, uint32_t tlen, const W
                                        uint32_t weight, bool color, float font_scale,
                                        uint32_t pw, uint32_t ph, uint8_t *out_rgba) {
     SbwDwState *st = sbw_dw_state();
-    if (!st->ok || !st->d2d || !text || tlen == 0u || !family || !out_rgba) return false;
+    if (!st->ok || !text || tlen == 0u || !family || !out_rgba) return false;
+    void *d2d = sbw_d2d_factory();
+    if (!d2d) return false;
     if (pw < 2u || ph < 2u || pw > SBW_DW_MAX_PX || ph > SBW_DW_MAX_PX) return false;
     uint32_t w = pw * SBW_DW_SS, h = ph * SBW_DW_SS;
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -305,7 +327,7 @@ static inline bool sbw_dw_render_utf16(const WCHAR *text, uint32_t tlen, const W
     props.dpi_y = 96.0f;
     props.usage = SBW_D2D_USAGE_NONE;
     props.min_level = SBW_D2D_FEATURE_DEFAULT;
-    if (FAILED(SBW_DW_CALL(st->d2d, 13, SbwDwCreateWicTargetFn, bmp, &props, &rt)) || !rt) goto done;
+    if (FAILED(SBW_DW_CALL(d2d, 13, SbwDwCreateWicTargetFn, bmp, &props, &rt)) || !rt) goto done;
     SBW_DW_CALL(rt, 34, SbwDwSetTextAaFn, SBW_D2D_TEXT_AA_GRAYSCALE);
     SBW_DW_CALL(rt, 48, SbwDwBeginDrawFn);
     SbwD2DColorF clear = { 0.0f, 0.0f, 0.0f, 0.0f };

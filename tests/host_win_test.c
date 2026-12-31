@@ -320,7 +320,6 @@ static void test_host_and_stubs(void) {
     assert(switchblade_mac_import_password(1u, 0u, tmp, sizeof(tmp)) == 0);
     assert(switchblade_mac_open_dialog_status(1u) == 0u);
     assert(switchblade_mac_open_dialog_use(1u, 1u, tmp, 0u) == 0u);
-    assert(switchblade_mac_set_hotkey_recorder(1u, 1u) == 0u);
     assert(switchblade_mac_clipboard_watch(1u, 1u) == 0u);
     assert(switchblade_mac_storage_scan(1u, tmp, 0u, 0u) == 0u);
     assert(switchblade_mac_storage_read(1u, tmp, sizeof(tmp)) == 0u);

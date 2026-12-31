@@ -40,6 +40,69 @@ int main(void) {
     assert(!sb_tab_is_close_button(NULL, NULL, L""));
     assert(!sb_tab_is_close_button(NULL, NULL, NULL));
 
+    // Context read mode: headless or destroyed panel always fails closed.
+    const SbAxReadState base = {
+        .has_panel = true,
+        .panel_visible = false,
+        .has_cached = true,
+        .panel_hwnd = 0x100u,
+        .fg_hwnd = 0x200u,
+        .fg_pid = 2000u,
+        .self_pid = 1000u,
+        .cached_hwnd = 0x200u,
+        .cached_pid = 2000u,
+    };
+    SbAxReadState s = base;
+    s.has_panel = false;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_NONE);
+
+    // Visible panel preserves the cached summon snapshot (including selection text).
+    s = base;
+    s.panel_visible = true;
+    s.fg_hwnd = 0u;
+    s.fg_pid = 0u;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_CACHED);
+    s.fg_hwnd = 0x100u;
+    s.fg_pid = 1000u;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_CACHED);
+    s.has_cached = false;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_NONE);
+
+    // Hidden panel fails closed when foreground is NULL, the panel, unknown PID, or self.
+    s = base;
+    s.fg_hwnd = 0u;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_NONE);
+    s = base;
+    s.fg_hwnd = 0x100u;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_NONE);
+    s = base;
+    s.fg_pid = 0u;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_NONE);
+    s = base;
+    s.fg_hwnd = 0x150u;
+    s.fg_pid = 1000u;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_NONE);
+
+    // Hidden panel keeps a cached snapshot only when both HWND and PID still match
+    // (preserving completed AI-command selection captures for the same window).
+    assert(sb_ax_read_mode(base) == SB_AX_READ_CACHED);
+
+    // Hidden panel switches to live metadata on a different window, different PID,
+    // same-PID UWP host window switch, recycled HWND, or empty cache.
+    s = base;
+    s.fg_hwnd = 0x300u;
+    s.fg_pid = 3000u;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_LIVE);
+    s = base;
+    s.fg_hwnd = 0x300u;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_LIVE);
+    s = base;
+    s.fg_pid = 3000u;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_LIVE);
+    s = base;
+    s.has_cached = false;
+    assert(sb_ax_read_mode(s) == SB_AX_READ_LIVE);
+
     printf("accessibility_win_core_test: ok\n");
     return 0;
 }

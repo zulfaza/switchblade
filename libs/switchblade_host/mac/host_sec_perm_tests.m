@@ -17,6 +17,8 @@ static void test_ae_permission_policy(void) {
     SEC_CHECK(g2_ae_decide(procNotFound, true) == G2AeSkip);
     SEC_CHECK(g2_ae_decide(paramErr, false) == G2AeSkip);
     SEC_CHECK(g2_ae_decide(paramErr, true) == G2AeSkip);
+    SEC_CHECK(g2_ae_decide(errAETimeout, false) == G2AeSkip);
+    SEC_CHECK(g2_ae_decide(errAETimeout, true) == G2AeSkip);
 
     // Empty or non-running targets return procNotFound before consulting TCC.
     SEC_CHECK(g2_ae_permission(nil, false) == procNotFound);

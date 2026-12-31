@@ -3,6 +3,15 @@ namespace switchblade
 
 /// Stage cached state before `app_present`; refresh after frame 0 in `app_post_summon_refresh`.
 priv fn app_summon(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_summon_into(mut st, mut vs, host, .None, now_ns)
+}
+
+/// Summon directly into `target` without restoring the grace-period mode first.
+priv fn app_summon_mode(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, target: ViewMode, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_summon_into(mut st, mut vs, host, .Some(target), now_ns)
+}
+
+priv fn app_summon_into(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, target: Option<ViewMode>, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let was_visible = st.visible
     app_clear_root_back(mut st)
     st.rt.tz_offset_s = host_tz_offset_s()
@@ -15,7 +24,10 @@ priv fn app_summon(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
     let reset = st.panel.reset_to_root_on_show || st.panel.opened_via_hotkey || (st.mode is ViewMode.Chat && app_chat_is_empty(st))
     st.panel.opened_via_hotkey = false
     app_clip_edit_drop_stale(mut st)
-    let resume = if app_snip_draft_showing(st) || app_ql_draft_showing(st) { st.mode } else { summon_resume_mode(st.mode, st.overrides.return_to_root, reset, st.panel.last_hidden_ns, std.sys.Clock.now()) }
+    let resume = match target {
+        .Some(m) => m
+        .None => if app_snip_draft_showing(st) || app_ql_draft_showing(st) { st.mode } else { summon_resume_mode(st.mode, st.overrides.return_to_root, reset, st.panel.last_hidden_ns, std.sys.Clock.now()) }
+    }
     if st.is_live() {
         st.live.ai.awaiting = .None
         st.live.translator.pending_open_seq = 0
@@ -28,15 +40,19 @@ priv fn app_summon(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
     st.visible = true
     st.panel.pending_show = true
     st.panel.pending_summon_refresh = st.is_live()
-    if resume is ViewMode.Root {
-        if st.mode is ViewMode.Storage && st.storage.request != 0 && !st.storage.cleanup.moving {
+    if (target is .Some) || (resume is ViewMode.Root) {
+        if st.mode is ViewMode.Storage && !(resume is ViewMode.Storage) && st.storage.request != 0 && !st.storage.cleanup.moving {
             app_storage_detach(mut st)
             st.mode = ViewMode.Root
         }
-        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        app_enter_mode(mut st, mut vs, host, resume)
+        if target is .Some { app_clear_root_back(mut st) }
     } else {
         if resume is ViewMode.Storage && st.storage.request != 0 {
             app_storage_read(mut st, mut vs, host, now_ns)
+        }
+        if resume is ViewMode.Clipboard || resume is ViewMode.Widgets {
+            let _ = app_clip_prune_expired(mut st, now_epoch_s())
         }
         if resume is ViewMode.MenuItems { app_menu_items_resume(mut st, host, now_epoch_s()) }
         if resume is ViewMode.Windows && st.is_live() && st.live.windows.hold is .None {

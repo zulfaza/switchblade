@@ -51,9 +51,15 @@ static LRESULT fake_next(HHOOK h, int code, WPARAM wp, LPARAM lp) {
     (void)h; (void)code; (void)wp; (void)lp;
     return 0;
 }
+static HWND fake_panel_hwnd;
+static HWND fake_fg_hwnd;
+static HWND fake_fg(void) {
+    return fake_fg_hwnd;
+}
 #define SendInput fake_send
 #define GetAsyncKeyState fake_state
 #define CallNextHookEx fake_next
+#define GetForegroundWindow fake_fg
 #include "../libs/switchblade_host/win/keys_win.c"
 
 static uint64_t last_kind;
@@ -65,6 +71,40 @@ uint64_t blood_ui_post_event(uint64_t h, uint64_t k, uint64_t m, int64_t a, int6
     last = a;
     post_n++;
     return 1;
+}
+
+static size_t rec_win_n;
+static uint32_t rec_win_last;
+static size_t rec_key_n;
+static uint32_t rec_key_vk;
+static uint32_t rec_key_mods;
+static uint32_t rec_key_down;
+static uint32_t rec_key_repeat;
+static uint64_t rec_active_last;
+
+void *ui_win_hwnd_for_host(uint64_t h) {
+    return h != 0u ? (void *)fake_panel_hwnd : NULL;
+}
+uint64_t blood_win_set_recorder_active(uint64_t h, uint64_t enabled) {
+    if (h == 0u || !fake_panel_hwnd) return 0u;
+    rec_active_last = enabled;
+    return 1u;
+}
+uint64_t blood_win_post_recorder_win(uint64_t h, uint32_t is_held) {
+    (void)h;
+    rec_win_last = is_held;
+    rec_win_n++;
+    return 1u;
+}
+uint64_t blood_win_post_recorder_key(uint64_t h, uint32_t vk, uint32_t scan, uint32_t extended,
+                                     uint32_t mods, uint32_t down, uint32_t repeat) {
+    (void)h; (void)scan; (void)extended;
+    rec_key_vk = vk;
+    rec_key_mods = mods;
+    rec_key_down = down;
+    rec_key_repeat = repeat;
+    rec_key_n++;
+    return 1u;
 }
 
 static LRESULT press_ex(WORD key, WPARAM event, DWORD flags, ULONG_PTR extra) {
@@ -210,26 +250,31 @@ int main(void) {
     h_tab_down = true;
     h_copilot.f23_down = true;
     h_double_tap.slots[0].phase = SB_DT_WAIT_SECOND;
+    h_recorder.lwin_down = true;
+    rec_win_n = 0;
 
     hk_win_event_proc(NULL, EVENT_SYSTEM_FOREGROUND, NULL, 0, 0, 0, 0);
-    assert(!PeekMessageW(&msg, NULL, SB_HK_MSG_RESET_HYPER, SB_HK_MSG_RESET_DOUBLE_TAP, PM_REMOVE));
+    assert(!PeekMessageW(&msg, NULL, SB_HK_MSG_RESET_HYPER, SB_HK_MSG_RESET_RECORDER, PM_REMOVE));
 
     hk_win_event_proc(NULL, EVENT_SYSTEM_DESKTOPSWITCH, NULL, 0, 0, 0, 0);
     bool got_hyper = false;
     bool got_cmd_tab = false;
     bool got_copilot = false;
     bool got_dt = false;
-    while (PeekMessageW(&msg, NULL, SB_HK_MSG_RESET_HYPER, SB_HK_MSG_RESET_DOUBLE_TAP, PM_REMOVE)) {
+    bool got_rec = false;
+    while (PeekMessageW(&msg, NULL, SB_HK_MSG_RESET_HYPER, SB_HK_MSG_RESET_RECORDER, PM_REMOVE)) {
         if (msg.message == SB_HK_MSG_RESET_HYPER) got_hyper = true;
         if (msg.message == SB_HK_MSG_RESET_CMD_TAB) got_cmd_tab = true;
         if (msg.message == SB_HK_MSG_RESET_COPILOT) got_copilot = true;
         if (msg.message == SB_HK_MSG_RESET_DOUBLE_TAP) got_dt = true;
+        if (msg.message == SB_HK_MSG_RESET_RECORDER) got_rec = true;
         assert(hk_handle_msg(msg.message));
     }
-    assert(got_hyper && got_cmd_tab && got_copilot && got_dt);
+    assert(got_hyper && got_cmd_tab && got_copilot && got_dt && got_rec);
     assert(held == 0 && h_mods_down == 0u);
     assert(!h_hyper_held && !h_hyper_chorded && !h_cmd_tab_active && !h_tab_down && !h_copilot.f23_down);
     assert(h_double_tap.slots[0].phase == SB_DT_IDLE);
+    assert(!sb_win_recorder_has_pending(&h_recorder) && rec_win_n == 1 && rec_win_last == 0u);
 
     // 9. Opt-in Copilot key (Win+Shift+F23): off passes through; on swallows F23, masks Win,
     //    posts SWITCHBLADE_EV_HOTKEY on key-down, ignores repeats/injected, and lets Win/Shift up pass.
@@ -308,9 +353,73 @@ int main(void) {
     assert(switchblade_mac_set_double_tap_hotkey(1u, 101u, SB_WIN_MOD_CMD) == 0u);
     assert(switchblade_mac_set_double_tap_hotkey(1u, 101u, SB_WIN_MOD_CTRL) == 0u);
 
-    // 11. Shutdown clears enabled flags cleanly when no hook thread is running.
-    switchblade_win_keys_shutdown();
-    assert(!g_hk_hyper_on && !g_hk_cmd_tab_on && !g_hk_copilot_on && sb_double_tap_map_mask(&g_hk_double_tap_map) == 0u);
+    // 11. Hotkey recorder captures Win and Win+<key> only while active and panel is foreground.
+    fake_panel_hwnd = NULL;
+    assert(switchblade_mac_set_hotkey_recorder(0u, 1u) == 0u);
+    assert(switchblade_mac_set_hotkey_recorder(1u, 1u) == 0u);
+    assert(switchblade_mac_set_hotkey_recorder(1u, 0u) == 0u);
 
-    puts("PASS: Hyperkey deferred tap, chords, extended keys, mask key, Alt+Tab, Copilot key, double-tap, desktop-switch reset, and shutdown");
+    fake_panel_hwnd = (HWND)(uintptr_t)0x1234u;
+    fake_fg_hwnd = fake_panel_hwnd;
+    g_hk_recorder_on = true;
+    g_hk_recorder_hwnd = fake_panel_hwnd;
+    rec_win_n = 0;
+    rec_key_n = 0;
+    post_n = 0;
+
+    // Global double-tap is suppressed while the recorder is focused (recorder tracks it itself).
+    assert(!press(VK_LCONTROL, WM_KEYDOWN, 0));
+    assert(!press(VK_LCONTROL, WM_KEYUP, 0));
+    assert(!press(VK_LCONTROL, WM_KEYDOWN, 0));
+    assert(!press(VK_LCONTROL, WM_KEYUP, 0) && post_n == 0);
+
+    // Injected Win is ignored; physical LWin + Shift + K is swallowed and posted with Win+Shift.
+    assert(!press(VK_LWIN, WM_KEYDOWN, LLKHF_INJECTED) && rec_win_n == 0);
+    assert(press(VK_LWIN, WM_KEYDOWN, 0) && rec_win_n == 1 && rec_win_last == 1u);
+    assert(!press(VK_LSHIFT, WM_KEYDOWN, 0));
+    fake_down[VK_LSHIFT] = true;
+    assert(press('K', WM_KEYDOWN, 0) && rec_key_n == 1 && rec_key_vk == 'K'
+           && rec_key_mods == (SB_WIN_MOD_CTRL | SB_WIN_MOD_SHIFT)
+           && rec_key_down == 1u && rec_key_repeat == 0u);
+    assert(press('K', WM_KEYUP, 0) && rec_key_n == 2 && rec_key_down == 0u);
+    fake_down[VK_LSHIFT] = false;
+    assert(!press(VK_LSHIFT, WM_KEYUP, 0));
+
+    // Plain Win+L passes through; LWin up clears Win; bare Escape passes through.
+    assert(!press('L', WM_KEYDOWN, 0) && rec_key_n == 2);
+    assert(press(VK_LWIN, WM_KEYUP, 0) && rec_win_n == 2 && rec_win_last == 0u);
+    assert(!press(VK_ESCAPE, WM_KEYDOWN, 0));
+
+    // Focus loss while LWin is held clears Win, lets other app's key through, and drains LWin up.
+    assert(press(VK_LWIN, WM_KEYDOWN, 0) && rec_win_n == 3 && rec_win_last == 1u);
+    fake_fg_hwnd = (HWND)(uintptr_t)0x5678u;
+    assert(!press('A', WM_KEYDOWN, 0) && rec_win_n == 4 && rec_win_last == 0u);
+    assert(press(VK_LWIN, WM_KEYUP, 0) && !sb_win_recorder_has_pending(&h_recorder));
+    assert(!press(VK_LWIN, WM_KEYDOWN, 0));
+
+    // Deactivate message while LWin is held clears Win and drains its orphaned key-up.
+    fake_fg_hwnd = fake_panel_hwnd;
+    assert(press(VK_LWIN, WM_KEYDOWN, 0) && rec_win_last == 1u);
+    g_hk_recorder_on = false;
+    assert(hk_handle_msg(SB_HK_MSG_DEACTIVATE_RECORDER));
+    assert(!sb_win_recorder_win_held(&h_recorder) && rec_win_last == 0u);
+    assert(press(VK_LWIN, WM_KEYUP, 0) && !sb_win_recorder_has_pending(&h_recorder));
+
+    // Disabling with a live HWND clears shell recorder state and returns 1.
+    g_hk_hyper_on = false;
+    g_hk_cmd_tab_on = false;
+    sb_double_tap_map_clear(&g_hk_double_tap_map);
+    g_hk_recorder_on = true;
+    rec_active_last = 1u;
+    assert(switchblade_mac_set_hotkey_recorder(1u, 0u) == 1u);
+    assert(!g_hk_recorder_on && g_hk_recorder_hwnd == NULL && rec_active_last == 0u);
+
+    // 12. Shutdown clears enabled flags cleanly when no hook thread is running.
+    g_hk_recorder_on = true;
+    g_hk_recorder_hwnd = fake_panel_hwnd;
+    switchblade_win_keys_shutdown();
+    assert(!g_hk_hyper_on && !g_hk_cmd_tab_on && !g_hk_copilot_on && !g_hk_recorder_on
+           && g_hk_recorder_hwnd == NULL && sb_double_tap_map_mask(&g_hk_double_tap_map) == 0u);
+
+    puts("PASS: Hyperkey deferred tap, chords, extended keys, mask key, Alt+Tab, Copilot key, double-tap, recorder, desktop-switch reset, and shutdown");
 }

@@ -26,6 +26,7 @@
 #endif
 #include "ui_win.h"
 #include "dwrite_c.h"
+#include "text_atlas_win_core.h"
 #include "text_bidi_win_core.h"
 #include "../ui_ime.h"
 
@@ -154,17 +155,12 @@ struct UiText {
     uint32_t               face_cache_n;
     uint16_t               next_face_id;
     GlyphEntry             glyphs[GLYPH_CAP];
-    uint8_t               *atlas;
-    uint8_t               *atlas_rgba;  // Lazily allocated UI_ATLAS_DIM^2 * 4 ClearType 3x1 atlas
+    UiWinGlyphAtlas        atlas;       // Grow-on-demand 2048xH R8 + lazy RGBA8 ClearType 3x1 atlas
     uint8_t               *scratch;     // GLYPH_MAX_PX * GLYPH_MAX_PX
     uint8_t               *scratch_rgb; // Lazily allocated GLYPH_MAX_PX * GLYPH_MAX_PX * 3
-    uint32_t               shelf_x, shelf_y, shelf_h;
-    uint32_t               dirty_y0, dirty_y1;
-    uint32_t               ct_dirty_y0, ct_dirty_y1;
     uint32_t              *ct_mask;
     uint32_t               ct_mask_cap;
     bool                   cleartype;
-    bool                   atlas_full;
     bool                   last_shape_complete;
     ShapedGlyph           *shaped;
     uint32_t               shaped_cap;
@@ -493,7 +489,7 @@ static uint16_t intern_face_ex(
         DW_RELEASE(f5);
     }
     if (t->face_cache_n >= FACE_ID_CAP) {
-        t->atlas_full = true;
+        t->atlas.full = true;
         return 0u;
     }
     face->lpVtbl->AddRef(face);
@@ -515,21 +511,7 @@ static uint16_t intern_face(UiText *t, IDWriteFontFace *face, DWRITE_FONT_METRIC
 static void forget_glyphs(UiText *t) {
     clear_shape_cache(t);
     memset(t->glyphs, 0, sizeof(t->glyphs));
-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
-    if (t->atlas_rgba) {
-        memset(t->atlas_rgba, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM * 4u);
-        t->ct_dirty_y0 = 0u;
-        t->ct_dirty_y1 = UI_ATLAS_DIM;
-    } else {
-        t->ct_dirty_y0 = UI_ATLAS_DIM;
-        t->ct_dirty_y1 = 0u;
-    }
-    t->shelf_x = 1u;
-    t->shelf_y = 1u;
-    t->shelf_h = 0u;
-    t->dirty_y0 = 0u;
-    t->dirty_y1 = UI_ATLAS_DIM;
-    t->atlas_full = false;
+    ui_win_atlas_reset(&t->atlas);
     clear_face_cache(t);
     for (uint32_t i = 0u; i < UI_FACE_SLOTS; i++) {
         if (t->slots[i].set && t->slots[i].face) {
@@ -996,10 +978,10 @@ static bool init_default_italic_slot(UiText *t, uint32_t slot, DWRITE_FONT_WEIGH
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
-    t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1u);
+    bool atlas_ok = ui_win_atlas_init(&t->atlas);
     t->scratch = calloc((size_t)GLYPH_MAX_PX * GLYPH_MAX_PX, 1u);
     t->sc_entries = calloc(SHAPE_CACHE_SLOTS, sizeof(ShapeCacheEntry));
-    if (!t->atlas || !t->scratch || !t->sc_entries) {
+    if (!atlas_ok || !t->scratch || !t->sc_entries) {
         ui_text_destroy(t);
         return NULL;
     }
@@ -1118,19 +1100,18 @@ void ui_text_destroy(UiText *t) {
     free(t->shaped);
     free(t->scratch_rgb);
     free(t->scratch);
-    free(t->atlas_rgba);
-    free(t->atlas);
+    ui_win_atlas_free(&t->atlas);
     free(t);
 }
 
 void ui_text_set_scale(UiText *t, float scale) {
     if (!t || !isfinite(scale) || scale < 0.5f || scale == t->scale) return;
     t->scale = scale;
-    t->atlas_full = true;
+    t->atlas.full = true;
 }
 
 void ui_text_begin_frame(UiText *t) {
-    if (t && t->atlas_full) forget_glyphs(t);
+    if (t && t->atlas.full) forget_glyphs(t);
 }
 
 static bool utf8_to_utf16_buf(const uint8_t *s, uint64_t len, WCHAR *out, uint32_t out_cap, uint32_t *out_len) {
@@ -1204,7 +1185,7 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     }
     if (t->slots[face].set) drop_slot(&t->slots[face]);
     t->slot_rev[face]++;
-    t->atlas_full = true;
+    t->atlas.full = true;
     if (ok) t->slots[face] = found;
     return ok;
 }
@@ -1214,37 +1195,18 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
 // -----------------------------------------------------------------------------
 static bool ensure_ct_atlas(UiText *t) {
     if (!t) return false;
-    if (t->atlas_rgba && t->scratch_rgb) return true;
-    size_t atlas_bytes = (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM * 4u;
-    size_t scratch_bytes = (size_t)GLYPH_MAX_PX * GLYPH_MAX_PX * 3u;
-    uint8_t *rgba = t->atlas_rgba ? t->atlas_rgba : calloc(atlas_bytes, 1u);
-    uint8_t *scr = t->scratch_rgb ? t->scratch_rgb : malloc(scratch_bytes);
-    if (!rgba || !scr) {
-        if (!t->atlas_rgba) free(rgba);
-        if (!t->scratch_rgb) free(scr);
-        return false;
+    if (t->atlas.rgba && t->scratch_rgb) return true;
+    bool fresh_scr = (t->scratch_rgb == NULL);
+    if (fresh_scr) {
+        t->scratch_rgb = malloc((size_t)GLYPH_MAX_PX * GLYPH_MAX_PX * 3u);
+        if (!t->scratch_rgb) return false;
     }
-    bool fresh = (t->atlas_rgba == NULL);
-    t->atlas_rgba = rgba;
-    t->scratch_rgb = scr;
-    if (fresh) {
-        // Backfill any already-cached grayscale-only (icon/PUA) rows as neutral R == G == B.
-        if (t->shelf_x > 1u || t->shelf_y > 1u || t->shelf_h > 0u) {
-            uint32_t used_y = t->shelf_y + t->shelf_h;
-            if (used_y > UI_ATLAS_DIM) used_y = UI_ATLAS_DIM;
-            size_t npx = (size_t)used_y * UI_ATLAS_DIM;
-            for (size_t i = 0u; i < npx; i++) {
-                uint8_t v = t->atlas[i];
-                if (v != 0u) {
-                    rgba[i * 4u + 0u] = v;
-                    rgba[i * 4u + 1u] = v;
-                    rgba[i * 4u + 2u] = v;
-                    rgba[i * 4u + 3u] = 255u;
-                }
-            }
+    if (!ui_win_atlas_ensure_rgba(&t->atlas)) {
+        if (fresh_scr) {
+            free(t->scratch_rgb);
+            t->scratch_rgb = NULL;
         }
-        t->ct_dirty_y0 = 0u;
-        t->ct_dirty_y1 = UI_ATLAS_DIM;
+        return false;
     }
     return true;
 }
@@ -1266,7 +1228,7 @@ static const GlyphEntry *raster_glyph(
         if (t->glyphs[i].key == key) return &t->glyphs[i];
     }
     if (ix == GLYPH_CAP) {
-        t->atlas_full = true;
+        t->atlas.full = true;
         return NULL;
     }
     GlyphEntry *e = &t->glyphs[ix];
@@ -1382,28 +1344,22 @@ static const GlyphEntry *raster_glyph(
     uint32_t uw = (uint32_t)(u_right - u_left);
     uint32_t uh = (uint32_t)(u_bottom - u_top);
 
-    if (t->shelf_x + uw + 1u >= UI_ATLAS_DIM) {
-        t->shelf_x = 1u;
-        t->shelf_y += t->shelf_h + 1u;
-        t->shelf_h = 0u;
-    }
-    if (t->shelf_y + uh + 1u >= UI_ATLAS_DIM) {
-        t->atlas_full = true;
+    uint32_t ax = 0u, ay = 0u;
+    if (!ui_win_atlas_alloc(&t->atlas, uw, uh, &ax, &ay)) {
         return NULL;
     }
-    uint32_t ax = t->shelf_x, ay = t->shelf_y;
     uint32_t dx_g = (uint32_t)(bounds.left - u_left);
     uint32_t dy_g = (uint32_t)(bounds.top - u_top);
     for (uint32_t r = 0u; r < uh; r++) {
-        uint8_t *dst_g = t->atlas + (size_t)(ay + r) * UI_ATLAS_DIM + ax;
+        uint8_t *dst_g = t->atlas.r8 + (size_t)(ay + r) * UI_ATLAS_DIM + ax;
         if (uw != gw || uh != gh) memset(dst_g, 0, uw);
         if (r >= dy_g && r - dy_g < gh) {
             memcpy(dst_g + dx_g, t->scratch + (size_t)(r - dy_g) * gw, gw);
         }
     }
-    if (t->atlas_rgba) {
+    if (t->atlas.rgba) {
         for (uint32_t r = 0u; r < uh; r++) {
-            uint8_t *dst_c = t->atlas_rgba + ((size_t)(ay + r) * UI_ATLAS_DIM + ax) * 4u;
+            uint8_t *dst_c = t->atlas.rgba + ((size_t)(ay + r) * UI_ATLAS_DIM + ax) * 4u;
             memset(dst_c, 0, (size_t)uw * 4u);
         }
         if (has_ct) {
@@ -1411,7 +1367,7 @@ static const GlyphEntry *raster_glyph(
             uint32_t dy_c = (uint32_t)(ct_bounds.top - u_top);
             for (uint32_t r = 0u; r < ch; r++) {
                 const uint8_t *src_c = t->scratch_rgb + (size_t)r * cw * 3u;
-                uint8_t *dst_c = t->atlas_rgba + ((size_t)(ay + dy_c + r) * UI_ATLAS_DIM + (ax + dx_c)) * 4u;
+                uint8_t *dst_c = t->atlas.rgba + ((size_t)(ay + dy_c + r) * UI_ATLAS_DIM + (ax + dx_c)) * 4u;
                 for (uint32_t c = 0u; c < cw; c++) {
                     dst_c[c * 4u + 0u] = src_c[c * 3u + 0u];
                     dst_c[c * 4u + 1u] = src_c[c * 3u + 1u];
@@ -1422,7 +1378,7 @@ static const GlyphEntry *raster_glyph(
         } else {
             for (uint32_t r = 0u; r < gh; r++) {
                 const uint8_t *src_g = t->scratch + (size_t)r * gw;
-                uint8_t *dst_c = t->atlas_rgba + ((size_t)(ay + dy_g + r) * UI_ATLAS_DIM + (ax + dx_g)) * 4u;
+                uint8_t *dst_c = t->atlas.rgba + ((size_t)(ay + dy_g + r) * UI_ATLAS_DIM + (ax + dx_g)) * 4u;
                 for (uint32_t c = 0u; c < gw; c++) {
                     uint8_t cov = src_g[c];
                     dst_c[c * 4u + 0u] = cov;
@@ -1432,13 +1388,7 @@ static const GlyphEntry *raster_glyph(
                 }
             }
         }
-        if (ay < t->ct_dirty_y0) t->ct_dirty_y0 = ay;
-        if (ay + uh > t->ct_dirty_y1) t->ct_dirty_y1 = ay + uh;
     }
-    t->shelf_x += uw + 1u;
-    if (uh > t->shelf_h) t->shelf_h = uh;
-    if (ay < t->dirty_y0) t->dirty_y0 = ay;
-    if (ay + uh > t->dirty_y1) t->dirty_y1 = ay + uh;
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)ax,
@@ -1928,9 +1878,14 @@ static void emit_glyph(
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
     float fl = floorf(gx);
     uint32_t subbin = (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
+    uint32_t prev_h = t->atlas.height;
     const GlyphEntry *e = raster_glyph(t, face, face_id, em_q4, gid, subbin, is_icon);
+    if (t->atlas.height != prev_h && em->n > 0u) {
+        ui_win_atlas_rescale_glyph_uv_v(em->out, em->n, prev_h, t->atlas.height);
+    }
     if (!e || e->w == 0u || e->h == 0u) return;
-    float inv = 1.0f / (float)UI_ATLAS_DIM;
+    float inv_x = 1.0f / (float)UI_ATLAS_DIM;
+    float inv_y = 1.0f / (float)t->atlas.height;
     uint32_t out_ix = em->n++;
     GlyphInst *g = &em->out[out_ix];
     float snap_y = roundf(base_px - dy);
@@ -1946,8 +1901,8 @@ static void emit_glyph(
     }
     g->color = em->color;
     g->size = ui_f16x2(e->w * em->zoom, e->h * em->zoom_y);
-    g->uv_pos = ui_f16x2((float)e->x * inv, (float)e->y * inv);
-    g->uv_size = ui_f16x2((float)e->w * inv, (float)e->h * inv);
+    g->uv_pos = ui_f16x2((float)e->x * inv_x, (float)e->y * inv_y);
+    g->uv_size = ui_f16x2((float)e->w * inv_x, (float)e->h * inv_y);
     g->clip_ix = em->clip_ix;
     if (t->ct_mask && out_ix < t->ct_mask_cap) {
         uint32_t word = out_ix >> 5u;
@@ -2254,71 +2209,50 @@ static uint32_t text_shape_impl(
 }
 
 bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
-    if (!t || t->dirty_y1 <= t->dirty_y0) return false;
-    *y0 = t->dirty_y0;
-    *y1 = t->dirty_y1 > UI_ATLAS_DIM ? UI_ATLAS_DIM : t->dirty_y1;
-    t->dirty_y0 = UI_ATLAS_DIM;
-    t->dirty_y1 = 0u;
-    return true;
+    return t && ui_win_atlas_take_dirty(&t->atlas, y0, y1);
 }
 
 const uint8_t *ui_text_atlas(const UiText *t) {
-    return t ? t->atlas : NULL;
+    return t ? t->atlas.r8 : NULL;
+}
+
+uint32_t ui_text_atlas_height(const UiText *t) {
+    return t ? t->atlas.height : 0u;
 }
 
 void ui_text_mark_all_dirty(UiText *t) {
-    if (!t) return;
-    t->dirty_y0 = 0u;
-    t->dirty_y1 = UI_ATLAS_DIM;
-    if (t->atlas_rgba) {
-        t->ct_dirty_y0 = 0u;
-        t->ct_dirty_y1 = UI_ATLAS_DIM;
-    }
+    if (t) ui_win_atlas_mark_all_dirty(&t->atlas);
 }
 
 void ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1) {
-    if (!t || y1 <= y0) return;
-    if (y1 > UI_ATLAS_DIM) y1 = UI_ATLAS_DIM;
-    if (y0 < t->dirty_y0) t->dirty_y0 = y0;
-    if (y1 > t->dirty_y1) t->dirty_y1 = y1;
+    if (t) ui_win_atlas_mark_dirty(&t->atlas, y0, y1);
 }
 
 void ui_text_set_cleartype(UiText *t, bool enabled) {
     if (!t || t->cleartype == enabled) return;
     t->cleartype = enabled;
     if (!enabled) {
-        free(t->atlas_rgba);
-        t->atlas_rgba = NULL;
+        ui_win_atlas_drop_rgba(&t->atlas);
         free(t->scratch_rgb);
         t->scratch_rgb = NULL;
-        t->ct_dirty_y0 = UI_ATLAS_DIM;
-        t->ct_dirty_y1 = 0u;
     }
     // Re-rasterize cached glyphs when the atlas is non-empty so no entry keeps an empty
     // companion slot (false -> true) or stale union bounds (true -> false).
-    if (t->shelf_x > 1u || t->shelf_y > 1u || t->shelf_h > 0u) {
+    if (ui_win_atlas_non_empty(&t->atlas)) {
         forget_glyphs(t);
     }
 }
 
 const uint8_t *ui_text_atlas_rgba(const UiText *t) {
-    return t ? t->atlas_rgba : NULL;
+    return t ? t->atlas.rgba : NULL;
 }
 
 bool ui_text_take_dirty_rgba(UiText *t, uint32_t *y0, uint32_t *y1) {
-    if (!t || !t->atlas_rgba || t->ct_dirty_y1 <= t->ct_dirty_y0) return false;
-    *y0 = t->ct_dirty_y0;
-    *y1 = t->ct_dirty_y1 > UI_ATLAS_DIM ? UI_ATLAS_DIM : t->ct_dirty_y1;
-    t->ct_dirty_y0 = UI_ATLAS_DIM;
-    t->ct_dirty_y1 = 0u;
-    return true;
+    return t && ui_win_atlas_take_dirty_rgba(&t->atlas, y0, y1);
 }
 
 void ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1) {
-    if (!t || !t->atlas_rgba || y1 <= y0) return;
-    if (y1 > UI_ATLAS_DIM) y1 = UI_ATLAS_DIM;
-    if (y0 < t->ct_dirty_y0) t->ct_dirty_y0 = y0;
-    if (y1 > t->ct_dirty_y1) t->ct_dirty_y1 = y1;
+    if (t) ui_win_atlas_mark_dirty_rgba(&t->atlas, y0, y1);
 }
 
 bool ui_text_query_cleartype_params(const UiText *t, void *hmonitor, UiClearTypeParams *out) {

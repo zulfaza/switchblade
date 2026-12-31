@@ -204,15 +204,9 @@ static wchar_t *ww_env_dir(const wchar_t *var, const wchar_t *suffix) {
     return full;
 }
 
-// root + "/" + relative, always with '/' so rows match SearchIndex's own walk paths.
+// root + "/" + relative (no extra '/' after a drive root like "D:\\") to match SearchIndex paths.
 static bool ww_join(char *dst, size_t cap, const char *base, const char *rel) {
-    size_t bl = strlen(base);
-    size_t rl = strlen(rel);
-    if (bl == 0u || rl == 0u || bl + 1u + rl + 1u > cap) return false;
-    memcpy(dst, base, bl);
-    dst[bl] = '/';
-    memcpy(dst + bl + 1u, rel, rl + 1u);
-    return true;
+    return ww_join_path(dst, cap, base, rel);
 }
 
 // ============================================================================
@@ -324,8 +318,10 @@ static bool ww_excluded_dir(const char *s, size_t n) {
                         ww_ci_eq(s, 8, "carthage");
         case 9:  return ww_ci_eq(s, 9, "worktrees") || ww_ci_eq(s, 9, "zig-cache") ||
                         ww_ci_eq(s, 9, "elm-stuff") || ww_ci_eq(s, 9, "artifacts");
-        case 10: return ww_ci_eq(s, 10, "code cache") || ww_ci_eq(s, 10, "xcuserdata");
-        case 11: return ww_ci_eq(s, 11, "deriveddata") || ww_ci_eq(s, 11, "__pycache__");
+        case 10: return ww_ci_eq(s, 10, "code cache") || ww_ci_eq(s, 10, "xcuserdata") ||
+                        ww_ci_eq(s, 10, "config.msi");
+        case 11: return ww_ci_eq(s, 11, "deriveddata") || ww_ci_eq(s, 11, "__pycache__") ||
+                        ww_ci_eq(s, 11, "$winreagent");
         case 12: return ww_ci_eq(s, 12, "applications") || ww_ci_eq(s, 12, "node_modules") ||
                         ww_ci_eq(s, 12, "$recycle.bin") || ww_ci_eq(s, 12, "onedrivetemp");
         case 13: return ww_ci_eq(s, 13, "site-packages") || ww_ci_eq(s, 13, "oss-harnesses");
@@ -392,6 +388,7 @@ static bool ww_rel_allowed(const char *rel, bool is_dir) {
         if (depth > WW_MAX_DEPTH) return false;
         if (!slash) {
             if (is_dir && ww_excluded_dir(c, sn)) return false;
+            if (!is_dir && ww_excluded_file_u8(c, sn)) return false;
             return true;
         }
         if (ww_bundle_suffix(c, sn) || ww_excluded_dir(c, sn)) return false;
@@ -1044,12 +1041,14 @@ static void ww_handle_entry(WinWatch *w, WinRoot *r, const wchar_t *name, DWORD 
     }
     // Filter excluded names, dotfiles, bundles, and excessive depth before touching the disk.
     if (!ww_rel_allowed(rel, false)) return;
+    bool drive_root = ww_is_drive_root_u8(r->path);
+    if (drive_root && ww_is_drive_root_excluded_rel(rel, false)) return;
     char full[WW_PATH_CAP];
     if (!ww_join(full, sizeof(full), r->path, rel)) return;
     wchar_t *fw = ww_utf8_to_wide((const uint8_t *)full, (uint64_t)strlen(full));
     DWORD attrs = fw ? GetFileAttributesW(fw) : INVALID_FILE_ATTRIBUTES;
     bool is_dir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
-    if (is_dir && !ww_rel_allowed(rel, true)) {
+    if (is_dir && (!ww_rel_allowed(rel, true) || (drive_root && ww_is_drive_root_excluded_rel(rel, true)))) {
         free(fw);
         return;
     }
@@ -1237,22 +1236,24 @@ static DWORD WINAPI ww_thread(LPVOID arg) {
                     r->listening = false;
                     if (err == ERROR_OPERATION_ABORTED) {
                         // Cancellation (stop): nothing to report.
-                    } else if (err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_HANDLE ||
-                               err == ERROR_PATH_NOT_FOUND || err == ERROR_FILE_NOT_FOUND ||
-                               err == ERROR_INVALID_PARAMETER) {
+                    } else if (err == ERROR_NOTIFY_ENUM_DIR) {
+                        // Buffer overflow: handle stays healthy, request a full rescan and re-arm.
+                        ww_mark_root_overflow(w, r);
+                        dirty = true;
+                        deadline = now + WW_DEBOUNCE_MS;
+                        if (!atomic_load(&w->stopping)) ww_root_arm(r);
+                    } else {
+                        // Deleted, denied, unsupported, or disconnected/unmounted drive (such as
+                        // ERROR_NOT_READY, ERROR_DEVICE_NOT_CONNECTED, ERROR_NO_MEDIA_IN_DRIVE, or
+                        // ERROR_NETNAME_DELETED): close and retry on WW_RETRY_MS instead of spinning.
                         ww_root_close(r);
                         r->dead = true;
+                        if (retry_at <= now) retry_at = now + WW_RETRY_MS;
                         if (r->kind == WW_KIND_APPS) {
                             w->apps_dirty = true;
                             dirty = true;
                             deadline = now + WW_DEBOUNCE_MS;
                         }
-                    } else {
-                        // ERROR_NOTIFY_ENUM_DIR (buffer overflow) or any other failure: no paths.
-                        ww_mark_root_overflow(w, r);
-                        dirty = true;
-                        deadline = now + WW_DEBOUNCE_MS;
-                        if (!atomic_load(&w->stopping)) ww_root_arm(r);
                     }
                 }
             }

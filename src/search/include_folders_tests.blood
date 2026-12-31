@@ -88,11 +88,11 @@ test "include folder equality, deduplication, cap, and FI TSV round-trip respect
     assert include_folders_equal("C:\\a\\b", "C:/a/b", Platform.Windows)
 
     let o = OverrideStore.new()
-    assert OverrideStore.add_include_folder_on(mut o, "~/Pictures/", Platform.MacOS)
-    assert !OverrideStore.add_include_folder_on(mut o, "~/PICTURES", Platform.MacOS)
-    assert OverrideStore.add_include_folder_on(mut o, "~/.config/switchblade", Platform.MacOS)
-    assert !OverrideStore.add_include_folder_on(mut o, "/", Platform.MacOS)
-    assert !OverrideStore.add_include_folder_on(mut o, "relative/dir", Platform.MacOS)
+    assert OverrideStore.add_include_folder_with_sys(mut o, "~/Pictures/", Platform.MacOS, 0)
+    assert !OverrideStore.add_include_folder_with_sys(mut o, "~/PICTURES", Platform.MacOS, 0)
+    assert OverrideStore.add_include_folder_with_sys(mut o, "~/.config/switchblade", Platform.MacOS, 0)
+    assert !OverrideStore.add_include_folder_with_sys(mut o, "/", Platform.MacOS, 0)
+    assert !OverrideStore.add_include_folder_with_sys(mut o, "relative/dir", Platform.MacOS, 0)
     assert o.file_include_folders == ["~/Pictures", "~/.config/switchblade"]
     assert OverrideStore.has_include_folder_on(o, "~/pictures", Platform.MacOS)
 
@@ -114,9 +114,9 @@ test "include folder equality, deduplication, cap, and FI TSV round-trip respect
     // 64-entry cap.
     let full = OverrideStore.new()
     for i: u64 in 0..64 {
-        assert OverrideStore.add_include_folder_on(mut full, "/mnt/d$i", Platform.Linux)
+        assert OverrideStore.add_include_folder_with_sys(mut full, "/mnt/d$i", Platform.Linux, 0)
     }
-    assert !OverrideStore.add_include_folder_on(mut full, "/mnt/d64", Platform.Linux)
+    assert !OverrideStore.add_include_folder_with_sys(mut full, "/mnt/d64", Platform.Linux, 0)
     assert full.file_include_folders.len() == 64
     assert include_folder_refusal_note(full, "/mnt/d64", Platform.Linux) == "Folder list is full (64 max)"
 }
@@ -373,4 +373,136 @@ test "merge_uncovered_delta_roots adds redirected Windows Known Folders outside 
         Platform.Windows,
     )
     assert with_inc == ["C:\\Users\\demo", "D:\\Docs", "F:\\Work", "E:\\Downloads"]
+}
+
+test "Windows non-system drive roots normalize, block system drives, and deduplicate children" {
+    let w = Platform.Windows
+    // Non-system drive roots normalize to uppercase letter + single trailing backslash.
+    assert normalize_include_folder_on("D:\\", w) == .Some("D:\\")
+    assert normalize_include_folder_on("d:\\", w) == .Some("D:\\")
+    assert normalize_include_folder_on("D:/", w) == .Some("D:\\")
+    assert normalize_include_folder_on("d:/", w) == .Some("D:\\")
+    assert normalize_include_folder_on("D:\\\\", w) == .Some("D:\\")
+    assert normalize_include_folder_on("  d:///  ", w) == .Some("D:\\")
+    assert normalize_include_folder_on("D:\\.", w) == .Some("D:\\")
+    assert normalize_include_folder_on("D:\\Projects\\..", w) == .Some("D:\\")
+    assert normalize_include_folder_on("Z:\\", w) == .Some("Z:\\")
+
+    // System drive C:\, POSIX /, drive-relative, traversal above root, bare UNC, and device paths stay rejected.
+    assert normalize_include_folder_on("C:\\", w) is .None
+    assert normalize_include_folder_on("c:/", w) is .None
+    assert normalize_include_folder_on("C:\\\\", w) is .None
+    assert normalize_include_folder_on("/", w) is .None
+    assert normalize_include_folder_on("D:\\..", w) is .None
+    assert normalize_include_folder_on("D:\\a\\..\\..", w) is .None
+    assert normalize_include_folder_on("D:", w) is .None
+    assert normalize_include_folder_on("D:Projects", w) is .None
+    assert normalize_include_folder_on("\\\\", w) is .None
+    assert normalize_include_folder_on("\\\\server", w) is .None
+    assert normalize_include_folder_on("\\\\?\\D:\\", w) is .None
+    assert normalize_include_folder_on("\\\\.\\D:\\", w) is .None
+    assert normalize_include_folder_on("D:\\", Platform.Linux) is .None
+    assert normalize_include_folder_on("D:\\", Platform.MacOS) is .None
+
+    // Active SystemDrive (e.g. E:) is also blocked while C:\ remains blocked and E:\Projects stays allowed.
+    let env_e = WinEnv {}
+    env_e.vars.insert("SYSTEMDRIVE", "E:")
+    let sys_e = win_system_drive_letter(env_e)
+    assert sys_e == 'e'
+    assert normalize_include_folder_with_sys("E:\\", w, sys_e) is .None
+    assert normalize_include_folder_with_sys("e:/", w, sys_e) is .None
+    assert normalize_include_folder_with_sys("C:\\", w, sys_e) is .None
+    assert normalize_include_folder_with_sys("E:\\Projects", w, sys_e) == .Some("E:\\Projects")
+    assert normalize_include_folder_with_sys("D:\\", w, sys_e) == .Some("D:\\")
+
+    let env_root = WinEnv {}
+    env_root.vars.insert("SYSTEMROOT", "F:\\Windows")
+    assert win_system_drive_letter(env_root) == 'f'
+
+    // Equality, parent lookup, overlap deduplication, and watch/delta roots preserve trailing backslash.
+    assert include_folders_equal("D:\\", "d:/", w)
+    assert !include_folders_equal("D:\\", "D:\\Projects", w)
+    assert include_folder_parent("D:\\", true) is .None
+    assert include_folder_parent("/", false) is .None
+    assert include_folder_parent("D:\\Projects", true) == .Some("D:\\")
+    assert expand_include_folder_on("d:/", "C:\\Users\\demo", w) == .Some("D:\\")
+    assert resolve_include_folders(["D:\\", "d:/", "D:\\Projects", "D:\\Pictures", "D:\\Recovery"], "C:\\Users\\demo", w)
+        == ["D:\\", "D:\\Pictures", "D:\\Recovery"]
+    assert effective_watch_roots("C:\\Users\\demo", [], ["D:\\", "D:\\Projects"], w)
+        == ["C:\\Users\\demo", "D:\\"]
+    assert effective_watch_roots_with_sys("E:\\Users\\demo", [], ["E:\\", "C:\\", "D:\\"], w, sys_e)
+        == ["E:\\Users\\demo", "D:\\"]
+    assert merge_uncovered_delta_roots("C:\\Users\\demo", ["C:\\Users\\demo", "D:\\"], ["D:\\Documents"], w)
+        == ["C:\\Users\\demo", "D:\\"]
+}
+
+test "Windows drive root path joining, system exclusions, TSV round-trip, and config set" {
+    let w = Platform.Windows
+    // Joining D:\ with a child never produces D:\\foo.txt or drive-relative D:foo.txt.
+    assert trim_trailing_slash("D:\\") == "D:\\"
+    assert trim_trailing_slash("D:\\\\") == "D:\\"
+    assert path_join_child_on("D:\\", "foo.txt", true) == "D:\\foo.txt"
+    assert path_join_child_on("D:\\", "Projects", true) == "D:\\Projects"
+    assert idx_rel_of("D:\\foo.txt", "D:\\") == .Some("foo.txt")
+    assert idx_rel_of("d:\\sub/foo.txt", "D:\\") == .Some("sub/foo.txt")
+    assert idx_match_root("D:\\foo.txt", ["C:\\Users\\demo", "D:\\"], "C:\\Users\\demo") == .Some("D:\\")
+    assert format_dir_display("D:\\", "C:\\Users\\demo") == "D:\\"
+    assert idx_dir_lower("D:\\", "D:\\") == "d:/"
+    assert idx_normalize_roots_for(["D:\\", "D:\\Projects"], true) == ["D:\\"]
+
+    // Windows drive-root system directories and paging files are skipped case-insensitively.
+    assert is_excluded_dir_win(r"$RECYCLE.BIN") && is_excluded_dir_win(r"$recycle.bin")
+    assert is_excluded_dir_win("System Volume Information") && is_excluded_dir_win("system volume information")
+    assert is_excluded_dir_win("Config.Msi") && is_excluded_dir_win("config.msi")
+    assert is_excluded_dir_win(r"$WinREAgent") && is_excluded_dir_win(r"$winreagent")
+    assert is_excluded_drive_root_dir_win("Recovery") && is_excluded_drive_root_dir_win("recovery") && is_excluded_drive_root_dir_win("RECOVERY")
+    assert !is_excluded_dir_win("Recovery")
+    assert is_excluded_file_win("pagefile.sys") && is_excluded_file_win("PAGEFILE.SYS")
+    assert is_excluded_file_win("hiberfil.sys") && is_excluded_file_win("HiberFil.Sys")
+    assert is_excluded_file_win("swapfile.sys") && is_excluded_file_win("SWAPFILE.SYS")
+    assert !is_excluded_file_win("notes.txt")
+
+    // overrides.tsv round-trip escapes the trailing backslash cleanly and re-validates SystemDrive.
+    let o = OverrideStore.new()
+    assert OverrideStore.add_include_folder_with_sys(mut o, "d:/", w, 0)
+    assert !OverrideStore.add_include_folder_with_sys(mut o, "D:\\", w, 0)
+    assert OverrideStore.add_include_folder_with_sys(mut o, "E:\\\\", w, 0)
+    assert !OverrideStore.add_include_folder_with_sys(mut o, "C:\\", w, 0)
+    assert o.file_include_folders == ["D:\\", "E:\\"]
+    let tsv = OverrideStore.encode_tsv(o)
+    assert tsv.contains("FI\tD:\\\\\n")
+    assert tsv.contains("FI\tE:\\\\\n")
+    let back = OverrideStore.decode_tsv_on(tsv, w, 0)
+    assert back.file_include_folders == ["D:\\", "E:\\"]
+    let back_e = OverrideStore.decode_tsv_on("${tsv}FI\tC:\\\\\nFI\tD:\\\\..\n", w, 'e')
+    assert back_e.file_include_folders == ["D:\\"]
+
+    // config set search.file_include_folders accepts D:\, deduplicates, and rejects C:\ and active SystemDrive.
+    let ix = config_find_idx("search.file_include_folders") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+    let cfg_ov = OverrideStore.new()
+    let ok_val = std.json.Value.Str { value: "[\"d:/\",\"D:\\\\\\\\\",\"E:\\\\Projects\\\\\"]" }
+    assert config_set_on_overrides_with_sys(mut cfg_ov, ix, ok_val, w, 'e') is .Ok
+    assert cfg_ov.file_include_folders == ["D:\\", "E:\\Projects"]
+    let bad_c = std.json.Value.Str { value: "[\"C:\\\\\"]" }
+    assert config_set_on_overrides_with_sys(mut cfg_ov, ix, bad_c, w, 'e') is .Err
+    let bad_e = std.json.Value.Str { value: "[\"E:\\\\\"]" }
+    assert config_set_on_overrides_with_sys(mut cfg_ov, ix, bad_e, w, 'e') is .Err
+    let bad_dotdot = std.json.Value.Str { value: "[\"D:\\\\..\"]" }
+    assert config_set_on_overrides_with_sys(mut cfg_ov, ix, bad_dotdot, w, 'e') is .Err
+    assert cfg_ov.file_include_folders == ["D:\\", "E:\\Projects"]
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = tabs_state(w)
+        st.rt.win_env.vars.insert("SYSTEMDRIVE", "E:")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.file_include_folders", "[\"D:\\\\\",\"d:/\"]"), 10))
+        assert st.overrides.file_include_folders == ["D:\\"]
+        let get_resp = ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("search.file_include_folders"), 11)
+        assert ctl_response_is_ok(get_resp) && get_resp.contains("\"D:\\\\\"")
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.file_include_folders", "[\"E:\\\\\"]"), 12))
+        assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.file_include_folders", "[\"C:\\\\\"]"), 13))
+        assert st.overrides.file_include_folders == ["D:\\"]
+    }
 }

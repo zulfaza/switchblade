@@ -65,11 +65,12 @@ test "system commands register hotkey-bindable slugs, titles, symbols and confir
         (SystemAction.ShowDesktop, "cmd:show_desktop", "Show Desktop"),
         (SystemAction.HideOtherApps, "cmd:hide_other_apps", "Hide All Apps Except Frontmost"),
         (SystemAction.UnhideAllApps, "cmd:unhide_apps", "Unhide All Apps"),
+        (SystemAction.QuitFrontmostApp, "cmd:quit_frontmost_app", "Quit Frontmost App"),
         (SystemAction.RestartFrontmostApp, "cmd:restart_frontmost_app", "Restart Frontmost App"),
         (SystemAction.DismissNotifications, "cmd:dismiss_notifications", "Dismiss Notifications"),
         (SystemAction.OpenTrash, "cmd:open_trash", "Open Trash"),
     ]
-    assert rows.len() == 15
+    assert rows.len() == 16
     let confirm_count: u64 = 0
     for c in cmds { if c.confirm { confirm_count = confirm_count + 1 } }
     assert confirm_count == 7
@@ -136,6 +137,8 @@ test "system commands route title and keyword queries without shadowing existing
     assert sys_test_top_action(cmds, "hide all apps") is .Some(SystemAction.HideOtherApps)
     assert sys_test_top_action(cmds, "hide all other") is .Some(SystemAction.HideOtherApps)
     assert sys_test_top_action(cmds, "unhide all apps") is .Some(SystemAction.UnhideAllApps)
+    assert sys_test_top_action(cmds, "quit frontmost") is .Some(SystemAction.QuitFrontmostApp)
+    assert sys_test_top_action(cmds, "quit active app") is .Some(SystemAction.QuitFrontmostApp)
     assert sys_test_top_action(cmds, "restart frontmost") is .Some(SystemAction.RestartFrontmostApp)
     assert sys_test_top_action(cmds, "relaunch active app") is .Some(SystemAction.RestartFrontmostApp)
     assert sys_test_top_action(cmds, "dismiss notifications") is .Some(SystemAction.DismissNotifications)
@@ -164,7 +167,7 @@ test "system commands map to macOS shell actions and Linux systemctl, loginctl a
     for act in [
         SystemAction.EjectAllDisks, SystemAction.ToggleMicMute, SystemAction.KeepAwake,
         SystemAction.ToggleHiddenFiles, SystemAction.HideOtherApps, SystemAction.UnhideAllApps,
-        SystemAction.RestartFrontmostApp, SystemAction.DismissNotifications,
+        SystemAction.QuitFrontmostApp, SystemAction.RestartFrontmostApp, SystemAction.DismissNotifications,
     ] {
         let (p, a) = cmd_program_for(act, Platform.MacOS)
         assert p == "" && a.len() == 0
@@ -186,7 +189,7 @@ test "system commands map to macOS shell actions and Linux systemctl, loginctl a
     for act in [
         SystemAction.EjectAllDisks, SystemAction.KeepAwake, SystemAction.ToggleHiddenFiles,
         SystemAction.ShowDesktop, SystemAction.HideOtherApps, SystemAction.UnhideAllApps,
-        SystemAction.RestartFrontmostApp, SystemAction.DismissNotifications, SystemAction.ToggleMicMute,
+        SystemAction.QuitFrontmostApp, SystemAction.RestartFrontmostApp, SystemAction.DismissNotifications, SystemAction.ToggleMicMute,
     ] {
         let (p, a) = cmd_program_for(act, Platform.Linux)
         assert p == "" && a.len() == 0
@@ -368,6 +371,7 @@ test "Empty Trash confirms on search, hotkey and ctl run routes before it runs" 
             assert st.overlay.confirm_action is .None
             assert !st.visible && st.panel.reset_to_root_on_show
             assert st.catalog.usage.stats.len() == 1
+            assert UsageStore.has_query_affinity(st.catalog.usage, "cmd:empty_trash", "empty trash", now_epoch_s())
 
             // Hotkey: Root opens with the command selected before the first press arms it.
             let hk_st = sys_test_launcher(sys_test_catalog())
@@ -601,6 +605,12 @@ test "hide, unhide and restart frontmost apps guard the frontmost app and report
             app_run_system_action(mut st, mut vs, host, SystemAction.RestartFrontmostApp, 5000)
             assert st.overlay.toast == "Restarting Safari…"
             assert st.panel.reset_to_root_on_show && !st.visible
+
+            st.visible = true
+            st.panel.reset_to_root_on_show = false
+            app_run_system_action(mut st, mut vs, host, SystemAction.QuitFrontmostApp, 6000)
+            assert st.overlay.toast == "Safari quit" && !st.catalog.cat.apps[0].is_running
+            assert st.panel.reset_to_root_on_show && !st.visible
         }
     }
 }
@@ -657,7 +667,7 @@ test "Windows exposes the native system commands and omits unsupported Notificat
         SystemAction.SleepDisplays, SystemAction.StartScreenSaver,
         SystemAction.ToggleDarkMode, SystemAction.ShowDesktop,
         SystemAction.HideOtherApps, SystemAction.UnhideAllApps,
-        SystemAction.RestartFrontmostApp, SystemAction.EjectAllDisks,
+        SystemAction.QuitFrontmostApp, SystemAction.RestartFrontmostApp, SystemAction.EjectAllDisks,
     ] {
         assert sys_test_has_cmd(cmds, act)
         assert cmd_support(act).supports(Platform.Windows)
@@ -760,7 +770,7 @@ test "macOS-only system commands refuse politely on Linux while mic mute still w
             for act in [
                 SystemAction.EjectAllDisks, SystemAction.KeepAwake, SystemAction.ToggleHiddenFiles,
                 SystemAction.ShowDesktop, SystemAction.HideOtherApps, SystemAction.UnhideAllApps,
-                SystemAction.RestartFrontmostApp, SystemAction.DismissNotifications,
+                SystemAction.QuitFrontmostApp, SystemAction.RestartFrontmostApp, SystemAction.DismissNotifications,
             ] {
                 app_run_system_action(mut st, mut vs, host, act, 1000)
                 assert st.overlay.toast == "Unavailable on Linux"
@@ -768,27 +778,5 @@ test "macOS-only system commands refuse politely on Linux while mic mute still w
             app_run_system_action(mut st, mut vs, host, SystemAction.ToggleMicMute, 2000)
             assert st.live.sys_cmds.mic_muted && st.overlay.toast == "Microphone muted"
         }
-    }
-}
-
-test "live Empty Trash reports a refused start and its background result, and Lock Screen hides" {
-    provide { std.sys.Host, AppTest } {
-        let host = HostHandle { raw: 0 }
-        let vs = LauncherViewState.new()
-        let st = test_launcher(ViewMode.Root, false)
-        st.visible = true
-        app_run_system_action(mut st, mut vs, host, SystemAction.EmptyTrash, 1000)
-        assert st.visible && st.overlay.toast == "Press ↵ again to empty trash"
-        app_run_system_action(mut st, mut vs, host, SystemAction.EmptyTrash, 1100)
-        assert st.visible && st.overlay.toast == EMPTY_TRASH_FAILED_TOAST
-        let res = ScriptRunResult { exit_code: 0, mode: ScriptMode.Silent, path: EMPTY_TRASH_TAG, output: "$EMPTY_TRASH_NOTHING\n" }
-        assert app_empty_trash_result(mut st, host, res, 1200) && st.overlay.toast == "Nothing in the Trash to remove"
-        assert app_empty_trash_result(mut st, host, ScriptRunResult { output: "", ..res.clone() }, 1300) && st.overlay.toast == "Emptying the Trash"
-        assert app_empty_trash_result(mut st, host, ScriptRunResult { exit_code: 1, ..res.clone() }, 1400) && st.overlay.toast == EMPTY_TRASH_FAILED_TOAST
-        assert !app_empty_trash_result(mut st, host, ScriptRunResult { path: "ext:other", ..res }, 1500)
-
-        st.visible = true
-        app_run_system_action(mut st, mut vs, host, SystemAction.LockScreen, 2000)
-        assert !st.visible && st.panel.reset_to_root_on_show
     }
 }

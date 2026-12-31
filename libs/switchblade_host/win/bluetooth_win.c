@@ -1,4 +1,4 @@
-// libs: bthprops.lib setupapi.lib
+// libs: none beyond kernel32 (bthprops.cpl and setupapi.dll are loaded lazily from System32)
 // Windows Bluetooth paired-device read-only enumerator (BT_V1 TSV ->
 // SWITCHBLADE_MENU_BLUETOOTH_READY):
 // - Lists authenticated/remembered BR/EDR devices from every local radio with
@@ -278,19 +278,91 @@ static size_t bt_win_encode(const char *status, const BtWinFact *facts, size_t n
 }
 
 // ---------------------------------------------------------------------------------------------
+// Lazy System32 loader for bthprops.cpl and setupapi.dll (unloaded after each enumeration)
+// ---------------------------------------------------------------------------------------------
+
+typedef HBLUETOOTH_RADIO_FIND (WINAPI *BtFindFirstRadioFn)(const BLUETOOTH_FIND_RADIO_PARAMS *, HANDLE *);
+typedef BOOL (WINAPI *BtFindNextRadioFn)(HBLUETOOTH_RADIO_FIND, HANDLE *);
+typedef BOOL (WINAPI *BtFindRadioCloseFn)(HBLUETOOTH_RADIO_FIND);
+typedef HBLUETOOTH_DEVICE_FIND (WINAPI *BtFindFirstDeviceFn)(const BLUETOOTH_DEVICE_SEARCH_PARAMS *, BLUETOOTH_DEVICE_INFO *);
+typedef BOOL (WINAPI *BtFindNextDeviceFn)(HBLUETOOTH_DEVICE_FIND, BLUETOOTH_DEVICE_INFO *);
+typedef BOOL (WINAPI *BtFindDeviceCloseFn)(HBLUETOOTH_DEVICE_FIND);
+
+typedef HDEVINFO (WINAPI *BtSetupDiGetClassDevsWFn)(const GUID *, PCWSTR, HWND, DWORD);
+typedef BOOL (WINAPI *BtSetupDiEnumDeviceInfoFn)(HDEVINFO, DWORD, PSP_DEVINFO_DATA);
+typedef BOOL (WINAPI *BtSetupDiDestroyDeviceInfoListFn)(HDEVINFO);
+typedef BOOL (WINAPI *BtSetupDiGetDevicePropertyWFn)(
+    HDEVINFO, PSP_DEVINFO_DATA, const DEVPROPKEY *, DEVPROPTYPE *, PBYTE, DWORD, PDWORD, DWORD);
+typedef BOOL (WINAPI *BtSetupDiGetDeviceInstanceIdWFn)(HDEVINFO, PSP_DEVINFO_DATA, PWSTR, DWORD, PDWORD);
+typedef BOOL (WINAPI *BtSetupDiGetDeviceRegistryPropertyWFn)(
+    HDEVINFO, PSP_DEVINFO_DATA, DWORD, PDWORD, PBYTE, DWORD, PDWORD);
+
+typedef struct {
+    HMODULE bth_mod;
+    HMODULE setup_mod;
+    BtFindFirstRadioFn find_first_radio;
+    BtFindNextRadioFn find_next_radio;
+    BtFindRadioCloseFn find_radio_close;
+    BtFindFirstDeviceFn find_first_device;
+    BtFindNextDeviceFn find_next_device;
+    BtFindDeviceCloseFn find_device_close;
+    BtSetupDiGetClassDevsWFn get_class_devs;
+    BtSetupDiEnumDeviceInfoFn enum_dev_info;
+    BtSetupDiDestroyDeviceInfoListFn destroy_dev_list;
+    BtSetupDiGetDevicePropertyWFn get_dev_prop;
+    BtSetupDiGetDeviceInstanceIdWFn get_dev_inst_id;
+    BtSetupDiGetDeviceRegistryPropertyWFn get_dev_reg_prop;
+    int has_bth;
+    int has_setup;
+} BtWinApi;
+
+static void bt_api_load(BtWinApi *api) {
+    memset(api, 0, sizeof(*api));
+    api->bth_mod = LoadLibraryExW(L"bthprops.cpl", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (api->bth_mod) {
+        api->find_first_radio = (BtFindFirstRadioFn)(void *)GetProcAddress(api->bth_mod, "BluetoothFindFirstRadio");
+        api->find_next_radio = (BtFindNextRadioFn)(void *)GetProcAddress(api->bth_mod, "BluetoothFindNextRadio");
+        api->find_radio_close = (BtFindRadioCloseFn)(void *)GetProcAddress(api->bth_mod, "BluetoothFindRadioClose");
+        api->find_first_device = (BtFindFirstDeviceFn)(void *)GetProcAddress(api->bth_mod, "BluetoothFindFirstDevice");
+        api->find_next_device = (BtFindNextDeviceFn)(void *)GetProcAddress(api->bth_mod, "BluetoothFindNextDevice");
+        api->find_device_close = (BtFindDeviceCloseFn)(void *)GetProcAddress(api->bth_mod, "BluetoothFindDeviceClose");
+        api->has_bth = api->find_first_radio && api->find_next_radio && api->find_radio_close &&
+                       api->find_first_device && api->find_next_device && api->find_device_close;
+    }
+    api->setup_mod = LoadLibraryExW(L"setupapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (api->setup_mod) {
+        api->get_class_devs = (BtSetupDiGetClassDevsWFn)(void *)GetProcAddress(api->setup_mod, "SetupDiGetClassDevsW");
+        api->enum_dev_info = (BtSetupDiEnumDeviceInfoFn)(void *)GetProcAddress(api->setup_mod, "SetupDiEnumDeviceInfo");
+        api->destroy_dev_list = (BtSetupDiDestroyDeviceInfoListFn)(void *)GetProcAddress(api->setup_mod, "SetupDiDestroyDeviceInfoList");
+        api->get_dev_prop = (BtSetupDiGetDevicePropertyWFn)(void *)GetProcAddress(api->setup_mod, "SetupDiGetDevicePropertyW");
+        api->get_dev_inst_id = (BtSetupDiGetDeviceInstanceIdWFn)(void *)GetProcAddress(api->setup_mod, "SetupDiGetDeviceInstanceIdW");
+        api->get_dev_reg_prop = (BtSetupDiGetDeviceRegistryPropertyWFn)(void *)GetProcAddress(api->setup_mod, "SetupDiGetDeviceRegistryPropertyW");
+        api->has_setup = api->get_class_devs && api->enum_dev_info && api->destroy_dev_list &&
+                         api->get_dev_prop && api->get_dev_inst_id && api->get_dev_reg_prop;
+    }
+}
+
+static void bt_api_unload(BtWinApi *api) {
+    if (api->setup_mod) FreeLibrary(api->setup_mod);
+    if (api->bth_mod) FreeLibrary(api->bth_mod);
+    memset(api, 0, sizeof(*api));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Radio / device facts
 // ---------------------------------------------------------------------------------------------
 
 // True when a present Bluetooth class device exists, even if its radio is switched off. A machine
 // with no adapter at all reports Unsupported instead of PowerOff.
-static int bt_class_device_present(void) {
-    HDEVINFO devs = SetupDiGetClassDevsW(&GUID_DEVCLASS_BLUETOOTH, NULL, NULL, DIGCF_PRESENT);
+static int bt_class_device_present(const BtWinApi *api) {
+    if (!api || !api->has_setup) return 0;
+    HDEVINFO devs = api->get_class_devs(&GUID_DEVCLASS_BLUETOOTH, NULL, NULL, DIGCF_PRESENT);
     if (devs == INVALID_HANDLE_VALUE) return 0;
     SP_DEVINFO_DATA info;
     memset(&info, 0, sizeof(info));
     info.cbSize = sizeof(info);
-    BOOL any = SetupDiEnumDeviceInfo(devs, 0u, &info);
-    SetupDiDestroyDeviceInfoList(devs);
+    BOOL any = api->enum_dev_info(devs, 0u, &info);
+    api->destroy_dev_list(devs);
     return any ? 1 : 0;
 }
 
@@ -305,21 +377,21 @@ static void bt_fact_add(BtWinFact *facts, size_t *n, const BLUETOOTH_DEVICE_INFO
 // Enumerate paired Bluetooth Low Energy devices via SetupAPI (#1339).
 // BluetoothFindFirstDevice only returns classic BR/EDR devices; merging by 48-bit
 // address keeps dual-mode devices listed once.
-static void bt_enumerate_le(BtWinFact *facts, size_t *n) {
-    if (!facts || !n) return;
-    HDEVINFO devs = SetupDiGetClassDevsW(
+static void bt_enumerate_le(const BtWinApi *api, BtWinFact *facts, size_t *n) {
+    if (!api || !api->has_setup || !facts || !n) return;
+    HDEVINFO devs = api->get_class_devs(
         &BT_LE_DEVICE_INTERFACE_GUID, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
     if (devs == INVALID_HANDLE_VALUE) return;
     SP_DEVINFO_DATA info;
     for (DWORD i = 0u;; i++) {
         memset(&info, 0, sizeof(info));
         info.cbSize = sizeof(info);
-        if (!SetupDiEnumDeviceInfo(devs, i, &info)) break;
+        if (!api->enum_dev_info(devs, i, &info)) break;
 
         uint64_t addr = 0u;
         DEVPROPTYPE type = 0u;
         wchar_t addr_str[64] = { 0 };
-        if (SetupDiGetDevicePropertyW(devs, &info, &BT_ADDR_PKEY, &type,
+        if (api->get_dev_prop(devs, &info, &BT_ADDR_PKEY, &type,
                                       (PBYTE)addr_str, (DWORD)(sizeof(addr_str) - sizeof(wchar_t)),
                                       NULL, 0u) &&
             type == DEVPROP_TYPE_STRING) {
@@ -328,7 +400,7 @@ static void bt_enumerate_le(BtWinFact *facts, size_t *n) {
         }
         if (addr == 0u) {
             wchar_t inst[512] = { 0 };
-            if (!SetupDiGetDeviceInstanceIdW(devs, &info, inst,
+            if (!api->get_dev_inst_id(devs, &info, inst,
                                              (DWORD)(sizeof(inst) / sizeof(inst[0])), NULL) ||
                 !bt_instance_addr(inst, &addr)) {
                 continue;
@@ -337,11 +409,11 @@ static void bt_enumerate_le(BtWinFact *facts, size_t *n) {
 
         wchar_t name[BT_WIN_NAME_CAP] = { 0 };
         DWORD name_bytes = (DWORD)(sizeof(name) - sizeof(wchar_t));
-        if (!SetupDiGetDeviceRegistryPropertyW(devs, &info, SPDRP_FRIENDLYNAME, NULL,
+        if (!api->get_dev_reg_prop(devs, &info, SPDRP_FRIENDLYNAME, NULL,
                                                (PBYTE)name, name_bytes, NULL) || name[0] == 0) {
             type = 0u;
             name[0] = 0;
-            if (!SetupDiGetDevicePropertyW(devs, &info, &BT_NAME_PKEY, &type,
+            if (!api->get_dev_prop(devs, &info, &BT_NAME_PKEY, &type,
                                            (PBYTE)name, name_bytes, NULL, 0u) ||
                 type != DEVPROP_TYPE_STRING) {
                 name[0] = 0;
@@ -352,7 +424,7 @@ static void bt_enumerate_le(BtWinFact *facts, size_t *n) {
         int connected = 0;
         DEVPROP_BOOLEAN conn_val = DEVPROP_FALSE;
         type = 0u;
-        if (SetupDiGetDevicePropertyW(devs, &info, &BT_CONNECTED_PKEY, &type,
+        if (api->get_dev_prop(devs, &info, &BT_CONNECTED_PKEY, &type,
                                       (PBYTE)&conn_val, (DWORD)sizeof(conn_val), NULL, 0u) &&
             type == DEVPROP_TYPE_BOOLEAN && conn_val != DEVPROP_FALSE) {
             connected = 1;
@@ -361,7 +433,7 @@ static void bt_enumerate_le(BtWinFact *facts, size_t *n) {
         int64_t recent = 0;
         FILETIME ft = { 0 };
         type = 0u;
-        if (SetupDiGetDevicePropertyW(devs, &info, &BT_LAST_CONNECTED_PKEY, &type,
+        if (api->get_dev_prop(devs, &info, &BT_LAST_CONNECTED_PKEY, &type,
                                       (PBYTE)&ft, (DWORD)sizeof(ft), NULL, 0u) &&
             type == DEVPROP_TYPE_FILETIME) {
             ULARGE_INTEGER u;
@@ -372,10 +444,10 @@ static void bt_enumerate_le(BtWinFact *facts, size_t *n) {
 
         bt_fact_upsert(facts, n, addr, name, 0u, connected, recent);
     }
-    SetupDiDestroyDeviceInfoList(devs);
+    api->destroy_dev_list(devs);
 }
 
-static int bt_enumerate_radio(HANDLE radio, BtWinFact *facts, size_t *n) {
+static int bt_enumerate_radio(const BtWinApi *api, HANDLE radio, BtWinFact *facts, size_t *n) {
     BLUETOOTH_DEVICE_SEARCH_PARAMS sp;
     memset(&sp, 0, sizeof(sp));
     sp.dwSize = sizeof(sp);
@@ -390,7 +462,7 @@ static int bt_enumerate_radio(HANDLE radio, BtWinFact *facts, size_t *n) {
     BLUETOOTH_DEVICE_INFO info;
     memset(&info, 0, sizeof(info));
     info.dwSize = sizeof(info);
-    HBLUETOOTH_DEVICE_FIND find = BluetoothFindFirstDevice(&sp, &info);
+    HBLUETOOTH_DEVICE_FIND find = api->find_first_device(&sp, &info);
     if (!find) {
         DWORD err = GetLastError();
         return err == ERROR_NO_MORE_ITEMS ? 1 : (err == ERROR_ACCESS_DENIED ? -1 : 0);
@@ -399,8 +471,8 @@ static int bt_enumerate_radio(HANDLE radio, BtWinFact *facts, size_t *n) {
         bt_fact_add(facts, n, &info);
         memset(&info, 0, sizeof(info));
         info.dwSize = sizeof(info);
-    } while (BluetoothFindNextDevice(find, &info));
-    BluetoothFindDeviceClose(find);
+    } while (api->find_next_device(find, &info));
+    api->find_device_close(find);
     return 1;
 }
 
@@ -418,19 +490,22 @@ static int bt_query_radio(HANDLE radio) {
 }
 
 // Fill facts from every radio and return one of ready/power_off/unsupported/denied.
-static const char *bt_collect_facts(BtWinFact *facts, size_t *n) {
+static const char *bt_collect_facts(const BtWinApi *api, BtWinFact *facts, size_t *n) {
     *n = 0u;
+    if (!api || !api->has_bth) {
+        return bt_class_device_present(api) ? "power_off" : "unsupported";
+    }
     BLUETOOTH_FIND_RADIO_PARAMS rp;
     memset(&rp, 0, sizeof(rp));
     rp.dwSize = sizeof(rp);
     HANDLE first = NULL;
     SetLastError(0);
-    HBLUETOOTH_RADIO_FIND find = BluetoothFindFirstRadio(&rp, &first);
+    HBLUETOOTH_RADIO_FIND find = api->find_first_radio(&rp, &first);
     if (!find) {
         DWORD err = GetLastError();
         if (err == ERROR_ACCESS_DENIED) return "denied";
         if (err == ERROR_SERVICE_NOT_ACTIVE || err == ERROR_SERVICE_DISABLED) return "power_off";
-        return bt_class_device_present() ? "power_off" : "unsupported";
+        return bt_class_device_present(api) ? "power_off" : "unsupported";
     }
     int saw_ok = 0;
     int saw_powered = 0;
@@ -443,7 +518,7 @@ static const char *bt_collect_facts(BtWinFact *facts, size_t *n) {
             int powered = bt_query_radio(radio);
             if (powered > 0) {
                 saw_powered = 1;
-                int r = bt_enumerate_radio(radio, facts, n);
+                int r = bt_enumerate_radio(api, radio, facts, n);
                 if (r > 0) saw_ok = 1;
                 else if (r < 0) saw_denied = 1;
                 else saw_error = 1;
@@ -455,15 +530,15 @@ static const char *bt_collect_facts(BtWinFact *facts, size_t *n) {
             CloseHandle(radio);
         }
         radio = NULL;
-        if (!BluetoothFindNextRadio(find, &radio)) break;
+        if (!api->find_next_radio(find, &radio)) break;
     }
-    BluetoothFindRadioClose(find);
+    api->find_radio_close(find);
     if (saw_ok || saw_powered) {
-        bt_enumerate_le(facts, n);
+        bt_enumerate_le(api, facts, n);
         if (saw_ok || *n > 0u) return "ready";
     }
     if (saw_denied) return "denied";
-    if (saw_off || saw_error) return bt_class_device_present() ? "power_off" : "unsupported";
+    if (saw_off || saw_error) return bt_class_device_present(api) ? "power_off" : "unsupported";
     return "ready";
 }
 
@@ -476,18 +551,19 @@ static void bt_apply_battery(BtWinFact *facts, size_t n, uint64_t addr, int pct)
     }
 }
 
-static void bt_battery_pass(const GUID *class_guid, const wchar_t *enumerator,
+static void bt_battery_pass(const BtWinApi *api, const GUID *class_guid, const wchar_t *enumerator,
                             BtWinFact *facts, size_t n) {
+    if (!api || !api->has_setup) return;
     DWORD flags = DIGCF_PRESENT | (class_guid ? 0u : DIGCF_ALLCLASSES);
-    HDEVINFO devs = SetupDiGetClassDevsW(class_guid, enumerator, NULL, flags);
+    HDEVINFO devs = api->get_class_devs(class_guid, enumerator, NULL, flags);
     if (devs == INVALID_HANDLE_VALUE) return;
     SP_DEVINFO_DATA info;
     for (DWORD i = 0u;; i++) {
         memset(&info, 0, sizeof(info));
         info.cbSize = sizeof(info);
-        if (!SetupDiEnumDeviceInfo(devs, i, &info)) break;
+        if (!api->enum_dev_info(devs, i, &info)) break;
         wchar_t inst[512];
-        if (!SetupDiGetDeviceInstanceIdW(devs, &info, inst, (DWORD)(sizeof(inst) / sizeof(inst[0])), NULL)) continue;
+        if (!api->get_dev_inst_id(devs, &info, inst, (DWORD)(sizeof(inst) / sizeof(inst[0])), NULL)) continue;
         if (!wcsstr(inst, L"BTH")) continue;
         uint64_t addr = 0u;
         if (!bt_instance_addr(inst, &addr)) continue;
@@ -498,34 +574,37 @@ static void bt_battery_pass(const GUID *class_guid, const wchar_t *enumerator,
         if (!known) continue;
         DEVPROPTYPE type = 0u;
         DWORD need = 0u;
-        (void)SetupDiGetDevicePropertyW(devs, &info, &BT_BATTERY_PKEY, &type, NULL, 0u, &need, 0u);
+        (void)api->get_dev_prop(devs, &info, &BT_BATTERY_PKEY, &type, NULL, 0u, &need, 0u);
         uint32_t raw = 0u;
         if (need == 0u || need > sizeof(raw)) continue;
-        if (!SetupDiGetDevicePropertyW(devs, &info, &BT_BATTERY_PKEY, &type,
+        if (!api->get_dev_prop(devs, &info, &BT_BATTERY_PKEY, &type,
                                        (PBYTE)&raw, need, &need, 0u)) continue;
         if (type == DEVPROP_TYPE_BYTE) bt_apply_battery(facts, n, addr, (int)(raw & 0xFFu));
         else if (type == DEVPROP_TYPE_UINT32) bt_apply_battery(facts, n, addr, (int)raw);
     }
-    SetupDiDestroyDeviceInfoList(devs);
+    api->destroy_dev_list(devs);
 }
 
 // Attach the Windows battery percentage to matching facts. Three read-only passes cover classic
 // service nodes, LE nodes, and the Bluetooth class; a device that publishes no value stays unknown.
-static void bt_collect_batteries(BtWinFact *facts, size_t n) {
-    if (!facts || n == 0u) return;
-    bt_battery_pass(NULL, L"BTHENUM", facts, n);
-    bt_battery_pass(NULL, L"BTHLE", facts, n);
-    bt_battery_pass(NULL, L"BTHLEDevice", facts, n);
-    bt_battery_pass(&GUID_DEVCLASS_BLUETOOTH, NULL, facts, n);
+static void bt_collect_batteries(const BtWinApi *api, BtWinFact *facts, size_t n) {
+    if (!api || !api->has_setup || !facts || n == 0u) return;
+    bt_battery_pass(api, NULL, L"BTHENUM", facts, n);
+    bt_battery_pass(api, NULL, L"BTHLE", facts, n);
+    bt_battery_pass(api, NULL, L"BTHLEDevice", facts, n);
+    bt_battery_pass(api, &GUID_DEVCLASS_BLUETOOTH, NULL, facts, n);
 }
 
 static void bt_refresh_payload(void) {
     BtWinFact *facts = (BtWinFact *)calloc(BT_WIN_MAX_ITEMS, sizeof(BtWinFact));
     char *out = (char *)malloc(BT_WIN_MAX_BYTES);
     if (facts && out) {
+        BtWinApi api;
+        bt_api_load(&api);
         size_t n = 0u;
-        const char *status = bt_collect_facts(facts, &n);
-        if (strcmp(status, "ready") == 0) bt_collect_batteries(facts, n);
+        const char *status = bt_collect_facts(&api, facts, &n);
+        if (strcmp(status, "ready") == 0) bt_collect_batteries(&api, facts, n);
+        bt_api_unload(&api);
         size_t len = bt_win_encode(status, facts, n, out, BT_WIN_MAX_BYTES);
         if (len > 0u) bt_slot_store(out, len);
     } else {

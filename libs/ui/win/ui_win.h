@@ -44,6 +44,7 @@ static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
 // QuadInst.flags, ImageInst.flags, TriInst.meta[1], and StrokeInst.meta[2] overlay bit.
 #define UI_FLAG_OVERLAY      4u
 #define UI_ATLAS_DIM         2048u
+#define UI_ATLAS_INIT_H      256u
 #ifndef UI_NO_CLIP
 #define UI_NO_CLIP           0xFFFFFFFFu
 #endif
@@ -118,7 +119,7 @@ static inline float ui_win_srgb_to_lin(uint8_t c) {
 }
 
 // -----------------------------------------------------------------------------
-// DirectWrite R8 2048x2048 grayscale 1x1 subpixel glyph atlas (text_win.c)
+// DirectWrite R8 2048xH (256..2048, grow-on-demand) grayscale 1x1 subpixel glyph atlas (text_win.c)
 // -----------------------------------------------------------------------------
 typedef struct UiText UiText;
 
@@ -131,6 +132,8 @@ bool           ui_text_has_icon_face(const UiText *t);
 bool           ui_text_has_icon_glyph(const UiText *t, uint32_t codepoint);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
 uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
+// When start > 0, out[0..start) must hold earlier GlyphInsts emitted in the same frame so
+// mid-frame atlas height growth can rescale their vertical UVs in place.
 uint32_t       ui_text_shape(
     UiText *t,
     const TextRun *runs, uint32_t run_count,
@@ -149,11 +152,13 @@ uint32_t       ui_text_shape_band(
 );
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
+// Returns the current shared height (in [UI_ATLAS_INIT_H, UI_ATLAS_DIM]) of the R8 and RGBA8 atlases.
+uint32_t       ui_text_atlas_height(const UiText *t);
 // Forces the entire atlas dirty (e.g., after D3D12 device-removed recovery rebuilds the GPU atlas).
 void           ui_text_mark_all_dirty(UiText *t);
 // Restores a dirty row span [y0, y1) when an atlas upload command list aborts before submission.
 void           ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1);
-// Enables or disables the lazily allocated 2048x2048 RGBA8 ClearType 3x1 companion atlas.
+// Enables or disables the lazily allocated 2048xH RGBA8 ClearType 3x1 companion atlas.
 // Toggling invalidates cached glyphs so no entry is left with an empty companion slot.
 void           ui_text_set_cleartype(UiText *t, bool enabled);
 // Returns the RGBA8 companion atlas, or NULL (0 bytes allocated) until ClearType is enabled and
@@ -224,6 +229,10 @@ void     ui_gpu_destroy(UiGpu *g);
 // Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.
 void     ui_gpu_set_theme(UiGpu *g, bool light);
 bool     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+// Drains in-flight GPU work and releases transient offscreen targets, glyph-atlas upload staging
+// buffers, and retired staging resources while keeping the device, PSOs, swapchain, and warm glyph
+// atlas textures for instant re-summon. No-op when headless or device-lost.
+void     ui_gpu_trim(UiGpu *g);
 uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token);
 // Renders one full frame (quads, vibrancy, tris, images, strokes, text) and returns encode+submit us.
 // Marks the leading `count` TextRuns of the next ui_gpu_render call as lowered icon runs:
@@ -332,6 +341,14 @@ void     blood_win_wake_ui(void);
 void    *blood_win_hwnd_for_host(uint64_t host);
 // Copies the latest D3D12 present-stage timing summary for host into buf; returns byte length or 0.
 uint64_t blood_win_present_diag(uint64_t host, uint8_t *buf, uint64_t cap);
+// Enables or disables hotkey-recorder Win-key synthesis on host's live window (owner thread).
+// Disabling clears any synthesized Win-held bit and pushes an updated UI_EV_MODS if it changed.
+uint64_t blood_win_set_recorder_active(uint64_t host, uint64_t enabled);
+// Posts a swallowed VK_LWIN/VK_RWIN held-state change from the WH_KEYBOARD_LL hook thread.
+uint64_t blood_win_post_recorder_win(uint64_t host, uint32_t held);
+// Posts a swallowed Win+<key> transition (with portable UI_MOD_* bits) from the hook thread.
+uint64_t blood_win_post_recorder_key(uint64_t host, uint32_t vk, uint32_t scan, uint32_t extended,
+                                     uint32_t mods, uint32_t down, uint32_t repeat);
 // Sets whole-window opacity in [0.0f, 1.0f] for the live Blood UI window owning hwnd (opaque HWND)
 // via DirectComposition (IDCompositionEffectGroup) or layered-window alpha on the HWND fallback.
 // Must be called on the window's owner thread. Clamps finite/infinite alpha; rejects NULL or NaN.

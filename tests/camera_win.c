@@ -1,7 +1,7 @@
 // Hermetic Windows Camera Mirror test harness (no webcam, screen or personal data).
 //   clang -std=c23 -Wall -Wextra -Werror -Ilibs/switchblade_host/win -Ilibs/switchblade_host/mac \
 //         tests/camera_win.c libs/switchblade_host/win/camera_win.c -o .build/camera_win_tests.exe \
-//         -lmf -lmfplat -lmfreadwrite -lmfuuid -lwindowscodecs -lole32 -ladvapi32 -lshell32 \
+//         -lmfuuid -lwindowscodecs -lole32 -ladvapi32 -lshell32 \
 //         -luser32 -fuse-ld=lld
 // Host 0 is the isolated synthetic path: camera_win.c never initializes Media Foundation there.
 #include <assert.h>
@@ -264,8 +264,15 @@ static void test_synthetic_pipeline(void) {
 }
 
 int main(void) {
+    // Media Foundation DLLs must stay unloaded until a real camera is opened or enumerated.
+    assert(GetModuleHandleW(L"mfreadwrite.dll") == NULL);
+    assert(GetModuleHandleW(L"mf.dll") == NULL);
+    assert(GetModuleHandleW(L"mfplat.dll") == NULL);
     test_pure_helpers();
     test_synthetic_pipeline();
+    assert(GetModuleHandleW(L"mfreadwrite.dll") == NULL);
+    assert(GetModuleHandleW(L"mf.dll") == NULL);
+    assert(GetModuleHandleW(L"mfplat.dll") == NULL);
     printf("camera_win: synthetic preview, switching, status and PNG snapshot PASSED\n");
     return 0;
 }

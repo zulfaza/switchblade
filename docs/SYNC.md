@@ -91,6 +91,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `XE` | Switched-off extension packs and commands | Yes |
 | `FB` | Fallback commands, in order | Yes |
 | `FS` | Files and folders in Root search (`0` when off; Search Files still shows them) | Yes |
+| `SP` | Index executables on `$PATH` as Script Commands (`1` when on; omitted when off; user scripts in `scripts/` always load) | Yes between Linux machines (Linux only) |
 | `S` | Screen-share privacy | Yes |
 | `U` | Auto-updates | Machine-specific (a shared Mac may want this on) |
 | `V`, `CS`, `IS`, `LP`, `R`, `M`, `MB`, `E` | Clipboard enabled, clipboard in Root search, ignore secrets (`0` when off), link previews, retention, max items, max storage size (preset index), Return action | Yes |
@@ -106,7 +107,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `H` | Global hotkeys: `mods`, **macOS virtual keycode**, label | macOS-specific, and `app:` paths inside are absolute |
 | `O` | Custom OpenCode server URL | Often private (a Tailscale host, for example) |
 | `I`, `J` | Clipboard-ignored app identifiers and text patterns | Machine-specific |
-| `FI` | Extra folders indexed for file search alongside home (`~/` or absolute, not disk roots) | Partly — `~/` paths are portable; absolute paths differ per machine |
+| `FI` | Extra folders indexed for file search alongside home (`~/` or absolute, not `/` or the system drive root like `C:\`) | Partly — `~/` paths are portable; absolute paths differ per machine |
 | `FG` | File-search ignore glob patterns (separate from Clipboard `J` rows) | Yes (unless anchored to an absolute path) |
 | `AF` | Folders added to the app scan (macOS) | Yes for `~/` paths; an absolute path must exist on each Mac |
 | `IT`, `AN`, `SU` | Coloured icon tiles, animations, suggestions for an empty query | Yes |

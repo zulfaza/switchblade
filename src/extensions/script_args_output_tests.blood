@@ -548,3 +548,119 @@ test "fullOutput shows more than 4096 short lines and reports when the line cap 
         assert st.overlay.toast == "Copied output (2 chars)"
     }
 }
+
+priv fn sc_has_path_cmd(cat: ScriptCatalog) -> bool {
+    for sc in cat.items {
+        if sc.is_path_cmd { return true }
+    }
+    false
+}
+
+test "scripts.scan_path defaults to false, omits SP from TSV when off, and validates config spec (#1549)" {
+    let ix = config_find_idx("scripts.scan_path") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+    assert CONFIG_SPECS[ix].platform == "linux" && CONFIG_SPECS[ix].kind is ConfigType.Bool
+    assert CONFIG_SPECS[ix].store is ConfigStoreKind.Overrides
+    assert config_default_json(ConfigKey.ScriptsScanPath, Platform.Linux) == "false"
+
+    let ov = OverrideStore.new()
+    assert !ov.scripts_scan_path
+    assert !OverrideStore.encode_tsv(ov).contains("SP\t")
+    assert !OverrideStore.decode_tsv("# switchblade-overrides v2\nSP\t0\n").scripts_scan_path
+
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "yes" }, Platform.Linux) is .Err
+    assert !ov.scripts_scan_path
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Bool { value: true }, Platform.Linux) is .Ok
+    let enc = OverrideStore.encode_tsv(ov)
+    assert ov.scripts_scan_path && enc.contains("SP\t1\n")
+    assert OverrideStore.decode_tsv(enc).scripts_scan_path
+
+    config_reset_on_overrides(mut ov, ConfigKey.ScriptsScanPath, Platform.Linux)
+    assert !ov.scripts_scan_path && !OverrideStore.encode_tsv(ov).contains("SP\t")
+}
+
+test "scripts.scan_path skips PATH by default and live-reloads on Settings toggle and ctl config (#1549)" {
+    provide { std.sys.Host, AppTest } {
+        let pid = std.sys.Process.pid()
+        let tmp_base = trim_trailing_slash(std.sys.temp_dir())
+        let root = "$tmp_base/sb-scan-path-$pid"
+        let _ = std.sys.Fs.remove_tree(root) ?? ()
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let home = "$root/home"
+        let sdir = "$home/.config/switchblade/scripts"
+        std.sys.Fs.make_dir_all(sdir)?
+        if std.os.windows() {
+            std.sys.Fs.write("$sdir/hello.cmd", std.bytes.of_str("@echo off\n"))?
+            let cat = provide { switchblade_host.DesktopHost, Extensions.Live } {
+                ScriptCatalog.load_from_dir(home, true)
+            }
+            assert cat.items.len() == 1 && !sc_has_path_cmd(cat)
+            return
+        }
+        let ubin = "$root/bin"
+        std.sys.Fs.make_dir_all(ubin)?
+        std.sys.Fs.write("$sdir/my-tool", std.bytes.of_str("#!/bin/sh\n# @switchblade.title My Tool\necho ok\n"))?
+        std.sys.Fs.write("$ubin/extra-bin", std.bytes.of_str("#!/bin/sh\necho bin\n"))?
+
+        provide { switchblade_host.DesktopHost, Extensions.Live, Shell.Live, Store.Live } {
+            run_process("/bin/chmod", ["755", "$sdir/my-tool", "$ubin/extra-bin"])
+
+            // load_with_path with scan_path = false keeps user scripts and skips PATH.
+            let off_path = ScriptCatalog.load_with_path(sdir, ubin, home, false)
+            assert off_path.items.len() == 1 && off_path.items[0].title == "My Tool" && !sc_has_path_cmd(off_path)
+
+            // load_from_dir with default false always skips PATH; true scans PATH only on Linux.
+            let def_cat = ScriptCatalog.load_from_dir(home, OverrideStore.new().scripts_scan_path)
+            assert def_cat.items.len() == 1 && !sc_has_path_cmd(def_cat)
+            let on_cat = ScriptCatalog.load_from_dir(home, true)
+            assert ScriptCatalog.find_path(on_cat, "$sdir/my-tool") is .Some
+            if std.os.linux() {
+                assert on_cat.items.len() > 1 && sc_has_path_cmd(on_cat)
+            } else {
+                assert on_cat.items.len() == 1 && !sc_has_path_cmd(on_cat)
+            }
+
+            // Live Settings toggle persists SP, reloads the catalog, prunes retained script rows, and toasts.
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Settings, false)
+            st.platform = Platform.Linux
+            st.demo = false
+            st.headless = false
+            st.home = home.clone()
+            st.catalog.scripts = def_cat
+            st.rows = [row_from_script(st.catalog.scripts.items[0], RowBuildFlags {}, RankReceipt {})]
+
+            app_toggle_scripts_scan_path(mut st, host, 10)
+            assert st.overrides.scripts_scan_path && st.overlay.toast == "PATH commands shown in search"
+            assert host_read_config_text(home, "overrides.tsv").contains("SP\t1\n")
+            assert st.rows.len() == 0
+            assert sc_has_path_cmd(st.catalog.scripts) == std.os.linux()
+
+            app_toggle_scripts_scan_path(mut st, host, 20)
+            assert !st.overrides.scripts_scan_path && st.overlay.toast == "PATH commands hidden from search"
+            assert !host_read_config_text(home, "overrides.tsv").contains("SP\t")
+            assert st.catalog.scripts.items.len() == 1 && !sc_has_path_cmd(st.catalog.scripts)
+
+            // Live ctl config set / reset reloads and refreshes Root rows.
+            st.mode = ViewMode.Root
+            st.query = "my tool"
+            let set_on = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"config.set\",\"key\":\"scripts.scan_path\",\"value\":true}", 30)
+            assert ctl_response_is_ok(set_on) && st.overrides.scripts_scan_path
+            assert host_read_config_text(home, "overrides.tsv").contains("SP\t1\n")
+            assert sc_has_path_cmd(st.catalog.scripts) == std.os.linux()
+            assert st.rows.len() >= 1 && st.rows[0].title == "My Tool"
+
+            let rst = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("config.reset", CtlConfigResetArgs { key: "scripts.scan_path" }), 40)
+            assert ctl_response_is_ok(rst) && !st.overrides.scripts_scan_path
+            assert !host_read_config_text(home, "overrides.tsv").contains("SP\t")
+            assert st.catalog.scripts.items.len() == 1 && !sc_has_path_cmd(st.catalog.scripts)
+
+            // Non-Linux platform state never scans PATH even if scripts_scan_path is true.
+            st.platform = Platform.MacOS
+            st.overrides.scripts_scan_path = true
+            app_rescan_scripts(mut st)
+            assert st.catalog.scripts.items.len() == 1 && !sc_has_path_cmd(st.catalog.scripts)
+        }
+    }
+}

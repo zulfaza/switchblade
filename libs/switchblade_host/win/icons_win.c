@@ -1,5 +1,5 @@
 // libs: shell32.lib ole32.lib oleaut32.lib uuid.lib windowscodecs.lib user32.lib gdi32.lib
-//       d2d1.lib dwrite.lib
+//       dwrite.lib (d2d1.dll is loaded lazily from System32 for color emoji only)
 // Windows app/file icons & thumbnails (libs/switchblade_host/win/icons_win.c).
 //
 // Drop-in Windows counterpart of libs/gui2/linux/icon_linux.c plus the thumb-slot half of
@@ -54,6 +54,7 @@
 #include "app_icons_embed_win.h"
 #include "clip_blob_mem.h"
 
+#define SBW_ATLAS_INIT_DIM     1024u
 #define SBW_ATLAS_DIM          GUI2_LINUX_ICON_ATLAS_DIM
 #define SBW_MAP_CAP            2048u
 #define SBW_MAX_SPEC           2048u
@@ -336,25 +337,25 @@ done:
 static void sbw_unpremultiply(uint8_t *px, size_t n);
 
 static uint16_t sbw_read_orientation(IWICBitmapFrameDecode *frame) {
+    static const wchar_t *const queries[] = {
+        L"/app1/ifd/{ushort=274}",
+        L"/ifd/{ushort=274}",
+        L"System.Photo.Orientation",
+    };
     IWICMetadataQueryReader *reader = NULL;
     uint16_t orient = 1u;
     if (SUCCEEDED(IWICBitmapFrameDecode_GetMetadataQueryReader(frame, &reader)) && reader) {
-        PROPVARIANT var;
-        PropVariantInit(&var);
-        if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, L"/app1/ifd/{ushort=274}", &var)) && var.vt == VT_UI2) {
-            orient = var.uiVal;
-        }
-        PropVariantClear(&var);
-        if (orient == 1u) {
+        for (size_t i = 0u; i < sizeof(queries) / sizeof(queries[0]); i++) {
+            PROPVARIANT var;
             PropVariantInit(&var);
-            if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, L"/ifd/{ushort=274}", &var)) && var.vt == VT_UI2) {
-                orient = var.uiVal;
-            }
+            bool found = SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, queries[i], &var)) &&
+                         var.vt == VT_UI2 && var.uiVal >= 1u && var.uiVal <= 8u;
+            if (found) orient = var.uiVal;
             PropVariantClear(&var);
+            if (found) break;
         }
         IWICMetadataQueryReader_Release(reader);
     }
-    if (orient < 1u || orient > 8u) orient = 1u;
     return orient;
 }
 
@@ -588,73 +589,42 @@ static void sbw_normalize_hbitmap_alpha(uint8_t *px, size_t n) {
 }
 
 static bool sbw_hbitmap_to_rgba(HBITMAP hbm, uint8_t **out, uint32_t *ow, uint32_t *oh) {
-    if (!hbm) return false;
+    if (!hbm || !out || !ow || !oh) return false;
     GdiFlush();
-    uint8_t *px = NULL;
-    uint32_t w = 0, h = 0, stride = 0;
-    bool topdown = false;
-    const uint8_t *bits = NULL;
-    DIBSECTION ds;
-    memset(&ds, 0, sizeof(ds));
-    if (GetObjectW(hbm, (int)sizeof(ds), &ds) > 0 && ds.dsBmih.biBitCount == 32 &&
-        ds.dsBm.bmWidth > 0 && ds.dsBm.bmHeight > 0 && ds.dsBm.bmBits != NULL) {
-        w = (uint32_t)ds.dsBm.bmWidth;
-        int32_t bh = ds.dsBmih.biHeight;
-        h = (uint32_t)(bh < 0 ? -bh : bh);
-        stride = (uint32_t)(ds.dsBm.bmWidthBytes > 0 ? ds.dsBm.bmWidthBytes : (LONG)(w * 4u));
-        bits = (const uint8_t *)ds.dsBm.bmBits;
-        topdown = bh < 0;
-    } else {
-        BITMAP bm;
-        memset(&bm, 0, sizeof(bm));
-        if (GetObjectW(hbm, (int)sizeof(bm), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0) return false;
-        w = (uint32_t)bm.bmWidth;
-        h = (uint32_t)bm.bmHeight;
-        HDC dc = CreateCompatibleDC(NULL);
-        if (!dc) return false;
-        BITMAPINFO bmi;
-        memset(&bmi, 0, sizeof(bmi));
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = (LONG)w;
-        bmi.bmiHeader.biHeight = -(LONG)h;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        px = (uint8_t *)calloc((size_t)w * (size_t)h, 4u);
-        if (!px) { DeleteDC(dc); return false; }
-        if (GetDIBits(dc, hbm, 0u, h, px, &bmi, DIB_RGB_COLORS) == 0) {
-            DeleteDC(dc);
-            free(px);
-            return false;
-        }
+    BITMAP bm;
+    memset(&bm, 0, sizeof(bm));
+    if (GetObjectW(hbm, (int)sizeof(bm), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0) return false;
+    uint32_t w = (uint32_t)bm.bmWidth;
+    uint32_t h = (uint32_t)bm.bmHeight;
+    if (w > 16384u || h > 16384u || (uint64_t)w * (uint64_t)h > SBW_MAX_IMAGE_PIXELS) return false;
+    HDC dc = CreateCompatibleDC(NULL);
+    if (!dc) return false;
+    // Always copy via GetDIBits with a negative biHeight (top-down). GetObjectW on a DIBSECTION
+    // always reports a positive dsBmih.biHeight even for top-down DIBs (KB186586), so reading
+    // bmBits directly and flipping when biHeight > 0 turns top-down shell thumbnails upside down.
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = (LONG)w;
+    bmi.bmiHeader.biHeight = -(LONG)h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    size_t npix = (size_t)w * (size_t)h;
+    uint8_t *px = (uint8_t *)calloc(npix, 4u);
+    if (!px) { DeleteDC(dc); return false; }
+    if (GetDIBits(dc, hbm, 0u, h, px, &bmi, DIB_RGB_COLORS) == 0) {
         DeleteDC(dc);
-        stride = w * 4u;
-        bits = px;
-        topdown = true;
-    }
-    if (stride < w * 4u || !bits) {
         free(px);
         return false;
     }
-    if (px == NULL) {
-        px = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
-        if (!px) return false;
+    DeleteDC(dc);
+    for (size_t i = 0u; i < npix; i++) {
+        uint8_t b = px[i * 4u + 0u];
+        px[i * 4u + 0u] = px[i * 4u + 2u];
+        px[i * 4u + 2u] = b;
     }
-    for (uint32_t y = 0; y < h; y++) {
-        const uint8_t *srow = bits + (size_t)(topdown ? y : (h - 1u - y)) * stride;
-        uint8_t *drow = px + (size_t)y * w * 4u;
-        for (uint32_t x = 0; x < w; x++) {
-            uint8_t b0 = srow[x * 4u + 0u];
-            uint8_t b1 = srow[x * 4u + 1u];
-            uint8_t b2 = srow[x * 4u + 2u];
-            uint8_t ba = srow[x * 4u + 3u];
-            drow[x * 4u + 0u] = b2;
-            drow[x * 4u + 1u] = b1;
-            drow[x * 4u + 2u] = b0;
-            drow[x * 4u + 3u] = ba;
-        }
-    }
-    sbw_normalize_hbitmap_alpha(px, (size_t)w * (size_t)h);
+    sbw_normalize_hbitmap_alpha(px, npix);
     *out = px;
     *ow = w;
     *oh = h;
@@ -2185,9 +2155,11 @@ typedef struct SbwIconAsync SbwIconAsync;
 struct Gui2LinuxIcon {
     IconEntry map[SBW_MAP_CAP];
     uint8_t *atlas;
+    uint32_t dim;
     uint32_t pen_x, pen_y, shelf_h;
     SbwDirtyRect dirty;
     bool reset_pending;
+    bool grow_pending;
     bool async_enabled;
     uint64_t async_host;
     SbwIconAsync *async;
@@ -2729,6 +2701,49 @@ static IconEntry *atlas_probe(Gui2LinuxIcon *ic, uint64_t key, uint32_t *out_vic
     return NULL;
 }
 
+static void sbw_icon_atlas_mark_full(Gui2LinuxIcon *ic) {
+    if (ic->dim < SBW_ATLAS_DIM) {
+        if (!ic->grow_pending) {
+            ic->grow_pending = true;
+            if (ic->async_host != 0u) {
+                (void)blood_ui_post_event(ic->async_host, SWITCHBLADE_EV_TICK, 0u,
+                                          SWITCHBLADE_TICK_ANIMATION, 0);
+            }
+        }
+    } else {
+        ic->reset_pending = true;
+    }
+}
+
+void gui2_linux_icon_invalidate_all(Gui2LinuxIcon *ic);
+
+// Doubles the icon atlas up to SBW_ATLAS_DIM between frames, copying existing rows into the
+// top-left corner so every cached IconEntry's pixel coordinates and 1px gutter stay valid.
+static void sbw_icon_atlas_grow(Gui2LinuxIcon *ic) {
+    ic->grow_pending = false;
+    if (ic->dim >= SBW_ATLAS_DIM) {
+        gui2_linux_icon_invalidate_all(ic);
+        return;
+    }
+    uint32_t old_dim = ic->dim;
+    uint32_t new_dim = old_dim * 2u;
+    if (new_dim > SBW_ATLAS_DIM) new_dim = SBW_ATLAS_DIM;
+    uint8_t *next = (uint8_t *)calloc((size_t)new_dim * new_dim * 4u, 1u);
+    if (!next) {
+        gui2_linux_icon_invalidate_all(ic);
+        return;
+    }
+    size_t old_row = (size_t)old_dim * 4u;
+    size_t new_row = (size_t)new_dim * 4u;
+    for (uint32_t y = 0u; y < old_dim; y++) {
+        memcpy(next + (size_t)y * new_row, ic->atlas + (size_t)y * old_row, old_row);
+    }
+    free(ic->atlas);
+    ic->atlas = next;
+    ic->dim = new_dim;
+    sbw_dirty_mark_full(&ic->dirty, new_dim);
+}
+
 static IconEntry *atlas_insert_rgba(
     Gui2LinuxIcon *ic, uint64_t key, uint64_t src_hash,
     uint32_t px_w, uint32_t px_h, bool tintable, const uint8_t *canvas
@@ -2742,14 +2757,15 @@ static IconEntry *atlas_insert_rgba(
         return NULL;
     }
 
+    uint32_t dim = ic->dim;
     uint32_t px = ic->pen_x, py = ic->pen_y, shelf = ic->shelf_h;
-    if (px + px_w + 2u >= SBW_ATLAS_DIM) {
+    if (px + px_w + 2u >= dim) {
         px = 1u;
         py += shelf + 2u;
         shelf = 0u;
     }
-    if (py + px_h + 2u >= SBW_ATLAS_DIM) {
-        ic->reset_pending = true;
+    if (py + px_h + 2u >= dim) {
+        sbw_icon_atlas_mark_full(ic);
         return NULL;
     }
 
@@ -2757,21 +2773,21 @@ static IconEntry *atlas_insert_rgba(
     // (image_fs premultiplies in linear space after sRGB decode).
     for (uint32_t y = 0u; y < px_h; y++) {
         const uint8_t *srow = canvas + (size_t)y * px_w * 4u;
-        uint8_t *drow = ic->atlas + ((size_t)(py + y) * SBW_ATLAS_DIM + px) * 4u;
+        uint8_t *drow = ic->atlas + ((size_t)(py + y) * dim + px) * 4u;
         memcpy(drow, srow, (size_t)px_w * 4u);
     }
     bool wrote_gutter = tintable && px >= 1u && py >= 1u;
     if (wrote_gutter) {
         // Fill the 1px gutter ring with (255,255,255,0) to prevent dark bilinear fringes.
         for (uint32_t x = px - 1u; x <= px + px_w; x++) {
-            uint8_t *top = ic->atlas + ((size_t)(py - 1u) * SBW_ATLAS_DIM + x) * 4u;
-            uint8_t *bot = ic->atlas + ((size_t)(py + px_h) * SBW_ATLAS_DIM + x) * 4u;
+            uint8_t *top = ic->atlas + ((size_t)(py - 1u) * dim + x) * 4u;
+            uint8_t *bot = ic->atlas + ((size_t)(py + px_h) * dim + x) * 4u;
             top[0] = top[1] = top[2] = 255u; top[3] = 0u;
             bot[0] = bot[1] = bot[2] = 255u; bot[3] = 0u;
         }
         for (uint32_t y = py; y < py + px_h; y++) {
-            uint8_t *lft = ic->atlas + ((size_t)y * SBW_ATLAS_DIM + (px - 1u)) * 4u;
-            uint8_t *rgt = ic->atlas + ((size_t)y * SBW_ATLAS_DIM + (px + px_w)) * 4u;
+            uint8_t *lft = ic->atlas + ((size_t)y * dim + (px - 1u)) * 4u;
+            uint8_t *rgt = ic->atlas + ((size_t)y * dim + (px + px_w)) * 4u;
             lft[0] = lft[1] = lft[2] = 255u; lft[3] = 0u;
             rgt[0] = rgt[1] = rgt[2] = 255u; rgt[3] = 0u;
         }
@@ -2789,7 +2805,7 @@ static IconEntry *atlas_insert_rgba(
     ic->pen_x = px + px_w + 2u;
     ic->pen_y = py;
     ic->shelf_h = px_h > shelf ? px_h : shelf;
-    sbw_dirty_mark_tile(&ic->dirty, SBW_ATLAS_DIM, px, py, px_w, px_h, wrote_gutter);
+    sbw_dirty_mark_tile(&ic->dirty, dim, px, py, px_w, px_h, wrote_gutter);
     return e;
 }
 
@@ -2809,8 +2825,14 @@ static void sbw_icon_async_drain(Gui2LinuxIcon *ic) {
 
     for (uint32_t i = 0u; i < n; i++) {
         if (!ic->reset_pending && batch[i].rgba) {
-            (void)atlas_insert_rgba(ic, batch[i].key, batch[i].src_hash,
-                                    batch[i].w, batch[i].h, false, batch[i].rgba);
+            if (!atlas_insert_rgba(ic, batch[i].key, batch[i].src_hash,
+                                   batch[i].w, batch[i].h, false, batch[i].rgba) &&
+                ic->grow_pending) {
+                // Safe inside begin_frame before any lookup emits UVs for this frame.
+                sbw_icon_atlas_grow(ic);
+                (void)atlas_insert_rgba(ic, batch[i].key, batch[i].src_hash,
+                                        batch[i].w, batch[i].h, false, batch[i].rgba);
+            }
         }
         free(batch[i].rgba);
     }
@@ -2847,11 +2869,11 @@ static IconEntry *atlas_get_or_raster(
     }
 
     uint32_t px = ic->pen_x, py = ic->pen_y, shelf = ic->shelf_h;
-    if (px + px_w + 2u >= SBW_ATLAS_DIM) {
+    if (px + px_w + 2u >= ic->dim) {
         py += shelf + 2u;
     }
-    if (py + px_h + 2u >= SBW_ATLAS_DIM) {
-        ic->reset_pending = true;
+    if (py + px_h + 2u >= ic->dim) {
+        sbw_icon_atlas_mark_full(ic);
         return NULL;
     }
 
@@ -2878,12 +2900,13 @@ static IconEntry *atlas_get_or_raster(
 Gui2LinuxIcon *gui2_linux_icon_create(void) {
     Gui2LinuxIcon *ic = (Gui2LinuxIcon *)calloc(1, sizeof(Gui2LinuxIcon));
     if (!ic) return NULL;
-    ic->atlas = (uint8_t *)calloc((size_t)SBW_ATLAS_DIM * SBW_ATLAS_DIM * 4u, 1u);
+    ic->dim = SBW_ATLAS_INIT_DIM;
+    ic->atlas = (uint8_t *)calloc((size_t)ic->dim * ic->dim * 4u, 1u);
     if (!ic->atlas) { free(ic); return NULL; }
     ic->pen_x = 1u;
     ic->pen_y = 1u;
     ic->shelf_h = 0u;
-    sbw_dirty_mark_full(&ic->dirty, SBW_ATLAS_DIM);
+    sbw_dirty_mark_full(&ic->dirty, ic->dim);
     return ic;
 }
 
@@ -2915,12 +2938,13 @@ void gui2_linux_icon_evict_path(Gui2LinuxIcon *ic, const uint8_t *path, uint32_t
 void gui2_linux_icon_invalidate_all(Gui2LinuxIcon *ic) {
     if (!ic) return;
     memset(ic->map, 0, sizeof(ic->map));
-    memset(ic->atlas, 0, (size_t)SBW_ATLAS_DIM * SBW_ATLAS_DIM * 4u);
+    memset(ic->atlas, 0, (size_t)ic->dim * ic->dim * 4u);
     ic->pen_x = 1u;
     ic->pen_y = 1u;
     ic->shelf_h = 0u;
-    sbw_dirty_mark_full(&ic->dirty, SBW_ATLAS_DIM);
+    sbw_dirty_mark_full(&ic->dirty, ic->dim);
     ic->reset_pending = false;
+    ic->grow_pending = false;
     if (ic->async) sbw_icon_async_invalidate_all(ic->async);
 }
 
@@ -2947,12 +2971,13 @@ uint32_t gui2_linux_icon_shape_runs(
     bool *out_atlas_dirty
 ) {
     if (!ic) return 0;
-    if (!overlay_layer && inst_start == 0 && ic->reset_pending) {
-        gui2_linux_icon_invalidate_all(ic);
+    if (!overlay_layer && inst_start == 0) {
+        if (ic->reset_pending) gui2_linux_icon_invalidate_all(ic);
+        else if (ic->grow_pending) sbw_icon_atlas_grow(ic);
     }
     uint32_t in_n = inst_start;
     uint32_t cn = io_clip_count ? *io_clip_count : 0u;
-    float inv_dim = 1.0f / (float)SBW_ATLAS_DIM;
+    float inv_dim = 1.0f / (float)ic->dim;
 
     for (uint32_t ri = 0; ri < run_count && in_n < inst_cap; ri++) {
         const IconRun *ir = &runs[ri];
@@ -3064,6 +3089,7 @@ void blood_win_icon_atlas_begin_frame(UiWinIconAtlas *a) {
     Gui2LinuxIcon *ic = (Gui2LinuxIcon *)a;
     if (!ic) return;
     if (ic->reset_pending) gui2_linux_icon_invalidate_all(ic);
+    else if (ic->grow_pending) sbw_icon_atlas_grow(ic);
     if (ic->async) sbw_icon_async_drain(ic);
 }
 
@@ -3077,7 +3103,7 @@ bool blood_win_icon_atlas_lookup(
     if (!ic || !out || !spec || spec_len == 0u) return false;
     IconEntry *e = atlas_get_or_raster(ic, base_kind, weight, size_milli, scale, spec, spec_len, px_w, px_h);
     if (!e) return false;
-    float inv = 1.0f / (float)SBW_ATLAS_DIM;
+    float inv = 1.0f / (float)ic->dim;
     out->u0 = (float)e->u0 * inv;
     out->v0 = (float)e->v0 * inv;
     out->u1 = (float)(e->u0 + e->w) * inv;
@@ -3097,10 +3123,10 @@ const uint8_t *blood_win_icon_atlas_take_dirty_rect(
         (void)sbw_dirty_take(NULL, 0u, false, out_x, out_y, out_w, out_h, out_full);
         return NULL;
     }
-    if (!sbw_dirty_take(&ic->dirty, SBW_ATLAS_DIM, force_all, out_x, out_y, out_w, out_h, out_full)) {
+    if (!sbw_dirty_take(&ic->dirty, ic->dim, force_all, out_x, out_y, out_w, out_h, out_full)) {
         return NULL;
     }
-    if (out_dim) *out_dim = SBW_ATLAS_DIM;
+    if (out_dim) *out_dim = ic->dim;
     return ic->atlas;
 }
 

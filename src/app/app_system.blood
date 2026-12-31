@@ -347,30 +347,49 @@ priv fn app_run_desktop_system_cmd(
         app_set_toast(mut st, unhide_all_apps_toast(acted), now_ns)
         if acted < plan.indices.len() { app_mark_refused(mut st) }
         app_rebuild_rows(mut st, host)
-    } else if act is SystemAction.RestartFrontmostApp {
+    } else if act is SystemAction.QuitFrontmostApp | SystemAction.RestartFrontmostApp {
+        let is_quit = act is SystemAction.QuitFrontmostApp
+        let verb = if is_quit { AppLifecycleVerb.Quit } else { AppLifecycleVerb.Restart }
         if live_io && !st.rt.synthetic_catalog { host_refresh_running_apps(mut st.catalog.cat) }
         let (front_bid, front_name) = app_resolve_frontmost_app(st, host)
-        if (front_bid.len() == 0 && front_name.len() == 0) || quit_front_is_self(front_bid, front_name) {
+        let fb = std.text.trim(front_bid)
+        let fnm = std.text.trim(front_name)
+        if (fb.len() == 0 && fnm.len() == 0) || quit_front_is_self(fb, fnm)
+            || (is_quit && quit_front_is_protected(fb, fnm, st.platform.is_windows())) {
             app_refuse(mut st, "No frontmost app detected", now_ns)
             return ()
         }
-        let target = front_bid.clone()
-        let disp_name = if front_name.len() > 0 { front_name.clone() } else { front_bid.clone() }
-        for a in st.catalog.cat.apps {
-            if app_matches_frontmost(a, front_bid, front_name) {
+        let target = fb.clone()
+        let disp_name = if fnm.len() > 0 { fnm.clone() } else { fb.clone() }
+        let matched_idx: Option<u64> = .None
+        for i: u64 in 0..st.catalog.cat.apps.len() {
+            let a = st.catalog.cat.apps[i]
+            if app_matches_frontmost(a, fb, fnm) {
+                if is_quit && app_is_protected_from_quit_all(a) {
+                    app_refuse(mut st, "No frontmost app detected", now_ns)
+                    return ()
+                }
                 if a.path.len() > 0 {
                     target = a.path.clone()
                 } else if a.bundle_id.len() > 0 {
                     target = a.bundle_id.clone()
                 }
                 disp_name = a.title.clone()
+                matched_idx = .Some(i)
                 break ()
             }
         }
-        if live_io && !host_app_lifecycle(target, AppLifecycleVerb.Restart) {
-            return app_set_lifecycle_failure(mut st, app_lifecycle_failed_toast(AppLifecycleVerb.Restart, disp_name), now_ns)
+        if is_quit && target.len() == 0 {
+            app_refuse(mut st, "No frontmost app detected", now_ns)
+            return ()
         }
-        app_set_toast(mut st, app_lifecycle_toast(AppLifecycleVerb.Restart, disp_name), now_ns)
+        if live_io && !host_app_lifecycle(target, verb) {
+            return app_set_lifecycle_failure(mut st, app_lifecycle_failed_toast(verb, disp_name), now_ns)
+        }
+        if !live_io && is_quit {
+            if matched_idx is .Some(idx) { st.catalog.cat.apps[idx].is_running = false }
+        }
+        app_set_toast(mut st, app_lifecycle_toast(verb, disp_name), now_ns)
         st.panel.reset_to_root_on_show = true
         app_hide(mut st, host)
         app_mark_started(mut st)
