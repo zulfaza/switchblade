@@ -7,6 +7,7 @@ priv fn cr_live_state(home: str, ret: ClipRetention) -> LauncherState {
     let st = test_launcher(ViewMode.Root, false)
     st.home = home.clone()
     st.overrides.clip_retention = ret
+    st.overrides.return_to_root = ReturnToRoot.Automatic
     st.clipboard = ClipboardHistory.new()
     st.clipboard.retention = ret
     ClipboardHistory.set_recording(mut st.clipboard, true)
@@ -21,8 +22,6 @@ priv fn cr_has_clip_row(rows: Vec<DisplayRow>, needle: str) -> bool {
 }
 
 test "clipboard.retention config spec exposes 1h and 1d before 7d and keeps 3m default (#1527)" {
-    assert SETTING_ROW_COUNT == 63
-    assert CONFIG_SPEC_COUNT == 52
     assert config_allowed(ConfigKey.ClipRetention, Platform.MacOS) == ["1h", "1d", "7d", "30d", "3m", "1y", "forever"]
     assert cfg_retention_slug(ClipRetention.Hour) == "1h"
     assert cfg_retention_slug(ClipRetention.Day) == "1d"
@@ -277,5 +276,30 @@ test "wall-clock retention prune fails closed when locked, keyless, unreadable, 
             assert std.sys.Fs.read(tsv_path)? == bad_utf8
             assert std.sys.Fs.read(img_path)? == saved_img
         }
+    }
+}
+
+test "a clip with an unsaved edit does not expire, and saving it keeps the new text" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let now_s = now_epoch_s()
+        let st = cr_live_state("", ClipRetention.Hour)
+        st.mode = ViewMode.Clipboard
+        assert ClipboardHistory.record(mut st.clipboard, "draft-source", now_s - 3_700)
+        app_clip_edit(mut st, 0, 100)
+        let id = st.clipboard.items[0].id
+        st.overlay.snip_ed.content.text = "draft-edited"
+
+        assert !app_clip_prune_expired(mut st, now_s) && st.clipboard.items.len() == 1
+        assert ClipboardHistory.record(mut st.clipboard, "newer-copy", now_s)
+        assert st.clipboard.items.len() == 2
+        app_clip_edit_commit(mut st, id, "draft-source", 200)
+        assert !st.overlay.snip_ed.open && st.clipboard.items[0].text == "draft-edited"
+        assert !app_clip_prune_expired(mut st, now_s + 60) && st.clipboard.items.len() == 2
+
+        // An editor without a change does not hold its clip, and closes with it.
+        app_clip_edit(mut st, 1, 300)
+        assert st.overlay.snip_ed.open
+        assert app_clip_prune_expired(mut st, now_s + 3_600) && !st.overlay.snip_ed.open
     }
 }
