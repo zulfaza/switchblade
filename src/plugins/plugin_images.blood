@@ -13,6 +13,7 @@ priv const PLUGIN_IMG_FULL_TIMEOUT_MS: u64 = 15_000
 priv const PLUGIN_IMG_PREVIEW_MAX_DIM: u64 = 512
 priv const PLUGIN_IMG_FULL_MAX_DIM: u64 = 2048
 priv const PLUGIN_IMG_GIF_MAX_DIM: u32 = 4096
+priv const PLUGIN_IMG_SVG_SUFFIX: str = "-svg.png"
 priv const PLUGIN_IMG_MAX_IN_FLIGHT: u64 = 4
 priv const PLUGIN_IMG_MEM_MAX_ENTRIES: u64 = 256
 
@@ -108,13 +109,16 @@ priv fn plugin_image_cache_dir(home: str) -> str {
 }
 
 @derive(Eq, Copy)
-priv enum PluginImgSlot { PreviewPng, FullPng, Gif }
+priv enum PluginImgSlot { PreviewPng, FullPng, Gif, Svg }
 
 priv fn plugin_image_path_in(dir: str, slug: str, url: str, slot: PluginImgSlot) -> str {
     if dir.len() == 0 || slug.len() == 0 || url.len() == 0 { return "" }
-    let suffix = match slot { .PreviewPng => ".png", .FullPng => "-full.png", .Gif => ".gif" }
+    let suffix = match slot { .PreviewPng => ".png", .FullPng => "-full.png", .Gif => ".gif", .Svg => PLUGIN_IMG_SVG_SUFFIX }
     "$dir/${plugin_image_cache_key(slug, url)}$suffix"
 }
+
+/// True for a drawn SVG, which sits in a transparent square and must stay whole.
+priv fn plugin_image_is_drawn_svg(path: str) -> bool { path.ends_with(PLUGIN_IMG_SVG_SUFFIX) }
 
 priv fn plugin_image_is_cache_name(name: str) -> bool {
     name.ends_with(".png") || name.ends_with(".gif")
@@ -160,6 +164,10 @@ priv fn plugin_image_lookup_preview_in(dir: str, slug: str, url: str) -> Option<
     let gif = plugin_image_path_in(dir, slug, url, .Gif)
     if plugin_image_stat_regular(gif, PLUGIN_IMG_FULL_MAX_BYTES) is .Some(p) {
         return .Some((p, true))
+    }
+    let svg = plugin_image_path_in(dir, slug, url, .Svg)
+    if plugin_image_stat_regular(svg, PLUGIN_IMG_CACHE_MAX_BYTES) is .Some(p) {
+        return .Some((p, false))
     }
     .None
 }
@@ -253,7 +261,7 @@ priv fn plugin_image_http_spec(url: str, is_full: bool) -> HttpSpec {
         flags: HTTP_NO_REDIRECT | HTTP_PUBLIC_ONLY,
         timeout_ms: if is_full { PLUGIN_IMG_FULL_TIMEOUT_MS } else { PLUGIN_IMG_PREVIEW_TIMEOUT_MS },
         max_bytes: if is_full { PLUGIN_IMG_FULL_MAX_BYTES } else { PLUGIN_IMG_PREVIEW_MAX_BYTES },
-        headers: [HttpHeader { name: "Accept", value: "image/png,image/jpeg,image/webp,image/gif" }],
+        headers: [HttpHeader { name: "Accept", value: if is_full { "image/png,image/jpeg,image/webp,image/gif" } else { "image/png,image/jpeg,image/webp,image/gif,image/svg+xml" } }],
     }
 }
 
@@ -649,11 +657,17 @@ priv fn app_plugin_images_tick(mut st: LauncherState, host: HostHandle, now_ns: 
     app_plugin_images_pump_previews(mut st, host)
 }
 
-/// Start an async `host_image_to_png` transcode into `dest`, returning the new `req_id` or `0`.
-priv fn plugin_image_start_decode(mut http: HttpRouter, host: HostHandle, dir: str, dest: str, data: [u8], max_dim: u64) -> u64 needs { Shell, std.sys.Fs } {
+/// Start an async transcode for `slot` into `dest`, returning the new `req_id` or `0`.
+priv fn plugin_image_start_decode(mut http: HttpRouter, host: HostHandle, dir: str, dest: str, data: [u8], slot: PluginImgSlot) -> u64 needs { Shell, std.sys.Fs } {
     if !gif_cache_ensure_dir(dir) || dest.len() == 0 { return 0 }
     let req_id = HttpRouter.alloc_id(mut http)
-    if host_image_to_png(host, req_id, data, max_dim, max_dim, dest) {
+    let started = match slot {
+        .PreviewPng => host_image_to_png(host, req_id, data, PLUGIN_IMG_PREVIEW_MAX_DIM, PLUGIN_IMG_PREVIEW_MAX_DIM, dest),
+        .FullPng => host_image_to_png(host, req_id, data, PLUGIN_IMG_FULL_MAX_DIM, PLUGIN_IMG_FULL_MAX_DIM, dest),
+        .Svg => host_svg_to_png(host, req_id, data, dest),
+        .Gif => false,
+    }
+    if started {
         HttpRouter.register(mut http, req_id, HttpOwner.PluginImage { seq: req_id })
         req_id
     } else {
@@ -665,16 +679,28 @@ priv fn plugin_image_response_ok(ev: HttpEvent, max_bytes: u64) -> bool {
     if !(ev.kind is HttpEventKind.Response) || ev.status != 200 { return false }
     if (ev.rflags & HTTP_RFLAG_TRUNCATED) != 0 { return false }
     let len = ev.body.view_of().len()
-    if len == 0 || len > max_bytes { return false }
-    let ct_lower = std.text.lower(http_meta_get(ev.meta, "content-type"))
-    lp_image_ct_ok(ct_lower)
+    len != 0 && len <= max_bytes
+}
+
+priv fn plugin_image_content_type(ev: HttpEvent) -> str {
+    std.text.lower(http_meta_get(ev.meta, "content-type"))
+}
+
+/// The slot that a preview response decodes into, or `.None` for a type without a decoder.
+priv fn plugin_image_preview_slot(ev: HttpEvent) -> Option<PluginImgSlot> {
+    let ct = plugin_image_content_type(ev)
+    let body = ev.body.view_of()
+    if ct.contains("image/svg+xml") { return .Some(.Svg) }
+    if !lp_image_ct_ok(ct) { return .None }
+    if gif_probe_dims(body) is .Some { return .Some(.Gif) }
+    if plugin_image_has_raster_magic(body) { .Some(.PreviewPng) } else { .None }
 }
 
 priv fn app_plugin_image_on_clip_http(mut st: LauncherState, host: HostHandle, pc: PluginPendingClip, ev: HttpEvent, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let dir = plugin_image_cache_dir(st.home)
     match pc.phase {
         PluginImagePhase.Fetching => {
-            if !st.is_live() || !plugin_image_response_ok(ev, PLUGIN_IMG_FULL_MAX_BYTES) {
+            if !st.is_live() || !plugin_image_response_ok(ev, PLUGIN_IMG_FULL_MAX_BYTES) || !lp_image_ct_ok(plugin_image_content_type(ev)) {
                 plugin_finish_pending_clip(mut st, host, pc, "", false, now_ns)
             } else {
                 let body = ev.body.view_of()
@@ -683,7 +709,7 @@ priv fn app_plugin_image_on_clip_http(mut st: LauncherState, host: HostHandle, p
                     plugin_finish_pending_clip(mut st, host, pc, saved, true, now_ns)
                 } else if plugin_image_has_raster_magic(body) {
                     let dest = plugin_image_path_in(dir, pc.slug, pc.url, .FullPng)
-                    let rid = plugin_image_start_decode(mut st.live.http, host, dir, dest, body, PLUGIN_IMG_FULL_MAX_DIM)
+                    let rid = plugin_image_start_decode(mut st.live.http, host, dir, dest, body, .FullPng)
                     if rid != 0 {
                         let next = pc.clone()
                         next.req_id = rid
@@ -730,18 +756,17 @@ priv fn app_plugin_image_on_http(mut st: LauncherState, host: HostHandle, seq: u
     let dir = plugin_image_cache_dir(st.home)
     match job.phase {
         PluginImagePhase.Fetching => {
-            if !st.is_live() || !plugin_image_response_ok(ev, PLUGIN_IMG_PREVIEW_MAX_BYTES) {
-                plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
-            } else {
-                let body = ev.body.view_of()
-                if gif_probe_dims(body) is .Some {
-                    match plugin_image_write_gif_in(dir, job.slug, job.url, body, PLUGIN_IMG_CACHE_MAX_BYTES, PLUGIN_IMG_CACHE_MAX_FILES) {
-                        .Some(path) => plugin_image_record(mut st.live.plugin.images, job.url, path, true, false, false)
-                        .None => plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
-                    }
-                } else if plugin_image_has_raster_magic(body) {
-                    let dest = plugin_image_path_in(dir, job.slug, job.url, .PreviewPng)
-                    let rid = plugin_image_start_decode(mut st.live.http, host, dir, dest, body, PLUGIN_IMG_PREVIEW_MAX_DIM)
+            let body = ev.body.view_of()
+            let ok = st.is_live() && plugin_image_response_ok(ev, PLUGIN_IMG_PREVIEW_MAX_BYTES)
+            let slot: Option<PluginImgSlot> = if ok { plugin_image_preview_slot(ev) } else { .None }
+            match slot {
+                .Some(.Gif) => match plugin_image_write_gif_in(dir, job.slug, job.url, body, PLUGIN_IMG_CACHE_MAX_BYTES, PLUGIN_IMG_CACHE_MAX_FILES) {
+                    .Some(path) => plugin_image_record(mut st.live.plugin.images, job.url, path, true, false, false)
+                    .None => plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
+                }
+                .Some(slot) => {
+                    let dest = plugin_image_path_in(dir, job.slug, job.url, slot)
+                    let rid = plugin_image_start_decode(mut st.live.http, host, dir, dest, body, slot)
                     if rid != 0 {
                         st.live.plugin.images.in_flight.push(PluginImageFetch {
                             req_id: rid,
@@ -753,9 +778,8 @@ priv fn app_plugin_image_on_http(mut st: LauncherState, host: HostHandle, seq: u
                         return ()
                     }
                     plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
-                } else {
-                    plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
                 }
+                .None => plugin_image_record(mut st.live.plugin.images, job.url, "", false, false, true)
             }
         }
         PluginImagePhase.Decoding => {

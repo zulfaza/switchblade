@@ -452,6 +452,9 @@ uint64_t switchblade_mac_http_send(uint64_t host, uint64_t req_id, const uint8_t
 uint64_t switchblade_mac_http_cancel(uint64_t host, uint64_t req_id);
 uint64_t switchblade_mac_http_drain(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_image_to_png(uint64_t host, uint64_t req_id, const uint8_t *data, uint64_t data_len, uint64_t max_w, uint64_t max_h, const uint8_t *dest_path, uint64_t dest_len);
+// The same for an SVG, which it draws in the center of a transparent square. 0 where the host cannot draw SVG.
+uint64_t switchblade_mac_svg_to_png(uint64_t host, uint64_t req_id, const uint8_t *data, uint64_t data_len, const uint8_t *dest_path, uint64_t dest_len);
+uint64_t switchblade_mac_svg_worker(void);
 uint64_t switchblade_mac_schedule_request(uint64_t host, uint64_t days, uint64_t ask_perm);
 uint64_t switchblade_mac_schedule_read(uint64_t host, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_schedule_create(uint64_t host, const uint8_t *title, uint64_t title_len, int64_t year, uint64_t month, uint64_t day, uint64_t hour, uint64_t minute, uint64_t duration_min, uint64_t recur_packed);

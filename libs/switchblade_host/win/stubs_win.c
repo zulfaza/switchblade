@@ -1,11 +1,21 @@
 // Explicit unavailable stubs for macOS-only DesktopHost entry points that are capability-gated
 // out on Windows (Spotlight screenshot search, Storage scanner, Raycast/Alfred modal import,
-// macOS Open-dialog injection, Notes window and Trash, out-of-process Vision OCR worker, and CGEventTap recorder gate).
+// macOS Open-dialog injection, Notes window and Trash, out-of-process Vision OCR worker, SVG previews, and CGEventTap recorder gate).
 #include "switchblade_abi.h"
 
 uint64_t switchblade_mac_ocr_worker(const uint8_t *path, uint64_t path_len, uint64_t join_newline) {
     (void)path; (void)path_len; (void)join_newline;
     return 0u;
+}
+
+uint64_t switchblade_mac_svg_to_png(uint64_t host, uint64_t req_id, const uint8_t *data, uint64_t data_len,
+                                    const uint8_t *dest_path, uint64_t dest_len) {
+    (void)host; (void)req_id; (void)data; (void)data_len; (void)dest_path; (void)dest_len;
+    return 0u;
+}
+
+uint64_t switchblade_mac_svg_worker(void) {
+    return 1u;
 }
 
 uint64_t switchblade_mac_screenshots_search(uint64_t host, uint64_t seq, const uint8_t *query, uint64_t query_len) {

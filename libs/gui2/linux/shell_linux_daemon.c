@@ -122,7 +122,7 @@ static bool argv_bypasses_daemon(const char *a) {
         "--bench-screens", "--bench-screens-json", "--perf", "--sheet", "--png-main",
         "--light", "--dark", "--blood", "--icon", "--accent", "--widgets", "--fallbacks",
         "--settings-tab", "--settings-page", "--onboarding", "--onboarding-step",
-        "--reduced-motion", "--lab-gif", "--ocr-worker",
+        "--reduced-motion", "--lab-gif", "--ocr-worker", "--svg-worker",
         "--dev", "--pin-dev", "--dev-session", "--shader-dir", "--synthetic-catalog",
         "ctl", "mcp", "ext", "extensions", "gif", "ai-model", "opencode-url", "opencode-password",
         "status", "state", "inspect", "screenshot",

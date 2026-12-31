@@ -63,6 +63,13 @@ bool       switchblade_file_can_scan(const char *path);
 bool       switchblade_path_is_pdf(NSString *path);
 NSString  *switchblade_pdf_text(NSString *path);
 
+// Short-lived worker processes (sys_media_mac.m) that run this executable again.
+// Nil when the process is not the app, for example in a native test.
+NSString *switchblade_worker_executable_path(void);
+bool      switchblade_worker_reap(pid_t pid, uint64_t deadline_ns, bool killed, int *status_out);
+// SVG to PNG in a worker process (svg_mac.m); nil when the SVG cannot be drawn in time.
+NSData   *switchblade_svg_encode_png(NSData *raw);
+
 // System helpers (sys_mac.m, sys_media_mac.m, sys_schedule_mac.m).
 typedef void (*Gui2ColorPickCb)(void *ctx, bool picked, uint8_t r, uint8_t g, uint8_t b);
 typedef void (*Gui2QuickLookCloseCb)(void *ctx);

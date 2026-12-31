@@ -735,3 +735,13 @@ uint64_t switchblade_mac_image_to_png(
     pthread_mutex_unlock(&g_http_mu);
     return 1uLL;
 }
+
+uint64_t switchblade_mac_svg_to_png(uint64_t host, uint64_t req_id, const uint8_t *data, uint64_t data_len,
+                                    const uint8_t *dest_path, uint64_t dest_len) {
+    (void)host; (void)req_id; (void)data; (void)data_len; (void)dest_path; (void)dest_len;
+    return 0uLL;
+}
+
+uint64_t switchblade_mac_svg_worker(void) {
+    return 1uLL;
+}
