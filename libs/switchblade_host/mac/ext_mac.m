@@ -20,6 +20,7 @@
 #define EXT_NET_TIMEOUT_S   120.0
 #define EXT_GIF_TIMEOUT_S   600.0
 #define EXT_OSA_TIMEOUT_S   2.5
+#define EXT_ADMIN_TIMEOUT_S 180.0
 
 static bool ext_stat_owner_safe(const struct stat *st) {
     if (!st) return false;
@@ -276,8 +277,10 @@ uint64_t switchblade_mac_ext_run_argv(
             }
             extra[@"PATH"] = ext_augmented_path_string();
             int code = 0;
-            // GIF downloads and encodes need minutes; every other run keeps its executable's budget.
-            double budget = [tag_str hasPrefix:@"gif:"] ? EXT_GIF_TIMEOUT_S : ext_timeout_for_exe(exe_path);
+            // GIF downloads and encodes need minutes, and a password prompt waits for the user; every other
+            // run keeps its executable's budget.
+            double budget = [tag_str hasPrefix:@"admin:"] ? EXT_ADMIN_TIMEOUT_S
+                : [tag_str hasPrefix:@"gif:"] ? EXT_GIF_TIMEOUT_S : ext_timeout_for_exe(exe_path);
             NSString *text = gui2_subtask_run_streaming(exe_path, tail, in_data, cwd_str, nil, extra, progress, budget, &code);
             gui2_scripts_push_result_record(tag_str, code, mode_code, text);
             switchblade_desktop_notify_host(h, SWITCHBLADE_MENU_SCRIPT_DONE);

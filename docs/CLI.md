@@ -4,6 +4,10 @@
 `switchblade mcp` gives the same operations to an agent as MCP tools. `switchblade ctl --help` lists
 the commands. `switchblade <command> --help` explains one.
 
+On macOS, turn on **Settings › General › Command Line Tool** to put `switchblade` on your `PATH`. It
+links `/usr/local/bin/switchblade` to the app, and macOS asks for an administrator password. Turn it
+off to remove the link.
+
 ## Rules
 
 - **Result:** the exit code is `0` only when the command worked. `1` is a refusal or a failure, `2` is a
