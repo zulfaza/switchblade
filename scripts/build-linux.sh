@@ -81,7 +81,7 @@ if [ "$SWITCHBLADE_RUN_TESTS" = "1" ]; then
     TESTS+=("$f")
   done < <(find src -name '*_tests.blood' -type f | sort)
   TESTS+=(libs/ui{,_*}/*_tests.blood)
-  "$BLOOD" --db "$DB" test "${TESTS[@]}"
+  BLOOD_DB="$DB" "$ROOT/scripts/test.sh" "${TESTS[@]}"
 fi
 
 mkdir -p "$(dirname "$OUT")"
