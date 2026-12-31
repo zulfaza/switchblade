@@ -148,11 +148,34 @@ static uint64_t sc_capture_start(uint64_t host, uint64_t mode, const uint8_t *di
     return 1;
 }
 
-uint64_t switchblade_mac_screen_capture(uint64_t host, uint64_t mode, const uint8_t *dir, uint64_t dir_len) {
-    return sc_capture_start(host, mode, dir, dir_len);
-}
+// The selection's text is cut on a composed-character boundary here, under Blood's 64 KiB read buffer.
+#define SCREEN_OCR_TEXT_MAX 60000u
 
-uint64_t switchblade_mac_screen_capture_read(uint64_t host, uint8_t *buf, uint64_t cap) {
-    (void)host;
-    return g2_tsv_slot_read(&g_sc_slot, buf, cap, true);
+// Trims each line's edges and the whole text, drops blank lines, and turns tabs and other controls
+// into spaces in one UTF-16 buffer pass, so the record's first tab is its only separator.
+static NSString *screen_ocr_clean(NSString *raw) {
+    if (!raw || raw.length == 0) return @"";
+    NSCharacterSet *ws = [NSCharacterSet whitespaceCharacterSet];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSString *line in [raw componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSUInteger n = line.length;
+        if (n == 0) continue;
+        unichar *buf = (unichar *)malloc(n * sizeof(unichar));
+        if (!buf) continue;
+        [line getCharacters:buf range:NSMakeRange(0, n)];
+        for (NSUInteger i = 0; i < n; i++) {
+            unichar c = buf[i];
+            if (c < 0x20u || (c >= 0x7Fu && c <= 0x9Fu)) buf[i] = ' ';
+        }
+        NSString *s = [[NSString alloc] initWithCharacters:buf length:n];
+        free(buf);
+        NSString *t = [s stringByTrimmingCharactersInSet:ws];
+        if (t.length > 0) [lines addObject:t];
+    }
+    NSString *text = [lines componentsJoinedByString:@"\n"];
+    if (text.length > SCREEN_OCR_TEXT_MAX) {
+        NSRange last = [text rangeOfComposedCharacterSequenceAtIndex:SCREEN_OCR_TEXT_MAX];
+        text = [text substringToIndex:last.location];
+    }
+    return text;
 }

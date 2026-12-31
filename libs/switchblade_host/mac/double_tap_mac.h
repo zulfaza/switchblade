@@ -107,26 +107,3 @@ static bool dt_bind_on_main(uint32_t hotkey_id, uint32_t dt_mod) {
     atomic_store(&g_dt_mask, sb_double_tap_map_mask(&g_dt_map));
     return false;
 }
-
-uint64_t switchblade_mac_set_double_tap_hotkey(uint64_t host, uint64_t hotkey_id, uint64_t mods) {
-    if (hotkey_id == 0uLL || hotkey_id > 0x7FFFFFFFuLL) return 0uLL;
-    if (mods == 0uLL) {
-        if (atomic_load(&g_dt_mask) == 0u) return 0uLL;
-        __block bool changed = false;
-        @autoreleasepool {
-            sk_on_main(^{
-                changed = sb_double_tap_map_unbind(&g_dt_map, (uint32_t)hotkey_id);
-                if (changed) (void)dt_sync_on_main();
-            });
-        }
-        return changed ? 1uLL : 0uLL;
-    }
-    uint32_t dt_mod = sb_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, mods);
-    if (host == 0uLL || dt_mod == 0u || mods != (uint64_t)dt_mod) return 0uLL;
-    atomic_store(&g_sk_host, host);
-    __block bool ok = false;
-    @autoreleasepool {
-        sk_on_main(^{ ok = dt_bind_on_main((uint32_t)hotkey_id, dt_mod); });
-    }
-    return ok ? 1uLL : 0uLL;
-}
