@@ -653,60 +653,49 @@ priv fn app_set_clip_encrypt(mut st: LauncherState, want: bool) -> Result<bool, 
     }
 }
 
-/// Offline `ctl config set/reset clipboard.encrypt` migration under the caller's `overrides.tsv` lock.
-priv fn clip_set_encrypt_offline(home: str, expected_ov: Option<str>, ov: OverrideStore, want: bool) -> Result<bool, str> needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
+/// Why the command line may not set `clipboard.encrypt` to false, or `.None` when nothing is encrypted.
+/// `on` is the setting; the files under `home` can be encrypted when it says off.
+priv fn clip_encrypt_off_refusal(home: str, on: bool) -> Option<str> needs { std.sys.Fs } {
+    if !on {
+        if home.len() == 0 { return .None }
+        match clip_disk_matches(home, false) {
+            .Ok(plain) => if plain { return .None }
+            .Err(msg) => return .Some(msg)
+        }
+    }
+    .Some("clipboard.encrypt can be turned off only in Settings › Clipboard")
+}
+
+/// Offline `ctl config set clipboard.encrypt true` migration under the caller's `overrides.tsv` lock.
+priv fn clip_enable_encrypt_offline(home: str, expected_ov: Option<str>, ov: OverrideStore) -> Result<bool, str> needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
     let fd = try { ctl_lock_offline_config(home, "clipboard.tsv")? } catch {
         std.sys.IoError { .. } => return .Err("failed to lock clipboard history")
     }
     defer std.sys.Fs.close_quiet(move fd)
-    if ov.clip_encrypt == want && clip_disk_matches(home, want)? { return .Ok(false) }
-    let (history, loaded_key) = load_clipboard_history_with_key(home, ov.clip_encrypt && want)
+    if ov.clip_encrypt && clip_disk_matches(home, true)? { return .Ok(false) }
+    let (history, loaded_key) = load_clipboard_history_with_key(home, ov.clip_encrypt)
     let next_ov = ov.clone()
-    next_ov.clip_encrypt = want
+    next_ov.clip_encrypt = true
     let next_tsv = OverrideStore.encode_tsv(next_ov)
-    if want {
-        std.crypto.Wipe.wipe_in_place(mut loaded_key)
-        let (key, _, converted, prev_tsv, had_prior) = match clip_migrate_enable_disk(home, history, true) {
-            .Ok(v) => v
-            .Err(e) => return .Err(e.msg.clone())
-        }
-        if !ov.clip_encrypt && !save_config_if_unchanged(home, "overrides.tsv", expected_ov, next_tsv) {
-            let tsv_ok = clip_restore_prev_tsv(home, prev_tsv)
-            let img_ok = clip_rollback_encrypted_images(converted, key.view_of())
-            let rb_ok = tsv_ok && img_ok
-            clip_finish_rollback_marker(home, had_prior, rb_ok)
-            std.crypto.Wipe.wipe_in_place(mut key)
-            return .Err(if rb_ok {
-                "failed to persist overrides (file changed or unreadable)"
-            } else {
-                "failed to persist overrides and rollback was incomplete; migration marker kept"
-            })
-        }
-        clip_migrate_marker_clear(home)
-        clip_purge_link_preview_pngs(home)
-        std.crypto.Wipe.wipe_in_place(mut key)
-        .Ok(true)
-    } else {
-        let res = clip_migrate_disable_disk(home, history, loaded_key.view_of())
-        std.crypto.Wipe.wipe_in_place(mut loaded_key)
-        let (key, converted, prev_tsv, had_prior) = match res {
-            .Ok(v) => v
-            .Err(e) => return .Err(e.msg.clone())
-        }
-        if ov.clip_encrypt && !save_config_if_unchanged(home, "overrides.tsv", expected_ov, next_tsv) {
-            let tsv_ok = clip_restore_prev_tsv(home, prev_tsv)
-            let img_ok = clip_rollback_decrypted_images(converted, key.view_of())
-            let rb_ok = tsv_ok && img_ok
-            clip_finish_rollback_marker(home, had_prior, rb_ok)
-            std.crypto.Wipe.wipe_in_place(mut key)
-            return .Err(if rb_ok {
-                "failed to persist overrides (file changed or unreadable)"
-            } else {
-                "failed to persist overrides and rollback was incomplete; migration marker kept"
-            })
-        }
-        clip_migrate_marker_clear(home)
-        std.crypto.Wipe.wipe_in_place(mut key)
-        .Ok(true)
+    std.crypto.Wipe.wipe_in_place(mut loaded_key)
+    let (key, _, converted, prev_tsv, had_prior) = match clip_migrate_enable_disk(home, history, true) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.msg.clone())
     }
+    if !ov.clip_encrypt && !save_config_if_unchanged(home, "overrides.tsv", expected_ov, next_tsv) {
+        let tsv_ok = clip_restore_prev_tsv(home, prev_tsv)
+        let img_ok = clip_rollback_encrypted_images(converted, key.view_of())
+        let rb_ok = tsv_ok && img_ok
+        clip_finish_rollback_marker(home, had_prior, rb_ok)
+        std.crypto.Wipe.wipe_in_place(mut key)
+        return .Err(if rb_ok {
+            "failed to persist overrides (file changed or unreadable)"
+        } else {
+            "failed to persist overrides and rollback was incomplete; migration marker kept"
+        })
+    }
+    clip_migrate_marker_clear(home)
+    clip_purge_link_preview_pngs(home)
+    std.crypto.Wipe.wipe_in_place(mut key)
+    .Ok(true)
 }

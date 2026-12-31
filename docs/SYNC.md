@@ -177,7 +177,7 @@ secret store (macOS Keychain, Windows Credential Manager, or Linux Secret Servic
 under service `anomaly.switchblade.clipboard`, scoped per custom `SWITCHBLADE_HOME`). Encrypted
 `clipboard.tsv` and `clip-images/` files cannot be decrypted on another machine or from a backup
 without that key; if the key is missing or locked, Switchblade leaves the encrypted files intact and
-locked without falling back to plaintext. Turning encryption off rewrites the files to plaintext
+locked without falling back to plaintext. Turning encryption off (only in Settings) rewrites the files to plaintext
 only while unlocked and keeps the key in the OS secret store so older encrypted backups on the same
 machine stay readable (and re-enabling reuses it). While encryption is on, Quick Look on clipboard
 images and background OCR on newly captured images are skipped so no plaintext temporary files are

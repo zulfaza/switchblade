@@ -115,8 +115,8 @@ folders and the ignored apps are `config` keys: `search.fallbacks`, `search.app_
 `clipboard.ignored_apps` and `menu_search.ignored_apps`.
 
 A privacy filter can only get stricter here. `config` adds entries to `clipboard.ignored_apps` and
-`clipboard.ignored_patterns`, and turns on `clipboard.ignore_secrets` and `screen_share_private`. Only Settings
-removes entries or turns them off, and `config reset --all` keeps them.
+`clipboard.ignored_patterns`, and turns on `clipboard.ignore_secrets`, `clipboard.encrypt` and
+`screen_share_private`. Only Settings removes entries or turns them off, and `config reset --all` keeps them.
 
 ## Windows
 
