@@ -688,7 +688,7 @@ static void test_image_to_png_gates(NSString *tmp_root) {
     NSData *drawn = svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1em\" viewBox=\"0 0 8 8\"><mask id=\"m\" style=\"mask-type: alpha\"><rect width=\"8\" height=\"8\" fill=\"black\"/></mask><rect width=\"8\" height=\"8\" fill=\"#ffff\" mask=\"url(#m)\"/></svg>");
     SEC_CHECK(drawn.length >= 8u && memcmp(drawn.bytes, kPngSig, 8u) == 0);
     SEC_CHECK(svg("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"></svg>") == nil);
-    SEC_CHECK(svg("<html></html>") == nil && svg("%PDF-1.4\n%<svg") == nil && svg("") == nil);
+    SEC_CHECK(svg("<html></html>") == nil && svg("%PDF-1.4\n%<svg") == nil && svg("") == nil && svg("<!DOCTYPE svg [<!ENTITY a \"b\">]><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\"/></svg>") == nil);
     // Async encode roundtrip ('R' 200), failure ('E' "image_decode"), dup req_id, and cancel.
     uint8_t fbuf[64];
     SEC_CHECK(switchblade_mac_image_to_png(42uLL, 700uLL, tb, tl, 64uLL, 64uLL, op, ol) == 1uLL);

@@ -19,13 +19,42 @@
 #define SVG_WORKER_CPU_S 4u
 
 // CoreSVG masks by luminance only, so an alpha mask needs white paint: https://www.w3.org/TR/css-masking-1/#the-mask-type
+// Colors with their own alpha stay as they are.
 static void svg_whiten(NSXMLElement *element) {
-    for (NSString *name in @[ @"fill", @"stroke", @"stop-color" ]) {
-        NSXMLNode *paint = [element attributeForName:name];
-        if (paint && ![paint.stringValue isEqualToString:@"none"]) paint.stringValue = @"#fff";
+    static NSString *const plain = @"(?!none|transparent|url|rgba|hsla|#[0-9a-fA-F]{8}\\b|#[0-9a-fA-F]{4}\\b)";
+    for (NSXMLNode *attribute in element.attributes) {
+        NSString *value = attribute.stringValue;
+        NSString *pattern = nil;
+        if ([@[ @"fill", @"stroke", @"stop-color" ] containsObject:attribute.name]) {
+            pattern = [NSString stringWithFormat:@"^(\\s*)%@.+$", plain];
+        } else if ([attribute.name isEqualToString:@"style"]) {
+            pattern = [NSString stringWithFormat:@"((?:^|;)\\s*(?:fill|stroke|stop-color)\\s*:\\s*)%@[^;\\s][^;]*", plain];
+        }
+        if (!pattern) continue;
+        attribute.stringValue = [value stringByReplacingOccurrencesOfString:pattern withString:@"$1#fff"
+                                                                    options:NSRegularExpressionSearch range:NSMakeRange(0, value.length)];
     }
     for (NSXMLNode *child in element.children) {
         if (child.kind == NSXMLElementKind) svg_whiten((NSXMLElement *)child);
+    }
+}
+
+static void svg_whiten_gradients(NSXMLElement *root, NSXMLElement *mask) {
+    for (NSXMLElement *gradient in [root nodesForXPath:@"//*[local-name()='linearGradient' or local-name()='radialGradient']" error:NULL]) {
+        NSString *name = [gradient attributeForName:@"id"].stringValue;
+        if (!name) continue;
+        NSString *old = [NSString stringWithFormat:@"url(#%@)", name], *white = [NSString stringWithFormat:@"url(#%@-alpha)", name];
+        bool used = false;
+        for (NSXMLNode *paint in [mask nodesForXPath:@".//@fill | .//@stroke | .//@style" error:NULL]) {
+            if (![paint.stringValue containsString:old]) continue;
+            paint.stringValue = [paint.stringValue stringByReplacingOccurrencesOfString:old withString:white];
+            used = true;
+        }
+        if (!used) continue;
+        NSXMLElement *copy = [gradient copy];
+        [copy attributeForName:@"id"].stringValue = [name stringByAppendingString:@"-alpha"];
+        svg_whiten(copy);
+        [root addChild:copy];
     }
 }
 
@@ -35,6 +64,7 @@ static void svg_whiten_alpha_masks(NSXMLElement *root) {
         if (![style containsString:@"mask-type:alpha"] && ![[mask attributeForName:@"mask-type"].stringValue isEqualToString:@"alpha"]) continue;
         if (![mask attributeForName:@"fill"]) [mask addAttribute:[NSXMLNode attributeWithName:@"fill" stringValue:@"#fff"]];
         svg_whiten(mask);
+        svg_whiten_gradients(root, mask);
     }
 }
 
@@ -56,7 +86,8 @@ static void svg_fit_root(NSXMLElement *root) {
 static NSData *svg_source(NSData *raw) {
     if (raw.length == 0 || raw.length > SVG_MAX_BYTES) return nil;
     NSString *text = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
-    if (!text) return nil;
+    // NSXMLDocument expands nested entities with no limit: a 1 KiB file can use gigabytes.
+    if (!text || [text containsString:@"<!ENTITY"]) return nil;
     // CoreSVG cannot read #rgba, so drop an opaque alpha: https://www.w3.org/TR/css-color-4/#hex-notation
     NSString *opaque = [text stringByReplacingOccurrencesOfString:@"((?:fill|stroke|color)\\s*[:=]\\s*[\"']?#[0-9a-fA-F]{3})[fF]\\b"
                                                        withString:@"$1"

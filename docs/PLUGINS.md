@@ -331,8 +331,10 @@ PNG off the UI thread (on Linux, the host transcoder currently accepts PNG and G
   max per copied/pasted image (scaled to 2,048 px; GIF headers up to 4,096 px), and a per-plugin-keyed
   `0600` LRU disk cache capped at 64 MiB and 512 files.
 - **SVG:** On macOS, previews also accept SVG up to 1 MiB (`image/svg+xml`). Switchblade draws it whole, in the
-  center of its row icon or grid tile, in a separate process that it stops after 3 seconds. Files with
-  filters inside clipped groups can draw only in part. Linux and Windows show `icon`. `copy_image` and `paste_image` do not accept SVG.
+  center of its row icon or grid tile, in a separate process that it stops after 3 seconds. Filters
+  inside clipped or masked groups can draw in part or at low resolution. A file with `<!ENTITY` or an
+  undeclared namespace prefix shows `icon`, as do all SVGs on Linux and Windows. `copy_image` and
+  `paste_image` do not accept SVG.
 - **Previews:** Plugin list rows and grid tiles currently show still previews; animated GIF playback
   inside plugin grids is not yet enabled.
 
