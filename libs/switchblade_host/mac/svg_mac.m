@@ -91,6 +91,7 @@ static NSData *svg_source(NSData *raw) {
     // NSXMLDocument decodes the text again with the encoding in the XML declaration, which can hide an entity from the check.
     text = [text stringByReplacingOccurrencesOfString:@"^[\\s\\uFEFF]*<\\?xml(?s:.*?)\\?>" withString:@""
                                               options:NSRegularExpressionSearch range:NSMakeRange(0, text.length)];
+    text = [@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>" stringByAppendingString:text];
     // NSXMLDocument expands nested entities with no limit: a 1 KiB file can use gigabytes.
     if ([text containsString:@"<!ENTITY"] || [text containsString:@"\0"]) return nil;
     // CoreSVG cannot read #rgba, so drop an opaque alpha: https://www.w3.org/TR/css-color-4/#hex-notation
