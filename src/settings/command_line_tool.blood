@@ -1,0 +1,83 @@
+/// Settings › General › Command Line Tool: puts `switchblade` on the `PATH` as a link to the running
+/// app, or removes that link. `/usr/local/bin` belongs to root, so macOS asks for an administrator.
+namespace switchblade
+
+priv const COMMAND_LINE_TOOL_LINK: str = "/usr/local/bin/switchblade"
+/// The `admin:` prefix gives the user time to answer the password prompt (`ext_mac.m`).
+priv const COMMAND_LINE_TOOL_TAG: str = "admin:command-line-tool"
+priv const COMMAND_LINE_TOOL_EXE_TAIL: str = ".app/Contents/MacOS/switchblade"
+
+@derive(Eq)
+pub enum CommandLineTool {
+    /// This run is not from an app that stays in one place.
+    Unsupported,
+    /// No link, or a link to another copy of the app, which an install replaces.
+    Missing { exe: str },
+    Installed { exe: str },
+    /// Something that Switchblade did not make has the name.
+    Taken,
+}
+
+/// What stands at the link's path.
+@derive(Eq)
+priv enum CommandLineToolEntry { Absent, Link { target: str }, Other }
+
+priv fn command_line_tool_state(exe: str, entry: CommandLineToolEntry) -> CommandLineTool {
+    if !exe.ends_with(COMMAND_LINE_TOOL_EXE_TAIL) || exe.starts_with("/Volumes/") || exe.contains("/AppTranslocation/") { return .Unsupported }
+    match entry {
+        .Absent => .Missing { exe: exe.clone() }
+        .Link { target } => if target == exe { .Installed { exe: exe.clone() } } else if target.ends_with(COMMAND_LINE_TOOL_EXE_TAIL) { .Missing { exe: exe.clone() } } else { .Taken }
+        .Other => .Taken
+    }
+}
+
+priv fn command_line_tool_read() -> CommandLineTool needs { std.sys.Fs, std.sys.Process } {
+    let own = (try std.sys.Process.self_path()).ok() ?? return .Unsupported
+    let exe = (try std.sys.Fs.resolve(own)).ok() ?? return .Unsupported
+    let entry = match (try std.sys.Fs.lstat(COMMAND_LINE_TOOL_LINK)).ok() {
+        .None => CommandLineToolEntry.Absent
+        .Some(meta) => if meta.kind is std.sys.FileKind.Symlink {
+            match (try std.sys.Fs.read_link(COMMAND_LINE_TOOL_LINK)).ok() {
+                .Some(target) => CommandLineToolEntry.Link { target }
+                .None => CommandLineToolEntry.Other
+            }
+        } else { CommandLineToolEntry.Other }
+    }
+    command_line_tool_state(exe, entry)
+}
+
+/// `osascript` that changes the link as an administrator. The app's path is an argument that
+/// AppleScript quotes, never part of the script text.
+priv fn command_line_tool_argv(exe: str, install: bool) -> Vec<str> {
+    let link = COMMAND_LINE_TOOL_LINK
+    let (prompt, shell) = if install {
+        ("Switchblade wants to install its command line tool.", "\"/bin/mkdir -p /usr/local/bin && { [ ! -e $link ] || [ -L $link ]; } && /bin/ln -sfn \" & quoted form of item 1 of argv & \" $link\"")
+    } else {
+        ("Switchblade wants to remove its command line tool.", "\"/usr/bin/readlink $link | /usr/bin/grep -qxF -- \" & quoted form of item 1 of argv & \" && /bin/rm $link\"")
+    }
+    ["/usr/bin/osascript", "-e", "on run argv", "-e", "do shell script $shell with prompt \"$prompt\" with administrator privileges", "-e", "end run", exe.clone()]
+}
+
+priv fn app_toggle_command_line_tool(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if !st.is_live() { return app_refuse(mut st, "Install disabled in demo", now_ns) }
+    st.panel.command_line_tool = System.command_line_tool()
+    let argv = match st.panel.command_line_tool {
+        .Unsupported => return app_refuse(mut st, "Move Switchblade to Applications and open it again", now_ns)
+        .Taken => return app_refuse(mut st, "Another file is at $COMMAND_LINE_TOOL_LINK", now_ns)
+        .Missing { exe } => command_line_tool_argv(exe, true)
+        .Installed { exe } => command_line_tool_argv(exe, false)
+    }
+    if !host_ext_run_argv(host, COMMAND_LINE_TOOL_TAG, argv, script_mode_code(ScriptMode.Silent), ExtRunContext { stdin_text: "", cwd: "", selection: "", app_path: "" }) {
+        app_refuse(mut st, "Couldn't ask for an administrator", now_ns)
+    }
+}
+
+/// Consume the administrator command's result: the link itself says what changed.
+priv fn app_command_line_tool_result(mut st: LauncherState, host: HostHandle, res: ScriptRunResult, now_ns: u64) -> bool needs { Notify, System } {
+    if res.path != COMMAND_LINE_TOOL_TAG { return false }
+    st.panel.command_line_tool = System.command_line_tool()
+    let msg = if res.exit_code != 0 { "Command line tool not changed" } else if st.panel.command_line_tool is .Installed { "Installed switchblade in /usr/local/bin" } else { "Removed the command line tool" }
+    app_notify_hud(mut st, host, msg, AUDIO_TOAST_TTL_MS, now_ns)
+    st.dirty = true
+    true
+}
