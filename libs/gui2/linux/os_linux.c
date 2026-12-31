@@ -4,6 +4,7 @@
 #include "os_linux_desktop.h"
 #include "os_linux_motion.h"
 #include "os_linux_theme.h"
+#include "os_linux_term.h"
 
 bool gui2_linux_has_cmd(const char *cmd) {
     if (!cmd || !cmd[0]) return false;
@@ -116,6 +117,22 @@ static void script_chdir_target(const char *script_path, const char *cwd) {
     }
 }
 
+static void os_lin_stop_timed_out(pid_t pid, int grace_ms, int *status_out) {
+    if (grace_ms > 0) {
+        (void)kill(pid, SIGTERM);
+        uint64_t end_ns = os_lin_mono_ns() + (uint64_t)grace_ms * 1000000uLL;
+        for (;;) {
+            pid_t wp = os_lin_waitpid_nointr(pid, status_out, WNOHANG);
+            if (wp == pid || wp < 0) return;
+            if (os_lin_mono_ns() >= end_ns) break;
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 5000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    (void)kill(pid, SIGKILL);
+    (void)os_lin_waitpid_nointr(pid, status_out, 0);
+}
+
 size_t gui2_linux_run_child(
     char *const argv[],
     const Gui2LinuxChildOpts *opts,
@@ -124,6 +141,7 @@ size_t gui2_linux_run_child(
     int *out_exit_code
 ) {
     if (out_exit_code) *out_exit_code = 127;
+    if (opts && opts->out_timed_out) *opts->out_timed_out = false;
     if (out && cap > 0) out[0] = '\0';
     if (!argv || !argv[0] || !out || cap == 0) return 0;
 
@@ -301,13 +319,11 @@ size_t gui2_linux_run_child(
     }
 
     if (in_wfd >= 0) close(in_wfd);
-    close(pfd[0]);
 
     int exit_code = 127;
     if (!reaped) {
         if (timed_out) {
-            (void)kill(pid, SIGKILL);
-            (void)os_lin_waitpid_nointr(pid, &status, 0);
+            os_lin_stop_timed_out(pid, o->term_grace_ms, &status);
             exit_code = 124;
         } else if (cap_full) {
             pid_t wp = os_lin_waitpid_nointr(pid, &status, WNOHANG);
@@ -322,8 +338,7 @@ size_t gui2_linux_run_child(
                 if (wp == pid) { reaped = true; break; }
                 if (wp < 0) break;
                 if (os_lin_mono_ns() >= deadline_ns) {
-                    (void)kill(pid, SIGKILL);
-                    (void)os_lin_waitpid_nointr(pid, &status, 0);
+                    os_lin_stop_timed_out(pid, o->term_grace_ms, &status);
                     timed_out = true;
                     exit_code = 124;
                     break;
@@ -335,6 +350,8 @@ size_t gui2_linux_run_child(
             if (os_lin_waitpid_nointr(pid, &status, 0) == pid) reaped = true;
         }
     }
+    // Close after reaping so a SIGTERM cleanup trap that prints does not die from SIGPIPE first.
+    close(pfd[0]);
 
     if (!timed_out && reaped && status != -1) {
         if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
@@ -343,6 +360,7 @@ size_t gui2_linux_run_child(
 
     out[got] = '\0';
     if (out_exit_code) *out_exit_code = exit_code;
+    if (o->out_timed_out) *o->out_timed_out = timed_out;
     return got;
 }
 
@@ -389,93 +407,6 @@ uint64_t os_lin_ring_drain(OsLinStrRing *r, uint8_t *buf, uint64_t cap, bool rej
     if (n < (size_t)cap) buf[n] = 0;
     free(rec);
     return (uint64_t)n;
-}
-
-// Split $TERMINAL on ASCII whitespace with single/double quotes (no shell, no expansion).
-// Returns 0 on empty input, overflow, or unterminated quote.
-static size_t os_lin_split_term_argv(const char *s, char *buf, size_t buf_sz, char **out, size_t max_out) {
-    if (!s || !s[0] || !buf || buf_sz == 0 || max_out == 0) return 0;
-    if (os_lin_has_cmd(s)) {
-        size_t sl = strlen(s);
-        if (sl < buf_sz) { memcpy(buf, s, sl + 1u); out[0] = buf; return 1u; }
-    }
-    size_t argc = 0, o = 0;
-    while (*s) {
-        while (*s == ' ' || *s == '\t') s++;
-        if (!*s) break;
-        if (argc >= max_out) return 0;
-        out[argc++] = buf + o;
-        char q = 0;
-        while (*s && (q || (*s != ' ' && *s != '\t'))) {
-            if (!q && (*s == '\'' || *s == '"')) { q = *s++; continue; }
-            if (q && *s == q) { q = 0; s++; continue; }
-            if (*s == '\\' && q != '\'' && s[1]) s++;
-            if (o + 1u >= buf_sz) return 0;
-            buf[o++] = *s++;
-        }
-        if (q || o + 1u >= buf_sz) return 0;
-        buf[o++] = '\0';
-    }
-    return argc;
-}
-
-static void exec_term_prefix(char *const *prefix, size_t npref, const char *flag1, const char *flag2,
-                             char *const *cmd_argv, size_t cmd_argc) {
-    enum { TERM_ARGV_CAP = OS_LIN_DESKTOP_EXEC_MAX_ARGS + 32u };
-    if (npref > 28u || cmd_argc > OS_LIN_DESKTOP_EXEC_MAX_ARGS) { errno = E2BIG; return; }
-    char *targv[TERM_ARGV_CAP];
-    size_t n = 0;
-    for (size_t i = 0; i < npref; i++) targv[n++] = prefix[i];
-    if (flag1) targv[n++] = (char *)flag1;
-    if (flag2) targv[n++] = (char *)flag2;
-    for (size_t i = 0; i < cmd_argc; i++) targv[n++] = cmd_argv[i];
-    targv[n] = NULL;
-    execvp(prefix[0], targv);
-}
-
-static void exec_term_with_argv(const char *term, const char *flag1, const char *flag2, char *const *cmd_argv, size_t cmd_argc) {
-    char *p = (char *)term;
-    exec_term_prefix(&p, 1u, flag1, flag2, cmd_argv, cmd_argc);
-}
-
-static void exec_in_terminal(char *const *cmd_argv, size_t cmd_argc) {
-    char tbuf[1024];
-    char *tparts[24];
-    size_t nt = os_lin_split_term_argv(getenv("TERMINAL"), tbuf, sizeof(tbuf), tparts, 24u);
-    if (nt > 0 && os_lin_has_cmd(tparts[0])) {
-        const char *sl = strrchr(tparts[0], '/');
-        const char *base = sl ? sl + 1 : tparts[0];
-        const char *f1 = "-e", *f2 = NULL;
-        if (strcmp(base, "xdg-terminal-exec") == 0 || strcmp(base, "foot") == 0) f1 = NULL;
-        else if (strcmp(base, "wezterm") == 0) { f1 = "start"; f2 = "--"; }
-        else if (strcmp(base, "gnome-terminal") == 0) f1 = "--";
-        else if (strcmp(base, "xfce4-terminal") == 0) f1 = "-x";
-        exec_term_prefix(tparts, nt, f1, f2, cmd_argv, cmd_argc);
-    }
-    if (os_lin_has_cmd("xdg-terminal-exec")) exec_term_with_argv("xdg-terminal-exec", NULL, NULL, cmd_argv, cmd_argc);
-    if (os_lin_has_cmd("ghostty")) exec_term_with_argv("ghostty", "-e", NULL, cmd_argv, cmd_argc);
-    if (os_lin_has_cmd("kitty")) exec_term_with_argv("kitty", "-e", NULL, cmd_argv, cmd_argc);
-    if (os_lin_has_cmd("alacritty")) exec_term_with_argv("alacritty", "-e", NULL, cmd_argv, cmd_argc);
-    if (os_lin_has_cmd("foot")) exec_term_with_argv("foot", NULL, NULL, cmd_argv, cmd_argc);
-    if (os_lin_has_cmd("wezterm")) exec_term_with_argv("wezterm", "start", "--", cmd_argv, cmd_argc);
-    if (os_lin_has_cmd("konsole")) exec_term_with_argv("konsole", "-e", NULL, cmd_argv, cmd_argc);
-    if (os_lin_has_cmd("gnome-terminal")) exec_term_with_argv("gnome-terminal", "--", NULL, cmd_argv, cmd_argc);
-    if (os_lin_has_cmd("xterm")) exec_term_with_argv("xterm", "-e", NULL, cmd_argv, cmd_argc);
-}
-
-bool os_lin_has_terminal(void) {
-    char tbuf[1024];
-    char *tparts[24];
-    size_t nt = os_lin_split_term_argv(getenv("TERMINAL"), tbuf, sizeof(tbuf), tparts, 24u);
-    if (nt > 0 && os_lin_has_cmd(tparts[0])) return true;
-    static const char *const terms[] = {
-        "xdg-terminal-exec", "ghostty", "kitty", "alacritty", "foot",
-        "wezterm", "konsole", "gnome-terminal", "xterm",
-    };
-    for (size_t i = 0; i < sizeof(terms) / sizeof(terms[0]); i++) {
-        if (os_lin_has_cmd(terms[i])) return true;
-    }
-    return false;
 }
 
 void os_lin_write_all_fd(int fd, const void *buf, size_t len) {
@@ -660,9 +591,11 @@ uint64_t switchblade_mac_unlink_file(const uint8_t *path, uint64_t path_len) {
 }
 
 int64_t switchblade_mac_tz_offset_s(void) {
+    // localtime_r does not refresh glibc's cached zone when /etc/localtime or TZ changes.
+    tzset();
     time_t now = time(NULL);
-    struct tm lt;
-    localtime_r(&now, &lt);
+    struct tm lt = { 0 };
+    if (!localtime_r(&now, &lt)) return 0;
     return (int64_t)lt.tm_gmtoff;
 }
 
@@ -681,6 +614,43 @@ uint64_t switchblade_mac_stdin_readline(uint8_t *b, uint64_t c) {
 }
 
 // The locale the weather defaults to: LC_ALL, then LC_MEASUREMENT, then LANG (no temperature setting).
+static void os_lin_read_tz(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    char raw[PATH_MAX];
+    const char *src = getenv("TZ");
+    if (src && src[0] == ':') src++;
+    if (!src || !src[0]) {
+        ssize_t rl = readlink("/etc/localtime", raw, sizeof(raw) - 1u);
+        if (rl > 0) {
+            raw[rl] = '\0';
+            const char *zi = strstr(raw, "zoneinfo/");
+            src = zi ? zi + 9 : NULL;
+        }
+    }
+    if (!src || !src[0]) {
+        FILE *fp = fopen("/etc/timezone", "r");
+        if (fp) {
+            if (fgets(raw, (int)sizeof(raw), fp)) {
+                size_t len = strlen(raw);
+                while (len > 0 && (raw[len - 1u] == '\n' || raw[len - 1u] == '\r' || raw[len - 1u] == ' ')) raw[--len] = '\0';
+                src = raw;
+            }
+            fclose(fp);
+        }
+    }
+    if (!src || !src[0]) return;
+    const char *zi = strstr(src, "zoneinfo/");
+    if (zi) src = zi + 9;
+    size_t i = 0;
+    for (; src[i] && i + 1u < cap; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch < 0x20u || ch > 0x7eu) { out[0] = '\0'; return; }
+        out[i] = (char)ch;
+    }
+    out[i] = '\0';
+}
+
 uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
     if (!b || c == 0) return 0;
     const char *names[3] = { "LC_ALL", "LC_MEASUREMENT", "LANG" };
@@ -689,7 +659,9 @@ uint64_t switchblade_mac_weather_locale(uint8_t *b, uint64_t c) {
         const char *v = getenv(names[i]);
         if (v && v[0] != 0) { loc = v; break; }
     }
-    int n = snprintf((char *)b, (size_t)c, "-\t%s", loc);
+    char tz[128];
+    os_lin_read_tz(tz, sizeof(tz));
+    int n = snprintf((char *)b, (size_t)c, "-\t%s\t\t\t%s", loc, tz);
     if (n <= 0) return 0;
     return (uint64_t)n < c ? (uint64_t)n : c - 1u;
 }
@@ -716,6 +688,7 @@ uint64_t switchblade_mac_spotlight_cmd_space_active(void) { return 0; }
 uint64_t switchblade_mac_set_spotlight_cmd_space(uint64_t enabled) { (void)enabled; return 0; }
 uint64_t switchblade_mac_open_keyboard_shortcuts(void) { return 0; }
 uint64_t switchblade_mac_set_panel_height(uint64_t host, uint64_t h_pt, uint64_t sync_tx) { return gui2_linux_shell_set_panel_height(host, h_pt, sync_tx != 0uLL); }
+uint64_t switchblade_mac_set_panel_resizable(uint64_t host, uint64_t enabled) { (void)host; (void)enabled; return 0uLL; }
 uint64_t switchblade_mac_set_app_icon(const uint8_t *slug, uint64_t len) { (void)slug; (void)len; return 0; }
 uint64_t switchblade_mac_app_icon_path(const uint8_t *slug, uint64_t slug_len, uint8_t *out, uint64_t out_cap) { (void)slug; (void)slug_len; (void)out; (void)out_cap; return 0; }
 uint64_t switchblade_mac_camera_start(uint64_t h) { (void)h; return 0; }
@@ -738,12 +711,14 @@ uint64_t switchblade_mac_emoji_semantic_init(uint64_t h, const uint8_t *t, uint6
 uint64_t switchblade_mac_emoji_semantic_query(const uint8_t *q, uint64_t ql, uint8_t *o, uint64_t oc) { (void)q;(void)ql;(void)o;(void)oc; return 0; }
 uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled);
 uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_read_hotkey_trigger(uint64_t host, uint64_t id, uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_set_summon_keys(uint64_t h, uint64_t k, uint64_t m) { (void)h;(void)k;(void)m; return 0; }
+uint64_t switchblade_mac_set_double_tap_hotkey(uint64_t h, uint64_t id, uint64_t m) { (void)h;(void)id;(void)m; return 0; }
 uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t h, uint64_t e) { (void)h;(void)e; return 0; }
 uint64_t switchblade_mac_windows_request(uint64_t h, uint64_t scan) { (void)h; (void)scan; return 0; }
 uint64_t switchblade_mac_windows_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_windows_action(uint64_t h, uint64_t w, uint64_t p, uint64_t o) { (void)h;(void)w;(void)p;(void)o; return 0; }
-uint64_t switchblade_mac_storage_scan(uint64_t h, const uint8_t *p, uint64_t l) { (void)h;(void)p;(void)l; return 0; }
+uint64_t switchblade_mac_storage_scan(uint64_t h, const uint8_t *p, uint64_t l, uint64_t r) { (void)h;(void)p;(void)l;(void)r; return 0; }
 uint64_t switchblade_mac_import_review(uint64_t h, const uint8_t *p, uint64_t n, uint64_t r, uint64_t s, uint64_t e) {
     (void)h; (void)p; (void)n; (void)r; (void)s; (void)e;
     return 0;
@@ -774,7 +749,7 @@ uint64_t switchblade_mac_screenshots_search(uint64_t h, uint64_t s, const uint8_
 uint64_t switchblade_mac_screenshots_read(uint64_t h, uint8_t *b, uint64_t c) { (void)h;(void)b;(void)c; return 0; }
 uint64_t switchblade_mac_open_dialog_status(uint64_t h) { (void)h; return 0; }
 uint64_t switchblade_mac_open_dialog_use(uint64_t h, uint64_t s, const uint8_t *p, uint64_t l) { (void)h;(void)s;(void)p;(void)l; return 0; }
-uint64_t switchblade_mac_clipboard_watch(uint64_t h, uint64_t e) { (void)h;(void)e; return 0; }
+uint64_t switchblade_mac_clipboard_watch(uint64_t host, uint64_t enabled);
 
 // Sibling-module ABI prototypes checked against switchblade_abi.h (os_linux_{clip,apps,scripts,sysmon,wm}.c).
 uint64_t switchblade_mac_sysmon_read(uint64_t host, uint8_t *buf, uint64_t cap);

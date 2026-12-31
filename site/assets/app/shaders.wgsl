@@ -50,6 +50,15 @@ struct StrokeInst {
     info: vec4<u32>,
 }
 
+struct ImageInst {
+    rect: vec4<f32>,
+    clip: vec4<f32>,
+    uv: vec4<f32>,
+    tint: vec2<u32>,
+    image: u32,
+    flags: u32,
+}
+
 struct ClipRect {
     rect: vec4<f32>,
     radii: vec4<f32>,
@@ -178,6 +187,21 @@ fn shadow_rounded_box(p: vec2<f32>, half_size: vec2<f32>, r: f32, sigma: f32, sh
         corner_w = clamp(0.5 + q.y * (0.5 / s), 0.0, 1.0);
     }
     return clamp(mix(base, arc, corner_w), 0.0, 1.0);
+}
+
+// Continuous corner SDF matching Metal's sdf_continuous (PANEL_CORNER = flag 2).
+fn sdf_continuous(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
+    let box_r = min(r * 1.241, min(half_size.x, half_size.y));
+    let q = abs(p) - (half_size - vec2<f32>(box_r));
+    let qp = max(q, vec2<f32>(0.0));
+    var outer: f32;
+    if (qp.x > 0.0 && qp.y > 0.0) {
+        let n = qp / max(box_r, 1e-4);
+        outer = pow(pow(n.x, 2.611) + pow(n.y, 2.611), 1.0 / 2.611) * box_r;
+    } else {
+        outer = length(qp);
+    }
+    return outer + min(max(q.x, q.y), 0.0) - box_r;
 }
 
 // Continuous Apple-style squircle SDF: gentle p=2.7 superellipse for cards/panes, blending
@@ -332,7 +356,79 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
     let r4 = f16x4(q.radii);
     let rad = quad_corner_radius(p, r4);
     let max_rad = max(max(r4.x, r4.y), max(r4.z, r4.w));
-    let d = sdf_rrect(p, half_sz, rad, (q.flags & 1u) != 0u);
+    let cont = (q.flags & 2u) != 0u;
+    let squircle = (q.flags & 1u) != 0u;
+    var d: f32;
+    if (cont) {
+        d = sdf_continuous(p, half_sz, rad);
+    } else {
+        d = sdf_rrect(p, half_sz, rad, squircle);
+    }
+    // A window or floating sheet has a dark contact edge and a lighter inner lip (kind 6).
+    // Use a 1-pixel central difference instead of dpdx/dpdy so the gradient stays valid in
+    // non-uniform control flow after earlier clip/kind branches and keeps the stroke 1 px wide.
+    if (q.kind == 6u) {
+        let sc = max(u.scale, 0.25);
+        let eps = 0.5 / sc;
+        var dx: f32;
+        var dy: f32;
+        if (cont) {
+            dx = sdf_continuous(p + vec2<f32>(eps, 0.0), half_sz, rad)
+               - sdf_continuous(p - vec2<f32>(eps, 0.0), half_sz, rad);
+            dy = sdf_continuous(p + vec2<f32>(0.0, eps), half_sz, rad)
+               - sdf_continuous(p - vec2<f32>(0.0, eps), half_sz, rad);
+        } else {
+            dx = sdf_rrect(p + vec2<f32>(eps, 0.0), half_sz, rad, squircle)
+               - sdf_rrect(p - vec2<f32>(eps, 0.0), half_sz, rad, squircle);
+            dy = sdf_rrect(p + vec2<f32>(0.0, eps), half_sz, rad, squircle)
+               - sdf_rrect(p - vec2<f32>(0.0, eps), half_sz, rad, squircle);
+        }
+        let slope = vec2<f32>(dx, dy);
+        let mag = max(length(slope), 0.5 / sc);
+        let px = d / mag;
+        let cover = saturate(0.5 - px);
+        if (cover <= 0.0) { discard; }
+        var base = fill;
+        // PANEL_SOFT_TOP (128): follow the upward-facing curve, fading inward over 2 pt.
+        if ((q.flags & 128u) != 0u && px > -24.0 * sc) {
+            let depth = max(-px - 1.5, 0.0) / sc;
+            let facing = smoothstep(0.0, 1.0, -slope.y / mag);
+            base = mix(base, vec4<f32>(1.0), exp(-depth / 2.0) * facing * 0.005);
+        }
+        if (px <= -2.5) { return base * clip_cov; }
+
+        let brd = f16x4(q.border);
+        let side = 0.5 + 0.5 * slope.y / mag;
+        let gain = mix(brd.xz, brd.yw, side);
+        let key = f16x4(q.second_ink) * gain.x;
+        let lip = f16x4(q.shadow) * gain.y;
+        let outer = saturate(-0.5 - px);
+        let inside = saturate(0.5 - px - clamp(sc, 1.0, 2.0));
+        // At 1x the two inks share one pixel. At 2x each gets one.
+        let edge = key + base * (1.0 - key.a);
+        let face = lip + base * (1.0 - lip.a);
+        let single = mix(edge, face, 0.5);
+        let overlap = saturate(2.0 - sc);
+        var col = mix(edge, single, overlap) * (cover - outer)
+                + face * (outer - inside) + base * inside;
+        // Compositors receive encoded, premultiplied pixels; applying partial coverage in
+        // linear light would brighten light-panel corner fringes.
+        if (cover < 1.0 && (q.flags & 4u) == 0u) {
+            let rgb = max(col.rgb / cover, vec3<f32>(0.0));
+            let enc = select(
+                1.055 * pow(max(rgb, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055,
+                12.92 * rgb,
+                rgb <= vec3<f32>(0.0031308),
+            ) * cover;
+            let lin = select(
+                pow(max(enc + 0.055, vec3<f32>(0.09545)) / 1.055, vec3<f32>(2.4)),
+                enc / 12.92,
+                enc <= vec3<f32>(0.04045),
+            );
+            col = vec4<f32>(lin, col.a);
+        }
+        return col * clip_cov;
+    }
     // Sharp axis-aligned rectangles (panes, 1px hairlines, scrims) use exact coverage so adjacent
     // opaque panes keep alpha 1.0 with no translucent AA seams.
     var fill_cov = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
@@ -745,6 +841,55 @@ fn icon_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     return tex * edge_a;
 }
 
+// --- Instanced uploaded RGBA8 sRGB images (straight alpha, premultiplied here) ---
+@group(1) @binding(0) var<storage, read> images: array<ImageInst>;
+@group(1) @binding(1) var image_tex: texture_2d<f32>;
+@group(1) @binding(2) var image_samp: sampler;
+
+struct ImageVOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) pt: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) @interpolate(flat) iid: u32,
+}
+
+@vertex
+fn image_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> ImageVOut {
+    let m = images[iid];
+    var offs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
+    );
+    let o = offs[vid];
+    let pt = m.rect.xy + o * m.rect.zw;
+    var out: ImageVOut;
+    out.pos = to_ndc(pt);
+    out.pt = pt;
+    out.uv = mix(m.uv.xy, m.uv.zw, o);
+    out.iid = iid;
+    return out;
+}
+
+@fragment
+fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
+    let m = images[in.iid];
+    var clip_cov = 1.0;
+    if ((m.flags & 32u) != 0u) {
+        let cslot = m.flags >> 16u;
+        if (cslot >= arrayLength(&clips)) { discard; }
+        let aa = 0.75 / max(u.scale, 1.0);
+        clip_cov = clip_coverage(clips[cslot], in.pt, aa);
+        if (clip_cov <= 0.0005) { discard; }
+    } else if (clipped(m.clip, in.pt)) {
+        discard;
+    }
+    let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
+    let pm = vec4<f32>(c.rgb * c.a, c.a);
+    let out_col = pm * f16x4(m.tint) * clip_cov;
+    if (out_col.a <= 0.0005) { discard; }
+    return out_col;
+}
+
 // --- 9-tap separable Gaussian blur & QUAD_FROST overlay composite ---
 @group(1) @binding(0) var<uniform> blur_u: BlurUniforms;
 @group(1) @binding(1) var blur_src: texture_2d<f32>;
@@ -787,27 +932,133 @@ struct FrostedVOut {
 
 @vertex
 fn vs_frosted(@builtin(vertex_index) vid: u32) -> FrostedVOut {
-    var offs = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
+    let lo = frost_u.rect.xy - vec2<f32>(1.0);
+    let hi = frost_u.rect.xy + frost_u.rect.zw + vec2<f32>(1.0);
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(lo.x, lo.y), vec2<f32>(hi.x, lo.y), vec2<f32>(lo.x, hi.y),
+        vec2<f32>(hi.x, lo.y), vec2<f32>(hi.x, hi.y), vec2<f32>(lo.x, hi.y),
     );
-    let pt = frost_u.rect.xy + offs[vid] * frost_u.rect.zw;
+    let pt = corners[vid];
     var out: FrostedVOut;
     out.pos = vec4<f32>(g2_ndc(pt, frost_u.viewport), 0.0, 1.0);
     out.pt = pt;
     return out;
 }
 
+fn scroll_depth(y: f32) -> f32 {
+    let t = clamp((y - frost_u.rect.y) / max(frost_u.rect.w, 1e-4), 0.0, 1.0);
+    return select(t, 1.0 - t, ((frost_u.squircle >> 1u) & 3u) == 2u);
+}
+
+fn scroll_filter(pt: vec2<f32>, vertical: bool) -> vec4<f32> {
+    let vp = max(frost_u.viewport, vec2<f32>(1.0));
+    let t = scroll_depth(pt.y);
+    let chrome = frost_u.rect.w > 28.0;
+    let radius_pt = select(8.0 * smoothstep(0.0, 0.78, t), 14.0 * smoothstep(0.0, 0.74, t), chrome);
+    let size = max(vec2<f32>(textureDimensions(frost_src)), vec2<f32>(1.0));
+    let axis = select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vertical);
+    let radius = min(radius_pt * frost_u.alpha * dot(axis, size / vp), 128.0);
+    let uv = pt / vp;
+    var sum = textureSampleLevel(frost_src, frost_samp, uv, 0.0);
+    if (radius <= 1.0) { return sum; }
+
+    // Read across the list boundary, but never past a split or into the panel rim.
+    var lo = frost_u.rect.xy / vp + 0.5 / size;
+    var hi = (frost_u.rect.xy + frost_u.rect.zw) / vp - 0.5 / size;
+    if (chrome && vertical) {
+        lo.y = 8.0 / vp.y;
+        hi.y = 1.0 - lo.y;
+    }
+    hi = max(hi, lo);
+    // Compact bell: (1 - x^2)^4 has zero slope as each new tap enters.
+    // Combine adjacent texels with one bilinear fetch on each side.
+    var weight = 1.0;
+    var i = 1.0;
+    loop {
+        if (i >= radius) { break; }
+        let x = vec2<f32>(i, i + 1.0) / radius;
+        var w = clamp(vec2<f32>(1.0) - x * x, vec2<f32>(0.0), vec2<f32>(1.0));
+        w = w * w;
+        w = w * w;
+        let pair = w.x + w.y;
+        let offset = axis * (i + w.y / max(pair, 1e-8)) / size;
+        sum = sum + pair * (textureSampleLevel(frost_src, frost_samp, clamp(uv + offset, lo, hi), 0.0)
+                          + textureSampleLevel(frost_src, frost_samp, clamp(uv - offset, lo, hi), 0.0));
+        weight = weight + 2.0 * pair;
+        i = i + 2.0;
+    }
+    return sum / weight;
+}
+
+@fragment
+fn fs_scroll_vertical(in: FrostedVOut) -> @location(0) vec4<f32> {
+    return scroll_filter(in.pt, true);
+}
+
+// Group 1 (blur_src) holds a snapshot of the destination rect so fs_frosted computes
+// mix(dst, b, k) for both RGB and alpha without requiring dual-source blending,
+// matching Metal's FrostedFOut and avoiding alpha saturation on translucent panels.
 @fragment
 fn fs_frosted(in: FrostedVOut) -> @location(0) vec4<f32> {
-    let center = frost_u.rect.xy + frost_u.rect.zw * 0.5;
     let half_sz = frost_u.rect.zw * 0.5;
-    let p = in.pt - center;
+    let p = in.pt - (frost_u.rect.xy + half_sz);
     let aa = 0.75 / max(frost_u.scale, 1.0);
-    let d = sdf_rrect(p, half_sz, frost_u.radius, frost_u.squircle != 0u);
-    let cov = g2_rrect_cov(d, p, half_sz, frost_u.radius, aa) * clamp(frost_u.alpha, 0.0, 1.0);
+    let grad_mode = (frost_u.squircle >> 1u) & 3u;
+    let d = select(
+        sdf_rrect(p, half_sz, frost_u.radius, (frost_u.squircle & 1u) != 0u),
+        sdf_continuous(p, half_sz, frost_u.radius),
+        (frost_u.squircle & 8u) != 0u,
+    );
+    let base_cov = g2_rrect_cov(d, p, half_sz, frost_u.radius, aa);
+    let vp = max(frost_u.viewport, vec2<f32>(1.0));
+    let dst_size = max(vec2<f32>(textureDimensions(blur_src)), vec2<f32>(1.0));
+    let dst_uv = in.pos.xy / dst_size;
+    if (grad_mode != 0u) {
+        // Progressive directional scroll-edge blur + fade (1 = down/footer, 2 = up/header),
+        // matching Metal's fs_frosted and D3D12's frosted_fs.
+        let t = scroll_depth(in.pt.y);
+        let chrome = frost_u.rect.w > 28.0;
+        let side = vec2<f32>(in.pt.x - frost_u.rect.x, frost_u.rect.x + frost_u.rect.z - in.pt.x);
+        let outer = select(1.0, smoothstep(1.0, 6.0, (1.0 - t) * frost_u.rect.w), chrome);
+        var gk = base_cov * smoothstep(0.0, 8.0, min(side.x, side.y)) * outer;
+        if (chrome) {
+            let vp_c = vp * 0.5;
+            let panel_d = sdf_continuous(in.pt - vp_c, max(vp_c - vec2<f32>(2.0), vec2<f32>(1.0)), 20.0);
+            gk = gk * clamp(0.5 - panel_d / (2.0 * aa), 0.0, 1.0);
+        }
+        if (gk <= 0.0005) { discard; }
+        var b = scroll_filter(in.pt, false);
+        // Sample the clear left gutter (vertically filtered only, past the 22 pt rounded corners
+        // and outside the 12 pt row margin) so transparent corners and icons never tint the veil.
+        let gy_lo = frost_u.rect.y + 0.5;
+        let gy_hi = max(frost_u.rect.y + frost_u.rect.w - 0.5, gy_lo);
+        let gutter_y = select(clamp(in.pt.y, gy_lo, gy_hi), frost_u.rect.y + half_sz.y, chrome);
+        let gutter = vec2<f32>(frost_u.rect.x + min(5.0, half_sz.x), gutter_y);
+        let glass = textureSampleLevel(frost_src, frost_samp, gutter / vp, 0.0);
+        let fa = clamp(frost_u.alpha, 0.0, 1.0);
+        if (chrome) {
+            let rem = max(1.0 - smoothstep(0.0, 0.76, t), 0.0);
+            let transmission = select(0.0, pow(rem, 2.85), rem > 0.0);
+            var veil = (1.0 - transmission) * fa;
+            if (grad_mode == 2u) {
+                veil = mix(veil, 1.0, smoothstep(0.20, 0.39, t));
+            }
+            b = mix(b, glass, veil);
+        } else {
+            let rem = max(1.0 - smoothstep(0.0, 0.88, t), 0.0);
+            var veil = (1.0 - rem * rem) * fa;
+            if (grad_mode == 2u) {
+                veil = mix(veil, 1.0, smoothstep(0.58, 0.90, t));
+            }
+            b = mix(b, glass, veil);
+        }
+        let dst = textureSampleLevel(blur_src, blur_samp, dst_uv, 0.0);
+        return mix(dst, b, gk);
+    }
+    let cov = base_cov * clamp(frost_u.alpha, 0.0, 1.0);
     if (cov <= 0.002) { discard; }
-    let uv = clamp(in.pt / max(frost_u.viewport, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
-    let b = textureSample(frost_src, frost_samp, uv);
-    return vec4<f32>(b.rgb * cov, cov);
+    let uv = clamp(in.pt / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+    let b = textureSampleLevel(frost_src, frost_samp, uv, 0.0);
+    let dst = textureSampleLevel(blur_src, blur_samp, dst_uv, 0.0);
+    return mix(dst, b, cov);
 }

@@ -22,19 +22,23 @@ pub enum OcGenerateOutcome {
 /// Typed OpenCode event emitted by the SSE decoder and REST client state machine.
 @derive(Eq)
 pub enum OcEvent {
-    SessionLifecycle { sid: str, created: bool },
+    SessionLifecycle { sid: str, created: bool, local_sid: str = "" },
     SessionSnapshot { rows: Vec<OpenCodeSession>, reset: bool },
     LiveStatus { live: OcLiveStatus },
     TextDelta { msg_id: str, ordinal: u32, text: str },
     TextEnded { msg_id: str, ordinal: u32, text: str },
     Reasoning,
-    Tool { state: ToolState, call_id: str, name: str },
+    Tool { state: ToolState, call_id: str, name: str, msg_id: str = "" },
     ModelSelected { sid: str, model: str },
     Retry { attempt: u64, message: str },
     Idle,
     Error { code: u64, msg: str },
     Graduated { sid: str, title: str, dir_base: str },
     GraduateFailed { sid: str, msg: str },
+    PermReplied { sid: str, perm_id: str, approve: bool, label: str },
+    PermReplyFailed { sid: str, msg: str },
+    Interrupted { sid: str, label: str },
+    InterruptFailed { sid: str, msg: str },
     ServerStatus { status: OcServerStatus },
     GenerateResult { seq: u64, outcome: OcGenerateOutcome },
 }
@@ -67,12 +71,22 @@ pub struct OcSseDecoder {
     pub tools: Vec<OcToolSlot> = []
     pub tool_cursor: u64 = 0
     pub graduated_sids: Vec<str> = []
+    pub quick_sids: Vec<str> = []
+    pub single_use_sids: Vec<str> = []
 }
 
 /// True for single-use Quick AI command or AI Translate sessions (turn-scoped cancellation and
 /// interrupt-as-error semantics).
 priv fn oc_sse_is_single_use_prompt(sid: str) -> bool {
     sid.starts_with("ses_switchblade_quick_ai") || sid.starts_with("ses_switchblade_quick_tr")
+}
+
+priv fn oc_sse_is_single_use(dec: OcSseDecoder, sid: str) -> bool {
+    oc_sse_is_single_use_prompt(sid) || ocs_grad_contains(dec.single_use_sids, sid)
+}
+
+priv fn oc_sse_is_quick(dec: OcSseDecoder, sid: str) -> bool {
+    sid.starts_with("ses_switchblade_quick_") || ocs_grad_contains(dec.quick_sids, sid)
 }
 
 /// Clear any buffered partial SSE line and discard-mode flag.
@@ -276,6 +290,10 @@ priv fn oc_event_is_shared(ev: OcEvent) -> bool {
         | OcEvent.ModelSelected { .. }
         | OcEvent.Graduated { .. }
         | OcEvent.GraduateFailed { .. }
+        | OcEvent.PermReplied { .. }
+        | OcEvent.PermReplyFailed { .. }
+        | OcEvent.Interrupted { .. }
+        | OcEvent.InterruptFailed { .. }
         | OcEvent.ServerStatus { .. }
         | OcEvent.GenerateResult { .. } => true
         _ => false
@@ -308,9 +326,9 @@ priv fn oc_decode_sse_json(mut dec: OcSseDecoder, payload: str) -> Vec<OcEvent> 
     let is_active = if dec.active_sid.len() > 0 {
         ev_sid == dec.active_sid
     } else {
-        ev_sid.starts_with("ses_switchblade_") && !is_grad
+        (ev_sid.starts_with("ses_switchblade_") || ocs_grad_contains(dec.quick_sids, ev_sid)) && !is_grad
     }
-    let is_ephemeral_quick = ev_sid.starts_with("ses_switchblade_quick_") && !is_grad
+    let is_ephemeral_quick = oc_sse_is_quick(dec, ev_sid) && !is_grad
     let clean_sid = oc_tsv_sanitize(ev_sid, 127)
     if clean_sid.len() > 0 {
         if ev_type == "permission.asked" && (!is_ephemeral_quick || is_active) {
@@ -325,7 +343,15 @@ priv fn oc_decode_sse_json(mut dec: OcSseDecoder, payload: str) -> Vec<OcEvent> 
                 },
             })
         } else if ev_type == "permission.replied" && (!is_ephemeral_quick || is_active) {
-            out.push(OcEvent.LiveStatus { live: OcLiveStatus { id: clean_sid.clone(), status: OcStatus.Busy } })
+            let raw_pid = json_str(data, "requestID")
+            let valid_pid = if oc_strict_perm_id_is_valid(raw_pid) { raw_pid } else { "" }
+            out.push(OcEvent.LiveStatus {
+                live: OcLiveStatus {
+                    id: clean_sid.clone(),
+                    status: OcStatus.Busy,
+                    perm_id: oc_tsv_sanitize(valid_pid, 127),
+                },
+            })
         } else if !is_ephemeral_quick && ev_type == "session.idle" {
             out.push(OcEvent.LiveStatus { live: OcLiveStatus { id: clean_sid.clone(), status: OcStatus.Idle } })
         } else if !is_ephemeral_quick && ev_type == "session.status" {
@@ -348,7 +374,7 @@ priv fn oc_decode_sse_json(mut dec: OcSseDecoder, payload: str) -> Vec<OcEvent> 
         return out
     }
 
-    if !is_active || dec.prompt_pending || (!dec.streaming && oc_sse_is_single_use_prompt(ev_sid)) {
+    if !is_active || dec.prompt_pending || (!dec.streaming && oc_sse_is_single_use(dec, ev_sid)) {
         return out
     }
 
@@ -380,6 +406,9 @@ priv fn oc_decode_sse_json(mut dec: OcSseDecoder, payload: str) -> Vec<OcEvent> 
             out.push(OcEvent.Reasoning)
         }
         "session.tool.input.started" => {
+            let msg_id = json_str(data, "assistantMessageID")
+            if ocs_msg_is_stale(mut dec, msg_id, dec.streaming) { return out }
+            if dec.streaming && msg_id.len() > 0 { dec.await_fresh_turn = false }
             let cid = json_str(data, "id")
             let name = match json_get(data, "name") {
                 .Some(v) => json_as_str(v) ?? cid.clone()
@@ -387,9 +416,12 @@ priv fn oc_decode_sse_json(mut dec: OcSseDecoder, payload: str) -> Vec<OcEvent> 
             }
             ocs_tool_remember(mut dec, cid, name, true)
             let emit_name = if name.len() > 0 { name } else { "tool" }
-            out.push(OcEvent.Tool { state: ToolState.Running, call_id: cid, name: emit_name })
+            out.push(OcEvent.Tool { state: ToolState.Running, call_id: cid, name: emit_name, msg_id })
         }
         "session.tool.called" | "session.tool.success" | "session.tool.failed" => {
+            let msg_id = json_str(data, "assistantMessageID")
+            if ocs_msg_is_stale(mut dec, msg_id, dec.streaming) { return out }
+            if dec.streaming && msg_id.len() > 0 { dec.await_fresh_turn = false }
             let is_start = ev_type == "session.tool.called"
             let cid = json_str(data, "id")
             let explicit = match json_get(data, "name") {
@@ -405,14 +437,14 @@ priv fn oc_decode_sse_json(mut dec: OcSseDecoder, payload: str) -> Vec<OcEvent> 
                 (clipped, false)
             }
             if is_start {
-                if !already { out.push(OcEvent.Tool { state: ToolState.Running, call_id: cid, name }) }
+                if !already { out.push(OcEvent.Tool { state: ToolState.Running, call_id: cid, name, msg_id }) }
             } else {
                 let state = if ev_type == "session.tool.failed" { ToolState.Failed } else { ToolState.Done }
-                out.push(OcEvent.Tool { state, call_id: cid, name })
+                out.push(OcEvent.Tool { state, call_id: cid, name, msg_id })
             }
         }
         "session.execution.interrupted" => {
-            if oc_sse_is_single_use_prompt(ev_sid) {
+            if oc_sse_is_single_use(dec, ev_sid) {
                 if dec.streaming && !dec.await_fresh_turn {
                     dec.streaming = false
                     out.push(OcEvent.Error { code: 0, msg: "OpenCode request interrupted" })
@@ -453,9 +485,7 @@ priv fn oc_decode_sse_json(mut dec: OcSseDecoder, payload: str) -> Vec<OcEvent> 
         }
         "permission.asked" => {
             let clean_act = oc_tsv_sanitize(json_str(data, "action"), 95)
-            let raw_lbl = if clean_act.len() > 0 { "Needs approval · $clean_act" } else { "Needs approval" }
-            let lbl = raw_lbl[0..utf8_floor(raw_lbl, 127)].clone()
-            out.push(OcEvent.Tool { state: ToolState.NeedsApproval, call_id: "", name: lbl })
+            out.push(OcEvent.Tool { state: ToolState.NeedsApproval, call_id: "", name: oc_perm_pill_label(clean_act) })
         }
         "permission.replied" => {
             let reply = json_str(data, "reply")
@@ -476,6 +506,8 @@ pub struct OcListRow {
     pub status: u8 = 0
     pub perm_id: str = ""
     pub perm_action: str = ""
+    pub queued_perms: Vec<OcPendingPerm> = []
+    pub model: str = ""
 }
 
 /// Parse a JSON root array or `{ "data": [...] }` envelope into its element list.
@@ -499,18 +531,26 @@ priv fn oc_parse_json_items(raw: str) -> Option<Vec<std.json.Value>> {
     }
 }
 
-/// Extract the first valid `(perm_id, action)` pair from a `/permission` JSON response.
-priv fn oc_parse_first_perm(raw: str) -> Option<(str, str)> {
-    let items = oc_parse_json_items(raw) ?? return .None
+/// Extract all distinct valid pending permissions from a `/permission` JSON response, in list order.
+priv fn oc_parse_perms(raw: str) -> Vec<OcPendingPerm> {
+    let out: Vec<OcPendingPerm> = []
+    let items = oc_parse_json_items(raw) ?? return out
     for i in 0..items.len() {
         let r = items[i]
         if !(r is std.json.Value.Object { .. }) { continue }
         let rid = json_str(r, "id")
-        if oc_strict_perm_id_is_valid(rid) {
-            return .Some((oc_tsv_sanitize(rid, 127), oc_tsv_sanitize(json_str(r, "action"), 63)))
-        }
+        if !oc_strict_perm_id_is_valid(rid) { continue }
+        let id = oc_tsv_sanitize(rid, 127)
+        if out.any(|p: OcPendingPerm| -> bool { p.id == id }) { continue }
+        out.push(OcPendingPerm { id, action: oc_tsv_sanitize(json_str(r, "action"), 63) })
     }
-    .None
+    out
+}
+
+/// Extract the first valid `(perm_id, action)` pair from a `/permission` JSON response.
+priv fn oc_parse_first_perm(raw: str) -> Option<(str, str)> {
+    let perms = oc_parse_perms(raw)
+    if perms.len() == 0 { .None } else { .Some((perms[0].id.clone(), perms[0].action.clone())) }
 }
 
 priv fn ocs_grad_contains(items: Vec<str>, sid: str) -> bool {
@@ -519,11 +559,13 @@ priv fn ocs_grad_contains(items: Vec<str>, sid: str) -> bool {
 }
 
 /// Parse `/api/session` + optional `/api/session/active` JSON payloads into up to 24 filtered rows
-/// (skipping sub-sessions, archived entries, and un-graduated `ses_switchblade_quick_*` slots).
-/// Newly discovered titled quick sessions are appended to `graduated` (capped at 32).
+/// (skipping sub-sessions, archived entries, and un-graduated quick sessions, including legacy
+/// `ses_switchblade_quick_*` slots). Newly discovered titled quick sessions are appended to
+/// `graduated` (capped at 32).
 priv fn oc_parse_session_list(
     sessions_raw: str,
     active_raw: str,
+    quick_sids: Vec<str>,
     mut graduated: Vec<str>,
 ) -> Option<Vec<OcListRow>> {
     let items = oc_parse_json_items(sessions_raw) ?? return .None
@@ -546,7 +588,7 @@ priv fn oc_parse_session_list(
         let sid = json_str(it, "id")
         if sid.len() == 0 || json_str(it, "parentID").len() > 0 { continue }
         let trimmed_title = std.text.trim(json_str(it, "title"))
-        if sid.starts_with("ses_switchblade_quick_") {
+        if sid.starts_with("ses_switchblade_quick_") || ocs_grad_contains(quick_sids, sid) {
             let grad = if trimmed_title.len() > 0 && trimmed_title != "Switchblade Chat" {
                 if !ocs_grad_contains(graduated, sid) {
                     graduated.push(sid.clone())
@@ -582,9 +624,13 @@ priv fn oc_parse_session_list(
         }
         let clean_sid = oc_tsv_sanitize(sid, 127)
         if clean_sid.len() == 0 { continue }
+        let model = match json_get(it, "model") {
+            .Some(mv) => oc_parse_model_ref(mv)
+            .None => ""
+        }
         rows.push(OcListRow {
             sid: clean_sid, title: oc_tsv_sanitize(title, 191), dir_base: oc_tsv_sanitize(dir_base, 95),
-            updated_ms, status,
+            updated_ms, status, model,
         })
     }
     if graduated.len() > OC_GRADUATED_SLOTS {
@@ -607,6 +653,12 @@ priv fn oc_list_rows_to_sessions(mut rows: Vec<OcListRow>) -> Vec<OpenCodeSessio
     let out: Vec<OpenCodeSession> = []
     for r in rows {
         let pid = if oc_perm_id_is_valid(r.perm_id) { r.perm_id.clone() } else { "" }
+        let queued: Vec<OcPendingPerm> = []
+        if pid.len() > 0 {
+            for qp in r.queued_perms {
+                if oc_perm_id_is_valid(qp.id) && qp.id != pid { queued.push(qp.clone()) }
+            }
+        }
         let st = if pid.len() > 0 { OcStatus.Permission } else { OcStatus.from_code(r.status) }
         out.push(OpenCodeSession {
             id: r.sid.clone(),
@@ -616,6 +668,8 @@ priv fn oc_list_rows_to_sessions(mut rows: Vec<OcListRow>) -> Vec<OpenCodeSessio
             status: st,
             perm_id: pid,
             perm_action: r.perm_action.clone(),
+            queued_perms: queued,
+            model: r.model.clone(),
         })
     }
     out

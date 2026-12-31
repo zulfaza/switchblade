@@ -103,7 +103,7 @@ static NSDictionary *uninstall_find_cask(NSString *app, NSArray<NSString *> *pre
                     if (!target) continue;
                     char resolved[PATH_MAX];
                     if (!realpath(link.fileSystemRepresentation, resolved) ||
-                        strcmp(app.fileSystemRepresentation, resolved) != 0) continue;
+                        !uninstall_same_canonical_path(app, resolved)) continue;
                     if (match.count || ![target isEqual:app] || ![fm isExecutableFileAtPath:brew]) return nil;
                     NSString *meta = [root stringByAppendingPathComponent:@".metadata"];
                     NSDictionary *receipt = uninstall_json([meta stringByAppendingPathComponent:@"INSTALL_RECEIPT.json"]);

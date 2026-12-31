@@ -330,27 +330,98 @@ priv fn cli_has_flag(args: Vec<str>, start: u64, flag: str) -> bool {
     false
 }
 
-priv fn cli_opt_flag(args: Vec<str>, start: u64, flag: str) -> str {
-    let i = start
-    while i + 1 < args.len() {
-        if args[i] == flag { return args[i + 1].clone() }
-        i = i + 1
+priv fn cli_is_help_flag(arg: str) -> bool {
+    arg == "--help" || arg == "-h"
+}
+
+priv fn cli_wants_help(sub_args: Vec<str>) -> bool {
+    sub_args.len() == 2 && cli_is_help_flag(sub_args[1])
+}
+
+priv fn cli_print_usage(usage: str, code: u8) -> u8 needs { std.os.Libc } {
+    if code == 0 {
+        let _ = std.os.print("$usage\n") ?? ()
+    } else {
+        let _ = std.os.eprint("$usage\n") ?? ()
     }
-    ""
+    code
 }
 
 priv fn cli_opt_flag_value(args: Vec<str>, start: u64, flag: str) -> Result<str, str> {
+    let val = ""
     let i = start
     while i < args.len() {
-        if args[i] == flag {
-            if i + 1 >= args.len() || std.text.trim(args[i + 1]).len() == 0 {
-                return .Err("switchblade: $flag needs a value")
-            }
-            return .Ok(args[i + 1].clone())
+        let a = args[i]
+        if a != flag {
+            return .Err("switchblade: unexpected argument '$a'")
         }
-        i = i + 1
+        if i + 1 >= args.len() || std.text.trim(args[i + 1]).len() == 0 {
+            return .Err("switchblade: $flag needs a value")
+        }
+        val = args[i + 1].clone()
+        i = i + 2
     }
-    .Ok("")
+    .Ok(val)
+}
+
+priv fn cli_parse_logs_args(sub_args: Vec<str>) -> Result<CtlLogsArgs, str> {
+    let limit: u32 = 50
+    let clear = false
+    let i: u64 = 1
+    while i < sub_args.len() {
+        let a = sub_args[i]
+        if a == "--clear" {
+            clear = true
+            i = i + 1
+        } else if a == "--limit" {
+            if i + 1 >= sub_args.len() {
+                return .Err("switchblade: --limit needs a value")
+            }
+            let raw = std.text.trim(sub_args[i + 1])
+            let n = (try std.num.parse_u64(raw)).ok() ?? return .Err("switchblade: --limit must be a non-negative integer")
+            if n > std.u32.MAX.to_u64() {
+                return .Err("switchblade: --limit is out of range")
+            }
+            limit = n.to_u32()
+            i = i + 2
+        } else {
+            return .Err("usage: switchblade logs [--limit N] [--clear]")
+        }
+    }
+    .Ok(CtlLogsArgs { limit, clear })
+}
+
+priv fn cli_parse_pin_mode(sub_args: Vec<str>) -> Result<str, str> {
+    if sub_args.len() == 1 { return .Ok("toggle") }
+    if sub_args.len() == 2 {
+        let low = std.text.lower(std.text.trim(sub_args[1]))
+        if low == "toggle" || low == "on" || low == "off" {
+            return .Ok(low)
+        }
+    }
+    .Err("usage: switchblade pin [toggle|on|off]")
+}
+
+priv fn cli_parse_save_tab(sub_args: Vec<str>) -> Result<CtlSaveTabArgs, str> {
+    let keyword = ""
+    let name = ""
+    let i: u64 = 2
+    while i < sub_args.len() {
+        let flag = sub_args[i]
+        if flag != "--keyword" && flag != "--name" {
+            return .Err("switchblade: unknown flag '$flag'")
+        }
+        if i + 1 >= sub_args.len() || std.text.trim(sub_args[i + 1]).len() == 0 {
+            return .Err("switchblade: $flag needs a value")
+        }
+        let val = sub_args[i + 1]
+        if val == "--keyword" || val == "--name" {
+            return .Err("switchblade: $flag needs a value")
+        }
+        if flag == "--keyword" { keyword = val.clone() } else { name = val.clone() }
+        i = i + 2
+    }
+    .Ok(CtlSaveTabArgs { keyword, name })
 }
 
 priv fn cli_parse_quicklink_add(sub_args: Vec<str>) -> Result<CtlQuicklinkAddArgs, str> {
@@ -517,50 +588,58 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
             }
         }
     }
-    if cmd == "mcp" { return mcp_run_stdio(home, sock) }
+    if cmd == "mcp" {
+        if cli_wants_help(sub_args) { return cli_print_usage("usage: switchblade mcp [--socket PATH]", 0) }
+        if sub_args.len() != 1 { return cli_print_usage("usage: switchblade mcp [--socket PATH]", 2) }
+        return mcp_run_stdio(home, sock)
+    }
     if cmd == "ext" || cmd == "extensions" { return cli_run_ext_subcommand(sub_args, ExtCliTarget { home: home.clone(), sock: sock.clone() }) }
-    if cmd == "status" || cmd == "state" { return cli_print_ctl(home, sock, ctl_op_req_json("status")) }
+    if cmd == "status" || cmd == "state" || cmd == "quit" || cmd == "show" || cmd == "hide" || cmd == "active-tab" || cmd == "commands" {
+        if sub_args.len() != 1 { return cli_print_usage("usage: switchblade $cmd", 2) }
+        let op = if cmd == "state" { "status" } else if cmd == "active-tab" { "active_tab" } else { cmd }
+        return cli_print_ctl(home, sock, ctl_op_req_json(op))
+    }
     if cmd == "inspect" {
         match cli_opt_flag_value(sub_args, 1, "--mode") {
             .Ok(mode) => return cli_print_ctl(home, sock, ctl_req_json("inspect", CtlInspectArgs { mode }))
-            .Err(error) => {
-                let _ = std.os.eprint("$error\n") ?? ()
-                return 2
-            }
+            .Err(error) => return cli_print_usage(error, 2)
         }
     }
     if cmd == "screenshot" {
-        if sub_args.len() < 2 {
-            let _ = std.os.eprint("usage: switchblade screenshot <path.png>\n") ?? ()
-            return 2
-        }
+        if sub_args.len() != 2 { return cli_print_usage("usage: switchblade screenshot <path.png>", 2) }
         return cli_print_ctl(home, sock, ctl_req_json("screenshot", CtlPathArgs { path: cli_resolve_path(sub_args[1]) }))
     }
     if cmd == "logs" {
-        let lim_s = cli_opt_flag(sub_args, 1, "--limit")
-        let lim: u32 = (if lim_s.len() > 0 { parse_u64(lim_s) ?? 50 } else { 50 }).to_u32()
-        return cli_print_ctl(home, sock, ctl_req_json("logs.tail", CtlLogsArgs { limit: lim, clear: cli_has_flag(sub_args, 1, "--clear") }))
+        match cli_parse_logs_args(sub_args) {
+            .Ok(args) => return cli_print_ctl(home, sock, ctl_req_json("logs.tail", args))
+            .Err(error) => return cli_print_usage(error, 2)
+        }
     }
-    if cmd == "quit" || cmd == "show" || cmd == "hide" { return cli_print_ctl(home, sock, ctl_op_req_json(cmd)) }
-    if cmd == "active-tab" { return cli_print_ctl(home, sock, ctl_op_req_json("active_tab")) }
     if cmd == "pin" {
-        let m = if sub_args.len() >= 2 { sub_args[1].clone() } else { "toggle" }
-        return cli_print_ctl(home, sock, ctl_req_json("pin", CtlPinArgs { mode: m }))
+        match cli_parse_pin_mode(sub_args) {
+            .Ok(m) => return cli_print_ctl(home, sock, ctl_req_json("pin", CtlPinArgs { mode: m }))
+            .Err(error) => return cli_print_usage(error, 2)
+        }
     }
     if cmd == "reload" {
-        let path = if sub_args.len() >= 2 { cli_resolve_path(sub_args[1]) } else { "" }
+        if sub_args.len() > 2 || (sub_args.len() == 2 && sub_args[1].starts_with("-")) {
+            return cli_print_usage("usage: switchblade reload [path.dylib]", 2)
+        }
+        let path = if sub_args.len() == 2 { cli_resolve_path(sub_args[1]) } else { "" }
         return cli_print_ctl(home, sock, ctl_req_json("reload", CtlPathArgs { path }))
     }
     if cmd == "reload-shaders" {
-        let args = CtlReloadShadersArgs { dir: cli_resolve_path(cli_opt_flag(sub_args, 1, "--dir")) }
-        return cli_print_ctl(home, sock, ctl_req_json("reload_shaders", args))
+        match cli_opt_flag_value(sub_args, 1, "--dir") {
+            .Ok(dir) => return cli_print_ctl(home, sock, ctl_req_json("reload_shaders", CtlReloadShadersArgs { dir: cli_resolve_path(dir) }))
+            .Err(error) => return cli_print_usage(error, 2)
+        }
     }
     if cmd == "mode" {
-        if sub_args.len() < 2 || sub_args[1] == "--reveal" || std.text.trim(sub_args[1]).len() == 0 {
-            let _ = std.os.eprint("usage: switchblade mode <name> [--reveal]\n") ?? ()
-            return 2
+        let valid_len = sub_args.len() == 2 || (sub_args.len() == 3 && sub_args[2] == "--reveal")
+        if !valid_len || sub_args[1].starts_with("-") || std.text.trim(sub_args[1]).len() == 0 {
+            return cli_print_usage("usage: switchblade mode <name> [--reveal]", 2)
         }
-        return cli_print_ctl(home, sock, ctl_req_json("mode", CtlModeArgs { mode: sub_args[1].clone(), reveal: cli_has_flag(sub_args, 2, "--reveal") }))
+        return cli_print_ctl(home, sock, ctl_req_json("mode", CtlModeArgs { mode: sub_args[1].clone(), reveal: sub_args.len() == 3 }))
     }
     if cmd == "toast" {
         return cli_print_ctl(home, sock, ctl_req_json("toast", CtlToastArgs { message: cli_join_from(sub_args, 1, ["--reveal"]), reveal: cli_has_flag(sub_args, 1, "--reveal") }))
@@ -572,36 +651,32 @@ priv fn cli_exec_subcommand(sub_args: Vec<str>, home: str, sock: str) -> u8 need
         return cli_print_ctl(home, sock, ctl_req_json("run", CtlRunArgs { command: cli_join_from(sub_args, 1, ["--reveal", "--confirm"]), reveal: cli_has_flag(sub_args, 1, "--reveal"), confirm: cli_has_flag(sub_args, 1, "--confirm") }))
     }
     if cmd == "open" {
-        if sub_args.len() != 2 {
-            let _ = std.os.eprint("usage: switchblade open <switchblade://...>\n") ?? ()
-            return 2
-        }
+        if sub_args.len() != 2 { return cli_print_usage("usage: switchblade open <switchblade://...>", 2) }
         return cli_print_ctl(home, sock, ctl_req_json("open_url", CtlOpenUrlArgs { url: sub_args[1].clone() }))
     }
-    if cmd == "commands" { return cli_print_ctl(home, sock, ctl_op_req_json("commands")) }
     if cmd == "quicklinks" {
+        let usage = "usage: switchblade quicklinks list | add <keyword> <url> [--name N] [--symbol S] [--app A] | remove <keyword> --confirm | save-tab [--keyword K] [--name N]"
         let sub = if sub_args.len() >= 2 { sub_args[1].clone() } else { "list" }
-        if sub == "list" { return cli_print_ctl(home, sock, ctl_op_req_json("quicklinks.list")) }
+        if sub_args.len() == 2 && sub == "help" { return cli_print_usage(usage, 0) }
+        if sub == "list" && sub_args.len() <= 2 { return cli_print_ctl(home, sock, ctl_op_req_json("quicklinks.list")) }
         if sub == "add" && sub_args.len() >= 4 {
             match cli_parse_quicklink_add(sub_args) {
                 .Ok(args) => return cli_print_ctl(home, sock, ctl_req_json("quicklinks.add", args))
-                .Err(error) => {
-                    let _ = std.os.eprint("$error\n") ?? ()
-                    return 2
-                }
+                .Err(error) => return cli_print_usage(error, 2)
             }
         }
         if sub == "remove" && cli_remove_args(sub_args) is .Some(args) { return cli_print_ctl(home, sock, ctl_req_json("quicklinks.remove", args)) }
         if sub == "save-tab" {
-            let args = CtlSaveTabArgs { keyword: cli_opt_flag(sub_args, 2, "--keyword"), name: cli_opt_flag(sub_args, 2, "--name") }
-            return cli_print_ctl(home, sock, ctl_req_json("quicklinks.save_tab", args))
+            match cli_parse_save_tab(sub_args) {
+                .Ok(args) => return cli_print_ctl(home, sock, ctl_req_json("quicklinks.save_tab", args))
+                .Err(error) => return cli_print_usage(error, 2)
+            }
         }
-        let _ = std.os.eprint("usage: switchblade quicklinks list | add <keyword> <url> [--name N] [--symbol S] [--app A] | remove <keyword> --confirm | save-tab [--keyword K] [--name N]\n") ?? ()
-        return 2
+        return cli_print_usage(usage, 2)
     }
     if cmd == "snippets" {
         let sub = if sub_args.len() >= 2 { sub_args[1].clone() } else { "list" }
-        if sub == "list" { return cli_print_ctl(home, sock, ctl_op_req_json("snippets.list")) }
+        if sub == "list" && sub_args.len() <= 2 { return cli_print_ctl(home, sock, ctl_op_req_json("snippets.list")) }
         if sub == "add" || sub == "set" {
             match cli_snippet_request(sub, [a.clone() for a in sub_args[2..sub_args.len()]]) {
                 .Ok(.Some(req)) => return cli_print_ctl(home, sock, req)
@@ -642,6 +717,7 @@ pub fn cli_try_run_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { A
             return .Some(0)
         }
         if std.text.starts_with(std.text.trim(sub_args[0]), "{") {
+            if sub_args.len() != 1 { return .Some(cli_print_usage("usage: switchblade ctl '{...}'", 2)) }
             return .Some(cli_print_ctl(home, sock, sub_args[0]))
         }
     }

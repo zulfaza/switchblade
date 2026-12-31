@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 #include "switchblade_abi.h"
+#include "accessibility_win_core.h"
 
 extern uint64_t blood_ui_post_event(uint64_t, uint64_t, uint64_t, int64_t, int64_t);
 extern bool switchblade_win_source(HWND, char *, size_t, DWORD *);
@@ -85,13 +86,21 @@ static IUIAutomationInvokePattern *tab_close_button(IUIAutomationTreeWalker *wal
     IUIAutomationElement *child = NULL;
     IUIAutomationTreeWalker_GetFirstChildElement(walker, tab, &child);
     for (unsigned i = 0; i < 8 && child && !invoke; i++) {
+        BSTR cls = NULL;
+        BSTR aid = NULL;
         BSTR name = NULL;
         CONTROLTYPEID type = 0;
-        if (SUCCEEDED(IUIAutomationElement_get_CurrentControlType(child, &type)) && type == UIA_ButtonControlTypeId &&
-            SUCCEEDED(IUIAutomationElement_get_CurrentName(child, &name)) && name &&
-            (!_wcsicmp(name, L"Close tab") || !_wcsicmp(name, L"Close") || !_wcsicmp(name, L"Zamknij kartę")))
-            IUIAutomationElement_GetCurrentPatternAs(child, UIA_InvokePatternId,
-                &IID_IUIAutomationInvokePattern, (void **)&invoke);
+        if (SUCCEEDED(IUIAutomationElement_get_CurrentControlType(child, &type)) && type == UIA_ButtonControlTypeId) {
+            (void)IUIAutomationElement_get_CurrentClassName(child, &cls);
+            (void)IUIAutomationElement_get_CurrentAutomationId(child, &aid);
+            (void)IUIAutomationElement_get_CurrentName(child, &name);
+            if (sb_tab_is_close_button(cls, aid, name)) {
+                (void)IUIAutomationElement_GetCurrentPatternAs(child, UIA_InvokePatternId,
+                    &IID_IUIAutomationInvokePattern, (void **)&invoke);
+            }
+        }
+        SysFreeString(cls);
+        SysFreeString(aid);
         SysFreeString(name);
         IUIAutomationElement *next = NULL;
         if (!invoke) IUIAutomationTreeWalker_GetNextSiblingElement(walker, child, &next);

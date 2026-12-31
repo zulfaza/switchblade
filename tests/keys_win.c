@@ -209,7 +209,7 @@ int main(void) {
     h_cmd_tab_active = true;
     h_tab_down = true;
     h_copilot.f23_down = true;
-    h_double_tap.phase = SB_DT_WAIT_SECOND;
+    h_double_tap.slots[0].phase = SB_DT_WAIT_SECOND;
 
     hk_win_event_proc(NULL, EVENT_SYSTEM_FOREGROUND, NULL, 0, 0, 0, 0);
     assert(!PeekMessageW(&msg, NULL, SB_HK_MSG_RESET_HYPER, SB_HK_MSG_RESET_DOUBLE_TAP, PM_REMOVE));
@@ -229,7 +229,7 @@ int main(void) {
     assert(got_hyper && got_cmd_tab && got_copilot && got_dt);
     assert(held == 0 && h_mods_down == 0u);
     assert(!h_hyper_held && !h_hyper_chorded && !h_cmd_tab_active && !h_tab_down && !h_copilot.f23_down);
-    assert(h_double_tap.phase == SB_DT_IDLE);
+    assert(h_double_tap.slots[0].phase == SB_DT_IDLE);
 
     // 9. Opt-in Copilot key (Win+Shift+F23): off passes through; on swallows F23, masks Win,
     //    posts SWITCHBLADE_EV_HOTKEY on key-down, ignores repeats/injected, and lets Win/Shift up pass.
@@ -266,7 +266,9 @@ int main(void) {
     // 10. Opt-in double-tap modifier summon: never swallows, fires on second release,
     //     cancels on chords, mouse-down, and injected events.
     g_hk_copilot_on = false;
-    g_hk_double_tap_mod = SB_WIN_MOD_CMD;
+    sb_double_tap_map_clear(&g_hk_double_tap_map);
+    assert(sb_double_tap_map_bind(&g_hk_double_tap_map, SB_DT_SUMMON_ID, SB_WIN_MOD_CMD));
+    assert(sb_double_tap_map_bind(&g_hk_double_tap_map, 100u, SB_WIN_MOD_SHIFT));
     hk_reset_double_tap();
     post_n = 0;
     last_kind = 0;
@@ -296,9 +298,19 @@ int main(void) {
     assert(!press(VK_LCONTROL, WM_KEYDOWN, 0));
     assert(!press(VK_LCONTROL, WM_KEYUP, 0) && post_n == 0);
 
+    // Custom double-tap hotkey (Shift -> 100) fires its own id alongside summon (Ctrl -> 1).
+    post_n = 0;
+    assert(!press(VK_LSHIFT, WM_KEYDOWN, 0) && post_n == 0);
+    assert(!press(VK_LSHIFT, WM_KEYUP, 0) && post_n == 0);
+    assert(!press(VK_LSHIFT, WM_KEYDOWN, 0) && post_n == 0);
+    assert(!press(VK_LSHIFT, WM_KEYUP, 0) && post_n == 1);
+    assert(last_kind == SWITCHBLADE_EV_HOTKEY && last == 100);
+    assert(switchblade_mac_set_double_tap_hotkey(1u, 101u, SB_WIN_MOD_CMD) == 0u);
+    assert(switchblade_mac_set_double_tap_hotkey(1u, 101u, SB_WIN_MOD_CTRL) == 0u);
+
     // 11. Shutdown clears enabled flags cleanly when no hook thread is running.
     switchblade_win_keys_shutdown();
-    assert(!g_hk_hyper_on && !g_hk_cmd_tab_on && !g_hk_copilot_on && g_hk_double_tap_mod == 0u);
+    assert(!g_hk_hyper_on && !g_hk_cmd_tab_on && !g_hk_copilot_on && sb_double_tap_map_mask(&g_hk_double_tap_map) == 0u);
 
     puts("PASS: Hyperkey deferred tap, chords, extended keys, mask key, Alt+Tab, Copilot key, double-tap, desktop-switch reset, and shutdown");
 }

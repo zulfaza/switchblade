@@ -82,8 +82,21 @@ static void test_ae_permission_policy(void) {
     tabs_plan_pass(perms, order, plan);
     for (size_t i = 0; i < G2_BROWSER_COUNT; i++) SEC_CHECK(plan[i] == G2AeSkip);
 
-    // Blur suppression starts inactive.
+    // Blur suppression starts inactive, expires after 60 s, and ignores stale flags on a fresh show.
     SEC_CHECK(!gui2_tabs_perm_prompt_active());
+    DesktopPermGuard pg = { 0u, 0u, 0uLL };
+    SEC_CHECK(!desktop_perm_prompt_suppresses(&pg, 0u, 100uLL));
+    SEC_CHECK(desktop_perm_prompt_suppresses(&pg, 1u << 2, 100uLL));
+    SEC_CHECK(desktop_perm_prompt_suppresses(&pg, 1u << 2, 100uLL + DESKTOP_PERM_SUPPRESS_MAX_NS - 1uLL));
+    SEC_CHECK(!desktop_perm_prompt_suppresses(&pg, 1u << 2, 100uLL + DESKTOP_PERM_SUPPRESS_MAX_NS));
+    SEC_CHECK(!desktop_perm_prompt_suppresses(&pg, 1u << 2, 100uLL + 2uLL * DESKTOP_PERM_SUPPRESS_MAX_NS));
+    // A distinct newly raised prompt still gets its own window while the old one stays ignored.
+    SEC_CHECK(desktop_perm_prompt_suppresses(&pg, (1u << 2) | (1u << 4), 200uLL + 2uLL * DESKTOP_PERM_SUPPRESS_MAX_NS));
+    // Fresh show ignores prompts left stuck from an earlier summon; clearing re-arms them.
+    desktop_perm_prompt_reset_on_show(&pg, (1u << 2) | (1u << 4));
+    SEC_CHECK(!desktop_perm_prompt_suppresses(&pg, (1u << 2) | (1u << 4), 300uLL + 2uLL * DESKTOP_PERM_SUPPRESS_MAX_NS));
+    SEC_CHECK(!desktop_perm_prompt_suppresses(&pg, 0u, 400uLL + 2uLL * DESKTOP_PERM_SUPPRESS_MAX_NS));
+    SEC_CHECK(desktop_perm_prompt_suppresses(&pg, 1u << 2, 500uLL + 2uLL * DESKTOP_PERM_SUPPRESS_MAX_NS));
 
     // Media fallbacks address targets by bundle id to match the preflight check.
     SEC_CHECK([media_music_source(@"com.spotify.client") containsString:@"tell application id \"com.spotify.client\""]);

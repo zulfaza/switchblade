@@ -611,12 +611,104 @@ static void test_desktop_icon_localized(void) {
     rm_rf(base);
 }
 
+static void test_desktop_icon_theme_directories(void) {
+    // #1060: resolve icons in any safe subdirectory listed in index.theme Directories=,
+    // preferring >=48px raster over smaller/scalable/symbolic while keeping apps/ intact.
+    static const uint8_t png_sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+    char base[] = "/tmp/sb-itdir-XXXXXX";
+    assert(mkdtemp(base) != NULL);
+
+    char home[512], cfg[512], data[512], empty_dirs[512], theme[512], p[640], out[1024];
+    snprintf(home, sizeof(home), "%s/home", base);
+    snprintf(cfg, sizeof(cfg), "%s/.config/gtk-3.0", home);
+    snprintf(data, sizeof(data), "%s/share", base);
+    snprintf(empty_dirs, sizeof(empty_dirs), "%s/empty", base);
+    snprintf(theme, sizeof(theme), "%s/icons/mate-test", data);
+    assert(os_lin_mkdir_p_0700(cfg) && os_lin_mkdir_p_0700(empty_dirs));
+
+    const char *dirs[] = {
+        "16x16/categories", "48x48/categories", "48x48/apps",
+        "48x48/legacy", "scalable/legacy", "symbolic/categories",
+    };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%s", theme, dirs[i]);
+        assert(os_lin_mkdir_p_0700(p));
+    }
+    snprintf(p, sizeof(p), "%s/outside", base);
+    assert(os_lin_mkdir_p_0700(p));
+
+    snprintf(p, sizeof(p), "%s/settings.ini", cfg);
+    write_file(p, "[Settings]\ngtk-icon-theme-name=mate-test\n");
+
+    // Build a >1 KiB Directories= line (exceeding small fixed fgets buffers) plus unsafe entries.
+    char idx[4096];
+    size_t off = (size_t)snprintf(idx, sizeof(idx),
+        "[Icon Theme]\nName=MateTest\n"
+        "Directories=16x16/categories,../../../outside,/etc,symbolic/categories,scalable/legacy,");
+    for (int i = 0; i < 60; i++) {
+        off += (size_t)snprintf(idx + off, sizeof(idx) - off, "16x16/pad%02d,", i);
+    }
+    off += (size_t)snprintf(idx + off, sizeof(idx) - off,
+        "48x48/categories,48x48/legacy,48x48/apps\n"
+        "[16x16/categories]\nSize=16\nType=Fixed\n"
+        "[48x48/categories]\nSize=48\nType=Fixed\n"
+        "[48x48/legacy]\nSize=48\nType=Fixed\n"
+        "[scalable/legacy]\nSize=128\nType=Scalable\n"
+        "[symbolic/categories]\nSize=16\nType=Scalable\n"
+        "[48x48/apps]\nSize=48\nType=Fixed\n");
+    assert(off < sizeof(idx));
+    snprintf(p, sizeof(p), "%s/index.theme", theme);
+    write_file(p, idx);
+
+    char cat16[640], cat48[640], leg48[640], leg_svg[640], app48[640], esc_png[640], desk[640];
+    snprintf(cat16, sizeof(cat16), "%s/16x16/categories/sb-pref-desktop.png", theme);
+    snprintf(cat48, sizeof(cat48), "%s/48x48/categories/sb-pref-desktop.png", theme);
+    snprintf(leg48, sizeof(leg48), "%s/48x48/legacy/sb-net-cfg.png", theme);
+    snprintf(leg_svg, sizeof(leg_svg), "%s/scalable/legacy/sb-net-cfg.svg", theme);
+    snprintf(app48, sizeof(app48), "%s/48x48/apps/sb-plain-app.png", theme);
+    snprintf(esc_png, sizeof(esc_png), "%s/outside/sb-escape-probe.png", base);
+    write_bytes(cat16, png_sig, sizeof(png_sig));
+    write_bytes(cat48, png_sig, sizeof(png_sig));
+    write_bytes(leg48, png_sig, sizeof(png_sig));
+    write_file(leg_svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    write_bytes(app48, png_sig, sizeof(png_sig));
+    write_bytes(esc_png, png_sig, sizeof(png_sig));
+
+    const char *env_names[4] = { "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS" };
+    char *saved[4];
+    for (int i = 0; i < 4; i++) saved[i] = getenv(env_names[i]) ? strdup(getenv(env_names[i])) : NULL;
+    set_or_unset("HOME", home);
+    set_or_unset("XDG_CONFIG_HOME", NULL);
+    set_or_unset("XDG_DATA_HOME", data);
+    set_or_unset("XDG_DATA_DIRS", empty_dirs);
+
+    snprintf(desk, sizeof(desk), "%s/probe.desktop", base);
+    write_file(desk, "[Desktop Entry]\nType=Application\nName=CC\nExec=/bin/true\nIcon=sb-pref-desktop\n");
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, cat48) == 0);
+
+    write_file(desk, "[Desktop Entry]\nType=Application\nName=Net\nExec=/bin/true\nIcon=sb-net-cfg\n");
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, leg48) == 0);
+
+    write_file(desk, "[Desktop Entry]\nType=Application\nName=App\nExec=/bin/true\nIcon=sb-plain-app\n");
+    assert(gui2_linux_find_desktop_icon(desk, out, sizeof(out)) && strcmp(out, app48) == 0);
+
+    write_file(desk, "[Desktop Entry]\nType=Application\nName=Esc\nExec=/bin/true\nIcon=sb-escape-probe\n");
+    assert(!gui2_linux_find_desktop_icon(desk, out, sizeof(out)));
+
+    for (int i = 0; i < 4; i++) { set_or_unset(env_names[i], saved[i]); free(saved[i]); }
+    rm_rf(base);
+}
+
+#include "icon_linux_test_cases.h"
+
 int main(void) {
     test_sysmon_battery_skips_empty_slot();
     test_desktop_keywords_escaped_semicolon();
     test_desktop_icon_escaped_space();
     test_desktop_tryexec_requires_regular_exec();
     test_desktop_icon_localized();
+    test_desktop_icon_lookup_fixes();
+    test_desktop_icon_theme_directories();
     printf("desktop_meta_linux_test: ok\n");
     return 0;
 }

@@ -236,7 +236,7 @@ test "alarms: missed alarms and reminders summarize once on reload while countdo
     assert back.items[2].run == TimerRun.Done && back.items[2].notified
     assert back.items[3].run == TimerRun.Paused
 
-    let (title, body, toast) = timers_format_missed(back.missed, now + 600, 0)
+    let (title, body, toast) = timers_format_missed_in(back.missed, now + 600, 0, 0, LocaleFormat {})
     assert title == "2 Missed Alerts" && body == "Standup, Call mom" && toast == "Missed 2: Standup, Call mom"
 
     // Re-saving and reloading does not report them as missed a second time.
@@ -245,7 +245,7 @@ test "alarms: missed alarms and reminders summarize once on reload while countdo
 
     // Single missed reminder includes due time.
     let one: Vec<TimerMissed> = [TimerMissed { kind: TimerKind.Reminder, label: "Pay rent", ends_s: now + 120 }]
-    let (t1, b1, m1) = timers_format_missed(one, now + 600, 0)
+    let (t1, b1, m1) = timers_format_missed_in(one, now + 600, 0, 0, LocaleFormat {})
     assert t1 == "Missed Reminder" && b1 == "Pay rent (10:02 AM)" && m1 == "Missed reminder: Pay rent (10:02 AM)"
 
     // Legacy 8-column TSV row decodes as Countdown.
@@ -299,12 +299,12 @@ test "stopwatch and alarms: Root rows, widget strip, keyboard flow, and snapshot
         assert st.live.timers.items.len() == 1 && st.live.timers.items[0].run == TimerRun.Running
 
         // Widget card counts up live for stopwatch and shows due badge for far-away alarm.
-        let sw_w = timer_build_active_widget(st.live.timers.items[0], now, 0)
+        let sw_w = timer_build_active_widget(st.live.timers.items[0], now, 0, LocaleFormat {})
         let (sw_badge, sw_live) = widget_live_badge(sw_w, st.live.timers.items[0].started_s + 75)
         assert sw_live && sw_badge == "01:15"
 
         let _ = TimersState.start_alarm(mut st.live.timers, TimerKind.Alarm, now + 5 * 3600, "Standup", now)
-        let al_w = timer_build_active_widget(st.live.timers.items[1], now, 0)
+        let al_w = timer_build_active_widget(st.live.timers.items[1], now, 0, LocaleFormat {})
         let (_, al_live) = widget_live_badge(al_w, now + 10)
         assert !al_live && al_w.symbol == "clock"
 
@@ -345,5 +345,237 @@ test "the timers command shows each kind and refuses an action that the kind doe
         assert kinds.contains("\"kind\":\"stopwatch\",\"left_seconds\":null") && kinds.contains("\"kind\":\"alarm\"")
         assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"add\",\"seconds\":30,\"timer\":$watch}", 1_000).contains("is a stopwatch")
         assert ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"timers.act\",\"action\":\"reset\",\"timer\":$alarm}", 1_000).contains("has a fixed time")
+    }
+}
+
+priv layer TimerTestNyClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let secs = dt_floor_div(t.ns, 1_000_000_000)
+        let ny = DtZone { name: "New York", std_offset_s: -18000, rule: DtRule.Us }
+        dt_offset_at(ny, secs)
+    }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "reminders: trailing date and time keep both parts in either order" {
+    // Monday 2027-03-15 10:00 UTC
+    let now = sw_test_now()
+    let cases: Vec<(str, str)> = [
+        ("remind me to call mom tomorrow at 5pm", "Tomorrow 5:00 PM · call mom"),
+        ("remind me at 5pm tomorrow to call mom", "Tomorrow 5:00 PM · call mom"),
+        ("remind me to call mom at 5pm tomorrow", "Tomorrow 5:00 PM · call mom"),
+        ("remind me to call mom at 5pm on friday", "Fri Mar 19, 5:00 PM · call mom"),
+        ("remind me to call mom on Apr 5 at 3pm", "Mon Apr 5, 3:00 PM · call mom"),
+        ("remind me to call mom on 2027-04-05 at 3pm", "Mon Apr 5, 3:00 PM · call mom"),
+        ("remind me to call mom next friday at 3pm", "Fri Mar 19, 3:00 PM · call mom"),
+        ("remind me to call mom Apr 5 at 3pm", "Mon Apr 5, 3:00 PM · call mom"),
+        ("remind me to call mom at home at 5pm", "5:00 PM · call mom at home"),
+        ("remind me to call mom at 5pm", "5:00 PM · call mom"),
+        ("remind me to pay rent on friday", "Fri Mar 19, 9:00 AM · pay rent"),
+    ]
+    for (q, want) in cases {
+        if timer_parse_entry_query(q, now, 0) is .Some(e) {
+            assert timer_entry_display_row(e, now, 0).title == want
+        } else {
+            assert false
+        }
+    }
+    // A past trailing date must not fall back to a shorter trailing clock today.
+    assert timer_parse_entry_query("remind me to call mom on 2020-01-01 at 3pm", now, 0) is .None
+}
+
+test "alarms and reminders: bare hours and invalid clocks after a day do not default to 9:00 AM" {
+    let now = sw_test_now()
+    for bad in [
+        "alarm at 6",
+        "alarm 25:00",
+        "alarm tomorrow at 6",
+        "alarm friday at 6",
+        "alarm tomorrow 6",
+        "alarm tomorrow 25:00",
+        "alarm tomorrow at 25:00",
+        "alarm tomorrow 13pm",
+        "alarm tomorrow 13 pm",
+        "remind me tomorrow at 8 to take out trash",
+        "remind me to take out trash tomorrow at 8",
+    ] {
+        assert timer_parse_entry_query(bad, now, 0) is .None
+    }
+    if timer_parse_entry_query("alarm tomorrow at 6am", now, 0) is .Some(e) {
+        assert timer_entry_display_row(e, now, 0).title == "Tomorrow 6:00 AM"
+    } else { assert false }
+    if timer_parse_entry_query("alarm friday", now, 0) is .Some(e) {
+        assert timer_entry_display_row(e, now, 0).title == "Fri Mar 19, 9:00 AM"
+    } else { assert false }
+    if timer_parse_entry_query("alarm friday 9am dentist", now, 0) is .Some(e) {
+        assert e.label == "dentist" && e.ends_s == sw_test_local(2027, 3, 19, 9, 0, 0)
+    } else { assert false }
+    if timer_parse_entry_query("alarm tomorrow 1:1 with bob", now, 0) is .Some(e) {
+        assert e.label == "1:1 with bob" && e.ends_s == sw_test_local(2027, 3, 16, 9, 0, 0)
+    } else { assert false }
+}
+
+test "alarms and reminders: weeks, months, and compound day-plus-hour durations" {
+    // Monday 2027-03-15 10:00 UTC; +3 months is 2027-06-15 (92 days).
+    let now = sw_test_now()
+    let cases: Vec<(str, i64, str)> = [
+        ("remind me in 14 days to renew passport", 14 * DT_DAY_S, "renew passport"),
+        ("remind me in 2 weeks to renew passport", 14 * DT_DAY_S, "renew passport"),
+        ("remind me in 1 week to renew passport", 7 * DT_DAY_S, "renew passport"),
+        ("remind me in 3 months to renew passport", 92 * DT_DAY_S, "renew passport"),
+        ("alarm in 2 weeks", 14 * DT_DAY_S, ""),
+        ("remind me in 1 hour 30 minutes to check the oven", 5400, "check the oven"),
+        ("remind me in 1 day 12 hours to check the dough", DT_DAY_S + 12 * 3600, "check the dough"),
+        ("remind me in 2d 4h to check the dough", 2 * DT_DAY_S + 4 * 3600, "check the dough"),
+        ("remind me in 2d4h30m", 2 * DT_DAY_S + 4 * 3600 + 1800, ""),
+        ("remind me in 1 day, 12 hours to check", DT_DAY_S + 12 * 3600, "check"),
+        ("remind me in 1 week 2 days 3h", 9 * DT_DAY_S + 3 * 3600, ""),
+        ("remind me in 1 day 2 eggs", DT_DAY_S, "2 eggs"),
+        ("remind me in 3 days to water plants", 3 * DT_DAY_S, "water plants"),
+    ]
+    for (q, want_secs, want_lbl) in cases {
+        if timer_parse_entry_query(q, now, 0) is .Some(e) {
+            assert e.secs == want_secs && e.ends_s == now + want_secs && e.label == want_lbl && !e.wall_clock
+        } else {
+            assert false
+        }
+    }
+    for bad in [
+        "timer 2 days laundry",
+        "timer 1 week",
+        "timer 3 months",
+        "remind me in 2 years to wave",
+        "remind me in 13 months to wave",
+        "remind me in 1.5 weeks to wave",
+        "remind me in 0 days to wave",
+        "remind me in 366 days 1 hour to wave",
+        "remind me in 1 day 30 hours to wave",
+    ] {
+        assert timer_parse_entry_query(bad, now, 0) is .None
+    }
+}
+
+test "alarms and reminders: wall-clock alarms stay on the typed hour across DST changes" {
+    let ny = DtZone { name: "New York", std_offset_s: -18000, rule: DtRule.Us }
+    // New York springs forward on Sun 2027-03-14 and falls back on Sun 2027-11-07.
+    let spring_now = days_from_civil(2027, 3, 12) * DT_DAY_S + 17 * 3600
+    let fall_now = days_from_civil(2027, 11, 5) * DT_DAY_S + 16 * 3600
+    provide { TimerTestNyClock } {
+        for (now, q, want_title) in [
+            (spring_now, "alarm saturday 9am", "Tomorrow 9:00 AM"),
+            (spring_now, "alarm monday 9am", "Mon Mar 15, 9:00 AM"),
+            (fall_now, "alarm monday 9am", "Mon Nov 8, 9:00 AM"),
+        ] {
+            let tz_now = dt_offset_at(ny, now)
+            if timer_parse_entry_query_local(q, now, tz_now) is .Some(e) {
+                let rings = timer_format_wall_clock(e.ends_s, dt_offset_at(ny, e.ends_s))
+                assert rings == "9:00 AM"
+                assert timer_entry_display_row(e, now, tz_now).title == want_title
+                assert timer_entry_start_toast(e, now, tz_now, LocaleFormat {}) == "Alarm set for $want_title"
+
+                // Started item and reloaded item both keep showing 9:00 AM before the clock change.
+                let ts = TimersState.new()
+                let _ = TimersState.start_entry(mut ts, e, now)
+                assert timer_item_row_meta(ts.items[0], now, tz_now, LocaleFormat {}) == "Alarm · $want_title"
+                let reloaded = TimersState.decode_tsv(TimersState.encode_tsv(ts), now)
+                timers_sync_due_tz(mut reloaded, now, tz_now)
+                assert timer_item_row_meta(reloaded.items[0], now, tz_now, LocaleFormat {}) == "Alarm · $want_title"
+            } else {
+                assert false
+            }
+            // Root row path honors timer_target_tz_offset_s.
+            let target_tz = timer_query_target_offset_s(q, now, tz_now)
+            let ctx = RootQueryContext { now_s: now, tz_offset_s: tz_now, timer_target_tz_offset_s: target_tz }
+            let rows = build_root_rows_borrowed(
+                CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], [],
+                RateTable.demo(), UsageStore.new(), OverrideStore.new(), q, SearchScope.Root, ctx,
+            )
+            assert rows.len() > 0 && rows[0].title == want_title
+        }
+        // Elapsed durations across DST keep their exact second count.
+        let tz_spring = dt_offset_at(ny, spring_now)
+        if timer_parse_entry_query_local("remind me in 3 days to check", spring_now, tz_spring) is .Some(rel) {
+            assert rel.ends_s == spring_now + 3 * DT_DAY_S
+            assert rel.due_tz_s is .Some(off) && off == -14400
+        } else { assert false }
+        // Synthetic tz_offset_s disagreeing with Clock stays untouched.
+        assert timer_query_target_offset_s("alarm monday 9am", spring_now, 0) is .None
+    }
+}
+
+test "timers and alarms: 24-hour clock and date order follow LocaleFormat" {
+    let now = sw_test_now() // Mon 2027-03-15 10:00 UTC
+    let dmy24 = LocaleFormat { date_order: DateOrder.Dmy, hour24: true }
+    let ctx24 = RootQueryContext { now_s: now, locale: dmy24 }
+    let al_rows = build_root_rows_borrowed(
+        CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], [],
+        RateTable.demo(), UsageStore.new(), OverrideStore.new(), "alarm friday 14:30 standup", SearchScope.Root, ctx24,
+    )
+    assert al_rows.len() > 0 && al_rows[0].title == "Fri 19 Mar, 14:30 · standup"
+
+    let rm_rows = build_root_rows_borrowed(
+        CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], [],
+        RateTable.demo(), UsageStore.new(), OverrideStore.new(), "remind me at 16:00 to stretch", SearchScope.Root, ctx24,
+    )
+    assert rm_rows.len() > 0 && rm_rows[0].title == "16:00 · stretch"
+
+    // 12-hour default remains unchanged.
+    let ctx12 = RootQueryContext { now_s: now }
+    let al12 = build_root_rows_borrowed(
+        CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], [],
+        RateTable.demo(), UsageStore.new(), OverrideStore.new(), "alarm friday 14:30 standup", SearchScope.Root, ctx12,
+    )
+    assert al12.len() > 0 && al12[0].title == "Fri Mar 19, 2:30 PM · standup"
+
+    // Hero, row meta, preview, toast, widget, and missed summary all honor LocaleFormat.
+    let ts = TimersState.new()
+    let _ = TimersState.start(mut ts, 4 * 3600 + 30 * 60, "Roast", now)
+    assert timer_item_hero_sub(ts.items[0], now, 0, dmy24) == "Ends 14:30 · 4h 30m"
+    assert timer_item_row_meta(ts.items[0], now, 0, dmy24) == "Ends 14:30"
+    let _ = TimersState.start_alarm(mut ts, TimerKind.Alarm, sw_test_local(2027, 3, 19, 14, 30, 0), "Standup", now)
+    assert timer_build_active_widget(ts.items[1], now, 0, dmy24).badge == "Fri 14:30"
+    let missed: Vec<TimerMissed> = [TimerMissed { kind: TimerKind.Reminder, label: "Stretch", ends_s: sw_test_local(2027, 3, 15, 16, 0, 0) }]
+    let (_, body24, _) = timers_format_missed_in(missed, sw_test_local(2027, 3, 15, 16, 5, 0), 0, 0, dmy24)
+    assert body24 == "Stretch (16:00)"
+    assert timer_format_wall_clock_in(0, 0, dmy24) == "00:00"
+    assert timer_format_wall_clock_in(16 * 3600 + 43 * 60, 0, dmy24) == "16:43"
+}
+
+test "alarms: multiple items due together are labeled by kind and name" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+
+        let rem = TimersState.new()
+        let _ = TimersState.start_alarm(mut rem, TimerKind.Reminder, 2000, "Pay rent", 1000)
+        let _ = TimersState.start_alarm(mut rem, TimerKind.Reminder, 2000, "Call Sam", 1000)
+        assert timers_tick_and_notify(mut rem, host, RunMode.Synthetic, 2000) == "2 reminders · Pay rent, Call Sam"
+
+        let al = TimersState.new()
+        let _ = TimersState.start_alarm(mut al, TimerKind.Alarm, 2000, "Wake up", 1000)
+        let _ = TimersState.start_alarm(mut al, TimerKind.Alarm, 2000, "Medication", 1000)
+        assert timers_tick_and_notify(mut al, host, RunMode.Synthetic, 2000) == "2 alarms · Wake up, Medication"
+
+        let mix = TimersState.new()
+        let _ = TimersState.start_alarm(mut mix, TimerKind.Alarm, 2000, "Wake up", 1000)
+        let _ = TimersState.start_alarm(mut mix, TimerKind.Reminder, 2000, "Pay rent", 1000)
+        assert timers_tick_and_notify(mut mix, host, RunMode.Synthetic, 2000) == "2 alerts · Wake up, Pay rent"
+
+        let mix_cd = TimersState.new()
+        let _ = TimersState.start(mut mix_cd, 1000, "Tea", 1000)
+        let _ = TimersState.start_alarm(mut mix_cd, TimerKind.Reminder, 2000, "Pay rent", 1000)
+        assert timers_tick_and_notify(mut mix_cd, host, RunMode.Synthetic, 2000) == "2 alerts · Tea, Pay rent"
+
+        let many = TimersState.new()
+        for label in ["A", "B", "C", "D"] {
+            let _ = TimersState.start_alarm(mut many, TimerKind.Reminder, 2000, label, 1000)
+        }
+        assert timers_tick_and_notify(mut many, host, RunMode.Synthetic, 2000) == "4 reminders · A, B, C +1 more"
+
+        let cds = TimersState.new()
+        let _ = TimersState.start(mut cds, 1000, "Tea", 1000)
+        let _ = TimersState.start(mut cds, 1000, "Eggs", 1000)
+        assert timers_tick_and_notify(mut cds, host, RunMode.Synthetic, 2000) == "2 timers finished"
     }
 }

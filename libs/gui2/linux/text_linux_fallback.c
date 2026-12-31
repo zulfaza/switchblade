@@ -2,11 +2,15 @@
 // plus per-codepoint Fontconfig lookup so distros without DejaVu/Noto Symbols never draw tofu.
 #define _POSIX_C_SOURCE 200809L
 #include "gui2_linux.h"
+#include "emoji_linux.h"
 #include <cairo.h>
 #include <fontconfig/fontconfig.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+bool sb_text_has_builtin_symbol(uint32_t cp);
 
 // Read FC_INDEX from a matched Fontconfig pattern (for .ttc collections and variable-font
 // named instances), defaulting to 0 and clamping negative values so FT_New_Face opens a face.
@@ -32,9 +36,7 @@ int8_t sb_text_dyn_fb_intern(char (*paths)[512], int *indices, uint32_t *io_coun
     return (int8_t)n;
 }
 
-bool sb_text_fc_find_for_cp(uint32_t cp, char *out, size_t out_sz, int *out_face_index) {
-    if (out_face_index) *out_face_index = 0;
-    if (!out || out_sz == 0 || cp < 0x20u || cp > 0x10FFFFu) return false;
+static bool fc_find_for_cp_pass(uint32_t cp, bool want_color, char *out, size_t out_sz, int *out_face_index) {
     FcPattern *pat = FcPatternCreate();
     FcCharSet *cs = FcCharSetCreate();
     if (!pat || !cs) {
@@ -44,8 +46,12 @@ bool sb_text_fc_find_for_cp(uint32_t cp, char *out, size_t out_sz, int *out_face
     }
     FcCharSetAddChar(cs, (FcChar32)cp);
     FcPatternAddCharSet(pat, FC_CHARSET, cs);
-    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
-    FcPatternAddBool(pat, FC_COLOR, FcFalse);
+    if (want_color) {
+        FcPatternAddBool(pat, FC_COLOR, FcTrue);
+    } else {
+        FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+        FcPatternAddBool(pat, FC_COLOR, FcFalse);
+    }
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
     FcResult res = FcResultNoMatch;
@@ -54,7 +60,10 @@ bool sb_text_fc_find_for_cp(uint32_t cp, char *out, size_t out_sz, int *out_face
     if (m) {
         FcCharSet *mcs = NULL;
         FcChar8 *file = NULL;
-        if (FcPatternGetCharSet(m, FC_CHARSET, 0, &mcs) == FcResultMatch && mcs &&
+        FcBool is_color = FcFalse;
+        (void)FcPatternGetBool(m, FC_COLOR, 0, &is_color);
+        if ((want_color || !is_color) &&
+            FcPatternGetCharSet(m, FC_CHARSET, 0, &mcs) == FcResultMatch && mcs &&
             FcCharSetHasChar(mcs, (FcChar32)cp) &&
             FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file) {
             snprintf(out, out_sz, "%s", (const char *)file);
@@ -66,6 +75,106 @@ bool sb_text_fc_find_for_cp(uint32_t cp, char *out, size_t out_sz, int *out_face
     FcCharSetDestroy(cs);
     FcPatternDestroy(pat);
     return ok;
+}
+
+bool sb_text_fc_find_for_cp(uint32_t cp, char *out, size_t out_sz, int *out_face_index) {
+    if (out_face_index) *out_face_index = 0;
+    if (!out || out_sz == 0 || cp < 0x20u || cp > 0x10FFFFu) return false;
+    // Prefer scalable monochrome fonts so letters and UI symbols stay crisp and untinted.
+    if (fc_find_for_cp_pass(cp, false, out, out_sz, out_face_index)) return true;
+    // Keep built-in vector keycap symbols ahead of color emoji fonts.
+    if (sb_text_has_builtin_symbol(cp)) return false;
+    // Fall back to color emoji fonts (bitmap CBDT/sbix or scalable COLRv0/COLRv1) rather than tofu.
+    return fc_find_for_cp_pass(cp, true, out, out_sz, out_face_index);
+}
+
+// Rasterize a color-font glyph (bitmap strike or COLRv0/COLRv1) scaled to em_px into a newly
+// allocated R8 coverage buffer for the monochrome glyph atlas. Caller frees *out_r8.
+bool sb_text_raster_color_glyph_r8(
+    FT_Face face, cairo_font_face_t *cf, uint32_t gid, float em_px, float bitmap_scale,
+    uint8_t **out_r8, uint32_t *out_w, uint32_t *out_h, int16_t *out_bx, int16_t *out_by
+) {
+    if (!face || gid == 0u || !out_r8 || !out_w || !out_h || !out_bx || !out_by) return false;
+    *out_r8 = NULL;
+    uint32_t gw = 0u, gh = 0u;
+    int16_t bx = 0, by = 0;
+    bool have_bgra = false;
+    FT_Set_Transform(face, NULL, NULL);
+    if (FT_Load_Glyph(face, (FT_UInt)gid, FT_LOAD_COLOR) == 0 &&
+        FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) == 0) {
+        FT_Bitmap *bm = &face->glyph->bitmap;
+        if (bm->pixel_mode == FT_PIXEL_MODE_BGRA && bm->buffer &&
+            bm->width > 0u && bm->rows > 0u && bm->pitch > 0) {
+            float sc = (bitmap_scale > 0.0f && isfinite(bitmap_scale)) ? bitmap_scale : 1.0f;
+            gw = (uint32_t)fmaxf(1.0f, roundf((float)bm->width * sc));
+            gh = (uint32_t)fmaxf(1.0f, roundf((float)bm->rows * sc));
+            bx = (int16_t)lroundf((float)face->glyph->bitmap_left * sc);
+            by = (int16_t)lroundf((float)face->glyph->bitmap_top * sc);
+            have_bgra = true;
+        }
+    }
+    if (!have_bgra) {
+        if (!cf) return false;
+        uint32_t box = (uint32_t)fmaxf(4.0f, roundf(em_px));
+        gw = box;
+        gh = box;
+        bx = 0;
+        by = (int16_t)lroundf((float)box * 0.82f);
+    }
+    if (gw > 256u || gh > 256u) {
+        float fit = 256.0f / (float)(gw > gh ? gw : gh);
+        gw = (uint32_t)fmaxf(1.0f, roundf((float)gw * fit));
+        gh = (uint32_t)fmaxf(1.0f, roundf((float)gh * fit));
+        bx = (int16_t)lroundf((float)bx * fit);
+        by = (int16_t)lroundf((float)by * fit);
+    }
+    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)gw, (int)gh);
+    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        if (surf) cairo_surface_destroy(surf);
+        return false;
+    }
+    cairo_t *cr = cairo_create(surf);
+    if (!cr || cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+        if (cr) cairo_destroy(cr);
+        cairo_surface_destroy(surf);
+        return false;
+    }
+    bool drawn = false;
+    if (have_bgra) {
+        FT_Bitmap *bm = &face->glyph->bitmap;
+        cairo_surface_t *src = cairo_image_surface_create_for_data(
+            bm->buffer, CAIRO_FORMAT_ARGB32, (int)bm->width, (int)bm->rows, bm->pitch
+        );
+        if (src && cairo_surface_status(src) == CAIRO_STATUS_SUCCESS) {
+            cairo_scale(cr, (double)gw / (double)bm->width, (double)gh / (double)bm->rows);
+            cairo_set_source_surface(cr, src, 0, 0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
+            cairo_paint(cr);
+            drawn = cairo_status(cr) == CAIRO_STATUS_SUCCESS;
+        }
+        if (src) cairo_surface_destroy(src);
+    } else {
+        drawn = sb_emoji_draw_cairo_glyph(cf, cr, surf, gid, gw, gh, 0.95);
+    }
+    cairo_destroy(cr);
+    cairo_surface_flush(surf);
+    uint8_t *r8 = NULL;
+    if (drawn && cairo_surface_status(surf) == CAIRO_STATUS_SUCCESS) {
+        const uint8_t *data = cairo_image_surface_get_data(surf);
+        int stride = cairo_image_surface_get_stride(surf);
+        if (data && stride >= (int)(gw * 4u)) {
+            r8 = (uint8_t *)malloc((size_t)gw * gh);
+            if (r8) sb_emoji_bgra_to_r8(data, stride, gw, gh, r8, gw);
+        }
+    }
+    cairo_surface_destroy(surf);
+    if (!r8) return false;
+    *out_r8 = r8;
+    *out_w = gw;
+    *out_h = gh;
+    *out_bx = bx;
+    *out_by = by;
+    return true;
 }
 
 bool sb_text_has_builtin_symbol(uint32_t cp) {

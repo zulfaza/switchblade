@@ -10,8 +10,9 @@
 #include <stdio.h>
 #include "gui2_linux.h"
 
-#define NOTIFY_TITLE_CAP 128u
-#define NOTIFY_BODY_CAP  544u
+#define NOTIFY_TITLE_CAP    128u
+#define NOTIFY_BODY_CAP     544u
+#define NOTIFY_BODY_ESC_CAP (NOTIFY_BODY_CAP * 5u)
 
 typedef enum {
     NOTIFY_BACKEND_NONE   = 0,
@@ -39,6 +40,31 @@ static void notify_sanitize(const uint8_t *src, uint64_t len, char *dst, size_t 
         dst[i] = (c < 0x20u || c == 0x7Fu) ? ' ' : (char)c;
     }
     dst[n] = '\0';
+}
+
+/// Escape XML/Pango markup metacharacters in a notification body so daemons implementing
+/// freedesktop `body-markup` (dunst, GNOME, KDE, mako) render `&`, `<`, and `>` literally.
+/// Summary/title stays plain text per the Desktop Notifications Specification.
+static void notify_escape_markup(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    size_t o = 0u;
+    if (src) {
+        for (size_t i = 0u; src[i] != '\0'; i++) {
+            const char *rep = NULL;
+            size_t rlen = 0u;
+            if (src[i] == '&')      { rep = "&amp;"; rlen = 5u; }
+            else if (src[i] == '<') { rep = "&lt;";  rlen = 4u; }
+            else if (src[i] == '>') { rep = "&gt;";  rlen = 4u; }
+            if (rep) {
+                if (o + rlen >= cap) break;
+                for (size_t k = 0u; k < rlen; k++) dst[o++] = rep[k];
+            } else {
+                if (o + 1u >= cap) break;
+                dst[o++] = src[i];
+            }
+        }
+    }
+    dst[o] = '\0';
 }
 
 /// Quote a sanitized UTF-8 string as a GVariant double-quoted string literal so `gdbus call`
@@ -74,9 +100,11 @@ uint64_t switchblade_mac_notify_ask(uint64_t host) {
 uint64_t switchblade_mac_notify(uint64_t host, const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len) {
     if (gui2_linux_shell_is_headless(host) || !title || title_len == 0u || title_len > 96u || body_len > 512u) return 0u;
     char title_buf[NOTIFY_TITLE_CAP];
-    char body_buf[NOTIFY_BODY_CAP];
+    char body_raw[NOTIFY_BODY_CAP];
+    char body_buf[NOTIFY_BODY_ESC_CAP];
     notify_sanitize(title, title_len, title_buf, sizeof(title_buf));
-    notify_sanitize(body, body_len, body_buf, sizeof(body_buf));
+    notify_sanitize(body, body_len, body_raw, sizeof(body_raw));
+    notify_escape_markup(body_raw, body_buf, sizeof(body_buf));
     if (title_buf[0] == '\0') return 0u;
 
     NotifyBackend be = notify_pick_backend();
@@ -121,7 +149,7 @@ uint64_t switchblade_mac_notify(uint64_t host, const uint8_t *title, uint64_t ti
     }
     if (be == NOTIFY_BACKEND_GDBUS) {
         char q_title[NOTIFY_TITLE_CAP * 2u + 4u];
-        char q_body[NOTIFY_BODY_CAP * 2u + 4u];
+        char q_body[NOTIFY_BODY_ESC_CAP * 2u + 4u];
         if (!notify_gvariant_quote(title_buf, q_title, sizeof(q_title)) ||
             !notify_gvariant_quote(body_buf, q_body, sizeof(q_body))) {
             return 0u;

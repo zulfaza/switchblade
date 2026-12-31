@@ -267,6 +267,218 @@ static void test_cloexec_and_stop_unlink_order(const char *dir) {
     assert(unlink(sock_path) == 0);
 }
 
+typedef struct {
+    const char *data;
+    size_t len;
+    size_t pos;
+    size_t step;
+    bool inject_eintr;
+} FakeRecv;
+
+static ptrdiff_t fake_recv_cb(void *ctx, char *buf, size_t len) {
+    FakeRecv *f = (FakeRecv *)ctx;
+    if (f->inject_eintr) { f->inject_eintr = false; return -2; }
+    if (f->pos >= f->len) return 0;
+    size_t take = f->len - f->pos;
+    if (take > len) take = len;
+    if (f->step > 0 && take > f->step) take = f->step;
+    memcpy(buf, f->data + f->pos, take);
+    f->pos += take;
+    return (ptrdiff_t)take;
+}
+
+static void test_ctl_framing_unit(void) {
+    SbCtlReadStatus st = SB_CTL_READ_EOF_OR_ERR;
+    size_t out_len = 0;
+
+    // Immediate EOF allocates nothing and reports EOF.
+    FakeRecv empty = { "", 0, 0, 0, false };
+    assert(sb_ctl_read_line_alloc(fake_recv_cb, &empty, 16, &out_len, &st) == NULL);
+    assert(st == SB_CTL_READ_EOF_OR_ERR && out_len == 0);
+
+    // Exact max_len with CRLF and an EINTR retry succeeds.
+    FakeRecv exact = { "{\"a\":\"1234\"}\r\n", 14, 0, 3, true };
+    char *got = sb_ctl_read_line_alloc(fake_recv_cb, &exact, 12, &out_len, &st);
+    assert(got != NULL && st == SB_CTL_READ_OK && out_len == 12);
+    assert(strcmp(got, "{\"a\":\"1234\"}") == 0);
+    free(got);
+
+    // One byte past max_len reports TOO_LARGE.
+    FakeRecv over = { "{\"a\":\"12345\"}\n", 14, 0, 0, false };
+    assert(sb_ctl_read_line_alloc(fake_recv_cb, &over, 12, &out_len, &st) == NULL);
+    assert(st == SB_CTL_READ_TOO_LARGE);
+
+    // Truncated EOF without closing brace fails instead of returning partial JSON.
+    FakeRecv trunc = { "{\"ok\":true,\"d\":\"ab", 18, 0, 0, false };
+    char small[32];
+    assert(sb_ctl_read_line_into(fake_recv_cb, &trunc, small, sizeof(small), &st) == 0);
+    assert(st == SB_CTL_READ_EOF_OR_ERR && small[0] == '\0');
+
+    // Fixed-buffer overflow sets TOO_LARGE and never returns a truncated prefix.
+    FakeRecv big = { "{\"ok\":true,\"d\":\"abcdef\"}\n", 25, 0, 5, false };
+    assert(sb_ctl_read_line_into(fake_recv_cb, &big, small, 16, &st) == 0);
+    assert(st == SB_CTL_READ_TOO_LARGE && small[0] == '\0');
+
+    // OS deep-link queue keeps its 64 KiB bound.
+    char *huge_url = (char *)malloc(SB_CTL_MAX_URL_REQ);
+    assert(huge_url != NULL);
+    memset(huge_url, 'u', SB_CTL_MAX_URL_REQ);
+    assert(!switchblade_ctl_enqueue_url(huge_url, SB_CTL_MAX_URL_REQ));
+    free(huge_url);
+}
+
+typedef struct {
+    const char *sock;
+    const uint8_t *req;
+    size_t req_len;
+    uint8_t *out;
+    size_t out_cap;
+    uint64_t ret;
+} CtlCallJob;
+
+static void *ctl_call_worker(void *arg) {
+    CtlCallJob *j = (CtlCallJob *)arg;
+    j->ret = switchblade_mac_ctl_call(
+        (const uint8_t *)j->sock, strlen(j->sock),
+        j->req, (uint64_t)j->req_len, j->out, (uint64_t)j->out_cap);
+    return NULL;
+}
+
+static uint64_t wait_take_growing(uint8_t **out_buf, size_t *out_len, bool *saw_grow) {
+    uint8_t probe[4096];
+    *saw_grow = false;
+    for (int i = 0; i < 400; i++) {
+        uint64_t n = switchblade_mac_ctl_take(1, probe, sizeof(probe));
+        if (n == 0) { sleep_ms(5); continue; }
+        uint8_t *buf = NULL;
+        uint64_t got = 0;
+        if (n <= sizeof(probe)) {
+            buf = (uint8_t *)malloc((size_t)n + 1u);
+            assert(buf != NULL);
+            memcpy(buf, probe, (size_t)n);
+            buf[n] = '\0';
+            got = n;
+        } else {
+            *saw_grow = true;
+            buf = (uint8_t *)malloc((size_t)n);
+            assert(buf != NULL);
+            got = switchblade_mac_ctl_take(1, buf, n);
+            assert(got > 0 && got < n);
+        }
+        char *tab = memchr(buf, '\t', (size_t)got);
+        assert(tab != NULL);
+        uint64_t id = strtoull((const char *)buf, NULL, 10);
+        *out_buf = buf;
+        *out_len = (size_t)got;
+        return id;
+    }
+    return 0;
+}
+
+static char *make_json_payload(const char *prefix, size_t total_len) {
+    size_t plen = strlen(prefix);
+    assert(total_len > plen + 2u);
+    char *s = (char *)malloc(total_len + 1u);
+    assert(s != NULL);
+    memcpy(s, prefix, plen);
+    memset(s + plen, 'x', total_len - plen - 2u);
+    s[total_len - 2u] = '"';
+    s[total_len - 1u] = '}';
+    s[total_len] = '\0';
+    return s;
+}
+
+static void test_ctl_large_and_oversize(const char *dir) {
+    char sock_path[256];
+    snprintf(sock_path, sizeof(sock_path), "%s/size.sock", dir);
+
+    // Missing socket still returns 0 even for an oversized request.
+    size_t over_req_len = (size_t)SB_CTL_MAX_REQ + 1u;
+    char *over_req = make_json_payload("{\"op\":\"x\",\"v\":\"", over_req_len);
+    uint8_t err_out[256];
+    assert(switchblade_mac_ctl_call((const uint8_t *)sock_path, strlen(sock_path),
+        (const uint8_t *)over_req, over_req_len, err_out, sizeof(err_out)) == 0u);
+
+    assert(switchblade_mac_ctl_start(1, (const uint8_t *)sock_path, strlen(sock_path)) == 1);
+
+    // 1. Request > 64 KiB (70 KB) and response > 256 KiB (350 KB) round-trip intact (#1388, #1389).
+    const size_t req_len = 70000u;
+    const size_t resp_len = 350000u;
+    char *req = make_json_payload("{\"op\":\"snippets.add\",\"content\":\"", req_len);
+    char *resp = make_json_payload("{\"ok\":true,\"data\":\"", resp_len);
+    size_t out_cap = (size_t)SB_CTL_MAX_RESP + 1u;
+    uint8_t *out = (uint8_t *)malloc(out_cap);
+    assert(out != NULL);
+
+    CtlCallJob job = { sock_path, (const uint8_t *)req, req_len, out, out_cap, 0 };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, ctl_call_worker, &job) == 0);
+    uint8_t *taken = NULL;
+    size_t taken_len = 0;
+    bool saw_grow = false;
+    uint64_t id = wait_take_growing(&taken, &taken_len, &saw_grow);
+    assert(id > 0 && saw_grow);
+    char *tab = memchr(taken, '\t', taken_len);
+    size_t body_len = taken_len - (size_t)(tab + 1 - (char *)taken);
+    assert(body_len == req_len && memcmp(tab + 1, req, req_len) == 0);
+    free(taken);
+    assert(switchblade_mac_ctl_reply(1, id, (const uint8_t *)resp, resp_len) == 1);
+    assert(pthread_join(th, NULL) == 0);
+    assert(job.ret == resp_len && memcmp(out, resp, resp_len) == 0);
+    free(req);
+    free(resp);
+
+    // 2. Response > SB_CTL_MAX_RESP returns a JSON error instead of truncated JSON.
+    const char *ping = "{\"op\":\"status\"}";
+    size_t over_resp_len = (size_t)SB_CTL_MAX_RESP + 1u;
+    char *over_resp = make_json_payload("{\"ok\":true,\"data\":\"", over_resp_len);
+    job = (CtlCallJob){ sock_path, (const uint8_t *)ping, strlen(ping), out, out_cap, 0 };
+    assert(pthread_create(&th, NULL, ctl_call_worker, &job) == 0);
+    id = wait_take_growing(&taken, &taken_len, &saw_grow);
+    assert(id > 0 && !saw_grow);
+    free(taken);
+    assert(switchblade_mac_ctl_reply(1, id, (const uint8_t *)over_resp, over_resp_len) == 1);
+    assert(pthread_join(th, NULL) == 0);
+    assert(job.ret == sizeof(SB_CTL_ERR_RESP_TOO_LARGE) - 1u);
+    assert(memcmp(out, SB_CTL_ERR_RESP_TOO_LARGE, job.ret) == 0);
+    free(over_resp);
+
+    // 3. Client buffer smaller than server reply returns JSON error, not truncated JSON or 0.
+    char *mid_resp = make_json_payload("{\"ok\":true,\"data\":\"", 1024u);
+    job = (CtlCallJob){ sock_path, (const uint8_t *)ping, strlen(ping), err_out, sizeof(err_out), 0 };
+    assert(pthread_create(&th, NULL, ctl_call_worker, &job) == 0);
+    id = wait_take_growing(&taken, &taken_len, &saw_grow);
+    assert(id > 0);
+    free(taken);
+    assert(switchblade_mac_ctl_reply(1, id, (const uint8_t *)mid_resp, 1024u) == 1);
+    assert(pthread_join(th, NULL) == 0);
+    assert(job.ret == sizeof(SB_CTL_ERR_RESP_TOO_LARGE) - 1u);
+    assert(memcmp(err_out, SB_CTL_ERR_RESP_TOO_LARGE, job.ret) == 0);
+    free(mid_resp);
+
+    // 4. Client request > SB_CTL_MAX_REQ against a live server returns JSON error (not 0).
+    uint64_t r = switchblade_mac_ctl_call((const uint8_t *)sock_path, strlen(sock_path),
+        (const uint8_t *)over_req, over_req_len, err_out, sizeof(err_out));
+    assert(r == sizeof(SB_CTL_ERR_REQ_TOO_LARGE) - 1u);
+    assert(memcmp(err_out, SB_CTL_ERR_REQ_TOO_LARGE, r) == 0);
+
+    // 5. Raw socket client sending > SB_CTL_MAX_REQ gets SB_CTL_ERR_REQ_TOO_LARGE_NL.
+    int raw_fd = connect_unix(sock_path);
+    assert(raw_fd >= 0);
+    int one = 1;
+    setsockopt(raw_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    (void)ctl_write_all(raw_fd, over_req, over_req_len);
+    (void)ctl_write_all(raw_fd, "\n", 1);
+    SbCtlReadStatus rst = SB_CTL_READ_EOF_OR_ERR;
+    size_t rn = sb_ctl_read_line_into(ctl_recv_cb, &raw_fd, (char *)err_out, sizeof(err_out), &rst);
+    close(raw_fd);
+    assert(rst == SB_CTL_READ_OK && rn == sizeof(SB_CTL_ERR_REQ_TOO_LARGE) - 1u);
+    assert(memcmp(err_out, SB_CTL_ERR_REQ_TOO_LARGE, rn) == 0);
+
+    free(over_req);
+    free(out);
+    assert(switchblade_mac_ctl_stop(1) == 1);
+}
 int main(int argc, char **argv) {
     if (argc == 5 && strcmp(argv[1], "--old-instance") == 0) {
         return run_old_instance_child(argv[2], argv[3], argv[4]);
@@ -276,6 +488,8 @@ int main(int argc, char **argv) {
         char *dir = mkdtemp(tmpl);
         assert(dir != NULL);
 
+        test_ctl_framing_unit();
+        test_ctl_large_and_oversize(dir);
         test_cloexec_and_stop_unlink_order(dir);
         run_relaunch_handoff_case(argv[0], dir, "ctl-setsid-only");
         run_relaunch_handoff_case(argv[0], dir, "raw-cloexec-default");

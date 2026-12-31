@@ -178,6 +178,78 @@ test "config reset --all turns online GIF search off and keeps the keys, live an
     } }
 }
 
+test "ctl config set/reset keeps gif.tsv comments and reset --all turns gif.provider off (#1024, #1038)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_gif_cfg_rst")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/fixture", tmp)
+            let gif_path = host_config_path(home, GIF_CONFIG_FILE)
+            let rst_all = ctl_req_json("config.reset", CtlConfigResetArgs { all: true })
+
+            // Missing gif.tsv stays absent across offline reset --all.
+            let r_empty = ctl_dispatch_offline(home, rst_all)
+            assert ctl_response_is_ok(r_empty) && !r_empty.contains("\"gif.provider\"")
+            assert !(std.sys.Fs.exists(gif_path) ?? true)
+
+            // Offline set preserves comments, blank lines, and unknown keys.
+            let initial = "# work laptop uses the team folder\n#library\t~/code/team-gifs\n\nlibrary\t~/Pictures/gifs\nmax_kb\t1024\nklipy_key\t$GIF_TEST_KEY\ngiphy_key\t$GIF_TEST_KEY_2\nextra\t1\n"
+            assert host_write_private_config(home, GIF_CONFIG_FILE, initial)
+            let r_set = ctl_dispatch_offline(home, cfg_test_set_req("gif.provider", "\"klipy\""))
+            assert ctl_response_is_ok(r_set)
+            assert std.sys.Fs.read_text(gif_path)? == "${initial}provider\tklipy\n"
+
+            // Offline reset --all resets gif.provider and overrides, keeping API keys and comments.
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("window_gaps", "8")))
+            let r_off = ctl_dispatch_offline(home, rst_all)
+            assert ctl_response_is_ok(r_off) && json_bool(cfg_test_data(r_off), "changed", false)
+            assert r_off.contains("\"window_gaps\"") && r_off.contains("\"gif.provider\"")
+            assert std.sys.Fs.read_text(gif_path)? == initial
+            assert json_str(cfg_test_data(ctl_dispatch_offline(home, cfg_test_get_req("gif.provider"))), "value") == "off"
+            assert json_str(cfg_test_data(ctl_dispatch_offline(home, cfg_test_get_req("gif.klipy_key"))), "value") == "set"
+            assert json_str(cfg_test_data(ctl_dispatch_offline(home, cfg_test_get_req("gif.giphy_key"))), "value") == "set"
+            assert json_u64(cfg_test_data(ctl_dispatch_offline(home, cfg_test_get_req("window_gaps"))), "value", 99) == 0
+
+            // Live set preserves comments, and live reset --all resets gif.provider while keeping keys.
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Gif, false)
+            st.home = home.clone()
+            let r_live_set = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("gif.provider", "\"giphy\""), 10)
+            assert ctl_response_is_ok(r_live_set) && st.live.gif.config.provider is GifProvider.Giphy
+            assert std.sys.Fs.read_text(gif_path)? == "${initial}provider\tgiphy\n"
+            let r_live_rst = ctl_dispatch_live(mut st, mut vs, host, rst_all, 20)
+            assert ctl_response_is_ok(r_live_rst) && json_bool(cfg_test_data(r_live_rst), "changed", false)
+            assert r_live_rst.contains("\"gif.provider\"")
+            assert st.live.gif.config.provider is GifProvider.Off
+            assert st.live.gif.config.klipy_key == GIF_TEST_KEY && st.live.gif.config.giphy_key == GIF_TEST_KEY_2
+            assert std.sys.Fs.read_text(gif_path)? == initial
+
+            // Demo reset --all resets in-memory gif.provider without touching disk.
+            let demo = test_launcher(ViewMode.Gif, true)
+            assert ctl_response_is_ok(ctl_dispatch_live(mut demo, mut vs, host, cfg_test_set_req("gif.klipy_key", "\"$GIF_TEST_KEY\""), 30))
+            assert ctl_response_is_ok(ctl_dispatch_live(mut demo, mut vs, host, cfg_test_set_req("gif.provider", "\"klipy\""), 40))
+            let r_demo = ctl_dispatch_live(mut demo, mut vs, host, rst_all, 50)
+            assert ctl_response_is_ok(r_demo) && r_demo.contains("\"gif.provider\"")
+            assert demo.live.gif.config.provider is GifProvider.Off && demo.live.gif.config.klipy_key == GIF_TEST_KEY
+
+            // Unreadable gif.tsv fails closed for both offline and live reset --all.
+            let ov_keep = "# switchblade-overrides v2\nZ\tlarge\n"
+            assert host_write_config_text(home, "overrides.tsv", ov_keep)
+            st.overrides = OverrideStore.decode_tsv(ov_keep)
+            let bad_utf8: Vec<u8> = [0xff, 0xfe, 0xfd]
+            std.sys.Fs.write(gif_path, bad_utf8)?
+            let r_bad_off = ctl_dispatch_offline(home, rst_all)
+            assert !ctl_response_is_ok(r_bad_off) && r_bad_off.contains("Could not read gif config")
+            assert std.sys.Fs.read_text(host_config_path(home, "overrides.tsv"))? == ov_keep
+            let r_bad_live = ctl_dispatch_live(mut st, mut vs, host, rst_all, 60)
+            assert !ctl_response_is_ok(r_bad_live) && r_bad_live.contains("Could not read gif config")
+            assert st.overrides.ui_scale == "large"
+            assert (std.sys.Fs.read(gif_path) ?? []) == bad_utf8
+        }
+    }
+}
+
 test "GIF disk cache validates magic bytes, uses safe hex keys, sets 0700/0600, and evicts LRU" {
     provide { std.sys.Host } {
         let tmp = "${std.sys.temp_dir()}/sb-gif-cache-${std.sys.Process.pid()}"
@@ -345,7 +417,7 @@ test "online GIF zero-network default, debounce, stale-seq cancel, filters, and 
 }
 
 test "online GIF download-then-copy, cancel on Esc, Copy Link, and Save to Library" {
-    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, switchblade_host.DesktopHost, Store.Live } {
         let tmp = "${std.sys.temp_dir()}/sb-gif-act-${std.sys.Process.pid()}"
         let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
         defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
@@ -423,5 +495,254 @@ test "online GIF download-then-copy, cancel on Esc, Copy Link, and Save to Libra
         let idx_txt = std.sys.Fs.read_text("$lib/$GIF_INDEX_FILE")?
         assert idx_txt.contains("gifs/ship-it.gif\t") && idx_txt.contains("https://giphy.com/gifs/ship-it-abc123")
         assert st.live.gif.items.len() == 1
+    } }
+}
+
+test "online GIF search retries after a failed load on re-enter or filter switch, not after success" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-retry-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        std.sys.Fs.make_dir_all(host_config_path(home, "gifs"))?
+        std.sys.Fs.write(host_config_path(home, GIF_CONFIG_FILE), std.bytes.of_str("provider\tklipy\nklipy_key\t$GIF_TEST_KEY\n"))?
+
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.home = home.clone()
+        st.rt.user_home = tmp.clone()
+        st.visible = true
+
+        app_enter_mode(mut st, mut vs, host, ViewMode.Gif)
+        app_gif_tick(mut st)
+        app_gif_set_filter(mut st, host, GifFilter.Online)
+        app_gif_online_tick(mut st, host, 1_000_000_000)
+        assert HttpSimControl.requests().len() == 1
+        HttpSimControl.push_event(sim_http_err(HttpSimControl.requests()[0].req_id, "offline"), false)
+        app_http_on_ready(mut st, mut vs, host, 2_000_000_000)
+        assert gif_empty_state(st.live.gif).headline == "Online search failed"
+
+        // Staying on the failed tab does not hammer the provider on the next tick.
+        app_gif_online_tick(mut st, host, 3_000_000_000)
+        assert HttpSimControl.requests().len() == 1
+
+        // Switching to Library and back to Online retries instead of caching an empty result.
+        app_gif_set_filter(mut st, host, GifFilter.Library)
+        app_gif_online_tick(mut st, host, 4_000_000_000)
+        app_gif_set_filter(mut st, host, GifFilter.Online)
+        app_gif_online_tick(mut st, host, 5_000_000_000)
+        assert HttpSimControl.requests().len() == 2
+        HttpSimControl.push_event(sim_http_err(HttpSimControl.requests()[1].req_id, "offline"), false)
+        app_http_on_ready(mut st, mut vs, host, 6_000_000_000)
+        assert gif_empty_state(st.live.gif).headline == "Online search failed"
+
+        // Leaving GIFs and reopening retries the failed load.
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        app_enter_mode(mut st, mut vs, host, ViewMode.Gif)
+        app_gif_tick(mut st)
+        app_gif_online_tick(mut st, host, 600_000_000_000)
+        assert st.live.gif.filter is GifFilter.Online
+        assert HttpSimControl.requests().len() == 3
+
+        // A successful load stays cached across leave and re-enter.
+        HttpSimControl.push_event(sim_http_resp(HttpSimControl.requests()[2].req_id, 200, "{\"result\":true,\"data\":{\"data\":[]}}", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 601_000_000_000)
+        assert gif_empty_state(st.live.gif).headline == "No matching GIFs"
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        app_enter_mode(mut st, mut vs, host, ViewMode.Gif)
+        app_gif_tick(mut st)
+        app_gif_online_tick(mut st, host, 602_000_000_000)
+        assert HttpSimControl.requests().len() == 3
+    } }
+}
+
+test "online GIF search clears stale debounce and in-flight request when typing is undone" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-undo-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        std.sys.Fs.make_dir_all(host_config_path(home, "gifs"))?
+        std.sys.Fs.write(host_config_path(home, GIF_CONFIG_FILE), std.bytes.of_str("provider\tklipy\nklipy_key\t$GIF_TEST_KEY\n"))?
+
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Gif, false)
+        st.home = home.clone()
+        st.rt.user_home = tmp.clone()
+        st.visible = true
+        app_gif_tick(mut st)
+        let ms: u64 = 1_000_000
+
+        st.query = "zzz"
+        app_gif_set_filter(mut st, host, GifFilter.Online)
+        app_gif_on_query(mut st, host)
+        app_gif_online_tick(mut st, host, 1000 * ms)
+        app_gif_online_tick(mut st, host, 1000 * ms + GIF_ONLINE_DEBOUNCE_NS)
+        assert HttpSimControl.requests().len() == 1
+        HttpSimControl.push_event(sim_http_resp(HttpSimControl.requests()[0].req_id, 200, "{\"result\":true,\"data\":{\"data\":[]}}", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 1500 * ms)
+        assert gif_empty_state(st.live.gif).headline == "No matching GIFs"
+
+        // Type an extra letter and delete it before the debounce fires.
+        st.query = "zzzz"
+        app_gif_on_query(mut st, host)
+        app_gif_online_tick(mut st, host, 2000 * ms)
+        assert st.live.gif.online.due_ns > 0
+        st.query = "zzz"
+        app_gif_on_query(mut st, host)
+        st.dirty = false
+        app_gif_online_tick(mut st, host, 2100 * ms)
+        assert st.live.gif.online.due_ns == 0 && st.dirty
+        app_gif_online_tick(mut st, host, 60_000 * ms)
+        assert gif_empty_state(st.live.gif).headline == "No matching GIFs"
+        assert gif_anim_wait_ms(st, 60_000, 60_000 * ms) == 60_000
+        assert HttpSimControl.requests().len() == 1
+
+        // Type an extra letter, let its request start, then delete back to the cached query.
+        st.query = "zzzz"
+        app_gif_on_query(mut st, host)
+        app_gif_online_tick(mut st, host, 61_000 * ms)
+        app_gif_online_tick(mut st, host, 61_000 * ms + GIF_ONLINE_DEBOUNCE_NS)
+        assert HttpSimControl.requests().len() == 2
+        let stale_id = HttpSimControl.requests()[1].req_id
+        st.query = "zzz"
+        app_gif_on_query(mut st, host)
+        app_gif_online_tick(mut st, host, 62_000 * ms)
+        assert sim_http_has_id(HttpSimControl.cancelled_ids(), stale_id)
+        assert !st.live.gif.online.loading && st.live.gif.online.due_ns == 0
+        assert gif_empty_state(st.live.gif).headline == "No matching GIFs"
+        assert gif_anim_wait_ms(st, 60_000, 62_000 * ms) == 60_000
+    } }
+}
+
+test "online GIF previews that failed retry on re-enter, filter switch, and show, not on the same page" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-prev-retry-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        std.sys.Fs.make_dir_all(host_config_path(home, "gifs"))?
+        std.sys.Fs.write(host_config_path(home, GIF_CONFIG_FILE), std.bytes.of_str("provider\tklipy\nklipy_key\t$GIF_TEST_KEY\n"))?
+
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.home = home.clone()
+        st.rt.user_home = tmp.clone()
+        st.visible = true
+
+        app_enter_mode(mut st, mut vs, host, ViewMode.Gif)
+        app_gif_tick(mut st)
+        app_gif_set_filter(mut st, host, GifFilter.Online)
+        app_gif_online_tick(mut st, host, 1_000_000_000)
+        assert HttpSimControl.requests().len() == 1
+        HttpSimControl.push_event(sim_http_resp(HttpSimControl.requests()[0].req_id, 200, gif_test_klipy_json(), 0), false)
+        app_http_on_ready(mut st, mut vs, host, 2_000_000_000)
+        let first_sent = HttpSimControl.requests().len()
+        assert first_sent > 1
+        for i in 1..first_sent {
+            HttpSimControl.push_event(sim_http_err(HttpSimControl.requests()[i].req_id, "network_error"), false)
+        }
+        app_http_on_ready(mut st, mut vs, host, 3_000_000_000)
+        assert st.live.gif.online.items[0].preview_failed
+
+        // Staying on the page must not keep re-requesting failed previews.
+        app_gif_online_tick(mut st, host, 4_000_000_000)
+        assert HttpSimControl.requests().len() == first_sent
+
+        // Re-entering GIFs retries failed previews without repeating the cached search.
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        app_enter_mode(mut st, mut vs, host, ViewMode.Gif)
+        app_gif_tick(mut st)
+        app_gif_online_tick(mut st, host, 600_000_000_000)
+        let after_reenter = HttpSimControl.requests().len()
+        assert after_reenter > first_sent
+        assert !st.live.gif.online.items[0].preview_failed
+        for i in first_sent..after_reenter {
+            HttpSimControl.push_event(sim_http_err(HttpSimControl.requests()[i].req_id, "network_error"), false)
+        }
+        app_http_on_ready(mut st, mut vs, host, 601_000_000_000)
+        assert st.live.gif.online.items[0].preview_failed
+
+        // Switching filter away and back retries failed previews even without a tick in between.
+        app_gif_set_filter(mut st, host, GifFilter.Library)
+        app_gif_set_filter(mut st, host, GifFilter.Online)
+        app_gif_online_tick(mut st, host, 610_000_000_000)
+        let after_filter = HttpSimControl.requests().len()
+        assert after_filter > after_reenter
+        for i in after_reenter..after_filter {
+            HttpSimControl.push_event(sim_http_err(HttpSimControl.requests()[i].req_id, "network_error"), false)
+        }
+        app_http_on_ready(mut st, mut vs, host, 611_000_000_000)
+        assert st.live.gif.online.items[0].preview_failed
+
+        // Hiding and showing the panel also retries failed previews.
+        app_hide(mut st, host)
+        st.visible = true
+        app_gif_online_tick(mut st, host, 620_000_000_000)
+        assert HttpSimControl.requests().len() > after_filter
+    } }
+}
+
+test "clicking Cancel in the GIF footer cancels the active download instead of restarting it" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-cancel-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        std.sys.Fs.make_dir_all("${host_config_path(home, "gifs")}/gifs")?
+
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Gif, false)
+        st.home = home.clone()
+        st.rt.user_home = tmp.clone()
+        st.visible = true
+        app_gif_tick(mut st)
+        st.live.gif.config.provider = GifProvider.Giphy
+        st.live.gif.config.giphy_key = GIF_TEST_KEY
+        st.query = "ship"
+        st.live.gif.online.last_query = "ship"
+        st.live.gif.online.has_fetched = true
+        st.live.gif.online.fetched_provider = GifProvider.Giphy
+        st.live.gif.online.fetched_query = "ship"
+        st.live.gif.online.items = [GifItem {
+            path: "",
+            name: "Ship It",
+            tags: "",
+            source: "https://giphy.com/gifs/ship-it-abc123",
+            hay: "ship it",
+            width: 200,
+            height: 150,
+            provider: GifProvider.Giphy,
+            remote_id: "abc123",
+            preview_url: "https://media1.giphy.com/media/abc123/200w.gif",
+            full_url: "https://media1.giphy.com/media/abc123/giphy-downsized.gif",
+            page_url: "https://giphy.com/gifs/ship-it-abc123",
+        }]
+        app_gif_rebuild_hits(mut st.live.gif, st.query)
+
+        for click in [false, true] {
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 20)
+            assert st.live.gif.online.pending_action is .Some
+            provide { TextMeasure.Fixed } {
+                render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Gif, headless: true }, 1764590400, 25)
+            }
+            let cancel_rect = for h in vs.footer_hits {
+                if h.label == "Cancel" { break h.rect }
+            } else { ui.Rect.zero() }
+            assert cancel_rect.w > 0.0
+            let before = HttpSimControl.requests().len()
+            if click {
+                app_handle_mouse_down(mut st, mut vs, host, cancel_rect.x + cancel_rect.w * 0.5, cancel_rect.y + cancel_rect.h * 0.5, 0, 30)
+            } else {
+                app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 30)
+            }
+            assert st.live.gif.online.pending_action is .None
+            assert HttpSimControl.requests().len() == before
+            assert st.overlay.toast == "Cancelled download"
+        }
     } }
 }

@@ -138,8 +138,7 @@ priv fn app_sync_ai_model_page(mut st: LauncherState) {
     }
 }
 
-priv fn app_ai_model_insert(mut st: LauncherState, move ed: AiModelEditor, text: str) {
-    let (draft, cursor, anchor) = ti_replace_sel(ed.draft, ed.cursor, ed.anchor, text)
+priv fn app_ai_model_apply(mut st: LauncherState, move ed: AiModelEditor, move draft: str, cursor: u64, anchor: u64) {
     if draft.len() > AI_MODEL_MAX {
         ed.overflow = true
         ed.note = "Model ID too long. Use $AI_MODEL_MAX bytes or fewer."
@@ -156,6 +155,11 @@ priv fn app_ai_model_insert(mut st: LauncherState, move ed: AiModelEditor, text:
         ai_model_refilter(mut ed, st.live.http.oc.status)
     }
     app_set_ai_model_editor(mut st, ed)
+}
+
+priv fn app_ai_model_insert(mut st: LauncherState, move ed: AiModelEditor, text: str) {
+    let (draft, cursor, anchor) = ti_replace_sel(ed.draft, ed.cursor, ed.anchor, text)
+    app_ai_model_apply(mut st, ed, draft, cursor, anchor)
 }
 
 priv fn app_ai_model_save_choice(mut st: LauncherState, ref_str: str, now_ns: u64) -> str needs { Store } {
@@ -176,12 +180,9 @@ priv fn app_ai_model_key(mut st: LauncherState, host: HostHandle, move ed: AiMod
         app_close_settings_page(mut st)
         return ()
     }
-    if ed.items.len() > 0 && (key == KEY_DOWN || key == KEY_UP) {
-        if key == KEY_DOWN {
-            ed.sel = if ed.sel + 1 < ed.items.len() { ed.sel + 1 } else { 0 }
-        } else {
-            ed.sel = if ed.sel > 0 { ed.sel - 1 } else { ed.items.len() - 1 }
-        }
+    let text_home_end = (key == KEY_HOME || key == KEY_END) && !m.cmd && !m.alt && !m.ctrl && (ed.draft.len() > 0 || m.shift)
+    if ed.items.len() > 0 && !text_home_end && NavStep.for_key_on(key, m, st.platform) is .Some(step) {
+        ed.sel = step_wrapping_list(ed.sel, ed.items.len(), OC_MODEL_PICKER_ROWS, step)
         ed.scroll = slot_list_reveal(settings_model_viewport(ed.items.len()), ed.scroll, ed.sel)
         ed.browsing = true
         app_set_ai_model_editor(mut st, ed)
@@ -192,7 +193,7 @@ priv fn app_ai_model_key(mut st: LauncherState, host: HostHandle, move ed: AiMod
         if reset {
             ed.note = app_ai_model_save_choice(mut st, "", now_ns)
             if ed.note.len() == 0 { return () }
-        } else if ed.has_catalog && ed.items.len() > 0 && (ed.browsing || !ai_model_valid(ed.draft)) {
+        } else if ed.has_catalog && ed.items.len() > 0 && (ed.browsing || ed.filtered || !ai_model_valid(ed.draft)) {
             let picked = ed.items[std.num.min(ed.sel, ed.items.len() - 1)].ref_str.clone()
             ed.note = app_ai_model_save_choice(mut st, picked, now_ns)
             if ed.note.len() == 0 { return () }
@@ -206,36 +207,27 @@ priv fn app_ai_model_key(mut st: LauncherState, host: HostHandle, move ed: AiMod
                 return ()
             }
         }
-    } else if m.cmd && key == 'v' {
+    } else if m.only_cmd() && key == 'v' {
         let pasted = std.text.trim(host_read_paste_line(host))
         if pasted.len() > 0 { app_ai_model_insert(mut st, ed, pasted) }
         return ()
-    } else if m.cmd && key == 'a' {
-        ed.cursor = ed.draft.len()
-        ed.anchor = 0
-    } else if m.cmd && key == 'c' {
+    } else if m.only_cmd() && key == 'c' {
         let text = ti_selected_text(ed.draft, ed.cursor, ed.anchor)
         if text.len() > 0 { app_copy_to_clipboard(mut st, host, text, "Copied model", now_ns) }
         return ()
-    } else if key == KEY_BACKSPACE || key == KEY_DELETE {
-        if ed.cursor == ed.anchor {
-            ed.anchor = if key == KEY_DELETE { ti_next_char(ed.draft, ed.cursor) }
-                else if m.cmd { 0 }
-                else if m.alt { ti_prev_word(ed.draft, ed.cursor) }
-                else { ti_prev_char(ed.draft, ed.cursor) }
+    } else {
+        match ti_field_key(mut st, host, ed.draft, ed.cursor, ed.anchor, AI_MODEL_MAX, key, m, now_ns) {
+            TiKeyResult.Moved { caret, anchor } => {
+                ed.cursor = caret
+                ed.anchor = anchor
+            }
+            TiKeyResult.Edited { text, caret, anchor } => {
+                app_ai_model_apply(mut st, ed, text, caret, anchor)
+                return ()
+            }
+            TiKeyResult.Ignored | TiKeyResult.Handled => return ()
         }
-        app_ai_model_insert(mut st, ed, "")
-        return ()
-    } else if key == KEY_LEFT || key == KEY_RIGHT {
-        let left = key == KEY_LEFT
-        let (lo, hi) = ti_sel_range(ed.draft, ed.cursor, ed.anchor)
-        ed.cursor = if m.cmd { if left { 0 } else { ed.draft.len() } }
-            else if m.alt { if left { ti_prev_word(ed.draft, ed.cursor) } else { ti_next_word(ed.draft, ed.cursor) } }
-            else if lo != hi && !m.shift { if left { lo } else { hi } }
-            else if left { ti_prev_char(ed.draft, ed.cursor) }
-            else { ti_next_char(ed.draft, ed.cursor) }
-        if !m.shift { ed.anchor = ed.cursor }
-    } else { return () }
+    }
     app_set_ai_model_editor(mut st, ed)
 }
 
@@ -339,36 +331,29 @@ priv fn app_oc_url_key(mut st: LauncherState, host: HostHandle, move ed: OcUrlEd
         } else {
             ed.note = "Enter a valid http:// or https:// URL without query or fragment"
         }
-    } else if m.cmd && key == 'v' {
+    } else if m.only_cmd() && key == 'v' {
         let pasted = std.text.trim(host_read_paste_line(host))
         if pasted.len() > 0 { app_oc_url_insert(mut st, ed, pasted) }
         return ()
-    } else if m.cmd && key == 'a' {
-        ed.cursor = ed.draft.len()
-        ed.anchor = 0
-    } else if m.cmd && key == 'c' {
+    } else if m.only_cmd() && key == 'c' {
         let text = ti_selected_text(ed.draft, ed.cursor, ed.anchor)
         if text.len() > 0 { app_copy_to_clipboard(mut st, host, text, "Copied URL", now_ns) }
         return ()
-    } else if key == KEY_BACKSPACE || key == KEY_DELETE {
-        if ed.cursor == ed.anchor {
-            ed.anchor = if key == KEY_DELETE { ti_next_char(ed.draft, ed.cursor) }
-                else if m.cmd { 0 }
-                else if m.alt { ti_prev_word(ed.draft, ed.cursor) }
-                else { ti_prev_char(ed.draft, ed.cursor) }
+    } else {
+        match ti_field_key(mut st, host, ed.draft, ed.cursor, ed.anchor, OC_URL_MAX_BYTES, key, m, now_ns) {
+            TiKeyResult.Moved { caret, anchor } => {
+                ed.cursor = caret
+                ed.anchor = anchor
+            }
+            TiKeyResult.Edited { text, caret, anchor } => {
+                ed.draft = text
+                ed.cursor = caret
+                ed.anchor = anchor
+                ed.note = ""
+            }
+            TiKeyResult.Ignored | TiKeyResult.Handled => return ()
         }
-        app_oc_url_insert(mut st, ed, "")
-        return ()
-    } else if key == KEY_LEFT || key == KEY_RIGHT {
-        let left = key == KEY_LEFT
-        let (lo, hi) = ti_sel_range(ed.draft, ed.cursor, ed.anchor)
-        ed.cursor = if m.cmd { if left { 0 } else { ed.draft.len() } }
-            else if m.alt { if left { ti_prev_word(ed.draft, ed.cursor) } else { ti_next_word(ed.draft, ed.cursor) } }
-            else if lo != hi && !m.shift { if left { lo } else { hi } }
-            else if left { ti_prev_char(ed.draft, ed.cursor) }
-            else { ti_next_char(ed.draft, ed.cursor) }
-        if !m.shift { ed.anchor = ed.cursor }
-    } else { return () }
+    }
     app_set_oc_url_editor(mut st, ed)
 }
 

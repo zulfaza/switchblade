@@ -258,3 +258,108 @@ test "inject_root_project_hits matches folder/editor, caps hits, exposes actions
         assert !project_open_in_editor("", "/Applications/Cursor.app", Platform.MacOS)
     }
 }
+
+test "projects_refresh_from_env lists JetBrains Rider recentSolutions.xml files and folders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-proj-rider-")?
+        let base = tmp.path().clone()
+        let cfg = "${base}/config"
+        let shop_dir = "${base}/code/Shop"
+        let shop_sln = "${shop_dir}/Shop.sln"
+        let unity_dir = "${base}/code/Game"
+        assert (try std.sys.Fs.make_dir_all(shop_dir)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(unity_dir)).is_ok()
+        assert (try std.sys.write_text(shop_sln, "")).is_ok()
+
+        assert (try std.sys.Fs.make_dir_all("${cfg}/JetBrains/GoLand2026.3/options")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${cfg}/JetBrains/Rider2026.3/options")).is_ok()
+        let go_xml = "<application><component name=\"RecentProjectsManager\"><option name=\"additionalInfo\"><map><entry key=\"${shop_dir}\"><value><RecentProjectMetaInfo><option name=\"projectOpenTimestamp\" value=\"1000\" /></RecentProjectMetaInfo></value></entry><entry key=\"${shop_sln}\"><value><RecentProjectMetaInfo><option name=\"projectOpenTimestamp\" value=\"2000\" /></RecentProjectMetaInfo></value></entry></map></option></component></application>"
+        let rider_xml = "<application><component name=\"RiderRecentProjectsManager\"><option name=\"additionalInfo\"><map><entry key=\"${shop_sln}\"><value><RecentProjectMetaInfo><option name=\"projectOpenTimestamp\" value=\"2000\" /></RecentProjectMetaInfo></value></entry><entry key=\"${unity_dir}\"><value><RecentProjectMetaInfo><option name=\"projectOpenTimestamp\" value=\"1000\" /></RecentProjectMetaInfo></value></entry></map></option></component></application>"
+        assert (try std.sys.write_text("${cfg}/JetBrains/GoLand2026.3/options/recentProjects.xml", go_xml)).is_ok()
+        assert (try std.sys.write_text("${cfg}/JetBrains/Rider2026.3/options/recentSolutions.xml", rider_xml)).is_ok()
+
+        let env = test_launcher(ViewMode.Root, false).rt.win_env
+        let cat = CatalogIndex {
+            apps: [
+                proj_test_app("Rider", "/usr/share/applications/jetbrains-rider.desktop", ""),
+                proj_test_app("GoLand", "/usr/share/applications/jetbrains-goland.desktop", ""),
+            ],
+        }
+        let ps = RecentProjectsState {}
+        assert projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        let rider_sln_ok = false
+        let rider_dir_ok = false
+        let goland_count: u64 = 0
+        for p in ps.items {
+            if p.editor_name == "Rider" && p.path == shop_sln && p.is_file && p.name == "Shop.sln" {
+                rider_sln_ok = true
+                assert path_parent_dir(p.path) == shop_dir
+            }
+            if p.editor_name == "Rider" && p.path == unity_dir && !p.is_file {
+                rider_dir_ok = true
+            }
+            if p.editor_name == "GoLand" {
+                goland_count = goland_count + 1
+                assert p.path == shop_dir && !p.is_file
+            }
+        }
+        assert rider_sln_ok && rider_dir_ok && goland_count == 1
+        assert project_path_exists(shop_sln, true)
+        assert !project_path_exists(shop_sln, false)
+
+        let hits: Vec<DisplayRow> = []
+        inject_root_project_hits(mut hits, ps, UsageStore.new(), "Shop", 1000, 20)
+        assert hits.len() == 2
+
+        tmp.close()?
+    }
+}
+
+test "projects_refresh_from_env restores missing projects once their folder or solution reappears" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-proj-drive-")?
+        let base = tmp.path().clone()
+        let cfg = "${base}/config"
+        let folder = "${base}/drive/app"
+        let still_gone = "${base}/drive/gone"
+        let file_not_dir = "${base}/drive/file-only"
+        let sln = "${base}/drive/Shop/Shop.sln"
+        assert (try std.sys.Fs.make_dir_all("${cfg}/Code/User/globalStorage")).is_ok()
+        let code_json = "{\"backupWorkspaces\":{\"folders\":[{\"folderUri\":\"file://${folder}\"},{\"folderUri\":\"file://${still_gone}\"},{\"folderUri\":\"file://${file_not_dir}\"}]}}"
+        assert (try std.sys.write_text("${cfg}/Code/User/globalStorage/storage.json", code_json)).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${cfg}/JetBrains/Rider2026.3/options")).is_ok()
+        let rider_xml = "<application><component name=\"RiderRecentProjectsManager\"><option name=\"additionalInfo\"><map><entry key=\"${sln}\" /></map></option></component></application>"
+        assert (try std.sys.write_text("${cfg}/JetBrains/Rider2026.3/options/recentSolutions.xml", rider_xml)).is_ok()
+
+        let cat = CatalogIndex {
+            apps: [
+                proj_test_app("Visual Studio Code", "/usr/share/applications/code.desktop", ""),
+                proj_test_app("Rider", "/usr/share/applications/jetbrains-rider.desktop", ""),
+            ],
+        }
+        let env = test_launcher(ViewMode.Root, false).rt.win_env
+        let ps = RecentProjectsState {}
+        let _ = projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        assert ps.items.len() == 0
+        assert ps.missing.len() == 4
+        assert !projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+
+        // A regular file appearing at a VS Code folder path must not trigger a reload or be listed.
+        assert (try std.sys.Fs.make_dir_all("${base}/drive")).is_ok()
+        assert (try std.sys.write_text(file_not_dir, "x")).is_ok()
+        assert !projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        assert ps.items.len() == 0
+
+        // Reconnect the drive: folder and Rider solution reappear; still_gone stays omitted.
+        assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${base}/drive/Shop")).is_ok()
+        assert (try std.sys.write_text(sln, "")).is_ok()
+        assert projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        assert ps.items.len() == 2
+        assert ps.items[0].path == folder && !ps.items[0].is_file
+        assert ps.items[1].path == sln && ps.items[1].is_file
+        assert !projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+
+        tmp.close()?
+    }
+}

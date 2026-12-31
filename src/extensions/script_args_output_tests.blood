@@ -334,3 +334,217 @@ test "a script form with needsConfirmation stays open until the second Return" {
         assert !template_form_open(st) && UsageStore.has_item(st.catalog.usage, "script:wipe.sh")
     }
 }
+
+/// The confirmation a plain run of `sc` with `args` waits for.
+priv fn sao_target(sc: ScriptCmd, args: Vec<str>) -> ConfirmTarget {
+    ConfirmTarget.Script { key: script_key(sc), args: args.clone(), run: ScriptRun.Primary }
+}
+
+priv fn sao_armed(st: LauncherState, sc: ScriptCmd, args: Vec<str>, now_ns: u64) -> bool {
+    app_is_target_armed(st, sao_target(sc, args), now_ns)
+}
+
+test "needsConfirmation header requires a second press before running and respects cancel, expiry, args, and hotkey (#1005)" {
+    let host = HostHandle { raw: 0 }
+    let ask_head = "#!/bin/bash\n# @raycast.schemaVersion 1\n# @raycast.title Empty Trash\n# @raycast.mode silent\n# @raycast.needsConfirmation true\n"
+    let no_head = "#!/bin/bash\n# @raycast.title Ping\n# @raycast.mode compact\n# @raycast.needsConfirmation false\n"
+    let plain_head = "#!/bin/bash\n# @switchblade.title Hello\n# @switchblade.mode compact\n"
+    let sb_ask_head = "#!/bin/bash\n# @switchblade.title Wipe Cache\n# @switchblade.needsConfirmation TRUE\n"
+    let arg_ask_head = "#!/bin/bash\n# @raycast.title Drop Env\n# @raycast.needsConfirmation true\n# @raycast.argument1 {\"type\":\"text\",\"placeholder\":\"Env\",\"optional\":true}\n"
+
+    let sc_ask = parse_script_metadata(ScriptId { raw: 0 }, "/s/empty-trash.sh", ask_head)
+    let sc_no = parse_script_metadata(ScriptId { raw: 1 }, "/s/ping.sh", no_head)
+    let sc_plain = parse_script_metadata(ScriptId { raw: 2 }, "/s/hello.sh", plain_head)
+    let sc_sb = parse_script_metadata(ScriptId { raw: 3 }, "/s/wipe.sh", sb_ask_head)
+    let sc_arg = parse_script_metadata(ScriptId { raw: 4 }, "/s/drop-env.sh", arg_ask_head)
+    assert sc_ask.needs_confirm && sc_sb.needs_confirm && sc_arg.needs_confirm
+    assert !sc_no.needs_confirm && !sc_plain.needs_confirm
+
+    provide { std.sys.Host, ScriptSimStore, AppTest } {
+        provide { Extensions.ScriptSim } {
+            // Demo mode: first Return arms without running or recording usage; second Return runs.
+            let dst = test_launcher(ViewMode.Root, true)
+            dst.visible = true
+            dst.catalog.scripts = ScriptCatalog { items: [sc_ask.clone(), sc_no.clone(), sc_plain.clone()] }
+            let dvs = LauncherViewState.new()
+            app_set_query_plain(mut dst, "empty trash")
+            app_refresh_results(mut dst, mut dvs, host)
+            assert dst.rows[0].title == "Empty Trash"
+            app_handle_key(mut dst, mut dvs, host, KEY_RETURN, 0, 1000)
+            assert dst.overlay.toast == "Press ↵ again to run Empty Trash"
+            assert sao_armed(dst, sc_ask, [], 1000)
+            assert !UsageStore.has_item(dst.catalog.usage, sc_ask.uri_key)
+
+            // Esc cancels the arm and clears the toast without hiding the panel.
+            app_handle_key(mut dst, mut dvs, host, KEY_ESCAPE, 0, 2000)
+            assert dst.visible && dst.overlay.confirm_action is .None
+            assert dst.overlay.toast == ""
+
+            // Expired arm re-arms instead of running; second Return inside TTL runs.
+            app_handle_key(mut dst, mut dvs, host, KEY_RETURN, 0, 3000)
+            assert sao_armed(dst, sc_ask, [], 3000)
+            let after_ttl = 3000 + CONFIRM_ARM_TTL_NS + 1
+            app_handle_key(mut dst, mut dvs, host, KEY_RETURN, 0, after_ttl)
+            assert dst.overlay.toast == "Press ↵ again to run Empty Trash"
+            assert sao_armed(dst, sc_ask, [], after_ttl)
+            app_handle_key(mut dst, mut dvs, host, KEY_RETURN, 0, after_ttl + 1000)
+            assert dst.overlay.toast == "Ran Empty Trash"
+            assert dst.overlay.confirm_action is .None
+            assert UsageStore.has_item(dst.catalog.usage, sc_ask.uri_key)
+
+            // `needsConfirmation false` and omitted header still run on one Return.
+            app_set_query_plain(mut dst, "ping")
+            app_refresh_results(mut dst, mut dvs, host)
+            app_handle_key(mut dst, mut dvs, host, KEY_RETURN, 0, after_ttl + 2000)
+            assert dst.overlay.toast == "Ran Ping"
+            app_set_query_plain(mut dst, "hello")
+            app_refresh_results(mut dst, mut dvs, host)
+            app_handle_key(mut dst, mut dvs, host, KEY_RETURN, 0, after_ttl + 3000)
+            assert dst.overlay.toast == "Ran Hello"
+
+            // Live mode via ScriptSim: hotkey summons and arms without spawning; second Return spawns once.
+            let lst = test_launcher(ViewMode.Root, false)
+            lst.visible = false
+            lst.catalog.scripts = ScriptCatalog { items: [sc_ask.clone(), sc_no.clone(), sc_plain.clone(), sc_sb.clone(), sc_arg.clone()] }
+            let lvs = LauncherViewState.new()
+            app_run_item_hotkey(mut lst, mut lvs, host, sc_ask.uri_key, 10_000)
+            assert lst.visible && sao_armed(lst, sc_ask, [], 10_000)
+            assert ScriptSimControl.runs().len() == 0
+            // Hiding clears the arm.
+            app_hide(mut lst, host)
+            assert lst.overlay.confirm_action is .None
+
+            // Re-arm via hotkey and confirm with Return.
+            app_run_item_hotkey(mut lst, mut lvs, host, sc_ask.uri_key, 20_000)
+            assert ScriptSimControl.runs().len() == 0
+            app_handle_key(mut lst, mut lvs, host, KEY_RETURN, 0, 21_000)
+            assert ScriptSimControl.runs().len() == 1 && ScriptSimControl.runs()[0].path == "/s/empty-trash.sh"
+            assert lst.overlay.confirm_action is .None
+
+            // Switching to a system confirm clears the script arm, and vice versa.
+            lst.visible = true
+            assert app_try_arm_confirm(mut lst, sao_target(sc_sb, []), "Press ↵ again to run Wipe Cache", 30_000)
+            assert app_try_arm_system_confirm(mut lst, SystemAction.Restart, 30_100)
+            assert app_is_confirm_armed(lst, SystemAction.Restart, 30_100)
+            assert app_try_arm_confirm(mut lst, sao_target(sc_sb, []), "Press ↵ again to run Wipe Cache", 30_200)
+            assert sao_armed(lst, sc_sb, [], 30_200) && !app_is_confirm_armed(lst, SystemAction.Restart, 30_200)
+            let _ = app_clear_system_confirm(mut lst)
+
+            // Multi-field/optional arg form stays open on first Return, disarms on edit, and runs on second Return.
+            app_set_query_plain(mut lst, "drop env")
+            app_refresh_results(mut lst, mut lvs, host)
+            app_handle_key(mut lst, mut lvs, host, KEY_RETURN, 0, 40_000)
+            assert template_form_open(lst)
+            sao_type(mut lst, mut lvs, host, "stg", 40_100)
+            app_handle_key(mut lst, mut lvs, host, KEY_RETURN, 0, 40_200)
+            assert template_form_open(lst) && sao_armed(lst, sc_arg, ["stg"], 40_200)
+            assert ScriptSimControl.runs().len() == 1
+            // Editing a field asks again so the user cannot accidentally confirm a changed argument.
+            sao_type(mut lst, mut lvs, host, "2", 40_300)
+            app_handle_key(mut lst, mut lvs, host, KEY_RETURN, 0, 40_400)
+            assert template_form_open(lst) && ScriptSimControl.runs().len() == 1
+            app_handle_key(mut lst, mut lvs, host, KEY_RETURN, 0, 40_500)
+            assert !template_form_open(lst) && ScriptSimControl.runs().len() == 2
+            assert ScriptSimControl.runs()[1].args == ["stg2"]
+        }
+    }
+}
+
+test "fullOutput wraps long CJK and emoji lines by measured width without losing text (#1006)" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, AppTest } {
+        let ja: str = ""
+        for i: u64 in 10..40 { ja.push("第${i}項目です。") }
+        let ko: str = std.text.repeat("한글테스트", 20)
+        let zh: str = std.text.repeat("中文输出测试", 18)
+        let em: str = std.text.repeat("😀", 60)
+        let samples: Vec<str> = [ja.clone(), ko, zh, em]
+
+        // Wrap and render under the same proportional TextMeasure (mirrors live CoreText/HarfBuzz).
+        provide { TextMeasure.Proportional } {
+            let inner_w = script_output_inner_w()
+            for sample in samples {
+                let st = test_launcher(ViewMode.Root, true)
+                st.visible = true
+                let vs = LauncherViewState.new()
+                LauncherViewState.settle_motion(mut vs)
+                app_script_output_open(mut st, mut vs, host, "Wide", "terminal", sample, 0, false, 100)
+                assert st.overlay.script_out.lines.len() > 1
+                for ln in st.overlay.script_out.lines {
+                    assert view_text_w(ln, SCRIPT_OUT_FONT_SIZE, SCRIPT_OUT_WEIGHT_MONO.to_u64()) <= inner_w
+                }
+                render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Root, headless: true }, 1000, 1000)
+                let drawn = bytes_into_str(vs.text)
+                assert !std.text.contains(drawn, "…")
+                assert std.text.contains(drawn, sample)
+                assert build_ui_snapshot(st, vs).audit_warnings.len() == 0
+            }
+
+            // Plain ASCII still wraps at the 92-scalar column cap.
+            let ascii = std.text.repeat("m", 200)
+            let (alines, atr) = script_output_wrap_lines(ascii, SCRIPT_OUT_MAX_LINES, SCRIPT_OUT_MAX_COLS, inner_w)
+            assert !atr && alines.len() == 3 && alines[0].len() == 92 && alines[1].len() == 92 && alines[2].len() == 16
+        }
+
+        // Opening under AppTest's fixed measure and rendering under Proportional also keeps every item.
+        let res = ScriptCatalog.parse_result_wire("0\t2\t/s/wide.sh\t$ja\\n") ?? assert false
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        let vs = LauncherViewState.new()
+        LauncherViewState.settle_motion(mut vs)
+        if script_outcome(res, "Wide") is ScriptOutcome.ShowOutput { title, text, exit_code, truncated } {
+            app_script_output_open(mut st, mut vs, host, title, "terminal", text, exit_code, truncated, 100)
+        }
+        provide { TextMeasure.Proportional } {
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Root, headless: true }, 1000, 1000)
+        }
+        let drawn = bytes_into_str(vs.text)
+        for i: u64 in 10..40 { assert std.text.contains(drawn, "$i") }
+    }
+}
+
+test "fullOutput shows more than 4096 short lines and reports when the line cap is hit (#1007)" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, AppTest } {
+        // 5000 short lines (~23.9 KiB, under 32 KiB) are all shown with an exact count.
+        let wire: str = "0\t2\t/s/numbers.sh\t"
+        for i: u64 in 1..5001 { wire.push("$i\\n") }
+        let res = ScriptCatalog.parse_result_wire(wire) ?? assert false
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        let vs = LauncherViewState.new()
+        if script_outcome(res, "Numbers") is ScriptOutcome.ShowOutput { title, text, exit_code, truncated } {
+            app_script_output_open(mut st, mut vs, host, title, "terminal", text, exit_code, truncated, 100)
+        }
+        app_handle_key(mut st, mut vs, host, KEY_END, 0, 200)
+        let out = st.overlay.script_out
+        assert !out.truncated && !out.lines_truncated
+        assert out.lines.len() == 5000 && out.lines[4999] == "5000"
+        assert script_output_status(out) == "5000 lines"
+
+        // Exactly 4096 lines carries no truncation note.
+        let exact: str = ""
+        for i: u64 in 1..4097 { exact.push("$i\n") }
+        app_script_output_open(mut st, mut vs, host, "Exact", "terminal", exact, 0, false, 300)
+        assert st.overlay.script_out.lines.len() == 4096 && !st.overlay.script_out.lines_truncated
+        assert script_output_status(st.overlay.script_out) == "4096 lines"
+
+        // Hitting the wrapper's line cap (both across lines and mid-wrap) marks lines_truncated and says so.
+        let (fit_lines, fit_tr) = script_output_wrap_lines("a\nb\n", 2, 10, script_output_inner_w())
+        assert fit_lines.len() == 2 && !fit_tr
+        let (cap_lines, cap_tr) = script_output_wrap_lines("a\nb\nc\n", 2, 10, script_output_inner_w())
+        assert cap_lines == ["a", "b"] && cap_tr
+        let (wrap_lines, wrap_tr) = script_output_wrap_lines("a\nabcdefghij", 2, 4, script_output_inner_w())
+        assert wrap_lines == ["a", "abcd"] && wrap_tr
+        let capped_state = ScriptOutputState { open: true, lines: cap_lines, lines_truncated: true }
+        assert script_output_status(capped_state) == "First 2 lines"
+
+        // Copying from the script output view uses singular for one character.
+        app_script_output_open(mut st, mut vs, host, "One", "terminal", "7", 0, false, 400)
+        app_script_output_copy(mut st, host, 410)
+        assert st.overlay.toast == "Copied output (1 char)"
+        app_script_output_open(mut st, mut vs, host, "Two", "terminal", "42", 0, false, 420)
+        app_script_output_copy(mut st, host, 430)
+        assert st.overlay.toast == "Copied output (2 chars)"
+    }
+}

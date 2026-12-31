@@ -460,6 +460,17 @@ static BOOL upd_swap_bundles(NSString *staged, NSString *dest, NSString **err_ou
     return NO;
 }
 
+static const char *const kUpdRelaunchScript =
+    "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt \"$4\" ]; do "
+    "i=$((i + 1)); sleep 0.1; done; "
+    "if \"$3\" -g -n \"$2\" --args --background; then "
+    "sleep 2; if ps -xww -o comm= | grep -Fx -- \"$6\" >/dev/null 2>&1; then exit 0; fi; "
+    "fi; "
+    "if [ -d \"$5\" ]; then "
+    "rm -rf \"$2.failed\"; mv \"$2\" \"$2.failed\" && mv \"$5\" \"$2\" && rm -rf \"$2.failed\"; "
+    "exec \"$3\" -g -n \"$2\" --args --background; "
+    "fi";
+
 static BOOL upd_relaunch_and_exit(NSString *dest_app, NSString **err_out) {
     // launchctl kickstart -k and _exit skip the panel's detach.
     switchblade_restore_input_source();
@@ -473,20 +484,10 @@ static BOOL upd_relaunch_and_exit(NSString *dest_app, NSString **err_out) {
     NSString *exe_name = [info isKindOfClass:[NSDictionary class]] ? info[@"CFBundleExecutable"] : nil;
     if (![exe_name isKindOfClass:[NSString class]] || exe_name.length == 0) exe_name = @"switchblade";
     NSString *exe_path = [[dest_app stringByAppendingPathComponent:@"Contents/MacOS"] stringByAppendingPathComponent:exe_name];
-    static const char *kScript =
-        "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt \"$4\" ]; do "
-        "i=$((i + 1)); sleep 0.1; done; "
-        "if \"$3\" -g -n \"$2\" --args --background; then "
-        "sleep 2; if ps -axo command= | grep -F -- \"$6\" >/dev/null 2>&1; then exit 0; fi; "
-        "fi; "
-        "if [ -d \"$5\" ]; then "
-        "rm -rf \"$2.failed\"; mv \"$2\" \"$2.failed\" && mv \"$5\" \"$2\" && rm -rf \"$2.failed\"; "
-        "exec \"$3\" -g -n \"$2\" --args --background; "
-        "fi";
     char pid_str[32];
     snprintf(pid_str, sizeof(pid_str), "%d", (int)getpid());
     char *argv[] = {
-        "/bin/sh", "-c", (char *)kScript, "switchblade-relaunch",
+        "/bin/sh", "-c", (char *)kUpdRelaunchScript, "switchblade-relaunch",
         pid_str, (char *)dest_app.fileSystemRepresentation, "/usr/bin/open", "100",
         (char *)prev_app.fileSystemRepresentation, (char *)exe_path.fileSystemRepresentation, NULL
     };
@@ -711,6 +712,17 @@ uint64_t switchblade_mac_update_stage(
     return 1;
 }
 
+static NSString *upd_confined_stage_dir(NSString *p) {
+    if (!p || p.length == 0 || [p containsString:@".."]) return nil;
+    NSString *root = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/Switchblade/Updates"] stringByStandardizingPath];
+    NSString *clean = [p stringByStandardizingPath];
+    if (![[clean stringByDeletingLastPathComponent] isEqualToString:root]) return nil;
+    if (![clean.lastPathComponent hasPrefix:@"switchblade-update-"]) return nil;
+    struct stat st;
+    if (lstat(clean.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) return nil;
+    return clean;
+}
+
 uint64_t switchblade_mac_update_install(
     uint64_t host,
     const uint8_t *staged_app_b, uint64_t staged_app_len,
@@ -720,13 +732,13 @@ uint64_t switchblade_mac_update_install(
     const uint8_t *sha_b, uint64_t sha_len
 ) {
     uint64_t h = switchblade_desktop_live_host(host);
-    if (!h || staged_app_len == 0 || dest_app_len == 0 || ver_len == 0) return 0;
+    if (!h || staged_app_len == 0 || dest_app_len == 0 || ver_len == 0 || staged_dir_len > UPD_PATH_MAX) return 0;
     NSString *stagedApp = g2_ns_from_utf8(staged_app_b, staged_app_len);
-    NSString *stagedDir = staged_dir_len > 0 ? g2_ns_from_utf8(staged_dir_b, staged_dir_len) : nil;
+    NSString *stagedDir = staged_dir_len > 0 ? upd_confined_stage_dir(g2_ns_from_utf8(staged_dir_b, staged_dir_len)) : nil;
     NSString *destApp = g2_ns_from_utf8(dest_app_b, dest_app_len);
     NSString *verStr = g2_ns_from_utf8(ver_b, ver_len);
     NSString *shaStr = sha_len > 0 ? g2_ns_from_utf8(sha_b, sha_len) : @"";
-    if (!stagedApp || !destApp || !verStr) return 0;
+    if (!stagedApp || !destApp || !verStr || (staged_dir_len > 0 && !stagedDir)) return 0;
     dispatch_async(upd_queue(), ^{
         @autoreleasepool {
             NSFileManager *fm = [NSFileManager defaultManager];
@@ -765,12 +777,8 @@ uint64_t switchblade_mac_update_install(
 uint64_t switchblade_mac_update_remove_dir(const uint8_t *path_b, uint64_t path_len) {
     if (!path_b || path_len == 0 || path_len > UPD_PATH_MAX) return 0;
     @autoreleasepool {
-        NSString *p = g2_ns_from_utf8(path_b, path_len);
-        if (!p || [p containsString:@".."]) return 0;
-        NSString *expectedParent = [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/Switchblade/Updates"] stringByStandardizingPath];
-        NSString *clean = [p stringByStandardizingPath];
-        if (![[clean stringByDeletingLastPathComponent] isEqualToString:expectedParent]) return 0;
-        if (![clean.lastPathComponent hasPrefix:@"switchblade-update-"]) return 0;
+        NSString *clean = upd_confined_stage_dir(g2_ns_from_utf8(path_b, path_len));
+        if (!clean) return 0;
         return [[NSFileManager defaultManager] removeItemAtPath:clean error:nil] ? 1 : 0;
     }
 }

@@ -382,3 +382,99 @@ test "weather prefs persist optional resolved coordinates only for explicit citi
     WeatherState.apply_prefs(mut auto_w, "\ncoords\t37.7749\t-122.4194\n", "-\tUS")
     assert !wx_valid_location(auto_w.saved_lat, auto_w.saved_lon)
 }
+
+test "weather_hour_label honors LocaleFormat.hour24 for parsed, demo, and fallback rows" {
+    let f12 = LocaleFormat { hour24: false }
+    let f24 = LocaleFormat { hour24: true }
+    let w = WeatherState.new()
+    let tsv = "NOW\tRosario\t260\t260\t0\t1\t50\t120\t90\t0\t1797549660\n"
+    tsv.push("HR\t2026-12-17T22:00\t260\t0\t0\t0\n")
+    tsv.push("HR\t2026-12-18T00:00\t220\t0\t0\t0\n")
+    tsv.push("HR\t2026-12-18T09:00\t240\t0\t0\t1\n")
+    tsv.push("HR\t2026-12-18T12:00\t280\t0\t0\t1\n")
+    tsv.push("HR\t2026-12-18T13:00\t290\t0\t0\t1\n")
+    tsv.push("HR\t2026-12-18T23:00\t210\t0\t0\t0\n")
+    tsv.push("HR\t2026-12-19T00\t200\t0\t0\t0\n")
+    tsv.push("HR\tbad\t200\t0\t0\t0\n")
+    WeatherState.parse_tsv(mut w, tsv)
+    let want12 = ["Now", "12a", "9a", "12p", "1p", "11p", "12a", "--"]
+    let want24 = ["Now", "00:00", "09:00", "12:00", "13:00", "23:00", "00:00", "--"]
+    assert w.hourly.len() == want12.len()
+    for i: u64 in 0..want12.len() {
+        assert weather_hour_label(w.hourly[i], f12) == want12[i]
+        assert weather_hour_label(w.hourly[i], f24) == want24[i]
+    }
+
+    // Demo and legacy rows have wall_hour < 0.0 and fall back to parsing compact 12-hour labels.
+    let demo = WeatherState.demo()
+    assert weather_hour_label(demo.hourly[0], f24) == "Now"
+    assert weather_hour_label(demo.hourly[1], f12) == "1p"
+    assert weather_hour_label(demo.hourly[1], f24) == "13:00"
+    assert weather_hour_label(demo.hourly[9], f24) == "21:00"
+    let compact = [("Now", "Now"), ("12a", "00:00"), ("9a", "09:00"), ("12p", "12:00"), ("1p", "13:00"), ("11p", "23:00"), ("--", "--")]
+    for (lbl, exp24) in compact {
+        let h = WeatherHour { label: lbl.clone(), temp_x10: 200, code: 0, precip_pct: 0 }
+        assert weather_hour_label(h, f12) == lbl
+        assert weather_hour_label(h, f24) == exp24
+    }
+    // A relabeled stale slot 0 formats its actual clock hour instead of forcing "Now".
+    let stale = WeatherHour { wall_hour: 15.0, label: "3p", temp_x10: 200, code: 0, precip_pct: 0 }
+    assert weather_hour_label(stale, f12) == "3p"
+    assert weather_hour_label(stale, f24) == "15:00"
+}
+
+test "weather prefs persist saved_tz only alongside valid explicit-city coordinates" {
+    let w = WeatherState {
+        query_city: "Vigo, Galicia",
+        saved_lat: 42.2328,
+        saved_lon: -8.7226,
+        saved_tz: "Europe/Madrid",
+    }
+    let raw = WeatherState.prefs_tsv(w)
+    assert raw == "Vigo, Galicia\ncoords\t42.2328\t-8.7226\ntz\tEurope/Madrid\n"
+    let rt = WeatherState.new()
+    WeatherState.apply_prefs(mut rt, raw, "-\tES")
+    assert rt.saved_tz == "Europe/Madrid"
+    assert WeatherState.begin_request(mut rt, "Vigo, Galicia", 100)
+    assert rt.saved_tz == "Europe/Madrid"
+    assert WeatherState.begin_request(mut rt, "Oslo", 101)
+    assert rt.saved_tz == ""
+
+    let bad = WeatherState.new()
+    WeatherState.apply_prefs(mut bad, "Vigo\ncoords\t999\t10\ntz\tEurope/Madrid\n", "-\tES")
+    assert bad.saved_tz == ""
+}
+
+test "stale cached forecast relabels Today and Now while a 1-hour-old same-day forecast keeps them" {
+    let saved_s = days_from_civil(2026, 12, 14) * DT_DAY_S + 12 * 3600
+    let raw = "CITY\tOslo\nNOW\tOslo\t-40\t-80\t3\t1\t80\t70\t90\t0\t$saved_s\nHR\t2026-12-14T12:00\t-40\t3\t0\t1\t-80\t80\t70\t90\t\t\t3600\nHR\t2026-12-14T13:00\t-40\t3\t0\t1\t-80\t80\t70\t90\t\t\t3600\nDAY\t2026-12-14\t-20\t-60\t3\t0\nDAY\t2026-12-15\t10\t-30\t3\t0\nDAY\t2026-12-16\t60\t20\t61\t80\n"
+
+    // One hour later on the same local day: still Today and Now.
+    let fresh = WeatherState { units: WeatherUnits.Metric, query_city: "Oslo" }
+    WeatherState.restore_cache(mut fresh, raw)
+    assert WeatherState.begin_request(mut fresh, "Oslo", saved_s + 3600)
+    assert !WeatherState.complete(mut fresh, "ERR\tWeather service unavailable\n")
+    assert fresh.daily[0].day_label == "Today"
+    assert fresh.hourly[0].label == "Now"
+    assert fresh.root_preview() == "-4°C Overcast · H:-2°C L:-6°C · Oslo"
+
+    // Two days later offline: Dec 14 is Mon, Dec 16 is Today, first hour is 12p, Root uses Today and marks Cached.
+    let old = WeatherState { units: WeatherUnits.Metric, query_city: "Oslo" }
+    WeatherState.restore_cache(mut old, raw)
+    assert WeatherState.begin_request(mut old, "Oslo", saved_s + 2 * DT_DAY_S)
+    assert !WeatherState.complete(mut old, "ERR\tWeather service unavailable\n")
+    assert old.status is WeatherStatus.Ready
+    assert old.daily[0].day_label == "Mon"
+    assert old.daily[1].day_label == "Tue"
+    assert old.daily[2].day_label == "Today"
+    assert old.hourly[0].label == "12p"
+    assert weather_hour_label(old.hourly[0], LocaleFormat { hour24: true }) == "12:00"
+    assert old.root_preview() == "Rain · H:6°C L:2°C · Oslo · Cached"
+
+    // Ten days later (no matching day in cache): no row is called Today.
+    let ancient = WeatherState { units: WeatherUnits.Metric, query_city: "Oslo" }
+    WeatherState.restore_cache(mut ancient, raw)
+    WeatherState.relabel_for_now(mut ancient, saved_s + 10 * DT_DAY_S)
+    assert ancient.daily[0].day_label == "Mon" && ancient.daily[1].day_label == "Tue" && ancient.daily[2].day_label == "Wed"
+    assert ancient.root_preview() == "-4°C Overcast · Oslo · Cached (Mon)"
+}

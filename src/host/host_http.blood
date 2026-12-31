@@ -281,18 +281,22 @@ priv fn http_url_encode(s: str) -> str {
     bytes_into_str(out)
 }
 
-/// Open an OpenCode session via its `opencode://session/<sid>` deep link, or on Linux CLI-only
+/// Open an OpenCode session via its `opencode://session/<sid>` deep link, or on Linux/macOS CLI-only
 /// installs via `opencode --session <sid>` in a terminal. Returns false when nothing could launch.
 priv fn oc_open_session(sid: str) -> bool needs { Shell } {
     if !oc_sid_is_valid(sid) { return false }
     if host_is_linux() { return oc_open_session_linux(sid) }
+    if std.os.macos() { return oc_open_session_macos(sid) }
     open_url_opened("opencode://session/$sid")
 }
 
 priv fn app_oc_report_open_failed(mut st: LauncherState, host: HostHandle, sid: str, now_ns: u64) needs { Clipboard } {
     let cmd = "opencode --session $sid"
-    host_write_clipboard(host, cmd)
-    app_refuse(mut st, "No opencode:// handler found; copied '$cmd'", now_ns)
+    if host_write_clipboard(host, cmd) {
+        app_refuse(mut st, "No opencode:// handler found; copied '$cmd'", now_ns)
+    } else {
+        app_refuse(mut st, "No opencode:// handler found; run '$cmd'", now_ns)
+    }
 }
 
 /// Drain queued `LaunchOpenCode` requests now, copying the CLI command and showing a toast on failure.
@@ -396,6 +400,10 @@ priv fn app_oc_run_effects(mut http: HttpRouter, host: HostHandle, move effs: Ve
 }
 
 priv fn app_oc_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if st.live.http.oc.quick_sids_dirty {
+        st.live.http.oc.quick_sids_dirty = false
+        if st.is_live() && !st.live.http.oc.quick_sids_read_failed { save_quick_sids(st.home, occ_persisted_quick_sids(st.live.http.oc)) }
+    }
     let failed_launches: Vec<str> = []
     if st.live.http.oc_pending_launches.len() > 0 {
         let launches = std.mem.take(mut st.live.http.oc_pending_launches)
@@ -512,6 +520,7 @@ priv fn app_oc_init(mut st: LauncherState, host: HostHandle) needs { Http, std.o
     }
     st.live.http.oc_env = env.clone()
     oc_load_auth(mut st.live.http.oc.auth, env, true)
+    if st.is_live() { oc_net_seed_quick_sids(mut st.live.http.oc, load_quick_sids(st.home)) }
     let now_ns = std.sys.Clock.now()
     let url = st.overrides.opencode_url.clone()
     let _ = app_oc_set_url(mut st, host, url, now_ns)
@@ -629,7 +638,7 @@ priv fn app_oc_ask(mut st: LauncherState, host: HostHandle, req: OcPrompt) -> bo
     let effs = oc_net_ask(mut st.live.http.oc, req, env)
     let had_eff = effs.len() > 0
     let ok = app_oc_run_effects(mut st.live.http, host, move effs)
-    let waiting = st.live.http.oc.waiting_ask is .Some(wa) && wa.sid == req.sid
+    let waiting = st.live.http.oc.waiting_ask is .Some(wa) && wa.sid == occ_resolve_sid(st.live.http.oc, req.sid)
     ok && (had_eff || waiting)
 }
 
@@ -654,7 +663,7 @@ priv fn app_oc_prompt(mut st: LauncherState, host: HostHandle, req: OcPrompt) ->
     let effs = oc_net_prompt(mut st.live.http.oc, req, env)
     let had_eff = effs.len() > 0
     let ok = app_oc_run_effects(mut st.live.http, host, move effs)
-    let waiting = st.live.http.oc.waiting_ask is .Some(wa) && wa.sid == req.sid
+    let waiting = st.live.http.oc.waiting_ask is .Some(wa) && wa.sid == occ_resolve_sid(st.live.http.oc, req.sid)
     ok && (had_eff || waiting)
 }
 
@@ -686,15 +695,15 @@ priv fn app_oc_graduate(mut st: LauncherState, host: HostHandle, sid: str, title
     effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
 }
 
-priv fn app_oc_reply_permission(mut st: LauncherState, host: HostHandle, sid: str, req_id: str, decision: str) -> bool needs { Http } {
-    if host.raw == 0 || sid.len() == 0 || decision.len() == 0 { return false }
+priv fn app_oc_reply_permission(mut st: LauncherState, host: HostHandle, req: OcPermReply) -> bool needs { Http } {
+    if host.raw == 0 || req.sid.len() == 0 || req.decision.len() == 0 { return false }
     let env = app_oc_env_for(st)
-    let effs = oc_net_reply_permission(mut st.live.http.oc, sid, req_id, decision, env)
+    let effs = oc_net_reply_permission(mut st.live.http.oc, req, env)
     effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
 }
 
 /// Apply queued link-preview wire records (e.g. eviction `ERR\t...`) without `LauncherViewState`.
-priv fn app_apply_lp_errs_at(mut st: LauncherState, recs: Vec<str>, now_s: i64) needs { Store, std.sys.Clock } {
+priv fn app_apply_lp_errs_at(mut st: LauncherState, recs: Vec<str>, now_s: i64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
     let any_updated = false
     for rec in recs {
         if link_parse_wire_record(rec, now_s) is .Some((url, meta)) {
@@ -764,8 +773,8 @@ priv fn app_http_on_ready(mut st: LauncherState, mut vs: LauncherViewState, host
                     }
                 }
                 HttpOwner.Translate { seq } => {
-                    if translate_net_on_event(mut st.live.http, seq, events[i]) is .Some(rec) {
-                        app_tr_apply_google(mut st, rec)
+                    if translate_net_on_event(mut st.live.http, seq, events[i]) is .Some(reply) {
+                        app_tr_apply_google(mut st, reply, now_ns)
                     }
                 }
                 HttpOwner.GifSearch { seq } => app_gif_on_search_http(mut st, host, seq, events[i], now_ns)

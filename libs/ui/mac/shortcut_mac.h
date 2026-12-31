@@ -159,18 +159,45 @@ static inline uint32_t ui_translate_layout_ascii(const UCKeyboardLayout *layout,
     return ui_is_printable_ascii(cp) ? ui_ascii_lower(cp) : 0u;
 }
 
-// Resolve a chord's lowercase key scalar. Printable ASCII stays untouched so
-// US, Dvorak, AZERTY, QWERTZ, and Command-mapped layouts keep their own keys.
-// When Cmd or Ctrl is held and the active layout produced a non-ASCII or empty
-// character (e.g. Cyrillic, Greek, Hebrew, Arabic, Korean), translate the
-// hardware keycode through `ascii_layout` (with ANSI fallback). Plain, Shift,
-// and Option-only input is never remapped.
+static inline uint32_t ui_number_row_digit(unsigned short key_code) {
+    switch (key_code) {
+        case kVK_ANSI_0: return '0';
+        case kVK_ANSI_1: return '1';
+        case kVK_ANSI_2: return '2';
+        case kVK_ANSI_3: return '3';
+        case kVK_ANSI_4: return '4';
+        case kVK_ANSI_5: return '5';
+        case kVK_ANSI_6: return '6';
+        case kVK_ANSI_7: return '7';
+        case kVK_ANSI_8: return '8';
+        case kVK_ANSI_9: return '9';
+        default: return 0u;
+    }
+}
+
+// Resolve a chord's lowercase key scalar. For Cmd/Ctrl chords without Option,
+// number-row keys resolve to their ASCII digit (so AZERTY/Czech Cmd+1 yields '1'
+// instead of '&' or '+'). Other printable ASCII stays untouched so US, Dvorak,
+// AZERTY, QWERTZ, and Command-mapped layouts keep their own keys. When Cmd or
+// Ctrl is held and the active layout produced a non-ASCII or empty character
+// (e.g. Cyrillic, Greek, Hebrew, Arabic, Korean), translate the hardware keycode
+// through `ascii_layout` (with ANSI fallback). Plain, Shift, and Option-only
+// input is never remapped.
 static inline uint32_t ui_resolve_shortcut_scalar(uint32_t ch, uint32_t mods, unsigned short key_code,
                                                   const UCKeyboardLayout *ascii_layout, UInt32 kbd_type) {
     ch = ui_ascii_lower(ch);
     if ((mods & (UI_MOD_CMD | UI_MOD_CTRL)) == 0u) return ch;
-    if (ui_is_printable_ascii(ch)) return ch;
     if (ch >= 0xF700u && ch <= 0xF8FFu) return ch;
+    uint32_t num_digit = ((mods & UI_MOD_OPT) == 0u) ? ui_number_row_digit(key_code) : 0u;
+    if (num_digit != 0u) {
+        if (ch >= '0' && ch <= '9') return ch;
+        if (ascii_layout) {
+            uint32_t shifted = ui_translate_layout_ascii(ascii_layout, kbd_type, key_code, (UInt32)(shiftKey >> 8));
+            if (shifted >= '0' && shifted <= '9') return shifted;
+        }
+        return num_digit;
+    }
+    if (ui_is_printable_ascii(ch)) return ch;
     if (ascii_layout) {
         if ((mods & UI_MOD_CMD) != 0u) {
             uint32_t cmd_ch = ui_translate_layout_ascii(ascii_layout, kbd_type, key_code, (UInt32)(cmdKey >> 8));
@@ -184,12 +211,17 @@ static inline uint32_t ui_resolve_shortcut_scalar(uint32_t ch, uint32_t mods, un
 }
 
 // Main-thread wrapper that queries the current ASCII-capable layout only when a
-// Cmd/Ctrl chord actually needs a fallback.
+// Cmd/Ctrl chord actually needs a fallback or number-row digit resolution.
 static inline uint32_t ui_resolve_shortcut_scalar_current(uint32_t ch, uint32_t mods, unsigned short key_code) {
     uint32_t lowered = ui_ascii_lower(ch);
     if ((mods & (UI_MOD_CMD | UI_MOD_CTRL)) == 0u ||
-        ui_is_printable_ascii(lowered) ||
         (lowered >= 0xF700u && lowered <= 0xF8FFu)) {
+        return lowered;
+    }
+    bool needs_digit = (mods & UI_MOD_OPT) == 0u &&
+                       ui_number_row_digit(key_code) != 0u &&
+                       (lowered < '0' || lowered > '9');
+    if (!needs_digit && ui_is_printable_ascii(lowered)) {
         return lowered;
     }
     TISInputSourceRef src = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();

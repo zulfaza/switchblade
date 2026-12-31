@@ -1,6 +1,7 @@
 // Synthetic cards + in-memory image slots only. Never instantiate CNContactStore.
 // clang -fobjc-arc -Wall -Wextra -Werror -Ilibs/ui/mac -framework Cocoa -framework Contacts -framework ImageIO tests/contacts_mac.m -o .build/test-contacts && .build/test-contacts
 #import "../libs/switchblade_host/mac/contacts_mac.m"
+#include "../libs/switchblade_host/mac/clip_blob_mem.c"
 #import "../libs/switchblade_host/mac/thumb_mac.m"
 #include <assert.h>
 
@@ -31,7 +32,7 @@ static void finish_inflight_thumb(SwitchbladeThumbCache *tc, uint64_t key) {
     bool queued = mark_inflight_locked(tc, key, 0);
     pthread_mutex_unlock(&tc->mu);
     assert(queued);
-    commit_ready_thumb(tc, key, 0, 1, 1, calloc(1, 4));
+    commit_ready_thumb(tc, key, 0, 0, 1, 1, calloc(1, 4));
 }
 
 static void cards(void) {
@@ -67,6 +68,33 @@ static void cards(void) {
     assert([block componentsSeparatedByString:@"@"].count == 2);
     c.givenName = @"";
     assert([g2_contact_block(c, 1) hasSuffix:@"E\t\tada+news@example.org\n"]);
+    // #1281: long readable addresses containing a year or date stay listed, with or without a name.
+    for (NSString *email in @[
+        @"christopherrobinson1985@example.org",
+        @"christopher.robinson.1985@example.org",
+        @"christopher_robinson1985@example.org",
+        @"maria-fernanda-lopez-2019@example.org",
+        @"john_smith_photography_1984@example.org",
+        @"reservations-2024-toronto@example.org",
+        @"christopheralexander1985@example.org",
+        @"b2b-support-2024-london-uk@example.org",
+    ]) {
+        c.emailAddresses = @[[CNLabeledValue labeledValueWithLabel:nil value:email]];
+        c.givenName = @"Sam";
+        assert([g2_contact_block(c, 1) containsString:email]);
+        c.givenName = @"";
+        assert([g2_contact_block(c, 1) containsString:email]);
+    }
+    // Opaque interleaved machine-generated tokens stay hidden.
+    for (NSString *opaque in @[
+        @"a2k9m1j7p6l8e5k9b4rn5tqg@example.org",
+        @"01ARZ3NDEKTSV4RRFFQ69G5FAV@example.org",
+        @"xK9_m2P-q7R4s1T8v3W6y0Z2@example.org",
+    ]) {
+        c.givenName = @"";
+        c.emailAddresses = @[[CNLabeledValue labeledValueWithLabel:nil value:opaque]];
+        assert(!g2_contact_block(c, 1));
+    }
     c.emailAddresses = @[];
     c.givenName = @"  Zoë ";
     c.imageData = demo_contact_image();
@@ -108,10 +136,39 @@ static void snapshots(void) {
     assert(releases == 2);
 }
 
+static void truncation(void) {
+    assert([kContactsTruncRow lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == kContactsTruncBytes);
+    NSString *row = @"C\tid1\tAda\tAda\t\t\t\t\t0\t0\t0\t\t0\n";
+    NSUInteger rowBytes = [row lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+
+    // Card-count cap sets truncated and leaves room for TRUNCATED\t1 after STATUS.
+    NSMutableString *out = [NSMutableString stringWithString:@"STATUS\tok\n"];
+    NSUInteger header = out.length, bytes = header, count = 0;
+    BOOL trunc = NO;
+    assert(contacts_append_block(out, &bytes, &count, 1, 1024, row, &trunc) && !trunc && count == 1);
+    assert(!contacts_append_block(out, &bytes, &count, 1, 1024, row, &trunc) && trunc && count == 1);
+    [out insertString:kContactsTruncRow atIndex:header];
+    assert([out hasPrefix:@"STATUS\tok\nTRUNCATED\t1\nC\tid1\t"]);
+
+    // Byte cap reserves kContactsTruncBytes plus NUL so inserting the marker never overflows.
+    NSUInteger exactCap = header + rowBytes + kContactsTruncBytes + 1;
+    out = [NSMutableString stringWithString:@"STATUS\tok\n"];
+    bytes = header; count = 0; trunc = NO;
+    assert(contacts_append_block(out, &bytes, &count, 10, exactCap, row, &trunc) && !trunc && count == 1);
+    assert(!contacts_append_block(out, &bytes, &count, 10, exactCap, row, &trunc) && trunc && count == 1);
+    [out insertString:kContactsTruncRow atIndex:header];
+    assert([out lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == exactCap - 1);
+
+    out = [NSMutableString stringWithString:@"STATUS\tok\n"];
+    bytes = header; count = 0; trunc = NO;
+    assert(!contacts_append_block(out, &bytes, &count, 10, exactCap - 1, row, &trunc) && trunc && count == 0);
+}
+
 int main(void) {
     @autoreleasepool {
         cards();
         snapshots();
-        puts("Contacts: synthetic filtering, identity, thumbnail reuse, revocation and late uploads PASS");
+        truncation();
+        puts("Contacts: synthetic filtering, identity, thumbnail reuse, revocation, late uploads and truncation PASS");
     }
 }

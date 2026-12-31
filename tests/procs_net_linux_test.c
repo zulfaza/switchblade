@@ -15,11 +15,36 @@
 #include "os_linux_procs.h"
 #include "watch_linux_internal.h"
 #include <assert.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <sys/inotify.h>
 
+static _Atomic bool g_allow_launch = false;
+static _Atomic bool g_has_notify_send = false;
+static _Atomic int  g_launches = 0;
+static _Atomic int  g_notify_calls = 0;
+static char         g_last_notify_title[128];
+static char         g_last_notify_body[256];
+
 // Minimal link stubs for unrelated host modules.
-bool gui2_linux_has_cmd(const char *cmd) { (void)cmd; return false; }
-bool gui2_linux_spawn_detached(char *const argv[]) { (void)argv; return false; }
+bool gui2_linux_has_cmd(const char *cmd) {
+    if (!cmd) return false;
+    if (strcmp(cmd, "notify-send") == 0) return atomic_load(&g_has_notify_send);
+    return atomic_load(&g_allow_launch);
+}
+bool gui2_linux_spawn_detached(char *const argv[]) {
+    if (argv && argv[0] && strcmp(argv[0], "notify-send") == 0) {
+        if (argv[1] && argv[2] && argv[3] && argv[4]) {
+            snprintf(g_last_notify_title, sizeof(g_last_notify_title), "%s", argv[3]);
+            snprintf(g_last_notify_body, sizeof(g_last_notify_body), "%s", argv[4]);
+        }
+        atomic_fetch_add(&g_notify_calls, 1);
+        return true;
+    }
+    if (!atomic_load(&g_allow_launch)) return false;
+    atomic_fetch_add(&g_launches, 1);
+    return true;
+}
 bool gui2_linux_find_desktop_icon(const char *p, char *o, uint64_t sz) {
     (void)p; (void)o; (void)sz; return false;
 }
@@ -29,7 +54,10 @@ int  os_lin_move_fd_above_stdio_cloexec(int fd) { return fd; }
 bool os_lin_has_terminal(void) { return false; }
 bool os_lin_spawn_detached_exec(const char *p, char *const argv[], const char *wd,
                                 bool term, size_t argc) {
-    (void)p; (void)argv; (void)wd; (void)term; (void)argc; return false;
+    (void)p; (void)argv; (void)wd; (void)term; (void)argc;
+    if (!atomic_load(&g_allow_launch)) return false;
+    atomic_fetch_add(&g_launches, 1);
+    return true;
 }
 size_t gui2_linux_run_child(char *const argv[], const Gui2LinuxChildOpts *opts,
                             char *out, size_t cap, int *out_exit_code) {
@@ -273,6 +301,12 @@ static void test_sysmon_net_skips_bridges_and_vlans(void) {
         "eth0.10",
         "bond0", "bond0/bonding",
         "agg0",
+        "office",
+        "nordlynx",
+        "tailscale0",
+        "zt0",
+        "xfrm0",
+        "wwan0", "wwan0/device",
         "config",
     };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
@@ -289,6 +323,30 @@ static void test_sysmon_net_skips_bridges_and_vlans(void) {
     write_file(p, "DEVTYPE=vlan\nINTERFACE=eth0.10\nIFINDEX=5\n");
     snprintf(p, sizeof(p), "%s/agg0/uevent", sys_net);
     write_file(p, "DEVTYPE=bond\nINTERFACE=agg0\nIFINDEX=6\n");
+    snprintf(p, sizeof(p), "%s/eth0/type", sys_net);
+    write_file(p, "1\n");
+    snprintf(p, sizeof(p), "%s/eth1/type", sys_net);
+    write_file(p, "1\n");
+    // #1069: WireGuard (arbitrary name), TUN/TAP (tailscale0, zt0), and virtual ARPHRD_NONE (xfrm0).
+    snprintf(p, sizeof(p), "%s/office/uevent", sys_net);
+    write_file(p, "DEVTYPE=wireguard\nINTERFACE=office\nIFINDEX=7\n");
+    snprintf(p, sizeof(p), "%s/nordlynx/uevent", sys_net);
+    write_file(p, "DEVTYPE=wireguard\nINTERFACE=nordlynx\nIFINDEX=8\n");
+    snprintf(p, sizeof(p), "%s/tailscale0/uevent", sys_net);
+    write_file(p, "INTERFACE=tailscale0\nIFINDEX=9\n");
+    snprintf(p, sizeof(p), "%s/tailscale0/tun_flags", sys_net);
+    write_file(p, "0x1001\n");
+    snprintf(p, sizeof(p), "%s/tailscale0/type", sys_net);
+    write_file(p, "65534\n");
+    snprintf(p, sizeof(p), "%s/zt0/tun_flags", sys_net);
+    write_file(p, "0x1002\n");
+    snprintf(p, sizeof(p), "%s/zt0/type", sys_net);
+    write_file(p, "1\n");
+    snprintf(p, sizeof(p), "%s/xfrm0/type", sys_net);
+    write_file(p, "65534\n");
+    // Physical raw-IP WWAN modem exposes a parent device/ and must stay counted.
+    snprintf(p, sizeof(p), "%s/wwan0/type", sys_net);
+    write_file(p, "65534\n");
 
     // /proc/net/vlan/vlan20 (absent from sysfs, e.g. netns without remounted /sys) + config summary.
     snprintf(p, sizeof(p), "%s/config", proc_vlan);
@@ -310,6 +368,12 @@ static void test_sysmon_net_skips_bridges_and_vlans(void) {
         "vlan20: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n"
         " bond0: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n"
         "  agg0: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n"
+        "office: 900 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"
+        "nordlynx: 900 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"
+        "tailscale0: 900 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"
+        "   zt0: 900 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"
+        " xfrm0: 900 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"
+        " wwan0: 700 1 0 0 0 0 0 0 250 1 0 0 0 0 0 0\n"
         "config: 10 1 0 0 0 0 0 0 10 1 0 0 0 0 0 0\n");
 
     size_t n = os_lin_sysmon_net_from(proc_dev, sys_net, out, sizeof(out) - 1u);
@@ -321,12 +385,18 @@ static void test_sysmon_net_skips_bridges_and_vlans(void) {
     assert(strstr(out, "vlan20:") == NULL);
     assert(strstr(out, "bond0:") == NULL);
     assert(strstr(out, "agg0:") == NULL);
+    assert(strstr(out, "office:") == NULL);
+    assert(strstr(out, "nordlynx:") == NULL);
+    assert(strstr(out, "tailscale0:") == NULL);
+    assert(strstr(out, "zt0:") == NULL);
+    assert(strstr(out, "xfrm0:") == NULL);
     assert(strstr(out, "NETDEV\t    lo: 5 ") != NULL);
     assert(strstr(out, "NETDEV\t  eth0: 1000 ") != NULL);
     assert(strstr(out, "NETDEV\t  eth1: 2000 ") != NULL);
     assert(strstr(out, "NETDEV\t wlan0: 300 ") != NULL);
+    assert(strstr(out, "NETDEV\t wwan0: 700 ") != NULL);
     assert(strstr(out, "NETDEV\tconfig: 10 ") != NULL);
-    assert(count_substr(out, "NETDEV\t") == 5);
+    assert(count_substr(out, "NETDEV\t") == 6);
 
     rm_rf(base);
 }
@@ -563,7 +633,115 @@ static void test_chromium_webapp_isolation(void) {
     rm_rf(base);
 }
 
+static volatile sig_atomic_t g_got_term = 0;
+static void on_slow_term(int sig) { (void)sig; g_got_term = 1; }
+
+static int run_slow_exit_child(const char *ready_path, int delay_ms) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_slow_term;
+    if (sigaction(SIGTERM, &sa, NULL) != 0) return 2;
+    int fd = open(ready_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return 3;
+    (void)close(fd);
+    while (!g_got_term) pause();
+    if (delay_ms > 0) {
+        struct timespec ts = { .tv_sec = delay_ms / 1000, .tv_nsec = (long)(delay_ms % 1000) * 1000000L };
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    }
+    return 0;
+}
+
+static void copy_file_exec(const char *src, const char *dst) {
+    int in = open(src, O_RDONLY);
+    assert(in >= 0);
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0700);
+    assert(out >= 0);
+    char buf[16384];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out, buf + off, (size_t)(n - off));
+            assert(w > 0);
+            off += w;
+        }
+    }
+    assert(n == 0);
+    assert(close(in) == 0);
+    assert(close(out) == 0);
+}
+
+static pid_t spawn_slow_app(const char *exe, const char *ready_path, const char *delay_ms) {
+    (void)unlink(ready_path);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        execl(exe, "sbdemoapp", "--slow-exit", ready_path, delay_ms, (char *)NULL);
+        _exit(127);
+    }
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+    for (int i = 0; i < 150; i++) {
+        if (access(ready_path, F_OK) == 0) return pid;
+        nanosleep(&ts, NULL);
+    }
+    (void)kill(pid, SIGKILL);
+    (void)waitpid(pid, NULL, 0);
+    assert(!"slow-exit child did not become ready");
+    return -1;
+}
+
+static void test_restart_slow_quit_and_hide(void) {
+    assert(OS_LIN_RESTART_WAIT_MS == 60000u);
+    char base[] = "/tmp/sb-restart-XXXXXX";
+    assert(mkdtemp(base) != NULL);
+    char exe[512], desk[512], ready[512], content[1024];
+    snprintf(exe, sizeof(exe), "%s/sbdemoapp", base);
+    snprintf(desk, sizeof(desk), "%s/sbdemoapp.desktop", base);
+    snprintf(ready, sizeof(ready), "%s/ready", base);
+    copy_file_exec("/proc/self/exe", exe);
+    snprintf(content, sizeof(content),
+             "[Desktop Entry]\nType=Application\nName=Demo App\nExec=%s\n", exe);
+    write_file(desk, content);
+
+    // Hide is unsupported on Linux and returns 0 for a running app (#1021).
+    pid_t pid = spawn_slow_app(exe, ready, "0");
+    assert(switchblade_mac_app_lifecycle((const uint8_t *)desk, strlen(desk), SWITCHBLADE_APP_OP_HIDE) == 0);
+    assert(kill(pid, SIGKILL) == 0);
+    (void)waitpid(pid, NULL, 0);
+
+    // Restart still relaunches an app that takes longer than 4 seconds to exit (#1020).
+    atomic_store(&g_launches, 0);
+    atomic_store(&g_notify_calls, 0);
+    atomic_store(&g_allow_launch, true);
+    atomic_store(&g_has_notify_send, true);
+    pid = spawn_slow_app(exe, ready, "5000");
+    assert(switchblade_mac_app_lifecycle((const uint8_t *)desk, strlen(desk), SWITCHBLADE_APP_OP_RESTART) == 1);
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+    for (int i = 0; i < 60 && atomic_load(&g_launches) == 0; i++) nanosleep(&ts, NULL);
+    assert(atomic_load(&g_launches) == 1);
+    assert(atomic_load(&g_notify_calls) == 0);
+
+    // Timeout notice strips .desktop, folds control bytes, and invokes notify-send.
+    g_last_notify_title[0] = '\0';
+    g_last_notify_body[0] = '\0';
+    os_lin_restart_notify_timeout("/tmp/my\teditor.desktop");
+    assert(atomic_load(&g_notify_calls) == 1);
+    assert(strcmp(g_last_notify_title, "Restart timed out") == 0);
+    assert(strcmp(g_last_notify_body, "my editor is still running") == 0);
+
+    atomic_store(&g_allow_launch, false);
+    atomic_store(&g_has_notify_send, false);
+    rm_rf(base);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--slow-exit") == 0) {
+        return run_slow_exit_child(argv[2], atoi(argv[3]));
+    }
     if (argc == 2 && strcmp(argv[1], "--live-netns") == 0) {
         test_sysmon_net_live_netns();
         return 0;
@@ -572,6 +750,7 @@ int main(int argc, char **argv) {
     test_sysmon_net_skips_bridges_and_vlans();
     test_chrome_and_libreoffice_matching();
     test_chromium_webapp_isolation();
+    test_restart_slow_quit_and_hide();
     printf("procs_net_linux_test: ok\n");
     return 0;
 }

@@ -24,8 +24,19 @@ typedef enum {
     SNIP_TRIGGER_DELIMITER_REMOVED = 2,
 } SnipTrigger;
 
-static inline bool snip_unichar_is_ascii_alnum(unichar c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+static inline bool snip_is_word_char(UTF32Char c) {
+    if (c < 0x80u) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    return CFCharacterSetIsLongCharacterMember(CFCharacterSetGetPredefined(kCFCharacterSetAlphaNumeric), c);
+}
+
+static inline bool snip_utf16_ends_word(const unichar *buf, uint32_t len) {
+    if (len == 0u) return false;
+    UTF32Char c = buf[len - 1u];
+    if (len >= 2u && CFStringIsSurrogateLowCharacter((UniChar)c) &&
+        CFStringIsSurrogateHighCharacter(buf[len - 2u])) {
+        c = CFStringGetLongCharacterForSurrogatePair(buf[len - 2u], (UniChar)c);
+    }
+    return snip_is_word_char(c);
 }
 
 @interface SwitchbladeSnippetRule : NSObject
@@ -46,10 +57,12 @@ static inline bool snip_unichar_is_ascii_alnum(unichar c) {
         _payloadUtf8 = [[NSString stringWithFormat:@"%@\n%@", kw, tpl] dataUsingEncoding:NSUTF8StringEncoding];
         _kwLen = kw.length;
         [kw getCharacters:_kwBuf range:NSMakeRange(0, _kwLen)];
-        unichar c0 = _kwBuf[0];
-        _requiresWordBoundary = (c0 >= 'a' && c0 <= 'z') ||
-                                (c0 >= 'A' && c0 <= 'Z') ||
-                                (c0 >= '0' && c0 <= '9');
+        UTF32Char c0 = _kwBuf[0];
+        if (_kwLen >= 2u && CFStringIsSurrogateHighCharacter(_kwBuf[0]) &&
+            CFStringIsSurrogateLowCharacter(_kwBuf[1])) {
+            c0 = CFStringGetLongCharacterForSurrogatePair(_kwBuf[0], _kwBuf[1]);
+        }
+        _requiresWordBoundary = snip_is_word_char(c0);
     }
     return self;
 }
@@ -157,7 +170,7 @@ static SwitchbladeSnippetRule *snip_match_rule(NSArray<SwitchbladeSnippetRule *>
         uint32_t start = len - klen;
         if (memcmp(buf + start, [rule kwChars], (size_t)klen * sizeof(unichar)) != 0) continue;
         if (rule.requiresWordBoundary) {
-            bool at_boundary = (start == 0u) ? boundary_before : !snip_unichar_is_ascii_alnum(buf[start - 1u]);
+            bool at_boundary = (start == 0u) ? boundary_before : !snip_utf16_ends_word(buf, start);
             if (!at_boundary) continue;
         }
         return rule;

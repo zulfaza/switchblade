@@ -121,8 +121,12 @@ static size_t append_pactl_devs(bool is_input, const char *def_name,
 }
 
 static uint64_t os_lin_audio_read(uint8_t *buf, uint64_t cap) {
-    if (!buf || cap == 0 || !os_lin_has_cmd("pactl")) return 0;
+    if (!buf || cap == 0) return 0;
     g_audio_dev_count = 0;
+    if (!os_lin_has_cmd("pactl")) {
+        int w = snprintf((char *)buf, (size_t)cap, "ERROR\tInstall pactl to control audio\n");
+        return (w > 0 && (size_t)w < (size_t)cap) ? (uint64_t)w : 0;
+    }
     char def_sink[256] = { 0 }, def_src[256] = { 0 }, vol_s[256] = { 0 }, mute_s[128] = { 0 };
     int code = 0;
     // Read sink and source defaults independently (a desktop without a mic has no default source),

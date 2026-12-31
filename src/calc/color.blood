@@ -37,13 +37,23 @@ priv struct ColorPair {
     second: ColorRgba,
 }
 
+@derive(Copy, Eq)
+priv enum ColorUnit {
+    None,
+    Pct,
+    Deg,
+    Grad,
+    Rad,
+    Turn,
+}
+
 @derive(Copy)
 priv struct ColorNum {
     value: f64,
     mant: u64,
     scale: u64,
     neg: bool,
-    pct: bool,
+    unit: ColorUnit,
     end: u64,
 }
 
@@ -53,7 +63,7 @@ priv struct ColorArg {
     mant: u64,
     scale: u64,
     neg: bool,
-    pct: bool,
+    unit: ColorUnit,
 }
 
 priv struct ColorArgs {
@@ -76,7 +86,7 @@ priv fn color_parse_hex(text: str) -> Option<ColorRgba> {
     .Some(ColorRgba { r: chans[0], g: chans[1], b: chans[2], a })
 }
 
-/// A plain decimal ("12", "-3.5", ".5") with an optional "%" suffix; no exponents or words.
+/// A plain decimal ("12", "-3.5", ".5") with an optional "%" or CSS angle unit suffix.
 priv fn color_parse_num(s: str, at: u64) -> Option<ColorNum> {
     let i = at
     let neg = false
@@ -117,10 +127,24 @@ priv fn color_parse_num(s: str, at: u64) -> Option<ColorNum> {
         mant = mant / 10
         dec_scale = dec_scale - 1
     }
-    let pct = i < s.len() && s.byte(i) == '%'
-    if pct { i = i + 1 }
+    let unit = if i < s.len() && s.byte(i) == '%' {
+        i = i + 1
+        ColorUnit.Pct
+    } else if i < s.len() && std.text.is_ascii_alpha(s.byte(i)) {
+        let u_start = i
+        while i < s.len() && std.text.is_ascii_alpha(s.byte(i)) { i = i + 1 }
+        match s[u_start..i] {
+            "deg" => ColorUnit.Deg,
+            "grad" => ColorUnit.Grad,
+            "rad" => ColorUnit.Rad,
+            "turn" => ColorUnit.Turn,
+            _ => return .None,
+        }
+    } else {
+        ColorUnit.None
+    }
     let value = if neg { -whole } else { whole }
-    Option<ColorNum>.Some(ColorNum { value, mant, scale: dec_scale, neg, pct, end: i })
+    Option<ColorNum>.Some(ColorNum { value, mant, scale: dec_scale, neg, unit, end: i })
 }
 
 /// Three or four components, either all comma-separated or space-separated with the
@@ -138,7 +162,7 @@ priv fn color_parse_args(inner: str) -> Option<ColorArgs> {
             .Some(n) => n,
             .None => { ok = false; break () },
         }
-        items.push(ColorArg { value: num.value, mant: num.mant, scale: num.scale, neg: num.neg, pct: num.pct })
+        items.push(ColorArg { value: num.value, mant: num.mant, scale: num.scale, neg: num.neg, unit: num.unit })
         let next = skip_spaces(inner, num.end)
         if next >= inner.len() {
             done = true
@@ -169,9 +193,27 @@ priv fn color_parse_args(inner: str) -> Option<ColorArgs> {
     Option<ColorArgs>.Some(ColorArgs { items, has_alpha: n == 4 })
 }
 
+@budget(max_heap_allocs: 0)
+priv fn color_is_num_or_pct(u: ColorUnit) -> bool {
+    u == ColorUnit.None || u == ColorUnit.Pct
+}
+
+/// Convert a CSS `<hue>` (plain degrees or `deg`/`grad`/`rad`/`turn`) to degrees.
+@budget(max_heap_allocs: 0)
+priv fn color_hue_deg(arg: ColorArg) -> Option<f64> {
+    match arg.unit {
+        ColorUnit.None | ColorUnit.Deg => .Some(arg.value),
+        ColorUnit.Grad => .Some(arg.value * 0.9),
+        ColorUnit.Rad => .Some(arg.value * COLOR_DEG_PER_RAD),
+        ColorUnit.Turn => .Some(arg.value * 360.0),
+        ColorUnit.Pct => .None,
+    }
+}
+
 /// Alpha as 0..=1 or 0%..=100%, rounded to a byte.
 priv fn color_alpha_arg(arg: ColorArg) -> Option<u8> {
-    let v = if arg.pct { arg.value / 100.0 } else { arg.value }
+    if !color_is_num_or_pct(arg.unit) { return .None }
+    let v = if arg.unit is ColorUnit.Pct { arg.value / 100.0 } else { arg.value }
     if v < 0.0 || v > 1.0 { return .None }
     Option<u8>.Some(color_round_u8(v * 255.0))
 }
@@ -182,9 +224,11 @@ priv fn color_args_alpha(args: ColorArgs) -> Option<u8> {
 
 /// An rgb() channel: 0..=255, or 0%..=100%.
 priv fn color_channel_arg(arg: ColorArg) -> Option<u8> {
-    let max = if arg.pct { 100.0 } else { 255.0 }
+    if !color_is_num_or_pct(arg.unit) { return .None }
+    let is_pct = arg.unit is ColorUnit.Pct
+    let max = if is_pct { 100.0 } else { 255.0 }
     if arg.value < 0.0 || arg.value > max { return .None }
-    let v = if arg.pct { arg.value * 255.0 / 100.0 } else { arg.value }
+    let v = if is_pct { arg.value * 255.0 / 100.0 } else { arg.value }
     Option<u8>.Some(color_round_u8(v))
 }
 
@@ -200,6 +244,7 @@ priv fn color_parse_rgb(inner: str) -> Option<ColorRgba> {
 /// A saturation or lightness of 0..=100, with or without "%", kept in 0..=100 to avoid
 /// premature rounding before HSL conversion.
 priv fn color_unit_pct(arg: ColorArg) -> Option<f64> {
+    if !color_is_num_or_pct(arg.unit) { return .None }
     if arg.value < 0.0 || arg.value > 100.0 { return .None }
     Option<f64>.Some(arg.value)
 }
@@ -207,27 +252,31 @@ priv fn color_unit_pct(arg: ColorArg) -> Option<f64> {
 priv fn color_parse_hsl(inner: str) -> Option<ColorRgba> {
     let args = color_parse_args(inner) ?? return .None
     let hue = args.items[0]
-    if hue.pct { return .None }
+    let hue_deg = color_hue_deg(hue) ?? return .None
     let s_arg = args.items[1]
     let l_arg = args.items[2]
     let s = color_unit_pct(s_arg) ?? return .None
     let l = color_unit_pct(l_arg) ?? return .None
     let a = color_args_alpha(args) ?? return .None
-    if color_from_hsl_exact(hue, s_arg, l_arg, a) is .Some(c) { return .Some(c) }
-    Option<ColorRgba>.Some(color_from_hsl(color_wrap_hue(hue.value), s, l, a))
+    if hue.unit is ColorUnit.None || hue.unit is ColorUnit.Deg {
+        if color_from_hsl_exact(hue, s_arg, l_arg, a) is .Some(c) { return .Some(c) }
+    }
+    Option<ColorRgba>.Some(color_from_hsl(color_wrap_hue(hue_deg), s, l, a))
 }
 
-/// oklch(L C H): L in 0..=1 or 0%..=100%, C >= 0 (100% = 0.4), H in degrees.
+/// oklch(L C H): L in 0..=1 or 0%..=100%, C >= 0 (100% = 0.4), H as a CSS hue angle.
 priv fn color_parse_oklch(inner: str) -> Option<ColorRgba> {
     let args = color_parse_args(inner) ?? return .None
     let la = args.items[0]
     let ca = args.items[1]
     let ha = args.items[2]
-    let l = if la.pct { la.value / 100.0 } else { la.value }
-    let c = if ca.pct { ca.value * 0.004 } else { ca.value }
-    if !(l >= 0.0 && l <= 1.0 && c >= 0.0 && c <= 1.0) || ha.pct { return .None }
+    if !color_is_num_or_pct(la.unit) || !color_is_num_or_pct(ca.unit) { return .None }
+    let h = color_hue_deg(ha) ?? return .None
+    let l = if la.unit is ColorUnit.Pct { la.value / 100.0 } else { la.value }
+    let c = if ca.unit is ColorUnit.Pct { ca.value * 0.004 } else { ca.value }
+    if !(l >= 0.0 && l <= 1.0 && c >= 0.0 && c <= 1.0) { return .None }
     let a = color_args_alpha(args) ?? return .None
-    Option<ColorRgba>.Some(color_from_oklch(l, c, color_wrap_hue(ha.value), a))
+    Option<ColorRgba>.Some(color_from_oklch(l, c, color_wrap_hue(h), a))
 }
 
 /// The text between "name(" and a final ")", when `text` has that shape.

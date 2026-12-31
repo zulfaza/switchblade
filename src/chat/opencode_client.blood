@@ -55,6 +55,14 @@ pub struct OcAskSpec {
     pub can_retry_404: bool = false
 }
 
+/// Parameters for replying to a pending OpenCode permission prompt.
+pub struct OcPermReply {
+    pub sid: str = ""
+    pub req_id: str = ""
+    pub decision: str = ""
+    pub label: str = ""
+}
+
 pub enum OcOpKind {
     Sse,
     ProbeInfo,
@@ -67,14 +75,14 @@ pub enum OcOpKind {
     CreateSession { ask: OcAskSpec, is_retry_404: bool },
     Prompt { ask: OcAskSpec },
     GenerateText { seq: u64, legacy: bool, retried_ep: bool },
-    Interrupt { sid: str },
+    Interrupt { sid: str, notify: bool = false, label: str = "" },
     Delete { sid: str },
     Unrestrict,
     GradInterrupt { sid: str, title: str, dir: str },
     GradPatch { sid: str, title: str, dir: str },
     GradMove { sid: str, title: str, dir_base: str },
-    PermLookup { sid: str, decision: str },
-    PermReply { sid: str },
+    PermLookup { sid: str, decision: str, label: str = "" },
+    PermReply { sid: str, perm_id: str, approve: bool = true, label: str = "" },
 }
 
 pub enum OcDeferredOp {
@@ -122,6 +130,10 @@ pub struct OcNetState {
     pub inflight: Vec<OcInflight> = []
     pub created_sids: Vec<str> = []
     pub graduated_sids: Vec<str> = []
+    pub quick_sessions: Vec<OcQuickSession> = []
+    pub quick_sids_dirty: bool = false
+    /// True when an existing `chat-quick-sids.txt` could not be read (blocks overwriting it).
+    pub quick_sids_read_failed: bool = false
     pub list_pending: OcListGather = OcListGather {}
     pub pending_records: Vec<OcEvent> = []
     pub pending_turns: Vec<u64> = []
@@ -249,9 +261,19 @@ priv fn occ_flush_deferred(mut s: OcNetState, target: str, env: OcEnv, mut out: 
     }
     for i in 0..run.len() {
         match run[i] {
-            OcDeferredOp.Delete { sid } => if !occ_has_str(s.graduated_sids, sid) { let _ = occ_send(mut s, env, false, "DELETE", "/api/session/$sid", "", 2500, 0, "application/json", OcOpKind.Delete { sid: sid.clone() }, mut out) }
-            OcDeferredOp.Unrestrict { sid } => { let _ = occ_send(mut s, env, false, "PATCH", "/api/session/$sid", "{\"permissions\":$OC_READ_ONLY_PERMS_JSON}", 2500, 0, "application/json", OcOpKind.Unrestrict, mut out) }
-            OcDeferredOp.Graduate { sid, title, dir } => occ_send_graduate(mut s, sid, title, dir, true, env, mut out)
+            OcDeferredOp.Delete { sid } => if !occ_has_str(s.graduated_sids, sid) && !occ_is_uncreated_local(s, sid) {
+                let _ = occ_send(mut s, env, false, "DELETE", "/api/session/$sid", "", 2500, 0, "application/json", OcOpKind.Delete { sid: sid.clone() }, mut out)
+            }
+            OcDeferredOp.Unrestrict { sid } => if !occ_is_uncreated_local(s, sid) {
+                let _ = occ_send(mut s, env, false, "PATCH", "/api/session/$sid", "{\"permissions\":$OC_READ_ONLY_PERMS_JSON}", 2500, 0, "application/json", OcOpKind.Unrestrict, mut out)
+            }
+            OcDeferredOp.Graduate { sid, title, dir } => if occ_is_uncreated_local(s, sid) {
+                occ_drop_str(mut s.graduated_sids, sid)
+                oc_sse_unmark_graduated(mut s.sse_dec, sid)
+                occ_emit(mut s, mut out, 0, OcEvent.GraduateFailed { sid: sid.clone(), msg: "Session create failed" })
+            } else {
+                occ_send_graduate(mut s, sid, title, dir, true, env, mut out)
+            }
         }
     }
 }
@@ -507,7 +529,7 @@ priv fn occ_send_create(mut s: OcNetState, ask: OcAskSpec, is_retry_404: bool, e
     // uses its own working directory instead of rejecting prompts with LocationNotFoundError.
     let is_local = oc_resolve_endpoint_cached(s.auth, env).trust_local
     let loc = if is_local && ask.dir.len() > 0 { ",\"location\":{\"directory\":${jstr(ask.dir)}}" } else { "" }
-    let body = "{\"id\":${jstr(ask.sid)},\"title\":\"Switchblade Chat\"$loc${ask.create_extra}}"
+    let body = "{\"title\":\"Switchblade Chat\"$loc${ask.create_extra}}"
     let _ = occ_send(mut s, env, false, "POST", "/api/session", body, 2500, 0, "application/json", OcOpKind.CreateSession { ask: ask.clone(), is_retry_404 }, mut out)
 }
 
@@ -521,7 +543,7 @@ priv fn occ_send_prompt(mut s: OcNetState, ask: OcAskSpec, env: OcEnv, mut out: 
 priv fn occ_interrupt_inflight(s: OcNetState, sid: str) -> bool {
     if sid.len() == 0 { return false }
     for i in 0..s.inflight.len() {
-        if s.inflight[i].kind is OcOpKind.Interrupt { sid: isid } && isid == sid { return true }
+        if s.inflight[i].kind is OcOpKind.Interrupt { sid: isid, .. } && isid == sid { return true }
     }
     false
 }
@@ -533,7 +555,7 @@ priv fn occ_try_resume_waiting(mut s: OcNetState, env: OcEnv, now_ns: u64, mut o
         s.waiting_for_interrupt = false
         return ()
     }
-    if occ_interrupt_inflight(s, wa.sid) {
+    if occ_interrupt_inflight(s, wa.sid) || occ_create_inflight(s, wa.sid) {
         s.waiting_ask = .Some(wa)
         s.waiting_for_interrupt = true
         return ()

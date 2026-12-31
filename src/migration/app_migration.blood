@@ -20,6 +20,16 @@ priv fn import_actions(st: LauncherState, mut acts: Vec<RowAction>) {
     }
 }
 
+/// Replace `st.catalog.last_import`, unlinking cached clip files held only for the superseded
+/// clipboard import's undo (unless still referenced or retained by `next`).
+priv fn app_set_last_import(mut st: LauncherState, move next: ImportUndo) needs { Store } {
+    let prev = std.mem.take(mut st.catalog.last_import.deferred_unlinks)
+    st.catalog.last_import = next
+    if clip_sweep_allowed(st.clipboard) {
+        app_unlink_clip_paths(st, prev)
+    }
+}
+
 priv fn app_import_clipboard(
     mut st: LauncherState,
     mut vs: LauncherViewState,
@@ -30,12 +40,10 @@ priv fn app_import_clipboard(
     if st.clipboard.read_failed {
         return app_set_toast(mut st, "Couldn't read clipboard.tsv", std.sys.Clock.now())
     }
-    let expected = match host_read_data(st.home, "clipboard.tsv") {
-        ConfigRead.Text { text } => Option<str>.Some(text)
-        ConfigRead.Missing => Option<str>.None
-        ConfigRead.Failed => return app_set_toast(mut st, "Couldn't read clipboard.tsv", std.sys.Clock.now())
+    let (expected_raw, before, need_enc, imp_key) = match clip_read_for_import(st.home, clip_encrypt_active(st), st.rt.clip_enc_key.view_of()) {
+        .Ok(v) => v
+        .Err(msg) => return app_set_toast(mut st, msg, std.sys.Clock.now())
     }
-    let before = expected.clone() ?? ""
     let base = st.clipboard.clone()
     base.retention = st.overrides.clip_retention
     base.max_items = st.overrides.clip_max_items
@@ -48,17 +56,27 @@ priv fn app_import_clipboard(
         skipped: cplan.total_skipped(),
         review: cplan.review,
     }
-    if !host_review_import(host, review_plan, false) || cplan.ready == 0 { return () }
+    if !host_review_import(host, review_plan, false) || cplan.ready == 0 {
+        std.crypto.Wipe.wipe_in_place(mut imp_key)
+        return ()
+    }
     let after_tsv = ClipboardHistory.encode_tsv(cplan.after)
-    if !save_data_if_unchanged(st.home, "clipboard.tsv", expected, after_tsv) {
+    let saved = clip_save_for_import_if_unchanged(st.home, expected_raw, after_tsv, need_enc, imp_key.view_of())
+    std.crypto.Wipe.wipe_in_place(mut imp_key)
+    if !saved {
         return app_set_toast(mut st, "Couldn't save. Check for changes to clipboard.tsv", std.sys.Clock.now())
     }
     let count = cplan.ready
     st.clipboard = cplan.after
-    app_unlink_evicted_clip_files(mut st)
+    st.clipboard.encrypted_on_disk = need_enc
+    let deferred = ClipboardHistory.drain_evicted_images(mut st.clipboard)
     app_restart_clip_text_scan(mut st, host, now_ns)
     paste_deck_sync_total(mut st.overlay.paste_deck, st.clipboard.paste_stack.len())
-    st.catalog.last_import = ImportUndo { file: "clipboard.tsv", before, after: after_tsv }
+    if !need_enc {
+        app_set_last_import(mut st, ImportUndo { file: "clipboard.tsv", before, after: after_tsv, deferred_unlinks: deferred })
+    } else {
+        app_unlink_clip_paths(st, deferred)
+    }
     let stayed = st.mode is ViewMode.Settings | ViewMode.Onboarding
     if st.mode is ViewMode.Root {
         app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
@@ -69,7 +87,7 @@ priv fn app_import_clipboard(
     }
     st.dirty = true
     let noun = if count == 1 { "clip" } else { "clips" }
-    let toast = if stayed { "Imported $count $noun" } else { "Imported $count $noun · ⌘K to undo" }
+    let toast = if stayed || need_enc { "Imported $count $noun" } else { "Imported $count $noun · ⌘K to undo" }
     app_set_toast(mut st, toast, if now_ns > 0 { std.sys.Clock.now() } else { now_ns })
 }
 
@@ -83,8 +101,22 @@ priv fn app_import(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
     }
     if undo && clip_mode {
         if st.catalog.last_import.file != "clipboard.tsv" { return () }
+        if clip_encrypt_active(st) { return app_refuse(mut st, "Undo is unavailable while clipboard encryption is on", now_ns) }
         let expected = Option<str>.Some(st.catalog.last_import.after.clone())
         if !save_data_if_unchanged(st.home, "clipboard.tsv", expected, st.catalog.last_import.before) {
+            if host_read_data(st.home, "clipboard.tsv") is ConfigRead.Text { text }
+                && text != st.catalog.last_import.after {
+                let disk = ClipboardHistory.decode_tsv(text)
+                if clip_sweep_allowed(disk) {
+                    let disk_live = clip_referenced_paths(disk.items)
+                    let drop: Vec<str> = []
+                    for p in st.catalog.last_import.deferred_unlinks {
+                        if !disk_live.contains_str(p) { drop.push(p.clone()) }
+                    }
+                    st.catalog.last_import.deferred_unlinks = []
+                    app_unlink_clip_paths(st, drop)
+                }
+            }
             return app_set_toast(mut st, "Couldn't save. Check for changes to clipboard.tsv", now_ns)
         }
         let was_rec = st.clipboard.recording
@@ -97,7 +129,7 @@ priv fn app_import(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
         st.clipboard = restored
         app_restart_clip_text_scan(mut st, host, now_ns)
         paste_deck_sync_total(mut st.overlay.paste_deck, st.clipboard.paste_stack.len())
-        st.catalog.last_import = ImportUndo {}
+        app_set_last_import(mut st, ImportUndo {})
         app_refresh_clip_keep_local(mut st, Option<ClipId>.None, now_epoch_s())
         st.dirty = true
         return app_set_toast(mut st, "Import undone", now_ns)
@@ -173,7 +205,7 @@ priv fn app_import(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
         return app_set_toast(mut st, failed, std.sys.Clock.now())
     }
     let count = plan.ready
-    st.catalog.last_import = ImportUndo { file, before, after: plan.after }
+    app_set_last_import(mut st, ImportUndo { file, before, after: plan.after })
     let stayed = st.mode is ViewMode.Settings | ViewMode.Onboarding
     if st.mode is ViewMode.Root {
         app_enter_mode(mut st, mut vs, host, if snippets { ViewMode.Snippets } else { ViewMode.Quicklinks })

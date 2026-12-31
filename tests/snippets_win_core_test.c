@@ -59,6 +59,34 @@ static void test_tail_match(void) {
     assert(!snip_tail_matches(L"xomw", 4, L"omw", 3, false));
     assert(!snip_tail_matches(L"omw!", 4, L"omw", 3, false));
 
+    // Non-ASCII letters, combining marks, and digits are word characters (#1003).
+    assert(snip_tail_matches(L" me", 3, L"me", 2, true));
+    assert(!snip_tail_matches(L"same", 4, L"me", 2, true));
+    assert(!snip_tail_matches(L"m\u00eame", 4, L"me", 2, true));
+    assert(!snip_tail_matches(L"me\u0302me", 5, L"me", 2, true));
+    assert(!snip_tail_matches(L"\u043fme", 3, L"me", 2, true));
+    assert(!snip_tail_matches(L"\u03b1me", 3, L"me", 2, true));
+    assert(!snip_tail_matches(L"\u0639me", 3, L"me", 2, true));
+    assert(!snip_tail_matches(L"\u4e2dme", 3, L"me", 2, true));
+    assert(!snip_tail_matches(L"\u3042me", 3, L"me", 2, true));
+    assert(!snip_tail_matches(L"\ud55cme", 3, L"me", 2, true));
+    assert(!snip_tail_matches(L"\uff21me", 3, L"me", 2, true));
+    assert(!snip_tail_matches(L"\ufd50me", 3, L"me", 2, true));
+
+    // Non-ASCII spaces, punctuation, math operators, and emoji remain boundaries.
+    assert(snip_tail_matches(L"\u00abme", 3, L"me", 2, true));
+    assert(snip_tail_matches(L"\u2019me", 3, L"me", 2, true));
+    assert(snip_tail_matches(L"\u2014me", 3, L"me", 2, true));
+    assert(snip_tail_matches(L"\u00a0me", 3, L"me", 2, true));
+    assert(snip_tail_matches(L"\u00d7me", 3, L"me", 2, true));
+    assert(snip_tail_matches(L"\u3000me", 3, L"me", 2, true));
+    assert(snip_tail_matches(L"\u3002me", 3, L"me", 2, true));
+    assert(snip_tail_matches(L"\uff0cme", 3, L"me", 2, true));
+    const wchar_t emoji_me[] = { 0xD83Du, 0xDE00u, L'm', L'e' };
+    assert(snip_tail_matches(emoji_me, 4, L"me", 2, true));
+    const wchar_t math_a_me[] = { 0xD835u, 0xDC1Au, L'm', L'e' };
+    assert(!snip_tail_matches(math_a_me, 4, L"me", 2, true));
+
     // The bounded tail only ever matches at the caret, never in the middle.
     assert(snip_tail_matches(L"prefix ;sig", 11, L";sig", 4, false));
     assert(snip_tail_matches(L";sig", 4, L";sig", 4, true));

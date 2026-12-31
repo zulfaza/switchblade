@@ -2,7 +2,7 @@
 /// view's actions, running scripts and reporting what they printed, and the Edit Quicklinks command.
 namespace switchblade
 
-priv const QUICKLINKS_TSV_SEED: str = "# Switchblade quicklinks: keyword<TAB>name<TAB>url<TAB>optional SF Symbol<TAB>optional app, one per line.\n# {query} in a URL takes what you type after the keyword; a line \"-keyword\" removes a built-in.\n# The app (e.g. Safari, Firefox, Arc) opens the link instead of the default browser.\n# gh\tGitHub\thttps://github.com/search?q={query}\tchevron.left.forwardslash.chevron.right\n"
+priv const QUICKLINKS_TSV_SEED: str = "# Switchblade quicklinks: keyword<TAB>name<TAB>url<TAB>optional SF Symbol<TAB>optional app<TAB>optional label, one per line.\n# {query} in a URL takes what you type after the keyword; a line \"-keyword\" removes a built-in.\n# The app (e.g. Safari, Firefox, Arc) opens the link instead of the default browser.\n# The label replaces \"Search <name> for\" when a quicklink takes {query} (e.g. New Thread).\n# gh\tGitHub\thttps://github.com/search?q={query}\tchevron.left.forwardslash.chevron.right\n"
 
 /// The newest text clip of the demo history, which demo and headless runs use as clipboard text.
 priv fn app_demo_clip_text(st: LauncherState) -> str {
@@ -62,6 +62,24 @@ priv fn snippet_fresh_uuids(count: u64) -> SnippetUuids needs { plugin.host.Entr
 }
 
 priv const SNIPPET_HUD_TOAST_MS: u64 = 2400
+/// Maximum expanded UTF-8 bytes accepted by native global auto-expansion.
+/// macOS pastes via the pasteboard (256 KiB clipboard + 16 KiB template); Windows types via SendInput (16 KiB).
+priv const SNIPPET_AUTOEXPAND_MAX_MAC: u64 = CLIP_MAX_BYTES + 16_384
+priv const SNIPPET_AUTOEXPAND_MAX_WIN: u64 = 16_384
+
+priv fn snippet_auto_expand_max_bytes(platform: Platform) -> u64 {
+    if platform.is_windows() { SNIPPET_AUTOEXPAND_MAX_WIN } else { SNIPPET_AUTOEXPAND_MAX_MAC }
+}
+
+priv fn snippet_auto_expand_toast(platform: Platform, applied: bool, text_len: u64, clip_truncated: bool) -> str {
+    if applied {
+        if clip_truncated { "Clipboard trimmed to 256 KB" } else { "" }
+    } else if text_len > snippet_auto_expand_max_bytes(platform) {
+        "Snippet too long to auto-expand"
+    } else {
+        ""
+    }
+}
 
 priv fn snippet_clip_toast(base: str, truncated: bool) -> str {
     if truncated { "$base (clipboard trimmed to 256 KB)" } else { base.clone() }
@@ -147,11 +165,14 @@ priv fn app_poll_snippet_candidate(mut st: LauncherState, mut vs: LauncherViewSt
         let typed = snippet_parse_typed(host_bytes_to_str(buf, n, false)) ?? return
         if tpl_has_args(typed.template) { return app_prompt_typed_snippet(mut st, mut vs, host, typed, now_ns) }
         if app_expand_pending_snippet(mut st, host, typed) is .Some(exp) {
-            if host_snippets_apply(host, exp) && snippet_typed(st.catalog.snippets, typed) is .Some(s) {
+            let applied = host_snippets_apply(host, exp)
+            if applied && snippet_typed(st.catalog.snippets, typed) is .Some(s) {
                 app_record_snippet_use(mut st, snippet_key(s))
             }
-            if snippet_uses_clipboard(typed.template) && st.catalog.snippet_clip_truncated {
-                Notify.hud_toast(host, "Clipboard trimmed to 256 KB", SNIPPET_HUD_TOAST_MS)
+            let trimmed = snippet_uses_clipboard(typed.template) && st.catalog.snippet_clip_truncated
+            let msg = snippet_auto_expand_toast(st.platform, applied, exp.text.len(), trimmed)
+            if msg.len() > 0 {
+                Notify.hud_toast(host, msg, SNIPPET_HUD_TOAST_MS)
             }
         }
     }
@@ -206,14 +227,41 @@ priv fn app_refilter_snippets(mut st: LauncherState, keep: Option<SnippetId>) ne
     st.dirty = true
 }
 
+@budget(max_heap_allocs: 0)
+priv fn snippets_records_eq(a: SnippetStore, b: SnippetStore) -> bool {
+    if a.items.len() != b.items.len() { return false }
+    for i: u64 in 0..a.items.len() {
+        if a.items[i].keyword != b.items[i].keyword
+            || a.items[i].name != b.items[i].name
+            || a.items[i].symbol != b.items[i].symbol
+            || a.items[i].content != b.items[i].content
+            || a.items[i].meta != b.items[i].meta
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// A removed snippet releases its chord; restoring it reclaims the saved slot.
+priv fn active_snippet_hotkeys(st: LauncherState) -> Vec<str> {
+    let out: Vec<str> = []
+    for hk in st.overrides.hotkeys {
+        if hk.key.starts_with("snip:") && app_hotkey_enabled(st, hk.key) { out.push(hk.key.clone()) }
+    }
+    out
+}
+
 /// Re-read the hand-edited quicklinks and snippets on summon, including external changes.
 priv fn app_reload_user_config(mut st: LauncherState, host: HostHandle) needs { Input, std.sys.Fs, std.sys.Clock } {
     app_reload_quicklinks(mut st, host)
+    let before_hk = active_snippet_hotkeys(st)
     match host_read_config(st.home, "snippets.tsv") {
         ConfigRead.Text { text } => {
-            let prev = SnippetStore.encode_tsv(st.catalog.snippets)
-            st.catalog.snippets = SnippetStore.decode_tsv(text)
-            if SnippetStore.encode_tsv(st.catalog.snippets) != prev {
+            let next = SnippetStore.decode_tsv(text)
+            let changed = !snippets_records_eq(st.catalog.snippets, next)
+            st.catalog.snippets = next
+            if changed {
                 app_sync_snippet_expander(st, host)
             }
         }
@@ -222,6 +270,9 @@ priv fn app_reload_user_config(mut st: LauncherState, host: HostHandle) needs { 
             st.catalog.snippets = SnippetStore.new()
             app_sync_snippet_expander(st, host)
         }
+    }
+    if !st.overlay.actions.recording() && before_hk != active_snippet_hotkeys(st) {
+        let _ = app_sync_custom_hotkeys(st, host)
     }
     app_reload_custom_theme(mut st)
     if st.mode is ViewMode.Snippets { app_refilter_snippets(mut st, Option<SnippetId>.None) }
@@ -338,14 +389,38 @@ priv fn app_snippet_new_from_clip(mut st: LauncherState, host: HostHandle, now_n
     }
 }
 
+/// Remove a deleted snippet's global hotkey and aliases so they do not linger as orphans.
+priv fn app_remove_snippet_bindings(mut st: LauncherState, host: HostHandle, key: str) needs { Store, Input } {
+    let cleared_hk = OverrideStore.clear_hotkey(mut st.overrides, key)
+    let cleared_al = OverrideStore.clear_aliases(mut st.overrides, key)
+    if !cleared_hk && !cleared_al { return () }
+    if st.is_live() { save_override_store(st.home, st.overrides) }
+    if cleared_hk && !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
+}
+
+/// Offline counterpart of [[app_remove_snippet_bindings]] for `ctl snippets remove`.
+priv fn ctl_remove_snippet_bindings_offline(home: str, key: str) needs { Store, std.sys.Fs } {
+    if (try ctl_lock_offline_config(home, "overrides.tsv")) is .Ok(ov_fd) {
+        defer std.sys.Fs.close_quiet(move ov_fd)
+        if ctl_config_read_overrides(home) is .Ok((_, ov)) {
+            let cleared_hk = OverrideStore.clear_hotkey(mut ov, key)
+            let cleared_al = OverrideStore.clear_aliases(mut ov, key)
+            if cleared_hk || cleared_al { save_override_store(home, ov) }
+        }
+    }
+}
+
 priv fn app_delete_selected_snippet(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if app_selected_snippet_id(st) is .Some(id) {
-        let name = st.catalog.snippets.items[st.catalog.snippet_indices[st.selected]].name.clone()
-        let next = st.catalog.snippets.clone()
         let index = st.catalog.snippet_indices[st.selected]
+        let name = st.catalog.snippets.items[index].name.clone()
         let key = snippet_key(st.catalog.snippets.items[index])
+        let next = st.catalog.snippets.clone()
         if SnippetStore.delete(mut next, id) && app_commit_snippets(mut st, host, move next, .Remove { index }) {
-            if SnippetUsage.forget(mut st.catalog.snippet_usage, key) { app_save_snippet_usage(st) }
+            if !snippet_has_key(st.catalog.snippets, key) {
+                if SnippetUsage.forget(mut st.catalog.snippet_usage, key) { app_save_snippet_usage(st) }
+                app_remove_snippet_bindings(mut st, host, key)
+            }
             app_refilter_snippets(mut st, .None)
             app_set_toast(mut st, "Deleted $name", now_ns)
         } else {
@@ -507,7 +582,7 @@ priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, 
     let is_path_cmd = sc.is_path_cmd
     let cwd = script_expand_cwd(sc.cwd, st_user_home(st))
     let sel = app_script_selection(st)
-    let launch_query = st.query.clone()
+    let launch_query = if root_has_staged_script(st) { "" } else { st.query.clone() }
     let first_arg = if args.len() == 1 { args[0].clone() } else { "" }
     if root_has_staged_script(st) {
         app_clear_staged_root_args(mut st)
@@ -688,6 +763,7 @@ priv fn app_open_scripts_folder(mut st: LauncherState, host: HostHandle, now_ns:
 /// Rescan the scripts folder and say how many commands it holds.
 priv fn app_reload_scripts(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if st.is_live() { st.catalog.scripts = ScriptCatalog.load_from_dir(st.home) }
+    if st.overlay.confirm_action is .Some(ConfirmTarget.Script { .. }) { let _ = app_clear_system_confirm(mut st) }
     if template_form_open(st) && !app_template_still_current(st) { app_template_form_close(mut st) }
     app_refresh_results(mut st, mut vs, host)
     let n = st.catalog.scripts.items.len()
@@ -705,6 +781,8 @@ priv fn app_run_item_hotkey(mut st: LauncherState, mut vs: LauncherViewState, ho
         if found is .Some(id) {
             if !st.visible && app_snippet_has_args(st, id) { app_summon(mut st, mut vs, host, now_ns) }
             app_paste_snippet(mut st, host, id, now_ns)
+        } else if !st.overlay.actions.recording() {
+            let _ = app_sync_custom_hotkeys(st, host)
         }
     } else if key.starts_with("script:") {
         if script_find_key(st.catalog.scripts, key) is .Some(id) {

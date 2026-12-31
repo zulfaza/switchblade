@@ -5,7 +5,7 @@
 const unused = [
   'blood_ui_a11y_update', 'blood_ui_font_metrics', 'blood_ui_gpu_fence', 'blood_ui_measure_text', 'blood_ui_poll',
   'blood_ui_poll_live', 'blood_ui_post_event', 'blood_ui_present_frame', 'blood_ui_set_ime_cursor',
-  'blood_ui_toggle_fullscreen', 'close', 'open',
+  'blood_ui_toggle_fullscreen', 'close', 'lstat', 'open',
 ]
 
 const KIND = { tick: 1, move: 3, down: 4, up: 5, scroll: 6, key: 7, text: 8, menu: 9, mods: 14 }

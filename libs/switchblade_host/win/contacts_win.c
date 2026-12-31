@@ -55,22 +55,12 @@ static char *sb_utf8_from_wide(const wchar_t *w) {
 // File reading (UTF-8, UTF-16 BOM, or the active ANSI code page as a fallback)
 // ---------------------------------------------------------------------------------------------
 
-static char *sb_read_text_file(const wchar_t *path, size_t *out_len) {
+#define SB_CONTACTS_READ_ALL_MAX (8 * 1024 * 1024)
+
+static char *sb_read_text_handle(HANDLE f, size_t n, size_t *out_len) {
     if (out_len) *out_len = 0u;
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return NULL;
-    LARGE_INTEGER size;
-    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > (8 * 1024 * 1024)) {
-        CloseHandle(f);
-        return NULL;
-    }
-    size_t n = (size_t)size.QuadPart;
     char *raw = (char *)malloc(n + 2u);
-    if (!raw) {
-        CloseHandle(f);
-        return NULL;
-    }
+    if (!raw) return NULL;
     size_t got = 0u;
     while (got < n) {
         DWORD chunk = 0;
@@ -78,7 +68,6 @@ static char *sb_read_text_file(const wchar_t *path, size_t *out_len) {
         if (!ReadFile(f, raw + got, want, &chunk, NULL) || chunk == 0u) break;
         got += chunk;
     }
-    CloseHandle(f);
     raw[got] = 0;
     raw[got + 1u] = 0;
 
@@ -138,6 +127,51 @@ static char *sb_read_text_file(const wchar_t *path, size_t *out_len) {
     }
     if (out_len) *out_len = strlen(text);
     return text;
+}
+
+static char *sb_read_text_file(const wchar_t *path, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > SB_CONTACTS_READ_ALL_MAX) {
+        CloseHandle(f);
+        return NULL;
+    }
+    char *text = sb_read_text_handle(f, (size_t)size.QuadPart, out_len);
+    CloseHandle(f);
+    return text;
+}
+
+static size_t sb_win_read_cb(void *ctx, char *buf, size_t cap) {
+    HANDLE f = (HANDLE)ctx;
+    DWORD want = (DWORD)(cap > 0x40000000u ? 0x40000000u : cap);
+    DWORD got = 0u;
+    if (!ReadFile(f, buf, want, &got, NULL)) return 0u;
+    return (size_t)got;
+}
+
+static void sb_parse_vcard_file(const wchar_t *path, const char *open_path, SbOut *out) {
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0) {
+        CloseHandle(f);
+        return;
+    }
+    if (size.QuadPart <= SB_CONTACTS_READ_ALL_MAX) {
+        size_t text_len = 0u;
+        char *text = sb_read_text_handle(f, (size_t)size.QuadPart, &text_len);
+        CloseHandle(f);
+        if (text && text_len > 0u) sb_vcard_parse(text, open_path, out);
+        free(text);
+        return;
+    }
+    // Stream large vCard exports (such as multi-card files with embedded photos) in bounded chunks.
+    sb_vcard_parse_stream(sb_win_read_cb, f, open_path, out);
+    CloseHandle(f);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -214,7 +248,8 @@ static bool sb_contacts_dir(wchar_t *out, size_t cap) {
     return false;
 }
 
-static bool sb_enum_contacts(const wchar_t *dir, SbPaths *paths) {
+static bool sb_enum_contacts(const wchar_t *dir, SbPaths *paths, bool *truncated) {
+    if (truncated) *truncated = false;
     wchar_t pattern[SB_CONTACTS_PATH_MAX];
     if (swprintf(pattern, SB_CONTACTS_PATH_MAX, L"%ls\\*", dir) < 0) return false;
     WIN32_FIND_DATAW fd;
@@ -224,10 +259,16 @@ static bool sb_enum_contacts(const wchar_t *dir, SbPaths *paths) {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
         if (!sb_is_vcard_path(fd.cFileName) && !sb_is_contact_path(fd.cFileName)) continue;
+        if (paths->n >= SB_CONTACTS_MAX_FILES) {
+            if (truncated) *truncated = true;
+            break;
+        }
         wchar_t full[SB_CONTACTS_PATH_MAX];
         if (swprintf(full, SB_CONTACTS_PATH_MAX, L"%ls\\%ls", dir, fd.cFileName) < 0) continue;
-        if (!sb_paths_push(paths, full)) break;
-        if (paths->n >= SB_CONTACTS_MAX_FILES) break;
+        if (!sb_paths_push(paths, full)) {
+            if (truncated) *truncated = true;
+            break;
+        }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     if (paths->n > 1u) qsort(paths->paths, paths->n, sizeof(wchar_t *), sb_path_cmp);
@@ -239,7 +280,7 @@ static bool sb_enum_contacts(const wchar_t *dir, SbPaths *paths) {
 // ---------------------------------------------------------------------------------------------
 
 static SRWLOCK g_contacts_lock = SRWLOCK_INIT;
-static char    g_contacts_buf[SB_CONTACTS_MAX_BYTES];
+static char   *g_contacts_buf = NULL;
 static size_t  g_contacts_len = 0u;
 static volatile LONG g_contacts_busy = 0;
 
@@ -261,12 +302,17 @@ static size_t sb_utf8_floor_rows(const char *bytes, size_t len, size_t max_len) 
 }
 
 static void sb_contacts_store(const char *payload, size_t len) {
-    if (!payload || len == 0u || len >= sizeof(g_contacts_buf)) return;
+    if (!payload || len == 0u || len >= SB_CONTACTS_MAX_BYTES) return;
+    char *copy = (char *)malloc(len + 1u);
+    if (!copy) return;
+    memcpy(copy, payload, len);
+    copy[len] = 0;
     AcquireSRWLockExclusive(&g_contacts_lock);
-    memcpy(g_contacts_buf, payload, len);
-    g_contacts_buf[len] = 0;
+    char *old = g_contacts_buf;
+    g_contacts_buf = copy;
     g_contacts_len = len;
     ReleaseSRWLockExclusive(&g_contacts_lock);
+    free(old);
 }
 
 static unsigned __stdcall sb_contacts_thread(void *arg) {
@@ -288,7 +334,8 @@ static unsigned __stdcall sb_contacts_thread(void *arg) {
         sb_out_cstr(&out, "STATUS\tunsupported\n");
     } else {
         SbPaths paths = {0};
-        if (!sb_enum_contacts(dir, &paths)) {
+        bool files_truncated = false;
+        if (!sb_enum_contacts(dir, &paths, &files_truncated)) {
             denied = (GetLastError() == ERROR_ACCESS_DENIED);
             if (!denied) {
                 sb_out_cstr(&out, "STATUS\tunsupported\n");
@@ -296,26 +343,27 @@ static unsigned __stdcall sb_contacts_thread(void *arg) {
         }
         if (!denied && !out.overflow && out.n == 0u) {
             sb_out_cstr(&out, "STATUS\tok\n");
-            for (size_t i = 0u; i < paths.n && !out.overflow; i++) {
-                size_t text_len = 0u;
-                char *text = sb_read_text_file(paths.paths[i], &text_len);
-                if (!text || text_len == 0u) {
-                    free(text);
-                    continue;
-                }
+            for (size_t i = 0u; i < paths.n && !out.overflow && !out.truncated; i++) {
                 char *open_path = sb_utf8_from_wide(paths.paths[i]);
-                if (open_path) {
-                    if (sb_is_contact_path(paths.paths[i])) sb_contact_from_xml(text, open_path, &out);
-                    else sb_vcard_parse(text, open_path, &out);
-                    free(open_path);
+                if (!open_path) continue;
+                if (sb_is_contact_path(paths.paths[i])) {
+                    size_t text_len = 0u;
+                    char *text = sb_read_text_file(paths.paths[i], &text_len);
+                    if (text && text_len > 0u) sb_contact_from_xml(text, open_path, &out);
+                    free(text);
+                } else {
+                    sb_parse_vcard_file(paths.paths[i], open_path, &out);
                 }
-                free(text);
+                free(open_path);
             }
+            if (files_truncated) out.truncated = true;
+            sb_out_mark_truncated(&out);
         }
         if (denied) {
             out.n = 0u;
             if (out.p) out.p[0] = 0;
             out.overflow = false;
+            out.truncated = false;
             sb_out_cstr(&out, "STATUS\tdenied\n");
         }
         sb_paths_free(&paths);
@@ -346,10 +394,12 @@ uint64_t switchblade_mac_contacts_read(uint64_t host, uint8_t *buf, uint64_t cap
     if (!buf || cap == 0u) return 0u;
     uint64_t got = 0u;
     AcquireSRWLockShared(&g_contacts_lock);
-    size_t n = sb_utf8_floor_rows(g_contacts_buf, g_contacts_len, (size_t)cap);
-    if (n > 0u) {
-        memcpy(buf, g_contacts_buf, n);
-        got = (uint64_t)n;
+    if (g_contacts_buf && g_contacts_len > 0u) {
+        size_t n = sb_utf8_floor_rows(g_contacts_buf, g_contacts_len, (size_t)cap);
+        if (n > 0u) {
+            memcpy(buf, g_contacts_buf, n);
+            got = (uint64_t)n;
+        }
     }
     ReleaseSRWLockShared(&g_contacts_lock);
     return got;

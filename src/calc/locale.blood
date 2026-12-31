@@ -14,7 +14,7 @@ pub enum DateOrder {
     Ymd,
 }
 
-/// Thousands-grouping and decimal-point convention for formatted currency and crypto amounts.
+/// Thousands-grouping and decimal-point convention for formatted currency, crypto, and math amounts.
 @derive(Copy, Eq)
 pub enum NumberStyle {
     /// `1,234.56` (default).
@@ -25,6 +25,8 @@ pub enum NumberStyle {
     SpaceComma,
     /// `1'234.56`.
     ApostropheDot,
+    /// `12,34,567.89` (Indian lakh/crore grouping).
+    IndianCommaDot,
 }
 
 /// Compact, copyable formatting conventions resolved from the host locale at boot.
@@ -189,13 +191,22 @@ priv fn locale_number_style(lang: str, reg: str) -> NumberStyle {
     if reg == "CA" {
         return if lang == "fr" { NumberStyle.SpaceComma } else { NumberStyle.CommaDot }
     }
+    if reg == "TN" || reg == "DZ" {
+        return if lang == "ar" { NumberStyle.DotComma } else { NumberStyle.SpaceComma }
+    }
+    if reg == "GQ" {
+        return if lang == "fr" { NumberStyle.SpaceComma } else { NumberStyle.DotComma }
+    }
     match reg {
+        "IN" => return NumberStyle.IndianCommaDot
         "CH" | "LI" => return NumberStyle.ApostropheDot
         "FR" | "MC" | "SE" | "NO" | "FI" | "PL" | "CZ" | "SK" | "HU" | "RU" | "UA" | "BY" | "BG"
-        | "EE" | "LV" | "LT" | "PT" | "ZA" => return NumberStyle.SpaceComma
+        | "EE" | "LV" | "LT" | "PT" | "ZA" | "KZ" | "UZ" | "GE" | "AM" | "SN" | "CI" | "BJ" | "BF"
+        | "ML" | "NE" | "TG" | "GW" | "CM" | "GA" | "CG" | "TD" | "CF" | "AO" | "MZ" => return NumberStyle.SpaceComma
         "DE" | "AT" | "LU" | "BE" | "NL" | "ES" | "AD" | "IT" | "SM" | "VA" | "DK" | "IS" | "GR"
         | "CY" | "RO" | "HR" | "SI" | "RS" | "BA" | "ME" | "MK" | "AL" | "TR" | "BR" | "AR" | "CL"
-        | "CO" | "UY" | "PY" | "BO" | "VE" | "EC" | "ID" | "VN" => return NumberStyle.DotComma
+        | "CO" | "UY" | "PY" | "BO" | "VE" | "EC" | "ID" | "VN" | "AZ" | "MD" | "MA" | "CR"
+        | "LA" => return NumberStyle.DotComma
         _ => ()
     }
     if reg.len() > 0 { return NumberStyle.CommaDot }
@@ -214,8 +225,8 @@ priv fn locale_number_style(lang: str, reg: str) -> NumberStyle {
 priv fn locale_region_currency(reg: str) -> str {
     match reg {
         "US" | "PR" | "GU" | "VI" | "AS" | "MP" | "UM" | "EC" | "SV" | "FM" | "MH" | "PW" => "USD"
-        "AT" | "BE" | "CY" | "DE" | "EE" | "ES" | "FI" | "FR" | "GR" | "HR" | "IE" | "IT" | "LT"
-        | "LU" | "LV" | "MT" | "NL" | "PT" | "SI" | "SK" | "AD" | "MC" | "SM" | "VA" | "ME" => "EUR"
+        "AT" | "BE" | "BG" | "CY" | "DE" | "EE" | "ES" | "FI" | "FR" | "GR" | "HR" | "IE" | "IT"
+        | "LT" | "LU" | "LV" | "MT" | "NL" | "PT" | "SI" | "SK" | "AD" | "MC" | "SM" | "VA" | "ME" => "EUR"
         "GB" | "IM" | "JE" | "GG" => "GBP"
         "JP" => "JPY"
         "CA" => "CAD"
@@ -257,7 +268,6 @@ priv fn locale_region_currency(reg: str) -> str {
         "PL" => "PLN"
         "CZ" => "CZK"
         "RO" => "RON"
-        "BG" => "BGN"
         "RS" => "RSD"
         "UA" => "UAH"
         "RU" => "RUB"
@@ -321,7 +331,7 @@ priv fn locale_region_currency(reg: str) -> str {
 }
 
 /// Resolve `(LocaleFormat, default_currency)` from the host's `weather_locale` TSV line
-/// (`pref\tregion[\tlocale_id[\tclock]]`) and POSIX `LocaleEnv`.
+/// (`pref\tregion[\tlocale_id[\tclock[\ttz]]]`) and POSIX `LocaleEnv`.
 /// When the host supplies `locale_id` (macOS/Windows), OS settings win and `region` overrides the
 /// tag's region (e.g. English UI with Region = Nigeria). Otherwise POSIX category env vars apply.
 priv fn locale_resolve(host_raw: str, env: LocaleEnv) -> (LocaleFormat, str) {
@@ -360,6 +370,49 @@ priv fn locale_from_host(host_raw: str) -> (LocaleFormat, str) {
     locale_resolve(host_raw, LocaleEnv {})
 }
 
+/// Resolve a BCP-47 locale tag (such as `"de-DE"` or `"en-US"`) from `weather_locale` and POSIX env.
+priv fn locale_resolve_tag(host_raw: str, env: LocaleEnv) -> str {
+    let cols: Vec<str> = std.text.split(host_raw, "\t")
+    let host_reg_raw = if cols.len() > 1 { std.text.trim(cols[1]) } else { "" }
+    let host_loc = if cols.len() > 2 { std.text.trim(cols[2]) } else { "" }
+    let (lang, reg) = if host_loc.len() > 0 {
+        let (hl, hr) = locale_parse_tag(host_loc)
+        let (_, cr) = locale_parse_tag(host_reg_raw)
+        (hl, if cr.len() > 0 { cr } else { hr })
+    } else {
+        locale_parse_tag(locale_pick_env(env, "", host_reg_raw))
+    }
+    if lang.len() > 0 && reg.len() > 0 { "$lang-$reg" }
+    else if lang.len() > 0 { lang }
+    else { "en-US" }
+}
+
+priv fn locale_clean_tz(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    let start: u64 = if trimmed.len() > 0 && trimmed.byte(0) == ':' { 1 } else { 0 }
+    let no_colon = trimmed[start..trimmed.len()]
+    let s = if (try std.text.find(no_colon, "zoneinfo/")).ok() is .Some(idx) {
+        no_colon[(idx + 9)..no_colon.len()]
+    } else {
+        no_colon
+    }
+    if s.len() == 0 { return "" }
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b < ' ' || b > '~' { return "" }
+    }
+    s.clone()
+}
+
+/// Resolve the system time zone name from `TZ` or the optional 5th `weather_locale` column.
+/// Returns `""` when only a numeric UTC offset is available.
+priv fn locale_resolve_tz(host_raw: str, tz_env: str) -> str {
+    let from_env = locale_clean_tz(tz_env)
+    if from_env.len() > 0 { return from_env }
+    let cols: Vec<str> = std.text.split(host_raw, "\t")
+    if cols.len() > 4 { locale_clean_tz(cols[4]) } else { "" }
+}
+
 /// Apply the locale-derived default currency only when the user has no explicit stored `DC` override.
 /// Leaves `default_currency_set` false so saving unrelated settings never freezes a locale default.
 priv fn locale_apply_default_currency(mut ov: OverrideStore, locale_currency: str) {
@@ -368,21 +421,29 @@ priv fn locale_apply_default_currency(mut ov: OverrideStore, locale_currency: st
     }
 }
 
-/// Format `digits` (optional `-`, ASCII whole digits, optional `.` + fraction/exponent) with
-/// `style`'s thousands and decimal separators.
-priv fn locale_group_number(digits: str, style: NumberStyle) -> str {
-    let (grp, dec): (u8, u8) = match style {
-        NumberStyle.CommaDot => (',', '.')
+/// `(thousands_separator, decimal_separator)` ASCII bytes for `style`.
+@budget(max_heap_allocs: 0)
+priv fn locale_number_seps(style: NumberStyle) -> (u8, u8) {
+    match style {
+        NumberStyle.CommaDot | NumberStyle.IndianCommaDot => (',', '.')
         NumberStyle.DotComma => ('.', ',')
         NumberStyle.SpaceComma => (' ', ',')
         NumberStyle.ApostropheDot => ('\'', '.')
     }
+}
+
+/// Format `digits` (optional `-`, ASCII whole digits, optional `.` + fraction/exponent) with
+/// `style`'s thousands and decimal separators.
+priv fn locale_group_number(digits: str, style: NumberStyle) -> str {
+    let (grp, dec) = locale_number_seps(style)
     let start: u64 = if digits.len() > 0 && digits.byte(0) == '-' { 1 } else { 0 }
     let end = std.text.skip_bytes(digits, start, std.text.is_ascii_digit)
     let buf = std.bytes.Bytes.with_capacity(digits.len() + 4)
     if start > 0 { buf.push_byte('-') }
     for i: u64 in start..end {
-        if i > start && (end - i) % 3 == 0 { buf.push_byte(grp) }
+        let rem = end - i
+        let sep = if style is NumberStyle.IndianCommaDot { rem == 3 || (rem > 3 && (rem - 3) % 2 == 0) } else { rem % 3 == 0 }
+        if i > start && sep { buf.push_byte(grp) }
         buf.push_byte(digits.byte(i))
     }
     if end < digits.len() {

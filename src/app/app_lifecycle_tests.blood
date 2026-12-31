@@ -362,3 +362,120 @@ test "a chosen Return to Root time replaces the automatic one, but a speed test 
     assert summon_resume_mode(ViewMode.Emoji, ReturnToRoot.Immediately, false, hidden, hidden) is ViewMode.Root
     assert summon_resume_mode(ViewMode.Speedtest, ReturnToRoot.Immediately, false, hidden, hidden + 300_000_000_000) is ViewMode.Speedtest
 }
+
+priv layer RefuseLifecycleApps: Apps {
+    fn set_folders(folders: Vec<str>) -> bool { let _ = folders; true }
+    fn scan_catalog_raw(cache_path: str) -> str { let _ = cache_path; "" }
+    fn request_rescan(host: HostHandle, discard_cache: bool) -> bool { let _ = host; let _ = discard_cache; false }
+    fn drain_watch_raw(host: HostHandle) -> str { let _ = host; "" }
+    fn running_raw() -> str { "" }
+    fn open_url(path: str) -> bool { let _ = path; true }
+    fn quit_status(target: str, request: Option<AppLifecycleVerb>) -> QuitStatus { let _ = target; let _ = request; .Refused }
+    fn lifecycle(path_or_bid: str, verb: AppLifecycleVerb) -> bool { let _ = path_or_bid; let _ = verb; false }
+    fn unhide(path_or_bid: str) -> bool { let _ = path_or_bid; false }
+    fn apps_for_file_raw(path: str) -> str { let _ = path; "" }
+    fn open_file_with(file_path: str, app_path: str) -> bool { let _ = file_path; let _ = app_path; true }
+    fn watch_start(host: HostHandle, store_home: str, user_home: str, custom_root: str) -> bool { let _ = host; let _ = store_home; let _ = user_home; let _ = custom_root; false }
+    fn watch_stop(host: HostHandle) { let _ = host }
+    fn watch_drain_files(host: HostHandle) -> str { let _ = host; "" }
+}
+
+priv fn live_safari_fixture(platform: Platform) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.platform = platform
+    st.visible = true
+    st.rt.synthetic_catalog = true
+    st.catalog.cat = alt_fixture_catalog()
+    st.catalog.cmds = builtin_commands_for(platform)
+    st.rows = [row_from_app(st.catalog.cat.apps[0], 0, true, RankReceipt {})]
+    st.selected = 0
+    st
+}
+
+test "refused Hide, Restart, and Restart Frontmost App report failure without hiding the panel" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        provide { RefuseLifecycleApps } {
+            for plat in [Platform.MacOS, Platform.Windows] {
+                let vs = LauncherViewState.new()
+                let st_h = live_safari_fixture(plat)
+                app_handle_key(mut st_h, mut vs, host, 'h', MOD_CMD, 100)
+                assert st_h.overlay.toast == "Couldn’t hide Safari"
+                assert st_h.overlay.feedback.phase is ToastPhase.Failure
+                assert st_h.visible
+
+                let st_r = live_safari_fixture(plat)
+                app_handle_key(mut st_r, mut vs, host, 'r', MOD_CMD, 200)
+                assert st_r.overlay.toast == "Couldn’t restart Safari"
+                assert st_r.overlay.feedback.phase is ToastPhase.Failure
+                assert st_r.visible && !st_r.panel.reset_to_root_on_show
+            }
+
+            let vs = LauncherViewState.new()
+            let st_front = live_safari_fixture(Platform.MacOS)
+            st_front.chat.ctx.app_name = "Safari"
+            app_run_system_action(mut st_front, mut vs, host, SystemAction.RestartFrontmostApp, 300)
+            assert st_front.overlay.toast == "Couldn’t restart Safari"
+            assert st_front.overlay.feedback.phase is ToastPhase.Failure
+            assert st_front.visible && !st_front.panel.reset_to_root_on_show
+
+            let st_lh = live_safari_fixture(Platform.Linux)
+            app_handle_key(mut st_lh, mut vs, host, 'h', MOD_CMD, 400)
+            assert st_lh.overlay.toast == "Unavailable on Linux"
+            assert st_lh.overlay.feedback.phase is ToastPhase.Failure
+            assert st_lh.visible
+
+            let st_lr = live_safari_fixture(Platform.Linux)
+            app_handle_key(mut st_lr, mut vs, host, 'r', MOD_CMD, 500)
+            assert st_lr.overlay.toast == "Couldn’t restart Safari"
+            assert st_lr.overlay.feedback.phase is ToastPhase.Failure
+            assert st_lr.visible && !st_lr.panel.reset_to_root_on_show
+        }
+
+        // Accepted live requests on macOS still report success and hide the panel on Restart.
+        let vs = LauncherViewState.new()
+        let st_ok_h = live_safari_fixture(Platform.MacOS)
+        app_handle_key(mut st_ok_h, mut vs, host, 'h', MOD_CMD, 600)
+        assert st_ok_h.overlay.toast == "Hid Safari" && st_ok_h.visible
+
+        let st_ok_r = live_safari_fixture(Platform.MacOS)
+        app_handle_key(mut st_ok_r, mut vs, host, 'r', MOD_CMD, 700)
+        assert st_ok_r.overlay.toast == "Restarting Safari…" && !st_ok_r.visible && st_ok_r.panel.reset_to_root_on_show
+    }
+}
+
+test "Linux omits Hide from inline lifecycle rows and app action menus" {
+    let cat = alt_fixture_catalog()
+    let idx = SearchIndex.from_entries([])
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let lin_cmds = builtin_commands_for(Platform.Linux)
+    let lin_ctx = RootQueryContext { platform: Platform.Linux, now_s: 1795800000, tz_offset_s: 0, limit: 20 }
+
+    for q in ["hide", "hide mail"] {
+        let rows = build_root_rows(cat, idx, lin_cmds, [], [], [], [], [], usage, ov, q, SearchScope.Root, lin_ctx)
+        for r in rows {
+            assert !(r.app_lifecycle is .Some(AppLifecycleVerb.Hide))
+        }
+    }
+
+    let app_row = row_from_app(cat.apps[0], 0, true, RankReceipt {})
+    let lin_acts = build_actions_for_row(app_row, idx, usage, ov, "safari", 1000, Platform.Linux)
+    assert lin_acts[1].kind is RowActionKind.RestartApp && lin_acts[1].divider_before
+    assert lin_acts[2].kind is RowActionKind.QuitApp && !lin_acts[2].divider_before
+    assert lin_acts[3].kind is RowActionKind.ForceQuitApp && !lin_acts[3].divider_before
+    for a in lin_acts { assert !(a.kind is RowActionKind.HideApp) }
+
+    let lin_quit = build_app_lifecycle_row_actions(AppLifecycleVerb.Quit, false)
+    assert lin_quit[0].kind is RowActionKind.QuitApp && lin_quit[1].kind is RowActionKind.ForceQuitApp
+    assert lin_quit[2].kind is RowActionKind.RestartApp && lin_quit[2].divider_before
+    for a in lin_quit { assert !(a.kind is RowActionKind.HideApp) }
+
+    let lin_restart = build_app_lifecycle_row_actions(AppLifecycleVerb.Restart, false)
+    assert lin_restart[0].kind is RowActionKind.RestartApp
+    assert lin_restart[1].kind is RowActionKind.QuitApp && lin_restart[2].kind is RowActionKind.ForceQuitApp
+    for a in lin_restart { assert !(a.kind is RowActionKind.HideApp) }
+
+    let win_acts = build_actions_for_row(app_row, idx, usage, ov, "safari", 1000, Platform.Windows)
+    assert win_acts[1].kind is RowActionKind.HideApp && win_acts[1].divider_before
+}

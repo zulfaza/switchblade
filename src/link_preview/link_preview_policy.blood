@@ -21,15 +21,39 @@ priv fn lp_has_forbidden_byte(u: str) -> bool {
     }
 }
 
+/// Trim surrounding whitespace and lowercase an `https://` scheme for the strict HTTP fetch gate.
+priv fn lp_normalize_fetch_url(raw: str) -> str {
+    let u = std.text.trim(raw)
+    if bm_starts_with_ascii_ci(u, "https://") && !std.text.starts_with(u, "https://") {
+        "https://${u[8..u.len()]}"
+    } else {
+        u.clone()
+    }
+}
+
 priv fn lp_authority_bounds(u: str) -> (u64, u64) {
-    if !std.text.starts_with(u, "https://") && !std.text.starts_with(u, "http://") { return (0, 0) }
-    let start: u64 = if std.text.starts_with(u, "https://") { 8 } else { 7 }
+    let is_https = bm_starts_with_ascii_ci(u, "https://")
+    if !is_https && !bm_starts_with_ascii_ci(u, "http://") { return (0, 0) }
+    let start: u64 = if is_https { 8 } else { 7 }
     let end: u64 = u.len()
     for i: u64 in start..u.len() {
         let b: u8 = u.byte(i)
         if b == '/' || b == '?' || b == '#' { end = i; break () }
     }
     (start, end)
+}
+
+/// Strip an optional `:port` from a `host[:port]` slice while keeping RFC 3986 bracketed IPv6
+/// literals (such as `[::1]`) intact. Empty, unclosed, or malformed `[...` literals return `""`.
+priv fn url_strip_port(hostport: str) -> str {
+    if hostport.len() > 0 && hostport.byte(0) == '[' {
+        let close = lp_find_byte_from(hostport, ']', 1) ?? return ""
+        if close == 1 { return "" }
+        if close + 1 < hostport.len() && hostport.byte(close + 1) != ':' { return "" }
+        return hostport[0..(close + 1)].clone()
+    }
+    let colon = lp_find_byte_from(hostport, ':', 0) ?? hostport.len()
+    hostport[0..colon].clone()
 }
 
 /// Extract clean lowercased hostname from a URL (strips scheme and optional :port).
@@ -39,8 +63,7 @@ priv fn link_extract_host(url: str) -> str {
     if e <= s { return "" }
     let auth = u[s..e].clone()
     if std.text.contains(auth, "@") { return "" }
-    let colon = lp_find_byte_from(auth, ':', 0) ?? auth.len()
-    std.text.lower(auth[0..colon])
+    std.text.lower(url_strip_port(auth))
 }
 
 priv fn link_clean_domain(url: str) -> str {
@@ -155,7 +178,22 @@ priv fn lp_is_secret_key(k: str) -> bool {
     }
 }
 
-priv fn lp_query_or_frag_is_secret(part: str) -> bool {
+@budget(max_heap_allocs: 0)
+priv fn lp_is_youtube_host(host_low: str) -> bool {
+    match host_low {
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be" => true
+        _ => false
+    }
+}
+
+/// Known non-secret query parameters whose values routinely look high-entropy (e.g. YouTube playlist
+/// IDs and ad/social click-tracking IDs).
+@budget(max_heap_allocs: 0)
+priv fn lp_is_public_id_param(host_low: str, key_low: str) -> bool {
+    clip_is_tracking_param(host_low, key_low) || (lp_is_youtube_host(host_low) && key_low == "list")
+}
+
+priv fn lp_query_or_frag_is_secret(host_low: str, part: str, is_query: bool) -> bool {
     let pos: u64 = 0
     while pos < part.len() {
         let amp = lp_find_byte_from(part, '&', pos) ?? part.len()
@@ -163,7 +201,10 @@ priv fn lp_query_or_frag_is_secret(part: str) -> bool {
             let pair = part[pos..amp]
             let eq = lp_find_byte_from(pair, '=', 0) ?? pair.len()
             if eq >= 3 && eq <= 21 && lp_is_secret_key(std.text.lower(pair[0..eq])) { return true }
-            if eq < pair.len() && lp_is_high_entropy_val(pair[(eq + 1)..pair.len()]) { return true }
+            if eq < pair.len() && lp_is_high_entropy_val(pair[(eq + 1)..pair.len()]) {
+                let key_low = if is_query { std.text.lower(percent_decode_forgiving(pair[0..eq].clone(), true)) } else { "" }
+                if !is_query || !lp_is_public_id_param(host_low, key_low) { return true }
+            }
         }
         pos = amp + 1
     }
@@ -189,7 +230,7 @@ priv fn preview_policy(url: str) -> PreviewPolicy {
     let u = std.text.trim(url)
     if u.len() == 0 || u.len() > LINK_MAX_URL_BYTES { return PreviewPolicy.NoFetch }
     if lp_has_forbidden_byte(u) { return PreviewPolicy.NoFetch }
-    if !std.text.starts_with(u, "https://") { return PreviewPolicy.NoFetch }
+    if !bm_starts_with_ascii_ci(u, "https://") { return PreviewPolicy.NoFetch }
     let (s, e) = lp_authority_bounds(u)
     if e <= s { return PreviewPolicy.NoFetch }
     let auth = u[s..e].clone()
@@ -212,7 +253,7 @@ priv fn preview_policy(url: str) -> PreviewPolicy {
     }
     let path_l = std.text.lower(path)
     if lp_path_is_consuming(path_l) { return PreviewPolicy.NoFetch }
-    if lp_query_or_frag_is_secret(query) || lp_query_or_frag_is_secret(frag) { return PreviewPolicy.NoFetch }
+    if lp_query_or_frag_is_secret(host, query, true) || lp_query_or_frag_is_secret(host, frag, false) { return PreviewPolicy.NoFetch }
     if (host == "github.com" || host == "www.github.com") &&
        (std.text.contains(path_l, "/blob/") || std.text.contains(path_l, "/tree/") || std.text.contains(path_l, "/raw/")) {
         return PreviewPolicy.NoFetch
@@ -246,6 +287,22 @@ priv fn lp_query_param(query: str, name: str) -> str {
     ""
 }
 
+/// Keep non-tracking query parameters so query-addressed pages (such as `?id=...`) get distinct
+/// cache files while tracking parameters like `utm_*` or X's `s`/`t` still share one entry.
+priv fn lp_canon_query(host: str, query: str) -> str {
+    if query.len() == 0 { return "" }
+    let kept: Vec<str> = []
+    for pair in std.text.split(query, "&") {
+        if pair.len() == 0 { continue }
+        let eq = lp_find_byte_from(pair, '=', 0) ?? pair.len()
+        let key = percent_decode_forgiving(pair[0..eq].clone(), true)
+        if !clip_is_tracking_param(host, std.text.lower(key)) {
+            kept.push(pair.clone())
+        }
+    }
+    if kept.len() == 0 { "" } else { std.text.join(kept, "&") }
+}
+
 priv fn link_cache_key_hex(url: str) -> str {
     let u = std.text.trim(url)
     let host = link_clean_domain(u)
@@ -262,11 +319,14 @@ priv fn link_cache_key_hex(url: str) -> str {
     let canon = if host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" {
         let vid = lp_query_param(query, "v")
         if vid.len() > 0 { "$host$path?v=$vid" } else { "$host$path" }
+    } else if host == "youtu.be" {
+        "$host$path"
     } else if host == "news.ycombinator.com" {
         let id = lp_query_param(query, "id")
         if id.len() > 0 { "$host$path?id=$id" } else { "$host$path" }
     } else {
-        "$host$path"
+        let q = lp_canon_query(host, query)
+        if q.len() > 0 { "$host$path?$q" } else { "$host$path" }
     }
     let h: u64 = 14695981039346656037
     for i: u64 in 0..canon.len() {

@@ -609,9 +609,9 @@ test "audio_paired_device_index matches dual-direction devices by UID hash or na
             st.catalog.cmds = builtin_commands()
             app_sync_audio_cmds(mut st)
 
-            let acts_unpaired = build_audio_actions(st.live.audio, st.overrides, 0)
+            let acts_unpaired = build_audio_actions(st.live.audio, st.overrides, 0, "")
             assert !(for x in acts_unpaired { if x.kind is RowActionKind.AudioSetBoth { break true } } else { false })
-            let acts_paired = build_audio_actions(st.live.audio, st.overrides, 1)
+            let acts_paired = build_audio_actions(st.live.audio, st.overrides, 1, "")
             assert (for x in acts_paired { if x.kind is RowActionKind.AudioSetBoth { break true } } else { false })
 
             let ap_target = audio_device_target_at(st.live.audio.devices, 1)
@@ -655,4 +655,59 @@ test "audio_paired_device_index matches dual-direction devices by UID hash or na
             assert st.overlay.toast == "No input devices"
         }
     }
+}
+
+test "audio_paired_device_index pairs split-UID Bluetooth headset only when unambiguous" {
+    let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let h2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let h3 = "cccccccccccccccccccccccccccccccc"
+    let h4 = "dddddddddddddddddddddddddddddddd"
+
+    // One Bluetooth headset exposed as two devices with distinct UID hashes (macOS CoreAudio).
+    let one = AudioState.new()
+    AudioState.parse_tsv(
+        mut one,
+        "VOL\t50\t0\t1\nDEV\t2\tout\t0\tbluetooth\tAirPods Pro\t$h1\nDEV\t3\tin\t0\tbluetooth\tAirPods Pro\t$h2\n",
+    )
+    AudioState.rebuild_filtered(mut one, "")
+    assert audio_paired_device_index(one.devices, 0) == Option<u64>.Some(1)
+    assert audio_paired_device_index(one.devices, 1) == Option<u64>.Some(0)
+    let acts = build_audio_actions(one, OverrideStore.new(), 0, "")
+    assert (for x in acts { if x.kind is RowActionKind.AudioSetBoth { break true } } else { false })
+
+    // Two distinct headsets sharing the same name and transport must not be paired by list order.
+    let two = AudioState.new()
+    AudioState.parse_tsv(
+        mut two,
+        "DEV\t1\tout\t0\tbluetooth\tAirPods Pro\t$h1\nDEV\t2\tout\t0\tbluetooth\tAirPods Pro\t$h2\nDEV\t3\tin\t0\tbluetooth\tAirPods Pro\t$h3\nDEV\t4\tin\t0\tbluetooth\tAirPods Pro\t$h4\n",
+    )
+    for i: u64 in 0..4 {
+        assert audio_paired_device_index(two.devices, i) is .None
+    }
+
+    // Do not steal an opposite-direction peer that already has its own exact UID partner.
+    let claimed = AudioState.new()
+    AudioState.parse_tsv(
+        mut claimed,
+        "DEV\t1\tout\t0\tbluetooth\tHeadset\t$h1\nDEV\t2\tout\t0\tbluetooth\tHeadset Dock\t$h2\nDEV\t3\tin\t0\tbluetooth\tHeadset\t$h2\n",
+    )
+    assert audio_paired_device_index(claimed.devices, 0) is .None
+    assert audio_paired_device_index(claimed.devices, 1) == Option<u64>.Some(2)
+    assert audio_paired_device_index(claimed.devices, 2) == Option<u64>.Some(1)
+
+    // Different transports with the same name and distinct UIDs do not pair.
+    let diff_t = AudioState.new()
+    AudioState.parse_tsv(
+        mut diff_t,
+        "DEV\t1\tout\t0\tbluetooth\tHeadset\t$h1\nDEV\t2\tin\t0\tusb\tHeadset\t$h2\n",
+    )
+    assert audio_paired_device_index(diff_t.devices, 0) is .None
+
+    // Ambiguous duplicate UID hash in the opposite direction does not fall back to name matching.
+    let dup_uid = AudioState.new()
+    AudioState.parse_tsv(
+        mut dup_uid,
+        "DEV\t1\tout\t0\tbluetooth\tHeadset\t$h1\nDEV\t2\tin\t0\tbluetooth\tHeadset\t$h1\nDEV\t3\tin\t0\tbluetooth\tOther\t$h1\n",
+    )
+    assert audio_paired_device_index(dup_uid.devices, 0) is .None
 }

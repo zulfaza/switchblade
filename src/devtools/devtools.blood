@@ -212,27 +212,102 @@ priv fn cron_dow_name(d: u64) -> str {
     }
 }
 
-priv fn cron_field_ok(f: str, min_v: u64, max_v: u64) -> bool {
-    if f.len() == 0 { return false }
-    if f == "*" { return true }
-    if f.starts_with("*/") {
-        return match parse_u64(f[2..f.len()]) {
-            .Some(step) => step >= 1 && step <= max_v
-            .None => false
+@derive(Eq, Copy)
+priv enum CronNames {
+    None,
+    Month,
+    Dow,
+}
+
+priv const CRON_DOW_WEEKDAYS: u64 = 0x3e
+priv const CRON_DOW_WEEKEND: u64 = 0x41
+
+priv fn cron_parse_atom(s: str, names: CronNames) -> Option<u64> {
+    if parse_u64(s) is .Some(v) { return .Some(v) }
+    let low = std.text.lower(s)
+    match names {
+        CronNames.Month => match low {
+            "jan" => .Some(1), "feb" => .Some(2), "mar" => .Some(3), "apr" => .Some(4),
+            "may" => .Some(5), "jun" => .Some(6), "jul" => .Some(7), "aug" => .Some(8),
+            "sep" => .Some(9), "oct" => .Some(10), "nov" => .Some(11), "dec" => .Some(12),
+            _ => .None,
         }
+        CronNames.Dow => match low {
+            "sun" => .Some(0), "mon" => .Some(1), "tue" => .Some(2), "wed" => .Some(3),
+            "thu" => .Some(4), "fri" => .Some(5), "sat" => .Some(6),
+            _ => .None,
+        }
+        CronNames.None => .None
     }
+}
+
+/// Parse one 5-field cron column into a bitmask of matching values in `min_v..=max_v` (`max_v < 64`).
+/// Supports `*`, `*/s`, single atoms, `a-b`, stepped ranges `a-b/s`, comma lists, and 3-letter names.
+priv fn cron_field_mask(f: str, min_v: u64, max_v: u64, names: CronNames) -> Option<u64> {
+    if f.len() == 0 { return .None }
+    let mask: u64 = 0
     for part in std.text.split(f, ",") {
-        if part.len() == 0 { return false }
-        if find_sub_from(part, "-", 0) is .Some(dash) {
-            let a = parse_u64(part[0..dash]) ?? return false
-            let b = parse_u64(part[(dash + 1)..part.len()]) ?? return false
-            if a < min_v || a > max_v || b < min_v || b > max_v || a > b { return false }
+        if part.len() == 0 { return .None }
+        let (base, step_opt): (str, Option<u64>) = if find_sub_from(part, "/", 0) is .Some(slash) {
+            let step = parse_u64(part[(slash + 1)..part.len()]) ?? return .None
+            if step < 1 || step > max_v { return .None }
+            (part[0..slash].clone(), .Some(step))
         } else {
-            let v = parse_u64(part) ?? return false
-            if v < min_v || v > max_v { return false }
+            (part.clone(), .None)
+        }
+        let (a, b): (u64, u64) = if base == "*" {
+            (min_v, max_v)
+        } else if find_sub_from(base, "-", 0) is .Some(dash) {
+            let lo = cron_parse_atom(base[0..dash], names) ?? return .None
+            let rhs = base[(dash + 1)..base.len()]
+            let hi = cron_parse_atom(rhs, names) ?? return .None
+            if names is CronNames.Dow && hi == 0 && lo > 0 && std.text.lower(rhs) == "sun" {
+                hi = 7
+            }
+            if lo < min_v || lo > max_v || hi < min_v || hi > max_v || lo > hi { return .None }
+            (lo, hi)
+        } else {
+            if step_opt is .Some { return .None }
+            let v = cron_parse_atom(base, names) ?? return .None
+            if v < min_v || v > max_v { return .None }
+            (v, v)
+        }
+        let step = step_opt ?? 1
+        let v = a
+        while v <= b {
+            mask = mask | (1u64 << v)
+            v = v + step
         }
     }
-    true
+    .Some(mask)
+}
+
+priv fn cron_norm_dow(raw_dow: u64) -> u64 {
+    (raw_dow | ((raw_dow >> 7) & 1)) & 0x7f
+}
+
+priv fn cron_plain_step(f: str) -> Option<u64> {
+    if !f.starts_with("*/") { return .None }
+    parse_u64(f[2..f.len()])
+}
+
+/// Explain `*/step` for minutes (`period = 60`) or hours (`period = 24`). Only steps that evenly
+/// divide `period` repeat at a constant gap; other steps reset at 0, so list their actual slots.
+priv fn cron_step_title(step: u64, period: u64, is_hour: bool) -> str {
+    if step == 1 {
+        return if is_hour { "Every hour" } else { "Every minute" }
+    }
+    if period % step == 0 {
+        return if is_hour { "Every $step hours" } else { "Every $step minutes" }
+    }
+    let out = if is_hour { "Every day at " } else { "Every hour at " }
+    let v: u64 = 0
+    while v < period {
+        if v > 0 { out.push(", ") }
+        if is_hour { out.push("${fmt_pad2(v)}:00") } else { out.push(":${fmt_pad2(v)}") }
+        v = v + step
+    }
+    out
 }
 
 priv fn cron_fmt_clock_part(f: str) -> str {
@@ -257,29 +332,32 @@ priv fn eval_cron(trimmed: str) -> Option<DevToolAnswer> {
     let fdom = parts[2]
     let fmon = parts[3]
     let fdow = parts[4]
-    if !cron_field_ok(fmin, 0, 59) || !cron_field_ok(fhr, 0, 23) || !cron_field_ok(fdom, 1, 31) || !cron_field_ok(fmon, 1, 12) || !cron_field_ok(fdow, 0, 7) {
-        return .None
-    }
+    let _ = cron_field_mask(fmin, 0, 59, CronNames.None) ?? return .None
+    let _ = cron_field_mask(fhr, 0, 23, CronNames.None) ?? return .None
+    let _ = cron_field_mask(fdom, 1, 31, CronNames.None) ?? return .None
+    let _ = cron_field_mask(fmon, 1, 12, CronNames.Month) ?? return .None
+    let raw_dow = cron_field_mask(fdow, 0, 7, CronNames.Dow) ?? return .None
+    let dow_m = cron_norm_dow(raw_dow)
     let has_wild = fmin.starts_with("*") || fhr.starts_with("*") || fdom.starts_with("*") || fmon.starts_with("*") || fdow.starts_with("*")
     if !has_wild { return .None }
     let title: str = if fmin == "*" && fhr == "*" && fdom == "*" && fmon == "*" && fdow == "*" {
         "Every minute"
-    } else if fmin.starts_with("*/") && fhr == "*" && fdom == "*" && fmon == "*" && fdow == "*" {
-        if fmin == "*/1" { "Every minute" } else { "Every ${fmin[2..fmin.len()]} minutes" }
-    } else if fmin == "0" && fhr.starts_with("*/") && fdom == "*" && fmon == "*" && fdow == "*" {
-        if fhr == "*/1" { "Every hour" } else { "Every ${fhr[2..fhr.len()]} hours" }
+    } else if fhr == "*" && fdom == "*" && fmon == "*" && fdow == "*" && cron_plain_step(fmin) is .Some(step) {
+        cron_step_title(step, 60, false)
+    } else if fmin == "0" && fdom == "*" && fmon == "*" && fdow == "*" && cron_plain_step(fhr) is .Some(step) {
+        cron_step_title(step, 24, true)
     } else if fhr == "*" && fdom == "*" && fmon == "*" && fdow == "*" {
         if fmin == "0" { "Every hour on the hour" } else { "Every hour at :${cron_fmt_clock_part(fmin)}" }
     } else {
         let clock = cron_fmt_clock(fhr, fmin)
         if fdom == "*" && fmon == "*" && fdow == "*" {
             "Every day at $clock"
-        } else if fdom == "*" && fmon == "*" && fdow == "1-5" {
+        } else if fdom == "*" && fmon == "*" && dow_m == CRON_DOW_WEEKDAYS {
             "Every weekday at $clock"
-        } else if fdom == "*" && fmon == "*" && (fdow == "0,6" || fdow == "6,0") {
+        } else if fdom == "*" && fmon == "*" && dow_m == CRON_DOW_WEEKEND {
             "Every weekend at $clock"
         } else if fdom == "*" && fmon == "*" {
-            match parse_u64(fdow) {
+            match cron_parse_atom(fdow, CronNames.Dow) {
                 .Some(d) => "Every ${cron_dow_name(d)} at $clock"
                 .None => "At $clock on days $fdow"
             }
@@ -295,7 +373,8 @@ priv fn eval_cron(trimmed: str) -> Option<DevToolAnswer> {
 priv fn eval_cidr(trimmed: str) -> Option<DevToolAnswer> {
     let c = cidr_calc(trimmed) ?? return .None
     let range = "${fmt_ipv4(c.first)} - ${fmt_ipv4(c.last)}"
-    let title = "$range · ${format_u64_commas(c.usable)} hosts"
+    let host_word = if c.usable == 1 { "1 host" } else { "${format_u64_commas(c.usable)} hosts" }
+    let title = "$range · $host_word"
     let sub = "Mask ${fmt_ipv4(c.mask)} · Net ${fmt_ipv4(c.net)} · Bcast ${fmt_ipv4(c.bcast)}"
     .Some(DevToolAnswer { title, subtitle: sub, copy_text: range, category: "CIDR", symbol: "network" })
 }

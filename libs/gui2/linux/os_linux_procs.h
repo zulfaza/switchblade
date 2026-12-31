@@ -150,3 +150,40 @@ static inline bool os_lin_proc_matches_launcher_alias(const OsLinProcName *proc,
     }
     return false;
 }
+
+#ifndef OS_LIN_RESTART_WAIT_MS
+#define OS_LIN_RESTART_WAIT_MS 60000u
+#endif
+#ifndef OS_LIN_RESTART_FAST_MS
+#define OS_LIN_RESTART_FAST_MS 4000u
+#endif
+
+// Report a restart that stopped waiting for the app to quit (no shell, no sound hint).
+static inline void os_lin_restart_notify_timeout(const char *spec) {
+    if (!spec || !spec[0]) return;
+    const char *sl = strrchr(spec, '/');
+    const char *base = sl ? (sl + 1) : spec;
+    size_t len = strlen(base);
+    if (len > 8u && strcmp(base + len - 8u, ".desktop") == 0) len -= 8u;
+    char name[128];
+    size_t n = gui2_linux_utf8_floor((const uint8_t *)base, len, sizeof(name) - 1u);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)base[i];
+        name[i] = (c < 0x20u || c == 0x7Fu) ? ' ' : (char)c;
+    }
+    name[n] = '\0';
+    if (!name[0]) snprintf(name, sizeof(name), "App");
+    char body[192];
+    snprintf(body, sizeof(body), "%s is still running", name);
+    fprintf(stderr, "switchblade: restart timed out: %s\n", body);
+    if (!gui2_linux_has_cmd("notify-send")) return;
+    char *argv[] = {
+        (char *)"notify-send",
+        (char *)"--app-name=Switchblade",
+        (char *)"--",
+        (char *)"Restart timed out",
+        body,
+        NULL,
+    };
+    (void)gui2_linux_spawn_detached(argv);
+}

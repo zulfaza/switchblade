@@ -6,6 +6,7 @@
 #import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
 #import <Security/Security.h>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -14,6 +15,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -495,6 +498,47 @@ static inline NSString *g2_ax_copy_nsstring(AXUIElementRef el, CFStringRef attr)
     else if (CFGetTypeID(v) == CFURLGetTypeID()) out = [(__bridge NSURL *)v absoluteString];
     CFRelease(v);
     return out;
+}
+
+typedef struct {
+    int previous;
+    bool restore;
+} G2DatalessGuard;
+
+static inline bool g2_flags_dataless(uint32_t flags) {
+    return (flags & SF_DATALESS) != 0;
+}
+
+static inline bool g2_path_is_dataless(const char *path) {
+    if (!path || path[0] == '\0') return false;
+    struct stat st;
+    return lstat(path, &st) == 0 && g2_flags_dataless(st.st_flags);
+}
+
+static inline bool g2_path_bytes_dataless(const uint8_t *bytes, size_t len) {
+    char path[PATH_MAX];
+    return g2_copy_nul_bytes(path, sizeof(path), bytes, (uint64_t)len) && g2_path_is_dataless(path);
+}
+
+// Disable dataless materialization on the calling thread only so an offloaded
+// iCloud or File Provider item fails immediately (EDEADLK) instead of stalling.
+// Spawned child processes inherit process scope, not thread scope, so user
+// scripts keep the default policy. Pair with g2_dataless_leave on reused threads.
+static inline G2DatalessGuard g2_dataless_enter(void) {
+    int prev = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD);
+    if (prev < 0 || prev == IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        return (G2DatalessGuard){ .previous = prev, .restore = false };
+    if (setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD,
+                       IOPOL_MATERIALIZE_DATALESS_FILES_OFF) != 0)
+        return (G2DatalessGuard){ .previous = prev, .restore = false };
+    return (G2DatalessGuard){ .previous = prev, .restore = true };
+}
+
+static inline void g2_dataless_leave(G2DatalessGuard guard) {
+    if (!guard.restore) return;
+    int saved = errno;
+    (void)setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, guard.previous);
+    errno = saved;
 }
 
 // What Switchblade's floating panels share: a transparent, dark, unanimated panel that floats at level on

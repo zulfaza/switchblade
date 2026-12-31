@@ -1,0 +1,256 @@
+/// Regression tests for macOS included-folder watching (#965) and case-only rename deltas (#966).
+namespace switchblade
+
+test "include_seg_excluded_ci covers every is_excluded_dir entry regardless of ASCII case" {
+    provide { std.sys.Host } {
+        let index_src = std.sys.Fs.read_text("src/search/index.blood")?
+        let dirs = idxt_quoted_in_fn(index_src, "fn is_excluded_dir(")
+        assert dirs.len() >= 30
+        for name in dirs {
+            assert include_seg_excluded_ci(std.text.lower(name))
+            assert include_seg_excluded_ci(std.text.upper(name))
+        }
+        assert !include_seg_excluded_ci("Documents")
+        assert !include_seg_excluded_ci("code")
+    }
+}
+
+test "include_root_covers treats differently cased excluded folders as uncovered on case-insensitive platforms" {
+    assert !include_root_covers("/Users/demo", "/Users/demo/pictures", Platform.MacOS, true)
+    assert !include_root_covers("/Users/demo", "/Users/demo/LIBRARY/Notes", Platform.MacOS, true)
+    assert !include_root_covers("C:\\Users\\demo", "C:\\Users\\demo\\pictures", Platform.Windows, true)
+    assert include_root_covers("/home/demo", "/home/demo/pictures", Platform.Linux, true)
+}
+
+test "macOS effective_watch_roots keeps exact, differently cased, and symlink-ancestor included folders" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !Platform.detect().is_macos() { return () }
+        let base = std.os.temp_dir("/private/tmp", "sb_inc_watch")?
+        defer { let _ = std.sys.Fs.remove_tree(base) ?? () }
+        let home = "$base/home"
+        idxt_write_files([
+            "$home/Documents/a.txt",
+            "$home/Pictures/Shots/old.txt",
+            "$base/cloud/Dropbox/Work/old.txt",
+        ])
+        std.sys.Fs.symlink("$base/cloud/Dropbox", "$home/Dropbox")?
+
+        assert effective_watch_roots(home, [], [], Platform.MacOS).len() == 0
+        assert effective_watch_roots(home, [], ["~"], Platform.MacOS).len() == 0
+
+        let filter = FileIgnoreFilter.from_overrides(OverrideStore.new(), Platform.MacOS)
+        let ci = std.sys.Fs.exists("$home/pictures") ?? false
+        let spellings: Vec<str> = if ci {
+            ["~/Pictures", "~/pictures", "~/Dropbox/Work"]
+        } else {
+            ["~/Pictures", "~/Dropbox/Work"]
+        }
+        for typed in spellings {
+            let idx = index_files_soa_configured(home, [], 7, 40000, WinEnv {}, filter, [typed.clone()])
+            let rows = search_files_two_phase(idx, split_query_terms("old.txt"), false, 0, 5).hits.len()
+            assert rows == 1
+            let roots = effective_watch_roots(home, [], [typed.clone()], Platform.MacOS)
+            let extra: u64 = 0
+            for r in roots {
+                if r != home { extra = extra + 1 }
+            }
+            assert extra == 1
+        }
+
+        // Live deltas emitted under the caller's included-root spelling upsert, update, and delete
+        // without leaving duplicates or ghosts, and measure depth from the included root.
+        let inc: Vec<str> = if ci { ["~/pictures", "~/Dropbox/Work"] } else { ["~/Dropbox/Work"] }
+        let idx = index_files_soa_configured(home, [], 7, 40000, WinEnv {}, filter, inc)
+        let deep_rel = "d1/d2/d3/d4/d5/d6/leaf.txt"
+        idxt_write_files([
+            "$base/cloud/Dropbox/Work/fresh.txt",
+            "$base/cloud/Dropbox/Work/$deep_rel",
+            "$home/Pictures/Shots/snap.png",
+        ])
+        let delta_roots = effective_delta_roots(home, [], inc, Platform.MacOS, WinEnv {}, filter)
+        let tsv = "U\t$home/Dropbox/Work/fresh.txt\nU\t$home/Dropbox/Work/$deep_rel\nU\t$home/Dropbox/Work/old.txt\n"
+        if ci {
+            tsv = "${tsv}U\t$home/pictures/Shots/snap.png\n"
+        }
+        let (changed, full) = SearchIndex.apply_delta_tsv_filtered(mut idx, tsv, home, delta_roots, 7, filter)
+        assert changed && !full
+        assert idx.has_path("$home/Dropbox/Work/fresh.txt")
+        assert idx.has_path("$home/Dropbox/Work/$deep_rel")
+        if ci {
+            assert idx.has_path("$home/pictures/Shots/snap.png")
+        }
+        let old_hits = search_files_two_phase(idx, split_query_terms("old.txt"), false, 0, 5).hits
+        assert old_hits.len() == (if ci { 2 } else { 1 })
+
+        let (del_changed, _) = SearchIndex.apply_delta_tsv_filtered(
+            mut idx,
+            "D\t$home/Dropbox/Work/old.txt\n",
+            home,
+            delta_roots,
+            7,
+            filter,
+        )
+        assert del_changed
+        assert !idx.has_path("$home/Dropbox/Work/old.txt")
+    }
+}
+
+test "case-only file and folder rename deltas leave only the new spelling in either row order" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !Platform.detect().is_macos() { return () }
+        let home = std.os.temp_dir("/private/tmp", "sb_case_delta")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        idxt_write_files([
+            "$home/Documents/readme.md",
+            "$home/Documents/project/plan.txt",
+        ])
+        let idx = index_files_soa(home, [], 7, 40000)
+        std.sys.Fs.rename("$home/Documents/readme.md", "$home/Documents/README.md")?
+        std.sys.Fs.rename("$home/Documents/project", "$home/Documents/Project")?
+
+        // Upsert before delete (arbitrary hash-table flush order).
+        let (c1, f1) = SearchIndex.apply_delta_tsv(
+            mut idx,
+            "U\t$home/Documents/README.md\nD\t$home/Documents/readme.md\nU\t$home/Documents/Project\nD\t$home/Documents/project\n",
+            home,
+            [],
+            7,
+        )
+        assert c1 && !f1
+        let hits = search_files_two_phase(idx, split_query_terms("readme.md"), false, 0, 5).hits
+        assert hits.len() == 1
+        assert SearchIndex.entry(idx, hits[0].id).name == "README.md"
+        assert idx.has_path("$home/Documents/Project")
+        assert idx.has_path("$home/Documents/Project/plan.txt")
+        assert !idx.has_path("$home/Documents/project")
+        assert !idx.has_path("$home/Documents/project/plan.txt")
+
+        // Delete before upsert when renaming back.
+        std.sys.Fs.rename("$home/Documents/README.md", "$home/Documents/Readme.md")?
+        let (c2, _) = SearchIndex.apply_delta_tsv(
+            mut idx,
+            "D\t$home/Documents/README.md\nU\t$home/Documents/Readme.md\n",
+            home,
+            [],
+            7,
+        )
+        assert c2
+        let back = search_files_two_phase(idx, split_query_terms("readme.md"), false, 0, 5).hits
+        assert back.len() == 1
+        assert SearchIndex.entry(idx, back[0].id).name == "Readme.md"
+
+        // Deleting the renamed file leaves no ghost row.
+        std.sys.Fs.remove("$home/Documents/Readme.md")?
+        let (c3, _) = SearchIndex.apply_delta_tsv(mut idx, "D\t$home/Documents/Readme.md\n", home, [], 7)
+        assert c3
+        assert search_files_two_phase(idx, split_query_terms("readme.md"), false, 0, 5).hits.len() == 0
+    }
+}
+
+test "screenstudio and mindnode packages index as leaves without descending (#1426)" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "sb_pkg_leaves")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        idxt_write_files([
+            "$home/Documents/Demo.screenstudio/recording/display.mp4",
+            "$home/Documents/Demo.screenstudio/project.json",
+            "$home/Documents/Plan.mindnode/contents.xml",
+            "$home/Documents/keep.txt",
+        ])
+        let idx = index_files_soa(home, [], 7, 40000)
+        assert idx.has_path("$home/Documents/Demo.screenstudio")
+        assert idx.has_path("$home/Documents/Plan.mindnode")
+        assert idx.has_path("$home/Documents/keep.txt")
+        assert !idx.has_path("$home/Documents/Demo.screenstudio/project.json")
+        assert !idx.has_path("$home/Documents/Demo.screenstudio/recording")
+        assert !idx.has_path("$home/Documents/Demo.screenstudio/recording/display.mp4")
+        assert !idx.has_path("$home/Documents/Plan.mindnode/contents.xml")
+
+        // Live watcher upserts of newly created or evicted packages also stay leaf-only.
+        idxt_write_files([
+            "$home/Documents/Later.ScreenStudio/video.mp4",
+            "$home/Documents/Later.MindNode/contents.xml",
+        ])
+        let (changed, full) = SearchIndex.apply_delta_tsv(
+            mut idx,
+            "U\t$home/Documents/Later.ScreenStudio\nU\t$home/Documents/Later.MindNode\n",
+            home,
+            [],
+            7,
+        )
+        assert changed && !full
+        assert idx.has_path("$home/Documents/Later.ScreenStudio")
+        assert idx.has_path("$home/Documents/Later.MindNode")
+        assert !idx.has_path("$home/Documents/Later.ScreenStudio/video.mp4")
+        assert !idx.has_path("$home/Documents/Later.MindNode/contents.xml")
+    }
+}
+
+test "dataless flag check and macOS thread-scoped materialization guard (#1426)" {
+    assert idx_flags_dataless(DARWIN_SF_DATALESS)
+    assert idx_flags_dataless(0x4000_0020) // SF_DATALESS | UF_COMPRESSED
+    assert !idx_flags_dataless(0x0000_0020)
+    assert !idx_flags_dataless(0)
+    provide { std.sys.Host, std.os.Libc, DarwinIoPolicy } {
+        assert !idx_dir_is_dataless("/nonexistent/switchblade-dataless-probe")
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "sb_dl_guard")?
+        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        assert !idx_dir_is_dataless(dir)
+        if std.os.target() is .MacOs {
+            let proc_before = DarwinIoPolicy.get(DARWIN_IOPOL_DATALESS, 0)
+            let orig = DarwinIoPolicy.get(DARWIN_IOPOL_DATALESS, DARWIN_IOPOL_SCOPE_THREAD)
+            assert orig >= 0
+            assert DarwinIoPolicy.set(DARWIN_IOPOL_DATALESS, DARWIN_IOPOL_SCOPE_THREAD, 2) == 0
+            let g = idx_dataless_enter()
+            assert g.restore
+            assert DarwinIoPolicy.get(DARWIN_IOPOL_DATALESS, DARWIN_IOPOL_SCOPE_THREAD) == DARWIN_IOPOL_DATALESS_OFF
+            assert DarwinIoPolicy.get(DARWIN_IOPOL_DATALESS, 0) == proc_before
+            let nested = idx_dataless_enter()
+            assert !nested.restore
+            idx_dataless_leave(nested)
+            assert DarwinIoPolicy.get(DARWIN_IOPOL_DATALESS, DARWIN_IOPOL_SCOPE_THREAD) == DARWIN_IOPOL_DATALESS_OFF
+            idx_dataless_leave(g)
+            assert DarwinIoPolicy.get(DARWIN_IOPOL_DATALESS, DARWIN_IOPOL_SCOPE_THREAD) == 2
+            assert DarwinIoPolicy.get(DARWIN_IOPOL_DATALESS, 0) == proc_before
+            assert DarwinIoPolicy.set(DARWIN_IOPOL_DATALESS, DARWIN_IOPOL_SCOPE_THREAD, orig) == 0
+        } else {
+            let g = idx_dataless_enter()
+            assert !g.restore
+            idx_dataless_leave(g)
+        }
+    }
+}
+
+priv layer FakeCloudDirGuard: IdxDirGuard {
+    fn is_dataless(dir: str) -> bool { dir.ends_with("/Offloaded") }
+}
+
+test "dataless directory is kept as a leaf without descending during full walk or L delta (#1426)" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "sb_dl_walk")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        idxt_write_files([
+            "$home/Documents/Offloaded/secret.txt",
+            "$home/Documents/Local/visible.txt",
+        ])
+        let idx = provide { FakeCloudDirGuard } {
+            idx_files_soa_impl(home, [], 7, 40000, WinEnv {}, FileIgnoreFilter {}, [], XdgDirsEnv {})
+        }
+        assert idx.has_path("$home/Documents/Offloaded")
+        assert !idx.has_path("$home/Documents/Offloaded/secret.txt")
+        assert idx.has_path("$home/Documents/Local/visible.txt")
+
+        // A watcher `L` (leaf-only) delta upserts an offloaded folder without listing its children.
+        idxt_write_files(["$home/Documents/Evicted/inside.txt"])
+        let (changed, full) = SearchIndex.apply_delta_tsv(
+            mut idx,
+            "L\t$home/Documents/Evicted\n",
+            home,
+            [],
+            7,
+        )
+        assert changed && !full
+        assert idx.has_path("$home/Documents/Evicted")
+        assert !idx.has_path("$home/Documents/Evicted/inside.txt")
+    }
+}

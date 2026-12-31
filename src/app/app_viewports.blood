@@ -339,6 +339,7 @@ priv fn sched_event_same(a: ScheduleEvent, b: ScheduleEvent) -> bool {
         && a.tz_offset_s == b.tz_offset_s
         && a.end_tz_offset_s == b.end_tz_offset_s
         && a.is_birthday == b.is_birthday
+        && a.from_birthday_cal == b.from_birthday_cal
         && a.cal_name == b.cal_name
         && a.title == b.title
         && a.video_provider == b.video_provider
@@ -443,7 +444,7 @@ priv fn app_apply_schedule_ready(mut st: LauncherState, mut vs: LauncherViewStat
     }
 }
 
-/// Snapshot of the Browser Tabs target owned by an open ⌘K menu across `TabsReady`.
+/// Snapshot of the highlighted Browser Tabs row across `TabsReady` (also guards an open ⌘K menu).
 pub enum TabsActionTarget {
     Inactive
     Empty
@@ -509,9 +510,9 @@ priv fn tabs_find_same_row(tabs: TabsState, want: BrowserTab, prev_dup: u64) -> 
     }
 }
 
-/// Capture the selected tab before `tabs_on_ready` when `⌘K` is open in Browser Tabs.
+/// Capture the selected tab before `tabs_on_ready` while in Browser Tabs.
 priv fn app_capture_tabs_action_target(st: LauncherState) -> TabsActionTarget {
-    if !(st.mode is ViewMode.Tabs) || !st.overlay.actions.open { return TabsActionTarget.Inactive }
+    if !(st.mode is ViewMode.Tabs) { return TabsActionTarget.Inactive }
     match tabs_selected_tab(st.live.tabs) {
         .Some(tab) => {
             let dup_count: u64 = if tab.stable_id { 1 } else { tabs_count_matching(st.live.tabs, tab) }
@@ -521,8 +522,9 @@ priv fn app_capture_tabs_action_target(st: LauncherState) -> TabsActionTarget {
     }
 }
 
-/// Sync `st.selected` and `st.scroll_y` after `tabs_on_ready`, keeping an open ⌘K menu on the same
-/// tab when unambiguously preserved and closing it otherwise.
+/// Sync `st.selected` and `st.scroll_y` after `tabs_on_ready`, keeping the highlighted tab (and any
+/// open ⌘K menu) on the same tab when unambiguously preserved, closing a stale ⌘K menu otherwise,
+/// and keeping the highlighted row in view.
 priv fn app_finish_tabs_ready(mut st: LauncherState, host: HostHandle, target: TabsActionTarget) needs { Input } {
     if !(st.mode is ViewMode.Tabs) { return () }
     match target {
@@ -538,17 +540,17 @@ priv fn app_finish_tabs_ready(mut st: LauncherState, host: HostHandle, target: T
         TabsActionTarget.Tab { prev_sel, tab, dup_count } => {
             let hit = tabs_find_same_row(st.live.tabs, tab, dup_count)
             let cnt = st.live.tabs.filtered.len()
+            let lv = tabs_list_viewport(cnt)
             match hit {
                 .Some(idx) => {
                     st.live.tabs.selected = idx
                     st.selected = idx
-                    let lv = tabs_list_viewport(cnt)
                     st.scroll_y = if idx != prev_sel { lv.reveal(st.scroll_y, idx) } else { lv.clamp(st.scroll_y) }
                 }
                 .None => {
                     app_close_stale_actions(mut st, host)
                     st.selected = st.live.tabs.selected
-                    st.scroll_y = 0.0
+                    st.scroll_y = lv.reveal(st.scroll_y, st.selected)
                 }
             }
         }
@@ -587,7 +589,9 @@ priv fn app_apply_context_ready(mut st: LauncherState, mut vs: LauncherViewState
 /// target when unchanged and closing it if a session/widget disappeared or changed status/permission.
 priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: Vec<OcEvent>, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if evs.len() == 0 { return () }
+    let keep = if st.mode is ViewMode.Root { app_capture_root_action_target(st) } else { RootActionTarget.Inactive }
     let status_changed = false
+    let action_sess_changed = false
     for ev in evs {
         match ev {
             OcEvent.ServerStatus { status } => {
@@ -607,6 +611,31 @@ priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: V
                 app_refuse(mut st, "Couldn't open in OpenCode: $msg", now_ns)
                 status_changed = true
             }
+            OcEvent.PermReplied { sid, perm_id, approve, label } => {
+                app_finish_oc_permission(mut st, sid, perm_id, label, approve, now_ns)
+                action_sess_changed = true
+                status_changed = true
+            }
+            OcEvent.PermReplyFailed { msg, .. } => {
+                app_set_toast(mut st, "Couldn't reply to permission: $msg", now_ns)
+                status_changed = true
+            }
+            OcEvent.Interrupted { sid, label } => {
+                app_finish_oc_interrupt(mut st, sid, label, now_ns)
+                action_sess_changed = true
+                status_changed = true
+            }
+            OcEvent.InterruptFailed { msg, .. } => {
+                app_set_toast(mut st, "Couldn't interrupt session: $msg", now_ns)
+                status_changed = true
+            }
+            OcEvent.SessionLifecycle { .. } => {
+                if app_ai_owns_wire(st) { let _ = ChatState.apply_event(mut st.chat, ev, now_ns) }
+                if st.live.ai.stash is .Some(sc) {
+                    let next_sc = sc.clone()
+                    if ChatState.apply_event(mut next_sc, ev, now_ns) { st.live.ai.stash = .Some(next_sc) }
+                }
+            }
             OcEvent.GenerateResult { seq, outcome } => {
                 app_tr_apply_generate(mut st, host, seq, outcome, now_ns)
             }
@@ -614,21 +643,22 @@ priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: V
         }
     }
     if app_ai_owns_wire(st) {
-        let keep = if st.mode is ViewMode.Root { app_capture_root_action_target(st) } else { RootActionTarget.Inactive }
-        if oc_sessions_apply_batch(mut st.live.oc_sessions, evs) && (st.mode is ViewMode.Root) {
+        if (oc_sessions_apply_batch(mut st.live.oc_sessions, evs) || action_sess_changed) && (st.mode is ViewMode.Root) {
             app_restore_root_action_target(mut st, host, keep, false)
         }
         app_ai_apply_wire(mut st, host, evs, now_ns)
         if status_changed { st.dirty = true }
         return ()
     }
-    let keep = if st.mode is ViewMode.Root { app_capture_root_action_target(st) } else { RootActionTarget.Inactive }
     let chat_changed = ChatState.apply_batch(mut st.chat, evs, now_ns)
-    let sess_changed = oc_sessions_apply_batch(mut st.live.oc_sessions, evs)
+    let sess_changed = oc_sessions_apply_batch(mut st.live.oc_sessions, evs) || action_sess_changed
     if ChatState.is_adopted(st.chat) && !ChatState.is_live(st.chat) {
         if oc_sessions_status_for(st.live.oc_sessions, st.chat.adopted_sid) is .Some(sst) {
             if st.chat.adopted_status != sst {
                 st.chat.adopted_status = sst
+                if sst is OcStatus.Idle {
+                    let _ = oc_perm_clear(mut st.chat.pending_perm_id, mut st.chat.pending_perm_action, mut st.chat.queued_perms)
+                }
                 chat_changed = true
             }
         }

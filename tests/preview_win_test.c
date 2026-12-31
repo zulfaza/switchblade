@@ -26,6 +26,8 @@ uint64_t switchblade_win_preview_render_offscreen_dpi(const uint8_t *path, uint6
 uint64_t switchblade_mac_quicklook(uint64_t host, const uint8_t *path, uint64_t path_len);
 uint64_t switchblade_win_preview_visible(void);
 void switchblade_win_preview_close(void);
+bool sbp_test_read_text_cp(const wchar_t *path, bool allow_ansi, UINT ansi_cp,
+                           wchar_t **out, bool *truncated, bool *binary);
 
 static void join_path(wchar_t *out, size_t cap, const wchar_t *a, const wchar_t *b) {
     swprintf(out, cap, L"%ls\\%ls", a, b);
@@ -254,6 +256,61 @@ int main(void) {
         assert(file_has_png_prefix(ico_png, &ico_size));
     }
 
+    // ---- Non-UTF-8 ANSI text fallback (Windows-1252) vs binary and BOM-corrupt files ----
+    {
+        static const char utf8_txt[] = "Caf\xc3\xa9 Zo\xc3\xab, 12 Main St\r\nTotal: 40\r\n";
+        static const char ansi_txt[] = "Caf\xe9 Zo\xeb, 12 Main St\r\nTotal: 40\r\n";
+        static const uint8_t bad_bom[] = { 0xEFu, 0xBBu, 0xBFu, 'C', 'a', 'f', 0xE9u };
+        static const uint8_t bin_nul[] = { 'C', 'a', 'f', 0xE9u, 0x00u, 'x' };
+        static const uint8_t bin_ctrl[] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 14u, 15u, 16u, 17u };
+        const wchar_t *want = L"Caf\u00e9 Zo\u00eb, 12 Main St\nTotal: 40\n";
+
+        wchar_t p_utf8[MAX_PATH], p_ansi[MAX_PATH], p_bom[MAX_PATH], p_nul[MAX_PATH], p_ctrl[MAX_PATH];
+        join_path(p_utf8, MAX_PATH, dir, L"invoice-utf8.txt");
+        join_path(p_ansi, MAX_PATH, dir, L"invoice-ansi.txt");
+        join_path(p_bom, MAX_PATH, dir, L"bad-bom.txt");
+        join_path(p_nul, MAX_PATH, dir, L"binary-nul.txt");
+        join_path(p_ctrl, MAX_PATH, dir, L"binary-ctrl.txt");
+        assert(write_all(p_utf8, utf8_txt, (DWORD)(sizeof(utf8_txt) - 1u)));
+        assert(write_all(p_ansi, ansi_txt, (DWORD)(sizeof(ansi_txt) - 1u)));
+        assert(write_all(p_bom, bad_bom, (DWORD)sizeof(bad_bom)));
+        assert(write_all(p_nul, bin_nul, (DWORD)sizeof(bin_nul)));
+        assert(write_all(p_ctrl, bin_ctrl, (DWORD)sizeof(bin_ctrl)));
+
+        wchar_t *out = NULL;
+        bool trunc = false, bin = false;
+        assert(sbp_test_read_text_cp(p_utf8, true, 1252u, &out, &trunc, &bin));
+        assert(!bin && !trunc && out && wcscmp(out, want) == 0);
+        free(out);
+
+        out = NULL; trunc = false; bin = false;
+        assert(sbp_test_read_text_cp(p_ansi, true, 1252u, &out, &trunc, &bin));
+        assert(!bin && !trunc && out && wcscmp(out, want) == 0);
+        free(out);
+
+        // Unknown-extension files (allow_ansi=false), UTF-8 ACP, invalid UTF-8 BOM, and binary
+        // files remain classified as binary.
+        out = NULL; trunc = false; bin = false;
+        assert(sbp_test_read_text_cp(p_ansi, false, 1252u, &out, &trunc, &bin));
+        assert(bin && out == NULL);
+
+        out = NULL; trunc = false; bin = false;
+        assert(sbp_test_read_text_cp(p_ansi, true, CP_UTF8, &out, &trunc, &bin));
+        assert(bin && out == NULL);
+
+        out = NULL; trunc = false; bin = false;
+        assert(sbp_test_read_text_cp(p_bom, true, 1252u, &out, &trunc, &bin));
+        assert(bin && out == NULL);
+
+        out = NULL; trunc = false; bin = false;
+        assert(sbp_test_read_text_cp(p_nul, true, 1252u, &out, &trunc, &bin));
+        assert(bin && out == NULL);
+
+        out = NULL; trunc = false; bin = false;
+        assert(sbp_test_read_text_cp(p_ctrl, true, 1252u, &out, &trunc, &bin));
+        assert(bin && out == NULL);
+    }
+
     // Unsafe paths are rejected before any file is opened.
     wchar_t unsafe[MAX_PATH];
     join_path(unsafe, MAX_PATH, dir, L"..\\preview-note.txt");
@@ -266,6 +323,12 @@ int main(void) {
     assert(switchblade_win_preview_visible() == 0);
     switchblade_win_preview_close();
     SetEnvironmentVariableW(L"SWITCHBLADE_HEADLESS", NULL);
+
+    // #1405: Suppress WM_DPICHANGED suggested rect during programmatic cross-DPI placement.
+    assert(sbp_should_apply_dpi_rect(false, true));
+    assert(!sbp_should_apply_dpi_rect(true, true));
+    assert(!sbp_should_apply_dpi_rect(false, false));
+    assert(!sbp_should_apply_dpi_rect(true, false));
 
     printf("preview_win_test: ok\n");
     return 0;

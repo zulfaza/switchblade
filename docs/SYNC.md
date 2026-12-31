@@ -44,7 +44,7 @@ All paths below are under `~/.config/switchblade`.
 | `glass-custom-1.tsv` … `glass-custom-6.tsv` | Glass preset parameters | The six saved custom slots | At boot |
 | `theme.toml` | Flat TOML (also accepts `[colors]` and `[theme]` tables) | Optional runtime color overrides (and `follow_omarchy` on Linux) | On summon |
 | `window-layouts.tsv` | `SWITCHBLADE_WIN_LAYOUTS_V1` header then `L` and `S` rows (app identifiers and relative frames, no titles or PIDs) | Saved named Switch Window layouts (macOS) | Lazily on first use |
-| `scripts/` | Flat folder of executable files | Script Commands | At boot, or `switchblade ctl run cmd:reload_scripts` |
+| `scripts/` | Flat folder of executable files | Script Commands | At boot, or `switchblade run cmd:reload_scripts` |
 | `extensions/<slug>/switchblade.toml` | Extension manifest (legacy name `manifest.toml` also read) | Tier 0 (`schema = 1`) extensions including AI `prompt` commands, and `schema = 2` plugin manifests | On summon |
 | `extensions/<slug>/*.wasm` | WebAssembly 2.0 module (typically `plugin.wasm`) | `schema = 2` plugin code; sync or reinstall with `switchblade ext install` (see [PLUGINS.md](PLUGINS.md)) | On summon |
 | `providers.d/*.toml` | Extension provider manifests | Pack-provided commands | On summon |
@@ -69,32 +69,37 @@ settings to follow you, but read the diff before you commit, and know which rows
 
 | Tag | Row | Portable? |
 | --- | --- | --- |
-| `K` | Summon chord: `cmd+space` or `opt+space` | Machine-specific (depends on Spotlight) |
+| `K` | Summon hotkey: chord slug (`cmd+space`, `opt+space`, `ctrl+space`, `cmd+shift+space`, `f13`, and so on), double-tap modifier (`double-cmd`, `double-opt`, `double-ctrl`, `double-shift`), `copilot`, or `custom` with mods and keycode | Machine-specific (depends on OS, layout, and Spotlight) |
 | `D`, `B` | Dock icon / menu bar icon | Yes |
 | `MN` | Meeting reminders | Yes |
 | `C`, `AP` | Accent preset index, appearance mode | Yes |
 | `N`, `Y` | App icon finish, Thread variant | Yes |
 | `Z` | UI scale | Yes |
+| `DC` | Default currency (ISO fiat code for conversions without a target) | Yes |
+| `ET` | Default emoji skin tone (`light`, `medium-light`, `medium`, `medium-dark`, `dark`) | Yes |
 | `Q`, `QW` | Snippet auto-expand (macOS, Windows) | Yes |
 | `QT`, `QD` | Snippet trigger and delay (macOS) | Yes |
 | `QE`, `QS` | Return action on a snippet, snippets in the launcher | Yes |
 | `QI` | Apps where snippets never expand (macOS) | Yes between Macs |
 | `CT` | `⌘Tab` window switcher | Yes |
-| `HK` | Hyperkey: on, which key, Shift, what a quick tap sends | Yes between Macs (macOS only) |
+| `HK` | Hyperkey: on, which key, Shift, what a quick tap sends | Yes (macOS and Windows) |
 | `HV` | Toggle app visibility when pressing its global hotkey again | Yes between Macs (macOS only) |
-| `WG`, `WA`, `WC` | Window gaps, Almost Maximize size, half-window cycling | Yes |
+| `WG`, `WA`, `WC` | Window gaps, Almost Maximize size (`60`, `70`, `80`; default `90` omitted), half-window cycling (`displays` or `none`; default `sizes` omitted) | Yes |
 | `WW`, `WS`, `WP` | Loop through displays, scale a window to the display, stack tiles on portrait displays | Yes |
 | `NP` | Notes folder | Partly — a `~/` path follows you, an absolute one may not exist elsewhere |
 | `AM` | Default AI Command Model (`provider/model[#variant]`) | Yes, if every machine's OpenCode has that provider |
 | `XE` | Switched-off extension packs and commands | Yes |
 | `FB` | Fallback commands, in order | Yes |
+| `FS` | Files and folders in Root search (`0` when off; Search Files still shows them) | Yes |
 | `S` | Screen-share privacy | Yes |
 | `U` | Auto-updates | Machine-specific (a shared Mac may want this on) |
-| `V`, `CS`, `LP`, `R`, `M`, `E` | Clipboard enabled, clipboard in Root search, link previews, retention, max items, Return action | Yes |
+| `V`, `CS`, `IS`, `LP`, `R`, `M`, `MB`, `E` | Clipboard enabled, clipboard in Root search, ignore secrets (`0` when off), link previews, retention, max items, max storage size (preset index), Return action | Yes |
+| `CE` | Encrypt clipboard history at rest (`1` when on; omitted when off) | Machine-specific (requires a local OS secret store key; enable per machine) |
 | `CL` | The command line may read the clipboard history | Machine-specific (it opens private data) |
-| `F`, `L`, `T`, `G` | Labs toggles | Yes |
+| `F`, `L`, `T`, `G` | Panel startup and Labs toggles (compact panel, expand spring, hide row types, inline ghost; legacy `GM` is ignored on read and no longer written) | Yes |
 | `W` | Onboarding completed | Machine-specific (a fresh Mac should see the tour) |
 | `CO` | Contacts view opened once (no contact data is stored) | Machine-specific |
+| `SG` | Search Screenshots grid view (`1` for grid, omitted for list) | Yes between Macs (macOS only) |
 | `P` | Pinned items (`app:`, `cmd:`, `file:`, …) | Partly — paths differ per machine |
 | `A` | Aliases (1..16 lowercase bytes) | Partly — `app:` and `file:` keys hold paths |
 | `X` | Hidden apps and excluded file/folder paths (folders exclude descendants recursively) | Partly |
@@ -105,8 +110,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `FG` | File-search ignore glob patterns (separate from Clipboard `J` rows) | Yes (unless anchored to an absolute path) |
 | `AF` | Folders added to the app scan (macOS) | Yes for `~/` paths; an absolute path must exist on each Mac |
 | `IT`, `AN`, `SU` | Coloured icon tiles, animations, suggestions for an empty query | Yes |
-| `SG` | Screenshots view shows a grid | Yes |
-| `ET`, `EZ`, `EL` | Default emoji skin tone, grid size, extra keyword language | Yes |
+| `EZ`, `EL` | Emoji grid size, extra keyword language | Yes |
 | `RR`, `EK` | Return to Root time, Escape key action | Yes |
 | `AK` | ASCII input source while the panel is open (macOS) | Yes |
 
@@ -116,7 +120,7 @@ Notes:
   between macOS and Linux. On Linux, bind chords in your compositor instead.
 - `XE` and `FB` rows name extension commands and quicklinks by key; a machine without that pack or
   quicklink keeps the row, and it has no effect there.
-- `O` rejects embedded `user:pass@` credentials; use `switchblade ctl opencode-password` for the
+- `O` rejects embedded `user:pass@` credentials; use `switchblade opencode-password` for the
   secret, which is stored separately and never synced.
 - A running app rewrites the whole file from memory whenever you toggle a setting, pin an item, or
   change a hotkey. **Never edit or pull `overrides.tsv` while Switchblade is running.**
@@ -132,7 +136,7 @@ Notes:
 | `~/.config/switchblade/gif.tsv` | GIF settings (`library`, `max_kb`, `provider`, `klipy_key`, `giphy_key`, tab-separated, written `0600`). Stores `klipy_key` and `giphy_key` API keys in plain text |
 | `gif.tsv.tmp.*` | Atomic-write staging file; may hold GIF API keys mid-write |
 
-Set the OpenCode password per machine through Settings or `switchblade ctl opencode-password <value>`
+Set the OpenCode password per machine through Settings or `switchblade opencode-password <value>`
 (use `--clear` to remove it). Configure `gif.tsv` per machine as well, and keep it gitignored even
 if you only set `library` and `max_kb` today so adding a Klipy or Giphy API key later cannot leak it.
 
@@ -143,8 +147,8 @@ directory — and all of it is off-limits:
 
 | File | Why syncing it is a bad idea |
 | --- | --- |
-| `clipboard.tsv` | Full clipboard history: copied text, tokens, links, code, paths of copied files. Password-manager app identifiers are skipped by default, but plenty of secrets are copied outside one. A Switchblade version without file entries drops the entries of copied files at its next save |
-| `clip-images/` | Screenshots and images captured from the clipboard |
+| `clipboard.tsv` | Full clipboard history: copied text, rich text, OCR text, link-preview metadata, tokens, links, code, paths of copied files. Password-manager app identifiers are skipped by default, but plenty of secrets are copied outside one. A Switchblade version without file entries drops the entries of copied files at its next save. When **Encrypt Clipboard History** is on, stored as an AES-256-GCM `SBCE1` envelope using a 32-byte key in the local OS secret store |
+| `clip-images/` | Screenshots and images captured from the clipboard (also stored as AES-256-GCM `SBCE1` envelopes when encryption is on) |
 | `snippet-usage.tsv` | How often and when you used each snippet |
 | `usage.tsv` | Launch frecency **and the search queries you typed** (query affinity) |
 | `weather-cache.tsv` | Cached forecast payload and coordinates |
@@ -156,6 +160,7 @@ directory — and all of it is off-limits:
 | `translator.tsv` | The Translator's last source and target languages, plus optional OpenCode-only flag |
 | `hyperkey-restore.json` | The undo for a live Caps Lock remap, replayed after a crash; on another machine it would restore the wrong thing |
 | `chat-gen.txt` | Local Chat session generation counter |
+| `chat-quick-sids.txt` | Local list of un-graduated server-minted quick OpenCode session IDs |
 | `scratchpad.md` | Persistent quick-note scratchpad text (private `0600` user note) |
 | `last-seen-version` | Last launched Switchblade version, used to decide whether to show the What's New notice on upgrade |
 | `rollout-seed` | Per-install `0..99` auto-update rollout bucket |
@@ -167,6 +172,17 @@ directory — and all of it is off-limits:
 | `control.sock` | Live Unix control socket (`0600`) and its `*.tmp.*` staging files |
 | `*.tmp.*` | Atomic-rename staging files for any of the above |
 
+When **Encrypt Clipboard History** is enabled, the 32-byte master key lives only in the local OS
+secret store (macOS Keychain, Windows Credential Manager, or Linux Secret Service via `libsecret`,
+under service `anomaly.switchblade.clipboard`, scoped per custom `SWITCHBLADE_HOME`). Encrypted
+`clipboard.tsv` and `clip-images/` files cannot be decrypted on another machine or from a backup
+without that key; if the key is missing or locked, Switchblade leaves the encrypted files intact and
+locked without falling back to plaintext. Turning encryption off rewrites the files to plaintext
+only while unlocked and keeps the key in the OS secret store so older encrypted backups on the same
+machine stay readable (and re-enabling reuses it). While encryption is on, Quick Look on clipboard
+images and background OCR on newly captured images are skipped so no plaintext temporary files are
+written to disk; existing OCR text remains encrypted inside `clipboard.tsv`.
+
 `switchblade ext remove <slug> --purge` deletes a plugin's `.kv`, `.secrets`, and `.log` files along
 with its directory under `extensions/`.
 
@@ -177,7 +193,7 @@ folder that you sync. See [Notes](NOTES.md).
 
 | Path | Why |
 | --- | --- |
-| `~/.cache/switchblade/link-previews/` | Fetched URL preview images and metadata |
+| `~/.cache/switchblade/link-previews/` | Fetched URL preview images (cleared and skipped while `clipboard.encrypt` is on; metadata stays encrypted inside `clipboard.tsv`) |
 | `~/.cache/switchblade/media-art/` | Now Playing artwork |
 | `~/.cache/switchblade/gif-work/` | Temporary GIF processing directories |
 | `~/.cache/switchblade/gifs/` | Online GIFs that you saw or pasted, at most 100 MiB |
@@ -247,8 +263,8 @@ with `ls -l` after applying.
 | What changed | What to do |
 | --- | --- |
 | `quicklinks.tsv`, `snippets.tsv`, `theme.toml`, `extensions/`, `providers.d/` | Nothing (reloaded on the next summon) |
-| `scripts/` | `switchblade ctl run cmd:reload_scripts` (or restart) |
-| `overrides.tsv`, `widgets.tsv`, `glass*.tsv`, `window-layouts.tsv`, `weather.tsv`, `emoji-combos.tsv`, `emoji-favorites.tsv`, `emoji-keywords.tsv`, `emoji-tones.tsv` | `switchblade ctl quit` first, then pull, then relaunch |
+| `scripts/` | `switchblade run cmd:reload_scripts` (or restart) |
+| `overrides.tsv`, `widgets.tsv`, `glass*.tsv`, `window-layouts.tsv`, `weather.tsv`, `emoji-combos.tsv`, `emoji-favorites.tsv`, `emoji-keywords.tsv`, `emoji-tones.tsv` | `switchblade quit` first, then pull, then relaunch |
 
 The boot-only files are held in memory from launch, so pulling them under a running app either does
 nothing or gets overwritten the next time the app saves. Quitting first avoids both.
@@ -258,13 +274,13 @@ nothing or gets overwritten the next time the app saves. Quitting first avoids b
 ```sh
 switchblade ext validate ~/.config/switchblade/extensions/<slug>/switchblade.toml --json
 switchblade ext list --json
-switchblade ctl status
-switchblade ctl quicklinks list
-switchblade ctl snippets list
+switchblade status
+switchblade quicklinks list
+switchblade snippets list
 ```
 
 `ext validate` reports parse diagnostics with line numbers; `ext list --json` shows every command
-the packs contributed; `ctl status` prints counts so a sync that silently dropped rows is visible.
+the packs contributed; `switchblade status` prints counts so a sync that silently dropped rows is visible.
 
 ## Checklist
 

@@ -182,7 +182,7 @@ a `provider/model` with an optional `#variant`, then press Return to save. Esc c
 to remove the saved default. A blank field won't clear it.
 
 ```sh
-switchblade ai-model get                      # also: switchblade ctl ai-model
+switchblade ai-model get
 switchblade ai-model set 'provider/model#variant'
 switchblade ai-model reset
 ```

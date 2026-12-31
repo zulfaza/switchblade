@@ -72,7 +72,9 @@ static const char *bt_kind_for_dev(IOBluetoothDevice *dev) {
     if ([low containsString:@"keyboard"] || [low containsString:@"keychron"]) return "keyboard";
     if ([low containsString:@"mouse"]) return "mouse";
     if ([low containsString:@"trackpad"] || [low containsString:@"touchpad"]) return "trackpad";
-    if ([low containsString:@"controller"] || [low containsString:@"gamepad"] || [low containsString:@"joy"])
+    if ([low containsString:@"controller"] || [low containsString:@"gamepad"] ||
+        [low containsString:@"joystick"] || [low containsString:@"joypad"] ||
+        [low containsString:@"joy-con"] || [low containsString:@"joycon"])
         return "controller";
     uint16_t maj = (uint16_t)dev.deviceClassMajor;
     uint16_t mn = (uint16_t)dev.deviceClassMinor;

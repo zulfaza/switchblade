@@ -470,24 +470,69 @@ static size_t sb_proc_snapshot(SbProc **out, bool with_aumid) {
 
 // HWNDs hidden by Switchblade's own Hide action so Unhide restores only those windows and never
 // surfaces invisible IME/GDI+/DDE helper windows, while hidden apps still count as running.
+// Each hidden window is also tagged with a USER32 window property so a restarted Switchblade can
+// still recognize and unhide it after an update (ExitProcess) or crash (#1050), and clean exit
+// restores windows hidden by this process so quitting never strands them off the taskbar.
+#define SB_HIDDEN_PROP     L"Switchblade.HiddenByApp"
+#define SB_HIDDEN_PROP_VAL ((HANDLE)(uintptr_t)1u)
+// SW_SHOWNA keeps a window's current maximized/minimized/normal state without activating it;
+// SW_SHOWNOACTIVATE behaves like SW_SHOWNORMAL and unmaximizes/unminimizes windows (#1049).
+#define SB_UNHIDE_SHOW_CMD SW_SHOWNA
+
 static HWND *g_hidden_hwnds = NULL;
 static size_t g_hidden_n = 0u;
 static size_t g_hidden_cap = 0u;
+static bool g_hidden_atexit = false;
 static SRWLOCK g_hidden_lock = SRWLOCK_INIT;
 
+static void sb_hidden_restore_on_exit(void) {
+    AcquireSRWLockExclusive(&g_hidden_lock);
+    HWND *list = g_hidden_hwnds;
+    size_t n = g_hidden_n;
+    g_hidden_hwnds = NULL;
+    g_hidden_n = 0u;
+    g_hidden_cap = 0u;
+    ReleaseSRWLockExclusive(&g_hidden_lock);
+    for (size_t i = 0; i < n; i++) {
+        HWND h = list[i];
+        if (!h || !IsWindow(h)) continue;
+        if (GetPropW(h, SB_HIDDEN_PROP) == SB_HIDDEN_PROP_VAL) {
+            (void)RemovePropW(h, SB_HIDDEN_PROP);
+        }
+        if (!IsWindowVisible(h)) {
+            (void)ShowWindowAsync(h, SB_UNHIDE_SHOW_CMD);
+        }
+    }
+    free(list);
+}
+
+static void sb_hidden_prune(void) {
+    AcquireSRWLockExclusive(&g_hidden_lock);
+    size_t w = 0u;
+    for (size_t i = 0; i < g_hidden_n; i++) {
+        HWND h = g_hidden_hwnds[i];
+        if (h && IsWindow(h)) g_hidden_hwnds[w++] = h;
+    }
+    g_hidden_n = w;
+    ReleaseSRWLockExclusive(&g_hidden_lock);
+}
+
 static bool sb_hidden_has(HWND hwnd) {
-    if (!hwnd) return false;
+    if (!hwnd || !IsWindow(hwnd)) return false;
     bool hit = false;
     AcquireSRWLockShared(&g_hidden_lock);
     for (size_t i = 0; i < g_hidden_n; i++) {
         if (g_hidden_hwnds[i] == hwnd) { hit = true; break; }
     }
     ReleaseSRWLockShared(&g_hidden_lock);
-    return hit;
+    if (hit) return true;
+    return GetPropW(hwnd, SB_HIDDEN_PROP) == SB_HIDDEN_PROP_VAL;
 }
 
 static void sb_hidden_add(HWND hwnd) {
     if (!hwnd) return;
+    (void)SetPropW(hwnd, SB_HIDDEN_PROP, SB_HIDDEN_PROP_VAL);
+    bool reg_atexit = false;
     AcquireSRWLockExclusive(&g_hidden_lock);
     size_t w = 0u;
     bool exists = false;
@@ -505,7 +550,12 @@ static void sb_hidden_add(HWND hwnd) {
         }
         if (g_hidden_n < g_hidden_cap) g_hidden_hwnds[g_hidden_n++] = hwnd;
     }
+    if (!g_hidden_atexit) {
+        g_hidden_atexit = true;
+        reg_atexit = true;
+    }
     ReleaseSRWLockExclusive(&g_hidden_lock);
+    if (reg_atexit) (void)atexit(sb_hidden_restore_on_exit);
 }
 
 static bool sb_hidden_remove(HWND hwnd) {
@@ -520,6 +570,10 @@ static bool sb_hidden_remove(HWND hwnd) {
     }
     g_hidden_n = w;
     ReleaseSRWLockExclusive(&g_hidden_lock);
+    if (GetPropW(hwnd, SB_HIDDEN_PROP) == SB_HIDDEN_PROP_VAL &&
+        RemovePropW(hwnd, SB_HIDDEN_PROP) != NULL) {
+        removed = true;
+    }
     return removed;
 }
 
@@ -1245,7 +1299,7 @@ static bool sb_msiexec_is_uninstall(const wchar_t *args) {
     return false;
 }
 
-static bool sb_name_is_junk(const wchar_t *name) {
+static bool sb_name_is_junk_ex(const wchar_t *name, bool allow_updater_suffix) {
     if (!name || !name[0]) return false;
     static const wchar_t *any_phrase[] = {
         L"uninstall", L"uninstaller", L"readme", L"read me", L"documentation",
@@ -1259,7 +1313,7 @@ static bool sb_name_is_junk(const wchar_t *name) {
         L"repair", L"remove", L"modify or repair",
     };
     static const wchar_t *suffix_phrase[] = {
-        L"help", L"manual", L"manuals", L"updater", L"support",
+        L"help", L"manual", L"manuals", L"support",
         L"on the web", L"web site",
     };
     for (size_t i = 0; i < sizeof(any_phrase) / sizeof(any_phrase[0]); i++) {
@@ -1270,6 +1324,43 @@ static bool sb_name_is_junk(const wchar_t *name) {
     }
     for (size_t i = 0; i < sizeof(suffix_phrase) / sizeof(suffix_phrase[0]); i++) {
         if (sb_ends_phrase_i(name, suffix_phrase[i])) return true;
+    }
+    if (!allow_updater_suffix && sb_ends_phrase_i(name, L"updater")) return true;
+    return false;
+}
+
+static bool sb_name_is_junk(const wchar_t *name) {
+    return sb_name_is_junk_ex(name, false);
+}
+
+static bool sb_has_non_ws_w(const wchar_t *s) {
+    if (!s) return false;
+    for (const wchar_t *q = s; *q; q++) {
+        if (*q != L' ' && *q != L'\t' && *q != L'\r' && *q != L'\n') return true;
+    }
+    return false;
+}
+
+// True when a shortcut launches a script directly or runs a shell/script host with arguments.
+static bool sb_link_runs_script_or_cmd(const wchar_t *target, const wchar_t *args) {
+    if (!target || !target[0] || sb_has_uri_scheme_w(target)) return false;
+    static const wchar_t *script_exts[] = {
+        L".ps1", L".cmd", L".bat", L".vbs", L".vbe", L".js",
+        L".jse", L".wsf", L".py", L".pyw", L".sh", L".ahk",
+    };
+    static const wchar_t *script_hosts[] = {
+        L"powershell.exe", L"pwsh.exe", L"cmd.exe", L"wscript.exe", L"cscript.exe",
+        L"wt.exe", L"bash.exe", L"wsl.exe", L"python.exe", L"pythonw.exe",
+        L"py.exe", L"pyw.exe", L"node.exe", L"bun.exe",
+        L"autohotkey.exe", L"autohotkey64.exe", L"autohotkey32.exe",
+    };
+    const wchar_t *base = sb_base_w(target);
+    for (size_t i = 0; i < sizeof(script_exts) / sizeof(script_exts[0]); i++) {
+        if (sb_ends_i(base, script_exts[i])) return true;
+    }
+    if (!sb_has_non_ws_w(args)) return false;
+    for (size_t i = 0; i < sizeof(script_hosts) / sizeof(script_hosts[0]); i++) {
+        if (_wcsicmp(base, script_hosts[i]) == 0) return true;
     }
     return false;
 }
@@ -1284,7 +1375,8 @@ static bool sb_link_is_junk(const wchar_t *link_path, const wchar_t *target, con
     };
     wchar_t stem[SB_WNAME];
     sb_stem_w(link_path, stem, SB_WNAME);
-    if (sb_name_is_junk(stem)) return true;
+    bool allow_updater = sb_link_runs_script_or_cmd(target, args);
+    if (sb_name_is_junk_ex(stem, allow_updater)) return true;
     if (target && target[0]) {
         const wchar_t *base = sb_base_w(target);
         if (_wcsicmp(base, L"update.exe") == 0) {
@@ -1565,9 +1657,10 @@ static void sb_scan_links_list(
         if (!target[0] && !link.is_msi && !link.has_virtual_pidl) continue;
         if (!target[0]) target = lnk;
 
+        bool allow_updater = sb_link_runs_script_or_cmd(link.target, link.args);
         wchar_t title[SB_WNAME];
         sb_shell_display_name(lnk, parent, ic, title, SB_WNAME);
-        if (!title[0] || sb_name_is_junk(title)) continue;
+        if (!title[0] || sb_name_is_junk_ex(title, allow_updater)) continue;
 
         wchar_t stem[SB_WNAME];
         sb_stem_w(lnk, stem, SB_WNAME);
@@ -2190,7 +2283,7 @@ static uint32_t sb_cpu_delta(DWORD pid, uint64_t cur100, uint64_t wall100) {
 
 static void sb_ports_add(SbPort *ports, size_t *n, size_t cap, DWORD pid, uint16_t port) {
     if (!ports || pid == 0u || port == 0u || *n >= cap) return;
-    for (size_t i = 0; i < *n; i++) if (ports[i].pid == pid) return;
+    for (size_t i = 0; i < *n; i++) if (ports[i].pid == pid && ports[i].port == port) return;
     ports[*n].pid = pid;
     ports[*n].port = port;
     (*n)++;
@@ -2227,9 +2320,25 @@ static size_t sb_listening_ports(SbPort *ports, size_t cap) {
     return n;
 }
 
-static uint16_t sb_port_for(const SbPort *ports, size_t n, DWORD pid) {
-    for (size_t i = 0; i < n; i++) if (ports[i].pid == pid) return ports[i].port;
-    return 0u;
+static void sb_write_ports_for(SbU8 *b, const SbPort *ports, size_t n, DWORD pid) {
+    uint16_t found[32];
+    size_t count = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (ports[i].pid != pid || ports[i].port == 0u) continue;
+        uint16_t port = ports[i].port;
+        size_t pos = 0;
+        while (pos < count && found[pos] < port) pos++;
+        if (pos < count && found[pos] == port) continue;
+        if (pos >= 32u) continue;
+        if (count < 32u) count++;
+        for (size_t j = count - 1u; j > pos; j--) found[j] = found[j - 1u];
+        found[pos] = port;
+    }
+    if (count == 0u) { sb_u8_u64(b, 0u); return; }
+    for (size_t i = 0; i < count; i++) {
+        if (i > 0u) sb_u8_ch(b, ',');
+        sb_u8_u64(b, (uint64_t)found[i]);
+    }
 }
 
 uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t cap) {
@@ -2275,12 +2384,10 @@ uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t ca
             CloseHandle(hm);
         }
         uint32_t cpu_x10 = sb_cpu_delta(p->pid, cpu100, wall100);
-        uint16_t port = sb_port_for(ports, nports, p->pid);
-
         sb_u8_u64(&b, (uint64_t)p->pid); sb_u8_ch(&b, '\t');
         sb_u8_u64(&b, (uint64_t)cpu_x10); sb_u8_ch(&b, '\t');
         sb_u8_u64(&b, mem_mb); sb_u8_ch(&b, '\t');
-        sb_u8_u64(&b, (uint64_t)port); sb_u8_ch(&b, '\t');
+        sb_write_ports_for(&b, ports, nports, p->pid); sb_u8_ch(&b, '\t');
         sb_u8_wide(&b, name); sb_u8_ch(&b, '\t');
         sb_u8_wide(&b, p->exe);
         sb_u8_ch(&b, '\n');
@@ -2339,6 +2446,7 @@ typedef struct {
     DWORD pid;
     bool cabinet_only;
     int acted;
+    int matched;
 } SbWinAct;
 
 static BOOL CALLBACK sb_close_win_cb(HWND hwnd, LPARAM lp) {
@@ -2346,8 +2454,12 @@ static BOOL CALLBACK sb_close_win_cb(HWND hwnd, LPARAM lp) {
     if (!sb_window_owned_by(hwnd, a->pid) || !sb_is_app_window(hwnd)) return TRUE;
     if (a->cabinet_only && !sb_is_cabinet_window(hwnd)) return TRUE;
     if (!IsWindowVisible(hwnd) && !sb_hidden_has(hwnd)) return TRUE;
+    a->matched++;
+    // Keep the window in the hidden set after posting WM_CLOSE: the app may show a
+    // save prompt and the user may click Cancel (#1335). Removing it early strands
+    // the window off-screen and lets a second Quit fall through to TerminateProcess.
+    // Closed windows are pruned via IsWindow() in sb_hidden_prune/add/remove.
     if (PostMessageW(hwnd, WM_CLOSE, 0, 0)) {
-        (void)sb_hidden_remove(hwnd);
         a->acted++;
     }
     return TRUE;
@@ -2357,9 +2469,13 @@ static BOOL CALLBACK sb_hide_win_cb(HWND hwnd, LPARAM lp) {
     SbWinAct *a = (SbWinAct *)lp;
     if (!sb_window_owned_by(hwnd, a->pid) || !sb_is_app_window(hwnd)) return TRUE;
     if (a->cabinet_only && !sb_is_cabinet_window(hwnd)) return TRUE;
-    if (IsWindowVisible(hwnd) && ShowWindowAsync(hwnd, SW_HIDE)) {
+    if (IsWindowVisible(hwnd)) {
         sb_hidden_add(hwnd);
-        a->acted++;
+        if (ShowWindowAsync(hwnd, SW_HIDE)) {
+            a->acted++;
+        } else {
+            (void)sb_hidden_remove(hwnd);
+        }
     }
     return TRUE;
 }
@@ -2370,28 +2486,33 @@ static BOOL CALLBACK sb_show_win_cb(HWND hwnd, LPARAM lp) {
     if (a->cabinet_only && !sb_is_cabinet_window(hwnd)) return TRUE;
     if (!sb_hidden_remove(hwnd)) return TRUE;
     if (!IsWindowVisible(hwnd)) {
-        ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+        ShowWindowAsync(hwnd, SB_UNHIDE_SHOW_CMD);
         a->acted++;
     }
     return TRUE;
 }
 
-static int sb_close_app_ex(DWORD pid, bool cabinet_only) {
-    SbWinAct a = { pid, cabinet_only, 0 };
+static int sb_close_app_ex_matched(DWORD pid, bool cabinet_only, int *out_matched) {
+    sb_hidden_prune();
+    SbWinAct a = { pid, cabinet_only, 0, 0 };
     EnumWindows(sb_close_win_cb, (LPARAM)&a);
+    if (out_matched) *out_matched = a.matched;
     return a.acted;
 }
 
-static int sb_close_app(DWORD pid) { return sb_close_app_ex(pid, false); }
+static int sb_close_app_ex(DWORD pid, bool cabinet_only) {
+    return sb_close_app_ex_matched(pid, cabinet_only, NULL);
+}
 
 static int sb_hide_app_ex(DWORD pid, bool cabinet_only) {
-    SbWinAct a = { pid, cabinet_only, 0 };
+    SbWinAct a = { pid, cabinet_only, 0, 0 };
     EnumWindows(sb_hide_win_cb, (LPARAM)&a);
     return a.acted;
 }
 
 static int sb_show_app_ex(DWORD pid, bool cabinet_only) {
-    SbWinAct a = { pid, cabinet_only, 0 };
+    sb_hidden_prune();
+    SbWinAct a = { pid, cabinet_only, 0, 0 };
     EnumWindows(sb_show_win_cb, (LPARAM)&a);
     return a.acted;
 }
@@ -2413,8 +2534,11 @@ uint64_t switchblade_mac_kill_process(uint64_t host, uint64_t pid, uint64_t forc
         return (force == 0u && sb_is_explorer_name(img) && sb_close_app_ex(target, true) > 0) ? 1u : 0u;
     }
     if (force != 0u) return sb_terminate_pid(target) ? 1u : 0u;
-    int closed = sb_close_app(target);
+    int matched = 0;
+    int closed = sb_close_app_ex_matched(target, false, &matched);
     if (closed > 0) return 1u;
+    // Never force-kill a process with a live app window whose WM_CLOSE could not be posted.
+    if (matched > 0) return 0u;
     return sb_terminate_pid(target) ? 1u : 0u;
 }
 
@@ -3224,10 +3348,20 @@ typedef struct {
     size_t npids;
 } SbRestartJob;
 
+#ifndef SB_RESTART_WAIT_MS
+#define SB_RESTART_WAIT_MS 60000u
+#endif
+#ifndef SB_RESTART_FAST_MS
+#define SB_RESTART_FAST_MS 4000u
+#endif
+#ifndef APPS_WIN_TEST_HOOKS
+extern uint64_t switchblade_win_tray_balloon(const wchar_t *title, const wchar_t *body, const wchar_t *url, bool sound);
+#endif
+
 static DWORD WINAPI sb_restart_thread(LPVOID arg) {
     SbRestartJob *job = (SbRestartJob *)arg;
     bool all_gone = false;
-    for (int step = 0; step <= 80; step++) {
+    for (DWORD elapsed = 0; ; ) {
         bool alive = false;
         for (size_t i = 0; i < job->npids; i++) {
             HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, job->pids[i]);
@@ -3239,13 +3373,21 @@ static DWORD WINAPI sb_restart_thread(LPVOID arg) {
             if (alive) break;
         }
         if (!alive) { all_gone = true; break; }
-        if (step < 80) Sleep(50);
+        if (elapsed >= SB_RESTART_WAIT_MS) break;
+        DWORD step = elapsed < SB_RESTART_FAST_MS ? 50u : 250u;
+        if (elapsed + step > SB_RESTART_WAIT_MS) step = SB_RESTART_WAIT_MS - elapsed;
+        Sleep(step);
+        elapsed += step;
     }
     if (all_gone) {
         SbCom com;
         sb_com_enter(&com);
         (void)sb_launch_spec_ex(job->spec, true);
         sb_com_leave(&com);
+#ifndef APPS_WIN_TEST_HOOKS
+    } else {
+        (void)switchblade_win_tray_balloon(L"Restart timed out", L"The app is still running and was not reopened.", NULL, false);
+#endif
     }
     free(job->pids);
     free(job);
@@ -3526,7 +3668,7 @@ int64_t switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, 
     if (!signaled) { free(matched); return 0; }
     SbRestartJob *job = (SbRestartJob *)calloc(1, sizeof(SbRestartJob));
     DWORD *jpids = job ? (DWORD *)malloc(nmatched * sizeof(DWORD)) : NULL;
-    if (!job || !jpids) { free(jpids); free(job); free(matched); return 1; }
+    if (!job || !jpids) { free(jpids); free(job); free(matched); return 0; }
     sb_copy_w(job->spec, SB_WPATH, s);
     job->pids = jpids;
     job->npids = nmatched;
@@ -3534,7 +3676,7 @@ int64_t switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, 
     free(matched);
     HANDLE th = CreateThread(NULL, 0, sb_restart_thread, job, 0, NULL);
     if (th) CloseHandle(th);
-    else { free(job->pids); free(job); }
+    else { free(job->pids); free(job); return 0; }
     return 1;
 }
 
@@ -4376,6 +4518,29 @@ size_t sb_apps_win_test_cpu_count(void) {
 void sb_apps_win_test_hidden_add(HWND h) { sb_hidden_add(h); }
 bool sb_apps_win_test_hidden_has(HWND h) { return sb_hidden_has(h); }
 bool sb_apps_win_test_hidden_remove(HWND h) { return sb_hidden_remove(h); }
+void sb_apps_win_test_hidden_clear_mem(void) {
+    AcquireSRWLockExclusive(&g_hidden_lock);
+    free(g_hidden_hwnds);
+    g_hidden_hwnds = NULL;
+    g_hidden_n = 0u;
+    g_hidden_cap = 0u;
+    ReleaseSRWLockExclusive(&g_hidden_lock);
+}
+size_t sb_apps_win_test_hidden_count(void) {
+    sb_hidden_prune();
+    AcquireSRWLockShared(&g_hidden_lock);
+    size_t n = g_hidden_n;
+    ReleaseSRWLockShared(&g_hidden_lock);
+    return n;
+}
+int sb_apps_win_test_close_hwnd(HWND h) {
+    DWORD pid = 0u;
+    if (!h || !GetWindowThreadProcessId(h, &pid)) return 0;
+    SbWinAct a = { pid, false, 0, 0 };
+    (void)sb_close_win_cb(h, (LPARAM)&a);
+    return a.acted;
+}
+int sb_apps_win_test_unhide_show_cmd(void) { return SB_UNHIDE_SHOW_CMD; }
 bool sb_apps_win_test_assoc_key(const wchar_t *file, wchar_t *out, size_t cap, bool *is_dir) {
     return sb_assoc_key_w(file, out, cap, is_dir);
 }

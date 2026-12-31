@@ -226,7 +226,9 @@ priv layer Store.ExtLogsTest: Store needs { std.sys.Fs } {
         }
     }
     fn read_private_checked(path: str) -> ConfigRead { store_read_private_checked(path) }
+    fn read_private_bytes(path: str) -> BytesRead { store_read_private_bytes_checked(path) }
     fn write_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
+    fn write_private_bytes(_path: str, _data: [u8]) -> bool { false }
     fn unlink(path: str) { let _ = path }
 }
 
@@ -364,6 +366,146 @@ test "ext logs distinguishes missing or empty logs from read failures" {
             // Valid log returns 0.
             std.sys.Fs.write(log_path, std.bytes.of_str("started\n"))?
             assert cli_run_ext_subcommand(["ext", "logs", "demo"], target) == 0
+        }
+    }
+}
+
+test "ext install refuses in-place, symlinked, nested, and parent sources without deleting files" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Extensions.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-ext-cli-inplace-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+
+            let home = resolve_store_home("", "$tmp/store")
+            let ext_root = host_extensions_dir(home)
+            let dest = "$ext_root/hello"
+            std.sys.Fs.make_dir_all("$dest/.git")?
+            let (v1_toml, _) = ext_cli_test_manifest("hello", "Hello", "0.1.0", "plugin.wasm")
+            let minimal: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+            std.sys.Fs.write("$dest/switchblade.toml", std.bytes.of_str(v1_toml))?
+            std.sys.Fs.write("$dest/plugin.wasm", minimal)?
+            std.sys.Fs.write("$dest/plugin.blood", std.bytes.of_str("// source\n"))?
+            std.sys.Fs.write("$dest/package.blood", std.bytes.of_str("// pkg\n"))?
+            std.sys.Fs.write("$dest/.git/HEAD", std.bytes.of_str("ref: refs/heads/main\n"))?
+
+            // Direct directory, trailing slash, dot-segment, and manifest-file forms are all refused.
+            assert ext_cli_install(["ext", "install", dest.clone(), "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 1
+            assert ext_cli_install(["ext", "install", "$dest/", "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 1
+            assert ext_cli_install(["ext", "install", "$ext_root/hello/../hello", "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 1
+            assert ext_cli_install(["ext", "install", "$dest/switchblade.toml", "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 1
+
+            // Symlink pointing at the installed destination directory is also refused.
+            if !std.os.windows() {
+                let link = "$tmp/hello-link"
+                std.sys.Fs.symlink(dest, link)?
+                assert ext_cli_install(["ext", "install", link.clone(), "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 1
+                assert ext_cli_install(["ext", "install", "$link/switchblade.toml", "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 1
+            }
+
+            // Nested subdirectory inside dest with the same slug is refused.
+            let nested = "$dest/sub"
+            std.sys.Fs.make_dir_all(nested)?
+            std.sys.Fs.write("$nested/switchblade.toml", std.bytes.of_str(v1_toml))?
+            std.sys.Fs.write("$nested/plugin.wasm", minimal)?
+            assert ext_cli_install(["ext", "install", nested, "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 1
+
+            // The extensions root itself (parent of dest) is refused.
+            std.sys.Fs.write("$ext_root/switchblade.toml", std.bytes.of_str(v1_toml))?
+            std.sys.Fs.write("$ext_root/plugin.wasm", minimal)?
+            assert ext_cli_install(["ext", "install", ext_root.clone(), "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 1
+            std.sys.Fs.remove("$ext_root/switchblade.toml")?
+            std.sys.Fs.remove("$ext_root/plugin.wasm")?
+
+            // Every source file in dest remains intact.
+            assert std.sys.Fs.read_text("$dest/plugin.blood")? == "// source\n"
+            assert std.sys.Fs.read_text("$dest/package.blood")? == "// pkg\n"
+            assert std.sys.Fs.read_text("$dest/.git/HEAD")? == "ref: refs/heads/main\n"
+            assert std.sys.Fs.read_text("$dest/switchblade.toml")? == v1_toml
+
+            // Installing from a separate source folder still replaces the installed copy.
+            let outside = "$tmp/src-hello"
+            std.sys.Fs.make_dir_all(outside)?
+            let (v2_toml, _) = ext_cli_test_manifest("hello", "Hello V2", "0.2.0", "plugin.wasm")
+            std.sys.Fs.write("$outside/switchblade.toml", std.bytes.of_str(v2_toml))?
+            std.sys.Fs.write("$outside/plugin.wasm", minimal)?
+            std.sys.Fs.write("$outside/plugin.blood", std.bytes.of_str("// keep outside\n"))?
+            assert ext_cli_install(["ext", "install", outside.clone(), "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 0
+            assert std.sys.Fs.read_text("$dest/switchblade.toml")? == v2_toml
+            assert (try std.sys.Fs.lstat("$dest/plugin.blood")).ok() is .None
+            assert std.sys.Fs.read_text("$outside/plugin.blood")? == "// keep outside\n"
+        }
+    }
+}
+
+test "ext_list_text includes widget-only and hook-only packs without changing command lines" {
+    assert ext_list_text(ExtRegistry {}) == "0 extensions discovered\n"
+
+    let widget_only = ExtRegistry {
+        packs: [
+            ExtPackSummary {
+                slug: "clock",
+                title: "Clock",
+                title_lower: "clock",
+                source: ExtSourceKind.UserExt,
+                manifest_path: "/x/clock/switchblade.toml",
+                app_bundle_id: "",
+                app_path: "",
+                cmd_count: 0,
+                wasm_path: "/x/clock/plugin.wasm",
+                widgets: [ExtWidgetSpec { name: "now", title: "Now" }],
+            },
+            ExtPackSummary {
+                slug: "watcher",
+                title: "Watcher",
+                title_lower: "watcher",
+                source: ExtSourceKind.UserExt,
+                manifest_path: "/x/watcher/switchblade.toml",
+                app_bundle_id: "",
+                app_path: "",
+                cmd_count: 0,
+                wasm_path: "/x/watcher/plugin.wasm",
+                hooks: ExtHooks { on_show: true },
+            },
+            ExtPackSummary {
+                slug: "both",
+                title: "Both",
+                title_lower: "both",
+                source: ExtSourceKind.UserExt,
+                manifest_path: "/x/both/switchblade.toml",
+                app_bundle_id: "",
+                app_path: "",
+                cmd_count: 0,
+                wasm_path: "/x/both/plugin.wasm",
+                widgets: [ExtWidgetSpec { name: "w", title: "W" }],
+                hooks: ExtHooks { on_hide: true },
+            },
+        ],
+    }
+    assert ext_list_text(widget_only) == "ext:clock\tClock\tuser\twidget\next:watcher\tWatcher\tuser\thook\next:both\tBoth\tuser\twidget,hook\n"
+
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Extensions.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-ext-list-${std.sys.Process.pid()}"
+            defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+            let home = resolve_store_home("", tmp)
+            let root = host_extensions_dir(home)
+            let head = "schema = 2\nabi = 1\nversion = \"0.1.0\"\nwasm = \"plugin.wasm\"\n"
+            for (slug, title, tail) in [
+                ("with-cmd", "With Cmd", "[[commands]]\nname = \"run\"\ntitle = \"Run It\"\n"),
+                ("clock-only", "Clock Only", "[[widgets]]\nname = \"now\"\ntitle = \"Now\"\n"),
+                ("hook-only", "Hook Only", "[hooks]\non_show = true\n"),
+            ] {
+                std.sys.Fs.make_dir_all("$root/$slug")?
+                std.sys.Fs.write("$root/$slug/switchblade.toml", std.bytes.of_str("${head}slug = \"$slug\"\ntitle = \"$title\"\n$tail"))?
+                std.sys.Fs.write("$root/$slug/plugin.wasm", std.bytes.of_str("x"))?
+            }
+            let reg = ExtRegistry.load_for(home, CatalogIndex.new(), Platform.Linux)
+            let out = ext_list_text(reg)
+            assert out.contains("ext:with-cmd/run\tRun It\tuser\twasm\n")
+            assert !out.contains("ext:with-cmd\t")
+            assert out.contains("ext:clock-only\tClock Only\tuser\twidget\n")
+            assert out.contains("ext:hook-only\tHook Only\tuser\thook\n")
         }
     }
 }

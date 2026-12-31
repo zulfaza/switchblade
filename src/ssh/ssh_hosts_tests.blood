@@ -264,3 +264,186 @@ test "ssh_open_in_terminal passes validated alias strictly as argv and rejects u
     // Generic URL opening must still refuse ssh:// URLs.
     assert !open_url_allowed("ssh://web-prod-01")
 }
+
+test "ssh_hosts_refresh_from_home allows symlinked root config outside home with safety guards" {
+    assert ssh_is_special_fs_path("/proc", false)
+    assert ssh_is_special_fs_path("/proc/self/cmdline", false)
+    assert ssh_is_special_fs_path("/dev/null", false)
+    assert ssh_is_special_fs_path("/sys/kernel/notes", false)
+    assert !ssh_is_special_fs_path("/nix/store/abc/config", false)
+    assert !ssh_is_special_fs_path("/etc/ssh/ssh_config", false)
+    assert !ssh_is_special_fs_path("/devices/config", false)
+    assert ssh_is_special_fs_path("\\\\.\\pipe\\x", true)
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-ssh-link-")?
+        let base = tmp.path().clone()
+        let store_a = "${base}/nix/store/aaa/.ssh"
+        let store_b = "${base}/nix/store/bbb/.ssh"
+        let outside = "${base}/outside"
+        let home = "${base}/linked"
+        assert (try std.sys.Fs.make_dir_all(store_a)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(store_b)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(outside)).is_ok()
+        assert (try std.sys.Fs.make_dir_all("${home}/.ssh")).is_ok()
+
+        assert (try std.sys.write_text("${outside}/secret.conf", "Host escaped\n")).is_ok()
+        assert (try std.sys.write_text("${home}/.ssh/local.conf", "Host local-ok\n")).is_ok()
+        // Same byte length in store_a and store_b to verify symlink target changes trigger reload.
+        let cfg_a = "Include local.conf\nInclude ${outside}/secret.conf\nHost web\n  HostName web.example.com\n"
+        let cfg_b = "Include local.conf\nInclude ${outside}/secret.conf\nHost api\n  HostName api.example.com\n"
+        assert (try std.sys.write_text("${store_a}/config", cfg_a)).is_ok()
+        assert (try std.sys.write_text("${store_b}/config", cfg_b)).is_ok()
+        assert (try std.sys.Fs.symlink("${store_a}/config", "${home}/.ssh/config")).is_ok()
+
+        let ss = SshHostsState {}
+        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_test_has_alias(ss.items, "web")
+        assert ssh_test_has_alias(ss.items, "local-ok")
+        assert !ssh_test_has_alias(ss.items, "escaped")
+        assert !ssh_hosts_refresh_from_home(mut ss, home, false)
+
+        // Repoint symlink (e.g. Home Manager generation switch).
+        assert (try std.sys.Fs.remove("${home}/.ssh/config")).is_ok()
+        assert (try std.sys.Fs.symlink("${store_b}/config", "${home}/.ssh/config")).is_ok()
+        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_test_has_alias(ss.items, "api")
+        assert !ssh_test_has_alias(ss.items, "web")
+
+        // Symlink cycle, directory target, and /dev/null are safely skipped.
+        let loop_home = "${base}/loop"
+        assert (try std.sys.Fs.make_dir_all("${loop_home}/.ssh")).is_ok()
+        assert (try std.sys.Fs.symlink("${loop_home}/.ssh/config", "${loop_home}/.ssh/config")).is_ok()
+        let ss_loop = SshHostsState {}
+        let _ = ssh_hosts_refresh_from_home(mut ss_loop, loop_home, false)
+        assert ss_loop.items.len() == 0
+
+        let dir_home = "${base}/dir"
+        assert (try std.sys.Fs.make_dir_all("${dir_home}/.ssh")).is_ok()
+        assert (try std.sys.Fs.symlink(store_a, "${dir_home}/.ssh/config")).is_ok()
+        let ss_dir = SshHostsState {}
+        let _ = ssh_hosts_refresh_from_home(mut ss_dir, dir_home, false)
+        assert ss_dir.items.len() == 0
+
+        if !std.os.windows() {
+            let dev_home = "${base}/dev"
+            assert (try std.sys.Fs.make_dir_all("${dev_home}/.ssh")).is_ok()
+            assert (try std.sys.Fs.symlink("/dev/null", "${dev_home}/.ssh/config")).is_ok()
+            let ss_dev = SshHostsState {}
+            let _ = ssh_hosts_refresh_from_home(mut ss_dev, dev_home, false)
+            assert ss_dev.items.len() == 0 && ss_dev.watched_files.len() == 0
+
+            let fifo_path = "${outside}/cfg.fifo"
+            let mk = std.sys.command("mkfifo")
+            mk.args.push(fifo_path.clone())
+            if (try std.sys.Process.run_status(mk)).is_ok() {
+                let fifo_home = "${base}/fifo"
+                assert (try std.sys.Fs.make_dir_all("${fifo_home}/.ssh")).is_ok()
+                assert (try std.sys.Fs.symlink(fifo_path, "${fifo_home}/.ssh/config")).is_ok()
+                let ss_fifo = SshHostsState {}
+                let _ = ssh_hosts_refresh_from_home(mut ss_fifo, fifo_home, false)
+                assert ss_fifo.items.len() == 0 && ss_fifo.watched_files.len() == 0
+            }
+        }
+
+        tmp.close()?
+    }
+}
+
+test "ssh_parse_config_text expands HostName %h and %% tokens and stays searchable" {
+    let cfg = "Host web db\n  HostName %h.example.com\n  User deploy\nHost pct\n  HostName fe80::1%%eth0\nHost lit\n  HostName %%h.example.com\nHost plain\n  HostName static.example.com\nHost trail\n  HostName a%p%\n"
+    let hosts = ssh_parse_config_text(cfg)
+    assert hosts.len() == 6
+    assert hosts[0].hostname == "web.example.com" && ssh_host_subtitle(hosts[0]) == "deploy@web.example.com"
+    assert hosts[1].hostname == "db.example.com" && ssh_host_subtitle(hosts[1]) == "deploy@db.example.com"
+    assert hosts[2].hostname == "fe80::1%eth0"
+    assert hosts[3].hostname == "%h.example.com"
+    assert hosts[4].hostname == "static.example.com"
+    assert hosts[5].hostname == "a%p%"
+
+    // Expanded hostname is searchable via the Root ssh trigger.
+    let ss = SshHostsState { items: hosts, sig: "t", checked: true }
+    let rows: Vec<DisplayRow> = []
+    inject_root_ssh_hits(mut rows, ss, UsageStore.new(), "ssh web.example.com", 1000, 20)
+    assert rows.len() == 1 && rows[0].title == "web"
+
+    // Amplification beyond SSH_MAX_META_BYTES is rejected cleanly.
+    let alias_buf = std.bytes.Bytes.new()
+    for _i: u64 in 0..100 { alias_buf.push_byte('a') }
+    let long_alias = bytes_into_str(alias_buf)
+    assert ssh_expand_hostname("%h.%h.%h", long_alias) == ""
+}
+
+test "ssh_hosts_refresh_from_home applies a shared Include to every Host block and stops self-loops" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-ssh-shared-")?
+        let home = tmp.path().clone()
+        assert (try std.sys.Fs.make_dir_all("${home}/.ssh")).is_ok()
+        assert (try std.sys.write_text("${home}/.ssh/work.conf", "User deploy\nPort 2222\n")).is_ok()
+        assert (try std.sys.write_text("${home}/.ssh/self.conf", "User ops\nInclude self.conf\n")).is_ok()
+        let cfg = "Host web\n  HostName web.example.com\n  Include work.conf\n\nHost db\n  HostName db.example.com\n  Include work.conf\n\nHost loop\n  Include self.conf\n"
+        assert (try std.sys.write_text("${home}/.ssh/config", cfg)).is_ok()
+
+        let ss = SshHostsState {}
+        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ss.items.len() == 3
+        assert ss.items[0].user == "deploy" && ss.items[0].port == "2222"
+        assert ss.items[1].user == "deploy" && ss.items[1].port == "2222"
+        assert ss.items[2].user == "ops"
+        // config, work.conf, self.conf each watched once (no duplicate for work.conf).
+        assert ss.watched_files.len() == 3
+        tmp.close()?
+    }
+}
+
+test "ssh_hosts_refresh_from_home picks up included files and glob dirs created later and drops deleted ones" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-ssh-new-")?
+        let base = tmp.path().clone()
+        let home = "${base}/home"
+        let outside_missing = "${base}/outside/missing.conf"
+        assert (try std.sys.Fs.make_dir_all("${home}/.ssh")).is_ok()
+        let cfg = "Include vm.conf\nInclude config.d/*.conf\nInclude ${outside_missing}\n\nHost web\n  HostName web.example.com\n"
+        assert (try std.sys.write_text("${home}/.ssh/config", cfg)).is_ok()
+
+        let ss = SshHostsState {}
+        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ss.items.len() == 1 && ss.items[0].alias == "web"
+        for wf in ss.watched_files { assert wf != outside_missing }
+        assert !ssh_hosts_refresh_from_home(mut ss, home, false)
+
+        // Create missing literal include.
+        assert (try std.sys.write_text("${home}/.ssh/vm.conf", "Host vm\n  HostName 192.0.2.10\n")).is_ok()
+        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ss.items.len() == 2 && ssh_test_has_alias(ss.items, "vm")
+
+        // Create missing glob directory and file.
+        assert (try std.sys.Fs.make_dir_all("${home}/.ssh/config.d")).is_ok()
+        assert (try std.sys.write_text("${home}/.ssh/config.d/10-box.conf", "Host box\n")).is_ok()
+        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ss.items.len() == 3 && ssh_test_has_alias(ss.items, "box")
+
+        // Delete vm.conf -> host disappears; recreate -> host returns.
+        assert (try std.sys.Fs.remove("${home}/.ssh/vm.conf")).is_ok()
+        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ss.items.len() == 2 && !ssh_test_has_alias(ss.items, "vm")
+        assert (try std.sys.write_text("${home}/.ssh/vm.conf", "Host vm2\n")).is_ok()
+        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ss.items.len() == 3 && ssh_test_has_alias(ss.items, "vm2")
+
+        tmp.close()?
+    }
+}
+
+test "ssh_host_subtitle brackets IPv6 addresses when showing a custom port" {
+    let cfg = "Host a\n  HostName 2001:db8::1\n  Port 2222\nHost b\n  HostName 2001:db8::1:2222\nHost c\n  HostName 2001:db8::1\n  User deploy\n  Port 2222\nHost d\n  HostName 2001:db8::1\n  Port 22\nHost e\n  HostName [2001:db8::1]\n  Port 2222\nHost f\n  HostName 192.0.2.1\n  Port 2222\n"
+    let hosts = ssh_parse_config_text(cfg)
+    assert hosts.len() == 6
+    assert ssh_host_subtitle(hosts[0]) == "[2001:db8::1]:2222"
+    assert ssh_host_subtitle(hosts[1]) == "2001:db8::1:2222"
+    assert ssh_host_subtitle(hosts[0]) != ssh_host_subtitle(hosts[1])
+    assert ssh_host_subtitle(hosts[2]) == "deploy@[2001:db8::1]:2222"
+    assert ssh_host_subtitle(hosts[3]) == "2001:db8::1"
+    assert ssh_host_subtitle(hosts[4]) == "[2001:db8::1]:2222"
+    assert ssh_host_subtitle(hosts[5]) == "192.0.2.1:2222"
+}

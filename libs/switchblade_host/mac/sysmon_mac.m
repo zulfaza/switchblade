@@ -16,6 +16,7 @@
 #include <mach/processor_info.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <net/if_types.h>
 #include <net/route.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -220,7 +221,9 @@ static void sysmon_net(SysmonOut *o) {
             if (ifm->ifm_type == RTM_IFINFO2 && p + sizeof(struct if_msghdr2) <= end) {
                 struct if_msghdr2 *if2 = (struct if_msghdr2 *)(void *)p;
                 char name[IF_NAMESIZE] = { 0 };
-                if ((if2->ifm_flags & IFF_UP) && !(if2->ifm_flags & IFF_LOOPBACK) && if_indextoname(if2->ifm_index, name)) {
+                // Skip L2 VLAN interfaces: their counters duplicate the parent interface's bytes.
+                if ((if2->ifm_flags & IFF_UP) && !(if2->ifm_flags & IFF_LOOPBACK) &&
+                    if2->ifm_data.ifi_type != IFT_L2VLAN && if_indextoname(if2->ifm_index, name)) {
                     sysmon_put(o, "NET\t%s\t%llu\t%llu\n", name, (unsigned long long)if2->ifm_data.ifi_ibytes, (unsigned long long)if2->ifm_data.ifi_obytes);
                 }
             }

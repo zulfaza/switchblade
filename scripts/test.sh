@@ -77,7 +77,7 @@ take_test_slot() {
 blood_test() {
   local rc=0
   if can_lock; then take_test_slot; fi
-  "$BLOOD" --db "$DB" --format=tty test "$@" || rc=$?
+  run_blood --db "$DB" --format=tty test "$@" || rc=$?
   exec 9>&-
   return "$rc"
 }

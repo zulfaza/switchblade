@@ -20,6 +20,7 @@ priv const CHAT_CHIP_PAD: f32 = 4.0
 priv const CHAT_LIST_X: f32 = 4.0
 priv const CHAT_BULLET_W: f32 = 12.0
 priv const CHAT_LIST_NUM_W: f32 = 18.0
+priv const CHAT_LIST_NUM_GAP: f32 = 5.5
 priv const CHAT_LIST_LEVEL_W: f32 = 16.0
 priv const CHAT_MONO_ADV: f32 = 7.42
 priv const CHAT_MAX_SPAN_BYTES: u64 = 80
@@ -53,11 +54,13 @@ priv fn chat_ascii_adv(b: u8) -> f32 {
 
 /// Deterministic advance estimate with zero FFI: 7.42 pt per SF Mono 12 pt cell for weight 4, the
 /// measured SF Pro 13.5 pt ASCII table otherwise (Medium +2.7%, Semibold +4.7%); 2-byte scalars
-/// 7.6 pt, 3-byte (CJK) 13.4 pt, 4-byte (emoji) 19 pt.
+/// 7.6 pt, 3-byte scalars 13.4 pt (in monospace: 0 pt for zero-width, 7.42 pt for narrow scalars
+/// such as box-drawing and arrows, 13.4 pt for wide CJK/fullwidth), 4-byte (emoji) 19 pt.
 @budget(max_heap_allocs: 0)
 priv fn chat_approx_width(s: str, weight: u8) -> f32 {
     let w: f32 = 0.0
-    for i: u64 in 0..s.len() {
+    let n: u64 = s.len()
+    for i: u64 in 0..n {
         let b: u8 = s.byte(i)
         let adv: f32 = if b < 0x80 {
             if weight == 4 { CHAT_MONO_ADV } else { chat_ascii_adv(b) }
@@ -66,7 +69,16 @@ priv fn chat_approx_width(s: str, weight: u8) -> f32 {
         } else if b < 0xE0 {
             if weight == 4 { CHAT_MONO_ADV } else { 7.6 }
         } else if b < 0xF0 {
-            13.4
+            if weight == 4 {
+                let dec = std.text.decode_char_bounded(s, i, n)
+                match std.text.char_width(dec.c) {
+                    0 => 0.0
+                    1 => CHAT_MONO_ADV
+                    _ => 13.4
+                }
+            } else {
+                13.4
+            }
         } else {
             19.0
         }
@@ -253,11 +265,15 @@ priv fn cx_put_hard(mut cx: ChatLayoutCx, word: str, style: ChatRunStyle) {
         let step: u64 = std.text.scalar_len(word.byte(at))
         let nx: u64 = if step == 0 || at + step > word.len() { at + 1 } else { at + step }
         let cw: f32 = chat_approx_width(word[at..nx], style.weight)
-        if at > start && (cx.x + piece_w + cw > cx.right || nx - start > CHAT_MAX_SPAN_BYTES) {
+        let overflow = cx.x + piece_w + cw > cx.right
+        if at > start && (overflow || nx - start > CHAT_MAX_SPAN_BYTES) {
             cx_put(mut cx, word[start..at].clone(), piece_w, style)
-            cx_flush_line(mut cx)
+            if overflow { cx_flush_line(mut cx) }
             start = at
             piece_w = 0.0
+        }
+        if cx.x + piece_w + cw > cx.right && cx.x > cx.indent + 0.5 {
+            cx_flush_line(mut cx)
         }
         piece_w = piece_w + cw
         at = nx
@@ -281,12 +297,41 @@ priv fn cx_put_word(mut cx: ChatLayoutCx, word: str, style: ChatRunStyle) {
     }
 }
 
+/// True when the scalar at `text[i]` is a CJK ideograph, kana, or CJK/fullwidth punctuation
+/// character that may break a line without surrounding spaces (UAX #14). Hangul is excluded so
+/// Korean keeps wrapping on spaces.
+@budget(max_heap_allocs: 0)
+priv fn chat_is_cjk_break(text: str, i: u64, n: u64) -> bool {
+    if text.byte(i) < 0xE0 { return false }
+    let cp: u32 = std.text.decode_char_bounded(text, i, n).c
+    (cp >= 0x2E80 && cp <= 0x312F)
+        || (cp >= 0x31A0 && cp <= 0x31BF)
+        || (cp >= 0x31F0 && cp <= 0x31FF)
+        || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0xFF01 && cp <= 0xFF9F)
+        || (cp >= 0x20000 && cp <= 0x3FFFF)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_next_scalar(s: str, at: u64) -> u64 {
+    let step: u64 = std.text.scalar_len(s.byte(at))
+    if step == 0 || at + step > s.len() { at + 1 } else { at + step }
+}
+
 priv fn cx_put_text(mut cx: ChatLayoutCx, text: str, style: ChatRunStyle) {
     let n: u64 = text.len()
     let i: u64 = 0
     while i < n {
         let start: u64 = i
-        while i < n && text.byte(i) != ' ' { i = i + 1 }
+        if !style.chip && chat_is_cjk_break(text, i, n) {
+            i = chat_next_scalar(text, i)
+        } else {
+            while i < n && text.byte(i) != ' ' && (style.chip || !chat_is_cjk_break(text, i, n)) {
+                i = chat_next_scalar(text, i)
+            }
+        }
         while i < n && text.byte(i) == ' ' { i = i + 1 }
         cx_put_word(mut cx, text[start..i].clone(), style)
     }
@@ -299,6 +344,7 @@ priv fn cx_put_inline(mut cx: ChatLayoutCx, line: str, base: ChatRunStyle, stron
             MdStyle.Plain => base
             MdStyle.Strong => strong
             MdStyle.Emphasis => chat_style_emphasis(base)
+            MdStyle.StrongEmphasis => chat_style_emphasis(strong)
             MdStyle.Code => chat_style_code_chip()
         }
         cx_put_text(mut cx, run.text, style)
@@ -321,13 +367,19 @@ priv fn cx_fence_code_line_expanded(mut cx: ChatLayoutCx, line: str) {
         cx_flush_line(mut cx)
     } else {
         let spans: Vec<SyntaxSpan> = syntax_tokenize_line(line, cx.fence_dialect, mut cx.fence_in_block)
+        let max_w: f32 = std.num.max(cx.right - CHAT_FENCE_PAD_X * 2.0, 0.0)
         let at: u64 = 0
         while at < line.len() {
             let start: u64 = at
             let cols: u64 = 0
+            let row_w: f32 = 0.0
             while at < line.len() && cols < CHAT_CODE_COLS {
                 let step: u64 = std.text.scalar_len(line.byte(at))
-                at = if step == 0 || at + step > line.len() { at + 1 } else { at + step }
+                let nx: u64 = if step == 0 || at + step > line.len() { at + 1 } else { at + step }
+                let cw: f32 = chat_approx_width(line[at..nx], 4)
+                if at > start && row_w + cw > max_w { break () }
+                row_w = row_w + cw
+                at = nx
                 cols = cols + 1
             }
             cx_put_code_slice(mut cx, line, spans, start, at)
@@ -427,7 +479,7 @@ priv fn cx_md_block(mut cx: ChatLayoutCx, block: MdBlock) {
     match block {
         .Heading { text, .. } => cx_md_heading(mut cx, text)
         .Bullet { level, text } => cx_md_list_item(mut cx, cx_list_x(level), "•", text, CHAT_BULLET_W)
-        .Ordered { level, marker, text } => cx_md_list_item(mut cx, cx_list_x(level), marker, text, CHAT_LIST_NUM_W)
+        .Ordered { level, marker, text } => cx_md_list_item(mut cx, cx_list_x(level), marker, text, std.num.max(chat_approx_width(marker, 0) + CHAT_LIST_NUM_GAP, CHAT_LIST_NUM_W))
         .Quote { text } => cx_md_para(mut cx, CHAT_FENCE_PAD_X, text, chat_style_quiet())
         .Para { text } => cx_md_para(mut cx, 0.0, text, chat_style_body())
         .Fence { .. } | .Blank | .Rule => ()

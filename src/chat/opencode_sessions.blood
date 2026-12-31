@@ -12,7 +12,6 @@ pub enum OcStatus {
 }
 
 /// Compatibility bridges while `DisplayRow.oc_status` (`u8`) and `app_root_actions` cross parallel PRs.
-priv const OC_STATUS_IDLE: OcStatus = OcStatus.Idle
 priv const OC_STATUS_BUSY: u8 = 1
 priv const OC_STATUS_PERMISSION: u8 = 2
 
@@ -45,6 +44,12 @@ pub fn OcStatus.symbol(s: OcStatus) -> str {
 }
 
 @derive(Eq)
+pub struct OcPendingPerm {
+    pub id: str = ""
+    pub action: str = ""
+}
+
+@derive(Eq)
 pub struct OpenCodeSession {
     pub id: str = ""
     pub title: str = ""
@@ -53,6 +58,72 @@ pub struct OpenCodeSession {
     pub status: OcStatus = OcStatus.Idle
     pub perm_id: str = ""
     pub perm_action: str = ""
+    /// Earlier pending permission requests waiting behind the active `(perm_id, perm_action)`.
+    pub queued_perms: Vec<OcPendingPerm> = []
+    /// Session-selected model ref (`providerID/id[#variant]`), or `""` when unset.
+    pub model: str = ""
+    /// True for a freshly graduated quick session until the server's snapshot returns it.
+    pub graduated: bool = false
+}
+
+/// Format the tool-pill label for a pending permission action.
+priv fn oc_perm_pill_label(action: str) -> str {
+    let raw = if action.len() > 0 { "Needs approval · $action" } else { "Needs approval" }
+    raw[0..utf8_floor(raw, 127)].clone()
+}
+
+/// Push or promote a pending permission into the active slot, keeping earlier distinct IDs queued.
+priv fn oc_perm_push(mut active_id: str, mut active_action: str, mut queued: Vec<OcPendingPerm>, id: str, action: str) -> bool {
+    if id.len() == 0 || active_id == id {
+        if action.len() > 0 && active_action != action {
+            active_action = action.clone()
+            return true
+        }
+        return false
+    }
+    let prev_action = ""
+    let kept: Vec<OcPendingPerm> = []
+    for p in queued {
+        if p.id == id {
+            prev_action = p.action.clone()
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    if active_id.len() > 0 {
+        kept.push(OcPendingPerm { id: active_id.clone(), action: active_action.clone() })
+    }
+    queued = kept
+    active_id = id.clone()
+    active_action = if action.len() > 0 { action.clone() } else { prev_action }
+    true
+}
+
+/// Remove `id` (or the active permission when `id == ""`) and promote the most recent queued one.
+priv fn oc_perm_remove(mut active_id: str, mut active_action: str, mut queued: Vec<OcPendingPerm>, id: str) -> bool {
+    if id.len() == 0 || active_id == id {
+        if active_id.len() == 0 && active_action.len() == 0 && queued.len() == 0 { return false }
+        if (try queued.pop()).ok() is .Some(next) {
+            active_id = next.id
+            active_action = next.action
+        } else {
+            active_id = ""
+            active_action = ""
+        }
+        return true
+    }
+    let before = queued.len()
+    queued.retain(|p: OcPendingPerm| -> bool { p.id != id })
+    queued.len() < before
+}
+
+/// Clear the active permission and all queued permissions; returns true when anything changed.
+priv fn oc_perm_clear(mut active_id: str, mut active_action: str, mut queued: Vec<OcPendingPerm>) -> bool {
+    if active_id.len() == 0 && active_action.len() == 0 && queued.len() == 0 { return false }
+    active_id = ""
+    active_action = ""
+    queued.clear()
+    true
 }
 
 /// Strict safe charset check for OpenCode permission request IDs (`per[A-Za-z0-9_-]+`, 4..127 B).
@@ -106,9 +177,7 @@ priv fn oc_sessions_set_status(mut sessions: Vec<OpenCodeSession>, sid: str, sta
                 sessions[i].status = status
                 changed = true
             }
-            if !(status is OcStatus.Permission) && (sessions[i].perm_id.len() > 0 || sessions[i].perm_action.len() > 0) {
-                sessions[i].perm_id = ""
-                sessions[i].perm_action = ""
+            if !(status is OcStatus.Permission) && oc_perm_clear(mut sessions[i].perm_id, mut sessions[i].perm_action, mut sessions[i].queued_perms) {
                 changed = true
             }
             break ()
@@ -126,6 +195,26 @@ priv fn oc_sessions_status_for(sessions: Vec<OpenCodeSession>, sid: str) -> Opti
     .None
 }
 
+/// Resolve one pending permission request on `sid`, keeping `Permission` status if others remain.
+priv fn oc_sessions_resolve_permission(mut sessions: Vec<OpenCodeSession>, sid: str, perm_id: str) -> bool {
+    let changed = false
+    for i in 0..sessions.len() {
+        if sessions[i].id == sid {
+            if oc_perm_remove(mut sessions[i].perm_id, mut sessions[i].perm_action, mut sessions[i].queued_perms, perm_id) {
+                changed = true
+            }
+            let next_status = if sessions[i].perm_id.len() > 0 { OcStatus.Permission } else { OcStatus.Busy }
+            if sessions[i].status != next_status {
+                sessions[i].status = next_status
+                changed = true
+            }
+            break ()
+        }
+    }
+    if changed { oc_sessions_sort(mut sessions) }
+    changed
+}
+
 /// Validated pending permission request ID (`per_...`) cached for `sid`, or `""` when unknown.
 priv fn oc_sessions_perm_id_for(sessions: Vec<OpenCodeSession>, sid: str) -> str {
     for s in sessions {
@@ -134,6 +223,11 @@ priv fn oc_sessions_perm_id_for(sessions: Vec<OpenCodeSession>, sid: str) -> str
         }
     }
     ""
+}
+
+/// Cached session entry for `sid`, if present.
+priv fn oc_sessions_find(sessions: Vec<OpenCodeSession>, sid: str) -> Option<OpenCodeSession> {
+    oc_find_saved(sessions, sid)
 }
 
 /// Upsert a freshly graduated Quick-Ask session into `sessions` so it appears in the switcher immediately.
@@ -145,6 +239,7 @@ priv fn oc_sessions_upsert_graduated(mut sessions: Vec<OpenCodeSession>, sid: st
         dir_name: dir_name.clone(),
         updated_ms,
         status: OcStatus.Idle,
+        graduated: true,
     })
     if changed { oc_sessions_sort(mut sessions) }
     changed
@@ -179,7 +274,7 @@ priv fn oc_sessions_apply_event(mut sessions: Vec<OpenCodeSession>, ev: OcEvent)
                     if sessions[i].status is OcStatus.Permission {
                         prev_perms.push(sessions[i].clone())
                     }
-                    if std.text.starts_with(sessions[i].id, "ses_switchblade_quick_")
+                    if (sessions[i].graduated || std.text.starts_with(sessions[i].id, "ses_switchblade_quick_"))
                         && !oc_is_ephemeral_quick_session(sessions[i].id, sessions[i].title) {
                         prev_grad.push(sessions[i].clone())
                     }
@@ -201,6 +296,7 @@ priv fn oc_sessions_apply_event(mut sessions: Vec<OpenCodeSession>, ev: OcEvent)
                         next.status = OcStatus.Permission
                         next.perm_id = prev.perm_id.clone()
                         next.perm_action = prev.perm_action.clone()
+                        next.queued_perms = prev.queued_perms.clone()
                     }
                 }
                 if oc_upsert_session(mut sessions, next) { changed = true }
@@ -218,33 +314,60 @@ priv fn oc_sessions_apply_event(mut sessions: Vec<OpenCodeSession>, ev: OcEvent)
             let valid_pid = if oc_perm_id_is_valid(live.perm_id) { live.perm_id.clone() } else { "" }
             for i in 0..sessions.len() {
                 if sessions[i].id == live.id {
-                    if sessions[i].status != live.status {
-                        sessions[i].status = live.status
+                    let next_status = live.status
+                    if live.status is OcStatus.Permission {
+                        if oc_perm_push(mut sessions[i].perm_id, mut sessions[i].perm_action, mut sessions[i].queued_perms, valid_pid, live.perm_action) {
+                            changed = true
+                        }
+                    } else if live.status is OcStatus.Busy && valid_pid.len() > 0 {
+                        if oc_perm_remove(mut sessions[i].perm_id, mut sessions[i].perm_action, mut sessions[i].queued_perms, valid_pid) {
+                            changed = true
+                        }
+                        if sessions[i].perm_id.len() > 0 { next_status = OcStatus.Permission }
+                    } else if oc_perm_clear(mut sessions[i].perm_id, mut sessions[i].perm_action, mut sessions[i].queued_perms) {
                         changed = true
                     }
-                    if live.status is OcStatus.Permission {
-                        if valid_pid.len() > 0 && sessions[i].perm_id != valid_pid {
-                            sessions[i].perm_id = valid_pid.clone()
-                            changed = true
-                        }
-                        if live.perm_action.len() > 0 && sessions[i].perm_action != live.perm_action {
-                            sessions[i].perm_action = live.perm_action.clone()
-                            changed = true
-                        }
-                    } else if sessions[i].perm_id.len() > 0 || sessions[i].perm_action.len() > 0 {
-                        sessions[i].perm_id = ""
-                        sessions[i].perm_action = ""
+                    if sessions[i].status != next_status {
+                        sessions[i].status = next_status
                         changed = true
                     }
                     break ()
                 }
             }
         }
-        OcEvent.SessionLifecycle { sid, created } => {
+        OcEvent.ModelSelected { sid, model } => {
+            for i in 0..sessions.len() {
+                if sessions[i].id == sid && sessions[i].model != model {
+                    sessions[i].model = model.clone()
+                    changed = true
+                    break ()
+                }
+            }
+        }
+        OcEvent.SessionLifecycle { sid, created, local_sid } => {
             if !created && sid.len() > 0 {
                 let before = sessions.len()
                 sessions.retain(|s: OpenCodeSession| -> bool { s.id != sid })
                 if sessions.len() < before { changed = true }
+            } else if created && local_sid.len() > 0 && sid.len() > 0 {
+                let before = sessions.len()
+                sessions.retain(|s: OpenCodeSession| -> bool {
+                    !(s.id == sid && !s.graduated && (s.title.len() == 0 || s.title == "Switchblade Chat"))
+                })
+                if sessions.len() < before { changed = true }
+            }
+        }
+        OcEvent.ServerStatus { status } => {
+            if status.conn is OcConnState.OfflineInstalled || status.conn is OcConnState.OfflineMissing {
+                for i in 0..sessions.len() {
+                    if !(sessions[i].status is OcStatus.Idle) {
+                        sessions[i].status = OcStatus.Idle
+                        changed = true
+                    }
+                    if oc_perm_clear(mut sessions[i].perm_id, mut sessions[i].perm_action, mut sessions[i].queued_perms) {
+                        changed = true
+                    }
+                }
             }
         }
         _ => ()

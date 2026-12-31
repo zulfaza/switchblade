@@ -147,3 +147,113 @@ static inline bool sb_double_tap_on_mods(SbDoubleTapState *st, uint32_t target,
     }
     return false;
 }
+
+// Primary summon hotkey id (mirrors HOTKEY_TOGGLE_ID in src/main.blood).
+#define SB_DT_SUMMON_ID 1u
+#define SB_DT_SLOT_COUNT 4u
+
+static inline int sb_double_tap_slot(uint32_t mod) {
+    switch (mod) {
+    case SB_DT_MOD_CMD:   return 0;
+    case SB_DT_MOD_SHIFT: return 1;
+    case SB_DT_MOD_ALT:   return 2;
+    case SB_DT_MOD_CTRL:  return 3;
+    default:              return -1;
+    }
+}
+
+static inline uint32_t sb_double_tap_slot_mod(uint32_t slot) {
+    return slot < SB_DT_SLOT_COUNT ? (1u << slot) : 0u;
+}
+
+// Per-modifier hotkey id map (0 = unbound). Slot i owns modifier bit (1u << i).
+typedef struct {
+    uint32_t ids[SB_DT_SLOT_COUNT];
+} SbDoubleTapMap;
+
+static inline uint32_t sb_double_tap_map_mask(const SbDoubleTapMap *map) {
+    uint32_t mask = 0u;
+    for (uint32_t i = 0u; i < SB_DT_SLOT_COUNT; i++) {
+        if (map->ids[i] != 0u) mask |= (1u << i);
+    }
+    return mask;
+}
+
+static inline void sb_double_tap_map_clear(SbDoubleTapMap *map) {
+    for (uint32_t i = 0u; i < SB_DT_SLOT_COUNT; i++) map->ids[i] = 0u;
+}
+
+// Remove `hotkey_id` from whichever slot holds it. Returns true when a slot changed.
+static inline bool sb_double_tap_map_unbind(SbDoubleTapMap *map, uint32_t hotkey_id) {
+    if (hotkey_id == 0u) return false;
+    bool changed = false;
+    for (uint32_t i = 0u; i < SB_DT_SLOT_COUNT; i++) {
+        if (map->ids[i] == hotkey_id) {
+            map->ids[i] = 0u;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Bind non-zero `hotkey_id` to single modifier `mod`, releasing any prior slot held by
+// `hotkey_id`. Returns false without mutating `map` when `mod` is invalid or already
+// owned by a different `hotkey_id`.
+static inline bool sb_double_tap_map_bind(SbDoubleTapMap *map, uint32_t hotkey_id, uint32_t mod) {
+    int slot = sb_double_tap_slot(mod);
+    if (hotkey_id == 0u || slot < 0) return false;
+    uint32_t cur = map->ids[slot];
+    if (cur != 0u && cur != hotkey_id) return false;
+    (void)sb_double_tap_map_unbind(map, hotkey_id);
+    map->ids[slot] = hotkey_id;
+    return true;
+}
+
+// Independent double-tap state machine per portable modifier bit.
+typedef struct {
+    SbDoubleTapState slots[SB_DT_SLOT_COUNT];
+} SbDoubleTapBank;
+
+static inline void sb_double_tap_bank_reset(SbDoubleTapBank *b) {
+    for (uint32_t i = 0u; i < SB_DT_SLOT_COUNT; i++) sb_double_tap_reset(&b->slots[i]);
+}
+
+static inline void sb_double_tap_bank_cancel(SbDoubleTapBank *b) {
+    for (uint32_t i = 0u; i < SB_DT_SLOT_COUNT; i++) sb_double_tap_cancel(&b->slots[i]);
+}
+
+static inline void sb_double_tap_bank_on_key_counter(SbDoubleTapBank *b, uint32_t *last_count,
+                                                     uint32_t cur_count) {
+    if (cur_count != *last_count) {
+        for (uint32_t i = 0u; i < SB_DT_SLOT_COUNT; i++) {
+            if (b->slots[i].phase != SB_DT_IDLE) sb_double_tap_cancel(&b->slots[i]);
+        }
+    }
+    *last_count = cur_count;
+}
+
+// Cancel held slots and reset released slots when an untracked modifier (such as Fn) is down.
+static inline void sb_double_tap_bank_on_extra_mod(SbDoubleTapBank *b, uint32_t mods) {
+    for (uint32_t i = 0u; i < SB_DT_SLOT_COUNT; i++) {
+        if ((mods & (1u << i)) != 0u) sb_double_tap_cancel(&b->slots[i]);
+        else sb_double_tap_reset(&b->slots[i]);
+    }
+}
+
+// Step every slot in `b` against `map`; returns the hotkey id that fired, or 0.
+static inline uint32_t sb_double_tap_bank_on_mods(SbDoubleTapBank *b, const SbDoubleTapMap *map,
+                                                  uint32_t mods, uint64_t now_ms) {
+    uint32_t fired = 0u;
+    for (uint32_t i = 0u; i < SB_DT_SLOT_COUNT; i++) {
+        uint32_t id = map->ids[i];
+        if (id == 0u) {
+            sb_double_tap_reset(&b->slots[i]);
+            continue;
+        }
+        if (sb_double_tap_on_mods(&b->slots[i], sb_double_tap_slot_mod(i), mods, now_ms)
+            && fired == 0u) {
+            fired = id;
+        }
+    }
+    return fired;
+}

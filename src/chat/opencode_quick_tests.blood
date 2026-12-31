@@ -1,0 +1,232 @@
+/// Tests for server-minted OpenCode quick session IDs, in-flight create ordering, filtering, and persistence.
+namespace switchblade
+
+test "oc_parse_created_session_id accepts data envelope and bare object and rejects invalid IDs" {
+    assert oc_parse_created_session_id("{\"data\":{\"id\":\"ses_01JABC123\"}}") == Option<str>.Some("ses_01JABC123")
+    assert oc_parse_created_session_id("{\"id\":\"ses_bare_42\"}") == Option<str>.Some("ses_bare_42")
+    assert oc_parse_created_session_id("{\"data\":{\"id\":\"  ses_trim_1  \"}}") == Option<str>.Some("ses_trim_1")
+    assert oc_parse_created_session_id("") is .None
+    assert oc_parse_created_session_id("{}") is .None
+    assert oc_parse_created_session_id("{\"data\":{}}") is .None
+    assert oc_parse_created_session_id("{\"data\":{\"id\":\"per_123\"}}") is .None
+    assert oc_parse_created_session_id("{\"data\":{\"id\":\"ses_../bad\"}}") is .None
+    assert oc_parse_created_session_id("[]") is .None
+}
+
+test "quick session creation omits client id, preserves permissions, and rebinds ChatState" {
+    provide { std.sys.Host } {
+        let env = OcEnv {}
+        let s = OcNetState {}
+        s.sse_connected = true
+        s.sse_op_id = 1
+
+        // Ask AI omits top-level id and keeps read-only permissions.
+        let chat = ChatState.new(5)
+        let sent = ChatState.begin_turn(mut chat, "hello", 1_000)
+        let local = ChatState.session_id(chat)
+        assert local == "ses_switchblade_quick_5"
+        let e0 = oc_net_ask(mut s, OcPrompt { sid: local.clone(), dir: "/tmp", prompt: sent, model: "" }, env)
+        let (c0, _, cb0) = oct_send(e0, "/api/session")
+        assert !cb0.contains("\"id\"") && !cb0.contains("ses_switchblade_")
+        assert cb0.contains("\"permissions\":$OC_READ_ONLY_PERMS_JSON")
+        assert oct_find_send(e0, "/prompt") is .None
+
+        let e1 = oc_net_on_http(mut s, c0, oct_resp(c0, 200, "{\"data\":{\"id\":\"ses_srv_ask5\"}}", ""), env, 2_000)
+        let (_, pspec, _) = oct_send(e1, "/api/session/ses_srv_ask5/prompt")
+        assert pspec.method == "POST"
+        assert s.sse_dec.active_sid == "ses_srv_ask5"
+        assert s.quick_sids_dirty
+        assert ChatState.apply_batch(mut chat, oct_emits(e1), 2_000)
+        assert chat.session_created && ChatState.session_id(chat) == "ses_srv_ask5"
+
+        // Follow-up turn reuses the server-minted ID without another POST /api/session.
+        let e2 = oc_net_ask(mut s, OcPrompt { sid: ChatState.session_id(chat), dir: "/tmp", prompt: "more", model: "" }, env)
+        assert oct_count_sends(e2, "POST", "/api/session/ses_srv_ask5/prompt") == 1
+        assert oct_count_sends(e2, "POST", "/api/session") == 1
+
+        // AI command and Translate omit client id and keep deny-all permissions untouched.
+        let ai_e = oc_net_prompt(mut s, OcPrompt { sid: "ses_switchblade_quick_ai_1", dir: "/tmp", prompt: "explain", model: "" }, env)
+        let (ai_c, _, ai_b) = oct_send(ai_e, "/api/session")
+        assert !ai_b.contains("\"id\"") && ai_b.contains("\"permissions\":$OC_DENY_ALL_PERMS_JSON")
+        let ai_r = oc_net_on_http(mut s, ai_c, oct_resp(ai_c, 200, "{\"data\":{\"id\":\"ses_srv_ai_1\"}}", ""), env, 3_000)
+        let (ai_p, _, _) = oct_send(ai_r, "/api/session/ses_srv_ai_1/prompt")
+        let _ = oc_net_on_http(mut s, ai_p, oct_resp(ai_p, 200, "{}", ""), env, 3_100)
+
+        let tr_e = oc_net_prompt(mut s, OcPrompt { sid: "ses_switchblade_quick_tr_1", dir: "/tmp", prompt: "hola", model: "" }, env)
+        let (tr_c, _, tr_b) = oct_send(tr_e, "/api/session")
+        assert !tr_b.contains("\"id\"") && tr_b.contains("\"permissions\":$OC_DENY_ALL_PERMS_JSON")
+        let tr_r = oc_net_on_http(mut s, tr_c, oct_resp(tr_c, 200, "{\"data\":{\"id\":\"ses_srv_tr_1\"}}", ""), env, 4_000)
+        let (tr_p, _, _) = oct_send(tr_r, "/api/session/ses_srv_tr_1/prompt")
+        let _ = oc_net_on_http(mut s, tr_p, oct_resp(tr_p, 200, "{}", ""), env, 4_100)
+
+        // Unrestrict is allowed only for AI command sessions, never Chat or Translate.
+        assert oc_net_unrestrict(mut s, "ses_srv_ask5", env).len() == 0
+        assert oc_net_unrestrict(mut s, "ses_srv_tr_1", env).len() == 0
+        let ur = oc_net_unrestrict(mut s, "ses_srv_ai_1", env)
+        assert oct_count_sends(ur, "PATCH", "/api/session/ses_srv_ai_1") == 1
+
+        // Single-use SSE interrupt emits an error for server-minted Translate/AI sessions.
+        let intr = oc_decode_sse_json(mut s.sse_dec, "{\"type\":\"session.execution.interrupted\",\"data\":{\"sessionID\":\"ses_srv_tr_1\"}}")
+        let ierrs = oct_errors(intr)
+        assert ierrs.len() == 1 && ierrs[0].1 == "OpenCode request interrupted"
+
+        // Inactive server-minted quick session does not leak LiveStatus into Root.
+        let bg = oc_decode_sse_json(mut s.sse_dec, "{\"type\":\"session.idle\",\"data\":{\"sessionID\":\"ses_srv_ask5\"}}")
+        assert bg.len() == 0
+
+        // Retrying an AI command with its server-minted ID is accepted by oc_net_prompt.
+        let retry_e = oc_net_prompt(mut s, OcPrompt { sid: "ses_srv_ai_1", dir: "/tmp", prompt: "explain again", model: "" }, env)
+        assert oct_count_sends(retry_e, "POST", "/api/session/ses_srv_ai_1/prompt") == 1
+    }
+}
+
+test "CreateSession failure reports a clear error, skips bogus local-handle calls, and allows retry" {
+    provide { std.sys.Host } {
+        let env = OcEnv {}
+        let s = OcNetState {}
+        s.sse_connected = true
+        s.sse_op_id = 1
+
+        // 200 without a valid session ID fails cleanly and never sends /prompt.
+        let chat = ChatState.new(1)
+        let sent = ChatState.begin_turn(mut chat, "draft prompt", 100)
+        let e0 = oc_net_ask(mut s, OcPrompt { sid: "ses_switchblade_quick_1", dir: "/tmp", prompt: sent.clone(), model: "" }, env)
+        let (c0, _, _) = oct_send(e0, "/api/session")
+        let r0 = oc_net_on_http(mut s, c0, oct_resp(c0, 200, "{\"data\":{}}", ""), env, 200)
+        assert oct_find_send(r0, "") is .None
+        assert ChatState.apply_batch(mut chat, oct_emits(r0), 200)
+        assert chat.phase == ChatPhase.Failed && !chat.session_created
+        assert chat.error_msg == "OpenCode returned an invalid session response"
+        assert chat.turns.len() == 1 && chat.turns[0].user_prompt == "draft prompt"
+
+        // Truncated 200 also fails cleanly.
+        let e_tr = oc_net_ask(mut s, OcPrompt { sid: "ses_switchblade_quick_1", dir: "/tmp", prompt: sent.clone(), model: "" }, env)
+        let (c_tr, _, _) = oct_send(e_tr, "/api/session")
+        let tr_ev = HttpEvent { rflags: HTTP_RFLAG_TRUNCATED, ..oct_resp(c_tr, 200, "{\"data\":{\"id\":\"ses_trunc\"}}", "") }
+        let r_tr = oc_net_on_http(mut s, c_tr, tr_ev, env, 250)
+        assert oct_find_send(r_tr, "") is .None && oct_errors(oct_emits(r_tr)).len() == 1
+
+        // 409 without a client-supplied ID is treated as an error, not success.
+        let e_409 = oc_net_ask(mut s, OcPrompt { sid: "ses_switchblade_quick_1", dir: "/tmp", prompt: sent.clone(), model: "" }, env)
+        let (c_409, _, _) = oct_send(e_409, "/api/session")
+        let r_409 = oc_net_on_http(mut s, c_409, oct_resp(c_409, 409, "", ""), env, 260)
+        assert oct_find_send(r_409, "") is .None && oct_errors(oct_emits(r_409)).len() == 1
+
+        // Deferred delete/unrestrict during a failed CreateSession send no HTTP requests.
+        let e_d = oc_net_prompt(mut s, OcPrompt { sid: "ses_switchblade_quick_ai_fail", dir: "/tmp", prompt: "hi", model: "" }, env)
+        let (c_d, _, _) = oct_send(e_d, "/api/session")
+        assert oc_net_unrestrict(mut s, "ses_switchblade_quick_ai_fail", env).len() == 0
+        assert oc_net_delete(mut s, "ses_switchblade_quick_ai_fail", env).len() == 0
+        let r_d = oc_net_on_http(mut s, c_d, oct_resp(c_d, 500, "", ""), env, 300)
+        assert oct_find_send(r_d, "") is .None
+
+        // Deferred graduate during a failed CreateSession rolls back and emits GraduateFailed.
+        let e_g = oc_net_ask(mut s, OcPrompt { sid: "ses_switchblade_quick_gf", dir: "/tmp", prompt: "hi", model: "" }, env)
+        let (c_g, _, _) = oct_send(e_g, "/api/session")
+        assert oc_net_graduate(mut s, "ses_switchblade_quick_gf", "Saved", "/tmp", env).len() == 0
+        let r_g = oc_net_on_http(mut s, c_g, oct_resp(c_g, 500, "", ""), env, 350)
+        assert oct_find_send(r_g, "") is .None
+        assert s.graduated_sids.len() == 0 && !occ_has_str(s.created_sids, "ses_switchblade_quick_gf")
+        assert oct_grad_failed(oct_emits(r_g)).len() == 1
+
+        // Retry after failure keeps the original prompt and succeeds on a valid response.
+        let retry_p = ChatState.retry_last_turn(mut chat, 400) ?? ""
+        assert retry_p == "draft prompt"
+        let e_ok = oc_net_ask(mut s, OcPrompt { sid: ChatState.session_id(chat), dir: "/tmp", prompt: retry_p, model: "" }, env)
+        let (c_ok, _, _) = oct_send(e_ok, "/api/session")
+        let r_ok = oc_net_on_http(mut s, c_ok, oct_resp(c_ok, 200, "{\"data\":{\"id\":\"ses_srv_retry\"}}", ""), env, 500)
+        assert oct_count_sends(r_ok, "POST", "/api/session/ses_srv_retry/prompt") == 1
+    }
+}
+
+test "cancel, reset, and follow-up while CreateSession is in flight avoid races and orphans" {
+    provide { std.sys.Host } {
+        let env = OcEnv {}
+        let s = OcNetState {}
+
+        // Cancelling and deleting while waiting for cold SSE sends no HTTP requests at all.
+        let _ = oc_net_ask(mut s, OcPrompt { sid: "ses_switchblade_quick_cold", dir: "/tmp", prompt: "hi", model: "" }, env)
+        assert oc_net_interrupt(mut s, "ses_switchblade_quick_cold", env).len() == 0
+        assert oc_net_delete(mut s, "ses_switchblade_quick_cold", env).len() == 0
+        assert s.waiting_ask is .None && s.deferred.len() == 0
+
+        // Interrupting during CreateSession sends no /interrupt, skips /prompt, and binds server ID.
+        s.sse_connected = true
+        s.sse_op_id = 1
+        let e1 = oc_net_ask(mut s, OcPrompt { sid: "ses_switchblade_quick_stop", dir: "/tmp", prompt: "hi", model: "" }, env)
+        let (c1, _, _) = oct_send(e1, "/api/session")
+        assert oc_net_interrupt(mut s, "ses_switchblade_quick_stop", env).len() == 0
+        let r1 = oc_net_on_http(mut s, c1, oct_resp(c1, 200, "{\"data\":{\"id\":\"ses_srv_stop\"}}", ""), env, 100)
+        assert oct_find_send(r1, "/prompt") is .None
+        assert occ_resolve_sid(s, "ses_switchblade_quick_stop") == "ses_srv_stop"
+        let del1 = oc_net_delete(mut s, "ses_switchblade_quick_stop", env)
+        assert oct_count_sends(del1, "DELETE", "/api/session/ses_srv_stop") == 1
+
+        // Second submit while CreateSession is in flight queues behind it without a second create.
+        let e2 = oc_net_ask(mut s, OcPrompt { sid: "ses_switchblade_quick_dup", dir: "/tmp", prompt: "first", model: "" }, env)
+        let (c2, _, _) = oct_send(e2, "/api/session")
+        assert oc_net_interrupt(mut s, "ses_switchblade_quick_dup", env).len() == 0
+        let e3 = oc_net_ask(mut s, OcPrompt { sid: "ses_switchblade_quick_dup", dir: "/tmp", prompt: "second", model: "" }, env)
+        assert oct_find_send(e3, "") is .None
+        // Tick past cold-SSE timeout must not fail while waiting on the in-flight CreateSession.
+        let tk = oc_net_tick(mut s, env, 10_000_000_000)
+        assert oct_errors(oct_emits(tk)).len() == 0
+        let r2 = oc_net_on_http(mut s, c2, oct_resp(c2, 200, "{\"data\":{\"id\":\"ses_srv_dup\"}}", ""), env, 10_000_000_100)
+        let (_, _, pb) = oct_send(r2, "/api/session/ses_srv_dup/prompt")
+        assert pb.contains("\"text\":\"second\"") && !pb.contains("\"text\":\"first\"")
+        assert oct_count_sends(r2, "POST", "/prompt") == 1
+    }
+}
+
+test "server-minted quick sessions stay hidden across restarts, prune races, and survive graduation" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let tmp = std.os.temp_dir("/tmp", "sb_quick_sids")?
+        let tmp_cleanup = tmp.clone()
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+        let home = "$tmp/home"
+        std.sys.Fs.make_dir_all(home)?
+
+        let s = OcNetState {}
+        occ_bind_quick_session(mut s, "ses_switchblade_quick_1", "ses_srv_eph", OcQuickKind.Chat)
+        occ_bind_quick_session(mut s, "ses_switchblade_quick_2", "ses_srv_grad", OcQuickKind.Chat)
+        occ_bind_quick_session(mut s, "ses_switchblade_quick_3", "ses_srv_del", OcQuickKind.Chat)
+        occ_sync_graduated(mut s, "ses_srv_grad")
+        occ_forget_quick_session(mut s, "ses_srv_del")
+        let to_save = occ_persisted_quick_sids(s)
+        assert to_save.len() == 1 && to_save[0] == "ses_srv_eph"
+
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            save_quick_sids(home, to_save)
+        }
+        let s2 = OcNetState {}
+        oc_net_seed_quick_sids(mut s2, load_quick_sids(home))
+        assert !s2.quick_sids_read_failed
+
+        let list_json = "{\"data\":[{\"id\":\"ses_user\",\"title\":\"Real work\",\"time\":{\"updated\":300}},{\"id\":\"ses_srv_eph\",\"title\":\"Switchblade Chat\",\"time\":{\"updated\":250}},{\"id\":\"ses_switchblade_quick_legacy\",\"title\":\"Switchblade Chat\",\"time\":{\"updated\":200}},{\"id\":\"ses_srv_retitled\",\"title\":\"Promoted\",\"time\":{\"updated\":150}}]}"
+        let grad: Vec<str> = []
+        let quick = occ_quick_sids_list(s2)
+        quick.push("ses_srv_retitled")
+        let rows = oc_parse_session_list(list_json, "", quick, mut grad) ?? []
+        assert rows.len() == 2
+        assert rows[0].sid == "ses_user" && rows[1].sid == "ses_srv_retitled"
+        assert occ_has_str(grad, "ses_srv_retitled")
+
+        // Concurrent list poll showing a quick session before CreateSession returns is pruned on lifecycle.
+        let sessions: Vec<OpenCodeSession> = [
+            OpenCodeSession { id: "ses_srv_race", title: "Switchblade Chat", updated_ms: 500, status: OcStatus.Idle },
+            OpenCodeSession { id: "ses_user", title: "Real work", updated_ms: 400, status: OcStatus.Idle },
+        ]
+        assert oc_sessions_apply_event(mut sessions, OcEvent.SessionLifecycle { sid: "ses_srv_race", created: true, local_sid: "ses_switchblade_quick_9" })
+        assert sessions.len() == 1 && sessions[0].id == "ses_user"
+
+        // Freshly graduated server-minted session survives a stale pre-PATCH snapshot reset.
+        assert oc_sessions_upsert_graduated(mut sessions, "ses_srv_kept", "Keep me", "repo", 600)
+        let stale: Vec<OpenCodeSession> = [OpenCodeSession { id: "ses_user", title: "Real work", updated_ms: 410, status: OcStatus.Idle }]
+        assert oc_sessions_apply_event(mut sessions, OcEvent.SessionSnapshot { rows: stale, reset: true })
+        assert sessions.any(|r: OpenCodeSession| -> bool { r.id == "ses_srv_kept" && r.title == "Keep me" })
+        // Once the server returns the row, it updates normally and clears the temporary pin.
+        let fresh: Vec<OpenCodeSession> = [OpenCodeSession { id: "ses_srv_kept", title: "Keep me", dir_name: "repo", updated_ms: 700, status: OcStatus.Busy }]
+        assert oc_sessions_apply_event(mut sessions, OcEvent.SessionSnapshot { rows: fresh, reset: true })
+        assert sessions.len() == 1 && !sessions[0].graduated && sessions[0].status == OcStatus.Busy
+    }
+}

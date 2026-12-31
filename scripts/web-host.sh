@@ -13,10 +13,14 @@ build_web_host() {
         [[ -f "$dir/package.blood" ]] || continue
         name="$(basename "$dir")"
         mkdir -p "$work/libs/$name"
-        cp "$dir"/*.blood "$work/libs/$name/"
+        if [[ "$name" == "switchblade_crypto" ]]; then
+            cp "$ROOT"/tools/web/crypto_stub/*.blood "$work/libs/$name/"
+        else
+            cp "$dir"/*.blood "$work/libs/$name/"
+        fi
     done
     cp "$ROOT"/libs/ui/examples/*.blood "$work/libs/ui/examples/"
     printf '%s\n' 'Workspace { members: ["libs/*", "src", "web"] }' > "$work/workspace.blood"
-    (cd "$work" && "$BLOOD" --db .blood/store build "$package" --cdylib --target wasm32-unknown-unknown "$@" -o "$out")
+    (cd "$work" && "$BLOOD" pkg lock && "$BLOOD" --db .blood/store build "$package" --cdylib --target wasm32-unknown-unknown "$@" -o "$out")
     chmod 644 "$out"
 }

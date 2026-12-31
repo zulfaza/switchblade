@@ -274,6 +274,50 @@ static void draw_images(Gui2LinuxGpu *g, WGPURenderPassEncoder rp, uint32_t firs
     }
 }
 
+// Fold the live panel's translucent glass backing (matching NSGlassEffectView on macOS) into
+// the first full-panel card quad. Porter-Duff source-over is associative, so folding avoids
+// double-covered corner AA, keeps kind-6 sRGB-space premultiplication intact without a wider
+// kind-0 halo, and avoids an inset gap on airy presets such as Dark Mist.
+static bool sb_wgpu_fold_panel_backing(QuadInst *q, uint32_t width_pt, uint32_t height_pt, const float bg[4]) {
+    if ((q->kind != 6u && q->kind != 2u) || (q->flags & 12u) != 0u ||
+        (q->flags & 2u) == 0u || (q->flags & 32u) != 0u) {
+        return false;
+    }
+    if (fabsf(q->rect[0]) > 0.5f || fabsf(q->rect[1]) > 0.5f ||
+        fabsf(q->rect[2] - (float)width_pt) > 1.0f ||
+        fabsf(q->rect[3] - (float)height_pt) > 1.0f) {
+        return false;
+    }
+    bool no_clip = q->clip[0] == 0.0f && q->clip[1] == 0.0f &&
+                   q->clip[2] == 0.0f && q->clip[3] == 0.0f;
+    if (!no_clip && (q->clip[0] > q->rect[0] || q->clip[1] > q->rect[1] ||
+                     q->clip[0] + q->clip[2] < q->rect[0] + q->rect[2] ||
+                     q->clip[1] + q->clip[3] < q->rect[1] + q->rect[3])) {
+        return false;
+    }
+    float fa = fminf(fmaxf((float)q->fill[3], 0.0f), 1.0f);
+    float inv = 1.0f - fa;
+    q->fill = (blood_f16x4){
+        (_Float16)((float)q->fill[0] + bg[0] * inv),
+        (_Float16)((float)q->fill[1] + bg[1] * inv),
+        (_Float16)((float)q->fill[2] + bg[2] * inv),
+        (_Float16)(fa + bg[3] * inv),
+    };
+    return true;
+}
+
+static QuadInst sb_wgpu_make_panel_backing(uint32_t width_pt, uint32_t height_pt, const float bg[4]) {
+    QuadInst q;
+    memset(&q, 0, sizeof(q));
+    q.rect = (blood_f32x4){ 0.0f, 0.0f, (float)width_pt, (float)height_pt };
+    // kind 6 with zero bevel inks gives 1 px gradient-normalized AA and sRGB-space premultiplication.
+    q.kind = 6u;
+    q.flags = 2u; // PANEL_CORNER continuous curve, matching PANEL_RADIUS (22 pt) glass card
+    q.radii = (blood_f16x4){ (_Float16)22.0f, (_Float16)22.0f, (_Float16)22.0f, (_Float16)22.0f };
+    q.fill = (blood_f16x4){ (_Float16)bg[0], (_Float16)bg[1], (_Float16)bg[2], (_Float16)bg[3] };
+    return q;
+}
+
 uint64_t gui2_linux_gpu_render(
     Gui2LinuxGpu *g,
     const QuadInst *quads, uint32_t quad_count,
@@ -335,24 +379,26 @@ uint64_t gui2_linux_gpu_render(
     // Partition quads into 3 exact layers matching metal_mac.m:
     //   base: (flags & 12) == 0, hud: (flags & 12) == 8, overlay: (flags & 4) != 0
     uint32_t qn = 0;
-    if (!g->headless) {
-        // Underlay squircle glass backing matching NSGlassEffectView on macOS, leaving corners cleanly transparent!
-        QuadInst bg;
-        memset(&bg, 0, sizeof(bg));
-        bg.rect = (blood_f32x4){ 0.0f, 0.0f, (float)g->width_pt, (float)g->height_pt };
-        bg.kind = 0u;
-        bg.flags = 2u; // PANEL_CORNER continuous curve, matching PANEL_RADIUS (22 pt) glass card
-        bg.radii = (blood_f16x4){ (_Float16)22.0f, (_Float16)22.0f, (_Float16)22.0f, (_Float16)22.0f };
-        if (g->light_bg) {
-            bg.fill = (blood_f16x4){ (_Float16)0.84f, (_Float16)0.85f, (_Float16)0.87f, (_Float16)0.96f };
-        } else {
-            bg.fill = (blood_f16x4){ (_Float16)0.011f, (_Float16)0.012f, (_Float16)0.014f, (_Float16)0.95f };
-        }
-        g->quad_scratch[qn++] = bg;
-    }
+    static const float k_bg_light[4] = { 0.84f, 0.85f, 0.87f, 0.96f };
+    static const float k_bg_dark[4]  = { 0.011f, 0.012f, 0.014f, 0.95f };
+    const float *bg_col = g->light_bg ? k_bg_light : k_bg_dark;
+    bool need_backing = g->panel_backing;
     for (uint32_t i = 0; i < quad_count && qn < MAX_QUADS; i++) {
         if (!inst_clip_ok(quads[i].flags, frame_clips)) continue;
-        if ((quads[i].kind <= 6u || quads[i].kind == 8u) && (quads[i].flags & 12u) == 0u) g->quad_scratch[qn++] = quads[i];
+        if ((quads[i].kind <= 6u || quads[i].kind == 8u) && (quads[i].flags & 12u) == 0u) {
+            QuadInst q = quads[i];
+            if (need_backing) {
+                if (!sb_wgpu_fold_panel_backing(&q, g->width_pt, g->height_pt, bg_col)) {
+                    g->quad_scratch[qn++] = sb_wgpu_make_panel_backing(g->width_pt, g->height_pt, bg_col);
+                }
+                need_backing = false;
+                if (qn >= MAX_QUADS) break;
+            }
+            g->quad_scratch[qn++] = q;
+        }
+    }
+    if (need_backing && qn < MAX_QUADS) {
+        g->quad_scratch[qn++] = sb_wgpu_make_panel_backing(g->width_pt, g->height_pt, bg_col);
     }
     uint32_t base_q_count = qn;
     uint32_t hud_q_start = qn;

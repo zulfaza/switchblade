@@ -434,47 +434,81 @@ pub fn TemplateFormState.insert_text(mut form: TemplateFormState, ins: str) {
     TemplateFormState.set_active(mut form, s, c, a)
 }
 
-pub fn TemplateFormState.backspace(mut form: TemplateFormState, mods: KeyMods) {
-    if TemplateFormState.active_choice(form) is .Some((options, _)) {
-        if options.contains("") { TemplateFormState.set_active(mut form, "", 0, 0) }
-        return ()
-    }
+/// Empty the active pick list when it has an empty option. True when the active field is a pick list.
+priv fn TemplateFormState.clear_choice(mut form: TemplateFormState) -> bool {
+    let (options, _) = TemplateFormState.active_choice(form) ?? return false
+    if options.contains("") { TemplateFormState.set_active(mut form, "", 0, 0) }
+    true
+}
+
+pub fn TemplateFormState.backspace(mut form: TemplateFormState, mods: KeyMods, platform: Platform) {
+    if TemplateFormState.clear_choice(mut form) { return () }
+    let win = platform.is_windows()
     let i = form.active
     if i >= form.inputs.len() { return () }
     let secret = i < form.fields.len() && form.fields[i].secret
     let f = form.inputs[i].clone()
-    let (s, c, a) = if ti_has_sel(f.text, f.cursor, f.anchor) {
-        ti_replace_sel(f.text, f.cursor, f.anchor, "")
-    } else if mods.cmd || (mods.alt && secret) {
+    let (s, c, a) = if secret && !ti_has_sel(f.text, f.cursor, f.anchor) && (mods.cmd || mods.alt || (mods.ctrl && !win)) {
         ti_delete_range(f.text, 0, f.cursor)
-    } else if mods.alt {
-        ti_delete_range(f.text, ti_prev_word(f.text, f.cursor), f.cursor)
     } else {
-        ti_delete_range(f.text, ti_prev_char(f.text, f.cursor), f.cursor)
+        ti_backspace_at(f.text, f.cursor, f.anchor, 0, mods, win)
     }
     TemplateFormState.set_active(mut form, s, c, a)
 }
 
-pub fn TemplateFormState.move_cursor(mut form: TemplateFormState, right: bool, mods: KeyMods) {
-    if TemplateFormState.active_choice(form) is .Some { return TemplateFormState.step_choice(mut form, right) }
+pub fn TemplateFormState.delete_forward(mut form: TemplateFormState, mods: KeyMods, platform: Platform) {
+    if TemplateFormState.clear_choice(mut form) { return () }
+    let win = platform.is_windows()
     let i = form.active
     if i >= form.inputs.len() { return () }
     let secret = i < form.fields.len() && form.fields[i].secret
     let f = form.inputs[i].clone()
-    let target: u64 = if mods.cmd || (mods.alt && secret) {
-        if right { f.text.len() } else { 0 }
-    } else if mods.alt {
-        if right { ti_next_word(f.text, f.cursor) } else { ti_prev_word(f.text, f.cursor) }
-    } else if !mods.shift && ti_has_sel(f.text, f.cursor, f.anchor) {
-        let (lo, hi) = ti_sel_range(f.text, f.cursor, f.anchor)
-        if right { hi } else { lo }
-    } else if right {
-        ti_next_char(f.text, f.cursor)
+    let del_word = if win { mods.cmd && !mods.alt && !mods.ctrl } else { mods.alt }
+    let (s, c, a) = if secret && !ti_has_sel(f.text, f.cursor, f.anchor) && del_word {
+        ti_delete_range(f.text, f.cursor, f.text.len())
     } else {
-        ti_prev_char(f.text, f.cursor)
+        ti_delete_forward_at(f.text, f.cursor, f.anchor, mods, win)
     }
-    let (nc, na) = ti_move(f.text, f.cursor, f.anchor, target, mods.shift)
+    TemplateFormState.set_active(mut form, s, c, a)
+}
+
+pub fn TemplateFormState.move_cursor(mut form: TemplateFormState, right: bool, mods: KeyMods, platform: Platform) {
+    if TemplateFormState.active_choice(form) is .Some { return TemplateFormState.step_choice(mut form, right) }
+    let win = platform.is_windows()
+    let i = form.active
+    if i >= form.inputs.len() { return () }
+    let secret = i < form.fields.len() && form.fields[i].secret
+    let f = form.inputs[i].clone()
+    let (nc, na) = if secret && (ti_mod_by_line(mods, win) || ti_mod_by_word(mods, win)) {
+        ti_move(f.text, f.cursor, f.anchor, if right { f.text.len() } else { 0 }, mods.shift)
+    } else {
+        ti_move_horiz(f.text, f.cursor, f.anchor, 0, f.text.len(), right, mods, win)
+    }
     TemplateFormState.set_active(mut form, f.text, nc, na)
+}
+
+pub fn TemplateFormState.move_line_edge(mut form: TemplateFormState, end_edge: bool, mods: KeyMods) {
+    if TemplateFormState.active_choice(form) is .Some { return () }
+    let extend = mods.shift
+    let i = form.active
+    if i >= form.inputs.len() { return () }
+    let f = form.inputs[i].clone()
+    let (nc, na) = ti_move(f.text, f.cursor, f.anchor, if end_edge { f.text.len() } else { 0 }, extend)
+    TemplateFormState.set_active(mut form, f.text, nc, na)
+}
+
+/// Remove and return the active field's selection; always empty (no-op) for masked password fields and pick lists.
+pub fn TemplateFormState.cut_selection(mut form: TemplateFormState) -> str {
+    if TemplateFormState.active_choice(form) is .Some { return "" }
+    let i = form.active
+    if i >= form.inputs.len() { return "" }
+    if i < form.fields.len() && form.fields[i].secret { return "" }
+    let f = form.inputs[i].clone()
+    if !ti_has_sel(f.text, f.cursor, f.anchor) { return "" }
+    let picked = ti_selected_text(f.text, f.cursor, f.anchor)
+    let (s, c, a) = ti_replace_sel(f.text, f.cursor, f.anchor, "")
+    TemplateFormState.set_active(mut form, s, c, a)
+    picked
 }
 
 pub fn TemplateFormState.select_all(mut form: TemplateFormState) {

@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include "switchblade_internal.h"
 #include "switchblade_mac_util.h"
+#include "app_localized_mac.h"
 
 int64_t switchblade_mac_tz_offset_s(void) {
     time_t now = time(NULL);
@@ -41,24 +42,28 @@ uint64_t switchblade_mac_write_private_file(const uint8_t *path, uint64_t path_l
         NSString *dir = [full stringByDeletingLastPathComponent];
         if (dir.length > 0) {
             NSFileManager *fm = [NSFileManager defaultManager];
-            BOOL dir_existed = [fm fileExistsAtPath:dir];
-            NSError *err = nil;
-            [fm createDirectoryAtPath:dir
-          withIntermediateDirectories:YES
-                           attributes:@{ NSFilePosixPermissions: @(0700) }
-                                error:&err];
-            if (!dir_existed) chmod(dir.fileSystemRepresentation, 0700);
+            BOOL is_dir = NO;
+            BOOL dir_existed = [fm fileExistsAtPath:dir isDirectory:&is_dir];
+            if (dir_existed && !is_dir) return 0;
+            if (!dir_existed) {
+                NSError *err = nil;
+                if (![fm createDirectoryAtPath:dir
+                   withIntermediateDirectories:YES
+                                    attributes:@{ NSFilePosixPermissions: @(0700) }
+                                         error:&err]) return 0;
+                if (chmod(dir.fileSystemRepresentation, 0700) != 0) return 0;
+            }
         }
         char tmp[PATH_MAX + 32];
         int fd = -1;
         for (int attempt = 0; attempt < 4; attempt++) {
             int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%08x", dst, (int)getpid(), arc4random());
             if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return 0;
-            fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (fd >= 0 || errno != EEXIST) break;
         }
         if (fd < 0) return 0;
-        (void)fchmod(fd, 0600);
+        if (fchmod(fd, 0600) != 0) { close(fd); unlink(tmp); return 0; }
         uint64_t off = 0;
         bool ok = true;
         while (off < data_len) {
@@ -67,6 +72,7 @@ uint64_t switchblade_mac_write_private_file(const uint8_t *path, uint64_t path_l
             if (wr <= 0) { ok = false; break; }
             off += (uint64_t)wr;
         }
+        while (ok && fsync(fd) != 0) { if (errno != EINTR) ok = false; }
         if (close(fd) != 0) ok = false;
         if (!ok || rename(tmp, dst) != 0) {
             unlink(tmp);
@@ -116,54 +122,7 @@ static uint32_t compute_delta_cpu_x10(pid_t pid, uint64_t cur_cpu_ns, uint64_t n
     return 0u;
 }
 
-#define PROC_PORT_CACHE_CAP 2048u
-typedef struct {
-    pid_t    pid;
-    uint64_t start_sec;
-    uint64_t cached_ns;
-    uint16_t port;
-    bool     used;
-} ProcPortCache;
-static ProcPortCache g_port_cache[PROC_PORT_CACHE_CAP];
-
-static uint16_t find_listening_tcp_port(pid_t pid, uint64_t start_sec, uint64_t now_ns) {
-    uint32_t slot = ((uint32_t)pid * 2654435761u) & (PROC_PORT_CACHE_CAP - 1u);
-    ProcPortCache *ce = &g_port_cache[slot];
-    if (ce->used && ce->pid == pid && ce->start_sec == start_sec &&
-        now_ns >= ce->cached_ns && (now_ns - ce->cached_ns) < 5000000000uLL) {
-        return ce->port;
-    }
-    int buf_sz = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
-    if (buf_sz <= 0 || buf_sz > 256 * 1024) return 0;
-    struct proc_fdinfo *fds = (struct proc_fdinfo *)malloc((size_t)buf_sz);
-    if (!fds) return 0;
-    int actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, buf_sz);
-    uint16_t found_port = 0;
-    if (actual > 0) {
-        int count = actual / (int)sizeof(struct proc_fdinfo);
-        for (int i = 0; i < count; i++) {
-            if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
-            struct socket_fdinfo si;
-            int sr = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &si, (int)sizeof(si));
-            if (sr != (int)sizeof(si)) continue;
-            if (si.psi.soi_kind == SOCKINFO_TCP &&
-                si.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN) {
-                uint16_t port = (uint16_t)ntohs((uint16_t)si.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
-                if (port > 0) {
-                    found_port = port;
-                    break;
-                }
-            }
-        }
-    }
-    free(fds);
-    ce->pid = pid;
-    ce->start_sec = start_sec;
-    ce->cached_ns = now_ns;
-    ce->port = found_port;
-    ce->used = true;
-    return found_port;
-}
+#include "sys_ports_mac.h"
 
 uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0) return 0;
@@ -229,14 +188,16 @@ uint64_t switchblade_mac_list_processes(uint64_t host, uint8_t *buf, uint64_t ca
             next_samples[next_count].wall_ns = now_wall_ns;
             next_count++;
         }
-        uint16_t port = find_listening_tcp_port(pid, (uint64_t)tai.pbsd.pbi_start_tvsec, now_wall_ns);
+        char ports_buf[PROC_PORTS_PER_PID * 6u + 1u];
+        find_listening_tcp_ports(pid, (uint64_t)tai.pbsd.pbi_start_tvsec, now_wall_ns,
+                                 ports_buf, sizeof(ports_buf));
 
-        char line[512];
+        char line[768];
         int ln = snprintf(
-            line, sizeof(line), "%d\t%u\t%llu\t%u\t%s\t%s\n",
-            (int)pid, cpu_x10, mem_mb, (unsigned)port, name_clean, cmd_clean
+            line, sizeof(line), "%d\t%u\t%llu\t%s\t%s\t%s\n",
+            (int)pid, cpu_x10, mem_mb, ports_buf, name_clean, cmd_clean
         );
-        if (ln <= 0) continue;
+        if (ln <= 0 || (size_t)ln >= sizeof(line)) continue;
         if (written + (uint64_t)ln > cap) break;
         memcpy(buf + written, line, (size_t)ln);
         written += (uint64_t)ln;
@@ -427,9 +388,10 @@ static void running_apps_sets(NSSet<NSString *> **out_paths, NSSet<NSString *> *
 static uint64_t app_bundle_fingerprint(
     const struct stat *st,
     const struct stat *pst, bool has_plist,
-    const struct stat *rst, bool has_res
+    const struct stat *rst, bool has_res,
+    uint64_t lang_fp
 ) {
-    const uint64_t fields[9] = {
+    const uint64_t fields[10] = {
         (uint64_t)st->st_ino,
         (uint64_t)st->st_mtimespec.tv_sec,
         (uint64_t)st->st_mtimespec.tv_nsec,
@@ -439,12 +401,15 @@ static uint64_t app_bundle_fingerprint(
         has_plist ? (uint64_t)pst->st_mtimespec.tv_nsec : 0u,
         has_res ? (uint64_t)rst->st_mtimespec.tv_sec : 0u,
         has_res ? (uint64_t)rst->st_mtimespec.tv_nsec : 0u,
+        lang_fp,
     };
     return g2_fnv1a64_nonzero(fields, sizeof(fields));
 }
 
 static NSArray<NSString *> *app_dir_names(NSString *dirPath) {
-    DIR *d = opendir(dirPath.fileSystemRepresentation);
+    const char *fs = dirPath.fileSystemRepresentation;
+    if (!fs || g2_path_is_dataless(fs)) return @[];
+    DIR *d = opendir(fs);
     if (!d) return @[];
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     struct dirent *de;
@@ -462,6 +427,7 @@ static void collect_app_bundles(
     NSString *dirPath,
     NSArray<NSString *> *names,
     int rootPrio,
+    BOOL allowNested,
     NSMutableSet<NSString *> *seenCanon,
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *cacheMap,
     NSSet<NSString *> *runPaths,
@@ -473,6 +439,8 @@ static void collect_app_bundles(
     Gui2AppPathCb changed,
     void *changedCtx
 ) {
+    NSArray<NSString *> *prefLangs = NSLocale.preferredLanguages;
+    uint64_t langFp = sb_app_lang_fingerprint(prefLangs);
     for (NSString *nm in names) {
         NSString *full = [dirPath stringByAppendingPathComponent:nm];
         struct stat st;
@@ -484,14 +452,15 @@ static void collect_app_bundles(
         [seenCanon addObject:canon];
 
         long long mtime = (long long)st.st_mtime;
-        NSString *plistPath = [canon stringByAppendingPathComponent:@"Contents/Info.plist"];
+        NSString *resPath = nil;
+        NSString *plistPath = sb_app_info_paths(canon, &resPath);
         struct stat pst;
         bool hasPlist = (stat(plistPath.fileSystemRepresentation, &pst) == 0);
         if (hasPlist && (long long)pst.st_mtime > mtime) mtime = (long long)pst.st_mtime;
         struct stat rst;
-        bool hasRes = (stat([canon stringByAppendingPathComponent:@"Contents/Resources"].fileSystemRepresentation, &rst) == 0);
+        bool hasRes = (stat(resPath.fileSystemRepresentation, &rst) == 0);
         char fpHex[17];
-        snprintf(fpHex, sizeof(fpHex), "%016llx", (unsigned long long)app_bundle_fingerprint(&st, &pst, hasPlist, &rst, hasRes));
+        snprintf(fpHex, sizeof(fpHex), "%016llx", (unsigned long long)app_bundle_fingerprint(&st, &pst, hasPlist, &rst, hasRes, langFp));
         NSString *fp = [NSString stringWithUTF8String:fpHex];
         NSString *stem = [nm substringToIndex:nm.length - 4];
 
@@ -512,7 +481,8 @@ static void collect_app_bundles(
                 const char *cpath = canon.fileSystemRepresentation;
                 if (cpath) changed(changedCtx, (const uint8_t *)cpath, (uint32_t)strlen(cpath));
             }
-            NSData *pdata = [NSData dataWithContentsOfFile:plistPath];
+            bool plistDataless = g2_flags_dataless(st.st_flags) || (hasPlist && g2_flags_dataless(pst.st_flags));
+            NSData *pdata = plistDataless ? nil : [NSData dataWithContentsOfFile:plistPath];
             if (pdata) {
                 id pl = [NSPropertyListSerialization propertyListWithData:pdata
                                                                   options:NSPropertyListImmutable
@@ -523,29 +493,7 @@ static void collect_app_bundles(
                     if ([info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]]) {
                         bid = g2_tsv_field_ns(info[@"CFBundleIdentifier"], 160);
                     }
-                    NSMutableArray<NSString *> *alts = [NSMutableArray array];
-                    for (NSString *k in @[@"CFBundleDisplayName", @"CFBundleName"]) {
-                        id v = info[k];
-                        if ([v isKindOfClass:[NSString class]]) {
-                            NSString *sv = g2_tsv_field_ns((NSString *)v, 100);
-                            if (sv.length > 0 && [sv caseInsensitiveCompare:stem] != NSOrderedSame && ![alts containsObject:sv]) {
-                                [alts addObject:sv];
-                            }
-                        }
-                    }
-                    id altVal = info[@"CFBundleAlternateNames"];
-                    if ([altVal isKindOfClass:[NSArray class]]) {
-                        for (id x in (NSArray *)altVal) {
-                            if ([x isKindOfClass:[NSString class]]) {
-                                NSString *sv = g2_tsv_field_ns((NSString *)x, 100);
-                                if (sv.length > 0 && ![alts containsObject:sv]) [alts addObject:sv];
-                            }
-                        }
-                    } else if ([altVal isKindOfClass:[NSString class]]) {
-                        NSString *sv = g2_tsv_field_ns((NSString *)altVal, 100);
-                        if (sv.length > 0 && ![alts containsObject:sv]) [alts addObject:sv];
-                    }
-                    altsStr = [[alts componentsJoinedByString:@"|"] stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+                    altsStr = sb_app_collect_alts(canon, info, stem, prefLangs);
 
                     NSMutableArray<NSString *> *kws = [NSMutableArray array];
                     id kwVal = info[@"MDItemKeywords"];
@@ -580,6 +528,17 @@ static void collect_app_bundles(
         append_sanitized_ns(outTsv, altsStr);    [outTsv appendString:@"\t"];
         append_sanitized_ns(outTsv, kwsStr);     [outTsv appendString:@"\t"];
         [outTsv appendFormat:@"%d\t%d\t%d\t%lld\n", rootPrio, hasIcon, isRunning ? 1 : 0, mtime];
+
+        // Xcode ships standalone tools inside these two folders; match by identifier so renamed
+        // installs (such as Xcode-beta.app) are covered without recursing past depth 1.
+        if (allowNested && [bid isEqualToString:@"com.apple.dt.Xcode"]) {
+            for (NSString *rel in @[@"Contents/Applications", @"Contents/Developer/Applications"]) {
+                NSString *nested = [canon stringByAppendingPathComponent:rel];
+                collect_app_bundles(nested, app_dir_names(nested), rootPrio, NO, seenCanon, cacheMap,
+                                    runPaths, runBids, outTsv, newCacheTsv, cacheDirty, ignoreCache,
+                                    changed, changedCtx);
+            }
+        }
     }
 }
 
@@ -591,6 +550,7 @@ static uint64_t scan_app_roots(
     Gui2AppPathCb changed, void *changed_ctx
 ) {
     if (!buf || cap == 0) return 0;
+    G2DatalessGuard dl = g2_dataless_enter();
     @autoreleasepool {
         NSMutableDictionary<NSString *, NSArray<NSString *> *> *cacheMap = [NSMutableDictionary dictionary];
         NSString *cachePathStr = nil;
@@ -624,20 +584,21 @@ static uint64_t scan_app_roots(
         // iCloud Drive, Recents, etc.) live directly inside Finder.app/Contents/Applications.
         // Visit both before any symlink to them so launch paths stay stable, without recursing
         // into other apps or exposing unrelated system helpers.
-        collect_app_bundles(coreServices, @[@"Finder.app"], 1, seenCanon, cacheMap, runPaths, runBids,
+        collect_app_bundles(coreServices, @[@"Finder.app"], 1, NO, seenCanon, cacheMap, runPaths, runBids,
                             outTsv, newCacheTsv, &cacheDirty, ignore_cache != 0, changed, changed_ctx);
         NSString *finderApps = [coreServices stringByAppendingPathComponent:@"Finder.app/Contents/Applications"];
-        collect_app_bundles(finderApps, app_dir_names(finderApps), 1, seenCanon, cacheMap, runPaths, runBids,
+        collect_app_bundles(finderApps, app_dir_names(finderApps), 1, NO, seenCanon, cacheMap, runPaths, runBids,
                             outTsv, newCacheTsv, &cacheDirty, ignore_cache != 0, changed, changed_ctx);
 
         for (NSArray *pair in roots) {
             NSString *root = pair[0];
             int prio = [pair[1] intValue];
-            collect_app_bundles(root, app_dir_names(root), prio, seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
+            collect_app_bundles(root, app_dir_names(root), prio, YES, seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
                             &cacheDirty, ignore_cache != 0, changed, changed_ctx);
 
             // Depth-1 non-symlink, non-.app subdirectories (e.g. /Applications/Utilities)
-            DIR *d = opendir(root.fileSystemRepresentation);
+            const char *rootFs = root.fileSystemRepresentation;
+            DIR *d = (rootFs && !g2_path_is_dataless(rootFs)) ? opendir(rootFs) : NULL;
             if (!d) continue;
             NSMutableArray<NSString *> *subdirs = [NSMutableArray array];
             struct dirent *de;
@@ -647,14 +608,14 @@ static uint64_t scan_app_roots(
                 if (!nm || [nm.lowercaseString hasSuffix:@".app"]) continue;
                 NSString *sub = [root stringByAppendingPathComponent:nm];
                 struct stat lst;
-                if (lstat(sub.fileSystemRepresentation, &lst) == 0 && S_ISDIR(lst.st_mode)) {
+                if (lstat(sub.fileSystemRepresentation, &lst) == 0 && S_ISDIR(lst.st_mode) && !g2_flags_dataless(lst.st_flags)) {
                     [subdirs addObject:sub];
                 }
             }
             closedir(d);
             [subdirs sortUsingSelector:@selector(compare:)];
             for (NSString *sub in subdirs) {
-                collect_app_bundles(sub, app_dir_names(sub), prio, seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
+                collect_app_bundles(sub, app_dir_names(sub), prio, YES, seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
                                 &cacheDirty, ignore_cache != 0, changed, changed_ctx);
             }
         }
@@ -667,7 +628,7 @@ static uint64_t scan_app_roots(
             for (NSString *ep in sorted) {
                 if (!is_extra_running_app_path(ep) || [seenCanon containsObject:ep]) continue;
                 NSUInteger before = seenCanon.count;
-                collect_app_bundles(ep.stringByDeletingLastPathComponent, @[ep.lastPathComponent], 0,
+                collect_app_bundles(ep.stringByDeletingLastPathComponent, @[ep.lastPathComponent], 0, NO,
                                     seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
                                     &cacheDirty, ignore_cache != 0, changed, changed_ctx);
                 if (seenCanon.count > before) [extraAdded addObject:ep];
@@ -699,7 +660,9 @@ static uint64_t scan_app_roots(
             }
         }
 
-        return g2_copy_utf8_out(outTsv, buf, cap, true);
+        uint64_t written = g2_copy_utf8_out(outTsv, buf, cap, true);
+        g2_dataless_leave(dl);
+        return written;
     }
 }
 
@@ -751,7 +714,7 @@ uint64_t switchblade_mac_should_reduce_motion(void) {
     return [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceMotion ? 1uLL : 0uLL;
 }
 
-// Language & Region: temperature pref ("F"/"C"/"-"), region, locale identifier, and clock ("24"/"12"/"-").
+// Language & Region: temperature pref ("F"/"C"/"-"), region, locale identifier, clock ("24"/"12"/"-"), and IANA tz.
 uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap) {
     if (!buf || cap == 0) return 0;
     @autoreleasepool {
@@ -767,7 +730,9 @@ uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap) {
         const char *clk = "-";
         if (jfmt && ([jfmt rangeOfString:@"H"].location != NSNotFound || [jfmt rangeOfString:@"k"].location != NSNotFound)) clk = "24";
         else if (jfmt && ([jfmt rangeOfString:@"h"].location != NSNotFound || [jfmt rangeOfString:@"K"].location != NSNotFound)) clk = "12";
-        int n = snprintf((char *)buf, (size_t)cap, "%s\t%s\t%s\t%s", pref, rc ? rc : "", lc ? lc : "", clk);
+        NSString *tzn = [NSTimeZone localTimeZone].name;
+        const char *tz = tzn ? [tzn UTF8String] : "";
+        int n = snprintf((char *)buf, (size_t)cap, "%s\t%s\t%s\t%s\t%s", pref, rc ? rc : "", lc ? lc : "", clk, tz ? tz : "");
         if (n <= 0) return 0;
         return (uint64_t)n < cap ? (uint64_t)n : cap - 1;
     }

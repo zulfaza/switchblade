@@ -1,0 +1,107 @@
+/// Regression tests for ignoring held-key auto-repeats (MOD_REPEAT) on two-step confirmations (#1438).
+namespace switchblade
+
+test "holding Return or Cmd+1 does not confirm destructive Root commands (#1438)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for query in ["shut down", "restart", "log out", "empty trash"] {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            st.catalog.cmds = builtin_commands()
+            st.visible = true
+            app_set_query_plain(mut st, query)
+            app_refresh_results(mut st, mut vs, host)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1_000_000_000)
+            let asked = st.overlay.toast.clone()
+            assert st.overlay.confirm_action is .Some && st.visible
+
+            // Held Return and held Cmd+1 repeats must keep the prompt armed without running it.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_REPEAT, 1_500_000_000)
+            assert st.visible && st.overlay.toast == asked && st.overlay.confirm_action is .Some
+            app_handle_key(mut st, mut vs, host, '1', MOD_CMD | MOD_REPEAT, 1_700_000_000)
+            assert st.visible && st.overlay.toast == asked && st.overlay.confirm_action is .Some
+
+            // A separate fresh Return press inside the confirmation window runs the command.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 2_000_000_000)
+            assert !st.visible && st.overlay.confirm_action is .None
+        }
+
+        // Reset All Ranking stays visible after running.
+        let rvs = LauncherViewState.new()
+        let rst = test_launcher(ViewMode.Root, true)
+        rst.platform = Platform.MacOS
+        rst.catalog.cmds = builtin_commands()
+        rst.visible = true
+        app_set_query_plain(mut rst, "reset all ranking")
+        app_refresh_results(mut rst, mut rvs, host)
+        app_handle_key(mut rst, mut rvs, host, KEY_RETURN, 0, 1_000_000_000)
+        assert rst.overlay.toast == "Press ↵ again to reset all ranking"
+        assert rst.overlay.confirm_action is .Some
+        app_handle_key(mut rst, mut rvs, host, KEY_RETURN, MOD_REPEAT, 1_500_000_000)
+        assert rst.overlay.toast == "Press ↵ again to reset all ranking"
+        assert rst.overlay.confirm_action is .Some
+        app_handle_key(mut rst, mut rvs, host, KEY_RETURN, 0, 2_000_000_000)
+        assert rst.overlay.toast == "Reset all learned ranking"
+        assert rst.overlay.confirm_action is .None
+    }
+}
+
+test "holding Return does not confirm quitting a listening-port process (#1438)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for mods: u32 in [0u32, MOD_CMD] {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            app_enter_mode(mut st, mut vs, host, ViewMode.Processes)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, mods, 1_000_000_000)
+            let asked = st.overlay.toast.clone()
+            assert st.overlay.confirm_action is .Some(ConfirmTarget.PortKill { .. })
+
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, mods | MOD_REPEAT, 1_500_000_000)
+            assert st.overlay.toast == asked && st.overlay.confirm_action is .Some(ConfirmTarget.PortKill { .. })
+
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, mods, 2_000_000_000)
+            assert st.overlay.toast != asked && st.overlay.confirm_action is .None
+        }
+    }
+}
+
+test "holding Return does not confirm needsConfirmation scripts in Root or template form (#1438)" {
+    let host = HostHandle { raw: 0 }
+    let ask_head = "#!/bin/bash\n# @switchblade.title Wipe Cache\n# @switchblade.needsConfirmation true\n"
+    let arg_head = "#!/bin/bash\n# @raycast.title Drop Env\n# @raycast.needsConfirmation true\n# @raycast.argument1 {\"type\":\"text\",\"placeholder\":\"Env\",\"optional\":true}\n"
+    let sc_ask = parse_script_metadata(ScriptId { raw: 0 }, "/s/wipe.sh", ask_head)
+    let sc_arg = parse_script_metadata(ScriptId { raw: 1 }, "/s/drop-env.sh", arg_head)
+
+    provide { std.sys.Host, AppTest } {
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.catalog.scripts = ScriptCatalog { items: [sc_ask, sc_arg] }
+
+        // Root script row.
+        app_set_query_plain(mut st, "wipe cache")
+        app_refresh_results(mut st, mut vs, host)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1_000_000_000)
+        assert st.overlay.confirm_action is .Some(ConfirmTarget.Script { .. })
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_REPEAT, 1_500_000_000)
+        assert st.overlay.confirm_action is .Some(ConfirmTarget.Script { .. })
+        assert st.overlay.toast == "Press ↵ again to run Wipe Cache"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 2_000_000_000)
+        assert st.overlay.confirm_action is .None && st.overlay.toast == "Ran Wipe Cache"
+
+        // Template form for a script with an optional argument.
+        app_set_query_plain(mut st, "drop env")
+        app_refresh_results(mut st, mut vs, host)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3_000_000_000)
+        assert template_form_open(st)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3_100_000_000)
+        assert template_form_open(st) && st.overlay.confirm_action is .Some(ConfirmTarget.Script { .. })
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_REPEAT, 3_500_000_000)
+        assert template_form_open(st) && st.overlay.confirm_action is .Some(ConfirmTarget.Script { .. })
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 4_000_000_000)
+        assert !template_form_open(st) && st.overlay.confirm_action is .None && st.overlay.toast == "Ran Drop Env"
+    }
+}

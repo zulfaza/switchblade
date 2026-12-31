@@ -12,8 +12,8 @@
 #include <string.h>
 #include "switchblade_internal.h"
 #include "switchblade_mac_util.h"
-
 #include "thumb_cache.h"
+#include "clip_blob_mem_mac.h"
 
 // Converts premultiplied RGBA8 (from CGBitmapContext kCGImageAlphaPremultipliedLast) to straight-alpha RGBA8.
 static void unpremultiply_rgba8(uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -304,7 +304,7 @@ static CGImageRef decode_thumb_image(uint64_t kind, const uint8_t *bytes, size_t
     CGImageSourceRef src;
     if (kind == SWITCHBLADE_THUMB_CONTACT) {
         src = contact_thumb_source(bytes, len);
-    } else {
+    } else if ((src = sb_clip_blob_image_source(bytes, len)) == NULL) {
         NSURL *url = CFBridgingRelease(CFURLCreateFromFileSystemRepresentation(NULL, bytes, (CFIndex)len, false));
         if (!url) return NULL;
         if (kind == SWITCHBLADE_THUMB_PREVIEW) {
@@ -344,7 +344,10 @@ static uint8_t *decode_thumb_straight_rgba(
     uint16_t *out_w,
     uint16_t *out_h
 ) {
+    if (kind != SWITCHBLADE_THUMB_CONTACT && g2_path_bytes_dataless(bytes, len)) return NULL;
+    G2DatalessGuard dl = g2_dataless_enter();
     CGImageRef cg = decode_thumb_image(kind, bytes, len, req_pw, scale);
+    g2_dataless_leave(dl);
     if (!cg) return NULL;
 
     size_t sw = CGImageGetWidth(cg);
@@ -426,7 +429,7 @@ static uint8_t *decode_thumb_straight_rgba(
     return rgba;
 }
 
-static void commit_ready_thumb(SwitchbladeThumbCache *tc, uint64_t key, uint64_t phash, uint16_t w, uint16_t h, uint8_t *rgba) {
+static void commit_ready_thumb(SwitchbladeThumbCache *tc, uint64_t key, uint64_t phash, uint64_t file_sig, uint16_t w, uint16_t h, uint8_t *rgba) {
     bool wake = false;
     uint8_t *dropped = NULL;
     pthread_mutex_lock(&tc->mu);
@@ -443,7 +446,7 @@ static void commit_ready_thumb(SwitchbladeThumbCache *tc, uint64_t key, uint64_t
                 tc->ready_count = THUMB_READY_CAP - 1u;
             }
             tc->ready[tc->ready_count++] = (ReadyThumb){
-                .key = key, .path_hash = phash, .w = w, .h = h, .rgba = rgba,
+                .key = key, .path_hash = phash, .file_sig = file_sig, .w = w, .h = h, .rgba = rgba,
             };
             rgba = NULL;
             wake = true;
@@ -510,7 +513,7 @@ void switchblade_thumbs_sync(SwitchbladeThumbCache *tc) {
         pthread_mutex_unlock(&tc->mu);
         if (!have) break;
         if (rt.rgba && rt.w > 0 && rt.h > 0 && current_thumb(rt.key, generation)) {
-            (void)upload_into_cache(tc, rt.key, rt.path_hash, rt.w, rt.h, rt.rgba);
+            (void)upload_into_cache(tc, rt.key, rt.path_hash, rt.file_sig, rt.w, rt.h, rt.rgba);
         }
         free(rt.rgba);
     }
@@ -565,12 +568,10 @@ uint64_t switchblade_thumbs_resolve(
     }
 
     uint64_t key = token ? CONTACT_KEY | token : thumb_cache_key(kind, pw, ph, rad_key, spec, (size_t)spec_len);
-    for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
-        if (tc->slots[i].used && tc->slots[i].key == key) {
-            tc->slots[i].lru_seq = ++tc->lru_clock;
-            return (uint64_t)(i + 1u) | ((uint64_t)tc->slots[i].w << 32) | ((uint64_t)tc->slots[i].h << 48);
-        }
-    }
+    bool stale = false;
+    uint64_t hit = thumb_lookup_slot(tc, key, kind, spec, (size_t)spec_len, &stale);
+    if (hit != 0) return hit;
+    if (stale) (void)switchblade_thumbs_evict(tc, spec, spec_len);
 
     if (kind == SWITCHBLADE_THUMB_FAVICON && tc->no_network) {
         return 0;
@@ -580,9 +581,10 @@ uint64_t switchblade_thumbs_resolve(
 
     if (tc->headless) {
         uint16_t out_w = 0, out_h = 0;
+        uint64_t fsig = thumb_file_sig(kind, spec, (size_t)spec_len);
         uint8_t *rgba = decode_thumb_straight_rgba(kind, spec, (size_t)spec_len, pw, ph, rad_key, sc, &out_w, &out_h);
         if (!rgba) return 0;
-        uint32_t slot = upload_into_cache(tc, key, phash, out_w, out_h, rgba);
+        uint32_t slot = upload_into_cache(tc, key, phash, fsig, out_w, out_h, rgba);
         free(rgba);
         if (slot == 0) return 0;
         return (uint64_t)slot | ((uint64_t)out_w << 32) | ((uint64_t)out_h << 48);
@@ -605,7 +607,7 @@ uint64_t switchblade_thumbs_resolve(
                 NSString *raw_host = [[NSString alloc] initWithData:spec_copy encoding:NSUTF8StringEncoding];
                 NSString *host = favicon_sanitize_host(raw_host);
                 if (!host) {
-                    commit_ready_thumb(tc, key, 0, 0, 0, NULL);
+                    commit_ready_thumb(tc, key, 0, 0, 0, 0, NULL);
                     return;
                 }
                 const char *sb_home = getenv("SWITCHBLADE_HOME");
@@ -617,14 +619,14 @@ uint64_t switchblade_thumbs_resolve(
                 if (cached.length >= 32) {
                     uint8_t *rgba = raster_favicon_straight_rgba(cached, pw, ph);
                     if (rgba) {
-                        commit_ready_thumb(tc, key, 0, pw, ph, rgba);
+                        commit_ready_thumb(tc, key, 0, 0, pw, ph, rgba);
                         return;
                     }
                 }
                 NSURL *ddgUrl = [NSURL URLWithString:[NSString stringWithFormat:@"https://icons.duckduckgo.com/ip3/%@.ico", host]];
                 NSURL *gUrl = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.google.com/s2/favicons?domain=%@&sz=64", host]];
                 if (!ddgUrl && !gUrl) {
-                    commit_ready_thumb(tc, key, 0, 0, 0, NULL);
+                    commit_ready_thumb(tc, key, 0, 0, 0, 0, NULL);
                     return;
                 }
                 dispatch_group_enter(grp);
@@ -639,7 +641,7 @@ uint64_t switchblade_thumbs_resolve(
                                                                         error:nil];
                         [raw writeToFile:file atomically:YES];
                     }
-                    commit_ready_thumb(tc, key, 0, pw, ph, rgba);
+                    commit_ready_thumb(tc, key, 0, 0, pw, ph, rgba);
                     dispatch_group_leave(grp);
                 };
                 void (^fetchGoogleFallback)(void) = ^{
@@ -699,13 +701,14 @@ uint64_t switchblade_thumbs_resolve(
             @autoreleasepool {
                 if (atomic_load(&tc->shutdown)) return;
                 uint16_t out_w = 0, out_h = 0;
+                uint64_t fsig = thumb_file_sig(kind, (const uint8_t *)spec_copy.bytes, (size_t)spec_copy.length);
                 uint8_t *rgba = decode_thumb_straight_rgba(
                     kind,
                     (const uint8_t *)spec_copy.bytes,
                     (size_t)spec_copy.length,
                     pw, ph, rad_key, sc, &out_w, &out_h
                 );
-                commit_ready_thumb(tc, key, phash, out_w, out_h, rgba);
+                commit_ready_thumb(tc, key, phash, fsig, out_w, out_h, rgba);
             }
         });
     }

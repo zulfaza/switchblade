@@ -96,6 +96,7 @@ struct GlyphVOut {
     // How far right of and below the pixel grid the glyph sits, 0..1 pixels: zero for text at rest.
     float2 frac      [[flat]];
     float2 size      [[flat]];
+    float4 uv_rect   [[flat]];
 };
 
 
@@ -599,7 +600,8 @@ vertex GlyphVOut glyph_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
     device const GlyphInst *glyphs [[buffer(0)]],
-    constant FrameUniforms &u      [[buffer(1)]]
+    constant FrameUniforms &u      [[buffer(1)]],
+    constant float2 &proj_px       [[buffer(4)]]
 ) {
     device const GlyphInst &g = glyphs[iid];
     // Text at rest and every icon sit on whole pixels, where px0 is g.pos and frac and grow are
@@ -625,7 +627,10 @@ vertex GlyphVOut glyph_vs(
     }
     float2 px = px0 + cell;
     float2 pt = px / max(u.scale, 1e-4f);
-    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
+    // Project pixel-snapped glyph and icon quads against proj_px (the active target's pixel size
+    // across ordinary rounding mismatches, or viewport_pt * scale on capped/divergent axes) so
+    // nearest-sampled glyph texels stay 1:1 without dropping or duplicating rows or columns.
+    float2 ndc = to_ndc_pt(px, proj_px);
     GlyphVOut out;
     out.pos = float4(ndc, 0.0f, 1.0f);
     out.uv = uv0 + (o * uvs + (cell - o * sz) * (uvs / max(sz, float2(1.0f))));
@@ -635,6 +640,7 @@ vertex GlyphVOut glyph_vs(
     out.clip_ix = g.clip_ix;
     out.frac = frac;
     out.size = sz;
+    out.uv_rect = float4(uv0, uvs);
     return out;
 }
 
@@ -698,15 +704,20 @@ fragment float4 glyph_fs(
             coverage_scale *= saturate(edge * (64.0f / float(feather)));
         }
     }
+    // Keep every tap strictly inside the glyph's own [uv0, uv0 + uvs) texel rectangle so edge
+    // interpolation on non-1:1 drawables can never sample the uncleared atlas gutter.
     constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
-    float cov = atlas.sample(s, in.uv).r;
+    float2 texel = 1.0f / float2(atlas.get_width(), atlas.get_height());
+    float2 half_texel = 0.5f * texel;
+    float2 uv_min = in.uv_rect.xy + half_texel;
+    float2 uv_max = max(uv_min, in.uv_rect.xy + in.uv_rect.zw - half_texel);
+    float cov = 0.0f;
     if (sigma > 0.0f) {
         // Only advancing number reels enter this path. Sample Gaussian
         // coverage along the direction of travel, before the stationary
         // drum mask. Clamp every tap to the glyph's transparent atlas rim.
         constexpr sampler smoothAtlas(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-        float2 texel = 1.0f / float2(atlas.get_width(), atlas.get_height());
-        float2 base = in.uv - in.cell * texel;
+        float2 base = in.uv_rect.xy;
         float2 cell = in.cell - in.frac;
         float sum = 0.0f;
         // Dense, symmetric taps keep fast strokes continuous. Constant
@@ -715,7 +726,7 @@ fragment float4 glyph_fs(
             float z = 0.375f * float(k);
             float2 tap = cell + float2(0.0f, z * sigma);
             tap = clamp(tap, float2(0.5f), in.size - 0.5f);
-            sum += exp(-0.5f * z * z) * atlas.sample(smoothAtlas, base + tap * texel).r;
+            sum += exp(-0.5f * z * z) * atlas.sample(smoothAtlas, clamp(base + tap * texel, uv_min, uv_max)).r;
         }
         cov = sum * 0.14980486f;
     } else if (in.frac.x > 0.0f || in.frac.y > 0.0f) {
@@ -723,14 +734,20 @@ fragment float4 glyph_fs(
         // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
         // fraction of a pixel. A texel outside the glyph's own bitmap counts as empty, whatever
         // the atlas holds there.
-        float2 texel = 1.0f / float2(atlas.get_width(), atlas.get_height());
-        float2 here = step(in.cell, in.size);
+        float2 uv_step = in.uv_rect.zw / max(in.size, float2(1.0f));
+        float2 here = float2(in.cell < in.size);
         float2 back = step(float2(1.0f), in.cell);
-        float c00 = cov * here.x * here.y;
-        float c10 = atlas.sample(s, in.uv - float2(texel.x, 0.0f)).r * back.x * here.y;
-        float c01 = atlas.sample(s, in.uv - float2(0.0f, texel.y)).r * here.x * back.y;
-        float c11 = atlas.sample(s, in.uv - texel).r * back.x * back.y;
+        float c00 = (here.x * here.y > 0.0f)
+            ? atlas.sample(s, clamp(in.uv, uv_min, uv_max)).r : 0.0f;
+        float c10 = (in.frac.x > 0.0f && back.x * here.y > 0.0f)
+            ? atlas.sample(s, clamp(in.uv - float2(uv_step.x, 0.0f), uv_min, uv_max)).r : 0.0f;
+        float c01 = (in.frac.y > 0.0f && here.x * back.y > 0.0f)
+            ? atlas.sample(s, clamp(in.uv - float2(0.0f, uv_step.y), uv_min, uv_max)).r : 0.0f;
+        float c11 = (in.frac.x > 0.0f && in.frac.y > 0.0f && back.x * back.y > 0.0f)
+            ? atlas.sample(s, clamp(in.uv - uv_step, uv_min, uv_max)).r : 0.0f;
         cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+    } else {
+        cov = atlas.sample(s, clamp(in.uv, uv_min, uv_max)).r;
     }
     if (cov <= 0.002f) discard_fragment();
     // Unpremultiply the linear run colour to judge polarity, then apply polarity-aware coverage.

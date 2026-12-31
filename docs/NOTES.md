@@ -25,7 +25,7 @@ the next open of the window makes a note from it.
 ## Folder and limits
 
 The default folder is `~/.local/share/switchblade/notes`. Change it in Settings › General › Notes Folder,
-or with `switchblade ctl config set notes.folder <path>`. Switchblade does not move existing notes.
+or with `switchblade config set notes.folder <path>`. Switchblade does not move existing notes.
 A folder that you choose must exist: Switchblade does not make it again when its disk is not connected.
 
 - A note can hold 1 MB of text. The list and the search show the 2,000 newest notes, and a full folder
@@ -38,14 +38,14 @@ A folder that you choose must exist: Switchblade does not make it again when its
 Every command prints JSON. It works when Switchblade runs and when it does not, on each platform.
 
 ```sh
-switchblade ctl notes list [--limit N]
-switchblade ctl notes search "trail map"
-switchblade ctl notes read "Weekend trip"          # text, path and rev
-switchblade ctl notes create "Weekend trip" "# Packing"
-switchblade ctl notes append "Weekend trip" "- Tent"
-switchblade ctl notes write "Weekend trip" "New text" --rev 993182170451573443
-switchblade ctl notes rename "Weekend trip" "Summer trip"
-switchblade ctl notes trash "Summer trip" --confirm   # macOS
+switchblade notes list [--limit N]
+switchblade notes search "trail map"
+switchblade notes read "Weekend trip"          # text, path and rev
+switchblade notes create "Weekend trip" "# Packing"
+switchblade notes append "Weekend trip" "- Tent"
+switchblade notes write "Weekend trip" "New text" --rev 993182170451573443
+switchblade notes rename "Weekend trip" "Summer trip"
+switchblade notes trash "Summer trip" --confirm   # macOS
 ```
 
 - Give `write` the `rev` from `read`. Then a note that changed after the read is not replaced

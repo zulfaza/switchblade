@@ -38,6 +38,13 @@ test "app_path_is_protected_for_uninstall blocks /System, /usr, non-apps, and Sw
     assert app_path_is_protected_for_uninstall("/Applications/Switchblade.app", "Switchblade")
     assert app_path_is_protected_for_uninstall("/usr/local/bin/tool", "tool")
     assert app_path_is_protected_for_uninstall("", "Empty")
+    assert !app_path_is_protected_for_uninstall("/Applications/Xcode.app", "Xcode")
+    assert app_path_is_protected_for_uninstall("/Applications/Xcode.app/Contents/Applications/DeviceHub.app", "DeviceHub")
+    assert app_path_is_protected_for_uninstall("/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app", "Simulator")
+    assert app_path_is_protected_for_uninstall("/Users/demo/Applications/Xcode-beta.app/Contents/Applications/Instruments.app", "Instruments")
+    assert !app_path_is_protected_for_uninstall("/Applications/foo.apple/Bar.app", "Bar")
+    assert app_path_is_protected_for_uninstall("/Applications/foo.apple", "foo")
+    assert app_path_is_protected_for_uninstall("/Applications/.app", "Dot")
 }
 
 test "uninstall matches tickets, preserves sizes and selects only reviewed indices" {
@@ -95,6 +102,27 @@ test "uninstall done distinguishes app removal, failed cask and data-only Trash"
     if uninstall_parse_done_tsv("UNINSTALL_DONE_V2\t2\nDONE\t0\t1\t0\t1\t0\tHomebrew failed\n", 2) is .Some(d) {
         assert d.app_removed && !d.brewed && !uninstall_result_message(d).contains("moved to Trash")
     } else { assert false }
+    if uninstall_parse_done_tsv("UNINSTALL_DONE_V2\t3\nDONE\t1\t0\t36000000\t1\t0\t\t1\n", 3) is .Some(d) {
+        assert d.trashed_partial && uninstall_result_message(d) == "1 moved to Trash · 36.0 MB+"
+    } else { assert false }
+}
+
+test "uninstall marks truncated item sizes as incomplete and rejects invalid partial flags" {
+    let raw = "UNINSTALL_SCAN_V2\t5\nMETA\tcom.example.big\t0\t-\t0\t0\nITEM\tApplication\t36000000\t/Applications/Big.app\t0\t1\nITEM\tCaches\t4000000\t~/Library/Caches/com.example.big\t0\t0\n"
+    let st = UninstallState { status: UninstallStatus.Scanning, ticket: 5 }
+    assert UninstallState.accept_scan(mut st, raw)
+    assert st.status is UninstallStatus.Ready && st.items.len() == 2
+    assert st.items[0].size_partial && !st.items[1].size_partial
+    assert uninstall_row_size(st, 0, st.items[0]) == "36.0 MB+"
+    assert uninstall_row_size(st, 1, st.items[1]) == "4.0 MB"
+    assert uninstall_summary(st) == "≥ 40.0 MB"
+    assert uninstall_has_detail(st) && uninstall_detail(st).contains("incomplete")
+    UninstallState.toggle_at(mut st, 0)
+    assert uninstall_summary(st) == "≈ 4.0 MB"
+
+    let bad = UninstallState { status: UninstallStatus.Scanning, ticket: 6 }
+    assert UninstallState.accept_scan(mut bad, "UNINSTALL_SCAN_V2\t6\nMETA\tcom.example.big\t0\t-\t0\t0\nITEM\tApplication\t100\t/Applications/Big.app\t0\t2\n")
+    assert bad.status is UninstallStatus.Failed
 }
 
 test "parse_app_lifecycle_query recognizes uninstall and delete prefixes" {

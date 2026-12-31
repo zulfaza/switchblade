@@ -1,0 +1,242 @@
+/// Regression tests for Ask AI session steering, model badge, queued permissions, and post-stop tools.
+namespace switchblade
+
+priv const CST_ALPHA: str = "{\"providerID\":\"acme\",\"id\":\"alpha-1\",\"name\":\"Alpha One\",\"type\":\"chat\"}"
+priv const CST_BETA: str = "{\"providerID\":\"acme\",\"id\":\"beta-2\",\"name\":\"Beta Two\",\"type\":\"chat\"}"
+
+priv fn cst_launcher() -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.home = ""
+    st.visible = true
+    st.live.http.oc = tr_test_oc_state("http://127.0.0.1:49999", "")
+    st.live.http.oc.sse_wanted = true
+    st
+}
+
+/// Answer every simulated HTTP request from `from` onward; returns the new count.
+priv fn cst_serve(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    from: u64,
+    now_ns: u64,
+    sessions_json: str,
+) -> u64 needs { AppServices, HttpSimControl, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let at = from
+    loop {
+        let reqs = HttpSimControl.requests()
+        if at >= reqs.len() { return at }
+        let r = reqs[at].clone()
+        let ev = if r.url.contains("/api/event") {
+            HttpEvent { kind: HttpEventKind.Headers, status: 200, req_id: r.req_id, meta: "content-type=text/event-stream\n" }
+        } else if r.url.contains("/api/model/default") {
+            sim_http_resp(r.req_id, 200, "{\"data\":$CST_BETA}", 0)
+        } else if r.url.contains("/api/model") {
+            sim_http_resp(r.req_id, 200, "{\"data\":[$CST_ALPHA,$CST_BETA]}", 0)
+        } else if r.url.contains("/api/info") {
+            sim_http_resp(r.req_id, 200, "{\"version\":\"2.6.7\",\"pid\":42}", 0)
+        } else if r.url.contains("/api/session?") {
+            sim_http_resp(r.req_id, 200, sessions_json, 0)
+        } else if r.method == "POST" && r.url.ends_with("/api/session") {
+            sim_http_resp(r.req_id, 200, "{\"data\":{\"id\":\"ses_srv_${r.req_id}\"}}", 0)
+        } else {
+            sim_http_resp(r.req_id, 200, "{\"data\":{}}", 0)
+        }
+        HttpSimControl.push_event(ev, false)
+        app_http_on_ready(mut st, mut vs, host, now_ns)
+        at += 1
+    }
+}
+
+priv fn cst_default_sessions() -> str {
+    "{\"data\":[{\"id\":\"ses_work\",\"title\":\"Fix the shader\",\"model\":{\"providerID\":\"acme\",\"id\":\"alpha-1\"},\"time\":{\"created\":1,\"updated\":2},\"location\":{\"directory\":\"/work/app\"}},{\"id\":\"ses_plain\",\"title\":\"Plain task\",\"time\":{\"created\":1,\"updated\":1},\"location\":{\"directory\":\"/work/app\"}}]}"
+}
+
+/// Deliver one SSE JSON payload on the latest open `/api/event` stream.
+priv fn cst_sse(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    json: str,
+    now_ns: u64,
+) needs { AppServices, HttpSimControl, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let id: u64 = 0
+    for r in HttpSimControl.requests() {
+        if r.url.contains("/api/event") { id = r.req_id }
+    }
+    let body = std.bytes.Bytes.with_capacity(json.len() + 8)
+    body.push_str("data: $json\n\n")
+    HttpSimControl.push_event(HttpEvent { kind: HttpEventKind.Chunk, status: 200, req_id: id, meta: "", body }, false)
+    app_http_on_ready(mut st, mut vs, host, now_ns)
+}
+
+test "steering shows the session's own model in the badge and picker (#1218)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = cst_launcher()
+        let sj = cst_default_sessions()
+        app_oc_refresh_sessions(mut st, host, 1_000)
+        let seen = cst_serve(mut st, mut vs, host, 0, 2_000, sj)
+        app_adopt_oc_session(mut st, mut vs, host, "ses_work", "Fix the shader", "app", 0, 3_000)
+        app_oc_probe(mut st, host, 4_000, true)
+        seen = cst_serve(mut st, mut vs, host, seen, 5_000, sj)
+
+        let (badge, _) = oc_model_badge(st.chat.server, ChatState.active_model(st.chat))
+        assert badge == "Alpha One"
+        app_chat_picker_open(mut st)
+        assert st.chat.picker.items[st.chat.picker.sel].title == "Alpha One"
+
+        // A session without a model field still falls back to the server default.
+        app_adopt_oc_session(mut st, mut vs, host, "ses_plain", "Plain task", "app", 0, 6_000)
+        let (plain_badge, _) = oc_model_badge(st.chat.server, ChatState.active_model(st.chat))
+        assert plain_badge == "Beta Two"
+
+        // Adopting before the session list arrives still picks up the model from the snapshot.
+        let st2 = cst_launcher()
+        let vs2 = LauncherViewState.new()
+        app_adopt_oc_session(mut st2, mut vs2, host, "ses_work", "Fix the shader", "app", 0, 7_000)
+        assert st2.chat.model is .None
+        app_oc_refresh_sessions(mut st2, host, 8_000)
+        let _ = cst_serve(mut st2, mut vs2, host, seen, 9_000, sj)
+        assert st2.chat.model == .Some("acme/alpha-1")
+    } }
+}
+
+test "dismissing the Steering chip via Backspace or click keeps server state and badge (#1219)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for via_click in [false, true] {
+            let st = test_launcher(ViewMode.Chat, false)
+            let vs = LauncherViewState.new()
+            st.visible = true
+            st.overrides.ai_model = "acme/alpha-1"
+            st.chat.configured_model = "acme/alpha-1"
+            st.chat.server.conn = OcConnState.Connected
+            st.chat.server.models_loaded = true
+            st.chat.server.default_model = "acme/alpha-1"
+            st.chat.server.default_model_name = "Alpha One"
+            ChatState.adopt(mut st.chat, "ses_steer_1", "Fix shader", "repo")
+            st.chat.gen_read_failed = true
+            st.chat.model = .Some("acme/other-9")
+            if via_click {
+                let dr = chat_chip_dismiss_rect(st.chat)
+                assert dr.w > 0.0
+                app_handle_mouse_down(mut st, mut vs, host, dr.x + 4.0, dr.y + 4.0, 0, 1_000)
+            } else {
+                app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0u32, 1_000)
+            }
+            assert !ChatState.is_adopted(st.chat)
+            assert st.chat.server.conn is OcConnState.Connected
+            assert st.chat.gen_read_failed
+            assert st.chat.configured_model == "acme/alpha-1"
+            assert st.chat.model is .None
+            let (after, _) = oc_model_badge(st.chat.server, ChatState.active_model(st.chat))
+            assert after == "Alpha One"
+        }
+    }
+}
+
+test "approving one pending permission keeps another waiting request visible (#1220)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = cst_launcher()
+        let sj = cst_default_sessions()
+        app_oc_refresh_sessions(mut st, host, 1_000)
+        let seen = cst_serve(mut st, mut vs, host, 0, 2_000, sj)
+        app_adopt_oc_session(mut st, mut vs, host, "ses_work", "Fix the shader", "app", 0, 3_000)
+        app_chat_submit(mut st, host, "Run the build and the tests", 4_000)
+        seen = cst_serve(mut st, mut vs, host, seen, 5_000, sj)
+
+        cst_sse(mut st, mut vs, host, "{\"type\":\"permission.asked\",\"data\":{\"sessionID\":\"ses_work\",\"id\":\"per_build\",\"action\":\"edit\"}}", 6_000)
+        cst_sse(mut st, mut vs, host, "{\"type\":\"permission.asked\",\"data\":{\"sessionID\":\"ses_work\",\"id\":\"per_tests\",\"action\":\"bash\"}}", 6_100)
+        assert ChatState.needs_permission(st.chat)
+        assert st.chat.pending_perm_id == "per_tests"
+
+        // Approve the active request (per_tests); per_build must remain pending and offered.
+        app_exec_chat_action(mut st, host, RowActionKind.OcApprovePermission, 7_000)
+        let reqs1 = HttpSimControl.requests()
+        assert reqs1.len() > seen && reqs1[reqs1.len() - 1].url.contains("/permission/per_tests/reply")
+        seen = cst_serve(mut st, mut vs, host, seen, 8_000, sj)
+        cst_sse(mut st, mut vs, host, "{\"type\":\"permission.replied\",\"data\":{\"sessionID\":\"ses_work\",\"requestID\":\"per_tests\",\"reply\":\"once\"}}", 8_100)
+
+        assert ChatState.needs_permission(st.chat)
+        assert st.chat.pending_perm_id == "per_build"
+        assert st.chat.pending_perm_action == "edit"
+        assert build_chat_actions(st.chat).any(|a: RowAction| -> bool { a.kind == RowActionKind.OcApprovePermission })
+        assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == .Some(OcStatus.Permission)
+        assert oc_sessions_perm_id_for(st.live.oc_sessions, "ses_work") == "per_build"
+
+        // Approving the remaining request transitions both Chat and the session row to Busy.
+        app_exec_chat_action(mut st, host, RowActionKind.OcApprovePermission, 9_000)
+        let reqs2 = HttpSimControl.requests()
+        assert reqs2.len() > seen && reqs2[reqs2.len() - 1].url.contains("/permission/per_build/reply")
+        let _ = cst_serve(mut st, mut vs, host, seen, 9_500, sj)
+        cst_sse(mut st, mut vs, host, "{\"type\":\"permission.replied\",\"data\":{\"sessionID\":\"ses_work\",\"requestID\":\"per_build\",\"reply\":\"once\"}}", 9_600)
+
+        assert !ChatState.needs_permission(st.chat)
+        assert st.chat.pending_perm_id == ""
+        assert !build_chat_actions(st.chat).any(|a: RowAction| -> bool { a.kind == RowActionKind.OcApprovePermission })
+        assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == .Some(OcStatus.Busy)
+    } }
+}
+
+test "external permission.replied for a queued request leaves the active request open (#1220)" {
+    let st = ChatState.new(1)
+    ChatState.adopt(mut st, "ses_ext", "Task", "app")
+    let _ = ChatState.begin_turn(mut st, "go", 1_000)
+    let dec = OcSseDecoder {}
+    oc_sse_begin_turn(mut dec, "ses_ext", false)
+    let _ = ChatState.apply_batch(mut st, oc_decode_sse_json(mut dec, "{\"type\":\"permission.asked\",\"data\":{\"sessionID\":\"ses_ext\",\"id\":\"per_one\",\"action\":\"edit\"}}"), 1_100)
+    let _ = ChatState.apply_batch(mut st, oc_decode_sse_json(mut dec, "{\"type\":\"permission.asked\",\"data\":{\"sessionID\":\"ses_ext\",\"id\":\"per_two\",\"action\":\"bash\"}}"), 1_200)
+    let _ = ChatState.apply_batch(mut st, oc_decode_sse_json(mut dec, "{\"type\":\"permission.replied\",\"data\":{\"sessionID\":\"ses_ext\",\"requestID\":\"per_one\",\"reply\":\"once\"}}"), 1_300)
+    assert ChatState.needs_permission(st) && st.pending_perm_id == "per_two" && st.adopted_status == OcStatus.Permission
+    let _ = ChatState.apply_batch(mut st, oc_decode_sse_json(mut dec, "{\"type\":\"permission.replied\",\"data\":{\"sessionID\":\"ses_ext\",\"requestID\":\"per_two\",\"reply\":\"reject\"}}"), 1_400)
+    assert !ChatState.needs_permission(st) && st.pending_perm_id == "" && st.adopted_status == OcStatus.Busy
+}
+
+test "tools of the next turn are listed after a finished, stopped, or steered answer (#1221)" {
+    for how in ["finished", "stopped", "steered"] {
+        provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = cst_launcher()
+            let sj = cst_default_sessions()
+            if how == "steered" {
+                app_adopt_oc_session(mut st, mut vs, host, "ses_work", "Fix the shader", "app", 0, 500)
+            } else {
+                app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+            }
+            app_chat_submit(mut st, host, "Explain the build", 1_000)
+            let seen = cst_serve(mut st, mut vs, host, 0, 2_000, sj)
+            let sid = "\"sessionID\":\"${ChatState.session_id(st.chat)}\""
+            cst_sse(mut st, mut vs, host, "{\"type\":\"session.text.delta\",\"data\":{$sid,\"assistantMessageID\":\"msg_1\",\"ordinal\":0,\"delta\":\"The build\"}}", 3_000)
+            if how == "stopped" { app_chat_stop(mut st, host, 4_000) }
+            if how == "finished" { cst_sse(mut st, mut vs, host, "{\"type\":\"session.idle\",\"data\":{$sid}}", 4_000) }
+
+            app_chat_submit(mut st, host, "Which files does it read?", 5_000)
+            let _ = cst_serve(mut st, mut vs, host, seen, 6_000, sj)
+
+            // Late tool events from the retired msg_1 (and untagged ones while awaiting a fresh turn) stay excluded.
+            cst_sse(mut st, mut vs, host, "{\"type\":\"session.tool.input.started\",\"data\":{$sid,\"assistantMessageID\":\"msg_1\",\"id\":\"call_old\",\"name\":\"bash\"}}", 6_100)
+            if how != "finished" {
+                cst_sse(mut st, mut vs, host, "{\"type\":\"session.tool.input.started\",\"data\":{$sid,\"id\":\"call_untagged\",\"name\":\"bash\"}}", 6_200)
+            }
+            assert ChatState.tool_summary(st.chat) == ""
+
+            for (id, name) in [("call_1", "glob"), ("call_2", "read")] {
+                cst_sse(mut st, mut vs, host, "{\"type\":\"session.tool.input.started\",\"data\":{$sid,\"assistantMessageID\":\"msg_2\",\"id\":\"$id\",\"name\":\"$name\"}}", 7_000)
+                cst_sse(mut st, mut vs, host, "{\"type\":\"session.tool.success\",\"data\":{$sid,\"assistantMessageID\":\"msg_2\",\"id\":\"$id\"}}", 7_100)
+            }
+            // A late completion from msg_1 arriving after msg_2 started is still ignored.
+            cst_sse(mut st, mut vs, host, "{\"type\":\"session.tool.success\",\"data\":{$sid,\"assistantMessageID\":\"msg_1\",\"id\":\"call_old\"}}", 7_200)
+            cst_sse(mut st, mut vs, host, "{\"type\":\"session.text.delta\",\"data\":{$sid,\"assistantMessageID\":\"msg_3\",\"ordinal\":0,\"delta\":\"Two files\"}}", 8_000)
+            cst_sse(mut st, mut vs, host, "{\"type\":\"session.idle\",\"data\":{$sid}}", 8_500)
+
+            assert ChatState.last_assistant_text(st.chat) == "Two files"
+            assert ChatState.tool_summary(st.chat) == "1 Find, 1 Read"
+            assert st.chat.phase == ChatPhase.Complete
+        } }
+    }
+}

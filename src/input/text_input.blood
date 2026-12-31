@@ -4,6 +4,12 @@ priv fn ti_is_word_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_' || b >= 128
 }
 
+priv fn ti_is_word_at(s: str, pos: u64) -> bool {
+    let b = s.byte(pos)
+    if b < 128 { return std.text.is_ascii_alnum(b) || b == '_' }
+    std.text.is_alphanumeric(std.text.decode_char(s, pos).c)
+}
+
 priv fn ti_clamp(s: str, pos: u64) -> u64 {
     let p = if pos > s.len() { s.len() } else { pos }
     while p > 0 && p < s.len() && (s.byte(p) & 192) == 128 { p = p - 1 }
@@ -13,30 +19,34 @@ priv fn ti_clamp(s: str, pos: u64) -> u64 {
 priv fn ti_prev_char(s: str, pos: u64) -> u64 {
     let p = ti_clamp(s, pos)
     if p == 0 { return 0 }
-    p = p - 1
-    while p > 0 && (s.byte(p) & 192) == 128 { p = p - 1 }
-    p
+    std.text.prev_grapheme(s, p)
 }
 
 priv fn ti_next_char(s: str, pos: u64) -> u64 {
     let p = ti_clamp(s, pos)
     if p >= s.len() { return s.len() }
-    p = p + 1
-    while p < s.len() && (s.byte(p) & 192) == 128 { p = p + 1 }
-    p
+    std.text.next_grapheme(s, p)
 }
 
 priv fn ti_prev_word(s: str, pos: u64) -> u64 {
     let p = ti_clamp(s, pos)
-    while p > 0 && !ti_is_word_byte(s.byte(ti_prev_char(s, p))) { p = ti_prev_char(s, p) }
-    while p > 0 && ti_is_word_byte(s.byte(ti_prev_char(s, p))) { p = ti_prev_char(s, p) }
+    while p > 0 {
+        let prev = ti_prev_char(s, p)
+        if ti_is_word_at(s, prev) { break }
+        p = prev
+    }
+    while p > 0 {
+        let prev = ti_prev_char(s, p)
+        if !ti_is_word_at(s, prev) { break }
+        p = prev
+    }
     p
 }
 
 priv fn ti_next_word(s: str, pos: u64) -> u64 {
     let p = ti_clamp(s, pos)
-    while p < s.len() && !ti_is_word_byte(s.byte(p)) { p = ti_next_char(s, p) }
-    while p < s.len() && ti_is_word_byte(s.byte(p)) { p = ti_next_char(s, p) }
+    while p < s.len() && !ti_is_word_at(s, p) { p = ti_next_char(s, p) }
+    while p < s.len() && ti_is_word_at(s, p) { p = ti_next_char(s, p) }
     p
 }
 
@@ -121,6 +131,64 @@ priv fn ti_edit_result(s: str, move edit: (str, u64, u64)) -> TiKeyResult {
     if ns == s { .Handled } else { .Edited { text: ns, caret: nc, anchor: na } }
 }
 
+/// True when `mods` requests a line-edge jump or delete (Command on macOS/Linux, never Windows Ctrl).
+@budget(max_heap_allocs: 0)
+priv fn ti_mod_by_line(mods: KeyMods, win: bool) -> bool { mods.cmd && !win }
+
+/// True when `mods` requests a word-level arrow jump (Ctrl on Windows, Alt on macOS/Linux).
+@budget(max_heap_allocs: 0)
+priv fn ti_mod_by_word(mods: KeyMods, win: bool) -> bool { (mods.cmd && win) || (mods.alt && !win) }
+
+/// Apply Backspace to `(s, cursor, anchor)`, deleting back to `line_start` for line-level delete.
+priv fn ti_backspace_at(s: str, cursor: u64, anchor: u64, line_start: u64, mods: KeyMods, win: bool) -> (str, u64, u64) {
+    let c = ti_clamp(s, cursor)
+    let a = ti_clamp(s, anchor)
+    if ti_has_sel(s, c, a) {
+        ti_replace_sel(s, c, a, "")
+    } else if ti_mod_by_line(mods, win) {
+        ti_delete_range(s, line_start, c)
+    } else if (mods.cmd && win) || mods.alt || (mods.ctrl && !win) {
+        ti_delete_range(s, ti_prev_word(s, c), c)
+    } else {
+        ti_delete_range(s, ti_prev_char(s, c), c)
+    }
+}
+
+/// Apply forward Delete to `(s, cursor, anchor)`.
+priv fn ti_delete_forward_at(s: str, cursor: u64, anchor: u64, mods: KeyMods, win: bool) -> (str, u64, u64) {
+    let c = ti_clamp(s, cursor)
+    let a = ti_clamp(s, anchor)
+    let del_word = if win { mods.cmd && !mods.alt && !mods.ctrl } else { mods.alt }
+    if ti_has_sel(s, c, a) {
+        ti_replace_sel(s, c, a, "")
+    } else if del_word {
+        ti_delete_range(s, c, ti_next_word(s, c))
+    } else {
+        ti_delete_range(s, c, ti_next_char(s, c))
+    }
+}
+
+/// Apply Left/Right movement, bounding line-level jumps to `[line_start, line_end]`.
+priv fn ti_move_horiz(s: str, cursor: u64, anchor: u64, line_start: u64, line_end: u64, right: bool, mods: KeyMods, win: bool) -> (u64, u64) {
+    let c = ti_clamp(s, cursor)
+    let a = ti_clamp(s, anchor)
+    if win && mods.alt && !mods.cmd { return (c, a) }
+    let (lo, hi) = ti_sel_range(s, c, a)
+    let plain = !mods.shift && hi > lo && !mods.cmd && !mods.alt
+    let target: u64 = if plain {
+        if right { hi } else { lo }
+    } else if ti_mod_by_line(mods, win) {
+        if right { line_end } else { line_start }
+    } else if ti_mod_by_word(mods, win) {
+        if right { ti_next_word(s, c) } else { ti_prev_word(s, c) }
+    } else if right {
+        ti_next_char(s, c)
+    } else {
+        ti_prev_char(s, c)
+    }
+    ti_move(s, c, a, target, mods.shift)
+}
+
 /// Shared single-line key handling for embedded text fields (arrows, word/line jumps, Home/End,
 /// Shift-selection, ⌘A, Backspace/Delete with word/line modifiers, Emacs Ctrl chords, and ⌘C/⌘X/⌘V).
 /// Empty-field Backspace returns `Ignored` so callers with an empty-draft action can handle it.
@@ -148,22 +216,8 @@ priv fn ti_field_key(
     if key == KEY_LEFT || key == KEY_RIGHT {
         if win && mods.alt && !mods.cmd { return .Ignored }
         if n == 0 { return .Handled }
-        let (lo, hi) = ti_sel_range(s, c, a)
-        let plain = !mods.shift && has_sel && !mods.cmd && !mods.alt
-        let by_line = mods.cmd && !win
-        let by_word = (mods.cmd && win) || (mods.alt && !win)
-        let target: u64 = if key == KEY_LEFT {
-            if plain { lo }
-            else if by_line { 0 }
-            else if by_word { ti_prev_word(s, c) }
-            else { ti_prev_char(s, c) }
-        } else {
-            if plain { hi }
-            else if by_line { n }
-            else if by_word { ti_next_word(s, c) }
-            else { ti_next_char(s, c) }
-        }
-        return ti_move_result(s, c, a, target, mods.shift)
+        let (nc, na) = ti_move_horiz(s, c, a, 0, n, key == KEY_RIGHT, mods, win)
+        return if nc == c && na == a { .Handled } else { .Moved { caret: nc, anchor: na } }
     }
     if word_ctrl && (key == 'a' || key == 'e' || key == 'b' || key == 'f') {
         if n == 0 { return .Handled }
@@ -179,16 +233,7 @@ priv fn ti_field_key(
     }
     if key == KEY_BACKSPACE {
         if n == 0 { return .Ignored }
-        let edit = if has_sel {
-            ti_replace_sel(s, c, a, "")
-        } else if mods.cmd && !win {
-            ti_delete_range(s, 0, c)
-        } else if (mods.cmd && win) || mods.alt || (mods.ctrl && !win) {
-            ti_delete_range(s, ti_prev_word(s, c), c)
-        } else {
-            ti_delete_range(s, ti_prev_char(s, c), c)
-        }
-        return ti_edit_result(s, edit)
+        return ti_edit_result(s, ti_backspace_at(s, c, a, 0, mods, win))
     }
     if word_ctrl && (key == 'w' || key == 'u' || key == 'h') {
         if n == 0 { return .Handled }
@@ -205,15 +250,7 @@ priv fn ti_field_key(
     }
     if key == KEY_DELETE || (word_ctrl && key == 'd') {
         if n == 0 { return .Handled }
-        let del_word = if win { mods.cmd && !mods.alt && !mods.ctrl } else { mods.alt }
-        let edit = if has_sel {
-            ti_replace_sel(s, c, a, "")
-        } else if del_word {
-            ti_delete_range(s, c, ti_next_word(s, c))
-        } else {
-            ti_delete_range(s, c, ti_next_char(s, c))
-        }
-        return ti_edit_result(s, edit)
+        return ti_edit_result(s, ti_delete_forward_at(s, c, a, mods, win))
     }
     if mods.only_cmd() && key == 'v' {
         let pasted = std.text.trim(host_read_paste_line(host))
@@ -225,7 +262,10 @@ priv fn ti_field_key(
     if mods.only_cmd() && (key == 'c' || key == 'x') {
         if !has_sel { return .Handled }
         let picked = ti_selected_text(s, c, a)
-        if picked.len() > 0 { host_write_clipboard(host, picked) }
+        if picked.len() > 0 && !host_write_clipboard(host, picked) {
+            app_set_toast(mut st, "Couldn’t copy to clipboard", now_ns)
+            return .Handled
+        }
         if key == 'x' {
             let (ns, nc, na) = ti_replace_sel(s, c, a, "")
             app_set_toast(mut st, "Cut", now_ns)
@@ -406,6 +446,7 @@ priv fn app_commit_query_edit(
     host: HostHandle,
     move edit: (str, u64, u64),
 ) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if st.mode is ViewMode.Scratchpad && st.live.scratchpad.read_failed { return () }
     let (ns, nc, na) = edit
     if st.mode is ViewMode.Translate && ns != st.query {
         if st.live.translator.undo.len() >= 64 { let _ = (try st.live.translator.undo.remove(0)).ok() }
@@ -453,7 +494,7 @@ priv fn app_try_query_edit_key(
             false
         } else if st.mode is ViewMode.Emoji || (st.mode is ViewMode.Gif && st.live.gif.request is .None && st.live.gif.hits.len() > 0) || (st.mode is ViewMode.Plugin && plugin_is_grid(st.live.plugin)) || (screenshots_is_grid(st) && st.rows.len() > 0) {
             (mods.alt && !win) || mods.shift || mods.cmd
-        } else if !win && st.mode is ViewMode.Audio && mods.cmd && !mods.shift {
+        } else if st.mode is ViewMode.Audio && mods.cmd && !mods.shift {
             false
         } else {
             true
@@ -478,6 +519,7 @@ priv fn app_try_query_edit_key(
     }
 
     if word_ctrl && n > 0 && (key == 'a' || key == 'e' || key == 'b' || key == 'f') {
+        if st.mode is ViewMode.Emoji && !mods.shift && (key == 'b' || key == 'f') { return false }
         let target: u64 = if key == 'a' { 0 }
             else if key == 'e' { n }
             else if key == 'b' { ti_prev_char(st.query, st.input.query_cursor) }
@@ -528,8 +570,11 @@ priv fn app_try_query_edit_key(
 
     if mods.only_cmd() && has_sel && (key == 'x' || key == 'c') {
         let picked = ti_selected_text(st.query, st.input.query_cursor, st.input.query_anchor)
-        if picked.len() > 0 { host_write_clipboard(host, picked) }
-        if key == 'x' {
+        if picked.len() > 0 && !host_write_clipboard(host, picked) {
+            app_set_toast(mut st, "Couldn’t copy to clipboard", now_ns)
+            return true
+        }
+        if key == 'x' && !(st.mode is ViewMode.Scratchpad && st.live.scratchpad.read_failed) {
             app_commit_query_edit(mut st, mut vs, host, ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, ""))
             app_set_toast(mut st, "Cut", now_ns)
         } else {
@@ -583,7 +628,8 @@ priv fn app_text_fields(st: LauncherState, vs: LauncherViewState) -> Vec<TextFie
     }
     if st.overlay.actions.recording() { return out }
     if st.overlay.actions.open {
-        push_text_field(mut out, actions_search_rect(st.overlay.actions), "Filter actions")
+        let (pw, ph) = app_panel_size(st)
+        push_text_field(mut out, actions_search_rect_in(st.overlay.actions, pw, ph), "Filter actions")
         return out
     }
     if template_form_open(st) {
@@ -646,6 +692,7 @@ priv fn app_text_fields(st: LauncherState, vs: LauncherViewState) -> Vec<TextFie
                 push_text_field(mut out, ql_editor_field_rect(QuicklinkField.Keyword), "Keyword")
                 push_text_field(mut out, ql_editor_field_rect(QuicklinkField.Name), "Name")
                 push_text_field(mut out, ql_editor_field_rect(QuicklinkField.Url), "Link")
+                push_text_field(mut out, ql_editor_field_rect(QuicklinkField.Label), "Action Label")
             } else {
                 push_opt_text_field(mut out, vs.mode_search, "Search")
             }

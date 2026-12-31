@@ -279,6 +279,20 @@ test "glass config tsv round-trips built-ins and custom slots and detects light 
     assert glass_theme(GlassConfig { preset: GlassPreset.Custom1 }) == Theme.Dark
 }
 
+test "glass config tsv rejects NaN and Inf and clamps out-of-range floats" {
+    let def = GlassConfig {}
+    let bad = GlassConfig.decode_tsv("preset\t4\nfill_alpha\tNaN\nbackdrop_frost\tinf\nnative_tint\t-inf\nglass_opacity\t-0.5\nrim_alpha\t1e300\nedge_band_px\t999\n")
+    assert bad.fill_alpha == def.fill_alpha
+    assert bad.backdrop_frost == def.backdrop_frost
+    assert bad.native_tint == def.native_tint
+    assert bad.glass_opacity == 0.0
+    assert bad.rim_alpha == 1.0
+    assert bad.edge_band_px == 28.0
+    let low_band = GlassConfig.decode_tsv("preset\t4\nedge_band_px\t-4\n")
+    assert low_band.edge_band_px == 2.0
+    assert GlassConfig.encode_tsv(bad).len() > 0
+}
+
 test "a saved built-in glass loads this build's preset values, and a Custom glass keeps its own" {
     let stale = GlassConfig.encode_tsv(GlassConfig { preset: GlassPreset.Dusk, edge_glow: 0.02, rim_focus: 0.3, pill_fill: 0.015 })
     let fresh = glass_refresh_builtin(GlassConfig.decode_tsv(stale), Theme.Dark)
@@ -385,6 +399,55 @@ test "the Glass Studio preset grid lists every built-in with the ID and the Dark
             let found = std.text.find_sub_in(tables, at, tables.len(), row) ?? 0
             assert found > at
             at = found
+        }
+    }
+}
+
+priv fn gt_reloaded_preset(home: str, st: LauncherState) -> GlassPreset needs { std.sys.Fs } {
+    let slots = st.panel.glass_slots.clone()
+    load_glass_config(home, 0, mut slots, false).preset
+}
+
+test "glass preset picked via Settings, Knobs, Cmd-bracket, Cmd-arrow, or footer pill persists across relaunch" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-glass-step-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.platform = Platform.MacOS
+
+            app_settings_step_glass(mut st, host, true)
+            assert gt_reloaded_preset(home, st) == st.panel.glass.preset
+
+            app_apply_glass_preset(mut st, host, GlassConfig.for_preset_in(GlassPreset.Mist, Theme.Dark))
+            assert gt_reloaded_preset(home, st) == GlassPreset.Mist
+
+            app_handle_key(mut st, mut vs, host, ']', MOD_CMD, 100)
+            assert st.panel.glass.preset != GlassPreset.Mist
+            assert gt_reloaded_preset(home, st) == st.panel.glass.preset
+
+            let after_right = st.panel.glass.preset
+            app_handle_key(mut st, mut vs, host, '[', MOD_CMD, 120)
+            assert st.panel.glass.preset != after_right
+            assert gt_reloaded_preset(home, st) == st.panel.glass.preset
+
+            let after_left = st.panel.glass.preset
+            app_handle_key(mut st, mut vs, host, KEY_RIGHT, MOD_CMD, 140)
+            assert st.panel.glass.preset != after_left
+            assert gt_reloaded_preset(home, st) == st.panel.glass.preset
+
+            let before_pill = st.panel.glass.preset
+            st.panel.knobs_open = true
+            let r = footer_glass_pill_rect()
+            app_handle_mouse_down(mut st, mut vs, host, r.x + r.w * 0.75, r.y + r.h * 0.5, 0, 200)
+            assert st.panel.glass.preset != before_pill
+            assert gt_reloaded_preset(home, st) == st.panel.glass.preset
         }
     }
 }

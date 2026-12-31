@@ -1,6 +1,7 @@
 // System commands: caffeinate-style Keep Awake, Finder hidden files, default input mute, disk eject,
 // Notification Center dismissal, and screen lock. Every mutation is a no-op in headless runs and on failure.
 #include "desktop_internal.h"
+#include "notify_dismiss_mac.h"
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <CoreAudio/CoreAudio.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -310,8 +311,18 @@ static uint64_t system_eject_all_disks(void) {
     NSArray<NSURL *> *targets = [victims copy];
     dispatch_async(system_eject_queue(), ^{
         @autoreleasepool {
+            int32_t failed = 0;
             for (NSURL *url in targets) {
-                [[NSWorkspace sharedWorkspace] unmountAndEjectDeviceAtURL:url error:NULL];
+                NSError *err = nil;
+                if (![[NSWorkspace sharedWorkspace] unmountAndEjectDeviceAtURL:url error:&err]) {
+                    if (failed < INT32_MAX) failed++;
+                }
+            }
+            if (failed > 0) {
+                uint64_t live = switchblade_desktop_live_host(0uLL);
+                if (live != 0uLL) {
+                    (void)blood_ui_post_event(live, SWITCHBLADE_EV_MENU, 0u, SWITCHBLADE_MENU_EJECT_FAILED, failed);
+                }
             }
         }
     });
@@ -328,16 +339,10 @@ static void system_ax_dismiss_node(AXUIElementRef el, uint64_t *dismissed, uint6
     bool acted = false;
     CFArrayRef actions = NULL;
     if (AXUIElementCopyActionNames(el, &actions) == kAXErrorSuccess && actions) {
-        CFStringRef clear = NULL;
-        CFStringRef close = NULL;
-        CFIndex n = CFArrayGetCount(actions);
-        for (CFIndex i = 0; i < n; i++) {
-            CFStringRef a = (CFStringRef)CFArrayGetValueAtIndex(actions, i);
-            if (!a || CFGetTypeID(a) != CFStringGetTypeID()) continue;
-            if (!clear && CFStringFind(a, CFSTR("Clear"), 0).location != kCFNotFound) clear = a;
-            else if (!close && CFStringFind(a, CFSTR("Close"), 0).location != kCFNotFound) close = a;
-        }
-        CFStringRef pick = clear ? clear : close;
+        NSSet<NSString *> *clear_set = nil;
+        NSSet<NSString *> *close_set = nil;
+        sb_nc_default_dismiss_labels(&clear_set, &close_set);
+        CFStringRef pick = sb_nc_pick_dismiss_action(actions, clear_set, close_set);
         if (pick && AXUIElementPerformAction(el, pick) == kAXErrorSuccess) {
             *dismissed += 1;
             acted = true;

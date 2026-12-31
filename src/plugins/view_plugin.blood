@@ -2,6 +2,8 @@
 namespace switchblade
 
 priv const PLUGIN_LIST_TOP: f32 = LIST_TOP + 8.0
+priv const PLUGIN_ERROR_H: f32 = 28.0
+priv const PLUGIN_ERROR_OFFSET: f32 = 34.0
 priv const PLUGIN_GRID_ROW_H: f32 = 88.0
 priv const PLUGIN_GRID_GAP: f32 = 8.0
 priv const PLUGIN_FORM_ROW_H: f32 = 56.0
@@ -10,27 +12,48 @@ priv const PLUGIN_FORM_BOTTOM_PAD: f32 = 22.0
 /// Widest accessory beside a title: past this it is cut so the title keeps most of the row.
 priv const PLUGIN_ACCESSORY_MAX_W: f32 = 120.0
 
+/// Top edge of a plugin list, split detail pane, or grid, shifted below any inline error banner.
+priv fn plugin_content_top(ps: PluginState) -> f32 {
+    let has_err = match ps.view {
+        .List(lv) => lv.error.len() > 0 && ps.flat_items.len() > 0
+        .Grid(gv) => gv.error.len() > 0 && ps.flat_grid.len() > 0
+        _ => false
+    }
+    if has_err { PLUGIN_LIST_TOP + PLUGIN_ERROR_OFFSET } else { PLUGIN_LIST_TOP }
+}
+
 /// List or grid-row viewport for `ViewMode.Plugin`.
 priv fn plugin_list_viewport(ps: PluginState) -> ListViewport {
+    let top = plugin_content_top(ps)
     match ps.view {
-        .List(_) => ListViewport.standard(PLUGIN_LIST_TOP, ps.flat_items.len())
+        .List(_) => ListViewport.standard_ex(top, ps.flat_items.len(), ListViewportOptions { sections: ps.flat_sections.clone() })
         .Grid(gv) => {
             let cols = plugin_grid_cols(gv.columns)
             let rows = (ps.flat_grid.len() + cols - 1) / cols
-            ListViewport.standard_ex(PLUGIN_LIST_TOP, rows, ListViewportOptions { row_h: PLUGIN_GRID_ROW_H })
+            ListViewport.standard_ex(top, rows, ListViewportOptions { row_h: PLUGIN_GRID_ROW_H })
         }
-        _ => ListViewport.standard(PLUGIN_LIST_TOP, 0)
+        _ => ListViewport.standard(top, 0)
     }
 }
 
-priv fn plugin_grid_tile_rect(cols: u64, idx: u64, scroll_y: f32) -> ui.Rect {
+/// Scroll offset that keeps `selected` visible inside the active plugin list or grid.
+priv fn plugin_reveal_scroll(ps: PluginState, scroll_y: f32, selected: u64) -> f32 {
+    let vp = plugin_list_viewport(ps)
+    match ps.view {
+        .List(_) => if selected < ps.flat_items.len() { vp.reveal(scroll_y, selected) } else { vp.clamp(scroll_y) }
+        .Grid(gv) => if selected < ps.flat_grid.len() { vp.reveal(scroll_y, selected / plugin_grid_cols(gv.columns)) } else { vp.clamp(scroll_y) }
+        _ => 0.0
+    }
+}
+
+priv fn plugin_grid_tile_rect(cols: u64, idx: u64, scroll_y: f32, top: f32) -> ui.Rect {
     let col = idx % cols
     let row = idx / cols
     let avail_w = PANEL_W - SPINE_X * 2.0
     let gaps = (cols - 1).to_f32() * PLUGIN_GRID_GAP
     let tile_w = (avail_w - gaps) / cols.to_f32()
     let x = SPINE_X + col.to_f32() * (tile_w + PLUGIN_GRID_GAP)
-    let y = PLUGIN_LIST_TOP + row.to_f32() * PLUGIN_GRID_ROW_H - scroll_y
+    let y = top + row.to_f32() * PLUGIN_GRID_ROW_H - scroll_y
     ui.Rect { x, y, w: tile_w, h: PLUGIN_GRID_ROW_H - PLUGIN_GRID_GAP }
 }
 
@@ -84,11 +107,12 @@ priv fn hit_test_plugin_row(ps: PluginState, scroll_y: f32, x: f32, y: f32) -> O
             }
         }
         .Grid(gv) => {
-            if y < PLUGIN_LIST_TOP || y > LIST_BOTTOM { return .None }
+            let top = plugin_content_top(ps)
+            if y < top || y > LIST_BOTTOM { return .None }
             let cols = plugin_grid_cols(gv.columns)
             for i: u64 in 0..ps.flat_grid.len() {
-                let r = plugin_grid_tile_rect(cols, i, scroll_y)
-                if r.bottom() < PLUGIN_LIST_TOP || r.y > LIST_BOTTOM { continue }
+                let r = plugin_grid_tile_rect(cols, i, scroll_y, top)
+                if r.bottom() < top || r.y > LIST_BOTTOM { continue }
                 if hit_test_rect(r, 0.0, x, y) { return .Some(i) }
             }
             .None
@@ -184,6 +208,20 @@ priv fn plugin_emit_empty(mut vs: LauncherViewState, empty: Option<plugin.EmptyS
     }
 }
 
+/// Compact error banner shown above existing list rows or grid tiles when a refresh or action fails.
+priv fn plugin_emit_error_banner(mut vs: LauncherViewState, msg: str, clip: ui.Rect) needs { TextMeasure } {
+    if msg.len() == 0 { return () }
+    let r = ui.Rect.new(ROW_PILL_X, PLUGIN_LIST_TOP, ROW_PILL_W, PLUGIN_ERROR_H)
+    let danger = vs.th.ink_row(Ink.Danger, State.Rest)
+    view_box(mut vs, r, clip, RADIUS_CONTROL, RULE_W, danger.with_alpha(0.12), danger.with_alpha(0.32))
+    let icon_r = ui.Rect.new(r.x + 10.0, r.y + 8.0, 12.0, 12.0)
+    view_emit_icon(mut vs, icon_r, clip, "exclamationmark.triangle", ICON_SF_SYMBOL, 1, 11.0, IconTint.Role { ink: Ink.Danger, state: State.Rest })
+    let tx = icon_r.right() + 7.0
+    let tw = r.right() - 10.0 - tx
+    let shown = view_fit_text(doc_label(msg), tw, TYPE_CHIP, 1)
+    view_ink_text(mut vs, ui.Rect.new(tx, r.y + 6.0, tw, 16.0), clip, shown, TYPE_CHIP, 1, 0, Ink.Danger, State.Rest)
+}
+
 priv fn plugin_render_list(
     mut vs: LauncherViewState,
     glass: GlassConfig,
@@ -207,6 +245,7 @@ priv fn plugin_render_list(
     } else if cnt == 0 {
         plugin_emit_empty(mut vs, lv.empty, plugin_pick_symbol(ps.symbol, EXT_DEFAULT_SYMBOL), "No results", if query.len() > 0 { "Try a different search" } else { "Nothing to show" }, full_clip)
     } else if lv.show_detail {
+        plugin_emit_error_banner(mut vs, lv.error, full_clip)
         let vp = plugin_list_viewport(ps)
         view_emit_split_frame(
             mut vs, vp, scroll_y, selected, glass, actions_open, full_clip,
@@ -218,8 +257,10 @@ priv fn plugin_render_list(
             plugin_emit_split_detail(mut vs, ps, ps.flat_items[selected], selected, full_clip)
         }
     } else {
+        plugin_emit_error_banner(mut vs, lv.error, full_clip)
         let vp = plugin_list_viewport(ps)
         let list_clip = vp.ink_clip(vs, scroll_y, PANEL_W)
+        view_emit_list_sections(mut vs, vp, scroll_y, list_clip)
         let right = PANEL_W - ROW_PILL_X - PAD_INNER
         for row_i: u64 in vp.first_painted_row(scroll_y, list_clip)..vp.end_row(scroll_y) {
             let ry = vp.row_y(scroll_y, row_i)
@@ -252,11 +293,12 @@ priv fn plugin_render_grid(
     } else if cnt == 0 {
         plugin_emit_empty(mut vs, gv.empty, plugin_pick_symbol(ps.symbol, EXT_DEFAULT_SYMBOL), "No items", "Nothing to show", full_clip)
     } else {
+        plugin_emit_error_banner(mut vs, gv.error, full_clip)
         let cols = plugin_grid_cols(gv.columns)
         let vp = plugin_list_viewport(ps)
         let grid_clip = vp.ink_clip(vs, scroll_y, PANEL_W)
         for i: u64 in 0..cnt {
-            let r = plugin_grid_tile_rect(cols, i, scroll_y)
+            let r = plugin_grid_tile_rect(cols, i, scroll_y, vp.top)
             if r.bottom() < grid_clip.y || r.y > grid_clip.bottom() { continue }
             let is_sel = i == selected
             let fill = view_glass_themed(vs.th, if is_sel { GlassTone.AccentFill } else { GlassTone.Card })
@@ -499,16 +541,17 @@ priv fn ui_emit_plugin(st: LauncherState, vs: LauncherViewState, crisp_vp: ui.Re
                     els.push(UiElement.list_row(i, lbl, rect, crisp_vp, i == st.selected, vs.hover_row, subtitle: sub))
                 }
                 if lv.show_detail && st.selected < ps.flat_items.len() {
-                    els.push(UiElement { ref_id: "plugin:detail_card", role: UiRole.Widget, label: "Detail", rect: plugin_split_pane_rect(), interactive_override: .Some(false) })
+                    els.push(UiElement { ref_id: "plugin:detail_card", role: UiRole.Widget, label: "Detail", rect: plugin_split_pane_rect(vp.top), interactive_override: .Some(false) })
                     ui_emit_plugin_links(vs, "plugin:detail_card", hide, mut els)
                 }
             }
         }
         .Grid(gv) => {
+            let top = plugin_content_top(ps)
             let cols = plugin_grid_cols(gv.columns)
             for i: u64 in 0..ps.flat_grid.len() {
-                let r = plugin_grid_tile_rect(cols, i, st.scroll_y)
-                if r.bottom() <= PLUGIN_LIST_TOP || r.y >= LIST_BOTTOM { continue }
+                let r = plugin_grid_tile_rect(cols, i, st.scroll_y, top)
+                if r.bottom() <= top || r.y >= LIST_BOTTOM { continue }
                 let it = ps.flat_grid[i]
                 let lbl = if hide { REDACTED_CLIP } else { it.title.clone() }
                 els.push(UiElement.list_row(i, lbl, r, crisp_vp, i == st.selected, vs.hover_row, ref_id: "plugin:tile:$i", role: UiRole.Tile))

@@ -134,6 +134,22 @@ static void test_clip_mime_and_recopy(const char *root) {
     sleep_ms(140);
     CHECK(switchblade_mac_clipboard_poll(1, buf, sizeof(buf)) == 0u);
 
+    // Truncated TARGETS (>= 4096 bytes) fails closed so a trailing concealment marker is never missed.
+    {
+        char big_types[4300];
+        size_t pos = (size_t)snprintf(big_types, sizeof(big_types), "text/plain\n");
+        while (pos + 40u < 4160u) {
+            pos += (size_t)snprintf(big_types + pos, sizeof(big_types) - pos, "application/x-pad-target-0123456789\n");
+        }
+        snprintf(big_types + pos, sizeof(big_types) - pos, "x-kde-passwordManagerHint\n");
+        setenv("SB_TYPES", big_types, 1);
+        setenv("SB_TEXT", "hidden-secret", 1);
+        unlink(logp);
+        sleep_ms(140);
+        CHECK(switchblade_mac_clipboard_poll(1, buf, sizeof(buf)) == 0u);
+        CHECK(read_file_str(logp, logbuf, sizeof(logbuf)) == 0u);
+    }
+
     unsetenv("SB_TYPES");
     unsetenv("SB_TEXT");
     unsetenv("SB_PNG");
@@ -318,6 +334,7 @@ static void test_spawn_env_terminal_and_url(const char *root) {
     char pwn[256];
     snprintf(pwn, sizeof(pwn), "%s/pwned", root);
     write_script(bin, "foot", script);
+    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
     char bad_term[384];
     snprintf(bad_term, sizeof(bad_term), "/nonexistent/term; /bin/touch %s", pwn);
     setenv("TERMINAL", bad_term, 1);
@@ -347,6 +364,57 @@ static void test_spawn_env_terminal_and_url(const char *root) {
     CHECK(read_file_str(outp, buf, sizeof(buf)) > 0);
     CHECK(strcmp(buf, "[--disable-server][-x][tool][--tree]") == 0);
     unsetenv("TERMINAL");
+
+    // #1057: mate-terminal and terminator also take -x for multi-word argv.
+    const char *xterms[2] = { "mate-terminal", "terminator" };
+    for (int i = 0; i < 2; i++) {
+        write_script(bin, xterms[i], script);
+        setenv("TERMINAL", xterms[i], 1);
+        unlink(outp);
+        CHECK(os_lin_spawn_detached_exec(NULL, xargv, NULL, true, 2u));
+        CHECK(wait_for_file(outp, 2000));
+        CHECK(read_file_str(outp, buf, sizeof(buf)) > 0);
+        CHECK(strcmp(buf, "[-x][tool][--tree]") == 0);
+    }
+    unsetenv("TERMINAL");
+
+    // #1056: ptyxis is discovered when it is the only terminal on PATH and uses -- before argv.
+    char pbin[256];
+    snprintf(pbin, sizeof(pbin), "%s/pbin", root);
+    CHECK(mkdir(pbin, 0700) == 0);
+    write_script(pbin, "ptyxis", script);
+    setenv("PATH", pbin, 1);
+    CHECK(os_lin_has_terminal());
+    unlink(outp);
+    CHECK(os_lin_spawn_detached_exec(NULL, xargv, NULL, true, 2u));
+    CHECK(wait_for_file(outp, 2000));
+    CHECK(read_file_str(outp, buf, sizeof(buf)) > 0);
+    CHECK(strcmp(buf, "[--][tool][--tree]") == 0);
+    setenv("TERMINAL", "ptyxis --new-window", 1);
+    unlink(outp);
+    CHECK(os_lin_spawn_detached_exec(NULL, xargv, NULL, true, 2u));
+    CHECK(wait_for_file(outp, 2000));
+    CHECK(read_file_str(outp, buf, sizeof(buf)) > 0);
+    CHECK(strcmp(buf, "[--new-window][--][tool][--tree]") == 0);
+    unsetenv("TERMINAL");
+
+    // #1271: xfce4-terminal, mate-terminal, terminator, and x-terminal-emulator are discovered when alone on PATH.
+    const char *solo_terms[4] = { "xfce4-terminal", "mate-terminal", "terminator", "x-terminal-emulator" };
+    const char *solo_want[4] = { "[-x][tool][--tree]", "[-x][tool][--tree]", "[-x][tool][--tree]", "[-e][tool][--tree]" };
+    for (int i = 0; i < 4; i++) {
+        char sbin[256];
+        snprintf(sbin, sizeof(sbin), "%s/sbin%d", root, i);
+        CHECK(mkdir(sbin, 0700) == 0);
+        write_script(sbin, solo_terms[i], script);
+        setenv("PATH", sbin, 1);
+        CHECK(os_lin_has_terminal());
+        unlink(outp);
+        CHECK(os_lin_spawn_detached_exec(NULL, xargv, NULL, true, 2u));
+        CHECK(wait_for_file(outp, 2000));
+        CHECK(read_file_str(outp, buf, sizeof(buf)) > 0);
+        CHECK(strcmp(buf, solo_want[i]) == 0);
+    }
+    setenv("PATH", bin, 1);
 
     // #144: switchblade_mac_open_url passes URLs up to 4095 bytes intact and rejects >=4096 / NUL.
     snprintf(script, sizeof(script), "#!/bin/sh\nprintf '%%s' \"$1\" > '%s'\n", outp);
@@ -673,4 +741,36 @@ static void test_clip_oversize_and_x11_string(const char *root) {
     unsetenv("SB_X_UTF8_FILE");
     unsetenv("SB_X_PNG");
     printf("PASS test_clip_oversize_and_x11_string\n");
+}
+
+// #1055: switchblade_mac_tz_offset_s calls tzset() so runtime timezone changes take effect
+// without restarting (glibc's localtime_r alone keeps the first-loaded zone).
+static void test_tz_offset_refreshes(void) {
+    const char *orig = getenv("TZ");
+    char saved[256] = { 0 };
+    bool had_orig = orig != NULL;
+    if (had_orig) snprintf(saved, sizeof(saved), "%s", orig);
+
+    if (access("/usr/share/zoneinfo/America/New_York", R_OK) == 0 &&
+        access("/usr/share/zoneinfo/Asia/Tokyo", R_OK) == 0) {
+        setenv("TZ", "America/New_York", 1);
+        int64_t ny = switchblade_mac_tz_offset_s();
+        CHECK(ny == -18000 || ny == -14400);
+
+        setenv("TZ", "Asia/Tokyo", 1);
+        int64_t tokyo = switchblade_mac_tz_offset_s();
+        CHECK(tokyo == 32400);
+    }
+    // POSIX TZ strings work even without tzdata installed.
+    setenv("TZ", "EST5", 1);
+    CHECK(switchblade_mac_tz_offset_s() == -18000);
+    setenv("TZ", "JST-9", 1);
+    CHECK(switchblade_mac_tz_offset_s() == 32400);
+    setenv("TZ", "UTC0", 1);
+    CHECK(switchblade_mac_tz_offset_s() == 0);
+
+    if (had_orig) setenv("TZ", saved, 1);
+    else unsetenv("TZ");
+    tzset();
+    printf("PASS test_tz_offset_refreshes\n");
 }

@@ -8,7 +8,7 @@ priv fn conv_expr_ans(query: str) -> ConvertAnswer {
 
 priv fn conv_expr_fx_table() -> RateTable {
     let rs = RatesState {}
-    let wire = "FIAT\t2026-12-11\tEUR=0.8\tGBP=0.75\tXOF=600\tBRL=5\tALL=90\tTRY=35\n"
+    let wire = "FIAT\t2026-12-11\tEUR=0.8\tGBP=0.75\tXOF=600\tBRL=5\tALL=90\tTRY=35\tBAR=0.5\n"
     let _ = rates_apply_wire_record(mut rs, wire, 1_000_000)
     let _ = rates_apply_wire_record(mut rs, "CRYPTO\tBTC=100000\n", 1_000_000)
     rs.table
@@ -197,7 +197,7 @@ test "incompatible, ambiguous, and malformed expression conversions are rejected
         "100 USD + 10% to",
         "5 ft 11 in cm",
         "5 ft 11 to cm",
-        "(400 + 500) all to u",
+        "(400 + 500) bar to u",
         "2024-11 km to m",
     ] {
         assert eval_convert_with(bad, t, DEFAULT_CURRENCY) is .None
@@ -222,4 +222,64 @@ test "incompatible, ambiguous, and malformed expression conversions are rejected
     assert rates_query_wants_fiat("100 usd + 10% to eur")
     assert rates_query_wants_fiat("10,50 eur to usd")
     assert rates_query_wants_crypto("(1 + 0,5) btc to usd")
+}
+
+test "conversions allow arithmetic after the target unit and honor regional numbers (#1108)" {
+    let rs = RatesState {}
+    let _ = rates_apply_wire_record(mut rs, "FIAT\t2026-12-11\tEUR=0.8\tMXN=20\n", 1_000_000)
+    let _ = rates_apply_wire_record(mut rs, "CRYPTO\tBTC=100000\n", 1_000_000)
+    let t = rs.table
+
+    let half = eval_convert_with("69 usd to mxn / 2", t, "USD")
+    assert half is .Some(a) && a.title == "690.00 MXN" && a.copy_text == "690" && a.subtitle == "$69 to MXN / 2"
+    let tight = eval_convert_with("69 usd to mxn/2", t, "USD")
+    assert tight is .Some(a) && a.title == "690.00 MXN" && a.copy_text == "690"
+    let pct = eval_convert_with("69 usd to mxn + 10%", t, "USD")
+    assert pct is .Some(a) && a.title == "1,518.00 MXN" && a.copy_text == "1518"
+    let add = eval_convert_with("100 usd to eur + 20", t, "USD")
+    assert add is .Some(a) && a.title == "€100.00" && a.copy_text == "100" && a.subtitle == "$100 to EUR + 20"
+    let sub = eval_convert_with("100 usd to eur - 20", t, "USD")
+    assert sub is .Some(a) && a.title == "€60.00" && a.copy_text == "60"
+    let prec = eval_convert_with("100 usd to eur + 20 * 2", t, "USD")
+    assert prec is .Some(a) && a.title == "€120.00" && a.copy_text == "120"
+    let both = eval_convert_with("(60 + 9) usd to mxn / 2", t, "USD")
+    assert both is .Some(a) && a.title == "690.00 MXN" && a.copy_text == "690"
+    let km = eval_convert("5 km to m / 2")
+    assert km is .Some(a) && a.title == "2500 m" && a.copy_text == "2500" && a.subtitle == "5 km to m / 2"
+    let spd = eval_convert("10 m/s to km/h / 2")
+    assert spd is .Some(a) && a.title == "18 km/h" && a.copy_text == "18"
+    let btc = eval_convert_with("1 btc to usd / 4", t, "USD")
+    assert btc is .Some(a) && a.title == "$25,000.00" && a.copy_text == "25000"
+
+    // Regional number formatting (DotComma) applies to both tail parsing and displayed output.
+    let eu = LocaleFormat { numbers: NumberStyle.DotComma }
+    let eu_pct = eval_convert_in("69 usd to mxn + 10%", t, "USD", eu)
+    assert eu_pct is .Some(a) && a.title == "1.518,00 MXN" && a.copy_text == "1518"
+    let eu_add = eval_convert_in("100 usd to eur + 10,5", t, "USD", eu)
+    assert eu_add is .Some(a) && a.title == "€90,50" && a.copy_text == "90.5"
+    let eu_km = eval_convert_in("5 km to m / 4", t, "USD", eu)
+    assert eu_km is .Some(a) && a.title == "1250 m" && a.copy_text == "1250"
+    let eu_dec = eval_convert_in("1 km to m / 8", t, "USD", eu)
+    assert eu_dec is .Some(a) && a.copy_text == "125"
+    let eu_frac = eval_convert_in("1 m to cm / 8", t, "USD", eu)
+    assert eu_frac is .Some(a) && a.title == "12,5 cm" && a.copy_text == "12.5"
+
+    // Missing crypto rate still shows a status row for valid trailing math, not invalid tails.
+    let no_crypto = RateTable.offline()
+    assert eval_convert_crypto_status("1 btc to usd / 2", no_crypto, true, "USD") is .Some
+    assert eval_convert_crypto_status("1 btc to usd / 0", no_crypto, true, "USD") is .None
+
+    for bad in [
+        "69 usd to mxn / 0",
+        "69 usd to mxn +",
+        "69 usd to mxn + $5",
+        "69 usd to mxn /",
+        "100 usd to eur -> gbp",
+        "0 c to f / 2",
+        "0 c to f + 10",
+        "100 usd to e / 2",
+    ] {
+        assert eval_convert_with(bad, t, "USD") is .None
+    }
+    assert rates_query_wants_fiat("69 usd to mxn / 2")
 }

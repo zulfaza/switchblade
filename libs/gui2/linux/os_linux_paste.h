@@ -3,6 +3,8 @@
 #pragma once
 
 #include "os_linux_internal.h"
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #define OS_LIN_LEFT_KEYS_MAX        1024uLL
 #define OS_LIN_LEFT_KEY_CHUNK       64u
@@ -11,7 +13,10 @@
 #define OS_LIN_PASTE_ARGV_CAP       16u
 #define OS_LIN_ARROW_DELAY_NS       50000000L
 #define OS_LIN_FOCUS_RETRY_NS       20000000L
-#define OS_LIN_FOCUS_RETRY_MAX      4
+#define OS_LIN_FOCUS_RETRY_MAX        4
+#define OS_LIN_COSMIC_FOCUS_POLL_NS   15000000L
+#define OS_LIN_COSMIC_FOCUS_SETTLE_NS 30000000L
+#define OS_LIN_COSMIC_FOCUS_WAIT_NS   450000000L
 // Keep writer wait + paste helper timeout under the queue's 3-second lost-event timeout.
 #ifndef OS_LIN_CLIP_WAIT_TIMEOUT_MS
 #define OS_LIN_CLIP_WAIT_TIMEOUT_MS 800
@@ -28,12 +33,21 @@ typedef enum {
     PASTE_TOOL_XDOTOOL = 3,
 } PasteTool;
 
+typedef enum {
+    PASTE_CHORD_CTRL_V       = 0,
+    PASTE_CHORD_CTRL_SHIFT_V = 1,
+    PASTE_CHORD_SHIFT_INSERT = 2,
+} PasteChord;
+
 typedef struct {
     uint64_t  host;
     uint64_t  cursor_back;
     int32_t   ticket;
     PasteTool tool;
-    pid_t     writer_pid; // > 1 when a clipboard writer child must exit 0 before pasting
+    pid_t     writer_pid;   // > 1 when a clipboard writer child must exit 0 before pasting
+    uint8_t  *primary_text; // owned plain-text copy mirrored to PRIMARY only for Shift+Insert terminals
+    size_t    primary_len;
+    bool      is_image;     // true for image paste-back (stays on Ctrl+V in terminals, #1207)
 } LinuxPasteJob;
 
 static inline void os_lin_sleep_ns(long ns) {
@@ -80,6 +94,115 @@ static inline bool os_lin_wait_clip_writer_until(pid_t pid, uint64_t deadline_ns
         os_lin_sleep_ns(step);
         if (sleep_ns < 5000000L) sleep_ns = (sleep_ns < 2000000L) ? 2000000L : 5000000L;
     }
+}
+
+// Spawn a selection owner (wl-copy / xclip -i / xsel -i*) with stdout/stderr -> /dev/null
+// (avoiding the classic xclip stdout-open deadlock) and a bounded non-blocking stdin feed.
+// Single fork: all three tools fork their own background server and exit 0 in the parent only
+// after claiming the selection, so tracking `child` directly lets callers wait for ownership and
+// reap cleanly. When `out_pid` is non-NULL, ownership of waiting/reaping `child` transfers to the
+// caller (used by paste-back so the UI thread never blocks); otherwise this waits until
+// `wait_deadline_ns` (or now + OS_LIN_CLIP_WAIT_TIMEOUT_MS when 0) and returns true only on exit 0.
+static inline bool os_lin_write_clip_argv(char *const argv[], const uint8_t *data, size_t len,
+                                          int timeout_ms, uint64_t wait_deadline_ns, pid_t *out_pid) {
+    if (out_pid) *out_pid = -1;
+    if (!argv || !argv[0]) return false;
+    int in_pfd[2];
+    if (pipe2(in_pfd, O_CLOEXEC) != 0) return false;
+
+    pid_t child = fork();
+    if (child < 0) {
+        close(in_pfd[0]);
+        close(in_pfd[1]);
+        return false;
+    }
+    if (child == 0) {
+        close(in_pfd[1]);
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        (void)setsid();
+        if (in_pfd[0] != STDIN_FILENO) {
+            if (dup2(in_pfd[0], STDIN_FILENO) < 0) _exit(127);
+            close(in_pfd[0]);
+        } else {
+            (void)fcntl(STDIN_FILENO, F_SETFD, 0);
+        }
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            (void)dup2(dn, STDOUT_FILENO);
+            (void)dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        unsetenv("ARGV0");
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    close(in_pfd[0]);
+    (void)fcntl(in_pfd[1], F_SETFL, O_NONBLOCK);
+    uint64_t deadline_ns = os_lin_mono_ns() + (uint64_t)timeout_ms * 1000000uLL;
+    size_t off = 0;
+    bool ok = true;
+    while (data && off < len) {
+        size_t step = (len - off > 16384u) ? 16384u : (len - off);
+        ssize_t w = write(in_pfd[1], data + off, step);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            uint64_t now = os_lin_mono_ns();
+            if (now >= deadline_ns) { ok = false; break; }
+            int rem_ms = (int)((deadline_ns - now + 999999uLL) / 1000000uLL);
+            struct pollfd pfd = { .fd = in_pfd[1], .events = POLLOUT };
+            int r = poll(&pfd, 1, rem_ms);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) { ok = false; break; }
+            continue;
+        }
+        ok = false;
+        break;
+    }
+    close(in_pfd[1]);
+    if (!ok) {
+        os_lin_kill_reap_child(child);
+        return false;
+    }
+    if (out_pid) {
+        *out_pid = child;
+        return true;
+    }
+    uint64_t wait_dl = wait_deadline_ns != 0uLL
+        ? wait_deadline_ns
+        : (os_lin_mono_ns() + (uint64_t)OS_LIN_CLIP_WAIT_TIMEOUT_MS * 1000000uLL);
+    return os_lin_wait_clip_writer_until(child, wait_dl);
+}
+
+// Mirror plain text into PRIMARY for terminals whose default paste binding is Shift+Insert
+// (XTerm and rxvt/urxvt). Those are X11 clients, so prefer X11 PRIMARY when DISPLAY is set
+// (including under XWayland), and fall back to wl-copy --primary on pure Wayland.
+static inline bool os_lin_write_primary_text(const uint8_t *text, size_t len, uint64_t deadline_ns) {
+    if (!text || len == 0u) return false;
+    uint64_t now = os_lin_mono_ns();
+    if (now >= deadline_ns) return false;
+    int feed_ms = (int)((deadline_ns - now + 999999uLL) / 1000000uLL);
+    if (feed_ms > 250) feed_ms = 250;
+    const char *x11 = getenv("DISPLAY");
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    char *argv_xc[] = { (char *)"xclip", (char *)"-i", (char *)"-selection", (char *)"primary", NULL };
+    char *argv_xs[] = { (char *)"xsel", (char *)"-ip", NULL };
+    char *argv_wl[] = { (char *)"wl-copy", (char *)"--primary", (char *)"--type", (char *)"text/plain;charset=utf-8", NULL };
+    if (x11 && x11[0] && os_lin_has_cmd("xclip")) {
+        return os_lin_write_clip_argv(argv_xc, text, len, feed_ms, deadline_ns, NULL);
+    }
+    if (x11 && x11[0] && os_lin_has_cmd("xsel")) {
+        return os_lin_write_clip_argv(argv_xs, text, len, feed_ms, deadline_ns, NULL);
+    }
+    if (wl && wl[0] && os_lin_has_cmd("wl-copy")) {
+        return os_lin_write_clip_argv(argv_wl, text, len, feed_ms, deadline_ns, NULL);
+    }
+    return false;
 }
 
 static inline size_t os_lin_strip_desktop_suffix(const char *app_id) {
@@ -132,64 +255,148 @@ static inline bool os_lin_is_terminal_app(const char *app_id) {
     return false;
 }
 
-static inline bool os_lin_active_app_is_terminal(void) {
-    // Retry briefly if the compositor has not yet moved focus off Switchblade after hide.
-    for (int attempt = 0; attempt < OS_LIN_FOCUS_RETRY_MAX; attempt++) {
-        char id[128] = { 0 };
-        char name[128] = { 0 };
-        if (!os_lin_active_app(id, sizeof(id), name, sizeof(name))) return false;
-        if (!os_lin_is_self_app(id) && !os_lin_is_self_app(name)) {
-            return os_lin_is_terminal_app(id) || os_lin_is_terminal_app(name);
-        }
-        if (attempt + 1 < OS_LIN_FOCUS_RETRY_MAX) os_lin_sleep_ns(OS_LIN_FOCUS_RETRY_NS);
+// Terminals with no default Ctrl+Shift+V binding that instead paste PRIMARY via Shift+Insert
+// (XTerm with selectToClipboard also accepts CLIPBOARD on Shift+Insert, which is already set).
+static inline bool os_lin_is_primary_paste_terminal(const char *app_id) {
+    if (!app_id || !app_id[0]) return false;
+    size_t len = os_lin_strip_desktop_suffix(app_id);
+    static const char *const kPrimary[] = {
+        "xterm", "uxterm", "rxvt", "urxvt", "urxvtc",
+    };
+    const size_t count = sizeof(kPrimary) / sizeof(kPrimary[0]);
+    for (size_t i = 0; i < count; i++) {
+        const char *t = kPrimary[i];
+        if (strlen(t) == len && strncasecmp(app_id, t, len) == 0) return true;
     }
     return false;
 }
 
-// Populate a NULL-terminated argv for Ctrl+V (or Ctrl+Shift+V in terminals; Shift+Insert is
-// avoided because several terminals paste PRIMARY instead of CLIPBOARD). Returns argc, or 0 on
-// error. wtype pauses briefly after pressing modifiers so compositors (e.g. COSMIC) do not drop
-// Ctrl before the key press on a newly focused window. ydotool keycodes match
-// <linux/input-event-codes.h>: KEY_LEFTCTRL=29, KEY_LEFTSHIFT=42, KEY_V=47.
-static inline size_t os_lin_build_paste_argv(PasteTool tool, bool is_terminal, char **out, size_t cap) {
+static inline PasteChord os_lin_paste_chord_for_app(const char *id, const char *name, bool is_image) {
+    // Images stay on Ctrl+V in terminals so TUI programs can read image/png from CLIPBOARD (#1207).
+    if (is_image) return PASTE_CHORD_CTRL_V;
+    if (os_lin_is_primary_paste_terminal(id) || os_lin_is_primary_paste_terminal(name)) {
+        return PASTE_CHORD_SHIFT_INSERT;
+    }
+    if (os_lin_is_terminal_app(id) || os_lin_is_terminal_app(name)) {
+        return PASTE_CHORD_CTRL_SHIFT_V;
+    }
+    return PASTE_CHORD_CTRL_V;
+}
+
+static inline PasteChord os_lin_active_app_paste_chord_for(bool is_image) {
+    // Retry briefly if the compositor has not yet moved focus off Switchblade after hide.
+    for (int attempt = 0; attempt < OS_LIN_FOCUS_RETRY_MAX; attempt++) {
+        char id[128] = { 0 };
+        char name[128] = { 0 };
+        if (!os_lin_active_app(id, sizeof(id), name, sizeof(name))) return PASTE_CHORD_CTRL_V;
+        if (!os_lin_is_self_app(id) && !os_lin_is_self_app(name)) {
+            return os_lin_paste_chord_for_app(id, name, is_image);
+        }
+        if (attempt + 1 < OS_LIN_FOCUS_RETRY_MAX) os_lin_sleep_ns(OS_LIN_FOCUS_RETRY_NS);
+    }
+    return PASTE_CHORD_CTRL_V;
+}
+
+static inline PasteChord os_lin_active_app_paste_chord(void) {
+    return os_lin_active_app_paste_chord_for(false);
+}
+
+// On COSMIC, no toplevel reports activated while the launcher panel is open, and focus return can
+// occasionally exceed 220 ms (#1207). Poll until a non-self toplevel activates (then settle 30 ms),
+// bounded by OS_LIN_COSMIC_FOCUS_WAIT_NS and write_deadline_ns so paste can never hang.
+static inline PasteChord os_lin_wait_cosmic_focus_chord(uint64_t host, uint64_t start_ns,
+                                                        uint64_t write_deadline_ns, bool is_image) {
+    uint64_t deadline_ns = start_ns + (uint64_t)OS_LIN_COSMIC_FOCUS_WAIT_NS;
+    if (deadline_ns > write_deadline_ns) deadline_ns = write_deadline_ns;
+    for (;;) {
+        if (gui2_linux_shell_is_headless(host)) return PASTE_CHORD_CTRL_V;
+        char id[128] = { 0 };
+        char name[128] = { 0 };
+        if (os_lin_active_app(id, sizeof(id), name, sizeof(name)) &&
+            !os_lin_is_self_app(id) && !os_lin_is_self_app(name)) {
+            os_lin_sleep_ns(OS_LIN_COSMIC_FOCUS_SETTLE_NS);
+            return os_lin_paste_chord_for_app(id, name, is_image);
+        }
+        uint64_t now = os_lin_mono_ns();
+        if (now >= deadline_ns) break;
+        uint64_t rem = deadline_ns - now;
+        long step = rem < (uint64_t)OS_LIN_COSMIC_FOCUS_POLL_NS ? (long)rem : OS_LIN_COSMIC_FOCUS_POLL_NS;
+        os_lin_sleep_ns(step);
+    }
+    return PASTE_CHORD_CTRL_V;
+}
+
+// Populate a NULL-terminated argv for Ctrl+V, Ctrl+Shift+V (most terminals, so they paste
+// CLIPBOARD rather than PRIMARY), or Shift+Insert (XTerm and rxvt/urxvt, which ignore
+// Ctrl+Shift+V and receive a mirrored PRIMARY selection first). Returns argc, or 0 on error.
+// wtype pauses briefly after pressing modifiers so Wayland compositors register them before the
+// key press on a newly focused window (COSMIC skips wtype in pick_paste_tool; see #1127).
+// ydotool keycodes match <linux/input-event-codes.h>:
+// KEY_LEFTCTRL=29, KEY_LEFTSHIFT=42, KEY_V=47, KEY_INSERT=110.
+static inline size_t os_lin_build_paste_chord_argv(PasteTool tool, PasteChord chord, char **out, size_t cap) {
     if (!out || cap == 0) return 0;
+    bool is_shift_ins = (chord == PASTE_CHORD_SHIFT_INSERT);
+    bool is_terminal = (chord == PASTE_CHORD_CTRL_SHIFT_V);
     size_t k = 0;
     if (tool == PASTE_TOOL_WTYPE) {
         size_t need = is_terminal ? 14u : 10u;
         if (cap < need) return 0;
         out[k++] = (char *)"wtype";
-        out[k++] = (char *)"-M";
-        out[k++] = (char *)"ctrl";
-        if (is_terminal) { out[k++] = (char *)"-M"; out[k++] = (char *)"shift"; }
-        out[k++] = (char *)"-s";
-        out[k++] = (char *)OS_LIN_WTYPE_MOD_DELAY_MS;
-        out[k++] = (char *)"-k";
-        out[k++] = (char *)"v";
-        if (is_terminal) { out[k++] = (char *)"-m"; out[k++] = (char *)"shift"; }
-        out[k++] = (char *)"-m";
-        out[k++] = (char *)"ctrl";
+        if (is_shift_ins) {
+            out[k++] = (char *)"-M";
+            out[k++] = (char *)"shift";
+            out[k++] = (char *)"-s";
+            out[k++] = (char *)OS_LIN_WTYPE_MOD_DELAY_MS;
+            out[k++] = (char *)"-k";
+            out[k++] = (char *)"Insert";
+            out[k++] = (char *)"-m";
+            out[k++] = (char *)"shift";
+        } else {
+            out[k++] = (char *)"-M";
+            out[k++] = (char *)"ctrl";
+            if (is_terminal) { out[k++] = (char *)"-M"; out[k++] = (char *)"shift"; }
+            out[k++] = (char *)"-s";
+            out[k++] = (char *)OS_LIN_WTYPE_MOD_DELAY_MS;
+            out[k++] = (char *)"-k";
+            out[k++] = (char *)"v";
+            if (is_terminal) { out[k++] = (char *)"-m"; out[k++] = (char *)"shift"; }
+            out[k++] = (char *)"-m";
+            out[k++] = (char *)"ctrl";
+        }
     } else if (tool == PASTE_TOOL_YDOTOOL) {
         size_t need = is_terminal ? 9u : 7u;
         if (cap < need) return 0;
         out[k++] = (char *)"ydotool";
         out[k++] = (char *)"key";
-        out[k++] = (char *)"29:1";
-        if (is_terminal) out[k++] = (char *)"42:1";
-        out[k++] = (char *)"47:1";
-        out[k++] = (char *)"47:0";
-        if (is_terminal) out[k++] = (char *)"42:0";
-        out[k++] = (char *)"29:0";
+        if (is_shift_ins) {
+            out[k++] = (char *)"42:1";
+            out[k++] = (char *)"110:1";
+            out[k++] = (char *)"110:0";
+            out[k++] = (char *)"42:0";
+        } else {
+            out[k++] = (char *)"29:1";
+            if (is_terminal) out[k++] = (char *)"42:1";
+            out[k++] = (char *)"47:1";
+            out[k++] = (char *)"47:0";
+            if (is_terminal) out[k++] = (char *)"42:0";
+            out[k++] = (char *)"29:0";
+        }
     } else if (tool == PASTE_TOOL_XDOTOOL) {
         if (cap < 5u) return 0;
         out[k++] = (char *)"xdotool";
         out[k++] = (char *)"key";
         out[k++] = (char *)"--clearmodifiers";
-        out[k++] = (char *)(is_terminal ? "ctrl+shift+v" : "ctrl+v");
+        out[k++] = (char *)(is_shift_ins ? "shift+Insert" : (is_terminal ? "ctrl+shift+v" : "ctrl+v"));
     } else {
         return 0;
     }
     out[k] = NULL;
     return k;
+}
+
+static inline size_t os_lin_build_paste_argv(PasteTool tool, bool is_terminal, char **out, size_t cap) {
+    return os_lin_build_paste_chord_argv(
+        tool, is_terminal ? PASTE_CHORD_CTRL_SHIFT_V : PASTE_CHORD_CTRL_V, out, cap);
 }
 
 static inline int32_t os_lin_next_paste_ticket(void) {
@@ -216,15 +423,65 @@ static inline bool os_lin_run_paste_cmd(char *const argv[]) {
     return code == 0;
 }
 
+
+// Resolve the daemon socket path using ydotool 1.x's precedence (YDOTOOL_SOCKET, then
+// $XDG_RUNTIME_DIR/.ydotool_socket, then /tmp/.ydotool_socket). A set-but-empty variable
+// returns false because ydotool itself does not fall back past a set variable.
+static inline bool os_lin_ydotool_socket_path(char *out, size_t cap) {
+    if (!out || cap < 2u) return false;
+    const char *ys = getenv("YDOTOOL_SOCKET");
+    const char *xrd = getenv("XDG_RUNTIME_DIR");
+    int n = 0;
+    if (ys != NULL) {
+        if (ys[0] == '\0') return false;
+        n = snprintf(out, cap, "%s", ys);
+    } else if (xrd != NULL) {
+        if (xrd[0] == '\0') return false;
+        n = snprintf(out, cap, "%s/.ydotool_socket", xrd);
+    } else {
+        n = snprintf(out, cap, "%s", "/tmp/.ydotool_socket");
+    }
+    return n > 0 && (size_t)n < cap;
+}
+
+// Probe whether ydotoold is bound and writable at the resolved AF_UNIX SOCK_DGRAM socket.
+// connect() on a Unix datagram socket checks for a live receiver and permissions without
+// sending any bytes to the daemon.
+static inline bool os_lin_ydotoold_reachable(void) {
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    // ydotool 1.x passes sizeof(sa.sun_path) - 1 to snprintf; reject paths it would truncate.
+    if (!os_lin_ydotool_socket_path(sa.sun_path, sizeof(sa.sun_path) - 1u)) return false;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    bool ok = connect(fd, (const struct sockaddr *)&sa, sizeof(sa)) == 0;
+    close(fd);
+    return ok;
+}
+
 // Returns PASTE_TOOL_NONE when no paste can be synthesized: under Wayland only wtype or ydotool
-// can inject into a native client, so a missing pair means the paste-back must fail immediately.
+// can inject into a native client, so a missing tool means the paste-back must fail immediately
+// and let callers fall back to copying. On COSMIC, wtype is skipped because its
+// zwp_virtual_keyboard_v1 path drops Ctrl after a key from another keyboard (typing a bare "v")
+// and sends mods_locked without Num Lock, turning Num Lock off (#1127); use ydotool only when
+// ydotoold is reachable.
 static inline PasteTool pick_paste_tool(void) {
     const char *wl = getenv("WAYLAND_DISPLAY");
     bool is_wl = wl != NULL && wl[0] != '\0';
-    if (is_wl && os_lin_has_cmd("wtype")) return PASTE_TOOL_WTYPE;
-    if (is_wl && os_lin_has_cmd("ydotool")) return PASTE_TOOL_YDOTOOL;
+    if (is_wl) {
+        if (os_lin_is_cosmic_desktop()) {
+            if (os_lin_has_cmd("ydotool") && os_lin_ydotoold_reachable()) {
+                return PASTE_TOOL_YDOTOOL;
+            }
+            return PASTE_TOOL_NONE;
+        }
+        if (os_lin_has_cmd("wtype")) return PASTE_TOOL_WTYPE;
+        if (os_lin_has_cmd("ydotool")) return PASTE_TOOL_YDOTOOL;
+        return PASTE_TOOL_NONE;
+    }
     // xdotool only reaches X11 clients; under Wayland it cannot deliver the paste.
-    if (!is_wl && os_lin_has_cmd("xdotool")) return PASTE_TOOL_XDOTOOL;
+    if (os_lin_has_cmd("xdotool")) return PASTE_TOOL_XDOTOOL;
     return PASTE_TOOL_NONE;
 }
 
@@ -281,8 +538,9 @@ static inline void *paste_dispatch_thread(void *arg) {
     if (job.writer_pid > 1) {
         write_ok = os_lin_wait_clip_writer_until(job.writer_pid, write_deadline_ns);
     }
-    if (gui2_linux_shell_is_headless(job.host)) return NULL;
+    if (gui2_linux_shell_is_headless(job.host)) { free(job.primary_text); return NULL; }
     if (!write_ok) {
+        free(job.primary_text);
         fprintf(stderr, "switchblade: clipboard write failed or timed out; skipping paste\n");
         if (job.host != 0uLL) {
             gui2_linux_shell_post_menu(job.host, SWITCHBLADE_MENU_PASTE_DISPATCHED, -job.ticket);
@@ -290,15 +548,32 @@ static inline void *paste_dispatch_thread(void *arg) {
         return NULL;
     }
 
-    uint64_t now_ns = os_lin_mono_ns();
-    if (now_ns < min_paste_ns) {
-        os_lin_sleep_ns((long)(min_paste_ns - now_ns));
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    PasteChord chord = PASTE_CHORD_CTRL_V;
+    if (wl && wl[0] && os_lin_is_cosmic_desktop()) {
+        chord = os_lin_wait_cosmic_focus_chord(job.host, start_ns, write_deadline_ns, job.is_image);
+        if (gui2_linux_shell_is_headless(job.host)) { free(job.primary_text); return NULL; }
+    } else {
+        uint64_t now_ns = os_lin_mono_ns();
+        if (now_ns < min_paste_ns) {
+            os_lin_sleep_ns((long)(min_paste_ns - now_ns));
+        }
+        if (gui2_linux_shell_is_headless(job.host)) { free(job.primary_text); return NULL; }
+        chord = os_lin_active_app_paste_chord_for(job.is_image);
     }
-    if (gui2_linux_shell_is_headless(job.host)) return NULL;
+    if (chord == PASTE_CHORD_SHIFT_INSERT &&
+        !os_lin_write_primary_text(job.primary_text, job.primary_len, write_deadline_ns)) {
+        free(job.primary_text);
+        fprintf(stderr, "switchblade: primary selection write failed; skipping paste\n");
+        if (job.host != 0uLL && !gui2_linux_shell_is_headless(job.host)) {
+            gui2_linux_shell_post_menu(job.host, SWITCHBLADE_MENU_PASTE_DISPATCHED, -job.ticket);
+        }
+        return NULL;
+    }
+    free(job.primary_text);
 
-    bool is_terminal = os_lin_active_app_is_terminal();
     char *argv[OS_LIN_PASTE_ARGV_CAP];
-    bool ok = os_lin_build_paste_argv(job.tool, is_terminal, argv, sizeof(argv) / sizeof(argv[0])) > 0 &&
+    bool ok = os_lin_build_paste_chord_argv(job.tool, chord, argv, sizeof(argv) / sizeof(argv[0])) > 0 &&
               os_lin_run_paste_cmd(argv);
     if (ok && job.cursor_back > 0uLL && job.cursor_back <= OS_LIN_LEFT_KEYS_MAX) {
         os_lin_sleep_ns(OS_LIN_ARROW_DELAY_NS);
@@ -314,8 +589,11 @@ static inline void *paste_dispatch_thread(void *arg) {
 // Spawn a detached worker that takes ownership of reaping `writer_pid` (when > 1) and returns its
 // unique ticket in 2..INT32_MAX, or 0 on immediate rejection. With `cursor_back` in 1..1024 the
 // worker pastes, waits for the paste to land, then steps the caret back with Left presses.
-static inline uint64_t spawn_delayed_ctrl_v(uint64_t host, PasteTool tool, uint64_t cursor_back,
-                                            pid_t writer_pid) {
+// Pass `primary_text` only for non-secret plain text so Shift+Insert terminals (XTerm/urxvt)
+// receive a mirrored PRIMARY selection without ever exposing secrets or altering PRIMARY elsewhere.
+static inline uint64_t spawn_delayed_paste_ex(uint64_t host, PasteTool tool, uint64_t cursor_back,
+                                              pid_t writer_pid, const uint8_t *primary_text,
+                                              size_t primary_len, bool is_image) {
     if (host == 0uLL || tool == PASTE_TOOL_NONE) {
         os_lin_kill_reap_child(writer_pid);
         return 0uLL;
@@ -331,12 +609,39 @@ static inline uint64_t spawn_delayed_ctrl_v(uint64_t host, PasteTool tool, uint6
     job->ticket = ticket;
     job->tool = tool;
     job->writer_pid = writer_pid;
+    job->primary_text = NULL;
+    job->primary_len = 0u;
+    job->is_image = is_image;
+    if (primary_text && primary_len > 0u) {
+        uint8_t *copy = (uint8_t *)malloc(primary_len);
+        if (copy) {
+            memcpy(copy, primary_text, primary_len);
+            job->primary_text = copy;
+            job->primary_len = primary_len;
+        }
+    }
     pthread_t th;
     if (pthread_create(&th, NULL, paste_dispatch_thread, job) != 0) {
+        free(job->primary_text);
         free(job);
         os_lin_kill_reap_child(writer_pid);
         return 0uLL;
     }
     pthread_detach(th);
     return (uint64_t)ticket;
+}
+
+static inline uint64_t spawn_delayed_paste(uint64_t host, PasteTool tool, uint64_t cursor_back,
+                                           pid_t writer_pid, const uint8_t *primary_text,
+                                           size_t primary_len) {
+    return spawn_delayed_paste_ex(host, tool, cursor_back, writer_pid, primary_text, primary_len, false);
+}
+
+static inline uint64_t spawn_delayed_ctrl_v(uint64_t host, PasteTool tool, uint64_t cursor_back,
+                                            pid_t writer_pid) {
+    return spawn_delayed_paste_ex(host, tool, cursor_back, writer_pid, NULL, 0u, false);
+}
+
+static inline uint64_t spawn_delayed_image_paste(uint64_t host, PasteTool tool, pid_t writer_pid) {
+    return spawn_delayed_paste_ex(host, tool, 0uLL, writer_pid, NULL, 0u, true);
 }

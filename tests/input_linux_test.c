@@ -162,6 +162,17 @@ static void test_wayland_pointer_leave(void) {
     ptr_l.leave(&s, NULL, 14u, panel);
     assert(g_nev == 1u && g_evs[0].kind == GUI2_EV_MOVE && g_evs[0].a == -16 && g_evs[0].b == -16);
 
+    // Right-button press (BTN_RIGHT = 273) emits EV_DOWN with UI_MOD_RIGHT_BUTTON without
+    // latching wl_ptr_down; its release emits nothing.
+    ptr_l.enter(&s, NULL, 15u, panel, wl_fixed_from_int(75), wl_fixed_from_int(80));
+    g_nev = 0u;
+    ptr_l.button(&s, NULL, 16u, 50u, 273u, WL_POINTER_BUTTON_STATE_PRESSED);
+    ptr_l.button(&s, NULL, 17u, 60u, 273u, WL_POINTER_BUTTON_STATE_RELEASED);
+    assert(g_nev == 1u && !s.wl_ptr_down);
+    assert(g_evs[0].kind == GUI2_EV_DOWN && (g_evs[0].mods & UI_MOD_RIGHT_BUTTON) != 0u);
+    assert(g_evs[0].a == 75 * 16 && g_evs[0].b == 80 * 16);
+    g_nev = 0u;
+
     // Destroying the Wayland surface extensions also clears wl_ptr_down.
     s.wl_backdrops[0].surf = NULL;
     s.wl_ptr_down = true;
@@ -583,10 +594,39 @@ static void test_wayland_pointer_cursor(void) {
     g_sb_wl_cursor_api = saved_api;
 }
 
+static void test_x11_right_click(void) {
+    LinuxShell s;
+    SbHotkeyMgr mgr;
+    init_xcb_shell(&s, &mgr, true);
+
+    xcb_button_press_event_t press = {
+        .response_type = XCB_BUTTON_PRESS,
+        .detail = 3u,
+        .event = s.xcb_win,
+        .event_x = 120,
+        .event_y = 90,
+        .state = XCB_MOD_MASK_SHIFT,
+    };
+    xcb_button_release_event_t rel = press;
+    rel.response_type = XCB_BUTTON_RELEASE;
+    q_push(&press, sizeof(press));
+    q_push(&rel, sizeof(rel));
+    sb_sh_display_pump(&s);
+    assert(g_nev == 1u);
+    assert(g_evs[0].kind == GUI2_EV_DOWN);
+    assert(g_evs[0].mods == (UI_MOD_SHIFT | UI_MOD_RIGHT_BUTTON));
+    assert(g_evs[0].a == 120 * 16 && g_evs[0].b == 90 * 16);
+
+    xkb_state_unref(s.xkb_st);
+    xkb_keymap_unref(s.xkb_map);
+    xkb_context_unref(s.xkb_ctx);
+}
+
 int main(void) {
     test_wayland_pointer_leave();
     test_wayland_pointer_cursor();
     test_x11_pointer_leave();
+    test_x11_right_click();
     test_x11_hotkey_repeat_detectable();
     test_x11_hotkey_repeat_legacy();
     printf("input_linux_test: passed\n");

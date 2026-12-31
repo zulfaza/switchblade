@@ -299,3 +299,133 @@ test "live app_audio_reload and app_audio_on_ready ignore an empty not-yet-ready
         }
     }
 }
+
+pub layer Devices.AudioStub(raw: str): Devices {
+    fn audio_read() -> str { raw.clone() }
+    fn audio_set_default(id: AudioDeviceId, direction: AudioDirection) -> bool { let _ = id; let _ = direction; false }
+    fn audio_set_volume(pct: u32) -> bool { let _ = pct; false }
+    fn audio_set_mute(muted: bool) -> bool { let _ = muted; false }
+    fn media_request(host: HostHandle, art_dir: str) -> bool { let _ = host; let _ = art_dir; false }
+    fn media_read(host: HostHandle) -> str { let _ = host; "" }
+    fn media_command(host: HostHandle, cmd: u64) -> MediaDelivery { let _ = host; let _ = cmd; MediaDelivery.Rejected }
+    fn bluetooth_request(host: HostHandle, ask_perm: bool) -> bool { let _ = host; let _ = ask_perm; false }
+    fn bluetooth_read(host: HostHandle) -> str { let _ = host; "" }
+    fn bluetooth_connect(host: HostHandle, addr48: u64) -> bool { let _ = host; let _ = addr48; false }
+    fn bluetooth_disconnect(host: HostHandle, addr48: u64) -> bool { let _ = host; let _ = addr48; false }
+    fn camera_start(host: HostHandle) -> CameraStatus { let _ = host; CameraStatus.Live }
+    fn camera_request_permission(host: HostHandle) { let _ = host }
+    fn camera_open_settings() { () }
+    fn camera_stop(host: HostHandle) { let _ = host }
+    fn camera_switch(host: HostHandle) -> CameraStatus { let _ = host; CameraStatus.Live }
+    fn camera_select(host: HostHandle, index: u64) -> CameraStatus { let _ = host; let _ = index; CameraStatus.Live }
+    fn camera_devices(host: HostHandle) -> Vec<str> { let _ = host; [] }
+    fn camera_status(host: HostHandle) -> (CameraStatus, str) { let _ = host; (CameraStatus.Live, "") }
+    fn camera_snap(host: HostHandle, save_dir: str) -> Option<str> { let _ = host; let _ = save_dir; .None }
+    fn camera_scan_read(host: HostHandle) -> str { let _ = host; "" }
+    fn camera_frame_size(host: HostHandle) -> (u32, u32) { let _ = host; (1280, 720) }
+}
+
+test "missing pactl and failed audio writes report errors and hide unknown volume (#1453)" {
+    let err_msg = "Install pactl to control audio"
+    let a = AudioState.new()
+    AudioState.parse_tsv(mut a, "ERROR\t$err_msg\n")
+    assert a.loaded && a.error == err_msg && !a.has_volume && a.volume_pct == 0 && !a.muted && a.devices.len() == 0
+    AudioState.parse_tsv(mut a, "VOL\t40\t0\t1\nDEV\t1\tout\t1\tbuiltin\tSpeakers\n")
+    assert a.loaded && a.error == "" && a.has_volume && a.volume_pct == 40 && a.devices.len() == 1
+
+    provide { std.sys.Host, TextMeasure.Fixed } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            provide { Devices.AudioStub("ERROR\t$err_msg\n") } {
+                let st = test_launcher(ViewMode.Root, false)
+                app_run_audio_command(mut st, host, SystemAction.AudioToggleMute, 1000)
+                assert st.overlay.toast == err_msg && st.live.audio.loaded && !st.live.audio.has_volume
+                app_run_audio_command(mut st, host, SystemAction.AudioVolumeUp, 2000)
+                assert st.overlay.toast == err_msg
+
+                st.mode = ViewMode.Audio
+                st.overlay.toast = ""
+                let vs = LauncherViewState.new()
+                render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Audio, headless: true }, 1764590400, 3000)
+                assert vt_find_run(vs, "Audio unavailable") is .Some
+                assert vt_find_run(vs, err_msg) is .Some
+                assert vt_find_run(vs, "Loading audio devices…") is .None
+                assert vt_find_run(vs, "50%") is .None
+                assert vt_find_run(vs, "0%") is .None
+                assert vt_find_run(vs, "Fixed") is .None
+                let snap = build_ui_snapshot(st, vs)
+                assert snap_find(snap, "audio:volume_track") is .None
+            }
+
+            provide { Devices.AudioStub("") } {
+                let st = test_launcher(ViewMode.Audio, false)
+                app_audio_toggle_mute(mut st, host, 1000)
+                assert st.overlay.toast == "Couldn't change mute"
+                app_audio_set_volume(mut st, host, 60, 2000)
+                assert st.overlay.toast == "Couldn't change volume"
+                app_audio_set_volume(mut st, host, 50, 3000)
+                assert st.overlay.toast == "Couldn't change volume"
+                let vs = LauncherViewState.new()
+                render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Audio, headless: true }, 1764590400, 4000)
+                assert vt_find_run(vs, "50%") is .None
+            }
+        }
+    }
+}
+
+test "Audio modifier+arrow volume keys work with a filter typed on every platform" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            for platform in [Platform.MacOS, Platform.Linux, Platform.Windows] {
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Root, true)
+                st.platform = platform
+                st.visible = true
+                app_enter_mode(mut st, mut vs, host, ViewMode.Audio)
+                app_handle_text(mut st, mut vs, host, 'a', 5)
+                let before = st.live.audio.volume_pct
+                app_handle_key(mut st, mut vs, host, KEY_RIGHT, MOD_CMD, 20)
+                assert st.live.audio.volume_pct > before
+                let raised = st.live.audio.volume_pct
+                app_handle_key(mut st, mut vs, host, KEY_LEFT, MOD_CMD, 30)
+                assert st.live.audio.volume_pct < raised
+            }
+        }
+    }
+}
+
+test "Audio Actions menu prints and executes the active Volume Up and Volume Down shortcuts" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            for (filtered, want_up, want_down, mods) in [
+                (false, "→", "←", 0u32),
+                (true, "⌘→", "⌘←", MOD_CMD),
+            ] {
+                for menu in [false, true] {
+                    let vs = LauncherViewState.new()
+                    let st = test_launcher(ViewMode.Root, true)
+                    st.platform = Platform.MacOS
+                    st.visible = true
+                    app_enter_mode(mut st, mut vs, host, ViewMode.Audio)
+                    if filtered { app_handle_text(mut st, mut vs, host, 'a', 5) }
+                    app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 10)
+                    let up_sc = for a in st.overlay.actions.filtered { if a.kind is RowActionKind.AudioVolumeUp { break a.shortcut.clone() } } else { "" }
+                    let down_sc = for a in st.overlay.actions.filtered { if a.kind is RowActionKind.AudioVolumeDown { break a.shortcut.clone() } } else { "" }
+                    assert up_sc == want_up && down_sc == want_down
+                    if !menu { app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 15) }
+                    let before = st.live.audio.volume_pct
+                    app_handle_key(mut st, mut vs, host, KEY_RIGHT, mods, 20)
+                    assert st.live.audio.volume_pct > before
+                    assert !st.overlay.actions.open
+                    if menu { app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 25) }
+                    let raised = st.live.audio.volume_pct
+                    app_handle_key(mut st, mut vs, host, KEY_LEFT, mods, 30)
+                    assert st.live.audio.volume_pct < raised
+                    assert !st.overlay.actions.open
+                }
+            }
+        }
+    }
+}

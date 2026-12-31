@@ -2,11 +2,12 @@
 /// mode entry, live/demo lookup, Root instant preview resolution, keyboard & pointer interaction, and ⌘K actions.
 namespace switchblade
 
-priv fn build_dict_root_actions() -> Vec<RowAction> {
-    [
-        act_make(RowActionKind.Open, "Open Dictionary", "book.closed.fill", "↵"),
-        act_make(RowActionKind.CopyResult, "Copy Answer", "doc.on.doc", "⌘C"),
-    ]
+priv fn build_dict_root_actions(has_answer: bool) -> Vec<RowAction> {
+    let out: Vec<RowAction> = [act_make(RowActionKind.Open, "Open Dictionary", "book.closed.fill", "↵")]
+    if has_answer {
+        out.push(act_make(RowActionKind.CopyResult, "Copy Answer", "doc.on.doc", "⌘C"))
+    }
+    out
 }
 
 priv fn dict_can_open(st: DictState) -> bool {
@@ -20,9 +21,11 @@ priv fn build_dict_actions_inner(st: DictState, open_lbl: str) -> Vec<RowAction>
             out.push(act_make(RowActionKind.DictLookupSynonym, "Look Up Selected Word", "magnifyingglass", "↵"))
             out.push(act_make(RowActionKind.DictCopySynonym, "Copy Selected Synonym", "doc.on.doc", "⌘C"))
         }
-        out.push(act_make(RowActionKind.DictCopyDefinition, "Copy Definition", "doc.text", "⌘C"))
+        let def_sc = if st.tab is DictTab.Definitions { "⌘C" } else { "" }
+        out.push(act_make(RowActionKind.DictCopyDefinition, "Copy Definition", "doc.text", def_sc))
         if st.entry.etym_text.len() > 0 {
-            out.push(act_make(RowActionKind.DictCopyEtymology, "Copy Etymology", "clock", "⌘⇧Y"))
+            let etym_sc = if st.tab is DictTab.Etymology { "⌘C" } else { "⌘⇧Y" }
+            out.push(act_make(RowActionKind.DictCopyEtymology, "Copy Etymology", "clock", etym_sc))
         }
         out.push(act_make(RowActionKind.DictCopyWord, "Copy Headword", "textformat", ""))
     }
@@ -70,9 +73,14 @@ priv fn app_dict_lookup(mut st: LauncherState, host: HostHandle, raw_word: str, 
         st.dirty = true
         return ()
     }
+    let same_root = st.dict.root_loading && w == st.dict.root_query
     let sync_tsv = host_dict_lookup(w)
     if sync_tsv.len() > 0 {
         st.dict.entry = dict_parse_tsv(sync_tsv)
+        if same_root {
+            st.dict.root_entry = st.dict.entry.clone()
+            st.dict.root_loading = false
+        }
         if st.dict.entry.status is DictStatus.Ready {
             let hw = st.dict.entry.headword.clone()
             DictState.remember(mut st.dict, hw)
@@ -90,6 +98,19 @@ priv fn app_dict_lookup(mut st: LauncherState, host: HostHandle, raw_word: str, 
         // A word the host cannot sanitize (for example an over-long query) must not leave the
         // view spinning forever: show the same quiet miss as a real lookup with no entry.
         st.dict.entry = DictEntry { status: DictStatus.Miss, headword: w.clone(), source: "Dictionary" }
+        if st.dict.root_loading {
+            // The host invalidates any in-flight request even when it refuses a new one.
+            if same_root {
+                st.dict.root_entry = st.dict.entry.clone()
+            } else {
+                st.dict.root_entry.status = DictStatus.Idle
+            }
+            st.dict.root_loading = false
+        }
+    } else if st.dict.root_loading && !same_root {
+        // The host keeps only the newest request, so a different word supersedes Root's preview.
+        st.dict.root_entry.status = DictStatus.Idle
+        st.dict.root_loading = false
     }
     st.dirty = true
 }
@@ -100,11 +121,10 @@ priv fn app_dict_lookup(mut st: LauncherState, host: HostHandle, raw_word: str, 
 priv fn app_dict_prepare_root(mut st: LauncherState, host: HostHandle) needs { Lookup } {
     if !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) { return () }
     if dict_parse_root_trigger(st.query) is .Some(trig) {
-        let wl = std.text.lower(trig.word)
-        if st.dict.root_query == wl && (st.dict.root_entry.status is DictStatus.Ready || st.dict.root_entry.status is DictStatus.Miss || st.dict.root_loading) {
+        if st.dict.root_query == trig.word && (st.dict.root_entry.status is DictStatus.Ready || st.dict.root_entry.status is DictStatus.Miss || st.dict.root_entry.status is DictStatus.Error || st.dict.root_loading) {
             return ()
         }
-        st.dict.root_query = wl
+        st.dict.root_query = trig.word.clone()
         if !st.is_live() {
             st.dict.root_entry = dict_demo_lookup(trig.word)
             st.dict.root_loading = false
@@ -135,9 +155,8 @@ priv fn app_dict_on_ready(mut st: LauncherState, mut vs: LauncherViewState, host
     let raw = host_dict_read(host)
     if raw.len() == 0 { return () }
     let parsed = dict_parse_tsv(raw)
-    if st.mode is ViewMode.Dictionary {
+    if st.mode is ViewMode.Dictionary && st.dict.entry.status is DictStatus.Loading {
         // A cache hit, miss, or refused query for a newer word must not be overwritten by an older request.
-        if !(st.dict.entry.status is DictStatus.Loading) { return () }
         st.dict.entry = parsed.clone()
         if st.dict.entry.status is DictStatus.Ready {
             let hw = st.dict.entry.headword.clone()
@@ -148,11 +167,15 @@ priv fn app_dict_on_ready(mut st: LauncherState, mut vs: LauncherViewState, host
         st.dirty = true
     }
     let _ = vs
-    if st.mode is ViewMode.Root && st.dict.root_loading {
+    if st.dict.root_loading {
+        // app_dict_lookup clears root_loading whenever a different word supersedes it, so a reply
+        // arriving while root_loading stays set fulfills root_query even from another view.
         st.dict.root_entry = parsed
         st.dict.root_loading = false
-        app_rebuild_root_keeping_selection(mut st, host)
-        st.dirty = true
+        if st.mode is ViewMode.Root {
+            app_rebuild_root_keeping_selection(mut st, host)
+            st.dirty = true
+        }
     }
 }
 
@@ -205,30 +228,26 @@ priv fn app_exec_dict_action(mut st: LauncherState, host: HostHandle, action: Ro
         RowActionKind.DictCopySynonym => {
             let w = dict_selected_pill_word(st.dict)
             if w.len() > 0 {
-                host_write_clipboard(host, w)
-                app_set_toast(mut st, "Copied '$w'", now_ns)
+                app_copy_to_clipboard(mut st, host, w, "Copied '$w'", now_ns)
             }
         }
         RowActionKind.DictCopyDefinition => {
             let d = dict_primary_def(st.dict.entry)
             if d.len() > 0 {
                 let txt = "${st.dict.entry.headword}: $d"
-                host_write_clipboard(host, txt)
-                app_set_toast(mut st, "Copied definition", now_ns)
+                app_copy_to_clipboard(mut st, host, txt, "Copied definition", now_ns)
             }
         }
         RowActionKind.DictCopyEtymology => {
             if st.dict.entry.etym_text.len() > 0 {
                 let txt = "${st.dict.entry.headword} — ${st.dict.entry.etym_text}"
-                host_write_clipboard(host, txt)
-                app_set_toast(mut st, "Copied etymology", now_ns)
+                app_copy_to_clipboard(mut st, host, txt, "Copied etymology", now_ns)
             }
         }
         RowActionKind.DictCopyWord => {
             if st.dict.entry.headword.len() > 0 {
                 let hw = st.dict.entry.headword.clone()
-                host_write_clipboard(host, hw)
-                app_set_toast(mut st, "Copied '$hw'", now_ns)
+                app_copy_to_clipboard(mut st, host, hw, "Copied '$hw'", now_ns)
             }
         }
         RowActionKind.DictOpenInApp => {

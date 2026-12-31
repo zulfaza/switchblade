@@ -179,11 +179,61 @@ static void test_ansi_fallback_and_current(void) {
     // Unknown non-printable keycode preserves original scalar.
     assert(ui_resolve_shortcut_scalar(0x00A7u, UI_MOD_CMD, kVK_ISO_Section, NULL, 0u) == 0x00A7u);
 
-    // Current-layout wrapper: fast path and non-ASCII fallback both work.
+    // Current-layout wrapper: fast path, number-row digit resolution, and non-ASCII fallback.
     assert(ui_resolve_shortcut_scalar_current('V', UI_MOD_CMD, kVK_ANSI_V) == 'v');
+    assert(ui_resolve_shortcut_scalar_current('&', UI_MOD_CMD, kVK_ANSI_1) == '1');
+    assert(ui_resolve_shortcut_scalar_current('"', UI_MOD_CMD, kVK_ANSI_3) == '3');
+    assert(ui_resolve_shortcut_scalar_current('\'', UI_MOD_CMD, kVK_ANSI_4) == '4');
+    assert(ui_resolve_shortcut_scalar_current('(', UI_MOD_CMD, kVK_ANSI_5) == '5');
+    assert(ui_resolve_shortcut_scalar_current('!', UI_MOD_CMD, kVK_ANSI_8) == '8');
+    assert(ui_resolve_shortcut_scalar_current('&', 0u, kVK_ANSI_1) == '&');
+    assert(ui_resolve_shortcut_scalar_current('[', UI_MOD_CMD | UI_MOD_OPT, kVK_ANSI_5) == '[');
     assert(ui_resolve_shortcut_scalar_current(0x043Cu, 0u, kVK_ANSI_V) == 0x043Cu);
     uint32_t cur_v = ui_resolve_shortcut_scalar_current(0x043Cu, UI_MOD_CMD, kVK_ANSI_V);
     assert(ui_is_printable_ascii(cur_v));
+}
+
+// #1280: Cmd/Ctrl + number-row keys resolve to ASCII digits on AZERTY and Czech layouts,
+// while letter keys continue to follow the active layout.
+static void test_number_row_digits_across_layouts(UInt32 kbd_type) {
+    static const unsigned short keys[10] = {
+        kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+        kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9, kVK_ANSI_0,
+    };
+    static const char *const ids[] = {
+        "com.apple.keylayout.US",
+        "com.apple.keylayout.German",
+        "com.apple.keylayout.French",
+        "com.apple.keylayout.French-PC",
+        "com.apple.keylayout.French-numerical",
+        "com.apple.keylayout.Belgian",
+        "com.apple.keylayout.Czech",
+        "com.apple.keylayout.ABC-AZERTY",
+    };
+    for (size_t li = 0; li < sizeof(ids) / sizeof(ids[0]); li++) {
+        LoadedLayout l = load_layout(ids[li]);
+        if (!l.layout) continue;
+        for (size_t i = 0; i < 10; i++) {
+            uint32_t want = (uint32_t)('0' + ((i + 1u) % 10u));
+            uint32_t cmd_raw = raw_translate(l.layout, kbd_type, keys[i], (UInt32)(cmdKey >> 8));
+            uint32_t plain_raw = raw_translate(l.layout, kbd_type, keys[i], 0u);
+            assert(ui_resolve_shortcut_scalar(cmd_raw, UI_MOD_CMD, keys[i], l.layout, kbd_type) == want);
+            assert(ui_resolve_shortcut_scalar(plain_raw, UI_MOD_CTRL, keys[i], l.layout, kbd_type) == want);
+            assert(ui_resolve_shortcut_scalar(plain_raw, 0u, keys[i], l.layout, kbd_type) == ui_ascii_lower(plain_raw));
+        }
+        free_layout(&l);
+    }
+    // Option-modified chords keep their Option-level ASCII symbol.
+    assert(ui_resolve_shortcut_scalar('[', UI_MOD_CMD | UI_MOD_OPT, kVK_ANSI_5, NULL, 0u) == '[');
+    // French letter keys keep following AZERTY.
+    LoadedLayout fr = load_layout("com.apple.keylayout.French");
+    if (fr.layout) {
+        uint32_t cmd_a_phys = raw_translate(fr.layout, kbd_type, kVK_ANSI_A, (UInt32)(cmdKey >> 8));
+        uint32_t cmd_q_phys = raw_translate(fr.layout, kbd_type, kVK_ANSI_Q, (UInt32)(cmdKey >> 8));
+        assert(ui_resolve_shortcut_scalar(cmd_a_phys, UI_MOD_CMD, kVK_ANSI_A, fr.layout, kbd_type) == 'q');
+        assert(ui_resolve_shortcut_scalar(cmd_q_phys, UI_MOD_CMD, kVK_ANSI_Q, fr.layout, kbd_type) == 'a');
+        free_layout(&fr);
+    }
 }
 
 static void test_input_source_key_routing(void) {
@@ -251,6 +301,7 @@ int main(void) {
         free_layout(&us);
         test_preserves_ascii_layouts_and_plain_typing(kbd_type);
         test_ansi_fallback_and_current();
+        test_number_row_digits_across_layouts(kbd_type);
         test_input_source_key_routing();
         test_nsevent_cmd_modifier_query();
         test_key_event_repeat_mods();

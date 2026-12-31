@@ -116,6 +116,11 @@ test "chat context wire parses selection, secure exclusion and empty snapshots" 
 
     let clip = ContextAttachment.from_clipboard_text("copied text")
     assert ContextAttachment.chip_label(clip) == "Clipboard · 11 chars"
+    assert ContextAttachment.chip_label(ContextAttachment.from_clipboard_text("7")) == "Clipboard · 1 char"
+    let one_sel = ContextAttachment.parse_wire("2\t1\tBrave\tcom.brave.Browser\t\t\t1\n7")
+    assert ContextAttachment.chip_label(one_sel) == "Selection · Brave · 1 char"
+    let one_bare = ContextAttachment.parse_wire("2\t1\t\t\t\t\t1\n7")
+    assert ContextAttachment.chip_label(one_bare) == "Selection · 1 char"
 }
 
 test "chat context builds the XML prompt and derives the workspace directory" {
@@ -607,7 +612,7 @@ test "permission.asked T\\t3 renders Needs approval pill instead of Failed and r
     assert std.text.contains(rendered, "Needs approval")
     assert !std.text.contains(rendered, "Failed")
 
-    ChatState.resolve_permission(mut st, true, 1_200_000_000)
+    ChatState.resolve_permission(mut st, "", true, 1_200_000_000)
     assert !ChatState.needs_permission(st)
     assert st.pending_perm_id == ""
     assert st.tools[0].state == ToolState.Done
@@ -683,6 +688,30 @@ test "tool summary collapses calls into counted human labels in first-seen order
     assert chat_format_tool_summary(["github_create-issue", "todowrite", "Needs approval", "Needs approval · bash"]) == "1 Github Create Issue, 1 Todowrite, 1 Execute"
     assert chat_tool_label("  WebSearch ") == "Web Search" && chat_tool_label("") == ""
     assert ChatState.tool_summary(ChatState.demo()) == "1 Execute, 2 Web Search"
+}
+
+test "approved shell commands are counted once each in the status line (#995)" {
+    let st = ChatState.new(3)
+    let _ = ChatState.begin_turn(mut st, "Run the tests", 1_000)
+    let sid = ChatState.session_id(st)
+    let dec = OcSseDecoder {}
+    oc_sse_begin_turn(mut dec, sid, false)
+    for (ev, extra, want) in [
+        ("session.tool.input.started", "\"id\":\"c1\",\"name\":\"bash\"", "1 Execute"),
+        ("session.tool.called", "\"id\":\"c1\",\"name\":\"bash\"", "1 Execute"),
+        ("permission.asked", "\"id\":\"per_9\",\"action\":\"bash\"", "1 Execute"),
+        ("permission.replied", "\"reply\":\"once\"", "1 Execute"),
+        ("session.tool.success", "\"id\":\"c1\"", "1 Execute"),
+        ("session.tool.input.started", "\"id\":\"c2\",\"name\":\"bash\"", "2 Execute"),
+        ("session.tool.called", "\"id\":\"c2\",\"name\":\"bash\"", "2 Execute"),
+        ("permission.asked", "\"id\":\"per_10\",\"action\":\"bash\"", "2 Execute"),
+        ("permission.replied", "\"reply\":\"once\"", "2 Execute"),
+        ("session.tool.success", "\"id\":\"c2\"", "2 Execute"),
+    ] {
+        let evs = oc_decode_sse_json(mut dec, "{\"type\":\"$ev\",\"data\":{\"sessionID\":\"$sid\",$extra}}")
+        let _ = ChatState.apply_batch(mut st, evs, 2_000)
+        assert ChatState.tool_summary(st) == want
+    }
 }
 
 test "the chat view shows one calm status line and keeps every glyph on the spine" {

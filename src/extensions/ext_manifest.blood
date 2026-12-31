@@ -4,6 +4,7 @@ namespace switchblade
 @derive(Eq, Copy)
 priv enum TomlSection {
     Root,
+    Extension,
     Capabilities,
     Budget,
     Hooks,
@@ -13,21 +14,6 @@ priv enum TomlSection {
     Command,
     CommandArg,
     Unknown,
-}
-
-@derive(Eq)
-priv enum TomlVal {
-    Str { v: str },
-    Bool { v: bool },
-    Int { v: u64 },
-    StrList { items: Vec<str> },
-    Invalid,
-}
-
-priv struct TomlCursor {
-    src: str
-    pos: u64 = 0
-    line: u32 = 1
 }
 
 priv fn ext_push_diag(mut diags: Vec<ExtDiagnostic>, line: u32, code: str, severity: ExtDiagSeverity, message: str) {
@@ -53,281 +39,6 @@ priv fn ext_warn_if_unknown_icon(mut diags: Vec<ExtDiagnostic>, line: u32, icon:
             ExtDiagSeverity.Warning,
             "unknown icon '$icon' (run 'switchblade ext icons' for built-in names)",
         )
-    }
-}
-
-priv fn toml_skip_inline_ws(mut c: TomlCursor) {
-    while c.pos < c.src.len() {
-        let b = c.src.byte(c.pos)
-        if b == ' ' || b == '\t' || b == '\r' { c.pos = c.pos + 1 } else { break () }
-    }
-}
-
-priv fn toml_skip_to_eol(mut c: TomlCursor) {
-    while c.pos < c.src.len() && c.src.byte(c.pos) != '\n' { c.pos = c.pos + 1 }
-    if c.pos < c.src.len() && c.src.byte(c.pos) == '\n' {
-        c.pos = c.pos + 1
-        c.line = c.line + 1
-    }
-}
-
-priv fn toml_skip_ws_and_comments(mut c: TomlCursor) {
-    while c.pos < c.src.len() {
-        let b = c.src.byte(c.pos)
-        if b == ' ' || b == '\t' || b == '\r' {
-            c.pos = c.pos + 1
-        } else if b == '\n' {
-            c.pos = c.pos + 1
-            c.line = c.line + 1
-        } else if b == '#' {
-            toml_skip_to_eol(mut c)
-        } else {
-            break ()
-        }
-    }
-}
-
-priv fn toml_is_key_byte(b: u8) -> bool {
-    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
-}
-
-priv fn toml_skip_hspace(mut c: TomlCursor) {
-    while c.pos < c.src.len() && (c.src.byte(c.pos) == ' ' || c.src.byte(c.pos) == '\t') {
-        c.pos = c.pos + 1
-    }
-}
-
-/// Consume a TOML multiline basic string line-ending backslash and following whitespace/newlines.
-priv fn toml_skip_line_continuation(mut c: TomlCursor) -> bool {
-    let j = c.pos + 1
-    while j < c.src.len() && (c.src.byte(j) == ' ' || c.src.byte(j) == '\t') { j = j + 1 }
-    let at_nl = j < c.src.len() && (c.src.byte(j) == '\n'
-        || (c.src.byte(j) == '\r' && j + 1 < c.src.len() && c.src.byte(j + 1) == '\n'))
-    if !at_nl { return false }
-    while j < c.src.len() {
-        let b = c.src.byte(j)
-        if b == ' ' || b == '\t' {
-            j = j + 1
-        } else if b == '\n' {
-            j = j + 1
-            c.line = c.line + 1
-        } else if b == '\r' && j + 1 < c.src.len() && c.src.byte(j + 1) == '\n' {
-            j = j + 2
-            c.line = c.line + 1
-        } else {
-            break ()
-        }
-    }
-    c.pos = j
-    true
-}
-
-priv fn toml_parse_string(mut c: TomlCursor, mut diags: Vec<ExtDiagnostic>) -> Option<str> {
-    let q = c.src.byte(c.pos)
-    let start_line = c.line
-    let triple = c.pos + 2 < c.src.len() && c.src.byte(c.pos + 1) == q && c.src.byte(c.pos + 2) == q
-    c.pos = c.pos + (if triple { 3 } else { 1 })
-    if triple && c.pos < c.src.len() {
-        if c.src.byte(c.pos) == '\r' && c.pos + 1 < c.src.len() && c.src.byte(c.pos + 1) == '\n' {
-            c.pos = c.pos + 2
-            c.line = c.line + 1
-        } else if c.src.byte(c.pos) == '\n' {
-            c.pos = c.pos + 1
-            c.line = c.line + 1
-        }
-    }
-    let buf = std.bytes.Bytes.with_capacity(64)
-    let literal = q == '\''
-    while c.pos < c.src.len() {
-        let b = c.src.byte(c.pos)
-        if triple {
-            if b == q && c.pos + 2 < c.src.len() && c.src.byte(c.pos + 1) == q && c.src.byte(c.pos + 2) == q {
-                let extra: u64 = 0
-                while extra < 2 && c.pos + 3 + extra < c.src.len() && c.src.byte(c.pos + 3 + extra) == q {
-                    buf.push_byte(q)
-                    extra = extra + 1
-                }
-                c.pos = c.pos + 3 + extra
-                return .Some(bytes_into_str(buf))
-            }
-            if b == '\n' { c.line = c.line + 1 }
-            if !literal && b == '\\' && c.pos + 1 < c.src.len() {
-                if toml_parse_escape(mut c, mut buf, mut diags, c.line) { continue }
-                if toml_skip_line_continuation(mut c) { continue }
-            }
-            if b != '\r' { buf.push_byte(b) }
-            c.pos = c.pos + 1
-        } else {
-            if b == q {
-                c.pos = c.pos + 1
-                return .Some(bytes_into_str(buf))
-            }
-            if b == '\n' || b == '\r' {
-                ext_push_err(mut diags, start_line, "ext.manifest.syntax", "unterminated string literal")
-                return .None
-            }
-            if !literal && b == '\\' {
-                if c.pos + 1 >= c.src.len() {
-                    ext_push_err(mut diags, start_line, "ext.manifest.syntax", "trailing escape in string")
-                    return .None
-                }
-                if toml_parse_escape(mut c, mut buf, mut diags, start_line) { continue }
-                ext_push_err(mut diags, start_line, "ext.manifest.syntax", "unsupported string escape")
-                c.pos = c.pos + 2
-                continue
-            }
-            buf.push_byte(b)
-            c.pos = c.pos + 1
-        }
-    }
-    ext_push_err(mut diags, start_line, "ext.manifest.syntax", "unterminated string literal")
-    .None
-}
-
-/// Parse a TOML dotted table-header key (bare or single-line quoted segments) up to `]`.
-priv fn toml_parse_header_key(mut c: TomlCursor, line: u32, mut diags: Vec<ExtDiagnostic>) -> Option<Vec<str>> {
-    let parts: Vec<str> = []
-    while true {
-        toml_skip_hspace(mut c)
-        if c.pos >= c.src.len() {
-            ext_push_err(mut diags, line, "ext.manifest.syntax", "malformed section header")
-            return .None
-        }
-        let b = c.src.byte(c.pos)
-        if b == '"' || b == '\'' {
-            if c.pos + 2 < c.src.len() && c.src.byte(c.pos + 1) == b && c.src.byte(c.pos + 2) == b {
-                ext_push_err(mut diags, line, "ext.manifest.syntax", "malformed section header")
-                return .None
-            }
-            let seg = toml_parse_string(mut c, mut diags) ?? return .None
-            parts.push(seg)
-        } else {
-            let start = c.pos
-            while c.pos < c.src.len() && toml_is_key_byte(c.src.byte(c.pos)) { c.pos = c.pos + 1 }
-            if c.pos == start {
-                ext_push_err(mut diags, line, "ext.manifest.syntax", "malformed section header")
-                return .None
-            }
-            parts.push(c.src[start..c.pos].clone())
-        }
-        toml_skip_hspace(mut c)
-        if c.pos < c.src.len() && c.src.byte(c.pos) == '.' {
-            c.pos = c.pos + 1
-            continue
-        }
-        break ()
-    }
-    .Some(parts)
-}
-
-priv fn toml_header_canon(parts: Vec<str>) -> str {
-    let out: str = ""
-    for p in parts { out.push("${p.len()}:$p") }
-    out
-}
-
-priv fn toml_parse_value(mut c: TomlCursor, mut diags: Vec<ExtDiagnostic>) -> TomlVal {
-    toml_skip_inline_ws(mut c)
-    if c.pos >= c.src.len() {
-        ext_push_err(mut diags, c.line, "ext.manifest.syntax", "missing value after '='")
-        return TomlVal.Invalid
-    }
-    let b = c.src.byte(c.pos)
-    if b == '"' || b == '\'' {
-        match toml_parse_string(mut c, mut diags) {
-            .Some(s) => TomlVal.Str { v: s }
-            .None => TomlVal.Invalid
-        }
-    } else if b == '[' {
-        let start_line = c.line
-        c.pos = c.pos + 1
-        let items: Vec<str> = []
-        while c.pos < c.src.len() {
-            toml_skip_ws_and_comments(mut c)
-            if c.pos >= c.src.len() { break () }
-            let cur = c.src.byte(c.pos)
-            if cur == ']' {
-                c.pos = c.pos + 1
-                return TomlVal.StrList { items }
-            }
-            if cur != '"' && cur != '\'' {
-                ext_push_err(mut diags, c.line, "ext.manifest.syntax", "array elements must be quoted strings")
-                toml_skip_to_eol(mut c)
-                return TomlVal.Invalid
-            }
-            match toml_parse_string(mut c, mut diags) {
-                .Some(item) => items.push(item)
-                .None => return TomlVal.Invalid
-            }
-            toml_skip_ws_and_comments(mut c)
-            if c.pos < c.src.len() && c.src.byte(c.pos) == ',' {
-                c.pos = c.pos + 1
-            } else if c.pos < c.src.len() && c.src.byte(c.pos) == ']' {
-                c.pos = c.pos + 1
-                return TomlVal.StrList { items }
-            } else {
-                ext_push_err(mut diags, c.line, "ext.manifest.syntax", "expected ',' or ']' in array")
-                return TomlVal.Invalid
-            }
-        }
-        ext_push_err(mut diags, start_line, "ext.manifest.syntax", "unclosed '[' array")
-        TomlVal.Invalid
-    } else {
-        let start = c.pos
-        while c.pos < c.src.len() {
-            let ch = c.src.byte(c.pos)
-            if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '#' { break () }
-            c.pos = c.pos + 1
-        }
-        let raw = c.src[start..c.pos].clone()
-        if raw == "true" {
-            TomlVal.Bool { v: true }
-        } else if raw == "false" {
-            TomlVal.Bool { v: false }
-        } else {
-            let clean = std.text.replace(raw, "_", "")
-            let parsed: Option<u64> = try std.num.parse_u64(clean)
-            match parsed {
-                .Some(n) => TomlVal.Int { v: n }
-                .None => {
-                    ext_push_err(mut diags, c.line, "ext.manifest.syntax", "invalid TOML value '$raw'")
-                    TomlVal.Invalid
-                }
-            }
-        }
-    }
-}
-
-priv fn ext_expect_str(val: TomlVal, line: u32, key: str, mut diags: Vec<ExtDiagnostic>) -> Option<str> {
-    match val {
-        TomlVal.Str { v } => .Some(v.clone())
-        TomlVal.Invalid => .None
-        _ => {
-            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$key' must be a string")
-            .None
-        }
-    }
-}
-
-priv fn ext_expect_bool(val: TomlVal, line: u32, key: str, mut diags: Vec<ExtDiagnostic>) -> Option<bool> {
-    match val {
-        TomlVal.Bool { v } => .Some(v)
-        TomlVal.Invalid => .None
-        _ => {
-            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$key' must be a boolean")
-            .None
-        }
-    }
-}
-
-priv fn ext_expect_str_list(val: TomlVal, line: u32, key: str, mut diags: Vec<ExtDiagnostic>) -> Option<Vec<str>> {
-    match val {
-        TomlVal.StrList { items } => .Some([s.clone() for s in items])
-        TomlVal.Invalid => .None
-        _ => {
-            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$key' must be an array of strings")
-            .None
-        }
     }
 }
 
@@ -492,9 +203,206 @@ priv fn ext_apply_arg_kv(mut arg: ExtArgSpec, key: str, val: TomlVal, line: u32,
     }
 }
 
+priv fn ext_apply_arg_entry(mut arg: ExtArgSpec, parts: Vec<str>, val: TomlVal, line: u32, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    if parts.len() == 1 {
+        ext_apply_arg_kv(mut arg, parts[0], val, line, strict, mut diags)
+    } else {
+        ext_apply_arg_kv(mut arg, parts[0], TomlVal.Table { entries: [] }, line, strict, mut diags)
+    }
+}
+
+priv fn ext_apply_cmd_entry(mut cmd: ExtCommandSpec, parts: Vec<str>, val: TomlVal, line: u32, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    let head = parts[0]
+    if head == "arguments" || head == "args" {
+        if parts.len() > 1 {
+            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+            return ()
+        }
+        match val {
+            TomlVal.Array { items } => {
+                for item in items {
+                    match item {
+                        TomlVal.Table { entries } => {
+                            let arg = ExtArgSpec {}
+                            for e in entries {
+                                ext_apply_arg_entry(mut arg, e.key, e.val, e.line, strict, mut diags)
+                            }
+                            cmd.args.push(arg)
+                        }
+                        TomlVal.Invalid => ()
+                        _ => {
+                            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+                            return ()
+                        }
+                    }
+                }
+            }
+            TomlVal.Invalid => ()
+            _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+        }
+    } else if parts.len() == 1 {
+        ext_apply_cmd_kv(mut cmd, head, val, line, strict, mut diags)
+    } else {
+        ext_apply_cmd_kv(mut cmd, head, TomlVal.Table { entries: [] }, line, strict, mut diags)
+    }
+}
+
+priv fn ext_apply_leaf_entry(
+    section: TomlSection,
+    mut m: ExtManifest,
+    mut seen_v2: ExtV2Seen,
+    parts: Vec<str>,
+    val: TomlVal,
+    line: u32,
+    strict: bool,
+    mut diags: Vec<ExtDiagnostic>,
+) {
+    let empty_tbl = TomlVal.Table { entries: [] }
+    let key = parts[0]
+    let single = parts.len() == 1
+    match section {
+        TomlSection.Extension => ext_apply_root_kv(mut m, mut seen_v2, key, if single { val } else { empty_tbl }, line, strict, mut diags)
+        TomlSection.Capabilities => ext_apply_caps_kv(mut m, mut seen_v2, key, if single { val } else { empty_tbl }, line, strict, mut diags)
+        TomlSection.Budget => ext_apply_budget_kv(mut m.wasm_grants, key, if single { val } else { empty_tbl }, line, strict, mut diags)
+        TomlSection.Hooks => ext_apply_hooks_kv(mut m.hooks, key, if single { val } else { empty_tbl }, line, strict, mut diags)
+        TomlSection.Widget => {
+            let wi = m.widgets.len() - 1
+            ext_apply_widget_kv(mut m.widgets[wi], key, if single { val } else { empty_tbl }, line, strict, mut seen_v2.widget_diags)
+        }
+        TomlSection.Preference => {
+            let pi = seen_v2.prefs.len() - 1
+            ext_apply_pref_kv(mut seen_v2.prefs[pi], key, if single { val } else { empty_tbl }, line, strict, mut seen_v2.pref_diags)
+        }
+        _ => ()
+    }
+}
+
+priv fn ext_root_subtable_section(name: str, line: u32, mut seen_v2: ExtV2Seen) -> Option<TomlSection> {
+    if name == "capabilities" {
+        .Some(TomlSection.Capabilities)
+    } else if name == "budget" {
+        if !seen_v2.has_budget { seen_v2.has_budget = true; seen_v2.budget_line = line }
+        .Some(TomlSection.Budget)
+    } else if name == "hooks" {
+        if !seen_v2.has_hooks { seen_v2.has_hooks = true; seen_v2.hooks_line = line }
+        .Some(TomlSection.Hooks)
+    } else if name == "extension" {
+        seen_v2.has_legacy_ext = true
+        .Some(TomlSection.Extension)
+    } else if name == "provider" {
+        .Some(TomlSection.Provider)
+    } else {
+        .None
+    }
+}
+
+priv fn ext_apply_root_entry(
+    mut m: ExtManifest,
+    mut seen_v2: ExtV2Seen,
+    parts: Vec<str>,
+    val: TomlVal,
+    line: u32,
+    strict: bool,
+    mut diags: Vec<ExtDiagnostic>,
+) {
+    let head = parts[0]
+    if ext_root_subtable_section(head, line, mut seen_v2) is .Some(sub) {
+        if parts.len() > 1 {
+            let rest = parts.slice(1, parts.len())
+            ext_apply_leaf_entry(sub, mut m, mut seen_v2, rest, val, line, strict, mut diags)
+        } else {
+            match val {
+                TomlVal.Table { entries } => {
+                    for e in entries {
+                        ext_apply_leaf_entry(sub, mut m, mut seen_v2, e.key, e.val, e.line, strict, mut diags)
+                    }
+                }
+                TomlVal.Invalid => ()
+                _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be a table")
+            }
+        }
+        return ()
+    }
+    if head == "commands" || head == "widgets" || head == "preferences" {
+        if parts.len() > 1 {
+            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+            return ()
+        }
+        match val {
+            TomlVal.Array { items } => {
+                for item in items {
+                    match item {
+                        TomlVal.Table { entries } => {
+                            if head == "commands" {
+                                let cmd = ExtCommandSpec { line }
+                                for e in entries {
+                                    ext_apply_cmd_entry(mut cmd, e.key, e.val, e.line, strict, mut diags)
+                                }
+                                m.commands.push(cmd)
+                            } else if head == "preferences" {
+                                seen_v2.prefs.push(ExtPrefDraft { line })
+                                for e in entries {
+                                    ext_apply_leaf_entry(TomlSection.Preference, mut m, mut seen_v2, e.key, e.val, e.line, strict, mut diags)
+                                }
+                            } else {
+                                m.widgets.push(ExtWidgetSpec { line })
+                                for e in entries {
+                                    ext_apply_leaf_entry(TomlSection.Widget, mut m, mut seen_v2, e.key, e.val, e.line, strict, mut diags)
+                                }
+                            }
+                        }
+                        TomlVal.Invalid => ()
+                        _ => {
+                            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+                            return ()
+                        }
+                    }
+                }
+            }
+            TomlVal.Invalid => ()
+            _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+        }
+        return ()
+    }
+    if parts.len() == 1 {
+        ext_apply_root_kv(mut m, mut seen_v2, head, val, line, strict, mut diags)
+    } else {
+        ext_apply_root_kv(mut m, mut seen_v2, head, TomlVal.Table { entries: [] }, line, strict, mut diags)
+    }
+}
+
 priv fn ext_is_shell_bin(name: str) -> bool {
     name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "fish"
         || name == "ksh" || name == "ash" || name == "csh" || name == "tcsh"
+}
+
+priv fn ext_shell_is_posix_family(bin: str) -> bool {
+    bin == "sh" || bin == "bash" || bin == "zsh" || bin == "dash" || bin == "ksh" || bin == "ash"
+}
+
+priv fn ext_shell_long_opt_takes_arg(bin: str, opt: str) -> bool {
+    if bin == "bash" {
+        return opt == "--rcfile" || opt == "--init-file"
+    }
+    if bin == "fish" {
+        return opt == "--debug" || opt == "--debug-output" || opt == "--features"
+            || opt == "--profile" || opt == "--profile-startup"
+    }
+    false
+}
+
+priv fn ext_shell_short_opt_takes_arg(bin: str, flag: u8) -> bool {
+    if ext_shell_is_posix_family(bin) {
+        return flag == 'o' || (bin == "bash" && flag == 'O')
+    }
+    if bin == "fish" {
+        return flag == 'd' || flag == 'o' || flag == 'f' || flag == 'p'
+    }
+    false
+}
+
+priv fn ext_shell_opt_step(argv: Vec<str>, i: u64, takes_arg: bool) -> u64 {
+    if takes_arg && i + 1 < argv.len() && !argv[i + 1].starts_with("-") { i + 2 } else { i + 1 }
 }
 
 priv fn ext_argv_invokes_shell_c(argv: Vec<str>) -> bool {
@@ -516,15 +424,36 @@ priv fn ext_argv_invokes_shell_c(argv: Vec<str>) -> bool {
         bin = script_file_name(argv[idx])
     }
     if !ext_is_shell_bin(bin) { return false }
-    for i: u64 in (idx + 1)..argv.len() {
+    let i = idx + 1
+    while i < argv.len() {
         let a = argv[i]
         if a == "--" { return false }
-        if a == "--command" { return true }
-        if a.len() >= 2 && a.byte(0) == '-' && a.byte(1) != '-' {
-            for j: u64 in 1..a.len() {
-                if a.byte(j) == 'c' { return true }
-            }
+        if a == "--command" || a.starts_with("--command=") { return true }
+        if bin == "fish" && (a == "--init-command" || a.starts_with("--init-command=")) { return true }
+        if a.starts_with("--") {
+            i = ext_shell_opt_step(argv, i, ext_shell_long_opt_takes_arg(bin, a))
+            continue
         }
+        if a.len() >= 2 && a.byte(0) == '-' {
+            for j: u64 in 1..a.len() {
+                let ch = a.byte(j)
+                if ch == 'c' || (bin == "fish" && ch == 'C') { return true }
+            }
+            let last = a.byte(a.len() - 1)
+            i = ext_shell_opt_step(argv, i, ext_shell_short_opt_takes_arg(bin, last))
+            continue
+        }
+        if a == "-" {
+            i = i + 1
+            continue
+        }
+        if a.len() >= 2 && a.byte(0) == '+' && ext_shell_is_posix_family(bin) {
+            let last = a.byte(a.len() - 1)
+            i = ext_shell_opt_step(argv, i, ext_shell_short_opt_takes_arg(bin, last))
+            continue
+        }
+        // First non-option operand is the script file; remaining args belong to the script.
+        return false
     }
     false
 }
@@ -633,8 +562,8 @@ priv fn parse_ext_manifest(raw_src: str, strict: bool) -> ExtParseResult {
     let diags: Vec<ExtDiagnostic> = []
     let section = TomlSection.Root
     let section_scope: str = "manifest root"
-    let seen_keys: Map<str, bool> = Map.new()
-    let seen_tables: Map<str, bool> = Map.new()
+    let section_base: str = ""
+    let tracker = TomlKeyTracker {}
     while c.pos < c.src.len() {
         toml_skip_ws_and_comments(mut c)
         if c.pos >= c.src.len() { break () }
@@ -643,7 +572,7 @@ priv fn parse_ext_manifest(raw_src: str, strict: bool) -> ExtParseResult {
             let is_array = c.pos + 1 < c.src.len() && c.src.byte(c.pos + 1) == '['
             c.pos = c.pos + (if is_array { 2 } else { 1 })
             let h_start = c.pos
-            let parts = match toml_parse_header_key(mut c, line, mut diags) {
+            let parts = match toml_parse_key_path(mut c, line, "malformed section header", mut diags) {
                 .Some(ps) => ps
                 .None => { toml_skip_to_eol(mut c); continue }
             }
@@ -664,10 +593,16 @@ priv fn parse_ext_manifest(raw_src: str, strict: bool) -> ExtParseResult {
                 ext_push_err(mut diags, line, "ext.manifest.syntax", "unexpected tokens after section header")
             }
             toml_skip_to_eol(mut c)
-            seen_keys = Map.new()
             let single = if parts.len() == 1 { parts[0].clone() } else { "" }
             if is_array {
                 section_scope = "[[$hdr]]"
+                let base_opt = toml_record_array_table(mut tracker, parts, hdr, line, mut diags)
+                let .Some(new_base) = base_opt else {
+                    section_base = "!dup#$line;"
+                    section = TomlSection.Unknown
+                    continue
+                }
+                section_base = new_base
                 if single == "commands" {
                     m.commands.push(ExtCommandSpec { line })
                     section = TomlSection.Command
@@ -692,27 +627,15 @@ priv fn parse_ext_manifest(raw_src: str, strict: bool) -> ExtParseResult {
                 }
             } else {
                 section_scope = "[$hdr]"
-                let tbl_key = toml_header_canon(parts)
-                if seen_tables.contains(tbl_key) {
-                    ext_push_err(mut diags, line, "ext.manifest.duplicate_table", "duplicate table '[$hdr]'")
-                } else {
-                    seen_tables.insert(tbl_key, true)
+                let base_opt = toml_record_table(mut tracker, parts, hdr, line, mut diags)
+                let .Some(new_base) = base_opt else {
+                    section_base = "!dup#$line;"
+                    section = TomlSection.Unknown
+                    continue
                 }
-                if single == "capabilities" {
-                    section = TomlSection.Capabilities
-                } else if single == "budget" {
-                    seen_v2.has_budget = true
-                    seen_v2.budget_line = line
-                    section = TomlSection.Budget
-                } else if single == "hooks" {
-                    seen_v2.has_hooks = true
-                    seen_v2.hooks_line = line
-                    section = TomlSection.Hooks
-                } else if single == "extension" {
-                    seen_v2.has_legacy_ext = true
-                    section = TomlSection.Root
-                } else if single == "provider" {
-                    section = TomlSection.Provider
+                section_base = new_base
+                if ext_root_subtable_section(single, line, mut seen_v2) is .Some(sub) {
+                    section = sub
                 } else {
                     ext_push_unknown_key(mut diags, strict, line, "manifest", "[$hdr]")
                     section = TomlSection.Unknown
@@ -721,62 +644,44 @@ priv fn parse_ext_manifest(raw_src: str, strict: bool) -> ExtParseResult {
             continue
         }
 
-        let key_opt: Option<str> = if c.src.byte(c.pos) == '"' || c.src.byte(c.pos) == '\'' {
-            toml_parse_string(mut c, mut diags)
-        } else {
-            let k_start = c.pos
-            while c.pos < c.src.len() && toml_is_key_byte(c.src.byte(c.pos)) { c.pos = c.pos + 1 }
-            if c.pos == k_start {
-                ext_push_err(mut diags, line, "ext.manifest.syntax", "expected key name")
-                Option<str>.None
-            } else {
-                Option<str>.Some(c.src[k_start..c.pos].clone())
-            }
-        }
-        let key = match key_opt {
-            .Some(k) => k
+        let parts = match toml_parse_key_path(mut c, line, "expected key name", mut diags) {
+            .Some(ps) => ps
             .None => { toml_skip_to_eol(mut c); continue }
         }
+        let key_disp = toml_key_display(parts)
         toml_skip_inline_ws(mut c)
         if c.pos >= c.src.len() || c.src.byte(c.pos) != '=' {
-            ext_push_err(mut diags, line, "ext.manifest.syntax", "expected '=' after key '$key'")
+            ext_push_err(mut diags, line, "ext.manifest.syntax", "expected '=' after key '$key_disp'")
             toml_skip_to_eol(mut c)
             continue
         }
         c.pos = c.pos + 1
         let val = toml_parse_value(mut c, mut diags)
-        toml_skip_inline_ws(mut c)
-        if c.pos < c.src.len() && c.src.byte(c.pos) != '\n' && c.src.byte(c.pos) != '#' {
-            ext_push_err(mut diags, c.line, "ext.manifest.syntax", "unexpected trailing tokens after value for '$key'")
+        if !(val is TomlVal.Invalid) {
+            toml_skip_inline_ws(mut c)
+            if c.pos < c.src.len() && c.src.byte(c.pos) != '\n' && c.src.byte(c.pos) != '#' {
+                ext_push_err(mut diags, c.line, "ext.manifest.syntax", "unexpected trailing tokens after value for '$key_disp'")
+            }
         }
         toml_skip_to_eol(mut c)
-        if seen_keys.contains(key) {
-            ext_push_err(mut diags, line, "ext.manifest.duplicate_key", "duplicate key '$key' in $section_scope")
+        if !toml_record_kv(mut tracker, section_base, parts, key_disp, section_scope, line, mut diags) {
             continue
         }
-        seen_keys.insert(key.clone(), true)
 
         match section {
-            TomlSection.Root => ext_apply_root_kv(mut m, mut seen_v2, key, val, line, strict, mut diags)
-            TomlSection.Capabilities => ext_apply_caps_kv(mut m, mut seen_v2, key, val, line, strict, mut diags)
-            TomlSection.Budget => ext_apply_budget_kv(mut m.wasm_grants, key, val, line, strict, mut diags)
-            TomlSection.Hooks => ext_apply_hooks_kv(mut m.hooks, key, val, line, strict, mut diags)
+            TomlSection.Root => ext_apply_root_entry(mut m, mut seen_v2, parts, val, line, strict, mut diags)
+            TomlSection.Extension | TomlSection.Capabilities | TomlSection.Budget
+                | TomlSection.Hooks | TomlSection.Widget | TomlSection.Preference => {
+                ext_apply_leaf_entry(section, mut m, mut seen_v2, parts, val, line, strict, mut diags)
+            }
             TomlSection.Command => {
                 let ci = m.commands.len() - 1
-                ext_apply_cmd_kv(mut m.commands[ci], key, val, line, strict, mut diags)
+                ext_apply_cmd_entry(mut m.commands[ci], parts, val, line, strict, mut diags)
             }
             TomlSection.CommandArg => {
                 let ci = m.commands.len() - 1
                 let ai = m.commands[ci].args.len() - 1
-                ext_apply_arg_kv(mut m.commands[ci].args[ai], key, val, line, strict, mut diags)
-            }
-            TomlSection.Widget => {
-                let wi = m.widgets.len() - 1
-                ext_apply_widget_kv(mut m.widgets[wi], key, val, line, strict, mut seen_v2.widget_diags)
-            }
-            TomlSection.Preference => {
-                let pi = seen_v2.prefs.len() - 1
-                ext_apply_pref_kv(mut seen_v2.prefs[pi], key, val, line, strict, mut seen_v2.pref_diags)
+                ext_apply_arg_entry(mut m.commands[ci].args[ai], parts, val, line, strict, mut diags)
             }
             TomlSection.Provider | TomlSection.Unknown => ()
         }

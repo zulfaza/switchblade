@@ -171,11 +171,76 @@ static void test_link_queue_oversized_overflow_and_clear(void) {
     assert(link[0] == L'\0');
 }
 
+static void test_toast_allowed(void) {
+    // #1040: matching bound host is allowed regardless of Show Tray Icon visibility.
+    assert(tray_toast_allowed(1u, 1u));
+    assert(tray_toast_allowed(42u, 42u));
+    // Unbound/shut-down, zero, or mismatched hosts are rejected.
+    assert(!tray_toast_allowed(0u, 0u));
+    assert(!tray_toast_allowed(0u, 1u));
+    assert(!tray_toast_allowed(1u, 0u));
+    assert(!tray_toast_allowed(1u, 2u));
+}
+
+static void test_toggle_guard_blur_bounce(void) {
+    TrayToggleGuard g = { 0 };
+
+    // Hidden panel: clicking the tray icon opens it.
+    tray_toggle_note_down(&g, 1000u);
+    assert(tray_toggle_should_post(&g, true, 1060u));
+
+    // Panel open, taskbar steals focus on mouse-down BEFORE WM_LBUTTONDOWN arrives.
+    tray_toggle_note_panel(&g, true, false, 1100u);
+    tray_toggle_note_panel(&g, false, true, 3000u);
+    tray_toggle_note_down(&g, 3005u);
+    assert(!tray_toggle_should_post(&g, true, 3080u));
+    // Immediately clicking again opens the panel (the blur-hide was consumed once).
+    tray_toggle_note_down(&g, 3150u);
+    assert(tray_toggle_should_post(&g, true, 3200u));
+
+    // Panel open, WM_LBUTTONDOWN arrives BEFORE blur-hide, and user holds for 800 ms.
+    tray_toggle_note_panel(&g, true, false, 4000u);
+    tray_toggle_note_down(&g, 5000u);
+    tray_toggle_note_panel(&g, false, true, 5010u);
+    assert(!tray_toggle_should_post(&g, true, 5800u));
+
+    // Shell delivers NIN_SELECT without a preceding WM_LBUTTONDOWN.
+    tray_toggle_note_panel(&g, true, false, 6000u);
+    tray_toggle_note_panel(&g, false, true, 7000u);
+    assert(!tray_toggle_should_post(&g, true, 7120u));
+    assert(tray_toggle_should_post(&g, true, 7200u));
+
+    // Clicking elsewhere on the taskbar blurs the panel; a later tray click opens it.
+    tray_toggle_note_panel(&g, true, false, 8000u);
+    tray_toggle_note_panel(&g, false, true, 9000u);
+    tray_toggle_note_down(&g, 9000u + SB_TRAY_BLUR_SUPPRESS_MS + 50u);
+    assert(tray_toggle_should_post(&g, true, 9000u + SB_TRAY_BLUR_SUPPRESS_MS + 100u));
+
+    // Hiding via Escape/hotkey (from_blur == false) never suppresses the next click.
+    tray_toggle_note_panel(&g, true, false, 10000u);
+    tray_toggle_note_panel(&g, false, false, 10500u);
+    tray_toggle_note_down(&g, 10550u);
+    assert(tray_toggle_should_post(&g, true, 10600u));
+
+    // Panel still visible when NIN_SELECT arrives (no blur occurred): toggle closes it.
+    tray_toggle_note_panel(&g, true, false, 11000u);
+    tray_toggle_note_down(&g, 12000u);
+    assert(tray_toggle_should_post(&g, true, 12050u));
+
+    // Stale WM_LBUTTONDOWN (dragged off) does not suppress a later NIN_KEYSELECT.
+    tray_toggle_note_panel(&g, true, false, 13000u);
+    tray_toggle_note_down(&g, 14000u);
+    tray_toggle_note_panel(&g, false, true, 14005u);
+    assert(tray_toggle_should_post(&g, false, 16000u));
+}
+
 int main(void) {
     test_simultaneous_notifications_preserve_fifo();
     test_notify_queue_wrap_full_rollback_and_clear();
     test_link_queue_overlapping_balloons();
     test_link_queue_oversized_overflow_and_clear();
+    test_toast_allowed();
+    test_toggle_guard_blur_bounce();
     printf("tray_notify_win_core_test: ok\n");
     return 0;
 }

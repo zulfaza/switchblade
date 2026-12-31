@@ -99,6 +99,7 @@ typedef struct {
     size_t    pending_len;
     bool      apps_dirty;
     bool      files_dirty;
+    bool      overflow_pending;
 } LinuxWatch;
 
 void sb_watch_app_dirs_init(LinuxWatch *w);

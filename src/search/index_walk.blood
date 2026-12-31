@@ -6,6 +6,81 @@ priv struct WalkNode {
     depth: u32
 }
 
+/// Darwin `SF_DATALESS` (`<sys/stat.h>`): cloud-only file or directory awaiting File Provider download.
+priv const DARWIN_SF_DATALESS: u32 = 0x4000_0000
+/// Darwin `IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES`, `IOPOL_SCOPE_THREAD`, `IOPOL_MATERIALIZE_DATALESS_FILES_OFF`.
+priv const DARWIN_IOPOL_DATALESS: i32 = 3
+priv const DARWIN_IOPOL_SCOPE_THREAD: i32 = 1
+priv const DARWIN_IOPOL_DATALESS_OFF: i32 = 1
+
+/// macOS thread-scoped VFS dataless materialization policy (provided at `main`, `dev`, and tests).
+pub shareable extern service DarwinIoPolicy {
+    @target(os = "macos") fn get(iotype: i32, scope: i32) -> i32 = "getiopolicy_np";
+    @target(os = "macos") fn set(iotype: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np";
+}
+
+@derive(Copy)
+priv struct DatalessGuard {
+    prev: i32
+    restore: bool
+}
+
+/// Disable dataless materialization on the calling thread only so an offloaded iCloud directory
+/// evicted between `lstat` and `__getdirentries64` fails with `EDEADLK` instead of blocking.
+priv fn idx_dataless_enter() -> DatalessGuard needs { DarwinIoPolicy } {
+    if std.os.target() is .MacOs {
+        let prev = DarwinIoPolicy.get(DARWIN_IOPOL_DATALESS, DARWIN_IOPOL_SCOPE_THREAD)
+        if prev < 0 || prev == DARWIN_IOPOL_DATALESS_OFF {
+            return DatalessGuard { prev, restore: false }
+        }
+        if DarwinIoPolicy.set(DARWIN_IOPOL_DATALESS, DARWIN_IOPOL_SCOPE_THREAD, DARWIN_IOPOL_DATALESS_OFF) != 0 {
+            return DatalessGuard { prev, restore: false }
+        }
+        DatalessGuard { prev, restore: true }
+    } else {
+        DatalessGuard { prev: 0, restore: false }
+    }
+}
+
+priv fn idx_dataless_leave(guard: DatalessGuard) needs { DarwinIoPolicy } {
+    if !guard.restore { return () }
+    if std.os.target() is .MacOs {
+        let _ = DarwinIoPolicy.set(DARWIN_IOPOL_DATALESS, DARWIN_IOPOL_SCOPE_THREAD, guard.prev)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn idx_flags_dataless(flags: u32) -> bool {
+    (flags & DARWIN_SF_DATALESS) != 0
+}
+
+/// True on macOS when `dir` is marked `SF_DATALESS`, so the walker skips opening it altogether.
+/// Missing paths (including virtual `Fs` test paths) return `false`.
+priv fn idx_dir_is_dataless(dir: str) -> bool needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return false }
+    let st = (try std.os.lstat(dir)).ok() ?? return false
+    idx_flags_dataless(std.sys.stat_flags(st))
+}
+
+/// Narrow directory-skip predicate so live walks skip `SF_DATALESS` folders before `Fs.list`
+/// without forcing `std.os.Libc` onto pure `std.sys.Fs` unit tests.
+priv service IdxDirGuard {
+    fn is_dataless(dir: str) -> bool
+}
+
+priv layer IdxDirGuardNone: IdxDirGuard {
+    fn is_dataless(dir: str) -> bool { let _ = dir; false }
+}
+
+priv layer IdxDirGuardOs: IdxDirGuard needs { std.os.Libc } {
+    fn is_dataless(dir: str) -> bool { idx_dir_is_dataless(dir) }
+}
+
+priv fn idx_list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs, IdxDirGuard } {
+    if IdxDirGuard.is_dataless(dir) { return [] }
+    std.sys.Fs.list(dir) ?? []
+}
+
 priv fn idx_trim_root(root: str, home: str) -> str {
     let base = if root.len() > 0 { root } else { home }
     trim_trailing_slash(base)
@@ -66,7 +141,7 @@ priv struct ParentDirCache {
 priv fn idx_resolve_parent_cache(mut cache: ParentDirCache, parent: str, home: str) {
     if cache.parent != parent || cache.home != home {
         let disp = format_dir_display(parent, home)
-        let low = idx_lower(disp)
+        let low = idx_dir_lower(parent, disp)
         let (dm, dbi) = ascii_masks(low)
         cache.parent = parent.clone()
         cache.home = home.clone()
@@ -89,11 +164,11 @@ priv fn idx_walk_new_dir(mut idx: SearchIndex, dir: str, home: str, root: str, m
         let lowered = idx_lower(item.name)
         if is_dir && lowered.ends_with(".app") { continue }
         let child = path_join_child(dir, item.name)
-        let _ = idx_upsert_cached(mut idx, child, home, root, max_depth, filter, mut cache)
+        let _ = idx_upsert_cached(mut idx, child, home, root, max_depth, filter, mut cache, true)
     }
 }
 
-priv fn idx_upsert_cached(mut idx: SearchIndex, abs_path: str, home: str, root: str, max_depth: u32, filter: FileIgnoreFilter, mut cache: ParentDirCache) -> bool needs { std.sys.Fs } {
+priv fn idx_upsert_cached(mut idx: SearchIndex, abs_path: str, home: str, root: str, max_depth: u32, filter: FileIgnoreFilter, mut cache: ParentDirCache, descend: bool) -> bool needs { std.sys.Fs } {
     let base = idx_trim_root(root, home)
     if base.len() == 0 { return false }
     let rel = idx_rel_of(abs_path, base) ?? return false
@@ -124,7 +199,7 @@ priv fn idx_upsert_cached(mut idx: SearchIndex, abs_path: str, home: str, root: 
         let m = idx_masks_for(entry, lower, cache.dir_mask, cache.dir_bi, cache.dir_last)
         added = idx_put(mut idx, entry, m)
     }
-    if (added || self_excluded) && entry_is_dir && depth < max_depth {
+    if descend && (added || self_excluded) && entry_is_dir && depth < max_depth {
         let before = idx.live
         idx_walk_new_dir(mut idx, abs_path, home, base, max_depth, filter, mut cache)
         if idx.live != before { added = true }
@@ -135,7 +210,7 @@ priv fn idx_upsert_cached(mut idx: SearchIndex, abs_path: str, home: str, root: 
 /// Incrementally indexes one live path, matching the full walk's masks bit for bit.
 pub fn SearchIndex.upsert_path(mut idx: SearchIndex, abs_path: str, home: str, root: str, max_depth: u32) -> bool needs { std.sys.Fs } {
     let cache = ParentDirCache {}
-    idx_upsert_cached(mut idx, abs_path, home, root, max_depth, FileIgnoreFilter {}, mut cache)
+    idx_upsert_cached(mut idx, abs_path, home, root, max_depth, FileIgnoreFilter {}, mut cache, true)
 }
 
 priv fn idx_is_win_like(path: str, win: bool) -> bool {
@@ -186,6 +261,10 @@ priv fn idx_normalize_roots(raw_roots: Vec<str>) -> Vec<str> {
 }
 
 priv fn idx_normalize_roots_for(raw_roots: Vec<str>, win: bool) -> Vec<str> {
+    idx_normalize_roots_impl(raw_roots, win, true)
+}
+
+priv fn idx_normalize_roots_impl(raw_roots: Vec<str>, win: bool, drop_covered: bool) -> Vec<str> {
     if raw_roots.len() == 0 { return [] }
     let keys: Vec<str> = []
     let kept: Vec<str> = []
@@ -201,7 +280,7 @@ priv fn idx_normalize_roots_for(raw_roots: Vec<str>, win: bool) -> Vec<str> {
             keys.push(key)
         }
     }
-    if kept.len() <= 1 { return kept }
+    if !drop_covered || kept.len() <= 1 { return kept }
     let out: Vec<str> = []
     for i: u64 in 0..kept.len() {
         let covered = for j: u64 in 0..kept.len() {
@@ -231,7 +310,7 @@ priv fn idx_match_root(abs_path: str, roots: Vec<str>, home: str) -> Option<str>
     best
 }
 
-/// Applies a C watcher delta: U path upserts, D path tombstones, F asks for a full rescan.
+/// Applies a C watcher delta: U path upserts, L leaf-only upserts (dataless dirs), D tombstones, F full rescan.
 pub fn SearchIndex.apply_delta_tsv(mut idx: SearchIndex, raw: str, home: str, custom_roots: Vec<str>, max_depth: u32) -> (bool, bool) needs { std.sys.Fs } {
     SearchIndex.apply_delta_tsv_filtered(mut idx, raw, home, custom_roots, max_depth, FileIgnoreFilter {})
 }
@@ -240,7 +319,9 @@ pub fn SearchIndex.apply_delta_tsv(mut idx: SearchIndex, raw: str, home: str, cu
 pub fn SearchIndex.apply_delta_tsv_filtered(mut idx: SearchIndex, raw: str, home: str, custom_roots: Vec<str>, max_depth: u32, filter: FileIgnoreFilter) -> (bool, bool) needs { std.sys.Fs } {
     let changed = false
     let needs_full = false
-    let roots = idx_normalize_roots(custom_roots)
+    // Keep nested included roots (such as ~/Dropbox/Work or ~/pictures) so idx_match_root picks
+    // the most specific root and measures depth from it instead of from home.
+    let roots = idx_normalize_roots_impl(custom_roots, std.os.windows(), false)
     let cache = ParentDirCache {}
     let saw_upsert = false
     let has_filter = !filter.is_empty()
@@ -251,12 +332,13 @@ pub fn SearchIndex.apply_delta_tsv_filtered(mut idx: SearchIndex, raw: str, home
         if cols[0] == "F" {
             needs_full = true
         } else if cols.len() >= 2 && cols[1].len() > 0 {
-            if cols[0] == "U" {
+            if cols[0] == "U" || cols[0] == "L" {
+                let descend = cols[0] == "U"
                 if idx_match_root(cols[1], roots, home) is .Some(root) {
-                    let ok = if !has_filter && !saw_upsert && (std.text.find_byte_from(raw, raw_line.len() + 1, |b: u8| -> bool { b == 'U' }) is .None) {
+                    let ok = if descend && !has_filter && !saw_upsert && (std.text.find_byte_from(raw, raw_line.len() + 1, |b: u8| -> bool { b == 'U' }) is .None) {
                         SearchIndex.upsert_path(mut idx, cols[1], home, root, max_depth)
                     } else {
-                        idx_upsert_cached(mut idx, cols[1], home, root, max_depth, filter, mut cache)
+                        idx_upsert_cached(mut idx, cols[1], home, root, max_depth, filter, mut cache, descend)
                     }
                     saw_upsert = true
                     if ok { changed = true }
@@ -285,11 +367,11 @@ priv fn idx_scan_dir_files_only(
     filter: FileIgnoreFilter,
     mut idx: SearchIndex,
     mut queue: Vec<WalkNode>,
-) needs { std.sys.Fs } {
-    let items: Vec<std.sys.DirEntry> = std.sys.Fs.list(cur_dir) ?? []
+) needs { std.sys.Fs, IdxDirGuard } {
+    let items: Vec<std.sys.DirEntry> = idx_list_dir(cur_dir)
     if items.len() > 0 {
         let dir_disp = format_dir_display(cur_dir, home)
-        let dir_lower = idx_lower(dir_disp)
+        let dir_lower = idx_dir_lower(cur_dir, dir_disp)
         let (dir_mask, dir_bi) = ascii_masks(dir_lower)
         let dir_last: u8 = if dir_lower.len() > 0 { dir_lower.byte(dir_lower.len() - 1) } else { 0 }
         let dir_info = IndexDir { path: cur_dir.clone(), lower: dir_lower, disp: dir_disp }
@@ -337,7 +419,7 @@ priv fn idx_new_index(init_cap: u64) -> SearchIndex {
 /// Drains a breadth-first walk queue, indexing each directory and enqueueing its children.
 /// Any directory matching `skip_dirs` (case- and separator-insensitively) is skipped so Known
 /// Folders already drained in the priority pass (such as `OneDrive\Desktop`) are never re-walked.
-priv fn idx_drain_walk(mut idx: SearchIndex, mut queue: Vec<WalkNode>, home: str, max_depth: u32, max_entries: u64, skip_dirs: Vec<str>, filter: FileIgnoreFilter) needs { std.sys.Fs } {
+priv fn idx_drain_walk(mut idx: SearchIndex, mut queue: Vec<WalkNode>, home: str, max_depth: u32, max_entries: u64, skip_dirs: Vec<str>, filter: FileIgnoreFilter) needs { std.sys.Fs, IdxDirGuard } {
     let q_head: u64 = 0
     let has_filter = !filter.is_empty()
     let walk_platform = if std.os.windows() { Platform.Windows } else { filter.platform }
@@ -387,15 +469,87 @@ priv fn index_files_soa_filtered(home: str, custom_roots: Vec<str>, max_depth: u
     index_files_soa_configured(home, custom_roots, max_depth, max_entries, win_env, filter, [])
 }
 
+/// Promotes configured Linux XDG Desktop/Downloads/Documents directories under `base_home` ahead
+/// of the English fallback names and the rest of `home` so localized folders survive the entry cap.
+priv fn idx_promote_xdg_dirs(
+    base_home: str,
+    xdg_env: XdgDirsEnv,
+    max_depth: u32,
+    filter: FileIgnoreFilter,
+    mut prio: Vec<WalkNode>,
+    mut rest: Vec<WalkNode>,
+    mut skip_dirs: Vec<str>,
+) needs { std.sys.Fs } {
+    let xdg_dirs = xdg_priority_dirs(base_home, xdg_env)
+    if xdg_dirs.is_empty() { return () }
+    let has_filter = !filter.is_empty()
+    let front: Vec<WalkNode> = []
+    for xd in xdg_dirs {
+        let norm = idx_root_key(xd, false)
+        if !idx_root_covers(base_home, norm, false) { continue }
+        let rel = idx_rel_of_for(norm, base_home, false) ?? continue
+        let comps: Vec<str> = std.text.split(rel, "/")
+        let depth = comps.len().to_u32()
+        if depth == 0 || depth >= max_depth { continue }
+        let cur = base_home.clone()
+        let ok = for c in comps {
+            cur = path_join_child(cur, c)
+            if has_filter && filter.excludes_dir_subtree(cur) { break false }
+            let st = match (try std.sys.Fs.stat(cur)).ok() {
+                .Some(s) => s
+                .None => break false
+            }
+            if !(st.kind is std.sys.FileKind.Dir) { break false }
+        } else { true }
+        if !ok { continue }
+        let dup = for n in front { if n.dir == norm { break true } } else { false }
+        if dup { continue }
+        front.push(WalkNode { dir: norm.clone(), depth })
+        if depth > 1 { skip_dirs.push(norm.clone()) }
+        prio.retain(|n: WalkNode| -> bool { n.dir != norm })
+        rest.retain(|n: WalkNode| -> bool { n.dir != norm })
+    }
+    if !front.is_empty() {
+        for n in prio { front.push(n.clone()) }
+        prio = front
+    }
+}
+
 /// Files-only SoA indexer honoring user exclusions (`filter`) and additive `include_folders`.
 /// When `custom_roots` (CLI `--root`) is non-empty it replaces the default walk unchanged.
 /// Otherwise `include_folders` are walked right after Desktop/Downloads/Documents and before the
 /// rest of `home` so they survive the entry cap; exclusions always win.
 priv fn index_files_soa_configured(home: str, custom_roots: Vec<str>, max_depth: u32, max_entries: u64, win_env: WinEnv, filter: FileIgnoreFilter, include_folders: Vec<str>) -> SearchIndex needs { std.sys.Fs } {
+    index_files_soa_with_xdg(home, custom_roots, max_depth, max_entries, win_env, filter, include_folders, XdgDirsEnv {})
+}
+
+/// Files-only SoA indexer also accepting captured Linux XDG user-directory environment overrides.
+priv fn index_files_soa_with_xdg(home: str, custom_roots: Vec<str>, max_depth: u32, max_entries: u64, win_env: WinEnv, filter: FileIgnoreFilter, include_folders: Vec<str>, xdg_env: XdgDirsEnv) -> SearchIndex needs { std.sys.Fs } {
+    provide { IdxDirGuardNone } {
+        idx_files_soa_impl(home, custom_roots, max_depth, max_entries, win_env, filter, include_folders, xdg_env)
+    }
+}
+
+/// Live host entrypoint for `index_files_soa_with_xdg`: disables thread-scoped dataless
+/// materialization on macOS and skips `SF_DATALESS` directories before opening them.
+priv fn index_files_soa_live(home: str, custom_roots: Vec<str>, max_depth: u32, max_entries: u64, win_env: WinEnv, filter: FileIgnoreFilter, include_folders: Vec<str>, xdg_env: XdgDirsEnv) -> SearchIndex needs { std.sys.Fs, std.os.Libc, DarwinIoPolicy } {
+    let dl_guard = idx_dataless_enter()
+    defer idx_dataless_leave(dl_guard)
+    provide { IdxDirGuardOs } {
+        idx_files_soa_impl(home, custom_roots, max_depth, max_entries, win_env, filter, include_folders, xdg_env)
+    }
+}
+
+priv fn idx_files_soa_impl(home: str, custom_roots: Vec<str>, max_depth: u32, max_entries: u64, win_env: WinEnv, filter: FileIgnoreFilter, include_folders: Vec<str>, xdg_env: XdgDirsEnv) -> SearchIndex needs { std.sys.Fs, IdxDirGuard } {
     // Reserve the normal walk and its watcher headroom once. Otherwise Vec
     // doubles at 32K and leaves the old entry buffer resident after indexing.
     let capacity = if max_entries >= INDEX_MAX_ENTRIES { INDEX_LIVE_CAP } else { max_entries }
     let idx = idx_new_index(capacity)
+    let home_win = std.os.windows() || filter.platform.is_windows() || is_win_drive_prefix(home) || is_win_unc_path(home)
+    let home_len = path_trimmed_len_on(home, home_win)
+    if home_len > 0 && !is_path_sep_on(home.byte(home_len - 1), home_win) {
+        idx.home_lower = idx_lower(home[0..home_len].clone())
+    }
     let queue: Vec<WalkNode> = Vec.with_capacity(512)
     let roots = idx_normalize_roots(custom_roots)
     if roots.len() > 0 {
@@ -424,6 +578,8 @@ priv fn index_files_soa_configured(home: str, custom_roots: Vec<str>, max_depth:
                         rest.retain(|n: WalkNode| -> bool { !path_eq_win_trimmed(n.dir, kd) })
                     }
                 }
+            } else if (std.os.linux() || walk_platform.is_linux()) && max_depth > 1 {
+                idx_promote_xdg_dirs(base_home, xdg_env, max_depth, filter, mut prio, mut rest, mut skip_dirs)
             }
         }
         let prio_dirs: Vec<str> = if extras.len() > 0 { [node.dir.clone() for node in prio] } else { [] }

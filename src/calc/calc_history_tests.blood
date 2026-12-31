@@ -81,8 +81,9 @@ test "copying or pasting a Root answer through its primary action records it, an
             app_exec_root_action(mut st, mut vs, host, 0, calc_copy, 1000)
             assert !st.visible
             assert st.calc_history.items.len() == 1
-            assert st.calc_history.items[0].is_calc() && st.calc_history.items[0].copy_text == "1440"
+            assert st.calc_history.items[0].is_calc() && st.calc_history.items[0].title == "1440" && st.calc_history.items[0].copy_text == "1440"
             assert st.calc_history.items[0].full_text() == "${st.calc_history.items[0].expr} = 1440"
+            assert calc_history_filter(st.calc_history.items, "1440").len() == 1
 
             // ⌘↵ on a crypto conversion pastes and records a Crypto entry.
             ch_type(mut st, mut vs, host, "0.5 btc in eur")
@@ -273,12 +274,12 @@ test "calculator history persists 0600 in an isolated home and reloads identical
         defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
         let iso_home = resolve_store_home("/Users/demo", tmp)
         let h = CalcHistory.demo(1_795_608_000)
-        provide { switchblade_host.DesktopHost, Store.Live } { save_calc_history_tsv(iso_home, CalcHistory.encode_tsv(h)) }
+        provide { switchblade_host.DesktopHost, Store.Live } { assert save_calc_history(iso_home, h) }
         let path = host_data_path(iso_home, "calc-history.tsv")
         let stat = std.sys.Fs.lstat(path)?
         assert stat.kind is std.sys.FileKind.File
         if !std.os.windows() { assert (stat.mode & 511u16) == 384u16 }
-        let loaded = CalcHistory.decode_tsv(load_calc_history_tsv(iso_home))
+        let loaded = load_calc_history(iso_home)
         assert loaded.items.len() == 6 && loaded.items[0].copy_text == "45567.13"
     }
 }
@@ -321,5 +322,56 @@ test "⌘E puts the answer with its unit in the search field and records it" {
         app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1100)
         app_handle_key(mut st, mut vs, host, 'e', MOD_CMD, 1200)
         assert st.calc_history.items[0].expr == "24 * 60" && st.calc_history.items[0].copy_text == "1440"
+    }
+}
+
+priv layer Store.CalcNoWrite: Store {
+    fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; false }
+    fn read_private(path: str) -> str { let _ = path; "" }
+    fn read_private_checked(path: str) -> ConfigRead { let _ = path; ConfigRead.Missing }
+    fn read_private_bytes(_path: str) -> BytesRead { BytesRead.Missing }
+    fn write_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
+    fn write_private_bytes(_path: str, _data: [u8]) -> bool { false }
+    fn unlink(path: str) { let _ = path }
+}
+
+test "calculator history keeps entries and reports when delete or clear cannot save (#1460)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        provide { Store.CalcNoWrite } {
+            let st = test_launcher(ViewMode.CalcHistory, false)
+            st.home = "/tmp/sb-calc-nowrite"
+            st.visible = true
+            st.calc_history = CalcHistory.demo(1_764_590_400)
+            st.selected = 2
+            rec_key(mut st, mut vs, host, 127, 51, MOD_CMD, 200)
+            assert st.calc_history.items.len() == 6 && st.calc_history.filtered.len() == 6 && st.selected == 2
+            assert st.overlay.toast == CALC_HISTORY_SAVE_FAILED_TOAST
+
+            app_clear_toast(mut st)
+            app_exec_calc_history_action(mut st, host, RowActionKind.CalcHistoryClear, 300)
+            assert st.calc_history.items.len() == 6 && st.calc_history.filtered.len() == 6 && st.selected == 2
+            assert st.overlay.toast == CALC_HISTORY_SAVE_FAILED_TOAST
+        }
+
+        // An unreadable history file also refuses delete/clear and keeps the in-memory list.
+        let bad = test_launcher(ViewMode.CalcHistory, false)
+        bad.home = "/tmp/sb-calc-unreadable"
+        bad.visible = true
+        bad.calc_history = CalcHistory.demo(1_764_590_400)
+        bad.calc_history.read_failed = true
+        app_exec_calc_history_action(mut bad, host, RowActionKind.CalcHistoryDelete, 400)
+        assert bad.calc_history.items.len() == 6 && bad.overlay.toast == CALC_HISTORY_SAVE_FAILED_TOAST
+
+        // With a working store, both delete and clear still remove entries.
+        let ok = test_launcher(ViewMode.CalcHistory, false)
+        ok.home = "/tmp/sb-calc-ok"
+        ok.visible = true
+        ok.calc_history = CalcHistory.demo(1_764_590_400)
+        app_exec_calc_history_action(mut ok, host, RowActionKind.CalcHistoryDelete, 500)
+        assert ok.calc_history.items.len() == 5 && ok.overlay.toast == ""
+        app_exec_calc_history_action(mut ok, host, RowActionKind.CalcHistoryClear, 600)
+        assert ok.calc_history.items.len() == 0 && ok.calc_history.filtered.len() == 0 && ok.selected == 0
     }
 }

@@ -72,7 +72,7 @@ priv fn stock_net_normalize_sym(sym: str) -> Option<str> {
 /// Build the Yahoo Finance v8 chart `HttpSpec` for an already-normalized uppercase symbol.
 priv fn stock_net_spec(sym_upper: str, range_code: u64, use_fallback: bool) -> HttpSpec {
     let host = if use_fallback { STOCK_HOST_FALLBACK } else { STOCK_HOST_PRIMARY }
-    let enc = std.text.replace(sym_upper, "^", "%5E")
+    let enc = std.text.replace(stock_yahoo_sym(sym_upper), "^", "%5E")
     let (range_p, interval_p) = stock_range_params(range_code)
     HttpSpec {
         method: "GET",
@@ -202,9 +202,11 @@ priv fn stock_parse_chart_json(raw: str, sym_upper: str, range_code: u64) -> Opt
     let meta = stock_get_obj(first, "meta") ?? return .Some(stock_err_tsv(sym_upper, range_code, "Ticker not found"))
 
     let price_f = stock_json_f64_key(meta, "regularMarketPrice") ?? return .Some(stock_err_tsv(sym_upper, range_code, "No market price"))
-    let prev_f = match stock_json_f64_key(meta, "chartPreviousClose") {
+    let chart_prev_f = stock_json_f64_key(meta, "chartPreviousClose")
+    let session_prev_f = stock_json_f64_key(meta, "previousClose")
+    let prev_f = match chart_prev_f {
         .Some(v) => Option<f64>.Some(v)
-        .None => stock_json_f64_key(meta, "previousClose")
+        .None => session_prev_f
     }
     let lo_f = stock_json_f64_key(meta, "regularMarketDayLow")
     let hi_f = stock_json_f64_key(meta, "regularMarketDayHigh")
@@ -213,7 +215,7 @@ priv fn stock_parse_chart_json(raw: str, sym_upper: str, range_code: u64) -> Opt
 
     let max_abs = price_f.abs()
     let max_cent_safe = STOCK_MAX_SAFE_I64_F / 100.0
-    for opt in [prev_f, lo_f, hi_f, w52_lo_f, w52_hi_f] {
+    for opt in [prev_f, session_prev_f, lo_f, hi_f, w52_lo_f, w52_hi_f] {
         if opt is .Some(v) && v.abs() <= max_cent_safe && v.abs() > max_abs {
             max_abs = v.abs()
         }
@@ -228,6 +230,10 @@ priv fn stock_parse_chart_json(raw: str, sym_upper: str, range_code: u64) -> Opt
     if prev_f is .Some(pf) && stock_scale_f64(pf, scale) is .Some(v) {
         prev_c = v
         has_prev = true
+    }
+    let session_prev_c: i64 = 0
+    if session_prev_f is .Some(sf) && stock_scale_f64(sf, scale) is .Some(v) && v > 0 {
+        session_prev_c = v
     }
 
     let has_lo = false
@@ -341,36 +347,55 @@ priv fn stock_parse_chart_json(raw: str, sym_upper: str, range_code: u64) -> Opt
     out.push_u64(range_code)
     out.push_byte('\t')
     stock_push_points_csv(mut out, raw_pts)
-    if decimals != 2 || emit_ts {
+    let emit_session_prev = session_prev_c > 0 && !(is_intraday && session_prev_c == prev_c)
+    if decimals != 2 || emit_ts || emit_session_prev {
         out.push_byte('\t')
         out.push_u64(decimals.to_u64())
         out.push_byte('\t')
         out.push_i64(gmt_offset_s)
         out.push_byte('\t')
         if emit_ts { stock_push_points_csv(mut out, raw_ts) }
+        if emit_session_prev {
+            out.push_byte('\t')
+            out.push_i64(session_prev_c)
+        }
     }
     out.push_byte('\n')
     .Some(bytes_into_str(out))
 }
 
+/// True when a Yahoo Finance HTTP 404 body explicitly reports an unknown symbol.
+priv fn stock_is_not_found_json(raw: str) -> bool {
+    let root = json_parse(raw) ?? return false
+    let chart = stock_get_obj(root, "chart") ?? return false
+    if stock_first_obj(chart, "result") is .Some { return false }
+    let err = stock_get_obj(chart, "error") ?? return false
+    json_str(err, "code") == "Not Found"
+}
+
 /// Pure transition for one stock quote HTTP event: emit a TSV record, request `query2`, or ignore.
 priv fn stock_net_step(s: StockNetState, seq: u64, ev: HttpEvent) -> StockNetStep {
     if !s.active || seq != s.seq { return .Ignore }
-    let ok_raw: Option<str> = match ev.kind {
+    match ev.kind {
         HttpEventKind.Headers | HttpEventKind.Chunk => return .Ignore
         HttpEventKind.Response => {
-            if ev.status >= 200 && ev.status < 300 && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0 {
-                (try std.bytes.to_str(ev.body.view_of())).ok()
-            } else {
-                .None
+            if (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0 {
+                if ev.status >= 200 && ev.status < 300 {
+                    if (try std.bytes.to_str(ev.body.view_of())).ok() is .Some(raw) {
+                        if stock_parse_chart_json(raw, s.sym, s.range_code) is .Some(rec) {
+                            return .Record { rec }
+                        }
+                    }
+                } else if ev.status == 404 {
+                    if (try std.bytes.to_str(ev.body.view_of())).ok() is .Some(raw) {
+                        if stock_is_not_found_json(raw) {
+                            return .Record { rec: stock_err_tsv(s.sym, s.range_code, "Ticker not found") }
+                        }
+                    }
+                }
             }
         }
-        HttpEventKind.Error | HttpEventKind.Done => .None
-    }
-    if ok_raw is .Some(raw) {
-        if stock_parse_chart_json(raw, s.sym, s.range_code) is .Some(rec) {
-            return .Record { rec }
-        }
+        HttpEventKind.Error | HttpEventKind.Done => ()
     }
     if !s.on_fallback {
         .Fallback

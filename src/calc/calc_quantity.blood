@@ -219,12 +219,12 @@ priv fn calc_unit_label(u: CalcUnit) -> str {
     }
 }
 
-/// The value of `v` in unit `to`, reading a plain number beside money as that money.
-priv fn calc_value_in(p: CalcParser, v: CalcVal, to: Option<u64>) -> Option<f64> {
-    if v.unit == to { return .Some(v.value) }
+/// What a value in unit `from` multiplies by to read in `to`, reading a plain number beside money as that money.
+priv fn calc_ratio_in(p: CalcParser, from: Option<u64>, to: Option<u64>) -> Option<f64> {
+    if from == to { return .Some(1.0) }
     let to_id = to ?? return .None
-    let from_id = v.unit ?? return if calc_unit_is_money(p.units[to_id]) { .Some(v.value) } else { .None }
-    .Some(v.value * (calc_unit_ratio(p.units[from_id], p.units[to_id]) ?? return .None))
+    let from_id = from ?? return if calc_unit_is_money(p.units[to_id]) { .Some(1.0) } else { .None }
+    calc_unit_ratio(p.units[from_id], p.units[to_id])
 }
 
 @budget(max_heap_allocs: 0)
@@ -235,26 +235,31 @@ priv fn calc_unit_is_money(u: CalcUnit) -> bool {
 /// `b` as the share of `a` that `a + 10%` asks for, or `b` itself.
 @budget(max_heap_allocs: 0)
 priv fn calc_relative_pct(a: CalcVal, b: CalcVal) -> CalcVal {
-    if b.from_pct && !a.from_pct { CalcVal { value: a.value * b.value, from_pct: false, unit: a.unit } } else { b }
+    if b.from_pct && !a.from_pct { CalcVal { value: a.value * b.value, from_pct: false, unit: a.unit, scale: calc_val_scale(a) * calc_val_scale(b) } } else { b }
 }
 
 /// `a + b` or `a - b` in the unit of `a`, or `.None` when the two do not measure the same thing.
 priv fn calc_add_vals(p: CalcParser, a: CalcVal, b: CalcVal, subtract: bool) -> Option<CalcVal> {
     let unit = if a.unit is .None { b.unit } else { a.unit }
-    let left = calc_value_in(p, a, unit) ?? return .None
-    let right = calc_value_in(p, b, unit) ?? return .None
-    .Some(CalcVal { value: if subtract { left - right } else { left + right }, from_pct: a.from_pct && b.from_pct, unit })
+    let left = calc_ratio_in(p, a.unit, unit) ?? return .None
+    let right = calc_ratio_in(p, b.unit, unit) ?? return .None
+    let scale = std.num.max(calc_val_scale(a) * left, calc_val_scale(b) * right)
+    let raw = if subtract { a.value * left - b.value * right } else { a.value * left + b.value * right }
+    let value = if is_finite_f64(scale) { calc_snap_zero(raw, scale) } else { raw }
+    .Some(CalcVal { value, from_pct: a.from_pct && b.from_pct, unit, scale: if value == 0.0 { 0.0 } else { scale } })
 }
 
 /// `a * b` or `a / b`, multiplying or cancelling their units.
 priv fn calc_mul_vals(mut p: CalcParser, a: CalcVal, b: CalcVal, divide: bool) -> Option<CalcVal> {
     if divide && b.value == 0.0 { return .None }
     let raw = if divide { a.value / b.value } else { a.value * b.value }
-    if b.unit is .None { return .Some(CalcVal { value: raw, from_pct: false, unit: a.unit }) }
+    let rs = calc_val_scale(b)
+    let scale = if divide { std.num.max(calc_val_scale(a), raw.abs() * rs) / b.value.abs() } else if raw == 0.0 { 0.0 } else { calc_val_scale(a) * rs }
+    if b.unit is .None { return .Some(CalcVal { value: raw, from_pct: false, unit: a.unit, scale }) }
     let left: Option<CalcUnit> = if a.unit is .Some(id) { .Some(p.units[id].clone()) } else { .None }
     let right: Option<CalcUnit> = if b.unit is .Some(id) { .Some(p.units[id].clone()) } else { .None }
     let (mult, unit) = calc_unit_product(left, right, if divide { -1 } else { 1 })
-    .Some(CalcVal { value: raw * mult, from_pct: false, unit: if unit is .Some(u) { calc_intern_unit(mut p.units, u.clone()) } else { .None } })
+    .Some(CalcVal { value: raw * mult, from_pct: false, unit: if unit is .Some(u) { calc_intern_unit(mut p.units, u.clone()) } else { .None }, scale: scale * mult })
 }
 
 priv fn calc_intern_unit(mut units: Vec<CalcUnit>, move u: CalcUnit) -> Option<u64> {
@@ -286,7 +291,7 @@ priv fn calc_fn_val(kind: CalcFn, v: CalcVal) -> Option<CalcVal> {
 priv fn calc_take_unit(mut p: CalcParser, v: CalcVal, id: u64) -> Option<CalcVal> {
     if v.unit is .Some(_) || v.from_pct { return .None }
     p.pos = p.pos + 1
-    let out = CalcVal { value: v.value, from_pct: false, unit: .Some(id) }
+    let out = CalcVal { value: v.value, from_pct: false, unit: .Some(id), scale: v.scale }
     let last = id
     while p.pos + 1 < p.tokens.len() {
         let (part, part_id): (f64, u64) = match (p.tokens[p.pos], p.tokens[p.pos + 1]) {

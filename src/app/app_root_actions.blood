@@ -49,7 +49,8 @@ priv fn root_copy_name_value(st: LauncherState, row_idx: u64) -> str {
 }
 
 priv fn app_record_and_hide(mut st: LauncherState, host: HostHandle, uri: str, reset_root: bool) needs { AppServices, std.sys.Clock } {
-    UsageStore.record_launch(mut st.catalog.usage, uri, st.query, now_epoch_s())
+    let learn_q = if st.input.active_arg is .Some { "" } else { st.query.clone() }
+    UsageStore.record_launch(mut st.catalog.usage, uri, learn_q, now_epoch_s())
     if reset_root { st.panel.reset_to_root_on_show = true }
     app_hide(mut st, host)
     save_usage_store(st.home, st.catalog.usage)
@@ -58,6 +59,9 @@ priv fn app_record_and_hide(mut st: LauncherState, host: HostHandle, uri: str, r
 priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, row_idx: u64, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if row_idx >= st.rows.len() { return () }
     let rkind = st.rows[row_idx].kind
+    if st.overlay.confirm_action is .Some(ConfirmTarget.PluginInline { .. }) && !(rkind is DisplayRowKind.PluginInline && (action is RowActionKind.Open | RowActionKind.PluginAction { .. })) {
+        let _ = app_clear_system_confirm(mut st)
+    }
     if rkind is DisplayRowKind.Quicklink {
         let row = st.rows[row_idx]
         let i = row.quicklink_id.raw.to_u64()
@@ -85,7 +89,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
             }
             DisplayRowKind.Timer => {
                 let now_s = now_epoch_s()
-                if timer_parse_entry_query(st.query, now_s, st.rt.tz_offset_s) is .Some(entry) {
+                if timer_parse_entry_query_local(st.query, now_s, st.rt.tz_offset_s) is .Some(entry) {
                     let is_sw = entry.kind == TimerKind.Stopwatch
                     app_start_timer_entry(mut st, host, entry, now_s, now_ns)
                     host_haptic(host, HapticKind.Alignment)
@@ -208,7 +212,9 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
             }
         }
         RowActionKind.AnalyzeStorage => if rkind is DisplayRowKind.Entry {
-            st.storage.page = StoragePage { path: st.rows[row_idx].copy_text.clone(), title: st.rows[row_idx].title.clone() }
+            let path = st.rows[row_idx].copy_text.clone()
+            let title = st.rows[row_idx].title.clone()
+            app_storage_stage_target(mut st, host, path, title)
             app_enter_mode(mut st, mut vs, host, ViewMode.Storage)
         }
         RowActionKind.RevealInFinder => if rkind is DisplayRowKind.App || rkind is DisplayRowKind.Entry || rkind is DisplayRowKind.RecentProject || rkind is DisplayRowKind.Script || (rkind is DisplayRowKind.Command && st.rows[row_idx].uri_key == DIRECT_PATH_URI_KEY) {
@@ -326,6 +332,9 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
         RowActionKind.CopyHsl => { let v = st.rows[row_idx].color_hsl.clone(); root_copy_haptic(mut st, host, v, "Copied $v", now_ns) }
         RowActionKind.CopyOklch => { let v = st.rows[row_idx].color_oklch.clone(); root_copy_haptic(mut st, host, v, "Copied $v", now_ns) }
         RowActionKind.RefreshQuote => if rkind is DisplayRowKind.Stock {
+            if st.live.stocks.quote.status is StockStatus.Error {
+                st.live.stocks.quote.status = StockStatus.Idle
+            }
             app_rebuild_rows(mut st, host)
         } else if st.rows[row_idx].is_crypto_quote() {
             if !live_io {
@@ -348,7 +357,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
         }
         RowActionKind.CopyResult => if root_file_clip(st, row_idx) is .Some(ci) {
             app_root_file_clip(mut st, host, ci, ClipFilesStep.RootCopy, now_ns)
-        } else if !st.rows[row_idx].is_quote_status() {
+        } else if !st.rows[row_idx].is_quote_status() && !((rkind is DisplayRowKind.Stock | DisplayRowKind.Dictionary) && st.rows[row_idx].copy_text.len() == 0) {
             app_record_calc_history_row(mut st, st.rows[row_idx].clone(), now_epoch_s())
             let rcopy = st.rows[row_idx].copy_text.clone()
             if rkind is DisplayRowKind.Emoji {
@@ -513,11 +522,15 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
                             }
                             app_record_and_hide(mut st, host, ruri, true)
                         } else if action is RowActionKind.OcInterruptSession {
-                            if live_io { app_oc_interrupt(mut st, host, sid) }
-                            let _ = oc_sessions_set_status(mut st.live.oc_sessions, sid, OC_STATUS_IDLE)
-                            app_rebuild_rows(mut st, host)
-                            app_set_toast(mut st, "Interrupted $rtitle", now_ns)
-                            if live_io { app_mark_started(mut st) }
+                            let before = st.overlay.feedback.generation
+                            app_interrupt_oc_session(mut st, host, sid, rtitle, now_ns)
+                            if !live_io {
+                                app_rebuild_rows(mut st, host)
+                            } else if st.overlay.feedback.generation == before {
+                                app_mark_started(mut st)
+                            } else {
+                                app_mark_refused(mut st)
+                            }
                         } else {
                             app_reply_oc_permission(mut st, host, sid, rtitle, action is RowActionKind.OcApprovePermission, now_ns)
                             app_rebuild_rows(mut st, host)
@@ -650,8 +663,7 @@ priv fn app_build_root_query_ctx(
     let (dict_entry, dict_loading) = match dict_parse_root_trigger(query) {
         .None => (DictEntry {}, false)
         .Some(trig) => {
-            let wl = std.text.lower(trig.word)
-            if st.dict.root_query == wl && (st.dict.root_entry.status is DictStatus.Ready || st.dict.root_entry.status is DictStatus.Miss || st.dict.root_loading) {
+            if st.dict.root_query == trig.word && (st.dict.root_entry.status is DictStatus.Ready || st.dict.root_entry.status is DictStatus.Miss || st.dict.root_entry.status is DictStatus.Error || st.dict.root_loading) {
                 (st.dict.root_entry.clone(), st.dict.root_loading)
             } else if !st.is_live() {
                 (dict_demo_lookup(trig.word), false)
@@ -689,6 +701,8 @@ priv fn app_build_root_query_ctx(
         now_s,
         tz_offset_s,
         dt_target_tz_offset_s: dt_query_target_offset_s(query, now_s, tz_offset_s),
+        timer_target_tz_offset_s: timer_query_target_offset_s(query, now_s, tz_offset_s),
+        cal_end_dst_shift_min: if platform is Platform.MacOS { calendar_query_end_dst_shift_min(query, now_s, tz_offset_s) } else { 0 },
         locale: st.rt.locale,
         platform,
         limit,

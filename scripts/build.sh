@@ -41,7 +41,7 @@ if [ ! -x "$BLOOD" ]; then
   exit 1
 fi
 ensure_std_store || { echo "build.sh: stdlib setup failed." >&2; exit 1; }
-DB="$ROOT/.blood/store"
+DB="${BLOOD_DB:-$ROOT/.blood/store}"
 
 # GitHub Actions exports CI=true and runs `build.sh --release --unsigned`, so a CI build gates
 # the release on the full suite; a local dev build stays fast unless SWITCHBLADE_RUN_TESTS=1.
@@ -106,6 +106,7 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 
 if [ "$FAST_MODE" != "1" ] && [ "$SWITCHBLADE_RUN_TESTS" = "1" ]; then
   "$ROOT/scripts/test.sh"
+  "$ROOT/scripts/test-mac-host.sh"
 fi
 
 APP="$ROOT/.build/$APP_BUNDLE_DIR"

@@ -28,6 +28,10 @@ pub struct TimerEntrySpec {
     pub secs: i64 = 0
     pub ends_s: i64 = 0
     pub label: str = ""
+    /// True when parsed from a local wall-clock date/time (shifts with DST at the target day).
+    pub wall_clock: bool = false
+    /// Resolved local UTC offset at `ends_s` when known.
+    pub due_tz_s: Option<i64> = .None
 }
 
 @budget(max_heap_allocs: 0)
@@ -125,11 +129,16 @@ pub fn TimersState.start_stopwatch(mut st: TimersState, label: str, now_s: i64) 
 
 /// Start any parsed `TimerEntrySpec` and return its id.
 pub fn TimersState.start_entry(mut st: TimersState, entry: TimerEntrySpec, now_s: i64) -> u32 {
-    match entry.kind {
+    let id = match entry.kind {
         TimerKind.Countdown => TimersState.start(mut st, entry.secs, entry.label, now_s)
         TimerKind.Alarm | TimerKind.Reminder => TimersState.start_alarm(mut st, entry.kind, entry.ends_s, entry.label, now_s)
         TimerKind.Stopwatch => TimersState.start_stopwatch(mut st, entry.label, now_s)
     }
+    if entry.due_tz_s is .Some && st.items.len() > 0 {
+        let last = st.items.len() - 1
+        if st.items[last].id == id { st.items[last].due_tz_s = entry.due_tz_s }
+    }
+    id
 }
 
 /// Record a lap on a running stopwatch; returns `(lap_number, split_s)` or None when not running / full.
@@ -250,25 +259,25 @@ priv fn timer_format_span_compact(secs: i64) -> str {
     }
 }
 
-/// Local due label: "7:30 AM" today, "Tomorrow 7:30 AM", or "Fri Mar 19, 9:00 AM".
-priv fn timer_format_due(ends_s: i64, now_s: i64, tz_offset_s: i64) -> str {
-    let today_z = dt_floor_div(now_s + tz_offset_s, DT_DAY_S)
-    let due_z = dt_floor_div(ends_s + tz_offset_s, DT_DAY_S)
-    let clk = timer_format_wall_clock(ends_s, tz_offset_s)
+/// Local due label honoring `fmt` and the target instant's UTC offset (`due_tz_s`).
+priv fn timer_format_due_in(ends_s: i64, now_s: i64, now_tz_s: i64, due_tz_s: i64, fmt: LocaleFormat) -> str {
+    let today_z = dt_floor_div(now_s + now_tz_s, DT_DAY_S)
+    let due_z = dt_floor_div(ends_s + due_tz_s, DT_DAY_S)
+    let clk = timer_format_wall_clock_in(ends_s, due_tz_s, fmt)
     if due_z == today_z {
         clk
     } else if due_z == today_z + 1 {
         "Tomorrow $clk"
     } else {
-        "${dt_short_date_in(due_z, LocaleFormat {})}, $clk"
+        "${dt_short_date_in(due_z, fmt)}, $clk"
     }
 }
 
 /// Short due label for tight widget badges.
-priv fn timer_format_due_short(ends_s: i64, now_s: i64, tz_offset_s: i64) -> str {
-    let today_z = dt_floor_div(now_s + tz_offset_s, DT_DAY_S)
-    let due_z = dt_floor_div(ends_s + tz_offset_s, DT_DAY_S)
-    let clk = timer_format_wall_clock(ends_s, tz_offset_s)
+priv fn timer_format_due_short_in(ends_s: i64, now_s: i64, now_tz_s: i64, due_tz_s: i64, fmt: LocaleFormat) -> str {
+    let today_z = dt_floor_div(now_s + now_tz_s, DT_DAY_S)
+    let due_z = dt_floor_div(ends_s + due_tz_s, DT_DAY_S)
+    let clk = timer_format_wall_clock_in(ends_s, due_tz_s, fmt)
     if due_z == today_z {
         clk
     } else if due_z == today_z + 1 {
@@ -276,7 +285,7 @@ priv fn timer_format_due_short(ends_s: i64, now_s: i64, tz_offset_s: i64) -> str
     } else if due_z > today_z + 1 && due_z <= today_z + 6 {
         "${weekday_name(due_z)} $clk"
     } else {
-        dt_short_date_in(due_z, LocaleFormat {})
+        dt_short_date_in(due_z, fmt)
     }
 }
 
@@ -295,25 +304,6 @@ priv fn alarm_clean_label(raw: str) -> str {
     }
 }
 
-/// Parse a relative duration after `in `: `timer_read_span` (1s..24h) or `N day(s)` (up to `ALARM_MAX_S`).
-priv fn alarm_read_in_span(s: str, at: u64) -> Option<(i64, u64)> {
-    let start = skip_spaces(s, at)
-    if timer_read_digits(s, start) is .Some((n, num_end)) {
-        let u_start = skip_spaces(s, num_end)
-        let u_end = u_start
-        while u_end < s.len() && std.text.is_ascii_alpha(s.byte(u_end)) { u_end = u_end + 1 }
-        let at_bound = u_end == s.len() || std.text.is_ascii_space(s.byte(u_end)) || timer_is_sep_at(s, u_end)
-        if u_end > u_start && at_bound {
-            let unit = std.text.lower(s[u_start..u_end])
-            if unit == "d" || unit == "day" || unit == "days" {
-                let secs = n * DT_DAY_S
-                if secs >= 1 && secs <= ALARM_MAX_S { return .Some((secs, u_end)) }
-                return .None
-            }
-        }
-    }
-    timer_read_span(s, start)
-}
 
 /// Resolve an optional local civil day and optional minute-of-day into a future epoch second.
 priv fn alarm_resolve_when(date_z: Option<i64>, time_min: Option<i64>, now_s: i64, tz_offset_s: i64) -> Option<i64> {
@@ -363,40 +353,34 @@ priv fn alarm_scan_when(lows: Vec<str>, start: u64, today_z: i64) -> (Option<i64
         }
         break ()
     }
+    if date_z is .Some && time_min is .None && alarm_bad_time_at(lows, i) {
+        return (.None, .None, i, true)
+    }
     (date_z, time_min, i, false)
 }
 
 /// Parse `remind me to <label> at <time>` / `in <dur>` / `[on] <date> [at <time>]` when the label comes first.
+/// Scans left-to-right so the longest trailing date/time clause wins in either order.
 priv fn alarm_parse_trailing(body: str, words: Vec<(u64, u64)>, lows: Vec<str>, kind: TimerKind, now_s: i64, tz_offset_s: i64) -> Option<TimerEntrySpec> {
     if words.len() < 3 || lows[0] != "to" { return .None }
     let today_z = dt_floor_div(now_s + tz_offset_s, DT_DAY_S)
-    let k: u64 = words.len()
-    while k > 2 {
-        k = k - 1
+    for k: u64 in 2..words.len() {
         let w = lows[k].clone()
         if w == "in" && k + 1 < words.len() {
-            if alarm_read_in_span(body, words[k + 1].0) is .Some((secs, end)) {
+            if alarm_read_in_span(body, words[k + 1].0, now_s, tz_offset_s) is .Some((secs, end)) {
                 if skip_spaces(body, end) == body.len() {
                     let lbl = alarm_clean_label(body[words[1].0..words[k].0])
                     return .Some(TimerEntrySpec { kind, secs, ends_s: now_s + secs, label: lbl })
                 }
             }
         }
-        if w == "at" || w == "on" || w == "tomorrow" || w == "tmr" || w == "tmrw" || w == "today" || dt_weekday_from_name(w) is .Some {
+        if alarm_is_trailing_start(w) {
             let (dz, tm, next_i, bad) = alarm_scan_when(lows, k, today_z)
-            if !bad && next_i == words.len() && (dz is .Some || tm is .Some) {
-                // Prefer an earlier `on` or `<date>` directly introducing this clause.
-                if k > 2 {
-                    let prev_w = lows[k - 1].clone()
-                    if w != "on" && dz is .Some && prev_w == "on" { continue }
-                    if w == "at" && dz is .None && (prev_w == "tomorrow" || prev_w == "tmr" || prev_w == "tmrw" || prev_w == "today" || dt_weekday_from_name(prev_w) is .Some) {
-                        continue
-                    }
-                }
-                if alarm_resolve_when(dz, tm, now_s, tz_offset_s) is .Some(ends_s) {
-                    let lbl = alarm_clean_label(body[words[1].0..words[k].0])
-                    return .Some(TimerEntrySpec { kind, secs: ends_s - now_s, ends_s, label: lbl })
-                }
+            if bad { return .None }
+            if next_i == words.len() && (dz is .Some || tm is .Some) {
+                let ends_s = alarm_resolve_when(dz, tm, now_s, tz_offset_s) ?? return .None
+                let lbl = alarm_clean_label(body[words[1].0..words[k].0])
+                return .Some(TimerEntrySpec { kind, secs: ends_s - now_s, ends_s, label: lbl, wall_clock: true })
             }
         }
     }
@@ -409,7 +393,7 @@ priv fn alarm_parse_body(raw: str, kind: TimerKind, now_s: i64, tz_offset_s: i64
     if body.len() == 0 { return .None }
     let low = std.text.lower(body)
     if std.text.starts_with(low, "in ") {
-        let (secs, end) = alarm_read_in_span(body, 3) ?? return .None
+        let (secs, end) = alarm_read_in_span(body, 3, now_s, tz_offset_s) ?? return .None
         let lbl = if end < body.len() { alarm_clean_label(body[end..body.len()]) } else { "" }
         return .Some(TimerEntrySpec { kind, secs, ends_s: now_s + secs, label: lbl })
     }
@@ -422,7 +406,7 @@ priv fn alarm_parse_body(raw: str, kind: TimerKind, now_s: i64, tz_offset_s: i64
     if dz is .Some || tm is .Some {
         let ends_s = alarm_resolve_when(dz, tm, now_s, tz_offset_s) ?? return .None
         let lbl = if next_i < words.len() { alarm_clean_label(body[words[next_i].0..body.len()]) } else { "" }
-        return .Some(TimerEntrySpec { kind, secs: ends_s - now_s, ends_s, label: lbl })
+        return .Some(TimerEntrySpec { kind, secs: ends_s - now_s, ends_s, label: lbl, wall_clock: true })
     }
     if kind == TimerKind.Reminder {
         return alarm_parse_trailing(body, words, lows, kind, now_s, tz_offset_s)
@@ -489,7 +473,7 @@ priv fn timer_parse_view_entry(query: str, now_s: i64, tz_offset_s: i64) -> Opti
 }
 
 /// Subtitle under the focused hero title in the Timers view.
-priv fn timer_item_hero_sub(it: TimerItem, now_s: i64, tz_offset_s: i64) -> str {
+priv fn timer_item_hero_sub(it: TimerItem, now_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> str {
     if it.kind == TimerKind.Stopwatch {
         let base = if it.run == TimerRun.Paused { "Paused · Stopwatch" } else { "Stopwatch" }
         return match stopwatch_last_split(it) {
@@ -497,9 +481,10 @@ priv fn timer_item_hero_sub(it: TimerItem, now_s: i64, tz_offset_s: i64) -> str 
             .None => base
         }
     }
+    let due_tz = it.due_tz_s ?? tz_offset_s
     if it.kind.is_scheduled() {
         let kind_lbl = it.kind.default_label()
-        let due = timer_format_due(it.ends_s, now_s, tz_offset_s)
+        let due = timer_format_due_in(it.ends_s, now_s, tz_offset_s, due_tz, fmt)
         if it.run == TimerRun.Done { return "Due $due · $kind_lbl" }
         if it.run == TimerRun.Paused { return "Paused · $due" }
         return "$kind_lbl · $due"
@@ -507,25 +492,26 @@ priv fn timer_item_hero_sub(it: TimerItem, now_s: i64, tz_offset_s: i64) -> str 
     let dur = timer_format_duration(it.total_s)
     if it.run == TimerRun.Done { "Finished · $dur" }
     else if it.run == TimerRun.Paused { "Paused · $dur" }
-    else { "Ends ${timer_format_wall_clock(it.ends_s, tz_offset_s)} · $dur" }
+    else { "Ends ${timer_format_wall_clock_in(it.ends_s, due_tz, fmt)} · $dur" }
 }
 
 /// Quiet metadata beside a timer row's name in the Timers view.
-priv fn timer_item_row_meta(it: TimerItem, now_s: i64, tz_offset_s: i64) -> str {
+priv fn timer_item_row_meta(it: TimerItem, now_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> str {
     if it.kind == TimerKind.Stopwatch {
         let n = it.laps.len()
         let laps_txt = if n == 1 { " · 1 lap" } else if n > 1 { " · $n laps" } else { "" }
         return if it.run == TimerRun.Paused { "Paused · Stopwatch$laps_txt" } else { "Stopwatch$laps_txt" }
     }
+    let due_tz = it.due_tz_s ?? tz_offset_s
     if it.kind.is_scheduled() {
-        let due = timer_format_due(it.ends_s, now_s, tz_offset_s)
+        let due = timer_format_due_in(it.ends_s, now_s, tz_offset_s, due_tz, fmt)
         if it.run == TimerRun.Done { return "Due $due" }
         if it.run == TimerRun.Paused { return "Paused · $due" }
         return "${it.kind.default_label()} · $due"
     }
     if it.run == TimerRun.Done { "Finished · ${timer_format_duration(it.total_s)}" }
     else if it.run == TimerRun.Paused { "Paused · ${timer_format_duration(it.total_s)}" }
-    else { "Ends ${timer_format_wall_clock(it.ends_s, tz_offset_s)}" }
+    else { "Ends ${timer_format_wall_clock_in(it.ends_s, due_tz, fmt)}" }
 }
 
 /// Right-aligned clock column text for a non-done row (fits the 76 pt tabular column).
@@ -536,17 +522,18 @@ priv fn timer_item_row_clock(it: TimerItem, now_s: i64) -> str {
 }
 
 /// `(title, meta, right_clock)` for the Timers view inline create preview card and UI snapshot.
-priv fn timer_entry_preview_parts(entry: TimerEntrySpec, now_s: i64, tz_offset_s: i64) -> (str, str, str) {
+priv fn timer_entry_preview_parts(entry: TimerEntrySpec, now_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> (str, str, str) {
+    let due_tz = entry.due_tz_s ?? tz_offset_s
     match entry.kind {
         TimerKind.Countdown => {
             let title = if entry.label.len() > 0 { entry.label.clone() } else { "New Timer" }
             let dur = timer_format_duration(entry.secs)
-            (title, "Ends ${timer_format_wall_clock(now_s + entry.secs, tz_offset_s)} · $dur", timer_format_clock(entry.secs))
+            (title, "Ends ${timer_format_wall_clock_in(now_s + entry.secs, due_tz, fmt)} · $dur", timer_format_clock(entry.secs))
         }
         TimerKind.Alarm | TimerKind.Reminder => {
             let def = if entry.kind == TimerKind.Reminder { "New Reminder" } else { "New Alarm" }
             let title = if entry.label.len() > 0 { entry.label.clone() } else { def }
-            let due = timer_format_due(entry.ends_s, now_s, tz_offset_s)
+            let due = timer_format_due_in(entry.ends_s, now_s, tz_offset_s, due_tz, fmt)
             let span = timer_format_span_compact(entry.ends_s - now_s)
             (title, "${entry.kind.default_label()} · $due", "in $span")
         }
@@ -557,7 +544,7 @@ priv fn timer_entry_preview_parts(entry: TimerEntrySpec, now_s: i64, tz_offset_s
     }
 }
 
-priv fn timer_entry_start_toast(entry: TimerEntrySpec, now_s: i64, tz_offset_s: i64) -> str {
+priv fn timer_entry_start_toast(entry: TimerEntrySpec, now_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> str {
     let name = std.text.trim(entry.label)
     match entry.kind {
         TimerKind.Countdown => {
@@ -565,7 +552,7 @@ priv fn timer_entry_start_toast(entry: TimerEntrySpec, now_s: i64, tz_offset_s: 
             if name.len() > 0 { "Started $dur · $name" } else { "Started $dur" }
         }
         TimerKind.Alarm | TimerKind.Reminder => {
-            let due = timer_format_due(entry.ends_s, now_s, tz_offset_s)
+            let due = timer_format_due_in(entry.ends_s, now_s, tz_offset_s, entry.due_tz_s ?? tz_offset_s, fmt)
             let k = entry.kind.default_label()
             if name.len() > 0 { "$k set for $due · $name" } else { "$k set for $due" }
         }
@@ -575,6 +562,10 @@ priv fn timer_entry_start_toast(entry: TimerEntrySpec, now_s: i64, tz_offset_s: 
 
 /// Build the pinned Root inline `DisplayRow` for any parsed timer, alarm, reminder, or stopwatch.
 priv fn timer_entry_display_row(entry: TimerEntrySpec, now_s: i64, tz_offset_s: i64) -> DisplayRow {
+    timer_entry_display_row_in(entry, now_s, tz_offset_s, LocaleFormat {})
+}
+
+priv fn timer_entry_display_row_in(entry: TimerEntrySpec, now_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> DisplayRow {
     match entry.kind {
         TimerKind.Countdown => {
             let prev = timer_build_root_row(TimerSpec { secs: entry.secs, label: entry.label.clone() })
@@ -582,7 +573,7 @@ priv fn timer_entry_display_row(entry: TimerEntrySpec, now_s: i64, tz_offset_s: 
         }
         TimerKind.Alarm | TimerKind.Reminder => {
             let cat = entry.kind.default_label()
-            let due = timer_format_due(entry.ends_s, now_s, tz_offset_s)
+            let due = timer_format_due_in(entry.ends_s, now_s, tz_offset_s, entry.due_tz_s ?? tz_offset_s, fmt)
             let label = std.text.trim(entry.label)
             let title = if label.len() > 0 { "$due · $label" } else { due.clone() }
             let span = timer_format_span_compact(entry.ends_s - now_s)
@@ -600,12 +591,12 @@ priv fn timer_entry_display_row(entry: TimerEntrySpec, now_s: i64, tz_offset_s: 
 }
 
 /// Combine missed alarms/reminders into one `(notify_title, notify_body, toast)` summary.
-priv fn timers_format_missed(missed: Vec<TimerMissed>, now_s: i64, tz_offset_s: i64) -> (str, str, str) {
+priv fn timers_format_missed_in(missed: Vec<TimerMissed>, now_s: i64, tz_offset_s: i64, due_tz_s: i64, fmt: LocaleFormat) -> (str, str, str) {
     let n = missed.len()
     if n == 0 { return ("", "", "") }
     if n == 1 {
         let m = missed[0]
-        let due = timer_format_due(m.ends_s, now_s, tz_offset_s)
+        let due = timer_format_due_in(m.ends_s, now_s, tz_offset_s, due_tz_s, fmt)
         let kind_low = if m.kind == TimerKind.Reminder { "reminder" } else { "alarm" }
         let title = if m.kind == TimerKind.Reminder { "Missed Reminder" } else { "Missed Alarm" }
         return (title, "${m.label} ($due)", "Missed $kind_low: ${m.label} ($due)")
@@ -715,10 +706,11 @@ priv fn timers_copy_shortcut_action(timers: TimersState, shift: bool) -> Option<
 }
 
 /// Build the Root widget strip card for the primary timer, alarm, reminder, or stopwatch.
-priv fn timer_build_active_widget(it: TimerItem, now_s: i64, tz_offset_s: i64) -> ActiveWidget {
+priv fn timer_build_active_widget(it: TimerItem, now_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> ActiveWidget {
     let lbl = timer_item_name(it)
     let val = timer_item_left(it, now_s)
     let sym = if it.kind.is_scheduled() { "clock" } else { "timer" }
+    let due_tz = it.due_tz_s ?? tz_offset_s
     match it.run {
         TimerRun.Running => {
             if it.kind == TimerKind.Stopwatch {
@@ -734,7 +726,7 @@ priv fn timer_build_active_widget(it: TimerItem, now_s: i64, tz_offset_s: i64) -
                 }
             }
             let soon = !it.kind.is_scheduled() || val < 3600
-            let badge = if soon { timer_format_clock(val) } else { timer_format_due_short(it.ends_s, now_s, tz_offset_s) }
+            let badge = if soon { timer_format_clock(val) } else { timer_format_due_short_in(it.ends_s, now_s, tz_offset_s, due_tz, fmt) }
             let trail = if it.kind.is_scheduled() { it.kind.default_label() } else { timer_format_duration(it.total_s) }
             ActiveWidget {
                 kind: WidgetKind.Timer, symbol: sym, title: lbl, detail: "",
@@ -747,7 +739,7 @@ priv fn timer_build_active_widget(it: TimerItem, now_s: i64, tz_offset_s: i64) -
             }
         }
         TimerRun.Paused => {
-            let badge = if it.kind.is_scheduled() { timer_format_due_short(it.ends_s, now_s, tz_offset_s) } else { timer_format_clock(val) }
+            let badge = if it.kind.is_scheduled() { timer_format_due_short_in(it.ends_s, now_s, tz_offset_s, due_tz, fmt) } else { timer_format_clock(val) }
             ActiveWidget {
                 kind: WidgetKind.Timer, symbol: sym, title: lbl, detail: "Paused",
                 badge, action_label: "Resume", action_symbol: "play.fill",
@@ -758,9 +750,9 @@ priv fn timer_build_active_widget(it: TimerItem, now_s: i64, tz_offset_s: i64) -
         }
         TimerRun.Done => {
             let detail = if it.kind == TimerKind.Reminder {
-                "Reminder due · ${timer_format_wall_clock(it.ends_s, tz_offset_s)}"
+                "Reminder due · ${timer_format_wall_clock_in(it.ends_s, due_tz, fmt)}"
             } else if it.kind == TimerKind.Alarm {
-                "Alarm · ${timer_format_wall_clock(it.ends_s, tz_offset_s)}"
+                "Alarm · ${timer_format_wall_clock_in(it.ends_s, due_tz, fmt)}"
             } else {
                 "Timer finished · ${timer_format_duration(it.total_s)}"
             }

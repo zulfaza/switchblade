@@ -83,7 +83,7 @@ priv fn lp_trim_clean(s: str) -> str {
 priv fn lp_format_k(v: i64) -> str {
     let n = if v < 0 { 0 } else { v }
     let out: str = ""
-    if n >= 1_000_000 {
+    if n >= 999_950 {
         std.text.push_f64(mut out, n.to_f64() / 1_000_000.0, 1)
         out.push("M")
     } else if n >= 1_000 {
@@ -93,6 +93,14 @@ priv fn lp_format_k(v: i64) -> str {
         std.text.push_i64(mut out, n)
     }
     out
+}
+
+priv fn lp_count_label(n: i64, singular: str, plural: str) -> str {
+    if n == 1 { "1 $singular" } else { "$n $plural" }
+}
+
+priv fn lp_strip_www(host: str) -> str {
+    if std.text.starts_with(host, "www.") && host.len() > 4 { host[4..host.len()].clone() } else { host.clone() }
 }
 
 priv fn lp_leading_digits(s: str) -> str {
@@ -267,7 +275,7 @@ priv fn lp_is_yt_vid(s: str) -> bool {
 /// Classify a safe `https://` URL into its provider and normalized domain (with `www.` stripped).
 priv fn lp_classify_url(url: str) -> (str, LpProvider) {
     let host = lp_url_extract_host(url) ?? return ("", LpProvider.GenericOg)
-    let dom = if std.text.starts_with(host, "www.") && host.len() > 4 { host[4..host.len()].clone() } else { host }
+    let dom = lp_strip_www(host)
     let (_, auth_end) = lp_authority_bounds(url)
     let rest = if auth_end < url.len() { url[auth_end..url.len()].clone() } else { "/" }
     let (path, suffix) = lp_split_pqf(rest)
@@ -314,7 +322,17 @@ priv fn lp_classify_url(url: str) -> (str, LpProvider) {
         if id.len() >= 1 && id.len() <= 16 { return (dom, LpProvider.HackerNews { id }) }
     }
     if dom == "npmjs.com" && std.text.starts_with(path, "/package/") && path.len() > 9 {
-        let pkg = path[9..path.len()].clone()
+        let first_end = lp_find_byte_from(path, '/', 9) ?? path.len()
+        let first = path[9..first_end]
+        let pkg = if first.len() > 1 && first.byte(0) == '@' {
+            if first_end + 1 < path.len() {
+                let second_end = lp_find_byte_from(path, '/', first_end + 1) ?? path.len()
+                let second = path[(first_end + 1)..second_end]
+                if second.len() > 0 && second != "." { "$first/$second" } else { "" }
+            } else { "" }
+        } else if first.len() > 0 && first.byte(0) != '@' && first != "." {
+            first.clone()
+        } else { "" }
         if pkg.len() >= 1 && pkg.len() <= 127 && !std.text.contains(pkg, "..") { return (dom, LpProvider.Npm { pkg }) }
     }
     if dom == "crates.io" && std.text.starts_with(path, "/crates/") && path.len() > 8 {
@@ -432,7 +450,7 @@ priv fn lp_parse_github_json(raw: str, owner: str, repo: str, kind: u64, ref_str
         }
         if lp_json_i64(root, "additions") is .Some(n) { m.stat_a = "+$n" }
         if lp_json_i64(root, "deletions") is .Some(n) { m.stat_b = "\u{2212}$n" }
-        if lp_json_i64(root, "changed_files") is .Some(n) { m.stat_c = "$n files" }
+        if lp_json_i64(root, "changed_files") is .Some(n) { m.stat_c = lp_count_label(n, "file", "files") }
         m.author = lp_json_login_at(root, "user")
     } else if kind == LP_CARD_GH_ISSUE {
         m.item_ref = lp_clip("#$ref_str", 47)
@@ -445,7 +463,7 @@ priv fn lp_parse_github_json(raw: str, owner: str, repo: str, kind: u64, ref_str
             m.badge_label = "Closed"
             m.badge_tone = LP_TONE_DANGER
         }
-        if lp_json_i64(root, "comments") is .Some(n) { m.stat_a = "$n comments" }
+        if lp_json_i64(root, "comments") is .Some(n) { m.stat_a = lp_count_label(n, "comment", "comments") }
         m.author = lp_json_login_at(root, "user")
     } else if kind == LP_CARD_GH_COMMIT {
         m.item_ref = ref_str[0..std.num.min(ref_str.len(), 7)].clone()
@@ -503,7 +521,7 @@ priv fn lp_parse_hn_json(raw: str) -> Option<LpMeta> {
         badge_label: "HN", badge_tone: LP_TONE_NEUTRAL,
     }
     if lp_json_i64(root, "score") is .Some(n) { m.stat_a = lp_clip("$n pts", 39) }
-    if lp_json_i64(root, "descendants") is .Some(n) { m.stat_b = lp_clip("$n comments", 39) }
+    if lp_json_i64(root, "descendants") is .Some(n) { m.stat_b = lp_clip(lp_count_label(n, "comment", "comments"), 39) }
     .Some(m)
 }
 
@@ -547,8 +565,41 @@ priv fn lp_push_wire_field(mut buf: std.bytes.Bytes, s: str, field_cap: u64, lim
     let n = if s.len() > room { utf8_floor(s, room) } else { s.len() }
     for i in 0..n {
         let b = s.byte(i)
-        if b == '\t' || b == '\r' || b == '\n' || b == '\\' || b < ' ' || b == 0x7f { buf.push_byte(' ') }
+        if b == '\t' || b == '\r' || b == '\n' || b < ' ' || b == 0x7f { buf.push_byte(' ') }
         else { buf.push_byte(b) }
+    }
+}
+
+/// Write the wire `body` field, doubling backslashes because `link_parse_wire_record` calls `tsv_unescape` on it.
+priv fn lp_push_wire_body(mut buf: std.bytes.Bytes, s: str, field_cap: u64, rem_tabs: u64) {
+    buf.push_byte('\t')
+    let limit = LP_WIRE_CAP - rem_tabs
+    if buf.len() >= limit || s.len() == 0 { return () }
+    let room = std.num.min(field_cap, limit - buf.len())
+    let written: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && written < room {
+        let b = s.byte(i)
+        if b == '\\' {
+            if written + 2 > room { break () }
+            buf.push_byte('\\')
+            buf.push_byte('\\')
+            written = written + 2
+            i = i + 1
+        } else if b < 0x80 {
+            if b == '\t' || b == '\r' || b == '\n' || b < ' ' || b == 0x7f { buf.push_byte(' ') }
+            else { buf.push_byte(b) }
+            written = written + 1
+            i = i + 1
+        } else {
+            let next = i + 1
+            while next < s.len() && (s.byte(next) & 0xc0) == 0x80 { next = next + 1 }
+            let w = next - i
+            if written + w > room { break () }
+            buf.push_str(s[i..next])
+            written = written + w
+            i = next
+        }
     }
 }
 
@@ -566,7 +617,7 @@ priv fn lp_format_wire_ok(url: str, m: LpMeta) -> str {
     buf.push_u64(m.card)
     lp_push_wire_tab(mut buf, m.site_name, 95, 14)
     lp_push_wire_tab(mut buf, m.title, 255, 13)
-    lp_push_wire_tab(mut buf, m.body, 511, 12)
+    lp_push_wire_body(mut buf, m.body, 511, 12)
     lp_push_wire_tab(mut buf, m.author, 95, 11)
     lp_push_wire_tab(mut buf, m.handle, 95, 10)
     lp_push_wire_tab(mut buf, m.item_ref, 47, 9)

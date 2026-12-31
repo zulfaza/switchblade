@@ -28,8 +28,10 @@
 #include <time.h>
 #include <unistd.h>
 #include "switchblade_internal.h"
+#include "clip_blob_mem_mac.h"
 #include "switchblade_mac_util.h"
 #import "screenshot_search.h"
+#import "screen_capture_mac.h"
 
 @interface Gui2QLItem : NSObject <QLPreviewItem>
 @property (nonatomic, strong) NSURL *previewItemURL;
@@ -318,10 +320,7 @@ uint64_t gui2_sys_save_pasteboard_image(
     if (!utf8 || utf8.length > out_cap) return 0;
     struct stat st;
     if (!(lstat(full_fs, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)) {
-        if (!switchblade_mac_write_private_file((const uint8_t *)full_fs, strlen(full_fs),
-                                                (const uint8_t *)png_data.bytes, png_data.length)) {
-            return 0;
-        }
+        if (!sb_clip_blob_save_or_write(full_fs, png_data.bytes, png_data.length)) return 0;
     }
     memcpy(out_buf, utf8.bytes, utf8.length);
     return (uint64_t)utf8.length;
@@ -332,7 +331,7 @@ uint64_t gui2_sys_write_pasteboard_image(const uint8_t *path, uint64_t path_len)
     @autoreleasepool {
         NSString *pstr = g2_ns_from_utf8(path, path_len);
         if (!pstr) return 0;
-        NSData *png = [NSData dataWithContentsOfFile:pstr];
+        NSData *png = sb_clip_blob_copy_ns(pstr) ?: [NSData dataWithContentsOfFile:pstr];
         if (!sys_probe_safe_image_dims(png, NULL, NULL, NULL)) return 0;
         NSImage *img = [[NSImage alloc] initWithData:png];
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -407,6 +406,8 @@ static NSString *vision_ocr_file(NSString *path, NSString *joinSep) {
     if (switchblade_path_is_pdf(path)) return switchblade_pdf_text(path);
     CGImageRef cg = NULL;
     const char *fs = path.fileSystemRepresentation;
+    if (!fs || g2_path_is_dataless(fs)) return @"";
+    G2DatalessGuard dl = g2_dataless_enter();
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)fs, (CFIndex)strlen(fs), false);
     if (url) {
         NSDictionary *src_opts = @{ (__bridge NSString *)kCGImageSourceShouldCache: @NO };
@@ -424,6 +425,7 @@ static NSString *vision_ocr_file(NSString *path, NSString *joinSep) {
             CFRelease(src);
         }
     }
+    g2_dataless_leave(dl);
     if (!cg) return @"";
     NSString *text = @"";
     VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
@@ -701,41 +703,9 @@ uint64_t switchblade_mac_ocr_drain(uint64_t host, uint8_t *buf, uint64_t cap) {
 // Screen OCR: interactive screencapture of a region, Vision OCR with line breaks kept, temp file removed
 // -----------------------------------------------------------------------------
 
-// The selection's text is cut on a composed-character boundary here, under Blood's 64 KiB read buffer.
-#define SCREEN_OCR_TEXT_MAX 60000u
-
 static char g_screen_ocr_buf[65536];
 static G2TsvSlot g_screen_ocr_slot = G2_TSV_SLOT_INIT(g_screen_ocr_buf, false);
 static atomic_bool g_screen_ocr_busy = false;
-
-// Trims each line's edges and the whole text, drops blank lines, and turns tabs and other controls
-// into spaces in one UTF-16 buffer pass, so the record's first tab is its only separator.
-static NSString *screen_ocr_clean(NSString *raw) {
-    if (!raw || raw.length == 0) return @"";
-    NSCharacterSet *ws = [NSCharacterSet whitespaceCharacterSet];
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    for (NSString *line in [raw componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
-        NSUInteger n = line.length;
-        if (n == 0) continue;
-        unichar *buf = (unichar *)malloc(n * sizeof(unichar));
-        if (!buf) continue;
-        [line getCharacters:buf range:NSMakeRange(0, n)];
-        for (NSUInteger i = 0; i < n; i++) {
-            unichar c = buf[i];
-            if (c < 0x20u || (c >= 0x7Fu && c <= 0x9Fu)) buf[i] = ' ';
-        }
-        NSString *s = [[NSString alloc] initWithCharacters:buf length:n];
-        free(buf);
-        NSString *t = [s stringByTrimmingCharactersInSet:ws];
-        if (t.length > 0) [lines addObject:t];
-    }
-    NSString *text = [lines componentsJoinedByString:@"\n"];
-    if (text.length > SCREEN_OCR_TEXT_MAX) {
-        NSRange last = [text rangeOfComposedCharacterSequenceAtIndex:SCREEN_OCR_TEXT_MAX];
-        text = [text substringToIndex:last.location];
-    }
-    return text;
-}
 
 uint64_t switchblade_mac_screen_ocr(uint64_t host) {
     uint64_t h = switchblade_desktop_live_host(host);
@@ -789,4 +759,13 @@ uint64_t switchblade_mac_screenshots_search(uint64_t host, uint64_t seq, const u
 uint64_t switchblade_mac_screenshots_read(uint64_t host, uint8_t *buf, uint64_t cap) {
     (void)host;
     return g2_tsv_slot_read(&g_ss_slot, buf, cap, true);
+}
+
+uint64_t switchblade_mac_screen_capture(uint64_t host, uint64_t mode, const uint8_t *dir, uint64_t dir_len) {
+    return sc_capture_start(host, mode, dir, dir_len);
+}
+
+uint64_t switchblade_mac_screen_capture_read(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host;
+    return g2_tsv_slot_read(&g_sc_slot, buf, cap, true);
 }

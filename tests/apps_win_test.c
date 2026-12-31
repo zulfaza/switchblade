@@ -18,9 +18,51 @@
 #include <string.h>
 #include <wchar.h>
 
-// Stub for libs/ui/win/shell_win.c.
+// Stubs for libs/ui/win/shell_win.c and libs/switchblade_host/win/icons_win.c.
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)kind; (void)mods; (void)a; (void)b;
+    return 1u;
+}
+
+static size_t g_icon_evict_calls = 0u;
+static size_t g_icon_evict_all_calls = 0u;
+static char   g_icon_evict_last[1024] = {0};
+static size_t g_thumb_evict_calls = 0u;
+static size_t g_thumb_evict_all_calls = 0u;
+static char   g_thumb_evict_last[1024] = {0};
+
+static void reset_evict_log(void) {
+    g_icon_evict_calls = 0u;
+    g_icon_evict_all_calls = 0u;
+    g_icon_evict_last[0] = 0;
+    g_thumb_evict_calls = 0u;
+    g_thumb_evict_all_calls = 0u;
+    g_thumb_evict_last[0] = 0;
+}
+
+uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
+    (void)host;
+    if (!key || key_len == 0u) {
+        g_icon_evict_all_calls++;
+    } else {
+        g_icon_evict_calls++;
+        size_t n = key_len < sizeof(g_icon_evict_last) - 1u ? (size_t)key_len : sizeof(g_icon_evict_last) - 1u;
+        memcpy(g_icon_evict_last, key, n);
+        g_icon_evict_last[n] = 0;
+    }
+    return 1u;
+}
+
+uint64_t switchblade_mac_evict_thumb(uint64_t host, const uint8_t *path, uint64_t path_len) {
+    (void)host;
+    if (!path || path_len == 0u) {
+        g_thumb_evict_all_calls++;
+    } else {
+        g_thumb_evict_calls++;
+        size_t n = path_len < sizeof(g_thumb_evict_last) - 1u ? (size_t)path_len : sizeof(g_thumb_evict_last) - 1u;
+        memcpy(g_thumb_evict_last, path, n);
+        g_thumb_evict_last[n] = 0;
+    }
     return 1u;
 }
 
@@ -36,6 +78,7 @@ extern uint64_t switchblade_mac_watch_start(uint64_t host, const uint8_t *home, 
                                             const uint8_t *custom_root, uint64_t root_len,
                                             const uint8_t *cache_path, uint64_t cache_len);
 extern uint64_t switchblade_mac_watch_stop(uint64_t host);
+extern uint64_t switchblade_mac_watch_drain_files(uint64_t host, uint8_t *buf, uint64_t cap);
 
 // apps_win.c test hooks.
 extern bool     sb_apps_win_test_scheme_denied(const wchar_t *url);
@@ -56,6 +99,10 @@ extern size_t   sb_apps_win_test_cpu_count(void);
 extern void     sb_apps_win_test_hidden_add(HWND h);
 extern bool     sb_apps_win_test_hidden_has(HWND h);
 extern bool     sb_apps_win_test_hidden_remove(HWND h);
+extern void     sb_apps_win_test_hidden_clear_mem(void);
+extern size_t   sb_apps_win_test_hidden_count(void);
+extern int      sb_apps_win_test_close_hwnd(HWND h);
+extern int      sb_apps_win_test_unhide_show_cmd(void);
 extern bool     sb_apps_win_test_assoc_key(const wchar_t *file, wchar_t *out, size_t cap, bool *is_dir);
 extern bool     sb_apps_win_test_resolve_app_paths_exe(const wchar_t *raw, wchar_t *out, size_t cap);
 typedef bool (*SbTestProcQueryFn)(DWORD pid, wchar_t *exe, size_t exe_cap,
@@ -77,6 +124,17 @@ extern bool   ww_test_paths_equal_ci(const wchar_t *a, const wchar_t *b);
 extern bool   ww_test_format_profile_child_u8(const wchar_t *profile, const char *profile_u8,
                                               const wchar_t *child, char *out, size_t cap);
 extern void   ww_test_mark_overflow(int kind, bool *apps_dirty, bool *files_dirty, bool *files_full);
+extern void   ww_test_evict_drained_file_icons(uint64_t host, const uint8_t *buf, size_t len);
+extern bool   ww_test_profile_child_entry(const wchar_t *profile, const char *profile_u8,
+                                          const wchar_t *child_name, int *out_added, bool *out_recursive);
+extern bool   ww_test_path_matches_disk_case(const wchar_t *wpath, size_t segs);
+extern int    ww_test_max_roots(void);
+extern int    ww_test_max_custom_roots(void);
+
+static LRESULT CALLBACK ignore_close_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_CLOSE) return 0;
+    return DefWindowProcW(h, m, w, l);
+}
 
 static void touch_file(const wchar_t *path) {
     HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -137,6 +195,26 @@ static void test_junk_and_squirrel(const wchar_t *tmp) {
     assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Repair Foo.lnk", L"C:\\App\\foo.exe", L""));
     assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Foo Updater.lnk", L"C:\\App\\foo.exe", L""));
     assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Guide.lnk", L"C:\\App\\guide.chm", L""));
+    // #1161: keep "Updater" shortcuts that run a script or shell/script host with args;
+    // keep hiding vendor updaters, bare hosts, and all other junk names.
+    const wchar_t *ps = L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const wchar_t *ps_args = L"-NoProfile -File C:\\Scripts\\update.ps1";
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\My Tool Updater.lnk", ps, ps_args));
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\My Tool Updater.lnk", L"C:\\Program Files\\PowerShell\\7\\pwsh.exe", L"-File C:\\Scripts\\update.ps1"));
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\My Tool Updater.lnk", L"C:\\Windows\\System32\\cmd.exe", L"/c C:\\Scripts\\update.cmd"));
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\My Tool Updater.lnk", L"C:\\Scripts\\update.ps1", L""));
+    assert(!sb_apps_win_test_link_is_junk(L"C:\\SM\\My Tool Updater.lnk", L"C:\\Scripts\\update.bat", L""));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\My Tool Updater.lnk", ps, L""));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\My Tool Updater.lnk", ps, L"   \t\r\n  "));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\My Tool Updater.lnk", ps, NULL));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Foo Updater.lnk", L"C:\\App\\foo.exe", L"--check"));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Foo Updater.lnk", L"C:\\App\\updater.exe", L""));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Foo Updater.lnk", L"C:\\App\\Update.exe", L""));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Foo Updater.lnk", L"", L""));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Foo Updater.lnk", L"https://example.com/update.ps1", L""));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Uninstall My Tool Updater.lnk", ps, ps_args));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\Check for Updates.lnk", ps, ps_args));
+    assert(sb_apps_win_test_link_is_junk(L"C:\\SM\\My Tool Help.lnk", ps, ps_args));
     // #804: keep web apps whose title is or ends with "Docs" while still dropping doc-file targets.
     const wchar_t *proxy = L"C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe";
     const wchar_t *pwa_args = L"--profile-directory=Default --app-id=example";
@@ -370,7 +448,66 @@ static void test_cpu_delta_and_hidden_and_assoc(const wchar_t *tmp) {
     assert(sb_apps_win_test_hidden_has(msg));
     assert(sb_apps_win_test_hidden_remove(msg));
     assert(!sb_apps_win_test_hidden_has(msg));
+
+    // #1050: the window property tag survives losing the in-memory list (update or crash),
+    // while untagged windows stay untracked.
+    HWND other = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    assert(other != NULL);
+    sb_apps_win_test_hidden_add(msg);
+    sb_apps_win_test_hidden_clear_mem();
+    assert(sb_apps_win_test_hidden_has(msg));
+    assert(!sb_apps_win_test_hidden_has(other));
+    assert(sb_apps_win_test_hidden_remove(msg));
+    assert(!sb_apps_win_test_hidden_has(msg));
+    assert(!sb_apps_win_test_hidden_remove(msg));
+    DestroyWindow(other);
     DestroyWindow(msg);
+
+    // #1049: unhide must preserve maximized/minimized state without activating.
+    assert(sb_apps_win_test_unhide_show_cmd() == SW_SHOWNA);
+
+    // #1335: posting WM_CLOSE to a hidden app window keeps it tracked if the app cancels
+    // (ignores WM_CLOSE), so Unhide and a second graceful Quit still find it; once destroyed,
+    // it is pruned from the hidden list.
+    {
+        WNDCLASSW wc = { 0 };
+        wc.lpfnWndProc = ignore_close_wndproc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"SbTestIgnoreClose";
+        assert(RegisterClassW(&wc) != 0);
+        HWND ed = CreateWindowExW(0, wc.lpszClassName, L"Unsaved", WS_OVERLAPPEDWINDOW,
+                                  0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+        assert(ed != NULL);
+        assert(!IsWindowVisible(ed));
+        sb_apps_win_test_hidden_add(ed);
+        assert(sb_apps_win_test_close_hwnd(ed) == 1);
+        MSG m;
+        while (PeekMessageW(&m, ed, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        assert(IsWindow(ed));
+        assert(sb_apps_win_test_hidden_has(ed));
+        assert(sb_apps_win_test_close_hwnd(ed) == 1);
+        while (PeekMessageW(&m, ed, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        assert(sb_apps_win_test_hidden_has(ed));
+        DestroyWindow(ed);
+        assert(!sb_apps_win_test_hidden_has(ed));
+        assert(sb_apps_win_test_hidden_count() == 0u);
+        (void)UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    }
+
+    // #1329 & #1330: NTFS case-only rename check and raised watch-root limits.
+    {
+        assert(ww_test_max_custom_roots() >= 65);
+        assert(ww_test_max_roots() >= 128);
+        wchar_t lo[MAX_PATH], hi[MAX_PATH];
+        swprintf(lo, MAX_PATH, L"%ls\\readme.md", tmp);
+        swprintf(hi, MAX_PATH, L"%ls\\README.md", tmp);
+        touch_file(lo);
+        assert(ww_test_path_matches_disk_case(lo, 1u));
+        assert(MoveFileW(lo, hi));
+        assert(!ww_test_path_matches_disk_case(lo, 1u));
+        assert(ww_test_path_matches_disk_case(hi, 1u));
+        DeleteFileW(hi);
+    }
 
     // Association keys: directory, dotfile, extensionless, normal extension.
     wchar_t key[64];
@@ -538,6 +675,129 @@ static void test_watch_win(const wchar_t *tmp) {
                                        (const uint8_t *)tmp_u8, (uint64_t)(un - 1), NULL, 0u) == 1u);
     Sleep(50);
     assert(switchblade_mac_watch_stop(1u) == 1u);
+
+    // Draining file deltas evicts only changed/deleted paths, or wipes all on overflow (F\t).
+    {
+        reset_evict_log();
+        static const char delta[] = "U\tC:\\Users\\Demo/shot.png\nD\tC:\\Users\\Demo/old.jpg\n";
+        ww_test_evict_drained_file_icons(1u, (const uint8_t *)delta, sizeof(delta) - 1u);
+        assert(g_icon_evict_calls == 2u && g_icon_evict_all_calls == 0u);
+        assert(g_thumb_evict_calls == 2u && g_thumb_evict_all_calls == 0u);
+        assert(strcmp(g_icon_evict_last, "C:\\Users\\Demo/old.jpg") == 0);
+        assert(strcmp(g_thumb_evict_last, "C:\\Users\\Demo/old.jpg") == 0);
+
+        reset_evict_log();
+        ww_test_evict_drained_file_icons(0u, (const uint8_t *)delta, sizeof(delta) - 1u);
+        assert(g_icon_evict_calls == 0u && g_thumb_evict_calls == 0u);
+
+        reset_evict_log();
+        static const char full_delta[] = "F\t\nU\tC:\\Users\\Demo/after.png\n";
+        ww_test_evict_drained_file_icons(1u, (const uint8_t *)full_delta, sizeof(full_delta) - 1u);
+        assert(g_icon_evict_all_calls == 1u && g_icon_evict_calls == 0u);
+        assert(g_thumb_evict_all_calls == 1u && g_thumb_evict_calls == 0u);
+    }
+
+    // New non-excluded top-level folders inside %USERPROFILE% get a single recursive watch;
+    // excluded, dotfile, hidden, and regular-file children do not.
+    {
+        wchar_t home[MAX_PATH], proj[MAX_PATH], appdata[MAX_PATH], dot[MAX_PATH], hid[MAX_PATH], file[MAX_PATH];
+        swprintf(home, MAX_PATH, L"%ls\\ww-home", tmp);
+        swprintf(proj, MAX_PATH, L"%ls\\NewProject", home);
+        swprintf(appdata, MAX_PATH, L"%ls\\AppData", home);
+        swprintf(dot, MAX_PATH, L"%ls\\.cache", home);
+        swprintf(hid, MAX_PATH, L"%ls\\HiddenDir", home);
+        swprintf(file, MAX_PATH, L"%ls\\note.txt", home);
+        assert(CreateDirectoryW(home, NULL));
+        assert(CreateDirectoryW(proj, NULL));
+        assert(CreateDirectoryW(appdata, NULL));
+        assert(CreateDirectoryW(dot, NULL));
+        assert(CreateDirectoryW(hid, NULL));
+        assert(SetFileAttributesW(hid, FILE_ATTRIBUTE_HIDDEN));
+        touch_file(file);
+
+        char home_u8[MAX_PATH * 3] = {0};
+        int hn = WideCharToMultiByte(CP_UTF8, 0, home, -1, home_u8, (int)sizeof(home_u8), NULL, NULL);
+        assert(hn > 1);
+
+        int added = -1;
+        bool rec = false;
+        assert(ww_test_profile_child_entry(home, home_u8, L"NewProject", &added, &rec));
+        assert(added == 1 && rec);
+        assert(ww_test_profile_child_entry(home, home_u8, L"AppData", &added, &rec));
+        assert(added == 0 && !rec);
+        assert(ww_test_profile_child_entry(home, home_u8, L".cache", &added, &rec));
+        assert(added == 0 && !rec);
+        assert(ww_test_profile_child_entry(home, home_u8, L"HiddenDir", &added, &rec));
+        assert(added == 0 && !rec);
+        assert(ww_test_profile_child_entry(home, home_u8, L"note.txt", &added, &rec));
+        assert(added == 0 && !rec);
+
+        // Live check: a file added inside a subfolder of a folder created in USERPROFILE after
+        // start is reported and triggers icon/thumbnail eviction on drain.
+        wchar_t prev_up[MAX_PATH] = {0};
+        DWORD prev_up_len = GetEnvironmentVariableW(L"USERPROFILE", prev_up, MAX_PATH);
+        wchar_t old_proj[MAX_PATH], late_proj[MAX_PATH], late_src[MAX_PATH], late_file[MAX_PATH], probe[MAX_PATH];
+        swprintf(old_proj, MAX_PATH, L"%ls\\OldProject", home);
+        swprintf(probe, MAX_PATH, L"%ls\\ready.txt", old_proj);
+        swprintf(late_proj, MAX_PATH, L"%ls\\LateProject", home);
+        swprintf(late_src, MAX_PATH, L"%ls\\src", late_proj);
+        swprintf(late_file, MAX_PATH, L"%ls\\new-notes.txt", late_src);
+        assert(CreateDirectoryW(old_proj, NULL));
+        assert(SetEnvironmentVariableW(L"USERPROFILE", home));
+        assert(switchblade_mac_watch_start(1u, (const uint8_t *)home_u8, (uint64_t)(hn - 1),
+                                           (const uint8_t *)home_u8, (uint64_t)(hn - 1), NULL, 0u) == 1u);
+
+        static uint8_t rows[65536];
+        bool armed = false;
+        for (int i = 0; i < 16 && !armed; i++) {
+            touch_file(probe);
+            Sleep(500);
+            uint64_t rn = switchblade_mac_watch_drain_files(1u, rows, sizeof(rows) - 1u);
+            rows[rn] = 0;
+            if (strstr((const char *)rows, "ready.txt") != NULL) armed = true;
+            DeleteFileW(probe);
+        }
+        assert(armed);
+
+        assert(CreateDirectoryW(late_proj, NULL));
+        assert(CreateDirectoryW(late_src, NULL));
+        bool saw_dir = false;
+        for (int i = 0; i < 40 && !saw_dir; i++) {
+            Sleep(100);
+            uint64_t rn = switchblade_mac_watch_drain_files(1u, rows, sizeof(rows) - 1u);
+            rows[rn] = 0;
+            if (strstr((const char *)rows, "LateProject") != NULL) saw_dir = true;
+        }
+        assert(saw_dir);
+
+        reset_evict_log();
+        touch_file(late_file);
+        bool saw_file = false;
+        for (int i = 0; i < 40 && !saw_file; i++) {
+            Sleep(100);
+            uint64_t rn = switchblade_mac_watch_drain_files(1u, rows, sizeof(rows) - 1u);
+            rows[rn] = 0;
+            if (strstr((const char *)rows, "LateProject/src/new-notes.txt") != NULL) saw_file = true;
+        }
+        assert(saw_file);
+        assert(g_icon_evict_calls > 0u && g_thumb_evict_calls > 0u);
+
+        assert(switchblade_mac_watch_stop(1u) == 1u);
+        (void)SetEnvironmentVariableW(L"USERPROFILE", (prev_up_len > 0u && prev_up_len < MAX_PATH) ? prev_up : NULL);
+
+        DeleteFileW(late_file);
+        RemoveDirectoryW(late_src);
+        RemoveDirectoryW(late_proj);
+        DeleteFileW(probe);
+        RemoveDirectoryW(old_proj);
+        DeleteFileW(file);
+        (void)SetFileAttributesW(hid, FILE_ATTRIBUTE_NORMAL);
+        RemoveDirectoryW(hid);
+        RemoveDirectoryW(dot);
+        RemoveDirectoryW(appdata);
+        RemoveDirectoryW(proj);
+        RemoveDirectoryW(home);
+    }
 }
 
 static void test_app_paths_resolve(const wchar_t *tmp) {

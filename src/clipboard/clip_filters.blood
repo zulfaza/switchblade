@@ -44,8 +44,16 @@ priv fn clip_query_kind(value: str) -> Option<ClipKind> {
     }
 }
 
-/// Split a query into lowercase tokens; double quotes group spaces and backslash escapes the next
-/// byte. A token that starts quoted or escaped is always literal free text.
+@budget(max_heap_allocs: 0)
+priv fn clip_is_filter_token(word: str) -> bool {
+    word == "today" || word == "yesterday"
+        || (std.text.starts_with(word, "from:") && word.len() > 5)
+        || (std.text.starts_with(word, "type:") && word.len() > 5)
+}
+
+/// Split a query into lowercase tokens; double quotes group spaces, and backslash escapes `"`,
+/// `\`, or a leading filter keyword (`\today`, `\yesterday`, `\from:...`, `\type:...`) while
+/// leaving other backslashes (such as Windows paths) literal.
 priv fn clip_parse_search_tokens(query: str) -> Vec<ClipSearchToken> {
     let tokens: Vec<ClipSearchToken> = Vec.new()
     let n = query.len()
@@ -56,27 +64,35 @@ priv fn clip_parse_search_tokens(query: str) -> Vec<ClipSearchToken> {
             i = i + 1
             continue
         }
+        let start = i
         let literal = first == '"' || first == '\\'
+        let raw_lead_slash = false
         let word = std.bytes.Bytes.with_capacity(32)
         let in_quote = false
         while i < n {
             let c = query.byte(i)
-            if c == '\\' && i + 1 < n {
-                i = i + 1
-                word.push_byte(query.byte(i))
-                i = i + 1
+            if c == '\\' && i + 1 < n && (query.byte(i + 1) == '"' || query.byte(i + 1) == '\\') {
+                word.push_byte(query.byte(i + 1))
+                i = i + 2
             } else if c == '"' {
                 in_quote = !in_quote
                 i = i + 1
             } else if !in_quote && std.text.is_ascii_space(c) {
                 break ()
             } else {
+                if c == '\\' && i == start && !in_quote { raw_lead_slash = true }
                 word.push_byte(c)
                 i = i + 1
             }
         }
         if word.len() > 0 {
-            tokens.push(ClipSearchToken { word: std.text.lower(bytes_into_str(word)), literal })
+            let low = idx_lower(bytes_into_str(word))
+            let final_word = if raw_lead_slash && low.len() > 1 && clip_is_filter_token(low[1..low.len()]) {
+                low[1..low.len()].clone()
+            } else {
+                low
+            }
+            tokens.push(ClipSearchToken { word: final_word, literal })
         }
     }
     tokens
@@ -193,8 +209,8 @@ priv fn clip_entry_matches_non_date(entry: ClipEntry, q: ClipSearchQuery) -> boo
         if find_sub_from(entry.lower, term, 0) is .None { return false }
     }
     if q.sources.len() > 0 {
-        let name_l = std.text.lower(entry.src_name)
-        let bundle_l = std.text.lower(entry.src_bundle)
+        let name_l = idx_lower(entry.src_name)
+        let bundle_l = idx_lower(entry.src_bundle)
         for src in q.sources {
             if !clip_text_has(name_l, src) && !clip_text_has(bundle_l, src) { return false }
         }

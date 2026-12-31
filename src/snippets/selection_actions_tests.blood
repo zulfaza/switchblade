@@ -80,7 +80,7 @@ test "Small Caps, Fullwidth, and Strikethrough preserve non-ASCII UTF-8 and punc
 }
 
 test "case, slug, camel, snake, URL, backtick, JSON, tracking-strip, and grapheme reverse transforms" {
-    assert st_apply(SelectionTransformKind.Uppercase, "Hello café!") == "HELLO CAFé!"
+    assert st_apply(SelectionTransformKind.Uppercase, "Hello café!") == "HELLO CAFÉ!"
     assert st_apply(SelectionTransformKind.Lowercase, "HELLO World") == "hello world"
     assert st_apply(SelectionTransformKind.TitleCase, "the quick brown fox") == "The Quick Brown Fox"
 
@@ -276,4 +276,157 @@ test "app_live_selection only exposes genuine attached OS selections and exclude
     let inline_rows = st_root_rows("mono hello world", "")
     let secs_inl = root_sections(inline_rows, RootListShape.Search)
     assert secs_inl.len() > 0 && secs_inl[0].title == "Answer"
+}
+
+priv fn st_has_transform(rows: Vec<DisplayRow>, title: str) -> bool {
+    for r in rows {
+        if r.kind is DisplayRowKind.Transform && r.title == title { break true }
+    } else { false }
+}
+
+priv fn st_root_rows_with(cat: CatalogIndex, usage: UsageStore, ov: OverrideStore, oc: Vec<OpenCodeSession>, query: str, sel: str) -> Vec<DisplayRow> {
+    build_root_rows(
+        cat,
+        SearchIndex.from_entries([]),
+        builtin_commands(),
+        builtin_emojis(),
+        builtin_quicklinks(),
+        [],
+        [],
+        [],
+        usage,
+        ov,
+        query,
+        SearchScope.Root,
+        RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 32, context_sel: sel.clone(), oc_sessions: oc.clone() },
+    )
+}
+
+test "Mode A transforms never hijack apps, commands, or sessions on hidden-keyword or short prefixes" {
+    let sel = "sample selected text"
+    let now: i64 = 1795608000
+    let cat = CatalogIndex.demo()
+    cat.apps.push(cat_make_app(CatAppInput { path: "/Applications/Telegram.app", canon_path: "/Applications/Telegram.app", parent_dir: "/Applications", bundle_id: "ru.keepcoder.Telegram", title: "Telegram", alts_pipe: "", kws_space: "" }, 3, true, false, 1795500000, "/Users/demo"))
+    cat.apps.push(cat_make_app(CatAppInput { path: "/Applications/Revolut.app", canon_path: "/Applications/Revolut.app", parent_dir: "/Applications", bundle_id: "com.example.revolut", title: "Revolut", alts_pipe: "", kws_space: "" }, 3, true, false, 1795500000, "/Users/demo"))
+    cat.apps.push(cat_make_app(CatAppInput { path: "/System/Applications/Font Book.app", canon_path: "/System/Applications/Font Book.app", parent_dir: "/System/Applications", bundle_id: "com.apple.FontBook", title: "Font Book", alts_pipe: "", kws_space: "" }, 2, true, false, 1795400000, "/Users/demo"))
+    let oc = oc_demo_sessions(now)
+
+    // Hidden-keyword prefixes do not match transforms at all.
+    let r_tele = st_root_rows_with(cat, UsageStore.new(), OverrideStore.new(), oc, "tele", sel)
+    assert r_tele.len() > 0 && r_tele[0].title == "Telegram"
+    assert !st_has_transform(r_tele, "Monospace")
+
+    let ov_tele = OverrideStore.new()
+    OverrideStore.set_alias(mut ov_tele, "telegram", "app:/Applications/Telegram.app")
+    let r_tele_alias = st_root_rows_with(cat, UsageStore.new(), ov_tele, oc, "tele", sel)
+    assert r_tele_alias.len() > 0 && r_tele_alias[0].title == "Telegram"
+    assert !st_has_transform(r_tele_alias, "Monospace")
+
+    let r_trans = st_root_rows_with(cat, UsageStore.new(), OverrideStore.new(), oc, "trans", sel)
+    assert r_trans.len() > 0 && r_trans[0].title == "Translate"
+    assert !st_has_transform(r_trans, "UPPERCASE")
+
+    let r_fix = st_root_rows_with(cat, UsageStore.new(), OverrideStore.new(), oc, "fix", sel)
+    assert r_fix.len() > 0 && r_fix[0].title == "Fix SwiftUI onboarding focus"
+    assert !st_has_transform(r_fix, "Monospace")
+
+    let r_und = st_root_rows_with(cat, UsageStore.new(), OverrideStore.new(), oc, "und", sel)
+    assert r_und.len() > 0 && r_und[0].title == "Unhide Hidden Items"
+    assert !st_has_transform(r_und, "snake_case")
+
+    // Partial title prefixes and exact descriptive keywords stay reachable below matching items.
+    let r_scr = st_root_rows_with(cat, UsageStore.new(), OverrideStore.new(), oc, "scr", sel)
+    assert r_scr.len() > 0 && r_scr[0].title == "Screen OCR"
+    assert st_has_transform(r_scr, "Script")
+
+    let r_cle = st_root_rows_with(cat, UsageStore.new(), OverrideStore.new(), oc, "cle", sel)
+    assert r_cle.len() > 0 && r_cle[0].title == "Calendar"
+    assert st_has_transform(r_cle, "Trim & Clean")
+
+    let r_rev = st_root_rows_with(cat, UsageStore.new(), OverrideStore.new(), oc, "rev", sel)
+    assert r_rev.len() > 0 && r_rev[0].title == "Revolut"
+    assert st_has_transform(r_rev, "Reverse")
+    assert st_root_rows("monos", sel)[0].title == "Monospace"
+    assert st_root_rows("upperc", sel)[0].title == "UPPERCASE"
+
+    let r_math = st_root_rows_with(cat, UsageStore.new(), OverrideStore.new(), oc, "math", sel)
+    assert r_math.len() > 0 && r_math[0].title == "Calculator"
+    assert st_has_transform(r_math, "Double-Struck")
+
+    let r_tt = st_root_rows("teletype", sel)
+    assert r_tt.len() > 0 && r_tt[0].title == "Monospace"
+
+    // Exact category query stays below a prefix-matching app while still listing all fonts.
+    let r_font = st_root_rows_with(cat, UsageStore.new(), OverrideStore.new(), oc, "font", sel)
+    assert r_font.len() > 0 && r_font[0].title == "Font Book"
+    let font_cnt: u64 = 0
+    for r in r_font { if r.kind is DisplayRowKind.Transform && r.kind_label == "Font" { font_cnt = font_cnt + 1 } }
+    assert font_cnt == 11
+}
+
+test "Mode A explicit transform queries stay first, yet yield to user aliases and latched choices" {
+    let sel = "sample selected text"
+    let now: i64 = 1795608000
+    for (q, want) in [
+        ("upper", "UPPERCASE"),
+        ("uppercase", "UPPERCASE"),
+        ("lower", "lowercase"),
+        ("mono", "Monospace"),
+        ("monospace", "Monospace"),
+        ("snake", "snake_case"),
+        ("snake_case", "snake_case"),
+        ("camel", "camelCase"),
+        ("title", "Title Case"),
+        ("title case", "Title Case"),
+        ("slug", "kebab-case"),
+        ("urlencode", "URL Encode"),
+        ("url-encode", "URL Encode"),
+        ("reverse", "Reverse"),
+        ("bold", "Bold"),
+        ("italic", "Italic"),
+        ("trim", "Trim & Clean"),
+        ("script", "Script"),
+    ] {
+        let rows = st_root_rows(q, sel)
+        assert rows.len() > 0
+        assert rows[0].title == want
+        assert rows[0].kind is DisplayRowKind.Transform
+    }
+    // `url encode` also triggers the inline `url <text>` devtools answer at row 0; the transform leads ranked rows right behind it.
+    let r_url_enc = st_root_rows("url encode", sel)
+    assert r_url_enc.len() >= 2 && r_url_enc[1].title == "URL Encode" && (r_url_enc[1].kind is DisplayRowKind.Transform)
+
+    for q in ["transform", "transforms"] {
+        let rows = st_root_rows(q, sel)
+        assert rows.len() > 0 && (rows[0].kind is DisplayRowKind.Transform)
+        let cnt: u64 = 0
+        for r in rows { if r.kind is DisplayRowKind.Transform { cnt = cnt + 1 } }
+        assert cnt == 23
+    }
+    for q in ["fonts", "fancy"] {
+        let rows = st_root_rows(q, sel)
+        assert rows.len() > 0 && (rows[0].kind is DisplayRowKind.Transform) && rows[0].kind_label == "Font"
+        let cnt: u64 = 0
+        for r in rows { if r.kind is DisplayRowKind.Transform && r.kind_label == "Font" { cnt = cnt + 1 } }
+        assert cnt == 11
+    }
+
+    // Even explicit triggers stay below alias prefixes, exact aliases, and latched query affinity.
+    let cat = CatalogIndex.demo()
+    cat.apps.push(cat_make_app(CatAppInput { path: "/Applications/Monodraw.app", canon_path: "/Applications/Monodraw.app", parent_dir: "/Applications", bundle_id: "com.example.monodraw", title: "Monodraw", alts_pipe: "", kws_space: "" }, 3, true, false, 1795500000, "/Users/demo"))
+    let key = "app:/Applications/Monodraw.app"
+
+    let ov_pref = OverrideStore.new()
+    OverrideStore.set_alias(mut ov_pref, "monodraw", key)
+    assert st_root_rows_with(cat, UsageStore.new(), ov_pref, [], "mono", sel)[0].title == "Monodraw"
+
+    let ov_exact = OverrideStore.new()
+    OverrideStore.set_alias(mut ov_exact, "mono", key)
+    assert st_root_rows_with(cat, UsageStore.new(), ov_exact, [], "mono", sel)[0].title == "Monodraw"
+
+    let usage = UsageStore.new()
+    for i: i64 in 0..5 {
+        UsageStore.record_launch(mut usage, key, "mono", now - (5 - i) * 60)
+    }
+    assert st_root_rows_with(cat, usage, OverrideStore.new(), [], "mono", sel)[0].title == "Monodraw"
 }

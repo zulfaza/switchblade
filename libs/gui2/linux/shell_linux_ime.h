@@ -149,26 +149,34 @@ static inline bool sb_ime_clear_active_preedit(SbImeState *st) {
     return had;
 }
 
-// Marks the text-input object as entered on our focused surface; caller should
-// follow with sb_ime_plan_sync() to emit enable + content_type + cursor_rectangle + commit.
-static inline void sb_ime_on_enter(SbImeState *st) {
-    if (!st) return;
+// Marks the text-input object as entered on our focused surface; returns true if
+// leftover active preedit was cleared. Caller should follow with sb_ime_plan_sync()
+// to emit enable + content_type + cursor_rectangle + commit.
+static inline bool sb_ime_on_enter(SbImeState *st) {
+    if (!st) return false;
     sb_ime_clear_pending(st);
+    bool had = sb_ime_clear_active_preedit(st);
     st->entered = true;
     st->enabled = false;
     st->has_sent_rect = false;
     st->cursor_dirty = true;
+    return had;
 }
 
 // Marks the text-input object as left (or the surface as hidden). Preserves
 // commit_serial because zwp_text_input_v3 counts commits across the object's lifetime.
+// Pass emit_disable = false on a compositor leave event: per text-input-unstable-v3,
+// the compositor clears the current surface and must ignore requests until the next
+// enter, so sending disable + commit after leave can drift commit_serial. Pass
+// emit_disable = true on client-initiated hide while the surface is still mapped.
 static inline void sb_ime_on_leave(
-    SbImeState *st, bool reset_explicit, bool *out_had_preedit, bool *out_send_disable
+    SbImeState *st, bool reset_explicit, bool emit_disable,
+    bool *out_had_preedit, bool *out_send_disable
 ) {
     if (out_had_preedit) *out_had_preedit = false;
     if (out_send_disable) *out_send_disable = false;
     if (!st) return;
-    bool was_enabled = st->enabled;
+    bool send_dis = st->enabled && emit_disable;
     sb_ime_clear_pending(st);
     bool had = sb_ime_clear_active_preedit(st);
     st->entered = false;
@@ -179,9 +187,9 @@ static inline void sb_ime_on_leave(
         st->cursor_explicit = false;
         st->cursor = (UiImeCursor){ 0 };
     }
-    if (was_enabled) st->commit_serial++;
+    if (send_dis) st->commit_serial++;
     if (out_had_preedit) *out_had_preedit = had;
-    if (out_send_disable) *out_send_disable = was_enabled;
+    if (out_send_disable) *out_send_disable = send_dis;
 }
 
 // Resets protocol-object tracking when zwp_text_input_v3 itself is destroyed.
@@ -585,20 +593,37 @@ static inline void sb_sh_wl_ime_send_action(LinuxShell *s, SbImeSyncAction act) 
     if (s->wl_dpy) wl_display_flush(s->wl_dpy);
 }
 
+// Matches sb_sh_wayland_surface_dims_ex: surface-local coordinates follow ui_scale
+// when wp_viewporter is attached, or scale / buffer_scale otherwise.
+static inline float sb_sh_wl_ime_surface_scale(const LinuxShell *s) {
+    if (!s) return 1.0f;
+    float ui_sc = (isfinite(s->ui_scale) && s->ui_scale > 0.0f) ? s->ui_scale : 1.0f;
+    if (s->wl_viewport || !isfinite(s->scale) || s->scale <= 0.0f) return ui_sc;
+    uint32_t bs = 1u;
+    float base = (isfinite(s->base_scale) && s->base_scale > 0.0f) ? s->base_scale : 1.0f;
+    int sc_i = (int)roundf(base);
+    if (sc_i > 1 && s->wl_dpy && s->wl_surf && wl_surface_get_version(s->wl_surf) >= 3u) {
+        bs = (uint32_t)sc_i;
+    }
+    return s->scale / (float)bs;
+}
+
 static inline void sb_sh_wl_ime_sync_cursor(LinuxShell *s) {
     if (!s || s->kind != GUI2_LINUX_SURFACE_WAYLAND || !s->wl_ti) return;
+    float surf_sc = sb_sh_wl_ime_surface_scale(s);
     pthread_mutex_lock(&s->inbox_mu);
-    SbImeSyncAction act = sb_ime_plan_sync(&s->ime, s->ui_scale);
+    SbImeSyncAction act = sb_ime_plan_sync(&s->ime, surf_sc);
     pthread_mutex_unlock(&s->inbox_mu);
     sb_sh_wl_ime_send_action(s, act);
 }
 
-static inline void sb_sh_wl_ime_leave_common(LinuxShell *s, bool reset_explicit) {
+static inline void sb_sh_wl_ime_leave_common(LinuxShell *s, bool reset_explicit, bool emit_disable) {
     if (!s) return;
     bool had_preedit = false, send_disable = false;
+    bool can_disable = emit_disable && s->wl_ti != NULL;
     uint64_t ts = sb_sh_mono_ns();
     pthread_mutex_lock(&s->inbox_mu);
-    sb_ime_on_leave(&s->ime, reset_explicit, &had_preedit, &send_disable);
+    sb_ime_on_leave(&s->ime, reset_explicit, can_disable, &had_preedit, &send_disable);
     if (had_preedit) {
         (void)sb_sh_inbox_push_locked(s, (HostEvent){
             .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
@@ -613,16 +638,22 @@ static inline void sb_sh_wl_ime_leave_common(LinuxShell *s, bool reset_explicit)
 }
 
 static inline void sb_sh_wl_ime_on_hide(LinuxShell *s) {
-    sb_sh_wl_ime_leave_common(s, true);
+    sb_sh_wl_ime_leave_common(s, true, true);
 }
 
 static void sb_sh_wl_ti_enter(void *d, struct sb_zwp_text_input_v3 *ti, struct wl_surface *sf) {
     (void)ti;
     LinuxShell *s = (LinuxShell *)d;
     if (!s || !sf || sf != s->wl_surf) return;
+    float surf_sc = sb_sh_wl_ime_surface_scale(s);
+    uint64_t ts = sb_sh_mono_ns();
     pthread_mutex_lock(&s->inbox_mu);
-    sb_ime_on_enter(&s->ime);
-    SbImeSyncAction act = sb_ime_plan_sync(&s->ime, s->ui_scale);
+    if (sb_ime_on_enter(&s->ime)) {
+        (void)sb_sh_inbox_push_locked(s, (HostEvent){
+            .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
+        });
+    }
+    SbImeSyncAction act = sb_ime_plan_sync(&s->ime, surf_sc);
     pthread_mutex_unlock(&s->inbox_mu);
     sb_sh_wl_ime_send_action(s, act);
 }
@@ -633,7 +664,7 @@ static void sb_sh_wl_ti_leave(void *d, struct sb_zwp_text_input_v3 *ti, struct w
     if (!s) return;
     // libwayland delivers sf == NULL for an in-flight leave of an already-destroyed surface.
     if (sf && s->wl_surf && sf != s->wl_surf) return;
-    sb_sh_wl_ime_leave_common(s, false);
+    sb_sh_wl_ime_leave_common(s, false, false);
 }
 
 static void sb_sh_wl_ti_preedit(
@@ -673,12 +704,13 @@ static void sb_sh_wl_ti_done(void *d, struct sb_zwp_text_input_v3 *ti, uint32_t 
     if (!s) return;
     SbImeDoneOut out;
     SbImeSyncAction act = { 0 };
+    float surf_sc = sb_sh_wl_ime_surface_scale(s);
     uint64_t ts = sb_sh_mono_ns();
     pthread_mutex_lock(&s->inbox_mu);
     sb_ime_apply_done(&s->ime, serial, &out);
     sb_sh_ime_emit_done_locked(s, &out, ts);
     if (out.applied && out.serial_matched && s->ime.cursor_dirty) {
-        act = sb_ime_plan_sync(&s->ime, s->ui_scale);
+        act = sb_ime_plan_sync(&s->ime, surf_sc);
     }
     pthread_mutex_unlock(&s->inbox_mu);
     sb_sh_wl_ime_send_action(s, act);

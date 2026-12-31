@@ -82,6 +82,31 @@ test "tabs_host_from_url keeps a clean lowercase host and rejects non-web URLs" 
     assert tabs_host_from_url("") == ""
 }
 
+test "IPv6 hosts keep their brackets and drop only the port across tabs, links, and quicklinks" {
+    let tabs = tabs_parse_tsv("TABS_V1\nTAB\tcom.apple.Safari\tSafari\t1\t1\t1\tDev\thttp://[::1]:5173/app\n")
+    assert tabs.len() == 1 && tabs[0].host == "[::1]"
+    assert tabs_host_from_url("http://[2001:DB8::1]/app") == "[2001:db8::1]"
+    assert tabs_host_from_url("https://user:pw@[::1]:8443/x") == "[::1]"
+    assert tabs_host_from_url("http://[::1/app") == ""
+    assert tabs_host_from_url("http://[]/") == ""
+    assert tabs_host_from_url("http://[::1]junk/") == ""
+
+    assert clip_make_entry(ClipId { raw: 1 }, "http://[::1]:5173/", 100).link_meta.domain == "[::1]"
+    assert link_extract_host("http://[2001:DB8::1]:8080/x") == "[2001:db8::1]"
+    assert link_extract_host("http://[::1/x") == ""
+    assert preview_policy("https://[::1]/") is PreviewPolicy.NoFetch
+
+    assert quicklink_host("http://[::1]:5173/") == "[::1]"
+    assert quicklink_host("http://[2001:DB8::1]/app") == "[2001:db8::1]"
+    assert quicklink_host("http://[::1/bad") == ""
+
+    // Control: IPv4 address with port.
+    let v4 = tabs_parse_tsv("TABS_V1\nTAB\tcom.apple.Safari\tSafari\t1\t1\t1\tDev\thttp://127.0.0.1:5173/app\n")
+    assert v4.len() == 1 && v4[0].host == "127.0.0.1"
+    assert clip_make_entry(ClipId { raw: 2 }, "http://127.0.0.1:5173/", 100).link_meta.domain == "127.0.0.1"
+    assert quicklink_host("http://127.0.0.1:5173/") == "127.0.0.1"
+}
+
 test "tabs_subtitle drops the scheme for www. hosts and bare hosts alike" {
     let raw: str = "TABS_V1\n"
     raw.push("TAB\tcom.apple.Safari\tSafari\t1\t1\t1\tVideo\thttps://www.youtube.com/watch?v=abc123\n")
@@ -254,4 +279,72 @@ test "TabsState.demo is six public developer tabs across Brave and Safari" {
     assert st.items[0].host == "github.com"
     assert st.items[1].host == "blood-lang.dev"
     assert st.items[4].host == "localhost"
+}
+
+priv fn bt_refresh_payload(new_first: bool, skip_page: u64) -> str {
+    let out = "TABS_V1\n"
+    let tab_idx: u64 = 1
+    if new_first {
+        out.push("TAB\tcom.google.Chrome\tGoogle Chrome\t1\t$tab_idx\t1\tNew\thttps://new.example/\n")
+        tab_idx = tab_idx + 1
+    }
+    for i: u64 in 1..31 {
+        if i == skip_page { continue }
+        out.push("TAB\tcom.google.Chrome\tGoogle Chrome\t1\t$tab_idx\t0\tPage $i\thttps://page$i.example/\n")
+        tab_idx = tab_idx + 1
+    }
+    out
+}
+
+test "Browser Tabs refresh preserves the highlighted tab and keeps it in view" {
+    provide { std.sys.Host, Arena, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock, ResumeTabsStore, Tabs.ResumeFake, Clipboard.None, Apps.None } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            rl_open_after(1, mut st, mut vs, host)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Tabs)
+            app_apply_tabs_ready(mut st, host, bt_refresh_payload(false, 0), 1000)
+
+            // Same tabs after scrolling down: highlight and scroll position stay put.
+            for _ in 0..19 { app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, std.sys.Clock.now()) }
+            assert rl_tab_title(st) == "Page 20"
+            let before = st.scroll_y
+            assert before > 0.0
+            app_apply_tabs_ready(mut st, host, bt_refresh_payload(false, 0), 1001)
+            assert rl_tab_title(st) == "Page 20"
+            assert st.scroll_y == before
+            assert st.scroll_y == tabs_list_viewport(st.live.tabs.filtered.len()).reveal(st.scroll_y, st.selected)
+
+            // Inserting a tab ahead follows Page 20 to row 20 and keeps it visible.
+            app_apply_tabs_ready(mut st, host, bt_refresh_payload(true, 0), 1002)
+            assert st.selected == 20 && rl_tab_title(st) == "Page 20"
+            assert st.scroll_y == tabs_list_viewport(st.live.tabs.filtered.len()).reveal(st.scroll_y, st.selected)
+
+            // Removing a tab ahead follows Page 20 back and keeps it visible.
+            app_apply_tabs_ready(mut st, host, bt_refresh_payload(false, 1), 1003)
+            assert st.selected == 18 && rl_tab_title(st) == "Page 20"
+            assert st.scroll_y == tabs_list_viewport(st.live.tabs.filtered.len()).reveal(st.scroll_y, st.selected)
+
+            // Removing the highlighted tab itself keeps the fallback row visible.
+            app_apply_tabs_ready(mut st, host, bt_refresh_payload(false, 20), 1004)
+            assert st.scroll_y == tabs_list_viewport(st.live.tabs.filtered.len()).reveal(st.scroll_y, st.selected)
+            assert !st.rt.stale_actions_in_batch
+
+            // Return after a new tab opens ahead focuses the originally highlighted tab.
+            let vs2 = LauncherViewState.new()
+            let st2 = test_launcher(ViewMode.Root, false)
+            st2.platform = Platform.MacOS
+            rl_open_after(1, mut st2, mut vs2, host)
+            app_enter_mode(mut st2, mut vs2, host, ViewMode.Tabs)
+            app_apply_tabs_ready(mut st2, host, bt_refresh_payload(false, 0), 2000)
+            for _ in 0..2 { app_handle_key(mut st2, mut vs2, host, KEY_DOWN, 0, std.sys.Clock.now()) }
+            assert rl_tab_title(st2) == "Page 3"
+            app_apply_tabs_ready(mut st2, host, bt_refresh_payload(true, 0), 2001)
+            assert rl_tab_title(st2) == "Page 3"
+            app_handle_key(mut st2, mut vs2, host, KEY_RETURN, 0, std.sys.Clock.now())
+            assert ResumeTabsControl.last_op() == "focus:1:4"
+        }
+    }
 }

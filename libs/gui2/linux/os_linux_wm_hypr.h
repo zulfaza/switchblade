@@ -68,20 +68,26 @@ static inline size_t wm_hypr_format_cmd(char *out, size_t cap, bool lua,
     int n = 0;
     size_t expected = 0;
     if (op == WM_OP_SET_FRAME) {
-        expected = 3u;
         if (lua) {
-            // float uses parseToggleStr ("enable"/"on"), not "set" (which falls back to toggle).
+            expected = 4u;
+            // Clear maximized (1) and fullscreen (2) first; Hyprland refuses resize/move while
+            // fullscreen. float uses parseToggleStr ("enable"/"on"), not "set" (which toggles).
             n = snprintf(out, cap,
-                         "[[BATCH]]dispatch hl.dsp.window.float({ action = \"enable\", window = \"address:0x%" PRIx64 "\" })"
+                         "[[BATCH]]dispatch hl.dsp.window.fullscreen_state({ internal = 0, client = 0, action = \"set\", window = \"address:0x%" PRIx64 "\" })"
+                         ";dispatch hl.dsp.window.float({ action = \"enable\", window = \"address:0x%" PRIx64 "\" })"
                          ";dispatch hl.dsp.window.resize({ x = %" PRId32 ", y = %" PRId32 ", relative = false, window = \"address:0x%" PRIx64 "\" })"
                          ";dispatch hl.dsp.window.move({ x = %" PRId32 ", y = %" PRId32 ", relative = false, window = \"address:0x%" PRIx64 "\" })",
-                         addr, w, h, addr, x, y, addr);
+                         addr, addr, w, h, addr, x, y, addr);
         } else {
+            expected = 5u;
+            // Legacy fullscreenstate targets the active window, so focus the target first.
             n = snprintf(out, cap,
-                         "[[BATCH]]dispatch setfloating address:0x%" PRIx64
+                         "[[BATCH]]dispatch focuswindow address:0x%" PRIx64
+                         ";dispatch fullscreenstate 0 0"
+                         ";dispatch setfloating address:0x%" PRIx64
                          ";dispatch resizewindowpixel exact %" PRId32 " %" PRId32 ",address:0x%" PRIx64
                          ";dispatch movewindowpixel exact %" PRId32 " %" PRId32 ",address:0x%" PRIx64,
-                         addr, w, h, addr, x, y, addr);
+                         addr, addr, w, h, addr, x, y, addr);
         }
     } else if (op == WM_OP_EXIT_FS || op == WM_OP_ENTER_FS) {
         int fs_state = (op == WM_OP_ENTER_FS) ? 2 : 0;

@@ -36,15 +36,22 @@ priv fn clip_scan_path(e: ClipEntry) -> Option<str> {
     if clip_files_all_images(e.files) || file_preview_ext(e.files[0]) == "pdf" { .Some(e.files[0].clone()) } else { .None }
 }
 
+/// Whether the host can read the text of `kind` from its file now. An image clip's own file is unreadable while
+/// history is encrypted; a copied file stays where the user has it, as plain as they left it.
+@budget(max_heap_allocs: 0)
+priv fn clip_scan_readable(h: ClipboardHistory, kind: ClipKind) -> bool {
+    clip_scan_allowed(h.text_scan, kind) && !(h.encrypted_on_disk && kind is ClipKind.Image)
+}
+
 /// True while the text of `e` is still to come.
-priv fn clip_scan_pending(scan: ClipTextScan, e: ClipEntry) -> bool {
-    !e.ocr_done && clip_scan_allowed(scan, e.kind) && clip_scan_path(e) is .Some
+priv fn clip_scan_pending(h: ClipboardHistory, e: ClipEntry) -> bool {
+    !e.ocr_done && clip_scan_readable(h, e.kind) && clip_scan_path(e) is .Some
 }
 
 priv fn clip_set_scan_text(mut e: ClipEntry, text: str, done: bool) {
     e.ocr_text = text.clone()
     e.ocr_done = done
-    e.lower = if e.kind is ClipKind.Image { clip_image_lower(e.img_w, e.img_h, e.image_path, text) } else { clip_files_lower(e.text, text) }
+    e.lower = if e.kind is ClipKind.Image { clip_image_lower(e.img_w, e.img_h, text) } else { clip_files_lower(e.text, text) }
 }
 
 /// Use `scan` from now on and forget the text of clips it no longer allows; how many clips changed.
@@ -61,21 +68,21 @@ pub fn ClipboardHistory.set_text_scan(mut h: ClipboardHistory, scan: ClipTextSca
 }
 
 /// Take the scan setting over from the overrides, and save when that removed stored text.
-priv fn app_sync_clip_text_scan(mut st: LauncherState, now_ns: u64) needs { Store } {
+priv fn app_sync_clip_text_scan(mut st: LauncherState, now_ns: u64) needs { Store, KeyStore, crypto.Crypto } {
     let scan = ClipTextScan { images: st.overrides.clip_image_text, files: st.overrides.clip_file_text }
     if ClipboardHistory.set_text_scan(mut st.clipboard, scan) > 0 && !app_save_clipboard(st) { app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns) }
     st.dirty = true
 }
 
 /// Give a history that was just loaded the text settings, then read the clips that still have no text.
-priv fn app_restart_clip_text_scan(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Lookup, Store } {
+priv fn app_restart_clip_text_scan(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Lookup, Store, KeyStore, crypto.Crypto } {
     app_sync_clip_text_scan(mut st, now_ns)
     app_queue_clip_text(mut st, host)
 }
 
 /// Ask the host for the text of the newest clip that still needs it, one file at a time, so a clip deleted or
 /// a setting turned off in the meantime is never read. Saves the texts taken over when none is left.
-priv fn app_queue_clip_text(mut st: LauncherState, host: HostHandle) needs { Lookup, Store } {
+priv fn app_queue_clip_text(mut st: LauncherState, host: HostHandle) needs { Lookup, Store, KeyStore, crypto.Crypto } {
     if !st.is_live() || st.clipboard.scan_job is .Some { return () }
     for path in ClipboardHistory.pending_ocr_paths(st.clipboard) {
         let request = host_ocr_image(host, path)
@@ -87,7 +94,7 @@ priv fn app_queue_clip_text(mut st: LauncherState, host: HostHandle) needs { Loo
     app_save_clip_texts(mut st)
 }
 
-priv fn app_save_clip_texts(mut st: LauncherState) needs { Store } {
+priv fn app_save_clip_texts(mut st: LauncherState) needs { Store, KeyStore, crypto.Crypto } {
     if st.clipboard.scan_unsaved > 0 && app_save_clipboard(st) { st.clipboard.scan_unsaved = 0 }
 }
 

@@ -100,67 +100,78 @@ static size_t ocr_utf8_floor(const uint8_t *bytes, size_t len, size_t max_len) {
     return n;
 }
 
-// Number of bytes in one whitespace/control code point at the front of s, or 0 for text.
-static size_t ocr_space_len(const char *s, size_t n) {
-    unsigned char c = (unsigned char)s[0];
-    if (c < 0x20u || c == 0x7Fu) return 1u;
-    if (c == 0xC2u && n >= 2u) {
-        unsigned char d = (unsigned char)s[1];
-        if ((d >= 0x80u && d <= 0x9Fu) || d == 0xA0u) return 2u; // C1 controls, NBSP
-    }
-    if (c == 0xE1u && n >= 3u && (unsigned char)s[1] == 0x9Au && (unsigned char)s[2] == 0x80u) return 3u;
-    if (c == 0xE2u && n >= 3u) {
-        unsigned char d = (unsigned char)s[1];
-        unsigned char e = (unsigned char)s[2];
-        if (d == 0x80u && ((e >= 0x80u && e <= 0x8Au) || e == 0xA8u || e == 0xA9u || e == 0xAFu)) return 3u;
-        if (d == 0x81u && e == 0x9Fu) return 3u;
-    }
-    if (c == 0xE3u && n >= 3u && (unsigned char)s[1] == 0x80u && (unsigned char)s[2] == 0x80u) return 3u;
-    return 0u;
-}
-
-// Sanitizes an OCR HSTRING into one space-joined TSV field: runs of whitespace collapse, edges are
-// trimmed, and the result is cut on a UTF-8 boundary at cap - 1 bytes.
-static void ocr_text_from_hstring(HSTRING h, char *dst, size_t cap) {
-    if (!dst || cap < 2u) return;
-    dst[0] = '\0';
-    if (!h) return;
+static char *ocr_hstring_to_utf8(HSTRING h, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!h) return NULL;
     UINT32 wlen = 0u;
     const wchar_t *w = WindowsGetStringRawBuffer(h, &wlen);
-    if (!w || wlen == 0u || wlen > 0x7FFFFFFFu) return;
+    if (!w || wlen == 0u || wlen > 0x7FFFFFFFu) return NULL;
     int need = WideCharToMultiByte(CP_UTF8, 0, w, (int)wlen, NULL, 0, NULL, NULL);
-    if (need <= 0) return;
+    if (need <= 0) return NULL;
     char *raw = (char *)malloc((size_t)need + 1u);
-    if (!raw) return;
+    if (!raw) return NULL;
     if (WideCharToMultiByte(CP_UTF8, 0, w, (int)wlen, raw, need, NULL, NULL) != need) {
         free(raw);
-        return;
+        return NULL;
     }
     raw[need] = '\0';
-    size_t o = 0u;
-    bool pending_space = false;
-    size_t i = 0u;
-    while (i < (size_t)need && o + 1u < cap) {
-        size_t skip = ocr_space_len(raw + i, (size_t)need - i);
-        if (skip > 0u) {
-            if (o > 0u) pending_space = true;
-            i += skip;
-            continue;
-        }
-        if (pending_space) {
-            if (o + 2u >= cap) break;
-            dst[o++] = ' ';
-            pending_space = false;
-        }
-        size_t end = i + 1u;
-        while (end < (size_t)need && ((uint8_t)raw[end] & 0xC0u) == 0x80u) end++;
-        if (end - i >= cap - o) break;
-        memcpy(dst + o, raw + i, end - i);
-        o += end - i;
-        i = end;
-    }
-    dst[o] = '\0';
+    if (out_len) *out_len = (size_t)need;
+    return raw;
+}
+
+// Sanitizes an OCR HSTRING into UTF-8 (single-line TSV field when keep_lines is false, or
+// newline-joined lines for Screen OCR when keep_lines is true).
+static void ocr_text_from_hstring(HSTRING h, char *dst, size_t cap, bool keep_lines) {
+    if (!dst || cap < 2u) return;
+    dst[0] = '\0';
+    size_t rlen = 0u;
+    char *raw = ocr_hstring_to_utf8(h, &rlen);
+    if (!raw) return;
+    (void)sb_ocr_clean_utf8(raw, rlen, dst, cap, keep_lines);
     free(raw);
+}
+
+// Reads OcrResult.Lines and joins non-empty sanitized lines with '\n' so Screen OCR preserves
+// line breaks (OcrResult.Text joins lines with spaces on Windows).
+static bool ocr_text_from_lines(__x_ABI_CWindows_CMedia_COcr_CIOcrResult *result,
+                                char *dst, size_t cap) {
+    if (!result || !dst || cap < 2u) return false;
+    dst[0] = '\0';
+    __FIVectorView_1_Windows__CMedia__COcr__COcrLine *lines = NULL;
+    if (FAILED(result->lpVtbl->get_Lines(result, &lines)) || !lines) return false;
+    UINT32 count = 0u;
+    if (FAILED(lines->lpVtbl->get_Size(lines, &count))) {
+        lines->lpVtbl->Release(lines);
+        return false;
+    }
+    size_t len = 0u;
+    bool ok = true;
+    for (UINT32 i = 0u; i < count; i++) {
+        __x_ABI_CWindows_CMedia_COcr_CIOcrLine *line = NULL;
+        if (FAILED(lines->lpVtbl->GetAt(lines, i, &line)) || !line) {
+            ok = false;
+            break;
+        }
+        HSTRING lh = NULL;
+        bool del_lh = false;
+        HRESULT lhr = line->lpVtbl->get_Text(line, &lh);
+        if (sb_ocr_consume_text_result((int32_t)lhr, lh != NULL, &del_lh)) {
+            size_t rlen = 0u;
+            char *raw = ocr_hstring_to_utf8(lh, &rlen);
+            if (raw) {
+                sb_ocr_append_line_utf8(dst, cap, &len, raw, rlen);
+                free(raw);
+            }
+            if (del_lh) WindowsDeleteString(lh);
+        } else {
+            ok = false;
+        }
+        line->lpVtbl->Release(line);
+        if (!ok || len + 1u >= cap) break;
+    }
+    lines->lpVtbl->Release(lines);
+    if (!ok) dst[0] = '\0';
+    return ok;
 }
 
 static wchar_t *ocr_wide_path(const uint8_t *path, uint64_t len) {
@@ -295,13 +306,6 @@ static void ocr_wic_close(OcrWic *w) {
     }
 }
 
-static uint32_t ocr_scaled_dim(uint32_t value, uint32_t longest, uint32_t max_dim) {
-    if (value == 0u || longest == 0u || max_dim == 0u) return 0u;
-    uint64_t num = (uint64_t)value * (uint64_t)max_dim + (uint64_t)longest - 1u;
-    uint32_t out = (uint32_t)(num / (uint64_t)longest);
-    return out > 0u ? out : 1u;
-}
-
 // Decodes path through WIC to opaque BGRA8, downscaling to the OCR engine's maximum dimension and
 // compositing transparency over white so screenshots with alpha stay readable.
 static uint8_t *ocr_decode_bgra(const wchar_t *path, uint32_t max_dim,
@@ -331,8 +335,8 @@ static uint8_t *ocr_decode_bgra(const wchar_t *path, uint32_t max_dim,
     IWICBitmapSource *source = (IWICBitmapSource *)(void *)frame;
     if (max_dim > 0u && (w > max_dim || h > max_dim)) {
         uint32_t longest = w > h ? (uint32_t)w : (uint32_t)h;
-        UINT sw = (UINT)ocr_scaled_dim((uint32_t)w, longest, max_dim);
-        UINT sh = (UINT)ocr_scaled_dim((uint32_t)h, longest, max_dim);
+        UINT sw = (UINT)sb_ocr_scaled_dim((uint32_t)w, longest, max_dim);
+        UINT sh = (UINT)sb_ocr_scaled_dim((uint32_t)h, longest, max_dim);
         if (sw == 0u || sh == 0u) goto cleanup;
         if (FAILED(wic.factory->lpVtbl->CreateBitmapScaler(wic.factory, &scaler)) || !scaler) goto cleanup;
         if (FAILED(scaler->lpVtbl->Initialize(scaler, (IWICBitmapSource *)(void *)frame,
@@ -444,7 +448,7 @@ static HRESULT ocr_wait_operation(__FIAsyncOperation_1_Windows__CMedia__COcr__CO
 }
 
 static bool ocr_pixels(__x_ABI_CWindows_CMedia_COcr_CIOcrEngine *engine, const uint8_t *pixels,
-                       uint32_t w, uint32_t h, char *text, size_t cap) {
+                       uint32_t w, uint32_t h, char *text, size_t cap, bool keep_lines) {
     bool ok = false;
     text[0] = 0;
     __x_ABI_CWindows_CGraphics_CImaging_CISoftwareBitmap *bitmap = ocr_software_bitmap(pixels, w, h);
@@ -455,13 +459,16 @@ static bool ocr_pixels(__x_ABI_CWindows_CMedia_COcr_CIOcrEngine *engine, const u
             __x_ABI_CWindows_CMedia_COcr_CIOcrResult *result = NULL;
             hr = ocr_wait_operation(op, &result);
             if (SUCCEEDED(hr) && result) {
-                HSTRING raw = NULL;
-                bool delete_raw = false;
-                HRESULT text_hr = result->lpVtbl->get_Text(result, &raw);
-                if (sb_ocr_consume_text_result((int32_t)text_hr, raw != NULL, &delete_raw)) {
-                    ocr_text_from_hstring(raw, text, cap);
-                    ok = true;
-                    if (delete_raw) WindowsDeleteString(raw);
+                if (keep_lines) ok = ocr_text_from_lines(result, text, cap);
+                if (!ok) {
+                    HSTRING raw = NULL;
+                    bool delete_raw = false;
+                    HRESULT text_hr = result->lpVtbl->get_Text(result, &raw);
+                    if (sb_ocr_consume_text_result((int32_t)text_hr, raw != NULL, &delete_raw)) {
+                        ocr_text_from_hstring(raw, text, cap, keep_lines);
+                        ok = true;
+                        if (delete_raw) WindowsDeleteString(raw);
+                    }
                 }
                 result->lpVtbl->Release(result);
             }
@@ -482,7 +489,7 @@ static void ocr_recognize(const wchar_t *path, char *text, size_t cap) {
     uint32_t h = 0u;
     uint8_t *pixels = ocr_decode_bgra(path, max_dim, &w, &h);
     if (pixels) {
-        (void)ocr_pixels(engine, pixels, w, h, text, cap);
+        (void)ocr_pixels(engine, pixels, w, h, text, cap, false);
         free(pixels);
     }
     engine->lpVtbl->Release(engine);
@@ -700,16 +707,15 @@ static bool screen_pick(RECT *out) {
 static uint8_t *screen_bgra(HDC src, RECT r, uint32_t max_dim, uint32_t *w, uint32_t *h) {
     int width = r.right - r.left, height = r.bottom - r.top;
     if (!src || width < 3 || height < 3 || !max_dim) return NULL;
-    uint32_t longest = (uint32_t)(width > height ? width : height);
     if (max_dim > OCR_MAX_SOURCE_DIM) max_dim = OCR_MAX_SOURCE_DIM;
-    *w = longest > max_dim ? ocr_scaled_dim(width, longest, max_dim) : (uint32_t)width;
-    *h = longest > max_dim ? ocr_scaled_dim(height, longest, max_dim) : (uint32_t)height;
-    size_t count = (size_t)*w * *h;
+    SbOcrCapturePlan plan = {0};
+    if (!sb_ocr_plan_capture_size((uint32_t)width, (uint32_t)height, max_dim, &plan)) return NULL;
+    size_t count = (size_t)plan.out_w * (size_t)plan.out_h;
     if (!count || count > OCR_MAX_SOURCE_PIXELS) return NULL;
     HDC dc = CreateCompatibleDC(src);
     if (!dc) return NULL;
-    BITMAPINFO info = { .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = (LONG)*w,
-        .biHeight = -(LONG)*h, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB } };
+    BITMAPINFO info = { .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = (LONG)plan.scaled_w,
+        .biHeight = -(LONG)plan.scaled_h, .biPlanes = 1, .biBitCount = 32, .biCompression = BI_RGB } };
     void *bits = NULL;
     uint8_t *pixels = NULL;
     HBITMAP image = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, NULL, 0);
@@ -717,12 +723,14 @@ static uint8_t *screen_bgra(HDC src, RECT r, uint32_t max_dim, uint32_t *w, uint
         HGDIOBJ old = SelectObject(dc, image);
         SetStretchBltMode(dc, HALFTONE);
         SetBrushOrgEx(dc, 0, 0, NULL);
-        if (old && StretchBlt(dc, 0, 0, *w, *h, src, r.left, r.top, width, height, SRCCOPY | CAPTUREBLT)) {
+        if (old && StretchBlt(dc, 0, 0, (int)plan.scaled_w, (int)plan.scaled_h,
+                              src, r.left, r.top, width, height, SRCCOPY | CAPTUREBLT)) {
             GdiFlush();
-            pixels = malloc(count * 4);
+            pixels = (uint8_t *)malloc(count * 4u);
             if (pixels) {
-                memcpy(pixels, bits, count * 4);
-                for (size_t i = 0; i < count; i++) pixels[4*i + 3] = 255;
+                sb_ocr_pad_bgra((const uint8_t *)bits, &plan, pixels);
+                *w = plan.out_w;
+                *h = plan.out_h;
             }
         }
         if (old) SelectObject(dc, old);
@@ -745,14 +753,14 @@ static DWORD WINAPI screen_worker(void *arg) {
         memcpy(record, "ERROR", sizeof("ERROR"));
         DwmFlush();
         if (SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED))) {
-            uint32_t max_dim = OCR_DEFAULT_MAX_DIM, w, h;
+            uint32_t max_dim = OCR_DEFAULT_MAX_DIM, w = 0u, h = 0u;
             __x_ABI_CWindows_CMedia_COcr_CIOcrEngine *engine = ocr_engine_open(&max_dim);
             if (engine) {
                 HDC src = GetDC(NULL);
                 uint8_t *pixels = screen_bgra(src, r, max_dim, &w, &h);
                 if (src) ReleaseDC(NULL, src);
                 if (pixels) {
-                    bool ok = ocr_pixels(engine, pixels, w, h, record + 3, sizeof(record) - 3);
+                    bool ok = ocr_pixels(engine, pixels, w, h, record + 3, sizeof(record) - 3, true);
                     sb_ocr_finish_record(record, sizeof(record), ok);
                     free(pixels);
                 }

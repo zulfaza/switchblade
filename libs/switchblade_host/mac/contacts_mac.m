@@ -152,17 +152,37 @@ static NSString *contact_trim(NSString *value) {
 
 // Match whole identifiers only. Never infer "machine" from language, name
 // length alone, or the domain of an email. Preserve readable plus aliases.
+// Require interleaved letters and digits so long readable names with a year or
+// date (such as maria-fernanda-lopez-2019 or christopher_robinson1985) stay visible.
+static BOOL contact_opaque_token(NSString *value) {
+    NSUInteger n = value.length;
+    if (n < 24) return NO;
+    NSUInteger digits = 0;
+    NSUInteger transitions = 0;
+    int prev = 0; // 1 = letter, 2 = digit, 0 = separator/start
+    for (NSUInteger i = 0; i < n; i++) {
+        unichar c = [value characterAtIndex:i];
+        int kind = 0;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) kind = 1;
+        else if (c >= '0' && c <= '9') { kind = 2; digits++; }
+        else if (c != '_' && c != '-') return NO;
+        if (kind != 0 && prev != 0 && kind != prev) transitions++;
+        prev = kind;
+    }
+    return digits >= 4 && transitions >= 4;
+}
+
 static BOOL contact_generated(NSString *value) {
     static NSRegularExpression *pattern;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         pattern = [NSRegularExpression regularExpressionWithPattern:
             @"^(?:(?:urn:uuid:|contact[-_:]|id[-_:])?\\{?(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|"
-             "[a-f0-9]{16,})\\}?(?::ABPerson)?|[0-9]{18,}|(?:contact|user|id)[-_:][0-9]{8,}|"
-             "(?=(?:[a-z_-]*[0-9]){4})(?=[a-z0-9_-]*[a-z])[a-z0-9_-]{24,})$"
+             "[a-f0-9]{16,})\\}?(?::ABPerson)?|[0-9]{18,}|(?:contact|user|id)[-_:][0-9]{8,})$"
             options:NSRegularExpressionCaseInsensitive error:nil];
     });
-    return [pattern firstMatchInString:value options:0 range:NSMakeRange(0, value.length)] != nil;
+    if ([pattern firstMatchInString:value options:0 range:NSMakeRange(0, value.length)] != nil) return YES;
+    return contact_opaque_token(value);
 }
 
 static NSString *contact_name(NSString *raw, NSString *identifier) {
@@ -257,6 +277,27 @@ static NSString *g2_contact_block(CNContact *c, uint64_t token) {
     return b;
 }
 
+static NSString *const kContactsTruncRow = @"TRUNCATED\t1\n";
+static const NSUInteger kContactsTruncBytes = 12; // strlen("TRUNCATED\t1\n")
+
+// Append one formatted contact block while reserving space for TRUNCATED\t1\n and the NUL byte.
+// Returns NO (and sets *truncated) once the card-count or byte cap is reached.
+static BOOL contacts_append_block(NSMutableString *out, NSUInteger *bytes, NSUInteger *count,
+                                  NSUInteger maxCards, NSUInteger maxBytes, NSString *block,
+                                  BOOL *truncated) {
+    if (*count >= maxCards) { *truncated = YES; return NO; }
+    NSUInteger n = [block lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (maxBytes <= kContactsTruncBytes || *bytes >= maxBytes - kContactsTruncBytes ||
+        n >= maxBytes - kContactsTruncBytes - *bytes) {
+        *truncated = YES;
+        return NO;
+    }
+    [out appendString:block];
+    *bytes += n;
+    (*count)++;
+    return YES;
+}
+
 static void contacts_fetch(ContactsAccess access, uint64_t mySeq, uint64_t host) {
     ContactsAccess initial = contacts_current_access();
     if (!contacts_readable(initial) || initial != access) {
@@ -268,22 +309,23 @@ static void contacts_fetch(ContactsAccess access, uint64_t mySeq, uint64_t host)
     req.unifyResults = YES;
     req.sortOrder = CNContactSortOrderUserDefault;
     NSMutableString *out = [NSMutableString stringWithString:access == ContactsLimited ? @"STATUS\tlimited\n" : @"STATUS\tok\n"];
+    NSUInteger headerLen = out.length;
     __block NSUInteger count = 0;
-    __block NSUInteger bytes = out.length;
+    __block NSUInteger bytes = headerLen;
+    __block BOOL truncated = NO;
     NSMutableArray<NSString *> *ids = [NSMutableArray array];
     BOOL ok = [store enumerateContactsWithFetchRequest:req error:nil usingBlock:^(CNContact *c, BOOL *stop) {
         @autoreleasepool {
-            if (count >= CONTACTS_MAX_CARDS) { *stop = YES; return; }
             NSString *block = g2_contact_block(c, mySeq * CONTACTS_MAX_CARDS + ids.count);
             if (!block) return;
-            NSUInteger n = [block lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-            if (bytes + n >= sizeof(g_contacts_buf)) { *stop = YES; return; }
+            if (!contacts_append_block(out, &bytes, &count, CONTACTS_MAX_CARDS, sizeof(g_contacts_buf), block, &truncated)) {
+                *stop = YES;
+                return;
+            }
             if (c.imageDataAvailable) [ids addObject:c.identifier];
-            [out appendString:block];
-            bytes += n;
-            count++;
         }
     }];
+    if (truncated) [out insertString:kContactsTruncRow atIndex:headerLen];
     ContactsAccess current = contacts_current_access();
     BOOL valid = ok && current == access;
     store_contacts_tsv(valid ? out : contacts_failure_status(current), mySeq, host, valid ? ids : nil, current);

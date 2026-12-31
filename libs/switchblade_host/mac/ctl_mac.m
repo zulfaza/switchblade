@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "ctl_framing.h"
 #include "switchblade_internal.h"
 #include "switchblade_mac_util.h"
 
@@ -241,9 +242,6 @@ uint64_t gui2_ctl_read_active_browser_tab(pid_t prev_pid, uint8_t *buf, uint64_t
 
 // ---- Local Unix-Domain Socket Control Server ------------------------------
 
-#define CTL_MAX_REQ   (64u * 1024u)
-#define CTL_MAX_RESP  (256u * 1024u)
-
 typedef struct CtlPending {
     uint64_t id;
     char *req;
@@ -273,7 +271,7 @@ static int             g_ctl_queued_urls = 0;
 // Queue an OS-delivered deep-link JSON request (`id == 0`, no socket waiter). Works before
 // `ctl_start` so cold-launch URLs are preserved, and caps pending entries to prevent floods.
 bool switchblade_ctl_enqueue_url(const char *json, size_t len) {
-    if (!json || len == 0 || len >= CTL_MAX_REQ) return false;
+    if (!json || len == 0 || len >= SB_CTL_MAX_URL_REQ) return false;
     char *copy = g2_dup_nul_bytes((const uint8_t *)json, (uint64_t)len);
     if (!copy) return false;
     CtlPending *node = (CtlPending *)calloc(1, sizeof(CtlPending));
@@ -327,41 +325,10 @@ static bool ctl_write_all(int fd, const char *buf, size_t len) {
     return true;
 }
 
-static bool ctl_looks_complete_json(const char *buf, size_t len) {
-    size_t a = 0, b = len;
-    while (a < b && (buf[a] == ' ' || buf[a] == '\t')) a++;
-    while (b > a && (buf[b - 1] == ' ' || buf[b - 1] == '\t')) b--;
-    return (b - a >= 2u) && buf[a] == '{' && buf[b - 1] == '}';
-}
-
-static size_t ctl_read_line(int fd, char *buf, size_t cap) {
-    if (!buf || cap < 2) return 0;
-    size_t len = 0;
-    bool framed = false;
-    while (len + 1 < cap) {
-        char ch = 0;
-        ssize_t r = recv(fd, &ch, 1, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            buf[0] = '\0';
-            return 0;
-        }
-        if (r == 0) {
-            framed = ctl_looks_complete_json(buf, len);
-            break;
-        }
-        if (ch == '\n') {
-            framed = true;
-            break;
-        }
-        if (ch != '\r') buf[len++] = ch;
-    }
-    if (!framed) {
-        buf[0] = '\0';
-        return 0;
-    }
-    buf[len] = '\0';
-    return len;
+static ptrdiff_t ctl_recv_cb(void *ctx, char *buf, size_t len) {
+    ssize_t r = recv(*(const int *)ctx, buf, len, 0);
+    if (r < 0) return errno == EINTR ? -2 : -1;
+    return (ptrdiff_t)r;
 }
 
 static void ctl_handle_client(int cfd) {
@@ -377,11 +344,14 @@ static void ctl_handle_client(int cfd) {
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-    char *req_buf = (char *)malloc(CTL_MAX_REQ);
-    if (!req_buf) { close(cfd); return; }
-    size_t req_len = ctl_read_line(cfd, req_buf, CTL_MAX_REQ);
-    if (req_len == 0) {
-        free(req_buf);
+    size_t req_len = 0;
+    SbCtlReadStatus rstat = SB_CTL_READ_EOF_OR_ERR;
+    char *req_buf = sb_ctl_read_line_alloc(ctl_recv_cb, &cfd, SB_CTL_MAX_REQ, &req_len, &rstat);
+    if (!req_buf) {
+        if (rstat == SB_CTL_READ_TOO_LARGE) {
+            (void)ctl_write_all(cfd, SB_CTL_ERR_REQ_TOO_LARGE_NL, sizeof(SB_CTL_ERR_REQ_TOO_LARGE_NL) - 1);
+            (void)shutdown(cfd, SHUT_WR);
+        }
         close(cfd);
         return;
     }
@@ -619,15 +589,21 @@ uint64_t switchblade_mac_ctl_take(uint64_t host, uint8_t *buf, uint64_t cap) {
         pthread_mutex_unlock(&g_ctl_mu);
         return 0;
     }
-    cur->taken = true;
-    int hdr = snprintf((char *)buf, (size_t)cap, "%llu\t", (unsigned long long)cur->id);
-    uint64_t out_len = 0;
-    if (hdr >= 0 && (uint64_t)hdr < cap) {
-        size_t avail = (size_t)cap - (size_t)hdr;
-        size_t n = g2_utf8_floor((const uint8_t *)cur->req, cur->req_len, avail);
-        memcpy(buf + hdr, cur->req, n);
-        out_len = (uint64_t)hdr + (uint64_t)n;
+    char hbuf[32];
+    int hdr = snprintf(hbuf, sizeof(hbuf), "%llu\t", (unsigned long long)cur->id);
+    if (hdr <= 0) {
+        pthread_mutex_unlock(&g_ctl_mu);
+        return 0;
     }
+    uint64_t out_len = (uint64_t)hdr + (uint64_t)cur->req_len;
+    if (out_len + 1u > cap) {
+        pthread_mutex_unlock(&g_ctl_mu);
+        return out_len + 1u;
+    }
+    cur->taken = true;
+    memcpy(buf, hbuf, (size_t)hdr);
+    memcpy(buf + hdr, cur->req, cur->req_len);
+    buf[out_len] = '\0';
     CtlPending *to_free = NULL;
     if (cur->fire_and_forget) {
         *pp = cur->next;
@@ -644,7 +620,10 @@ uint64_t switchblade_mac_ctl_take(uint64_t host, uint8_t *buf, uint64_t cap) {
 
 uint64_t switchblade_mac_ctl_reply(uint64_t host, uint64_t req_id, const uint8_t *resp, uint64_t resp_len) {
     (void)host;
-    if (resp_len > CTL_MAX_RESP) resp_len = CTL_MAX_RESP;
+    if (resp_len > SB_CTL_MAX_RESP) {
+        resp = (const uint8_t *)SB_CTL_ERR_RESP_TOO_LARGE;
+        resp_len = sizeof(SB_CTL_ERR_RESP_TOO_LARGE) - 1u;
+    }
     char *copy = g2_dup_nul_bytes(resp, resp_len);
     if (!copy) return 0;
 
@@ -748,12 +727,20 @@ uint64_t switchblade_mac_ctl_call(
         close(fd);
         return 0;
     }
+    if (req_len > SB_CTL_MAX_REQ) {
+        close(fd);
+        return sb_ctl_copy_err(out, out_cap, SB_CTL_ERR_REQ_TOO_LARGE, sizeof(SB_CTL_ERR_REQ_TOO_LARGE) - 1u);
+    }
     if (!ctl_write_all(fd, (const char *)req, (size_t)req_len) || !ctl_write_all(fd, "\n", 1)) {
         close(fd);
         return UINT64_MAX;
     }
-    size_t n = ctl_read_line(fd, (char *)out, (size_t)out_cap);
+    SbCtlReadStatus rstat = SB_CTL_READ_EOF_OR_ERR;
+    size_t n = sb_ctl_read_line_into(ctl_recv_cb, &fd, (char *)out, (size_t)out_cap, &rstat);
     close(fd);
+    if (rstat == SB_CTL_READ_TOO_LARGE) {
+        return sb_ctl_copy_err(out, out_cap, SB_CTL_ERR_RESP_TOO_LARGE, sizeof(SB_CTL_ERR_RESP_TOO_LARGE) - 1u);
+    }
     return n > 0 ? (uint64_t)n : UINT64_MAX;
 }
 

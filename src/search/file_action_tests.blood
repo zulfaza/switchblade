@@ -64,19 +64,24 @@ test "Windows file actions short-circuit empty input and the action sentinels ar
     }
 }
 
-priv fn run_term_script_case(script: str, work: str, path_env: str, term_env: str) -> bool needs { std.sys.Process } {
+priv fn run_term_script_case_env(script: str, arg1: str, path_env: str, term_env: str, extra_env: Vec<str>) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/env")
     std.sys.arg(mut cmd, "-i")
     std.sys.arg(mut cmd, "PATH=$path_env")
     std.sys.arg(mut cmd, "TERMINAL=$term_env")
     std.sys.arg(mut cmd, "ARGV0=/tmp/sb.AppImage")
+    for kv in extra_env { std.sys.arg(mut cmd, kv) }
     std.sys.arg(mut cmd, "/bin/sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, script)
     std.sys.arg(mut cmd, "_")
-    std.sys.arg(mut cmd, work)
+    std.sys.arg(mut cmd, arg1)
     std.sys.timeout(mut cmd, 3_000_000_000)
     shell_run_status_ok(cmd) ?? false
+}
+
+priv fn run_term_script_case(script: str, work: str, path_env: str, term_env: str) -> bool needs { std.sys.Process } {
+    run_term_script_case_env(script, work, path_env, term_env, [])
 }
 
 priv fn wait_term_script_log(logp: str) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -128,17 +133,63 @@ test "Linux Open in Terminal script splits TERMINAL args, falls back, and reject
         assert run_term_script_case(script, work, bin, "myterm --single-instance --class demo")
         assert wait_term_script_log(logp) == "myterm|--single-instance|--class|demo|ARGV0="
 
-        // 2. Invalid TERMINAL (with shell metacharacters) does not execute them and falls back to foot.
-        assert run_term_script_case(script, work, bin, "/nonexistent/term; /usr/bin/touch $pwn")
+        // 2. Invalid TERMINAL (with shell metacharacters) does not execute them and falls back to foot on Wayland.
+        assert run_term_script_case_env(script, work, bin, "/nonexistent/term; /usr/bin/touch $pwn", ["WAYLAND_DISPLAY=wayland-0"])
         assert wait_term_script_log(logp) == "foot|ARGV0="
         assert !(std.sys.Fs.exists(pwn) ?? false)
 
-        // 3. Shell builtin TERMINAL is rejected and falls back to foot.
-        assert run_term_script_case(script, work, bin, "cd")
+        // 3. Shell builtin TERMINAL is rejected and falls back to foot on Wayland.
+        assert run_term_script_case_env(script, work, bin, "cd", ["WAYLAND_DISPLAY=wayland-0"])
         assert wait_term_script_log(logp) == "foot|ARGV0="
 
         // 4. No terminal available returns failure (exit 1) instead of silently succeeding.
         assert !run_term_script_case(script, work, empty_bin, "/nonexistent/term")
+
+        // 5. Ptyxis-only PATH opens a new window in the target folder (#1056).
+        let pbin = "$tmp/pbin"
+        std.sys.Fs.make_dir_all(pbin)?
+        std.sys.Fs.write("$pbin/ptyxis", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$pbin/nohup", std.bytes.of_str("#!/bin/sh\nexec \"${d}@\"\n"))?
+        assert shell_exec_ok("/bin/chmod", ["0755", "$pbin/ptyxis", "$pbin/nohup"])
+        assert run_term_script_case(script, work, pbin, "")
+        let plog = wait_term_script_log(logp)
+        assert plog.starts_with("ptyxis|--new-window|--working-directory=") && plog.ends_with("/work|ARGV0=")
+        // Explicit flags on TERMINAL=ptyxis are kept without forcing --new-window.
+        assert run_term_script_case(script, work, pbin, "ptyxis --tab")
+        assert wait_term_script_log(logp) == "ptyxis|--tab|ARGV0="
+
+        // 6. Xfce, MATE, Terminator, and x-terminal-emulator work when alone on PATH (#1271).
+        let ed_script = linux_open_in_editor_script()
+        let ed_target = "$tmp/note.txt"
+        std.sys.Fs.write(ed_target, std.bytes.of_str(""))?
+        for (tname, flag) in [
+            ("xfce4-terminal", "-x"),
+            ("mate-terminal", "-x"),
+            ("terminator", "-x"),
+            ("x-terminal-emulator", "-e"),
+        ] {
+            let sbin = "$tmp/sbin_$tname"
+            std.sys.Fs.make_dir_all(sbin)?
+            std.sys.Fs.write("$sbin/$tname", std.bytes.of_str(stub))?
+            std.sys.Fs.write("$sbin/nohup", std.bytes.of_str("#!/bin/sh\nexec \"${d}@\"\n"))?
+            assert shell_exec_ok("/bin/chmod", ["0755", "$sbin/$tname", "$sbin/nohup"])
+            assert run_term_script_case(script, work, sbin, "")
+            assert wait_term_script_log(logp) == "$tname|ARGV0="
+            let ecmd = std.sys.command("/usr/bin/env")
+            std.sys.arg(mut ecmd, "-i")
+            std.sys.arg(mut ecmd, "PATH=$sbin")
+            std.sys.arg(mut ecmd, "EDITOR=nvim")
+            std.sys.arg(mut ecmd, "/bin/sh")
+            std.sys.arg(mut ecmd, "-c")
+            std.sys.arg(mut ecmd, ed_script)
+            std.sys.arg(mut ecmd, "_")
+            std.sys.arg(mut ecmd, ed_target)
+            std.sys.timeout(mut ecmd, 3_000_000_000)
+            assert shell_run_status_ok(ecmd) ?? false
+            assert wait_term_script_log(logp) == "$tname|$flag|nvim|$ed_target|ARGV0="
+            assert std.text.contains(oc_linux_term_launch_script(), tname)
+            assert std.text.contains(ssh_linux_term_launch_script(), tname)
+        }
 
         std.sys.Fs.remove_tree(tmp)?
     }
@@ -157,13 +208,19 @@ test "Linux open_in_editor script passes -x for xfce4-terminal and no flag for f
         let d = "$"
         let stub = "#!/bin/sh\nprintf '%s' \"${d}{0##*/}\" > '$logp.tmp'\nfor a in \"${d}@\"; do printf '|%s' \"${d}a\" >> '$logp.tmp'; done\n/bin/mv '$logp.tmp' '$logp'\n"
         std.sys.Fs.write("$bin/xfce4-terminal", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/mate-terminal", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/terminator", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/ptyxis", std.bytes.of_str(stub))?
         std.sys.Fs.write("$bin/foot", std.bytes.of_str(stub))?
         std.sys.Fs.write("$bin/nohup", std.bytes.of_str("#!/bin/sh\nexec \"${d}@\"\n"))?
-        assert shell_exec_ok("/bin/chmod", ["0755", "$bin/xfce4-terminal", "$bin/foot", "$bin/nohup"])
+        assert shell_exec_ok("/bin/chmod", ["0755", "$bin/xfce4-terminal", "$bin/mate-terminal", "$bin/terminator", "$bin/ptyxis", "$bin/foot", "$bin/nohup"])
 
         for (term, want) in [
             ("xfce4-terminal", "xfce4-terminal|-x|nvim|$target"),
             ("xfce4-terminal --disable-server", "xfce4-terminal|--disable-server|-x|nvim|$target"),
+            ("mate-terminal", "mate-terminal|-x|nvim|$target"),
+            ("terminator", "terminator|-x|nvim|$target"),
+            ("ptyxis", "ptyxis|--|nvim|$target"),
             ("foot", "foot|nvim|$target"),
         ] {
             let cmd = std.sys.command("/usr/bin/env")
@@ -179,6 +236,49 @@ test "Linux open_in_editor script passes -x for xfce4-terminal and no flag for f
             std.sys.timeout(mut cmd, 3_000_000_000)
             assert shell_run_status_ok(cmd) ?? false
             assert wait_term_script_log(logp) == want
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "Linux terminal scripts skip Wayland-only foot on X11 and keep it on Wayland (#1455)" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.os.temp_dir("/tmp", "sb_foot_x11")?
+        let bin = "$tmp/bin"
+        let work = "$tmp/work"
+        let note = "$tmp/note.txt"
+        let logp = "$tmp/log"
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.Fs.write(note, std.bytes.of_str(""))?
+        let d = "$"
+        let stub = "#!/bin/sh\nprintf '%s' \"${d}{0##*/}\" > '$logp.tmp'\n/bin/mv '$logp.tmp' '$logp'\n"
+        std.sys.Fs.write("$bin/foot", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/xterm", std.bytes.of_str(stub))?
+        std.sys.Fs.write("$bin/opencode", std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        std.sys.Fs.write("$bin/ssh", std.bytes.of_str("#!/bin/sh\nexit 0\n"))?
+        std.sys.Fs.write("$bin/nohup", std.bytes.of_str("#!/bin/sh\nexec \"${d}@\"\n"))?
+        assert shell_exec_ok("/bin/chmod", ["0755", "$bin/foot", "$bin/xterm", "$bin/opencode", "$bin/ssh", "$bin/nohup"])
+
+        let cases: Vec<(str, str)> = [
+            (linux_open_in_terminal_script(), work),
+            (linux_open_in_editor_script(), note),
+            (oc_linux_term_launch_script(), "ses_abc123"),
+            (ssh_linux_term_launch_script(), "devbox"),
+        ]
+        for (sc, arg1) in cases {
+            assert run_term_script_case_env(sc, arg1, bin, "", ["DISPLAY=:99", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "xterm"
+            assert run_term_script_case_env(sc, arg1, bin, "", ["DISPLAY=:99", "XDG_SESSION_TYPE=x11", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "xterm"
+            assert run_term_script_case_env(sc, arg1, bin, "", ["WAYLAND_DISPLAY=wayland-0", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "foot"
+            assert run_term_script_case_env(sc, arg1, bin, "", ["XDG_SESSION_TYPE=wayland", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "foot"
+            // Explicit TERMINAL=foot stays honored.
+            assert run_term_script_case_env(sc, arg1, bin, "foot", ["DISPLAY=:99", "EDITOR=nvim", "HOME=$tmp"])
+            assert wait_term_script_log(logp) == "foot"
         }
         std.sys.Fs.remove_tree(tmp)?
     }

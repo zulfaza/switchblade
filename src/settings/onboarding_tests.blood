@@ -445,11 +445,13 @@ pub layer OnbPanelSpy: Panel needs { OnbPanelSpyControl } {
     fn set_visible(host: HostHandle, visible: bool) { let _ = host; OnbPanelSpyControl.record_visible(visible) }
     fn set_window_level(host: HostHandle, level: ui.WindowLevel) -> bool { let _ = host; OnbPanelSpyControl.record_level(level); true }
     fn set_height(host: HostHandle, h_pt: u64, sync_tx: bool) { let _ = host; let _ = h_pt; let _ = sync_tx }
+    fn set_resizable(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
     fn poll(host: HostHandle, wait_ms: u64, mut ev_buf: [ui.HostEvent]) -> u64 { let _ = host; let _ = wait_ms; let _ = ev_buf.len(); 0 }
     fn should_suppress_blur(host: HostHandle) -> bool { let _ = host; false }
     fn has_key_focus(host: HostHandle) -> bool { let _ = host; OnbPanelSpyControl.key_focus() }
     fn reassert_key(host: HostHandle) -> bool { let _ = host; true }
     fn start_drag(host: HostHandle) -> bool { let _ = host; OnbPanelSpyControl.record_drag(); true }
+    fn start_file_drag(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
     fn reset_position(host: HostHandle) -> bool { let _ = host; OnbPanelSpyControl.record_reset(); true }
     fn positions(host: HostHandle) -> str { let _ = host; "37D8832A-2D66-02CA-B9F7-8F30A301B230\t40\t-12\n" }
     fn restore_positions(host: HostHandle, rows: str) -> bool { let _ = host; let _ = rows; false }
@@ -461,7 +463,7 @@ pub layer OnbPanelSpy: Panel needs { OnbPanelSpyControl } {
     fn render_screenshot(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, path: str) -> bool {
         let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = path; false
     }
-    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) { let _ = host; let _ = g; let _ = slots.saved.len() }
+    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.saved.len(); true }
     fn read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig { let _ = host; fallback }
     fn close(_host: HostHandle) {}
     fn toggle_knobs(host: HostHandle, mode: u64) -> bool { let _ = host; let _ = mode; false }
@@ -711,7 +713,7 @@ pub layer OnbIconSpy: System needs { OnbIconSpyControl } {
     fn sysmon_read(host: HostHandle) -> str { let _ = host; "" }
     fn list_processes_raw(host: HostHandle) -> str { let _ = host; "" }
     fn kill_process(host: HostHandle, pid: u32, force: bool) -> bool { let _ = host; let _ = pid; let _ = force; true }
-    fn storage_scan(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
+    fn storage_scan(host: HostHandle, path: str, refresh: bool) -> u64 { let _ = host; let _ = path; let _ = refresh; 0 }
     fn storage_read(host: HostHandle) -> str { let _ = host; "" }
     fn storage_trash(host: HostHandle, records: str) -> u64 { let _ = host; let _ = records; 0 }
     fn uninstall_scan(host: HostHandle, app_path: str) -> u64 { let _ = host; let _ = app_path; 0 }
@@ -742,6 +744,53 @@ test "app_settings_set_app_icon skips host apply when normalized icon is unchang
 
             app_toggle_app_icon_blood(mut st, host, 500)
             assert OnbIconSpyControl.applied() == ["velvet", "velvet-blood"]
+        }
+    }
+}
+
+test "background first run opens onboarding on first summon and starts watcher on any exit (#1450)" {
+    let t0: u64 = 100_000_000_000
+    assert summon_resume_mode(ViewMode.Onboarding, ReturnToRoot.Automatic, false, 0, t0) is ViewMode.Onboarding
+    assert summon_resume_mode(ViewMode.Onboarding, ReturnToRoot.Automatic, true, 0, t0) is ViewMode.Root
+    assert summon_resume_mode(ViewMode.Onboarding, ReturnToRoot.Automatic, false, t0, t0 + SUMMON_GRACE_ONBOARDING_NS) is ViewMode.Onboarding
+    assert summon_resume_mode(ViewMode.Onboarding, ReturnToRoot.Automatic, false, t0, t0 + SUMMON_GRACE_ONBOARDING_NS + 1) is ViewMode.Root
+    assert summon_resume_mode(ViewMode.Onboarding, ReturnToRoot.Automatic, false, t0, t0 - 1) is ViewMode.Root
+
+    provide { std.sys.Host, AppTest } {
+        provide { OnbWatchApps, std.sim.SimClockStore, std.sim.SimClock } {
+            let host = HostHandle { raw: 0 }
+            std.sim.ClockCtrl.set_mono(t0)
+
+            // Started with --background: never hidden yet (last_hidden_ns == 0).
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Onboarding, false)
+            st.demo = false
+            st.headless = false
+            st.visible = false
+            st.rt.idx_stale = true
+            assert st.panel.last_hidden_ns == 0 && !st.rt.watching
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.visible && st.mode is ViewMode.Onboarding && !st.rt.watching && !app_file_scan_due(st)
+
+            // Leaving onboarding via an expired grace window still starts the deferred watcher.
+            app_hide(mut st, host)
+            std.sim.ClockCtrl.advance(SUMMON_GRACE_ONBOARDING_NS + 1)
+            app_summon(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.mode is ViewMode.Root && st.rt.watching
+
+            // Leaving onboarding directly to another mode also starts the watcher (live only).
+            let skip_vs = LauncherViewState.new()
+            let skip = test_launcher(ViewMode.Onboarding, false)
+            skip.demo = false
+            skip.headless = false
+            app_enter_mode(mut skip, mut skip_vs, host, ViewMode.Settings)
+            assert skip.mode is ViewMode.Settings && skip.rt.watching
+
+            let demo_vs = LauncherViewState.new()
+            let demo = test_launcher(ViewMode.Onboarding, true)
+            demo.demo = true
+            app_enter_mode(mut demo, mut demo_vs, host, ViewMode.Root)
+            assert !demo.rt.watching
         }
     }
 }

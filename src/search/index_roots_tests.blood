@@ -184,3 +184,71 @@ test "apply_delta_tsv routes upserts across multiple roots and rejects siblings"
         assert idx2.has_path("$base/Pictures/b.png")
     }
 }
+
+test "localized Linux XDG personal folders survive the file entry cap" {
+    provide { std.sys.Host } {
+        let cases: [(str, str, str); 4] = [
+            ("Desktop", "Downloads", "Documents"),
+            ("Schreibtisch", "Downloads", "Dokumente"),
+            ("Bureau", "T\u{e9}l\u{e9}chargements", "Documents"),
+            ("Escritorio", "Descargas", "Documentos"),
+        ]
+        for (desktop, downloads, documents) in cases {
+            let home = idxt_fixture_root("xdg_prio_$desktop")
+            provide { std.os.Libc } { idxt_reset(home) }
+            defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+            let files: Vec<str> = [
+                "$home/$desktop/notes.txt",
+                "$home/$downloads/report.zip",
+                "$home/$documents/invoice.pdf",
+                "$home/.config/user-dirs.dirs",
+            ]
+            for i in 0..60 { files.push("$home/Archive/file$i.txt") }
+            idxt_write_files(files)
+            let cfg = "XDG_DESKTOP_DIR=\"\u{24}HOME/$desktop\"\nXDG_DOWNLOAD_DIR=\"\u{24}HOME/$downloads\"\nXDG_DOCUMENTS_DIR=\"\u{24}HOME/$documents\"\n"
+            std.sys.Fs.write("$home/.config/user-dirs.dirs", std.bytes.of_str(cfg))?
+
+            let filter = FileIgnoreFilter { platform: Platform.Linux }
+            let idx = index_files_soa_with_xdg(home, [], 7, 40, WinEnv {}, filter, [], XdgDirsEnv {})
+            assert idx.has_path("$home/$desktop/notes.txt")
+            assert idx.has_path("$home/$downloads/report.zip")
+            assert idx.has_path("$home/$documents/invoice.pdf")
+        }
+
+        // Custom XDG_CONFIG_HOME, XDG_*_DIR env override, nested dir, and disabled $HOME/ entry.
+        let home = idxt_fixture_root("xdg_prio_env")
+        provide { std.os.Libc } { idxt_reset(home) }
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        let files: Vec<str> = [
+            "$home/Personal/Dokumente/tax.pdf",
+            "$home/Pult/todo.txt",
+            "$home/custom-cfg/user-dirs.dirs",
+        ]
+        for i in 0..60 { files.push("$home/Archive/file$i.txt") }
+        idxt_write_files(files)
+        let cfg = "XDG_DESKTOP_DIR=\"\u{24}HOME/\"\nXDG_DOCUMENTS_DIR=\"\u{24}HOME/Personal/Dokumente\"\n"
+        std.sys.Fs.write("$home/custom-cfg/user-dirs.dirs", std.bytes.of_str(cfg))?
+        let env = XdgDirsEnv {
+            config_home: "$home/custom-cfg",
+            desktop_dir: "$home/Pult",
+        }
+        let idx = index_files_soa_with_xdg(home, [], 7, 40, WinEnv {}, FileIgnoreFilter { platform: Platform.Linux }, [], env)
+        assert idx.has_path("$home/Pult/todo.txt")
+        assert idx.has_path("$home/Personal/Dokumente/tax.pdf")
+
+        // On Linux, the plain index_files_soa entry point also honors ~/.config/user-dirs.dirs.
+        if std.os.linux() {
+            let lhome = idxt_fixture_root("xdg_prio_plain")
+            provide { std.os.Libc } { idxt_reset(lhome) }
+            defer { let _ = std.sys.Fs.remove_tree(lhome) ?? () }
+            let lfiles: Vec<str> = ["$lhome/Schreibtisch/a.txt", "$lhome/Dokumente/b.pdf", "$lhome/.config/user-dirs.dirs"]
+            for i in 0..60 { lfiles.push("$lhome/Archive/file$i.txt") }
+            idxt_write_files(lfiles)
+            let lcfg = "XDG_DESKTOP_DIR=\"\u{24}HOME/Schreibtisch\"\nXDG_DOCUMENTS_DIR=\"\u{24}HOME/Dokumente\"\n"
+            std.sys.Fs.write("$lhome/.config/user-dirs.dirs", std.bytes.of_str(lcfg))?
+            let lidx = index_files_soa(lhome, [], 7, 40)
+            assert lidx.has_path("$lhome/Schreibtisch/a.txt")
+            assert lidx.has_path("$lhome/Dokumente/b.pdf")
+        }
+    }
+}

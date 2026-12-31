@@ -87,6 +87,8 @@ layer PageClipboard: switchblade.Clipboard needs { Browser } {
     fn poll_rich(_host: switchblade.HostHandle, mut _buf: [u8]) -> Option<str> { .None }
     fn probe_files(_host: switchblade.HostHandle, _paths: Vec<str>, _fresh: bool) -> u64 { 0 }
     fn read_files_probe(_host: switchblade.HostHandle) -> str { "" }
+    fn read_paste_image(_host: switchblade.HostHandle, _home: str) -> Option<str> { .None }
+    fn read_dropped_files(_host: switchblade.HostHandle) -> str { "" }
     fn source(_host: switchblade.HostHandle) -> (str, str) { ("", "") }
     fn start_paste(_host: switchblade.HostHandle, _text: str, _cursor_back: u64) -> u64 { 0 }
     fn start_paste_secret(_host: switchblade.HostHandle, _text: str) -> u64 { 0 }
@@ -100,11 +102,13 @@ layer PagePanel: switchblade.Panel needs { Browser } {
     fn set_visible(_host: switchblade.HostHandle, _visible: bool) {}
     fn set_window_level(_host: switchblade.HostHandle, _level: ui.WindowLevel) -> bool { false }
     fn set_height(_host: switchblade.HostHandle, h_pt: u64, _sync_tx: bool) { Browser.height(h_pt.to_f32()) }
+    fn set_resizable(_host: switchblade.HostHandle, _enabled: bool) {}
     fn poll(_host: switchblade.HostHandle, _wait_ms: u64, mut ev_buf: [ui.HostEvent]) -> u64 { Browser.poll(mut ev_buf).to_u64() }
     fn should_suppress_blur(_host: switchblade.HostHandle) -> bool { true }
     fn has_key_focus(_host: switchblade.HostHandle) -> bool { true }
     fn reassert_key(_host: switchblade.HostHandle) -> bool { true }
     fn start_drag(_host: switchblade.HostHandle) -> bool { false }
+    fn start_file_drag(_host: switchblade.HostHandle, _path: str) -> bool { false }
     fn reset_position(_host: switchblade.HostHandle) -> bool { false }
     fn positions(_host: switchblade.HostHandle) -> str { "" }
     fn restore_positions(_host: switchblade.HostHandle, _rows: str) -> bool { false }
@@ -113,7 +117,7 @@ layer PagePanel: switchblade.Panel needs { Browser } {
     fn present_icons(_host: switchblade.HostHandle, mut _fb: ui.FrameBuffers, mut _icons: Vec<ui.IconRun>, mut _text: std.bytes.Bytes, _flags: u64) {}
     fn present_diag(_host: switchblade.HostHandle) -> str { "" }
     fn render_screenshot(_host: switchblade.HostHandle, mut _fb: ui.FrameBuffers, mut _icons: Vec<ui.IconRun>, mut _text: std.bytes.Bytes, _path: str) -> bool { false }
-    fn sync_glass(_host: switchblade.HostHandle, _g: switchblade.GlassConfig, _slots: switchblade.GlassSlots) {}
+    fn sync_glass(_host: switchblade.HostHandle, _g: switchblade.GlassConfig, _slots: switchblade.GlassSlots) -> bool { true }
     fn read_glass(_host: switchblade.HostHandle, fallback: switchblade.GlassConfig) -> switchblade.GlassConfig { fallback }
     fn close(_host: switchblade.HostHandle) {}
     fn toggle_knobs(_host: switchblade.HostHandle, _mode: u64) -> bool { false }
@@ -182,7 +186,7 @@ layer PageMachine: switchblade.System needs { Browser } {
     fn sysmon_read(_host: switchblade.HostHandle) -> str { "" }
     fn list_processes_raw(_host: switchblade.HostHandle) -> str { "" }
     fn kill_process(_host: switchblade.HostHandle, _pid: u32, _force: bool) -> bool { true }
-    fn storage_scan(_host: switchblade.HostHandle, _path: str) -> u64 { 0 }
+    fn storage_scan(_host: switchblade.HostHandle, _path: str, _refresh: bool) -> u64 { 0 }
     fn storage_read(_host: switchblade.HostHandle) -> str { "" }
     fn storage_trash(_host: switchblade.HostHandle, _records: str) -> u64 { 0 }
     fn uninstall_scan(_host: switchblade.HostHandle, _app_path: str) -> u64 { 0 }
@@ -207,7 +211,7 @@ layer PageApp = {
     switchblade.Notify.None, PageText, switchblade.Shell.Demo, switchblade.Input.Demo, switchblade.Calendar.Demo,
     switchblade.Contacts.Demo, switchblade.Tabs.Demo, switchblade.Devices.Demo, PageMachine,
     switchblade.Lookup.Demo, switchblade.Extensions.Demo, switchblade.Updater.Demo, PagePanel, PageControl,
-    switchblade.Notes.None, switchblade.PluginEntropyLive,
+    switchblade.Notes.None, switchblade.PluginEntropyLive, switchblade.KeyStore.None, switchblade.CryptoDisabled,
 }
 
 struct Session {
@@ -227,7 +231,7 @@ const KEY_RETURN: i32 = 13
 
 @export("start")
 fn start() -> u64 {
-    provide { Browser, std.os.Libc } { provide { PageSystem } { provide { PageApp } {
+    provide { Browser, std.os.Libc, switchblade.DarwinIoPolicy } { provide { PageSystem } { provide { PageApp } {
         let opts = switchblade.CliOptions { demo: true, synthetic_catalog: true }
         let (st, vs) = switchblade.app_boot(HOST, [], opts, true)
         // A plain Root, matching the page's still. Schedule has a tab of its own.
@@ -251,7 +255,7 @@ fn settle(id: u64, reduced: u32) {
 fn step(id: u64) {
     let s = std.hot.box_take<Session>(id)
     defer std.hot.box_put<Session>(id, move s)
-    provide { Arena, Browser, std.os.Libc } { provide { PageSystem } { provide { PageApp, std.tasks.PoolTasks } {
+    provide { Arena, Browser, std.os.Libc, switchblade.DarwinIoPolicy } { provide { PageSystem } { provide { PageApp, std.tasks.PoolTasks } {
         let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(64, switchblade.host_event_zero())
         let clip: [u8] = std.slice.new<u8>(16, 0)
         scan_beat(mut s)
@@ -510,7 +514,11 @@ priv fn scan_begin(mut s: Session) needs { Browser } {
 /// Feeds the next partial tally through the same parser the native scanner uses.
 priv fn scan_beat(mut s: Session) needs { Browser } {
     if s.scan_ms < 0.0 { return () }
-    if !(s.st.mode is switchblade.ViewMode.Storage) || s.st.storage.parents.len() > 0 {
+    if !(s.st.mode is switchblade.ViewMode.Storage) || s.st.storage.parents.len() > 0 || s.st.storage.background is .Some {
+        if s.st.storage.background is .Some {
+            s.st.storage.background = .None
+            s.st.storage.request = 0
+        }
         s.scan_ms = -1.0
         return ()
     }

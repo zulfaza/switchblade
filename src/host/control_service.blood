@@ -16,6 +16,35 @@ pub fn CtlCall.text(c: CtlCall) -> Option<str> {
     if c is CtlCall.Reply { text } { .Some(text.clone()) } else { .None }
 }
 
+/// Maximum control-socket request payload in bytes (matches `SB_CTL_MAX_REQ` in `ctl_framing.h`).
+pub const CTL_MAX_REQ_BYTES: u64 = 1_048_576
+/// Maximum control-socket response payload in bytes (matches `SB_CTL_MAX_RESP` in `ctl_framing.h`).
+pub const CTL_MAX_RESP_BYTES: u64 = 4_194_304
+/// Initial `ctl_take` buffer so idle/empty drains and small requests never allocate 1 MiB.
+priv const CTL_TAKE_INIT_CAP: u64 = 4_096
+/// Room for the decimal `u64` request ID, tab separator, and trailing NUL in `ctl_take`.
+priv const CTL_TAKE_HDR_SLACK: u64 = 32
+/// Upper bound for a single `ctl_take` buffer (request payload plus header and NUL).
+pub const CTL_TAKE_MAX_CAP: u64 = CTL_MAX_REQ_BYTES + CTL_TAKE_HDR_SLACK
+/// Client `ctl_call` buffer size (exact `CTL_MAX_RESP_BYTES` payload plus trailing NUL).
+pub const CTL_CALL_BUF_CAP: u64 = CTL_MAX_RESP_BYTES + 1
+
+/// Drain one pending `<id>\t<body>` control request, growing only when the host reports a larger needed size.
+priv fn ctl_take_raw(host: u64) -> str needs { switchblade_host.DesktopHost } {
+    provide { Arena } {
+        let cap = CTL_TAKE_INIT_CAP
+        for _ in 0..4 {
+            let buf: [u8] = std.slice.new<u8>(cap, 0)
+            let n = host_fill_read_op(HostReadOp.CtlTake, host, "", "", mut buf)
+            if n == 0 { return "" }
+            if n <= cap { return host_bytes_to_str(buf, n, false) }
+            if n > CTL_TAKE_MAX_CAP { return "" }
+            cap = n
+        }
+        ""
+    }
+}
+
 /// Unix-domain control socket server/client and stdin line-reading operations.
 pub service ControlSocket {
     fn start_at(host: HostHandle, path: str) -> bool
@@ -43,7 +72,7 @@ pub layer ControlSocket.Live: ControlSocket needs { switchblade_host.DesktopHost
     }
 
     fn take(host: HostHandle) -> Option<(u64, str)> {
-        let raw = HostReadOp.CtlTake.read(host.raw)
+        let raw = ctl_take_raw(host.raw)
         if raw.len() == 0 { return .None }
         let sep = find_sub_from(raw, "\t", 0) ?? return .None
         let req_id = parse_u64(raw[0..sep]) ?? return .None

@@ -388,9 +388,14 @@ uint64_t switchblade_mac_clipboard_source(uint64_t host, uint8_t *out_buf, uint6
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || !out_buf || out_cap == 0 || d->headless) return 0;
     if (d->pb_src_bundle[0] == 0 && d->pb_src_name[0] == 0) return 0;
-    int wrote = snprintf((char *)out_buf, (size_t)out_cap, "%s\t%s", d->pb_src_bundle, d->pb_src_name);
+    char tmp[sizeof(d->pb_src_bundle) + sizeof(d->pb_src_name) + 2u];
+    int wrote = snprintf(tmp, sizeof(tmp), "%s\t%s", d->pb_src_bundle, d->pb_src_name);
     if (wrote <= 0) return 0;
-    return (uint64_t)wrote < out_cap ? (uint64_t)wrote : (out_cap - 1uLL);
+    size_t full = (size_t)wrote < sizeof(tmp) ? (size_t)wrote : (sizeof(tmp) - 1u);
+    size_t n = g2_utf8_floor((const uint8_t *)tmp, full, (size_t)(out_cap - 1uLL));
+    if (n > 0) memcpy(out_buf, tmp, n);
+    out_buf[n] = '\0';
+    return (uint64_t)n;
 }
 
 #define SB_PASTE_IMG_MAX_BYTES (16u * 1024u * 1024u)
@@ -473,6 +478,8 @@ static size_t g_drop_len = 0u;
 
 static void desktop_on_file_drop(void *ctx, const char *paths_nl, uint64_t len) {
     (void)ctx;
+    SwitchbladeDesktop *d = desktop_current();
+    if (d && atomic_load(&d->file_drag_active)) return;
     if (!paths_nl || len == 0uLL || len > SB_DROP_BUF_CAP) return;
     if (memchr(paths_nl, 0, (size_t)len) != NULL) return;
     pthread_mutex_lock(&g_drop_mu);

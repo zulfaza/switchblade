@@ -6,6 +6,8 @@
 // an unsupported backend so Switchblade can say so instead of failing silently.
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
+#include "os_linux_wm_extents.h"
+#include "os_linux_wm_strut.h"
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -445,24 +447,8 @@ static void wm_x11_metrics(WmOut *o) {
         mons[3] = it.data->height_in_pixels;
         nmon = 1;
     }
-    for (uint32_t i = 0; i < nmon; i++) {
-        wm_put(o, "SCR\t%d\t%d\t%d\t%d\n", mons[i * 4u], mons[i * 4u + 1u], mons[i * 4u + 2u], mons[i * 4u + 3u]);
-    }
-
     uint32_t cur_desk = 0xFFFFFFFFu;
     bool has_desk = wm_prop32(c, root, wm_atom(c, "_NET_CURRENT_DESKTOP"), &cur_desk, 1) == 1;
-    uint32_t wa[4 * 32];
-    uint32_t nwa = wm_prop32(c, root, wm_atom(c, "_NET_WORKAREA"), wa, 4 * 32);
-    uint32_t wa_ix = (has_desk && cur_desk < 32u) ? cur_desk : 0u;
-    if (nwa >= (wa_ix + 1u) * 4u) {
-        wm_put(o, "WORKAREA\t%d\t%d\t%u\t%u\n", (int32_t)wa[wa_ix * 4u], (int32_t)wa[wa_ix * 4u + 1u], wa[wa_ix * 4u + 2u], wa[wa_ix * 4u + 3u]);
-    }
-
-    uint32_t active = 0;
-    if (wm_prop32(c, root, wm_atom(c, "_NET_ACTIVE_WINDOW"), &active, 1) == 1 && active != 0) {
-        wm_put(o, "ACTIVE\t%u\n", active);
-    }
-
     xcb_atom_t a_desk = wm_atom(c, "_NET_WM_DESKTOP");
     xcb_atom_t a_state = wm_atom(c, "_NET_WM_STATE");
     xcb_atom_t a_fs = wm_atom(c, "_NET_WM_STATE_FULLSCREEN");
@@ -472,9 +458,66 @@ static void wm_x11_metrics(WmOut *o) {
     xcb_atom_t a_desktop = wm_atom(c, "_NET_WM_WINDOW_TYPE_DESKTOP");
     xcb_atom_t a_pid = wm_atom(c, "_NET_WM_PID");
     xcb_atom_t a_ext = wm_atom(c, "_NET_FRAME_EXTENTS");
+    xcb_atom_t a_gtk = wm_atom(c, "_GTK_FRAME_EXTENTS");
 
     static uint32_t clients[WM_MAX_CLIENTS];
     uint32_t ncl = wm_prop32(c, root, wm_atom(c, "_NET_CLIENT_LIST_STACKING"), clients, WM_MAX_CLIENTS);
+
+    // On multi-monitor X11, _NET_WORKAREA is one rectangle for the whole root, so a panel on a
+    // shorter or single monitor shrinks every other monitor. Prefer per-monitor EWMH struts.
+    int32_t root_w = it.data->width_in_pixels, root_h = it.data->height_in_pixels;
+    for (uint32_t i = 0; i < nmon; i++) {
+        int32_t rx = mons[i * 4u] + mons[i * 4u + 2u], ry = mons[i * 4u + 1u] + mons[i * 4u + 3u];
+        if (rx > root_w) root_w = rx;
+        if (ry > root_h) root_h = ry;
+    }
+    OsLinX11Strut struts[64];
+    uint32_t nstruts = 0;
+    if (nmon > 1u) {
+        static uint32_t clist[WM_MAX_CLIENTS];
+        uint32_t nlist = wm_prop32(c, root, wm_atom(c, "_NET_CLIENT_LIST"), clist, WM_MAX_CLIENTS);
+        const uint32_t *src = nlist > 0u ? clist : clients;
+        uint32_t nsrc = nlist > 0u ? nlist : ncl;
+        xcb_atom_t a_sp = wm_atom(c, "_NET_WM_STRUT_PARTIAL");
+        xcb_atom_t a_s = wm_atom(c, "_NET_WM_STRUT");
+        for (uint32_t i = 0; i < nsrc && nstruts < 64u; i++) {
+            xcb_window_t w = src[i];
+            uint32_t wdesk = 0xFFFFFFFFu;
+            if (has_desk && wm_prop32(c, w, a_desk, &wdesk, 1) == 1 && wdesk != 0xFFFFFFFFu && wdesk != cur_desk) continue;
+            OsLinX11Strut st = { 0 };
+            uint32_t s4[4] = { 0 };
+            bool got = (wm_prop32(c, w, a_sp, st.v, 12) == 12u) ? os_lin_x11_strut_nonzero(&st)
+                     : (wm_prop32(c, w, a_s, s4, 4) == 4u && os_lin_x11_strut_from_legacy(s4, root_w, root_h, &st));
+            if (!got) continue;
+            uint32_t states[16];
+            uint32_t ns = wm_prop32(c, w, a_state, states, 16);
+            if (wm_has_atom(states, ns, a_hidden)) continue;
+            struts[nstruts++] = st;
+        }
+    }
+    for (uint32_t i = 0; i < nmon; i++) {
+        const int32_t *m = &mons[i * 4u];
+        if (nstruts > 0u) {
+            int32_t v[4];
+            os_lin_x11_apply_struts(m, root_w, root_h, struts, nstruts, v);
+            wm_put(o, "SCR\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", m[0], m[1], m[2], m[3], v[0], v[1], v[2], v[3]);
+        } else {
+            wm_put(o, "SCR\t%d\t%d\t%d\t%d\n", m[0], m[1], m[2], m[3]);
+        }
+    }
+    if (nstruts == 0u) {
+        uint32_t wa[4 * 32];
+        uint32_t nwa = wm_prop32(c, root, wm_atom(c, "_NET_WORKAREA"), wa, 4 * 32);
+        uint32_t wa_ix = (has_desk && cur_desk < 32u) ? cur_desk : 0u;
+        if (nwa >= (wa_ix + 1u) * 4u) {
+            wm_put(o, "WORKAREA\t%d\t%d\t%u\t%u\n", (int32_t)wa[wa_ix * 4u], (int32_t)wa[wa_ix * 4u + 1u], wa[wa_ix * 4u + 2u], wa[wa_ix * 4u + 3u]);
+        }
+    }
+
+    uint32_t active = 0;
+    if (wm_prop32(c, root, wm_atom(c, "_NET_ACTIVE_WINDOW"), &active, 1) == 1 && active != 0) {
+        wm_put(o, "ACTIVE\t%u\n", active);
+    }
     uint32_t emitted = 0;
     // Stacking order is bottom to top; walk it top down so the window under Switchblade comes first.
     for (uint32_t k = ncl; k > 0 && emitted < WM_MAX_WINDOWS; k--) {
@@ -491,14 +534,14 @@ static void wm_x11_metrics(WmOut *o) {
             uint32_t ns = wm_prop32(c, w, a_state, states, 16);
             uint32_t pid = 0;
             (void)wm_prop32(c, w, a_pid, &pid, 1);
-            uint32_t ext[4] = { 0, 0, 0, 0 };
+            uint32_t ext[4] = { 0 }, gtk[4] = { 0 };
             if (wm_prop32(c, w, a_ext, ext, 4) != 4) memset(ext, 0, sizeof(ext));
+            if (wm_prop32(c, w, a_gtk, gtk, 4) != 4) memset(gtk, 0, sizeof(gtk));
             char cls[96];
             wm_x11_class(c, w, cls, sizeof(cls));
-            int32_t x = (int32_t)tr->dst_x - (int32_t)ext[0];
-            int32_t y = (int32_t)tr->dst_y - (int32_t)ext[2];
-            uint32_t ww = (uint32_t)g->width + ext[0] + ext[1];
-            uint32_t hh = (uint32_t)g->height + ext[2] + ext[3];
+            int32_t x = 0, y = 0;
+            uint32_t ww = 0, hh = 0;
+            os_lin_x11_visible_rect(tr->dst_x, tr->dst_y, g->width, g->height, ext, gtk, &x, &y, &ww, &hh);
             wm_put(o, "WIN\t%u\t%u\t%d\t%d\t%u\t%u\t%d\t%d\t%s\n", w, pid, x, y, ww, hh,
                    wm_has_atom(states, ns, a_fs) ? 1 : 0, wm_has_atom(states, ns, a_hidden) ? 1 : 0, cls);
             emitted++;
@@ -560,22 +603,29 @@ static uint64_t wm_x11_apply(uint64_t wid, float x, float y, float w, float h, u
         wm_x11_send(c, root, win, a_state, WM_STATE_REMOVE, wm_atom(c, "_NET_WM_STATE_MAXIMIZED_VERT"),
                     wm_atom(c, "_NET_WM_STATE_MAXIMIZED_HORZ"), WM_SOURCE_PAGER, 0);
         wm_x11_send(c, root, win, a_state, WM_STATE_REMOVE, a_fs, 0, WM_SOURCE_PAGER, 0);
-        uint32_t ext[4] = { 0, 0, 0, 0 };
+        uint32_t ext[4] = { 0 }, gtk[4] = { 0 };
         if (wm_prop32(c, win, wm_atom(c, "_NET_FRAME_EXTENTS"), ext, 4) != 4) memset(ext, 0, sizeof(ext));
-        int32_t cw = wm_round(w) - (int32_t)(ext[0] + ext[1]);
-        int32_t ch = wm_round(h) - (int32_t)(ext[2] + ext[3]);
-        if (cw < 1) cw = 1;
-        if (ch < 1) ch = 1;
+        if (wm_prop32(c, win, wm_atom(c, "_GTK_FRAME_EXTENTS"), gtk, 4) != 4) memset(gtk, 0, sizeof(gtk));
+        int32_t mx = 0, my = 0, cw = 0, ch = 0;
+        os_lin_x11_moveresize_rect(wm_round(x), wm_round(y), wm_round(w), wm_round(h), ext, gtk, &mx, &my, &cw, &ch);
         // NorthWest gravity: x/y name the frame's outer top-left; width/height are the client's.
         uint32_t flags = 1u | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (WM_SOURCE_PAGER << 12);
-        wm_x11_send(c, root, win, wm_atom(c, "_NET_MOVERESIZE_WINDOW"), flags, (uint32_t)wm_round(x),
-                    (uint32_t)wm_round(y), (uint32_t)cw, (uint32_t)ch);
+        wm_x11_send(c, root, win, wm_atom(c, "_NET_MOVERESIZE_WINDOW"), flags,
+                    (uint32_t)mx, (uint32_t)my, (uint32_t)cw, (uint32_t)ch);
         ok = 1;
     } else if (op == WM_OP_EXIT_FS || op == WM_OP_ENTER_FS) {
         wm_x11_send(c, root, win, a_state, op == WM_OP_ENTER_FS ? WM_STATE_ADD : WM_STATE_REMOVE, a_fs, 0, WM_SOURCE_PAGER, 0);
         ok = 1;
     }
-    xcb_flush(c);
+    if (ok) {
+        // Wait for a round-trip so the X server processes queued ClientMessages before
+        // disconnect; Xorg drops unread bytes when data and hangup arrive together.
+        xcb_generic_error_t *err = NULL;
+        xcb_get_input_focus_reply_t *sync = xcb_get_input_focus_reply(c, xcb_get_input_focus(c), &err);
+        if (!sync || err) ok = 0;
+        free(sync);
+        free(err);
+    }
     xcb_disconnect(c);
     return ok;
 }
@@ -593,10 +643,10 @@ static uint64_t wm_hypr_apply(uint64_t addr, float x, float y, float w, float h,
         rh = wm_round(h);
     }
     bool lua = atomic_load_explicit(&g_wm_hypr_lua_mode, memory_order_relaxed);
-    char cmd[512];
+    char cmd[768];
     size_t expected = wm_hypr_format_cmd(cmd, sizeof(cmd), lua, addr, rx, ry, rw, rh, op);
     if (expected == 0) return 0;
-    // Fits a 3-command batch of Hyprland Lua syntax-error replies (~200 B each) so
+    // Fits a 5-command batch of Hyprland Lua syntax-error replies (~200 B each) so
     // wm_read_all does not drop the reply on overflow before Lua mode is detected.
     char reply[2048];
     size_t rlen = wm_hypr_request(cmd, reply, sizeof(reply));
@@ -667,7 +717,7 @@ static uint64_t wm_sway_apply(uint64_t con_id, float x, float y, float w, float 
     int n = 0;
     if (op == WM_OP_SET_FRAME) {
         n = snprintf(cmd, sizeof(cmd),
-                     "[con_id=%" PRIu64 "] floating enable, resize set width %d px height %d px, move absolute position %d px %d px",
+                     "[con_id=%" PRIu64 "] fullscreen disable, floating enable, resize set width %d px height %d px, move absolute position %d px %d px",
                      con_id, wm_round(w), wm_round(h), wm_round(x), wm_round(y));
     } else if (op == WM_OP_EXIT_FS || op == WM_OP_ENTER_FS) {
         n = snprintf(cmd, sizeof(cmd), "[con_id=%" PRIu64 "] fullscreen %s", con_id, op == WM_OP_ENTER_FS ? "enable" : "disable");

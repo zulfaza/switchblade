@@ -1,5 +1,6 @@
 // Included by os_linux_wm.c (keeps os_linux_wm.c under the 800-line cap).
-// ---- Active application lookup for clipboard provenance (X11 / Hyprland / sway) ----
+// ---- Active application lookup for clipboard provenance (X11 / Hyprland / sway / COSMIC) ----
+#include "os_linux_wm_cosmic.h"
 
 static const char *wm_json_ws(const char *p, const char *end) {
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
@@ -149,7 +150,8 @@ static bool wm_sway_find_focused(const char *p, const char *end, char *id_out, s
 }
 
 // Identify the focused application as (id, name) for clipboard Ignored Apps matching.
-// Supported on X11 (_NET_ACTIVE_WINDOW / WM_CLASS), Hyprland (j/activewindow), and sway (GET_TREE).
+// Supported on X11 (_NET_ACTIVE_WINDOW / WM_CLASS), Hyprland (j/activewindow), sway (GET_TREE),
+// and COSMIC (ext_foreign_toplevel_list_v1 + zcosmic_toplevel_info_v1 v2).
 // Other Wayland compositors (e.g. GNOME, KDE) do not expose the active app_id without a portal or
 // compositor extension, so this returns false rather than guessing from XWayland.
 bool os_lin_active_app(char *id_out, size_t id_sz, char *name_out, size_t name_sz) {
@@ -196,6 +198,8 @@ bool os_lin_active_app(char *id_out, size_t id_sz, char *name_out, size_t name_s
             }
             free(buf);
         }
+    } else if (wm_env_set("WAYLAND_DISPLAY") && os_lin_is_cosmic_desktop()) {
+        if (!wm_cosmic_active_app(id_out, id_sz, name_out, name_sz)) return false;
     } else {
         return false;
     }

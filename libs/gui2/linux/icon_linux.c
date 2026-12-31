@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "text_linux_atlas.h"
 #include "icon_linux_internal.h"
+#include "icon_linux_theme.h"
+#include "emoji_linux.h"
 #include "os_linux_desktop.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
@@ -28,6 +30,7 @@ typedef struct {
 struct Gui2LinuxIcon {
     FT_Library ft;
     FT_Face    emoji_face;
+    cairo_font_face_t *emoji_cairo;
     hb_font_t *emoji_hb;
     hb_buffer_t *emoji_buf;
     IconEntry  map[ICON_MAP_CAP];
@@ -54,7 +57,8 @@ static blood_f16x4 rgba8_to_p3_premul(const uint8_t rgba[4]) {
     return (blood_f16x4){ (_Float16)(pr * a), (_Float16)(pg * a), (_Float16)(pb * a), (_Float16)a };
 }
 
-static bool fc_find_emoji(char *out, size_t sz) {
+static bool fc_find_emoji(char *out, size_t sz, int *out_index) {
+    if (out_index) *out_index = 0;
     FcPattern *pat = FcNameParse((const FcChar8 *)"Noto Color Emoji");
     if (!pat) return false;
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
@@ -66,6 +70,8 @@ static bool fc_find_emoji(char *out, size_t sz) {
         FcChar8 *file = NULL;
         if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && file) {
             snprintf(out, sz, "%s", (const char *)file);
+            int idx = 0;
+            if (out_index && FcPatternGetInteger(m, FC_INDEX, 0, &idx) == FcResultMatch && idx > 0) *out_index = idx;
             ok = true;
         }
         FcPatternDestroy(m);
@@ -81,12 +87,17 @@ Gui2LinuxIcon *gui2_linux_icon_create(void) {
     ic->pen_x = 1; ic->pen_y = 1; ic->shelf_h = 0; ic->dirty = false;
     if (FT_Init_FreeType(&ic->ft) == 0) {
         char epath[512] = { 0 };
-        if (fc_find_emoji(epath, sizeof(epath))) {
-            if (FT_New_Face(ic->ft, epath, 0, &ic->emoji_face) == 0) {
-                if (ic->emoji_face->num_fixed_sizes > 0) {
-                    FT_Select_Size(ic->emoji_face, 0);
+        int eidx = 0;
+        if (fc_find_emoji(epath, sizeof(epath), &eidx)) {
+            if (FT_New_Face(ic->ft, epath, (FT_Long)eidx, &ic->emoji_face) == 0) {
+                (void)sb_emoji_select_ft_size(ic->emoji_face, 128.0f, NULL);
+                if (FT_HAS_COLOR(ic->emoji_face) && FT_IS_SCALABLE(ic->emoji_face)) {
+                    ic->emoji_cairo = sb_emoji_cairo_face_from_file(epath, eidx);
                 }
                 ic->emoji_hb = hb_ft_font_create_referenced(ic->emoji_face);
+                if (ic->emoji_hb && FT_HAS_COLOR(ic->emoji_face)) {
+                    hb_ft_font_set_load_flags(ic->emoji_hb, FT_LOAD_COLOR);
+                }
                 ic->emoji_buf = hb_buffer_create();
             }
         }
@@ -98,60 +109,11 @@ void gui2_linux_icon_destroy(Gui2LinuxIcon *ic) {
     if (!ic) return;
     if (ic->emoji_buf) hb_buffer_destroy(ic->emoji_buf);
     if (ic->emoji_hb) hb_font_destroy(ic->emoji_hb);
+    if (ic->emoji_cairo) cairo_font_face_destroy(ic->emoji_cairo);
     if (ic->emoji_face) FT_Done_Face(ic->emoji_face);
     if (ic->ft) FT_Done_FreeType(ic->ft);
     free(ic->atlas);
     free(ic);
-}
-
-static void read_gtk_theme_file(const char *path, char *out, size_t out_sz) {
-    if (out[0]) return;
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "gtk-icon-theme-name", 19) == 0) {
-            char *eq = strchr(line, '=');
-            if (eq) {
-                eq++;
-                while (*eq == ' ' || *eq == '\t') eq++;
-                size_t l = strlen(eq);
-                while (l > 0 && (eq[l - 1] == '\n' || eq[l - 1] == '\r' || eq[l - 1] == ' ')) eq[--l] = 0;
-                snprintf(out, out_sz, "%s", eq);
-                break;
-            }
-        }
-    }
-    fclose(f);
-}
-
-static void read_user_icon_theme(char *out, size_t out_sz) {
-    out[0] = 0;
-    const char *home = getenv("HOME");
-    if (!home) return;
-    char p[512];
-    snprintf(p, sizeof(p), "%s/.config/gtk-4.0/settings.ini", home);
-    read_gtk_theme_file(p, out, out_sz);
-    snprintf(p, sizeof(p), "%s/.config/gtk-3.0/settings.ini", home);
-    read_gtk_theme_file(p, out, out_sz);
-    if (out[0]) return;
-    snprintf(p, sizeof(p), "%s/.config/kdeglobals", home);
-    FILE *f = fopen(p, "r");
-    if (f) {
-        char line[256];
-        bool in_icons = false;
-        while (fgets(line, sizeof(line), f)) {
-            if (line[0] == '[') { in_icons = (strncmp(line, "[Icons]", 7) == 0); continue; }
-            if (in_icons && strncmp(line, "Theme=", 6) == 0) {
-                char *v = line + 6;
-                size_t l = strlen(v);
-                while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r')) v[--l] = 0;
-                snprintf(out, out_sz, "%s", v);
-                break;
-            }
-        }
-        fclose(f);
-    }
 }
 
 static bool probe_icon_file(const char *cand, char *out, size_t out_sz) {
@@ -161,36 +123,87 @@ static bool probe_icon_file(const char *cand, char *out, size_t out_sz) {
     return true;
 }
 
+#define ICON_THEME_DIRS_MAX     512
+#define ICON_DIRS_MAX           24
+#define ICON_THEMES_MAX         32
+#define ICON_INHERITS_MAX_DEPTH 16
+
 typedef struct {
-    char bases[16][512];
-    int  base_count;
-    char pixmaps[16][512];
-    int  pixmap_count;
-    char themes[32][128];
-    int  theme_count;
-    bool inited;
+    char *name;
+    int   size;
+    int   scale;
+    int   rank;
+    int   order;
+    bool  scalable;
+} IconThemeDir;
+
+typedef struct {
+    IconThemeDir *items;
+    int           count;
+    bool          loaded;
+} IconThemeDirs;
+
+typedef struct {
+    char          bases[ICON_DIRS_MAX][512];
+    int           base_count;
+    char          pixmaps[ICON_DIRS_MAX][512];
+    int           pixmap_count;
+    char          themes[ICON_THEMES_MAX][128];
+    IconThemeDirs theme_dirs[ICON_THEMES_MAX];
+    int           theme_count;
+    bool          inited;
 } IconSearchCache;
 
 static IconSearchCache g_icon_search;
 
+// Keep candidate directories even if absent at startup so icon folders created later
+// (such as ~/.local/share/icons on first per-user install) are searched without restarting.
 static void icon_cache_add_dir(char arr[][512], int *cnt, int max_n, const char *dir) {
     if (!dir || !dir[0] || *cnt >= max_n) return;
-    struct stat st;
-    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    size_t len = strlen(dir);
+    while (len > 1u && dir[len - 1u] == '/') len--;
+    if (len == 0u || len >= 512u) return;
     for (int i = 0; i < *cnt; i++) {
-        if (strcmp(arr[i], dir) == 0) return;
+        if (strlen(arr[i]) == len && memcmp(arr[i], dir, len) == 0) return;
     }
-    snprintf(arr[*cnt], 512, "%s", dir);
+    memcpy(arr[*cnt], dir, len);
+    arr[*cnt][len] = '\0';
     (*cnt)++;
 }
 
-static void icon_cache_add_theme(const char *name) {
-    if (!name || !name[0] || g_icon_search.theme_count >= 32) return;
+static bool icon_cache_add_theme(const char *name) {
+    if (!name || g_icon_search.theme_count >= ICON_THEMES_MAX) return false;
+    size_t len = strlen(name);
+    if (!sb_icon_theme_name_safe(name, len)) return false;
     for (int i = 0; i < g_icon_search.theme_count; i++) {
-        if (strcmp(g_icon_search.themes[i], name) == 0) return;
+        if (strcmp(g_icon_search.themes[i], name) == 0) return false;
     }
-    snprintf(g_icon_search.themes[g_icon_search.theme_count], 128, "%s", name);
+    memcpy(g_icon_search.themes[g_icon_search.theme_count], name, len + 1u);
     g_icon_search.theme_count++;
+    return true;
+}
+
+// Add a theme and its recursive Inherits= parents in lookup order, deferring hicolor
+// until the caller finishes the whole inheritance tree so sibling parents win first.
+static void icon_cache_add_theme_tree(const char *name, int depth) {
+    if (!name || depth >= ICON_INHERITS_MAX_DEPTH || strcmp(name, "hicolor") == 0) return;
+    if (!icon_cache_add_theme(name)) return;
+    char *inherits = sb_icon_read_theme_inherits(g_icon_search.bases, g_icon_search.base_count, name);
+    if (!inherits) return;
+    const char *p = inherits;
+    while (*p && g_icon_search.theme_count < ICON_THEMES_MAX) {
+        const char *comma = strchr(p, ',');
+        const char *end = comma ? comma : p + strlen(p);
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        char parent[128];
+        if (sb_icon_copy_theme_name(p, (size_t)(end - p), parent, sizeof(parent))) {
+            icon_cache_add_theme_tree(parent, depth + 1);
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    free(inherits);
 }
 
 static void icon_search_init(void) {
@@ -200,16 +213,24 @@ static void icon_search_init(void) {
     const char *xdg_home = getenv("XDG_DATA_HOME");
     char tmp[640];
     if (xdg_home && xdg_home[0]) {
-        snprintf(tmp, sizeof(tmp), "%s/icons", xdg_home);
-        icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, 16, tmp);
+        size_t l = strlen(xdg_home);
+        while (l > 1u && xdg_home[l - 1u] == '/') l--;
+        if (l + 8u < sizeof(tmp)) {
+            snprintf(tmp, sizeof(tmp), "%.*s/icons", (int)l, xdg_home);
+            icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, ICON_DIRS_MAX, tmp);
+        }
     }
     if (home && home[0]) {
-        snprintf(tmp, sizeof(tmp), "%s/.local/share/icons", home);
-        icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, 16, tmp);
-        snprintf(tmp, sizeof(tmp), "%s/.icons", home);
-        icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, 16, tmp);
-        snprintf(tmp, sizeof(tmp), "%s/.local/share/flatpak/exports/share/icons", home);
-        icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, 16, tmp);
+        size_t l = strlen(home);
+        while (l > 1u && home[l - 1u] == '/') l--;
+        if (l + 48u < sizeof(tmp)) {
+            snprintf(tmp, sizeof(tmp), "%.*s/.local/share/icons", (int)l, home);
+            icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, ICON_DIRS_MAX, tmp);
+            snprintf(tmp, sizeof(tmp), "%.*s/.icons", (int)l, home);
+            icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, ICON_DIRS_MAX, tmp);
+            snprintf(tmp, sizeof(tmp), "%.*s/.local/share/flatpak/exports/share/icons", (int)l, home);
+            icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, ICON_DIRS_MAX, tmp);
+        }
     }
     const char *xdg_dirs = getenv("XDG_DATA_DIRS");
     if (!xdg_dirs || !xdg_dirs[0]) xdg_dirs = "/usr/local/share:/usr/share";
@@ -221,39 +242,184 @@ static void icon_search_init(void) {
             while (l > 1 && p[l - 1] == '/') l--;
             memcpy(tmp, p, l);
             strcpy(tmp + l, "/icons");
-            icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, 16, tmp);
+            icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, ICON_DIRS_MAX, tmp);
             memcpy(tmp, p, l);
             strcpy(tmp + l, "/pixmaps");
-            icon_cache_add_dir(g_icon_search.pixmaps, &g_icon_search.pixmap_count, 16, tmp);
+            icon_cache_add_dir(g_icon_search.pixmaps, &g_icon_search.pixmap_count, ICON_DIRS_MAX, tmp);
         }
         if (!col) break;
         p = col + 1;
     }
-    icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, 16, "/usr/share/icons");
-    icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, 16, "/var/lib/flatpak/exports/share/icons");
-    icon_cache_add_dir(g_icon_search.pixmaps, &g_icon_search.pixmap_count, 16, "/usr/share/pixmaps");
+    icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, ICON_DIRS_MAX, "/usr/share/icons");
+    icon_cache_add_dir(g_icon_search.bases, &g_icon_search.base_count, ICON_DIRS_MAX, "/var/lib/flatpak/exports/share/icons");
+    icon_cache_add_dir(g_icon_search.pixmaps, &g_icon_search.pixmap_count, ICON_DIRS_MAX, "/usr/share/pixmaps");
 
     char user_theme[128] = { 0 };
-    read_user_icon_theme(user_theme, sizeof(user_theme));
-    if (user_theme[0]) icon_cache_add_theme(user_theme);
+    sb_icon_read_user_theme(user_theme, sizeof(user_theme));
+    if (user_theme[0]) {
+        icon_cache_add_theme_tree(user_theme, 0);
+        (void)icon_cache_add_theme("hicolor");
+    }
     static const char *defaults[] = {
         "Papirus-Dark", "Papirus", "MoreWaita", "Adwaita", "breeze-dark", "breeze", "Yaru", "hicolor", NULL
     };
-    for (int i = 0; defaults[i]; i++) icon_cache_add_theme(defaults[i]);
-    for (int bi = 0; bi < g_icon_search.base_count && g_icon_search.theme_count < 32; bi++) {
+    for (int i = 0; defaults[i]; i++) (void)icon_cache_add_theme(defaults[i]);
+    for (int bi = 0; bi < g_icon_search.base_count && g_icon_search.theme_count < ICON_THEMES_MAX; bi++) {
         DIR *d = opendir(g_icon_search.bases[bi]);
         if (!d) continue;
         struct dirent *de;
-        while ((de = readdir(d)) != NULL && g_icon_search.theme_count < 32) {
+        while ((de = readdir(d)) != NULL && g_icon_search.theme_count < ICON_THEMES_MAX) {
             if (de->d_name[0] == '.') continue;
             if (strcmp(de->d_name, "default") == 0) continue;
             char idx_path[768];
             snprintf(idx_path, sizeof(idx_path), "%s/%s/index.theme", g_icon_search.bases[bi], de->d_name);
             struct stat st;
-            if (stat(idx_path, &st) == 0) icon_cache_add_theme(de->d_name);
+            if (stat(idx_path, &st) == 0) (void)icon_cache_add_theme(de->d_name);
         }
         closedir(d);
     }
+}
+
+static bool icon_subdir_safe(const char *s, size_t len) {
+    if (len == 0 || len >= 128 || s[0] == '/') return false;
+    for (size_t i = 0; i < len; i++) {
+        if ((unsigned char)s[i] < 0x20u) return false;
+    }
+    const char *p = s, *end = s + len;
+    while (p < end) {
+        const char *sl = (const char *)memchr(p, '/', (size_t)(end - p));
+        size_t seg = sl ? (size_t)(sl - p) : (size_t)(end - p);
+        if (seg == 0 || (seg == 1 && p[0] == '.') || (seg == 2 && p[0] == '.' && p[1] == '.')) return false;
+        if (!sl) break;
+        p = sl + 1;
+    }
+    return true;
+}
+
+static int icon_dir_rank(const char *name, int size, int scale, bool scalable) {
+    bool sym = (strstr(name, "symbolic") != NULL);
+    int eff = size * (scale > 1 ? scale : 1);
+    if (sym) return 40000 - (eff > 0 && eff < 10000 ? eff : 0);
+    if (!scalable && eff >= 48 && eff <= 256) return 10000 - eff;
+    if (!scalable && eff > 256) return 15000 + (eff < 4000 ? eff : 4000);
+    if (scalable) return 20000;
+    if (eff > 0) return 30000 - eff;
+    return 35000;
+}
+
+static int icon_dir_cmp(const void *a, const void *b) {
+    const IconThemeDir *da = (const IconThemeDir *)a;
+    const IconThemeDir *db = (const IconThemeDir *)b;
+    if (da->rank != db->rank) return da->rank < db->rank ? -1 : 1;
+    return da->order < db->order ? -1 : (da->order > db->order ? 1 : 0);
+}
+
+static void icon_theme_add_dir_list(IconThemeDirs *td, int *cap, const char *list) {
+    const char *p = list;
+    while (*p && td->count < ICON_THEME_DIRS_MAX) {
+        const char *comma = strchr(p, ',');
+        const char *end = comma ? comma : p + strlen(p);
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '/')) end--;
+        size_t len = (size_t)(end - p);
+        if (icon_subdir_safe(p, len)) {
+            bool dup = false;
+            for (int i = 0; i < td->count; i++) {
+                if (strlen(td->items[i].name) == len && memcmp(td->items[i].name, p, len) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                if (td->count == *cap) {
+                    int ncap = *cap ? (*cap * 2) : 64;
+                    if (ncap > ICON_THEME_DIRS_MAX) ncap = ICON_THEME_DIRS_MAX;
+                    IconThemeDir *grown = (IconThemeDir *)realloc(td->items, (size_t)ncap * sizeof(*grown));
+                    if (!grown) return;
+                    td->items = grown;
+                    *cap = ncap;
+                }
+                char *copy = (char *)malloc(len + 1u);
+                if (!copy) return;
+                memcpy(copy, p, len);
+                copy[len] = '\0';
+                td->items[td->count] = (IconThemeDir){
+                    .name = copy, .size = 0, .scale = 1, .rank = 0,
+                    .order = td->count, .scalable = (strstr(copy, "scalable") != NULL),
+                };
+                td->count++;
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+}
+
+// Lazily parse Directories/ScaledDirectories (and per-dir Size/Scale/Type) from index.theme.
+static const IconThemeDirs *icon_theme_dirs_get(int ti) {
+    IconThemeDirs *td = &g_icon_search.theme_dirs[ti];
+    if (td->loaded) return td;
+    FILE *f = NULL;
+    for (int bi = 0; bi < g_icon_search.base_count && !f; bi++) {
+        char idx[768];
+        int w = snprintf(idx, sizeof(idx), "%s/%s/index.theme", g_icon_search.bases[bi], g_icon_search.themes[ti]);
+        if (w > 0 && (size_t)w < sizeof(idx)) f = fopen(idx, "r");
+    }
+    if (!f) return td;
+    td->loaded = true;
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t ln;
+    bool in_header = false;
+    int cur = -1, cap = 0;
+    while ((ln = getline(&line, &lcap, f)) >= 0) {
+        while (ln > 0 && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = '\0';
+        if (line[0] == '[') {
+            char *rb = strchr(line + 1, ']');
+            in_header = false;
+            cur = -1;
+            if (!rb) continue;
+            *rb = '\0';
+            const char *sec = line + 1;
+            if (strcmp(sec, "Icon Theme") == 0) {
+                in_header = true;
+            } else {
+                for (int i = 0; i < td->count; i++) {
+                    if (strcmp(td->items[i].name, sec) == 0) { cur = i; break; }
+                }
+            }
+            continue;
+        }
+        if (!in_header && cur < 0) continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        char *ke = eq;
+        while (ke > line && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+        *ke = '\0';
+        char *val = eq + 1;
+        while (*val == ' ' || *val == '\t') val++;
+        if (in_header) {
+            if (strcmp(line, "Directories") == 0 || strcmp(line, "ScaledDirectories") == 0) {
+                icon_theme_add_dir_list(td, &cap, val);
+            }
+        } else if (strcmp(line, "Size") == 0) {
+            int v = atoi(val);
+            if (v > 0 && v <= 4096) td->items[cur].size = v;
+        } else if (strcmp(line, "Scale") == 0) {
+            int v = atoi(val);
+            if (v >= 1 && v <= 8) td->items[cur].scale = v;
+        } else if (strcmp(line, "Type") == 0) {
+            td->items[cur].scalable = (strncmp(val, "Scalable", 8) == 0);
+        }
+    }
+    free(line);
+    fclose(f);
+    for (int i = 0; i < td->count; i++) {
+        IconThemeDir *d = &td->items[i];
+        d->rank = icon_dir_rank(d->name, d->size, d->scale, d->scalable);
+    }
+    if (td->count > 1) qsort(td->items, (size_t)td->count, sizeof(td->items[0]), icon_dir_cmp);
+    return td;
 }
 
 static bool find_desktop_icon(const char *desktop_path, char *out, size_t out_sz) {
@@ -283,7 +449,9 @@ static bool find_desktop_icon(const char *desktop_path, char *out, size_t out_sz
     snprintf(stem, sizeof(stem), "%s", icon);
     size_t ilen = strlen(stem);
     bool had_ext = false;
-    if (ilen > 4 && (strcmp(stem + ilen - 4, ".png") == 0 || strcmp(stem + ilen - 4, ".svg") == 0)) {
+    if (ilen > 4 && (strcmp(stem + ilen - 4, ".png") == 0 ||
+                     strcmp(stem + ilen - 4, ".svg") == 0 ||
+                     strcmp(stem + ilen - 4, ".xpm") == 0)) {
         stem[ilen - 4] = 0;
         had_ext = true;
     }
@@ -301,15 +469,42 @@ static bool find_desktop_icon(const char *desktop_path, char *out, size_t out_sz
         "scalable/categories", "scalable/places", "scalable/devices", "scalable/mimetypes",
         "symbolic/apps", NULL
     };
-    static const char *exts[] = { ".png", ".svg", NULL };
-    char cand[768];
+    static const char *exts[] = { ".png", ".svg", ".xpm", NULL };
+    bool base_ok[ICON_DIRS_MAX] = { false };
+    for (int bi = 0; bi < g_icon_search.base_count; bi++) {
+        struct stat bst;
+        base_ok[bi] = (stat(g_icon_search.bases[bi], &bst) == 0 && S_ISDIR(bst.st_mode));
+    }
+    char cand[1024];
     for (int ti = 0; ti < g_icon_search.theme_count; ti++) {
+        bool tdir_ok[ICON_DIRS_MAX] = { false };
+        bool any_tdir = false;
         for (int bi = 0; bi < g_icon_search.base_count; bi++) {
+            if (!base_ok[bi]) continue;
+            char tdir[768];
+            struct stat tst;
+            int tw = snprintf(tdir, sizeof(tdir), "%s/%s", g_icon_search.bases[bi], g_icon_search.themes[ti]);
+            if (tw <= 0 || (size_t)tw >= sizeof(tdir) || stat(tdir, &tst) != 0 || !S_ISDIR(tst.st_mode)) continue;
+            tdir_ok[bi] = true;
+            any_tdir = true;
             for (int si = 0; subdirs[si]; si++) {
                 for (int ei = 0; exts[ei]; ei++) {
-                    snprintf(cand, sizeof(cand), "%s/%s/%s/%s%s",
-                             g_icon_search.bases[bi], g_icon_search.themes[ti], subdirs[si], stem, exts[ei]);
-                    if (probe_icon_file(cand, out, out_sz)) return true;
+                    int w = snprintf(cand, sizeof(cand), "%s/%s/%s%s", tdir, subdirs[si], stem, exts[ei]);
+                    if (w > 0 && (size_t)w < sizeof(cand) && probe_icon_file(cand, out, out_sz)) return true;
+                }
+            }
+        }
+        if (!any_tdir) continue;
+        const IconThemeDirs *td = icon_theme_dirs_get(ti);
+        if (td->count == 0) continue;
+        for (int bi = 0; bi < g_icon_search.base_count; bi++) {
+            if (!tdir_ok[bi]) continue;
+            for (int di = 0; di < td->count; di++) {
+                for (int ei = 0; exts[ei]; ei++) {
+                    int w = snprintf(cand, sizeof(cand), "%s/%s/%s/%s%s",
+                                     g_icon_search.bases[bi], g_icon_search.themes[ti],
+                                     td->items[di].name, stem, exts[ei]);
+                    if (w > 0 && (size_t)w < sizeof(cand) && probe_icon_file(cand, out, out_sz)) return true;
                 }
             }
         }
@@ -318,6 +513,12 @@ static bool find_desktop_icon(const char *desktop_path, char *out, size_t out_sz
         char (*dirs)[512] = pass == 0 ? g_icon_search.pixmaps : g_icon_search.bases;
         int cnt = pass == 0 ? g_icon_search.pixmap_count : g_icon_search.base_count;
         for (int di = 0; di < cnt; di++) {
+            if (pass == 1) {
+                if (!base_ok[di]) continue;
+            } else {
+                struct stat pst;
+                if (stat(dirs[di], &pst) != 0 || !S_ISDIR(pst.st_mode)) continue;
+            }
             if (had_ext) {
                 snprintf(cand, sizeof(cand), "%s/%s", dirs[di], icon);
                 if (probe_icon_file(cand, out, out_sz)) return true;
@@ -345,7 +546,7 @@ static uint32_t utf8_first_cp(const uint8_t *s, uint32_t len) {
     return c;
 }
 
-static bool draw_emoji_ft(Gui2LinuxIcon *ic, cairo_t *cr, const uint8_t *utf8, uint32_t len, uint32_t px_w, uint32_t px_h) {
+static bool draw_emoji_ft(Gui2LinuxIcon *ic, cairo_t *cr, cairo_surface_t *surf, const uint8_t *utf8, uint32_t len, uint32_t px_w, uint32_t px_h) {
     if (!ic->emoji_face || len == 0) return false;
     FT_UInt gid = 0;
     // Shape with HarfBuzz first so ZWJ sequences (e.g. astronaut), skin tones, and flags pick their ligature glyph.
@@ -363,30 +564,7 @@ static bool draw_emoji_ft(Gui2LinuxIcon *ic, cairo_t *cr, const uint8_t *utf8, u
         gid = FT_Get_Char_Index(ic->emoji_face, cp);
     }
     if (!gid) return false;
-    if (FT_Load_Glyph(ic->emoji_face, gid, FT_LOAD_COLOR) != 0) return false;
-    if (FT_Render_Glyph(ic->emoji_face->glyph, FT_RENDER_MODE_NORMAL) != 0) return false;
-    FT_Bitmap *bm = &ic->emoji_face->glyph->bitmap;
-    if (bm->pixel_mode != FT_PIXEL_MODE_BGRA || bm->width == 0 || bm->rows == 0) return false;
-
-    cairo_surface_t *src = cairo_image_surface_create_for_data(
-        bm->buffer, CAIRO_FORMAT_ARGB32, (int)bm->width, (int)bm->rows, bm->pitch
-    );
-    if (!src || cairo_surface_status(src) != CAIRO_STATUS_SUCCESS) {
-        if (src) cairo_surface_destroy(src);
-        return false;
-    }
-    double sc = fmin((double)px_w / (double)bm->width, (double)px_h / (double)bm->rows) * 0.90;
-    double ox = ((double)px_w - (double)bm->width * sc) * 0.5;
-    double oy = ((double)px_h - (double)bm->rows * sc) * 0.5;
-    cairo_save(cr);
-    cairo_translate(cr, ox, oy);
-    cairo_scale(cr, sc, sc);
-    cairo_set_source_surface(cr, src, 0, 0);
-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
-    cairo_paint(cr);
-    cairo_restore(cr);
-    cairo_surface_destroy(src);
-    return true;
+    return sb_emoji_draw_glyph(ic->emoji_face, ic->emoji_cairo, cr, surf, (uint32_t)gid, px_w, px_h, 0.90);
 }
 
 static IconEntry *atlas_get_or_raster(
@@ -459,7 +637,7 @@ static IconEntry *atlas_get_or_raster(
     if (base_kind == GUI2_ICON_SF_SYMBOL) {
         sb_icon_draw_sf_symbol(cr, nbuf, px_w, px_h, weight);
     } else if (base_kind == GUI2_ICON_EMOJI) {
-        if (!draw_emoji_ft(ic, cr, str, slen, px_w, px_h)) {
+        if (!draw_emoji_ft(ic, cr, surf, str, slen, px_w, px_h)) {
             sb_icon_draw_sf_symbol(cr, "face.smiling", px_w, px_h, 1);
         }
     } else if (base_kind == GUI2_ICON_FOLDER) {

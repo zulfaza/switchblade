@@ -578,27 +578,46 @@ uint64_t switchblade_mac_spotlight_cmd_space_active(void) {
 uint64_t switchblade_mac_set_spotlight_cmd_space(uint64_t enabled) {
     if (desktop_is_headless()) return 0uLL;
     @autoreleasepool {
-        (void)CFPreferencesAppSynchronize(CFSTR("com.apple.symbolichotkeys"));
+        if (!CFPreferencesAppSynchronize(CFSTR("com.apple.symbolichotkeys"))) return 0uLL;
         CFPropertyListRef rawRoot = CFPreferencesCopyAppValue(
             CFSTR("AppleSymbolicHotKeys"), CFSTR("com.apple.symbolichotkeys")
         );
         NSMutableDictionary *root = nil;
         if (rawRoot) {
-            if (CFGetTypeID(rawRoot) == CFDictionaryGetTypeID()) {
-                id deep = CFBridgingRelease(CFPropertyListCreateDeepCopy(
-                    kCFAllocatorDefault, rawRoot, kCFPropertyListMutableContainers
-                ));
-                if ([deep isKindOfClass:[NSMutableDictionary class]]) {
-                    root = (NSMutableDictionary *)deep;
+            if (CFGetTypeID(rawRoot) != CFDictionaryGetTypeID()) {
+                CFRelease(rawRoot);
+                return 0uLL;
+            }
+            id deep = CFBridgingRelease(CFPropertyListCreateDeepCopy(
+                kCFAllocatorDefault, rawRoot, kCFPropertyListMutableContainers
+            ));
+            CFRelease(rawRoot);
+            if (![deep isKindOfClass:[NSMutableDictionary class]]) return 0uLL;
+            root = (NSMutableDictionary *)deep;
+        } else {
+            // Only seed a fresh dictionary when the key is genuinely absent, not when an existing
+            // plist on disk is unreadable, malformed, or still contains AppleSymbolicHotKeys.
+            NSString *plistPath = [NSHomeDirectory()
+                stringByAppendingPathComponent:@"Library/Preferences/com.apple.symbolichotkeys.plist"];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:plistPath]) {
+                NSData *data = [NSData dataWithContentsOfFile:plistPath];
+                if (!data) return 0uLL;
+                id parsed = [NSPropertyListSerialization propertyListWithData:data
+                                                                      options:NSPropertyListImmutable
+                                                                       format:NULL
+                                                                        error:nil];
+                if (![parsed isKindOfClass:[NSDictionary class]] ||
+                    ((NSDictionary *)parsed)[@"AppleSymbolicHotKeys"] != nil) {
+                    return 0uLL;
                 }
             }
-            CFRelease(rawRoot);
+            root = [NSMutableDictionary dictionary];
         }
-        if (!root) root = [NSMutableDictionary dictionary];
 
         NSMutableDictionary *entry = nil;
         id existingEntry = root[@"64"] ?: root[@(64)];
-        if ([existingEntry isKindOfClass:[NSDictionary class]]) {
+        if (existingEntry) {
+            if (![existingEntry isKindOfClass:[NSDictionary class]]) return 0uLL;
             entry = [(NSDictionary *)existingEntry mutableCopy];
         } else {
             entry = [NSMutableDictionary dictionary];
@@ -624,7 +643,7 @@ uint64_t switchblade_mac_set_spotlight_cmd_space(uint64_t enabled) {
             (__bridge CFPropertyListRef)root,
             CFSTR("com.apple.symbolichotkeys")
         );
-        (void)CFPreferencesAppSynchronize(CFSTR("com.apple.symbolichotkeys"));
+        if (!CFPreferencesAppSynchronize(CFSTR("com.apple.symbolichotkeys"))) return 0uLL;
 
         static const char *const kActivateSettingsPath =
             "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings";

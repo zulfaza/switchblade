@@ -24,9 +24,14 @@ pub struct PluginState {
     pub tint: ExtTint = ExtTint.Accent
     pub view: plugin.View = .None
     pub flat_items: Vec<plugin.ListItem> = []
+    pub flat_sections: Vec<ListSection> = []
     pub flat_grid: Vec<plugin.GridItem> = []
     pub form_focus: u64 = 0
     pub form_first: u64 = 0
+    pub form_active: bool = false
+    pub form_title: str = ""
+    /// `(id, label, seed)` last supplied by the plugin for each non-secret form field.
+    pub form_seeds: Vec<(str, str, plugin.FieldValue)> = []
     /// Detail pane scroll offset in points, and the list item it belongs to (`view_plugin_detail.blood`).
     pub detail_y: f32 = 0.0
     pub detail_item: str = ""
@@ -97,16 +102,22 @@ priv fn plugin_matches_query(title: str, subtitle: str, keywords: Vec<str>, q_lo
 /// case-insensitive substring filtering when `filter is .Host`.
 priv fn plugin_rebuild_flat(mut ps: PluginState, query: str) {
     ps.flat_items.clear()
+    ps.flat_sections.clear()
     ps.flat_grid.clear()
     let q_low = std.text.lower(std.text.trim(query))
     match ps.view {
         .List(lv) => {
             let host_filter = lv.filter is .Host && q_low.len() > 0
             for sec in lv.sections {
+                let start_row = ps.flat_items.len()
                 for item in sec.items {
                     if !host_filter || plugin_matches_query(item.title, item.subtitle, item.keywords, q_low) {
                         ps.flat_items.push(item.clone())
                     }
+                }
+                let title = std.text.trim(sec.title)
+                if title.len() > 0 && ps.flat_items.len() > start_row {
+                    ps.flat_sections.push(ListSection { start_row, title: doc_label(title) })
                 }
             }
         }
@@ -148,6 +159,15 @@ priv fn plugin_is_form(ps: PluginState) -> bool {
     ps.last_trap is .None && ps.error_msg.len() == 0 && ps.view is .Form(_)
 }
 
+/// True when the active plugin view is a `FormView` whose focused field is a multi-line `TextArea`.
+priv fn plugin_form_focused_is_textarea(ps: PluginState) -> bool {
+    if ps.last_trap is .Some || ps.error_msg.len() > 0 { return false }
+    match ps.view {
+        .Form(fv) => ps.form_focus < fv.fields.len() && fv.fields[ps.form_focus] is .TextArea { .. }
+        _ => false
+    }
+}
+
 /// True when the active plugin view is a `GridView` (and not showing a trap/error).
 priv fn plugin_is_grid(ps: PluginState) -> bool {
     ps.last_trap is .None && ps.error_msg.len() == 0 && ps.view is .Grid(_)
@@ -172,6 +192,15 @@ priv fn plugin_row_count(ps: PluginState) -> u64 {
         .List(_) => ps.flat_items.len()
         .Grid(_) => ps.flat_grid.len()
         _ => 0
+    }
+}
+
+/// Item ID explicitly requested by the active list or grid view, or `""` when unset.
+priv fn plugin_explicit_selected(ps: PluginState) -> str {
+    match ps.view {
+        .List(lv) => lv.selected.clone() ?? ""
+        .Grid(gv) => gv.selected.clone() ?? ""
+        _ => ""
     }
 }
 
@@ -239,6 +268,140 @@ priv fn plugin_primary_action(ps: PluginState, selected: u64) -> Option<(str, st
     }
 }
 
+priv fn plugin_render_chord(key: u32, mods: KeyMods) -> str {
+    let key_lbl: str = if key >= 'a' && key <= 'z' {
+        std.text.from_scalar(key - ('a' - 'A'))
+    } else if (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') {
+        std.text.from_scalar(key)
+    } else if key == KEY_RETURN {
+        "↵"
+    } else if key == KEY_BACKSPACE {
+        "⌫"
+    } else if key == KEY_DELETE {
+        "⌦"
+    } else if key == KEY_TAB {
+        "⇥"
+    } else if key == KEY_ESCAPE {
+        "⎋"
+    } else if key == ' ' {
+        "Space"
+    } else if key == KEY_UP {
+        "↑"
+    } else if key == KEY_DOWN {
+        "↓"
+    } else if key == KEY_LEFT {
+        "←"
+    } else if key == KEY_RIGHT {
+        "→"
+    } else if key > ' ' && key <= '~' {
+        std.text.from_scalar(key)
+    } else {
+        return ""
+    }
+    let out: str = ""
+    if mods.ctrl { out.push("⌃") }
+    if mods.alt { out.push("⌥") }
+    if mods.cmd { out.push("⌘") }
+    if mods.shift { out.push("⇧") }
+    out.push(key_lbl)
+    out
+}
+
+/// Canonical shortcut label for a pressed chord that may trigger a plugin action, or `""` for
+/// unmodified typing/navigation keys.
+priv fn plugin_format_chord(key: u32, mods: KeyMods) -> str {
+    if !(mods.cmd || mods.alt || mods.ctrl || (mods.shift && key == KEY_RETURN)) { return "" }
+    plugin_render_chord(key, mods)
+}
+
+priv fn plugin_parse_shortcut_key(tok: str) -> Option<u32> {
+    if tok.len() == 1 {
+        let b = tok.byte(0)
+        if b > ' ' && b <= '~' { return .Some(b.to_u32()) }
+        return .None
+    }
+    match tok {
+        "enter" | "return" | "↵" => .Some(KEY_RETURN)
+        "backspace" | "⌫" => .Some(KEY_BACKSPACE)
+        "delete" | "del" | "⌦" => .Some(KEY_DELETE)
+        "tab" | "⇥" => .Some(KEY_TAB)
+        "esc" | "escape" | "⎋" => .Some(KEY_ESCAPE)
+        "space" => .Some(' ')
+        "up" | "↑" => .Some(KEY_UP)
+        "down" | "↓" => .Some(KEY_DOWN)
+        "left" | "←" => .Some(KEY_LEFT)
+        "right" | "→" => .Some(KEY_RIGHT)
+        _ => .None
+    }
+}
+
+/// Normalize a plugin `Action.shortcut` (such as `"primary+c"` or `"cmd+backspace"`) into
+/// Switchblade's canonical keycap label (`"⌘C"`, `"⌘⌫"`). Leaves unrecognized strings unchanged.
+priv fn plugin_format_shortcut(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0 { return "" }
+    let mods = KeyMods {}
+    let key_opt: Option<u32> = .None
+    for part in std.text.split(trimmed, "+") {
+        let tok = std.text.ascii_lower_str(std.text.trim(part))
+        if tok.len() == 0 { return raw.clone() }
+        match tok {
+            "primary" | "cmd" | "command" | "meta" | "super" | "⌘" => mods.cmd = true
+            "shift" | "⇧" => mods.shift = true
+            "alt" | "opt" | "option" | "⌥" => mods.alt = true
+            "ctrl" | "control" | "⌃" => mods.ctrl = true
+            _ => {
+                if key_opt is .Some { return raw.clone() }
+                let .Some(k) = plugin_parse_shortcut_key(tok) else { return raw.clone() }
+                key_opt = .Some(k)
+            }
+        }
+    }
+    let .Some(key) = key_opt else { return raw.clone() }
+    let rendered = plugin_render_chord(key, mods)
+    if rendered.len() > 0 { rendered } else { raw.clone() }
+}
+
+priv fn plugin_find_shortcut_in(actions: Vec<plugin.Action>, item_id: str, want: str) -> Option<(str, str, str)> {
+    for a in actions {
+        if a.id.len() == 0 || a.shortcut.len() == 0 { continue }
+        if plugin_format_shortcut(a.shortcut) == want {
+            let title = if a.title.len() > 0 { a.title.clone() } else { a.id.clone() }
+            return .Some((a.id.clone(), item_id.clone(), title))
+        }
+    }
+    .None
+}
+
+/// Find the first plugin action matching `(key, mods)` in the same order as `build_plugin_actions`.
+priv fn plugin_shortcut_action(ps: PluginState, selected: u64, key: u32, mods: KeyMods) -> Option<(str, str, str)> {
+    if ps.last_trap is .Some || ps.error_msg.len() > 0 { return .None }
+    if key == KEY_RETURN && mods.shift && !mods.cmd && !mods.alt && !mods.ctrl && plugin_form_focused_is_textarea(ps) {
+        return .None
+    }
+    let want = plugin_format_chord(key, mods)
+    if want.len() == 0 { return .None }
+    match ps.view {
+        .List(lv) => {
+            if selected < ps.flat_items.len() {
+                let it = ps.flat_items[selected]
+                if plugin_find_shortcut_in(it.actions, it.id, want) is .Some(found) { return .Some(found) }
+            }
+            plugin_find_shortcut_in(lv.actions, "", want)
+        }
+        .Grid(gv) => {
+            if selected < ps.flat_grid.len() {
+                let it = ps.flat_grid[selected]
+                if plugin_find_shortcut_in(it.actions, it.id, want) is .Some(found) { return .Some(found) }
+            }
+            plugin_find_shortcut_in(gv.actions, "", want)
+        }
+        .Detail(dv) => plugin_find_shortcut_in(dv.actions, "", want)
+        .Form(fv) => plugin_find_shortcut_in(fv.actions, "", want)
+        _ => .None
+    }
+}
+
 priv fn plugin_push_menu_actions(
     mut out: Vec<RowAction>,
     mut menu: Vec<(str, str)>,
@@ -259,7 +422,7 @@ priv fn plugin_push_menu_actions(
             "arrow.right"
         }
         let title = if a.title.len() > 0 { a.title.clone() } else { a.id.clone() }
-        let ra = act_make(RowActionKind.PluginAction { index: idx }, title, sym, a.shortcut)
+        let ra = act_make(RowActionKind.PluginAction { index: idx }, title, sym, plugin_format_shortcut(a.shortcut))
         if first && divider_first && out.len() > 0 { ra.divider_before = true }
         out.push(ra)
         first = false
@@ -293,7 +456,10 @@ priv fn build_plugin_actions(mut ps: PluginState, selected: u64) -> Vec<RowActio
         }
     }
     if ps.slug.len() > 0 || ps.last_trap is .Some || ps.error_msg.len() > 0 {
-        let reload = act_make(RowActionKind.PluginReload, "Reload Plugin", "arrow.clockwise", "⌘R")
+        // While a plugin is running, ⌘R sends Refresh (or triggers its own ⌘R action), not reload.
+        let has_cmd_r = for a in out { if a.shortcut == "⌘R" { break true } } else { false }
+        let reload_sc = if !has_cmd_r && (ps.inst is .None || ps.last_trap is .Some || ps.error_msg.len() > 0) { "⌘R" } else { "" }
+        let reload = act_make(RowActionKind.PluginReload, "Reload Plugin", "arrow.clockwise", reload_sc)
         if out.len() > 0 { reload.divider_before = true }
         out.push(reload)
         if ps.prefs.len() > 0 { out.push(act_ext_prefs()) }
@@ -344,47 +510,96 @@ pub fn PluginState.shows_private(ps: PluginState) -> bool {
     ps.prefs_form is .Some || plugin_shows_private(ps.grants)
 }
 
-/// Sync host-side `form_values` with a newly rendered `FormView`, keeping in-progress user edits
-/// and clearing `form_secrets` whenever the view is no longer a form.
+/// Reset all host-side `FormView` drafts, seeds, focus, and masked secrets.
+priv fn plugin_clear_form(mut ps: PluginState) {
+    ps.form_focus = 0
+    ps.form_first = 0
+    ps.form_active = false
+    ps.form_title = ""
+    ps.form_seeds.clear()
+    ps.form_values.clear()
+    ps.form_secrets.clear()
+}
+
+priv fn plugin_form_seed_matches(ps: PluginState, id: str, label: str, seed: plugin.FieldValue) -> bool {
+    for i: u64 in 0..ps.form_seeds.len() {
+        let entry = ps.form_seeds[i]
+        if entry.0 == id { return entry.1 == label && entry.2 == seed }
+    }
+    false
+}
+
+priv fn plugin_dropdown_has_value(options: Vec<plugin.ChoiceOption>, val: str) -> bool {
+    for opt in options {
+        if opt.value == val { return true }
+    }
+    false
+}
+
+/// Sync host-side `form_values` with a newly rendered `FormView`. Keeps in-progress edits while the
+/// same form updates a field with the same label and plugin-supplied value, and adopts the plugin's
+/// value when the form title, field label, or supplied value changes.
 priv fn plugin_sync_form(mut ps: PluginState) {
-    match ps.view {
-        .Form(fv) => {
-            if fv.fields.len() == 0 {
-                ps.form_focus = 0
-            } else if ps.form_focus >= fv.fields.len() {
-                ps.form_focus = fv.fields.len() - 1
+    let .Form(fv) = ps.view else {
+        plugin_clear_form(mut ps)
+        return ()
+    }
+    let fv_copy = fv.clone()
+    let same_form = ps.form_active && ps.form_title == fv_copy.title
+    if !same_form {
+        ps.form_focus = 0
+        ps.form_first = 0
+        ps.form_secrets.clear()
+    } else if fv_copy.fields.len() == 0 {
+        ps.form_focus = 0
+    } else if ps.form_focus >= fv_copy.fields.len() {
+        ps.form_focus = fv_copy.fields.len() - 1
+    }
+    let next_values: Vec<(str, plugin.FieldValue)> = []
+    let next_seeds: Vec<(str, str, plugin.FieldValue)> = []
+    let next_secrets: Vec<(str, str)> = []
+    for f in fv_copy.fields {
+        match f {
+            .Text { id, label, value, .. } | .TextArea { id, label, value, .. } => {
+                let seed: plugin.FieldValue = .Text(value.clone())
+                let keep = same_form && plugin_form_seed_matches(ps, id, label, seed)
+                let chosen = if keep { plugin_form_get_value(ps, id) ?? seed.clone() } else { seed.clone() }
+                next_values.push((id.clone(), chosen))
+                next_seeds.push((id.clone(), label.clone(), seed))
             }
-            for f in fv.fields {
-                match f {
-                    .Text { id, value, .. } | .TextArea { id, value, .. } => {
-                        if plugin_form_get_value(ps, id) is .None {
-                            ps.form_values.push((id.clone(), .Text(value.clone())))
-                        }
+            .Checkbox { id, label, value, .. } => {
+                let seed: plugin.FieldValue = .Bool(value)
+                let keep = same_form && plugin_form_seed_matches(ps, id, label, seed)
+                let chosen = if keep { plugin_form_get_value(ps, id) ?? seed.clone() } else { seed.clone() }
+                next_values.push((id.clone(), chosen))
+                next_seeds.push((id.clone(), label.clone(), seed))
+            }
+            .Dropdown { id, label, options, value, .. } => {
+                let init = if value.len() > 0 { value.clone() } else if options.len() > 0 { options[0].value.clone() } else { "" }
+                let seed: plugin.FieldValue = .Choice(init.clone())
+                let chosen: plugin.FieldValue = if same_form && plugin_form_seed_matches(ps, id, label, seed) {
+                    match plugin_form_get_value(ps, id) {
+                        .Some(.Choice(cur)) if cur == init || plugin_dropdown_has_value(options, cur) => .Choice(cur)
+                        _ => seed.clone()
                     }
-                    .Checkbox { id, value, .. } => {
-                        if plugin_form_get_value(ps, id) is .None {
-                            ps.form_values.push((id.clone(), .Bool(value)))
-                        }
-                    }
-                    .Dropdown { id, options, value, .. } => {
-                        if plugin_form_get_value(ps, id) is .None {
-                            let init = if value.len() > 0 { value.clone() } else if options.len() > 0 { options[0].value.clone() } else { "" }
-                            ps.form_values.push((id.clone(), .Choice(init)))
-                        }
-                    }
-                    .Secret { .. } => ()
+                } else {
+                    seed.clone()
                 }
+                next_values.push((id.clone(), chosen))
+                next_seeds.push((id.clone(), label.clone(), seed))
             }
-            let fv_copy = fv.clone()
-            plugin_form_ensure_visible(mut ps, fv_copy)
-        }
-        _ => {
-            ps.form_focus = 0
-            ps.form_first = 0
-            ps.form_values.clear()
-            ps.form_secrets.clear()
+            .Secret { id, .. } => if same_form {
+                let sec = plugin_form_get_secret(ps, id)
+                if sec.len() > 0 { next_secrets.push((id.clone(), sec)) }
+            }
         }
     }
+    ps.form_values = move next_values
+    ps.form_seeds = move next_seeds
+    ps.form_secrets = move next_secrets
+    ps.form_title = fv_copy.title.clone()
+    ps.form_active = true
+    plugin_form_ensure_visible(mut ps, fv_copy)
 }
 
 priv fn plugin_form_get_value(ps: PluginState, id: str) -> Option<plugin.FieldValue> {
@@ -488,4 +703,32 @@ priv fn plugin_demo_state() -> PluginState {
     }
     plugin_rebuild_flat(mut ps, "")
     ps
+}
+
+/// Build the `plugin.Env` snapshot shared by plugin views, inline providers, widgets, and hooks.
+priv fn plugin_abi_env(st: LauncherState) -> plugin.Env {
+    let locale = if st.rt.locale_tag.len() > 0 { st.rt.locale_tag.clone() } else { "en-US" }
+    let tz = if st.rt.tz_name.len() > 0 {
+        st.rt.tz_name.clone()
+    } else if st.rt.tz_offset_s == 0 {
+        "UTC"
+    } else {
+        dt_utc_label(st.rt.tz_offset_s)
+    }
+    plugin.Env {
+        platform: plugin_abi_platform(st.platform),
+        theme: plugin_abi_theme(st),
+        locale,
+        tz,
+        reduced_motion: st.panel.reduced_motion,
+    }
+}
+
+/// Map a host HTTP error code from `HttpEvent.meta` onto the `abi = 1` `plugin.ErrorKind`.
+priv fn plugin_http_error(code: str) -> plugin.Error {
+    match code {
+        "timeout" => plugin.Error { kind: .Timeout, detail: "HTTP request timed out" }
+        "tls_error" => plugin.Error { kind: .Tls, detail: "TLS certificate or connection error" }
+        _ => plugin.Error { kind: .Network, detail: "HTTP request failed" }
+    }
 }

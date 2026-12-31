@@ -16,6 +16,9 @@ priv const USAGE_RECENT_THRESHOLD: f64 = 0.05
 priv const USAGE_SUGGESTION_SCALE: f64 = 1000.0
 priv const USAGE_MAX_GLOBAL_ROWS: u64 = 1024
 priv const USAGE_MAX_AFF_ROWS: u64 = 2048
+/// In-memory compaction thresholds (2x persisted cap) so `record_launch` stays amortized fast.
+priv const USAGE_PRUNE_GLOBAL_ROWS: u64 = USAGE_MAX_GLOBAL_ROWS * 2
+priv const USAGE_PRUNE_AFF_ROWS: u64 = USAGE_MAX_AFF_ROWS * 2
 
 /// Global decayed frequency stored as one future rank timestamp: score(now) = 2^((rank_ts - now) / H).
 pub struct UsageStat {
@@ -36,6 +39,8 @@ pub struct UsageStore {
     pub affs: Vec<QueryAffinity>
     pub stat_keys: Map<str, Vec<u64>>
     pub aff_keys: Map<str, Vec<u64>>
+    /// True when an existing `usage.tsv` could not be read (blocks saves until reloaded).
+    pub read_failed: bool = false
 }
 
 pub fn UsageStore.new() -> UsageStore {
@@ -52,6 +57,41 @@ priv fn usage_reindex(mut u: UsageStore) {
     u.stat_keys = Map.new()
     u.aff_keys = Map.new()
     for i: u64 in 0..u.stats.len() { usage_index_add(mut u.stat_keys, u.stats[i].key, i) }
+    for i: u64 in 0..u.affs.len() { usage_index_add(mut u.aff_keys, u.affs[i].key, i) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn usage_cmp_ranked(a: (u64, f64), b: (u64, f64)) -> std.Ordering {
+    if a.1 > b.1 { std.Ordering.Less }
+    else if a.1 < b.1 { std.Ordering.Greater }
+    else { std.Ord.cmp(a.0, b.0) }
+}
+
+/// Retain the top `USAGE_MAX_GLOBAL_ROWS` global stats by `rank_ts` and rebuild `stat_keys`.
+priv fn usage_prune_stats(mut u: UsageStore) {
+    let n = u.stats.len()
+    if n <= USAGE_MAX_GLOBAL_ROWS { return () }
+    let order: Vec<(u64, f64)> = Vec.with_capacity(n)
+    for i: u64 in 0..n { order.push((i, u.stats[i].rank_ts)) }
+    order.sort_by(|a: (u64, f64), b: (u64, f64)| -> std.Ordering { usage_cmp_ranked(a, b) })
+    let kept: Vec<UsageStat> = Vec.with_capacity(USAGE_MAX_GLOBAL_ROWS)
+    for k: u64 in 0..USAGE_MAX_GLOBAL_ROWS { kept.push(u.stats[order[k].0].clone()) }
+    u.stats = kept
+    u.stat_keys = Map.new()
+    for i: u64 in 0..u.stats.len() { usage_index_add(mut u.stat_keys, u.stats[i].key, i) }
+}
+
+/// Retain the top `USAGE_MAX_AFF_ROWS` query affinities by `rank_ts` and rebuild `aff_keys`.
+priv fn usage_prune_affs(mut u: UsageStore) {
+    let n = u.affs.len()
+    if n <= USAGE_MAX_AFF_ROWS { return () }
+    let order: Vec<(u64, f64)> = Vec.with_capacity(n)
+    for i: u64 in 0..n { order.push((i, u.affs[i].rank_ts)) }
+    order.sort_by(|a: (u64, f64), b: (u64, f64)| -> std.Ordering { usage_cmp_ranked(a, b) })
+    let kept: Vec<QueryAffinity> = Vec.with_capacity(USAGE_MAX_AFF_ROWS)
+    for k: u64 in 0..USAGE_MAX_AFF_ROWS { kept.push(u.affs[order[k].0].clone()) }
+    u.affs = kept
+    u.aff_keys = Map.new()
     for i: u64 in 0..u.affs.len() { usage_index_add(mut u.aff_keys, u.affs[i].key, i) }
 }
 
@@ -161,6 +201,7 @@ pub fn UsageStore.record_launch(mut u: UsageStore, raw_key: str, query: str, now
         .None => {
             usage_index_add(mut u.stat_keys, key, u.stats.len())
             u.stats.push(UsageStat { key: key.clone(), rank_ts: now_f })
+            if u.stats.len() > USAGE_PRUNE_GLOBAL_ROWS { usage_prune_stats(mut u) }
         },
     }
 
@@ -186,6 +227,7 @@ pub fn UsageStore.record_launch(mut u: UsageStore, raw_key: str, query: str, now
             .None => {
                 usage_index_add(mut u.aff_keys, key, u.affs.len())
                 u.affs.push(QueryAffinity { query: ql, key: key.clone(), rank_ts: now_f })
+                if u.affs.len() > USAGE_PRUNE_AFF_ROWS { usage_prune_affs(mut u) }
             },
         }
     }

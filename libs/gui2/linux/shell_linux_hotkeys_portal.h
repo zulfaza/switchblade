@@ -101,6 +101,11 @@ typedef struct {
     char     trigger[96];
 } SbHkPortalEntry;
 
+typedef struct {
+    uint32_t id;
+    char     trigger[256];
+} SbHkPortalAssigned;
+
 typedef void (*SbHkPortalFireFn)(void *ctx, uint32_t id);
 typedef void (*SbHkPortalStatusFn)(void *ctx, uint32_t id, bool bound);
 
@@ -119,8 +124,10 @@ typedef struct SbHkPortal {
     uint64_t         gen;
     uint64_t         dirty_at_ns;
     uint32_t         n_desired;
-    SbHkPortalEntry  desired[SB_HK_MAX_SLOTS];
-    char             summon_trigger[256];
+    SbHkPortalEntry    desired[SB_HK_MAX_SLOTS];
+    uint32_t           n_assigned;
+    SbHkPortalAssigned assigned[SB_HK_MAX_SLOTS];
+    char               summon_trigger[256];
     SbHkPortalFireFn   on_fire;
     void              *on_fire_ctx;
     SbHkPortalStatusFn on_status;
@@ -366,11 +373,7 @@ static inline void sb_hk_portal_handle_msg(SbHkPortal *p, SbDBusMsg *msg,
         const char *path = a->msg_get_path(msg);
         if (path && strcmp(path, pend->bind_req) == 0) {
             pend->bind_req[0] = '\0';
-            uint32_t code = 2u;
-            char trig[256] = { 0 };
-            bool summon_ok = sb_hk_portal_bind_resp_ok(a, msg, 1u, &code, trig, sizeof(trig));
-            if (code != 0u) ev->bind_failed = true;
-            if (pend->bind_has_summon) sb_hk_portal_emit_status_ex(p, pend->bind_gen, 1u, summon_ok, trig);
+            sb_hk_portal_handle_bind_resp(p, msg, pend, ev);
             return;
         }
     }
@@ -520,6 +523,7 @@ static inline void *sb_hk_portal_thread(void *arg) {
         pthread_mutex_unlock(&p->mu);
         if (stop) break;
         if (lost_summon) sb_hk_portal_emit_status(p, snap_gen, 1u, false);
+        if (ev.lost_active) sb_hk_portal_clear_custom_assigned(p, snap_gen);
 
         uint64_t now = sb_hk_portal_mono_ns();
         if (pend.create_req[0] && pend.create_deadline > 0u && now >= pend.create_deadline) {
@@ -530,6 +534,7 @@ static inline void *sb_hk_portal_thread(void *arg) {
         if (ev.create_failed && pend.create_gen == snap_gen) {
             bound_gen = snap_gen;
             if (pend.create_has_summon) sb_hk_portal_emit_status(p, snap_gen, 1u, false);
+            sb_hk_portal_clear_custom_assigned(p, snap_gen);
         }
 
         int timeout_ms = -1;
@@ -540,6 +545,7 @@ static inline void *sb_hk_portal_thread(void *arg) {
                 if (!lost_summon && sb_hk_portal_has_summon(snap, snap_n)) {
                     sb_hk_portal_emit_status(p, snap_gen, 1u, false);
                 }
+                sb_hk_portal_clear_custom_assigned(p, snap_gen);
                 bound_gen = snap_gen;
             } else if (now < ready_at) {
                 timeout_ms = (int)((ready_at - now + 999999uLL) / 1000000uLL);
@@ -563,6 +569,7 @@ static inline void *sb_hk_portal_thread(void *arg) {
                     }
                     bound_gen = snap_gen;
                     if (has_summon) sb_hk_portal_emit_status(p, snap_gen, 1u, false);
+                    sb_hk_portal_clear_custom_assigned(p, snap_gen);
                     continue; // Drain any NameOwnerChanged queued during the blocking call.
                 } else {
                     if (sb_hk_portal_bind_shortcuts(a, conn, session_path, seq++, snap, snap_n,
@@ -573,6 +580,7 @@ static inline void *sb_hk_portal_thread(void *arg) {
                     } else {
                         sb_hk_portal_close_session(a, conn, session_path, &session_bound);
                         if (has_summon) sb_hk_portal_emit_status(p, snap_gen, 1u, false);
+                        sb_hk_portal_clear_custom_assigned(p, snap_gen);
                     }
                     bound_gen = snap_gen;
                     continue;
@@ -711,6 +719,7 @@ static inline void sb_hk_portal_sync(SbHotkeyMgr *mgr) {
     }
     p->n_desired = n;
     if (!sb_hk_portal_has_summon(p->desired, n)) p->summon_trigger[0] = '\0';
+    sb_hk_portal_prune_assigned_locked(p);
     p->gen++;
     p->dirty_at_ns = sb_hk_portal_mono_ns();
     pthread_mutex_unlock(&p->mu);

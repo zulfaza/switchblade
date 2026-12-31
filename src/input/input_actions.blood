@@ -24,7 +24,7 @@ priv fn act_when(on: bool, kind: RowActionKind) -> Option<RowActionKind> {
 /// and `⌘⇧H` apply in Root), used identically whether the `⌘K` actions menu is open or closed.
 @budget(max_heap_allocs: 0)
 priv fn root_chord_action(key: u32, mods: KeyMods, mode: ViewMode, row_kind: Option<DisplayRowKind>) -> Option<RowActionKind> {
-    if row_kind is .Some(DisplayRowKind.CalendarCreate) { return .None }
+    if row_kind is .Some(DisplayRowKind.CalendarCreate | DisplayRowKind.PluginInline) { return .None }
     if mods.only_cmd() && key == 'y' { return .Some(RowActionKind.QuickLook) }
     if !(mode is ViewMode.Root) { return .None }
     if mods.only_cmd() && key == 't' { .Some(RowActionKind.OpenInTerminal) }
@@ -33,6 +33,7 @@ priv fn root_chord_action(key: u32, mods: KeyMods, mode: ViewMode, row_kind: Opt
     else if mods.ctrl && !mods.cmd && !mods.alt && key == 'x' { .Some(RowActionKind.ResetItemRanking) }
     else if mods.only_cmd() && key == 'p' { .Some(RowActionKind.ToggleFavorite) }
     else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && key == 'h' { .Some(RowActionKind.ConfigureHotkey) }
+    else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && key == 'v' && (row_kind is .Some(DisplayRowKind.Entry)) { .Some(RowActionKind.PasteFile) }
     else { .None }
 }
 
@@ -69,11 +70,20 @@ priv fn app_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowAc
                     DisplayRowKind.SshHost => .Some(if shift { RowActionKind.CopyName } else { RowActionKind.CopyResult })
                     DisplayRowKind.Quicklink | DisplayRowKind.Bookmark | DisplayRowKind.Pane => act_when(shift, RowActionKind.CopyUrl)
                     DisplayRowKind.Process => act_when(shift, RowActionKind.CopyPid)
-                    DisplayRowKind.Stock => if st.rows[st.selected].copy_text.len() == 0 { .None } else { .Some(RowActionKind.CopyResult) }
+                    DisplayRowKind.Stock | DisplayRowKind.Dictionary => if st.rows[st.selected].copy_text.len() == 0 { .None } else { .Some(RowActionKind.CopyResult) }
                     DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Color
-                        | DisplayRowKind.DateTime | DisplayRowKind.Dictionary | DisplayRowKind.Timer | DisplayRowKind.KeepAwake
+                        | DisplayRowKind.DateTime | DisplayRowKind.Timer | DisplayRowKind.KeepAwake
                         | DisplayRowKind.BrowserTab | DisplayRowKind.Clipboard | DisplayRowKind.Transform
-                        | DisplayRowKind.CalendarCreate | DisplayRowKind.PluginInline => .Some(RowActionKind.CopyResult)
+                        | DisplayRowKind.CalendarCreate => .Some(RowActionKind.CopyResult)
+                    DisplayRowKind.PluginInline => {
+                        let row = st.rows[st.selected]
+                        let mods = KeyMods { cmd: true, shift }
+                        if plugin_inline_shortcut_action(st.live.plugin_root, row.plugin_uri, row.plugin_item_id, 'c', mods) is .Some {
+                            .None
+                        } else {
+                            .Some(RowActionKind.CopyResult)
+                        }
+                    }
                     DisplayRowKind.Note => act_when(!shift, RowActionKind.CopyResult)
                     DisplayRowKind.Command => act_when(shift, RowActionKind.CopyResult)
                     DisplayRowKind.Snippet => .Some(RowActionKind.CopySnippet)
@@ -123,34 +133,18 @@ priv fn app_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowAc
     }
 }
 
-priv fn actions_cmd_letter(key: u32) -> str {
-    match key {
-        'n' => "⌘N"
-        'e' => "⌘E"
-        'd' => "⌘D"
-        'g' => "⌘G"
-        's' => "⌘S"
-        'j' => "⌘J"
-        'r' => "⌘R"
-        'l' => "⌘L"
-        'm' => "⌘M"
-        'o' => "⌘O"
-        'p' => "⌘P"
-        'h' => "⌘H"
-        'w' => "⌘W"
-        't' => "⌘T"
-        '0' => "⌘0"
-        '1' => "⌘1"
-        '2' => "⌘2"
-        '3' => "⌘3"
-        '4' => "⌘4"
-        '5' => "⌘5"
-        '6' => "⌘6"
-        '7' => "⌘7"
-        '8' => "⌘8"
-        '9' => "⌘9"
-        _ => ""
+/// Shortcut label printed on an Actions menu row for a chord or Tab, or `""` when the key is
+/// handled elsewhere (navigation, editing, Return, Backspace, Escape, or plain text).
+priv fn actions_shortcut_label(key: u32, mods: KeyMods) -> str {
+    if key == KEY_TAB && !mods.cmd && !mods.alt && !mods.ctrl {
+        return if mods.shift { "⇧⇥" } else { "⇥" }
     }
+    if !mods.cmd || mods.alt || mods.ctrl { return "" }
+    let upper: u32 = if key >= 'a' && key <= 'z' { key - ('a' - 'A') }
+        else if (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') { key }
+        else { return "" }
+    let ch = std.text.from_scalar(upper)
+    if mods.shift { "⌘⇧$ch" } else { "⌘$ch" }
 }
 
 priv fn actions_close_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
@@ -161,7 +155,7 @@ priv fn actions_close_dispatch(mut st: LauncherState, mut vs: LauncherViewState,
 
 priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, is_repeat: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let win = st.platform.is_windows()
-    let cmd_letter = actions_cmd_letter(key)
+    let shortcut = actions_shortcut_label(key, mods)
     let sel_kind: Option<DisplayRowKind> = if st.mode is ViewMode.Root && (st.live.strip_sel is .None) && st.selected < root_visible_count(st) { .Some(st.rows[st.selected].kind) } else { .None }
     if key == KEY_ESCAPE {
         if st.overlay.actions.query.len() > 0 {
@@ -170,11 +164,9 @@ priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState,
             ActionsMenuState.close(mut st.overlay.actions)
             st.dirty = true
         }
-    } else if mods.only_cmd() && key == 'a' {
-        if st.overlay.actions.query.len() > 0 {
-            st.overlay.actions.query_sel_all = true
-            st.dirty = true
-        }
+    } else if mods.only_cmd() && key == 'a' && st.overlay.actions.query.len() > 0 {
+        st.overlay.actions.query_sel_all = true
+        st.dirty = true
     } else if mods.only_cmd() && key == 'v' && !st.demo {
         let pasted = host_read_paste_line(host)
         if pasted.len() > 0 {
@@ -183,8 +175,8 @@ priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState,
             app_set_actions_query(mut st, host, nq)
         }
     } else if mods.only_cmd() && key == 'c' && st.overlay.actions.query_sel_all && st.overlay.actions.query.len() > 0 {
-        host_write_clipboard(host, st.overlay.actions.query)
-        app_set_toast(mut st, "Copied query", now_ns)
+        let q = st.overlay.actions.query.clone()
+        app_copy_to_clipboard(mut st, host, q, "Copied query", now_ns)
     } else if mods.cmd && !mods.alt && !mods.ctrl && key == 'c' && app_copy_shortcut_action(st, mods.shift) is .Some(copy_act) {
         actions_close_dispatch(mut st, mut vs, host, copy_act, 0, now_ns)
     } else if !(win && mods.ctrl) && !st.overlay.paste_deck.open && (!(st.mode is ViewMode.Root) || (sel_kind is .Some)) && root_chord_action(key, mods, st.mode, sel_kind) is .Some(chord_act) {
@@ -204,12 +196,14 @@ priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState,
         if !is_repeat { actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns) }
     } else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && (key == KEY_UP || key == KEY_DOWN) && actions_find_shortcut(st.overlay.actions, if key == KEY_UP { "⌘⇧↑" } else { "⌘⇧↓" }) is .Some(act) {
         actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
-    } else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && key == 't' && actions_find_shortcut(st.overlay.actions, "⌘⇧T") is .Some(act) {
+    } else if !mods.shift && !mods.alt && !mods.ctrl && (key == KEY_LEFT || key == KEY_RIGHT) && actions_find_shortcut(st.overlay.actions, if mods.cmd { if key == KEY_LEFT { "⌘←" } else { "⌘→" } } else if key == KEY_LEFT { "←" } else { "→" }) is .Some(act) {
         actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
-    } else if mods.only_cmd() && cmd_letter.len() > 0 {
-        if actions_find_shortcut(st.overlay.actions, cmd_letter) is .Some(act) {
+    } else if shortcut.len() > 0 {
+        if actions_find_shortcut(st.overlay.actions, shortcut) is .Some(act) {
             actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
         }
+    } else if (st.mode is ViewMode.Plugin || sel_kind is .Some(DisplayRowKind.PluginInline)) && !(win && mods.ctrl) && !is_repeat && key != KEY_BACKSPACE && plugin_format_chord(key, mods).len() > 0 && actions_find_shortcut(st.overlay.actions, plugin_format_chord(key, mods)) is .Some(act) {
+        actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
     } else if key == KEY_BACKSPACE && st.overlay.actions.query.len() > 0 {
         let nq = if st.overlay.actions.query_sel_all || (mods.cmd && !win) { "" }
             else if (mods.cmd && win) || mods.alt || (mods.ctrl && !win) {
@@ -221,7 +215,7 @@ priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState,
     } else if NavStep.for_key_on(key, mods, st.platform) is .Some(step) {
         ActionsMenuState.nav(mut st.overlay.actions, step)
         st.dirty = true
-    } else if key == KEY_RETURN {
+    } else if key == KEY_RETURN && !is_repeat {
         if mods.cmd || mods.shift || mods.alt || mods.ctrl {
             let chord_want = if mods.only_cmd() { "⌘↵" }
                 else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl { "⌘⇧↵" }

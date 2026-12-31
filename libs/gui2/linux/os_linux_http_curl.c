@@ -137,6 +137,8 @@ SbHttpHopResult sb_http_run_hop(SbHttpJob *j, const char *resolve_arg, uint64_t 
             argv[ac++] = (char *)resolve_arg;
         }
     }
+    // Strip proxy CONNECT response blocks (any 2xx reason phrase, e.g. "200 OK").
+    argv[ac++] = (char *)"--suppress-connect-headers";
     if (is_head) {
         argv[ac++] = (char *)"--head";
     } else {

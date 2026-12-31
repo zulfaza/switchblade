@@ -136,7 +136,6 @@ priv fn normalize_include_folder_on(raw: str, platform: Platform) -> Option<str>
 
 /// Platform-aware path equality: Unicode simple case folding on macOS/Windows, exact on Linux,
 /// and `\` treated as a separator only on Windows (matching `file_path_matches_excluded`).
-@budget(max_heap_allocs: 0)
 priv fn include_folders_equal(a: str, b: str, platform: Platform) -> bool {
     file_path_matches_excluded(a, b, platform) && file_path_matches_excluded(b, a, platform)
 }
@@ -199,6 +198,17 @@ priv fn include_rel_start(parent: str, child: str, platform: Platform) -> Option
     .Some(ci_pos)
 }
 
+/// Case-insensitive companion to `is_excluded_dir` for macOS and Windows, where a user-typed
+/// segment such as `pictures` refers to the skipped `Pictures` folder on disk.
+priv fn include_seg_excluded_ci(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if is_excluded_dir(low) { return true }
+    low == "pods" || low == "music" || low == "caches" || low == "movies"
+        || low == "library" || low == "pictures" || low == "gpucache"
+        || low == "carthage" || low == "code cache" || low == "deriveddata"
+        || low == "applications"
+}
+
 /// True when walking `parent` already reaches `child` within `INDEX_MAX_DEPTH` without crossing a
 /// hidden, package, or hardcoded-excluded directory (such as `Pictures`, `.config`, or `AppData`).
 /// When `parent_is_home` is true on Windows, `scoop` at depth 1 is also treated as skipped.
@@ -220,6 +230,11 @@ priv fn include_root_covers(parent: str, child: str, platform: Platform, parent_
         if parent_is_home && std.text.eq_ignore_ascii_case(comps[0], "scoop") { return false }
         for c in comps {
             if is_excluded_dir_win(c) { return false }
+        }
+    }
+    if file_ignore_ci(platform) {
+        for c in comps {
+            if include_seg_excluded_ci(c) { return false }
         }
     }
     let depth = comps.len().to_u32()
@@ -262,7 +277,9 @@ priv fn effective_watch_roots(home: str, custom_roots: Vec<str>, include_folders
     let extras = resolve_include_folders(include_folders, base_home, platform)
     let uncovered: Vec<str> = []
     for ex in extras {
-        if base_home.len() == 0 || !include_root_covers(base_home, ex, platform, true) {
+        // On macOS, a folder spelled under home may cross a symlink (such as ~/Dropbox/Work) that
+        // neither the home walk nor FSEvents follows; keep it so the native watcher resolves it.
+        if platform.is_macos() || base_home.len() == 0 || !include_root_covers(base_home, ex, platform, true) {
             uncovered.push(ex.clone())
         }
     }
@@ -341,7 +358,7 @@ priv fn idx_prepare_include_root(mut idx: SearchIndex, dir: str, home: str, max_
             let joined = path_join_child(parent, name)
             if !idx.has_path(joined) {
                 let disp = format_dir_display(parent, home)
-                let dir_lower = std.text.lower(disp)
+                let dir_lower = idx_dir_lower(parent, disp)
                 let (dm, dbi) = ascii_masks(dir_lower)
                 let last_b: u8 = if dir_lower.len() > 0 { dir_lower.byte(dir_lower.len() - 1) } else { 0 }
                 let info = IndexDir { path: parent, lower: dir_lower, disp }

@@ -45,10 +45,88 @@ test "timers: punctuation after space-separated and attached units separates the
     assert timers_test_secs(bare_h) == 7200 && timers_test_label(bare_h) == "laundry"
     let bare_hm = timer_parse_bare_spec("1 hour, 30 minutes tea")
     assert timers_test_secs(bare_hm) == 5400 && timers_test_label(bare_hm) == "tea"
-    // Comma without whitespace does not merge digits into a compound duration.
-    let comma_num = timer_parse_query("timer 1,5")
-    assert timers_test_secs(comma_num) == 60
+    // Comma without whitespace after a unit does not merge into a compound duration.
+    let comma_unit = timer_parse_query("timer 1h,30m")
+    assert timers_test_secs(comma_unit) == 3600 && timers_test_label(comma_unit) == "30m"
     // Incomplete or invalid clocks still fail instead of reading as bare minutes.
     assert timer_parse_query("timer 5:") is .None
     assert timer_parse_query("timer 1:99") is .None
+}
+
+test "timers: labels starting with a number stay in the label and round-trip through copy_text" {
+    let cases: Vec<(str, i64, str)> = [
+        ("timer 10m 2 eggs", 600, "2 eggs"),
+        ("timer 10m, 2 eggs", 600, "2 eggs"),
+        ("timer 25m 5 whys", 1500, "5 whys"),
+        ("timer 5m 100 pushups", 300, "100 pushups"),
+        ("timer 5m - 2 eggs", 300, "2 eggs"),
+        ("timer 5m 2 eggs", 300, "2 eggs"),
+        ("timer 30m 2nd wash", 1800, "2nd wash"),
+        ("timer 30s 2 eggs", 30, "2 eggs"),
+        ("timer 1:30 2 eggs", 90, "2 eggs"),
+        ("timer 10 2 eggs", 600, "2 eggs"),
+        ("timer 1h 30m 2 eggs", 5400, "2 eggs"),
+        ("timer 1h, 2 eggs", 3600, "2 eggs"),
+        ("timer 1h 100 pushups", 3600, "100 pushups"),
+        ("timer 2 hours: 30 pushups", 7200, "30 pushups"),
+        ("timer 5m - 2m sprint", 300, "2m sprint"),
+        ("timer 1h 30", 5400, ""),
+        ("timer 1h30", 5400, ""),
+        ("timer 1h 30 pasta", 5400, "pasta"),
+    ]
+    for (query, want_secs, want_label) in cases {
+        let got = timer_parse_query(query)
+        assert timers_test_secs(got) == want_secs && timers_test_label(got) == want_label
+        if got is .Some(spec) {
+            let row = timer_build_root_row(spec)
+            let again = timer_parse_query(row.copy_text)
+            assert timers_test_secs(again) == want_secs && timers_test_label(again) == want_label
+        } else {
+            assert false
+        }
+    }
+    let row_eggs = timer_build_root_row(TimerSpec { secs: 300, label: "2 eggs" })
+    assert row_eggs.copy_text == "timer 5m 2 eggs"
+    let row_hr = timer_build_root_row(TimerSpec { secs: 7200, label: "30 pushups" })
+    assert row_hr.copy_text == "timer 2h - 30 pushups"
+    let bare = timer_parse_bare_spec("10m 2 eggs")
+    assert timers_test_secs(bare) == 600 && timers_test_label(bare) == "2 eggs"
+}
+
+test "timers: calendar-scale units are rejected instead of falling back to minutes" {
+    for bad in ["timer 2 days laundry", "timer 1 day", "timer 2 weeks", "timer 3 months", "timer 1 year", "timer 1.5 weeks"] {
+        assert timer_parse_query(bad) is .None
+    }
+    assert timer_parse_bare_spec("2 days laundry") is .None
+    // Hyphenated or unrelated words starting with a unit still read as labels.
+    let trip = timer_parse_query("timer 5 day-trip")
+    assert timers_test_secs(trip) == 300 && timers_test_label(trip) == "day-trip"
+}
+
+test "timers: decimal comma parses like decimal dot" {
+    let cases: Vec<(str, i64, str)> = [
+        ("timer 1,5h", 5400, ""),
+        ("timer 2,5 min", 150, ""),
+        ("timer 0,5h", 1800, ""),
+        ("timer 1,5", 90, ""),
+        ("timer 1,5, tea", 90, "tea"),
+        ("timer 1,5 hours, roast", 5400, "roast"),
+        ("timer 10, eggs", 600, "eggs"),
+        ("timer 10,eggs", 600, "eggs"),
+        ("timer 1 hour, 30 minutes", 5400, ""),
+    ]
+    for (query, want_secs, want_label) in cases {
+        let got = timer_parse_query(query)
+        assert timers_test_secs(got) == want_secs && timers_test_label(got) == want_label
+    }
+    let now: i64 = 1795608000
+    let rem = timer_parse_entry_query("remind me in 1,5 hours to stretch", now, 0)
+    if rem is .Some(e) {
+        assert e.ends_s - now == 5400 && e.label == "stretch"
+    } else {
+        assert false
+    }
+    for bad in ["timer 1,5,2h", "timer 1,5.2h", "timer 1.5,2h", "timer 1,5 weeks"] {
+        assert timer_parse_query(bad) is .None
+    }
 }

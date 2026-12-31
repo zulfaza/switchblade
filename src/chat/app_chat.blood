@@ -54,8 +54,16 @@ priv fn app_adopt_oc_session(
         }
     }
     ChatState.adopt(mut st.chat, sid, title, dir_name)
+    st.chat.last_activity_ns = now_ns
     st.chat.adopted_status = OcStatus.from_code(status_code)
-    st.chat.pending_perm_id = oc_sessions_perm_id_for(st.live.oc_sessions, sid)
+    if oc_sessions_find(st.live.oc_sessions, sid) is .Some(cached) {
+        if oc_perm_id_is_valid(cached.perm_id) {
+            st.chat.pending_perm_id = cached.perm_id
+            st.chat.pending_perm_action = cached.perm_action
+        }
+        st.chat.queued_perms = cached.queued_perms
+        if cached.model.len() > 0 { st.chat.model = .Some(cached.model) }
+    }
     app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
 }
 
@@ -273,9 +281,14 @@ priv fn app_chat_title_from(turns: Vec<ChatTurn>) -> str {
 
 priv fn app_chat_reset_state(st: LauncherState, gen: u64) -> ChatState {
     let next = ChatState.new(gen)
+    next.gen_read_failed = st.chat.gen_read_failed
     next.server = st.chat.server.clone()
     next.configured_model = st.overrides.ai_model.clone()
     next
+}
+
+priv fn app_save_chat_gen(st: LauncherState, gen: u64) needs { Store } {
+    if !st.chat.gen_read_failed { save_chat_gen(st.home, gen) }
 }
 
 priv fn app_chat_dispatch_ask(mut st: LauncherState, host: HostHandle, sid: str, prompt: str, files: Vec<ChatAttachment>) needs { Http } {
@@ -317,7 +330,7 @@ priv fn app_chat_submit(mut st: LauncherState, host: HostHandle, prompt: str, no
             let _ = oc_sessions_set_status(mut st.live.oc_sessions, sid, OcStatus.Busy)
         } else if st.is_live() && first_quick_turn {
             // Reserve the next slot on disk before creating this one so a restart never reuses it.
-            save_chat_gen(st.home, st.chat.gen + 1)
+            app_save_chat_gen(st, st.chat.gen + 1)
         }
         let files = ChatState.last_turn_attachments(st.chat)
         app_chat_dispatch_ask(mut st, host, sid, sent, files)
@@ -343,7 +356,8 @@ priv fn app_chat_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) nee
     if ChatState.retry_last_turn(mut st.chat, now_ns) is .Some(prompt) {
         ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
         let sid = ChatState.session_id(st.chat)
-        if AiRunState.retry_prompt(st.live.ai, sid, st.chat.turns.len()) is .Some(full) {
+        let retry_key = if st.chat.run_sid.len() > 0 { st.chat.run_sid.clone() } else { sid.clone() }
+        if AiRunState.retry_prompt(st.live.ai, retry_key, st.chat.turns.len()) is .Some(full) {
             app_ai_retry(mut st, host, sid, full)
         } else {
             let files = ChatState.last_turn_attachments(st.chat)
@@ -384,8 +398,7 @@ priv fn app_chat_copy_or_attach(mut st: LauncherState, host: HostHandle, now_ns:
     } else {
         let txt: str = ChatState.last_assistant_text(st.chat)
         if txt.len() > 0 {
-            host_write_clipboard(host, txt)
-            app_set_toast(mut st, "Copied answer", now_ns)
+            app_copy_to_clipboard(mut st, host, txt, "Copied answer", now_ns)
         } else {
             app_refuse(mut st, "No answer to copy", now_ns)
         }
@@ -395,9 +408,10 @@ priv fn app_chat_copy_or_attach(mut st: LauncherState, host: HostHandle, now_ns:
 priv fn app_chat_finish_graduate(mut st: LauncherState, host: HostHandle, sid: str, title: str, dir_base: str) needs { AppServices, std.sys.Clock } {
     let upd_ms = chat_next_graduated_ms(st.live.oc_sessions)
     let _ = oc_sessions_upsert_graduated(mut st.live.oc_sessions, sid, title, dir_base, upd_ms)
-    if ChatState.session_id(st.chat) == sid {
+    let cur_sid = ChatState.session_id(st.chat)
+    if cur_sid == sid || occ_resolve_sid(st.live.http.oc, cur_sid) == sid {
         let next_gen: u64 = st.chat.gen + 1
-        save_chat_gen(st.home, next_gen)
+        app_save_chat_gen(st, next_gen)
         st.chat = app_chat_reset_state(st, next_gen)
         app_set_query_plain(mut st, "")
         st.input.query_w = 0.0
@@ -495,7 +509,27 @@ priv fn app_chat_setup_action(mut st: LauncherState, mut vs: LauncherViewState, 
     }
 }
 
+/// Apply a confirmed permission reply locally and show the outcome toast.
+priv fn app_finish_oc_permission(
+    mut st: LauncherState,
+    sid: str,
+    req_id: str,
+    label: str,
+    approve: bool,
+    now_ns: u64,
+) {
+    let _ = oc_sessions_resolve_permission(mut st.live.oc_sessions, sid, req_id)
+    if ChatState.session_id(st.chat) == sid {
+        ChatState.resolve_permission(mut st.chat, req_id, approve, now_ns)
+    }
+    let verb = if approve { "Approved" } else { "Denied" }
+    let msg = if label.len() > 0 { "$verb · $label" } else { "$verb permission" }
+    app_set_toast(mut st, msg, now_ns)
+    st.dirty = true
+}
+
 /// Reply (`once` on approve, `reject` on deny) to a pending OpenCode tool permission request.
+/// Live runs wait for the server's 2xx (`OcEvent.PermReplied`) before clearing the prompt or toasting success.
 priv fn app_reply_oc_permission(
     mut st: LauncherState,
     host: HostHandle,
@@ -513,16 +547,46 @@ priv fn app_reply_oc_permission(
     } else {
         ""
     }
-    let decision = if approve { "once" } else { "reject" }
-    let _ = app_oc_reply_permission(mut st, host, sid, req_id, decision)
-    let _ = oc_sessions_set_status(mut st.live.oc_sessions, sid, OcStatus.Busy)
-    if ChatState.session_id(st.chat) == sid {
-        ChatState.resolve_permission(mut st.chat, approve, now_ns)
+    if !st.is_live() {
+        app_finish_oc_permission(mut st, sid, req_id, label, approve, now_ns)
+        return ()
     }
-    let verb = if approve { "Approved" } else { "Denied" }
-    let msg = if label.len() > 0 { "$verb · $label" } else { "$verb permission" }
-    app_set_toast(mut st, msg, now_ns)
+    let decision = if approve { "once" } else { "reject" }
+    let req = OcPermReply { sid: sid.clone(), req_id, decision, label: label.clone() }
+    if !app_oc_reply_permission(mut st, host, req) {
+        app_set_toast(mut st, "Couldn't reply to permission: OpenCode request failed", now_ns)
+    }
+}
+
+/// Apply a confirmed session interrupt locally and show the outcome toast.
+priv fn app_finish_oc_interrupt(mut st: LauncherState, sid: str, label: str, now_ns: u64) {
+    if ChatState.session_id(st.chat) == sid {
+        ChatState.interrupt(mut st.chat, now_ns)
+        if ChatState.is_adopted(st.chat) { st.chat.adopted_status = OcStatus.Idle }
+    }
+    let _ = oc_sessions_set_status(mut st.live.oc_sessions, sid, OcStatus.Idle)
+    let target = if label.len() > 0 { label.clone() } else { "session" }
+    app_set_toast(mut st, "Interrupted $target", now_ns)
     st.dirty = true
+}
+
+/// Interrupt an OpenCode session on explicit user action, waiting for the server in live runs.
+priv fn app_interrupt_oc_session(mut st: LauncherState, host: HostHandle, sid: str, label: str, now_ns: u64) needs { Http } {
+    if sid.len() == 0 { return () }
+    if !st.is_live() {
+        app_finish_oc_interrupt(mut st, sid, label, now_ns)
+        return ()
+    }
+    let sent = if host.raw == 0 {
+        false
+    } else {
+        let env = app_oc_env_for(st)
+        let effs = oc_net_interrupt_session(mut st.live.http.oc, sid, label, env)
+        effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
+    }
+    if !sent {
+        app_set_toast(mut st, "Couldn't interrupt session: OpenCode request failed", now_ns)
+    }
 }
 
 priv fn app_chat_new_thread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
@@ -536,7 +600,7 @@ priv fn app_chat_new_thread(mut st: LauncherState, host: HostHandle, now_ns: u64
             app_oc_delete(mut st, host, old_sid)
             if st.chat.run_sid.len() == 0 {
                 gen = gen + 1
-                save_chat_gen(st.home, gen)
+                app_save_chat_gen(st, gen)
             }
         }
     }
@@ -561,10 +625,20 @@ priv fn app_chat_is_empty(st: LauncherState) -> bool {
         && !ChatState.is_adopted(st.chat)
 }
 
+/// True when the Chat composer holds unsent text or attachments.
+priv fn app_chat_has_draft(st: LauncherState) -> bool {
+    (st.mode is ViewMode.Chat && st.query.len() > 0) || st.chat.attachments.len() > 0
+}
+
 priv fn app_chat_check_idle_reset(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     let visibly_open: bool = st.visible && (st.mode is ViewMode.Chat)
+    let idle_since: u64 = if app_chat_has_draft(st) && st.panel.last_hidden_ns > st.chat.last_activity_ns {
+        st.panel.last_hidden_ns
+    } else {
+        st.chat.last_activity_ns
+    }
     if (st.chat.session_created || app_ai_result_open(st)) && !ChatState.is_live(st.chat) && !visibly_open && st.chat.last_activity_ns > 0
-        && now_ns > st.chat.last_activity_ns + CHAT_IDLE_RESET_NS {
+        && now_ns > idle_since && now_ns - idle_since > CHAT_IDLE_RESET_NS {
         if app_ai_result_open(st) {
             app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
             if st.mode is ViewMode.Chat { st.panel.reset_to_root_on_show = true }
@@ -576,7 +650,7 @@ priv fn app_chat_check_idle_reset(mut st: LauncherState, host: HostHandle, now_n
             app_oc_delete(mut st, host, old_sid)
             if st.chat.run_sid.len() == 0 {
                 gen = gen + 1
-                save_chat_gen(st.home, gen)
+                app_save_chat_gen(st, gen)
             }
         }
         let ctx = st.chat.ctx.clone()
@@ -595,6 +669,8 @@ priv fn app_exec_chat_action(mut st: LauncherState, host: HostHandle, act_kind: 
         RowActionKind.ChatCopyAnswer => app_chat_copy_or_attach(mut st, host, now_ns)
         RowActionKind.ChatOpenInOpenCode | RowActionKind.OcOpenInOpenCode => app_chat_graduate(mut st, host)
         RowActionKind.ChatSwitchModel => app_chat_picker_open(mut st)
+        RowActionKind.ChatAttachScreenRegion => app_chat_start_screen_capture(mut st, host, ChatCaptureKind.Region, now_ns)
+        RowActionKind.ChatAttachActiveWindow => app_chat_start_screen_capture(mut st, host, ChatCaptureKind.Window, now_ns)
         RowActionKind.ChatClearAttachments => {
             let n = ChatState.clear_attachments(mut st.chat)
             if n > 0 {
@@ -611,16 +687,11 @@ priv fn app_exec_chat_action(mut st: LauncherState, host: HostHandle, act_kind: 
         }
         RowActionKind.OcInterruptSession => {
             let sid = ChatState.session_id(st.chat)
-            app_oc_interrupt(mut st, host, sid)
-            ChatState.interrupt(mut st.chat, now_ns)
-            st.chat.adopted_status = OcStatus.Idle
-            let _ = oc_sessions_set_status(mut st.live.oc_sessions, sid, OcStatus.Idle)
-            app_set_toast(mut st, "Interrupted session", now_ns)
+            app_interrupt_oc_session(mut st, host, sid, "session", now_ns)
         }
         RowActionKind.OcCopySessionId => {
             let sid = ChatState.session_id(st.chat)
-            host_write_clipboard(host, sid)
-            app_set_toast(mut st, "Copied $sid", now_ns)
+            app_copy_to_clipboard(mut st, host, sid, "Copied $sid", now_ns)
         }
         _ => ()
     }

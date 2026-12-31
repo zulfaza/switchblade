@@ -28,11 +28,15 @@ priv fn host_update_remove_dir(path: str) needs { Updater } {
 /// Stable 0..99 rollout bucket per install, persisted under `~/.local/share/switchblade/rollout-seed`.
 priv fn load_or_init_rollout_bucket(home: str, now_ns: u64) -> u64 needs { Store, std.sys.Fs } {
     if home.len() == 0 { return (now_ns / 1000) % 100 }
-    let raw = std.text.trim(std.sys.Fs.read_text(host_data_path(home, "rollout-seed")) ?? "")
+    let bucket = (now_ns ^ (now_ns >> 17) ^ 0x9e37_79b9) % 100
+    let raw = match host_read_data(home, "rollout-seed") {
+        ConfigRead.Text { text } => std.text.trim(text)
+        ConfigRead.Missing => ""
+        ConfigRead.Failed => return bucket
+    }
     let parsed: Option<u64> = try std.num.parse_u64(raw)
     if parsed is .Some(v) { return v % 100 }
-    let bucket = (now_ns ^ (now_ns >> 17) ^ 0x9e37_79b9) % 100
-    host_write_private_data(home, "rollout-seed", "$bucket\n")
+    let _ = host_write_private_data(home, "rollout-seed", "$bucket\n")
     bucket
 }
 
@@ -127,7 +131,7 @@ priv fn app_update_drain(mut st: LauncherState, mut vs: LauncherViewState, host:
 
 priv fn app_check_updates(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Updater, std.sys.Clock } {
     if !st.rt.updater.enabled {
-        app_refuse(mut st, UPDATE_OFF_MESSAGE, now_ns)
+        app_refuse(mut st, st.rt.updater.off_message(), now_ns)
         return ()
     }
     if st.rt.updater.status.installable() is .Some {
@@ -135,7 +139,7 @@ priv fn app_check_updates(mut st: LauncherState, host: HostHandle, now_ns: u64) 
         return ()
     }
     if st.rt.updater.status.is_busy() {
-        app_set_toast(mut st, st.rt.updater.status.summary(), now_ns)
+        app_set_toast(mut st, st.rt.updater.summary(), now_ns)
         app_mark_started(mut st)
         return ()
     }
@@ -149,7 +153,7 @@ priv fn app_check_updates(mut st: LauncherState, host: HostHandle, now_ns: u64) 
 
 priv fn app_install_update(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Updater, std.sys.Clock } {
     if !st.rt.updater.enabled {
-        app_refuse(mut st, UPDATE_OFF_MESSAGE, now_ns)
+        app_refuse(mut st, st.rt.updater.off_message(), now_ns)
         return ()
     }
     match st.rt.updater.status.installable() {
@@ -167,10 +171,13 @@ priv fn app_install_update(mut st: LauncherState, host: HostHandle, now_ns: u64)
 }
 
 priv fn app_toggle_auto_updates(mut st: LauncherState, now_ns: u64) needs { Store } {
+    if !st.rt.updater.enabled && st.rt.updater.off_reason.len() > 0 {
+        app_refuse(mut st, st.rt.updater.off_message(), now_ns)
+        return ()
+    }
     st.overrides.auto_updates = !st.overrides.auto_updates
     st.overrides.auto_updates_set = true
     st.rt.updater.automatic = st.overrides.auto_updates
     app_sync_update_cmds(mut st)
-    save_override_store(st.home, st.overrides)
-    app_set_toast(mut st, if st.overrides.auto_updates { "Automatic updates on" } else { "Automatic updates off" }, now_ns)
+    app_save_overrides_toast(mut st, if st.overrides.auto_updates { "Automatic updates on" } else { "Automatic updates off" }, now_ns)
 }

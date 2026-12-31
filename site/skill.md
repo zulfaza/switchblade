@@ -5,7 +5,7 @@ description: "Control the Switchblade launcher from the CLI or MCP: search and r
 
 # Switchblade
 
-Switchblade is a native launcher for macOS, Windows, and Linux with a built-in local control CLI (`switchblade ctl`) and stdio MCP server (`switchblade mcp`).
+Switchblade is a native launcher for macOS, Windows, and Linux with a built-in local control CLI (`switchblade <command>`) and stdio MCP server (`switchblade mcp`).
 
 On macOS, the binary lives at `/Applications/Switchblade.app/Contents/MacOS/switchblade` unless linked onto `PATH`. On Linux and Windows, invoke `switchblade` (or `switchblade.exe`).
 
@@ -20,24 +20,24 @@ switchblade --doctor            # Linux: platform, icon, and catalog diagnostics
 
 On Linux, the built-in Summon Hotkey defaults to `Alt+Space` using X11 or the Wayland `GlobalShortcuts` portal. On Wayland compositors without that portal, bind a compositor shortcut to `switchblade --toggle`.
 
-## Control CLI (`switchblade ctl`)
+## Control CLI
 
-Every subcommand works with or without `ctl`, and `switchblade <command> --help` explains it. The commands in this section print one JSON line. The commands in [Features](#features) print short text, or the same JSON with `--json`: `{"ok":true,"data":...}` (exit `0`) or `{"ok":false,"error":"..."}` (exit `1`). Invalid CLI arguments exit `2`.
+Every subcommand runs directly as `switchblade <command>`, and `switchblade <command> --help` explains it. The commands in this section print one JSON line. The commands in [Features](#features) print short text, or the same JSON with `--json`: `{"ok":true,"data":...}` (exit `0`) or `{"ok":false,"error":"..."}` (exit `1`). Invalid CLI arguments exit `2`. `switchblade ctl <command>` remains accepted as an alias; `ctl` is only required for raw JSON requests (`switchblade ctl '{...}'`) and full control CLI help (`switchblade ctl --help`).
 
 Pass `--socket PATH` before the subcommand (or set `SWITCHBLADE_CONTROL_SOCK`) to target a specific instance. Without `--socket`, `status`, `search` (commands, quicklinks, snippets, inline answers), `commands`, `config`, `quicklinks`, `snippets`, `import`, `ai-model`, `opencode-url`, `opencode-password`, and `active-tab` fall back to offline execution when Switchblade is not running.
 
 ### Read state
 
 ```sh
-switchblade ctl status                  # version, running, visible, mode, summon_hotkey, summon_hotkey_bound, counts
-switchblade ctl search "safari"         # ranked Root results as JSON (does not act)
-switchblade ctl commands                # view, built-in command, and Settings tab IDs
-switchblade ctl inspect [--mode MODE]   # semantic UI tree, rects, and layout audit
-switchblade ctl screenshot out.png      # offscreen 1500x920 PNG (no focus theft)
-switchblade ctl logs --limit 50         # recent in-memory diagnostic logs (--clear to reset)
-switchblade ctl active-tab              # active macOS browser tab URL, title, and browser
-switchblade ctl quicklinks list
-switchblade ctl snippets list           # live requires --allow-private or --demo
+switchblade status                      # version, running, visible, mode, summon_hotkey, summon_hotkey_bound, counts
+switchblade search "safari"             # ranked Root results as JSON (does not act)
+switchblade commands                    # view, built-in command, and Settings tab IDs
+switchblade inspect [--mode MODE]       # semantic UI tree, rects, and layout audit
+switchblade screenshot out.png          # offscreen 1500x920 PNG (no focus theft)
+switchblade logs --limit 50             # recent in-memory diagnostic logs (--clear to reset)
+switchblade active-tab                  # active macOS browser tab URL, title, and browser
+switchblade quicklinks list
+switchblade snippets list               # live requires --allow-private or --demo
 ```
 
 ### Drive the launcher
@@ -45,23 +45,23 @@ switchblade ctl snippets list           # live requires --allow-private or --dem
 `mode`, `run`, and `toast` are silent when the panel is hidden; pass `--reveal` to show it. `run` matches exact `cmd:` and `ext:` keys (or falls back to the top search match).
 
 ```sh
-switchblade ctl show                    # also: hide, quit
-switchblade ctl mode clipboard --reveal # switch view (see `ctl commands` for names)
-switchblade ctl run "cmd:window_left_half"
-switchblade ctl open "switchblade://mode/settings?tab=hotkeys"
-switchblade ctl toast "Done" [--reveal]
-switchblade ctl '{"op":"status"}'       # raw JSON control request
+switchblade show                        # also: hide, quit
+switchblade mode clipboard --reveal     # switch view (see `switchblade commands` for names)
+switchblade run "cmd:window_left_half"
+switchblade open "switchblade://mode/settings?tab=hotkeys"
+switchblade toast "Done" [--reveal]
+switchblade ctl '{"op":"status"}'       # raw JSON control request (requires ctl)
 ```
 
 ### Quicklinks, snippets, and import
 
 ```sh
-switchblade ctl quicklinks add <keyword> <url> [--name N] [--symbol S] [--app A]
-switchblade ctl quicklinks remove <keyword> --confirm
-switchblade ctl quicklinks save-tab [--keyword K] [--name N]
-switchblade ctl snippets add <keyword> <name> <content>
-switchblade ctl snippets remove <keyword> --confirm
-switchblade ctl import <path> [--format FMT] [--dry-run]
+switchblade quicklinks add <keyword> <url> [--name N] [--symbol S] [--app A]
+switchblade quicklinks remove <keyword> --confirm
+switchblade quicklinks save-tab [--keyword K] [--name N]
+switchblade snippets add <keyword> <name> <content>
+switchblade snippets remove <keyword> --confirm
+switchblade import <path> [--format FMT] [--dry-run]
 ```
 
 Include `{query}` in a quicklink URL to make it searchable. `import` formats: `auto`, `raycast`, `alfred`, `espanso`, `csv`, `macos-plist`, `textexpander`, `json`.
@@ -103,11 +103,11 @@ An item is its key from `search`, or its exact title. `clipboard` is refused unt
 Applies immediately when running, or writes atomically under an advisory lock when offline. Never prints secrets.
 
 ```sh
-switchblade ctl config list [--json]
-switchblade ctl config get <key> [--json]
-switchblade ctl config set <key> <value>   # lists accept comma-separated text or a JSON array
-switchblade ctl config reset <key>
-switchblade ctl config reset --all
+switchblade config list [--json]
+switchblade config get <key> [--json]
+switchblade config set <key> <value>   # lists accept comma-separated text or a JSON array
+switchblade config reset <key>
+switchblade config reset --all
 ```
 
 Key settings (run `config list` for every key, type, default, allowed values, and platform):
@@ -118,18 +118,18 @@ Key settings (run `config list` for every key, type, default, allowed values, an
 - `cmd_tab_switcher`, `snippets.auto_expand`, `launch_at_login`, `menu_bar_icon`, `screen_share_private`, `meeting_notifications` (macOS, Windows); `dock_icon` (macOS).
 - `appearance`, `accent`, `ui_scale`, `default_panel`, `default_currency`, `window_gaps`, `auto_updates`, `glass.preset` (macOS, Windows), `glass.backdrop` (Windows), `app_icon`, `app_icon_thread` (macOS, Windows).
 - `search.files`, `search.clipboard`, `search.snippets`, `search.hide_row_types`, `search.inline_autocomplete`, `search.fallbacks`.
-- `clipboard.enabled`, `clipboard.enter_action`, `clipboard.link_previews`, `clipboard.retention`, `clipboard.max_items`, `clipboard.max_bytes`, `clipboard.ignore_secrets`, `clipboard.cli_access` (the CLI can only turn it off), `clipboard.ignored_apps`, `clipboard.ignored_patterns`.
+- `clipboard.enabled`, `clipboard.enter_action`, `clipboard.link_previews`, `clipboard.retention`, `clipboard.max_items`, `clipboard.max_bytes`, `clipboard.ignore_secrets`, `clipboard.cli_access` (the CLI can only turn it off), `clipboard.encrypt`, `clipboard.ignored_apps`, `clipboard.ignored_patterns`.
 - `extensions.disabled`, `opencode.url`, `opencode.ai_model`, `opencode.password_set` (read-only), `labs.expand_motion`.
-- `gif.provider` (`off` by default, `klipy`, `giphy`), `gif.klipy_key`, `gif.giphy_key`: online GIF search with your own API key. A read shows only `set` or `unset`.
+- `gif.provider`, `gif.klipy_key`, `gif.giphy_key`: online GIF search with your own API key. The provider is `off` (default), `klipy` or `giphy`. A read shows only `set` or `unset`.
 
 `config reset --all` resets all settings (including `summon_hotkey` to `auto`, `hotkey_toggle_visibility` to `false` and `gif.provider` to `off`) while preserving pins, aliases, custom per-item hotkeys, hidden items, `launch_at_login`, the stored OpenCode password, and the GIF API keys. Use `hotkeys`, `aliases`, `favorites` and `hidden` for those.
 
 Related OpenCode helpers:
 
 ```sh
-switchblade ctl ai-model [get | set provider/model[#variant] | reset]
-switchblade ctl opencode-url [get | set <url> | reset]
-switchblade ctl opencode-password [<password> | --clear]
+switchblade ai-model [get | set provider/model[#variant] | reset]
+switchblade opencode-url [get | set <url> | reset]
+switchblade opencode-password [<password> | --clear]
 ```
 
 ## MCP server (`switchblade mcp`)
@@ -175,8 +175,8 @@ Use `--demo` with `--headless-daemon` to inspect or test without opening a windo
 ```sh
 SOCK="/tmp/sb-$$.sock"
 switchblade --demo --headless-daemon --socket "$SOCK" &
-switchblade ctl --socket "$SOCK" status
-switchblade ctl --socket "$SOCK" inspect --mode timers
-switchblade ctl --socket "$SOCK" screenshot /tmp/sb.png
-switchblade ctl --socket "$SOCK" quit
+switchblade --socket "$SOCK" status
+switchblade --socket "$SOCK" inspect --mode timers
+switchblade --socket "$SOCK" screenshot /tmp/sb.png
+switchblade --socket "$SOCK" quit
 ```

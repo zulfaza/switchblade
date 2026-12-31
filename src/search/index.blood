@@ -45,6 +45,7 @@ pub struct SearchIndex {
     pub live: u64 = 0
     pub dead_text: u64 = 0
     pub free_slots: Vec<u32> = []
+    pub home_lower: str = ""
 }
 
 @budget(max_heap_allocs: 0)
@@ -138,7 +139,38 @@ priv fn ascii_masks(lower: str) -> (u64, u64) {
     (m, bi)
 }
 
-/// Lowercase and NFC-normalize a search key, copying plain lowercase ASCII unchanged.
+/// Apply Unicode simple case folding (CaseFolding.txt C+S, so Greek final `ς` matches `Σ`/`σ`),
+/// plus Turkish capital dotted `İ` (U+0130) and `i` + combining dot above (U+0307) to `i`.
+priv fn idx_fold_unicode(s: str) -> str {
+    let n = s.len()
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0
+    let prev_i = false
+    while i < n {
+        let b = s.byte(i)
+        if b < 128 {
+            let lo = ascii_lower_byte(b)
+            let _ = out.push_scalar(lo.to_u32())
+            prev_i = lo == 'i'
+            i = i + 1
+        } else {
+            let dec = std.text.decode_char_bounded(s, i, n)
+            if dec.c == 0x0130 {
+                let _ = out.push_scalar('i')
+                prev_i = true
+            } else if prev_i && dec.c == 0x0307 {
+                prev_i = false
+            } else {
+                let _ = out.push_scalar(std.text.fold_char(dec.c))
+                prev_i = false
+            }
+            i = i + (if dec.len > 0 { dec.len } else { 1 })
+        }
+    }
+    out.finish()
+}
+
+/// Case-fold and NFC-normalize a search key, copying plain lowercase ASCII unchanged.
 priv fn idx_lower(name: str) -> str {
     let has_upper = false
     let has_non_ascii = for i: u64 in 0..name.len() {
@@ -149,7 +181,7 @@ priv fn idx_lower(name: str) -> str {
     if !has_non_ascii {
         return if has_upper { std.text.ascii_lower_str(name) } else { name.clone() }
     }
-    if nfc_needs_work(name) { std.text.lower(unicode_nfc(name)) } else { std.text.lower(name) }
+    if nfc_needs_work(name) { idx_fold_unicode(unicode_nfc(name)) } else { idx_fold_unicode(name) }
 }
 
 priv fn extract_ext(name_lower: str) -> str {
@@ -235,6 +267,8 @@ priv fn idx_is_bundle(name_lower: str) -> bool {
         || name_lower.ends_with(".bundle")
         || name_lower.ends_with(".pkg")
         || name_lower.ends_with(".photoslibrary")
+        || name_lower.ends_with(".screenstudio")
+        || name_lower.ends_with(".mindnode")
 }
 
 @budget(max_heap_allocs: 0)
@@ -357,12 +391,32 @@ priv fn format_dir_display(dir_path: str, home: str) -> str {
     }
 }
 
+/// True when `dir_path` uses Windows path syntax (Windows host, drive prefix, or UNC prefix).
+/// Unlike `is_win_path_like`, ignores interior `\` so POSIX folders containing `\` stay untouched.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn idx_is_win_dir(dir_path: str) -> bool {
+    std.os.windows() || is_win_drive_prefix(dir_path) || is_win_unc_path(dir_path)
+}
+
+/// Fold a parent folder's display string into its search key, using `/` on Windows so `path_lower`
+/// and its bigram masks match both `\` and `/` queries consistently.
+priv fn idx_dir_lower(dir_path: str, dir_disp: str) -> str {
+    let low = idx_lower(dir_disp)
+    if idx_is_win_dir(dir_path) && low.contains("\\") { low.replace("\\", "/") } else { low }
+}
+
 /// Construct a FileEntry reusing pre-lowercased name and parent path strings.
 pub struct IndexDir { pub path: str, pub lower: str, pub disp: str }
 
 pub fn new_entry_prelowered(name: str, raw_lower: str, dir: IndexDir, is_dir: bool, depth: u32) -> FileEntry {
     let full_path = path_join_child(dir.path, name)
-    let path_lower = path_join_child(dir.lower, raw_lower)
+    let win_dir = idx_is_win_dir(dir.path)
+    let path_lower = if win_dir && dir.lower.contains("\\") {
+        path_join_child_on(dir.lower.replace("\\", "/"), raw_lower, false)
+    } else {
+        path_join_child_on(dir.lower, raw_lower, win_dir)
+    }
     let ext = if is_dir { "" } else { extract_ext(raw_lower) }
     let (kind, kind_label) = idx_classify(raw_lower, ext, is_dir)
     let is_app = kind is EntryKind.App
@@ -386,9 +440,8 @@ priv struct SlotMasks {
 @budget(max_heap_allocs: 0)
 priv fn idx_masks_for(entry: FileEntry, raw_lower: str, dir_mask: u64, dir_bigrams: u64, dir_last_b: u8) -> SlotMasks {
     let (raw_mask, raw_bi) = ascii_masks(raw_lower)
-    let win = std.os.windows()
-    let sep: u8 = if win && dir_last_b == '\\' { '\\' } else { '/' }
-    let join_bi = (if dir_last_b != 0 && !is_path_sep_on(dir_last_b, win) { bigram_bit(dir_last_b, sep) } else { 0 })
+    let sep: u8 = '/'
+    let join_bi = (if dir_last_b != 0 && dir_last_b != '/' { bigram_bit(dir_last_b, sep) } else { 0 })
         | (if raw_lower.len() > 0 { bigram_bit(sep, raw_lower.byte(0)) } else { 0 })
     let is_app = entry.kind is EntryKind.App
     let (nm_raw, nb) = if is_app { ascii_masks(entry.name_lower) } else { (raw_mask, raw_bi) }

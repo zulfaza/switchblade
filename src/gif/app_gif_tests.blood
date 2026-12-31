@@ -38,7 +38,7 @@ test "a flat GIF library loads, imports with unique names and never gets an inde
 }
 
 test "a repo-style GIF library reads gifs.tsv tags and appends a row for each import" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Store.Live } {
         let tmp = "${std.sys.temp_dir()}/sb-gif-repo-${std.sys.Process.pid()}"
         defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
         let home = resolve_store_home("/Users/demo", tmp)
@@ -164,7 +164,7 @@ test "both hosts give gif: steps a 10-minute budget instead of the 15 s default"
         let mac = std.sys.Fs.read_text("libs/switchblade_host/mac/ext_mac.m")?
         assert mac.contains("#define EXT_GIF_TIMEOUT_S   600.0\n") && mac.contains("[tag_str hasPrefix:@\"gif:\"] ? EXT_GIF_TIMEOUT_S")
         let linux = std.sys.Fs.read_text("libs/gui2/linux/os_linux_scripts.c")?
-        assert linux.contains(".timeout_ms = strncmp(j->tag, \"gif:\", 4) == 0 ? 600000 : 15000,")
+        assert linux.contains(".timeout_ms = strncmp(j->tag, \"gif:\", 4) == 0 ? 600000 : LINUX_SCRIPT_TIMEOUT_MS,")
     }
 }
 
@@ -343,9 +343,13 @@ test "Reload Library keeps the selected GIF in range after files are removed" {
         assert st.selected == 1
         assert st.live.gif.items[st.live.gif.hits[1]].path == "$lib/zeta.gif"
 
+        app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 150)
+        assert st.overlay.toast == "2 GIFs"
+
         std.sys.Fs.rename("$lib/alpha.gif", "$lib/alpha.bak")?
         app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 200)
         assert st.live.gif.hits.len() == 1 && st.selected == 0
+        assert st.overlay.toast == "1 GIF"
         assert build_gif_actions(st)[0].title == "Paste GIF"
         app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 300)
         assert st.overlay.toast == "Copied zeta"
@@ -353,12 +357,13 @@ test "Reload Library keeps the selected GIF in range after files are removed" {
         std.sys.Fs.rename("$lib/zeta.gif", "$lib/zeta.bak")?
         app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 400)
         assert st.live.gif.hits.len() == 0 && st.selected == 0
+        assert st.overlay.toast == "0 GIFs"
         assert build_gif_actions(st)[0].title == "Reload Library"
     }
 }
 
 test "GIF CLI accepts existing relative video paths and keeps bare panel queries as searches" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, Store.None } {
         let pid = std.sys.Process.pid()
         let bare = ".sb-gif-rel-$pid.mp4"
         let spaced = ".sb-gif rel $pid.mp4"
@@ -399,9 +404,15 @@ test "GIF caption files keep literal percent signs and finished encodes report t
         defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
         let home = resolve_store_home(tmp, "$tmp/sb")
         let .Some(req) = gif_parse_request("/m/clip.mp4 0-1 50% OFF") else { assert false; return () }
-        let (work, cap, _) = gif_prepare_work(home, Platform.Linux, req, 1)
+        let (work, cap, _) = gif_prepare_work(home, req, 1, "")
         assert work.len() > 0 && cap.len() > 0
         assert std.sys.Fs.read_text(cap)? == "50% OFF"
+        if !std.os.windows() {
+            let wm = std.sys.Fs.lstat(work)?
+            let cm = std.sys.Fs.lstat(cap)?
+            if wm.mode != 0 { assert (wm.mode & 511) == 448 }
+            if cm.mode != 0 { assert (cm.mode & 511) == 384 }
+        }
 
         // Write a minimal 160x90 GIF89a header as the finished encode output.
         let header: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 0xa0, 0x00, 0x5a, 0x00, 0x00, 0x00, 0x00, ';']
@@ -421,5 +432,37 @@ test "GIF caption files keep literal percent signs and finished encodes report t
         assert app_gif_result(mut st, host, ScriptRunResult { path: "gif:1", exit_code: 0, mode: ScriptMode.Silent, output: "" }, 10)
         assert st.overlay.toast.contains("160px · 15 fps · 256 colors")
         assert !st.overlay.toast.contains("480px")
+    }
+}
+
+test "GIF caption font selection keeps bold Latin, falls back to CJK, skips sbix and reports missing glyphs" {
+    provide { std.sys.Host, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-fonts-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        std.sys.Fs.make_dir_all(tmp)?
+        let latin = "$tmp/latin.ttf"
+        let cjk = "$tmp/cjk.ttc"
+        let emoji_bmp = "$tmp/emoji.ttc"
+        std.sys.Fs.write(latin, gif_test_make_font(gif_test_cmap_fmt4(0x2764), false, false, false))?
+        std.sys.Fs.write(cjk, gif_test_make_font(gif_test_cmap_fmt12([(0x0020, 0x007e), (0x3040, 0x30ff), (0x4e00, 0x9fff)]), true, true, false))?
+        std.sys.Fs.write(emoji_bmp, gif_test_make_font(gif_test_cmap_fmt12([(0x0020, 0x007e), (0x1f680, 0x1f680)]), true, false, true))?
+        let cands: Vec<str> = [latin.clone(), cjk.clone(), emoji_bmp.clone()]
+
+        assert gif_select_caption_font_from(cands, "") == ("", "")
+        assert gif_select_caption_font_from(cands, "ship it") == (latin.clone(), "")
+        assert gif_select_caption_font_from(cands, "hi ❤\u{fe0f}") == (latin.clone(), "")
+        assert gif_select_caption_font_from(cands, "今日はリリースの日です") == (cjk.clone(), "")
+        assert gif_select_caption_font_from(cands, "ship it 今天") == (cjk.clone(), "")
+
+        let (ef, ee) = gif_select_caption_font_from(cands, "ship it 🚀")
+        assert ef == "" && ee.contains("“🚀”")
+        // Reports the missing glyph from the closest matching font, not the Latin font's first CJK miss.
+        let (mf, me) = gif_select_caption_font_from(cands, "今日は 🚀")
+        assert mf == "" && me.contains("“🚀”")
+        // A bitmap-only candidate list still fails clearly instead of passing an empty font.
+        let (bf, be) = gif_select_caption_font_from([emoji_bmp.clone()], "🚀")
+        assert bf == "" && be.contains("“🚀”")
+        // When no candidate font exists on disk, let ffmpeg try its default font.
+        assert gif_select_caption_font_from(["$tmp/missing.ttf"], "今日は") == ("", "")
     }
 }

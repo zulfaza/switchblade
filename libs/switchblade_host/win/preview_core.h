@@ -208,4 +208,11 @@ static inline size_t sbp_utf8_trim_incomplete_tail(const uint8_t *buf, size_t le
     return have < need ? (i - 1u) : len;
 }
 
+// Returns true when WM_DPICHANGED should apply Windows's suggested bounds. Programmatic placement
+// already scales bounds for the target monitor's DPI, so it suppresses the suggested rect to avoid
+// double-scaling across monitors with different scaling.
+static inline bool sbp_should_apply_dpi_rect(bool suppress_suggested, bool has_rect) {
+    return !suppress_suggested && has_rect;
+}
+
 #endif

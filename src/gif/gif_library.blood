@@ -55,16 +55,92 @@ priv fn gif_config_parse(raw: str) -> GifConfig {
     cfg
 }
 
+priv const GIF_CONFIG_KEYS: [str; 5] = ["library", "max_kb", "provider", "klipy_key", "giphy_key"]
+
+priv fn gif_config_row_value(cfg: GifConfig, key: str) -> Option<str> {
+    match key {
+        "library" => if cfg.library.len() > 0 { .Some(gif_index_field(cfg.library)) } else { .None }
+        "max_kb" => if cfg.max_bytes != GIF_DEFAULT_MAX_BYTES { .Some("${cfg.max_bytes / 1024}") } else { .None }
+        "provider" => if !(cfg.provider is GifProvider.Off) { .Some(cfg.provider.slug()) } else { .None }
+        "klipy_key" => if cfg.klipy_key.len() > 0 && gif_api_key_valid(cfg.klipy_key) { .Some(cfg.klipy_key.clone()) } else { .None }
+        "giphy_key" => if cfg.giphy_key.len() > 0 && gif_api_key_valid(cfg.giphy_key) { .Some(cfg.giphy_key.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn gif_config_line_key(line: str) -> Option<str> {
+    if line.starts_with("#") { return .None }
+    let pair = (try std.text.split_once(line, "\t")).ok() ?? return .None
+    .Some(std.text.lower(std.text.trim(pair.before)))
+}
+
 /// Encode `cfg` to `gif.tsv` text, omitting empty/default rows.
 priv fn gif_config_encode(cfg: GifConfig) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("# Switchblade GIF settings (stored 0600): one key, a tab, then its value.\n")
-    if cfg.library.len() > 0 { out.push_str("library\t${gif_index_field(cfg.library)}\n") }
-    if cfg.max_bytes != GIF_DEFAULT_MAX_BYTES { out.push_str("max_kb\t${cfg.max_bytes / 1024}\n") }
-    if !(cfg.provider is GifProvider.Off) { out.push_str("provider\t${cfg.provider.slug()}\n") }
-    if cfg.klipy_key.len() > 0 && gif_api_key_valid(cfg.klipy_key) { out.push_str("klipy_key\t${cfg.klipy_key}\n") }
-    if cfg.giphy_key.len() > 0 && gif_api_key_valid(cfg.giphy_key) { out.push_str("giphy_key\t${cfg.giphy_key}\n") }
+    for k in GIF_CONFIG_KEYS {
+        if gif_config_row_value(cfg, k) is .Some(val) { out.push_str("$k\t$val\n") }
+    }
     bytes_into_str(out)
+}
+
+/// Update `existing` `gif.tsv` text for the fields that changed between `before` and `next`,
+/// keeping `#` comments, blank lines, unknown lines, and unchanged settings byte-for-byte.
+/// Rewrites the last active row of each changed key in place, drops shadowed duplicates,
+/// removes rows reset to empty/default, and appends newly set keys.
+priv fn gif_config_encode_over(existing: Option<str>, before: GifConfig, next: GifConfig) -> str {
+    let .Some(raw) = existing else { return gif_config_encode(next) }
+    if raw.len() == 0 { return gif_config_encode(next) }
+    let changed: Vec<str> = []
+    for k in GIF_CONFIG_KEYS {
+        if gif_config_row_value(before, k) != gif_config_row_value(next, k) {
+            changed.push(k.clone())
+        }
+    }
+    if changed.len() == 0 { return raw.clone() }
+    let last: Map<str, u64> = Map.new()
+    let scan: u64 = 0
+    while scan < raw.len() {
+        let stop = for i: u64 in scan..raw.len() { if raw.byte(i) == '\n' { break i + 1 } } else { raw.len() }
+        if gif_config_line_key(raw[scan..stop]) is .Some(key) {
+            if changed.contains(key) { last.insert(key, scan) }
+        }
+        scan = stop
+    }
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    let written: Vec<str> = []
+    let start: u64 = 0
+    while start < raw.len() {
+        let stop = for i: u64 in start..raw.len() { if raw.byte(i) == '\n' { break i + 1 } } else { raw.len() }
+        let line = raw[start..stop]
+        let pos = start
+        start = stop
+        if gif_config_line_key(line) is .Some(key) {
+            if changed.contains(key) {
+                if (last.get(key) ?? raw.len()) == pos {
+                    if gif_config_row_value(next, key) is .Some(val) {
+                        out.push_str("$key\t$val$eol")
+                        written.push(key)
+                    }
+                }
+                continue
+            }
+        }
+        out.push_str(line)
+    }
+    let patch: Vec<str> = []
+    for k in changed {
+        if !written.contains(k) {
+            if gif_config_row_value(next, k) is .Some(val) {
+                patch.push("$k\t$val")
+            }
+        }
+    }
+    let keep = bytes_into_str(out)
+    if patch.len() == 0 { return keep }
+    let sep = if keep.len() > 0 && !keep.ends_with("\n") { eol } else { "" }
+    "$keep$sep${std.text.join(patch, eol)}$eol"
 }
 
 /// One row of `gifs.tsv`.

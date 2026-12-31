@@ -1,5 +1,5 @@
 /// Async Google Translate web fallback over the shared `HttpRouter` transport.
-/// Emits `<seq>\t<raw JSON body>` (or `<seq>\t` on failure) for `TranslatorState.apply_google`.
+/// Emits `TrGoogleReply` for `TranslatorState.apply_google`.
 namespace switchblade
 
 priv const TR_USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
@@ -45,6 +45,14 @@ priv fn translate_net_spec(text: str, src: str, dst: str) -> Option<HttpSpec> {
         })
 }
 
+/// True when `text` is valid for Google Translate except its percent-encoded URL exceeds `HTTP_MAX_URL_LEN`.
+priv fn translate_net_url_too_long(text: str, src: str, dst: str) -> bool {
+    match translate_net_spec(text, src, dst) {
+        .Some(spec) => spec.url.len() > HTTP_MAX_URL_LEN
+        .None => false
+    }
+}
+
 /// Cancel any in-flight Google Translate request and clear its active slot on `HttpRouter`.
 priv fn translate_net_cancel(mut http: HttpRouter, host: HostHandle) needs { Http } {
     if http.tr.req_id != 0 {
@@ -84,22 +92,26 @@ priv fn translate_net_request(mut http: HttpRouter, host: HostHandle, seq: u64, 
 }
 
 /// Handle one routed HTTP event for `HttpOwner.Translate { seq }`, where `seq` is `http.tr.gen`.
-/// Returns `Some("<caller_seq>\t<body>")` on a non-empty valid-UTF-8 2xx response without
-/// truncation, `Some("<caller_seq>\t")` on terminal failure, or `None` when stale/non-terminal.
-priv fn translate_net_on_event(mut http: HttpRouter, seq: u64, ev: HttpEvent) -> Option<str> {
+/// Returns `Some(TrGoogleReply.Body)` on a non-empty valid-UTF-8 2xx response without truncation,
+/// `Some(TrGoogleReply.RateLimited)` on HTTP 429, `Some(TrGoogleReply.Failed)` on other terminal
+/// failures, or `None` when stale/non-terminal.
+priv fn translate_net_on_event(mut http: HttpRouter, seq: u64, ev: HttpEvent) -> Option<TrGoogleReply> {
     if !http.tr.active || seq != http.tr.gen { return .None }
     if ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk { return .None }
     let caller_seq = http.tr.caller_seq
     http.tr.active = false
     http.tr.req_id = 0
+    if ev.kind is HttpEventKind.Response && ev.status == 429 {
+        return .Some(TrGoogleReply.RateLimited { seq: caller_seq })
+    }
     if ev.kind is HttpEventKind.Response
         && ev.status >= 200
         && ev.status < 300
         && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0
         && ev.body.len() > 0 {
         if (try std.bytes.to_str(ev.body.view_of())).ok() is .Some(body) {
-            return .Some("${caller_seq}\t${body}")
+            return .Some(TrGoogleReply.Body { seq: caller_seq, body })
         }
     }
-    .Some("${caller_seq}\t")
+    .Some(TrGoogleReply.Failed { seq: caller_seq })
 }

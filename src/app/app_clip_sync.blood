@@ -32,19 +32,45 @@ priv fn app_link_preview_cache_dir(home: str) -> str {
     host_cache_dir(home, "link-previews")
 }
 
-priv fn app_unlink_evicted_clip_files(mut st: LauncherState) needs { Store } {
-    let evicted = ClipboardHistory.drain_evicted_images(mut st.clipboard)
-    if !st.is_live() { return () }
+priv fn app_unlink_clip_paths(st: LauncherState, paths: Vec<str>) needs { Store } {
+    if !st.is_live() || paths.len() == 0 { return () }
+    let live = clip_referenced_paths(st.clipboard.items)
     let img_dir = host_data_path(st.home, "clip-images")
     let lp_dir = app_link_preview_cache_dir(st.home)
-    for p in evicted {
-        if preview_unlink_ok(p, lp_dir) || preview_unlink_ok(p, img_dir) {
+    for p in paths {
+        if !live.contains_str(p)
+            && !st.catalog.last_import.deferred_unlinks.contains(p)
+            && (preview_unlink_ok(p, lp_dir) || preview_unlink_ok(p, img_dir)) {
             host_unlink_file(p)
         }
     }
 }
 
-priv fn app_after_clip_recorded(mut st: LauncherState, keep: Option<ClipId>) needs { Store, std.sys.Clock } {
+/// Unlink cached clip files held back for a clipboard import undo once that undo can no longer run.
+priv fn app_flush_import_undo_unlinks(mut st: LauncherState) needs { Store } {
+    if st.catalog.last_import.deferred_unlinks.len() == 0 { return () }
+    let pending = std.mem.take(mut st.catalog.last_import.deferred_unlinks)
+    if clip_sweep_allowed(st.clipboard) {
+        app_unlink_clip_paths(st, pending)
+    }
+}
+
+/// Release deferred clipboard-import unlinks once a later save changed `clipboard.tsv` past `after`.
+priv fn app_flush_stale_clip_import_undo(mut st: LauncherState) needs { Store } {
+    if st.catalog.last_import.file == "clipboard.tsv"
+        && st.catalog.last_import.deferred_unlinks.len() > 0
+        && ClipboardHistory.encode_tsv(st.clipboard) != st.catalog.last_import.after {
+        app_flush_import_undo_unlinks(mut st)
+    }
+}
+
+priv fn app_unlink_evicted_clip_files(mut st: LauncherState) needs { Store } {
+    let evicted = ClipboardHistory.drain_evicted_images(mut st.clipboard)
+    app_flush_stale_clip_import_undo(mut st)
+    app_unlink_clip_paths(st, evicted)
+}
+
+priv fn app_after_clip_recorded(mut st: LauncherState, keep: Option<ClipId>) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
     if app_save_clipboard(st) {
         app_unlink_evicted_clip_files(mut st)
     }
@@ -60,10 +86,52 @@ priv fn app_show_clip_change(mut st: LauncherState, keep: Option<ClipId>) needs 
     }
 }
 
+/// Resolve a local image preview path for the selected plain-text Clipboard row once per selection.
+/// Skips non-live runs and macOS `SF_DATALESS` placeholders; `ICON_IMAGE_FILE` also guards decoding.
+priv fn app_sync_selected_clip_image_path(mut st: LauncherState) needs { std.sys.Fs, std.os.Libc } {
+    if !st.visible || !(st.mode is ViewMode.Clipboard) || !st.is_live() {
+        st.live.clip_img_sel_id = ClipId { raw: 0 }
+        return ()
+    }
+    let idx = clip_selected_item_idx(st) ?? {
+        st.live.clip_img_sel_id = ClipId { raw: 0 }
+        return ()
+    }
+    let cid = st.clipboard.items[idx].id
+    if st.live.clip_img_sel_id.raw == cid.raw { return () }
+    st.live.clip_img_sel_id = cid
+    if !(st.clipboard.items[idx].kind is ClipKind.Text) { return () }
+    let resolved = clip_resolve_local_image_path(st.clipboard.items[idx].text, st.platform, st_user_home(st))
+    let safe = if resolved.len() > 0 && idx_dir_is_dataless(resolved) { "" } else { resolved }
+    if st.clipboard.items[idx].preview_image_path != safe {
+        st.clipboard.items[idx].preview_image_path = safe
+        st.dirty = true
+    }
+}
+
 /// Pure gate deciding whether selected Clipboard links may trigger background rich link-preview fetches.
 @budget(max_heap_allocs: 0)
 priv fn link_preview_fetch_allowed(st: LauncherState) -> bool {
     st.overrides.link_previews && st.visible && (st.mode is ViewMode.Clipboard) && st.clipboard.recording && st.is_live()
+}
+
+/// Pure gate deciding whether Clipboard History may emit `ICON_FAVICON` runs for copied links.
+/// On a cache miss the macOS icon loader queries third-party favicon services, so keep this
+/// behind the Link Previews switch and off in demo or headless frames.
+@budget(max_heap_allocs: 0)
+priv fn clip_favicon_allowed(st: LauncherState, headless: bool) -> bool {
+    st.overrides.link_previews && !headless && st.is_live()
+}
+
+/// Cancel in-flight link-preview HTTP jobs and reset pending entries when Link Previews is turned off.
+priv fn app_cancel_link_previews(mut st: LauncherState, host: HostHandle) needs { Http } {
+    st.live.link_in_flight_url = ""
+    lp_net_cancel_all(mut st.live.http, host)
+    for i: u64 in 0..st.clipboard.items.len() {
+        if st.clipboard.items[i].link_meta.status is LinkPreviewStatus.Pending {
+            st.clipboard.items[i].link_meta.status = LinkPreviewStatus.LocalOnly
+        }
+    }
 }
 
 /// Lazy, debounced (250 ms) rich link preview trigger strictly for the selected Clipboard link row.
@@ -83,25 +151,32 @@ priv fn app_maybe_fetch_selected_link(mut st: LauncherState, host: HostHandle, n
     if now_ns < st.live.link_sel_since_ns + LINK_SETTLE_NS { return () }
     let meta_status = st.clipboard.items[idx].link_meta.status
     let fetched_s = st.clipboard.items[idx].link_meta.fetched_at_s
+    let failed_s = st.clipboard.items[idx].link_meta.refresh_failed_at_s
     let need = match meta_status {
         LinkPreviewStatus.LocalOnly => true,
         LinkPreviewStatus.Pending => false,
-        LinkPreviewStatus.Ready => fetched_s > 0 && now_s > fetched_s + LINK_TTL_S,
+        LinkPreviewStatus.Ready => fetched_s > 0 && now_s > fetched_s + LINK_TTL_S
+            && (failed_s == 0 || now_s > failed_s + LINK_NEG_TTL_S),
         LinkPreviewStatus.Failed => fetched_s > 0 && now_s > fetched_s + LINK_NEG_TTL_S,
     }
-    if !need || st.live.link_in_flight_url == st.clipboard.items[idx].text { return () }
+    if !need { return () }
     if !(preview_policy(st.clipboard.items[idx].text) is PreviewPolicy.Fetchable) { return () }
-    let url = st.clipboard.items[idx].text.clone()
+    let url = lp_normalize_fetch_url(st.clipboard.items[idx].text)
+    if st.live.link_in_flight_url == url { return () }
     if st.live.link_budget_window_ns == 0 || now_ns >= st.live.link_budget_window_ns + 60_000_000_000 {
         st.live.link_budget_window_ns = now_ns
         st.live.link_budget_used = 0
     }
     if st.live.link_budget_used >= 20 { return () }
+    st.live.http.lp.skip_media = clip_encrypt_active(st)
     let cache_dir = app_link_preview_cache_dir(st.home)
     let key_hex = link_cache_key_hex(url)
     let queued = lp_net_fetch(mut st.live.http, host, url, cache_dir, key_hex, now_ns, now_s)
     if queued {
-        st.clipboard.items[idx].link_meta.status = LinkPreviewStatus.Pending
+        // Keep a Ready preview marked Ready while refreshing so saves and failed refreshes preserve it.
+        if !(meta_status is LinkPreviewStatus.Ready) {
+            st.clipboard.items[idx].link_meta.status = LinkPreviewStatus.Pending
+        }
         st.live.link_in_flight_url = url
         st.live.link_budget_used = st.live.link_budget_used + 1
         st.dirty = true
@@ -176,15 +251,24 @@ priv fn app_poll_clipboard(mut st: LauncherState, host: HostHandle, mut clip_buf
             app_record_copied_text(mut st, host, text, keep)
         } else {
             let (pre_bid, pre_name) = app_known_frontmost_source(st, host)
+            let enc = clip_encrypt_active(st)
+            if enc && (st.clipboard.read_failed || st.rt.clip_enc_key.len() != CLIP_ENC_KEY_LEN) {
+                host_clipboard_sync(host)
+                return ()
+            }
             if !clip_image_preflight_allowed(st.overrides, pre_bid, pre_name) {
                 host_clipboard_sync(host)
                 return ()
             }
+            if enc { KeyStore.blob_set_capture(true) }
             if host_poll_clipboard_image_raw(host, st.home) is .Some(raw) {
                 let (sb, sn) = host_clipboard_source(host)
                 let cols: Vec<str> = std.text.split(raw, "\t")
                 if !clip_should_skip_source(st.overrides, sb, sn) {
                     if cols.len() >= 3 {
+                        if enc && !app_clip_persist_captured_image(st, cols[0]) {
+                            return ()
+                        }
                         let w = (std.num.parse_u64(cols[1]) ?? 0).to_u32()
                         let h = (std.num.parse_u64(cols[2]) ?? 0).to_u32()
                         // Charge the saved PNG now so a restart doesn't suddenly shrink history.
@@ -192,11 +276,14 @@ priv fn app_poll_clipboard(mut st: LauncherState, host: HostHandle, mut clip_buf
                         if ClipboardHistory.record_image_sized(mut st.clipboard, cols[0], w, h, image_bytes, now_epoch_s()) {
                             clip_set_top_source(mut st.clipboard, sb, sn)
                             app_after_clip_recorded(mut st, keep)
-                            app_queue_clip_text(mut st, host)
+                            if !enc { app_queue_clip_text(mut st, host) }
                         }
                     }
-                } else if cols.len() >= 1 && clip_should_unlink_skipped_image(st.clipboard.items, cols[0], host_data_path(st.home, "clip-images")) {
-                    host_unlink_file(cols[0])
+                } else if cols.len() >= 1 {
+                    if enc { KeyStore.blob_remove(cols[0]) }
+                    if clip_should_unlink_skipped_image(st.clipboard.items, cols[0], host_data_path(st.home, "clip-images")) {
+                        host_unlink_file(cols[0])
+                    }
                 }
             }
         }

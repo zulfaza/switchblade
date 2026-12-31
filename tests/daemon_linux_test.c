@@ -226,6 +226,290 @@ static void check_parse_argv(void) {
     }
 }
 
+static int check_socket_bind_and_liveness(const char *self_exe) {
+    char dir[] = "/tmp/sb-daemon-bind-XXXXXX";
+    if (!mkdtemp(dir)) {
+        perror("mkdtemp bind");
+        exit(1);
+    }
+    int cases = 0;
+
+    // 1. Stale/closed socket (ECONNREFUSED) is unlinked and replaced with a 0600 listener.
+    {
+        char path[128];
+        snprintf(path, sizeof(path), "%s/stale.sock", dir);
+        int old_fd = bind_unix_listener(path);
+        struct stat before;
+        if (lstat(path, &before) != 0 || !S_ISSOCK(before.st_mode)) {
+            fprintf(stderr, "FAIL [stale setup]: lstat failed\n");
+            exit(1);
+        }
+        // Pin the old inode with O_PATH so the filesystem cannot reuse its inode number after unlink.
+        int pin_fd = open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (pin_fd < 0) {
+            perror("open O_PATH stale");
+            exit(1);
+        }
+        close(old_fd);
+
+        SbDaemonCmdStatus st = sb_sh_send_daemon_cmd_status(path, "ping\n");
+        if (st != SB_DAEMON_CMD_UNREACHABLE) {
+            fprintf(stderr, "FAIL [stale send]: got status=%d, want UNREACHABLE\n", (int)st);
+            exit(1);
+        }
+        int new_fd = sb_sh_bind_daemon_socket(path);
+        if (new_fd < 0) {
+            fprintf(stderr, "FAIL [stale bind]: fd=%d errno=%d (%s)\n", new_fd, errno, strerror(errno));
+            exit(1);
+        }
+        struct stat after;
+        if (lstat(path, &after) != 0 || !S_ISSOCK(after.st_mode) ||
+            (after.st_mode & 0777) != 0600 || after.st_ino == before.st_ino) {
+            fprintf(stderr, "FAIL [stale replace]: mode=%o old_ino=%llu new_ino=%llu\n",
+                    (unsigned)(after.st_mode & 0777),
+                    (unsigned long long)before.st_ino, (unsigned long long)after.st_ino);
+            exit(1);
+        }
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+        int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (probe < 0 || connect(probe, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            fprintf(stderr, "FAIL [stale reconnect]: errno=%d (%s)\n", errno, strerror(errno));
+            exit(1);
+        }
+        int accepted = accept4(new_fd, NULL, NULL, SOCK_CLOEXEC);
+        if (accepted < 0) {
+            fprintf(stderr, "FAIL [stale accept]: errno=%d (%s)\n", errno, strerror(errno));
+            exit(1);
+        }
+        close(accepted);
+        close(probe);
+        close(pin_fd);
+        close(new_fd);
+        unlink(path);
+        cases++;
+    }
+
+    // 2. Live-but-silent listener (queues connection, never replies within timeout) is not unlinked,
+    //    and both the pre-main constructor and sb_sh_claim_daemon_socket decline to start a duplicate.
+    {
+        char path[128];
+        snprintf(path, sizeof(path), "%s/switchblade.sock", dir);
+        int live_fd = bind_unix_listener(path);
+        struct stat before;
+        if (lstat(path, &before) != 0) {
+            perror("lstat silent");
+            exit(1);
+        }
+
+        SbDaemonCmdStatus st = sb_sh_send_daemon_cmd_status(path, "toggle\n");
+        if (st != SB_DAEMON_CMD_BUSY) {
+            fprintf(stderr, "FAIL [silent send]: got status=%d, want BUSY\n", (int)st);
+            exit(1);
+        }
+        errno = 0;
+        int dup_fd = sb_sh_bind_daemon_socket(path);
+        int berr = errno;
+        if (dup_fd != -1 || berr != EADDRINUSE) {
+            fprintf(stderr, "FAIL [silent bind]: got fd=%d errno=%d, want -1/EADDRINUSE\n", dup_fd, berr);
+            exit(1);
+        }
+        struct stat after;
+        if (lstat(path, &after) != 0 || !S_ISSOCK(after.st_mode) || after.st_ino != before.st_ino) {
+            fprintf(stderr, "FAIL [silent preserved]: socket was unlinked or replaced\n");
+            exit(1);
+        }
+
+        // Constructor child must exit 0 instead of falling through to main() (EXIT_FALLTHROUGH).
+        const char *const bare_args[] = { NULL };
+        RunResult r = run_child(self_exe, bare_args, dir, NULL, NULL, -1, -1, true, false);
+        if (r.exit_code != 0) {
+            fprintf(stderr, "FAIL [silent ctor]: got exit=%d, want 0\n", r.exit_code);
+            exit(1);
+        }
+        if (lstat(path, &after) != 0 || !S_ISSOCK(after.st_mode) || after.st_ino != before.st_ino) {
+            fprintf(stderr, "FAIL [silent ctor preserved]: socket was unlinked or replaced\n");
+            exit(1);
+        }
+
+        // sb_sh_claim_daemon_socket must return false while live, then reclaim once closed.
+        const char *prev_xdg = getenv("XDG_RUNTIME_DIR");
+        char saved_xdg[PATH_MAX] = { 0 };
+        bool had_xdg = prev_xdg != NULL;
+        if (had_xdg) snprintf(saved_xdg, sizeof(saved_xdg), "%s", prev_xdg);
+        setenv("XDG_RUNTIME_DIR", dir, 1);
+
+        LinuxShell s;
+        memset(&s, 0, sizeof(s));
+        s.daemon_fd = -1;
+        if (sb_sh_claim_daemon_socket(&s) || s.daemon_fd != -1 || s.sock_path[0] != '\0') {
+            fprintf(stderr, "FAIL [silent claim]: claimed live daemon (fd=%d path='%s')\n",
+                    s.daemon_fd, s.sock_path);
+            exit(1);
+        }
+        if (lstat(path, &after) != 0 || !S_ISSOCK(after.st_mode) || after.st_ino != before.st_ino) {
+            fprintf(stderr, "FAIL [silent claim preserved]: socket was unlinked or replaced\n");
+            exit(1);
+        }
+
+        close(live_fd);
+        memset(&s, 0, sizeof(s));
+        s.daemon_fd = -1;
+        if (!sb_sh_claim_daemon_socket(&s) || s.daemon_fd < 0 || strcmp(s.sock_path, path) != 0) {
+            fprintf(stderr, "FAIL [stale claim]: failed to reclaim stale socket (fd=%d path='%s')\n",
+                    s.daemon_fd, s.sock_path);
+            exit(1);
+        }
+        close(s.daemon_fd);
+        unlink(path);
+
+        if (had_xdg) setenv("XDG_RUNTIME_DIR", saved_xdg, 1);
+        else unsetenv("XDG_RUNTIME_DIR");
+        cases++;
+    }
+
+    // 3. Live listener with a full listen backlog (connect() -> EAGAIN) is not unlinked.
+    {
+        char path[128];
+        snprintf(path, sizeof(path), "%s/full.sock", dir);
+        int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+        if (lfd < 0 || bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+            chmod(path, 0600) != 0 || listen(lfd, 1) != 0) {
+            perror("full.sock setup");
+            exit(1);
+        }
+        struct stat before;
+        if (lstat(path, &before) != 0) {
+            perror("lstat full");
+            exit(1);
+        }
+        int fillers[16];
+        int nfill = 0;
+        bool saw_eagain = false;
+        while (nfill < (int)(sizeof(fillers) / sizeof(fillers[0]))) {
+            int cfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (cfd < 0) break;
+            if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                fillers[nfill++] = cfd;
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) saw_eagain = true;
+            close(cfd);
+            break;
+        }
+        if (!saw_eagain) {
+            fprintf(stderr, "FAIL [full backlog setup]: did not hit EAGAIN after %d connects\n", nfill);
+            exit(1);
+        }
+        errno = 0;
+        int dup_fd = sb_sh_bind_daemon_socket(path);
+        int berr = errno;
+        struct stat after;
+        if (dup_fd != -1 || berr != EADDRINUSE ||
+            lstat(path, &after) != 0 || !S_ISSOCK(after.st_mode) || after.st_ino != before.st_ino) {
+            fprintf(stderr, "FAIL [full backlog bind]: fd=%d errno=%d\n", dup_fd, berr);
+            exit(1);
+        }
+        for (int i = 0; i < nfill; i++) close(fillers[i]);
+        close(lfd);
+        unlink(path);
+        cases++;
+    }
+
+    // 4. Non-socket regular file, symlink to a stale socket, and dangling symlink are not unlinked.
+    {
+        char reg_path[128], target_path[128], sym_path[128], dang_path[128];
+        snprintf(reg_path, sizeof(reg_path), "%s/regular.sock", dir);
+        snprintf(target_path, sizeof(target_path), "%s/target.sock", dir);
+        snprintf(sym_path, sizeof(sym_path), "%s/sym.sock", dir);
+        snprintf(dang_path, sizeof(dang_path), "%s/dangling.sock", dir);
+
+        int rfd = open(reg_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (rfd < 0) {
+            perror("open regular.sock");
+            exit(1);
+        }
+        close(rfd);
+        struct stat reg_before, reg_after;
+        if (lstat(reg_path, &reg_before) != 0) exit(1);
+        errno = 0;
+        if (sb_sh_bind_daemon_socket(reg_path) != -1 || errno != EEXIST ||
+            lstat(reg_path, &reg_after) != 0 || !S_ISREG(reg_after.st_mode) ||
+            reg_after.st_ino != reg_before.st_ino) {
+            fprintf(stderr, "FAIL [regular file]: errno=%d\n", errno);
+            exit(1);
+        }
+
+        int tfd = bind_unix_listener(target_path);
+        close(tfd);
+        if (symlink(target_path, sym_path) != 0) {
+            perror("symlink stale");
+            exit(1);
+        }
+        struct stat sym_before, sym_after, tgt_after;
+        if (lstat(sym_path, &sym_before) != 0) exit(1);
+        errno = 0;
+        if (sb_sh_bind_daemon_socket(sym_path) != -1 || errno != EEXIST ||
+            lstat(sym_path, &sym_after) != 0 || !S_ISLNK(sym_after.st_mode) ||
+            sym_after.st_ino != sym_before.st_ino ||
+            lstat(target_path, &tgt_after) != 0 || !S_ISSOCK(tgt_after.st_mode)) {
+            fprintf(stderr, "FAIL [symlink to stale socket]: errno=%d\n", errno);
+            exit(1);
+        }
+
+        if (symlink("/nonexistent-switchblade-daemon-target", dang_path) != 0) {
+            perror("symlink dangling");
+            exit(1);
+        }
+        struct stat dang_after;
+        errno = 0;
+        if (sb_sh_bind_daemon_socket(dang_path) != -1 || errno != EEXIST ||
+            lstat(dang_path, &dang_after) != 0 || !S_ISLNK(dang_after.st_mode)) {
+            fprintf(stderr, "FAIL [dangling symlink]: errno=%d\n", errno);
+            exit(1);
+        }
+
+        unlink(dang_path);
+        unlink(sym_path);
+        unlink(target_path);
+        unlink(reg_path);
+        cases++;
+    }
+
+    // 5. Socket that denies connect() (EACCES) is not unlinked when running unprivileged.
+    if (geteuid() != 0) {
+        char path[128];
+        snprintf(path, sizeof(path), "%s/noperm.sock", dir);
+        int lfd = bind_unix_listener(path);
+        if (chmod(path, 0000) != 0) {
+            perror("chmod 0000");
+            exit(1);
+        }
+        struct stat before, after;
+        if (lstat(path, &before) != 0) exit(1);
+        errno = 0;
+        int dup_fd = sb_sh_bind_daemon_socket(path);
+        int berr = errno;
+        if (dup_fd != -1 || berr != EACCES ||
+            lstat(path, &after) != 0 || !S_ISSOCK(after.st_mode) || after.st_ino != before.st_ino) {
+            fprintf(stderr, "FAIL [noperm socket]: fd=%d errno=%d\n", dup_fd, berr);
+            exit(1);
+        }
+        close(lfd);
+        unlink(path);
+        cases++;
+    }
+
+    rmdir(dir);
+    return cases;
+}
+
 static void check_real_binary(const char *bin, const char *rt_dir, const char *sb_home,
                               int daemon_lfd, int ctl_lfd) {
     {
@@ -356,6 +640,7 @@ int main(int argc, char **argv) {
     }
 
     check_parse_argv();
+    int bind_cases = check_socket_bind_and_liveness(self_exe);
 
     if (bin_path) {
         char sb_home[] = "/tmp/sb-daemon-home-XXXXXX";
@@ -375,7 +660,7 @@ int main(int argc, char **argv) {
     close(daemon_lfd);
     unlink(daemon_sock);
     rmdir(rt_dir);
-    printf("daemon_linux_test: %zu constructor cases + 3 parse_argv cases%s passed\n",
-           ncases, bin_path ? " + 4 binary two-socket cases" : "");
+    printf("daemon_linux_test: %zu constructor cases + 3 parse_argv cases + %d socket bind cases%s passed\n",
+           ncases, bind_cases, bin_path ? " + 4 binary two-socket cases" : "");
     return 0;
 }

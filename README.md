@@ -11,7 +11,7 @@ A small, sharp launcher for macOS, Windows and Linux, written in [Blood](https:/
 | Platform | |
 | --- | --- |
 | **macOS 15+**, Apple Silicon | [Disk image](https://anoma.ly/release/switchblade/desktop/stable/macos-arm64-dmg) · [Zip](https://anoma.ly/release/switchblade/desktop/stable/macos-arm64) |
-| **Windows 11 x64** | [Installer](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-setup) · [Zip](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-zip) |
+| **Windows 11 x64** (Windows 10 21H2 / build 19044+ best-effort) | [Installer](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-setup) · [Zip](https://anoma.ly/release/switchblade/desktop/stable/windows-x64-zip) |
 | **Linux x64**, Wayland or X11 | [AppImage](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-appimage) · [DEB](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-deb) · [RPM](https://anoma.ly/release/switchblade/desktop/stable/linux-x64-rpm) · [AUR](https://aur.archlinux.org/packages/switchblade-bin) · [Executable](https://anoma.ly/release/switchblade/desktop/stable/linux-x64) |
 
 Or install with a package manager:
@@ -35,7 +35,7 @@ Linux needs glibc 2.38 or newer (`getconf GNU_LIBC_VERSION`). Make the AppImage 
 - **Storage and Uninstall** (macOS): see what fills your disk, and remove apps with the files they leave behind.
 - **Everyday tools:** emoji, snippets, Quicklinks, translation, weather and timers.
 - **Extensions:** add commands with a text file, or write sandboxed WebAssembly plugins in Blood.
-- **Command line:** script the launcher with `switchblade ctl`, or connect an agent with `switchblade mcp`.
+- **Command line:** script the launcher with `switchblade <command>`, or connect an agent with `switchblade mcp`.
 
 > [!WARNING]
 > Uninstall normally moves apps to the Trash, but Homebrew removals are permanent. The optional Deep Clean runs Homebrew’s `--zap`, which can also delete data that isn’t on the list you reviewed.
@@ -62,7 +62,7 @@ cd switchblade
 ./scripts/build-linux.sh   # builds .build/switchblade
 ```
 
-**Windows 11 x64**, from Git Bash with LLVM, the MSVC Build Tools and the Windows SDK:
+**Windows 11 x64** (Windows 10 21H2 / build 19044+ best-effort), from Git Bash with LLVM, the MSVC Build Tools and the Windows SDK:
 
 ```sh
 ./scripts/install-toolchain.sh windows-x86_64

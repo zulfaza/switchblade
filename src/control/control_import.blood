@@ -7,7 +7,7 @@ priv const CTL_IMPORT_USAGE: str = "usage: switchblade [ctl] import <path> [--fo
 priv const CTL_IMPORT_MAX_WARNINGS: u64 = 32
 priv const CTL_IMPORT_READ_CHUNK: u64 = 65_536
 
-priv struct CtlImportCliOpts {
+priv struct CtlImportCliOptions {
     path: str
     format: str
     dry_run: bool
@@ -72,7 +72,7 @@ priv fn ctl_import_strip_eol(raw: str) -> str {
     raw[0..end].clone()
 }
 
-priv fn ctl_parse_import_cli_opts(args: Vec<str>, flavor: std.path.PathFlavor, cwd: str, user_home: str) -> Result<CtlImportCliOpts, str> {
+priv fn ctl_parse_import_cli_opts(args: Vec<str>, flavor: std.path.PathFlavor, cwd: str, user_home: str) -> Result<CtlImportCliOptions, str> {
     let path = ""
     let format = "auto"
     let dry_run = false
@@ -117,7 +117,7 @@ priv fn ctl_parse_import_cli_opts(args: Vec<str>, flavor: std.path.PathFlavor, c
     if ImportFormat.parse(format) is .None {
         return .Err("switchblade: unknown import format '$format'\n$CTL_IMPORT_USAGE")
     }
-    .Ok(CtlImportCliOpts { path: resolved, format, dry_run, clipboard_only, password_stdin })
+    .Ok(CtlImportCliOptions { path: resolved, format, dry_run, clipboard_only, password_stdin })
 }
 
 priv fn ctl_parse_import_cli(args: Vec<str>, flavor: std.path.PathFlavor, cwd: str, user_home: str) -> Result<str, str> {
@@ -298,7 +298,7 @@ priv fn ctl_import_apply_disk(
     missing_snippets_seed: str,
     clip_policy: OverrideStore,
     now_s: i64,
-) -> (u64, Option<ClipboardHistory>, str) needs { Store, std.sys.Fs } {
+) -> (u64, Option<ClipboardHistory>, str) needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
     let link_expected: Option<str> = .None
     let link_plan = ImportPlan {}
     if link_items.len() > 0 {
@@ -321,15 +321,19 @@ priv fn ctl_import_apply_disk(
         let before = snip_expected.clone() ?? missing_snippets_seed.clone()
         snip_plan = import_plan(snip_items, true, before)
     }
-    let clip_expected: Option<str> = .None
+    let clip_expected: Option<Vec<u8>> = .None
+    let clip_need_enc = false
+    let clip_key: Vec<u8> = []
     let clip_plan = ClipImportPlan.empty()
     if loaded.batch.clips.len() > 0 {
-        clip_expected = match host_read_data(home, "clipboard.tsv") {
-            ConfigRead.Text { text } => .Some(text)
-            ConfigRead.Missing => .None
-            ConfigRead.Failed => return (0, .None, ctl_err_json("Could not read clipboard history"))
+        let (raw_opt, base_tsv, need_enc, k) = match clip_read_for_import(home, clip_policy.clip_encrypt, []) {
+            .Ok(v) => v
+            .Err(msg) => return (0, .None, ctl_err_json(msg))
         }
-        let base = ClipboardHistory.decode_tsv(clip_expected.clone() ?? "")
+        clip_expected = raw_opt
+        clip_need_enc = need_enc
+        clip_key = k
+        let base = ClipboardHistory.decode_tsv(base_tsv)
         base.retention = clip_policy.clip_retention
         base.max_items = clip_policy.clip_max_items
         base.max_bytes = clip_policy.clip_max_bytes
@@ -339,9 +343,11 @@ priv fn ctl_import_apply_disk(
     let saved_clip: Option<ClipboardHistory> = .None
     if !loaded.dry_run {
         if link_plan.ready > 0 && !save_config_if_unchanged(home, "quicklinks.tsv", link_expected, link_plan.after) {
+            std.crypto.Wipe.wipe_in_place(mut clip_key)
             return (0, .None, ctl_err_json("failed to persist quicklinks (file changed or unreadable)"))
         }
         if snip_plan.ready > 0 && !save_config_if_unchanged(home, "snippets.tsv", snip_expected, snip_plan.after) {
+            std.crypto.Wipe.wipe_in_place(mut clip_key)
             if link_plan.ready > 0 {
                 let prev_links = link_expected ?? ""
                 let _ = save_config_if_unchanged(home, "quicklinks.tsv", .Some(link_plan.after.clone()), prev_links)
@@ -350,7 +356,8 @@ priv fn ctl_import_apply_disk(
         }
         if clip_plan.ready > 0 {
             let after_tsv = ClipboardHistory.encode_tsv(clip_plan.after)
-            if !save_data_if_unchanged(home, "clipboard.tsv", clip_expected, after_tsv) {
+            if !clip_save_for_import_if_unchanged(home, clip_expected, after_tsv, clip_need_enc, clip_key.view_of()) {
+                std.crypto.Wipe.wipe_in_place(mut clip_key)
                 if snip_plan.ready > 0 {
                     let prev_snips = snip_expected ?? ""
                     let _ = save_config_if_unchanged(home, "snippets.tsv", .Some(snip_plan.after.clone()), prev_snips)
@@ -361,9 +368,12 @@ priv fn ctl_import_apply_disk(
                 }
                 return (0, .None, ctl_err_json("failed to persist clipboard history (file changed or unreadable)"))
             }
-            saved_clip = .Some(clip_plan.after.clone())
+            let out_h = clip_plan.after.clone()
+            out_h.encrypted_on_disk = clip_need_enc
+            saved_clip = .Some(out_h)
         }
     }
+    std.crypto.Wipe.wipe_in_place(mut clip_key)
     let cfg_total = snip_plan.ready + link_plan.ready
     (cfg_total, saved_clip, ctl_import_build_reply(loaded, snip_plan, link_plan, clip_plan))
 }
@@ -376,7 +386,7 @@ priv fn ctl_import_offline_with_clip_lock(
     seed: str,
     clip_policy: OverrideStore,
     now_s: i64,
-) -> str needs { Store, std.sys.Fs } {
+) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
     if loaded.batch.clips.len() == 0 {
         return ctl_import_apply_disk(home, loaded, snip_items, link_items, seed, clip_policy, now_s).2
     }
@@ -395,7 +405,7 @@ priv fn ctl_import_offline_with_snip_lock(
     seed: str,
     clip_policy: OverrideStore,
     now_s: i64,
-) -> str needs { Store, std.sys.Fs } {
+) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
     if snip_items.len() == 0 {
         return ctl_import_offline_with_clip_lock(home, loaded, snip_items, link_items, seed, clip_policy, now_s)
     }
@@ -408,7 +418,7 @@ priv fn ctl_import_offline_with_snip_lock(
 
 /// Offline `ctl import` handler: acquires advisory locks in canonical order (`quicklinks.tsv`,
 /// `snippets.tsv`, then `clipboard.tsv`) before reading and atomically saving.
-priv fn ctl_import_offline(home: str, req: std.json.Value) -> str needs { Store, std.sys.Fs, std.sys.Clock } {
+priv fn ctl_import_offline(home: str, req: std.json.Value) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs, std.sys.Clock } {
     let loaded = match ctl_import_load(req) {
         .Ok(v) => v
         .Err(msg) => return ctl_err_json(msg)
