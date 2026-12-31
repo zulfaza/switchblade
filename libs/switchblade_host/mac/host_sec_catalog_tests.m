@@ -160,7 +160,6 @@ static void test_finder_catalog(NSString *tmp_root) {
     SEC_CHECK([kept isEqualToData:[NSData dataWithContentsOfFile:cache]]);
     (void)scan_app_roots(core, @[], nil, NO, YES, (const uint8_t *)path, strlen(path), 0, buf, sizeof(buf), NULL, NULL);
     SEC_CHECK(![kept isEqualToData:[NSData dataWithContentsOfFile:cache]]);
-}
 
     // Xcode's direct nested tools in Contents/Applications and Contents/Developer/Applications
     // are discovered (including renamed Xcode-beta.app installs and warm-cache upgrades), while
@@ -394,6 +393,7 @@ static void test_finder_catalog(NSString *tmp_root) {
 
     SEC_CHECK([sb_app_collect_alts(iosApp, iosInfo, @"iPad Reader", @[@"de-DE"])
                isEqualToString:@"Journal iPad|Tagebuch"]);
+}
 
 static void test_app_folders(void) {
     const char *root = "/Users/alex/Work";
