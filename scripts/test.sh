@@ -29,6 +29,7 @@ log_run() {
 }
 trap 'rc=$?; log_run "$rc"' EXIT
 TEST_SLOT_GB=8
+exec 8>&2
 memory_gb() {
   if [ "$(uname -s)" = "Darwin" ]; then
     echo $((($(sysctl -n hw.memsize) + (1 << 29)) >> 30))
@@ -65,10 +66,10 @@ take_test_slot() {
       if { exec 9>>"/tmp/switchblade-test-$(id -u)-$slot.lock"; } 2>/dev/null; then state="$(lock_state)"; fi
       case "$state" in
         free) WAIT_MS=$((WAIT_MS + ($(date +%s) - wait_start) * 1000)); return 0 ;;
-        error) echo "test.sh: cannot lock a test slot, running without one" >&2; return 0 ;;
+        error) echo "test.sh: cannot lock a test slot, running without one" >&8; return 0 ;;
       esac
     done
-    if [ "$announced" -eq 0 ]; then echo "test.sh: waiting for one of $slots test slots" >&2; fi
+    if [ "$announced" -eq 0 ]; then echo "test.sh: waiting for one of $slots test slots" >&8; fi
     announced=1
     sleep 1
   done
@@ -93,6 +94,7 @@ else
   GROUPS_TOTAL=$(((${#TESTS[@]} + GROUP_SIZE - 1) / GROUP_SIZE))
   LANES=1
   if [ -z "${CI:-}" ] && can_lock && [ "$(test_slots)" -ge 2 ]; then LANES=2; fi
+  LANE_YIELD_S=1.5
   LANE_DIR="$(mktemp -d)"
   run_lane() {
     local lane="$1" group out="$LANE_DIR/$1.log"
@@ -102,8 +104,12 @@ else
         echo "test.sh: group $group/$GROUPS_TOTAL"
         blood_test "${TESTS[@]:(group - 1) * GROUP_SIZE:GROUP_SIZE}" || echo "$group" >>"$LANE_DIR/failed"
       else
-        blood_test "${TESTS[@]:(group - 1) * GROUP_SIZE:GROUP_SIZE}" >"$out" 2>&1 || echo "$group" >>"$LANE_DIR/failed"
-        { echo "test.sh: group $group/$GROUPS_TOTAL"; cat "$out"; }
+        kill -0 "$$" 2>/dev/null || exit 1
+        echo "test.sh: group $group/$GROUPS_TOTAL" >"$out"
+        blood_test "${TESTS[@]:(group - 1) * GROUP_SIZE:GROUP_SIZE}" >>"$out" 2>&1 || echo "$group" >>"$LANE_DIR/failed"
+        cat "$out"
+        rm "$out"
+        if [ "$lane" -gt 1 ]; then sleep "$LANE_YIELD_S"; fi
       fi
     done
   }
@@ -111,6 +117,7 @@ else
   finish() {
     local rc="$1"
     if [ -n "$LANE_PID" ]; then kill -TERM -- "-$LANE_PID" 2>/dev/null || true; fi
+    cat "$LANE_DIR"/*.log 2>/dev/null >&8 || true
     rm -rf "$LANE_DIR"
     log_run "$rc"
   }
