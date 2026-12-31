@@ -16,7 +16,7 @@ case "$verb" in
   tests) b test --list "$@" ;;
   edit) b check "$@" ;;
   status) b --version; b map --deps "$@" ;;
-  test) if [ "$#" -eq 0 ]; then exec scripts/test.sh; else b test "$@"; fi ;;
+  test) exec scripts/test.sh "$@" ;;
   lint) if [ "$#" -eq 0 ]; then b lint src libs/switchblade_host libs/plugin libs/plugin-host; else b lint "$@"; fi ;;
   -h|--help|help) b --help ;;
   *) b "$verb" "$@" ;;
