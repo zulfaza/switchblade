@@ -12,6 +12,9 @@ priv const USAGE_AFF_MAX_SCORE: f64 = 8.0
 priv const USAGE_LATCH_THRESHOLD: f64 = 1.85
 priv const USAGE_MIN_QUERY_LEN: u64 = 2
 priv const USAGE_MAX_QUERY_LEN: u64 = 32
+/// Cap prefix-length decay at 5 extra characters (weight 1/64, max 0.125 at S_max = 8.0) so
+/// multi-word recorded queries like "empty trash" keep a small, non-latching signal on "em".
+priv const USAGE_PREFIX_MAX_DIFF: u64 = 5
 priv const USAGE_RECENT_THRESHOLD: f64 = 0.05
 priv const USAGE_SUGGESTION_SCALE: f64 = 1000.0
 priv const USAGE_MAX_GLOBAL_ROWS: u64 = 1024
@@ -206,7 +209,7 @@ pub fn UsageStore.record_launch(mut u: UsageStore, raw_key: str, query: str, now
     }
 
     let ql = std.text.lower(std.text.trim(query))
-    if ql.len() >= USAGE_MIN_QUERY_LEN && ql.len() <= USAGE_MAX_QUERY_LEN {
+    if ql.char_count() >= USAGE_MIN_QUERY_LEN && ql.len() <= USAGE_MAX_QUERY_LEN {
         for i: u64 in 0..u.affs.len() {
             if u.affs[i].key != key && (u.affs[i].query == ql || std.text.starts_with(u.affs[i].query, ql)) {
                 u.affs[i].rank_ts = u.affs[i].rank_ts - 1.5 * USAGE_H_AFF_S
@@ -266,6 +269,8 @@ pub fn UsageStore.frecency_cb(u: UsageStore, raw_key: str, now_s: i64) -> i64 {
 
 @budget(max_heap_allocs: 0)
 priv fn usage_query_aff_exact(u: UsageStore, key: str, ql: str, now_s: i64) -> f64 {
+    let ql_chars = ql.char_count()
+    if ql_chars < USAGE_MIN_QUERY_LEN { return 0.0 }
     let ids = u.aff_keys.get_view_str(key) ?? return 0.0
     let best: f64 = 0.0
     for k: u64 in 0..ids.len() {
@@ -275,10 +280,10 @@ priv fn usage_query_aff_exact(u: UsageStore, key: str, ql: str, now_s: i64) -> f
             if a_q == ql {
                 let e = usage_score_at(u.affs[idx].rank_ts, now_s, USAGE_H_AFF_S)
                 if e > best { best = e }
-            } else if ql.len() >= 3 && a_q.len() > ql.len() && std.text.starts_with(a_q, ql) {
+            } else if a_q.len() > ql.len() && std.text.starts_with(a_q, ql) {
                 let s = usage_score_at(u.affs[idx].rank_ts, now_s, USAGE_H_AFF_S)
-                let diff = (a_q.len() - ql.len()).to_f64()
-                let e = s * usage_pow2(0.0 - diff) * 0.5
+                let diff_chars = std.num.min(a_q.char_count() - ql_chars, USAGE_PREFIX_MAX_DIFF)
+                let e = s * usage_pow2(0.0 - diff_chars.to_f64()) * 0.5
                 if e > best { best = e }
             }
         }
@@ -286,7 +291,7 @@ priv fn usage_query_aff_exact(u: UsageStore, key: str, ql: str, now_s: i64) -> f
     best
 }
 
-/// Effective query affinity: exact at len >= 2, plus 0.5^(L - l) * 0.5 prefix marginalization at len >= 3.
+/// Effective query affinity for queries of >= 2 chars: exact match plus 0.5^min(L - l, 5) * 0.5 prefix marginalization.
 pub fn UsageStore.query_affinity_eff(u: UsageStore, raw_key: str, query_lower: str, now_s: i64) -> f64 {
     if query_lower.len() < USAGE_MIN_QUERY_LEN || u.affs.len() == 0 { return 0.0 }
     if !usage_key_needs_legacy_norm(raw_key) {
@@ -374,7 +379,7 @@ pub fn UsageStore.reset_item(mut u: UsageStore, raw_key: str) -> bool {
 pub fn UsageStore.reset_query(mut u: UsageStore, raw_key: str, query_lower: str) -> bool {
     let key = normalize_usage_key(raw_key)
     let ql = std.text.lower(std.text.trim(query_lower))
-    if ql.len() < USAGE_MIN_QUERY_LEN {
+    if ql.char_count() < USAGE_MIN_QUERY_LEN {
         false
     } else {
         let removed: bool = false
@@ -557,7 +562,7 @@ priv fn usage_decode_line(mut u: UsageStore, line: str) {
     } else if fields.len() == 4 && fields[0] == "A" {
         let ts = usage_parse_i64(fields[3]) ?? return ()
         let q = tsv_unescape(fields[1])
-        if q.len() >= USAGE_MIN_QUERY_LEN && q.len() <= USAGE_MAX_QUERY_LEN {
+        if q.char_count() >= USAGE_MIN_QUERY_LEN && q.len() <= USAGE_MAX_QUERY_LEN {
             usage_upsert_aff(mut u, q, cmd_saved_slug(normalize_usage_key(tsv_unescape(fields[2]))), ts.to_f64())
         }
     } else if fields.len() == 4 && fields[0] == "S" {

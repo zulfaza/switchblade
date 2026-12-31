@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <wchar.h>
 
 static inline wchar_t sb_ax_ascii_lower(wchar_t c) {
@@ -114,4 +115,39 @@ static inline bool sb_tab_is_close_button(
         if (sb_ax_eq_ascii_ci(name, k_close_names[i])) return true;
     }
     return false;
+}
+
+typedef enum {
+    SB_AX_READ_NONE = 0,
+    SB_AX_READ_CACHED = 1,
+    SB_AX_READ_LIVE = 2,
+} SbAxReadMode;
+
+typedef struct {
+    bool has_panel;
+    bool panel_visible;
+    bool has_cached;
+    uintptr_t panel_hwnd;
+    uintptr_t fg_hwnd;
+    uint32_t fg_pid;
+    uint32_t self_pid;
+    uintptr_t cached_hwnd;
+    uint32_t cached_pid;
+} SbAxReadState;
+
+// Decide whether switchblade_mac_ax_read_context returns the cached selection
+// snapshot, reads live foreground app metadata, or fails closed. While the
+// panel is hidden, never return a stale snapshot from another window or process
+// (or when no foreign window is in the foreground).
+static inline SbAxReadMode sb_ax_read_mode(SbAxReadState s) {
+    if (!s.has_panel) return SB_AX_READ_NONE;
+    if (s.panel_visible) return s.has_cached ? SB_AX_READ_CACHED : SB_AX_READ_NONE;
+    if (s.fg_hwnd == 0u || s.fg_hwnd == s.panel_hwnd ||
+        s.fg_pid == 0u || s.fg_pid == s.self_pid) {
+        return SB_AX_READ_NONE;
+    }
+    if (s.has_cached && s.fg_hwnd == s.cached_hwnd && s.fg_pid == s.cached_pid) {
+        return SB_AX_READ_CACHED;
+    }
+    return SB_AX_READ_LIVE;
 }

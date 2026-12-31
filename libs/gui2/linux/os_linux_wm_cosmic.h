@@ -1,16 +1,18 @@
 // COSMIC active-toplevel lookup via ext_foreign_toplevel_list_v1 + zcosmic_toplevel_info_v1 (v2).
-// Included by os_linux_wm_active.h (keeps os_linux_wm.c and os_linux_wm_active.h under 800 lines).
+// Included by os_linux_wm_active.h and os_linux_paste.h (keeps callers under 800 lines).
 //
 // Uses self-contained sb_-prefixed wl_interface descriptors (matching shell_linux_wayland_proto.h)
 // over the already-linked libwayland-client, so zero new link dependencies are introduced.
-// Every roundtrip is bounded by a monotonic deadline so a stalled compositor can never hang.
+// Every wait and roundtrip is bounded by a monotonic deadline so a stalled compositor cannot hang.
 #pragma once
 
+#include "os_linux_internal.h"
 #include <wayland-client.h>
 
 #define SB_COSMIC_TOPLEVEL_STATE_ACTIVATED 2u
 #define WM_COSMIC_MAX_TOPLEVELS            128u
-#define WM_COSMIC_WL_TIMEOUT_MS            150u
+// Standalone lookup budget: slightly above cosmic-comp's ~150 ms toplevel state tick (#1567).
+#define WM_COSMIC_WL_TIMEOUT_MS            200u
 
 static const struct wl_interface *const sb_cosmic_null_types[5] = { NULL, NULL, NULL, NULL, NULL };
 
@@ -111,14 +113,13 @@ static const struct wl_interface sb_cosmic_tl_info_interface = {
 
 // ---- Listener state ----
 
+typedef bool (*WmCosmicIgnoreFn)(const char *app_id);
+
 typedef struct {
     struct wl_proxy *ext;
     struct wl_proxy *cosmic;
-    char             pending_app_id[128];
     char             app_id[128];
-    bool             has_pending_app_id;
-    bool             pending_activated;
-    bool             has_pending_state;
+    bool             has_state;
     bool             activated;
     bool             closed;
 } WmCosmicItem;
@@ -128,18 +129,11 @@ typedef struct {
     uint32_t         cosmic_info_name;
     bool             has_ext_list;
     bool             has_cosmic_info;
-    bool             info_done_seen;
     struct wl_proxy *ext_list;
     struct wl_proxy *cosmic_info;
     uint32_t         count;
     WmCosmicItem     items[WM_COSMIC_MAX_TOPLEVELS];
 } WmCosmicState;
-
-static inline uint64_t wm_cosmic_mono_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
-}
 
 static inline bool wm_cosmic_state_has_activated(const void *data, size_t size) {
     if (!data || size < sizeof(uint32_t)) return false;
@@ -152,33 +146,28 @@ static inline bool wm_cosmic_state_has_activated(const void *data, size_t size) 
     return false;
 }
 
-static void wm_cosmic_on_ext_closed(void *data, struct wl_proxy *p) {
-    (void)p;
-    ((WmCosmicItem *)data)->closed = true;
+static void wm_cosmic_on_tl_noop(void *data, struct wl_proxy *p) { (void)data; (void)p; }
+static void wm_cosmic_on_tl_str(void *data, struct wl_proxy *p, const char *s) { (void)data; (void)p; (void)s; }
+static void wm_cosmic_on_tl_obj(void *data, struct wl_proxy *p, struct wl_proxy *o) { (void)data; (void)p; (void)o; }
+static void wm_cosmic_on_tl_geom(void *data, struct wl_proxy *p, struct wl_proxy *o,
+                                 int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)data; (void)p; (void)o; (void)x; (void)y; (void)w; (void)h;
 }
 
-static void wm_cosmic_on_ext_done(void *data, struct wl_proxy *p) {
+static void wm_cosmic_on_closed(void *data, struct wl_proxy *p) {
     (void)p;
     WmCosmicItem *it = (WmCosmicItem *)data;
-    if (it->has_pending_app_id) {
-        snprintf(it->app_id, sizeof(it->app_id), "%s", it->pending_app_id);
-        it->has_pending_app_id = false;
-    }
+    it->closed = true;
+    it->activated = false;
 }
 
-static void wm_cosmic_on_ext_title(void *data, struct wl_proxy *p, const char *title) {
-    (void)data; (void)p; (void)title;
-}
-
+// Apply app_id and state immediately as they arrive; cosmic-comp sends zcosmic_toplevel_info_v1.done
+// a full ~150 ms tick after state, and state may arrive either before or after app_id (#1567).
 static void wm_cosmic_on_ext_app_id(void *data, struct wl_proxy *p, const char *app_id) {
     (void)p;
     WmCosmicItem *it = (WmCosmicItem *)data;
-    snprintf(it->pending_app_id, sizeof(it->pending_app_id), "%s", app_id ? app_id : "");
-    it->has_pending_app_id = true;
-}
-
-static void wm_cosmic_on_ext_ident(void *data, struct wl_proxy *p, const char *ident) {
-    (void)data; (void)p; (void)ident;
+    snprintf(it->app_id, sizeof(it->app_id), "%s", app_id ? app_id : "");
+    os_lin_trim_clean(it->app_id);
 }
 
 static const struct {
@@ -188,26 +177,18 @@ static const struct {
     void (*app_id)(void *, struct wl_proxy *, const char *);
     void (*identifier)(void *, struct wl_proxy *, const char *);
 } sb_ext_ft_handle_listener = {
-    wm_cosmic_on_ext_closed,
-    wm_cosmic_on_ext_done,
-    wm_cosmic_on_ext_title,
+    wm_cosmic_on_closed,
+    wm_cosmic_on_tl_noop,
+    wm_cosmic_on_tl_str,
     wm_cosmic_on_ext_app_id,
-    wm_cosmic_on_ext_ident,
+    wm_cosmic_on_tl_str,
 };
-
-static void wm_cosmic_on_tl_noop(void *data, struct wl_proxy *p) { (void)data; (void)p; }
-static void wm_cosmic_on_tl_str(void *data, struct wl_proxy *p, const char *s) { (void)data; (void)p; (void)s; }
-static void wm_cosmic_on_tl_obj(void *data, struct wl_proxy *p, struct wl_proxy *o) { (void)data; (void)p; (void)o; }
-static void wm_cosmic_on_tl_geom(void *data, struct wl_proxy *p, struct wl_proxy *o,
-                                 int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)data; (void)p; (void)o; (void)x; (void)y; (void)w; (void)h;
-}
 
 static void wm_cosmic_on_tl_state(void *data, struct wl_proxy *p, struct wl_array *state) {
     (void)p;
     WmCosmicItem *it = (WmCosmicItem *)data;
-    it->pending_activated = state ? wm_cosmic_state_has_activated(state->data, state->size) : false;
-    it->has_pending_state = true;
+    it->activated = state ? wm_cosmic_state_has_activated(state->data, state->size) : false;
+    it->has_state = true;
 }
 
 static const struct {
@@ -222,7 +203,7 @@ static const struct {
     void (*state)(void *, struct wl_proxy *, struct wl_array *);
     void (*geometry)(void *, struct wl_proxy *, struct wl_proxy *, int32_t, int32_t, int32_t, int32_t);
 } sb_cosmic_tl_handle_listener = {
-    wm_cosmic_on_tl_noop,
+    wm_cosmic_on_closed,
     wm_cosmic_on_tl_noop,
     wm_cosmic_on_tl_str,
     wm_cosmic_on_tl_str,
@@ -268,18 +249,6 @@ static void wm_cosmic_on_info_toplevel(void *data, struct wl_proxy *info, struct
     if (handle) wl_proxy_marshal_flags(handle, 0u, NULL, wl_proxy_get_version(handle), WL_MARSHAL_FLAG_DESTROY);
 }
 
-static void wm_cosmic_on_info_done(void *data, struct wl_proxy *info) {
-    (void)info;
-    WmCosmicState *st = (WmCosmicState *)data;
-    st->info_done_seen = true;
-    for (uint32_t i = 0u; i < st->count; i++) {
-        if (st->items[i].has_pending_state) {
-            st->items[i].activated = st->items[i].pending_activated;
-            st->items[i].has_pending_state = false;
-        }
-    }
-}
-
 static const struct {
     void (*toplevel)(void *, struct wl_proxy *, struct wl_proxy *);
     void (*finished)(void *, struct wl_proxy *);
@@ -287,7 +256,7 @@ static const struct {
 } sb_cosmic_tl_info_listener = {
     wm_cosmic_on_info_toplevel,
     wm_cosmic_on_tl_noop,
-    wm_cosmic_on_info_done,
+    wm_cosmic_on_tl_noop,
 };
 
 static void wm_cosmic_on_global(void *data, struct wl_registry *reg, uint32_t name,
@@ -322,14 +291,52 @@ static const struct wl_callback_listener sb_cosmic_sync_listener = {
     wm_cosmic_on_sync_done,
 };
 
-static int wm_cosmic_rem_ms(uint64_t deadline_ns) {
-    uint64_t now = wm_cosmic_mono_ns();
+static inline int wm_cosmic_rem_ms(uint64_t deadline_ns) {
+    uint64_t now = os_lin_mono_ns();
     if (now >= deadline_ns) return 0;
     uint64_t ms = (deadline_ns - now + 999999uLL) / 1000000uLL;
     return ms > (uint64_t)INT_MAX ? INT_MAX : (int)ms;
 }
 
-static bool wm_cosmic_roundtrip_until(struct wl_display *dpy, uint64_t deadline_ns) {
+// Flush queued requests (including get_cosmic_toplevel for toplevels created mid-wait) and dispatch
+// one batch of incoming Wayland events before deadline_ns. Returns false on timeout, hangup, or error.
+static inline bool wm_cosmic_dispatch_once(struct wl_display *dpy, uint64_t deadline_ns) {
+    int fd = wl_display_get_fd(dpy);
+    for (;;) {
+        if (wl_display_prepare_read(dpy) != 0) {
+            int n = wl_display_dispatch_pending(dpy);
+            if (n < 0) return false;
+            if (n > 0) return true;
+            if (wm_cosmic_rem_ms(deadline_ns) <= 0) return false;
+            continue;
+        }
+        while (wl_display_flush(dpy) < 0) {
+            if (errno != EAGAIN) { wl_display_cancel_read(dpy); return false; }
+            int rem = wm_cosmic_rem_ms(deadline_ns);
+            if (rem <= 0) { wl_display_cancel_read(dpy); return false; }
+            struct pollfd wp = { .fd = fd, .events = POLLOUT };
+            int wr = poll(&wp, 1, rem);
+            if (wr < 0 && errno == EINTR) continue;
+            if (wr <= 0 || (wp.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                wl_display_cancel_read(dpy);
+                return false;
+            }
+        }
+        int rem = wm_cosmic_rem_ms(deadline_ns);
+        if (rem <= 0) { wl_display_cancel_read(dpy); return false; }
+        struct pollfd rp = { .fd = fd, .events = POLLIN };
+        int rr = poll(&rp, 1, rem);
+        if (rr < 0 && errno == EINTR) { wl_display_cancel_read(dpy); continue; }
+        if (rr <= 0 || (rp.revents & (POLLERR | POLLNVAL)) || !(rp.revents & POLLIN)) {
+            wl_display_cancel_read(dpy);
+            return false;
+        }
+        if (wl_display_read_events(dpy) < 0) return false;
+        return wl_display_dispatch_pending(dpy) >= 0;
+    }
+}
+
+static inline bool wm_cosmic_roundtrip_until(struct wl_display *dpy, uint64_t deadline_ns) {
     struct wl_callback *cb = wl_display_sync(dpy);
     if (!cb) return false;
     bool done = false;
@@ -337,50 +344,20 @@ static bool wm_cosmic_roundtrip_until(struct wl_display *dpy, uint64_t deadline_
         wl_callback_destroy(cb);
         return false;
     }
-    int fd = wl_display_get_fd(dpy);
-    bool ok = false;
     while (!done) {
-        while (wl_display_prepare_read(dpy) != 0) {
-            if (wl_display_dispatch_pending(dpy) < 0) goto out;
-            if (done) { ok = true; goto out; }
-        }
-        while (wl_display_flush(dpy) < 0) {
-            if (errno != EAGAIN) { wl_display_cancel_read(dpy); goto out; }
-            int rem = wm_cosmic_rem_ms(deadline_ns);
-            if (rem <= 0) { wl_display_cancel_read(dpy); goto out; }
-            struct pollfd wp = { .fd = fd, .events = POLLOUT };
-            int wr = poll(&wp, 1, rem);
-            if (wr < 0 && errno == EINTR) continue;
-            if (wr <= 0 || (wp.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                wl_display_cancel_read(dpy);
-                goto out;
-            }
-        }
-        int rem = wm_cosmic_rem_ms(deadline_ns);
-        if (rem <= 0) { wl_display_cancel_read(dpy); goto out; }
-        struct pollfd rp = { .fd = fd, .events = POLLIN };
-        int rr = poll(&rp, 1, rem);
-        if (rr < 0 && errno == EINTR) { wl_display_cancel_read(dpy); continue; }
-        if (rr <= 0 || (!(rp.revents & POLLIN) && (rp.revents & (POLLERR | POLLHUP | POLLNVAL)))) {
-            wl_display_cancel_read(dpy);
-            goto out;
-        }
-        if (wl_display_read_events(dpy) < 0) goto out;
-        if (wl_display_dispatch_pending(dpy) < 0) goto out;
+        if (!wm_cosmic_dispatch_once(dpy, deadline_ns)) break;
     }
-    ok = true;
-out:
     wl_callback_destroy(cb);
-    return ok;
+    return done;
 }
 
-static inline bool wm_cosmic_pick_active(const WmCosmicState *st, char *id_out, size_t id_sz,
+static inline bool wm_cosmic_pick_active(const WmCosmicState *st, WmCosmicIgnoreFn ignore_fn,
+                                         char *id_out, size_t id_sz,
                                          char *name_out, size_t name_sz) {
     for (uint32_t i = 0u; i < st->count; i++) {
         const WmCosmicItem *it = &st->items[i];
-        if (it->closed || !it->app_id[0]) continue;
-        bool act = st->info_done_seen ? it->activated : it->pending_activated;
-        if (!act) continue;
+        if (it->closed || !it->app_id[0] || !it->activated) continue;
+        if (ignore_fn && ignore_fn(it->app_id)) continue;
         snprintf(id_out, id_sz, "%s", it->app_id);
         snprintf(name_out, name_sz, "%s", it->app_id);
         return true;
@@ -388,14 +365,36 @@ static inline bool wm_cosmic_pick_active(const WmCosmicState *st, char *id_out, 
     return false;
 }
 
-static bool wm_cosmic_active_app(char *id_out, size_t id_sz, char *name_out, size_t name_sz) {
+static inline bool wm_cosmic_has_pending_open(const WmCosmicState *st) {
+    for (uint32_t i = 0u; i < st->count; i++) {
+        const WmCosmicItem *it = &st->items[i];
+        if (it->closed || !it->cosmic) continue;
+        if (!it->has_state) return true;
+        if (it->activated && !it->app_id[0]) return true;
+    }
+    return false;
+}
+
+// Query the activated COSMIC toplevel over a single Wayland connection until deadline_ns.
+// Returns false immediately when the compositor does not advertise both required globals.
+// When wait_for_activation is true, keeps polling the same connection until a non-ignored toplevel
+// activates (or deadline_ns expires); when false, stops once every open toplevel has reported state.
+static inline bool wm_cosmic_wait_active_app(uint64_t deadline_ns, WmCosmicIgnoreFn ignore_fn,
+                                             bool wait_for_activation,
+                                             char *id_out, size_t id_sz,
+                                             char *name_out, size_t name_sz) {
+    if (!id_out || id_sz == 0u || !name_out || name_sz == 0u) return false;
+    id_out[0] = '\0';
+    name_out[0] = '\0';
+    if (wm_cosmic_rem_ms(deadline_ns) <= 0) return false;
+
     struct wl_display *dpy = wl_display_connect(NULL);
     if (!dpy) return false;
     WmCosmicState *st = (WmCosmicState *)calloc(1, sizeof(*st));
     if (!st) { wl_display_disconnect(dpy); return false; }
 
-    uint64_t deadline_ns = wm_cosmic_mono_ns() + (uint64_t)WM_COSMIC_WL_TIMEOUT_MS * 1000000uLL;
     bool found = false;
+    bool rt_ok = true;
     struct wl_registry *reg = wl_display_get_registry(dpy);
     if (!reg || wl_registry_add_listener(reg, &sb_cosmic_registry_listener, st) < 0) goto done;
     if (!wm_cosmic_roundtrip_until(dpy, deadline_ns)) goto done;
@@ -411,8 +410,19 @@ static bool wm_cosmic_active_app(char *id_out, size_t id_sz, char *name_out, siz
     (void)wl_proxy_add_listener(st->ext_list, (void (**)(void))&sb_ext_ft_list_listener, st);
 
     if (!wm_cosmic_roundtrip_until(dpy, deadline_ns)) goto done;
-    if (st->count > 0u && !wm_cosmic_roundtrip_until(dpy, deadline_ns)) goto done;
-    found = wm_cosmic_pick_active(st, id_out, id_sz, name_out, name_sz);
+    if (st->count > 0u) rt_ok = wm_cosmic_roundtrip_until(dpy, deadline_ns);
+
+    // cosmic-comp emits zcosmic_toplevel_handle_v1.state on a ~150 ms tick rather than before
+    // wl_display.sync (#1567). Keep this connection open and act on state without waiting for done.
+    for (;;) {
+        if (wm_cosmic_pick_active(st, ignore_fn, id_out, id_sz, name_out, name_sz)) {
+            found = true;
+            break;
+        }
+        if (!rt_ok) break;
+        if (!wait_for_activation && !wm_cosmic_has_pending_open(st)) break;
+        if (!wm_cosmic_dispatch_once(dpy, deadline_ns)) break;
+    }
 
 done:
     // Destroy extension handles before their ext_foreign_toplevel_handle_v1 peers, then disconnect.
@@ -426,4 +436,9 @@ done:
     wl_display_disconnect(dpy);
     free(st);
     return found;
+}
+
+static inline bool wm_cosmic_active_app(char *id_out, size_t id_sz, char *name_out, size_t name_sz) {
+    uint64_t deadline_ns = os_lin_mono_ns() + (uint64_t)WM_COSMIC_WL_TIMEOUT_MS * 1000000uLL;
+    return wm_cosmic_wait_active_app(deadline_ns, NULL, false, id_out, id_sz, name_out, name_sz);
 }

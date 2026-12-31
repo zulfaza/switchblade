@@ -13,6 +13,7 @@
 #include "accessibility_win_core.h"
 
 extern uint64_t blood_ui_post_event(uint64_t, uint64_t, uint64_t, int64_t, int64_t);
+extern void *ui_win_hwnd_for_host(uint64_t host);
 extern bool switchblade_win_source(HWND, char *, size_t, DWORD *);
 extern void switchblade_win_suppress_focus_restore(void);
 
@@ -534,14 +535,43 @@ uint64_t switchblade_mac_ai_capture_selection(uint64_t host) {
 
 uint64_t switchblade_mac_ax_read_context(uint64_t host, uint8_t *buf, uint64_t cap) {
     if (!host || !buf || !cap) return 0;
+    HWND panel = (HWND)ui_win_hwnd_for_host(host);
+    bool has_panel = panel != NULL && IsWindow(panel) != FALSE;
+    bool visible = has_panel && IsWindowVisible(panel) != FALSE;
+    HWND fg = (!has_panel || visible) ? NULL : GetForegroundWindow();
+    DWORD fg_pid = 0;
+    if (fg && !GetWindowThreadProcessId(fg, &fg_pid)) fg_pid = 0;
+    DWORD self_pid = fg ? GetCurrentProcessId() : 0;
     AcquireSRWLockShared(&sel_lock);
+    SbAxReadMode mode = sb_ax_read_mode((SbAxReadState){
+        .has_panel = has_panel,
+        .panel_visible = visible,
+        .has_cached = host == latest.host && latest.status != 0,
+        .panel_hwnd = (uintptr_t)panel,
+        .fg_hwnd = (uintptr_t)fg,
+        .fg_pid = (uint32_t)fg_pid,
+        .self_pid = (uint32_t)self_pid,
+        .cached_hwnd = (uintptr_t)latest.window,
+        .cached_pid = (uint32_t)latest.pid,
+    });
     int n = 0;
-    if (host == latest.host && latest.status) {
+    if (mode == SB_AX_READ_CACHED) {
         const char *text = latest.status == 2 ? latest.selected : "";
         n = snprintf((char *)buf, cap, "%d\t%lu\t%s\t%s\t\t\t%zu\n%s", latest.status,
                      latest.pid, latest.name, latest.bundle, strlen(text), text);
     }
     ReleaseSRWLockShared(&sel_lock);
+    if (mode == SB_AX_READ_LIVE) {
+        // A hidden system command needs live foreground app metadata without
+        // starting a UIA capture or overwriting a cached selection.
+        char name[512] = {0};
+        char app_id[2048] = {0};
+        if (!switchblade_win_app_identity(fg, fg_pid, name, sizeof(name), app_id, sizeof(app_id))) {
+            return 0;
+        }
+        n = snprintf((char *)buf, (size_t)cap, "9\t%lu\t%s\t%s\t\t\t0\n",
+                     (unsigned long)fg_pid, name, app_id);
+    }
     return n > 0 && (uint64_t)n < cap ? (uint64_t)n : 0;
 }
 

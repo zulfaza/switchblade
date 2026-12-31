@@ -1,0 +1,747 @@
+/// GFM-style Markdown pipe tables for Ask AI and AI Command transcripts: bounded pure parsing and
+/// proportional column layout (no host calls) plus viewport-culled rendering using real font widths.
+namespace switchblade
+
+priv const CHAT_TBL_MAX_COLS: u64 = 16
+priv const CHAT_TBL_MAX_ROWS: u64 = 256
+priv const CHAT_TBL_MAX_CELL_BYTES: u64 = 4096
+priv const CHAT_TBL_FONT_PT: f32 = TYPE_BODY
+priv const CHAT_TBL_CODE_PT: f32 = TYPE_CHIP
+priv const CHAT_TBL_LINE_H: f32 = 19.0
+priv const CHAT_TBL_PAD_Y: f32 = 6.0
+priv const CHAT_TBL_HDR_PAD_Y: f32 = 7.0
+priv const CHAT_TBL_CHIP_PAD: f32 = 3.5
+priv const CHAT_TBL_MIN_INNER: f32 = 8.0
+priv const CHAT_TBL_MIN_COL_FLOOR: f32 = 24.0
+priv const CHAT_TBL_MIN_WORD_CAP: f32 = 110.0
+priv const CHAT_TBL_SNAP_FULL: f32 = 0.88
+priv const CHAT_TBL_SLACK: f32 = 2.0
+priv const CHAT_TBL_BODY_ALPHA: f32 = 0.42
+
+@derive(Eq, Copy)
+pub enum ChatTableAlign { Left, Center, Right }
+
+pub struct ChatTableLine {
+    pub spans: Vec<ChatSpan>
+    pub w_pt: f32
+}
+
+pub struct ChatTableCell {
+    pub lines: Vec<ChatTableLine>
+}
+
+pub struct ChatTableRow {
+    pub top_y: f32
+    pub h_pt: f32
+    pub is_header: bool
+    pub cells: Vec<ChatTableCell>
+}
+
+/// One laid-out Markdown table in transcript coordinates (`x` starts at `CHAT_WASH_X`).
+pub struct ChatTable {
+    pub top_y: f32
+    pub bot_y: f32
+    pub w_pt: f32
+    pub header_h: f32
+    pub pad_x: f32
+    pub col_x: Vec<f32>
+    pub col_w: Vec<f32>
+    pub aligns: Vec<ChatTableAlign>
+    pub rows: Vec<ChatTableRow>
+}
+
+priv struct ChatTblRawRow {
+    cells: Vec<str>
+    total_cols: u64
+}
+
+priv struct ChatTblDelim {
+    aligns: Vec<ChatTableAlign>
+    total_cols: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_tbl_pad_x(ncols: u64) -> f32 {
+    if ncols <= 6 { 10.0 } else if ncols <= 10 { 7.0 } else { 4.0 }
+}
+
+/// Advance estimate scaled from `chat_approx_width` (13.5 pt prose / 12 pt mono) to table sizes.
+@budget(max_heap_allocs: 0)
+priv fn chat_tbl_approx_w(s: str, weight: u8) -> f32 {
+    if weight == 4 {
+        chat_approx_width(s, 4) * (CHAT_TBL_CODE_PT / 12.0)
+    } else {
+        chat_approx_width(s, weight) * (CHAT_TBL_FONT_PT / 13.5)
+    }
+}
+
+/// Unescape `\|` inside a table cell (including inside code spans, per GFM) while leaving `\\` and
+/// other escapes for `md_inline_runs`.
+priv fn chat_tbl_unescape_pipes(cell: str) -> str {
+    if !cell.contains("\\|") { return cell.clone() }
+    let n = cell.len()
+    let out = ""
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if cell.byte(i) == '\\' && i + 1 < n {
+            let nx = cell.byte(i + 1)
+            if nx == '|' {
+                out.push(cell[run..i])
+                out.push("|")
+                i += 2
+                run = i
+                continue
+            }
+            if nx == '\\' {
+                i += 2
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(cell[run..n])
+    out
+}
+
+priv fn chat_tbl_push_cell(mut cells: Vec<str>, mut total: u64, t: str, start: u64, end: u64) {
+    total += 1
+    if cells.len() < CHAT_TBL_MAX_COLS {
+        let raw = std.text.trim(t[start..end])
+        let capped = if raw.len() > CHAT_TBL_MAX_CELL_BYTES {
+            raw[0..std.text.floor_char_boundary(raw, CHAT_TBL_MAX_CELL_BYTES)].clone()
+        } else {
+            raw.clone()
+        }
+        cells.push(chat_tbl_unescape_pipes(capped))
+    }
+}
+
+/// Split one pipe-table row into trimmed cells, ignoring escaped `\|` and pipes inside inline code
+/// spans. Optional outer pipes are stripped; returns `.None` when no separator pipe is present or
+/// when the line is a bare `|`. Stored cells are capped at `CHAT_TBL_MAX_COLS`.
+priv fn chat_tbl_split_row(line: str) -> Option<ChatTblRawRow> {
+    let t = std.text.trim(line)
+    let n = t.len()
+    if n == 0 || !t.contains("|") { return .None }
+    let cells: Vec<str> = []
+    let total: u64 = 0
+    let has_pipe = false
+    let start: u64 = 0
+    let i: u64 = 0
+    if t.byte(0) == '|' {
+        has_pipe = true
+        start = 1
+        i = 1
+    }
+    while i < n {
+        if md_is_escape(t, i) {
+            i += 2
+        } else if t.byte(i) == '`' {
+            i = md_skip_backticks(t, i)
+        } else if t.byte(i) == '|' {
+            has_pipe = true
+            chat_tbl_push_cell(mut cells, mut total, t, start, i)
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if !has_pipe { return .None }
+    if start < n {
+        chat_tbl_push_cell(mut cells, mut total, t, start, n)
+    }
+    if total == 0 { return .None }
+    .Some(ChatTblRawRow { cells, total_cols: total })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_tbl_delim_cell(t: str, start: u64, end: u64) -> Option<ChatTableAlign> {
+    let s = start
+    let e = end
+    while s < e && md_is_hspace(t.byte(s)) { s += 1 }
+    while e > s && md_is_hspace(t.byte(e - 1)) { e -= 1 }
+    if s >= e { return .None }
+    let left = t.byte(s) == ':'
+    if left { s += 1 }
+    let right = e > s && t.byte(e - 1) == ':'
+    if right { e -= 1 }
+    if s >= e { return .None }
+    for k: u64 in s..e {
+        if t.byte(k) != '-' { return .None }
+    }
+    if left && right { .Some(ChatTableAlign.Center) }
+    else if right { .Some(ChatTableAlign.Right) }
+    else { .Some(ChatTableAlign.Left) }
+}
+
+/// Parse a GFM delimiter row (`| --- | :--- | :---: | ---: |`, with or without outer pipes).
+/// Every cell is validated, even beyond `CHAT_TBL_MAX_COLS`, without allocating past the cap.
+priv fn chat_tbl_parse_delim(line: str) -> Option<ChatTblDelim> {
+    let t = std.text.trim(line)
+    let n = t.len()
+    if n < 2 { return .None }
+    let has_pipe = false
+    let has_dash = false
+    for k: u64 in 0..n {
+        let b = t.byte(k)
+        if b == '|' { has_pipe = true }
+        else if b == '-' { has_dash = true }
+        else if b != ':' && b != ' ' && b != '\t' { return .None }
+    }
+    if !has_pipe || !has_dash { return .None }
+    let aligns: Vec<ChatTableAlign> = []
+    let total: u64 = 0
+    let start: u64 = if t.byte(0) == '|' { 1 } else { 0 }
+    let i = start
+    while i < n {
+        if t.byte(i) == '|' {
+            let al = chat_tbl_delim_cell(t, start, i) ?? return .None
+            if aligns.len() < CHAT_TBL_MAX_COLS { aligns.push(al) }
+            total += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        let al = chat_tbl_delim_cell(t, start, n) ?? return .None
+        if aligns.len() < CHAT_TBL_MAX_COLS { aligns.push(al) }
+        total += 1
+    }
+    if total == 0 { return .None }
+    .Some(ChatTblDelim { aligns, total_cols: total })
+}
+
+priv fn chat_tbl_run_style(style: MdStyle, base: ChatRunStyle, strong: ChatRunStyle) -> ChatRunStyle {
+    match style {
+        MdStyle.Plain => base
+        MdStyle.Strong => strong
+        MdStyle.Emphasis => chat_style_emphasis(base)
+        MdStyle.StrongEmphasis => chat_style_emphasis(strong)
+        MdStyle.Code => chat_style_code_chip()
+    }
+}
+
+/// Natural single-line width and capped widest unbreakable token width for one cell.
+priv fn chat_tbl_measure_cell(text: str, is_header: bool) -> (f32, f32) {
+    if text.len() == 0 { return (0.0, 0.0) }
+    let base = if is_header { chat_style_heading() } else { chat_style_body() }
+    let strong = if is_header { chat_style_heading() } else { chat_style_strong() }
+    let nat: f32 = 0.0
+    let min_w: f32 = 0.0
+    for run in md_inline_runs(text, false) {
+        let st = chat_tbl_run_style(run.style, base, strong)
+        let s = run.text
+        let rw = chat_tbl_approx_w(s, st.weight)
+        let chip_pad = if st.chip { CHAT_TBL_CHIP_PAD * 2.0 } else { 0.0 }
+        nat += rw + chip_pad
+        let n = s.len()
+        let i: u64 = 0
+        while i < n {
+            if s.byte(i) == ' ' {
+                i += 1
+                continue
+            }
+            let start = i
+            if !st.chip && chat_is_cjk_break(s, i, n) {
+                i = chat_next_scalar(s, i)
+            } else {
+                while i < n && s.byte(i) != ' ' && (st.chip || !chat_is_cjk_break(s, i, n)) {
+                    i = chat_next_scalar(s, i)
+                }
+            }
+            let tw = chat_tbl_approx_w(s[start..i], st.weight) + chip_pad
+            min_w = std.num.max(min_w, tw)
+        }
+    }
+    (nat, std.num.min(min_w, CHAT_TBL_MIN_WORD_CAP))
+}
+
+/// Proportional outer column widths fitting inside `max_w`. Narrow tables stay compact (snapping to
+/// `max_w` once close to full width); wide tables water-fill extra space above each column's
+/// minimum so short columns stay on one line and long columns share the remaining width.
+priv fn chat_tbl_col_widths(nat_inner: Vec<f32>, min_inner: Vec<f32>, pad_x: f32, max_w: f32) -> (Vec<f32>, f32) {
+    let ncols = nat_inner.len()
+    if ncols == 0 { return ([], 0.0) }
+    let pad2 = pad_x * 2.0
+    let nf = ncols.to_f32()
+    let nat_outer: Vec<f32> = []
+    let sum_nat: f32 = 0.0
+    for c: u64 in 0..ncols {
+        let w = std.num.max(nat_inner[c], CHAT_TBL_MIN_INNER) + pad2 + CHAT_TBL_SLACK
+        nat_outer.push(w)
+        sum_nat += w
+    }
+    if sum_nat <= max_w {
+        if sum_nat >= max_w * CHAT_TBL_SNAP_FULL && sum_nat > 0.0 {
+            let scale = max_w / sum_nat
+            let out: Vec<f32> = []
+            let used: f32 = 0.0
+            for c: u64 in 0..ncols {
+                let w = if c + 1 == ncols { std.num.max(max_w - used, pad2 + CHAT_TBL_MIN_INNER) } else { nat_outer[c] * scale }
+                out.push(w)
+                used += w
+            }
+            return (out, used)
+        }
+        return (nat_outer, sum_nat)
+    }
+
+    let avail = std.num.max(max_w - nf * pad2, nf * CHAT_TBL_MIN_INNER)
+    let inner: Vec<f32> = []
+    let sum_min: f32 = 0.0
+    for c: u64 in 0..ncols {
+        let floor_c = std.num.min(std.num.max(nat_inner[c], CHAT_TBL_MIN_INNER), CHAT_TBL_MIN_COL_FLOOR)
+        let mw = std.num.max(std.num.max(min_inner[c], floor_c), CHAT_TBL_MIN_INNER)
+        inner.push(mw)
+        sum_min += mw
+    }
+
+    if sum_min >= avail {
+        let eq = avail / nf
+        let floor_w = std.num.min(eq, CHAT_TBL_MIN_INNER)
+        let rem = std.num.max(avail - floor_w * nf, 0.0)
+        let over_sum: f32 = 0.0
+        for c: u64 in 0..ncols { over_sum += std.num.max(inner[c] - floor_w, 0.0) }
+        for c: u64 in 0..ncols {
+            inner[c] = if over_sum > 0.0 {
+                floor_w + rem * (std.num.max(inner[c] - floor_w, 0.0) / over_sum)
+            } else {
+                eq
+            }
+        }
+    } else {
+        let locked = Vec.filled(ncols, false)
+        let extra = avail - sum_min
+        let cap_demand = avail * 0.65
+        for _step: u64 in 0..ncols {
+            if extra <= 0.01 { break () }
+            let w_sum: f32 = 0.0
+            for c: u64 in 0..ncols {
+                if !locked[c] {
+                    let want = std.num.max(nat_inner[c] + CHAT_TBL_SLACK - inner[c], 0.0)
+                    w_sum += std.num.min(want, cap_demand)
+                }
+            }
+            if w_sum <= 0.01 { break () }
+            let settled = false
+            for c: u64 in 0..ncols {
+                if !locked[c] {
+                    let target = nat_inner[c] + CHAT_TBL_SLACK
+                    let want = std.num.max(target - inner[c], 0.0)
+                    let share = extra * (std.num.min(want, cap_demand) / w_sum)
+                    if inner[c] + share >= target {
+                        extra = std.num.max(extra - want, 0.0)
+                        inner[c] = std.num.max(inner[c], target)
+                        locked[c] = true
+                        settled = true
+                    }
+                }
+            }
+            if !settled {
+                for c: u64 in 0..ncols {
+                    if !locked[c] {
+                        let want = std.num.max(nat_inner[c] + CHAT_TBL_SLACK - inner[c], 0.0)
+                        inner[c] += extra * (std.num.min(want, cap_demand) / w_sum)
+                    }
+                }
+                break ()
+            }
+        }
+    }
+
+    let out: Vec<f32> = []
+    let used: f32 = 0.0
+    for c: u64 in 0..ncols {
+        let w = if c + 1 == ncols && used + inner[c] + pad2 > max_w {
+            std.num.max(max_w - used, pad2 + CHAT_TBL_MIN_INNER)
+        } else {
+            inner[c] + pad2
+        }
+        out.push(w)
+        used += w
+    }
+    (out, std.num.min(used, max_w))
+}
+
+priv struct ChatTblWrapCx {
+    lines: Vec<ChatTableLine> = []
+    spans: Vec<ChatSpan> = []
+    x: f32 = 0.0
+    max_w: f32 = 0.0
+    run_open: bool = false
+    run_text: str = ""
+    run_x: f32 = 0.0
+    run_w: f32 = 0.0
+    run_style: ChatRunStyle = ChatRunStyle { weight: 0, ink: Ink.Text, chip: false, marker: false }
+}
+
+priv fn tbl_close_run(mut wx: ChatTblWrapCx) {
+    if wx.run_open && wx.run_text.len() > 0 {
+        wx.spans.push(ChatSpan {
+            text: wx.run_text.clone(),
+            x_pt: wx.run_x,
+            w_pt: wx.run_w,
+            weight: wx.run_style.weight,
+            ink: wx.run_style.ink,
+            is_code_chip: wx.run_style.chip,
+            is_marker: false,
+        })
+        if wx.run_style.chip { wx.x += CHAT_TBL_CHIP_PAD }
+    }
+    wx.run_open = false
+    wx.run_text = ""
+    wx.run_w = 0.0
+}
+
+priv fn tbl_flush_line(mut wx: ChatTblWrapCx) {
+    tbl_close_run(mut wx)
+    let spans = std.mem.replace(mut wx.spans, [])
+    let line_w = wx.x
+    // Trim trailing spaces on the last plain span so center and right alignment sit optically true.
+    let ns = spans.len()
+    if ns > 0 && !spans[ns - 1].is_code_chip {
+        let orig_len = spans[ns - 1].text.len()
+        let last_x = spans[ns - 1].x_pt
+        let last_wt = spans[ns - 1].weight
+        let trimmed = std.text.trim_end(spans[ns - 1].text).clone()
+        if trimmed.len() < orig_len {
+            let new_w = chat_tbl_approx_w(trimmed, last_wt)
+            line_w = std.num.max(last_x + new_w, 0.0)
+            if trimmed.len() == 0 {
+                let _ = (try spans.pop()).ok()
+            } else {
+                spans[ns - 1].text = trimmed
+                spans[ns - 1].w_pt = new_w
+            }
+        }
+    }
+    if spans.len() > 0 {
+        wx.lines.push(ChatTableLine { spans, w_pt: line_w })
+    }
+    wx.x = 0.0
+}
+
+priv fn tbl_put(mut wx: ChatTblWrapCx, piece: str, w: f32, style: ChatRunStyle) {
+    if wx.run_open && wx.run_style == style && wx.run_text.len() + piece.len() <= CHAT_MAX_SPAN_BYTES {
+        wx.run_text.push(piece)
+        wx.run_w += w
+        wx.x += w
+    } else {
+        tbl_close_run(mut wx)
+        if style.chip { wx.x += CHAT_TBL_CHIP_PAD }
+        wx.run_open = true
+        wx.run_text = piece.clone()
+        wx.run_x = wx.x
+        wx.run_w = w
+        wx.run_style = style
+        wx.x += w
+    }
+}
+
+priv fn tbl_put_str(mut wx: ChatTblWrapCx, s: str, style: ChatRunStyle) {
+    if s.len() == 0 { return () }
+    if s.len() <= CHAT_MAX_SPAN_BYTES {
+        tbl_put(mut wx, s, chat_tbl_approx_w(s, style.weight), style)
+    } else {
+        for chunk in chat_split_utf8_80(s) {
+            tbl_put(mut wx, chunk, chat_tbl_approx_w(chunk, style.weight), style)
+        }
+    }
+}
+
+priv fn tbl_put_hard(mut wx: ChatTblWrapCx, word: str, style: ChatRunStyle) {
+    if wx.x > 0.5 { tbl_flush_line(mut wx) }
+    let chip_tail = if style.chip { CHAT_TBL_CHIP_PAD } else { 0.0 }
+    let at: u64 = 0
+    let start: u64 = 0
+    let piece_w: f32 = 0.0
+    while at < word.len() {
+        let nx = chat_next_scalar(word, at)
+        let cw = chat_tbl_approx_w(word[at..nx], style.weight)
+        let lead = if style.chip && !(wx.run_open && wx.run_style == style) { CHAT_TBL_CHIP_PAD } else { 0.0 }
+        let overflow = wx.x + lead + piece_w + cw + chip_tail > wx.max_w
+        if at > start && (overflow || nx - start > CHAT_MAX_SPAN_BYTES) {
+            tbl_put(mut wx, word[start..at].clone(), piece_w, style)
+            if overflow { tbl_flush_line(mut wx) }
+            start = at
+            piece_w = 0.0
+        }
+        if wx.x + piece_w + cw + chip_tail > wx.max_w && wx.x > 0.5 {
+            tbl_flush_line(mut wx)
+        }
+        piece_w += cw
+        at = nx
+    }
+    if at > start { tbl_put(mut wx, word[start..at].clone(), piece_w, style) }
+}
+
+priv fn tbl_put_word(mut wx: ChatTblWrapCx, word: str, style: ChatRunStyle) {
+    let vis = std.text.trim_end(word)
+    if vis.len() == 0 {
+        if wx.x > 0.5 { tbl_put_str(mut wx, word, style) }
+        return ()
+    }
+    let w_vis = chat_tbl_approx_w(vis, style.weight)
+    let same_chip = style.chip && wx.run_open && wx.run_style == style
+    let chip_extra = if style.chip { if same_chip { CHAT_TBL_CHIP_PAD } else { CHAT_TBL_CHIP_PAD * 2.0 } } else { 0.0 }
+    let close_prev = if wx.run_open && wx.run_style.chip && wx.run_style != style { CHAT_TBL_CHIP_PAD } else { 0.0 }
+    let full_chip = if style.chip { CHAT_TBL_CHIP_PAD * 2.0 } else { 0.0 }
+    if w_vis + full_chip > wx.max_w {
+        tbl_put_hard(mut wx, word, style)
+    } else {
+        if wx.x + close_prev + w_vis + chip_extra > wx.max_w && wx.x > 0.5 {
+            tbl_flush_line(mut wx)
+        }
+        tbl_put_str(mut wx, word, style)
+    }
+}
+
+priv fn chat_tbl_wrap_cell(text: str, inner_w: f32, is_header: bool) -> ChatTableCell {
+    if text.len() == 0 { return ChatTableCell { lines: [] } }
+    let base = if is_header { chat_style_heading() } else { chat_style_body() }
+    let strong = if is_header { chat_style_heading() } else { chat_style_strong() }
+    let wx = ChatTblWrapCx { max_w: std.num.max(inner_w, CHAT_TBL_MIN_INNER) }
+    for run in md_inline_runs(text, false) {
+        let style = chat_tbl_run_style(run.style, base, strong)
+        let s = run.text
+        let n = s.len()
+        let i: u64 = 0
+        while i < n {
+            let start = i
+            if !style.chip && chat_is_cjk_break(s, i, n) {
+                i = chat_next_scalar(s, i)
+            } else {
+                while i < n && s.byte(i) != ' ' && (style.chip || !chat_is_cjk_break(s, i, n)) {
+                    i = chat_next_scalar(s, i)
+                }
+            }
+            while i < n && s.byte(i) == ' ' { i += 1 }
+            tbl_put_word(mut wx, s[start..i].clone(), style)
+        }
+    }
+    if wx.spans.len() > 0 || (wx.run_open && wx.run_text.len() > 0) {
+        tbl_flush_line(mut wx)
+    }
+    ChatTableCell { lines: wx.lines }
+}
+
+priv fn chat_tbl_normalize_cells(raw: Vec<str>, ncols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for c: u64 in 0..ncols {
+        if c < raw.len() { out.push(raw[c].clone()) } else { out.push("") }
+    }
+    out
+}
+
+/// If `raw_lines[start..]` begins a GFM pipe table (header + matching delimiter row), lay it out
+/// into `cx.tables`, advance `cx.y`, and return the index of the first line after the table.
+/// Returns `0` when `start` is not a table.
+priv fn chat_try_layout_table(mut cx: ChatLayoutCx, raw_lines: Vec<str>, start: u64) -> u64 {
+    if start + 1 >= raw_lines.len() { return 0 }
+    let hdr_line = strip_cr(raw_lines[start])
+    let delim_line = strip_cr(raw_lines[start + 1])
+    let delim = chat_tbl_parse_delim(delim_line) ?? return 0
+    if !(md_block(hdr_line) is .Para { .. }) { return 0 }
+    let hdr = chat_tbl_split_row(hdr_line) ?? return 0
+    if hdr.total_cols != delim.total_cols { return 0 }
+
+    let ncols = delim.aligns.len()
+    if ncols == 0 { return 0 }
+    let raw_rows: Vec<Vec<str>> = [chat_tbl_normalize_cells(hdr.cells, ncols)]
+    let j = start + 2
+    while j < raw_lines.len() && raw_rows.len() < CHAT_TBL_MAX_ROWS + 1 {
+        let line = strip_cr(raw_lines[j])
+        if std.text.trim(line).len() == 0 { break () }
+        if !(md_block(line) is .Para { .. }) { break () }
+        let .Some(row) = chat_tbl_split_row(line) else { break () }
+        raw_rows.push(chat_tbl_normalize_cells(row.cells, ncols))
+        j += 1
+    }
+
+    let nat_inner: Vec<f32> = Vec.filled(ncols, 0.0)
+    let min_inner: Vec<f32> = Vec.filled(ncols, 0.0)
+    for ri: u64 in 0..raw_rows.len() {
+        let is_hdr = ri == 0
+        for c: u64 in 0..ncols {
+            let (nw, mw) = chat_tbl_measure_cell(raw_rows[ri][c], is_hdr)
+            nat_inner[c] = std.num.max(nat_inner[c], nw)
+            min_inner[c] = std.num.max(min_inner[c], mw)
+        }
+    }
+
+    let pad_x = chat_tbl_pad_x(ncols)
+    let (col_w, w_pt) = chat_tbl_col_widths(nat_inner, min_inner, pad_x, CHAT_WASH_W)
+    let col_x: Vec<f32> = []
+    let acc_x: f32 = 0.0
+    for c: u64 in 0..ncols {
+        col_x.push(acc_x)
+        acc_x += col_w[c]
+    }
+
+    if !cx.at_answer_start && !cx.no_gap { cx.pending_gap = true }
+    cx_begin_block(mut cx, 0.0)
+    let top_y = cx.y
+    let y = top_y
+    let rows: Vec<ChatTableRow> = []
+    let header_h: f32 = 0.0
+    for ri: u64 in 0..raw_rows.len() {
+        let is_hdr = ri == 0
+        let cells: Vec<ChatTableCell> = []
+        let max_lines: u64 = 1
+        for c: u64 in 0..ncols {
+            let inner_w = std.num.max(col_w[c] - pad_x * 2.0, CHAT_TBL_MIN_INNER)
+            let cell = chat_tbl_wrap_cell(raw_rows[ri][c], inner_w, is_hdr)
+            max_lines = std.num.max(max_lines, cell.lines.len())
+            cells.push(cell)
+        }
+        let pad_y = if is_hdr { CHAT_TBL_HDR_PAD_Y } else { CHAT_TBL_PAD_Y }
+        let h_pt = pad_y * 2.0 + max_lines.to_f32() * CHAT_TBL_LINE_H
+        if is_hdr { header_h = h_pt }
+        rows.push(ChatTableRow { top_y: y, h_pt, is_header: is_hdr, cells })
+        y += h_pt
+    }
+
+    cx.tables.push(ChatTable {
+        top_y,
+        bot_y: y,
+        w_pt,
+        header_h,
+        pad_x,
+        col_x,
+        col_w,
+        aligns: delim.aligns,
+        rows,
+    })
+    cx.y = y
+    cx.pending_gap = true
+    cx_flags(mut cx, false, false, false)
+    j
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_tbl_span_size(sp: ChatSpan) -> f32 {
+    if sp.is_code_chip { CHAT_TBL_CODE_PT } else { CHAT_TBL_FONT_PT }
+}
+
+priv fn chat_tbl_line_real_w(line: ChatTableLine) -> f32 needs { TextMeasure } {
+    let w: f32 = 0.0
+    for sp in line.spans {
+        let sw = view_text_w(sp.text, chat_tbl_span_size(sp), sp.weight.to_u64())
+        w += if sp.is_code_chip { sw + CHAT_TBL_CHIP_PAD * 2.0 } else { sw }
+    }
+    w
+}
+
+priv fn chat_tbl_emit_cell_line(
+    mut vs: LauncherViewState,
+    line: ChatTableLine,
+    cell_x: f32,
+    inner_w: f32,
+    ly: f32,
+    align: ChatTableAlign,
+    clip: ui.Rect,
+) needs { TextMeasure } {
+    let ns = line.spans.len()
+    if ns == 0 { return () }
+    let sx = match align {
+        ChatTableAlign.Left => cell_x
+        ChatTableAlign.Center => cell_x + std.num.max((inner_w - chat_tbl_line_real_w(line)) * 0.5, 0.0)
+        ChatTableAlign.Right => cell_x + std.num.max(inner_w - chat_tbl_line_real_w(line), 0.0)
+    }
+    for si: u64 in 0..ns {
+        let sp = line.spans[si]
+        let fsz = chat_tbl_span_size(sp)
+        let need_w = si + 1 < ns || sp.is_code_chip
+        let w_pt = if need_w { view_text_w(sp.text, fsz, sp.weight.to_u64()) } else { sp.w_pt }
+        if sp.is_code_chip {
+            let pill = ui.Rect { x: sx, y: ly + 1.5, w: w_pt + CHAT_TBL_CHIP_PAD * 2.0, h: CHAT_TBL_LINE_H - 3.0 }
+            view_fill(mut vs, pill, clip, 4.5, view_glass_themed(vs.th, GlassTone.ChipActive))
+            let tx = sx + CHAT_TBL_CHIP_PAD
+            view_ink_text(mut vs, ui.Rect { x: tx, y: ly + 0.5, w: w_pt + 8.0, h: CHAT_TBL_LINE_H }, clip, sp.text, fsz, sp.weight, 0, sp.ink, State.Rest)
+            sx += w_pt + CHAT_TBL_CHIP_PAD * 2.0
+        } else {
+            let box_w = std.num.max(clip.right() - sx + 8.0, w_pt + 8.0)
+            view_ink_text(mut vs, ui.Rect { x: sx, y: ly, w: box_w, h: CHAT_TBL_LINE_H }, clip, sp.text, fsz, sp.weight, 0, sp.ink, State.Rest)
+            sx += w_pt
+        }
+    }
+}
+
+/// Draw visible Markdown tables: a quiet sunken container with a rounded subtle border, a lightly
+/// tinted header row, hairline horizontal row dividers (no vertical gridlines), and per-cell clipped
+/// inline spans aligned with real measured font widths.
+priv fn chat_emit_tables(
+    mut vs: LauncherViewState,
+    chat: ChatState,
+    vp_top: f32,
+    vp_clip: ui.Rect,
+    scroll_y: f32,
+    clock: ChatClock,
+) needs { TextMeasure } {
+    if chat.tables.len() == 0 { return () }
+    let sy = snap_scroll_y(scroll_y)
+    let base_fade = vs.fade
+    let body_fill = vs.th.surface_row(Surface.Sunken, State.Rest).with_alpha(CHAT_TBL_BODY_ALPHA)
+    let hdr_fill = view_glass_themed(vs.th, GlassTone.Card)
+    let rim_col = vs.th.border(Border.Subtle, State.Rest)
+    let row_div_col = vs.th.border(Border.Hairline, State.Rest)
+    for tbl in chat.tables {
+        let (a, dy) = chat_entry_fx(chat_entry_p(chat, tbl.top_y, clock))
+        let origin_y = vp_top + CHAT_VP_PAD_TOP - sy + dy
+        let ty_top = origin_y + tbl.top_y
+        let ty_bot = origin_y + tbl.bot_y
+        if ty_bot < vp_top || ty_top > CHAT_VP_BOTTOM { continue }
+        vs.fade = base_fade * a
+        let tbl_r = ui.Rect { x: CHAT_WASH_X, y: ty_top, w: tbl.w_pt, h: ty_bot - ty_top }
+        view_fill(mut vs, tbl_r, vp_clip, RADIUS_INNER, body_fill)
+
+        let (hdr, _) = tbl_r.split_top(tbl.header_h, 0.0)
+        let hdr_y0 = std.num.max(hdr.y, vp_clip.y)
+        let hdr_y1 = std.num.min(hdr.bottom(), vp_clip.bottom())
+        if hdr_y1 > hdr_y0 {
+            let hdr_clip = ui.Rect { x: vp_clip.x, y: hdr_y0, w: vp_clip.w, h: hdr_y1 - hdr_y0 }
+            view_fill(mut vs, tbl_r, hdr_clip, RADIUS_INNER, hdr_fill)
+        }
+
+        let bleed = std.num.min(tbl.pad_x * 0.5, 4.0)
+        let ncols = tbl.col_w.len()
+        for ri: u64 in 0..tbl.rows.len() {
+            let row = tbl.rows[ri]
+            let ry = origin_y + row.top_y
+            if ry > CHAT_VP_BOTTOM { break () }
+            if ry + row.h_pt < vp_top { continue }
+            if ri > 0 && ry >= vp_top - RULE_W && ry <= CHAT_VP_BOTTOM {
+                let div_col = if ri == 1 { rim_col } else { row_div_col }
+                let div_r = ui.Rect { x: tbl_r.x + RULE_W, y: snap_half_pt(ry), w: std.num.max(tbl_r.w - RULE_W * 2.0, 0.0), h: RULE_W }
+                view_fill(mut vs, div_r, vp_clip, 0.0, div_col)
+            }
+            let pad_y = if row.is_header { CHAT_TBL_HDR_PAD_Y } else { CHAT_TBL_PAD_Y }
+            let cy0 = std.num.max(ry, vp_clip.y)
+            let cy1 = std.num.min(ry + row.h_pt, vp_clip.bottom())
+            if cy1 <= cy0 { continue }
+            for c: u64 in 0..ncols {
+                if c >= row.cells.len() { break () }
+                let cell = row.cells[c]
+                if cell.lines.len() == 0 { continue }
+                let cell_x = tbl_r.x + tbl.col_x[c] + tbl.pad_x
+                let inner_w = std.num.max(tbl.col_w[c] - tbl.pad_x * 2.0, CHAT_TBL_MIN_INNER)
+                let cx0 = std.num.max(cell_x - bleed, vp_clip.x)
+                let cx1 = std.num.min(cell_x + inner_w + bleed, std.num.min(tbl_r.right() - RULE_W, vp_clip.right()))
+                if cx1 <= cx0 { continue }
+                let cell_clip = ui.Rect { x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 }
+                let align = tbl.aligns[c]
+                for li: u64 in 0..cell.lines.len() {
+                    let ly = ry + pad_y + li.to_f32() * CHAT_TBL_LINE_H
+                    if ly + CHAT_TBL_LINE_H < vp_top || ly > CHAT_VP_BOTTOM { continue }
+                    chat_tbl_emit_cell_line(mut vs, cell.lines[li], cell_x, inner_w, ly, align, cell_clip)
+                }
+            }
+        }
+
+        // Draw the outer rounded rim last so header tint and row dividers stay cleanly inside it.
+        view_box(mut vs, tbl_r, vp_clip, RADIUS_INNER, RULE_W, ui.Color.clear(), rim_col)
+    }
+    vs.fade = base_fade
+}

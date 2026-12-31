@@ -674,3 +674,120 @@ test "Hyprland Wayland stays unbound without a portal trigger and directs users 
         }
     }
 }
+
+test "macOS Hyperkey off shows four-modifier shortcuts as ✦ and keeps ⌃⌥⌘ explicit (#1543)" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = rec_launcher()
+            st.platform = Platform.MacOS
+            st.overrides.hyperkey = HyperkeyConfig { enabled: false, shift: false }
+            st.panel.hyperkey_status = HyperkeyStatus.Off
+
+            let four_mods = MOD_HYPER | MOD_SHIFT
+            let three_mods = MOD_HYPER
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:windows", 9, four_mods, format_hotkey_label(four_mods, 'v'))
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:emoji", 40, three_mods, format_hotkey_label(three_mods, 'k'))
+            let summon_four = SummonHotkey.Custom { mac_keycode: 49, mods: four_mods }
+            let summon_three = SummonHotkey.Custom { mac_keycode: 49, mods: three_mods }
+            st.overrides.summon_hotkey = summon_four
+            st.panel.active_summon_hotkey = summon_four
+            st.panel.active_hotkey_registered = true
+            app_sync_hotkey_cmds(mut st)
+            let saved_hotkeys = st.overrides.hotkeys.clone()
+
+            // Direct label formatting with Hyperkey off (regardless of stored shift flag).
+            assert app_hotkey_label(st, "✦⇧V") == "✦V"
+            assert app_hotkey_label(st, "⌃⌥⌘⇧V") == "✦V"
+            assert app_hotkey_label(st, "✦K") == "⌃⌥⌘K"
+            assert app_hotkey_label(st, "⌃⌥⌘K") == "⌃⌥⌘K"
+            assert app_hotkey_label(st, "⌘⇧V") == "⌘⇧V"
+            st.overrides.hyperkey = HyperkeyConfig { enabled: false, shift: true }
+            assert app_hotkey_label(st, "✦⇧V") == "✦V"
+            assert app_hotkey_label(st, "✦K") == "⌃⌥⌘K"
+            st.overrides.hyperkey = HyperkeyConfig { enabled: false, shift: false }
+
+            // Root rendered mini keycaps.
+            st.mode = ViewMode.Root
+            st.query = "s"
+            st.rows = [
+                DisplayRow { kind: DisplayRowKind.Command, title: "Switch Window", subtitle: "", kind_label: "Command", copy_text: "", uri_key: "cmd:windows" },
+                DisplayRow { kind: DisplayRowKind.Command, title: "Emoji", subtitle: "", kind_label: "Command", copy_text: "", uri_key: "cmd:emoji" },
+            ]
+            let ry0 = root_viewport(st).row_y(0.0, 0)
+            let ry1 = root_viewport(st).row_y(0.0, 1)
+            let _ = rec_snapshot(mut vs, st)
+            assert rec_row_caps(vs, ry0) == "✦V"
+            assert rec_row_caps(vs, ry1) == "⌃⌥⌘K"
+
+            // Settings > Hotkeys rows, UI snapshot, and Summon Hotkey.
+            st.mode = ViewMode.Settings
+            st.query = ""
+            st.panel.settings.tab = SettingsSection.Hotkeys
+            assert rec_hotkey_row_label(st, "cmd:windows") == "✦V"
+            assert rec_hotkey_row_label(st, "cmd:emoji") == "⌃⌥⌘K"
+            assert settings_snapshot(st).summon_hotkey == "✦Space"
+            assert app_summon_hotkey_compact_label(st, summon_three) == "⌃⌥⌘Space"
+            let set_snap = rec_snapshot(mut vs, st)
+            assert rec_find(set_snap, "hotkey:cmd:windows") is .Some(UiElement { value: "✦V", .. })
+            assert rec_find(set_snap, "hotkey:cmd:emoji") is .Some(UiElement { value: "⌃⌥⌘K", .. })
+            for c in st.catalog.cmds {
+                if c.action is SystemAction.ToggleSummonHotkey {
+                    assert c.subtitle.contains("✦Space") && !c.subtitle.contains("✦⇧Space") && !c.subtitle.contains("⌃⌥⌘⇧Space")
+                }
+            }
+
+            // Summon hotkey recorder and apply toast.
+            app_open_summon_hotkey_recorder(mut st, host)
+            assert st.overlay.actions.rec.existing == "✦Space"
+            app_recorder_close(mut st, host)
+            assert app_apply_summon_hotkey(mut st, host, summon_three, false) == .Ok("Summon hotkey set to ⌃⌥⌘Space")
+            assert app_apply_summon_hotkey(mut st, host, summon_four, false) == .Ok("Summon hotkey set to ✦Space")
+
+            // Hotkey recorder: existing, held modifiers, and conflict offer keep canonical pending label.
+            app_open_hotkey_recorder(mut st, host, "cmd:windows", "Switch Window")
+            assert st.overlay.actions.rec.existing == "✦V"
+            assert rec_find(rec_snapshot(mut vs, st), "popover:hotkey") is .Some(UiElement { value: "✦V", .. })
+            rec_mods(mut st, mut vs, host, three_mods, 10)
+            assert st.overlay.actions.rec.chord() == "⌃⌥⌘"
+            rec_mods(mut st, mut vs, host, four_mods, 11)
+            assert st.overlay.actions.rec.chord() == "✦"
+            app_recorder_close(mut st, host)
+
+            app_open_hotkey_recorder(mut st, host, "cmd:emoji", "Emoji")
+            assert st.overlay.actions.rec.existing == "⌃⌥⌘K"
+            rec_key(mut st, mut vs, host, 'v', 9, four_mods, 12)
+            assert st.overlay.actions.rec.chord() == "✦V"
+            assert st.overlay.actions.rec.pending is .Some(UserHotkey { label: "✦⇧V", .. })
+            app_recorder_close(mut st, host)
+
+            // Stored chords, TSV encoding, and conflict matching remain unchanged.
+            assert st.overrides.hotkeys == saved_hotkeys
+            let raw = OverrideStore.encode_tsv(st.overrides)
+            assert raw.contains("H\tcmd:windows\t15\t9\t✦⇧V\n")
+            assert raw.contains("H\tcmd:emoji\t13\t40\t✦K\n")
+            assert !hotkey_chords_match(Platform.MacOS, 9, four_mods, 9, three_mods)
+
+            // Enabled but inactive Hyperkey stays spelled out for every non-Active status.
+            for shift in [false, true] {
+                st.overrides.hyperkey = HyperkeyConfig { enabled: true, shift }
+                for status in [HyperkeyStatus.NeedsAccessibility, HyperkeyStatus.NeedsInputMonitoring, HyperkeyStatus.Pending, HyperkeyStatus.Failed] {
+                    st.panel.hyperkey_status = status
+                    assert app_hotkey_label(st, "✦⇧V") == "⌃⌥⌘⇧V"
+                    assert app_hotkey_label(st, "✦K") == "⌃⌥⌘K"
+                }
+            }
+
+            // Linux and Windows keep canonical labels when Hyperkey is off.
+            st.overrides.hyperkey = HyperkeyConfig { enabled: false, shift: false }
+            st.panel.hyperkey_status = HyperkeyStatus.Off
+            st.platform = Platform.Linux
+            assert shortcut_text(st.platform, app_hotkey_label(st, "✦⇧V")) == "Super+Ctrl+Alt+Shift+V"
+            assert shortcut_text(st.platform, app_hotkey_label(st, "✦K")) == "Super+Ctrl+Alt+K"
+            st.platform = Platform.Windows
+            assert shortcut_text(st.platform, app_hotkey_label(st, "✦⇧V")) == "Win+Ctrl+Alt+Shift+V"
+            assert shortcut_text(st.platform, app_hotkey_label(st, "✦K")) == "Win+Ctrl+Alt+K"
+        }
+    }
+}

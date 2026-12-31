@@ -120,6 +120,7 @@ priv fn idx_path_allowed(comps: Vec<str>, is_dir: bool, depth: u32, max_depth: u
         if k == last {
             if lower.ends_with(".app") { return false }
             if is_dir && is_excluded_dir(c) { return false }
+            if !is_dir && std.os.windows() && is_excluded_file_win(c) { return false }
         } else if idx_is_bundle(lower) || is_excluded_dir(c) {
             return false
         }
@@ -184,6 +185,7 @@ priv fn idx_upsert_cached(mut idx: SearchIndex, abs_path: str, home: str, root: 
     let name = comps[comps.len() - 1].clone()
     let last_slash = abs_path.len() - name.len() - 1
     if !idx_path_allowed(comps, is_dir, depth, max_depth) { return false }
+    if std.os.windows() && is_win_drive_root(base) && is_excluded_drive_root_dir_win(comps[0]) && (is_dir || comps.len() > 1) { return false }
     let lower = idx_lower(name)
     // Package folders (e.g. .xcodeproj, .framework) are indexed as single leaf entries without descending.
     let entry_is_dir = is_dir && !idx_is_bundle(lower)
@@ -247,6 +249,7 @@ priv fn idx_root_covers(parent: str, child: str, win: bool) -> bool {
     let comps: Vec<str> = [part.clone() for part in std.text.split(rel_norm, "/")]
     if comps.len() == 0 { return false }
     if win {
+        if is_win_drive_root(parent) && is_excluded_drive_root_dir_win(comps[0]) { return false }
         for c in comps { if is_excluded_dir_win(c) { return false } }
     }
     let depth = comps.len().to_u32()
@@ -377,9 +380,11 @@ priv fn idx_scan_dir_files_only(
         let dir_info = IndexDir { path: cur_dir.clone(), lower: dir_lower, disp: dir_disp }
         let scan_cap = std.num.min(max_entries, INDEX_LIVE_CAP)
         let has_filter = !filter.is_empty()
+        let at_win_root = std.os.windows() && is_win_drive_root(cur_dir)
         for item in items {
             if idx.recs.len() >= max_entries { break () }
             let is_dir = item.kind is std.sys.FileKind.Dir
+            if at_win_root && is_dir && is_excluded_drive_root_dir_win(item.name) { continue }
             if !(item.kind is std.sys.FileKind.Symlink) && idx_scan_entry_allowed(item.name, item.hidden, is_dir, skip_profile_appdata) {
                 if is_dir {
                     let lower = idx_lower(item.name)
@@ -561,7 +566,8 @@ priv fn idx_files_soa_impl(home: str, custom_roots: Vec<str>, max_depth: u32, ma
         let walk_platform = if std.os.windows() { Platform.Windows } else { filter.platform }
         let base_home = if home.len() == 0 { "" } else { home[0..path_trimmed_len_on(home, walk_platform.is_windows())].clone() }
         let walk_home = base_home.len() > 0 && (filter.is_empty() || !filter.excludes_dir_subtree(base_home))
-        let extras = resolve_include_folders(include_folders, base_home, walk_platform)
+        let sys_drive = if walk_platform.is_windows() { win_system_drive_letter(win_env) } else { 0 }
+        let extras = resolve_include_folders_with_sys(include_folders, base_home, walk_platform, sys_drive)
         let prio: Vec<WalkNode> = []
         let rest: Vec<WalkNode> = []
         let skip_dirs: Vec<str> = []
@@ -600,6 +606,7 @@ priv fn idx_files_soa_impl(home: str, custom_roots: Vec<str>, max_depth: u32, ma
                 }
             }
             let extra_skip: Vec<str> = if walk_home { [base_home.clone()] } else { [] }
+            for pd in prio_dirs { extra_skip.push(pd.clone()) }
             idx_drain_walk(mut idx, mut extra_q, base_home, max_depth, max_entries, extra_skip, filter)
         }
         if walk_home {

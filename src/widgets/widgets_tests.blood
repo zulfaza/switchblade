@@ -550,3 +550,205 @@ test "OpenCode widget uses singular for one turn and plural otherwise (#1368)" {
     let c2 = build_active_root_widgets(LiveWidgetsState { widgets_cfg: cfg }, WeatherState.new(), ClipboardHistory.new(), chat, CatalogIndex.new(), OverrideStore.new(), 1_800_000_000, 0)
     assert c2.len() == 1 && c2[0].trail == "2 turns"
 }
+
+test "cached auto-location refreshes in background after restart without IP geolocation (#1556)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let host = HostHandle { raw: 1 }
+        let night_s = days_from_civil(2026, 12, 14) * DT_DAY_S + 23 * 3600
+        let night_rec = "NOW\tAustin, Texas\t480\t460\t0\t0\t60\t50\t180\t1\t$night_s\n"
+
+        // Foreground auto-location completion saves coords in weather-cache.tsv only, never weather.tsv.
+        let s1 = test_launcher(ViewMode.Weather, false)
+        s1.weather.units = WeatherUnits.Imperial
+        assert WeatherState.begin_request(mut s1.weather, "", night_s)
+        s1.live.http.wx.auto_lat = 30.2672
+        s1.live.http.wx.auto_lon = -97.7431
+        s1.live.http.wx.auto_label = "Austin, Texas"
+        s1.live.http.wx.auto_tz_name = "America/Chicago"
+        app_weather_apply_record(mut s1, night_rec, night_s, 100)
+        assert s1.weather.prefs_tsv() == "\n"
+        let cached = s1.weather.cache_tsv(night_rec)
+        assert cached == "CITY\t\nAUTO\t30.2672\t-97.7431\tAustin, Texas\tAmerica/Chicago\n$night_rec"
+
+        // Restart 9 hours later (e.g. overnight): fresh WeatherNetState, restored cache.
+        let morning_s = night_s + 9 * 3600
+        let reboot = test_launcher(ViewMode.Root, false)
+        reboot.headless = false
+        reboot.visible = true
+        reboot.weather.units = WeatherUnits.Imperial
+        reboot.live.widgets_cfg = WidgetConfig.from_slug_list("weather")
+        WeatherState.restore_cache(mut reboot.weather, cached)
+        assert reboot.weather.has_forecast && !reboot.weather.auto_resolved
+        assert reboot.weather.needs_lookup(night_s + 60)
+        // Fresh within the 15-minute TTL does not prefetch; stale after sleep/restart does.
+        assert !weather_should_prefetch(reboot.live.widgets_cfg, reboot.weather, ViewMode.Root, night_s + 899)
+        assert weather_should_prefetch(reboot.live.widgets_cfg, reboot.weather, ViewMode.Root, night_s + 900)
+        // Backward wall-clock jump is also treated as due.
+        assert weather_should_prefetch(reboot.live.widgets_cfg, reboot.weather, ViewMode.Root, night_s - 60)
+
+        // Disabled widget, Onboarding, demo, and headless never send a background fetch.
+        for kind: u64 in 0..4 {
+            let gated = test_launcher(if kind == 1 { ViewMode.Onboarding } else { ViewMode.Root }, kind == 2)
+            gated.headless = kind == 3
+            gated.visible = true
+            gated.live.widgets_cfg = if kind == 0 { WidgetConfig.default_config() } else { WidgetConfig.from_slug_list("weather") }
+            WeatherState.restore_cache(mut gated.weather, cached)
+            app_refresh_widget_data(mut gated, host, morning_s, true)
+            assert !gated.weather.pending
+        }
+        // No prior auto-location never sends a background fetch.
+        let blank = test_launcher(ViewMode.Root, false)
+        blank.headless = false
+        blank.live.widgets_cfg = WidgetConfig.from_slug_list("weather")
+        app_refresh_widget_data(mut blank, host, morning_s, true)
+        assert !blank.weather.pending && HttpSimControl.requests().len() == 0
+
+        // Live restart summon goes straight to Open-Meteo forecast, never IP geolocation.
+        app_refresh_widget_data(mut reboot, host, morning_s, true)
+        assert reboot.weather.pending && reboot.live.http.wx.phase == WxPhase.ForecastOm
+        assert reboot.live.http.wx.auto_tz_name == "America/Chicago"
+        let reqs = HttpSimControl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].url.starts_with("https://api.open-meteo.com/v1/forecast?latitude=30.2672&longitude=-97.7431&")
+        assert !std.text.contains(reqs[0].url, "ipwho") && !std.text.contains(reqs[0].url, "geojs")
+
+        // Failure triggers Open-Meteo 600 s cooldown -> MET Norway fallback, then 120 s retry backoff.
+        let seq1 = reboot.live.http.wx.seq
+        assert weather_net_on_event(mut reboot.live.http, host, seq1, wx_test_resp(503, "", 0), morning_s + 1, 0) is .None
+        assert reboot.live.http.wx.phase == WxPhase.ForecastMetno
+        assert reboot.live.http.wx.om_cooldown_until == morning_s + 1 + 600
+        let err_rec = weather_net_on_event(mut reboot.live.http, host, seq1, wx_test_resp(503, "", 0), morning_s + 2, 0) ?? ""
+        app_weather_apply_record(mut reboot, err_rec, morning_s + 2, 200)
+        assert !reboot.weather.pending && reboot.weather.temp_x10 == 480 && reboot.weather.fetched_s == night_s
+        assert !weather_should_prefetch(reboot.live.widgets_cfg, reboot.weather, ViewMode.Root, morning_s + 119)
+        assert weather_should_prefetch(reboot.live.widgets_cfg, reboot.weather, ViewMode.Root, morning_s + 120)
+
+        // Retry after backoff completes and preserves AUTO coords in the rewritten cache.
+        let retry_s = morning_s + 120
+        app_refresh_widget_data(mut reboot, host, retry_s, false)
+        assert reboot.weather.pending && reboot.live.http.wx.phase == WxPhase.ForecastMetno
+        let day_rec = "NOW\tAustin, Texas\t680\t680\t0\t1\t40\t60\t180\t1\t$retry_s\n"
+        app_weather_apply_record(mut reboot, day_rec, retry_s, 300)
+        assert reboot.weather.auto_resolved && reboot.weather.temp_x10 == 680 && reboot.weather.is_day
+        assert reboot.weather.cache_tsv(day_rec) == "CITY\t\nAUTO\t30.2672\t-97.7431\tAustin, Texas\tAmerica/Chicago\n$day_rec"
+        assert reboot.live.root_widgets.len() == 1 && reboot.live.root_widgets[0].title == "68°F"
+        assert reboot.live.root_widgets[0].symbol == "sun.max.fill" && reboot.live.root_widgets[0].trail == "Austin"
+        assert !weather_should_prefetch(reboot.live.widgets_cfg, reboot.weather, ViewMode.Root, retry_s + 899)
+    } }
+}
+
+test "legacy and corrupt auto-location caches fail closed and explicit city overrides cleanly (#1556)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let host = HostHandle { raw: 1 }
+        let cfg = WidgetConfig.from_slug_list("weather")
+        let now_row = "NOW\tAustin, Texas\t480\t460\t0\t0\t60\t50\t180\t1\t1000\n"
+
+        // Legacy keyed auto cache without AUTO row displays cleanly and never calls IP geolocation.
+        let legacy = test_launcher(ViewMode.Root, false)
+        legacy.headless = false
+        legacy.live.widgets_cfg = cfg.clone()
+        WeatherState.restore_cache(mut legacy.weather, "CITY\t\n$now_row")
+        assert legacy.weather.has_forecast && !weather_has_auto_coords(legacy.weather) && legacy.weather.needs_lookup(1001)
+        app_refresh_widget_data(mut legacy, host, 9000, true)
+        assert !legacy.weather.pending && HttpSimControl.requests().len() == 0
+
+        // Corrupt AUTO lines, ERR-only caches, malformed NOW rows, and unreadable weather.tsv fail closed.
+        for bad_raw in [
+            "CITY\t\nAUTO\tnotanumber\t10\tBad\t\n$now_row",
+            "CITY\t\nAUTO\t10\tnotanumber\tBad\t\n$now_row",
+            "CITY\t\nAUTO\t0\t0\tNull\t\n$now_row",
+            "CITY\t\nAUTO\t999\t10\tBad\t\n$now_row",
+            "CITY\t\nAUTO\tNaN\t10\tBad\t\n$now_row",
+            "CITY\t\nAUTO\t30.2672\n$now_row",
+            "CITY\t\nAUTO\t30.2672\t-97.7431\tAustin\t\nERR\tOffline\n",
+            "CITY\t\nAUTO\t30.2672\t-97.7431\tAustin\t\nNOW\tAustin\tbad\t0\t0\t1\t0\t0\t0\t0\t1000\n",
+            "AUTO\t30.2672\t-97.7431\tAustin\t\n$now_row",
+        ] {
+            let w = WeatherState.new()
+            WeatherState.restore_cache(mut w, bad_raw)
+            assert !weather_has_auto_coords(w) && !weather_should_prefetch(cfg, w, ViewMode.Root, 9000)
+        }
+        let unreadable = WeatherState { prefs_read_failed: true }
+        WeatherState.restore_cache(mut unreadable, "CITY\t\nAUTO\t30.2672\t-97.7431\tAustin\t\n$now_row")
+        assert unreadable.has_forecast && !weather_has_auto_coords(unreadable)
+
+        // Explicit city ignores AUTO rows and switching away/back never leaks auto coords.
+        let explicit_w = WeatherState { query_city: "Portland" }
+        WeatherState.restore_cache(mut explicit_w, "CITY\tPortland\nAUTO\t30.2672\t-97.7431\tAustin\t\nNOW\tPortland\t120\t110\t0\t1\t40\t10\t90\t0\t1000\n")
+        assert explicit_w.has_forecast && !wx_valid_location(explicit_w.auto_lat, explicit_w.auto_lon)
+
+        let sw = WeatherState.new()
+        WeatherState.restore_cache(mut sw, "CITY\t\nAUTO\t30.2672\t-97.7431\tAustin\tAmerica/Chicago\n$now_row")
+        assert weather_has_auto_coords(sw)
+        assert WeatherState.begin_request(mut sw, "Portland", 2000)
+        assert !wx_valid_location(sw.auto_lat, sw.auto_lon) && sw.auto_label == "" && sw.auto_tz == ""
+        let pdx = "NOW\tPortland\t120\t110\t0\t1\t40\t10\t90\t0\t2001\n"
+        assert WeatherState.complete(mut sw, pdx)
+        assert sw.cache_tsv(pdx) == "CITY\tPortland\n$pdx"
+        assert WeatherState.begin_request(mut sw, "", 3000)
+        assert !WeatherState.complete(mut sw, "ERR\tUnable to determine location\n")
+        assert !weather_has_auto_coords(sw) && !weather_should_prefetch(cfg, sw, ViewMode.Root, 5000)
+    } }
+}
+
+test "Root Weather widget advances stale cached nighttime data to current hour or day (#1556)" {
+    let off_s: i64 = -21600
+    let day0 = days_from_civil(2026, 12, 14) * DT_DAY_S
+    // Fetched at 2026-12-14 23:15 local (UTC-6), clear night (48 F, moon).
+    let fetched_s = day0 + 23 * 3600 + 900 - off_s
+    let raw = "CITY\t\nNOW\tAustin, Texas\t480\t460\t0\t0\t60\t50\t180\t1\t$fetched_s\n"
+    raw.push("HR\t2026-12-14T23:00\t480\t0\t0\t0\t460\t60\t50\t180\t2026-12-14T07:15\t2026-12-14T17:30\t$off_s\n")
+    raw.push("HR\t2026-12-15T08:00\t550\t0\t0\t1\t540\t55\t40\t180\t2026-12-15T07:15\t2026-12-15T17:30\t$off_s\n")
+    raw.push("HR\t2026-12-15T09:00\t610\t2\t0\t1\t600\t50\t40\t180\t2026-12-15T07:15\t2026-12-15T17:30\t$off_s\n")
+    raw.push("DAY\t2026-12-14\t620\t450\t0\t0\n")
+    raw.push("DAY\t2026-12-15\t700\t490\t1\t0\n")
+
+    let w = WeatherState { units: WeatherUnits.Imperial }
+    WeatherState.restore_cache(mut w, raw)
+
+    // Fresh same-night observation keeps moon icon, temp, and plain city trail.
+    let fresh = build_weather_widget(w, fetched_s + 600) ?? { assert false; return () }
+    assert fresh.title == "48°F" && fresh.detail == "Clear" && fresh.symbol == "moon.stars.fill" && fresh.trail == "Austin"
+
+    // Next morning at 08:20 local: uses cached 08:00 daytime hour (sun icon, 55 F) and marks Cached.
+    let am8 = day0 + DT_DAY_S + 8 * 3600 + 1200 - off_s
+    let h8 = build_weather_widget(w, am8) ?? { assert false; return () }
+    assert h8.title == "55°F" && h8.detail == "Sunny" && h8.symbol == "sun.max.fill" && h8.trail == "Austin · Cached"
+
+    // Next afternoon at 14:00 local (past hourly window): uses today's daily row with daytime icon.
+    let pm2 = day0 + DT_DAY_S + 14 * 3600 - off_s
+    let d_day = build_weather_widget(w, pm2) ?? { assert false; return () }
+    assert d_day.title == "H:70°F L:49°F" && d_day.detail == "Mostly Sunny" && d_day.symbol == "sun.max.fill" && d_day.trail == "Austin · Cached"
+
+    // Next night at 21:00 local (past sunset): uses today's daily row with nighttime icon.
+    let pm9 = day0 + DT_DAY_S + 21 * 3600 - off_s
+    let d_night = build_weather_widget(w, pm9) ?? { assert false; return () }
+    assert d_night.title == "H:70°F L:49°F" && d_night.detail == "Mostly Clear" && d_night.symbol == "moon.fill" && d_night.trail == "Austin · Cached"
+
+    // Ten days later (no matching hour or day): keeps reading and marks Cached.
+    let old = build_weather_widget(w, fetched_s + 10 * DT_DAY_S) ?? { assert false; return () }
+    assert old.title == "48°F" && old.trail == "Austin · Cached"
+
+    // Synthetic demo fixture stays unmarked even at a later wall-clock timestamp.
+    let demo_aw = build_weather_widget(WeatherState.demo(), 1_900_000_000) ?? { assert false; return () }
+    assert demo_aw.title == "64°F" && demo_aw.trail == "San Francisco"
+
+    // Visible tick while offline advances the card across an hour boundary without dirtying mid-hour.
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, false)
+        st.headless = false
+        st.visible = true
+        st.live.widgets_cfg = WidgetConfig.from_slug_list("weather")
+        st.weather = w
+        app_sync_live_widgets(mut st, am8)
+        assert st.live.root_widgets.len() == 1 && st.live.root_widgets[0].title == "55°F"
+        st.live.widget_checked_s = am8
+        st.dirty = false
+        app_tick_widgets(mut st, host, am8 + 60)
+        assert !st.dirty
+        let am9 = day0 + DT_DAY_S + 9 * 3600 + 60 - off_s
+        app_tick_widgets(mut st, host, am9)
+        assert st.dirty && st.live.root_widgets[0].title == "61°F" && st.live.root_widgets[0].symbol == "cloud.sun.fill"
+    }
+}

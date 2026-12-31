@@ -97,8 +97,29 @@ typedef struct {
 
 static CameraState g_cam;
 static INIT_ONCE g_cam_once = INIT_ONCE_STATIC_INIT;
-static INIT_ONCE g_mf_once = INIT_ONCE_STATIC_INIT;
-static bool g_mf_ok = false;
+typedef HRESULT (STDAPICALLTYPE *SbMfStartupFn)(ULONG, DWORD);
+typedef HRESULT (STDAPICALLTYPE *SbMfShutdownFn)(void);
+typedef HRESULT (STDAPICALLTYPE *SbMfCreateAttributesFn)(IMFAttributes **, UINT32);
+typedef HRESULT (STDAPICALLTYPE *SbMfCreateMediaTypeFn)(IMFMediaType **);
+typedef HRESULT (STDAPICALLTYPE *SbMfGetStrideFn)(DWORD, DWORD, LONG *);
+typedef HRESULT (STDAPICALLTYPE *SbMfEnumDeviceSourcesFn)(IMFAttributes *, IMFActivate ***, UINT32 *);
+typedef HRESULT (STDAPICALLTYPE *SbMfCreateSourceReaderFn)(IMFMediaSource *, IMFAttributes *, IMFSourceReader **);
+
+typedef struct {
+    bool tried;
+    bool loaded;
+    SbMfStartupFn startup;
+    SbMfShutdownFn shutdown;
+    SbMfCreateAttributesFn create_attrs;
+    SbMfCreateMediaTypeFn create_media_type;
+    SbMfGetStrideFn get_stride;
+    SbMfEnumDeviceSourcesFn enum_sources;
+    SbMfCreateSourceReaderFn create_reader;
+} CameraMfApi;
+
+static SRWLOCK g_mf_lock = SRWLOCK_INIT;
+static CameraMfApi g_mf;
+static uint32_t g_mf_refs = 0u;
 
 typedef struct {
     bool uninit;
@@ -118,19 +139,66 @@ static CameraState *camera_state(void) {
     return g_cam.ready ? &g_cam : NULL;
 }
 
-static BOOL CALLBACK camera_mf_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
-    (void)once;
-    (void)param;
-    (void)ctx;
-    // Media Foundation stays loaded for the process lifetime; the OS reclaims it at exit. This
-    // avoids a shutdown racing a worker that is still draining a source reader.
-    g_mf_ok = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
-    return TRUE;
+// Lazily resolve Media Foundation from System32 so mfplat.dll, mf.dll and mfreadwrite.dll are not
+// mapped until the user actually opens or enumerates Camera. Keep module handles mapped after first
+// use to avoid racing internal MF threadpool callbacks; balance MFStartup/MFShutdown via g_mf_refs.
+static bool camera_mf_load_locked(void) {
+    if (g_mf.tried) return g_mf.loaded;
+    g_mf.tried = true;
+    HMODULE mfplat = LoadLibraryExW(L"mfplat.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE mf = LoadLibraryExW(L"mf.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE mfrw = LoadLibraryExW(L"mfreadwrite.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mfplat || !mf || !mfrw) {
+        if (mfrw) FreeLibrary(mfrw);
+        if (mf) FreeLibrary(mf);
+        if (mfplat) FreeLibrary(mfplat);
+        return false;
+    }
+    g_mf.startup = (SbMfStartupFn)(void *)GetProcAddress(mfplat, "MFStartup");
+    g_mf.shutdown = (SbMfShutdownFn)(void *)GetProcAddress(mfplat, "MFShutdown");
+    g_mf.create_attrs = (SbMfCreateAttributesFn)(void *)GetProcAddress(mfplat, "MFCreateAttributes");
+    g_mf.create_media_type = (SbMfCreateMediaTypeFn)(void *)GetProcAddress(mfplat, "MFCreateMediaType");
+    g_mf.get_stride = (SbMfGetStrideFn)(void *)GetProcAddress(mfplat, "MFGetStrideForBitmapInfoHeader");
+    g_mf.enum_sources = (SbMfEnumDeviceSourcesFn)(void *)GetProcAddress(mf, "MFEnumDeviceSources");
+    g_mf.create_reader = (SbMfCreateSourceReaderFn)(void *)GetProcAddress(mfrw, "MFCreateSourceReaderFromMediaSource");
+    if (!g_mf.startup || !g_mf.shutdown || !g_mf.create_attrs ||
+        !g_mf.create_media_type || !g_mf.enum_sources || !g_mf.create_reader) {
+        memset(&g_mf, 0, sizeof(g_mf));
+        g_mf.tried = true;
+        FreeLibrary(mfrw);
+        FreeLibrary(mf);
+        FreeLibrary(mfplat);
+        return false;
+    }
+    g_mf.loaded = true;
+    return true;
 }
 
-static bool camera_mf_ready(void) {
-    (void)InitOnceExecuteOnce(&g_mf_once, camera_mf_once_cb, NULL, NULL);
-    return g_mf_ok;
+static bool camera_mf_acquire(void) {
+    bool ok = false;
+    AcquireSRWLockExclusive(&g_mf_lock);
+    if (g_mf_refs > 0u) {
+        if (g_mf_refs < UINT32_MAX) {
+            g_mf_refs++;
+            ok = true;
+        }
+    } else if (camera_mf_load_locked() && SUCCEEDED(g_mf.startup(MF_VERSION, MFSTARTUP_LITE))) {
+        g_mf_refs = 1u;
+        ok = true;
+    }
+    ReleaseSRWLockExclusive(&g_mf_lock);
+    return ok;
+}
+
+static void camera_mf_release(void) {
+    AcquireSRWLockExclusive(&g_mf_lock);
+    if (g_mf_refs > 0u) {
+        g_mf_refs--;
+        if (g_mf_refs == 0u && g_mf.shutdown) {
+            (void)g_mf.shutdown();
+        }
+    }
+    ReleaseSRWLockExclusive(&g_mf_lock);
 }
 
 static CameraCom camera_com_enter(DWORD model) {
@@ -313,18 +381,18 @@ static bool camera_enum_activates(
     if (out_devs) *out_devs = NULL;
     if (out_count) *out_count = 0u;
     if (out_names) *out_names = 0;
-    if (!camera_mf_ready()) return false;
+    if (!camera_mf_acquire()) return false;
 
     CameraCom com = camera_com_enter(COINIT_APARTMENTTHREADED);
     IMFAttributes *attrs = NULL;
     IMFActivate **devs = NULL;
     UINT32 count = 0u;
     bool ok = false;
-    if (SUCCEEDED(MFCreateAttributes(&attrs, 1u)) && attrs) {
+    if (SUCCEEDED(g_mf.create_attrs(&attrs, 1u)) && attrs) {
         if (SUCCEEDED(attrs->lpVtbl->SetGUID(
                 attrs, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)) &&
-            SUCCEEDED(MFEnumDeviceSources(attrs, &devs, &count))) {
+            SUCCEEDED(g_mf.enum_sources(attrs, &devs, &count))) {
             ok = true;
         }
     }
@@ -363,6 +431,8 @@ static bool camera_enum_activates(
     }
     if (attrs) attrs->lpVtbl->Release(attrs);
     camera_com_leave(com);
+    // Callers that keep out_devs (camera_worker) hold their own camera_mf_acquire() ref.
+    camera_mf_release();
     if (out_names) *out_names = kept;
     return ok;
 }
@@ -480,7 +550,7 @@ static bool camera_refresh_format(IMFSourceReader *reader, uint32_t *w, uint32_t
             GUID subtype = MFVideoFormat_RGB32;
             (void)mt->lpVtbl->GetGUID(mt, &MF_MT_SUBTYPE, &subtype);
             LONG calc = 0;
-            if (SUCCEEDED(MFGetStrideForBitmapInfoHeader(subtype.Data1, uw, &calc)) && calc != 0) {
+            if (g_mf.get_stride && SUCCEEDED(g_mf.get_stride(subtype.Data1, uw, &calc)) && calc != 0) {
                 fallback = calc;
             }
         }
@@ -534,7 +604,8 @@ static DWORD WINAPI camera_worker(LPVOID param) {
         }
     }
 
-    if (!stopped && camera_mf_ready() && !camera_stop_requested(job)) {
+    bool mf_held = !stopped && !camera_stop_requested(job) && camera_mf_acquire();
+    if (mf_held && !camera_stop_requested(job)) {
         wchar_t names[SBCAM_MAX_DEVICES][SBCAM_DEVICE_NAME_MAX];
         int name_count = 0;
         if (camera_enum_activates(&devs, &dev_count, names, &name_count) &&
@@ -542,7 +613,7 @@ static DWORD WINAPI camera_worker(LPVOID param) {
             int pick = job->index % (int)dev_count;
             if (pick < 0) pick += (int)dev_count;
             camera_set_device(job->epoch, names, name_count, pick);
-            if (SUCCEEDED(MFCreateAttributes(&attrs, 2u)) && attrs) {
+            if (SUCCEEDED(g_mf.create_attrs(&attrs, 2u)) && attrs) {
                 if (FAILED(attrs->lpVtbl->SetUINT32(
                         attrs, &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE))) {
                     (void)attrs->lpVtbl->SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
@@ -555,7 +626,7 @@ static DWORD WINAPI camera_worker(LPVOID param) {
                     devs[pick], &IID_IMFMediaSource, (void **)&source);
                 hr = (HRESULT)sbcam_open_hresult((int32_t)hr, source != NULL);
                 if (SUCCEEDED(hr)) {
-                    hr = MFCreateSourceReaderFromMediaSource(source, attrs, &reader);
+                    hr = g_mf.create_reader(source, attrs, &reader);
                     source->lpVtbl->Release(source);
                     hr = (HRESULT)sbcam_open_hresult((int32_t)hr, reader != NULL);
                 }
@@ -564,7 +635,7 @@ static DWORD WINAPI camera_worker(LPVOID param) {
                 (void)reader->lpVtbl->SetStreamSelection(reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
                 (void)reader->lpVtbl->SetStreamSelection(reader, (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
                 IMFMediaType *mt = NULL;
-                if (SUCCEEDED(MFCreateMediaType(&mt)) && mt) {
+                if (SUCCEEDED(g_mf.create_media_type(&mt)) && mt) {
                     (void)mt->lpVtbl->SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
                     (void)mt->lpVtbl->SetGUID(mt, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
                     hr = reader->lpVtbl->SetCurrentMediaType(
@@ -660,6 +731,7 @@ static DWORD WINAPI camera_worker(LPVOID param) {
         CoTaskMemFree(devs);
     }
     camera_frame_free(&work);
+    if (mf_held) camera_mf_release();
     camera_com_leave(com);
     if (job->stop) CloseHandle(job->stop);
     free(job);

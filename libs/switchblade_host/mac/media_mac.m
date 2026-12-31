@@ -22,6 +22,18 @@
 #include <IOKit/hidsystem/ev_keymap.h>
 #include "switchblade_internal.h"
 #include "switchblade_mac_util.h"
+#include "ae_perm_mac.h"
+
+static G2AePermPool g_ae_perm_pool = G2_AE_PERM_POOL_INIT;
+
+OSStatus g2_ae_permission(NSString *target_id, bool ask_user) {
+    if (!g2_bundle_is_running(target_id)) return procNotFound;
+    if (ask_user && [NSThread isMainThread]) ask_user = false;
+    const char *utf8 = target_id.UTF8String;
+    if (!utf8 || utf8[0] == '\0') return paramErr;
+    return g2_ae_perm_check(&g_ae_perm_pool, utf8, ask_user, G2_AE_PERM_TIMEOUT_MS,
+                            g2_ae_perm_system_probe, NULL, g2_ae_perm_default_log, NULL);
+}
 
 #define MEDIA_TSV_CAP      4096u
 #define MEDIA_ART_MAX_PX   128u
@@ -560,6 +572,10 @@ uint64_t switchblade_mac_media_request(uint64_t host, const uint8_t *art_dir, ui
     uint64_t seq = g2_tsv_slot_next_seq(&g_media_slot);
 
     dispatch_async(media_poll_queue(), ^{
+        pthread_mutex_lock(&g_media_slot.mu);
+        bool latest = (seq == g_media_slot.seq);
+        pthread_mutex_unlock(&g_media_slot.mu);
+        if (!latest) return;
         bool stored = false;
         @autoreleasepool {
             MediaSnap snap;

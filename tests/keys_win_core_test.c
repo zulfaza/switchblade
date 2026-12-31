@@ -29,12 +29,13 @@ static void test_sentinel_and_hook_wanted(void) {
     assert(!sb_win_is_copilot_summon(SB_WIN_SUMMON_KEY_COPILOT, win_shift | SB_WIN_MOD_CMD));
     assert(!sb_win_is_copilot_summon(SB_WIN_SUMMON_KEY_COPILOT, win_shift | SB_WIN_MOD_ALT));
 
-    assert(!sb_win_keys_hook_wanted(false, false, false, 0u));
-    assert(sb_win_keys_hook_wanted(true, false, false, 0u));
-    assert(sb_win_keys_hook_wanted(false, true, false, 0u));
-    assert(sb_win_keys_hook_wanted(false, false, true, 0u));
-    assert(sb_win_keys_hook_wanted(false, false, false, SB_WIN_MOD_CMD));
-    assert(sb_win_keys_hook_wanted(true, true, true, SB_WIN_MOD_SHIFT));
+    assert(!sb_win_keys_hook_wanted(false, false, false, 0u, false));
+    assert(sb_win_keys_hook_wanted(true, false, false, 0u, false));
+    assert(sb_win_keys_hook_wanted(false, true, false, 0u, false));
+    assert(sb_win_keys_hook_wanted(false, false, true, 0u, false));
+    assert(sb_win_keys_hook_wanted(false, false, false, SB_WIN_MOD_CMD, false));
+    assert(sb_win_keys_hook_wanted(false, false, false, 0u, true));
+    assert(sb_win_keys_hook_wanted(true, true, true, SB_WIN_MOD_SHIFT, true));
 }
 
 static void test_copilot_press_repeat_release(void) {
@@ -499,6 +500,254 @@ static void test_double_tap_map_and_bank(void) {
     assert(sb_double_tap_map_mask(&map) == 0u);
 }
 
+static void assert_rec_pass(SbWinRecorderAction a) {
+    assert(!a.swallow && !a.emit_mods && !a.emit_key);
+}
+
+static void test_recorder_bare_win_and_chords(void) {
+    SbWinRecorderState st = { 0 };
+    const uint32_t vk_k = 0x4Bu;
+
+    // Disabled or unfocused: LWin passes through untouched.
+    assert_rec_pass(sb_win_recorder_step(&st, false, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }));
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = false,
+    }));
+    assert(!sb_win_recorder_has_pending(&st));
+
+    // Bare LWin down, repeat, up: swallowed, mods emitted only on edges, cleared on up.
+    SbWinRecorderAction a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    });
+    assert(a.swallow && a.emit_mods && a.win_held && !a.emit_key && a.mods == SB_WIN_MOD_CTRL);
+    assert(sb_win_recorder_win_held(&st));
+
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    });
+    assert(a.swallow && !a.emit_mods && a.win_held && !a.emit_key);
+
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = true,
+    });
+    assert(a.swallow && a.emit_mods && !a.win_held && !a.emit_key && a.mods == 0u);
+    assert(!sb_win_recorder_has_pending(&st));
+
+    // Bare RWin down/up and overlapping LWin + RWin.
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_RWIN, .down = true, .focused = true,
+    });
+    assert(a.swallow && a.emit_mods && a.win_held && a.mods == SB_WIN_MOD_CTRL);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    });
+    assert(a.swallow && !a.emit_mods && a.win_held);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_RWIN, .down = false, .focused = true,
+    });
+    assert(a.swallow && !a.emit_mods && a.win_held);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = true,
+    });
+    assert(a.swallow && a.emit_mods && !a.win_held && a.mods == 0u);
+    assert(!sb_win_recorder_has_pending(&st));
+
+    // LWin + K: release K before Win (including auto-repeat).
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }).swallow);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_k, .down = true, .focused = true,
+    });
+    assert(a.swallow && a.emit_key && a.key_down && !a.repeat && a.mods == SB_WIN_MOD_CTRL);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_k, .down = true, .focused = true,
+    });
+    assert(a.swallow && a.emit_key && a.key_down && a.repeat && a.mods == SB_WIN_MOD_CTRL);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_k, .down = false, .focused = true,
+    });
+    assert(a.swallow && a.emit_key && !a.key_down && a.mods == SB_WIN_MOD_CTRL);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = true,
+    });
+    assert(a.swallow && a.emit_mods && !a.win_held && !sb_win_recorder_has_pending(&st));
+
+    // LWin + K: release Win before K; matching K up is still swallowed.
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }).swallow);
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_k, .down = true, .focused = true,
+    }).swallow);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = true,
+    });
+    assert(a.swallow && a.emit_mods && !a.win_held && !sb_win_recorder_win_held(&st));
+    assert(sb_win_recorder_has_pending(&st));
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_k, .down = false, .focused = true,
+    });
+    assert(a.swallow && a.emit_key && !a.key_down && a.mods == 0u);
+    assert(!sb_win_recorder_has_pending(&st));
+
+    // LWin + Shift + K: Shift passes through; K carries Win+Shift (and strips stray MOD_CTRL).
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }).swallow);
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LSHIFT, .down = true, .focused = true,
+    }));
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_k, .down = true, .focused = true, .other_mods = SB_WIN_MOD_SHIFT,
+    });
+    assert(a.swallow && a.emit_key && a.key_down && a.mods == (SB_WIN_MOD_CTRL | SB_WIN_MOD_SHIFT));
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_k, .down = false, .focused = true, .other_mods = SB_WIN_MOD_SHIFT,
+    });
+    assert(a.swallow && a.emit_key && !a.key_down);
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LSHIFT, .down = false, .focused = true,
+    }));
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = true,
+    });
+    assert(a.swallow && a.emit_mods && !a.win_held && !sb_win_recorder_has_pending(&st));
+
+    // Bare Escape passes through cleanly to cancel; Win+Escape is swallowed as a Win chord.
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = SB_WIN_VK_ESCAPE, .down = true, .focused = true,
+    }));
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = SB_WIN_VK_ESCAPE, .down = false, .focused = true,
+    }));
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }).swallow);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = SB_WIN_VK_ESCAPE, .down = true, .focused = true,
+    });
+    assert(a.swallow && a.emit_key && a.key_down && a.mods == SB_WIN_MOD_CTRL);
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = SB_WIN_VK_ESCAPE, .down = false, .focused = true,
+    }).swallow);
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = true,
+    }).swallow);
+    assert(!sb_win_recorder_has_pending(&st));
+}
+
+static void test_recorder_deactivate_focus_and_guards(void) {
+    SbWinRecorderState st = { 0 };
+    const uint32_t vk_k = 0x4Bu;
+    const uint32_t vk_a = 0x41u;
+
+    // recorder_active = false while LWin and K are still held: no stuck modifier,
+    // orphaned K up and LWin up are swallowed once, and a fresh LWin down passes through.
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }).swallow);
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_k, .down = true, .focused = true,
+    }).swallow);
+    SbWinRecorderAction a = sb_win_recorder_step(&st, false, (SbWinRecorderEvent){
+        .vk = vk_k, .down = false, .focused = true,
+    });
+    assert(a.swallow && a.emit_mods && !a.win_held && !a.emit_key && a.mods == 0u);
+    assert(!sb_win_recorder_win_held(&st));
+    a = sb_win_recorder_step(&st, false, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = true,
+    });
+    assert(a.swallow && !a.emit_mods && !a.emit_key);
+    assert(!sb_win_recorder_has_pending(&st));
+    assert_rec_pass(sb_win_recorder_step(&st, false, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }));
+
+    // Explicit deactivate (hook message) while RWin is held drains only its orphaned key-up.
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_RWIN, .down = true, .focused = true,
+    }).swallow);
+    assert(sb_win_recorder_deactivate(&st));
+    assert(!sb_win_recorder_win_held(&st) && sb_win_recorder_has_pending(&st));
+    assert(!sb_win_recorder_deactivate(&st));
+    a = sb_win_recorder_step(&st, false, (SbWinRecorderEvent){
+        .vk = TEST_VK_RWIN, .down = false, .focused = true,
+    });
+    assert(a.swallow && !a.emit_mods && !sb_win_recorder_has_pending(&st));
+
+    // Focus lost while LWin is held: clears held Win, lets other app's key through,
+    // swallows orphaned LWin up, and lets a fresh LWin down through if up was missed.
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }).swallow);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_a, .down = true, .focused = false,
+    });
+    assert(!a.swallow && a.emit_mods && !a.win_held && !a.emit_key);
+    assert(!sb_win_recorder_win_held(&st));
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = false,
+    });
+    assert(a.swallow && !a.emit_mods && !sb_win_recorder_has_pending(&st));
+
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }).swallow);
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = false,
+    });
+    assert(!a.swallow && a.emit_mods && !a.win_held && !sb_win_recorder_has_pending(&st));
+
+    // Injected events are always ignored (including while Win is held).
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true, .injected = true,
+    }));
+    assert(!sb_win_recorder_has_pending(&st));
+    assert(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true,
+    }).swallow);
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = vk_k, .down = true, .focused = true, .injected = true,
+    }));
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = true, .injected = true,
+    }));
+    assert(sb_win_recorder_win_held(&st));
+
+    // Plain Win+L passes through for winlogon; Win+Shift+L is captured as a chord.
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = SB_WIN_VK_L, .down = true, .focused = true,
+    }));
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = SB_WIN_VK_L, .down = false, .focused = true,
+    }));
+    a = sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = SB_WIN_VK_L, .down = true, .focused = true, .other_mods = SB_WIN_MOD_SHIFT,
+    });
+    assert(a.swallow && a.emit_key && a.key_down && a.mods == (SB_WIN_MOD_CTRL | SB_WIN_MOD_SHIFT));
+
+    // Configured Hyperkey trigger is never swallowed by the recorder.
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = 0x14u, .down = true, .focused = true, .is_hyper_key = true,
+    }));
+
+    // Full reset (desktop switch) clears held and pending drain state.
+    sb_win_recorder_reset(&st);
+    assert(!sb_win_recorder_has_pending(&st));
+
+    // Pre-held Win key (already down in OS before recording opened) and its key-up pass through.
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = true, .focused = true, .os_key_down = true,
+    }));
+    assert_rec_pass(sb_win_recorder_step(&st, true, (SbWinRecorderEvent){
+        .vk = TEST_VK_LWIN, .down = false, .focused = true,
+    }));
+    assert(!sb_win_recorder_has_pending(&st));
+}
+
 int main(void) {
     test_sentinel_and_hook_wanted();
     test_copilot_press_repeat_release();
@@ -509,6 +758,8 @@ int main(void) {
     test_win_double_tap_step();
     test_double_tap_map_and_bank();
     test_win_shortcut_scalar();
+    test_recorder_bare_win_and_chords();
+    test_recorder_deactivate_focus_and_guards();
     printf("keys_win_core_test: ok\n");
     return 0;
 }

@@ -98,6 +98,42 @@ int main(void) {
     assert(check_case(L"C:\\users\\u/Documents/locked.txt", 1u, tbl));
     assert(!check_case(L"C:\\users\\u/Documents/gone.txt", 1u, tbl));
 
+    // #1572: drive-root path joining, segment counting, and Windows system exclusions.
+    char joined[64];
+    assert(ww_join_path(joined, sizeof(joined), "D:\\", "foo.txt"));
+    assert(strcmp(joined, "D:\\foo.txt") == 0);
+    assert(ww_join_path(joined, sizeof(joined), "D:\\", "sub/foo.txt"));
+    assert(strcmp(joined, "D:\\sub/foo.txt") == 0);
+    assert(ww_join_path(joined, sizeof(joined), "D:/", "foo.txt"));
+    assert(strcmp(joined, "D:/foo.txt") == 0);
+    assert(ww_join_path(joined, sizeof(joined), "C:\\Users\\Demo", "Documents"));
+    assert(strcmp(joined, "C:\\Users\\Demo/Documents") == 0);
+    assert(!ww_join_path(joined, 10u, "D:\\", "foo.txt"));
+    assert(ww_join_path(joined, 11u, "D:\\", "foo.txt"));
+
+    assert(ww_rel_segment_count("D:\\foo.txt", 10u, "D:\\", 3u) == 1u);
+    assert(ww_rel_segment_count("D:\\sub/foo.txt", 14u, "D:\\", 3u) == 2u);
+    assert(ww_rel_segment_count("E:\\foo.txt", 10u, "D:\\", 3u) == 0u);
+
+    assert(ww_is_drive_root_u8("D:\\"));
+    assert(ww_is_drive_root_u8("d:/"));
+    assert(!ww_is_drive_root_u8("D:"));
+    assert(!ww_is_drive_root_u8("D:\\Work"));
+    assert(!ww_is_drive_root_u8("1:\\"));
+
+    assert(ww_excluded_file_u8("pagefile.sys", 12u));
+    assert(ww_excluded_file_u8("PAGEFILE.SYS", 12u));
+    assert(ww_excluded_file_u8("hiberfil.sys", 12u));
+    assert(ww_excluded_file_u8("SwapFile.Sys", 12u));
+    assert(!ww_excluded_file_u8("pagefile.txt", 12u));
+
+    assert(ww_is_drive_root_excluded_rel("Recovery", true));
+    assert(ww_is_drive_root_excluded_rel("RECOVERY", true));
+    assert(!ww_is_drive_root_excluded_rel("Recovery", false));
+    assert(ww_is_drive_root_excluded_rel("recovery/Logs/a.txt", false));
+    assert(!ww_is_drive_root_excluded_rel("Notes/Recovery", true));
+    assert(!ww_is_drive_root_excluded_rel("Recovery2", true));
+
     printf("watch_win_core_test: ok\n");
     return 0;
 }

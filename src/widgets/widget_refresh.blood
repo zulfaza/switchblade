@@ -18,17 +18,95 @@ pub fn WeatherState.needs_lookup(w: WeatherState, now_s: i64) -> bool {
         || widget_due(w.fetched_s, now_s, 600)
 }
 
-/// A successful cache write includes the query, not the location coordinates. Old unkeyed
+/// Parse a local `YYYY-MM-DDTHH:MM` hourly forecast timestamp and its UTC offset into epoch seconds.
+priv fn weather_hour_epoch(iso: str, offset_s: i64) -> i64 {
+    if iso.len() < 16 || iso.byte(4) != '-' || iso.byte(7) != '-' || iso.byte(10) != 'T' || iso.byte(13) != ':' {
+        return 0
+    }
+    let y = (w_ascii_digits(iso, 0, 4) ?? return 0).to_i64()
+    let m = w_ascii_digits(iso, 5, 7) ?? return 0
+    let d = w_ascii_digits(iso, 8, 10) ?? return 0
+    let hh = w_ascii_digits(iso, 11, 13) ?? return 0
+    let mm = w_ascii_digits(iso, 14, 16) ?? return 0
+    if m < 1 || m > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 { return 0 }
+    days_from_civil(y, m, d) * DT_DAY_S + hh.to_i64() * 3600 + mm.to_i64() * 60 - offset_s
+}
+
+priv fn weather_clear_auto(mut w: WeatherState) {
+    w.auto_lat = 0.0
+    w.auto_lon = 0.0
+    w.auto_label = ""
+    w.auto_tz = ""
+}
+
+priv fn weather_has_auto_coords(w: WeatherState) -> bool {
+    w.query_city.len() == 0 && wx_valid_location(w.auto_lat, w.auto_lon)
+}
+
+priv fn weather_restore_auto(mut w: WeatherState, raw: str) {
+    for line in std.text.split(raw, "\n") {
+        if line.len() == 0 || line.starts_with("CITY\t") { continue }
+        if !line.starts_with("AUTO\t") { return () }
+        let cols: Vec<str> = std.text.split(line, "\t")
+        if cols.len() < 3 { return () }
+        let lat = (try std.num.parse_f64(std.text.trim(cols[1]))).ok() ?? return ()
+        let lon = (try std.num.parse_f64(std.text.trim(cols[2]))).ok() ?? return ()
+        if !wx_valid_location(lat, lon) { return () }
+        let raw_lbl = if cols.len() >= 4 { std.text.trim(cols[3]) } else { "" }
+        let lbl = if raw_lbl.len() > 0 {
+            wx_tsv_field(raw_lbl, WX_AUTO_LABEL_MAX_BYTES)
+        } else {
+            wx_tsv_field(w.location_label, WX_AUTO_LABEL_MAX_BYTES)
+        }
+        w.auto_lat = lat
+        w.auto_lon = lon
+        w.auto_label = lbl
+        w.auto_tz = if cols.len() >= 5 { wx_tsv_field(std.text.trim(cols[4]), 64) } else { "" }
+        return ()
+    }
+}
+
+priv fn weather_seed_auto_net(mut wx: WeatherNetState, w: WeatherState) {
+    if wx_valid_location(wx.auto_lat, wx.auto_lon) || !weather_has_auto_coords(w) { return () }
+    let lbl = if w.auto_label.len() > 0 {
+        w.auto_label.clone()
+    } else {
+        wx_tsv_field(w.location_label, WX_AUTO_LABEL_MAX_BYTES)
+    }
+    wx.auto_lat = w.auto_lat
+    wx.auto_lon = w.auto_lon
+    wx.auto_label = if lbl.len() > 0 { lbl } else { "Local" }
+    wx.auto_tz_name = w.auto_tz.clone()
+    wx.auto_tz_offset_s = .None
+}
+
+/// A successful cache write is keyed by `forecast_city`. Automatic-location forecasts also store
+/// their last resolved coordinates in this private `0600` cache file (never in `weather.tsv`) so
+/// background refreshes after a restart reuse them without calling IP geolocation. Old unkeyed
 /// forecasts can still be displayed, but cannot postpone the first live refresh.
 pub fn WeatherState.cache_tsv(w: WeatherState, raw: str) -> str {
-    "CITY\t${w.forecast_city}\n$raw"
+    let out = "CITY\t${w.forecast_city}\n"
+    if w.forecast_city.len() == 0 && wx_valid_location(w.auto_lat, w.auto_lon) {
+        let lat_s = wx_fmt_coord4(w.auto_lat)
+        let lon_s = wx_fmt_coord4(w.auto_lon)
+        let lbl = wx_tsv_field(w.auto_label, WX_AUTO_LABEL_MAX_BYTES)
+        let tz = wx_tsv_field(w.auto_tz, 64)
+        out.push("AUTO\t$lat_s\t$lon_s\t$lbl\t$tz\n")
+    }
+    out.push(raw)
+    out
 }
 
 pub fn WeatherState.restore_cache(mut w: WeatherState, raw: str) {
     let keyed = raw.starts_with("CITY\t")
     if keyed && !raw.starts_with("CITY\t${w.query_city}\n") { return () }
+    weather_clear_auto(mut w)
     WeatherState.apply_tsv(mut w, raw)
-    if !keyed { w.fetched_s = 0 }
+    if !keyed {
+        w.fetched_s = 0
+    } else if w.query_city.len() == 0 && !w.prefs_read_failed && w.has_forecast && w.error_msg.len() == 0 {
+        weather_restore_auto(mut w, raw)
+    }
 }
 
 /// Only a live success can unlock the host's cache-only path. An error preserves both
@@ -48,6 +126,7 @@ pub fn WeatherState.begin_request(mut w: WeatherState, city: str, now_s: i64) ->
     if !changed && w.pending && !widget_due(w.attempt_s, now_s, 60) { return false }
     if changed {
         w.auto_resolved = false
+        weather_clear_auto(mut w)
         w.saved_lat = 0.0
         w.saved_lon = 0.0
         w.saved_label = ""
@@ -73,7 +152,7 @@ priv fn weather_should_prefetch(config: WidgetConfig, wx: WeatherState, mode: Vi
     !(mode is ViewMode.Onboarding) && config.is_enabled(WidgetKind.Weather)
         && widget_due(wx.attempt_s, now_s, WEATHER_RETRY_S)
         && (!wx.has_forecast || wx.status is WeatherStatus.Error || wx.pending || widget_due(wx.fetched_s, now_s, WEATHER_TTL_S))
-        && (wx.auto_resolved || std.text.trim(wx.query_city).len() > 0)
+        && (wx.auto_resolved || weather_has_auto_coords(wx) || std.text.trim(wx.query_city).len() > 0)
 }
 
 /// Apply a terminal weather TSV record returned by `weather_net_on_event`.
@@ -81,8 +160,18 @@ priv fn app_weather_apply_record(mut st: LauncherState, raw: str, now_s: i64, no
     if raw.len() == 0 || !st.weather.pending { return () }
     st.scenery.gpu.dirty = true
     if WeatherState.complete(mut st.weather, raw) {
-        save_weather_cache_tsv(st.home, st.weather.cache_tsv(raw))
         let q = std.text.trim(st.weather.query_city)
+        if q.len() == 0 && wx_valid_location(st.live.http.wx.auto_lat, st.live.http.wx.auto_lon) {
+            st.weather.auto_lat = st.live.http.wx.auto_lat
+            st.weather.auto_lon = st.live.http.wx.auto_lon
+            st.weather.auto_label = if st.live.http.wx.auto_label.len() > 0 {
+                st.live.http.wx.auto_label.clone()
+            } else {
+                wx_tsv_field(st.weather.location_label, WX_AUTO_LABEL_MAX_BYTES)
+            }
+            st.weather.auto_tz = st.live.http.wx.auto_tz_name.clone()
+        }
+        save_weather_cache_tsv(st.home, st.weather.cache_tsv(raw))
         let wx_lat = st.live.http.wx.lat
         let wx_lon = st.live.http.wx.lon
         if q.len() > 0 && !st.live.http.wx.save_auto && st.live.http.wx.city_arg == q && wx_valid_location(wx_lat, wx_lon) {
@@ -129,6 +218,9 @@ priv fn app_start_weather(mut st: LauncherState, host: HostHandle, city: str, no
             }
             ok
         } else {
+            if background && city.len() == 0 {
+                weather_seed_auto_net(mut st.live.http.wx, st.weather)
+            }
             weather_net_request(mut st.live.http, host, city, flags, now_s, tz_s)
         }
     }
@@ -204,12 +296,17 @@ priv fn widget_tick_visible(st: LauncherState) -> bool {
 
 priv fn app_tick_widgets(mut st: LauncherState, host: HostHandle, now_s: i64) needs { AppServices, std.sys.Clock } {
     if !widget_tick_visible(st) || st.live.widget_checked_s == now_s { return () }
-    let minute_changed = st.live.widget_checked_s / 60 != now_s / 60
+    let prev_s = st.live.widget_checked_s
+    let minute_changed = prev_s / 60 != now_s / 60
     st.live.widget_checked_s = now_s
     app_refresh_widget_data(mut st, host, now_s, false)
-    // Meeting eligibility and clip age change even when the underlying records do not.
+    // Meeting eligibility, clip age, and cached weather hour/staleness change with wall time.
+    let wx_tick = root_widgets_shows(st.live.root_widgets, WidgetKind.Weather)
+        && (prev_s / 3600 != now_s / 3600
+            || (st.weather.fetched_s > 0 && prev_s - st.weather.fetched_s <= 3600 && now_s - st.weather.fetched_s > 3600))
     if minute_changed && ((st.live.widgets_cfg.is_enabled(WidgetKind.Schedule) && st.live.schedule.events.len() > 0)
-        || root_widgets_shows(st.live.root_widgets, WidgetKind.Clipboard)) {
+        || root_widgets_shows(st.live.root_widgets, WidgetKind.Clipboard)
+        || wx_tick) {
         app_sync_live_widgets(mut st, now_s)
         st.dirty = true
     }

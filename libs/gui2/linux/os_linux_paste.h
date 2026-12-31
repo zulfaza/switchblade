@@ -3,6 +3,7 @@
 #pragma once
 
 #include "os_linux_internal.h"
+#include "os_linux_wm_cosmic.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -14,7 +15,6 @@
 #define OS_LIN_ARROW_DELAY_NS       50000000L
 #define OS_LIN_FOCUS_RETRY_NS       20000000L
 #define OS_LIN_FOCUS_RETRY_MAX        4
-#define OS_LIN_COSMIC_FOCUS_POLL_NS   15000000L
 #define OS_LIN_COSMIC_FOCUS_SETTLE_NS 30000000L
 #define OS_LIN_COSMIC_FOCUS_WAIT_NS   450000000L
 // Keep writer wait + paste helper timeout under the queue's 3-second lost-event timeout.
@@ -301,27 +301,28 @@ static inline PasteChord os_lin_active_app_paste_chord(void) {
     return os_lin_active_app_paste_chord_for(false);
 }
 
-// On COSMIC, no toplevel reports activated while the launcher panel is open, and focus return can
-// occasionally exceed 220 ms (#1207). Poll until a non-self toplevel activates (then settle 30 ms),
-// bounded by OS_LIN_COSMIC_FOCUS_WAIT_NS and write_deadline_ns so paste can never hang.
+// On COSMIC, no toplevel reports activated while the launcher panel is open, and cosmic-comp emits
+// toplevel state on a ~150 ms tick rather than before wl_display.sync (#1207, #1567). Keep one
+// Wayland connection open until a non-self toplevel activates (then settle up to 30 ms), bounded
+// by OS_LIN_COSMIC_FOCUS_WAIT_NS and write_deadline_ns so paste can never hang.
 static inline PasteChord os_lin_wait_cosmic_focus_chord(uint64_t host, uint64_t start_ns,
                                                         uint64_t write_deadline_ns, bool is_image) {
     uint64_t deadline_ns = start_ns + (uint64_t)OS_LIN_COSMIC_FOCUS_WAIT_NS;
     if (deadline_ns > write_deadline_ns) deadline_ns = write_deadline_ns;
-    for (;;) {
-        if (gui2_linux_shell_is_headless(host)) return PASTE_CHORD_CTRL_V;
-        char id[128] = { 0 };
-        char name[128] = { 0 };
-        if (os_lin_active_app(id, sizeof(id), name, sizeof(name)) &&
-            !os_lin_is_self_app(id) && !os_lin_is_self_app(name)) {
-            os_lin_sleep_ns(OS_LIN_COSMIC_FOCUS_SETTLE_NS);
-            return os_lin_paste_chord_for_app(id, name, is_image);
-        }
+    if (gui2_linux_shell_is_headless(host)) return PASTE_CHORD_CTRL_V;
+    char id[128] = { 0 };
+    char name[128] = { 0 };
+    if (wm_cosmic_wait_active_app(deadline_ns, os_lin_is_self_app, true,
+                                  id, sizeof(id), name, sizeof(name))) {
         uint64_t now = os_lin_mono_ns();
-        if (now >= deadline_ns) break;
-        uint64_t rem = deadline_ns - now;
-        long step = rem < (uint64_t)OS_LIN_COSMIC_FOCUS_POLL_NS ? (long)rem : OS_LIN_COSMIC_FOCUS_POLL_NS;
-        os_lin_sleep_ns(step);
+        if (now < deadline_ns) {
+            uint64_t rem = deadline_ns - now;
+            long settle = rem < (uint64_t)OS_LIN_COSMIC_FOCUS_SETTLE_NS
+                              ? (long)rem
+                              : OS_LIN_COSMIC_FOCUS_SETTLE_NS;
+            os_lin_sleep_ns(settle);
+        }
+        return os_lin_paste_chord_for_app(id, name, is_image);
     }
     return PASTE_CHORD_CTRL_V;
 }

@@ -297,7 +297,7 @@ static inline bool g2_bundle_is_running(NSString *bundle) {
 // Automation (Apple Events) preflight decision, kept pure so callers and unit tests share one
 // policy without consulting TCC.
 typedef enum {
-    G2AeSkip = 0,   // Denied, not running, invalid target, or undetermined when prompting is disallowed.
+    G2AeSkip = 0,   // Denied, not running, timed out, invalid target, or undetermined when prompting is disallowed.
     G2AeRun  = 1,   // Already granted (noErr): safe to send Apple Events silently.
     G2AeAsk  = 2,   // Undetermined (errAEEventWouldRequireUserConsent) and caller may prompt.
 } G2AeDecision;
@@ -306,18 +306,6 @@ static inline G2AeDecision g2_ae_decide(OSStatus status, bool may_prompt) {
     if (status == noErr) return G2AeRun;
     if (status == errAEEventWouldRequireUserConsent && may_prompt) return G2AeAsk;
     return G2AeSkip;
-}
-
-// Preflights macOS Automation (Apple Events) permission for a running app by bundle identifier.
-// Returns procNotFound without touching TCC when the target is not running. Never passes
-// ask_user=true on the main thread (Apple requires consent prompts to run off the main thread).
-static inline OSStatus g2_ae_permission(NSString *bundle_id, bool ask_user) {
-    if (!g2_bundle_is_running(bundle_id)) return procNotFound;
-    if (ask_user && [NSThread isMainThread]) ask_user = false;
-    NSAppleEventDescriptor *target = [NSAppleEventDescriptor descriptorWithBundleIdentifier:bundle_id];
-    if (!target || !target.aeDesc) return paramErr;
-    return AEDeterminePermissionToAutomateTarget(
-        target.aeDesc, typeWildCard, typeWildCard, (Boolean)(ask_user ? 1 : 0));
 }
 
 // Topmost visible on-screen browser window in front-to-back z-order (excluding this process).

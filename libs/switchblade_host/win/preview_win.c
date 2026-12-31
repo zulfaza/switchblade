@@ -585,25 +585,26 @@ static void preview_unpremultiply_bgra(uint8_t *px, size_t n) {
 }
 
 static uint16_t preview_read_orientation(IWICBitmapFrameDecode *frame) {
+    static const wchar_t *const queries[] = {
+        L"/app1/ifd/{ushort=274}",
+        L"/ifd/{ushort=274}",
+        L"System.Photo.Orientation",
+    };
     IWICMetadataQueryReader *reader = NULL;
     uint16_t orient = 1u;
     if (SUCCEEDED(IWICBitmapFrameDecode_GetMetadataQueryReader(frame, &reader)) && reader) {
-        PROPVARIANT var;
-        PropVariantInit(&var);
-        if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, L"/app1/ifd/{ushort=274}", &var)) && var.vt == VT_UI2) {
-            orient = var.uiVal;
-        }
-        PropVariantClear(&var);
-        if (orient == 1u) {
+        for (size_t i = 0u; i < sizeof(queries) / sizeof(queries[0]); i++) {
+            PROPVARIANT var;
             PropVariantInit(&var);
-            if (SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, L"/ifd/{ushort=274}", &var)) && var.vt == VT_UI2) {
-                orient = var.uiVal;
-            }
+            bool found = SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, queries[i], &var)) &&
+                         var.vt == VT_UI2 && var.uiVal >= 1u && var.uiVal <= 8u;
+            if (found) orient = var.uiVal;
             PropVariantClear(&var);
+            if (found) break;
         }
         IWICMetadataQueryReader_Release(reader);
     }
-    return (orient >= 1u && orient <= 8u) ? orient : 1u;
+    return orient;
 }
 
 static uint8_t *preview_apply_orientation(const uint8_t *src, uint32_t sw, uint32_t sh,
@@ -1312,10 +1313,7 @@ static void preview_close_internal(bool destroy) {
     g_preview.max_scroll = 0;
     g_preview.wheel_accum = 0;
     g_preview.cache_valid = false;
-    if (!destroy) return;
-    HWND hwnd = g_preview.hwnd;
-    g_preview.hwnd = NULL;
-    if (hwnd) DestroyWindow(hwnd);
+    // Drop the offscreen DIB backing store on close; WM_PAINT recreates it lazily on reopen.
     if (g_preview.memdc) {
         DeleteDC(g_preview.memdc);
         g_preview.memdc = NULL;
@@ -1325,6 +1323,12 @@ static void preview_close_internal(bool destroy) {
         g_preview.bitmap = NULL;
     }
     g_preview.bits = NULL;
+    g_preview.cache_w = 0;
+    g_preview.cache_h = 0;
+    if (!destroy) return;
+    HWND hwnd = g_preview.hwnd;
+    g_preview.hwnd = NULL;
+    if (hwnd) DestroyWindow(hwnd);
     preview_fonts_free(&g_preview);
     g_preview.panel = NULL;
 }

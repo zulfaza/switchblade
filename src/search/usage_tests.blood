@@ -41,18 +41,54 @@ test "50-launch veteran survives 1 misclick and always flips on 2nd deliberate o
     assert b_latched
 }
 
-test "10 launches of runbook never poison r or ru and stay minimal on run" {
+test "10 launches of runbook never poison r and stay minimal and unlatched on ru and run" {
     let u = UsageStore.new()
     let now = 1_800_000_000
     for i: i64 in 0..10 {
         UsageStore.record_launch(mut u, "file:/Users/alex/runbook.md", "runbook", now + i * 60)
     }
     assert UsageStore.query_affinity_eff(u, "file:/Users/alex/runbook.md", "r", now + 700) == 0.0
-    assert UsageStore.query_affinity_eff(u, "file:/Users/alex/runbook.md", "ru", now + 700) == 0.0
+    let ru_eff = UsageStore.query_affinity_eff(u, "file:/Users/alex/runbook.md", "ru", now + 700)
+    assert ru_eff > 0.0 && ru_eff <= 0.13
+    let (ru_cb, ru_latched) = UsageStore.affinity_cb_and_latch(u, "file:/Users/alex/runbook.md", "ru", now + 700)
+    assert !ru_latched && ru_cb <= 100
     let run_eff = UsageStore.query_affinity_eff(u, "file:/Users/alex/runbook.md", "run", now + 700)
-    assert run_eff <= 0.26
+    assert run_eff > ru_eff && run_eff <= 0.26
     let (run_cb, latched) = UsageStore.affinity_cb_and_latch(u, "file:/Users/alex/runbook.md", "run", now + 700)
     assert !latched && run_cb <= 185
+}
+
+test "2-char prefix affinity learns from longer queries, excludes 1-char Unicode, and ignores mismatches (#1553)" {
+    let u = UsageStore.new()
+    let now = 1_800_000_000
+    for i: i64 in 0..3 {
+        UsageStore.record_launch(mut u, "cmd:empty_trash", "empty", now + i * 10)
+    }
+    assert UsageStore.query_affinity_eff(u, "cmd:empty_trash", "e", now + 30) == 0.0
+    assert UsageStore.query_affinity_eff(u, "cmd:empty_trash", "me", now + 30) == 0.0
+    assert UsageStore.query_affinity_eff(u, "cmd:empty_trash", "re", now + 30) == 0.0
+    let em_eff = UsageStore.query_affinity_eff(u, "cmd:empty_trash", "em", now + 30)
+    let emp_eff = UsageStore.query_affinity_eff(u, "cmd:empty_trash", "emp", now + 30)
+    assert em_eff > 0.18 && em_eff < 0.20
+    assert emp_eff > em_eff
+    let (em_cb, em_latched) = UsageStore.affinity_cb_and_latch(u, "cmd:empty_trash", "em", now + 30)
+    assert em_cb > 0 && !em_latched
+
+    // Multi-word queries retain a small, bounded, non-latching prefix signal on 2-char prefixes.
+    let um = UsageStore.new()
+    for i: i64 in 0..3 {
+        UsageStore.record_launch(mut um, "cmd:empty_trash", "empty trash", now + i * 10)
+    }
+    let (mw_cb, mw_latched) = UsageStore.affinity_cb_and_latch(um, "cmd:empty_trash", "em", now + 30)
+    assert mw_cb > 0 && mw_cb < em_cb && !mw_latched
+
+    // Single multi-byte UTF-8 character counts as 1 char (excluded), not 2 bytes.
+    let uu = UsageStore.new()
+    UsageStore.record_launch(mut uu, "cmd:emoji", "é", now)
+    assert uu.affs.len() == 0
+    UsageStore.record_launch(mut uu, "cmd:emoji", "émo", now + 5)
+    assert UsageStore.query_affinity_eff(uu, "cmd:emoji", "é", now + 5) == 0.0
+    assert UsageStore.query_affinity_eff(uu, "cmd:emoji", "ém", now + 5) == 0.25
 }
 
 test "reset_query preserves global frecency, reset_item clears one item, and reset_all wipes usage" {
