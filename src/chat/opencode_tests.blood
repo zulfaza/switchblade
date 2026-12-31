@@ -91,7 +91,7 @@ priv fn oct_statuses(events: Vec<OcEvent>) -> Vec<OcServerStatus> {
 priv fn oct_lifecycles(events: Vec<OcEvent>) -> Vec<(str, bool)> {
     let out: Vec<(str, bool)> = []
     for i in 0..events.len() {
-        if events[i] is OcEvent.SessionLifecycle { sid, created } { out.push((sid.clone(), created)) }
+        if events[i] is OcEvent.SessionLifecycle { sid, created, .. } { out.push((sid.clone(), created)) }
     }
     out
 }
@@ -127,7 +127,7 @@ priv fn oct_text_ended(events: Vec<OcEvent>) -> Vec<(str, u32, str)> {
 priv fn oct_tools(events: Vec<OcEvent>) -> Vec<(ToolState, str, str)> {
     let out: Vec<(ToolState, str, str)> = []
     for i in 0..events.len() {
-        if events[i] is OcEvent.Tool { state, call_id, name } {
+        if events[i] is OcEvent.Tool { state, call_id, name, .. } {
             out.push((state, call_id.clone(), name.clone()))
         }
     }
@@ -499,7 +499,7 @@ test "opencode client delete, unrestrict, graduate, prompt, permission reply, an
         let (cop, _, cbody) = oct_send(pr0, "/api/session")
         assert cbody.contains("\"effect\":\"deny\"") && cbody.contains("\"variant\":\"fast\"")
         // Create finishes while SSE still cold -> waits, does not send prompt yet; times out after 2.5s.
-        let pr1 = oc_net_on_http(mut s, cop, oct_resp(cop, 200, "{}", ""), env, 1_000_000_000)
+        let pr1 = oc_net_on_http(mut s, cop, oct_resp(cop, 200, "{\"data\":{\"id\":\"ses_srv_ai1\"}}", ""), env, 1_000_000_000)
         assert oct_find_send(pr1, "/prompt") is .None
         let pr2 = oc_net_tick(mut s, env, 3_600_000_000)
         let tick_errs = oct_errors(oct_emits(pr2))
@@ -511,10 +511,10 @@ test "opencode client delete, unrestrict, graduate, prompt, permission reply, an
         assert oc_net_delete(mut s, "ses_user_1", env).len() == 0
         assert oc_net_unrestrict(mut s, "ses_switchblade_quick_tr1", env).len() == 0
         let ur = oc_net_unrestrict(mut s, "ses_switchblade_quick_ai1", env)
-        let (_, uspec, ubody) = oct_send(ur, "/api/session/ses_switchblade_quick_ai1")
+        let (_, uspec, ubody) = oct_send(ur, "/api/session/ses_srv_ai1")
         assert uspec.method == "PATCH" && ubody == "{\"permissions\":$OC_READ_ONLY_PERMS_JSON}"
 
-        let q = "ses_switchblade_quick_ai1"
+        let q = "ses_srv_ai1"
         let d0 = oc_net_delete(mut s, q, env)
         let (dop, _, _) = oct_send(d0, "/api/session/$q")
         let _ = oc_net_on_http(mut s, dop, oct_resp(dop, 500, "", ""), env, 4_000_000_000)
@@ -531,6 +531,7 @@ test "opencode client delete, unrestrict, graduate, prompt, permission reply, an
         // Graduate sequence: interrupt (streaming) -> PATCH title+permissions -> POST move -> LaunchOpenCode + list.
         s.sse_dec.streaming = true
         let gsid = "ses_switchblade_main"
+        s.created_sids.push(gsid.clone())
         let g0 = oc_net_graduate(mut s, gsid, "Switchblade Chat", "/work/app", env)
         assert oc_net_delete(mut s, gsid, env).len() == 0
         let (gi, _, _) = oct_send(g0, "/interrupt")
@@ -551,9 +552,9 @@ test "opencode client delete, unrestrict, graduate, prompt, permission reply, an
         assert oct_has_launch(g4, gsid) && (oct_find_send(g4, "") is .None)
 
         // Permission reply validation, lookup, and busy emit.
-        assert oc_net_reply_permission(mut s, "ses_ok", "per_1", "maybe", env).len() == 0
-        assert oc_net_reply_permission(mut s, "ses_ok", "bad_1", "once", env).len() == 0
-        let pm0 = oc_net_reply_permission(mut s, "ses_ok", "", "always", env)
+        assert oc_net_reply_permission(mut s, OcPermReply { sid: "ses_ok", req_id: "per_1", decision: "maybe" }, env).len() == 0
+        assert oc_net_reply_permission(mut s, OcPermReply { sid: "ses_ok", req_id: "bad_1", decision: "once" }, env).len() == 0
+        let pm0 = oc_net_reply_permission(mut s, OcPermReply { sid: "ses_ok", decision: "always" }, env)
         let (pm_op, _, _) = oct_send(pm0, "/permission")
         let pm1 = oc_net_on_http(mut s, pm_op, oct_resp(pm_op, 200, "[{\"id\":\"perm_22\"}]", ""), env, 6_000_000_000)
         let (pr_op, _, pr_b) = oct_send(pm1, "/permission/perm_22/reply")
@@ -589,6 +590,7 @@ test "opencode graduation failure rolls back and never launches" {
         let env = OcEnv {}
         let s = OcNetState {}
         let gsid = "ses_switchblade_main"
+        s.created_sids.push(gsid.clone())
 
         // GradPatch 500: rollback graduated state and emit GraduateFailed, no LaunchOpenCode.
         s.sse_dec.streaming = true
@@ -634,7 +636,7 @@ test "opencode ask creates quick sessions read-only with optional model and stee
         let e0 = oc_net_ask(mut s, OcPrompt { sid: sid0, dir: "/tmp", prompt: "hello", model: "" }, env)
         let (c0, _, cb0) = oct_send(e0, "/api/session")
         assert cb0.contains("\"permissions\":$OC_READ_ONLY_PERMS_JSON") && !cb0.contains("\"model\"")
-        let e1 = oc_net_on_http(mut s, c0, oct_resp(c0, 200, "{}", ""), env, 10)
+        let e1 = oc_net_on_http(mut s, c0, oct_resp(c0, 200, "{\"data\":{\"id\":\"ses_srv_ro0\"}}", ""), env, 10)
         let (_, _, pb0) = oct_send(e1, "/prompt")
         assert pb0.contains("\"text\":\"hello\"") && pb0.contains("\"delivery\":\"steer\"")
 
@@ -644,7 +646,7 @@ test "opencode ask creates quick sessions read-only with optional model and stee
         let (c1, _, cb1) = oct_send(e2, "/api/session")
         assert cb1.contains("\"permissions\":$OC_READ_ONLY_PERMS_JSON")
         assert cb1.contains("\"model\":{\"providerID\":\"acme\",\"id\":\"alpha-1\",\"variant\":\"high\"}")
-        let e3 = oc_net_on_http(mut s, c1, oct_resp(c1, 200, "{}", ""), env, 20)
+        let e3 = oc_net_on_http(mut s, c1, oct_resp(c1, 200, "{\"data\":{\"id\":\"ses_srv_ro1\"}}", ""), env, 20)
         let (_, _, pb1) = oct_send(e3, "/prompt")
         assert pb1.contains("\"delivery\":\"steer\"")
 
@@ -669,8 +671,8 @@ test "opencode defers delete, unrestrict, and graduate until create/prompt finis
         let (c_d, _, _) = oct_send(a_d, "/api/session")
         assert oc_net_delete(mut s, sid_d, env).len() == 0
         assert oc_net_delete(mut s, sid_d, env).len() == 0
-        let done_d = oc_net_on_http(mut s, c_d, oct_resp(c_d, 200, "{}", ""), env, 100)
-        assert oct_count_sends(done_d, "DELETE", "/api/session/$sid_d") == 1
+        let done_d = oc_net_on_http(mut s, c_d, oct_resp(c_d, 200, "{\"data\":{\"id\":\"ses_srv_del\"}}", ""), env, 100)
+        assert oct_count_sends(done_d, "DELETE", "/api/session/ses_srv_del") == 1
         assert oct_find_send(done_d, "/prompt") is .None
 
         // Unrestrict (deduplicated) during CreateSession waits until CreateSession + Prompt complete.
@@ -679,11 +681,11 @@ test "opencode defers delete, unrestrict, and graduate until create/prompt finis
         let (c_u, _, _) = oct_send(a_u, "/api/session")
         assert oc_net_unrestrict(mut s, sid_u, env).len() == 0
         assert oc_net_unrestrict(mut s, sid_u, env).len() == 0
-        let after_c = oc_net_on_http(mut s, c_u, oct_resp(c_u, 200, "{}", ""), env, 200)
+        let after_c = oc_net_on_http(mut s, c_u, oct_resp(c_u, 200, "{\"data\":{\"id\":\"ses_srv_ord\"}}", ""), env, 200)
         let (p_u, _, _) = oct_send(after_c, "/prompt")
-        assert oct_count_sends(after_c, "PATCH", "/api/session/$sid_u") == 0
+        assert oct_count_sends(after_c, "PATCH", "/api/session/ses_srv_ord") == 0
         let after_p = oc_net_on_http(mut s, p_u, oct_resp(p_u, 200, "{}", ""), env, 300)
-        assert oct_count_sends(after_p, "PATCH", "/api/session/$sid_u") == 1
+        assert oct_count_sends(after_p, "PATCH", "/api/session/ses_srv_ord") == 1
 
         // Unrestrict fires right on CreateSession 200 if interrupted before Prompt is issued.
         let sid_i = "ses_switchblade_quick_ai_ordi"
@@ -691,8 +693,8 @@ test "opencode defers delete, unrestrict, and graduate until create/prompt finis
         let (c_i, _, _) = oct_send(a_i, "/api/session")
         assert oc_net_unrestrict(mut s, sid_i, env).len() == 0
         let _ = oc_net_interrupt(mut s, sid_i, env)
-        let after_ci = oc_net_on_http(mut s, c_i, oct_resp(c_i, 200, "{}", ""), env, 400)
-        assert oct_count_sends(after_ci, "PATCH", "/api/session/$sid_i") == 1
+        let after_ci = oc_net_on_http(mut s, c_i, oct_resp(c_i, 200, "{\"data\":{\"id\":\"ses_srv_ordi\"}}", ""), env, 400)
+        assert oct_count_sends(after_ci, "PATCH", "/api/session/ses_srv_ordi") == 1
 
         // Graduate during CreateSession waits for 200, skips Prompt, and blocks subsequent delete.
         let sid_g = "ses_switchblade_ord_grad"
@@ -700,8 +702,8 @@ test "opencode defers delete, unrestrict, and graduate until create/prompt finis
         let (c_g, _, _) = oct_send(a_g, "/api/session")
         assert oc_net_graduate(mut s, sid_g, "Saved", "/tmp/proj", env).len() == 0
         assert oc_net_delete(mut s, sid_g, env).len() == 0
-        let after_cg = oc_net_on_http(mut s, c_g, oct_resp(c_g, 200, "{}", ""), env, 500)
-        assert oct_count_sends(after_cg, "POST", "/api/session/$sid_g/interrupt") == 1
+        let after_cg = oc_net_on_http(mut s, c_g, oct_resp(c_g, 200, "{\"data\":{\"id\":\"ses_srv_grad\"}}", ""), env, 500)
+        assert oct_count_sends(after_cg, "POST", "/api/session/ses_srv_grad/interrupt") == 1
         assert oct_find_send(after_cg, "/prompt") is .None
 
         // Synchronous drop of Prompt lets deferred Unrestrict flush on next tick.
@@ -767,6 +769,7 @@ test "opencode omits local directory on remote servers and keeps it on loopback"
 
         // Graduating on a remote server skips POST /move to the local directory.
         let gsid = "ses_switchblade_quick_rmg"
+        s.created_sids.push(gsid.clone())
         s.sse_dec.streaming = false
         let (gp, _, _) = oct_send(oc_net_graduate(mut s, gsid, "Remote note", local_proj, env), "/api/session/$gsid")
         let gdone = oc_net_on_http(mut s, gp, oct_resp(gp, 200, "{}", ""), env, 40)

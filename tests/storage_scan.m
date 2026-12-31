@@ -235,7 +235,7 @@ static void check_errno(NSString *base, NSFileManager *fm) {
     test_bad_size = 2;
     errno = EACCES;
     assert(!storage_read_directory(dir_fd, ^bool(const StorageLeaf *l) { (void)l; return true; }) && errno == 0);
-    test_bad_size = 40000;
+    test_bad_size = STORAGE_BULK_BUF_SIZE + 1;
     errno = EACCES;
     assert(!storage_read_directory(dir_fd, ^bool(const StorageLeaf *l) { (void)l; return true; }) && errno == 0);
 
@@ -299,7 +299,7 @@ static void check_errno(NSString *base, NSFileManager *fm) {
         assert([fm createDirectoryAtPath:locked withIntermediateDirectories:YES attributes:nil error:nil]);
         assert(chmod(locked.fileSystemRepresentation, 0) == 0);
         const char *lp = locked.fileSystemRepresentation;
-        NSString *res = result(switchblade_mac_storage_scan(1, (const uint8_t *)lp, strlen(lp)));
+        NSString *res = result(switchblade_mac_storage_scan(1, (const uint8_t *)lp, strlen(lp), 0));
         assert([res containsString:@"\terror\t"] && [res hasSuffix:@"\t1:0:0\n"]);
         assert(chmod(locked.fileSystemRepresentation, 0700) == 0);
     }
@@ -471,6 +471,188 @@ static void check_dataless(NSString *base, NSFileManager *fm) {
     assert(setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, orig) == 0);
 }
 
+static void check_deep_and_realdev(NSString *base, NSFileManager *fm) {
+    // Escaping handles backslash, tab, CR and LF in one pass, plus UTF-8 names.
+    NSString *esc_root = [base stringByAppendingPathComponent:@"esc"];
+    assert([fm createDirectoryAtPath:esc_root withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *weird = [esc_root stringByAppendingPathComponent:@"a\\\ufeffb\tc\rd\ne-caf\u00e9"];
+    assert([fm createFileAtPath:weird contents:nil attributes:nil]);
+    const char *ep = esc_root.fileSystemRepresentation;
+    NSString *er = result(switchblade_mac_storage_scan(1, (const uint8_t *)ep, strlen(ep), 0));
+    assert([er containsString:@"row\t0\t0\ta\\\\\ufeffb\\tc\\rd\\ne-caf\u00e9\n"]);
+
+    // storage_open_root resolves the real device (matching AT_REALDEV on APFS volume groups).
+    const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    struct stat st_open, st_real;
+    int rfd = storage_open_root("/", flags, &st_open);
+    assert(rfd >= 0);
+    close(rfd);
+    assert(fstatat(AT_FDCWD, "/", &st_real, AT_SYMLINK_NOFOLLOW | AT_REALDEV) == 0);
+    assert(st_open.st_dev == st_real.st_dev);
+    if (fstatat(AT_FDCWD, "/System/Volumes/Data", &st_real, AT_SYMLINK_NOFOLLOW | AT_REALDEV) == 0) {
+        int dfd = storage_open_root("/System/Volumes/Data", flags, &st_open);
+        assert(dfd >= 0);
+        close(dfd);
+        assert(st_open.st_dev == st_real.st_dev && st_open.st_ino == st_real.st_ino);
+    }
+
+    // Deep parallel tree exceeding PATH_MAX (1024) completes with zero EMFILE skips under RLIMIT_NOFILE=256.
+    // A two-way fork past PATH_MAX forces a queued job through chunked storage_open_rel.
+    NSString *deep = [base stringByAppendingPathComponent:@"deep"];
+    assert(mkdir(deep.fileSystemRepresentation, 0755) == 0);
+    int dfd = open(deep.fileSystemRepresentation, flags);
+    assert(dfd >= 0);
+    uint8_t buf[4096];
+    memset(buf, 'z', sizeof(buf));
+    uint64_t expected_bytes = 0;
+    const int branches = 6, levels = 90;
+    for (int b = 0; b < branches; b++) {
+        char bname[32];
+        snprintf(bname, sizeof(bname), "branch_%02d", b);
+        assert(mkdirat(dfd, bname, 0755) == 0);
+        int cur = openat(dfd, bname, flags);
+        assert(cur >= 0);
+        for (int lv = 0; lv < levels; lv++) {
+            char lname[32];
+            snprintf(lname, sizeof(lname), "level_dir_%03d", lv);
+            assert(mkdirat(cur, lname, 0755) == 0);
+            int next = openat(cur, lname, flags);
+            assert(next >= 0);
+            close(cur);
+            cur = next;
+        }
+        for (int k = 0; k < 2; k++) {
+            const char *fname = k == 0 ? "fork_a" : "fork_b";
+            assert(mkdirat(cur, fname, 0755) == 0);
+            int ffd = openat(cur, fname, flags);
+            assert(ffd >= 0);
+            int lfd = openat(ffd, "leaf", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            assert(lfd >= 0 && write(lfd, buf, sizeof(buf)) == (ssize_t)sizeof(buf));
+            struct stat lst;
+            assert(fstat(lfd, &lst) == 0);
+            expected_bytes += (uint64_t)lst.st_blocks * 512;
+            close(lfd);
+            close(ffd);
+        }
+        close(cur);
+    }
+    close(dfd);
+
+    struct rlimit orig_rl;
+    assert(getrlimit(RLIMIT_NOFILE, &orig_rl) == 0);
+    if (orig_rl.rlim_cur > 256) {
+        struct rlimit low = { .rlim_cur = 256, .rlim_max = orig_rl.rlim_max };
+        assert(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    }
+    const char *dp = deep.fileSystemRepresentation;
+    NSString *dr = result(switchblade_mac_storage_scan(1, (const uint8_t *)dp, strlen(dp), 0));
+    if (orig_rl.rlim_cur > 256) assert(setrlimit(RLIMIT_NOFILE, &orig_rl) == 0);
+    uint64_t expected_count = (uint64_t)branches * (1 + levels + 4);
+    NSString *want = [NSString stringWithFormat:@"\tdone\t%llu\t%llu\t0\t", expected_bytes, expected_count];
+    assert([dr containsString:want]);
+
+    // Remove the >PATH_MAX tree descriptor-relatively since NSFileManager stops at PATH_MAX.
+    dfd = open(dp, flags);
+    assert(dfd >= 0);
+    for (int b = 0; b < branches; b++) {
+        int stack[92];
+        char bname[32];
+        snprintf(bname, sizeof(bname), "branch_%02d", b);
+        stack[0] = openat(dfd, bname, flags);
+        assert(stack[0] >= 0);
+        for (int lv = 0; lv < levels; lv++) {
+            char lname[32];
+            snprintf(lname, sizeof(lname), "level_dir_%03d", lv);
+            stack[lv + 1] = openat(stack[lv], lname, flags);
+            assert(stack[lv + 1] >= 0);
+        }
+        for (int k = 0; k < 2; k++) {
+            const char *fname = k == 0 ? "fork_a" : "fork_b";
+            int ffd = openat(stack[levels], fname, flags);
+            assert(ffd >= 0 && unlinkat(ffd, "leaf", 0) == 0);
+            close(ffd);
+            assert(unlinkat(stack[levels], fname, AT_REMOVEDIR) == 0);
+        }
+        for (int lv = levels - 1; lv >= 0; lv--) {
+            close(stack[lv + 1]);
+            char lname[32];
+            snprintf(lname, sizeof(lname), "level_dir_%03d", lv);
+            assert(unlinkat(stack[lv], lname, AT_REMOVEDIR) == 0);
+        }
+        close(stack[0]);
+        assert(unlinkat(dfd, bname, AT_REMOVEDIR) == 0);
+    }
+    close(dfd);
+    assert(rmdir(dp) == 0);
+}
+static void check_splice(NSString *base, NSFileManager *fm) {
+    // Layout: disk/Users/alice/{inside, shared} and disk/outside/shared (hard link to alice/shared).
+    NSString *disk = [base stringByAppendingPathComponent:@"disk"];
+    NSString *users = [disk stringByAppendingPathComponent:@"Users"];
+    NSString *alice = [users stringByAppendingPathComponent:@"alice"];
+    NSString *outside = [disk stringByAppendingPathComponent:@"outside"];
+    assert([fm createDirectoryAtPath:alice withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([fm createDirectoryAtPath:outside withIntermediateDirectories:YES attributes:nil error:nil]);
+    uint8_t buf[8192];
+    arc4random_buf(buf, sizeof(buf));
+    NSData *data = [NSData dataWithBytes:buf length:sizeof(buf)];
+    NSString *inside = [alice stringByAppendingPathComponent:@"inside"];
+    NSString *shared_in = [alice stringByAppendingPathComponent:@"shared"];
+    NSString *shared_out = [outside stringByAppendingPathComponent:@"shared"];
+    assert([data writeToFile:inside atomically:NO]);
+    assert([data writeToFile:shared_in atomically:NO]);
+    assert(link(shared_in.fileSystemRepresentation, shared_out.fileSystemRepresentation) == 0);
+    struct stat st_in, st_sh, st_alice, st_users, st_out;
+    assert(lstat(inside.fileSystemRepresentation, &st_in) == 0);
+    assert(lstat(shared_in.fileSystemRepresentation, &st_sh) == 0);
+    assert(lstat(alice.fileSystemRepresentation, &st_alice) == 0);
+    assert(lstat(users.fileSystemRepresentation, &st_users) == 0);
+    assert(lstat(outside.fileSystemRepresentation, &st_out) == 0);
+    uint64_t alice_files = (uint64_t)(st_in.st_blocks + st_sh.st_blocks) * 512;
+    uint64_t dir_bytes = (uint64_t)(st_alice.st_blocks + st_users.st_blocks + st_out.st_blocks) * 512;
+
+    // 1. Scan alice to populate the native splice cache.
+    const char *ap = alice.fileSystemRepresentation;
+    NSString *ar = result(switchblade_mac_storage_scan(1, (const uint8_t *)ap, strlen(ap), 0));
+    assert(([ar containsString:[NSString stringWithFormat:@"\tdone\t%llu\t2\t0\t", alice_files]]));
+
+    // 2. Add a new file inside alice, then scan disk without refresh: splice reuses cached
+    //    alice (proving no re-walk), adds 1 + cached.count and leaf->bytes + cached.total,
+    //    and deduplicates disk/outside/shared (charged once, count still incremented).
+    NSString *extra = [alice stringByAppendingPathComponent:@"extra"];
+    assert([data writeToFile:extra atomically:NO]);
+    struct stat st_ex;
+    assert(lstat(extra.fileSystemRepresentation, &st_ex) == 0);
+    const char *dp = disk.fileSystemRepresentation;
+    NSString *dr = result(switchblade_mac_storage_scan(1, (const uint8_t *)dp, strlen(dp), 0));
+    // Count: Users (1) + alice (1 + 2 cached) + outside (1) + outside/shared (1) = 6.
+    assert(([dr containsString:[NSString stringWithFormat:@"\tdone\t%llu\t6\t0\t", alice_files + dir_bytes]]));
+    uint64_t alice_spliced = alice_files + (uint64_t)st_alice.st_blocks * 512;
+    assert(([dr containsString:[NSString stringWithFormat:@"\t%llu\t1\talice\n", alice_spliced]]));
+
+    // 3. Explicit refresh (Rescan) bypasses and evicts the cached alice entry, picking up extra.
+    uint64_t fresh_total = alice_files + dir_bytes + (uint64_t)st_ex.st_blocks * 512;
+    dr = result(switchblade_mac_storage_scan(1, (const uint8_t *)dp, strlen(dp), 1));
+    assert(([dr containsString:[NSString stringWithFormat:@"\tdone\t%llu\t7\t0\t", fresh_total]]));
+    // A subsequent ordinary scan (refresh=0) must also see extra2, proving alice was evicted.
+    NSString *extra2 = [alice stringByAppendingPathComponent:@"extra2"];
+    assert([data writeToFile:extra2 atomically:NO]);
+    struct stat st_ex2;
+    assert(lstat(extra2.fileSystemRepresentation, &st_ex2) == 0);
+    dr = result(switchblade_mac_storage_scan(1, (const uint8_t *)dp, strlen(dp), 0));
+    assert(([dr containsString:[NSString stringWithFormat:@"\tdone\t%llu\t8\t0\t", fresh_total + (uint64_t)st_ex2.st_blocks * 512]]));
+
+    // 4. Re-cache alice, then replace alice with a new empty directory (different inode):
+    //    disk must refuse to splice AND must NOT suppress disk/outside/shared's bytes.
+    (void)result(switchblade_mac_storage_scan(1, (const uint8_t *)ap, strlen(ap), 0));
+    NSString *moved = [base stringByAppendingPathComponent:@"alice_old"];
+    assert([fm moveItemAtPath:alice toPath:moved error:nil]);
+    assert([fm createDirectoryAtPath:alice withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert(lstat(alice.fileSystemRepresentation, &st_alice) == 0);
+    dr = result(switchblade_mac_storage_scan(1, (const uint8_t *)dp, strlen(dp), 0));
+    uint64_t out_only = (uint64_t)(st_sh.st_blocks + st_alice.st_blocks + st_users.st_blocks + st_out.st_blocks) * 512;
+    assert(([dr containsString:[NSString stringWithFormat:@"\tdone\t%llu\t4\t0\t", out_only]]));
+}
 int main(void) {
     @autoreleasepool {
         wake = dispatch_semaphore_create(0);
@@ -489,7 +671,7 @@ int main(void) {
         NSString *jump = [root stringByAppendingString:@"/jump"];
         assert(symlink(base.fileSystemRepresentation, jump.fileSystemRepresentation) == 0);
         const char *path = root.fileSystemRepresentation;
-        uint64_t seq = switchblade_mac_storage_scan(1, (const uint8_t *)path, strlen(path));
+        uint64_t seq = switchblade_mac_storage_scan(1, (const uint8_t *)path, strlen(path), 0);
         NSString *s = result(seq);
         struct stat a, b, c;
         assert(lstat(file.fileSystemRepresentation, &a) == 0 && lstat(dir.fileSystemRepresentation, &b) == 0 && lstat(jump.fileSystemRepresentation, &c) == 0);
@@ -514,7 +696,7 @@ int main(void) {
         assert([data writeToFile:big atomically:NO]);
         assert(lstat(big.fileSystemRepresentation, &a) == 0);
         path = many.fileSystemRepresentation;
-        seq = switchblade_mac_storage_scan(1, (const uint8_t *)path, strlen(path));
+        seq = switchblade_mac_storage_scan(1, (const uint8_t *)path, strlen(path), 0);
         s = result(seq);
         NSArray<NSString *> *lines = [s componentsSeparatedByString:@"\n"];
         assert(lines.count == 514 && [lines[0] hasSuffix:@"\t542"] && [lines[1] hasSuffix:@"\tz-large"]);
@@ -539,7 +721,7 @@ int main(void) {
         assert(lstat(cache.fileSystemRepresentation, &a) == 0 && lstat(source.fileSystemRepresentation, &b) == 0);
         expected += (uint64_t)(a.st_blocks + b.st_blocks) * 512;
         path = tree.fileSystemRepresentation;
-        seq = switchblade_mac_storage_scan(1, (const uint8_t *)path, strlen(path));
+        seq = switchblade_mac_storage_scan(1, (const uint8_t *)path, strlen(path), 0);
         s = result(seq);
         lines = [s componentsSeparatedByString:@"\n"];
         assert(lines.count == 15);
@@ -547,15 +729,17 @@ int main(void) {
         assert(([lines[1] isEqualToString:[NSString stringWithFormat:@"row\t%llu\t1\tcache", expected]]));
         for (NSUInteger i = 2; i < 14; i++) assert([lines[i] hasPrefix:@"0\t"]);
         // Start another walk, supersede it, then read only the last generation.
-        assert(switchblade_mac_storage_scan(1, (const uint8_t *)path, strlen(path)) > seq);
-        assert(switchblade_mac_storage_scan(1, NULL, 0) == 0);
+        assert(switchblade_mac_storage_scan(1, (const uint8_t *)path, strlen(path), 0) > seq);
+        assert(switchblade_mac_storage_scan(1, NULL, 0, 0) == 0);
         const char *bad = jump.fileSystemRepresentation;
-        seq = switchblade_mac_storage_scan(1, (const uint8_t *)bad, strlen(bad));
+        seq = switchblade_mac_storage_scan(1, (const uint8_t *)bad, strlen(bad), 0);
         NSString *bad_res = result(seq);
         assert([bad_res containsString:@"\terror\t"] && [bad_res hasSuffix:@"\t0:1:0\n"]);
         check_errno(base, fm);
         check_dataless(base, fm);
         check_cleanup(base, fm);
+        check_deep_and_realdev(base, fm);
+        check_splice(base, fm);
         assert([fm removeItemAtPath:base error:nil]);
         puts("storage: allocated bytes, hard links, symlinks, escaped names, nested parallel totals, sparse files, size ranking, bounded rows and cancellation passed");
     }

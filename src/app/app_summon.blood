@@ -29,8 +29,15 @@ priv fn app_summon(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
     st.panel.pending_show = true
     st.panel.pending_summon_refresh = st.is_live()
     if resume is ViewMode.Root {
+        if st.mode is ViewMode.Storage && st.storage.request != 0 && !st.storage.cleanup.moving {
+            app_storage_detach(mut st)
+            st.mode = ViewMode.Root
+        }
         app_enter_mode(mut st, mut vs, host, ViewMode.Root)
     } else {
+        if resume is ViewMode.Storage && st.storage.request != 0 {
+            app_storage_read(mut st, mut vs, host, now_ns)
+        }
         if resume is ViewMode.MenuItems { app_menu_items_resume(mut st, host, now_epoch_s()) }
         if resume is ViewMode.Windows && st.is_live() && st.live.windows.hold is .None {
             app_windows_resume(mut st, host, now_epoch_s())
@@ -38,9 +45,12 @@ priv fn app_summon(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
         if resume is ViewMode.Tabs && st.is_live() {
             app_tabs_resume(mut st, host, now_epoch_s())
         }
+        app_clear_toast(mut st)
+        if resume is ViewMode.Scratchpad && !was_visible {
+            app_scratchpad_on_enter(mut st, now_ns)
+        }
         st.input.query_sel_all = !(resume is ViewMode.Scratchpad) && st.query.len() > 0
         app_sync_query_metrics(mut st, host)
-        app_clear_toast(mut st)
         if resume is ViewMode.Plugin { app_plugin_resume(mut st, host, now_ns) }
         st.dirty = true
     }
@@ -48,6 +58,56 @@ priv fn app_summon(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
     st.panel.reset_to_root_on_show = false
     LauncherViewState.settle_motion(mut vs)
     if !was_visible { app_plugin_hooks_on_show(mut st, host, now_ns) }
+}
+
+priv const SUMMON_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325
+priv const SUMMON_FNV_PRIME: u64 = 0x0000_0100_0000_01b3
+
+@budget(max_heap_allocs: 0)
+priv fn summon_hash_u64(h0: u64, v: u64) -> u64 {
+    let h = h0
+    for shift: u64 in 0..8 {
+        let b = (v >> (shift * 8)) & 0xff
+        h = (h ^ b).wrapping_mul(SUMMON_FNV_PRIME)
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn summon_hash_str(h0: u64, s: str) -> u64 {
+    let h = summon_hash_u64(h0, s.len())
+    for i: u64 in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(SUMMON_FNV_PRIME)
+    }
+    h
+}
+
+/// Non-allocating 64-bit FNV-1a digest over persisted quicklink fields in order.
+@budget(max_heap_allocs: 0)
+priv fn summon_quicklinks_hash(links: Vec<Quicklink>) -> u64 {
+    let h = summon_hash_u64(SUMMON_FNV_OFFSET, links.len())
+    for i: u64 in 0..links.len() {
+        h = summon_hash_str(h, links[i].keyword)
+        h = summon_hash_str(h, links[i].name)
+        h = summon_hash_str(h, links[i].url)
+        h = summon_hash_str(h, links[i].symbol)
+        h = summon_hash_str(h, links[i].app)
+        h = summon_hash_str(h, links[i].label)
+    }
+    h
+}
+
+/// Non-allocating 64-bit FNV-1a digest over persisted snippet fields in order.
+@budget(max_heap_allocs: 0)
+priv fn summon_snippets_hash(store: SnippetStore) -> u64 {
+    let h = summon_hash_u64(SUMMON_FNV_OFFSET, store.items.len())
+    for i: u64 in 0..store.items.len() {
+        h = summon_hash_str(h, store.items[i].keyword)
+        h = summon_hash_str(h, store.items[i].name)
+        h = summon_hash_str(h, store.items[i].symbol)
+        h = summon_hash_str(h, store.items[i].content)
+    }
+    h
 }
 
 priv fn summon_push_lp(mut buf: std.bytes.Bytes, s: str) {
@@ -67,8 +127,8 @@ pub struct SummonFingerprint {
     pub oc_sessions_len: u64
     pub audio_sig: str
     pub bt_sig: str
-    pub quicklinks_tsv: str
-    pub snippets_tsv: str
+    pub quicklinks_hash: u64
+    pub snippets_hash: u64
     pub exts_sig: str
     pub ax_trusted: bool
     pub perm_bits: u64
@@ -80,7 +140,7 @@ pub fn SummonFingerprint.capture(st: LauncherState) -> SummonFingerprint {
     let running_apps: Vec<bool> = Vec.with_capacity(st.catalog.cat.apps.len())
     for a in st.catalog.cat.apps { running_apps.push(a.is_running) }
     let abuf = std.bytes.Bytes.with_capacity(256)
-    abuf.push_str("${st.live.audio.volume_pct}:${st.live.audio.muted}:${st.live.audio.has_volume}")
+    abuf.push_str("${st.live.audio.volume_pct}:${st.live.audio.muted}:${st.live.audio.has_volume}:${st.live.audio.error}")
     for d in st.live.audio.devices {
         abuf.push_str("|${d.id.raw}:${d.direction is AudioDirection.Output}:${d.is_default}:${d.dup_ordinal}:")
         summon_push_lp(mut abuf, d.name)
@@ -112,8 +172,8 @@ pub fn SummonFingerprint.capture(st: LauncherState) -> SummonFingerprint {
         oc_sessions_len: st.live.oc_sessions.len(),
         audio_sig: bytes_into_str(abuf),
         bt_sig: bytes_into_str(bbuf),
-        quicklinks_tsv: quicklinks_encode_tsv(st.catalog.quicklinks),
-        snippets_tsv: SnippetStore.encode_tsv(st.catalog.snippets),
+        quicklinks_hash: summon_quicklinks_hash(st.catalog.quicklinks),
+        snippets_hash: summon_snippets_hash(st.catalog.snippets),
         exts_sig: bytes_into_str(ebuf),
         ax_trusted: st.panel.ax_trusted,
         perm_bits: st.panel.perm_bits,
@@ -139,7 +199,7 @@ priv fn app_post_summon_refresh(mut st: LauncherState, mut vs: LauncherViewState
     app_reload_user_config(mut st, host)
     let theme_changed = st.panel.custom_theme != prev_theme
     if theme_changed {
-        host_sync_glass(host, st.panel.custom_theme.apply_glass(st.panel.glass), st.panel.glass_slots)
+        app_sync_glass(mut st, host)
     }
     app_reload_extensions(mut st, host)
     settings_restore_hotkey_selection(mut st, selected_key)

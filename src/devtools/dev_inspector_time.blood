@@ -1,35 +1,6 @@
 /// Cron next-5-runs scheduler and Unix / ISO-8601 timestamp inspector for `dev_inspector.blood`.
 namespace switchblade
 
-priv fn di_cron_mask(f: str, min_v: u64, max_v: u64) -> u64 {
-    let mask: u64 = 0
-    if f == "*" {
-        for v: u64 in min_v..(max_v + 1) { mask = mask | (1u64 << v) }
-        return mask
-    }
-    if f.starts_with("*/") {
-        let step = std.num.max(parse_u64(f[2..f.len()].clone()) ?? 1, 1)
-        let v = if min_v == 1 { 1 } else { 0 }
-        while v <= max_v {
-            mask = mask | (1u64 << v)
-            v = v + step
-        }
-        return mask
-    }
-    for part in std.text.split(f, ",") {
-        if find_sub_from(part, "-", 0) is .Some(dash) {
-            let a = std.num.max(parse_u64(part[0..dash]) ?? min_v, min_v)
-            let b = std.num.min(parse_u64(part[(dash + 1)..part.len()]) ?? max_v, max_v)
-            if a <= b {
-                for v: u64 in a..(b + 1) { mask = mask | (1u64 << v) }
-            }
-        } else if parse_u64(part) is .Some(v) {
-            if v >= min_v && v <= max_v { mask = mask | (1u64 << v) }
-        }
-    }
-    mask
-}
-
 /// Compute up to `count` upcoming Unix timestamps strictly after `now_s` matching a 5-field cron schedule.
 pub struct CronFields { pub minute: str, pub hour: str, pub dom: str, pub month: str, pub dow: str }
 
@@ -53,12 +24,12 @@ priv fn di_cron_next_month_day(mon_m: u64, first_mon: u64, y: i64, mon: u64) -> 
 }
 
 priv fn cron_next_runs(fields: CronFields, now_s: i64, tz_offset_s: i64, count: u64) -> Vec<i64> {
-    let min_m = di_cron_mask(fields.minute, 0, 59)
-    let hr_m = di_cron_mask(fields.hour, 0, 23)
-    let dom_m = di_cron_mask(fields.dom, 1, 31)
-    let mon_m = di_cron_mask(fields.month, 1, 12)
-    let raw_dow = di_cron_mask(fields.dow, 0, 7)
-    let dow_m = (raw_dow | ((raw_dow >> 7) & 1)) & 0x7f
+    let min_m = cron_field_mask(fields.minute, 0, 59, CronNames.None) ?? return []
+    let hr_m = cron_field_mask(fields.hour, 0, 23, CronNames.None) ?? return []
+    let dom_m = cron_field_mask(fields.dom, 1, 31, CronNames.None) ?? return []
+    let mon_m = cron_field_mask(fields.month, 1, 12, CronNames.Month) ?? return []
+    let raw_dow = cron_field_mask(fields.dow, 0, 7, CronNames.Dow) ?? return []
+    let dow_m = cron_norm_dow(raw_dow)
     if min_m == 0 || hr_m == 0 || dom_m == 0 || mon_m == 0 || dow_m == 0 { return [] }
 
     let day_and = fields.dom.starts_with("*") || fields.dow.starts_with("*")
@@ -128,18 +99,45 @@ priv fn cron_next_runs(fields: CronFields, now_s: i64, tz_offset_s: i64, count: 
     out
 }
 
-priv fn di_cron_field_desc(f: str, unit: str, is_dow: bool) -> str {
+priv fn di_cron_field_desc(f: str, unit: str, period: u64, is_dow: bool) -> str {
     if f == "*" || f == "*/1" { return "every $unit" }
-    if f.starts_with("*/") { return "every ${f[2..f.len()]} ${unit}s" }
+    if cron_plain_step(f) is .Some(step) {
+        if step == 1 { return "every $unit" }
+        if period > 0 && period % step != 0 { return "step $step from 0" }
+        return "every $step ${unit}s"
+    }
     if is_dow {
-        if f == "1-5" { return "Mon–Fri" }
-        if f == "0,6" || f == "6,0" { return "Sat, Sun" }
-        if parse_u64(f) is .Some(d) { return cron_dow_name(d) }
+        if cron_field_mask(f, 0, 7, CronNames.Dow) is .Some(raw) {
+            let dm = cron_norm_dow(raw)
+            if dm == CRON_DOW_WEEKDAYS { return "Mon–Fri" }
+            if dm == CRON_DOW_WEEKEND { return "Sat, Sun" }
+        }
+        if cron_parse_atom(f, CronNames.Dow) is .Some(d) { return cron_dow_name(d) }
     }
     f.clone()
 }
 
-priv fn di_inspect_cron(trimmed: str, now_s: i64, tz_offset_s: i64) -> Option<DevInspectModel> {
+/// Resolve the local UTC offset in force at each of a cron query's next 5 local wall-clock runs
+/// when the active `Clock` matches `fallback_s` at `now_s` (so synthetic `tz_offset_s` stays honored).
+priv fn di_cron_run_offsets_s(query: str, now_s: i64, fallback_s: i64) -> Vec<i64> needs { std.sys.Clock } {
+    let trimmed = std.text.trim(query)
+    if eval_cron(trimmed) is .None { return [] }
+    let parts = split_query_terms(trimmed)
+    if parts.len() != 5 { return [] }
+    if dt_local_offset_at(now_s, fallback_s) != fallback_s { return [] }
+    let fields = CronFields { minute: parts[0].clone(), hour: parts[1].clone(), dom: parts[2].clone(), month: parts[3].clone(), dow: parts[4].clone() }
+    let runs = cron_next_runs(fields, now_s, fallback_s, 5)
+    let out: Vec<i64> = Vec.with_capacity(runs.len())
+    for r in runs {
+        let wall_s = r + fallback_s
+        let off0 = dt_local_offset_at(wall_s - fallback_s, fallback_s)
+        let off = dt_local_offset_at(wall_s - off0, off0)
+        out.push(off)
+    }
+    out
+}
+
+priv fn di_inspect_cron(trimmed: str, now_s: i64, tz_offset_s: i64, run_offsets_s: Vec<i64>) -> Option<DevInspectModel> {
     let ans = eval_cron(trimmed) ?? return .None
     let parts = split_query_terms(trimmed)
     if parts.len() != 5 { return .None }
@@ -150,11 +148,11 @@ priv fn di_inspect_cron(trimmed: str, now_s: i64, tz_offset_s: i64) -> Option<De
     let fdow = parts[4]
     let runs = cron_next_runs(CronFields { minute: fmin.clone(), hour: fhr.clone(), dom: fdom.clone(), month: fmon.clone(), dow: fdow.clone() }, now_s, tz_offset_s, 5)
 
-    let d_min = di_cron_field_desc(fmin, "min", false)
-    let d_hr = di_cron_field_desc(fhr, "hr", false)
-    let d_dom = di_cron_field_desc(fdom, "day", false)
-    let d_mon = di_cron_field_desc(fmon, "month", false)
-    let d_dow = di_cron_field_desc(fdow, "weekday", true)
+    let d_min = di_cron_field_desc(fmin, "min", 60, false)
+    let d_hr = di_cron_field_desc(fhr, "hr", 24, false)
+    let d_dom = di_cron_field_desc(fdom, "day", 0, false)
+    let d_mon = di_cron_field_desc(fmon, "month", 0, false)
+    let d_dow = di_cron_field_desc(fdow, "weekday", 0, true)
     let fields: Vec<DevInspectField> = [
         DevInspectField { label: "Summary", value: ans.title.clone(), copy_value: ans.title.clone(), section: "Schedule" },
         DevInspectField { label: "Minute", value: "$fmin · $d_min", copy_value: fmin.clone(), section: "Fields" },
@@ -165,16 +163,19 @@ priv fn di_inspect_cron(trimmed: str, now_s: i64, tz_offset_s: i64) -> Option<De
     ]
 
     let lines: Vec<str> = []
+    let first_utc_s: i64 = 0
     for i: u64 in 0..runs.len() {
-        let r = runs[i]
-        let loc_s = r + tz_offset_s
+        let loc_s = runs[i] + tz_offset_s
+        let off_s = if i < run_offsets_s.len() { run_offsets_s[i] } else { tz_offset_s }
+        let utc_s = loc_s - off_s
+        if i == 0 { first_utc_s = utc_s }
         let day = dt_floor_div(loc_s, DT_DAY_S)
         let tod = dt_floor_mod(loc_s, DT_DAY_S)
-        let zlbl = if tz_offset_s == 0 { "UTC" } else { dt_utc_label(tz_offset_s) }
-        lines.push("${i + 1}. ${weekday_name(day)} ${dt_ymd(day)} ${dt_hm24(tod)} $zlbl · ${dt_relative(r, now_s)}")
+        let zlbl = if off_s == 0 { "UTC" } else { dt_utc_label(off_s) }
+        lines.push("${i + 1}. ${weekday_name(day)} ${dt_ymd(day)} ${dt_hm24(tod)} $zlbl · ${dt_relative(utc_s, now_s)}")
     }
     let (status_pill, status_tone): (str, u8) = if runs.len() > 0 {
-        ("Next ${dt_relative(runs[0], now_s)}", 1)
+        ("Next ${dt_relative(first_utc_s, now_s)}", 1)
     } else {
         ("No upcoming run", 2)
     }

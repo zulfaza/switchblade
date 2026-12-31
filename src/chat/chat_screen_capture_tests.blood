@@ -1,0 +1,200 @@
+/// Regression tests for Ask AI screen-region and active-window capture (#748).
+/// Uses stubbed `Lookup` layers and synthetic PNG bytes only; never invokes real screen capture.
+namespace switchblade
+
+priv layer ScStubLookup(accept: bool, expected_mode: u64, record: str): Lookup {
+    fn svg_worker() -> u8 { 1 }
+    fn dict_lookup(query: str) -> str { let _ = query; "" }
+    fn dict_request(host: HostHandle, query: str) -> bool { let _ = host; let _ = query; false }
+    fn dict_read(host: HostHandle) -> str { let _ = host; "" }
+    fn emoji_semantic_init(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; false }
+    fn emoji_semantic_query(host: HostHandle, query: str) -> str { let _ = host; let _ = query; "" }
+    fn ocr_image(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
+    fn ocr_worker(path: str, join_newline: bool) -> u8 { let _ = path; let _ = join_newline; 1 }
+    fn ocr_drain(host: HostHandle) -> Vec<str> { let _ = host; [] }
+    fn screen_ocr(host: HostHandle) -> bool { let _ = host; false }
+    fn screen_ocr_read(host: HostHandle) -> str { let _ = host; "" }
+    fn screen_capture(host: HostHandle, mode: u64, home: str) -> bool {
+        let _ = host
+        accept && mode == expected_mode && home.len() > 0
+    }
+    fn screen_capture_read(host: HostHandle) -> str { let _ = host; record.clone() }
+    fn screenshots_search(host: HostHandle, seq: u64, query: str) -> bool { let _ = host; let _ = seq; let _ = query; false }
+    fn screenshots_read(host: HostHandle) -> str { let _ = host; "" }
+}
+
+test "screen_capture_parse handles OK, ERROR with/without reason, and CANCEL" {
+    assert screen_capture_parse("OK\t/tmp/cap.png") == ScreenCaptureResult.Captured { path: "/tmp/cap.png" }
+    assert screen_capture_parse("OK\t/tmp/cap.png\n") == ScreenCaptureResult.Captured { path: "/tmp/cap.png" }
+    assert screen_capture_parse("OK\t") is ScreenCaptureResult.Cancelled
+    assert screen_capture_parse("OK\t   \n") is ScreenCaptureResult.Cancelled
+    assert screen_capture_parse("ERROR\tNo active window to capture\n") == ScreenCaptureResult.Failed { reason: "No active window to capture" }
+    assert screen_capture_parse("ERROR") == ScreenCaptureResult.Failed { reason: "" }
+    assert screen_capture_parse("ERROR\n") == ScreenCaptureResult.Failed { reason: "" }
+    assert screen_capture_parse("CANCEL\n") is ScreenCaptureResult.Cancelled
+    assert screen_capture_parse("") is ScreenCaptureResult.Cancelled
+}
+
+test "Ask AI Cmd+K exposes Attach Screen Region and Attach Active Window only in composer" {
+    let chat = ChatState.new(1)
+    let acts = build_chat_actions(chat)
+    assert acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.ChatAttachScreenRegion && a.title == "Attach Screen Region" })
+    assert acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.ChatAttachActiveWindow && a.title == "Attach Active Window" })
+
+    chat.result_title = "Summarize"
+    let res_acts = build_chat_actions(chat)
+    assert !res_acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.ChatAttachScreenRegion })
+    assert !res_acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.ChatAttachActiveWindow })
+}
+
+test "screen capture stays safe in demo, headless, Windows, and at attachment cap" {
+    let host = HostHandle { raw: 1 }
+    provide { std.sys.Host, AppTest } {
+        provide { ScStubLookup(true, 0, "CANCEL\n") } {
+            let demo = test_launcher(ViewMode.Chat, true)
+            demo.visible = true
+            demo.home = "/tmp/sb-demo"
+            app_exec_chat_action(mut demo, host, RowActionKind.ChatAttachScreenRegion, 100)
+            assert demo.visible && demo.live.chat_capture is ChatCaptureKind.None
+            assert demo.overlay.toast.contains("demo")
+
+            let hl = test_launcher(ViewMode.Chat, false)
+            hl.headless = true
+            hl.visible = true
+            hl.home = "/tmp/sb-hl"
+            app_exec_chat_action(mut hl, host, RowActionKind.ChatAttachActiveWindow, 110)
+            assert hl.visible && hl.live.chat_capture is ChatCaptureKind.None
+            assert hl.overlay.toast.contains("headless")
+
+            let win = test_launcher(ViewMode.Chat, false)
+            win.platform = Platform.Windows
+            win.visible = true
+            win.home = "/tmp/sb-win"
+            app_exec_chat_action(mut win, host, RowActionKind.ChatAttachScreenRegion, 120)
+            assert win.visible && win.live.chat_capture is ChatCaptureKind.None
+            assert win.overlay.toast.contains("Windows")
+
+            let full = test_launcher(ViewMode.Chat, false)
+            full.platform = Platform.Linux
+            full.visible = true
+            full.home = "/tmp/sb-full"
+            for i in 0..CHAT_ATTACH_MAX_COUNT {
+                assert ChatState.add_attachment(mut full.chat, ca_make_att("img-$i.png", 12)).is_ok()
+            }
+            app_exec_chat_action(mut full, host, RowActionKind.ChatAttachScreenRegion, 130)
+            assert full.visible && full.live.chat_capture is ChatCaptureKind.None
+            assert full.overlay.toast == ChatAttachError.TooMany.message()
+        }
+    }
+}
+
+test "region and active-window capture hide panel, attach PNG, unlink temp, preserve draft, and skip clipboard" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sb-chat-cap-")?
+        let dir = td.path().clone()
+        let region_png = "$dir/capture-1.png"
+        let win_png = "$dir/capture-2.png"
+        let bad_png = "$dir/capture-bad.png"
+        assert (try std.sys.Fs.write(region_png, ca_png_bytes())).is_ok()
+        assert (try std.sys.Fs.write(win_png, ca_png_bytes())).is_ok()
+        assert (try std.sys.Fs.write(bad_png, b"not a png")).is_ok()
+        let host = HostHandle { raw: 1 }
+
+        // 1. Region capture attaches, unlinks, preserves draft, and never adds to clipboard history.
+        provide { AppTest } { provide { ScStubLookup(true, 0, "OK\t$region_png"), CaUnlinkStore } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Chat, false)
+            st.platform = Platform.Linux
+            st.home = dir.clone()
+            st.visible = true
+            st.panel.opened_via_hotkey = true
+            st.clipboard.recording = true
+            app_set_query_plain(mut st, "What does this error mean?")
+            app_exec_chat_action(mut st, host, RowActionKind.ChatAttachScreenRegion, 200)
+            assert !st.visible && !st.panel.reset_to_root_on_show
+            assert st.live.chat_capture is ChatCaptureKind.Region
+
+            app_chat_finish_screen_capture(mut st, mut vs, host, host_screen_capture_read(host), 210)
+            assert st.visible && st.mode is ViewMode.Chat
+            assert st.live.chat_capture is ChatCaptureKind.None
+            assert st.query == "What does this error mean?"
+            assert !st.input.query_sel_all
+            assert st.chat.attachments.len() == 1
+            assert st.chat.attachments[0].name == "screen-region.png"
+            assert st.chat.attachments[0].mime == "image/png"
+            assert st.chat.attachments[0].source_path == ""
+            assert st.clipboard.items.len() == 0
+            assert st.overlay.toast == "Attached screen-region.png"
+            assert !(std.sys.Fs.exists(region_png) ?? true)
+
+            // 2. Active-window capture uses mode 1 and numbers the second attachment.
+            provide { ScStubLookup(true, 1, "OK\t$win_png") } {
+                app_exec_chat_action(mut st, host, RowActionKind.ChatAttachActiveWindow, 220)
+                assert !st.visible && st.live.chat_capture is ChatCaptureKind.Window
+                app_chat_finish_screen_capture(mut st, mut vs, host, host_screen_capture_read(host), 230)
+                assert st.visible && st.chat.attachments.len() == 2
+                assert st.chat.attachments[1].name == "active-window-2.png"
+                assert st.query == "What does this error mean?"
+                assert !(std.sys.Fs.exists(win_png) ?? true)
+            }
+        } }
+
+        // 3. Invalid PNG still unlinks the temp file and surfaces a clear error toast.
+        provide { AppTest } { provide { ScStubLookup(true, 0, "OK\t$bad_png"), CaUnlinkStore } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Chat, false)
+            st.platform = Platform.MacOS
+            st.home = dir.clone()
+            st.visible = true
+            app_exec_chat_action(mut st, host, RowActionKind.ChatAttachScreenRegion, 240)
+            app_chat_finish_screen_capture(mut st, mut vs, host, host_screen_capture_read(host), 250)
+            assert st.visible && st.mode is ViewMode.Chat
+            assert st.chat.attachments.len() == 0
+            assert st.overlay.toast == ChatAttachError.UnsupportedType.message()
+            assert !(std.sys.Fs.exists(bad_png) ?? true)
+        } }
+
+        // 4. Cancel returns to Ask AI (even with empty prompt) with draft intact and NO error toast.
+        provide { AppTest } { provide { ScStubLookup(true, 0, "CANCEL\n") } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Chat, false)
+            st.platform = Platform.Linux
+            st.home = dir.clone()
+            st.visible = true
+            app_set_query_plain(mut st, "keep my draft")
+            app_exec_chat_action(mut st, host, RowActionKind.ChatAttachScreenRegion, 260)
+            app_chat_finish_screen_capture(mut st, mut vs, host, host_screen_capture_read(host), 270)
+            assert st.visible && st.mode is ViewMode.Chat
+            assert st.query == "keep my draft"
+            assert st.chat.attachments.len() == 0
+            assert st.overlay.toast == ""
+        } }
+
+        // 5. Host error and rejected start re-show Ask AI with an honest toast.
+        provide { AppTest } { provide { ScStubLookup(true, 1, "ERROR\tNo active window to capture") } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Chat, false)
+            st.platform = Platform.Linux
+            st.home = dir.clone()
+            st.visible = true
+            app_exec_chat_action(mut st, host, RowActionKind.ChatAttachActiveWindow, 280)
+            app_chat_finish_screen_capture(mut st, mut vs, host, host_screen_capture_read(host), 290)
+            assert st.visible && st.mode is ViewMode.Chat
+            assert st.overlay.toast == "No active window to capture"
+        } }
+
+        provide { AppTest } { provide { ScStubLookup(false, 0, "") } {
+            let st = test_launcher(ViewMode.Chat, false)
+            st.platform = Platform.MacOS
+            st.home = dir.clone()
+            st.visible = true
+            st.panel.opened_via_hotkey = true
+            app_exec_chat_action(mut st, host, RowActionKind.ChatAttachScreenRegion, 300)
+            assert st.visible && st.panel.opened_via_hotkey
+            assert st.live.chat_capture is ChatCaptureKind.None
+            assert st.overlay.toast == "Screen capture is already running"
+        } }
+
+        std.r#test.TempDir.close(move td)?
+    }
+}

@@ -28,8 +28,10 @@
 #include <time.h>
 #include <unistd.h>
 #include "switchblade_internal.h"
+#include "clip_blob_mem_mac.h"
 #include "switchblade_mac_util.h"
 #import "screenshot_search.h"
+#import "screen_capture_mac.h"
 
 @interface Gui2QLItem : NSObject <QLPreviewItem>
 @property (nonatomic, strong) NSURL *previewItemURL;
@@ -318,10 +320,7 @@ uint64_t gui2_sys_save_pasteboard_image(
     if (!utf8 || utf8.length > out_cap) return 0;
     struct stat st;
     if (!(lstat(full_fs, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)) {
-        if (!switchblade_mac_write_private_file((const uint8_t *)full_fs, strlen(full_fs),
-                                                (const uint8_t *)png_data.bytes, png_data.length)) {
-            return 0;
-        }
+        if (!sb_clip_blob_save_or_write(full_fs, png_data.bytes, png_data.length)) return 0;
     }
     memcpy(out_buf, utf8.bytes, utf8.length);
     return (uint64_t)utf8.length;
@@ -332,7 +331,7 @@ uint64_t gui2_sys_write_pasteboard_image(const uint8_t *path, uint64_t path_len)
     @autoreleasepool {
         NSString *pstr = g2_ns_from_utf8(path, path_len);
         if (!pstr) return 0;
-        NSData *png = [NSData dataWithContentsOfFile:pstr];
+        NSData *png = sb_clip_blob_copy_ns(pstr) ?: [NSData dataWithContentsOfFile:pstr];
         if (!sys_probe_safe_image_dims(png, NULL, NULL, NULL)) return 0;
         NSImage *img = [[NSImage alloc] initWithData:png];
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -407,6 +406,8 @@ static NSString *vision_ocr_file(NSString *path, NSString *joinSep) {
     if (switchblade_path_is_pdf(path)) return switchblade_pdf_text(path);
     CGImageRef cg = NULL;
     const char *fs = path.fileSystemRepresentation;
+    if (!fs || g2_path_is_dataless(fs)) return @"";
+    G2DatalessGuard dl = g2_dataless_enter();
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)fs, (CFIndex)strlen(fs), false);
     if (url) {
         NSDictionary *src_opts = @{ (__bridge NSString *)kCGImageSourceShouldCache: @NO };
@@ -424,6 +425,7 @@ static NSString *vision_ocr_file(NSString *path, NSString *joinSep) {
             CFRelease(src);
         }
     }
+    g2_dataless_leave(dl);
     if (!cg) return @"";
     NSString *text = @"";
     VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
@@ -779,6 +781,15 @@ uint64_t switchblade_mac_screen_ocr(uint64_t host) {
 uint64_t switchblade_mac_screen_ocr_read(uint64_t host, uint8_t *buf, uint64_t cap) {
     (void)host;
     return g2_tsv_slot_read(&g_screen_ocr_slot, buf, cap, true);
+}
+
+uint64_t switchblade_mac_screen_capture(uint64_t host, uint64_t mode, const uint8_t *dir, uint64_t dir_len) {
+    return sc_capture_start(host, mode, dir, dir_len);
+}
+
+uint64_t switchblade_mac_screen_capture_read(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host;
+    return g2_tsv_slot_read(&g_sc_slot, buf, cap, true);
 }
 
 // Async Spotlight search over kMDItemIsScreenCapture == 1 screenshots on disk; seq == 0 cancels.

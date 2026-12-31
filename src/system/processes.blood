@@ -1,8 +1,12 @@
 /// Process list parsing, port and kill query detection, filtering, and compact metadata.
 namespace switchblade
 
-/// The largest process list kept from one native collector read.
-priv const PROC_MAX_ENTRIES: u64 = 256
+/// The largest process snapshot kept from one native collector read, matching the native
+/// 2048-slot CPU and port tables so idle servers stay searchable on busy machines.
+priv const PROC_MAX_ENTRIES: u64 = 2048
+
+/// The largest row count returned for an unfiltered or term-filtered Processes list.
+priv const PROC_VIEW_MAX: u64 = 256
 
 /// A colon port query needs four or five digits before it beats the emoji shortcode.
 priv const PROC_MIN_PORT_QUERY: u64 = 1000
@@ -24,8 +28,15 @@ pub struct ProcessEntry {
     pub cpu_x10: u32,
     pub mem_mb: u32,
     pub port: u16,
+    pub extra_ports: Vec<u16> = [],
     pub command: str,
     pub command_lower: str,
+}
+
+/// Primary listening port plus any additional unique listening ports parsed from one TSV row.
+priv struct ParsedPorts {
+    primary: u16,
+    extra: Vec<u16>,
 }
 
 /// A matched process index with its name, port, or other ranking tier.
@@ -49,14 +60,31 @@ priv fn proc_pid_ok(pid: Option<u64>, self_pid: u32) -> bool {
     n > 1 && n <= std.u32.MAX.to_u64() && n != self_pid.to_u64()
 }
 
-/// A parsed TCP port in `0..=65535`, where zero means not listening.
-@budget(max_heap_allocs: 0)
-priv fn proc_port_ok(port: Option<u64>) -> bool {
-    let n = port ?? return false
-    n <= PROC_MAX_PORT
+/// Parses either a single TCP port (`0` means not listening) or a comma-separated list of
+/// non-zero TCP ports in `1..=65535`, deduplicating while keeping the first as primary.
+priv fn proc_parse_ports(raw: str) -> Option<ParsedPorts> {
+    if !raw.contains(",") {
+        let n = parse_u64(raw) ?? return .None
+        if n > PROC_MAX_PORT { return .None }
+        return .Some(ParsedPorts { primary: n.to_u16(), extra: [] })
+    }
+    let primary: u16 = 0
+    let extra: Vec<u16> = []
+    for part in std.text.split(raw, ",") {
+        let n = parse_u64(part) ?? return .None
+        if n == 0 || n > PROC_MAX_PORT { return .None }
+        let p = n.to_u16()
+        if primary == 0 {
+            primary = p
+        } else if p != primary && !extra.contains(p) {
+            extra.push(p)
+        }
+    }
+    if primary == 0 { return .None }
+    .Some(ParsedPorts { primary, extra })
 }
 
-/// One collector row `pid\tcpu_x10\tmem_mb\tport\tname\tcommand`, or None when malformed.
+/// One collector row `pid\tcpu_x10\tmem_mb\tports\tname\tcommand`, or None when malformed.
 priv fn proc_parse_line(line: str, self_pid: u32) -> Option<ProcessEntry> {
     let text: str = strip_cr(line)
     let fields: Vec<str> = std.text.split(text, "\t")
@@ -64,12 +92,12 @@ priv fn proc_parse_line(line: str, self_pid: u32) -> Option<ProcessEntry> {
     let pid_field = parse_u64(fields[0])
     let cpu_field = parse_u64(fields[1])
     let mem_field = parse_u64(fields[2])
-    let port_field = parse_u64(fields[3])
     let name: str = fields[4]
     if !proc_pid_ok(pid_field, self_pid) || !proc_fits_u32(cpu_field) || !proc_fits_u32(mem_field)
-        || !proc_port_ok(port_field) || name.len() == 0 {
+        || name.len() == 0 {
         return .None
     }
+    let ports = proc_parse_ports(fields[3]) ?? return .None
     let command: str = if fields.len() == 6 { fields[5].clone() } else { "" }
     .Some(ProcessEntry {
             pid: (pid_field ?? 0).to_u32(),
@@ -77,7 +105,8 @@ priv fn proc_parse_line(line: str, self_pid: u32) -> Option<ProcessEntry> {
             name_lower: std.text.lower(name),
             cpu_x10: (cpu_field ?? 0).to_u32(),
             mem_mb: (mem_field ?? 0).to_u32(),
-            port: (port_field ?? 0).to_u16(),
+            port: ports.primary,
+            extra_ports: ports.extra,
             command: command.clone(),
             command_lower: std.text.lower(command),
         })
@@ -95,9 +124,10 @@ priv fn proc_before(a: ProcessEntry, b: ProcessEntry) -> bool {
     }
 }
 
-/// Parses collector TSV, drops unusable rows and our own process, ranks all entries, then caps at PROC_MAX_ENTRIES.
+/// Parses collector TSV, drops unusable rows and our own process, ranks all entries, and caps at
+/// PROC_MAX_ENTRIES while retaining listening-port rows ahead of quieter non-listening ones.
 priv fn parse_processes_tsv(raw: str, self_pid: u32) -> Vec<ProcessEntry> {
-    let all: Vec<ProcessEntry> = Vec.with_capacity(PROC_MAX_ENTRIES)
+    let all: Vec<ProcessEntry> = Vec.with_capacity(PROC_VIEW_MAX)
     for line in std.text.split(raw, "\n") {
         if proc_parse_line(line, self_pid) is .Some(entry) {
             all.push(entry)
@@ -106,8 +136,24 @@ priv fn parse_processes_tsv(raw: str, self_pid: u32) -> Vec<ProcessEntry> {
     all.sort_by(|a: ProcessEntry, b: ProcessEntry| -> std.Ordering {
         if proc_before(a, b) { .Less } else if proc_before(b, a) { .Greater } else { .Equal }
     })
-    if all.len() > PROC_MAX_ENTRIES { all.truncate(PROC_MAX_ENTRIES) }
-    all
+    if all.len() <= PROC_MAX_ENTRIES { return all }
+    let listeners: u64 = 0
+    for p in all {
+        if p.port > 0 { listeners = listeners + 1 }
+    }
+    let non_listen_budget = if listeners >= PROC_MAX_ENTRIES { 0 } else { PROC_MAX_ENTRIES - listeners }
+    let kept: Vec<ProcessEntry> = Vec.with_capacity(PROC_MAX_ENTRIES)
+    let kept_non_listen: u64 = 0
+    for p in all {
+        if kept.len() >= PROC_MAX_ENTRIES { break }
+        if p.port > 0 {
+            kept.push(p.clone())
+        } else if kept_non_listen < non_listen_budget {
+            kept.push(p.clone())
+            kept_non_listen = kept_non_listen + 1
+        }
+    }
+    kept
 }
 
 /// Synthetic developer processes used in `--demo` mode so live processes never appear in demos.
@@ -168,19 +214,57 @@ priv fn proc_all_indices(count: u64) -> Vec<u64> {
     [i for i: u64 in 0..count]
 }
 
+/// True when `p` listens on `port`.
+@budget(max_heap_allocs: 0)
+priv fn proc_has_port(p: ProcessEntry, port: u16) -> bool {
+    if port == 0 { return false }
+    if p.port == port { return true }
+    for ep in p.extra_ports {
+        if ep == port { return true }
+    }
+    false
+}
+
+/// First listening port of `p` whose decimal text starts with `port_text`, or 0.
+priv fn proc_port_with_prefix(p: ProcessEntry, port_text: str) -> u16 {
+    if p.port > 0 && std.text.starts_with("${p.port}", port_text) { return p.port }
+    for ep in p.extra_ports {
+        if ep > 0 && std.text.starts_with("${ep}", port_text) { return ep }
+    }
+    0
+}
+
+/// The listening port to display and act on for `query`: a matched port when `query` searches
+/// by port, otherwise the process's primary port.
+priv fn proc_matched_port(p: ProcessEntry, query: str) -> u16 {
+    if p.extra_ports.len() == 0 { return p.port }
+    let trimmed = std.text.trim(query)
+    let body = if parse_kill_query(trimmed) is .Some(term) { term } else { trimmed }
+    let qport = if parse_port_query(body) is .Some(q) { q }
+        else if parse_any_colon_port(body) is .Some(q) { q }
+        else { return p.port }
+    if proc_has_port(p, qport) { return qport }
+    let pref = proc_port_with_prefix(p, "${qport}")
+    if pref > 0 { pref } else { p.port }
+}
+
 /// Exact port matches first, then ports whose decimal text starts with the query digits.
 priv fn proc_filter_port(procs: Vec<ProcessEntry>, port: u16) -> Vec<u64> {
     let port_text: str = "${port}"
-    let out: Vec<u64> = [i for i: u64 in 0..procs.len() if procs[i].port == port]
+    let out: Vec<u64> = [i for i: u64 in 0..procs.len() if proc_has_port(procs[i], port)]
     for i: u64 in 0..procs.len() {
-        if procs[i].port != port && procs[i].port > 0 && std.text.starts_with("${procs[i].port}", port_text) { out.push(i) }
+        if !proc_has_port(procs[i], port) && proc_port_with_prefix(procs[i], port_text) > 0 { out.push(i) }
     }
     out
 }
 
-/// True when a term names this process's listening port.
+/// True when a term names one of this process's listening ports.
 priv fn proc_port_hit(p: ProcessEntry, term: str) -> bool {
-    p.port > 0 && term == ":${p.port}"
+    if p.port > 0 && term == ":${p.port}" { return true }
+    for ep in p.extra_ports {
+        if ep > 0 && term == ":${ep}" { return true }
+    }
+    false
 }
 
 /// True when a term appears in the name, the command, the PID, or the listening port.
@@ -275,16 +359,16 @@ priv fn proc_filter_terms(procs: Vec<ProcessEntry>, query: str) -> Vec<u64> {
     let hits: Vec<ProcHit> = []
     for i: u64 in 0..procs.len() {
         if proc_match_tier(procs[i], terms, body) is .Some(tier) {
-            hits.insert_top_k(move ProcHit { idx: i, tier }, procs.len(), |a: ProcHit, b: ProcHit| -> bool { proc_hit_before(procs, a, b) })
+            hits.insert_top_k(move ProcHit { idx: i, tier }, PROC_VIEW_MAX, |a: ProcHit, b: ProcHit| -> bool { proc_hit_before(procs, a, b) })
         }
     }
     [hit.idx for hit in hits]
 }
 
-/// Indices into `procs` for a port, kill, or multi-term query; empty means all.
+/// Indices into `procs` for a port, kill, or multi-term query; empty returns the busiest rows up to PROC_VIEW_MAX.
 priv fn filter_processes(procs: Vec<ProcessEntry>, query: str) -> Vec<u64> {
     let trimmed: str = std.text.trim(query)
-    if trimmed.len() == 0 { return proc_all_indices(procs.len()) }
+    if trimmed.len() == 0 { return proc_all_indices(std.num.min(procs.len(), PROC_VIEW_MAX)) }
     if parse_port_query(trimmed) is .Some(port) { return proc_filter_port(procs, port) }
     if parse_any_colon_port(trimmed) is .Some(port) { return proc_filter_port(procs, port) }
     proc_filter_terms(procs, trimmed)
@@ -293,15 +377,17 @@ priv fn filter_processes(procs: Vec<ProcessEntry>, query: str) -> Vec<u64> {
 /// Keep Root's CPU order intact. In Processes only, Tab reorders the unfiltered
 /// indices by memory, breaking ties by CPU and PID as in the original monitor.
 priv fn process_view_indices(procs: Vec<ProcessEntry>, query: str, by_memory: bool) -> Vec<u64> {
-    let indices = filter_processes(procs, query)
     if by_memory && query.len() == 0 {
+        let indices = proc_all_indices(procs.len())
         indices.sort_by(|a: u64, b: u64| -> std.Ordering {
             let ma = procs[a].mem_mb
             let mb = procs[b].mem_mb
             if ma != mb { std.Ord.cmp(mb, ma) } else { std.Ord.cmp(a, b) }
         })
+        if indices.len() > PROC_VIEW_MAX { indices.truncate(PROC_VIEW_MAX) }
+        return indices
     }
-    indices
+    filter_processes(procs, query)
 }
 
 priv fn process_sort_label(by_memory: bool) -> str {
@@ -313,10 +399,10 @@ priv fn process_view_meta(p: ProcessEntry) -> str {
     "PID ${p.pid} · ${sysmon_fmt_pct(p.cpu_x10)} · ${p.mem_mb} MB"
 }
 
-/// Compact metadata for a process row: PID, then a port or CPU, then memory.
-priv fn format_proc_meta(p: ProcessEntry) -> str {
-    let mid: str = if p.port > 0 {
-        ":${p.port}"
+/// Compact metadata for a process row using a specific displayed port: PID, then port or CPU, then memory.
+priv fn format_proc_meta_for(p: ProcessEntry, port: u16) -> str {
+    let mid: str = if port > 0 {
+        ":${port}"
     } else if p.cpu_x10 >= 10 {
         "${p.cpu_x10 / 10}.${p.cpu_x10 % 10}%"
     } else {
@@ -329,15 +415,25 @@ priv fn format_proc_meta(p: ProcessEntry) -> str {
     }
 }
 
+/// Compact metadata for a process row: PID, then a port or CPU, then memory.
+priv fn format_proc_meta(p: ProcessEntry) -> str {
+    format_proc_meta_for(p, p.port)
+}
+
+/// The row title with a specific displayed listening port when non-zero.
+priv fn proc_title_for(p: ProcessEntry, port: u16) -> str {
+    if port > 0 { "${p.name}  :${port}" } else { p.name.clone() }
+}
+
 /// The row title: the process name, with its listening port when it owns one.
 priv fn proc_title(p: ProcessEntry) -> str {
-    if p.port > 0 { "${p.name}  :${p.port}" } else { p.name.clone() }
+    proc_title_for(p, p.port)
 }
 
 /// True when `p` is the local OpenCode server (`opencode*` listening on port 4096 or 49374).
 priv fn proc_is_opencode_server(p: ProcessEntry) -> bool {
     let low = if p.name_lower.len() > 0 { p.name_lower.clone() } else { std.text.lower(p.name) }
-    (p.port == PROC_OPENCODE_PORT || p.port == PROC_OPENCODE_V2_PORT) && std.text.starts_with(low, "opencode")
+    (proc_has_port(p, PROC_OPENCODE_PORT) || proc_has_port(p, PROC_OPENCODE_V2_PORT)) && std.text.starts_with(low, "opencode")
 }
 
 /// True when `p` is a critical process Switchblade refuses to signal (`pid <= 1` or the local

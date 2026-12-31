@@ -66,6 +66,9 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 static TrayNotifyQueue g_pending_balloons;
 // One click URL per balloon accepted by Shell_NotifyIconW, in FIFO order (tray thread only).
 static TrayLinkQueue g_balloon_links;
+// Guarded by g_tray_mu: prevents a tray click that blurred and hid the panel from
+// immediately reopening it on mouse release (#1334).
+static TrayToggleGuard g_tray_toggle;
 
 static SRWLOCK g_tray_init = SRWLOCK_INIT;
 static SRWLOCK g_tray_mu = SRWLOCK_INIT;
@@ -93,6 +96,31 @@ static int     g_app_big_sz;
 static int     g_app_sm_sz;
 
 void switchblade_win_tray_shutdown(void);
+
+void switchblade_win_tray_note_panel_visible(bool visible, bool from_blur) {
+    uint64_t now_ms = (uint64_t)GetTickCount64();
+    AcquireSRWLockExclusive(&g_tray_mu);
+    tray_toggle_note_panel(&g_tray_toggle, visible, from_blur, now_ms);
+    ReleaseSRWLockExclusive(&g_tray_mu);
+}
+
+static void tray_note_down(void) {
+    uint64_t now_ms = (uint64_t)GetTickCount64();
+    AcquireSRWLockExclusive(&g_tray_mu);
+    tray_toggle_note_down(&g_tray_toggle, now_ms);
+    ReleaseSRWLockExclusive(&g_tray_mu);
+}
+
+static void tray_post_toggle(bool from_mouse) {
+    uint64_t now_ms = (uint64_t)GetTickCount64();
+    AcquireSRWLockExclusive(&g_tray_mu);
+    bool post = tray_toggle_should_post(&g_tray_toggle, from_mouse, now_ms);
+    uint64_t host = g_tray_host;
+    ReleaseSRWLockExclusive(&g_tray_mu);
+    if (post && host != 0u) {
+        (void)blood_ui_post_event(host, (uint64_t)SB_EV_HOTKEY, 0u, SB_HOTKEY_TOGGLE, 0);
+    }
+}
 
 static UINT tray_dpi(HWND hwnd) {
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
@@ -375,17 +403,19 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                 ReleaseSRWLockShared(&g_tray_mu);
                 if (!keep) tray_remove_icon(hwnd);
             }
+        } else if (ev == WM_LBUTTONDOWN) {
+            tray_note_down();
         } else if (g_tray_v4) {
             // Under NOTIFYICON_VERSION_4, WM_LBUTTONUP fires alongside NIN_SELECT and
             // WM_RBUTTONUP fires alongside WM_CONTEXTMENU; handle only the v4 events.
             if (ev == NIN_SELECT || ev == NIN_KEYSELECT) {
-                tray_post((uint64_t)SB_EV_HOTKEY, 0u, SB_HOTKEY_TOGGLE, 0);
+                tray_post_toggle(ev == NIN_SELECT);
             } else if (ev == WM_CONTEXTMENU) {
                 POINT pt = { GET_X_LPARAM(wp), GET_Y_LPARAM(wp) };
                 tray_context_menu(hwnd, pt, true);
             }
         } else if (ev == WM_LBUTTONUP) {
-            tray_post((uint64_t)SB_EV_HOTKEY, 0u, SB_HOTKEY_TOGGLE, 0);
+            tray_post_toggle(true);
         } else if (ev == WM_RBUTTONUP) {
             POINT pt = { 0, 0 };
             tray_context_menu(hwnd, pt, false);
@@ -537,6 +567,7 @@ void switchblade_win_tray_shutdown(void) {
     g_app_icon_path[0] = L'\0';
     g_app_big_sz = 0;
     g_app_sm_sz = 0;
+    g_tray_host = 0u;
     g_tray_visible = false;
     tray_notify_clear(&g_pending_balloons);
     ReleaseSRWLockExclusive(&g_tray_mu);
@@ -1191,7 +1222,7 @@ uint64_t switchblade_mac_ai_toast(uint64_t host, const uint8_t *text, uint64_t l
     (void)ttl_ms; // Windows owns the balloon timeout.
     if (!host || len > 160 || (len && !text)) return 0;
     AcquireSRWLockShared(&g_tray_mu);
-    bool active = g_tray_host == host && g_tray_visible;
+    bool active = tray_toast_allowed(g_tray_host, host);
     ReleaseSRWLockShared(&g_tray_mu);
     if (!active) return 0;
     wchar_t body[161] = {0};

@@ -26,8 +26,8 @@ priv fn app_open_glass_settings(mut st: LauncherState, mut vs: LauncherViewState
 priv fn app_settings_step_backdrop(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
     if !st.platform.is_windows() { return () }
     st.panel.glass.backdrop = st.panel.glass.backdrop.step(forward)
-    save_glass_config(st.home, st.panel.glass)
-    host_sync_glass(host, st.panel.glass, st.panel.glass_slots)
+    let _ = save_glass_config(st.home, st.panel.glass_slots, st.panel.glass)
+    app_sync_glass(mut st, host)
     host_haptic(host, HapticKind.Alignment)
     app_set_toast(mut st, "Backdrop · ${glass_backdrop_name(st.panel.glass.backdrop)}", now_ns)
     st.dirty = true
@@ -86,8 +86,10 @@ priv fn app_close_settings_page(mut st: LauncherState) {
     st.dirty = true
 }
 
-/// Any mode change: close the sub-view and forget where a drill-in would have returned to.
-priv fn app_settings_leave(mut st: LauncherState) {
+/// Any mode change: flush deferred clipboard-limit pruning, close the sub-view, and forget where a
+/// drill-in would have returned to.
+priv fn app_settings_leave(mut st: LauncherState) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    app_settings_flush_clip_limits(mut st)
     app_close_settings_page(mut st)
     st.panel.settings.return_row = .None
 }
@@ -358,10 +360,10 @@ priv fn app_settings_page_input_set_caret(mut st: LauncherState, caret: u64, anc
     }
 }
 
-/// Persist overrides after an edit of `list` and let what it filters catch up; demo and headless runs
-/// keep them in memory.
-priv fn app_save_ignored(mut st: LauncherState, host: HostHandle, list: IgnoreList) needs { AppServices, std.sys.Fs } {
-    save_override_store(st.home, st.overrides)
+/// Persist overrides after an edit of `list` and let what it filters catch up. False when the save failed;
+/// demo and headless runs keep them in memory.
+priv fn app_save_ignored(mut st: LauncherState, host: HostHandle, list: IgnoreList) -> bool needs { AppServices, std.sys.Fs } {
+    let saved = !st.is_live() || try_save_override_store(st.home, st.overrides)
     match list {
         IgnoreList.SnippetApps => app_sync_snippet_expander(st, host)
         IgnoreList.AppFolders => app_sync_app_folders(mut st, host)
@@ -372,6 +374,11 @@ priv fn app_save_ignored(mut st: LauncherState, host: HostHandle, list: IgnoreLi
         }
         IgnoreList.ClipApps | IgnoreList.ClipPatterns | IgnoreList.FilePatterns => ()
     }
+    saved
+}
+
+priv fn app_ignored_saved_toast(mut st: LauncherState, saved: bool, ok_msg: str, now_ns: u64) {
+    if saved { app_set_toast(mut st, ok_msg, now_ns) } else { app_refuse(mut st, SETTINGS_SAVE_FAILED, now_ns) }
 }
 
 /// Return in an ignore-list editor: add the trimmed draft, or explain the refusal.
@@ -383,8 +390,8 @@ priv fn app_ignored_page_commit(mut st: LauncherState, host: HostHandle) needs {
         app_ignored_page_set(mut st, "", empty)
     } else if list.add(mut st.overrides, d, st.platform) {
         if list is IgnoreList.FilePatterns { app_prune_excluded_file_rows(mut st) }
-        app_save_ignored(mut st, host, list)
-        app_ignored_page_set(mut st, "", "")
+        let saved = app_save_ignored(mut st, host, list)
+        app_ignored_page_set(mut st, "", if saved { "" } else { SETTINGS_SAVE_FAILED })
         app_ignored_page_show_newest(mut st)
     } else {
         app_ignored_page_set(mut st, d, refused)
@@ -400,9 +407,9 @@ priv fn app_ignored_page_remove(mut st: LauncherState, host: HostHandle, idx: u6
     let undo = settings_ignored_undo(st)
     if undo.len() >= SETTINGS_IGNORED_UNDO_MAX { let _ = (try undo.remove(0)).ok() }
     undo.push(entry.clone())
-    app_save_ignored(mut st, host, list)
+    let saved = app_save_ignored(mut st, host, list)
     app_ignored_page_put(mut st, d, "", move undo)
-    app_set_toast(mut st, "Removed $entry · ${st.platform.mod_symbol()}Z to undo", now_ns)
+    app_ignored_saved_toast(mut st, saved, "Removed $entry · ${st.platform.mod_symbol()}Z to undo", now_ns)
 }
 
 /// Restore the most recently removed entry on the open ignore list (⌘Z / Ctrl+Z).
@@ -416,10 +423,10 @@ priv fn app_ignored_page_undo(mut st: LauncherState, host: HostHandle, now_ns: u
         if list.holds(st.overrides, entry, st.platform) { continue }
         if list.add(mut st.overrides, entry, st.platform) {
             if list is IgnoreList.FilePatterns { app_prune_excluded_file_rows(mut st) }
-            app_save_ignored(mut st, host, list)
+            let saved = app_save_ignored(mut st, host, list)
             app_ignored_page_put(mut st, d, "", move undo)
             app_ignored_page_show_newest(mut st)
-            app_set_toast(mut st, "Restored $entry", now_ns)
+            app_ignored_saved_toast(mut st, saved, "Restored $entry", now_ns)
             return ()
         }
         undo.push(entry)
@@ -535,7 +542,7 @@ priv fn app_settings_page_key(mut st: LauncherState, host: HostHandle, key: u32,
         SettingsPage.AiModel { editor } => app_ai_model_key(mut st, host, editor.clone(), key, KeyMods.from_bits(mods), now_ns)
         SettingsPage.OpenCodePassword { .. } => app_oc_password_key(mut st, host, key, (mods & MOD_CMD) != 0, now_ns)
         SettingsPage.Hyperkey { .. } => app_hyperkey_page_key(mut st, host, key, mods, now_ns)
-        SettingsPage.Aliases { .. } => app_aliases_page_key(mut st, key, now_ns)
+        SettingsPage.Aliases { .. } => app_aliases_page_key(mut st, key, mods, now_ns)
         SettingsPage.Fallbacks { .. } => app_fallbacks_page_key(mut st, key, mods, now_ns)
         SettingsPage.Applications { .. } => app_apps_page_key(mut st, host, key, KeyMods.from_bits(mods), now_ns)
         SettingsPage.Currency { query, sel, .. } => app_currency_page_key(mut st, host, query.clone(), sel, key, KeyMods.from_bits(mods), now_ns)
@@ -628,7 +635,7 @@ priv fn app_settings_click(mut st: LauncherState, mut vs: LauncherViewState, hos
     let ry = lv.row_y(st.scroll_y, row_i)
     if row_i < rows.len() && rows[row_i] == SettingRow.Accent {
         if hit_test_accent_swatch(ry, px, py) is .Some(acc) {
-            app_settings_set_accent(mut st, host, acc)
+            app_settings_set_accent(mut st, host, acc, now_ns)
             return ()
         }
     }
@@ -658,5 +665,5 @@ priv fn app_settings_click(mut st: LauncherState, mut vs: LauncherViewState, hos
 
 priv fn app_activate_opencode_cli_hint(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Clipboard } {
     let url = opencode_effective_url(st.overrides.opencode_url)
-    app_copy_to_clipboard(mut st, host, "switchblade ctl opencode-url $url", "Copied CLI command", now_ns)
+    app_copy_to_clipboard(mut st, host, "switchblade opencode-url $url", "Copied CLI command", now_ns)
 }

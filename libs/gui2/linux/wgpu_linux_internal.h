@@ -97,6 +97,7 @@ struct Gui2LinuxGpu {
     float                scale;
     uint32_t             frame_ix;
     bool                 headless;
+    bool                 panel_backing;
     bool                 light_bg;
     bool                 surface_configured;
 

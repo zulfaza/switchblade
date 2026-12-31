@@ -46,6 +46,10 @@ priv fn now_epoch_s() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1000000000
 }
 
+priv fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
 /// Directory for user-editable config files (`$SWITCHBLADE_HOME/config` or `~/.config/switchblade`).
 priv fn host_config_dir(home: str) -> str {
     match store_custom_root(home) {
@@ -132,7 +136,8 @@ priv fn host_read_data_text(home: str, name: str) -> str needs { std.sys.Fs } {
 
 /// Resolve a user-editable config path for atomic replacement so per-file symlinks (e.g. dotfiles
 /// managers) stay intact while the sibling temp file is renamed onto the real target.
-/// Refuses symlink loops, dangling symlinks, non-regular targets, and symlinked `opencode.password`.
+/// Refuses symlink loops, dangling symlinks, non-regular targets, and symlinked secret configs
+/// (`opencode.password` and `gif.tsv`).
 priv fn host_resolve_config_target(home: str, name: str) -> Option<str> needs { std.sys.Fs } {
     if home.len() == 0 || name.len() == 0 { return .None }
     let path = host_config_path(home, name)
@@ -142,7 +147,7 @@ priv fn host_resolve_config_target(home: str, name: str) -> Option<str> needs { 
     match meta.kind {
         std.sys.FileKind.File => .Some(path)
         std.sys.FileKind.Symlink => {
-            if name == "opencode.password" { return .None }
+            if name == "opencode.password" || name == GIF_CONFIG_FILE { return .None }
             let resolved = (try std.sys.Fs.resolve(path)).ok() ?? return .None
             let target_meta = (try std.sys.Fs.lstat(resolved)).ok() ?? return .None
             if target_meta.kind is std.sys.FileKind.File { .Some(resolved) } else { .None }
@@ -165,8 +170,11 @@ priv fn host_write_config_text(home: str, name: str, text: str) -> bool needs { 
 }
 
 priv fn load_usage_store(home: str) -> UsageStore needs { std.sys.Fs } {
-    let raw = host_read_data_text(home, "usage.tsv")
-    if raw.len() == 0 { UsageStore.new() } else { UsageStore.decode_tsv(raw) }
+    match host_read_data(home, "usage.tsv") {
+        ConfigRead.Missing => UsageStore.new()
+        ConfigRead.Text { text } => if text.len() == 0 { UsageStore.new() } else { UsageStore.decode_tsv(text) }
+        ConfigRead.Failed => UsageStore { read_failed: true, ..UsageStore.new() }
+    }
 }
 
 /// Atomically write `text` to an explicit path via a 0600 temp file + rename inside a 0700 directory.
@@ -180,6 +188,7 @@ priv fn host_write_private_data(home: str, name: str, text: str) -> bool needs {
 }
 
 priv fn save_usage_store(home: str, usage: UsageStore) needs { Store } {
+    if usage.read_failed { return () }
     let _ = host_write_private_data(home, "usage.tsv", UsageStore.encode_tsv(usage))
 }
 
@@ -192,19 +201,41 @@ priv fn save_snippet_usage(home: str, usage: SnippetUsage) needs { Store } {
 }
 
 priv fn load_override_store(home: str) -> OverrideStore needs { std.sys.Fs } {
-    let raw = host_read_config_text(home, "overrides.tsv")
-    if raw.len() == 0 { OverrideStore.new() } else { OverrideStore.decode_tsv(raw) }
+    match host_read_config(home, "overrides.tsv") {
+        ConfigRead.Missing => OverrideStore.new()
+        ConfigRead.Text { text } => if text.len() == 0 { OverrideStore.new() } else { OverrideStore.decode_tsv(text) }
+        ConfigRead.Failed => OverrideStore { read_failed: true, ..OverrideStore.new() }
+    }
+}
+
+/// Persist `overrides.tsv`, refusing to overwrite when the last load failed.
+priv fn try_save_override_store(home: str, ov: OverrideStore) -> bool needs { Store } {
+    !ov.read_failed && host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(ov))
 }
 
 priv fn save_override_store(home: str, ov: OverrideStore) needs { Store } {
-    let _ = host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(ov))
+    let _ = try_save_override_store(home, ov)
 }
 
-priv fn load_weather_prefs_tsv(home: str) -> str needs { std.sys.Fs } {
-    host_read_config_text(home, "weather.tsv")
+priv fn load_weather_prefs(home: str, mut w: WeatherState, locale_raw: str) needs { std.sys.Fs } {
+    match host_read_config(home, "weather.tsv") {
+        ConfigRead.Missing => {
+            w.prefs_read_failed = false
+            WeatherState.apply_prefs(mut w, "", locale_raw)
+        }
+        ConfigRead.Text { text } => {
+            w.prefs_read_failed = false
+            WeatherState.apply_prefs(mut w, text, locale_raw)
+        }
+        ConfigRead.Failed => {
+            w.prefs_read_failed = true
+            WeatherState.apply_prefs(mut w, "", locale_raw)
+        }
+    }
 }
 
 priv fn save_weather_prefs(home: str, w: WeatherState) needs { Store } {
+    if w.prefs_read_failed { return () }
     let _ = host_write_config_text(home, "weather.tsv", WeatherState.prefs_tsv(w))
 }
 
@@ -228,20 +259,28 @@ priv fn save_rates_cache_tsv(home: str, raw: str) needs { Store } {
     let _ = host_write_private_data(home, "rates-cache.tsv", raw)
 }
 
-priv fn load_calc_history_tsv(home: str) -> str needs { std.sys.Fs } {
-    host_read_data_text(home, "calc-history.tsv")
+priv fn load_calc_history(home: str) -> CalcHistory needs { std.sys.Fs } {
+    match host_read_data(home, "calc-history.tsv") {
+        ConfigRead.Missing => CalcHistory.new()
+        ConfigRead.Text { text } => if text.len() > 0 { CalcHistory.decode_tsv(text) } else { CalcHistory.new() }
+        ConfigRead.Failed => CalcHistory { read_failed: true }
+    }
 }
 
-priv fn save_calc_history_tsv(home: str, raw: str) needs { Store } {
-    let _ = host_write_private_data(home, "calc-history.tsv", raw)
+priv fn save_calc_history(home: str, h: CalcHistory) -> bool needs { Store } {
+    !h.read_failed && host_write_private_data(home, "calc-history.tsv", CalcHistory.encode_tsv(h))
 }
 
 priv fn load_widget_config(home: str) -> WidgetConfig needs { std.sys.Fs } {
-    let raw = host_read_config_text(home, "widgets.tsv")
-    if raw.len() == 0 { WidgetConfig.default_config() } else { WidgetConfig.decode_tsv(raw) }
+    match host_read_config(home, "widgets.tsv") {
+        ConfigRead.Missing => WidgetConfig.default_config()
+        ConfigRead.Text { text } => if text.len() == 0 { WidgetConfig.default_config() } else { WidgetConfig.decode_tsv(text) }
+        ConfigRead.Failed => WidgetConfig { read_failed: true, ..WidgetConfig.default_config() }
+    }
 }
 
 priv fn save_widget_config(home: str, config: WidgetConfig) needs { Store } {
+    if config.read_failed { return () }
     let _ = host_write_config_text(home, "widgets.tsv", WidgetConfig.encode_tsv(config))
 }
 
@@ -250,37 +289,55 @@ priv fn load_glass_slots(home: str, headless: bool) -> GlassSlots needs { std.sy
     if !headless && home.len() > 0 {
         for i in 0..GLASS_CUSTOM_SLOTS {
             let num = i + 1
-            let raw = host_read_config_text(home, "glass-custom-$num.tsv")
-            if raw.len() > 0 {
-                let _ = GlassSlots.put_slot(mut slots, num, GlassConfig.decode_tsv(raw))
+            match host_read_config(home, "glass-custom-$num.tsv") {
+                ConfigRead.Text { text } => if text.len() > 0 {
+                    let _ = GlassSlots.put_slot(mut slots, num, GlassConfig.decode_tsv(text))
+                }
+                ConfigRead.Missing => ()
+                ConfigRead.Failed => { slots.read_failed[i] = true }
             }
         }
     }
     slots
 }
 
-priv fn save_glass_slot(home: str, slot_1_to_6: u64, g: GlassConfig) needs { Store } {
-    if slot_1_to_6 >= 1 && slot_1_to_6 <= GLASS_CUSTOM_SLOTS {
-        let _ = host_write_config_text(home, "glass-custom-$slot_1_to_6.tsv", GlassConfig.encode_tsv(g))
+priv fn save_glass_slot(home: str, slots: GlassSlots, slot_1_to_6: u64, g: GlassConfig) -> bool needs { Store } {
+    if slot_1_to_6 < 1 || slot_1_to_6 > GLASS_CUSTOM_SLOTS || GlassSlots.slot_read_failed(slots, slot_1_to_6) {
+        return false
     }
+    host_write_config_text(home, "glass-custom-$slot_1_to_6.tsv", GlassConfig.encode_tsv(g))
 }
 
 /// The glass to start with: the `--glass` preset, else what `glass.tsv` saved. A saved built-in
 /// (Mist, Dusk, Obsidian, ...) names the preset, not its values at the time: any knob turned on one
 /// makes it Custom, so its numbers come fresh from this build in the theme `slots` holds, and a
 /// retuned preset or a changed appearance reaches a config saved earlier.
-priv fn load_glass_config(home: str, cli_preset: u64, slots: GlassSlots, headless: bool) -> GlassConfig needs { std.sys.Fs } {
+priv fn load_glass_config(home: str, cli_preset: u64, mut slots: GlassSlots, headless: bool) -> GlassConfig needs { std.sys.Fs } {
     if cli_preset >= 1 && cli_preset <= GLASS_PRESET_ID_MAX {
+        if !headless { slots.config_read_failed = host_read_config(home, "glass.tsv") is ConfigRead.Failed }
         GlassSlots.select(slots, cli_preset) ?? GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
     } else if headless {
         GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
     } else {
-        glass_refresh_builtin(GlassConfig.decode_tsv(host_read_config_text(home, "glass.tsv")), slots.theme)
+        match host_read_config(home, "glass.tsv") {
+            ConfigRead.Missing => {
+                slots.config_read_failed = false
+                GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
+            }
+            ConfigRead.Text { text } => {
+                slots.config_read_failed = false
+                glass_refresh_builtin(GlassConfig.decode_tsv(text), slots.theme)
+            }
+            ConfigRead.Failed => {
+                slots.config_read_failed = true
+                GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
+            }
+        }
     }
 }
 
-priv fn save_glass_config(home: str, g: GlassConfig) needs { Store } {
-    let _ = host_write_config_text(home, "glass.tsv", GlassConfig.encode_tsv(g))
+priv fn save_glass_config(home: str, slots: GlassSlots, g: GlassConfig) -> bool needs { Store } {
+    !slots.config_read_failed && host_write_config_text(home, "glass.tsv", GlassConfig.encode_tsv(g))
 }
 
 priv fn load_quicklinks_tsv_raw(home: str) -> str needs { std.sys.Fs } {
@@ -362,10 +419,25 @@ priv fn host_read_text_head(path: str, max_bytes: u64) -> str needs { std.sys.Fs
 /// The saved clipboard history, empty when missing, or an empty `read_failed` store on I/O, UTF-8, or size error.
 priv fn load_clipboard_history(home: str) -> ClipboardHistory needs { std.sys.Fs } {
     if home.len() == 0 { return ClipboardHistory.new() }
-    match store_read_private_checked(host_data_path(home, "clipboard.tsv")) {
-        ConfigRead.Missing => ClipboardHistory.new()
-        ConfigRead.Text { text } => if text.len() > 0 { ClipboardHistory.decode_tsv(text) } else { ClipboardHistory.new() }
-        ConfigRead.Failed => ClipboardHistory { items: Vec.new(), read_failed: true }
+    match store_read_private_bytes_checked(host_data_path(home, "clipboard.tsv")) {
+        BytesRead.Missing => {
+            let h = ClipboardHistory.new()
+            h.index_missing = true
+            h
+        }
+        BytesRead.Failed => ClipboardHistory { items: Vec.new(), read_failed: true }
+        BytesRead.Data { bytes } => {
+            if clip_has_encrypted_magic(bytes.view_of()) {
+                return clip_locked_history(CLIP_ENC_ERR_LOCKED_UNAVAIL)
+            }
+            if bytes.len() > STORE_PRIVATE_MAX_BYTES {
+                return ClipboardHistory { items: Vec.new(), read_failed: true }
+            }
+            match try std.text.from_utf8(bytes) {
+                .Ok(text) => if text.len() > 0 { ClipboardHistory.decode_tsv(text) } else { ClipboardHistory.new() }
+                .Err(_) => ClipboardHistory { items: Vec.new(), read_failed: true }
+            }
+        }
     }
 }
 
@@ -377,10 +449,47 @@ priv fn host_unlink_file(path: str) needs { Store } {
     Store.unlink(path)
 }
 
-priv fn load_chat_gen(home: str) -> u64 needs { std.sys.Fs } {
-    std.num.parse_u64(std.text.trim(host_read_data_text(home, "chat-gen.txt"))) ?? 1
+/// Load `chat-gen.txt`, returning `(gen, read_failed)` so unreadable files stay untouched.
+priv fn load_chat_gen(home: str) -> (u64, bool) needs { std.sys.Fs } {
+    match host_read_data(home, "chat-gen.txt") {
+        ConfigRead.Missing => (1, false)
+        ConfigRead.Text { text } => (std.num.parse_u64(std.text.trim(text)) ?? 1, false)
+        ConfigRead.Failed => (1, true)
+    }
 }
 
 priv fn save_chat_gen(home: str, gen: u64) needs { Store } {
+    if home.len() == 0 { return () }
+    if Store.read_private_checked(host_data_path(home, "chat-gen.txt")) is ConfigRead.Failed { return () }
     let _ = host_write_private_data(home, "chat-gen.txt", "$gen\n")
+}
+
+/// Load `chat-quick-sids.txt` (one server-minted session ID per line), returning `(sids, read_failed)`
+/// so unreadable files stay untouched.
+priv fn load_quick_sids(home: str) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    match host_read_data(home, "chat-quick-sids.txt") {
+        ConfigRead.Missing => ([], false)
+        ConfigRead.Text { text } => {
+            let out: Vec<str> = []
+            for raw in std.text.lines(text) {
+                let sid = std.text.trim(raw)
+                if oc_sid_is_valid(sid) && !sid.starts_with("ses_switchblade_") && !occ_has_str(out, sid) {
+                    out.push(sid)
+                }
+            }
+            if out.len() > OC_QUICK_SLOTS {
+                let drop = out.len() - OC_QUICK_SLOTS
+                out = out.slice(drop, out.len())
+            }
+            (out, false)
+        }
+        ConfigRead.Failed => ([], true)
+    }
+}
+
+priv fn save_quick_sids(home: str, sids: Vec<str>) needs { Store } {
+    if home.len() == 0 { return () }
+    if Store.read_private_checked(host_data_path(home, "chat-quick-sids.txt")) is ConfigRead.Failed { return () }
+    let body = if sids.len() == 0 { "" } else { "${std.text.join(sids, "\n")}\n" }
+    let _ = host_write_private_data(home, "chat-quick-sids.txt", body)
 }

@@ -43,12 +43,14 @@ typedef struct SwitchbladeDesktop {
     bool               headless;
     bool               headless_daemon;
     _Atomic bool       visible;
+    _Atomic bool       file_drag_active;
     float              corner_radius;
     uint32_t           w_pt;
     uint32_t           h_pt;
     float              scale;
     NSRect             automatic_frame;
     _Atomic uint64_t   last_show_ns;
+    DesktopPermGuard   perm_guard;
     uint64_t           summon_gen;
     // Bumped by every show and hide, so a focus check queued for an earlier show never posts.
     uint64_t           focus_check_gen;
@@ -249,6 +251,9 @@ DESKTOP_INTERNAL uint64_t desktop_open_pref_pane(NSString *spec);
 // system_mac.m
 DESKTOP_INTERNAL void     desktop_observe_power(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL void     desktop_unobserve_power(SwitchbladeDesktop *d);
+// desktop_drag_mac.m
+DESKTOP_INTERNAL void     desktop_drag_attach(uint64_t host);
+DESKTOP_INTERNAL void     desktop_drag_detach(uint64_t host);
 
 // desktop_dispatch_mac.m
 DESKTOP_INTERNAL void     parse_headless_argv(SwitchbladeDesktop *d);

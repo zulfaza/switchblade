@@ -63,6 +63,29 @@ uint64_t gui2_watch_start(void *ctx, void (*cb)(void *, int32_t),
     (void)r; (void)rn; (void)c; (void)cn; (void)headless; return 0;
 }
 
+static _Atomic int g_toast_calls = 0;
+static char g_last_toast[256];
+uint64_t switchblade_mac_ai_toast(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t ttl_ms) {
+    (void)host; (void)ttl_ms;
+    size_t n = text && text_len < sizeof(g_last_toast) ? (size_t)text_len : sizeof(g_last_toast) - 1u;
+    if (text && n > 0) memcpy(g_last_toast, text, n);
+    g_last_toast[text ? n : 0] = '\0';
+    atomic_fetch_add(&g_toast_calls, 1);
+    return 1uLL;
+}
+
+static _Atomic int g_relaunch_calls = 0;
+
+@interface FakeRestartApp : NSObject {
+@public
+    _Atomic bool gone;
+}
+@end
+@implementation FakeRestartApp
+- (pid_t)processIdentifier { return getpid(); }
+- (BOOL)isTerminated { return atomic_load(&gone) ? YES : NO; }
+@end
+
 typedef enum {
     OpenModeSuccessAsync,
     OpenModeFailErrAsync,
@@ -79,6 +102,8 @@ static void (^g_held_handler)(NSRunningApplication * _Nullable, NSError * _Nulla
 
 static _Atomic int g_url_calls = 0;
 static _Atomic bool g_url_return = true;
+static _Atomic int g_handler_calls = 0;
+static NSURL *g_handler_url = nil;
 static NSString *g_last_url = nil;
 
 @interface NSWorkspace (SwitchbladeOpenTest)
@@ -87,6 +112,10 @@ static NSString *g_last_url = nil;
            configuration:(NSWorkspaceOpenConfiguration *)configuration
        completionHandler:(void (^)(NSRunningApplication * _Nullable, NSError * _Nullable))completionHandler;
 - (BOOL)sb_test_openURL:(NSURL *)url;
+- (NSURL * _Nullable)sb_test_URLForApplicationToOpenURL:(NSURL *)url;
+- (void)sb_test_openApplicationAtURL:(NSURL *)applicationURL
+                       configuration:(NSWorkspaceOpenConfiguration *)configuration
+                   completionHandler:(void (^)(NSRunningApplication * _Nullable, NSError * _Nullable))completionHandler;
 @end
 
 @implementation NSWorkspace (SwitchbladeOpenTest)
@@ -123,6 +152,19 @@ static NSString *g_last_url = nil;
     g_last_url = [url.absoluteString copy];
     return atomic_load(&g_url_return) ? YES : NO;
 }
+
+- (NSURL * _Nullable)sb_test_URLForApplicationToOpenURL:(NSURL *)url {
+    (void)url;
+    atomic_fetch_add(&g_handler_calls, 1);
+    return g_handler_url;
+}
+
+- (void)sb_test_openApplicationAtURL:(NSURL *)applicationURL
+                       configuration:(NSWorkspaceOpenConfiguration *)configuration
+                   completionHandler:(void (^)(NSRunningApplication * _Nullable, NSError * _Nullable))completionHandler {
+    (void)applicationURL; (void)configuration; (void)completionHandler;
+    atomic_fetch_add(&g_relaunch_calls, 1);
+}
 @end
 
 static void swizzle(SEL orig, SEL repl) {
@@ -143,6 +185,9 @@ int main(void) {
         swizzle(@selector(openURLs:withApplicationAtURL:configuration:completionHandler:),
                 @selector(sb_test_openURLs:withApplicationAtURL:configuration:completionHandler:));
         swizzle(@selector(openURL:), @selector(sb_test_openURL:));
+        swizzle(@selector(URLForApplicationToOpenURL:), @selector(sb_test_URLForApplicationToOpenURL:));
+        swizzle(@selector(openApplicationAtURL:configuration:completionHandler:),
+                @selector(sb_test_openApplicationAtURL:configuration:completionHandler:));
 
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:
@@ -223,6 +268,72 @@ int main(void) {
         atomic_store(&g_url_return, true);
         assert(switchblade_mac_open_url((const uint8_t *)url, 4096u) == 0uLL);
         assert(atomic_load(&g_url_calls) == 2);
+
+        // opencode:// checks URLForApplicationToOpenURL: before calling openURL: (#1169).
+        const char *oc_url = "opencode://session/ses_switchblade_quick_3";
+        const char *oc_mixed = "OpenCode://session/ses_switchblade_quick_3";
+        const char *prefs_url = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
+        g_handler_url = nil;
+        atomic_store(&g_handler_calls, 0);
+        atomic_store(&g_url_calls, 0);
+        atomic_store(&g_url_return, true);
+        assert(switchblade_mac_open_url((const uint8_t *)oc_url, strlen(oc_url)) == 0uLL);
+        assert(atomic_load(&g_handler_calls) == 1);
+        assert(atomic_load(&g_url_calls) == 0);
+        assert(switchblade_mac_open_url((const uint8_t *)oc_mixed, strlen(oc_mixed)) == 0uLL);
+        assert(atomic_load(&g_handler_calls) == 2);
+        assert(atomic_load(&g_url_calls) == 0);
+
+        // Other allowed schemes still pass straight through to openURL:.
+        assert(switchblade_mac_open_url((const uint8_t *)prefs_url, strlen(prefs_url)) == 1uLL);
+        assert(atomic_load(&g_handler_calls) == 2);
+        assert(atomic_load(&g_url_calls) == 1);
+
+        // When a handler app is registered, opencode:// calls openURL: and returns its result.
+        g_handler_url = [NSURL fileURLWithPath:app];
+        assert(switchblade_mac_open_url((const uint8_t *)oc_url, strlen(oc_url)) == 1uLL);
+        assert(atomic_load(&g_handler_calls) == 3);
+        assert(atomic_load(&g_url_calls) == 2);
+        assert(strcmp(g_last_url.UTF8String, oc_url) == 0);
+        atomic_store(&g_url_return, false);
+        assert(switchblade_mac_open_url((const uint8_t *)oc_url, strlen(oc_url)) == 0uLL);
+        assert(atomic_load(&g_url_calls) == 3);
+        g_handler_url = nil;
+
+        // Restart keeps waiting past 4 s and reports a timeout toast when it gives up (#1020).
+        assert(DESKTOP_RESTART_WAIT_MS == 60000u);
+        NSURL *editorURL = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"Editor.app"]];
+        FakeRestartApp *slowApp = [FakeRestartApp new];
+        atomic_store(&slowApp->gone, false);
+        atomic_store(&g_relaunch_calls, 0);
+        atomic_store(&g_toast_calls, 0);
+        desktop_restart_poll((NSArray<NSRunningApplication *> *)@[ slowApp ], editorURL, @"Editor", 5000u);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80LL * (int64_t)NSEC_PER_MSEC),
+                       dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            atomic_store(&slowApp->gone, true);
+        });
+        for (int i = 0; i < 40 && atomic_load(&g_relaunch_calls) == 0; i++) {
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        assert(atomic_load(&g_relaunch_calls) == 1);
+        assert(atomic_load(&g_toast_calls) == 0);
+
+        SwitchbladeDesktop fakeDesktop = { .host = 1uLL, .headless = false };
+        atomic_store(&g_desktop, &fakeDesktop);
+        FakeRestartApp *stuckApp = [FakeRestartApp new];
+        atomic_store(&stuckApp->gone, false);
+        atomic_store(&g_relaunch_calls, 0);
+        atomic_store(&g_toast_calls, 0);
+        g_last_toast[0] = '\0';
+        desktop_restart_poll((NSArray<NSRunningApplication *> *)@[ stuckApp ], editorURL, @"Editor",
+                             DESKTOP_RESTART_WAIT_MS - 50u);
+        for (int i = 0; i < 40 && atomic_load(&g_toast_calls) == 0; i++) {
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        }
+        atomic_store(&g_desktop, NULL);
+        assert(atomic_load(&g_relaunch_calls) == 0);
+        assert(atomic_load(&g_toast_calls) == 1);
+        assert(strcmp(g_last_toast, "Restart timed out: Editor is still running") == 0);
 
         [fm removeItemAtPath:dir error:nil];
         printf("open_file_with_mac_test: ok\n");

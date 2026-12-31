@@ -1,6 +1,6 @@
 // Paints the launcher's display list. WebGPU runs the desktop's own shaders for every shape, and
 // the browser supplies the two things it does best: text and frosted backdrops.
-import { symbol, appIcon } from './icons.js?v=4'
+import { symbol, appIcon } from './icons.js?v=5'
 
 export const width = 750, height = 460
 const decoder = new TextDecoder()
@@ -56,7 +56,7 @@ const half = (data, p) => {
 async function gpu(under, over, adapter, lost) {
   const device = await adapter.requestDevice()
   device.lost.then(({ reason }) => { if (reason !== 'destroyed') lost() })
-  const code = await Promise.all(['shaders.wgsl', 'panel.wgsl'].map(async name => {
+  const code = await Promise.all(['shaders.wgsl?v=5', 'panel.wgsl'].map(async name => {
     const response = await fetch(new URL(name, import.meta.url))
     if (!response.ok) throw Error(`Couldn’t load ${name}`)
     return response.text()

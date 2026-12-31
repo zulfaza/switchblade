@@ -18,6 +18,8 @@ pub struct TimerItem {
     pub kind: TimerKind = TimerKind.Countdown
     /// Cumulative elapsed seconds recorded at each lap (Stopwatch only).
     pub laps: Vec<i64> = []
+    /// Cached local UTC offset at `ends_s` for DST-accurate display (not persisted).
+    pub due_tz_s: Option<i64> = .None
 }
 
 pub struct TimersState {
@@ -29,6 +31,8 @@ pub struct TimersState {
     pub last_timer: u64 = 0
     /// Alarms/reminders that expired while Switchblade was closed (populated by `decode_tsv`).
     pub missed: Vec<TimerMissed> = []
+    /// True when an existing `timers.tsv` could not be read (blocks saves until reloaded).
+    pub read_failed: bool = false
 }
 
 pub struct TimerSpec {
@@ -89,9 +93,14 @@ priv fn timer_format_duration(secs: i64) -> str {
     }
 }
 
+/// Local wall clock ("4:43 PM" or "16:43") honoring `fmt.hour24`.
+priv fn timer_format_wall_clock_in(epoch_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> str {
+    dt_clock_in(dt_floor_div(epoch_s + tz_offset_s, 60), fmt)
+}
+
 /// Local 12-hour wall clock with AM/PM ("4:43 PM") from epoch seconds and tz offset.
 priv fn timer_format_wall_clock(epoch_s: i64, tz_offset_s: i64) -> str {
-    dt_clock12(dt_floor_div(epoch_s + tz_offset_s, 60))
+    timer_format_wall_clock_in(epoch_s, tz_offset_s, LocaleFormat {})
 }
 
 /// The unit a run ends with, in seconds; a number with no unit reads as minutes.
@@ -103,6 +112,15 @@ priv fn timer_unit_secs(s: str, at: u64, end: u64) -> Option<i64> {
         "m" | "min" | "mins" | "minute" | "minutes" => Option<i64>.Some(60),
         "h" | "hr" | "hrs" | "hour" | "hours" => Option<i64>.Some(3600),
         _ => Option<i64>.None,
+    }
+}
+
+/// Calendar-scale duration units that a countdown must reject instead of reading as bare minutes.
+priv fn timer_is_long_unit(s: str, at: u64, end: u64) -> bool {
+    match std.text.lower(s[at..end]) {
+        "d" | "day" | "days" | "w" | "wk" | "wks" | "week" | "weeks"
+            | "mo" | "mos" | "month" | "months" | "y" | "yr" | "yrs" | "year" | "years" => true
+        _ => false
     }
 }
 
@@ -149,25 +167,28 @@ priv fn timer_is_sep_at(s: str, at: u64) -> bool {
     b == '-' && (at + 1 == s.len() || std.text.is_ascii_space(s.byte(at + 1)))
 }
 
-/// One duration run at `at` in `1 / TIMER_FRAC_SCALE` seconds: a clock (`1:30`) or a whole/decimal
-/// number and its optional unit, attached (`45s`, `1.5h`) or space-separated (`30 seconds`, `2 hours`).
-priv fn timer_scan_run(s: str, at: u64) -> Option<(i64, u64)> {
-    if at >= s.len() { return Option<(i64, u64)>.None }
+/// One duration run at `at` as `(scaled, end, unit_s, has_unit)` in `1 / TIMER_FRAC_SCALE` seconds:
+/// a clock (`1:30`) or a whole/decimal number and its optional unit, attached (`45s`, `1.5h`) or
+/// space-separated (`30 seconds`, `2 hours`). `has_unit` is false for a bare number read as minutes.
+priv fn timer_scan_run(s: str, at: u64) -> Option<(i64, u64, i64, bool)> {
+    if at >= s.len() { return .None }
     if timer_read_clock(s, at) is .Some((secs, end)) {
-        return Option<(i64, u64)>.Some((secs * TIMER_FRAC_SCALE, end))
+        return .Some((secs * TIMER_FRAC_SCALE, end, 1, true))
     }
-    let (n, int_end) = timer_read_digits(s, at) ?? return Option<(i64, u64)>.None
+    let (n, int_end) = timer_read_digits(s, at) ?? return .None
     let num_end: u64 = int_end
     let frac_num: i64 = 0
     let frac_den: i64 = 1
-    if num_end < s.len() && s.byte(num_end) == '.' {
-        let (fn_val, f_end) = timer_read_digits(s, num_end + 1) ?? return Option<(i64, u64)>.None
+    let dec_comma = num_end + 1 < s.len() && s.byte(num_end) == ',' && std.text.is_ascii_digit(s.byte(num_end + 1))
+    if num_end < s.len() && (s.byte(num_end) == '.' || dec_comma) {
+        let (fn_val, f_end) = timer_read_digits(s, num_end + 1) ?? return .None
         frac_num = fn_val
         for _ in 0..(f_end - (num_end + 1)) { frac_den = frac_den * 10 }
         num_end = f_end
     }
-    if num_end < s.len() && (s.byte(num_end) == '.' || s.byte(num_end) == ':') {
-        return Option<(i64, u64)>.None
+    let more_comma = num_end + 1 < s.len() && s.byte(num_end) == ',' && std.text.is_ascii_digit(s.byte(num_end + 1))
+    if num_end < s.len() && (s.byte(num_end) == '.' || s.byte(num_end) == ':' || more_comma) {
+        return .None
     }
     let u_start: u64 = skip_spaces(s, num_end)
     let spaced: bool = u_start > num_end
@@ -175,37 +196,45 @@ priv fn timer_scan_run(s: str, at: u64) -> Option<(i64, u64)> {
     while u_end < s.len() && std.text.is_ascii_alpha(s.byte(u_end)) {
         u_end = u_end + 1
     }
-    let (mult, end): (i64, u64) = if !spaced {
-        let m = timer_unit_secs(s, num_end, u_end) ?? return Option<(i64, u64)>.None
-        (m, u_end)
+    let (mult, end, has_unit): (i64, u64, bool) = if !spaced {
+        let m = timer_unit_secs(s, num_end, u_end) ?? return .None
+        (m, u_end, u_end > num_end)
     } else if u_end > u_start && (u_end == s.len() || std.text.is_ascii_space(s.byte(u_end)) || timer_is_sep_at(s, u_end)) {
         match timer_unit_secs(s, u_start, u_end) {
-            .Some(m) => (m, u_end)
-            .None => (60, num_end)
+            .Some(m) => (m, u_end, true)
+            .None => if timer_is_long_unit(s, u_start, u_end) { return .None } else { (60, num_end, false) }
         }
     } else {
-        (60, num_end)
+        (60, num_end, false)
     }
     let scaled: i64 = (n * TIMER_FRAC_SCALE + frac_num * (TIMER_FRAC_SCALE / frac_den)) * mult
-    Option<(i64, u64)>.Some((scaled, end))
+    .Some((scaled, end, mult, has_unit))
 }
 
 /// Sum the duration runs from `at`, across spaces (`1h 20m`), commas (`1 hour, 30 minutes`), and
 /// without them (`1h30m`), rounding once at the end; returns the seconds and where a trailing label
-/// starts. None when nothing parses or the total leaves 1s .. 24h.
+/// starts. A bare number after the first run counts as minutes only directly after hours (`1h 30`,
+/// under 60 minutes, not after a comma), so labels like `10m 2 eggs` stay intact. None when nothing
+/// parses or the total leaves 1s .. 24h.
 priv fn timer_read_span(s: str, at: u64) -> Option<(i64, u64)> {
     let i: u64 = at
     let total_scaled: i64 = 0
     let max_scaled: i64 = (TIMER_MAX_S + 1) * TIMER_FRAC_SCALE
     let runs: u64 = 0
+    let prev_unit_s: i64 = 0
+    let after_comma: bool = false
     let scanning: bool = true
     while scanning {
         let start: u64 = i
-        if timer_scan_run(s, i) is .Some((scaled, end)) {
-            total_scaled = total_scaled + scaled
-            if total_scaled > max_scaled { return Option<(i64, u64)>.None }
-            runs = runs + 1
-            i = end
+        if timer_scan_run(s, i) is .Some((scaled, end, unit_s, has_unit)) {
+            let allow_bare = runs == 0 || (prev_unit_s == 3600 && !after_comma && scaled < 3600 * TIMER_FRAC_SCALE)
+            if has_unit || allow_bare {
+                total_scaled = total_scaled + scaled
+                if total_scaled > max_scaled { return Option<(i64, u64)>.None }
+                runs = runs + 1
+                prev_unit_s = unit_s
+                i = end
+            }
         }
         if i == start {
             scanning = false
@@ -214,6 +243,7 @@ priv fn timer_read_span(s: str, at: u64) -> Option<(i64, u64)> {
         } else if s.byte(i) == ' ' || s.byte(i) == '\t' {
             let next: u64 = skip_spaces(s, i)
             if next < s.len() && std.text.is_ascii_digit(s.byte(next)) {
+                after_comma = false
                 i = next
             } else {
                 scanning = false
@@ -221,11 +251,14 @@ priv fn timer_read_span(s: str, at: u64) -> Option<(i64, u64)> {
         } else if s.byte(i) == ',' {
             let next: u64 = skip_spaces(s, i + 1)
             if next > i + 1 && next < s.len() && std.text.is_ascii_digit(s.byte(next)) {
+                after_comma = true
                 i = next
             } else {
                 scanning = false
             }
-        } else if !std.text.is_ascii_digit(s.byte(i)) {
+        } else if std.text.is_ascii_digit(s.byte(i)) {
+            after_comma = false
+        } else {
             scanning = false
         }
     }
@@ -318,7 +351,16 @@ priv fn timer_presets() -> Vec<TimerSpec> {
 priv fn timer_build_root_row(spec: TimerSpec) -> TimerRootPreview {
     let dur = timer_format_duration(spec.secs)
     let label = std.text.trim(spec.label)
-    let copy_text: str = if label.len() > 0 { "timer $dur $label" } else { "timer $dur" }
+    let copy_text: str = if label.len() == 0 {
+        "timer $dur"
+    } else {
+        let plain = "timer $dur $label"
+        let round_trips = match timer_parse_query(plain) {
+            .Some(rt) => rt.secs == spec.secs && rt.label == label
+            .None => false
+        }
+        if round_trips { plain } else { "timer $dur - $label" }
+    }
     let title: str = if label.len() > 0 { "$dur · $label" } else { dur.clone() }
     TimerRootPreview { title, subtitle: "Chimes and notifies when done", copy_text }
 }

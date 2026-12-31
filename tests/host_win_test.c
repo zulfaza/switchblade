@@ -55,6 +55,7 @@ extern bool sb_http_win_test_parse_spec(const char *spec, char *method_out, char
 extern bool sb_http_win_test_resolve_redirect(const char *base, const char *loc, char *out, size_t cap);
 extern bool sb_http_win_test_wic_to_png(const uint8_t *d, size_t n, uint64_t mw, uint64_t mh, uint8_t **ob, size_t *ol);
 extern bool sb_http_win_test_url_allowed(const char *url, bool pub_only);
+extern bool sb_http_win_test_request_target(const char *url, wchar_t *out, size_t cap);
 extern bool sb_http_win_test_redirect_drop_body(const char *spec, const char *hdr_name, bool *dropped_out, char *method_out);
 extern bool sb_http_win_test_push_wait(uint64_t host, uint64_t req_id, uint8_t kind,
                                        const uint8_t *body, size_t body_len, uint64_t wait_ms);
@@ -146,11 +147,28 @@ static void test_http_spec_and_redirects(void) {
     assert(strcmp(out, "https://cdn.example.com/x") == 0);
     assert(sb_http_win_test_resolve_redirect("https://example.com/a", "https://other.example/b", out, sizeof(out)));
     assert(strcmp(out, "https://other.example/b") == 0);
+    assert(sb_http_win_test_resolve_redirect("https://example.com/a/b?x=1", "?y=2", out, sizeof(out)));
+    assert(strcmp(out, "https://example.com/a/b?y=2") == 0);
+    assert(sb_http_win_test_resolve_redirect("https://example.com/a/b?x=1#old", "?y=2", out, sizeof(out)));
+    assert(strcmp(out, "https://example.com/a/b?y=2") == 0);
+    assert(sb_http_win_test_resolve_redirect("https://example.com/a/b?x=1#old", "#frag", out, sizeof(out)));
+    assert(strcmp(out, "https://example.com/a/b?x=1#frag") == 0);
+    assert(sb_http_win_test_resolve_redirect("https://example.com/a/b?x=1", "#frag", out, sizeof(out)));
+    assert(strcmp(out, "https://example.com/a/b?x=1#frag") == 0);
+
+    // #1406: Request targets sent to WinHttpOpenRequest drop #fragment while keeping query and %23.
+    wchar_t wtgt[256] = {0};
+    assert(sb_http_win_test_request_target("https://example.com/docs/json.html#basic-usage", wtgt, 256u));
+    assert(wcscmp(wtgt, L"/docs/json.html") == 0);
+    assert(sb_http_win_test_request_target("https://example.com/docs?a=1%232#sec", wtgt, 256u));
+    assert(wcscmp(wtgt, L"/docs?a=1%232") == 0);
+    assert(sb_http_win_test_request_target("https://example.com#top", wtgt, 256u));
+    assert(wcscmp(wtgt, L"/") == 0);
 }
 
 static void test_http_ssrf_and_drain_grow(void) {
     // PUBLIC_ONLY against 127.0.0.1 must fail closed with "ssrf_blocked" without connecting.
-    const char *spec = "GET\thttp://127.0.0.1:1/secret\t8\t1000\t1024\n";
+    const char *spec = "GET\thttps://127.0.0.1:1/secret\t8\t1000\t1024\n";
     assert(switchblade_mac_http_send(77u, 42u, (const uint8_t *)spec, strlen(spec), NULL, 0u) == 1u);
     uint8_t tiny[4] = {0};
     uint64_t need = 0u;
@@ -164,6 +182,9 @@ static void test_http_ssrf_and_drain_grow(void) {
     uint64_t got = switchblade_mac_http_drain(77u, buf, sizeof(buf));
     assert(got == need);
     assert(buf[0] == 'E');
+    uint32_t meta_len = (uint32_t)buf[12] | ((uint32_t)buf[13] << 8) | ((uint32_t)buf[14] << 16) | ((uint32_t)buf[15] << 24);
+    uint32_t body_len = (uint32_t)buf[16] | ((uint32_t)buf[17] << 8) | ((uint32_t)buf[18] << 16) | ((uint32_t)buf[19] << 24);
+    assert(meta_len == 12u && body_len == 0u);
     assert(memcmp(buf + 20, "ssrf_blocked", 12u) == 0);
     assert(switchblade_mac_http_drain(77u, buf, sizeof(buf)) == 0u);
     assert(switchblade_mac_http_send(0u, 1u, (const uint8_t *)spec, strlen(spec), NULL, 0u) == 0u);
@@ -203,8 +224,55 @@ static void test_wic_image_to_png(void) {
         Sleep(20);
     }
     assert(got == 32u && frame[0] == 'E' && memcmp(frame + 20, "image_decode", 12u) == 0);
+
+    // #1333: EXIF/TIFF orientation 6 rotates a 4x2 image to 2x4 (and fits max_w/max_h upright).
+    uint8_t tif[164] = {
+        0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // "II", 42, IFD0 at 8
+        0x0A, 0x00,                                     // 10 entries
+        0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, // 256 width=4
+        0x01, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // 257 height=2
+        0x02, 0x01, 0x03, 0x00, 0x03, 0x00, 0x00, 0x00, 0x86, 0x00, 0x00, 0x00, // 258 bps @ 134
+        0x03, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // 259 raw
+        0x06, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // 262 RGB
+        0x11, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x8C, 0x00, 0x00, 0x00, // 273 strip @ 140
+        0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, // 274 orient=6 [90]
+        0x15, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, // 277 spp=3
+        0x16, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // 278 rps=2
+        0x17, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, // 279 bytes=24
+        0x00, 0x00, 0x00, 0x00,                         // next IFD = 0
+        0x08, 0x00, 0x08, 0x00, 0x08, 0x00,             // BitsPerSample
+        0, 0, 255,  255, 0, 0,  255, 0, 0,  255, 0, 0,
+        0, 0, 255,  255, 0, 0,  255, 0, 0,  255, 0, 0,
+    };
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    uint8_t *png = NULL;
+    size_t png_len = 0u;
+    assert(sb_http_win_test_wic_to_png(tif, sizeof(tif), 0u, 0u, &png, &png_len));
+    assert(png && png_len > 24u && memcmp(png, png_sig, 8u) == 0);
+    uint32_t pw = ((uint32_t)png[16] << 24) | ((uint32_t)png[17] << 16) | ((uint32_t)png[18] << 8) | png[19];
+    uint32_t ph = ((uint32_t)png[20] << 24) | ((uint32_t)png[21] << 16) | ((uint32_t)png[22] << 8) | png[23];
+    assert(pw == 2u && ph == 4u);
+    free(png);
+
+    assert(sb_http_win_test_wic_to_png(tif, sizeof(tif), 2u, 2u, &png, &png_len));
+    assert(png && png_len > 24u);
+    pw = ((uint32_t)png[16] << 24) | ((uint32_t)png[17] << 16) | ((uint32_t)png[18] << 8) | png[19];
+    ph = ((uint32_t)png[20] << 24) | ((uint32_t)png[21] << 16) | ((uint32_t)png[22] << 8) | png[23];
+    assert(pw == 1u && ph == 2u);
+    free(png);
+
+    tif[90] = 1u; // Orientation 1 stays 4x2.
+    assert(sb_http_win_test_wic_to_png(tif, sizeof(tif), 0u, 0u, &png, &png_len));
+    assert(png && png_len > 24u);
+    pw = ((uint32_t)png[16] << 24) | ((uint32_t)png[17] << 16) | ((uint32_t)png[18] << 8) | png[19];
+    ph = ((uint32_t)png[20] << 24) | ((uint32_t)png[21] << 16) | ((uint32_t)png[22] << 8) | png[23];
+    assert(pw == 4u && ph == 2u);
+    free(png);
+    if (SUCCEEDED(co_hr)) CoUninitialize();
     switchblade_win_http_shutdown(88u);
 }
+
+extern char sb_test_win_weather_unit_pref(wchar_t imeasure, const char *region);
 
 static void test_host_and_stubs(void) {
     assert(setenv("SB_WIN_TEST_VAR", "hello", 1) == 0);
@@ -222,6 +290,13 @@ static void test_host_and_stubs(void) {
     uint8_t loc[32] = {0};
     uint64_t ln = switchblade_mac_weather_locale(loc, sizeof(loc));
     assert(ln >= 2u && (loc[0] == 'C' || loc[0] == 'F' || loc[0] == '-') && loc[1] == '\t');
+    assert(sb_test_win_weather_unit_pref(L'0', "US") == 'C');
+    assert(sb_test_win_weather_unit_pref(L'1', "US") == 'F');
+    assert(sb_test_win_weather_unit_pref(L'1', "ES") == 'F');
+    assert(sb_test_win_weather_unit_pref(L'0', "ES") == 'C');
+    assert(sb_test_win_weather_unit_pref(L'\0', "US") == 'F');
+    assert(sb_test_win_weather_unit_pref(L'\0', "ES") == '-');
+    assert(sb_test_win_weather_unit_pref(L'\0', "") == '-');
 
     assert(switchblade_mac_number_region(loc, sizeof(loc)) == 0u);
 
@@ -247,7 +322,7 @@ static void test_host_and_stubs(void) {
     assert(switchblade_mac_open_dialog_use(1u, 1u, tmp, 0u) == 0u);
     assert(switchblade_mac_set_hotkey_recorder(1u, 1u) == 0u);
     assert(switchblade_mac_clipboard_watch(1u, 1u) == 0u);
-    assert(switchblade_mac_storage_scan(1u, tmp, 0u) == 0u);
+    assert(switchblade_mac_storage_scan(1u, tmp, 0u, 0u) == 0u);
     assert(switchblade_mac_storage_read(1u, tmp, sizeof(tmp)) == 0u);
     assert(switchblade_mac_storage_trash(1u, tmp, 0u) == 0u);
 }
@@ -678,13 +753,14 @@ static DWORD WINAPI push_wait_worker(LPVOID param) {
 }
 
 static void test_http_userinfo_redirect_and_backpressure(void) {
-    // Reject both username and password-only userinfo for PUBLIC_ONLY requests.
+    // Require https:// and reject both username and password-only userinfo for PUBLIC_ONLY requests.
     assert(sb_http_win_test_url_allowed("https://example.com/path?a=1", true));
-    assert(sb_http_win_test_url_allowed("http://example.com/", true));
-    assert(!sb_http_win_test_url_allowed("http://user@example.com/", true));
-    assert(!sb_http_win_test_url_allowed("http://:pass@example.com/", true));
+    assert(!sb_http_win_test_url_allowed("http://example.com/", true));
+    assert(sb_http_win_test_url_allowed("http://example.com/", false));
+    assert(!sb_http_win_test_url_allowed("https://user@example.com/", true));
+    assert(!sb_http_win_test_url_allowed("https://:pass@example.com/", true));
     assert(!sb_http_win_test_url_allowed("https://user:pass@example.com/", true));
-    assert(!sb_http_win_test_url_allowed("http://:secret@1.1.1.1/", true));
+    assert(!sb_http_win_test_url_allowed("https://:secret@1.1.1.1/", true));
     assert(sb_http_win_test_url_allowed("http://:pass@example.com/", false));
 
     // 301/302/303 body drop switches method to GET and strips Content-Length / Content-Type only.

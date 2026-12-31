@@ -486,3 +486,184 @@ test "holding Ctrl+Backspace/Cmd+Backspace past empty search never deletes saved
         }
     }
 }
+
+test "snippet auto-expand toast reports oversized refusals and suppresses trimmed notice when unapplied" {
+    assert SNIPPET_AUTOEXPAND_MAX_MAC == CLIP_MAX_BYTES + 16_384
+    assert SNIPPET_AUTOEXPAND_MAX_WIN == 16_384
+    assert snippet_auto_expand_max_bytes(Platform.MacOS) == SNIPPET_AUTOEXPAND_MAX_MAC
+    assert snippet_auto_expand_max_bytes(Platform.Windows) == SNIPPET_AUTOEXPAND_MAX_WIN
+
+    // Applied expansions only toast when the clipboard was trimmed.
+    assert snippet_auto_expand_toast(Platform.MacOS, true, 100, false) == ""
+    assert snippet_auto_expand_toast(Platform.MacOS, true, CLIP_MAX_BYTES + 10, true) == "Clipboard trimmed to 256 KB"
+
+    // Refused for size shows a visible message instead of the trimmed-clipboard toast.
+    assert snippet_auto_expand_toast(Platform.MacOS, false, SNIPPET_AUTOEXPAND_MAX_MAC + 1, false) == "Snippet too long to auto-expand"
+    assert snippet_auto_expand_toast(Platform.MacOS, false, SNIPPET_AUTOEXPAND_MAX_MAC + 1, true) == "Snippet too long to auto-expand"
+    assert snippet_auto_expand_toast(Platform.Windows, false, SNIPPET_AUTOEXPAND_MAX_WIN + 1, true) == "Snippet too long to auto-expand"
+
+    // Refused within the size limit (e.g. focus changed) stays quiet, even if the clipboard was trimmed.
+    assert snippet_auto_expand_toast(Platform.MacOS, false, SNIPPET_AUTOEXPAND_MAX_MAC, true) == ""
+    assert snippet_auto_expand_toast(Platform.Windows, false, SNIPPET_AUTOEXPAND_MAX_WIN, false) == ""
+
+    // Built-in ;due with a 1,013-byte clipboard has cursor_back 1025 and fits within the macOS cap.
+    let due = for s in SnippetStore.demo().items { if s.keyword == ";due" { break s.content.clone() } } else { "" }
+    assert due.len() > 0
+    let exp = snippet_expand_with_cursor(due, SnippetExpandContext {
+        now_s: 1_795_608_000,
+        tz_offset_s: 0,
+        clipboard: clip_test_repeat_ascii(1013),
+    })
+    assert exp.cursor_back == 1025 && exp.text.len() <= SNIPPET_AUTOEXPAND_MAX_MAC
+}
+
+test "deleting a snippet removes its hotkey and alias and missing snippets show Not found" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_snip_del_hk")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/fixture", tmp)
+            let two = "SWITCHBLADE_SNIPPETS_V1\n;sig\tSignature\t\tBest, Ada\n;keep\tKeep\t\tStill here\n;ctl\tCtl\t\tVia ctl\n;off\tOffline\t\tVia offline\n"
+            assert save_snippets_tsv_raw(home, two, .None)
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Snippets, false)
+            st.visible = true
+            st.platform = Platform.MacOS
+            st.home = home.clone()
+            st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+            OverrideStore.set_hotkey(mut st.overrides, "snip:;sig", 11, MOD_ALT, "⌥B")
+            OverrideStore.set_alias(mut st.overrides, "zz", "snip:;sig")
+            OverrideStore.set_hotkey(mut st.overrides, "snip:;keep", 40, MOD_ALT, "⌥K")
+            OverrideStore.set_alias(mut st.overrides, "kk", "snip:;keep")
+            OverrideStore.set_hotkey(mut st.overrides, "snip:;ctl", 8, MOD_ALT, "⌥C")
+            OverrideStore.set_alias(mut st.overrides, "cc", "snip:;ctl")
+            OverrideStore.set_hotkey(mut st.overrides, "snip:;off", 31, MOD_ALT, "⌥O")
+            OverrideStore.set_alias(mut st.overrides, "oo", "snip:;off")
+            save_override_store(home, st.overrides)
+            app_reload_user_config(mut st, host)
+
+            // Delete ;sig from the Snippets view.
+            app_enter_mode(mut st, mut vs, host, ViewMode.Snippets)
+            for i: u64 in 0..st.catalog.snippet_indices.len() {
+                if st.catalog.snippets.items[st.catalog.snippet_indices[i]].keyword == ";sig" { st.selected = i }
+            }
+            app_exec_snippet_action(mut st, host, RowActionKind.DeleteSnippet, 100)
+            let after_ui = load_override_store(home)
+            assert OverrideStore.get_hotkey(after_ui, "snip:;sig") is .None
+            assert OverrideStore.alias_match_tier(after_ui, "snip:;sig", "zz") == 0
+            assert OverrideStore.get_hotkey(after_ui, "snip:;keep") is .Some
+            assert OverrideStore.alias_match_tier(after_ui, "snip:;keep", "kk") > 0
+
+            // Live ctl snippets.remove also clears hotkey and alias.
+            let live_rm = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"snippets.remove\",\"keyword\":\";ctl\"}", 200)
+            assert ctl_response_is_ok(live_rm)
+            let after_live = load_override_store(home)
+            assert OverrideStore.get_hotkey(after_live, "snip:;ctl") is .None
+            assert OverrideStore.alias_match_tier(after_live, "snip:;ctl", "cc") == 0
+
+            // Offline ctl snippets.remove also clears hotkey and alias.
+            let off_rm = ctl_dispatch_offline(home, "{\"op\":\"snippets.remove\",\"keyword\":\";off\"}")
+            assert ctl_response_is_ok(off_rm)
+            let after_off = load_override_store(home)
+            assert OverrideStore.get_hotkey(after_off, "snip:;off") is .None
+            assert OverrideStore.alias_match_tier(after_off, "snip:;off", "oo") == 0
+            assert OverrideStore.get_hotkey(after_off, "snip:;keep") is .Some
+
+            // Removing ;keep from snippets.tsv by hand keeps its binding dormant and shows "Not found".
+            st.overrides = after_off
+            assert host_write_config_text(home, "snippets.tsv", "SWITCHBLADE_SNIPPETS_V1\n")
+            app_reload_user_config(mut st, host)
+            assert app_hotkey_missing(st, "snip:;keep") && !app_hotkey_enabled(st, "snip:;keep")
+            assert OverrideStore.get_hotkey(st.overrides, "snip:;keep") is .Some
+            let rows_gone = hotkey_list_rows(st)
+            assert rows_gone.len() == 1 && rows_gone[0].key == "snip:;keep" && rows_gone[0].missing && rows_gone[0].detail() == "Not found"
+
+            // Restoring ;keep clears "Not found" and re-enables the hotkey.
+            assert host_write_config_text(home, "snippets.tsv", "SWITCHBLADE_SNIPPETS_V1\n;keep\tKeep\t\tStill here\n")
+            app_reload_user_config(mut st, host)
+            assert !app_hotkey_missing(st, "snip:;keep") && app_hotkey_enabled(st, "snip:;keep")
+            let rows_back = hotkey_list_rows(st)
+            assert rows_back.len() == 1 && !rows_back[0].missing && rows_back[0].detail() == "Snippet"
+        }
+    }
+}
+
+test "snippet editor saves an unchanged snippet after a line is added above or below, and refuses when it changed" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let sig = ";sig\tSignature\t\tBest, Ada\n"
+            let addr = ";addr\tAddress\t\t1 Main St\n"
+            for above in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_snip_ed_move")?
+                defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+                let home = resolve_store_home("/fixture", tmp)
+                assert save_snippets_tsv_raw(home, "SWITCHBLADE_SNIPPETS_V1\n$sig", .None)
+                let st = test_launcher(ViewMode.Snippets, false)
+                st.visible = true
+                st.home = home.clone()
+                app_reload_user_config(mut st, host)
+                app_exec_snippet_action(mut st, host, RowActionKind.EditSnippet, 1)
+                st.overlay.snip_ed.content = SnipEdField { text: "Best regards, Ada" }
+
+                let body = if above { "SWITCHBLADE_SNIPPETS_V1\n$addr$sig" } else { "SWITCHBLADE_SNIPPETS_V1\n$sig$addr" }
+                assert host_write_config_text(home, "snippets.tsv", body)
+                app_reload_user_config(mut st, host)
+                assert app_snip_editor_key(mut st, host, KEY_RETURN, KeyMods {}, 100)
+                assert !snip_editor_open(st)
+                let disk = host_read_config_text(home, "snippets.tsv")
+                assert disk.contains("Best regards, Ada") && disk.contains("1 Main St")
+                assert st.catalog.snippets.items.len() == 2
+                assert st.catalog.snippets.items[0].id != st.catalog.snippets.items[1].id
+            }
+
+            // If the edited snippet itself changed on disk, saving is still refused and the draft stays open.
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_snip_ed_stale")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/fixture", tmp)
+            assert save_snippets_tsv_raw(home, "SWITCHBLADE_SNIPPETS_V1\n$sig", .None)
+            let st = test_launcher(ViewMode.Snippets, false)
+            st.visible = true
+            st.home = home.clone()
+            app_reload_user_config(mut st, host)
+            app_exec_snippet_action(mut st, host, RowActionKind.EditSnippet, 1)
+            st.overlay.snip_ed.content = SnipEdField { text: "My draft" }
+            assert host_write_config_text(home, "snippets.tsv", "SWITCHBLADE_SNIPPETS_V1\n$addr;sig\tSignature\t\tChanged elsewhere\n")
+            app_reload_user_config(mut st, host)
+            assert app_snip_editor_key(mut st, host, KEY_RETURN, KeyMods {}, 200)
+            assert snip_editor_open(st)
+            assert st.overlay.snip_ed.note == "This snippet changed. Reopen it before editing."
+            assert host_read_config_text(home, "snippets.tsv").contains("Changed elsewhere")
+        }
+    }
+}
+
+test "renaming a snippet keeps its hotkey when the new keyword has a leftover orphan" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            for leftover in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_snip_rn_hk")?
+                defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+                let home = resolve_store_home("/fixture", tmp)
+                assert save_snippets_tsv_raw(home, "SWITCHBLADE_SNIPPETS_V1\n;addr\tAddress\t\t1 Main St\n", .None)
+                let st = test_launcher(ViewMode.Snippets, false)
+                st.visible = true
+                st.home = home.clone()
+                if leftover { OverrideStore.set_hotkey(mut st.overrides, "snip:;zip", 6, MOD_ALT, "⌥Z") }
+                OverrideStore.set_hotkey(mut st.overrides, "snip:;addr", 0, MOD_ALT, "⌥A")
+                save_override_store(home, st.overrides)
+                app_reload_user_config(mut st, host)
+
+                app_exec_snippet_action(mut st, host, RowActionKind.EditSnippet, 1)
+                st.overlay.snip_ed.keyword = SnipEdField { text: ";zip" }
+                assert app_snip_editor_key(mut st, host, KEY_RETURN, KeyMods {}, 100)
+                assert !snip_editor_open(st)
+                let ov = load_override_store(home)
+                assert OverrideStore.get_hotkey(ov, "snip:;addr") is .None
+                assert OverrideStore.get_hotkey(ov, "snip:;zip") is .Some(UserHotkey { mac_keycode: 0, label: "⌥A", .. })
+            }
+        }
+    }
+}

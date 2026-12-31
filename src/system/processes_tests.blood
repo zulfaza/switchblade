@@ -126,7 +126,7 @@ test "collector TSV keeps valid rows and drops pid 0, pid 1, self, and malformed
     assert procs[3].command_lower == ""
 }
 
-test "collector TSV sorts by cpu, then memory, then pid and caps at 256 rows" {
+test "collector TSV sorts by cpu, then memory, then pid and caps snapshot and unfiltered view" {
     let raw: str = ""
     raw.push(proc_test_line(30, 50, 100, 0u16, "a"))
     raw.push(proc_test_line(10, 50, 100, 0u16, "b"))
@@ -137,14 +137,49 @@ test "collector TSV sorts by cpu, then memory, then pid and caps at 256 rows" {
     assert proc_test_pids(procs) == "40,60,10,20,30"
 
     let many: str = ""
-    for i: u64 in 0..300 {
-        many.push("${i + 10}	1	1	0	p	
-")
+    for i: u64 in 0..2100 {
+        many.push("${i + 10}\t1\t1\t0\tp\t\n")
     }
     let capped: Vec<ProcessEntry> = parse_processes_tsv(many, 999999)
-    assert capped.len() == 256
+    assert capped.len() == PROC_MAX_ENTRIES
     assert capped[0].pid == 10
-    assert capped[255].pid == 265
+    assert capped[PROC_MAX_ENTRIES - 1].pid == (10 + PROC_MAX_ENTRIES - 1).to_u32()
+    let view = filter_processes(capped, "")
+    assert view.len() == PROC_VIEW_MAX
+    assert capped[view[0]].pid == 10
+    assert capped[view[PROC_VIEW_MAX - 1]].pid == 265
+
+    // Sorting by memory scans the full snapshot so a large idle process past row 256 rises to the top.
+    let mem_raw: str = "9900\t0\t4096\t0\tbig-idle\t/usr/bin/big-idle\n"
+    for i: u64 in 0..300 {
+        mem_raw.push("${i + 10}\t5\t10\t0\tbusy$i\t/usr/bin/busy$i\n")
+    }
+    let mem_procs = parse_processes_tsv(mem_raw, 0)
+    let by_mem = process_view_indices(mem_procs, "", true)
+    assert by_mem.len() == PROC_VIEW_MAX
+    assert mem_procs[by_mem[0]].pid == 9900
+}
+
+test "idle server is found by port and by name beyond 256 and 2048 processes" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            for n: u64 in [200u64, 300u64, 2100u64] {
+                let raw: str = "9000\t0\t7\t6379\tredis-server\t/usr/local/bin/redis-server\n"
+                for i: u64 in 0..n {
+                    raw.push("${1000 + i}\t0\t${20 + i}\t0\tapp$i\t/usr/bin/app$i\n")
+                }
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Root, true)
+                st.live.procs = parse_processes_tsv(raw, 1)
+                assert st.live.procs.len() <= PROC_MAX_ENTRIES
+                app_set_query_plain(mut st, ":6379")
+                app_refresh_results(mut st, mut vs, host)
+                assert st.rows.len() == 1
+                assert process_view_indices(st.live.procs, "redis", false).len() == 1
+            }
+        }
+    }
 }
 
 test "colon ports require four or five digits so :100 stays an emoji shortcode" {
@@ -533,6 +568,53 @@ test "port kill confirm disarms on Esc, query edit, selection change, timeout, h
             let py1 = plv.row_y(st.scroll_y, 1) + plv.row_height(1) * 0.5
             app_handle_mouse_down(mut st, mut vs, host, 120.0, py1, 0, 15_100)
             assert st.selected == 1 && st.overlay.confirm_action is .None && st.overlay.toast == ""
+        }
+    }
+}
+
+test "process listening on multiple ports is found and displayed by any of them" {
+    let raw: str = ""
+    raw.push("4200\t10\t64\t39080,39443,39080\tdevsrv\t/usr/local/bin/devsrv\n")
+    raw.push("4300\t5\t32\t80,443\tnginx\t/usr/sbin/nginx\n")
+    raw.push("4400\t2\t16\t3000\tsingle\t/usr/local/bin/single\n")
+    raw.push("4500\t1\t90\t3001,4096\topencode-cli\topencode-cli serve\n")
+    raw.push("4600\t1\t10\t3000,\tbad1\tcmd\n")
+    raw.push("4601\t1\t10\t3000,0\tbad2\tcmd\n")
+    raw.push("4602\t1\t10\t3000,99999\tbad3\tcmd\n")
+    raw.push("4603\t1\t10\t3000,abc\tbad4\tcmd\n")
+    let procs = parse_processes_tsv(raw, 0)
+    assert procs.len() == 4
+    assert procs[0].port == 39080u16 && procs[0].extra_ports.len() == 1 && procs[0].extra_ports[0] == 39443u16
+    assert procs[2].port == 3000u16 && procs[2].extra_ports.len() == 0
+    assert proc_title(procs[2]) == "single  :3000"
+
+    assert proc_test_ids(filter_processes(procs, ":39080")) == "0"
+    assert proc_test_ids(filter_processes(procs, ":39443")) == "0"
+    assert proc_test_ids(filter_processes(procs, ":394")) == "0"
+    assert proc_test_ids(filter_processes(procs, "port 80")) == "1"
+    assert proc_test_ids(filter_processes(procs, ":443")) == "1"
+    assert proc_test_ids(filter_processes(procs, "nginx :443")) == "1"
+    assert proc_test_ids(filter_processes(procs, "kill :39443")) == "0"
+    assert proc_test_ids(filter_processes(procs, ":39999")) == ""
+
+    assert proc_matched_port(procs[0], "") == 39080u16
+    assert proc_matched_port(procs[0], ":39443") == 39443u16
+    assert proc_matched_port(procs[0], ":394") == 39443u16
+    assert proc_matched_port(procs[0], "kill :39443") == 39443u16
+    assert proc_is_protected(procs[3])
+
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.live.procs = procs
+            app_set_query_plain(mut st, ":39443")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() == 1
+            assert st.rows[0].proc_pid == 4200 && st.rows[0].proc_port == 39443u16
+            assert st.rows[0].title == "devsrv  :39443"
+            assert st.rows[0].subtitle == "PID 4200 · :39443 · 64 MB"
         }
     }
 }

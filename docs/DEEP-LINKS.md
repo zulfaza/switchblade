@@ -44,17 +44,17 @@ List every supported view, built-in command ID, policy, and Settings tab for you
 (works whether or not Switchblade is running):
 
 ```sh
-switchblade ctl commands
+switchblade commands
 ```
 
 Command IDs match Switchblade's canonical `cmd:<id>` slugs with the `cmd:` prefix removed (for
 example, `cmd:window_maximize` is `switchblade://command/window_maximize`). View names match
-`--mode` and `switchblade ctl mode`.
+`--mode` and `switchblade mode`.
 
 You can also send a URL to a running instance directly and read the JSON outcome:
 
 ```sh
-switchblade ctl open "switchblade://mode/emoji"
+switchblade open "switchblade://mode/emoji"
 ```
 
 ## Parsing rules
@@ -85,11 +85,11 @@ User scripts, extensions, WebAssembly plugins, quicklinks, and arbitrary shell c
 run from `switchblade://`.
 
 For unattended power, lock, or destructive commands from a trusted local script or hotkey tool, use
-`switchblade ctl` over the local same-user control socket instead:
+`switchblade run` over the local same-user control socket instead:
 
 ```sh
-switchblade ctl run cmd:sleep
-switchblade ctl run cmd:lock_screen
+switchblade run cmd:sleep
+switchblade run cmd:lock_screen
 ```
 
 ## Focus preservation on macOS

@@ -1,6 +1,7 @@
 // clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework ApplicationServices \
 //   tests/ax_selection_mac.m -o .build/test-ax && .build/test-ax
 #import "../libs/switchblade_host/mac/ax_selection.h"
+#import "../libs/switchblade_host/mac/notify_dismiss_mac.h"
 #include <assert.h>
 #include <unistd.h>
 
@@ -471,6 +472,61 @@ static void grid_range_selection_checks(void) {
     puts("AX non-settable grid-cell range selection: PASS");
 }
 
+// #1282: Notification Center dismiss actions match localized Clear / Clear All / Close labels.
+static void notify_dismiss_checks(void) {
+    NSDictionary *fixture = @{
+        @"LocProvenance": @1,
+        @"en": @{@"Clear": @"Clear", @"Clear All": @"Clear All", @"Close": @"Close", @"Reply": @"Reply"},
+        @"de": @{@"Clear": @"Löschen", @"Clear All": @"Alle entfernen", @"Close": @"Schließen"},
+        @"fr": @{@"Clear": @"Effacer", @"Clear All": @"Tout effacer", @"Close": @"Fermer"},
+        @"es": @{@"Clear": @"Borrar", @"Clear All": @"Borrar todo", @"Close": @"Cerrar"},
+        @"ja": @{@"Clear": @"消去", @"Clear All": @"すべて消去", @"Close": @"閉じる"},
+    };
+    NSMutableSet<NSString *> *clr = [NSMutableSet set];
+    NSMutableSet<NSString *> *cls = [NSMutableSet set];
+    sb_nc_load_dismiss_labels(fixture, clr, cls);
+
+    for (NSString *lang in @[@"en", @"de", @"fr", @"es", @"ja"]) {
+        for (NSString *key in @[@"Clear", @"Clear All", @"Close"]) {
+            NSString *label = fixture[lang][key];
+            NSString *action = [NSString stringWithFormat:@"Name:%@\nTarget:0x0\nSelector:(null)", label];
+            NSArray *actions = @[@"AXPress", @"Name:Reply\nTarget:0x0\nSelector:(null)", action];
+            CFStringRef pick = sb_nc_pick_dismiss_action((__bridge CFArrayRef)actions, clr, cls);
+            assert(pick != NULL && [(__bridge NSString *)pick isEqualToString:action]);
+        }
+    }
+    // Prefer Clear / Clear All over Close, and ignore unrelated actions.
+    NSString *deClose = @"Name:Schließen\nTarget:0x0\nSelector:(null)";
+    NSString *deClearAll = @"Name:Alle entfernen\nTarget:0x0\nSelector:(null)";
+    NSArray *both = @[@"AXPress", deClose, deClearAll];
+    assert([(__bridge NSString *)sb_nc_pick_dismiss_action((__bridge CFArrayRef)both, clr, cls)
+            isEqualToString:deClearAll]);
+    NSArray *none = @[@"AXPress", @"Name:Reply\nTarget:0x0\nSelector:(null)",
+                      @"Name:Close and Reply\nTarget:0x0\nSelector:(null)"];
+    assert(sb_nc_pick_dismiss_action((__bridge CFArrayRef)none, clr, cls) == NULL);
+
+    // Default loader also covers the system NotificationCenter.app loctable when present.
+    NSSet<NSString *> *sysClr = nil, *sysCls = nil;
+    sb_nc_default_dismiss_labels(&sysClr, &sysCls);
+    assert([sysClr containsObject:@"Clear"] && [sysClr containsObject:@"Clear All"]);
+    assert([sysCls containsObject:@"Close"]);
+    NSDictionary *sysLt = [NSDictionary dictionaryWithContentsOfFile:
+        @"/System/Library/CoreServices/NotificationCenter.app/Contents/Resources/Localizable.loctable"];
+    if (sysLt) {
+        for (NSString *lang in @[@"en", @"de", @"fr", @"es", @"ja"]) {
+            if (![sysLt[lang] isKindOfClass:[NSDictionary class]]) continue;
+            for (NSString *key in @[@"Clear", @"Clear All", @"Close"]) {
+                NSString *label = sysLt[lang][key];
+                if (!label.length) continue;
+                NSString *action = [NSString stringWithFormat:@"Name:%@\nTarget:0x0\nSelector:(null)", label];
+                NSArray *actions = @[@"AXPress", action];
+                CFStringRef pick = sb_nc_pick_dismiss_action((__bridge CFArrayRef)actions, sysClr, sysCls);
+                assert(pick != NULL && [(__bridge NSString *)pick isEqualToString:action]);
+            }
+        }
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         focus_recovery();
@@ -605,6 +661,7 @@ int main(void) {
         capture(tree, nil, AxSecure, false, nil);
         tree[@"composer"] = field(nil, [@"" stringByPaddingToLength:80 withString:@"é" startingAtIndex:0]);
         capture(tree, nil, AxTooLarge, false, nil);
+        notify_dismiss_checks();
         puts("AX selection fixtures: PASS");
     }
 }

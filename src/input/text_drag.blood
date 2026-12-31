@@ -10,12 +10,19 @@ priv const TEXT_MULTICLICK_NS: u64 = 500_000_000
 /// Maximum pointer movement in points between consecutive presses in a multi-click.
 priv const TEXT_MULTICLICK_SLOP_PT: f32 = 4.0
 
-/// Which single-line text field owns an active pointer drag or multi-click sequence.
+/// Which text field owns an active pointer drag or multi-click sequence.
 @derive(Eq, Copy)
 pub enum TextDragTarget {
     Query,
     SettingsSearch { kind: u8 },
     SettingsInput { kind: u8 },
+    Translate,
+    Scratchpad,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_text_target_multiline(target: TextDragTarget) -> bool {
+    target is TextDragTarget.Translate | TextDragTarget.Scratchpad
 }
 
 /// Selection granularity for an active pointer drag.
@@ -36,6 +43,7 @@ pub struct TextDrag {
     pub anchor_hi: u64
     pub unit: TextDragMode
     pub press_x: f32
+    pub press_y: f32
 }
 
 /// Recent single-line text-field press used to detect double- and triple-clicks across platforms
@@ -58,29 +66,35 @@ priv enum TiCharClass {
     Punct,
 }
 
-priv fn ti_char_class(b: u8) -> TiCharClass {
-    if ti_is_word_byte(b) { .Word }
-    else if std.text.is_ascii_space(b) { .Space }
+priv fn ti_char_class_at(s: str, pos: u64) -> TiCharClass {
+    let b = s.byte(pos)
+    if b < 128 {
+        if std.text.is_ascii_alnum(b) || b == '_' { return .Word }
+        return if std.text.is_ascii_space(b) { .Space } else { .Punct }
+    }
+    let c = std.text.decode_char(s, pos).c
+    if std.text.is_alphanumeric(c) { .Word }
+    else if std.text.is_whitespace(c) { .Space }
     else { .Punct }
 }
 
-/// UTF-8-safe `(start, end)` byte range of the contiguous word, whitespace, or punctuation run
-/// covering `pos`. At `s.len()`, inspects the preceding scalar so double-clicking just past the
+/// Grapheme-safe `(start, end)` byte range of the contiguous word, whitespace, or punctuation run
+/// covering `pos`. At `s.len()`, inspects the preceding cluster so double-clicking just past the
 /// end of a word selects that word.
 priv fn ti_word_bounds(s: str, pos: u64) -> (u64, u64) {
     let n = s.len()
     if n == 0 { return (0, 0) }
     let p = ti_clamp(s, pos)
     let idx = if p >= n { ti_prev_char(s, n) } else { p }
-    let cls = ti_char_class(s.byte(idx))
+    let cls = ti_char_class_at(s, idx)
     let lo = idx
     while lo > 0 {
         let prev = ti_prev_char(s, lo)
-        if ti_char_class(s.byte(prev)) != cls { break }
+        if ti_char_class_at(s, prev) != cls { break }
         lo = prev
     }
     let hi = ti_next_char(s, idx)
-    while hi < n && ti_char_class(s.byte(hi)) == cls {
+    while hi < n && ti_char_class_at(s, hi) == cls {
         hi = ti_next_char(s, hi)
     }
     (lo, hi)
@@ -89,13 +103,14 @@ priv fn ti_word_bounds(s: str, pos: u64) -> (u64, u64) {
 /// Compute `(cursor, anchor)` for a drag move to `target` at panel-space `px`.
 /// Word drags stay pinned to `(anchor, anchor_hi)` within `TEXT_MULTICLICK_SLOP_PT` or while inside
 /// the initial word so minor trackpad jitter never collapses a double-click selection.
-priv fn ti_drag_selection(s: str, drag: TextDrag, target: u64, px: f32) -> (u64, u64) {
+priv fn ti_drag_selection(s: str, drag: TextDrag, target: u64, px: f32, py: f32) -> (u64, u64) {
     match drag.unit {
         TextDragMode.Char => (ti_clamp(s, target), ti_clamp(s, drag.anchor))
         TextDragMode.Word => {
             let lo = ti_clamp(s, drag.anchor)
             let hi = ti_clamp(s, drag.anchor_hi)
-            if (px - drag.press_x).abs() <= TEXT_MULTICLICK_SLOP_PT { return (hi, lo) }
+            let in_y = !app_text_target_multiline(drag.target) || (py - drag.press_y).abs() <= TEXT_MULTICLICK_SLOP_PT
+            if (px - drag.press_x).abs() <= TEXT_MULTICLICK_SLOP_PT && in_y { return (hi, lo) }
             let t = ti_clamp(s, target)
             if t < lo {
                 let (w0, _) = ti_word_bounds(s, t)
@@ -112,7 +127,7 @@ priv fn ti_drag_selection(s: str, drag: TextDrag, target: u64, px: f32) -> (u64,
 }
 
 /// Begin tracking a drag selection anchored at `anchor..anchor_hi` in `target`.
-priv fn app_text_drag_start(st: LauncherState, mut vs: LauncherViewState, target: TextDragTarget, anchor: u64, anchor_hi: u64, unit: TextDragMode, press_x: f32) {
+priv fn app_text_drag_start(st: LauncherState, mut vs: LauncherViewState, target: TextDragTarget, anchor: u64, anchor_hi: u64, unit: TextDragMode, press_x: f32, press_y: f32) {
     vs.text_drag = .Some(TextDrag {
         target,
         mode: st.mode,
@@ -121,6 +136,7 @@ priv fn app_text_drag_start(st: LauncherState, mut vs: LauncherViewState, target
         anchor_hi,
         unit,
         press_x,
+        press_y,
     })
 }
 
@@ -143,7 +159,7 @@ priv fn app_text_click(
     if (mods & MOD_SHIFT) != 0 {
         vs.text_click = .None
         let (nc, na) = ti_move(s, caret, anchor, pos, true)
-        app_text_drag_start(st, mut vs, target, na, na, .Char, px)
+        app_text_drag_start(st, mut vs, target, na, na, .Char, px, py)
         return (nc, na)
     }
     let count: u8 = if vs.text_click is .Some(prev)
@@ -171,15 +187,15 @@ priv fn app_text_click(
     })
     if count == 2 {
         let (w0, w1) = ti_word_bounds(s, pos)
-        app_text_drag_start(st, mut vs, target, w0, w1, .Word, px)
+        app_text_drag_start(st, mut vs, target, w0, w1, .Word, px, py)
         (w1, w0)
     } else if count == 3 {
         let n = s.len()
-        app_text_drag_start(st, mut vs, target, 0, n, .All, px)
+        app_text_drag_start(st, mut vs, target, 0, n, .All, px, py)
         (n, 0)
     } else {
         let (nc, na) = ti_move(s, caret, anchor, pos, false)
-        app_text_drag_start(st, mut vs, target, na, na, .Char, px)
+        app_text_drag_start(st, mut vs, target, na, na, .Char, px, py)
         (nc, na)
     }
 }
@@ -191,6 +207,8 @@ priv fn app_text_target_matches(st: LauncherState, target: TextDragTarget, mode:
         TextDragTarget.Query => !settings_has_page(st)
         TextDragTarget.SettingsSearch { kind } | TextDragTarget.SettingsInput { kind } =>
             settings_has_page(st) && settings_page_kind(st.panel.settings.page) == kind
+        TextDragTarget.Translate => st.mode is ViewMode.Translate
+        TextDragTarget.Scratchpad => st.mode is ViewMode.Scratchpad
     }
 }
 
@@ -211,16 +229,18 @@ priv fn app_text_drag_valid(st: LauncherState, vs: LauncherViewState) -> bool ne
             let (d, _, _) = settings_page_input_edit(st) ?? return false
             d.len() > 0
         }
+        TextDragTarget.Translate => st.query.len() > 0
+        TextDragTarget.Scratchpad => st.query.len() > 0 && !st.live.scratchpad.read_failed
     }
 }
 
-priv fn app_text_drag_apply(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, drag: TextDrag, px: f32) -> bool needs { Panel, TextMeasure } {
+priv fn app_text_drag_apply(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, drag: TextDrag, px: f32, py: f32) -> bool needs { Panel, TextMeasure } {
     if !app_text_drag_valid(st, vs) { return false }
     match drag.target {
         TextDragTarget.Query => {
             let .Some(r) = query_search_rect(st, vs) else { return false }
             let target = app_query_caret_at(st, host, r, px)
-            let (nc, na) = ti_drag_selection(st.query, drag, target, px)
+            let (nc, na) = ti_drag_selection(st.query, drag, target, px, py)
             if nc != st.input.query_cursor || na != st.input.query_anchor {
                 st.input.query_anchor = na
                 let _ = app_commit_query_move(mut st, host, nc, true)
@@ -231,7 +251,7 @@ priv fn app_text_drag_apply(mut st: LauncherState, vs: LauncherViewState, host: 
             let (query, caret, cur_anchor) = settings_page_query_edit(st.panel.settings.page) ?? return false
             let .Some(r) = vs.mode_search else { return false }
             let target = ti_field_caret_at(query, caret, r.x, r.w, px, TYPE_SEARCH)
-            let (nc, na) = ti_drag_selection(query, drag, target, px)
+            let (nc, na) = ti_drag_selection(query, drag, target, px, py)
             if nc != caret || na != cur_anchor {
                 app_settings_page_set_caret(mut st, nc, na)
             }
@@ -240,22 +260,41 @@ priv fn app_text_drag_apply(mut st: LauncherState, vs: LauncherViewState, host: 
         TextDragTarget.SettingsInput { .. } => {
             let (draft, caret, cur_anchor) = settings_page_input_edit(st) ?? return false
             let target = settings_field_caret_at(draft, caret, settings_page_input_rect(), px)
-            let (nc, na) = ti_drag_selection(draft, drag, target, px)
+            let (nc, na) = ti_drag_selection(draft, drag, target, px, py)
             if nc != caret || na != cur_anchor {
                 app_settings_page_input_set_caret(mut st, nc, na)
+            }
+            true
+        }
+        TextDragTarget.Translate => {
+            let (target, upstream) = tr_pointer_pos(st, px, py)
+            let (nc, na) = ti_drag_selection(st.query, drag, target, px, py)
+            if nc != st.input.query_cursor || na != st.input.query_anchor {
+                tr_apply_selection(mut st, nc, na, nc == target && upstream)
+            }
+            true
+        }
+        TextDragTarget.Scratchpad => {
+            let (target, upstream) = sp_pointer_pos(mut st, px, py)
+            let (nc, na) = ti_drag_selection(st.query, drag, target, px, py)
+            if nc != st.input.query_cursor || na != st.input.query_anchor {
+                sp_apply_selection(mut st, nc, na, nc == target && upstream)
             }
             true
         }
     }
 }
 
-/// Extend an active text drag selection to pointer `px` (ignoring vertical or off-panel drift).
-priv fn app_text_drag_move(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32) -> bool needs { Panel, TextMeasure } {
+/// Extend an active text drag selection to pointer `(px, py)` (single-line fields ignore vertical drift).
+priv fn app_text_drag_move(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32) -> bool needs { Panel, TextMeasure } {
     let drag = vs.text_drag ?? return false
-    if vs.text_click is .Some(c) && (px - c.last_x).abs() > TEXT_MULTICLICK_SLOP_PT {
-        vs.text_click = .None
+    if vs.text_click is .Some(c) {
+        let moved_y = app_text_target_multiline(drag.target) && (py - c.last_y).abs() > TEXT_MULTICLICK_SLOP_PT
+        if (px - c.last_x).abs() > TEXT_MULTICLICK_SLOP_PT || moved_y {
+            vs.text_click = .None
+        }
     }
-    if !app_text_drag_apply(mut st, vs, host, drag, px) {
+    if !app_text_drag_apply(mut st, vs, host, drag, px, py) {
         vs.text_drag = .None
         return false
     }

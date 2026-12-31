@@ -310,6 +310,33 @@ test "quicklink_suggest_from_page cleans browser title suffixes and avoids keywo
     let (kw3, nm3, _, _) = quicklink_suggest_from_page("https://docs.blood-lang.org/guide", "Guide - Google Chrome", base)
     assert kw3 == "bloodlang"
     assert nm3 == "Guide"
+
+    let win_titles: Vec<str> = [
+        "Guide - Google Chrome",
+        "Guide - Microsoft Edge",
+        "Guide - Personal - Microsoft\u{200b} Edge",
+        "Guide and 8 more pages - Personal - Microsoft\u{200b} Edge",
+        "Guide and 1 more page - Work - Microsoft\u{200b} Edge",
+        "Guide - CustomProfile - Microsoft\u{200b} Edge",
+        "Guide - Personal - Microsoft Edge",
+        "Guide and 3 more pages - Microsoft Edge",
+        "Guide \u{2014} Mozilla Firefox",
+        "Guide \u{2014} Mozilla Firefox Private Browsing",
+        "Guide - Mozilla Firefox",
+        "Guide - Opera",
+    ]
+    for t in win_titles {
+        let (_, name, _, _) = quicklink_suggest_from_page("https://example.com/guide", t, base)
+        assert name == "Guide"
+    }
+    let (_, yt, _, _) = quicklink_suggest_from_page(
+        "https://example.com/v",
+        "Demo - YouTube and 8 more pages - Personal - Microsoft\u{200b} Edge",
+        base,
+    )
+    assert yt == "Demo - YouTube"
+    let (_, plain_dash, _, _) = quicklink_suggest_from_page("https://example.com/guide", "Guide - Chapter 1", base)
+    assert plain_dash == "Guide - Chapter 1"
 }
 
 test "QuicklinkEditorState handles inline field cycling, typing, backspace, and page prefill" {
@@ -325,7 +352,7 @@ test "QuicklinkEditorState handles inline field cycling, typing, backspace, and 
     assert ed.keyword == "lin"
     QuicklinkEditorState.step_field(mut ed, false)
     assert ed.active_field == QuicklinkField.Name
-    QuicklinkEditorState.backspace(mut ed, KeyMods {})
+    QuicklinkEditorState.backspace(mut ed, KeyMods {}, Platform.MacOS)
     assert ed.name == "Issue"
     QuicklinkEditorState.step_field(mut ed, false)
     assert ed.active_field == QuicklinkField.Url
@@ -431,5 +458,125 @@ test "quicklinks_normalize_url prefixes bare host:port without breaking numeric 
     for bad in ["javascript:0", "javascript:1", "data:123", "file:123", "http:80", "https:443", "C:1234", "10:30"] {
         assert quicklinks_normalize_url(bad) == bad
         assert quicklink_validate(QuicklinkInput { keyword: "bad", name: "Bad", url: bad.clone(), symbol: "link", app: "" }) == QUICKLINK_INVALID_TARGET_ERR
+    }
+}
+
+test "quicklinks_normalize_url prefixes bare hosts with named argument fields" {
+    for raw in [
+        "example.com/search?q={argument name=\"Term\"}",
+        "localhost:3000/items/{argument name=\"ID\"}",
+        "example.com/search?q={argument name=\"a://b\"}",
+        "example.com/search?q={query}",
+        "localhost:3000/items/{query}",
+    ] {
+        let (saved, err) = quicklinks_upsert([], "", QuicklinkInput { keyword: "zz", name: "Test", url: raw.clone(), symbol: "globe", app: "" })
+        assert err == "" && saved.len() == 1 && saved[0].url == "https://$raw"
+    }
+    let full = "https://example.com/search?q={argument name=\"Term\"}"
+    assert quicklinks_normalize_url(full) == full
+
+    // Spaces outside a field, unclosed fields, and scheme placeholders stay refused.
+    for bad in [
+        "example.com/search?q={argument name=\"Term\"} extra",
+        "example.com/search?q={argument name=\"Term\"",
+        "{argument name=\"s\"}://example.com",
+    ] {
+        assert quicklinks_normalize_url(bad) == bad
+        assert quicklink_validate(QuicklinkInput { keyword: "zz", name: "Bad", url: bad.clone(), symbol: "globe", app: "" }) == QUICKLINK_INVALID_TARGET_ERR
+    }
+}
+
+test "quicklinks_normalize_url prefixes bare hosts containing a URL in path, query, or fragment" {
+    for raw in [
+        "web.archive.org/web/https://example.com/",
+        "validator.w3.org/nu/?doc=https://{query}",
+        "example.com?url=https://other.example",
+        "example.com#https://other.example",
+        "localhost:3000/proxy/https://example.com",
+        "web.archive.org/web/https://{argument name=\"URL\"}",
+    ] {
+        let (saved, err) = quicklinks_upsert([], "", QuicklinkInput { keyword: "zz", name: "Test", url: raw.clone(), symbol: "globe", app: "" })
+        assert err == "" && saved.len() == 1 && saved[0].url == "https://$raw"
+    }
+    assert quicklink_host("web.archive.org/web/https://example.com/") == "web.archive.org"
+
+    // Explicit allowed schemes remain untouched.
+    for keep in ["obsidian://open", "obsidian://open?url=https://example.com", "https://web.archive.org/web/https://example.com/"] {
+        assert quicklinks_normalize_url(keep) == keep
+    }
+
+    // Blocked schemes, malformed leading schemes, and non-host prefixes stay refused.
+    for bad in [
+        "javascript://example.com/",
+        "file:///etc/passwd",
+        "data:text/plain,https://example.com",
+        "jnlp://example.com/app.jnlp",
+        "switchblade://open?url=https://example.com",
+        "123://example.com",
+        "://example.com",
+        "notahost/https://example.com",
+    ] {
+        assert quicklinks_normalize_url(bad) == bad
+        assert quicklink_validate(QuicklinkInput { keyword: "zz", name: "Bad", url: bad.clone(), symbol: "globe", app: "" }) == QUICKLINK_INVALID_TARGET_ERR
+    }
+}
+
+test "quicklink custom action label replaces Search wording, round-trips TSV, and edits cleanly (#1095)" {
+    let raw = "t3\tNew T3 Code Thread\tt3code://new?prompt={query}\tbubble.left\t\tNew T3 Code Thread\nask\tAsk Docs\thttps://docs.example.com/?q={query}\tbook\tSafari\tAsk about {query}\nleg\tLegacy\thttps://legacy.example.com/?q={query}\tglobe\n"
+    let links = merge_quicklinks_tsv(raw)
+    let t3_i = quicklink_find_idx(links, "t3") ?? 0
+    let ask_i = quicklink_find_idx(links, "ask") ?? 0
+    let leg_i = quicklink_find_idx(links, "leg") ?? 0
+    assert links[t3_i].app == "" && links[t3_i].label == "New T3 Code Thread"
+    assert links[ask_i].app == "Safari" && links[ask_i].label == "Ask about {query}"
+    assert links[leg_i].app == "" && links[leg_i].label == ""
+
+    // Blank query keeps the bare name; non-empty uses the custom label or {query} template.
+    assert quicklink_search_title(links[t3_i], "   ") == "New T3 Code Thread"
+    assert quicklink_search_title(links[t3_i], "Explain recursion") == "New T3 Code Thread \"Explain recursion\""
+    assert quicklink_search_title(links[ask_i], "  borrowing ") == "Ask about borrowing"
+    assert quicklink_search_title(links[leg_i], "borrowing") == "Search Legacy for \"borrowing\""
+
+    // Both prefix match and fallback match use the custom label; fallback shows Quicklink, not Search Web.
+    assert match_quicklink_prefix(links, "t3 Explain recursion") is .Some(pm) && pm.title == "New T3 Code Thread \"Explain recursion\"" && pm.custom_label
+    let fb = quicklink_fallback_match(links, "t3", "Explain recursion")
+    assert fb is .Some(fm) && fm.title == "New T3 Code Thread \"Explain recursion\"" && row_from_quicklink_match(fm, 1).kind_label == "Quicklink"
+    let fb_leg = quicklink_fallback_match(links, "leg", "Explain recursion")
+    assert fb_leg is .Some(lm) && lm.title == "Search Legacy for \"Explain recursion\"" && row_from_quicklink_match(lm, 1).kind_label == "Search Web"
+
+    // TSV encoding omits the 6th column when empty and preserves an empty app column when label is set.
+    let enc = quicklinks_encode_tsv(links)
+    assert enc.contains("t3\tNew T3 Code Thread\tt3code://new?prompt={query}\tbubble.left\t\tNew T3 Code Thread\n")
+    assert enc.contains("ask\tAsk Docs\thttps://docs.example.com/?q={query}\tbook\tSafari\tAsk about {query}\n")
+    assert enc.contains("leg\tLegacy\thttps://legacy.example.com/?q={query}\tglobe\n")
+    assert merge_quicklinks_tsv(enc) == links
+
+    // Label-only edit updates quicklinks_changed_tsv and summon_quicklinks_hash.
+    let (edited, err) = quicklinks_upsert(links, "t3", QuicklinkInput { keyword: "t3", name: "New T3 Code Thread", url: "t3code://new?prompt={query}", symbol: "bubble.left", app: "", label: "Draft\tThread" })
+    assert err == ""
+    assert summon_quicklinks_hash(edited) != summon_quicklinks_hash(links)
+    let patched = quicklinks_changed_tsv(raw, links, edited)
+    let reloaded = merge_quicklinks_tsv(patched)
+    assert reloaded == edited
+    let rt3 = quicklink_find_idx(reloaded, "t3") ?? 0
+    assert reloaded[rt3].label == "Draft Thread"
+
+    // Editor loads, hit-tests, edits, and saves the Action Label field.
+    let lr = ql_editor_field_rect(QuicklinkField.Label)
+    assert hit_test_ql_editor_field(lr.x + 4.0, lr.y + 4.0) is .Some(QuicklinkField.Label)
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Quicklinks, true)
+        st.catalog.quicklinks = links.clone()
+        QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, links[t3_i])
+        assert st.overlay.ql_editor.label == "New T3 Code Thread"
+        QuicklinkEditorState.focus_field(mut st.overlay.ql_editor, QuicklinkField.Label)
+        QuicklinkEditorState.select_all(mut st.overlay.ql_editor)
+        QuicklinkEditorState.insert_text(mut st.overlay.ql_editor, "Start Thread")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+        assert !st.overlay.ql_editor.editing
+        let si = quicklink_find_idx(st.catalog.quicklinks, "t3") ?? 0
+        assert st.catalog.quicklinks[si].label == "Start Thread"
     }
 }

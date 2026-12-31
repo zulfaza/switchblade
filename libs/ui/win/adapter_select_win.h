@@ -3,12 +3,14 @@
 // exercise ranking, lazy enumeration, and fallback logic with zero GPU or HWND.
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
-#define UI_WIN_ADAPTER_MAX_SCAN          64u
+#define UI_WIN_ADAPTER_MAX_SCAN           64u
+#define UI_WIN_PRIMARY_LUID_MAX           8u
 #define UI_WIN_DXGI_ADAPTER_FLAG_SOFTWARE 2u
-#define UI_WIN_MS_VENDOR_ID              0x1414u
-#define UI_WIN_BASIC_RENDER_DEVICE_ID    0x008cu
+#define UI_WIN_MS_VENDOR_ID               0x1414u
+#define UI_WIN_BASIC_RENDER_DEVICE_ID     0x008cu
 
 typedef enum UiAdapterPickReason {
     UI_ADAPTER_PICK_NONE            = 0,
@@ -18,11 +20,23 @@ typedef enum UiAdapterPickReason {
     UI_ADAPTER_PICK_WARP_FORCED     = 4,
 } UiAdapterPickReason;
 
+typedef enum UiPrimaryDisplaySource {
+    UI_PRIMARY_SOURCE_NONE = 0,
+    UI_PRIMARY_SOURCE_CCD  = 1,
+    UI_PRIMARY_SOURCE_DXGI = 2,
+} UiPrimaryDisplaySource;
+
+typedef struct UiAdapterLuid {
+    uint32_t low;
+    int32_t  high;
+} UiAdapterLuid;
+
 typedef struct UiAdapterInfo {
-    uint32_t vendor_id;
-    uint32_t device_id;
-    uint32_t flags;
-    bool     desc_ok;
+    uint32_t      vendor_id;
+    uint32_t      device_id;
+    uint32_t      flags;
+    bool          desc_ok;
+    UiAdapterLuid luid;
 } UiAdapterInfo;
 
 typedef struct UiAdapterOps {
@@ -30,13 +44,22 @@ typedef struct UiAdapterOps {
     // Populate `out` for adapter `idx` in DXGI_GPU_PREFERENCE_MINIMUM_POWER order.
     // Returns false once `idx` is past the end (or enumeration fails).
     bool (*get_info)(void *ctx, uint32_t idx, UiAdapterInfo *out);
-    // True when adapter `idx` has an AttachedToDesktop output matching the primary monitor.
-    // Called only on eligible hardware adapters during the primary-display pass.
+    // DXGI EnumOutputs fallback: true when adapter `idx` has an AttachedToDesktop output matching
+    // the primary monitor. Called only on eligible hardware adapters when `primary_luids_valid`
+    // is false (i.e. QueryDisplayConfig was unavailable).
     bool (*drives_primary)(void *ctx, uint32_t idx);
     // Attempt D3D12CreateDevice on adapter `idx`; returns true and retains the device on success.
     bool (*try_create)(void *ctx, uint32_t idx);
     // Attempt EnumWarpAdapter + D3D12CreateDevice; returns true and retains the device on success.
     bool (*try_create_warp)(void *ctx);
+    // Kernel adapter LUID(s) driving the primary monitor from QueryDisplayConfig (CCD).
+    // When `primary_luids_valid` is true, selection matches `UiAdapterInfo.luid` strictly against
+    // `primary_luids[0..primary_luid_count)` and never calls `drives_primary`, so driver app
+    // profiles that remap DXGI EnumOutputs (such as NVIDIA's built-in game profile for
+    // switchblade.exe) cannot steer a hybrid laptop onto the dGPU.
+    const UiAdapterLuid *primary_luids;
+    uint32_t             primary_luid_count;
+    bool                 primary_luids_valid;
 } UiAdapterOps;
 
 static inline const char *ui_win_adapter_reason_name(UiAdapterPickReason reason) {
@@ -48,6 +71,52 @@ static inline const char *ui_win_adapter_reason_name(UiAdapterPickReason reason)
         case UI_ADAPTER_PICK_NONE:            return "none";
     }
     return "none";
+}
+
+static inline const char *ui_win_primary_source_name(UiPrimaryDisplaySource src) {
+    switch (src) {
+        case UI_PRIMARY_SOURCE_CCD:  return "ccd";
+        case UI_PRIMARY_SOURCE_DXGI: return "dxgi";
+        case UI_PRIMARY_SOURCE_NONE: return "none";
+    }
+    return "none";
+}
+
+static inline bool ui_win_luid_is_valid(UiAdapterLuid luid) {
+    return luid.low != 0u || luid.high != 0;
+}
+
+static inline bool ui_win_luid_equal(UiAdapterLuid a, UiAdapterLuid b) {
+    return a.low == b.low && a.high == b.high;
+}
+
+// Append a non-zero LUID to `list[0..*count)` if not already present and below `cap`.
+static inline bool ui_win_luid_list_add(
+    UiAdapterLuid *list,
+    uint32_t *count,
+    uint32_t cap,
+    UiAdapterLuid luid
+) {
+    if (!list || !count || !ui_win_luid_is_valid(luid)) return false;
+    for (uint32_t i = 0u; i < *count; i++) {
+        if (ui_win_luid_equal(list[i], luid)) return false;
+    }
+    if (*count >= cap) return false;
+    list[*count] = luid;
+    (*count)++;
+    return true;
+}
+
+static inline bool ui_win_luid_list_contains(
+    const UiAdapterLuid *list,
+    uint32_t count,
+    UiAdapterLuid luid
+) {
+    if (!list || !ui_win_luid_is_valid(luid)) return false;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (ui_win_luid_equal(list[i], luid)) return true;
+    }
+    return false;
 }
 
 // Skip software adapters and Microsoft Basic Render Driver (0x1414:0x008c), even when Windows
@@ -97,7 +166,11 @@ static inline UiAdapterPickReason ui_win_select_adapter(
     uint32_t scanned = 0u;
     bool exhausted = false;
 
-    if (has_primary_monitor && ops->get_info && ops->drives_primary && ops->try_create) {
+    bool can_check_primary = has_primary_monitor && ops->get_info && ops->try_create &&
+                             (ops->primary_luids_valid
+                                  ? (ops->primary_luids != NULL && ops->primary_luid_count > 0u)
+                                  : (ops->drives_primary != NULL));
+    if (can_check_primary) {
         for (uint32_t idx = 0u; idx < UI_WIN_ADAPTER_MAX_SCAN; idx++) {
             UiAdapterInfo info = { 0 };
             if (!ops->get_info(ops->ctx, idx, &info)) {
@@ -108,7 +181,10 @@ static inline UiAdapterPickReason ui_win_select_adapter(
             if (!ui_win_adapter_is_eligible(&info)) continue;
             uint64_t bit = 1uLL << idx;
             eligible_mask |= bit;
-            if (ops->drives_primary(ops->ctx, idx)) {
+            bool is_primary = ops->primary_luids_valid
+                ? ui_win_luid_list_contains(ops->primary_luids, ops->primary_luid_count, info.luid)
+                : ops->drives_primary(ops->ctx, idx);
+            if (is_primary) {
                 tried_mask |= bit;
                 if (ops->try_create(ops->ctx, idx)) {
                     if (out_idx) *out_idx = idx;

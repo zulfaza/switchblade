@@ -487,6 +487,95 @@ priv layer ShellTermOnlyTest: Shell {
     }
 }
 
+priv layer ShellUrlOnlyTest: Shell {
+    fn svg_to_png(host: HostHandle, req_id: u64, data: [u8], dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data; let _ = dest_path; false }
+    fn open_url(url: str) -> bool { url == "opencode://session/ses_app_1" }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args; assert false; false }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments; let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; open_dialog_decode_target(0) }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool {
+        let _ = host; let _ = req_id; let _ = data; let _ = max_w; let _ = max_h; let _ = dest_path; false
+    }
+}
+
+test "oc_open_session_macos uses handler first, falls back to terminal, and rejects invalid sids" {
+    provide { ShellUrlOnlyTest } {
+        assert oc_open_session_macos("ses_app_1")
+        assert !oc_open_session_macos("ses_bad;rm")
+        assert !oc_open_session_macos("")
+    }
+    provide { ShellTermOnlyTest } {
+        assert oc_open_session_macos("ses_term_1")
+        assert !oc_open_session_macos("ses_other_2")
+    }
+    provide { ShellFailTest } {
+        assert !oc_open_session_macos("ses_term_1")
+    }
+}
+
+test "oc_macos terminal launch script resolves CLI, quotes paths, cleans up, and handles open failures" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host } {
+        let tmp = "/tmp/sb_oc_mac_test_${std.perf.now_ns()}"
+        let bin = "$tmp/bin"
+        let brew = "$tmp/brew"
+        let qdir = "$tmp/o'brien bin"
+        let work = "$tmp/work"
+        let log = "$tmp/open.log"
+        let runlog = "$tmp/run.log"
+        let tmp_cleanup = tmp.clone()
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+        for dir in [bin.clone(), brew.clone(), qdir.clone(), work.clone()] {
+            let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+        }
+        let d = "$"
+        assert shell_exec_ok("/bin/sh", ["-c", "for u in mktemp chmod rm rmdir; do p=\"${d}(command -v \"${d}u\")\" && ln -s \"${d}p\" \"$bin/${d}u\"; done"])
+        let open_stub = "$bin/open"
+        let _ = (try std.sys.Fs.write(open_stub, std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' \"${d}*\" >> '$log'\ncase \"${d}{OPEN_MODE:-ok}\" in fail) exit 1 ;; term) [ \"${d}1\" = \"-a\" ] && [ \"${d}2\" = \"Terminal\" ] || exit 1; shift 2 ;; esac\n[ -x \"${d}1\" ] || exit 1\n(cd -- \"${d}{1%/*}\" && if [ \"${d}{OPEN_REL:-0}\" = 1 ]; then ./\"${d}{1##*/}\"; else \"${d}1\"; fi)\n"))).ok()
+        assert shell_exec_ok("/bin/chmod", ["0755", open_stub.clone()])
+        let env_base = "export PATH='$bin' HOME='$tmp/home' TMPDIR='$work/'"
+        let script = oc_macos_term_launch_script_with(open_stub, brew)
+        // Missing CLI -> false and open is never invoked.
+        assert !ocmt_run_sh(script, env_base, "ses_abc123")
+        assert !(std.sys.Fs.exists(log) ?? false)
+        // CLI in fallback dir (like /opt/homebrew/bin) -> writes 0700 .command, runs it, and self-removes.
+        let _ = (try std.sys.Fs.write("$brew/opencode", std.bytes.of_str("#!/bin/sh\ncwd=\"${d}(pwd -P)\" || exit 1\n[ -d \"${d}cwd\" ] || exit 1\nprintf '%s|%s\\n' \"${d}cwd\" \"${d}*\" > '$runlog'\n"))).ok()
+        assert shell_exec_ok("/bin/chmod", ["0755", "$brew/opencode"])
+        assert !ocmt_run_sh(script, env_base, "ses_bad;rm")
+        // Missing HOME falls back to / before deleting the temp folder (never starts in a deleted cwd, #1178).
+        assert ocmt_run_sh(script, env_base, "ses_abc123")
+        assert std.text.trim((try std.sys.Fs.read_text(runlog)).ok() ?? "") == "/|--session ses_abc123"
+        assert (try std.sys.Fs.list(work)) is .Ok(entries) && entries.len() == 0
+        // Existing HOME is used as cwd, even when the terminal runs the .command file via a relative path.
+        let home = "$tmp/home"
+        let _ = (try std.sys.Fs.make_dir_all(home)).ok()
+        let home_real = (try std.sys.Fs.resolve(home)).ok() ?? home.clone()
+        assert ocmt_run_sh(script, "$env_base OPEN_REL=1", "ses_home_2")
+        assert std.text.trim((try std.sys.Fs.read_text(runlog)).ok() ?? "") == "$home_real|--session ses_home_2"
+        assert (try std.sys.Fs.list(work)) is .Ok(entries) && entries.len() == 0
+        // Default open fails, -a Terminal fallback succeeds.
+        assert ocmt_run_sh(script, "$env_base OPEN_MODE=term", "ses_term_9")
+        assert std.text.trim((try std.sys.Fs.read_text(runlog)).ok() ?? "") == "$home_real|--session ses_term_9"
+        // Both open calls fail -> false and temp dir is cleaned up.
+        assert !ocmt_run_sh(script, "$env_base OPEN_MODE=fail", "ses_fail_1")
+        assert (try std.sys.Fs.list(work)) is .Ok(entries) && entries.len() == 0
+        // CLI path containing a single quote and a space is safely quoted.
+        let _ = (try std.sys.Fs.write("$qdir/opencode", std.bytes.of_str("#!/bin/sh\nprintf 'q:%s\\n' \"${d}*\" > '$runlog'\n"))).ok()
+        assert shell_exec_ok("/bin/chmod", ["0755", "$qdir/opencode"])
+        let qscript = oc_macos_term_launch_script_with(open_stub, "")
+        assert ocmt_run_sh(qscript, "export PATH=\"$tmp/o'brien bin:$bin\" HOME='$tmp/home' TMPDIR='$work'", "ses_quote_1")
+        assert std.text.trim((try std.sys.Fs.read_text(runlog)).ok() ?? "") == "q:--session ses_quote_1"
+    }
+}
+
 test "oc_open_session_linux falls back to terminal and failed launch keeps Chat visible with toast" {
     provide { ShellTermOnlyTest } {
         assert oc_open_session_linux("ses_term_1")
@@ -564,18 +653,20 @@ test "oc_linux scheme handler and terminal launch scripts handle POSIX sh stubs"
         let _ = (try std.sys.Fs.write("$bin/nohup", std.bytes.of_str("#!/bin/sh\nexec \"${d}@\"\n"))).ok()
         let _ = (try std.sys.Fs.write("$bin/foot", std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' \"${d}*\" > '$log'\n"))).ok()
         assert shell_exec_ok("/bin/chmod", ["0755", "$bin/opencode", "$bin/nohup", "$bin/foot"])
-        assert ocmt_run_sh(term_sh, "export PATH='$bin' HOME='$tmp/home' TERMINAL=''", "ses_abc123")
+        assert ocmt_run_sh(term_sh, "export PATH='$bin' HOME='$tmp/home' TERMINAL='' WAYLAND_DISPLAY=wayland-0", "ses_abc123")
         let _ = shell_exec_ok("/bin/sh", ["-c", "for i in 1 2 3 4 5 6 7 8 9 10; do [ -s '$log' ] && exit 0; sleep 0.05; done; exit 1"])
         let got = (try std.sys.Fs.read_text(log)).ok() ?? ""
         assert std.text.contains(got, "$bin/opencode --session ses_abc123")
-        // TERMINAL=xfce4-terminal uses -x so --session is not parsed as a terminal option (#874).
-        let xlog = "$tmp/xfce.txt"
-        let _ = (try std.sys.Fs.write("$bin/xfce4-terminal", std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' \"${d}*\" > '$xlog'\n"))).ok()
-        assert shell_exec_ok("/bin/chmod", ["0755", "$bin/xfce4-terminal"])
-        assert ocmt_run_sh(term_sh, "export PATH='$bin' HOME='$tmp/home' TERMINAL='xfce4-terminal'", "ses_abc123")
-        let _ = shell_exec_ok("/bin/sh", ["-c", "for i in 1 2 3 4 5 6 7 8 9 10; do [ -s '$xlog' ] && exit 0; sleep 0.05; done; exit 1"])
-        let xgot = (try std.sys.Fs.read_text(xlog)).ok() ?? ""
-        assert std.text.contains(xgot, "-x $bin/opencode --session ses_abc123")
+        // xfce4-terminal, mate-terminal, and terminator use -x; ptyxis uses -- (#874, #1056, #1057).
+        for (tname, flag) in [("xfce4-terminal", "-x"), ("mate-terminal", "-x"), ("terminator", "-x"), ("ptyxis", "--")] {
+            let xlog = "$tmp/$tname.txt"
+            let _ = (try std.sys.Fs.write("$bin/$tname", std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' \"${d}*\" > '$xlog'\n"))).ok()
+            assert shell_exec_ok("/bin/chmod", ["0755", "$bin/$tname"])
+            assert ocmt_run_sh(term_sh, "export PATH='$bin' HOME='$tmp/home' TERMINAL='$tname'", "ses_abc123")
+            let _ = shell_exec_ok("/bin/sh", ["-c", "for i in 1 2 3 4 5 6 7 8 9 10; do [ -s '$xlog' ] && exit 0; sleep 0.05; done; exit 1"])
+            let xgot = (try std.sys.Fs.read_text(xlog)).ok() ?? ""
+            assert std.text.contains(xgot, "$flag $bin/opencode --session ses_abc123")
+        }
     }
 }
 

@@ -250,20 +250,23 @@ static int win_is_candidate(HWND hwnd, DWORD self_pid, DWORD *out_pid) {
     cls[0] = 0;
     GetClassNameW(hwnd, cls, (int)(sizeof(cls) / sizeof(cls[0])));
     if (win_skip_class(cls)) return 0;
+    int is_iconic = IsIconic(hwnd) != 0;
     DWORD pid = 0u;
     if (_wcsicmp(cls, L"ApplicationFrameWindow") == 0) {
-        // Drop empty ApplicationFrameWindow ghosts without falling back to ApplicationFrameHost.exe.
+        // Drop empty non-minimized ApplicationFrameWindow ghosts, but keep minimized Store frames
+        // whose CoreWindow child Windows detaches while minimized (#1045).
         DWORD frame_pid = 0u;
+        DWORD core_pid = 0u;
         GetWindowThreadProcessId(hwnd, &frame_pid);
         HWND core = win_core_child(hwnd);
-        if (!core) return 0;
-        GetWindowThreadProcessId(core, &pid);
-        if (pid == 0u || pid == frame_pid) return 0;
+        if (core) GetWindowThreadProcessId(core, &core_pid);
+        pid = (DWORD)wm_resolve_app_frame_pid((uint32_t)frame_pid, (uint32_t)core_pid, is_iconic);
+        if (pid == 0u) return 0;
     } else {
         GetWindowThreadProcessId(hwnd, &pid);
     }
     if (pid == 0u || pid == self_pid) return 0;
-    if (!IsIconic(hwnd)) {
+    if (!is_iconic) {
         RECT r;
         if (GetWindowRect(hwnd, &r) &&
             (r.right - r.left < 48 || r.bottom - r.top < 36)) return 0;
@@ -391,6 +394,9 @@ static void win_lookup_app(DWORD pid, WinEntry *e) {
     win_trim(e->exe);
     win_trim(e->bundle);
     win_stem(e->exe, e->app, sizeof(e->app) / sizeof(e->app[0]));
+    if (_wcsicmp(e->app, L"ApplicationFrameHost") == 0 && e->title[0]) {
+        win_wcopy(e->app, sizeof(e->app) / sizeof(e->app[0]), e->title);
+    }
     if (e->bundle[0]) {
         wchar_t friendly[128] = {0};
         if (win_packaged_display_name(e->exe, friendly, sizeof(friendly) / sizeof(friendly[0]))) {
@@ -633,10 +639,25 @@ typedef struct {
     HWND  found;
 } WinFindCtx;
 
+// True when `hwnd` is an ApplicationFrameWindow whose host frame process matches `pid` (the shared
+// ApplicationFrameHost.exe PID reported for minimized Store apps whose CoreWindow is detached).
+static int win_is_app_frame_owned_by(HWND hwnd, DWORD pid) {
+    if (!hwnd || pid == 0u || !IsWindow(hwnd)) return 0;
+    wchar_t cls[64];
+    cls[0] = 0;
+    GetClassNameW(hwnd, cls, (int)(sizeof(cls) / sizeof(cls[0])));
+    if (_wcsicmp(cls, L"ApplicationFrameWindow") != 0) return 0;
+    DWORD frame_pid = 0u;
+    GetWindowThreadProcessId(hwnd, &frame_pid);
+    return frame_pid == pid;
+}
+
 static BOOL CALLBACK win_find_cb(HWND hwnd, LPARAM lp) {
     WinFindCtx *f = (WinFindCtx *)lp;
     if (!IsWindowVisible(hwnd)) return TRUE;
     if (win_effective_pid(hwnd) != f->pid) return TRUE;
+    // Never redirect a stale minimized Store frame to an unrelated Store app sharing the host PID.
+    if (win_is_app_frame_owned_by(hwnd, f->pid)) return TRUE;
     f->found = hwnd;
     return FALSE;
 }
@@ -647,6 +668,10 @@ static HWND win_find_window_for_op(DWORD pid, uint64_t wid, uint64_t op) {
     HWND hwnd = (HWND)(uintptr_t)wid;
     int alive = (hwnd && IsWindow(hwnd)) ? 1 : 0;
     DWORD live_pid = alive ? win_effective_pid(hwnd) : 0u;
+    if (alive && live_pid != pid && win_is_app_frame_owned_by(hwnd, pid)) {
+        // The minimized Store frame was restored since the snapshot and reattached its CoreWindow.
+        live_pid = pid;
+    }
     uint64_t exact = wm_resolve_action_target(op, wid, (uint32_t)pid, alive, (uint32_t)live_pid, 0u);
     if (exact != 0u) return (HWND)(uintptr_t)exact;
     if (!wm_action_allows_pid_fallback(op)) return NULL;
@@ -665,7 +690,15 @@ static int win_is_quit_target(HWND hwnd, DWORD pid) {
     wchar_t cls[64];
     cls[0] = 0;
     GetClassNameW(hwnd, cls, (int)(sizeof(cls) / sizeof(cls[0])));
-    return !win_skip_class(cls);
+    if (win_skip_class(cls)) return 0;
+    // Never broadcast Quit across minimized Store frames sharing ApplicationFrameHost.exe's PID;
+    // win_action_run closes only the selected frame.
+    if (_wcsicmp(cls, L"ApplicationFrameWindow") == 0) {
+        DWORD frame_pid = 0u;
+        GetWindowThreadProcessId(hwnd, &frame_pid);
+        if (frame_pid == pid) return 0;
+    }
+    return 1;
 }
 
 typedef struct {
@@ -714,6 +747,15 @@ static void win_wait_pid_gone(DWORD pid) {
 static void win_action_run(WinAction *a) {
     DWORD pid = (DWORD)a->pid;
     if (a->op == SWITCHBLADE_WIN_OP_QUIT) {
+        HWND target = (HWND)(uintptr_t)a->wid;
+        if (win_is_app_frame_owned_by(target, pid)) {
+            if (IsWindowVisible(target)) {
+                DWORD wait_pid = win_effective_pid(target);
+                if (PostMessageW(target, WM_CLOSE, 0u, 0)) win_wait_window_gone(target, wait_pid);
+            }
+            win_publish_snapshot(a->host);
+            return;
+        }
         WinQuitCtx q = { pid, 0 };
         EnumWindows(win_quit_cb, (LPARAM)&q);
         if (q.count > 0) win_wait_pid_gone(pid);

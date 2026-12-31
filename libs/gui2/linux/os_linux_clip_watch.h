@@ -9,6 +9,7 @@
 #include "os_linux_internal.h"
 #include <wayland-client.h>
 #include <xcb/xcb.h>
+#include <xcb/xcbext.h>
 
 // Minimal wire descriptors matching wayland-scanner output for ext-data-control-v1 and
 // wlr-data-control-unstable-v1 (v1). Keeping them inline avoids requiring wlr-protocols at build time.
@@ -292,6 +293,12 @@ static uint64_t os_lin_clip_wl_gen(void) {
     return w->gen;
 }
 
+#define OS_LIN_XFIXES_QUERY_VERSION          0u
+#define OS_LIN_XFIXES_SELECT_SELECTION_INPUT 2u
+#define OS_LIN_XFIXES_SEL_MASK               0x7u // SetSelectionOwner | WindowDestroy | ClientClose
+
+static xcb_extension_t g_os_lin_xfixes_ext = { "XFIXES", 0 };
+
 typedef struct {
     xcb_connection_t *conn;
     xcb_window_t      win;
@@ -300,6 +307,7 @@ typedef struct {
     xcb_atom_t        a_prop;
     xcb_window_t      last_owner;
     xcb_timestamp_t   last_ts;
+    uint8_t           xfixes_ev_base;
     uint64_t          gen;
     uint64_t          retry_after_ns;
     char              display_name[128];
@@ -316,8 +324,84 @@ static void os_lin_x11_watch_close(OsLinX11ClipWatch *w, uint64_t backoff_ns) {
     w->win = XCB_WINDOW_NONE;
     w->last_owner = XCB_WINDOW_NONE;
     w->last_ts = 0;
+    w->xfixes_ev_base = 0;
     w->gen = 0;
     w->retry_after_ns = backoff_ns ? (os_lin_mono_ns() + backoff_ns) : 0;
+}
+
+// Subscribe to XFIXES 2.0 SelectionNotify on CLIPBOARD via <xcb/xcbext.h> (matching os_linux_wm.c)
+// so only libxcb is required and the hidden panel sleeps with zero polling wakeups until a copy.
+static void os_lin_x11_xfixes_init(OsLinX11ClipWatch *w) {
+    w->xfixes_ev_base = 0;
+    const xcb_query_extension_reply_t *ext = xcb_get_extension_data(w->conn, &g_os_lin_xfixes_ext);
+    if (!ext || !ext->present || ext->first_event == 0) return;
+
+    struct { uint8_t major; uint8_t minor; uint16_t length; uint32_t want_maj; uint32_t want_min; } vreq;
+    memset(&vreq, 0, sizeof(vreq));
+    vreq.want_maj = 2u;
+    vreq.want_min = 0u;
+    struct iovec vp[4];
+    vp[2].iov_base = &vreq;
+    vp[2].iov_len = sizeof(vreq);
+    vp[3].iov_base = NULL;
+    vp[3].iov_len = 0;
+    xcb_protocol_request_t vpr = {
+        .count = 2, .ext = &g_os_lin_xfixes_ext, .opcode = OS_LIN_XFIXES_QUERY_VERSION, .isvoid = 0,
+    };
+    unsigned int vseq = xcb_send_request(w->conn, XCB_REQUEST_CHECKED, vp + 2, &vpr);
+    xcb_generic_error_t *verr = NULL;
+    uint8_t *vrep = (uint8_t *)xcb_wait_for_reply(w->conn, vseq, &verr);
+    free(verr);
+    if (!vrep) return;
+    uint32_t maj = 0;
+    memcpy(&maj, vrep + 8, sizeof(maj));
+    free(vrep);
+    if (maj < 2u) return;
+
+    struct {
+        uint8_t major; uint8_t minor; uint16_t length;
+        uint32_t window; uint32_t selection; uint32_t mask;
+    } sreq;
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.window = w->win;
+    sreq.selection = w->a_clipboard;
+    sreq.mask = OS_LIN_XFIXES_SEL_MASK;
+    struct iovec sp[4];
+    sp[2].iov_base = &sreq;
+    sp[2].iov_len = sizeof(sreq);
+    sp[3].iov_base = NULL;
+    sp[3].iov_len = 0;
+    xcb_protocol_request_t spr = {
+        .count = 2, .ext = &g_os_lin_xfixes_ext, .opcode = OS_LIN_XFIXES_SELECT_SELECTION_INPUT, .isvoid = 1,
+    };
+    xcb_void_cookie_t ck = { .sequence = xcb_send_request(w->conn, XCB_REQUEST_CHECKED, sp + 2, &spr) };
+    xcb_generic_error_t *serr = xcb_request_check(w->conn, ck);
+    if (serr) { free(serr); return; }
+    w->xfixes_ev_base = ext->first_event;
+}
+
+static bool os_lin_x11_handle_xfixes_ev(OsLinX11ClipWatch *w, const xcb_generic_event_t *ev) {
+    if (!w || !ev || w->xfixes_ev_base == 0) return false;
+    if ((ev->response_type & 0x7Fu) != w->xfixes_ev_base) return false;
+    const uint8_t *raw = (const uint8_t *)ev;
+    uint32_t owner = 0, sel = 0, sel_ts = 0;
+    memcpy(&owner, raw + 8, sizeof(owner));
+    memcpy(&sel, raw + 12, sizeof(sel));
+    memcpy(&sel_ts, raw + 20, sizeof(sel_ts));
+    if (sel != w->a_clipboard) return false;
+    w->last_owner = (xcb_window_t)owner;
+    w->last_ts = (xcb_timestamp_t)sel_ts;
+    w->gen = ++g_clip_watch_seq;
+    return true;
+}
+
+static void os_lin_x11_drain_events(OsLinX11ClipWatch *w) {
+    if (!w || !w->conn) return;
+    xcb_generic_event_t *ev;
+    while ((ev = xcb_poll_for_event(w->conn)) != NULL) {
+        (void)os_lin_x11_handle_xfixes_ev(w, ev);
+        free(ev);
+    }
 }
 
 static xcb_timestamp_t os_lin_x11_query_ts(OsLinX11ClipWatch *w) {
@@ -348,6 +432,7 @@ static xcb_timestamp_t os_lin_x11_query_ts(OsLinX11ClipWatch *w) {
                 free(pr);
                 return ts;
             }
+            (void)os_lin_x11_handle_xfixes_ev(w, ev);
             free(ev);
             continue;
         }
@@ -391,8 +476,10 @@ static uint64_t os_lin_clip_x11_gen(bool *out_exact) {
         w->win = xcb_generate_id(w->conn);
         xcb_create_window(w->conn, 0, w->win, scr->root, 0, 0, 1, 1, 0,
                           XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT, 0, NULL);
+        os_lin_x11_xfixes_init(w);
         xcb_flush(w->conn);
     }
+    os_lin_x11_drain_events(w);
     xcb_get_selection_owner_reply_t *rep = xcb_get_selection_owner_reply(
         w->conn, xcb_get_selection_owner(w->conn, w->a_clipboard), NULL);
     if (!rep) {
@@ -500,3 +587,161 @@ static inline void os_lin_clip_gate_done(OsLinClipGenGate *g, uint64_t gen, bool
     if (text) g->text_done_gen = gen;
     if (img) g->img_done_gen = gen;
 }
+
+// Hidden-panel clipboard wakeup: multiplexed onto blood_ui_poll on the main thread so Wayland
+// (ext/zwlr data-control) and X11 (XFIXES 2.0 SelectionNotify) wake immediately on a copy with
+// zero idle polling and never spawn wl-paste on compositors without data-control (e.g. GNOME).
+// X11 servers lacking XFIXES fall back to a 500 ms owner/TIMESTAMP check (matching macOS).
+#define OS_LIN_CLIP_WATCH_FALLBACK_NS 500000000uLL
+#define OS_LIN_CLIP_WATCH_BE_RETRY_NS 5000000000uLL
+
+static bool     g_clip_watch_enabled      = false;
+static int      g_clip_watch_be           = 0; // 0 = none, 1 = wl, 2 = x11
+static uint64_t g_clip_watch_be_retry_ns  = 0;
+static uint64_t g_clip_watch_notified_gen = 0;
+static uint64_t g_clip_watch_next_ns      = 0;
+
+static int os_lin_clip_watch_pick_be(bool force) {
+    if (!force && g_clip_watch_be != 0) return g_clip_watch_be;
+    uint64_t now = os_lin_mono_ns();
+    if (!force && now < g_clip_watch_be_retry_ns) return 0;
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *x11 = getenv("DISPLAY");
+    if (wl && wl[0] && os_lin_has_cmd("wl-paste")) g_clip_watch_be = 1;
+    else if (x11 && x11[0] && os_lin_has_cmd("xclip")) g_clip_watch_be = 2;
+    else {
+        g_clip_watch_be = 0;
+        g_clip_watch_be_retry_ns = now + OS_LIN_CLIP_WATCH_BE_RETRY_NS;
+    }
+    return g_clip_watch_be;
+}
+
+static bool os_lin_clip_watch_pending(const OsLinClipGenGate *gate, uint64_t gen) {
+    if (gen == 0 || gate->last_gen == 0 || gen == gate->last_gen) return false;
+    return gen != g_clip_watch_notified_gen;
+}
+
+static bool os_lin_clip_watch_consume(const OsLinClipGenGate *gate, uint64_t gen) {
+    if (gen == 0 || gen == gate->last_gen) {
+        g_clip_watch_notified_gen = 0;
+        return false;
+    }
+    if (gate->last_gen == 0 || gen == g_clip_watch_notified_gen) return false;
+    g_clip_watch_notified_gen = gen;
+    return true;
+}
+
+static uint64_t os_lin_clip_watch_set(uint64_t host, bool enabled) {
+    g_clip_watch_notified_gen = 0;
+    g_clip_watch_next_ns = 0;
+    if (host == 0uLL || gui2_linux_shell_is_headless(host)) {
+        g_clip_watch_enabled = false;
+        g_clip_watch_be = 0;
+        return 0;
+    }
+    g_clip_watch_enabled = enabled;
+    g_clip_watch_be = 0;
+    g_clip_watch_be_retry_ns = 0;
+    if (enabled) (void)os_lin_clip_watch_pick_be(true);
+    return 1;
+}
+
+static int os_lin_clip_watch_prepare_for(const OsLinClipGenGate *gate, int *io_timeout_ms) {
+    if (!g_clip_watch_enabled) return -1;
+    int be = os_lin_clip_watch_pick_be(false);
+    if (be == 0) return -1;
+#ifdef SB_CLIP_WATCH_TEST_HOOK
+    bool exact = false;
+    uint64_t gen = os_lin_clip_selection_gen(be == 1, be == 2, &exact);
+    if (gen == 0 && be == 1 && os_lin_clip_wl_lacks_data_control() &&
+        !os_lin_clip_wl_paste_poll_forced()) {
+        return -1;
+    }
+    if (os_lin_clip_watch_pending(gate, gen) && io_timeout_ms) *io_timeout_ms = 0;
+    return -1;
+#else
+    if (be == 1) {
+        if (g_wl_clip_watch.dpy && g_wl_clip_watch.finished) {
+            os_lin_wl_watch_close(&g_wl_clip_watch, 5000000000uLL);
+            return -1;
+        }
+        if (!g_wl_clip_watch.dpy) (void)os_lin_clip_wl_gen();
+        if (!g_wl_clip_watch.dpy) return -1;
+        if (wl_display_dispatch_pending(g_wl_clip_watch.dpy) < 0) {
+            os_lin_wl_watch_close(&g_wl_clip_watch, 5000000000uLL);
+            return -1;
+        }
+        (void)wl_display_flush(g_wl_clip_watch.dpy);
+        if (os_lin_clip_watch_pending(gate, g_wl_clip_watch.gen) && io_timeout_ms) *io_timeout_ms = 0;
+        return wl_display_get_fd(g_wl_clip_watch.dpy);
+    }
+    if (!g_x11_clip_watch.conn) (void)os_lin_clip_x11_gen(NULL);
+    if (!g_x11_clip_watch.conn) return -1;
+    if (g_x11_clip_watch.xfixes_ev_base != 0) {
+        os_lin_x11_drain_events(&g_x11_clip_watch);
+        if (xcb_connection_has_error(g_x11_clip_watch.conn)) {
+            os_lin_x11_watch_close(&g_x11_clip_watch, 5000000000uLL);
+            return -1;
+        }
+        if (os_lin_clip_watch_pending(gate, g_x11_clip_watch.gen) && io_timeout_ms) *io_timeout_ms = 0;
+        return xcb_get_file_descriptor(g_x11_clip_watch.conn);
+    }
+    if (io_timeout_ms) {
+        uint64_t now = os_lin_mono_ns();
+        if (g_clip_watch_next_ns == 0) g_clip_watch_next_ns = now + OS_LIN_CLIP_WATCH_FALLBACK_NS;
+        int rem = (g_clip_watch_next_ns > now)
+            ? (int)((g_clip_watch_next_ns - now + 999999uLL) / 1000000uLL)
+            : 0;
+        if (rem < *io_timeout_ms) *io_timeout_ms = rem;
+    }
+    return -1;
+#endif
+}
+
+static bool os_lin_clip_watch_finish_for(const OsLinClipGenGate *gate, short revents) {
+    if (!g_clip_watch_enabled) return false;
+    int be = os_lin_clip_watch_pick_be(false);
+    if (be == 0) return false;
+#ifdef SB_CLIP_WATCH_TEST_HOOK
+    (void)revents;
+    bool exact = false;
+    uint64_t gen = os_lin_clip_selection_gen(be == 1, be == 2, &exact);
+    return os_lin_clip_watch_consume(gate, gen);
+#else
+    if (be == 1) {
+        if (!g_wl_clip_watch.dpy) return false;
+        if (revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) (void)os_lin_clip_wl_gen();
+        return os_lin_clip_watch_consume(gate, g_wl_clip_watch.gen);
+    }
+    if (!g_x11_clip_watch.conn) return false;
+    if (g_x11_clip_watch.xfixes_ev_base != 0) {
+        if (revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            os_lin_x11_watch_close(&g_x11_clip_watch, 5000000000uLL);
+            return false;
+        }
+        if (revents & POLLIN) os_lin_x11_drain_events(&g_x11_clip_watch);
+        if (xcb_connection_has_error(g_x11_clip_watch.conn)) {
+            os_lin_x11_watch_close(&g_x11_clip_watch, 5000000000uLL);
+            return false;
+        }
+        return os_lin_clip_watch_consume(gate, g_x11_clip_watch.gen);
+    }
+    uint64_t now = os_lin_mono_ns();
+    if (now < g_clip_watch_next_ns) return false;
+    g_clip_watch_next_ns = now + OS_LIN_CLIP_WATCH_FALLBACK_NS;
+    return os_lin_clip_watch_consume(gate, os_lin_clip_x11_gen(NULL));
+#endif
+}
+
+#ifdef SB_CLIP_WATCH_TEST_HOOK
+bool sb_test_xfixes_decode(uint8_t ev_base, uint32_t clip_atom, const uint8_t raw[32],
+                           uint32_t *out_owner, uint32_t *out_ts) {
+    OsLinX11ClipWatch w = { 0 };
+    w.xfixes_ev_base = ev_base;
+    w.a_clipboard = clip_atom;
+    bool ok = os_lin_x11_handle_xfixes_ev(&w, (const xcb_generic_event_t *)raw);
+    if (out_owner) *out_owner = w.last_owner;
+    if (out_ts) *out_ts = w.last_ts;
+    return ok && w.gen != 0;
+}
+#endif

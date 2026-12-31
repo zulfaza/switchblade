@@ -11,10 +11,14 @@ priv const SCRIPT_OUT_LINE_H: f32 = 18.0
 priv const SCRIPT_OUT_FONT_SIZE: f32 = TYPE_UI
 /// Monospaced face slot (see `src/ui/design.blood`).
 priv const SCRIPT_OUT_WEIGHT_MONO: u8 = 4
-/// Wrap width in Unicode scalars for 12 pt monospaced text inside the 750 pt panel.
+/// Wrap width cap in Unicode scalars for 12 pt monospaced text inside the 750 pt panel.
 priv const SCRIPT_OUT_MAX_COLS: u64 = 92
-/// Hard cap on wrapped display lines so a 32 KiB stream of newlines stays fast to scroll.
-priv const SCRIPT_OUT_MAX_LINES: u64 = 4096
+/// Lines at or below this byte length always fit inside `script_output_inner_w()` (702 pt) at 12 pt,
+/// skipping per-line `TextMeasure` calls on outputs with thousands of short lines.
+priv const SCRIPT_OUT_FAST_FIT_BYTES: u64 = 40
+/// Hard cap on wrapped display lines; matches `SCRIPT_OUTPUT_MAX_BYTES` so every line of a 32 KiB
+/// capture (such as `seq 1 5000`) stays reachable while still bounding direct callers.
+priv const SCRIPT_OUT_MAX_LINES: u64 = SCRIPT_OUTPUT_MAX_BYTES
 
 /// Transient overlay state holding the latest `fullOutput` Script Command result.
 pub struct ScriptOutputState {
@@ -25,6 +29,7 @@ pub struct ScriptOutputState {
     pub lines: Vec<str> = []
     pub exit_code: u32 = 0
     pub truncated: bool = false
+    pub lines_truncated: bool = false
     pub scroll_y: f32 = 0.0
 }
 
@@ -63,6 +68,77 @@ priv fn app_script_output_close(mut st: LauncherState) {
     st.dirty = true
 }
 
+@budget(max_heap_allocs: 0)
+priv fn script_output_inner_w() -> f32 {
+    PANEL_W - SCRIPT_OUT_PAD_X * 2.0 - 10.0
+}
+
+/// Wrap one normalized, newline-free line into `out` (up to `max_lines`), fitting each row within
+/// both `max_cols` Unicode scalars and `max_w` measured points so wide CJK and emoji glyphs wrap
+/// instead of being ellipsized at draw time. Returns true when remaining text hit `max_lines`.
+priv fn script_output_wrap_into(mut out: Vec<str>, line: str, max_lines: u64, max_cols: u64, max_w: f32) -> bool needs { TextMeasure } {
+    if line.len() == 0 {
+        if out.len() >= max_lines { return true }
+        out.push("")
+        return false
+    }
+    let weight = SCRIPT_OUT_WEIGHT_MONO.to_u64()
+    let allow_fast = max_w >= script_output_inner_w()
+    loop (start: u64 = 0) {
+        if start >= line.len() { break false }
+        if out.len() >= max_lines { break true }
+        let rem = line.len() - start
+        if allow_fast && rem <= SCRIPT_OUT_FAST_FIT_BYTES && rem <= max_cols {
+            out.push(line[start..line.len()].clone())
+            break false
+        }
+        let cand = clip_advance_chars(line, start, max_cols)
+        let seg = line[start..cand]
+        let cut: u64 = if view_text_w(seg, SCRIPT_OUT_FONT_SIZE, weight) <= max_w {
+            cand
+        } else {
+            let fit = view_fit_prefix_end(seg, seg.len(), max_w, SCRIPT_OUT_FONT_SIZE, weight)
+            if fit == 0 { ti_next_char(line, start) } else { start + fit }
+        }
+        if cut >= line.len() {
+            out.push(line[start..line.len()].clone())
+            break false
+        }
+        if clip_last_space(line, start, cut) is .Some(sp) {
+            out.push(std.text.trim_end(line[start..sp]))
+            continue(clip_skip_spaces(line, sp))
+        } else {
+            out.push(line[start..cut].clone())
+            continue(cut)
+        }
+    }
+}
+
+/// Split and wrap `text` for the script output view, returning `(lines, lines_truncated)`.
+/// Drops carriage returns, expands tabs to two spaces, and ignores one trailing newline.
+priv fn script_output_wrap_lines(text: str, max_lines: u64, max_cols: u64, max_w: f32) -> (Vec<str>, bool) needs { TextMeasure } {
+    let out: Vec<str> = []
+    if text.len() == 0 { return (out, false) }
+    if max_lines == 0 { return (out, true) }
+    let cols = std.num.max(max_cols, 1)
+    let end = if text.byte(text.len() - 1) == '\n' { text.len() - 1 } else { text.len() }
+    let pos: u64 = 0
+    loop {
+        if out.len() >= max_lines { return (out, true) }
+        let seg_end = match find_byte_at(text, '\n', pos) {
+            .Some(i) => if i < end { i } else { end }
+            .None => end
+        }
+        let line = clip_normalize_line(text[pos..seg_end])
+        if script_output_wrap_into(mut out, line, max_lines, cols, max_w) {
+            return (out, true)
+        }
+        if seg_end >= end { break () }
+        pos = seg_end + 1
+    }
+    (out, false)
+}
+
 /// Open the scrollable output view for a finished `fullOutput` Script Command, summoning the panel
 /// if it was hidden. Never writes to the clipboard.
 priv fn app_script_output_open(
@@ -78,7 +154,7 @@ priv fn app_script_output_open(
 ) needs { AppServices, std.sys.Clock } {
     if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
     ActionsMenuState.close(mut st.overlay.actions)
-    let lines = clip_preview_lines(text, SCRIPT_OUT_MAX_LINES, SCRIPT_OUT_MAX_COLS)
+    let (lines, lines_truncated) = script_output_wrap_lines(text, SCRIPT_OUT_MAX_LINES, SCRIPT_OUT_MAX_COLS, script_output_inner_w())
     st.overlay.script_out = ScriptOutputState {
         open: true,
         title: title.clone(),
@@ -87,6 +163,7 @@ priv fn app_script_output_open(
         lines,
         exit_code,
         truncated,
+        lines_truncated,
         scroll_y: 0.0,
     }
     if st.overlay.toast.starts_with("Running ") {
@@ -120,7 +197,8 @@ priv fn app_script_output_scroll(mut st: LauncherState, dy: f32, now_ns: u64) ->
 priv fn app_script_output_copy(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Clipboard } {
     if st.overlay.script_out.text.len() == 0 { return () }
     let text = st.overlay.script_out.text.clone()
-    let msg = "Copied output (${std.text.char_count(text)} chars)"
+    let n = std.text.char_count(text)
+    let msg = if n == 1 { "Copied output (1 char)" } else { "Copied output ($n chars)" }
     app_copy_to_clipboard(mut st, host, text, msg, now_ns)
 }
 
@@ -179,7 +257,11 @@ priv fn script_output_status(so: ScriptOutputState) -> str {
     let n = so.lines.len()
     if n > 0 {
         if out.len() > 0 { out.push(" · ") }
-        out.push(if n == 1 { "1 line" } else { "$n lines" })
+        if so.lines_truncated {
+            out.push("First $n lines")
+        } else {
+            out.push(if n == 1 { "1 line" } else { "$n lines" })
+        }
     }
     if so.truncated {
         if out.len() > 0 { out.push(" · ") }
@@ -210,7 +292,7 @@ priv fn render_script_output_view(mut vs: LauncherViewState, st: LauncherState, 
         let sy = snap_half_pt(std.num.clamp(so.scroll_y, 0.0, max_s))
         let has_below = max_s > 0.0 && sy + 1.0 < max_s
         let body_clip = scroll_region_clip(SCRIPT_OUT_TOP, SCRIPT_OUT_BOT, sy, has_below, 0.0, PANEL_W)
-        let inner_w = PANEL_W - SCRIPT_OUT_PAD_X * 2.0 - 10.0
+        let inner_w = script_output_inner_w()
         let first: u64 = if sy > SCRIPT_OUT_PAD_Y { ((sy - SCRIPT_OUT_PAD_Y) / SCRIPT_OUT_LINE_H).to_u64() } else { 0 }
         let n = so.lines.len()
         for i: u64 in first..n {

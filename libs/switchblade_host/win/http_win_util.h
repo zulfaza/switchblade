@@ -2,6 +2,8 @@
 // spec/header/redirect parsing, and WIC raster-to-PNG transcoding.
 #pragma once
 
+#include "http_win_core.h"
+
 static bool http_ipv4_public(const uint8_t ip[4]) {
     uint32_t a = ip[0], b = ip[1], c = ip[2];
     if (a == 0u || a == 10u || a == 127u || a >= 224u) return false;
@@ -288,8 +290,16 @@ static bool http_resolve_redirect(const char *base, const char *loc, char *out, 
     if (loc[0] == '/') {
         return (size_t)snprintf(out, cap, "%.*s%s", (int)olen, base, loc) < cap;
     }
+    if (loc[0] == '#') {
+        const char *frag = path ? strchr(path, '#') : NULL;
+        size_t flen = frag ? (size_t)(frag - base) : strlen(base);
+        return (size_t)snprintf(out, cap, "%.*s%s", (int)flen, base, loc) < cap;
+    }
     const char *q = path ? strpbrk(path, "?#") : NULL;
     size_t plen = q ? (size_t)(q - base) : strlen(base);
+    if (loc[0] == '?') {
+        return (size_t)snprintf(out, cap, "%.*s%s", (int)plen, base, loc) < cap;
+    }
     while (plen > olen && base[plen - 1u] != '/') plen--;
     return (size_t)snprintf(out, cap, "%.*s%s%s", (int)plen, base, (plen == olen ? "/" : ""), loc) < cap;
 }
@@ -298,6 +308,29 @@ static bool http_is_sensitive_hdr(const char *name) {
     return _stricmp(name, "authorization") == 0 ||
            _stricmp(name, "proxy-authorization") == 0 ||
            _stricmp(name, "cookie") == 0;
+}
+
+static uint16_t http_wic_read_orientation(IWICBitmapFrameDecode *frame) {
+    static const wchar_t *const queries[] = {
+        L"/app1/ifd/{ushort=274}",
+        L"/ifd/{ushort=274}",
+        L"System.Photo.Orientation",
+    };
+    IWICMetadataQueryReader *reader = NULL;
+    uint16_t orient = 1u;
+    if (SUCCEEDED(IWICBitmapFrameDecode_GetMetadataQueryReader(frame, &reader)) && reader) {
+        for (size_t i = 0u; i < sizeof(queries) / sizeof(queries[0]); i++) {
+            PROPVARIANT var;
+            PropVariantInit(&var);
+            bool found = SUCCEEDED(IWICMetadataQueryReader_GetMetadataByName(reader, queries[i], &var)) &&
+                         var.vt == VT_UI2;
+            if (found) orient = var.uiVal;
+            PropVariantClear(&var);
+            if (found) break;
+        }
+        IWICMetadataQueryReader_Release(reader);
+    }
+    return (orient >= 1u && orient <= 8u) ? orient : 1u;
 }
 
 static bool http_wic_to_png(const uint8_t *data, size_t len, uint64_t max_w, uint64_t max_h,
@@ -326,18 +359,13 @@ static bool http_wic_to_png(const uint8_t *data, size_t len, uint64_t max_w, uin
     if (FAILED(IWICBitmapFrameDecode_GetSize(frame, &w, &h)) || w == 0u || h == 0u) goto out;
     if (w > SB_HTTP_IMG_MAX_DIM || h > SB_HTTP_IMG_MAX_DIM || (uint64_t)w * (uint64_t)h > SB_HTTP_IMG_MAX_PIXELS) goto out;
 
-    UINT tw = w, th = h;
-    if ((max_w > 0u && tw > max_w) || (max_h > 0u && th > max_h)) {
-        double sx = max_w > 0u ? (double)max_w / (double)w : 1.0;
-        double sy = max_h > 0u ? (double)max_h / (double)h : 1.0;
-        double s = sx < sy ? sx : sy;
-        tw = (UINT)(w * s + 0.5); if (tw == 0u) tw = 1u;
-        th = (UINT)(h * s + 0.5); if (th == 0u) th = 1u;
-    }
+    uint16_t orient = http_wic_read_orientation(frame);
+    uint32_t tw = 0u, th = 0u, ow = 0u, oh = 0u;
+    sb_http_oriented_dims((uint32_t)w, (uint32_t)h, orient, max_w, max_h, &tw, &th, &ow, &oh);
     IWICBitmapSource *src = (IWICBitmapSource *)frame;
-    if (tw != w || th != h) {
+    if (tw != (uint32_t)w || th != (uint32_t)h) {
         if (FAILED(IWICImagingFactory_CreateBitmapScaler(fac, &scaler))) goto out;
-        if (FAILED(IWICBitmapScaler_Initialize(scaler, src, tw, th, WICBitmapInterpolationModeFant))) goto out;
+        if (FAILED(IWICBitmapScaler_Initialize(scaler, src, (UINT)tw, (UINT)th, WICBitmapInterpolationModeFant))) goto out;
         src = (IWICBitmapSource *)scaler;
     }
     if (FAILED(IWICImagingFactory_CreateFormatConverter(fac, &conv))) goto out;
@@ -348,10 +376,31 @@ static bool http_wic_to_png(const uint8_t *data, size_t len, uint64_t max_w, uin
     if (FAILED(IWICBitmapEncoder_Initialize(enc, out_st, WICBitmapEncoderNoCache))) goto out;
     if (FAILED(IWICBitmapEncoder_CreateNewFrame(enc, &eframe, NULL))) goto out;
     if (FAILED(IWICBitmapFrameEncode_Initialize(eframe, NULL))) goto out;
-    if (FAILED(IWICBitmapFrameEncode_SetSize(eframe, tw, th))) goto out;
+    if (FAILED(IWICBitmapFrameEncode_SetSize(eframe, (UINT)ow, (UINT)oh))) goto out;
     WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
     if (FAILED(IWICBitmapFrameEncode_SetPixelFormat(eframe, &pf))) goto out;
-    if (FAILED(IWICBitmapFrameEncode_WriteSource(eframe, (IWICBitmapSource *)conv, NULL))) goto out;
+    if (orient == 1u) {
+        if (FAILED(IWICBitmapFrameEncode_WriteSource(eframe, (IWICBitmapSource *)conv, NULL))) goto out;
+    } else {
+        if (!IsEqualGUID(&pf, &GUID_WICPixelFormat32bppBGRA)) goto out;
+        size_t src_stride = (size_t)tw * 4u;
+        if (src_stride == 0u || (size_t)th > SIZE_MAX / src_stride) goto out;
+        size_t px_bytes = src_stride * (size_t)th;
+        if (px_bytes > (size_t)UINT32_MAX) goto out;
+        uint8_t *raw_px = (uint8_t *)malloc(px_bytes);
+        if (!raw_px) goto out;
+        HRESULT chr = IWICFormatConverter_CopyPixels(conv, NULL, (UINT)src_stride, (UINT)px_bytes, raw_px);
+        uint32_t rw = 0u, rh = 0u;
+        uint8_t *rot_px = SUCCEEDED(chr)
+            ? sb_http_apply_orientation_bgra(raw_px, tw, th, orient, &rw, &rh)
+            : NULL;
+        free(raw_px);
+        if (!rot_px || rw != ow || rh != oh) { free(rot_px); goto out; }
+        HRESULT whr = IWICBitmapFrameEncode_WritePixels(
+            eframe, (UINT)oh, (UINT)((size_t)ow * 4u), (UINT)px_bytes, rot_px);
+        free(rot_px);
+        if (FAILED(whr)) goto out;
+    }
     if (FAILED(IWICBitmapFrameEncode_Commit(eframe))) goto out;
     if (FAILED(IWICBitmapEncoder_Commit(enc))) goto out;
 

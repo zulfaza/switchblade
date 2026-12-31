@@ -63,6 +63,8 @@ pub struct ContactSearchKey {
 pub struct ContactsState {
     pub status: ContactsStatus = ContactsStatus.Loading
     pub limited: bool = false
+    /// True when the host stopped reading at its byte or file-count cap (`TRUNCATED\t1`).
+    pub truncated: bool = false
     pub items: Vec<ContactEntry> = []
     pub search_keys: Vec<ContactSearchKey> = []
     pub filtered: Vec<u64> = []
@@ -119,9 +121,19 @@ priv fn contact_row_subtitle(c: ContactEntry) -> str {
 
 /// "June 3, 1992" for a real year, "June 3" for a yearless birthday, empty without a date.
 priv fn contact_birthday_label(b: ContactBirthday) -> str {
+    contact_birthday_label_in(b, LocaleFormat {})
+}
+
+/// Format a birthday with `fmt.date_order` ("June 3, 1992", "3 June 1992", "1992 June 3"),
+/// omitting the year when `b.year <= 0` ("June 3" or "3 June"). Empty without a date.
+priv fn contact_birthday_label_in(b: ContactBirthday, fmt: LocaleFormat) -> str {
     if !b.has_date() { return "" }
+    if b.year > 0 { return locale_month_day_year(b.year, b.month, b.day, fmt) }
     let mo = month_long_name(b.month)
-    if b.year > 0 { "${mo} ${b.day}, ${b.year}" } else { "${mo} ${b.day}" }
+    match fmt.date_order {
+        DateOrder.Dmy => "${b.day} ${mo}"
+        DateOrder.Mdy | DateOrder.Ymd => "${mo} ${b.day}"
+    }
 }
 
 /// Format a contact field label for display, title-casing all-lowercase ASCII labels
@@ -148,12 +160,13 @@ priv fn contact_field_label(raw: str, fallback: str) -> str {
 }
 
 /// Parse the Contacts host TSV feed (macOS CNContactStore):
-/// STATUS (ok/limited/prompt/denied/restricted/error/unsupported), C rows, then attached E/P/A rows.
+/// STATUS (ok/limited/prompt/denied/restricted/error/unsupported), optional TRUNCATED\t1, C rows, then attached E/P/A rows.
 /// The optional 12th C column carries a local card path; the 13th is an optional macOS thumbnail token.
 pub fn ContactsState.parse_tsv(mut cs: ContactsState, raw: str, now_s: i64) {
     let items: Vec<ContactEntry> = []
     let st = ContactsStatus.Error
     cs.limited = false
+    cs.truncated = false
     let cur = ContactEntry {}
     let have_cur = false
     for line in std.text.split(raw, "\n") {
@@ -170,6 +183,8 @@ pub fn ContactsState.parse_tsv(mut cs: ContactsState, raw: str, now_s: i64) {
                 _ => ContactsStatus.Error
             }
             if !(st is ContactsStatus.Ready) { break () }
+        } else if cols.len() >= 2 && cols[0] == "TRUNCATED" {
+            cs.truncated = cols[1] == "1"
         } else if cols.len() >= 11 && cols[0] == "C" {
             if have_cur { items.push(cur) }
             let year = std.num.parse_i64(cols[8]) ?? 0
@@ -202,42 +217,116 @@ pub fn ContactsState.parse_tsv(mut cs: ContactsState, raw: str, now_s: i64) {
     }
     if have_cur { items.push(cur) }
     cs.status = st
+    if !(st is ContactsStatus.Ready) { cs.truncated = false }
     cs.items = if st is ContactsStatus.Ready { items } else { [] }
     cs.search_keys = if st is ContactsStatus.Ready { contact_build_search_keys(cs.items) } else { [] }
     cs.filtered = []
     cs.fetched_s = now_s
 }
 
+priv const FULLWIDTH_HASH: u32 = 0xff03
 priv const FULLWIDTH_PLUS: u32 = 0xff0b
 priv const FULLWIDTH_COMMA: u32 = 0xff0c
 priv const FULLWIDTH_DIGIT_ZERO: u32 = 0xff10
 priv const FULLWIDTH_DIGIT_NINE: u32 = 0xff19
 priv const FULLWIDTH_SEMICOLON: u32 = 0xff1b
+priv const FULLWIDTH_UPPER_X: u32 = 0xff38
+priv const FULLWIDTH_LOWER_X: u32 = 0xff58
+
+priv fn contact_match_ascii_ci(raw: str, at: u64, lower: str) -> bool {
+    if at + lower.len() > raw.len() { return false }
+    for i: u64 in 0..lower.len() {
+        let b = raw.byte(at + i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 0x20 } else { b }
+        if lb != lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn contact_ext_has_digit_after(raw: str, from: u64) -> bool {
+    let i = from
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' || b == '\t' || b == '.' || b == ':' || b == '=' {
+            i = i + 1
+        } else {
+            break ()
+        }
+    }
+    if i >= raw.len() { return false }
+    if std.text.is_ascii_digit(raw.byte(i)) { return true }
+    // UTF-8 encoding of fullwidth digits U+FF10..U+FF19 is EF BC 90..99.
+    i + 2 < raw.len() && raw.byte(i) == 0xef && raw.byte(i + 1) == 0xbc
+        && raw.byte(i + 2) >= 0x90 && raw.byte(i + 2) <= 0x99
+}
+
+priv fn contact_starts_phone_ext(raw: str, at: u64) -> bool {
+    for kw in ["extension", "extn", "ext"] {
+        if contact_match_ascii_ci(raw, at, kw) {
+            let after = at + kw.len()
+            return after == raw.len() || !std.text.is_ascii_alpha(raw.byte(after))
+        }
+    }
+    for kw in ["ex", "x"] {
+        if contact_match_ascii_ci(raw, at, kw) {
+            return contact_ext_has_digit_after(raw, at + kw.len())
+        }
+    }
+    false
+}
+
+priv fn contact_is_rparen_at(raw: str, at: u64) -> bool {
+    if at >= raw.len() { return false }
+    if raw.byte(at) == ')' { return true }
+    // UTF-8 encoding of fullwidth right parenthesis U+FF09 is EF BC 89.
+    at + 2 < raw.len() && raw.byte(at) == 0xef && raw.byte(at + 1) == 0xbc && raw.byte(at + 2) == 0x89
+}
 
 /// Normalize a phone recipient to an optional leading '+' and ASCII digits, folding
-/// fullwidth digits and '+' and stopping at pause/wait separators (',' or ';', ASCII or
-/// fullwidth) so post-dial extension digits are not appended. Requires at least one digit.
+/// fullwidth digits and '+', dropping a single parenthesized domestic trunk `(0)` after
+/// a 1-to-3-digit country code, and stopping at pause/wait separators (',' or ';'), '#'
+/// (ASCII or fullwidth), or written extension markers (such as `x42`, `ext. 42`, or `#42`)
+/// so post-dial extension digits are not appended. Requires at least one digit.
 priv fn contact_normalize_phone(raw: str) -> str {
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let emitted: u64 = 0
-    let saw_digit = false
+    let digit_count: u64 = 0
+    let has_plus = false
+    let dropped_trunk_zero = false
+    let byte_pos: u64 = 0
+    let prev_alpha = false
+    let prev_lparen = false
     for ch: u32 in raw.chars() {
-        if ch == ';' || ch == ',' || ch == FULLWIDTH_SEMICOLON || ch == FULLWIDTH_COMMA {
+        let ch_len: u64 = if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+        if ch == ';' || ch == ',' || ch == '#'
+            || ch == FULLWIDTH_SEMICOLON || ch == FULLWIDTH_COMMA || ch == FULLWIDTH_HASH {
             break ()
-        } else if ch >= '0' && ch <= '9' {
-            out.push_byte(ch.to_u8())
-            emitted = emitted + 1
-            saw_digit = true
-        } else if ch >= FULLWIDTH_DIGIT_ZERO && ch <= FULLWIDTH_DIGIT_NINE {
-            out.push_byte('0' + (ch - FULLWIDTH_DIGIT_ZERO).to_u8())
-            emitted = emitted + 1
-            saw_digit = true
+        } else if !prev_alpha && (ch == 'x' || ch == 'X' || ch == 'e' || ch == 'E')
+            && contact_starts_phone_ext(raw, byte_pos) {
+            break ()
+        } else if !prev_alpha && (ch == FULLWIDTH_LOWER_X || ch == FULLWIDTH_UPPER_X)
+            && contact_ext_has_digit_after(raw, byte_pos + ch_len) {
+            break ()
+        } else if (ch >= '0' && ch <= '9') || (ch >= FULLWIDTH_DIGIT_ZERO && ch <= FULLWIDTH_DIGIT_NINE) {
+            let d: u8 = if ch <= '9' { ch.to_u8() } else { '0' + (ch - FULLWIDTH_DIGIT_ZERO).to_u8() }
+            if d == '0' && has_plus && !dropped_trunk_zero && digit_count >= 1 && digit_count <= 3
+                && prev_lparen && contact_is_rparen_at(raw, byte_pos + ch_len) {
+                dropped_trunk_zero = true
+            } else {
+                out.push_byte(d)
+                emitted = emitted + 1
+                digit_count = digit_count + 1
+            }
         } else if (ch == '+' || ch == FULLWIDTH_PLUS) && emitted == 0 {
             out.push_byte('+')
             emitted = emitted + 1
+            has_plus = true
         }
+        prev_alpha = ch < 0x80 && std.text.is_ascii_alpha(ch.to_u8())
+        prev_lparen = ch == '(' || ch == FULLWIDTH_LPAREN
+        byte_pos = byte_pos + ch_len
     }
-    if !saw_digit { return "" }
+    if digit_count == 0 { return "" }
     bytes_into_str(out)
 }
 
@@ -298,20 +387,20 @@ priv fn contact_word_start(hay: str, term: str) -> bool {
 
 priv fn contact_search_key(c: ContactEntry) -> ContactSearchKey {
     let emails_low: Vec<str> = []
-    for em in c.emails { emails_low.push(std.text.lower(em.value)) }
+    for em in c.emails { emails_low.push(idx_lower(em.value)) }
     let phones_low: Vec<str> = []
     let phones_digits: Vec<str> = []
     for ph in c.phones {
-        phones_low.push(std.text.lower(ph.value))
+        phones_low.push(idx_lower(ph.value))
         phones_digits.push(contact_normalize_phone(ph.value))
     }
     ContactSearchKey {
-        name_low: std.text.lower(contact_display_name(c)),
-        given_low: std.text.lower(c.given),
-        family_low: std.text.lower(c.family),
-        nickname_low: std.text.lower(c.nickname),
-        org_low: std.text.lower(c.organization),
-        job_low: std.text.lower(c.job_title),
+        name_low: idx_lower(contact_display_name(c)),
+        given_low: idx_lower(c.given),
+        family_low: idx_lower(c.family),
+        nickname_low: idx_lower(c.nickname),
+        org_low: idx_lower(c.organization),
+        job_low: idx_lower(c.job_title),
         emails_low,
         phones_low,
         phones_digits,

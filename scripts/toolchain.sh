@@ -1,14 +1,14 @@
 # Keep the compiler beside the sealed standard library from the same release.
-BLOOD_TAG="0.0.27"
-BLOOD_COMMIT="635fdfc3b31d20361847ba01d5da6d3fd8193937"
-BLOOD_MACOS_TAR_SHA256="cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a"
-BLOOD_LINUX_TAR_SHA256="cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a"
-BLOOD_LINUX_ARM64_TAR_SHA256="ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8"
-BLOOD_WINDOWS_ZIP_SHA256="38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051"
-BLOOD_MACOS_SHA256="46658db85fb6f459f9c483be2286b0ebd7692dee026e1f2144df73248adda9cc"
-BLOOD_LINUX_SHA256="56875836675404255cedcf0958773d954955e3f8b75611410aecd569285cbf6f"
-BLOOD_LINUX_ARM64_SHA256="2a465369aabbd08b85da8160332bdd8f6538a363c000b06d34d0f74253cd8920"
-BLOOD_WINDOWS_SHA256="161fd80cb00db60b481deeab6209e09143ab60dff1ece01ba8898e1ee0c79fa1"
+BLOOD_TAG="0.0.28"
+BLOOD_COMMIT="c3b7430d145ebedb7248e0b92a86780d14c8c211"
+BLOOD_MACOS_TAR_SHA256="67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+BLOOD_LINUX_TAR_SHA256="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+BLOOD_LINUX_ARM64_TAR_SHA256="657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
+BLOOD_WINDOWS_ZIP_SHA256="096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
+BLOOD_MACOS_SHA256="b08e3888f5d24aa9f7974c3585361fc6866b51a3793bbb1fc89dbab342969eef"
+BLOOD_LINUX_SHA256="988ce52183d0709b86602a9cc49d8a83282b25a636c196c384806868568cba10"
+BLOOD_LINUX_ARM64_SHA256="352096ddb14ad462c8464e39ce1c2222098fda6a1f8b16ab679fafea10199853"
+BLOOD_WINDOWS_SHA256="e2a1d678905cff4d0b4b49f8431a51142958643cea372db82a0faef96617b911"
 
 _sb_has_std_store() {
   local bdir store
@@ -91,4 +91,24 @@ ensure_std_store() {
     return 1
   fi
   export BLOOD_STD_STORE="$store"
+}
+
+# Blood 0.0.28 invokes bare `tar` to inspect and unpack .zip FFI archives on
+# Windows, expecting System32's bsdtar. Under Git Bash, /usr/bin/tar (GNU tar)
+# comes first on PATH and rejects .zip files. Prepend System32 only for the
+# compiler invocation so caller shell scripts keep GNU find and sort.
+run_blood() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      local sys32="/c/Windows/System32"
+      if [ -n "${SYSTEMROOT:-}" ] && command -v cygpath >/dev/null 2>&1; then
+        sys32="$(cygpath -u "$SYSTEMROOT")/System32"
+      fi
+      if [ -f "$sys32/tar.exe" ]; then
+        PATH="$sys32:$PATH" "$BLOOD" "$@"
+        return
+      fi
+      ;;
+  esac
+  "$BLOOD" "$@"
 }

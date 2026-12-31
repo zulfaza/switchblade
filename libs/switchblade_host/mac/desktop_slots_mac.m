@@ -84,6 +84,13 @@ uint64_t switchblade_mac_camera_stop(uint64_t host) {
     return 1uLL;
 }
 
+uint64_t switchblade_mac_set_panel_resizable(uint64_t host, uint64_t enabled) {
+    SwitchbladeDesktop *d = desktop_for(host);
+    if (!d) return 0;
+    if (enabled != 0uLL) d->h_pt = 460u;
+    return blood_mac_set_panel_resizable(host, enabled, d->w_pt, 460u);
+}
+
 uint64_t switchblade_mac_camera_switch(uint64_t host) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || !d->camera_ctrl) return 0;

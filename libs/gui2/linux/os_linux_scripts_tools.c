@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
 #include "os_linux_audio.h"
+#include "ctl_framing.h"
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -283,7 +284,7 @@ static SocrCapStatus socr_run_tool(SocrTool t, const char *png_path, char *err, 
     return SOCR_ERR;
 }
 
-static SocrCapStatus socr_capture_region(const char *png_path, char *err, size_t err_sz) {
+static SocrCapStatus socr_capture_region_for(const char *png_path, const char *label, char *err, size_t err_sz) {
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *st = getenv("XDG_SESSION_TYPE");
     const char *x11 = getenv("DISPLAY");
@@ -291,7 +292,7 @@ static SocrCapStatus socr_capture_region(const char *png_path, char *err, size_t
     bool is_wl = (wl && wl[0]) || (st && strcmp(st, "wayland") == 0);
     bool is_x11 = !is_wl && x11 && x11[0];
     if (!is_wl && !is_x11) {
-        snprintf(err, err_sz, "Screen OCR needs an active Wayland or X11 display");
+        snprintf(err, err_sz, "%s needs an active Wayland or X11 display", label[0] == 's' ? "Screen capture" : label);
         return SOCR_ERR;
     }
     bool is_kde = de && strcasestr(de, "KDE") != NULL;
@@ -314,13 +315,15 @@ static SocrCapStatus socr_capture_region(const char *png_path, char *err, size_t
         if (rc != SOCR_ERR) return rc;
     }
     if (!tried) {
-        if (is_x11) snprintf(err, err_sz, "Install maim, scrot, or flameshot for Screen OCR");
-        else if (is_kde) snprintf(err, err_sz, "Install spectacle or flameshot for Screen OCR");
-        else if (is_gnome) snprintf(err, err_sz, "Install gnome-screenshot or flameshot for Screen OCR");
-        else snprintf(err, err_sz, "Install grim and slurp (or spectacle/gnome-screenshot) for Screen OCR");
+        if (is_x11) snprintf(err, err_sz, "Install maim, scrot, or flameshot for %s", label);
+        else if (is_kde) snprintf(err, err_sz, "Install spectacle or flameshot for %s", label);
+        else if (is_gnome) snprintf(err, err_sz, "Install gnome-screenshot or flameshot for %s", label);
+        else snprintf(err, err_sz, "Install grim and slurp (or spectacle/gnome-screenshot) for %s", label);
     }
     return SOCR_ERR;
 }
+
+#include "os_linux_ocr.h"
 
 static void *screen_ocr_thread(void *arg) {
     uint64_t host = (uint64_t)(uintptr_t)arg;
@@ -344,7 +347,7 @@ static void *screen_ocr_thread(void *arg) {
     snprintf(png_path, sizeof(png_path), "%s/crop.png", tmp_dir);
 
     char err[256] = { 0 };
-    SocrCapStatus cap_rc = socr_capture_region(png_path, err, sizeof(err));
+    SocrCapStatus cap_rc = socr_capture_region_for(png_path, "Screen OCR", err, sizeof(err));
     if (cap_rc != SOCR_OK) {
         unlink(png_path);
         rmdir(tmp_dir);
@@ -353,8 +356,11 @@ static void *screen_ocr_thread(void *arg) {
         return NULL;
     }
 
+    char lang_spec[OS_LIN_OCR_SPEC_CAP] = { 0 };
+    bool have_langs = os_lin_ocr_detect_langs(lang_spec, sizeof(lang_spec));
     char raw[30000] = { 0 };
-    char *tess_argv[] = { (char *)"tesseract", png_path, (char *)"stdout", NULL };
+    char *tess_argv[6] = { (char *)"tesseract", png_path, (char *)"stdout", NULL, NULL, NULL };
+    if (have_langs) { tess_argv[3] = (char *)"-l"; tess_argv[4] = lang_spec; }
     Gui2LinuxChildOpts tess_opts = { .timeout_ms = 10000, .merge_stderr = false, .drain_to_eof = true };
     int tess_code = 127;
     size_t n = gui2_linux_run_child(tess_argv, &tess_opts, raw, sizeof(raw), &tess_code);
@@ -389,6 +395,17 @@ uint64_t switchblade_mac_screen_ocr_read(uint64_t host, uint8_t *b, uint64_t c) 
     return (uint64_t)n;
 }
 
+#include "os_linux_capture.h"
+
+uint64_t switchblade_mac_screen_capture(uint64_t host, uint64_t mode, const uint8_t *dir, uint64_t dir_len) {
+    return scap_start(host, mode, dir, dir_len);
+}
+
+uint64_t switchblade_mac_screen_capture_read(uint64_t host, uint8_t *b, uint64_t c) {
+    (void)host;
+    return scap_read(b, c);
+}
+
 // ============================================================================
 // Local POSIX Unix Control Socket (ctl_start / take / reply / stop / call)
 // ============================================================================
@@ -402,8 +419,6 @@ static uint64_t        g_ctl_req_ids[16];
 static char           *g_ctl_req_body[16];
 static int             g_ctl_q_head = 0, g_ctl_q_tail = 0;
 static uint64_t        g_ctl_next_id = 1;
-
-#define LINUX_CTL_MAX_REQ (64u * 1024u)
 
 static bool linux_ctl_write_all(int fd, const char *buf, size_t len) {
     size_t off = 0;
@@ -419,20 +434,10 @@ static bool linux_ctl_write_all(int fd, const char *buf, size_t len) {
     return true;
 }
 
-static size_t linux_ctl_read_line(int fd, char *buf, size_t cap) {
-    size_t len = 0;
-    while (len + 1 < cap) {
-        char ch = 0;
-        ssize_t r = recv(fd, &ch, 1, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r == 0 || ch == '\n') break;
-        if (ch != '\r') buf[len++] = ch;
-    }
-    buf[len] = '\0';
-    return len;
+static ptrdiff_t linux_ctl_recv_cb(void *ctx, char *buf, size_t len) {
+    ssize_t r = recv(*(const int *)ctx, buf, len, 0);
+    if (r < 0) return errno == EINTR ? -2 : -1;
+    return (ptrdiff_t)r;
 }
 
 static bool linux_ctl_peer_uid_ok(int fd) {
@@ -462,10 +467,17 @@ static void *ctl_accept_thread(void *arg) {
         struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
         (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        char *buf = (char *)malloc(LINUX_CTL_MAX_REQ);
-        if (!buf) { close(cfd); continue; }
-        size_t n = linux_ctl_read_line(cfd, buf, LINUX_CTL_MAX_REQ);
-        if (n == 0) { free(buf); close(cfd); continue; }
+        size_t n = 0;
+        SbCtlReadStatus rstat = SB_CTL_READ_EOF_OR_ERR;
+        char *buf = sb_ctl_read_line_alloc(linux_ctl_recv_cb, &cfd, SB_CTL_MAX_REQ, &n, &rstat);
+        if (!buf) {
+            if (rstat == SB_CTL_READ_TOO_LARGE) {
+                (void)linux_ctl_write_all(cfd, SB_CTL_ERR_REQ_TOO_LARGE_NL, sizeof(SB_CTL_ERR_REQ_TOO_LARGE_NL) - 1u);
+                (void)shutdown(cfd, SHUT_WR);
+            }
+            close(cfd);
+            continue;
+        }
         pthread_mutex_lock(&g_ctl_mu);
         int next = (g_ctl_q_tail + 1) % 16;
         if (!atomic_load(&g_ctl_stop_flag) && next != g_ctl_q_head) {
@@ -499,20 +511,29 @@ uint64_t switchblade_mac_ctl_start(uint64_t h, const uint8_t *p, uint64_t pl) {
     if (atomic_load(&g_ctl_listen) >= 0) (void)switchblade_mac_ctl_stop(h);
     char path[sizeof(g_ctl_path)];
     os_lin_cstr_from_slice(path, sizeof(path), p, pl);
+    struct sockaddr_un addr; memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) return 0;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
     (void)os_lin_mkdir_parent_0700(path);
+    // Probe any existing socket with a non-blocking connect() so a live instance is never stolen;
+    // only unlink stale socket files (ECONNREFUSED / ENOENT).
     struct stat st;
     if (lstat(path, &st) == 0) {
-        if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid() || unlink(path) != 0) return 0;
+        if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) return 0;
+        int pfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (pfd < 0) return 0;
+        int cr = connect(pfd, (struct sockaddr *)&addr, sizeof(addr));
+        int cerr = errno;
+        close(pfd);
+        if (cr == 0 || (cerr != ECONNREFUSED && cerr != ENOENT)) return 0;
+        if (unlink(path) != 0 && errno != ENOENT) return 0;
     } else if (errno != ENOENT) {
         return 0;
     }
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return 0;
     (void)fchmod(fd, 0600);
-    struct sockaddr_un addr; memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return 0; }
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return 0; }
     (void)chmod(path, 0600);
     if (listen(fd, 8) != 0) { close(fd); unlink(path); return 0; }
@@ -546,20 +567,23 @@ uint64_t switchblade_mac_ctl_take(uint64_t h, uint8_t *b, uint64_t c) {
     int slot = g_ctl_q_head;
     uint64_t id = g_ctl_req_ids[slot];
     char *body = g_ctl_req_body[slot];
+    size_t blen = body ? strlen(body) : 0u;
+    char hbuf[32];
+    int hdr = snprintf(hbuf, sizeof(hbuf), "%llu\t", (unsigned long long)id);
+    if (hdr <= 0) { pthread_mutex_unlock(&g_ctl_mu); return 0; }
+    uint64_t out_len = (uint64_t)hdr + (uint64_t)blen;
+    if (out_len + 1u > c) {
+        pthread_mutex_unlock(&g_ctl_mu);
+        return out_len + 1u;
+    }
     g_ctl_req_body[slot] = NULL;
     g_ctl_q_head = (slot + 1) % 16;
-    int w = snprintf((char *)b, (size_t)c, "%llu\t%s", (unsigned long long)id, body ? body : "");
-    bool ok = (w > 0 && (uint64_t)w < c);
-    int orphan_fd = -1;
-    if (!ok) {
-        orphan_fd = g_ctl_req_fds[slot];
-        g_ctl_req_fds[slot] = -1;
-        g_ctl_req_ids[slot] = 0;
-    }
+    memcpy(b, hbuf, (size_t)hdr);
+    if (blen > 0u) memcpy(b + hdr, body, blen);
+    b[out_len] = '\0';
     pthread_mutex_unlock(&g_ctl_mu);
-    if (orphan_fd >= 0) close(orphan_fd);
     free(body);
-    return ok ? (uint64_t)w : 0;
+    return out_len;
 }
 
 uint64_t switchblade_mac_ctl_reply(uint64_t h, uint64_t id, const uint8_t *r, uint64_t rl) {
@@ -575,6 +599,10 @@ uint64_t switchblade_mac_ctl_reply(uint64_t h, uint64_t id, const uint8_t *r, ui
     }
     pthread_mutex_unlock(&g_ctl_mu);
     if (fd < 0) return 0;
+    if (rl > SB_CTL_MAX_RESP) {
+        r = (const uint8_t *)SB_CTL_ERR_RESP_TOO_LARGE;
+        rl = sizeof(SB_CTL_ERR_RESP_TOO_LARGE) - 1u;
+    }
     if (r && rl > 0) (void)linux_ctl_write_all(fd, (const char *)r, (size_t)rl);
     (void)linux_ctl_write_all(fd, "\n", 1);
     close(fd);
@@ -618,12 +646,20 @@ uint64_t switchblade_mac_ctl_call(const uint8_t *p, uint64_t pl, const uint8_t *
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return 0; }
+    if (rl > SB_CTL_MAX_REQ) {
+        close(fd);
+        return sb_ctl_copy_err(o, oc, SB_CTL_ERR_REQ_TOO_LARGE, sizeof(SB_CTL_ERR_REQ_TOO_LARGE) - 1u);
+    }
     if (!linux_ctl_write_all(fd, (const char *)r, (size_t)rl) || !linux_ctl_write_all(fd, "\n", 1)) {
         close(fd);
         return UINT64_MAX;
     }
-    size_t total = linux_ctl_read_line(fd, (char *)o, (size_t)oc);
+    SbCtlReadStatus rstat = SB_CTL_READ_EOF_OR_ERR;
+    size_t total = sb_ctl_read_line_into(linux_ctl_recv_cb, &fd, (char *)o, (size_t)oc, &rstat);
     close(fd);
+    if (rstat == SB_CTL_READ_TOO_LARGE) {
+        return sb_ctl_copy_err(o, oc, SB_CTL_ERR_RESP_TOO_LARGE, sizeof(SB_CTL_ERR_RESP_TOO_LARGE) - 1u);
+    }
     return total > 0 ? (uint64_t)total : UINT64_MAX;
 }
 
@@ -650,7 +686,13 @@ static void *linux_ocr_thread(void *arg) {
     LinuxOcrJob *j = (LinuxOcrJob *)arg;
     char text[4096] = {0};
     if (os_lin_has_cmd("tesseract") && access(j->path, R_OK) == 0) {
-        char *argv[] = { (char *)"tesseract", j->path, (char *)"stdout", (char *)"--psm", (char *)"6", NULL };
+        char lang_spec[OS_LIN_OCR_SPEC_CAP] = { 0 };
+        bool have_langs = os_lin_ocr_detect_langs(lang_spec, sizeof(lang_spec));
+        char *argv[8] = { (char *)"tesseract", j->path, (char *)"stdout", NULL, NULL, NULL, NULL, NULL };
+        int ac = 3;
+        if (have_langs) { argv[ac++] = (char *)"-l"; argv[ac++] = lang_spec; }
+        argv[ac++] = (char *)"--psm";
+        argv[ac++] = (char *)"6";
         Gui2LinuxChildOpts opts = { .timeout_ms = 10000, .merge_stderr = false, .drain_to_eof = true };
         int code = 127;
         if (gui2_linux_run_child(argv, &opts, text, sizeof(text), &code) > 0 && code == 0) {

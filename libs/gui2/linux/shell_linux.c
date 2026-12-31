@@ -138,11 +138,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 
     // Single-instance instant summon: if Switchblade daemon is already running, toggle it in <1ms and exit!
     if (s->single_instance && !s->headless) {
-        if (sb_sh_resolve_daemon_sock_path(s->sock_path, sizeof(s->sock_path), true)) {
-            if (sb_sh_send_daemon_cmd(s->sock_path, s->start_hidden ? "ping\n" : "toggle\n")) {
-                _exit(0);
-            }
-            s->daemon_fd = sb_sh_bind_daemon_socket(s->sock_path);
+        if (!sb_sh_claim_daemon_socket(s)) {
+            _exit(0);
         }
     }
 
@@ -306,9 +303,9 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
         }
         if (timeout_ms < 1) timeout_ms = 1;
 
-        struct pollfd pfds[3];
+        struct pollfd pfds[4];
         int nfds = 0;
-        int disp_idx = -1, daemon_idx = -1, wake_idx = -1;
+        int disp_idx = -1, daemon_idx = -1, wake_idx = -1, clip_idx = -1;
         int dfd = sb_sh_display_fd(s);
         if (dfd >= 0) {
             disp_idx = nfds;
@@ -322,6 +319,8 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
             wake_idx = nfds;
             pfds[nfds++] = (struct pollfd){ .fd = s->wake_r, .events = POLLIN };
         }
+        int cfd = s->headless ? -1 : os_lin_clip_watch_prepare(&timeout_ms);
+        if (cfd >= 0) { clip_idx = nfds; pfds[nfds++] = (struct pollfd){ .fd = cfd, .events = POLLIN }; }
 
         bool wl_prepared = sb_sh_wayland_prepare_read(s);
 
@@ -347,6 +346,8 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint6
         } else if (r == 0 && s->visible && s->animating) {
             push_ev(s, (HostEvent){ .kind = GUI2_EV_TICK, .a = GUI2_TICK_ANIMATION, .t_ns = sb_sh_mono_ns() });
         }
+        if (!s->headless && os_lin_clip_watch_finish(r > 0 && clip_idx >= 0 ? pfds[clip_idx].revents : 0))
+            push_ev(s, (HostEvent){ .kind = GUI2_EV_TICK, .a = SWITCHBLADE_TICK_CLIPBOARD, .t_ns = sb_sh_mono_ns() });
     }
 
 drain_inbox:;
@@ -442,7 +443,10 @@ uint64_t blood_ui_present_frame(
 
 uint64_t blood_ui_set_glass(uint64_t host, const GlassKnobs *knobs, uint64_t count) {
     BORROW_SHELL(s, host);
-    return s && knobs && count ? 1 : 0;
+    if (!s || !knobs || count == 0) return 0;
+    s->light_mode = (knobs[0].appearance == GlassAppearance_Light);
+    if (s->gpu) gui2_linux_gpu_set_light_bg(s->gpu, s->light_mode);
+    return 1;
 }
 
 uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
@@ -641,6 +645,7 @@ uint64_t switchblade_mac_detach_panel(uint64_t host) {
 }
 uint64_t switchblade_mac_should_suppress_blur(uint64_t host) { (void)host; return 0; }
 uint64_t switchblade_mac_start_drag(uint64_t host) { (void)host; return 0; }
+uint64_t switchblade_mac_start_file_drag(uint64_t host, const uint8_t *path, uint64_t path_len) { (void)host; (void)path; (void)path_len; return 0; }
 uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s) return 0;
@@ -677,8 +682,9 @@ static void on_portal_hotkey(void *ctx, uint32_t id) {
 }
 static void on_portal_hotkey_status(void *ctx, uint32_t id, bool bound) {
     LinuxShell *s = (LinuxShell *)ctx;
-    if (!s || id != 1u) return;
-    push_ev(s, (HostEvent){ .kind = GUI2_EV_MENU, .a = SWITCHBLADE_MENU_HOTKEY_STATUS, .b = bound ? 1 : 0, .t_ns = sb_sh_mono_ns() });
+    if (!s || id == 0u || id > (uint32_t)INT32_MAX) return;
+    int32_t b = id == 1u ? (bound ? 1 : 0) : (bound ? (int32_t)id : -(int32_t)id);
+    push_ev(s, (HostEvent){ .kind = GUI2_EV_MENU, .a = SWITCHBLADE_MENU_HOTKEY_STATUS, .b = b, .t_ns = sb_sh_mono_ns() });
     sb_sh_wake(s);
 }
 
@@ -754,11 +760,12 @@ uint64_t switchblade_mac_set_hotkey_recorder(uint64_t host, uint64_t enabled) {
     return 1uLL;
 }
 
-uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap) {
+uint64_t switchblade_mac_read_hotkey_trigger(uint64_t host, uint64_t id, uint8_t *buf, uint64_t cap) {
     BORROW_SHELL(s, host);
-    if (!s || s->headless || s->kind != GUI2_LINUX_SURFACE_WAYLAND || !s->hk) return 0uLL;
-    return sb_hk_portal_read_summon_trigger(s->hk, buf, cap);
+    if (!s || s->headless || s->kind != GUI2_LINUX_SURFACE_WAYLAND || !s->hk || id > UINT32_MAX) return 0uLL;
+    return sb_hk_portal_read_trigger(s->hk, (uint32_t)id, buf, cap);
 }
+uint64_t switchblade_mac_read_summon_hotkey(uint64_t host, uint8_t *buf, uint64_t cap) { return switchblade_mac_read_hotkey_trigger(host, 1uLL, buf, cap); }
 
 static void destroy_shell(LinuxShell *s) {
     // Join the portal thread and release X11 grabs before closing wake_w, display, or inbox_mu.

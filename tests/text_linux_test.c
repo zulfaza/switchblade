@@ -11,6 +11,7 @@
 //     -o .build/text_linux_test && .build/text_linux_test
 #define _POSIX_C_SOURCE 200809L
 #include "text_linux_atlas.h"
+#include "emoji_linux.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -22,6 +23,7 @@
 #include <unistd.h>
 
 int sb_text_fc_read_face_index(const FcPattern *pat);
+bool sb_text_fc_find_for_cp(uint32_t cp, char *out, size_t out_sz, int *out_face_index);
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -465,15 +467,118 @@ static void test_split_cluster_and_builtin(const char *root, const char *pri_pat
     }
 }
 
+// #1053 & #1054: scalable Cairo-FT glyph rendering (COLRv0/COLRv1 path), BGRA->R8 conversion,
+// and inline color-emoji fallback when only a color emoji font covers an emoji codepoint.
+static void test_emoji_helpers_and_inline_fallback(
+    const char *root, const char *sans_path, const char *sans_fam, const char *emoji_path
+) {
+    // 1. BGRA -> R8 preserves transparency, bright/dark contrast, and a 25% floor for dark ink.
+    const uint8_t bgra[4 * 4] = {
+        0, 0, 0, 0,         // transparent
+        0, 0, 0, 255,       // opaque black
+        0, 220, 255, 255,   // opaque bright yellow (B=0, G=220, R=255)
+        255, 255, 255, 255, // opaque white
+    };
+    uint8_t r8[4] = { 0 };
+    sb_emoji_bgra_to_r8(bgra, 16, 4u, 1u, r8, 4u);
+    CHECK(r8[0] == 0u);
+    CHECK(r8[1] >= 60u && r8[1] <= 70u);
+    CHECK(r8[2] > r8[1] + 100u);
+    CHECK(r8[3] >= 250u);
+
+    // 2. Scalable Cairo-FT path draws distinct non-empty ink without bitmap strikes (#1053).
+    FT_Library ft = NULL;
+    FT_Face face = NULL;
+    CHECK(FT_Init_FreeType(&ft) == 0);
+    CHECK(FT_New_Face(ft, sans_path, 0, &face) == 0);
+    float sc = 0.0f;
+    CHECK(sb_emoji_select_ft_size(face, 48.0f, &sc) && fabsf(sc - 1.0f) < 1e-4f);
+    FT_UInt ga = FT_Get_Char_Index(face, 'A');
+    FT_UInt gb = FT_Get_Char_Index(face, 'O');
+    CHECK(ga != 0u && gb != 0u && ga != gb);
+    cairo_font_face_t *cf = sb_emoji_cairo_face_from_file(sans_path, 0);
+    CHECK(cf != NULL);
+    uint64_t hashes[2] = { 0, 0 };
+    FT_UInt gids[2] = { ga, gb };
+    for (int i = 0; i < 2; i++) {
+        cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 48, 48);
+        cairo_t *cr = cairo_create(sf);
+        CHECK(sb_emoji_draw_cairo_glyph(cf, cr, sf, gids[i], 48u, 48u, 0.90));
+        cairo_surface_flush(sf);
+        const uint8_t *d = cairo_image_surface_get_data(sf);
+        int st = cairo_image_surface_get_stride(sf);
+        hashes[i] = fnv1a_rect(d, (uint32_t)st, 0u, 0u, 48u * 4u, 48u);
+        cairo_destroy(cr);
+        cairo_surface_destroy(sf);
+    }
+    CHECK(hashes[0] != hashes[1]);
+    {
+        cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 32, 32);
+        cairo_t *cr = cairo_create(sf);
+        CHECK(!sb_emoji_draw_cairo_glyph(cf, cr, sf, 0u, 32u, 32u, 0.90));
+        CHECK(!sb_emoji_draw_cairo_glyph(NULL, cr, sf, ga, 32u, 32u, 0.90));
+        cairo_destroy(cr);
+        cairo_surface_destroy(sf);
+    }
+    cairo_font_face_destroy(cf);
+    FT_Done_Face(face);
+    FT_Done_FreeType(ft);
+    printf("PASS test_emoji_cairo_and_bgra_to_r8\n");
+
+    // 3. Inline color-emoji fallback in an isolated Fontconfig with only sans + color emoji (#1054).
+    if (emoji_path && emoji_path[0]) {
+        char fdir[512], cdir[512], conf[512];
+        snprintf(fdir, sizeof(fdir), "%s/emoji", root);
+        snprintf(cdir, sizeof(cdir), "%s/cache_emoji", root);
+        snprintf(conf, sizeof(conf), "%s/emoji.conf", root);
+        CHECK(mkdir(fdir, 0700) == 0 && mkdir(cdir, 0700) == 0);
+        link_font(sans_path, fdir, "sans");
+        link_font(emoji_path, fdir, "emoji");
+        write_and_use_fc(conf, fdir, cdir, sans_fam);
+
+        char found[512] = { 0 };
+        int fidx = -1;
+        CHECK(sb_text_fc_find_for_cp(0x1F389u, found, sizeof(found), &fidx));
+        CHECK(strstr(found, "emoji") != NULL);
+
+        Gui2LinuxText *t = gui2_linux_text_create();
+        CHECK(t != NULL);
+        RunSig party = shape_sig(t, "\xF0\x9F\x8E\x89", 0u, 16.0f); // U+1F389
+        RunSig pizza = shape_sig(t, "\xF0\x9F\x8D\x95", 0u, 16.0f); // U+1F355
+        RunSig tofu  = shape_sig(t, "\xF4\x8F\xBF\xBD", 0u, 16.0f); // U+10FFFD (missing)
+        CHECK(party.count == 1u && party.g[0].w >= 8u && party.g[0].w <= 32u && party.g[0].h >= 8u && party.g[0].h <= 32u);
+        CHECK(pizza.count == 1u && pizza.g[0].w >= 8u && pizza.g[0].w <= 32u && pizza.g[0].h >= 8u && pizza.g[0].h <= 32u);
+        CHECK(party.width_milli >= 10u * 16u && party.width_milli <= 32u * 16u);
+        CHECK(party.g[0].hash != pizza.g[0].hash);
+        if (tofu.count == 1u) {
+            CHECK(party.g[0].hash != tofu.g[0].hash);
+            CHECK(pizza.g[0].hash != tofu.g[0].hash);
+        }
+        RunSig phrase = shape_sig(t, "Party \xF0\x9F\x8E\x89 time", 0u, 16.0f);
+        CHECK(phrase.count >= 10u && phrase.width_milli > party.width_milli && phrase.width_milli < 200u * 16u);
+        // Symbols such as -> and command key still draw cleanly.
+        RunSig arrow = shape_sig(t, "\xE2\x86\x92", 0u, 16.0f);
+        RunSig cmd   = shape_sig(t, "\xE2\x8C\x98", 0u, 16.0f);
+        CHECK(arrow.count == 1u && arrow.g[0].w > 0u && arrow.g[0].h > 0u);
+        CHECK(cmd.count == 1u && cmd.g[0].w > 0u && cmd.g[0].h > 0u);
+        gui2_linux_text_destroy(t);
+        printf("PASS test_inline_color_emoji_fallback (party=%ux%u w=%llu)\n",
+               party.g[0].w, party.g[0].h, (unsigned long long)party.width_milli);
+    }
+}
+
 static void rm_tree(const char *root) {
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "rm -rf -- '%s'", root);
     (void)system(cmd);
 }
 
+#include "text_linux_bidi_test_cases.h"
+
 int main(void) {
     FcInit();
     test_fc_index_named_instance();
+    test_bidi_and_rtl_truncation();
 
     // Discover fonts from the caller's Fontconfig before installing private configs.
     char reg_path[512] = { 0 }, bold_path[512] = { 0 };
@@ -522,6 +627,32 @@ int main(void) {
                    find_font_for_cps(ko_need, 3, NULL, 0, ko_fb, sizeof(ko_fb), ko_fb_f, sizeof(ko_fb_f));
     (void)find_font_for_cps(ascii_need, 2, cmd_avoid, 1, no_cmd, sizeof(no_cmd), no_cmd_f, sizeof(no_cmd_f));
 
+    char emoji_path[512] = { 0 }, emoji_sans[512] = { 0 }, emoji_sans_f[256] = { 0 };
+    const uint32_t emoji_avoid[] = { 0x1F389u, 0x1F355u };
+    (void)find_font_for_cps(ascii_need, 2, emoji_avoid, 2, emoji_sans, sizeof(emoji_sans), emoji_sans_f, sizeof(emoji_sans_f));
+    {
+        FcPattern *ep = FcNameParse((const FcChar8 *)"Noto Color Emoji:color=true");
+        if (ep) {
+            FcConfigSubstitute(NULL, ep, FcMatchPattern);
+            FcDefaultSubstitute(ep);
+            FcResult er = FcResultNoMatch;
+            FcPattern *em = FcFontMatch(NULL, ep, &er);
+            if (em) {
+                FcBool is_col = FcFalse;
+                FcCharSet *ecs = NULL;
+                FcChar8 *ef = NULL;
+                if (FcPatternGetBool(em, FC_COLOR, 0, &is_col) == FcResultMatch && is_col &&
+                    FcPatternGetCharSet(em, FC_CHARSET, 0, &ecs) == FcResultMatch && ecs &&
+                    FcCharSetHasChar(ecs, 0x1F389u) && FcCharSetHasChar(ecs, 0x1F355u) &&
+                    FcPatternGetString(em, FC_FILE, 0, &ef) == FcResultMatch && ef) {
+                    snprintf(emoji_path, sizeof(emoji_path), "%s", (const char *)ef);
+                }
+                FcPatternDestroy(em);
+            }
+            FcPatternDestroy(ep);
+        }
+    }
+
     char root[] = "/tmp/sb-text-linux-test-XXXXXX";
     CHECK(mkdtemp(root) != NULL);
 
@@ -566,6 +697,9 @@ int main(void) {
     CHECK(fb_ran > 0);
 
     test_split_cluster_and_builtin(root, have_q ? q_pri : "", q_pri_f, have_q ? q_fb : "", no_cmd, no_cmd_f);
+    test_emoji_helpers_and_inline_fallback(root, emoji_sans[0] ? emoji_sans : reg_path,
+                                           emoji_sans_f[0] ? emoji_sans_f : "sans-serif",
+                                           emoji_sans[0] ? emoji_path : "");
 
     rm_tree(root);
     printf("ALL PASS (%d fallback script checks)\n", fb_ran);

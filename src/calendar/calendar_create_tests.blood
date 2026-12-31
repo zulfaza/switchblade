@@ -45,7 +45,7 @@ test "parse_calendar_draft handles tomorrow, hour, duration and explicit for cla
     assert d.year == 2027 && d.month == 3 && d.day == 16
     assert d.hour == 13 && d.minute == 0 && d.duration_min == 60
     assert d.recurrence is CalendarRecurrence.None && !d.all_day
-    assert CalendarDraft.summary(d, days_from_civil(2027, 3, 15), LocaleFormat {}) == "Tomorrow · 1:00 PM – 2:00 PM (1h)"
+    assert CalendarDraft.summary(d, days_from_civil(2027, 3, 15), LocaleFormat {}, 0) == "Tomorrow · 1:00 PM – 2:00 PM (1h)"
 
     let d2 = cal_draft("1:1 with Bob next friday at 3:30pm for 45m")
     assert d2.title == "1:1 with Bob"
@@ -61,7 +61,7 @@ test "standup every weekday 10am is Weekly Mon-Fri and first occurrence is the n
     assert wd.weekday_mask == 0x3e
     // 10:00 has already begun on the Monday anchor, so the first occurrence is Tuesday.
     assert wd.year == 2027 && wd.month == 3 && wd.day == 16
-    assert CalendarDraft.summary(wd, days_from_civil(2027, 3, 15), LocaleFormat {}) == "Every weekday · 10:00 AM – 11:00 AM (1h)"
+    assert CalendarDraft.summary(wd, days_from_civil(2027, 3, 15), LocaleFormat {}, 0) == "Every weekday · 10:00 AM – 11:00 AM (1h)"
 
     let sat = cal_draft_at("standup every weekday 10am", cal_test_sat())
     assert sat.title == "standup" && sat.year == 2027 && sat.month == 3 && sat.day == 15
@@ -258,7 +258,7 @@ test "other recurrence forms and pack_recur bit layout" {
 test "weekday lists take commas and conjunctions but leave a trailing conjunction in the title" {
     let commas = cal_draft("gym every mon, wed, fri 7am")
     assert commas.title == "gym" && commas.recurrence is CalendarRecurrence.Weekly && commas.weekday_mask == 0x2a
-    assert CalendarDraft.summary(commas, days_from_civil(2027, 3, 15), LocaleFormat {}) == "Every Mon, Wed, Fri · 7:00 AM – 8:00 AM (1h)"
+    assert CalendarDraft.summary(commas, days_from_civil(2027, 3, 15), LocaleFormat {}, 0) == "Every Mon, Wed, Fri · 7:00 AM – 8:00 AM (1h)"
 
     let and = cal_draft("gym every Monday and Wednesday 7am")
     assert and.title == "gym" && and.weekday_mask == 0x0a
@@ -462,4 +462,135 @@ test "dotted a.m. and p.m. parse identically to am and pm" {
 
     let h24 = cal_draft("Meeting tomorrow at 3:00")
     assert h24.title == "Meeting" && h24.hour == 3 && h24.minute == 0
+}
+
+test "time ranges ending at midnight close the day while backwards and zero-length ranges stay rejected" {
+    let now = cal_test_now()
+    for q in [
+        "Party tomorrow 8pm to midnight",
+        "Party tomorrow 8pm-12am",
+        "Party tomorrow 8pm–12am",
+        "Party tomorrow 8pm to 12:00 am",
+        "Party tomorrow 20:00-00:00",
+        "Party tomorrow 8-12am",
+        "Party tomorrow 8 to 12 am",
+    ] {
+        let spans = CalSpans {}
+        if cal_parse_input(q, now, 0, mut spans) is .Some(d) {
+            assert d.title == "Party" && d.hour == 20 && d.minute == 0 && d.duration_min == 240 && d.wall_clock_end
+            assert calendar_time_label(d, 0) == "20:00–00:00 (+1 day)"
+        } else {
+            assert false
+        }
+    }
+    for bad in ["sync 3pm to 2pm", "Party tomorrow midnight to midnight", "Party tomorrow 12am-12am", "Party tomorrow 11pm-1am"] {
+        let spans = CalSpans {}
+        assert cal_parse_input(bad, now, 0, mut spans) is .None
+        assert spans.invalid_time
+    }
+}
+
+test "en dash time ranges parse with and without spaces and keep hyphenated titles" {
+    let now = cal_test_now()
+    for q in ["Party tomorrow 5pm-6pm", "Party tomorrow 5pm – 6pm", "Party tomorrow 5pm–6pm", "Party tomorrow 17:00–18:00", "Party tomorrow 5–6 pm"] {
+        if parse_calendar_draft(q, now, 0) is .Some(d) {
+            assert d.title == "Party" && d.hour == 17 && d.minute == 0 && d.duration_min == 60
+            assert calendar_time_label(d, 0) == "17:00–18:00"
+        } else {
+            assert false
+        }
+    }
+    let follow = cal_draft("follow-up tomorrow 5pm–6pm")
+    assert follow.title == "follow-up" && follow.hour == 17 && follow.duration_min == 60
+    assert cal_rejects("Party tomorrow 5pm–")
+    assert cal_rejects("Party tomorrow –6pm")
+}
+
+test "decimal for durations parse in attached and spaced forms" {
+    for (q, want_min) in [
+        ("workshop tomorrow 3pm for 1.5h", 90u64),
+        ("workshop tomorrow 3pm for 1.5 hours", 90u64),
+        ("workshop tomorrow 3pm for 0.5h", 30u64),
+        ("workshop tomorrow 3pm for 1.25 hours", 75u64),
+        ("workshop tomorrow 3pm for 2.5 hrs", 150u64),
+        ("workshop tomorrow 3pm for 1.5h30m", 120u64),
+    ] {
+        let d = cal_draft(q)
+        assert d.title == "workshop" && d.duration_min == want_min && d.hour == 15 && d.day == 16
+    }
+    let raw = "workshop tomorrow 3pm for 1.5 hours"
+    let spans = CalSpans {}
+    assert cal_parse_input(raw, cal_test_now(), 0, mut spans) is .Some
+    assert raw[spans.duration.start..spans.duration.end] == "1.5 hours"
+
+    // Malformed decimals, zero, over-24h and unitless numbers stay in the title.
+    for (q, want_title) in [
+        ("workshop 3pm for 1.5.2h", "workshop for 1.5.2h"),
+        ("workshop 3pm for 1.h", "workshop for 1.h"),
+        ("workshop 3pm for 0.0h", "workshop for 0.0h"),
+        ("workshop 3pm for 24.5h", "workshop for 24.5h"),
+        ("dinner for 2 tomorrow 7pm", "dinner for 2"),
+        ("budget for 1.5 tomorrow 3pm", "budget for 1.5"),
+    ] {
+        let d = cal_draft(q)
+        assert d.title == want_title && d.duration_min == 60
+    }
+}
+
+test "slash ratios and year-dash labels stay in the title when another day is named" {
+    for (q, want_title) in [
+        ("24/7 support sync tomorrow 3pm", "24/7 support sync"),
+        ("1/1 with Sam tomorrow 3pm", "1/1 with Sam"),
+        ("50/50 split review tomorrow 3pm", "50/50 split review"),
+        ("2027-Q1 planning tomorrow 3pm", "2027-Q1 planning"),
+        ("2026-27 budget review tomorrow 3pm", "2026-27 budget review"),
+        ("24/7/365 ops check tomorrow 3pm", "24/7/365 ops check"),
+        ("tomorrow 24/7 support sync 3pm", "24/7 support sync"),
+    ] {
+        let spans = CalSpans {}
+        if cal_parse_input(q, cal_test_now(), 0, mut spans) is .Some(d) {
+            assert d.title == want_title && d.year == 2027 && d.month == 3 && d.day == 16 && d.hour == 15
+        } else {
+            assert false
+        }
+    }
+    // Non-date ratios and year-dash labels also stay in the title without another date.
+    assert cal_draft("50/50 split review 3pm").title == "50/50 split review"
+    assert cal_draft("2027-Q1 planning 3pm").title == "2027-Q1 planning"
+    // A lone valid slash pair still parses as a date, and an explicit "on" wins over a bare pair.
+    let ny = cal_draft("Party 1/1 1pm")
+    assert ny.title == "Party" && ny.year == 2028 && ny.month == 1 && ny.day == 1
+    let on_slash = cal_draft("1/1 with Sam on 31/12 3pm")
+    assert on_slash.title == "1/1 with Sam" && on_slash.month == 12 && on_slash.day == 31
+    // Impossible calendar dates stay rejected.
+    assert cal_rejects("Party 31/04 1pm")
+    assert cal_rejects("Party 2027-02-29 1pm")
+    assert cal_rejects("Party on 31/04 1pm")
+}
+
+test "dotted and day-first dashed dates parse in Create Event while versions stay in titles (#1449)" {
+    for date in ["19/03/2027", "2027-03-19", "19.03.2027", "19.3.", "19.03.", "19-03-2027"] {
+        let d = cal_draft("dentist $date 14:30")
+        assert d.title == "dentist" && d.year == 2027 && d.month == 3 && d.day == 19 && d.hour == 14 && d.minute == 30
+    }
+    // Invalid dotted and dashed dates are rejected instead of defaulting to today.
+    for bad in ["31/02/2027", "31.02.2027", "31.02.", "31-02-2027"] {
+        assert cal_rejects("dentist $bad 14:30")
+    }
+    // Version numbers, decimals, and short dash pairs stay in the title.
+    let rel = cal_draft("release 2.1.3 friday 14:30")
+    assert rel.title == "release 2.1.3" && rel.year == 2027 && rel.month == 3 && rel.day == 19
+    assert cal_draft("release 2.1.10 14:30").title == "release 2.1.10"
+    assert cal_draft("release 2.0 14:30").title == "release 2.0"
+    assert cal_draft("1-1 sync 14:30").title == "1-1 sync"
+
+    // Root answer rows never book a dotted date for Today.
+    let ctx = RootQueryContext { now_s: cal_test_now(), locale: LocaleFormat { date_order: DateOrder.Dmy, hour24: true } }
+    for date in ["19.03.2027", "19.3.", "19-03-2027", "31.02.2027"] {
+        let rows = build_root_rows_borrowed(
+            CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], [],
+            RateTable.demo(), UsageStore.new(), OverrideStore.new(), "create event dentist $date 14:30", SearchScope.Root, ctx,
+        )
+        assert rows.len() > 0 && !rows[0].subtitle.contains("Today")
+    }
 }

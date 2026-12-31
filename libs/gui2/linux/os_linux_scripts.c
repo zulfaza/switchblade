@@ -62,6 +62,12 @@ uint64_t switchblade_mac_scan_scripts(const uint8_t *d, uint64_t dl, uint8_t *b,
 #define SCRIPT_STDIN_MAX           (256u * 1024u)
 #define SCRIPT_ENV_MAX             (64u * 1024u)
 #define LINUX_SCRIPT_TRUNCATED_BIT 4096u
+#ifndef LINUX_SCRIPT_TIMEOUT_MS
+#define LINUX_SCRIPT_TIMEOUT_MS    15000
+#endif
+#ifndef LINUX_SCRIPT_KILL_GRACE_MS
+#define LINUX_SCRIPT_KILL_GRACE_MS 800
+#endif
 static char        *g_script_items[SCRIPT_Q_CAP];
 static OsLinStrRing g_script_ring = {
     .mu = PTHREAD_MUTEX_INITIALIZER, .items = g_script_items, .cap = SCRIPT_Q_CAP,
@@ -153,10 +159,30 @@ static void linux_run_and_push_script(
     // +1 probe byte detects output past 32 KiB; +1 byte for gui2_linux_run_child's NUL.
     char raw[SCRIPT_OUT_MAX + 2u];
     int exit_code = 127;
-    size_t raw_n = gui2_linux_run_child(argv, opts, raw, sizeof(raw), &exit_code);
+    bool timed_out = false;
+    Gui2LinuxChildOpts run_opts = *opts;
+    run_opts.out_timed_out = &timed_out;
+    size_t raw_n = gui2_linux_run_child(argv, &run_opts, raw, sizeof(raw), &exit_code);
     if (raw_n > SCRIPT_OUT_MAX) {
         raw_n = gui2_linux_utf8_floor((const uint8_t *)raw, raw_n, SCRIPT_OUT_MAX);
         mode |= LINUX_SCRIPT_TRUNCATED_BIT;
+    }
+    if (timed_out) {
+        char prefix[64];
+        int tms = run_opts.timeout_ms > 0 ? run_opts.timeout_ms : LINUX_SCRIPT_TIMEOUT_MS;
+        int pn = (tms % 1000 == 0)
+            ? snprintf(prefix, sizeof(prefix), "Timed out after %d s\n", tms / 1000)
+            : snprintf(prefix, sizeof(prefix), "Timed out after %.1f s\n", (double)tms / 1000.0);
+        size_t plen = (pn > 0 && (size_t)pn < sizeof(prefix)) ? (size_t)pn : 0u;
+        char *joined = (char *)malloc(plen + raw_n + 1u);
+        if (joined) {
+            if (plen > 0) memcpy(joined, prefix, plen);
+            if (raw_n > 0) memcpy(joined + plen, raw, raw_n);
+            joined[plen + raw_n] = '\0';
+            linux_push_script_rec(host, mode, exit_code, tag, joined, plen + raw_n);
+            free(joined);
+            return;
+        }
     }
     linux_push_script_rec(host, mode, exit_code, tag, raw, raw_n);
 }
@@ -207,7 +233,8 @@ static void *script_thread(void *arg) {
         .cwd = j->cwd,
         .env_arg = first_arg,
         .env_sel = j->sel ? j->sel : "",
-        .timeout_ms = 15000,
+        .timeout_ms = LINUX_SCRIPT_TIMEOUT_MS,
+        .term_grace_ms = LINUX_SCRIPT_KILL_GRACE_MS,
         .merge_stderr = true,
         .drain_to_eof = true,
         .scrub_env = true,
@@ -444,7 +471,8 @@ static void *ext_argv_thread(void *arg) {
         .cwd = j->cwd,
         .env_arg = "",
         .env_sel = j->sel ? j->sel : "",
-        .timeout_ms = strncmp(j->tag, "gif:", 4) == 0 ? 600000 : 15000,
+        .timeout_ms = strncmp(j->tag, "gif:", 4) == 0 ? 600000 : LINUX_SCRIPT_TIMEOUT_MS,
+        .term_grace_ms = LINUX_SCRIPT_KILL_GRACE_MS,
         .merge_stderr = true,
         .drain_to_eof = true,
         .scrub_env = true,

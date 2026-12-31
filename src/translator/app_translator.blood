@@ -76,7 +76,6 @@ priv fn app_tr_show_source(mut st: LauncherState, text: str) needs { TextMeasure
         st.input.query_anchor = st.query.len()
     }
     st.live.translator.right.scroll = 0.0
-    st.live.translator.dragging = false
     st.live.translator.upstream = false
     st.live.translator.goal_x = -1.0
 }
@@ -270,7 +269,7 @@ priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, a
     let model = ai_resolve_model("", st.overrides.ai_model)
     let prompt = tr_prompt(text, req.src, req.dst)
     if !app_oc_generate_text(mut st, host, st.live.translator.seq, prompt, model) {
-        app_tr_google(mut st, host)
+        app_tr_google(mut st, host, now_ns)
     }
 }
 
@@ -289,13 +288,14 @@ priv fn app_tr_start_session(mut st: LauncherState, host: HostHandle, now_ns: u6
         st.live.translator.ai_live = true
     } else {
         st.live.translator.ai_chat = ChatState {}
-        app_tr_google(mut st, host)
+        app_tr_google(mut st, host, now_ns)
     }
 }
 
 /// The fallback: Google Translate's web reply fetched by the host, or the Google Translate page in the
-/// browser where the host can't fetch it.
-priv fn app_tr_google(mut st: LauncherState, host: HostHandle) needs { AppServices } {
+/// browser where the host can't fetch it. Automatic runs honor the post-429 cooldown so typing
+/// pauses do not keep hammering Google; explicit retries still go through.
+priv fn app_tr_google(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     if st.live.translator.opencode_only {
         st.live.translator.status = TrStatus.Failed
         st.live.translator.error = if st.live.translator.prefs_unreadable {
@@ -303,6 +303,13 @@ priv fn app_tr_google(mut st: LauncherState, host: HostHandle) needs { AppServic
         } else {
             "OpenCode couldn’t translate this. Press Return to retry, or press ${st.platform.mod_symbol()}K to allow Google Translate fallback."
         }
+        st.dirty = true
+        return ()
+    }
+    if st.live.translator.automatic && now_ns < st.live.translator.google_cooldown_until_ns {
+        st.live.translator.engine = TrEngine.Google
+        st.live.translator.status = TrStatus.Failed
+        st.live.translator.error = tr_google_rate_limited_error(st.platform.mod_symbol())
         st.dirty = true
         return ()
     }
@@ -316,11 +323,19 @@ priv fn app_tr_google(mut st: LauncherState, host: HostHandle) needs { AppServic
         st.live.translator.status = TrStatus.Translating
     } else {
         st.live.translator.status = TrStatus.Failed
+        let too_long_msg = "OpenCode isn't reachable, and this text is too long for Google Translate fallback. Shorten it and try again."
+        let too_long = translate_net_url_too_long(req.text, src_code, dst_code)
         if !st.live.translator.automatic && st.is_live() {
-            st.live.translator.error = "OpenCode isn't reachable, so Google Translate opened in the browser"
-            open_url(tr_google_url(req.src, req.dst, req.text))
+            let page = tr_google_url(req.src, req.dst, req.text)
+            st.live.translator.error = if open_url_opened(page) {
+                "OpenCode isn't reachable, so Google Translate opened in the browser"
+            } else if too_long || page.len() >= OPEN_URL_MAX_BYTES {
+                too_long_msg
+            } else {
+                "OpenCode isn't reachable, and Google Translate couldn't open in the browser."
+            }
         } else {
-            st.live.translator.error = "Translation unavailable. Press Return to retry."
+            st.live.translator.error = if too_long { too_long_msg } else { "Translation unavailable. Press Return to retry." }
         }
     }
     st.dirty = true
@@ -356,10 +371,10 @@ priv fn app_tr_cancel(mut st: LauncherState, host: HostHandle) needs { Http } {
     }
 }
 
-priv fn app_tr_finish_opencode(mut st: LauncherState, host: HostHandle, raw: str) needs { AppServices } {
+priv fn app_tr_finish_opencode(mut st: LauncherState, host: HostHandle, raw: str, now_ns: u64) needs { AppServices } {
     let txt = tr_clean_answer(raw)
     if txt.len() == 0 {
-        app_tr_google(mut st, host)
+        app_tr_google(mut st, host, now_ns)
     } else {
         st.live.translator.result = txt
         st.live.translator.result_key = st.live.translator.pending.key()
@@ -379,9 +394,9 @@ priv fn app_tr_apply_generate(mut st: LauncherState, host: HostHandle, seq: u64,
         return ()
     }
     match outcome {
-        OcGenerateOutcome.Text { text } => app_tr_finish_opencode(mut st, host, text)
+        OcGenerateOutcome.Text { text } => app_tr_finish_opencode(mut st, host, text, now_ns)
         OcGenerateOutcome.Unsupported => app_tr_start_session(mut st, host, now_ns)
-        OcGenerateOutcome.Failed => app_tr_google(mut st, host)
+        OcGenerateOutcome.Failed => app_tr_google(mut st, host, now_ns)
     }
     if !app_tr_owns_wire(st) { app_tr_refresh_actions(mut st) }
 }
@@ -394,17 +409,18 @@ priv fn app_tr_apply_wire(mut st: LauncherState, host: HostHandle, evs: Vec<OcEv
     if phase == ChatPhase.Complete {
         let raw = ChatState.last_assistant_text(st.live.translator.ai_chat)
         app_tr_end_ai(mut st, host)
-        app_tr_finish_opencode(mut st, host, raw)
+        app_tr_finish_opencode(mut st, host, raw, now_ns)
     } else if phase == ChatPhase.Failed {
         app_tr_end_ai(mut st, host)
-        app_tr_google(mut st, host)
+        app_tr_google(mut st, host, now_ns)
     }
     if !app_tr_owns_wire(st) { app_tr_refresh_actions(mut st) }
 }
 
 /// Apply the Google Translate reply delivered via `HttpRouter`.
-priv fn app_tr_apply_google(mut st: LauncherState, raw: str) needs { TextMeasure } {
-    if raw.len() > 0 && TranslatorState.apply_google(mut st.live.translator, raw) {
+priv fn app_tr_apply_google(mut st: LauncherState, reply: TrGoogleReply, now_ns: u64) needs { TextMeasure } {
+    let mod_sym = st.platform.mod_symbol()
+    if TranslatorState.apply_google(mut st.live.translator, reply, now_ns, mod_sym) {
         app_tr_refresh_actions(mut st)
         st.live.translator.right = tr_layout(st.live.translator.result)
         st.dirty = true
@@ -486,6 +502,9 @@ priv fn build_translator_actions(tr: TranslatorState, query: str) -> Vec<RowActi
     if has_src && !tr_return_copies(tr, query) && tr.status != TrStatus.Translating && tr.marked.len() == 0 {
         let label = if tr.status == TrStatus.Failed { "Retry Translation" } else { "Translate Now" }
         out.push(act_make(RowActionKind.TranslateRun, label, "character.bubble", "↵"))
+        if !tr.opencode_only && tr.status == TrStatus.Failed && tr.engine == TrEngine.Google {
+            out.push(RowAction { keywords: "google translate web browser", ..act_make(RowActionKind.OpenUrl, "Open in Browser", "globe", "⌘O") })
+        }
     }
     if tr_return_copies(tr, query) {
         out.push(act_make(RowActionKind.TranslateCopy, "Copy Translation", "doc.on.doc", "↵"))
@@ -525,6 +544,18 @@ priv fn app_exec_translator_action(mut st: LauncherState, host: HostHandle, act:
             st.dirty = true
         }
         RowActionKind.TranslateRun => app_tr_translate(mut st, host, now_ns, false)
+        RowActionKind.OpenUrl => {
+            let text = tr_request_text(st.query)
+            if text.len() == 0 || st.live.translator.opencode_only { return () }
+            let page = tr_google_url(st.live.translator.src_lang, st.live.translator.dst_lang, text)
+            if page.len() >= OPEN_URL_MAX_BYTES {
+                app_refuse(mut st, "Text is too long to open in the browser", now_ns)
+            } else if open_url_opened(page) {
+                app_hide(mut st, host)
+            } else {
+                app_refuse(mut st, "Couldn't open Google Translate in the browser", now_ns)
+            }
+        }
         RowActionKind.TranslateCopy => if ready {
             let txt = st.live.translator.result.clone()
             app_copy_to_clipboard(mut st, host, txt, "Copied translation", now_ns)
@@ -553,6 +584,8 @@ priv fn app_tr_handle_key(mut st: LauncherState, host: HostHandle, key: u32, mod
         .Some(RowActionKind.TranslatePaste)
     } else if key == KEY_RETURN {
         .Some(if tr_return_copies(st.live.translator, st.query) { RowActionKind.TranslateCopy } else { RowActionKind.TranslateRun })
+    } else if mods.only_cmd() && key == 'o' && st.live.translator.status == TrStatus.Failed && st.live.translator.engine == TrEngine.Google {
+        .Some(RowActionKind.OpenUrl)
     } else if mods.only_cmd() && key == 's' {
         .Some(RowActionKind.TranslateSwap)
     } else if mods.cmd && key == 'l' {
@@ -563,15 +596,20 @@ priv fn app_tr_handle_key(mut st: LauncherState, host: HostHandle, key: u32, mod
     if act is .Some(a) { app_exec_translator_action(mut st, host, a, 0, now_ns) }
 }
 
-priv fn app_tr_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_tr_handle_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let hit = hit_test_tr_control(st.live.translator, px, py)
     let act = match hit {
         .Some(TrControl.Source) => RowActionKind.TranslatePickSource
         .Some(TrControl.Target) => RowActionKind.TranslatePickTarget
         .Some(TrControl.Swap) => RowActionKind.TranslateSwap
         .Some(TrControl.Editor) => {
-            tr_place_pointer(mut st, px, py, (mods & MOD_SHIFT) != 0)
-            st.live.translator.dragging = true
+            if st.query.len() == 0 {
+                tr_place_pointer(mut st, px, py, false)
+            } else {
+                let (pos, upstream) = tr_pointer_pos(st, px, py)
+                let (nc, na) = app_text_click(st, mut vs, TextDragTarget.Translate, st.query, st.input.query_cursor, st.input.query_anchor, pos, px, py, mods, now_ns)
+                tr_apply_selection(mut st, nc, na, nc == pos && upstream)
+            }
             return ()
         }
         .None => return ()

@@ -31,6 +31,116 @@ pub struct HotkeyRecorderState {
     pub suspended: bool = false
     /// For the Summon Hotkey recorder, true when an explicit override is saved and ⌫ can reset to default.
     pub summon_can_reset: bool = false
+    /// Double-tap bare modifier detector (macOS and Windows; #1157).
+    pub dt: RecorderDoubleTap = RecorderDoubleTap {}
+}
+
+/// Matches SB_DT_MAX_TAP_MS (250 ms) and SB_DT_MAX_GAP_MS (300 ms) in double_tap_core.h.
+priv const REC_DT_MAX_TAP_NS: u64 = 250_000_000
+priv const REC_DT_MAX_GAP_NS: u64 = 300_000_000
+
+/// Phase of the hotkey recorder's bare double-tap modifier detector (#1157).
+@derive(Eq, Copy)
+pub enum RecorderDtPhase {
+    Idle,
+    FirstDown,
+    WaitSecond,
+    SecondDown,
+    WaitRelease,
+}
+
+/// Pure double-tap modifier detector for the hotkey recorder, mirroring `double_tap_core.h`.
+@derive(Eq, Copy)
+pub struct RecorderDoubleTap {
+    pub phase: RecorderDtPhase = RecorderDtPhase.Idle
+    pub target: u32 = 0
+    pub down_ns: u64 = 0
+    pub up_ns: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RecorderDoubleTap.reset(mut d: RecorderDoubleTap) {
+    d.phase = RecorderDtPhase.Idle
+    d.target = 0
+    d.down_ns = 0
+    d.up_ns = 0
+}
+
+/// Cancel an in-progress tap or gap because a key or mouse button fired. While a modifier is
+/// held, wait until all modifiers are released before starting a new tap.
+@budget(max_heap_allocs: 0)
+pub fn RecorderDoubleTap.cancel(mut d: RecorderDoubleTap) {
+    if d.phase is RecorderDtPhase.FirstDown | RecorderDtPhase.SecondDown | RecorderDtPhase.WaitRelease {
+        d.phase = RecorderDtPhase.WaitRelease
+        d.target = 0
+        d.down_ns = 0
+        d.up_ns = 0
+    } else {
+        RecorderDoubleTap.reset(mut d)
+    }
+}
+
+/// Step with the current modifier mask; returns the single portable modifier bit on the clean
+/// release of a supported second tap, or 0 otherwise.
+@budget(max_heap_allocs: 0)
+pub fn RecorderDoubleTap.on_mods(mut d: RecorderDoubleTap, platform: Platform, mods_raw: u32, now_ns: u64) -> u32 {
+    let m = mods_raw & SUMMON_MOD_MASK
+    if m == 0 {
+        match d.phase {
+            RecorderDtPhase.FirstDown => {
+                if now_ns >= d.down_ns && now_ns - d.down_ns <= REC_DT_MAX_TAP_NS {
+                    d.phase = RecorderDtPhase.WaitSecond
+                    d.up_ns = now_ns
+                } else {
+                    RecorderDoubleTap.reset(mut d)
+                }
+                return 0
+            }
+            RecorderDtPhase.SecondDown => {
+                let fire = if now_ns >= d.down_ns && now_ns - d.down_ns <= REC_DT_MAX_TAP_NS { d.target } else { 0 }
+                RecorderDoubleTap.reset(mut d)
+                return fire
+            }
+            RecorderDtPhase.WaitSecond | RecorderDtPhase.WaitRelease | RecorderDtPhase.Idle => {
+                RecorderDoubleTap.reset(mut d)
+                return 0
+            }
+        }
+    }
+    if !hotkey_is_single_mod(m) || !summon_double_tap_supported(platform, m) {
+        d.phase = RecorderDtPhase.WaitRelease
+        d.target = 0
+        d.down_ns = 0
+        d.up_ns = 0
+        return 0
+    }
+    match d.phase {
+        RecorderDtPhase.Idle => {
+            d.phase = RecorderDtPhase.FirstDown
+            d.target = m
+            d.down_ns = now_ns
+        }
+        RecorderDtPhase.WaitSecond => {
+            if m == d.target && now_ns >= d.up_ns && now_ns - d.up_ns <= REC_DT_MAX_GAP_NS {
+                d.phase = RecorderDtPhase.SecondDown
+            } else {
+                d.phase = RecorderDtPhase.FirstDown
+                d.target = m
+                d.up_ns = 0
+            }
+            d.down_ns = now_ns
+        }
+        RecorderDtPhase.FirstDown | RecorderDtPhase.SecondDown => {
+            if m != d.target {
+                d.phase = RecorderDtPhase.WaitRelease
+                d.target = 0
+                d.down_ns = 0
+                d.up_ns = 0
+            }
+        }
+        RecorderDtPhase.WaitRelease => ()
+    }
+    0
 }
 
 /// Height of the recorder's item line and footer, the popover's filter-field height.

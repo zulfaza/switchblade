@@ -48,6 +48,7 @@ test "saving symlinked config files updates the target and keeps symlinks intact
             assert std.sys.Fs.lstat("$cfg/overrides.tsv")?.kind is std.sys.FileKind.Symlink
             assert std.sys.Fs.lstat("$tmp/ov-hop.tsv")?.kind is std.sys.FileKind.Symlink
             assert std.sys.Fs.read_text("$dots/overrides.tsv")? == ov_next
+            assert (std.sys.Fs.lstat("$dots/overrides.tsv")?.mode & 511u16) == 384u16
 
             // 4. app_save_bindings also preserves the overrides.tsv symlink and writes 0600.
             let st = test_launcher(ViewMode.Root, false)
@@ -77,6 +78,7 @@ test "saving symlinked config files updates the target and keeps symlinks intact
             assert host_write_config_text(dir_home, "weather.tsv", "city\tPortland\n")
             assert std.sys.Fs.lstat("$dir_store/config")?.kind is std.sys.FileKind.Symlink
             assert std.sys.Fs.read_text("$dots/weather.tsv")? == "city\tPortland\n"
+            assert (std.sys.Fs.lstat("$dots/weather.tsv")?.mode & 511u16) == 384u16
         }
     }
 }
@@ -116,12 +118,51 @@ test "config writes refuse dangling symlinks, symlink loops, directory targets, 
             assert !host_write_private_config(home, "overrides.tsv", "# x\n")
             assert std.sys.Fs.lstat("$cfg/overrides.tsv")?.kind is std.sys.FileKind.Symlink
 
-            // Symlinked opencode.password is never followed by config target resolution.
+            // Symlinked opencode.password and gif.tsv are never followed by config target resolution.
             let pw_target = "$tmp/pw.txt"
             std.sys.Fs.write(pw_target, std.bytes.of_str("keep"))?
             std.sys.Fs.symlink(pw_target, "$cfg/opencode.password")?
             assert host_resolve_config_target(home, "opencode.password") is .None
+            assert !host_write_config_text(home, "opencode.password", "nope")
             assert std.sys.Fs.read_text(pw_target)? == "keep"
+
+            let gif_target = "$tmp/gif-secret.tsv"
+            std.sys.Fs.write(gif_target, std.bytes.of_str("klipy_key\tkeep\n"))?
+            std.sys.Fs.symlink(gif_target, "$cfg/$GIF_CONFIG_FILE")?
+            assert host_resolve_config_target(home, GIF_CONFIG_FILE) is .None
+            assert !host_write_private_config(home, GIF_CONFIG_FILE, "klipy_key\tnope\n")
+            assert !host_write_config_text(home, GIF_CONFIG_FILE, "klipy_key\tnope\n")
+            assert std.sys.Fs.lstat("$cfg/$GIF_CONFIG_FILE")?.kind is std.sys.FileKind.Symlink
+            assert std.sys.Fs.read_text(gif_target)? == "klipy_key\tkeep\n"
+        }
+    }
+}
+
+test "store_read_private_checked refuses symlinks, dangling symlinks, and directories" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-priv-lstat-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/dir")?
+            let real = "$tmp/real.tsv"
+            std.sys.Fs.write(real, std.bytes.of_str("ok\n"))?
+            std.sys.Fs.symlink(real, "$tmp/link.tsv")?
+            std.sys.Fs.symlink("$tmp/missing.tsv", "$tmp/dangling.tsv")?
+
+            assert Store.read_private_checked("$tmp/missing.tsv") is ConfigRead.Missing
+            assert Store.read_private_checked(real) == ConfigRead.Text { text: "ok\n" }
+            assert Store.read_private_checked("$tmp/link.tsv") is ConfigRead.Failed
+            assert Store.read_private_checked("$tmp/dangling.tsv") is ConfigRead.Failed
+            assert Store.read_private_checked("$tmp/dir") is ConfigRead.Failed
+            assert Store.read_private("$tmp/link.tsv") == ""
+
+            assert Store.read_private_bytes("$tmp/missing.tsv") is BytesRead.Missing
+            assert Store.read_private_bytes(real) == BytesRead.Data { bytes: ['o', 'k', '\n'] }
+            assert Store.read_private_bytes("$tmp/link.tsv") is BytesRead.Failed
+            assert Store.read_private_bytes("$tmp/dangling.tsv") is BytesRead.Failed
+            assert Store.read_private_bytes("$tmp/dir") is BytesRead.Failed
         }
     }
 }

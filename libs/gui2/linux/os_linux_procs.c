@@ -650,8 +650,7 @@ typedef struct {
 static void *linux_restart_app_thread(void *arg) {
     LinuxRestartJob *job = (LinuxRestartJob *)arg;
     bool all_done = false;
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
-    for (int step = 0; step <= 80; step++) {
+    for (uint32_t elapsed = 0; ; ) {
         bool alive = false;
         for (int i = 0; i < job->npids; i++) {
             if (job->pids[i] > 1 && !(kill(job->pids[i], 0) != 0 && errno == ESRCH)) {
@@ -660,10 +659,17 @@ static void *linux_restart_app_thread(void *arg) {
             }
         }
         if (!alive) { all_done = true; break; }
-        if (step < 80) nanosleep(&ts, NULL);
+        if (elapsed >= OS_LIN_RESTART_WAIT_MS) break;
+        uint32_t step = elapsed < OS_LIN_RESTART_FAST_MS ? 50u : 250u;
+        if (elapsed + step > OS_LIN_RESTART_WAIT_MS) step = OS_LIN_RESTART_WAIT_MS - elapsed;
+        struct timespec ts = { .tv_sec = (time_t)(step / 1000u), .tv_nsec = (long)(step % 1000u) * 1000000L };
+        nanosleep(&ts, NULL);
+        elapsed += step;
     }
     if (all_done && job->spec[0]) {
         (void)switchblade_mac_open_app_url((const uint8_t *)job->spec, (uint64_t)strlen(job->spec));
+    } else if (!all_done && job->spec[0]) {
+        os_lin_restart_notify_timeout(job->spec);
     }
     free(job);
     return NULL;
@@ -771,7 +777,7 @@ int64_t switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, 
         }
         if (!signaled) return 0;
         LinuxRestartJob *job = (LinuxRestartJob *)calloc(1, sizeof(LinuxRestartJob));
-        if (!job) return 1;
+        if (!job) return 0;
         snprintf(job->spec, sizeof(job->spec), "%s", spec);
         job->npids = nmatched;
         memcpy(job->pids, matched, (size_t)nmatched * sizeof(pid_t));
@@ -780,6 +786,7 @@ int64_t switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, 
             pthread_detach(th);
         } else {
             free(job);
+            return 0;
         }
         return 1;
     }

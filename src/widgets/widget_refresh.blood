@@ -51,6 +51,9 @@ pub fn WeatherState.begin_request(mut w: WeatherState, city: str, now_s: i64) ->
         w.saved_lat = 0.0
         w.saved_lon = 0.0
         w.saved_label = ""
+        w.saved_tz = ""
+    } else {
+        WeatherState.relabel_for_now(mut w, now_s)
     }
     if !w.has_forecast || w.forecast_city != city { w.status = WeatherStatus.Loading }
     w.query_city = city.clone()
@@ -84,10 +87,12 @@ priv fn app_weather_apply_record(mut st: LauncherState, raw: str, now_s: i64, no
         let wx_lon = st.live.http.wx.lon
         if q.len() > 0 && !st.live.http.wx.save_auto && st.live.http.wx.city_arg == q && wx_valid_location(wx_lat, wx_lon) {
             let want_lbl = if st.live.http.wx.label == st.weather.query_city { "" } else { st.live.http.wx.label.clone() }
-            if st.weather.saved_lat != wx_lat || st.weather.saved_lon != wx_lon || st.weather.saved_label != want_lbl {
+            let want_tz = if st.live.http.wx.tz_name.len() > 0 { st.live.http.wx.tz_name.clone() } else { st.weather.saved_tz.clone() }
+            if st.weather.saved_lat != wx_lat || st.weather.saved_lon != wx_lon || st.weather.saved_label != want_lbl || st.weather.saved_tz != want_tz {
                 st.weather.saved_lat = wx_lat
                 st.weather.saved_lon = wx_lon
                 st.weather.saved_label = want_lbl
+                st.weather.saved_tz = want_tz
                 save_weather_prefs(st.home, st.weather)
             }
         }
@@ -111,7 +116,11 @@ priv fn app_start_weather(mut st: LauncherState, host: HostHandle, city: str, no
     let sent = {
         if city.len() > 0 && wx_valid_location(saved_lat, saved_lon) {
             let lbl = if st.weather.saved_label.len() > 0 { st.weather.saved_label.clone() } else { city.clone() }
-            weather_net_request_place(mut st.live.http, host, city, saved_lat, saved_lon, lbl, flags, now_s)
+            let ok = weather_net_request_place(mut st.live.http, host, city, saved_lat, saved_lon, lbl, flags, now_s)
+            if ok && st.weather.saved_tz.len() > 0 {
+                st.live.http.wx.tz_name = st.weather.saved_tz.clone()
+            }
+            ok
         } else if city.len() > 0 && weather_exact_known_place(st.suggest, city) is .Some(place) {
             let lbl = place.label()
             let ok = weather_net_request_place(mut st.live.http, host, city, place.lat, place.lon, lbl, flags, now_s)
@@ -168,12 +177,13 @@ priv fn calendar_in_use(st: LauncherState) -> bool {
 /// Never re-run unrelated summon work (contacts, Bluetooth, etc.) on the clock.
 priv fn app_refresh_widget_data(mut st: LauncherState, host: HostHandle, now_s: i64, summon: bool) needs { AppServices, std.sys.Clock } {
     if !st.is_live() || st.mode is ViewMode.Onboarding { return () }
+    WeatherState.relabel_for_now(mut st.weather, now_s)
     if weather_should_prefetch(st.live.widgets_cfg, st.weather, st.mode, now_s) {
         let city = std.text.trim(st.weather.query_city)
         app_start_weather(mut st, host, city, now_s, true)
     }
     let calendar = if summon { calendar_in_use(st) } else { st.live.widgets_cfg.is_enabled(WidgetKind.Schedule) }
-    if calendar && st.platform.is_macos() && schedule_prefetch_due(st.live.schedule, now_s) {
+    if calendar && PlatformSupport.MacAndWindows.supports(st.platform) && schedule_prefetch_due(st.live.schedule, now_s) {
         st.live.schedule.refresh_asked_s = now_s
         st.live.schedule.preserve_pos = true
         let days = if st.live.schedule.horizon_days > 0 { st.live.schedule.horizon_days } else { SCHED_INITIAL_DAYS }

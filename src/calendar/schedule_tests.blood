@@ -14,6 +14,23 @@ test "extract_video_link detects Google Meet, Zoom, Teams, and FaceTime across u
     assert p5 is VideoProvider.None
 }
 
+test "extract_video_link only treats Teams meeting paths as Join Teams" {
+    let zoom = "https://us02web.zoom.us/j/123456789"
+    for (notes, want_label, want_url) in [
+        ("https://teams.microsoft.com/l/meetup-join/19%3ameeting_EXAMPLE%40thread.v2/0", "Join Teams", "https://teams.microsoft.com/l/meetup-join/19%3ameeting_EXAMPLE%40thread.v2/0"),
+        ("https://teams.microsoft.com/meet/123456789?p=abc", "Join Teams", "https://teams.microsoft.com/meet/123456789?p=abc"),
+        ("https://teams.live.com/meet/9381726354", "Join Teams", "https://teams.live.com/meet/9381726354"),
+        ("Agenda: https://teams.microsoft.com/l/channel/19%3Aexample%40thread.tacv2/General?groupId=1 Join: $zoom", "Join Zoom", zoom.clone()),
+        ("Chat: https://teams.microsoft.com/l/chat/19%3Aexample%40thread.v2/conversations Join: $zoom", "Join Zoom", zoom.clone()),
+        ("Deck: https://teams.microsoft.com/l/file/EXAMPLE?fileType=pptx", "Open", ""),
+        ("Chat: https://teams.live.com/l/chat/19%3Aexample", "Open", ""),
+        ("https://teams.microsoft.com/l/meetup-join/", "Open", ""),
+    ] {
+        let (p, url) = extract_video_link("", "", notes)
+        assert video_provider_join_label(p) == want_label && url == want_url
+    }
+}
+
 test "extract_video_link rejects bare provider homepages and prefers promoted full room URLs" {
     let bare = [
         "https://meet.google.com/", "https://meet.google.com/?authuser=0",
@@ -693,4 +710,48 @@ test "rebuild_rows drops ended all-day events and keeps today and ongoing multi-
     // Once midnight rolls over to tomorrow, it disappears without needing a re-fetch.
     ScheduleState.rebuild_rows(mut sc2, "", today_s + DT_DAY_S, tz)
     assert sc2.rows.len() == 0
+}
+
+test "Next Meeting widget prefers a joinable call over a long running linkless block" {
+    let now: i64 = 1795626000
+    let sc = ScheduleState.new()
+    let raw = "STATUS\tok\nEV\t${now - 3600}\t${now + 10800}\t0\t0\t0\t0\tWork\tFocus time\t\t\t\nEV\t${now + 300}\t${now + 2100}\t0\t0\t0\t0\tWork\tDesign Sync\t\thttps://meet.google.com/abc-defg-hij\t\n"
+    ScheduleState.parse_tsv(mut sc, raw, now)
+    for t in [now, now + 600] {
+        let ws = build_active_root_widgets(LiveWidgetsState { widgets_cfg: WidgetConfig.default_config(), schedule: sc.clone() }, WeatherState.new(), ClipboardHistory.new(), ChatState.new(1), CatalogIndex.new(), OverrideStore.new(), t, 0)
+        assert ws.any(|w: ActiveWidget| -> bool { w.title == "Design Sync" && w.action_label.len() > 0 && w.action is WidgetAction.OpenUrl })
+    }
+    // Once the call ends, the still-running focus block shows again.
+    assert ScheduleState.soon_event(sc, now + 2100) is .Some(ScheduleEvent { title: "Focus time", .. })
+
+    // With only Focus time (or a call past the 30-minute window), Focus time still shows.
+    let solo = ScheduleState.new()
+    ScheduleState.parse_tsv(mut solo, "STATUS\tok\nEV\t${now - 3600}\t${now + 10800}\t0\t0\t0\t0\tWork\tFocus time\t\t\t\nEV\t${now + 3600}\t${now + 5400}\t0\t0\t0\t0\tWork\tLater Call\t\thttps://meet.google.com/xyz-abcd-efg\t\n", now)
+    assert ScheduleState.soon_event(solo, now) is .Some(ScheduleEvent { title: "Focus time", .. })
+
+    // Among overlapping linkless ongoing events, the most recently started one wins.
+    let overlap = sched_test_sc([
+        sched_test_meeting(now - 3600, now + 10800, "Focus time", ""),
+        sched_test_meeting(now - 60, now + 1740, "Room 1:1", ""),
+    ])
+    assert ScheduleState.soon_event(overlap, now) is .Some(ScheduleEvent { title: "Room 1:1", .. })
+}
+
+test "localized birthday calendar rows marked in column 15 suppress duplicate contact birthdays" {
+    let now_s: i64 = 1700000000
+    let day = dt_floor_div(now_s, DT_DAY_S) * DT_DAY_S
+    let anna = ContactEntry { full_name: "Anna Schmidt", birthday: ContactBirthday { month: 11, day: 14 } }
+    for (cal, title) in [("Birthdays", "Anna Schmidt’s Birthday"), ("Geburtstage", "Anna Schmidt (Geburtstag)"), ("Anniversaires", "Anna Schmidt")] {
+        let sc = ScheduleState.new()
+        ScheduleState.parse_tsv(mut sc, "STATUS\tok\nEV\t$day\t${day + DT_DAY_S}\t1\t0\t0\t0\t$cal\t$title\t\t\t\t\t0\t0\t1\n", now_s)
+        assert sc.events.len() == 1 && sc.events[0].from_birthday_cal && !sc.events[0].is_birthday
+        ScheduleState.apply_birthdays(mut sc, [anna.clone()], now_s, 0)
+        ScheduleState.rebuild_rows(mut sc, "", now_s, 0)
+        assert sc.rows.len() == 1 && sc.events[sc.rows[0].event_idx].title == title
+    }
+    // An unmarked all-day event on an ordinary calendar still does not hide the birthday.
+    let work = ScheduleState.new()
+    ScheduleState.parse_tsv(mut work, "STATUS\tok\nEV\t$day\t${day + DT_DAY_S}\t1\t0\t0\t0\tWork\tAnna Schmidt\t\t\t\t\t0\t0\t0\n", now_s)
+    ScheduleState.apply_birthdays(mut work, [anna], now_s, 0)
+    assert work.events.len() == 2 && work.events.any(|ev: ScheduleEvent| -> bool { ev.is_birthday })
 }

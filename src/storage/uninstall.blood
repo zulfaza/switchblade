@@ -16,6 +16,7 @@ pub struct UninstallItem {
     pub kind: str
     pub display_path: str
     pub size_bytes: u64 = 0
+    pub size_partial: bool = false
     pub agent: bool = false
     pub checked: bool = false
 }
@@ -39,6 +40,7 @@ pub struct UninstallDone {
     pub trashed: u64
     pub failed: u64
     pub trashed_bytes: u64
+    pub trashed_partial: bool = false
     pub app_removed: bool
     pub brewed: bool
     pub first_error: str
@@ -49,7 +51,9 @@ pub struct UninstallDone {
 priv fn app_path_is_protected_for_uninstall(path: str, title: str) -> bool {
     if app_path_is_self(path, title) { return true }
     let low = std.text.lower(std.text.trim(path))
-    if low.len() == 0 || !std.text.starts_with(low, "/") || !std.text.ends_with(low, ".app") { return true }
+    // Reject non-apps, bare "/.app" names, and apps nested inside another .app (matching uninstall_mac.m).
+    if low.len() == 0 || !std.text.starts_with(low, "/") || !std.text.ends_with(low, ".app")
+        || std.text.ends_with(low, "/.app") || low.contains(".app/") { return true }
     std.text.starts_with(low, "/system/")
         || std.text.starts_with(low, "/usr/")
         || std.text.starts_with(low, "/bin/")
@@ -80,6 +84,12 @@ priv fn uninstall_format_bytes(bytes: u64) -> str {
     }
 }
 
+/// Format an item or total size, appending `+` when the scan stopped before counting every entry.
+priv fn uninstall_format_size(bytes: u64, partial: bool) -> str {
+    let base = uninstall_format_bytes(bytes)
+    if partial { "$base+" } else { base }
+}
+
 /// Only accept the matching scan. The host uses row-aligned TSV; reject an
 /// invalid frame as a whole rather than shift the meaning of a checked index.
 pub fn UninstallState.accept_scan(mut u: UninstallState, raw: str) -> bool {
@@ -100,12 +110,16 @@ pub fn UninstallState.accept_scan(mut u: UninstallState, raw: str) -> bool {
     for i: u64 in 2..lines.len() {
         if i + 1 == lines.len() && lines[i].len() == 0 { break () }
         let f = std.text.split(lines[i], "\t")
-        if f.len() != 5 || f[0] != "ITEM" || f[2].len() == 0 || f[3].len() == 0 || rows.len() >= UNINSTALL_MAX_ITEMS { return true }
+        if (f.len() != 5 && f.len() != 6) || f[0] != "ITEM" || f[2].len() == 0 || f[3].len() == 0 || rows.len() >= UNINSTALL_MAX_ITEMS { return true }
         let agent = f[4] == "1"
         if (!agent && f[4] != "0") || agent != (f[1] == "Login item" || f[1] == "Background item") { return true }
+        let size_partial = if f.len() == 6 {
+            if f[5] != "0" && f[5] != "1" { return true }
+            f[5] == "1"
+        } else { false }
         if (rows.len() == 0) != (f[1] == "Application") || (agent && rows.len() == 0) { return true }
         rows.push(UninstallItem {
-            kind: f[1].clone(), size_bytes: std.num.parse_u64(f[2]) ?? return true,
+            kind: f[1].clone(), size_bytes: std.num.parse_u64(f[2]) ?? return true, size_partial,
             display_path: f[3].clone(), agent, checked: !agent && (!cask || i == 2),
         })
     }
@@ -130,6 +144,7 @@ priv fn uninstall_parse_done_tsv(raw: str, ticket: u64) -> Option<UninstallDone>
         trashed: std.num.parse_u64(f[1]) ?? return .None,
         failed: std.num.parse_u64(f[2]) ?? return .None,
         trashed_bytes: std.num.parse_u64(f[3]) ?? return .None,
+        trashed_partial: f.len() > 7 && f[7] == "1",
         app_removed: f[4] == "1", brewed: f[5] == "1",
         first_error: if f.len() > 6 { f[6].clone() } else { "" },
     })
@@ -149,6 +164,17 @@ pub fn UninstallState.checked_stats(u: UninstallState) -> (u64, u64) {
         }
     }
     (cnt, bytes)
+}
+
+pub fn UninstallState.checked_partial(u: UninstallState) -> bool {
+    for i: u64 in 0..u.items.len() {
+        if u.items[i].checked && (!u.zap || i == 0) && u.items[i].size_partial { return true }
+    }
+    false
+}
+
+pub fn UninstallState.has_partial_size(u: UninstallState) -> bool {
+    u.items.any(|it: UninstallItem| -> bool { it.size_partial })
 }
 
 /// The deep-clean option sits below the app. It replaces manual file

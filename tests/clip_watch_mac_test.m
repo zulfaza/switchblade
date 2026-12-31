@@ -205,6 +205,16 @@ bool ax_is_password_manager_bundle(NSString *bid) {
     return g_fake_front_is_pm && bid != nil && [bid isEqualToString:g_fake_front_bundle];
 }
 void *blood_mac_nswindow(uint64_t host) { (void)host; return NULL; }
+void blood_mac_set_file_drop_handler(uint64_t host, UiFileDropFn fn, void *ctx) {
+    (void)host; (void)fn; (void)ctx;
+}
+void switchblade_desktop_notify_host(uint64_t host, int32_t menu_a) {
+    (void)host; (void)menu_a;
+}
+uint64_t switchblade_mac_write_private_file(const uint8_t *path, uint64_t path_len, const uint8_t *data, uint64_t data_len) {
+    (void)path; (void)path_len; (void)data; (void)data_len;
+    return 0;
+}
 uint64_t gui2_sys_write_pasteboard_image(const uint8_t *path, uint64_t path_len) {
     (void)path; (void)path_len;
     return 0;

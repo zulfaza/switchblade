@@ -13,8 +13,8 @@ matching `std-store`. Use `--no-dylib` to force the restart loop.
 ```sh
 export SWITCHBLADE_HOT_BLOOD=/path/to/watch-capable/blood
 ./scripts/dev.sh
-./.build/switchblade-dev ctl reload
-./.build/switchblade-dev ctl reload /path/to/unique-generation.dylib
+./.build/switchblade-dev reload
+./.build/switchblade-dev reload /path/to/unique-generation.dylib
 ```
 
 The explicit-path form reads `<path>.state-abi.json`. A successful reload response
@@ -75,7 +75,7 @@ an 8 ms native poll budget; these measurements are not a display cadence audit.
 
 The watcher preserves its last-good `current` on compile errors. The runner
 copies watcher events to `current.status`; errors reach the live toast and
-`ctl logs` without replacing the working image. Metal shader reload continues
+`switchblade-dev logs` without replacing the working image. Metal shader reload continues
 through the existing independent off-thread path.
 
 ## Testing a watch-capable toolchain

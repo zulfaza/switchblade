@@ -381,3 +381,41 @@ static inline SbwThumbPolicy sbw_image_thumb_policy(
     if (file_size > SBW_ROW_THUMB_MAX_BYTES) return SBW_THUMB_CACHE_ONLY;
     return SBW_THUMB_EXTRACT;
 }
+
+// ----------------------------------------------------------------------------
+// .lnk shortcut icon resolution policy (no OS headers)
+// ----------------------------------------------------------------------------
+
+typedef enum SbwLnkIconAction {
+    SBW_LNK_ICON_SKIP_UNSAFE  = 0, // non-local/UNC/ADS/remote: skip extraction and shell
+    SBW_LNK_ICON_USE_EXPLICIT = 1, // safe local GetIconLocation: extract before shell
+    SBW_LNK_ICON_USE_SHELL    = 2, // no explicit icon: defer to IShellItemImageFactory
+    SBW_LNK_ICON_USE_TARGET   = 3, // post-shell fallback: extract from safe local target
+} SbwLnkIconAction;
+
+// Decides how to resolve a .lnk shortcut's icon before (explicit_only=true) or
+// after (explicit_only=false) IShellItemImageFactory. Explicit local icon
+// locations win before the shell so custom profile .ico files are not masked by
+// a generic shell document icon, while shortcuts without an explicit icon
+// location (such as packaged/Store or advertised shortcuts) still go to the
+// shell first. Any non-local .lnk, icon location, or fallback target is blocked
+// to avoid SMB/NTLM requests.
+static inline SbwLnkIconAction sbw_lnk_icon_action(
+    bool lnk_is_local,
+    bool has_icon_loc,
+    bool icon_loc_is_local,
+    bool has_target,
+    bool target_is_local,
+    bool explicit_only
+) {
+    if (!lnk_is_local) return SBW_LNK_ICON_SKIP_UNSAFE;
+    if (has_icon_loc && !icon_loc_is_local) return SBW_LNK_ICON_SKIP_UNSAFE;
+    if (explicit_only) {
+        if (has_icon_loc) return SBW_LNK_ICON_USE_EXPLICIT;
+        if (has_target && !target_is_local) return SBW_LNK_ICON_SKIP_UNSAFE;
+        return SBW_LNK_ICON_USE_SHELL;
+    }
+    if (has_target && !target_is_local) return SBW_LNK_ICON_SKIP_UNSAFE;
+    if (has_target) return SBW_LNK_ICON_USE_TARGET;
+    return SBW_LNK_ICON_USE_SHELL;
+}

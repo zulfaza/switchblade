@@ -9,7 +9,10 @@ priv fn template_form_open(st: LauncherState) -> bool {
 
 /// Drop an open template form without pasting, copying, opening, or recording usage.
 priv fn app_template_form_reset(mut st: LauncherState) {
-    if st.overlay.tpl_form.open { st.overlay.tpl_form = TemplateFormState {} }
+    if st.overlay.tpl_form.open {
+        st.overlay.tpl_form = TemplateFormState {}
+        if st.overlay.confirm_action is .Some(ConfirmTarget.Script { .. }) { let _ = app_clear_system_confirm(mut st) }
+    }
 }
 
 priv fn app_template_form_close(mut st: LauncherState) {
@@ -40,7 +43,7 @@ priv fn app_template_still_current(st: LauncherState) -> bool {
         }
         TemplateTarget.Script { sc, .. } => {
             match ScriptCatalog.find_path(st.catalog.scripts, sc.path) {
-                .Some(cur) => cur.title == sc.title && cur.args == sc.args
+                .Some(cur) => cur.title == sc.title && cur.args == sc.args && cur.needs_confirm == sc.needs_confirm
                 .None => false
             }
         }
@@ -215,7 +218,8 @@ priv fn app_template_form_submit(mut st: LauncherState, mut vs: LauncherViewStat
                 host_haptic(host, HapticKind.Alignment)
             } else {
                 let was_staged = root_has_staged_ql(st)
-                UsageStore.record_launch(mut st.catalog.usage, quicklink_key(ql), st.query, now_epoch_s())
+                let learn_q = if was_staged { "" } else { st.query.clone() }
+                UsageStore.record_launch(mut st.catalog.usage, quicklink_key(ql), learn_q, now_epoch_s())
                 app_clear_staged_root_args(mut st)
                 if st.is_live() {
                     save_usage_store(st.home, st.catalog.usage)
@@ -239,7 +243,7 @@ priv fn app_template_form_submit(mut st: LauncherState, mut vs: LauncherViewStat
 priv fn app_template_form_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if !template_form_open(st) || (m.cmd && key == 'q') { return false }
     if key == KEY_ESCAPE {
-        app_template_form_cancel(mut st, host)
+        if !app_clear_system_confirm(mut st) { app_template_form_cancel(mut st, host) }
     } else if key == KEY_RETURN {
         app_template_form_submit(mut st, mut vs, host, now_ns)
     } else if (key == KEY_UP || key == KEY_DOWN) && TemplateFormState.active_choice(st.overlay.tpl_form) is .Some {
@@ -249,20 +253,36 @@ priv fn app_template_form_key(mut st: LauncherState, mut vs: LauncherViewState, 
         TemplateFormState.step_field(mut st.overlay.tpl_form, if key == KEY_TAB { m.shift } else { key == KEY_UP })
         st.dirty = true
     } else if key == KEY_BACKSPACE {
-        TemplateFormState.backspace(mut st.overlay.tpl_form, m)
+        let _ = app_clear_system_confirm(mut st)
+        TemplateFormState.backspace(mut st.overlay.tpl_form, m, st.platform)
+        st.dirty = true
+    } else if key == KEY_DELETE {
+        let _ = app_clear_system_confirm(mut st)
+        TemplateFormState.delete_forward(mut st.overlay.tpl_form, m, st.platform)
+        st.dirty = true
+    } else if (key == KEY_HOME || key == KEY_END) && !m.cmd && !m.alt && !m.ctrl {
+        TemplateFormState.move_line_edge(mut st.overlay.tpl_form, key == KEY_END, m)
         st.dirty = true
     } else if key == KEY_LEFT || key == KEY_RIGHT {
-        TemplateFormState.move_cursor(mut st.overlay.tpl_form, key == KEY_RIGHT, m)
+        TemplateFormState.move_cursor(mut st.overlay.tpl_form, key == KEY_RIGHT, m, st.platform)
         st.dirty = true
     } else if m.cmd && key == 'a' {
         TemplateFormState.select_all(mut st.overlay.tpl_form)
         st.dirty = true
+    } else if m.only_cmd() && key == 'x' {
+        let txt = TemplateFormState.cut_selection(mut st.overlay.tpl_form)
+        if txt.len() > 0 {
+            let _ = app_clear_system_confirm(mut st)
+            app_copy_to_clipboard(mut st, host, txt, "Cut", now_ns)
+            st.dirty = true
+        }
     } else if m.cmd && key == 'c' {
         let txt = TemplateFormState.selected_text(st.overlay.tpl_form)
         if txt.len() > 0 { app_copy_to_clipboard(mut st, host, txt, "Copied", now_ns) }
     } else if m.cmd && key == 'v' {
         let pasted = host_read_paste_line(host)
         if pasted.len() > 0 {
+            let _ = app_clear_system_confirm(mut st)
             TemplateFormState.insert_text(mut st.overlay.tpl_form, pasted)
             st.dirty = true
         }
@@ -274,6 +294,7 @@ priv fn app_template_form_key(mut st: LauncherState, mut vs: LauncherViewState, 
 priv fn app_template_form_text(mut st: LauncherState, ch: i32) -> bool {
     if !template_form_open(st) { return false }
     if ch >= ' ' {
+        let _ = app_clear_system_confirm(mut st)
         TemplateFormState.insert_text(mut st.overlay.tpl_form, std.text.from_scalar(ch.to_u32()))
         st.dirty = true
     }
@@ -285,6 +306,7 @@ priv fn app_template_form_click(mut st: LauncherState, mut vs: LauncherViewState
     if !template_form_open(st) { return false }
     let hint = hit_test_footer_hint(vs, px, py) ?? ""
     if hit_test_mode_back(px, py) || hint == "Cancel" {
+        let _ = app_clear_system_confirm(mut st)
         app_template_form_cancel(mut st, host)
     } else if hint == "Next Field" {
         TemplateFormState.step_field(mut st.overlay.tpl_form, false)

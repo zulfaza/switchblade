@@ -575,12 +575,34 @@ jobs:
           pattern: sign-windows
           digests: sign-windows=${{ needs.sign-windows.outputs.digest }}
       - &install-inno
-        name: Install Inno Setup 6.7.1
+        name: Install Inno Setup 6.7.1 (SHA-256 verified)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          choco upgrade innosetup --version=6.7.1 --allow-downgrade -y --no-progress
-          if ($LASTEXITCODE -ne 0) { throw "choco failed to install Inno Setup 6.7.1 (exit $LASTEXITCODE)." }
+          $version = '6.7.1'
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_1/innosetup-$version.exe"
+          $expectedSha256 = '4d11e8050b6185e0d49bd9e8cc661a7a59f44959a621d31d11033124c4e8a7b0'
+          $installer = Join-Path $env:RUNNER_TEMP "innosetup-$version.exe"
+          $installDir = Join-Path $env:RUNNER_TEMP "inno-setup-$version"
+          try {
+            curl.exe -fsSL --retry 3 --retry-delay 2 -o $installer $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download Inno Setup $version (exit $LASTEXITCODE)." }
+            $actualSha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha256 -cne $expectedSha256) {
+              throw "Inno Setup $version SHA-256 mismatch: expected $expectedSha256, got $actualSha256."
+            }
+            $proc = Start-Process -FilePath $installer `
+              -ArgumentList @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/PORTABLE=1', "/DIR=`"$installDir`"") `
+              -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Inno Setup $version installer failed (exit $($proc.ExitCode))." }
+          } finally {
+            Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+          }
+          $iscc = Join-Path $installDir 'ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            throw "Expected ISCC.exe at $iscc after installing Inno Setup $version."
+          }
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Extract the unsigned setup engine
         shell: pwsh
         run: |
@@ -597,6 +619,7 @@ jobs:
             -SourceDir $src `
             -OutDir $out `
             -Version $env:SWITCHBLADE_VERSION `
+            -IsccPath $env:ISCC_PATH `
             -ExtractSignedEngine
           if ($LASTEXITCODE -ne 0) { throw "build-windows-installer.ps1 -ExtractSignedEngine failed (exit $LASTEXITCODE)." }
           Get-ChildItem -LiteralPath $out -Force | Where-Object { $_.Name -notlike 'uninst-*.e32' } | Remove-Item -Recurse -Force
@@ -743,6 +766,7 @@ jobs:
             -SourceDir $bundle `
             -OutDir $instOut `
             -Version $ver `
+            -IsccPath $env:ISCC_PATH `
             -SignedEngineDir $engineDir
           if ($LASTEXITCODE -ne 0) { throw "build-windows-installer.ps1 failed (exit $LASTEXITCODE)." }
 

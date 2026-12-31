@@ -37,6 +37,10 @@ pub struct ConvertAnswer {
     pub money: bool = false,
 }
 
+/// `typed` reads the query and writes plain amounts; `money` writes money and coins.
+@derive(Copy)
+priv struct ConvMarks { typed: NumberStyle = NumberStyle.CommaDot, money: NumberStyle = NumberStyle.CommaDot }
+
 pub struct ConvUnit {
     pub kind: ConvKind,
     pub scale: f64,
@@ -167,6 +171,11 @@ priv fn conv_lookup_with(word: str, rates: RateTable) -> Option<ConvUnit> {
 /// Read a signed decimal literal using the shared calculator scanner (supports `.` and unambiguous
 /// `,` decimals, `,` thousands separators, and dot-grouped `1.234,56`).
 priv fn conv_parse_number(s: str, at: u64) -> Option<ConvNumber> {
+    conv_parse_number_in(s, at, NumberStyle.CommaDot)
+}
+
+/// Locale-aware form of `conv_parse_number`, honoring `style`'s thousands and decimal separators.
+priv fn conv_parse_number_in(s: str, at: u64, style: NumberStyle) -> Option<ConvNumber> {
     let i: u64 = at
     let negative: bool = false
     if i < s.len() && s.byte(i) == '-' {
@@ -175,7 +184,7 @@ priv fn conv_parse_number(s: str, at: u64) -> Option<ConvNumber> {
     } else if i < s.len() && s.byte(i) == '+' {
         i = i + 1
     }
-    let span = calc_scan_decimal(s, i, false, true) ?? return .None
+    let span = calc_scan_decimal_in(s, i, false, true, style) ?? return .None
     let mag = calc_parse_span(s, i, span, 0) ?? return .None
     if !is_finite_f64(mag) { return .None }
     let value: f64 = if negative { -mag } else { mag }
@@ -249,8 +258,8 @@ priv const CONV_PFX_VOLUME: [(str, str); 15] = [
     ("teaspoons", "tsp"), ("tsp", "tsp"), ("floz", "floz"), ("fl oz", "floz"),
 ]
 priv const CONV_PFX_TIME: [(str, str); 13] = [
-    ("milliseconds", "ms"), ("ms", "ms"), ("seconds", "s"), ("sec", "s"),
-    ("minutes", "min"), ("hours", "hr"), ("hr", "hr"), ("days", "d"),
+    ("minutes", "min"), ("milliseconds", "ms"), ("ms", "ms"), ("seconds", "s"), ("sec", "s"),
+    ("hours", "hr"), ("hr", "hr"), ("days", "d"),
     ("weeks", "wk"), ("wk", "wk"), ("months", "mo"), ("years", "yr"), ("yr", "yr"),
 ]
 priv const CONV_PFX_SPEED: [(str, str); 8] = [
@@ -342,6 +351,9 @@ priv fn conv_resolve_target(from_unit: ConvUnit, dst_text: str, rates: RateTable
     if from_unit.kind is ConvKind.Css && dst_text == "pt" {
         return conv_match("csspt")
     }
+    if from_unit.kind is ConvKind.Time && dst_text == "m" {
+        return conv_match("min")
+    }
     if moneyy {
         if conv_match_extra_fiat(dst_text, rates) is .Some(fx) { return .Some(fx) }
     }
@@ -359,7 +371,7 @@ priv fn conv_byte_target(bytes: f64) -> Option<ConvUnit> {
 }
 
 /// Companion binary value (and next decimal unit when >= 0.1 of it) for bare byte queries.
-priv fn conv_bytes_note(bytes: f64, to_label: str) -> str {
+priv fn conv_bytes_note(bytes: f64, to_label: str, style: NumberStyle) -> str {
     let a = bytes.abs()
     if a < 1_000.0 { return "" }
     let (bin_scale, bin_lbl, next_scale, next_lbl): (f64, str, f64, str) = match to_label {
@@ -369,9 +381,9 @@ priv fn conv_bytes_note(bytes: f64, to_label: str) -> str {
         "TB" => (1_099_511_627_776.0, "TiB", 0.0, "")
         _ => return ""
     }
-    let bin = "${fmt_decimal_trimmed(bytes / bin_scale, 2)} $bin_lbl"
+    let bin = "${conv_display_num(fmt_decimal_trimmed(bytes / bin_scale, 2), style)} $bin_lbl"
     if next_scale > 0.0 && a * 10.0 >= next_scale {
-        "$bin · ${fmt_decimal_trimmed(bytes / next_scale, 2)} $next_lbl"
+        "$bin · ${conv_display_num(fmt_decimal_trimmed(bytes / next_scale, 2), style)} $next_lbl"
     } else {
         bin
     }
@@ -418,16 +430,15 @@ priv fn conv_counterpart(u: ConvUnit, value: f64, rates: RateTable, default_curr
 }
 
 
-priv fn conv_parse_query(raw: str, lower: str, rates: RateTable, default_currency: str) -> Option<ConvQuery> {
-    if conv_currency_symbol_at(lower, 0) is .Some((code, start_at)) {
-        let num = conv_parse_money_number(lower, skip_spaces(lower, start_at), false) ?? return Option<ConvQuery>.None
+priv fn conv_parse_query(raw: str, lower: str, rates: RateTable, default_currency: str, style: NumberStyle) -> Option<ConvQuery> {
+    if conv_parse_prefix_money(lower, 0, style) is .Some((code, num)) {
         let from_unit = conv_match_with(code, rates) ?? return Option<ConvQuery>.None
         return conv_tail_query(raw, lower, num, from_unit, skip_spaces(lower, num.end), rates, default_currency, false)
     }
-    if conv_parse_shorthand_money(raw, lower, 0, rates) is .Some((num, from_unit, after, need_explicit)) {
+    if conv_parse_shorthand_money(raw, lower, 0, rates, style) is .Some((num, from_unit, after, need_explicit)) {
         return conv_tail_query(raw, lower, num, from_unit, after, rates, default_currency, need_explicit)
     }
-    let num = conv_parse_number(lower, 0) ?? return Option<ConvQuery>.None
+    let num = conv_parse_number_in(lower, 0, style) ?? return Option<ConvQuery>.None
     let src_at = skip_spaces(lower, num.end)
     let src = conv_parse_unit_token(lower, src_at) ?? return Option<ConvQuery>.None
     let raw_src = conv_raw_token_text(raw, lower, src_at)
@@ -479,11 +490,28 @@ priv fn conv_query(value: f64, from: ConvUnit, to: ConvUnit, implicit: bool) -> 
     Option<ConvQuery>.Some(ConvQuery { value, from: from.clone(), to: to.clone(), implicit })
 }
 
-/// Four fractional digits at most, falling back to scientific notation for tiny non-zero values, never "-0".
+/// Up to four fractional digits at or above 0.01, four significant digits down to 0.0001, and
+/// scientific notation below 0.0001; trailing zeros are trimmed and "-0" is never emitted.
 priv fn conv_format(x: f64) -> str {
     if x == 0.0 { return "0" }
-    let out: str = fmt_decimal_trimmed(x, 4)
+    let a = x.abs()
+    if a < 0.0001 { return fmt_sci(x, 3) }
+    let digits: u8 = if a >= 0.01 { 4 } else if a >= 0.001 { 6 } else { 7 }
+    let out: str = fmt_decimal_trimmed(x, digits)
     if out == "0" { fmt_sci(x, 3) } else { out }
+}
+
+/// Rewrite the decimal point of a plain ungrouped decimal string to `style`'s decimal separator
+/// so displayed unit values round-trip in decimal-comma regions without adding thousands grouping.
+priv fn conv_display_num(s: str, style: NumberStyle) -> str {
+    let (_, dec) = locale_number_seps(style)
+    if dec == '.' || !calc_is_plain_decimal(s) { return s.clone() }
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        buf.push_byte(if b == '.' { dec } else { b })
+    }
+    bytes_into_str(buf)
 }
 
 /// The sign a currency is written with ahead of its amount, or "" for one shown by its code.
@@ -601,28 +629,39 @@ priv fn eval_convert_with(query: str, rates: RateTable, default_currency: str) -
     eval_convert_in(query, rates, default_currency, LocaleFormat {})
 }
 
-/// Locale-aware form of `eval_convert_with`, formatting displayed currency and crypto amounts
-/// with `fmt.numbers` while keeping `copy_text` as a plain ungrouped dot-decimal value.
+/// Locale-aware form of `eval_convert_with`, formatting displayed currency, crypto, and unit
+/// amounts with `fmt.numbers` while keeping `copy_text` as a plain ungrouped dot-decimal value.
 priv fn eval_convert_in(query: str, rates: RateTable, default_currency: str, fmt: LocaleFormat) -> Option<ConvertAnswer> {
-    if eval_convert_single(query, rates, default_currency, fmt) is .Some(ans) { return .Some(ans) }
-    if eval_quantity(query, rates) is .Some(ans) { return .Some(number_money_answer(ans, fmt.numbers)) }
-    eval_calc_phrase(query, rates, default_currency, fmt)
+    eval_convert_marked(query, rates, default_currency, ConvMarks { typed: fmt.numbers, money: fmt.numbers })
 }
 
-priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str, fmt: LocaleFormat) -> Option<ConvertAnswer> {
+/// Evaluate a conversion, a calculation on quantities or an everyday phrase in `marks`.
+priv fn eval_convert_marked(query: str, rates: RateTable, default_currency: str, marks: ConvMarks) -> Option<ConvertAnswer> {
+    if eval_convert_single(query, rates, default_currency, marks) is .Some(ans) { return .Some(ans) }
+    if eval_quantity(query, rates) is .Some(ans) { return .Some(number_money_answer(ans, marks.money)) }
+    eval_calc_phrase(query, rates, default_currency, marks)
+}
+
+priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str, marks: ConvMarks) -> Option<ConvertAnswer> {
     let lead = skip_spaces(query, 0)
     if lead >= query.len() || !conv_number_start(query, lead) { return .None }
     let text: str = std.text.trim(query)
     let lower: str = std.text.lower(text)
     if eval_convert_density(lower) is .Some(px) { return .Some(px) }
-    if conv_parse_feet_inches(text, lower, rates, default_currency) is .Some(fi) {
+    if conv_parse_feet_inches(text, lower, rates, default_currency, marks.typed) is .Some(fi) {
         return Option<ConvertAnswer>.Some(fi)
     }
-    let (parts, exact_lit) = match conv_parse_query(text, lower, rates, default_currency) {
-        .Some(q) => (q, true)
-        .None => (conv_parse_expr_query(text, lower, rates) ?? return .None, false)
+    let (parts, exact_lit, post_tail) = match conv_parse_query(text, lower, rates, default_currency, marks.typed) {
+        .Some(q) => (q, true, "")
+        .None => match conv_parse_expr_query(text, lower, rates, marks.typed) {
+            .Some(q) => (q, false, "")
+            .None => {
+                let (q, tail) = conv_parse_post_tail(text, lower, rates, default_currency, marks.typed) ?? return .None
+                (q, false, tail)
+            }
+        }
     }
-    let result: f64 = if parts.from.kind is ConvKind.Temp && parts.to.kind is ConvKind.Temp {
+    let converted: f64 = if parts.from.kind is ConvKind.Temp && parts.to.kind is ConvKind.Temp {
         conv_temp(parts.value, parts.from.label, parts.to.label)
     } else if parts.from.kind is ConvKind.Fuel {
         conv_fuel(parts.value, parts.from, parts.to)
@@ -637,9 +676,13 @@ priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str,
         let base: f64 = parts.value * parts.from.scale + parts.from.shift
         (base - parts.to.shift) / parts.to.scale
     }
-    if result != result || result == (1.0 / 0.0) || result == (-1.0 / 0.0) {
-        return Option<ConvertAnswer>.None
+    if !is_finite_f64(converted) { return Option<ConvertAnswer>.None }
+    let result: f64 = if post_tail.len() > 0 {
+        conv_expr_apply_tail(converted, post_tail, marks.typed, true) ?? return .None
+    } else {
+        converted
     }
+    if !is_finite_f64(result) { return Option<ConvertAnswer>.None }
     let to_money: bool = parts.to.kind is ConvKind.Money
     let to_crypto: bool = parts.to.kind is ConvKind.Crypto
     let from_crypto: bool = parts.from.kind is ConvKind.Crypto
@@ -651,18 +694,19 @@ priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str,
         let rate_day: i64 = if has_crypto && rates.crypto_fetched_s > 0 {
             dt_floor_div(rates.crypto_fetched_s, DT_DAY_S)
         } else {
-            rates.fiat_day
+            rates_fiat_pair_day(rates, from_code, to_code)
         }
         let note: str = if rate_day > 0 { "Rate · ${dt_ymd(rate_day)}" } else { "Reference rate" }
-        let subtitle: str = if parts.from.kind is ConvKind.Money {
-            conv_money_text_in(conv_money_precise(parts.value), from_code, fmt.numbers)
+        let base_sub: str = if parts.from.kind is ConvKind.Money {
+            conv_money_text_in(conv_money_precise(parts.value), from_code, marks.money)
         } else {
-            "${locale_group_number(conv_crypto_amount(parts.value), fmt.numbers)} $from_code"
+            "${locale_group_number(conv_crypto_amount(parts.value), marks.money)} $from_code"
         }
+        let subtitle: str = if post_tail.len() > 0 { "$base_sub to $to_code $post_tail" } else { base_sub }
         if to_money {
             if result == 0.0 || result.abs() >= 0.01 || conv_money_is_whole(to_code) {
                 return Option<ConvertAnswer>.Some(ConvertAnswer {
-                        title: conv_money_text_in(conv_money_amount(result, to_code), to_code, fmt.numbers),
+                        title: conv_money_text_in(conv_money_amount(result, to_code), to_code, marks.money),
                         subtitle,
                         copy_text: fmt_decimal_trimmed(result, if conv_money_is_whole(to_code) { 0 } else { 2 }),
                         category,
@@ -671,16 +715,23 @@ priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str,
                     })
             }
             let copy_text: str = conv_money_precise(result)
-            return Option<ConvertAnswer>.Some(ConvertAnswer { title: conv_money_text_in(copy_text, to_code, fmt.numbers), subtitle, copy_text, category, note, money: true })
+            return Option<ConvertAnswer>.Some(ConvertAnswer { title: conv_money_text_in(copy_text, to_code, marks.money), subtitle, copy_text, category, note, money: true })
         }
         let crypto_copy: str = conv_crypto_amount(result)
-        let crypto_title: str = "${locale_group_number(crypto_copy, fmt.numbers)} $to_code"
+        let crypto_title: str = "${locale_group_number(crypto_copy, marks.money)} $to_code"
         return Option<ConvertAnswer>.Some(ConvertAnswer { title: crypto_title, subtitle, copy_text: crypto_copy, category, note, money: true })
     }
-    let copy_text: str = if exact_lit { conv_exact_pow10(lower, parts.from, parts.to) ?? conv_format(result) } else { conv_format(result) }
-    let title: str = "$copy_text ${parts.to.label}"
-    let subtitle: str = "${conv_format(parts.value)} ${parts.from.label}"
-    let note: str = if parts.implicit && parts.from.label == "B" { conv_bytes_note(parts.value, parts.to.label) } else { "" }
+    let copy_text: str = if post_tail.len() > 0 {
+        conv_format(result)
+    } else if exact_lit {
+        conv_exact_pow10(lower, parts.from, parts.to, marks.typed) ?? conv_format(result)
+    } else {
+        conv_exact_pow10_expr(text, lower, parts.to, rates, marks.typed) ?? conv_format(result)
+    }
+    let title: str = "${conv_display_num(copy_text, marks.typed)} ${parts.to.label}"
+    let base_sub: str = "${conv_display_num(conv_format(parts.value), marks.typed)} ${parts.from.label}"
+    let subtitle: str = if post_tail.len() > 0 { "$base_sub to ${parts.to.label} $post_tail" } else { base_sub }
+    let note: str = if parts.implicit && parts.from.label == "B" { conv_bytes_note(parts.value, parts.to.label, marks.typed) } else { "" }
     Option<ConvertAnswer>.Some(ConvertAnswer { title, subtitle, copy_text, category: "Convert", note })
 }
 
@@ -694,27 +745,38 @@ priv fn conv_missing_crypto_index(unit: ConvUnit, rates: RateTable) -> Option<u6
 /// Non-copyable status answer for a valid crypto conversion whose coin rate is missing in `rates`,
 /// paired with the missing coin's ticker code for its `crypto:<code>` row key.
 priv fn eval_convert_crypto_status(query: str, rates: RateTable, loading: bool, default_currency: str) -> Option<(ConvertAnswer, str)> {
-    eval_convert_crypto_status_in(query, rates, loading, default_currency, LocaleFormat {})
+    eval_convert_crypto_status_marked(query, rates, loading, default_currency, ConvMarks {})
 }
 
 priv fn eval_convert_crypto_status_in(query: str, rates: RateTable, loading: bool, default_currency: str, fmt: LocaleFormat) -> Option<(ConvertAnswer, str)> {
+    eval_convert_crypto_status_marked(query, rates, loading, default_currency, ConvMarks { typed: fmt.numbers, money: fmt.numbers })
+}
+
+priv fn eval_convert_crypto_status_marked(query: str, rates: RateTable, loading: bool, default_currency: str, marks: ConvMarks) -> Option<(ConvertAnswer, str)> {
     let lead = skip_spaces(query, 0)
     if lead >= query.len() || !conv_number_start(query, lead) { return .None }
     let text: str = std.text.trim(query)
     let lower: str = std.text.lower(text)
     let probe = RateTable { fiat_usd_per: rates.fiat_usd_per, extra_fiat: rates.extra_fiat.clone(), crypto_usd_per: [1.0; 14] }
-    let parts = match conv_parse_query(text, lower, probe, default_currency) {
+    let parts = match conv_parse_query(text, lower, probe, default_currency, marks.typed) {
         .Some(q) => q
-        .None => conv_parse_expr_query(text, lower, probe) ?? return .None
+        .None => match conv_parse_expr_query(text, lower, probe, marks.typed) {
+            .Some(q) => q
+            .None => {
+                let (q, tail) = conv_parse_post_tail(text, lower, probe, default_currency, marks.typed) ?? return .None
+                let _ = conv_expr_apply_tail(1.0, tail, marks.typed, true) ?? return .None
+                q
+            }
+        }
     }
     let missing = match conv_missing_crypto_index(parts.from, rates) {
         .Some(i) => i
         .None => conv_missing_crypto_index(parts.to, rates) ?? return .None
     }
     let subtitle: str = if parts.from.kind is ConvKind.Money {
-        conv_money_text_in(conv_money_precise(parts.value), parts.from.label, fmt.numbers)
+        conv_money_text_in(conv_money_precise(parts.value), parts.from.label, marks.money)
     } else {
-        "${locale_group_number(conv_crypto_amount(parts.value), fmt.numbers)} ${parts.from.label}"
+        "${locale_group_number(conv_crypto_amount(parts.value), marks.money)} ${parts.from.label}"
     }
     let ans = ConvertAnswer {
         title: if loading { "Fetching USD price" } else { "USD price unavailable" },

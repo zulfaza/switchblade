@@ -228,30 +228,61 @@ pub struct UpdateState {
     pub work_root: str = ""
     pub replaceable_ok: bool = false
     pub replaceable_err: str = ""
+    pub off_reason: str = ""
     pub status: UpdateStatus = UpdateStatus.Off
     pub etag: str = ""
     pub cached_manifest: str = ""
     pub available: Option<AvailableUpdate> = Option<AvailableUpdate>.None
     pub staged: Option<StagedUpdate> = Option<StagedUpdate>.None
     pub refused: Option<RefusedUpdate> = Option<RefusedUpdate>.None
+    pub attempted_sha: str = ""
     pub failures: u64 = 0
     pub next_check_s: i64 = 0
     pub busy_since_s: i64 = 0
     pub last_idle_poll_s: i64 = 0
     pub asked: bool = false
+    pub install_after_stage: bool = false
 }
 
 pub fn UpdateState.new_off() -> UpdateState { UpdateState {} }
-
-/// The status as Check for Updates shows it: an idle updater only checks by itself while the switch is on.
-pub fn UpdateState.summary(st: UpdateState) -> str {
-    if st.status is UpdateStatus.Idle && !st.automatic { "Automatic checks are off" } else { st.status.summary() }
-}
 
 /// Whether the background check is due. It never is while automatic updates are off; a manual check still runs.
 @budget(max_heap_allocs: 0)
 priv fn update_check_due(st: UpdateState, now_s: i64) -> bool {
     st.automatic && !st.status.is_busy() && st.next_check_s > 0 && now_s >= st.next_check_s
+}
+
+priv fn update_off_pill_state(reason: str) -> str {
+    let low = std.text.lower(reason)
+    if std.text.contains(low, "package manager") {
+        "Package manager"
+    } else if std.text.contains(low, "appimage") {
+        "AppImage"
+    } else {
+        "Unavailable"
+    }
+}
+
+pub fn UpdateState.off_message(st: UpdateState) -> str {
+    if st.off_reason.len() > 0 { st.off_reason.clone() } else { UPDATE_OFF_MESSAGE }
+}
+
+/// The status as Check for Updates shows it: an idle updater only checks by itself while the switch is on.
+pub fn UpdateState.summary(st: UpdateState) -> str {
+    match st.status {
+        UpdateStatus.Off => st.off_message()
+        UpdateStatus.Idle => if st.automatic { st.status.summary() } else { "Automatic checks are off" }
+        _ => st.status.summary()
+    }
+}
+
+pub fn UpdateState.pill_label(st: UpdateState) -> str {
+    if (st.status is UpdateStatus.Off) && st.off_reason.len() > 0 {
+        let state = update_off_pill_state(st.off_reason)
+        if st.version.len() > 0 { "v${st.version} · $state" } else { state }
+    } else {
+        st.status.pill_label(st.version)
+    }
 }
 
 priv fn update_is_release_channel(ch: str) -> bool {
@@ -324,13 +355,23 @@ priv fn update_init_state_with_build(
     let svc = if has_override { env.override_service.clone() } else { SWITCHBLADE_RELEASE_SERVICE }
     let is_linux = env.running_team == SWITCHBLADE_LINUX_TEAM
     let is_windows = env.running_team == SWITCHBLADE_WINDOWS_TEAM
-    let eligible = if is_linux || is_windows {
-        env.bundle_path.len() > 0 && env.replaceable_ok && (update_is_release_channel(build_ch) || has_override)
+    let has_exe = env.bundle_path.len() > 0
+    let release_build = if is_linux || is_windows {
+        update_is_release_channel(build_ch) || has_override
     } else {
-        let signed_release = env.running_team == SWITCHBLADE_RELEASE_TEAM && env.bundle_path.len() > 0
-        signed_release || has_override
+        env.running_team == SWITCHBLADE_RELEASE_TEAM || has_override
+    }
+    let eligible = if is_linux || is_windows {
+        has_exe && env.replaceable_ok && release_build
+    } else {
+        (env.running_team == SWITCHBLADE_RELEASE_TEAM && has_exe) || has_override
     }
     let enabled = (run_mode is UpdateRunMode.Live) && !env.disabled_by_policy && home.len() > 0 && eligible
+    let off_reason = if !enabled && (run_mode is UpdateRunMode.Live) && release_build && has_exe && !env.replaceable_ok {
+        if env.replaceable_err.len() > 0 { env.replaceable_err.clone() } else { "Switchblade cannot update itself here" }
+    } else {
+        ""
+    }
     UpdateState {
         signing_pending: env.signing_pending && run_mode is UpdateRunMode.Live,
         enabled,
@@ -346,6 +387,7 @@ priv fn update_init_state_with_build(
         work_root: update_work_root_for_env(env, home),
         replaceable_ok: env.replaceable_ok,
         replaceable_err: env.replaceable_err.clone(),
+        off_reason,
         status: if enabled { UpdateStatus.Idle } else { UpdateStatus.Off },
         next_check_s: if enabled { now_s + UPDATE_FIRST_CHECK_S } else { 0 },
     }
@@ -366,6 +408,7 @@ priv fn update_init_state(
 priv fn update_settle(mut st: UpdateState, toast_if_asked: str) -> str {
     let t = if st.asked { toast_if_asked.clone() } else { "" }
     st.asked = false
+    st.install_after_stage = false
     st.busy_since_s = 0
     t
 }
@@ -396,6 +439,7 @@ priv fn update_begin_check(mut st: UpdateState, asked: bool, now_s: i64) -> Upda
     }
     if st.status.is_busy() { return UpdateAction.None }
     st.asked = asked
+    st.install_after_stage = false
     st.status = UpdateStatus.Checking
     st.busy_since_s = now_s
     UpdateAction.Fetch {
@@ -421,6 +465,7 @@ priv fn update_start_stage(mut st: UpdateState, move url: str, version: str, tar
 priv fn update_begin_install(mut st: UpdateState, now_s: i64) -> UpdateAction {
     if !st.enabled || st.status.is_busy() { return UpdateAction.None }
     if st.staged is .Some(s) {
+        st.install_after_stage = false
         st.status = UpdateStatus.Installing { version: s.version.clone() }
         st.busy_since_s = now_s
         return UpdateAction.Install {
@@ -442,6 +487,7 @@ priv fn update_begin_install(mut st: UpdateState, now_s: i64) -> UpdateAction {
             st.status = UpdateStatus.Failed { message: "invalid download URL" }
             return UpdateAction.None
         }
+        st.install_after_stage = true
         return update_start_stage(mut st, url, ver, tgt, now_s)
     }
     UpdateAction.None
@@ -508,16 +554,21 @@ priv fn update_apply_wire_event(mut st: UpdateState, rec: str, now_s: i64) -> Up
             st.etag = candidate_etag
             st.cached_manifest = manifest_text
         }
-        st.failures = 0
         st.next_check_s = now_s + update_next_check_after_s(st.channel, 0)
         match dec {
             ReleaseDecision.None { .. } | ReleaseDecision.Notify { .. } => {
+                st.failures = 0
+                st.attempted_sha = ""
                 st.available = Option<AvailableUpdate>.None
                 let discard_dir = update_discard_staged(mut st)
                 st.status = UpdateStatus.UpToDate
                 UpdateEventResult { discard_dir, toast: update_settle(mut st, "Switchblade is up to date") }
             }
             ReleaseDecision.Install { version, target, .. } => {
+                if st.attempted_sha != target.sha256 {
+                    st.failures = 0
+                    st.attempted_sha = target.sha256.clone()
+                }
                 if st.refused is .Some(rf) {
                     if rf.sha256 == target.sha256 {
                         return update_fail(mut st, rf.reason.clone(), now_s)
@@ -525,6 +576,8 @@ priv fn update_apply_wire_event(mut st: UpdateState, rec: str, now_s: i64) -> Up
                     st.refused = Option<RefusedUpdate>.None
                 }
                 if st.staged is .Some(s) && s.sha256 == target.sha256 {
+                    st.failures = 0
+                    st.attempted_sha = ""
                     st.status = UpdateStatus.Ready { version: version.clone() }
                     return UpdateEventResult { toast: update_settle(mut st, "Switchblade $version is ready to install") }
                 }
@@ -533,6 +586,8 @@ priv fn update_apply_wire_event(mut st: UpdateState, rec: str, now_s: i64) -> Up
                     return update_fail(mut st, msg, now_s)
                 }
                 if !st.automatic {
+                    st.failures = 0
+                    st.attempted_sha = ""
                     let discard_dir = update_discard_staged(mut st)
                     st.available = Option<AvailableUpdate>.Some(AvailableUpdate { version: version.clone(), target })
                     st.status = UpdateStatus.Available { version: version.clone() }
@@ -555,8 +610,16 @@ priv fn update_apply_wire_event(mut st: UpdateState, rec: str, now_s: i64) -> Up
         st.available = Option<AvailableUpdate>.None
         st.staged = Option<StagedUpdate>.Some(StagedUpdate { version: ver.clone(), sha256: sha, dir, app })
         st.failures = 0
+        st.attempted_sha = ""
         st.status = UpdateStatus.Ready { version: ver.clone() }
-        UpdateEventResult { discard_dir, toast: update_settle(mut st, "Switchblade $ver is ready to install") }
+        let install_now = st.install_after_stage
+        st.install_after_stage = false
+        if install_now && st.enabled {
+            let action = update_begin_install(mut st, now_s)
+            UpdateEventResult { action, discard_dir }
+        } else {
+            UpdateEventResult { discard_dir, toast: update_settle(mut st, "Switchblade $ver is ready to install") }
+        }
     } else if tag == "FETCH_ERR" || tag == "STAGE_ERR" {
         let msg = if cols.len() >= 2 { tsv_unescape(cols[1]) } else { "update check failed" }
         update_fail(mut st, msg, now_s)

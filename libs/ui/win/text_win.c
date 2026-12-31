@@ -26,7 +26,10 @@
 #endif
 #include "ui_win.h"
 #include "dwrite_c.h"
+#include "text_bidi_win_core.h"
 #include "../ui_ime.h"
+
+_Static_assert(sizeof(WCHAR) == sizeof(uint16_t), "WCHAR must be 16-bit UTF-16");
 #include "compat/ui_clips.h"
 #include <math.h>
 #include <stdio.h>
@@ -338,6 +341,7 @@ typedef struct CTextSource {
     const WCHAR              *text;
     uint32_t                  len;
     const WCHAR              *locale;
+    DWRITE_READING_DIRECTION  dir;
 } CTextSource;
 
 static HRESULT STDMETHODCALLTYPE src_qi(IDWriteTextAnalysisSource *This, REFIID riid, void **ppv) {
@@ -369,8 +373,8 @@ static HRESULT STDMETHODCALLTYPE src_text_before(IDWriteTextAnalysisSource *This
 }
 
 static DWRITE_READING_DIRECTION STDMETHODCALLTYPE src_dir(IDWriteTextAnalysisSource *This) {
-    (void)This;
-    return DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+    CTextSource *s = (CTextSource *)This;
+    return s->dir;
 }
 
 static HRESULT STDMETHODCALLTYPE src_locale(IDWriteTextAnalysisSource *This, UINT32 pos, UINT32 *len, const WCHAR **locale) {
@@ -403,6 +407,8 @@ typedef struct CTextSink {
     ScriptRun               runs[SCRIPT_CAP];
     uint32_t                count;
     bool                    overflow;
+    uint8_t                *bidi_levels;
+    uint32_t                bidi_len;
 } CTextSink;
 
 static HRESULT STDMETHODCALLTYPE sink_qi(IDWriteTextAnalysisSink *This, REFIID riid, void **ppv) {
@@ -428,7 +434,15 @@ static HRESULT STDMETHODCALLTYPE sink_set_script(IDWriteTextAnalysisSink *This, 
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE sink_set_lb(IDWriteTextAnalysisSink *This, UINT32 p, UINT32 l, const void *b) { (void)This; (void)p; (void)l; (void)b; return S_OK; }
-static HRESULT STDMETHODCALLTYPE sink_set_bidi(IDWriteTextAnalysisSink *This, UINT32 p, UINT32 l, UINT8 e, UINT8 r) { (void)This; (void)p; (void)l; (void)e; (void)r; return S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_set_bidi(IDWriteTextAnalysisSink *This, UINT32 p, UINT32 l, UINT8 e, UINT8 r) {
+    (void)e;
+    CTextSink *sk = (CTextSink *)This;
+    if (sk->bidi_levels && p < sk->bidi_len && l > 0u) {
+        uint32_t n = l <= sk->bidi_len - p ? l : (sk->bidi_len - p);
+        memset(sk->bidi_levels + p, r, (size_t)n);
+    }
+    return S_OK;
+}
 static HRESULT STDMETHODCALLTYPE sink_set_num(IDWriteTextAnalysisSink *This, UINT32 p, UINT32 l, void *s) { (void)This; (void)p; (void)l; (void)s; return S_OK; }
 
 static const IDWriteTextAnalysisSinkVtbl g_sink_vtbl = {
@@ -1491,7 +1505,43 @@ static uint32_t shape_utf16(
     if (!primary_face) primary_face = slot->face;
     bool keep_primary = slot->axis_weight || (primary_face != slot->face);
 
-    CTextSource src = { .iface = { &g_src_vtbl }, .text = wstr, .len = wlen, .locale = t->locale };
+    bool has_bidi = ui_win_u16_has_bidi((const uint16_t *)wstr, wlen);
+    DWRITE_READING_DIRECTION para_dir =
+        (has_bidi && ui_win_u16_base_is_rtl((const uint16_t *)wstr, wlen))
+            ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+            : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+    CTextSource src = {
+        .iface = { &g_src_vtbl }, .text = wstr, .len = wlen, .locale = t->locale, .dir = para_dir,
+    };
+    uint8_t bidi_stack[256];
+    uint8_t *bidi_heap = NULL;
+    uint8_t *bidi_levels = NULL;
+    uint8_t g_lvl_stack[256];
+    uint8_t *g_lvl_heap = NULL;
+    uint8_t *g_levels = NULL;
+    uint32_t g_lvl_cap = 0u;
+    if (has_bidi) {
+        if (wlen <= (uint32_t)sizeof(bidi_stack)) {
+            memset(bidi_stack, 0, (size_t)wlen);
+            bidi_levels = bidi_stack;
+        } else {
+            bidi_heap = (uint8_t *)calloc((size_t)wlen, 1u);
+            bidi_levels = bidi_heap;
+        }
+        if (bidi_levels) {
+            CTextSink bsink;
+            memset(&bsink, 0, sizeof(bsink));
+            bsink.iface.lpVtbl = &g_sink_vtbl;
+            bsink.bidi_levels = bidi_levels;
+            bsink.bidi_len = wlen;
+            if (FAILED(t->analyzer->lpVtbl->AnalyzeBidi(t->analyzer, &src.iface, 0u, wlen, &bsink.iface))) {
+                bidi_levels = NULL;
+            } else {
+                g_levels = g_lvl_stack;
+                g_lvl_cap = (uint32_t)sizeof(g_lvl_stack);
+            }
+        }
+    }
     static DWRITE_FONT_FEATURE s_tab_feats[2] = {
         { DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1u },
         { DWRITE_FONT_FEATURE_TAG_LINING_FIGURES,  1u },
@@ -1607,7 +1657,12 @@ static uint32_t shape_utf16(
                 while (run_off < run_len) {
                     if (out_n >= SHAPE_MAX || oom) { complete = false; break; }
                     uint32_t rstart = run_start + run_off;
-                    uint32_t rlen = pick_shape_chunk_len(wstr, rstart, run_len - run_off);
+                    uint32_t sub_rem = bidi_levels
+                        ? ui_win_bidi_run_len(bidi_levels, rstart, run_len - run_off)
+                        : (run_len - run_off);
+                    uint32_t rlen = pick_shape_chunk_len(wstr, rstart, sub_rem);
+                    uint8_t run_level = bidi_levels ? bidi_levels[rstart] : 0u;
+                    BOOL is_rtl = (run_level & 1u) != 0u ? TRUE : FALSE;
                     run_off += rlen;
 
                     uint32_t max_g = (rlen * 3u) / 2u + 16u;
@@ -1628,7 +1683,7 @@ static uint32_t shape_utf16(
                         UINT32 feat_ranges = slot->tabular ? 1u : 0u;
                         actual = 0u;
                         hrg = t->analyzer->lpVtbl->GetGlyphs(
-                            t->analyzer, wstr + rstart, rlen, run_face, FALSE, FALSE,
+                            t->analyzer, wstr + rstart, rlen, run_face, FALSE, is_rtl,
                             &sink.runs[si].sa, t->locale, NULL, feats, feat_lens, feat_ranges,
                             max_g, t->sh_cmap, t->sh_tprops, t->sh_gids, t->sh_gprops, &actual
                         );
@@ -1649,7 +1704,7 @@ static uint32_t shape_utf16(
                     HRESULT hrp = t->analyzer->lpVtbl->GetGlyphPlacements(
                         t->analyzer, wstr + rstart, t->sh_cmap, t->sh_tprops, rlen,
                         t->sh_gids, t->sh_gprops, actual, run_face, run_em_quant,
-                        FALSE, FALSE, &sink.runs[si].sa, t->locale, p_feats, p_feat_lens, p_feat_ranges,
+                        FALSE, is_rtl, &sink.runs[si].sa, t->locale, p_feats, p_feat_lens, p_feat_ranges,
                         t->sh_advs, t->sh_offs
                     );
                     if (FAILED(hrp)) { complete = false; continue; }
@@ -1666,6 +1721,29 @@ static uint32_t shape_utf16(
                         oom = true;
                     }
                     if (ng == 0u) break;
+                    if (g_levels && out_n + ng > g_lvl_cap) {
+                        uint32_t ncap = g_lvl_cap;
+                        while (ncap < out_n + ng && ncap < SHAPE_MAX) {
+                            ncap = ncap > SHAPE_MAX / 2u ? SHAPE_MAX : (ncap * 2u);
+                        }
+                        if (ncap >= out_n + ng) {
+                            uint8_t *nb = g_lvl_heap
+                                ? (uint8_t *)realloc(g_lvl_heap, (size_t)ncap)
+                                : (uint8_t *)malloc((size_t)ncap);
+                            if (nb) {
+                                if (!g_lvl_heap && out_n > 0u) memcpy(nb, g_lvl_stack, (size_t)out_n);
+                                g_lvl_heap = nb;
+                                g_levels = nb;
+                                g_lvl_cap = ncap;
+                            } else {
+                                g_levels = NULL;
+                                complete = false;
+                            }
+                        } else {
+                            g_levels = NULL;
+                            complete = false;
+                        }
+                    }
 
                     uint32_t *glyph_cl = t->sh_glyph_cl;
                     memset(glyph_cl, 0xFF, (size_t)ng * sizeof(glyph_cl[0]));
@@ -1684,6 +1762,7 @@ static uint32_t shape_utf16(
                         uint32_t cl_tagged = (cl & ~UI_CLUSTER_FLAGS)
                             | (wstr[cl] == L' ' ? UI_CLUSTER_SPACE : 0u)
                             | ((run_is_symbol || cp_is_pua_icon(wstr, cl, wlen)) ? UI_CLUSTER_ICON : 0u);
+                        if (g_levels) g_levels[out_n] = run_level;
                         t->shaped[out_n++] = (ShapedGlyph){
                             .face = stored_face,
                             .face_id = run_face_id,
@@ -1691,7 +1770,7 @@ static uint32_t shape_utf16(
                             .em_q4 = run_em_q4,
                             .u16_cluster = cl_tagged,
                             .adv = t->sh_advs[gi],
-                            .dx = t->sh_offs[gi].advanceOffset,
+                            .dx = ui_win_bidi_glyph_dx(t->sh_offs[gi].advanceOffset, is_rtl != FALSE),
                             .dy = t->sh_offs[gi].ascenderOffset,
                         };
                         total_w += t->sh_advs[gi];
@@ -1709,6 +1788,12 @@ static uint32_t shape_utf16(
         pos += mapped_len;
     }
     if (pos < wlen) complete = false;
+    if (g_levels && out_n > 1u) {
+        ShapedGlyph swap_tmp;
+        ui_win_bidi_reorder_l2(t->shaped, sizeof(ShapedGlyph), g_levels, out_n, &swap_tmp);
+    }
+    free(g_lvl_heap);
+    free(bidi_heap);
 
     *out_width_px = total_w;
     if (out_all_interned) *out_all_interned = all_interned;
@@ -2389,21 +2474,11 @@ float ui_text_measure(
     return width_px / sc;
 }
 
-// Conservative superset of UAX #9 R, AL, AN, and explicit bidi format scalars
-// (matching libs/ui/tokens/bidi.blood). shape_utf16 shapes LTR only, so lines
-// containing any of these return 0 from ui_text_field_offsets to defer to
-// libs/ui/field/offsets.blood's UAX #9 bidi_offsets layout.
+// ui_text_field_offsets below assumes monotonic LTR cluster indices, so lines
+// containing any bidi scalar return 0 to defer to libs/ui/field_offsets.blood's
+// UAX #9 layout (matching shape_utf16's visual reordering).
 static bool cp_needs_bidi_fallback(uint32_t cp) {
-    if (cp < 0x0590u) return false;
-    if (cp <= 0x08FFu) return true;
-    if (cp == 0x200Fu) return true;
-    if (cp >= 0x202Au && cp <= 0x202Eu) return true;
-    if (cp >= 0x2066u && cp <= 0x2069u) return true;
-    if (cp >= 0xFB1Du && cp <= 0xFDFFu) return true;
-    if (cp >= 0xFE70u && cp <= 0xFEFEu) return true;
-    if (cp >= 0x10800u && cp <= 0x10FFFu) return true;
-    if (cp >= 0x1E800u && cp <= 0x1EFFFu) return true;
-    return false;
+    return ui_win_cp_needs_bidi(cp);
 }
 
 // Strictly validates UTF-8, rejects RTL/bidi scalars, and counts UTF-16 code units.

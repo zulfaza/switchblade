@@ -2,8 +2,8 @@
 /// (`[hooks]` `on_show` and `on_hide`).
 ///
 /// Hooks run strictly inside the existing fuel-metered WASM sandbox with tightened budgets and
-/// stripped grants: no query, no selection, no clipboard read/write, no calendar, no app or URL opening, and no
-/// ability to close or block the launcher panel.
+/// stripped grants: no query, no selection, no clipboard read/write, no calendar, no app or URL
+/// opening, no HTTP, no secrets, no notifications, and no ability to close or block the launcher panel.
 namespace switchblade
 
 priv const PLUGIN_HOOK_MAX_PLUGINS: u64 = 8
@@ -22,14 +22,15 @@ priv fn plugin_has_any_hook_pack(exts: ExtRegistry) -> bool {
 }
 
 /// Restrict a plugin's manifest grants for automatic lifecycle hook turns.
-/// Clipboard, selection, and outbound URL opening are always withheld without a user gesture.
+/// HTTP, secrets, notifications, clipboard, selection, and outbound URL opening
+/// are always withheld without a user gesture.
 priv fn plugin_hook_grants(grants: plugin.Grants) -> plugin.Grants {
     plugin.Grants {
-        http: grants.http.clone(),
+        http: [],
         clipboard: .None,
         store: grants.store,
-        secrets: grants.secrets,
-        notify: grants.notify,
+        secrets: false,
+        notify: false,
         open_schemes: [],
         selection: false,
         sensitive: grants.sensitive,
@@ -48,7 +49,7 @@ priv fn plugin_hook_config() -> plugin.host.Config {
 /// Build a `TurnInput` for a lifecycle hook without ever reading the user's clipboard.
 priv fn plugin_hook_make_turn(now_ns: u64) -> plugin.host.TurnInput needs { std.sys.Clock } {
     plugin.host.TurnInput {
-        now_ms: now_epoch_s() * 1000,
+        now_ms: now_epoch_ms(),
         mono_ms: now_ns / 1_000_000,
         clipboard_text: "",
         clipboard_html: "",
@@ -124,18 +125,14 @@ priv fn plugin_hook_spawn(
     if bytes.len() == 0 { return .None }
     let grants = plugin_hook_grants(pack.wasm_grants)
     let kv = if grants.store { plugin_load_kv(plugin_kv_path(st.home, pack.slug)) } else { plugin.host.PluginKv.new() }
-    let secrets = if grants.secrets { plugin_load_kv(plugin_secrets_path(st.home, pack.slug)) } else { plugin.host.PluginKv.new() }
+    let secrets = plugin.host.PluginKv.new()
     let turn = plugin_hook_make_turn(now_ns)
     let init_ctx = plugin.InitContext {
         trigger: .Lifecycle,
         plugin: plugin.Info { slug: pack.slug.clone(), version: pack.version.clone() },
         settings: saved.settings(pack.prefs),
         selection: .None,
-        env: plugin.Env {
-            platform: plugin_abi_platform(st.platform),
-            theme: plugin_abi_theme(st),
-            reduced_motion: st.panel.reduced_motion,
-        },
+        env: plugin_abi_env(st),
         now_ms: turn.now_ms,
         mono_ms: turn.mono_ms,
         last_trap: .None,
@@ -149,62 +146,25 @@ priv fn plugin_hook_spawn(
     }
 }
 
-/// Apply allowed effects from a lifecycle hook turn. Clipboard writes/pastes, URL opens, and
-/// `ClosePanel` are ignored so an automatic hook cannot hijack or block panel transitions.
-/// Returns `(ok, want_yield)`.
+/// Apply allowed effects from a lifecycle hook turn. HTTP, secret writes, toasts, clipboard
+/// writes/pastes, URL opens, and `ClosePanel` are ignored so a passive hook cannot talk to the
+/// network, touch secrets, notify, or hijack panel transitions. Returns `(ok, want_yield)`.
 priv fn plugin_hook_drain_outcome(
     mut st: LauncherState,
-    host: HostHandle,
     ctx: PluginRootEffectCtx,
     mut inst: plugin.host.PluginInstance,
-    mut req_map: Vec<(u64, u64)>,
     outcome: plugin.host.TurnOutcome,
-    allow_http_send: bool,
     now_ns: u64,
     depth: u32,
-) -> (bool, bool) needs { AppServices, std.sys.Clock } {
+) -> (bool, bool) needs { Store, plugin.host.Entropy, std.sys.Clock } {
     let follow_ups: Vec<plugin.Event> = []
     let want_yield = false
     for eff in outcome.effects {
         match eff {
-            .HttpSend(h) => {
-                if !allow_http_send { continue }
-                let flags: u64 = HTTP_NO_REDIRECT | (if h.stream { HTTP_STREAM } else { 0 })
-                let max_bytes: u64 = if h.stream { 0 } else { PLUGIN_HTTP_MAX_BYTES }
-                let headers: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(h.headers.len())
-                for hdr in h.headers {
-                    headers.push(HttpHeader { name: hdr.name.clone(), value: hdr.value.clone() })
-                }
-                let router_id = HttpRouter.alloc_id(mut st.live.http)
-                let spec = HttpSpec {
-                    method: h.method.clone(),
-                    url: h.url.clone(),
-                    flags,
-                    timeout_ms: h.timeout_ms.to_u64(),
-                    max_bytes,
-                    headers,
-                }
-                if host_http_send(host, router_id, spec, h.body.view_of()) {
-                    HttpRouter.register(mut st.live.http, router_id, HttpOwner.Plugin { instance_id: ctx.instance_id, plugin_req_id: h.req_id.raw })
-                    req_map.push((router_id, h.req_id.raw))
-                } else {
-                    follow_ups.push(.HttpDone {
-                        id: h.req_id,
-                        result: .Err(plugin.Error { kind: .Network, detail: "HTTP request failed to start" }),
-                    })
-                }
-            }
-            .HttpCancel(req_id) => {
-                if plugin_remove_req(mut req_map, req_id.raw) is .Some(router_id) {
-                    let _ = host_http_cancel(host, router_id)
-                    HttpRouter.remove(mut st.live.http, router_id)
-                }
-            }
-            .Toast { message } => plugin_root_toast(mut st, host, ctx.title, ctx.slug, message, now_ns)
             .StoreDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, mut inst, false)
-            .SecretsDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, mut inst, true)
             .YieldRequested => want_yield = true
-            .ClipWrite { .. } | .ClipPaste { .. } | .OpenUrl { .. } | .CalendarRead { .. } | .OpenApp { .. } | .ClosePanel => ()
+            .HttpSend(_) | .HttpCancel(_) | .Toast { .. } | .SecretsDirty
+            | .ClipWrite { .. } | .ClipPaste { .. } | .OpenUrl { .. } | .CalendarRead { .. } | .OpenApp { .. } | .ClosePanel => ()
         }
     }
     for ev in outcome.pending_events {
@@ -215,7 +175,7 @@ priv fn plugin_hook_drain_outcome(
             let turn = plugin_hook_make_turn(now_ns)
             match inst.send_event(ev, turn) {
                 .Ok(next_out) => {
-                    let (ok, sub_yield) = plugin_hook_drain_outcome(mut st, host, ctx, mut inst, mut req_map, next_out, allow_http_send, now_ns, depth + 1)
+                    let (ok, sub_yield) = plugin_hook_drain_outcome(mut st, ctx, mut inst, next_out, now_ns, depth + 1)
                     if sub_yield { want_yield = true }
                     if !ok { return (false, want_yield) }
                 }
@@ -268,7 +228,7 @@ priv fn app_plugin_hooks_on_show(mut st: LauncherState, host: HostHandle, now_ns
             grants: grants.clone(),
         }
         let req_map: Vec<(u64, u64)> = []
-        let (init_ok, init_yield) = plugin_hook_drain_outcome(mut st, host, ctx, mut inst, mut req_map, init_out, true, now_ns, 0)
+        let (init_ok, init_yield) = plugin_hook_drain_outcome(mut st, ctx, mut inst, init_out, now_ns, 0)
         if !init_ok {
             plugin_hook_close_raw(mut st, host, pack.slug, mut req_map, move inst)
             continue
@@ -282,14 +242,14 @@ priv fn app_plugin_hooks_on_show(mut st: LauncherState, host: HostHandle, now_ns
             plugin_hook_close_raw(mut st, host, pack.slug, mut req_map, move inst)
             continue
         }
-        let (show_ok, show_yield) = plugin_hook_drain_outcome(mut st, host, ctx, mut inst, mut req_map, show_out, true, now_ns, 0)
+        let (show_ok, show_yield) = plugin_hook_drain_outcome(mut st, ctx, mut inst, show_out, now_ns, 0)
         if !show_ok {
             plugin_hook_close_raw(mut st, host, pack.slug, mut req_map, move inst)
             continue
         }
         let want_yield = init_yield || show_yield
         let next_timer = inst.next_timer_ms()
-        let keep = pack.hooks.on_hide || inst.in_flight_count() > 0 || next_timer is .Some || want_yield
+        let keep = pack.hooks.on_hide || next_timer is .Some || want_yield
         if !keep {
             plugin_hook_close_raw(mut st, host, pack.slug, mut req_map, move inst)
             continue
@@ -321,12 +281,12 @@ priv fn plugin_hook_run_hide_only(mut st: LauncherState, host: HostHandle, pack:
         grants: plugin_hook_grants(pack.wasm_grants),
     }
     let req_map: Vec<(u64, u64)> = []
-    let (init_ok, _) = plugin_hook_drain_outcome(mut st, host, ctx, mut inst, mut req_map, init_out, false, now_ns, 0)
+    let (init_ok, _) = plugin_hook_drain_outcome(mut st, ctx, mut inst, init_out, now_ns, 0)
     if init_ok {
         let turn = plugin_hook_make_turn(now_ns)
         match inst.send_event(.PanelHide { mode: mode.clone() }, turn) {
             .Ok(hide_out) => {
-                let _ = plugin_hook_drain_outcome(mut st, host, ctx, mut inst, mut req_map, hide_out, false, now_ns, 0)
+                let _ = plugin_hook_drain_outcome(mut st, ctx, mut inst, hide_out, now_ns, 0)
             }
             .Err(trap) => {
                 host_log(mut st.logs, "switchblade: plugin hook '${pack.slug}' on_hide trapped: ${trap.reason}")
@@ -370,7 +330,7 @@ priv fn app_plugin_hooks_on_hide(mut st: LauncherState, host: HostHandle, now_ns
                     let turn = plugin_hook_make_turn(now_ns)
                     match inst.send_event(.PanelHide { mode: mode.clone() }, turn) {
                         .Ok(hide_out) => {
-                            let _ = plugin_hook_drain_outcome(mut st, host, ctx, mut inst, mut req_map, hide_out, false, now_ns, 0)
+                            let _ = plugin_hook_drain_outcome(mut st, ctx, mut inst, hide_out, now_ns, 0)
                         }
                         .Err(trap) => {
                             host_log(mut st.logs, "switchblade: plugin hook '${entry.slug}' on_hide trapped: ${trap.reason}")
@@ -410,7 +370,12 @@ priv fn app_plugin_hooks_prune(mut st: LauncherState, host: HostHandle) needs { 
         let still_valid = false
         if !entry.trapped && OverrideStore.ext_allows(st.overrides, ext_pack_key(entry.slug)) {
             for p in st.catalog.exts.packs {
-                if p.slug == entry.slug && p.wasm_path == entry.wasm_path && p.hooks.any() {
+                if p.slug == entry.slug
+                    && p.wasm_path == entry.wasm_path
+                    && p.version == entry.version
+                    && plugin_hook_grants(p.wasm_grants) == entry.grants
+                    && p.hooks.any()
+                {
                     entry.hooks = p.hooks
                     still_valid = true
                     break ()
@@ -471,7 +436,7 @@ priv fn app_plugin_hook_send_event(
     let want_yield = false
     let ok = match inst.send_event(event, turn) {
         .Ok(out) => {
-            let (ev_ok, ev_yield) = plugin_hook_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, true, now_ns, 0)
+            let (ev_ok, ev_yield) = plugin_hook_drain_outcome(mut st, ctx, mut inst, out, now_ns, 0)
             want_yield = ev_yield
             ev_ok
         }
@@ -495,7 +460,6 @@ priv fn app_plugin_hook_send_event(
     if want_yield { st.live.plugin_root.hook_plugins[idx].yield_pending = true }
     let next_timer = inst.next_timer_ms()
     let keep = st.live.plugin_root.hook_plugins[idx].hooks.on_hide
-        || inst.in_flight_count() > 0
         || next_timer is .Some
         || st.live.plugin_root.hook_plugins[idx].yield_pending
     if !keep {
@@ -509,35 +473,12 @@ priv fn app_plugin_hook_send_event(
     st.live.plugin_root.hook_plugins[idx].inst = .Some(move inst)
 }
 
-/// Route an `HttpEvent` to a live lifecycle hook instance matching `instance_id`.
-priv fn app_plugin_hooks_on_http(
-    mut st: LauncherState,
-    host: HostHandle,
-    instance_id: u64,
-    plugin_req_id: u64,
-    ev: HttpEvent,
-    now_ns: u64,
-) needs { AppServices, std.sys.Clock } {
-    if st.live.plugin_root.hook_plugins.is_empty() { return () }
-    let is_terminal = !(ev.kind is HttpEventKind.Headers || ev.kind is HttpEventKind.Chunk)
-    for i: u64 in 0..st.live.plugin_root.hook_plugins.len() {
-        if st.live.plugin_root.hook_plugins[i].instance_id == instance_id {
-            if is_terminal {
-                let _ = plugin_remove_req(mut st.live.plugin_root.hook_plugins[i].req_map, plugin_req_id)
-            }
-            if st.live.plugin_root.hook_plugins[i].inst is .None { return () }
-            let msg = plugin_http_event_to_abi(plugin_req_id, ev)
-            app_plugin_hook_send_event(mut st, host, i, msg, now_ns)
-            return ()
-        }
-    }
-}
 
 /// Drain pending yields and due timers for live lifecycle hook instances while the panel is visible.
 priv fn app_plugin_hooks_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.visible || st.live.plugin_root.hook_plugins.is_empty() { return () }
     let mono_ms = now_ns / 1_000_000
-    let now_ms: i64 = now_epoch_s() * 1000
+    let now_ms: i64 = now_epoch_ms()
     let count = st.live.plugin_root.hook_plugins.len()
     for i: u64 in 0..count {
         if !st.visible || i >= st.live.plugin_root.hook_plugins.len() { return () }

@@ -235,6 +235,12 @@ priv fn dt_holiday_day(name: str, explicit_y: Option<i64>, today: i64, bias: DtY
 
 /// Parse a natural date expression into `(day_z, allow_standalone)`.
 priv fn dt_parse_date_expr(raw: str, today: i64, bias: DtYearBias) -> Option<(i64, bool)> {
+    dt_parse_date_expr_anchored(raw, today, today, bias)
+}
+
+/// Like `dt_parse_date_expr`, resolving relative words (`today`, `next friday`, `end of month`)
+/// against `today` while resolving yearless month-day dates and holidays against `year_anchor`.
+priv fn dt_parse_date_expr_anchored(raw: str, today: i64, year_anchor: i64, bias: DtYearBias) -> Option<(i64, bool)> {
     let t = std.text.trim(raw)
     if t.len() == 0 { return .None }
     if dt_parse_iso_date(t) is .Some(d) {
@@ -267,7 +273,7 @@ priv fn dt_parse_date_expr(raw: str, today: i64, bias: DtYearBias) -> Option<(i6
         _ => (),
     }
 
-    if dt_holiday_day(s, .None, today, bias) is .Some(hz) {
+    if dt_holiday_day(s, .None, year_anchor, bias) is .Some(hz) {
         return .Some((hz, true))
     }
     if dt_parse_feast(s, today, bias) is .Some(feast) { return .Some(feast) }
@@ -308,7 +314,7 @@ priv fn dt_parse_date_expr(raw: str, today: i64, bias: DtYearBias) -> Option<(i6
                 return .Some((days_from_civil(y, m, 1), true))
             }
             let d = dt_parse_ordinal_day(words[1]) ?? return .None
-            let z = dt_resolve_md(m, d, today, bias) ?? return .None
+            let z = dt_resolve_md(m, d, year_anchor, bias) ?? return .None
             return .Some((z, true))
         }
         if nw == 3 {
@@ -324,7 +330,7 @@ priv fn dt_parse_date_expr(raw: str, today: i64, bias: DtYearBias) -> Option<(i6
         if m_idx >= nw { return .None }
         let m = dt_month_from_name(words[m_idx]) ?? return .None
         if m_idx + 1 == nw {
-            let z = dt_resolve_md(m, d, today, bias) ?? return .None
+            let z = dt_resolve_md(m, d, year_anchor, bias) ?? return .None
             return .Some((z, true))
         }
         if m_idx + 2 == nw {
@@ -536,7 +542,8 @@ priv fn dt_eval_relative_shifts(q: str, today: i64, fmt: LocaleFormat) -> Option
         if std.text.find_sub_in(q, 0, q.len(), sep) is .Some(pos) {
             if dt_parse_count_unit(q[0..pos]) is .Some((n, u)) {
                 let rhs = q[(pos + sep.len())..q.len()]
-                if dt_parse_date_expr(rhs, today, DtYearBias.Current) is .Some((base, _)) {
+                let bias = if item.1 < 0 { DtYearBias.Forward } else { DtYearBias.Current }
+                if dt_parse_date_expr(rhs, today, bias) is .Some((base, _)) {
                     let z = dt_apply_calc_shift(base, n * item.1, u) ?? return .None
                     let ymd = dt_ymd(z)
                     let verb = std.text.trim(sep)
@@ -555,7 +562,7 @@ priv fn dt_eval_between_and_until(q: str, today: i64, fmt: LocaleFormat) -> Opti
         let rest = body[(bpos + 9)..body.len()]
         if std.text.find_sub_in(rest, 0, rest.len(), " and ") is .Some(apos) {
             let (d1, _) = dt_parse_date_expr(rest[0..apos], today, DtYearBias.Current) ?? return .None
-            let (d2, _) = dt_parse_date_expr(rest[(apos + 5)..rest.len()], today, DtYearBias.Current) ?? return .None
+            let (d2, _) = dt_parse_date_expr_anchored(rest[(apos + 5)..rest.len()], today, d1, DtYearBias.Forward) ?? return .None
             let lo = std.num.min(d1, d2)
             let hi = std.num.max(d1, d2)
             let title = dt_format_unit_mag(u, lo, hi)
@@ -622,8 +629,9 @@ priv fn dt_eval_plus_minus_at(q: str, p: u64, is_plus: bool, today: i64, fmt: Lo
     let lhs = std.text.trim(q[0..p])
     let rhs = std.text.trim(q[(p + 1)..q.len()])
     if lhs.len() == 0 || rhs.len() == 0 { return .None }
-    let (base, _) = dt_parse_date_expr(lhs, today, DtYearBias.Current) ?? return .None
     if dt_parse_count_unit(rhs) is .Some((n, u)) {
+        let bias = if is_plus { DtYearBias.Current } else { DtYearBias.Forward }
+        let (base, _) = dt_parse_date_expr(lhs, today, bias) ?? return .None
         let signed = if is_plus { n } else { 0 - n }
         let z = dt_apply_calc_shift(base, signed, u) ?? return .None
         let ymd = dt_ymd(z)
@@ -631,9 +639,9 @@ priv fn dt_eval_plus_minus_at(q: str, p: u64, is_plus: bool, today: i64, fmt: Lo
         return .Some(DateTimeAnswer { title: dt_long_date_in(z, fmt), subtitle: "$lhs $op $n ${dt_calc_unit_label(u, n)}  ·  $ymd", copy_text: ymd.clone(), category: "Date" })
     }
     if !is_plus {
-        if dt_parse_date_expr(rhs, today, DtYearBias.Current) is .Some((d2, _)) {
-            return dt_format_date_diff(base, d2)
-        }
+        let (d2, _) = dt_parse_date_expr(rhs, today, DtYearBias.Current) ?? return .None
+        let (base, _) = dt_parse_date_expr_anchored(lhs, today, d2, DtYearBias.Forward) ?? return .None
+        return dt_format_date_diff(base, d2)
     }
     .None
 }

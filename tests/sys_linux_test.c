@@ -718,9 +718,18 @@ static void test_proc_net_tcp_and_live_port(void) {
     assert(os_lin_find_pid_listen_port(base, 42, "node", socks, n) == 80u);
     assert(os_lin_find_pid_listen_port(base, 42, "opencode", socks, n) == 4096u);
 
-    // Live end-to-end check against /proc/net/tcp with an ephemeral loopback listener.
+    // Duplicate fd to an already-seen socket is deduplicated; all unique ports are returned.
+    snprintf(p, sizeof(p), "%s/9", fd_dir); assert(symlink("socket:[5004]", p) == 0); // 80 dup
+    uint16_t got[8] = { 0 };
+    assert(os_lin_find_pid_listen_ports(base, 42, "node", socks, n, got, 8) == 4u);
+    assert(got[0] == 80u && got[1] == 4096u && got[2] == 8080u && got[3] == 49374u);
+    assert(os_lin_find_pid_listen_ports(base, 42, "opencode", socks, n, got, 8) == 4u);
+    assert(got[0] == 4096u && got[1] == 49374u && got[2] == 80u && got[3] == 8080u);
+
+    // Live end-to-end check against /proc/net/tcp with two ephemeral loopback listeners.
     int sfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    assert(sfd >= 0);
+    int sfd2 = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(sfd >= 0 && sfd2 >= 0);
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -732,6 +741,22 @@ static void test_proc_net_tcp_and_live_port(void) {
     assert(getsockname(sfd, (struct sockaddr *)&addr, &alen) == 0);
     uint16_t live_port = ntohs(addr.sin_port);
     assert(live_port > 0);
+
+    struct sockaddr_in addr2;
+    memset(&addr2, 0, sizeof(addr2));
+    addr2.sin_family = AF_INET;
+    addr2.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr2.sin_port = 0;
+    assert(bind(sfd2, (struct sockaddr *)&addr2, sizeof(addr2)) == 0);
+    assert(listen(sfd2, 1) == 0);
+    socklen_t alen2 = sizeof(addr2);
+    assert(getsockname(sfd2, (struct sockaddr *)&addr2, &alen2) == 0);
+    uint16_t live_port2 = ntohs(addr2.sin_port);
+    assert(live_port2 > 0 && live_port2 != live_port);
+    uint16_t lo = live_port < live_port2 ? live_port : live_port2;
+    uint16_t hi = live_port < live_port2 ? live_port2 : live_port;
+    char want_ports[32];
+    snprintf(want_ports, sizeof(want_ports), "%u,%u", (unsigned)lo, (unsigned)hi);
 
     size_t cap = 512u * 1024u;
     uint8_t *buf = (uint8_t *)malloc(cap);
@@ -747,13 +772,14 @@ static void test_proc_net_tcp_and_live_port(void) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = 0;
         if (strncmp(line, prefix, (size_t)plen) == 0) {
-            // pid \t cpu \t mem \t port \t comm \t exe
+            // pid \t cpu \t mem \t ports \t comm \t exe
             char *t1 = strchr(line, '\t');
             char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
             char *t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
-            assert(t3 != NULL);
-            uint64_t reported = gui2_parse_u64(t3 + 1, NULL);
-            assert(reported == (uint64_t)live_port);
+            char *t4 = t3 ? strchr(t3 + 1, '\t') : NULL;
+            assert(t3 != NULL && t4 != NULL);
+            size_t flen = (size_t)(t4 - (t3 + 1));
+            assert(flen == strlen(want_ports) && memcmp(t3 + 1, want_ports, flen) == 0);
             found_self = true;
             break;
         }
@@ -763,6 +789,7 @@ static void test_proc_net_tcp_and_live_port(void) {
     assert(found_self);
     free(buf);
     close(sfd);
+    close(sfd2);
     rm_rf(base);
 }
 

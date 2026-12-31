@@ -14,6 +14,8 @@
 #include <sys/vnode.h>
 #include <unistd.h>
 
+enum { STORAGE_BULK_BUF_SIZE = 65536 };
+
 typedef struct {
     const char *name;
     uint64_t bytes;
@@ -57,6 +59,33 @@ static void storage_dataless_leave(StorageDatalessGuard guard) {
     errno = saved;
 }
 
+// Resolve the underlying device and file ID so root identity matches
+// getattrlistbulk's FSOPT_RETURN_REALDEV across APFS volume groups.
+static void storage_resolve_real_id(int fd, struct stat *base) {
+    struct attrlist req = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_DEVID | ATTR_CMN_FILEID,
+    };
+    uint8_t buf[sizeof(uint32_t) + sizeof(attribute_set_t) + sizeof(dev_t) + sizeof(uint64_t)];
+    if (fgetattrlist(fd, &req, buf, sizeof(buf), FSOPT_RETURN_REALDEV) != 0) return;
+    uint32_t len = 0;
+    memcpy(&len, buf, sizeof(len));
+    if (len < sizeof(uint32_t) + sizeof(attribute_set_t) || len > sizeof(buf)) return;
+    attribute_set_t ret;
+    memcpy(&ret, buf + sizeof(uint32_t), sizeof(ret));
+    const uint8_t *p = buf + sizeof(uint32_t) + sizeof(ret);
+    const uint8_t *end = buf + len;
+    if ((ret.commonattr & ATTR_CMN_DEVID) && (size_t)(end - p) >= sizeof(dev_t)) {
+        memcpy(&base->st_dev, p, sizeof(dev_t));
+        p += sizeof(dev_t);
+    }
+    if ((ret.commonattr & ATTR_CMN_FILEID) && (size_t)(end - p) >= sizeof(uint64_t)) {
+        uint64_t ino = 0;
+        memcpy(&ino, p, sizeof(ino));
+        base->st_ino = (ino_t)ino;
+    }
+}
+
 // Reject a dataless scan root before open, and recheck after fstat across a race.
 static int storage_open_root(const char *path, int flags, struct stat *base) {
     if (lstat(path, base) == 0 && S_ISDIR(base->st_mode) && storage_flags_dataless(base->st_flags)) {
@@ -76,13 +105,14 @@ static int storage_open_root(const char *path, int flags, struct stat *base) {
         errno = EDEADLK;
         return -1;
     }
+    storage_resolve_real_id(fd, base);
     return fd;
 }
 
 static bool storage_stat_leaf(int fd, const char *name, StorageLeaf *leaf) {
     struct stat st;
     errno = 0;
-    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return false;
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW | AT_REALDEV) != 0) return false;
     *leaf = (StorageLeaf){
         .name = name, .bytes = st.st_blocks > 0 ? (uint64_t)st.st_blocks * 512 : 0,
         .inode = st.st_ino, .device = st.st_dev, .folder = S_ISDIR(st.st_mode), .regular = S_ISREG(st.st_mode),
@@ -167,7 +197,7 @@ static bool storage_read_plain(int fd, StorageVisit visit) {
     return ok;
 }
 
-static bool storage_read_directory(int fd, StorageVisit visit) {
+static bool storage_read_directory_buf(int fd, uint8_t *buf, size_t cap, StorageVisit visit) {
     struct attrlist req = {
         .bitmapcount = ATTR_BIT_MAP_COUNT,
         .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME |
@@ -175,9 +205,6 @@ static bool storage_read_directory(int fd, StorageVisit visit) {
         .dirattr = ATTR_DIR_MOUNTSTATUS | ATTR_DIR_ALLOCSIZE,
         .fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE,
     };
-    const size_t cap = 32768;
-    uint8_t *buf = malloc(cap);
-    if (!buf) return false;
     bool first = true, ok = true;
     int err = 0;
     for (;;) {
@@ -207,6 +234,15 @@ static bool storage_read_directory(int fd, StorageVisit visit) {
         }
     }
 done:
+    if (!ok) errno = err;
+    return ok;
+}
+
+static inline bool storage_read_directory(int fd, StorageVisit visit) {
+    uint8_t *buf = malloc(STORAGE_BULK_BUF_SIZE);
+    if (!buf) return false;
+    bool ok = storage_read_directory_buf(fd, buf, STORAGE_BULK_BUF_SIZE, visit);
+    int err = errno;
     free(buf);
     if (!ok) errno = err;
     return ok;

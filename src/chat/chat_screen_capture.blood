@@ -1,0 +1,157 @@
+/// Ask AI screen-context capture: attach a selected screen region or the active window as a
+/// `ChatAttachment` PNG without touching clipboard history, always unlinking the 0600 temp file (#748).
+namespace switchblade
+
+priv const CHAT_CAP_OK_PREFIX: str = "OK\t"
+priv const CHAT_CAP_ERR_PREFIX: str = "ERROR\t"
+
+/// Which Ask AI screen capture is currently in flight, if any.
+@derive(Eq, Copy)
+pub enum ChatCaptureKind {
+    None,
+    Region,
+    Window,
+}
+
+/// Parsed result record from `switchblade_mac_screen_capture_read`.
+@derive(Eq)
+pub enum ScreenCaptureResult {
+    Captured { path: str },
+    Failed { reason: str },
+    Cancelled,
+}
+
+/// Parse a host screen-capture record (`OK\t<path>`, `ERROR[\t<reason>]`, or `CANCEL`).
+pub fn screen_capture_parse(raw: str) -> ScreenCaptureResult {
+    if raw.starts_with(CHAT_CAP_OK_PREFIX) && raw.len() > CHAT_CAP_OK_PREFIX.len() {
+        let path = std.text.trim(raw[CHAT_CAP_OK_PREFIX.len()..raw.len()]).clone()
+        if path.len() > 0 { ScreenCaptureResult.Captured { path } } else { ScreenCaptureResult.Cancelled }
+    } else if raw.starts_with(CHAT_CAP_ERR_PREFIX) {
+        let reason = std.text.trim(raw[CHAT_CAP_ERR_PREFIX.len()..raw.len()]).clone()
+        ScreenCaptureResult.Failed { reason }
+    } else if raw == "ERROR" || raw == "ERROR\n" {
+        ScreenCaptureResult.Failed { reason: "" }
+    } else {
+        ScreenCaptureResult.Cancelled
+    }
+}
+
+priv fn chat_capture_image_name(kind: ChatCaptureKind, existing: u64) -> str {
+    let stem = if kind is ChatCaptureKind.Window { "active-window" } else { "screen-region" }
+    if existing == 0 { "$stem.png" } else { "$stem-${existing + 1}.png" }
+}
+
+priv fn app_chat_reshow_after_capture(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+) needs { AppServices, std.sys.Clock } {
+    st.panel.reset_to_root_on_show = false
+    st.panel.blur_deferred = false
+    if !(st.mode is ViewMode.Chat) {
+        let draft = st.query.clone()
+        app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+        if draft.len() > 0 {
+            app_set_query_plain(mut st, draft)
+        }
+    }
+    if !st.visible {
+        st.visible = true
+        app_show_panel(mut st, host)
+    }
+    app_sync_query_metrics(mut st, host)
+    st.dirty = true
+}
+
+/// Hide the launcher panel and start an async region or active-window capture for Ask AI.
+/// Never captures the real screen in `--demo` or `--headless` runs.
+priv fn app_chat_start_screen_capture(
+    mut st: LauncherState,
+    host: HostHandle,
+    kind: ChatCaptureKind,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if kind is ChatCaptureKind.None { return () }
+    if st.chat.attachments.len() >= CHAT_ATTACH_MAX_COUNT {
+        app_set_toast(mut st, ChatAttachError.TooMany.message(), now_ns)
+        return ()
+    }
+    if !st.is_live() {
+        let msg = if st.demo { "Screen capture is unavailable in demo mode" } else { "Screen capture is unavailable in headless mode" }
+        app_set_toast(mut st, msg, now_ns)
+        return ()
+    }
+    if st.platform.is_windows() {
+        app_set_toast(mut st, "Screen capture in Ask AI is not yet supported on Windows", now_ns)
+        return ()
+    }
+    if st.home.len() == 0 {
+        app_set_toast(mut st, "Couldn't start screen capture", now_ns)
+        return ()
+    }
+    if !(st.live.chat_capture is ChatCaptureKind.None) {
+        app_set_toast(mut st, "Screen capture is already running", now_ns)
+        return ()
+    }
+    let was_hotkey = st.panel.opened_via_hotkey
+    app_hide(mut st, host)
+    st.panel.reset_to_root_on_show = false
+    st.live.chat_capture = kind
+    let mode: u64 = if kind is ChatCaptureKind.Window { 1 } else { 0 }
+    if !host_screen_capture(host, mode, st.home) {
+        st.live.chat_capture = ChatCaptureKind.None
+        st.panel.opened_via_hotkey = was_hotkey
+        st.visible = true
+        app_show_panel(mut st, host)
+        app_set_toast(mut st, "Screen capture is already running", now_ns)
+        st.dirty = true
+    }
+}
+
+/// Complete an in-flight Ask AI screen capture: read and encode the PNG, immediately unlink the
+/// temporary file, re-show Ask AI with the typed draft intact, and stay silent on cancel.
+priv fn app_chat_finish_screen_capture(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    raw: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let kind = st.live.chat_capture
+    st.live.chat_capture = ChatCaptureKind.None
+    if !st.is_live() { return () }
+    let parsed = screen_capture_parse(raw)
+    if kind is ChatCaptureKind.None {
+        if parsed is ScreenCaptureResult.Captured { path } { Store.unlink(path) }
+        return ()
+    }
+    match parsed {
+        ScreenCaptureResult.Cancelled => {
+            app_chat_reshow_after_capture(mut st, mut vs, host)
+        }
+        ScreenCaptureResult.Failed { reason } => {
+            app_chat_reshow_after_capture(mut st, mut vs, host)
+            let msg = if reason.len() > 0 { reason } else { "Screen capture failed" }
+            app_set_toast(mut st, msg, now_ns)
+        }
+        ScreenCaptureResult.Captured { path } => {
+            let label = chat_capture_image_name(kind, st.chat.attachments.len())
+            let loaded = ChatAttachment.from_image_file(path, label, false)
+            Store.unlink(path)
+            app_chat_reshow_after_capture(mut st, mut vs, host)
+            match loaded {
+                .Ok(att) => {
+                    let shown = att.name.clone()
+                    match ChatState.add_attachment(mut st.chat, move att) {
+                        .Ok(_) => {
+                            app_set_toast(mut st, "Attached $shown", now_ns)
+                            st.dirty = true
+                        }
+                        .Err(e) => app_set_toast(mut st, e.message(), now_ns)
+                    }
+                }
+                .Err(e) => app_set_toast(mut st, e.message(), now_ns)
+            }
+        }
+    }
+}

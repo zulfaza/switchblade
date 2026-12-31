@@ -7,20 +7,31 @@ priv fn app_toggle_clip_cli_access(mut st: LauncherState, host: HostHandle, now_
     app_commit_override_toggle(mut st, host, next, "The CLI can read your clipboard history", "The CLI cannot read your clipboard history", now_ns)
 }
 
-priv fn app_step_emoji_skin_tone(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
-    st.overrides.emoji_skin_tone = st.overrides.emoji_skin_tone.step(forward)
-    save_override_store(st.home, st.overrides)
-    app_sync_emoji_tones(mut st)
-    host_haptic(host, HapticKind.Alignment)
-    let sample = emoji_with_tone("👋", EmojiTone.from_default(st.overrides.emoji_skin_tone))
-    app_set_toast(mut st, "Emoji skin tone: $sample ${st.overrides.emoji_skin_tone.label()}", now_ns)
+priv fn app_toggle_clip_encrypt(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    let want = !st.overrides.clip_encrypt
+    match app_set_clip_encrypt(mut st, want) {
+        .Ok(_) => {
+            host_haptic(host, HapticKind.Alignment)
+            app_queue_clip_text(mut st, host)
+            app_set_toast(mut st, if want { "Clipboard encryption on" } else { "Clipboard encryption off" }, now_ns)
+        }
+        .Err(msg) => app_refuse(mut st, msg, now_ns)
+    }
 }
 
-priv fn app_settings_set_accent(mut st: LauncherState, host: HostHandle, acc: AccentPreset) needs { AppServices } {
+priv fn app_step_emoji_skin_tone(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
+    st.overrides.emoji_skin_tone = st.overrides.emoji_skin_tone.step(forward)
+    host_haptic(host, HapticKind.Alignment)
+    app_sync_emoji_tones(mut st)
+    let sample = emoji_with_tone("👋", EmojiTone.from_default(st.overrides.emoji_skin_tone))
+    app_save_overrides_toast(mut st, "Emoji skin tone: $sample ${st.overrides.emoji_skin_tone.label()}", now_ns)
+}
+
+priv fn app_settings_set_accent(mut st: LauncherState, host: HostHandle, acc: AccentPreset, now_ns: u64) needs { AppServices } {
     if acc != st.overrides.accent {
         st.overrides.accent = acc
-        save_override_store(st.home, st.overrides)
         host_haptic(host, HapticKind.Alignment)
+        app_save_overrides_toast(mut st, "", now_ns)
     }
     st.dirty = true
 }
@@ -33,23 +44,24 @@ priv fn app_toggle_icon_tiles(mut st: LauncherState, host: HostHandle, now_ns: u
 
 priv fn app_settings_set_app_icon(mut st: LauncherState, host: HostHandle, raw_slug: str, now_ns: u64) needs { AppServices } {
     let slug = normalize_app_icon(raw_slug)
+    let msg = "App Icon · ${app_icon_toast_label(slug, st.overrides.app_icon_blood)}"
     if slug != st.overrides.app_icon {
         st.overrides.app_icon = slug.clone()
-        save_override_store(st.home, st.overrides)
         let _ = host_apply_app_icon(slug, st.overrides.app_icon_blood)
         host_haptic(host, HapticKind.Alignment)
+        app_save_overrides_toast(mut st, msg, now_ns)
+    } else {
+        app_set_toast(mut st, msg, now_ns)
     }
-    app_set_toast(mut st, "App Icon · ${app_icon_toast_label(slug, st.overrides.app_icon_blood)}", now_ns)
     st.dirty = true
 }
 
 priv fn app_toggle_app_icon_blood(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     if !app_icon_has_thread(st.overrides.app_icon) { return () }
     st.overrides.app_icon_blood = !st.overrides.app_icon_blood
-    save_override_store(st.home, st.overrides)
     let _ = host_apply_app_icon(st.overrides.app_icon, st.overrides.app_icon_blood)
     host_haptic(host, HapticKind.Alignment)
-    app_set_toast(mut st, "App Icon · ${app_icon_toast_label(st.overrides.app_icon, st.overrides.app_icon_blood)}", now_ns)
+    app_save_overrides_toast(mut st, "App Icon · ${app_icon_toast_label(st.overrides.app_icon, st.overrides.app_icon_blood)}", now_ns)
     st.dirty = true
 }
 
@@ -60,6 +72,7 @@ priv fn app_toggle_summon_hotkey(mut st: LauncherState, host: HostHandle, now_ns
 
 priv fn app_restore_spotlight_hotkey(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     let keep_other = st.panel.active_hotkey_registered && !(st.panel.active_summon_hotkey is SummonHotkey.CmdSpace)
+    let saved = true
     let active_ok = if keep_other {
         true
     } else {
@@ -69,7 +82,7 @@ priv fn app_restore_spotlight_hotkey(mut st: LauncherState, host: HostHandle, no
         st.panel.active_hotkey_registered = opt_ok
         if opt_ok {
             st.overrides.summon_hotkey = SummonHotkey.OptSpace
-            save_override_store(st.home, st.overrides)
+            saved = !st.is_live() || try_save_override_store(st.home, st.overrides)
         }
         opt_ok
     }
@@ -84,17 +97,17 @@ priv fn app_restore_spotlight_hotkey(mut st: LauncherState, host: HostHandle, no
         app_sync_hotkey_cmds(mut st)
         app_set_toast(mut st, if active_ok { "Switchblade set to $cur — re-enable Spotlight in System Settings" } else { "⌥Space unavailable — re-enable Spotlight in System Settings" }, now_ns)
     }
+    if !saved { app_refuse(mut st, SETTINGS_SAVE_FAILED, now_ns) }
 }
 
 priv fn app_toggle_dock_icon(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     st.overrides.show_dock_icon = !st.overrides.show_dock_icon
     st.overrides.show_dock_icon_set = true
-    save_override_store(st.home, st.overrides)
     host_set_dock_icon_visible(host, st.overrides.show_dock_icon)
     if st.overrides.show_dock_icon && (st.overrides.app_icon != DEFAULT_APP_ICON || st.overrides.app_icon_blood) {
         let _ = host_apply_app_icon(st.overrides.app_icon, st.overrides.app_icon_blood)
     }
-    app_set_toast(mut st, if st.overrides.show_dock_icon { "Dock icon shown" } else { "Dock icon hidden" }, now_ns)
+    app_save_overrides_toast(mut st, if st.overrides.show_dock_icon { "Dock icon shown" } else { "Dock icon hidden" }, now_ns)
 }
 
 priv fn app_toggle_login_item(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
@@ -133,25 +146,22 @@ priv fn feedback_issue_url(version: str, channel: str, platform: Platform) -> st
 
 priv fn app_step_window_gaps(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
     st.overrides.window_gaps_pt = win_gaps_step(st.overrides.window_gaps_pt, forward)
-    save_override_store(st.home, st.overrides)
     host_haptic(host, HapticKind.Alignment)
-    app_set_toast(mut st, "Window gaps: ${win_gaps_label(st.overrides.window_gaps_pt, st.platform)}", now_ns)
+    app_save_overrides_toast(mut st, "Window gaps: ${win_gaps_label(st.overrides.window_gaps_pt, st.platform)}", now_ns)
     st.dirty = true
 }
 
 priv fn app_step_almost_maximize_size(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
     st.overrides.almost_maximize_pct = win_almost_max_step(st.overrides.almost_maximize_pct, forward)
-    save_override_store(st.home, st.overrides)
     host_haptic(host, HapticKind.Alignment)
-    app_set_toast(mut st, "Almost Maximize: ${win_almost_max_label(st.overrides.almost_maximize_pct)}", now_ns)
+    app_save_overrides_toast(mut st, "Almost Maximize: ${win_almost_max_label(st.overrides.almost_maximize_pct)}", now_ns)
     st.dirty = true
 }
 
 priv fn app_step_window_cycling(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices } {
     st.overrides.window_cycling = st.overrides.window_cycling.step(forward)
-    save_override_store(st.home, st.overrides)
     host_haptic(host, HapticKind.Alignment)
-    app_set_toast(mut st, "Half-window cycling: ${st.overrides.window_cycling.label()}", now_ns)
+    app_save_overrides_toast(mut st, "Half-window cycling: ${st.overrides.window_cycling.label()}", now_ns)
     st.dirty = true
 }
 

@@ -77,7 +77,7 @@ static uint64_t g_hk_host;
 static bool g_hk_hyper_on;
 static bool g_hk_cmd_tab_on;
 static bool g_hk_copilot_on;
-static uint32_t g_hk_double_tap_mod;
+static SbDoubleTapMap g_hk_double_tap_map;
 static uint32_t g_hk_hyper_shift;
 static uint32_t g_hk_hyper_quick;
 static uint32_t g_hk_hyper_key;
@@ -90,13 +90,13 @@ static uint32_t h_mods_down;
 static bool h_cmd_tab_active;
 static bool h_tab_down;
 static SbCopilotState h_copilot;
-static SbDoubleTapState h_double_tap;
+static SbDoubleTapBank h_double_tap;
 
 typedef struct {
     bool on;
     bool cmd_tab;
     bool copilot;
-    uint32_t double_tap_mod;
+    SbDoubleTapMap double_tap_map;
     uint32_t shift;
     uint32_t quick;
     uint32_t key;
@@ -109,7 +109,7 @@ static HkConfig hk_config(void) {
     c.on = g_hk_hyper_on;
     c.cmd_tab = g_hk_cmd_tab_on;
     c.copilot = g_hk_copilot_on;
-    c.double_tap_mod = g_hk_double_tap_mod;
+    c.double_tap_map = g_hk_double_tap_map;
     c.shift = g_hk_hyper_shift;
     c.quick = g_hk_hyper_quick;
     c.key = g_hk_hyper_key;
@@ -196,7 +196,7 @@ static void hk_reset_copilot(void) {
 }
 
 static void hk_reset_double_tap(void) {
-    sb_double_tap_reset(&h_double_tap);
+    sb_double_tap_bank_reset(&h_double_tap);
 }
 
 static bool hk_other_side_down(DWORD vk) {
@@ -242,13 +242,14 @@ static bool hk_mouse_down(void) {
 static LRESULT CALLBACK hk_mouse_proc(int code, WPARAM wp, LPARAM lp) {
     if (code >= 0 && (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN
                       || wp == WM_MBUTTONDOWN || wp == WM_XBUTTONDOWN)) {
-        sb_double_tap_cancel(&h_double_tap);
+        sb_double_tap_bank_cancel(&h_double_tap);
     }
     return CallNextHookEx(g_hk_mouse_hook, code, wp, lp);
 }
 
 static void hk_sync_mouse_hook(void) {
-    bool want = hk_config().double_tap_mod != 0u;
+    HkConfig c = hk_config();
+    bool want = sb_double_tap_map_mask(&c.double_tap_map) != 0u;
     if (want && !g_hk_mouse_hook) {
         g_hk_mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, hk_mouse_proc, GetModuleHandleW(NULL), 0u);
     } else if (!want && g_hk_mouse_hook) {
@@ -284,14 +285,14 @@ static LRESULT CALLBACK hk_proc(int code, WPARAM wp, LPARAM lp) {
     }
     const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
     if (!k || (k->flags & LLKHF_INJECTED) != 0u || k->dwExtraInfo == SB_HK_INJECT_TAG) {
-        sb_double_tap_cancel(&h_double_tap);
+        sb_double_tap_bank_cancel(&h_double_tap);
         return CallNextHookEx(g_hk_hook, code, wp, lp);
     }
 
     bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
     HkConfig c = hk_config();
 
-    if (c.double_tap_mod != 0u) {
+    if (sb_double_tap_map_mask(&c.double_tap_map) != 0u) {
         uint32_t vk_mod = sb_win_vk_mod_bit(k->vkCode);
         SbWinDoubleTapEvent dev = {
             .vk = k->vkCode,
@@ -304,8 +305,9 @@ static LRESULT CALLBACK hk_proc(int code, WPARAM wp, LPARAM lp) {
             .other_mods = vk_mod != 0u ? hk_other_mods_down(vk_mod) : 0u,
             .now_ms = (uint64_t)GetTickCount64(),
         };
-        if (sb_win_double_tap_step(&h_double_tap, c.double_tap_mod, dev) && c.host != 0u) {
-            (void)blood_ui_post_event(c.host, SWITCHBLADE_EV_HOTKEY, 0u, SB_HK_HOTKEY_TOGGLE, 0);
+        uint32_t fired = sb_win_double_tap_bank_step(&h_double_tap, &c.double_tap_map, dev);
+        if (fired != 0u && c.host != 0u) {
+            (void)blood_ui_post_event(c.host, SWITCHBLADE_EV_HOTKEY, 0u, (int64_t)fired, 0);
         }
     }
 
@@ -513,7 +515,7 @@ void switchblade_win_keys_shutdown(void) {
     g_hk_hyper_on = false;
     g_hk_cmd_tab_on = false;
     g_hk_copilot_on = false;
-    g_hk_double_tap_mod = 0u;
+    sb_double_tap_map_clear(&g_hk_double_tap_map);
     ReleaseSRWLockExclusive(&g_hk_lock);
     AcquireSRWLockExclusive(&g_hk_lifecycle);
     hk_stop_locked();
@@ -525,7 +527,7 @@ static bool hk_refresh(void) {
     bool live = false;
     AcquireSRWLockShared(&g_hk_lock);
     want = sb_win_keys_hook_wanted(g_hk_hyper_on, g_hk_cmd_tab_on, g_hk_copilot_on,
-                                   g_hk_double_tap_mod);
+                                   sb_double_tap_map_mask(&g_hk_double_tap_map));
     ReleaseSRWLockShared(&g_hk_lock);
     AcquireSRWLockExclusive(&g_hk_lifecycle);
     if (want) {
@@ -610,18 +612,59 @@ uint64_t switchblade_win_keys_set_summon(uint64_t host, uint64_t copilot, uint32
     uint32_t dt_mod = sb_win_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, double_tap_mod);
     bool want = cop_on || dt_mod != 0u;
     AcquireSRWLockExclusive(&g_hk_lock);
-    g_hk_copilot_on = cop_on;
-    g_hk_double_tap_mod = dt_mod;
-    if (host != 0u) g_hk_host = host;
+    SbDoubleTapMap prev_map = g_hk_double_tap_map;
+    bool prev_cop = g_hk_copilot_on;
+    bool dt_ok = true;
+    bool dt_changed = false;
+    if (dt_mod != 0u) {
+        dt_ok = sb_double_tap_map_bind(&g_hk_double_tap_map, SB_DT_SUMMON_ID, dt_mod);
+        dt_changed = dt_ok;
+    } else {
+        dt_changed = sb_double_tap_map_unbind(&g_hk_double_tap_map, SB_DT_SUMMON_ID);
+    }
+    if (dt_ok) {
+        g_hk_copilot_on = cop_on;
+        if (host != 0u) g_hk_host = host;
+    }
     ReleaseSRWLockExclusive(&g_hk_lock);
-    hk_post_reset(false, false, !cop_on, true, true);
+    if (!dt_ok) return 0u;
+    hk_post_reset(false, false, !cop_on, dt_changed, dt_changed);
     bool live = hk_refresh();
     if (want && !live) {
         AcquireSRWLockExclusive(&g_hk_lock);
-        g_hk_copilot_on = false;
-        g_hk_double_tap_mod = 0u;
+        g_hk_copilot_on = prev_cop;
+        g_hk_double_tap_map = prev_map;
         ReleaseSRWLockExclusive(&g_hk_lock);
         return 0u;
     }
     return want ? 1u : 0u;
+}
+
+uint64_t switchblade_mac_set_double_tap_hotkey(uint64_t host, uint64_t hotkey_id, uint64_t mods) {
+    if (hotkey_id == 0u || hotkey_id > 0x7FFFFFFFu) return 0u;
+    if (mods == 0u) {
+        AcquireSRWLockExclusive(&g_hk_lock);
+        bool changed = sb_double_tap_map_unbind(&g_hk_double_tap_map, (uint32_t)hotkey_id);
+        ReleaseSRWLockExclusive(&g_hk_lock);
+        if (!changed) return 0u;
+        hk_post_reset(false, false, false, true, true);
+        (void)hk_refresh();
+        return 1u;
+    }
+    uint32_t dt_mod = sb_win_double_tap_target(SB_SUMMON_KEY_DOUBLE_TAP, mods);
+    if (host == 0u || dt_mod == 0u || mods != (uint64_t)dt_mod) return 0u;
+    AcquireSRWLockExclusive(&g_hk_lock);
+    SbDoubleTapMap prev_map = g_hk_double_tap_map;
+    bool bound = sb_double_tap_map_bind(&g_hk_double_tap_map, (uint32_t)hotkey_id, dt_mod);
+    if (bound) g_hk_host = host;
+    ReleaseSRWLockExclusive(&g_hk_lock);
+    if (!bound) return 0u;
+    hk_post_reset(false, false, false, true, true);
+    if (!hk_refresh()) {
+        AcquireSRWLockExclusive(&g_hk_lock);
+        g_hk_double_tap_map = prev_map;
+        ReleaseSRWLockExclusive(&g_hk_lock);
+        return 0u;
+    }
+    return 1u;
 }

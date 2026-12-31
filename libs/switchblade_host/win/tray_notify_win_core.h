@@ -12,6 +12,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -116,4 +117,73 @@ static inline bool tray_link_pop(TrayLinkQueue *q, wchar_t *out, size_t cap) {
 static inline void tray_link_clear(TrayLinkQueue *q) {
     if (!q) return;
     tray_wipe(q, sizeof(*q));
+}
+
+// True when a command toast (switchblade_mac_ai_toast) may post through the tray
+// balloon helper. Show Tray Icon being off must not suppress toasts because
+// tray_balloon registers a temporary NIS_HIDDEN icon when needed (#1040); only
+// an unbound, mismatched, or shut-down host is rejected.
+static inline bool tray_toast_allowed(uint64_t tray_host, uint64_t host) {
+    return host != 0u && tray_host == host;
+}
+
+// Suppresses the reopen bounce when a user clicks the tray icon to close an open
+// panel (#1334). Pressing the mouse button on the taskbar blurs and hides the panel
+// before NIN_SELECT / WM_LBUTTONUP arrives; consuming that blur-hide once lets the
+// panel stay closed while the very next click opens it again.
+#define SB_TRAY_BLUR_SUPPRESS_MS 300u
+
+typedef struct {
+    bool     panel_visible;
+    bool     blur_hide_pending;
+    uint64_t blur_hide_ms;
+    bool     down_active;
+    bool     down_suppress_candidate;
+} TrayToggleGuard;
+
+static inline void tray_toggle_note_panel(
+    TrayToggleGuard *g, bool visible, bool from_blur, uint64_t now_ms
+) {
+    if (!g) return;
+    g->panel_visible = visible;
+    if (visible) {
+        g->blur_hide_pending = false;
+        g->blur_hide_ms = 0u;
+        g->down_active = false;
+        g->down_suppress_candidate = false;
+    } else if (from_blur) {
+        g->blur_hide_pending = true;
+        g->blur_hide_ms = now_ms;
+    } else {
+        g->blur_hide_pending = false;
+        g->blur_hide_ms = 0u;
+    }
+}
+
+static inline void tray_toggle_note_down(TrayToggleGuard *g, uint64_t now_ms) {
+    if (!g) return;
+    g->down_active = true;
+    bool recent = g->blur_hide_pending && now_ms >= g->blur_hide_ms &&
+                  (now_ms - g->blur_hide_ms) <= SB_TRAY_BLUR_SUPPRESS_MS;
+    g->down_suppress_candidate = g->panel_visible || recent;
+}
+
+// Returns true when the tray handler should post HOTKEY_TOGGLE, or false when the
+// click that just finished already dismissed the panel via blur.
+static inline bool tray_toggle_should_post(
+    TrayToggleGuard *g, bool from_mouse, uint64_t now_ms
+) {
+    if (!g) return true;
+    bool had_down = from_mouse && g->down_active;
+    bool down_cand = g->down_suppress_candidate;
+    g->down_active = false;
+    g->down_suppress_candidate = false;
+    if (g->panel_visible) return true;
+    if (!g->blur_hide_pending) return true;
+    bool recent = now_ms >= g->blur_hide_ms &&
+                  (now_ms - g->blur_hide_ms) <= SB_TRAY_BLUR_SUPPRESS_MS;
+    bool suppress = had_down ? down_cand : recent;
+    g->blur_hide_pending = false;
+    g->blur_hide_ms = 0u;
+    return !suppress;
 }

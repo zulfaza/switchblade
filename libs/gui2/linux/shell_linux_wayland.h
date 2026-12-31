@@ -7,6 +7,8 @@
 #define SB_SH_IME_WAYLAND_PROTO
 #define SB_SH_IME_WAYLAND_SHELL
 #include "shell_linux_ime.h"
+#define SB_WL_CLIP_OFFER_SHELL
+#include "wl_clip_offer.h"
 #include <dlfcn.h>
 #include <math.h>
 #include <poll.h>
@@ -45,6 +47,11 @@ static inline void sb_sh_wl_bind_ext_global(
         sb_sh_wl_ime_maybe_create(s);
     } else if (strcmp(iface, sb_wp_cursor_shape_manager_v1_interface.name) == 0 && !s->wl_cursor_shape_mgr) {
         s->wl_cursor_shape_mgr = wl_registry_bind(reg, name, &sb_wp_cursor_shape_manager_v1_interface, 1u);
+    } else if (strcmp(iface, "ext_data_control_manager_v1") == 0 ||
+               strcmp(iface, "zwlr_data_control_manager_v1") == 0) {
+        s->wl_has_data_control = true;
+    } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
+        sb_sh_wl_clip_bind_mgr(s, reg, name, ver);
     }
 }
 
@@ -413,6 +420,7 @@ static inline void sb_sh_wl_setup_surface_scale(LinuxShell *s, int32_t *out_lw, 
 
 static inline void sb_sh_wl_destroy_surface_exts(LinuxShell *s) {
     sb_sh_wl_ime_on_hide(s);
+    sb_sh_wl_clip_on_blur(s);
     if (s->wl_ptr_surf && s->wl_ptr_surf == s->wl_surf) s->wl_ptr_surf = NULL;
     s->wl_ptr_down = false;
     if (s->wl_layer_surf) { sb_zwlr_layer_surface_v1_destroy(s->wl_layer_surf); s->wl_layer_surf = NULL; }
@@ -571,6 +579,7 @@ static inline void sb_sh_wl_cursor_set_default(LinuxShell *s, struct wl_pointer 
 }
 
 static inline void sb_sh_wl_destroy_ext_globals(LinuxShell *s) {
+    sb_sh_wl_clip_destroy(s);
     sb_sh_wl_cursor_destroy(s);
     if (s->wl_frac_mgr) { sb_wp_fractional_scale_manager_v1_destroy(s->wl_frac_mgr); s->wl_frac_mgr = NULL; }
     if (s->wl_viewporter) { sb_wp_viewporter_destroy(s->wl_viewporter); s->wl_viewporter = NULL; }

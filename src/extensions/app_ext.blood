@@ -22,12 +22,27 @@ priv fn active_ext_hotkeys(st: LauncherState) -> Vec<str> {
     out
 }
 
+/// Close each open control call whose module, version or grants the new catalog changed or removed.
+priv fn app_ext_call_prune(mut st: LauncherState, host: HostHandle) needs { Http, Store } {
+    let stale: Vec<u64> = []
+    for c in st.live.plugin_root.calls {
+        if c.run is .None { continue }
+        let same = match ExtRegistry.find_pack(st.catalog.exts, c.module.slug) {
+            .Some(pack) => ext_plugin_module(pack) == c.module
+            .None => false
+        }
+        if !same { stale.push(c.id) }
+    }
+    for id in stale { app_ext_call_drop(mut st, host, id) }
+}
+
 /// Don't disrupt a recorder or re-register on every summon.
 priv fn app_replace_extensions(mut st: LauncherState, host: HostHandle, move fresh: ExtRegistry) needs { AppServices } {
     let before = active_ext_hotkeys(st)
     st.catalog.exts = fresh
     st.live.plugin_root.background_sync_ns = 0
     app_plugin_hooks_prune(mut st, host)
+    app_ext_call_prune(mut st, host)
     app_apply_ext_migrations(mut st)
     if !st.overlay.actions.recording() && before != active_ext_hotkeys(st) {
         let _ = app_sync_custom_hotkeys(st, host)
@@ -164,10 +179,12 @@ priv fn app_launch_ext_cmd(
         selection: sel.clone(),
         clipboard: clip,
     }
+    let was_staged = root_has_staged_ext(st)
     if !cmd.sensitive {
-        UsageStore.record_launch(mut st.catalog.usage, cmd.uri_key, st.query, now_epoch_s())
+        let learn_q = if was_staged { "" } else { st.query.clone() }
+        UsageStore.record_launch(mut st.catalog.usage, cmd.uri_key, learn_q, now_epoch_s())
     }
-    if root_has_staged_ext(st) {
+    if was_staged {
         app_clear_staged_root_args(mut st)
         app_set_query_plain(mut st, "")
         app_refresh_results(mut st, mut vs, host)
@@ -244,7 +261,11 @@ priv fn app_run_ext_hotkey(mut st: LauncherState, mut vs: LauncherViewState, hos
             app_run_speedtest(mut st, mut vs, host, now_ns)
             return ()
         }
-        if cmd.has_arg && !cmd.arg_optional && !st.visible {
+        let opens_plugin_view = match cmd.exec {
+            ExtExec.Wasm { no_view, inline, .. } => !no_view && !inline
+            _ => false
+        }
+        if !st.visible && ((cmd.has_arg && !cmd.arg_optional) || opens_plugin_view) {
             app_summon(mut st, mut vs, host, now_ns)
         }
         app_run_ext_cmd(mut st, mut vs, host, cmd.id, false, now_ns)
@@ -292,6 +313,34 @@ priv fn ext_exec_kind_name(ex: ExtExec) -> str {
     }
 }
 
+priv fn ext_pack_only_kind(p: ExtPackSummary) -> str {
+    let has_w = p.widgets.len() > 0
+    let has_h = p.hooks.any()
+    if has_w && has_h { "widget,hook" }
+    else if has_w { "widget" }
+    else if has_h { "hook" }
+    else if p.wasm_path.len() > 0 { "wasm" }
+    else { "pack" }
+}
+
+/// Format `switchblade ext list` plain-text output, including packs with no commands.
+priv fn ext_list_text(reg: ExtRegistry) -> str {
+    if reg.items.len() == 0 && reg.packs.len() == 0 {
+        return "0 extensions discovered\n"
+    }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for c in reg.items {
+        let p = reg.packs[c.pack_id.to_u64()]
+        buf.push_str("${c.uri_key}\t${c.title}\t${ext_source_label(p.source)}\t${ext_exec_kind_name(c.exec)}\n")
+    }
+    for p in reg.packs {
+        if p.cmd_count == 0 {
+            buf.push_str("ext:${p.slug}\t${p.title}\t${ext_source_label(p.source)}\t${ext_pack_only_kind(p)}\n")
+        }
+    }
+    bytes_into_str(buf)
+}
+
 priv fn ext_severity_name(sev: ExtDiagSeverity) -> str {
     match sev {
         ExtDiagSeverity.Error => "error"
@@ -326,7 +375,8 @@ priv fn ext_validate_format(parsed: ExtParseResult, path: str, want_json: bool) 
                 buf.push_str(ext_format_diagnostic(d))
                 buf.push_byte('\n')
             }
-            buf.push_str("OK: $slug ($cnt commands)\n")
+            let cmd_word = if cnt == 1 { "command" } else { "commands" }
+            buf.push_str("OK: $slug ($cnt $cmd_word)\n")
             bytes_into_str(buf)
         }
     } else if want_json {
@@ -442,13 +492,8 @@ priv fn cli_run_ext_subcommand(sub_args: Vec<str>, target: ExtCliTarget) -> u8 n
             cbuf.push_str("]")
             let _ = std.os.print(ctl_ok_json("{\"packs\":${bytes_into_str(pbuf)},\"commands\":${bytes_into_str(cbuf)}}")) ?? ()
             let _ = std.os.print("\n") ?? ()
-        } else if reg.items.len() == 0 {
-            let _ = std.os.print("0 extensions discovered\n") ?? ()
         } else {
-            for c in reg.items {
-                let p = reg.packs[c.pack_id.to_u64()]
-                let _ = std.os.print("${c.uri_key}\t${c.title}\t${ext_source_label(p.source)}\t${ext_exec_kind_name(c.exec)}\n") ?? ()
-            }
+            let _ = std.os.print(ext_list_text(reg)) ?? ()
         }
         0
     } else {

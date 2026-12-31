@@ -8,7 +8,7 @@ async function start(pressed) {
   try {
     const adapter = await navigator.gpu.requestAdapter()
     if (!adapter) throw Error('No WebGPU adapter')
-    const { boot } = await import('./live.js?v=4')
+    const { boot } = await import('./live.js?v=5')
     await boot({ adapter, pressed, lost: fallBack })
   } catch (error) {
     fallBack(error)

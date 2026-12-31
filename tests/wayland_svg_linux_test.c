@@ -10,6 +10,7 @@
 #include "gui2_linux.h"
 #include "icon_linux_internal.h"
 #include "icon_linux_rsvg.h"
+#include "icon_linux_xpm.h"
 #include "shell_linux_display_util.h"
 #include "shell_linux_wayland_proto.h"
 #include <assert.h>
@@ -479,6 +480,148 @@ static void test_focus_blur_debounce(void) {
     assert(!sb_sh_focus_take_blur(&fb, shown + 1000uLL * ms, true, true));
 }
 
+static void test_xpm_render_and_bounds(void) {
+    char dir[] = "/tmp/sb-xpm-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char p[512];
+
+    // 1. Valid 1-cpp XPM covering None, 3/6/9/12-digit hex, named X11 colors,
+    //    grey->gray folding, grayNN, and s/m/g/c priority.
+    snprintf(p, sizeof(p), "%s/ok1.xpm", dir);
+    write_file(p,
+        "/* XPM */\n"
+        "/* comment before decl */\n"
+        "static const char *const ok1_xpm[] = {\n"
+        "\"4 2 8 1\",\n"
+        "\"  c None\",\n"
+        "\"a c #f0a\",\n"
+        "\"b s fg m black c #123456\",\n"
+        "\"c c #12f34f56f\",\n"
+        "\"d c #ab00cd00ef00\",\n"
+        "\"e c Dark Slate Grey m black\",\n"
+        "\"f c gray50\",\n"
+        "\"g c no_such_color_xyz m white\",\n"
+        "\" abc\",\n"
+        "\"defg\"\n"
+        "};\n");
+    cairo_surface_t *s1 = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 2);
+    cairo_t *cr1 = cairo_create(s1);
+    assert(sb_icon_try_draw_svg_or_png(cr1, p, 4u, 2u));
+    assert(sample_argb(s1, 0, 0) == 0x00000000u);
+    assert(sample_argb(s1, 1, 0) == 0xFFFF00AAu);
+    assert(sample_argb(s1, 2, 0) == 0xFF123456u);
+    assert(sample_argb(s1, 3, 0) == 0xFF123456u);
+    assert(sample_argb(s1, 0, 1) == 0xFFABCDEFu);
+    assert(sample_argb(s1, 1, 1) == 0xFF2F4F4Fu);
+    assert(sample_argb(s1, 2, 1) == 0xFF808080u);
+    assert(sample_argb(s1, 3, 1) == 0xFFFFFFFFu);
+    cairo_destroy(cr1);
+    cairo_surface_destroy(s1);
+    unlink(p);
+
+    // 2. Valid 2-cpp XPM with space/escaped keys, // comment, hotspot + XPMEXT, and scaling.
+    snprintf(p, sizeof(p), "%s/ok2.xpm", dir);
+    write_file(p,
+        "/* XPM */\n"
+        "static char *ok2[] = {\n"
+        "// header with hotspot and extension marker\n"
+        "\"2 2 3 2 0 0 XPMEXT\",\n"
+        "\"  \tc None\",\n"
+        "\"\\\"a\tc #FF0000\",\n"
+        "\"\\\\b\tc #0000FF\",\n"
+        "\"\\\"a\\\"a\",\n"
+        "\"\\\\b  \",\n"
+        "\"XPMENDEXT\"\n"
+        "};\n");
+    cairo_surface_t *s2 = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 2, 2);
+    cairo_t *cr2 = cairo_create(s2);
+    assert(sb_icon_try_draw_svg_or_png(cr2, p, 2u, 2u));
+    assert(sample_argb(s2, 0, 0) == 0xFFFF0000u);
+    assert(sample_argb(s2, 1, 0) == 0xFFFF0000u);
+    assert(sample_argb(s2, 0, 1) == 0xFF0000FFu);
+    assert(sample_argb(s2, 1, 1) == 0x00000000u);
+    cairo_destroy(cr2);
+    cairo_surface_destroy(s2);
+
+    cairo_surface_t *s3 = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 16, 16);
+    cairo_t *cr3 = cairo_create(s3);
+    assert(sb_icon_try_draw_svg_or_png(cr3, p, 16u, 16u));
+    assert(((sample_argb(s3, 4, 2) >> 16) & 0xFFu) > 200u);
+    assert(!sb_icon_try_draw_svg_or_png(cr3, p, 0u, 16u));
+    cairo_destroy(cr3);
+    cairo_surface_destroy(s3);
+    unlink(p);
+
+    // 3. Malformed, overflowing, and adversarial XPM inputs fail cleanly without drawing.
+    static const char *const bad_cases[] = {
+        "not an xpm file at all",
+        "/* XPM */ static char *x[] = { \"2000 2000 1 1\", \". c #000\" };",
+        "/* XPM */ static char *x[] = { \"4294967295 1 1 1\", \". c #000\" };",
+        "/* XPM */ static char *x[] = { \"99999999999999999999 1 1 1\", \". c #000\" };",
+        "/* XPM */ static char *x[] = { \"0 2 1 1\", \". c #000\" };",
+        "/* XPM */ static char *x[] = { \"2 0 1 1\", \". c #000\" };",
+        "/* XPM */ static char *x[] = { \"2 2 0 1\", \"..\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 0\", \". c #000\" };",
+        "/* XPM */ static char *x[] = { \"-2 2 1 1\", \". c #000\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 9\", \". c #000\" };",
+        "/* XPM */ static char *x[] = { \"2 2 20000 1\", \". c #000\" };",
+        "/* XPM */ static char *x[] = { \"1024 1024 1 1\", \". c #000\", \".\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1 bogus\", \". c #000\", \"..\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c #000\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c #000\", \".\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c #000\", \"...\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c #000\", \".?\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c #12345\", \"..\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c #GGGGGG\", \"..\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c gray101\", \"..\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c unknowncolor\", \"..\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c\", \"..\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \".c #000\", \"..\", \"..\" };",
+        "/* XPM */ static char *x[] = { \"2 2 1 1\", \". c #000, \"..\" };",
+        "/* XPM */ static char *x[] = { /* unterminated \"1 1 1 1\" };",
+        "/* XPM */ static char *x[] = { \"1 1 1 1\", \"\\x c #000\", \"x\" };",
+    };
+    cairo_surface_t *sb = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 4);
+    cairo_t *crb = cairo_create(sb);
+    snprintf(p, sizeof(p), "%s/bad.xpm", dir);
+    for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+        write_file(p, bad_cases[i]);
+        assert(!sb_icon_try_draw_svg_or_png(crb, p, 4u, 4u));
+        assert(sample_argb(sb, 0, 0) == 0u);
+    }
+
+    // Embedded NUL byte is rejected.
+    static const char nul_xpm[] = "/* XPM */ static char *x[] = { \"1 1 1 1\", \". c #000\", \".\"\0 };";
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0);
+    assert(write(fd, nul_xpm, sizeof(nul_xpm)) == (ssize_t)sizeof(nul_xpm));
+    assert(close(fd) == 0);
+    assert(!sb_icon_try_draw_svg_or_png(crb, p, 4u, 4u));
+
+    // Oversized file (> SB_XPM_MAX_FILE_BYTES, sparse) is rejected.
+    fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0);
+    assert(ftruncate(fd, (off_t)(SB_XPM_MAX_FILE_BYTES + 1)) == 0);
+    assert(close(fd) == 0);
+    assert(!sb_icon_try_draw_svg_or_png(crb, p, 4u, 4u));
+    unlink(p);
+
+    // Directory and FIFO (non-regular files) are rejected without blocking.
+    snprintf(p, sizeof(p), "%s/dir.xpm", dir);
+    assert(mkdir(p, 0700) == 0);
+    assert(!sb_icon_try_draw_svg_or_png(crb, p, 4u, 4u));
+    rmdir(p);
+
+    snprintf(p, sizeof(p), "%s/fifo.xpm", dir);
+    assert(mkfifo(p, 0600) == 0);
+    assert(!sb_icon_try_draw_svg_or_png(crb, p, 4u, 4u));
+    unlink(p);
+
+    assert(sample_argb(sb, 0, 0) == 0u);
+    cairo_destroy(crb);
+    cairo_surface_destroy(sb);
+    rmdir(dir);
+}
 int main(void) {
     test_focus_blur_debounce();
     test_layer_shell_gating();
@@ -487,6 +630,7 @@ int main(void) {
     test_ui_scale_cycle_and_bounds();
     test_protocol_descriptors();
     test_svg_rsvg_and_fallback();
+    test_xpm_render_and_bounds();
     printf("wayland_svg_linux_test: ok\n");
     return 0;
 }

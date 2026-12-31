@@ -63,6 +63,7 @@ static void on_watch_wipe_icons(void *ctx) {
     SwitchbladeDesktop *d = (SwitchbladeDesktop *)ctx;
     if (!d || desktop_current() != d || d->host == 0) return;
     (void)blood_ui_evict_icon(d->host, NULL, 0);
+    if (d->thumbs) (void)switchblade_thumbs_evict(d->thumbs, NULL, 0);
 }
 
 uint64_t switchblade_mac_watch_start(
@@ -249,6 +250,53 @@ static void desktop_launch_app_url(NSURL *url) {
         (void)app;
         (void)err;
     }];
+}
+
+#ifndef DESKTOP_RESTART_WAIT_MS
+#define DESKTOP_RESTART_WAIT_MS 60000u
+#endif
+#ifndef DESKTOP_RESTART_FAST_MS
+#define DESKTOP_RESTART_FAST_MS 4000u
+#endif
+
+// Poll without holding a worker thread while an app finishes quitting (e.g. a Save dialog).
+static void desktop_restart_poll(NSArray<NSRunningApplication *> *toWait, NSURL *relaunchURL,
+                                 NSString *appName, uint32_t elapsed_ms) {
+    bool alive = false;
+    for (NSRunningApplication *ra in toWait) {
+        pid_t pid = ra.processIdentifier;
+        bool gone = [ra isTerminated] || (pid > 0 && kill(pid, 0) != 0 && errno == ESRCH);
+        if (!gone) {
+            alive = true;
+            break;
+        }
+    }
+    if (!alive) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            desktop_launch_app_url(relaunchURL);
+        });
+        return;
+    }
+    if (elapsed_ms >= DESKTOP_RESTART_WAIT_MS) {
+        SwitchbladeDesktop *d = desktop_current();
+        if (d && !d->headless) {
+            NSString *label = appName.length > 0 ? appName : @"App";
+            NSString *msg = [NSString stringWithFormat:@"Restart timed out: %@ is still running", label];
+            const char *utf8 = msg.UTF8String;
+            if (utf8) {
+                (void)switchblade_mac_ai_toast(d->host, (const uint8_t *)utf8, (uint64_t)strlen(utf8), 4000uLL);
+            }
+        }
+        return;
+    }
+    uint32_t step_ms = elapsed_ms < DESKTOP_RESTART_FAST_MS ? 50u : 250u;
+    if (elapsed_ms + step_ms > DESKTOP_RESTART_WAIT_MS) step_ms = DESKTOP_RESTART_WAIT_MS - elapsed_ms;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)step_ms * (int64_t)NSEC_PER_MSEC),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
+            desktop_restart_poll(toWait, relaunchURL, appName, elapsed_ms + step_ms);
+        }
+    });
 }
 
 // True when pid owns at least one visible, normal-layer window on the current Space.
@@ -472,29 +520,10 @@ int64_t switchblade_mac_app_lifecycle(const uint8_t *path_or_bid, uint64_t len, 
             if (!signaled) return 0;
             NSArray<NSRunningApplication *> *toWait = [matched copy];
             NSURL *relaunchURL = appURL;
+            NSString *appName = relaunchURL.lastPathComponent.stringByDeletingPathExtension;
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                 @autoreleasepool {
-                    bool allTerminated = false;
-                    for (int step = 0; step <= 80; step++) {
-                        bool alive = false;
-                        for (NSRunningApplication *ra in toWait) {
-                            pid_t pid = ra.processIdentifier;
-                            bool gone = [ra isTerminated] || (pid > 0 && kill(pid, 0) != 0 && errno == ESRCH);
-                            if (!gone) {
-                                alive = true;
-                                break;
-                            }
-                        }
-                        if (!alive) {
-                            allTerminated = true;
-                            break;
-                        }
-                        if (step < 80) usleep(50000);
-                    }
-                    if (!allTerminated) return;
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        desktop_launch_app_url(relaunchURL);
-                    });
+                    desktop_restart_poll(toWait, relaunchURL, appName, 0u);
                 }
             });
             return 1;
@@ -530,7 +559,13 @@ uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len) {
                       [scheme isEqualToString:@"blob"] ||
                       [scheme isEqualToString:@"about"];
         if (denied) return 0;
-        return [[NSWorkspace sharedWorkspace] openURL:u] ? 1uLL : 0uLL;
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        // Return 0 without calling openURL: when no app handles opencode:// so macOS
+        // does not show its "no application set to open the URL" dialog (#1169).
+        if ([scheme isEqualToString:@"opencode"] && ![ws URLForApplicationToOpenURL:u]) {
+            return 0;
+        }
+        return [ws openURL:u] ? 1uLL : 0uLL;
     }
 }
 

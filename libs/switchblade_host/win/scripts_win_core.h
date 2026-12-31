@@ -153,3 +153,48 @@ static inline bool wb_utf8_valid_prefix(const uint8_t *raw, size_t n,
     if (out_len) *out_len = n;
     return true;
 }
+
+// Compute upload throughput in Mbps for the built-in WinHTTP speed test (#1341).
+// A completed upload requires an HTTP 2xx response (`status_ok`). When `allow_partial`
+// is true (the initial probe hit its phase deadline on a very slow uplink), report the
+// rate of the bytes already written once at least `min_bytes` were sent.
+static inline bool wb_speed_upload_mbps(
+    uint64_t sent_bytes, double elapsed_s, uint64_t min_bytes,
+    bool completed, bool status_ok, bool allow_partial, bool cancelled,
+    double *out_mbps
+) {
+    if (!out_mbps || cancelled || !(elapsed_s > 0.005)) return false;
+    if (completed) {
+        if (!status_ok || sent_bytes == 0u) return false;
+    } else {
+        if (!allow_partial || sent_bytes < min_bytes) return false;
+    }
+    double mbps = ((double)sent_bytes * 8.0) / (elapsed_s * 1000000.0);
+    if (!(mbps > 0.0)) return false;
+    *out_mbps = mbps;
+    return true;
+}
+
+// True when the small 500 KB upload probe finished fast enough that a 5 MB follow-up
+// (10x larger) fits comfortably inside the 15 s phase window and remaining deadline.
+static inline bool wb_speed_should_step_up_upload(
+    bool completed_ok, double elapsed_s, double remaining_s
+) {
+    if (!completed_ok || !(elapsed_s >= 0.0) || !(elapsed_s < 1.2)) return false;
+    return remaining_s > 0.0;
+}
+
+// Encode the Eject All Disks return code and optional SWITCHBLADE_MENU_EJECT_FAILED
+// count (#1342). Matches macOS system_eject_all_disks: returns 0 when no ejectable
+// disks exist, or (attempted + 1) when at least one candidate was tried so a busy
+// drive never prints "No ejectable disks".
+static inline uint64_t wb_eject_summary(
+    uint64_t ejected, uint64_t failed, int32_t *out_failed_event
+) {
+    if (out_failed_event) {
+        *out_failed_event = failed > (uint64_t)INT32_MAX ? INT32_MAX : (int32_t)failed;
+    }
+    uint64_t attempted = (UINT64_MAX - ejected < failed) ? UINT64_MAX : (ejected + failed);
+    if (attempted == 0u) return 0u;
+    return attempted == UINT64_MAX ? UINT64_MAX : (attempted + 1u);
+}

@@ -13,7 +13,8 @@ On macOS, search for **Import from Raycast or Alfred** in Switchblade. Choose a 
 Review the names, keywords and previews. Switchblade shows why it will skip a row, including
 keyword conflicts and unsupported placeholders. It suggests keywords for Quicklinks that have
 none and preserves named browsers such as Safari. The importer skips app paths and links
-outside HTTP and HTTPS. You can choose an installed app in the Quicklink editor.
+outside HTTP and HTTPS. You can add local paths and app-scheme links, or choose an installed app,
+in the Quicklink editor (or via Phase D).
 A snippet with a keyword that starts or ends in whitespace is skipped so it won't expand
 before you finish typing. Alfred snippets with automatic expansion turned off import without
 a keyword. Automatic snippet expansion, if enabled, applies to eligible imported keywords too.
@@ -23,7 +24,7 @@ latest batch before quitting or importing another file, open **Snippets** or **Q
 choose **⌘K → Undo Last Import**. An intervening edit to that file blocks undo so you keep the edit.
 
 You can also start from the ⌘K menu in Snippets, Quicklinks, or Clipboard (for a clipboard-only
-import from a Raycast 2.x `.rayconfig`), or run `switchblade ctl import backup.rayconfig --clipboard-only --password-stdin --dry-run`
+import from a Raycast 2.x `.rayconfig`), or run `switchblade import backup.rayconfig --clipboard-only --password-stdin --dry-run`
 from a terminal (drop `--dry-run` to apply). The command needs Settings › Clipboard ›
 Allow CLI to Read Clipboard. Clipboard import preserves pins, copy timestamps, text,
 links, and existing local PNG image references (with OCR text when present), deduplicates without
@@ -59,17 +60,17 @@ keywords can expand automatically. You can still find every snippet by name.
 
 | Raycast | Switchblade | Target |
 | --- | --- | --- |
-| Snippets (keyword + text) | Snippets | `~/.config/switchblade/snippets.tsv` or `switchblade ctl snippets add` |
-| Quicklinks | Quicklinks | `~/.config/switchblade/quicklinks.tsv` or `switchblade ctl quicklinks add` |
+| Snippets (keyword + text) | Snippets | `~/.config/switchblade/snippets.tsv` or `switchblade snippets add` |
+| Quicklinks | Quicklinks | `~/.config/switchblade/quicklinks.tsv` or `switchblade quicklinks add` |
 | Script Commands | Script Commands | `~/.config/switchblade/scripts/` (flat, executable) |
 | Command aliases | Aliases | `overrides.tsv` `A` rows, or `⌘K` → **Set Alias** |
 | Command hotkeys | Global shortcuts | Settings › **Hotkeys**, `⌘K` → **Configure Hotkey**, or `overrides.tsv` `H` rows |
-| Summon hotkey | Summon chord | Settings › **Hotkeys**, `switchblade ctl config set summon_hotkey <chord>`, or `overrides.tsv` `K` row |
-| Toggle app visibility | Toggle App Visibility (macOS, off by default) | Settings › **Hotkeys**, or `switchblade ctl config set hotkey_toggle_visibility true` |
+| Summon hotkey | Summon chord | Settings › **Hotkeys**, `switchblade config set summon_hotkey <chord>`, or `overrides.tsv` `K` row |
+| Toggle app visibility | Toggle App Visibility (macOS, off by default) | Settings › **Hotkeys**, or `switchblade config set hotkey_toggle_visibility true` |
 | AI Commands | `prompt` commands in an extension pack (OpenCode) | `~/.config/switchblade/extensions/<slug>/switchblade.toml` |
 | Hyper Key | Hyperkey (macOS, Windows) | Settings › Hotkeys › **Hyperkey** |
 | Fallback commands | Fallback Commands | Settings › Search › **Fallback Commands** |
-| Clipboard history | Built in: `⌘⇧V` | Import from a Raycast 2.x `.rayconfig` via Clipboard **⌘K → Import Clipboard History…** or `switchblade ctl import <file> --clipboard-only --password-stdin` (pinned/unpinned text, links, and existing local PNGs; Raycast 1.x exports do not include clipboard history) |
+| Clipboard history | Built in: `⌘⇧V` | Import from a Raycast 2.x `.rayconfig` via Clipboard **⌘K → Import Clipboard History…** or `switchblade import <file> --clipboard-only --password-stdin` (pinned/unpinned text, links, and existing local PNGs; Raycast 1.x exports do not include clipboard history) |
 | File search actions | Built in (includes **Paste File** and **Copy Name** in `⌘K` on file and folder results) | Nothing to migrate |
 | Search Screenshots | Built in (macOS; includes **Move to Trash**, `⌘⌫`) | Nothing to migrate |
 | Emoji picker | Built in: `⌘⇧E` | Nothing to migrate |
@@ -117,12 +118,16 @@ Do this yourself; it takes about a minute.
 5. **AI Commands** — no export either. Copy each prompt you use, with its title and whether it
    replaces the selection or shows a result.
 
-6. **Do not bother with the other exports.**
-   - **Export Settings & Data** writes an encrypted `.rayconfig` archive with an undocumented
-     internal schema, and it records script *directory paths*, not the script files. It cannot be
-     parsed into Switchblade config.
-   - The `ray` CLI is for developing TypeScript Store extensions (`build`, `develop`, `lint`,
-     `publish`, `migrate`). It does not export snippets, quicklinks, aliases, hotkeys, or scripts.
+6. **Clipboard history and full backups (optional).** Run Raycast's **Export Settings & Data** to
+   save a Raycast 2.x `.rayconfig` backup (plain or passphrase-encrypted, up to 8 MiB compressed /
+   16 MiB decompressed). Switchblade imports snippets, quicklinks, and clipboard history from it
+   (see above). It records script *directory paths*, not the script files, so still copy your
+   Script Command folders from item 3. Legacy encrypted Raycast 1.x `.rayconfig` backups are not
+   supported; export plain JSON instead.
+
+7. **Skip the `ray` CLI.** It is for developing TypeScript Store extensions (`build`, `develop`,
+   `lint`, `publish`, `migrate`). It does not export snippets, quicklinks, aliases, hotkeys, or
+   scripts.
 
 ## Step 1 — Hand an agent this prompt
 
@@ -152,27 +157,27 @@ Switchblade identifies rows by a stable `key`, and aliases and hotkeys bind to t
 title. Find the keys first, with Switchblade running:
 
 ```sh
-switchblade ctl search "safari"        # JSON rows: {kind,title,subtitle,url,copy_text,key}
-switchblade ctl search "snippets"
+switchblade search "safari"        # JSON rows: {kind,title,subtitle,url,copy_text,key}
+switchblade search "snippets"
 ```
 
-Use `search`, never `run`: `switchblade ctl run "Safari"` would actually launch something.
+Use `search`, never `run`: `switchblade run "Safari"` would actually launch something.
 
-When Switchblade is not running, `ctl search` still answers from the config files, but only over
+When Switchblade is not running, `switchblade search` still answers from the config files, but only over
 built-in commands, quicklinks and snippets: no apps, scripts, extension commands, System Settings
 panes or aliases. Search for those keys before you quit.
 
 Then stop the app:
 
 ```sh
-switchblade ctl quit
-switchblade ctl status            # expect "running":false
+switchblade quit
+switchblade status            # expect "running":false
 ```
 
-If Switchblade is already stopped, `ctl quit` changes nothing: it prints
+If Switchblade is already stopped, `switchblade quit` changes nothing: it prints
 `{"ok":false,"error":"Switchblade is not running — …"}` and exits 1.
 
-With no `--socket` flag and no running app, `switchblade ctl` falls back to **offline mode**: it
+With no `--socket` flag and no running app, the `switchblade` CLI falls back to **offline mode**: it
 reads and writes `~/.config/switchblade` directly. That is what makes bulk migration possible
 without the GUI. Two rules:
 
@@ -202,12 +207,12 @@ optional. Click a placeholder to insert it, use ⇧↵ for a new line, ↵ to sa
 **Through the control CLI** for single-line snippets without tabs:
 
 ```sh
-switchblade ctl snippets add ";sig" "Email Sign-off" "Thanks so much,"
-switchblade ctl snippets list
+switchblade snippets add ";sig" "Email Sign-off" "Thanks so much,"
+switchblade snippets list
 ```
 
 The `content` argument is everything from the fourth token on, joined with single spaces. That is
-fine for one-liners; for multi-line or tab-containing content send raw JSON (single-quote the whole
+fine for one-liners; for multi-line or tab-containing content send raw JSON with `switchblade ctl` (single-quote the whole
 request so the shell leaves the escapes alone) or call MCP `switchblade_snippets_add`:
 
 ```sh
@@ -259,10 +264,10 @@ when searched in Root or the Snippets view.
 ### Phase D — Quicklinks
 
 ```sh
-switchblade ctl quicklinks add "lin" "https://linear.app/acme/search?q={query}" --name "Linear" --symbol "link"
-switchblade ctl quicklinks add "fig" "https://www.figma.com/files/search?q={query}" --name "Figma" --app "Google Chrome"
-switchblade ctl quicklinks list
-switchblade ctl quicklinks remove "x"       # writes a "-x" removal for a built-in
+switchblade quicklinks add "lin" "https://linear.app/acme/search?q={query}" --name "Linear" --symbol "link"
+switchblade quicklinks add "fig" "https://www.figma.com/files/search?q={query}" --name "Figma" --app "Google Chrome"
+switchblade quicklinks list
+switchblade quicklinks remove "x"       # writes a "-x" removal for a built-in
 ```
 
 Bulk equivalent, `~/.config/switchblade/quicklinks.tsv`:
@@ -280,25 +285,38 @@ fig<TAB>Figma<TAB>https://www.figma.com/files/search?q={query}<TAB><TAB>Google C
 The file is a *diff* over the ten built-ins — `g`, `gh`, `yt`, `map`, `wiki`, `mdn`, `npm`,
 `rs`, `so`, `x` — so only new or changed links need a row, and `-keyword` removes one of those
 ten. Removing something you added yourself just drops its row. In the file an unknown `-keyword`
-is silently ignored; `ctl quicklinks remove` for a keyword in neither list fails with
+is silently ignored; `switchblade quicklinks remove` for a keyword in neither list fails with
 `quicklink not found`. A `-` line carries no other columns, and comments are full lines only: a
 trailing `# note` on a data row is not a comment and lands in that row's last column (the symbol or
 the app).
 
 Conversion rules:
 
-- Only `http://` and `https://` URLs are allowed. File paths (`~/Downloads`), `raycast://`,
-  `shortcuts://`, `mailto:`, and custom app schemes are **skipped**. Suggest a three-line Script
-  Command instead.
-- Raycast's "open with" app becomes the fifth column (`--app` in `ctl`): an app name or path such as
+- `http://` and `https://` URLs, plain local file and folder paths, and safe app URL schemes are
+  all allowed when added with `switchblade quicklinks add`, in `quicklinks.tsv`, or in the
+  Quicklink editor (only the file importer skips links outside HTTP and HTTPS).
+  - **Local paths:** `~`, `~/...`, and POSIX `/...` (not `//...`), plus `~\...`, `C:\...`, `C:/...`,
+    and `\\server\share` on Windows. Relative paths and `file://` URLs are rejected; rewrite a
+    `file://` URL as a plain path.
+  - **App URL schemes:** `mailto:`, `tel:`, `shortcuts://`, `raycast://`, and other custom RFC 3986
+    schemes (2 to 64 characters, non-empty body, no spaces or control characters, under 4,096
+    bytes).
+  - **Blocked schemes:** `file:`, script/code-execution and browser-internal schemes (such as
+    `javascript:`, `data:`, `vbscript:`, `applescript:`, `osascript:`, `cmd:`, `powershell:`,
+    `shell:`, `blob:`, `about:`, `jar:`, `jnlp:`, `chrome:`, `ms-*`, and `microsoft-edge*`),
+    remote-access and network-mount schemes (such as `ssh:`, `sftp:`, `ftp:`, `smb:`, `cifs:`,
+    `afp:`, `nfs:`, `dav:`, `vnc:`, `rdp:`, `telnet:`, and `ldap:`), and `switchblade:` /
+    `switchblade-runas:`. Skip those and suggest a Script Command instead.
+- Raycast's "open with" app becomes the fifth column (`--app` in `switchblade quicklinks add`): an app name or path such as
   `Safari`, `Firefox` or `/Applications/Arc.app` (on Linux, a desktop file name). It cannot start
-  with `-`. A blank app opens the default browser.
+  with `-`. A blank app uses the default browser or app for the target.
 - A keyword is required, cannot contain spaces, and cannot start with `-` or `#`.
 - The keyword is what you type. A Raycast alias on a quicklink becomes its keyword, or an `A` row
   for `ql:<keyword>` (Phase F) when you want both.
 - Use `{query}` for Raycast's `{Query}` and anonymous `{argument}`. Keep named fields in the
-  path and query string. Switchblade percent-encodes each answer as it fills the URL.
-  If you combine them, enter the search query first, then fill in the named fields.
+  path and query string. Switchblade percent-encodes each answer for URLs and substitutes it
+  literally for local file paths. If you combine them, enter the search query first, then fill in
+  the named fields.
 - Search shortcuts you built in Raycast become ordinary quicklink rows here. Add or remove rows
   rather than looking for a separate settings screen.
 
@@ -336,9 +354,10 @@ Scanner rules, so flatten accordingly:
 | `@raycast.mode inline` | Same as `compact` |
 | `@raycast.mode silent` | Speaks only on failure |
 | `@raycast.mode fullOutput` | Opens a scrollable monospaced output view (copy with `⌘C` / `Ctrl+C`, close with `Esc`); does not overwrite the clipboard |
+| `@raycast.needsConfirmation true` | Arms a two-step `Press ↵ again to run …` confirmation before running (same 5-second window as destructive system commands) |
 | `@raycast.argument1`..`argument3` | Prompts for up to three `text` or masked `password` arguments (supports `placeholder`, `optional`, `percentEncoded`, or plain text), passed directly as `$1`..`$3` (`$1` also in `$SWITCHBLADE_ARG`) |
 | Dropdown arguments | Ignored |
-| `@raycast.needsConfirmation` | `true` asks for a second `↵` before each run, also from a hotkey; `switchblade ctl run` needs `--confirm` |
+| `@raycast.needsConfirmation` | `true` asks for a second `↵` before each run, also from a hotkey; `switchblade run` needs `--confirm` |
 | `@raycast.icon` / `@switchblade.icon` (and `iconDark`) | SF Symbol name or local image file path (relative to the script, `~`, or absolute): `png`, `jpg`, `jpeg`, `webp`, `gif`, plus `ico` on macOS/Windows and `icns` on macOS. Remote URLs are rejected; emoji and `.svg` fall back to `terminal.fill` |
 
 Switchblade adds two headers of its own:
@@ -359,7 +378,7 @@ Execution sandbox, so scripts behave differently than under Raycast:
   and are executable.
 
 If you add or change scripts while Switchblade is running, ask it to rescan:
-`switchblade ctl run cmd:reload_scripts`.
+`switchblade run cmd:reload_scripts`.
 
 **AI Commands** become `prompt` commands in an extension pack, answered by the OpenCode server Ask
 AI uses. The built-in `ai` pack already has Fix Grammar, Make Shorter and
@@ -389,9 +408,9 @@ Raycast placeholders (`{browser-tab}`, a second argument, …) need a human. An 
 
 ### Phase F — Aliases and hotkeys
 
-There is no `ctl` verb for aliases or custom per-item hotkeys, and `overrides.tsv` is read **only at
+There is no CLI subcommand for aliases or custom per-item hotkeys, and `overrides.tsv` is read **only at
 boot** (the summon hotkey and `hotkey_toggle_visibility` can be changed live with
-`switchblade ctl config set`). The app also rewrites the whole file from memory on any setting
+`switchblade config set`). The app also rewrites the whole file from memory on any setting
 toggle, pin, alias or hotkey change, so edit it with Switchblade quit (Phase A) or you will lose the
 edit. For a handful of entries, the app's own editors are simpler: `⌘K` → **Set Alias** and `⌘K` →
 **Configure Hotkey** on a Root row, with Settings › Search › **Aliases** listing aliases and
@@ -421,7 +440,7 @@ row you do not mean to change.
 | Key | Binds to |
 | --- | --- |
 | `app:/Applications/Safari.app` | An app by absolute `.app` path (Linux: `.desktop` path) |
-| `cmd:clipboard`, `cmd:snippets`, `cmd:translate`, `cmd:window_left_half`, `cmd:window_maximize`, … | A built-in command by slug (`ctl search` shows each one's `key`) |
+| `cmd:clipboard`, `cmd:snippets`, `cmd:translate`, `cmd:window_left_half`, `cmd:window_maximize`, … | A built-in command by slug (`switchblade search` shows each one's `key`) |
 | `snip:;sig` | A snippet by lowercased keyword |
 | `script:deploy.sh` | A Script Command by lowercased file name |
 | `ext:<pack-slug>/<command-name>` | A command from an extension pack |
@@ -459,28 +478,28 @@ A	sig	snip:;sig
   `GlobalShortcuts` portal that assigns keys (`Alt+Space` by default); on Hyprland (whose portal
   does not assign keys) or when the portal is unavailable, bind a
   compositor shortcut to `switchblade --toggle` (summon), or bind custom chords to
-  `switchblade ctl run "<target>"` when the target is a built-in
+  `switchblade run "<target>"` when the target is a built-in
   command (`cmd:clipboard`, `cmd:processes`, or its title, "Clipboard"), an extension command
   (`ext:<pack-slug>/<command-name>`), or anything a normal search ranks first — an app title, a
   script title, a snippet keyword, an alias.
-- `ctl run` and `ctl mode` are **silent by default**: they never show a hidden panel. Add
+- `switchblade run` and `switchblade mode` are **silent by default**: they never show a hidden panel. Add
   `--reveal` when the target needs the window, and leave it off when it does not:
 
   | Target | Bind | Why |
   | --- | --- | --- |
-  | A built-in view (`cmd:clipboard`, `cmd:processes`, `cmd:timers`, `cmd:chat`, `cmd:audio`, `cmd:weather`, `cmd:dictionary`, `cmd:settings`, `cmd:snippets`, `cmd:edit_quicklinks`) | `switchblade ctl run "cmd:clipboard" --reveal`, or by mode name: `switchblade ctl mode clipboard --reveal` | Without `--reveal` the view is selected inside the hidden panel, the reply says `"visible":false` and nothing opens. |
-  | A script or extension command that asks for an argument | `switchblade ctl run "Deploy" --reveal` | The argument prompt is staged in the launcher; while it is hidden there is nowhere to type. |
-  | A script whose result you want to read (`compact`, the default, or `fullOutput`) | `switchblade ctl run "Local IP" --reveal` | The result toast is drawn in the panel. Only a failure summons the panel on its own. |
-  | An app, a snippet, a no-argument script you only need to run (`silent`, `paste`), a command with no view (`cmd:audio_mute`, `cmd:media_play_pause`) | `switchblade ctl run "Safari"`, `switchblade ctl run ";sig"`, `switchblade ctl run "Flush DNS"`, `switchblade ctl run "cmd:audio_mute"` | These act without the launcher. `--reveal` would only summon a panel you did not ask for. |
+  | A built-in view (`cmd:clipboard`, `cmd:processes`, `cmd:timers`, `cmd:chat`, `cmd:audio`, `cmd:weather`, `cmd:dictionary`, `cmd:settings`, `cmd:snippets`, `cmd:edit_quicklinks`) | `switchblade run "cmd:clipboard" --reveal`, or by mode name: `switchblade mode clipboard --reveal` | Without `--reveal` the view is selected inside the hidden panel, the reply says `"visible":false` and nothing opens. |
+  | A script or extension command that asks for an argument | `switchblade run "Deploy" --reveal` | The argument prompt is staged in the launcher; while it is hidden there is nowhere to type. |
+  | A script whose result you want to read (`compact`, the default, or `fullOutput`) | `switchblade run "Local IP" --reveal` | The result toast is drawn in the panel. Only a failure summons the panel on its own. |
+  | An app, a snippet, a no-argument script you only need to run (`silent`, `paste`), a command with no view (`cmd:audio_mute`, `cmd:media_play_pause`) | `switchblade run "Safari"`, `switchblade run ";sig"`, `switchblade run "Flush DNS"`, `switchblade run "cmd:audio_mute"` | These act without the launcher. `--reveal` would only summon a panel you did not ask for. |
 
 - A command that asks for a second `↵` (Restart, Empty Trash, Quit All Apps, a script with `needsConfirmation`)
-  fails from `ctl run` and waits in Root for `↵`. Add `--confirm` to run it at once.
-- `ctl run` resolves **exact** keys only for `cmd:` and `ext:`. Any other prefixed key is
+  fails from `switchblade run` and waits in Root for `↵`. Add `--confirm` to run it at once.
+- `switchblade run` resolves **exact** keys only for `cmd:` and `ext:`. Any other prefixed key is
   handed to the normal search as plain text, so the row you meant is not guaranteed to win and a
   fallback command (Google, then GitHub, unless you changed them) can open instead:
-  `switchblade ctl run "script:flush-dns.sh"` tends to search the web for that literal string
+  `switchblade run "script:flush-dns.sh"` tends to search the web for that literal string
   rather than run the script. Bind the title or alias instead —
-  `switchblade ctl run "Flush DNS"`. The same applies to `snip:;sig` (use `;sig`) and
+  `switchblade run "Flush DNS"`. The same applies to `snip:;sig` (use `;sig`) and
   `app:/Applications/Safari.app` (use `Safari`).
 
 On macOS the Hyperkey switch turns on only after the event tap is running and connected keyboards
@@ -542,7 +561,7 @@ Settings › **Hotkeys** keeps uninstalled apps searchable by name. **Not instal
 stay saved but unregistered until the app returns at the same path. Select a row and press
 ⌘⌫ or choose ⌘K → **Delete Hotkey** to forget it, even while filtering.
 
-**Summon chord** — set live or offline with `switchblade ctl config set summon_hotkey <chord>`
+**Summon chord:** set live or offline with `switchblade config set summon_hotkey <chord>`
 (`auto`, `cmd+space`, `opt+space`, `alt+space`, `ctrl+space`, `super+space`, or a custom chord such
 as `cmd+shift+space`), or write `K<TAB><chord>` in `overrides.tsv` while quit. Omit the row (or set
 `auto`) for automatic selection: `⌘Space` on macOS when Spotlight does not hold it, otherwise
@@ -554,11 +573,11 @@ as `cmd+shift+space`), or write `K<TAB><chord>` in `overrides.tsv` while quit. O
 open -a Switchblade              # macOS
 # switchblade --background &    # Linux
 
-switchblade ctl status
-switchblade ctl quicklinks list
-switchblade ctl snippets list
-switchblade ctl search "<an alias or script title>"
-switchblade ctl inspect --mode snippets
+switchblade status
+switchblade quicklinks list
+switchblade snippets list
+switchblade search "<an alias or script title>"
+switchblade inspect --mode snippets
 ```
 
 `inspect` returns the semantic UI tree with exact rects and an `audit_warnings` array; it is a
@@ -569,7 +588,7 @@ For an agent that speaks MCP instead of shell, register `switchblade mcp` as a s
 `switchblade_import`, `switchblade_config_list` / `_get` / `_set` / `_reset`,
 `switchblade_quicklinks_list` / `_add` / `_remove`, and `switchblade_snippets_list` / `_add` /
 `_remove` (24 tools total; see [site/skill.md](../site/skill.md)). The add tools take the same
-arguments as the `ctl` verbs: `{"name","content","keyword"?}` and
+arguments as the CLI subcommands: `{"name","content","keyword"?}` and
 `{"keyword","url","name"?,"symbol"?,"app"?,"orig_keyword"?}`.
 
 ## What to report
@@ -591,22 +610,22 @@ Needs a human
   - <raycast item>: <what is ambiguous>
 ```
 
-Typical "needs a human" entries: non-HTTP Quicklinks, hotkeys on Tab, Escape or media keys, AI Commands with
+Typical "needs a human" entries: Quicklinks with blocked URL schemes or relative paths, hotkeys on Tab, Escape or media keys, AI Commands with
 placeholders Switchblade lacks, and scripts that need an inherited secret.
 
 ## Troubleshooting
 
-- **`switchblade ctl` says the socket cannot be reached.** The app is quit *and* you passed
+- **`switchblade` says the socket cannot be reached.** The app is quit *and* you passed
   `--socket`. Drop `--socket` for offline config writes.
-- **`switchblade ctl` says "Switchblade is not running".** `run`, `quit`, `mode`, `show`,
+- **`switchblade` says "Switchblade is not running".** `run`, `quit`, `mode`, `show`,
   `inspect` and `toast` need a live app; offline mode only serves config reads/writes, a limited
   search (commands, quicklinks, snippets), status, OpenCode URL/password and the active tab.
 - **`snippets.tsv` suddenly has `;date`, `;standup`, `;sig`, `;bug`, `;meet` and `;due`.** The demo set was
   written because the file did not exist. Delete those rows or reseed with the header first.
 - **Scripts do not appear.** Not executable, in a subfolder, a dotfile, a duplicate lowercased
-  filename, or added while live without `switchblade ctl run cmd:reload_scripts`.
+  filename, or added while live without `switchblade run cmd:reload_scripts`.
 - **An alias does nothing.** Longer than 16 bytes, a `key` that does not exist (check with
-  `switchblade ctl search`), or a `pane:` or `file:` key (see Phase F).
+  `switchblade search`), or a `pane:` or `file:` key (see Phase F).
 - **A hotkey does nothing.** `overrides.tsv` changed while the app was running, the chord is
   reserved by macOS, Switchblade or another app, the target type does not take hotkeys, or its
   extension is switched off. Settings › **Hotkeys** lists every chord and what else answers to it.

@@ -272,7 +272,7 @@ static bool http_crack_url_checked(
     free(wurl);
     bool is_https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
     if (!cracked || (!is_https && uc.nScheme != INTERNET_SCHEME_HTTP) || uc.dwHostNameLength == 0u ||
-        (pub_only && (uc.dwUserNameLength > 0u || uc.dwPasswordLength > 0u))) {
+        (pub_only && (!is_https || uc.dwUserNameLength > 0u || uc.dwPasswordLength > 0u))) {
         return false;
     }
     if (port_out) *port_out = uc.nPort;
@@ -282,7 +282,7 @@ static bool http_crack_url_checked(
 
 static void http_push_err(const SbHttpJob *j, const char *code) {
     (void)http_push_raw(j->host, j->req_id, (int)j->slot_idx, 'E', 0u, 0u,
-                        NULL, 0u, (const uint8_t *)code, strlen(code));
+                        (const uint8_t *)code, strlen(code), NULL, 0u);
 }
 
 static void http_slot_set_req(uint32_t idx, HINTERNET hreq) {
@@ -352,12 +352,9 @@ static DWORD WINAPI http_worker(LPVOID param) {
         if (pub_only && !http_host_resolves_public(whost)) {
             free(wpath); free(wextra); http_push_err(j, "ssrf_blocked"); goto done;
         }
-        size_t plen = wcslen(wpath), elen = wcslen(wextra);
-        wchar_t *wobj = (wchar_t *)malloc((plen + elen + 2u) * sizeof(wchar_t));
-        if (!wobj) { free(wpath); free(wextra); http_push_err(j, "oom"); goto done; }
-        if (plen == 0u) { wobj[0] = L'/'; memcpy(wobj + 1, wextra, (elen + 1u) * sizeof(wchar_t)); }
-        else { memcpy(wobj, wpath, plen * sizeof(wchar_t)); memcpy(wobj + plen, wextra, (elen + 1u) * sizeof(wchar_t)); }
+        wchar_t *wobj = sb_http_build_request_target_w(wpath, wextra);
         free(wpath); free(wextra);
+        if (!wobj) { http_push_err(j, "oom"); goto done; }
 
         HINTERNET hconn = WinHttpConnect(hsess, whost, port, 0u);
         wchar_t *wmeth = http_to_wide(j->method, strlen(j->method));
@@ -814,6 +811,24 @@ bool sb_http_win_test_url_allowed(const char *url, bool pub_only) {
     free(wpath);
     free(wextra);
     return ok;
+}
+bool sb_http_win_test_request_target(const char *url, wchar_t *out, size_t cap) {
+    if (!out || cap == 0u) return false;
+    out[0] = L'\0';
+    wchar_t whost[256] = {0};
+    wchar_t *wpath = (wchar_t *)calloc(SB_HTTP_MAX_URL + 2u, sizeof(wchar_t));
+    wchar_t *wextra = (wchar_t *)calloc(SB_HTTP_MAX_URL + 2u, sizeof(wchar_t));
+    if (!wpath || !wextra) { free(wpath); free(wextra); return false; }
+    bool ok = http_crack_url_checked(url, false, whost, NULL, NULL, wpath, wextra);
+    wchar_t *wobj = ok ? sb_http_build_request_target_w(wpath, wextra) : NULL;
+    free(wpath);
+    free(wextra);
+    if (!wobj) return false;
+    size_t n = wcslen(wobj);
+    bool fit = n < cap;
+    if (fit) memcpy(out, wobj, (n + 1u) * sizeof(wchar_t));
+    free(wobj);
+    return fit;
 }
 bool sb_http_win_test_redirect_drop_body(const char *spec, const char *hdr_name, bool *dropped_out, char *method_out) {
     SbHttpJob *j = (SbHttpJob *)calloc(1u, sizeof(SbHttpJob));

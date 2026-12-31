@@ -176,3 +176,98 @@ test "import_clipboard_plan preserves pins, rejects unsafe/unsupported entries, 
         assert cp.review.contains("removed to fit")
     }
 }
+
+priv layer Shell.AcceptClipImport: Shell {
+    fn svg_to_png(host: HostHandle, req_id: u64, data: [u8], dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data; let _ = dest_path; false }
+    fn open_url(url: str) -> bool { let _ = url; false }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args.len(); false }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments.len(); let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; true }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; OpenDialogTarget {} }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data.len(); let _ = max_w; let _ = max_h; let _ = dest_path; false }
+}
+
+priv fn rcc_t_one_text_clip(text: str, ts: str) -> Vec<MigrationClip> {
+    let raw = "{\"clipboardHistory\":{\"clipboardEntries\":[{\"createdAt\":${jstr(ts)},\"pinned\":false,\"items\":[{\"representations\":[{\"mimeType\":\"text/plain\",\"content\":${jstr(text)}}]}]}]}}"
+    import_rayconfig_decode_json(raw).clips
+}
+
+test "Undo Last Import keeps evicted image files and unlinks them once undo expires" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Shell.AcceptClipImport } {
+            let tmp = "${std.sys.temp_dir()}/sb-clip-undo-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.platform = Platform.MacOS
+            st.home = resolve_store_home("/fixture", tmp)
+            st.overrides.clip_max_items = ClipMaxItems.FiveHundred
+            st.overrides.clip_retention = ClipRetention.Forever
+            let dir = host_data_path(st.home, "clip-images")
+            std.sys.Fs.make_dir_all(dir)?
+            let png1 = "$dir/old1.png"
+            let png2 = "$dir/old2.png"
+            let png3 = "$dir/old3.png"
+            let png4 = "$dir/old4.png"
+            std.sys.Fs.write(png1, std.bytes.of_str("synthetic-1"))?
+            std.sys.Fs.write(png2, std.bytes.of_str("synthetic-2"))?
+            std.sys.Fs.write(png3, std.bytes.of_str("synthetic-3"))?
+            std.sys.Fs.write(png4, std.bytes.of_str("synthetic-4"))?
+
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            let then: i64 = 1_790_000_000
+            assert ClipboardHistory.record_image_sized(mut st.clipboard, png1, 320, 200, 11, then)
+            assert ClipboardHistory.record_image_sized(mut st.clipboard, png2, 320, 200, 11, then + 1)
+            assert ClipboardHistory.record_image_sized(mut st.clipboard, png3, 320, 200, 11, then + 2)
+            assert ClipboardHistory.record_image_sized(mut st.clipboard, png4, 320, 200, 11, then + 3)
+            for i: u64 in 0..496 {
+                assert ClipboardHistory.record(mut st.clipboard, "clip $i", then + 60)
+            }
+            assert st.clipboard.items.len() == 500
+            assert app_save_clipboard(st)
+
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+
+            // First import evicts png1; file stays on disk even across a no-op cache sweep.
+            app_import_clipboard(mut st, mut vs, host, rcc_t_one_text_clip("from raycast 1", "2026-12-01T10:00:00Z"), 1)
+            assert !clip_referenced_paths(st.clipboard.items).contains_str(png1)
+            assert std.sys.Fs.exists(png1)?
+            app_clip_apply_limits(mut st, host, then + 120)
+            assert std.sys.Fs.exists(png1)?
+
+            // Undo restores png1 in the list with its original file intact.
+            app_import(mut st, mut vs, host, true, 1)
+            assert clip_referenced_paths(st.clipboard.items).contains_str(png1)
+            assert std.sys.Fs.read_text(png1)? == "synthetic-1"
+
+            // A second import supersedes the first undo: png1 is unlinked, png2 stays held.
+            app_import_clipboard(mut st, mut vs, host, rcc_t_one_text_clip("from raycast 1", "2026-12-01T10:00:00Z"), 1)
+            assert std.sys.Fs.exists(png1)?
+            app_import_clipboard(mut st, mut vs, host, rcc_t_one_text_clip("from raycast 2", "2026-12-01T10:01:00Z"), 1)
+            assert !std.sys.Fs.exists(png1)?
+            assert std.sys.Fs.exists(png2)?
+
+            // Recording a new clip changes clipboard.tsv past after, expiring png2's undo hold
+            // (and evicting png3 normally).
+            assert ClipboardHistory.record(mut st.clipboard, "fresh clip", then + 180)
+            app_after_clip_recorded(mut st, .None)
+            assert !std.sys.Fs.exists(png2)?
+            assert !std.sys.Fs.exists(png3)?
+
+            // Replacing last_import (e.g. a snippet import) or quitting flushes png4.
+            app_import_clipboard(mut st, mut vs, host, rcc_t_one_text_clip("from raycast 3", "2026-12-01T10:02:00Z"), 1)
+            assert !clip_referenced_paths(st.clipboard.items).contains_str(png4)
+            assert std.sys.Fs.exists(png4)?
+            app_set_last_import(mut st, ImportUndo { file: "snippets.tsv", before: "", after: "" })
+            assert !std.sys.Fs.exists(png4)?
+        }
+    }
+}

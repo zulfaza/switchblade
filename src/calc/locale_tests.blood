@@ -247,8 +247,8 @@ test "datetime, schedule, and calendar draft formatting follow date order and 12
     assert locale_day_header(days_from_civil(2027, 1, 1), today_z, jp) == "2027 Jan 1, Fri"
 
     let draft = CalendarDraft { title: "Lunch", year: 2026, month: 11, day: 30, hour: 13, minute: 0, duration_min: 60 }
-    assert CalendarDraft.summary(draft, today_z, us) == "Mon, Nov 30 · 1:00 PM – 2:00 PM (1h)"
-    assert CalendarDraft.summary(draft, today_z, gb) == "Mon, 30 Nov · 13:00 – 14:00 (1h)"
+    assert CalendarDraft.summary(draft, today_z, us, 0) == "Mon, Nov 30 · 1:00 PM – 2:00 PM (1h)"
+    assert CalendarDraft.summary(draft, today_z, gb, 0) == "Mon, 30 Nov · 13:00 – 14:00 (1h)"
     assert locale_full_date(days_from_civil(2026, 11, 25), 2026, 11, 25, gb) == "Wednesday, 25 November 2026"
     assert locale_full_date(days_from_civil(2026, 11, 25), 2026, 11, 25, jp) == "2026 November 25, Wednesday"
 }
@@ -275,4 +275,286 @@ test "demo and default RootQueryContext stay deterministic en_US" {
     assert demo_sc.locale == LocaleFormat {}
     let rt = HostRuntimeState {}
     assert rt.locale == LocaleFormat {} && rt.locale_currency == "USD"
+}
+priv fn lt_calc_row(query: str, fmt: LocaleFormat) -> DisplayRow {
+    let ctx = RootQueryContext { now_s: days_from_civil(2026, 11, 25) * DT_DAY_S + 12 * 3600, tz_offset_s: 0, locale: fmt, numbers: fmt.numbers.spelling(), limit: 8 }
+    let rows = build_root_rows_borrowed(
+        CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], [],
+        RateTable.demo(), UsageStore.new(), OverrideStore.new(), query, SearchScope.Root, ctx,
+    )
+    assert rows.len() >= 1 && rows[0].kind is DisplayRowKind.Calc
+    rows[0].clone()
+}
+
+test "math answers display with locale grouping while copy_text keeps the regional decimal mark" {
+    let (us, _) = lt_fmt("en_US.UTF-8")
+    let (de, _) = lt_fmt("de_DE.UTF-8")
+    let (fr, _) = lt_fmt("fr_FR.UTF-8")
+    let (ch, _) = lt_fmt("de_CH.UTF-8")
+
+    for (fmt, query, want, copied) in [
+        (us, "1234567 + 0.89", "1,234,567.89", "1234567.89"),
+        (de, "1234567 + 0,89", "1.234.567,89", "1234567,89"),
+        (fr, "1234567 + 0,89", "1 234 567,89", "1234567,89"),
+        (ch, "1234567 + 0.89", "1'234'567.89", "1234567.89"),
+    ] {
+        let row = lt_calc_row(query, fmt)
+        assert row.title == want && row.copy_text == copied
+    }
+
+    // Negative numbers, small values, exact large integers, and ungrouped fractional digits.
+    let neg_us = lt_calc_row("-1234567 - 0.5", us)
+    assert neg_us.title == "-1,234,567.5" && neg_us.copy_text == "-1234567.5"
+    let neg_de = lt_calc_row("-1234567 - 0,5", de)
+    assert neg_de.title == "-1.234.567,5" && neg_de.copy_text == "-1234567,5"
+    let frac_us = lt_calc_row("1 / 3", us)
+    assert frac_us.title == "0.3333333333" && frac_us.copy_text == "0.3333333333"
+    let frac_de = lt_calc_row("1 / 3", de)
+    assert frac_de.title == "0,3333333333" && frac_de.copy_text == "0,3333333333"
+    assert calc_display_in("0", us) == "0"
+    assert calc_display_in("999", us) == "999"
+    assert calc_display_in("1000", us) == "1,000"
+    assert calc_display_in("1000000000000000", us) == "1,000,000,000,000,000"
+    assert calc_display_in("18446744073709551615", us) == "18,446,744,073,709,551,615"
+    let dec_row = lt_calc_row("0xFFFFFFFFFFFFFFFF in dec", us)
+    assert dec_row.title == "18,446,744,073,709,551,615" && dec_row.copy_text == "18446744073709551615"
+
+    // Non-decimal and special answers stay untouched in every locale.
+    for raw in [
+        "0x123456", "-0x1234", "0b10101010", "0o77777",
+        "1e20", "-2.5e20", "1.5e-7", "1E20",
+        "1250%", "+1250%", "-12.5%",
+        "NaN", "inf", "-inf", "error", "", "-", ".", "12.", ".5",
+    ] {
+        assert calc_display_in(raw, us) == raw
+        assert calc_display_in(raw, de) == raw
+    }
+    let hex_row = lt_calc_row("65535 in hex", de)
+    assert hex_row.title == "0xFFFF" && hex_row.copy_text == "0xFFFF"
+    let bin_row = lt_calc_row("255 in bin", us)
+    assert bin_row.title == "0b11111111" && bin_row.copy_text == "0b11111111"
+    let oct_row = lt_calc_row("4095 in oct", us)
+    assert oct_row.title == "0o7777" && oct_row.copy_text == "0o7777"
+    let sci_row = lt_calc_row("10^20", de)
+    assert sci_row.title == "1e20" && sci_row.copy_text == "1e20"
+    let sci_dec = lt_calc_row("-2,5 * 10^20", de)
+    assert sci_dec.title == "-2,5e20" && sci_dec.copy_text == "-2,5e20"
+}
+
+test "amounts displayed in each regional number format convert back cleanly (#1211)" {
+    let cases: [(str, str, str); 8] = [
+        ("en_US.UTF-8", "100 usd to idr", "100"),
+        ("id_ID.UTF-8", "100 usd to idr", "100"),
+        ("id_ID.UTF-8", "1 usd to idr", "1"),
+        ("fr_FR.UTF-8", "2000 usd to eur", "2000"),
+        ("fr_FR.UTF-8", "100 usd to idr", "100"),
+        ("de_CH.UTF-8", "2000 usd to chf", "2000"),
+        ("de_CH.UTF-8", "100 usd to idr", "100"),
+        ("de_DE.UTF-8", "2000 usd to eur", "2000"),
+    ]
+    for (tag, query, want) in cases {
+        let (fmt, currency) = lt_fmt(tag)
+        let shown = lt_conv(query, currency, fmt)
+        let back = lt_conv("${shown.title} to usd", currency, fmt)
+        assert back.copy_text == want
+    }
+
+    // Power-of-10 unit conversions and decimal-comma 3-digit fractions honor the active style.
+    let (de, _) = lt_fmt("de_DE.UTF-8")
+    let (fr, _) = lt_fmt("fr_FR.UTF-8")
+    let (ch, _) = lt_fmt("de_CH.UTF-8")
+    let (us, _) = lt_fmt("en_US.UTF-8")
+    assert lt_conv("1.000 m to km", "EUR", de).copy_text == "1"
+    assert lt_conv("1 000 m to km", "EUR", fr).copy_text == "1"
+    assert lt_conv("1'000 m to km", "CHF", ch).copy_text == "1"
+    assert lt_conv("1,250 km to m", "EUR", de).copy_text == "1250"
+    assert lt_conv("1,250 km to m", "USD", us).copy_text == "1250000"
+    assert lt_conv("1.5 km to m", "EUR", de).copy_text == "1500"
+    assert lt_conv("0.125 km to m", "EUR", de).copy_text == "125"
+    assert lt_conv("1,234.56 eur to usd", "EUR", de).copy_text == lt_conv("1234.56 eur to usd", "USD", us).copy_text
+    assert eval_convert_in("1.000.23 m to km", RateTable.demo(), "EUR", de) is .None
+    assert eval_convert_in("1 000 23 eur to usd", RateTable.demo(), "EUR", fr) is .None
+    assert eval_convert_in("1'000'23 chf to usd", RateTable.demo(), "CHF", ch) is .None
+    assert eval_convert_in("5'10\"", RateTable.demo(), "CHF", ch) is .Some(ConvertAnswer { copy_text: "177.8 cm", .. })
+    assert eval_convert_crypto_status_in("€1 851,85 to btc", RateTable.offline(), true, "EUR", fr) is .Some
+}
+
+test "Bulgaria defaults to EUR while explicit BGN live rates still convert (#1214)" {
+    let rates = RatesState {}
+    let _ = rates_apply_wire_record(mut rates, "FIAT\t2026-12-30\tEUR=0.938888\tBGN=1.836297\n", 1_000_000)
+    for tag in ["hr-HR", "sk-SK", "bg-BG"] {
+        let (fmt, currency) = lt_fmt(tag)
+        assert rates_is_fiat_code(currency) && currency == "EUR"
+        let usd = eval_convert_in("100 usd", rates.table, currency, fmt)
+        assert usd is .Some(ConvertAnswer { title: "€93,89", .. })
+        let eur = eval_convert_in("100 eur", rates.table, currency, fmt)
+        assert eur is .Some(ConvertAnswer { title: "$106,51", .. })
+    }
+    let (bg, bg_c) = lt_fmt("bg-BG")
+    assert eval_convert_in("100 usd to bgn", rates.table, bg_c, bg) is .Some(ConvertAnswer { title: "183,63 BGN", .. })
+}
+
+test "decimal-comma regions with known currencies match their regional grouping (#1215)" {
+    let space_comma: [str; 12] = [
+        "ru_UA", "ru_KZ", "uz_UZ", "ka_GE", "hy_AM",
+        "fr_TN", "fr_DZ", "fr_CI", "fr_SN", "fr_CM", "pt_AO", "pt_MZ",
+    ]
+    for tag in space_comma {
+        let (fmt, _) = lt_fmt("$tag.UTF-8")
+        assert calc_display_in("1234567.5", fmt) == "1 234 567,5"
+    }
+    let dot_comma: [str; 8] = [
+        "az_AZ", "ro_MD", "ar_MA", "fr_MA", "ar_TN", "ar_DZ", "es_CR", "lo_LA",
+    ]
+    for tag in dot_comma {
+        let (fmt, _) = lt_fmt("$tag.UTF-8")
+        assert calc_display_in("1234567.5", fmt) == "1.234.567,5"
+    }
+    // Decimal-point regions keep CommaDot.
+    for tag in ["en_US", "es_MX", "es_PE", "es_DO", "es_GT", "mn_MN", "km_KH", "en_MT"] {
+        let (fmt, _) = lt_fmt("$tag.UTF-8")
+        assert calc_display_in("1234567.5", fmt) == "1,234,567.5"
+    }
+}
+
+test "math reads numbers in the region's grouping and decimal style (#1440)" {
+    for (lang, query, want_plain, want_shown) in [
+        ("de_DE", "1500 * 1", "1500", "1.500"),
+        ("de_DE", "1.500 * 2", "3000", "3.000"),
+        ("de_DE", "1.234.000 + 1", "1234001", "1.234.001"),
+        ("de_DE", "1,234 * 2", "2.468", "2,468"),
+        ("de_DE", "1.500,25 * 2", "3000.5", "3.000,5"),
+        ("de_DE", "1.5 * 2", "3", "3"),
+        ("de_DE", "1.500 in hex", "0x5DC", "0x5DC"),
+        ("de_DE", "max(1,2)", "2", "2"),
+        ("fr_FR", "1500 * 1", "1500", "1 500"),
+        ("fr_FR", "1 500 * 2", "3000", "3 000"),
+        ("fr_FR", "1 500,5 + 0,5", "1501", "1 501"),
+        ("de_CH", "1500 * 1", "1500", "1'500"),
+        ("de_CH", "1'500 * 2", "3000", "3'000"),
+        ("en_US", "1,234 * 2", "2468", "2,468"),
+        ("en_US", "1.500 * 2", "3", "3"),
+    ] {
+        let (fmt, _) = lt_fmt("$lang.UTF-8")
+        if eval_calc_in(query, fmt) is .Some(a) {
+            assert a.formatted == want_plain
+            assert calc_display_in(a.formatted, fmt) == want_shown
+        } else {
+            assert false
+        }
+    }
+    let (de, _) = lt_fmt("de_DE.UTF-8")
+    let (fr, _) = lt_fmt("fr_FR.UTF-8")
+    let (ch, _) = lt_fmt("de_CH.UTF-8")
+    let (us, _) = lt_fmt("en_US.UTF-8")
+    assert eval_calc_in("1 500", fr) is .None
+    assert eval_calc_in("1'500", ch) is .None
+    assert eval_calc_in("1.500", de) is .None
+    assert eval_calc_in("1,234 in hex", de) is .None
+    assert eval_calc_in("1.000.23 + 1", de) is .None
+    assert eval_calc_in("1.000.000 + 1", us) is .None
+
+    let ctx = RootQueryContext { now_s: 1795608000, locale: de, numbers: de.numbers.spelling() }
+    let rows = build_root_rows_borrowed(
+        CatalogIndex.new(), SearchIndex.from_entries([]), [], [], [], [], [], [], [], [], [],
+        RateTable.demo(), UsageStore.new(), OverrideStore.new(), "1.500 * 2", SearchScope.Root, ctx,
+    )
+    assert rows.len() > 0 && rows[0].title == "3.000" && rows[0].copy_text == "3000"
+}
+
+test "Indian digit grouping is parsed and formatted for en_IN (#1441)" {
+    let (ind, currency) = lt_fmt("en_IN.UTF-8")
+    assert ind.numbers == NumberStyle.IndianCommaDot && currency == "INR"
+
+    for (query, want) in [
+        ("100,000 * 2", "200000"),
+        ("1,00,000 * 2", "200000"),
+        ("12,34,567 + 1", "1234568"),
+        ("1,23,45,678.5 + 0.5", "12345679"),
+        ("1,5 + 1", "2.5"),
+    ] {
+        assert eval_calc(query) is .Some(CalcAnswer { formatted, .. }) && formatted == want
+        assert eval_calc_in(query, ind) is .Some(CalcAnswer { formatted, .. }) && formatted == want
+    }
+    for bad in ["1,000,50 + 1", "1,23,45 + 1", "123,45,678 + 1", "0,50,000 + 1", "1,00,000,000 + 1", "1,00,000. + 1"] {
+        assert eval_calc(bad) is .None
+        assert eval_calc_in(bad, ind) is .None
+    }
+
+    let want_usd = lt_conv("150,000 inr to usd", currency, ind).title
+    assert lt_conv("1,50,000 inr to usd", currency, ind).title == want_usd
+    assert lt_conv("₹1,50,000 to usd", currency, ind).title == want_usd
+
+    assert calc_display_in("150000", ind) == "1,50,000"
+    assert calc_display_in("1234567.89", ind) == "12,34,567.89"
+    assert calc_display_in("1234", ind) == "1,234"
+    assert calc_display_in("123", ind) == "123"
+    assert lt_conv("2000 usd to inr", currency, ind).title == "1,69,491.53 INR"
+}
+
+test "yearless ranges and relative shifts across New Year resolve forward (#1213)" {
+    let dec21: i64 = days_from_civil(2026, 12, 21) * DT_DAY_S + 20 * 3600
+    let cases: [(str, str); 10] = [
+        ("days between christmas and new year", "7 days"),
+        ("days between dec 20 and jan 5", "16 days"),
+        ("days between 2026-12-20 and 2027-01-05", "16 days"),
+        ("days between 2027-01-05 and 2026-12-20", "16 days"),
+        ("days between jan 10 and mar 10", "59 days"),
+        ("days between christmas and today", "4 days"),
+        ("2 weeks before new year", "2026-12-18"),
+        ("2 weeks before jan 15", "2027-01-01"),
+        ("days until new year", "11"),
+        ("days until jan 15", "25"),
+    ]
+    for (q, want) in cases {
+        let got = eval_datetime_in(q, dec21, -8 * 3600, .None, LocaleFormat {})
+        assert got is .Some(_)
+        if got is .Some(a) { assert a.copy_text == want }
+    }
+    if eval_datetime_in("days between christmas and new year", dec21, -8 * 3600, .None, LocaleFormat {}) is .Some(a) {
+        assert a.subtitle == "2026-12-25 → 2027-01-01"
+    }
+    // Also holds between Christmas and New Year's Day (2026-12-30).
+    let dec30: i64 = days_from_civil(2026, 12, 30) * DT_DAY_S + 20 * 3600
+    assert eval_datetime_in("days between christmas and new year", dec30, -8 * 3600, .None, LocaleFormat {}) is .Some(DateTimeAnswer { copy_text: "7 days", .. })
+    assert eval_datetime_in("days between dec 20 and jan 5", dec30, -8 * 3600, .None, LocaleFormat {}) is .Some(DateTimeAnswer { copy_text: "16 days", .. })
+    assert eval_datetime_in("2 weeks before new year", dec30, -8 * 3600, .None, LocaleFormat {}) is .Some(DateTimeAnswer { copy_text: "2026-12-18", .. })
+    assert eval_datetime_in("days between today and new year", dec30, -8 * 3600, .None, LocaleFormat {}) is .Some(DateTimeAnswer { copy_text: "2 days", .. })
+}
+
+test "after and from shifts keep this year's recently passed date (#1474)" {
+    let dec30: i64 = days_from_civil(2026, 12, 30) * DT_DAY_S + 20 * 3600
+    let cases: [(str, str); 7] = [
+        ("30 days after dec 15", "2027-01-14"),
+        ("10 days after dec 28", "2027-01-07"),
+        ("90 days from dec 1", "2027-03-01"),
+        ("3 days after christmas", "2026-12-28"),
+        ("2 weeks after thanksgiving", "2026-12-10"),
+        ("dec 15 + 30 days", "2027-01-14"),
+        ("2 weeks before new year", "2026-12-18"),
+    ]
+    for (q, want) in cases {
+        let got = eval_datetime_in(q, dec30, -8 * 3600, .None, LocaleFormat {})
+        assert got is .Some(_)
+        if got is .Some(a) { assert a.copy_text == want }
+    }
+}
+
+test "date minus a span or date resolves across New Year like before and between (#1475)" {
+    let dec21: i64 = days_from_civil(2026, 12, 21) * DT_DAY_S + 20 * 3600
+    let cases: [(str, str); 8] = [
+        ("2 weeks before new year", "2026-12-18"),
+        ("new year - 2 weeks", "2026-12-18"),
+        ("2 weeks before jan 15", "2027-01-01"),
+        ("jan 15 - 2 weeks", "2027-01-01"),
+        ("days between dec 20 and jan 5", "16 days"),
+        ("jan 5 - dec 20", "16 days"),
+        ("new year - christmas", "7 days"),
+        ("2027-01-05 - 2026-12-20", "16 days"),
+    ]
+    for (q, want) in cases {
+        let got = eval_datetime_in(q, dec21, -8 * 3600, .None, LocaleFormat {})
+        assert got is .Some(_)
+        if got is .Some(a) { assert a.copy_text == want }
+    }
 }

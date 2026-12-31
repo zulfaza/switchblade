@@ -96,8 +96,72 @@ static inline bool snip_multiline_editor(const char *exe) {
     return snip_exe_in_list(snip_base_name(exe), editors, sizeof(editors) / sizeof(editors[0]));
 }
 
+static inline bool snip_is_high_surrogate(uint16_t c) {
+    return c >= 0xD800u && c <= 0xDBFFu;
+}
+
+static inline bool snip_is_low_surrogate(uint16_t c) {
+    return c >= 0xDC00u && c <= 0xDFFFu;
+}
+
 static inline bool snip_ascii_alnum_w(wchar_t c) {
     return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9');
+}
+
+// Locale-independent Unicode word-character check (letters, combining marks, and numbers) so
+// alphanumeric keywords do not expand inside non-ASCII words such as "m\u00eame" (NFC or NFD).
+static inline bool snip_is_word_cp(uint32_t cp) {
+    if (cp < 0x80u) {
+        return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9');
+    }
+    if (cp < 0x00C0u) {
+        return cp == 0x00AAu || cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B5u ||
+               cp == 0x00B9u || cp == 0x00BAu || (cp >= 0x00BCu && cp <= 0x00BEu);
+    }
+    if (cp <= 0x00FFu) return cp != 0x00D7u && cp != 0x00F7u;
+    if (cp <= 0x02AFu) return true;
+    if (cp <= 0x02FFu) {
+        return cp <= 0x02C1u || (cp >= 0x02C6u && cp <= 0x02D1u) ||
+               (cp >= 0x02E0u && cp <= 0x02E4u) || cp == 0x02ECu || cp == 0x02EEu;
+    }
+    if (cp <= 0x036Fu) return true;
+    if (cp <= 0x1FFFu) {
+        return cp != 0x037Eu && cp != 0x0387u && cp != 0x0589u && cp != 0x05BEu &&
+               cp != 0x05C0u && cp != 0x05C3u && cp != 0x05F3u && cp != 0x05F4u &&
+               cp != 0x060Cu && cp != 0x060Du && cp != 0x061Bu && cp != 0x061Fu &&
+               cp != 0x066Au && cp != 0x06D4u && cp != 0x0964u && cp != 0x0965u &&
+               cp != 0x1680u;
+    }
+    if ((cp >= 0x20D0u && cp <= 0x20FFu) || (cp >= 0x2150u && cp <= 0x2188u)) return true;
+    if (cp >= 0x2C00u && cp <= 0x2DFFu) return true;
+    if (cp >= 0x3005u && cp <= 0x3007u) return true;
+    if (cp >= 0x3040u && cp <= 0x309Fu) return true;
+    if ((cp >= 0x30A1u && cp <= 0x30FAu) || (cp >= 0x30FCu && cp <= 0x30FFu)) return true;
+    if (cp >= 0x3100u && cp <= 0x31FFu) return true;
+    if ((cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu)) return true;
+    if ((cp >= 0xA000u && cp <= 0xA48Fu) || (cp >= 0xA4D0u && cp <= 0xA82Fu) ||
+        (cp >= 0xA840u && cp <= 0xABFFu)) return true;
+    if (cp >= 0xAC00u && cp <= 0xD7AFu) return true;
+    if (cp >= 0xF900u && cp <= 0xFAFFu) return true;
+    if ((cp >= 0xFB00u && cp <= 0xFD3Du) || (cp >= 0xFD50u && cp <= 0xFDFBu) ||
+        (cp >= 0xFE20u && cp <= 0xFE2Fu) || (cp >= 0xFE70u && cp <= 0xFEFCu)) return true;
+    if ((cp >= 0xFF10u && cp <= 0xFF19u) || (cp >= 0xFF21u && cp <= 0xFF3Au) ||
+        (cp >= 0xFF41u && cp <= 0xFF5Au) || (cp >= 0xFF66u && cp <= 0xFFDCu)) return true;
+    if ((cp >= 0x10000u && cp <= 0x10FFFu) || (cp >= 0x1D400u && cp <= 0x1D7FFu) ||
+        (cp >= 0x20000u && cp <= 0x323AFu)) return true;
+    return false;
+}
+
+static inline bool snip_tail_ends_word(const wchar_t *tail, uint32_t len) {
+    if (!tail || len == 0u) return false;
+    uint32_t cp = (uint32_t)tail[len - 1u];
+    if (len >= 2u && cp <= 0xFFFFu && snip_is_low_surrogate((uint16_t)cp)) {
+        uint32_t hi = (uint32_t)tail[len - 2u];
+        if (hi <= 0xFFFFu && snip_is_high_surrogate((uint16_t)hi)) {
+            cp = 0x10000u + ((hi - 0xD800u) << 10) + (cp - 0xDC00u);
+        }
+    }
+    return snip_is_word_cp(cp);
 }
 
 // A global-expandable keyword is 2..32 printable ASCII code units. Limiting it to ASCII keeps UIA
@@ -140,7 +204,7 @@ static inline bool snip_tail_matches(const wchar_t *tail, uint32_t tail_len,
     }
     if (snip_ascii_alnum_w(kw[0])) {
         if (start == 0u) return boundary_known;
-        return !snip_ascii_alnum_w(tail[start - 1u]);
+        return !snip_tail_ends_word(tail, start);
     }
     return true;
 }
@@ -191,13 +255,6 @@ typedef struct {
     uint16_t u16;
 } SnipKeyEvent;
 
-static inline bool snip_is_high_surrogate(uint16_t c) {
-    return c >= 0xD800u && c <= 0xDBFFu;
-}
-
-static inline bool snip_is_low_surrogate(uint16_t c) {
-    return c >= 0xDC00u && c <= 0xDFFFu;
-}
 
 // Encode the next SendInput batch from text[*pos..len) into out[0..max_events), where each
 // SnipKeyEvent expands to two INPUT structs (key down + key up). Never splits a UTF-16 surrogate

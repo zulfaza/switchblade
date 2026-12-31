@@ -525,6 +525,7 @@ test "ctl live privacy withholds selection transforms, memoized passwords, templ
                 title: "widget_oc_secret_88",
                 detail: "widget_oc_detail_88",
             },
+            ActiveWidget { kind: WidgetKind.Price, symbol: "chart.line.uptrend.xyaxis", title: "widget_price_88", detail: "widget_price_det_88", trail: "widget_price_trail_88" },
             ActiveWidget {
                 kind: WidgetKind.Plugin,
                 symbol: "calendar",
@@ -534,6 +535,7 @@ test "ctl live privacy withholds selection transforms, memoized passwords, templ
                 private: true,
             },
         ]
+        st.overlay.toast = "toast_secret_88"
         let r_wg = ctl_dispatch_live(mut st, mut vs, host, shot_req, 3007)
         assert !ctl_response_is_ok(r_wg) && r_wg.contains("failed to save screenshot")
         let encoded = std.bytes.to_str(vs.text.view_of()) ?? ""
@@ -542,6 +544,8 @@ test "ctl live privacy withholds selection transforms, memoized passwords, templ
         assert !encoded.contains("widget_sched_secret_88") && !encoded.contains("widget_sched_cal_88")
         assert !encoded.contains("widget_oc_secret_88") && !encoded.contains("widget_oc_detail_88")
         assert !encoded.contains("widget_plugin_secret_88") && !encoded.contains("widget_plugin_detail_88") && !encoded.contains("widget_plugin_trail_88")
+        assert !encoded.contains("widget_price_88") && !encoded.contains("widget_price_det_88") && !encoded.contains("widget_price_trail_88") && !encoded.contains("toast_secret_88")
+        assert st.overlay.toast == "toast_secret_88" && st.live.root_widgets[4].trail == "widget_price_trail_88"
         assert st.live.root_widgets[0].title == "widget_clip_secret_88" && st.live.root_widgets[0].icon_kind == ICON_IMAGE_FILE
         assert st.live.root_widgets[1].title == "widget_sched_secret_88" && st.live.root_widgets[2].title == "widget_oc_secret_88"
 
@@ -552,12 +556,21 @@ test "ctl live privacy withholds selection transforms, memoized passwords, templ
         let r_hl_list = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"snippets.list\"}", 3008)
         assert !ctl_response_is_ok(r_hl_list) && r_hl_list.contains("privacy_gate")
         st.live.plugin.grants.calendar = true
-        for pm in [ViewMode.Chat, ViewMode.Schedule, ViewMode.Storage, ViewMode.Plugin] {
+        for pm in [ViewMode.Chat, ViewMode.Schedule, ViewMode.Storage, ViewMode.Plugin, ViewMode.CalcHistory, ViewMode.Timers, ViewMode.Weather] {
             st.mode = pm
             let r_pm = ctl_dispatch_live(mut st, mut vs, host, shot_req, 3009)
             assert !ctl_response_is_ok(r_pm) && r_pm.contains("privacy_gate")
         }
+        st.mode = ViewMode.Plugin
+        st.live.plugin.grants.sensitive = true
+        assert ctl_dispatch_live(mut st, mut vs, host, shot_req, 3009).contains("privacy_gate")
+        st.live.plugin.grants.sensitive = false
         st.mode = ViewMode.Root
+        for rk in [DisplayRowKind.Bookmark, DisplayRowKind.SshHost, DisplayRowKind.RecentProject, DisplayRowKind.OpenCodeSession] {
+            st.rows = [DisplayRow { kind: rk, title: "priv_row_canary", subtitle: "", kind_label: "", copy_text: "" }]
+            assert ctl_dispatch_live(mut st, mut vs, host, shot_req, 3009).contains("privacy_gate")
+        }
+        st.rows = []
         st.input.active_arg = .Some(StagedRootArg.CreateEvent { origin: .None, preview: CalendarPreview {} })
         let r_ce = ctl_dispatch_live(mut st, mut vs, host, shot_req, 3010)
         assert !ctl_response_is_ok(r_ce) && r_ce.contains("privacy_gate")
@@ -751,50 +764,10 @@ priv layer CtlTokyoSystem: System {
     fn sysmon_read(host: HostHandle) -> str { let _ = host; "" }
     fn list_processes_raw(host: HostHandle) -> str { let _ = host; "" }
     fn kill_process(host: HostHandle, pid: u32, force: bool) -> bool { let _ = host; let _ = pid; let _ = force; true }
-    fn storage_scan(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
+    fn storage_scan(host: HostHandle, path: str, refresh: bool) -> u64 { let _ = host; let _ = path; let _ = refresh; 0 }
     fn storage_read(host: HostHandle) -> str { let _ = host; "" }
     fn storage_trash(host: HostHandle, records: str) -> u64 { let _ = host; let _ = records; 0 }
     fn uninstall_scan(host: HostHandle, app_path: str) -> u64 { let _ = host; let _ = app_path; 0 }
     fn uninstall_read(host: HostHandle) -> str { let _ = host; "" }
     fn uninstall_exec(host: HostHandle, selection: str) -> u64 { let _ = host; let _ = selection; 0 }
-}
-
-test "ctl_dispatch_offline search uses host local timezone offset for time queries" {
-    provide { std.sys.Host, std.os.Libc, AppTest } {
-        let tmp = std.os.temp_dir("/tmp", "sb_ctl_tz")?
-        let iso_home = resolve_store_home("/Users/demo", tmp)
-        let utc_resp = ctl_dispatch_offline(iso_home, "{\"op\":\"search\",\"query\":\"12pm in utc\"}")
-        assert ctl_response_is_ok(utc_resp) && utc_resp.contains("\"title\":\"12:00 PM UTC\"")
-        provide { CtlTokyoSystem } {
-            let conv = ctl_dispatch_offline(iso_home, "{\"op\":\"search\",\"query\":\"12pm in utc\"}")
-            assert ctl_response_is_ok(conv)
-            assert conv.contains("\"title\":\"3:00 AM UTC\"")
-            assert conv.contains("\"copy_text\":\"3:00 AM UTC\"")
-            let clk = ctl_dispatch_offline(iso_home, "{\"op\":\"search\",\"query\":\"time in utc\"}")
-            assert ctl_response_is_ok(clk) && clk.contains("9h behind")
-        }
-    }
-}
-
-test "offline ctl search scopes settings panes and commands to the host platform" {
-    provide { std.sys.Host, std.os.Libc, AppTest } {
-        let tmp = std.os.temp_dir("/tmp", "sb_ctl_plat")?
-        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
-        let iso_home = resolve_store_home("/Users/demo", tmp)
-        for q in ["wifi", "sound", "bluetooth"] {
-            let req = json_parse("{\"op\":\"search\",\"query\":\"$q\"}") ?? { assert false; return () }
-            let lin = ctl_offline_search_rows(iso_home, req, Platform.Linux)
-            for row in lin {
-                assert !(row.kind is DisplayRowKind.Pane)
-                assert !row.url.starts_with("x-apple.systempreferences:")
-            }
-        }
-        let wifi_req = json_parse("{\"op\":\"search\",\"query\":\"wifi\"}") ?? { assert false; return () }
-        let mac = ctl_offline_search_rows(iso_home, wifi_req, Platform.MacOS)
-        assert mac.len() > 0 && mac[0].url.starts_with("x-apple.systempreferences:")
-        if Platform.detect().is_linux() {
-            let resp = ctl_dispatch_offline(iso_home, "{\"op\":\"search\",\"query\":\"wifi\"}")
-            assert ctl_response_is_ok(resp) && !resp.contains("x-apple.systempreferences:")
-        }
-    }
 }

@@ -63,6 +63,8 @@ pub struct LinkPreviewNetState {
     pub gh_failed_at_s: i64 = 0
     /// Optional GitHub bearer token strictly pinned to `https://api.github.com/` (never logged).
     pub gh_token: str = ""
+    /// True while clipboard encryption is active so plaintext preview PNGs are never written to disk.
+    pub skip_media: bool = false
 }
 
 /// Pure transition result produced by `lp_net_decide` and executed by `lp_net_on_event`.
@@ -273,11 +275,15 @@ priv fn lp_enter_og_fallback(mut job: LpJob, now_ns: u64) -> LpAction {
     LpAction.Send { spec: lp_spec_with_budget(job.url, LP_MAX_HTML_BYTES, true, "", rem) }
 }
 
+priv fn lp_job_page_host(job: LpJob) -> str {
+    lp_url_extract_host(job.current_url) ?? job.dom.clone()
+}
+
 priv fn lp_parse_primary(job: LpJob, ev: HttpEvent, ct_lower: str) -> Option<LpMeta> {
     if job.provider is LpProvider.GenericOg {
         if !lp_html_ct_ok(ct_lower) { return .None }
-        let html = host_bytes_to_str(ev.body.view_of(), ev.body.len(), false)
-        return lp_parse_og_html(html, job.dom)
+        let html = lp_decode_html_bytes(ev.body.view_of(), ct_lower)
+        return lp_parse_og_html(html, lp_job_page_host(job))
     }
     if (ev.rflags & HTTP_RFLAG_TRUNCATED) != 0 { return .None }
     let raw = (try std.bytes.to_str(ev.body.view_of())).ok() ?? return .None
@@ -368,8 +374,8 @@ priv fn lp_net_decide(mut job: LpJob, mut lp: LinkPreviewNetState, ev: HttpEvent
             if verified {
                 if lp_try_redirect(mut job, lp, ev, now_ns) is .Some(act) { return act }
                 if ev.status == 200 && lp_html_ct_ok(ct_lower) {
-                    let html = host_bytes_to_str(ev.body.view_of(), ev.body.len(), false)
-                    if lp_parse_og_html(html, job.dom) is .Some(meta) {
+                    let html = lp_decode_html_bytes(ev.body.view_of(), ct_lower)
+                    if lp_parse_og_html(html, lp_job_page_host(job)) is .Some(meta) {
                         job.meta = meta
                         return LpAction.StartMedia
                     }
@@ -428,6 +434,18 @@ priv fn lp_should_fetch_gh_token(http: HttpRouter, now_s: i64) -> bool {
     http.lp.gh_in_flight
         || http.lp.gh_failed_at_s == 0
         || (now_s >= http.lp.gh_failed_at_s && now_s - http.lp.gh_failed_at_s >= LP_GH_COOLDOWN_S)
+}
+
+/// Cancel and drop all in-flight link-preview HTTP jobs when Link Previews is disabled.
+priv fn lp_net_cancel_all(mut http: HttpRouter, host: HostHandle) needs { Http } {
+    let jobs = std.mem.take(mut http.lp.jobs)
+    for j in jobs {
+        if j.req_id != 0 {
+            HttpRouter.remove(mut http, j.req_id)
+            let _ = host_http_cancel(host, j.req_id)
+        }
+    }
+    http.lp.pending_errs.clear()
 }
 
 /// Take and clear queued `ERR\t...` wire records accumulated by evictions.
@@ -665,12 +683,16 @@ priv fn lp_net_on_event(mut http: HttpRouter, host: HostHandle, job_id: u64, ev:
                 _ => .Some(lp_format_wire_err(job.url))
             }
         }
-        LpAction.StartMedia => lp_start_media(mut http, host, move job, true, now_ns)
-        LpAction.SaveThumbAndAdvance { dest } => {
+        LpAction.StartMedia => if http.lp.skip_media { .Some(lp_format_wire_ok(job.url, job.meta)) } else { lp_start_media(mut http, host, move job, true, now_ns) }
+        LpAction.SaveThumbAndAdvance { dest } => if http.lp.skip_media {
+            .Some(lp_format_wire_ok(job.url, job.meta))
+        } else {
             lp_start_decode(mut http, host, move job, ev.body.view_of(), LP_THUMB_MAX_W, LP_THUMB_MAX_H, dest, true, now_ns)
         }
-        LpAction.AdvanceMedia => lp_start_media(mut http, host, move job, false, now_ns)
-        LpAction.SaveAvatarAndFinish { dest } => {
+        LpAction.AdvanceMedia => if http.lp.skip_media { .Some(lp_format_wire_ok(job.url, job.meta)) } else { lp_start_media(mut http, host, move job, false, now_ns) }
+        LpAction.SaveAvatarAndFinish { dest } => if http.lp.skip_media {
+            .Some(lp_format_wire_ok(job.url, job.meta))
+        } else {
             lp_start_decode(mut http, host, move job, ev.body.view_of(), LP_AVATAR_MAX_W, LP_AVATAR_MAX_H, dest, false, now_ns)
         }
         LpAction.FinishOk => .Some(lp_format_wire_ok(job.url, job.meta))

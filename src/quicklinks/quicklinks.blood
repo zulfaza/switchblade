@@ -20,6 +20,7 @@ pub struct Quicklink {
     pub url: str
     pub symbol: str
     pub app: str = ""
+    pub label: str = ""
 }
 
 pub struct QuicklinkMatch {
@@ -31,6 +32,7 @@ pub struct QuicklinkMatch {
     pub symbol: str
     pub arg: str
     pub is_fallback: bool
+    pub custom_label: bool = false
 }
 
 /// How to open a quicklink URL in a named app: `open -a` on macOS, the app's desktop file on Linux.
@@ -39,7 +41,7 @@ pub struct QuicklinkLaunchCmd {
     pub args: Vec<str>
 }
 
-pub struct QuicklinkInput { pub keyword: str, pub name: str, pub url: str, pub symbol: str = "", pub app: str = "" }
+pub struct QuicklinkInput { pub keyword: str, pub name: str, pub url: str, pub symbol: str = "", pub app: str = "", pub label: str = "" }
 
 priv fn quicklink_make(raw: u32, input: QuicklinkInput) -> Quicklink {
     Quicklink {
@@ -47,10 +49,11 @@ priv fn quicklink_make(raw: u32, input: QuicklinkInput) -> Quicklink {
         keyword: input.keyword.clone(),
         keyword_lower: std.text.lower(input.keyword),
         name: input.name.clone(),
-        name_lower: std.text.lower(input.name),
+        name_lower: idx_lower(input.name),
         url: input.url.clone(),
         symbol: input.symbol.clone(),
         app: input.app.clone(),
+        label: input.label.clone(),
     }
 }
 
@@ -87,10 +90,18 @@ priv fn quicklink_url_with_args(link: Quicklink, arg: str, fields: Vec<TemplateF
     tpl_expand_quicklink(link.url, arg, fields, values)
 }
 
-/// The row title for a search: `Search GitHub for "switchblade"`, or the bare name for a blank argument.
+/// The row title for a quicklink with input: uses `link.label` when set (replacing `{query}` if
+/// present, else `<label> "<arg>"`), otherwise `Search <name> for "<arg>"`. Blank input returns `name`.
 priv fn quicklink_search_title(link: Quicklink, arg: str) -> str {
     let trimmed: str = std.text.trim(arg)
-    if trimmed.len() == 0 { link.name.clone() } else { "Search ${link.name} for \"$trimmed\"" }
+    if trimmed.len() == 0 { return link.name.clone() }
+    let lbl: str = std.text.trim(link.label)
+    if lbl.len() == 0 { return "Search ${link.name} for \"$trimmed\"" }
+    if std.text.contains(lbl, QUICKLINK_QUERY_TOKEN) {
+        std.text.replace(lbl, QUICKLINK_QUERY_TOKEN, trimmed)
+    } else {
+        "$lbl \"$trimmed\""
+    }
 }
 
 priv fn quicklink_key(link: Quicklink) -> str {
@@ -148,6 +159,7 @@ priv fn quicklink_match_query(link: Quicklink, arg: str, is_fallback: bool) -> Q
         symbol: link.symbol.clone(),
         arg: arg.clone(),
         is_fallback,
+        custom_label: std.text.trim(link.label).len() > 0,
     }
 }
 
@@ -506,32 +518,93 @@ priv fn demo_quicklinks() -> Vec<Quicklink> {
 
 /// Filter `links` for the Quicklinks view: exact keyword match first, then keyword/name/url matches.
 priv fn quicklinks_filter(links: Vec<Quicklink>, query: str) -> Vec<u64> {
-    let q = std.text.lower(std.text.trim(query))
+    let q = idx_lower(std.text.trim(query))
     let exact: Vec<u64> = []
     let rest: Vec<u64> = []
     for i: u64 in 0..links.len() {
         let link = links[i]
         if q.len() == 0 {
             rest.push(i)
-        } else if link.keyword_lower == q {
-            exact.push(i)
-        } else if std.text.contains(link.keyword_lower, q)
-            || std.text.contains(link.name_lower, q)
-            || std.text.contains(std.text.lower(link.url), q)
-        {
-            rest.push(i)
+        } else {
+            let kw = idx_lower(link.keyword_lower)
+            if kw == q {
+                exact.push(i)
+            } else if std.text.contains(kw, q)
+                || std.text.contains(link.name_lower, q)
+                || std.text.contains(idx_lower(link.url), q)
+            {
+                rest.push(i)
+            }
         }
     }
     exact.append_move(move rest)
     exact
 }
 
+/// Strip Edge's trailing `" and <N> more page(s)"` tab-count suffix when present.
+priv fn quicklink_strip_edge_tab_count(s: str) -> Option<str> {
+    let tail_len: u64 = if std.text.ends_with(s, " more pages") {
+        11
+    } else if std.text.ends_with(s, " more page") {
+        10
+    } else {
+        return .None
+    }
+    let end = s.len() - tail_len
+    let d = end
+    while d > 0 && std.text.is_ascii_digit(s.byte(d - 1)) { d = d - 1 }
+    if d == end || d < 5 { return .None }
+    if s[(d - 5)..d] != " and " { return .None }
+    let head = std.text.trim(s[0..(d - 5)])
+    if head.len() == 0 { return .None }
+    .Some(head)
+}
+
+/// Strip Edge's optional profile segment and `" and <N> more page(s)"` count after removing the
+/// `" - Microsoft Edge"` suffix. Windows Edge inserts U+200B before `" Edge"` and includes the
+/// active profile name as the preceding `" - <profile>"` segment.
+priv fn quicklink_strip_edge_tail(raw: str, has_zwsp: bool) -> str {
+    let cur = std.text.trim(raw)
+    if quicklink_strip_edge_tab_count(cur) is .Some(head) { return head }
+    let sep: Option<u64> = .None
+    if cur.len() >= 3 {
+        let i: u64 = 0
+        while i + 3 <= cur.len() {
+            if cur.byte(i) == ' ' && cur.byte(i + 1) == '-' && cur.byte(i + 2) == ' ' {
+                sep = .Some(i)
+            }
+            i = i + 1
+        }
+    }
+    if sep is .Some(pos) {
+        let before = std.text.trim(cur[0..pos])
+        let after = std.text.trim(cur[(pos + 3)..cur.len()])
+        if before.len() > 0 && after.len() > 0 {
+            if quicklink_strip_edge_tab_count(before) is .Some(head) { return head }
+            let known_profile = after == "Personal" || after == "Work" || after == "[InPrivate]"
+                || after == "InPrivate" || after == "Guest" || std.text.starts_with(after, "Profile ")
+            if has_zwsp || known_profile { return before }
+        }
+    }
+    cur
+}
+
 priv fn quicklink_strip_browser_suffix(title: str) -> str {
+    let cur = std.text.trim(title)
+    let edge_zwsp = " - Microsoft\u{200b} Edge"
+    if std.text.ends_with(cur, edge_zwsp) && cur.len() > edge_zwsp.len() {
+        return quicklink_strip_edge_tail(cur[0..(cur.len() - edge_zwsp.len())], true)
+    }
+    let edge_plain = " - Microsoft Edge"
+    if std.text.ends_with(cur, edge_plain) && cur.len() > edge_plain.len() {
+        return quicklink_strip_edge_tail(cur[0..(cur.len() - edge_plain.len())], false)
+    }
     let suffixes: Vec<str> = [
         " - Brave", " — Brave", " - Google Chrome", " — Safari", " - Safari",
-        " - Arc", " - Microsoft Edge", " - Vivaldi", " - Orion", " - Chromium", " - Dia",
+        " \u{2014} Mozilla Firefox Private Browsing", " - Mozilla Firefox Private Browsing",
+        " \u{2014} Mozilla Firefox", " - Mozilla Firefox",
+        " - Arc", " - Vivaldi", " - Opera", " - Orion", " - Chromium", " - Dia",
     ]
-    let cur = std.text.trim(title)
     for suf in suffixes {
         if std.text.ends_with(cur, suf) && cur.len() > suf.len() {
             return std.text.trim(cur[0..(cur.len() - suf.len())])
@@ -545,15 +618,20 @@ priv fn quicklink_strip_browser_suffix(title: str) -> str {
 priv fn quicklink_host(url: str) -> str {
     let trimmed = std.text.trim(url)
     if quicklink_is_path(trimmed) { return "" }
-    if !quicklink_is_http_url(trimmed) && (std.text.contains(trimmed, "://") || quicklink_has_uri_scheme(trimmed)) {
+    let is_http = quicklink_is_http_url(trimmed)
+    if !is_http && (quicklink_has_scheme_sep(trimmed) || quicklink_has_uri_scheme(trimmed)) {
         return ""
     }
-    let start: u64 = match find_sub_from(url, "://", 0) {
-        .Some(p) => p + 3
-        .None => 0
+    let start: u64 = if is_http {
+        match find_sub_from(trimmed, "://", 0) {
+            .Some(p) => p + 3
+            .None => 0
+        }
+    } else {
+        0
     }
-    let end = std.text.skip_bytes(url, start, |b: u8| -> bool { b != '/' && b != '?' && b != '#' && b != ':' })
-    let host = std.text.lower(url[start..end])
+    let end = std.text.skip_bytes(trimmed, start, |b: u8| -> bool { b != '/' && b != '?' && b != '#' })
+    let host = std.text.lower(url_strip_port(trimmed[start..end]))
     if std.text.starts_with(host, "www.") && host.len() > 4 { host[4..host.len()].clone() } else { host }
 }
 

@@ -757,8 +757,11 @@ static void test_sysmon_net_skips_bond_masters(void) {
     rm_rf(base);
 }
 
+#include "sysmon_battery_test_cases.h"
+
 int main(void) {
     test_sysmon_battery_capacity_fallback();
+    test_sysmon_battery_composite();
     test_desktop_escaped_path_and_tryexec();
     test_desktop_exec_many_args();
     test_desktop_env_wrapper_options();

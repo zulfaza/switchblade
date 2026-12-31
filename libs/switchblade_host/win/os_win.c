@@ -36,6 +36,8 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "update_win_core.h"
+
 // ============================================================================
 // Shared helpers
 // ============================================================================
@@ -1774,6 +1776,38 @@ static bool sb_relaunch(const wchar_t *dest, char *err, size_t err_cap) {
     return true;
 }
 
+// Updates DisplayVersion in the per-user Inno Setup uninstall entry when the
+// swapped executable lives in that entry's InstallLocation. Portable builds
+// have no key (RegOpenKeyExW never creates one) and are left untouched.
+static void sb_upd_sync_uninstall_version(const wchar_t *dest_dir, const char *ver) {
+    if (!dest_dir || !dest_dir[0] || !sb_upd_valid_display_version(ver)) return;
+    HKEY key = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, SB_UPD_UNINSTALL_SUBKEY_W, 0u,
+                      KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        return;
+    }
+    wchar_t loc_w[SB_UPD_PATH_MAX];
+    DWORD type = 0u;
+    DWORD cb = (DWORD)((SB_UPD_PATH_MAX - 1u) * sizeof(wchar_t));
+    LSTATUS q = RegQueryValueExW(key, L"InstallLocation", NULL, &type, (LPBYTE)loc_w, &cb);
+    if (q == ERROR_SUCCESS && type == REG_SZ && cb >= sizeof(wchar_t)) {
+        loc_w[cb / sizeof(wchar_t)] = L'\0';
+        char loc_u8[SB_UPD_PATH_MAX];
+        char dst_u8[SB_UPD_PATH_MAX];
+        if (sb_utf8_from_wide(loc_w, loc_u8, sizeof(loc_u8)) > 0u &&
+            sb_utf8_from_wide(dest_dir, dst_u8, sizeof(dst_u8)) > 0u &&
+            sb_upd_same_install_dir_utf8(loc_u8, dst_u8)) {
+            wchar_t *wver = sb_wide_from_utf8((const uint8_t *)ver, (uint64_t)strlen(ver));
+            if (wver) {
+                DWORD vcb = (DWORD)((wcslen(wver) + 1u) * sizeof(wchar_t));
+                (void)RegSetValueExW(key, L"DisplayVersion", 0u, REG_SZ, (const BYTE *)wver, vcb);
+                free(wver);
+            }
+        }
+    }
+    (void)RegCloseKey(key);
+}
+
 static unsigned __stdcall sb_upd_install_thread(void *arg) {
     SbUpdInstallJob *j = (SbUpdInstallJob *)arg;
     char expected[65];
@@ -1947,6 +1981,7 @@ static unsigned __stdcall sb_upd_install_thread(void *arg) {
         free(j);
         return 0;
     }
+    sb_upd_sync_uninstall_version(dest_dir, j->ver);
     if (wdir) (void)sb_rm_rf(wdir, 0);
 
     // Tear down the control socket, low-level keyboard hook, and tray icon before spawning the

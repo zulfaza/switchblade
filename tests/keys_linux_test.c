@@ -511,15 +511,125 @@ static void run_x11_tests(void) {
     xtest_chord(dpy, KEY_LEFTCTRL, KEY_1);
     pump_until(&s, dpy, 1, 500);
     expect_key("x11 us Ctrl+1", '1', MOD_CMD);
+
+    // #1059: Swap A and Q via XChangeKeyboardMapping (same request as xmodmap), leaving
+    // _XKB_RULES_NAMES as "us". Both live reload and a fresh shell must type "aqw".
+    KeySym syms_a[2] = { 'a', 'A' };
+    KeySym syms_q[2] = { 'q', 'Q' };
+    XChangeKeyboardMapping(dpy, (int)KC(KEY_Q), 2, syms_a, 1);
+    XChangeKeyboardMapping(dpy, (int)KC(KEY_A), 2, syms_q, 1);
+    XSync(dpy, False);
+    pump_until(&s, dpy, 0, 150);
+    clear_evs();
+    xtest_tap(dpy, KEY_Q);
+    pump_until(&s, dpy, 1, 500);
+    expect_text("x11 xmodmap live KEY_Q -> a", 'a');
+    xtest_tap(dpy, KEY_A);
+    pump_until(&s, dpy, 1, 500);
+    expect_text("x11 xmodmap live KEY_A -> q", 'q');
+    xtest_tap(dpy, KEY_W);
+    pump_until(&s, dpy, 1, 500);
+    expect_text("x11 xmodmap live KEY_W -> w", 'w');
     sb_sh_display_cleanup(&s);
+
+    open_xcb_shell(&s, dpy);
+    xtest_tap(dpy, KEY_Q);
+    pump_until(&s, dpy, 1, 500);
+    expect_text("x11 xmodmap startup KEY_Q -> a", 'a');
+    xtest_tap(dpy, KEY_A);
+    pump_until(&s, dpy, 1, 500);
+    expect_text("x11 xmodmap startup KEY_A -> q", 'q');
+    xtest_tap(dpy, KEY_W);
+    pump_until(&s, dpy, 1, 500);
+    expect_text("x11 xmodmap startup KEY_W -> w", 'w');
+    sb_sh_display_cleanup(&s);
+    run_cmd("setxkbmap -option '' us");
 
     XCloseDisplay(dpy);
     printf("keys_linux_test: X11/Xvfb integration tests passed\n");
 }
 #endif
 
+#ifdef SB_XKB_TEST_HOOK
+typedef struct xkb_keymap *(*SbXkbTestDeviceFn)(struct xkb_context *ctx, xcb_connection_t *conn);
+extern SbXkbTestDeviceFn sb_sh_xkb_test_device_fn;
+extern bool sb_sh_xkb_test_device_override;
+
+static const char *g_fake_dev_layout = NULL;
+static int g_fake_dev_calls = 0;
+
+static struct xkb_keymap *fake_dev_keymap(struct xkb_context *ctx, xcb_connection_t *conn) {
+    (void)conn;
+    g_fake_dev_calls++;
+    if (!g_fake_dev_layout) return NULL;
+    struct xkb_rule_names rn = { .rules = "evdev", .model = "pc105", .layout = g_fake_dev_layout };
+    return xkb_keymap_new_from_names(ctx, &rn, XKB_KEYMAP_COMPILE_NO_FLAGS);
+}
+
+// #1059: Prefer the live X11 device keymap over _XKB_RULES_NAMES and force-reload on
+// XkbMapNotify / XkbNewKeyboardNotify even when _XKB_RULES_NAMES has not changed.
+static void test_x11_device_keymap_reload(void) {
+    int dummy_conn = 0;
+    LinuxShell s = { 0 };
+    s.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(s.xkb_ctx != NULL);
+    s.xcb_conn = (xcb_connection_t *)&dummy_conn;
+    s.xcb_xkb_event_base = 85u;
+    s.xcb_xkb_rules_atom = XCB_ATOM_NONE; // no xcb_get_property traffic on dummy_conn
+    s.xcb_xkb_rules_len = UINT16_MAX;
+
+    sb_sh_xkb_test_device_override = true;
+    sb_sh_xkb_test_device_fn = fake_dev_keymap;
+    g_fake_dev_calls = 0;
+
+    // 1. Initial load uses device keymap ("fr": KEY_Q -> 'a', KEY_A -> 'q').
+    g_fake_dev_layout = "fr";
+    sb_sh_xcb_xkb_reload(&s, true);
+    assert(g_fake_dev_calls == 1 && s.xkb_map != NULL);
+    assert(xkb_state_key_get_utf32(s.xkb_st, KC(KEY_Q)) == 'a');
+    assert(xkb_state_key_get_utf32(s.xkb_st, KC(KEY_A)) == 'q');
+
+    // 2. Non-forced reload with unchanged _XKB_RULES_NAMES (len 0) stays cached.
+    g_fake_dev_layout = "us";
+    sb_sh_xcb_xkb_reload(&s, false);
+    assert(g_fake_dev_calls == 1);
+    assert(xkb_state_key_get_utf32(s.xkb_st, KC(KEY_Q)) == 'a');
+
+    // 3. XkbMapNotify (type 1) forces a reload from the device even with unchanged rules.
+    uint8_t ev[32] = { 0 };
+    ev[0] = 85u;
+    ev[1] = 1u;
+    sb_sh_xcb_xkb_handle_event(&s, (const xcb_generic_event_t *)ev);
+    assert(g_fake_dev_calls == 2);
+    assert(xkb_state_key_get_utf32(s.xkb_st, KC(KEY_Q)) == 'q');
+
+    // 4. XkbNewKeyboardNotify (type 0) also forces a reload.
+    g_fake_dev_layout = "de";
+    ev[1] = 0u;
+    sb_sh_xcb_xkb_handle_event(&s, (const xcb_generic_event_t *)ev);
+    assert(g_fake_dev_calls == 3);
+    assert(xkb_state_key_get_utf32(s.xkb_st, KC(KEY_Y)) == 'z');
+
+    // 5. Missing libxkbcommon-x11 (NULL device keymap) falls back cleanly to default keymap.
+    sb_sh_xkb_cleanup(&s);
+    s.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    s.xcb_xkb_rules_len = UINT16_MAX;
+    g_fake_dev_layout = NULL;
+    sb_sh_xcb_xkb_reload(&s, true);
+    assert(s.xkb_map != NULL && s.xkb_st != NULL);
+
+    sb_sh_xkb_test_device_override = false;
+    sb_sh_xkb_test_device_fn = NULL;
+    sb_sh_xkb_cleanup(&s);
+    printf("keys_linux_test: device keymap reload unit test passed\n");
+}
+#endif
+
 int main(int argc, char **argv) {
     run_unit_tests();
+#ifdef SB_XKB_TEST_HOOK
+    test_x11_device_keymap_reload();
+#endif
 #ifdef SB_TEST_X11
     if (argc > 1 && strcmp(argv[1], "--x11") == 0) {
         run_x11_tests();

@@ -984,7 +984,7 @@ static void snip_worker_apply(SnipWorker *w, const SnipApplyReq *req) {
         snip_worker_pending_clear(w);
         return;
     }
-    if (req->text_len > SNIP_AUTOEXPAND_MAX || req->cursor_back > SNIP_CURSOR_MAX ||
+    if (req->text_len > SNIP_AUTOEXPAND_MAX ||
         !snip_text_supported((const char *)req->text, (size_t)req->text_len, w->pending.multiline)) {
         snip_worker_pending_clear(w);
         return;
@@ -1023,7 +1023,7 @@ static void snip_worker_apply(SnipWorker *w, const SnipApplyReq *req) {
             ? snip_type_utf8(req->text, req->text_len, pid, target)
             : snip_delete_selection(pid, target);
     }
-    if (edited && req->cursor_back > 0u && snip_worker_sleep(20u)) {
+    if (edited && req->cursor_back > 0u && req->cursor_back <= SNIP_CURSOR_MAX && snip_worker_sleep(20u)) {
         (void)snip_left_arrows(pid, target, req->cursor_back);
     }
     if (edited) snip_self_arm_from_current(w, pid, target, pre_hash, pre_len);
@@ -1465,7 +1465,7 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
     if (!have || snip_candidate_stale(at_ms, pid, target)) return 0u;
     // Refuse before touching the selection: Tabs/C0 controls would act as focus/submit shortcuts,
     // and a line break in a single-line field could submit a message or form.
-    if (text_len > SNIP_AUTOEXPAND_MAX || cursor_back > SNIP_CURSOR_MAX ||
+    if (text_len > SNIP_AUTOEXPAND_MAX ||
         !snip_text_supported((const char *)text, (size_t)text_len, multiline)) {
         return 0u;
     }
@@ -1486,7 +1486,7 @@ uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint
         g_apply.seq = seq;
         g_apply.text = copy;
         g_apply.text_len = text_len;
-        g_apply.cursor_back = cursor_back;
+        g_apply.cursor_back = (cursor_back <= SNIP_CURSOR_MAX) ? cursor_back : 0u;
         copy = NULL;
         queued = true;
     }

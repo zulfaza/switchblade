@@ -423,8 +423,31 @@ priv fn sel_title_hl_for_term(title_low: str, term: str) -> (i64, u64) {
     (0, 0)
 }
 
-priv fn sel_score_transform(m: SelectionTransformMeta, terms: Vec<str>) -> (i64, u64) {
-    let title_low = std.text.lower(m.title)
+@budget(max_heap_allocs: 0)
+priv fn sel_is_category_term(t: str) -> bool {
+    t == "sel" || t == "selection" || t == "transform" || t == "transforms"
+        || t == "font" || t == "fonts" || t == "fancy" || t == "unicode"
+}
+
+/// True when the query directly names transform `m` (exact title, slug, or canonical trigger).
+/// Single-word triggers require 4+ bytes so short prefixes like `rev` cannot hijack apps.
+priv fn sel_is_explicit_match(m: SelectionTransformMeta, title_low: str, q_low: str, terms: Vec<str>) -> bool {
+    if q_low == title_low || q_low == m.slug { return true }
+    if terms.len() == 1 && terms[0].len() >= 4 {
+        if sel_match_one_word_prefix(terms[0]) is .Some(k) { return k == m.kind }
+    } else if terms.len() == 2 {
+        if sel_match_two_word_prefix(terms[0], terms[1]) is .Some(k) { return k == m.kind }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sel_make_rank_receipt(stratum: u64, prior: i64, lex: i64, post: i64, hl: u64, cls: MatchClass, idx_k: u64) -> RankReceipt {
+    let rk = pack_rank_key(stratum, post, lex, 0, 58000 - idx_k)
+    RankReceipt { rank_key: rk, stratum, prior_cb: prior, lexical_cb: lex, hl_mask64: hl, class: cls }
+}
+
+priv fn sel_score_transform(m: SelectionTransformMeta, title_low: str, terms: Vec<str>) -> (i64, u64) {
     let slug = m.slug
     let kws = std.text.split(m.keywords, " ")
     let tot: i64 = 0
@@ -447,13 +470,12 @@ priv fn sel_score_transform(m: SelectionTransformMeta, terms: Vec<str>) -> (i64,
         } else if std.text.starts_with(slug, t) {
             tot = tot + 1950
         } else {
+            // Hidden keywords match whole words only (plus the `sel` shorthand for `selection`)
+            // so prefixes like `tele`, `trans`, `fix`, or `und` never surface a paste-over transform.
             let kw_sc: i64 = 0
             for kw in kws {
-                if kw == t {
-                    let s: i64 = if t == "sel" || t == "selection" || t == "transform" || t == "transforms" || t == "font" || t == "fonts" || t == "fancy" || t == "unicode" { 1200 } else { 1750 }
-                    if s > kw_sc { kw_sc = s }
-                } else if std.text.starts_with(kw, t) {
-                    let s: i64 = if std.text.starts_with("selection", t) || std.text.starts_with("transforms", t) { 1150 } else { 1500 }
+                if kw == t || (t == "sel" && kw == "selection") {
+                    let s: i64 = if sel_is_category_term(t) { 1200 } else { 1750 }
                     if s > kw_sc { kw_sc = s }
                 }
             }
@@ -465,19 +487,41 @@ priv fn sel_score_transform(m: SelectionTransformMeta, terms: Vec<str>) -> (i64,
 }
 
 /// Mode A: rank all matching Selection Action Palette transforms when `context_sel` is non-empty.
+/// Pressing Return pastes over the user's selection, so transforms stay below user aliases (5-6)
+/// and latched choices (4): explicit names/triggers lead stratum 3, exact category queries sit
+/// between catalog items and files in stratum 3, and partial prefixes or hidden keywords sit in
+/// stratum 2 below every normal app/command match.
 priv fn rank_selection_transforms(mut ranked: Vec<DisplayRow>, context_sel: str, q_trim: str, terms: Vec<str>, limit: u64) -> u64 {
     if context_sel.len() == 0 || q_trim.len() < 3 || terms.len() == 0 { return 0 }
+    let q_low = idx_lower(q_trim)
+    let is_category = terms.len() == 1 && sel_is_category_term(terms[0])
     let hits: u64 = 0
     for idx_k in 0..SELECTION_TRANSFORM_COUNT {
         let m = sel_meta_at(idx_k)
-        let (sc, hl) = sel_score_transform(m, terms)
+        let title_low = std.text.lower(m.title)
+        let (sc, hl) = sel_score_transform(m, title_low, terms)
         if sc > 0 {
             let k = m.kind
             if sel_apply_transform(k, context_sel) is .Some(transformed) {
-                let contextual_bonus: i64 = if k is SelectionTransformKind.StripTrackingUrl || k is SelectionTransformKind.PrettyJson { 400 } else { 0 }
-                let post = 3200 + sc + contextual_bonus - idx_k.to_i64() * 4
-                let rk = pack_rank_key(5, post, sc, 0, 58000 - idx_k)
-                let rc = RankReceipt { rank_key: rk, stratum: 5, prior_cb: 3200, lexical_cb: sc, hl_mask64: hl, class: MatchClass.Prefix }
+                let is_ctx = k is SelectionTransformKind.StripTrackingUrl || k is SelectionTransformKind.PrettyJson
+                let explicit = sel_is_explicit_match(m, title_low, q_low, terms)
+                let rc = if explicit {
+                    let bonus: i64 = if is_ctx { 400 } else { 0 }
+                    let cls = if q_low == title_low || q_low == m.slug { MatchClass.Exact } else { MatchClass.Prefix }
+                    sel_make_rank_receipt(3, 3200, sc, 3200 + sc + bonus - idx_k.to_i64() * 4, hl, cls, idx_k)
+                } else if is_category {
+                    // Match `match_contiguous`'s prefix scale (270 * len + 170) with a 650 prior:
+                    // below apps/commands/settings (940+) and above shallow prefix files (350).
+                    let bonus: i64 = if is_ctx { 100 } else { 0 }
+                    let cat_lex = 270 * terms[0].len().to_i64() + 170
+                    sel_make_rank_receipt(3, 650, cat_lex, 650 + cat_lex + bonus, hl, MatchClass.WholeWord, idx_k)
+                } else {
+                    // Stay below unlearned LooseFuzzy apps in stratum 2 (prior 1200 + health + 210 * len).
+                    let bonus: i64 = if is_ctx { 200 } else { 0 }
+                    let post = std.num.min(sc, 3000) / 2 + bonus - idx_k.to_i64() * 4
+                    sel_make_rank_receipt(2, 0, sc, post, hl, MatchClass.Prefix, idx_k)
+                }
+                let rk = rc.rank_key
                 res_insert_ranked(mut ranked, sel_make_palette_row(m, transformed, hl, rk, rc), limit)
                 hits = hits + 1
             }

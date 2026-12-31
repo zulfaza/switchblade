@@ -58,6 +58,7 @@ priv fn app_refresh_root_after_watch(mut st: LauncherState, mut vs: LauncherView
     if !(st.mode is ViewMode.Root) { return () }
     // A held favorite springs home when its list survives the update, and is let go when it doesn't.
     app_pin_drag_cancel(mut st, mut vs, std.sys.Clock.now())
+    vs.file_drag = .None
     let keys = if vs.row_flip.held { root_flip_keys(st.rows) } else { [] }
     app_rebuild_rows(mut st, host)
     if vs.row_flip.active && (keys.len() == 0 || keys != root_flip_keys(st.rows)) { vs.row_flip = RootRowFlip {} }
@@ -141,7 +142,13 @@ priv fn app_on_apps_ready(mut st: LauncherState, mut vs: LauncherViewState, host
 priv fn app_on_files_changed(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if st.rt.idx_scanning { return () }
     let raw = host_watch_drain_files(host)
-    if app_apply_file_changes(mut st, raw) { app_refresh_file_rows(mut st, mut vs, host) }
+    if app_apply_file_changes(mut st, raw) {
+        app_refresh_file_rows(mut st, mut vs, host)
+    } else if raw.len() > 0 && st.visible && st.mode is ViewMode.Root {
+        // An in-place save keeps the index entry unchanged while the watcher evicts its cached
+        // thumbnail; redraw so a visible row picks up the replacement image.
+        st.dirty = true
+    }
 }
 
 priv fn app_apply_file_changes(mut st: LauncherState, raw: str) -> bool needs { std.sys.Fs } {
@@ -172,11 +179,12 @@ priv fn app_file_scan_due(st: LauncherState) -> bool {
 /// A single scoped worker owns the new index. The main thread keeps its old
 /// snapshot and pumps normal input, animation and control events until handoff.
 /// The scope also keeps dev reload and shutdown from unloading a running worker.
-priv fn app_run_file_scan(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+priv fn app_run_file_scan(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) needs { AppServices, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
     let home = st_user_home(st)
     let roots = st.rt.custom_roots.clone()
     if st.platform.is_windows() && st.is_live() { st.rt.win_env = WinEnv.from_env() }
     let win_env = st.rt.win_env.clone()
+    let xdg_env = XdgDirsEnv { config_home: st.rt.xdg_config_home.clone(), desktop_dir: st.rt.xdg_desktop_dir.clone(), download_dir: st.rt.xdg_download_dir.clone(), documents_dir: st.rt.xdg_documents_dir.clone() }
     let file_filter = FileIgnoreFilter.from_overrides(st.overrides, st.platform)
     let include_folders = st.overrides.file_include_folders.clone()
     let started = std.sys.Clock.now()
@@ -186,7 +194,7 @@ priv fn app_run_file_scan(host: HostHandle, mut st: LauncherState, mut vs: Launc
     let done = std.sync.WaitFlag.new()
     let result = scope {
         let job = fork {
-            let next = provide { std.sys.SystemFs } { index_files_soa_configured(home, roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, win_env, file_filter, include_folders) }
+            let next = provide { std.sys.SystemFs } { index_files_soa_live(home, roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, win_env, file_filter, include_folders, xdg_env) }
             done.notify_all()
             next
         }

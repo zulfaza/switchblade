@@ -137,12 +137,14 @@ priv fn snippet_record(id: SnippetId, input: SnippetInput) -> Snippet {
     let kw = std.text.trim(input.keyword)
     let nm = std.text.trim(input.name)
     let sym_t = std.text.trim(input.symbol)
+    let name_lower = idx_lower(nm)
+    let ws_mask = if nm.len() == name_lower.len() { compute_word_starts(nm) } else { compute_word_starts(name_lower) }
     Snippet {
         id,
         keyword_lower: std.text.lower(kw),
         keyword: kw,
-        name_lower: std.text.lower(nm),
-        ws_mask: compute_word_starts(nm),
+        name_lower,
+        ws_mask,
         name: nm,
         symbol: if sym_t.len() > 0 { sym_t.clone() } else { SNIPPET_DEFAULT_SYMBOL },
         content: input.content.clone(),
@@ -168,15 +170,16 @@ pub fn SnippetStore.index_of(st: SnippetStore, id: SnippetId) -> Option<u64> {
 /// How well `s` answers lowercase query `q_low` (split into `terms`): its keyword exactly or by
 /// prefix first, then its name, then its text; 0 when it does not match.
 priv fn snippet_view_score(s: Snippet, q_low: str, terms: Vec<str>) -> i64 {
-    if s.keyword_lower.len() > 0 && s.keyword_lower == q_low {
+    let kw_low = if s.keyword_lower.len() > 0 { idx_lower(s.keyword_lower) } else { "" }
+    if kw_low.len() > 0 && kw_low == q_low {
         100000
-    } else if s.keyword_lower.len() > 0 && s.keyword_lower.starts_with(q_low) {
-        90000 - s.keyword_lower.len().to_i64()
+    } else if kw_low.len() > 0 && kw_low.starts_with(q_low) {
+        90000 - kw_low.len().to_i64()
     } else {
         let mr = snippet_name_match(s, terms)
         if mr.lexical_cb > 0 {
             50000 + mr.lexical_cb
-        } else if std.text.contains(std.text.lower(s.content), q_low) {
+        } else if std.text.contains(idx_lower(s.content), q_low) {
             1000
         } else {
             0
@@ -213,6 +216,11 @@ priv fn snippet_key(s: Snippet) -> str {
         let fp = sched_fnv1a_hex("${s.name.len()}:${s.name}${s.content}")
         if s.dup_seq == 0 { "snip:#$fp" } else { "snip:#$fp-${s.dup_seq + 1}" }
     }
+}
+
+priv fn snippet_has_key(st: SnippetStore, key: str) -> bool {
+    for s in st.items { if snippet_key(s) == key { return true } }
+    false
 }
 
 /// The header line, then one `keyword\tname\tsymbol\tcontent` line per snippet with every field escaped.
@@ -481,8 +489,9 @@ priv fn rank_root_snippets(mut ranked: Vec<DisplayRow>, snippets: Vec<Snippet>, 
         if !s.meta.enabled || OverrideStore.is_hidden(overrides, uk) { continue }
         let alias_tier = OverrideStore.alias_match_tier(overrides, uk, q_low)
         let has_kw = s.keyword_lower.len() > 0
-        let exact = has_kw && q_low == s.keyword_lower
-        let prefix = !exact && has_kw && q_low.len() >= 2 && s.keyword_lower.starts_with(q_low)
+        let kw_low = if has_kw { idx_lower(s.keyword_lower) } else { "" }
+        let exact = has_kw && q_low == kw_low
+        let prefix = !exact && has_kw && q_low.len() >= 2 && kw_low.starts_with(q_low)
         let nm = if exact || prefix { MatchReceipt {} } else { snippet_name_match(s, terms) }
         if alias_tier > 0 || exact || prefix || nm.lexical_cb >= min_lex {
             let mr = if exact {

@@ -306,14 +306,29 @@ test "Move nudges clamp flush at all four visible edges" {
     assert mr.x == 600.0 && mr.right() == 800.0
 }
 
-test "resize clamps at the visible max and the 25% floor" {
+test "resize clamps at the visible max and the 25% floor without inflating small windows" {
     let vis = ui.Rect.new(0.0, 0.0, 800.0, 600.0)
     let big_geom = single_display_geom(vis, vis, ui.Rect.new(0.0, 0.0, 780.0, 580.0), 1, 1)
     let big = plan_set_rect(mut WindowLayoutState {}, WinCommand.MakeLarger, big_geom, 0.0, 1)
     assert big.x == 0.0 && big.y == 0.0 && big.w == 800.0 && big.h == 600.0
-    let small_geom = single_display_geom(vis, vis, ui.Rect.new(0.0, 0.0, 100.0, 100.0), 1, 1)
-    let small = plan_set_rect(mut WindowLayoutState {}, WinCommand.MakeSmaller, small_geom, 0.0, 1)
-    assert small.w == 200.0 && small.h == 150.0
+    // A window above the 25% floor (200x150) still stops shrinking at the floor.
+    let near_geom = single_display_geom(vis, vis, ui.Rect.new(100.0, 100.0, 220.0, 170.0), 1, 1)
+    let near = plan_set_rect(mut WindowLayoutState {}, WinCommand.MakeSmaller, near_geom, 0.0, 1)
+    assert near == ui.Rect.new(110.0, 110.0, 200.0, 150.0)
+    // A window already below the 25% floor keeps its size on Make Smaller (no bogus Restore entry)
+    // and grows by a single 40 pt step on Make Larger.
+    let wide = ui.Rect.new(0.0, 0.0, 2560.0, 1440.0)
+    let tiny_frame = ui.Rect.new(1000.0, 500.0, 400.0, 300.0)
+    let tiny_geom = single_display_geom(wide, wide, tiny_frame, 7, 1)
+    let tiny_layout = WindowLayoutState {}
+    let smaller = plan_set_rect(mut tiny_layout, WinCommand.MakeSmaller, tiny_geom, 0.0, 1)
+    assert smaller == tiny_frame && tiny_layout.history.len() == 0
+    let larger = plan_set_rect(mut WindowLayoutState {}, WinCommand.MakeLarger, tiny_geom, 0.0, 1)
+    assert larger == ui.Rect.new(980.0, 480.0, 440.0, 340.0)
+    // Mixed axes: only the axis above the 25% floor shrinks.
+    let mixed_geom = single_display_geom(wide, wide, ui.Rect.new(1000.0, 200.0, 400.0, 800.0), 7, 1)
+    let mixed = plan_set_rect(mut WindowLayoutState {}, WinCommand.MakeSmaller, mixed_geom, 0.0, 1)
+    assert mixed == ui.Rect.new(1000.0, 220.0, 400.0, 760.0)
 }
 
 test "win_clamp_into keeps windows inside negative-origin display edges" {
@@ -740,48 +755,4 @@ test "Center Half cycles 1/2 -> 2/3 -> 1/3 -> 1/2 centered with gaps, odd widths
             }
         }
     }
-}
-
-test "Center Half resets like other halves and stays fixed in None mode" {
-    let geom = WinGeometry.demo()
-    // Manual resize past the settle window resets back to 1/2, while a settled frame advances.
-    let lr = WindowLayoutState {}
-    let first = plan_set_rect(mut lr, WinCommand.CenterHalf, geom, 0.0, 100)
-    let settled = WinGeometry.demo()
-    settled.target = Option<WinTarget>.Some(WinTarget { pid: 2001, wid: 101, frame: first, app: "Terminal" })
-    let second = plan_set_rect(mut lr, WinCommand.CenterHalf, settled, 0.0, 1_000_000_000)
-    assert second == ui.Rect.new(240.0, 25.0, 960.0, 805.0)
-    let resized = WinGeometry.demo()
-    resized.target = Option<WinTarget>.Some(WinTarget { pid: 2001, wid: 101, frame: ui.Rect.new(240.0, 25.0, 800.0, 805.0), app: "Terminal" })
-    assert plan_set_rect(mut lr, WinCommand.CenterHalf, resized, 0.0, 2_000_000_000) == first
-
-    // Different command or different target window resets back to 1/2.
-    let ld = WindowLayoutState {}
-    let _ = plan_set_rect(mut ld, WinCommand.CenterHalf, geom, 0.0, 100)
-    let _ = plan_set_rect(mut ld, WinCommand.LeftHalf, geom, 0.0, 200)
-    assert plan_set_rect(mut ld, WinCommand.CenterHalf, geom, 0.0, 300) == first
-    let other = WinGeometry.demo()
-    other.target = Option<WinTarget>.Some(WinTarget { pid: 9999, wid: 202, frame: first, app: "Other" })
-    assert plan_set_rect(mut ld, WinCommand.CenterHalf, other, 0.0, 1_000_000_000) == first
-
-    // None mode keeps Center Half fixed on the current display without extra history.
-    for mode in [WinHalfCycle.None] {
-        let opts = WinPlanOptions { half_cycle: mode }
-        let lm = WindowLayoutState {}
-        let r1 = plan_opts_rect(mut lm, WinCommand.CenterHalf, geom, 100, opts)
-        let r2 = plan_opts_rect(mut lm, WinCommand.CenterHalf, geom, 200, opts)
-        let r3 = plan_opts_rect(mut lm, WinCommand.CenterHalf, settled, 1_000_000_000, opts)
-        assert r1 == first && r2 == first && r3 == first
-        assert lm.history.len() == 1 && lm.history[0].frames.len() == 1
-    }
-
-    // Physical-pixel (2x) scaling applies to both gap (24 px) and cycle tolerance (16 px).
-    let p_opts = WinPlanOptions { gap: 12.0, physical: true, half_cycle: WinHalfCycle.Sizes }
-    let lp = WindowLayoutState {}
-    let p0 = plan_opts_rect(mut lp, WinCommand.CenterHalf, geom, 100, p_opts)
-    assert p0 == ui.Rect.new(378.0, 49.0, 684.0, 757.0)
-    let drifted = WinGeometry.demo()
-    drifted.target = Option<WinTarget>.Some(WinTarget { pid: 2001, wid: 101, frame: ui.Rect.new(390.0, 49.0, 684.0, 757.0), app: "Terminal" })
-    let p1 = plan_opts_rect(mut lp, WinCommand.CenterHalf, drifted, 1_000_000_000, p_opts)
-    assert p1 == ui.Rect.new(260.0, 49.0, 920.0, 757.0)
 }

@@ -42,6 +42,7 @@
 #include "compat/ui_clips.h"
 #include "ui_win.h"
 #include "focus_win_core.h"
+#include "shortcut_win_core.h"
 #include "frame_pacing_win.h"
 
 // Optional desktop-host hooks (resolved via /alternatename so standalone libs/ui binaries link cleanly).
@@ -1114,10 +1115,47 @@ int32_t ui_win_mapvk_char_to_scalar(uint32_t raw) {
     return 0;
 }
 
+static_assert(UI_MOD_CMD == UI_WIN_SC_MOD_CMD && UI_MOD_OPT == UI_WIN_SC_MOD_OPT
+              && UI_MOD_CTRL == UI_WIN_SC_MOD_CTRL,
+              "UI_MOD_* values must match shortcut_win_core.h");
+static_assert(VK_OEM_1 == UI_WIN_VK_OEM_1 && VK_OEM_PLUS == UI_WIN_VK_OEM_PLUS
+              && VK_OEM_COMMA == UI_WIN_VK_OEM_COMMA && VK_OEM_MINUS == UI_WIN_VK_OEM_MINUS
+              && VK_OEM_PERIOD == UI_WIN_VK_OEM_PERIOD && VK_OEM_2 == UI_WIN_VK_OEM_2
+              && VK_OEM_3 == UI_WIN_VK_OEM_3 && VK_OEM_4 == UI_WIN_VK_OEM_4
+              && VK_OEM_5 == UI_WIN_VK_OEM_5 && VK_OEM_6 == UI_WIN_VK_OEM_6
+              && VK_OEM_7 == UI_WIN_VK_OEM_7,
+              "Win32 VK_OEM_* values must match shortcut_win_core.h");
+
 static int32_t win_vk_base_scalar(uint32_t vk) {
     if (vk >= 'A' && vk <= 'Z') return (int32_t)(vk + 32u);
     if (vk >= '0' && vk <= '9') return (int32_t)vk;
     return ui_win_mapvk_char_to_scalar((uint32_t)MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR));
+}
+
+static int32_t win_vk_other_layout_ascii(uint32_t vk, int32_t sc) {
+    HKL active = GetKeyboardLayout(0);
+    HKL list[16];
+    int n = GetKeyboardLayoutList((int)(sizeof(list) / sizeof(list[0])), list);
+    UINT sc_ex = ((uint32_t)sc & 0x100u) != 0u
+        ? (0xE000u | ((uint32_t)sc & 0xFFu))
+        : ((uint32_t)sc & 0xFFu);
+    for (int i = 0; i < n; i++) {
+        if (list[i] == active) continue;
+        UINT cand_vk = (sc != 0) ? MapVirtualKeyExW(sc_ex, MAPVK_VSC_TO_VK_EX, list[i]) : vk;
+        if (cand_vk == 0u) continue;
+        int32_t cp = ui_win_mapvk_char_to_scalar(
+            (uint32_t)MapVirtualKeyExW(cand_vk, MAPVK_VK_TO_CHAR, list[i]));
+        if (ui_win_is_printable_ascii(cp)) return cp;
+    }
+    return 0;
+}
+
+static int32_t win_vk_shortcut_scalar(uint32_t vk, int32_t sc, uint32_t mods) {
+    int32_t base = win_vk_base_scalar(vk);
+    int32_t alt = (base >= 128 && (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) != 0u)
+        ? win_vk_other_layout_ascii(vk, sc)
+        : 0;
+    return ui_win_resolve_shortcut_scalar(base, mods, vk, sc, alt);
 }
 
 static inline void win_clear_pending_char(WinShell *s) {
@@ -2672,7 +2710,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (GetCapture() == hwnd) ReleaseCapture();
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
-        // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
+        // Primary button sends EV_DOWN/EV_UP; secondary press sends EV_DOWN with UI_MOD_RIGHT_BUTTON.
         case WM_LBUTTONDOWN: {
             if (!win_shell_non_activating(s)) {
                 win_ensure_shell_focus(s);
@@ -2702,6 +2740,24 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_UP,
                 .mods = win_current_mods(),
+                .a = clamp_fp16(x_pt),
+                .b = clamp_fp16(y_pt),
+                .t_ns = mono_ns(),
+            });
+            return 0;
+        }
+
+        case WM_RBUTTONDOWN: {
+            if (!win_shell_non_activating(s)) {
+                win_ensure_shell_focus(s);
+                if (!win_shell_alive(s)) return 0;
+            }
+            float es = effective_scale(s);
+            double x_pt = (double)win_lparam_x(lp) / (double)es;
+            double y_pt = (double)win_lparam_y(lp) / (double)es;
+            (void)push_event_shell(s, (HostEvent){
+                .kind = EV_DOWN,
+                .mods = win_current_mods() | UI_MOD_RIGHT_BUTTON,
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -2824,7 +2880,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             // Emit Cmd/Ctrl/Alt chords as EV_KEY (matching macOS); skip AltGr text and Alt+Numpad entry.
             if (!altgr && (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) != 0u
                 && !win_is_alt_numpad(vk, mods, altgr)) {
-                int32_t ch = win_vk_base_scalar(vk);
+                int32_t ch = win_vk_shortcut_scalar(vk, sc, mods);
                 if (ch != 0) {
                     win_clear_pending_char(s);
                     (void)push_event_shell(s, (HostEvent){

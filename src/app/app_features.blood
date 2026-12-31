@@ -89,12 +89,13 @@ priv fn app_timers_ensure_notify_auth(mut st: LauncherState, host: HostHandle) n
     }
 }
 
-priv fn app_timers_commit(mut st: LauncherState, host: HostHandle, now_s: i64) needs { AppServices } {
-    timers_save_to_disk(st.home, st.live.timers)
+priv fn app_timers_commit(mut st: LauncherState, host: HostHandle, now_s: i64) -> bool needs { AppServices } {
+    let saved = !st.is_live() || timers_save_to_disk(st.home, st.live.timers)
     app_sync_live_widgets(mut st, now_s)
     app_sync_menu_bar_timer(mut st, host, now_s)
     app_sync_menu_bar_meeting(mut st, host, now_s)
     st.dirty = true
+    saved
 }
 
 /// Start a countdown, alarm, reminder, or stopwatch; ask notification auth once for alerting kinds.
@@ -105,12 +106,14 @@ priv fn app_start_timer_entry(mut st: LauncherState, host: HostHandle, entry: Ti
         st.selected = st.live.timers.selected
         st.scroll_y = timers_reveal_scroll(st.scroll_y, st.live.timers.items.len(), st.live.timers.selected)
     }
-    app_timers_commit(mut st, host, now_s)
-    let msg = if entry.kind == TimerKind.Countdown {
+    let saved = app_timers_commit(mut st, host, now_s)
+    let msg = if !saved {
+        timers_save_error_toast(st.live.timers)
+    } else if entry.kind == TimerKind.Countdown {
         let dur = timer_format_duration(entry.secs)
         if entry.label.len() > 0 { "Started $dur timer · ${entry.label}" } else { "Started $dur timer" }
     } else {
-        timer_entry_start_toast(entry, now_s, st.rt.tz_offset_s)
+        timer_entry_start_toast(entry, now_s, st.rt.tz_offset_s, st.rt.locale)
     }
     app_set_toast(mut st, msg, now_ns)
 }
@@ -178,7 +181,10 @@ priv fn app_exec_timer_action(mut st: LauncherState, host: HostHandle, act: RowA
         _ => ()
     }
     if sel_id > 0 { timers_exec_action_haptic(st, host, act) }
-    app_timers_commit(mut st, host, now_s)
+    timers_sync_due_tz(mut st.live.timers, now_s, st.rt.tz_offset_s)
+    if !app_timers_commit(mut st, host, now_s) {
+        app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+    }
     let max_s = timers_max_scroll(st.live.timers.items.len())
     if st.scroll_y > max_s { st.scroll_y = max_s }
 }
@@ -231,7 +237,8 @@ priv fn app_exec_tab_action(mut st: LauncherState, host: HostHandle, act: RowAct
     }
 }
 
-priv fn app_timers_handle_key(mut st: LauncherState, host: HostHandle, key: u32, cmd: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_timers_handle_key(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let cmd = mods.cmd
     let now_s = now_epoch_s()
     let n_items = st.live.timers.items.len()
     let presets = timer_presets()
@@ -253,8 +260,11 @@ priv fn app_timers_handle_key(mut st: LauncherState, host: HostHandle, key: u32,
                 }
                 st.selected = st.live.timers.selected
                 st.scroll_y = timers_reveal_scroll(st.scroll_y, st.live.timers.items.len(), st.live.timers.selected)
-                app_timers_commit(mut st, host, now_s)
-                if msg.len() > 0 { app_set_toast(mut st, msg, now_ns) }
+                if !app_timers_commit(mut st, host, now_s) {
+                    app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+                } else if msg.len() > 0 {
+                    app_set_toast(mut st, msg, now_ns)
+                }
             }
         }
     } else if cmd && key >= '1' && key <= '6' {
@@ -270,13 +280,10 @@ priv fn app_timers_handle_key(mut st: LauncherState, host: HostHandle, key: u32,
         app_exec_timer_action(mut st, host, RowActionKind.TimerReset, 0, now_ns)
     } else if cmd && key == KEY_BACKSPACE {
         app_exec_timer_action(mut st, host, RowActionKind.TimerRemove, 0, now_ns)
-    } else if (key == KEY_DOWN || key == KEY_UP) && total > 0 {
+    } else if total > 0 && NavStep.for_key_on(key, mods, st.platform) is .Some(step) {
+        let page = std.num.max((TIMERS_LIST_VISIBLE_H / TIMERS_ROW_H).to_u64(), 1)
         if st.live.timers.selected < n_items { st.live.timers.last_timer = st.live.timers.selected }
-        st.live.timers.selected = if key == KEY_DOWN {
-            if st.live.timers.selected + 1 < total { st.live.timers.selected + 1 } else { 0 }
-        } else {
-            if st.live.timers.selected > 0 { st.live.timers.selected - 1 } else { total - 1 }
-        }
+        st.live.timers.selected = step_wrapping_list(st.live.timers.selected, total, page, step)
         if st.live.timers.selected < n_items { st.live.timers.last_timer = st.live.timers.selected }
         st.selected = st.live.timers.selected
         st.scroll_y = timers_reveal_scroll(st.scroll_y, n_items, st.live.timers.selected)
@@ -289,7 +296,7 @@ priv fn app_timers_handle_click(mut st: LauncherState, host: HostHandle, px: f32
     if hit_test_timer_hero_action(px, py, st.live.timers, st.query, now_s, st.rt.tz_offset_s) is .Some(act) {
         match act {
             TimerHeroAction.StartGhost => {
-                if timer_parse_view_entry(st.query, now_s, st.rt.tz_offset_s) is .Some(entry) {
+                if timer_parse_view_entry_local(st.query, now_s, st.rt.tz_offset_s) is .Some(entry) {
                     app_start_timer_entry(mut st, host, entry, now_s, now_ns)
                     app_set_query_plain(mut st, "")
                     app_sync_query_metrics(mut st, host)
@@ -312,7 +319,9 @@ priv fn app_timers_handle_click(mut st: LauncherState, host: HostHandle, px: f32
         if was_sel && st.live.timers.items[ri].run != TimerRun.Done {
             let id = st.live.timers.items[ri].id
             TimersState.pause_toggle(mut st.live.timers, id, now_s)
-            app_timers_commit(mut st, host, now_s)
+            if !app_timers_commit(mut st, host, now_s) {
+                app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+            }
         } else {
             st.dirty = true
         }
@@ -331,6 +340,8 @@ priv fn app_tabs_handle_key(mut st: LauncherState, mut vs: LauncherViewState, ho
         app_exec_tab_action(mut st, host, RowActionKind.TabRefresh, now_ns)
     } else if mods.cmd && key == 'w' {
         app_exec_tab_action(mut st, host, RowActionKind.TabClose, now_ns)
+    } else if mods.only_cmd() && key == 's' {
+        app_exec_tab_action(mut st, host, RowActionKind.SaveCurrentPageQuicklink, now_ns)
     } else if key == KEY_RETURN {
         app_exec_tab_action(mut st, host, RowActionKind.TabFocus, now_ns)
     } else {
@@ -362,12 +373,16 @@ priv fn app_exec_widget_action(mut st: LauncherState, mut vs: LauncherViewState,
             if TimersState.primary_index(st.live.timers) is .Some(ti) {
                 let id = st.live.timers.items[ti].id
                 TimersState.pause_toggle(mut st.live.timers, id, now_s)
-                app_timers_commit(mut st, host, now_s)
+                if !app_timers_commit(mut st, host, now_s) {
+                    app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+                }
             }
         }
         WidgetAction.TimerClear => {
             TimersState.clear_done(mut st.live.timers)
-            app_timers_commit(mut st, host, now_s)
+            if !app_timers_commit(mut st, host, now_s) {
+                app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
+            }
         }
         WidgetAction.MediaToggle => app_run_media_command(mut st, host, MEDIA_CMD_TOGGLE, now_ns)
         WidgetAction.None => {
@@ -494,7 +509,7 @@ priv fn app_wait_ms_for(st: LauncherState, activity: WaitActivity, now_s: i64, n
 priv fn app_tick_clocks(mut st: LauncherState, host: HostHandle, now_s: i64, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let toast = timers_tick_and_notify(mut st.live.timers, host, st.run_mode(), now_s)
     if toast.len() > 0 {
-        app_timers_commit(mut st, host, now_s)
+        let _ = app_timers_commit(mut st, host, now_s)
         app_set_toast(mut st, toast, now_ns)
     } else {
         app_sync_menu_bar_timer(mut st, host, now_s)

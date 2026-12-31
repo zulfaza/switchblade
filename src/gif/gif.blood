@@ -369,9 +369,25 @@ priv fn gif_install_hint(tool: GifTool, platform: Platform) -> str {
     else { "Install it with your package manager, e.g. sudo apt install $name" }
 }
 
+priv const GIF_TOO_LARGE_ERROR: str = "The video is larger than 200 MB."
+priv const GIF_EMPTY_RANGE_ERROR: str = "That time range is outside the video. Try an earlier start time."
+priv const GIF_NO_FRAMES_ERROR: str = "No video frames in that time range. Check that it’s inside the video."
+
+/// True when ffmpeg failed because the selected range produced zero video frames.
+priv fn gif_ffmpeg_empty_output(output: str) -> bool {
+    output.contains("Error writing trailer: Invalid argument")
+        || output.contains("Output file is empty, nothing was encoded")
+        || output.contains("Nothing was written into output file")
+}
+
 /// True when a run never started because its program is missing.
 priv fn gif_tool_missing(exit_code: u32, output: str) -> bool {
     exit_code == 127 || std.text.trim(output).starts_with("Command not found")
+}
+
+/// True when yt-dlp aborted a download for exceeding `--max-filesize` (it still exits 0).
+priv fn gif_ytdlp_too_large(output: str) -> bool {
+    output.contains("larger than max-filesize")
 }
 
 /// What to tell the user when `tool` exited with `exit_code` and printed `output`.
@@ -385,12 +401,13 @@ priv fn gif_tool_error(tool: GifTool, exit_code: u32, output: str, platform: Pla
             6 | 7 => "Couldn’t reach the server. Check your connection."
             22 => "The link answered with an error. Is the post public?"
             28 => "The download timed out."
-            63 => "The video is larger than 200 MB."
+            63 => GIF_TOO_LARGE_ERROR
             _ => if first.len() > 0 { "Download failed: $first" } else { "Download failed (curl exit $exit_code)." }
         }
         GifTool.YtDlp => {
             let err = gif_last_error_line(output)
-            if output.contains("Unsupported URL") { "yt-dlp doesn’t support this site." }
+            if gif_ytdlp_too_large(output) { GIF_TOO_LARGE_ERROR }
+            else if output.contains("Unsupported URL") { "yt-dlp doesn’t support this site." }
             else if err.len() > 0 { "yt-dlp: $err" }
             else if first.len() > 0 { "yt-dlp: $first" }
             else { "yt-dlp failed (exit $exit_code)." }
@@ -398,6 +415,7 @@ priv fn gif_tool_error(tool: GifTool, exit_code: u32, output: str, platform: Pla
         GifTool.Ffmpeg => if output.contains("No such filter: 'drawtext'") { "This ffmpeg can’t draw captions (no drawtext). Remove the caption or install an ffmpeg built with freetype." }
             else if output.contains("Invalid data found") || output.contains("does not contain any stream") { "That file isn’t a video ffmpeg can read." }
             else if output.contains("No such file or directory") { "The video file is missing." }
+            else if gif_ffmpeg_empty_output(output) { GIF_NO_FRAMES_ERROR }
             else if first.len() > 0 { "ffmpeg: $first" }
             else { "ffmpeg failed (exit $exit_code)." }
     }
@@ -425,8 +443,9 @@ priv fn gif_fxtwitter_url(user: str, id: str) -> str {
     "https://api.fxtwitter.com/$user/status/$id"
 }
 
-/// Pick the video (or X "GIF", which is an MP4) at 1-based `media` (0: the first) from an
-/// api.fxtwitter.com answer: `tweet.media.all[]` entries whose `type` is `video` or `gif`.
+/// Pick the video (or X "GIF", which is an MP4) at 1-based post position `media` (0: the first video)
+/// from an api.fxtwitter.com answer. X's `/video/N` counts all items in `tweet.media.all[]`
+/// (including photos); the returned `index` and `count` count only valid `video` and `gif` entries.
 priv fn gif_parse_fxtwitter(raw: str, media: u64) -> FxPick {
     let root = json_parse(raw) ?? return .Failed { reason: "fxtwitter couldn’t read that post. It may be deleted or private." }
     let code = json_u64(root, "code", 200)
@@ -439,18 +458,39 @@ priv fn gif_parse_fxtwitter(raw: str, media: u64) -> FxPick {
         .Some(m) => json_get(m, "all") ?? json_get(m, "videos") ?? std.json.Value.Null
         .None => std.json.Value.Null
     }
-    let urls: Vec<str> = []
+    let first_url = ""
+    let picked_url = ""
+    let picked_index: u64 = 0
+    let count: u64 = 0
+    let total: u64 = 0
     if all is std.json.Value.List { items } {
-        for i: u64 in 0..items.len() {
+        total = items.len()
+        for i: u64 in 0..total {
             let item = items.get(i)
             let kind = json_str(item, "type")
             let url = json_trimmed(item, "url")
-            if (kind == "video" || kind == "gif") && url.starts_with("https://") { urls.push(url) }
+            if (kind == "video" || kind == "gif") && url.starts_with("https://") {
+                count = count + 1
+                if count == 1 { first_url = url.clone() }
+                if i + 1 == media {
+                    picked_url = url
+                    picked_index = count
+                }
+            }
         }
     }
-    let count = urls.len()
     if count == 0 { return .Failed { reason: "This post has no video or GIF." } }
-    let index = if media == 0 { 1 } else { media }
-    if index > count { return .Failed { reason: if count == 1 { "This post has only one video." } else { "This post has only $count videos." } } }
-    .Video { url: urls[index - 1].clone(), index, count }
+    if media == 0 { return .Video { url: first_url, index: 1, count } }
+    if media > total {
+        let reason = if total > count {
+            "This post has only $total media items."
+        } else if count == 1 {
+            "This post has only one video."
+        } else {
+            "This post has only $count videos."
+        }
+        return .Failed { reason }
+    }
+    if picked_index == 0 { return .Failed { reason: "Item $media in this post isn’t a video or GIF." } }
+    .Video { url: picked_url, index: picked_index, count }
 }

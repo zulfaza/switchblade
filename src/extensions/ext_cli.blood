@@ -463,6 +463,51 @@ priv fn ext_cli_install_github(source: str, target: ExtCliTarget, assume_yes: bo
     ext_cli_finish_install(target, text, parsed.manifest, wasm_bytes, assume_yes)
 }
 
+priv fn ext_cli_path_is_same_or_within(child: str, parent: str) -> bool {
+    let c_end = path_trimmed_len(child)
+    let p_end = path_trimmed_len(parent)
+    let c = if c_end == 0 { child.clone() } else { child[0..c_end].clone() }
+    let p = if p_end == 0 { parent.clone() } else { parent[0..p_end].clone() }
+    if c == p { return true }
+    if c.len() <= p.len() || !c.starts_with(p) { return false }
+    is_path_sep(p.byte(p.len() - 1)) || is_path_sep(c.byte(p.len()))
+}
+
+priv fn ext_cli_file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let meta = (try std.sys.Fs.stat(path)).ok() ?? return .None
+    meta.file_id()
+}
+
+/// Return true when `source_dir` resolves to `dest`, a subdirectory inside `dest`, or `ext_root`
+/// itself, so an in-place `ext install` cannot delete the caller's source files during swap.
+priv fn ext_cli_source_overlaps_dest(source_dir: str, ext_root: str, dest: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let real_src = (try std.sys.Fs.resolve(source_dir)).ok() ?? return .Err("cannot resolve source directory '$source_dir'")
+    let real_root = (try std.sys.Fs.resolve(ext_root)).ok() ?? return .Err("cannot resolve extensions directory '$ext_root'")
+    let real_dest = (try std.sys.Fs.resolve(dest)).ok() ?? return .Err("cannot resolve destination directory '$dest'")
+    if ext_cli_path_is_same_or_within(real_src, real_dest) || real_src == real_root {
+        return .Ok(true)
+    }
+    let src_id = ext_cli_file_id(real_src)
+    if src_id is .Some(sid) {
+        if ext_cli_file_id(real_root) is .Some(rid) && sid == rid {
+            return .Ok(true)
+        }
+        if ext_cli_file_id(real_dest) is .Some(did) {
+            if sid == did { return .Ok(true) }
+            let cur = real_src.clone()
+            for _ in 0..256 {
+                let parent = path_parent_dir(cur)
+                if parent == cur { break }
+                if ext_cli_file_id(parent) is .Some(pid) && pid == did {
+                    return .Ok(true)
+                }
+                cur = parent
+            }
+        }
+    }
+    .Ok(false)
+}
+
 /// Handle `switchblade ext install <source> [--yes]`.
 priv fn ext_cli_install(sub_args: Vec<str>, target: ExtCliTarget) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let home = target.home.clone()
@@ -501,14 +546,29 @@ priv fn ext_cli_install(sub_args: Vec<str>, target: ExtCliTarget) -> u8 needs { 
         ext_cli_print_diagnostics(parsed.diagnostics)
         return 1
     }
+    let source_dir = path_parent_dir(manifest_path)
+    if ext_slug_valid(parsed.manifest.slug) {
+        let ext_root = host_extensions_dir(home)
+        let dest = "$ext_root/${parsed.manifest.slug}"
+        match ext_cli_source_overlaps_dest(source_dir, ext_root, dest) {
+            .Ok(true) => {
+                let _ = std.os.eprint("error: refusing to install '${parsed.manifest.slug}' in place from '$source_dir' into '$dest' (keep plugin source outside '$ext_root')\n") ?? ()
+                return 1
+            }
+            .Ok(false) => ()
+            .Err(reason) => {
+                let _ = std.os.eprint("error: $reason\n") ?? ()
+                return 1
+            }
+        }
+    }
     let wasm_bytes: Vec<u8> = if parsed.manifest.schema == 2 && parsed.manifest.wasm.len() > 0 {
         let rel = parsed.manifest.wasm.clone()
         if !ext_wasm_rel_valid(rel) {
             let _ = std.os.eprint("error: invalid wasm path '$rel'\n") ?? ()
             return 1
         }
-        let parent = path_parent_dir(manifest_path)
-        Extensions.read_wasm("$parent/$rel")
+        Extensions.read_wasm("$source_dir/$rel")
     } else {
         []
     }

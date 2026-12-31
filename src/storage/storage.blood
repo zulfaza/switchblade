@@ -56,6 +56,7 @@ pub struct StorageBack {
 pub struct StorageState {
     pub cleanup: StorageCleanup = StorageCleanup {}
     pub page: StoragePage = StoragePage {}
+    pub background: Option<StoragePage> = .None
     pub parents: Vec<StorageBack> = []
     pub cache: Vec<StoragePage> = []
     pub cache_live: bool = false
@@ -69,8 +70,31 @@ pub fn storage_is_disk_path(path: str) -> bool {
     path == STORAGE_DISK || path.starts_with("$STORAGE_DISK/")
 }
 
+/// Top-level macOS APFS firmlinks shared between / and /System/Volumes/Data.
+/// Non-firmlink paths such as /System and /usr live on distinct volumes and must not alias.
+priv const STORAGE_FIRMLINKS: [str; 7] = [
+    "/Users", "/Applications", "/Library", "/Volumes", "/opt", "/private", "/usr/local",
+]
+
+priv fn storage_cache_key(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let trimmed = path[0..end].clone()
+    if trimmed.starts_with("$STORAGE_DISK/") {
+        let rest = trimmed[STORAGE_DISK.len()..trimmed.len()].clone()
+        for fl in STORAGE_FIRMLINKS {
+            if rest == fl || rest.starts_with("$fl/") { return rest }
+        }
+    }
+    trimmed
+}
+
 pub fn storage_fresh(scanned_at_s: i64, now_s: i64) -> bool {
     scanned_at_s > 0 && now_s >= scanned_at_s && now_s - scanned_at_s < STORAGE_CACHE_TTL_S
+}
+
+priv fn storage_stamp(scanned_at_s: i64, now_s: i64) -> i64 {
+    if scanned_at_s > 0 && scanned_at_s < now_s { scanned_at_s } else { now_s }
 }
 
 pub fn storage_age_label(scanned_at_s: i64, now_s: i64) -> str {
@@ -87,6 +111,7 @@ pub fn storage_age_label(scanned_at_s: i64, now_s: i64) -> str {
 pub fn StorageState.sync_mode(mut s: StorageState, live: bool) {
     if s.cache_live == live { return }
     s.cache.clear()
+    s.background = .None
     s.parents.clear()
     s.last_path = ""
     s.last_title = ""
@@ -96,57 +121,75 @@ pub fn StorageState.sync_mode(mut s: StorageState, live: bool) {
 pub fn StorageState.cache_put(mut s: StorageState, page: StoragePage, live: bool, now_s: i64) {
     if page.status != StorageStatus.Ready || page.path.len() == 0 || now_s <= 0 { return }
     s.sync_mode(live)
+    let key = storage_cache_key(page.path)
     let i = s.cache.len()
     while i > 0 {
         i -= 1
-        if s.cache[i].path == page.path || !storage_fresh(s.cache[i].scanned_at_s, now_s) {
+        if storage_cache_key(s.cache[i].path) == key || !storage_fresh(s.cache[i].scanned_at_s, now_s) {
             let _ = (try s.cache.remove(i)).ok()
         }
     }
+    let stamp = storage_stamp(page.scanned_at_s, now_s)
+    if !storage_fresh(stamp, now_s) { return }
     if s.cache.len() >= STORAGE_CACHE_LIMIT {
         let _ = (try s.cache.remove(0)).ok()
     }
     let entry = page.clone()
-    entry.scanned_at_s = now_s
+    entry.scanned_at_s = stamp
     entry.track_selection = false
     s.cache.push(entry)
 }
 
 pub fn StorageState.cache_get(mut s: StorageState, path: str, live: bool, now_s: i64) -> Option<StoragePage> {
     s.sync_mode(live)
-    let idx = s.cache.find_index(|p: StoragePage| -> bool { p.path == path }) ?? return .None
+    let key = storage_cache_key(path)
+    let idx = s.cache.find_index(|p: StoragePage| -> bool { storage_cache_key(p.path) == key }) ?? return .None
     if !storage_fresh(s.cache[idx].scanned_at_s, now_s) {
         let _ = (try s.cache.remove(idx)).ok()
         return .None
     }
     let entry = (try s.cache.remove(idx)).ok() ?? return .None
     let out = entry.clone()
+    // Preserve the requested path so storage_is_disk_path reflects the active scope.
+    out.path = path.clone()
     s.cache.push(entry)
     .Some(out)
 }
 
-pub fn StorageState.cache_remove(mut s: StorageState, path: str) {
-    let idx = s.cache.find_index(|p: StoragePage| -> bool { p.path == path }) ?? return ()
-    let _ = (try s.cache.remove(idx)).ok()
+priv fn storage_path_is_trash(path: str) -> bool {
+    for part in std.text.split(path, "/") {
+        if part == ".Trash" || part == ".Trashes" { return true }
+    }
+    false
 }
 
-/// Remove cached pages affected by trashing `path`: the item itself, any
-/// cached descendant, and any cached ancestor whose totals included it.
+/// Remove cached pages affected by rescanning or trashing `path`: the item
+/// itself, any cached descendant, and any cached ancestor whose totals included it.
 pub fn StorageState.cache_invalidate_path(mut s: StorageState, path: str) {
-    let target = storage_local_path(path)
+    let target = storage_local_path(storage_cache_key(path))
     if target.len() == 0 { return }
+    let all = target == STORAGE_DISK || target == "/"
     let i = s.cache.len()
     while i > 0 {
         i -= 1
-        let cached = storage_local_path(s.cache[i].path)
-        let is_disk_root = s.cache[i].path == STORAGE_DISK && target.starts_with("/")
+        let cached = storage_local_path(storage_cache_key(s.cache[i].path))
+        let is_disk_root = cached == STORAGE_DISK && target.starts_with("/")
         let is_same = cached == target
         let is_desc = cached.starts_with("$target/")
         let is_anc = cached == "/" || target.starts_with("$cached/")
-        if is_disk_root || is_same || is_desc || is_anc {
+        if all || is_disk_root || is_same || is_desc || is_anc {
             let _ = (try s.cache.remove(i)).ok()
         }
     }
+}
+
+/// Remove cached Trash folders and their ancestors after a successful Move to Trash.
+pub fn StorageState.cache_invalidate_trash(mut s: StorageState) {
+    let paths: Vec<str> = []
+    for entry in s.cache {
+        if storage_path_is_trash(entry.path) { paths.push(entry.path.clone()) }
+    }
+    for p in paths { s.cache_invalidate_path(p) }
 }
 
 pub fn StoragePage.filter(mut p: StoragePage, query: str) {
@@ -240,7 +283,7 @@ priv fn StoragePage.hold_near_ties(mut p: StoragePage, old: StoragePage) {
 /// Optional eighth header column reports denied, unreadable and depth skips.
 /// Older seven-column snapshots keep their total with an unknown breakdown.
 priv fn storage_skip_counts(fields: Vec<str>) -> (u64, u64, u64) {
-    if fields.len() != 8 { return (0, 0, 0) }
+    if fields.len() < 8 { return (0, 0, 0) }
     let parts = std.text.split(fields[7], ":")
     if parts.len() != 3 { return (0, 0, 0) }
     (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0, std.num.parse_u64(parts[2]) ?? 0)
@@ -287,7 +330,7 @@ pub fn StorageState.accept(mut s: StorageState, raw: str, query: str) -> bool {
     if s.request == 0 || raw.len() == 0 { return false }
     let lines = std.text.split(raw, "\n")
     let fields = std.text.split(lines[0], "\t")
-    if (fields.len() != 7 && fields.len() != 8) || (std.num.parse_u64(fields[0]) ?? 0) != s.request { return false }
+    if fields.len() < 7 || fields.len() > 9 || (std.num.parse_u64(fields[0]) ?? 0) != s.request { return false }
     let status: StorageStatus = match fields[1] {
         "done" => .Ready,
         "scan" => .Scanning,
@@ -309,6 +352,7 @@ pub fn StorageState.accept(mut s: StorageState, raw: str, query: str) -> bool {
         return true
     }
     let (denied, unreadable, deep) = storage_skip_counts(fields)
+    let raw_at: i64 = if !scanning && fields.len() == 9 { std.num.parse_i64(fields[8]) ?? 0 } else { 0 }
     let p = StoragePage {
         path: s.page.path.clone(), title: s.page.title.clone(), status,
         total: std.num.parse_u64(fields[2]) ?? 0,
@@ -317,6 +361,7 @@ pub fn StorageState.accept(mut s: StorageState, raw: str, query: str) -> bool {
         skip_denied: denied, skip_unreadable: unreadable, skip_deep: deep,
         free: std.num.parse_u64(fields[5]) ?? 0,
         count: if scanning { 0 } else { std.num.parse_u64(fields[6]) ?? 0 },
+        scanned_at_s: if raw_at > 0 { raw_at } else { 0 },
         measuring: if scanning { tsv_unescape(fields[6]) } else { "" },
         revision: s.page.revision + 1, live_ranks: scanning,
     }

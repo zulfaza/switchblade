@@ -409,10 +409,194 @@ static void test_inotify_high_wd_app_anchor_and_merge(void) {
     rm_rf(base);
 }
 
+// #1370: Breadth-first walk with Desktop/Downloads/Documents priority keeps standard folders
+// watched even when a sibling folder has far more subfolders than the remaining watch budget.
+static void test_watch_bfs_priority_budget(void) {
+    char base[] = "/tmp/sb_watch_bfs_XXXXXX";
+    assert(mkdtemp(base) != NULL);
+    char p[WL_PATH_CAP];
+    const char *top[] = { "src", "Desktop", "Documents", "Downloads", "Notes" };
+    for (int i = 0; i < 5; i++) {
+        snprintf(p, sizeof(p), "%s/%s", base, top[i]);
+        assert(mkdir(p, 0700) == 0);
+    }
+    for (int i = 0; i < 30; i++) {
+        snprintf(p, sizeof(p), "%s/src/pkg%d", base, i);
+        assert(mkdir(p, 0700) == 0);
+    }
+    snprintf(p, sizeof(p), "%s/Documents/Taxes", base);
+    assert(mkdir(p, 0700) == 0);
+
+    // Budget of 7: root (1) + 5 depth-1 folders (5) + 1 depth-2 slot (Documents/Taxes beats src/*).
+    LinuxWatch *w = make_test_watch(base, true);
+    w->live_file_watches = WL_MAX_FILE_WATCHES - 7;
+    sb_watch_walk_root(w);
+    assert(w->live_file_watches == WL_MAX_FILE_WATCHES);
+
+    for (int i = 0; i < 5; i++) {
+        snprintf(p, sizeof(p), "%s/%s", base, top[i]);
+        assert(find_ent_by_path(w, p) >= 0);
+    }
+    snprintf(p, sizeof(p), "%s/Documents/Taxes", base);
+    assert(find_ent_by_path(w, p) >= 0);
+
+    // Even tighter budget of 4: root + Desktop + Downloads + Documents win over src/Notes.
+    LinuxWatch *tight = make_test_watch(base, true);
+    tight->live_file_watches = WL_MAX_FILE_WATCHES - 4;
+    sb_watch_walk_root(tight);
+    assert(tight->live_file_watches == WL_MAX_FILE_WATCHES);
+    const char *prio[] = { "Desktop", "Downloads", "Documents" };
+    for (int i = 0; i < 3; i++) {
+        snprintf(p, sizeof(p), "%s/%s", base, prio[i]);
+        assert(find_ent_by_path(tight, p) >= 0);
+    }
+
+    free_test_watch(tight);
+    free_test_watch(w);
+    rm_rf(base);
+}
+
+// #1371: IN_Q_OVERFLOW rebuilds watches so folders created while events were dropped get watched
+// and folders removed while events were dropped release their slots.
+static void test_watch_overflow_rewalks(void) {
+    char base[] = "/tmp/sb_watch_ovf_XXXXXX";
+    assert(mkdtemp(base) != NULL);
+    char docs[WL_PATH_CAP], gone[WL_PATH_CAP], inv[WL_PATH_CAP], f_inv[WL_PATH_CAP], f_doc[WL_PATH_CAP];
+    snprintf(docs, sizeof(docs), "%s/Documents", base);
+    snprintf(gone, sizeof(gone), "%s/Old", base);
+    snprintf(inv, sizeof(inv), "%s/Invoices", base);
+    assert(mkdir(docs, 0700) == 0 && mkdir(gone, 0700) == 0);
+
+    LinuxWatch *w = make_test_watch(base, true);
+    sb_watch_walk_root(w);
+    assert(find_ent_by_path(w, docs) >= 0 && find_ent_by_path(w, gone) >= 0);
+
+    // Simulate missed IN_CREATE / IN_DELETE_SELF by reading and discarding raw inotify bytes,
+    // then delivering IN_Q_OVERFLOW followed by sb_watch_read_events.
+    assert(mkdir(inv, 0700) == 0);
+    assert(rmdir(gone) == 0);
+    char sink[4096];
+    while (read(w->ino_fd, sink, sizeof(sink)) > 0) {}
+    assert(find_ent_by_path(w, inv) < 0);
+
+    struct inotify_event ovf = { .wd = -1, .mask = IN_Q_OVERFLOW };
+    handle_event(w, &ovf);
+    assert(w->files_full && w->files_dirty && w->apps_dirty && w->overflow_pending);
+    sb_watch_read_events(w);
+    assert(!w->overflow_pending);
+    assert(find_ent_by_path(w, inv) >= 0);
+    assert(find_ent_by_path(w, gone) < 0);
+
+    // A file saved later in the newly watched folder is reported alongside the control folder.
+    w->pending_len = 0;
+    w->files_full = false;
+    w->files_dirty = false;
+    snprintf(f_inv, sizeof(f_inv), "%s/january.pdf", inv);
+    snprintf(f_doc, sizeof(f_doc), "%s/control.pdf", docs);
+    write_file(f_inv, "x");
+    write_file(f_doc, "x");
+    sb_watch_read_events(w);
+    assert(w->pending_len > 0);
+    w->pending[w->pending_len] = '\0';
+    assert(strstr((const char *)w->pending, f_inv) != NULL);
+    assert(strstr((const char *)w->pending, f_doc) != NULL);
+
+    // Also exercise a real kernel IN_Q_OVERFLOW when max_queued_events is small enough.
+    long max_q = 0;
+    FILE *qf = fopen("/proc/sys/fs/inotify/max_queued_events", "r");
+    if (qf) { if (fscanf(qf, "%ld", &max_q) != 1) max_q = 0; fclose(qf); }
+    if (max_q > 0 && max_q <= 32768) {
+        char a[WL_PATH_CAP], b[WL_PATH_CAP], late[WL_PATH_CAP], f_late[WL_PATH_CAP];
+        snprintf(a, sizeof(a), "%s/ping", docs);
+        snprintf(b, sizeof(b), "%s/pong", docs);
+        snprintf(late, sizeof(late), "%s/LateDir", base);
+        write_file(a, "1");
+        long flips = max_q / 2 + 512;
+        for (long i = 0; i < flips; i++) {
+            assert(rename((i & 1) ? b : a, (i & 1) ? a : b) == 0);
+        }
+        assert(mkdir(late, 0700) == 0);
+        w->files_full = false;
+        w->pending_len = 0;
+        sb_watch_read_events(w);
+        assert(w->files_full);
+        assert(find_ent_by_path(w, late) >= 0);
+        w->files_full = false;
+        w->pending_len = 0;
+        snprintf(f_late, sizeof(f_late), "%s/after.pdf", late);
+        write_file(f_late, "ok");
+        sb_watch_read_events(w);
+        w->pending[w->pending_len] = '\0';
+        assert(strstr((const char *)w->pending, f_late) != NULL);
+    }
+
+    free_test_watch(w);
+    rm_rf(base);
+}
+
+// #1444: Localized XDG user-dirs.dirs and XDG_*_DIR overrides get depth-1 watch priority.
+static void test_watch_bfs_xdg_localized_priority(void) {
+    char base[] = "/tmp/sb_watch_xdg_XXXXXX";
+    assert(mkdtemp(base) != NULL);
+    char p[WL_PATH_CAP];
+    const char *top[] = { "src", "Notes", "Schreibtisch", "Dokumente", "Descargas", "Pult", ".config", "cfg" };
+    for (int i = 0; i < 8; i++) {
+        snprintf(p, sizeof(p), "%s/%s", base, top[i]);
+        assert(mkdir(p, 0700) == 0);
+    }
+    snprintf(p, sizeof(p), "%s/.config/user-dirs.dirs", base);
+    write_file(p,
+        "# comment\n"
+        "XDG_DESKTOP_DIR=\"$HOME/Schreibtisch\"\n"
+        "XDG_DOWNLOAD_DIR=\"${HOME}/Descargas/\"\n"
+        "XDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n");
+
+    // Budget of 4: root + 3 localized XDG folders win over src/Notes/Pult.
+    unsetenv("XDG_CONFIG_HOME");
+    unsetenv("XDG_DESKTOP_DIR");
+    unsetenv("XDG_DOWNLOAD_DIR");
+    unsetenv("XDG_DOCUMENTS_DIR");
+    LinuxWatch *w = make_test_watch(base, true);
+    snprintf(w->home, sizeof(w->home), "%s", base);
+    w->live_file_watches = WL_MAX_FILE_WATCHES - 4;
+    sb_watch_walk_root(w);
+    assert(w->live_file_watches == WL_MAX_FILE_WATCHES);
+    const char *want[] = { "Schreibtisch", "Descargas", "Dokumente" };
+    for (int i = 0; i < 3; i++) {
+        snprintf(p, sizeof(p), "%s/%s", base, want[i]);
+        assert(find_ent_by_path(w, p) >= 0);
+    }
+    free_test_watch(w);
+
+    // Custom XDG_CONFIG_HOME + XDG_DESKTOP_DIR override + disabled $HOME/ entry.
+    char cfg_dir[WL_PATH_CAP], pult[WL_PATH_CAP];
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", base);
+    snprintf(pult, sizeof(pult), "%s/Pult", base);
+    snprintf(p, sizeof(p), "%s/user-dirs.dirs", cfg_dir);
+    write_file(p, "XDG_DESKTOP_DIR=\"$HOME/\"\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n");
+    setenv("XDG_CONFIG_HOME", cfg_dir, 1);
+    setenv("XDG_DESKTOP_DIR", pult, 1);
+    LinuxWatch *w2 = make_test_watch(base, true);
+    snprintf(w2->home, sizeof(w2->home), "%s", base);
+    w2->live_file_watches = WL_MAX_FILE_WATCHES - 3;
+    sb_watch_walk_root(w2);
+    assert(find_ent_by_path(w2, pult) >= 0);
+    snprintf(p, sizeof(p), "%s/Dokumente", base);
+    assert(find_ent_by_path(w2, p) >= 0);
+    free_test_watch(w2);
+
+    unsetenv("XDG_CONFIG_HOME");
+    unsetenv("XDG_DESKTOP_DIR");
+    rm_rf(base);
+}
+
 int main(void) {
     test_wd_map_churn_and_collisions();
     test_inotify_high_wd_file_churn();
     test_inotify_high_wd_app_anchor_and_merge();
+    test_watch_bfs_priority_budget();
+    test_watch_bfs_xdg_localized_priority();
+    test_watch_overflow_rewalks();
     printf("watch_linux_test: ok\n");
     return 0;
 }

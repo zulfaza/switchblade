@@ -4,10 +4,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
+#include "../libs/switchblade_host/win/http_win_core.h"
 #include "../libs/switchblade_host/win/menu_items_win_core.h"
 #include "../libs/switchblade_host/win/ocr_win_core.h"
+#include "../libs/switchblade_host/win/preview_core.h"
 #include "../libs/switchblade_host/win/windows_win_core.h"
 
 static void test_right_and_bottom_overflow(void) {
@@ -376,14 +380,266 @@ static void test_cross_dpi_move_and_reapply(void) {
                                      WM_CROSS_DPI_TOLERANCE_PX, NULL) == 1);
 }
 
+static void test_resolve_app_frame_pid(void) {
+    // Non-minimized frame: keep only a distinct hosted CoreWindow PID; drop empty ghosts.
+    assert(wm_resolve_app_frame_pid(100u, 500u, 0) == 500u);
+    assert(wm_resolve_app_frame_pid(100u, 0u, 0) == 0u);
+    assert(wm_resolve_app_frame_pid(100u, 100u, 0) == 0u);
+    assert(wm_resolve_app_frame_pid(0u, 0u, 0) == 0u);
+
+    // Minimized frame (#1045): prefer a distinct CoreWindow PID, otherwise fall back to frame_pid
+    // because Windows detaches the CoreWindow child while a Store app is minimized.
+    assert(wm_resolve_app_frame_pid(100u, 500u, 1) == 500u);
+    assert(wm_resolve_app_frame_pid(100u, 0u, 1) == 100u);
+    assert(wm_resolve_app_frame_pid(100u, 100u, 1) == 100u);
+    assert(wm_resolve_app_frame_pid(0u, 0u, 1) == 0u);
+}
+
+static void test_ocr_multiline_and_cjk(void) {
+    char out[256];
+
+    // #1336: Screen OCR (keep_lines=true) preserves line breaks, trims edges, drops blank lines,
+    // and turns tabs/controls into spaces; clipboard OCR (keep_lines=false) stays on one line.
+    const char *addr = "  12 Main\tStreet  \r\n\r\n  Springfield \n USA \r\n";
+    sb_ocr_clean_utf8(addr, strlen(addr), out, sizeof(out), true);
+    assert(strcmp(out, "12 Main Street\nSpringfield\nUSA") == 0);
+
+    sb_ocr_clean_utf8(addr, strlen(addr), out, sizeof(out), false);
+    assert(strcmp(out, "12 Main Street Springfield USA") == 0);
+
+    // Unicode line separators (NEL U+0085, LS U+2028, PS U+2029) and runs of ASCII spaces.
+    const char *uni = "a   b\xC2\x85" "c\xE2\x80\xA8" "d\xE2\x80\xA9" "e";
+    sb_ocr_clean_utf8(uni, strlen(uni), out, sizeof(out), true);
+    assert(strcmp(out, "a b\nc\nd\ne") == 0);
+
+    // OcrResult.Lines accumulation skips blank lines and avoids trailing '\n' on truncation.
+    char joined[32] = {0};
+    size_t jlen = 0u;
+    sb_ocr_append_line_utf8(joined, sizeof(joined), &jlen, "   ", 3u);
+    assert(jlen == 0u && joined[0] == '\0');
+    sb_ocr_append_line_utf8(joined, sizeof(joined), &jlen, " 12 Main ", 9u);
+    sb_ocr_append_line_utf8(joined, sizeof(joined), &jlen, "\t\r\n", 3u);
+    sb_ocr_append_line_utf8(joined, sizeof(joined), &jlen, "USA", 3u);
+    assert(strcmp(joined, "12 Main\nUSA") == 0 && jlen == strlen("12 Main\nUSA"));
+
+    char tight[9] = {0};
+    size_t tlen = 0u;
+    sb_ocr_append_line_utf8(tight, sizeof(tight), &tlen, "1234567", 7u);
+    sb_ocr_append_line_utf8(tight, sizeof(tight), &tlen, "XYZ", 3u);
+    assert(strcmp(tight, "1234567") == 0 && tlen == 7u);
+
+    // Truncation before a multi-byte UTF-8 character must not leave a trailing space or newline.
+    char cut[6] = {0};
+    const char *mb = "ab \xE4\xBD\xA0"; // "ab 你" (6 bytes, needs cap >= 7)
+    sb_ocr_clean_utf8(mb, strlen(mb), cut, sizeof(cut), false);
+    assert(strcmp(cut, "ab") == 0);
+    const char *mb_nl = "ab\n\xE4\xBD\xA0";
+    sb_ocr_clean_utf8(mb_nl, strlen(mb_nl), cut, sizeof(cut), true);
+    assert(strcmp(cut, "ab") == 0);
+
+    // #1337: Remove spurious spaces inserted between adjacent Chinese/Japanese characters.
+    const char *zh = "\xE5\xBF\xAB \xE6\x8D\xB7 \xE9\x94\xAE \xE6\x8C\x87 \xE5\x8D\x97"; // 快 捷 键 指 南
+    sb_ocr_clean_utf8(zh, strlen(zh), out, sizeof(out), false);
+    assert(strcmp(out, "\xE5\xBF\xAB\xE6\x8D\xB7\xE9\x94\xAE\xE6\x8C\x87\xE5\x8D\x97") == 0);
+
+    const char *zh_punct = "\xE4\xBD\xA0 \xE5\xA5\xBD \xEF\xBC\x8C \xE4\xB8\x96 \xE7\x95\x8C \xEF\xBC\x81";
+    sb_ocr_clean_utf8(zh_punct, strlen(zh_punct), out, sizeof(out), true);
+    assert(strcmp(out, "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C\xEF\xBC\x81") == 0);
+
+    // Japanese Kanji + Katakana + Hiragana.
+    const char *ja = "\xE6\x9D\xB1 \xE4\xBA\xAC \xE3\x82\xBF \xE3\x83\xAF \xE3\x83\xBC \xE3\x81\xA7 \xE3\x81\x99";
+    sb_ocr_clean_utf8(ja, strlen(ja), out, sizeof(out), true);
+    assert(strcmp(out, "\xE6\x9D\xB1\xE4\xBA\xAC\xE3\x82\xBF\xE3\x83\xAF\xE3\x83\xBC\xE3\x81\xA7\xE3\x81\x99") == 0);
+
+    // Multiline Chinese keeps the line break in Screen OCR.
+    const char *zh_ml = "\xE4\xBD\xA0 \xE5\xA5\xBD\r\n\xE4\xB8\x96 \xE7\x95\x8C";
+    sb_ocr_clean_utf8(zh_ml, strlen(zh_ml), out, sizeof(out), true);
+    assert(strcmp(out, "\xE4\xBD\xA0\xE5\xA5\xBD\n\xE4\xB8\x96\xE7\x95\x8C") == 0);
+
+    // Mixed Chinese + English keeps word spaces around Latin runs.
+    const char *mixed = "\xE4\xBD\xA0 \xE5\xA5\xBD Windows 11 \xE4\xB8\x96 \xE7\x95\x8C";
+    sb_ocr_clean_utf8(mixed, strlen(mixed), out, sizeof(out), true);
+    assert(strcmp(out, "\xE4\xBD\xA0\xE5\xA5\xBD Windows 11 \xE4\xB8\x96\xE7\x95\x8C") == 0);
+
+    // Korean (Hangul) keeps its word spaces.
+    const char *ko = "\xEC\x95\x88\xEB\x85\x95 \xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94"; // 안녕 하세요
+    sb_ocr_clean_utf8(ko, strlen(ko), out, sizeof(out), true);
+    assert(strcmp(out, ko) == 0);
+
+    // CJK Extension B (4-byte UTF-8, U+20000).
+    const char *extb = "\xF0\xA0\x80\x80 \xE5\xA5\xBD";
+    sb_ocr_clean_utf8(extb, strlen(extb), out, sizeof(out), false);
+    assert(strcmp(out, "\xF0\xA0\x80\x80\xE5\xA5\xBD") == 0);
+}
+
+static void test_ocr_capture_plan_and_pad(void) {
+    SbOcrCapturePlan p = {0};
+
+    // #1338: Tight single-line selection (90x27) is upscaled and padded to >= 64 px on both axes.
+    assert(sb_ocr_plan_capture_size(90u, 27u, 2600u, &p));
+    assert(p.scaled_w == 270u && p.scaled_h == 81u);
+    assert(p.out_w == 302u && p.out_h == 113u);
+    assert(p.pad_x == 16u && p.pad_y == 16u);
+
+    // Wide thin line stays within max_dim while reaching >= 64 px height via 2x scale + padding.
+    assert(sb_ocr_plan_capture_size(1200u, 24u, 2600u, &p));
+    assert(p.scaled_w == 2400u && p.scaled_h == 48u);
+    assert(p.out_w == 2432u && p.out_h == 80u);
+    assert(p.pad_x == 16u && p.pad_y == 16u);
+
+    // Near-max-dim thin line cannot upscale past max_dim; padding still brings height to 64 px.
+    assert(sb_ocr_plan_capture_size(2600u, 20u, 2600u, &p));
+    assert(p.scaled_w == 2600u && p.scaled_h == 20u);
+    assert(p.out_w == 2600u && p.out_h == 64u);
+    assert(p.pad_x == 0u && p.pad_y == 22u);
+
+    // Minimum 3x3 selection caps upscale at 3x and pads to 64x64.
+    assert(sb_ocr_plan_capture_size(3u, 3u, 2600u, &p));
+    assert(p.scaled_w == 9u && p.scaled_h == 9u);
+    assert(p.out_w == 64u && p.out_h == 64u);
+    assert(p.pad_x == 27u && p.pad_y == 27u);
+
+    // Normal and exact-threshold selections are untouched.
+    assert(sb_ocr_plan_capture_size(400u, 200u, 2600u, &p));
+    assert(p.scaled_w == 400u && p.scaled_h == 200u && p.out_w == 400u && p.out_h == 200u);
+    assert(p.pad_x == 0u && p.pad_y == 0u);
+    assert(sb_ocr_plan_capture_size(64u, 64u, 2600u, &p));
+    assert(p.out_w == 64u && p.out_h == 64u && p.pad_x == 0u && p.pad_y == 0u);
+
+    // Oversized selection downscales to max_dim without padding when both sides stay >= 64.
+    assert(sb_ocr_plan_capture_size(5200u, 2600u, 2600u, &p));
+    assert(p.scaled_w == 2600u && p.scaled_h == 1300u && p.out_w == 2600u && p.out_h == 1300u);
+
+    // Invalid inputs fail cleanly.
+    assert(!sb_ocr_plan_capture_size(0u, 10u, 2600u, &p));
+    assert(!sb_ocr_plan_capture_size(10u, 0u, 2600u, &p));
+    assert(!sb_ocr_plan_capture_size(10u, 10u, 0u, &p));
+    assert(!sb_ocr_plan_capture_size(10u, 10u, 2600u, NULL));
+
+    // Padding uses the averaged corner color (dark-mode friendly) and forces opaque alpha.
+    const uint8_t src[2 * 2 * 4] = {
+        20, 30, 40, 0,   20, 30, 40, 12,
+        20, 30, 40, 77,  20, 30, 40, 99,
+    };
+    SbOcrCapturePlan small = { 2u, 2u, 4u, 4u, 1u, 1u };
+    uint8_t dst[4 * 4 * 4];
+    memset(dst, 0, sizeof(dst));
+    sb_ocr_pad_bgra(src, &small, dst);
+    for (size_t i = 0u; i < 16u; i++) {
+        assert(dst[i * 4u + 0u] == 20u && dst[i * 4u + 1u] == 30u &&
+               dst[i * 4u + 2u] == 40u && dst[i * 4u + 3u] == 255u);
+    }
+
+    // Center pixel is placed at (pad_x, pad_y) while corners determine the border.
+    const uint8_t src3[3 * 3 * 4] = {
+        10, 10, 10, 0,   10, 10, 10, 0,   10, 10, 10, 0,
+        10, 10, 10, 0,  200, 210, 220, 5, 10, 10, 10, 0,
+        10, 10, 10, 0,   10, 10, 10, 0,   10, 10, 10, 0,
+    };
+    SbOcrCapturePlan p3 = { 3u, 3u, 5u, 5u, 1u, 1u };
+    uint8_t dst3[5 * 5 * 4];
+    sb_ocr_pad_bgra(src3, &p3, dst3);
+    assert(dst3[0] == 10u && dst3[3] == 255u);
+    const uint8_t *mid = dst3 + (2u * 5u + 2u) * 4u;
+    assert(mid[0] == 200u && mid[1] == 210u && mid[2] == 220u && mid[3] == 255u);
+}
+
+static void test_http_exif_orientation_and_target(void) {
+    // #1333: Oriented dimension planning accounts for 90/270-degree swaps before fitting max_w/max_h.
+    uint32_t rw = 0u, rh = 0u, ow = 0u, oh = 0u;
+    sb_http_oriented_dims(40u, 20u, 6u, 0u, 0u, &rw, &rh, &ow, &oh);
+    assert(rw == 40u && rh == 20u && ow == 20u && oh == 40u);
+
+    sb_http_oriented_dims(40u, 20u, 1u, 0u, 0u, &rw, &rh, &ow, &oh);
+    assert(rw == 40u && rh == 20u && ow == 40u && oh == 20u);
+
+    sb_http_oriented_dims(400u, 200u, 6u, 200u, 100u, &rw, &rh, &ow, &oh);
+    assert(ow == 50u && oh == 100u && rw == 100u && rh == 50u);
+
+    sb_http_oriented_dims(40u, 20u, 99u, 0u, 0u, &rw, &rh, &ow, &oh);
+    assert(rw == 40u && rh == 20u && ow == 40u && oh == 20u);
+
+    // 3x2 asymmetric grid where pixel (x, y) stores id = y * 3 + x in byte 0:
+    //   [0, 1, 2]
+    //   [3, 4, 5]
+    uint8_t src[3 * 2 * 4];
+    for (uint32_t i = 0u; i < 6u; i++) {
+        src[i * 4u + 0u] = (uint8_t)i;
+        src[i * 4u + 1u] = (uint8_t)(i + 10u);
+        src[i * 4u + 2u] = (uint8_t)(i + 20u);
+        src[i * 4u + 3u] = 255u;
+    }
+    assert(sb_http_apply_orientation_bgra(src, 3u, 2u, 1u, &ow, &oh) == NULL && ow == 3u && oh == 2u);
+    assert(sb_http_apply_orientation_bgra(src, 3u, 2u, 0u, &ow, &oh) == NULL);
+    assert(sb_http_apply_orientation_bgra(src, 3u, 2u, 9u, &ow, &oh) == NULL);
+
+    static const struct {
+        uint16_t orient;
+        uint32_t w, h;
+        uint8_t ids[6];
+    } cases[] = {
+        { 2u, 3u, 2u, { 2, 1, 0, 5, 4, 3 } }, // flip H
+        { 3u, 3u, 2u, { 5, 4, 3, 2, 1, 0 } }, // rotate 180
+        { 4u, 3u, 2u, { 3, 4, 5, 0, 1, 2 } }, // flip V
+        { 5u, 2u, 3u, { 0, 3, 1, 4, 2, 5 } }, // transpose
+        { 6u, 2u, 3u, { 3, 0, 4, 1, 5, 2 } }, // rotate 90 CW (left col {0,3} -> top row {3,0})
+        { 7u, 2u, 3u, { 5, 2, 4, 1, 3, 0 } }, // transverse
+        { 8u, 2u, 3u, { 2, 5, 1, 4, 0, 3 } }, // rotate 270 CW
+    };
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        uint8_t *rot = sb_http_apply_orientation_bgra(src, 3u, 2u, cases[c].orient, &ow, &oh);
+        assert(rot != NULL && ow == cases[c].w && oh == cases[c].h);
+        for (size_t i = 0u; i < 6u; i++) {
+            uint8_t id = cases[c].ids[i];
+            assert(rot[i * 4u + 0u] == id && rot[i * 4u + 1u] == id + 10u &&
+                   rot[i * 4u + 2u] == id + 20u && rot[i * 4u + 3u] == 255u);
+        }
+        free(rot);
+    }
+
+    // #1406: Strip RFC 3986 #fragment from WinHttpOpenRequest targets while keeping query and %23.
+    static const struct {
+        const wchar_t *path;
+        const wchar_t *extra;
+        const wchar_t *want;
+    } targets[] = {
+        { L"/3/library/json.html", L"#basic-usage", L"/3/library/json.html" },
+        { L"/en-US/docs/Web/HTTP", L"#guides", L"/en-US/docs/Web/HTTP" },
+        { L"/page", L"?a=1&b=2#sec", L"/page?a=1&b=2" },
+        { L"/page", L"#sec?notquery", L"/page" },
+        { L"/page", L"?a=1%232#sec", L"/page?a=1%232" },
+        { L"/page", L"#", L"/page" },
+        { L"", L"#top", L"/" },
+        { L"", L"?q=1#top", L"/?q=1" },
+        { L"", L"", L"/" },
+        { L"/a#frag", L"?ignored", L"/a" },
+        { NULL, NULL, L"/" },
+    };
+    for (size_t i = 0u; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        wchar_t *got = sb_http_build_request_target_w(targets[i].path, targets[i].extra);
+        assert(got != NULL && wcscmp(got, targets[i].want) == 0);
+        free(got);
+    }
+
+    // #1405: QuickLook ignores WM_DPICHANGED's suggested rect during programmatic placement.
+    assert(sbp_should_apply_dpi_rect(false, true));
+    assert(!sbp_should_apply_dpi_rect(true, true));
+    assert(!sbp_should_apply_dpi_rect(false, false));
+    assert(!sbp_should_apply_dpi_rect(true, false));
+}
+
 int main(void) {
     test_right_and_bottom_overflow();
     test_negative_origin_and_oversized();
     test_oversized_cross_monitor_anchor();
     test_action_target_resolution();
+    test_resolve_app_frame_pid();
     test_clip_maximized_frame();
     test_menu_items_uia_depth();
     test_ocr_empty_hstring();
+    test_ocr_multiline_and_cjk();
+    test_ocr_capture_plan_and_pad();
+    test_http_exif_orientation_and_target();
     test_monitor_overlay_bounds();
     test_cross_dpi_move_and_reapply();
     printf("windows_win_core_test: ok\n");

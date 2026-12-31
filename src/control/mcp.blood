@@ -13,7 +13,7 @@ pub struct CtlLogsArgs { pub limit: u32 = 50, pub clear: bool = false }
 @derive(std.Json) pub struct CtlRunArgs { pub command: str, pub reveal: bool = false, pub confirm: bool = false }
 @derive(std.Json) pub struct CtlOpenUrlArgs { pub url: str }
 @derive(std.Json) pub struct CtlToastArgs { pub message: str, pub reveal: bool = false }
-@derive(std.Json) pub struct CtlQuicklinkAddArgs { pub keyword: str, pub url: str, pub name: str = "", pub symbol: str = "", pub app: str = "", @std.Json(omit_empty: true) pub orig_keyword: str = "" }
+@derive(std.Json) pub struct CtlQuicklinkAddArgs { pub keyword: str, pub url: str, pub name: str = "", pub symbol: str = "", pub app: str = "", @std.Json(omit_empty: true) pub label: str = "", @std.Json(omit_empty: true) pub orig_keyword: str = "" }
 @derive(std.Json) pub struct CtlKeywordArgs { pub keyword: str, pub confirm: bool = false }
 @derive(std.Json) pub struct CtlSaveTabArgs { pub keyword: str = "", pub name: str = "" }
 @derive(std.Json) pub struct CtlSnippetAddArgs { pub name: str, pub content: str, pub keyword: str = "", pub tags: str = "", pub enabled: bool = true, pub pinned: bool = false, pub output: str = "plain" }
@@ -288,14 +288,18 @@ priv fn mcp_decode_req<T: std.Json>(op: str, raw: str) -> Option<str> {
     .Some(ctl_req_json<T>(op, parsed))
 }
 
-priv fn mcp_encode_tool_idx(idx: u64, args: std.json.Value) -> Option<str> {
+priv fn mcp_encode_tool_idx(idx: u64, args: std.json.Value, flavor: std.path.PathFlavor, cwd: str, user_home: str) -> Option<str> {
     let op = MCP_TOOLS[idx].op
     let shape = MCP_TOOLS[idx].shape
     let raw = mcp_args_object_json(shape, args) ?? return .None
     match shape {
         McpArgShape.Empty => mcp_decode_req<CtlEmptyArgs>(op, raw)
         McpArgShape.Inspect => mcp_decode_req<CtlInspectArgs>(op, raw)
-        McpArgShape.Path => mcp_decode_req<CtlPathArgs>(op, raw)
+        McpArgShape.Path => {
+            let parsed = (try std.json.decode<CtlPathArgs>(raw)).ok() ?? return .None
+            parsed.path = ctl_resolve_cli_path_in(flavor, parsed.path, cwd, user_home)
+            .Some(ctl_req_json<CtlPathArgs>(op, parsed))
+        }
         McpArgShape.Logs => mcp_decode_req<CtlLogsArgs>(op, raw)
         McpArgShape.Mode => mcp_decode_req<CtlModeArgs>(op, raw)
         McpArgShape.Search => mcp_decode_req<CtlSearchArgs>(op, raw)
@@ -318,7 +322,11 @@ priv fn mcp_encode_tool_idx(idx: u64, args: std.json.Value) -> Option<str> {
         McpArgShape.NoteWrite => mcp_decode_req<CtlNoteWriteArgs>(op, raw)
         McpArgShape.NoteRename => mcp_decode_req<CtlNoteRenameArgs>(op, raw)
         McpArgShape.NoteTrash => mcp_decode_req<CtlNoteTrashArgs>(op, raw)
-        McpArgShape.Import => mcp_decode_req<CtlImportArgs>(op, raw)
+        McpArgShape.Import => {
+            let parsed = (try std.json.decode<CtlImportArgs>(raw)).ok() ?? return .None
+            parsed.path = ctl_resolve_cli_path_in(flavor, parsed.path, cwd, user_home)
+            .Some(ctl_req_json<CtlImportArgs>(op, parsed))
+        }
         McpArgShape.ConfigGet => {
             let parsed = (try std.json.decode<CtlConfigGetArgs>(raw)).ok() ?? return .None
             if std.text.trim(parsed.key).len() == 0 { return .None }
@@ -350,11 +358,17 @@ priv fn mcp_encode_tool_idx(idx: u64, args: std.json.Value) -> Option<str> {
     }
 }
 
-/// Map an MCP tool name + JSON arguments into our canonical control request JSON.
-priv fn mcp_build_ctl_request(tool_name: str, args: std.json.Value) -> Option<str> {
+/// Map an MCP tool name + JSON arguments into our canonical control request JSON, resolving
+/// relative and `~` file paths against the caller's `cwd` and `user_home` (matching `ctl`).
+priv fn mcp_build_ctl_request_in(tool_name: str, args: std.json.Value, flavor: std.path.PathFlavor, cwd: str, user_home: str) -> Option<str> {
     if mcp_feature_request(tool_name, args) is .Some(req) { return req }
     let idx = mcp_find_tool_idx(tool_name) ?? return .None
-    mcp_encode_tool_idx(idx, args)
+    mcp_encode_tool_idx(idx, args, flavor, cwd, user_home)
+}
+
+/// Map an MCP tool name + JSON arguments into our canonical control request JSON.
+priv fn mcp_build_ctl_request(tool_name: str, args: std.json.Value) -> Option<str> {
+    mcp_build_ctl_request_in(tool_name, args, std.path.host_flavor(), "", "")
 }
 
 /// Handle one JSON-RPC 2.0 MCP line; returns Option.None for notifications that take no reply.
@@ -375,10 +389,14 @@ priv fn mcp_handle_line(home: str, explicit_sock: str, line: str) -> Option<str>
     let params = json_get(msg, "params") ?? std.json.Value.Null
     let tname = json_str(params, "name")
     let targs = json_get(params, "arguments") ?? std.json.Value.Null
-    if mcp_find_tool_idx(tname) is .None && mcp_feature_request(tname, targs) is .None {
+    let tool_idx = mcp_find_tool_idx(tname)
+    if tool_idx is .None && mcp_feature_request(tname, targs) is .None {
         return .Some(mcp_error_envelope(id_json, -32602, "Unknown tool: $tname"))
     }
-    let ctl_req = mcp_build_ctl_request(tname, targs) ?? return .Some(mcp_error_envelope(id_json, -32602, "Invalid arguments for $tname"))
+    let needs_path = if tool_idx is .Some(i) { MCP_TOOLS[i].shape is McpArgShape.Path | McpArgShape.Import } else { false }
+    let cwd = if needs_path { cli_caller_cwd() } else { "" }
+    let user_home = if needs_path { get_home_dir() } else { "" }
+    let ctl_req = mcp_build_ctl_request_in(tname, targs, std.path.host_flavor(), cwd, user_home) ?? return .Some(mcp_error_envelope(id_json, -32602, "Invalid arguments for $tname"))
     let ctl_resp = ctl_send_settled(home, explicit_sock, ctl_req)
     let payload = "{\"content\":[{\"type\":\"text\",\"text\":${jstr(ctl_resp)}}],\"isError\":${jbool(mcp_response_is_error(ctl_resp))}}"
     .Some(mcp_result_envelope(id_json, payload))

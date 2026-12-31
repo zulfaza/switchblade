@@ -1,7 +1,7 @@
 // The launcher on this page is the desktop app, compiled to WebAssembly and running on demo data.
 // This feeds it input, keeps the tabs in step with it and opens the windows it asks for.
-import { session, KEY, MOD, maxInput } from './session.js?v=2'
-import { painter, measure, width, height } from './paint.js?v=4'
+import { session, KEY, MOD, maxInput } from './session.js?v=5'
+import { painter, measure, width, height } from './paint.js?v=5'
 import { desk } from './windows.js?v=4'
 
 const app = document.querySelector('#app'), shots = app.querySelector('.shots')
@@ -27,7 +27,7 @@ export async function boot({ adapter, pressed, lost }) {
   const root = document.createElement('div')
   root.className = 'live'
   const [source] = await Promise.all([
-    fetch(here('switchblade.wasm?v=4')).then(r => {
+    fetch(here('switchblade.wasm?v=5')).then(r => {
       if (!r.ok) throw Error(`Couldn’t load the launcher (${r.status})`)
       return r.arrayBuffer()
     }),
@@ -144,7 +144,7 @@ export async function boot({ adapter, pressed, lost }) {
     quiet: () => quiet,
     touch: () => touch.matches,
     settings: {
-      motion: { get: () => quiet, set(on) { quiet = on; wasm.settle(on); act() } },
+      motion: { get: () => quiet, set(on) { quiet = on; if (!dead) { wasm.settle(on); act() } } },
       ink: { get: () => !document.documentElement.hasAttribute('data-dry'), set: on => document.documentElement.toggleAttribute('data-dry', !on) },
     },
     stats: () => ({ bytes: wasm.bytes, ms: spent / Math.max(1, turns), busy: spent, frames: wasm.frames }),
@@ -337,7 +337,7 @@ export async function boot({ adapter, pressed, lost }) {
     if (seen) { active = true; request() }
   }, { rootMargin: '80px' }).observe(shots)
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { active = true; request() } })
-  still.addEventListener('change', () => { quiet = still.matches; wasm.settle(quiet); act() })
+  still.addEventListener('change', () => { quiet = still.matches; if (!dead) { wasm.settle(quiet); act() } })
 
   root.append(field, heard)
   shots.append(root)

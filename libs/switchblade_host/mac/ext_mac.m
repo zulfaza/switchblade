@@ -38,16 +38,19 @@ uint64_t switchblade_mac_ext_read_manifest(const uint8_t *path, uint64_t path_le
         NSString *p = g2_ns_from_utf8(path, path_len);
         if (g2_path_has_translocation(p)) return 0;
         const char *fs = p.fileSystemRepresentation;
-        if (!fs) return 0;
+        if (!fs || g2_path_is_dataless(fs)) return 0;
+        G2DatalessGuard dl = g2_dataless_enter();
         int fd = open(fs, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) return 0;
+        if (fd < 0) { g2_dataless_leave(dl); return 0; }
         struct stat st;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !ext_stat_owner_safe(&st)) {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || g2_flags_dataless(st.st_flags) || !ext_stat_owner_safe(&st)) {
             close(fd);
+            g2_dataless_leave(dl);
             return 0;
         }
         if (st.st_size <= 0 || (uint64_t)st.st_size > EXT_MANIFEST_MAX || (uint64_t)st.st_size > out_cap) {
             close(fd);
+            g2_dataless_leave(dl);
             return 0;
         }
         size_t want = (size_t)st.st_size;
@@ -57,12 +60,14 @@ uint64_t switchblade_mac_ext_read_manifest(const uint8_t *path, uint64_t path_le
             if (r < 0) {
                 if (errno == EINTR) continue;
                 close(fd);
+                g2_dataless_leave(dl);
                 return 0;
             }
             if (r == 0) break;
             got += (size_t)r;
         }
         close(fd);
+        g2_dataless_leave(dl);
         if (got == 0) return 0;
         NSString *valid = [[NSString alloc] initWithBytes:out length:got encoding:NSUTF8StringEncoding];
         if (!valid) return 0;

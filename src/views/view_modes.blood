@@ -14,61 +14,198 @@ priv fn cam_device_label(cam: CameraState, toast: str) -> str {
     if toast.len() > 0 { toast.clone() } else if cam.device_name.len() > 0 { cam.device_name.clone() } else { "Camera" }
 }
 
-/// The Camera view's bottom-left camera switcher pill, sized in three steps to a label of
-/// `label_len` bytes; draw and hit-test share it.
-priv fn cam_device_pill_rect(label_len: u64) -> ui.Rect {
-    let w: f32 = if std.os.windows() {
-        snap_half_pt(std.num.clamp(42.0 + label_len.to_f32() * 6.9, 96.0, 290.0))
-    } else if label_len > 26 { 290.0 } else if label_len > 14 { 236.0 } else { 154.0 }
-    ui.Rect { x: 14.0, y: PANEL_H - 44.0, w, h: 30.0 }
+priv const CAM_PILL_INSET: f32 = 14.0
+priv const CAM_PILL_H: f32 = 30.0
+priv const CAM_PILL_PAD_L: f32 = 12.0
+priv const CAM_PILL_PAD_R: f32 = 10.0
+priv const CAM_PILL_LABEL_GAP: f32 = 6.0
+priv const CAM_PILL_DIV_GAP: f32 = 10.0
+priv const CAM_PILL_DIV_W: f32 = 1.0
+priv const CAM_PILL_KEY_GAP: f32 = 3.0
+priv const CAM_PILL_KEY_H: f32 = 19.0
+priv const CAM_PILL_KEY_W: f32 = 20.0
+priv const CAM_PILL_MIN_GAP: f32 = 16.0
+priv const CAM_DEV_PAD_L: f32 = 11.0
+priv const CAM_DEV_ICON_W: f32 = 14.0
+priv const CAM_DEV_ICON_GAP: f32 = 6.0
+priv const CAM_DEV_PAD_R: f32 = 12.0
+priv const CAM_DEV_TEXT_X: f32 = CAM_DEV_PAD_L + CAM_DEV_ICON_W + CAM_DEV_ICON_GAP
+priv const CAM_DEV_TEXT_PAD: f32 = CAM_DEV_TEXT_X + CAM_DEV_PAD_R
+priv const CAM_DEV_MIN_W: f32 = 88.0
+
+/// Measured layout of the Camera view's bottom-right `Snap | Actions` pill, shared by rendering,
+/// pointer hit-testing, and UI snapshots.
+priv struct CamActionPill {
+    priv pill: ui.Rect
+    priv snap: ui.Rect
+    priv snap_label: ui.Rect
+    priv snap_key: ui.Rect
+    priv divider: ui.Rect
+    priv actions: ui.Rect
+    priv actions_label: ui.Rect
+    priv mod_key: ui.Rect
+    priv k_key: ui.Rect
 }
 
-/// The Snap half of the Camera view's bottom-right action pill, shown while the feed is live: it ends
-/// on the pill's divider.
-priv fn cam_snap_rect() -> ui.Rect {
-    ui.Rect { x: PANEL_W - 232.0, y: PANEL_H - 44.0, w: 93.0, h: 30.0 }
+@budget(max_heap_allocs: 0)
+priv fn cam_ceil_half_pt(v: f32) -> f32 {
+    (v * 2.0).ceil() * 0.5
+}
+
+priv fn cam_snap_key_label(has_scan: bool, platform: Platform) -> str {
+    if platform.is_windows() {
+        if has_scan { "Space" } else { "Enter" }
+    } else if has_scan { "␣" } else { "↵" }
+}
+
+priv fn cam_mod_key_label(platform: Platform) -> str {
+    if platform.is_macos() { "⌘" } else { "Ctrl" }
+}
+
+/// Width of one Camera HUD keycap: 20 pt for a single glyph, measured at `TYPE_MICRO` for a word.
+priv fn cam_keycap_w(k: str) -> f32 needs { TextMeasure } {
+    if k.len() <= 4 && (k.len() == 1 || k.byte(0) >= 128) {
+        CAM_PILL_KEY_W
+    } else {
+        cam_ceil_half_pt(view_text_w(k, TYPE_MICRO, 1) + 10.0)
+    }
+}
+
+/// Compute the bottom-right Camera action pill anchored 14 pt from the right and bottom edges of a
+/// `panel_w` by `panel_h` viewport.
+priv fn cam_action_pill_in(panel_w: f32, panel_h: f32, is_live: bool, has_scan: bool, platform: Platform) -> CamActionPill needs { TextMeasure } {
+    let pill_y = panel_h - CAM_PILL_INSET - CAM_PILL_H
+    let right_edge = panel_w - CAM_PILL_INSET
+    let key_y = pill_y + (CAM_PILL_H - CAM_PILL_KEY_H) * 0.5
+    let text_y = pill_y + 5.0
+    let mod_w = cam_keycap_w(cam_mod_key_label(platform))
+    let act_lw = cam_ceil_half_pt(view_text_w("Actions", TYPE_UI, 1))
+    let k_x = right_edge - CAM_PILL_PAD_R - CAM_PILL_KEY_W
+    let mod_x = k_x - CAM_PILL_KEY_GAP - mod_w
+    let act_lx = mod_x - CAM_PILL_LABEL_GAP - act_lw
+    let k_key = ui.Rect { x: k_x, y: key_y, w: CAM_PILL_KEY_W, h: CAM_PILL_KEY_H }
+    let mod_key = ui.Rect { x: mod_x, y: key_y, w: mod_w, h: CAM_PILL_KEY_H }
+    let actions_label = ui.Rect { x: act_lx, y: text_y, w: act_lw, h: 20.0 }
+    if is_live {
+        let div_x = act_lx - CAM_PILL_DIV_GAP - CAM_PILL_DIV_W
+        let snap_kw = cam_keycap_w(cam_snap_key_label(has_scan, platform))
+        let snap_lw = cam_ceil_half_pt(view_text_w("Snap", TYPE_UI, 1))
+        let snap_kx = div_x - CAM_PILL_DIV_GAP - snap_kw
+        let snap_lx = snap_kx - CAM_PILL_LABEL_GAP - snap_lw
+        let pill_x = snap_lx - CAM_PILL_PAD_L
+        CamActionPill {
+            pill: ui.Rect { x: pill_x, y: pill_y, w: right_edge - pill_x, h: CAM_PILL_H },
+            snap: ui.Rect { x: pill_x, y: pill_y, w: div_x - pill_x, h: CAM_PILL_H },
+            snap_label: ui.Rect { x: snap_lx, y: text_y, w: snap_lw, h: 20.0 },
+            snap_key: ui.Rect { x: snap_kx, y: key_y, w: snap_kw, h: CAM_PILL_KEY_H },
+            divider: ui.Rect { x: div_x, y: pill_y + 8.0, w: CAM_PILL_DIV_W, h: 14.0 },
+            actions: ui.Rect { x: div_x, y: pill_y, w: right_edge - div_x, h: CAM_PILL_H },
+            actions_label,
+            mod_key,
+            k_key,
+        }
+    } else {
+        let pill_x = act_lx - CAM_PILL_PAD_L
+        let actions = ui.Rect { x: pill_x, y: pill_y, w: right_edge - pill_x, h: CAM_PILL_H }
+        let z = ui.Rect.zero()
+        CamActionPill { pill: actions, snap: z, snap_label: z, snap_key: z, divider: z, actions, actions_label, mod_key, k_key }
+    }
+}
+
+/// The Camera view's bottom-left camera switcher pill, sized smoothly from `label`'s measured width
+/// and clamped so it stays clear of `right_pill_x`.
+priv fn cam_device_pill_rect_before(panel_h: f32, label: str, right_pill_x: f32) -> ui.Rect needs { TextMeasure } {
+    let raw_w = CAM_DEV_TEXT_PAD + cam_ceil_half_pt(view_text_w(label, TYPE_UI, 1))
+    let max_w = std.num.max(CAM_DEV_TEXT_PAD, right_pill_x - CAM_PILL_MIN_GAP - CAM_PILL_INSET)
+    let min_w = std.num.min(CAM_DEV_MIN_W, max_w)
+    let w = std.num.clamp(raw_w, min_w, max_w)
+    ui.Rect { x: CAM_PILL_INSET, y: panel_h - CAM_PILL_INSET - CAM_PILL_H, w, h: CAM_PILL_H }
+}
+
+/// The Camera view's bottom-left camera switcher pill inside a `panel_w` by `panel_h` viewport.
+priv fn cam_device_pill_rect_in(panel_w: f32, panel_h: f32, label: str, is_live: bool, has_scan: bool, platform: Platform) -> ui.Rect needs { TextMeasure } {
+    let ap = cam_action_pill_in(panel_w, panel_h, is_live, has_scan, platform)
+    cam_device_pill_rect_before(panel_h, label, ap.pill.x)
+}
+
+/// The Camera view's bottom-left camera switcher pill at default panel dimensions.
+priv fn cam_device_pill_rect(label: str, is_live: bool, has_scan: bool, platform: Platform) -> ui.Rect needs { TextMeasure } {
+    cam_device_pill_rect_in(PANEL_W, PANEL_H, label, is_live, has_scan, platform)
+}
+
+/// The Snap half of the Camera view's bottom-right action pill, ending on the pill's divider.
+priv fn cam_snap_rect(has_scan: bool, platform: Platform) -> ui.Rect needs { TextMeasure } {
+    cam_action_pill_in(PANEL_W, PANEL_H, true, has_scan, platform).snap
 }
 
 /// The Actions half of the bottom-right action pill: from the divider while the feed is live, a
 /// pill of its own otherwise. It ends 14 pt from the panel's right edge either way.
-priv fn cam_actions_rect(is_live: bool) -> ui.Rect {
-    let s = cam_snap_rect()
-    let (_, act) = s.with_w(PANEL_W - 14.0 - s.x).split_left(if is_live { s.w } else { 89.0 }, 0.0)
-    act
+priv fn cam_actions_rect(is_live: bool, platform: Platform) -> ui.Rect needs { TextMeasure } {
+    cam_action_pill_in(PANEL_W, PANEL_H, is_live, false, platform).actions
 }
 
-/// Hit-test the camera switcher pill, holding a label of `label_len` bytes, plus a 2 pt margin.
-priv fn hit_test_camera_device_pill(px: f32, py: f32, label_len: u64) -> bool {
-    hit_test_rect(cam_device_pill_rect(label_len), 2.0, px, py)
+/// Hit-test the camera switcher pill inside a `panel_w` by `panel_h` viewport, plus a 2 pt margin.
+priv fn hit_test_camera_device_pill_in(px: f32, py: f32, panel_w: f32, panel_h: f32, label: str, is_live: bool, has_scan: bool, platform: Platform) -> bool needs { TextMeasure } {
+    hit_test_rect(cam_device_pill_rect_in(panel_w, panel_h, label, is_live, has_scan, platform), 2.0, px, py)
 }
 
-/// Hit-test the Snap button plus a 2 pt margin, up to the divider.
-priv fn hit_test_camera_snap_btn(px: f32, py: f32) -> bool {
-    let r = cam_snap_rect()
+/// Hit-test the camera switcher pill holding `label`, plus a 2 pt margin.
+priv fn hit_test_camera_device_pill(px: f32, py: f32, label: str, is_live: bool, has_scan: bool, platform: Platform) -> bool needs { TextMeasure } {
+    hit_test_camera_device_pill_in(px, py, PANEL_W, PANEL_H, label, is_live, has_scan, platform)
+}
+
+/// Hit-test the Snap button inside a `panel_w` by `panel_h` viewport, plus a 2 pt margin up to the divider.
+priv fn hit_test_camera_snap_btn_in(px: f32, py: f32, panel_w: f32, panel_h: f32, has_scan: bool, platform: Platform) -> bool needs { TextMeasure } {
+    let r = cam_action_pill_in(panel_w, panel_h, true, has_scan, platform).snap
     px < r.right() && hit_test_rect(r, 2.0, px, py)
 }
 
-/// Hit-test the Actions ⌘K button plus a 2 pt margin.
-priv fn hit_test_camera_actions_btn(px: f32, py: f32, is_live: bool) -> bool {
-    hit_test_rect(cam_actions_rect(is_live), 2.0, px, py)
+/// Hit-test the Snap button plus a 2 pt margin, up to the divider.
+priv fn hit_test_camera_snap_btn(px: f32, py: f32, has_scan: bool, platform: Platform) -> bool needs { TextMeasure } {
+    hit_test_camera_snap_btn_in(px, py, PANEL_W, PANEL_H, has_scan, platform)
 }
 
-/// Centered viewfinder framing reticle shown over the live Camera feed.
+/// Hit-test the Actions button inside a `panel_w` by `panel_h` viewport, starting at the divider while live.
+priv fn hit_test_camera_actions_btn_in(px: f32, py: f32, panel_w: f32, panel_h: f32, is_live: bool, platform: Platform) -> bool needs { TextMeasure } {
+    let r = cam_action_pill_in(panel_w, panel_h, is_live, false, platform).actions
+    (!is_live || px >= r.x) && hit_test_rect(r, 2.0, px, py)
+}
+
+/// Hit-test the Actions button plus a 2 pt margin, starting at the divider while live.
+priv fn hit_test_camera_actions_btn(px: f32, py: f32, is_live: bool, platform: Platform) -> bool needs { TextMeasure } {
+    hit_test_camera_actions_btn_in(px, py, PANEL_W, PANEL_H, is_live, platform)
+}
+
+/// Centered viewfinder framing reticle shown over the live Camera feed in `panel_w` by `panel_h`.
 @budget(max_heap_allocs: 0)
-priv fn cam_viewfinder_reticle_rect() -> ui.Rect {
-    ui.Rect { x: (PANEL_W - 220.0) * 0.5, y: 108.0, w: 220.0, h: 220.0 }
+priv fn cam_viewfinder_reticle_rect_in(panel_w: f32, panel_h: f32) -> ui.Rect {
+    let side = snap_half_pt(std.num.clamp(std.num.min(panel_w, panel_h) * (220.0 / PANEL_H), 220.0, 360.0))
+    ui.Rect { x: snap_half_pt((panel_w - side) * 0.5), y: snap_half_pt((panel_h - side) * 0.5 - 12.0), w: side, h: side }
 }
 
 /// Frosted Liquid Glass bottom capsule shown above the bottom chrome when a QR or barcode locks on.
 @budget(max_heap_allocs: 0)
+priv fn cam_scan_pill_rect_in(panel_w: f32, panel_h: f32) -> ui.Rect {
+    let w = std.num.min(520.0, std.num.max(200.0, panel_w - CAM_PILL_INSET * 2.0))
+    ui.Rect { x: snap_half_pt((panel_w - w) * 0.5), y: panel_h - 86.0, w, h: 34.0 }
+}
+
+/// Frosted Liquid Glass bottom capsule at default panel dimensions.
+@budget(max_heap_allocs: 0)
 priv fn cam_scan_pill_rect() -> ui.Rect {
-    ui.Rect { x: (PANEL_W - 520.0) * 0.5, y: PANEL_H - 86.0, w: 520.0, h: 34.0 }
+    cam_scan_pill_rect_in(PANEL_W, PANEL_H)
+}
+
+/// Hit-test the frosted Camera QR/barcode pill inside `panel_w` by `panel_h`, plus a 2 pt margin.
+@budget(max_heap_allocs: 0)
+priv fn hit_test_camera_scan_pill_in(px: f32, py: f32, panel_w: f32, panel_h: f32) -> bool {
+    hit_test_rect(cam_scan_pill_rect_in(panel_w, panel_h), 2.0, px, py)
 }
 
 /// Hit-test the frosted Camera QR/barcode pill plus a 2 pt forgiving margin.
 @budget(max_heap_allocs: 0)
 priv fn hit_test_camera_scan_pill(px: f32, py: f32) -> bool {
-    hit_test_rect(cam_scan_pill_rect(), 2.0, px, py)
+    hit_test_camera_scan_pill_in(px, py, PANEL_W, PANEL_H)
 }
 
 /// Render the Processes & Listening Ports view with live CPU/RAM/port badges and SIGTERM / SIGKILL controls.
@@ -107,7 +244,7 @@ priv fn render_processes_view(
                 let has_port = p.port > 0
                 view_emit_item_symbol_tile(mut vs, row_icon_rect(ry), list_clip, if has_port { "network" } else { "cpu" }, color: .Teal, selected: is_sel, accent: has_port)
             }
-            let title = proc_title(p)
+            let title = proc_title_for(p, proc_matched_port(p, query))
             let title_w = view_text_w(title, TYPE_LABEL, 1)
             let title_box_w: f32 = if title_w > 220.0 { 220.0 } else { title_w + 6.0 }
             view_ink_text(mut vs, ui.Rect { x: ROW_TEXT_X, y: ry + 7.5, w: title_box_w, h: 21.0 }, list_clip, title, TYPE_LABEL, 1, 0, if is_sel { Ink.Title } else { Ink.Text }, if is_sel { State.Selected } else { State.Rest })
@@ -291,7 +428,7 @@ priv fn vm_emit_cam_reticle(mut vs: LauncherViewState, r: ui.Rect, arm: f32, thi
 
 /// Frosted Liquid Glass QR/barcode detection capsule: symbology badge, truncated payload, and key hint.
 priv fn vm_emit_cam_scan_pill(mut vs: LauncherViewState, cam: CameraState, full_clip: ui.Rect, platform: Platform) {
-    let scan_r = cam_scan_pill_rect()
+    let scan_r = cam_scan_pill_rect_in(full_clip.w, full_clip.h)
     let _ = view_track_hover(mut vs, scan_r)
     vm_emit_cam_pill(mut vs, scan_r, 17.0, full_clip)
     let badge_lbl = if cam.scan_kind.len() > 0 { cam.scan_kind.clone() } else { "QR" }
@@ -320,8 +457,10 @@ priv fn render_camera_view(
     toast: str,
     full_clip: ui.Rect,
     platform: Platform,
-) {
-    let feed_rect = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+) needs { TextMeasure } {
+    let pw = full_clip.w
+    let ph = full_clip.h
+    let feed_rect = ui.Rect { x: 0.0, y: 0.0, w: pw, h: ph }
     // Match the panel glass card's corner radius (22 pt default, 8 pt under Windows DWM backdrops).
     let corner_r: f32 = if vs.buffers.quads.len() > 0 {
         std.simd.f16x4.to_array(vs.buffers.quads[0].radii)[0].to_f32()
@@ -335,11 +474,12 @@ priv fn render_camera_view(
         let (head, sub, btn) = camera_perm_copy(cam.status is CameraStatus.Denied, platform)
         view_emit_permission_primer(mut vs, PermissionPrimer { symbol: if cam.status is CameraStatus.Denied { "video.slash.fill" } else { "camera.fill" }, headline: head, detail: sub, button: btn }, full_clip)
     } else {
+        let dy = snap_half_pt((ph - PANEL_H) * 0.5)
         view_fill(mut vs, feed_rect, full_clip, corner_r, vs.th.surface_row(Surface.Sunken, State.Rest).with_alpha(0.78))
         let sym = if cam.status is CameraStatus.Denied || cam.status is CameraStatus.NoCamera { "video.slash" } else { "camera" }
-        view_emit_icon(mut vs, ui.Rect { x: PANEL_W * 0.5 - 18.0, y: 176.0, w: 36.0, h: 36.0 }, full_clip, sym, ICON_SF_SYMBOL, 0, 28.0, IconTint.Role { ink: Ink.Faint, state: State.Selected })
-        view_ink_text(mut vs, ui.Rect { x: 40.0, y: 222.0, w: PANEL_W - 80.0, h: 22.0 }, full_clip, camera_status_headline(cam.status), TYPE_HEADLINE, 2, 1, Ink.Text, State.Rest)
-        view_ink_text(mut vs, ui.Rect { x: 40.0, y: 248.0, w: PANEL_W - 80.0, h: 20.0 }, full_clip, camera_status_hint(cam.status, platform), TYPE_UI, 0, 1, Ink.Faint, State.Rest)
+        view_emit_icon(mut vs, ui.Rect { x: snap_half_pt(pw * 0.5 - 18.0), y: 176.0 + dy, w: 36.0, h: 36.0 }, full_clip, sym, ICON_SF_SYMBOL, 0, 28.0, IconTint.Role { ink: Ink.Faint, state: State.Selected })
+        view_ink_text(mut vs, ui.Rect { x: 40.0, y: 222.0 + dy, w: pw - 80.0, h: 22.0 }, full_clip, camera_status_headline(cam.status), TYPE_HEADLINE, 2, 1, Ink.Text, State.Rest)
+        view_ink_text(mut vs, ui.Rect { x: 40.0, y: 248.0 + dy, w: pw - 80.0, h: 20.0 }, full_clip, camera_status_hint(cam.status, platform), TYPE_UI, 0, 1, Ink.Faint, State.Rest)
     }
     vm_emit_cam_pill(mut vs, BACK_BTN_RECT, RADIUS_HEADER, full_clip)
     view_emit_icon(mut vs, BACK_BTN_RECT.inset(7.5), full_clip, "chevron.left", ICON_SF_SYMBOL | RUN_OV, 2, 12.0, IconTint.Role { ink: Ink.Title, state: State.Selected })
@@ -352,48 +492,28 @@ priv fn render_camera_view(
             let arm = std.num.clamp(std.num.min(det_r.w, det_r.h) * 0.24, 12.0, 22.0)
             vm_emit_cam_reticle(mut vs, det_r, arm, 2.0, view_glass_themed(vs.th, GlassTone.AccentStrong), full_clip)
         } else {
-            vm_emit_cam_reticle(mut vs, cam_viewfinder_reticle_rect(), 18.0, 1.5, view_glass_themed(vs.th, GlassTone.PopoverRim), full_clip)
+            vm_emit_cam_reticle(mut vs, cam_viewfinder_reticle_rect_in(pw, ph), 18.0, 1.5, view_glass_themed(vs.th, GlassTone.PopoverRim), full_clip)
         }
         if has_scan && !actions.open {
             vm_emit_cam_scan_pill(mut vs, cam, full_clip, platform)
         }
     }
+    let ap = cam_action_pill_in(pw, ph, is_live, has_scan, platform)
     let left_txt = cam_device_label(cam, toast)
-    let dev_r = cam_device_pill_rect(left_txt.len())
+    let dev_r = cam_device_pill_rect_before(ph, left_txt, ap.pill.x)
     vm_emit_cam_pill(mut vs, dev_r, 15.0, full_clip)
-    view_emit_icon(mut vs, dev_r.offset(11.0, 8.0).with_w(14.0).with_h(14.0), full_clip, if toast.len() > 0 { "checkmark.circle.fill" } else { "video.fill" }, ICON_SF_SYMBOL | RUN_OV, 1, 12.0, IconTint.Role { ink: if toast.len() > 0 { Ink.AccentSoft } else { Ink.Title }, state: State.Selected })
-    let dev_txt_pad: f32 = if platform.is_windows() { 42.0 } else { 57.0 }
-    view_ink_text(mut vs, dev_r.offset(31.0, 5.0).with_w(dev_r.w - dev_txt_pad).with_h(20.0), full_clip, left_txt, TYPE_UI, 1, RUN_OV, Ink.Title, State.Selected)
+    view_emit_icon(mut vs, dev_r.offset(CAM_DEV_PAD_L, 8.0).with_w(CAM_DEV_ICON_W).with_h(CAM_DEV_ICON_W), full_clip, if toast.len() > 0 { "checkmark.circle.fill" } else { "video.fill" }, ICON_SF_SYMBOL | RUN_OV, 1, 12.0, IconTint.Role { ink: if toast.len() > 0 { Ink.AccentSoft } else { Ink.Title }, state: State.Selected })
+    view_ink_text(mut vs, dev_r.offset(CAM_DEV_TEXT_X, 5.0).with_w(dev_r.w - CAM_DEV_TEXT_PAD).with_h(20.0), full_clip, left_txt, TYPE_UI, 1, RUN_OV, Ink.Title, State.Selected)
     if !actions.open {
-        let snap_r = cam_snap_rect()
-        let act_r = cam_actions_rect(is_live)
-        let right_x = snap_r.x
-        let pill_y = snap_r.y
-        let win = platform.is_windows()
+        vm_emit_cam_pill(mut vs, ap.pill, 15.0, full_clip)
         if is_live {
-            vm_emit_cam_pill(mut vs, snap_r.with_w(snap_r.w + act_r.w), 15.0, full_clip)
-            if win {
-                let snap_lbl = if has_scan { "Space" } else { "Enter" }
-                let snap_kw: f32 = if has_scan { 38.0 } else { 36.0 }
-                let snap_kx = right_x + snap_r.w - 10.0 - snap_kw
-                view_ink_text(mut vs, ui.Rect { x: right_x + 8.0, y: pill_y + 5.0, w: snap_kx - 6.0 - (right_x + 8.0), h: 20.0 }, full_clip, "Snap", TYPE_UI, 1, 2 | RUN_OV, Ink.Title, State.Selected)
-                vm_emit_cam_keycap(mut vs, snap_kx, pill_y + 5.5, snap_kw, snap_lbl, full_clip)
-            } else {
-                view_ink_text(mut vs, snap_r.offset(12.0, 5.0).with_w(46.0).with_h(20.0), full_clip, "Snap", TYPE_UI, 1, 2 | RUN_OV, Ink.Title, State.Selected)
-                vm_emit_cam_keycap(mut vs, right_x + 64.0, pill_y + 5.5, 20.0, if has_scan { "␣" } else { "↵" }, full_clip)
-            }
-            view_layer_box(mut vs, act_r.offset(0.0, 8.0).with_w(1.0).with_h(14.0), full_clip, LAYER_OV, 0.0, 0.0, vs.th.border(Border.Strong, State.Rest), ui.Color.clear())
-        } else {
-            vm_emit_cam_pill(mut vs, act_r, 15.0, full_clip)
+            view_ink_text(mut vs, ap.snap_label, full_clip, "Snap", TYPE_UI, 1, RUN_OV, Ink.Title, State.Selected)
+            vm_emit_cam_keycap(mut vs, ap.snap_key.x, ap.snap_key.y, ap.snap_key.w, cam_snap_key_label(has_scan, platform), full_clip)
+            view_layer_box(mut vs, ap.divider, full_clip, LAYER_OV, 0.0, 0.0, vs.th.border(Border.Strong, State.Rest), ui.Color.clear())
         }
-        let ctrl_mod = !platform.is_macos()
-        let mod_lbl = if ctrl_mod { "Ctrl" } else { "⌘" }
-        let mod_w: f32 = if ctrl_mod { 30.0 } else { 20.0 }
-        let act_tx: f32 = if ctrl_mod { 98.0 } else { 101.0 }
-        let act_kx: f32 = if ctrl_mod { 154.0 } else { 158.0 }
-        view_ink_text(mut vs, snap_r.offset(act_tx, 5.0).with_w(50.0).with_h(20.0), full_clip, "Actions", TYPE_UI, 1, 2 | RUN_OV, Ink.Title, State.Selected)
-        vm_emit_cam_keycap(mut vs, right_x + act_kx, pill_y + 5.5, mod_w, mod_lbl, full_clip)
-        vm_emit_cam_keycap(mut vs, right_x + act_kx + mod_w + 3.0, pill_y + 5.5, 20.0, "K", full_clip)
+        view_ink_text(mut vs, ap.actions_label, full_clip, "Actions", TYPE_UI, 1, RUN_OV, Ink.Title, State.Selected)
+        vm_emit_cam_keycap(mut vs, ap.mod_key.x, ap.mod_key.y, ap.mod_key.w, cam_mod_key_label(platform), full_clip)
+        vm_emit_cam_keycap(mut vs, ap.k_key.x, ap.k_key.y, ap.k_key.w, "K", full_clip)
     }
     if cam.status is CameraStatus.Live && cam.shutter_flash > 0.001 {
         let fl: f32 = if cam.shutter_flash > 1.0 { 1.0 } else { cam.shutter_flash }

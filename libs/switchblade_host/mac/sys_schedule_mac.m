@@ -121,7 +121,8 @@ static bool sb_sched_token_is_meeting_url(const uint8_t *s, size_t n) {
     static const char *const kMarkers[] = {
         "meet.google.com/", "g.co/meet/",
         "zoom.us/j/", "zoom.us/w/", "zoom.us/my/",
-        "teams.microsoft.com/", "teams.live.com/",
+        "teams.microsoft.com/l/meetup-join/", "teams.microsoft.com/meet/",
+        "teams.live.com/l/meetup-join/", "teams.live.com/meet/",
         "facetime.apple.com/"
     };
     for (size_t i = 0; i < sizeof(kMarkers) / sizeof(kMarkers[0]); i++) {
@@ -172,7 +173,7 @@ static bool switchblade_schedule_append_row(NSMutableString *out, size_t *out_by
     int cr, int cg, int cb_c, NSString *cal_hex,
     NSString *raw_cal_name, NSString *raw_title, NSString *raw_loc,
     NSString *raw_url, NSString *raw_notes,
-    long long s_tz, long long e_tz) {
+    long long s_tz, long long e_tz, bool is_birthday_cal) {
     NSString *title = g2_tsv_field_ns(raw_title ?: @"(Untitled)", 120);
     NSString *loc = g2_tsv_field_ns(raw_loc ?: @"", 160);
     NSString *rawUrlS = g2_tsv_field_ns(raw_url ?: @"", SB_SCHED_URL_MAX_BYTES);
@@ -191,9 +192,9 @@ static bool switchblade_schedule_append_row(NSMutableString *out, size_t *out_by
     if ([seen containsObject:dedupeKey]) return true;
     NSString *calName = g2_tsv_field_ns(raw_cal_name ?: @"Calendar", 48);
     NSString *row = [NSString stringWithFormat:
-        @"EV\t%lld\t%lld\t%d\t%d\t%d\t%d\t%@\t%@\t%@\t%@\t%@\t%@\t%lld\t%lld\n",
+        @"EV\t%lld\t%lld\t%d\t%d\t%d\t%d\t%@\t%@\t%@\t%@\t%@\t%@\t%lld\t%lld\t%d\n",
         s_ep, e_ep, all_day ? 1 : 0, cr, cg, cb_c, calName, title, loc, urlS, notes,
-        cal_hex ?: @"", s_tz, e_tz];
+        cal_hex ?: @"", s_tz, e_tz, is_birthday_cal ? 1 : 0];
     NSUInteger rowBytes = [row lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     if (rowBytes == 0 || (size_t)rowBytes >= max_bytes || *out_bytes >= max_bytes - (size_t)rowBytes) {
         return false;
@@ -217,6 +218,15 @@ static long long switchblade_calendar_utc_offset(NSDate *date) {
         : (long long)[[NSTimeZone localTimeZone] secondsFromGMTForDate:date];
 }
 
+static bool switchblade_event_declined_by_user(EKEvent *ev) {
+    for (EKParticipant *p in ev.attendees) {
+        if (p.isCurrentUser && p.participantStatus == EKParticipantStatusDeclined) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void fetch_eventkit_events(EKEventStore *store, uint64_t days, uint64_t mySeq, uint64_t host) {
     NSDate *start = nil;
     NSDate *end = nil;
@@ -236,6 +246,7 @@ static void fetch_eventkit_events(EKEventStore *store, uint64_t days, uint64_t m
     for (EKEvent *ev in events) {
         if (count >= SB_SCHED_MAX_EVENTS) break;
         if (ev.status == EKEventStatusCanceled) continue;
+        if (switchblade_event_declined_by_user(ev)) continue;
         long long s_ep = llround(ev.startDate.timeIntervalSince1970);
         long long e_ep = llround(ev.endDate.timeIntervalSince1970);
         // Columns 4-6 keep the decimal RGB row shape; column 12 is the calendar's real sRGB color as
@@ -249,10 +260,12 @@ static void fetch_eventkit_events(EKEventStore *store, uint64_t days, uint64_t m
         }
         long long s_tz = switchblade_calendar_utc_offset(ev.startDate);
         long long e_tz = switchblade_calendar_utc_offset(ev.endDate ?: ev.startDate);
+        bool isBirthdayCal = (ev.calendar && ev.calendar.type == EKCalendarTypeBirthday)
+            || ev.birthdayContactIdentifier.length > 0;
         if (!switchblade_schedule_append_row(out, &outBytes, sizeof(g_sched_buf), seen, &count,
                 s_ep, e_ep, ev.isAllDay, cr, cg, cb_c, calHex,
                 ev.calendar.title, ev.title, ev.location,
-                ev.URL ? ev.URL.absoluteString : nil, ev.notes, s_tz, e_tz)) {
+                ev.URL ? ev.URL.absoluteString : nil, ev.notes, s_tz, e_tz, isBirthdayCal)) {
             break;
         }
     }

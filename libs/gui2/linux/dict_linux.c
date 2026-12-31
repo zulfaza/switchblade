@@ -243,6 +243,7 @@ static bool ldict_sanitize_word(const uint8_t *q, uint64_t len, char *out, size_
     if (!q || len == 0 || len > 80 || cap < 8 || slug_cap < 8) return false;
     size_t o = 0, s = 0;
     bool prev_sp = true;
+    bool has_alnum = false;
     for (uint64_t i = 0; i < len; ) {
         unsigned char c = q[i];
         if (c == ' ' || c == '\t') {
@@ -253,11 +254,23 @@ static bool ldict_sanitize_word(const uint8_t *q, uint64_t len, char *out, size_
             i++;
             continue;
         }
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '\'') {
+        bool is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (is_alnum || c == '-' || c == '\'') {
+            // Preserve caller case: Wiktionary titles are case-sensitive (e.g. January, German vs german).
             if (o + 1 >= cap || s + 1 >= slug_cap) return false;
-            char lc = (char)tolower(c);
-            out[o++] = lc;
-            slug[s++] = (lc == '\'' ? '_' : lc);
+            char ch = (char)c;
+            out[o++] = ch;
+            slug[s++] = (ch == '\'' ? '_' : ch);
+            if (is_alnum) has_alnum = true;
+            prev_sp = false;
+            i++;
+        } else if (c == '.') {
+            // Allow abbreviations like e.g., i.e., a.m.; percent-encode in slug to avoid dotfiles/dot-segments.
+            if (o + 1 >= cap || s + 3 >= slug_cap) return false;
+            out[o++] = '.';
+            slug[s++] = '%';
+            slug[s++] = '2';
+            slug[s++] = 'e';
             prev_sp = false;
             i++;
         } else if (c >= 0x80u) {
@@ -269,7 +282,6 @@ static bool ldict_sanitize_word(const uint8_t *q, uint64_t len, char *out, size_
                 cp == 0x2028u || cp == 0x2029u || cp == 0xFEFFu) {
                 return false;
             }
-            if (cp >= 0x00C0u && cp <= 0x00DEu) cp += 0x20u;
             char enc[4];
             size_t en = dict_utf8_encode(cp, enc, sizeof(enc));
             if (en == 0 || o + en >= cap || s + en * 3u >= slug_cap) return false;
@@ -280,6 +292,7 @@ static bool ldict_sanitize_word(const uint8_t *q, uint64_t len, char *out, size_
                 slug[s++] = hex[eb >> 4];
                 slug[s++] = hex[eb & 0x0Fu];
             }
+            has_alnum = true;
             prev_sp = false;
             i += (uint64_t)n;
         } else {
@@ -289,7 +302,7 @@ static bool ldict_sanitize_word(const uint8_t *q, uint64_t len, char *out, size_
     while (o > 0 && out[o - 1] == ' ') o--;
     while (s > 0 && slug[s - 1] == '_') s--;
     out[o] = 0; slug[s] = 0;
-    return o > 0 && s > 0;
+    return has_alnum && o > 0 && s > 0;
 }
 
 static bool ldict_cache_path(const char *slug, char *out, size_t cap) {
@@ -345,7 +358,8 @@ static void ldict_write_cache(const char *slug, const char *data, size_t len) {
     free(buf);
 }
 
-static char *ldict_curl_get(const char *url, size_t max_b) {
+static char *ldict_curl_get(const char *url, size_t max_b, bool *reached_out) {
+    if (reached_out) *reached_out = false;
     if (!url || !url[0] || !gui2_linux_has_cmd("curl")) return NULL;
     char *buf = (char *)malloc(max_b + 1u);
     if (!buf) return NULL;
@@ -360,6 +374,8 @@ static char *ldict_curl_get(const char *url, size_t max_b) {
     Gui2LinuxChildOpts opts = { .timeout_ms = 4000, .merge_stderr = false, .drain_to_eof = true };
     int code = 127;
     size_t got = gui2_linux_run_child(argv, &opts, buf, max_b + 1u, &code);
+    // curl exits 0 on HTTP 2xx and 22 on HTTP >= 400 (such as 404); other codes mean no HTTP reply.
+    if (reached_out && (code == 0 || code == 22)) *reached_out = true;
     if (got == 0 || code != 0) {
         free(buf);
         return NULL;
@@ -503,9 +519,10 @@ static void *ldict_thread(void *arg) {
     snprintf(u_syn, sizeof(u_syn), "https://api.datamuse.com/words?ml=%s&max=20", enc);
     snprintf(u_wik, sizeof(u_wik), "https://en.wiktionary.org/w/api.php?action=query&titles=%s&prop=extracts&explaintext=1&format=json", enc);
 
-    char *j_def = ldict_curl_get(u_def, 65536);
-    char *j_syn = ldict_curl_get(u_syn, 32768);
-    char *j_wik = ldict_curl_get(u_wik, 65536);
+    bool def_reached = false;
+    char *j_def = ldict_curl_get(u_def, 65536, &def_reached);
+    char *j_syn = ldict_curl_get(u_syn, 32768, NULL);
+    char *j_wik = ldict_curl_get(u_wik, 65536, NULL);
 
     char out[65536];
     size_t pos = 0;
@@ -525,6 +542,7 @@ static void *ldict_thread(void *arg) {
         if (j_def) {
             const char *p = j_def;
             char last_pos[48] = {0};
+            int sn = 1;
             while ((p = strstr(p, "\"partOfSpeech\"")) != NULL && defs < 8) {
                 char pos_s[48] = {0};
                 dict_json_str(p, "partOfSpeech", pos_s, sizeof(pos_s));
@@ -532,10 +550,10 @@ static void *ldict_thread(void *arg) {
                     dict_copy_str(last_pos, sizeof(last_pos), pos_s);
                     char pl[96]; snprintf(pl, sizeof(pl), "POS\t%s\t\n", pos_s);
                     pos = ldict_append(out, sizeof(out), pos, pl);
+                    sn = 1;
                 }
                 const char *next_pos = strstr(p + 14, "\"partOfSpeech\"");
                 const char *dp = p;
-                int sn = 1;
                 while ((dp = strstr(dp, "\"definition\"")) != NULL && (!next_pos || dp < next_pos) && defs < 8) {
                     char df[384] = {0}, ex[256] = {0};
                     dict_json_str(dp, "definition", df, sizeof(df));
@@ -601,7 +619,10 @@ static void *ldict_thread(void *arg) {
     // transient outage on any service cannot pin a missing/partial entry for 30 days.
     if (defs == 0 && !has_etym) {
         out[0] = 0;
-        pos = ldict_append(out, sizeof(out), 0, "DICT_V1\tMISS\tWiktionary · Datamuse\n");
+        const char *hdr = def_reached
+            ? "DICT_V1\tMISS\tWiktionary · Datamuse\n"
+            : "DICT_V1\tERR\tWiktionary · Datamuse\n";
+        pos = ldict_append(out, sizeof(out), 0, hdr);
     } else if (defs > 0 && j_def && j_syn && j_wik) {
         ldict_write_cache(j->slug, out, pos);
     }

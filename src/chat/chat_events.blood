@@ -1,0 +1,310 @@
+/// Streaming OpenCode event application, tool-pill updates, and permission sync for `ChatState`.
+namespace switchblade
+
+priv fn chat_mark_first_token(mut st: ChatState, now_ns: u64, is_text: bool) {
+    if st.phase == ChatPhase.WaitingFirstToken {
+        st.phase = ChatPhase.Streaming
+        let dt: u64 = if now_ns > st.ask_started_ns { now_ns - st.ask_started_ns } else { 0 }
+        st.ttft_ms = (dt / 1000000).to_u32()
+    }
+    if is_text && st.motion.resp_born_ns == 0 {
+        st.motion.resp_born_ns = now_ns
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_is_live(st: ChatState) -> bool {
+    st.phase == ChatPhase.WaitingFirstToken || st.phase == ChatPhase.Streaming
+}
+
+priv fn chat_cap_output(mut st: ChatState) {
+    st.phase = ChatPhase.Failed
+    st.error_msg = "Output capped at 256 KiB"
+}
+
+priv fn chat_find_part(parts: Vec<ChatTextPart>, msg_id: str, ordinal: u32) -> Option<u64> {
+    for i in 0..parts.len() {
+        if parts[i].ordinal == ordinal && parts[i].msg_id == msg_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Join non-empty text-part slots with a blank line so `text -> tool -> text` turns stay distinct.
+priv fn chat_rebuild_turn_md(parts: Vec<ChatTextPart>) -> (str, bool) {
+    let chunks: Vec<str> = []
+    for p in parts {
+        if p.text.len() > 0 { chunks.push(p.text.clone()) }
+    }
+    let joined = std.text.join(chunks, "\n\n")
+    if joined.len() <= CHAT_MAX_OUTPUT_BYTES {
+        (joined, false)
+    } else {
+        (joined[0..utf8_floor(joined, CHAT_MAX_OUTPUT_BYTES)].clone(), true)
+    }
+}
+
+priv fn chat_apply_delta(mut st: ChatState, msg_id: str, ordinal: u32, delta: str, now_ns: u64) -> bool {
+    if !chat_is_live(st) || st.turns.len() == 0 || delta.len() == 0 { return false }
+    let li: u64 = st.turns.len() - 1
+    let prev_len: u64 = st.turns[li].raw_md.len()
+    if prev_len >= CHAT_MAX_OUTPUT_BYTES { return false }
+    chat_mark_first_token(mut st, now_ns, true)
+    st.retry_note = ""
+    let hit = chat_find_part(st.turns[li].parts, msg_id, ordinal)
+    let is_tail = if hit is .Some(pi) { pi + 1 == st.turns[li].parts.len() && st.turns[li].parts[pi].text.len() > 0 } else { false }
+    if is_tail && hit is .Some(pi) {
+        let room: u64 = CHAT_MAX_OUTPUT_BYTES - prev_len
+        if delta.len() <= room {
+            st.turns[li].parts[pi].text.push(delta)
+            st.turns[li].raw_md.push(delta)
+        } else {
+            let cut: str = delta[0..utf8_floor(delta, room)].clone()
+            st.turns[li].parts[pi].text.push(cut)
+            st.turns[li].raw_md.push(cut)
+            chat_cap_output(mut st)
+        }
+    } else {
+        if hit is .Some(pi) {
+            st.turns[li].parts[pi].text.push(delta)
+        } else {
+            st.turns[li].parts.push(ChatTextPart { msg_id: msg_id.clone(), ordinal, text: delta.clone() })
+        }
+        let (md, capped) = chat_rebuild_turn_md(st.turns[li].parts)
+        st.turns[li].raw_md = md
+        if capped { chat_cap_output(mut st) }
+    }
+    st.last_activity_ns = now_ns
+    true
+}
+
+/// Replace only the `(msg_id, ordinal)` text-part slot on `session.text.ended`, preserving earlier
+/// blocks in a multi-part `text -> tool -> text` turn.
+priv fn chat_apply_ended(mut st: ChatState, msg_id: str, ordinal: u32, full: str, now_ns: u64) -> bool {
+    if !chat_is_live(st) || st.turns.len() == 0 { return false }
+    let li: u64 = st.turns.len() - 1
+    chat_mark_first_token(mut st, now_ns, true)
+    st.retry_note = ""
+    if chat_find_part(st.turns[li].parts, msg_id, ordinal) is .Some(pi) {
+        st.turns[li].parts[pi].text = full.clone()
+    } else {
+        st.turns[li].parts.push(ChatTextPart { msg_id: msg_id.clone(), ordinal, text: full.clone() })
+    }
+    let (md, capped) = chat_rebuild_turn_md(st.turns[li].parts)
+    st.turns[li].raw_md = md
+    if capped { chat_cap_output(mut st) }
+    st.gap_detected = false
+    st.last_activity_ns = now_ns
+    true
+}
+
+priv fn chat_apply_tool(mut st: ChatState, state: ToolState, name: str) -> bool {
+    let found = false
+    if state == ToolState.NeedsApproval {
+        let k: u64 = st.tools.len()
+        while k > 0 {
+            k = k - 1
+            if st.tools[k].state == ToolState.NeedsApproval { st.tools[k].name = name.clone(); found = true; break () }
+        }
+    } else if !(state == ToolState.Running) {
+        let is_perm_reply = std.text.starts_with(name, "Needs approval")
+        if is_perm_reply && st.pending_perm_id.len() > 0 {
+            let lbl = oc_perm_pill_label(st.pending_perm_action)
+            let k: u64 = st.tools.len()
+            while k > 0 {
+                k = k - 1
+                if st.tools[k].state == ToolState.NeedsApproval {
+                    if st.tools[k].name != lbl { st.tools[k].name = lbl; return true }
+                    return false
+                }
+            }
+            return false
+        }
+        let k: u64 = st.tools.len()
+        while k > 0 {
+            k = k - 1
+            let hit = if is_perm_reply { st.tools[k].state == ToolState.NeedsApproval } else { st.tools[k].name == name && st.tools[k].state == ToolState.Running }
+            if hit { st.tools[k].state = state; found = true; break () }
+        }
+        if is_perm_reply && !found { return false }
+    }
+    if !found { st.tools.push(ToolPill { name: name.clone(), state }) }
+    true
+}
+
+priv fn chat_sync_perm_fields(mut st: ChatState, status: OcStatus, perm_id: str, perm_action: str) -> bool {
+    if status is OcStatus.Permission {
+        oc_perm_push(mut st.pending_perm_id, mut st.pending_perm_action, mut st.queued_perms, perm_id, perm_action)
+    } else if status is OcStatus.Busy && perm_id.len() > 0 {
+        oc_perm_remove(mut st.pending_perm_id, mut st.pending_perm_action, mut st.queued_perms, perm_id)
+    } else {
+        oc_perm_clear(mut st.pending_perm_id, mut st.pending_perm_action, mut st.queued_perms)
+    }
+}
+
+priv fn chat_sync_adopted_snapshot(mut st: ChatState, rows: Vec<OpenCodeSession>) -> bool {
+    if st.adopted_sid.len() == 0 { return false }
+    let changed = false
+    for parsed in rows {
+        if parsed.id == st.adopted_sid {
+            if (!chat_is_live(st) || parsed.status is OcStatus.Permission) && st.adopted_status != parsed.status {
+                st.adopted_status = parsed.status
+                changed = true
+            }
+            if parsed.model.len() > 0 && st.model is .None {
+                st.model = .Some(parsed.model.clone())
+                changed = true
+            }
+            if parsed.status is OcStatus.Permission {
+                for qp in parsed.queued_perms {
+                    if oc_perm_id_is_valid(qp.id) && chat_sync_perm_fields(mut st, OcStatus.Permission, qp.id, qp.action) {
+                        changed = true
+                    }
+                }
+            }
+            let valid_pid = if oc_perm_id_is_valid(parsed.perm_id) { parsed.perm_id.clone() } else { "" }
+            if chat_sync_perm_fields(mut st, parsed.status, valid_pid, parsed.perm_action) { changed = true }
+        }
+    }
+    changed
+}
+
+/// Apply one typed `OcEvent`, returning `(state_changed, needs_relayout)`.
+/// Only text-part changes request a full `chat_relayout`, so reasoning tokens never relayout.
+priv fn chat_apply_event_ex(mut st: ChatState, ev: OcEvent, now_ns: u64) -> (bool, bool) {
+    match ev {
+        OcEvent.SessionLifecycle { sid, created, local_sid } => {
+            let cur = ChatState.session_id(st)
+            if created && local_sid.len() > 0 && local_sid == cur && st.adopted_sid.len() == 0 {
+                st.server_sid = sid.clone()
+                st.session_created = true
+                (true, false)
+            } else if sid == cur {
+                st.session_created = created
+                if !created && st.server_sid == sid { st.server_sid = "" }
+                (true, false)
+            } else {
+                (false, false)
+            }
+        }
+        OcEvent.SessionSnapshot { rows, .. } => (chat_sync_adopted_snapshot(mut st, rows), false)
+        OcEvent.LiveStatus { live } => {
+            if live.id != ChatState.session_id(st) { return (false, false) }
+            let valid_pid = if oc_perm_id_is_valid(live.perm_id) { live.perm_id.clone() } else { "" }
+            let changed = chat_sync_perm_fields(mut st, live.status, valid_pid, live.perm_action)
+            let next_status = if live.status is OcStatus.Busy && valid_pid.len() > 0 && st.pending_perm_id.len() > 0 {
+                OcStatus.Permission
+            } else {
+                live.status
+            }
+            if st.adopted_sid.len() > 0 && st.adopted_status != next_status {
+                st.adopted_status = next_status
+                changed = true
+            }
+            (changed, false)
+        }
+        OcEvent.ServerStatus { status } => {
+            if st.server == status { return (false, false) }
+            st.server = status.clone()
+            if st.picker.open {
+                st.picker.items = oc_build_model_choices(st.server, st.picker.query)
+                if st.picker.sel >= st.picker.items.len() { st.picker.sel = 0 }
+            }
+            (true, false)
+        }
+        OcEvent.ModelSelected { sid, model } => {
+            let next: Option<str> = .Some(model.clone())
+            if sid == ChatState.session_id(st) && st.model != next {
+                st.model = next
+                (true, false)
+            } else {
+                (false, false)
+            }
+        }
+        OcEvent.Retry { attempt, message } => {
+            if !chat_is_live(st) || st.turns.len() == 0 { return (false, false) }
+            let note = if message.len() > 0 { "Retrying (attempt $attempt) · $message" } else { "Retrying (attempt $attempt)…" }
+            st.retry_note = note
+            st.last_activity_ns = now_ns
+            (true, false)
+        }
+        OcEvent.Error { code, msg } => {
+            if st.turns.len() == 0 { return (false, false) }
+            st.await_fresh_turn = false
+            st.retry_note = ""
+            st.phase = ChatPhase.Failed
+            st.error_msg = if msg.len() > 0 { msg.clone() } else { "Request failed ($code)" }
+            st.last_activity_ns = now_ns
+            (true, false)
+        }
+        OcEvent.TextDelta { msg_id, ordinal, text } => {
+            if st.turns.len() == 0 || chat_msg_is_stale(st, msg_id) { return (false, false) }
+            if st.await_fresh_turn && msg_id.len() == 0 && ordinal != 0 { return (false, false) }
+            if msg_id.len() > 0 { st.active_msg_id = msg_id.clone() }
+            st.await_fresh_turn = false
+            let ok = chat_apply_delta(mut st, msg_id, ordinal, text, now_ns)
+            (ok, ok)
+        }
+        OcEvent.TextEnded { msg_id, ordinal, text } => {
+            if st.turns.len() == 0 || chat_msg_is_stale(st, msg_id) { return (false, false) }
+            if st.await_fresh_turn && msg_id.len() == 0 { return (false, false) }
+            if msg_id.len() > 0 { st.active_msg_id = msg_id.clone() }
+            st.await_fresh_turn = false
+            let ok = chat_apply_ended(mut st, msg_id, ordinal, text, now_ns)
+            (ok, ok)
+        }
+        OcEvent.Reasoning => {
+            if st.turns.len() == 0 || !chat_is_live(st) || st.await_fresh_turn { return (false, false) }
+            let was_wait = st.phase == ChatPhase.WaitingFirstToken
+            chat_mark_first_token(mut st, now_ns, false)
+            st.last_activity_ns = now_ns
+            (was_wait, false)
+        }
+        OcEvent.Tool { state, name, msg_id, .. } => {
+            if st.turns.len() == 0 || chat_msg_is_stale(st, msg_id) { return (false, false) }
+            if !(state is ToolState.NeedsApproval) && st.await_fresh_turn && (msg_id.len() == 0 || !chat_is_live(st)) {
+                return (false, false)
+            }
+            if msg_id.len() > 0 && chat_is_live(st) {
+                st.active_msg_id = msg_id.clone()
+                st.await_fresh_turn = false
+            }
+            st.last_activity_ns = now_ns
+            let tools_before = st.tools.len()
+            let changed = chat_apply_tool(mut st, state, name)
+            if st.tools.len() > tools_before { st.motion.tools_bump_ns = now_ns }
+            (changed, false)
+        }
+        OcEvent.Idle => {
+            if st.turns.len() == 0 || st.await_fresh_turn { return (false, false) }
+            let _ = oc_perm_clear(mut st.pending_perm_id, mut st.pending_perm_action, mut st.queued_perms)
+            st.retry_note = ""
+            if chat_is_live(st) { st.motion.done_ns = now_ns }
+            if !(st.phase is ChatPhase.Failed) { st.phase = ChatPhase.Complete }
+            if st.adopted_sid.len() > 0 { st.adopted_status = OcStatus.Idle }
+            st.last_activity_ns = now_ns
+            (true, false)
+        }
+        OcEvent.Graduated { .. } | OcEvent.GraduateFailed { .. } | OcEvent.PermReplied { .. }
+        | OcEvent.PermReplyFailed { .. } | OcEvent.Interrupted { .. } | OcEvent.InterruptFailed { .. }
+        | OcEvent.GenerateResult { .. } => (false, false)
+    }
+}
+
+/// Apply one typed `OcEvent`; true when state changed.
+pub fn ChatState.apply_event(mut st: ChatState, ev: OcEvent, now_ns: u64) -> bool {
+    let (changed, _) = chat_apply_event_ex(mut st, ev, now_ns)
+    changed
+}
+
+/// Apply every typed event drained this frame, relayouting once only if transcript text changed.
+pub fn ChatState.apply_batch(mut st: ChatState, events: Vec<OcEvent>, now_ns: u64) -> bool {
+    let changed: bool = false
+    let relayout: bool = false
+    for ev in events {
+        let (c, r) = chat_apply_event_ex(mut st, ev, now_ns)
+        if c { changed = true }
+        if r { relayout = true }
+    }
+    if relayout { chat_relayout(mut st) }
+    changed
+}

@@ -1,0 +1,262 @@
+/// Tracking for Switchblade-owned quick OpenCode sessions.
+/// `POST /api/session` omits `id` so the server mints a standard session ID. Local
+/// `ses_switchblade_*` handles identify a pending slot until creation returns and are never sent
+/// in new `POST /api/session` requests; legacy `ses_switchblade_quick_*` IDs stay recognized for
+/// filtering and cleanup.
+namespace switchblade
+
+priv const OC_QUICK_SLOTS: u64 = 64
+
+/// Role of a Switchblade-owned quick session (controls unrestrict and single-use SSE behavior).
+@derive(Eq, Copy)
+pub enum OcQuickKind {
+    Chat,
+    AiCommand,
+    Translate,
+}
+
+/// One server-minted quick session tracked locally, paired with its pre-create handle when known.
+@derive(Eq)
+pub struct OcQuickSession {
+    pub sid: str = ""
+    pub local_sid: str = ""
+    pub kind: OcQuickKind = OcQuickKind.Chat
+}
+
+priv fn oc_quick_kind_from_handle(sid: str) -> Option<OcQuickKind> {
+    if sid.starts_with("ses_switchblade_quick_ai") { .Some(OcQuickKind.AiCommand) }
+    else if sid.starts_with("ses_switchblade_quick_tr") { .Some(OcQuickKind.Translate) }
+    else if sid.starts_with("ses_switchblade_") { .Some(OcQuickKind.Chat) }
+    else { .None }
+}
+
+priv fn oc_quick_kind_is_single_use(kind: OcQuickKind) -> bool {
+    kind is OcQuickKind.AiCommand || kind is OcQuickKind.Translate
+}
+
+/// Parse the server-minted session ID from `POST /api/session` (`{ "data": { "id": "ses_..." } }`
+/// or a bare `{ "id": "ses_..." }` object).
+priv fn oc_parse_created_session_id(raw: str) -> Option<str> {
+    if raw.len() == 0 { return .None }
+    let root = json_parse(raw) ?? return .None
+    if !(root is std.json.Value.Object { .. }) { return .None }
+    let obj = match json_get(root, "data") {
+        .Some(d) => if d is std.json.Value.Object { .. } { d } else { root }
+        .None => root
+    }
+    let sid = std.text.trim(json_str(obj, "id"))
+    if oc_sid_is_valid(sid) { .Some(sid) } else { .None }
+}
+
+/// Resolve a local pre-create handle to its server-minted session ID when already bound.
+priv fn occ_resolve_sid(s: OcNetState, sid: str) -> str {
+    if sid.len() == 0 { return "" }
+    for i in 0..s.quick_sessions.len() {
+        let q = s.quick_sessions[i]
+        if q.local_sid == sid && q.sid.len() > 0 { return q.sid.clone() }
+    }
+    sid.clone()
+}
+
+priv fn occ_has_quick_session(s: OcNetState, sid: str) -> bool {
+    if sid.len() == 0 { return false }
+    for i in 0..s.quick_sessions.len() {
+        if s.quick_sessions[i].sid == sid { return true }
+    }
+    false
+}
+
+priv fn occ_quick_kind_for(s: OcNetState, sid: str) -> Option<OcQuickKind> {
+    if oc_quick_kind_from_handle(sid) is .Some(k) { return .Some(k) }
+    for i in 0..s.quick_sessions.len() {
+        if s.quick_sessions[i].sid == sid { return .Some(s.quick_sessions[i].kind) }
+    }
+    .None
+}
+
+priv fn occ_is_single_use(s: OcNetState, sid: str) -> bool {
+    if occ_quick_kind_for(s, sid) is .Some(k) { oc_quick_kind_is_single_use(k) } else { false }
+}
+
+priv fn occ_is_ungraduated_quick(s: OcNetState, sid: str) -> bool {
+    (occ_quick_kind_for(s, sid) is .Some) && !occ_has_str(s.graduated_sids, sid)
+}
+
+/// True when `sid` (already passed through `occ_resolve_sid`) is a local pending handle that has
+/// never been created on the server.
+priv fn occ_is_uncreated_local(s: OcNetState, sid: str) -> bool {
+    sid.starts_with("ses_switchblade_") && !occ_has_str(s.created_sids, sid) && !occ_has_str(s.graduated_sids, sid)
+}
+
+priv fn occ_create_inflight(s: OcNetState, sid: str) -> bool {
+    if sid.len() == 0 { return false }
+    for i in 0..s.inflight.len() {
+        if s.inflight[i].kind is OcOpKind.CreateSession { ask, .. } && ask.sid == sid { return true }
+    }
+    false
+}
+
+priv fn occ_quick_sids_list(s: OcNetState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.quick_sessions.len() {
+        let sid = s.quick_sessions[i].sid.clone()
+        if sid.len() > 0 { out.push(sid) }
+    }
+    out
+}
+
+/// Un-graduated server-minted quick session IDs to persist across restarts.
+priv fn occ_persisted_quick_sids(s: OcNetState) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.quick_sessions.len() {
+        let sid = s.quick_sessions[i].sid.clone()
+        if sid.len() > 0 && !sid.starts_with("ses_switchblade_") && !occ_has_str(s.graduated_sids, sid) {
+            out.push(sid)
+        }
+    }
+    out
+}
+
+priv fn occ_sync_sse_quick(mut s: OcNetState) {
+    let quick: Vec<str> = []
+    let single: Vec<str> = []
+    for i in 0..s.quick_sessions.len() {
+        let q = s.quick_sessions[i]
+        if q.sid.len() == 0 { continue }
+        quick.push(q.sid.clone())
+        if oc_quick_kind_is_single_use(q.kind) { single.push(q.sid.clone()) }
+    }
+    s.sse_dec.quick_sids = quick
+    s.sse_dec.single_use_sids = single
+}
+
+/// Seed persisted quick session IDs loaded on boot so prior ephemeral sessions stay hidden in Root.
+priv fn oc_net_seed_quick_sids(mut s: OcNetState, loaded: (Vec<str>, bool)) {
+    let (sids, read_failed) = loaded
+    s.quick_sids_read_failed = read_failed
+    for sid in sids {
+        if !oc_sid_is_valid(sid) || sid.starts_with("ses_switchblade_") || occ_has_quick_session(s, sid) { continue }
+        s.quick_sessions.push(OcQuickSession { sid: sid.clone(), kind: OcQuickKind.Chat })
+    }
+    if s.quick_sessions.len() > OC_QUICK_SLOTS {
+        let drop = s.quick_sessions.len() - OC_QUICK_SLOTS
+        s.quick_sessions = s.quick_sessions.slice(drop, s.quick_sessions.len())
+    }
+    occ_sync_sse_quick(mut s)
+}
+
+priv fn occ_rebind_deferred(mut s: OcNetState, prev_sid: str, server_sid: str) {
+    if prev_sid == server_sid || s.deferred.len() == 0 { return () }
+    for i in 0..s.deferred.len() {
+        let next = match s.deferred[i] {
+            OcDeferredOp.Delete { sid } => if sid == prev_sid { OcDeferredOp.Delete { sid: server_sid.clone() } } else { s.deferred[i].clone() }
+            OcDeferredOp.Unrestrict { sid } => if sid == prev_sid { OcDeferredOp.Unrestrict { sid: server_sid.clone() } } else { s.deferred[i].clone() }
+            OcDeferredOp.Graduate { sid, title, dir } => if sid == prev_sid { OcDeferredOp.Graduate { sid: server_sid.clone(), title: title.clone(), dir: dir.clone() } } else { s.deferred[i].clone() }
+        }
+        s.deferred[i] = next
+    }
+}
+
+/// Bind `prev_sid` (a local pending handle, or a stale server ID on 404 recreate) to `server_sid`.
+priv fn occ_bind_quick_session(mut s: OcNetState, prev_sid: str, server_sid: str, kind: OcQuickKind) {
+    let orig_local = if prev_sid.starts_with("ses_switchblade_") {
+        prev_sid.clone()
+    } else {
+        let found = ""
+        for i in 0..s.quick_sessions.len() {
+            if s.quick_sessions[i].sid == prev_sid {
+                found = s.quick_sessions[i].local_sid.clone()
+                break ()
+            }
+        }
+        found
+    }
+    s.quick_sessions.retain(|q: OcQuickSession| -> bool {
+        q.sid != server_sid && q.sid != prev_sid && !(orig_local.len() > 0 && q.local_sid == orig_local)
+    })
+    if s.quick_sessions.len() >= OC_QUICK_SLOTS { let _ = (try s.quick_sessions.remove(0)).ok() }
+    s.quick_sessions.push(OcQuickSession { sid: server_sid.clone(), local_sid: orig_local, kind })
+    occ_sync_sse_quick(mut s)
+    if prev_sid != server_sid { occ_drop_str(mut s.created_sids, prev_sid) }
+    if !occ_has_str(s.created_sids, server_sid) { s.created_sids.push(server_sid.clone()) }
+    if prev_sid != server_sid && occ_has_str(s.graduated_sids, prev_sid) {
+        occ_drop_str(mut s.graduated_sids, prev_sid)
+        oc_sse_unmark_graduated(mut s.sse_dec, prev_sid)
+        occ_sync_graduated(mut s, server_sid)
+    }
+    if s.sse_dec.active_sid == prev_sid { s.sse_dec.active_sid = server_sid.clone() }
+    occ_rebind_deferred(mut s, prev_sid, server_sid)
+    if s.waiting_ask is .Some(wa) && wa.sid == prev_sid {
+        s.waiting_ask = .Some(OcAskSpec { sid: server_sid.clone(), needs_create: false, can_retry_404: true, ..wa.clone() })
+    }
+    s.quick_sids_dirty = true
+}
+
+/// Drop deferred ops targeting a session whose `CreateSession` failed (rolling back any pending graduation).
+priv fn occ_fail_deferred_create(mut s: OcNetState, target: str, mut out: Vec<OcEffect>) {
+    if s.deferred.len() == 0 || occ_session_busy(s, target) { return () }
+    let prev = std.mem.take(mut s.deferred)
+    for i in 0..prev.len() {
+        if occ_deferred_sid(prev[i]) != target {
+            s.deferred.push(prev[i].clone())
+        } else if prev[i] is OcDeferredOp.Graduate { sid, .. } {
+            occ_drop_str(mut s.graduated_sids, sid)
+            oc_sse_unmark_graduated(mut s.sse_dec, sid)
+            occ_emit(mut s, mut out, 0, OcEvent.GraduateFailed { sid: sid.clone(), msg: "Session create failed" })
+        }
+    }
+}
+
+priv fn occ_forget_quick_session(mut s: OcNetState, sid: str) {
+    let before = s.quick_sessions.len()
+    s.quick_sessions.retain(|q: OcQuickSession| -> bool { q.sid != sid })
+    if s.quick_sessions.len() != before {
+        occ_sync_sse_quick(mut s)
+        s.quick_sids_dirty = true
+    }
+}
+
+priv fn occ_handle_create_session(
+    mut s: OcNetState,
+    ask: OcAskSpec,
+    is_retry_404: bool,
+    ok: bool,
+    st: u64,
+    ev: HttpEvent,
+    disp: str,
+    env: OcEnv,
+    now_ns: u64,
+    mut out: Vec<OcEffect>,
+) {
+    let truncated = (ev.rflags & HTTP_RFLAG_TRUNCATED) != 0
+    let parsed: Option<str> = if ok && !truncated { oc_parse_created_session_id(occ_body_str(ev)) } else { .None }
+    if parsed is .Some(server_sid) {
+        let prev_sid = ask.sid.clone()
+        let kind = occ_quick_kind_for(s, prev_sid) ?? OcQuickKind.Chat
+        occ_bind_quick_session(mut s, prev_sid, server_sid, kind)
+        let local_sid = if prev_sid != server_sid { prev_sid } else { "" }
+        occ_emit(mut s, mut out, 0, OcEvent.SessionLifecycle { sid: server_sid.clone(), created: true, local_sid })
+        let next = OcAskSpec { sid: server_sid.clone(), needs_create: false, can_retry_404: false, ..ask.clone() }
+        if occ_ask_current(s, next) {
+            if !is_retry_404 && !s.sse_connected {
+                s.waiting_ask = .Some(next)
+                occ_arm_wait(mut s, now_ns)
+            } else if s.sse_connected {
+                occ_send_prompt(mut s, next, env, mut out)
+            } else if occ_end_if_active(mut s, server_sid, ask.turn) {
+                occ_err(mut s, mut out, ask.turn, 0, oc_conn_error_msg(s.status.conn, "OpenCode event stream unavailable"))
+            }
+        } else {
+            occ_try_resume_waiting(mut s, env, now_ns, mut out)
+        }
+        occ_flush_deferred(mut s, server_sid, env, mut out)
+    } else {
+        if occ_end_if_active(mut s, ask.sid, ask.turn) {
+            if st == 401 { occ_set_conn(mut s, env, OcConnState.AuthRequired, mut out) }
+            let msg = if ok { "OpenCode returned an invalid session response" } else { occ_err_msg(ev, disp, "Session create failed") }
+            occ_err(mut s, mut out, ask.turn, st, msg)
+        }
+        occ_try_resume_waiting(mut s, env, now_ns, mut out)
+        occ_fail_deferred_create(mut s, ask.sid, mut out)
+    }
+}

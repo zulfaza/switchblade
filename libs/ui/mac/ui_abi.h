@@ -20,6 +20,11 @@ extern "C" {
 #define UI_MOD_REPEAT        16u
 #endif
 
+// HostEvent.mods bit set on secondary (right-button) EV_DOWN (matches Linux and Windows).
+#ifndef UI_MOD_RIGHT_BUTTON
+#define UI_MOD_RIGHT_BUTTON  32u
+#endif
+
 // TextRun.align backdrop polarity bits (bits 4..5; 0 = auto).
 #ifndef UI_RUN_ON_LIGHT
 #define UI_RUN_ON_LIGHT      0x10u
@@ -42,6 +47,12 @@ void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 // `paths_nl` holds newline-separated UTF-8 POSIX paths (no trailing NUL guaranteed).
 typedef void (*UiFileDropFn)(void *ctx, const char *paths_nl, uint64_t len);
 void  blood_mac_set_file_drop_handler(uint64_t host, UiFileDropFn fn, void *ctx);
+
+// Toggle edge/corner drag resizing on a borderless floating panel (main thread only).
+// Enabling saves the current frame's top-center anchor and clamps resizing to
+// [min_w_pt x min_h_pt (scaled by ui_scale), screen visibleFrame minus 32 pt].
+// Disabling clears resizability and restores (min_w_pt, min_h_pt) at the saved anchor.
+uint64_t blood_mac_set_panel_resizable(uint64_t host, uint64_t enabled, uint32_t min_w_pt, uint32_t min_h_pt);
 
 // Custom per-material Metal fragment pipeline slots (1..UI_MAX_MATERIALS), selected when
 // QuadInst.kind == UI_QUAD_MATERIAL_BASE + slot (reusing quad_vs and quad_fs's dual-source

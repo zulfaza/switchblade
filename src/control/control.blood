@@ -2,7 +2,7 @@
 namespace switchblade
 
 @derive(std.Json) priv struct CtlReadinessWire { ready: bool, socket: str, pid: u32, mode: str, demo: bool, headless: bool, viewport: Vec<u32> }
-@derive(std.Json) priv struct CtlQuicklinkWire { keyword: str, name: str, url: str, symbol: str, app: str, takes_query: bool, builtin: bool }
+@derive(std.Json) priv struct CtlQuicklinkWire { keyword: str, name: str, url: str, symbol: str, app: str, @std.Json(omit_empty: true) label: str = "", takes_query: bool, builtin: bool }
 @derive(std.Json) priv struct CtlRowWire { kind: str, title: str, subtitle: str, url: str, copy_text: str, key: str, section: str }
 @derive(std.Json) priv struct CtlActiveTabWire { found: bool, url: str, title: str, browser: str }
 
@@ -18,9 +18,14 @@ pub fn ctl_err_json(msg: str) -> str {
     "{\"ok\":false,\"error\":${jstr(msg)}}"
 }
 
-/// True when `resp` carries a top-level `{"ok":true,...}` control envelope.
+/// True when `resp` carries a complete top-level `{"ok":true,...}` control envelope.
 priv fn ctl_response_is_ok(resp: str) -> bool {
-    std.text.starts_with(std.text.trim(resp), "{\"ok\":true")
+    let t = std.text.trim(resp)
+    if !std.text.starts_with(t, "{\"ok\":true") || !std.text.ends_with(t, "}") { return false }
+    match json_parse(t) {
+        .Some(v) => json_bool(v, "ok", false)
+        .None => false
+    }
 }
 
 /// Actual pixel dimensions `(w, h)` from a PNG's IHDR chunk, or None when not a valid PNG header.
@@ -133,7 +138,7 @@ priv fn control_parse_op(op: str) -> ControlOp {
 priv fn ctl_quicklink_wire(link: Quicklink) -> CtlQuicklinkWire {
     CtlQuicklinkWire {
         keyword: link.keyword.clone(), name: link.name.clone(), url: link.url.clone(),
-        symbol: link.symbol.clone(), app: link.app.clone(), takes_query: quicklink_takes_query(link), builtin: quicklink_is_builtin(link.keyword_lower),
+        symbol: link.symbol.clone(), app: link.app.clone(), label: link.label.clone(), takes_query: quicklink_takes_query(link), builtin: quicklink_is_builtin(link.keyword_lower),
     }
 }
 
@@ -238,16 +243,17 @@ priv fn ctl_mutate_quicklinks(
             let kw = json_str(req, "keyword")
             let orig = json_str(req, "orig_keyword")
             let prev = if std.text.trim(orig).len() > 0 { ctl_find_quicklink(links, orig) } else { Option<Quicklink>.None }
-            let (nm_in, sym_in, app_in) = match prev {
+            let (nm_in, sym_in, app_in, lbl_in) = match prev {
                 .Some(old) => (
                     ctl_opt_str(req, "name", old.name),
                     ctl_opt_str(req, "symbol", old.symbol),
                     ctl_opt_str(req, "app", old.app),
+                    ctl_opt_str(req, "label", old.label),
                 )
-                .None => (json_str(req, "name"), json_str(req, "symbol"), json_str(req, "app"))
+                .None => (json_str(req, "name"), json_str(req, "symbol"), json_str(req, "app"), json_str(req, "label"))
             }
             let nm = if std.text.trim(nm_in).len() > 0 { nm_in } else { kw.clone() }
-            let (nx, err) = quicklinks_upsert(links, orig, QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: json_str(req, "url"), symbol: sym_in, app: app_in })
+            let (nx, err) = quicklinks_upsert(links, orig, QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: json_str(req, "url"), symbol: sym_in, app: app_in, label: lbl_in })
             if err.len() > 0 { return CtlQuicklinkMutation { reply: ctl_err_json(err) } }
             if prev is .Some { renamed = quicklink_rename_pair(orig, kw) }
             let rep = ctl_ok_saved_quicklink(nx, kw)
@@ -407,19 +413,18 @@ priv fn ctl_dispatch_live(
         ControlOp.Screenshot => {
             let path = json_trimmed(req, "path")
             if path.len() == 0 { return ctl_err_json("path is required") }
-            let private_mode = st.mode is ViewMode.Clipboard || st.mode is ViewMode.Notes || st.mode is ViewMode.Contacts || st.mode is ViewMode.Translate || st.mode is ViewMode.Scratchpad || st.mode is ViewMode.Snippets || st.mode is ViewMode.Chat || st.mode is ViewMode.Schedule || st.mode is ViewMode.Storage
-                || (st.mode is ViewMode.Plugin && st.live.plugin.shows_private())
-            if st.redacts_private() && (private_mode || root_has_contact(st) || root_has_note(st) || root_has_private_place(st) || root_has_clipboard(st) || root_has_snippet(st) || root_has_secret(st) || st.overlay.paste_deck.open || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
+            let redact = st.redacts_private()
+            if redact && (ui_mode_redacts(st) || root_has_private_row(st) || st.overlay.paste_deck.open || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
                 return ctl_err_json(PRIVACY_GATE)
             }
             let hides_clip = ctl_screen_hides_clip(st)
             if hides_clip && !ctl_clip_only_in_widget(st) { return ctl_err_json(CTL_CLIP_GATE) }
-            let masked_root_clip = (st.redacts_private() || hides_clip) && (st.mode is ViewMode.Root || st.mode is ViewMode.Widgets)
+            let masked_root_clip = (redact || hides_clip) && (st.mode is ViewMode.Root || st.mode is ViewMode.Widgets)
             let saved_widgets: Vec<ActiveWidget> = if masked_root_clip { st.live.root_widgets.clone() } else { [] }
             if masked_root_clip {
                 for wi in 0..st.live.root_widgets.len() {
                     let wk = st.live.root_widgets[wi].kind
-                    if ActiveWidget.shows_private(st.live.root_widgets[wi]) && (st.redacts_private() || wk is WidgetKind.Clipboard) {
+                    if ActiveWidget.shows_private(st.live.root_widgets[wi]) && (redact || wk is WidgetKind.Clipboard) {
                         st.live.root_widgets[wi].title = REDACTED_CLIP
                         st.live.root_widgets[wi].detail = REDACTED_CLIP
                         st.live.root_widgets[wi].trail = ""
@@ -428,11 +433,14 @@ priv fn ctl_dispatch_live(
                     }
                 }
             }
+            let saved_toast = if redact && st.overlay.toast.len() > 0 { st.overlay.toast.clone() } else { "" }
+            if saved_toast.len() > 0 { st.overlay.toast = REDACTED_CLIP }
             host_weather_sync(host, mut st, now_ns)
             app_encode_frame(mut st, mut vs, now_ns)
             let snap = build_ui_snapshot(st, vs)
             let ok = host_render_screenshot(host, mut vs.buffers, mut vs.icons, mut vs.text, path)
             if masked_root_clip { st.live.root_widgets = saved_widgets }
+            if saved_toast.len() > 0 { st.overlay.toast = saved_toast }
             st.dirty = true
             if !ok {
                 ctl_err_json("failed to save screenshot: $path")
@@ -528,8 +536,14 @@ priv fn ctl_dispatch_live(
         ControlOp.SnippetsAdd | ControlOp.SnippetsSet | ControlOp.SnippetsRemove => {
             let m = ctl_mutate_snippets(st.catalog.snippets.clone(), CtlSnippetEdit { op: parsed_op, req: req.clone(), home: st.home.clone(), persist: st.is_live(), usage: st.catalog.snippet_usage.clone(), redact: st.redacts_private() })
             if m.ok {
+                let before_hk = active_snippet_hotkeys(st)
                 st.catalog.snippets = m.next
-                if m.removed is .Some(key) && SnippetUsage.forget(mut st.catalog.snippet_usage, key) { app_save_snippet_usage(st) }
+                if m.removed is .Some(key) {
+                    if SnippetUsage.forget(mut st.catalog.snippet_usage, key) { app_save_snippet_usage(st) }
+                    app_remove_snippet_bindings(mut st, host, key)
+                } else if !st.overlay.actions.recording() && before_hk != active_snippet_hotkeys(st) {
+                    let _ = app_sync_custom_hotkeys(st, host)
+                }
                 app_refresh_catalog_targets(mut st, host, now_ns)
                 app_sync_snippet_expander(st, host)
                 if st.mode is ViewMode.Snippets { app_refilter_snippets(mut st, m.select_id) }
@@ -598,6 +612,8 @@ priv fn ctl_offline_search_rows(home: str, req: std.json.Value, platform: Platfo
         now_s,
         tz_offset_s,
         dt_target_tz_offset_s: dt_query_target_offset_s(q, now_s, tz_offset_s),
+        timer_target_tz_offset_s: timer_query_target_offset_s(q, now_s, tz_offset_s),
+        cal_end_dst_shift_min: if platform is Platform.MacOS { calendar_query_end_dst_shift_min(q, now_s, tz_offset_s) } else { 0 },
         locale,
         platform,
         limit: ctl_search_limit(req),

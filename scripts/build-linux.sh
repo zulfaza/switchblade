@@ -59,7 +59,7 @@ if [ ! -f "$WGPU_PREFIX/lib/libwgpu_native.a" ]; then
 fi
 ln -sfn "$(realpath "$WGPU_PREFIX/lib/libwgpu_native.a")" "$host_libs/libwgpu_native.a"
 
-DB="$ROOT/.blood/store"
+DB="${BLOOD_DB:-$ROOT/.blood/store}"
 
 # GitHub Actions exports CI=true; gate CI packages on the full suite after libgui2linux.a is built.
 if [ -z "${SWITCHBLADE_RUN_TESTS:-}" ]; then
@@ -80,8 +80,9 @@ if [ "$SWITCHBLADE_RUN_TESTS" = "1" ]; then
   while IFS= read -r f; do
     TESTS+=("$f")
   done < <(find src -name '*_tests.blood' -type f | sort)
-  TESTS+=(libs/ui{,_*}/*_tests.blood)
+  TESTS+=(libs/ui{,_*}/*_tests.blood libs/plugin{,-*}/*_tests.blood)
   "$BLOOD" --db "$DB" test "${TESTS[@]}"
+  "$ROOT/scripts/test-linux-host.sh"
 fi
 
 mkdir -p "$(dirname "$OUT")"

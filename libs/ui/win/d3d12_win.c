@@ -1,6 +1,7 @@
 // Owned D3D12 renderer for ui on Windows (libs/ui/win/d3d12_win.c):
-// - 1 shared ID3D12Device across windows, preferring the hardware adapter whose IDXGIOutput drives
-//   the primary monitor, then IDXGIFactory6::EnumAdapterByGpuPreference
+// - 1 shared ID3D12Device across windows, preferring the hardware adapter driving the primary
+//   monitor (matched by QueryDisplayConfig adapter LUID, with IDXGIOutput fallback only when CCD
+//   is unavailable), then IDXGIFactory6::EnumAdapterByGpuPreference
 //   (DXGI_GPU_PREFERENCE_MINIMUM_POWER) + IDXGIAdapter1::GetDesc1 before D3D12CreateDevice
 //   (zero Optimus dGPU wakes when the panel is wired to the iGPU), with EnumWarpAdapter fallback.
 // - Tightly bounded descriptor heaps: 1306-slot shader-visible SRV heap, 8-slot RTV heap,
@@ -13,6 +14,12 @@
 // - Odd-width BGRA readback respecting D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256), live windowed
 //   readback/screenshot (direct from DComp scene target or transient replay on HWND), linear-space
 //   unpremultiplied PNG export, and DXGI_ERROR_DEVICE_REMOVED recovery.
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -618,7 +625,94 @@ static bool dxgi_select_get_info(void *raw, uint32_t idx, UiAdapterInfo *out) {
     out->device_id = c->descs[idx].DeviceId;
     out->flags = c->descs[idx].Flags;
     out->desc_ok = c->desc_ok[idx];
+    out->luid = (UiAdapterLuid){
+        .low = (uint32_t)c->descs[idx].AdapterLuid.LowPart,
+        .high = (int32_t)c->descs[idx].AdapterLuid.HighPart,
+    };
     return true;
+}
+
+// Query the kernel adapter LUID(s) driving `primary_mon` via CCD (QueryDisplayConfig).
+// Unlike IDXGIAdapter1::EnumOutputs, CCD is not rewritten by driver application profiles
+// (such as NVIDIA's built-in game profile for switchblade.exe, which reports outputs on the
+// dGPU on hybrid laptops even when the displays are wired to the iGPU). Returns true when CCD
+// succeeded (including 0 matching paths, so callers fall back to MINIMUM_POWER rather than
+// spoofed DXGI outputs), and false when CCD itself could not be queried (e.g. RDP or non-WDDM).
+static bool query_primary_display_luids(
+    HMONITOR primary_mon,
+    UiAdapterLuid *out_luids,
+    uint32_t cap,
+    uint32_t *out_count
+) {
+    if (out_count) *out_count = 0u;
+    if (!primary_mon || !out_luids || !out_count || cap == 0u) return false;
+
+    MONITORINFOEXW mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = (DWORD)sizeof(mi);
+    if (!GetMonitorInfoW(primary_mon, (MONITORINFO *)&mi)) return false;
+    mi.szDevice[CCHDEVICENAME - 1] = L'\0';
+    if (mi.szDevice[0] == L'\0') return false;
+
+    DISPLAYCONFIG_PATH_INFO *paths = NULL;
+    DISPLAYCONFIG_MODE_INFO *modes = NULL;
+    UINT32 path_count = 0u;
+    UINT32 mode_count = 0u;
+    LONG rc = ERROR_INSUFFICIENT_BUFFER;
+    for (uint32_t attempt = 0u; attempt < 4u && rc == ERROR_INSUFFICIENT_BUFFER; attempt++) {
+        free(paths);
+        free(modes);
+        paths = NULL;
+        modes = NULL;
+        path_count = 0u;
+        mode_count = 0u;
+        rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count);
+        if (rc != ERROR_SUCCESS) return false;
+        if (path_count == 0u) return true;
+        if (path_count > 4096u || mode_count > 8192u) return false;
+        paths = (DISPLAYCONFIG_PATH_INFO *)calloc((size_t)path_count, sizeof(*paths));
+        // QueryDisplayConfig requires a non-NULL modeInfoArray even when mode_count is 0.
+        size_t mode_alloc = mode_count > 0u ? (size_t)mode_count : 1u;
+        modes = (DISPLAYCONFIG_MODE_INFO *)calloc(mode_alloc, sizeof(*modes));
+        if (!paths || !modes) {
+            free(paths);
+            free(modes);
+            return false;
+        }
+        rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL);
+    }
+    if (rc != ERROR_SUCCESS) {
+        free(paths);
+        free(modes);
+        return false;
+    }
+
+    bool any_info_failed = false;
+    for (UINT32 i = 0u; i < path_count; i++) {
+        if ((paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE) == 0u) continue;
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src;
+        memset(&src, 0, sizeof(src));
+        src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src.header.size = (UINT32)sizeof(src);
+        src.header.adapterId = paths[i].sourceInfo.adapterId;
+        src.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS) {
+            any_info_failed = true;
+            continue;
+        }
+        src.viewGdiDeviceName[CCHDEVICENAME - 1] = L'\0';
+        if (CompareStringOrdinal(src.viewGdiDeviceName, -1, mi.szDevice, -1, TRUE) == CSTR_EQUAL) {
+            UiAdapterLuid luid = {
+                .low = (uint32_t)paths[i].sourceInfo.adapterId.LowPart,
+                .high = (int32_t)paths[i].sourceInfo.adapterId.HighPart,
+            };
+            (void)ui_win_luid_list_add(out_luids, out_count, cap, luid);
+        }
+    }
+
+    free(paths);
+    free(modes);
+    return (*out_count > 0u) || !any_info_failed;
 }
 
 static bool dxgi_select_drives_primary(void *raw, uint32_t idx) {
@@ -685,6 +779,7 @@ static void log_chosen_adapter(
     const DXGI_ADAPTER_DESC1 *desc,
     bool desc_ok,
     UiAdapterPickReason reason,
+    UiPrimaryDisplaySource primary_src,
     bool is_warp,
     uint64_t generation
 ) {
@@ -708,9 +803,10 @@ static void log_chosen_adapter(
     snprintf(
         line, sizeof(line),
         "ui d3d12: adapter=\"%s\" vendor=0x%04x device=0x%04x luid=%08lx:%08lx "
-        "reason=%s primary=%d warp=%d gen=%llu\n",
+        "reason=%s primary=%d primary_src=%s warp=%d gen=%llu\n",
         name, vendor, device, luid_hi, luid_lo,
-        ui_win_adapter_reason_name(reason), primary, is_warp ? 1 : 0,
+        ui_win_adapter_reason_name(reason), primary,
+        ui_win_primary_source_name(primary_src), is_warp ? 1 : 0,
         (unsigned long long)generation
     );
     fputs(line, stderr);
@@ -758,12 +854,26 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         .factory = s->factory,
         .primary_mon = prefer_warp ? NULL : MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY),
     };
+    UiAdapterLuid primary_luids[UI_WIN_PRIMARY_LUID_MAX];
+    memset(primary_luids, 0, sizeof(primary_luids));
+    uint32_t primary_luid_count = 0u;
+    bool primary_luids_valid = false;
+    UiPrimaryDisplaySource primary_src = UI_PRIMARY_SOURCE_NONE;
+    if (sel.primary_mon) {
+        primary_luids_valid = query_primary_display_luids(
+            sel.primary_mon, primary_luids, UI_WIN_PRIMARY_LUID_MAX, &primary_luid_count
+        );
+        primary_src = primary_luids_valid ? UI_PRIMARY_SOURCE_CCD : UI_PRIMARY_SOURCE_DXGI;
+    }
     UiAdapterOps ops = {
         .ctx = &sel,
         .get_info = dxgi_select_get_info,
         .drives_primary = dxgi_select_drives_primary,
         .try_create = dxgi_select_try_create,
         .try_create_warp = dxgi_select_try_warp,
+        .primary_luids = primary_luids,
+        .primary_luid_count = primary_luid_count,
+        .primary_luids_valid = primary_luids_valid,
     };
     UiAdapterPickReason reason = ui_win_select_adapter(&ops, prefer_warp, sel.primary_mon != NULL, NULL);
     for (uint32_t i = 0u; i < sel.cached; i++) {
@@ -775,7 +885,7 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         return NULL;
     }
     s->is_warp = (reason == UI_ADAPTER_PICK_WARP || reason == UI_ADAPTER_PICK_WARP_FORCED);
-    log_chosen_adapter(&sel.chosen_desc, sel.chosen_desc_ok, reason, s->is_warp, generation);
+    log_chosen_adapter(&sel.chosen_desc, sel.chosen_desc_ok, reason, primary_src, s->is_warp, generation);
 
     D3D12_COMMAND_QUEUE_DESC qd = {
         .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,

@@ -20,6 +20,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "switchblade_abi.h"
+#include "clip_blob_mem.h"
 
 // ============================================================================
 // Limits (mirroring os_linux_clip.c / desktop_clip_mac.m)
@@ -1088,9 +1089,11 @@ static bool clip_wic_frame_open(ClipWic *wic, const uint8_t *data, size_t len, C
     return true;
 }
 
-static bool clip_wic_encode_png(IWICImagingFactory *factory, IWICBitmapSource *src, uint8_t **out, size_t *out_len) {
+static bool clip_wic_encode_png(IWICImagingFactory *factory, IWICBitmapSource *src, uint8_t **out, size_t *out_len,
+                                bool *out_too_large) {
     *out = NULL;
     *out_len = 0u;
+    if (out_too_large) *out_too_large = false;
     IStream *mem = NULL;
     if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &mem)) || !mem) return false;
     IWICBitmapEncoder *enc = NULL;
@@ -1123,7 +1126,11 @@ static bool clip_wic_encode_png(IWICImagingFactory *factory, IWICBitmapSource *s
         memset(&st, 0, sizeof(st));
         HGLOBAL hg = NULL;
         ok = false;
-        if (SUCCEEDED(mem->lpVtbl->Stat(mem, &st, STATFLAG_NONAME)) &&
+        bool got_stat = SUCCEEDED(mem->lpVtbl->Stat(mem, &st, STATFLAG_NONAME));
+        if (got_stat && st.cbSize.QuadPart > (ULONGLONG)CLIP_IMAGE_CAP && out_too_large) {
+            *out_too_large = true;
+        }
+        if (got_stat &&
             st.cbSize.QuadPart > 0 &&
             st.cbSize.QuadPart <= (ULONGLONG)CLIP_IMAGE_CAP &&
             SUCCEEDED(GetHGlobalFromStream(mem, &hg)) && hg) {
@@ -1222,13 +1229,26 @@ static uint8_t *clip_bgra_to_dib(const uint8_t *bgra, uint32_t w, uint32_t h, si
     return mem;
 }
 
+static bool clip_dib_dims_ok(const BITMAPINFOHEADER *bih, bool *out_too_large) {
+    if (bih->biWidth <= 0 || bih->biWidth > 16384) return false;
+    if (bih->biHeight == 0 || bih->biHeight < -16384 || bih->biHeight > 16384) return false;
+    uint64_t bw = (uint64_t)bih->biWidth;
+    uint64_t bh = (uint64_t)(bih->biHeight < 0 ? -bih->biHeight : bih->biHeight);
+    if (bw * 4u * bh > CLIP_DIB_CAP) {
+        if (out_too_large) *out_too_large = true;
+        return false;
+    }
+    return true;
+}
+
 static uint8_t *clip_bmp_from_dib(const uint8_t *dib, size_t len, size_t *out_len) {
     *out_len = 0u;
-    if (!dib || len < sizeof(BITMAPINFOHEADER)) return NULL;
+    if (!dib || len < sizeof(BITMAPINFOHEADER) || len > CLIP_DIB_CAP) return NULL;
     BITMAPINFOHEADER bih;
     memcpy(&bih, dib, sizeof(bih));
     if (bih.biSize < sizeof(BITMAPINFOHEADER) || (uint64_t)bih.biSize > (uint64_t)len) return NULL;
     if (bih.biCompression == BI_JPEG || bih.biCompression == BI_PNG) return NULL;
+    if (!clip_dib_dims_ok(&bih, NULL)) return NULL;
     uint64_t extra = 0u;
     if (bih.biSize == sizeof(BITMAPINFOHEADER) && bih.biCompression == BI_BITFIELDS) extra += 12u;
     uint32_t colors = bih.biClrUsed;
@@ -1249,9 +1269,14 @@ static uint8_t *clip_bmp_from_dib(const uint8_t *dib, size_t len, size_t *out_le
     return bmp;
 }
 
-static uint8_t *clip_png_from_dib_bytes(const uint8_t *dib, size_t len, size_t *out_len) {
+static uint8_t *clip_png_from_dib_bytes(const uint8_t *dib, size_t len, size_t *out_len, bool *out_too_large) {
     *out_len = 0u;
+    if (out_too_large) *out_too_large = false;
     if (!dib || len < sizeof(BITMAPINFOHEADER)) return NULL;
+    if (len > CLIP_DIB_CAP) {
+        if (out_too_large) *out_too_large = true;
+        return NULL;
+    }
     BITMAPINFOHEADER bih;
     memcpy(&bih, dib, sizeof(bih));
     if (bih.biSize < sizeof(BITMAPINFOHEADER) || (uint64_t)bih.biSize > (uint64_t)len) return NULL;
@@ -1259,7 +1284,10 @@ static uint8_t *clip_png_from_dib_bytes(const uint8_t *dib, size_t len, size_t *
         for (size_t i = (size_t)bih.biSize; i + sizeof(kClipPngSig) <= len; i++) {
             if (memcmp(dib + i, kClipPngSig, sizeof(kClipPngSig)) == 0) {
                 size_t n = len - i;
-                if (n > CLIP_IMAGE_CAP) return NULL;
+                if (n > CLIP_IMAGE_CAP) {
+                    if (out_too_large) *out_too_large = true;
+                    return NULL;
+                }
                 uint8_t *png = (uint8_t *)malloc(n);
                 if (!png) return NULL;
                 memcpy(png, dib + i, n);
@@ -1275,6 +1303,7 @@ static uint8_t *clip_png_from_dib_bytes(const uint8_t *dib, size_t len, size_t *
         }
         return NULL;
     }
+    if (!clip_dib_dims_ok(&bih, out_too_large)) return NULL;
     size_t bmp_len = 0u;
     uint8_t *bmp = clip_bmp_from_dib(dib, len, &bmp_len);
     if (!bmp) return NULL;
@@ -1287,7 +1316,7 @@ static uint8_t *clip_png_from_dib_bytes(const uint8_t *dib, size_t len, size_t *
     uint8_t *png = NULL;
     size_t png_len = 0u;
     if (clip_wic_frame_open(&wic, bmp, bmp_len, &fr)) {
-        if (!clip_wic_encode_png(wic.factory, (IWICBitmapSource *)fr.frame, &png, &png_len)) png = NULL;
+        if (!clip_wic_encode_png(wic.factory, (IWICBitmapSource *)fr.frame, &png, &png_len, out_too_large)) png = NULL;
         clip_wic_frame_close(&fr);
     }
     clip_wic_close(&wic);
@@ -1308,6 +1337,7 @@ typedef enum {
     CLIP_IMG_OK = 1,
     CLIP_IMG_BLOCKED = 2,
     CLIP_IMG_BUSY = 3,
+    CLIP_IMG_TOO_LARGE = 4,
 } ClipImgResult;
 
 static ClipImgResult clip_read_clipboard_png(uint8_t **out_png, size_t *out_len, uint32_t *out_w, uint32_t *out_h,
@@ -1326,13 +1356,16 @@ static ClipImgResult clip_read_clipboard_png(uint8_t **out_png, size_t *out_len,
     uint8_t *raw = NULL;
     size_t raw_len = 0u;
     bool raw_is_png = false;
+    bool too_large = false;
     UINT png_fmt = RegisterClipboardFormatW(L"PNG");
     if (png_fmt && IsClipboardFormatAvailable(png_fmt)) {
         HANDLE h = GetClipboardData(png_fmt);
         if (h) {
             SIZE_T n = GlobalSize(h);
             const void *p = GlobalLock(h);
-            if (p && n >= sizeof(kClipPngSig) && n <= CLIP_IMAGE_CAP) {
+            if (p && n > CLIP_IMAGE_CAP) {
+                too_large = true;
+            } else if (p && n >= sizeof(kClipPngSig)) {
                 raw = (uint8_t *)malloc((size_t)n);
                 if (raw) {
                     memcpy(raw, p, (size_t)n);
@@ -1343,7 +1376,7 @@ static ClipImgResult clip_read_clipboard_png(uint8_t **out_png, size_t *out_len,
             if (p) GlobalUnlock(h);
         }
     }
-    if (!raw) {
+    if (!raw && !too_large) {
         // Windows may advertise a synthesizable CF_DIBV5 that GetClipboardData still returns NULL for.
         HANDLE h = NULL;
         if (IsClipboardFormatAvailable(CF_DIBV5)) h = GetClipboardData(CF_DIBV5);
@@ -1351,7 +1384,9 @@ static ClipImgResult clip_read_clipboard_png(uint8_t **out_png, size_t *out_len,
         if (h) {
             SIZE_T n = GlobalSize(h);
             const void *p = GlobalLock(h);
-            if (p && n >= sizeof(BITMAPINFOHEADER) && n <= CLIP_DIB_CAP) {
+            if (p && n > CLIP_DIB_CAP) {
+                too_large = true;
+            } else if (p && n >= sizeof(BITMAPINFOHEADER)) {
                 raw = (uint8_t *)malloc((size_t)n);
                 if (raw) {
                     memcpy(raw, p, (size_t)n);
@@ -1362,7 +1397,7 @@ static ClipImgResult clip_read_clipboard_png(uint8_t **out_png, size_t *out_len,
         }
     }
     CloseClipboard();
-    if (!raw) return CLIP_IMG_NONE;
+    if (!raw) return too_large ? CLIP_IMG_TOO_LARGE : CLIP_IMG_NONE;
 
     uint32_t w = 0u;
     uint32_t h = 0u;
@@ -1378,10 +1413,15 @@ static ClipImgResult clip_read_clipboard_png(uint8_t **out_png, size_t *out_len,
         return CLIP_IMG_OK;
     }
     size_t png_len = 0u;
-    uint8_t *png = clip_png_from_dib_bytes(raw, raw_len, &png_len);
+    bool dib_too_large = false;
+    uint8_t *png = clip_png_from_dib_bytes(raw, raw_len, &png_len, &dib_too_large);
     free(raw);
-    if (!png) return CLIP_IMG_NONE;
-    if (png_len == 0u || png_len > CLIP_IMAGE_CAP || !clip_png_dims(png, png_len, &w, &h)) {
+    if (!png) return dib_too_large ? CLIP_IMG_TOO_LARGE : CLIP_IMG_NONE;
+    if (png_len > CLIP_IMAGE_CAP) {
+        free(png);
+        return CLIP_IMG_TOO_LARGE;
+    }
+    if (png_len == 0u || !clip_png_dims(png, png_len, &w, &h)) {
         free(png);
         return CLIP_IMG_NONE;
     }
@@ -1465,10 +1505,19 @@ static bool clip_decode_image(const uint8_t *data, size_t len, ClipDecoded *out)
             }
         }
         if (!out->png) {
-            if (!clip_wic_encode_png(wic.factory, (IWICBitmapSource *)fr.frame, &out->png, &out->png_len)) out->png = NULL;
+            if (!clip_wic_encode_png(wic.factory, (IWICBitmapSource *)fr.frame, &out->png, &out->png_len, NULL)) out->png = NULL;
         }
         if (out->png) {
-            if (clip_wic_to_bgra(wic.factory, (IWICBitmapSource *)fr.frame, &out->bgra, &out->w, &out->h)) ok = true;
+            uint64_t dib_total = (uint64_t)sizeof(BITMAPV4HEADER) + (uint64_t)w * 4u * (uint64_t)h;
+            if (dib_total > CLIP_DIB_CAP) {
+                // Keep the 96 MiB uncompressed CF_DIB cap while still allowing PNG-only copy-back
+                // for recorded large or tall images (such as scrolling screenshots).
+                out->w = (uint32_t)w;
+                out->h = (uint32_t)h;
+                ok = true;
+            } else if (clip_wic_to_bgra(wic.factory, (IWICBitmapSource *)fr.frame, &out->bgra, &out->w, &out->h)) {
+                ok = true;
+            }
         }
     }
     if (!ok) clip_decoded_free(out);
@@ -1513,6 +1562,14 @@ uint64_t switchblade_mac_read_clipboard_image(uint64_t host, const uint8_t *dir,
     uint32_t pw = 0u, ph = 0u;
     bool has_text = false;
     ClipImgResult r = clip_read_clipboard_png(&png, &png_len, &pw, &ph, &has_text);
+    if (r == CLIP_IMG_TOO_LARGE) {
+        static const char kTag[] = "!too_large";
+        size_t tlen = sizeof(kTag) - 1u;
+        if (png) free(png);
+        if (out_cap <= tlen) return 0u;
+        memcpy(out_buf, kTag, tlen);
+        return (uint64_t)tlen;
+    }
     if (r != CLIP_IMG_OK || !png || png_len == 0u) {
         if (png) free(png);
         return 0u;
@@ -1616,8 +1673,10 @@ uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *dir,
         free(png);
         return 0u;
     }
-    bool wrote = switchblade_mac_write_private_file((const uint8_t *)path, (uint64_t)pwrote,
-                                                   png, (uint64_t)png_len) != 0u;
+    bool wrote = (sb_clip_blob_capture_enabled() && sb_clip_blob_is_clip_image_path(path, (size_t)pwrote))
+        ? sb_clip_blob_put(path, (size_t)pwrote, png, png_len)
+        : (switchblade_mac_write_private_file((const uint8_t *)path, (uint64_t)pwrote,
+                                              png, (uint64_t)png_len) != 0u);
     uint64_t result = 0u;
     if (wrote) {
         int out_wrote = snprintf((char *)out_buf, (size_t)out_cap, "%s\t%u\t%u\t%zu", path, pw, ph, png_len);
@@ -1633,12 +1692,15 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *p, 
     if (!p || pl == 0u || pl >= CLIP_PATH_CAP) return 0u;
     char path[CLIP_PATH_CAP];
     if (!clip_slice_to_cstr(path, sizeof(path), p, pl)) return 0u;
-    wchar_t *wpath = clip_wide_from_utf8((const uint8_t *)path, strlen(path));
-    if (!wpath) return 0u;
     size_t file_len = 0u;
-    uint8_t *file = clip_read_file_bytes(wpath, CLIP_IMAGE_CAP, &file_len);
-    free(wpath);
-    if (!file) return 0u;
+    uint8_t *file = sb_clip_blob_copy(path, strlen(path), &file_len);
+    if (!file) {
+        wchar_t *wpath = clip_wide_from_utf8((const uint8_t *)path, strlen(path));
+        if (!wpath) return 0u;
+        file = clip_read_file_bytes(wpath, CLIP_IMAGE_CAP, &file_len);
+        free(wpath);
+        if (!file) return 0u;
+    }
 
     ClipDecoded img;
     bool decoded = clip_decode_image(file, file_len, &img);
@@ -1646,12 +1708,12 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *p, 
     if (!decoded) return 0u;
 
     size_t dib_len = 0u;
-    uint8_t *dib = clip_bgra_to_dib(img.bgra, img.w, img.h, &dib_len);
+    uint8_t *dib = img.bgra ? clip_bgra_to_dib(img.bgra, img.w, img.h, &dib_len) : NULL;
     bool ok = false;
-    if (dib) {
+    if (dib || !img.bgra) {
         ok = clip_write_image_to_clipboard(clip_owner_hwnd(host), dib, dib_len, img.png, img.png_len);
-        free(dib);
     }
+    free(dib);
     if (ok) {
         uint64_t hash = clip_fnv1a_bytes(img.png, img.png_len);
         uint64_t seq = GetClipboardSequenceNumber();

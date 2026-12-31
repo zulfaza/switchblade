@@ -70,16 +70,16 @@ test "the Google reply parser joins segments, reads the detected language and re
 test "a Google reply only lands on the run it answers" {
     let tr = TranslatorState { status: TrStatus.Translating, engine: TrEngine.Google, seq: 4 }
     tr.pending = TrRequest { text: "Hello", src: TR_LANG_DETECT, dst: 2 }
-    assert !TranslatorState.apply_google(mut tr, "3\t[[[\"Hola\",\"Hello\"]],null,\"en\"]")
+    assert !TranslatorState.apply_google(mut tr, TrGoogleReply.Body { seq: 3, body: "[[[\"Hola\",\"Hello\"]],null,\"en\"]" }, 0, "⌘")
     assert tr.status == TrStatus.Translating
-    assert TranslatorState.apply_google(mut tr, "4\t[[[\"Hola\",\"Hello\"]],null,\"en\"]")
+    assert TranslatorState.apply_google(mut tr, TrGoogleReply.Body { seq: 4, body: "[[[\"Hola\",\"Hello\"]],null,\"en\"]" }, 0, "⌘")
     assert tr.status == TrStatus.Ready && tr.result == "Hola" && tr.detected == "en"
     assert tr.result_key == tr_request_key(TR_LANG_DETECT, 2, "Hello") && tr_source_label(tr) == "English (Detected)"
     let failed = TranslatorState { status: TrStatus.Translating, engine: TrEngine.Google, seq: 1 }
-    assert TranslatorState.apply_google(mut failed, "1\t")
-    assert failed.status == TrStatus.Failed && failed.error.len() > 0
+    assert TranslatorState.apply_google(mut failed, TrGoogleReply.Failed { seq: 1 }, 0, "⌘")
+    assert failed.status == TrStatus.Failed && failed.error == "Couldn't reach Google Translate" && failed.google_cooldown_until_ns == 0
     let other = TranslatorState { status: TrStatus.Translating, engine: TrEngine.OpenCode, seq: 1 }
-    assert !TranslatorState.apply_google(mut other, "1\t[[[\"x\",\"y\"]]]")
+    assert !TranslatorState.apply_google(mut other, TrGoogleReply.Body { seq: 1, body: "[[[\"x\",\"y\"]]]" }, 0, "⌘")
 }
 
 test "swapping moves the translation to the source and the detected language to the target" {
@@ -290,7 +290,7 @@ test "Translate edits the selection in place, pastes multiple lines and never of
             st.live.translator.engine = TrEngine.Google
             st.live.translator.seq = 7
             app_handle_text(mut st, mut vs, host, 'C', 1500)
-            assert !TranslatorState.apply_google(mut st.live.translator, "7\t[[[\"Viejo\",\"Old\"]]]")
+            assert !TranslatorState.apply_google(mut st.live.translator, TrGoogleReply.Body { seq: 7, body: "[[[\"Viejo\",\"Old\"]]]" }, 0, "⌘")
             assert st.live.translator.status == TrStatus.Idle && st.live.translator.result == ""
         }
     }
@@ -440,7 +440,7 @@ test "Translate Return skips the pause, never restarts an active request and cop
             assert st.live.translator.due_ns > 0
             app_exec_translator_action(mut st, host, RowActionKind.TranslateSetTarget, 3, due)
             assert st.live.translator.due_ns == 0 && st.live.translator.seq == 2 && st.live.translator.result == "[French] A B"
-            assert !TranslatorState.apply_google(mut st.live.translator, "1\t[[[\"old\"]]]")
+            assert !TranslatorState.apply_google(mut st.live.translator, TrGoogleReply.Body { seq: 1, body: "[[[\"old\"]]]" }, 0, "⌘")
             app_handle_text(mut st, mut vs, host, 'C', due)
             app_tr_swap(mut st, host, due)
             assert st.live.translator.due_ns == 0 && st.live.translator.seq == 3 && st.live.translator.result == "[English] A BC"
@@ -474,7 +474,7 @@ test "Translate drops late AI and Google answers and leaves a failed automatic r
             app_ai_apply_wire(mut st, host, [OcEvent.Error { code: 503, msg: "" }], 900_000_000)
             assert st.live.translator.status == TrStatus.Failed && !app_ai_owns_wire(st)
             assert st.live.translator.error == "Translation unavailable. Press Return to retry."
-            assert !TranslatorState.apply_google(mut st.live.translator, "1\t[[[\"late\"]]]")
+            assert !TranslatorState.apply_google(mut st.live.translator, TrGoogleReply.Body { seq: 1, body: "[[[\"late\"]]]" }, 0, "⌘")
             app_tr_sync(mut st, host, 990_000_000)
             app_tr_tick(mut st, host, 2_000_000_000)
             assert st.live.translator.seq == 2 && st.live.translator.due_ns == 0
@@ -733,5 +733,45 @@ test "Translate preserves two separate Markdown code blocks around prose" {
             let outer = "````"
             assert tr_clean_answer("${outer}md\n$answer\n$outer") == answer
         }
+    }
+}
+
+test "Translate moves and deletes by word on Windows Ctrl and by line on macOS Command" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let win = test_launcher(ViewMode.Root, true)
+        win.platform = Platform.Windows
+        win.visible = true
+        app_enter_mode(mut win, mut vs, host, ViewMode.Translate)
+        app_set_query_plain(mut win, "one two three")
+        app_refresh_results(mut win, mut vs, host)
+        app_handle_key(mut win, mut vs, host, KEY_LEFT, MOD_CMD, 100)
+        assert win.input.query_cursor == 8
+        app_handle_key(mut win, mut vs, host, KEY_RIGHT, MOD_CMD, 110)
+        assert win.input.query_cursor == 13
+        app_handle_key(mut win, mut vs, host, KEY_LEFT, MOD_CMD | MOD_SHIFT, 120)
+        assert win.input.query_cursor == 8 && win.input.query_anchor == 13
+        app_set_query_plain(mut win, "first line\none two three")
+        app_refresh_results(mut win, mut vs, host)
+        app_handle_key(mut win, mut vs, host, KEY_BACKSPACE, MOD_CMD, 200)
+        assert win.query == "first line\none two "
+        app_handle_key(mut win, mut vs, host, KEY_HOME, 0, 210)
+        assert win.input.query_cursor == 11
+        app_handle_key(mut win, mut vs, host, KEY_RIGHT, MOD_CMD, 220)
+        assert win.input.query_cursor == 14
+
+        let mac = test_launcher(ViewMode.Root, true)
+        mac.platform = Platform.MacOS
+        mac.visible = true
+        app_enter_mode(mut mac, mut vs, host, ViewMode.Translate)
+        app_set_query_plain(mut mac, "first line\none two three")
+        app_refresh_results(mut mac, mut vs, host)
+        app_handle_key(mut mac, mut vs, host, KEY_LEFT, MOD_CMD, 300)
+        assert mac.input.query_cursor == 11
+        app_handle_key(mut mac, mut vs, host, KEY_RIGHT, MOD_CMD, 310)
+        assert mac.input.query_cursor == 24
+        app_handle_key(mut mac, mut vs, host, KEY_BACKSPACE, MOD_CMD, 320)
+        assert mac.query == "first line\n"
     }
 }

@@ -1,7 +1,8 @@
-// Focused Linux regression tests for 32 KiB script/extension output truncation (#868).
+// Focused Linux regression tests for 32 KiB script/extension output truncation (#868)
+// and SIGTERM-before-SIGKILL timeout handling (#1058).
 //
 // Build and run (no display or network required):
-//   clang -std=c11 -O2 -Wall -Wextra -Werror \
+//   clang -std=c11 -O2 -Wall -Wextra -Werror -DLINUX_SCRIPT_TIMEOUT_MS=1000 \
 //     -Ilibs/gui2/linux -Ilibs/ui/mac -Ilibs/switchblade_host/mac \
 //     tests/scripts_trunc_linux_test.c libs/gui2/linux/os_linux.c \
 //     libs/gui2/linux/os_linux_scripts.c -lpthread \
@@ -12,6 +13,11 @@
 #define SCRIPT_MODE_FULL_OUTPUT 2uLL
 #define SCRIPT_TRUNCATED_BIT    4096uLL
 #define SCRIPT_OUT_MAX          (32u * 1024u)
+#ifdef LINUX_SCRIPT_TIMEOUT_MS
+#define TEST_SCRIPT_TIMEOUT_MS  LINUX_SCRIPT_TIMEOUT_MS
+#else
+#define TEST_SCRIPT_TIMEOUT_MS  15000
+#endif
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;
@@ -45,7 +51,7 @@ uint64_t switchblade_mac_ax_paste_back(uint64_t host, const uint8_t *buf, uint64
 static void wait_done(int target) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 10;
+    ts.tv_sec += (TEST_SCRIPT_TIMEOUT_MS / 1000) + 10;
     pthread_mutex_lock(&g_mu);
     while (g_done < target) {
         int rc = pthread_cond_timedwait(&g_cv, &g_mu, &ts);
@@ -194,6 +200,92 @@ int main(void) {
     wait_done(prev + 1);
     got_n = read_record(&code, &mode, got, sizeof(got));
     CHECK(code == 0 && (mode & SCRIPT_TRUNCATED_BIT) != 0 && got_n < SCRIPT_OUT_MAX);
+
+    // 7. #1058: gui2_linux_run_child sends SIGTERM before SIGKILL, keeps stdout open during cleanup,
+    //    still kills scripts that ignore SIGTERM, and handles post-EOF timeouts and explicit exit 124.
+    char lock_p[512], clean_p[512], body[1024], cbuf[256];
+    snprintf(lock_p, sizeof(lock_p), "%s/backup.lock", tmp);
+    snprintf(clean_p, sizeof(clean_p), "%s/cleanup", tmp);
+    snprintf(script, sizeof(script), "%s/term_trap.sh", tmp);
+    int bn = snprintf(body, sizeof(body),
+        "#!/bin/sh\n"
+        "trap 'echo cleaning; rm -f \"%s\"; printf \"lock removed\" > \"%s\"; exit 1' TERM\n"
+        ": > \"%s\"\n"
+        "sleep 30 &\n"
+        "wait\n", lock_p, clean_p, lock_p);
+    CHECK(bn > 0 && (size_t)bn < sizeof(body));
+    write_file(script, body, (size_t)bn, 0700);
+    bool timed_out = false;
+    char *t_argv[] = { script, NULL };
+    Gui2LinuxChildOpts t_opts = {
+        .timeout_ms = 250, .term_grace_ms = 800, .out_timed_out = &timed_out,
+        .merge_stderr = true, .drain_to_eof = true,
+    };
+    (void)gui2_linux_run_child(t_argv, &t_opts, cbuf, sizeof(cbuf), &code);
+    CHECK(code == 124 && timed_out);
+    CHECK(access(lock_p, F_OK) != 0);
+    int cfd = open(clean_p, O_RDONLY);
+    CHECK(cfd >= 0);
+    ssize_t cr = read(cfd, cbuf, sizeof(cbuf) - 1u);
+    close(cfd);
+    CHECK(cr == 12 && memcmp(cbuf, "lock removed", 12u) == 0);
+
+    // Post-EOF timeout (stdout/stderr already closed) also delivers SIGTERM before SIGKILL.
+    unlink(clean_p);
+    snprintf(script, sizeof(script), "%s/term_eof.sh", tmp);
+    bn = snprintf(body, sizeof(body),
+        "#!/bin/sh\n"
+        "trap 'printf \"eof ok\" > \"%s\"; exit 1' TERM\n"
+        "exec >/dev/null 2>&1\n"
+        "sleep 30 &\n"
+        "wait\n", clean_p);
+    CHECK(bn > 0 && (size_t)bn < sizeof(body));
+    write_file(script, body, (size_t)bn, 0700);
+    timed_out = false;
+    (void)gui2_linux_run_child(t_argv, &t_opts, cbuf, sizeof(cbuf), &code);
+    CHECK(code == 124 && timed_out && access(clean_p, F_OK) == 0);
+
+    // Script ignoring SIGTERM is still killed via SIGKILL after term_grace_ms.
+    snprintf(script, sizeof(script), "%s/term_ign.sh", tmp);
+    const char *ign_body = "#!/bin/sh\ntrap '' TERM\nsleep 30\n";
+    write_file(script, ign_body, strlen(ign_body), 0700);
+    Gui2LinuxChildOpts ign_opts = {
+        .timeout_ms = 200, .term_grace_ms = 250, .out_timed_out = &timed_out,
+        .merge_stderr = true, .drain_to_eof = true,
+    };
+    uint64_t t0 = os_lin_mono_ns();
+    timed_out = false;
+    (void)gui2_linux_run_child(t_argv, &ign_opts, cbuf, sizeof(cbuf), &code);
+    uint64_t elapsed_ms = (os_lin_mono_ns() - t0) / 1000000uLL;
+    CHECK(code == 124 && timed_out && elapsed_ms >= 350uLL && elapsed_ms < 5000uLL);
+
+    // Explicit exit 124 is not reported as a timeout.
+    snprintf(script, sizeof(script), "%s/exit124.sh", tmp);
+    const char *e124_body = "#!/bin/sh\nprintf 'plain 124'\nexit 124\n";
+    write_file(script, e124_body, strlen(e124_body), 0700);
+    got_n = run_script_sync(script, &code, &mode, got, sizeof(got));
+    CHECK(code == 124 && got_n == 9u && memcmp(got, "plain 124", 9u) == 0);
+
+    // End-to-end script runner sends SIGTERM and prepends "Timed out after <N> s\n".
+    unlink(clean_p);
+    snprintf(script, sizeof(script), "%s/slow_export.sh", tmp);
+    bn = snprintf(body, sizeof(body),
+        "#!/bin/sh\n"
+        "trap 'rm -f \"%s\"; printf \"done\" > \"%s\"; exit 1' TERM\n"
+        ": > \"%s\"\n"
+        "printf 'partial\\n'\n"
+        "sleep 30 &\n"
+        "wait\n", lock_p, clean_p, lock_p);
+    CHECK(bn > 0 && (size_t)bn < sizeof(body));
+    write_file(script, body, (size_t)bn, 0700);
+    got_n = run_script_sync(script, &code, &mode, got, sizeof(got));
+    char want_prefix[64];
+    int wp_n = (TEST_SCRIPT_TIMEOUT_MS % 1000 == 0)
+        ? snprintf(want_prefix, sizeof(want_prefix), "Timed out after %d s\npartial\n", TEST_SCRIPT_TIMEOUT_MS / 1000)
+        : snprintf(want_prefix, sizeof(want_prefix), "Timed out after %.1f s\npartial\n", (double)TEST_SCRIPT_TIMEOUT_MS / 1000.0);
+    CHECK(code == 124 && wp_n > 0 && got_n == (size_t)wp_n);
+    CHECK(memcmp(got, want_prefix, (size_t)wp_n) == 0);
+    CHECK(access(lock_p, F_OK) != 0 && access(clean_p, F_OK) == 0);
 
     char *rm_argv[] = { (char *)"rm", (char *)"-rf", tmp, NULL };
     Gui2LinuxChildOpts rm_opts = { .timeout_ms = 5000 };

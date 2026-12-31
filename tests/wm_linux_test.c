@@ -6,7 +6,9 @@
 //     -o .build/wm_linux_test && .build/wm_linux_test
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
+#include "os_linux_wm_extents.h"
 #include "os_linux_wm_hypr.h"
+#include "os_linux_wm_strut.h"
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -17,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <xcb/xcb.h>
 
 // Minimal link stubs for os_linux_wm.c (non-headless so window_set_frame reaches IPC).
 bool gui2_linux_shell_is_headless(uint64_t host) { (void)host; return false; }
@@ -191,11 +194,12 @@ static void test_reply_validation_unit(void) {
 }
 
 static void test_format_unit(void) {
-    char buf[512];
+    char buf[768];
     // Worst-case 64-bit address and signed coordinate bounds fit with zero truncation.
-    assert(wm_hypr_format_cmd(buf, sizeof(buf), true, UINT64_MAX, -32767, -32767, 32767, 32767, WM_OP_SET_FRAME) == 3u);
+    assert(wm_hypr_format_cmd(buf, sizeof(buf), true, UINT64_MAX, -32767, -32767, 32767, 32767, WM_OP_SET_FRAME) == 4u);
     assert(strcmp(buf,
-                  "[[BATCH]]dispatch hl.dsp.window.float({ action = \"enable\", window = \"address:0xffffffffffffffff\" })"
+                  "[[BATCH]]dispatch hl.dsp.window.fullscreen_state({ internal = 0, client = 0, action = \"set\", window = \"address:0xffffffffffffffff\" })"
+                  ";dispatch hl.dsp.window.float({ action = \"enable\", window = \"address:0xffffffffffffffff\" })"
                   ";dispatch hl.dsp.window.resize({ x = 32767, y = 32767, relative = false, window = \"address:0xffffffffffffffff\" })"
                   ";dispatch hl.dsp.window.move({ x = -32767, y = -32767, relative = false, window = \"address:0xffffffffffffffff\" })") == 0);
 
@@ -213,13 +217,15 @@ static void test_legacy_and_lua_ipc(void) {
     const uint64_t addr = 0x55d1a2b3c4d0ULL;
     const uint64_t other_pid = (uint64_t)getpid() + 1000u;
 
-    // 1. Legacy Hyprland: SET_FRAME succeeds on 3x ok.
+    // 1. Legacy Hyprland: SET_FRAME clears fullscreen/maximized first and succeeds on 5x ok (#1319).
     fake_hypr_reset(&srv);
-    fake_hypr_queue(&srv, "ok\n\n\nok\n\n\nok");
+    fake_hypr_queue(&srv, "ok\n\n\nok\n\n\nok\n\n\nok\n\n\nok");
     assert(switchblade_mac_window_set_frame(1u, addr, other_pid, 10.4f, 20.6f, 800.0f, 600.0f, WM_OP_SET_FRAME) == 1u);
     assert(srv.req_count == 1u);
     assert(strcmp(srv.reqs[0],
-                  "[[BATCH]]dispatch setfloating address:0x55d1a2b3c4d0"
+                  "[[BATCH]]dispatch focuswindow address:0x55d1a2b3c4d0"
+                  ";dispatch fullscreenstate 0 0"
+                  ";dispatch setfloating address:0x55d1a2b3c4d0"
                   ";dispatch resizewindowpixel exact 800 600,address:0x55d1a2b3c4d0"
                   ";dispatch movewindowpixel exact 10 21,address:0x55d1a2b3c4d0") == 0);
 
@@ -238,11 +244,11 @@ static void test_legacy_and_lua_ipc(void) {
 
     // 3. Legacy error replies (first, middle, last, empty, short batch) all return 0 without Lua retry.
     const char *bad_legacy[] = {
-        "error: failed\n\n\nok\n\n\nok",
-        "ok\n\n\nInvalid dispatcher\n\n\nok",
-        "ok\n\n\nok\n\n\nWindow not found",
+        "error: failed\n\n\nok\n\n\nok\n\n\nok\n\n\nok",
+        "ok\n\n\nok\n\n\nInvalid dispatcher\n\n\nok\n\n\nok",
+        "ok\n\n\nok\n\n\nok\n\n\nok\n\n\nWindow not found",
         "unknown request",
-        "ok\n\n\nok",
+        "ok\n\n\nok\n\n\nok\n\n\nok",
         "",
     };
     for (size_t i = 0; i < sizeof(bad_legacy) / sizeof(bad_legacy[0]); i++) {
@@ -252,24 +258,29 @@ static void test_legacy_and_lua_ipc(void) {
         assert(srv.req_count == 1u);
     }
 
-    // 4. Hyprland 0.57+ Lua mode: full 3-item syntax-error batch (> 512 bytes) triggers Lua fallback and caches it.
+    // 4. Hyprland 0.57+ Lua mode: full 5-item syntax-error batch (> 1000 bytes) triggers Lua fallback and caches it.
     const char *lua_reject_batch =
+        "error: 3 [string \"return hl.dispatch(focuswindow address:0x55d1...\"]:1: ')' expected near 'address'\n\n"
+        " \xe2\x86\x92 Note: dispatch in lua is a shorthand for hl.dispatch(...), your syntax might need to be updated.\n\n\n"
+        "error: 3 [string \"return hl.dispatch(fullscreenstate 0 0)\"]:1: ')' expected near '0'\n\n"
+        " \xe2\x86\x92 Note: dispatch in lua is a shorthand for hl.dispatch(...), your syntax might need to be updated.\n\n\n"
         "error: 3 [string \"return hl.dispatch(setfloating address:0x55d1...\"]:1: ')' expected near 'address'\n\n"
         " \xe2\x86\x92 Note: dispatch in lua is a shorthand for hl.dispatch(...), your syntax might need to be updated.\n\n\n"
         "error: 3 [string \"return hl.dispatch(resizewindowpixel exact 96...\"]:1: ')' expected near 'exact'\n\n"
         " \xe2\x86\x92 Note: dispatch in lua is a shorthand for hl.dispatch(...), your syntax might need to be updated.\n\n\n"
         "error: 3 [string \"return hl.dispatch(movewindowpixel exact -10 ...\"]:1: ')' expected near 'exact'\n\n"
         " \xe2\x86\x92 Note: dispatch in lua is a shorthand for hl.dispatch(...), your syntax might need to be updated.";
-    assert(strlen(lua_reject_batch) > 512u);
+    assert(strlen(lua_reject_batch) > 1000u && strlen(lua_reject_batch) < 2048u);
 
     fake_hypr_reset(&srv);
     fake_hypr_queue(&srv, lua_reject_batch);
-    fake_hypr_queue(&srv, "ok\n\n\nok\n\n\nok");
+    fake_hypr_queue(&srv, "ok\n\n\nok\n\n\nok\n\n\nok");
     assert(switchblade_mac_window_set_frame(1u, addr, other_pid, -10.0f, 40.0f, 960.0f, 1040.0f, WM_OP_SET_FRAME) == 1u);
     assert(srv.req_count == 2u);
-    assert(strncmp(srv.reqs[0], "[[BATCH]]dispatch setfloating ", 30u) == 0);
+    assert(strncmp(srv.reqs[0], "[[BATCH]]dispatch focuswindow ", 30u) == 0);
     assert(strcmp(srv.reqs[1],
-                  "[[BATCH]]dispatch hl.dsp.window.float({ action = \"enable\", window = \"address:0x55d1a2b3c4d0\" })"
+                  "[[BATCH]]dispatch hl.dsp.window.fullscreen_state({ internal = 0, client = 0, action = \"set\", window = \"address:0x55d1a2b3c4d0\" })"
+                  ";dispatch hl.dsp.window.float({ action = \"enable\", window = \"address:0x55d1a2b3c4d0\" })"
                   ";dispatch hl.dsp.window.resize({ x = 960, y = 1040, relative = false, window = \"address:0x55d1a2b3c4d0\" })"
                   ";dispatch hl.dsp.window.move({ x = -10, y = 40, relative = false, window = \"address:0x55d1a2b3c4d0\" })") == 0);
 
@@ -304,7 +315,7 @@ static void test_legacy_and_lua_ipc(void) {
     }
 
     fake_hypr_reset(&srv);
-    fake_hypr_queue(&srv, "ok\n\n\nwarning: ?:?: Window is fullscreen\n\n\nwarning: ?:?: Window is fullscreen");
+    fake_hypr_queue(&srv, "ok\n\n\nok\n\n\nwarning: ?:?: Window is fullscreen\n\n\nwarning: ?:?: Window is fullscreen");
     assert(switchblade_mac_window_set_frame(1u, addr, other_pid, 0.0f, 0.0f, 500.0f, 500.0f, WM_OP_SET_FRAME) == 0u);
     assert(srv.req_count == 1u);
 
@@ -454,7 +465,7 @@ static void test_sway_ipc(void) {
     fake_sway_set_reply(&srv, rejected);
     assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 960.0f, 1080.0f, WM_OP_SET_FRAME) == 0u);
     assert(srv.last_type == 0u);
-    assert(strcmp(srv.last_req, "[con_id=42] floating enable, resize set width 960 px height 1080 px, move absolute position 0 px 0 px") == 0);
+    assert(strcmp(srv.last_req, "[con_id=42] fullscreen disable, floating enable, resize set width 960 px height 1080 px, move absolute position 0 px 0 px") == 0);
     assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 0.0f, 0.0f, WM_OP_ENTER_FS) == 0u);
     assert(strcmp(srv.last_req, "[con_id=42] fullscreen enable") == 0);
     assert(switchblade_mac_window_set_frame(1u, con_id, other_pid, 0.0f, 0.0f, 0.0f, 0.0f, WM_OP_EXIT_FS) == 0u);
@@ -525,11 +536,247 @@ static void test_sway_ipc(void) {
     fake_sway_stop(&srv);
 }
 
+// ---- #1052: X11 wm_x11_apply syncs with a round-trip before xcb_disconnect ----
+typedef struct {
+    int      step;
+    int      send_count;
+    int      last_send_step;
+    int      sync_req_step;
+    int      sync_rep_step;
+    int      disconnect_step;
+    int      sync_mode; // 0 = ok, 1 = NULL reply, 2 = X error
+    uint32_t managed_win;
+    bool     has_net_ext, has_gtk_ext, has_moveresize;
+    uint32_t net_ext[4], gtk_ext[4], moveresize[5];
+    uint32_t next_seq;
+    uint32_t last_atom_seq;
+    xcb_atom_t seq_atom[64];
+    xcb_atom_t seq_prop[64];
+} FakeXcb;
+
+static FakeXcb g_fxcb;
+static int g_fxcb_conn_sentinel;
+static xcb_setup_t g_fxcb_setup;
+static xcb_screen_t g_fxcb_screen = { .root = 0x100u };
+
+enum {
+    FX_ATOM_CLIENT_LIST = 10,
+    FX_ATOM_STATE = 11,
+    FX_ATOM_FS = 12,
+    FX_ATOM_MAX_V = 13,
+    FX_ATOM_MAX_H = 14,
+    FX_ATOM_EXTENTS = 15,
+    FX_ATOM_MOVERESIZE = 16,
+    FX_ATOM_GTK_EXTENTS = 17,
+};
+
+xcb_connection_t *xcb_connect(const char *displayname, int *screenp) {
+    (void)displayname;
+    if (screenp) *screenp = 0;
+    return (xcb_connection_t *)&g_fxcb_conn_sentinel;
+}
+int xcb_connection_has_error(xcb_connection_t *c) { (void)c; return 0; }
+const xcb_setup_t *xcb_get_setup(xcb_connection_t *c) { (void)c; return &g_fxcb_setup; }
+xcb_screen_iterator_t xcb_setup_roots_iterator(const xcb_setup_t *r) {
+    (void)r;
+    return (xcb_screen_iterator_t){ .data = &g_fxcb_screen, .rem = 1, .index = 0 };
+}
+void xcb_screen_next(xcb_screen_iterator_t *i) { if (i && i->rem > 0) i->rem--; }
+
+xcb_intern_atom_cookie_t xcb_intern_atom(xcb_connection_t *c, uint8_t only_if_exists,
+                                         uint16_t name_len, const char *name) {
+    (void)c; (void)only_if_exists;
+    uint32_t seq = ++g_fxcb.next_seq;
+    xcb_atom_t a = XCB_ATOM_NONE;
+    if (name_len == 16 && memcmp(name, "_NET_CLIENT_LIST", 16) == 0) a = FX_ATOM_CLIENT_LIST;
+    else if (name_len == 13 && memcmp(name, "_NET_WM_STATE", 13) == 0) a = FX_ATOM_STATE;
+    else if (name_len == 24 && memcmp(name, "_NET_WM_STATE_FULLSCREEN", 24) == 0) a = FX_ATOM_FS;
+    else if (name_len == 28 && memcmp(name, "_NET_WM_STATE_MAXIMIZED_VERT", 28) == 0) a = FX_ATOM_MAX_V;
+    else if (name_len == 28 && memcmp(name, "_NET_WM_STATE_MAXIMIZED_HORZ", 28) == 0) a = FX_ATOM_MAX_H;
+    else if (name_len == 18 && memcmp(name, "_NET_FRAME_EXTENTS", 18) == 0) a = FX_ATOM_EXTENTS;
+    else if (name_len == 18 && memcmp(name, "_GTK_FRAME_EXTENTS", 18) == 0) a = FX_ATOM_GTK_EXTENTS;
+    else if (name_len == 22 && memcmp(name, "_NET_MOVERESIZE_WINDOW", 22) == 0) a = FX_ATOM_MOVERESIZE;
+    g_fxcb.seq_atom[seq & 63u] = a;
+    return (xcb_intern_atom_cookie_t){ .sequence = seq };
+}
+xcb_intern_atom_reply_t *xcb_intern_atom_reply(xcb_connection_t *c, xcb_intern_atom_cookie_t ck,
+                                               xcb_generic_error_t **e) {
+    (void)c;
+    if (e) *e = NULL;
+    xcb_intern_atom_reply_t *r = (xcb_intern_atom_reply_t *)calloc(1, sizeof(*r));
+    assert(r != NULL);
+    r->atom = g_fxcb.seq_atom[ck.sequence & 63u];
+    return r;
+}
+xcb_get_property_cookie_t xcb_get_property(xcb_connection_t *c, uint8_t del, xcb_window_t w,
+                                           xcb_atom_t prop, xcb_atom_t type, uint32_t off, uint32_t len) {
+    (void)c; (void)del; (void)w; (void)type; (void)off; (void)len;
+    uint32_t seq = ++g_fxcb.next_seq;
+    g_fxcb.seq_prop[seq & 63u] = prop;
+    return (xcb_get_property_cookie_t){ .sequence = seq };
+}
+xcb_get_property_reply_t *xcb_get_property_reply(xcb_connection_t *c, xcb_get_property_cookie_t ck,
+                                                 xcb_generic_error_t **e) {
+    (void)c;
+    if (e) *e = NULL;
+    xcb_atom_t prop = g_fxcb.seq_prop[ck.sequence & 63u];
+    const uint32_t *vals = NULL;
+    uint32_t nvals = 0;
+    if (prop == FX_ATOM_CLIENT_LIST && g_fxcb.managed_win != 0u) { vals = &g_fxcb.managed_win; nvals = 1; }
+    else if (prop == FX_ATOM_EXTENTS && g_fxcb.has_net_ext) { vals = g_fxcb.net_ext; nvals = 4; }
+    else if (prop == FX_ATOM_GTK_EXTENTS && g_fxcb.has_gtk_ext) { vals = g_fxcb.gtk_ext; nvals = 4; }
+    if (vals) {
+        xcb_get_property_reply_t *r = (xcb_get_property_reply_t *)calloc(1, sizeof(*r) + nvals * sizeof(uint32_t));
+        assert(r != NULL);
+        r->format = 32;
+        r->value_len = nvals;
+        memcpy(r + 1, vals, nvals * sizeof(uint32_t));
+        return r;
+    }
+    return NULL;
+}
+void *xcb_get_property_value(const xcb_get_property_reply_t *r) { return (void *)(r + 1); }
+int xcb_get_property_value_length(const xcb_get_property_reply_t *r) { return (int)(r->value_len * 4u); }
+
+xcb_void_cookie_t xcb_send_event(xcb_connection_t *c, uint8_t prop, xcb_window_t dest,
+                                 uint32_t mask, const char *event) {
+    (void)c; (void)prop; (void)dest; (void)mask;
+    if (event) {
+        const xcb_client_message_event_t *ev = (const xcb_client_message_event_t *)event;
+        if (ev->type == FX_ATOM_MOVERESIZE) {
+            g_fxcb.has_moveresize = true;
+            memcpy(g_fxcb.moveresize, ev->data.data32, sizeof(g_fxcb.moveresize));
+        }
+    }
+    g_fxcb.send_count++;
+    g_fxcb.last_send_step = ++g_fxcb.step;
+    return (xcb_void_cookie_t){ .sequence = ++g_fxcb.next_seq };
+}
+int xcb_flush(xcb_connection_t *c) { (void)c; return 1; }
+xcb_get_input_focus_cookie_t xcb_get_input_focus(xcb_connection_t *c) {
+    (void)c;
+    g_fxcb.sync_req_step = ++g_fxcb.step;
+    return (xcb_get_input_focus_cookie_t){ .sequence = ++g_fxcb.next_seq };
+}
+xcb_get_input_focus_reply_t *xcb_get_input_focus_reply(xcb_connection_t *c,
+                                                       xcb_get_input_focus_cookie_t ck,
+                                                       xcb_generic_error_t **e) {
+    (void)c; (void)ck;
+    g_fxcb.sync_rep_step = ++g_fxcb.step;
+    if (g_fxcb.sync_mode == 1) { if (e) *e = NULL; return NULL; }
+    if (g_fxcb.sync_mode == 2) {
+        if (e) *e = (xcb_generic_error_t *)calloc(1, sizeof(xcb_generic_error_t));
+        return NULL;
+    }
+    if (e) *e = NULL;
+    return (xcb_get_input_focus_reply_t *)calloc(1, sizeof(xcb_get_input_focus_reply_t));
+}
+void xcb_disconnect(xcb_connection_t *c) {
+    (void)c;
+    g_fxcb.disconnect_step = ++g_fxcb.step;
+}
+
+static void test_x11_apply_syncs_before_disconnect(void) {
+    unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+    unsetenv("SWAYSOCK");
+    unsetenv("WAYLAND_DISPLAY");
+    unsetenv("XDG_SESSION_TYPE");
+    setenv("DISPLAY", ":99", 1);
+    uint64_t other_pid = (uint64_t)getpid() + 1u;
+    const uint64_t ops[] = { WM_OP_SET_FRAME, WM_OP_ENTER_FS, WM_OP_EXIT_FS };
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        memset(&g_fxcb, 0, sizeof(g_fxcb));
+        g_fxcb.managed_win = 0x200u;
+        assert(switchblade_mac_window_set_frame(1u, 0x200u, other_pid, 0.0f, 0.0f, 800.0f, 1000.0f, ops[i]) == 1u);
+        assert(g_fxcb.send_count >= 1);
+        assert(g_fxcb.last_send_step < g_fxcb.sync_req_step);
+        assert(g_fxcb.sync_req_step < g_fxcb.sync_rep_step);
+        assert(g_fxcb.sync_rep_step < g_fxcb.disconnect_step);
+    }
+    // Sync failure (NULL reply or X error) fails closed instead of reporting ok.
+    for (int mode = 1; mode <= 2; mode++) {
+        memset(&g_fxcb, 0, sizeof(g_fxcb));
+        g_fxcb.managed_win = 0x200u;
+        g_fxcb.sync_mode = mode;
+        assert(switchblade_mac_window_set_frame(1u, 0x200u, other_pid, 0.0f, 0.0f, 800.0f, 1000.0f, WM_OP_ENTER_FS) == 0u);
+        assert(g_fxcb.sync_rep_step < g_fxcb.disconnect_step);
+    }
+    // Unmanaged window is never touched.
+    memset(&g_fxcb, 0, sizeof(g_fxcb));
+    g_fxcb.managed_win = 0x200u;
+    assert(switchblade_mac_window_set_frame(1u, 0x999u, other_pid, 0.0f, 0.0f, 800.0f, 1000.0f, WM_OP_ENTER_FS) == 0u);
+    assert(g_fxcb.send_count == 0 && g_fxcb.sync_req_step == 0 && g_fxcb.disconnect_step > 0);
+    unsetenv("DISPLAY");
+}
+
+static void test_x11_per_monitor_struts(void) {
+    // #1272: 1280x720 left monitor with a 40px bottom panel beside a 1280x1024 right monitor.
+    const int32_t left[4] = { 0, 0, 1280, 720 };
+    const int32_t right[4] = { 1280, 0, 1280, 1024 };
+    const OsLinX11Strut bot_left = { .v = { 0, 0, 0, 344, 0, 0, 0, 0, 0, 0, 0, 1279 } };
+    int32_t vl[4], vr[4];
+    os_lin_x11_apply_struts(left, 2560, 1024, &bot_left, 1u, vl);
+    os_lin_x11_apply_struts(right, 2560, 1024, &bot_left, 1u, vr);
+    assert(vl[0] == 0 && vl[1] == 0 && vl[2] == 1280 && vl[3] == 680);
+    assert(vr[0] == 1280 && vr[1] == 0 && vr[2] == 1280 && vr[3] == 1024);
+
+    // Equal-height monitors with a 40px bottom panel on the left only, plus a right-edge dock on the right.
+    const int32_t eq_l[4] = { 0, 0, 1280, 1024 };
+    const OsLinX11Strut two[2] = {
+        { .v = { 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 1279 } },
+        { .v = { 0, 48, 28, 0, 0, 0, 0, 1023, 1280, 2559, 0, 0 } },
+    };
+    os_lin_x11_apply_struts(eq_l, 2560, 1024, two, 2u, vl);
+    os_lin_x11_apply_struts(right, 2560, 1024, two, 2u, vr);
+    assert(vl[0] == 0 && vl[1] == 0 && vl[2] == 1280 && vl[3] == 984);
+    assert(vr[0] == 1280 && vr[1] == 28 && vr[2] == 1232 && vr[3] == 996);
+
+    // Bottom-aligned shorter monitor with a 40px top panel (top = 304 + 40 = 344).
+    const int32_t low_l[4] = { 0, 304, 1280, 720 };
+    const OsLinX11Strut top_low = { .v = { 0, 0, 344, 0, 0, 0, 0, 0, 0, 1279, 0, 0 } };
+    os_lin_x11_apply_struts(low_l, 2560, 1024, &top_low, 1u, vl);
+    os_lin_x11_apply_struts(right, 2560, 1024, &top_low, 1u, vr);
+    assert(vl[0] == 0 && vl[1] == 344 && vl[2] == 1280 && vl[3] == 680);
+    assert(vr[0] == 1280 && vr[1] == 0 && vr[2] == 1280 && vr[3] == 1024);
+
+    // Internal left strut on the right monitor (1280 + 40) trims only the right monitor.
+    const OsLinX11Strut inner = { .v = { 1320, 0, 0, 0, 0, 1023, 0, 0, 0, 0, 0, 0 } };
+    os_lin_x11_apply_struts(eq_l, 2560, 1024, &inner, 1u, vl);
+    os_lin_x11_apply_struts(right, 2560, 1024, &inner, 1u, vr);
+    assert(vl[0] == 0 && vl[2] == 1280);
+    assert(vr[0] == 1320 && vr[2] == 1240);
+
+    // Legacy 4-cardinal _NET_WM_STRUT expands across the whole root edge; all-zero is rejected.
+    OsLinX11Strut leg = { 0 };
+    const uint32_t z4[4] = { 0, 0, 0, 0 }, t4[4] = { 0, 0, 32, 0 };
+    assert(!os_lin_x11_strut_from_legacy(z4, 2560, 1024, &leg));
+    assert(os_lin_x11_strut_from_legacy(t4, 2560, 1024, &leg));
+    os_lin_x11_apply_struts(eq_l, 2560, 1024, &leg, 1u, vl);
+    assert(vl[1] == 32 && vl[3] == 992);
+
+    // Inverted spans, UINT32_MAX cardinals, and opposing struts that consume the monitor stay safe.
+    const OsLinX11Strut bad[2] = {
+        { .v = { 0, UINT32_MAX, 0, 40, 0, 0, 0, 1023, 0, 0, 500, 100 } },
+        { .v = { 800, 2000, 0, 0, 0, 1023, 0, 1023, 0, 0, 0, 0 } },
+    };
+    os_lin_x11_apply_struts(eq_l, 2560, 1024, bad, 1u, vl);
+    assert(vl[0] == 0 && vl[1] == 0 && vl[2] == 1280 && vl[3] == 1024);
+    os_lin_x11_apply_struts(eq_l, 2560, 1024, &bad[1], 1u, vl);
+    assert(vl[0] == 0 && vl[1] == 0 && vl[2] == 1280 && vl[3] == 1024);
+}
+
+#include "wm_linux_extents_test_cases.h"
+#include "wm_linux_cosmic_test_cases.h"
+
 int main(void) {
     test_reply_validation_unit();
     test_format_unit();
     test_legacy_and_lua_ipc();
     test_sway_ipc();
+    test_x11_apply_syncs_before_disconnect();
+    test_x11_per_monitor_struts();
+    test_x11_frame_extents();
+    test_cosmic_active_app();
     printf("wm_linux_test: ok\n");
     return 0;
 }

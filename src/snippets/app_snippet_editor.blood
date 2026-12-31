@@ -69,21 +69,40 @@ priv fn app_snip_editor_close(mut st: LauncherState) {
     st.dirty = true
 }
 
+@budget(max_heap_allocs: 0)
+priv fn snippet_same_record(a: Snippet, b: Snippet) -> bool {
+    a.keyword == b.keyword && a.name == b.name && a.symbol == b.symbol && a.content == b.content && a.dup_seq == b.dup_seq && a.meta == b.meta
+}
+
+/// Locate an unchanged edited snippet, matching by fields when a reload renumbered row ids.
+priv fn snippet_find_unchanged(store: SnippetStore, original: Snippet) -> Option<u64> {
+    if SnippetStore.index_of(store, original.id) is .Some(i) && store.items[i] == original {
+        return .Some(i)
+    }
+    for i: u64 in 0..store.items.len() {
+        if snippet_same_record(store.items[i], original) { return .Some(i) }
+    }
+    .None
+}
+
 /// Keep the draft on validation, stale selection or disk failure. Stable ids are important for
 /// keywordless snippets; replacing a record also recomputes its search keys in place.
 priv fn app_snip_editor_commit(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let subject = st.overlay.snip_ed.subject.clone()
     if subject is SnipEdSubject.Clip { id, before, .. } { return app_clip_edit_commit(mut st, id, before, now_ns) }
     let edit_index = if st.overlay.snip_ed.editing is .Some(original) {
-        let all = st.catalog.snippets
-        let i = SnippetStore.index_of(all, original.id) ?? all.items.len()
-        if i >= all.items.len() || all.items[i] != original {
-            st.overlay.snip_ed.note = "This snippet changed. Reopen it before editing."
-            st.dirty = true
-            return ()
+        match snippet_find_unchanged(st.catalog.snippets, original) {
+            .Some(i) => i
+            .None => {
+                st.overlay.snip_ed.note = "This snippet changed. Reopen it before editing."
+                st.dirty = true
+                return ()
+            }
         }
-        i
     } else { 0 }
+    if st.overlay.snip_ed.editing is .Some {
+        st.overlay.snip_ed.editing = .Some(st.catalog.snippets.items[edit_index].clone())
+    }
     match snippet_edit_verdict(st.catalog.snippets, st.overlay.snip_ed) {
         SnippetEditVerdict.Save { input } => {
             let next = st.catalog.snippets.clone()
@@ -107,8 +126,9 @@ priv fn app_snip_editor_commit(mut st: LauncherState, host: HostHandle, now_ns: 
                 return ()
             }
             if key_move is .Some((old_key, new_key)) {
+                let dropped = OverrideStore.get_hotkey(st.overrides, old_key) is .Some && OverrideStore.clear_hotkey(mut st.overrides, new_key)
                 let pairs: Vec<(str, str)> = [(old_key.clone(), new_key.clone())]
-                let ov_changed = OverrideStore.migrate_legacy_keys(mut st.overrides, pairs)
+                let ov_changed = OverrideStore.migrate_legacy_keys(mut st.overrides, pairs) || dropped
                 let us_changed = UsageStore.migrate_legacy_keys(mut st.catalog.usage, pairs)
                 if ov_changed {
                     if st.is_live() { save_override_store(st.home, st.overrides) }
@@ -151,9 +171,13 @@ priv fn app_snip_editor_key(mut st: LauncherState, host: HostHandle, key: u32, m
     } else if key == KEY_TAB || key == KEY_UP || key == KEY_DOWN {
         SnippetEditorState.step_field(mut st.overlay.snip_ed, if key == KEY_TAB { m.shift } else { key == KEY_UP })
     } else if key == KEY_BACKSPACE {
-        SnippetEditorState.backspace(mut st.overlay.snip_ed, m)
+        SnippetEditorState.backspace(mut st.overlay.snip_ed, m, st.platform)
+    } else if key == KEY_DELETE {
+        SnippetEditorState.delete_forward(mut st.overlay.snip_ed, m, st.platform)
+    } else if (key == KEY_HOME || key == KEY_END) && !m.cmd && !m.alt && !m.ctrl {
+        SnippetEditorState.move_line_edge(mut st.overlay.snip_ed, key == KEY_END, m)
     } else if key == KEY_LEFT || key == KEY_RIGHT {
-        SnippetEditorState.move_cursor(mut st.overlay.snip_ed, key == KEY_RIGHT, m)
+        SnippetEditorState.move_cursor(mut st.overlay.snip_ed, key == KEY_RIGHT, m, st.platform)
     } else if !is_clip && m.only_cmd() && key == 'p' {
         snip_ed_flip(mut st.overlay.snip_ed, SnipEdSwitch.Pinned)
     } else if !is_clip && m.only_cmd() && key == 'd' {
@@ -162,10 +186,14 @@ priv fn app_snip_editor_key(mut st: LauncherState, host: HostHandle, key: u32, m
         snip_ed_flip(mut st.overlay.snip_ed, SnipEdSwitch.RichText)
     } else if m.cmd && key == 'a' {
         SnippetEditorState.select_all(mut st.overlay.snip_ed)
+    } else if m.only_cmd() && key == 'x' {
+        let txt = SnippetEditorState.cut_selection(mut st.overlay.snip_ed)
+        if txt.len() > 0 {
+            app_copy_to_clipboard(mut st, host, txt, "Cut", now_ns)
+        }
     } else if m.cmd && key == 'c' {
         let txt = SnippetEditorState.selected_text(st.overlay.snip_ed)
-        if txt.len() > 0 { host_write_clipboard(host, txt) }
-        app_set_toast(mut st, "Copied", now_ns)
+        if txt.len() > 0 { app_copy_to_clipboard(mut st, host, txt, "Copied", now_ns) }
     } else if m.cmd && key == 'v' {
         let pasted = host_read_paste_text(host)
         if pasted.len() > 0 { SnippetEditorState.insert_text(mut st.overlay.snip_ed, pasted) }

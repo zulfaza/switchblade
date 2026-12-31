@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "text_linux_atlas.h"
+#include "emoji_linux.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,8 @@ int8_t sb_text_dyn_fb_intern(char (*paths)[512], int *indices, uint32_t *io_coun
 bool  sb_text_has_builtin_symbol(uint32_t cp);
 float sb_text_builtin_symbol_advance(uint32_t cp, float em_px);
 bool  sb_text_raster_builtin_symbol(uint32_t cp, uint32_t w, uint32_t h, uint8_t *dst);
+bool  sb_text_raster_color_glyph_r8(FT_Face face, cairo_font_face_t *cf, uint32_t gid, float em_px, float bitmap_scale,
+                                    uint8_t **out_r8, uint32_t *out_w, uint32_t *out_h, int16_t *out_bx, int16_t *out_by);
 
 #define DYN_FB_MAX   16u
 #define DYN_FB_CACHE 128u
@@ -49,16 +52,19 @@ typedef struct {
 
 typedef struct {
     uint64_t   key;
-    FT_Face    ft_face;
-    hb_font_t *hb_font;
-    float      ascent_px;
-    float      descent_px;
-    float      line_h_px;
-    float      cap_px;
+    FT_Face            ft_face;
+    hb_font_t         *hb_font;
+    cairo_font_face_t *cairo_face;
+    float              ascent_px;
+    float              descent_px;
+    float              line_h_px;
+    float              cap_px;
+    float              bitmap_scale;
+    bool               is_color;
     // Shape with the OpenType `tnum` feature so every figure takes one advance.
-    bool       tnum;
+    bool               tnum;
     // An italic slot whose family has no italic file: glyphs are sheared 12° when rasterized.
-    bool       oblique;
+    bool               oblique;
     uint32_t   used;
     uint64_t   lru;
 } FontSlot;
@@ -219,6 +225,7 @@ void gui2_linux_text_destroy(Gui2LinuxText *t) {
     for (uint32_t i = 0; i < FONT_SLOTS; i++) {
         if (t->fonts[i].used) {
             if (t->fonts[i].hb_font) hb_font_destroy(t->fonts[i].hb_font);
+            if (t->fonts[i].cairo_face) cairo_font_face_destroy(t->fonts[i].cairo_face);
             if (t->fonts[i].ft_face) FT_Done_Face(t->fonts[i].ft_face);
         }
     }
@@ -259,6 +266,7 @@ static FontSlot *get_font_slot(Gui2LinuxText *t, uint16_t size_milli, uint8_t we
     uint32_t slot = (empty_ix < FONT_SLOTS) ? empty_ix : lru_ix;
     if (t->fonts[slot].used) {
         if (t->fonts[slot].hb_font) hb_font_destroy(t->fonts[slot].hb_font);
+        if (t->fonts[slot].cairo_face) cairo_font_face_destroy(t->fonts[slot].cairo_face);
         if (t->fonts[slot].ft_face) FT_Done_Face(t->fonts[slot].ft_face);
         memset(&t->fonts[slot], 0, sizeof(FontSlot));
     }
@@ -282,14 +290,21 @@ static FontSlot *get_font_slot(Gui2LinuxText *t, uint16_t size_milli, uint8_t we
 
     FT_Face face = NULL;
     if (FT_New_Face(t->ft, path, (FT_Long)(fidx >= 0 ? fidx : 0), &face) != 0) return NULL;
-    FT_Set_Char_Size(face, 0, (FT_F26Dot6)roundf(((float)px_q4 / 4.0f) * 64.0f), 72, 72);
+    float em_px = (float)px_q4 / 4.0f;
+    float bm_scale = 1.0f;
+    (void)sb_emoji_select_ft_size(face, em_px, &bm_scale);
+    bool is_color = FT_HAS_COLOR(face) != 0;
 
     t->fonts[slot].key = key;
     t->fonts[slot].ft_face = face;
     t->fonts[slot].hb_font = hb_ft_font_create_referenced(face);
-    t->fonts[slot].ascent_px = (float)face->size->metrics.ascender / 64.0f;
-    t->fonts[slot].descent_px = -(float)face->size->metrics.descender / 64.0f;
-    t->fonts[slot].line_h_px = fmaxf((float)face->size->metrics.height / 64.0f,
+    if (t->fonts[slot].hb_font && is_color) hb_ft_font_set_load_flags(t->fonts[slot].hb_font, FT_LOAD_COLOR);
+    t->fonts[slot].cairo_face = (is_color && FT_IS_SCALABLE(face)) ? sb_emoji_cairo_face_from_file(path, fidx) : NULL;
+    t->fonts[slot].bitmap_scale = bm_scale;
+    t->fonts[slot].is_color = is_color;
+    t->fonts[slot].ascent_px = ((float)face->size->metrics.ascender / 64.0f) * bm_scale;
+    t->fonts[slot].descent_px = (-(float)face->size->metrics.descender / 64.0f) * bm_scale;
+    t->fonts[slot].line_h_px = fmaxf(((float)face->size->metrics.height / 64.0f) * bm_scale,
                                      (t->fonts[slot].ascent_px + t->fonts[slot].descent_px) * 1.15f);
     float cap_px = 0.0f;
     const TT_OS2 *os2 = (const TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
@@ -391,12 +406,44 @@ static GlyphEntry *raster_builtin_glyph(Gui2LinuxText *t, FontSlot *fs, uint32_t
 }
 
 static GlyphEntry *raster_glyph(Gui2LinuxText *t, FontSlot *fs, uint32_t gid, uint32_t subbin) {
+    if (fs->is_color) subbin = 0u;
     uint64_t key = (fs->key << 24) | ((uint64_t)(gid & 0xFFFFFu) << 2) | (subbin & 3u);
     uint32_t h = (uint32_t)((key * 11400714819323198485uLL) >> 51) & (GLYPH_CAP - 1u);
     for (uint32_t probe = 0; probe < 48u; probe++) {
         uint32_t ix = (h + probe) & (GLYPH_CAP - 1u);
         if (t->glyphs[ix].used && t->glyphs[ix].key == key) return &t->glyphs[ix];
         if (!t->glyphs[ix].used) {
+            if (fs->is_color) {
+                uint8_t *r8 = NULL;
+                uint32_t gw = 0u, gh = 0u;
+                int16_t bx = 0, by = 0;
+                float em_px = (float)(fs->key >> 8) / 4.0f;
+                if (!sb_text_raster_color_glyph_r8(fs->ft_face, fs->cairo_face, gid, em_px,
+                                                   fs->bitmap_scale, &r8, &gw, &gh, &bx, &by)) {
+                    return NULL;
+                }
+                uint32_t px = 0, py = 0, sh = 0;
+                bool grew = false, full = false;
+                if (!sb_r8_atlas_reserve(&t->atlas, &t->atlas_dim, GUI2_LINUX_GLYPH_ATLAS_DIM,
+                                         t->pen_x, t->pen_y, t->shelf_h, gw, gh, &px, &py, &sh, &grew, &full)) {
+                    free(r8);
+                    if (grew) t->dirty = true;
+                    if (full) t->reset_pending = true;
+                    return NULL;
+                }
+                for (uint32_t r = 0; r < gh; r++) {
+                    memcpy(t->atlas + (size_t)(py + r) * t->atlas_dim + px, r8 + (size_t)r * gw, gw);
+                }
+                free(r8);
+                GlyphEntry *e = &t->glyphs[ix];
+                *e = (GlyphEntry){ .key = key, .u0 = (uint16_t)px, .v0 = (uint16_t)py,
+                                   .w = (uint16_t)gw, .h = (uint16_t)gh,
+                                   .bearing_x = bx, .bearing_y = by, .used = true };
+                t->pen_x = px + gw + 2u; t->pen_y = py;
+                t->shelf_h = gh > sh ? gh : sh;
+                t->dirty = true;
+                return e;
+            }
             FT_Vector delta = { (FT_Pos)(subbin * 16), 0 };
             // 16.16 shear of tan(12°) for an oblique stand-in; a true italic face draws as it is.
             FT_Matrix shear = { 0x10000, 0x3666, 0, 0x10000 };
@@ -599,11 +646,39 @@ static uint32_t emit_shaped(
         else if (align == 2u) pen_x = box_x_px + (box_w_px - total_w_px);
     }
 
+    bool rtl_trunc = need_trunc && run.dir == HB_DIRECTION_RTL;
+    uint32_t start_i = 0u;
+    if (rtl_trunc) {
+        // Visual order is left-to-right, so an RTL line begins on the right: keep whole trailing
+        // visual clusters that fit and place the ellipsis on the left where the end was cut.
+        float avail_w = fmaxf(0.0f, box_w_px - ell_w);
+        float kept_w = 0.0f;
+        start_i = run.count;
+        while (start_i > 0u) {
+            uint32_t cl = sb_shaped_at(&run, fs, start_i - 1u).cluster;
+            uint32_t j = start_i;
+            float cw = 0.0f;
+            while (j > 0u && sb_shaped_at(&run, fs, j - 1u).cluster == cl) {
+                j--;
+                cw += sb_shaped_at(&run, fs, j).x_adv;
+            }
+            if (kept_w + cw > avail_w) break;
+            kept_w += cw;
+            start_i = j;
+        }
+        if (align == 2u) pen_x = box_x_px + fmaxf(0.0f, box_w_px - (ell_w + kept_w));
+        else if (align == 1u) pen_x = box_x_px + fmaxf(0.0f, (box_w_px - (ell_w + kept_w)) * 0.5f);
+        if (ell_gid && gn < glyph_cap) {
+            gn = push_glyph_inst(t, fs, ell_gid, pen_x, baseline_px, col, clip_ix, out_glyphs, glyph_start, gn);
+            pen_x += ell_w;
+        }
+    }
+
     float limit_x = box_x_px + box_w_px - ell_w;
 
-    for (uint32_t i = 0u; i < run.count && gn < glyph_cap; i++) {
+    for (uint32_t i = start_i; i < run.count && gn < glyph_cap; i++) {
         SbShapedGlyph sg = sb_shaped_at(&run, fs, i);
-        if (need_trunc && pen_x + sg.x_adv > limit_x) {
+        if (need_trunc && !rtl_trunc && pen_x + sg.x_adv > limit_x) {
             if (ell_gid && gn < glyph_cap) {
                 gn = push_glyph_inst(t, fs, ell_gid, pen_x, baseline_px, col, clip_ix, out_glyphs, glyph_start, gn);
             }

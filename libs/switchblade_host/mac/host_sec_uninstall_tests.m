@@ -72,6 +72,10 @@ static void test_uninstall_safety_gates(NSString *tmp_root) {
     SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/Switchblade.app") == false);
     SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/../System/Applications/Notes.app") == false);
     SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/NotAnApp") == false);
+    SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/Xcode.app") == true);
+    SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/Xcode.app/Contents/Applications/DeviceHub.app") == false);
+    SEC_CHECK(uninstall_is_removable_app_path(@"/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app") == false);
+    SEC_CHECK(uninstall_is_removable_app_path(@"/Users/test/Applications/Xcode-beta.app/Contents/Applications/Instruments.app") == false);
 
     // 4. Trash path allowlist: accepts only removable .app or direct child of allowlisted ~/Library subdir.
     NSString *fakeHome = @"/Users/fakeuser";
@@ -88,6 +92,8 @@ static void test_uninstall_safety_gates(NSString *tmp_root) {
     SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/Users/fakeuser/Library/Caches/../Documents/secret.txt", fakeHome) == false);
     SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/Users/fakeuser", fakeHome) == false);
     SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/System/Applications/Calculator.app", fakeHome) == false);
+    SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/Applications/Xcode.app/Contents/Applications/DeviceHub.app", fakeHome) == false);
+    SEC_CHECK(uninstall_path_is_allowed_for_trash(@"/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app", fakeHome) == false);
 
     // 5. Symlink-safe bounded size calculation.
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -97,8 +103,16 @@ static void test_uninstall_safety_gates(NSString *tmp_root) {
     SEC_CHECK([payload writeToFile:[dir stringByAppendingPathComponent:@"a.bin"] atomically:YES]);
     // Symlink pointing outside should NOT follow target size.
     SEC_CHECK([fm createSymbolicLinkAtPath:[dir stringByAppendingPathComponent:@"link"] withDestinationPath:@"/System" error:nil]);
-    uint64_t sz = uninstall_path_size_bytes(dir);
-    SEC_CHECK(sz >= 1234 && sz < 2000);
+    bool sz_partial = true;
+    uint64_t sz = uninstall_path_size_bytes_limited(dir, UNINSTALL_SIZE_MAX_ENT, UNINSTALL_SIZE_MAX_NS, &sz_partial);
+    SEC_CHECK(sz >= 1234 && sz < 2000 && !sz_partial);
+    // Hitting the entry or time budget marks the reported size as partial.
+    bool ent_partial = false;
+    (void)uninstall_path_size_bytes_limited(dir, 1u, UNINSTALL_SIZE_MAX_NS, &ent_partial);
+    SEC_CHECK(ent_partial);
+    bool time_partial = false;
+    (void)uninstall_path_size_bytes_limited(dir, UNINSTALL_SIZE_MAX_ENT, 0uLL, &time_partial);
+    SEC_CHECK(time_partial);
 
     char canonical[PATH_MAX];
     SEC_CHECK(realpath(tmp_root.fileSystemRepresentation, canonical) != NULL);
@@ -513,5 +527,60 @@ static void test_uninstall_safety_gates(NSString *tmp_root) {
         SEC_CHECK([@{@"CFBundleIdentifier":val} writeToFile:badIdInfo atomically:YES]);
         SEC_CHECK(!uninstall_bundle_id(badId));
     }
+
+    // Accented app names stored in NFC (POSIX mkdir preserves raw UTF-8 bytes on APFS)
+    // and NFD both pass identity and scan checks, while symlinks remain rejected.
+    NSString *accRoot = [prefix stringByAppendingPathComponent:@"accent-1082"];
+    SEC_CHECK([fm createDirectoryAtPath:accRoot withIntermediateDirectories:YES attributes:nil error:nil]);
+    const char *accRootC = accRoot.UTF8String;
+    const char *accNames[2] = { "Caf\xc3\xa9 Notes.app", "Cafe\xcc\x81 Pad.app" };
+    for (int i = 0; i < 2; i++) {
+        char appC[PATH_MAX], contentsC[PATH_MAX], plistC[PATH_MAX];
+        snprintf(appC, sizeof appC, "%s/%s", accRootC, accNames[i]);
+        snprintf(contentsC, sizeof contentsC, "%s/Contents", appC);
+        snprintf(plistC, sizeof plistC, "%s/Info.plist", contentsC);
+        SEC_CHECK(mkdir(appC, 0755) == 0);
+        SEC_CHECK(mkdir(contentsC, 0755) == 0);
+        NSString *plistPath = [NSString stringWithUTF8String:plistC];
+        SEC_CHECK([@{@"CFBundleIdentifier":@"com.example.cafenotes"} writeToFile:plistPath atomically:YES]);
+        NSString *appPath = [NSString stringWithUTF8String:appC];
+        for (NSString *variant in @[appPath.precomposedStringWithCanonicalMapping,
+                                    appPath.decomposedStringWithCanonicalMapping]) {
+            SEC_CHECK(uninstall_identity(variant) != nil);
+            NSString *scan = uninstall_scan_in(variant, (uint64_t)(300 + i), home);
+            SEC_CHECK([scan containsString:@"ITEM\tApplication\t"]);
+            SEC_CHECK(![scan containsString:@"ERROR\t"]);
+        }
+    }
+
+    // Wrapped iOS app with an NFC-encoded accented name also passes verification.
+    char wAppC[PATH_MAX], wWrapC[PATH_MAX], wInnerC[PATH_MAX], wLinkC[PATH_MAX];
+    snprintf(wAppC, sizeof wAppC, "%s/Caf\xc3\xa9 iOS.app", accRootC);
+    snprintf(wWrapC, sizeof wWrapC, "%s/Wrapper", wAppC);
+    snprintf(wInnerC, sizeof wInnerC, "%s/Caf\xc3\xa9.app", wWrapC);
+    snprintf(wLinkC, sizeof wLinkC, "%s/WrappedBundle", wAppC);
+    SEC_CHECK(mkdir(wAppC, 0755) == 0);
+    SEC_CHECK(mkdir(wWrapC, 0755) == 0);
+    SEC_CHECK(mkdir(wInnerC, 0755) == 0);
+    SEC_CHECK(symlink("Wrapper/Caf\xc3\xa9.app", wLinkC) == 0);
+    NSString *wInfo = [[NSString stringWithUTF8String:wInnerC] stringByAppendingPathComponent:@"Info.plist"];
+    SEC_CHECK([@{@"CFBundleIdentifier":@"com.example.cafeios"} writeToFile:wInfo atomically:YES]);
+    NSString *wApp = [NSString stringWithUTF8String:wAppC];
+    bool wFlag = false;
+    SEC_CHECK(uninstall_info_plist_path(wApp, &wFlag) != nil && wFlag);
+    NSString *wScan = uninstall_scan_in(wApp, 310, home);
+    SEC_CHECK([wScan containsString:@"ITEM\tApplication\t"] && ![wScan containsString:@"ERROR\t"]);
+
+    // Leaf symlink and symlinked parent pointing to the NFC app are still refused.
+    NSString *nfcApp = [accRoot stringByAppendingPathComponent:@"Caf\u00e9 Notes.app"];
+    NSString *leafLink = [accRoot stringByAppendingPathComponent:@"Link.app"];
+    NSString *parentLink = [prefix stringByAppendingPathComponent:@"accent-link"];
+    SEC_CHECK([fm createSymbolicLinkAtPath:leafLink withDestinationPath:nfcApp error:nil]);
+    SEC_CHECK([fm createSymbolicLinkAtPath:parentLink withDestinationPath:accRoot error:nil]);
+    NSString *viaParent = [parentLink stringByAppendingPathComponent:@"Caf\u00e9 Notes.app"];
+    SEC_CHECK(!uninstall_identity(leafLink));
+    SEC_CHECK(!uninstall_identity(viaParent));
+    SEC_CHECK([uninstall_scan_in(leafLink, 311, home) containsString:@"ERROR\tCouldn’t verify"]);
+    SEC_CHECK([uninstall_scan_in(viaParent, 312, home) containsString:@"ERROR\tCouldn’t verify"]);
     uninstall_plan = nil;
 }

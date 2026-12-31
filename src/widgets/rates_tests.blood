@@ -670,3 +670,66 @@ test "legacy or incomplete rates cache is treated as stale while preserving fall
     assert rconv("1 qar to php", dec_full.table).copy_text == "16"
     assert rconv("10k USD to XOF", dec_full.table).copy_text == "6000000"
 }
+
+test "fallback fiat reply only dates currencies it sent and retries well before 24h (#1465)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let st = test_launcher(ViewMode.Root, false)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 1 }
+        assert rconv("100 usd to ngn", st.live.rates.table).note == "Reference rate"
+
+        assert rates_net_request_at(mut st.live.http, mut st.live.rates, host, RATES_REQ_FIAT, 10_000)
+        HttpSimControl.push_event(sim_http_resp(sim_http_find_owner_id(st.live.http, HttpOwner.RatesFiatPrimary), 429, "", 0), false)
+        app_http_on_ready(mut st, mut vs, host, 11_000)
+
+        let ff_body = "{\"amount\":1.0,\"base\":\"USD\",\"date\":\"2026-12-30\",\"rates\":{\"EUR\":0.94366,\"GBP\":0.78747,\"PLN\":4.1894}}"
+        HttpSimControl.push_event(sim_http_resp(sim_http_find_owner_id(st.live.http, HttpOwner.RatesFiatFallback), 200, ff_body, 0), false)
+        app_http_on_ready(mut st, mut vs, host, 12_000)
+
+        let t = st.live.rates.table
+        assert t.fiat_partial
+        assert rconv("100 usd to eur", t).note == "Rate · 2026-12-30"
+        assert rconv("100 usd to pln", t).note == "Rate · 2026-12-30"
+        assert rconv("100 usd to ngn", t).note == "Reference rate"
+        assert rconv("100 eur to ngn", t).note == "Reference rate"
+        assert eval_convert_with("100 usd to aed", t, DEFAULT_CURRENCY) is .None
+        assert eval_convert_with("100 usd to vnd", t, DEFAULT_CURRENCY) is .None
+
+        assert rates_fiat_is_fresh(t, t.fiat_fetched_s + RATES_FIAT_FALLBACK_TTL_S - 1)
+        assert !rates_fiat_is_fresh(t, t.fiat_fetched_s + RATES_FIAT_FALLBACK_TTL_S)
+        assert !rates_fiat_is_fresh(t, t.fiat_fetched_s + 3_600)
+
+        // Per-currency quote days and the partial-TTL flag survive a cache reload.
+        let back = rates_decode_cache_tsv(rates_encode_cache_tsv(st.live.rates))
+        assert back.table.fiat_partial
+        assert !rates_fiat_is_fresh(back.table, back.table.fiat_fetched_s + 3_600)
+        assert rconv("100 usd to eur", back.table).note == "Rate · 2026-12-30"
+        assert rconv("100 usd to ngn", back.table).note == "Reference rate"
+
+        // Once the primary feed recovers, missing currencies convert and the 24h TTL returns.
+        let dec30_unix = days_from_civil(2026, 12, 30) * DT_DAY_S + 3_600
+        assert rates_net_request_at(mut st.live.http, mut st.live.rates, host, RATES_REQ_FIAT, 20_000)
+        let er_body = "{\"result\":\"success\",\"time_last_update_unix\":$dec30_unix,\"rates\":{\"EUR\":0.94,\"NGN\":1393.19,\"AED\":3.67,\"VND\":25400}}"
+        HttpSimControl.push_event(sim_http_resp(sim_http_find_owner_id(st.live.http, HttpOwner.RatesFiatPrimary), 200, er_body, 0), false)
+        app_http_on_ready(mut st, mut vs, host, 21_000)
+        let t2 = st.live.rates.table
+        assert !t2.fiat_partial
+        assert rates_fiat_is_fresh(t2, t2.fiat_fetched_s + 3_600)
+        assert rconv("100 usd to ngn", t2).note == "Rate · 2026-12-30"
+        assert rconv("100 usd to aed", t2).copy_text == "367"
+        assert rconv("100 usd to vnd", t2).copy_text == "2540000"
+    } }
+
+    // A partial refresh preserves an older saved quote day on omitted currencies, and legacy
+    // three-column F rows do not claim the batch date.
+    let rs = RatesState {}
+    assert rates_apply_wire_record(mut rs, "FIAT\t2026-12-28\tEUR=0.90\tNGN=1400\tAED=3.67\n", 10_000)
+    assert rates_apply_wire_record(mut rs, "FIAT_PARTIAL\t2026-12-30\tEUR=0.95\n", 20_000)
+    assert rconv("100 usd to eur", rs.table).note == "Rate · 2026-12-30"
+    assert rconv("100 usd to ngn", rs.table).note == "Rate · 2026-12-28"
+    assert rconv("100 eur to ngn", rs.table).note == "Rate · 2026-12-28"
+    assert rconv("100 usd to aed", rs.table).note == "Rate · 2026-12-28"
+    let day = days_from_civil(2026, 12, 30)
+    let legacy = rates_decode_cache_tsv("SWITCHBLADE_RATES_V1\nFIAT_META\t$day\t1000\t0\nF\tEUR\t1.1\n")
+    assert rconv("100 usd to eur", legacy.table).note == "Reference rate"
+}

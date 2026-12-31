@@ -64,22 +64,61 @@ pub struct LinkPreview {
     pub thumb_path: str = ""
     pub avatar_path: str = ""
     pub fetched_at_s: i64 = 0
+    /// Epoch seconds of the last failed background refresh of a Ready preview (in-memory backoff).
+    pub refresh_failed_at_s: i64 = 0
 }
 
 
 priv fn lp_slug_to_words(slug: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(slug.len())
-    let prev_space: bool = true
+    // Replace URL slug separators before percent-decoding so literal encoded `%2B`/`%2D`/`%5F` survive.
+    let spaced = std.bytes.Bytes.with_capacity(slug.len())
     for i: u64 in 0..slug.len() {
         let b: u8 = slug.byte(i)
-        if b == '-' || b == '_' || b == '+' {
+        spaced.push_byte(if b == '-' || b == '_' || b == '+' { ' ' } else { b })
+    }
+    let decoded = percent_decode_forgiving(bytes_into_str(spaced), false)
+    let out = std.bytes.Bytes.with_capacity(decoded.len())
+    let prev_space: bool = true
+    for i: u64 in 0..decoded.len() {
+        let b: u8 = decoded.byte(i)
+        if b <= ' ' || b == 0x7f {
             if !prev_space { out.push_byte(' '); prev_space = true }
         } else {
             out.push_byte(b)
-            prev_space = b == ' '
+            prev_space = false
         }
     }
     std.text.trim(bytes_into_str(out))
+}
+
+/// True for X/Twitter top-level routes that are site sections rather than `@handle` profiles.
+priv fn lp_is_x_reserved_seg(seg: str) -> bool {
+    match std.text.lower(seg) {
+        "i" | "search" | "search-advanced" | "home" | "explore" | "notifications"
+        | "messages" | "settings" | "compose" | "intent" | "share" | "hashtag"
+        | "login" | "logout" | "signup" | "account" | "tos" | "privacy" | "rules"
+        | "about" | "help" | "jobs" | "download" | "bookmarks" | "lists"
+        | "communities" | "premium" | "verified-choose" | "who_to_follow"
+        | "topics" | "live" | "sessions" | "oauth" | "articles" | "spaces" => true
+        _ => false
+    }
+}
+
+priv fn lp_x_section_title(segs: Vec<str>) -> str {
+    let first = std.text.lower(segs[0])
+    if first == "i" && segs.len() >= 2 {
+        match std.text.lower(segs[1]) {
+            "spaces" => return "X Space"
+            "lists" => return "X List"
+            "communities" => return "X Community"
+            "bookmarks" => return "X Bookmarks"
+            _ => ()
+        }
+    }
+    if first == "search" || first == "search-advanced" { return "X Search" }
+    if first == "home" { return "X" }
+    let tail = lp_slug_to_words(segs[segs.len() - 1])
+    if tail.len() > 0 { tail } else { "X" }
 }
 
 priv fn lp_path_segs(path: str) -> Vec<str> {
@@ -130,10 +169,16 @@ priv fn link_parse_tier0(url: str) -> LinkPreview {
             }
         }
         if segs.len() >= 1 {
-            let handle = "@${segs[0]}"
+            if gif_x_handle(segs[0]) && !lp_is_x_reserved_seg(segs[0]) {
+                let handle = "@${segs[0]}"
+                return LinkPreview {
+                    card: LinkCardKind.Article, domain: "x.com", site_name: "X",
+                    title: handle.clone(), subtitle: "x.com", handle,
+                }
+            }
             return LinkPreview {
                 card: LinkCardKind.Article, domain: "x.com", site_name: "X",
-                title: handle.clone(), subtitle: "x.com", handle,
+                title: lp_x_section_title(segs), subtitle: "x.com",
             }
         }
     }
@@ -255,7 +300,7 @@ priv fn clip_link_lower(url: str, m: LinkPreview) -> str {
         LinkCardKind.Video => "video youtube watch",
         LinkCardKind.Article => "link url web",
     }
-    std.text.lower("$url\n${m.domain} ${m.site_name} ${m.title} ${m.subtitle} ${m.body} ${m.author} ${m.handle} ${m.item_ref} ${m.badge_label} $extra")
+    idx_lower("$url\n${m.domain} ${m.site_name} ${m.title} ${m.subtitle} ${m.body} ${m.author} ${m.handle} ${m.item_ref} ${m.badge_label} $extra")
 }
 
 /// Short right-hand kind chip for Clipboard list rows.

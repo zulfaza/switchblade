@@ -339,3 +339,118 @@ test "1D stock chart uses Yahoo timestamps and gmtoffset for axis labels and poi
     let aapl_lbls = stock_axis_labels(aapl, StockRange.D1)
     assert aapl_lbls[0] == "9:30a" && aapl_lbls[3] == "4:00p"
 }
+
+test "stock_net_step reports Ticker not found for Yahoo HTTP 404 Not Found responses" {
+    let nf = "{\"chart\":{\"result\":null,\"error\":{\"code\":\"Not Found\",\"description\":\"No data found, symbol may be delisted\"}}}"
+    let primary = StockNetState { seq: 1, active: true, on_fallback: false, sym: "ZZZZQQ", range_code: 0 }
+    let fallback = StockNetState { seq: 1, active: true, on_fallback: true, sym: "ZZZZQQ", range_code: 0 }
+    for status: u16 in [200u16, 404u16] {
+        for s in [primary.clone(), fallback.clone()] {
+            let rec = match stock_net_step(s, 1, stock_test_resp(status, nf, 0)) {
+                StockNetStep.Record { rec } => rec
+                _ => ""
+            }
+            let q = stock_parse_tsv(rec, 1000) ?? StockQuote {}
+            assert q.status is StockStatus.Error && q.error_msg == "Ticker not found"
+        }
+    }
+
+    // Non-Yahoo 404s, truncated 404s, and 404s carrying a result still fall back then fail closed.
+    let with_res = "{\"chart\":{\"result\":[{\"meta\":{\"regularMarketPrice\":100.0}}],\"error\":{\"code\":\"Not Found\"}}}"
+    for body in ["", "<html>Not Found</html>", "{}", with_res] {
+        assert stock_net_step(primary, 1, stock_test_resp(404, body, 0)) == StockNetStep.Fallback
+        assert stock_net_step(fallback, 1, stock_test_resp(404, body, 0))
+            == StockNetStep.Record { rec: "ERR\tZZZZQQ\t0\tQuote unavailable\n" }
+    }
+    assert stock_net_step(primary, 1, stock_test_resp(404, nf, HTTP_RFLAG_TRUNCATED)) == StockNetStep.Fallback
+    assert stock_net_step(fallback, 1, stock_test_resp(404, nf, HTTP_RFLAG_TRUNCATED))
+        == StockNetStep.Record { rec: "ERR\tZZZZQQ\t0\tQuote unavailable\n" }
+
+    // 429 and 500 from both hosts remain Quote unavailable.
+    for status: u16 in [429u16, 500u16] {
+        assert stock_net_step(primary, 1, stock_test_resp(status, nf, 0)) == StockNetStep.Fallback
+        assert stock_net_step(fallback, 1, stock_test_resp(status, nf, 0))
+            == StockNetStep.Record { rec: "ERR\tZZZZQQ\t0\tQuote unavailable\n" }
+    }
+}
+
+test "stock_net_spec hyphenates US share classes and preserves exchange suffixes" {
+    let brk = stock_parse_query(st_dollar("brk.b")) ?? ""
+    let brk_norm = stock_net_normalize_sym(brk) ?? ""
+    assert brk_norm == "BRK.B"
+    assert stock_net_spec(brk_norm, 0, false).url.contains("/BRK-B?")
+    assert stock_net_spec("BF.B", 0, false).url.contains("/BF-B?")
+    assert stock_net_spec("BRK.A", 0, true).url.contains("/BRK-A?")
+    assert stock_net_spec("FOO.C", 0, false).url.contains("/FOO-C?")
+
+    for intl in ["VOD.L", "0005.HK", "7203.T", "SAP.F", "ABRA.V", "RY.TO", "A..B"] {
+        assert stock_net_spec(intl, 0, false).url.contains("/${intl}?")
+    }
+
+    // Response keeps the caller's symbol so it matches active_symbol and Price widget config.
+    let body = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"BRK-B\",\"shortName\":\"Berkshire Hathaway Inc. New\",\"currency\":\"USD\",\"regularMarketPrice\":590.88,\"chartPreviousClose\":588.00}}]}}"
+    let q = stock_parse_tsv(stock_parse_chart_json(body, "BRK.B", 0) ?? "", 1000) ?? StockQuote {}
+    assert q.status is StockStatus.Ready && q.symbol == "BRK.B" && q.price_cents == 59088
+}
+
+priv fn stock_test_render_card(q: StockQuote, range: StockRange) -> str {
+    let sv = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        view_emit_stock_card(mut sv, GlassConfig {}, stock_build_root_row(q, q.symbol), q, range, vt_full())
+    }
+    bytes_into_str(sv.text)
+}
+
+test "PREV CLOSE tracks the previous session close while range delta uses chartPreviousClose" {
+    let d1_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AMZN\",\"shortName\":\"Amazon.com, Inc.\",\"currency\":\"USD\",\"exchangeName\":\"NMS\",\"regularMarketPrice\":273.99,\"chartPreviousClose\":274.04,\"previousClose\":274.04},\"indicators\":{\"quote\":[{\"close\":[274.04,273.99]}]}}],\"error\":null}}"
+    let d1_rec = stock_parse_chart_json(d1_json, "AMZN", stock_range_code(StockRange.D1)) ?? ""
+    let d1 = stock_parse_tsv(d1_rec, 1000) ?? StockQuote {}
+    let d1_txt = stock_test_render_card(d1, StockRange.D1)
+    assert d1_txt.contains("PREV CLOSE") && d1_txt.contains("Prev $274.04")
+
+    // 1W includes both chartPreviousClose (range start) and previousClose (prior session).
+    let w1_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AMZN\",\"shortName\":\"Amazon.com, Inc.\",\"currency\":\"USD\",\"exchangeName\":\"NMS\",\"regularMarketPrice\":273.99,\"chartPreviousClose\":269.62,\"previousClose\":274.04},\"indicators\":{\"quote\":[{\"close\":[269.62,274.04,273.99]}]}}],\"error\":null}}"
+    let w1_rec = stock_parse_chart_json(w1_json, "AMZN", stock_range_code(StockRange.W1)) ?? ""
+    let w1 = stock_parse_tsv(w1_rec, 1000) ?? StockQuote {}
+    assert w1.prev_close_cents == 26962 && w1.session_prev_close_cents == 27404
+    let w1_txt = stock_test_render_card(w1, StockRange.W1)
+    assert w1_txt.contains("Prev $274.04") && !w1_txt.contains("Prev $269.62")
+    assert w1_txt.contains("+$4.37")
+
+    // Standalone 1Y omits previousClose: never display the year-ago chartPreviousClose as Prev.
+    let y1_json = "{\"chart\":{\"result\":[{\"meta\":{\"symbol\":\"AMZN\",\"shortName\":\"Amazon.com, Inc.\",\"currency\":\"USD\",\"exchangeName\":\"NMS\",\"regularMarketPrice\":273.99,\"chartPreviousClose\":232.07},\"indicators\":{\"quote\":[{\"close\":[250.0,274.04,273.99]}]}}],\"error\":null}}"
+    let y1_rec = stock_parse_chart_json(y1_json, "AMZN", stock_range_code(StockRange.Y1)) ?? ""
+    let y1 = stock_parse_tsv(y1_rec, 1000) ?? StockQuote {}
+    assert y1.prev_close_cents == 23207 && y1.session_prev_close_cents == 0
+    let y1_txt = stock_test_render_card(y1, StockRange.Y1)
+    assert !y1_txt.contains("Prev $232.07") && !y1_txt.contains("$232.07")
+    assert y1_txt.contains("+$41.92 (+18.06%)")
+
+    // Switching from 1D to 1Y carries the cached 1D previous-session close while keeping 1Y delta.
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let now_s = now_epoch_s()
+            let st = test_launcher(ViewMode.Root, false)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.query = st_dollar("amzn")
+            st.live.stocks.active_symbol = "AMZN"
+            st.live.stocks.range = StockRange.D1
+            app_stock_apply_record(mut st, mut vs, host, d1_rec, now_s - 5)
+            st.live.stocks.range = StockRange.Y1
+            app_stock_apply_record(mut st, mut vs, host, y1_rec, now_s)
+            let cur = st.live.stocks.quote
+            assert cur.prev_close_cents == 23207 && cur.session_prev_close_cents == 27404
+            let cur_txt = stock_test_render_card(cur, StockRange.Y1)
+            assert cur_txt.contains("Prev $274.04") && !cur_txt.contains("Prev $232.07")
+            assert cur_txt.contains("+$41.92 (+18.06%)")
+
+            // Stale 1D entries past STOCK_PREV_CLOSE_TTL_S are not reused.
+            let old_d1 = stock_parse_tsv(d1_rec, now_s - STOCK_PREV_CLOSE_TTL_S - 1) ?? StockQuote {}
+            st.live.stocks.cache.insert(stock_cache_key("AMZN", StockRange.D1), old_d1)
+            app_stock_apply_record(mut st, mut vs, host, y1_rec, now_s)
+            assert st.live.stocks.quote.prev_close_cents == 23207
+            assert st.live.stocks.quote.session_prev_close_cents == 0
+        }
+    }
+}

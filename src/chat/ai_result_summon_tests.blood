@@ -225,3 +225,128 @@ test "idle reset dismissing a stale hidden AI result resets the next summon to R
         }
     }
 }
+
+priv const ARS_ALPHA: str = "{\"providerID\":\"acme\",\"id\":\"alpha-1\",\"name\":\"Alpha One\",\"type\":\"chat\"}"
+priv const ARS_BETA: str = "{\"providerID\":\"acme\",\"id\":\"beta-2\",\"name\":\"Beta Two\",\"type\":\"chat\"}"
+
+priv fn ars_serve_http(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, from: u64, now_ns: u64) -> u64 needs { AppServices, HttpSimControl, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let at = from
+    loop {
+        let reqs = HttpSimControl.requests()
+        if at >= reqs.len() { return at }
+        let r = reqs[at].clone()
+        let ev = if r.url.contains("/api/event") {
+            HttpEvent { kind: HttpEventKind.Headers, status: 200, req_id: r.req_id, meta: "content-type=text/event-stream\n" }
+        } else if r.url.contains("/api/model/default") {
+            sim_http_resp(r.req_id, 200, "{\"data\":$ARS_BETA}", 0)
+        } else if r.url.contains("/api/model") {
+            sim_http_resp(r.req_id, 200, "{\"data\":[$ARS_ALPHA,$ARS_BETA]}", 0)
+        } else if r.url.contains("/api/info") {
+            sim_http_resp(r.req_id, 200, "{\"version\":\"2.4.0\",\"pid\":42}", 0)
+        } else if r.method == "POST" && r.url.ends_with("/api/session") {
+            sim_http_resp(r.req_id, 200, "{\"data\":{\"id\":\"ses_srv_${r.req_id}\"}}", 0)
+        } else {
+            sim_http_resp(r.req_id, 200, "{\"data\":{}}", 0)
+        }
+        HttpSimControl.push_event(ev, false)
+        app_http_on_ready(mut st, mut vs, host, now_ns)
+        at += 1
+    }
+}
+
+test "model badge keeps the AI command model after Continue in Chat (#996)" {
+    for (cmd_model, want_badge) in [("acme/alpha-1", "Alpha One"), ("", "Beta Two")] {
+        provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = ""
+            st.visible = true
+            st.catalog.exts = ExtRegistry.demo()
+            st.live.http.oc = tr_test_oc_state("http://127.0.0.1:49999", "")
+            let cmd = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/explain") ?? { assert false; return () }
+            cmd.exec = ExtExec.Prompt { template: "Explain: {selection}", model: cmd_model.clone(), input: ScriptInput.Selection }
+            app_ai_start(mut st, mut vs, host, cmd, "", "The quick brown fox", 1_000)
+            let seen = ars_serve_http(mut st, mut vs, host, 0, 2_000)
+            let _ = ChatState.apply_event(mut st.chat, OcEvent.TextEnded { msg_id: "m1", ordinal: 0, text: "A pangram." }, 3_000)
+            let _ = ChatState.apply_event(mut st.chat, OcEvent.Idle, 3_100)
+            app_ai_continue_in_chat(mut st, host, 4_000)
+            seen = ars_serve_http(mut st, mut vs, host, seen, 4_100)
+            app_chat_submit(mut st, host, "Say more", 5_000)
+            let _ = ars_serve_http(mut st, mut vs, host, seen, 5_100)
+            assert st.live.ai.run_model == cmd_model
+            assert chat_model_pill_label(st.chat) == want_badge
+        } }
+    }
+}
+
+test "Ask AI unsent draft and newly adopted session survive a brief hide past idle timeout (#1437)" {
+    provide { std.sys.Host, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let sec: u64 = 1_000_000_000
+            let img = ChatAttachment {
+                kind: ChatAttachmentKind.Image,
+                name: "one.png",
+                mime: "image/png",
+                uri: "data:image/png;base64,iVBORw0KGgo=",
+                size_bytes: 10,
+            }
+
+            // Text + attachment, text-only, and attachment-only drafts survive a 5 s hide after >5 min.
+            for (draft, attach) in [("a long follow-up", true), ("text only", false), ("", true)] {
+                std.sim.ClockCtrl.set_mono(100 * sec)
+                let st = test_launcher(ViewMode.Chat, false)
+                st.visible = true
+                ars_seed_thread(mut st.chat, "Question", "Answer.", std.sys.Clock.now())
+                std.sim.ClockCtrl.advance(CHAT_IDLE_RESET_NS - 4 * sec)
+                if attach { assert ChatState.add_attachment(mut st.chat, img.clone()) is .Ok }
+                if draft.len() > 0 { app_set_query_plain(mut st, draft) }
+                app_hide(mut st, host)
+                std.sim.ClockCtrl.advance(5 * sec)
+                app_chat_check_idle_reset(mut st, host, std.sys.Clock.now())
+                app_summon(mut st, mut vs, host, std.sys.Clock.now())
+                assert st.mode is ViewMode.Chat
+                assert st.query == draft
+                assert st.chat.attachments.len() == (if attach { 1 } else { 0 })
+                assert st.chat.turns.len() == 1
+            }
+
+            // A chat with no typed text and no attachment still resets after CHAT_IDLE_RESET_NS.
+            std.sim.ClockCtrl.set_mono(100 * sec)
+            let idle = test_launcher(ViewMode.Chat, false)
+            idle.visible = true
+            ars_seed_thread(mut idle.chat, "Question", "Answer.", std.sys.Clock.now())
+            std.sim.ClockCtrl.advance(CHAT_IDLE_RESET_NS + sec)
+            app_hide(mut idle, host)
+            std.sim.ClockCtrl.advance(5 * sec)
+            app_summon(mut idle, mut vs, host, std.sys.Clock.now())
+            assert idle.mode is ViewMode.Root && idle.chat.turns.len() == 0
+
+            // A draft left hidden longer than CHAT_IDLE_RESET_NS still resets cleanly.
+            std.sim.ClockCtrl.set_mono(100 * sec)
+            let stale = test_launcher(ViewMode.Chat, false)
+            stale.visible = true
+            ars_seed_thread(mut stale.chat, "Question", "Answer.", std.sys.Clock.now())
+            app_set_query_plain(mut stale, "abandoned")
+            assert ChatState.add_attachment(mut stale.chat, img.clone()) is .Ok
+            app_hide(mut stale, host)
+            std.sim.ClockCtrl.advance(CHAT_IDLE_RESET_NS + sec)
+            app_summon(mut stale, mut vs, host, std.sys.Clock.now())
+            assert stale.mode is ViewMode.Root && stale.chat.turns.len() == 0 && stale.chat.attachments.len() == 0
+
+            // Adopting an OpenCode session after an old Ask AI answer refreshes its idle timer.
+            std.sim.ClockCtrl.set_mono(100 * sec)
+            let steer = test_launcher(ViewMode.Root, false)
+            steer.visible = true
+            ars_seed_thread(mut steer.chat, "Old", "Answer.", std.sys.Clock.now())
+            std.sim.ClockCtrl.advance(CHAT_IDLE_RESET_NS + 100 * sec)
+            app_adopt_oc_session(mut steer, mut vs, host, "ses_steer_1", "Build", "repo", OcStatus.Idle.code(), std.sys.Clock.now())
+            app_hide(mut steer, host)
+            std.sim.ClockCtrl.advance(5 * sec)
+            app_summon(mut steer, mut vs, host, std.sys.Clock.now())
+            assert steer.mode is ViewMode.Chat && ChatState.is_adopted(steer.chat) && steer.chat.adopted_sid == "ses_steer_1"
+        }
+    }
+}

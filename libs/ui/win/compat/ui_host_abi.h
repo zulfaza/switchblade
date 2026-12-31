@@ -62,6 +62,9 @@
 #ifndef UI_MOD_REPEAT
 #define UI_MOD_REPEAT             16u
 #endif
+#ifndef UI_MOD_RIGHT_BUTTON
+#define UI_MOD_RIGHT_BUTTON       32u
+#endif
 #ifndef UI_CLOSE_WRONG_THREAD
 #define UI_CLOSE_WRONG_THREAD     1uLL
 #endif

@@ -144,8 +144,11 @@ static bool sb_text_shaped_push(Gui2LinuxText *t, uint32_t *io_n, SbShapedGlyph 
 }
 
 static float sb_text_ft_glyph_adv(FontSlot *fs, uint32_t gid) {
-    if (fs && fs->ft_face && FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
-        return (float)fs->ft_face->glyph->advance.x / 64.0f;
+    if (!fs || !fs->ft_face) return 0.0f;
+    FT_Int32 flags = fs->is_color ? FT_LOAD_COLOR : (FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT);
+    if (FT_Load_Glyph(fs->ft_face, gid, flags) == 0) {
+        float sc = (fs->bitmap_scale > 0.0f) ? fs->bitmap_scale : 1.0f;
+        return ((float)fs->ft_face->glyph->advance.x / 64.0f) * sc;
     }
     return 0.0f;
 }
@@ -165,20 +168,22 @@ static float sb_text_flush_fallback(
     hb_buffer_add_utf8(t->hb_fb_buf, (const char *)utf8, (int)len, lo, (int)(hi - lo));
     if (!sb_text_is_neutral_script(script)) {
         hb_buffer_set_script(t->hb_fb_buf, script);
-    } else if (outer_dir == HB_DIRECTION_RTL) {
-        hb_buffer_set_direction(t->hb_fb_buf, HB_DIRECTION_RTL);
+    }
+    if (outer_dir != HB_DIRECTION_INVALID) {
+        hb_buffer_set_direction(t->hb_fb_buf, outer_dir);
     }
     hb_buffer_guess_segment_properties(t->hb_fb_buf);
     hb_shape(fs->hb_font, t->hb_fb_buf, NULL, 0u);
     unsigned int fn = 0u;
     hb_glyph_info_t *fi = hb_buffer_get_glyph_infos(t->hb_fb_buf, &fn);
     hb_glyph_position_t *fp = hb_buffer_get_glyph_positions(t->hb_fb_buf, &fn);
+    float sc = (fs->bitmap_scale > 0.0f) ? fs->bitmap_scale : 1.0f;
     float adv = 0.0f;
     for (unsigned int k = 0u; k < fn; k++) {
-        float xa = (float)fp[k].x_advance / 64.0f;
+        float xa = ((float)fp[k].x_advance / 64.0f) * sc;
         SbShapedGlyph g = {
             .font = fs, .gid = fi[k].codepoint, .cluster = fi[k].cluster,
-            .x_adv = xa, .x_off = (float)fp[k].x_offset / 64.0f, .y_off = (float)fp[k].y_offset / 64.0f,
+            .x_adv = xa, .x_off = ((float)fp[k].x_offset / 64.0f) * sc, .y_off = ((float)fp[k].y_offset / 64.0f) * sc,
         };
         if (sb_text_shaped_push(t, io_n, g)) adv += xa;
     }
@@ -224,12 +229,17 @@ static float sb_text_emit_split_cluster(
     return adv;
 }
 
-static float sb_text_shape_run(
+#include "text_linux_bidi.h"
+
+static float sb_text_shape_segment(
     Gui2LinuxText *t, FontSlot *fs, FontSlot *fb, uint16_t size_milli, float scale,
-    const uint8_t *utf8, uint32_t len, SbShapedRun *out
+    const uint8_t *utf8, uint32_t len, uint32_t seg_lo, uint32_t seg_hi,
+    hb_direction_t seg_dir, uint32_t *io_n, SbShapedRun *fast_out
 ) {
+    if (seg_hi <= seg_lo) return 0.0f;
     hb_buffer_clear_contents(t->hb_buf);
-    hb_buffer_add_utf8(t->hb_buf, (const char *)utf8, (int)len, 0, (int)len);
+    hb_buffer_add_utf8(t->hb_buf, (const char *)utf8, (int)len, seg_lo, (int)(seg_hi - seg_lo));
+    if (seg_dir != HB_DIRECTION_INVALID) hb_buffer_set_direction(t->hb_buf, seg_dir);
     hb_buffer_guess_segment_properties(t->hb_buf);
     hb_feature_t tnum = { HB_TAG('t', 'n', 'u', 'm'), 1u, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END };
     hb_shape(fs->hb_font, t->hb_buf, fs->tnum ? &tnum : NULL, fs->tnum ? 1u : 0u);
@@ -245,12 +255,26 @@ static float sb_text_shape_run(
         adv += (float)pos[i].x_advance / 64.0f;
     }
     if (!has_missing) {
-        if (out) *out = (SbShapedRun){ .fast_info = info, .fast_pos = pos, .count = count, .dir = dir, .total_w_px = adv };
+        if (fast_out) {
+            *fast_out = (SbShapedRun){ .fast_info = info, .fast_pos = pos, .count = count, .dir = dir, .total_w_px = adv };
+            return adv;
+        }
+        if (io_n) {
+            for (unsigned int i = 0u; i < count; i++) {
+                SbShapedGlyph g = {
+                    .font = fs, .gid = info[i].codepoint, .cluster = info[i].cluster,
+                    .x_adv = (float)pos[i].x_advance / 64.0f,
+                    .x_off = (float)pos[i].x_offset / 64.0f,
+                    .y_off = (float)pos[i].y_offset / 64.0f,
+                };
+                (void)sb_text_shaped_push(t, io_n, g);
+            }
+        }
         return adv;
     }
 
     bool rtl = (dir == HB_DIRECTION_RTL);
-    uint32_t n = 0u;
+    uint32_t n = io_n ? *io_n : 0u;
     adv = 0.0f;
     FontSlot *pend_fs = NULL, *last_fb = NULL;
     hb_script_t pend_script = HB_SCRIPT_INVALID, last_script = HB_SCRIPT_INVALID;
@@ -264,10 +288,11 @@ static float sb_text_shape_run(
             if (info[j].codepoint == 0u) missing = true;
             j++;
         }
-        uint32_t c_hi = rtl ? ((i > 0u) ? info[i - 1u].cluster : len)
-                            : ((j < count) ? info[j].cluster : len);
-        if (c_lo > len) c_lo = len;
-        if (c_hi <= c_lo || c_hi > len) c_hi = len;
+        uint32_t c_hi = rtl ? ((i > 0u) ? info[i - 1u].cluster : seg_hi)
+                            : ((j < count) ? info[j].cluster : seg_hi);
+        if (c_lo < seg_lo) c_lo = seg_lo;
+        if (c_lo > seg_hi) c_lo = seg_hi;
+        if (c_hi <= c_lo || c_hi > seg_hi) c_hi = seg_hi;
 
         if (!missing) {
             bool adj = pend_fs && (rtl ? (c_hi == pend_lo) : (c_lo == pend_hi));
@@ -319,6 +344,40 @@ static float sb_text_shape_run(
     }
     adv += sb_text_flush_fallback(t, &n, &pend_fs, &pend_script, utf8, len, pend_lo, pend_hi, dir);
 
-    if (out) *out = (SbShapedRun){ .items = t->shaped, .count = n, .dir = dir, .total_w_px = adv };
+    if (io_n) *io_n = n;
+    if (fast_out) *fast_out = (SbShapedRun){ .items = t->shaped, .count = n, .dir = dir, .total_w_px = adv };
     return adv;
+}
+
+static float sb_text_shape_run(
+    Gui2LinuxText *t, FontSlot *fs, FontSlot *fb, uint16_t size_milli, float scale,
+    const uint8_t *utf8, uint32_t len, SbShapedRun *out
+) {
+    SbBidiRun stack_runs[SB_BIDI_STACK_RUNS];
+    SbBidiRun *runs = NULL, *heap_runs = NULL;
+    uint8_t base = 0u;
+    uint32_t nruns = sb_bidi_visual_runs(utf8, len, stack_runs, &runs, &heap_runs, &base);
+    if (nruns == 0u) {
+        return sb_text_shape_segment(t, fs, fb, size_milli, scale, utf8, len,
+                                     0u, len, HB_DIRECTION_LTR, NULL, out);
+    }
+    hb_direction_t base_dir = base ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
+    if (nruns == 1u) {
+        hb_direction_t d = (runs[0].level & 1u) ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
+        free(heap_runs);
+        float adv = sb_text_shape_segment(t, fs, fb, size_milli, scale, utf8, len,
+                                          0u, len, d, NULL, out);
+        if (out) out->dir = base_dir;
+        return adv;
+    }
+    uint32_t n = 0u;
+    float total = 0.0f;
+    for (uint32_t r = 0u; r < nruns; r++) {
+        hb_direction_t d = (runs[r].level & 1u) ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
+        total += sb_text_shape_segment(t, fs, fb, size_milli, scale, utf8, len,
+                                       runs[r].lo, runs[r].hi, d, &n, NULL);
+    }
+    free(heap_runs);
+    if (out) *out = (SbShapedRun){ .items = t->shaped, .count = n, .dir = base_dir, .total_w_px = total };
+    return total;
 }

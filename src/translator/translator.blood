@@ -18,6 +18,9 @@ priv const TR_LANG_ENGLISH: u64 = 1
 priv const TR_DEFAULT_TARGET: u64 = 2
 /// Longest source sent anywhere: the Google Translate web URL caps the text near 5,000 characters.
 priv const TR_MAX_SOURCE: u64 = 4800
+/// Pause automatic Google Translate fallback requests after HTTP 429 so typing pauses do not
+/// keep hitting a rate-limited endpoint.
+priv const TR_GOOGLE_COOLDOWN_NS: u64 = 60_000_000_000
 
 priv const TR_LANGS: [TrLang; 25] = [
     TrLang { code: "auto", name: "Detect Language" },
@@ -74,12 +77,19 @@ pub enum TrEngine {
     Google,
 }
 
+/// Terminal outcome of one Google Translate fallback request.
+@derive(Eq)
+pub enum TrGoogleReply {
+    Body { seq: u64, body: str },
+    RateLimited { seq: u64 },
+    Failed { seq: u64 },
+}
+
 pub struct TranslatorState {
     /// Last laid-out editor buffer. Keep byte offsets stable across hard and soft breaks.
     pub source: str = ""
     pub left: TrPane = TrPane {}
     pub right: TrPane = TrPane {}
-    pub dragging: bool = false
     pub upstream: bool = false
     pub goal_x: f32 = -1.0
     pub src_lang: u64 = TR_LANG_DETECT
@@ -107,6 +117,8 @@ pub struct TranslatorState {
     pub seq: u64 = 0
     /// Monotonic one-shot deadline. Zero once canceled or dispatched.
     pub due_ns: u64 = 0
+    /// Monotonic deadline until which automatic runs skip Google Translate after HTTP 429.
+    pub google_cooldown_until_ns: u64 = 0
     pub automatic: bool = false
     pub marked: str = ""
     pub ime_active: bool = false
@@ -222,7 +234,7 @@ priv fn tr_clean_answer(raw: str) -> str {
     ai_clean_answer(t)
 }
 
-/// A fresh OpenCode session per translation, kept out of Root's session list like an AI command run.
+/// A fresh local pending handle per translation; replaced by the server-minted session ID once created.
 priv fn tr_run_sid(now_s: u64, seq: u64) -> str {
     "ses_switchblade_quick_tr${now_s}_$seq"
 }
@@ -259,20 +271,42 @@ priv fn tr_parse_google(raw: str) -> Option<(str, str)> {
     .Some((out, detected))
 }
 
-/// Apply the host's `<seq>\t<body>` Google reply to the run it answers. False for a stale or foreign
-/// reply; otherwise the translation is Ready, or Failed when the body carries none.
-pub fn TranslatorState.apply_google(mut tr: TranslatorState, raw: str) -> bool {
-    let tab = (try std.text.find(raw, "\t")).ok() ?? return false
-    if raw[0..tab] != "${tr.seq}" || tr.status != TrStatus.Translating || tr.engine != TrEngine.Google { return false }
-    match tr_parse_google(raw[(tab + 1)..raw.len()].clone()) {
-        .Some((text, detected)) => {
-            tr.result = text
-            tr.detected = detected
-            tr.result_key = tr.pending.key()
-            tr.status = TrStatus.Ready
-            tr.error = ""
+/// Honest error copy shown when Google Translate returns HTTP 429 (or is cooling down after one).
+priv fn tr_google_rate_limited_error(mod_sym: str) -> str {
+    "Google Translate rate-limited this request. Press ${mod_sym}K for Open in Browser, or use OpenCode."
+}
+
+/// Apply a Google Translate reply to the run it answers. False for a stale or foreign reply;
+/// otherwise the translation is Ready, or Failed with an honest message (and a cooldown on 429).
+pub fn TranslatorState.apply_google(mut tr: TranslatorState, reply: TrGoogleReply, now_ns: u64, mod_sym: str) -> bool {
+    let seq = match reply {
+        TrGoogleReply.Body { seq, .. } => seq
+        TrGoogleReply.RateLimited { seq } => seq
+        TrGoogleReply.Failed { seq } => seq
+    }
+    if seq != tr.seq || tr.status != TrStatus.Translating || tr.engine != TrEngine.Google { return false }
+    match reply {
+        TrGoogleReply.Body { body, .. } => match tr_parse_google(body) {
+            .Some((text, detected)) => {
+                tr.result = text
+                tr.detected = detected
+                tr.result_key = tr.pending.key()
+                tr.status = TrStatus.Ready
+                tr.error = ""
+                tr.google_cooldown_until_ns = 0
+            }
+            .None => {
+                tr.status = TrStatus.Failed
+                tr.error = "Couldn't reach Google Translate"
+            }
         }
-        .None => {
+        TrGoogleReply.RateLimited { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = tr_google_rate_limited_error(mod_sym)
+            let max_ns: u64 = 0xffff_ffff_ffff_ffff
+            tr.google_cooldown_until_ns = if now_ns > max_ns - TR_GOOGLE_COOLDOWN_NS { max_ns } else { now_ns + TR_GOOGLE_COOLDOWN_NS }
+        }
+        TrGoogleReply.Failed { .. } => {
             tr.status = TrStatus.Failed
             tr.error = "Couldn't reach Google Translate"
         }

@@ -63,6 +63,8 @@ pub struct ClipEntry {
     pub rtf: str = ""
     /// HTML copied with the text, "" when there was none or it was over `CLIP_RICH_MAX_BYTES`.
     pub html: str = ""
+    /// Session-only resolved local image path for a plain-text clip; never persisted or evicted.
+    pub preview_image_path: str = ""
 }
 
 /// Opt-in clipboard ring kept newest first; display filters float pinned entries to the top.
@@ -88,6 +90,12 @@ pub struct ClipboardHistory {
     pub scan_unsaved: u64 = 0
     /// True when an existing `clipboard.tsv` could not be read (blocks saves and orphan cache sweep).
     pub read_failed: bool = false
+    /// Non-empty when `clipboard.tsv` is encrypted and could not be unlocked (also sets `read_failed`).
+    pub locked_reason: str = ""
+    /// True when `clipboard.tsv` on disk uses the `SBCE1\0` encrypted envelope.
+    pub encrypted_on_disk: bool = false
+    /// True when `clipboard.tsv` was absent on disk at load (keeps encrypted orphan images intact).
+    pub index_missing: bool = false
 }
 
 priv fn clip_kind_label(k: ClipKind) -> str {
@@ -261,7 +269,7 @@ priv fn clip_make_entry(id: ClipId, text: str, now_s: i64) -> ClipEntry {
     let (char_count, line_count) = clip_char_and_line_count(text)
     let kind = classify_clip_text(text)
     let link_meta = if kind is ClipKind.Link { link_parse_tier0(text) } else { LinkPreview {} }
-    let lower = if kind is ClipKind.Link { clip_link_lower(text, link_meta) } else { std.text.lower(text) }
+    let lower = if kind is ClipKind.Link { clip_link_lower(text, link_meta) } else { idx_lower(text) }
     ClipEntry {
         id,
         text: text.clone(),
@@ -275,11 +283,11 @@ priv fn clip_make_entry(id: ClipId, text: str, now_s: i64) -> ClipEntry {
     }
 }
 
-priv fn clip_image_lower(img_w: u32, img_h: u32, image_path: str, ocr_text: str) -> str {
+priv fn clip_image_lower(img_w: u32, img_h: u32, ocr_text: str) -> str {
     if ocr_text.len() > 0 {
-        std.text.lower("image ${img_w}x${img_h} $image_path $ocr_text")
+        idx_lower("image ${img_w}x${img_h} $ocr_text")
     } else {
-        std.text.lower("image ${img_w}x${img_h} $image_path")
+        std.text.lower("image ${img_w}x${img_h}")
     }
 }
 
@@ -297,7 +305,7 @@ priv fn clip_make_image_entry(id: ClipId, image_path: str, img_w: u32, img_h: u3
         id,
         text: image_path.clone(),
         preview: "Image (${img_w}×${img_h})",
-        lower: clip_image_lower(img_w, img_h, image_path, ""),
+        lower: clip_image_lower(img_w, img_h, ""),
         copied_at_s: now_s,
         char_count: 0,
         line_count: 0,
@@ -481,7 +489,7 @@ priv fn clip_record_image(mut h: ClipboardHistory, image_path: str, img_w: u32, 
         h.items[idx].img_h = img_h
         if image_bytes > 0 { h.items[idx].image_bytes = image_bytes }
         h.items[idx].preview = "Image (${img_w}×${img_h})"
-        h.items[idx].lower = clip_image_lower(img_w, img_h, h.items[idx].image_path, h.items[idx].ocr_text)
+        h.items[idx].lower = clip_image_lower(img_w, img_h, h.items[idx].ocr_text)
         clip_move_to_front(mut h.items, idx, now_s)
     } else {
         let id = clip_next_id(mut h)
@@ -566,7 +574,7 @@ pub fn ClipboardHistory.refresh_image_bytes(mut h: ClipboardHistory) -> u64 need
 pub fn ClipboardHistory.set_image_ocr(mut h: ClipboardHistory, path: str, text: str) -> bool {
     let found = false
     for i: u64 in 0..h.items.len() {
-        if clip_scan_allowed(h.text_scan, h.items[i].kind) && clip_scan_path(h.items[i]) is .Some(p) && p == path {
+        if clip_scan_readable(h, h.items[i].kind) && clip_scan_path(h.items[i]) is .Some(p) && p == path {
             clip_set_scan_text(mut h.items[i], text, true)
             found = true
         }
@@ -578,7 +586,7 @@ pub fn ClipboardHistory.set_image_ocr(mut h: ClipboardHistory, path: str, text: 
 pub fn ClipboardHistory.pending_ocr_paths(h: ClipboardHistory) -> Vec<str> {
     let out: Vec<str> = []
     for e in h.items {
-        if clip_scan_pending(h.text_scan, e) && clip_scan_path(e) is .Some(path) { out.push(path) }
+        if clip_scan_pending(h, e) && clip_scan_path(e) is .Some(path) { out.push(path) }
     }
     out
 }
@@ -590,13 +598,24 @@ pub fn ClipboardHistory.toggle_pin(mut h: ClipboardHistory, id: ClipId) -> bool 
     true
 }
 
-/// Attach a resolved or failed `LinkPreview` to a matching link clip and refresh its search blob.
+/// Attach a resolved or failed `LinkPreview` to matching link clips (ignoring outer whitespace
+/// and `https://` scheme case) and refresh their search blobs.
 pub fn ClipboardHistory.set_link_preview(mut h: ClipboardHistory, url: str, meta: LinkPreview) -> bool {
-    let idx = clip_find_text(h.items, url) ?? return false
-    if !(h.items[idx].kind is ClipKind.Link) { return false }
-    h.items[idx].link_meta = meta.clone()
-    h.items[idx].lower = clip_link_lower(h.items[idx].text, h.items[idx].link_meta)
-    true
+    let target = lp_normalize_fetch_url(url)
+    let updated = false
+    for i: u64 in 0..h.items.len() {
+        if (h.items[i].kind is ClipKind.Link) && lp_normalize_fetch_url(h.items[i].text) == target {
+            if (meta.status is LinkPreviewStatus.Failed) && (h.items[i].link_meta.status is LinkPreviewStatus.Ready) {
+                // Preserve the saved title, picture, search blob, and fetch time when a refresh fails.
+                h.items[i].link_meta.refresh_failed_at_s = meta.fetched_at_s
+                continue
+            }
+            h.items[i].link_meta = meta.clone()
+            h.items[i].lower = clip_link_lower(h.items[i].text, h.items[i].link_meta)
+            updated = true
+        }
+    }
+    updated
 }
 
 /// Removes `id` from history; queues any cached image/preview files for deletion.

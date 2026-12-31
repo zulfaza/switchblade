@@ -45,6 +45,32 @@ test "X11 snapshots sort displays, clip them to the work area and target the win
     assert t.frame.x == 100.0 && t.frame.w == 900.0
 }
 
+test "X11 per-monitor SCR visible rects keep a panel on a shorter display off the taller one (#1272)" {
+    let base = std.text.join([
+        "WINFRAME_LINUX_V1\nBACKEND\tx11\nSELF\t4242\nWORKAREA\t0\t0\t2560\t680\n",
+        "SCR\t0\t0\t1280\t720\t0\t0\t1280\t680\n",
+        "SCR\t1280\t0\t1280\t1024\t1280\t0\t1280\t1024\n",
+    ], "")
+    let left_g = lin_geom("${base}ACTIVE\t10\nWIN\t10\t100\t100\t200\t300\t300\t0\t0\tleftwin\n")
+    match win_plan_command(mut WindowLayoutState {}, WinCommand.Maximize, left_g, 0.0, 1) {
+        WinPlan.SetFrame { rect, .. } => assert rect.x == 0.0 && rect.y == 0.0 && rect.w == 1280.0 && rect.h == 680.0
+        _ => assert false
+    }
+    match win_plan_command(mut WindowLayoutState {}, WinCommand.BottomHalf, left_g, 0.0, 1) {
+        WinPlan.SetFrame { rect, .. } => assert rect.x == 0.0 && rect.y == 340.0 && rect.w == 1280.0 && rect.h == 340.0
+        _ => assert false
+    }
+    let right_g = lin_geom("${base}ACTIVE\t11\nWIN\t11\t101\t1500\t200\t300\t300\t0\t0\trightwin\n")
+    match win_plan_command(mut WindowLayoutState {}, WinCommand.Maximize, right_g, 0.0, 1) {
+        WinPlan.SetFrame { rect, .. } => assert rect.x == 1280.0 && rect.y == 0.0 && rect.w == 1280.0 && rect.h == 1024.0
+        _ => assert false
+    }
+    match win_plan_command(mut WindowLayoutState {}, WinCommand.BottomHalf, right_g, 0.0, 1) {
+        WinPlan.SetFrame { rect, .. } => assert rect.x == 1280.0 && rect.y == 512.0 && rect.w == 1280.0 && rect.h == 512.0
+        _ => assert false
+    }
+}
+
 test "X11 Left Half and Next Display plan against the work area of the target's display" {
     let g = lin_geom(lin_x11_fixture())
     let layout = WindowLayoutState {}
@@ -128,6 +154,65 @@ test "sway Maximize fills the workspace area below the bar" {
     }
 }
 
+test "Hyprland skips windows on workspaces that are not showing (#1318)" {
+    let mon_ws2 = "[{\"id\":0,\"name\":\"DP-1\",\"width\":1920,\"height\":1080,\"x\":0,\"y\":0,\"scale\":1.0,\"transform\":0,\"reserved\":[0,0,0,0],\"disabled\":false,\"activeWorkspace\":{\"id\":2,\"name\":\"2\"},\"specialWorkspace\":{\"id\":0,\"name\":\"\"}}]"
+    let off_only = "[{\"address\":\"0x10\",\"mapped\":true,\"hidden\":false,\"at\":[21,21],\"size\":[1878,1038],\"pid\":3001,\"class\":\"demo-one\",\"workspace\":{\"id\":1,\"name\":\"1\"},\"focusHistoryID\":0,\"fullscreen\":0}]"
+    let empty_g = lin_geom("WINFRAME_LINUX_V1\nBACKEND\thyprland\nSELF\t4242\n${lin_json("monitors", mon_ws2)}${lin_json("clients", off_only)}")
+    assert empty_g.target is .None
+    assert win_plan_command(mut WindowLayoutState {}, WinCommand.LeftHalf, empty_g, 0.0, 1) is WinPlan.NoTarget
+
+    // Order-independent: clients before monitors still hides workspace 1, and picks workspace 2.
+    let mixed = std.text.join([
+        "[{\"address\":\"0x10\",\"mapped\":true,\"hidden\":false,\"at\":[21,21],\"size\":[900,700],\"pid\":3001,\"class\":\"demo-off\",\"workspace\":{\"id\":1,\"name\":\"1\"},\"focusHistoryID\":0,\"fullscreen\":0},",
+        "{\"address\":\"0x20\",\"mapped\":true,\"hidden\":false,\"at\":[50,50],\"size\":[800,600],\"pid\":3002,\"class\":\"demo-special\",\"workspace\":{\"id\":-99,\"name\":\"special:magic\"},\"focusHistoryID\":1,\"fullscreen\":0},",
+        "{\"address\":\"0x30\",\"mapped\":true,\"hidden\":false,\"at\":[10,10],\"size\":[700,500],\"pid\":3003,\"class\":\"demo-on\",\"workspace\":{\"id\":2,\"name\":\"2\"},\"focusHistoryID\":2,\"fullscreen\":0}]",
+    ], "")
+    let t = lin_target(lin_geom("WINFRAME_LINUX_V1\nBACKEND\thyprland\nSELF\t4242\n${lin_json("clients", mixed)}${lin_json("monitors", mon_ws2)}"))
+    assert t.wid == 0x30 && t.app == "demo-on"
+
+    // An open special workspace is visible and can be targeted.
+    let mon_special = "[{\"id\":0,\"name\":\"DP-1\",\"width\":1920,\"height\":1080,\"x\":0,\"y\":0,\"scale\":1.0,\"transform\":0,\"reserved\":[0,0,0,0],\"disabled\":false,\"activeWorkspace\":{\"id\":2,\"name\":\"2\"},\"specialWorkspace\":{\"id\":-99,\"name\":\"special:magic\"}}]"
+    let ts = lin_target(lin_geom("WINFRAME_LINUX_V1\nBACKEND\thyprland\nSELF\t4242\n${lin_json("monitors", mon_special)}${lin_json("clients", mixed)}"))
+    assert ts.wid == 0x20 && ts.app == "demo-special"
+
+    // A pinned window stays visible across workspaces; a disabled monitor's workspace does not count.
+    let mon_dis = "[{\"id\":0,\"name\":\"DP-1\",\"width\":1920,\"height\":1080,\"x\":0,\"y\":0,\"scale\":1.0,\"activeWorkspace\":{\"id\":2,\"name\":\"2\"}},{\"id\":1,\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"x\":1920,\"y\":0,\"scale\":1.0,\"disabled\":true,\"activeWorkspace\":{\"id\":1,\"name\":\"1\"}}]"
+    assert lin_geom("WINFRAME_LINUX_V1\nBACKEND\thyprland\nSELF\t4242\n${lin_json("monitors", mon_dis)}${lin_json("clients", off_only)}").target is .None
+    let pinned = "[{\"address\":\"0x40\",\"mapped\":true,\"hidden\":false,\"pinned\":true,\"at\":[20,20],\"size\":[400,300],\"pid\":3004,\"class\":\"demo-pin\",\"workspace\":{\"id\":1,\"name\":\"1\"},\"focusHistoryID\":0,\"fullscreen\":0}]"
+    assert lin_target(lin_geom("WINFRAME_LINUX_V1\nBACKEND\thyprland\nSELF\t4242\n${lin_json("monitors", mon_ws2)}${lin_json("clients", pinned)}")).wid == 0x40
+}
+
+priv fn lin_sway_floating_fixture(ry: str, rh: str, dh: str, fs: str) -> str {
+    let tree = std.text.join([
+        "{\"id\":1,\"type\":\"root\",\"focus\":[3],\"nodes\":[",
+        "{\"id\":3,\"type\":\"output\",\"name\":\"HEADLESS-1\",\"scale\":1.0,\"rect\":{\"x\":0,\"y\":0,\"width\":1920,\"height\":1080},\"focus\":[4],\"nodes\":[",
+        "{\"id\":4,\"type\":\"workspace\",\"rect\":{\"x\":0,\"y\":0,\"width\":1920,\"height\":1080},\"focus\":[9],\"nodes\":[],\"floating_nodes\":[",
+        "{\"id\":9,\"type\":\"floating_con\",\"pid\":3401,\"app_id\":\"demo-one\",\"visible\":true,\"fullscreen_mode\":$fs,",
+        "\"rect\":{\"x\":300,\"y\":$ry,\"width\":796,\"height\":$rh},\"deco_rect\":{\"x\":0,\"y\":0,\"width\":796,\"height\":$dh}}]}]}]}",
+    ], "")
+    "WINFRAME_LINUX_V1\nBACKEND\tsway\nSELF\t4242\n${lin_json("tree", tree)}"
+}
+
+test "sway window frames include deco_rect title bar height so Restore does not drift (#1320)" {
+    let start_g = lin_geom(lin_sway_floating_fixture("225", "574", "25", "0"))
+    let t = lin_target(start_g)
+    assert t.frame.x == 300.0 && t.frame.y == 200.0 && t.frame.w == 796.0 && t.frame.h == 599.0
+
+    let lo = WindowLayoutState {}
+    assert win_plan_command(mut lo, WinCommand.LeftHalf, start_g, 0.0, 1) is WinPlan.SetFrame { .. }
+    let tiled_g = lin_geom(lin_sway_floating_fixture("25", "1055", "25", "0"))
+    match win_plan_command(mut lo, WinCommand.Restore, tiled_g, 0.0, 1_000_000_000) {
+        WinPlan.SetFrame { rect, .. } => assert rect.x == 300.0 && rect.y == 200.0 && rect.w == 796.0 && rect.h == 599.0
+        _ => assert false
+    }
+
+    // Without a title bar (border pixel) or while fullscreen, rect is unchanged.
+    let pixel_t = lin_target(lin_geom(lin_sway_floating_fixture("298", "498", "0", "0")))
+    assert pixel_t.frame.y == 298.0 && pixel_t.frame.h == 498.0
+    let fs_t = lin_target(lin_geom(lin_sway_floating_fixture("0", "1080", "25", "1")))
+    assert fs_t.frame.y == 0.0 && fs_t.frame.h == 1080.0
+}
+
 test "unsupported, empty, malformed and window-less payloads yield no geometry" {
     let none = win_linux_parse("WINFRAME_LINUX_V1\nBACKEND\tunsupported\n")
     assert none.backend == WinLinuxBackend.Unsupported
@@ -194,7 +279,7 @@ test "every window command is offered on Linux with Linux-clean copy" {
             assert !std.text.contains(c.subtitle, "native")
         }
     }
-    assert n == 53
+    assert n == 54
     assert SettingRow.WindowGaps.support().supports(Platform.Linux)
     assert SettingRow.AlmostMaximizeSize.support().supports(Platform.Linux)
     assert SettingRow.WindowCycling.support().supports(Platform.Linux)

@@ -117,6 +117,25 @@ static inline bool sb_win_double_tap_step(SbDoubleTapState *st, uint32_t target,
     return sb_double_tap_on_mods(st, target, mods, ev.now_ms);
 }
 
+// Step every bound slot in `map` for one Windows WH_KEYBOARD_LL event.
+// Never swallows the event; returns the fired hotkey id, or 0.
+static inline uint32_t sb_win_double_tap_bank_step(SbDoubleTapBank *b, const SbDoubleTapMap *map,
+                                                   SbWinDoubleTapEvent ev) {
+    uint32_t fired = 0u;
+    for (uint32_t i = 0u; i < SB_DT_SLOT_COUNT; i++) {
+        uint32_t id = map->ids[i];
+        uint32_t mod = sb_double_tap_slot_mod(i);
+        if (id == 0u || mod == SB_WIN_MOD_CTRL) {
+            sb_double_tap_reset(&b->slots[i]);
+            continue;
+        }
+        if (sb_win_double_tap_step(&b->slots[i], mod, ev) && fired == 0u) {
+            fired = id;
+        }
+    }
+    return fired;
+}
+
 typedef struct {
     // True while a swallowed Win+Shift+F23 press is held, so auto-repeats do not re-toggle
     // and the matching F23 key-up is swallowed even if Win or Shift lifted first.

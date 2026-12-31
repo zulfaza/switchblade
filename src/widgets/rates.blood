@@ -3,6 +3,9 @@
 namespace switchblade
 
 priv const RATES_FIAT_TTL_S: i64 = 86_400
+/// Shorter TTL after a partial fallback fiat reply (e.g. Frankfurter) so missing currencies retry
+/// the primary feed well before 24 hours, while clearing its 20-minute rate-limit window.
+priv const RATES_FIAT_FALLBACK_TTL_S: i64 = 1_800
 priv const RATES_CRYPTO_TTL_S: i64 = 300
 priv const RATES_RETRY_COOLDOWN_S: i64 = 600
 priv const RATES_CACHE_HEADER: str = "SWITCHBLADE_RATES_V1"
@@ -31,6 +34,7 @@ priv const RATES_CRYPTO_NAMES: [str; 14] = [
 pub struct ExtraFiatRate {
     pub code: str,
     pub usd_per: f64,
+    pub day: i64 = 0,
 }
 
 /// One snapshot of live scales: 18 core fiat codes (USD per 1 unit), sorted extra fiat codes from
@@ -38,10 +42,14 @@ pub struct ExtraFiatRate {
 /// plus the fiat date and per-kind fetch epochs (0 while using the static offline fallback).
 pub struct RateTable {
     pub fiat_usd_per: [f64; 18]
+    /// Per-currency quote day for core fiat codes (0 while still on the static offline fallback).
+    pub fiat_updated_day: [i64; 18] = [0; 18]
     pub extra_fiat: Vec<ExtraFiatRate> = []
     pub crypto_usd_per: [f64; 14]
     pub fiat_day: i64 = 0
     pub fiat_fetched_s: i64 = 0
+    /// True when the latest fiat fetch came from the smaller fallback feed rather than the primary.
+    pub fiat_partial: bool = false
     pub crypto_fetched_s: i64 = 0
     /// The batch clock paces requests. Only coins present in a response get a new quote time.
     pub crypto_updated_s: [i64; 14] = [0; 14]
@@ -64,6 +72,7 @@ pub fn RateTable.demo() -> RateTable {
     let epoch: i64 = day * 86_400 + 43_200
     RateTable {
         fiat_usd_per: RATES_FIAT_FALLBACK_USD,
+        fiat_updated_day: [day; 18],
         crypto_usd_per: [98_425.0, 3_640.0, 215.0, 2.38, 705.0, 1.08, 0.41, 48.5, 8.90, 24.20, 118.0, 540.0, 1.0, 1.0],
         fiat_day: day,
         fiat_fetched_s: epoch,
@@ -165,7 +174,27 @@ priv fn rates_crypto_ticker(symbol: str) -> Option<u64> {
 
 @budget(max_heap_allocs: 0)
 priv fn rates_fiat_is_fresh(t: RateTable, now_s: i64) -> bool {
-    t.fiat_fetched_s > 0 && now_s >= t.fiat_fetched_s && now_s - t.fiat_fetched_s < RATES_FIAT_TTL_S
+    let ttl = if t.fiat_partial { RATES_FIAT_FALLBACK_TTL_S } else { RATES_FIAT_TTL_S }
+    t.fiat_fetched_s > 0 && now_s >= t.fiat_fetched_s && now_s - t.fiat_fetched_s < ttl
+}
+
+/// Quote day for one non-USD fiat code, or 0 when still on the built-in reference rate.
+@budget(max_heap_allocs: 0)
+priv fn rates_fiat_code_day(t: RateTable, code: str) -> i64 {
+    if rates_core_fiat_index(code) is .Some(idx) { return t.fiat_updated_day[idx] }
+    if rates_extra_fiat_index(t, code) is .Some(idx) { return t.extra_fiat[idx].day }
+    0
+}
+
+/// Oldest quote day across the non-USD legs of a fiat pair, or 0 when either leg is a built-in rate.
+@budget(max_heap_allocs: 0)
+priv fn rates_fiat_pair_day(t: RateTable, from_code: str, to_code: str) -> i64 {
+    let from_usd = from_code == "USD"
+    let to_usd = to_code == "USD"
+    if from_usd && to_usd { return t.fiat_day }
+    if from_usd { return rates_fiat_code_day(t, to_code) }
+    if to_usd { return rates_fiat_code_day(t, from_code) }
+    std.num.min(rates_fiat_code_day(t, from_code), rates_fiat_code_day(t, to_code))
 }
 
 @budget(max_heap_allocs: 0)
@@ -239,15 +268,16 @@ priv fn rates_extra_fiat_index(rates: RateTable, word: str) -> Option<u64> {
 
 /// Insert or update an extra fiat rate (deduplicated by `code`), returning false once the total
 /// fiat cap (`RATES_FIAT_MAX`) is reached.
-priv fn rates_set_extra_fiat(mut extra: Vec<ExtraFiatRate>, code: str, usd_per: f64) -> bool {
+priv fn rates_set_extra_fiat(mut extra: Vec<ExtraFiatRate>, code: str, usd_per: f64, day: i64) -> bool {
     for i: u64 in 0..extra.len() {
         if extra[i].code == code {
             extra[i].usd_per = usd_per
+            extra[i].day = day
             return true
         }
     }
     if RATES_FIAT_CODES.len() + extra.len() >= RATES_FIAT_MAX { return false }
-    extra.push(ExtraFiatRate { code: code.clone(), usd_per })
+    extra.push(ExtraFiatRate { code: code.clone(), usd_per, day })
     true
 }
 
@@ -266,7 +296,8 @@ priv fn rates_apply_wire_record(mut rs: RatesState, raw: str, now_s: i64) -> boo
     let cols: Vec<str> = std.text.split(raw[0..end].clone(), "\t")
     if cols.len() == 0 { return false }
     match cols[0] {
-        "FIAT" => {
+        "FIAT" | "FIAT_PARTIAL" => {
+            let partial = cols[0] == "FIAT_PARTIAL"
             rs.fiat_in_flight = false
             let day: i64 = if cols.len() > 1 {
                 match dt_parse_iso_date(cols[1]) {
@@ -283,8 +314,9 @@ priv fn rates_apply_wire_record(mut rs: RatesState, raw: str, now_s: i64) -> boo
                 let inv = rates_inverse_f64(pair[1]) ?? continue
                 if rates_core_fiat_index(pair[0]) is .Some(idx) {
                     rs.table.fiat_usd_per[idx] = inv
+                    rs.table.fiat_updated_day[idx] = day
                     valid = valid + 1
-                } else if rates_set_extra_fiat(mut rs.table.extra_fiat, pair[0], inv) {
+                } else if rates_set_extra_fiat(mut rs.table.extra_fiat, pair[0], inv, day) {
                     valid = valid + 1
                 }
             }
@@ -293,6 +325,7 @@ priv fn rates_apply_wire_record(mut rs: RatesState, raw: str, now_s: i64) -> boo
             rs.table.fiat_usd_per[0] = 1.0
             rs.table.fiat_day = day
             rs.table.fiat_fetched_s = now_s
+            rs.table.fiat_partial = partial
             rs.fiat_attempt_s = 0
             true
         }
@@ -342,6 +375,8 @@ priv fn rates_encode_cache_tsv(rs: RatesState) -> str {
     buf.push_i64(rs.table.fiat_fetched_s)
     buf.push_byte('\t')
     buf.push_i64(rs.fiat_attempt_s)
+    buf.push_byte('\t')
+    buf.push_byte(if rs.table.fiat_partial { '1' } else { '0' })
     buf.push_byte('\n')
     buf.push_str("CRYPTO_META")
     buf.push_byte('\t')
@@ -355,6 +390,8 @@ priv fn rates_encode_cache_tsv(rs: RatesState) -> str {
         buf.push_str(rates_fiat_code(i))
         buf.push_byte('\t')
         rates_push_f64(mut buf, rs.table.fiat_usd_per[i])
+        buf.push_byte('\t')
+        buf.push_i64(rs.table.fiat_updated_day[i])
         buf.push_byte('\n')
     }
     for i: u64 in 0..rs.table.extra_fiat.len() {
@@ -363,6 +400,8 @@ priv fn rates_encode_cache_tsv(rs: RatesState) -> str {
         buf.push_str(rs.table.extra_fiat[i].code)
         buf.push_byte('\t')
         rates_push_f64(mut buf, rs.table.extra_fiat[i].usd_per)
+        buf.push_byte('\t')
+        buf.push_i64(rs.table.extra_fiat[i].day)
         buf.push_byte('\n')
     }
     for i: u64 in 0..14 {
@@ -394,6 +433,7 @@ priv fn rates_decode_cache_tsv(raw: str) -> RatesState {
                 rs.table.fiat_day = std.num.parse_i64(cols[1]) ?? 0
                 rs.table.fiat_fetched_s = std.num.parse_i64(cols[2]) ?? 0
                 rs.fiat_attempt_s = std.num.parse_i64(cols[3]) ?? 0
+                rs.table.fiat_partial = cols.len() >= 5 && cols[4] == "1"
             }
             "CRYPTO_META" => if cols.len() >= 3 {
                 rs.table.crypto_fetched_s = std.num.parse_i64(cols[1]) ?? 0
@@ -401,15 +441,18 @@ priv fn rates_decode_cache_tsv(raw: str) -> RatesState {
             }
             "F" => if cols.len() >= 3 {
                 if rates_positive_f64(cols[2]) is .Some(v) {
+                    // Legacy three-column rows have no reliable per-currency quote day.
+                    let row_day = if cols.len() >= 4 { std.num.parse_i64(cols[3]) ?? 0 } else { 0 }
                     if rates_core_fiat_index(cols[1]) is .Some(idx) {
                         rs.table.fiat_usd_per[idx] = v
+                        rs.table.fiat_updated_day[idx] = row_day
                         let bit: u64 = 1 << idx
                         if (core_mask & bit) == 0 {
                             core_mask = core_mask | bit
                             core_count = core_count + 1
                         }
                     } else if rates_is_fiat_code(cols[1]) {
-                        let _ = rates_set_extra_fiat(mut rs.table.extra_fiat, cols[1], v)
+                        let _ = rates_set_extra_fiat(mut rs.table.extra_fiat, cols[1], v, row_day)
                     }
                 }
             }

@@ -154,9 +154,10 @@ priv fn app_present(host: HostHandle, mut st: LauncherState, mut vs: LauncherVie
         else { app_ime_cursor(st, host) }
     }
     host_weather_sync(host, mut st, t_ns)
+    app_clip_stage_visible_images(st)
     app_encode_frame(mut st, mut vs, t_ns)
     let want_h = vs.panel_h.round().to_u64()
-    if want_h != vs.host_panel_h {
+    if want_h != vs.host_panel_h && (!(st.mode is ViewMode.Camera) || !st.platform.is_macos() || st.headless) {
         host_set_panel_height(host, want_h, true)
         vs.host_panel_h = want_h
     }
@@ -251,6 +252,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
     let was_translate = st.mode is ViewMode.Translate
     let was_scratchpad = st.mode is ViewMode.Scratchpad
     let was_onboarding = st.mode is ViewMode.Onboarding
+    let was_camera = st.mode is ViewMode.Camera
     let was_actions = st.overlay.actions.open
     let was_card_none = st.overlay.card is PanelCard.None
     let kind = host_event_kind(ev)
@@ -258,6 +260,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
         HostEventKind.Down | HostEventKind.Scroll | HostEventKind.Move) { return () }
     if !st.rt.stale_actions_in_batch && (kind is HostEventKind.Down | HostEventKind.Blur | HostEventKind.Key | HostEventKind.Text | HostEventKind.Commit) {
         vs.audio_scrub = .None
+        vs.file_drag = .None
         let sb_cancelled = app_scrollbar_drag_cancel(mut st, mut vs, latest_t)
         let td_cancelled = app_text_drag_end(mut vs)
         if (sb_cancelled || td_cancelled) && (kind is HostEventKind.Key) && ev.a == KEY_ESCAPE.to_i32() {
@@ -329,6 +332,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
             }
         }
         HostEventKind.Blur => {
+            if st.overlay.actions.recording() { RecorderDoubleTap.reset(mut st.overlay.actions.rec.dt) }
             app_pin_drag_cancel(mut st, mut vs, latest_t)
             app_apply_blur(mut st, host, host_should_suppress_blur(host))
         }
@@ -336,10 +340,11 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
             if st.visible {
                 let px = ev.a.to_f32() / 16.0
                 let py = ev.b.to_f32() / 16.0
-                let inside = px >= 0.0 && px <= PANEL_W && py >= 0.0 && py <= PANEL_H
+                let (pw, ph) = app_panel_size(st)
+                let inside = px >= 0.0 && px <= pw && py >= 0.0 && py <= ph
                 if app_scrollbar_drag_move(mut st, mut vs, py, latest_t) {
                     if st.mode is ViewMode.Schedule { app_maybe_extend_schedule(mut st, host) }
-                } else if app_text_drag_move(mut st, mut vs, host, px) {
+                } else if app_text_drag_move(mut st, mut vs, host, px, py) {
                     ()
                 } else if st.mode is ViewMode.Weather && !(st.scenery.drag is WeatherDrag.None) {
                     weather_scene_move(mut st, px, py, false)
@@ -350,16 +355,8 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
                     vs.ptr_y = py
                     vs.ptr_in = inside
                     app_handle_paste_deck_move(mut st, host, px, py)
-                } else if st.mode is ViewMode.Translate && st.live.translator.dragging {
-                    vs.ptr_x = px
-                    vs.ptr_y = py
-                    vs.ptr_in = inside
-                    tr_place_pointer(mut st, px, py, true)
-                } else if st.mode is ViewMode.Scratchpad && st.live.scratchpad.dragging {
-                    vs.ptr_x = px
-                    vs.ptr_y = py
-                    vs.ptr_in = inside
-                    sp_place_pointer(mut st, px, py, true)
+                } else if app_file_drag_move(mut st, mut vs, host, px, py, latest_t) {
+                    vs.ptr_in = false
                 } else if app_pin_drag_move(mut st, mut vs, host, py, latest_t) {
                     vs.ptr_in = false
                 } else if !inside {
@@ -382,7 +379,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
                             vs.hover_sig = sig
                             st.dirty = true
                         }
-                        if hit_test_actions_popover(px, py, st.overlay.actions) is .Some(ai) {
+                        if hit_test_actions_popover_in(px, py, st.overlay.actions, pw, ph) is .Some(ai) {
                             if ai != st.overlay.actions.selected {
                                 st.overlay.actions.selected = ai
                                 st.dirty = true
@@ -420,6 +417,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
         }
         HostEventKind.Down => if st.visible { app_handle_mouse_down(mut st, mut vs, host, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, ev.mods, latest_t) }
         HostEventKind.Scroll => if st.visible {
+            vs.file_drag = .None
             app_handle_host_scroll(mut st, mut vs, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, latest_t)
             if st.mode is ViewMode.Schedule { app_maybe_extend_schedule(mut st, host) }
         }
@@ -459,10 +457,17 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
             }
         }
         HostEventKind.Resize => {
-            let ev_h = if ev.b > 0 { (ev.b.to_f32() / 16.0).round().to_u64() } else { 0 }
-            if st.visible && (st.platform.is_windows() || vs.host_panel_h == 0 || ev_h != vs.host_panel_h) { st.dirty = true }
+            let ev_w = if ev.a > 0 { ev.a.to_f32() / 16.0 } else { 0.0 }
+            let ev_h_f = if ev.b > 0 { ev.b.to_f32() / 16.0 } else { 0.0 }
+            if st.mode is ViewMode.Camera && st.platform.is_macos() {
+                if CameraState.set_view_size(mut st.live.cam, ev_w, ev_h_f) || st.visible { st.dirty = true }
+            } else {
+                let ev_h = ev_h_f.round().to_u64()
+                if st.visible && (st.platform.is_windows() || vs.host_panel_h == 0 || ev_h != vs.host_panel_h) { st.dirty = true }
+            }
         }
         HostEventKind.Focus => {
+            if st.overlay.actions.recording() { RecorderDoubleTap.reset(mut st.overlay.actions.rec.dt) }
             app_refresh_reduced_motion(mut st)
             st.panel.blur_deferred = false
             app_check_ax_primer(mut st, host, latest_t)
@@ -488,7 +493,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
             } else if !held && st.panel.cmd_held {
                 st.release_cmd()
             }
-            if st.overlay.actions.recording() { app_recorder_mods(mut st, ev.mods) }
+            if st.overlay.actions.recording() { app_recorder_mods_event(mut st, mut vs, host, ev.mods, latest_t) }
             app_windows_mods(mut st, host, ev.mods)
         }
         HostEventKind.Up => if st.visible {
@@ -496,9 +501,8 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
             let py = ev.b.to_f32() / 16.0
             if !app_scrollbar_drag_up(mut st, mut vs, px, py, latest_t) && !app_text_drag_end(mut vs) {
                 if st.mode is ViewMode.Weather { weather_scene_move(mut st, px, py, true) }
-                st.live.translator.dragging = false
-                st.live.scratchpad.dragging = false
                 app_pin_drag_up(mut st, mut vs, host, px, py, latest_t)
+                app_file_drag_up(mut st, mut vs, host, px, py, latest_t)
                 if st.mode is ViewMode.Audio && vs.audio_scrub is .Some {
                     app_audio_scrub(mut st, mut vs, host, px, py, true, latest_t)
                 } else if st.mode is ViewMode.Clipboard && st.overlay.paste_deck.open && st.overlay.paste_deck.dragging {
@@ -512,8 +516,6 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
     if !st.visible || st.overlay.actions.open != was_actions || (st.overlay.card is PanelCard.None) != was_card_none {
         st.scenery.drag = .None
         vs.pop_scroll_acc = 0.0
-        st.live.translator.dragging = false
-        st.live.scratchpad.dragging = false
         LauncherViewState.clear_pointer(mut vs)
     } else {
         if vs.sb_drag is .Some && !app_scrollbar_drag_valid(st, vs) {
@@ -528,10 +530,18 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
     if was_scratchpad && !(st.mode is ViewMode.Scratchpad) { app_scratchpad_leave(mut st, host) }
     if !app_query_ime_target(st) { app_discard_query_preedit(mut st, host) }
     if was_onboarding != (st.mode is ViewMode.Onboarding) { app_sync_window_level(st, host) }
+    if was_camera != (st.mode is ViewMode.Camera) {
+        if was_camera {
+            st.live.cam.view_w = PANEL_W
+            st.live.cam.view_h = PANEL_H
+            vs.host_panel_h = PANEL_H.to_u64()
+        }
+        app_sync_panel_resizable(st, host)
+    }
     app_resume_hotkeys_after_recorder(mut st, host)
 }
 
-priv fn app_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+priv fn app_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
     // Drain any OS URL event queued during launch before frame 0 shows the panel.
     app_drain_control_requests(mut st, mut vs, host, std.sys.Clock.now(), true)
     app_present(host, mut st, mut vs, std.sys.Clock.now())
@@ -556,7 +566,7 @@ priv fn app_next_wait_ms(st: LauncherState, vs: LauncherViewState) -> u64 needs 
 }
 
 /// Keep one owner of scan scheduling across the normal and resident dev loops.
-pub fn app_step_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, wait_ms: u64, mut ev_buf: [ui.HostEvent], mut clip_buf: [u8]) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+pub fn app_step_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, wait_ms: u64, mut ev_buf: [ui.HostEvent], mut clip_buf: [u8]) needs { AppServices, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
     app_pump_frame(host, mut st, mut vs, wait_ms, mut ev_buf, mut clip_buf)
     app_notes_save_step(host, mut st, mut vs, mut ev_buf, mut clip_buf)
     if app_notes_scan_due(st) {
@@ -612,6 +622,7 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
     if st.screenshots.in_flight || st.screenshots.due_ns > 0 { app_screenshots_tick(mut st, host, now_epoch_s(), latest_t) }
     app_maybe_fetch_selected_link(mut st, host, latest_t, now_epoch_s())
     app_clip_files_check_selected(mut st, host)
+    app_sync_selected_clip_image_path(mut st)
     app_prefetch_menu_items(mut st, vs.hover_row, host)
     app_chat_check_idle_reset(mut st, host, latest_t)
     app_oc_tick(mut st, host, latest_t)
@@ -658,6 +669,7 @@ pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewSta
     if st.mode is ViewMode.Scratchpad || st.live.scratchpad.dirty { app_scratchpad_leave(mut st, host) }
     app_plugin_hooks_close_all(mut st, host)
     app_gif_leave(mut st, host)
+    if !st.storage.cleanup.moving { app_storage_stop(mut st, host) }
     app_dev_session_flush(mut st, vs, host)
     app_watch_stop(mut st, host)
     app_save_panel_positions(mut st, host)
@@ -667,11 +679,13 @@ pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewSta
         let sid = ChatState.session_id(st.chat)
         app_oc_delete(mut st, host, sid)
     }
+    app_flush_import_undo_unlinks(mut st)
+    app_clip_crypto_clear(mut st)
     app_system_shutdown(mut st)
     if close_host { host_close(host) } else { host_set_plugin_menu_bar(host, 0, "") }
 }
 
-priv fn app_boot_and_run(host: HostHandle, args: Vec<str>, options: CliOptions) -> u8 needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+priv fn app_boot_and_run(host: HostHandle, args: Vec<str>, options: CliOptions) -> u8 needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
     let (st, vs) = app_boot(host, args, options, false)
     if st.should_quit {
         let code: u8 = if options.headless_daemon { 1 } else { 0 }
@@ -682,7 +696,7 @@ priv fn app_boot_and_run(host: HostHandle, args: Vec<str>, options: CliOptions) 
     0
 }
 
-priv fn app_main(args: Vec<str>) -> u8 needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env, std.sys.Stdio } {
+priv fn app_main(args: Vec<str>) -> u8 needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, DarwinIoPolicy, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env, std.sys.Stdio } {
     let sub_home = get_store_home_dir()
     if cli_try_opencode_url_subcommand(args, sub_home) is .Some(code) {
         return code
@@ -767,7 +781,7 @@ pub fn main() -> u8 {
             // inside the host layer that provides `Env`.
             provide { std.os.Argv } {
                 let args: Vec<str> = std.os.args()
-                provide { ui.WindowHost, switchblade_host.DesktopHost, AppLive, std.tasks.PoolTasks } {
+                provide { ui.WindowHost, switchblade_host.DesktopHost, DarwinIoPolicy, AppLive, std.tasks.PoolTasks } {
                     app_main(args)
                 }
             }

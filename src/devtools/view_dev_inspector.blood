@@ -68,6 +68,12 @@ priv fn dev_inspect_cache_matches(di: DevInspectState, query: str, now_s: i64, t
     }
 }
 
+/// Measured wrap width inside the Dev Inspector detail card, leaving 1 pt for span-boundary rounding.
+@budget(max_heap_allocs: 0)
+priv fn dev_inspect_body_max_w() -> f32 {
+    std.num.max(dev_inspect_card_rect().w - 29.0, 1.0)
+}
+
 priv fn dev_inspect_build_body(m: DevInspectModel, cols: u64) -> DevInspectBody {
     if m.kind_badge == "JWT" || m.kind_badge == "JSON" {
         let code_lines = syntax_highlight_lines(m.copy_all, 160, cols)
@@ -88,6 +94,27 @@ priv fn dev_inspect_build_body(m: DevInspectModel, cols: u64) -> DevInspectBody 
     }
 }
 
+priv fn dev_inspect_build_body_w(m: DevInspectModel, cols: u64) -> DevInspectBody needs { TextMeasure } {
+    let max_w = dev_inspect_body_max_w()
+    if m.kind_badge == "JWT" || m.kind_badge == "JSON" {
+        let code_lines = syntax_highlight_lines_w(m.copy_all, 160, cols, max_w, TYPE_CHIP)
+        let line_count = code_lines.len()
+        DevInspectBody { valid: true, measured: true, cols, is_code: true, code_lines, line_count }
+    } else {
+        let text_lines: Vec<str> = []
+        for raw_ln in m.body_lines {
+            let parts = clip_preview_lines_w(raw_ln, 16, cols, max_w, TYPE_CHIP, 4)
+            if parts.len() == 0 {
+                text_lines.push("")
+            } else {
+                text_lines.append_move(move parts)
+            }
+        }
+        let line_count = text_lines.len()
+        DevInspectBody { valid: true, measured: true, cols, is_code: false, text_lines, line_count }
+    }
+}
+
 priv fn dev_inspect_body_max_scroll_for(has_swatch: bool, line_count: u64) -> f32 {
     let card = dev_inspect_card_rect()
     let vis_h: f32 = if has_swatch { card.h - DEV_INSPECT_SWATCH_H - 36.0 } else { card.h - 24.0 }
@@ -103,13 +130,25 @@ priv fn dev_inspect_cached_target_tz(di: DevInspectState, query: str, tz_offset_
     }
 }
 
-priv fn app_dev_inspect_ensure_with_target(mut st: LauncherState, eff_now_s: i64, tz: i64, target_tz: Option<i64>) -> bool {
-    if dev_inspect_cache_matches(st.overlay.dev_inspect, st.query, eff_now_s, tz)
-        && st.overlay.dev_inspect.cache_target_tz_offset_s == target_tz {
-        return st.overlay.dev_inspect.cache_model is .Some
+priv fn dev_inspect_cached_cron_offsets(di: DevInspectState, query: str, now_s: i64, tz_offset_s: i64) -> Vec<i64> {
+    if di.cache_valid && di.cache_query == query && di.cache_tz_offset_s == tz_offset_s
+        && dt_floor_div(di.cache_now_s + tz_offset_s, 60) == dt_floor_div(now_s + tz_offset_s, 60) {
+        di.cache_cron_offsets_s.clone()
+    } else {
+        []
     }
-    let built = dev_inspect_build_tz(st.query, eff_now_s, tz, target_tz)
+}
+
+/// Refresh the cached model and return `(has_model, need_body)`.
+priv fn app_dev_inspect_ensure_model(mut st: LauncherState, eff_now_s: i64, tz: i64, target_tz: Option<i64>, cron_offsets: Vec<i64>) -> (bool, bool) {
+    if dev_inspect_cache_matches(st.overlay.dev_inspect, st.query, eff_now_s, tz)
+        && st.overlay.dev_inspect.cache_target_tz_offset_s == target_tz
+        && st.overlay.dev_inspect.cache_cron_offsets_s == cron_offsets {
+        return (st.overlay.dev_inspect.cache_model is .Some, false)
+    }
+    let built = dev_inspect_build_tz(st.query, eff_now_s, tz, target_tz, cron_offsets)
     let has_model = built is .Some
+    let need_body = false
     if built is .Some(m) {
         let is_code = m.kind_badge == "JWT" || m.kind_badge == "JSON"
         let same_copy: bool = if is_code {
@@ -122,10 +161,7 @@ priv fn app_dev_inspect_ensure_with_target(mut st: LauncherState, eff_now_s: i64
             && st.overlay.dev_inspect.cache_body.valid
             && st.overlay.dev_inspect.cache_body.is_code
             && st.overlay.dev_inspect.cache_body.cols == DEV_INSPECT_BODY_COLS
-        if !reuse_code {
-            st.overlay.dev_inspect.cache_body = dev_inspect_build_body(m, DEV_INSPECT_BODY_COLS)
-            st.overlay.dev_inspect.cache_body_gen = st.overlay.dev_inspect.cache_body_gen + 1
-        }
+        need_body = !reuse_code
     } else {
         st.overlay.dev_inspect.cache_body = DevInspectBody {}
     }
@@ -136,26 +172,45 @@ priv fn app_dev_inspect_ensure_with_target(mut st: LauncherState, eff_now_s: i64
     st.overlay.dev_inspect.cache_now_s = eff_now_s
     st.overlay.dev_inspect.cache_tz_offset_s = tz
     st.overlay.dev_inspect.cache_target_tz_offset_s = target_tz
-    has_model
+    st.overlay.dev_inspect.cache_cron_offsets_s = cron_offsets.clone()
+    (has_model, need_body)
 }
 
-/// Ensure `st.overlay.dev_inspect`'s cached model and wrapped/highlighted body match
-/// `(st.query, now_s, st.rt.tz_offset_s)` and any target-instant DST offset. Returns true when a model is present.
-priv fn app_dev_inspect_ensure(mut st: LauncherState, now_s: i64) -> bool needs { std.sys.Clock } {
+/// Ensure `st.overlay.dev_inspect`'s cached model and width-measured wrapped/highlighted body match
+/// `(st.query, now_s, st.rt.tz_offset_s)` and any target-instant DST offsets. Returns true when a model is present.
+priv fn app_dev_inspect_ensure(mut st: LauncherState, now_s: i64) -> bool needs { TextMeasure, std.sys.Clock } {
     if now_s > 0 { st.live.last_clock_s = now_s }
     let eff_now_s = app_dev_inspect_now_s(st)
     let tz = st.rt.tz_offset_s
     let target_tz = di_timestamp_target_offset_s(st.query, eff_now_s, tz)
-    app_dev_inspect_ensure_with_target(mut st, eff_now_s, tz, target_tz)
+    let cron_offsets = di_cron_run_offsets_s(st.query, eff_now_s, tz)
+    let (has_model, need_body) = app_dev_inspect_ensure_model(mut st, eff_now_s, tz, target_tz, cron_offsets)
+    if has_model && (need_body || !st.overlay.dev_inspect.cache_body.measured) {
+        if st.overlay.dev_inspect.cache_model is .Some(m) {
+            let body = dev_inspect_build_body_w(m, DEV_INSPECT_BODY_COLS)
+            st.overlay.dev_inspect.cache_body = body
+            st.overlay.dev_inspect.cache_body_gen = st.overlay.dev_inspect.cache_body_gen + 1
+        }
+    }
+    has_model
 }
 
-/// Pure cache ensure for scroll handlers without `std.sys.Clock`; preserves any cached target DST
-/// offset for the same `(query, tz_offset_s)`.
+/// Pure cache ensure for scroll handlers without `TextMeasure` or `std.sys.Clock`; preserves any
+/// cached target DST offsets for the same `(query, tz_offset_s)`.
 priv fn app_dev_inspect_ensure_cached(mut st: LauncherState) -> bool {
     let eff_now_s = app_dev_inspect_now_s(st)
     let tz = st.rt.tz_offset_s
     let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, tz)
-    app_dev_inspect_ensure_with_target(mut st, eff_now_s, tz, target_tz)
+    let cron_offsets = dev_inspect_cached_cron_offsets(st.overlay.dev_inspect, st.query, eff_now_s, tz)
+    let (has_model, need_body) = app_dev_inspect_ensure_model(mut st, eff_now_s, tz, target_tz, cron_offsets)
+    if has_model && need_body {
+        if st.overlay.dev_inspect.cache_model is .Some(m) {
+            let body = dev_inspect_build_body(m, DEV_INSPECT_BODY_COLS)
+            st.overlay.dev_inspect.cache_body = body
+            st.overlay.dev_inspect.cache_body_gen = st.overlay.dev_inspect.cache_body_gen + 1
+        }
+    }
+    has_model
 }
 
 priv fn app_dev_inspect_model(st: LauncherState) -> Option<DevInspectModel> {
@@ -167,7 +222,8 @@ priv fn app_dev_inspect_model(st: LauncherState) -> Option<DevInspectModel> {
         }
     }
     let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, st.rt.tz_offset_s)
-    dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz)
+    let cron_offsets = dev_inspect_cached_cron_offsets(st.overlay.dev_inspect, st.query, now_s, st.rt.tz_offset_s)
+    dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz, cron_offsets)
 }
 
 priv fn app_hit_dev_inspect_row(st: LauncherState, px: f32, py: f32) -> Option<u64> {
@@ -180,12 +236,13 @@ priv fn app_hit_dev_inspect_row(st: LauncherState, px: f32, py: f32) -> Option<u
         }
     }
     let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, st.rt.tz_offset_s)
-    let m = dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz) ?? return .None
+    let cron_offsets = dev_inspect_cached_cron_offsets(st.overlay.dev_inspect, st.query, now_s, st.rt.tz_offset_s)
+    let m = dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz, cron_offsets) ?? return .None
     hit_test_dev_inspect_row(m.fields, px, py, sy)
 }
 
 /// Synchronize `st.overlay.dev_inspect` whenever Root's query, scope, or mode changes.
-priv fn app_dev_inspect_sync(mut st: LauncherState, now_s: i64) needs { std.sys.Clock } {
+priv fn app_dev_inspect_sync(mut st: LauncherState, now_s: i64) needs { TextMeasure, std.sys.Clock } {
     if now_s > 0 { st.live.last_clock_s = now_s }
     if !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) || st.input.active_arg is .Some {
         DevInspectState.close(mut st.overlay.dev_inspect)
@@ -220,7 +277,7 @@ priv fn app_dev_inspect_sync(mut st: LauncherState, now_s: i64) needs { std.sys.
 }
 
 /// Toggle `st.overlay.dev_inspect.open` on `⇥` in Root.
-priv fn app_dev_inspect_toggle(mut st: LauncherState, mut vs: LauncherViewState, now_s: i64) needs { std.sys.Clock } {
+priv fn app_dev_inspect_toggle(mut st: LauncherState, mut vs: LauncherViewState, now_s: i64) needs { TextMeasure, std.sys.Clock } {
     if now_s > 0 { st.live.last_clock_s = now_s }
     if st.overlay.dev_inspect.open {
         DevInspectState.close(mut st.overlay.dev_inspect)
@@ -548,10 +605,10 @@ priv fn app_render_dev_inspector_cached(
             .Some(dev_m) => {
                 let sopts = SearchInputOptions { sel_all: options.query_sel_all, hide_caret: st.overlay.actions.open || card_open }
                 view_emit_search_input(mut vs, st.query, st.input.query_w, ROOT_SEARCH_PLACEHOLDER, SPINE_X, PANEL_W - SPINE_X * 2.0, sopts, full_clip)
-                if st.overlay.dev_inspect.cache_body.valid && st.overlay.dev_inspect.cache_body.cols == DEV_INSPECT_BODY_COLS {
+                if st.overlay.dev_inspect.cache_body.valid && st.overlay.dev_inspect.cache_body.measured && st.overlay.dev_inspect.cache_body.cols == DEV_INSPECT_BODY_COLS {
                     render_dev_inspector_with_body(mut vs, dev_m, st.overlay.dev_inspect.cache_body, sel, sy, bsy, st.panel.glass, st.overlay.actions.open, st.overlay.toast, full_clip)
                 } else {
-                    let body = dev_inspect_build_body(dev_m, DEV_INSPECT_BODY_COLS)
+                    let body = dev_inspect_build_body_w(dev_m, DEV_INSPECT_BODY_COLS)
                     render_dev_inspector_with_body(mut vs, dev_m, body, sel, sy, bsy, st.panel.glass, st.overlay.actions.open, st.overlay.toast, full_clip)
                 }
                 true
@@ -560,10 +617,11 @@ priv fn app_render_dev_inspector_cached(
         }
     }
     let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, st.rt.tz_offset_s)
-    if dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz) is .Some(dev_m) {
+    let cron_offsets = dev_inspect_cached_cron_offsets(st.overlay.dev_inspect, st.query, now_s, st.rt.tz_offset_s)
+    if dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz, cron_offsets) is .Some(dev_m) {
         let sopts = SearchInputOptions { sel_all: options.query_sel_all, hide_caret: st.overlay.actions.open || card_open }
         view_emit_search_input(mut vs, st.query, st.input.query_w, ROOT_SEARCH_PLACEHOLDER, SPINE_X, PANEL_W - SPINE_X * 2.0, sopts, full_clip)
-        let body = dev_inspect_build_body(dev_m, DEV_INSPECT_BODY_COLS)
+        let body = dev_inspect_build_body_w(dev_m, DEV_INSPECT_BODY_COLS)
         render_dev_inspector_with_body(mut vs, dev_m, body, sel, sy, bsy, st.panel.glass, st.overlay.actions.open, st.overlay.toast, full_clip)
         true
     } else {

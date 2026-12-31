@@ -88,10 +88,13 @@ test "stock demo fixtures cover AMZN, NVDA, AAPL, BTC-USD across ranges and hit-
     assert amzn.status is StockStatus.Ready && amzn.points.len() >= 10
     let amzn_1y = stock_demo_quote("AMZN", StockRange.Y1, 1000)
     assert amzn_1y.range == StockRange.Y1 && amzn_1y.prev_close_cents < amzn.prev_close_cents
+    assert amzn_1y.session_prev_close_cents == amzn.session_prev_close_cents && amzn_1y.session_prev_close_cents == 25835
     let row = stock_build_root_row(amzn, "AMZN")
     assert row.kind is DisplayRowKind.Stock
     assert row.title == "$262.47" && row.copy_text == "$262.47"
     assert row.url == "https://finance.yahoo.com/quote/AMZN"
+    assert stock_yahoo_url("BRK.B") == "https://finance.yahoo.com/quote/BRK-B"
+    assert stock_yahoo_url("VOD.L") == "https://finance.yahoo.com/quote/VOD.L"
     let r2 = stock_range_pill_rect(2)
     assert hit_test_stock_range_pill(r2.x + r2.w * 0.5, r2.y + r2.h * 0.5) == Option<StockRange>.Some(StockRange.M1)
 }
@@ -109,4 +112,95 @@ test "stock_build_root_row distinguishes Idle from Loading and keeps 1D fallback
     assert stock_fmt_axis_time(0, 0) == "12:00a"
     assert stock_fmt_axis_time(0, -18_000) == "7:00p"
     assert stock_fmt_axis_time(12 * 3_600 + 5 * 60, 0) == "12:05p"
+}
+
+test "stock prices, deltas, volumes, and chart times follow the region (#1448)" {
+    let (de, de_ccy) = locale_resolve("", LocaleEnv { lang: "de_DE.UTF-8" })
+    let (us, _) = locale_resolve("", LocaleEnv { lang: "en_US.UTF-8" })
+    let (ind, _) = locale_resolve("", LocaleEnv { lang: "en_IN.UTF-8" })
+
+    let converted = if eval_convert_in("10000 usd to eur", RateTable.demo(), de_ccy, de) is .Some(a) { a.title.clone() } else { "" }
+    assert stock_fmt_price_in(925926, 2, "EUR", de) == "€9.259,26"
+    assert stock_fmt_price_in(925926, 2, "EUR", de) == converted
+    assert stock_fmt_price_in(925926, 2, "EUR", us) == "€9,259.26"
+    assert stock_fmt_price_in(15000025, 2, "INR", ind) == "INR 1,50,000.25"
+    assert stock_fmt_price_in(12595, 2, "GBp", de) == "125,95p"
+
+    let (de_delta, is_up, _) = stock_fmt_delta_in(26247, 25835, 2, "EUR", de)
+    assert is_up && de_delta == "▲ +€4,12 (+1,59%)"
+    assert stock_fmt_volume_in(42840000, de) == "42,8M"
+    assert stock_fmt_volume_in(1250000000, de) == "1,25B"
+    assert stock_fmt_volume_in(42840000, us) == "42.8M"
+
+    assert stock_fmt_axis_time_in(15 * 3_600 + 30 * 60, 0, de) == "15:30"
+    assert stock_fmt_axis_time_in(0, 0, de) == "00:00"
+    assert stock_fmt_axis_time_in(9 * 3_600 + 30 * 60, 0, de) == "09:30"
+    assert stock_fmt_axis_time_in(15 * 3_600 + 30 * 60, 0, us) == "3:30p"
+
+    let no_ts = StockQuote { status: StockStatus.Ready, points: [100, 110] }
+    assert stock_axis_labels_in(no_ts, StockRange.D1, de) == ["09:30", "11:30", "13:30", "16:00"]
+
+    let q = StockQuote {
+        status: StockStatus.Ready, symbol: "SAP.DE", name: "SAP SE", currency: "EUR", decimals: 2,
+        price_cents: 925926, prev_close_cents: 920000, session_prev_close_cents: 920000,
+        points: [920000, 925926], timestamps: [9 * 3_600 + 30 * 60, 15 * 3_600 + 30 * 60],
+        volume: 42840000,
+    }
+    let row = stock_build_root_row_in(q, "SAP.DE", de)
+    assert row.title == "€9.259,26"
+    let sv = LauncherViewState.new()
+    provide { TextMeasure.Fixed } {
+        view_emit_stock_card_in(mut sv, GlassConfig {}, row, q, StockRange.D1, de, vt_full())
+    }
+    assert vt_find_run(sv, "€9.259,26") is .Some
+    assert vt_find_run(sv, "15:30") is .Some
+    assert vt_find_run(sv, "42,8M") is .Some
+}
+
+test "stock row does not copy the ticker while loading or after failure (#1472)" {
+    let loading_row = stock_build_root_row(StockQuote { status: StockStatus.Loading, symbol: "TSLA" }, "TSLA")
+    let error_row = stock_build_root_row(StockQuote { status: StockStatus.Error, symbol: "TSLA", error_msg: "Quote unavailable" }, "TSLA")
+    assert loading_row.copy_text == "" && row_primary_label(loading_row) == "Fetch"
+    assert error_row.copy_text == "" && row_primary_label(error_row) == "Fetch"
+    assert build_stock_root_actions(true)[0].kind is RowActionKind.RefreshQuote
+    assert build_stock_root_actions(false)[0].kind is RowActionKind.CopyResult
+
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let st = test_launcher(ViewMode.Root, false)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 1 }
+        let q = st_dollar("TSLA")
+        st.visible = true
+        app_commit_query_edit(mut st, mut vs, host, (q, 5, 5))
+        assert st.rows.len() >= 1 && st.rows[0].copy_text == ""
+        assert app_copy_shortcut_action(st, false) is .None
+        let in_flight = HttpSimControl.requests().len()
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1_500_000_000)
+        assert st.overlay.toast == ""
+        assert HttpSimControl.requests().len() == in_flight
+
+        let answered: u64 = 0
+        for round in 0..2 {
+            let reqs = HttpSimControl.requests()
+            for i in answered..reqs.len() { HttpSimControl.push_event(sim_http_err(reqs[i].req_id, "network_error"), false) }
+            answered = reqs.len()
+            app_http_on_ready(mut st, mut vs, host, 2_000_000_000 + round)
+        }
+        assert st.live.stocks.quote.status is StockStatus.Error
+        assert st.rows[0].copy_text == ""
+        assert app_copy_shortcut_action(st, false) is .None
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyResult, 2_500_000_000)
+        assert st.overlay.toast == ""
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3_000_000_000)
+        assert st.overlay.toast == ""
+        assert HttpSimControl.requests().len() > answered
+
+        // A loaded quote still copies its formatted price.
+        let ready = stock_demo_quote("AMZN", StockRange.D1, 1000)
+        st.rows[0] = stock_build_root_row(ready, "AMZN")
+        assert st.rows[0].copy_text == "$262.47"
+        assert app_copy_shortcut_action(st, false) is .Some(RowActionKind.CopyResult)
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyResult, 4_000_000_000)
+        assert st.overlay.toast == "Copied $262.47"
+    } }
 }

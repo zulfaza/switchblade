@@ -30,7 +30,7 @@
 #define DICT_EV_MENU 9u
 #define DICT_MENU_READY 309
 #define DICT_WORD_CAP 96
-#define DICT_SLUG_CAP 96
+#define DICT_SLUG_CAP 256
 #define DICT_TSV_CAP 65536
 #define DICT_CACHE_TTL_SEC 2592000ull // 30 days, like dict_linux.c
 #define DICT_MEM_RING 32
@@ -97,13 +97,43 @@ static void dict_clean_field(const char *src, char *dst, size_t cap) {
     dst[o] = 0;
 }
 
+static size_t dict_utf8_encode(uint32_t cp, char *out);
+
+// Decode one non-ASCII UTF-8 scalar (2..4 bytes); returns 0 for invalid, overlong, or surrogate input.
+static size_t dict_utf8_decode(const uint8_t *s, size_t rem, uint32_t *cp_out) {
+    if (rem < 2u) return 0;
+    uint8_t b0 = s[0];
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if ((s[1] & 0xC0u) != 0x80u) return 0;
+        *cp_out = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        return 2u;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu && rem >= 3u) {
+        if ((s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return 0;
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(s[1] & 0x3Fu) << 6) | (uint32_t)(s[2] & 0x3Fu);
+        if (cp < 0x0800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0;
+        *cp_out = cp;
+        return 3u;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u && rem >= 4u) {
+        if ((s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u || (s[3] & 0xC0u) != 0x80u) return 0;
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(s[1] & 0x3Fu) << 12) |
+                      ((uint32_t)(s[2] & 0x3Fu) << 6) | (uint32_t)(s[3] & 0x3Fu);
+        if (cp < 0x10000u || cp > 0x10FFFFu) return 0;
+        *cp_out = cp;
+        return 4u;
+    }
+    return 0;
+}
+
 static bool dict_clean_word(const uint8_t *q, uint64_t len, char *word, size_t word_cap,
                             char *slug, size_t slug_cap) {
+    static const char hex[] = "0123456789abcdef";
     if (!q || len == 0 || len > 80u || !word || word_cap < 8u || !slug || slug_cap < 8u) return false;
     size_t o = 0, s = 0;
     bool prev_sp = true;
     bool any = false;
-    for (uint64_t i = 0; i < len; i++) {
+    for (uint64_t i = 0; i < len; ) {
         unsigned char c = q[i];
         if (c == ' ' || c == '\t') {
             if (!prev_sp && o + 1 < word_cap && s + 1 < slug_cap) {
@@ -111,6 +141,7 @@ static bool dict_clean_word(const uint8_t *q, uint64_t len, char *word, size_t w
                 slug[s++] = '_';
                 prev_sp = true;
             }
+            i++;
             continue;
         }
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -121,6 +152,32 @@ static bool dict_clean_word(const uint8_t *q, uint64_t len, char *word, size_t w
             slug[s++] = (lc == '\'' ? '_' : lc);
             prev_sp = false;
             any = true;
+            i++;
+            continue;
+        }
+        if (c >= 0x80u) {
+            uint32_t cp = 0;
+            size_t n = dict_utf8_decode(q + i, (size_t)(len - i), &cp);
+            // Allow non-ASCII letters and combining marks (e.g. naïve, café); reject C1 controls,
+            // Latin-1 symbols/operators, and Unicode line/BOM separators.
+            if (n == 0 || cp < 0x00C0u || cp == 0x00D7u || cp == 0x00F7u ||
+                cp == 0x2028u || cp == 0x2029u || cp == 0xFEFFu) {
+                return false;
+            }
+            if (cp >= 0x00C0u && cp <= 0x00DEu) cp += 0x20u;
+            char enc[4];
+            size_t en = dict_utf8_encode(cp, enc);
+            if (en == 0 || o + en >= word_cap || s + en * 3u >= slug_cap) return false;
+            for (size_t k = 0; k < en; k++) {
+                unsigned char eb = (unsigned char)enc[k];
+                word[o++] = (char)eb;
+                slug[s++] = '%';
+                slug[s++] = hex[eb >> 4];
+                slug[s++] = hex[eb & 0x0Fu];
+            }
+            prev_sp = false;
+            any = true;
+            i += (uint64_t)n;
             continue;
         }
         return false;
@@ -444,6 +501,7 @@ static void dict_add_defs(const char *json, DictBuf *b, bool *any) {
     const char *p = json;
     char cur_pos[64] = "";
     int defs = 0;
+    int sn = 1;
     while ((p = strstr(p, "\"partOfSpeech\"")) != NULL && defs < DICT_MAX_DEFS) {
         char pos_raw[96] = "";
         char pos[96] = "";
@@ -453,7 +511,6 @@ static void dict_add_defs(const char *json, DictBuf *b, bool *any) {
         bool emitted_pos = false;
         const char *next_pos = strstr(p + 14, "\"partOfSpeech\"");
         const char *dp = p;
-        int sn = 1;
         while ((dp = strstr(dp, "\"definition\"")) != NULL &&
                (!next_pos || dp < next_pos) && defs < DICT_MAX_DEFS) {
             char def_raw[512] = "";
@@ -473,6 +530,7 @@ static void dict_add_defs(const char *json, DictBuf *b, bool *any) {
                     dict_buf_appendf(b, "POS\t%s\t\n", pos);
                     snprintf(cur_pos, sizeof(cur_pos), "%s", pos);
                     emitted_pos = true;
+                    sn = 1;
                 }
                 dict_buf_appendf(b, "DEF\t%d\t0\t\t%s\t%s\t\n", sn, def, ex);
                 defs++;
@@ -701,6 +759,18 @@ static size_t dict_build_miss(const char *word, const char *sug_json, char *out,
     return b.len;
 }
 
+static size_t dict_build_err(char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    DictBuf b = { .buf = out, .cap = cap, .len = 0, .overflow = false };
+    out[0] = 0;
+    dict_buf_appendf(&b, "DICT_V1\tERR\t%s\n", DICT_SOURCE);
+    if (b.overflow) {
+        out[0] = 0;
+        return 0;
+    }
+    return b.len;
+}
+
 // ---------------------------------------------------------------------------
 // WinHTTP (bounded, HTTPS-only, system proxy, no cookies)
 // ---------------------------------------------------------------------------
@@ -727,8 +797,9 @@ static void dict_urlencode(const char *src, char *dst, size_t cap) {
     dst[o] = 0;
 }
 
-static char *dict_http_get(const char *url, size_t max_bytes, size_t *out_len) {
+static char *dict_http_get(const char *url, size_t max_bytes, size_t *out_len, bool *out_reached) {
     if (out_len) *out_len = 0;
+    if (out_reached) *out_reached = false;
     if (!url || !url[0] || max_bytes == 0 || max_bytes > 1024u * 1024u) return NULL;
     wchar_t wurl[2048];
     int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, wurl,
@@ -782,8 +853,11 @@ static char *dict_http_get(const char *url, size_t max_bytes, size_t *out_len) {
     DWORD status = 0;
     DWORD slen = sizeof(status);
     if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX) ||
-        status != 200) {
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &slen, WINHTTP_NO_HEADER_INDEX)) {
+        goto done;
+    }
+    if (status != 200) {
+        if (out_reached && status == 404) *out_reached = true;
         goto done;
     }
     body = (char *)malloc(max_bytes + 1u);
@@ -812,6 +886,7 @@ static char *dict_http_get(const char *url, size_t max_bytes, size_t *out_len) {
     }
     body[len] = 0;
     if (out_len) *out_len = len;
+    if (out_reached) *out_reached = true;
 
 done:
     if (req) WinHttpCloseHandle(req);
@@ -858,9 +933,10 @@ static DWORD WINAPI dict_worker(LPVOID param) {
     snprintf(u_sug, sizeof(u_sug), "https://api.datamuse.com/sug?s=%s&max=5", enc);
 
     size_t def_len = 0, syn_len = 0, wik_len = 0;
-    char *def_json = dict_http_get(u_def, DICT_HTTP_MAX_DEF, &def_len);
-    char *syn_json = dict_http_get(u_syn, DICT_HTTP_MAX_SYN, &syn_len);
-    char *wik_json = dict_http_get(u_wik, DICT_HTTP_MAX_WIK, &wik_len);
+    bool def_reached = false;
+    char *def_json = dict_http_get(u_def, DICT_HTTP_MAX_DEF, &def_len, &def_reached);
+    char *syn_json = dict_http_get(u_syn, DICT_HTTP_MAX_SYN, &syn_len, NULL);
+    char *wik_json = dict_http_get(u_wik, DICT_HTTP_MAX_WIK, &wik_len, NULL);
     (void)def_len;
     (void)syn_len;
     (void)wik_len;
@@ -870,11 +946,15 @@ static DWORD WINAPI dict_worker(LPVOID param) {
     bool ok = dict_build_ok(j->word, def_json, syn_json, wik_json, out, sizeof(out), &out_len);
     bool cache = dict_should_cache(ok, out, out_len, def_json, syn_json, wik_json);
     if (!ok) {
-        size_t sug_len = 0;
-        char *sug_json = dict_http_get(u_sug, DICT_HTTP_MAX_SUG, &sug_len);
-        (void)sug_len;
-        out_len = dict_build_miss(j->word, sug_json, out, sizeof(out));
-        free(sug_json);
+        if (!def_reached) {
+            out_len = dict_build_err(out, sizeof(out));
+        } else {
+            size_t sug_len = 0;
+            char *sug_json = dict_http_get(u_sug, DICT_HTTP_MAX_SUG, &sug_len, NULL);
+            (void)sug_len;
+            out_len = dict_build_miss(j->word, sug_json, out, sizeof(out));
+            free(sug_json);
+        }
     }
 
     free(def_json);

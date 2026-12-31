@@ -100,6 +100,17 @@ static inline WmWorkRect wm_clip_maximized_frame(WmWorkRect frame, WmWorkRect wo
     return out;
 }
 
+// Resolve the effective PID for an ApplicationFrameWindow (UWP/Store host frame).
+// Windows detaches the hosted CoreWindow child while a Store app is minimized, so a minimized
+// frame with no distinct CoreWindow child falls back to `frame_pid` (#1045); non-minimized frames
+// without a distinct CoreWindow child are empty ghosts and return 0.
+static inline uint32_t wm_resolve_app_frame_pid(uint32_t frame_pid, uint32_t core_pid,
+                                                int is_iconic) {
+    if (core_pid != 0u && core_pid != frame_pid) return core_pid;
+    if (is_iconic && frame_pid != 0u) return frame_pid;
+    return 0u;
+}
+
 // Only Focus may fall back to another visible window of the same process when the selected handle
 // is stale. Close and Minimize must target the exact (wid, pid) window so a closed selection never
 // redirects to a sibling window.

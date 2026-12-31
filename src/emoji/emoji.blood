@@ -6,6 +6,12 @@ priv const EMOJI_SCORE_NAME_EXACT: u64 = 10000
 priv const EMOJI_SCORE_OWN_EXACT: u64 = 9000
 priv const EMOJI_SCORE_NAME_PREFIX: u64 = 6000
 priv const EMOJI_SCORE_OWN_PREFIX: u64 = 5000
+priv const EMOJI_REGIONAL_A: u32 = 0x1F1E6
+priv const EMOJI_REGIONAL_Z: u32 = 0x1F1FF
+/// Exact two-letter ISO flag code (plus `uk` for `🇬🇧`), above name-word hits (4000 + 350) so `:us:`
+/// and `:uk:` beat `Flag Of The US Virgin Islands` and `Flag Of Ukraine`, and below name-prefix
+/// hits (5800+) so `fi` still ranks `Fire` first.
+priv const EMOJI_SCORE_FLAG_CODE: u64 = 5000
 priv const EMOJI_SCORE_NAME_WORD: u64 = 4000
 priv const EMOJI_SCORE_NAME_SUB: u64 = 2400
 priv const EMOJI_SCORE_FULL_NAME_BONUS: u64 = 2000
@@ -131,7 +137,7 @@ priv fn emoji_usage_key(glyph: str) -> str {
 }
 
 priv fn emoji_is_shortcode_byte(b: u8) -> bool {
-    std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b >= 0x80
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '+' || b >= 0x80
 }
 
 priv fn emoji_is_word_sep(b: u8) -> bool {
@@ -142,7 +148,7 @@ priv fn emoji_is_query_sep(b: u8) -> bool {
     std.text.is_ascii_space(b) || b == '_' || b == '-'
 }
 
-/// True for `:word` or `:word:` queries (leading `:`, optional trailing `:`, letters in any script, digits, `_` and `-`).
+/// True for `:word` or `:word:` queries (leading `:`, optional trailing `:`, letters in any script, digits, `_`, `-` and `+`).
 priv fn is_emoji_shortcode_query(query: str) -> bool {
     if query.len() < 2 || query.byte(0) != ':' {
         false
@@ -349,9 +355,34 @@ priv fn emoji_score_own(own: str, term: str) -> u64 {
     }
 }
 
+/// Lowercase two-letter ISO code when `glyph` is a pair of Unicode regional indicator symbols.
+priv fn emoji_flag_code_bytes(glyph: str) -> Option<(u8, u8)> {
+    if glyph.len() != 8 { return .None }
+    let d0 = std.text.decode_char(glyph, 0)
+    if d0.len != 4 { return .None }
+    let d1 = std.text.decode_char(glyph, 4)
+    if d1.len != 4 { return .None }
+    let c0: u32 = d0.c
+    let c1: u32 = d1.c
+    if c0 < EMOJI_REGIONAL_A || c0 > EMOJI_REGIONAL_Z || c1 < EMOJI_REGIONAL_A || c1 > EMOJI_REGIONAL_Z {
+        return .None
+    }
+    .Some(((c0 - EMOJI_REGIONAL_A).to_u8() + 'a', (c1 - EMOJI_REGIONAL_A).to_u8() + 'a'))
+}
+
+priv fn emoji_matches_flag_code(glyph: str, term: str) -> bool {
+    if term.len() != 2 { return false }
+    let (a, b) = emoji_flag_code_bytes(glyph) ?? return false
+    let t0 = term.byte(0)
+    let t1 = term.byte(1)
+    (t0 == a && t1 == b) || (a == 'g' && b == 'b' && t0 == 'u' && t1 == 'k')
+}
+
 priv fn emoji_score_term(e: EmojiEntry, term: str) -> u64 {
     if e.glyph == term || e.shown == term {
         EMOJI_SCORE_NAME_EXACT
+    } else if emoji_matches_flag_code(e.glyph, term) {
+        std.num.max(EMOJI_SCORE_FLAG_CODE, emoji_score_own(e.own, term))
     } else {
         let name_score = std.num.max(emoji_score_name(e.name_lower, term), emoji_score_own(e.own, term))
         if name_score > 0 {
@@ -456,6 +487,8 @@ priv fn emoji_fuzzy_score_term(e: EmojiEntry, term: str, char_ok: bool, typo_ok:
 priv fn emoji_score_single_survivor(e: EmojiEntry, term: str, glyph_hit: bool) -> u64 {
     let strict: u64 = if glyph_hit || e.name_compact == term {
         EMOJI_SCORE_NAME_EXACT
+    } else if emoji_matches_flag_code(e.glyph, term) {
+        std.num.max(EMOJI_SCORE_FLAG_CODE, emoji_score_own(e.own, term))
     } else {
         let sc = std.num.max(emoji_score_name(e.name_lower, term), emoji_score_own(e.own, term))
         if sc > 0 {

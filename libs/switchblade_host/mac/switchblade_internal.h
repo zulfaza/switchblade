@@ -122,6 +122,50 @@ bool     gui2_bluetooth_perm_prompt_active(void);
 // Open Browser Tabs Automation prompt (tabs_mac.m).
 bool     gui2_tabs_perm_prompt_active(void);
 
+// Bounded blur-suppression guard for async/non-modal permission prompts (matches the 60 s AX cap).
+// Prevents an ignored notification banner or stalled TCC callback from keeping the panel open forever.
+#define DESKTOP_PERM_SUPPRESS_MAX_NS (60uLL * 1000000000uLL)
+
+typedef struct {
+    uint32_t ignored_mask;
+    uint32_t seen_mask;
+    uint64_t since_ns;
+} DesktopPermGuard;
+
+static inline uint32_t desktop_perm_prompt_mask(void) {
+    return (gui2_camera_perm_prompt_active()       ? (1u << 0) : 0u) |
+           (gui2_sys_schedule_perm_prompt_active() ? (1u << 1) : 0u) |
+           (gui2_notify_perm_prompt_active()       ? (1u << 2) : 0u) |
+           (gui2_contacts_perm_prompt_active()     ? (1u << 3) : 0u) |
+           (gui2_bluetooth_perm_prompt_active()    ? (1u << 4) : 0u) |
+           (gui2_tabs_perm_prompt_active()         ? (1u << 5) : 0u);
+}
+
+static inline void desktop_perm_prompt_reset_on_show(DesktopPermGuard *g, uint32_t active_mask) {
+    g->ignored_mask = active_mask;
+    g->seen_mask = 0u;
+    g->since_ns = 0uLL;
+}
+
+static inline bool desktop_perm_prompt_suppresses(DesktopPermGuard *g, uint32_t active_mask, uint64_t now_ns) {
+    g->ignored_mask &= active_mask;
+    uint32_t live = active_mask & ~g->ignored_mask;
+    if (live == 0u) {
+        g->seen_mask = 0u;
+        g->since_ns = 0uLL;
+        return false;
+    }
+    if ((live & ~g->seen_mask) != 0u) g->since_ns = now_ns;
+    g->seen_mask = live;
+    if (now_ns >= g->since_ns && (now_ns - g->since_ns) >= DESKTOP_PERM_SUPPRESS_MAX_NS) {
+        g->ignored_mask |= live;
+        g->seen_mask = 0u;
+        g->since_ns = 0uLL;
+        return false;
+    }
+    return true;
+}
+
 // Script Commands & Tier 0 Extensions (scripts_mac.m, ext_mac.m).
 #define GUI2_SUBTASK_STDIN_MAX      (256u * 1024u)
 #define GUI2_SUBTASK_ENV_MAX        (64u * 1024u)

@@ -1,4 +1,4 @@
-/// Test-only `Panel.None`, `ControlSocket.None`, and `Input.Untrusted` layers for `AppTest` and DST.
+/// Test-only `Panel.None`, `ControlSocket.None`, `Input.Untrusted`, and `Input.Stub` layers for `AppTest` and DST.
 /// Kept under `src/simulation/` so production builds carry zero unwired test exports.
 namespace switchblade
 
@@ -7,11 +7,13 @@ pub layer Panel.None: Panel {
     fn set_visible(host: HostHandle, visible: bool) { let _ = host; let _ = visible }
     fn set_window_level(host: HostHandle, level: ui.WindowLevel) -> bool { let _ = host; let _ = level; false }
     fn set_height(host: HostHandle, h_pt: u64, sync_tx: bool) { let _ = host; let _ = h_pt; let _ = sync_tx }
+    fn set_resizable(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
     fn poll(host: HostHandle, wait_ms: u64, mut ev_buf: [ui.HostEvent]) -> u64 { let _ = host; let _ = wait_ms; let _ = ev_buf.len(); 0 }
     fn should_suppress_blur(host: HostHandle) -> bool { let _ = host; false }
     fn has_key_focus(host: HostHandle) -> bool { let _ = host; true }
     fn reassert_key(host: HostHandle) -> bool { let _ = host; true }
     fn start_drag(host: HostHandle) -> bool { let _ = host; false }
+    fn start_file_drag(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
     fn reset_position(host: HostHandle) -> bool { let _ = host; false }
     fn positions(host: HostHandle) -> str { let _ = host; "" }
     fn restore_positions(host: HostHandle, rows: str) -> bool { let _ = host; let _ = rows; false }
@@ -23,7 +25,7 @@ pub layer Panel.None: Panel {
     fn render_screenshot(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, path: str) -> bool {
         let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = path; false
     }
-    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) { let _ = host; let _ = g; let _ = slots.saved.len() }
+    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.saved.len(); true }
     fn read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig { let _ = host; fallback }
     fn close(_host: HostHandle) {}
     fn toggle_knobs(host: HostHandle, mode: u64) -> bool { let _ = host; let _ = mode; false }
@@ -64,6 +66,7 @@ pub layer Input.Untrusted: Input {
     fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool { let _ = host; let _ = keycode; let _ = mods; false }
     fn unregister_summon_hotkey(host: HostHandle) { let _ = host }
     fn read_summon_hotkey(host: HostHandle) -> str { let _ = host; "" }
+    fn read_hotkey_trigger(host: HostHandle, hotkey_id: u64) -> str { let _ = host; let _ = hotkey_id; "" }
     fn hotkey_recorder(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
     fn hyperkey_read_mapping(host: HostHandle) -> str { let _ = host; "" }
     fn hyperkey_set(host: HostHandle, c: HyperkeyConfig, remap: HyperkeyRemap, marker: str, poll: bool) -> HyperkeyStatus { let _ = host; let _ = c; let _ = remap; let _ = marker; let _ = poll; HyperkeyStatus.Off }
@@ -130,4 +133,147 @@ pub layer Notes.Sim: Notes needs { NotesSimControl } {
     fn window_frame(host: HostHandle) -> str { let _ = host; "{{10, 20}, {420, 480}}" }
     fn trash(path: str) -> NoteTrash { let _ = path; NoteTrash.Unavailable }
     fn pick_folder(host: HostHandle) -> NoteFolderPick { let _ = host; NoteFolderPick.Unavailable }
+}
+
+/// Summon-hotkey registration policy for `Input.Stub`.
+@derive(Eq, Copy)
+pub enum InputSummonPolicy {
+    AllowAll,
+    OnlyChord { keycode: u64, mods: u32 },
+    OnlyMods { mods: u32 },
+    RejectDoubleTap,
+    RejectCopilot,
+    ForbidBareF12,
+    ForbidAll,
+}
+
+/// Configuration for the shared test-only `Input.Stub` layer.
+@derive(Copy)
+pub struct InputStubConfig {
+    pub summon: InputSummonPolicy = InputSummonPolicy.AllowAll
+    pub forbid_bare_f12_hotkey: bool = false
+    pub capture_seq: u64 = 0
+}
+
+/// Parameterized test-only `Input` layer matching `Input.Demo` defaults while letting callers
+/// override summon-hotkey registration, bare-F12 guards, or `ai_capture_selection` generation.
+pub layer Input.Stub(cfg: InputStubConfig): Input {
+    fn register_hotkey(host: HostHandle, keycode: u64, mods: u32, hotkey_id: u64) -> bool {
+        let _ = host; let _ = hotkey_id
+        if cfg.forbid_bare_f12_hotkey { assert !(keycode == KEYCODE_F12.to_u64() && mods == 0) }
+        true
+    }
+    fn unregister_hotkey(host: HostHandle, hotkey_id: u64) { let _ = host; let _ = hotkey_id }
+    fn register_summon_hotkey(host: HostHandle, keycode: u64, mods: u32) -> bool {
+        let _ = host
+        match cfg.summon {
+            .AllowAll => true
+            .OnlyChord { keycode: want_k, mods: want_m } => keycode == want_k && mods == want_m
+            .OnlyMods { mods: want_m } => mods == want_m
+            .RejectDoubleTap => {
+                if keycode == SUMMON_KEY_DOUBLE_TAP {
+                    assert mods == MOD_CMD || mods == MOD_ALT || mods == MOD_CTRL || mods == MOD_SHIFT
+                    false
+                } else {
+                    true
+                }
+            }
+            .RejectCopilot => {
+                if keycode == SUMMON_KEY_COPILOT {
+                    assert mods == (MOD_CTRL | MOD_SHIFT)
+                    false
+                } else {
+                    true
+                }
+            }
+            .ForbidBareF12 => { assert !(keycode == KEYCODE_F12.to_u64() && mods == 0); true }
+            .ForbidAll => { assert false; false }
+        }
+    }
+    fn unregister_summon_hotkey(host: HostHandle) {
+        let _ = host
+        if cfg.summon is InputSummonPolicy.ForbidAll { assert false }
+    }
+    fn read_summon_hotkey(host: HostHandle) -> str { let _ = host; "" }
+    fn read_hotkey_trigger(host: HostHandle, hotkey_id: u64) -> str { let _ = host; let _ = hotkey_id; "" }
+    fn hotkey_recorder(host: HostHandle, enabled: bool) { let _ = host; let _ = enabled }
+    fn hyperkey_read_mapping(host: HostHandle) -> str { let _ = host; "" }
+    fn hyperkey_set(host: HostHandle, c: HyperkeyConfig, remap: HyperkeyRemap, marker: str, poll: bool) -> HyperkeyStatus { let _ = host; let _ = c; let _ = remap; let _ = marker; let _ = poll; HyperkeyStatus.Off }
+    fn spotlight_cmd_space_active() -> bool { false }
+    fn set_spotlight_cmd_space(enabled: bool) -> bool { let _ = enabled; true }
+    fn open_keyboard_shortcuts() { () }
+    fn ax_is_trusted() -> bool { true }
+    fn open_accessibility_settings() { () }
+    fn ax_read_context(host: HostHandle) -> str { let _ = host; "" }
+    fn permissions_status() -> u64 { 0 }
+    fn request_permission(host: HostHandle, kind: PermissionKind) { let _ = host; let _ = kind }
+    fn snippets_sync(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; true }
+    fn snippets_configure(host: HostHandle, expansion: SnippetExpansion) -> bool { let _ = host; let _ = expansion.delay_ms; true }
+    fn snippets_pending(host: HostHandle) -> bool { let _ = host; false }
+    fn snippets_take(host: HostHandle, mut buf: [u8]) -> u64 { let _ = host; let _ = buf.len(); 0 }
+    fn snippets_apply(host: HostHandle, exp: SnippetExpanded) -> bool { let _ = host; let _ = exp.cursor_back; true }
+    fn snippets_hold(host: HostHandle) -> bool { let _ = host; true }
+    fn snippets_apply_held(host: HostHandle, exp: SnippetExpanded) -> bool { let _ = host; let _ = exp.cursor_back; true }
+    fn ai_capture_selection(host: HostHandle) -> u64 { let _ = host; cfg.capture_seq }
+    fn ai_pin_target(host: HostHandle) -> bool { let _ = host; true }
+    fn ai_paste_back(host: HostHandle, text: str) -> bool { let _ = host; let _ = text; true }
+    fn menu_items_request(host: HostHandle, reuse: u64, prefetch: bool, rules: str) -> str { let _ = host; let _ = reuse; let _ = prefetch; let _ = rules; "" }
+    fn menu_items_read(host: HostHandle) -> str { let _ = host; "" }
+    fn menu_items_press(host: HostHandle, pid: u64, spec: str) -> bool { let _ = host; let _ = pid; let _ = spec; true }
+}
+
+test "copy actions report failure and keep panel open when clipboard writes fail" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
+        let vs = LauncherViewState.new()
+        assert host_write_clipboard(host, "before")
+        ClipboardSimControl.set_reject_writes(true)
+        ClipboardSimControl.set_reject_pastes(true)
+
+        // Calculator Return keeps the panel open and reports the failure instead of hiding.
+        let calc = test_launcher(ViewMode.Root, false)
+        calc.visible = true
+        app_set_query_plain(mut calc, "20+3")
+        app_refresh_results(mut calc, mut vs, host)
+        assert calc.rows.len() > 0 && (calc.rows[0].kind is DisplayRowKind.Calc)
+        app_exec_root_action(mut calc, mut vs, host, 0, RowActionKind.CopyResult, 100)
+        assert calc.visible && !calc.panel.reset_to_root_on_show
+        assert calc.overlay.toast == "Couldn’t copy to clipboard"
+        assert ClipboardSimControl.read_text() == "before"
+
+        // Snippets, paste-back fallback, Clipboard History, chat, and OpenCode fallback report failure.
+        let sid = SnippetStore.add(mut calc.catalog.snippets, SnippetInput { keyword: "zqs", name: "Test snippet", symbol: "", content: "snippet text" })
+        app_copy_snippet(mut calc, host, sid, 200)
+        assert calc.overlay.toast == "Couldn’t copy to clipboard"
+        app_paste_back_text(mut calc, host, "hello", "hello", false, 300)
+        assert calc.overlay.toast == "Couldn’t paste hello"
+        app_oc_report_open_failed(mut calc, host, "ses_123", 350)
+        assert calc.overlay.toast == "No opencode:// handler found; run 'opencode --session ses_123'"
+
+        let clip = test_launcher(ViewMode.Clipboard, false)
+        clip.clipboard.recording = true
+        assert ClipboardHistory.record(mut clip.clipboard, "saved clip", 10)
+        app_refresh_clip_keep_at(mut clip, .None, 10)
+        app_exec_clip_action(mut clip, host, RowActionKind.CopyResult, 400)
+        assert clip.overlay.toast == "Couldn’t copy to clipboard"
+
+        let chat = test_launcher(ViewMode.Chat, false)
+        let _ = ChatState.begin_turn(mut chat.chat, "hi", 450)
+        assert ChatState.apply_event(mut chat.chat, OcEvent.TextDelta { msg_id: "", ordinal: 0, text: "answer" }, 460)
+        assert ChatState.apply_event(mut chat.chat, OcEvent.Idle, 470)
+        app_chat_copy_or_attach(mut chat, host, 500)
+        assert chat.overlay.toast == "Couldn’t copy to clipboard"
+        assert ClipboardSimControl.read_text() == "before"
+
+        // Once writes succeed again, normal copy toasts and calculator dismiss return.
+        ClipboardSimControl.set_reject_writes(false)
+        app_copy_snippet(mut calc, host, sid, 600)
+        assert calc.overlay.toast == "Copied Test snippet" && ClipboardSimControl.read_text() == "snippet text"
+        app_exec_clip_action(mut clip, host, RowActionKind.CopyResult, 700)
+        assert clip.overlay.toast == "Copied clip" && ClipboardSimControl.read_text() == "saved clip"
+        app_chat_copy_or_attach(mut chat, host, 800)
+        assert chat.overlay.toast == "Copied answer" && ClipboardSimControl.read_text() == "answer"
+        app_exec_root_action(mut calc, mut vs, host, 0, RowActionKind.CopyResult, 900)
+        assert !calc.visible && calc.panel.reset_to_root_on_show && ClipboardSimControl.read_text() == "23"
+    } }
 }

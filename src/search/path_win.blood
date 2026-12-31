@@ -377,26 +377,33 @@ priv fn win_unc_has_share(s: str) -> bool {
     !is_path_sep(s.byte(sep + 1))
 }
 
-/// Expand `%VAR%` segments in `s`; returns `.None` if any `%VAR%` is unclosed, malformed, or unset.
-priv fn win_expand_env_vars(s: str, env: WinEnv) -> Option<str> {
+/// Expand known `%VAR%` segments in `s`, leaving unclosed, malformed, or unset `%` text literal
+/// (matching Win32 `ExpandEnvironmentStringsW`).
+priv fn win_expand_env_vars(s: str, env: WinEnv) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 32)
     let i: u64 = 0
     while i < s.len() {
         if s.byte(i) == '%' {
             let close: u64 = i + 1
             while close < s.len() && s.byte(close) != '%' { close = close + 1 }
-            if close >= s.len() { return .None }
-            let name = s[(i + 1)..close].clone()
-            if !win_env_name_ok(name) { return .None }
-            let val = win_env_get(env, name) ?? return .None
-            out.push_str(val)
-            i = close + 1
+            if close < s.len() {
+                let name = s[(i + 1)..close].clone()
+                if win_env_name_ok(name) {
+                    if win_env_get(env, name) is .Some(val) {
+                        out.push_str(val)
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+            out.push_byte('%')
+            i = i + 1
         } else {
             out.push_byte(s.byte(i))
             i = i + 1
         }
     }
-    .Some(bytes_into_str(out))
+    bytes_into_str(out)
 }
 
 /// Trim surrounding whitespace and strip one matching pair of outer double quotes (as produced by
@@ -434,11 +441,10 @@ priv fn win_expand_direct_path_unquoted(s: str, home: str, allow_env: bool, env:
         while close < s.len() && s.byte(close) != '%' { close = close + 1 }
         if close >= s.len() { return .None }
         if close + 1 < s.len() && !is_path_sep(s.byte(close + 1)) { return .None }
-        win_expand_env_vars(s, env) ?? return .None
+        win_expand_env_vars(s, env)
     } else if s.len() >= 3 && is_win_drive_prefix(s) && is_path_sep(s.byte(2)) {
-        if s.contains("%") {
-            if !allow_env { return .None }
-            win_expand_env_vars(s, env) ?? return .None
+        if allow_env && s.contains("%") {
+            win_expand_env_vars(s, env)
         } else {
             s.clone()
         }
@@ -522,7 +528,7 @@ priv fn win_direct_path_row(hit: DirectPathHit) -> DisplayRow {
 priv fn build_direct_path_actions() -> Vec<RowAction> {
     [
         act_make(RowActionKind.RunCommand, "Open", "arrow.up.forward.app", "↵"),
-        act_make(RowActionKind.RevealInFinder, "Show in File Explorer", "folder", ""),
+        act_make_kw(RowActionKind.RevealInFinder, ActionSpec { title: "Show in File Explorer", symbol: "folder", shortcut: "", keywords: ACT_REVEAL_KEYWORDS }),
         act_make(RowActionKind.CopyPath, "Copy Path", "doc.on.doc", "⌘⇧C"),
         act_make_kw(RowActionKind.CopyName, ActionSpec { title: "Copy Name", symbol: "textformat", shortcut: "", keywords: "filename basename file name" }),
     ]

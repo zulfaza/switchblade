@@ -603,3 +603,64 @@ test "MET Norway fallback uses the target city's time zone instead of the host's
     let auto_local = WeatherNetState { city_arg: "", label: "Local", lat: 40.71, lon: -74.0 }
     assert wx_metno_tz_offset(auto_local, now_s, -18000) == -18000
 }
+
+priv fn wx_test_metno_hourly(start_ep: i64, count: i64, split: i64, t_lo: str, t_hi: str) -> str {
+    let out = "{\"type\":\"Feature\",\"properties\":{\"timeseries\":["
+    for i: i64 in 0..count {
+        if i > 0 { out.push(",") }
+        let ep = start_ep + i * 3600
+        let t = if i < split { t_lo } else { t_hi }
+        out.push("{\"time\":\"${dt_ymd(dt_floor_div(ep, DT_DAY_S))}T${dt_hms(dt_floor_mod(ep, DT_DAY_S))}Z\",\"data\":{\"instant\":{\"details\":{\"air_temperature\":$t,\"wind_speed\":2.0,\"wind_from_direction\":90.0,\"relative_humidity\":50.0}},\"next_1_hours\":{\"summary\":{\"symbol_code\":\"cloudy\"},\"details\":{\"precipitation_amount\":0.0}}}}")
+    }
+    out.push("]}}")
+    out
+}
+
+priv fn wx_test_first_line(tsv: str, prefix: str) -> str {
+    for line in std.text.split(tsv, "\n") {
+        if line.starts_with(prefix) { return line.clone() }
+    }
+    ""
+}
+
+test "saved city keeps its IANA time zone on MET Norway fallback after a restart" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, TextMeasure.Proportional, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let start_ep = days_from_civil(2026, 12, 16) * DT_DAY_S + 18 * 3600
+        let now_s = start_ep + 300
+        let body = wx_test_metno_hourly(start_ep, 6, 6, "12.0", "12.0")
+        for place in [
+            WxPlace { name: "Toulouse", admin1: "Occitanie", country: "France", country_code: "FR", lat: 43.60426, lon: 1.44367, tz_name: "Europe/Paris" },
+            WxPlace { name: "Vigo", admin1: "Galicia", country: "Spain", country_code: "ES", lat: 42.23282, lon: -8.72264, tz_name: "Europe/Madrid" },
+        ] {
+            let st = test_launcher(ViewMode.Weather, false)
+            app_weather_select_place(mut st, host, place)
+            let seq1 = st.live.http.wx.seq
+            let _ = weather_net_on_event(mut st.live.http, host, seq1, wx_test_resp(503, "", 0), now_s, 0)
+            let rec1 = weather_net_on_event(mut st.live.http, host, seq1, wx_test_resp(200, body, 0), now_s, 0) ?? ""
+            let hr1 = std.text.split(wx_test_first_line(rec1, "HR\t"), "\t")
+            assert hr1.len() > 12 && hr1[1] == "2026-12-16T19:00" && hr1[12] == "3600"
+
+            let again = test_launcher(ViewMode.Weather, false)
+            WeatherState.apply_prefs(mut again.weather, st.weather.prefs_tsv(), "")
+            let city = again.weather.query_city.clone()
+            app_start_weather(mut again, host, city, now_s, false)
+            let seq2 = again.live.http.wx.seq
+            let _ = weather_net_on_event(mut again.live.http, host, seq2, wx_test_resp(503, "", 0), now_s, 0)
+            let rec2 = weather_net_on_event(mut again.live.http, host, seq2, wx_test_resp(200, body, 0), now_s, 0) ?? ""
+            let hr2 = std.text.split(wx_test_first_line(rec2, "HR\t"), "\t")
+            assert hr2.len() > 12 && hr2[1] == hr1[1] && hr2[12] == hr1[12]
+        }
+    } }
+}
+
+test "wx_format_metno keeps today as the first DAY row between 23:30 and midnight" {
+    let day = days_from_civil(2026, 12, 16) * DT_DAY_S
+    let body = wx_test_metno_hourly(day, 48, 24, "5.0", "15.0")
+    for mins: i64 in [1400i64, 1420] {
+        let raw = wx_format_metno(body, "London", false, day + mins * 60, 0) ?? { assert false; "" }
+        assert wx_test_first_line(raw, "DAY\t").starts_with("DAY\t2026-12-16\t")
+    }
+    let after = wx_format_metno(body, "London", false, day + DT_DAY_S + 300, 0) ?? { assert false; "" }
+    assert wx_test_first_line(after, "DAY\t").starts_with("DAY\t2026-12-17\t")
+}

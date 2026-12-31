@@ -108,3 +108,69 @@ test "Linux shell emits the AppKit/ui key codes that ui_helpers.blood decodes" {
         }
     }
 }
+
+test "macOS file watcher harness compiles under -Werror and passes root, rename, and drop checks" {
+    provide { std.sys.Host } {
+        let harness = std.sys.Fs.read_text("tests/watch_mac_test.m")?
+        assert harness.contains("test_dropped_events") && harness.contains("test_case_only_rename")
+        if Platform.detect().is_macos() {
+            let pid = std.sys.Process.pid()
+            let bin_path = "/tmp/switchblade_watch_mac_test_${pid}.bin"
+            let ccmd = std.sys.command("xcrun")
+            for a: str in [
+                "clang", "-std=c23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-Ilibs/switchblade_host/mac", "-Ilibs/ui/mac",
+                "-framework", "Cocoa", "-framework", "CoreServices",
+                "tests/watch_mac_test.m",
+                "-o", bin_path.clone(),
+            ] {
+                std.sys.arg(mut ccmd, a)
+            }
+            let cout = std.sys.Process.run_status(ccmd)?
+            if !(cout.status is std.sys.Exit.Code { code: 0 }) {
+                let rm_fail = std.sys.command("rm")
+                for a: str in ["-f", bin_path.clone()] { std.sys.arg(mut rm_fail, a) }
+                let _ = std.sys.Process.run_status(rm_fail)?
+                assert false
+            }
+            let rcmd = std.sys.command(bin_path)
+            let rout = std.sys.Process.run_status(rcmd)?
+            let rm_cmd = std.sys.command("rm")
+            for a: str in ["-f", bin_path] { std.sys.arg(mut rm_cmd, a) }
+            let _ = std.sys.Process.run_status(rm_cmd)?
+            assert rout.status is std.sys.Exit.Code { code: 0 }
+        }
+    }
+}
+
+test "macOS desktop panel takes key without activating NSApp and preserves previous-app capture and paste-back yield" {
+    provide { std.sys.Host } {
+        let desktop: str = abi_read_host_mac("desktop", true)?
+        let shell: str = std.sys.Fs.read_text("libs/ui/mac/shell_mac.m")?
+        assert !desktop.contains("[win makeKeyWindow];")
+        assert shell.contains("if (s->activating) mask &= ~NSWindowStyleMaskNonactivatingPanel;")
+        let surface: str = std.sys.Fs.read_text("src/host/host_surface.blood")?
+        assert surface.contains("focus: if std.os.windows() { .Activating } else { .NonActivating }") && !surface.contains("focus: .Activating")
+        assert !desktop.contains("activateIgnoringOtherApps")
+        for needle in [
+            "blood_ui_launch_prev_pid(host)",
+            "blood_ui_hide_to_app(host, (int32_t)prev_pid)",
+            "[win makeKeyAndOrderFront:nil];",
+            "SWITCHBLADE_MENU_FOCUS_CHECK",
+            "switchblade_mac_reassert_panel_key",
+        ] {
+            assert desktop.contains(needle)
+        }
+        for needle in [
+            "g_launch_prev_pid = (int32_t)front.processIdentifier;",
+            "[NSApp activateIgnoringOtherApps:YES];",
+            "[s->window makeKeyAndOrderFront:nil];",
+            "[NSApp yieldActivationToApplication:target];",
+            "[NSApp hide:nil];",
+            "focus_nonactivating_panel(s);",
+            "if (!s || s->headless || !s->is_panel || s->no_key) return;",
+        ] {
+            assert shell.contains(needle)
+        }
+    }
+}

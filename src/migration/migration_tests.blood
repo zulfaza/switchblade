@@ -445,3 +445,59 @@ test "migration_parse keeps a repeated Quicklink argument shared across subdomai
     assert items[3].value == "https://{query}.example.org/{query}/docs" && items[3].warning == ""
     assert items[4].value == "https://{query}.example.org/{query}/docs" && items[4].warning.contains("unsupported placeholder option")
 }
+
+test "migration_parse rewrites Alfred clipboard.trim, flags other dot modifiers, and keeps code braces" {
+    let dl: str = mig_t_dollar()
+    let trim_item = migration_parse("{\"alfredsnippet\":{\"name\":\"Quote trimmed\",\"keyword\":\";quote\",\"snippet\":\"> {clipboard.trim}\",\"uid\":\"A1\"}}")
+    assert trim_item.len() == 1
+    assert trim_item[0].value == "> {clipboard | trim}" && trim_item[0].warning == ""
+    let ctx = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: "  hello world\n" }
+    assert snippet_expand(trim_item[0].value, ctx) == "> hello world"
+
+    let bad = [
+        "{clipboard.uppercase}",
+        "{clipboard.trim.stripdiacritics}",
+        "{date.uppercase}",
+        "{query.trim}",
+    ]
+    for tok in bad {
+        let got = migration_parse("{\"alfredsnippet\":{\"name\":\"Mod\",\"keyword\":\";m\",\"snippet\":\"> $tok\",\"uid\":\"A2\"}}")
+        assert got.len() == 1 && mig_t_warn_has(got[0], "unsupported placeholder $tok")
+        let plan = import_plan(got, true, "")
+        assert plan.ready == 0 && plan.skipped == 1
+    }
+
+    let code = migration_parse(mig_t_snip_json("Code", "return {foo.bar} and {user.name} and ${dl}{clipboard.trim}"))
+    assert code.len() == 1 && code[0].warning == ""
+    assert code[0].value == "return {foo.bar} and {user.name} and ${dl}{clipboard.trim}"
+}
+
+test "migration_parse keeps multiple unnamed Raycast Quicklink arguments separate" {
+    let one = migration_parse(mig_t_link_json("One", "https://example.com/?q={argument}"))
+    assert one.len() == 1 && one[0].value == "https://example.com/?q={query}" && one[0].warning == ""
+
+    let two = migration_parse(mig_t_link_json("Translate", "https://translate.example.com/?sl={argument}&tl={argument}"))
+    assert two.len() == 1 && two[0].warning == ""
+    assert two[0].value == "https://translate.example.com/?sl={argument name=\"Argument 1\"}&tl={argument name=\"Argument 2\"}"
+    let spec = tpl_collect_fields(two[0].value)
+    assert spec.len() == 2
+    let plan2 = import_plan(two, false, "")
+    assert plan2.ready == 1 && plan2.skipped == 0
+
+    let collide = migration_parse(mig_t_link_json("Collide", "https://example.com/?a={argument}&b={argument}&c={argument name=\"Argument 1\"}"))
+    assert collide.len() == 1 && collide[0].warning == ""
+    assert collide[0].value == "https://example.com/?a={argument name=\"Argument 2\"}&b={argument name=\"Argument 3\"}&c={argument name=\"Argument 1\"}"
+    assert tpl_collect_fields(collide[0].value).len() == 3
+
+    let four = migration_parse(mig_t_link_json("Four", "https://example.com/?a={argument}&b={argument}&c={argument}&d={argument}"))
+    assert four.len() == 1 && four[0].warning == ""
+    let plan4 = import_plan(four, false, "")
+    assert plan4.ready == 0 && plan4.skipped == 1 && plan4.review.contains("More than three input fields")
+
+    let host_and_path = migration_parse(mig_t_link_json("HostPath", "https://{argument}.example.com/?q={argument}"))
+    assert host_and_path.len() == 1 && host_and_path[0].warning == ""
+    assert host_and_path[0].value == "https://{query}.example.com/?q={argument name=\"Argument 1\"}"
+
+    let two_host = migration_parse(mig_t_link_json("TwoHost", "https://{argument}.{argument}.example.com/"))
+    assert two_host.len() == 1 && mig_t_warn_has(two_host[0], "multiple distinct arguments")
+}

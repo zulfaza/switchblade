@@ -1,4 +1,4 @@
-; Per-user Windows 11 x64 installer for Switchblade.
+; Per-user Windows x64 installer for Switchblade (Windows 11; Windows 10 21H2 / build 19044+ best-effort).
 ;
 ; Installs into %LOCALAPPDATA%\Programs\Switchblade (writable without elevation
 ; so the in-app updater can replace switchblade.exe in place):
@@ -62,7 +62,9 @@ DisableProgramGroupPage=yes
 DisableWelcomePage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.22000
+; Windows 10 21H2 (build 19044, including IoT Enterprise LTSC 2021) is the
+; best-effort floor; CI runs on Windows Server 2025 / Windows 11 only.
+MinVersion=10.0.19044
 SetupIconFile=switchblade.ico
 UninstallDisplayName=Switchblade
 UninstallDisplayIcon={app}\switchblade.exe

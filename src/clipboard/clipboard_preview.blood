@@ -211,3 +211,110 @@ priv fn clip_preview_lines(text: str, max_lines: u64, max_cols: u64) -> Vec<str>
     }
     out
 }
+
+/// Advance from `start` by at most `max_cols` scalars and at most `max_w` measured points,
+/// always consuming at least one scalar when `start < line.len()`.
+priv fn clip_fit_wrap_cut(line: str, start: u64, max_cols: u64, max_w: f32, size: f32, weight: u64) -> u64 needs { TextMeasure } {
+    let cand = clip_advance_chars(line, start, max_cols)
+    let seg = line[start..cand]
+    if view_text_w(seg, size, weight) <= max_w {
+        cand
+    } else {
+        let fit = view_fit_prefix_end(seg, seg.len(), max_w, size, weight)
+        if fit == 0 { ti_next_char(line, start) } else { start + fit }
+    }
+}
+
+/// Wrap one normalized, newline-free line into `out` (up to `max_lines`), fitting each row within
+/// both `max_cols` Unicode scalars and `max_w` measured points so wide CJK and emoji glyphs wrap
+/// instead of being clipped or ellipsized at draw time.
+priv fn clip_wrap_into_w(mut out: Vec<str>, line: str, max_lines: u64, max_cols: u64, max_w: f32, size: f32, weight: u64) needs { TextMeasure } {
+    if line.len() == 0 {
+        if out.len() < max_lines { out.push("") }
+        return ()
+    }
+    loop (start: u64 = 0) {
+        if start >= line.len() || out.len() >= max_lines { break () }
+        let cut = clip_fit_wrap_cut(line, start, max_cols, max_w, size, weight)
+        if cut >= line.len() {
+            out.push(line[start..line.len()].clone())
+            break ()
+        }
+        if clip_last_space(line, start, cut) is .Some(sp) {
+            out.push(std.text.trim_end(line[start..sp]))
+            continue(clip_skip_spaces(line, sp))
+        } else {
+            out.push(line[start..cut].clone())
+            continue(cut)
+        }
+    }
+}
+
+/// Like `clip_preview_lines`, additionally capping each wrapped row to `max_w` measured points
+/// at `(size, weight)` so wide glyphs wrap cleanly instead of overflowing the pane.
+priv fn clip_preview_lines_w(text: str, max_lines: u64, max_cols: u64, max_w: f32, size: f32, weight: u64) -> Vec<str> needs { TextMeasure } {
+    let out: Vec<str> = []
+    let cols: u64 = std.num.max(max_cols, 1)
+    if text.len() > 0 && max_lines > 0 {
+        let body: str = if std.text.ends_with(text, "\n") { text[0..(text.len() - 1)].clone() } else { text.clone() }
+        for piece in std.text.split(body, "\n") {
+            if out.len() >= max_lines { break () }
+            let line: str = clip_normalize_line(piece)
+            clip_wrap_into_w(mut out, line, max_lines, cols, max_w, size, weight)
+        }
+    }
+    out
+}
+
+/// True when a plain-text clip carries a verified local image file path for preview.
+@budget(max_heap_allocs: 0)
+priv fn clip_has_path_image(clip: ClipEntry) -> bool {
+    (clip.kind is ClipKind.Text) && clip.preview_image_path.len() > 0
+}
+
+/// Lowercase extension (without leading dot) of `path`'s basename, or `""` when missing or a dotfile.
+priv fn clip_path_ext_lower(path: str, win: bool) -> str {
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        let b = path.byte(i)
+        if b == '/' || (win && b == '\\') { return "" }
+        if b == '.' {
+            if i == 0 || i + 1 >= path.len() { return "" }
+            let prev = path.byte(i - 1)
+            if prev == '/' || (win && prev == '\\') { return "" }
+            return std.text.lower(path[(i + 1)..path.len()])
+        }
+    }
+    ""
+}
+
+/// Extract and expand a single-line local image file path from copied text (trimming whitespace and
+/// one matching pair of surrounding single or double quotes, expanding `~/`). Rejects URLs, UNC or
+/// `//` remote paths, macOS automount prefixes, relative paths, control bytes, and non-image extensions.
+priv fn clip_local_image_candidate(text: str, platform: Platform, home: str) -> Option<str> {
+    let t = std.text.trim(text)
+    if t.len() == 0 || t.len() >= 4096 || quicklink_has_ctrl(t) { return .None }
+    let unquoted = if t.len() >= 2 && ((t.byte(0) == '"' && t.byte(t.len() - 1) == '"') || (t.byte(0) == '\'' && t.byte(t.len() - 1) == '\'')) {
+        std.text.trim(t[1..(t.len() - 1)])
+    } else {
+        t
+    }
+    if unquoted.len() == 0 || is_win_unc_path(unquoted) || unquoted.starts_with("//") || unquoted.contains("://") {
+        return .None
+    }
+    let win = platform.is_windows()
+    if !entry_is_win_thumb_ext(clip_path_ext_lower(unquoted, win)) { return .None }
+    let resolved = quicklink_resolve_path(unquoted, platform, home) ?? return .None
+    if is_win_unc_path(resolved) || resolved.starts_with("//") { return .None }
+    if !win && (resolved.starts_with("/net/") || resolved.starts_with("/Network/")) { return .None }
+    .Some(resolved)
+}
+
+/// Resolve a copied text clip to an existing, non-empty regular local image file path, or `""`.
+priv fn clip_resolve_local_image_path(text: str, platform: Platform, home: str) -> str needs { std.sys.Fs } {
+    let cand = clip_local_image_candidate(text, platform, home) ?? return ""
+    let meta = (try std.sys.Fs.stat(cand)).ok() ?? return ""
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 { return "" }
+    cand
+}
