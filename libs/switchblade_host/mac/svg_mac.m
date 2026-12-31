@@ -18,16 +18,56 @@
 #define SVG_WORKER_TIMEOUT_MS 3000uLL
 #define SVG_WORKER_CPU_S 4u
 
+// CoreSVG masks by luminance only, so an alpha mask needs white paint: https://www.w3.org/TR/css-masking-1/#the-mask-type
+static void svg_whiten(NSXMLElement *element) {
+    for (NSString *name in @[ @"fill", @"stroke", @"stop-color" ]) {
+        NSXMLNode *paint = [element attributeForName:name];
+        if (paint && ![paint.stringValue isEqualToString:@"none"]) paint.stringValue = @"#fff";
+    }
+    for (NSXMLNode *child in element.children) {
+        if (child.kind == NSXMLElementKind) svg_whiten((NSXMLElement *)child);
+    }
+}
+
+static void svg_whiten_alpha_masks(NSXMLElement *root) {
+    for (NSXMLElement *mask in [root nodesForXPath:@"//*[local-name()='mask']" error:NULL]) {
+        NSString *style = [[mask attributeForName:@"style"].stringValue stringByReplacingOccurrencesOfString:@" " withString:@""];
+        if (![style containsString:@"mask-type:alpha"] && ![[mask attributeForName:@"mask-type"].stringValue isEqualToString:@"alpha"]) continue;
+        if (![mask attributeForName:@"fill"]) [mask addAttribute:[NSXMLNode attributeWithName:@"fill" stringValue:@"#fff"]];
+        svg_whiten(mask);
+    }
+}
+
+// Sizes the root from its viewBox: CoreSVG takes the aspect ratio from a lone width or height, and the
+// filter resolution from the root size.
+static void svg_fit_root(NSXMLElement *root) {
+    NSScanner *scan = [NSScanner scannerWithString:[root attributeForName:@"viewBox"].stringValue ?: @""];
+    scan.charactersToBeSkipped = [NSCharacterSet characterSetWithCharactersInString:@" ,\t\r\n"];
+    double x = 0, y = 0, w = 0, h = 0;
+    if (![scan scanDouble:&x] || ![scan scanDouble:&y] || ![scan scanDouble:&w] || ![scan scanDouble:&h] || !(w > 0) || !(h > 0)) return;
+    double scale = SVG_CANVAS_PX / fmax(w, h);
+    for (NSString *name in @[ @"width", @"height" ]) {
+        [root removeAttributeForName:name];
+        double side = ([name isEqualToString:@"width"] ? w : h) * scale;
+        [root addAttribute:[NSXMLNode attributeWithName:name stringValue:[NSString stringWithFormat:@"%.4f", side]]];
+    }
+}
+
 static NSData *svg_source(NSData *raw) {
     if (raw.length == 0 || raw.length > SVG_MAX_BYTES) return nil;
     NSString *text = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
-    if (!text || [text rangeOfString:@"<svg"].location == NSNotFound) return nil;
-    // CoreSVG draws nothing for the CSS Color 4 form #rgba: https://www.w3.org/TR/css-color-4/#hex-notation
-    NSString *opaque = [text stringByReplacingOccurrencesOfString:@"=\"#([0-9a-fA-F]{3})[fF]\""
-                                                       withString:@"=\"#$1\""
+    if (!text) return nil;
+    // CoreSVG cannot read #rgba, so drop an opaque alpha: https://www.w3.org/TR/css-color-4/#hex-notation
+    NSString *opaque = [text stringByReplacingOccurrencesOfString:@"((?:fill|stroke|color)\\s*[:=]\\s*[\"']?#[0-9a-fA-F]{3})[fF]\\b"
+                                                       withString:@"$1"
                                                           options:NSRegularExpressionSearch
                                                             range:NSMakeRange(0, text.length)];
-    return [opaque dataUsingEncoding:NSUTF8StringEncoding];
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:opaque options:NSXMLNodeLoadExternalEntitiesNever | NSXMLNodePreserveWhitespace error:NULL];
+    NSXMLElement *root = doc.rootElement;
+    if (![root.localName isEqualToString:@"svg"]) return nil;
+    svg_fit_root(root);
+    svg_whiten_alpha_masks(root);
+    return doc.XMLData;
 }
 
 static bool svg_has_ink(const uint8_t *rgba, size_t len) {
