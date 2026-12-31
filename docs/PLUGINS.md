@@ -65,7 +65,7 @@ Included plugins:
 | `plugins/json-format` | `format`, `lines`, `to-value`, `show-selection` (`view`), `format-clipboard`, `format-selection` (`no-view`) | `TextArea` form, detail view, `Back`, `plugin.Budget` checks |
 | `plugins/lorem-ipsum` | `paragraphs`, `sentences`, `words` (`no-view`) | Command argument, random bytes read in blocks |
 | `plugins/password-generator` | `generate` (`view`), `copy` (`no-view`) | Concealed clipboard write, remembered form values |
-| `plugins/svgl` | `search`, `request` (`view`), `setup-registry` (`no-view`) | Large `plugin.Http` response read in steps with `Budget.yield_now()` |
+| `plugins/svgl` | `search`, `request` (`view`), `setup-registry` (`no-view`) | Large `plugin.Http` response read in steps with `Budget.yield_now()`, `Grid` view with SVG previews |
 
 ## Community plugins
 
@@ -330,6 +330,9 @@ PNG off the UI thread (on Linux, the host transcoder currently accepts PNG and G
 - **Limits:** Up to 4 concurrent preview fetches, 4 MiB max per preview (scaled to 512 px), 8 MiB
   max per copied/pasted image (scaled to 2,048 px; GIF headers up to 4,096 px), and a per-plugin-keyed
   `0600` LRU disk cache capped at 64 MiB and 512 files.
+- **SVG:** On macOS, previews also accept SVG up to 1 MiB (`image/svg+xml`). Switchblade draws it whole, in the
+  center of its row icon or grid tile, in a separate process that it stops after 3 seconds. Linux and Windows
+  show `icon`. `copy_image` and `paste_image` do not accept SVG.
 - **Previews:** Plugin list rows and grid tiles currently show still previews; animated GIF playback
   inside plugin grids is not yet enabled.
 

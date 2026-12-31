@@ -2,6 +2,12 @@
 /// clipboard copy/paste (preserving GIF files), and `--demo` safety.
 namespace switchblade
 
+priv fn pit_write_png(data: [u8], dest_path: str) -> bool needs { std.sys.Fs } {
+    if data.len() == 0 || dest_path.len() == 0 { return false }
+    let out: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]
+    (try std.sys.Fs.write(dest_path, out)).is_ok()
+}
+
 /// Test `Shell` layer whose `image_to_png` writes a minimal PNG payload to `dest_path` immediately.
 priv layer PluginImgShellOk: Shell needs { std.sys.Fs } {
     fn open_url(url: str) -> bool { let _ = url; true }
@@ -21,9 +27,12 @@ priv layer PluginImgShellOk: Shell needs { std.sys.Fs } {
         let _ = req_id
         let _ = max_w
         let _ = max_h
-        if data.len() == 0 || dest_path.len() == 0 { return false }
-        let out: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]
-        (try std.sys.Fs.write(dest_path, out)).is_ok()
+        pit_write_png(data, dest_path)
+    }
+    fn svg_to_png(host: HostHandle, req_id: u64, data: [u8], dest_path: str) -> bool {
+        let _ = host
+        let _ = req_id
+        pit_write_png(data, dest_path)
     }
 }
 
@@ -167,22 +176,31 @@ test "plugin image previews respect allowlist, concurrency cap, visible rows, an
         assert plugin_image_ready_path(st.live.plugin.images, reqs[0].url) is .Some
         assert pit_count_thumbs(st) == 1
 
-        // Complete second request with SVG content-type (rejected) and third truncated (rejected).
+        // Complete second request with an SVG (drawn off thread) and third truncated (rejected).
         HttpSimControl.push_event(pit_http_bytes(reqs[1].req_id, 200, "image/svg+xml", std.bytes.of_str("<svg/>"), 0), false)
         HttpSimControl.push_event(pit_http_bytes(reqs[2].req_id, 200, "image/gif", gif_make_single_frame(true), HTTP_RFLAG_TRUNCATED), false)
         // Complete fourth request with a valid GIF (cached directly without transcode).
         HttpSimControl.push_event(pit_http_bytes(reqs[3].req_id, 200, "image/gif", gif_make_single_frame(true), 0), false)
         app_http_on_ready(mut st, mut vs, host, t0 + 30_000_000)
-        assert plugin_image_ready_path(st.live.plugin.images, reqs[1].url) is .None
+        let svg_id: u64 = 0
+        for f in st.live.plugin.images.in_flight {
+            if f.url == reqs[1].url && f.phase is PluginImagePhase.Decoding { svg_id = f.req_id }
+        }
+        assert svg_id != 0
+        HttpSimControl.push_event(pit_http_bytes(svg_id, 200, "", [], 0), false)
+        app_http_on_ready(mut st, mut vs, host, t0 + 35_000_000)
+        let svg_path = plugin_image_ready_path(st.live.plugin.images, reqs[1].url) ?? { assert false; return () }
+        assert plugin_image_is_drawn_svg(svg_path)
+        assert plugin_image_lookup_preview_in(plugin_image_cache_dir(st.home), "gallery", reqs[1].url) is .Some
         assert plugin_image_ready_path(st.live.plugin.images, reqs[2].url) is .None
         assert plugin_image_ready_path(st.live.plugin.images, reqs[3].url) is .Some
-        assert pit_count_thumbs(st) == 2
+        assert pit_count_thumbs(st) == 3
 
         // Grid view also renders ICON_THUMB for cached image tiles (both image-only and titled).
         st.live.plugin.view = plugin.grid(items: [
             plugin.grid_item("g0", image: reqs[0].url.clone()),
             plugin.grid_item("g1", title: "GIF", image: reqs[3].url.clone()),
-            plugin.grid_item("g2", title: "Fallback", icon: "star", image: reqs[1].url.clone()),
+            plugin.grid_item("g2", title: "Fallback", icon: "star", image: reqs[2].url.clone()),
         ], columns: 3)
         plugin_rebuild_flat(mut st.live.plugin, "")
         assert pit_count_thumbs(st) == 2

@@ -476,7 +476,7 @@ uint64_t switchblade_mac_ocr_worker(const uint8_t *path, uint64_t path_len, uint
     }
 }
 
-static NSString *ocr_worker_executable_path(void) {
+static NSString *process_executable_path(void) {
     NSString *exe = [NSBundle mainBundle].executablePath;
     if (exe.length > 0) return exe;
     uint32_t sz = 0;
@@ -490,6 +490,12 @@ static NSString *ocr_worker_executable_path(void) {
     }
     free(buf);
     return out;
+}
+
+NSString *switchblade_worker_executable_path(void) {
+    NSString *exe = process_executable_path();
+    NSString *base = exe.lastPathComponent;
+    return [base isEqualToString:@"switchblade"] || [base isEqualToString:@"switchblade-dev"] ? exe : nil;
 }
 
 static char **ocr_worker_build_envp(void) {
@@ -513,7 +519,7 @@ static char **ocr_worker_build_envp(void) {
 
 // Reaps pid without hanging: polls WNOHANG until deadline_ns, then sends SIGKILL and blocks.
 // Returns true only when pid exited before we had to kill it.
-static bool ocr_worker_reap(pid_t pid, uint64_t deadline_ns, bool killed, int *status_out) {
+bool switchblade_worker_reap(pid_t pid, uint64_t deadline_ns, bool killed, int *status_out) {
     int status = 0;
     if (!killed) {
         for (;;) {
@@ -546,9 +552,8 @@ static NSString *vision_ocr_file_isolated(NSString *path, BOOL join_newline) {
     if (getenv("SWITCHBLADE_OCR_INPROC") != NULL) {
         return vision_ocr_file(path, join_newline ? @"\n" : @" ");
     }
-    NSString *exe = ocr_worker_executable_path();
-    NSString *base = exe.lastPathComponent;
-    if (!([base isEqualToString:@"switchblade"] || [base isEqualToString:@"switchblade-dev"])) {
+    NSString *exe = switchblade_worker_executable_path();
+    if (!exe) {
         return vision_ocr_file(path, join_newline ? @"\n" : @" ");
     }
     const char *exe_fs = exe.fileSystemRepresentation;
@@ -648,7 +653,7 @@ static NSString *vision_ocr_file_isolated(NSString *path, BOOL join_newline) {
         if (grace < reap_deadline) reap_deadline = grace;
     }
     int status = 0;
-    bool reaped_ok = ocr_worker_reap(pid, reap_deadline, timed_out, &status);
+    bool reaped_ok = switchblade_worker_reap(pid, reap_deadline, timed_out, &status);
     if (timed_out || !reaped_ok || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return @"";
     if (data.length == 0) return @"";
     const uint8_t *raw = (const uint8_t *)data.bytes;

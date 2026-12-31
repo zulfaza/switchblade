@@ -665,8 +665,10 @@ static NSData *sb_image_encode_png_sync(const uint8_t *data, uint64_t data_len, 
     }
 }
 
-uint64_t switchblade_mac_image_to_png(uint64_t host, uint64_t req_id, const uint8_t *data, uint64_t data_len,
-    uint64_t max_w, uint64_t max_h, const uint8_t *dest_path, uint64_t dest_len) {
+typedef NSData *(^SbImgEncode)(NSData *raw);
+
+static uint64_t sb_img_start(uint64_t host, uint64_t req_id, const uint8_t *data, uint64_t data_len,
+    const uint8_t *dest_path, uint64_t dest_len, SbImgEncode encode) {
     if (host == 0uLL || req_id == 0uLL) return 0uLL;
     uint64_t h = switchblade_desktop_live_host(host);
     if (h == 0uLL) return 0uLL;
@@ -692,7 +694,7 @@ uint64_t switchblade_mac_image_to_png(uint64_t host, uint64_t req_id, const uint
                 pthread_mutex_lock(&g_http_mu);
                 if (job->cancelled) { sb_img_unlink_locked(job); pthread_mutex_unlock(&g_http_mu); free(job); return; }
                 pthread_mutex_unlock(&g_http_mu);
-                NSData *png = sb_image_encode_png_sync((const uint8_t *)copy.bytes, (uint64_t)copy.length, max_w, max_h);
+                NSData *png = encode(copy);
                 pthread_mutex_lock(&g_http_mu);
                 if (job->cancelled) { sb_img_unlink_locked(job); pthread_mutex_unlock(&g_http_mu); free(job); return; }
                 pthread_mutex_unlock(&g_http_mu);
@@ -721,4 +723,18 @@ uint64_t switchblade_mac_image_to_png(uint64_t host, uint64_t req_id, const uint
         });
         return 1uLL;
     }
+}
+
+uint64_t switchblade_mac_image_to_png(uint64_t host, uint64_t req_id, const uint8_t *data, uint64_t data_len,
+    uint64_t max_w, uint64_t max_h, const uint8_t *dest_path, uint64_t dest_len) {
+    return sb_img_start(host, req_id, data, data_len, dest_path, dest_len, ^NSData *(NSData *raw) {
+        return sb_image_encode_png_sync((const uint8_t *)raw.bytes, (uint64_t)raw.length, max_w, max_h);
+    });
+}
+
+uint64_t switchblade_mac_svg_to_png(uint64_t host, uint64_t req_id, const uint8_t *data, uint64_t data_len,
+    const uint8_t *dest_path, uint64_t dest_len) {
+    return sb_img_start(host, req_id, data, data_len, dest_path, dest_len, ^NSData *(NSData *raw) {
+        return switchblade_svg_encode_png(raw);
+    });
 }
