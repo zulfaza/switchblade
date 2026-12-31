@@ -88,7 +88,6 @@ static FakeImagePasteboard *g_fake_pb = nil;
 #define frontmostApplication testFrontmostApplication
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
-void blood_mac_set_file_drop_handler(uint64_t host, UiFileDropFn fn, void *ctx) { (void)host; (void)fn; (void)ctx; }
 #include "desktop_clip_mac.m"
 #include "clip_blob_mem.c"
 #include "sys_media_mac.m"

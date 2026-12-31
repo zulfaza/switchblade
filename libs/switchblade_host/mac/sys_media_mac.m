@@ -783,15 +783,6 @@ uint64_t switchblade_mac_screen_ocr_read(uint64_t host, uint8_t *buf, uint64_t c
     return g2_tsv_slot_read(&g_screen_ocr_slot, buf, cap, true);
 }
 
-uint64_t switchblade_mac_screen_capture(uint64_t host, uint64_t mode, const uint8_t *dir, uint64_t dir_len) {
-    return sc_capture_start(host, mode, dir, dir_len);
-}
-
-uint64_t switchblade_mac_screen_capture_read(uint64_t host, uint8_t *buf, uint64_t cap) {
-    (void)host;
-    return g2_tsv_slot_read(&g_sc_slot, buf, cap, true);
-}
-
 // Async Spotlight search over kMDItemIsScreenCapture == 1 screenshots on disk; seq == 0 cancels.
 uint64_t switchblade_mac_screenshots_search(uint64_t host, uint64_t seq, const uint8_t *query, uint64_t query_len) {
     return ss_search_start(host, seq, query, query_len);

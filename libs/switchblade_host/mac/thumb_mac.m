@@ -12,7 +12,6 @@
 #include <string.h>
 #include "switchblade_internal.h"
 #include "switchblade_mac_util.h"
-
 #include "thumb_cache.h"
 #include "clip_blob_mem_mac.h"
 
