@@ -50,10 +50,14 @@ lock_state() {
     *) echo error ;;
   esac
 }
+can_lock() { command -v lockf >/dev/null 2>&1 || command -v flock >/dev/null 2>&1; }
+test_slots() {
+  local slots=$(($(memory_gb) / TEST_SLOT_GB))
+  echo $((slots > 1 ? slots : 1))
+}
 take_test_slot() {
   local slots slot state wait_start announced=0
-  slots=$(($(memory_gb) / TEST_SLOT_GB))
-  [ "$slots" -ge 1 ] || slots=1
+  slots=$(test_slots)
   wait_start="$(date +%s)"
   while true; do
     for ((slot = 1; slot <= slots; slot++)); do
@@ -71,7 +75,7 @@ take_test_slot() {
 }
 blood_test() {
   local rc=0
-  if command -v lockf >/dev/null 2>&1 || command -v flock >/dev/null 2>&1; then take_test_slot; fi
+  if can_lock; then take_test_slot; fi
   "$BLOOD" --db "$DB" --format=tty test "$@" || rc=$?
   exec 9>&-
   return "$rc"
@@ -87,13 +91,47 @@ else
   TESTS+=(libs/ui{,_*}/*_tests.blood libs/plugin{,-*}/*_tests.blood)
   GROUP_SIZE=16
   GROUPS_TOTAL=$(((${#TESTS[@]} + GROUP_SIZE - 1) / GROUP_SIZE))
-  FAILED_GROUPS=()
+  LANES=1
+  if [ -z "${CI:-}" ] && can_lock && [ "$(test_slots)" -ge 2 ]; then LANES=2; fi
+  LANE_DIR="$(mktemp -d)"
+  run_lane() {
+    local lane="$1" group out="$LANE_DIR/$1.log"
+    if [ "$lane" -gt 1 ]; then DB="$DB-lane$lane"; fi
+    for ((group = lane; group <= GROUPS_TOTAL; group += LANES)); do
+      if [ "$LANES" -eq 1 ]; then
+        echo "test.sh: group $group/$GROUPS_TOTAL"
+        blood_test "${TESTS[@]:(group - 1) * GROUP_SIZE:GROUP_SIZE}" || echo "$group" >>"$LANE_DIR/failed"
+      else
+        blood_test "${TESTS[@]:(group - 1) * GROUP_SIZE:GROUP_SIZE}" >"$out" 2>&1 || echo "$group" >>"$LANE_DIR/failed"
+        { echo "test.sh: group $group/$GROUPS_TOTAL"; cat "$out"; }
+      fi
+    done
+  }
+  LANE_PID=""
+  finish() {
+    local rc="$1"
+    if [ -n "$LANE_PID" ]; then kill -TERM -- "-$LANE_PID" 2>/dev/null || true; fi
+    rm -rf "$LANE_DIR"
+    log_run "$rc"
+  }
+  trap 'finish "$?"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  for ((group = 1; group <= GROUPS_TOTAL; group++)); do
-    echo "test.sh: group $group/$GROUPS_TOTAL"
-    blood_test "${TESTS[@]:(group - 1) * GROUP_SIZE:GROUP_SIZE}" || FAILED_GROUPS+=("$group")
-  done
+  if [ "$LANES" -eq 2 ]; then
+    set -m
+    run_lane 2 </dev/null &
+    LANE_PID=$!
+    set +m
+  fi
+  run_lane 1
+  if [ -n "$LANE_PID" ]; then
+    wait "$LANE_PID" || echo "lane2" >>"$LANE_DIR/failed"
+    LANE_PID=""
+  fi
+  FAILED_GROUPS=()
+  if [ -f "$LANE_DIR/failed" ]; then
+    while IFS= read -r group; do FAILED_GROUPS+=("$group"); done < <(sort -n "$LANE_DIR/failed")
+  fi
   if [ "${#FAILED_GROUPS[@]}" -gt 0 ]; then
     echo "test.sh: failed groups: ${FAILED_GROUPS[*]} (of $GROUPS_TOTAL)" >&2
     exit 1
