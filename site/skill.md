@@ -88,7 +88,7 @@ switchblade windows size list|set|delete <name> [--width 50%] [--height 800] [--
 switchblade emoji search|copy|keywords|tone <text>
 switchblade menu list [query] | press "File > Save" --app NAME --confirm
 switchblade audio list | output <device> | input <device> | volume <0-100> | mute | unmute
-switchblade keep-awake [on|off]
+switchblade keep-awake [on|off|for 2h|until 5pm]
 switchblade calc <expression> | calc history
 switchblade timers list | start 10m tea | pause|resume|reset|remove [number] | add <seconds> | clear --confirm
 switchblade snippets expand <keyword> --set NAME=VALUE [--copy | --paste]
