@@ -90,6 +90,13 @@ static void release_slot(SwitchbladeThumbCache *tc, uint32_t ix) {
     tc->slots[ix] = (ThumbSlot){ 0 };
 }
 
+static void release_slots_over(SwitchbladeThumbCache *tc, uint64_t bytes) {
+    for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
+        if (thumb_slot_bytes(&tc->slots[i]) > bytes) release_slot(tc, i);
+    }
+}
+
+// A free slot with room for `incoming` bytes, evicting the least recently used images to make it.
 static uint32_t alloc_or_evict_slot(SwitchbladeThumbCache *tc, uint64_t incoming) {
     for (;;) {
         uint32_t free_ix = THUMB_SLOT_CAP, oldest = THUMB_SLOT_CAP;
@@ -243,30 +250,6 @@ static void clear_inflight_locked(SwitchbladeThumbCache *tc, uint64_t key) {
             return;
         }
     }
-}
-
-static ReadyThumb take_ready_locked(SwitchbladeThumbCache *tc, uint32_t ix) {
-    ReadyThumb rt = tc->ready[ix];
-    tc->ready_count--;
-    memmove(&tc->ready[ix], &tc->ready[ix + 1u], (tc->ready_count - ix) * sizeof(ReadyThumb));
-    tc->ready[tc->ready_count].rgba = NULL;
-    clear_inflight_locked(tc, rt.key);
-    return rt;
-}
-
-static void release_images_over(SwitchbladeThumbCache *tc, uint64_t bytes) {
-    for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
-        if (thumb_slot_bytes(&tc->slots[i]) > bytes) release_slot(tc, i);
-    }
-    pthread_mutex_lock(&tc->mu);
-    for (uint32_t i = 0; i < tc->ready_count; ) {
-        if ((uint64_t)tc->ready[i].w * tc->ready[i].h * 4u > bytes) {
-            free(take_ready_locked(tc, i).rgba);
-        } else {
-            i++;
-        }
-    }
-    pthread_mutex_unlock(&tc->mu);
 }
 
 static bool current_thumb(uint64_t key, uint64_t generation) {
