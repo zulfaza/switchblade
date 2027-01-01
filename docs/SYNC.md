@@ -73,7 +73,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `KO` | Override a Windows-owned summon hotkey (`1` when on; omitted when off) | Machine-specific (Windows only) |
 | `D`, `B` | Dock icon / menu bar icon | Yes |
 | `MN` | Meeting reminders | Yes |
-| `MM`, `ML`, `MH`, `MT`, `MK` | Menu bar meeting countdown: enabled, lead minutes before start, when to hide after start, hide titles, only meetings with join links | Yes |
+| `MM`, `MBL`, `MH`, `MBT`, `MK` | Menu bar meeting countdown: enabled, lead minutes before start, when to hide after start, hide titles, only meetings with join links | Yes |
 | `C`, `AP` | Accent preset index, appearance mode | Yes |
 | `N`, `Y` | App icon finish, Thread variant | Yes |
 | `Z` | UI scale | Yes |
