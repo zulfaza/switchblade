@@ -103,7 +103,7 @@ static void test_localized_app_titles(NSString *tmp_root) {
     NSString *(^runScan)(NSArray<NSString *> *, uint32_t *) = ^(NSArray<NSString *> *langs, uint32_t *changed) {
         uint8_t buf[16384];
         *changed = 0;
-        uint64_t n = scan_app_roots_for_langs(emptyCore, roots, nil, NO, langs,
+        uint64_t n = scan_app_roots_for_langs(emptyCore, roots, nil, NO, YES, langs,
                                               (const uint8_t *)cacheC, strlen(cacheC), 0,
                                               buf, sizeof(buf), test_catalog_count_changed, changed);
         return [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];
