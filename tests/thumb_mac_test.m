@@ -52,7 +52,7 @@ static _Atomic uint64_t g_last_h = 0;
 
 uint64_t switchblade_contacts_generation(void) { return 0; }
 NSData *switchblade_contact_thumbnail(uint64_t token) { (void)token; return nil; }
-bool switchblade_file_can_preview(NSURL *url) { (void)url; return false; }
+bool switchblade_file_can_preview(NSURL *url) { (void)url; return true; }
 CGImageRef switchblade_file_preview_image(NSURL *url, CGFloat max_px) { (void)url; (void)max_px; return NULL; }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)kind; (void)mods; (void)a; (void)b;
@@ -116,6 +116,7 @@ static NSString *take_last_request_url(void) {
 static void wait_thumbs_idle(SwitchbladeThumbCache *tc) {
     for (int i = 0; i < 200; i++) {
         dispatch_sync(tc->q, ^{});
+        dispatch_sync(tc->preview_q, ^{});
         if (tc->favicon_grp) {
             dispatch_group_wait(tc->favicon_grp, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
         }
