@@ -134,7 +134,7 @@ test "a full rescan replaces cached results without resetting the current file q
         assert !app_apply_file_changes(mut st, "F\t\n")
         provide { std.tasks.PoolTasks, DarwinIoPolicy } { app_run_file_scan(host, mut st, mut vs, mut events, mut clip) }
         assert !st.rt.idx_scanning && !st.rt.idx_stale
-        assert st.idx.len() == 1 && st.idx.paths.contains(path)
+        assert st.idx.len() == 1 && idxt_has(st.idx, path)
         assert st.query == "kestrel" && st.rows.len() == 1 && st.rows[0].title == "kestrel-notes.md"
         // Watcher changes collected during a scan apply to its replacement.
         // A second overflow requests a follow-up even if the panel is now hidden.
@@ -166,9 +166,9 @@ test "app_apply_file_changes indexes new files in redirected Windows Documents o
 
         assert app_apply_file_changes(mut st, "U\t$docs/receipt.txt\nU\t$other/unwatched.txt\nU\t$home/note.txt\n")
         assert !st.rt.idx_stale
-        assert st.idx.paths.contains("$docs/receipt.txt")
-        assert st.idx.paths.contains("$home/note.txt")
-        assert !st.idx.paths.contains("$other/unwatched.txt")
+        assert idxt_has(st.idx, "$docs/receipt.txt")
+        assert idxt_has(st.idx, "$home/note.txt")
+        assert !idxt_has(st.idx, "$other/unwatched.txt")
         assert st.idx.len() == 2
 
         // Re-delivering the same upsert keeps a single entry.
@@ -184,5 +184,149 @@ test "app_apply_file_changes indexes new files in redirected Windows Documents o
         st.rt.custom_roots = []
         let home_ex = FileIgnoreFilter { hidden_paths: [home.clone()], platform: Platform.Windows }
         assert effective_delta_roots(home, [], [], Platform.Windows, st.rt.win_env, home_ex).len() == 0
+    }
+}
+
+priv fn watch_sample_catalog(first: u64, last: u64) -> CatalogIndex {
+    let lines: Vec<str> = []
+    for i: u64 in first..(last + 1) {
+        let tag = if i < 10 { "0$i" } else { "$i" }
+        lines.push("/Applications/Sample${tag}.app\t/Applications/Sample${tag}.app\t/Applications\tcom.example.sample${tag}\tSample ${tag}\t\tsample${tag} sample app\t3\t1\t0\t1795500000")
+    }
+    CatalogIndex.parse_tsv(std.text.join(lines, "\n"), "/Users/demo")
+}
+
+priv fn watch_scroll_state(host: HostHandle, mut vs: LauncherViewState, first: u64, last: u64) -> LauncherState needs { AppServices, std.sys.Clock } {
+    let st = test_launcher(ViewMode.Root, true)
+    st.platform = Platform.MacOS
+    st.visible = true
+    st.catalog.cat = watch_sample_catalog(first, last)
+    app_set_query_plain(mut st, "sample")
+    app_refresh_results(mut st, mut vs, host)
+    st
+}
+
+test "watcher refresh keeps scroll_y when prev_sel is 0 (at top, scrolled down, and on shrink)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = watch_scroll_state(host, mut vs, 2, 25)
+        let lv0 = root_viewport(st)
+        assert st.rows.len() == 24 && lv0.overflows() && lv0.max_scroll() > 200.0
+        assert st.selected == 0 && st.scroll_y == 0.0
+
+        // Already at the top stays at 0.0.
+        let keep0 = st.rows[0].uri_key.clone()
+        app_refresh_root_after_watch(mut st, mut vs, host, 0, keep0)
+        assert st.selected == 0 && st.scroll_y == 0.0
+
+        // Wheel-scrolling down leaves selected at 0; watcher refresh must not snap back to 0.0.
+        app_handle_scroll(mut st, mut vs, -240.0, 100)
+        let scrolled = st.scroll_y
+        assert scrolled > 0.0 && st.selected == 0 && !root_row_visible(st, 0)
+        let keep1 = st.rows[0].uri_key.clone()
+        app_refresh_root_after_watch(mut st, mut vs, host, 0, keep1)
+        assert st.selected == 0 && st.scroll_y == scrolled
+
+        // Shrinking to a shorter overflowing list clamps scroll_y to the new max_scroll.
+        st.scroll_y = root_viewport(st).max_scroll()
+        let before_shrink = st.scroll_y
+        st.catalog.cat = watch_sample_catalog(2, 13)
+        let keep2 = st.rows[0].uri_key.clone()
+        app_refresh_root_after_watch(mut st, mut vs, host, 0, keep2)
+        let shrunk_max = root_viewport(st).max_scroll()
+        assert shrunk_max > 0.0 && shrunk_max < before_shrink && st.scroll_y == shrunk_max
+
+        // Shrinking below one viewport clamps scroll_y to 0.0.
+        st.catalog.cat = watch_sample_catalog(2, 3)
+        let keep3 = st.rows[0].uri_key.clone()
+        app_refresh_root_after_watch(mut st, mut vs, host, 0, keep3)
+        assert st.scroll_y == 0.0
+    }
+}
+
+test "watcher refresh keeps scroll_y when scrolled past a non-zero selection" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = watch_scroll_state(host, mut vs, 2, 25)
+        st.selected = 1
+        let keep = st.rows[1].uri_key.clone()
+        app_handle_scroll(mut st, mut vs, -320.0, 100)
+        let scrolled = st.scroll_y
+        assert scrolled > 0.0 && !root_row_visible(st, 1)
+
+        // Same index: stays put.
+        app_refresh_root_after_watch(mut st, mut vs, host, 1, keep)
+        assert st.selected == 1 && st.rows[1].uri_key == keep && st.scroll_y == scrolled
+
+        // Row inserted above the offscreen selection: selection tracks keep_uri, scroll stays put.
+        st.catalog.cat = watch_sample_catalog(1, 25)
+        app_refresh_root_after_watch(mut st, mut vs, host, 1, keep)
+        assert st.selected == 2 && st.rows[2].uri_key == keep && st.scroll_y == scrolled
+    }
+}
+
+test "watcher refresh reveals a visible selection when a row is inserted above it" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = watch_scroll_state(host, mut vs, 2, 25)
+        let lv = root_viewport(st)
+        // Pick the last row visible at scroll_y == 0 so inserting above pushes it past the bottom.
+        let end = lv.end_row(0.0)
+        assert end >= 2 && end < st.rows.len()
+        let sel = end - 1
+        st.selected = sel
+        let keep = st.rows[sel].uri_key.clone()
+        assert root_row_visible(st, sel)
+
+        st.catalog.cat = watch_sample_catalog(1, 25)
+        app_refresh_root_after_watch(mut st, mut vs, host, sel, keep)
+        assert st.selected == sel + 1 && st.rows[st.selected].uri_key == keep
+        assert st.scroll_y > 0.0 && root_row_visible(st, st.selected)
+    }
+}
+
+test "other background Root refreshes preserve and clamp scroll_y, while query edits reset it" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = watch_scroll_state(host, mut vs, 3, 25)
+        st.selected = 1
+        let keep = st.rows[1].uri_key.clone()
+        app_handle_scroll(mut st, mut vs, -300.0, 100)
+        let scrolled = st.scroll_y
+        assert scrolled > 0.0 && !root_row_visible(st, 1)
+
+        // app_refresh_root_selection (audio ready / ctl run restore) preserves scroll_y.
+        app_refresh_root_selection(mut st, host, keep)
+        assert st.selected == 1 && st.scroll_y == scrolled
+
+        // app_rebuild_root_keeping_selection preserves scroll_y even when a row shifts above an offscreen selection.
+        st.catalog.cat = watch_sample_catalog(2, 25)
+        app_rebuild_root_keeping_selection(mut st, host)
+        assert st.selected == 2 && st.rows[2].uri_key == keep && st.scroll_y == scrolled
+
+        // app_contacts_apply_tsv preserves scroll_y when a Contacts fetch completes in Root.
+        let raw_contacts = "STATUS\tok\nC\ta\tAda Example\tAda\tExample\t\t\t\t0\t0\t0\n"
+        app_contacts_apply_tsv(mut st, host, raw_contacts, 1000)
+        assert st.selected == 2 && st.scroll_y == scrolled
+
+        // app_plugin_root_rebuild_preserving_sel preserves scroll_y when a row inserts above an offscreen selection.
+        st.catalog.cat = watch_sample_catalog(1, 25)
+        app_plugin_root_rebuild_preserving_sel(mut st, host)
+        assert st.selected == 3 && st.rows[3].uri_key == keep && st.scroll_y == scrolled
+
+        // app_rebuild_rows clamps Root scroll_y when the list shrinks (used by clip prune, bluetooth, context/oc).
+        st.scroll_y = root_viewport(st).max_scroll()
+        st.catalog.cat = watch_sample_catalog(1, 12)
+        app_rebuild_rows(mut st, host)
+        assert st.scroll_y == root_viewport(st).max_scroll() && st.scroll_y > 0.0
+
+        // Explicit query change still resets selected and scroll_y to 0.
+        let sp: u8 = ' '
+        app_handle_text(mut st, mut vs, host, sp.to_i32(), 200)
+        assert st.selected == 0 && st.scroll_y == 0.0
     }
 }

@@ -302,6 +302,7 @@ test "live app_audio_reload and app_audio_on_ready ignore an empty not-yet-ready
 
 pub layer Devices.AudioStub(raw: str): Devices {
     fn audio_read() -> str { raw.clone() }
+    fn audio_read_passive() -> str { raw.clone() }
     fn audio_set_default(id: AudioDeviceId, direction: AudioDirection) -> bool { let _ = id; let _ = direction; false }
     fn audio_set_volume(pct: u32) -> bool { let _ = pct; false }
     fn audio_set_mute(muted: bool) -> bool { let _ = muted; false }
@@ -426,6 +427,131 @@ test "Audio Actions menu prints and executes the active Volume Up and Volume Dow
                     assert !st.overlay.actions.open
                 }
             }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AudioPassiveState {
+    has_cache: bool = false
+    cached_pct: u64 = 65
+    live_pct: u64 = 65
+    blocking_reads: u64 = 0
+    passive_reads: u64 = 0
+    last_set_pct: u64 = 0
+}
+
+pub shareable service AudioPassiveControl {
+    fn get() -> AudioPassiveState
+    fn put(next: AudioPassiveState)
+}
+
+pub layer AudioPassiveStore(): AudioPassiveControl {
+    let state: std.sync.Shared<std.sync.Mutex<AudioPassiveState>> = std.sync.Shared.new_mutex<AudioPassiveState>(AudioPassiveState {})
+    fn get() -> AudioPassiveState { let out = AudioPassiveState {}; std.sync.Shared.with_mutex<AudioPassiveState, ()>(state, { mut s: AudioPassiveState => out = s }); out }
+    fn put(next: AudioPassiveState) { std.sync.Shared.with_mutex<AudioPassiveState, ()>(state, { mut s: AudioPassiveState => s = next }) }
+}
+
+priv fn audio_passive_tsv(pct: u64) -> str {
+    "VOL\t$pct\t0\t1\nDEV\t1\tout\t1\tbuiltin\tSpeakers\n"
+}
+
+pub layer Devices.AudioPassiveSim: Devices needs { AudioPassiveControl } {
+    fn audio_read() -> str {
+        let s = AudioPassiveControl.get()
+        AudioPassiveControl.put(AudioPassiveState { has_cache: true, cached_pct: s.live_pct, blocking_reads: s.blocking_reads + 1, ..s })
+        audio_passive_tsv(s.live_pct)
+    }
+    fn audio_read_passive() -> str {
+        let s = AudioPassiveControl.get()
+        AudioPassiveControl.put(AudioPassiveState { passive_reads: s.passive_reads + 1, ..s })
+        if s.has_cache { audio_passive_tsv(s.cached_pct) } else { "" }
+    }
+    fn audio_set_default(id: AudioDeviceId, direction: AudioDirection) -> bool { let _ = id; let _ = direction; true }
+    fn audio_set_volume(pct: u32) -> bool {
+        let s = AudioPassiveControl.get()
+        let v = pct.to_u64()
+        AudioPassiveControl.put(AudioPassiveState { has_cache: true, cached_pct: v, live_pct: v, last_set_pct: v, ..s })
+        true
+    }
+    fn audio_set_mute(muted: bool) -> bool { let _ = muted; true }
+    fn media_request(host: HostHandle, art_dir: str) -> bool { let _ = host; let _ = art_dir; false }
+    fn media_read(host: HostHandle) -> str { let _ = host; "" }
+    fn media_command(host: HostHandle, cmd: u64) -> MediaDelivery { let _ = host; let _ = cmd; MediaDelivery.Rejected }
+    fn bluetooth_request(host: HostHandle, ask_perm: bool) -> bool { let _ = host; let _ = ask_perm; false }
+    fn bluetooth_read(host: HostHandle) -> str { let _ = host; "" }
+    fn bluetooth_connect(host: HostHandle, addr48: u64) -> bool { let _ = host; let _ = addr48; true }
+    fn bluetooth_disconnect(host: HostHandle, addr48: u64) -> bool { let _ = host; let _ = addr48; true }
+    fn camera_start(host: HostHandle) -> CameraStatus { let _ = host; CameraStatus.Live }
+    fn camera_request_permission(host: HostHandle) { let _ = host }
+    fn camera_open_settings() { () }
+    fn camera_stop(host: HostHandle) { let _ = host }
+    fn camera_switch(host: HostHandle) -> CameraStatus { let _ = host; CameraStatus.Live }
+    fn camera_select(host: HostHandle, index: u64) -> CameraStatus { let _ = host; let _ = index; CameraStatus.Live }
+    fn camera_devices(host: HostHandle) -> Vec<str> { let _ = host; [] }
+    fn camera_status(host: HostHandle) -> (CameraStatus, str) { let _ = host; (CameraStatus.Live, "") }
+    fn camera_snap(host: HostHandle, save_dir: str) -> Option<str> { let _ = host; let _ = save_dir; .None }
+    fn camera_scan_read(host: HostHandle) -> str { let _ = host; "" }
+    fn camera_frame_size(host: HostHandle) -> (u32, u32) { let _ = host; (1280, 720) }
+}
+
+test "macOS Root post-summon refresh uses passive audio read and keeps snapshot age (#1799)" {
+    provide { std.sys.Host, Arena, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock, AudioPassiveStore, Devices.AudioPassiveSim, Clipboard.None, Apps.None } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            let clip_buf: [u8] = std.slice.new<u8>(256, 0)
+
+            // Cold passive refresh stays unloaded and never calls blocking audio_read.
+            std.sim.ClockCtrl.advance(10_000_000_000)
+            app_post_summon_refresh(mut st, mut vs, host, mut clip_buf, std.sys.Clock.now())
+            let s0 = AudioPassiveControl.get()
+            assert s0.passive_reads == 1 && s0.blocking_reads == 0
+            assert !st.live.audio.loaded && st.live.audio.fetched_ns == 0
+
+            // Explicit reload loads 65% and records its actual fetch timestamp.
+            app_audio_reload(mut st)
+            let loaded_ns = st.live.audio.fetched_ns
+            assert st.live.audio.loaded && st.live.audio.volume_pct == 65 && loaded_ns == std.sys.Clock.now()
+
+            // One hour later, external volume dropped to 10%. Root's post-summon refresh returns
+            // the cached 65% without bumping fetched_ns or marking the frame dirty.
+            std.sim.ClockCtrl.advance(3_600_000_000_000)
+            let before_ext = AudioPassiveControl.get()
+            AudioPassiveControl.put(AudioPassiveState { live_pct: 10, ..before_ext })
+            st.dirty = false
+            let now1 = std.sys.Clock.now()
+            app_post_summon_refresh(mut st, mut vs, host, mut clip_buf, now1)
+            let s1 = AudioPassiveControl.get()
+            assert s1.passive_reads == 2 && s1.blocking_reads == 1
+            assert st.live.audio.volume_pct == 65 && st.live.audio.fetched_ns == loaded_ns
+            assert audio_cache_is_stale(st.live.audio.loaded, st.live.audio.fetched_ns, now1)
+            assert !st.dirty
+
+            // Explicit Volume Up calls blocking audio_read, sees 10%, and sets 20% (#1222).
+            app_run_audio_command(mut st, host, SystemAction.AudioVolumeUp, now1)
+            let s2 = AudioPassiveControl.get()
+            assert s2.blocking_reads > s1.blocking_reads && s2.last_set_pct == 20
+            assert st.live.audio.volume_pct == 20 && st.live.audio.fetched_ns == now1
+
+            // MENU_AUDIO_READY publishes a newly completed background probe and updates fetched_ns.
+            std.sim.ClockCtrl.advance(5_000_000_000)
+            let before_ready = AudioPassiveControl.get()
+            AudioPassiveControl.put(AudioPassiveState { live_pct: 40, cached_pct: 40, ..before_ready })
+            app_audio_on_ready(mut st, host)
+            assert st.live.audio.volume_pct == 40 && st.live.audio.fetched_ns == std.sys.Clock.now()
+
+            // Audio view on macOS and Root on Windows still use the blocking read.
+            let b_before = AudioPassiveControl.get().blocking_reads
+            st.mode = ViewMode.Audio
+            app_post_summon_refresh(mut st, mut vs, host, mut clip_buf, std.sys.Clock.now())
+            assert AudioPassiveControl.get().blocking_reads == b_before + 1
+            st.mode = ViewMode.Root
+            st.platform = Platform.Windows
+            app_post_summon_refresh(mut st, mut vs, host, mut clip_buf, std.sys.Clock.now())
+            assert AudioPassiveControl.get().blocking_reads == b_before + 2
         }
     }
 }

@@ -30,6 +30,7 @@ bool gui2_camera_perm_prompt_active(void) {
     uint32_t _bpr;
     uint64_t _frame_gen;
     uint64_t _uploaded_gen;
+    bool _clear_tex;
     // 0=Idle, 1=Live, 2=PermissionNeeded (system prompt up), 3=Denied, 4=NoCamera, 5=Starting,
     // 6=NeedsPermission (not determined; Switchblade shows its own primer first). Read without _mu.
     _Atomic uint32_t _atomic_status;
@@ -39,6 +40,7 @@ bool gui2_camera_perm_prompt_active(void) {
     _Atomic bool _invalidated;
     _Atomic uint64_t _epoch;
     uint64_t _session_epoch; // accessed only on _queue
+    NSArray<id<NSObject>> *_observers; // accessed only on _queue
     NSString *_scan_tsv;
     NSString *_scan_kind;
     NSString *_scan_payload;
@@ -113,23 +115,27 @@ bool gui2_camera_perm_prompt_active(void) {
     __block AVCaptureSession *sess = nil;
     __block AVCaptureVideoDataOutput *out = nil;
     __block AVCaptureMetadataOutput *metaOut = nil;
+    __block NSArray<id<NSObject>> *obs = nil;
     if (q) {
         dispatch_sync(q, ^{
             sess = self->_session;
             out = self->_output;
             metaOut = self->_metaOutput;
+            obs = self->_observers;
             self->_session = nil;
             self->_output = nil;
             self->_metaOutput = nil;
+            self->_observers = nil;
             self->_session_epoch = 0uLL;
             if (out) [out setSampleBufferDelegate:nil queue:NULL];
             if (metaOut) [metaOut setMetadataObjectsDelegate:nil queue:NULL];
         });
     } else {
-        sess = _session; out = _output; metaOut = _metaOutput;
-        _session = nil; _output = nil; _metaOutput = nil;
+        sess = _session; out = _output; metaOut = _metaOutput; obs = _observers;
+        _session = nil; _output = nil; _metaOutput = nil; _observers = nil;
         _session_epoch = 0uLL;
     }
+    camera_remove_observers(obs);
     if (_metaQueue) dispatch_sync(_metaQueue, ^{});
     camera_detach_session(q, sess, out, metaOut);
     [self clearFrameBuffer];
@@ -148,6 +154,7 @@ bool gui2_camera_perm_prompt_active(void) {
         _metaOutput = nil;
         camera_detach_session(_queue, sess, out, metaOut);
     }
+    camera_remove_observers(_observers); _observers = nil;
     if (_latest_pb) {
         CVPixelBufferRelease(_latest_pb);
         _latest_pb = NULL;
@@ -159,6 +166,7 @@ bool gui2_camera_perm_prompt_active(void) {
 
 - (void)clearFrameBufferLocked:(CVPixelBufferRef *)outPrev {
     *outPrev = _latest_pb;
+    if (*outPrev) _clear_tex = true;
     _latest_pb = NULL;
     free(_headless_buf);
     _headless_buf = NULL;
@@ -222,7 +230,22 @@ bool gui2_camera_perm_prompt_active(void) {
     if (prev) CVPixelBufferRelease(prev);
 }
 
+- (void)handleSessionLostForEpoch:(uint64_t)ep {
+    if (!atomic_load(&_active)) return;
+    if ([self deactivateIfEpoch:ep status:4u clearName:YES clearFrames:YES]) {
+        [self scheduleTeardown];
+        [self notifyFrame];
+    }
+}
+
+- (void)observeSession:(AVCaptureSession *)sess device:(AVCaptureDevice *)dev epoch:(uint64_t)ep {
+    camera_remove_observers(_observers);
+    __weak Gui2CameraBridge *weakSelf = self;
+    _observers = camera_observe_session_loss(sess, dev, ^{ [weakSelf handleSessionLostForEpoch:ep]; });
+}
+
 - (void)teardownSessionOnQueue {
+    camera_remove_observers(_observers); _observers = nil;
     _session_epoch = 0uLL;
     if (_output) {
         [_output setSampleBufferDelegate:nil queue:NULL];
@@ -342,6 +365,7 @@ bool gui2_camera_perm_prompt_active(void) {
         s->_output = out;
         s->_metaOutput = hasBarcodes ? metaOut : nil;
         s->_session_epoch = ep;
+        [s observeSession:sess device:dev epoch:ep];
         [sess startRunning];
         if (atomic_load(&s->_epoch) != ep || !atomic_load(&s->_active)) {
             [s teardownSessionOnQueue];
@@ -628,13 +652,21 @@ didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
 
     CVPixelBufferRef pb = NULL;
     uint64_t gen = 0;
+    bool clearTex = false;
     pthread_mutex_lock(&_mu);
     if (_latest_pb && _w > 0 && _h > 0 && _frame_gen != _uploaded_gen) {
         pb = CVPixelBufferRetain(_latest_pb);
         gen = _frame_gen;
+        _clear_tex = false;
+    } else if (!_latest_pb && _clear_tex) {
+        clearTex = true;
+        _clear_tex = false;
     }
     pthread_mutex_unlock(&_mu);
-    if (!pb) return;
+    if (!pb) {
+        if (clearTex) (void)blood_ui_clear_external_texture(host, SWITCHBLADE_CAMERA_EXTERNAL_SLOT);
+        return;
+    }
 
     camera_upload_pixel_buffer(host, pb);
     CVPixelBufferRelease(pb);

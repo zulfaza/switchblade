@@ -145,11 +145,43 @@ static bool dict_json_str_ex(const char *json, const char *key, char *out, size_
                 } else { v++; }
             } else { out[o++] = *v++; }
         } else {
-            out[o++] = *v++;
+            unsigned char b = (unsigned char)*v;
+            if (b >= 0x80u) {
+                size_t clen = (b >= 0xF0u) ? 4u : (b >= 0xE0u) ? 3u : (b >= 0xC2u) ? 2u : 0u;
+                size_t k = 1u;
+                while (k < clen && ((unsigned char)v[k] & 0xC0u) == 0x80u) k++;
+                if (clen == 0u || k != clen) { v++; continue; }
+                if (o + clen >= cap) break;
+                memcpy(out + o, v, clen);
+                o += clen;
+                v += clen;
+            } else {
+                out[o++] = *v++;
+            }
         }
     }
+    bool truncated = (*v != '\0' && *v != '"');
+    bool had_trail_ws = (o > 0u && ((unsigned char)out[o - 1u] <= 0x20u || out[o - 1u] == 0x7F));
+    bool next_is_ws = (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n' ||
+                       (*v == '\\' && (v[1] == 'n' || v[1] == 'r' || v[1] == 't')));
     out[o] = 0;
-    if (!keep_nl) dict_trim_clean(out);
+    if (!keep_nl) {
+        dict_trim_clean(out);
+        if (truncated && cap >= 4u) {
+            size_t n = strlen(out);
+            size_t limit = cap - 4u;
+            bool cut_more = (n > limit);
+            if (cut_more) n = gui2_linux_utf8_floor((const uint8_t *)out, n, limit);
+            if (cut_more || (!had_trail_ws && !next_is_ws)) {
+                size_t sp = n;
+                while (sp > 0u && out[sp - 1u] != ' ') sp--;
+                if (sp > 0u && sp - 1u >= n / 2u) n = sp - 1u;
+            }
+            while (n > 0u && out[n - 1u] == ' ') n--;
+            memcpy(out + n, "\xE2\x80\xA6", 3u);
+            out[n + 3u] = 0;
+        }
+    }
     return out[0] != 0;
 }
 
@@ -361,10 +393,12 @@ static void ldict_write_cache(const char *slug, const char *data, size_t len) {
 static char *ldict_curl_get(const char *url, size_t max_b, bool *reached_out) {
     if (reached_out) *reached_out = false;
     if (!url || !url[0] || !gui2_linux_has_cmd("curl")) return NULL;
-    char *buf = (char *)malloc(max_b + 1u);
+    size_t cap = max_b + 8u; // room for trailing "\n%{http_code}" + NUL
+    char *buf = (char *)malloc(cap);
     if (!buf) return NULL;
     char *argv[] = {
         (char *)"curl", (char *)"--silent", (char *)"--fail",
+        (char *)"--write-out", (char *)"\n%{http_code}",
         (char *)"--proto", (char *)"=https",
         (char *)"--connect-timeout", (char *)"2",
         (char *)"--max-time", (char *)"3",
@@ -373,13 +407,30 @@ static char *ldict_curl_get(const char *url, size_t max_b, bool *reached_out) {
     };
     Gui2LinuxChildOpts opts = { .timeout_ms = 4000, .merge_stderr = false, .drain_to_eof = true };
     int code = 127;
-    size_t got = gui2_linux_run_child(argv, &opts, buf, max_b + 1u, &code);
-    // curl exits 0 on HTTP 2xx and 22 on HTTP >= 400 (such as 404); other codes mean no HTTP reply.
-    if (reached_out && (code == 0 || code == 22)) *reached_out = true;
-    if (got == 0 || code != 0) {
+    size_t got = gui2_linux_run_child(argv, &opts, buf, cap, &code);
+    int http_status = 0;
+    if (got >= 4u && buf[got - 4u] == '\n' &&
+        isdigit((unsigned char)buf[got - 3u]) &&
+        isdigit((unsigned char)buf[got - 2u]) &&
+        isdigit((unsigned char)buf[got - 1u])) {
+        http_status = (buf[got - 3u] - '0') * 100 +
+                      (buf[got - 2u] - '0') * 10 +
+                      (buf[got - 1u] - '0');
+        got -= 4u;
+        buf[got] = 0;
+    }
+    // Match dict_win.c: only HTTP 2xx and 404 count as an answer about the word.
+    // curl --fail also exits 22 on 429/5xx, which must surface as ERR so the user can retry.
+    if (code == 22) {
+        if (reached_out && http_status == 404) *reached_out = true;
         free(buf);
         return NULL;
     }
+    if (code != 0 || got == 0 || (http_status != 0 && (http_status < 200 || http_status >= 300))) {
+        free(buf);
+        return NULL;
+    }
+    if (reached_out) *reached_out = true;
     return buf;
 }
 

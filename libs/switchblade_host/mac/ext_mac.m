@@ -152,7 +152,7 @@ static NSArray<NSString *> *ext_search_dirs(void) {
     return dirs.array;
 }
 
-static NSString *ext_augmented_path_string(void) {
+NSString *ext_augmented_path_string(void) {
     return [[ext_search_dirs() copy] componentsJoinedByString:@":"];
 }
 

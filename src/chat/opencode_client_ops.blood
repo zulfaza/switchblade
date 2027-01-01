@@ -67,6 +67,8 @@ priv fn occ_handle_rest(mut s: OcNetState, infl: OcInflight, ev: HttpEvent, env:
         OcOpKind.SetSessionModel { sid, model } => {
             if ok {
                 occ_emit(mut s, mut out, 0, OcEvent.ModelSelected { sid: sid.clone(), model: model.clone() })
+            } else if !((ev.kind is HttpEventKind.Error) && ev.meta == "cancelled") {
+                occ_emit(mut s, mut out, 0, OcEvent.ModelSelectFailed { sid: sid.clone(), msg: occ_err_msg(ev, infl.disp, "Model switch failed") })
             }
         }
         OcOpKind.ListSessions { gen, fallback } => {
@@ -116,28 +118,30 @@ priv fn occ_handle_rest(mut s: OcNetState, infl: OcInflight, ev: HttpEvent, env:
         }
         OcOpKind.ListPerm { gen, row_idx } => {
             if !s.list_pending.active || s.list_pending.gen != gen { return () }
-            if ok && row_idx < s.list_pending.rows.len() {
-                let perms = oc_parse_perms(occ_body_str(ev))
-                if perms.len() > 0 {
-                    // Keep the first listed request active and store the rest in reverse so
-                    // `oc_perm_remove` (which pops from the back) promotes them in list order.
-                    s.list_pending.rows[row_idx].perm_id = perms[0].id.clone()
-                    s.list_pending.rows[row_idx].perm_action = perms[0].action.clone()
-                    let queued: Vec<OcPendingPerm> = []
-                    let k = perms.len()
-                    while k > 1 {
-                        k -= 1
-                        queued.push(perms[k].clone())
+            if ok && (ev.rflags & HTTP_RFLAG_TRUNCATED) == 0 && row_idx < s.list_pending.rows.len() {
+                if oc_parse_perms(occ_body_str(ev)) is .Some(perms) {
+                    s.list_pending.rows[row_idx].perm_probed = true
+                    if perms.len() > 0 {
+                        // Keep the first listed request active and store the rest in reverse so
+                        // `oc_perm_remove` (which pops from the back) promotes them in list order.
+                        s.list_pending.rows[row_idx].perm_id = perms[0].id.clone()
+                        s.list_pending.rows[row_idx].perm_action = perms[0].action.clone()
+                        let queued: Vec<OcPendingPerm> = []
+                        let k = perms.len()
+                        while k > 1 {
+                            k -= 1
+                            queued.push(perms[k].clone())
+                        }
+                        s.list_pending.rows[row_idx].queued_perms = queued
+                        s.list_pending.rows[row_idx].status = 2
                     }
-                    s.list_pending.rows[row_idx].queued_perms = queued
-                    s.list_pending.rows[row_idx].status = 2
                 }
             }
             if s.list_pending.perm_probes_left > 0 { s.list_pending.perm_probes_left = s.list_pending.perm_probes_left - 1 }
             if s.list_pending.perm_probes_left == 0 { occ_finish_list(mut s, mut out) }
         }
-        OcOpKind.CreateSession { ask, is_retry_404 } => {
-            occ_handle_create_session(mut s, ask, is_retry_404, ok, st, ev, infl.disp, env, now_ns, mut out)
+        OcOpKind.CreateSession { ask, is_retry_404, retried_ep } => {
+            occ_handle_create_session(mut s, ask, is_retry_404, retried_ep, ok, st, ev, infl, env, now_ns, mut out)
         }
         OcOpKind.Prompt { ask } => {
             if st == 404 && ask.is_quick && ask.can_retry_404 {
@@ -204,11 +208,7 @@ priv fn occ_handle_rest(mut s: OcNetState, infl: OcInflight, ev: HttpEvent, env:
             }
         } else if st == 404 { occ_start_list(mut s, env, mut out) }
         else if !((ev.kind is HttpEventKind.Error) && ev.meta == "cancelled") {
-            let msg = occ_err_msg(ev, infl.disp, "Permission reply failed")
-            occ_emit(mut s, mut out, 0, OcEvent.PermReplyFailed { sid: sid.clone(), msg: msg.clone() })
-            if s.sse_dec.active_sid == sid {
-                occ_err(mut s, mut out, s.sse_dec.active_turn, st, msg)
-            }
+            occ_emit(mut s, mut out, 0, OcEvent.PermReplyFailed { sid: sid.clone(), msg: occ_err_msg(ev, infl.disp, "Permission reply failed") })
         }
         OcOpKind.GenerateText { seq, legacy, retried_ep } => {
             if s.generate_seq == 0 || s.generate_seq != seq { return () }
@@ -247,11 +247,11 @@ priv fn occ_handle_rest(mut s: OcNetState, infl: OcInflight, ev: HttpEvent, env:
                 occ_emit(mut s, mut out, 0, OcEvent.GenerateResult { seq, outcome: OcGenerateOutcome.Failed })
             }
         }
-        OcOpKind.Interrupt { sid, notify, label } => {
+        OcOpKind.Interrupt { sid, notify, label, from_stop } => {
             if notify {
                 if ok {
                     occ_stop_active_stream(mut s, sid)
-                    occ_emit(mut s, mut out, 0, OcEvent.Interrupted { sid: sid.clone(), label: label.clone() })
+                    occ_emit(mut s, mut out, 0, OcEvent.Interrupted { sid: sid.clone(), label: label.clone(), from_stop })
                 } else if !((ev.kind is HttpEventKind.Error) && ev.meta == "cancelled") {
                     occ_emit(mut s, mut out, 0, OcEvent.InterruptFailed { sid: sid.clone(), msg: occ_err_msg(ev, infl.disp, "Interrupt failed") })
                 }
@@ -361,7 +361,11 @@ priv fn oc_net_shutdown(mut s: OcNetState) -> Vec<OcEffect> {
     s.sse_wanted = false
     s.sse_op_id = 0
     s.sse_connected = false
+    s.sse_retried_401 = false
+    s.sse_backoff_ms = 0
     s.sse_retry_at_ns = 0
+    s.sse_wait_deadline_ns = 0
+    s.generate_seq = 0
     s.probe_inflight = false
     s.models_inflight = false
     s.default_model_inflight = false
@@ -501,12 +505,12 @@ priv fn oc_net_interrupt(mut s: OcNetState, sid: str, env: OcEnv) -> Vec<OcEffec
 }
 
 /// Interrupt a session on explicit user request, emitting `Interrupted` or `InterruptFailed` once the server answers.
-priv fn oc_net_interrupt_session(mut s: OcNetState, sid: str, label: str, env: OcEnv) -> Vec<OcEffect> {
+priv fn oc_net_interrupt_session(mut s: OcNetState, sid: str, label: str, from_stop: bool, env: OcEnv) -> Vec<OcEffect> {
     if !oc_sid_is_valid(sid) { return [] }
     let rsid = occ_resolve_sid(s, sid)
     if occ_is_uncreated_local(s, rsid) { return [] }
     let out: Vec<OcEffect> = []
-    let _ = occ_send(mut s, env, false, "POST", "/api/session/$rsid/interrupt?resume=false", "{}", 2500, 0, "application/json", OcOpKind.Interrupt { sid: rsid, notify: true, label: label.clone() }, mut out)
+    let _ = occ_send(mut s, env, false, "POST", "/api/session/$rsid/interrupt?resume=false", "{}", 2500, 0, "application/json", OcOpKind.Interrupt { sid: rsid, notify: true, label: label.clone(), from_stop }, mut out)
     out
 }
 
@@ -754,6 +758,9 @@ priv fn oc_net_drop_failed_send(mut s: OcNetState, op_id: u64) {
                 s.sse_dec.prompt_pending = false
                 s.sse_dec.await_fresh_turn = false
             }
+        }
+        OcOpKind.SetSessionModel { sid, .. } => {
+            occ_emit(mut s, mut dropped, 0, OcEvent.ModelSelectFailed { sid: sid.clone(), msg: "OpenCode request failed" })
         }
         OcOpKind.PermLookup { sid, .. } | OcOpKind.PermReply { sid, .. } => {
             occ_emit(mut s, mut dropped, 0, OcEvent.PermReplyFailed { sid: sid.clone(), msg: "OpenCode request failed" })

@@ -264,8 +264,8 @@ static int camera_policy_decision(void) {
     return SBCAM_PRIVACY_USER_CONTROL;
 }
 
-static bool camera_nonpackaged_setting(bool *denied) {
-    if (!denied) return false;
+static bool camera_read_nonpackaged_app_value(wchar_t *out, DWORD out_chars) {
+    if (!out || out_chars < 2u) return false;
     wchar_t exe[SBCAM_PATH_MAX];
     DWORD n = GetModuleFileNameW(NULL, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
     if (n == 0u || n >= (DWORD)(sizeof(exe) / sizeof(exe[0]))) return false;
@@ -276,26 +276,30 @@ static bool camera_nonpackaged_setting(bool *denied) {
     if (swprintf(key, sizeof(key) / sizeof(key[0]), L"%ls\\NonPackaged\\%ls", SBCAM_PRIVACY_KEY, exe) < 0) {
         return false;
     }
-    wchar_t value[16];
-    if (!camera_read_reg_string(HKEY_CURRENT_USER, key, L"Value", value, 16u)) return false;
-    *denied = sbcam_privacy_value_denied(value);
-    return true;
+    return camera_read_reg_string(HKEY_CURRENT_USER, key, L"Value", out, out_chars);
 }
 
-// True only when Windows policy and the per-user/per-app Privacy > Camera toggle permit capture.
-// A force-allow policy wins over the user toggle; a force-deny policy always wins. A missing
-// setting means the Windows default (allowed), never a fabricated grant.
+// True only when Windows policy and the global, desktop-app (NonPackaged), and per-app
+// Privacy > Camera toggles all permit capture. A force-allow policy wins over user toggles;
+// a force-deny policy always wins. Missing settings mean the Windows default (allowed).
 bool switchblade_win_camera_privacy_allows(void) {
     int decision = camera_policy_decision();
-    if (decision == SBCAM_PRIVACY_FORCE_DENY) return false;
-    if (decision == SBCAM_PRIVACY_FORCE_ALLOW) return true;
-    bool per_app_denied = false;
-    if (camera_nonpackaged_setting(&per_app_denied)) return !per_app_denied;
-    wchar_t value[16];
-    if (camera_read_reg_string(HKEY_CURRENT_USER, SBCAM_PRIVACY_KEY, L"Value", value, 16u)) {
-        return !sbcam_privacy_value_denied(value);
+    if (decision != SBCAM_PRIVACY_USER_CONTROL) {
+        return sbcam_privacy_allows(decision, NULL, NULL, NULL);
     }
-    return true;
+    wchar_t global_val[16];
+    wchar_t np_val[16];
+    wchar_t app_val[16];
+    bool has_global = camera_read_reg_string(HKEY_CURRENT_USER, SBCAM_PRIVACY_KEY, L"Value", global_val, 16u);
+    bool has_np = camera_read_reg_string(
+        HKEY_CURRENT_USER, SBCAM_PRIVACY_KEY L"\\NonPackaged", L"Value", np_val, 16u);
+    bool has_app = camera_read_nonpackaged_app_value(app_val, 16u);
+    return sbcam_privacy_allows(
+        decision,
+        has_global ? global_val : NULL,
+        has_np ? np_val : NULL,
+        has_app ? app_val : NULL
+    );
 }
 
 static wchar_t *camera_wide_from_utf8(const uint8_t *s, uint64_t n) {

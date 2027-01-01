@@ -10,20 +10,25 @@ priv fn app_clip_capture_rich(mut st: LauncherState, host: HostHandle) needs { C
     let _ = ClipboardHistory.set_top_rich(mut st.clipboard, rtf, html)
 }
 
-/// Paste text with its rich flavors and hide; without Accessibility the primer copies them, and a
-/// refused paste copies them instead.
-priv fn app_paste_back_rich(mut st: LauncherState, host: HostHandle, e: ClipEntry, label: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+/// Paste text with its rich flavors, hiding when `hide` is true; without Accessibility the primer
+/// copies them, and a refused paste copies them instead.
+priv fn app_paste_back_rich_text(mut st: LauncherState, host: HostHandle, rich: RichPaste, label: str, hide: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         app_set_toast(mut st, "Pasted $label", now_ns)
-    } else if app_ax_primer_if_untrusted(mut st, host, e.text, false) {
-        let _ = host_write_clipboard_rich(host, e.text, e.rtf, e.html)
-    } else if host_ax_paste_back_rich(host, RichPaste { text: e.text.clone(), rtf: e.rtf.clone(), html: e.html.clone() }) {
-        app_hide(mut st, host)
-    } else if host_write_clipboard_rich(host, e.text, e.rtf, e.html) || host_write_clipboard_as(host, e.text, ClipboardWriteKind.Standard) {
+    } else if app_ax_primer_if_untrusted(mut st, host, rich.text, false) {
+        let _ = host_write_clipboard_rich(host, rich.text, rich.rtf, rich.html)
+    } else if host_ax_paste_back_rich(host, rich) {
+        if hide { app_hide(mut st, host) }
+    } else if host_write_clipboard_rich(host, rich.text, rich.rtf, rich.html) || host_write_clipboard_as(host, rich.text, ClipboardWriteKind.Standard) {
         app_set_toast(mut st, "Copied $label", now_ns)
     } else {
         app_refuse(mut st, "Couldn’t copy to clipboard", now_ns)
     }
+}
+
+/// Paste a `ClipEntry` with its rich flavors and hide.
+priv fn app_paste_back_rich(mut st: LauncherState, host: HostHandle, e: ClipEntry, label: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_paste_back_rich_text(mut st, host, RichPaste { text: e.text.clone(), rtf: e.rtf.clone(), html: e.html.clone() }, label, true, now_ns)
 }
 
 /// Paste clip `ci` into the app Switchblade was summoned over: files as files, an image its file, text with its RTF and
@@ -31,9 +36,9 @@ priv fn app_paste_back_rich(mut st: LauncherState, host: HostHandle, e: ClipEntr
 priv fn app_paste_clip(mut st: LauncherState, host: HostHandle, ci: u64, style: ClipPasteStyle, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     let e = st.clipboard.items[ci].clone()
     if e.kind is ClipKind.Image {
-        app_paste_back_image(mut st, host, e.image_path, now_ns)
+        app_paste_back_image(mut st, host, e.image_path, true, now_ns)
     } else if e.kind is ClipKind.File && style is ClipPasteStyle.Rich {
-        app_paste_back_files(mut st, host, e.files, clip_files_label(e), now_ns)
+        app_paste_back_files(mut st, host, e.files, clip_files_label(e), true, now_ns)
     } else if style is ClipPasteStyle.Rich && clip_has_rich(e) {
         app_paste_back_rich(mut st, host, e, label, now_ns)
         true
@@ -62,6 +67,49 @@ priv fn app_clip_refused(mut st: LauncherState, ci: u64, now_ns: u64) {
     }
 }
 
+/// Copy clip `ci` and promote it on success. When `dismiss` is true on a live panel, hide instead
+/// of showing a toast so the app underneath is frontmost for pasting; demo and headless stay open
+/// with the toast, matching `PasteClip`.
+priv fn app_use_clip_copy(mut st: LauncherState, host: HostHandle, ci: u64, dismiss: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !app_copy_clip(st, host, ci) { return app_clip_refused(mut st, ci, now_ns) }
+    let cid = st.clipboard.items[ci].id
+    let copied = match st.clipboard.items[ci].kind {
+        ClipKind.Image => "Copied image"
+        ClipKind.File => "Copied ${clip_files_label(st.clipboard.items[ci])}"
+        ClipKind.Text | ClipKind.Link | ClipKind.Code | ClipKind.Color => "Copied clip"
+    }
+    let hide = dismiss && st.is_live()
+    if hide { app_hide(mut st, host) }
+    host_haptic(host, HapticKind.Alignment)
+    app_after_clip_used(mut st, cid, if hide { "" } else { copied }, now_ns)
+}
+
+/// Run the configured Return Key action on the selected Clipboard History row.
+priv fn app_activate_selected_clip(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_selected_item_idx(st) ?? return ()
+    let action = clip_enter_kind(st.overrides.clip_enter_action, st.clipboard.items[ci].kind)
+    if action is RowActionKind.CopyResult {
+        if st.overlay.confirm_action is .Some(ConfirmTarget.ClearUnpinnedClips { .. }) { let _ = app_clear_system_confirm(mut st) }
+        app_use_clip_copy(mut st, host, ci, true, now_ns)
+    } else {
+        app_exec_clip_action(mut st, host, action, now_ns)
+    }
+}
+
+/// Copy a Root search clipboard row's text and hide a live panel on success, matching Clipboard History.
+priv fn app_copy_root_clip_and_hide(mut st: LauncherState, host: HostHandle, row_i: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let rcopy = st.rows[row_i].copy_text.clone()
+    if rcopy.len() == 0 { return () }
+    if !host_write_clipboard(host, rcopy) { return app_refuse(mut st, "Couldn’t copy to clipboard", now_ns) }
+    host_haptic(host, HapticKind.Alignment)
+    if st.is_live() {
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+    } else {
+        app_set_toast(mut st, "Copied clip", now_ns)
+    }
+}
+
 /// Save as Snippet: open the snippet editor over Clipboard, prefilled from text clip `ci`.
 priv fn app_clip_save_snippet(mut st: LauncherState, ci: u64, now_ns: u64) {
     let e = st.clipboard.items[ci].clone()
@@ -84,6 +132,7 @@ priv fn app_clip_ask_selected(mut st: LauncherState, mut vs: LauncherViewState, 
 /// Ask AI About This Clip: open Ask AI on a fresh thread with clip `ci` attached as clipboard context,
 /// ready for a question. A run in progress or an AI command result is set aside the way New Thread does.
 priv fn app_clip_ask_ai(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ci: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.overrides.opencode_enabled { app_refuse(mut st, OC_DISABLED_TOAST, now_ns); return () }
     let ctx_text = clip_ai_context(st.clipboard.items[ci])
     if ctx_text.len() == 0 {
         app_refuse(mut st, "No text to ask about", now_ns)

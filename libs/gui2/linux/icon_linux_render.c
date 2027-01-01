@@ -726,8 +726,18 @@ bool sb_icon_try_draw_svg_or_png(cairo_t *cr, const char *path, uint32_t px_w, u
         if (!img) return false;
         int iw = cairo_image_surface_get_width(img);
         int ih = cairo_image_surface_get_height(img);
+        if (iw <= 0 || ih <= 0) {
+            cairo_surface_destroy(img);
+            return false;
+        }
+        double sx = (double)px_w / (double)iw;
+        double sy = (double)px_h / (double)ih;
+        double sc = sx < sy ? sx : sy;
+        double tx = ((double)px_w - (double)iw * sc) * 0.5;
+        double ty = ((double)px_h - (double)ih * sc) * 0.5;
         cairo_save(cr);
-        cairo_scale(cr, (double)px_w / (double)iw, (double)px_h / (double)ih);
+        cairo_translate(cr, tx, ty);
+        cairo_scale(cr, sc, sc);
         cairo_set_source_surface(cr, img, 0, 0);
         cairo_paint(cr);
         cairo_restore(cr);

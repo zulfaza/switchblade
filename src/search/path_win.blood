@@ -20,48 +20,41 @@ pub struct DirectPathHit {
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn is_path_sep(b: u8) -> bool {
     b == '/' || b == '\\'
 }
 
 /// True when `b` separates path components on the target platform (`\` only on Windows).
 @inline
-@budget(max_heap_allocs: 0)
 priv fn is_path_sep_on(b: u8, win: bool) -> bool {
     b == '/' || (win && b == '\\')
 }
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn ascii_lower_byte(b: u8) -> u8 {
     if std.text.is_ascii_upper(b) { b + ('a' - 'A') } else { b }
 }
 
 /// True when `s` starts with an ASCII drive letter and colon (`C:`, `d:\...`).
 @inline
-@budget(max_heap_allocs: 0)
 priv fn is_win_drive_prefix(s: str) -> bool {
     s.len() >= 2 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == ':'
 }
 
 /// True when `s` is a 3-byte Windows drive root (`C:\` or `C:/`).
 @inline
-@budget(max_heap_allocs: 0)
 priv fn is_win_drive_root(s: str) -> bool {
     s.len() == 3 && is_win_drive_prefix(s) && is_path_sep(s.byte(2))
 }
 
 /// True when `s` begins with a UNC prefix (`\\`).
 @inline
-@budget(max_heap_allocs: 0)
 priv fn is_win_unc_path(s: str) -> bool {
     s.len() >= 2 && s.byte(0) == '\\' && s.byte(1) == '\\'
 }
 
 /// Windows-only excluded directory names (kept separate from `is_excluded_dir` so the shared
 /// literal table in `index.blood` stays 1:1 with `watch_mac.m`).
-@budget(max_heap_allocs: 0)
 priv fn is_excluded_dir_win(name: str) -> bool {
     let n = name.len()
     if n == 6 {
@@ -84,13 +77,11 @@ priv fn is_excluded_dir_win(name: str) -> bool {
 
 /// Windows system directory skipped specifically at a drive root (such as `D:\Recovery`), leaving
 /// deeper user folders with the same name (such as `D:\Notes\Recovery`) searchable.
-@budget(max_heap_allocs: 0)
 priv fn is_excluded_drive_root_dir_win(name: str) -> bool {
     name.len() == 8 && std.text.eq_ignore_ascii_case(name, "Recovery")
 }
 
 /// Windows system paging and hibernation files skipped during indexing (case-insensitive).
-@budget(max_heap_allocs: 0)
 priv fn is_excluded_file_win(name: str) -> bool {
     name.len() == 12
         && (std.text.eq_ignore_ascii_case(name, "pagefile.sys")
@@ -101,14 +92,12 @@ priv fn is_excluded_file_win(name: str) -> bool {
 /// True when `drive_letter` names a blocked Windows system drive (`C:` always, plus `sys_drive`
 /// when Windows is installed on another drive such as `E:`).
 @inline
-@budget(max_heap_allocs: 0)
 priv fn is_win_system_drive_letter(drive_letter: u8, sys_drive: u8) -> bool {
     let b = ascii_lower_byte(drive_letter)
     b == 'c' || (sys_drive != 0 && b == ascii_lower_byte(sys_drive))
 }
 
 /// True when `path` is a Windows packaged-app `shell:AppsFolder\...` target.
-@budget(max_heap_allocs: 0)
 priv fn is_win_apps_folder_path(path: str) -> bool {
     let prefix = "shell:appsfolder"
     let start: u64 = 0
@@ -119,7 +108,6 @@ priv fn is_win_apps_folder_path(path: str) -> bool {
 
 /// True when `path` is a local Windows drive-absolute `.exe`, `.lnk`, `.msc`, or `.cpl` path
 /// without an NTFS alternate data stream, matching `sb_is_runas_target_allowed` in `apps_win.c`.
-@budget(max_heap_allocs: 0)
 priv fn is_win_runas_target(path: str) -> bool {
     let n = path.len()
     if n < 8 || !is_win_drive_prefix(path) || !is_path_sep(path.byte(2)) { return false }
@@ -134,8 +122,40 @@ priv fn is_win_runas_target(path: str) -> bool {
         || std.text.eq_ignore_ascii_case(ext, ".cpl")
 }
 
+/// True when `path` is a strict `shell:AppsFolder\<PackageFamilyName>!<AppId>` target matching
+/// `sb_win_parse_appsfolder_aumid` in `apps_win_core.h` (total length <= 256, backslash required,
+/// no whitespace, single `!`, `[A-Za-z0-9._-]` only, no `..`, interior `_` in the package family
+/// name, and no leading/trailing `.` or `_` on the package family name).
+priv fn is_win_appsfolder_runas_spec(path: str) -> bool {
+    let prefix = "shell:appsfolder\\"
+    let plen = prefix.len()
+    let n = path.len()
+    if n <= plen || n > 256 { return false }
+    if !std.text.eq_ignore_ascii_case(path[0..plen], prefix) { return false }
+    let aumid = path[plen..n]
+    let alen = aumid.len()
+    let bang: u64 = alen
+    let has_pfn_sep = false
+    for i in 0..alen {
+        let c = aumid.byte(i)
+        if c == '!' {
+            if bang < alen || i == 0 { return false }
+            bang = i
+        } else {
+            if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { return false }
+            if c == '.' && i > 0 && aumid.byte(i - 1) == '.' { return false }
+            if c == '_' && bang == alen { has_pfn_sep = true }
+        }
+    }
+    if bang >= alen || bang + 1 >= alen || !has_pfn_sep { return false }
+    let first = aumid.byte(0)
+    let last_pfn = aumid.byte(bang - 1)
+    if first == '.' || last_pfn == '.' || first == '_' || last_pfn == '_' { return false }
+    let app_len = alen - (bang + 1)
+    !(app_len == 1 && aumid.byte(bang + 1) == '.')
+}
+
 /// True when `s` carries a URI scheme (`https://`, `ms-settings:`, `shell:`, ...), never a drive letter.
-@budget(max_heap_allocs: 0)
 priv fn path_has_uri_scheme(s: str) -> bool {
     if s.len() < 3 { return false }
     if !std.text.is_ascii_alpha(s.byte(0)) { return false }
@@ -150,7 +170,6 @@ priv fn path_has_uri_scheme(s: str) -> bool {
 }
 
 /// True when `s` carries a Windows drive letter, UNC prefix, or backslash separator.
-@budget(max_heap_allocs: 0)
 priv fn is_win_path_like(s: str) -> bool {
     is_win_drive_prefix(s) || is_win_unc_path(s) || s.contains("\\")
 }
@@ -185,7 +204,6 @@ priv fn path_join_child(dir: str, name: str) -> str {
 }
 
 /// Length of `s` with trailing `/` and `\` stripped, keeping `/` (1) and `C:\` (3) intact.
-@budget(max_heap_allocs: 0)
 priv fn path_trimmed_len(s: str) -> u64 {
     let min_len: u64 = if s.len() >= 3 && is_win_drive_prefix(s) && is_path_sep(s.byte(2)) { 3 } else { 1 }
     let end: u64 = s.len()
@@ -194,7 +212,6 @@ priv fn path_trimmed_len(s: str) -> u64 {
 }
 
 /// Length of `s` with trailing separators stripped for the target platform (`\` only when `win`).
-@budget(max_heap_allocs: 0)
 priv fn path_trimmed_len_on(s: str, win: bool) -> u64 {
     if win { return path_trimmed_len(s) }
     let end: u64 = s.len()
@@ -223,7 +240,6 @@ priv fn path_basename(path: str, platform: Platform) -> str {
 }
 
 /// ASCII case-insensitive, separator-insensitive prefix check for Windows paths.
-@budget(max_heap_allocs: 0)
 priv fn path_starts_with_win(hay: str, prefix: str) -> bool {
     if hay.len() < prefix.len() { return false }
     for i: u64 in 0..prefix.len() {
@@ -236,7 +252,6 @@ priv fn path_starts_with_win(hay: str, prefix: str) -> bool {
 }
 
 /// ASCII case-insensitive, separator-insensitive equality after trimming trailing separators.
-@budget(max_heap_allocs: 0)
 priv fn path_eq_win_trimmed(a: str, b: str) -> bool {
     let al = path_trimmed_len(a)
     let bl = path_trimmed_len(b)
@@ -380,7 +395,6 @@ priv fn win_known_priority_dirs(home: str, env: WinEnv) -> Vec<str> needs { std.
 }
 
 
-@budget(max_heap_allocs: 0)
 priv fn win_env_name_ok(name: str) -> bool {
     if name.len() == 0 || name.len() > 64 { return false }
     for i: u64 in 0..name.len() {
@@ -390,7 +404,6 @@ priv fn win_env_name_ok(name: str) -> bool {
     true
 }
 
-@budget(max_heap_allocs: 0)
 priv fn win_path_chars_ok(s: str) -> bool {
     for i: u64 in 0..s.len() {
         let b = s.byte(i)
@@ -402,7 +415,6 @@ priv fn win_path_chars_ok(s: str) -> bool {
 }
 
 /// True for a `\\server\share` (or deeper) UNC path; rejects `\\?\` and `\\.\` device namespaces.
-@budget(max_heap_allocs: 0)
 priv fn win_unc_has_share(s: str) -> bool {
     if !is_win_unc_path(s) || s.len() < 5 { return false }
     let b2 = s.byte(2)

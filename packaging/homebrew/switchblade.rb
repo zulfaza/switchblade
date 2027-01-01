@@ -16,6 +16,7 @@ cask "switchblade" do
     uninstall quit: "anomaly.switchblade"
 
     zap trash: [
+      "~/.cache/switchblade",
       "~/.config/switchblade",
       "~/.local/share/switchblade",
       "~/Library/Caches/anomaly.switchblade",

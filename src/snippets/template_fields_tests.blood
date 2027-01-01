@@ -439,3 +439,119 @@ test "snippet and quicklink editors render discoverable argument hints with zero
         assert tf_has_text(vs_q, "{argument name=")
     }
 }
+
+priv fn tf_find_run_containing(vs: LauncherViewState, needle: str) -> Option<ui.Rect> {
+    let txt = bytes_into_str(vs.text)
+    for run in vs.buffers.runs {
+        let lo = run.byte_off.to_u64()
+        let hi = lo + run.byte_len.to_u64()
+        if std.text.contains(txt[lo..hi], needle) {
+            return .Some(uh_rect_from_simd(run.rect))
+        }
+    }
+    .None
+}
+
+test "quicklink editor stacks query hint, preview, and named-fields hint without overlap (#1943)" {
+    let label_r = ql_editor_field_rect(QuicklinkField.Label)
+    let footer_top = PANEL_H - FOOTER_H
+    let hr = ql_editor_hint_rect()
+    let pr = ql_editor_preview_rect()
+    let tr = ql_editor_template_hint_rect()
+    assert hr.y > label_r.bottom()
+    assert pr.y >= hr.bottom() + QL_FORM_NOTE_GAP
+    assert tr.y >= pr.bottom() + QL_FORM_NOTE_GAP
+    assert tr.bottom() <= footer_top - 12.0
+
+    provide { std.sys.Host, AppTest } {
+        // New quicklink (including with compact focused-search enabled, which stays full-height here).
+        let st_new = tf_launcher(ViewMode.Quicklinks)
+        st_new.overrides.labs_focused_search = true
+        assert app_target_panel_height(st_new) == PANEL_H
+        app_quicklinks_start_new(mut st_new)
+        let vs_new = LauncherViewState.new()
+        let snap_new = tf_snapshot(mut vs_new, st_new)
+        assert snap_new.audit_warnings.len() == 0
+        let q_new = tf_find_run_containing(vs_new, "Add {query}") ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let t_new = tf_find_run_containing(vs_new, "Named fields:") ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert q_new == hr && t_new == tr
+        assert t_new.y >= q_new.bottom() && t_new.bottom() < footer_top
+
+        // Edit quicklink: all three lines (query hint, preview, named-fields hint) render separately.
+        let st_ed = tf_launcher(ViewMode.Quicklinks)
+        let link = quicklink_make(0, QuicklinkInput {
+            keyword: "docs",
+            name: "Docs",
+            url: "https://example.org/search?q={query}",
+            symbol: "globe",
+            label: "Search Docs",
+        })
+        QuicklinkEditorState.open_edit(mut st_ed.overlay.ql_editor, link)
+        let vs_ed = LauncherViewState.new()
+        let snap_ed = tf_snapshot(mut vs_ed, st_ed)
+        assert snap_ed.audit_warnings.len() == 0
+        let q_ed = tf_find_run_containing(vs_ed, "Add {query}") ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let p_ed = tf_find_run_containing(vs_ed, "docs <query>") ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let t_ed = tf_find_run_containing(vs_ed, "Named fields:") ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert q_ed == hr && p_ed == pr && t_ed == tr
+        assert q_ed.bottom() <= p_ed.y && p_ed.bottom() <= t_ed.y && t_ed.bottom() < footer_top
+
+        // Validation error replaces the primary hint and hides the named-fields hint.
+        st_ed.overlay.ql_editor.error = "Enter a valid link"
+        let vs_err = LauncherViewState.new()
+        let _ = tf_snapshot(mut vs_err, st_ed)
+        assert tf_find_run_containing(vs_err, "Enter a valid link") == .Some(hr)
+        assert tf_find_run_containing(vs_err, "Named fields:") is .None
+    }
+}
+
+test "fallback quicklink with a custom Action Label preserves the typed query in its form (#1758)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for label in ["", "Translate this"] {
+            for copy_only in [false, true] {
+                let st = tf_launcher(ViewMode.Root)
+                let vs = LauncherViewState.new()
+                st.catalog.quicklinks = [quicklink_make(0, QuicklinkInput {
+                    keyword: "tr",
+                    name: "Translate",
+                    url: "https://example.org/{argument name=\"Language\"}?q={query}",
+                    symbol: "globe",
+                    label: label.clone(),
+                })]
+                OverrideStore.set_fallback_keys(mut st.overrides, ["ql:tr"])
+                app_set_query_plain(mut st, "good morning")
+                app_refresh_results(mut st, mut vs, host)
+                let idx = for i: u64 in 0..st.rows.len() {
+                    if st.rows[i].quicklink_key == "ql:tr" { break i }
+                } else { 999 }
+                assert idx < st.rows.len()
+                if label.len() > 0 { assert st.rows[idx].kind_label == "Quicklink" }
+                assert app_try_open_root_quicklink_template(mut st, idx, copy_only, 10)
+                assert template_form_open(st)
+                assert st.overlay.tpl_form.fields.len() == 1 && st.overlay.tpl_form.fields[0].name == "Language"
+                assert st.overlay.tpl_form.target is TemplateTarget.Quicklink { query: "good morning", .. }
+            }
+        }
+
+        // Opening the same quicklink by its name (not as a fallback) still asks for Search query.
+        let st_n = tf_launcher(ViewMode.Root)
+        let vs_n = LauncherViewState.new()
+        st_n.catalog.quicklinks = [quicklink_make(0, QuicklinkInput {
+            keyword: "tr",
+            name: "Translate",
+            url: "https://example.org/{argument name=\"Language\"}?q={query}",
+            symbol: "globe",
+            label: "Translate this",
+        })]
+        app_set_query_plain(mut st_n, "Translate")
+        app_refresh_results(mut st_n, mut vs_n, host)
+        let nidx = for i: u64 in 0..st_n.rows.len() {
+            if st_n.rows[i].uri_key == "ql:tr" { break i }
+        } else { 999 }
+        assert nidx < st_n.rows.len()
+        assert app_try_open_root_quicklink_template(mut st_n, nidx, false, 20)
+        assert st_n.overlay.tpl_form.fields.len() == 2
+        assert st_n.overlay.tpl_form.target is TemplateTarget.Quicklink { query: "", .. }
+    }
+}

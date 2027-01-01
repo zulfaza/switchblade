@@ -200,6 +200,208 @@ static void test_homograph_selection_and_merge(void) {
     }
 }
 
+static Gui2OawtParser *parse_oawt(NSString *body) {
+    NSString *xml = [NSString stringWithFormat:
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        @"<html xmlns:d=\"http://www.apple.com/DTDs/DictionaryService-1.0.rng\"><body>%@</body></html>",
+        body];
+    NSData *data = [xml dataUsingEncoding:NSUTF8StringEncoding];
+    assert(data != nil);
+    Gui2OawtParser *tp = [[Gui2OawtParser alloc] init];
+    NSXMLParser *p = [[NSXMLParser alloc] initWithData:data];
+    p.delegate = tp;
+    BOOL ok = [p parse];
+    assert(ok);
+    return tp;
+}
+
+// #1849: inline etymology notes inside senses, phrases, and phrasal verbs must not replace the entry's ORIGIN.
+static void test_etym_ignores_nested_notes(void) {
+    NSString *xml =
+        @"<d:entry d:title=\"love\" class=\"entry\">"
+        @"<span class=\"hg\"><span class=\"hw\">love</span></span>"
+        @"<span class=\"sg\"><span class=\"se1\"><span class=\"pos\">noun</span>"
+        @"<span class=\"se2\"><span class=\"msDict\">"
+        @"<span class=\"df\">a score of zero</span>"
+        @"<span class=\"etym\">[from <span class=\"la\">French</span> <span class=\"ff\">l'oeuf</span>"
+        @"<span class=\"ph\">skipetym</span>]</span>"
+        @"</span></span></span></span>"
+        @"<span class=\"subEntryBlock t_phrases\"><span class=\"subEntry\">"
+        @"<span class=\"l\">for love</span>"
+        @"<span class=\"msDict\"><span class=\"df\">without payment</span>"
+        @"<span class=\"etym\">[phrase note <span class=\"ff\">skipphrase</span>]</span></span>"
+        @"</span></span>"
+        @"<span class=\"subEntryBlock t_phrasalVerbs\"><span class=\"subEntry\">"
+        @"<span class=\"l\">love up</span>"
+        @"<span class=\"msDict\"><span class=\"df\">hug warmly</span>"
+        @"<span class=\"etym\">[pv note <span class=\"ff\">skippv</span>]</span></span>"
+        @"</span></span>"
+        @"<span class=\"etym x_xo0\">"
+        @"<span class=\"gp x_xoLblBlk ty_label tg_etym\">ORIGIN </span>"
+        @"<span class=\"x_xo1\"><span class=\"la\">Old English</span> <span class=\"ff\">lufu</span>, "
+        @"related to <span class=\"la\">Latin</span> <span class=\"ff\">libet</span> "
+        @"<span class=\"trans\">‘it is pleasing’</span>.</span>"
+        @"</span>"
+        @"<span class=\"etym x_xo0\">second origin <span class=\"ff\">skipsecond</span></span>"
+        @"</d:entry>";
+    Gui2NoadParser *np = parse_noad(@"love", xml);
+    assert(np.pronunciation == nil);
+    assert(np.etymRows.count == 1);
+    assert([np.etymRows[0] isEqualToString:@"ETYM\t\tOld English lufu, related to Latin libet ‘it is pleasing’."]);
+    assert(np.rootRows.count == 2);
+    assert([np.rootRows[0] isEqualToString:@"ROOT\tOld English\tlufu\t"]);
+    assert([np.rootRows[1] isEqualToString:@"ROOT\tLatin\tlibet\t‘it is pleasing’"]);
+}
+
+// #1850: homographs keep ETYM and ROOT paired to the single first entry that has an origin.
+static void test_homograph_roots_not_mixed(void) {
+    NSString *verbXml =
+        @"<d:entry d:title=\"lead\" class=\"entry\">"
+        @"<span class=\"hg\"><span class=\"hw\">lead</span></span>"
+        @"<span class=\"etym x_xo0\"><span class=\"la\">Old English</span> <span class=\"ff\">lǣdan</span>, "
+        @"related to <span class=\"la\">Dutch</span> <span class=\"ff\">leiden</span>.</span>"
+        @"</d:entry>";
+    NSString *metalXml =
+        @"<d:entry d:title=\"lead\" class=\"entry\">"
+        @"<span class=\"hg\"><span class=\"hw\">lead</span></span>"
+        @"<span class=\"etym x_xo0\"><span class=\"la\">Old English</span> <span class=\"ff\">lēad</span>, "
+        @"related to <span class=\"la\">Dutch</span> <span class=\"ff\">lood</span> "
+        @"<span class=\"trans\">‘lead’</span>.</span>"
+        @"</d:entry>";
+    NSString *noEtymXml =
+        @"<d:entry d:title=\"lead\" class=\"entry\">"
+        @"<span class=\"hg\"><span class=\"hw\">lead</span></span>"
+        @"</d:entry>";
+    Gui2NoadParser *pv = parse_noad(@"lead", verbXml);
+    Gui2NoadParser *pm = parse_noad(@"lead", metalXml);
+    Gui2NoadParser *pn = parse_noad(@"lead", noEtymXml);
+
+    NSString *tsv = dict_format_ok_tsv(@"lead", @"lead", "Oxford American", @[pv, pm], @[]);
+    assert([tsv containsString:@"ETYM\t\tOld English lǣdan, related to Dutch leiden.\n"]);
+    assert([tsv containsString:@"ROOT\tOld English\tlǣdan\t\n"]);
+    assert([tsv containsString:@"ROOT\tDutch\tleiden\t\n"]);
+    assert(![tsv containsString:@"lēad"]);
+    assert(![tsv containsString:@"lood"]);
+
+    // When the first homograph lacks an origin, fall through to the first one that has one.
+    NSString *fallback = dict_format_ok_tsv(@"lead", @"lead", "Oxford American", @[pn, pm], @[]);
+    assert([fallback containsString:@"ROOT\tOld English\tlēad\t\n"]);
+    assert([fallback containsString:@"ROOT\tDutch\tlood\t‘lead’\n"]);
+}
+
+// #1851: OAWT phrase and phrasal-verb sub-entries must not leak synonyms under the headword's POS.
+static void test_oawt_skips_phrase_subentries(void) {
+    NSString *xml =
+        @"<d:entry d:title=\"home\" class=\"entry\">"
+        @"<span class=\"se1\"><span class=\"pos\">noun</span>"
+        @"<span class=\"se2\"><span class=\"sn\">1</span>"
+        @"<span class=\"msThes\"><span class=\"synGroup\">"
+        @"<span class=\"syn t_core\">residence<span class=\"gp tg_syn\">, </span></span>"
+        @"<span class=\"syn\">dwelling</span>"
+        @"</span></span></span></span>"
+        @"<span class=\"se1\"><span class=\"pos\">verb</span>"
+        @"<span class=\"msThes\"><span class=\"synGroup\">"
+        @"<span class=\"syn\">return</span>"
+        @"</span></span></span>"
+        @"<span class=\"subEntryBlock x_xo0 t_phrases\">"
+        @"<span class=\"gp x_xoLblBlk ty_label tg_subEntryBlock\">PHRASES </span>"
+        @"<span class=\"subEntry x_xo1\"><span class=\"l x_xoh\">nothing to write home about</span>"
+        @"<span class=\"msThes\"><span class=\"synGroup\">"
+        @"<span class=\"syn\">mediocre</span>"
+        @"</span><span class=\"ant\">remarkable</span></span></span>"
+        @"</span>"
+        @"<span class=\"subEntryBlock x_xo0 t_phrasalVerbs\">"
+        @"<span class=\"subEntry x_xo1\"><span class=\"l\">home in on</span>"
+        @"<span class=\"msThes\"><span class=\"synGroup\"><span class=\"syn\">focus on</span></span></span></span>"
+        @"</span>"
+        @"<span class=\"feature t_wordLinks\">"
+        @"<span class=\"feature-body\">domestic: relating to the home</span>"
+        @"</span>"
+        @"</d:entry>";
+    Gui2OawtParser *tp = parse_oawt(xml);
+    NSString *joined = [tp.rows componentsJoinedByString:@"\n"];
+    assert([joined containsString:@"SYN\t0\t1\t\tresidence"]);
+    assert([joined containsString:@"SYN\t0\t0\t\tdwelling"]);
+    assert([joined containsString:@"SYN\t0\t0\t\treturn"]);
+    assert(![joined containsString:@"mediocre"]);
+    assert(![joined containsString:@"remarkable"]);
+    assert(![joined containsString:@"focus on"]);
+    assert([joined containsString:@"NOTE\tWORD_LINK\tWord Links\tdomestic: relating to the home"]);
+}
+
+// #1852: cross-reference definitions (xrg with d:def) are emitted with trailing ":" stripped.
+static void test_xrg_cross_ref_definitions(void) {
+    NSString *xml =
+        @"<d:entry d:title=\"flu\" class=\"entry\">"
+        @"<span class=\"hg\"><span class=\"hw\">flu</span></span>"
+        @"<span class=\"sg\">"
+        @"<span class=\"se1\"><span class=\"pos\">noun</span>"
+        @"<span class=\"msDict\">"
+        @"<span d:def=\"1\" class=\"xrg\">short for <span class=\"xr\"><a>influenza</a></span>"
+        @"<span class=\"gp tg_xrg\">:</span><d:def/></span>"
+        @"<span class=\"eg\"><span class=\"ex\"> I had a bad case of the flu</span></span>"
+        @"</span></span>"
+        @"<span class=\"se1\"><span class=\"pos\">adverb</span>"
+        @"<span class=\"msDict\">"
+        @"<span d:def=\"2\" class=\"xrg\">nonstandard spelling of <span class=\"xr\"><a>through</a></span><d:def/></span>"
+        @"</span></span>"
+        @"<span class=\"se1\"><span class=\"pos\">verb</span>"
+        @"<span class=\"msDict\">"
+        @"<span class=\"xrg\">Compare with cold</span>"
+        @"<span d:def=\"0\" class=\"xrg\">ignored zero</span>"
+        @"</span></span>"
+        @"</span>"
+        @"<span class=\"etym x_xo0\">see <span class=\"xrg\">influenza</span></span>"
+        @"</d:entry>";
+    Gui2NoadParser *np = parse_noad(@"flu", xml);
+    assert(np.rows.count == 4);
+    assert([np.rows[0] isEqualToString:@"POS\tnoun\t"]);
+    assert([np.rows[1] isEqualToString:@"DEF\t\t0\t\tshort for influenza\tI had a bad case of the flu\t"]);
+    assert([np.rows[2] isEqualToString:@"POS\tadverb\t"]);
+    assert([np.rows[3] isEqualToString:@"DEF\t\t0\t\tnonstandard spelling of through\t\t"]);
+}
+
+// #1880: exact headword match inside a parent entry beats an untitled closed-compound noun.
+static void test_phrasal_verb_record_scoring(void) {
+    NSArray<NSNumber *> *pickFirst = dict_select_record_indices(
+        @[@"pick", @""], @[@"pick up", @"pickup"], @"pick up");
+    assert(([pickFirst isEqualToArray:@[@0]]));
+
+    NSArray<NSNumber *> *nounFirst = dict_select_record_indices(
+        @[@"", @"take"], @[@"takeoff", @"take off"], @"take off");
+    assert(([nounFirst isEqualToArray:@[@1]]));
+
+    NSArray<NSNumber *> *closed = dict_select_record_indices(
+        @[@"pick", @""], @[@"pick up", @"pickup"], @"pickup");
+    assert(([closed isEqualToArray:@[@1]]));
+}
+
+// #1915: OAWT notes omit repeated feature titles/labels and boilerplate captions.
+static void test_oawt_notes_strip_title_and_caption(void) {
+    NSString *xml =
+        @"<d:entry d:title=\"job\" class=\"entry\">"
+        @"<span class=\"feature t_wordLinks\">"
+        @"<span class=\"feature-title\"><span class=\"gp ty_label tg_feature\">WORD LINKS </span></span>"
+        @"<span class=\"feature-body\">"
+        @"<span class=\"list\"><span class=\"item t_related\">murine: relating to mice </span></span>"
+        @"<span class=\"list\"><span class=\"item t_related\">musophobia: fear of mice</span></span>"
+        @"</span>"
+        @"<span class=\"feature-caption\">Word Links sections supply related words.</span>"
+        @"</span>"
+        @"<span class=\"feature t_rightWord\">"
+        @"<span class=\"gp ty_label\">CHOOSE THE RIGHT WORD </span>"
+        @"<span class=\"feature-body\">"
+        @"<span class=\"heading\">job, task, chore, duty </span>"
+        @"<span class=\"list\"><span class=\"item\">See <a>task</a></span></span>"
+        @"</span>"
+        @"<span class=\"feature-caption\">These notes show fine distinctions.</span>"
+        @"</span>"
+        @"</d:entry>";
+    Gui2OawtParser *tp = parse_oawt(xml);
+    assert(tp.rows.count == 2);
+    assert([tp.rows[0] isEqualToString:@"NOTE\tWORD_LINK\tWord Links\tmurine: relating to mice musophobia: fear of mice"]);
+    assert([tp.rows[1] isEqualToString:@"NOTE\tRIGHT_WORD\tjob, task, chore, duty\tSee task"]);
+}
 int main(void) {
     @autoreleasepool {
         test_phrase_exact_match();
@@ -207,6 +409,12 @@ int main(void) {
         test_pronunciation_separator_stripped();
         test_example_leading_colon_stripped();
         test_homograph_selection_and_merge();
+        test_etym_ignores_nested_notes();
+        test_homograph_roots_not_mixed();
+        test_oawt_skips_phrase_subentries();
+        test_xrg_cross_ref_definitions();
+        test_phrasal_verb_record_scoring();
+        test_oawt_notes_strip_title_and_caption();
         printf("dict_mac_test: ok\n");
     }
     return 0;

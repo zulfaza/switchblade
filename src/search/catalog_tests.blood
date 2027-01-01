@@ -179,3 +179,75 @@ test "catalog handles Windows system app roots, extensions, bundle tails, and ca
     assert OverrideStore.get_alias(ov, WIN_DEMO_TERMINAL_KEY) == "wt"
     assert OverrideStore.get_hotkey(ov, WIN_DEMO_TERMINAL_KEY) is .Some
 }
+
+test "catalog parses optional Windows packaged can_runas column and gates Run as Administrator" {
+    let wt = "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+    let pwsh = "SHELL:appsfolder\\Microsoft.PowerShell_8wekyb3d8bbwe!App"
+    let calc = "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+    assert is_win_appsfolder_runas_spec(wt)
+    assert is_win_appsfolder_runas_spec(pwsh)
+    assert is_win_appsfolder_runas_spec("shell:AppsFolder\\Publisher.App-1_8wekyb3d8bbwe!My.App_2-x")
+    for bad in [
+        "",
+        "shell:AppsFolder\\",
+        "shell:AppsFolder/Pkg_1!App",
+        " shell:AppsFolder\\Pkg_1!App",
+        "shell:AppsFolder\\Pkg_1!App ",
+        "shell:ControlPanelFolder\\Pkg_1!App",
+        "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        "shell:AppsFolder\\Pkg_1",
+        "shell:AppsFolder\\!App",
+        "shell:AppsFolder\\Pkg_1!",
+        "shell:AppsFolder\\Pkg_1!App!Extra",
+        "shell:AppsFolder\\PkgNoSep!App",
+        "shell:AppsFolder\\_Pkg!App",
+        "shell:AppsFolder\\Pkg_!App",
+        "shell:AppsFolder\\.Pkg_1!App",
+        "shell:AppsFolder\\Pkg_1.!App",
+        "shell:AppsFolder\\Pkg..Name_1!App",
+        "shell:AppsFolder\\Pkg_1!App..2",
+        "shell:AppsFolder\\Pkg_1!.",
+        "shell:AppsFolder\\..\\..\\Windows\\System32\\cmd.exe",
+        "shell:AppsFolder\\Pkg_1!App:ads",
+        "shell:AppsFolder\\Pkg_1!App x",
+        "shell:AppsFolder\\Pkg_1!App\"x",
+    ] {
+        assert !is_win_appsfolder_runas_spec(bad)
+    }
+
+    let raw = std.text.join([
+        "$wt\t$wt\tApps\tmicrosoft.windowsterminal_8wekyb3d8bbwe!app\tTerminal\t\t\t2\t1\t0\t0\t1",
+        "$calc\t$calc\tApps\tmicrosoft.windowscalculator_8wekyb3d8bbwe!app\tCalculator\t\t\t2\t1\t0\t0",
+        "shell:AppsFolder\\Microsoft.Windows.Photos_8wekyb3d8bbwe!App\tshell:AppsFolder\\Microsoft.Windows.Photos_8wekyb3d8bbwe!App\tApps\tmicrosoft.windows.photos_8wekyb3d8bbwe!app\tPhotos\t\t\t2\t1\t0\t0\t0",
+        "C:\\Start\\Game.url\tC:\\Start\\Game.url\tApps\tgame.url\tGame\t\t\t2\t1\t0\t0\t1",
+        "shell:AppsFolder\\..\\cmd.exe\tshell:AppsFolder\\..\\cmd.exe\tApps\tbad.id\tBad\t\t\t2\t1\t0\t0\t1",
+    ], "\n")
+    let cat = CatalogIndex.parse_tsv("$raw\n", "C:\\Users\\alex")
+    assert cat.apps.len() == 5
+    assert cat.apps[0].can_run_as_admin
+    assert !cat.apps[1].can_run_as_admin
+    assert !cat.apps[2].can_run_as_admin
+    assert !cat.apps[3].can_run_as_admin
+    assert !cat.apps[4].can_run_as_admin
+
+    let idx = SearchIndex.from_entries([])
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    let wt_row = row_from_app(cat.apps[0], 0, false, RankReceipt {})
+    assert wt_row.can_run_as_admin
+    let win_acts = build_actions_for_row(wt_row, idx, usage, ov, "", 0, Platform.Windows)
+    assert win_acts[1].kind is RowActionKind.RunAsAdmin
+    for plat in [Platform.MacOS, Platform.Linux] {
+        for a in build_actions_for_row(wt_row, idx, usage, ov, "", 0, plat) {
+            assert !(a.kind is RowActionKind.RunAsAdmin)
+        }
+    }
+    let calc_row = row_from_app(cat.apps[1], 1, false, RankReceipt {})
+    for a in build_actions_for_row(calc_row, idx, usage, ov, "", 0, Platform.Windows) {
+        assert !(a.kind is RowActionKind.RunAsAdmin)
+    }
+    let spoof_row = DisplayRow { kind: DisplayRowKind.App, title: "Bad", subtitle: "", kind_label: "Application", copy_text: "C:\\Start\\Game.url", uri_key: "app:C:\\Start\\Game.url", can_run_as_admin: true }
+    for a in build_actions_for_row(spoof_row, idx, usage, ov, "", 0, Platform.Windows) {
+        assert !(a.kind is RowActionKind.RunAsAdmin)
+    }
+}

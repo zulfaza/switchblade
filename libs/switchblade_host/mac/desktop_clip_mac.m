@@ -81,7 +81,7 @@ uint64_t switchblade_mac_write_clipboard(uint64_t host, const uint8_t *text, uin
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
         BOOL ok = [pb setString:str forType:NSPasteboardTypeString];
-        if (ok) d->pb_last_change_count = pb.changeCount;
+        if (ok) switchblade_clip_mark_seen(d, pb.changeCount);
         return ok ? 1uLL : 0uLL;
     }
 }
@@ -103,7 +103,7 @@ uint64_t switchblade_mac_clipboard_set_secret(const uint8_t *text, uint64_t text
         if (!str) return 0;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         bool ok = desktop_write_secret_pb(pb, str);
-        if (ok) d->pb_last_change_count = pb.changeCount;
+        if (ok) switchblade_clip_mark_seen(d, pb.changeCount);
         return ok ? 1uLL : 0uLL;
     }
 }
@@ -185,23 +185,69 @@ void switchblade_clip_on_console(bool on_console) {
     clip_watch_sync_timer(d);
 }
 
-// Track a changeCount whose text read was superseded mid-flight (so the immediate fallback
-// clipboard_poll_image call cannot mark it seen before clipboard_poll reads it) and a
-// changeCount already verified to have no usable text while offering an image.
+// Track a changeCount whose text read was superseded mid-flight or transiently empty (so the
+// immediate fallback clipboard_poll_image call cannot mark it seen before clipboard_poll reads it)
+// and a changeCount already verified to have no usable text while offering an image.
 static bool g_pb_defer_img_valid = false;
 static NSInteger g_pb_defer_img_cc = 0;
 static bool g_pb_text_empty_valid = false;
 static NSInteger g_pb_text_empty_cc = 0;
+
+// Bounded retries for a single changeCount polled between clearContents and setData:/setString:
+// or after an image type is declared before its bytes arrive (~2 s at the 500 ms watcher cadence).
+// Main-thread only, matching clip_watch_tick (dispatch_get_main_queue) and the pending flags above.
+#define PB_EMPTY_RETRY_MAX 4u
+#define PB_IMAGE_RETRY_MAX 4u
+
+static bool g_pb_retry_valid = false;
+static NSInteger g_pb_retry_cc = 0;
+static uint32_t g_pb_empty_retries = 0;
+static uint32_t g_pb_image_retries = 0;
 
 static void clip_poll_reset_pending(void) {
     g_pb_defer_img_valid = false;
     g_pb_text_empty_valid = false;
 }
 
-void clip_poll_take(SwitchbladeDesktop *d, NSInteger cc, NSRunningApplication *front) {
+static void clip_poll_reset_retry(void) {
+    g_pb_retry_valid = false;
+    g_pb_retry_cc = 0;
+    g_pb_empty_retries = 0;
+    g_pb_image_retries = 0;
+}
+
+static void clip_poll_sync_retry_cc(NSInteger cc) {
+    if (!g_pb_retry_valid || g_pb_retry_cc != cc) {
+        g_pb_retry_valid = true;
+        g_pb_retry_cc = cc;
+        g_pb_empty_retries = 0;
+        g_pb_image_retries = 0;
+    }
+}
+
+static bool clip_poll_should_retry_empty(NSInteger cc) {
+    clip_poll_sync_retry_cc(cc);
+    if (g_pb_empty_retries >= PB_EMPTY_RETRY_MAX) return false;
+    g_pb_empty_retries++;
+    return true;
+}
+
+static bool clip_poll_should_retry_image(NSInteger cc) {
+    clip_poll_sync_retry_cc(cc);
+    if (g_pb_image_retries >= PB_IMAGE_RETRY_MAX) return false;
+    g_pb_image_retries++;
+    return true;
+}
+
+void switchblade_clip_mark_seen(SwitchbladeDesktop *d, NSInteger cc) {
     d->pb_last_change_count = cc;
     d->pb_watch_notified_valid = false;
     clip_poll_reset_pending();
+    clip_poll_reset_retry();
+}
+
+void clip_poll_take(SwitchbladeDesktop *d, NSInteger cc, NSRunningApplication *front) {
+    switchblade_clip_mark_seen(d, cc);
     pasteboard_capture_source_app(d, front);
 }
 
@@ -210,6 +256,7 @@ void switchblade_clip_watch_shutdown(SwitchbladeDesktop *d) {
     d->pb_watch_enabled = false;
     d->pb_watch_notified_valid = false;
     clip_poll_reset_pending();
+    clip_poll_reset_retry();
     clip_watch_stop_timer(d);
 }
 
@@ -217,9 +264,7 @@ uint64_t switchblade_mac_clipboard_sync(uint64_t host) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || d->headless) return 0;
     @autoreleasepool {
-        d->pb_last_change_count = [NSPasteboard generalPasteboard].changeCount;
-        d->pb_watch_notified_valid = false;
-        clip_poll_reset_pending();
+        switchblade_clip_mark_seen(d, [NSPasteboard generalPasteboard].changeCount);
         return 1uLL;
     }
 }
@@ -238,7 +283,7 @@ uint64_t switchblade_mac_write_clipboard_image(uint64_t host, const uint8_t *pat
     if (!d || d->headless) return 0;
     uint64_t ok = gui2_sys_write_pasteboard_image(path, path_len);
     if (ok) {
-        @autoreleasepool { d->pb_last_change_count = [NSPasteboard generalPasteboard].changeCount; }
+        @autoreleasepool { switchblade_clip_mark_seen(d, [NSPasteboard generalPasteboard].changeCount); }
     }
     return ok;
 }
@@ -282,7 +327,7 @@ uint64_t switchblade_mac_write_clipboard_file(uint64_t host, const uint8_t *path
         if (!urls) return 0uLL;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         bool ok = desktop_write_files_pb(pb, urls);
-        if (ok) d->pb_last_change_count = pb.changeCount;
+        if (ok) switchblade_clip_mark_seen(d, pb.changeCount);
         return ok ? 1uLL : 0uLL;
     }
 }
@@ -299,6 +344,24 @@ uint64_t switchblade_mac_ax_paste_back_file(uint64_t host, const uint8_t *path, 
     }
 }
 
+// True only when PNG or TIFF is declared and every declared image flavor currently has nil or
+// 0-byte data, distinguishing "bytes not written yet" from corrupt, oversized, or write-failed
+// payloads so invalid images are consumed without repeated decoding.
+static bool pb_declared_image_missing_bytes(NSPasteboard *pb) {
+    bool has_png = [pb availableTypeFromArray:@[NSPasteboardTypePNG]] != nil;
+    bool has_tiff = [pb availableTypeFromArray:@[NSPasteboardTypeTIFF]] != nil;
+    if (!has_png && !has_tiff) return false;
+    if (has_png) {
+        NSData *png = [pb dataForType:NSPasteboardTypePNG];
+        if (png && png.length > 0) return false;
+    }
+    if (has_tiff) {
+        NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+        if (tiff && tiff.length > 0) return false;
+    }
+    return true;
+}
+
 uint64_t switchblade_mac_clipboard_poll(uint64_t host, uint8_t *buf, uint64_t cap) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d || !buf || cap == 0 || d->headless) return 0;
@@ -306,11 +369,15 @@ uint64_t switchblade_mac_clipboard_poll(uint64_t host, uint8_t *buf, uint64_t ca
         d->pb_watch_notified_valid = false;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSInteger cc = pb.changeCount;
-        if (cc == d->pb_last_change_count) return 0;
+        if (cc == d->pb_last_change_count) {
+            if (g_pb_retry_valid && g_pb_retry_cc == cc) clip_poll_reset_retry();
+            return 0;
+        }
         clip_poll_reset_pending();
+        if (g_pb_retry_valid && g_pb_retry_cc != cc) clip_poll_reset_retry();
         NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
         if (pb_is_blocked(pb, front)) {
-            d->pb_last_change_count = cc;
+            switchblade_clip_mark_seen(d, cc);
             return 0;
         }
         NSString *str = [pb stringForType:NSPasteboardTypeString];
@@ -318,14 +385,17 @@ uint64_t switchblade_mac_clipboard_poll(uint64_t host, uint8_t *buf, uint64_t ca
         if (cc_after != cc) {
             // Leave the newer changeCount unseen and defer the immediate image fallback so
             // the next tick reads the newer copy as text first and re-checks block markers.
+            clip_poll_reset_retry();
             g_pb_defer_img_cc = cc_after;
             g_pb_defer_img_valid = true;
             return 0;
         }
         if (!str || str.length == 0) {
             bool has_image = [pb availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]] != nil;
+            NSArray<NSPasteboardType> *types = has_image ? nil : pb.types;
             cc_after = pb.changeCount;
             if (cc_after != cc) {
+                clip_poll_reset_retry();
                 g_pb_defer_img_cc = cc_after;
                 g_pb_defer_img_valid = true;
                 return 0;
@@ -333,12 +403,17 @@ uint64_t switchblade_mac_clipboard_poll(uint64_t host, uint8_t *buf, uint64_t ca
             if (has_image) {
                 g_pb_text_empty_cc = cc;
                 g_pb_text_empty_valid = true;
+            } else if (types && types.count == 0 && clip_poll_should_retry_empty(cc)) {
+                // Polled right after clearContents before any type was added; defer the immediate
+                // image fallback too so the next watcher tick re-checks this changeCount.
+                g_pb_defer_img_cc = cc;
+                g_pb_defer_img_valid = true;
             } else {
-                d->pb_last_change_count = cc;
+                switchblade_clip_mark_seen(d, cc);
             }
             return 0;
         }
-        d->pb_last_change_count = cc;
+        switchblade_clip_mark_seen(d, cc);
         NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
         // Never emit a UTF-8-floored prefix as a complete clip when the copy exceeds cap.
         if (!utf8 || utf8.length == 0 || (uint64_t)utf8.length > cap) return 0;
@@ -355,30 +430,48 @@ uint64_t switchblade_mac_clipboard_poll_image(uint64_t host, const uint8_t *dir,
         d->pb_watch_notified_valid = false;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSInteger cc = pb.changeCount;
-        if (cc == d->pb_last_change_count) return 0;
-        if (g_pb_defer_img_valid && cc == g_pb_defer_img_cc) return 0;
-        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        if (pb_is_blocked(pb, front)) {
-            d->pb_last_change_count = cc;
-            clip_poll_reset_pending();
+        if (cc == d->pb_last_change_count) {
+            if (g_pb_retry_valid && g_pb_retry_cc == cc) clip_poll_reset_retry();
             return 0;
         }
-        // Do not consume a newer copy that offers text before clipboard_poll has inspected it.
+        if (g_pb_defer_img_valid && cc == g_pb_defer_img_cc) return 0;
+        if (g_pb_retry_valid && g_pb_retry_cc != cc) clip_poll_reset_retry();
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (pb_is_blocked(pb, front)) {
+            switchblade_clip_mark_seen(d, cc);
+            return 0;
+        }
+        // Do not consume a newer copy that offers text (or is still empty) before clipboard_poll has inspected it.
         bool text_verified_empty = g_pb_text_empty_valid && cc == g_pb_text_empty_cc;
         if (!text_verified_empty) {
             bool has_text = [pb availableTypeFromArray:@[NSPasteboardTypeString]] != nil;
-            if (has_text || pb.changeCount != cc) return 0;
+            NSArray<NSPasteboardType> *types = has_text ? nil : pb.types;
+            if (has_text || (types && types.count == 0) || pb.changeCount != cc) return 0;
         } else if (pb.changeCount != cc) {
             clip_poll_reset_pending();
+            clip_poll_reset_retry();
+            return 0;
+        }
+        bool missing_bytes = pb_declared_image_missing_bytes(pb);
+        if (pb.changeCount != cc) {
+            clip_poll_reset_pending();
+            clip_poll_reset_retry();
+            return 0;
+        }
+        if (missing_bytes) {
+            clip_poll_reset_pending();
+            if (!clip_poll_should_retry_image(cc)) {
+                switchblade_clip_mark_seen(d, cc);
+            }
             return 0;
         }
         uint64_t n = gui2_sys_save_pasteboard_image(pb, dir, dir_len, out_buf, out_cap);
         if (pb.changeCount != cc) {
             clip_poll_reset_pending();
+            clip_poll_reset_retry();
             return 0;
         }
-        d->pb_last_change_count = cc;
-        clip_poll_reset_pending();
+        switchblade_clip_mark_seen(d, cc);
         if (n > 0) pasteboard_capture_source_app(d, front);
         return n;
     }

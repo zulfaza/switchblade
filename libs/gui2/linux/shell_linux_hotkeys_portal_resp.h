@@ -87,6 +87,99 @@ static inline bool sb_hk_portal_has_summon(const SbHkPortalEntry *entries, uint3
     return false;
 }
 
+typedef struct {
+    bool     avail;
+    bool     retrying;
+    uint32_t retries;
+    uint64_t retry_at_ns;
+} SbHkPortalProbeState;
+
+static inline bool sb_hk_portal_is_timeout_err(const SbDBusError *err) {
+    if (!err || !err->name) return false;
+    return strcmp(err->name, "org.freedesktop.DBus.Error.NoReply") == 0 ||
+           strcmp(err->name, "org.freedesktop.DBus.Error.TimedOut") == 0;
+}
+
+static inline bool sb_hk_portal_probe_version(const SbDBusApi *a, SbDBusConn *conn, bool *timed_out) {
+    if (timed_out) *timed_out = false;
+    SbDBusMsg *req = a->msg_new_method_call(
+        SB_PORTAL_BUS_NAME, SB_PORTAL_OBJ_PATH, SB_DBUS_PROPS_IFACE, "Get");
+    if (!req) return false;
+    const char *iface = SB_PORTAL_GS_IFACE;
+    const char *prop = "version";
+    SbDBusMessageIter it;
+    a->iter_init_append(req, &it);
+    if (!a->iter_append_basic(&it, SB_DBUS_TYPE_STRING, &iface) ||
+        !a->iter_append_basic(&it, SB_DBUS_TYPE_STRING, &prop)) {
+        a->msg_unref(req);
+        return false;
+    }
+    SbDBusError err;
+    a->error_init(&err);
+    SbDBusMsg *rep = a->conn_send_with_reply_and_block(conn, req, SB_HK_PORTAL_PROBE_TIMEOUT_MS, &err);
+    a->msg_unref(req);
+    if (!rep || a->error_is_set(&err)) {
+        if (timed_out && a->error_is_set(&err)) *timed_out = sb_hk_portal_is_timeout_err(&err);
+        if (rep) a->msg_unref(rep);
+        a->error_free(&err);
+        return false;
+    }
+    bool ok = false;
+    SbDBusMessageIter rit, vit;
+    if (a->iter_init(rep, &rit) && a->iter_get_arg_type(&rit) == SB_DBUS_TYPE_VARIANT) {
+        a->iter_recurse(&rit, &vit);
+        if (a->iter_get_arg_type(&vit) == SB_DBUS_TYPE_UINT32) {
+            uint32_t ver = 0u;
+            a->iter_get_basic(&vit, &ver);
+            ok = ver >= 1u;
+        }
+    }
+    a->msg_unref(rep);
+    a->error_free(&err);
+    return ok;
+}
+
+static inline void sb_hk_portal_emit_status(SbHkPortal *p, uint64_t gen, uint32_t id, bool bound);
+
+// Probe GlobalShortcuts.version once and update bounded retry/backoff state on timeout
+// (e.g. D-Bus activating xdg-desktop-portal during login) without spinning when absent.
+static inline bool sb_hk_portal_run_probe(SbHkPortal *p, SbDBusConn *conn,
+                                          SbHkPortalProbeState *ps, bool has_summon, uint64_t gen) {
+    bool timed_out = false;
+    bool ok = sb_hk_portal_probe_version(&p->api, conn, &timed_out);
+    bool was_retrying = ps->retrying;
+    bool failed_retry = false;
+    uint64_t now = sb_hk_portal_mono_ns();
+    if (ok) {
+        ps->avail = true;
+        ps->retrying = false;
+        ps->retries = 0u;
+        ps->retry_at_ns = 0u;
+    } else if (timed_out && ps->retries < SB_HK_PORTAL_MAX_RETRIES) {
+        ps->retrying = true;
+        ps->retry_at_ns = now + (SB_HK_PORTAL_RETRY_BASE_NS << ps->retries);
+        ps->retries++;
+    } else {
+        ps->retrying = false;
+        ps->retries = 0u;
+        ps->retry_at_ns = 0u;
+        failed_retry = was_retrying;
+    }
+    pthread_mutex_lock(&p->mu);
+    p->available = ps->avail;
+    p->retrying = ps->retrying;
+    if (!ps->avail && !ps->retrying) p->next_probe_ns = now + SB_HK_PORTAL_REPROBE_COOLDOWN_NS;
+    if (failed_retry) {
+        gen = p->gen;
+        has_summon = sb_hk_portal_has_summon(p->desired, p->n_desired);
+    }
+    p->probed = true;
+    pthread_cond_broadcast(&p->probe_cv);
+    pthread_mutex_unlock(&p->mu);
+    if (failed_retry && has_summon) sb_hk_portal_emit_status(p, gen, 1u, false);
+    return ok;
+}
+
 static inline bool sb_hk_portal_is_space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }

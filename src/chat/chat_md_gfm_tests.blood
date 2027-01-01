@@ -1,0 +1,408 @@
+/// Tests for GFM Markdown parsing, layout, rendering, and safe link opening in Ask AI (#1966).
+namespace switchblade
+
+priv struct GfmLinkLog {
+    urls: Vec<str> = []
+    allow: bool = true
+}
+
+pub shareable service GfmLinkControl {
+    fn record(url: str) -> bool
+    fn urls() -> Vec<str>
+    fn set_allow(ok: bool)
+}
+
+pub layer GfmLinkStore(): GfmLinkControl {
+    let state: std.sync.Shared<std.sync.Mutex<GfmLinkLog>> = std.sync.Shared.new_mutex<GfmLinkLog>(GfmLinkLog {})
+    fn record(url: str) -> bool {
+        let ok = false
+        let u = url.clone()
+        std.sync.Shared.with_mutex<GfmLinkLog, ()>(state, { mut s: GfmLinkLog =>
+            s.urls.push(u.clone())
+            ok = s.allow
+        })
+        ok
+    }
+    fn urls() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<GfmLinkLog, ()>(state, { mut s: GfmLinkLog => out = s.urls.clone() })
+        out
+    }
+    fn set_allow(ok: bool) {
+        std.sync.Shared.with_mutex<GfmLinkLog, ()>(state, { mut s: GfmLinkLog => s.allow = ok })
+    }
+}
+
+pub layer Shell.GfmLinkMock: Shell needs { GfmLinkControl } {
+    fn open_url(url: str) -> bool { GfmLinkControl.record(url) }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args.len(); false }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments.len(); let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; OpenDialogTarget {} }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data.len(); let _ = max_w; let _ = max_h; let _ = dest_path; false }
+    fn svg_to_png(host: HostHandle, req_id: u64, data: [u8], dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data; let _ = dest_path; false }
+}
+
+priv fn gfm_render(st: ChatState, fade: f32) -> LauncherViewState needs { TextMeasure } {
+    let vs = LauncherViewState.new()
+    vs.fade = fade
+    let _ = render_chat_view(mut vs, st, "", 0.0, FrameOptions { mode: ViewMode.Chat, headless: true }, ActionsMenuState {}, "", ChatClock {}, vt_full())
+    vs
+}
+
+priv fn gfm_body_lines(st: ChatState) -> Vec<ChatLine> {
+    let out: Vec<ChatLine> = []
+    for ln in st.lines {
+        if !ln.is_user_header { out.push(ln.clone()) }
+    }
+    out
+}
+
+test "links, autolinks, bare URLs, and images render cleanly without literal syntax (#1966)" {
+    let md = "See [the docs](https://example.org/docs \"Docs\"), <https://example.org/auto>, <mailto:hi@example.org>, and http://example.org/bare. Also ![Arch diagram](https://example.org/a.png), ![](https://example.org/b.png), and ![](data:image/png;base64,AAAA)."
+    let st = cmd_t_answer(md)
+    let txt = cmd_t_text(st)
+    assert !txt.contains("[the docs]")
+    assert !txt.contains("![")
+    assert !txt.contains("<https://")
+    assert !txt.contains("<mailto:")
+    assert !txt.contains("base64")
+    assert txt.contains("the docs")
+    assert txt.contains("example.org/auto")
+    assert txt.contains("hi@example.org")
+    assert txt.contains("example.org/bare")
+    assert txt.contains("Arch diagram")
+    assert txt.contains("example.org/b.png")
+    assert txt.contains("image")
+
+    // Inline code and code fences keep link syntax untouched.
+    let code = cmd_t_answer("Keep `[x](https://example.org)` and `<https://example.org>` and `https://example.org`.\n\n```\n[y](https://example.org)\n```")
+    assert cmd_t_chips(code) == ["[x](https://example.org)", "<https://example.org>", "https://example.org"]
+    for ln in code.lines {
+        for sp in ln.spans { assert sp.url == "" }
+    }
+
+    // Inline formatting inside a link label strips markers while keeping snake_case intact.
+    let runs = md_inline_runs("[**read** _my_ `foo_bar`](https://example.org/x)", true)
+    assert runs == [MdRun { text: "read my foo_bar", style: MdStyle.Plain, url: "https://example.org/x" }]
+
+    // Balanced parentheses in URL and angle-bracketed destination.
+    let paren = md_inline_runs("[wiki](https://example.org/a_(b)) and [ang](<https://example.org/c>)", true)
+    assert paren.len() == 3
+    assert paren[0].url == "https://example.org/a_(b)"
+    assert paren[2].url == "https://example.org/c"
+
+    // Unmatched brackets before a real link do not swallow it.
+    let br = md_inline_runs("[note] see [docs](https://example.org)", true)
+    assert br == [
+        MdRun { text: "[note] see ", style: MdStyle.Plain },
+        MdRun { text: "docs", style: MdStyle.Plain, url: "https://example.org" },
+    ]
+}
+
+test "chat link URL policy allows only safe http, https, and mailto URLs (#1966)" {
+    for ok in [
+        "https://example.org",
+        "HTTPS://example.org/path?q=1#frag",
+        "http://localhost:3000/test",
+        "mailto:team@example.org",
+        "MAILTO:team@example.org?subject=hi",
+    ] {
+        assert chat_link_url_allowed(ok)
+    }
+    for bad in [
+        "",
+        "https://",
+        "http://",
+        "mailto:",
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "file:///etc/passwd",
+        "vbscript:msgbox(1)",
+        "opencode://session/ses_abc123",
+        "sms:+15550100",
+        "x-apple.systempreferences:com.apple.preference",
+        "https://example.org/with space",
+        " https://example.org",
+        "https://example.org\n",
+        "https://example.org/\tbad",
+        "https://example.org/\rbad",
+        "https://example.org/\x00bad",
+        "https://example.org/\x7fbad",
+    ] {
+        assert !chat_link_url_allowed(bad)
+    }
+
+    // Unsafe Markdown links render their label as plain non-clickable text.
+    let st = cmd_t_answer("[js](javascript:alert(1)) [data](data:text/plain,hi) [file](file:///etc/passwd) [ok](https://example.org)")
+    let txt = cmd_t_text(st)
+    assert txt == "js data file ok"
+    let urls: Vec<str> = []
+    for ln in st.lines {
+        for sp in ln.spans {
+            if sp.url.len() > 0 {
+                assert sp.ink == Ink.Link
+                urls.push(sp.url.clone())
+            }
+        }
+    }
+    assert urls == ["https://example.org"]
+}
+
+test "clicking a rendered Ask AI link opens safe URLs and toasts on refusal (#1966)" {
+    provide { std.sys.Host, AppTest, GfmLinkStore } {
+        provide { Shell.GfmLinkMock } {
+            let st = test_launcher(ViewMode.Chat, true)
+            st.visible = true
+            st.chat = cmd_t_answer("Read [docs](https://example.org/docs) or [mail](mailto:hi@example.org) or [bad](javascript:alert(1)).\n\n| Site |\n| --- |\n| [tbl](http://example.org/t) |")
+            let vs = LauncherViewState.new()
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Chat, headless: true }, 1_000_000_000, 1_000_000_000)
+            assert vs.chat_links.len() == 3
+
+            // Click the first link (https), mailto, and the table link (http); links open on release.
+            let h0 = vs.chat_links[0]
+            app_handle_mouse_down(mut st, mut vs, HostHandle { raw: 0 }, h0.rect.x + 2.0, h0.rect.y + 4.0, 0, 10)
+            let _ = app_chat_drag_up(mut st, mut vs, h0.rect.x + 2.0, h0.rect.y + 4.0, 11)
+            let h1 = vs.chat_links[1]
+            app_handle_mouse_down(mut st, mut vs, HostHandle { raw: 0 }, h1.rect.x + 2.0, h1.rect.y + 4.0, 0, 20)
+            let _ = app_chat_drag_up(mut st, mut vs, h1.rect.x + 2.0, h1.rect.y + 4.0, 21)
+            let h2 = vs.chat_links[2]
+            app_handle_mouse_down(mut st, mut vs, HostHandle { raw: 0 }, h2.rect.x + 2.0, h2.rect.y + 4.0, 0, 30)
+            let _ = app_chat_drag_up(mut st, mut vs, h2.rect.x + 2.0, h2.rect.y + 4.0, 31)
+            let opened = GfmLinkControl.urls()
+            assert opened.len() == 3
+            assert opened.contains("https://example.org/docs")
+            assert opened.contains("mailto:hi@example.org")
+            assert opened.contains("http://example.org/t")
+            assert st.overlay.toast == ""
+
+            // Refused open_url_opened shows a failure toast.
+            GfmLinkControl.set_allow(false)
+            app_handle_mouse_down(mut st, mut vs, HostHandle { raw: 0 }, h0.rect.x + 2.0, h0.rect.y + 4.0, 0, 40)
+            let _ = app_chat_drag_up(mut st, mut vs, h0.rect.x + 2.0, h0.rect.y + 4.0, 41)
+            assert st.overlay.toast == "Couldn't open link"
+
+            // Direct unsafe URL never reaches Shell.open_url and shows a failure toast.
+            let before = GfmLinkControl.urls().len()
+            st.overlay.toast = ""
+            app_chat_open_link(mut st, "file:///etc/passwd", 50)
+            assert GfmLinkControl.urls().len() == before
+            assert st.overlay.toast == "Couldn't open link"
+        }
+    }
+}
+
+test "horizontal rules draw a 1 pt view_fill divider that respects vs.fade (#1966)" {
+    provide { TextMeasure.Proportional } {
+        for rule in ["---", "***", "___", "- - -", "*  *  *"] {
+            let st = cmd_t_answer("above\n\n$rule\n\nbelow")
+            let rule_lines: u64 = 0
+            for ln in st.lines {
+                if ln.is_rule {
+                    assert ln.spans.len() == 0
+                    assert ln.h_pt == 1.0
+                    rule_lines += 1
+                }
+            }
+            assert rule_lines == 1
+            assert chat_t_lines_sorted(st)
+
+            let full = gfm_render(st, 1.0)
+            let half = gfm_render(st, 0.5)
+            let full_a: f32 = -1.0
+            let half_a: f32 = -1.0
+            for q in full.buffers.quads {
+                let r = vt_rect(q.rect)
+                if q.kind == 0 && r.x == CHAT_PAD_X && r.w == CHAT_CONTENT_W && r.h == 1.0 {
+                    full_a = std.simd.f16x4.to_array(q.fill)[3].to_f32()
+                }
+            }
+            for q in half.buffers.quads {
+                let r = vt_rect(q.rect)
+                if q.kind == 0 && r.x == CHAT_PAD_X && r.w == CHAT_CONTENT_W && r.h == 1.0 {
+                    half_a = std.simd.f16x4.to_array(q.fill)[3].to_f32()
+                }
+            }
+            assert full_a > 0.0
+            assert half_a > 0.0 && half_a < full_a * 0.6
+        }
+    }
+}
+
+test "heading levels H1..H6 are visually distinct and strip closing hashes (#1966)" {
+    assert md_block("## Title ##") == MdBlock.Heading { level: 2, text: "Title" }
+    assert md_block("### Title ####   ") == MdBlock.Heading { level: 3, text: "Title" }
+    assert md_block("## C#") == MdBlock.Heading { level: 2, text: "C#" }
+    assert md_block("## ###") == MdBlock.Heading { level: 2, text: "" }
+    assert md_block("## Title \\##") == MdBlock.Heading { level: 2, text: "Title \\##" }
+
+    let st = cmd_t_answer("# One #\n## Two ##\n### Three ###\n#### Four\n##### Five\n###### Six")
+    let body = gfm_body_lines(st)
+    assert body.len() == 6
+    let sizes: Vec<f32> = []
+    for i: u64 in 0..6 {
+        assert body[i].heading_level == (i + 1).to_u8()
+        sizes.push(chat_span_size(body[i], body[i].spans[0]))
+    }
+    for i: u64 in 0..5 { assert sizes[i] > sizes[i + 1] }
+    assert body[0].spans[0].weight == 2 && body[0].spans[0].ink == Ink.Title
+    assert body[3].spans[0].weight == 1 && body[3].spans[0].ink == Ink.Title
+    assert body[4].spans[0].ink == Ink.Text
+    assert body[5].spans[0].ink == Ink.Quiet
+    assert !cmd_t_text(st).contains("#")
+
+    // Long H1 wraps using its scaled width inside CHAT_CONTENT_W.
+    let long_h1_body = std.text.repeat("Heading ", 18)
+    let long_h1 = cmd_t_answer("# $long_h1_body")
+    let h_lines = gfm_body_lines(long_h1)
+    assert h_lines.len() >= 2
+    for ln in h_lines {
+        assert ln.heading_level == 1
+        for sp in ln.spans { assert sp.x_pt + sp.w_pt <= CHAT_CONTENT_W + 10.0 }
+    }
+}
+
+test "blockquotes strip nested markers and draw capped 2 pt vertical bars (#1966)" {
+    let st = cmd_t_answer("> one\n>> two\n> > > three\n>>>>>> six\n>\n> after")
+    let body = gfm_body_lines(st)
+    assert body.len() == 6
+    assert body[0].quote_depth == 1
+    assert body[1].quote_depth == 2
+    assert body[2].quote_depth == 3
+    assert body[3].quote_depth == 4
+    assert body[4].quote_depth == 1 && body[4].spans.len() == 0
+    assert body[5].quote_depth == 1
+    assert !cmd_t_text(st).contains(">")
+    assert body[0].spans[0].x_pt < body[1].spans[0].x_pt
+    assert body[1].spans[0].x_pt < body[2].spans[0].x_pt
+    assert body[2].spans[0].x_pt < body[3].spans[0].x_pt
+
+    provide { TextMeasure.Proportional } {
+        let vs = gfm_render(st, 1.0)
+        let bars: u64 = 0
+        for q in vs.buffers.quads {
+            let r = vt_rect(q.rect)
+            if q.kind == 0 && r.w == CHAT_QUOTE_BAR_W && r.x >= CHAT_PAD_X && r.x < CHAT_PAD_X + 4.0 * CHAT_QUOTE_STEP {
+                bars += 1
+            }
+        }
+        // 1 + 2 + 3 + 4 + 1 + 1 = 12 bar segments.
+        assert bars == 12
+    }
+}
+
+test "underscore emphasis obeys intraword rules and GFM strikethrough renders a 1 pt line (#1966)" {
+    assert md_inline_runs("foo_bar_baz and snake_case and a__b__c", false) == [
+        MdRun { text: "foo_bar_baz and snake_case and a__b__c", style: MdStyle.Plain },
+    ]
+    assert md_inline_runs("_italic_ and __bold__ and ___both___", false) == [
+        MdRun { text: "italic", style: MdStyle.Emphasis },
+        MdRun { text: " and ", style: MdStyle.Plain },
+        MdRun { text: "bold", style: MdStyle.Strong },
+        MdRun { text: " and ", style: MdStyle.Plain },
+        MdRun { text: "both", style: MdStyle.StrongEmphasis },
+    ]
+    assert md_inline_runs("(_paren_) and ~5 to ~10 and ~~~nope~~~ and ~~ space ~~", false) == [
+        MdRun { text: "(", style: MdStyle.Plain },
+        MdRun { text: "paren", style: MdStyle.Emphasis },
+        MdRun { text: ") and ~5 to ~10 and ~~~nope~~~ and ~~ space ~~", style: MdStyle.Plain },
+    ]
+    assert md_inline_runs("keep ~~gone~~ and ~~**old**~~ and ~~[link](https://example.org)~~", true) == [
+        MdRun { text: "keep ", style: MdStyle.Plain },
+        MdRun { text: "gone", style: MdStyle.Plain, strike: true },
+        MdRun { text: " and ", style: MdStyle.Plain },
+        MdRun { text: "old", style: MdStyle.Strong, strike: true },
+        MdRun { text: " and ", style: MdStyle.Plain },
+        MdRun { text: "link", style: MdStyle.Plain, url: "https://example.org", strike: true },
+    ]
+
+    provide { TextMeasure.Proportional } {
+        let st = cmd_t_answer("keep ~~gone~~ now")
+        assert cmd_t_text(st) == "keep gone now"
+        let vs = gfm_render(st, 1.0)
+        let gone = vt_find_run(vs, "gone") ?? { assert false; return () }
+        let gr = vt_rect(gone.rect)
+        let gw = view_text_w("gone", CHAT_BODY_PT, 0)
+        let saw_strike = false
+        for q in vs.buffers.quads {
+            let r = vt_rect(q.rect)
+            if q.kind == 0 && r.h == 1.0 && (r.x - gr.x).abs() < 0.5 && (r.w - gw).abs() < 0.5 && r.y > gr.y && r.y < gr.bottom() {
+                saw_strike = true
+            }
+        }
+        assert saw_strike
+    }
+}
+
+test "task list items render crisp checkboxes without literal brackets (#1966)" {
+    let st = cmd_t_answer("- [ ] todo\n* [x] done\n+ [X] ALSO\n  - [ ] nested\n- [x](https://example.org)")
+    let body = gfm_body_lines(st)
+    assert body.len() == 5
+    assert body[0].task_state == 1 && body[0].spans[0].text == "todo"
+    assert body[1].task_state == 2 && body[1].spans[0].text == "done"
+    assert body[2].task_state == 2 && body[2].spans[0].text == "ALSO"
+    assert body[3].task_state == 1 && body[3].task_x > body[0].task_x
+    // `- [x](url)` is a link bullet, not a task item.
+    assert body[4].task_state == 0 && body[4].spans[1].url == "https://example.org"
+    let txt = cmd_t_text(st)
+    assert !txt.contains("[ ]") && !txt.contains("[x]") && !txt.contains("[X]")
+
+    // Wrapped task items place the checkbox only on the first visual line.
+    let wrapped_body = std.text.repeat("word ", 40)
+    let wrapped = cmd_t_answer("- [ ] $wrapped_body")
+    let wb = gfm_body_lines(wrapped)
+    assert wb.len() >= 2
+    assert wb[0].task_state == 1
+    for i: u64 in 1..wb.len() { assert wb[i].task_state == 0 }
+
+    provide { TextMeasure.Proportional } {
+        let vs = gfm_render(st, 1.0)
+        let boxes: u64 = 0
+        for q in vs.buffers.quads {
+            let r = vt_rect(q.rect)
+            if q.kind == 0 && r.w == CHAT_TASK_BOX && r.h == CHAT_TASK_BOX { boxes += 1 }
+        }
+        assert boxes == 4
+        let checks: u64 = 0
+        for ic in vs.icons {
+            let r = vt_rect(ic.rect)
+            if r.w == CHAT_TASK_BOX - 4.0 && r.h == CHAT_TASK_BOX - 4.0 { checks += 1 }
+        }
+        assert checks == 2
+    }
+}
+
+test "indented code blocks preserve indentation without interrupting paragraphs or lists (#1966)" {
+    let st = cmd_t_answer("Intro\n\n    let x = 1\n        let y = 2\n\n    let z = 3\n\nAfter")
+    assert st.fences.len() == 1
+    assert st.fences[0].lang == ""
+    assert ChatState.fence_code(st, 0) == "let x = 1\n    let y = 2\n\nlet z = 3"
+
+    // Tab-indented code block preserves inner tab.
+    let tab = cmd_t_answer("\tfn main() {\n\t\treturn 0\n\t}")
+    assert tab.fences.len() == 1
+    assert ChatState.fence_code(tab, 0) == "fn main() {\n\treturn 0\n}"
+
+    // Cannot interrupt a paragraph.
+    let para = cmd_t_answer("Line one\n    still paragraph")
+    assert para.fences.len() == 0
+    assert cmd_t_text(para).contains("still paragraph")
+
+    // Does not break nested lists (tight or loose).
+    let list = cmd_t_answer("- a\n  - b\n    - c\n\n    - d")
+    assert list.fences.len() == 0
+
+    // Indented heading/rule/table syntax stays literal inside an indented code block.
+    let lit = cmd_t_answer("    # not heading\n    ---\n    | A | B |\n    | --- | --- |")
+    assert lit.fences.len() == 1
+    assert lit.tables.len() == 0
+    assert ChatState.fence_code(lit, 0) == "# not heading\n---\n| A | B |\n| --- | --- |"
+}

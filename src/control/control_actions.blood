@@ -102,14 +102,22 @@ priv fn ctl_run_target(mut st: LauncherState, host: HostHandle, ask: CtlRowAsk, 
     }
     if ctl_find_exact_cmd(st.catalog.cmds, target) is .Some((cid, by_slug)) {
         let c = st.catalog.cmds[cid.raw.to_u64()]
+        if !st.overrides.opencode_enabled && cmd_is_opencode(c.action) { return .Err(OC_DISABLED_TOAST) }
         let row = row_from_cmd_rc(st.catalog.cmds, cid, OverrideStore.is_pinned(st.overrides, c.slug), RankReceipt {})
         return .Ok((row, if by_slug { "" } else { target.clone() }))
     }
     if audio { return .Err("Audio device unavailable") }
-    if OverrideStore.ext_allows(st.overrides, target) && ExtRegistry.find_uri(st.catalog.exts, target) is .Some(ecmd) {
+    if low.starts_with("cmd:") {
+        let gone = deep_link_find_action(low[4..low.len()]) is .Some(act) && !deep_link_action_available(act, st.platform)
+        return .Err(if gone { "$target: ${st.platform.unavailable()}" } else { "unknown command: $target" })
+    }
+    if ExtRegistry.find_uri(st.catalog.exts, target) is .Some(ecmd) {
+        if !st.overrides.opencode_enabled && ext_cmd_is_opencode(ecmd) { return .Err(OC_DISABLED_TOAST) }
+        if !OverrideStore.ext_allows(st.overrides, target) { return .Err("extension command is disabled: $target") }
         let row = row_from_ext(ecmd, RowBuildFlags { pinned: OverrideStore.is_pinned(st.overrides, ecmd.uri_key), has_sel: app_script_selection(st).len() > 0 }, RankReceipt {})
         return .Ok((row, ""))
     }
+    if low.starts_with("ext:") { return .Err("unknown extension command: $target") }
     app_prepare_root_sources(mut st, host, target, now_ns)
     let rows = ctl_live_root_rows(st, target, 5, ask.use)
     if rows.len() == 0 { .Err("no matching command, app, or quicklink for: $target") } else { .Ok((rows[0].clone(), target.clone())) }
@@ -191,7 +199,7 @@ priv fn ctl_actions_run(mut st: LauncherState, mut vs: LauncherViewState, host: 
     let act = for a in actions { if a.id == name || std.text.lower(a.title) == name { break a.clone() } } else { return ctl_err_json("${row.title} has no action '$name'; it has: ${std.text.join(known, ", ")}") }
     let confirmed = json_bool(req, "confirm", false)
     let reveal = json_bool(req, "reveal", false)
-    let destroys = act.gate is .Confirm || (act.kind == primary_action_for_row(row, false) && root_row_confirm_target(st, row) is .Some)
+    let destroys = act.gate is .Confirm || (act.kind == primary_action_for_row_for(row, false, st.overrides.clip_enter_action) && root_row_confirm_target(st, row) is .Some)
     if ctl_row_mismatch(row, req, destroys) is .Some(problem) { return ctl_err_json(problem) }
     match act.gate {
         .Confirm => if !confirmed { return ctl_err_json("${act.title} on ${row.title} needs confirmation: run it again with --confirm (\"confirm\": true)") }

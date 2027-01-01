@@ -12,6 +12,7 @@
 //     -o .build/keys_linux_x11_test && .build/keys_linux_x11_test --x11
 #define _GNU_SOURCE
 #include "shell_linux_internal.h"
+#include "shell_linux_hotkeys.h"
 #include <assert.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
@@ -124,7 +125,21 @@ static void run_unit_tests(void) {
     press(&s, KEY_LEFTBRACE, ctrl, 0);   expect_key("us Ctrl+[", '[', MOD_CMD);
     press(&s, KEY_SLASH, ctrl, 0);       expect_key("us Ctrl+/", '/', MOD_CMD);
     press(&s, KEY_A, alt, 0);            expect_key("us Alt+A", 'a', MOD_ALT);
-    press(&s, KEY_X, ctrl | logo, 0);    expect_key("us Super+Ctrl+X", 'x', MOD_CTRL);
+    press(&s, KEY_X, logo, 0);           expect_key("us Super+X", 'x', MOD_CTRL);
+    press(&s, KEY_X, logo | alt, 0);     expect_key("us Super+Alt+X", 'x', MOD_CTRL | MOD_ALT);
+    press(&s, KEY_X, ctrl | logo, 0);    expect_key("us Super+Ctrl+X", 'x', MOD_CMD | MOD_CTRL);
+    press(&s, KEY_X, ctrl | shift, 0);   expect_key("us Ctrl+Shift+X", 'x', MOD_CMD | MOD_SHIFT);
+    press(&s, KEY_BACKSPACE, logo, 0);   expect_key("us Super+Backspace", 127, MOD_CTRL);
+    press(&s, KEY_BACKSPACE, ctrl, 0);   expect_key("us Ctrl+Backspace", 127, MOD_CMD);
+    press(&s, KEY_BACKSPACE, ctrl | logo, 0); expect_key("us Super+Ctrl+Backspace", 127, MOD_CMD | MOD_CTRL);
+    press(&s, KEY_F, ctrl, 0);           expect_key("us Ctrl+F", 'f', MOD_CMD);
+    press(&s, KEY_B, ctrl, 0);           expect_key("us Ctrl+B", 'b', MOD_CMD);
+    press(&s, KEY_F, logo, 0);           expect_key("us Super+F", 'f', MOD_CTRL);
+    press(&s, KEY_B, logo, 0);           expect_key("us Super+B", 'b', MOD_CTRL);
+    for (uint32_t m = 0u; m < 16u; m++) {
+        assert(sb_sh_normalize_mods(m) == sb_hk_recorder_mods(m));
+    }
+    assert(sb_sh_normalize_mods(MOD_CMD | UI_MOD_RIGHT_BUTTON) == (MOD_CTRL | UI_MOD_RIGHT_BUTTON));
     press(&s, KEY_LEFTCTRL, ctrl, 0);    expect_none("us bare Ctrl");
     press(&s, KEY_LEFTSHIFT, shift, 0);  expect_none("us bare Shift");
     sb_sh_xkb_cleanup(&s);

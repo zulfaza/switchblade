@@ -12,8 +12,9 @@
 #include <string.h>
 #include "switchblade_internal.h"
 #include "switchblade_mac_util.h"
-#include "thumb_cache.h"
+
 #include "clip_blob_mem_mac.h"
+#include "thumb_cache.h"
 
 // Converts premultiplied RGBA8 (from CGBitmapContext kCGImageAlphaPremultipliedLast) to straight-alpha RGBA8.
 static void unpremultiply_rgba8(uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -34,22 +35,61 @@ static void unpremultiply_rgba8(uint8_t *rgba, uint32_t w, uint32_t h) {
     }
 }
 
+static bool favicon_is_ascii_host_char(unichar c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '.' || c == '-';
+}
+
 static NSString *favicon_sanitize_host(NSString *raw) {
     if (raw.length == 0 || raw.length > 180) return nil;
-    NSMutableString *out = [NSMutableString stringWithCapacity:raw.length];
-    NSString *low = raw.lowercaseString;
-    for (NSUInteger i = 0; i < low.length; i++) {
-        unichar c = [low characterAtIndex:i];
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
-            [out appendFormat:@"%C", c];
+    bool has_non_ascii = false;
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        unichar c = [raw characterAtIndex:i];
+        if (c >= 0x80) {
+            has_non_ascii = true;
+        } else if (!favicon_is_ascii_host_char(c)) {
+            // Reject invalid ASCII (such as '_', '{', '}', '/', '@', ':', '%') instead of
+            // stripping it, which would fetch and cache a different site's icon.
+            return nil;
         }
     }
-    if (out.length < 4 || ![out containsString:@"."] || [out containsString:@".."] || [out hasPrefix:@"."] || [out hasSuffix:@"."]) return nil;
+    NSString *ascii = raw;
+    if (has_non_ascii) {
+        NSURLComponents *comp = [[NSURLComponents alloc] init];
+        comp.scheme = @"https";
+        comp.host = raw;
+        ascii = comp.encodedHost;
+        if (ascii.length == 0) return nil;
+    }
+    NSString *out = ascii.lowercaseString;
+    if (out.length < 4 || out.length > 240) return nil;
+    if (![out containsString:@"."] || [out containsString:@".."] ||
+        [out hasPrefix:@"."] || [out hasSuffix:@"."]) return nil;
+    NSUInteger label_start = 0;
+    for (NSUInteger i = 0; i <= out.length; i++) {
+        unichar c = (i < out.length) ? [out characterAtIndex:i] : '.';
+        if (c == '.') {
+            NSUInteger label_len = i - label_start;
+            if (label_len == 0 || label_len > 63) return nil;
+            if ([out characterAtIndex:label_start] == '-' || [out characterAtIndex:i - 1] == '-') {
+                return nil;
+            }
+            label_start = i + 1;
+        } else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+            return nil;
+        }
+    }
     NSRange lastDot = [out rangeOfString:@"." options:NSBackwardsSearch];
-    if (lastDot.location == NSNotFound || out.length - lastDot.location - 1 < 2) return nil;
-    for (NSUInteger i = lastDot.location + 1; i < out.length; i++) {
-        unichar c = [out characterAtIndex:i];
-        if (c < 'a' || c > 'z') return nil;
+    if (lastDot.location == NSNotFound) return nil;
+    NSString *tld = [out substringFromIndex:lastDot.location + 1];
+    if (tld.length < 2) return nil;
+    if ([tld hasPrefix:@"xn--"]) {
+        if (tld.length < 5 || [tld characterAtIndex:4] == '-') return nil;
+    } else {
+        for (NSUInteger i = 0; i < tld.length; i++) {
+            unichar c = [tld characterAtIndex:i];
+            if (c < 'a' || c > 'z') return nil;
+        }
     }
     NSArray<NSString *> *bad = @[
         @".local", @".localhost", @".localdomain", @".internal", @".intranet",
@@ -59,35 +99,6 @@ static NSString *favicon_sanitize_host(NSString *raw) {
         if ([out hasSuffix:suf]) return nil;
     }
     return out;
-}
-
-// Favicons use the largest frame. Small ICNS cards prefer their optically sized Retina artwork.
-static size_t select_icon_frame(CGImageSourceRef src, uint64_t preferred_width) {
-    size_t count = CGImageSourceGetCount(src);
-    if (count <= 1) return 0;
-    size_t best_idx = 0;
-    uint64_t best_score = 0;
-    NSDictionary *no_cache = @{ (__bridge NSString *)kCGImageSourceShouldCache: @NO };
-    for (size_t i = 0; i < count; i++) {
-        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, i, (__bridge CFDictionaryRef)no_cache);
-        if (!props) continue;
-        NSDictionary *dict = (__bridge NSDictionary *)props;
-        NSNumber *wn = dict[(__bridge NSString *)kCGImagePropertyPixelWidth];
-        NSNumber *hn = dict[(__bridge NSString *)kCGImagePropertyPixelHeight];
-        NSNumber *dn = dict[(__bridge NSString *)kCGImagePropertyDepth];
-        uint64_t w = wn && wn.integerValue > 0 ? (uint64_t)wn.integerValue : 0u;
-        uint64_t h = hn && hn.integerValue > 0 ? (uint64_t)hn.integerValue : 0u;
-        uint64_t d = dn && dn.integerValue > 0 ? (uint64_t)dn.integerValue : 8u;
-        BOOL match = preferred_width && w == preferred_width && [dict[(__bridge NSString *)kCGImagePropertyDPIWidth] intValue] == 144;
-        CFRelease(props);
-        if (match) return i;
-        uint64_t score = (w * h) * 64u + d;
-        if (score >= best_score) {
-            best_score = score;
-            best_idx = i;
-        }
-    }
-    return best_idx;
 }
 
 static bool favicon_px_is_white(const uint8_t *rgba, size_t iw, size_t x, size_t y) {
@@ -300,169 +311,6 @@ static uint8_t *raster_favicon_straight_rgba(NSData *data, uint16_t pw, uint16_t
     return rgba;
 }
 
-static CGImageRef decode_thumb_image(uint64_t kind, const uint8_t *bytes, size_t len, uint16_t req_pw, float scale) {
-    CGImageSourceRef src;
-    if (kind == SWITCHBLADE_THUMB_CONTACT) {
-        src = contact_thumb_source(bytes, len);
-    } else if ((src = sb_clip_blob_image_source(bytes, len)) == NULL) {
-        NSURL *url = CFBridgingRelease(CFURLCreateFromFileSystemRepresentation(NULL, bytes, (CFIndex)len, false));
-        if (!url) return NULL;
-        if (kind == SWITCHBLADE_THUMB_PREVIEW) {
-            if (!switchblade_file_can_preview(url)) return NULL;
-            CGImageRef page = switchblade_file_preview_image(url, THUMB_PREVIEW_MAX_PX);
-            if (page) return page;
-        }
-        src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)@{ (__bridge NSString *)kCGImageSourceShouldCache: @NO });
-    }
-    if (!src) return NULL;
-    NSInteger max_px = (kind == SWITCHBLADE_THUMB_PREVIEW) ? THUMB_PREVIEW_MAX_PX : ((kind == SWITCHBLADE_THUMB_CARD) ? 512 : 128);
-    NSDictionary *opts = @{
-        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
-        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(max_px),
-        (__bridge NSString *)kCGImageSourceShouldCache: @NO,
-        (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @NO,
-    };
-    size_t frame = 0;
-    CFStringRef type = CGImageSourceGetType(src);
-    if (kind == SWITCHBLADE_THUMB_CARD && req_pw <= 32 * scale && type && CFEqual(type, CFSTR("com.apple.icns"))) {
-        frame = select_icon_frame(src, req_pw <= 16 * scale ? 32 : 64);
-    }
-    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(src, frame, (__bridge CFDictionaryRef)opts);
-    CFRelease(src);
-    return cg;
-}
-
-static uint8_t *decode_thumb_straight_rgba(
-    uint64_t kind,
-    const uint8_t *bytes,
-    size_t len,
-    uint16_t req_pw,
-    uint16_t req_ph,
-    uint16_t rad_milli,
-    float scale,
-    uint16_t *out_w,
-    uint16_t *out_h
-) {
-    if (kind != SWITCHBLADE_THUMB_CONTACT && g2_path_bytes_dataless(bytes, len)) return NULL;
-    G2DatalessGuard dl = g2_dataless_enter();
-    CGImageRef cg = decode_thumb_image(kind, bytes, len, req_pw, scale);
-    g2_dataless_leave(dl);
-    if (!cg) return NULL;
-
-    size_t sw = CGImageGetWidth(cg);
-    size_t sh = CGImageGetHeight(cg);
-    if (sw == 0 || sh == 0 || sw > 8192 || sh > 8192) {
-        CGImageRelease(cg);
-        return NULL;
-    }
-
-    uint16_t pw = (kind == SWITCHBLADE_THUMB_PREVIEW) ? (uint16_t)sw : req_pw;
-    uint16_t ph = (kind == SWITCHBLADE_THUMB_PREVIEW) ? (uint16_t)sh : req_ph;
-    if (pw == 0 || ph == 0) {
-        CGImageRelease(cg);
-        return NULL;
-    }
-
-    size_t bpr = (size_t)pw * 4u;
-    uint8_t *rgba = calloc((size_t)ph, bpr);
-    if (!rgba) {
-        CGImageRelease(cg);
-        return NULL;
-    }
-
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(
-        rgba, pw, ph, 8, bpr, cs,
-        (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast)
-    );
-    CGColorSpaceRelease(cs);
-    if (!ctx) {
-        free(rgba);
-        CGImageRelease(cg);
-        return NULL;
-    }
-
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-    CGRect bounds = CGRectMake(0.0, 0.0, (CGFloat)pw, (CGFloat)ph);
-    CGFloat sc = fmax((CGFloat)pw / fmax((CGFloat)sw, 1.0), (CGFloat)ph / fmax((CGFloat)sh, 1.0));
-    CGRect fill_rect = CGRectMake(((CGFloat)pw - (CGFloat)sw * sc) * 0.5, ((CGFloat)ph - (CGFloat)sh * sc) * 0.5, (CGFloat)sw * sc, (CGFloat)sh * sc);
-    CGFloat clip_r = 0.0;
-    CGRect draw_rect = fill_rect;
-    if (kind == SWITCHBLADE_THUMB_MINI) {
-        clip_r = (CGFloat)pw * 0.27;
-    } else if (kind == SWITCHBLADE_THUMB_CONTACT) {
-        clip_r = pw * 0.24;
-    } else if (kind == SWITCHBLADE_THUMB_CARD) {
-        CGFloat r_pt = (rad_milli > 0u) ? ((CGFloat)rad_milli / 16.0) : 8.0;
-        clip_r = fmin(r_pt * (CGFloat)scale, fmin((CGFloat)pw, (CGFloat)ph) * 0.5);
-    } else {
-        // SWITCHBLADE_THUMB_PREVIEW: round proportionally to the target stage box so corners stay crisp.
-        CGFloat stage_w = req_pw > 20u ? ((CGFloat)req_pw - 20.0) : 320.0;
-        CGFloat stage_h = req_ph > 20u ? ((CGFloat)req_ph - 20.0) : 240.0;
-        CGFloat fit = fmin(fmin(stage_w / (CGFloat)pw, stage_h / (CGFloat)ph), 1.0);
-        CGFloat r_pt = (rad_milli > 0u) ? ((CGFloat)rad_milli / 16.0) : 9.0;
-        clip_r = fmin(r_pt / fmax(fit, 0.05), fmin((CGFloat)pw, (CGFloat)ph) * 0.28);
-        draw_rect = bounds;
-    }
-    CGPathRef clip_path = CGPathCreateWithRoundedRect(bounds, clip_r, clip_r, NULL);
-    CGContextSaveGState(ctx);
-    CGContextAddPath(ctx, clip_path);
-    CGContextClip(ctx);
-    CGContextDrawImage(ctx, draw_rect, cg);
-    CGContextRestoreGState(ctx);
-    CGPathRelease(clip_path);
-    if (kind == SWITCHBLADE_THUMB_MINI) {
-        CGPathRef rim_path = CGPathCreateWithRoundedRect(CGRectMake(0.75, 0.75, (CGFloat)pw - 1.5, (CGFloat)ph - 1.5), fmax(clip_r - 0.75, 1.0), fmax(clip_r - 0.75, 1.0), NULL);
-        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.22);
-        CGContextSetLineWidth(ctx, 1.5);
-        CGContextAddPath(ctx, rim_path);
-        CGContextStrokePath(ctx);
-        CGPathRelease(rim_path);
-    }
-
-    CGContextRelease(ctx);
-    CGImageRelease(cg);
-    unpremultiply_rgba8(rgba, pw, ph);
-    *out_w = pw;
-    *out_h = ph;
-    return rgba;
-}
-
-static void commit_ready_thumb(SwitchbladeThumbCache *tc, uint64_t key, uint64_t phash, uint64_t file_sig, uint16_t w, uint16_t h, uint8_t *rgba) {
-    bool wake = false;
-    uint8_t *dropped = NULL;
-    pthread_mutex_lock(&tc->mu);
-    if (!atomic_load(&tc->shutdown)) {
-        if (!current_thumb(key, switchblade_contacts_generation())) {
-            clear_inflight_locked(tc, key);
-        } else if (!is_inflight_locked(tc, key)) {
-            // Evicted while decoding; discard stale pixels or failure.
-        } else if (rgba) {
-            if (tc->ready_count >= THUMB_READY_CAP) {
-                dropped = tc->ready[0].rgba;
-                clear_inflight_locked(tc, tc->ready[0].key);
-                memmove(&tc->ready[0], &tc->ready[1], (THUMB_READY_CAP - 1u) * sizeof(ReadyThumb));
-                tc->ready_count = THUMB_READY_CAP - 1u;
-            }
-            tc->ready[tc->ready_count++] = (ReadyThumb){
-                .key = key, .path_hash = phash, .file_sig = file_sig, .w = w, .h = h, .rgba = rgba,
-            };
-            rgba = NULL;
-            wake = true;
-        } else {
-            clear_inflight_locked(tc, key);
-            mark_failed_locked(tc, key, phash);
-        }
-    }
-    pthread_mutex_unlock(&tc->mu);
-    free(dropped);
-    free(rgba);
-    if (wake && tc->host != 0) {
-        (void)blood_ui_post_event(tc->host, SWITCHBLADE_EV_TICK, 0u, SWITCHBLADE_TICK_ANIMATION, 0);
-    }
-}
-
 static bool thumb_is_demo_process(void) {
     const char *env = getenv("SWITCHBLADE_DEMO");
     if (env && env[0] != '\0' && strcmp(env, "0") != 0) return true;
@@ -515,7 +363,8 @@ void switchblade_thumbs_sync(SwitchbladeThumbCache *tc) {
         pthread_mutex_unlock(&tc->mu);
         if (!have) break;
         if (rt.rgba && rt.w > 0 && rt.h > 0 && current_thumb(rt.key, generation)) {
-            (void)upload_into_cache(tc, rt.key, rt.path_hash, rt.file_sig, rt.w, rt.h, rt.rgba);
+            ThumbDims d = { .w = rt.w, .h = rt.h, .logical_w = rt.logical_w, .logical_h = rt.logical_h };
+            (void)upload_into_cache(tc, rt.key, rt.path_hash, rt.file_sig, d, rt.rgba);
         }
         free(rt.rgba);
     }
@@ -569,7 +418,8 @@ uint64_t switchblade_thumbs_resolve(
         return 0;
     }
 
-    uint64_t key = token ? CONTACT_KEY | token : thumb_cache_key(kind, pw, ph, rad_key, spec, (size_t)spec_len);
+    uint64_t key = token ? CONTACT_KEY | token
+        : sb_tcache_tag_key(thumb_cache_key(kind, pw, ph, rad_key, spec, (size_t)spec_len), kind, sc);
     bool stale = false;
     uint64_t hit = thumb_lookup_slot(tc, key, kind, spec, (size_t)spec_len, &stale);
     if (hit != 0) return hit;
@@ -582,22 +432,28 @@ uint64_t switchblade_thumbs_resolve(
     uint64_t phash = (kind != SWITCHBLADE_THUMB_FAVICON) ? g2_fnv1a64_nonzero(spec, (size_t)spec_len) : 0uLL;
 
     if (tc->headless) {
-        uint16_t out_w = 0, out_h = 0;
+        ThumbDims d = { 0 };
         uint64_t fsig = thumb_file_sig(kind, spec, (size_t)spec_len);
-        uint8_t *rgba = decode_thumb_straight_rgba(kind, spec, (size_t)spec_len, pw, ph, rad_key, sc, &out_w, &out_h);
+        uint8_t *rgba = decode_thumb_dims(kind, spec, (size_t)spec_len, pw, ph, rad_key, sc, &d);
         if (!rgba) return 0;
-        uint32_t slot = upload_into_cache(tc, key, phash, fsig, out_w, out_h, rgba);
+        uint32_t slot = upload_into_cache(tc, key, phash, fsig, d, rgba);
         free(rgba);
         if (slot == 0) return 0;
-        return (uint64_t)slot | ((uint64_t)out_w << 32) | ((uint64_t)out_h << 48);
+        return (uint64_t)slot | ((uint64_t)d.logical_w << 32) | ((uint64_t)d.logical_h << 48);
     }
 
+    bool can_use_blob = (kind != SWITCHBLADE_THUMB_FAVICON && kind != SWITCHBLADE_THUMB_CONTACT);
+    uint64_t blob_seq = can_use_blob ? sb_clip_blob_put_seq((const char *)spec, (size_t)spec_len) : 0uLL;
     pthread_mutex_lock(&tc->mu);
-    if (is_failed_locked(tc, key) || !mark_inflight_locked(tc, key, phash)) {
+    if (is_failed_for_blob_locked(tc, key, blob_seq) || !mark_inflight_locked(tc, key, phash)) {
         pthread_mutex_unlock(&tc->mu);
         return 0;
     }
     pthread_mutex_unlock(&tc->mu);
+    // Snapshot any staged decrypted blob before queuing so a later frame's cache eviction cannot
+    // pull the plaintext bytes out from under the background decoder.
+    NSData *staged_blob = (blob_seq != 0uLL) ? sb_clip_blob_copy_wiping_data(spec, (size_t)spec_len) : nil;
+    if (blob_seq != 0uLL && !staged_blob) blob_seq = 0uLL;
 
     NSData *spec_copy = [NSData dataWithBytes:spec length:(NSUInteger)spec_len];
     if (kind == SWITCHBLADE_THUMB_FAVICON) {
@@ -702,15 +558,23 @@ uint64_t switchblade_thumbs_resolve(
         dispatch_async(kind == SWITCHBLADE_THUMB_PREVIEW ? tc->preview_q : tc->q, ^{
             @autoreleasepool {
                 if (atomic_load(&tc->shutdown)) return;
-                uint16_t out_w = 0, out_h = 0;
+                if (sb_tcache_release_on_hide(key)) {
+                    // Skip previews and cards cancelled (e.g. by hiding the panel) while still queued.
+                    pthread_mutex_lock(&tc->mu);
+                    bool wanted = is_inflight_locked(tc, key);
+                    pthread_mutex_unlock(&tc->mu);
+                    if (!wanted) return;
+                }
+                ThumbDims d = { 0 };
+                bool blob_miss = false;
                 uint64_t fsig = thumb_file_sig(kind, (const uint8_t *)spec_copy.bytes, (size_t)spec_copy.length);
-                uint8_t *rgba = decode_thumb_straight_rgba(
+                uint8_t *rgba = decode_thumb_dims_ex(
                     kind,
                     (const uint8_t *)spec_copy.bytes,
                     (size_t)spec_copy.length,
-                    pw, ph, rad_key, sc, &out_w, &out_h
+                    pw, ph, rad_key, sc, staged_blob, &d, &blob_miss
                 );
-                commit_ready_thumb(tc, key, phash, fsig, out_w, out_h, rgba);
+                commit_ready_dims_ex(tc, key, phash, fsig, d, rgba, blob_miss, blob_seq);
             }
         });
     }
@@ -723,8 +587,7 @@ uint64_t switchblade_thumbs_evict(SwitchbladeThumbCache *tc, const uint8_t *path
     if (!path || path_len == 0) {
         for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
             if (tc->slots[i].used) {
-                if (tc->host != 0) (void)blood_ui_image_release(tc->host, (uint64_t)(i + 1u));
-                tc->slots[i] = (ThumbSlot){ 0 };
+                release_thumb_slot(tc, i);
                 evicted++;
             }
         }
@@ -744,8 +607,7 @@ uint64_t switchblade_thumbs_evict(SwitchbladeThumbCache *tc, const uint8_t *path
     uint64_t phash = g2_fnv1a64_nonzero(path, (size_t)path_len);
     for (uint32_t i = 0; i < THUMB_SLOT_CAP; i++) {
         if (tc->slots[i].used && tc->slots[i].path_hash == phash) {
-            if (tc->host != 0) (void)blood_ui_image_release(tc->host, (uint64_t)(i + 1u));
-            tc->slots[i] = (ThumbSlot){ 0 };
+            release_thumb_slot(tc, i);
             evicted++;
         }
     }

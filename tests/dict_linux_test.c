@@ -156,12 +156,14 @@ static void test_dictionary(void) {
     char script[12288];
     snprintf(script, sizeof(script),
         "#!/bin/sh\n"
-        "for last; do :; done\n"
+        "want_code=0\n"
+        "for a; do [ \"$a\" = '--write-out' ] && want_code=1; last=\"$a\"; done\n"
+        "emit_code() { [ \"$want_code\" -eq 1 ] && printf '\\n%%s' \"$1\"; }\n"
         "printf '%%s\\n' \"$last\" >> '%s'\n"
         "[ -f '%s' ] && exit 6\n"
         "case \"$last\" in\n"
         "  *dictionaryapi.dev*/ephemeral)\n"
-        "    [ -f '%s' ] && exit 22\n"
+        "    if [ -f '%s' ]; then emit_code 503; exit 22; fi\n"
         "    printf '%%s' '[{\"word\":\"ephemeral\",\"phonetic\":\"/əˈfɛ.mə.ɹəl/\",\"meanings\":[{\"partOfSpeech\":\"adjective\",\"definitions\":[{\"definition\":\"Lasting for a very short time.\"}]}]}]'\n"
         "    ;;\n"
         "  *dictionaryapi.dev*/run)\n"
@@ -205,7 +207,21 @@ static void test_dictionary(void) {
         "    printf '[{\"word\":\"slowna\",\"meanings\":[{\"partOfSpeech\":\"adverb\",\"definitions\":[{\"definition\":\"Not.\"}]}]}]'\n"
         "    ;;\n"
         "  *dictionaryapi.dev*/zxqvbnm|*dictionaryapi.dev*/fronly|*dictionaryapi.dev*/January)\n"
-        "    exit 22\n"
+        "    emit_code 404; exit 22\n"
+        "    ;;\n"
+        "  *dictionaryapi.dev*/err429)\n"
+        "    emit_code 429; exit 22\n"
+        "    ;;\n"
+        "  *dictionaryapi.dev*/err500)\n"
+        "    emit_code 500; exit 22\n"
+        "    ;;\n"
+        "  *dictionaryapi.dev*/err503)\n"
+        "    emit_code 503; exit 22\n"
+        "    ;;\n"
+        "  *dictionaryapi.dev*/longtext)\n"
+        "    pad=$(head -c 379 /dev/zero | tr '\\0' x)\n"
+        "    ex='alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike supercalifragilistic trailing words'\n"
+        "    printf '[{\"word\":\"longtext\",\"meanings\":[{\"partOfSpeech\":\"noun\",\"definitions\":[{\"definition\":\"%%s\\342\\230\\203more\",\"example\":\"%%s\"},{\"definition\":\"Short def.\",\"example\":\"Short example.\"}]}]}]' \"$pad\" \"$ex\"\n"
         "    ;;\n"
         "  *datamuse.com*ml=ephemeral*)\n"
         "    printf '[{\"word\":\"fleeting\"},{\"word\":\"brief\"}]'\n"
@@ -234,7 +250,8 @@ static void test_dictionary(void) {
         "  *wiktionary.org*)\n"
         "    printf '{\"query\":{\"pages\":{\"-1\":{\"missing\":\"\"}}}}'\n"
         "    ;;\n"
-        "esac\n",
+        "esac\n"
+        "emit_code 200\n",
         log_p, offline_p, mode_p);
     write_file_mode(curl_p, script, 0755);
 
@@ -386,6 +403,28 @@ static void test_dictionary(void) {
     dict_req_and_read("deftimeout", out, sizeof(out));
     CHECK(strncmp(out, "DICT_V1\tERR\t", 12) == 0);
     CHECK(switchblade_mac_dict_lookup((const uint8_t *)"deftimeout", 10, (uint8_t *)cached, sizeof(cached)) == 0);
+
+    // #1768: HTTP 429/500/503 (curl --fail exit 22) report ERR (not MISS) and are never cached.
+    const char *http_errs[] = { "err429", "err500", "err503" };
+    for (size_t i = 0; i < 3u; i++) {
+        dict_req_and_read(http_errs[i], out, sizeof(out));
+        CHECK(strncmp(out, "DICT_V1\tERR\t", 12) == 0);
+        CHECK(switchblade_mac_dict_lookup((const uint8_t *)http_errs[i], strlen(http_errs[i]),
+                                          (uint8_t *)cached, sizeof(cached)) == 0);
+    }
+
+    // #1754: long definitions/examples truncate on UTF-8 and word boundaries with an ellipsis.
+    dict_req_and_read("longtext", out, sizeof(out));
+    CHECK(strncmp(out, "DICT_V1\tOK\t", 11) == 0);
+    char want_def[400];
+    memset(want_def, 'x', 379u);
+    memcpy(want_def + 379u, "\xE2\x80\xA6\t", 4u);
+    want_def[383] = 0;
+    CHECK(strstr(out, want_def) != NULL);
+    CHECK(strstr(out, "\xE2\x98") == NULL); // no partial or full U+2603 left before ellipsis
+    CHECK(strstr(out, "kilo lima mike\xE2\x80\xA6\t") != NULL);
+    CHECK(strstr(out, "supercali") == NULL);
+    CHECK(strstr(out, "DEF\t2\t0\t\tShort def.\tShort example.\t\n") != NULL);
 
     // #157: invalid UTF-8 and path separators are refused AND invalidate an in-flight request.
     int prev = dict_ready_count();

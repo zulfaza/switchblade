@@ -179,6 +179,33 @@ static HWND win_core_child(HWND frame) {
     return found;
 }
 
+static SRWLOCK g_frame_cache_lock = SRWLOCK_INIT;
+static WmAppFrameCache g_frame_cache;
+
+static void win_remember_app_frame(HWND hwnd, DWORD frame_pid, DWORD core_pid) {
+    if (!hwnd || frame_pid == 0u || core_pid == 0u || core_pid == frame_pid) return;
+    AcquireSRWLockExclusive(&g_frame_cache_lock);
+    wm_app_frame_cache_put(&g_frame_cache, (uint64_t)(uintptr_t)hwnd,
+                           (uint32_t)frame_pid, (uint32_t)core_pid);
+    ReleaseSRWLockExclusive(&g_frame_cache_lock);
+}
+
+static uint32_t win_recall_app_frame(HWND hwnd, DWORD frame_pid) {
+    if (!hwnd || frame_pid == 0u) return 0u;
+    AcquireSRWLockShared(&g_frame_cache_lock);
+    uint32_t core = wm_app_frame_cache_get(&g_frame_cache, (uint64_t)(uintptr_t)hwnd,
+                                           (uint32_t)frame_pid);
+    ReleaseSRWLockShared(&g_frame_cache_lock);
+    return core;
+}
+
+static void win_forget_app_frame(HWND hwnd) {
+    if (!hwnd) return;
+    AcquireSRWLockExclusive(&g_frame_cache_lock);
+    wm_app_frame_cache_remove(&g_frame_cache, (uint64_t)(uintptr_t)hwnd);
+    ReleaseSRWLockExclusive(&g_frame_cache_lock);
+}
+
 static DWORD win_effective_pid(HWND hwnd) {
     if (!hwnd) return 0u;
     DWORD pid = 0u;
@@ -191,7 +218,10 @@ static DWORD win_effective_pid(HWND hwnd) {
         if (core) {
             DWORD core_pid = 0u;
             GetWindowThreadProcessId(core, &core_pid);
-            if (core_pid != 0u) pid = core_pid;
+            if (core_pid != 0u && core_pid != pid) {
+                win_remember_app_frame(hwnd, pid, core_pid);
+                pid = core_pid;
+            }
         }
     }
     return pid;
@@ -260,6 +290,7 @@ static int win_is_candidate(HWND hwnd, DWORD self_pid, DWORD *out_pid) {
         GetWindowThreadProcessId(hwnd, &frame_pid);
         HWND core = win_core_child(hwnd);
         if (core) GetWindowThreadProcessId(core, &core_pid);
+        win_remember_app_frame(hwnd, frame_pid, core_pid);
         pid = (DWORD)wm_resolve_app_frame_pid((uint32_t)frame_pid, (uint32_t)core_pid, is_iconic);
         if (pid == 0u) return 0;
     } else {
@@ -662,14 +693,38 @@ static BOOL CALLBACK win_find_cb(HWND hwnd, LPARAM lp) {
     return FALSE;
 }
 
+// True when `hwnd` is a live ApplicationFrameWindow matching `pid` across minimize/restore
+// CoreWindow detach/reattach transitions (#1863).
+static int win_app_frame_matches_pid(HWND hwnd, DWORD pid) {
+    if (!hwnd || pid == 0u || !IsWindow(hwnd)) return 0;
+    wchar_t cls[64];
+    cls[0] = 0;
+    GetClassNameW(hwnd, cls, (int)(sizeof(cls) / sizeof(cls[0])));
+    if (_wcsicmp(cls, L"ApplicationFrameWindow") != 0) return 0;
+    DWORD frame_pid = 0u;
+    DWORD core_pid = 0u;
+    GetWindowThreadProcessId(hwnd, &frame_pid);
+    HWND core = win_core_child(hwnd);
+    if (core) GetWindowThreadProcessId(core, &core_pid);
+    if (core_pid != 0u && core_pid != frame_pid) {
+        win_remember_app_frame(hwnd, frame_pid, core_pid);
+    }
+    int is_iconic = IsIconic(hwnd) != 0;
+    uint32_t remembered = (is_iconic && (core_pid == 0u || core_pid == frame_pid))
+        ? win_recall_app_frame(hwnd, frame_pid) : 0u;
+    return wm_app_frame_matches_pid((uint32_t)pid, (uint32_t)frame_pid, (uint32_t)core_pid,
+                                    is_iconic, remembered);
+}
+
 // Resolve a Switch Window target for `op`. Close and Minimize require the exact live (wid, pid)
 // handle; only Focus may fall back to the process's first visible top-level window.
 static HWND win_find_window_for_op(DWORD pid, uint64_t wid, uint64_t op) {
     HWND hwnd = (HWND)(uintptr_t)wid;
     int alive = (hwnd && IsWindow(hwnd)) ? 1 : 0;
+    if (hwnd && !alive) win_forget_app_frame(hwnd);
     DWORD live_pid = alive ? win_effective_pid(hwnd) : 0u;
-    if (alive && live_pid != pid && win_is_app_frame_owned_by(hwnd, pid)) {
-        // The minimized Store frame was restored since the snapshot and reattached its CoreWindow.
+    if (alive && live_pid != pid && win_app_frame_matches_pid(hwnd, pid)) {
+        // The Store frame was restored or minimized since the snapshot (CoreWindow attached/detached).
         live_pid = pid;
     }
     uint64_t exact = wm_resolve_action_target(op, wid, (uint32_t)pid, alive, (uint32_t)live_pid, 0u);
@@ -756,6 +811,12 @@ static void win_action_run(WinAction *a) {
             win_publish_snapshot(a->host);
             return;
         }
+        if (target && IsWindow(target) && IsWindowVisible(target) &&
+            win_effective_pid(target) != pid && win_app_frame_matches_pid(target, pid)) {
+            // Selected Store frame was minimized after the snapshot, detaching its CoreWindow.
+            DWORD wait_pid = win_effective_pid(target);
+            if (PostMessageW(target, WM_CLOSE, 0u, 0)) win_wait_window_gone(target, wait_pid);
+        }
         WinQuitCtx q = { pid, 0 };
         EnumWindows(win_quit_cb, (LPARAM)&q);
         if (q.count > 0) win_wait_pid_gone(pid);
@@ -772,7 +833,8 @@ static void win_action_run(WinAction *a) {
     if (a->op == SWITCHBLADE_WIN_OP_FOCUS) {
         (void)win_apply_focus(hwnd);
     } else if (a->op == SWITCHBLADE_WIN_OP_CLOSE) {
-        if (PostMessageW(hwnd, WM_CLOSE, 0u, 0)) win_wait_window_gone(hwnd, pid);
+        DWORD wait_pid = win_effective_pid(hwnd);
+        if (PostMessageW(hwnd, WM_CLOSE, 0u, 0)) win_wait_window_gone(hwnd, wait_pid);
         win_publish_snapshot(a->host);
     } else if (a->op == SWITCHBLADE_WIN_OP_MINIMIZE) {
         ShowWindowAsync(hwnd, SW_MINIMIZE);

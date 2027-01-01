@@ -88,9 +88,14 @@ pub fn GifLzwScratch.ensure(mut s: GifLzwScratch) {
     if s.stack.len() < GIF_LZW_MAX_CODES { s.stack = Vec.filled(GIF_LZW_MAX_CODES, 0) }
 }
 
-/// Streaming decoder holding compressed bytes and a single composited RGBA8 canvas.
+/// Streaming decoder holding compressed bytes (or a ≤ 768 B GCT when streamed) and a single
+/// composited RGBA8 canvas.
 pub struct GifDecoder {
     pub data: Vec<u8>
+    /// Global Color Table copy (`gct_len * 3` bytes) used when `streamed` is true.
+    pub gct: Vec<u8> = []
+    /// True when frames are supplied via `gif_step_window` instead of stored in `data`.
+    pub streamed: bool = false
     pub width: u32
     pub height: u32
     pub gct_off: u64
@@ -99,7 +104,7 @@ pub struct GifDecoder {
     pub cursor: u64
     /// Straight-alpha sRGB RGBA8 (`width * height * 4` bytes).
     pub canvas: Vec<u8>
-    /// Allocated lazily only when a frame uses disposal method 3 (restore to previous).
+    /// Packed `w * h * 4` backup allocated lazily only when a frame uses disposal method 3.
     pub prev: Vec<u8> = []
     pub prev_rect: GifSubRect = GifSubRect {}
     pub prev_disposal: u8 = 0
@@ -143,28 +148,36 @@ priv fn gif_clamp_delay_cs(delay_cs: u32) -> u32 {
     }
 }
 
-/// Open a streaming GIF decoder over `data`, validating header, bounds and Global Color Table.
-pub fn GifDecoder.open(move data: Vec<u8>) -> Result<GifDecoder, GifDecodeError> {
-    let n = data.len()
-    if n > GIF_MAX_FILE_BYTES { return .Err(.TooLarge) }
+@budget(max_heap_allocs: 0)
+priv fn gif_parse_header(head: [u8]) -> Result<(u32, u32, bool, u64), GifDecodeError> {
+    let n = head.len()
     if n < 6 { return .Err(.Truncated) }
-    if !gif_has_signature(data.view_of()) { return .Err(.BadHeader) }
+    if !gif_has_signature(head) { return .Err(.BadHeader) }
     if n < 13 { return .Err(.Truncated) }
-    let w = gif_read_u16_le(data.view_of(), 6)
-    let h = gif_read_u16_le(data.view_of(), 8)
+    let w = gif_read_u16_le(head, 6)
+    let h = gif_read_u16_le(head, 8)
     if w == 0 || h == 0 { return .Err(.ZeroDim) }
     let wu = w.to_u64()
     let hu = h.to_u64()
     if wu > GIF_MAX_DIM || hu > GIF_MAX_DIM || wu * hu > GIF_MAX_PIXELS {
         return .Err(.Oversized)
     }
-    let packed = data[10]
+    let packed = head[10]
     let has_gct = (packed & 0x80) != 0
     let gct_len: u64 = if has_gct { 1 << ((packed & 0x07).to_u64() + 1) } else { 0 }
-    let gct_bytes = gct_len * 3
-    if 13 + gct_bytes > n { return .Err(.Truncated) }
-    let first_off = 13 + gct_bytes
-    let canvas: Vec<u8> = Vec.filled(wu * hu * 4, 0)
+    if 13 + gct_len * 3 > n { return .Err(.Truncated) }
+    .Ok((w, h, has_gct, gct_len))
+}
+
+/// Open a streaming GIF decoder over `data`, validating header, bounds and Global Color Table.
+pub fn GifDecoder.open(move data: Vec<u8>) -> Result<GifDecoder, GifDecodeError> {
+    if data.len() > GIF_MAX_FILE_BYTES { return .Err(.TooLarge) }
+    let hdr = gif_parse_header(data.view_of())
+    let .Ok((w, h, has_gct, gct_len)) = hdr else {
+        return .Err(if hdr is .Err(e) { e } else { .BadHeader })
+    }
+    let first_off = 13 + gct_len * 3
+    let canvas: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
     .Ok(GifDecoder {
         data,
         width: w,
@@ -175,6 +188,41 @@ pub fn GifDecoder.open(move data: Vec<u8>) -> Result<GifDecoder, GifDecodeError>
         cursor: first_off,
         canvas,
     })
+}
+
+/// Open a windowed GIF decoder from the file's initial bytes (header + GCT, at most 781 B)
+/// without retaining the full compressed file in memory.
+pub fn GifDecoder.open_stream(head: [u8], file_len: u64) -> Result<GifDecoder, GifDecodeError> {
+    if file_len > GIF_MAX_FILE_BYTES { return .Err(.TooLarge) }
+    let hdr = gif_parse_header(head)
+    let .Ok((w, h, _has_gct, gct_len)) = hdr else {
+        return .Err(if hdr is .Err(e) { e } else { .BadHeader })
+    }
+    let gct_bytes = gct_len * 3
+    let gct: Vec<u8> = Vec.with_capacity(gct_bytes)
+    for i in 0..gct_bytes { gct.push(head[13 + i]) }
+    let first_off = 13 + gct_bytes
+    let canvas: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+    .Ok(GifDecoder {
+        data: [],
+        gct,
+        streamed: true,
+        width: w,
+        height: h,
+        gct_off: 0,
+        gct_len,
+        first_frame_off: first_off,
+        cursor: first_off,
+        canvas,
+    })
+}
+
+/// Free compressed bytes, GCT copy, canvas and disposal backup capacity once the final frame is uploaded.
+pub fn GifDecoder.release_buffers(mut d: GifDecoder) {
+    d.data = []
+    d.gct = []
+    d.canvas = []
+    d.prev = []
 }
 
 /// Skip a chain of GIF data sub-blocks starting at `pos`, returning the offset past the `0x00` terminator.
@@ -250,16 +298,67 @@ priv fn gif_clear_rect(mut canvas: Vec<u8>, cw: u64, r: GifSubRect) {
     }
 }
 
+/// True when `chunk[start..]` holds a complete next step (trailer, bad block, or one full image
+/// plus enough trailing bytes for `gif_has_next_image` to decide without hitting the window end).
 @budget(max_heap_allocs: 0)
-priv fn gif_copy_rect(src: [u8], mut dst: Vec<u8>, cw: u64, r: GifSubRect) {
+priv fn gif_window_ready(chunk: [u8], start: u64) -> bool {
+    let pos = start
+    let n = chunk.len()
+    let steps: u64 = 0
+    let saw_image = false
+    while steps < GIF_MAX_BLOCKS_PER_STEP {
+        steps += 1
+        if pos >= n { return false }
+        let b = chunk[pos]
+        if b == GIF_INTRO_TRAILER { return true }
+        if b == GIF_INTRO_EXT {
+            if pos + 1 >= n { return false }
+            match gif_skip_subblocks(chunk, pos + 2) {
+                .Ok(next) => { pos = next; continue }
+                .Err(GifDecodeError.Truncated) => return false
+                .Err(_) => return true
+            }
+        }
+        if b != GIF_INTRO_IMAGE || saw_image { return true }
+        if pos + 10 > n { return false }
+        let ipacked = chunk[pos + 9]
+        let lct_len: u64 = if (ipacked & 0x80) != 0 { 1 << ((ipacked & 0x07).to_u64() + 1) } else { 0 }
+        let lct_bytes = lct_len * 3
+        pos += 10
+        if lct_bytes >= n - pos { return false } // need LCT plus min_code_size byte
+        pos += lct_bytes + 1
+        match gif_skip_subblocks(chunk, pos) {
+            .Ok(next) => { pos = next; saw_image = true }
+            .Err(GifDecodeError.Truncated) => return false
+            .Err(_) => return true
+        }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gif_save_rect(canvas: [u8], mut prev: Vec<u8>, cw: u64, r: GifSubRect) {
     if r.w == 0 || r.h == 0 { return () }
-    for y in r.top..(r.top + r.h) {
-        let row_off = (y * cw + r.left) * 4
-        let end_off = row_off + r.w * 4
-        for i in row_off..end_off { dst[i] = src[i] }
+    let row_bytes = r.w * 4
+    for dy in 0..r.h {
+        let src_off = ((r.top + dy) * cw + r.left) * 4
+        let dst_off = dy * row_bytes
+        for i in 0..row_bytes { prev[dst_off + i] = canvas[src_off + i] }
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn gif_restore_rect(prev: [u8], mut canvas: Vec<u8>, cw: u64, r: GifSubRect) {
+    if r.w == 0 || r.h == 0 { return () }
+    let row_bytes = r.w * 4
+    for dy in 0..r.h {
+        let src_off = dy * row_bytes
+        let dst_off = ((r.top + dy) * cw + r.left) * 4
+        for i in 0..row_bytes { canvas[dst_off + i] = prev[src_off + i] }
+    }
+}
+
+@derive(Copy)
 priv struct GifFrameTarget {
     cw: u64
     ch: u64
@@ -268,7 +367,6 @@ priv struct GifFrameTarget {
     iw: u64
     ih: u64
     interlaced: bool
-    ct_off: u64
     ct_len: u64
     has_trans: bool
     trans_idx: u8
@@ -283,19 +381,19 @@ priv struct GifPixelCursor {
     total: u64 = 0
 }
 
-@budget(max_heap_allocs: 0)
+@inline
 priv fn gif_interlace_step(pass: u64) -> u64 {
     if pass == 0 || pass == 1 { 8 } else if pass == 2 { 4 } else { 2 }
 }
 
-@budget(max_heap_allocs: 0)
+@inline
 priv fn gif_interlace_start(pass: u64) -> u64 {
     if pass == 1 { 4 } else if pass == 2 { 2 } else { 1 }
 }
 
-@budget(max_heap_allocs: 0)
+@inline
 priv fn gif_emit_pixel(
-    data: [u8],
+    ct: [u8],
     mut canvas: Vec<u8>,
     t: GifFrameTarget,
     mut cur: GifPixelCursor,
@@ -308,10 +406,10 @@ priv fn gif_emit_pixel(
         let dst = (cy * t.cw + cx) * 4
         let iu = idx.to_u64()
         if iu < t.ct_len {
-            let co = t.ct_off + iu * 3
-            canvas[dst] = data[co]
-            canvas[dst + 1] = data[co + 1]
-            canvas[dst + 2] = data[co + 2]
+            let co = iu * 3
+            canvas[dst] = ct[co]
+            canvas[dst + 1] = ct[co + 1]
+            canvas[dst + 2] = ct[co + 2]
         } else {
             canvas[dst] = 0
             canvas[dst + 1] = 0
@@ -340,6 +438,7 @@ priv fn gif_emit_pixel(
 @budget(max_heap_allocs: 0)
 priv fn gif_decode_lzw(
     data: [u8],
+    ct: [u8],
     start: u64,
     t: GifFrameTarget,
     mut canvas: Vec<u8>,
@@ -408,7 +507,7 @@ priv fn gif_decode_lzw(
         if prev_code == GIF_LZW_NONE {
             if code >= clear_code { return .Err(.BadLzw) }
             let lit = code.to_u8()
-            gif_emit_pixel(data, mut canvas, t, mut cur, lit)
+            gif_emit_pixel(ct, mut canvas, t, mut cur, lit)
             prev_code = code
             first_byte = lit
             continue
@@ -439,7 +538,7 @@ priv fn gif_decode_lzw(
 
         while sp > 0 {
             sp -= 1
-            gif_emit_pixel(data, mut canvas, t, mut cur, scratch.stack[sp])
+            gif_emit_pixel(ct, mut canvas, t, mut cur, scratch.stack[sp])
         }
 
         // Deferred clear: stop growing once the 12-bit table is full until a clear code arrives.
@@ -512,31 +611,51 @@ priv fn gif_parse_extension(
 /// Single-frame GIFs and completed non-looping GIFs set `d.done = true` immediately after
 /// their final frame so callers schedule zero extra wakeups.
 pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> Result<GifStepOutcome, GifDecodeError> {
-    if d.done { return .Ok(.Done) }
+    let empty: [u8] = []
+    match gif_step_window(mut d, empty, 0, mut scratch) {
+        .Ok(.Some(step)) => .Ok(step)
+        .Ok(.None) => .Err(.BadBlock)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Decode one frame from `ext_chunk` (starting at file offset `base_off`) when `d.streamed`, or
+/// from `d.data` (`base_off == 0`) otherwise. Returns `.Ok(.None)` when a streamed loop wraps
+/// `d.cursor` before `base_off` so the caller can refill from `d.first_frame_off`.
+priv fn gif_step_window(
+    mut d: GifDecoder,
+    ext_chunk: [u8],
+    base_off: u64,
+    mut scratch: GifLzwScratch,
+) -> Result<Option<GifStepOutcome>, GifDecodeError> {
+    if d.done { return .Ok(.Some(.Done)) }
     GifLzwScratch.ensure(mut scratch)
     let cw = d.width.to_u64()
     let ch = d.height.to_u64()
-    let n = d.data.len()
+    let chunk: [u8] = if d.streamed { ext_chunk } else { d.data.view_of() }
+    let n = chunk.len()
     let gce = GifGce {}
     let wrapped = false
     let steps: u64 = 0
 
     while steps < GIF_MAX_BLOCKS_PER_STEP {
         steps += 1
-        if d.cursor >= n {
+        if d.cursor < base_off { return .Ok(.None) }
+        let rel = d.cursor - base_off
+        if rel >= n {
             d.done = true
-            return if d.frames_in_pass == 0 { .Err(.Truncated) } else { .Ok(.Done) }
+            return if d.frames_in_pass == 0 { .Err(.Truncated) } else { .Ok(.Some(.Done)) }
         }
-        let intro = d.data[d.cursor]
+        let intro = chunk[rel]
         if intro == GIF_INTRO_EXT {
             let lm = d.loop_mode
-            let res = gif_parse_extension(d.data.view_of(), d.cursor + 1, mut gce, mut lm, d.loops_done == 0)
-            let .Ok(next_pos) = res else {
+            let res = gif_parse_extension(chunk, rel + 1, mut gce, mut lm, d.loops_done == 0)
+            let .Ok(next_rel) = res else {
                 d.done = true
                 return .Err(if res is .Err(e) { e } else { .BadBlock })
             }
             d.loop_mode = lm
-            d.cursor = next_pos
+            d.cursor = base_off + next_rel
             continue
         }
         if intro == GIF_INTRO_TRAILER {
@@ -546,7 +665,7 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
             }
             if d.frames_in_pass == 1 || wrapped {
                 d.done = true
-                return .Ok(.Done)
+                return .Ok(.Some(.Done))
             }
             let can_wrap = match d.loop_mode {
                 GifLoop.Once => false
@@ -555,7 +674,7 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
             }
             if !can_wrap {
                 d.done = true
-                return .Ok(.Done)
+                return .Ok(.Some(.Done))
             }
             d.loops_done = if d.loops_done < 0xffff_ffff { d.loops_done + 1 } else { 1 }
             d.cursor = d.first_frame_off
@@ -566,6 +685,7 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
             for i in 0..d.canvas.len() { d.canvas[i] = 0 }
             gce = GifGce {}
             wrapped = true
+            if d.cursor < base_off { return .Ok(.None) }
             continue
         }
         if intro != GIF_INTRO_IMAGE {
@@ -573,16 +693,16 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
             return .Err(.BadBlock)
         }
 
-        let pos = d.cursor + 1
+        let pos = rel + 1
         if pos + 9 > n {
             d.done = true
             return .Err(.Truncated)
         }
-        let left = gif_read_u16_le(d.data.view_of(), pos).to_u64()
-        let top = gif_read_u16_le(d.data.view_of(), pos + 2).to_u64()
-        let iw = gif_read_u16_le(d.data.view_of(), pos + 4).to_u64()
-        let ih = gif_read_u16_le(d.data.view_of(), pos + 6).to_u64()
-        let ipacked = d.data[pos + 8]
+        let left = gif_read_u16_le(chunk, pos).to_u64()
+        let top = gif_read_u16_le(chunk, pos + 2).to_u64()
+        let iw = gif_read_u16_le(chunk, pos + 4).to_u64()
+        let ih = gif_read_u16_le(chunk, pos + 6).to_u64()
+        let ipacked = chunk[pos + 8]
         pos += 9
         if iw > GIF_MAX_DIM || ih > GIF_MAX_DIM || iw * ih > GIF_MAX_PIXELS {
             d.done = true
@@ -590,7 +710,7 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
         }
         let has_lct = (ipacked & 0x80) != 0
         let interlaced = (ipacked & 0x40) != 0
-        let ct_off = d.gct_off
+        let lct_off: u64 = 0
         let ct_len = d.gct_len
         if has_lct {
             let lct_len: u64 = 1 << ((ipacked & 0x07).to_u64() + 1)
@@ -599,7 +719,7 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
                 d.done = true
                 return .Err(.Truncated)
             }
-            ct_off = pos
+            lct_off = pos
             ct_len = lct_len
             pos += lct_bytes
         }
@@ -607,7 +727,7 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
             d.done = true
             return .Err(.Truncated)
         }
-        let min_cs = d.data[pos]
+        let min_cs = chunk[pos]
         if min_cs < 2 || min_cs > 8 {
             d.done = true
             return .Err(.BadLzw)
@@ -617,31 +737,39 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
         if d.has_prev_frame {
             if d.prev_disposal == 2 {
                 gif_clear_rect(mut d.canvas, cw, d.prev_rect)
-            } else if d.prev_disposal == 3 && d.prev.len() == d.canvas.len() {
-                gif_copy_rect(d.prev.view_of(), mut d.canvas, cw, d.prev_rect)
+            } else if d.prev_disposal == 3 && d.prev.len() >= d.prev_rect.w * d.prev_rect.h * 4 {
+                gif_restore_rect(d.prev.view_of(), mut d.canvas, cw, d.prev_rect)
             }
         }
         let clipped = gif_clip_rect(left, top, iw, ih, cw, ch)
         if gce.disposal == 3 && clipped.w > 0 && clipped.h > 0 {
-            if d.prev.len() != d.canvas.len() {
-                d.prev = Vec.filled(d.canvas.len(), 0)
+            let need = clipped.w * clipped.h * 4
+            if d.prev.len() < need {
+                d.prev = Vec.filled(need, 0)
             }
-            gif_copy_rect(d.canvas.view_of(), mut d.prev, cw, clipped)
+            gif_save_rect(d.canvas.view_of(), mut d.prev, cw, clipped)
         }
 
+        let ct: [u8] = if has_lct {
+            chunk[lct_off..(lct_off + ct_len * 3)]
+        } else if d.streamed {
+            d.gct.view_of()
+        } else {
+            chunk[d.gct_off..(d.gct_off + d.gct_len * 3)]
+        }
         let target = GifFrameTarget {
             cw, ch, left, top, iw, ih, interlaced,
-            ct_off, ct_len,
+            ct_len,
             has_trans: gce.has_trans,
             trans_idx: gce.trans_idx,
         }
-        let dec = gif_decode_lzw(d.data.view_of(), pos, target, mut d.canvas, mut scratch)
+        let dec = gif_decode_lzw(chunk, ct, pos, target, mut d.canvas, mut scratch)
         let .Ok(after) = dec else {
             d.done = true
             return .Err(if dec is .Err(e) { e } else { .BadLzw })
         }
 
-        d.cursor = after
+        d.cursor = base_off + after
         d.prev_rect = clipped
         d.prev_disposal = gce.disposal
         d.has_prev_frame = true
@@ -649,7 +777,7 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
         d.frames_in_pass += 1
         d.delay_ms = gce.delay_ms
 
-        if !gif_has_next_image(d.data.view_of(), d.cursor) {
+        if !gif_has_next_image(chunk, after) {
             let will_loop = d.frames_in_pass > 1 && match d.loop_mode {
                 GifLoop.Once => false
                 GifLoop.Count { repeats } => d.loops_done < repeats.to_u32()
@@ -657,7 +785,7 @@ pub fn GifDecoder.next_frame(mut d: GifDecoder, mut scratch: GifLzwScratch) -> R
             }
             if !will_loop { d.done = true }
         }
-        return .Ok(.Frame { index: d.frame_index, delay_ms: d.delay_ms })
+        return .Ok(.Some(.Frame { index: d.frame_index, delay_ms: d.delay_ms }))
     }
 
     d.done = true

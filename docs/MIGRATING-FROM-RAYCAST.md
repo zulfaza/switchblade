@@ -444,13 +444,15 @@ row you do not mean to change.
 | `snip:;sig` | A snippet by lowercased keyword |
 | `script:deploy.sh` | A Script Command by lowercased file name |
 | `ext:<pack-slug>/<command-name>` | A command from an extension pack |
-| `ql:<keyword>` | A quicklink by lowercased keyword — aliases only |
+| `ql:<keyword>` | A quicklink by lowercased keyword |
 | `pane:<slug>`, `file:/absolute/path` | Pins; aliases only in part (below) — no hotkeys |
 
 **Alias rows** — `A<TAB><alias><TAB><key>`:
 
-- The alias is trimmed and lowercased, must be 1..16 **bytes**, and is unique one-to-one across
-  both aliases and keys. Anything longer is silently dropped.
+- Each alias is trimmed and lowercased and must be 1..16 **bytes**; anything longer is silently
+  dropped. An item can have multiple aliases (one `A` row per alias, or comma-separated in the
+  alias popover), and each alias belongs to one item (if a later row assigns an existing alias to
+  another key, that key takes it over).
 - Aliases work for `app:`, `cmd:`, `snip:`, `script:`, `ext:` and `ql:` keys, the rows
   **Set Alias** offers.
 - A `pane:` alias works only by hand in this file and only when it is at least two characters.
@@ -472,7 +474,7 @@ A	sig	snip:;sig
   `Space` or the key's label below, with `✦` in place of `⌃⌥⌘` (the app rewrites `⌃⌥⌘` to `✦`).
   Raycast's Hyper Key (⌃⌥⌘⇧) chords become `mods` `15`, label `✦⇧K`; turn on Settings › Hotkeys ›
   **Hyperkey** with Shift to keep pressing them with one key.
-- Hotkeys target `app:`, `cmd:`, `snip:`, `script:` and `ext:` only. Not quicklinks, panes or files.
+- Hotkeys target `app:`, `cmd:`, `ql:`, `snip:`, `script:` and `ext:` only. Not panes or files.
   A hotkey on a command of a pack switched off in Settings › Extensions stays unregistered.
 - macOS: up to 64 custom chords. On Linux, the built-in Summon Hotkey uses X11 or a Wayland
   `GlobalShortcuts` portal that assigns keys (`Alt+Space` by default); on Hyprland (whose portal
@@ -496,7 +498,7 @@ A	sig	snip:;sig
   fails from `switchblade run` and waits in Root for `↵`. Add `--confirm` to run it at once.
 - `switchblade run` resolves **exact** keys only for `cmd:` and `ext:`. Any other prefixed key is
   handed to the normal search as plain text, so the row you meant is not guaranteed to win and a
-  fallback command (Google, then GitHub, unless you changed them) can open instead:
+  fallback command (Search Files, Define, Google, then GitHub, unless you changed them) can open instead:
   `switchblade run "script:flush-dns.sh"` tends to search the web for that literal string
   rather than run the script. Bind the title or alias instead —
   `switchblade run "Flush DNS"`. The same applies to `snip:;sig` (use `;sig`) and

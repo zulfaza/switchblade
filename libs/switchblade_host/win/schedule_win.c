@@ -37,6 +37,8 @@
 #include <time.h>
 #include <wchar.h>
 
+#include "schedule_win_core.h"
+
 // Menu wake codes from libs/switchblade_host/mac/switchblade_abi.h (the Windows C build does
 // not include that header; net_win.c redeclares the same subset).
 #define SB_EV_MENU 9u
@@ -55,8 +57,6 @@
 #define OL_FOLDER_CALENDAR 9
 #define OL_APPOINTMENT_ITEM 1
 #define OL_APPOINTMENT_CLASS 26
-#define OL_MEETING_CANCELED 5
-#define OL_MEETING_RECEIVED_AND_CANCELED 7
 #define OL_RECUR_DAILY 0
 #define OL_RECUR_WEEKLY 1
 #define OL_RECUR_MONTHLY 2
@@ -779,11 +779,13 @@ static char *sched_fetch_outlook(uint64_t days, bool allow_launch, size_t *out_l
         bool keep = sched_get_long(item, L"Class", &cls) && cls == OL_APPOINTMENT_CLASS;
         if (keep) {
             long meeting_status = 0;
-            if (sched_get_long(item, L"MeetingStatus", &meeting_status) &&
-                (meeting_status == OL_MEETING_CANCELED ||
-                 meeting_status == OL_MEETING_RECEIVED_AND_CANCELED)) {
-                keep = false;
+            long response_status = 0;
+            bool has_ms = sched_get_long(item, L"MeetingStatus", &meeting_status);
+            bool has_rs = false;
+            if (sched_win_keep_status(has_ms, meeting_status, false, 0)) {
+                has_rs = sched_get_long(item, L"ResponseStatus", &response_status);
             }
+            keep = sched_win_keep_status(has_ms, meeting_status, has_rs, response_status);
         }
         double start_date = 0.0;
         double end_date = 0.0;
@@ -803,17 +805,10 @@ static char *sched_fetch_outlook(uint64_t days, bool allow_launch, size_t *out_l
         if (keep) {
             start_s = sched_local_epoch(&start_st, &start_tz);
             end_s = sched_local_epoch(&end_st, &end_tz);
-            keep = start_s >= 0 && end_s >= start_s;
-        }
-        if (keep) {
-            (void)sched_get_bool(item, L"AllDayEvent", &all_day);
-            if (!all_day && end_s <= start_s) {
-                keep = false;
-            } else if (all_day && end_s <= start_s) {
-                // A malformed all-day item still gets its one-day exclusive span.
-                end_s = start_s + 86400ll;
-                end_tz = start_tz;
+            if (start_s >= 0 && end_s >= start_s) {
+                (void)sched_get_bool(item, L"AllDayEvent", &all_day);
             }
+            keep = sched_win_normalize_span(start_s, &end_s, start_tz, &end_tz, all_day);
         }
         if (!keep || end_s < now - 86400ll ||
             (all_day && today_start_s >= 0 && end_s <= today_start_s)) {

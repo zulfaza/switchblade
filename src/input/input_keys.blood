@@ -90,6 +90,7 @@ priv fn app_handle_tab(mut st: LauncherState, mut vs: LauncherViewState, host: H
         let to_disk = !storage_is_disk_path(st.storage.page.path)
         app_storage_switch_root(mut st, mut vs, host, to_disk, now_epoch_s())
     } else if st.mode is ViewMode.Clipboard {
+        let _ = app_clear_system_confirm(mut st)
         st.input.clip_filter = if shift { clip_filter_prev(st.input.clip_filter) } else { clip_filter_next(st.input.clip_filter) }
         app_refresh_results(mut st, mut vs, host)
     } else if st.mode is ViewMode.Emoji {
@@ -123,8 +124,12 @@ priv fn app_activate_root_row(mut st: LauncherState, mut vs: LauncherViewState, 
     let lv = root_viewport(st)
     let vr = root_viewport_row(st, row_i)
     if vr < lv.count { st.scroll_y = lv.reveal(st.scroll_y, vr) }
-    let act = primary_action_for_row(st.rows[row_i], cmd_mod)
-    app_exec_root_action(mut st, mut vs, host, row_i, act, now_ns)
+    let act = primary_action_for_row_for(st.rows[row_i], cmd_mod, st.overrides.clip_enter_action)
+    if st.rows[row_i].kind is DisplayRowKind.Clipboard && act is RowActionKind.CopyResult {
+        app_copy_root_clip_and_hide(mut st, host, row_i, now_ns)
+    } else {
+        app_exec_root_action(mut st, mut vs, host, row_i, act, now_ns)
+    }
 }
 
 priv fn app_refresh_processes(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
@@ -262,6 +267,17 @@ priv fn root_selected_win_size(st: LauncherState) -> Option<u64> {
     if root_selected_kind(st) is .Some(DisplayRowKind.Command) && win_size_is_cmd_slug(st.rows[st.selected].uri_key) { .Some(st.selected) } else { .None }
 }
 
+/// True when the active plugin view (or its open Actions menu) binds `(key, m)` to an action,
+/// so global `⌘⇧` view-switch chords yield to the shortcut shown for that action.
+priv fn plugin_claims_global_chord(st: LauncherState, key: u32, m: KeyMods) -> bool {
+    if !(st.mode is ViewMode.Plugin) || (st.live.plugin.pending_confirm is .Some) { return false }
+    if st.overlay.actions.open {
+        let label = actions_shortcut_label(key, m)
+        return label.len() > 0 && (actions_find_shortcut(st.overlay.actions, label) is .Some)
+    }
+    plugin_shortcut_action(st.live.plugin, st.selected, key, m) is .Some
+}
+
 priv fn app_try_global_chord(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if !m.cmd || m.alt || m.ctrl { return false }
     if !m.shift && key == 'q' {
@@ -274,8 +290,10 @@ priv fn app_try_global_chord(mut st: LauncherState, mut vs: LauncherViewState, h
         if target is ViewMode.Clipboard && !st.overlay.dev_inspect.open && root_selected_kind(st) is .Some(DisplayRowKind.Entry) {
             return false
         }
+        if m.shift && plugin_claims_global_chord(st, key, m) { return false }
         app_toggle_mode(mut st, mut vs, host, target)
     } else if m.shift && key == 'p' {
+        if plugin_claims_global_chord(st, key, m) { return false }
         if st.rt.dev_mode || st.rt.pin_dev {
             st.rt.pin_dev = !st.rt.pin_dev
             app_set_toast(mut st, if st.rt.pin_dev { "Dev panel pinned" } else { "Dev panel unpinned" }, now_ns)
@@ -326,6 +344,8 @@ priv fn app_try_cmd_chord(mut st: LauncherState, mut vs: LauncherViewState, host
         app_chat_picker_open(mut st)
     } else if !m.shift && key == 'n' && st.mode is ViewMode.Chat {
         app_chat_new_thread(mut st, host, now_ns)
+    } else if m.shift && key == 'r' && st.mode is ViewMode.Chat && chat_sel_non_empty(st.chat.sel) {
+        app_chat_quote_selection(mut st, host)
     } else if m.only_cmd() && st.mode is ViewMode.Root && (key == ']' || key == '[' || ((key == KEY_RIGHT || key == KEY_LEFT) && st.query.len() == 0)) {
         let next_g = GlassSlots.step(st.panel.glass_slots, st.panel.glass, key == ']' || key == KEY_RIGHT)
         app_apply_glass_preset(mut st, host, next_g)
@@ -335,10 +355,10 @@ priv fn app_try_cmd_chord(mut st: LauncherState, mut vs: LauncherViewState, host
         app_settings_jump_tab(mut st, mut vs, host, (key - '0').to_u64())
     } else if m.only_cmd() && key >= '1' && key <= '9' && st.mode is ViewMode.Root && !root_has_staged_create_event(st) {
         if st.panel.knobs_open {
-            let pid = (key - '0').to_u64()
-            match GlassSlots.select(st.panel.glass_slots, pid) {
-                .Some(g) => app_apply_glass_preset(mut st, host, g)
-                .None => app_set_toast(mut st, "Slot ${pid - 3} is empty", now_ns)
+            let idx = (key - '1').to_u64()
+            let chips = GlassSlots.chips(st.panel.glass_slots)
+            if idx < chips.len() && GlassSlots.select(st.panel.glass_slots, chips[idx].id) is .Some(g) {
+                app_apply_glass_preset(mut st, host, g)
             }
         } else if st.overlay.dev_inspect.open {
             let target = (key - '1').to_u64()
@@ -418,6 +438,9 @@ priv fn app_handle_escape(mut st: LauncherState, mut vs: LauncherViewState, host
     } else if st.mode is ViewMode.Chat && ChatState.is_live(st.chat) {
         app_chat_stop(mut st, host, now_ns)
         app_set_toast(mut st, "Stopped", now_ns)
+    } else if st.mode is ViewMode.Chat && chat_sel_non_empty(st.chat.sel) {
+        let _ = chat_sel_clear(mut st.chat)
+        st.dirty = true
     } else if st.mode is ViewMode.Root && st.overlay.dev_inspect.open {
         DevInspectState.close(mut st.overlay.dev_inspect)
         vs.hover_row = .None
@@ -472,11 +495,11 @@ priv fn app_handle_backspace(mut st: LauncherState, mut vs: LauncherViewState, h
             ViewMode.Notes => app_exec_notes_view_action(mut st, mut vs, host, RowActionKind.MoveToTrash, now_ns)
             _ => app_exec_proc_action(mut st, mut vs, host, RowActionKind.KillForce, now_ns)
         }
-    } else if !is_repeat && st.mode is ViewMode.Plugin && !plugin_is_form(st.live.plugin) && st.query.len() == 0 && (m.cmd || m.alt || m.ctrl) && app_plugin_try_shortcut(mut st, host, KEY_BACKSPACE, m, now_ns) {
+    } else if st.mode is ViewMode.Plugin && !plugin_is_form(st.live.plugin) && (!plugin_has_search(st.live.plugin) || (st.query.len() == 0 && (m.cmd || m.alt || m.ctrl))) && app_plugin_try_shortcut(mut st, host, KEY_BACKSPACE, m, is_repeat, now_ns) {
         ()
     } else if st.mode is ViewMode.Plugin && plugin_is_form(st.live.plugin) {
         app_plugin_form_backspace(mut st, host, m, now_ns)
-    } else if st.mode is ViewMode.Chat && st.query.len() == 0 && is_repeat {
+    } else if st.query.len() == 0 && is_repeat {
         ()
     } else if st.mode is ViewMode.Chat && st.query.len() == 0 && st.chat.attachments.len() > 0 {
         let _ = ChatState.pop_attachment(mut st.chat)
@@ -491,7 +514,7 @@ priv fn app_handle_backspace(mut st: LauncherState, mut vs: LauncherViewState, h
         ()
     } else if st.query.len() == 0 && app_try_empty_backspace_back(mut st, mut vs, host, m) {
         ()
-    } else if st.query.len() > 0 {
+    } else if st.query.len() > 0 && (!(st.mode is ViewMode.Plugin) || plugin_has_search(st.live.plugin)) {
         let edit = if ti_has_sel(st.query, st.input.query_cursor, st.input.query_anchor) {
             ti_replace_sel(st.query, st.input.query_cursor, st.input.query_anchor, "")
         } else if m.cmd && !win {
@@ -521,6 +544,7 @@ priv fn app_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: H
 /// What a key does in the current view, apart from confirming a prompt. Footer clicks use it too.
 priv fn app_run_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     vs.text_click = .None
+    vs.chat_click = .None
     let m = app_windows_key_mods(st, KeyMods.from_bits(mods))
     let is_repeat = (mods & MOD_REPEAT) != 0
     // On Windows MOD_CTRL is the physical Windows key; never fire macOS/Emacs ctrl bindings for it.
@@ -532,7 +556,7 @@ priv fn app_run_key(mut st: LauncherState, mut vs: LauncherViewState, host: Host
         return ()
     }
     if app_alias_editor_key(mut st, mut vs, host, key, m, now_ns) { return () }
-    if !st.overlay.actions.open && (app_template_form_key(mut st, mut vs, host, key, m, now_ns) || app_script_output_key(mut st, host, key, m, now_ns) || app_whats_new_key(mut st, host, key, m, now_ns) || app_emoji_combo_editor_key(mut st, host, key, m, now_ns) || app_snip_editor_key(mut st, host, key, m, now_ns) || app_win_layout_editor_key(mut st, key, m, now_ns)) {
+    if !st.overlay.actions.open && (app_template_form_key(mut st, mut vs, host, key, m, now_ns) || app_script_output_key(mut st, host, key, m, now_ns) || app_whats_new_key(mut st, host, key, m, now_ns) || app_emoji_combo_editor_key(mut st, host, key, m, now_ns) || app_snip_editor_key(mut st, host, key, m, now_ns) || app_win_layout_editor_key(mut st, host, key, m, now_ns)) {
         return ()
     }
     if st.mode is ViewMode.Storage && !st.overlay.actions.open {
@@ -606,6 +630,7 @@ priv fn app_run_key(mut st: LauncherState, mut vs: LauncherViewState, host: Host
 
 priv fn app_handle_text(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ch: i32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     vs.text_click = .None
+    vs.chat_click = .None
     if st.mode is ViewMode.Storage && st.storage.cleanup.reviewing { return }
     if ch >= ' ' {
         let _ = app_pin_drag_key(mut st, mut vs, ch.to_u32(), now_ns)

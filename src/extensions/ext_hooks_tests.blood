@@ -435,3 +435,57 @@ test "widget-only and hook-only plugins load on every platform while AppleScript
         }
     }
 }
+
+test "config set extensions.disabled prunes live hook sessions and exits a disabled plugin view (#1737)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, ExtHookWasm, std.sys.Clock.Fixed } {
+            let tmp = "${std.sys.temp_dir()}/sb-eht-cfg-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.visible = false
+            let store_grant = plugin.Grants { store: true }
+            let hooks = ExtHooks { on_show: true, on_hide: true }
+            st.catalog.exts = ExtRegistry.new()
+            st.catalog.exts.packs = [
+                eht_pack("alpha", "/wasm/counter.wasm", hooks, store_grant),
+                eht_pack("beta", "/wasm/counter.wasm", hooks, store_grant),
+            ]
+
+            app_summon(mut st, mut vs, host, 1_000_000)
+            assert st.visible && st.live.plugin_root.hook_plugins.len() == 2
+
+            // Disabling alpha closes alpha's hook session and leaves beta running.
+            let r1 = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:alpha\"]"), 2_000_000)
+            assert ctl_response_is_ok(r1)
+            assert st.live.plugin_root.hook_plugins.len() == 1
+            assert st.live.plugin_root.hook_plugins[0].slug == "beta"
+
+            // An active plugin view stays open when another pack is disabled, and closes when its command is disabled.
+            let wasm = ptt_repeating_wasm()
+            let meta = PluginLaunchMeta { slug: "beta", title: "Beta", version: "0.1.0", command: "run", wasm_path: "/wasm/counter.wasm", grants: store_grant }
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, wasm.view_of(), 3_000_000)
+            assert st.mode is ViewMode.Plugin && st.live.plugin.inst is .Some && st.live.plugin.next_timer_ms is .Some
+
+            let r2 = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:alpha\",\"ext:gamma\"]"), 4_000_000)
+            assert ctl_response_is_ok(r2)
+            assert st.mode is ViewMode.Plugin && st.live.plugin.inst is .Some
+
+            let r3 = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:alpha\",\"ext:beta/run\"]"), 5_000_000)
+            assert ctl_response_is_ok(r3)
+            assert st.mode is ViewMode.Root && st.live.plugin.inst is .None && st.live.plugin.next_timer_ms is .None && st.live.plugin.slug == ""
+            // beta's pack is still enabled so its pack-level hook remains alive until the pack itself is disabled.
+            assert st.live.plugin_root.hook_plugins.len() == 1
+
+            let r4 = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:alpha\",\"ext:beta\"]"), 6_000_000)
+            assert ctl_response_is_ok(r4)
+            assert st.live.plugin_root.hook_plugins.is_empty()
+        }
+    }
+}

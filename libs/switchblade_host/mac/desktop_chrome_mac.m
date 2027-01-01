@@ -1,12 +1,14 @@
 // Panel chrome: window drag, Liquid Glass knobs bridge, NSStatusItem menu bar, live Dock icon & TCC/Spotlight prefs
 // (libs/switchblade_host/mac/desktop_chrome_mac.m).
 #include "desktop_internal.h"
+#include "panel_placement.h"
+#include "drag_snap_mac.h"
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <math.h>
-#include "../../ui/switchblade_mark.h"
+#include "status_item_mac.h"
 #include <spawn.h>
 #include <string.h>
 #include <sys/wait.h>
@@ -87,11 +89,16 @@ uint64_t switchblade_mac_start_drag(uint64_t host) {
         if (!win || !cur) return 0;
         if (cur.type == NSEventTypeLeftMouseDown || cur.type == NSEventTypeLeftMouseDragged) {
             desktop_begin_panel_drag();
-            [win performWindowDragWithEvent:cur];
-            return 1uLL;
+            bool dragged = sb_drag_snap_run(d, win, cur);
+            desktop_end_panel_drag();
+            return dragged ? 1uLL : 0uLL;
         }
     }
     return 0uLL;
+}
+
+void desktop_drag_snap_cancel(void) {
+    sb_drag_snap_cancel();
 }
 
 uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
@@ -101,6 +108,7 @@ uint64_t switchblade_mac_reset_panel_position(uint64_t host) {
         SwitchbladeDesktop *cur = desktop_for(host);
         if (!cur) return;
         if (cur->headless) return;
+        sb_drag_snap_cancel();
         @autoreleasepool {
             desktop_forget_panel();
             NSWindow *win = desktop_window(cur);
@@ -152,6 +160,34 @@ uint64_t switchblade_mac_read_glass_knobs(uint64_t host, SwitchbladeGlassKnobs *
     return 1uLL;
 }
 
+uint64_t switchblade_mac_set_glass_presets(uint64_t host, const uint8_t *tsv, uint64_t tsv_len) {
+    if (tsv_len > 0 && !tsv) return 0;
+    if (tsv_len > 65536uLL) return 0;
+    NSData *copy = tsv_len > 0 ? [NSData dataWithBytes:tsv length:(NSUInteger)tsv_len] : [NSData data];
+    void (^apply)(void) = ^{
+        SwitchbladeDesktop *d = desktop_for(host);
+        if (!d) return;
+        uint8_t *buf = copy.length > 0 ? (uint8_t *)malloc(copy.length) : NULL;
+        if (copy.length > 0 && !buf) return;
+        if (buf) memcpy(buf, copy.bytes, copy.length);
+        free(d->knobs_presets_tsv);
+        d->knobs_presets_tsv = buf;
+        d->knobs_presets_len = copy.length;
+        if (!d->headless && d->knobs_ctrl) {
+            @autoreleasepool { gui2_knobs_sync_presets(d->knobs_ctrl, buf, copy.length); }
+        }
+    };
+    if ([NSThread isMainThread]) { if (!desktop_for(host)) return 0; apply(); }
+    else { dispatch_async(dispatch_get_main_queue(), apply); }
+    return 1uLL;
+}
+
+uint64_t switchblade_mac_read_glass_preset_name(uint64_t host, uint8_t *buf, uint64_t cap) {
+    SwitchbladeDesktop *d = desktop_for(host);
+    if (!d || !d->knobs_ctrl || !buf || cap == 0) return 0;
+    return gui2_knobs_take_pending_name(d->knobs_ctrl, buf, cap);
+}
+
 uint64_t switchblade_mac_toggle_knobs(uint64_t host, uint64_t mode) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d) return 0;
@@ -161,6 +197,7 @@ uint64_t switchblade_mac_toggle_knobs(uint64_t host, uint64_t mode) {
     @autoreleasepool {
         if (next && !d->knobs_ctrl) {
             d->knobs_ctrl = gui2_knobs_create(on_knobs_event, d);
+            gui2_knobs_sync_presets(d->knobs_ctrl, d->knobs_presets_tsv, d->knobs_presets_len);
             gui2_knobs_sync(d->knobs_ctrl, &d->knobs);
         }
         if (d->knobs_ctrl) {
@@ -170,26 +207,14 @@ uint64_t switchblade_mac_toggle_knobs(uint64_t host, uint64_t mode) {
     return next ? 1uLL : 0uLL;
 }
 
-static NSImage *switchblade_status_bar_image(void) {
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(20.0, 20.0) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
-        CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
-        if (!ctx) return NO;
-        CGContextSaveGState(ctx);
-        CGContextTranslateCTM(ctx, dstRect.origin.x, dstRect.origin.y);
-        CGContextSetFillColorWithColor(ctx, NSColor.blackColor.CGColor);
-        switchblade_mark(ctx, dstRect.size.width, dstRect.size.height);
-        CGContextRestoreGState(ctx);
-        return YES;
-    }];
-    img.template = YES;
-    return img;
-}
-
 @interface SwitchbladeStatusItemTarget : NSObject
 @property (nonatomic, assign) SwitchbladeDesktop *desktop;
 - (void)onStatusItemClick:(id)sender;
 - (void)onJoinNextMeeting:(id)sender;
+- (void)onDismissMeeting:(id)sender;
+- (void)onTurnOffKeepAwake:(id)sender;
 - (void)onOpenSwitchblade:(id)sender;
+- (void)onOpenSchedule:(id)sender;
 - (void)onOpenSettings:(id)sender;
 - (void)onHideMenuBarIcon:(id)sender;
 - (void)onQuitSwitchblade:(id)sender;
@@ -211,34 +236,17 @@ static NSImage *switchblade_status_bar_image(void) {
         return;
     }
     if (!d->status_item || !d->status_item.button) return;
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Switchblade"];
-
-    if (d->status_meeting[0] != '\0') {
-        NSMenuItem *meetingItem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:d->status_meeting] action:@selector(onJoinNextMeeting:) keyEquivalent:@""];
-        meetingItem.target = self;
-        [menu addItem:meetingItem];
-        [menu addItem:[NSMenuItem separatorItem]];
-    }
-
-    NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Open Switchblade" action:@selector(onOpenSwitchblade:) keyEquivalent:@""];
-    openItem.target = self;
-    [menu addItem:openItem];
-
-    NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings" action:@selector(onOpenSettings:) keyEquivalent:@","];
-    settingsItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
-    settingsItem.target = self;
-    [menu addItem:settingsItem];
-
-    NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"Hide Menu Bar Icon" action:@selector(onHideMenuBarIcon:) keyEquivalent:@""];
-    hideItem.target = self;
-    [menu addItem:hideItem];
-
-    [menu addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Switchblade" action:@selector(onQuitSwitchblade:) keyEquivalent:@"q"];
-    quitItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
-    quitItem.target = self;
-    [menu addItem:quitItem];
+    SwitchbladeStatusMenuActions actions = {
+        .join_meeting = @selector(onJoinNextMeeting:),
+        .dismiss_meeting = @selector(onDismissMeeting:),
+        .turn_off_keep_awake = @selector(onTurnOffKeepAwake:),
+        .open_app = @selector(onOpenSwitchblade:),
+        .open_schedule = @selector(onOpenSchedule:),
+        .open_settings = @selector(onOpenSettings:),
+        .hide_icon = @selector(onHideMenuBarIcon:),
+        .quit_app = @selector(onQuitSwitchblade:),
+    };
+    NSMenu *menu = switchblade_build_status_bar_menu(self, d->status_meeting, desktop_keep_awake_status(), actions);
 
     d->status_item.menu = menu;
     [d->status_item.button performClick:nil];
@@ -249,6 +257,26 @@ static NSImage *switchblade_status_bar_image(void) {
     (void)sender;
     SwitchbladeDesktop *d = self.desktop;
     if (d && desktop_current() == d) desktop_post_menu(d, SWITCHBLADE_MENU_STATUS_JOIN_MEETING, 0);
+}
+
+- (void)onDismissMeeting:(id)sender {
+    (void)sender;
+    SwitchbladeDesktop *d = self.desktop;
+    if (d && desktop_current() == d && !d->headless) desktop_post_menu(d, SWITCHBLADE_MENU_STATUS_DISMISS_MEETING, 0);
+}
+
+- (void)onOpenSchedule:(id)sender {
+    (void)sender;
+    SwitchbladeDesktop *d = self.desktop;
+    if (d && desktop_current() == d && !d->headless) desktop_post_menu(d, SWITCHBLADE_MENU_STATUS_OPEN_SCHEDULE, 0);
+}
+
+- (void)onTurnOffKeepAwake:(id)sender {
+    (void)sender;
+    SwitchbladeDesktop *d = self.desktop;
+    if (!d || desktop_current() != d || d->headless) return;
+    (void)desktop_keep_awake_disable();
+    desktop_post_menu(d, SWITCHBLADE_MENU_STATUS_KEEP_AWAKE_OFF, 0);
 }
 
 - (void)onOpenSwitchblade:(id)sender {
@@ -277,6 +305,20 @@ static NSImage *switchblade_status_bar_image(void) {
     }
 }
 @end
+
+DESKTOP_INTERNAL void desktop_sync_keep_awake_status(bool active) {
+    if ([NSThread isMainThread]) {
+        SwitchbladeDesktop *d = desktop_current();
+        if (!d || d->headless || !d->status_item || !d->status_item.button) return;
+        @autoreleasepool {
+            switchblade_apply_status_bar_icon(d->status_item.button, active);
+        }
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        desktop_sync_keep_awake_status(desktop_keep_awake_status());
+    });
+}
 
 static void apply_status_item_title(SwitchbladeDesktop *d) {
     if (!d || !d->status_item || !d->status_item.button) return;
@@ -327,12 +369,9 @@ uint64_t switchblade_mac_set_menu_bar_visible(uint64_t host, uint64_t visible) {
             }
             NSStatusBarButton *btn = item.button;
             if (btn) {
-                NSImage *img = switchblade_status_bar_image();
-                img.accessibilityDescription = @"Switchblade";
-                btn.image = img;
+                switchblade_apply_status_bar_icon(btn, desktop_keep_awake_status());
                 btn.imagePosition = NSImageOnly;
                 btn.imageScaling = NSImageScaleProportionallyDown;
-                btn.toolTip = @"Switchblade";
                 btn.target = target;
                 btn.action = @selector(onStatusItemClick:);
                 [btn sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
@@ -676,24 +715,6 @@ uint64_t switchblade_mac_open_keyboard_shortcuts(void) {
     }
 }
 
-uint64_t switchblade_mac_request_permission(uint64_t host, uint64_t kind) {
-    uint64_t h = switchblade_desktop_live_host(host);
-    if (!h) return 0;
-    if (kind == 0uLL) return switchblade_mac_open_accessibility_settings();
-    if (kind == 1uLL) {
-        if (gui2_sys_prompt_camera_access(h)) return 1uLL;
-        (void)switchblade_mac_open_camera_settings();
-        return 2uLL;
-    }
-    if (kind == 2uLL) {
-        uint64_t cal = (switchblade_mac_permissions_status() >> 4) & 3uLL;
-        return cal == 0uLL ? switchblade_mac_schedule_request(h, 90uLL, 1uLL) : switchblade_mac_open_calendar_settings();
-    }
-    if (kind == 3uLL) return gui2_contacts_manage_access(h);
-    return 0;
-}
-
-
 static NSString * const kSwitchbladeSummonLiftKey = @"switchblade.summon.lift";
 static bool g_animations_off;
 
@@ -707,6 +728,8 @@ static bool summon_motion_off(void) {
 }
 
 void desktop_cancel_summon_motion(NSWindow *win, bool reset_alpha) {
+    SwitchbladeDesktop *d = desktop_current();
+    if (d && !atomic_load(&d->visible)) sb_drag_snap_cancel();
     if (!win) return;
     CALayer *layer = win.contentView ? win.contentView.layer : nil;
     if (layer) {

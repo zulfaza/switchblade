@@ -45,6 +45,10 @@ priv fn app_selected_clip_id(st: LauncherState) -> Option<ClipId> {
 /// primer opens instead (with `text` on the clipboard); when the paste itself fails `text` is copied
 /// and the toast says so. `label` names the text in toasts; demo and headless runs only toast.
 priv fn app_paste_back_text(mut st: LauncherState, host: HostHandle, text: str, label: str, emoji: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_paste_back_text_hide(mut st, host, text, label, emoji, true, now_ns)
+}
+
+priv fn app_paste_back_text_hide(mut st: LauncherState, host: HostHandle, text: str, label: str, emoji: bool, hide: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         app_set_toast(mut st, "Pasted $label", now_ns)
     } else if app_ax_primer_if_untrusted(mut st, host, text, emoji) {
@@ -80,8 +84,8 @@ priv fn app_paste_back_secret(mut st: LauncherState, host: HostHandle, text: str
     }
 }
 
-/// Paste the image at `path` into the previous frontmost app and hide; falls back to copying or the AX primer.
-priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+/// Paste the image at `path` into the previous frontmost app, hiding when `hide` is true; falls back to copying or the AX primer.
+priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str, hide: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         app_set_toast(mut st, "Pasted image", now_ns)
         true
@@ -100,18 +104,9 @@ priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str,
     }
 }
 
-/// Open the Accessibility primer with `paths` on the clipboard; false when one of them is missing.
-priv fn app_ax_primer_with_files(mut st: LauncherState, host: HostHandle, paths: Vec<str>) -> bool needs { Clipboard } {
-    if !Clipboard.write_files(host, paths) { return false }
-    st.overlay.card = PanelCard.AxPrimer { copied: if paths.len() == 1 { "the file" } else { "the files" }, emoji: false, window_mgmt: false }
-    app_mark_refused(mut st)
-    st.dirty = true
-    true
-}
-
-/// Paste the files or folders at `paths` into the previous frontmost app and hide; falls back to copying or
-/// the AX primer. False, with nothing pasted or copied, when one of them is missing.
-priv fn app_paste_back_files(mut st: LauncherState, host: HostHandle, paths: Vec<str>, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+/// Paste the files or folders at `paths` into the previous frontmost app, hiding when `hide` is true; falls back
+/// to copying or the AX primer. False, with nothing pasted or copied, when one of them is missing.
+priv fn app_paste_back_files(mut st: LauncherState, host: HostHandle, paths: Vec<str>, label: str, hide: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         host_haptic(host, HapticKind.Alignment)
         app_set_toast(mut st, "Pasted $label", now_ns)
@@ -122,7 +117,7 @@ priv fn app_paste_back_files(mut st: LauncherState, host: HostHandle, paths: Vec
         opened
     } else if Clipboard.start_paste_files(host, paths) != 0 {
         host_haptic(host, HapticKind.Alignment)
-        app_hide(mut st, host)
+        if hide { app_hide(mut st, host) }
         true
     } else if Clipboard.write_files(host, paths) {
         host_haptic(host, HapticKind.Alignment)
@@ -240,8 +235,10 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
     if st.query.len() > 0 || !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) || (st.input.active_arg is .Some) {
         st.live.strip_sel = Option<u64>.None
     }
-    let cnt = if app_mode_list_info(st) is .Some(info) { info.count } else { 0 }
-    if cnt == 0 { st.selected = 0; st.scroll_y = 0.0 } else if st.selected >= cnt { st.selected = cnt - 1 }
+    if app_mode_list_info(st) is .Some(info) && info.count > 0 {
+        if st.selected >= info.count { st.selected = info.count - 1 }
+        if st.mode is ViewMode.Root { st.scroll_y = info.viewport.clamp(st.scroll_y) }
+    } else { st.selected = 0; st.scroll_y = 0.0 }
     if st.mode is ViewMode.Tabs { st.live.tabs.selected = st.selected }
     else if st.mode is ViewMode.Windows { st.live.windows.selected = st.selected }
     app_dev_inspect_sync(mut st, now_s)
@@ -250,10 +247,11 @@ priv fn app_rebuild_rows(mut st: LauncherState, host: HostHandle) needs { AppSer
 
 priv fn app_refresh_results(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     app_rebuild_rows(mut st, host)
-    st.selected = 0
+    if !(st.mode is ViewMode.Plugin && plugin_keeps_query_selection(st.live.plugin, st.selected)) {
+        st.selected = 0; st.scroll_y = 0.0
+    }
     if st.mode is ViewMode.Tabs { st.live.tabs.selected = 0 }
     else if st.mode is ViewMode.Windows { st.live.windows.selected = 0 }
-    st.scroll_y = 0.0
     vs.hover_row = .None
     vs.row_flip = RootRowFlip {}
     vs.pin_drag = PinDrag {}
@@ -261,6 +259,7 @@ priv fn app_refresh_results(mut st: LauncherState, mut vs: LauncherViewState, ho
 }
 
 priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next_mode: ViewMode) needs { AppServices, std.sys.Clock } {
+    if next_mode is ViewMode.Chat && !st.overrides.opencode_enabled { app_set_toast(mut st, OC_DISABLED_TOAST, std.sys.Clock.now()); return () }
     app_discard_query_preedit(mut st, host)
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
     if st.mode is ViewMode.Scratchpad { app_scratchpad_leave(mut st, host) }
@@ -345,7 +344,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
             windows_refresh(mut st.live.windows, host, st.run_mode(), st.query, now_epoch_s())
         }
         ViewMode.MenuItems => menu_items_refresh(mut st.live.menu_items, host, st.run_mode(), st.query, false, now_epoch_s())
-        ViewMode.CalcHistory => if !st.is_live() && st.calc_history.items.len() == 0 {
+        ViewMode.CalcHistory => if !st.is_live() && st.overrides.record_calc_history && st.calc_history.items.len() == 0 {
             st.calc_history = CalcHistory.demo(now_epoch_s())
         }
         ViewMode.Dictionary => if !st.is_live() && st.dict.query.len() == 0 {
@@ -363,22 +362,29 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         }
         ViewMode.Widgets => {
             app_plugin_sync_widgets(mut st, host)
+            if st.platform.is_macos() && st.is_live() {
+                app_refresh_permissions(mut st, host, std.sys.Clock.now())
+                media_request_refresh(host, st.home, st.run_mode())
+            }
             if st.demo {
                 if !st.weather.has_forecast { st.weather = WeatherState.demo_in(st.weather.units) }
                 if !(st.live.schedule.status is ScheduleStatus.Ready) { st.live.schedule = app_demo_schedule(st, now_epoch_s()) }
             }
         }
-        ViewMode.Audio => app_audio_reload(mut st)
+        ViewMode.Audio => app_audio_enter(mut st)
         ViewMode.Bluetooth => app_bluetooth_refresh(mut st, host, false)
         ViewMode.Snippets => app_snippets_refresh_clip(mut st, host)
-        ViewMode.Settings => app_refresh_permissions(mut st, host, std.sys.Clock.now())
+        ViewMode.Settings => {
+            app_refresh_permissions(mut st, host, std.sys.Clock.now())
+            if st.platform.is_macos() && st.is_live() { media_request_refresh(host, st.home, st.run_mode()) }
+        }
         ViewMode.AppIcon => ()
         ViewMode.Onboarding => app_onboarding_enter(mut st)
         ViewMode.Chat => {
             st.chat.configured_model = st.overrides.ai_model.clone()
             st.chat.picker = OcModelPicker {}
             st.chat.file_picker = ChatFilePicker {}
-            if st.is_live() { st.live.http.oc_pending_probe = true }
+            if st.is_live() && st.overrides.opencode_enabled { st.live.http.oc_pending_probe = true }
             if !st.demo && st.chat.turns.len() > 0 { ChatState.follow(mut st.chat, chat_viewport_h(st.chat)) }
         }
         ViewMode.Notes => app_notes_on_enter(mut st)
@@ -410,6 +416,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     st.live.ai.awaiting = .None
     st.live.translator.pending_open_seq = 0
     st.live.translator.pending_open_direct = false
+    st.live.plugin.pending_launch = .None
     if st.panel.win_quicklook_open { let _ = app_quicklook_close(mut st, host) }
     if !(st.overlay.card is PanelCard.None) { app_close_card(mut st) }
     app_settings_flush_clip_limits(mut st)
@@ -476,27 +483,13 @@ priv fn root_row_actions(st: LauncherState, row: DisplayRow, query: str, now_s: 
             else if a.kind is RowActionKind.RevealInFinder { !is_packaged }
             else { true }
         })
-        for i: u64 in 0..out.len() {
-            if out[i].kind is RowActionKind.RevealInFinder {
-                out[i].title = "Show in File Explorer"
-                out[i].title_lower = "show in file explorer"
-            } else if out[i].kind is RowActionKind.QuickLook {
-                out[i].title = "Preview"
-                out[i].title_lower = "preview"
-            }
-        }
     }
     if st.platform.is_linux() {
         out.retain(|a: RowAction| -> bool {
             !(a.kind is RowActionKind.OpenWith | RowActionKind.QuickLook | RowActionKind.UninstallApp)
         })
-        for i: u64 in 0..out.len() {
-            if out[i].kind is RowActionKind.RevealInFinder {
-                out[i].title = "Show in Folder"
-                out[i].title_lower = "show in folder"
-            }
-        }
     }
+    act_apply_platform_labels(mut out, st.platform)
     if row.kind is DisplayRowKind.Command && audio_is_cmd_slug(row.uri_key) {
         if audio_parse_cmd_slug(row.uri_key) is .Some(target) {
             if audio_target_resolve(st.live.audio.devices, target) is .Some(idx) {
@@ -698,7 +691,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.KeepAwakeFor => app_stage_root_arg(mut st, mut vs, host, StagedRootArg.KeepAwake { end: .For })
         SystemAction.KeepAwakeUntil => app_stage_root_arg(mut st, mut vs, host, StagedRootArg.KeepAwake { end: .Until })
         SystemAction.OpenContacts => if st.platform.is_linux() { app_refuse(mut st, "Unavailable on Linux", now_ns) } else { app_enter_mode(mut st, mut vs, host, ViewMode.Contacts) }
-        SystemAction.OpenChat => app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+        SystemAction.OpenChat => if st.overrides.opencode_enabled { app_enter_mode(mut st, mut vs, host, ViewMode.Chat) } else { app_refuse(mut st, OC_DISABLED_TOAST, now_ns) }
         SystemAction.OpenAudio => app_enter_mode(mut st, mut vs, host, ViewMode.Audio)
         SystemAction.OpenBluetooth => app_enter_mode(mut st, mut vs, host, ViewMode.Bluetooth)
         SystemAction.AudioToggleMute | SystemAction.AudioVolumeUp | SystemAction.AudioVolumeDown => app_run_audio_command(mut st, host, act, now_ns)
@@ -707,7 +700,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.ScreenOcr => app_start_screen_ocr(mut st, host, now_ns)
         SystemAction.OpenSnippets => app_enter_mode(mut st, mut vs, host, ViewMode.Snippets)
         SystemAction.CreateSnippet => app_snippet_from_root(mut st, mut vs, host, .None, now_ns)
-        SystemAction.EditAiModel => {
+        SystemAction.EditAiModel => if !st.overrides.opencode_enabled { app_refuse(mut st, OC_DISABLED_TOAST, now_ns) } else {
             app_return_to_settings(mut st, mut vs, host, SettingRow.AiCommandsModel)
             app_open_ai_model_page(mut st)
         }

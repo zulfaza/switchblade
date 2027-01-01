@@ -34,12 +34,13 @@ priv fn app_settings_step_backdrop(mut st: LauncherState, host: HostHandle, forw
 }
 
 /// Show `next`'s rows from the top. A filter is dropped first: picking a tab leaves the search results.
-priv fn app_settings_set_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next: SettingsSection) needs { Panel } {
+priv fn app_settings_set_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, next: SettingsSection) needs { Panel, Devices } {
     if st.query.len() > 0 {
         app_set_query_plain(mut st, "")
         app_sync_query_metrics(mut st, host)
     }
     st.panel.settings.tab = settings_effective_tab(next, st.platform)
+    if st.panel.settings.tab is SettingsSection.Permissions && st.platform.is_macos() { media_request_refresh(host, st.home, st.run_mode()) }
     st.selected = 0
     st.scroll_y = 0.0
     vs.hover_row = .None
@@ -48,12 +49,12 @@ priv fn app_settings_set_tab(mut st: LauncherState, mut vs: LauncherViewState, h
 }
 
 /// Tab, ⇧Tab, ⌘] and ⌘[: the next or previous section, wrapping.
-priv fn app_settings_step_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, forward: bool) needs { Panel } {
+priv fn app_settings_step_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, forward: bool) needs { Panel, Devices } {
     app_settings_set_tab(mut st, mut vs, host, settings_step_tab_for(st.panel.settings.tab, forward, st.platform))
 }
 
 /// ⌘1 to ⌘9 and ⌘0: the section whose sidebar row shows that digit.
-priv fn app_settings_jump_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, digit: u64) needs { Panel } {
+priv fn app_settings_jump_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, digit: u64) needs { Panel, Devices } {
     let tabs = settings_sections_for(st.platform)
     for i: u64 in 0..tabs.len() {
         if settings_nav_digit(i) == Option<u64>.Some(digit) { app_settings_set_tab(mut st, mut vs, host, tabs[i]) }
@@ -170,8 +171,10 @@ priv fn IgnoreList.remove(list: IgnoreList, mut o: OverrideStore, idx: u64, plat
 priv fn IgnoreList.refusals(list: IgnoreList, o: OverrideStore, draft: str, platform: Platform, sys_drive: u8) -> (str, str) {
     match list {
         IgnoreList.FileFolders => ("Type a folder path, like ~/Pictures", include_folder_refusal_note_with_sys(o, draft, platform, sys_drive))
-        IgnoreList.ClipApps | IgnoreList.SnippetApps => ("Type a bundle ID or app name", "Already ignored, or not a valid ID")
-        IgnoreList.ClipPatterns | IgnoreList.FilePatterns => ("Type a pattern to ignore", "Already ignored, or empty pattern")
+        IgnoreList.ClipApps => ("Type a bundle ID or app name", clip_source_refusal_note(o, draft))
+        IgnoreList.SnippetApps => ("Type a bundle ID or app name", "Already ignored, or not a valid ID")
+        IgnoreList.ClipPatterns => ("Type a pattern to ignore", clip_pattern_refusal_note(o, draft))
+        IgnoreList.FilePatterns => ("Type a pattern to ignore", file_ignore_refusal_note(o, draft))
         IgnoreList.AppFolders => ("Type the path of a folder", "Already added, or not a path that starts with / or ~/")
         IgnoreList.Menu { list: menu } => match menu {
             MenuSearchList.Apps => ("Type a bundle ID or app name", "Already ignored, or not a valid name")
@@ -436,7 +439,7 @@ priv fn app_ignored_page_undo(mut st: LauncherState, host: HostHandle, now_ns: u
             return ()
         }
         undo.push(entry)
-        app_ignored_page_put(mut st, d, if list is IgnoreList.AppFolders | IgnoreList.FileFolders { "Folder list is full (64 max)" } else { "Ignore list is full (64 max)" }, move undo)
+        app_ignored_page_put(mut st, d, if list is IgnoreList.AppFolders | IgnoreList.FileFolders { "Folder list is full (64 max)" } else { IGNORE_LIST_FULL_NOTE }, move undo)
         return ()
     }
     app_ignored_page_put(mut st, d, "", move undo)
@@ -551,6 +554,7 @@ priv fn app_settings_page_key(mut st: LauncherState, host: HostHandle, key: u32,
         SettingsPage.Aliases { .. } => app_aliases_page_key(mut st, key, mods, now_ns)
         SettingsPage.Fallbacks { .. } => app_fallbacks_page_key(mut st, key, mods, now_ns)
         SettingsPage.Applications { .. } => app_apps_page_key(mut st, host, key, KeyMods.from_bits(mods), now_ns)
+        SettingsPage.Commands { .. } => app_cmds_page_key(mut st, host, key, KeyMods.from_bits(mods), now_ns)
         SettingsPage.Currency { query, sel, .. } => app_currency_page_key(mut st, host, query.clone(), sel, key, KeyMods.from_bits(mods), now_ns)
     }
     true
@@ -605,6 +609,7 @@ priv fn app_settings_page_click(mut st: LauncherState, host: HostHandle, px: f32
         SettingsPage.Aliases { .. } => app_aliases_page_click(mut st, px, py, now_ns)
         SettingsPage.Fallbacks { .. } => app_fallbacks_page_click(mut st, px, py, now_ns)
         SettingsPage.Applications { .. } => app_apps_page_click(mut st, host, px, py, now_ns)
+        SettingsPage.Commands { .. } => app_cmds_page_click(mut st, host, px, py, now_ns)
         SettingsPage.Currency { query, scroll, .. } => app_currency_page_click(mut st, query.clone(), scroll, px, py, now_ns)
         SettingsPage.None => ()
     }
@@ -646,7 +651,7 @@ priv fn app_settings_click(mut st: LauncherState, mut vs: LauncherViewState, hos
         }
     }
     if row_i < rows.len() && rows[row_i] == SettingRow.Glass {
-        if hit_test_glass_chip(ry, px, py, GlassSlots.chips(st.panel.glass_slots)) is .Some(id) && GlassSlots.select(st.panel.glass_slots, id) is .Some(g) {
+        if hit_test_glass_chip(ry, px, py, GlassSlots.chips(st.panel.glass_slots), glass_preset_id(st.panel.glass.preset)) is .Some(id) && GlassSlots.select(st.panel.glass_slots, id) is .Some(g) {
             app_apply_glass_preset(mut st, host, g)
             host_haptic(host, HapticKind.Alignment)
             return ()

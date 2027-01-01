@@ -23,14 +23,15 @@
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;
-static int             g_paste_events = 0;
+static int             g_paste_events = 0, g_ctx_events = 0;
 static int32_t         g_last_paste_val = 0;
 static bool            g_headless = false;
 
-static bool g_active_ok = false;
-static char g_active_id[128] = { 0 };
-static char g_active_name[128] = { 0 };
-static int  g_self_first_count = 0;
+static bool     g_active_ok = false;
+static char     g_active_id[128] = { 0 };
+static char     g_active_name[128] = { 0 };
+static uint64_t g_active_pid = 0, g_active_win = 0;
+static int      g_self_first_count = 0;
 
 // Minimal stubs for shell/wm/http symbols referenced by os_linux.c and os_linux_clip.c.
 bool gui2_linux_shell_is_headless(uint64_t host) { (void)host; return g_headless; }
@@ -39,10 +40,10 @@ uint64_t gui2_linux_shell_set_panel_height(uint64_t h, uint64_t pt, bool s) {
 }
 void gui2_linux_shell_post_menu(uint64_t host, int32_t menu_id, int32_t val) {
     (void)host;
-    if (menu_id == SWITCHBLADE_MENU_PASTE_DISPATCHED) {
+    if (menu_id == SWITCHBLADE_MENU_PASTE_DISPATCHED || menu_id == GUI2_MENU_CONTEXT_READY) {
         pthread_mutex_lock(&g_mu);
-        g_last_paste_val = val;
-        g_paste_events++;
+        if (menu_id == SWITCHBLADE_MENU_PASTE_DISPATCHED) { g_last_paste_val = val; g_paste_events++; }
+        else { g_ctx_events++; }
         pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
     }
@@ -73,6 +74,7 @@ bool os_lin_active_app(char *id_out, size_t id_sz, char *name_out, size_t name_s
 static void set_active_app(const char *id, const char *name, int self_first) {
     pthread_mutex_lock(&g_mu);
     g_self_first_count = self_first;
+    g_active_pid = 0; g_active_win = 0;
     if (id) {
         g_active_ok = true;
         snprintf(g_active_id, sizeof(g_active_id), "%s", id);
@@ -729,6 +731,7 @@ static void test_cosmic_paste_tool_selection(const char *root) {
 
 #include "clip_paste_xterm_test_cases.h"
 #include "clip_paste_cosmic_test_cases.h"
+#include "clip_paste_ai_pin_test_cases.h"
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
@@ -772,6 +775,7 @@ int main(void) {
     test_paste_back_file_uri_and_fail_closed(root);
     test_cosmic_paste_tool_selection(root);
     test_cosmic_focus_wait_and_chords(root);
+    test_ai_pin_target_and_paste_back(root);
 
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "/bin/rm -rf '%s'", root);

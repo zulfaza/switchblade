@@ -90,6 +90,10 @@ void ui_win_icon_atlas_evict_default(UiWinIconAtlas *a, const uint8_t *key, uint
     (void)a; (void)key; (void)key_len;
 }
 void ui_win_on_appearance_change_default(uint64_t host) { (void)host; }
+uint64_t ui_win_set_override_hotkey_default(uint64_t host, uint32_t id, uint32_t vk, uint32_t mods) {
+    (void)host; (void)id; (void)vk; (void)mods;
+    return 0uLL;
+}
 
 #pragma comment(linker, "/alternatename:blood_win_icon_provider_present=ui_win_icon_provider_present_default")
 #pragma comment(linker, "/alternatename:blood_win_icon_atlas_create=ui_win_icon_atlas_create_default")
@@ -101,6 +105,7 @@ void ui_win_on_appearance_change_default(uint64_t host) { (void)host; }
 #pragma comment(linker, "/alternatename:blood_win_icon_atlas_take_dirty_rect=ui_win_icon_atlas_take_dirty_rect_default")
 #pragma comment(linker, "/alternatename:blood_win_icon_atlas_evict=ui_win_icon_atlas_evict_default")
 #pragma comment(linker, "/alternatename:blood_win_on_appearance_change=ui_win_on_appearance_change_default")
+#pragma comment(linker, "/alternatename:blood_win_set_override_hotkey=ui_win_set_override_hotkey_default")
 
 // -----------------------------------------------------------------------------
 // Constants & fallback SDK definitions
@@ -552,9 +557,11 @@ static float monitor_dpi_scale(HMONITOR mon, HWND fallback_hwnd) {
 // -----------------------------------------------------------------------------
 typedef struct WinHotkeySlot {
     bool     used;
+    bool     hooked;
     uint32_t id;
     UINT     fs;
     UINT     vk;
+    uint32_t mods;
 } WinHotkeySlot;
 
 typedef struct WinRectF {
@@ -744,6 +751,7 @@ typedef struct WinShell {
     size_t            icon_clips_cap;
     UiWinIconAtlas   *icon_atlas;
     uint64_t          icon_atlas_dev_gen;
+    uint32_t          icon_atlas_dim;
     bool              icon_atlas_uploaded;
     ImageInst        *icon_imgs;
     size_t            icon_imgs_cap;
@@ -1136,6 +1144,40 @@ static_assert(VK_OEM_1 == UI_WIN_VK_OEM_1 && VK_OEM_PLUS == UI_WIN_VK_OEM_PLUS
               && VK_OEM_5 == UI_WIN_VK_OEM_5 && VK_OEM_6 == UI_WIN_VK_OEM_6
               && VK_OEM_7 == UI_WIN_VK_OEM_7,
               "Win32 VK_OEM_* values must match shortcut_win_core.h");
+static_assert(MOD_ALT == UI_WIN_HK_MOD_ALT && MOD_CONTROL == UI_WIN_HK_MOD_CONTROL
+              && MOD_SHIFT == UI_WIN_HK_MOD_SHIFT && MOD_WIN == UI_WIN_HK_MOD_WIN
+              && VK_NONAME == UI_WIN_VK_NONAME,
+              "Win32 MOD_* and VK_NONAME values must match shortcut_win_core.h");
+
+// Inject the unassigned 0xE8 mask key (down + up) into the still-focused external window's input
+// queue while Alt is held, before queueing UI_EV_HOTKEY or switching foreground. RegisterHotKey
+// swallows the chord's non-modifier key, so without an intervening key-down/up the foreground app
+// (e.g. Chromium, Firefox, or DefWindowProc) treats the later Alt release as a bare Alt tap.
+static void win_maybe_mask_alt_hotkey(const WinShell *s, HWND hwnd, uint32_t win_mods) {
+    if (!s || s->headless || (win_mods & MOD_ALT) == 0u) return;
+    bool alt_down = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    HWND fg = GetForegroundWindow();
+    bool fg_is_self = (fg == NULL || fg == hwnd);
+    if (!fg_is_self) {
+        DWORD fg_pid = 0u;
+        if (GetWindowThreadProcessId(fg, &fg_pid) != 0u && fg_pid == GetCurrentProcessId()) {
+            fg_is_self = true;
+        }
+    }
+    if (!ui_win_should_mask_alt_hotkey(win_mods, alt_down, s->headless, fg_is_self, s->recorder_active)) {
+        return;
+    }
+    INPUT in[2];
+    memset(in, 0, sizeof(in));
+    in[0].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = (WORD)UI_WIN_MASK_VK;
+    in[0].ki.dwExtraInfo = (ULONG_PTR)UI_WIN_INJECT_TAG;
+    in[1].type = INPUT_KEYBOARD;
+    in[1].ki.wVk = (WORD)UI_WIN_MASK_VK;
+    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    in[1].ki.dwExtraInfo = (ULONG_PTR)UI_WIN_INJECT_TAG;
+    (void)SendInput(2u, in, (int)sizeof(INPUT));
+}
 
 static int32_t win_vk_base_scalar(uint32_t vk) {
     if (vk >= 'A' && vk <= 'Z') return (int32_t)(vk + 32u);
@@ -2180,6 +2222,21 @@ static inline LRESULT def_window_proc_unborrowed(
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static HCURSOR win_cursor_for_client_point(WinShell *s, HWND hwnd, POINT client_pt) {
+    HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+    if (!s) return arrow;
+    if (s->hcursor && s->hcursor != arrow) return s->hcursor;
+    RECT cr = { 0 };
+    if (!hwnd || !GetClientRect(hwnd, &cr) || !PtInRect(&cr, client_pt)) return arrow;
+    bool hit = false;
+    AcquireSRWLockShared(&s->a11y_mu);
+    if (s->a11y) {
+        hit = ui_win_a11y_hits_text_field(s->a11y, (double)client_pt.x, (double)client_pt.y);
+    }
+    ReleaseSRWLockShared(&s->a11y_mu);
+    return hit ? LoadCursorW(NULL, IDC_IBEAM) : arrow;
+}
+
 static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     UiHostBorrow wb __attribute__((cleanup(ui_host_borrow_end))) = { &g_shells, 0uLL, NULL };
     if (msg == WM_NCCREATE) {
@@ -2218,8 +2275,9 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_APP_RECORDER_KEY: {
             if (!s->recorder_active || s->hidden) return 0;
-            uint64_t ts = mono_ns();
             uint32_t vk = (uint32_t)(wp & 0xFFu);
+            if (ui_win_is_mask_vk(vk)) return 0;
+            uint64_t ts = mono_ns();
             uint32_t mods = (uint32_t)((wp >> 8) & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL));
             bool is_up = (((uintptr_t)lp >> 31) & 1u) != 0u;
             int32_t sc = win_lparam_scancode(lp);
@@ -2500,7 +2558,11 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
-                SetCursor(s->hcursor ? s->hcursor : LoadCursorW(NULL, IDC_ARROW));
+                POINT pt = { 0, 0 };
+                HCURSOR cur = (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt))
+                    ? win_cursor_for_client_point(s, hwnd, pt)
+                    : (s->hcursor ? s->hcursor : LoadCursorW(NULL, IDC_ARROW));
+                SetCursor(cur);
                 return TRUE;
             }
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
@@ -2888,8 +2950,9 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
-            uint64_t ts = mono_ns();
             uint32_t vk = (uint32_t)wp;
+            if (ui_win_is_mask_vk(vk)) return 0;
+            uint64_t ts = mono_ns();
             uint32_t mods = win_shell_mods(s);
             maybe_push_mods(s, mods, ts);
             bool altgr = !(s->recorder_active && s->recorder_win_held) && win_is_altgr_vk(vk, lp);
@@ -2967,8 +3030,9 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
         case WM_KEYUP:
         case WM_SYSKEYUP: {
-            uint64_t ts = mono_ns();
             uint32_t vk = (uint32_t)wp;
+            if (ui_win_is_mask_vk(vk)) return 0;
+            uint64_t ts = mono_ns();
             uint32_t mods = win_shell_mods(s);
             int32_t sc = win_lparam_scancode(lp);
             maybe_push_mods(s, mods, ts);
@@ -3042,6 +3106,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
 
         case WM_HOTKEY:
+            win_maybe_mask_alt_hotkey(s, hwnd, (uint32_t)LOWORD(lp));
             (void)push_event_shell(s, (HostEvent){
                 .kind = UI_EV_HOTKEY,
                 .a = (int32_t)wp,
@@ -3683,13 +3748,14 @@ static void destroy_shell(WinShell *s, bool save_png) {
         }
     }
 
-    if (s->hwnd) {
-        for (size_t i = 0u; i < s->hotkeys_cap; i++) {
-            if (s->hotkeys[i].used) {
-                (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
-                s->hotkeys[i].used = false;
-            }
+    for (size_t i = 0u; i < s->hotkeys_cap; i++) {
+        if (!s->hotkeys[i].used) continue;
+        if (s->hotkeys[i].hooked) {
+            (void)blood_win_set_override_hotkey(s->self_handle, s->hotkeys[i].id, 0u, 0u);
+        } else if (s->hwnd) {
+            (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
         }
+        s->hotkeys[i] = (WinHotkeySlot){ 0 };
     }
     free(s->hotkeys);
     s->hotkeys = NULL;
@@ -3748,6 +3814,8 @@ static void destroy_shell(WinShell *s, bool save_png) {
     if (s->icon_atlas) {
         blood_win_icon_atlas_destroy(s->icon_atlas);
         s->icon_atlas = NULL;
+        s->icon_atlas_dim = 0u;
+        s->icon_atlas_uploaded = false;
     }
     free(s->icon_imgs);
     free(s->icon_fallback);
@@ -4140,6 +4208,15 @@ static bool win_cursor_in_client(HWND hwnd) {
     return SendMessageW(hwnd, WM_NCHITTEST, 0u, MAKELPARAM(pt.x, pt.y)) == HTCLIENT;
 }
 
+static void win_refresh_client_cursor(WinShell *s) {
+    if (!s || s->headless || !s->hwnd || s->owner_tid != GetCurrentThreadId()) return;
+    if (!win_cursor_in_client(s->hwnd)) return;
+    POINT pt = { 0, 0 };
+    if (!GetCursorPos(&pt) || !ScreenToClient(s->hwnd, &pt)) return;
+    HCURSOR want = win_cursor_for_client_point(s, s->hwnd, pt);
+    if (want && GetCursor() != want) SetCursor(want);
+}
+
 uint64_t ui_win_post_wake(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s) return 0uLL;
@@ -4406,11 +4483,12 @@ uint64_t blood_ui_adopt(uint64_t host) {
     }
     if (ui_shell_core_live_active(&s->core)) return 0uLL;
     for (size_t i = 0u; i < s->hotkeys_cap; i++) {
-        if (s->hotkeys[i].used) {
-            if (!s->headless && s->hwnd) (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
-            s->hotkeys[i].used = false;
-            s->hotkeys[i].id = 0u;
+        if (!s->hotkeys[i].used) continue;
+        if (!s->headless && s->hwnd) {
+            if (s->hotkeys[i].hooked) (void)blood_win_set_override_hotkey(s->self_handle, s->hotkeys[i].id, 0u, 0u);
+            else (void)UnregisterHotKey(s->hwnd, (int)s->hotkeys[i].id);
         }
+        s->hotkeys[i] = (WinHotkeySlot){ 0 };
     }
     free(s->hotkeys);
     s->hotkeys = NULL;
@@ -4430,7 +4508,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
     HCURSOR prev_cursor = s->hcursor;
     s->hcursor = arrow;
-    if (!s->headless && s->hwnd && s->hcursor != prev_cursor && win_cursor_in_client(s->hwnd)) SetCursor(arrow);
+    if (!s->headless && s->hwnd && (s->hcursor != prev_cursor || GetCursor() != arrow)
+        && win_cursor_in_client(s->hwnd)) SetCursor(arrow);
     UiWinA11y *fresh_a11y = ui_win_a11y_create(s->title, on_a11y_action, s);
     AcquireSRWLockExclusive(&s->a11y_mu);
     AcquireSRWLockExclusive(&s->mu);
@@ -4555,7 +4634,19 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
         if (s->is_panel) s->has_presented = false;
         if (s->cloaked) set_shell_cloaked(s, false);
         s->hidden_trim_pending = false;
-        if (s->gpu && !s->in_present) ui_gpu_trim(s->gpu);
+        if (!s->in_present) {
+            // Once the icon atlas grows past its initial 1024x1024 (4 MiB CPU + 4 MiB GPU) to
+            // 2048x2048 (16 MiB + 16 MiB), release it while hidden so the next frame starts fresh
+            // at 1024x1024. Keep the initial 1024x1024 atlas warm across ordinary hides.
+            if (s->icon_atlas && s->icon_atlas_dim > 1024u) {
+                blood_win_icon_atlas_destroy(s->icon_atlas);
+                s->icon_atlas = NULL;
+                s->icon_atlas_dim = 0u;
+                s->icon_atlas_uploaded = false;
+                if (s->gpu) (void)ui_gpu_clear_external_texture(s->gpu, UI_WIN_ICON_ATLAS_SLOT);
+            }
+            if (s->gpu) ui_gpu_trim(s->gpu);
+        }
         return 1uLL;
     }
 
@@ -4802,7 +4893,16 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         // clears hidden_trim_pending without dropping its targets.
         if (s->hidden_trim_pending && !s->in_present) {
             s->hidden_trim_pending = false;
-            if (s->hidden && s->gpu) ui_gpu_trim(s->gpu);
+            if (s->hidden) {
+                if (s->icon_atlas && s->icon_atlas_dim > 1024u) {
+                    blood_win_icon_atlas_destroy(s->icon_atlas);
+                    s->icon_atlas = NULL;
+                    s->icon_atlas_dim = 0u;
+                    s->icon_atlas_uploaded = false;
+                    if (s->gpu) (void)ui_gpu_clear_external_texture(s->gpu, UI_WIN_ICON_ATLAS_SLOT);
+                }
+                if (s->gpu) ui_gpu_trim(s->gpu);
+            }
         }
         // Honor longer idle waits (e.g. 10 s / 60 s while hidden) instead of waking every 2 s;
         // hotkeys, messages, cross-thread events and close all signal MsgWaitForMultipleObjectsEx.
@@ -5110,7 +5210,10 @@ static const WinIconMap k_win_icon_map[] = {
     { "tray",                       "\xEE\xA3\xB1", "=", true },               // E8F1 Library / =
     { "arrow.triangle.2.circlepath",              "\xEE\xA2\x95", "\xE2\x86\xBB", true }, // E895 Sync / ↻
     { "arrow.up.and.down",                        "\xEE\xA3\x8B", "\xE2\x86\x95", true }, // E8CB Sort / ↕
+    { "arrow.up.forward.square",                  "\xEE\xA2\xA7", "\xE2\x86\x97", true }, // E8A7 OpenInNewWindow / ↗
     { "arrow.up.right.square",                    "\xEE\xA2\xA7", "\xE2\x86\x97", true }, // E8A7 OpenInNewWindow / ↗
+    { "cup.and.saucer.fill",                      "\xEE\xB0\xB2", "\xE2\x98\x95", true }, // EC32 Cafe / cup
+    { "dollarsign.circle",                        "\xEE\xA3\x87", "$",            true }, // E8C7 PaymentCard / $
     { "arrow.uturn.backward",                     "\xEE\x9E\xA7", "\xE2\x86\xA9", true }, // E7A7 Undo / ↩
     { "arrow.uturn.backward.square",              "\xEE\xA5\x84", "\xE2\x86\xA9", true }, // E944 ReturnToWindow / ↩
     { "return",                                   "\xEE\x9D\x91", "\xE2\x86\xB5", true }, // E751 ReturnKey / ↵
@@ -5395,6 +5498,7 @@ static void win_lower_icons_atlas(
     if (!blood_win_icon_provider_present()) return;
     if (!s->icon_atlas) {
         s->icon_atlas = blood_win_icon_atlas_create();
+        s->icon_atlas_dim = 0u;
         s->icon_atlas_uploaded = false;
         if (!s->icon_atlas) return;
     }
@@ -5505,6 +5609,7 @@ static void win_lower_icons_atlas(
         bool full = false;
         const uint8_t *px = blood_win_icon_atlas_take_dirty_rect(
             s->icon_atlas, force_upload, &dim, &dx, &dy, &dw, &dh, &full);
+        if (dim > 0u) s->icon_atlas_dim = dim;
         if (px && dim > 0u && dw > 0u && dh > 0u) {
             uint32_t rx = (force_upload || full) ? 0u : dx;
             uint32_t ry = (force_upload || full) ? 0u : dy;
@@ -6373,6 +6478,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     resize_hwnd_for_shell(s);
     if (!win_shell_alive(s)) return 0uLL;
     resize_gpu_for_shell(s);
+    win_refresh_client_cursor(s);
     return 1uLL;
 }
 
@@ -6382,13 +6488,20 @@ float blood_ui_ui_scale(uint64_t host) {
     return ui_scale_of(s);
 }
 
+static void release_hotkey_slot(WinShell *s, WinHotkeySlot *slot) {
+    if (!slot->used) return;
+    if (!s->headless && s->hwnd) {
+        if (slot->hooked) (void)blood_win_set_override_hotkey(s->self_handle, slot->id, 0u, 0u);
+        else (void)UnregisterHotKey(s->hwnd, (int)slot->id);
+    }
+    *slot = (WinHotkeySlot){ 0 };
+}
+
 // 23. blood_ui_register_hotkey
 static uint64_t unregister_hotkey_locked_slot(WinShell *s, uint32_t id) {
     for (size_t i = 0u; i < s->hotkeys_cap; i++) {
         if (s->hotkeys[i].used && s->hotkeys[i].id == id) {
-            if (!s->headless && s->hwnd) (void)UnregisterHotKey(s->hwnd, (int)id);
-            s->hotkeys[i].used = false;
-            s->hotkeys[i].id = 0u;
+            release_hotkey_slot(s, &s->hotkeys[i]);
             return 1uLL;
         }
     }
@@ -6412,43 +6525,52 @@ static ptrdiff_t reserve_hotkey_slot(WinShell *s) {
 uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code, uint64_t mods) {
     BORROW_SHELL(s, host);
     if (!s || id == 0uLL || id > 0xBFFFuLL || key_code >= 128uLL || vk_for_keycode[key_code] == 0u) return 0uLL;
+    bool allow_override = (mods & (uint64_t)UI_WIN_MOD_OVERRIDE) != 0uLL;
+    uint32_t portable_mods = (uint32_t)(mods & (uint64_t)(UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL));
     UINT fs = MOD_NOREPEAT;
-    if ((mods & UI_MOD_CMD) != 0uLL)   fs |= MOD_CONTROL;
-    if ((mods & UI_MOD_SHIFT) != 0uLL) fs |= MOD_SHIFT;
-    if ((mods & UI_MOD_OPT) != 0uLL)   fs |= MOD_ALT;
-    if ((mods & UI_MOD_CTRL) != 0uLL)  fs |= MOD_WIN;
+    if ((portable_mods & UI_MOD_CMD) != 0u)   fs |= MOD_CONTROL;
+    if ((portable_mods & UI_MOD_SHIFT) != 0u) fs |= MOD_SHIFT;
+    if ((portable_mods & UI_MOD_OPT) != 0u)   fs |= MOD_ALT;
+    if ((portable_mods & UI_MOD_CTRL) != 0u)  fs |= MOD_WIN;
     UINT vk = (UINT)vk_for_keycode[key_code];
     // Windows reserves bare F12 for the debugger at all times; refuse before unregistering the prior slot.
     if (vk == VK_F12 && fs == MOD_NOREPEAT) return 0uLL;
     bool had_prev = false;
-    UINT prev_fs = 0u;
-    UINT prev_vk = 0u;
+    WinHotkeySlot prev = { 0 };
     for (size_t i = 0u; i < s->hotkeys_cap; i++) {
         if (s->hotkeys[i].used && s->hotkeys[i].id == (uint32_t)id) {
             had_prev = true;
-            prev_fs = s->hotkeys[i].fs;
-            prev_vk = s->hotkeys[i].vk;
+            prev = s->hotkeys[i];
             break;
         }
     }
     (void)unregister_hotkey_locked_slot(s, (uint32_t)id);
     ptrdiff_t free_i = reserve_hotkey_slot(s);
     if (free_i < 0) return 0uLL;
+    bool hooked = false;
     if (!s->headless && s->hwnd) {
         if (!RegisterHotKey(s->hwnd, (int)id, fs, vk)) {
-            if (had_prev && prev_vk != 0u && RegisterHotKey(s->hwnd, (int)id, prev_fs, prev_vk)) {
-                s->hotkeys[free_i].used = true;
-                s->hotkeys[free_i].id = (uint32_t)id;
-                s->hotkeys[free_i].fs = prev_fs;
-                s->hotkeys[free_i].vk = prev_vk;
+            if (allow_override && blood_win_set_override_hotkey(host, (uint32_t)id, (uint32_t)vk, portable_mods) != 0uLL) {
+                hooked = true;
+            } else {
+                if (had_prev && prev.vk != 0u) {
+                    bool restored = prev.hooked
+                        ? (blood_win_set_override_hotkey(host, (uint32_t)id, (uint32_t)prev.vk, prev.mods) != 0uLL)
+                        : (RegisterHotKey(s->hwnd, (int)id, prev.fs, prev.vk) != FALSE);
+                    if (restored) s->hotkeys[free_i] = prev;
+                }
+                return 0uLL;
             }
-            return 0uLL;
         }
     }
-    s->hotkeys[free_i].used = true;
-    s->hotkeys[free_i].id = (uint32_t)id;
-    s->hotkeys[free_i].fs = fs;
-    s->hotkeys[free_i].vk = vk;
+    s->hotkeys[free_i] = (WinHotkeySlot){
+        .used = true,
+        .hooked = hooked,
+        .id = (uint32_t)id,
+        .fs = fs,
+        .vk = vk,
+        .mods = portable_mods,
+    };
     return 1uLL;
 }
 
@@ -6750,6 +6872,7 @@ uint64_t blood_ui_a11y_update(
         ) ? 1uLL : 0uLL;
     }
     ReleaseSRWLockShared(&s->a11y_mu);
+    if (ok != 0uLL) win_refresh_client_cursor(s);
     return ok;
 }
 

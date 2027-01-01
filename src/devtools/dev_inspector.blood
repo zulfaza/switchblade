@@ -8,6 +8,7 @@ pub struct DevInspectField {
     pub value: str
     pub copy_value: str
     pub section: str = ""
+    pub is_note: bool = false
 }
 
 pub struct DevInspectModel {
@@ -39,6 +40,7 @@ pub struct DevInspectBody {
     pub code_lines: Vec<SyntaxLine> = []
     pub text_lines: Vec<str> = []
     pub line_count: u64 = 0
+    pub hidden_lines: u64 = 0
 }
 
 pub struct DevInspectState {
@@ -53,7 +55,7 @@ pub struct DevInspectState {
     pub cache_now_s: i64 = 0
     pub cache_tz_offset_s: i64 = 0
     pub cache_target_tz_offset_s: Option<i64> = .None
-    pub cache_cron_offsets_s: Vec<i64> = []
+    pub cache_cron_runs: Option<Vec<CronRun>> = .None
     pub cache_model: Option<DevInspectModel> = .None
     pub cache_body: DevInspectBody = DevInspectBody {}
 }
@@ -66,7 +68,7 @@ pub fn DevInspectState.close(mut s: DevInspectState) {
     s.cache_valid = false
     s.cache_query = ""
     s.cache_target_tz_offset_s = .None
-    s.cache_cron_offsets_s = []
+    s.cache_cron_runs = .None
     s.cache_model = .None
     s.cache_body = DevInspectBody {}
 }
@@ -160,6 +162,9 @@ priv fn di_inspect_jwt(trimmed: str, now_s: i64) -> Option<DevInspectModel> {
                 dt_relative(ts, now_s)
             }
             fields.push(DevInspectField { label: ts_c.clone(), value: "${dt_utc_text(ts)} · $rel", copy_value: "$ts", section: "Claims" })
+        } else if json_get(jobj, ts_c) is .Some(cv) {
+            let (disp, cp) = di_json_scalar_summary(cv)
+            fields.push(DevInspectField { label: ts_c.clone(), value: "$disp · invalid", copy_value: cp.clone(), section: "Claims" })
         }
     }
     if jobj is std.json.Value.Object { keys: pk, values: pv } {
@@ -189,7 +194,13 @@ priv fn di_inspect_jwt(trimmed: str, now_s: i64) -> Option<DevInspectModel> {
                 ("Valid · Expires in ${fmt_delta_short(diff)}", 1)
             }
         }
-        .None => if jwt.signature.len() == 0 { ("Unsigned · No exp", 2) } else { ("No exp claim", 0) }
+        .None => if json_has(jobj, "exp") {
+            if jwt.signature.len() == 0 { ("Unsigned · Invalid exp", 2) } else { ("Invalid exp claim", 2) }
+        } else if jwt.signature.len() == 0 {
+            ("Unsigned · No exp", 2)
+        } else {
+            ("No exp claim", 0)
+        }
     }
 
     let title = if jwt.ident.len() > 0 { "JWT · ${jwt.ident}" } else { "JSON Web Token" }
@@ -206,16 +217,25 @@ priv fn di_inspect_jwt(trimmed: str, now_s: i64) -> Option<DevInspectModel> {
         })
 }
 
+priv const DI_JSON_MAX_ENTRIES: u64 = 64
+
+priv fn di_more_entries_label(hidden: u64, singular: str, plural: str) -> str {
+    if hidden == 1 { "… +1 more $singular" } else { "… +$hidden more $plural" }
+}
+
 priv fn di_inspect_json(trimmed: str) -> Option<DevInspectModel> {
     let val = sniff_json_container(trimmed) ?? return .None
     let fields: Vec<DevInspectField> = []
     let (title, status_pill): (str, str) = match val {
         std.json.Value.Object { keys, values } => {
             let n = keys.len()
-            let lim = std.num.min(n, 64)
+            let lim = std.num.min(n, DI_JSON_MAX_ENTRIES)
             for i: u64 in 0..lim {
                 let (disp, cp) = di_json_scalar_summary(values[i])
                 fields.push(DevInspectField { label: keys[i].clone(), value: disp.clone(), copy_value: cp.clone(), section: "Properties" })
+            }
+            if n > lim {
+                fields.push(DevInspectField { label: di_more_entries_label(n - lim, "key", "keys"), value: "", copy_value: "", section: "Properties", is_note: true })
             }
             if n == 0 { fields.push(DevInspectField { label: "(empty)", value: "{}", copy_value: "{}", section: "Properties" }) }
             let u = if n == 1 { "1 key" } else { "$n keys" }
@@ -223,10 +243,13 @@ priv fn di_inspect_json(trimmed: str) -> Option<DevInspectModel> {
         }
         std.json.Value.List { items } => {
             let n = items.len()
-            let lim = std.num.min(n, 64)
+            let lim = std.num.min(n, DI_JSON_MAX_ENTRIES)
             for i: u64 in 0..lim {
                 let (disp, cp) = di_json_scalar_summary(items[i])
                 fields.push(DevInspectField { label: "[$i]", value: disp.clone(), copy_value: cp.clone(), section: "Items" })
+            }
+            if n > lim {
+                fields.push(DevInspectField { label: di_more_entries_label(n - lim, "item", "items"), value: "", copy_value: "", section: "Items", is_note: true })
             }
             if n == 0 { fields.push(DevInspectField { label: "(empty)", value: "[]", copy_value: "[]", section: "Items" }) }
             let u = if n == 1 { "1 item" } else { "$n items" }
@@ -532,16 +555,16 @@ priv fn di_inspect_color(query: str) -> Option<DevInspectModel> {
 }
 
 /// Build a `DevInspectModel` for `query` using `tz_offset_s` for the current local offset,
-/// `target_tz_offset_s` for a timestamp query's target-instant DST offset, and `cron_offsets_s`
-/// for each upcoming cron run's local DST offset.
-priv fn dev_inspect_build_tz(query: str, now_s: i64, tz_offset_s: i64, target_tz_offset_s: Option<i64>, cron_offsets_s: Vec<i64>) -> Option<DevInspectModel> {
+/// `target_tz_offset_s` for a timestamp query's target-instant DST offset, and `cron_runs`
+/// for DST-resolved upcoming cron runs when available.
+priv fn dev_inspect_build_tz(query: str, now_s: i64, tz_offset_s: i64, target_tz_offset_s: Option<i64>, cron_runs: Option<Vec<CronRun>>) -> Option<DevInspectModel> {
     let trimmed = std.text.trim(query)
     if trimmed.len() < 2 { return .None }
     if di_inspect_jwt(trimmed, now_s) is .Some(m) { return .Some(m) }
     if di_inspect_json(trimmed) is .Some(m) { return .Some(m) }
     if di_inspect_url(trimmed) is .Some(m) { return .Some(m) }
     if di_inspect_cidr(trimmed) is .Some(m) { return .Some(m) }
-    if di_inspect_cron(trimmed, now_s, tz_offset_s, cron_offsets_s) is .Some(m) { return .Some(m) }
+    if di_inspect_cron(trimmed, now_s, tz_offset_s, cron_runs) is .Some(m) { return .Some(m) }
     if di_inspect_base64(trimmed) is .Some(m) { return .Some(m) }
     if di_inspect_timestamp(trimmed, now_s, target_tz_offset_s ?? tz_offset_s) is .Some(m) { return .Some(m) }
     di_inspect_color(trimmed)
@@ -549,5 +572,5 @@ priv fn dev_inspect_build_tz(query: str, now_s: i64, tz_offset_s: i64, target_tz
 
 /// Build a `DevInspectModel` for `query` at `now_s` (UTC `tz_offset_s = 0`).
 priv fn dev_inspect_build(query: str, now_s: i64) -> Option<DevInspectModel> {
-    dev_inspect_build_tz(query, now_s, 0, .None, [])
+    dev_inspect_build_tz(query, now_s, 0, .None, .None)
 }

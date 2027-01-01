@@ -96,8 +96,9 @@ pub layer CtlRevealPanelSpy: Panel needs { CtlRevealSpyControl } {
     fn render_screenshot(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, path: str) -> bool {
         let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = path; false
     }
-    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.saved.len(); true }
+    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.presets.len(); true }
     fn read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig { let _ = host; fallback }
+    fn read_glass_preset_name(host: HostHandle) -> str { let _ = host; "" }
     fn toggle_knobs(host: HostHandle, mode: u64) -> bool { let _ = host; let _ = mode; false }
     fn origin(host: HostHandle) -> Option<(f32, f32)> { let _ = host; .None }
     fn positions(host: HostHandle) -> str { let _ = host; "" }
@@ -273,6 +274,103 @@ test "ctl mode --reveal and OpenView deep links skip the hidden mode's grace-per
             assert r_dl == .Ok(DeepLinkOutcome.Opened) && st.mode is ViewMode.Clipboard
             assert CtlRevealSpyControl.tab_requests() == 0
             assert vs.mode_fade_p == 1.0 && CtlRevealSpyControl.events().is_empty()
+        }
+    }
+}
+
+test "ctl run rejects unresolved explicit cmd: and ext: IDs without fallback or state changes" {
+    provide { std.sys.Host, std.sim.SimClockStore, CtlRevealSpyStore, AppTest } {
+        provide { std.sim.SimClock, CtlRevealPanelSpy } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.Linux
+            st.headless = false
+            st.catalog.cat = CatalogIndex.demo()
+            st.catalog.cmds = builtin_commands_for(Platform.Linux)
+            st.catalog.quicklinks = builtin_quicklinks()
+            st.catalog.exts = ExtRegistry.demo()
+            assert ExtRegistry.find_uri(st.catalog.exts, "ext:speedtest/run") is .Some
+            assert OverrideStore.set_ext_on(mut st.overrides, "ext:speedtest/run", false)
+
+            std.sim.ClockCtrl.set_mono(1_000_000_000)
+            st.visible = true
+            app_set_query_plain(mut st, "keepme")
+            app_rebuild_rows(mut st, host)
+            assert st.rows.len() > 1
+            st.selected = 1
+            app_hide(mut st, host)
+            let hidden_q = st.query.clone()
+            let hidden_sel = st.selected
+            CtlRevealSpyControl.clear()
+
+            let cases: Vec<(str, str)> = [
+                ("cmd:timerz", "unknown command: cmd:timerz"),
+                ("  cmd:timerz  ", "unknown command: cmd:timerz"),
+                ("CMD:timerz", "unknown command: CMD:timerz"),
+                ("cmd:", "unknown command: cmd:"),
+                ("cmd:toggle_dock_icon", "cmd:toggle_dock_icon: Unavailable on Linux"),
+                ("ext:missing/notes", "unknown extension command: ext:missing/notes"),
+                ("  ext:missing/notes  ", "unknown extension command: ext:missing/notes"),
+                ("EXT:missing/notes", "unknown extension command: EXT:missing/notes"),
+                ("ext:", "unknown extension command: ext:"),
+                ("ext:speedtest/run", "extension command is disabled: ext:speedtest/run"),
+            ]
+            for (target, want_err) in cases {
+                let req = ctl_req_json("run", CtlRunArgs { command: target.clone(), reveal: true })
+                let resp = ctl_dispatch_live(mut st, mut vs, host, req, std.sys.Clock.now())
+                assert !ctl_response_is_ok(resp) && mcp_response_is_error(resp)
+                assert !resp.contains("Search Files")
+                let parsed = json_parse(resp) ?? std.json.Value.Null
+                assert json_str(parsed, "error") == want_err
+                assert !st.visible && !st.panel.pending_show && st.mode is ViewMode.Root
+                assert st.query == hidden_q && st.selected == hidden_sel
+                assert CtlRevealSpyControl.events().is_empty()
+            }
+
+            // Same guard applies when the target arrives via the `query` field.
+            let r_query = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"query\":\" cmd:timerz \",\"reveal\":true}", std.sys.Clock.now())
+            assert !ctl_response_is_ok(r_query) && !st.visible && !st.panel.pending_show
+            assert CtlRevealSpyControl.events().is_empty()
+
+            // While already visible, unresolved explicit IDs leave mode, query, and selection untouched.
+            st.visible = true
+            app_set_query_plain(mut st, "keepme")
+            app_rebuild_rows(mut st, host)
+            st.selected = 1
+            let keep_uri = root_selected_uri(st)
+            let keep_len = st.rows.len()
+            for (target, want_err) in cases {
+                let req = ctl_req_json("run", CtlRunArgs { command: target.clone(), reveal: true })
+                let resp = ctl_dispatch_live(mut st, mut vs, host, req, std.sys.Clock.now())
+                assert !ctl_response_is_ok(resp) && !resp.contains("Search Files")
+                let parsed = json_parse(resp) ?? std.json.Value.Null
+                assert json_str(parsed, "error") == want_err
+                assert st.visible && st.mode is ViewMode.Root
+                assert st.query == "keepme" && st.selected == 1
+                assert st.rows.len() == keep_len && root_selected_uri(st) == keep_uri
+            }
+
+            // Valid explicit cmd:, valid enabled ext:, and ordinary free-text titles still run.
+            app_hide(mut st, host)
+            let r_cmd = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "  cmd:timers  ", reveal: true }), std.sys.Clock.now())
+            assert ctl_response_is_ok(r_cmd)
+            let d_cmd = json_get(json_parse(r_cmd) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_str(d_cmd, "key") == "cmd:timers" && st.mode is ViewMode.Timers && st.visible
+
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            app_hide(mut st, host)
+            let r_title = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "Timers", reveal: true }), std.sys.Clock.now())
+            assert ctl_response_is_ok(r_title)
+            let d_title = json_get(json_parse(r_title) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_str(d_title, "key") == "cmd:timers" && st.mode is ViewMode.Timers && st.visible
+
+            assert OverrideStore.set_ext_on(mut st.overrides, "ext:speedtest/run", true)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            let r_ext = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "ext:speedtest/run", reveal: true }), std.sys.Clock.now())
+            assert ctl_response_is_ok(r_ext)
+            let d_ext = json_get(json_parse(r_ext) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_str(d_ext, "kind") == "extension" && json_str(d_ext, "key") == "ext:speedtest/run"
         }
     }
 }

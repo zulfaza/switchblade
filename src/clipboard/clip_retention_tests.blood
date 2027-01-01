@@ -305,3 +305,45 @@ test "a clip with an unsaved edit does not expire, and saving it keeps the new t
         assert app_clip_prune_expired(mut st, now_s + 3_600) && !st.overlay.snip_ed.open
     }
 }
+
+test "prune_expired compacts in order, queues victim files in order, and skips reconcile on no-op" {
+    let h = ClipboardHistory.new()
+    h.retention = ClipRetention.Hour
+    let now_s: i64 = 100_000
+    let old_s: i64 = now_s - 3_600
+    let fresh_s: i64 = now_s - 10
+
+    let id1 = clip_next_id(mut h)
+    h.items.push(clip_make_image_entry(id1, "/fixture/exp1.png", 8, 8, 10, old_s))
+    let id2 = clip_next_id(mut h)
+    let pin = clip_make_image_entry(id2, "/fixture/pin.png", 8, 8, 10, old_s)
+    pin.pinned = true
+    h.items.push(pin)
+    let id3 = clip_next_id(mut h)
+    h.items.push(clip_make_entry(id3, "fresh-a", fresh_s))
+    let id4 = clip_next_id(mut h)
+    h.items.push(clip_make_image_entry(id4, "/fixture/exp2.png", 8, 8, 10, old_s - 50))
+    let id5 = clip_next_id(mut h)
+    h.items.push(clip_make_entry(id5, "exp-text", old_s))
+    let id6 = clip_next_id(mut h)
+    h.items.push(clip_make_entry(id6, "fresh-b", fresh_s))
+
+    let _ = clip_stack_push(mut h, id1)
+    let _ = clip_stack_push(mut h, id3)
+    let _ = clip_stack_push(mut h, id4)
+    let rev0 = h.stack_revision
+
+    // No-op before cutoff and under Forever leave stack_revision and items untouched.
+    assert ClipboardHistory.prune_expired(mut h, old_s + 3_500) == 0
+    assert h.stack_revision == rev0 && h.evicted_image_paths.len() == 0
+    h.retention = ClipRetention.Forever
+    assert ClipboardHistory.prune_expired(mut h, now_s + 1_000_000) == 0
+    assert h.stack_revision == rev0
+
+    h.retention = ClipRetention.Hour
+    assert ClipboardHistory.prune_expired(mut h, now_s) == 3
+    assert h.items.len() == 3
+    assert h.items[0].id == id2 && h.items[1].id == id3 && h.items[2].id == id6
+    assert h.evicted_image_paths == ["/fixture/exp1.png", "/fixture/exp2.png"]
+    assert h.paste_stack == [id3] && h.stack_revision == rev0 + 1
+}

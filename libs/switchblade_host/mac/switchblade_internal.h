@@ -15,9 +15,12 @@ void switchblade_http_shutdown(uint64_t host);
 // Glass Knobs HUD panel (knobs_mac.m).
 typedef void (*Gui2KnobsCallback)(void *ctx, int32_t menu_a, int32_t menu_b, const SwitchbladeGlassKnobs *knobs);
 void *gui2_knobs_create(Gui2KnobsCallback cb, void *ctx);
-void  gui2_knobs_sync(void *handle, const SwitchbladeGlassKnobs *knobs);
-void  gui2_knobs_set_visible(void *handle, bool visible, NSRect launcherCardScreenRect);
-void  gui2_knobs_destroy(void *handle);
+void     gui2_knobs_sync(void *handle, const SwitchbladeGlassKnobs *knobs);
+void     gui2_knobs_sync_presets(void *handle, const uint8_t *tsv, size_t len);
+uint64_t gui2_knobs_take_pending_name(void *handle, uint8_t *buf, uint64_t cap);
+bool     gui2_knobs_prompt_active(void);
+void     gui2_knobs_set_visible(void *handle, bool visible, NSRect launcherCardScreenRect);
+void     gui2_knobs_destroy(void *handle);
 
 // Camera capture (camera_mac.m) onto external texture slot SWITCHBLADE_CAMERA_EXTERNAL_SLOT (1).
 typedef void (*Gui2CameraFrameCb)(void *ctx);
@@ -48,6 +51,7 @@ SwitchbladeThumbCache *switchblade_thumbs_create(uint64_t host, bool headless);
 void                   switchblade_thumbs_sync(SwitchbladeThumbCache *tc);
 uint64_t               switchblade_thumbs_resolve(SwitchbladeThumbCache *tc, uint64_t kind, const uint8_t *spec, uint64_t spec_len, uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli, float scale);
 uint64_t               switchblade_thumbs_evict(SwitchbladeThumbCache *tc, const uint8_t *path, uint64_t path_len);
+void                   switchblade_thumbs_release_previews(SwitchbladeThumbCache *tc);
 void                   switchblade_thumbs_destroy(SwitchbladeThumbCache *tc);
 
 // File previews (file_preview_mac.m): a retained first page or frame, NULL for other types or on failure.
@@ -121,6 +125,12 @@ bool     gui2_bluetooth_perm_prompt_active(void);
 // Open Browser Tabs Automation prompt (tabs_mac.m).
 bool     gui2_tabs_perm_prompt_active(void);
 
+// Now Playing Automation permission state and explicit prompt (media_mac.m).
+bool     gui2_media_perm_prompt_active(void);
+bool     gui2_media_perm_take_refocus(void);
+uint64_t gui2_media_perm_bits(void);
+uint64_t gui2_media_manage_access(uint64_t host);
+
 // Shared Automation (Apple Events) permission preflight for a running app identifier (media_mac.m,
 // backed by ae_perm_mac.h). Returns procNotFound without touching TCC when the target is not
 // running, demotes ask_user on the main thread, and bounds silent checks with a single process-wide
@@ -143,7 +153,8 @@ static inline uint32_t desktop_perm_prompt_mask(void) {
            (gui2_notify_perm_prompt_active()       ? (1u << 2) : 0u) |
            (gui2_contacts_perm_prompt_active()     ? (1u << 3) : 0u) |
            (gui2_bluetooth_perm_prompt_active()    ? (1u << 4) : 0u) |
-           (gui2_tabs_perm_prompt_active()         ? (1u << 5) : 0u);
+           (gui2_tabs_perm_prompt_active()         ? (1u << 5) : 0u) |
+           (gui2_media_perm_prompt_active()        ? (1u << 6) : 0u);
 }
 
 static inline void desktop_perm_prompt_reset_on_show(DesktopPermGuard *g, uint32_t active_mask) {
@@ -182,6 +193,7 @@ NSString *gui2_subtask_run_streaming(NSString *exe_path, NSArray<NSString *> *ar
 void     gui2_scripts_push_progress(NSString *tag, uint64_t mode_code, NSString *lines);
 uint64_t gui2_scripts_run_async(void *ctx, Gui2AsyncNotifyCb cb, bool headless, const uint8_t *path, uint64_t path_len, uint64_t mode_code, const uint8_t *arg, uint64_t arg_len, const uint8_t *stdin_text, uint64_t stdin_len, const uint8_t *cwd, uint64_t cwd_len, const uint8_t *sel, uint64_t sel_len);
 void     gui2_scripts_push_result_record(NSString *tag, int exit_code, uint64_t mode_code, NSString *text);
+NSString *ext_augmented_path_string(void);
 
 // Active browser tab & OS deep-link queue (ctl_mac.m, url_mac.m).
 uint64_t gui2_ctl_read_active_browser_tab(pid_t prev_pid, uint8_t *buf, uint64_t cap);

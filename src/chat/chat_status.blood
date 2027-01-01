@@ -1,0 +1,556 @@
+/// The Ask AI status line, one per turn, in the slot between the prompt's wash and its answer: the verb
+/// for what the newest tool is doing, crossed by one soft band of light, then a quiet tally (`3 searches ·
+/// 2 finds`) whose changed digit alone rolls and glows. When the turn ends the verb fades and the tally
+/// glides to the spine. Nothing here moves the answer below it. Events record what changed and when
+/// (`ChatStatus`); every drawn value is a pure function of that record and the frame clock, so a render
+/// never mutates state and headless and Reduce Motion runs show the settled line.
+namespace switchblade
+
+/// Height reserved under every prompt wash, and where the 20 pt text box sits inside it.
+priv const CHAT_STATUS_H: f32 = 34.0
+priv const CHAT_STATUS_TOP: f32 = 6.0
+priv const CHAT_STATUS_TEXT_H: f32 = 20.0
+/// Space from the verb to the tally, between two tally groups, and between a count and its noun.
+priv const CHAT_VERB_GAP: f32 = 13.0
+priv const CHAT_TALLY_GAP: f32 = 15.0
+priv const CHAT_TALLY_DOT_X: f32 = 9.2
+priv const CHAT_NOUN_GAP: f32 = 3.2
+/// How far a word or digit travels as it rolls through its slot, and that slot's soft edge.
+priv const CHAT_ROLL_PT: f32 = 12.0
+priv const CHAT_ROLL_FEATHER: f32 = 3.0
+
+/// A verb stays this long before the next one, and lingers this long once its last tool finishes.
+priv const CHAT_VERB_HOLD_NS: u64 = 300_000_000
+priv const CHAT_VERB_LINGER_NS: u64 = 900_000_000
+/// Springs (seconds) and the time after which each has visibly landed.
+priv const CHAT_ROLL_S: f32 = 0.26
+priv const CHAT_ROLL_NS: u64 = 360_000_000
+priv const CHAT_GLIDE_S: f32 = 0.36
+/// The whole finish: verb out, tally home, ink relaxed. Chat asks for no frames after it.
+priv const CHAT_DONE_NS: u64 = 640_000_000
+priv const CHAT_DONE_LEAD_NS: u64 = 70_000_000
+priv const CHAT_DONE_VERB_NS: u64 = 200_000_000
+priv const CHAT_DONE_INK_NS: u64 = 420_000_000
+priv const CHAT_NOTE_LEAD_NS: u64 = 160_000_000
+priv const CHAT_TALLY_IN_NS: u64 = 240_000_000
+priv const CHAT_GLOW_IN_NS: u64 = 60_000_000
+priv const CHAT_GLOW_OUT_NS: u64 = 900_000_000
+/// The band of light: one pass, its rest, its width, and how far it lifts the verb toward `Ink.Title`.
+priv const CHAT_SHEEN_LEAD_NS: u64 = 300_000_000
+priv const CHAT_SHEEN_SWEEP_NS: u64 = 1_300_000_000
+priv const CHAT_SHEEN_REST_NS: u64 = 450_000_000
+priv const CHAT_SHEEN_W: f32 = 52.0
+priv const CHAT_SHEEN_PEAK: f32 = 0.9
+
+@derive(Eq, Copy)
+pub enum ChatVerb { Thinking, Searching, Finding, Reading, Running, Editing, Writing, Fetching, Planning, Delegating, Working, Waiting, Retrying }
+
+@budget(max_heap_allocs: 0)
+pub fn ChatVerb.label(v: ChatVerb) -> str {
+    match v {
+        ChatVerb.Thinking => "Thinking"
+        ChatVerb.Searching => "Searching"
+        ChatVerb.Finding => "Finding"
+        ChatVerb.Reading => "Reading"
+        ChatVerb.Running => "Running"
+        ChatVerb.Editing => "Editing"
+        ChatVerb.Writing => "Writing"
+        ChatVerb.Fetching => "Fetching"
+        ChatVerb.Planning => "Planning"
+        ChatVerb.Delegating => "Delegating"
+        ChatVerb.Working => "Working"
+        ChatVerb.Waiting => "Waiting"
+        ChatVerb.Retrying => "Retrying…"
+    }
+}
+
+/// What a tool call counts as in the tally.
+@derive(Eq, Copy)
+pub enum ChatToolKind { Search, WebSearch, Find, Read, Command, Edit, Write, Fetch, Plan, Task, Other }
+
+/// Kind of an OpenCode tool name (`bash`, `web_search`, `Needs approval · bash`); `.None` for a bare
+/// permission notice, because the header pill already says it.
+priv fn chat_tool_kind(name: str) -> Option<ChatToolKind> {
+    let raw: str = std.text.trim(name)
+    let from: u64 = if raw.starts_with("Needs approval") { (find_sub_from(raw, "· ", 0) ?? return .None) + "· ".len() } else { 0 }
+    .Some(match std.text.lower(std.text.trim(raw[from..raw.len()])) {
+        "grep" | "search" | "codesearch" | "code_search" => ChatToolKind.Search
+        "websearch" | "web_search" => ChatToolKind.WebSearch
+        "glob" | "find" | "list" | "ls" => ChatToolKind.Find
+        "read" => ChatToolKind.Read
+        "execute" | "bash" | "shell" => ChatToolKind.Command
+        "edit" | "multiedit" | "patch" | "apply_patch" => ChatToolKind.Edit
+        "write" => ChatToolKind.Write
+        "webfetch" | "web_fetch" | "fetch" => ChatToolKind.Fetch
+        "todowrite" | "todoread" => ChatToolKind.Plan
+        "task" | "subagent" => ChatToolKind.Task
+        _ => ChatToolKind.Other
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChatToolKind.verb(k: ChatToolKind) -> ChatVerb {
+    match k {
+        ChatToolKind.Search | ChatToolKind.WebSearch => ChatVerb.Searching
+        ChatToolKind.Find => ChatVerb.Finding
+        ChatToolKind.Read => ChatVerb.Reading
+        ChatToolKind.Command => ChatVerb.Running
+        ChatToolKind.Edit => ChatVerb.Editing
+        ChatToolKind.Write => ChatVerb.Writing
+        ChatToolKind.Fetch => ChatVerb.Fetching
+        ChatToolKind.Plan => ChatVerb.Planning
+        ChatToolKind.Task => ChatVerb.Delegating
+        ChatToolKind.Other => ChatVerb.Working
+    }
+}
+
+/// The noun for one call and the ending that makes it plural.
+@budget(max_heap_allocs: 0)
+pub fn ChatToolKind.noun(k: ChatToolKind) -> (str, str) {
+    match k {
+        ChatToolKind.Search => ("search", "es")
+        ChatToolKind.WebSearch => ("web search", "es")
+        ChatToolKind.Find => ("find", "s")
+        ChatToolKind.Read => ("read", "s")
+        ChatToolKind.Command => ("command", "s")
+        ChatToolKind.Edit => ("edit", "s")
+        ChatToolKind.Write => ("write", "s")
+        ChatToolKind.Fetch => ("fetch", "es")
+        ChatToolKind.Plan => ("plan update", "s")
+        ChatToolKind.Task => ("task", "s")
+        ChatToolKind.Other => ("tool", "s")
+    }
+}
+
+/// The verb on show, the one it replaced, and at most one waiting for its turn. `slot` is the widest verb
+/// seen this turn: the tally stands clear of it, so a shorter verb never pulls the tally back.
+@derive(Copy)
+pub struct ChatVerbs {
+    pub word: ChatVerb = ChatVerb.Thinking
+    pub prev: ChatVerb = ChatVerb.Thinking
+    pub at_ns: u64 = 0
+    /// The verb waiting to take over, and when it may (0: nothing waiting).
+    pub next: ChatVerb = ChatVerb.Thinking
+    pub next_at_ns: u64 = 0
+    /// When an idle line drifts back to `Thinking` (0: something is still at work).
+    pub idle_at_ns: u64 = 0
+    pub slot: ChatVerb = ChatVerb.Thinking
+    pub slot_prev: ChatVerb = ChatVerb.Thinking
+    pub slot_at_ns: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChatVerbs.turn(v: ChatVerbs, verb: ChatVerb, at_ns: u64) -> ChatVerbs {
+    let out = v
+    out.prev = v.word
+    out.word = verb
+    out.at_ns = at_ns
+    out.next_at_ns = 0
+    if !(verb is ChatVerb.Retrying) && chat_approx_width(verb.label(), 1) > chat_approx_width(v.slot.label(), 1) {
+        out.slot_prev = v.slot
+        out.slot = verb
+        out.slot_at_ns = at_ns
+    }
+    out
+}
+
+/// The verbs with nothing waiting: what to show when no later frame is coming.
+@budget(max_heap_allocs: 0)
+pub fn ChatVerbs.settled(v: ChatVerbs) -> ChatVerbs {
+    if v.next_at_ns == 0 { v } else { v.turn(v.next, v.next_at_ns) }
+}
+
+/// The verbs as they stand at `t_ns`: a waiting verb moves in once its time has come, and an idle line
+/// returns to `Thinking` after that.
+@budget(max_heap_allocs: 0)
+pub fn ChatVerbs.at(v: ChatVerbs, t_ns: u64) -> ChatVerbs {
+    if t_ns < v.next_at_ns { return v }
+    let cur = v.settled()
+    let idle_ns = std.num.max(cur.idle_at_ns, cur.at_ns + CHAT_VERB_HOLD_NS)
+    if cur.idle_at_ns == 0 || t_ns < idle_ns { return cur }
+    cur.idle_at_ns = 0
+    if cur.word is ChatVerb.Thinking { cur } else { cur.turn(ChatVerb.Thinking, idle_ns) }
+}
+
+/// Ask for `verb`. It waits until the current one has been up for `CHAT_VERB_HOLD_NS`, and a newer
+/// request takes its place, so a burst of calls reads as a few calm words.
+@budget(max_heap_allocs: 0)
+pub fn ChatVerbs.want(mut v: ChatVerbs, verb: ChatVerb, now_ns: u64) {
+    let cur = v.at(now_ns)
+    cur.idle_at_ns = 0
+    cur.next = verb
+    cur.next_at_ns = if cur.word == verb { 0 } else { std.num.max(now_ns, cur.at_ns + CHAT_VERB_HOLD_NS) }
+    v = cur.at(now_ns)
+}
+
+/// Nothing is at work: linger on the last verb, then drift back to `Thinking`. Repeats never postpone it.
+@budget(max_heap_allocs: 0)
+pub fn ChatVerbs.idle(mut v: ChatVerbs, now_ns: u64) {
+    v = v.at(now_ns)
+    if v.idle_at_ns == 0 { v.idle_at_ns = now_ns + CHAT_VERB_LINGER_NS }
+}
+
+/// One counted tool kind, with what its digit roll, glow and change of width started from.
+@derive(Copy)
+pub struct ChatTally {
+    pub kind: ChatToolKind
+    pub n: u64
+    pub born_ns: u64 = 0
+    pub bump_ns: u64 = 0
+    pub roll_x: f32 = 0.0
+    pub roll_v: f32 = 0.0
+    pub glow: f32 = 0.0
+    /// The count whose digits and plural the group is still widening from, and when that began.
+    pub wide_n: u64 = 1
+    pub wide_ns: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_digits(n: u64) -> u64 {
+    loop (left: u64 = n / 10, d: u64 = 1) { if left == 0 { break d }; continue(left / 10, d + 1) }
+}
+
+/// The rolling count at `clock`: the number itself at rest, a fraction between two while it turns.
+@budget(max_heap_allocs: 0)
+pub fn ChatTally.roll(e: ChatTally, clock: ChatClock) -> ui.motion.Pose {
+    let p = chat_anim_p(e.bump_ns, CHAT_ROLL_NS, clock)
+    if p >= 1.0 { return ui.motion.Pose { x: e.n.to_f32(), v: 0.0 } }
+    ui.motion.sample(ui.motion.Spring { duration: CHAT_ROLL_S, bounce: 0.0 }, e.roll_x, e.roll_v, e.n.to_f32(), p * 0.36)
+}
+
+/// How brightly the changed digit glows, `0..1`: up in 60 ms from wherever it was, then a long fade.
+@budget(max_heap_allocs: 0)
+pub fn ChatTally.glow_at(e: ChatTally, clock: ChatClock) -> f32 {
+    if !clock.motion || e.bump_ns == 0 { return 0.0 }
+    let up = chat_anim_p(e.bump_ns, CHAT_GLOW_IN_NS, clock)
+    if up < 1.0 { return e.glow + (1.0 - e.glow) * chat_smooth(up) }
+    1.0 - chat_ease_out(chat_anim_p(e.bump_ns + CHAT_GLOW_IN_NS, CHAT_GLOW_OUT_NS, clock))
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChatTally.count_to(mut e: ChatTally, n: u64, now_ns: u64) {
+    if n == e.n { return () }
+    let clock = ChatClock { t_ns: now_ns, motion: true }
+    let pose = e.roll(clock)
+    e.glow = e.glow_at(clock)
+    e.roll_x = pose.x
+    e.roll_v = pose.v
+    e.bump_ns = now_ns
+    if chat_digits(n) != chat_digits(e.n) || (n == 1) != (e.n == 1) {
+        e.wide_n = e.n
+        e.wide_ns = now_ns
+    }
+    e.n = n
+}
+
+/// Calls of `kind` in `tools`. A permission notice counts only until its own tool call is listed.
+priv fn chat_count_tools(tools: Vec<ToolPill>, kind: ChatToolKind) -> u64 {
+    let calls: u64 = 0
+    let asks: u64 = 0
+    for t in tools {
+        if chat_tool_kind(t.name) is .Some(k) && k == kind {
+            if std.text.trim(t.name).starts_with("Needs approval") { asks += 1 } else { calls += 1 }
+        }
+    }
+    if calls > 0 { calls } else { asks }
+}
+
+/// Recount `tools` in first-seen order, carrying each kind's motion over and starting it where a count changed.
+priv fn chat_tally_sync(mut tally: Vec<ChatTally>, tools: Vec<ToolPill>, now_ns: u64) {
+    let out: Vec<ChatTally> = []
+    for t in tools {
+        let kind = chat_tool_kind(t.name) ?? continue
+        if out.any(|e: ChatTally| -> bool { e.kind == kind }) { continue }
+        let n = chat_count_tools(tools, kind)
+        let entry = ChatTally { kind, n, born_ns: now_ns, bump_ns: now_ns, roll_x: (n - 1).to_f32(), wide_n: n }
+        for old in tally {
+            if old.kind == kind {
+                entry = old
+                entry.count_to(n, now_ns)
+            }
+        }
+        out.push(entry)
+    }
+    tally = out
+}
+
+/// One turn's status record, kept on its `ChatTurn` so an older line never collapses or changes.
+pub struct ChatStatus {
+    pub born_ns: u64 = 0
+    /// When the turn ended (0 while it is live, or when it ended with nothing to animate).
+    pub done_ns: u64 = 0
+    pub verbs: ChatVerbs = ChatVerbs {}
+    pub tally: Vec<ChatTally> = []
+    /// What `Retrying` says: the newest retry's attempt and reason (`session.status` or `session.retry.scheduled`).
+    pub retry: str = ""
+    /// What a finished turn that ran no tools says instead: `Answered in 4s` or `Stopped`.
+    pub note: str = ""
+}
+
+priv fn chat_want_verb(mut st: ChatState, verb: ChatVerb, now_ns: u64) {
+    if !chat_is_live(st) || st.turns.len() == 0 { return () }
+    st.turns[st.turns.len() - 1].status.verbs.want(verb, now_ns)
+}
+
+/// The turn is reasoning, or its last tool finished and nothing has followed yet.
+priv fn chat_idle_verb(mut st: ChatState, now_ns: u64) {
+    if !chat_is_live(st) || st.turns.len() == 0 { return () }
+    st.turns[st.turns.len() - 1].status.verbs.idle(now_ns)
+}
+
+/// Follow a change in `st.tools`: recount the tally and show the newest tool still at work, or drift back
+/// to `Thinking` once none has been for a while.
+priv fn chat_status_tools(mut st: ChatState, now_ns: u64) {
+    if st.turns.len() == 0 { return () }
+    chat_tally_sync(mut st.turns[st.turns.len() - 1].status.tally, st.tools, now_ns)
+    let i = st.tools.len()
+    while i > 0 {
+        i -= 1
+        let t = st.tools[i]
+        if t.state == ToolState.NeedsApproval {
+            chat_want_verb(mut st, ChatVerb.Waiting, now_ns)
+            return ()
+        }
+        if t.state == ToolState.Running {
+            let verb = if chat_tool_kind(t.name) is .Some(k) { k.verb() } else { ChatVerb.Working }
+            chat_want_verb(mut st, verb, now_ns)
+            return ()
+        }
+    }
+    chat_idle_verb(mut st, now_ns)
+}
+
+/// Stamp the end of the live turn so its line can settle. Call before `phase` leaves the live states.
+priv fn chat_status_finish(mut st: ChatState, note: str, now_ns: u64) {
+    if !chat_is_live(st) || st.turns.len() == 0 { return () }
+    st.motion.done_ns = now_ns
+    let li = st.turns.len() - 1
+    let verbs = st.turns[li].status.verbs.at(now_ns)
+    verbs.next_at_ns = 0
+    verbs.idle_at_ns = 0
+    st.turns[li].status.verbs = verbs
+    st.turns[li].status.done_ns = now_ns
+    st.turns[li].status.note = note.clone()
+}
+
+/// `Answered in 4s`, or `Answered in 1m 5s`.
+priv fn chat_answered_note(started_ns: u64, now_ns: u64) -> str {
+    let ns = if now_ns > started_ns { now_ns - started_ns } else { 0 }
+    let s = std.num.max((ns + 500_000_000) / 1_000_000_000, 1)
+    if s < 60 { "Answered in ${s}s" } else { "Answered in ${s / 60}m ${s % 60}s" }
+}
+
+/// True when the newest turn failed before it had anything to show, so the error takes over its slot.
+@budget(max_heap_allocs: 0)
+priv fn chat_status_unused(st: ChatState) -> bool {
+    let n = st.turns.len()
+    n > 0 && st.phase == ChatPhase.Failed && st.turns[n - 1].raw_md.len() == 0 && st.turns[n - 1].status.tally.len() == 0
+}
+
+/// Smooth 0..1 ramp with flat ends.
+@budget(max_heap_allocs: 0)
+priv fn chat_smooth(p: f32) -> f32 {
+    let u = clamp_unit(p)
+    u * u * (3.0 - 2.0 * u)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Share of a critically damped spring covered `dur_ns` after `born_ns`; exactly 1 once it has landed.
+@budget(max_heap_allocs: 0)
+priv fn chat_spring_p(born_ns: u64, duration: f32, dur_ns: u64, clock: ChatClock) -> f32 {
+    let p = chat_anim_p(born_ns, dur_ns, clock)
+    if p >= 1.0 { return 1.0 }
+    let dt = p * (dur_ns.to_f64() / 1_000_000_000.0).to_f32()
+    ui.motion.sample(ui.motion.Spring { duration, bounce: 0.0 }, 0.0, 0.0, 1.0, dt).x
+}
+
+/// Centre of the band of light over a verb slot `span` wide, or `.None` while it rests and with motion off.
+/// It runs on the turn's own clock, so tool calls never restart it, and starts and ends clear of the text.
+@budget(max_heap_allocs: 0)
+priv fn chat_sheen_x(born_ns: u64, span: f32, clock: ChatClock) -> Option<f32> {
+    let from = born_ns + CHAT_SHEEN_LEAD_NS
+    if !clock.motion || clock.t_ns < from { return .None }
+    let at = (clock.t_ns - from) % (CHAT_SHEEN_SWEEP_NS + CHAT_SHEEN_REST_NS)
+    if at >= CHAT_SHEEN_SWEEP_NS { return .None }
+    let u = at.to_f32() / CHAT_SHEEN_SWEEP_NS.to_f32()
+    .Some(CHAT_PAD_X - CHAT_SHEEN_W * 0.5 + (span + CHAT_SHEEN_W) * (0.45 * u + 0.55 * chat_smooth(u)))
+}
+
+/// Opaque sRGB ink `t` of the way from `a` to `b`.
+@budget(max_heap_allocs: 0)
+priv fn chat_ink_mix(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let u = clamp_unit(t)
+    [chat_byte_mix(a[0], b[0], u), chat_byte_mix(a[1], b[1], u), chat_byte_mix(a[2], b[2], u), chat_byte_mix(a[3], b[3], u)]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_byte_mix(a: u8, b: u8, t: f32) -> u8 { (chat_lerp(a.to_f32(), b.to_f32(), t) + 0.5).to_u8() }
+
+@budget(max_heap_allocs: 0)
+priv fn chat_status_ink(th: Palette, ink: Ink) -> [u8; 4] {
+    let (r, g, b, a) = th.glyph_rgba(ink, State.Rest)
+    [r, g, b, a]
+}
+
+/// A status text run at opacity `a`, drawn `dy` from its rest. A rolling run passes its stationary slot as
+/// `clip` with a soft edge, which every host honors.
+@budget(max_heap_allocs: 0)
+priv fn chat_status_run(vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, text: (u32, u32), weight: u8, ink: [u8; 4], a: f32, dy: f32) -> ui.TextRun {
+    let (off, len) = text
+    let run = ui.text_run(r, clip, off, len, TYPE_CHIP, weight, 0, ink[0], ink[1], ink[2], view_fade_a8(ink[3], vs.fade * a))
+    if dy != 0.0 { run.fade_y = CHAT_ROLL_FEATHER }
+    run.shifted(0.0, dy, 0.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_emit_status_text(mut vs: LauncherViewState, x: f32, ty: f32, w: f32, clip: ui.Rect, text: str, ink: [u8; 4], a: f32, dy: f32) {
+    if a * vs.fade <= 0.004 || clip.w <= 0.0 || clip.h <= 0.0 { return () }
+    let span = view_push_text(mut vs.text, text)
+    vs.buffers.runs.push(chat_status_run(vs, ui.Rect { x, y: ty, w: w + 6.0, h: CHAT_STATUS_TEXT_H }, clip, span, 0, ink, a, dy))
+}
+
+/// The verb, then the same glyphs in the title ink seen only through the band of light: a tagged clip
+/// `[left, right, feather, -1]`, which Metal, D3D12 and wgpu all shade as `smoothstep * smoothstep`.
+@budget(max_heap_allocs: 0)
+priv fn chat_emit_verb(mut vs: LauncherViewState, text: str, w: f32, ty: f32, clip: ui.Rect, a: f32, dy: f32, sheen: Option<f32>) {
+    if a * vs.fade <= 0.004 || clip.w <= 0.0 || clip.h <= 0.0 { return () }
+    let r = ui.Rect { x: CHAT_PAD_X, y: ty, w: std.num.min(w + 6.0, PANEL_W - CHAT_PAD_X * 2.0), h: CHAT_STATUS_TEXT_H }
+    let span = view_push_text(mut vs.text, text)
+    vs.buffers.runs.push(chat_status_run(vs, r, clip, span, 1, chat_status_ink(vs.th, Ink.Quiet), a, dy))
+    let n = vs.buffers.clips.len()
+    if sheen is .Some(x) && n < ui.MAX_CLIPS {
+        let half = CHAT_SHEEN_W * 0.5
+        let lit = chat_status_run(vs, r, clip, span, 1, chat_status_ink(vs.th, Ink.Title), a * CHAT_SHEEN_PEAK, dy)
+        vs.buffers.clips.push(ui.ClipRect { rect: lit.clip, radii: std.simd.f32x4.from_array([x - half, x + half, half, -1.0]) })
+        lit.clip = storage_ref(n.to_u32())
+        lit.align = lit.align | ui.RUN_CLIP_INDEX
+        vs.buffers.runs.push(lit)
+    }
+}
+
+/// The count in fixed-width cells. Only a digit that differs from the last count rolls and takes the glow.
+@budget(max_heap_allocs: 0)
+priv fn chat_emit_digits(mut vs: LauncherViewState, e: ChatTally, x: f32, ty: f32, cell: f32, vp_clip: ui.Rect, ink: [u8; 4], a: f32, glow: f32, clock: ChatClock) needs { TextMeasure } {
+    let v = e.roll(clock).x
+    let rolling = (v - e.n.to_f32()).abs() > 0.004
+    let lit = chat_ink_mix(ink, chat_status_ink(vs.th, Ink.Title), glow)
+    let places = chat_digits(e.n)
+    let pow: u64 = 1
+    for i: u64 in 0..places {
+        let sx = x + (places - 1 - i).to_f32() * cell
+        let changed = e.n <= pow || (e.n / pow) % 10 != ((e.n - 1) / pow) % 10
+        let tone = if changed { lit } else { ink }
+        if !rolling || !changed {
+            let face = storage_digit_face((e.n / pow) % 10)
+            let w = view_text_w(face, TYPE_CHIP, 0)
+            chat_emit_status_text(mut vs, sx + (cell - w) * 0.5, ty, w, vp_clip, face, tone, a, 0.0)
+        } else {
+            // A higher place turns only as the one below it carries, over the last unit before the change.
+            let p = pow.to_f32()
+            let whole = (v / p + 0.000001).floor()
+            let part = std.num.clamp(v - whole * p - (p - 1.0), 0.0, 1.0)
+            let slot = ui.slab.clip_to(vp_clip, ui.Rect { x: sx - 0.5, y: ty + 2.0, w: cell + 1.0, h: CHAT_STATUS_TEXT_H - 4.0 })
+            for k: u64 in 0..2 {
+                let num = whole + k.to_f32()
+                if num < 1.0 { continue }
+                let dy = (k.to_f32() - part) * CHAT_ROLL_PT
+                let face = storage_digit_face(num.to_u64() % 10)
+                let w = view_text_w(face, TYPE_CHIP, 0)
+                chat_emit_status_text(mut vs, sx + (cell - w) * 0.5, ty, w, slot, face, tone, a * chat_smooth(1.0 - dy.abs() / CHAT_ROLL_PT), dy)
+            }
+        }
+        pow *= 10
+    }
+}
+
+priv fn chat_tally_w(kind: ChatToolKind, n: u64, cell: f32) -> f32 needs { TextMeasure } {
+    let (noun, plural) = kind.noun()
+    let end = if n == 1 { 0.0 } else { view_text_w(plural, TYPE_CHIP, 0) }
+    chat_digits(n).to_f32() * cell + CHAT_NOUN_GAP + view_text_w(noun, TYPE_CHIP, 0) + end
+}
+
+/// `3 searches · 2 finds · 8 reads` from `x`, `relax` of the way from its live ink to its finished one.
+priv fn chat_emit_tally(mut vs: LauncherViewState, tally: Vec<ChatTally>, x: f32, ty: f32, vp_clip: ui.Rect, a: f32, relax: f32, clock: ChatClock) needs { TextMeasure } {
+    let cell = view_text_w("0", TYPE_CHIP, 0)
+    let ink = chat_ink_mix(chat_status_ink(vs.th, Ink.Quiet), chat_status_ink(vs.th, Ink.Faint), relax)
+    let gx = x
+    for i: u64 in 0..tally.len() {
+        let e = tally[i]
+        let grow = chat_spring_p(e.wide_ns, CHAT_ROLL_S, CHAT_ROLL_NS, clock)
+        let w = chat_lerp(chat_tally_w(e.kind, e.wide_n, cell), chat_tally_w(e.kind, e.n, cell), grow)
+        if gx + w > PANEL_W - CHAT_PAD_X { break () }
+        let ga = a * chat_smooth(chat_anim_p(e.born_ns, CHAT_TALLY_IN_NS, clock))
+        if i > 0 { chat_emit_status_text(mut vs, gx - CHAT_TALLY_DOT_X, ty, view_text_w("·", TYPE_CHIP, 0), vp_clip, "·", ink, ga * 0.7, 0.0) }
+        chat_emit_digits(mut vs, e, gx, ty, cell, vp_clip, ink, ga, e.glow_at(clock) * (1.0 - relax), clock)
+        let (noun, plural) = e.kind.noun()
+        let nx = gx + chat_lerp(chat_digits(e.wide_n).to_f32(), chat_digits(e.n).to_f32(), grow) * cell + CHAT_NOUN_GAP
+        let nw = view_text_w(noun, TYPE_CHIP, 0)
+        chat_emit_status_text(mut vs, nx, ty, nw, vp_clip, noun, ink, ga, 0.0)
+        if e.n != 1 {
+            let pa = if e.wide_n == 1 { chat_smooth(grow) } else { 1.0 }
+            chat_emit_status_text(mut vs, nx + nw, ty, view_text_w(plural, TYPE_CHIP, 0), vp_clip, plural, ink, ga * pa, 0.0)
+        }
+        gx += w + CHAT_TALLY_GAP
+    }
+}
+
+/// One turn's line with its text box at `ty`. `quiet` (an AI command's result) leaves out the tally and note.
+priv fn chat_emit_status(mut vs: LauncherViewState, s: ChatStatus, live: bool, quiet: bool, ty: f32, vp_clip: ui.Rect, clock: ChatClock) needs { TextMeasure } {
+    let out = if live { 0.0 } else { chat_smooth(chat_anim_p(s.done_ns, CHAT_DONE_VERB_NS, clock)) }
+    let relax = if live { 0.0 } else { chat_smooth(chat_anim_p(s.done_ns, CHAT_DONE_INK_NS, clock)) }
+    let home = if live || s.done_ns == 0 { relax } else { chat_spring_p(s.done_ns + CHAT_DONE_LEAD_NS, CHAT_GLIDE_S, CHAT_DONE_NS - CHAT_DONE_LEAD_NS, clock) }
+    let v = if clock.motion { s.verbs.at(clock.t_ns) } else { s.verbs.settled() }
+    let roll = chat_spring_p(v.at_ns, CHAT_ROLL_S, CHAT_ROLL_NS, clock)
+    // A verb that grew the slot as the first tool arrived places the tally instead of moving it.
+    let first_ns = if s.tally.len() > 0 { s.tally[0].born_ns } else { 0 }
+    let widen = if first_ns >= v.slot_at_ns { 1.0 } else { chat_spring_p(v.slot_at_ns, CHAT_ROLL_S, CHAT_ROLL_NS, clock) }
+    let slot_w = chat_lerp(view_text_w(v.slot_prev.label(), TYPE_CHIP, 1), view_text_w(v.slot.label(), TYPE_CHIP, 1), widen)
+    if out < 1.0 {
+        let note = if s.retry.len() > 0 { chat_clamp_80(s.retry) } else { ChatVerb.Retrying.label() }
+        let word = if v.word is ChatVerb.Retrying { note.clone() } else { v.word.label() }
+        let word_w = view_text_w(word, TYPE_CHIP, 1)
+        let sheen = chat_sheen_x(s.born_ns, slot_w, clock)
+        let word_sheen: Option<f32> = if v.word is ChatVerb.Retrying { .None } else { sheen }
+        if roll >= 1.0 {
+            chat_emit_verb(mut vs, word, word_w, ty, vp_clip, 1.0 - out, 0.0, word_sheen)
+        } else {
+            let prev = if v.prev is ChatVerb.Retrying { note } else { v.prev.label() }
+            let prev_w = view_text_w(prev, TYPE_CHIP, 1)
+            let prev_sheen: Option<f32> = if v.prev is ChatVerb.Retrying { .None } else { sheen }
+            let slot = ui.slab.clip_to(vp_clip, ui.Rect { x: CHAT_PAD_X - 2.0, y: ty + 1.5, w: std.num.max(word_w, prev_w) + 8.0, h: CHAT_STATUS_TEXT_H - 3.0 })
+            let gone = clamp_unit(1.0 - roll * 1.5)
+            chat_emit_verb(mut vs, prev, prev_w, ty, slot, gone * gone * (1.0 - out), -CHAT_ROLL_PT * roll, prev_sheen)
+            chat_emit_verb(mut vs, word, word_w, ty, slot, clamp_unit(roll * 1.35 - 0.35) * (1.0 - out), CHAT_ROLL_PT * (1.0 - roll), word_sheen)
+        }
+    }
+    if quiet { return () }
+    if s.tally.len() > 0 {
+        // A retry note can run the width of the panel, so the tally makes way for it.
+        let retry = if v.word is ChatVerb.Retrying { roll } else if v.prev is ChatVerb.Retrying { 1.0 - roll } else { 0.0 }
+        let x = CHAT_PAD_X + (slot_w + CHAT_VERB_GAP) * (1.0 - home)
+        chat_emit_tally(mut vs, s.tally, x, ty, vp_clip, 1.0 - retry * (1.0 - relax), relax, clock)
+    } else if !live && s.note.len() > 0 {
+        let a = chat_smooth(chat_anim_p(s.done_ns + CHAT_NOTE_LEAD_NS, CHAT_TALLY_IN_NS, clock))
+        chat_emit_status_text(mut vs, CHAT_PAD_X, ty, view_text_w(s.note, TYPE_CHIP, 0), vp_clip, s.note, chat_status_ink(vs.th, Ink.Faint), a, 0.0)
+    }
+}
+
+/// Every visible turn's status line, each in the slot under its own prompt.
+priv fn chat_emit_statuses(mut vs: LauncherViewState, chat: ChatState, vp_top: f32, vp_clip: ui.Rect, scroll_y: f32, clock: ChatClock) needs { TextMeasure } {
+    let sy = snap_scroll_y(scroll_y)
+    let base_fade = vs.fade
+    let n = chat.turns.len()
+    for card in chat.cards {
+        let ti = card.turn_idx.to_u64()
+        let y = vp_top + CHAT_VP_PAD_TOP + card.bot_y - sy + CHAT_STATUS_TOP
+        if ti >= n || y > CHAT_VP_BOTTOM || y + CHAT_STATUS_TEXT_H < vp_top { continue }
+        let newest = ti + 1 == n
+        if newest && chat_status_unused(chat) { continue }
+        let (a, dy) = if newest { chat_entry_fx(chat_anim_p(chat.turns[ti].status.born_ns, CHAT_ENTRY_NS, clock)) } else { chat_entry_fx(1.0) }
+        vs.fade = base_fade * a
+        chat_emit_status(mut vs, chat.turns[ti].status, newest && ChatState.is_live(chat), chat.result_title.len() > 0, y + dy, vp_clip, clock)
+    }
+    vs.fade = base_fade
+}

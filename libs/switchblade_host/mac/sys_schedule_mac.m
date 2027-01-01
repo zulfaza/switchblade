@@ -595,7 +595,7 @@ uint64_t switchblade_mac_permissions_status(void) {
         EKAuthorizationStatus ek = [EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent];
         uint64_t cal = (ek == EKAuthorizationStatusFullAccess) ? 1uLL
                      : (ek == EKAuthorizationStatusNotDetermined) ? 0uLL : 2uLL;
-        return ax | (cam << 2) | (cal << 4) | (gui2_contacts_perm_bits() << 6);
+        return ax | (cam << 2) | (cal << 4) | (gui2_contacts_perm_bits() << 6) | (gui2_media_perm_bits() << 9);
     }
 }
 

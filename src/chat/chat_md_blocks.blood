@@ -1,0 +1,451 @@
+/// GFM block layout, safe link handling, and line/span decorations for Ask AI Chat.
+/// Keeps `chat_md.blood` and `view_chat.blood` focused and under the per-file line cap.
+namespace switchblade
+
+priv const CHAT_BODY_PT: f32 = 13.5
+priv const CHAT_RULE_H: f32 = 1.0
+priv const CHAT_RULE_GAP: f32 = 10.0
+priv const CHAT_QUOTE_MAX_DEPTH: u64 = 4
+priv const CHAT_QUOTE_STEP: f32 = 12.0
+priv const CHAT_QUOTE_BAR_W: f32 = 2.0
+priv const CHAT_QUOTE_TEXT_PAD: f32 = 2.0
+priv const CHAT_TASK_BOX: f32 = 13.0
+priv const CHAT_TASK_W: f32 = 19.0
+priv const CHAT_TASK_RADIUS: f32 = 3.5
+
+/// One rendered clickable link rect in the Chat transcript, recorded each frame in `vs.chat_links`.
+@derive(Eq)
+pub struct ChatLinkHit {
+    pub rect: ui.Rect
+    pub url: str
+}
+
+/// True when `url` is a safe `http://`, `https://`, or `mailto:` link for Ask AI: strictly rejects
+/// `javascript:`, `data:`, `file:`, other custom schemes, raw spaces, ASCII control bytes, and
+/// URLs at or above `OPEN_URL_MAX_BYTES`.
+priv fn chat_link_url_allowed(url: str) -> bool {
+    let n = url.len()
+    if n == 0 || n >= OPEN_URL_MAX_BYTES { return false }
+    for i: u64 in 0..n {
+        let b = url.byte(i)
+        if b <= ' ' || b == 0x7F { return false }
+    }
+    let ok_scheme = (n > 8 && md_starts_with_ci(url, "https://"))
+        || (n > 7 && md_starts_with_ci(url, "http://"))
+        || (n > 7 && md_starts_with_ci(url, "mailto:"))
+    ok_scheme && open_url_allowed(url)
+}
+
+/// Open a clicked Ask AI link through `open_url_opened`, surfacing a toast if blocked or refused.
+priv fn app_chat_open_link(mut st: LauncherState, url: str, now_ns: u64) needs { AppServices } {
+    if !chat_link_url_allowed(url) || !open_url_opened(url) {
+        app_set_toast(mut st, "Couldn't open link", now_ns)
+    }
+}
+
+/// Hit-test a rendered link inside the visible Chat transcript viewport.
+priv fn hit_test_chat_link(vs: LauncherViewState, px: f32, py: f32, chat: ChatState) -> Option<str> {
+    let vp_top = chat_viewport_top(chat)
+    if py < vp_top || py > CHAT_VP_BOTTOM { return .None }
+    for hit in vs.chat_links {
+        if hit_test_rect(hit.rect, 1.5, px, py) { return .Some(hit.url.clone()) }
+    }
+    .None
+}
+
+/// Map one parsed `MdRun` to its Chat run style and validated link URL (empty when unsafe or absent).
+priv fn chat_inline_run_style(run: MdRun, base: ChatRunStyle, strong: ChatRunStyle) -> (ChatRunStyle, str) {
+    let style = match run.style {
+        MdStyle.Plain => base
+        MdStyle.Strong => strong
+        MdStyle.Emphasis => chat_style_emphasis(base)
+        MdStyle.StrongEmphasis => chat_style_emphasis(strong)
+        MdStyle.Code => chat_style_code_chip()
+    }
+    style.strike = run.strike
+    let url = if run.url.len() > 0 && chat_link_url_allowed(run.url) { run.url.clone() } else { "" }
+    if url.len() > 0 && !style.chip {
+        style.ink = Ink.Link
+    } else if run.strike && !style.chip && style.ink == Ink.Text {
+        style.ink = Ink.Quiet
+    }
+    (style, url)
+}
+
+/// Restrained editorial font size (pt) for ATX heading levels 1..=6 over 13.5 pt Chat prose.
+@budget(max_heap_allocs: 0)
+priv fn chat_heading_size(level: u8) -> f32 {
+    match level {
+        1 => 17.5
+        2 => 15.5
+        3 => 14.0
+        4 => 13.5
+        5 => 12.5
+        _ => 12.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_heading_line_h(level: u8) -> f32 {
+    match level {
+        1 => 26.0
+        2 => 24.0
+        3 | 4 => 22.0
+        _ => 20.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_heading_gaps(level: u8) -> (f32, f32) {
+    match level {
+        1 => (14.0, 5.0)
+        2 => (12.0, 4.0)
+        3 => (10.0, 3.0)
+        4 => (9.0, 2.0)
+        _ => (8.0, 2.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_heading_style(level: u8) -> ChatRunStyle {
+    match level {
+        1 | 2 | 3 => chat_style(2, Ink.Title)
+        4 => chat_style(1, Ink.Title)
+        5 => chat_style(1, Ink.Text)
+        _ => chat_style(1, Ink.Quiet)
+    }
+}
+
+/// ATX heading (H1..H6): distinct size, weight, ink, and vertical rhythm; skips empty headings.
+priv fn cx_md_heading(mut cx: ChatLayoutCx, level: u64, text: str) {
+    if text.len() == 0 { return () }
+    let lvl: u8 = std.num.clamp(level, 1, 6).to_u8()
+    let (top_gap, bot_gap) = chat_heading_gaps(lvl)
+    if !cx.at_answer_start { cx.y = cx.y + top_gap }
+    cx.pending_gap = false
+    cx.l_heading = lvl
+    cx.l_h = chat_heading_line_h(lvl)
+    cx.l_scale = chat_heading_size(lvl) / CHAT_BODY_PT
+    let st = chat_heading_style(lvl)
+    let strong = if st.weight < 2 { chat_style(2, st.ink) } else { st }
+    cx_begin_block(mut cx, 0.0)
+    cx_put_inline(mut cx, text, st, strong)
+    cx_end_block(mut cx)
+    cx.y = cx.y + bot_gap
+    cx.no_gap = true
+    cx.l_heading = 0
+    cx.l_scale = 1.0
+    cx.l_h = CHAT_LINE_H
+}
+
+/// Horizontal rule: one crisp 1 pt divider line with balanced breathing room above and below.
+priv fn cx_md_rule(mut cx: ChatLayoutCx) {
+    if !cx.at_answer_start { cx.y = cx.y + CHAT_RULE_GAP }
+    cx.pending_gap = false
+    cx.no_gap = false
+    cx.at_answer_start = false
+    cx.lines.push(ChatLine {
+        y_pt: cx.y,
+        h_pt: CHAT_RULE_H,
+        turn_idx: cx.turn_idx,
+        spans: [],
+        is_user_header: false,
+        in_fence: false,
+        fence_idx: 0,
+        is_fence_header: false,
+        fence_lang: "",
+        is_rule: true,
+    })
+    cx.y = cx.y + CHAT_RULE_H + (CHAT_RULE_GAP - CHAT_PARA_GAP)
+    cx.pending_gap = true
+}
+
+priv fn cx_list_x(level: u64) -> f32 { CHAT_LIST_X + level.to_f32() * CHAT_LIST_LEVEL_W }
+
+priv fn cx_md_list_item(mut cx: ChatLayoutCx, list_x: f32, marker: str, body: str, marker_w: f32) {
+    cx_begin_block(mut cx, list_x)
+    cx_put(mut cx, marker, chat_approx_width(marker, 0), chat_style_marker())
+    cx_close_run(mut cx)
+    cx.indent = list_x + marker_w
+    cx.x = cx.indent
+    cx_put_inline(mut cx, body, chat_style_body(), chat_style_strong())
+    cx_end_block(mut cx)
+}
+
+/// GFM task list item: stores checkbox state on the first visual line only; wrapped lines hang flush.
+priv fn cx_md_task_item(mut cx: ChatLayoutCx, list_x: f32, checked: bool, body: str) {
+    let text_x = list_x + CHAT_TASK_W
+    cx_begin_block(mut cx, text_x)
+    cx.l_task_state = if checked { 2 } else { 1 }
+    cx.l_task_x = list_x
+    let base = if checked { chat_style_quiet() } else { chat_style_body() }
+    if body.len() == 0 {
+        cx_flush_line(mut cx)
+    } else {
+        cx_put_inline(mut cx, body, base, chat_style_strong())
+    }
+    cx_end_block(mut cx)
+    cx.l_task_state = 0
+    cx.l_task_x = 0.0
+}
+
+/// Blockquote line at nesting `depth` (capped at `CHAT_QUOTE_MAX_DEPTH`). Empty `>` lines emit a
+/// short spacer row so the vertical quote bar stays continuous across quoted paragraphs.
+priv fn cx_md_quote(mut cx: ChatLayoutCx, depth: u64, text: str) {
+    let d = std.num.clamp(depth, 1, CHAT_QUOTE_MAX_DEPTH)
+    let indent = d.to_f32() * CHAT_QUOTE_STEP + CHAT_QUOTE_TEXT_PAD
+    cx.l_quote_depth = d.to_u8()
+    if text.len() == 0 {
+        cx_begin_block(mut cx, indent)
+        cx.l_h = CHAT_PARA_GAP
+        cx_flush_line(mut cx)
+        cx.l_h = CHAT_LINE_H
+        cx.indent = 0.0
+        cx.x = 0.0
+    } else {
+        cx_md_para(mut cx, indent, text, chat_style_quiet())
+    }
+    cx.l_quote_depth = 0
+}
+
+priv fn cx_md_para(mut cx: ChatLayoutCx, indent: f32, body: str, base: ChatRunStyle) {
+    cx_begin_block(mut cx, indent)
+    cx_put_inline(mut cx, body, base, chat_style_strong())
+    cx_end_block(mut cx)
+}
+
+/// If `raw_lines[start..]` starts a CommonMark indented code block (4+ spaces or 1 tab, outside
+/// paragraphs, lists, and fenced code blocks), emit it in the shared recessed code container and
+/// return the index of the first line after the block (excluding trailing blank lines), else `0`.
+priv fn chat_try_layout_indent_code(mut cx: ChatLayoutCx, raw_lines: Vec<str>, start: u64) -> u64 {
+    if cx.in_para || cx.in_list { return 0 }
+    let first = strip_cr(raw_lines[start])
+    let first_t = std.text.trim(first)
+    if first_t.len() == 0 { return 0 }
+    let (indent, _) = md_lead_indent(first)
+    if indent < 4 { return 0 }
+    if md_fence_open(first) is .Some(_) { return 0 }
+    if cx.after_list_blank && (md_is_bullet(first_t) || md_ordered_marker(first_t) > 0) { return 0 }
+
+    let parts: Vec<str> = []
+    let pending_blanks: u64 = 0
+    let j = start
+    let last_next = start
+    while j < raw_lines.len() {
+        let line = strip_cr(raw_lines[j])
+        if std.text.trim(line).len() == 0 {
+            pending_blanks += 1
+            j += 1
+            continue
+        }
+        let (col, _) = md_lead_indent(line)
+        if col < 4 { break () }
+        for _b: u64 in 0..pending_blanks { parts.push("") }
+        pending_blanks = 0
+        parts.push(md_strip_fence_indent(line, 4))
+        j += 1
+        last_next = j
+    }
+    if parts.len() == 0 { return 0 }
+    cx.after_list_blank = false
+    cx_fence_open(mut cx, MdFence { ch: ' ', len: 4, indent: 4 }, "")
+    for code in parts {
+        cx.fence_parts.push(code.clone())
+        cx_fence_code_line(mut cx, code)
+    }
+    cx_fence_close(mut cx)
+    last_next
+}
+
+priv fn cx_md_line(mut cx: ChatLayoutCx, src: str) {
+    let line: str = strip_cr(src)
+    if cx.fence_open is .Some(open) {
+        if md_fence_closes(open, line) {
+            cx_fence_close(mut cx)
+        } else {
+            let code = md_strip_fence_indent(line, open.indent)
+            cx.fence_parts.push(code.clone())
+            cx_fence_code_line(mut cx, code)
+        }
+        return ()
+    }
+    let block = md_block(line)
+    match block {
+        .Fence { fence, lang } => {
+            cx.in_para = false
+            cx.in_list = false
+            cx.after_list_blank = false
+            cx_fence_open(mut cx, fence, lang)
+        }
+        .Blank => {
+            if cx.in_list { cx.after_list_blank = true }
+            cx.in_para = false
+            cx.in_list = false
+            if (cx.lines.len() > 0 || cx.tables.len() > 0) && !cx.at_answer_start { cx.pending_gap = true }
+        }
+        .Rule => {
+            cx.in_para = false
+            cx.in_list = false
+            cx.after_list_blank = false
+            cx_md_rule(mut cx)
+        }
+        _ => cx_md_block(mut cx, block, line)
+    }
+}
+
+priv fn cx_md_block(mut cx: ChatLayoutCx, block: MdBlock, raw_line: str) {
+    cx_flags(mut cx, false, false, false)
+    match block {
+        .Heading { level, text } => {
+            cx.in_para = false
+            cx.in_list = false
+            cx.after_list_blank = false
+            cx_md_heading(mut cx, level, text)
+        }
+        .Bullet { level, text } => {
+            cx.in_para = false
+            cx.in_list = true
+            cx.after_list_blank = false
+            if md_parse_task_prefix(text) is .Some((checked, body)) {
+                cx_md_task_item(mut cx, cx_list_x(level), checked, body)
+            } else {
+                cx_md_list_item(mut cx, cx_list_x(level), "•", text, CHAT_BULLET_W)
+            }
+        }
+        .Ordered { level, marker, text } => {
+            cx.in_para = false
+            cx.in_list = true
+            cx.after_list_blank = false
+            cx_md_list_item(mut cx, cx_list_x(level), marker, text, std.num.max(chat_approx_width(marker, 0) + CHAT_LIST_NUM_GAP, CHAT_LIST_NUM_W))
+        }
+        .Quote { depth, text } => {
+            cx.in_para = false
+            cx.in_list = false
+            cx.after_list_blank = false
+            cx_md_quote(mut cx, depth, text)
+        }
+        .Para { text } => {
+            let (col, _) = md_lead_indent(raw_line)
+            if col == 0 { cx.in_list = false }
+            cx.in_para = true
+            cx.after_list_blank = false
+            cx_md_para(mut cx, 0.0, text, chat_style_body())
+        }
+        .Fence { .. } | .Blank | .Rule => ()
+    }
+}
+
+/// Draw a line's non-text Markdown chrome (horizontal rule, quote bars, task checkbox).
+/// Returns `true` when the line is a horizontal rule with no text spans to emit.
+priv fn chat_emit_line_chrome(mut vs: LauncherViewState, line: ChatLine, ly: f32, vp_clip: ui.Rect) -> bool {
+    if line.is_rule {
+        let r = ui.Rect { x: CHAT_PAD_X, y: snap_half_pt(ly), w: CHAT_CONTENT_W, h: CHAT_RULE_H }
+        view_fill(mut vs, r, vp_clip, 0.0, vs.th.border(Border.Subtle, State.Rest))
+        return true
+    }
+    if line.quote_depth > 0 {
+        let col = vs.th.ink_color(Ink.Quiet, State.Rest, 0.35)
+        for bi: u64 in 0..line.quote_depth.to_u64() {
+            let bx = CHAT_PAD_X + bi.to_f32() * CHAT_QUOTE_STEP
+            view_fill(mut vs, ui.Rect { x: bx, y: ly, w: CHAT_QUOTE_BAR_W, h: line.h_pt }, vp_clip, 0.0, col)
+        }
+    }
+    if line.task_state > 0 {
+        let box = ui.Rect {
+            x: CHAT_PAD_X + line.task_x,
+            y: snap_half_pt(ly + (line.h_pt - CHAT_TASK_BOX) * 0.5),
+            w: CHAT_TASK_BOX,
+            h: CHAT_TASK_BOX,
+        }
+        if line.task_state == 2 {
+            view_box(mut vs, box, vp_clip, CHAT_TASK_RADIUS, RULE_W, view_glass_themed(vs.th, GlassTone.AccentFill), view_glass_themed(vs.th, GlassTone.AccentRim))
+            view_emit_icon(mut vs, box.inset(2.0), vp_clip, "checkmark", ICON_SF_SYMBOL, 2, 8.5, IconTint.Role { ink: Ink.AccentSoft, state: State.Rest })
+        } else {
+            view_box(mut vs, box, vp_clip, CHAT_TASK_RADIUS, 1.0, ui.Color.clear(), vs.th.ink_color(Ink.Quiet, State.Rest, 0.55))
+        }
+    }
+    false
+}
+
+/// Width used for a span's underline, strikethrough, and link hit rect (trims trailing spaces on
+/// the final span of a line so wrapped links never leave a dangling underline).
+priv fn chat_span_decor_w(text: str, w_pt: f32, fsz: f32, wt: u8, trim_tail: bool) -> f32 needs { TextMeasure } {
+    if trim_tail && text.len() > 0 && text.byte(text.len() - 1) == ' ' {
+        let vis = std.text.trim_end(text)
+        if vis.len() == 0 { 0.0 } else { TextMeasure.width_pt(vis, (fsz * 16.0).to_u64(), wt.to_u64()) }
+    } else {
+        w_pt
+    }
+}
+
+/// Register a visible link span in `vs.chat_links` and return `(text_state, hovered)`.
+priv fn chat_span_begin_link(
+    mut vs: LauncherViewState,
+    sp: ChatSpan,
+    sx: f32,
+    draw_y: f32,
+    draw_h: f32,
+    decor_w: f32,
+    clip: ui.Rect,
+    base_state: State,
+) -> (State, bool) {
+    if sp.url.len() == 0 || decor_w <= 0.0 { return (base_state, false) }
+    let left = std.num.max(sx, clip.x)
+    let right = std.num.min(sx + decor_w, clip.right())
+    let top = std.num.max(draw_y, clip.y)
+    let bot = std.num.min(draw_y + draw_h, std.num.min(clip.bottom(), CHAT_VP_BOTTOM))
+    if right - left < 2.0 || bot - top < 4.0 { return (base_state, false) }
+    let hit = ui.Rect { x: left, y: top, w: right - left, h: bot - top }
+    let hov = view_track_hover(mut vs, hit)
+    vs.chat_links.push(ChatLinkHit { rect: hit, url: sp.url.clone() })
+    (if hov { State.Hover } else { base_state }, hov)
+}
+
+/// Draw a span's subtle link underline and/or 1 pt GFM strikethrough line, honoring `vs.fade`.
+priv fn chat_emit_span_lines(
+    mut vs: LauncherViewState,
+    sp: ChatSpan,
+    sx: f32,
+    draw_y: f32,
+    draw_h: f32,
+    decor_w: f32,
+    fsz: f32,
+    clip: ui.Rect,
+    ink_state: State,
+    hov: bool,
+) {
+    if decor_w <= 0.0 { return () }
+    if sp.url.len() > 0 && !sp.is_code_chip {
+        let uy = snap_half_pt(draw_y + (draw_h + fsz) * 0.5 + 0.5)
+        let ua: f32 = if hov { 0.78 } else { 0.36 }
+        view_fill(mut vs, ui.Rect { x: sx, y: uy, w: decor_w, h: RULE_W }, clip, 0.0, vs.th.ink_row(sp.ink, State.Rest).with_alpha(ua))
+    }
+    if sp.is_strike {
+        let sy = snap_half_pt(draw_y + draw_h * 0.5 + 0.5)
+        view_fill(mut vs, ui.Rect { x: sx, y: sy, w: decor_w, h: 1.0 }, clip, 0.0, vs.th.ink_color(sp.ink, ink_state, 0.72))
+    }
+}
+
+/// Emit one non-chip Chat text span with optional link hit registration, underline, and strike line.
+priv fn chat_emit_styled_span(
+    mut vs: LauncherViewState,
+    sp: ChatSpan,
+    text: str,
+    sx: f32,
+    draw_y: f32,
+    draw_h: f32,
+    w_pt: f32,
+    box_w: f32,
+    fsz: f32,
+    trim_tail: bool,
+    clip: ui.Rect,
+    base_state: State,
+) needs { TextMeasure } {
+    let has_decor = sp.url.len() > 0 || sp.is_strike
+    let dw = if has_decor { chat_span_decor_w(text, w_pt, fsz, sp.weight, trim_tail) } else { 0.0 }
+    let (st, hov) = chat_span_begin_link(mut vs, sp, sx, draw_y, draw_h, dw, clip, base_state)
+    view_ink_text(mut vs, ui.Rect { x: sx, y: draw_y, w: box_w, h: draw_h }, clip, text, fsz, sp.weight, 0, sp.ink, st)
+    if has_decor {
+        chat_emit_span_lines(mut vs, sp, sx, draw_y, draw_h, dw, fsz, clip, st, hov)
+    }
+}

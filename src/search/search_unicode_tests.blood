@@ -57,10 +57,10 @@ test "file ignore patterns and hidden paths match across NFC and NFD (#963)" {
         assert OverrideStore.ignore_file_pattern(mut ov_wild, "$nfc*")
         assert OverrideStore.ignore_file_pattern(mut ov_wild, "plain*")
         let idx_wild = index_files_soa_filtered(root, [root.clone()], 7, 40000, WinEnv {}, FileIgnoreFilter.from_overrides(ov_wild, Platform.MacOS))
-        assert !idx_wild.paths.contains("$root/plain.pdf")
-        assert !idx_wild.paths.contains("$root/$nfd.pdf")
-        assert !idx_wild.paths.contains("$root/$nfd")
-        assert idx_wild.paths.contains("$root/$nfd/inside.txt")
+        assert !idxt_has(idx_wild, "$root/plain.pdf")
+        assert !idxt_has(idx_wild, "$root/$nfd.pdf")
+        assert !idxt_has(idx_wild, "$root/$nfd")
+        assert idxt_has(idx_wild, "$root/$nfd/inside.txt")
 
         // Adding a trailing-slash subtree pattern (or hiding the folder path) hides descendants too.
         let ov_sub = OverrideStore.new()
@@ -122,11 +122,11 @@ test "full path of an indexed file inside home matches on macOS and Linux (#969)
             for q in [doc.clone(), "~/Documents/roadmap.md", "roadmap.md"] {
                 let res = search_files_two_phase_visible(idx, split_query_terms(q), false, 0, 5, [], [], p)
                 assert res.hits.len() == 1
-                assert idx.entries[res.hits[0].id.raw.to_u64()].path == doc
+                assert idx_materialize(idx, res.hits[0].id.raw.to_u64()).path == doc
             }
             let sp = search_files_two_phase_visible(idx, split_query_terms(spaced), false, 0, 5, [], [], p)
             assert sp.hits.len() == 1
-            assert idx.entries[sp.hits[0].id.raw.to_u64()].path == spaced
+            assert idx_materialize(idx, sp.hits[0].id.raw.to_u64()).path == spaced
 
             // Sibling prefix sharing home's string prefix must not be rewritten to `~`.
             let sib = search_files_two_phase_visible(idx, split_query_terms("${home}2/Documents/roadmap.md"), false, 0, 5, [], [], p)
@@ -137,7 +137,7 @@ test "full path of an indexed file inside home matches on macOS and Linux (#969)
         let ext_idx = index_files_soa(home, [ext.clone()], 7, 40000)
         let ext_res = search_files_two_phase_visible(ext_idx, split_query_terms(outside), false, 0, 5, [], [], Platform.Linux)
         assert ext_res.hits.len() == 1
-        assert ext_idx.entries[ext_res.hits[0].id.raw.to_u64()].path == outside
+        assert idx_materialize(ext_idx, ext_res.hits[0].id.raw.to_u64()).path == outside
     }
 }
 
@@ -371,7 +371,7 @@ priv fn su_sample_index(home: str) -> SearchIndex {
 priv fn su_found_names(idx: SearchIndex, q: str, platform: Platform) -> Vec<str> {
     let r = search_files_two_phase_visible(idx, split_query_terms(q), true, 0, 10, [], [], platform)
     let out: Vec<str> = []
-    for h in r.hits { out.push(idx.entries[h.id.raw.to_u64()].name.clone()) }
+    for h in r.hits { out.push(idx_materialize(idx, h.id.raw.to_u64()).name.clone()) }
     out
 }
 
@@ -387,7 +387,7 @@ test "Windows Search Files matches backslash, forward-slash, and Tab-completed p
 
     let home = "C:\\Users\\alex"
     let win = su_sample_index(home)
-    assert win.entries[1].dir_display == "~\\Documents"
+    assert idx_materialize(win, 1).dir_display == "~\\Documents"
     for (q, want) in [
         ("roadmap.md", "roadmap.md"),
         ("C:\\Users\\alex\\Documents\\roadmap.md", "roadmap.md"),
@@ -402,7 +402,7 @@ test "Windows Search Files matches backslash, forward-slash, and Tab-completed p
     }
 
     for q in ["~\\Doc", "~/Doc", "C:\\Users\\alex\\Doc"] {
-        let done = file_path_completion(q, win.entries[0], home) ?? ""
+        let done = file_path_completion(q, idx_materialize(win, 0), home) ?? ""
         let got = su_found_names(win, done, Platform.Windows)
         assert got.contains("roadmap.md")
         assert got.contains("Work")
@@ -461,4 +461,88 @@ test "Turkish capital dotted I folds to i across search views (#1439)" {
         let p = project_make_entry(ProjectEditorRef { id: "vscode", name: "VS Code" }, "/work/$name", "/work/$name", false)
         assert project_score(p, terms).lexical_cb > 0
     }
+}
+
+priv fn su_make_app(title: str, alt: str) -> AppRecord {
+    let path = "/Applications/$title.app"
+    cat_make_app(CatAppInput {
+        path: path.clone(),
+        canon_path: path,
+        parent_dir: "/Applications",
+        bundle_id: "com.example.test",
+        title: title.clone(),
+        alts_pipe: alt.clone(),
+        kws_space: "",
+    }, 2, true, false, 1795500000, "/Users/test")
+}
+
+test "app alternate names and scripts fold Greek final sigma and decomposed accents (#1724)" {
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+    for (stored, query) in [
+        ("Notizen", "notizen"),
+        ("Caf\u{00e9}", "caf\u{00e9}"),
+        ("Σημειώσεις", "Σημειώσεις"),
+        ("Χάρτες", "χάρτες"),
+        ("Cafe\u{0301}", "caf\u{00e9}"),
+    ] {
+        let cat = CatalogIndex.new()
+        cat.apps = [su_make_app("Notes", stored)]
+        let sc = parse_script_metadata(ScriptId { raw: 0 }, "/Users/test/scripts/tool.sh", "#!/bin/sh\n# @raycast.title $stored\n")
+        let rows = build_root_rows(cat, SearchIndex.from_entries([]), [], [], [], [], [sc], [], UsageStore.new(), OverrideStore.new(), query, SearchScope.Root, ctx)
+        assert rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.App })
+        assert rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.Script })
+    }
+    let path_sc = new_path_script_cmd(ScriptId { raw: 1 }, "/usr/local/bin/Χάρτες", "")
+    assert path_sc.title_lower == idx_lower("Χάρτες")
+    let kw_sc = parse_script_metadata(ScriptId { raw: 2 }, "/Users/test/scripts/kw.sh", "#!/bin/sh\n# @raycast.title Helper\n# @raycast.keywords Σημειώσεις\n")
+    assert kw_sc.keywords_lower == idx_lower("Σημειώσεις")
+}
+
+test "app and script word starts stay aligned when folding changes byte length (#1725)" {
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+    let plain = su_make_app("Is Bankasi Mobil", "")
+    let dotted = su_make_app("İs Bankasi Mobil", "")
+    let plain_bank = match_sw_full(plain.title, plain.title_lower, plain.ws_mask, "bank", false)
+    let dotted_bank = match_sw_full(dotted.title, dotted.title_lower, dotted.ws_mask, "bank", false)
+    assert dotted_bank.lexical_cb == plain_bank.lexical_cb && dotted_bank.lexical_cb > 0
+    let dotted_ibm = match_sw_full(dotted.title, dotted.title_lower, dotted.ws_mask, "ibm", false)
+    assert dotted_ibm.lexical_cb > 0 && dotted_ibm.hl_mask64 == 0
+
+    let cat = CatalogIndex.new()
+    cat.apps = [dotted]
+    let rows = build_root_rows(cat, SearchIndex.from_entries([]), [], [], [], [], [], [], UsageStore.new(), OverrideStore.new(), "ibm", SearchScope.Root, ctx)
+    assert rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.App })
+
+    let composed = su_make_app("Caf\u{00e9} Radio", "")
+    let decomp = su_make_app("Cafe\u{0301} Radio", "")
+    assert match_sw_full(decomp.title, decomp.title_lower, decomp.ws_mask, "radio", false).lexical_cb
+        == match_sw_full(composed.title, composed.title_lower, composed.ws_mask, "radio", false).lexical_cb
+    assert match_sw_full(decomp.title, decomp.title_lower, decomp.ws_mask, "cr", false).lexical_cb > 0
+
+    let alt_app = su_make_app("Radio", "Cafe\u{0301} Radio")
+    assert match_sw_full(alt_app.alts[0], alt_app.alts_lower[0], alt_app.alts_ws[0], "cr", false).lexical_cb > 0
+
+    let sc = parse_script_metadata(ScriptId { raw: 0 }, "/Users/test/scripts/r.sh", "#!/bin/sh\n# @raycast.title Cafe\u{0301} Radio\n")
+    assert match_sw_full(sc.title, sc.title_lower, sc.ws_mask, "cr", false).lexical_cb > 0
+}
+
+test "extension pack titles, command titles, and keywords fold and align word starts (#1724, #1725)" {
+    let src = "schema = 1\nslug = \"uni\"\ntitle = \"İs Bankasi Mobil\"\n[[commands]]\nname = \"notes\"\ntitle = \"Σημειώσεις\"\nkeywords = [\"Χάρτες\", \"İstanbul\"]\nurl = \"https://example.com/notes\"\n[[commands]]\nname = \"radio\"\ntitle = \"Cafe\u{0301} Radio\"\nurl = \"https://example.com/radio\"\n"
+    let parsed = parse_ext_manifest(src, true)
+    assert parsed.ok
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/extensions/uni/switchblade.toml", "", "")
+    assert reg.items.len() == 2
+
+    let notes = reg.items[0]
+    assert notes.title_lower == idx_lower("Σημειώσεις")
+    assert notes.pack_title_lower == idx_lower("İs Bankasi Mobil")
+    assert match_sw_full(notes.pack_title, notes.pack_title_lower, notes.pack_ws_mask, "ibm", false).lexical_cb > 0
+    assert notes.kws_lower.contains(idx_lower("Χάρτες"))
+    assert notes.kws_lower.contains("istanbul")
+
+    let radio = reg.items[1]
+    assert radio.title_lower == idx_lower("Caf\u{00e9} Radio")
+    assert match_sw_full(radio.title, radio.title_lower, radio.ws_mask, "cr", false).lexical_cb > 0
 }

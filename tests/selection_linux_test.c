@@ -65,6 +65,12 @@ bool os_lin_active_app(char *id_out, size_t id_sz, char *name_out, size_t name_s
     return ok;
 }
 
+bool os_lin_active_target(OsLinActiveTarget *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    return os_lin_active_app(out->app_id, sizeof(out->app_id), out->app_name, sizeof(out->app_name));
+}
+
 static void set_active_app(const char *id, const char *name) {
     pthread_mutex_lock(&g_app_mu);
     g_app_ok = (id != NULL || name != NULL);

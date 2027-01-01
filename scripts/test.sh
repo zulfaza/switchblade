@@ -9,6 +9,10 @@ if [ ! -x "$BLOOD" ]; then
   exit 1
 fi
 ensure_std_store
+if [ "$(uname -s)" = "Darwin" ]; then
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+  bash "$ROOT/scripts/build-translate-mac.sh"
+fi
 DB="${BLOOD_DB:-$ROOT/.blood/store}"
 
 START_MS="$(($(date +%s) * 1000))"

@@ -266,7 +266,7 @@ test "model badge keeps the AI command model after Continue in Chat (#996)" {
             st.live.http.oc = tr_test_oc_state("http://127.0.0.1:49999", "")
             let cmd = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/explain") ?? { assert false; return () }
             cmd.exec = ExtExec.Prompt { template: "Explain: {selection}", model: cmd_model.clone(), input: ScriptInput.Selection }
-            app_ai_start(mut st, mut vs, host, cmd, "", "The quick brown fox", 1_000)
+            app_ai_start(mut st, mut vs, host, cmd, "", "The quick brown fox", "", 1_000)
             let seen = ars_serve_http(mut st, mut vs, host, 0, 2_000)
             let _ = ChatState.apply_event(mut st.chat, OcEvent.TextEnded { msg_id: "m1", ordinal: 0, text: "A pangram." }, 3_000)
             let _ = ChatState.apply_event(mut st.chat, OcEvent.Idle, 3_100)
@@ -352,5 +352,35 @@ test "Ask AI unsent draft and newly adopted session survive a brief hide past id
             app_summon(mut steer, mut vs, host, std.sys.Clock.now())
             assert steer.mode is ViewMode.Chat && ChatState.is_adopted(steer.chat) && steer.chat.adopted_sid == "ses_steer_1"
         }
+    }
+}
+
+test "a second AI command capture while a result is open labels the new source app (#1750)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.exts = ExtRegistry.demo()
+        let cmd = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/explain") ?? { assert false; return () }
+
+        st.live.ai.awaiting = .Some(AiPendingRun { capture_seq: 1, cmd: cmd.clone(), arg: "" })
+        app_apply_context_ready(mut st, mut vs, host, "2\t10\tBrowser\tcom.example.browser\tTab\t\t5\t1\nalpha", 1_000)
+        assert st.chat.turns[0].context_label == "Selection · Browser · 5 chars"
+        assert app_ai_result_open(st)
+
+        // Hide the panel while keeping the first result open, then capture from a different app.
+        app_hide(mut st, host)
+        assert !st.visible && app_ai_result_open(st)
+        st.live.ai.awaiting = .Some(AiPendingRun { capture_seq: 2, cmd: cmd.clone(), arg: "" })
+        app_apply_context_ready(mut st, mut vs, host, "2\t20\tNotes\tcom.example.notes\tDoc\t\t4\t2\nbeta", 2_000)
+        assert st.chat.ctx.selected_text == "beta"
+        assert st.chat.turns[0].context_label == "Selection · Notes · 4 chars"
+
+        // A clipboard-backed command still reports Clipboard instead of an app name.
+        let clip_cmd = cmd.clone()
+        clip_cmd.exec = ExtExec.Prompt { template: "Explain: {clipboard}", model: "", input: ScriptInput.Clipboard }
+        st.clipboard = ClipboardHistory.demo(100)
+        app_ai_start(mut st, mut vs, host, clip_cmd, "", "", "Notes", 3_000)
+        assert st.chat.turns[0].context_label.starts_with("Clipboard · ")
     }
 }

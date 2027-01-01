@@ -2,6 +2,7 @@
 // Notification Center dismissal, and screen lock. Every mutation is a no-op in headless runs and on failure.
 #include "desktop_internal.h"
 #include "notify_dismiss_mac.h"
+#import <IOKit/IOKitLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <CoreAudio/CoreAudio.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -10,12 +11,23 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <string.h>
+#include <sys/mount.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 extern char **environ;
 
 #define SYS_MIC_MAX_CHANNELS 8u
+#define SYS_MIC_MAX_DEVICES  32u
+
+typedef struct {
+    AudioDeviceID dev;
+    bool has_saved;
+    UInt32 count;
+    AudioObjectPropertyElement elements[SYS_MIC_MAX_CHANNELS];
+    Float32 vols[SYS_MIC_MAX_CHANNELS];
+} SysMicPreMute;
 
 static id observe_power(SwitchbladeDesktop *d, NSNotificationName name, int32_t code) {
     return [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:name
@@ -43,7 +55,8 @@ void desktop_unobserve_power(SwitchbladeDesktop *d) {
 static pthread_mutex_t g_sys_mu = PTHREAD_MUTEX_INITIALIZER;
 static IOPMAssertionID g_keep_awake_id = 0;
 static bool g_keep_awake = false;
-static Float32 g_mic_pre_volume[SYS_MIC_MAX_CHANNELS] = { 0 };
+static SysMicPreMute g_mic_pre_volume[SYS_MIC_MAX_DEVICES];
+static UInt32 g_mic_pre_volume_next = 0u;
 
 static void system_reap_child(pid_t pid) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
@@ -216,7 +229,23 @@ static UInt32 system_mic_volume_targets(AudioDeviceID dev, AudioObjectPropertyAd
     return n;
 }
 
-// Mute the gain to zero on every target while remembering each pre-mute level, or restore it.
+static SysMicPreMute *system_mic_find_saved(AudioDeviceID dev, bool create) {
+    for (UInt32 i = 0; i < SYS_MIC_MAX_DEVICES; i++) {
+        if (g_mic_pre_volume[i].dev == dev && g_mic_pre_volume[i].has_saved) {
+            return &g_mic_pre_volume[i];
+        }
+    }
+    if (!create) return NULL;
+    for (UInt32 i = 0; i < SYS_MIC_MAX_DEVICES; i++) {
+        if (!g_mic_pre_volume[i].has_saved) return &g_mic_pre_volume[i];
+    }
+    UInt32 slot = g_mic_pre_volume_next % SYS_MIC_MAX_DEVICES;
+    g_mic_pre_volume_next = (slot + 1u) % SYS_MIC_MAX_DEVICES;
+    return &g_mic_pre_volume[slot];
+}
+
+// Mute the gain to zero on every target while remembering each pre-mute level per device and
+// channel (including genuinely silent channels), or restore it.
 static uint64_t system_mic_toggle_volume(AudioDeviceID dev) {
     AudioObjectPropertyAddress targets[SYS_MIC_MAX_CHANNELS];
     UInt32 n = system_mic_volume_targets(dev, targets);
@@ -227,11 +256,41 @@ static uint64_t system_mic_toggle_volume(AudioDeviceID dev) {
         vals[i] = 0.0f;
         if (system_audio_get_f32(dev, targets[i], &vals[i]) && vals[i] > 0.0001f) audible = true;
     }
+    SysMicPreMute *entry = system_mic_find_saved(dev, audible);
+    bool have_audible_saved = false;
+    if (audible && entry) {
+        entry->dev = dev;
+        entry->has_saved = true;
+        entry->count = n;
+        for (UInt32 i = 0; i < n; i++) {
+            entry->elements[i] = targets[i].mElement;
+            entry->vols[i] = vals[i];
+        }
+    } else if (!audible && entry) {
+        for (UInt32 i = 0; i < n && !have_audible_saved; i++) {
+            for (UInt32 j = 0; j < entry->count; j++) {
+                if (entry->elements[j] == targets[i].mElement && entry->vols[j] > 0.0001f) {
+                    have_audible_saved = true;
+                    break;
+                }
+            }
+        }
+    }
     UInt32 done = 0;
     for (UInt32 i = 0; i < n; i++) {
-        Float32 saved = g_mic_pre_volume[i];
-        Float32 next = audible ? 0.0f : (saved > 0.0001f ? saved : 0.75f);
-        if (audible) g_mic_pre_volume[i] = vals[i];
+        Float32 next = 0.0f;
+        if (!audible) {
+            if (have_audible_saved && entry) {
+                for (UInt32 j = 0; j < entry->count; j++) {
+                    if (entry->elements[j] == targets[i].mElement) {
+                        next = entry->vols[j];
+                        break;
+                    }
+                }
+            } else {
+                next = 0.75f;
+            }
+        }
         if (system_audio_set_f32(dev, targets[i], next)) done++;
     }
     if (done == 0) return 0;
@@ -294,28 +353,112 @@ static bool system_volume_flag(NSURL *url, NSURLResourceKey key) {
     return [(NSNumber *)value boolValue];
 }
 
+// Map a mounted BSD device path (e.g. "/dev/disk4s2") to its outermost whole-disk BSD name so
+// sibling partitions and APFS container volumes on one physical drive count as a single disk.
+static NSString *system_whole_disk_from_dev(const char *mntfrom) {
+    static const char kPrefix[] = "/dev/disk";
+    const size_t plen = sizeof(kPrefix) - 1u;
+    if (!mntfrom || strncmp(mntfrom, kPrefix, plen) != 0) return nil;
+    size_t end = plen;
+    while (mntfrom[end] >= '0' && mntfrom[end] <= '9') end++;
+    if (end == plen) return nil;
+    const char *bsd = mntfrom + 5u;
+    NSString *fallback = [[NSString alloc] initWithBytes:bsd length:end - 5u encoding:NSUTF8StringEncoding];
+    CFMutableDictionaryRef match = IOBSDNameMatching(kIOMainPortDefault, 0, bsd);
+    if (!match) return fallback;
+    io_service_t cur = IOServiceGetMatchingService(kIOMainPortDefault, match);
+    NSString *outer = nil;
+    for (int depth = 0; cur != IO_OBJECT_NULL && depth < 16; depth++) {
+        if (IOObjectConformsTo(cur, "IOMedia")) {
+            CFTypeRef whole = IORegistryEntryCreateCFProperty(cur, CFSTR("Whole"), kCFAllocatorDefault, 0);
+            bool is_whole = whole && CFGetTypeID(whole) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)whole);
+            if (whole) CFRelease(whole);
+            if (is_whole) {
+                CFTypeRef name = IORegistryEntryCreateCFProperty(cur, CFSTR("BSD Name"), kCFAllocatorDefault, 0);
+                if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
+                    outer = [(__bridge NSString *)name copy];
+                }
+                if (name) CFRelease(name);
+            }
+        }
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        kern_return_t kr = IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent);
+        IOObjectRelease(cur);
+        cur = (kr == KERN_SUCCESS) ? parent : IO_OBJECT_NULL;
+    }
+    if (cur != IO_OBJECT_NULL) IOObjectRelease(cur);
+    return outer ?: fallback;
+}
+
+static NSString *system_volume_disk_key(NSURL *url) {
+    if (![url respondsToSelector:@selector(path)]) return nil;
+    NSString *path = url.path;
+    if (path.length == 0) return nil;
+    const char *fs = path.fileSystemRepresentation;
+    struct statfs st;
+    if (!fs || statfs(fs, &st) != 0) return nil;
+    return system_whole_disk_from_dev(st.f_mntfromname);
+}
+
+static bool system_volume_matches(NSURL *a, NSURL *b) {
+    if ([a isEqual:b]) return true;
+    if ([a respondsToSelector:@selector(path)] && [b respondsToSelector:@selector(path)]) {
+        NSString *pa = a.path;
+        NSString *pb = b.path;
+        if (pa.length > 0 && pb.length > 0) {
+            return [pa.stringByStandardizingPath isEqualToString:pb.stringByStandardizingPath];
+        }
+    }
+    return false;
+}
+
+static NSURL *system_first_mounted_in_group(NSArray<NSURL *> *group) {
+    NSArray<NSURL *> *mounted = [[NSFileManager defaultManager]
+        mountedVolumeURLsIncludingResourceValuesForKeys:nil
+                                                options:NSVolumeEnumerationSkipHiddenVolumes];
+    for (NSURL *cand in group) {
+        for (NSURL *m in mounted) {
+            if (system_volume_matches(cand, m)) return cand;
+        }
+    }
+    return nil;
+}
+
 static uint64_t system_eject_all_disks(void) {
     NSArray<NSURL *> *vols = [[NSFileManager defaultManager]
         mountedVolumeURLsIncludingResourceValuesForKeys:@[
             NSURLVolumeIsEjectableKey, NSURLVolumeIsRemovableKey, NSURLVolumeIsInternalKey
         ]
                                                 options:NSVolumeEnumerationSkipHiddenVolumes];
-    NSMutableArray<NSURL *> *victims = [NSMutableArray array];
+    NSMutableArray<NSMutableArray<NSURL *> *> *groups = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSMutableArray<NSURL *> *> *by_disk = [NSMutableDictionary dictionary];
     for (NSURL *url in vols) {
         bool ejectable = system_volume_flag(url, NSURLVolumeIsEjectableKey);
         bool removable = system_volume_flag(url, NSURLVolumeIsRemovableKey);
         bool internal = system_volume_flag(url, NSURLVolumeIsInternalKey);
-        if ((ejectable || removable) && !internal) [victims addObject:url];
+        if (!(ejectable || removable) || internal) continue;
+        NSString *disk_key = system_volume_disk_key(url);
+        NSMutableArray<NSURL *> *group = disk_key ? by_disk[disk_key] : nil;
+        if (!group) {
+            group = [NSMutableArray array];
+            [groups addObject:group];
+            if (disk_key) by_disk[disk_key] = group;
+        }
+        [group addObject:url];
     }
-    if (victims.count == 0) return 1uLL;
-    NSArray<NSURL *> *targets = [victims copy];
+    if (groups.count == 0) return 1uLL;
+    NSMutableArray<NSArray<NSURL *> *> *snapshot = [NSMutableArray arrayWithCapacity:groups.count];
+    for (NSMutableArray<NSURL *> *g in groups) [snapshot addObject:[g copy]];
+    NSArray<NSArray<NSURL *> *> *targets = [snapshot copy];
     dispatch_async(system_eject_queue(), ^{
         @autoreleasepool {
             int32_t failed = 0;
-            for (NSURL *url in targets) {
+            for (NSArray<NSURL *> *group in targets) {
+                NSURL *url = system_first_mounted_in_group(group);
+                if (!url) continue;
                 NSError *err = nil;
                 if (![[NSWorkspace sharedWorkspace] unmountAndEjectDeviceAtURL:url error:&err]) {
-                    if (failed < INT32_MAX) failed++;
+                    if (system_first_mounted_in_group(group) != nil && failed < INT32_MAX) failed++;
                 }
             }
             if (failed > 0) {
@@ -412,6 +555,25 @@ static bool system_keep_awake_status(void) {
     return on;
 }
 
+DESKTOP_INTERNAL bool desktop_keep_awake_status(void) {
+    return system_keep_awake_status();
+}
+
+DESKTOP_INTERNAL bool desktop_keep_awake_disable(void) {
+    if (desktop_is_headless()) return false;
+    bool changed = false;
+    pthread_mutex_lock(&g_sys_mu);
+    if (g_keep_awake) {
+        if (g_keep_awake_id != 0) IOPMAssertionRelease(g_keep_awake_id);
+        g_keep_awake_id = 0;
+        g_keep_awake = false;
+        changed = true;
+    }
+    pthread_mutex_unlock(&g_sys_mu);
+    if (changed) desktop_sync_keep_awake_status(false);
+    return changed;
+}
+
 static uint64_t system_toggle_keep_awake(void) {
     pthread_mutex_lock(&g_sys_mu);
     uint64_t out = 0;
@@ -435,6 +597,7 @@ static uint64_t system_toggle_keep_awake(void) {
         }
     }
     pthread_mutex_unlock(&g_sys_mu);
+    if (out != 0) desktop_sync_keep_awake_status(out == 2uLL);
     return out;
 }
 

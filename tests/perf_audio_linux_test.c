@@ -37,12 +37,15 @@ bool os_lin_active_app(char *id, size_t id_sz, char *name, size_t name_sz) {
     if (name && name_sz) name[0] = 0;
     return false;
 }
+bool os_lin_active_target(OsLinActiveTarget *out) { if (out) memset(out, 0, sizeof(*out)); return false; }
 
 // Minimal deterministic stubs for icon_linux_render.c symbols used by icon_linux.c.
 void sb_icon_cairo_rrect(cairo_t *cr, double x, double y, double w, double h, double r) {
     (void)r; cairo_rectangle(cr, x, y, w, h);
 }
+static uint32_t g_icon_rasters = 0u;
 void sb_icon_draw_sf_symbol(cairo_t *cr, const char *name, uint32_t px_w, uint32_t px_h, uint8_t weight) {
+    g_icon_rasters++;
     (void)weight;
     double v = (name && name[1]) ? ((double)((unsigned char)name[1] & 0x0Fu) / 16.0) : 0.5;
     cairo_set_source_rgba(cr, 0.2 + 0.5 * v, 0.4, 0.8, 1.0);
@@ -246,7 +249,7 @@ static void test_icon_atlas_grow(void) {
     CHECK(!grew && full && w == 2048u && h == 2048u);
     CHECK(!sb_bgra_atlas_reserve(&px, &w, &h, 2048u, 1u, 1u, 0u, 2048u, 16u, &ox, &oy, &osh, &grew, &full));
     CHECK(!full);
-    free(px);
+    sb_bgra_atlas_free(px, w, h);
 
     // Gui2LinuxIcon starts at 0x0 (NULL), grows 512x256 -> >=1024x512, and keeps pixel rects valid.
     Gui2LinuxIcon *ic = gui2_linux_icon_create();
@@ -296,7 +299,7 @@ static void test_icon_atlas_grow(void) {
         CHECK(memcmp(saved + r * 128u, ap + ((size_t)(v0 + r) * iw + u0) * 4u, 128u) == 0);
     }
     gui2_linux_icon_invalidate_all(ic);
-    CHECK(gui2_linux_icon_atlas_pixels(ic)[((size_t)v0 * iw + u0) * 4u + 3u] == 0u);
+    CHECK(gui2_linux_icon_atlas_pixels(ic) == NULL); // reset releases the atlas
     gui2_linux_icon_destroy(ic);
     printf("PASS test_icon_atlas_grow (0x0 -> 512x256 -> %ux%u)\n", iw, ih);
 }
@@ -767,6 +770,8 @@ static void test_reduced_motion(const char *root) {
     printf("PASS test_reduced_motion\n");
 }
 
+#include "atlas_linux_test_cases.h"
+#include "clip_sync_cap_test_cases.h"
 #include "wl_clip_offer_test_cases.h"
 
 int main(void) {
@@ -774,8 +779,10 @@ int main(void) {
     CHECK(mkdtemp(root) != NULL);
     test_glyph_atlas_grow();
     test_icon_atlas_grow();
+    test_atlas_memory();
     test_fc_face_index();
     test_clip_gen_gate(root);
+    test_clip_sync_cap(root);
     test_wl_data_device_offer_poll(root);
     test_clip_watch_hidden_wake(root);
     test_audio_read(root);

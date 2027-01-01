@@ -27,11 +27,24 @@
 #include "../libs/switchblade_host/win/icons_win_art.h"
 
 // Minimal host stubs for icons_win.c's async thumbnail cache.
+// Uploads and releases run on the calling (main) thread.
+static uint64_t g_thumb_w = 0u, g_thumb_h = 0u, g_thumb_released = 0u;
+static uint64_t g_thumb_released_ids[4] = { 0u, 0u, 0u, 0u };
+static uint32_t g_thumb_releases = 0u;
 uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
-    (void)host; (void)rgba; (void)rgba_len; (void)w; (void)h;
+    (void)host; (void)rgba;
+    assert(rgba_len == w * h * 4u);
+    g_thumb_w = w;
+    g_thumb_h = h;
     return image ? image : 1u;
 }
-uint64_t blood_ui_image_release(uint64_t host, uint64_t image) { (void)host; (void)image; return 1u; }
+uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
+    (void)host;
+    if (g_thumb_releases < 4u) g_thumb_released_ids[g_thumb_releases] = image;
+    g_thumb_released = image;
+    g_thumb_releases++;
+    return 1u;
+}
 static volatile LONG g_posted_events = 0;
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)kind; (void)mods; (void)a; (void)b;
@@ -65,8 +78,14 @@ void sbw_test_thumb_mark_failed(uint64_t kind, uint32_t pw, uint32_t ph, uint32_
 bool sbw_test_thumb_is_failed(uint64_t kind, uint32_t pw, uint32_t ph, uint32_t rad,
                               const uint8_t *path, uint64_t len);
 uint64_t switchblade_mac_evict_thumb(uint64_t host, const uint8_t *path, uint64_t path_len);
+uint64_t switchblade_mac_resolve_thumb(uint64_t host, uint64_t kind, const uint8_t *spec, uint64_t spec_len,
+                                       uint64_t w_pt_milli, uint64_t h_pt_milli, uint64_t radius_milli);
+void switchblade_win_thumbs_release_previews(void);
+uint64_t sbw_test_thumb_insert(uint64_t host, uint64_t n, uint16_t w, uint16_t h);
 bool sbw_test_materialize_embedded_icon(const wchar_t *icons_dir, const wchar_t *stem,
                                         uint8_t *out, uint64_t out_cap);
+void switchblade_win_icons_set_light_theme(bool light);
+bool sbw_test_is_light_theme(void);
 
 typedef struct UiWinIconAtlas UiWinIconAtlas;
 typedef struct UiWinIconTile {
@@ -86,6 +105,86 @@ const uint8_t *blood_win_icon_atlas_take_dirty_rect(
     UiWinIconAtlas *a, bool force_all, uint32_t *out_dim,
     uint32_t *out_x, uint32_t *out_y, uint32_t *out_w, uint32_t *out_h,
     bool *out_full);
+
+static uint64_t wait_for_thumb(uint64_t kind, const char *path, uint64_t w_pt, uint64_t h_pt) {
+    for (int tries = 0; tries < 1000; tries++) {
+        uint64_t h = switchblade_mac_resolve_thumb(7u, kind, (const uint8_t *)path, (uint64_t)strlen(path),
+                                                   w_pt * 16u, h_pt * 16u, 160u);
+        if (h != 0u) return h;
+        Sleep(10u);
+    }
+    assert(!"timed out waiting for thumbnail");
+    return 0u;
+}
+
+static void test_preview_budget(void) {
+    wchar_t tmp[MAX_PATH];
+    DWORD tn = GetTempPathW(MAX_PATH, tmp);
+    assert(tn > 0u && tn < MAX_PATH - 48u);
+    wchar_t path[MAX_PATH];
+    swprintf(path, MAX_PATH, L"%lssb-preview-%lu.png", tmp, (unsigned long)GetCurrentProcessId());
+    char u8[MAX_PATH * 4];
+    int un = WideCharToMultiByte(CP_UTF8, 0, path, -1, u8, (int)sizeof(u8), NULL, NULL);
+    assert(un > 1);
+    uint8_t *px = (uint8_t *)malloc(1600u * 800u * 4u);
+    assert(px != NULL);
+    memset(px, 0xFF, 1600u * 800u * 4u);
+    assert(switchblade_win_icon_write_png(u8, px, 1600u, 800u));
+    free(px);
+
+    // A 420x220 pt stage draws at 400x200 pt; the hook decodes at 1x with a 9 pt radius.
+    uint8_t *rgba = NULL;
+    uint16_t tw = 0u, th = 0u;
+    assert(sbw_test_decode_thumb(4u, (const uint8_t *)u8, (uint32_t)(un - 1), 420u, 220u, &rgba, &tw, &th));
+    assert(rgba != NULL && tw == 400u && th == 200u);
+    assert(rgba[3] == 0u && rgba[(12u * 400u + 12u) * 4u + 3u] == 255u);
+    assert(rgba[(100u * 400u) * 4u + 3u] == 255u && rgba[(100u * 400u + 399u) * 4u + 3u] == 255u);
+    switchblade_win_icon_free(rgba);
+
+    // The handle keeps the logical size; a headless host sizes the preview texture for 2x,
+    // while cards keep their own 1x device-pixel sizing (not preview-planned).
+    uint64_t mini = wait_for_thumb(1u, u8, 20u, 20u);
+    uint64_t card = wait_for_thumb(3u, u8, 160u, 100u);
+    assert(((card >> 32) & 0xFFFFu) == 160u && ((card >> 48) & 0xFFFFu) == 100u);
+    assert(g_thumb_w == 160u && g_thumb_h == 100u);
+    uint64_t prev = wait_for_thumb(4u, u8, 420u, 220u);
+    assert(((prev >> 32) & 0xFFFFu) == 1536u && ((prev >> 48) & 0xFFFFu) == 768u);
+    assert(g_thumb_w == 800u && g_thumb_h == 400u);
+
+    // Queue another card, then hide: cached card and preview are released, queued card is dropped,
+    // mini stays cached, and subsequent requests decode again.
+    assert(switchblade_mac_resolve_thumb(7u, 3u, (const uint8_t *)u8, (uint64_t)(un - 1), 120u * 16u, 80u * 16u, 160u) == 0u);
+    g_thumb_releases = 0u;
+    switchblade_win_thumbs_release_previews();
+    uint64_t card_id = card & 0xFFFFFFFFu;
+    uint64_t prev_id = prev & 0xFFFFFFFFu;
+    assert(g_thumb_releases == 2u);
+    assert((g_thumb_released_ids[0] == card_id && g_thumb_released_ids[1] == prev_id) ||
+           (g_thumb_released_ids[0] == prev_id && g_thumb_released_ids[1] == card_id));
+    assert(switchblade_mac_resolve_thumb(7u, 1u, (const uint8_t *)u8, (uint64_t)(un - 1), 320u, 320u, 160u) == mini);
+    assert(switchblade_mac_resolve_thumb(7u, 3u, (const uint8_t *)u8, (uint64_t)(un - 1), 160u * 16u, 100u * 16u, 160u) == 0u);
+    assert(switchblade_mac_resolve_thumb(7u, 4u, (const uint8_t *)u8, (uint64_t)(un - 1), 420u * 16u, 220u * 16u, 160u) == 0u);
+    card = wait_for_thumb(3u, u8, 160u, 100u);
+    assert(((card >> 32) & 0xFFFFu) == 160u && ((card >> 48) & 0xFFFFu) == 100u);
+    prev = wait_for_thumb(4u, u8, 420u, 220u);
+    assert(((prev >> 32) & 0xFFFFu) == 1536u && ((prev >> 48) & 0xFFFFu) == 768u);
+    // The single FIFO worker has now passed the cancelled 120x80 card; it must still miss.
+    assert(switchblade_mac_resolve_thumb(7u, 3u, (const uint8_t *)u8, (uint64_t)(un - 1), 120u * 16u, 80u * 16u, 160u) == 0u);
+    (void)wait_for_thumb(3u, u8, 120u, 80u);
+    (void)switchblade_mac_evict_thumb(7u, NULL, 0u);
+    (void)DeleteFileW(path);
+
+    // Three 9 MiB entries exceed the 24 MiB budget, so the oldest goes.
+    const uint64_t nine = 1536u * 1536u * 4u;
+    g_thumb_releases = 0u;
+    assert(sbw_test_thumb_insert(7u, 1u, 1536u, 1536u) == nine);
+    assert(sbw_test_thumb_insert(7u, 2u, 1536u, 1536u) == 2u * nine);
+    assert(g_thumb_releases == 0u);
+    assert(sbw_test_thumb_insert(7u, 3u, 1536u, 1536u) == 2u * nine);
+    assert(g_thumb_releases == 1u && g_thumb_released == 1u);
+    (void)switchblade_mac_evict_thumb(7u, NULL, 0u);
+    printf("  preview sizing, hide release & byte budget ok\n");
+}
 
 static void write_solid_png_ico_256(const wchar_t *ico_path, const wchar_t *tmp_png_path,
                                     uint8_t r, uint8_t g, uint8_t b) {
@@ -292,6 +391,9 @@ int main(void) {
         DeleteObject(f);
         DeleteDC(dc);
         assert(missing == 0u);
+        assert(sbw_glyph_symbol_cp("cup.and.saucer.fill", 19u) == 0xEC32u);
+        assert(sbw_glyph_symbol_cp("dollarsign.circle", 17u) == 0xE8C7u);
+        assert(sbw_glyph_symbol_cp("arrow.up.forward.square", 23u) == 0xE8A7u);
         printf("  symbol map ok: %zu entries (fluent=%d)\n", n, have_fluent ? 1 : 0);
     }
 
@@ -944,6 +1046,18 @@ int main(void) {
             switchblade_win_icon_free(rgba);
         }
 
+        // #1934: bare icon filenames (e.g. "shell32.dll", "notepad.exe") resolve locally.
+        static const wchar_t *const bare_locs[] = { L"shell32.dll", L"notepad.exe", L"explorer.exe" };
+        for (size_t i = 0u; i < sizeof(bare_locs) / sizeof(bare_locs[0]); i++) {
+            write_test_lnk(lnk_misc, shared_exe, NULL, bare_locs[i], 0);
+            uint8_t *rgba = NULL;
+            uint32_t w = 0u, h = 0u;
+            bool unsafe = false, avoid_io = false;
+            assert(sbw_test_lnk_icon_wide(lnk_misc, 32u, true, &rgba, &w, &h, &unsafe, &avoid_io));
+            assert(!unsafe && !avoid_io && rgba != NULL && w > 0u && h > 0u);
+            switchblade_win_icon_free(rgba);
+        }
+
         // Shortcut without an explicit icon location defers to shell first and still extracts.
         {
             write_test_lnk(lnk_misc, shared_exe, NULL, NULL, 0);
@@ -1045,6 +1159,16 @@ int main(void) {
             assert_quad_color(rgba, w, (w * 3u) / 4u, (h * 3u) / 4u, cases[i].br);
             switchblade_win_icon_free(rgba);
 
+            // Previews size from the upright image: a 68x68 pt stage fits the long edge to 48 px.
+            uint16_t pw = 0u, ph = 0u;
+            rgba = NULL;
+            assert(sbw_test_decode_thumb(4u /* THUMB_PREVIEW */, (const uint8_t *)u8, (uint32_t)(un - 1),
+                                         68u, 68u, &rgba, &pw, &ph));
+            assert(rgba != NULL && pw == cases[i].ww * 3u / 4u && ph == cases[i].wh * 3u / 4u);
+            assert_quad_color(rgba, pw, pw / 4u, ph / 4u, cases[i].tl);
+            assert_quad_color(rgba, pw, (pw * 3u) / 4u, (ph * 3u) / 4u, cases[i].br);
+            switchblade_win_icon_free(rgba);
+
             if (cases[i].orient == 1u) {
                 IShellItemImageFactory *sif = NULL;
                 if (SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItemImageFactory, (void **)&sif)) && sif) {
@@ -1105,6 +1229,39 @@ int main(void) {
         if (SUCCEEDED(com_hr)) CoUninitialize();
         printf("  JPEG EXIF & XMP orientation ok\n");
     }
+
+    // Effective panel appearance overrides Windows AppsUseLightTheme and invalidates the atlas on flip (#1778).
+    {
+        switchblade_win_icons_set_light_theme(false);
+        assert(!sbw_test_is_light_theme());
+        UiWinIconAtlas *ta = blood_win_icon_atlas_create();
+        assert(ta != NULL);
+        uint32_t dim = 0u, dx = 0u, dy = 0u, dw = 0u, dh = 0u;
+        bool full = false;
+        assert(blood_win_icon_atlas_take_dirty_rect(ta, false, &dim, &dx, &dy, &dw, &dh, &full) != NULL);
+
+        // Repeating the same appearance is a no-op (no atlas invalidation).
+        switchblade_win_icons_set_light_theme(false);
+        blood_win_icon_atlas_begin_frame(ta);
+        assert(blood_win_icon_atlas_take_dirty_rect(ta, false, &dim, &dx, &dy, &dw, &dh, &full) == NULL);
+
+        // Flipping Dark -> Light overrides the theme and marks the atlas fully dirty on begin_frame.
+        switchblade_win_icons_set_light_theme(true);
+        assert(sbw_test_is_light_theme());
+        blood_win_icon_atlas_begin_frame(ta);
+        assert(blood_win_icon_atlas_take_dirty_rect(ta, false, &dim, &dx, &dy, &dw, &dh, &full) != NULL);
+        assert(full);
+
+        // Flipping Light -> Dark invalidates again.
+        switchblade_win_icons_set_light_theme(false);
+        assert(!sbw_test_is_light_theme());
+        blood_win_icon_atlas_begin_frame(ta);
+        assert(blood_win_icon_atlas_take_dirty_rect(ta, false, &dim, &dx, &dy, &dw, &dh, &full) != NULL);
+        assert(full);
+        blood_win_icon_atlas_destroy(ta);
+    }
+
+    test_preview_budget();
 
     switchblade_win_icons_shutdown();
     printf("icons_win_test: ok\n");

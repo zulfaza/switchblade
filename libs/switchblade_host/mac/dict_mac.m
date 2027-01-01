@@ -176,8 +176,8 @@ static void dict_kick_prewarm(void) {
 static int dict_record_score(NSString *title, NSString *hw, NSString *qlow) {
     if (title.length == 0 && [hw.lowercaseString isEqualToString:qlow]) return 100;
     if ([title.lowercaseString isEqualToString:qlow]) return 95;
-    if (title.length == 0) return 70;
-    if ([hw.lowercaseString isEqualToString:qlow]) return 50;
+    if ([hw.lowercaseString isEqualToString:qlow]) return 70;
+    if (title.length == 0) return 50;
     return 0;
 }
 
@@ -244,6 +244,7 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
 @property (nonatomic, strong) NSMutableArray<NSString *> *clsStack;
 // Per-element text stack aligned 1:1 with clsStack: every element accumulates ALL descendant text!
 @property (nonatomic, strong) NSMutableArray<NSMutableString *> *bufStack;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *defStack;
 @property (nonatomic) BOOL inEtym;
 @property (nonatomic) BOOL inPhrases;
 @property (nonatomic) BOOL inDerivs;
@@ -278,6 +279,7 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
         _rootRows = [NSMutableArray array];
         _clsStack = [NSMutableArray array];
         _bufStack = [NSMutableArray array];
+        _defStack = [NSMutableArray array];
         _curExs = [NSMutableArray array];
     }
     return self;
@@ -305,8 +307,11 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
 - (void)parser:(NSXMLParser *)parser didStartElement:(NSString *)el namespaceURI:(NSString *)ns qualifiedName:(NSString *)qn attributes:(NSDictionary<NSString *, NSString *> *)attrs {
     (void)parser; (void)ns; (void)qn;
     NSString *cls = attrs[@"class"] ?: @"";
+    NSString *ddef = attrs[@"d:def"] ?: @"";
+    BOOL isXrgDef = dict_cls_has(cls, @"xrg") && ddef.length > 0 && ![ddef isEqualToString:@"0"];
     [self.clsStack addObject:cls];
     [self.bufStack addObject:[NSMutableString string]];
+    [self.defStack addObject:@(dict_cls_has(cls, @"df") || isXrgDef)];
 
     if ([el isEqualToString:@"d:entry"] || [el isEqualToString:@"entry"]) {
         NSString *t = attrs[@"d:title"] ?: attrs[@"title"];
@@ -329,8 +334,15 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
         self.curSubL = nil; self.curSubPos = nil; self.curSubPh = nil;
         self.curSubReg = nil; self.curSubDf = nil; self.curSubEx = nil;
     } else if (dict_cls_has(cls, @"etym")) {
-        self.inEtym = YES;
-        self.etymDate = nil;
+        // Capture only the first entry-level ORIGIN block, not inline notes inside senses or phrases.
+        if (!self.inPhrases && !self.inDerivs && !self.inSubEntry && !self.inMsDict
+            && !dict_stack_has(self.clsStack, @"sg")
+            && !dict_stack_has(self.clsStack, @"subEntryBlock")
+            && self.etymRows.count == 0) {
+            self.inEtym = YES;
+            self.etymDate = nil;
+            self.lastRootLang = nil;
+        }
     }
 }
 
@@ -344,16 +356,19 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
 
 - (void)parser:(NSXMLParser *)parser didEndElement:(NSString *)el namespaceURI:(NSString *)ns qualifiedName:(NSString *)qn {
     (void)parser; (void)el; (void)ns; (void)qn;
-    if (self.clsStack.count == 0 || self.bufStack.count == 0) return;
+    if (self.clsStack.count == 0 || self.bufStack.count == 0 || self.defStack.count == 0) return;
     NSString *cls = self.clsStack.lastObject;
     NSMutableString *buf = self.bufStack.lastObject;
+    BOOL isDef = self.defStack.lastObject.boolValue;
     NSString *txt = dict_clean_tsv(buf);
 
     // Bubble accumulated text up to parent element (so <span class="df"> gets text across inner spans & <d:def/>!).
-    // Drop separator punctuation spans inside pronunciations (e.g. ", ") and leading ":" labels inside examples.
+    // Drop separator punctuation spans inside pronunciations (e.g. ", "), trailing ":" in xrg defs, and leading ":" in examples.
     [self.clsStack removeLastObject];
     [self.bufStack removeLastObject];
+    [self.defStack removeLastObject];
     BOOL skipBubble = (dict_cls_has(cls, @"tg_ph") && !dict_stack_has(self.clsStack, @"infg"))
+        || (dict_cls_has(cls, @"tg_xrg") && dict_stack_has(self.clsStack, @"xrg") && [txt isEqualToString:@":"])
         || (dict_cls_has(cls, @"lbl") && dict_stack_has(self.clsStack, @"ex") && [txt isEqualToString:@":"]);
     if (self.bufStack.count > 0 && buf.length > 0 && !skipBubble) {
         [self.bufStack.lastObject appendString:buf];
@@ -367,6 +382,7 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
         if (self.inSubEntry) {
             if (!self.curSubPh) self.curSubPh = txt;
         } else if (!self.pronunciation && !self.inPhrases && !self.inDerivs && !self.inEtym
+                   && !dict_stack_has(self.clsStack, @"etym")
                    && (dict_stack_has(self.clsStack, @"hg") || dict_stack_has(self.clsStack, @"se1"))
                    && !dict_stack_has(self.clsStack, @"infg")
                    && !dict_stack_has(self.clsStack, @"vg")
@@ -385,7 +401,7 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
     } else if (dict_cls_has(cls, @"reg") && txt.length > 0) {
         if (self.inSubEntry) { if (!self.curSubReg) self.curSubReg = txt; }
         else if (self.inMsDict && !self.curReg) { self.curReg = txt; }
-    } else if (dict_cls_has(cls, @"df") && txt.length > 0) {
+    } else if (isDef && txt.length > 0) {
         if (self.inSubEntry) { if (!self.curSubDf) self.curSubDf = txt; }
         else if (self.inMsDict && !self.curDf) { self.curDf = txt; }
     } else if (dict_cls_has(cls, @"ex") && txt.length > 0) {
@@ -431,7 +447,7 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
         self.inPhrases = NO;
     } else if (dict_cls_has(cls, @"t_derivatives")) {
         self.inDerivs = NO;
-    } else if (dict_cls_has(cls, @"etym")) {
+    } else if (dict_cls_has(cls, @"etym") && self.inEtym) {
         NSString *body = txt;
         if ([body hasPrefix:@"ORIGIN "]) body = [body substringFromIndex:7];
         if (body.length > 0) {
@@ -458,6 +474,7 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
 @property (nonatomic) int clusterIdx;
 @property (nonatomic, copy) NSString *curGroupReg;
 @property (nonatomic) BOOL synIsCore;
+@property (nonatomic) NSUInteger subBlockDepth;
 @property (nonatomic) BOOL inRightWord;
 @property (nonatomic) BOOL inWordLinks;
 @property (nonatomic, copy) NSString *noteHeading;
@@ -490,7 +507,11 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
     NSString *cls = attrs[@"class"] ?: @"";
     [self.clsStack addObject:cls];
     [self.bufStack addObject:[NSMutableString string]];
-    if (dict_cls_has(cls, @"se1")) {
+    if (dict_cls_has(cls, @"subEntryBlock") || dict_cls_has(cls, @"t_phrases") || dict_cls_has(cls, @"t_phrasalVerbs")) {
+        self.subBlockDepth++;
+    } else if (self.subBlockDepth > 0) {
+        // Ignore phrase sub-entries so their synonyms are not listed under the headword's last POS.
+    } else if (dict_cls_has(cls, @"se1")) {
         self.curPos = nil; self.emittedPos = NO; self.curSn = nil;
     } else if (dict_cls_has(cls, @"se2")) {
         self.curSn = nil;
@@ -524,9 +545,19 @@ static DCSRecordRef dict_pick_best_record(CFArrayRef recs, NSString *query) {
 
     [self.clsStack removeLastObject];
     [self.bufStack removeLastObject];
-    if (self.bufStack.count > 0 && buf.length > 0 && !dict_cls_has(cls, @"heading")) {
+    BOOL skipBubble = dict_cls_has(cls, @"heading")
+        || dict_cls_has(cls, @"feature-title")
+        || dict_cls_has(cls, @"feature-caption")
+        || ((self.inRightWord || self.inWordLinks) && dict_cls_has(cls, @"ty_label"));
+    if (self.bufStack.count > 0 && buf.length > 0 && !skipBubble) {
         [self.bufStack.lastObject appendString:buf];
     }
+
+    if (dict_cls_has(cls, @"subEntryBlock") || dict_cls_has(cls, @"t_phrases") || dict_cls_has(cls, @"t_phrasalVerbs")) {
+        if (self.subBlockDepth > 0) self.subBlockDepth--;
+        return;
+    }
+    if (self.subBlockDepth > 0) return;
 
     if ([txt hasSuffix:@","] || [txt hasSuffix:@";"] || [txt hasSuffix:@"."]) {
         txt = dict_clean_tsv([txt substringToIndex:txt.length - 1]);
@@ -596,11 +627,13 @@ static NSString *dict_format_ok_tsv(NSString *q, NSString *key, const char *sour
         for (NSString *r in ep.derivRows) [out appendFormat:@"%@\n", r];
     }
     for (NSString *r in thesRows) [out appendFormat:@"%@\n", r];
+    // DICT_V1 renders one origin and one root chain; emit both from the first entry that has one
+    // so homographs (e.g. lead verb vs. metal) do not merge unrelated roots.
     for (Gui2NoadParser *ep in entries) {
+        if (ep.etymRows.count == 0 && ep.rootRows.count == 0) continue;
         for (NSString *r in ep.etymRows) [out appendFormat:@"%@\n", r];
-    }
-    for (Gui2NoadParser *ep in entries) {
         for (NSString *r in ep.rootRows) [out appendFormat:@"%@\n", r];
+        break;
     }
     return out;
 }

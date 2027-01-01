@@ -21,7 +21,7 @@
 // The hotkey itself, modifier changes, keys already down when capture began (and their repeats
 // and key-ups) and Switchblade's own synthetic events always pass through untouched.
 //
-// Hyperkey: with it on, the key Hyperkey remaps (`hidutil` turns Caps Lock, Right ⌘ or Right ⌥ into
+// Hyperkey: with it on, the key Hyperkey remaps (`hidutil` turns Caps Lock, Right ⌘, Right ⌥ or Right ⇧ into
 // F18) becomes ⌃⌥⌘ (optionally ⇧). Its down and up are swallowed; while it is held every other key,
 // modifier change and click carries those flags (`SK_FX_HYPER_MODS`: the caller adds
 // `sk_hyper_mods`), and the summon hotkey and the ⌘Tab switcher see them too. Pressed and released
@@ -53,6 +53,8 @@
 #define SK_KEY_TAB    48u
 #define SK_KEY_GRAVE  50u
 #define SK_KEY_ESCAPE 53u
+#define SK_KEY_DOWN   125u
+#define SK_KEY_UP     126u
 // kVK_F18: what Hyperkey's `hidutil` remap turns its key into.
 #define SK_KEY_F18    79u
 
@@ -122,6 +124,7 @@ typedef struct {
     bool      armed;
     bool      cmd_tab_enabled;
     bool      cmd_tab_active;
+    bool      cmd_tab_same_app;
     uint16_t  hot_key;
     uint32_t  hot_mods;
     uint64_t  down[2];          // keycodes (< 128) physically down, as the tap has seen them
@@ -185,6 +188,7 @@ static inline void sk_set_cmd_tab(SkCore *c, bool enabled) {
     c->cmd_tab_enabled = enabled;
     if (!enabled) {
         c->cmd_tab_active = false;
+        c->cmd_tab_same_app = false;
         c->cmd_tab_owned[0] = c->cmd_tab_owned[1] = 0uLL;
     }
 }
@@ -281,6 +285,7 @@ static inline uint64_t sk_edge_host(const SkCore *c, uint64_t recorder, uint64_t
 // Clears an in-flight Cmd+Tab gesture (e.g. when the panel hides or switches out of Windows mode).
 static inline void sk_cmd_tab_reset(SkCore *c) {
     c->cmd_tab_active = false;
+    c->cmd_tab_same_app = false;
 }
 
 static inline bool sk_is_hotkey(const SkCore *c, const SkInput *in) {
@@ -353,18 +358,18 @@ static inline SkVerdict sk_on_input(SkCore *c, const SkInput *raw, bool panel_vi
     switch (in->kind) {
     case SK_IN_FLAGS:
         if (c->cmd_tab_active && (in->mods & SK_MOD_CMD) == 0u) {
-            c->cmd_tab_active = false;
+            sk_cmd_tab_reset(c);
             *fx |= SK_FX_CMD_TAB_COMMIT;
         }
         return SK_PASS;
     case SK_IN_MOUSE_DOWN:
-        if (c->cmd_tab_active) c->cmd_tab_active = false;
+        if (c->cmd_tab_active) sk_cmd_tab_reset(c);
         if (c->capturing) { c->click = true; *fx |= SK_FX_PUMP; }
         return SK_PASS;
     case SK_IN_TAP_DISABLED:
         // Events slipped past while the tap was off; what is held can no longer be ordered with them.
         c->down[0] = c->down[1] = 0uLL;
-        c->cmd_tab_active = false;
+        sk_cmd_tab_reset(c);
         c->cmd_tab_owned[0] = c->cmd_tab_owned[1] = 0uLL;
         if (c->capturing) { c->tap_lost = true; *fx |= SK_FX_PUMP; }
         return SK_PASS;
@@ -393,6 +398,7 @@ static inline SkVerdict sk_on_input(SkCore *c, const SkInput *raw, bool panel_vi
                     *fx |= SK_FX_CANCELED;
                 }
                 c->cmd_tab_active = true;
+                c->cmd_tab_same_app = (k == SK_KEY_GRAVE);
                 if (k == SK_KEY_TAB) {
                     *fx |= cmd_shift ? SK_FX_CMD_TAB_PREV : SK_FX_CMD_TAB_NEXT;
                 } else {
@@ -401,10 +407,22 @@ static inline SkVerdict sk_on_input(SkCore *c, const SkInput *raw, bool panel_vi
                 *fx |= SK_FX_CMD_TAB_SWALLOW;
                 return SK_SWALLOW;
             }
+            if (c->cmd_tab_active && (k == SK_KEY_UP || k == SK_KEY_DOWN) && cmd_only) {
+                sk_set(c->down, k, true);
+                sk_set(c->cmd_tab_owned, k, true);
+                bool prev = (k == SK_KEY_UP);
+                if (c->cmd_tab_same_app) {
+                    *fx |= prev ? SK_FX_CMD_TAB_APP_PREV : SK_FX_CMD_TAB_APP;
+                } else {
+                    *fx |= prev ? SK_FX_CMD_TAB_PREV : SK_FX_CMD_TAB_NEXT;
+                }
+                *fx |= SK_FX_CMD_TAB_SWALLOW;
+                return SK_SWALLOW;
+            }
             if (c->cmd_tab_active && k == SK_KEY_ESCAPE && !in->autorepeat) {
                 sk_set(c->down, k, true);
                 sk_set(c->cmd_tab_owned, k, true);
-                c->cmd_tab_active = false;
+                sk_cmd_tab_reset(c);
                 *fx |= SK_FX_CMD_TAB_CANCEL | SK_FX_CMD_TAB_SWALLOW;
                 return SK_SWALLOW;
             }

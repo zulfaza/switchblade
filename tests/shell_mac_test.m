@@ -781,9 +781,11 @@ static void test_panel_resizable_toggle_and_restore(void) {
     pthread_mutex_destroy(&s.mu);
 }
 
+#include "shell_mac_quit_test_cases.h"
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication].activationPolicy = NSApplicationActivationPolicyProhibited;
+        test_quit_lifecycle();
         test_reopen_summon_hotkey();
         test_accent_replacement_range();
         test_ime_ctrl_while_composing();

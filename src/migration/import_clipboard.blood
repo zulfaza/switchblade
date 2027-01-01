@@ -8,7 +8,7 @@
 /// `text/uri-list` file entries are skipped with clear reasons.
 namespace switchblade
 
-/// Matches `CLIP_DECODE_MAX_ROWS` so a single backup cannot blow past the history reload cap.
+/// Matches `CLIP_DECODE_MAX_ROWS` to keep a single imported backup bounded.
 priv const RAYCONFIG_MAX_CLIP_ENTRIES: u64 = 20_000
 /// Matches `CLIP_IMG_MAX_*` in `libs/switchblade_host/mac/sys_media_mac.m`.
 priv const CLIP_IMPORT_MAX_IMAGE_BYTES: u64 = 16_777_216
@@ -153,9 +153,11 @@ priv fn rc_percent_decode(s: str) -> Option<str> {
     (try std.bytes.to_str(out.view_of())).ok()
 }
 
-/// Normalize a Raycast `contentType: "url"` local image reference (plain absolute POSIX path or
-/// `file://` URL with empty/`localhost` host). Rejects NUL, control bytes, relative paths, and `..`.
-priv fn rc_normalize_image_path(raw: str) -> Option<str> {
+/// Normalize a Raycast `contentType: "url"` local image reference (plain absolute POSIX path,
+/// Windows drive-absolute path when `win` is true, or `file://` URL with empty/`localhost` host).
+/// Rejects NUL, control bytes, UNC/`//` remote paths, NTFS alternate data streams, relative paths,
+/// and `..` traversal segments.
+priv fn rc_normalize_image_path_on(raw: str, win: bool) -> Option<str> {
     let trimmed = std.text.trim(raw)
     if trimmed.len() == 0 || trimmed.len() > CLIP_IMPORT_MAX_PATH_BYTES { return .None }
     let path = if trimmed.starts_with("file://") {
@@ -167,18 +169,42 @@ priv fn rc_normalize_image_path(raw: str) -> Option<str> {
         } else {
             return .None
         }
-        rc_percent_decode(body) ?? return .None
+        let decoded = rc_percent_decode(body) ?? return .None
+        if win && decoded.len() >= 4 && decoded.byte(0) == '/' && is_win_drive_prefix(decoded[1..decoded.len()]) && is_path_sep(decoded.byte(3)) {
+            decoded[1..decoded.len()].clone()
+        } else {
+            decoded
+        }
     } else {
         trimmed
     }
-    if path.len() == 0 || path.len() > CLIP_IMPORT_MAX_PATH_BYTES || path.byte(0) != '/' {
+    if path.len() == 0 || path.len() > CLIP_IMPORT_MAX_PATH_BYTES || mig_has_ctrl(path) {
         return .None
     }
-    if mig_has_ctrl(path) { return .None }
-    for seg in std.text.split(path, "/") {
-        if seg == ".." { return .None }
+    if is_win_unc_path(path) || path.starts_with("//") || (win && path.starts_with("/\\")) {
+        return .None
+    }
+    let is_posix_abs = path.byte(0) == '/'
+    let is_win_drive_abs = win && path.len() >= 3 && is_win_drive_prefix(path) && is_path_sep(path.byte(2))
+    if !is_posix_abs && !is_win_drive_abs { return .None }
+    if is_win_drive_abs {
+        if !win_path_chars_ok(path) { return .None }
+        for i: u64 in 2..path.len() {
+            if path.byte(i) == ':' { return .None }
+        }
+    }
+    if win {
+        if bm_has_dotdot_segment(path) { return .None }
+    } else {
+        for seg in std.text.split(path, "/") {
+            if seg == ".." { return .None }
+        }
     }
     .Some(path)
+}
+
+priv fn rc_normalize_image_path(raw: str) -> Option<str> {
+    rc_normalize_image_path_on(raw, std.os.windows())
 }
 
 priv fn rc_parse_clipboard_entry(obj: std.json.Value) -> MigrationClip {

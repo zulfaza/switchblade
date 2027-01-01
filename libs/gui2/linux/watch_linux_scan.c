@@ -82,8 +82,10 @@ static uint32_t app_root_mask(void) {
     return app_dir_mask() & ~(uint32_t)IN_DONT_FOLLOW;
 }
 
+// Ancestors of a missing applications/ dir (e.g. ~/.local or ~/.local/share) may also be symlinks,
+// matching the stat() walk in sb_watch_app_attach() and app_root_mask().
 static uint32_t app_ancestor_mask(void) {
-    return IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_DONT_FOLLOW;
+    return IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR;
 }
 
 static uint32_t file_dir_mask(void) {
@@ -91,7 +93,7 @@ static uint32_t file_dir_mask(void) {
            IN_DELETE_SELF | IN_MOVE_SELF | IN_EXCL_UNLINK | IN_ONLYDIR | IN_DONT_FOLLOW;
 }
 
-// Open-addressed hash table mapping any non-negative inotify wd (1..INT_MAX) to
+// Open-addressed hash table mapping any positive inotify wd (1..INT_MAX) to
 // its WatchEnt index in w->ents (-1 = empty). The kernel assigns descriptors
 // monotonically without reusing removed ones, so direct indexing by wd breaks
 // once cumulative churn passes the table size. Backward-shift deletion avoids
@@ -102,7 +104,7 @@ static uint32_t wd_hash(int wd) {
 }
 
 int sb_watch_wd_find(const LinuxWatch *w, int wd) {
-    if (!w || !w->wd_map || !w->ents || wd < 0) return -1;
+    if (!w || !w->wd_map || !w->ents || wd <= 0) return -1;
     uint32_t mask = (uint32_t)(WL_WD_MAP_CAP - 1);
     uint32_t slot = wd_hash(wd);
     for (uint32_t probe = 0; probe < (uint32_t)WL_WD_MAP_CAP; probe++) {
@@ -115,7 +117,7 @@ int sb_watch_wd_find(const LinuxWatch *w, int wd) {
 }
 
 static bool wd_map_put(LinuxWatch *w, int wd, int ix) {
-    if (wd < 0 || ix < 0 || ix >= w->ent_cap) return false;
+    if (wd <= 0 || ix < 0 || ix >= w->ent_cap) return false;
     uint32_t mask = (uint32_t)(WL_WD_MAP_CAP - 1);
     uint32_t slot = wd_hash(wd);
     for (uint32_t probe = 0; probe < (uint32_t)WL_WD_MAP_CAP; probe++) {
@@ -130,7 +132,7 @@ static bool wd_map_put(LinuxWatch *w, int wd, int ix) {
 }
 
 static void wd_map_remove(LinuxWatch *w, int wd) {
-    if (wd < 0) return;
+    if (wd <= 0) return;
     uint32_t mask = (uint32_t)(WL_WD_MAP_CAP - 1);
     uint32_t slot = wd_hash(wd);
     uint32_t probe = 0;
@@ -158,10 +160,17 @@ static void wd_map_remove(LinuxWatch *w, int wd) {
 }
 
 static int watch_slot(LinuxWatch *w) {
-    for (int i = 0; i < w->ent_cap; i++) {
-        if (w->ents[i].wd < 0) return i;
+    if (w->ent_free_head > 0) {
+        int ix = w->ent_free_head - 1;
+        w->ent_free_head = w->ents[ix].depth;
+        return ix;
     }
-    return -1;
+    return (w->ent_high < w->ent_cap) ? w->ent_high++ : -1;
+}
+
+static void watch_slot_release(LinuxWatch *w, int ix) {
+    w->ents[ix] = (WatchEnt){ .app_index = -1, .depth = w->ent_free_head };
+    w->ent_free_head = ix + 1;
 }
 
 static void watch_count_adjust(LinuxWatch *w, int kind, int delta) {
@@ -175,21 +184,14 @@ static void watch_count_adjust(LinuxWatch *w, int kind, int delta) {
 }
 
 static void watch_drop_index(LinuxWatch *w, int ix) {
-    if (ix < 0 || ix >= w->ent_cap) return;
+    if (ix < 0 || ix >= w->ent_high) return;
     WatchEnt *e = &w->ents[ix];
     int wd = e->wd;
-    if (wd < 0) return;
+    if (wd <= 0) return;
     wd_map_remove(w, wd);
     watch_count_adjust(w, e->kind, -1);
-    e->wd = -1;
-    e->kind = WATCH_FILE_DIR;
-    e->app_index = -1;
-    e->app_anc_for = 0;
-    e->mask = 0;
-    e->depth = 0;
-    e->dev = 0;
-    e->ino = 0;
-    e->path[0] = 0;
+    free(e->path);
+    watch_slot_release(w, ix);
 }
 
 // Removes all watches of target_kind at `prefix` or strictly beneath `prefix/`.
@@ -197,9 +199,9 @@ static void watch_drop_index(LinuxWatch *w, int ix) {
 static void watch_drop_subtree(LinuxWatch *w, const char *prefix, int target_kind) {
     size_t plen = strlen(prefix);
     if (plen == 0u) return;
-    for (int i = 0; i < w->ent_cap; i++) {
+    for (int i = 0; i < w->ent_high; i++) {
         WatchEnt *e = &w->ents[i];
-        if (e->wd < 0 || e->kind != target_kind) continue;
+        if (e->wd <= 0 || e->kind != target_kind) continue;
         bool match = (strcmp(e->path, prefix) == 0) ||
                      (strncmp(e->path, prefix, plen) == 0 && e->path[plen] == '/');
         if (!match) continue;
@@ -221,8 +223,8 @@ static int watch_add(
 ) {
     if (added) *added = false;
     int wd = inotify_add_watch(w->ino_fd, path, mask);
-    if (wd < 0) {
-        if (err_out) *err_out = errno;
+    if (wd <= 0) {
+        if (err_out) *err_out = (wd < 0) ? errno : EINVAL;
         return -1;
     }
     if (err_out) *err_out = 0;
@@ -266,22 +268,31 @@ static int watch_add(
             watch_count_adjust(w, e->kind, 1);
         }
         if (kind == e->kind || old_kind == WATCH_APP_ANCESTOR) {
-            e->depth = depth;
-            snprintf(e->path, sizeof(e->path), "%s", path);
+            bool keep_depth = old_kind == WATCH_FILE_DIR && kind == WATCH_FILE_DIR && e->depth < depth;
+            if (strcmp(e->path, path) == 0) {
+                if (!keep_depth) e->depth = depth;
+            } else {
+                char *copy = strndup(path, WL_PATH_CAP - 1u);
+                if (copy) { free(e->path); e->path = copy; if (!keep_depth) e->depth = depth; }
+            }
         }
         if (have_st) { e->dev = st.st_dev; e->ino = st.st_ino; }
         return wd;
     }
-    int ix = watch_slot(w);
+    char *copy = strndup(path, WL_PATH_CAP - 1u);
+    int ix = copy ? watch_slot(w) : -1;
     if (ix < 0) {
+        int fail_err = copy ? ENOSPC : ENOMEM;
+        free(copy);
         (void)inotify_rm_watch(w->ino_fd, wd);
-        if (err_out) *err_out = ENOSPC;
+        if (err_out) *err_out = fail_err;
         return -1;
     }
     WatchEnt *e = &w->ents[ix];
     e->wd = wd;
     if (!wd_map_put(w, wd, ix)) {
-        e->wd = -1;
+        free(copy);
+        watch_slot_release(w, ix);
         (void)inotify_rm_watch(w->ino_fd, wd);
         if (err_out) *err_out = ENOSPC;
         return -1;
@@ -293,7 +304,7 @@ static int watch_add(
     e->depth = depth;
     e->dev = have_st ? st.st_dev : 0;
     e->ino = have_st ? st.st_ino : 0;
-    snprintf(e->path, sizeof(e->path), "%s", path);
+    e->path = copy;
     watch_count_adjust(w, kind, 1);
     if (added) *added = true;
     return wd;
@@ -323,22 +334,17 @@ static void watch_app_subdir_tree(LinuxWatch *w, const char *path, int app_index
     if (depth > 0) {
         struct stat st;
         if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return;
-        int err = 0;
-        bool added = false;
-        if (watch_add(w, path, WATCH_APP_SUBDIR, app_index, depth, app_dir_mask(), &err, &added) < 0) return;
-        (void)added;
+        if (watch_add(w, path, WATCH_APP_SUBDIR, app_index, depth, app_dir_mask(), NULL, NULL) < 0) return;
     }
     if (depth >= WL_APP_WATCH_DEPTH) return;
     DIR *d = opendir(path);
     if (!d) return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL && w->live_app_sub_watches < WL_MAX_APP_SUB_WATCHES) {
-        if (de->d_name[0] == '.') continue;
+        if (de->d_name[0] == '.' || !sb_watch_dirent_maybe_dir(de)) continue;
         char child[WL_PATH_CAP];
         int cl = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
         if (cl <= 0 || (size_t)cl >= sizeof(child)) continue;
-        struct stat st;
-        if (lstat(child, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
         watch_app_subdir_tree(w, child, app_index, depth + 1);
     }
     closedir(d);
@@ -351,9 +357,7 @@ void sb_watch_app_attach(LinuxWatch *w, int i) {
     if (i < 0 || i >= w->app_dir_count || !w->app_dir[i][0]) return;
     for (int attempt = 0; attempt < 4; attempt++) {
         int err = 0;
-        bool added = false;
-        int wd = watch_add(w, w->app_dir[i], WATCH_APP_DIR, i, 0, app_root_mask(), &err, &added);
-        (void)added;
+        int wd = watch_add(w, w->app_dir[i], WATCH_APP_DIR, i, 0, app_root_mask(), &err, NULL);
         if (wd >= 0) {
             w->app_wd[i] = wd;
             if (w->app_anchor_wd[i] >= 0) app_anchor_release(w, i);
@@ -372,12 +376,11 @@ void sb_watch_app_attach(LinuxWatch *w, int i) {
             if (!anc[0]) return;
             struct stat st;
             if (stat(anc, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-            int aerr = 0;
-            bool aadded = false;
-            int awd = watch_add(w, anc, WATCH_APP_ANCESTOR, i, 0, app_ancestor_mask(), &aerr, &aadded);
-            (void)aerr;
-            (void)aadded;
-            if (awd >= 0) w->app_anchor_wd[i] = awd;
+            int awd = watch_add(w, anc, WATCH_APP_ANCESTOR, i, 0, app_ancestor_mask(), NULL, NULL);
+            if (awd >= 0) {
+                if (w->app_anchor_wd[i] >= 0 && w->app_anchor_wd[i] != awd) app_anchor_release(w, i);
+                w->app_anchor_wd[i] = awd;
+            }
             break;
         }
         struct stat dst;
@@ -462,10 +465,7 @@ static void walk_enqueue_dir(
     LinuxWatch *w, const char *path, int depth, int *q, int *tail, uint8_t *seen
 ) {
     if (depth > WL_WATCH_DEPTH || w->live_file_watches >= WL_MAX_FILE_WATCHES) return;
-    int err = 0;
-    bool added = false;
-    int wd = watch_add(w, path, WATCH_FILE_DIR, -1, depth, file_dir_mask(), &err, &added);
-    (void)added;
+    int wd = watch_add(w, path, WATCH_FILE_DIR, -1, depth, file_dir_mask(), NULL, NULL);
     if (wd < 0) return;
     int ix = sb_watch_wd_find(w, wd);
     if (ix >= 0 && ix < w->ent_cap && !seen[ix] && *tail < w->ent_cap) {
@@ -527,7 +527,7 @@ void sb_watch_walk_root(LinuxWatch *w) {
         struct dirent *de;
         while ((de = readdir(d)) != NULL && w->live_file_watches < WL_MAX_FILE_WATCHES) {
             const char *nm = de->d_name;
-            if (nm[0] == '.' || !name_is_plain(nm)) continue;
+            if (nm[0] == '.' || !sb_watch_dirent_maybe_dir(de) || !name_is_plain(nm)) continue;
             if (depth == 0 && (is_priority_dir(nm) || sb_watch_in_list(nm, xdg_prio, n_xdg))) continue;
             if (is_excluded_dir(nm) || is_bundle_name(nm)) continue;
             walk_enqueue_child(w, prefix, nm, depth + 1, q, &tail, seen);
@@ -542,9 +542,9 @@ void sb_watch_walk_root(LinuxWatch *w) {
 // replaced while events were lost, then re-attaches app dirs and re-walks file roots so newly
 // created folders are watched before the full-rescan record is flushed.
 static void sb_watch_refresh(LinuxWatch *w) {
-    for (int i = 0; i < w->ent_cap; i++) {
+    for (int i = 0; i < w->ent_high; i++) {
         WatchEnt *e = &w->ents[i];
-        if (e->wd < 0 || (e->kind != WATCH_FILE_DIR && e->kind != WATCH_APP_SUBDIR)) continue;
+        if (e->wd <= 0 || (e->kind != WATCH_FILE_DIR && e->kind != WATCH_APP_SUBDIR)) continue;
         struct stat st;
         bool alive = lstat(e->path, &st) == 0 && S_ISDIR(st.st_mode) &&
                      (e->ino == 0 || (st.st_dev == e->dev && st.st_ino == e->ino));
@@ -578,6 +578,10 @@ static void queue_path(LinuxWatch *w, const char *path) {
         latch_files_full(w);
         return;
     }
+    if (!w->pending) {
+        w->pending = (uint8_t *)malloc(WL_PENDING_CAP);
+        if (!w->pending) { latch_files_full(w); return; }
+    }
     memcpy(w->pending + w->pending_len, path, l);
     w->pending[w->pending_len + l] = '\n';
     w->pending_len += l + 1u;
@@ -596,12 +600,10 @@ static void watch_and_queue_tree(LinuxWatch *w, const char *path, int depth, int
         return;
     }
     int err = 0;
-    bool added = false;
-    if (watch_add(w, path, WATCH_FILE_DIR, -1, depth, file_dir_mask(), &err, &added) < 0) {
+    if (watch_add(w, path, WATCH_FILE_DIR, -1, depth, file_dir_mask(), &err, NULL) < 0) {
         if (err == ENOSPC || err == EMFILE) latch_files_full(w);
         return;
     }
-    (void)added;
 
     DIR *d = opendir(path);
     if (!d) return;
@@ -631,14 +633,16 @@ static void watch_and_queue_tree(LinuxWatch *w, const char *path, int depth, int
 }
 
 static void evict_record(LinuxWatch *w, const char *path) {
+    char *copy = strndup(path, WL_PATH_CAP - 1u);
     pthread_mutex_lock(&w->mu);
-    if (w->evict_count < WL_EVICT_PATHS) {
-        snprintf(w->evict[w->evict_count], WL_PATH_CAP, "%s", path);
-        w->evict_count++;
+    if (copy && !w->purge_all && w->evict_count < WL_EVICT_PATHS) {
+        w->evict[w->evict_count++] = copy;
+        copy = NULL;
     } else {
         w->purge_all = true;
     }
     pthread_mutex_unlock(&w->mu);
+    free(copy);
 }
 
 // ============================================================================
@@ -705,14 +709,23 @@ static void handle_event(LinuxWatch *w, const struct inotify_event *ev) {
     if (e->app_anc_for != 0u && ev->len > 0 && ev->name[0] != 0 &&
         (ev->mask & (IN_CREATE | IN_MOVED_TO))) {
         uint32_t anc = e->app_anc_for;
+        char anc_path[WL_PATH_CAP];
+        snprintf(anc_path, sizeof(anc_path), "%s", e->path);
+        bool matched = false;
         for (int i = 0; i < w->app_dir_count; i++) {
-            if (anc & ((uint32_t)1u << (uint32_t)i)) sb_watch_app_attach(w, i);
+            if ((anc & ((uint32_t)1u << (uint32_t)i)) &&
+                sb_watch_anc_matches(anc_path, w->app_dir[i], ev->name)) {
+                sb_watch_app_attach(w, i);
+                matched = true;
+            }
         }
-        w->apps_dirty = true;
-        // The retry may have released this ancestor watch; re-resolve before touching the entry.
-        ix = sb_watch_wd_find(w, ev->wd);
-        if (ix < 0) return;
-        e = &w->ents[ix];
+        if (matched) {
+            w->apps_dirty = true;
+            // The retry may have released this ancestor watch; re-resolve before touching it.
+            ix = sb_watch_wd_find(w, ev->wd);
+            if (ix < 0) return;
+            e = &w->ents[ix];
+        }
     }
     if (e->kind == WATCH_APP_ANCESTOR) return;
     if (ev->len == 0 || ev->name[0] == 0) return;

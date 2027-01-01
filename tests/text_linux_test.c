@@ -10,7 +10,9 @@
 //     $(pkg-config --cflags --libs freetype2 harfbuzz fontconfig cairo) -lm \
 //     -o .build/text_linux_test && .build/text_linux_test
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include "text_linux_atlas.h"
+#include "text_linux_cache.h"
 #include "emoji_linux.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
@@ -573,11 +575,102 @@ static void rm_tree(const char *root) {
     (void)system(cmd);
 }
 
+static void test_width_cache_and_ellipsis(void) {
+    CHECK(sizeof(SbTextWidthCache) < 256u * 1024u);
+    SbTextWidthCache *c = (SbTextWidthCache *)calloc(1, sizeof(*c));
+    CHECK(c != NULL);
+    uint8_t buf[181];
+    for (uint32_t i = 0; i < 180u; i++) buf[i] = (uint8_t)('a' + (i % 26u));
+    buf[180] = 0;
+    uint32_t h = 0u, mx = SB_TEXT_WIDTH_MAX_BYTES; float out = -1.0f;
+    CHECK(!sb_text_width_lookup(c, 56u, 0u, buf, 0u, &h, &out));
+    sb_text_width_store(c, 1u, 56u, 0u, buf, mx + 1u, 9.0f);
+    CHECK(!sb_text_width_lookup(c, 56u, 0u, buf, mx + 1u, &h, &out) && !sb_text_width_lookup(c, 56u, 0u, buf, mx, &h, &out));
+    sb_text_width_store(c, h, 56u, 0u, buf, mx, 42.5f);
+    CHECK(sb_text_width_lookup(c, 56u, 0u, buf, mx, &h, &out) && out == 42.5f);
+    CHECK(!sb_text_width_lookup(c, 57u, 0u, buf, mx, &h, &out) && !sb_text_width_lookup(c, 56u, 1u, buf, mx, &h, &out));
+    // Forced hash collision and embedded NUL must never yield a false hit.
+    sb_text_width_store(c, sb_text_width_hash(56u, 0u, (const uint8_t *)"bbbb", 4u), 56u, 0u, (const uint8_t *)"aaaa", 4u, 11.0f);
+    CHECK(!sb_text_width_lookup(c, 56u, 0u, (const uint8_t *)"bbbb", 4u, &h, &out));
+    const uint8_t n0[3] = { 'a', 0, 'b' }, n1[3] = { 'a', 0, 'c' };
+    sb_text_width_store(c, sb_text_width_hash(56u, 0u, n0, 3u), 56u, 0u, n0, 3u, 7.0f);
+    CHECK(!sb_text_width_lookup(c, 56u, 0u, n1, 3u, &h, &out));
+    // 4-way collision, in-place update, and round-robin eviction on set 0.
+    memset(c, 0, sizeof(*c));
+    char keys[5][16]; uint32_t kh[5], kl[5], found = 0u;
+    for (uint32_t i = 0; found < 5u && i < 100000u; i++) {
+        uint32_t l = (uint32_t)snprintf(keys[found], sizeof(keys[found]), "k%u", i);
+        uint32_t hv = sb_text_width_hash(56u, 0u, (const uint8_t *)keys[found], l);
+        if ((hv & (SB_TEXT_WIDTH_CACHE_SETS - 1u)) == 0u) { kh[found] = hv; kl[found++] = l; }
+    }
+    CHECK(found == 5u);
+    for (uint32_t i = 0; i < 4u; i++) sb_text_width_store(c, kh[i], 56u, 0u, (const uint8_t *)keys[i], kl[i], (float)(i + 1u));
+    sb_text_width_store(c, kh[0], 56u, 0u, (const uint8_t *)keys[0], kl[0], 99.0f);
+    for (uint32_t i = 0; i < 4u; i++)
+        CHECK(sb_text_width_lookup(c, 56u, 0u, (const uint8_t *)keys[i], kl[i], NULL, &out) && out == (i ? (float)(i + 1u) : 99.0f));
+    sb_text_width_store(c, kh[4], 56u, 0u, (const uint8_t *)keys[4], kl[4], 5.0f);
+    CHECK(!sb_text_width_lookup(c, 56u, 0u, (const uint8_t *)keys[0], kl[0], NULL, &out));
+    for (uint32_t i = 1; i < 5u; i++)
+        CHECK(sb_text_width_lookup(c, 56u, 0u, (const uint8_t *)keys[i], kl[i], NULL, &out) && out == (float)(i + 1u));
+    free(c);
+
+    // End-to-end parity against cold (first-call) measurements across inputs, faces, sizes, and scales.
+    Gui2LinuxText *tw = gui2_linux_text_create();
+    CHECK(tw && gui2_linux_text_measure_milli(tw, NULL, 4u, 224u, 0u, 1.0f) == 0u &&
+          gui2_linux_text_measure_milli(tw, buf, 0u, 224u, 0u, 1.0f) == 0u);
+    const char *strs[] = { "Hello", "caf\xC3\xA9 \xE2\x80\x94 123", "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7",
+                           "hi \xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7 42", "\xE2\x8C\x98\xE2\x86\x92",
+                           (const char *)buf, (const char *)buf, (const char *)buf };
+    const uint32_t lens[] = { 5u, (uint32_t)strlen(strs[1]), (uint32_t)strlen(strs[2]),
+                              (uint32_t)strlen(strs[3]), (uint32_t)strlen(strs[4]), 96u, 97u, 180u };
+    const uint16_t szs[] = { 0u, 12u * 16u, 20u * 16u }; const uint8_t wts[] = { 0u, 3u, 4u, 6u, 7u, 240u };
+    const float scs[] = { 0.1f, 1.0f, 1.001f, 1.5f, 2.0f, 0.0f, NAN };
+    for (size_t si = 0; si < 7; si++) {
+        Gui2LinuxText *tc = gui2_linux_text_create(); CHECK(tc != NULL);
+        for (size_t i = 0; i < 8; i++)
+            for (size_t zi = 0; zi < 3; zi++)
+                for (size_t wi = 0; wi < 6; wi++) {
+                    const uint8_t *p = (const uint8_t *)strs[i];
+                    uint64_t ref = gui2_linux_text_measure_milli(tc, p, lens[i], szs[zi], wts[wi], scs[si]);
+                    CHECK(gui2_linux_text_measure_milli(tw, p, lens[i], szs[zi], wts[wi], scs[si]) == ref);
+                    CHECK(gui2_linux_text_measure_milli(tw, p, lens[i], szs[zi], wts[wi], scs[si]) == ref);
+                }
+        gui2_linux_text_destroy(tc);
+    }
+    uint64_t w12 = gui2_linux_text_measure_milli(tw, (const uint8_t *)"Hamburg", 7u, 12u * 16u, 0u, 1.0f);
+    CHECK(w12 > 0u && gui2_linux_text_measure_milli(tw, (const uint8_t *)"Hamburg", 7u, 20u * 16u, 0u, 1.0f) > w12);
+    CHECK(w12 == gui2_linux_text_measure_milli(tw, (const uint8_t *)"Hamburg", 7u, 12u * 16u, 240u, 0.0f));
+    for (uint32_t i = 0; i < 2500u; i++) {
+        char tmp[24]; int l = snprintf(tmp, sizeof(tmp), "evict-label-%u", i);
+        CHECK(gui2_linux_text_measure_milli(tw, (const uint8_t *)tmp, (uint32_t)l, 12u * 16u, 0u, 1.0f) > 0u);
+    }
+    CHECK(gui2_linux_text_measure_milli(tw, (const uint8_t *)"Hamburg", 7u, 12u * 16u, 0u, 1.0f) == w12);
+    // Ellipsis memoization: repeated and subsequent truncated runs match a fresh FontSlot.
+    const char *longs[2] = { "The quick brown fox jumps over the lazy dog 1234567890",
+                             "Another very long label that overflows the narrow box" };
+    for (int li = 0; li < 2; li++) {
+        Gui2LinuxText *tf = gui2_linux_text_create();
+        TextRun tr = { .rect = { 0, 0, 80.0f, 32.0f }, .byte_len = (uint32_t)strlen(longs[li]),
+                       .size_milli = 14u * 16u, .rgba = { 255, 255, 255, 255 } };
+        GlyphInst ga[64], gb[64]; ClipRect ca[8], cb[8]; uint32_t na_c = 0, nb_c = 0;
+        uint32_t na = gui2_linux_text_shape_runs(tw, &tr, 1u, (const uint8_t *)longs[li], tr.byte_len, false, 1.0f, ga, 0, 64, ca, &na_c, 8, 0, NULL);
+        uint32_t nb = gui2_linux_text_shape_runs(tf, &tr, 1u, (const uint8_t *)longs[li], tr.byte_len, false, 1.0f, gb, 0, 64, cb, &nb_c, 8, 0, NULL);
+        CHECK(na == nb && na > 1u && na < 30u);
+        for (uint32_t g = 0; g < na; g++)
+            CHECK(ga[g].pos[0] == gb[g].pos[0] && ga[g].pos[1] == gb[g].pos[1] && ga[g].size[0] == gb[g].size[0] && ga[g].size[1] == gb[g].size[1]);
+        gui2_linux_text_destroy(tf);
+    }
+    gui2_linux_text_destroy(tw);
+    printf("PASS test_width_cache_and_ellipsis\n");
+}
+
 #include "text_linux_bidi_test_cases.h"
+#include "text_linux_faces_test.h"
 
 int main(void) {
     FcInit();
     test_fc_index_named_instance();
+    test_width_cache_and_ellipsis();
     test_bidi_and_rtl_truncation();
 
     // Discover fonts from the caller's Fontconfig before installing private configs.
@@ -657,8 +750,8 @@ int main(void) {
     CHECK(mkdtemp(root) != NULL);
 
     CHECK(have_pair);
+    test_shared_faces(root, reg_path, bold_path, emoji_path);
     test_ttc_primary_weights(root, reg_path, bold_path);
-
     int fb_ran = 0;
     if (have_q) {
         check_fallback_vs_control(root, "latin_mark", q_pri, q_pri_f, q_fb, q_fb_f,
@@ -695,7 +788,6 @@ int main(void) {
         fb_ran++;
     }
     CHECK(fb_ran > 0);
-
     test_split_cluster_and_builtin(root, have_q ? q_pri : "", q_pri_f, have_q ? q_fb : "", no_cmd, no_cmd_f);
     test_emoji_helpers_and_inline_fallback(root, emoji_sans[0] ? emoji_sans : reg_path,
                                            emoji_sans_f[0] ? emoji_sans_f : "sans-serif",

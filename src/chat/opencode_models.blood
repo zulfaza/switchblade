@@ -51,6 +51,8 @@ pub struct OcModelPicker {
     pub query: str = ""
     pub sel: u64 = 0
     pub items: Vec<OcModelChoice> = []
+    /// True once the user moves selection manually, so late catalog updates keep their chosen row.
+    pub user_moved: bool = false
 }
 
 /// Snapshot of the OpenCode server's reachability, discovered endpoint, install, and model catalog.
@@ -122,38 +124,123 @@ priv fn ocm_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) ?? false
 }
 
+/// Launchable Windows `opencode` filenames in `PATHEXT` order (native binaries and `.cmd`/`.bat`
+/// shims such as npm's `opencode.cmd`; excludes bare POSIX shims and `.ps1`/`.vbs`/`.js`).
+priv fn ocm_win_bin_names(pathext: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for ext in std.sys.win_parse_pathext_for(pathext, std.sys.WhichMode.AllowScripts) {
+        let low = std.text.ascii_lower_str(std.text.trim(ext))
+        if low != ".exe" && low != ".com" && low != ".cmd" && low != ".bat" { continue }
+        let name = "opencode$low"
+        if !out.contains(name) { out.push(name) }
+    }
+    if out.len() == 0 {
+        out.push("opencode.exe")
+        out.push("opencode.cmd")
+    }
+    out
+}
+
+priv fn ocm_join_dir(dir: str, rel: str, is_win: bool) -> str {
+    let end = dir.len()
+    while end > 1 && (dir.byte(end - 1) == '/' || (is_win && dir.byte(end - 1) == '\\')) {
+        end -= 1
+    }
+    oca_join_path(dir[0..end], rel)
+}
+
+priv fn ocm_find_in_dir(dir: str, names: Vec<str>, is_win: bool) -> Option<str> needs { std.sys.Fs } {
+    for name in names {
+        let cand = ocm_join_dir(dir, name, is_win)
+        if ocm_exists(cand) { return .Some(cand) }
+    }
+    .None
+}
+
 /// Detect a local `OpenCode.app` or `opencode` binary using filesystem checks only (never spawns).
-priv fn oc_detect_install(env: OcEnv) -> OcInstallKind needs { std.sys.Fs } {
-    if std.os.macos() {
+priv fn oc_detect_install_for(env: OcEnv, platform: Platform) -> OcInstallKind needs { std.sys.Fs } {
+    if platform.is_macos() {
         if ocm_exists("/Applications/OpenCode.app") { return OcInstallKind.App { path: "/Applications/OpenCode.app" } }
         if env.home.len() > 0 {
             let user_app = oca_join_path(env.home, "Applications/OpenCode.app")
             if ocm_exists(user_app) { return OcInstallKind.App { path: user_app } }
         }
     }
-    let bin_name = if std.os.windows() { "opencode.exe" } else { "opencode" }
-    let sep = if std.os.windows() { ";" } else { ":" }
+    let is_win = platform.is_windows()
+    let names: Vec<str> = if is_win { ocm_win_bin_names(env.pathext) } else { ["opencode"] }
     if env.path_env.len() > 0 {
-        for raw_dir in std.text.split(env.path_env, sep) {
+        let flavor = if is_win { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+        for raw_dir in std.path.split_paths_in(flavor, env.path_env) {
             let dir = std.text.trim(raw_dir)
-            if dir.len() == 0 { continue }
-            let cand = oca_join_path(dir, bin_name)
-            if ocm_exists(cand) { return OcInstallKind.Binary { path: cand } }
+            if dir.len() == 0 || dir == "." || dir == ".." { continue }
+            if ocm_find_in_dir(dir, names, is_win) is .Some(path) { return OcInstallKind.Binary { path } }
         }
     }
     if env.home.len() > 0 {
         for rel in [".opencode/bin", ".local/bin"] {
-            let cand = oca_join_path(oca_join_path(env.home, rel), bin_name)
-            if ocm_exists(cand) { return OcInstallKind.Binary { path: cand } }
+            let dir = ocm_join_dir(env.home, rel, is_win)
+            if ocm_find_in_dir(dir, names, is_win) is .Some(path) { return OcInstallKind.Binary { path } }
         }
     }
-    if !std.os.windows() {
+    if is_win {
+        let appdata = std.text.trim(env.appdata)
+        let npm_dir = if appdata.len() > 0 {
+            ocm_join_dir(appdata, "npm", true)
+        } else if env.home.len() > 0 {
+            ocm_join_dir(env.home, "AppData/Roaming/npm", true)
+        } else {
+            ""
+        }
+        if npm_dir.len() > 0 && ocm_find_in_dir(npm_dir, names, true) is .Some(path) {
+            return OcInstallKind.Binary { path }
+        }
+    } else {
         for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-            let cand = oca_join_path(dir, bin_name)
-            if ocm_exists(cand) { return OcInstallKind.Binary { path: cand } }
+            if ocm_find_in_dir(dir, names, false) is .Some(path) { return OcInstallKind.Binary { path } }
         }
     }
     OcInstallKind.None
+}
+
+/// Detect a local `OpenCode.app` or `opencode` binary for the current host platform.
+priv fn oc_detect_install(env: OcEnv) -> OcInstallKind needs { std.sys.Fs } {
+    oc_detect_install_for(env, Platform.detect())
+}
+
+/// Fail closed on characters `cmd.exe` cannot safely keep literal inside `"..."` (BatBadBut).
+priv fn ocm_win_cmd_token_safe(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f || b == '"' || b == '%' { return false }
+    }
+    true
+}
+
+/// Build the `opencode serve --service` command. On Windows, `.cmd`/`.bat` shims (such as npm's
+/// `opencode.cmd`) cannot be launched directly by `CreateProcessW`, so wrap them via System32
+/// `cmd.exe /d /s /c` using `std.sys.Command.win_shell`.
+priv fn oc_start_command(path: str, system_root: str, is_windows: bool) -> Option<std.sys.Command> {
+    if path.len() == 0 { return .None }
+    if is_windows && std.sys.win_is_batch_extension(path) {
+        let win_path = path.replace("/", "\\")
+        if !ocm_win_cmd_token_safe(win_path) { return .None }
+        let root = std.text.trim(system_root)
+        let cmd_exe = if std.path.is_fully_qualified_win(root) {
+            std.path.join_in(
+                std.path.PathFlavor.Windows,
+                std.path.trim_dir_in(std.path.PathFlavor.Windows, root),
+                "System32\\cmd.exe",
+            )
+        } else {
+            "C:\\Windows\\System32\\cmd.exe"
+        }
+        return .Some(std.sys.Command.win_shell(cmd_exe, "\"$win_path\" serve --service"))
+    }
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "serve")
+    std.sys.arg(mut cmd, "--service")
+    .Some(cmd)
 }
 
 /// Parse `GET /api/info` (`{ version, pid, urls, paths, ... }`), returning `version` on a valid response.

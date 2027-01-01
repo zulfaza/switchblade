@@ -118,7 +118,7 @@ priv fn app_plugin_form_backspace(mut st: LauncherState, host: HostHandle, m: Ke
                 _ => value
             }
             if cur.len() == 0 { return () }
-            let next = if m.cmd { "" } else { cur[0..ti_prev_char(cur, cur.len())].clone() }
+            let (next, _, _) = ti_backspace_at(cur, cur.len(), cur.len(), 0, m, !st.platform.is_macos())
             plugin_form_set_value(mut st.live.plugin, id, .Text(next.clone()))
             st.dirty = true
             app_plugin_send_event(mut st, host, .FieldChange { id, value: .Text(next) }, now_ns)
@@ -126,7 +126,7 @@ priv fn app_plugin_form_backspace(mut st: LauncherState, host: HostHandle, m: Ke
         .Secret { id, .. } => {
             let cur = plugin_form_get_secret(st.live.plugin, id)
             if cur.len() == 0 { return () }
-            let next = if m.cmd { "" } else { cur[0..ti_prev_char(cur, cur.len())].clone() }
+            let (next, _, _) = ti_backspace_at(cur, cur.len(), cur.len(), 0, m, !st.platform.is_macos())
             plugin_form_set_secret(mut st.live.plugin, id, next)
             st.dirty = true
         }
@@ -141,10 +141,13 @@ priv fn app_plugin_activate_primary(mut st: LauncherState, host: HostHandle, now
 }
 
 /// Run the first plugin action whose shortcut matches `(key, mods)`, returning true when handled.
-priv fn app_plugin_try_shortcut(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+/// Key repeats still claim a matching chord so they cannot fall through to another handler.
+priv fn app_plugin_try_shortcut(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods, is_repeat: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if st.live.plugin.pending_confirm is .Some { return false }
     if plugin_shortcut_action(st.live.plugin, st.selected, key, mods) is .Some((id, item_id, title)) {
-        app_plugin_trigger_action(mut st, host, id, item_id, title, now_ns)
+        if !is_repeat {
+            app_plugin_trigger_action(mut st, host, id, item_id, title, now_ns)
+        }
         return true
     }
     false
@@ -157,16 +160,17 @@ priv fn app_plugin_handle_key(
     host: HostHandle,
     key: u32,
     mods: KeyMods,
+    is_repeat: bool,
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
     if st.live.plugin.last_trap is .Some || st.live.plugin.error_msg.len() > 0 {
-        if key == KEY_RETURN || (mods.only_cmd() && key == 'r') {
+        if !is_repeat && (key == KEY_RETURN || (mods.only_cmd() && key == 'r')) {
             app_plugin_reload(mut st, mut vs, host, now_ns)
         }
         return ()
     }
     if st.live.plugin.pending_confirm is .Some(pc) {
-        if key == KEY_RETURN {
+        if key == KEY_RETURN && !is_repeat {
             let action_id = pc.action_id.clone()
             let item_id = pc.item_id.clone()
             let title = pc.title.clone()
@@ -176,14 +180,16 @@ priv fn app_plugin_handle_key(
         }
         return ()
     }
-    if app_plugin_try_shortcut(mut st, host, key, mods, now_ns) {
+    if app_plugin_try_shortcut(mut st, host, key, mods, is_repeat, now_ns) {
         return ()
     }
     if mods.only_cmd() && key == 'r' {
-        if st.live.plugin.inst is .Some {
-            app_plugin_send_event(mut st, host, .Refresh { reason: .User }, now_ns)
-        } else {
-            app_plugin_reload(mut st, mut vs, host, now_ns)
+        if !is_repeat {
+            if st.live.plugin.inst is .Some {
+                app_plugin_send_event(mut st, host, .Refresh { reason: .User }, now_ns)
+            } else {
+                app_plugin_reload(mut st, mut vs, host, now_ns)
+            }
         }
         return ()
     }
@@ -193,6 +199,8 @@ priv fn app_plugin_handle_key(
             let is_area = plugin_form_focused_is_textarea(st.live.plugin)
             if is_area && mods.shift {
                 app_plugin_form_insert(mut st, host, "\n", now_ns)
+            } else if is_repeat {
+                return ()
             } else if st.live.plugin.prefs_form.clone() is .Some(form) {
                 app_plugin_prefs_submit(mut st, mut vs, host, form, now_ns)
             } else {
@@ -224,7 +232,7 @@ priv fn app_plugin_handle_key(
         return ()
     }
     if key == KEY_RETURN {
-        app_plugin_activate_primary(mut st, host, now_ns)
+        if !is_repeat { app_plugin_activate_primary(mut st, host, now_ns) }
         return ()
     }
     if key == KEY_TAB && st.live.plugin.view is .List(_) && st.selected < st.live.plugin.flat_items.len() {
@@ -239,15 +247,11 @@ priv fn app_plugin_handle_key(
         let cnt = st.live.plugin.flat_grid.len()
         if cnt == 0 { return () }
         let cols = plugin_grid_cols(gv.columns)
+        let lv = plugin_list_viewport(st.live.plugin)
         let prev = st.selected
-        if key == KEY_RIGHT { st.selected = emoji_grid_move(st.selected, cnt, cols, 1, 0) }
-        else if key == KEY_LEFT { st.selected = emoji_grid_move(st.selected, cnt, cols, -1, 0) }
-        else if key == KEY_DOWN { st.selected = emoji_grid_move(st.selected, cnt, cols, 0, 1) }
-        else if key == KEY_UP { st.selected = emoji_grid_move(st.selected, cnt, cols, 0, -1) }
+        let next = step_grid_index(st.selected, cnt, cols, lv.first_full_row(st.scroll_y), lv.page_rows(), key, mods)
+        app_move_selection(mut st, mut vs, lv, next, next / cols, now_ns)
         if st.selected != prev {
-            let lv = plugin_list_viewport(st.live.plugin)
-            st.scroll_y = lv.reveal(st.scroll_y, st.selected / cols)
-            st.dirty = true
             let id = st.live.plugin.flat_grid[st.selected].id.clone()
             app_plugin_send_event(mut st, host, .Select { id }, now_ns)
         }

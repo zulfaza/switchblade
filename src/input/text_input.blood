@@ -4,10 +4,26 @@ priv fn ti_is_word_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_' || b >= 128
 }
 
+priv fn ti_is_letter_at(s: str, pos: u64) -> bool {
+    let b = s.byte(pos)
+    if b < 128 { return std.text.is_ascii_alpha(b) }
+    std.text.is_alphabetic(std.text.decode_char(s, pos).c)
+}
+
 priv fn ti_is_word_at(s: str, pos: u64) -> bool {
     let b = s.byte(pos)
-    if b < 128 { return std.text.is_ascii_alnum(b) || b == '_' }
-    std.text.is_alphanumeric(std.text.decode_char(s, pos).c)
+    if b < 128 {
+        if std.text.is_ascii_alnum(b) || b == '_' { return true }
+        if b != '\'' { return false }
+    } else {
+        let c = std.text.decode_char(s, pos).c
+        if std.text.is_alphanumeric(c) { return true }
+        let cp: u32 = c
+        if cp != 0x2019 { return false }
+    }
+    if pos == 0 { return false }
+    let next = ti_next_char(s, pos)
+    next < s.len() && ti_is_letter_at(s, ti_prev_char(s, pos)) && ti_is_letter_at(s, next)
 }
 
 priv fn ti_clamp(s: str, pos: u64) -> u64 {
@@ -85,12 +101,27 @@ priv fn ti_move(s: str, cursor: u64, anchor: u64, target: u64, extend: bool) -> 
     if extend { (t, ti_clamp(s, anchor)) } else { (t, t) }
 }
 
-priv fn ti_scroll_x(query_w_pt: f32, caret_x_pt: f32, input_w: f32) -> f32 {
+/// Keep `prev_scroll` while `caret_x_pt` stays inside `[prev_scroll, prev_scroll + vis]`;
+/// otherwise scroll minimally to reveal the caret, clamping when the text shrinks.
+@budget(max_heap_allocs: 0)
+priv fn ti_scroll_x_sticky(prev_scroll: f32, query_w_pt: f32, caret_x_pt: f32, input_w: f32) -> f32 {
     let vis = input_w - 6.0
-    if query_w_pt <= vis { return 0.0 }
+    if vis <= 0.0 || query_w_pt <= vis { return 0.0 }
     let max_sc = query_w_pt - vis
     if caret_x_pt < 0.0 { return max_sc }
-    if caret_x_pt > vis { std.num.min(caret_x_pt - vis, max_sc) } else { 0.0 }
+    let sc = std.num.clamp(prev_scroll, 0.0, max_sc)
+    if caret_x_pt < sc {
+        std.num.clamp(caret_x_pt, 0.0, max_sc)
+    } else if caret_x_pt > sc + vis {
+        std.num.clamp(caret_x_pt - vis, 0.0, max_sc)
+    } else {
+        sc
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ti_scroll_x(query_w_pt: f32, caret_x_pt: f32, input_w: f32) -> f32 {
+    ti_scroll_x_sticky(0.0, query_w_pt, caret_x_pt, input_w)
 }
 
 @budget(max_heap_allocs: 0)
@@ -180,7 +211,8 @@ priv fn ti_move_horiz(s: str, cursor: u64, anchor: u64, line_start: u64, line_en
     } else if ti_mod_by_line(mods, win) {
         if right { line_end } else { line_start }
     } else if ti_mod_by_word(mods, win) {
-        if right { ti_next_word(s, c) } else { ti_prev_word(s, c) }
+        let from = if !mods.shift && hi > lo { if right { hi } else { lo } } else { c }
+        if right { ti_next_word(s, from) } else { ti_prev_word(s, from) }
     } else if right {
         ti_next_char(s, c)
     } else {
@@ -283,7 +315,7 @@ priv fn ti_caret_at_x(host: HostHandle, s: str, x: f32) -> u64 needs { Panel } {
     let lo: u64 = 0
     let hi = s.len()
     while lo < hi {
-        let mid = ti_clamp(s, (lo + hi) / 2)
+        let mid = ti_grapheme_floor(s, lo, (lo + hi) / 2)
         let after = ti_next_char(s, mid)
         let a = if mid == 0 { 0.0 } else { host_measure_pt(host, s[0..mid], QUERY_SIZE_X16) }
         let b = host_measure_pt(host, s[0..after], QUERY_SIZE_X16)
@@ -299,7 +331,7 @@ priv fn ti_caret_at_x_pt(s: str, x: f32, size_pt: f32) -> u64 needs { TextMeasur
     let lo: u64 = 0
     let hi = s.len()
     while lo < hi {
-        let mid = ti_clamp(s, (lo + hi) / 2)
+        let mid = ti_grapheme_floor(s, lo, (lo + hi) / 2)
         let after = ti_next_char(s, mid)
         let a = if mid == 0 { 0.0 } else { view_text_w(s[0..mid], size_pt, 0) }
         let b = view_text_w(s[0..after], size_pt, 0)
@@ -348,10 +380,18 @@ priv fn query_search_rect(st: LauncherState, vs: LauncherViewState) -> Option<ui
     vs.mode_search
 }
 
-/// Nearest UTF-8 scalar boundary in the rendered `st.query` bar at panel-space `px`.
-priv fn app_query_caret_at(st: LauncherState, host: HostHandle, r: ui.Rect, px: f32) -> u64 needs { Panel } {
+/// Horizontal scroll offset for `st.query` inside `input_w`, keeping `vs.query_scroll_x` sticky
+/// whenever the caret is already visible.
+@budget(max_heap_allocs: 0)
+priv fn app_query_scroll_x(st: LauncherState, vs: LauncherViewState, input_w: f32) -> f32 {
     let cx_rel = if st.input.query_caret_x >= 0.0 { st.input.query_caret_x } else { st.input.query_w }
-    let scroll_x = ti_scroll_x(st.input.query_w, cx_rel, r.w)
+    ti_scroll_x_sticky(vs.query_scroll_x, st.input.query_w, cx_rel, input_w)
+}
+
+/// Nearest UTF-8 scalar boundary in the rendered `st.query` bar at panel-space `px`.
+priv fn app_query_caret_at(st: LauncherState, mut vs: LauncherViewState, host: HostHandle, r: ui.Rect, px: f32) -> u64 needs { Panel } {
+    let scroll_x = app_query_scroll_x(st, vs, r.w)
+    vs.query_scroll_x = scroll_x
     ti_caret_at_x(host, st.query, px - r.x + scroll_x)
 }
 
@@ -362,10 +402,11 @@ priv fn app_try_query_click(mut st: LauncherState, mut vs: LauncherViewState, ho
     let .Some(r) = query_search_rect(st, vs) else { return false }
     let hit = ui.Rect.new(r.x - 6.0, r.y - 2.0, r.w + 6.0, r.h + 4.0)
     if !hit_test_rect(hit, 0.0, px, py) { return false }
-    let pos = app_query_caret_at(st, host, r, px)
-    let (nc, na) = app_text_click(st, mut vs, TextDragTarget.Query, st.query, st.input.query_cursor, st.input.query_anchor, pos, px, py, mods, now_ns)
+    let pos = app_query_caret_at(st, mut vs, host, r, px)
+    let (nc, na) = app_query_text_click(st, mut vs, host, r, pos, px, py, mods, now_ns)
     st.input.query_anchor = na
     let _ = app_commit_query_move(mut st, host, nc, true)
+    vs.query_scroll_x = app_query_scroll_x(st, vs, r.w)
     true
 }
 
@@ -507,12 +548,12 @@ priv fn app_try_query_edit_key(
         let target: u64 = if key == KEY_LEFT {
             if plain { lo }
             else if by_line { 0 }
-            else if by_word { ti_prev_word(st.query, st.input.query_cursor) }
+            else if by_word { ti_prev_word(st.query, if !mods.shift && has_sel { lo } else { st.input.query_cursor }) }
             else { ti_prev_char(st.query, st.input.query_cursor) }
         } else {
             if plain { hi }
             else if by_line { n }
-            else if by_word { ti_next_word(st.query, st.input.query_cursor) }
+            else if by_word { ti_next_word(st.query, if !mods.shift && has_sel { hi } else { st.input.query_cursor }) }
             else { ti_next_char(st.query, st.input.query_cursor) }
         }
         return app_commit_query_move(mut st, host, target, mods.shift)
@@ -682,6 +723,7 @@ priv fn app_text_fields(st: LauncherState, vs: LauncherViewState) -> Vec<TextFie
             SettingsPage.AiModel { .. } => push_text_field(mut out, settings_page_input_rect(), SettingRow.AiCommandsModel.title())
             SettingsPage.OpenCodePassword { has_existing, .. } => push_text_field(mut out, settings_pw_input_rect(has_existing), "Password")
             SettingsPage.Applications { .. } => push_opt_text_field(mut out, vs.mode_search, "Search applications")
+            SettingsPage.Commands { .. } => push_opt_text_field(mut out, vs.mode_search, "Search commands and settings")
             SettingsPage.Currency { .. } => push_opt_text_field(mut out, vs.mode_search, "Search currencies")
             SettingsPage.Aliases { .. } | SettingsPage.Fallbacks { .. } | SettingsPage.Hyperkey { .. } => ()
         }
@@ -716,7 +758,7 @@ priv fn text_fields_eq(a: Vec<TextFieldSpec>, b: Vec<TextFieldSpec>) -> bool {
     true
 }
 
-/// Push incremental editable text-field nodes to the host so macOS registers I-beam cursor rects
+/// Push incremental editable text-field nodes to the host so macOS and Windows show I-beam cursors
 /// for the active frame's fields. Values are intentionally omitted so passwords and private text
 /// are never copied here and keystrokes do not churn accessibility notifications.
 priv fn app_sync_text_fields(st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { Panel, TextMeasure } {

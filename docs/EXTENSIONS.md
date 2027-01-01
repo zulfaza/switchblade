@@ -215,16 +215,18 @@ from a smaller built-in vector set and picks the drawing by matching part of the
 name therefore always validates, yet on Linux it can look different from macOS:
 
 - **Generic placeholder.** A name with no Linux drawing shows a rounded square with a centre dot.
-  About a third of the catalog has no Linux drawing, including
-  `puzzlepiece.extension.fill`, `waveform`, `wifi`, `keyboard`, `bolt.fill`, `photo`, and `key`.
+  50 of the 230 catalog names (about 22%) have no Linux drawing, including
+  `puzzlepiece.extension.fill`, `wifi`, `keyboard`, and `photo`.
   Because `puzzlepiece.extension.fill` is the default, packs and commands that omit `icon` all
   show the same placeholder on Linux.
-- **Shared drawings.** Names in one family share a single drawing: every `cloud.*`, `sun.*`, and
-  `moon.*` name draws the same cloud, and `.fill`, `.circle`, `.square`, and badge variants
-  usually draw the base glyph.
+- **Shared drawings.** Names in one family often share a drawing: `.fill`, `.circle`, `.square`,
+  and badge variants usually draw the base glyph. Among weather icons, `sun.*`, `moon.*`, and
+  `cloud.*` with sun, rain, snow, bolt, or fog have distinct drawings, while `cloud.moon.fill`
+  draws the same plain cloud as `cloud.fill`, `cloud.drizzle.fill`, `cloud.heavyrain.fill`,
+  `cloud.rain.fill`, and `cloud.sleet.fill` share the rain cloud, and `moon.stars.fill` and
+  `moon.zzz.fill` share the filled crescent with `moon.fill`.
 - **Mismatched drawings.** A few names match another family by substring and draw that glyph
-  instead, for example `display` and `airplayaudio` (play triangle), `shippingbox` (pin),
-  `arrow.clockwise` and `arrow.counterclockwise` (clock), `dock.rectangle` (document), and
+  instead, for example `shippingbox` (pin), `dock.rectangle` (document), and
   `wand.and.stars` (star).
 
 If a pack should look right on Linux, set an explicit `icon` from the names that have their own

@@ -10,6 +10,8 @@
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
 #include "os_linux_desktop.h"
+#include "os_linux_procs.h"
+#include "os_linux_procs_cache.h"
 #include <assert.h>
 
 static int  g_spawn_calls = 0;
@@ -53,6 +55,9 @@ bool os_lin_spawn_detached_exec(const char *p, char *const argv[], const char *w
     snprintf(g_spawn_argv0, sizeof(g_spawn_argv0), "%s", (argc > 0 && argv[0]) ? argv[0] : "");
     snprintf(g_spawn_argv1, sizeof(g_spawn_argv1), "%s", (argc > 1 && argv[1]) ? argv[1] : "");
     return true;
+}
+bool os_lin_spawn_detached_exec_scoped(const char *p, char *const argv[], const char *wd, bool term, size_t argc, const char *hint) {
+    (void)hint; return os_lin_spawn_detached_exec(p, argv, wd, term, argc);
 }
 size_t gui2_linux_run_child(char *const argv[], const Gui2LinuxChildOpts *opts,
                             char *out, size_t cap, int *out_exit_code) {
@@ -648,6 +653,81 @@ static void test_desktop_only_not_show_in(void) {
     rm_rf(base);
 }
 
+// #1770: Flatpak IDs with hyphens are escaped as \x2d in systemd scope names, and apps launched
+// through a runtime interpreter (e.g. /usr/bin/python3) must still match via cgroup or .flatpak-info.
+static void test_flatpak_hyphenated_cgroup_and_runtime_exe(void) {
+    char tmp_id[16];
+    assert(os_lin_unescape_systemd_id("a\\x2db", 6, tmp_id, sizeof(tmp_id)) == 3u);
+    assert(strcmp(tmp_id, "a-b") == 0);
+    assert(os_lin_unescape_systemd_id("a\\x2Db", 6, tmp_id, sizeof(tmp_id)) == 3u);
+    assert(strcmp(tmp_id, "a-b") == 0);
+    assert(os_lin_unescape_systemd_id("a\\x00b", 6, tmp_id, sizeof(tmp_id)) == 0u);
+    assert(os_lin_unescape_systemd_id("a\\x2", 4, tmp_id, sizeof(tmp_id)) == 0u);
+    assert(os_lin_unescape_systemd_id("a\\xZZb", 6, tmp_id, sizeof(tmp_id)) == 0u);
+    assert(os_lin_unescape_systemd_id("abcd", 4, tmp_id, 4) == 0u);
+
+    char base[] = "/tmp/sb-fp-hyph-XXXXXX";
+    assert(mkdtemp(base) != NULL);
+    char p[1024];
+    struct {
+        int pid;
+        const char *cgroup;
+        const char *fp_info;
+    } specs[] = {
+        { 301, "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.github.git_cola.git\\x2dcola-4242.scope\n", NULL },
+        { 302, "0::/user.slice/app.slice/app-flatpak-org.example.two\\x2ddash\\x2dapp-99.scope\n", NULL },
+        { 303, "0::/user.slice/app.slice/app-flatpak-org.example.plain-dash-77.scope\n", NULL },
+        { 304, NULL, "[Application]\nname=org.example.runtime-only\nruntime=org.freedesktop.Platform\n" },
+        { 305, "0::/user.slice/app.slice/app-flatpak-org.example.bad\\xZZid-11.scope\n", NULL },
+    };
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%d", base, specs[i].pid);
+        assert(mkdir(p, 0700) == 0);
+        snprintf(p, sizeof(p), "%s/%d/exe", base, specs[i].pid);
+        assert(symlink("/usr/bin/python3.12", p) == 0);
+        snprintf(p, sizeof(p), "%s/%d/comm", base, specs[i].pid);
+        write_file(p, "python3\n");
+        if (specs[i].cgroup) {
+            snprintf(p, sizeof(p), "%s/%d/cgroup", base, specs[i].pid);
+            write_file(p, specs[i].cgroup);
+        }
+        if (specs[i].fp_info) {
+            snprintf(p, sizeof(p), "%s/%d/root", base, specs[i].pid);
+            assert(mkdir(p, 0700) == 0);
+            snprintf(p, sizeof(p), "%s/%d/root/.flatpak-info", base, specs[i].pid);
+            write_file(p, specs[i].fp_info);
+        }
+    }
+
+    OsLinProcName procs[16];
+    size_t np = os_lin_collect_running_procs(base, geteuid(), 9999, procs, 16);
+    assert(np == 5u);
+
+    const char *want_ids[] = {
+        "flatpak run com.github.git_cola.git-cola",
+        "flatpak run org.example.two-dash-app",
+        "flatpak run org.example.plain-dash",
+        "flatpak run org.example.runtime-only",
+    };
+    for (size_t k = 0; k < 4u; k++) {
+        OsLinAppTarget t;
+        os_lin_parse_exec_target(want_ids[k], NULL, &t);
+        int hits = 0;
+        for (size_t i = 0; i < np; i++) {
+            if (os_lin_proc_matches_app(&procs[i], &t)) hits++;
+        }
+        assert(hits == 1);
+    }
+    int empty_fp = 0;
+    for (size_t i = 0; i < np; i++) {
+        if (!procs[i].flatpak_id[0]) empty_fp++;
+    }
+    assert(empty_fp == 1);
+    rm_rf(base);
+}
+
+#include "proc_desktop_cache_test_cases.h"
+
 int main(void) {
     test_proc_cpu_collisions_and_reuse();
     test_sysmon_stat_over_64_cpus();
@@ -655,6 +735,8 @@ int main(void) {
     test_desktop_spaces_around_equals();
     test_desktop_dbus_activatable();
     test_desktop_only_not_show_in();
+    test_flatpak_hyphenated_cgroup_and_runtime_exe();
+    test_desktop_target_cache();
     printf("proc_desktop_linux_test: ok\n");
     return 0;
 }

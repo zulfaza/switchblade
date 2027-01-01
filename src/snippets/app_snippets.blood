@@ -62,24 +62,7 @@ priv fn snippet_fresh_uuids(count: u64) -> SnippetUuids needs { plugin.host.Entr
 }
 
 priv const SNIPPET_HUD_TOAST_MS: u64 = 2400
-/// Maximum expanded UTF-8 bytes accepted by native global auto-expansion.
-/// macOS pastes via the pasteboard (256 KiB clipboard + 16 KiB template); Windows types via SendInput (16 KiB).
-priv const SNIPPET_AUTOEXPAND_MAX_MAC: u64 = CLIP_MAX_BYTES + 16_384
 priv const SNIPPET_AUTOEXPAND_MAX_WIN: u64 = 16_384
-
-priv fn snippet_auto_expand_max_bytes(platform: Platform) -> u64 {
-    if platform.is_windows() { SNIPPET_AUTOEXPAND_MAX_WIN } else { SNIPPET_AUTOEXPAND_MAX_MAC }
-}
-
-priv fn snippet_auto_expand_toast(platform: Platform, applied: bool, text_len: u64, clip_truncated: bool) -> str {
-    if applied {
-        if clip_truncated { "Clipboard trimmed to 256 KB" } else { "" }
-    } else if text_len > snippet_auto_expand_max_bytes(platform) {
-        "Snippet too long to auto-expand"
-    } else {
-        ""
-    }
-}
 
 priv fn snippet_clip_toast(base: str, truncated: bool) -> str {
     if truncated { "$base (clipboard trimmed to 256 KB)" } else { base.clone() }
@@ -253,7 +236,7 @@ priv fn active_snippet_hotkeys(st: LauncherState) -> Vec<str> {
 }
 
 /// Re-read the hand-edited quicklinks and snippets on summon, including external changes.
-priv fn app_reload_user_config(mut st: LauncherState, host: HostHandle) needs { Input, std.sys.Fs, std.sys.Clock } {
+priv fn app_reload_user_config(mut st: LauncherState, host: HostHandle) needs { Input, Panel, std.sys.Fs, std.sys.Clock } {
     app_reload_quicklinks(mut st, host)
     let before_hk = active_snippet_hotkeys(st)
     match host_read_config(st.home, "snippets.tsv") {
@@ -274,7 +257,11 @@ priv fn app_reload_user_config(mut st: LauncherState, host: HostHandle) needs { 
     if !st.overlay.actions.recording() && before_hk != active_snippet_hotkeys(st) {
         let _ = app_sync_custom_hotkeys(st, host)
     }
+    let prev_theme = st.panel.custom_theme
     app_reload_custom_theme(mut st)
+    if st.panel.custom_theme != prev_theme {
+        app_sync_glass(mut st, host)
+    }
     if st.mode is ViewMode.Snippets { app_refilter_snippets(mut st, Option<SnippetId>.None) }
     if st.mode is ViewMode.Quicklinks && !st.overlay.ql_editor.editing { app_refilter_quicklinks(mut st, "") }
 }
@@ -296,13 +283,13 @@ priv fn app_selected_snippet(st: LauncherState) -> Option<Snippet> {
 
 /// Snippet `id` expanded now, with its name and whether `{clipboard}` was trimmed; None when it is gone.
 /// Using it teaches ranking.
-priv fn app_expand_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId) -> Option<(SnippetExpanded, str, bool)> needs { AppServices, std.sys.Clock } {
+priv fn app_expand_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId, learn_query: str) -> Option<(SnippetExpanded, str, bool)> needs { AppServices, std.sys.Clock } {
     match SnippetStore.index_of(st.catalog.snippets, id) {
         .Some(i) => {
             let key = snippet_key(st.catalog.snippets.items[i])
             let name = st.catalog.snippets.items[i].name.clone()
             let content = SnippetStore.template(st.catalog.snippets, st.catalog.snippets.items[i])
-            UsageStore.record_launch(mut st.catalog.usage, key, st.query, now_epoch_s())
+            UsageStore.record_launch(mut st.catalog.usage, key, learn_query, now_epoch_s())
             save_usage_store(st.home, st.catalog.usage)
             app_record_snippet_use(mut st, key)
             let ctx = app_snippet_live_ctx(mut st, host, content)
@@ -351,8 +338,13 @@ priv fn app_paste_back_snippet(mut st: LauncherState, host: HostHandle, exp: Sni
 
 /// Paste snippet `id`, expanded, into the app Switchblade was summoned over.
 priv fn app_paste_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let q = st.query.clone()
+    app_paste_snippet_with_query(mut st, host, id, q, now_ns)
+}
+
+priv fn app_paste_snippet_with_query(mut st: LauncherState, host: HostHandle, id: SnippetId, learn_query: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if app_try_open_snippet_template(mut st, host, id, SnippetDelivery.Paste) { return () }
-    if app_expand_snippet(mut st, host, id) is .Some((exp, name, clip_truncated)) {
+    if app_expand_snippet(mut st, host, id, learn_query) is .Some((exp, name, clip_truncated)) {
         if exp.text.len() == 0 {
             app_refuse(mut st, "$name is empty", now_ns)
         } else {
@@ -364,7 +356,8 @@ priv fn app_paste_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId
 /// Copy snippet `id`, expanded, to the clipboard (a `{cursor}` marker leaves no trace).
 priv fn app_copy_snippet(mut st: LauncherState, host: HostHandle, id: SnippetId, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if app_try_open_snippet_template(mut st, host, id, SnippetDelivery.Copy) { return () }
-    if app_expand_snippet(mut st, host, id) is .Some((exp, name, clip_truncated)) {
+    let q = st.query.clone()
+    if app_expand_snippet(mut st, host, id, q) is .Some((exp, name, clip_truncated)) {
         if exp.text.len() == 0 {
             app_refuse(mut st, "$name is empty", now_ns)
         } else {
@@ -564,6 +557,11 @@ priv fn app_bg_exec_finish(mut st: LauncherState, mut vs: LauncherViewState, hos
 }
 
 priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, sc: ScriptCmd, args: Vec<str>, stdin_text: str, run: ScriptRun, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let q = st.query.clone()
+    app_launch_script_req_with_query(mut st, mut vs, host, sc, args, stdin_text, run, q, now_ns)
+}
+
+priv fn app_launch_script_req_with_query(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, sc: ScriptCmd, args: Vec<str>, stdin_text: str, run: ScriptRun, learn_query: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let key = script_key(sc)
     let title = sc.title.clone()
     if !sc.needs_confirm {
@@ -582,7 +580,7 @@ priv fn app_launch_script_req(mut st: LauncherState, mut vs: LauncherViewState, 
     let is_path_cmd = sc.is_path_cmd
     let cwd = script_expand_cwd(sc.cwd, st_user_home(st))
     let sel = app_script_selection(st)
-    let launch_query = if root_has_staged_script(st) { "" } else { st.query.clone() }
+    let launch_query = if root_has_staged_script(st) { "" } else { learn_query.clone() }
     let first_arg = if args.len() == 1 { args[0].clone() } else { "" }
     if root_has_staged_script(st) {
         app_clear_staged_root_args(mut st)
@@ -636,6 +634,11 @@ priv fn app_script_optional_staged_arg(mut st: LauncherState, sc: ScriptCmd, now
 
 /// Run script command `id` in the background (or prompt/stage its arguments when `takes_arg` is set).
 priv fn app_run_script_cmd(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, id: ScriptId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let q = st.query.clone()
+    app_run_script_cmd_with_query(mut st, mut vs, host, id, q, now_ns)
+}
+
+priv fn app_run_script_cmd_with_query(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, id: ScriptId, learn_query: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if id.raw.to_u64() < st.catalog.scripts.items.len() {
         let sc = script_at(st.catalog.scripts, id)
         if st.input.active_arg is .Some(StagedRootArg.Script { sc: active_sc }) {
@@ -646,13 +649,13 @@ priv fn app_run_script_cmd(mut st: LauncherState, mut vs: LauncherViewState, hos
             } else {
                 let stdin_text = app_resolve_script_stdin(st, host, sc_owned.input)
                 let argv = app_script_staged_argv(sc_owned, arg)
-                app_launch_script_req(mut st, mut vs, host, sc_owned, argv, stdin_text, ScriptRun.Primary, now_ns)
+                app_launch_script_req_with_query(mut st, mut vs, host, sc_owned, argv, stdin_text, ScriptRun.Primary, "", now_ns)
             }
         } else if sc.takes_arg {
             app_stage_or_prompt_script(mut st, mut vs, host, sc)
         } else {
             let stdin_text = app_resolve_script_stdin(st, host, sc.input)
-            app_launch_script_req(mut st, mut vs, host, sc, [], stdin_text, ScriptRun.Primary, now_ns)
+            app_launch_script_req_with_query(mut st, mut vs, host, sc, [], stdin_text, ScriptRun.Primary, learn_query, now_ns)
         }
     }
 }
@@ -770,7 +773,7 @@ priv fn app_run_item_hotkey(mut st: LauncherState, mut vs: LauncherViewState, ho
         let found = for s in st.catalog.snippets.items { if s.meta.enabled && snippet_key(s) == key { break Option<SnippetId>.Some(s.id) } } else { Option<SnippetId>.None }
         if found is .Some(id) {
             if !st.visible && app_snippet_has_args(st, id) { app_summon(mut st, mut vs, host, now_ns) }
-            app_paste_snippet(mut st, host, id, now_ns)
+            app_paste_snippet_with_query(mut st, host, id, "", now_ns)
         } else if !st.overlay.actions.recording() {
             let _ = app_sync_custom_hotkeys(st, host)
         }
@@ -782,7 +785,7 @@ priv fn app_run_item_hotkey(mut st: LauncherState, mut vs: LauncherViewState, ho
             } else if script_confirm_target(sc) is .Some(target) && !app_is_target_armed(st, target, now_ns) {
                 app_show_confirm_row(mut st, mut vs, host, sc.title, key, now_ns)
             }
-            app_run_script_cmd(mut st, mut vs, host, id, now_ns)
+            app_run_script_cmd_with_query(mut st, mut vs, host, id, "", now_ns)
         }
     }
 }

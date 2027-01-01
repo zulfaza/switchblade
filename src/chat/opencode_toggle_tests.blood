@@ -1,0 +1,339 @@
+/// Tests for the on-by-default Enable OpenCode switch (`opencode.enabled`, #1666).
+namespace switchblade
+
+priv const OCT_URL: str = "http://127.0.0.1:41999"
+
+priv fn oct_is_oc_url(url: str) -> bool {
+    url.starts_with(OCT_URL)
+        || url.starts_with("http://127.0.0.1:49374")
+        || url.starts_with("http://127.0.0.1:4096")
+        || url.starts_with("http://localhost:49374")
+        || url.starts_with("http://localhost:4096")
+}
+
+priv fn oct_oc_req_count() -> u64 needs { HttpSimControl } {
+    let n: u64 = 0
+    for r in HttpSimControl.requests() {
+        if oct_is_oc_url(r.url) { n = n + 1 }
+    }
+    n
+}
+
+priv fn oct_toggle_launcher(home: str, enabled: bool) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.headless = false
+    st.demo = false
+    st.visible = true
+    st.home = home.clone()
+    st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+    st.catalog.exts = ext_demo_registry(Platform.MacOS, true)
+    st.overrides.opencode_enabled = enabled
+    st.overrides.opencode_url = OCT_URL
+    st.overrides.ai_model = "acme/fast#high"
+    st.live.http.oc_enabled = enabled
+    st.live.http.oc_env = OcEnv { switchblade_home: home.clone(), home: home.clone() }
+    st
+}
+
+priv fn oct_has_uri(rows: Vec<DisplayRow>, uri: str) -> bool {
+    rows.any(|r: DisplayRow| -> bool { r.uri_key == uri })
+}
+
+test "opencode.enabled config spec, overrides.tsv round-trip, Settings switch, demo no-write, and live/offline CLI (#1666)" {
+    let ix = config_find_idx("opencode.enabled") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+    assert CONFIG_SPECS[ix].platform == "" && CONFIG_SPECS[ix].kind is ConfigType.Bool
+    assert config_default_json(ConfigKey.OpenCodeEnabled, Platform.MacOS) == "true"
+    assert config_default_json(ConfigKey.OpenCodeEnabled, Platform.Linux) == "true"
+
+    let ov = OverrideStore.new()
+    assert ov.opencode_enabled
+    assert !OverrideStore.encode_tsv(ov).contains("OE\t")
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "maybe" }, Platform.MacOS) is .Err
+    assert ov.opencode_enabled
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Bool { value: false }, Platform.MacOS) is .Ok
+    assert !ov.opencode_enabled
+    let enc = OverrideStore.encode_tsv(ov)
+    assert enc.contains("OE\t0\n")
+    assert !OverrideStore.decode_tsv(enc).opencode_enabled
+    assert OverrideStore.decode_tsv("OE\t1\n").opencode_enabled
+    config_reset_on_overrides(mut ov, ConfigKey.OpenCodeEnabled, Platform.MacOS)
+    assert ov.opencode_enabled && !OverrideStore.encode_tsv(ov).contains("OE\t")
+
+    // Settings row sits first in the OpenCode tab and stays searchable on every platform.
+    let oc_rows = settings_active_rows(SettingsSection.OpenCode, "", Platform.MacOS)
+    assert oc_rows.len() == 4 && oc_rows[0] == SettingRow.OpenCodeEnabled
+    assert settings_visible_rows_for("enable opencode", Platform.MacOS) == [SettingRow.OpenCodeEnabled]
+    assert settings_visible_rows_for("enable opencode", Platform.Linux) == [SettingRow.OpenCodeEnabled]
+    assert settings_enter_label(SettingRow.OpenCodeEnabled) == "Toggle"
+
+    provide { std.sys.Host, AppTest } {
+        let pid = std.sys.Process.pid()
+        let tmp = "${std.sys.temp_dir()}/sb-oc-toggle-cfg-$pid"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let iso_home = resolve_store_home("/Users/demo", tmp)
+
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Settings, true)
+        st.home = iso_home.clone()
+        st.overrides.opencode_url = OCT_URL
+        app_return_to_settings(mut st, mut vs, host, SettingRow.OpenCodeEnabled)
+        assert st.panel.settings.tab == SettingsSection.OpenCode && st.selected == 0
+        assert settings_selected_row(st) is .Some(SettingRow.OpenCodeEnabled)
+        assert tabs_snapshot(mut vs, st).elements.any(|e: UiElement| -> bool { e.ref_id == "setting:opencode_enabled" && e.role is UiRole.Switch && e.checked == Option<bool>.Some(true) })
+
+        // Demo toggle never writes overrides.tsv.
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 10)
+            assert !st.overrides.opencode_enabled && !st.live.http.oc_enabled
+            assert !(std.sys.Fs.exists("$iso_home/overrides.tsv") ?? false)
+            assert load_override_store(iso_home).opencode_enabled
+        }
+        assert tabs_snapshot(mut vs, st).elements.any(|e: UiElement| -> bool { e.ref_id == "setting:opencode_enabled" && e.checked == Option<bool>.Some(false) })
+
+        // Server URL sub-page shows Off status while keeping the saved URL.
+        app_open_oc_url_page(mut st)
+        assert st.panel.settings.page is SettingsPage.OpenCodeUrl { editor } && editor.status_label == "Off" && editor.saved == OCT_URL
+
+        // Live config get/reset/set.
+        let got_off = ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("opencode.enabled"), 20)
+        assert ctl_response_is_ok(got_off) && got_off.contains("\"value\":false")
+        let rst = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("config.reset", CtlConfigResetArgs { key: "opencode.enabled" }), 30)
+        assert ctl_response_is_ok(rst) && st.overrides.opencode_enabled && st.live.http.oc_enabled
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("opencode.enabled", "false"), 40))
+        assert !st.overrides.opencode_enabled && !st.live.http.oc_enabled
+
+        // Offline config set/get/reset persists cleanly in an isolated home.
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert ctl_response_is_ok(ctl_dispatch_offline(iso_home, cfg_test_set_req("opencode.enabled", "false")))
+            assert !load_override_store(iso_home).opencode_enabled
+            let off_get = ctl_dispatch_offline(iso_home, cfg_test_get_req("opencode.enabled"))
+            assert ctl_response_is_ok(off_get) && off_get.contains("\"value\":false")
+            assert ctl_response_is_ok(ctl_dispatch_offline(iso_home, ctl_req_json("config.reset", CtlConfigResetArgs { key: "opencode.enabled" })))
+            assert load_override_store(iso_home).opencode_enabled
+        }
+    }
+}
+
+test "disabled OpenCode issues zero HTTP/SSE requests across boot, summon, Settings, ticks, and actions (#1666)" {
+    provide { std.sys.Host, std.os.Libc, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let pid = std.sys.Process.pid()
+        let tmp = "${std.sys.temp_dir()}/sb-oc-toggle-zero-$pid"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let iso_home = resolve_store_home("/nonexistent", tmp)
+
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = oct_toggle_launcher(iso_home, false)
+        // Start with oc_enabled true to verify app_oc_init enforces overrides.opencode_enabled.
+        st.live.http.oc_enabled = true
+
+        // Boot init skips discovery, auth load, SSE warm, and probe.
+        app_oc_init(mut st, host)
+        assert !st.live.http.oc_enabled && !st.live.http.oc.auth.loaded
+        assert HttpSimControl.requests().len() == 0
+
+        // Summon and post-summon refresh skip OpenCode session refresh.
+        st.visible = false
+        app_summon(mut st, mut vs, host, 1_000_000_000)
+        let clip_buf = std.bytes.Bytes.zeroed(64)
+        let clip_slice = clip_buf.slice_mut(0, 64)
+        app_post_summon_refresh(mut st, mut vs, host, mut clip_slice, 2_000_000_000)
+        assert oct_oc_req_count() == 0
+        HttpSimControl.reset()
+
+        // Opening Settings, the OpenCode tab, and its sub-pages issues zero requests.
+        app_enter_mode(mut st, mut vs, host, ViewMode.Settings)
+        app_settings_set_tab(mut st, mut vs, host, SettingsSection.OpenCode)
+        app_oc_tick(mut st, host, 3_000_000_000)
+        app_open_oc_url_page(mut st)
+        app_open_ai_model_page(mut st)
+        app_open_oc_password_page(mut st)
+        app_oc_tick(mut st, host, 4_000_000_000)
+        assert HttpSimControl.requests().len() == 0
+
+        // Ticking with stale pending flags/timers clears them and sends nothing; wait ladder stays idle.
+        st.live.http.oc_pending_probe = true
+        st.live.http.oc_pending_start = true
+        st.live.http.oc_reprobe_at_ns = 1
+        st.live.http.oc.sse_wanted = true
+        st.live.http.oc.sse_retry_at_ns = 1
+        assert app_oc_next_wait_ms(st.live.http, 5_000_000_000) == OC_NO_WAIT_MS
+        st.chat.session_created = true
+        st.visible = false
+        st.clipboard.recording = false
+        assert app_base_wait_ms(st, false, false, 1000, 5_000_000_000, 0) == 60000
+        st.visible = true
+        app_oc_tick(mut st, host, 5_000_000_000)
+        assert !st.live.http.oc_pending_probe && !st.live.http.oc_pending_start && st.live.http.oc_reprobe_at_ns == 0
+        assert HttpSimControl.requests().len() == 0
+
+        // Defense in depth: every direct app_oc_* call and app_oc_run_effects refuses Send.
+        app_oc_probe(mut st, host, 6_000_000_000, true)
+        assert !app_oc_list_sessions(mut st, host)
+        assert !app_oc_ask(mut st, host, OcPrompt { sid: "ses_1", dir: "", prompt: "hi", model: "" })
+        assert !app_oc_prompt(mut st, host, OcPrompt { sid: "ses_1", dir: "", prompt: "hi", model: "" })
+        assert !app_oc_generate_text(mut st, host, 1, "hello", "")
+        assert !app_oc_set_session_model(mut st, host, "ses_1", "acme/fast")
+        assert !app_oc_graduate(mut st, host, "ses_1", "t", "")
+        assert !app_oc_reply_permission(mut st, host, OcPermReply { sid: "ses_1", req_id: "p1", decision: "once" })
+        app_oc_interrupt(mut st, host, "ses_1")
+        app_oc_delete(mut st, host, "ses_1")
+        app_oc_unrestrict(mut st, host, "ses_1")
+        app_oc_on_password_changed(mut st, host, 6_000_000_000)
+        assert app_oc_set_url(mut st, host, "http://127.0.0.1:42000", 6_000_000_000)
+        let raw_send: Vec<OcEffect> = [OcEffect.Send { op_id: 99, spec: HttpSpec { url: "$OCT_URL/api/info" }, body: std.bytes.Bytes.new() }]
+        assert !app_oc_run_effects(mut st.live.http, host, move raw_send)
+        assert HttpSimControl.requests().len() == 0
+
+        // Ask AI, EditAiModel, Tab, ? prefix, AI Command, hotkeys, and ctl run/mode stay inactive.
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        app_run_system_action(mut st, mut vs, host, SystemAction.OpenChat, 7_000_000_000)
+        assert st.mode is ViewMode.Root && st.overlay.toast == OC_DISABLED_TOAST
+        app_clear_toast(mut st)
+        app_run_system_action(mut st, mut vs, host, SystemAction.EditAiModel, 7_100_000_000)
+        assert st.mode is ViewMode.Root && st.overlay.toast == OC_DISABLED_TOAST
+        app_set_query_plain(mut st, "?what is 2+2")
+        assert app_root_tab_target(st) == RootTabTarget.None
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 7_200_000_000)
+        assert st.mode is ViewMode.Root
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 7_300_000_000)
+        assert st.mode is ViewMode.Root
+        app_chat_submit(mut st, host, "hello", 7_400_000_000)
+        assert !app_chat_setup_action(mut st, mut vs, host, 7_500_000_000)
+
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:chat", 0, MOD_CMD | MOD_SHIFT, "⌘⇧A")
+        OverrideStore.set_hotkey(mut st.overrides, "ext:ai/explain", 1, MOD_CMD | MOD_SHIFT, "⌘⇧E")
+        app_clear_toast(mut st)
+        app_run_custom_hotkey(mut st, mut vs, host, 0, 8_000_000_000)
+        assert st.mode is ViewMode.Root && st.overlay.toast == OC_DISABLED_TOAST
+        app_clear_toast(mut st)
+        app_run_custom_hotkey(mut st, mut vs, host, 1, 8_100_000_000)
+        assert st.mode is ViewMode.Root && st.overlay.toast == OC_DISABLED_TOAST
+
+        let r_chat = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "cmd:chat" }), 8_200_000_000)
+        assert !ctl_response_is_ok(r_chat) && r_chat.contains(OC_DISABLED_TOAST)
+        let r_model = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "cmd:default_ai_model" }), 8_300_000_000)
+        assert !ctl_response_is_ok(r_model) && r_model.contains(OC_DISABLED_TOAST)
+        let r_ext = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "ext:ai/explain" }), 8_400_000_000)
+        assert !ctl_response_is_ok(r_ext) && r_ext.contains(OC_DISABLED_TOAST)
+        let r_mode = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("mode", CtlModeArgs { mode: "chat" }), 8_500_000_000)
+        assert !ctl_response_is_ok(r_mode) && r_mode.contains(OC_DISABLED_TOAST)
+        assert HttpSimControl.requests().len() == 0
+
+        // Translate with opencode_only fails cleanly with zero HTTP; with fallback allowed, uses Google only.
+        app_enter_mode(mut st, mut vs, host, ViewMode.Translate)
+        st.live.translator.opencode_only = true
+        app_set_query_plain(mut st, "hello world")
+        app_tr_translate(mut st, host, 9_000_000_000, false)
+        assert st.live.translator.status == TrStatus.Failed
+        assert st.live.translator.error.contains("OpenCode is turned off in Settings")
+        assert HttpSimControl.requests().len() == 0
+
+        st.live.translator.opencode_only = false
+        app_tr_translate(mut st, host, 9_100_000_000, false)
+        assert oct_oc_req_count() == 0
+        assert st.live.translator.engine is TrEngine.Google
+        assert HttpSimControl.requests().len() == 1 && HttpSimControl.requests()[0].url.contains("translate.googleapis.com")
+
+        // Other non-OpenCode HTTP (weather) stays unaffected.
+        HttpSimControl.reset()
+        assert weather_net_request(mut st.live.http, host, "Portland", 0, 1000, 0)
+        assert HttpSimControl.requests().len() == 1 && oct_oc_req_count() == 0
+    } }
+}
+
+test "disabled OpenCode hides UI surfaces, tears down ON->OFF, and recovers OFF->ON preserving settings" {
+    provide { std.sys.Host, std.os.Libc, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let pid = std.sys.Process.pid()
+        let tmp = "${std.sys.temp_dir()}/sb-oc-toggle-cycle-$pid"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let iso_home = resolve_store_home("/nonexistent", tmp)
+
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = oct_toggle_launcher(iso_home, true)
+        OverrideStore.set_fallback_keys(mut st.overrides, [fallback_search_files_key(), fallback_ask_ai_key()])
+        st.panel.oc_password_set = true
+        let ext_count_before = st.catalog.exts.items.len()
+
+        // Start live OpenCode activity (SSE + probe + session list) and enter Chat.
+        app_oc_init(mut st, host)
+        st.panel.oc_password_set = true
+        st.live.http.oc_pw_cached = true
+        let _ = app_oc_list_sessions(mut st, host)
+        let sent_before = HttpSimControl.requests().len()
+        assert sent_before > 0 && oct_oc_req_count() == sent_before
+        st.live.http.oc.sse_backoff_ms = 8000
+        st.live.http.oc.sse_retry_at_ns = 99_000_000_000
+        st.live.oc_sessions = [OpenCodeSession { id: "ses_live", title: "Alpha", dir_name: "repo", updated_ms: 1000, status: OcStatus.Busy }]
+        app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+        assert st.mode is ViewMode.Chat
+
+        // Toggle ON -> OFF via live config: cancels all in-flight OpenCode requests, clears backoff & sessions, exits Chat.
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("opencode.enabled", "false"), 10_000_000_000))
+        assert !st.overrides.opencode_enabled && !st.live.http.oc_enabled
+        assert HttpSimControl.cancelled_ids().len() == sent_before
+        assert st.live.http.oc.inflight.len() == 0
+        assert st.live.http.oc.sse_backoff_ms == 0 && st.live.http.oc.sse_retry_at_ns == 0 && st.live.http.oc.sse_op_id == 0
+        assert st.live.http.oc.status.conn is OcConnState.Unknown
+        assert st.live.oc_sessions.len() == 0
+        assert st.mode is ViewMode.Root
+        // Saved URL, model, password flag, fallback keys, and prompt commands stay intact.
+        assert st.overrides.opencode_url == OCT_URL
+        assert st.overrides.ai_model == "acme/fast#high"
+        assert st.panel.oc_password_set
+        assert OverrideStore.fallback_keys(st.overrides).any(|k: str| -> bool { k == fallback_ask_ai_key() })
+        assert st.catalog.exts.items.len() == ext_count_before
+
+        // Root search hides Ask AI, Set Default AI Command Model, Ask AI fallback, sessions, and AI commands.
+        let ask_rows = ctl_live_root_rows(st, "ask ai", 20, .Search)
+        assert !oct_has_uri(ask_rows, "cmd:chat")
+        let model_rows = ctl_live_root_rows(st, "default ai command model", 20, .Search)
+        assert !oct_has_uri(model_rows, "cmd:default_ai_model")
+        let fb_rows = ctl_live_root_rows(st, "zxqv unmatched phrase", 20, .Search)
+        assert !fb_rows.any(|r: DisplayRow| -> bool { r.run is CommandRun.AskAi })
+        let ext_rows = ctl_live_root_rows(st, "explain", 20, .Search)
+        assert !oct_has_uri(ext_rows, "ext:ai/explain")
+        st.live.oc_sessions = [OpenCodeSession { id: "ses_stale", title: "Alpha", dir_name: "repo", updated_ms: 1000, status: OcStatus.Busy }]
+        let ses_rows = ctl_live_root_rows(st, "oc alpha", 20, .Search)
+        assert !ses_rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.OpenCodeSession })
+        let sel_rows: Vec<DisplayRow> = []
+        inject_selection_ai_commands(mut sel_rows, st.catalog.exts.items, st.overrides, "selected text", 10)
+        assert sel_rows.len() == 0
+
+        // OpenCode widget is hidden while disabled.
+        st.live.widgets_cfg = WidgetConfig.from_slug_list("opencode")
+        let active_w = build_active_root_widgets(st.live, st.weather, st.clipboard, st.chat, st.catalog.cat, st.overrides, 1000, 0)
+        assert !active_w.any(|w: ActiveWidget| -> bool { w.kind is WidgetKind.OpenCode })
+        assert !widget_slot_visible(WidgetSlot { kind: WidgetKind.OpenCode, enabled: true }, [], st.overrides)
+
+        // Clipboard "Ask AI About This Clip" is hidden and inactive.
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        assert ClipboardHistory.record(mut st.clipboard, "some clip text", now_epoch_s())
+        app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+        assert clip_selected_item_idx(st) is .Some
+        assert !app_build_clipboard_actions(st).any(|a: RowAction| -> bool { a.kind is RowActionKind.AskAiAboutClip })
+        app_clip_ask_selected(mut st, mut vs, host, 11_000_000_000)
+        assert st.mode is ViewMode.Clipboard && st.overlay.toast == OC_DISABLED_TOAST
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+
+        // Toggle OFF -> ON: reconnects immediately using preserved URL/model and restores UI surfaces.
+        HttpSimControl.reset()
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("opencode.enabled", "true"), 20_000_000_000))
+        assert st.overrides.opencode_enabled && st.live.http.oc_enabled
+        assert st.chat.configured_model == "acme/fast#high"
+        assert oct_oc_req_count() > 0
+        assert HttpSimControl.requests().all(|r: HttpSimRequest| -> bool { r.url.starts_with(OCT_URL) })
+        assert oct_has_uri(ctl_live_root_rows(st, "ask ai", 20, .Search), "cmd:chat")
+        assert oct_has_uri(ctl_live_root_rows(st, "default ai command model", 20, .Search), "cmd:default_ai_model")
+        assert ctl_live_root_rows(st, "zxqv unmatched phrase", 20, .Search).any(|r: DisplayRow| -> bool { r.run is CommandRun.AskAi })
+        assert oct_has_uri(ctl_live_root_rows(st, "explain", 20, .Search), "ext:ai/explain")
+        assert app_root_tab_target(st) == RootTabTarget.AskStage
+        assert widget_slot_visible(WidgetSlot { kind: WidgetKind.OpenCode, enabled: true }, [], st.overrides)
+    } }
+}

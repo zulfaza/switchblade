@@ -22,6 +22,9 @@ priv fn nav_arrow_key(key: u32, mods: KeyMods) -> u32 {
 }
 
 priv fn app_handle_mode_nav(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, is_repeat: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    // Ignore held-Return repeats so opening a view cannot also run its first row.
+    // Plugin views guard Return themselves so Shift+Return keeps repeating in a textarea.
+    if is_repeat && key == KEY_RETURN && !(st.mode is ViewMode.Plugin) { return () }
     match st.mode {
         ViewMode.Emoji => app_emoji_mode_key(mut st, mut vs, host, key, mods, now_ns)
         ViewMode.Clipboard => {
@@ -29,7 +32,7 @@ priv fn app_handle_mode_nav(mut st: LauncherState, mut vs: LauncherViewState, ho
                 let target = (key - '1').to_u64()
                 if target < st.input.clip_indices.len() {
                     st.selected = target
-                    app_exec_clip_action(mut st, host, RowActionKind.PasteClip, now_ns)
+                    app_activate_selected_clip(mut st, host, now_ns)
                 }
             } else if mods.cmd && key == 'p' {
                 app_toggle_clip_pin(mut st, mut vs, host, now_ns)
@@ -52,11 +55,12 @@ priv fn app_handle_mode_nav(mut st: LauncherState, mut vs: LauncherViewState, ho
                 app_clip_ask_selected(mut st, mut vs, host, now_ns)
             } else if key == KEY_RETURN && alt_return_action(st.platform, mods, RowActionKind.StackEnqueue) is .Some(act) {
                 app_exec_clip_action(mut st, host, act, now_ns)
+            } else if clip_can_clear_unpinned_shortcut(st) && is_clip_clear_unpinned_chord(st.platform, key, mods) {
+                if !is_repeat { app_exec_clip_action(mut st, host, RowActionKind.ClearClips, now_ns) }
             } else if mods.shift && key == KEY_RETURN && st.clipboard.paste_stack.len() > 0 {
                 app_exec_clip_action(mut st, host, RowActionKind.StackPasteNext, now_ns)
             } else if key == KEY_RETURN {
-                let kind = app_clip_selected_kind(st) ?? return ()
-                app_exec_clip_action(mut st, host, clip_enter_kind(st.overrides.clip_enter_action, kind), now_ns)
+                app_activate_selected_clip(mut st, host, now_ns)
             } else {
                 app_step_list(mut st, mut vs, clip_list_viewport(st.input.clip_indices.len()), key, mods, now_ns)
             }
@@ -75,7 +79,7 @@ priv fn app_handle_mode_nav(mut st: LauncherState, mut vs: LauncherViewState, ho
         ViewMode.Dictionary => app_dict_handle_key(mut st, host, nav_arrow_key(key, mods), mods, now_ns)
         ViewMode.Timers => app_timers_handle_key(mut st, host, key, mods, now_ns)
         ViewMode.Gif => app_gif_handle_key(mut st, mut vs, host, key, mods, now_ns)
-        ViewMode.Tabs => app_tabs_handle_key(mut st, mut vs, host, key, mods, now_ns)
+        ViewMode.Tabs => app_tabs_handle_key(mut st, mut vs, host, key, mods, is_repeat, now_ns)
         ViewMode.Storage => {
             if mods.cmd && key == 'r' {
                 app_storage_action(mut st, mut vs, host, .StorageRefresh, now_ns)
@@ -91,13 +95,13 @@ priv fn app_handle_mode_nav(mut st: LauncherState, mut vs: LauncherViewState, ho
                 app_step_list(mut st, mut vs, lv, key, mods, now_ns)
             }
         }
-        ViewMode.Windows => app_windows_handle_key(mut st, mut vs, host, key, mods, now_ns)
+        ViewMode.Windows => app_windows_handle_key(mut st, mut vs, host, key, mods, is_repeat, now_ns)
         ViewMode.MenuItems => app_menu_items_handle_key(mut st, mut vs, host, key, mods, now_ns)
         ViewMode.CalcHistory => app_calc_history_handle_key(mut st, mut vs, host, key, mods, now_ns)
         ViewMode.Notes => app_notes_handle_key(mut st, mut vs, host, key, mods, now_ns)
         ViewMode.Contacts => app_contacts_handle_key(mut st, mut vs, host, key, mods, now_ns)
         ViewMode.Uninstall => app_uninstall_key(mut st, mut vs, host, key, mods, now_ns)
-        ViewMode.Plugin => app_plugin_handle_key(mut st, mut vs, host, key, mods, now_ns)
+        ViewMode.Plugin => app_plugin_handle_key(mut st, mut vs, host, key, mods, is_repeat, now_ns)
         ViewMode.Speedtest => if (mods.only_cmd() && key == 'r') || (key == KEY_RETURN && !mods.cmd && !mods.shift && !mods.alt && !mods.ctrl) {
             app_speedtest_action(mut st, mut vs, host, RowActionKind.RunExtension, now_ns)
         }
@@ -195,7 +199,7 @@ priv fn app_handle_mode_nav(mut st: LauncherState, mut vs: LauncherViewState, ho
                         app_exec_root_action(mut st, mut vs, host, row_i, chord_act, now_ns)
                     } else if !(st.platform.is_windows() && mods.ctrl) && app_plugin_inline_try_shortcut(mut st, host, key, mods, is_repeat, now_ns) {
                         ()
-                    } else if key == KEY_RETURN && !root_has_staged_create_event(st) && chat_has_ask_prefix(st.query) {
+                    } else if key == KEY_RETURN && st.overrides.opencode_enabled && !root_has_staged_create_event(st) && chat_has_ask_prefix(st.query) {
                         let prompt: str = chat_strip_ask_prefix(st.query)
                         app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
                         if prompt.len() > 0 { app_chat_submit(mut st, host, prompt, now_ns) }

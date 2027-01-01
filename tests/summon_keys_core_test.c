@@ -530,6 +530,48 @@ static void test_cmd_tab_off_by_default_and_roundtrip(void) {
     CHECK(sk_on_input(&c, &tab_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
 }
 
+static void test_cmd_tab_arrows_step_and_preserve_same_app(void) {
+    SkCore c; sk_init(&c);
+    uint32_t fx = 0;
+    sk_set_cmd_tab(&c, true);
+    SkInput down_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_DOWN, .mods = SK_MOD_CMD, .t_ns = 10 };
+    SkInput down_up = { .kind = SK_IN_KEY_UP, .keycode = SK_KEY_DOWN, .mods = SK_MOD_CMD, .t_ns = 20 };
+    SkInput up_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_UP, .mods = SK_MOD_CMD, .autorepeat = true, .t_ns = 30 };
+    SkInput up_up = { .kind = SK_IN_KEY_UP, .keycode = SK_KEY_UP, .mods = SK_MOD_CMD, .t_ns = 40 };
+    // Idle: Cmd+Up/Down pass through untouched.
+    CHECK(sk_on_input(&c, &down_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+    CHECK(sk_on_input(&c, &up_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+
+    // Held Cmd+Tab: Cmd+Down/Up step forward/backward and swallow matching key-ups.
+    SkInput tab_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_TAB, .mods = SK_MOD_CMD, .t_ns = 50 };
+    CHECK(sk_on_input(&c, &tab_dn, false, false, 0, &fx) == SK_SWALLOW && c.cmd_tab_active && !c.cmd_tab_same_app);
+    CHECK(sk_on_input(&c, &down_dn, false, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_NEXT) && (fx & SK_FX_CMD_TAB_SWALLOW));
+    CHECK(sk_on_input(&c, &down_up, false, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_SWALLOW));
+    CHECK(sk_on_input(&c, &up_dn, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_PREV) && (fx & SK_FX_CMD_TAB_SWALLOW));
+    CHECK(sk_on_input(&c, &up_up, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_SWALLOW));
+    CHECK(sk_pending(&c) == 0);
+
+    // Extra modifiers (e.g. Cmd+Opt+Down for PageDown) and secure input pass through.
+    SkInput opt_down = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_DOWN, .mods = SK_MOD_CMD | SK_MOD_OPT, .t_ns = 60 };
+    SkInput shift_down = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_DOWN, .mods = SK_MOD_CMD | SK_MOD_SHIFT, .t_ns = 70 };
+    CHECK(sk_on_input(&c, &opt_down, true, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+    CHECK(sk_on_input(&c, &shift_down, true, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+    CHECK(sk_on_input(&c, &down_dn, true, true, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+
+    // Switching to Cmd+` keeps Cmd+Down/Up in same-app mode; switching back to Cmd+Tab exits it.
+    SkInput grave_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_GRAVE, .mods = SK_MOD_CMD, .t_ns = 80 };
+    CHECK(sk_on_input(&c, &grave_dn, true, false, 0, &fx) == SK_SWALLOW && c.cmd_tab_same_app);
+    CHECK(sk_on_input(&c, &down_dn, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_APP));
+    CHECK(sk_on_input(&c, &up_dn, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_APP_PREV));
+    CHECK(sk_on_input(&c, &tab_dn, true, false, 0, &fx) == SK_SWALLOW && !c.cmd_tab_same_app);
+    CHECK(sk_on_input(&c, &down_dn, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_NEXT));
+
+    // Releasing Cmd commits and returns Cmd+Down to passthrough.
+    SkInput cmd_up = { .kind = SK_IN_FLAGS, .keycode = 55, .mods = 0, .t_ns = 90 };
+    CHECK(sk_on_input(&c, &cmd_up, true, false, 0, &fx) == SK_PASS && (fx & SK_FX_CMD_TAB_COMMIT) && !c.cmd_tab_active);
+    CHECK(sk_on_input(&c, &down_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+}
+
 static void test_stats(void) {
     World w; world_init(&w);
     hotkey(&w);
@@ -1010,6 +1052,7 @@ int main(void) {
     test_compaction_keeps_order();
     test_set_last_payload_and_drop_last();
     test_cmd_tab_off_by_default_and_roundtrip();
+    test_cmd_tab_arrows_step_and_preserve_same_app();
     test_stats();
     test_hyper_off_by_default_and_f18_passes();
     test_hyper_key_down_up_is_swallowed_and_lends_its_flags();

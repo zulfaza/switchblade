@@ -11,12 +11,14 @@ pub struct TimerItem {
     pub label: str = ""
     pub total_s: i64 = 0
     pub started_s: i64 = 0
+    pub started_sub_ms: i64 = 0
     pub ends_s: i64 = 0
     pub left_s: i64 = 0
+    pub left_sub_ms: i64 = 0
     pub run: TimerRun = TimerRun.Running
     pub notified: bool = false
     pub kind: TimerKind = TimerKind.Countdown
-    /// Cumulative elapsed seconds recorded at each lap (Stopwatch only).
+    /// Cumulative elapsed milliseconds recorded at each lap (Stopwatch only).
     pub laps: Vec<i64> = []
     /// Cached local UTC offset at `ends_s` for DST-accurate display (not persisted).
     pub due_tz_s: Option<i64> = .None
@@ -173,6 +175,7 @@ priv fn timer_is_sep_at(s: str, at: u64) -> bool {
 priv fn timer_scan_run(s: str, at: u64) -> Option<(i64, u64, i64, bool)> {
     if at >= s.len() { return .None }
     if timer_read_clock(s, at) is .Some((secs, end)) {
+        if end < s.len() && std.text.is_ascii_alpha(s.byte(end)) { return .None }
         return .Some((secs * TIMER_FRAC_SCALE, end, 1, true))
     }
     let (n, int_end) = timer_read_digits(s, at) ?? return .None
@@ -211,53 +214,55 @@ priv fn timer_scan_run(s: str, at: u64) -> Option<(i64, u64, i64, bool)> {
     .Some((scaled, end, mult, has_unit))
 }
 
-/// Sum the duration runs from `at`, across spaces (`1h 20m`), commas (`1 hour, 30 minutes`), and
-/// without them (`1h30m`), rounding once at the end; returns the seconds and where a trailing label
-/// starts. A bare number after the first run counts as minutes only directly after hours (`1h 30`,
-/// under 60 minutes, not after a comma), so labels like `10m 2 eggs` stay intact. None when nothing
-/// parses or the total leaves 1s .. 24h.
+/// Sum the duration runs from `at`, across spaces (`1h 20m`), commas (`1 hour, 30 minutes`), `and`
+/// (`1 hour and 30 minutes`), and without them (`1h30m`), rounding once at the end; returns the
+/// seconds and where a trailing label starts. A bare number after the first run counts as minutes
+/// only directly after hours (`1h 30`, under 60 minutes, not after a comma or `and`), so labels like
+/// `10m 2 eggs` stay intact. None when nothing parses or the total leaves 1s .. 24h.
 priv fn timer_read_span(s: str, at: u64) -> Option<(i64, u64)> {
     let i: u64 = at
+    let last_end: u64 = at
     let total_scaled: i64 = 0
     let max_scaled: i64 = (TIMER_MAX_S + 1) * TIMER_FRAC_SCALE
     let runs: u64 = 0
     let prev_unit_s: i64 = 0
-    let after_comma: bool = false
+    let after_join: bool = false
     let scanning: bool = true
     while scanning {
         let start: u64 = i
         if timer_scan_run(s, i) is .Some((scaled, end, unit_s, has_unit)) {
-            let allow_bare = runs == 0 || (prev_unit_s == 3600 && !after_comma && scaled < 3600 * TIMER_FRAC_SCALE)
+            let allow_bare = runs == 0 || (prev_unit_s == 3600 && !after_join && scaled < 3600 * TIMER_FRAC_SCALE)
             if has_unit || allow_bare {
                 total_scaled = total_scaled + scaled
                 if total_scaled > max_scaled { return Option<(i64, u64)>.None }
                 runs = runs + 1
                 prev_unit_s = unit_s
                 i = end
+                last_end = end
             }
         }
-        if i == start {
-            scanning = false
-        } else if i >= s.len() {
+        if i == start || i >= s.len() {
             scanning = false
         } else if s.byte(i) == ' ' || s.byte(i) == '\t' {
-            let next: u64 = skip_spaces(s, i)
+            let sp: u64 = skip_spaces(s, i)
+            let next: u64 = timer_skip_and(s, sp)
             if next < s.len() && std.text.is_ascii_digit(s.byte(next)) {
-                after_comma = false
+                after_join = next != sp
                 i = next
             } else {
                 scanning = false
             }
         } else if s.byte(i) == ',' {
-            let next: u64 = skip_spaces(s, i + 1)
-            if next > i + 1 && next < s.len() && std.text.is_ascii_digit(s.byte(next)) {
-                after_comma = true
+            let sp: u64 = skip_spaces(s, i + 1)
+            let next: u64 = if sp > i + 1 { timer_skip_and(s, sp) } else { sp }
+            if sp > i + 1 && next < s.len() && std.text.is_ascii_digit(s.byte(next)) {
+                after_join = true
                 i = next
             } else {
                 scanning = false
             }
         } else if std.text.is_ascii_digit(s.byte(i)) {
-            after_comma = false
+            after_join = false
         } else {
             scanning = false
         }
@@ -266,7 +271,7 @@ priv fn timer_read_span(s: str, at: u64) -> Option<(i64, u64)> {
     if runs == 0 || total < 1 || total > TIMER_MAX_S {
         Option<(i64, u64)>.None
     } else {
-        Option<(i64, u64)>.Some((total, i))
+        Option<(i64, u64)>.Some((total, last_end))
     }
 }
 
@@ -389,26 +394,34 @@ pub fn TimersState.start(mut st: TimersState, secs: i64, label: str, now_s: i64)
 /// Pause a running item or resume a paused one; a done item is left alone. Stopwatches bank their
 /// elapsed segment; alarms/reminders keep their wall-clock target (rolling forward by whole days if passed).
 pub fn TimersState.pause_toggle(mut st: TimersState, id: u32, now_s: i64) {
+    TimersState.pause_toggle_in(mut st, id, now_s, .None)
+}
+
+/// Like `pause_toggle`, using a caller-resolved `(ends_s, due_tz_s)` when rolling a passed scheduled item across DST.
+pub fn TimersState.pause_toggle_in(mut st: TimersState, id: u32, now_s: i64, rolled: Option<(i64, i64)>) {
     for i: u64 in 0..st.items.len() {
         if st.items[i].id == id {
             let run: TimerRun = st.items[i].run
             let kind: TimerKind = st.items[i].kind
+            if kind == TimerKind.Stopwatch {
+                stopwatch_pause_toggle(mut st.items[i], now_s * 1000)
+                return ()
+            }
             match run {
                 TimerRun.Running => {
-                    st.items[i].left_s = if kind == TimerKind.Stopwatch {
-                        timer_item_elapsed(st.items[i], now_s)
-                    } else {
-                        std.num.max(st.items[i].ends_s - now_s, 0)
-                    }
+                    st.items[i].left_s = std.num.max(st.items[i].ends_s - now_s, 0)
                     st.items[i].run = TimerRun.Paused
                 }
                 TimerRun.Paused => {
-                    if kind == TimerKind.Stopwatch {
-                        st.items[i].started_s = now_s
-                    } else if kind.is_scheduled() {
+                    if kind.is_scheduled() {
                         if st.items[i].ends_s <= now_s {
-                            let days = (now_s - st.items[i].ends_s) / DT_DAY_S + 1
-                            st.items[i].ends_s = st.items[i].ends_s + days * DT_DAY_S
+                            if rolled is .Some((next_s, next_tz)) {
+                                st.items[i].ends_s = next_s
+                                st.items[i].due_tz_s = .Some(next_tz)
+                            } else {
+                                let days = (now_s - st.items[i].ends_s) / DT_DAY_S + 1
+                                st.items[i].ends_s = st.items[i].ends_s + days * DT_DAY_S
+                            }
                             st.items[i].started_s = now_s
                             st.items[i].total_s = st.items[i].ends_s - now_s
                         }
@@ -456,10 +469,7 @@ pub fn TimersState.reset(mut st: TimersState, id: u32, now_s: i64) {
     for i: u64 in 0..st.items.len() {
         if st.items[i].id == id {
             if st.items[i].kind == TimerKind.Stopwatch {
-                st.items[i].started_s = now_s
-                st.items[i].left_s = 0
-                st.items[i].laps = []
-                st.items[i].run = TimerRun.Paused
+                stopwatch_reset(mut st.items[i], now_s)
                 return ()
             }
             if st.items[i].kind.is_scheduled() { return () }
@@ -723,7 +733,7 @@ pub fn TimersState.encode_tsv(st: TimersState) -> str {
         tsv_push_escaped(mut buf, it.label)
         buf.push_str("\t${it.total_s}\t${it.started_s}\t${it.ends_s}\t${it.left_s}\t$run_word\t$notif_word")
         if it.kind != TimerKind.Countdown {
-            buf.push_str("\t${it.kind.code()}\t${stopwatch_encode_laps(it.laps)}")
+            buf.push_str(timer_encode_extra_tsv(it))
         }
         buf.push_str("\n")
     }
@@ -757,12 +767,10 @@ pub fn TimersState.decode_tsv(raw: str, now_s: i64) -> TimersState {
         let run_code: i64 = timer_field_i64(fields[6])
         let saved_notified: bool = timer_field_i64(fields[7]) != 0
         let kind: TimerKind = if fields.len() >= 9 { timer_kind_from_code(fields[8]) } else { TimerKind.Countdown }
-        let laps: Vec<i64> = if kind == TimerKind.Stopwatch && fields.len() >= 10 { stopwatch_decode_laps(fields[9]) } else { [] }
         let name = if label.len() > 0 { label } else { kind.default_label() }
         let run: TimerRun = if run_code == 0 { TimerRun.Running } else if run_code == 1 { TimerRun.Paused } else { TimerRun.Done }
         if kind == TimerKind.Stopwatch {
-            let sw_run = if run == TimerRun.Running { TimerRun.Running } else { TimerRun.Paused }
-            st.items.push(TimerItem { id, label: name, total_s: 0, started_s: started, ends_s: 0, left_s: std.num.max(saved_left, 0), run: sw_run, notified: false, kind, laps })
+            st.items.push(stopwatch_decode_item(id, move name, started, saved_left, run, fields))
         } else {
             let stale: bool = run == TimerRun.Running && now_s >= ends
             if stale && !saved_notified && kind.is_scheduled() {

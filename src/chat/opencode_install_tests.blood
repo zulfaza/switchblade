@@ -1,0 +1,83 @@
+/// Tests for OpenCode install detection and Windows `.cmd`/`.bat` launch wrapping (#1870).
+namespace switchblade
+
+test "oc_detect_install_for finds Windows npm opencode.cmd on PATH, PATHEXT, and APPDATA" {
+    provide { std.sys.MemFs } {
+        // npm creates bare `opencode`, `opencode.cmd`, and `opencode.ps1` without `opencode.exe`.
+        std.sys.Fs.make_dir_all("/win/npm")?
+        std.sys.Fs.write("/win/npm/opencode", std.bytes.of_str("#!/bin/sh\n"))?
+        std.sys.Fs.write("/win/npm/opencode.cmd", std.bytes.of_str("@echo off\r\n"))?
+        std.sys.Fs.write("/win/npm/opencode.ps1", std.bytes.of_str("# ps1\r\n"))?
+
+        let npm_env = OcEnv { path_env: "/empty;\"/win/npm\"" }
+        assert oc_detect_install_for(npm_env, Platform.Windows) == OcInstallKind.Binary { path: "/win/npm/opencode.cmd" }
+        assert oc_detect_install_for(OcEnv { path_env: "/win/npm" }, Platform.Linux) == OcInstallKind.Binary { path: "/win/npm/opencode" }
+
+        // Bare POSIX shim and `.ps1` alone are not treated as installed on Windows.
+        std.sys.Fs.make_dir_all("/win/ps1only")?
+        std.sys.Fs.write("/win/ps1only/opencode", std.bytes.of_str("#!/bin/sh\n"))?
+        std.sys.Fs.write("/win/ps1only/opencode.ps1", std.bytes.of_str("# ps1\r\n"))?
+        assert oc_detect_install_for(OcEnv { path_env: "/win/ps1only", pathext: ".COM;.EXE;.BAT;.CMD;.PS1" }, Platform.Windows) is OcInstallKind.None
+
+        // Native `.exe` wins over `.cmd` in the same directory under default PATHEXT.
+        std.sys.Fs.make_dir_all("/win/both")?
+        std.sys.Fs.write("/win/both/opencode.cmd", std.bytes.of_str("@echo off\r\n"))?
+        std.sys.Fs.write("/win/both/opencode.exe", std.bytes.of_str("MZ"))?
+        assert oc_detect_install_for(OcEnv { path_env: "/win/both" }, Platform.Windows) == OcInstallKind.Binary { path: "/win/both/opencode.exe" }
+
+        // Custom PATHEXT order is respected, and an unlaunchable PATHEXT falls back to .exe/.cmd.
+        assert oc_detect_install_for(OcEnv { path_env: "/win/both", pathext: ".CMD;.EXE" }, Platform.Windows) == OcInstallKind.Binary { path: "/win/both/opencode.cmd" }
+        assert oc_detect_install_for(OcEnv { path_env: "/win/npm", pathext: ".VBS;.JS" }, Platform.Windows) == OcInstallKind.Binary { path: "/win/npm/opencode.cmd" }
+
+        // Falls back to %APPDATA%\npm when PATH does not include npm yet, or %USERPROFILE%\AppData\Roaming\npm.
+        std.sys.Fs.make_dir_all("/roaming/npm")?
+        std.sys.Fs.write("/roaming/npm/opencode.cmd", std.bytes.of_str("@echo off\r\n"))?
+        assert oc_detect_install_for(OcEnv { appdata: "/roaming", path_env: "/empty" }, Platform.Windows) == OcInstallKind.Binary { path: "/roaming/npm/opencode.cmd" }
+
+        std.sys.Fs.make_dir_all("/users/alex/AppData/Roaming/npm")?
+        std.sys.Fs.write("/users/alex/AppData/Roaming/npm/opencode.cmd", std.bytes.of_str("@echo off\r\n"))?
+        assert oc_detect_install_for(OcEnv { home: "/users/alex", path_env: "/empty" }, Platform.Windows) == OcInstallKind.Binary { path: "/users/alex/AppData/Roaming/npm/opencode.cmd" }
+
+        // Relative `.` and `..` entries and empty directories are ignored.
+        assert oc_detect_install_for(OcEnv { path_env: ".;..;/empty" }, Platform.Windows) is OcInstallKind.None
+    }
+}
+
+test "oc_start_command wraps Windows batch shims with System32 cmd.exe and rejects unsafe paths" {
+    let exe = oc_start_command("C:\\Tools\\opencode.exe", "C:\\Windows", true)
+    assert exe is .Some
+    if exe is .Some(c) {
+        assert c.program == "C:\\Tools\\opencode.exe"
+        assert c.args == ["serve", "--service"]
+        assert c.raw_win_args is .None
+    }
+
+    let shim = oc_start_command("C:\\Users\\Alex Smith\\AppData\\Roaming\\npm/opencode.cmd", "D:\\WinNT\\", true)
+    assert shim is .Some
+    if shim is .Some(c) {
+        assert c.program == "D:\\WinNT\\System32\\cmd.exe"
+        assert c.raw_win_args == .Some("/d /s /c \"\"C:\\Users\\Alex Smith\\AppData\\Roaming\\npm\\opencode.cmd\" serve --service\"")
+    }
+
+    // Relative or empty SystemRoot falls back to C:\Windows\System32\cmd.exe.
+    let fb = oc_start_command("C:\\npm\\opencode.bat", "Windows", true)
+    assert fb is .Some
+    if fb is .Some(c) {
+        assert c.program == "C:\\Windows\\System32\\cmd.exe"
+    }
+
+    // Fail closed on quotes, percent expansion, and control bytes (BatBadBut).
+    assert oc_start_command("C:\\npm\\\"bad\\opencode.cmd", "", true) is .None
+    assert oc_start_command("C:\\npm\\%PATH%\\opencode.cmd", "", true) is .None
+    assert oc_start_command("C:\\npm\\bad\n\\opencode.cmd", "", true) is .None
+    assert oc_start_command("", "", true) is .None
+
+    // Non-Windows launches directly without cmd.exe wrapping.
+    let posix = oc_start_command("/usr/local/bin/opencode", "", false)
+    assert posix is .Some
+    if posix is .Some(c) {
+        assert c.program == "/usr/local/bin/opencode"
+        assert c.args == ["serve", "--service"]
+        assert c.raw_win_args is .None
+    }
+}

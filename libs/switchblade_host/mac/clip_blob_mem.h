@@ -13,7 +13,9 @@ extern "C" {
 
 #define SB_CLIP_BLOB_MAX_SLOTS      16u
 #define SB_CLIP_BLOB_MAX_ITEM_BYTES (16u * 1024u * 1024u)
-#define SB_CLIP_BLOB_MAX_TOTAL      (32u * 1024u * 1024u)
+// Sized to hold a full 12-row visible page of ~5-8 MiB Retina screenshots without evicting
+// earlier rows before their thumbnails decode.
+#define SB_CLIP_BLOB_MAX_TOTAL      (96u * 1024u * 1024u)
 #define SB_CLIP_BLOB_MAX_PATH       4096u
 
 // True when newly polled clipboard-history images must stay in memory instead of writing to disk.
@@ -28,6 +30,9 @@ bool sb_clip_blob_put(const char *path, size_t path_len, const uint8_t *data, si
 
 // Return a malloc'd copy of the staged bytes for `path` (or NULL if absent). Caller frees.
 uint8_t *sb_clip_blob_copy(const char *path, size_t path_len, size_t *out_len);
+
+// Return the monotonic non-zero put sequence for `path` if currently staged, or 0 if absent.
+uint64_t sb_clip_blob_put_seq(const char *path, size_t path_len);
 
 // Remove and wipe `path` if present. Returns true when an entry was removed.
 bool sb_clip_blob_remove(const char *path, size_t path_len);

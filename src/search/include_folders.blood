@@ -163,7 +163,23 @@ priv fn expand_include_folder_with_sys(raw: str, home: str, platform: Platform, 
         return .Some(expanded)
     }
     if include_folder_is_blocked_root(norm, win, sys_drive) { return .None }
+    if win && home.len() > 0 {
+        return .Some(win_format_home_child(home, norm))
+    }
     .Some(norm)
+}
+
+/// Format a Windows path strictly inside `home` as `<trimmed home>/<rel with '/'>` so the initial
+/// walk and `watch_win.c` (`ww_format_profile_child_u8`) share one exact spelling (#1865).
+/// Paths equal to or outside `home` are returned unchanged.
+priv fn win_format_home_child(home: str, path: str) -> str {
+    let start = include_rel_start(home, path, Platform.Windows) ?? return path.clone()
+    let base = home[0..path_trimmed_len_on(home, true)]
+    let end = path_trimmed_len_on(path, true)
+    if start >= end { return path.clone() }
+    let rel = path[start..end].clone()
+    let rel_slash = if rel.contains("\\") { rel.replace("\\", "/") } else { rel }
+    path_join_child_on(base, rel_slash, true)
 }
 
 priv fn expand_include_folder_on(raw: str, home: str, platform: Platform) -> Option<str> {
@@ -254,8 +270,8 @@ priv fn include_root_covers(parent: str, child: str, platform: Platform, parent_
 }
 
 /// Expand, validate, and deduplicate configured included folders for indexing alongside `home`.
-/// Drops entries equal to `home`, blocked system drive roots, and child entries already covered by
-/// another included folder.
+/// Drops entries equal to `home`, blocked system drive roots, and exact duplicates. Distinct nested
+/// included folders are kept so each is walked and watched to full `INDEX_MAX_DEPTH` from itself.
 priv fn resolve_include_folders_with_sys(raw_folders: Vec<str>, home: str, platform: Platform, sys_drive: u8) -> Vec<str> {
     if raw_folders.len() == 0 { return [] }
     let kept: Vec<str> = []
@@ -265,17 +281,7 @@ priv fn resolve_include_folders_with_sys(raw_folders: Vec<str>, home: str, platf
         let seen = for cur in kept { if include_folders_equal(cur, exp, platform) { break true } } else { false }
         if !seen { kept.push(exp) }
     }
-    if kept.len() <= 1 { return kept }
-    let out: Vec<str> = []
-    for i: u64 in 0..kept.len() {
-        let covered = for j: u64 in 0..kept.len() {
-            if i != j && include_root_covers(kept[j], kept[i], platform, false) { break true }
-        } else {
-            false
-        }
-        if !covered { out.push(kept[i].clone()) }
-    }
-    out
+    kept
 }
 
 priv fn resolve_include_folders(raw_folders: Vec<str>, home: str, platform: Platform) -> Vec<str> {
@@ -283,26 +289,20 @@ priv fn resolve_include_folders(raw_folders: Vec<str>, home: str, platform: Plat
 }
 
 /// Roots passed to the native multi-root filesystem watcher and live delta router.
-/// CLI `--root` (`custom_roots`) wins unchanged. When no uncovered included folders exist,
-/// returns `[]` so the watcher uses its default single-`home` path.
+/// CLI `--root` (`custom_roots`) wins unchanged. Keeps every resolved included folder (including
+/// ones under `home`) so watchers and `idx_match_root` measure depth from the included folder and
+/// follow symlinked ancestors. Returns `[]` when no extra folders remain so the watcher
+/// uses its default single-`home` path.
 priv fn effective_watch_roots_with_sys(home: str, custom_roots: Vec<str>, include_folders: Vec<str>, platform: Platform, sys_drive: u8) -> Vec<str> {
     if custom_roots.len() > 0 { return custom_roots.clone() }
     if include_folders.len() == 0 { return [] }
     let win = platform.is_windows()
     let base_home = if home.len() == 0 { "" } else { home[0..path_trimmed_len_on(home, win)].clone() }
     let extras = resolve_include_folders_with_sys(include_folders, base_home, platform, sys_drive)
-    let uncovered: Vec<str> = []
-    for ex in extras {
-        // On macOS, a folder spelled under home may cross a symlink (such as ~/Dropbox/Work) that
-        // neither the home walk nor FSEvents follows; keep it so the native watcher resolves it.
-        if platform.is_macos() || base_home.len() == 0 || !include_root_covers(base_home, ex, platform, true) {
-            uncovered.push(ex.clone())
-        }
-    }
-    if uncovered.len() == 0 { return [] }
+    if extras.len() == 0 { return [] }
     let out: Vec<str> = []
     if base_home.len() > 0 { out.push(base_home) }
-    for ex in uncovered { out.push(ex.clone()) }
+    for ex in extras { out.push(ex.clone()) }
     out
 }
 
@@ -374,12 +374,12 @@ priv fn idx_prepare_include_root(mut idx: SearchIndex, dir: str, home: str, max_
     if name.len() == 0 { return false }
     let lower = idx_lower(name)
     if lower.ends_with(".app") || idx_is_bundle(lower) { return false }
-    if idx.entries.len() < max_entries && (idx.paths.lookup_str(dir) is .None) && (filter.is_empty() || !filter.excludes(dir, true)) {
+    if idx.entries.len() < max_entries && (idx_lookup(idx, dir) is .None) && (filter.is_empty() || !filter.excludes(dir, true)) {
         if include_folder_parent(dir, platform.is_windows()) is .Some(parent) {
             // On Windows, `dir` is `\`-normalized while `new_entry_prelowered` joins with `/`;
             // check the joined key too so an already-indexed folder keeps its original depth.
             let joined = path_join_child(parent, name)
-            if idx.paths.lookup_str(joined) is .None {
+            if idx_lookup(idx, joined) is .None {
                 let disp = format_dir_display(parent, home)
                 let dir_lower = idx_dir_lower(parent, disp)
                 let (dm, dbi) = ascii_masks(dir_lower)

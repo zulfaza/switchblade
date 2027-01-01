@@ -19,8 +19,14 @@ priv fn app_ai_notify(mut st: LauncherState, host: HostHandle, msg: str, ttl_ms:
 
 /// Run prompt command `cmd` (`ExtExec.Prompt`) with inline argument `arg`.
 priv fn app_ai_launch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cmd: ExtCmd, arg: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.overrides.opencode_enabled {
+        st.live.ai.awaiting = .None
+        app_ai_notify(mut st, host, OC_DISABLED_TOAST, 2500, now_ns)
+        return ()
+    }
     st.live.ai.awaiting = .None
     st.live.translator.pending_open_seq = 0
+    st.live.plugin.pending_launch = .None
     let hidden = st.is_live() && !st.visible
     let need_target = st.platform.is_windows() && ai_run_mode(cmd.mode) is AiRunMode.Paste
     let capture = (hidden && need_target) ||
@@ -32,7 +38,8 @@ priv fn app_ai_launch(mut st: LauncherState, mut vs: LauncherViewState, host: Ho
         return ()
     }
     let sel = if hidden { "" } else { app_script_selection(st) }
-    app_ai_start(mut st, mut vs, host, cmd, arg, sel, now_ns)
+    let sel_app = if hidden { "" } else { st.chat.ctx.app_name.clone() }
+    app_ai_start(mut st, mut vs, host, cmd, arg, sel, sel_app, now_ns)
 }
 
 /// Reserve the source before yielding key. A nonactivating Mac panel can
@@ -58,6 +65,7 @@ priv fn app_ai_await_selection(mut st: LauncherState, host: HostHandle, cmd: Ext
 /// A queued wake can be older than the capture. Only consume a final, matching snapshot;
 /// neither the cached Chat attachment nor the last clipboard entry is a substitute.
 priv fn app_ai_on_context(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ctx: ContextAttachment, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.overrides.opencode_enabled { st.live.ai.awaiting = .None; return () }
     let pending = match st.live.ai.awaiting {
         .Some(p) => p.clone()
         .None => return ()
@@ -83,10 +91,10 @@ priv fn app_ai_on_context(mut st: LauncherState, mut vs: LauncherViewState, host
             return ()
         }
     }
-    app_ai_start(mut st, mut vs, host, pending.cmd, pending.arg, ctx.selected_text, now_ns)
+    app_ai_start(mut st, mut vs, host, pending.cmd, pending.arg, ctx.selected_text, ctx.app_name, now_ns)
 }
 
-priv fn app_ai_start(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cmd: ExtCmd, arg: str, sel: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_ai_start(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cmd: ExtCmd, arg: str, sel: str, sel_app: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let (template, input) = match cmd.exec {
         ExtExec.Prompt { template, input, .. } => (template.clone(), input)
         _ => return ()
@@ -112,7 +120,11 @@ priv fn app_ai_start(mut st: LauncherState, mut vs: LauncherViewState, host: Hos
     let prompt = ai_expand_prompt(template, ctx, input)
     let model = ai_command_model(st.catalog.exts, cmd, st.overrides.ai_model)
     app_ai_cancel_paste(mut st, host)
-    app_chat_stop(mut st, host, now_ns)
+    if ChatState.is_adopted(st.chat) {
+        ChatState.finalize_for_steer(mut st.chat, now_ns)
+    } else {
+        app_chat_stop(mut st, host, now_ns)
+    }
     st.live.ai.seq = st.live.ai.seq + 1
     let chat = ChatState.new(st.chat.gen)
     chat.run_sid = ai_run_sid(now_epoch_s().to_u64(), st.live.ai.seq)
@@ -120,7 +132,7 @@ priv fn app_ai_start(mut st: LauncherState, mut vs: LauncherViewState, host: Hos
     let source = if input is ScriptInput.Clipboard { clip } else { sel }
     chat.ctx = ContextAttachment {
         status: AxStatus.Ready,
-        app_name: if input is ScriptInput.Selection { st.chat.ctx.app_name.clone() } else { "" },
+        app_name: if input is ScriptInput.Selection { sel_app.clone() } else { "" },
         selected_text: source.clone(),
         attached: source.len() > 0 && !(input is ScriptInput.None),
         from_clipboard: input is ScriptInput.Clipboard,
@@ -250,7 +262,7 @@ priv fn app_ai_paste_result(mut st: LauncherState, host: HostHandle, now_ns: u64
         app_refuse(mut st, "No answer to paste", now_ns)
         return ()
     }
-    let txt = ai_clean_answer(ChatState.last_assistant_text(st.chat))
+    let txt = ai_clean_answer(ChatState.last_assistant_text(st.chat), st.chat.ctx.selected_text)
     if txt.len() == 0 {
         app_refuse(mut st, "No answer to paste", now_ns)
     } else {
@@ -295,7 +307,7 @@ priv fn app_ai_apply_wire(mut st: LauncherState, host: HostHandle, evs: Vec<OcEv
     let _ = ChatState.apply_batch(mut st.live.ai.paste_chat, evs, now_ns)
     let phase = st.live.ai.paste_chat.phase
     if phase == ChatPhase.Complete {
-        let txt = ai_clean_answer(ChatState.last_assistant_text(st.live.ai.paste_chat))
+        let txt = ai_clean_answer(ChatState.last_assistant_text(st.live.ai.paste_chat), st.live.ai.paste_chat.ctx.selected_text)
         if txt.len() == 0 {
             app_ai_end_paste(mut st, host)
             app_ai_notify(mut st, host, "No answer from OpenCode", AI_TOAST_ERR_MS, now_ns)

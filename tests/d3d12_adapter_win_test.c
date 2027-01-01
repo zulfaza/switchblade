@@ -1,6 +1,7 @@
 // Standalone headless C23 unit tests for libs/ui/win/adapter_select_win.h.
 // Zero GPU/DXGI calls, zero windows, zero input, zero network.
 #include "adapter_select_win.h"
+#include "d3d11_present_core.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -395,6 +396,85 @@ int main(void) {
         assert(!ui_win_luid_list_contains(NULL, count, a));
     }
 
-    puts("PASS: d3d12 adapter selection (CCD LUID, spoofed DXGI, primary display, hybrid iGPU, software skip, fallback, headless, WARP)");
+    // 17. D3D11 present bridge activation policy and BLOOD_UI_D3D11_PRESENT parsing.
+    {
+        assert(ui_win_parse_d3d11_present_env(NULL, 0u) == -1);
+        assert(ui_win_parse_d3d11_present_env("", 0u) == -1);
+        assert(ui_win_parse_d3d11_present_env("0", 1u) == 0);
+        assert(ui_win_parse_d3d11_present_env("1", 1u) == 1);
+        assert(ui_win_parse_d3d11_present_env("2", 1u) == -1);
+        assert(ui_win_parse_d3d11_present_env("01", 2u) == -1);
+        assert(ui_win_parse_d3d11_present_env("true", 4u) == -1);
+        assert(ui_win_parse_d3d11_present_env("false", 5u) == -1);
+        assert(ui_win_parse_d3d11_present_env(" 1", 2u) == -1);
+
+        // Default (unset/invalid): AMD hardware only.
+        assert(ui_win_should_use_d3d11_present(0x1002u, false, false, -1));
+        assert(!ui_win_should_use_d3d11_present(0x10deu, false, false, -1)); // NVIDIA
+        assert(!ui_win_should_use_d3d11_present(0x8086u, false, false, -1)); // Intel
+        assert(!ui_win_should_use_d3d11_present(0x4d4fu, false, false, -1)); // Qualcomm
+        assert(!ui_win_should_use_d3d11_present(0x1414u, true, false, -1));  // WARP
+        assert(!ui_win_should_use_d3d11_present(0x1002u, true, false, -1));  // WARP flag wins
+        assert(!ui_win_should_use_d3d11_present(0x0000u, false, false, -1));
+        assert(ui_win_should_use_d3d11_present(0x1002u, false, false, -99));
+        assert(!ui_win_should_use_d3d11_present(0x8086u, false, false, 2));
+
+        // BLOOD_UI_D3D11_PRESENT=0 disables even on AMD hardware.
+        assert(!ui_win_should_use_d3d11_present(0x1002u, false, false, 0));
+        assert(!ui_win_should_use_d3d11_present(0x10deu, false, false, 0));
+        assert(!ui_win_should_use_d3d11_present(0x1414u, true, false, 0));
+
+        // BLOOD_UI_D3D11_PRESENT=1 enables on WARP and non-AMD hardware.
+        assert(ui_win_should_use_d3d11_present(0x1002u, false, false, 1));
+        assert(ui_win_should_use_d3d11_present(0x10deu, false, false, 1));
+        assert(ui_win_should_use_d3d11_present(0x8086u, false, false, 1));
+        assert(ui_win_should_use_d3d11_present(0x4d4fu, false, false, 1));
+        assert(ui_win_should_use_d3d11_present(0x1414u, true, false, 1));
+
+        // Headless never activates the bridge, even on AMD or with override=1.
+        assert(!ui_win_should_use_d3d11_present(0x1002u, false, true, -1));
+        assert(!ui_win_should_use_d3d11_present(0x1002u, false, true, 1));
+        assert(!ui_win_should_use_d3d11_present(0x1414u, true, true, 1));
+        assert(!ui_win_should_use_d3d11_present(0x1002u, false, true, 0));
+    }
+
+    // 18. D3D11 present bridge two-fence sequence helpers and flush policy.
+    {
+        UiD3d11PresentSeq seq = { .val_12_to_11 = 7uLL, .val_11_to_12 = 9uLL };
+        ui_d3d11_seq_reset(&seq);
+        assert(seq.val_12_to_11 == 0uLL && seq.val_11_to_12 == 0uLL);
+        assert(ui_d3d11_seq_d12_wait_value(&seq) == 0uLL);
+        assert(ui_d3d11_seq_d12_wait_value(NULL) == 0uLL);
+        assert(ui_d3d11_seq_next_12_to_11(NULL) == 0uLL);
+        assert(ui_d3d11_seq_next_11_to_12(NULL) == 0uLL);
+
+        // Uncommitted next values must not advance stored counters (failed Signal safety).
+        uint64_t n12 = ui_d3d11_seq_next_12_to_11(&seq);
+        assert(n12 == 1uLL && seq.val_12_to_11 == 0uLL);
+        ui_d3d11_seq_commit_12_to_11(&seq, n12);
+        assert(seq.val_12_to_11 == 1uLL && ui_d3d11_seq_d12_wait_value(&seq) == 0uLL);
+
+        uint64_t n11 = ui_d3d11_seq_next_11_to_12(&seq);
+        assert(n11 == 1uLL && ui_d3d11_seq_d12_wait_value(&seq) == 0uLL);
+        ui_d3d11_seq_commit_11_to_12(&seq, n11);
+        assert(ui_d3d11_seq_d12_wait_value(&seq) == 1uLL);
+
+        // Rejects non-monotonic and sentinel UINT64_MAX commits/overflows.
+        ui_d3d11_seq_commit_12_to_11(&seq, 0uLL);
+        ui_d3d11_seq_commit_12_to_11(&seq, UINT64_MAX);
+        assert(seq.val_12_to_11 == 1uLL);
+        seq.val_12_to_11 = UINT64_MAX - 1uLL;
+        seq.val_11_to_12 = UINT64_MAX - 1uLL;
+        assert(ui_d3d11_seq_next_12_to_11(&seq) == 0uLL);
+        assert(ui_d3d11_seq_next_11_to_12(&seq) == 0uLL);
+        ui_d3d11_seq_reset(NULL);
+
+        // Flush after Present whenever HRESULT != S_OK (0), including DXGI_STATUS_OCCLUDED.
+        assert(!ui_d3d11_seq_needs_flush_after_present(0));
+        assert(ui_d3d11_seq_needs_flush_after_present((int32_t)0x087a0001));
+        assert(ui_d3d11_seq_needs_flush_after_present((int32_t)0x80004005u));
+    }
+
+    puts("PASS: d3d12 adapter selection and d3d11 present core (CCD LUID, spoofed DXGI, primary display, hybrid iGPU, software skip, fallback, headless, WARP, bridge policy/fences)");
     return 0;
 }

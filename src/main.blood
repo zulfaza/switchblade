@@ -101,11 +101,14 @@ priv fn app_encode_frame(mut st: LauncherState, mut vs: LauncherViewState, t_ns:
         ql_sym = SCREENSHOTS_PILL_SYMBOL
         arg_ph = "Search screenshots…"
     }
+    let wall_ns = std.sys.Clock.wall().ns
+    let now_s = dt_floor_div(wall_ns, 1_000_000_000)
     let opts = FrameOptions {
         mode: st.mode,
         platform: st.platform,
         scope: st.scope,
         clip_filter: st.input.clip_filter,
+        confirm_clear_clips: app_is_clear_clips_confirm_armed(st, t_ns),
         active_ql_name: ql_name,
         active_ql_symbol: ql_sym,
         active_arg_placeholder: arg_ph,
@@ -118,8 +121,8 @@ priv fn app_encode_frame(mut st: LauncherState, mut vs: LauncherViewState, t_ns:
         expand_spring: st.overrides.labs_expand_spring,
         hide_row_types: st.overrides.labs_hide_row_types,
         inline_ghost: st.overrides.labs_inline_ghost,
+        now_subsec_ms: wall_subsec_ms(wall_ns),
     }
-    let now_s = now_epoch_s()
     if st.mode is ViewMode.Root && st.overlay.dev_inspect.open { let _ = app_dev_inspect_ensure(mut st, now_s) }
     render_launcher(mut vs, st, opts, now_s, t_ns)
 }
@@ -161,7 +164,7 @@ priv fn app_present(host: HostHandle, mut st: LauncherState, mut vs: LauncherVie
         host_set_panel_height(host, want_h, true)
         vs.host_panel_h = want_h
     }
-    if !st.headless && st.platform.is_macos() {
+    if !st.headless && (st.platform.is_macos() || st.platform.is_windows()) {
         app_sync_text_fields(st, mut vs, host)
     }
     let p0 = std.sys.Clock.now()
@@ -263,7 +266,8 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
         vs.file_drag = .None
         let sb_cancelled = app_scrollbar_drag_cancel(mut st, mut vs, latest_t)
         let td_cancelled = app_text_drag_end(mut vs)
-        if (sb_cancelled || td_cancelled) && (kind is HostEventKind.Key) && ev.a == KEY_ESCAPE.to_i32() {
+        let cd_cancelled = app_chat_drag_cancel(mut vs)
+        if (sb_cancelled || td_cancelled || cd_cancelled) && (kind is HostEventKind.Key) && ev.a == KEY_ESCAPE.to_i32() {
             return ()
         }
     }
@@ -344,7 +348,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
                 let inside = px >= 0.0 && px <= pw && py >= 0.0 && py <= ph
                 if app_scrollbar_drag_move(mut st, mut vs, py, latest_t) {
                     if st.mode is ViewMode.Schedule { app_maybe_extend_schedule(mut st, host) }
-                } else if app_text_drag_move(mut st, mut vs, host, px, py) {
+                } else if app_text_drag_move(mut st, mut vs, host, px, py) || app_chat_drag_move(mut st, mut vs, px, py, latest_t) {
                     ()
                 } else if st.mode is ViewMode.Weather && !(st.scenery.drag is WeatherDrag.None) {
                     weather_scene_move(mut st, px, py, false)
@@ -499,7 +503,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
         HostEventKind.Up => if st.visible {
             let px = ev.a.to_f32() / 16.0
             let py = ev.b.to_f32() / 16.0
-            if !app_scrollbar_drag_up(mut st, mut vs, px, py, latest_t) && !app_text_drag_end(mut vs) {
+            if !app_scrollbar_drag_up(mut st, mut vs, px, py, latest_t) && !app_text_drag_end(mut vs) && !app_chat_drag_up(mut st, mut vs, px, py, latest_t) {
                 if st.mode is ViewMode.Weather { weather_scene_move(mut st, px, py, true) }
                 app_pin_drag_up(mut st, mut vs, host, px, py, latest_t)
                 app_file_drag_up(mut st, mut vs, host, px, py, latest_t)
@@ -524,6 +528,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
         if vs.text_drag is .Some && !app_text_drag_valid(st, vs) {
             vs.text_drag = .None
         }
+        if vs.chat_drag is .Some && !app_chat_drag_valid(st) { vs.chat_drag = .None }
     }
     // Some system commands switch directly to Root without going through app_enter_mode.
     if was_translate && !(st.mode is ViewMode.Translate) { app_tr_leave(mut st, host) }
@@ -562,7 +567,9 @@ priv fn app_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewSta
 
 priv fn app_next_wait_ms(st: LauncherState, vs: LauncherViewState) -> u64 needs { std.sys.Clock } {
     let has_toast = st.overlay.toast_until_ns > 0 && st.overlay.toast.len() > 0
-    app_wait_ms_for(st, WaitActivity { any_active: vs.any_active, has_toast }, now_epoch_s(), std.sys.Clock.now())
+    let wall_ns = std.sys.Clock.wall().ns
+    let activity = WaitActivity { any_active: vs.any_active, has_toast, wall_subsec_ms: wall_subsec_ms(wall_ns) }
+    app_wait_ms_for(st, activity, wall_ns / 1_000_000_000, std.sys.Clock.now())
 }
 
 /// Keep one owner of scan scheduling across the normal and resident dev loops.
@@ -676,7 +683,7 @@ pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewSta
     app_save_panel_positions(mut st, host)
     if close_host && st.rt.ctl_started { host_ctl_stop(host) }
     app_oc_shutdown(mut st, host)
-    if st.chat.session_created && !ChatState.is_adopted(st.chat) {
+    if st.overrides.opencode_enabled && st.chat.session_created && !ChatState.is_adopted(st.chat) {
         let sid = ChatState.session_id(st.chat)
         app_oc_delete(mut st, host, sid)
     }
@@ -762,11 +769,7 @@ priv fn app_main(args: Vec<str>) -> u8 needs { AppServices, ui.WindowHost, switc
         }
         match host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), panel_launch(opts, platform)) {
             .None => 1
-            .Some(host) => if opts.headless && platform.is_macos() {
-                provide { AppDemo } {
-                    provide { Devices.Headless } { app_boot_and_run(host, args, opts) }
-                }
-            } else if opts.demo || opts.headless {
+            .Some(host) => if opts.demo || opts.headless {
                 provide { AppDemo } { app_boot_and_run(host, args, opts) }
             } else {
                 app_boot_and_run(host, args, opts)

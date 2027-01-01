@@ -111,7 +111,14 @@ static NSDictionary<NSString *, NSString *> *subtask_build_env_from(
 }
 
 static NSDictionary<NSString *, NSString *> *subtask_build_env(NSDictionary<NSString *, NSString *> *extra_env) {
-    return subtask_build_env_from(NSProcessInfo.processInfo.environment, extra_env);
+    NSDictionary<NSString *, NSString *> *built =
+        subtask_build_env_from(NSProcessInfo.processInfo.environment, extra_env);
+    if (extra_env[@"PATH"] != nil) return built;
+    NSString *aug = ext_augmented_path_string();
+    if (aug.length == 0) return built;
+    NSMutableDictionary<NSString *, NSString *> *env = [built mutableCopy];
+    env[@"PATH"] = aug;
+    return env;
 }
 
 static NSString *subtask_resolve_cwd(NSString *cwd_str, NSString *fallback_cwd) {

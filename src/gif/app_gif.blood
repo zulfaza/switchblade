@@ -611,7 +611,7 @@ priv fn app_gif_action(mut st: LauncherState, host: HostHandle, kind: RowActionK
     }
     match kind {
         RowActionKind.PasteFile => {
-            if !app_paste_back_files(mut st, host, [it.path.clone()], it.name, now_ns) { app_refuse(mut st, "Couldn’t paste ${it.name}", now_ns) }
+            if !app_paste_back_files(mut st, host, [it.path.clone()], it.name, true, now_ns) { app_refuse(mut st, "Couldn’t paste ${it.name}", now_ns) }
         }
         RowActionKind.CopyFile | RowActionKind.CopyResult => {
             if !host_write_clipboard_file(host, it.path) { app_refuse(mut st, "Couldn’t copy ${it.name}", now_ns) }
@@ -669,7 +669,7 @@ priv fn app_gif_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32,
 
 priv const GIF_CLI_USAGE: str = "usage: switchblade gif <x.com post | video URL | file> [start-end] [caption…]
   Converts to a looping GIF under the size target, saves it in the GIF library and prints its path.
-  --max-kb N    size target in KB (default from gif.tsv, else 2048)
+  --max-kb N    size target in KB, 64 to 1048576 (default from gif.tsv, else 2048)
 "
 
 priv fn gif_cli_run_step(step: GifStep) -> (u32, str) needs { std.sys.Process } {
@@ -715,7 +715,20 @@ priv fn cli_try_gif_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { 
     let max_kb: u64 = 0
     let i: u64 = 1
     while i < args.len() {
-        if args[i] == "--max-kb" && i + 1 < args.len() { max_kb = parse_u64(args[i + 1]) ?? 0; i = i + 2; continue }
+        if args[i] == "--max-kb" || args[i].starts_with("--max-kb=") {
+            let (raw, step): (str, u64) = if args[i] == "--max-kb" {
+                if i + 1 >= args.len() { let _ = std.os.eprint("switchblade gif: --max-kb requires a value\n") ?? (); return .Some(2) }
+                (args[i + 1].clone(), 2)
+            } else {
+                (args[i][9..args[i].len()].clone(), 1)
+            }
+            match gif_parse_max_kb(raw) {
+                .Ok(kb) => max_kb = kb
+                .Err(msg) => { let _ = std.os.eprint("switchblade gif: $msg\n") ?? (); return .Some(2) }
+            }
+            i = i + step
+            continue
+        }
         if args[i] == "--help" || args[i] == "-h" { let _ = std.os.print(GIF_CLI_USAGE) ?? (); return .Some(0) }
         words.push(args[i].clone())
         i = i + 1
@@ -723,14 +736,24 @@ priv fn cli_try_gif_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { 
     let user_home = get_home_dir()
     let g = GifState {}
     gif_load_library(mut g, home, user_home)
-    if max_kb >= 64 { g.config.max_bytes = max_kb * 1024 }
+    if max_kb >= GIF_MIN_MAX_KB { g.config.max_bytes = max_kb * 1024 }
     let query = std.text.join(words, " ")
     let req = gif_expand_request(gif_cli_request(words, user_home) ?? {
         let _ = std.os.eprint(if query.len() == 0 { GIF_CLI_USAGE } else { "switchblade gif: not a link or file: $query\n" }) ?? ()
         return .Some(2)
     }, user_home)
     if req.source is GifSource.Local { path } {
-        if gif_file_size(path) == 0 { let _ = std.os.eprint("switchblade gif: no file at $path\n") ?? (); return .Some(1) }
+        let size = gif_file_size(path)
+        if size == 0 { let _ = std.os.eprint("switchblade gif: no file at $path\n") ?? (); return .Some(1) }
+        if gif_import_as_is(req, size, g.config.max_bytes) {
+            let (dest, err) = gif_import_file(g.root, g.repo_layout, GifImportSpec { base: gif_base_name(req), src: path.clone(), tags: "", source: "" }, GifImportHow.Copy)
+            if dest.len() > 0 {
+                let _ = std.os.print("$dest\t${gif_size_label(size)}\n") ?? ()
+                return .Some(0)
+            }
+            let _ = std.os.eprint("switchblade gif: $err\n") ?? ()
+            return .Some(1)
+        }
     }
     let platform = Platform.detect()
     let (picked_font, cap_err) = gif_select_caption_font(platform, req.caption)

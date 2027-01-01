@@ -86,31 +86,77 @@ static inline NSArray<NSString *> *sb_app_pick_localizations(NSArray<NSString *>
     return matched;
 }
 
-static inline void sb_app_add_alt(NSMutableArray<NSString *> *alts, id raw, NSString *stem, bool skip_stem) {
-    if (![raw isKindOfClass:[NSString class]]) return;
+// Include CFBundleDevelopmentRegion when picking a display-title locale so a secondary preferred
+// language does not replace the base-language title when the base locale is omitted from the table.
+static inline NSArray<NSString *> *sb_app_title_localizations(NSArray<NSString *> *avail,
+                                                              NSArray<NSString *> *preferred_langs,
+                                                              NSString *dev_region) {
+    if (avail.count == 0 || preferred_langs.count == 0) return @[];
+    NSArray<NSString *> *cands = avail;
+    if (dev_region.length > 0) {
+        NSString *dev_canon = [NSLocale canonicalLanguageIdentifierFromString:dev_region] ?: dev_region;
+        bool has_dev = false;
+        for (NSString *loc in avail) {
+            NSString *lc = [NSLocale canonicalLanguageIdentifierFromString:loc] ?: loc;
+            if ([lc caseInsensitiveCompare:dev_canon] == NSOrderedSame) { has_dev = true; break; }
+        }
+        if (!has_dev) cands = [avail arrayByAddingObject:dev_canon];
+    }
+    return sb_app_pick_localizations(cands, preferred_langs);
+}
+
+static inline NSString *sb_app_clean_name(id raw, size_t max_bytes, bool replace_pipe) {
+    if (![raw isKindOfClass:[NSString class]]) return @"";
     // Apple inserts soft hyphens (U+00AD) in long localized names such as Systemeinstellungen.
     NSString *cleaned = [(NSString *)raw stringByReplacingOccurrencesOfString:@"\u00AD" withString:@""];
-    cleaned = [cleaned stringByReplacingOccurrencesOfString:@"|" withString:@" "];
-    NSString *sv = g2_tsv_field_ns(cleaned, 100);
+    if (replace_pipe) cleaned = [cleaned stringByReplacingOccurrencesOfString:@"|" withString:@" "];
+    NSString *sv = g2_tsv_field_ns(cleaned, max_bytes);
+    return [sv stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static inline bool sb_app_names_equal(NSString *a, NSString *b) {
+    if (a.length == 0 || b.length == 0) return false;
+    return [a.precomposedStringWithCanonicalMapping
+            caseInsensitiveCompare:b.precomposedStringWithCanonicalMapping] == NSOrderedSame;
+}
+
+static inline bool sb_app_stem_matches_raw(NSString *stem, NSDictionary *info) {
+    if (stem.length == 0 || ![info isKindOfClass:[NSDictionary class]]) return false;
+    NSString *raw_disp = sb_app_clean_name(info[@"CFBundleDisplayName"], 120, false);
+    NSString *raw_name = sb_app_clean_name(info[@"CFBundleName"], 120, false);
+    if (raw_disp.length == 0 && raw_name.length == 0) return false;
+    return sb_app_names_equal(stem, raw_disp) || sb_app_names_equal(stem, raw_name);
+}
+
+static inline NSString *sb_app_dict_preferred_name(NSDictionary *dict) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return @"";
+    NSString *disp = sb_app_clean_name(dict[@"CFBundleDisplayName"], 120, false);
+    if (disp.length > 0) return disp;
+    return sb_app_clean_name(dict[@"CFBundleName"], 120, false);
+}
+
+static inline void sb_app_add_alt(NSMutableArray<NSString *> *alts, id raw, NSString *skip_name, bool should_skip) {
+    NSString *sv = sb_app_clean_name(raw, 100, true);
     if (sv.length == 0) return;
-    if (skip_stem && stem.length > 0 && [sv caseInsensitiveCompare:stem] == NSOrderedSame) return;
+    if (should_skip && sb_app_names_equal(sv, skip_name)) return;
     if (![alts containsObject:sv]) [alts addObject:sv];
 }
 
-static inline void sb_app_add_name_keys(NSMutableArray<NSString *> *alts, NSDictionary *dict, NSString *stem) {
+static inline void sb_app_add_name_keys(NSMutableArray<NSString *> *alts, NSDictionary *dict, NSString *skip_name) {
     if (![dict isKindOfClass:[NSDictionary class]]) return;
-    sb_app_add_alt(alts, dict[@"CFBundleDisplayName"], stem, true);
-    sb_app_add_alt(alts, dict[@"CFBundleName"], stem, true);
+    sb_app_add_alt(alts, dict[@"CFBundleDisplayName"], skip_name, true);
+    sb_app_add_alt(alts, dict[@"CFBundleName"], skip_name, true);
 }
 
-static inline void sb_app_add_localized_names(NSString *app_path,
+static inline NSString *sb_app_read_localized(NSString *app_path,
                                               NSArray<NSString *> *preferred_langs,
-                                              NSString *stem,
-                                              NSMutableArray<NSString *> *alts) {
-    if (preferred_langs.count == 0) return;
+                                              NSString *dev_region,
+                                              bool want_title,
+                                              NSMutableArray<NSDictionary *> *out_dicts) {
+    if (preferred_langs.count == 0) return @"";
     NSString *res = nil;
     (void)sb_app_info_paths(app_path, &res);
-    if (!res || g2_path_is_dataless(res.fileSystemRepresentation)) return;
+    if (!res || g2_path_is_dataless(res.fileSystemRepresentation)) return @"";
     NSString *lt_path = [res stringByAppendingPathComponent:@"InfoPlist.loctable"];
     if (!g2_path_is_dataless(lt_path.fileSystemRepresentation) && access(lt_path.fileSystemRepresentation, R_OK) == 0) {
         NSDictionary *lt = [NSDictionary dictionaryWithContentsOfFile:lt_path];
@@ -123,14 +169,21 @@ static inline void sb_app_add_localized_names(NSString *app_path,
             }
             NSArray<NSString *> *picked = sb_app_pick_localizations(avail, preferred_langs);
             if (picked.count > 0) {
-                for (NSString *loc in picked) sb_app_add_name_keys(alts, lt[loc], stem);
-                return;
+                for (NSString *loc in picked) [out_dicts addObject:lt[loc]];
+                if (!want_title) return @"";
+                for (NSString *loc in sb_app_title_localizations(avail, preferred_langs, dev_region)) {
+                    NSDictionary *entry = lt[loc];
+                    if (![entry isKindOfClass:[NSDictionary class]]) break;
+                    NSString *name = sb_app_dict_preferred_name(entry);
+                    if (name.length > 0) return name;
+                }
+                return @"";
             }
         }
     }
 
     DIR *d = opendir(res.fileSystemRepresentation);
-    if (!d) return;
+    if (!d) return @"";
     NSMutableArray<NSString *> *lprojs = [NSMutableArray array];
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -141,26 +194,60 @@ static inline void sb_app_add_localized_names(NSString *app_path,
         }
     }
     closedir(d);
+    NSMutableDictionary<NSString *, NSDictionary *> *loaded = [NSMutableDictionary dictionary];
     for (NSString *loc in sb_app_pick_localizations(lprojs, preferred_langs)) {
         NSString *sp = [res stringByAppendingPathComponent:
             [NSString stringWithFormat:@"%@.lproj/InfoPlist.strings", loc]];
         if (g2_path_is_dataless(sp.fileSystemRepresentation) || access(sp.fileSystemRepresentation, R_OK) != 0) continue;
-        sb_app_add_name_keys(alts, [NSDictionary dictionaryWithContentsOfFile:sp], stem);
+        NSDictionary *sd = [NSDictionary dictionaryWithContentsOfFile:sp];
+        if ([sd isKindOfClass:[NSDictionary class]]) {
+            loaded[loc] = sd;
+            [out_dicts addObject:sd];
+        }
     }
+    if (!want_title || loaded.count == 0) return @"";
+    NSSet<NSString *> *lproj_set = [NSSet setWithArray:lprojs];
+    for (NSString *loc in sb_app_title_localizations(lprojs, preferred_langs, dev_region)) {
+        if (![lproj_set containsObject:loc]) break;
+        NSString *name = sb_app_dict_preferred_name(loaded[loc]);
+        if (name.length > 0) return name;
+    }
+    return @"";
+}
+
+// Resolve the displayed title (when out_title is non-NULL) and pipe-joined alternate search keys.
+// Keeps the stem as the title when the .app was renamed away from its raw Info.plist names, and
+// retains the stem in the alternate keys whenever a localized title replaces it.
+static inline NSString *sb_app_resolve_names(NSString *app_path,
+                                             NSDictionary *info,
+                                             NSString *stem,
+                                             NSArray<NSString *> *preferred_langs,
+                                             NSString **out_title) {
+    NSString *title = stem ?: @"";
+    bool want_title = (out_title != NULL) && sb_app_stem_matches_raw(title, info);
+    NSString *dev_region = [info[@"CFBundleDevelopmentRegion"] isKindOfClass:[NSString class]]
+        ? (NSString *)info[@"CFBundleDevelopmentRegion"] : nil;
+    NSMutableArray<NSDictionary *> *loc_dicts = [NSMutableArray array];
+    NSString *loc_title = sb_app_read_localized(app_path, preferred_langs, dev_region, want_title, loc_dicts);
+    if (want_title && loc_title.length > 0) title = loc_title;
+    if (out_title) *out_title = title;
+
+    NSMutableArray<NSString *> *alts = [NSMutableArray array];
+    if (!sb_app_names_equal(title, stem)) sb_app_add_alt(alts, stem, title, true);
+    sb_app_add_name_keys(alts, info, title);
+    for (NSDictionary *entry in loc_dicts) sb_app_add_name_keys(alts, entry, title);
+    id alt_val = info[@"CFBundleAlternateNames"];
+    if ([alt_val isKindOfClass:[NSArray class]]) {
+        for (id x in (NSArray *)alt_val) sb_app_add_alt(alts, x, title, false);
+    } else if ([alt_val isKindOfClass:[NSString class]]) {
+        sb_app_add_alt(alts, alt_val, title, false);
+    }
+    return [[alts componentsJoinedByString:@"|"] stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
 }
 
 static inline NSString *sb_app_collect_alts(NSString *app_path,
                                             NSDictionary *info,
                                             NSString *stem,
                                             NSArray<NSString *> *preferred_langs) {
-    NSMutableArray<NSString *> *alts = [NSMutableArray array];
-    sb_app_add_name_keys(alts, info, stem);
-    sb_app_add_localized_names(app_path, preferred_langs, stem, alts);
-    id alt_val = info[@"CFBundleAlternateNames"];
-    if ([alt_val isKindOfClass:[NSArray class]]) {
-        for (id x in (NSArray *)alt_val) sb_app_add_alt(alts, x, stem, false);
-    } else if ([alt_val isKindOfClass:[NSString class]]) {
-        sb_app_add_alt(alts, alt_val, stem, false);
-    }
-    return [[alts componentsJoinedByString:@"|"] stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+    return sb_app_resolve_names(app_path, info, stem, preferred_langs, NULL);
 }

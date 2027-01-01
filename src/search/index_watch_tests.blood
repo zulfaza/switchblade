@@ -74,10 +74,10 @@ test "macOS effective_watch_roots keeps exact, differently cased, and symlink-an
         }
         let (changed, full) = SearchIndex.apply_delta_tsv_filtered(mut idx, tsv, home, delta_roots, 7, filter)
         assert changed && !full
-        assert idx.paths.contains("$home/Dropbox/Work/fresh.txt")
-        assert idx.paths.contains("$home/Dropbox/Work/$deep_rel")
+        assert idxt_has(idx, "$home/Dropbox/Work/fresh.txt")
+        assert idxt_has(idx, "$home/Dropbox/Work/$deep_rel")
         if ci {
-            assert idx.paths.contains("$home/pictures/Shots/snap.png")
+            assert idxt_has(idx, "$home/pictures/Shots/snap.png")
         }
         let old_hits = search_files_two_phase(idx, split_query_terms("old.txt"), false, 0, 5).hits
         assert old_hits.len() == (if ci { 2 } else { 1 })
@@ -91,7 +91,7 @@ test "macOS effective_watch_roots keeps exact, differently cased, and symlink-an
             filter,
         )
         assert del_changed
-        assert !idx.paths.contains("$home/Dropbox/Work/old.txt")
+        assert !idxt_has(idx, "$home/Dropbox/Work/old.txt")
     }
 }
 
@@ -120,10 +120,10 @@ test "case-only file and folder rename deltas leave only the new spelling in eit
         let hits = search_files_two_phase(idx, split_query_terms("readme.md"), false, 0, 5).hits
         assert hits.len() == 1
         assert SearchIndex.entry(idx, hits[0].id).name == "README.md"
-        assert idx.paths.contains("$home/Documents/Project")
-        assert idx.paths.contains("$home/Documents/Project/plan.txt")
-        assert !idx.paths.contains("$home/Documents/project")
-        assert !idx.paths.contains("$home/Documents/project/plan.txt")
+        assert idxt_has(idx, "$home/Documents/Project")
+        assert idxt_has(idx, "$home/Documents/Project/plan.txt")
+        assert !idxt_has(idx, "$home/Documents/project")
+        assert !idxt_has(idx, "$home/Documents/project/plan.txt")
 
         // Delete before upsert when renaming back.
         std.sys.Fs.rename("$home/Documents/README.md", "$home/Documents/Readme.md")?
@@ -158,13 +158,13 @@ test "screenstudio and mindnode packages index as leaves without descending (#14
             "$home/Documents/keep.txt",
         ])
         let idx = index_files_soa(home, [], 7, 40000)
-        assert idx.paths.contains("$home/Documents/Demo.screenstudio")
-        assert idx.paths.contains("$home/Documents/Plan.mindnode")
-        assert idx.paths.contains("$home/Documents/keep.txt")
-        assert !idx.paths.contains("$home/Documents/Demo.screenstudio/project.json")
-        assert !idx.paths.contains("$home/Documents/Demo.screenstudio/recording")
-        assert !idx.paths.contains("$home/Documents/Demo.screenstudio/recording/display.mp4")
-        assert !idx.paths.contains("$home/Documents/Plan.mindnode/contents.xml")
+        assert idxt_has(idx, "$home/Documents/Demo.screenstudio")
+        assert idxt_has(idx, "$home/Documents/Plan.mindnode")
+        assert idxt_has(idx, "$home/Documents/keep.txt")
+        assert !idxt_has(idx, "$home/Documents/Demo.screenstudio/project.json")
+        assert !idxt_has(idx, "$home/Documents/Demo.screenstudio/recording")
+        assert !idxt_has(idx, "$home/Documents/Demo.screenstudio/recording/display.mp4")
+        assert !idxt_has(idx, "$home/Documents/Plan.mindnode/contents.xml")
 
         // Live watcher upserts of newly created or evicted packages also stay leaf-only.
         idxt_write_files([
@@ -179,10 +179,10 @@ test "screenstudio and mindnode packages index as leaves without descending (#14
             7,
         )
         assert changed && !full
-        assert idx.paths.contains("$home/Documents/Later.ScreenStudio")
-        assert idx.paths.contains("$home/Documents/Later.MindNode")
-        assert !idx.paths.contains("$home/Documents/Later.ScreenStudio/video.mp4")
-        assert !idx.paths.contains("$home/Documents/Later.MindNode/contents.xml")
+        assert idxt_has(idx, "$home/Documents/Later.ScreenStudio")
+        assert idxt_has(idx, "$home/Documents/Later.MindNode")
+        assert !idxt_has(idx, "$home/Documents/Later.ScreenStudio/video.mp4")
+        assert !idxt_has(idx, "$home/Documents/Later.MindNode/contents.xml")
     }
 }
 
@@ -236,9 +236,9 @@ test "dataless directory is kept as a leaf without descending during full walk o
         let idx = provide { FakeCloudDirGuard } {
             idx_files_soa_impl(home, [], 7, 40000, WinEnv {}, FileIgnoreFilter {}, [], XdgDirsEnv {})
         }
-        assert idx.paths.contains("$home/Documents/Offloaded")
-        assert !idx.paths.contains("$home/Documents/Offloaded/secret.txt")
-        assert idx.paths.contains("$home/Documents/Local/visible.txt")
+        assert idxt_has(idx, "$home/Documents/Offloaded")
+        assert !idxt_has(idx, "$home/Documents/Offloaded/secret.txt")
+        assert idxt_has(idx, "$home/Documents/Local/visible.txt")
 
         // A watcher `L` (leaf-only) delta upserts an offloaded folder without listing its children.
         idxt_write_files(["$home/Documents/Evicted/inside.txt"])
@@ -250,7 +250,54 @@ test "dataless directory is kept as a leaf without descending during full walk o
             7,
         )
         assert changed && !full
-        assert idx.paths.contains("$home/Documents/Evicted")
-        assert !idx.paths.contains("$home/Documents/Evicted/inside.txt")
+        assert idxt_has(idx, "$home/Documents/Evicted")
+        assert !idxt_has(idx, "$home/Documents/Evicted/inside.txt")
+    }
+}
+
+test "moved folder indexes its children by reusing free slots after reaching INDEX_LIVE_CAP" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "sb_live_churn")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+
+        // Fill the slot array to INDEX_LIVE_CAP, then remove a handful of entries to leave free slots.
+        let seeded: Vec<FileEntry> = Vec.with_capacity(INDEX_LIVE_CAP)
+        for i: u64 in 0..INDEX_LIVE_CAP {
+            seeded.push(ist_entry("item_$i.txt", "$home/archive", home, false, 2))
+        }
+        let idx = SearchIndex.from_entries(seeded)
+        assert idx.entries.len() == INDEX_LIVE_CAP
+        assert idx.len() == INDEX_LIVE_CAP
+
+        let freed: u64 = 10
+        for i: u64 in 0..freed {
+            assert SearchIndex.remove_path(mut idx, "$home/archive/item_$i.txt")
+        }
+        assert idx.entries.len() == INDEX_LIVE_CAP
+        assert idx.free_slots.len() == freed
+        assert idx.len() == INDEX_LIVE_CAP - freed
+
+        // Moving in a directory with nested files must reuse free slots instead of stopping at entries.len().
+        idxt_write_files([
+            "$home/Incoming/alpha.txt",
+            "$home/Incoming/sub/beta.txt",
+        ])
+        let (changed, full) = SearchIndex.apply_delta_tsv(mut idx, "U\t$home/Incoming\n", home, [], INDEX_MAX_DEPTH)
+        assert changed && !full
+        assert idxt_has(idx, "$home/Incoming")
+        assert idxt_has(idx, "$home/Incoming/alpha.txt")
+        assert idxt_has(idx, "$home/Incoming/sub/beta.txt")
+        assert idx.len() == INDEX_LIVE_CAP - freed + 4
+        assert idx.entries.len() == INDEX_LIVE_CAP
+
+        // Once all remaining free slots are consumed, walking another directory stays within INDEX_LIVE_CAP.
+        let overflow: Vec<str> = []
+        for i: u64 in 0..12 {
+            overflow.push("$home/Overflow/f_$i.txt")
+        }
+        idxt_write_files(overflow)
+        let _ = SearchIndex.apply_delta_tsv(mut idx, "U\t$home/Overflow\n", home, [], INDEX_MAX_DEPTH)
+        assert idx.len() <= INDEX_LIVE_CAP
+        assert idx.entries.len() == INDEX_LIVE_CAP
     }
 }

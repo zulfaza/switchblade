@@ -114,7 +114,7 @@ priv fn oc_session_perm(sessions: Vec<OpenCodeSession>, sid: str) -> (str, str) 
 priv fn root_row_same(a: DisplayRow, b: DisplayRow) -> bool {
     if a.kind != b.kind || a.uri_key != b.uri_key { return false }
     match a.kind {
-        DisplayRowKind.App => a.app_lifecycle == b.app_lifecycle && a.is_running == b.is_running && a.copy_text == b.copy_text
+        DisplayRowKind.App => a.app_lifecycle == b.app_lifecycle && a.is_running == b.is_running && a.can_run_as_admin == b.can_run_as_admin && a.copy_text == b.copy_text
         DisplayRowKind.Entry => a.copy_text == b.copy_text && a.entry_id == b.entry_id
         DisplayRowKind.OpenCodeSession => a.copy_text == b.copy_text && a.oc_status == b.oc_status
         DisplayRowKind.Transform | DisplayRowKind.Emoji | DisplayRowKind.Dictionary | DisplayRowKind.Timer | DisplayRowKind.KeepAwake | DisplayRowKind.BrowserTab | DisplayRowKind.CalendarCreate => a.copy_text == b.copy_text && a.title == b.title
@@ -152,13 +152,41 @@ priv fn root_selected_uri(st: LauncherState) -> str {
     ""
 }
 
+/// True when Root row `idx` has any part inside the current Root viewport.
+priv fn root_row_visible(st: LauncherState, idx: u64) -> bool {
+    if !(st.mode is ViewMode.Root) || st.live.strip_sel is .Some || idx >= root_visible_count(st) {
+        return false
+    }
+    let lv = root_viewport(st)
+    let vr = root_viewport_row(st, idx)
+    vr >= lv.first_row(st.scroll_y) && vr < lv.end_row(st.scroll_y)
+}
+
+/// Preserve and clamp Root `scroll_y` after a background rebuild. Only reveal `next_sel` when the
+/// selection shifted while it was already visible (or anchored by an open Actions menu), so wheel
+/// scrolling away from `selected` is never pulled back.
+priv fn root_scroll_after_refresh(st: LauncherState, prev_sel: u64, next_sel: u64, was_visible: bool) -> f32 {
+    if root_visible_count(st) == 0 { return 0.0 }
+    let lv = root_viewport(st)
+    if next_sel != prev_sel && (was_visible || st.overlay.actions.open) {
+        lv.reveal(st.scroll_y, root_viewport_row(st, next_sel))
+    } else {
+        lv.clamp(st.scroll_y)
+    }
+}
+
 priv fn app_refresh_root_selection(mut st: LauncherState, host: HostHandle, uri: str) needs { AppServices, std.sys.Clock } {
+    let prev_sel = st.selected
+    let was_visible = root_row_visible(st, prev_sel)
     app_close_stale_actions(mut st, host)
     app_rebuild_rows(mut st, host)
-    if uri.len() == 0 || st.live.strip_sel is .Some { return () }
+    if uri.len() == 0 || st.live.strip_sel is .Some {
+        st.scroll_y = root_viewport(st).clamp(st.scroll_y)
+        return ()
+    }
     let limit = root_visible_count(st)
     st.selected = if limit == 0 { 0 } else { root_back_find_row(st.rows, limit, uri, false, 0) }
-    st.scroll_y = if limit == 0 { 0.0 } else { root_viewport(st).reveal(st.scroll_y, root_viewport_row(st, st.selected)) }
+    st.scroll_y = root_scroll_after_refresh(st, prev_sel, st.selected, was_visible)
     st.dirty = true
 }
 
@@ -167,6 +195,7 @@ priv fn app_refresh_root_selection(mut st: LauncherState, host: HostHandle, uri:
 priv fn app_rebuild_root_keeping_selection(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     let keep_act = app_capture_root_action_target(st)
     let prev_sel = st.selected
+    let was_visible = root_row_visible(st, prev_sel)
     let prev_row = if st.live.strip_sel is .None && prev_sel < root_visible_count(st) {
         Option<DisplayRow>.Some(st.rows[prev_sel].clone())
     } else {
@@ -197,8 +226,7 @@ priv fn app_rebuild_root_keeping_selection(mut st: LauncherState, host: HostHand
             std.num.min(prev_sel, limit - 1)
         }
         st.selected = next_sel
-        let lv = root_viewport(st)
-        st.scroll_y = if next_sel != prev_sel { lv.reveal(st.scroll_y, root_viewport_row(st, next_sel)) } else { lv.clamp(st.scroll_y) }
+        st.scroll_y = root_scroll_after_refresh(st, prev_sel, next_sel, was_visible)
     } else {
         st.scroll_y = root_viewport(st).clamp(st.scroll_y)
     }
@@ -583,6 +611,9 @@ priv fn app_apply_context_ready(mut st: LauncherState, mut vs: LauncherViewState
     if st.live.translator.pending_open_seq != 0 {
         app_tr_on_pending_open(mut st, mut vs, host, parsed, now_ns)
     }
+    if st.live.plugin.pending_launch is .Some {
+        app_plugin_on_pending_launch(mut st, mut vs, host, parsed, now_ns)
+    }
 }
 
 /// Apply drained OpenCode wire events (delivered via `HttpReady`), keeping an open Root ⌘K menu pinned to the same
@@ -596,11 +627,24 @@ priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: V
         match ev {
             OcEvent.ServerStatus { status } => {
                 st.chat.server = status.clone()
-                if st.chat.picker.open {
-                    st.chat.picker.items = oc_build_model_choices(st.chat.server, st.chat.picker.query)
-                    if st.chat.picker.sel >= st.chat.picker.items.len() { st.chat.picker.sel = 0 }
-                }
+                chat_refresh_model_picker(mut st.chat)
                 app_refresh_ai_model_catalog(mut st)
+                status_changed = true
+            }
+            OcEvent.ModelSelected { sid, model } => {
+                if sid == ChatState.session_id(st.chat) && st.chat.pending_model_ref.len() > 0 && st.chat.pending_model_ref == model {
+                    let title = std.mem.take(mut st.chat.pending_model_title)
+                    st.chat.pending_model_ref = ""
+                    if title.len() > 0 { app_set_toast(mut st, "Model: $title", now_ns) }
+                    status_changed = true
+                }
+            }
+            OcEvent.ModelSelectFailed { sid, msg } => {
+                if sid == ChatState.session_id(st.chat) {
+                    st.chat.pending_model_ref = ""
+                    st.chat.pending_model_title = ""
+                }
+                app_set_toast(mut st, "Couldn't switch model: $msg", now_ns)
                 status_changed = true
             }
             OcEvent.Graduated { sid, title, dir_base } => {
@@ -620,17 +664,24 @@ priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: V
                 app_set_toast(mut st, "Couldn't reply to permission: $msg", now_ns)
                 status_changed = true
             }
-            OcEvent.Interrupted { sid, label } => {
-                app_finish_oc_interrupt(mut st, sid, label, now_ns)
+            OcEvent.Interrupted { sid, label, from_stop } => {
+                app_finish_oc_interrupt(mut st, sid, label, from_stop, now_ns)
                 action_sess_changed = true
                 status_changed = true
             }
             OcEvent.InterruptFailed { msg, .. } => {
+                st.chat.defer_stop_toast = false
                 app_set_toast(mut st, "Couldn't interrupt session: $msg", now_ns)
                 status_changed = true
             }
             OcEvent.SessionLifecycle { .. } => {
-                if app_ai_owns_wire(st) { let _ = ChatState.apply_event(mut st.chat, ev, now_ns) }
+                if app_ai_owns_wire(st) {
+                    let was_created = st.chat.session_created
+                    let _ = ChatState.apply_event(mut st.chat, ev, now_ns)
+                    if !was_created && st.chat.session_created {
+                        app_chat_flush_queued_model(mut st, host, now_ns)
+                    }
+                }
                 if st.live.ai.stash is .Some(sc) {
                     let next_sc = sc.clone()
                     if ChatState.apply_event(mut next_sc, ev, now_ns) { st.live.ai.stash = .Some(next_sc) }
@@ -650,7 +701,11 @@ priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: V
         if status_changed { st.dirty = true }
         return ()
     }
+    let was_created = st.chat.session_created
     let chat_changed = ChatState.apply_batch(mut st.chat, evs, now_ns)
+    if !was_created && st.chat.session_created {
+        app_chat_flush_queued_model(mut st, host, now_ns)
+    }
     let sess_changed = oc_sessions_apply_batch(mut st.live.oc_sessions, evs) || action_sess_changed
     if ChatState.is_adopted(st.chat) && !ChatState.is_live(st.chat) {
         if oc_sessions_status_for(st.live.oc_sessions, st.chat.adopted_sid) is .Some(sst) {

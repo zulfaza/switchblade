@@ -154,12 +154,13 @@ test "contextual Cmd+K actions match each unified row kind" {
     let cmd_acts = build_actions_for_row(r_cmd[0], idx, usage, ov, "clip", 1000, Platform.MacOS)
     assert cmd_acts[0].kind is RowActionKind.RunCommand
     assert cmd_acts[cmd_acts.len() - 2].kind is RowActionKind.ConfigureHotkey
-    assert cmd_acts[cmd_acts.len() - 1].kind is RowActionKind.HideItem && cmd_acts[cmd_acts.len() - 1].title == "Exclude from Search"
+    assert cmd_acts[cmd_acts.len() - 1].kind is RowActionKind.HideItem && cmd_acts[cmd_acts.len() - 1].title == "Hide Command"
     assert cmd_acts[cmd_acts.len() - 1].divider_before
     OverrideStore.set_hotkey(mut ov, "cmd:clipboard", 9, 3, "⌘⇧V")
     let bound = build_actions_for_row(r_cmd[0], idx, usage, ov, "clip", 1000, Platform.MacOS)
     assert bound.len() == cmd_acts.len() + 1
     assert bound[bound.len() - 2].kind is RowActionKind.ClearHotkey
+    assert bound[bound.len() - 1].kind is RowActionKind.HideItem
     assert filter_actions(bound, "edit")[0].kind is RowActionKind.ConfigureHotkey
 }
 
@@ -429,10 +430,11 @@ test "a typed address opens as a URL, and words, versions, times, emails and fil
     assert typed_url("my-app.vercel.app/x") == .Some("https://my-app.vercel.app/x") && typed_url("example.org/a") == .Some("https://example.org/a")
     assert typed_url("localhost:3000") == .Some("http://localhost:3000")
     assert typed_url("192.168.1.1") == .Some("http://192.168.1.1")
+    assert typed_url("[::1]") == .Some("http://[::1]") && typed_url("[::1]:3000/x") == .Some("http://[::1]:3000/x")
     for typed in [
         "safari", "example", "e.g.", "3.14", "1.2.3", "300.1.1.1", "v1.2.0", "12:30", "main.rs", "README.md", "launcher.blood", "node.js",
         "Safari.app", "notes.txt", "me@example.com", "example.com and more", "localhost", "foo:bar", "example.com:99999", "-a.com", "a..com",
-        "https://", ":3000", "/usr/local/bin", "~/notes.com", "$$btc", "24 * 60",
+        "https://", ":3000", "[::1]:0", "[::2]", "/usr/local/bin", "~/notes.com", "$$btc", "24 * 60",
         "logo.ai", "notes.org", "configure.in", "Makefile.am", "kernel.cl", "package.info", "read.me", "model.pt", "main.cr",
         "parser.test.rs", "backup.tar.zip", "README.zh.md", "main.rs:42", "my-app.vercel.app",
     ] {
@@ -615,4 +617,56 @@ test "Number Format leaves dates, clocks, versions, hashes and plain words alone
     for query in ["safari", "1password", "3.14.2", "7zip", "iphone 15 pro", "héllo wörld", "2.0", "à la carte, s'il vous plaît"] {
         assert nf_answer(query, NumberFormat.System, ",\t.\t0") is .None
     }
+}
+
+priv fn res_domain_flood_index(count: u64) -> SearchIndex {
+    let entries: Vec<FileEntry> = []
+    for i: u64 in 0..count {
+        entries.push(res_entry("invoice_${i}.txt", "/Users/demo/repos/example.org/app", "/Users/demo", false, 4))
+    }
+    SearchIndex.from_entries(entries)
+}
+
+test "Root preserves fallback rows when matching files exceed limit" {
+    let cat = CatalogIndex.demo()
+    let cmds = builtin_commands_for(Platform.MacOS)
+    let qls = builtin_quicklinks()
+    let usage = UsageStore.new()
+    let ov = OverrideStore.new()
+    ov.files_in_search = true
+    let ctx = RootQueryContext { now_s: 1795608000, limit: 48 }
+
+    // Below the limit, every matching file and every trailing fallback row is kept.
+    let small = res_domain_flood_index(12)
+    let small_dom = build_root_rows(cat, small, cmds, [], qls, [], [], [], usage, ov, "example.org", SearchScope.Root, ctx)
+    assert small_dom.len() == 15
+    assert small_dom[11].kind is DisplayRowKind.Entry
+    assert small_dom[12].title == "Search Files for \"example.org\""
+    assert small_dom[13].title == "Search Google for \"example.org\""
+    assert small_dom[14].title == "Search GitHub for \"example.org\""
+
+    // Above the limit, the weakest non-exact files yield slots so the fallbacks stay visible.
+    let full = res_domain_flood_index(60)
+    let dom = build_root_rows(cat, full, cmds, [], qls, [], [], [], usage, ov, "example.org", SearchScope.Root, ctx)
+    assert dom.len() == 48
+    for i: u64 in 0..45 { assert dom[i].kind is DisplayRowKind.Entry }
+    assert dom[45].title == "Search Files for \"example.org\""
+    assert dom[46].title == "Search Google for \"example.org\""
+    assert dom[47].title == "Search GitHub for \"example.org\""
+
+    // A plain word matching 60 files keeps Search Files, Define, Google, and GitHub at the tail.
+    let word = build_root_rows(cat, full, cmds, [], qls, [], [], [], usage, ov, "invoice", SearchScope.Root, ctx)
+    assert word.len() == 48
+    for i: u64 in 0..44 { assert word[i].kind is DisplayRowKind.Entry }
+    assert word[44].title == "Search Files for \"invoice\""
+    assert word[45].title == "Define \"invoice\""
+    assert word[46].title == "Search Google for \"invoice\""
+    assert word[47].title == "Search GitHub for \"invoice\""
+
+    // Files scope stays strictly files, and limit 1 keeps the real file match over a fallback.
+    let files_only = build_root_rows(cat, full, cmds, [], qls, [], [], [], usage, ov, "example.org", SearchScope.Files, ctx)
+    assert files_only.len() == 48
+    for r in files_only { assert r.kind is DisplayRowKind.Entry }
+    let one = build_root_rows(cat, full, cmds, [], qls, [], [], [], usage, ov, "example.org", SearchScope.Root, RootQueryContext { now_s: 1795608000, limit: 1 })
+    assert one.len() == 1 && one[0].kind is DisplayRowKind.Entry
 }

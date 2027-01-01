@@ -126,12 +126,20 @@ static uint64_t linux_read_clipboard_text(uint8_t *buf, uint64_t cap,
     Gui2LinuxChildOpts opts = { .timeout_ms = 150, .merge_stderr = false, .drain_to_eof = false };
     int code = 127;
     size_t got = gui2_linux_run_child((char *const *)argv, &opts, (char *)raw, raw_cap, &code);
-    if (code == 124 || (code != 0 && got + 1u < raw_cap)) { free(raw); return 0; }
+    if (code == 124 || (code != 0 && got + 1u < raw_cap)) {
+        if (got > 0) explicit_bzero(raw, got);
+        free(raw);
+        return 0;
+    }
     // TOCTOU guard: a password manager may have republished a concealed clip inside the 120 ms
     // inspect window. Re-read TARGETS now and discard the bytes rather than record a secret.
     g_clip_snap.until_ns = 0;
     ClipTypesSnap after = linux_clipboard_inspect(be);
-    if (!after.valid || after.concealed) { free(raw); return 0; }
+    if (!after.valid || after.concealed) {
+        if (got > 0) explicit_bzero(raw, got);
+        free(raw);
+        return 0;
+    }
 
     bool raw_trunc = (got > max_out);
     bool truncated = raw_trunc;
@@ -146,12 +154,15 @@ static uint64_t linux_read_clipboard_text(uint8_t *buf, uint64_t cap,
         truncated = raw_trunc || (n < got);
     }
     buf[n] = '\0';
+    if (got > 0) explicit_bzero(raw, got);
     free(raw);
     if (out_truncated) *out_truncated = truncated;
     if (got == 0 && code == 0 && out_empty_ok) *out_empty_ok = true;
     return (uint64_t)n;
 }
 
+// Matches CLIP_POLL_CAP in src/clipboard/clipboard.blood (262144 + 4 UTF-8 + 1 NUL).
+#define OS_LIN_CLIP_POLL_CAP        262149u
 // Matches macOS CLIP_IMG_MAX_COMPRESSED_BYTES and the write-side PNG limit.
 #define OS_LIN_CLIP_IMG_MAX_BYTES   (16u * 1024u * 1024u)
 #define OS_LIN_CLIP_IMG_TIMEOUT_MS  1500
@@ -306,6 +317,7 @@ uint64_t switchblade_mac_read_clipboard_for_paste(uint64_t host, uint8_t *buf, u
 }
 
 uint64_t switchblade_mac_clipboard_sync(uint64_t host) {
+    (void)host;
     ClipBackend be = pick_clip_read_backend();
     g_last_clip_hash = 0;
     g_last_clip_oversize = false;
@@ -330,16 +342,19 @@ uint64_t switchblade_mac_clipboard_sync(uint64_t host) {
         g_clip_snap = (ClipTypesSnap){ 0 };
         return 1;
     }
-    // Match the 64 KiB poll buffer so existing >4 KiB clips are skipped on startup.
-    const size_t sync_cap = 65536u;
+    // Match CLIP_POLL_CAP so paused or startup clips up to the poll limit hash identically to poll.
+    const size_t sync_cap = OS_LIN_CLIP_POLL_CAP;
     uint8_t *tmp = (uint8_t *)malloc(sync_cap);
     if (tmp) {
-        uint64_t n = switchblade_mac_read_clipboard(host, tmp, sync_cap);
-        if (n > 0) g_last_clip_hash = os_lin_fnv1a_bytes(tmp, (size_t)n);
+        bool truncated = false;
+        uint64_t n = linux_read_clipboard_text(tmp, sync_cap, NULL, &truncated);
+        if (truncated) g_last_clip_oversize = true;
+        else if (n > 0) g_last_clip_hash = os_lin_fnv1a_bytes(tmp, (size_t)n);
+        explicit_bzero(tmp, sync_cap);
         free(tmp);
     }
     // Also seed g_last_img_hash so an existing PNG on the clipboard is skipped on startup.
-    if (be == CLIP_BACKEND_WL || be == CLIP_BACKEND_XCLIP) {
+    if (!g_last_clip_oversize && (be == CLIP_BACKEND_WL || be == CLIP_BACKEND_XCLIP)) {
         ClipTypesSnap snap = linux_clipboard_inspect(be);
         if (snap.valid && !snap.concealed && snap.has_png) {
             size_t n = 0;
@@ -726,3 +741,4 @@ int os_lin_clip_watch_prepare(int *io_timeout_ms) { return os_lin_clip_watch_pre
 bool os_lin_clip_watch_finish(short revents) { return os_lin_clip_watch_finish_for(&g_clip_gate, revents); }
 
 #include "os_linux_selection.h"
+#include "os_linux_ai_pin.h"

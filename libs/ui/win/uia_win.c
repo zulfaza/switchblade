@@ -79,6 +79,10 @@
 #include <string.h>
 #include "../ui_ime.h"
 #include "ui_win.h"
+#include "cursor_win_core.h"
+
+static_assert(UI_WIN_CURSOR_ROLE_TEXT_FIELD == UI_A11Y_ROLE_TEXT_FIELD, "text field role mismatch");
+static_assert(UI_WIN_CURSOR_FLAG_DISABLED == UI_A11Y_FLAG_DISABLED, "disabled flag mismatch");
 
 // Exact UIA IIDs from Windows SDK UIAutomationCore.h (no link dependency on uiautomationcore.lib).
 static const GUID UIA_IID_IUnknown =
@@ -1713,6 +1717,28 @@ bool ui_win_a11y_update(
     }
     uia_prop_buf_free(&pb);
     return true;
+}
+
+bool ui_win_a11y_hits_text_field(UiWinA11y *a, double client_x, double client_y) {
+    if (!a) return false;
+    bool hit = false;
+    AcquireSRWLockShared(&a->mu);
+    if (!a->detached) {
+        for (uint32_t i = 0u; i < a->len; i++) {
+            const UiA11yNode *n = &a->entries[i].node;
+            if (n->id == 0uLL || n->role != UI_A11Y_ROLE_TEXT_FIELD) continue;
+            if ((n->flags & UI_A11Y_FLAG_DISABLED) != 0u) continue;
+            double ax = 0.0, ay = 0.0;
+            a11y_abs_origin_locked(a, (int32_t)i, &ax, &ay);
+            if (ui_win_text_field_hit(n->role, n->flags, ax, ay, (double)n->w, (double)n->h,
+                                      a->dpi_scale, a->ui_scale, client_x, client_y)) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&a->mu);
+    return hit;
 }
 
 bool ui_win_a11y_announce(UiWinA11y *a, const uint8_t *text, uint64_t text_len, bool polite) {

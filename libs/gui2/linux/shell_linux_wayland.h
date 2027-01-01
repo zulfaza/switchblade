@@ -423,10 +423,12 @@ static inline void sb_sh_wl_destroy_surface_exts(LinuxShell *s) {
     sb_sh_wl_clip_on_blur(s);
     if (s->wl_ptr_surf && s->wl_ptr_surf == s->wl_surf) s->wl_ptr_surf = NULL;
     s->wl_ptr_down = false;
+    // Destroy non-focusable LAYER_OVERLAY backdrops before unmapping the panel so compositors
+    // like Hyprland do not hit-test a lingering backdrop during refocus and jump workspaces.
+    sb_sh_wl_backdrop_destroy(s);
     if (s->wl_layer_surf) { sb_zwlr_layer_surface_v1_destroy(s->wl_layer_surf); s->wl_layer_surf = NULL; }
     if (s->wl_frac_scale) { sb_wp_fractional_scale_v1_destroy(s->wl_frac_scale); s->wl_frac_scale = NULL; }
     if (s->wl_viewport) { sb_wp_viewport_destroy(s->wl_viewport); s->wl_viewport = NULL; }
-    sb_sh_wl_backdrop_destroy(s);
 }
 
 // ---- Wayland default pointer cursor (wp_cursor_shape_v1, with libwayland-cursor fallback) ----

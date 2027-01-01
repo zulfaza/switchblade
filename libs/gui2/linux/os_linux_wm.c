@@ -573,6 +573,18 @@ static void wm_x11_send(xcb_connection_t *c, xcb_window_t root, xcb_window_t w, 
 #define WM_STATE_ADD    1u
 #define WM_SOURCE_PAGER 2u
 
+static uint64_t wm_mono_ms(void) {
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000uLL + (uint64_t)ts.tv_nsec / 1000000uLL;
+}
+
+static void wm_x11_read_extents(xcb_connection_t *c, xcb_window_t win,
+                                xcb_atom_t a_ext, xcb_atom_t a_gtk, OsLinX11Extents *out) {
+    if (wm_prop32(c, win, a_ext, out->net, 4) != 4) memset(out->net, 0, sizeof(out->net));
+    if (wm_prop32(c, win, a_gtk, out->gtk, 4) != 4) memset(out->gtk, 0, sizeof(out->gtk));
+}
+
 static uint64_t wm_x11_apply(uint64_t wid, float x, float y, float w, float h, uint64_t op) {
     if (wid == 0 || wid > 0xFFFFFFFFuLL) return 0;
     int scr_num = 0;
@@ -600,14 +612,31 @@ static uint64_t wm_x11_apply(uint64_t wid, float x, float y, float w, float h, u
     xcb_atom_t a_fs = wm_atom(c, "_NET_WM_STATE_FULLSCREEN");
     uint64_t ok = 0;
     if (op == WM_OP_SET_FRAME) {
-        wm_x11_send(c, root, win, a_state, WM_STATE_REMOVE, wm_atom(c, "_NET_WM_STATE_MAXIMIZED_VERT"),
-                    wm_atom(c, "_NET_WM_STATE_MAXIMIZED_HORZ"), WM_SOURCE_PAGER, 0);
+        xcb_atom_t a_max_v = wm_atom(c, "_NET_WM_STATE_MAXIMIZED_VERT");
+        xcb_atom_t a_max_h = wm_atom(c, "_NET_WM_STATE_MAXIMIZED_HORZ");
+        xcb_atom_t a_ext = wm_atom(c, "_NET_FRAME_EXTENTS");
+        xcb_atom_t a_gtk = wm_atom(c, "_GTK_FRAME_EXTENTS");
+        uint32_t states[32];
+        uint32_t ns = wm_prop32(c, win, a_state, states, 32);
+        bool was_max = os_lin_x11_state_is_max_or_fs(states, ns, a_max_v, a_max_h, a_fs);
+        OsLinX11Extents cur = { { 0 }, { 0 } };
+        wm_x11_read_extents(c, win, a_ext, a_gtk, &cur);
+        wm_x11_send(c, root, win, a_state, WM_STATE_REMOVE, a_max_v, a_max_h, WM_SOURCE_PAGER, 0);
         wm_x11_send(c, root, win, a_state, WM_STATE_REMOVE, a_fs, 0, WM_SOURCE_PAGER, 0);
-        uint32_t ext[4] = { 0 }, gtk[4] = { 0 };
-        if (wm_prop32(c, win, wm_atom(c, "_NET_FRAME_EXTENTS"), ext, 4) != 4) memset(ext, 0, sizeof(ext));
-        if (wm_prop32(c, win, wm_atom(c, "_GTK_FRAME_EXTENTS"), gtk, 4) != 4) memset(gtk, 0, sizeof(gtk));
+        if (was_max) {
+            (void)xcb_flush(c);
+            OsLinX11UnmaxWait uw = { .before = cur, .start_ms = wm_mono_ms(), .cleared_ms = 0, .cleared = false };
+            const struct timespec step = { 0, (long)OS_LIN_X11_UNMAX_POLL_MS * 1000000L };
+            for (;;) {
+                ns = wm_prop32(c, win, a_state, states, 32);
+                bool still = os_lin_x11_state_is_max_or_fs(states, ns, a_max_v, a_max_h, a_fs);
+                wm_x11_read_extents(c, win, a_ext, a_gtk, &cur);
+                if (os_lin_x11_unmax_wait_done(&uw, still, &cur, wm_mono_ms())) break;
+                (void)nanosleep(&step, NULL);
+            }
+        }
         int32_t mx = 0, my = 0, cw = 0, ch = 0;
-        os_lin_x11_moveresize_rect(wm_round(x), wm_round(y), wm_round(w), wm_round(h), ext, gtk, &mx, &my, &cw, &ch);
+        os_lin_x11_moveresize_rect(wm_round(x), wm_round(y), wm_round(w), wm_round(h), cur.net, cur.gtk, &mx, &my, &cw, &ch);
         // NorthWest gravity: x/y name the frame's outer top-left; width/height are the client's.
         uint32_t flags = 1u | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (WM_SOURCE_PAGER << 12);
         wm_x11_send(c, root, win, wm_atom(c, "_NET_MOVERESIZE_WINDOW"), flags,

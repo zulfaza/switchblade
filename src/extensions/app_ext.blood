@@ -146,7 +146,7 @@ priv fn app_lp_gh_token_result(mut st: LauncherState, mut vs: LauncherViewState,
     true
 }
 
-/// Execute a resolved `ExtCmd` with `arg` across `Url`, `Argv`, or `AppleScript` targets.
+/// Execute a resolved `ExtCmd` with `arg` across `Url`, `Argv`, `AppleScript`, `Prompt`, or `Wasm` targets.
 priv fn app_launch_ext_cmd(
     mut st: LauncherState,
     mut vs: LauncherViewState,
@@ -155,8 +155,23 @@ priv fn app_launch_ext_cmd(
     arg: str,
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
+    let q = st.query.clone()
+    app_launch_ext_cmd_sel(mut st, mut vs, host, cmd, arg, .None, q, now_ns)
+}
+
+priv fn app_launch_ext_cmd_sel(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    cmd: ExtCmd,
+    arg: str,
+    selection_override: Option<str>,
+    learn_query: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if !OverrideStore.ext_allows(st.overrides, cmd.uri_key) { return () }
     if speedtest_is_bundled(st.catalog.exts, cmd) {
-        if OverrideStore.ext_allows(st.overrides, SPEEDTEST_URI) { app_run_speedtest(mut st, mut vs, host, now_ns) }
+        app_run_speedtest_with_query(mut st, mut vs, host, learn_query, now_ns)
         return ()
     }
     if !st.visible && !(cmd.exec is ExtExec.Prompt { .. }) { app_forget_selection(mut st) }
@@ -181,7 +196,7 @@ priv fn app_launch_ext_cmd(
     }
     let was_staged = root_has_staged_ext(st)
     if !cmd.sensitive {
-        let learn_q = if was_staged { "" } else { st.query.clone() }
+        let learn_q = if was_staged { "" } else { learn_query.clone() }
         UsageStore.record_launch(mut st.catalog.usage, cmd.uri_key, learn_q, now_epoch_s())
     }
     if was_staged {
@@ -220,7 +235,7 @@ priv fn app_launch_ext_cmd(
             app_launch_ext_argv(mut st, mut vs, host, cmd, osa_argv, "", sel, now_ns)
         }
         ExtExec.Prompt { .. } => app_ai_launch(mut st, mut vs, host, cmd, arg, now_ns)
-        ExtExec.Wasm { command, no_view, inline } => if !inline { app_launch_wasm_plugin(mut st, mut vs, host, cmd, command, no_view, arg, now_ns) }
+        ExtExec.Wasm { command, no_view, inline } => if !inline { app_launch_wasm_plugin(mut st, mut vs, host, cmd, command, no_view, arg, selection_override, now_ns) }
     }
 }
 
@@ -233,42 +248,171 @@ priv fn app_run_ext_cmd(
     force_stage_arg: bool,
     now_ns: u64,
 ) needs { AppServices, std.sys.Clock } {
+    let q = st.query.clone()
+    app_run_ext_cmd_with_query(mut st, mut vs, host, id, force_stage_arg, q, now_ns)
+}
+
+priv fn app_run_ext_cmd_with_query(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    id: ExtCmdId,
+    force_stage_arg: bool,
+    learn_query: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
     if !force_stage_arg && st.input.active_arg is .Some(StagedRootArg.Ext { cmd: staged }) && staged.id.raw == id.raw {
         let cmd_owned = staged.clone()
+        if !OverrideStore.ext_allows(st.overrides, cmd_owned.uri_key) { return () }
         let arg = std.text.trim(st.query)
         if arg.len() == 0 && !cmd_owned.arg_optional {
             let ph = if cmd_owned.arg_placeholder.len() > 0 { cmd_owned.arg_placeholder.clone() } else { "an argument" }
             app_refuse(mut st, "Enter $ph first", now_ns)
         } else {
-            app_launch_ext_cmd(mut st, mut vs, host, cmd_owned, arg, now_ns)
+            app_launch_ext_cmd_sel(mut st, mut vs, host, cmd_owned, arg, .None, "", now_ns)
         }
     } else if id.raw.to_u64() < st.catalog.exts.items.len() {
         let cmd = ext_at(st.catalog.exts, id)
+        if !OverrideStore.ext_allows(st.overrides, cmd.uri_key) { return () }
+        if !st.overrides.opencode_enabled && ext_cmd_is_opencode(cmd) {
+            app_ai_notify(mut st, host, OC_DISABLED_TOAST, 2500, now_ns)
+            return ()
+        }
         if cmd.has_arg && (force_stage_arg || !cmd.arg_optional) {
             app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Ext { cmd })
         } else {
-            app_launch_ext_cmd(mut st, mut vs, host, cmd, "", now_ns)
+            app_launch_ext_cmd_sel(mut st, mut vs, host, cmd, "", .None, learn_query, now_ns)
         }
+    }
+}
+
+/// True when `cmd` is a non-inline WASM command whose pack holds the `selection` capability.
+priv fn ext_wasm_wants_selection(reg: ExtRegistry, cmd: ExtCmd) -> bool {
+    let runnable = match cmd.exec {
+        ExtExec.Wasm { inline, .. } => !inline
+        _ => false
+    }
+    if !runnable || cmd.pack_id.to_u64() >= reg.packs.len() { return false }
+    ext_pack_at(reg, cmd.pack_id).wasm_grants.selection
+}
+
+/// Launch a WASM plugin command from a hidden hotkey with an already-settled selection snapshot.
+/// Passing `.Some(sel)` prevents `app_plugin_spawn_bytes` from falling back to a stale `chat.ctx`
+/// selection when `sel` is empty, while still checking `grants.selection` at spawn time.
+priv fn app_finish_wasm_hotkey_launch(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    cmd: ExtCmd,
+    sel: str,
+    direct: bool,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let no_view = match cmd.exec {
+        ExtExec.Wasm { no_view, inline, .. } => if inline { return () } else { no_view }
+        _ => return ()
+    }
+    if !no_view {
+        if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+        st.input.context_sel = sel.clone()
+    } else {
+        st.input.context_sel = ""
+    }
+    app_launch_ext_cmd_sel(mut st, mut vs, host, cmd, "", .Some(sel.clone()), "", now_ns)
+    if no_view {
+        st.input.context_sel = ""
+    } else {
+        if direct && st.visible && !(st.mode is ViewMode.Root | ViewMode.Onboarding | ViewMode.Speedtest) {
+            st.panel.opened_via_hotkey = true
+        }
+        app_clear_root_back(mut st)
+    }
+}
+
+/// Finish a deferred WASM plugin hotkey launch once its pre-show selection capture settles.
+/// Empty, denied, secure, timed-out, or app-changed captures still launch with `selection: .None`
+/// and never fall back to clipboard contents.
+priv fn app_plugin_on_pending_launch(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    ctx: ContextAttachment,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let pending = match st.live.plugin.pending_launch {
+        .Some(p) => p.clone()
+        .None => return ()
+    }
+    if ctx.capture_seq < pending.capture_seq && ctx.capture_seq != 0 { return () }
+    if ctx.capture_seq == pending.capture_seq && ctx.status is AxStatus.Pending { return () }
+    st.live.plugin.pending_launch = .None
+    if ctx.capture_seq > pending.capture_seq { return () }
+    if !OverrideStore.ext_allows(st.overrides, pending.uri) {
+        if !st.visible { st.input.context_sel = "" }
+        return ()
+    }
+    let .Some(cmd) = ExtRegistry.find_uri(st.catalog.exts, pending.uri) else {
+        if !st.visible { st.input.context_sel = "" }
+        return ()
+    }
+    let sel = if ctx.capture_seq == pending.capture_seq && (ctx.status is AxStatus.Ready) && !ctx.from_clipboard {
+        ctx.selected_text.clone()
+    } else {
+        ""
+    }
+    if cmd.has_arg && !cmd.arg_optional {
+        if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+        st.input.context_sel = sel
+        app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Ext { cmd })
+        return ()
+    }
+    let is_no_view = match cmd.exec {
+        ExtExec.Wasm { no_view, inline, .. } => !inline && no_view
+        _ => false
+    }
+    app_finish_wasm_hotkey_launch(mut st, mut vs, host, cmd, sel, pending.direct, now_ns)
+    if is_no_view && !st.visible && !st.chat.ctx.from_clipboard && !app_ai_result_open(st) && !ChatState.is_adopted(st.chat) {
+        st.chat.ctx = ContextAttachment.empty()
     }
 }
 
 /// Run a global user shortcut bound to `ext:<pack>/<cmd>`, unless Settings › Extensions switched it off.
 priv fn app_run_ext_hotkey(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.live.plugin.pending_launch = .None
     if !OverrideStore.ext_allows(st.overrides, key) { return () }
     if ExtRegistry.find_uri(st.catalog.exts, key) is .Some(cmd) {
         // A speed-test shortcut must not submit another extension's staged argument.
+        if !st.overrides.opencode_enabled && ext_cmd_is_opencode(cmd) {
+            app_ai_notify(mut st, host, OC_DISABLED_TOAST, 2500, now_ns)
+            return ()
+        }
         if speedtest_is_bundled(st.catalog.exts, cmd) {
-            app_run_speedtest(mut st, mut vs, host, now_ns)
+            app_run_speedtest_with_query(mut st, mut vs, host, "", now_ns)
+            return ()
+        }
+        let needs_arg = cmd.has_arg && !cmd.arg_optional
+        if !st.visible && st.is_live() && !needs_arg && ext_wasm_wants_selection(st.catalog.exts, cmd) {
+            st.input.context_sel = ""
+            let seq = host_ai_capture_selection(host)
+            if seq > 0 {
+                st.live.ai.awaiting = .None
+                st.live.translator.pending_open_seq = 0
+                st.live.translator.pending_open_direct = false
+                let capture_seq = if st.platform.is_macos() || st.platform.is_linux() { seq } else { 0 }
+                st.live.plugin.pending_launch = .Some(PendingPluginLaunch { capture_seq, uri: key.clone(), direct: true })
+                return ()
+            }
+            app_finish_wasm_hotkey_launch(mut st, mut vs, host, cmd, "", true, now_ns)
             return ()
         }
         let opens_plugin_view = match cmd.exec {
             ExtExec.Wasm { no_view, inline, .. } => !no_view && !inline
             _ => false
         }
-        if !st.visible && ((cmd.has_arg && !cmd.arg_optional) || opens_plugin_view) {
+        if !st.visible && (needs_arg || opens_plugin_view) {
             app_summon(mut st, mut vs, host, now_ns)
         }
-        app_run_ext_cmd(mut st, mut vs, host, cmd.id, false, now_ns)
+        app_run_ext_cmd_with_query(mut st, mut vs, host, cmd.id, false, "", now_ns)
     }
 }
 

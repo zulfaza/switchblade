@@ -312,6 +312,7 @@ priv fn audio_device_commands(a: AudioState) -> Vec<SystemCmd> {
         let want_input = pass == 1
         for i: u64 in 0..a.devices.len() {
             if (a.devices[i].direction is AudioDirection.Input) != want_input { continue }
+            if AudioState.is_ignored(a, a.devices[i]) { continue }
             let d = a.devices[i].clone()
             let target = audio_device_target_at(a.devices, i)
             let label = audio_device_display_label(a.devices, i)
@@ -420,13 +421,16 @@ priv fn audio_pinned_key(devs: Vec<AudioDevice>, idx: u64, pins: Vec<str>) -> Op
     .None
 }
 
-/// Next device index for `dir` in CoreAudio order. Cycles only through currently connected pinned
-/// favorites when at least one is pinned for `dir`; otherwise cycles every connected device.
-priv fn audio_next_device_index(devs: Vec<AudioDevice>, dir: AudioDirection, pins: Vec<str>) -> Option<u64> {
+/// Next non-ignored device index for `dir` in CoreAudio order. Cycles only through currently
+/// connected non-ignored pinned favorites when at least one is pinned for `dir`; otherwise cycles
+/// every connected non-ignored device. When the active device is ignored, moves to the first
+/// non-ignored device in the pool.
+priv fn audio_next_device_index(devs: Vec<AudioDevice>, dir: AudioDirection, pins: Vec<str>, ignored: AudioIgnoredStore) -> Option<u64> {
     let all: Vec<u64> = []
     let favs: Vec<u64> = []
     for i: u64 in 0..devs.len() {
         if devs[i].direction != dir { continue }
+        if AudioIgnoredStore.contains(ignored, devs[i].uid_hash) { continue }
         all.push(i)
         if audio_pinned_key(devs, i, pins) is .Some { favs.push(i) }
     }
@@ -443,10 +447,37 @@ priv fn audio_next_device_index(devs: Vec<AudioDevice>, dir: AudioDirection, pin
     }
 }
 
-/// Opposite-direction counterpart for a dual-direction device (same unique `uid_hash`, else matching
-/// `(transport, name_lower)` when unambiguous). Split-UID devices (such as Bluetooth headsets on
-/// macOS, which expose distinct output and input UIDs) fall back to `(transport, name_lower)` only
-/// when exactly one device matches in each direction and the peer has no exact UID partner.
+/// Extract the trailing balanced parenthetical adapter name from a Windows-style endpoint name
+/// such as `"speakers (xyz headset)"` or `"speakers (realtek(r) audio)"`.
+priv fn audio_adapter_name(name_lower: str) -> Option<str> {
+    let n = name_lower.len()
+    if n < 4 || name_lower.byte(n - 1) != ')' { return .None }
+    let depth: u64 = 0
+    let i = n
+    while i > 0 {
+        i = i - 1
+        let b = name_lower.byte(i)
+        if b == ')' {
+            depth = depth + 1
+        } else if b == '(' {
+            depth = depth - 1
+            if depth == 0 {
+                if i < 2 || name_lower.byte(i - 1) != ' ' { return .None }
+                if std.text.trim(name_lower[0..(i - 1)]).len() == 0 { return .None }
+                let inner = std.text.trim(name_lower[(i + 1)..(n - 1)])
+                if inner.len() == 0 { return .None }
+                return .Some(inner.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Opposite-direction counterpart for a dual-direction device (same unique `uid_hash`, else unique
+/// 1-to-1 `group_hash`, else matching `(transport, name_lower)` when unambiguous, else a unique
+/// 1-to-1 trailing `(adapter)` suffix for hosts without UID/container hashes). Split-UID devices
+/// (such as Bluetooth headsets on macOS) fall back to `(transport, name_lower)` only when exactly
+/// one device matches in each direction and the peer has no exact UID partner.
 priv fn audio_paired_device_index(devs: Vec<AudioDevice>, idx: u64) -> Option<u64> {
     if idx >= devs.len() { return .None }
     let d = devs[idx]
@@ -460,10 +491,23 @@ priv fn audio_paired_device_index(devs: Vec<AudioDevice>, idx: u64) -> Option<u6
         if matches.len() == 1 { return .Some(matches[0]) }
         if matches.len() > 1 { return .None }
     }
+    if audio_is_uid_hash(d.group_hash) {
+        let same_group: u64 = 0
+        for j: u64 in 0..devs.len() {
+            if devs[j].group_hash != d.group_hash { continue }
+            if devs[j].direction == want_dir {
+                matches.push(j)
+            } else if devs[j].direction == d.direction {
+                same_group = same_group + 1
+            }
+        }
+        return if same_group == 1 && matches.len() == 1 { .Some(matches[0]) } else { .None }
+    }
     let same_total: u64 = 0
     let same_pos: u64 = 0
     for j: u64 in 0..devs.len() {
         let o = devs[j]
+        if audio_is_uid_hash(o.group_hash) { continue }
         if o.transport != d.transport || o.name_lower != d.name_lower { continue }
         if o.direction == want_dir {
             matches.push(j)
@@ -482,7 +526,26 @@ priv fn audio_paired_device_index(devs: Vec<AudioDevice>, idx: u64) -> Option<u6
         }
         return .Some(matches[0])
     }
-    if same_total > 0 && same_total == matches.len() { .Some(matches[same_pos]) } else { .None }
+    if same_total > 0 && same_total == matches.len() { return .Some(matches[same_pos]) }
+    if matches.len() > 0 { return .None }
+    let adapter = audio_adapter_name(d.name_lower) ?? return .None
+    let ad_same: u64 = 0
+    let ad_peers: u64 = 0
+    let ad_peer = Option<u64>.None
+    for j: u64 in 0..devs.len() {
+        let o = devs[j]
+        if o.transport != d.transport { continue }
+        if audio_is_uid_hash(o.uid_hash) || audio_is_uid_hash(o.group_hash) { continue }
+        let .Some(oa) = audio_adapter_name(o.name_lower) else { continue }
+        if oa != adapter { continue }
+        if o.direction == want_dir {
+            ad_peer = .Some(j)
+            ad_peers = ad_peers + 1
+        } else if o.direction == d.direction {
+            ad_same = ad_same + 1
+        }
+    }
+    if ad_same == 1 && ad_peers == 1 { ad_peer } else { .None }
 }
 
 /// Status toast for a combined output + input device switch.

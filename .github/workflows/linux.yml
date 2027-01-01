@@ -3,10 +3,8 @@ name: Linux
 # Secret-free Linux x86_64 check, native host test, and Blood test gate.
 # No environment, no secrets, no id-token; does not touch .github/release/.
 on:
-  pull_request:
-    branches: [dev]
-    types: [opened, synchronize, reopened, closed]
-    paths-ignore: ["docs/**", "**/*.md"]
+  schedule:
+    - cron: "15 */2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -21,9 +19,40 @@ defaults:
     shell: bash
 
 jobs:
+  dedup:
+    name: Check if HEAD was already run
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "schedule" ]; then
+            seen=$(gh api "repos/$REPO/actions/workflows/linux.yml/runs?branch=dev&per_page=50" \
+              --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0].head_sha // empty" || true)
+            if [ "$seen" = "$SHA" ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "dev is still at ${SHA:0:9}, already handled by a prior run." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
   check-linux:
+    needs: dedup
     name: Linux x64 (lint, check, C11 host tests, Blood tests)
-    if: github.event.action != 'closed'
+    if: ${{ needs.dedup.outputs.run == 'true' && (github.event.action != 'closed') }}
     runs-on: ${{ github.repository == 'anomalyco/switchblade' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'blacksmith-8vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:

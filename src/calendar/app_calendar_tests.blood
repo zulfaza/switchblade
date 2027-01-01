@@ -619,3 +619,71 @@ test "Root event row and staged copy text match Create Event DST end time" {
         }
     }
 }
+
+test "Windows passive unavailable from closed Outlook does not block Join or Create Event (#1866)" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now_s = now_epoch_s()
+
+            // Launch/summon background refresh (allow_launch: false) gets unavailable while Outlook is closed.
+            let join_ok = test_launcher(ViewMode.Root, false)
+            join_ok.platform = Platform.Windows
+            app_refresh_widget_data(mut join_ok, host, now_s, true)
+            assert join_ok.live.schedule.pending_passive
+            app_apply_schedule_ready(mut join_ok, mut vs, host, "STATUS\tunavailable\n", now_s, 1000)
+            assert join_ok.live.schedule.status is ScheduleStatus.Unavailable
+            assert join_ok.live.schedule.passive_unavailable
+            assert !join_ok.live.schedule.is_confirmed_unavailable(Platform.Windows)
+
+            // Join Next Meeting retries with allow_launch: true instead of refusing immediately.
+            app_join_next_meeting(mut join_ok, mut vs, host, 2000)
+            assert join_ok.live.pending_join_next
+            assert !join_ok.live.schedule.pending_passive
+            assert !join_ok.live.schedule.passive_unavailable
+            assert join_ok.overlay.toast == "Checking Calendar…"
+            app_apply_schedule_ready(mut join_ok, mut vs, host, "STATUS\tok\n", now_s + 1, 3000)
+            assert !join_ok.live.pending_join_next
+            assert join_ok.overlay.toast == "No upcoming meetings with a link"
+
+            // When Outlook truly is missing, the allow_launch: true reply confirms unavailable without looping.
+            let join_missing = test_launcher(ViewMode.Root, false)
+            join_missing.platform = Platform.Windows
+            app_refresh_widget_data(mut join_missing, host, now_s, true)
+            app_apply_schedule_ready(mut join_missing, mut vs, host, "STATUS\tunavailable\n", now_s, 1000)
+            app_join_next_meeting(mut join_missing, mut vs, host, 2000)
+            assert join_missing.live.pending_join_next
+            app_apply_schedule_ready(mut join_missing, mut vs, host, "STATUS\tunavailable\n", now_s + 1, 3000)
+            assert !join_missing.live.pending_join_next
+            assert join_missing.live.schedule.is_confirmed_unavailable(Platform.Windows)
+            assert join_missing.overlay.toast == sched_unavailable_toast(Platform.Windows)
+
+            // A later passive background read does not downgrade a confirmed unavailable state.
+            app_refresh_widget_data(mut join_missing, host, now_s + 3600, true)
+            assert !join_missing.live.schedule.pending_passive
+            app_apply_schedule_ready(mut join_missing, mut vs, host, "STATUS\tunavailable\n", now_s + 3600, 4000)
+            assert join_missing.live.schedule.is_confirmed_unavailable(Platform.Windows)
+
+            // Create Event stages and attempts submission after a passive unavailable; code 5 confirms missing.
+            let create_st = test_launcher(ViewMode.Root, false)
+            create_st.platform = Platform.Windows
+            app_refresh_widget_data(mut create_st, host, now_s, true)
+            app_apply_schedule_ready(mut create_st, mut vs, host, "STATUS\tunavailable\n", now_s, 1000)
+            app_stage_create_event(mut create_st, mut vs, host, 2000)
+            assert root_has_staged_create_event(create_st)
+            assert create_st.overlay.toast == ""
+            app_set_query_plain(mut create_st, "lunch tomorrow 1pm")
+            app_rebuild_calendar_preview(mut create_st, now_s)
+            app_submit_create_event(mut create_st, mut vs, host, 3000)
+            assert create_st.overlay.toast != sched_unavailable_toast(Platform.Windows)
+            app_on_schedule_create_done(mut create_st, mut vs, host, 5, 4000)
+            assert create_st.overlay.toast == sched_unavailable_toast(Platform.Windows)
+            assert create_st.live.schedule.is_confirmed_unavailable(Platform.Windows)
+            app_clear_staged_root_args(mut create_st)
+            app_stage_create_event(mut create_st, mut vs, host, 5000)
+            assert !root_has_staged_create_event(create_st)
+            assert create_st.overlay.toast == sched_unavailable_toast(Platform.Windows)
+        }
+    }
+}

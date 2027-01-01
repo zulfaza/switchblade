@@ -88,10 +88,11 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
                 }
             }
             DisplayRowKind.Timer => {
-                let now_s = now_epoch_s()
+                let now_ms = now_epoch_ms()
+                let now_s = dt_floor_div(now_ms, 1000)
                 if timer_parse_entry_query_local(st.query, now_s, st.rt.tz_offset_s) is .Some(entry) {
                     let is_sw = entry.kind == TimerKind.Stopwatch
-                    app_start_timer_entry(mut st, host, entry, now_s, now_ns)
+                    app_start_timer_entry_ms(mut st, host, entry, now_ms, now_ns)
                     host_haptic(host, HapticKind.Alignment)
                     if is_sw {
                         app_enter_mode(mut st, mut vs, host, ViewMode.Timers)
@@ -232,7 +233,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
         RowActionKind.OpenInTerminal => if rkind is DisplayRowKind.RecentProject {
             app_open_project_in_terminal(mut st, host, row_idx, now_ns)
         } else if rkind is DisplayRowKind.Entry && st.rows[row_idx].entry_id.raw.to_u64() < st.idx.entries.len() {
-            let path = SearchIndex.entry(st.idx, st.rows[row_idx].entry_id).path.clone()
+            let path = idx_path(st.idx, st.rows[row_idx].entry_id.raw.to_u64())
             if open_in_terminal(path) {
                 app_hide(mut st, host)
             } else {
@@ -250,9 +251,13 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
                 app_hide(mut st, host)
             } else if rkind is DisplayRowKind.Bookmark {
                 if rurl.len() > 0 && bookmark_url_allowed(rurl) {
-                    let ruri = st.rows[row_idx].uri_key.clone()
-                    app_record_and_hide(mut st, host, ruri, false)
-                    if live_io && !open_url_opened(rurl) { app_refuse(mut st, "Couldn't open the page", now_ns) }
+                    if live_io && !open_url_opened(rurl) {
+                        host_log(mut st.logs, "switchblade: failed to open bookmark URL")
+                        app_refuse(mut st, "Couldn't open the page", now_ns)
+                    } else {
+                        let ruri = st.rows[row_idx].uri_key.clone()
+                        app_record_and_hide(mut st, host, ruri, false)
+                    }
                 }
             } else if rkind is DisplayRowKind.Pane {
                 let ruri = st.rows[row_idx].uri_key.clone()
@@ -306,7 +311,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
         RowActionKind.PasteFile => if rkind is DisplayRowKind.Entry {
             let rtitle = st.rows[row_idx].title.clone()
             let path = root_entry_path(st.idx, st.rows[row_idx])
-            if !app_paste_back_files(mut st, host, [path.clone()], rtitle, now_ns) {
+            if !app_paste_back_files(mut st, host, [path.clone()], rtitle, true, now_ns) {
                 host_log(mut st.logs, "switchblade: failed to paste file $rtitle ($path)")
                 app_refuse(mut st, "Couldn't paste $rtitle", now_ns)
             }
@@ -457,18 +462,16 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
                 RowActionKind.ToggleFavorite => if ruri.len() > 0 {
                     let snap = capture_root_flip(root_viewport(st), st.rows, st.scroll_y, vs.row_flip, now_ns)
                     let now_pin = OverrideStore.toggle_pin(mut st.overrides, ruri)
-                    save_override_store(st.home, st.overrides)
                     host_haptic(host, HapticKind.Alignment)
                     app_rebuild_rows(mut st, host)
                     root_pin_reflow(mut st, mut vs, ruri, snap, now_ns)
-                    app_set_toast(mut st, if now_pin { "Pinned $rtitle" } else { "Unpinned $rtitle" }, now_ns)
+                    app_save_overrides_toast(mut st, if now_pin { "Pinned $rtitle" } else { "Unpinned $rtitle" }, now_ns)
                 }
                 RowActionKind.HideItem => if ruri == WHATS_NEW_NOTICE_URI_KEY {
                     app_whats_new_dismiss(mut st, host)
-                } else if ruri.len() > 0 && OverrideStore.hide(mut st.overrides, ruri) {
-                    save_override_store(st.home, st.overrides)
+                } else if row_can_hide(st.rows[row_idx]) && OverrideStore.hide(mut st.overrides, ruri) {
                     app_refresh_results(mut st, mut vs, host)
-                    app_set_toast(mut st, "Hidden $rtitle", now_ns)
+                    app_save_overrides_toast(mut st, "Hidden $rtitle", now_ns)
                 }
                 _ => ()
             }
@@ -502,7 +505,9 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
         RowActionKind.SetAlias => app_open_alias_editor_for_row(mut st, row_idx)
         RowActionKind.OpenWidgets => app_enter_mode(mut st, mut vs, host, ViewMode.Widgets)
         RowActionKind.OcQuickSteer | RowActionKind.OcOpenInOpenCode | RowActionKind.OcApprovePermission | RowActionKind.OcDenyPermission | RowActionKind.OcInterruptSession | RowActionKind.OcCopySessionId => {
-            if rkind is DisplayRowKind.OpenCodeSession {
+            if !st.overrides.opencode_enabled {
+                app_set_toast(mut st, OC_DISABLED_TOAST, now_ns)
+            } else if rkind is DisplayRowKind.OpenCodeSession {
                 let sid = st.rows[row_idx].copy_text.clone()
                 if action is RowActionKind.OcQuickSteer {
                     let rtitle = st.rows[row_idx].title.clone()
@@ -629,7 +634,7 @@ priv fn app_prepare_root_sources(
         || parse_kill_query(query) is .Some {
         app_ensure_processes(mut st, host, now_ns, ProcFetch.Cached)
     }
-    if oc_parse_root_trigger(query) is .Some {
+    if st.overrides.opencode_enabled && oc_parse_root_trigger(query) is .Some {
         app_oc_refresh_sessions(mut st, host, now_ns)
     }
 }
@@ -649,16 +654,17 @@ priv fn app_build_root_query_ctx(
     if scope is SearchScope.Files {
         return RootQueryContext { now_s, tz_offset_s, platform, limit }
     }
+    let has_calc_history = st.calc_history.items.len() > 0
     let q_trim = std.text.trim(query)
     if q_trim.len() == 0 {
         let selection = app_script_selection(st)
-        return RootQueryContext { now_s, tz_offset_s, platform, limit, context_sel: selection }
+        return RootQueryContext { now_s, tz_offset_s, platform, limit, has_calc_history, context_sel: selection }
     }
     let port_only = parse_port_query(query) is .Some
     let colon_port = port_only || (parse_any_colon_port(query) is .Some)
     let emoji_sc = !port_only && is_emoji_shortcode_query(query)
     if colon_port || emoji_sc {
-        return RootQueryContext { now_s, tz_offset_s, platform, limit }
+        return RootQueryContext { now_s, tz_offset_s, platform, limit, has_calc_history }
     }
     let (dict_entry, dict_loading) = match dict_parse_root_trigger(query) {
         .None => (DictEntry {}, false)
@@ -712,6 +718,7 @@ priv fn app_build_root_query_ctx(
         dt_memo: memo,
         numbers: st.overrides.number_format.style(st.rt.number_region),
         crypto_in_flight: st.live.rates.crypto_in_flight,
+        has_calc_history,
         context_sel: app_script_selection(st),
         direct_path: if platform.is_windows() && st.overrides.files_in_search { win_resolve_direct_path_for_ctx(q_trim, st_user_home(st), st.redacts_private(), st.rt.win_env) } else { Option<DirectPathHit>.None },
     }

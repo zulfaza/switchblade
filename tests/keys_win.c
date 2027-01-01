@@ -139,6 +139,8 @@ int main(void) {
     reset_sent();
     assert(!press(VK_CAPITAL, WM_KEYDOWN, LLKHF_INJECTED) && held == 0 && sent_n == 0);
     assert(!press_ex(VK_CAPITAL, WM_KEYDOWN, 0, SB_HK_INJECT_TAG) && held == 0 && sent_n == 0);
+    assert(!press_ex(UI_WIN_MASK_VK, WM_SYSKEYDOWN, LLKHF_ALTDOWN, SB_HK_INJECT_TAG) && held == 0 && sent_n == 0);
+    assert(!press_ex(UI_WIN_MASK_VK, WM_SYSKEYUP, LLKHF_ALTDOWN | LLKHF_INJECTED, SB_HK_INJECT_TAG) && held == 0 && sent_n == 0);
 
     // 2. Quick tap defers modifier injection: zero Ctrl+Alt+Win(+Shift) emitted (no Office key).
     for (uint32_t shift = 0; shift <= 1; shift++) {
@@ -414,12 +416,109 @@ int main(void) {
     assert(switchblade_mac_set_hotkey_recorder(1u, 0u) == 1u);
     assert(!g_hk_recorder_on && g_hk_recorder_hwnd == NULL && rec_active_last == 0u);
 
-    // 12. Shutdown clears enabled flags cleanly when no hook thread is running.
+    // 12. User-confirmed hotkey overrides (#1619): Win+V, Win+N, Alt mask, Ctrl no-mask, repeat,
+    // key-up swallow, injected ignore, recorder skip, desktop-switch reset, and unbind.
+    g_hk_host = 1u;
+    sb_win_override_map_clear(&g_hk_overrides);
+    sb_win_override_reset(&h_override);
+    assert(blood_win_set_override_hotkey(0u, 100u, 'V', SB_WIN_MOD_CTRL) == 0u);
+    assert(blood_win_set_override_hotkey(1u, 100u, 'L', SB_WIN_MOD_CTRL) == 0u);
+    assert(blood_win_set_override_hotkey(1u, 100u, VK_TAB, SB_WIN_MOD_ALT) == 0u);
+    assert(blood_win_set_override_hotkey(1u, 999u, 0u, 0u) == 0u);
+    fake_panel_hwnd = NULL;
+    assert(blood_win_set_override_hotkey(1u, 100u, 'V', SB_WIN_MOD_CTRL) == 0u);
+    fake_panel_hwnd = (HWND)(uintptr_t)0x1234u;
+
+    assert(sb_win_override_map_bind(&g_hk_overrides, 100u, 'V', SB_WIN_MOD_CTRL));
+    assert(sb_win_override_map_bind(&g_hk_overrides, 101u, 'K', SB_WIN_MOD_CMD | SB_WIN_MOD_SHIFT));
+    reset_sent();
+    post_n = 0;
+    fake_down[VK_LWIN] = true;
+    // Injected Win+V and tagged Win+V are ignored.
+    assert(!press_ex('V', WM_KEYDOWN, LLKHF_INJECTED, 0) && post_n == 0 && sent_n == 0);
+    assert(!press_ex('V', WM_KEYDOWN, 0, SB_HK_INJECT_TAG) && post_n == 0 && sent_n == 0);
+    // Physical Win+V swallows, sends 0xE8 mask down+up, and posts SWITCHBLADE_EV_HOTKEY(100).
+    assert(press('V', WM_KEYDOWN, 0));
+    assert(post_n == 1 && last_kind == SWITCHBLADE_EV_HOTKEY && last == 100);
+    assert(count_sent(UI_WIN_MASK_VK, false) == 1 && count_sent(UI_WIN_MASK_VK, true) == 1 && held == 0);
+    assert(sent[0].extra == SB_HK_INJECT_TAG && sent[1].extra == SB_HK_INJECT_TAG);
+    // Repeat is swallowed without re-firing or re-masking.
+    assert(press('V', WM_KEYDOWN, 0) && post_n == 1 && sent_n == 2);
+    // Win lifts first; matching V key-up is still swallowed.
+    fake_down[VK_LWIN] = false;
+    assert(press('V', WM_KEYUP, 0) && post_n == 1 && !sb_win_override_has_pending(&h_override));
+
+    // Ctrl+Shift+K swallows and fires without injecting a mask key.
+    reset_sent();
+    fake_down[VK_LCONTROL] = true;
+    fake_down[VK_LSHIFT] = true;
+    assert(press('K', WM_KEYDOWN, 0) && post_n == 2 && last == 101 && sent_n == 0);
+    assert(hk_handle_msg(SB_HK_MSG_RESET_OVERRIDE) && !sb_win_override_has_pending(&h_override));
+    assert(!press('K', WM_KEYUP, 0));
+    // Recorder active skips overrides.
+    g_hk_recorder_on = true;
+    g_hk_recorder_hwnd = fake_panel_hwnd;
+    fake_fg_hwnd = fake_panel_hwnd;
+    assert(!press('K', WM_KEYDOWN, 0) && post_n == 2);
+    g_hk_recorder_on = false;
+    g_hk_recorder_hwnd = NULL;
+    fake_down[VK_LCONTROL] = false;
+    fake_down[VK_LSHIFT] = false;
+    // Unbind of the last slot removes it cleanly without installing a hook.
+    assert(sb_win_override_map_unbind(&g_hk_overrides, 101u));
+    assert(blood_win_set_override_hotkey(1u, 100u, 0u, 0u) == 1u);
+    assert(g_hk_overrides.count == 0u);
+    assert(sb_win_override_map_bind(&g_hk_overrides, 101u, 'K', SB_WIN_MOD_CMD | SB_WIN_MOD_SHIFT));
+
+    // 13. Shutdown clears enabled flags cleanly when no hook thread is running.
     g_hk_recorder_on = true;
     g_hk_recorder_hwnd = fake_panel_hwnd;
     switchblade_win_keys_shutdown();
     assert(!g_hk_hyper_on && !g_hk_cmd_tab_on && !g_hk_copilot_on && !g_hk_recorder_on
-           && g_hk_recorder_hwnd == NULL && sb_double_tap_map_mask(&g_hk_double_tap_map) == 0u);
+           && g_hk_recorder_hwnd == NULL && sb_double_tap_map_mask(&g_hk_double_tap_map) == 0u
+           && g_hk_overrides.count == 0u);
+
+    // 14. Right Shift (key 3) works as Hyperkey while Left Shift stays a normal Shift key.
+    assert(switchblade_mac_hyperkey_set(1u, 3u << SB_HK_KEY_OFFSET, NULL, 0u, NULL, 0u, NULL, 0u) == 0u);
+    assert(g_hk_hyper_key == 3u && hk_hyper_vk(g_hk_hyper_key) == VK_RSHIFT && !g_hk_hyper_on);
+    g_hk_hyper_on = true;
+    g_hk_hyper_quick = SB_HK_QUICK_ESCAPE;
+    g_hk_hyper_shift = 0u;
+    reset_sent();
+    assert(!press(VK_LSHIFT, WM_KEYDOWN, 0) && held == 0 && sent_n == 0);
+    assert(!press(VK_LSHIFT, WM_KEYUP, 0) && held == 0 && sent_n == 0);
+    // Orphan Right Shift key-up (held before enabling) passes through so Shift cannot stick.
+    assert(!press(VK_RSHIFT, WM_KEYUP, 0) && held == 0 && sent_n == 0);
+    // Quick tap swallows Right Shift and sends Escape without injecting Hyper modifiers.
+    assert(press(VK_RSHIFT, WM_KEYDOWN, 0) && held == 0 && sent_n == 0);
+    assert(press(VK_RSHIFT, WM_KEYUP, 0) && held == 0);
+    assert_no_hyper_mods();
+    assert(count_sent(VK_ESCAPE, false) == 1 && count_sent(VK_ESCAPE, true) == 1);
+    // Chord with shift = 0 injects Ctrl+Alt+Win only (no Shift).
+    reset_sent();
+    assert(press(VK_RSHIFT, WM_KEYDOWN, 0) && held == 0);
+    assert(!press('T', WM_KEYDOWN, 0) && held == 3);
+    assert(count_sent(VK_LSHIFT, false) == 0);
+    assert(press(VK_RSHIFT, WM_KEYUP, 0) && held == 0);
+    assert(count_sent(VK_LSHIFT, true) == 0);
+    // Chord with shift = 1 injects and releases VK_LSHIFT alongside Ctrl+Alt+Win.
+    g_hk_hyper_shift = 1u;
+    reset_sent();
+    assert(press(VK_RSHIFT, WM_KEYDOWN, 0) && held == 0);
+    assert(!press('T', WM_KEYDOWN, 0) && held == 4);
+    assert(press(VK_RSHIFT, WM_KEYUP, 0) && held == 0);
+    assert(count_sent(VK_LSHIFT, false) == 1 && count_sent(VK_LSHIFT, true) == 1);
+    // Physically held Left Shift is neither duplicated nor released when Right Shift lifts.
+    fake_down[VK_LSHIFT] = true;
+    reset_sent();
+    assert(press(VK_RSHIFT, WM_KEYDOWN, 0) && held == 0);
+    assert(!press('T', WM_KEYDOWN, 0) && held == 3);
+    assert(press(VK_RSHIFT, WM_KEYUP, 0) && held == 0);
+    assert(count_sent(VK_LSHIFT, false) == 0 && count_sent(VK_LSHIFT, true) == 0);
+    fake_down[VK_LSHIFT] = false;
+    assert_all_tagged();
+    g_hk_hyper_on = false;
+    g_hk_hyper_key = 0u;
 
     puts("PASS: Hyperkey deferred tap, chords, extended keys, mask key, Alt+Tab, Copilot key, double-tap, recorder, desktop-switch reset, and shutdown");
 }

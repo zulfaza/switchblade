@@ -5,7 +5,7 @@ namespace switchblade
 priv fn chat_t_spans_ok(st: ChatState) -> bool {
     let ok: bool = true
     for line in st.lines {
-        let want_h: f32 = if line.is_fence_header { CHAT_FENCE_HDR_H } else if line.in_fence { CHAT_CODE_LINE_H } else { CHAT_LINE_H }
+        let want_h: f32 = if line.is_fence_header { CHAT_FENCE_HDR_H } else if line.in_fence { CHAT_CODE_LINE_H } else if line.is_rule { CHAT_RULE_H } else if line.heading_level > 0 { chat_heading_line_h(line.heading_level) } else if line.quote_depth > 0 && line.spans.len() == 0 { CHAT_PARA_GAP } else { CHAT_LINE_H }
         if !(line.h_pt == want_h) { ok = false }
         for sp in line.spans {
             if sp.text.len() == 0 || sp.text.len() > 80 { ok = false }
@@ -680,16 +680,6 @@ test "single-star emphasis draws in true italic while math stars and bold pairs 
     assert stray == 0
 }
 
-test "tool summary collapses calls into counted human labels in first-seen order" {
-    let none: Vec<str> = []
-    assert chat_format_tool_summary(none) == ""
-    assert chat_format_tool_summary(["bash", "websearch", "web_search", "shell", "execute"]) == "3 Execute, 2 Web Search"
-    assert chat_format_tool_summary(["read", "grep", "glob", "edit", "write", "read"]) == "2 Read, 1 Search, 1 Find, 1 Edit, 1 Write"
-    assert chat_format_tool_summary(["github_create-issue", "todowrite", "Needs approval", "Needs approval · bash"]) == "1 Github Create Issue, 1 Todowrite, 1 Execute"
-    assert chat_tool_label("  WebSearch ") == "Web Search" && chat_tool_label("") == ""
-    assert ChatState.tool_summary(ChatState.demo()) == "1 Execute, 2 Web Search"
-}
-
 test "approved shell commands are counted once each in the status line (#995)" {
     let st = ChatState.new(3)
     let _ = ChatState.begin_turn(mut st, "Run the tests", 1_000)
@@ -697,20 +687,20 @@ test "approved shell commands are counted once each in the status line (#995)" {
     let dec = OcSseDecoder {}
     oc_sse_begin_turn(mut dec, sid, false)
     for (ev, extra, want) in [
-        ("session.tool.input.started", "\"id\":\"c1\",\"name\":\"bash\"", "1 Execute"),
-        ("session.tool.called", "\"id\":\"c1\",\"name\":\"bash\"", "1 Execute"),
-        ("permission.asked", "\"id\":\"per_9\",\"action\":\"bash\"", "1 Execute"),
-        ("permission.replied", "\"reply\":\"once\"", "1 Execute"),
-        ("session.tool.success", "\"id\":\"c1\"", "1 Execute"),
-        ("session.tool.input.started", "\"id\":\"c2\",\"name\":\"bash\"", "2 Execute"),
-        ("session.tool.called", "\"id\":\"c2\",\"name\":\"bash\"", "2 Execute"),
-        ("permission.asked", "\"id\":\"per_10\",\"action\":\"bash\"", "2 Execute"),
-        ("permission.replied", "\"reply\":\"once\"", "2 Execute"),
-        ("session.tool.success", "\"id\":\"c2\"", "2 Execute"),
+        ("session.tool.input.started", "\"id\":\"c1\",\"name\":\"bash\"", "1 command"),
+        ("session.tool.called", "\"id\":\"c1\",\"name\":\"bash\"", "1 command"),
+        ("permission.asked", "\"id\":\"per_9\",\"action\":\"bash\"", "1 command"),
+        ("permission.replied", "\"reply\":\"once\"", "1 command"),
+        ("session.tool.success", "\"id\":\"c1\"", "1 command"),
+        ("session.tool.input.started", "\"id\":\"c2\",\"name\":\"bash\"", "2 commands"),
+        ("session.tool.called", "\"id\":\"c2\",\"name\":\"bash\"", "2 commands"),
+        ("permission.asked", "\"id\":\"per_10\",\"action\":\"bash\"", "2 commands"),
+        ("permission.replied", "\"reply\":\"once\"", "2 commands"),
+        ("session.tool.success", "\"id\":\"c2\"", "2 commands"),
     ] {
         let evs = oc_decode_sse_json(mut dec, "{\"type\":\"$ev\",\"data\":{\"sessionID\":\"$sid\",$extra}}")
         let _ = ChatState.apply_batch(mut st, evs, 2_000)
-        assert ChatState.tool_summary(st) == want
+        assert chat_t_tally(st) == want
     }
 }
 
@@ -725,7 +715,8 @@ test "the chat view shows one calm status line and keeps every glyph on the spin
     }
     assert vt_find_run(vs, "Thinking") is .None && vt_find_run(vs, "Streaming") is .None
     assert vt_find_run(vs, "bash") is .None
-    assert vt_find_run(vs, "1 Execute") is .Some(run) && vt_rect(run.rect).x == SPINE_X + 20.0
+    assert vt_find_run(vs, "Running") is .Some(run) && vt_rect(run.rect).x == SPINE_X
+    assert vt_find_run(vs, "command") is .Some
     assert vt_find_run(vs, "And under ARC?") is .Some(p) && vt_rect(p.rect).x == SPINE_X
     assert vs.footer_hits.any(|h: FooterHit| -> bool { h.label == "Stop" && h.rect.x < SPINE_X })
 }
@@ -737,7 +728,7 @@ test "a sent follow-up scrolls its prompt to the viewport top without yanking a 
     assert st.anchor_y == 0.0
     let _s: str = ChatState.begin_turn(mut st, "And under ARC?", 5_000_000_000)
     assert st.anchor_y == st.cards[1].top_y - CHAT_ANCHOR_LEAD && st.anchor_y > 0.0
-    assert st.anchor_y + vh > st.total_h + ChatState.status_h(st)
+    assert st.anchor_y + vh > st.total_h
     assert ChatState.max_scroll(st, vh) == st.anchor_y
     ChatState.follow(mut st, vh)
     assert st.scroll_y == st.anchor_y && st.auto_scroll
@@ -750,8 +741,8 @@ test "a sent follow-up scrolls its prompt to the viewport top without yanking a 
     ChatState.follow(mut st, vh)
     assert st.scroll_y == held
     ChatState.jump_to_latest(mut st, vh)
-    assert st.total_h + ChatState.status_h(st) > st.anchor_y + vh
-    assert st.scroll_y == st.total_h + ChatState.status_h(st) - vh && st.auto_scroll
+    assert st.total_h > st.anchor_y + vh
+    assert st.scroll_y == st.total_h - vh && st.auto_scroll
     assert ChatState.new(2).anchor_y == 0.0
 }
 

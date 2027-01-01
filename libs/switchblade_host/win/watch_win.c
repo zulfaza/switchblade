@@ -871,7 +871,14 @@ static void ww_roots_init(WinWatch *w) {
                 profile_base_added = ww_add_userprofile_base(w, wr, file_root);
             }
         } else {
-            (void)ww_root_add(w, wr, file_root, WW_KIND_FILES, true);
+            const char *prof_u8 = profile_idx >= 0
+                ? (w->has_custom_roots ? w->custom_roots[profile_idx] : w->home)
+                : NULL;
+            char child_u8[WW_PATH_CAP];
+            const char *u8 = (up && prof_u8 &&
+                              ww_format_profile_child_u8(up, prof_u8, wr, child_u8, sizeof(child_u8)))
+                ? child_u8 : file_root;
+            (void)ww_root_add(w, wr, u8, WW_KIND_FILES, true);
         }
         free(wr);
     }

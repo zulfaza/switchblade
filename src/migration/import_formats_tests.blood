@@ -475,3 +475,66 @@ test "Espanso YAML skips flush block sequences under ignored fields while reject
     assert b.skips[0].contains("Malformed match field")
     assert b.skips[1].contains("Malformed match field")
 }
+
+test "macOS Text Replacements and TextExpander keep ordinary single braces (#1762)" {
+    let plist = "<plist version=\"1.0\"><array><dict><key>shortcut</key><string>;greet</string><key>phrase</key><string>Hello {name}, welcome.</string></dict><dict><key>shortcut</key><string>;ok</string><key>phrase</key><string>All set</string></dict></array></plist>"
+    let pb = import_macos_plist_decode(plist)
+    assert pb.issue.len() == 0 && pb.items.len() == 2 && pb.rejected == 0
+    assert pb.items[0].value == "Hello {name}, welcome." && pb.items[0].warning.len() == 0
+    let pp = import_plan(pb.items, true, "")
+    assert pp.ready == 2 && pp.skipped == 0
+
+    let te = "<plist version=\"1.0\"><dict><key>snippetPlists</key><array><dict><key>abbreviation</key><string>;greet</string><key>label</key><string>Greet</string><key>plainText</key><string>Hello {name}: %clipboard</string><key>snippetType</key><integer>0</integer></dict></array></dict></plist>"
+    let tb = import_textexpander_decode(te)
+    assert tb.issue.len() == 0 && tb.items.len() == 1 && tb.rejected == 0
+    assert tb.items[0].value == "Hello {name}: {clipboard}" && tb.items[0].warning.len() == 0
+    let tp = import_plan(tb.items, true, "")
+    assert tp.ready == 1 && tp.skipped == 0
+}
+
+test "Espanso YAML unescapes literal double braces and keeps other backslashes (#1921)" {
+    let yaml = "global_vars:\n  - name: name\n    type: echo\nmatches:\n  - trigger: \":sq\"\n    replace: 'Hello \\{\\{name\\}\\}'\n  - trigger: \":half\"\n    replace: 'hello \\{\\{var}}'\n  - trigger: \":dq\"\n    replace: \"Hello \\\\{\\\\{name\\\\}\\\\}\"\n  - trigger: \":plain\"\n    replace: Hello \\{\\{plain\\}\\}\n  - trigger: \":blk\"\n    replace: |-\n      \\{\\{block\\}\\} on {{date}}\n  - trigger: \":single\"\n    replace: \"Hi {name}\"\n  - trigger: \":frac\"\n    replace: '\\frac{a}{b}'\n  - trigger: \":set\"\n    replace: '\\{a\\}'\n  - trigger: \":unk\"\n    replace: \"Hi {{other}}\"\n"
+    let b = import_espanso_decode(yaml)
+    assert b.issue.len() == 0 && b.items.len() == 8 && b.rejected == 1
+    assert b.items[0].keyword == ":sq" && b.items[0].value == "Hello {{name}}"
+    assert b.items[1].keyword == ":half" && b.items[1].value == "hello {{var}}"
+    assert b.items[2].keyword == ":dq" && b.items[2].value == "Hello {{name}}"
+    assert b.items[3].keyword == ":plain" && b.items[3].value == "Hello {{plain}}"
+    assert b.items[4].keyword == ":blk" && b.items[4].value == "{{block}} on {date}"
+    assert b.items[5].keyword == ":single" && b.items[5].value == "Hi {name}"
+    assert b.items[6].keyword == ":frac" && b.items[6].value == "\\frac{a}{b}"
+    assert b.items[7].keyword == ":set" && b.items[7].value == "\\{a\\}"
+    for item in b.items { assert item.warning.len() == 0 }
+    assert b.skips.len() == 1 && b.skips[0].contains(":unk") && b.skips[0].contains("unsupported Espanso variable")
+    let plan = import_plan(b.items, true, "")
+    assert plan.ready == 8 && plan.skipped == 0
+}
+
+test "Espanso YAML skips word-boundary triggers with warnings and keeps false/unset (#1855)" {
+    let yaml = "matches:\n  - trigger: teh\n    replace: the\n    word: true # whole word only\n  - trigger: adn\n    replace: and\n    word: TRUE\n  - trigger: hte\n    replace: the\n    right_word: true\n  - trigger: \":end\"\n    replace: done\n    left_word: true\n  - triggers: [\"dont\", \"dnt\"]\n    label: Contraction\n    replace: \"don't\"\n    word: true\n  - { trigger: cant, replace: \"can't\", word: true }\n  - trigger: \":ml\"\n    replace: multiline\n    word:\n      true\n  - trigger: \":yes\"\n    replace: yaml11\n    word: yes\n  - trigger: \":off\"\n    replace: allowed\n    word: false\n  - trigger: \":sides\"\n    replace: also allowed\n    left_word: false\n    right_word: False\n  - trigger: \":null\"\n    replace: unset\n    word: null\n  - { trigger: \":flowok\", replace: ok, word: false }\n  - trigger: \":plain\"\n    replace: normal\n  - trigger: \":quoted\"\n    replace: bad\n    word: \"true\"\n  - trigger: \":bogus\"\n    replace: bad\n    word: maybe\n  - trigger: \":alias\"\n    replace: bad\n    word: *flag\n"
+    let b = import_espanso_decode(yaml)
+    assert b.issue.len() == 0
+    assert b.items.len() == 5
+    assert b.items[0].keyword == ":off" && b.items[0].value == "allowed"
+    assert b.items[1].keyword == ":sides" && b.items[1].value == "also allowed"
+    assert b.items[2].keyword == ":null" && b.items[2].value == "unset"
+    assert b.items[3].keyword == ":flowok" && b.items[3].value == "ok"
+    assert b.items[4].keyword == ":plain" && b.items[4].value == "normal"
+    for item in b.items { assert item.warning.len() == 0 }
+    assert b.rejected == 11
+    assert b.skips.len() == 11
+    assert b.skips[0].contains("teh") && b.skips[0].contains("word: true")
+    assert b.skips[1].contains("adn") && b.skips[1].contains("word: true")
+    assert b.skips[2].contains("hte") && b.skips[2].contains("right_word: true")
+    assert b.skips[3].contains(":end") && b.skips[3].contains("left_word: true")
+    assert b.skips[4].contains("Contraction") && b.skips[4].contains("word: true")
+    assert b.skips[5].contains("cant") && b.skips[5].contains("word: true")
+    assert b.skips[6].contains(":ml") && b.skips[6].contains("word: true")
+    assert b.skips[7].contains(":yes") && b.skips[7].contains("word: true")
+    assert b.skips[8].contains(":quoted") && b.skips[8].contains("Invalid word value")
+    assert b.skips[9].contains(":bogus") && b.skips[9].contains("Invalid word value")
+    assert b.skips[10].contains(":alias") && b.skips[10].contains("Invalid word value")
+    assert b.warnings.len() == 1 && b.warnings[0].contains("Skipped 8 Espanso matches")
+    let plan = import_plan(b.items, true, "")
+    assert plan.ready == 5 && plan.skipped == 0
+}

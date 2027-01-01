@@ -1,0 +1,164 @@
+/// Saved hotkeys in the override store: lookup, edits, the Hyper key and key labels.
+namespace switchblade
+
+pub fn OverrideStore.get_hotkey(o: OverrideStore, key: str) -> Option<UserHotkey> {
+    for hk in o.hotkeys {
+        if hk.key == key { break Option<UserHotkey>.Some(hk.clone()) }
+    } else {
+        Option<UserHotkey>.None
+    }
+}
+
+/// The item bound to a chord that matches (`mac_keycode`, `mods`) on `platform`, if any.
+pub fn OverrideStore.find_hotkey_key(o: OverrideStore, platform: Platform, mac_keycode: u32, mods: u32) -> Option<str> {
+    for hk in o.hotkeys {
+        if hotkey_chords_match(platform, hk.mac_keycode, hk.mods, mac_keycode, mods) {
+            break Option<str>.Some(hk.key.clone())
+        }
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Bind `key` to the chord, replacing its previous chord and taking the chord from any other item.
+pub fn OverrideStore.set_hotkey(mut o: OverrideStore, key: str, mac_keycode: u32, mods: u32, label: str) {
+    OverrideStore.set_hotkey_with_override(mut o, key, mac_keycode, mods, label, false)
+}
+
+/// Bind `key` to the chord with an explicit Windows override opt-in flag (#1619).
+pub fn OverrideStore.set_hotkey_with_override(mut o: OverrideStore, key: str, mac_keycode: u32, mods: u32, label: str, force_override: bool) {
+    o.hotkeys.retain(|hk: UserHotkey| -> bool { hk.key != key && !(hk.mac_keycode == mac_keycode && hk.mods == mods) })
+    if key.len() > 0 {
+        o.hotkeys.push(UserHotkey { key: key.clone(), mac_keycode, mods, label: normalize_hotkey_label(label), force_override })
+    }
+}
+
+/// Store Hyperkey's settings. When a live Hyper chord gains or loses ⇧, the shortcuts and the summon
+/// chord recorded with it change with it; one whose new chord is taken keeps its old chord.
+pub fn OverrideStore.set_hyperkey(mut o: OverrideStore, next: HyperkeyConfig) {
+    let prev = o.hyperkey
+    o.hyperkey = next
+    if !prev.enabled || !next.enabled || prev.shift == next.shift { return () }
+    let summon = if o.summon_hotkey is SummonHotkey.Custom { mac_keycode, mods } { Option<(u32, u32)>.Some((mac_keycode, mods)) } else { Option<(u32, u32)>.None }
+    for i: u64 in 0..o.hotkeys.len() {
+        let hk = o.hotkeys[i].clone()
+        let taken = OverrideStore.find_hotkey_key(o, Platform.MacOS, hk.mac_keycode, next.chord_mods()) is .Some || summon == Option<(u32, u32)>.Some((hk.mac_keycode, next.chord_mods()))
+        if hk.mods == prev.chord_mods() && !taken {
+            o.hotkeys[i] = UserHotkey { mods: next.chord_mods(), label: hyper_label_with_shift(hk.label, next.shift), ..hk }
+        }
+    }
+    if summon is .Some((kc, mods)) && mods == prev.chord_mods() && OverrideStore.find_hotkey_key(o, Platform.MacOS, kc, next.chord_mods()) is .None {
+        o.summon_hotkey = SummonHotkey.Custom { mac_keycode: kc, mods: next.chord_mods() }
+    }
+}
+
+/// Give each of `keys` the chord it has in `prev` again; true when one changed.
+pub fn OverrideStore.restore_hotkeys(mut o: OverrideStore, prev: Vec<UserHotkey>, keys: Vec<str>) -> bool {
+    let restored = false
+    for i: u64 in 0..o.hotkeys.len() {
+        if !keys.contains(o.hotkeys[i].key) { continue }
+        for old in prev {
+            if old.key == o.hotkeys[i].key && old.mods != o.hotkeys[i].mods {
+                o.hotkeys[i] = old.clone()
+                restored = true
+                break
+            }
+        }
+    }
+    restored
+}
+
+/// Right after ⇧ changed: what kept the old Hyper chord because its new one is in use, as item keys
+/// (`summon` for the summon chord).
+pub fn OverrideStore.kept_hyper_hotkeys(o: OverrideStore) -> Vec<str> {
+    let out: Vec<str> = []
+    if !o.hyperkey.enabled { return out }
+    let old = HyperkeyConfig { shift: !o.hyperkey.shift, ..o.hyperkey }.chord_mods()
+    for hk in o.hotkeys { if hk.mods == old { out.push(hk.key.clone()) } }
+    if o.summon_hotkey is SummonHotkey.Custom { mods, .. } && mods == old { out.push("summon") }
+    out
+}
+
+/// A Hyper label with or without its `⇧`: `✦K` and `✦⇧K`.
+priv fn hyper_label_with_shift(label: str, shift: bool) -> str {
+    let key = std.text.strip_prefix(label, "✦") ?? return label.clone()
+    let bare = std.text.strip_prefix(key, "⇧") ?? key
+    if shift { "✦⇧$bare" } else { "✦$bare" }
+}
+
+/// Remove `key`'s shortcut; false when it had none.
+pub fn OverrideStore.clear_hotkey(mut o: OverrideStore, key: str) -> bool {
+    let before = o.hotkeys.len()
+    o.hotkeys.retain(|hk: UserHotkey| -> bool { hk.key != key })
+    o.hotkeys.len() < before
+}
+
+/// The ASCII key (lowercase letters, Space as 32) on ANSI hardware keycode `mac_keycode`.
+priv fn mac_keycode_to_ascii(mac_keycode: u32) -> Option<u32> {
+    let a: u32 = match mac_keycode {
+        0 => 97,
+        1 => 115,
+        2 => 100,
+        3 => 102,
+        4 => 104,
+        5 => 103,
+        6 => 122,
+        7 => 120,
+        8 => 99,
+        9 => 118,
+        11 => 98,
+        12 => 113,
+        13 => 119,
+        14 => 101,
+        15 => 114,
+        16 => 121,
+        17 => 116,
+        18 => 49,
+        19 => 50,
+        20 => 51,
+        21 => 52,
+        22 => 54,
+        23 => 53,
+        24 => 61,
+        25 => 57,
+        26 => 55,
+        27 => 45,
+        28 => 56,
+        29 => 48,
+        30 => 93,
+        31 => 111,
+        32 => 117,
+        33 => 91,
+        34 => 105,
+        35 => 112,
+        37 => 108,
+        38 => 106,
+        39 => 39,
+        40 => 107,
+        41 => 59,
+        42 => 92,
+        43 => 44,
+        44 => 47,
+        45 => 110,
+        46 => 109,
+        47 => 46,
+        49 => 32,
+        50 => 96,
+        _ => return .None,
+    }
+    .Some(a)
+}
+
+/// How a shortcut reads, in the order Switchblade's action shortcuts use (`⌃⌥⌘⇧`) then the key,
+/// with a full `⌃⌥⌘` Hyper chord collapsing to `✦`: `⌘⇧V`, `⌥Space`, `✦⇧K`. A `KEY_*` special key
+/// (`KEY_RETURN` -> `↵`, `KEY_LEFT` -> `←`) resolves to its own label; otherwise the layout key formats.
+priv fn format_hotkey_label(mods: u32, key_ascii: u32) -> str {
+    if hotkey_resolve_special(key_ascii, 0) is .Some(sp) {
+        format_hotkey_key_label(mods, sp.label)
+    } else if key_ascii == ' ' {
+        format_hotkey_key_label(mods, "Space")
+    } else {
+        let k = if key_ascii >= 'a' && key_ascii <= 'z' { key_ascii - ASCII_CASE_BIT } else { key_ascii }
+        format_hotkey_key_label(mods, std.text.from_scalar(k))
+    }
+}

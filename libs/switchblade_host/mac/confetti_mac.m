@@ -263,7 +263,7 @@ static SwitchbladeConfettiGPU  *g_confetti_gpu;
 
     // A flood fired while one is still up on the same screen joins it; anything else starts over.
     NSRect frame = screen.frame;
-    BOOL layer = _link && _instances && _start > 0.0 && _elapsed < _u.total_s && _elapsed < CONFETTI_MAX_TOTAL_S
+    BOOL layer = _link && _instances && _start > 0.0 && _elapsed < _u.total_s
         && NSEqualRects(frame, _frame) && ((u.flags | _u.flags) & CONFETTI_REDUCED_FLAG) == 0u;
     NSUInteger total = 0;
     id<MTLBuffer> buf = [self bufferAdding:particles count:n layer:layer total:&total];
@@ -276,7 +276,8 @@ static SwitchbladeConfettiGPU  *g_confetti_gpu;
     _count = total;
     _gen++;
     if (layer) {
-        _u.total_s = fminf(CONFETTI_MAX_TOTAL_S, fmaxf(_u.total_s, _elapsed + u.total_s));
+        // u.total_s is already capped to CONFETTI_MAX_TOTAL_S; extend the shared clock so this flood runs to completion.
+        _u.total_s = fmaxf(_u.total_s, _elapsed + u.total_s);
         return YES;
     }
     _u = u;

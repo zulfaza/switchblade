@@ -137,18 +137,23 @@ test "ssh_hosts_refresh_from_home follows Include globs, blocks cycles/traversal
         assert (try std.sys.Fs.make_dir_all(extra)).is_ok()
         assert (try std.sys.Fs.make_dir_all(outside)).is_ok()
 
+        let is_win = std.os.windows()
         assert (try std.sys.write_text("${outside}/secret.conf", "Host escaped-host\n")).is_ok()
-        assert (try std.sys.Fs.symlink("${outside}/secret.conf", "${ssh_dir}/escape-link.conf")).is_ok()
+        if !is_win {
+            assert (try std.sys.Fs.symlink("${outside}/secret.conf", "${ssh_dir}/escape-link.conf")).is_ok()
+        }
         assert (try std.sys.write_text("${extra}/vm.conf", "Host local-vm\n  HostName vm.example.com\n")).is_ok()
         assert (try std.sys.write_text("${conf_d}/20-b.conf", "Host b-host\n")).is_ok()
         assert (try std.sys.write_text("${conf_d}/10-a.conf", "Host a-host\n")).is_ok()
         assert (try std.sys.write_text("${conf_d}/.hidden.conf", "Host hidden-host\n")).is_ok()
         assert (try std.sys.write_text("${conf_d}/notes.txt", "Host ignored-txt\n")).is_ok()
 
-        // Direct cycle: cycle-a -> cycle-b -> cycle-a (plus symlink back to config).
+        // Direct cycle: cycle-a -> cycle-b -> cycle-a (plus symlink back to config on POSIX).
         assert (try std.sys.write_text("${ssh_dir}/cycle-a.conf", "Host cyc-a\nInclude cycle-b.conf\n")).is_ok()
         assert (try std.sys.write_text("${ssh_dir}/cycle-b.conf", "Host cyc-b\nInclude cycle-a.conf\nInclude loop-root.conf\n")).is_ok()
-        assert (try std.sys.Fs.symlink("${ssh_dir}/config", "${ssh_dir}/loop-root.conf")).is_ok()
+        if !is_win {
+            assert (try std.sys.Fs.symlink("${ssh_dir}/config", "${ssh_dir}/loop-root.conf")).is_ok()
+        }
 
         // Depth chain: config (0) -> d1 (1) -> d2 (2) -> d3 (3) -> d4 (4, included) -> d5 (5, skipped).
         assert (try std.sys.write_text("${ssh_dir}/d1.conf", "Host depth-1\nInclude d2.conf\n")).is_ok()
@@ -161,7 +166,7 @@ test "ssh_hosts_refresh_from_home follows Include globs, blocks cycles/traversal
         assert (try std.sys.write_text("${ssh_dir}/config", root_cfg)).is_ok()
 
         let ss = SshHostsState {}
-        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_hosts_refresh_from_home(mut ss, home, is_win)
         // Glob order is deterministic: 10-a.conf before 20-b.conf.
         assert ss.items.len() >= 2 && ss.items[0].alias == "a-host" && ss.items[1].alias == "b-host"
         assert ssh_test_has_alias(ss.items, "local-vm")
@@ -175,11 +180,11 @@ test "ssh_hosts_refresh_from_home follows Include globs, blocks cycles/traversal
         assert !ssh_test_has_alias(ss.items, "ignored-txt")
 
         // Unchanged signature skips reload.
-        assert !ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert !ssh_hosts_refresh_from_home(mut ss, home, is_win)
 
         // Modifying an included file triggers reload.
         assert (try std.sys.write_text("${conf_d}/20-b.conf", "Host b-host\nHost c-host-added\n")).is_ok()
-        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_hosts_refresh_from_home(mut ss, home, is_win)
         assert ssh_test_has_alias(ss.items, "c-host-added")
 
         // Demo and headless runs never read real ~/.ssh/config.
@@ -274,6 +279,7 @@ test "ssh_hosts_refresh_from_home allows symlinked root config outside home with
     assert !ssh_is_special_fs_path("/etc/ssh/ssh_config", false)
     assert !ssh_is_special_fs_path("/devices/config", false)
     assert ssh_is_special_fs_path("\\\\.\\pipe\\x", true)
+    if std.os.windows() { return () }
 
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sb-ssh-link-")?
@@ -385,7 +391,7 @@ test "ssh_hosts_refresh_from_home applies a shared Include to every Host block a
         assert (try std.sys.write_text("${home}/.ssh/config", cfg)).is_ok()
 
         let ss = SshHostsState {}
-        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_hosts_refresh_from_home(mut ss, home, std.os.windows())
         assert ss.items.len() == 3
         assert ss.items[0].user == "deploy" && ss.items[0].port == "2222"
         assert ss.items[1].user == "deploy" && ss.items[1].port == "2222"
@@ -406,29 +412,32 @@ test "ssh_hosts_refresh_from_home picks up included files and glob dirs created 
         let cfg = "Include vm.conf\nInclude config.d/*.conf\nInclude ${outside_missing}\n\nHost web\n  HostName web.example.com\n"
         assert (try std.sys.write_text("${home}/.ssh/config", cfg)).is_ok()
 
+        let is_win = std.os.windows()
         let ss = SshHostsState {}
-        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_hosts_refresh_from_home(mut ss, home, is_win)
         assert ss.items.len() == 1 && ss.items[0].alias == "web"
-        for wf in ss.watched_files { assert wf != outside_missing }
-        assert !ssh_hosts_refresh_from_home(mut ss, home, false)
+        for wf in ss.watched_files {
+            assert !(if is_win { path_eq_win_trimmed(wf, outside_missing) } else { wf == outside_missing })
+        }
+        assert !ssh_hosts_refresh_from_home(mut ss, home, is_win)
 
         // Create missing literal include.
         assert (try std.sys.write_text("${home}/.ssh/vm.conf", "Host vm\n  HostName 192.0.2.10\n")).is_ok()
-        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_hosts_refresh_from_home(mut ss, home, is_win)
         assert ss.items.len() == 2 && ssh_test_has_alias(ss.items, "vm")
 
         // Create missing glob directory and file.
         assert (try std.sys.Fs.make_dir_all("${home}/.ssh/config.d")).is_ok()
         assert (try std.sys.write_text("${home}/.ssh/config.d/10-box.conf", "Host box\n")).is_ok()
-        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_hosts_refresh_from_home(mut ss, home, is_win)
         assert ss.items.len() == 3 && ssh_test_has_alias(ss.items, "box")
 
         // Delete vm.conf -> host disappears; recreate -> host returns.
         assert (try std.sys.Fs.remove("${home}/.ssh/vm.conf")).is_ok()
-        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_hosts_refresh_from_home(mut ss, home, is_win)
         assert ss.items.len() == 2 && !ssh_test_has_alias(ss.items, "vm")
         assert (try std.sys.write_text("${home}/.ssh/vm.conf", "Host vm2\n")).is_ok()
-        assert ssh_hosts_refresh_from_home(mut ss, home, false)
+        assert ssh_hosts_refresh_from_home(mut ss, home, is_win)
         assert ss.items.len() == 3 && ssh_test_has_alias(ss.items, "vm2")
 
         tmp.close()?

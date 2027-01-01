@@ -190,7 +190,7 @@ test "editing a snippet migrates pin, alias, hotkey, hidden, and usage on key ch
 
             assert OverrideStore.toggle_pin(mut st.overrides, old_addr_key)
             OverrideStore.set_alias(mut st.overrides, "zqv", old_addr_key)
-            OverrideStore.set_hotkey(mut st.overrides, old_addr_key, 0u32, 256u32, "⌘A")
+            OverrideStore.set_hotkey(mut st.overrides, old_addr_key, 0u32, MOD_CMD, "⌘A")
             assert OverrideStore.hide(mut st.overrides, old_addr_key)
             assert OverrideStore.toggle_pin(mut st.overrides, old_ph_key)
             OverrideStore.set_alias(mut st.overrides, "tel", old_ph_key)
@@ -665,5 +665,62 @@ test "renaming a snippet keeps its hotkey when the new keyword has a leftover or
                 assert OverrideStore.get_hotkey(ov, "snip:;zip") is .Some(UserHotkey { mac_keycode: 0, label: "⌥A", .. })
             }
         }
+    }
+}
+
+test "snippet, script, extension, and speedtest hotkeys do not learn stale search queries (#1735)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let keys = ["snip:;date", "script:flush-dns.sh", "ext:cleanshot/capture-area", SPEEDTEST_URI]
+        for key in keys {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            st.catalog.cat = CatalogIndex.demo_for(Platform.MacOS)
+            st.catalog.snippets = SnippetStore.demo()
+            st.catalog.scripts = ScriptCatalog.demo()
+            st.catalog.exts = ExtRegistry.demo_for(Platform.MacOS)
+            let now_s = now_epoch_s()
+            let prior_key = "app:/System/Applications/Calculator.app"
+            UsageStore.record_launch(mut st.catalog.usage, prior_key, "ca", now_s)
+            let before_aff = UsageStore.query_affinity_eff(st.catalog.usage, prior_key, "ca", now_s)
+            assert before_aff > 0.0
+
+            app_set_query_plain(mut st, "ca")
+            st.visible = false
+            OverrideStore.set_hotkey(mut st.overrides, key, 1, MOD_CMD | MOD_SHIFT, "⌘⇧E")
+            let slot = st.overrides.hotkeys.len() - 1
+            app_run_custom_hotkey(mut st, mut vs, host, slot, 1_000_000_000)
+
+            assert UsageStore.has_item(st.catalog.usage, key)
+            assert !UsageStore.has_query_affinity(st.catalog.usage, key, "ca", now_s)
+            let after_aff = UsageStore.query_affinity_eff(st.catalog.usage, prior_key, "ca", now_s)
+            assert after_aff == before_aff
+        }
+
+        // Launching directly from a typed Root query still records query affinity.
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.catalog.snippets = SnippetStore.demo()
+        st.catalog.scripts = ScriptCatalog.demo()
+        st.catalog.exts = ExtRegistry.demo_for(Platform.MacOS)
+        st.visible = true
+        let now_s = now_epoch_s()
+
+        let .Some(snip_id) = (for s in st.catalog.snippets.items { if snippet_key(s) == "snip:;date" { break Option<SnippetId>.Some(s.id) } } else { Option<SnippetId>.None }) else { assert false; return () }
+        app_set_query_plain(mut st, "dt")
+        app_paste_snippet(mut st, host, snip_id, 2_000_000_000)
+        assert UsageStore.has_query_affinity(st.catalog.usage, "snip:;date", "dt", now_s)
+
+        let .Some(sc_id) = (for sc in st.catalog.scripts.items { if script_key(sc) == "script:flush-dns.sh" { break Option<ScriptId>.Some(sc.id) } } else { Option<ScriptId>.None }) else { assert false; return () }
+        app_set_query_plain(mut st, "dns")
+        app_run_script_cmd(mut st, mut vs, host, sc_id, 3_000_000_000)
+        assert UsageStore.has_query_affinity(st.catalog.usage, "script:flush-dns.sh", "dns", now_s)
+
+        let .Some(ecmd) = ExtRegistry.find_uri(st.catalog.exts, "ext:cleanshot/capture-area") else { assert false; return () }
+        app_set_query_plain(mut st, "cap")
+        app_run_ext_cmd(mut st, mut vs, host, ecmd.id, false, 4_000_000_000)
+        assert UsageStore.has_query_affinity(st.catalog.usage, "ext:cleanshot/capture-area", "cap", now_s)
     }
 }

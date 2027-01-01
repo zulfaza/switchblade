@@ -1,0 +1,231 @@
+/// Tests for the Ask AI status line: calm verbs under a burst, the per-digit tally, the band of light and its
+/// feathered clip, the finish, and the reserved slot that keeps the answer still.
+namespace switchblade
+
+priv const TS: u64 = 10_000_000_000
+priv const TS_MS: u64 = 1_000_000
+
+/// A turn's tally as it reads on screen, for tests across Chat.
+priv fn chat_t_tally(st: ChatState) -> str {
+    let parts: Vec<str> = []
+    for e in st.turns[st.turns.len() - 1].status.tally {
+        let (noun, plural) = e.kind.noun()
+        parts.push(if e.n == 1 { "1 $noun" } else { "${e.n} $noun$plural" })
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn cst_tool(mut st: ChatState, state: ToolState, name: str, at_ms: u64) {
+    let _ = ChatState.apply_event(mut st, OcEvent.Tool { state, call_id: "", name: name.clone() }, TS + at_ms * TS_MS)
+}
+
+priv fn cst_call(mut st: ChatState, name: str, at_ms: u64) {
+    cst_tool(mut st, ToolState.Running, name, at_ms)
+    cst_tool(mut st, ToolState.Done, name, at_ms + 30)
+}
+
+priv fn cst_turn() -> ChatState {
+    let st = ChatState.new(1)
+    let _ = ChatState.begin_turn(mut st, "How does the updater verify releases?", TS)
+    st
+}
+
+priv fn cst_clock(at_ms: u64) -> ChatClock { ChatClock { t_ns: TS + at_ms * TS_MS, motion: true } }
+
+priv fn cst_draw(st: ChatState, clock: ChatClock) -> LauncherViewState {
+    let vs = LauncherViewState.new()
+    provide { TextMeasure.Proportional } {
+        let _ = render_chat_view(mut vs, st, "", 0.0, FrameOptions { mode: ViewMode.Chat }, ActionsMenuState {}, "", clock, vt_full())
+    }
+    vs
+}
+
+priv fn cst_x(vs: LauncherViewState, text: str) -> f32 {
+    if vt_find_run(vs, text) is .Some(r) { vt_rect(r.rect).x } else { -1.0 }
+}
+
+/// Runs drawn through a feathered band, and the last band's `[left, right, feather, tag]`.
+priv fn cst_bands(vs: LauncherViewState) -> (u64, [f32; 4]) {
+    let n: u64 = 0
+    let radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for r in vs.buffers.runs {
+        if (r.align & ui.RUN_CLIP_INDEX) == 0 { continue }
+        n += 1
+        radii = std.simd.f32x4.to_array(vs.buffers.clips[std.simd.f32x4.to_array(r.clip)[0].to_bits().to_u64()].radii)
+    }
+    (n, radii)
+}
+
+test "tool names map to clean verbs and counted nouns in first-seen order" {
+    for (name, verb) in [
+        ("bash", ChatVerb.Running), ("WebSearch", ChatVerb.Searching), ("grep", ChatVerb.Searching), ("glob", ChatVerb.Finding),
+        ("read", ChatVerb.Reading), ("multiedit", ChatVerb.Editing), ("write", ChatVerb.Writing), ("web_fetch", ChatVerb.Fetching),
+        ("todowrite", ChatVerb.Planning), ("task", ChatVerb.Delegating), ("github_create-issue", ChatVerb.Working), ("Needs approval · bash", ChatVerb.Running),
+    ] {
+        assert chat_tool_kind(name) is .Some(k) && k.verb() == verb
+    }
+    assert chat_tool_kind("Needs approval") is .None
+    let st = cst_turn()
+    for name in ["grep", "glob", "read", "read", "grep", "websearch", "github_create-issue", "linear_list"] { cst_call(mut st, name, 400) }
+    assert chat_t_tally(st) == "2 searches · 1 find · 2 reads · 1 web search · 2 tools"
+    assert chat_t_tally(ChatState.demo()) == "1 command · 2 web searches"
+}
+
+test "a rapid burst holds every verb for 300 ms, lingers through idle gaps, then returns to Thinking" {
+    let st = cst_turn()
+    let shown: Vec<ChatVerb> = []
+    let since: Vec<u64> = []
+    let burst: Vec<(u64, str)> = [(400, "grep"), (480, "glob"), (560, "read"), (620, "grep"), (700, "read"), (1500, "glob"), (1560, "read")]
+    let at: u64 = 0
+    for ms: u64 in 0..3200 {
+        if at < burst.len() && burst[at].0 == ms {
+            cst_call(mut st, burst[at].1, ms)
+            at += 1
+        }
+        let word = st.turns[0].status.verbs.at(TS + ms * TS_MS).word
+        if shown.len() == 0 || shown[shown.len() - 1] != word {
+            shown.push(word)
+            since.push(ms)
+        }
+    }
+    assert shown == [ChatVerb.Thinking, ChatVerb.Searching, ChatVerb.Reading, ChatVerb.Finding, ChatVerb.Reading, ChatVerb.Thinking]
+    for i: u64 in 1..since.len() - 1 { assert since[i + 1] - since[i] >= 300 }
+    // The idle gap counts from the last tool finishing, and reasoning in between never postpones it.
+    assert since[5] == 1590 + 900
+}
+
+test "the tally stands clear of the widest verb, glides once for a longer one, and never comes back" {
+    let st = cst_turn()
+    cst_tool(mut st, ToolState.Running, "read", 400)
+    let x0 = cst_x(cst_draw(st, cst_clock(1000)), "read")
+    cst_tool(mut st, ToolState.Running, "grep", 1100)
+    let prev = x0
+    for ms: u64 in 1100..1500 {
+        let x = cst_x(cst_draw(st, cst_clock(ms)), "read")
+        assert x >= prev && x - prev < 0.5
+        prev = x
+    }
+    assert prev > x0 + 1.0
+    cst_tool(mut st, ToolState.Running, "glob", 1600)
+    let after: Vec<u64> = [1600, 1650, 1750, 2000]
+    for ms in after { assert cst_x(cst_draw(st, cst_clock(ms)), "read") == prev }
+}
+
+test "only the changed digit rolls and glows, continuously through a fast second call" {
+    let st = cst_turn()
+    for i: u64 in 0..12 { cst_call(mut st, "read", 400 + i) }
+    let rest = st.turns[0].status.tally[0]
+    assert rest.n == 12 && rest.roll(cst_clock(2000)).x == 12.0 && rest.glow_at(cst_clock(2000)) == 0.0
+    cst_tool(mut st, ToolState.Running, "read", 2000)
+    let mid = st.turns[0].status.tally[0].roll(cst_clock(2080)).x
+    assert mid > 12.0 && mid < 13.0
+    assert st.turns[0].status.tally[0].glow_at(cst_clock(2060)) == 1.0
+    let vs = cst_draw(st, cst_clock(2080))
+    let moving: u64 = 0
+    for r in vs.buffers.runs {
+        // The cell stays put, soft-edged, on the clip every host honors; nothing uses the Metal-only drum bit.
+        assert (r.align & RUN_STORAGE_DRUM) == 0
+        if std.simd.f32x2.to_array(r.shift)[1] != 0.0 && r.face == 0 {
+            moving += 1
+            assert r.fade_y > 0.0 && std.simd.f32x4.to_array(r.clip)[2] < 12.0
+        }
+    }
+    assert moving == 2 && vt_find_run(vs, "1") is .Some
+    // A call landing mid-roll picks up from the shown pose and glow.
+    cst_tool(mut st, ToolState.Running, "read", 2080)
+    let e = st.turns[0].status.tally[0]
+    assert (e.roll(cst_clock(2080)).x - mid).abs() < 0.001 && e.roll_v > 0.0
+    assert e.glow > 0.9 && (e.glow_at(cst_clock(2080)) - e.glow).abs() < 0.001
+    assert e.roll(cst_clock(2500)).x == 14.0
+}
+
+test "the band of light crosses the verb alone through a feathered clip, and motion off shows none" {
+    let st = cst_turn()
+    cst_tool(mut st, ToolState.Running, "grep", 100)
+    let crossing = cst_draw(st, cst_clock(950))
+    let (n, radii) = cst_bands(crossing)
+    assert n == 1 && radii[3] == -1.0 && radii[2] == CHAT_SHEEN_W * 0.5 && (radii[1] - radii[0] - CHAT_SHEEN_W).abs() < 0.001
+    let prev = chat_sheen_x(TS, 60.0, cst_clock(300)) ?? 0.0
+    assert prev + CHAT_SHEEN_W * 0.5 == CHAT_PAD_X
+    for ms: u64 in 300..1600 {
+        let x = chat_sheen_x(TS, 60.0, cst_clock(ms)) ?? break ()
+        assert x >= prev && x - prev < 0.25
+        prev = x
+    }
+    assert chat_sheen_x(TS, 60.0, cst_clock(299)) is .None && chat_sheen_x(TS, 60.0, cst_clock(1700)) is .None
+    let (resting, _) = cst_bands(cst_draw(st, cst_clock(1700)))
+    let (still, _) = cst_bands(cst_draw(st, ChatClock { t_ns: TS + 950 * TS_MS, motion: false }))
+    assert resting == 0 && still == 0
+    assert !chat_moving(st, ChatClock { t_ns: TS + 950 * TS_MS, motion: false })
+}
+
+test "done fades the verb, glides the tally to the spine without an ink jump, then asks for no frames" {
+    let st = cst_turn()
+    cst_tool(mut st, ToolState.Running, "grep", 400)
+    cst_tool(mut st, ToolState.Done, "grep", 600)
+    let _ = ChatState.apply_batch(mut st, [OcEvent.TextDelta { msg_id: "m", ordinal: 0, text: "It checks the signature." }], TS + 2000 * TS_MS)
+    let answer_y = st.lines[1].y_pt
+    assert answer_y == st.cards[0].bot_y + CHAT_STATUS_H
+    let live = cst_draw(st, cst_clock(3999))
+    assert vt_find_run(live, "Writing") is .Some(w) && vt_rect(w.rect).x == CHAT_PAD_X
+    let _ = ChatState.apply_batch(mut st, [OcEvent.Idle], TS + 4000 * TS_MS)
+    assert st.lines[1].y_pt == answer_y && st.total_h == answer_y + CHAT_LINE_H
+    let x = cst_x(live, "search")
+    let tone: u8 = if vt_find_run(live, "search") is .Some(r) { r.rgba[0] } else { 0 }
+    let first_tone = tone
+    for ms: u64 in 4000..4641 {
+        let vs = cst_draw(st, cst_clock(ms))
+        let run = vt_find_run(vs, "search") ?? continue
+        assert vt_rect(run.rect).x <= x && x - vt_rect(run.rect).x < 1.5
+        assert run.rgba[0] <= tone && tone - run.rgba[0] <= 2
+        x = vt_rect(run.rect).x
+        tone = run.rgba[0]
+        assert chat_moving(st, cst_clock(ms)) == (ms < 4640)
+    }
+    let done = cst_draw(st, cst_clock(4640))
+    assert vt_find_run(done, "Writing") is .None && vt_find_run(done, "checkmark") is .None && tone < first_tone
+    assert vt_find_run(done, "1") is .Some(d) && vt_rect(d.rect).x - CHAT_PAD_X < 2.0
+}
+
+test "finished turns keep their own line; turns without tools say how they ended and AI results stay bare" {
+    let st = cst_turn()
+    cst_call(mut st, "read", 400)
+    let _ = ChatState.apply_batch(mut st, [OcEvent.TextDelta { msg_id: "m1", ordinal: 0, text: "First." }, OcEvent.Idle], TS + 1000 * TS_MS)
+    let first_y = st.lines[1].y_pt
+    let _ = ChatState.begin_turn(mut st, "And then?", TS + 5000 * TS_MS)
+    assert st.lines[1].y_pt == first_y && st.turns[0].status.tally.len() == 1 && st.turns[1].status.tally.len() == 0
+    let both = cst_draw(st, ChatClock {})
+    assert vt_find_run(both, "read") is .Some && vt_find_run(both, "Thinking") is .Some
+    let _ = ChatState.apply_batch(mut st, [OcEvent.TextDelta { msg_id: "m2", ordinal: 0, text: "Second." }, OcEvent.Idle], TS + 9000 * TS_MS)
+    assert st.turns[1].status.note == "Answered in 4s"
+    assert cst_x(cst_draw(st, ChatClock {}), "Answered in 4s") == CHAT_PAD_X
+    st.result_title = "Explain"
+    let result = cst_draw(st, ChatClock {})
+    assert vt_find_run(result, "Answered in 4s") is .None && vt_find_run(result, "read") is .None
+    assert chat_answered_note(0, 65_200_000_000) == "Answered in 1m 5s" && chat_answered_note(5, 1) == "Answered in 1s"
+
+    let stopped = cst_turn()
+    ChatState.interrupt(mut stopped, TS + 500 * TS_MS)
+    assert stopped.turns[0].status.note == "Stopped" && chat_moving(stopped, cst_clock(600)) && !chat_moving(stopped, cst_clock(1200))
+}
+
+test "a retry note takes the verb's place and an error takes over a slot nothing used" {
+    let st = cst_turn()
+    cst_call(mut st, "read", 100)
+    assert ChatState.apply_event(mut st, OcEvent.Retry { attempt: 2, message: "Rate limited" }, TS + 1000 * TS_MS)
+    let vs = cst_draw(st, cst_clock(1500))
+    assert cst_x(vs, "Retrying (attempt 2) · Rate limited") == CHAT_PAD_X && vt_find_run(vs, "read") is .None
+    assert ChatState.apply_event(mut st, OcEvent.TextDelta { msg_id: "m", ordinal: 0, text: "Ok" }, TS + 2000 * TS_MS)
+    assert vt_find_run(cst_draw(st, cst_clock(2040)), "Retrying (attempt 2) · Rate limited") is .Some
+    let back = cst_draw(st, cst_clock(2500))
+    assert vt_find_run(back, "Writing") is .Some && vt_find_run(back, "read") is .Some
+
+    let failed = cst_turn()
+    assert ChatState.apply_event(mut failed, OcEvent.Error { code: 500, msg: "Server unavailable" }, TS + 300 * TS_MS)
+    let shown = cst_draw(failed, cst_clock(320))
+    assert vt_find_run(shown, "Thinking") is .None
+    let card_bottom = chat_viewport_top(failed) + CHAT_VP_PAD_TOP + failed.cards[0].bot_y
+    assert vt_find_run(shown, "Server unavailable") is .Some(r) && vt_rect(r.rect).y == card_bottom + 18.0
+    assert ChatState.retry_last_turn(mut failed, TS + 900 * TS_MS) is .Some
+    assert failed.turns[0].status.born_ns == TS + 900 * TS_MS && failed.turns[0].status.done_ns == 0
+}

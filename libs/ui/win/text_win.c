@@ -126,6 +126,7 @@ typedef struct ShapeCacheEntry {
     uint32_t glyph_count;
     float    width_px;
     uint8_t  opsz_bucket;
+    bool     base_rtl;
     bool     used;
 } ShapeCacheEntry;
 
@@ -162,6 +163,7 @@ struct UiText {
     uint32_t               ct_mask_cap;
     bool                   cleartype;
     bool                   last_shape_complete;
+    bool                   last_shape_rtl;
     ShapedGlyph           *shaped;
     uint32_t               shaped_cap;
 
@@ -1443,6 +1445,23 @@ static uint32_t pick_shape_chunk_len(const WCHAR *wstr, uint32_t start, uint32_t
     return clen;
 }
 
+static bool analyze_bidi_u16(
+    UiText *t, const WCHAR *wstr, uint32_t wlen,
+    DWRITE_READING_DIRECTION dir, uint8_t *out_levels
+) {
+    if (!t || !t->analyzer || !wstr || wlen == 0u || !out_levels) return false;
+    memset(out_levels, 0, (size_t)wlen);
+    CTextSource src = {
+        .iface = { &g_src_vtbl }, .text = wstr, .len = wlen, .locale = t->locale, .dir = dir,
+    };
+    CTextSink bsink;
+    memset(&bsink, 0, sizeof(bsink));
+    bsink.iface.lpVtbl = &g_sink_vtbl;
+    bsink.bidi_levels = out_levels;
+    bsink.bidi_len = wlen;
+    return SUCCEEDED(t->analyzer->lpVtbl->AnalyzeBidi(t->analyzer, &src.iface, 0u, wlen, &bsink.iface));
+}
+
 static uint32_t shape_utf16(
     UiText *t, const FaceSlot *slot, IDWriteFontFace *primary_face,
     const WCHAR *wstr, uint32_t wlen, float base_em_px, bool intern_faces,
@@ -1451,15 +1470,17 @@ static uint32_t shape_utf16(
     *out_width_px = 0.0f;
     if (out_all_interned) *out_all_interned = true;
     if (out_complete) *out_complete = false;
+    if (t) t->last_shape_rtl = false;
     if (!t || !slot || !slot->face || !wstr || wlen == 0u) return 0u;
     if (!primary_face) primary_face = slot->face;
     bool keep_primary = slot->axis_weight || (primary_face != slot->face);
 
     bool has_bidi = ui_win_u16_has_bidi((const uint16_t *)wstr, wlen);
-    DWRITE_READING_DIRECTION para_dir =
-        (has_bidi && ui_win_u16_base_is_rtl((const uint16_t *)wstr, wlen))
-            ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
-            : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+    bool base_rtl = has_bidi && ui_win_u16_base_is_rtl((const uint16_t *)wstr, wlen);
+    t->last_shape_rtl = base_rtl;
+    DWRITE_READING_DIRECTION para_dir = base_rtl
+        ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+        : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
     CTextSource src = {
         .iface = { &g_src_vtbl }, .text = wstr, .len = wlen, .locale = t->locale, .dir = para_dir,
     };
@@ -1479,12 +1500,7 @@ static uint32_t shape_utf16(
             bidi_levels = bidi_heap;
         }
         if (bidi_levels) {
-            CTextSink bsink;
-            memset(&bsink, 0, sizeof(bsink));
-            bsink.iface.lpVtbl = &g_sink_vtbl;
-            bsink.bidi_levels = bidi_levels;
-            bsink.bidi_len = wlen;
-            if (FAILED(t->analyzer->lpVtbl->AnalyzeBidi(t->analyzer, &src.iface, 0u, wlen, &bsink.iface))) {
+            if (!analyze_bidi_u16(t, wstr, wlen, para_dir, bidi_levels)) {
                 bidi_levels = NULL;
             } else {
                 g_levels = g_lvl_stack;
@@ -1767,7 +1783,10 @@ static uint32_t shape_cached_opsz(
 ) {
     *out_glyphs = t ? t->shaped : NULL;
     *out_width_px = 0.0f;
-    if (t) t->last_shape_complete = false;
+    if (t) {
+        t->last_shape_complete = false;
+        t->last_shape_rtl = false;
+    }
     if (!t || !utf8 || utf8_len == 0u || face_slot >= UI_FACE_SLOTS || !t->slots[face_slot].set) {
         return 0u;
     }
@@ -1790,6 +1809,7 @@ static uint32_t shape_cached_opsz(
             && t->sc_text && memcmp(t->sc_text + e->text_off, utf8, utf8_len) == 0) {
             t->shape_cache_hits++;
             t->last_shape_complete = true;
+            t->last_shape_rtl = e->base_rtl;
             *out_glyphs = (e->glyph_count > 0u && t->sc_glyphs) ? (t->sc_glyphs + e->glyph_off) : NULL;
             *out_width_px = e->width_px;
             return e->glyph_count;
@@ -1839,6 +1859,7 @@ static uint32_t shape_cached_opsz(
                 .glyph_count = n,
                 .width_px = tw,
                 .opsz_bucket = bucket,
+                .base_rtl = t->last_shape_rtl,
                 .used = true,
             };
             *out_glyphs = n > 0u ? (t->sc_glyphs + g_off) : NULL;
@@ -1957,7 +1978,9 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     float tw = 0.0f;
     const ShapedGlyph *glyphs = NULL;
     uint32_t n = shape_cached_opsz(t, fslot, utf8, utf8_len, em_px, bucket, &glyphs, &tw);
-    uint32_t keep = n;
+    bool base_rtl = t->last_shape_rtl;
+    UiWinTruncSpan span = { .start = 0u, .end = n, .kept_w = tw, .ell_left = false };
+    bool truncated = false;
     UINT16 ell_gid = 0u;
     float ell_adv = 0.0f;
     IDWriteFontFace *ell_face = slot->face;
@@ -1972,10 +1995,14 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
                 ell_adv = (float)gm.advanceWidth * em_px / du;
             }
         }
-        float w = 0.0f;
-        keep = 0u;
-        while (keep < n && w + glyphs[keep].adv <= box_w - ell_adv) w += glyphs[keep++].adv;
-        tw = w + ell_adv;
+        span = ui_win_bidi_truncate_span(
+            glyphs, sizeof(ShapedGlyph),
+            offsetof(ShapedGlyph, u16_cluster), ~UI_CLUSTER_FLAGS,
+            offsetof(ShapedGlyph, adv),
+            n, box_w - ell_adv, base_rtl
+        );
+        truncated = (span.end - span.start) < n;
+        tw = span.kept_w + ell_adv;
     }
     float ox = box_x + align_offset_px(tr->align, box_w, tw);
     float asc = 0.0f, desc = 0.0f, line = 0.0f;
@@ -1985,12 +2012,16 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
         float cap = face_cap_px(&slot->metrics, em_px);
         if (cap > 0.0f) base = tr->rect[1] * sc + (tr->rect[3] * sc + cap) * 0.5f;
     }
-    emit_range(t, em, glyphs, 0u, keep, ox, base);
-    if (keep < n && ell_gid != 0u) {
-        float pen = ox;
-        for (uint32_t i = 0u; i < keep; i++) pen += glyphs[i].adv;
+    float text_x = ox;
+    if (truncated && span.ell_left && ell_gid != 0u) {
         uint16_t ell_fid = (ell_face == slot->face) ? slot->face_id : intern_face(t, ell_face, NULL);
-        emit_glyph(t, em, ell_face, ell_fid, quantize_em_q4(em_px), ell_gid, pen, base, 0.0f, em->is_icon);
+        emit_glyph(t, em, ell_face, ell_fid, quantize_em_q4(em_px), ell_gid, ox, base, 0.0f, em->is_icon);
+        text_x = ox + ell_adv;
+    }
+    emit_range(t, em, glyphs, span.start, span.end, text_x, base);
+    if (truncated && !span.ell_left && ell_gid != 0u) {
+        uint16_t ell_fid = (ell_face == slot->face) ? slot->face_id : intern_face(t, ell_face, NULL);
+        emit_glyph(t, em, ell_face, ell_fid, quantize_em_q4(em_px), ell_gid, ox + span.kept_w, base, 0.0f, em->is_icon);
     }
 }
 
@@ -2408,17 +2439,13 @@ float ui_text_measure(
     return width_px / sc;
 }
 
-// ui_text_field_offsets below assumes monotonic LTR cluster indices, so lines
-// containing any bidi scalar return 0 to defer to libs/ui/field_offsets.blood's
-// UAX #9 layout (matching shape_utf16's visual reordering).
-static bool cp_needs_bidi_fallback(uint32_t cp) {
-    return ui_win_cp_needs_bidi(cp);
-}
-
-// Strictly validates UTF-8, rejects RTL/bidi scalars, and counts UTF-16 code units.
-static bool utf8_scan_ltr_u16_len(const uint8_t *s, uint64_t len, uint32_t *out_u16_len) {
+// Strictly validates UTF-8, counts UTF-16 code units, and flags RTL/bidi scalars.
+static bool utf8_scan_u16_len(
+    const uint8_t *s, uint64_t len, uint32_t *out_u16_len, bool *out_has_bidi
+) {
     uint64_t i = 0u;
     uint32_t units = 0u;
+    bool has_bidi = false;
     while (i < len) {
         uint8_t b0 = s[i];
         if (b0 < 0x80u) {
@@ -2451,11 +2478,65 @@ static bool utf8_scan_ltr_u16_len(const uint8_t *s, uint64_t len, uint32_t *out_
         } else {
             return false;
         }
-        if (cp_needs_bidi_fallback(cp)) return false;
+        if (ui_win_cp_needs_bidi(cp)) has_bidi = true;
         units += add;
     }
     *out_u16_len = units;
+    *out_has_bidi = has_bidi;
     return true;
+}
+
+// Compute caret offsets for RTL and mixed-bidi lines from the single whole-line
+// DirectWrite shaping result so contextual Arabic joining (e.g. final beh vs
+// medial beh + final alef) cannot invert or collapse interior caret stops.
+// Returns 0 on failure so the caller can defer to libs/ui/field_offsets.blood.
+static uint64_t ui_text_field_offsets_bidi(
+    UiText *t, const uint8_t *text, uint64_t text_len, uint32_t u16_len,
+    const ShapedGlyph *glyphs, uint32_t glyph_count, float width_px, float sc,
+    const uint64_t *bytes, uint64_t count, float *out
+) {
+    // Re-decode UTF-16 because shape_cached_opsz leaves t->u16_buf untouched on a cache hit.
+    if (!ensure_u16_scratch(t, (uint32_t)text_len + 1u)) return 0uLL;
+    uint32_t wlen = 0u;
+    if (!utf8_to_utf16_buf(text, text_len, t->u16_buf, t->u16_cap, &wlen) || wlen != u16_len) {
+        return 0uLL;
+    }
+    uint8_t lvl_stack[256];
+    float x0_stack[256];
+    float x1_stack[256];
+    uint8_t *levels = lvl_stack;
+    float *cl_x0 = x0_stack;
+    float *cl_x1 = x1_stack;
+    uint8_t *lvl_heap = NULL;
+    float *span_heap = NULL;
+    if (wlen > 256u) {
+        lvl_heap = (uint8_t *)malloc((size_t)wlen);
+        span_heap = (float *)malloc((size_t)wlen * 2u * sizeof(float));
+        if (!lvl_heap || !span_heap) {
+            free(lvl_heap);
+            free(span_heap);
+            return 0uLL;
+        }
+        levels = lvl_heap;
+        cl_x0 = span_heap;
+        cl_x1 = span_heap + wlen;
+    }
+    bool base_rtl = ui_win_u16_base_is_rtl((const uint16_t *)t->u16_buf, wlen);
+    DWRITE_READING_DIRECTION dir = base_rtl
+        ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+        : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+    bool ok = analyze_bidi_u16(t, t->u16_buf, wlen, dir, levels)
+        && ui_win_bidi_cluster_spans(
+            glyphs, sizeof(ShapedGlyph),
+            offsetof(ShapedGlyph, u16_cluster), ~UI_CLUSTER_FLAGS,
+            offsetof(ShapedGlyph, adv),
+            glyph_count, wlen, width_px, cl_x0, cl_x1)
+        && ui_win_bidi_caret_offsets(
+            text, text_len, wlen, levels, base_rtl,
+            cl_x0, cl_x1, width_px, sc, bytes, count, out);
+    free(lvl_heap);
+    free(span_heap);
+    return ok ? count : 0uLL;
 }
 
 uint64_t ui_text_field_offsets(
@@ -2472,11 +2553,15 @@ uint64_t ui_text_field_offsets(
     }
     uint64_t prev_b = 0u;
     for (uint64_t i = 0u; i < count; i++) {
-        if (bytes[i] < prev_b || bytes[i] > text_len) return 0uLL;
+        if (bytes[i] > text_len || (i > 0u && bytes[i] <= prev_b)
+            || (bytes[i] < text_len && (text[bytes[i]] & 0xC0u) == 0x80u)) {
+            return 0uLL;
+        }
         prev_b = bytes[i];
     }
     uint32_t u16_len = 0u;
-    if (!utf8_scan_ltr_u16_len(text, text_len, &u16_len) || u16_len == 0u || u16_len > SHAPE_MAX) {
+    bool has_bidi = false;
+    if (!utf8_scan_u16_len(text, text_len, &u16_len, &has_bidi) || u16_len == 0u || u16_len > SHAPE_MAX) {
         return 0uLL;
     }
 
@@ -2493,6 +2578,10 @@ uint64_t ui_text_field_offsets(
     uint32_t n = shape_cached_opsz(t, fslot, text, (uint32_t)text_len, em_px, bucket, &glyphs, &width_px);
     if (n == 0u || !glyphs || !t->last_shape_complete || !isfinite(width_px) || width_px < 0.0f) {
         return 0uLL;
+    }
+    if (has_bidi) {
+        return ui_text_field_offsets_bidi(
+            t, text, text_len, u16_len, glyphs, n, width_px, sc, bytes, count, out);
     }
 
     float total_pt = width_px / sc;

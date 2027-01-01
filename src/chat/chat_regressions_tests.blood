@@ -1,0 +1,358 @@
+/// Regression tests for Chat interrupt confirmation, model picker/switch/queueing,
+/// thread generation after adopting a session, quote preservation, Cyrillic table widths,
+/// RTL span ordering, and CJK closing-punctuation line breaks.
+namespace switchblade
+
+priv fn crt_serve_with(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    from: u64,
+    now_ns: u64,
+    interrupt_status: u16,
+    model_status: u16,
+    fail_delete: bool,
+) -> u64 needs { AppServices, HttpSimControl, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let at = from
+    loop {
+        let reqs = HttpSimControl.requests()
+        if at >= reqs.len() { return at }
+        let r = reqs[at].clone()
+        let ev = if r.url.contains("/api/event") {
+            HttpEvent { kind: HttpEventKind.Headers, status: 200, req_id: r.req_id, meta: "content-type=text/event-stream\n" }
+        } else if r.url.contains("/interrupt") {
+            sim_http_resp(r.req_id, interrupt_status, "{}", 0)
+        } else if r.method == "POST" && r.url.ends_with("/model") {
+            sim_http_resp(r.req_id, model_status, "{}", 0)
+        } else if r.method == "DELETE" && fail_delete {
+            sim_http_err(r.req_id, "timeout")
+        } else if r.url.contains("/api/model/default") {
+            sim_http_resp(r.req_id, 200, "{\"data\":$CST_ALPHA}", 0)
+        } else if r.url.contains("/api/model") {
+            sim_http_resp(r.req_id, 200, "{\"data\":[$CST_ALPHA,$CST_BETA]}", 0)
+        } else if r.url.contains("/api/info") {
+            sim_http_resp(r.req_id, 200, "{\"version\":\"2.6.7\",\"pid\":42}", 0)
+        } else if r.url.contains("/api/session?") {
+            sim_http_resp(r.req_id, 200, cst_default_sessions(), 0)
+        } else if r.url.contains("/api/session/active") {
+            sim_http_resp(r.req_id, 200, "{\"data\":{\"ses_work\":{\"type\":\"running\"}}}", 0)
+        } else if r.method == "POST" && r.url.ends_with("/api/session") {
+            sim_http_resp(r.req_id, 200, "{\"data\":{\"id\":\"ses_srv_${r.req_id}\"}}", 0)
+        } else {
+            sim_http_resp(r.req_id, 200, "{\"data\":{}}", 0)
+        }
+        HttpSimControl.push_event(ev, false)
+        app_http_on_ready(mut st, mut vs, host, now_ns)
+        at += 1
+    }
+}
+
+priv fn crt_catalog(with_models: bool) -> OcServerStatus {
+    let models: Vec<OcModelInfo> = if with_models {
+        [
+            OcModelInfo { provider_id: "acme", id: "alpha-1", name: "Alpha One" },
+            OcModelInfo { provider_id: "acme", id: "beta-2", name: "Beta Two" },
+        ]
+    } else {
+        []
+    }
+    OcServerStatus {
+        conn: OcConnState.Connected,
+        models_loaded: with_models,
+        default_model: "acme/alpha-1",
+        default_model_name: "Alpha One",
+        models,
+    }
+}
+
+test "Esc on a live adopted session waits for interrupt confirmation (#1844)" {
+    for ok in [false, true] {
+        provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = cst_launcher()
+            app_oc_refresh_sessions(mut st, host, 1_000)
+            let seen = crt_serve_with(mut st, mut vs, host, 0, 2_000, 200, 200, false)
+            app_adopt_oc_session(mut st, mut vs, host, "ses_work", "Fix the shader", "app", 1, 3_000)
+            app_chat_submit(mut st, host, "check status", 4_000)
+            seen = crt_serve_with(mut st, mut vs, host, seen, 5_000, 200, 200, false)
+
+            app_handle_escape(mut st, mut vs, host, 6_000)
+            // While the interrupt request is still in flight, do not claim it stopped.
+            assert st.overlay.toast != "Stopped"
+            assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == Option<OcStatus>.Some(OcStatus.Busy)
+            assert ChatState.is_live(st.chat)
+
+            let code: u16 = if ok { 200 } else { 500 }
+            let _ = crt_serve_with(mut st, mut vs, host, seen, 7_000, code, 200, false)
+            if ok {
+                assert st.overlay.toast == "Stopped"
+                assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == Option<OcStatus>.Some(OcStatus.Idle)
+                assert !ChatState.is_live(st.chat)
+            } else {
+                assert st.overlay.toast.starts_with("Couldn't interrupt session")
+                assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == Option<OcStatus>.Some(OcStatus.Busy)
+                assert ChatState.is_live(st.chat)
+            }
+        } }
+    }
+}
+
+test "Ask AI model picker highlights the active model when models arrive late (#1845)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Chat, true)
+        st.overrides.ai_model = "acme/beta-2"
+        st.chat.configured_model = "acme/beta-2"
+
+        app_chat_picker_open(mut st)
+        assert st.chat.picker.open && st.chat.picker.items.len() == 0
+
+        // Default model arrives before the full catalog: only "Server default" is present so far.
+        app_apply_opencode_ready(mut st, host, [OcEvent.ServerStatus { status: crt_catalog(false) }], 100)
+        assert st.chat.picker.items.len() == 1 && st.chat.picker.sel == 0
+
+        // Full catalog arrives: selection snaps to the active model, not "Server default".
+        app_apply_opencode_ready(mut st, host, [OcEvent.ServerStatus { status: crt_catalog(true) }], 200)
+        assert st.chat.picker.items[st.chat.picker.sel].ref_str == "acme/beta-2"
+
+        // Once the user moves manually, a later catalog refresh preserves their chosen row by ref.
+        assert app_chat_picker_key(mut st, host, KEY_UP, KeyMods {}, 250)
+        let chosen = st.chat.picker.items[st.chat.picker.sel].ref_str.clone()
+        assert chosen == "acme/alpha-1"
+        let expanded = crt_catalog(true)
+        expanded.models = [
+            OcModelInfo { provider_id: "acme", id: "gamma-0", name: "Gamma Zero" },
+            OcModelInfo { provider_id: "acme", id: "alpha-1", name: "Alpha One" },
+            OcModelInfo { provider_id: "acme", id: "beta-2", name: "Beta Two" },
+        ]
+        app_apply_opencode_ready(mut st, host, [OcEvent.ServerStatus { status: expanded }], 300)
+        assert st.chat.picker.items[st.chat.picker.sel].ref_str == "acme/alpha-1"
+    }
+}
+
+test "Ask AI keeps the old model when OpenCode refuses a model switch (#1846)" {
+    for accept in [false, true] {
+        provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = cst_launcher()
+            let cat = crt_catalog(true)
+            st.live.http.oc.status = cat.clone()
+            st.chat.server = cat
+            app_oc_refresh_sessions(mut st, host, 1_000)
+            let seen = crt_serve_with(mut st, mut vs, host, 0, 2_000, 200, 200, false)
+            app_adopt_oc_session(mut st, mut vs, host, "ses_work", "Fix the shader", "app", 0, 3_000)
+            assert ChatState.active_model(st.chat) == "acme/alpha-1"
+
+            let beta = OcModelChoice { ref_str: "acme/beta-2", title: "Beta Two", subtitle: "acme" }
+            app_chat_picker_apply(mut st, host, beta, 4_000)
+            let code: u16 = if accept { 204 } else { 500 }
+            seen = crt_serve_with(mut st, mut vs, host, seen, 5_000, 200, code, false)
+            let (badge, _) = oc_model_badge(st.chat.server, ChatState.active_model(st.chat))
+            if accept {
+                assert badge == "Beta Two"
+                assert st.overlay.toast == "Model: Beta Two"
+            } else {
+                assert badge == "Alpha One"
+                assert st.overlay.toast.starts_with("Couldn't switch model")
+            }
+
+            // A subsequent session list refresh keeps the confirmed model.
+            app_oc_refresh_sessions(mut st, host, 6_000)
+            let _ = crt_serve_with(mut st, mut vs, host, seen, 7_000, 200, 200, false)
+            let (after_badge, _) = oc_model_badge(st.chat.server, ChatState.active_model(st.chat))
+            assert after_badge == (if accept { "Beta Two" } else { "Alpha One" })
+        } }
+    }
+}
+
+test "New Thread after adopting a session starts a fresh quick session even if delete fails (#1848)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = cst_launcher()
+        app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+        app_chat_submit(mut st, host, "first question", 1_000)
+        let seen = crt_serve_with(mut st, mut vs, host, 0, 2_000, 200, 200, true)
+        let first_sid = ChatState.session_id(st.chat)
+        assert first_sid.starts_with("ses_srv_")
+
+        app_adopt_oc_session(mut st, mut vs, host, "ses_work", "Fix the shader", "app", 0, 3_000)
+        seen = crt_serve_with(mut st, mut vs, host, seen, 4_000, 200, 200, true)
+
+        app_chat_new_thread(mut st, host, 5_000)
+        app_chat_submit(mut st, host, "second question", 6_000)
+        let _ = crt_serve_with(mut st, mut vs, host, seen, 7_000, 200, 200, true)
+        let second_sid = ChatState.session_id(st.chat)
+        assert second_sid.starts_with("ses_srv_") && second_sid != first_sid
+    } }
+}
+
+test "A model picked while the first session is being created is sent once created (#1853)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = cst_launcher()
+        let cat = crt_catalog(true)
+        st.live.http.oc.status = cat.clone()
+        st.chat.server = cat
+        st.overrides.ai_model = "acme/alpha-1"
+        st.chat.configured_model = "acme/alpha-1"
+        app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+
+        app_chat_submit(mut st, host, "first question", 1_000)
+        assert !st.chat.session_created
+        let beta = OcModelChoice { ref_str: "acme/beta-2", title: "Beta Two", subtitle: "acme" }
+        app_chat_picker_apply(mut st, host, beta, 1_500)
+
+        let seen = crt_serve_with(mut st, mut vs, host, 0, 2_000, 200, 204, false)
+        assert st.chat.session_created
+        assert ChatState.active_model(st.chat) == "acme/beta-2"
+        assert st.overlay.toast == "Model: Beta Two"
+
+        let sid = ChatState.session_id(st.chat)
+        cst_sse(mut st, mut vs, host, "{\"type\":\"session.idle\",\"data\":{\"sessionID\":\"$sid\"}}", 2_500)
+        app_chat_submit(mut st, host, "second question", 3_000)
+        let _ = crt_serve_with(mut st, mut vs, host, seen, 4_000, 200, 204, false)
+
+        let model_idx: Option<u64> = .None
+        let prompt_idxs: Vec<u64> = []
+        let reqs = HttpSimControl.requests()
+        for i: u64 in 0..reqs.len() {
+            if reqs[i].method == "POST" && reqs[i].url.ends_with("/api/session/$sid/model") {
+                model_idx = .Some(i)
+            } else if reqs[i].method == "POST" && reqs[i].url.ends_with("/api/session/$sid/prompt") {
+                prompt_idxs.push(i)
+            }
+        }
+        assert prompt_idxs.len() == 2
+        let mi = model_idx ?? { assert false; 0 }
+        assert mi < prompt_idxs[1]
+    } }
+}
+
+test "ai_clean_answer preserves outer quotes only when the source was quoted (#1854)" {
+    assert ai_clean_answer("\"You're welcome\"", "\"Your welcome\"") == "\"You're welcome\""
+    assert ai_clean_answer("“You're welcome”", "“Your welcome”") == "“You're welcome”"
+    assert ai_clean_answer("“You're welcome”", "  \"Your welcome\"  ") == "“You're welcome”"
+    assert ai_clean_answer("\"You're welcome\"", "Your welcome") == "You're welcome"
+    assert ai_clean_answer("“You're welcome”", "Your welcome") == "You're welcome"
+    assert ai_clean_answer("\"a\" and \"b\"", "a and b") == "\"a\" and \"b\""
+}
+
+test "Cyrillic table columns give wide Russian text enough room without clipping (#1876)" {
+    let cases: [(str, f32)] = [
+        ("Поддержка приложения по электронной почте и телефону", 362.0),
+        ("Подключение дополнительных модулей выполняется администратором", 444.0),
+        ("Совместимость с программным обеспечением предыдущих версий", 421.0),
+    ]
+    for (text, min_needed_pt) in cases {
+        let st = cmd_t_answer("| No. | Status |\n|---|---|\n| 1 | $text |")
+        assert st.tables.len() == 1
+        let tbl = st.tables[0]
+        let inner = tbl.col_w[1] - tbl.pad_x * 2.0
+        assert inner >= min_needed_pt || tbl.rows[1].cells[1].lines.len() > 1
+    }
+    assert chat_approx_width("шщжю", 0) > chat_approx_width("гзст", 0)
+    assert chat_approx_width("ш", 4) == CHAT_MONO_ADV
+}
+
+test "RTL Hebrew and Arabic multi-span lines and table cells order spans right-to-left (#1877)" {
+    let short_he = "אחת שתים שלוש"
+    let long_he = "אחת שתים שלוש ארבע חמש שש שבע שמונה תשע עשר אחתעשרה שתיםעשרה"
+    let bold_he = "אחת **שתים** שלוש"
+    let long_ar = "واحد اثنان ثلاثة أربعة خمسة ستة سبعة ثمانية تسعة عشرة أحدعشر اثناعشر"
+    let st = ChatState.new(1)
+    let _ = ChatState.begin_turn(mut st, long_he, 1_000)
+    let _ = ChatState.apply_batch(mut st, [
+        OcEvent.TextEnded { msg_id: "m", ordinal: 0, text: "$short_he\n\n$long_he\n\n$bold_he\n\n$long_ar\n\nThe word **שלום** stays LTR" },
+        OcEvent.Idle,
+    ], 2_000)
+
+    // User prompt is also reordered so the opening words sit to the right of the tail.
+    let user_line = st.lines[0]
+    assert user_line.is_user_header && user_line.is_rtl && user_line.spans.len() >= 2
+    assert user_line.spans[0].text.contains("שתיםעשרה")
+    assert user_line.spans[user_line.spans.len() - 1].text.starts_with("אחת")
+    assert user_line.spans[0].x_pt < user_line.spans[user_line.spans.len() - 1].x_pt
+
+    let body: Vec<ChatLine> = []
+    for ln in st.lines {
+        if !ln.is_user_header { body.push(ln.clone()) }
+    }
+    assert body.len() == 5
+    // Short single-span line stays intact.
+    assert body[0].is_rtl && body[0].spans.len() == 1 && body[0].spans[0].text == short_he
+    // Long Hebrew line: tail on the left, start on the right.
+    assert body[1].is_rtl && body[1].spans.len() >= 2
+    assert body[1].spans[0].text.contains("שתיםעשרה")
+    assert body[1].spans[body[1].spans.len() - 1].text.starts_with("אחת")
+    // Bold Hebrew line: visual LTR is [three, two, one], with boundary spaces flipped inward.
+    assert body[2].is_rtl && body[2].spans.len() == 3
+    let (l0, c0, r0) = chat_rtl_edge_spaces(body[2].spans[0])
+    let (l1, c1, r1) = chat_rtl_edge_spaces(body[2].spans[1])
+    let (l2, c2, r2) = chat_rtl_edge_spaces(body[2].spans[2])
+    assert c0 == "שלוש" && l0 == 0 && r0 == 1
+    assert c1 == "שתים" && l1 == 0 && r1 == 0
+    assert c2 == "אחת" && l2 == 1 && r2 == 0
+    // Long Arabic line: start on the right.
+    assert body[3].is_rtl && body[3].spans.len() >= 2
+    assert body[3].spans[body[3].spans.len() - 1].text.starts_with("واحد")
+    // LTR sentence containing a Hebrew word remains LTR.
+    assert !body[4].is_rtl && body[4].spans[0].text.starts_with("The word")
+
+    // Table cell with bold Hebrew also reorders spans visually.
+    let tst = cmd_t_answer("| Col |\n|---|\n| אחת **שתים** שלוש |")
+    assert tst.tables.len() == 1
+    let tline = tst.tables[0].rows[1].cells[0].lines[0]
+    assert tline.is_rtl && tline.spans.len() == 3
+    assert tline.spans[0].text.contains("שלוש") && tline.spans[2].text.contains("אחת")
+}
+
+test "CJK closing punctuation never starts a wrapped line (#1914)" {
+    let marks = ["。", "、", "，", "！", "？", "」", "』", "）", "】", "；", "："]
+    for mark in marks {
+        for count: u64 in 40..65 {
+            let md = ""
+            for _i: u64 in 0..count { md.push("漢") }
+            md.push("${mark}次の文")
+            let st = cmd_t_answer(md)
+            for ln in st.lines {
+                if ln.is_user_header || ln.spans.len() == 0 { continue }
+                assert !ln.spans[0].text.starts_with(mark)
+            }
+        }
+    }
+    // Plain ideographs still wrap across lines.
+    let plain = ""
+    for _i: u64 in 0..80 { plain.push("漢") }
+    let pst = cmd_t_answer(plain)
+    let body_lines: u64 = 0
+    for ln in pst.lines {
+        if !ln.is_user_header && ln.spans.len() > 0 { body_lines += 1 }
+    }
+    assert body_lines == 2
+
+    // Closing punctuation immediately after a bold run does not start the next line either.
+    for count: u64 in 48..58 {
+        let md = "**"
+        for _i: u64 in 0..count { md.push("漢") }
+        md.push("**。次")
+        let st = cmd_t_answer(md)
+        for ln in st.lines {
+            if ln.is_user_header || ln.spans.len() == 0 { continue }
+            assert !ln.spans[0].text.starts_with("。")
+        }
+    }
+
+    // Table cells share the same wrap token rule.
+    let cell = ""
+    for _i: u64 in 0..53 { cell.push("漢") }
+    cell.push("。次の文")
+    let wrapped = chat_tbl_wrap_cell(cell, 120.0, false)
+    assert wrapped.lines.len() > 1
+    for ln in wrapped.lines {
+        if ln.spans.len() > 0 { assert !ln.spans[0].text.starts_with("。") }
+    }
+}

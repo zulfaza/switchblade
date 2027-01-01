@@ -992,7 +992,9 @@ vertex ImageVOut image_vs(
 }
 
 // The texture holds sRGB texels the sampler reads back linear, straight alpha unless bit 0 of
-// `texels` says an external texture's are premultiplied already: premultiply, then tint.
+// `texels` says an external texture's are premultiplied already. Bit 1 marks sRGB primaries
+// (blood_ui_image uploads) converted to the Display P3 render target via the CSS Color 4 D65
+// matrix before premultiplying and tinting.
 fragment float4 image_fs(
     ImageVOut in                   [[stage_in]],
     device const ImageInst *images [[buffer(0)]],
@@ -1013,6 +1015,13 @@ fragment float4 image_fs(
     }
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float4 c = tex.sample(s, in.uv);
+    if ((texels & 2u) != 0u) {
+        c.rgb = float3(
+            0.8224620f * c.r + 0.1775380f * c.g,
+            0.0331942f * c.r + 0.9668058f * c.g,
+            0.0170826f * c.r + 0.0723974f * c.g + 0.9105199f * c.b
+        );
+    }
     float4 pm = (texels & 1u) != 0u ? c : float4(c.rgb * c.a, c.a);
     float4 out_col = pm * float4(m.tint) * clip_cov;
     if (out_col.a <= 0.0005f) discard_fragment();

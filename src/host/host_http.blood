@@ -91,6 +91,7 @@ pub struct HttpRouter {
     pub wx_suggest: WeatherSuggestNetState = WeatherSuggestNetState {}
     pub stock: StockNetState = StockNetState {}
     pub tr: TranslateNetState = TranslateNetState {}
+    pub oc_enabled: bool = true
     pub oc_env: OcEnv = OcEnv {}
     pub oc_synced_url: str = ""
     pub oc_warm_synced: bool = false
@@ -264,23 +265,6 @@ priv fn host_svg_to_png(host: HostHandle, req_id: u64, data: [u8], dest_path: st
     Shell.svg_to_png(host, req_id, data, dest_path)
 }
 
-/// Percent-encode `s` per RFC 3986 (unreserved `A-Za-z0-9-_.~` verbatim; all other bytes as `%XX`).
-priv fn http_url_encode(s: str) -> str {
-    let hex = "0123456789ABCDEF"
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
-            out.push_byte(b)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex.byte((b >> 4).to_u64() & 0x0f))
-            out.push_byte(hex.byte(b.to_u64() & 0x0f))
-        }
-    }
-    bytes_into_str(out)
-}
-
 /// Open an OpenCode session via its `opencode://session/<sid>` deep link, or on Linux/macOS CLI-only
 /// installs via `opencode --session <sid>` in a terminal. Returns false when nothing could launch.
 priv fn oc_open_session(sid: str) -> bool needs { Shell } {
@@ -301,6 +285,7 @@ priv fn app_oc_report_open_failed(mut st: LauncherState, host: HostHandle, sid: 
 
 /// Drain queued `LaunchOpenCode` requests now, copying the CLI command and showing a toast on failure.
 priv fn app_oc_flush_launches(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bool needs { Shell, Clipboard } {
+    if !app_oc_can_send(st) { st.live.http.oc_pending_launches.clear(); return false }
     if st.live.http.oc_pending_launches.len() == 0 { return true }
     let launches = std.mem.take(mut st.live.http.oc_pending_launches)
     let all_ok = true
@@ -337,14 +322,12 @@ priv fn oc_spawn_detached(cmd: std.sys.Command) -> bool needs { std.sys.Process 
     }
 }
 
-priv fn oc_start_installed(install: OcInstallKind) -> bool needs { Apps, std.sys.Fs, std.sys.Process } {
+priv fn oc_start_installed(install: OcInstallKind, env: OcEnv) -> bool needs { Apps, std.sys.Fs, std.sys.Process } {
     match install {
         OcInstallKind.App { path } => host_open_app_url_ok(path)
-        OcInstallKind.Binary { path } => {
-            let cmd = std.sys.command(path)
-            std.sys.arg(mut cmd, "serve")
-            std.sys.arg(mut cmd, "--service")
-            oc_spawn_detached(cmd)
+        OcInstallKind.Binary { path } => match oc_start_command(path, env.system_root, std.os.windows()) {
+            .Some(cmd) => oc_spawn_detached(cmd)
+            .None => false
         }
         OcInstallKind.None => false
     }
@@ -381,8 +364,8 @@ priv fn app_oc_run_effects(mut http: HttpRouter, host: HostHandle, move effs: Ve
     for eff in move effs {
         match eff {
             OcEffect.Send { op_id, spec, body } => {
-                let req_id = HttpRouter.alloc_id(mut http)
-                if host_http_send(host, req_id, spec, body.view_of()) {
+                let req_id = if http.oc_enabled { HttpRouter.alloc_id(mut http) } else { 0 }
+                if req_id != 0 && host_http_send(host, req_id, spec, body.view_of()) {
                     HttpRouter.register(mut http, req_id, HttpOwner.OpenCode { op_id })
                 } else {
                     oc_net_drop_failed_send(mut http.oc, op_id)
@@ -392,7 +375,7 @@ priv fn app_oc_run_effects(mut http: HttpRouter, host: HostHandle, move effs: Ve
             OcEffect.Cancel { op_id } => app_oc_cancel_op(mut http, host, op_id)
             OcEffect.Emit { .. } => ()
             OcEffect.LaunchOpenCode { sid } => {
-                if sid.len() > 0 { http.oc_pending_launches.push(sid.clone()) }
+                if http.oc_enabled && sid.len() > 0 { http.oc_pending_launches.push(sid.clone()) }
             }
         }
     }
@@ -400,6 +383,7 @@ priv fn app_oc_run_effects(mut http: HttpRouter, host: HostHandle, move effs: Ve
 }
 
 priv fn app_oc_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !app_oc_can_send(st) { app_oc_clear_pending(mut st.live.http); return () }
     if st.live.http.oc.quick_sids_dirty {
         st.live.http.oc.quick_sids_dirty = false
         if st.is_live() && !st.live.http.oc.quick_sids_read_failed { save_quick_sids(st.home, occ_persisted_quick_sids(st.live.http.oc)) }
@@ -444,7 +428,7 @@ priv fn app_oc_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs
         if st.is_live() {
             let env = app_oc_env_for(st)
             let inst = oc_detect_install(env)
-            if oc_start_installed(inst) {
+            if oc_start_installed(inst, env) {
                 st.live.http.oc_reprobe_at_ns = now_ns + 1_200_000_000
             } else {
                 app_refuse(mut st, "Couldn't start OpenCode", now_ns)
@@ -483,7 +467,7 @@ priv fn app_oc_sync_password(mut st: LauncherState) needs { std.sys.Fs } {
 
 /// Reload cached OpenCode credentials and reconnect SSE after a password-file write or clear.
 priv fn app_oc_on_password_changed(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, std.sys.Fs } {
-    if host.raw == 0 { return () }
+    if host.raw == 0 || !app_oc_can_send(st) { return () }
     let env = app_oc_env_for(st)
     let effs = oc_net_on_password_changed(mut st.live.http.oc, env, now_ns)
     let _ = app_oc_run_effects(mut st.live.http, host, move effs)
@@ -499,6 +483,7 @@ priv fn app_oc_set_password(mut st: LauncherState, host: HostHandle, pw: str, no
 
 /// Apply a custom OpenCode base URL (empty resets to env/default) and reconnect if it changed.
 priv fn app_oc_set_url(mut st: LauncherState, host: HostHandle, url: str, now_ns: u64) -> bool needs { Http, std.sys.Fs } {
+    if !app_oc_can_send(st) { return oc_validate_custom_url(std.text.trim(url)) is .Some }
     st.live.http.oc_synced_url = url.clone()
     let env = app_oc_env_for(st)
     let (ok, effs) = oc_net_set_url(mut st.live.http.oc, std.text.trim(url), env, now_ns)
@@ -519,6 +504,8 @@ priv fn app_oc_init(mut st: LauncherState, host: HostHandle) needs { Http, std.o
         env.home = user_home
     }
     st.live.http.oc_env = env.clone()
+    st.live.http.oc_enabled = st.overrides.opencode_enabled
+    if !st.overrides.opencode_enabled { st.chat.configured_model = st.overrides.ai_model.clone(); app_oc_sync_password(mut st); return () }
     oc_load_auth(mut st.live.http.oc.auth, env, true)
     if st.is_live() { oc_net_seed_quick_sids(mut st.live.http.oc, load_quick_sids(st.home)) }
     let now_ns = std.sys.Clock.now()
@@ -540,6 +527,7 @@ priv fn app_oc_init(mut st: LauncherState, host: HostHandle) needs { Http, std.o
 
 /// Sync panel visibility, custom URL, Settings password indicator, SSE timers, and queued effects.
 priv fn app_oc_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !st.overrides.opencode_enabled { app_oc_tick_disabled(mut st, host); return () }
     if !st.is_live() || host.raw == 0 {
         app_oc_flush(mut st, host, now_ns)
         return ()
@@ -597,6 +585,7 @@ priv fn app_oc_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
 /// Milliseconds until the next pending OpenCode reconnect, cold-SSE wait, or queued flush.
 @budget(max_heap_allocs: 0)
 priv fn app_oc_next_wait_ms(http: HttpRouter, now_ns: u64) -> u64 {
+    if !http.oc_enabled { return OC_NO_WAIT_MS }
     if http.oc_pending_launches.len() > 0 || http.oc.pending_records.len() > 0 || http.oc_pending_start || http.oc_pending_probe { return 1 }
     let w = oc_net_next_wait_ms(http.oc, now_ns)
     if http.oc_reprobe_at_ns > 0 { std.num.min(w, occ_due_ms(http.oc_reprobe_at_ns, now_ns)) } else { w }
@@ -606,34 +595,32 @@ priv fn app_oc_next_wait_ms(http: HttpRouter, now_ns: u64) -> u64 {
 priv fn app_oc_shutdown(mut st: LauncherState, host: HostHandle) needs { Http } {
     let effs = oc_net_shutdown(mut st.live.http.oc)
     let _ = app_oc_run_effects(mut st.live.http, host, move effs)
-    let _ = oc_net_drain(mut st.live.http.oc)
-    st.live.http.oc_pending_launches.clear()
-    st.live.http.oc_warm_synced = false
+    app_oc_clear_pending(mut st.live.http)
 }
 
 priv fn app_oc_list_sessions(mut st: LauncherState, host: HostHandle) -> bool needs { Http } {
-    if host.raw == 0 { return false }
+    if host.raw == 0 || !app_oc_can_send(st) { return false }
     let env = app_oc_env_for(st)
     let effs = oc_net_list_sessions(mut st.live.http.oc, env)
     effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
 }
 
 priv fn app_oc_probe(mut st: LauncherState, host: HostHandle, now_ns: u64, reload: bool) needs { Http, std.sys.Fs } {
-    if host.raw == 0 { return () }
+    if host.raw == 0 || !app_oc_can_send(st) { return () }
     let env = app_oc_env_for(st)
     let effs = oc_net_probe(mut st.live.http.oc, env, now_ns, reload)
     let _ = app_oc_run_effects(mut st.live.http, host, move effs)
 }
 
 priv fn app_oc_set_session_model(mut st: LauncherState, host: HostHandle, sid: str, model: str) -> bool needs { Http } {
-    if host.raw == 0 || sid.len() == 0 || model.len() == 0 { return false }
+    if host.raw == 0 || !app_oc_can_send(st) || sid.len() == 0 || model.len() == 0 { return false }
     let env = app_oc_env_for(st)
     let effs = oc_net_set_session_model(mut st.live.http.oc, sid, model, env)
     effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
 }
 
 priv fn app_oc_ask(mut st: LauncherState, host: HostHandle, req: OcPrompt) -> bool needs { Http } {
-    if host.raw == 0 || req.sid.len() == 0 || (req.prompt.len() == 0 && req.files.len() == 0) { return false }
+    if host.raw == 0 || !app_oc_can_send(st) || req.sid.len() == 0 || (req.prompt.len() == 0 && req.files.len() == 0) { return false }
     let env = app_oc_env_for(st)
     let effs = oc_net_ask(mut st.live.http.oc, req, env)
     let had_eff = effs.len() > 0
@@ -643,7 +630,7 @@ priv fn app_oc_ask(mut st: LauncherState, host: HostHandle, req: OcPrompt) -> bo
 }
 
 priv fn app_oc_generate_text(mut st: LauncherState, host: HostHandle, seq: u64, prompt: str, model: str) -> bool needs { Http } {
-    if host.raw == 0 || seq == 0 || prompt.len() == 0 { return false }
+    if host.raw == 0 || !app_oc_can_send(st) || seq == 0 || prompt.len() == 0 { return false }
     let env = app_oc_env_for(st)
     let effs = oc_net_generate_text(mut st.live.http.oc, seq, prompt, model, env)
     if effs.len() == 0 { return false }
@@ -658,7 +645,7 @@ priv fn app_oc_cancel_generate(mut st: LauncherState, host: HostHandle) needs { 
 }
 
 priv fn app_oc_prompt(mut st: LauncherState, host: HostHandle, req: OcPrompt) -> bool needs { Http } {
-    if host.raw == 0 || req.sid.len() == 0 || req.prompt.len() == 0 { return false }
+    if host.raw == 0 || !app_oc_can_send(st) || req.sid.len() == 0 || req.prompt.len() == 0 { return false }
     let env = app_oc_env_for(st)
     let effs = oc_net_prompt(mut st.live.http.oc, req, env)
     let had_eff = effs.len() > 0
@@ -668,35 +655,35 @@ priv fn app_oc_prompt(mut st: LauncherState, host: HostHandle, req: OcPrompt) ->
 }
 
 priv fn app_oc_interrupt(mut st: LauncherState, host: HostHandle, sid: str) needs { Http } {
-    if host.raw == 0 || sid.len() == 0 { return () }
+    if host.raw == 0 || !app_oc_can_send(st) || sid.len() == 0 { return () }
     let env = app_oc_env_for(st)
     let effs = oc_net_interrupt(mut st.live.http.oc, sid, env)
     let _ = app_oc_run_effects(mut st.live.http, host, move effs)
 }
 
 priv fn app_oc_delete(mut st: LauncherState, host: HostHandle, sid: str) needs { Http } {
-    if host.raw == 0 || sid.len() == 0 { return () }
+    if host.raw == 0 || !app_oc_can_send(st) || sid.len() == 0 { return () }
     let env = app_oc_env_for(st)
     let effs = oc_net_delete(mut st.live.http.oc, sid, env)
     let _ = app_oc_run_effects(mut st.live.http, host, move effs)
 }
 
 priv fn app_oc_unrestrict(mut st: LauncherState, host: HostHandle, sid: str) needs { Http } {
-    if host.raw == 0 || sid.len() == 0 { return () }
+    if host.raw == 0 || !app_oc_can_send(st) || sid.len() == 0 { return () }
     let env = app_oc_env_for(st)
     let effs = oc_net_unrestrict(mut st.live.http.oc, sid, env)
     let _ = app_oc_run_effects(mut st.live.http, host, move effs)
 }
 
 priv fn app_oc_graduate(mut st: LauncherState, host: HostHandle, sid: str, title: str, dir: str) -> bool needs { Http } {
-    if host.raw == 0 || sid.len() == 0 { return false }
+    if host.raw == 0 || !app_oc_can_send(st) || sid.len() == 0 { return false }
     let env = app_oc_env_for(st)
     let effs = oc_net_graduate(mut st.live.http.oc, sid, title, dir, env)
     effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
 }
 
 priv fn app_oc_reply_permission(mut st: LauncherState, host: HostHandle, req: OcPermReply) -> bool needs { Http } {
-    if host.raw == 0 || req.sid.len() == 0 || req.decision.len() == 0 { return false }
+    if host.raw == 0 || !app_oc_can_send(st) || req.sid.len() == 0 || req.decision.len() == 0 { return false }
     let env = app_oc_env_for(st)
     let effs = oc_net_reply_permission(mut st.live.http.oc, req, env)
     effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
@@ -751,7 +738,7 @@ priv fn app_http_on_ready(mut st: LauncherState, mut vs: LauncherViewState, host
                         lp_recs.push(rec)
                     }
                 }
-                HttpOwner.OpenCode { op_id } => {
+                HttpOwner.OpenCode { op_id } => if app_oc_can_send(st) {
                     let env = app_oc_env_for(st)
                     let effs = oc_net_on_http(mut st.live.http.oc, op_id, events[i], env, now_ns)
                     let _ = app_oc_run_effects(mut st.live.http, host, move effs)

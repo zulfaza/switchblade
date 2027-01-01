@@ -496,3 +496,64 @@ test "first live quick-chat submit reserves the next session generation so a res
         }
     }
 }
+
+priv fn ost_serve_refresh(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    from: u64,
+    now_ns: u64,
+    perm_status: u16,
+    perm_body: str,
+) -> u64 needs { AppServices, HttpSimControl, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    app_oc_refresh_sessions(mut st, host, now_ns)
+    let i = from
+    loop {
+        let reqs = HttpSimControl.requests()
+        if i >= reqs.len() { return i }
+        let req = reqs[i].clone()
+        let ev = if req.url.contains("/permission") {
+            sim_http_resp(req.req_id, perm_status, perm_body, 0)
+        } else if req.url.contains("/api/session/active") {
+            sim_http_resp(req.req_id, 200, "{\"data\":{\"ses_work\":true}}", 0)
+        } else if req.url.contains("/api/session?") {
+            sim_http_resp(req.req_id, 200, cst_default_sessions(), 0)
+        } else {
+            sim_http_resp(req.req_id, 200, "{\"data\":{}}", 0)
+        }
+        HttpSimControl.push_event(ev, false)
+        app_http_on_ready(mut st, mut vs, host, now_ns + 1_000)
+        i += 1
+    }
+}
+
+test "session refresh clears stale permission only when /permission probe succeeds empty (#1841)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = cst_launcher()
+        let open_perm = "{\"data\":[{\"id\":\"per_99\",\"action\":\"bash\"}]}"
+
+        // Initial refresh sees a pending permission.
+        let seen = ost_serve_refresh(mut st, mut vs, host, 0, 1_000, 200, open_perm)
+        assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == Option<OcStatus>.Some(OcStatus.Permission)
+        assert oc_sessions_perm_id_for(st.live.oc_sessions, "ses_work") == "per_99"
+
+        // A failed or malformed /permission probe must keep the known pending request.
+        seen = ost_serve_refresh(mut st, mut vs, host, seen, 10_000_000_000, 500, "")
+        assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == Option<OcStatus>.Some(OcStatus.Permission)
+        assert oc_sessions_perm_id_for(st.live.oc_sessions, "ses_work") == "per_99"
+
+        seen = ost_serve_refresh(mut st, mut vs, host, seen, 20_000_000_000, 200, "not-json")
+        assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == Option<OcStatus>.Some(OcStatus.Permission)
+        assert oc_sessions_perm_id_for(st.live.oc_sessions, "ses_work") == "per_99"
+
+        // A valid empty /permission reply clears the stale approval state back to Busy.
+        let _ = ost_serve_refresh(mut st, mut vs, host, seen, 30_000_000_000, 200, "{\"data\":[]}")
+        assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == Option<OcStatus>.Some(OcStatus.Busy)
+        assert oc_sessions_perm_id_for(st.live.oc_sessions, "ses_work") == ""
+        if oc_widget_summary(st.live.oc_sessions) is .Some((badge, _, _, _)) {
+            assert !badge.contains("approval")
+        }
+    } }
+}

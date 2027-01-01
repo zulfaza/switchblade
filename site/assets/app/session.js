@@ -5,7 +5,7 @@
 const unused = [
   'blood_ui_a11y_update', 'blood_ui_font_metrics', 'blood_ui_gpu_fence', 'blood_ui_measure_text', 'blood_ui_poll',
   'blood_ui_poll_live', 'blood_ui_post_event', 'blood_ui_present_frame', 'blood_ui_set_ime_cursor',
-  'blood_ui_toggle_fullscreen', 'close', 'lstat', 'open',
+  'blood_ui_toggle_fullscreen', 'close', 'fstat', 'lstat', 'open', 'read',
 ]
 
 const KIND = { tick: 1, move: 3, down: 4, up: 5, scroll: 6, key: 7, text: 8, menu: 9, mods: 14 }
@@ -17,10 +17,11 @@ export const KEY = {
   Delete: 63272, Home: 63273, End: 63275, PageUp: 63276, PageDown: 63277,
 }
 export const MOD = { cmd: 1, shift: 2, alt: 4, ctrl: 8 }
+const PLATFORM = { mac: 0, linux: 1, win: 2 }
 const EMITS = ['', 'open', 'copy', 'toast', 'hidden', 'join', 'quit', 'state', 'secret', 'paste']
 
 export async function session(source, {
-  measure, present, emit, clock = () => performance.now(), wall = () => Date.now(), zone = () => new Date().getTimezoneOffset() * -60,
+  measure, present, emit, platform = 'mac', clock = () => performance.now(), wall = () => Date.now(), zone = () => new Date().getTimezoneOffset() * -60,
 }) {
   let memory, frames = 0, copyRequested = false
   const events = [], requests = []
@@ -81,7 +82,7 @@ export async function session(source, {
   const { exports: wasm } = await WebAssembly.instantiate(module, { env })
   memory = wasm.memory
   wasm.__wasm_call_ctors?.()
-  const id = wasm.start()
+  const id = wasm.start(PLATFORM[platform] ?? 0)
   const send = (kind, mods = 0, a = 0, b = 0) => { events.push([kind, mods, Math.round(a), Math.round(b)]) }
   return {
     imports: Object.keys(env),

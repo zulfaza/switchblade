@@ -191,7 +191,45 @@ priv fn ext_format_diagnostic(d: ExtDiagnostic) -> str {
     "${d.line}:${d.code}: ${d.message}"
 }
 
-/// Valid `[a-z0-9][a-z0-9_-]*` slug / command identifier (1..64 ASCII bytes).
+/// True when `s` is a reserved Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
+/// `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`), matched ASCII case-insensitively.
+@budget(max_heap_allocs: 0)
+priv fn ext_is_win_reserved_name(s: str) -> bool {
+    let n = s.len()
+    if n == 3 {
+        return s.eq_ignore_ascii_case("con")
+            || s.eq_ignore_ascii_case("prn")
+            || s.eq_ignore_ascii_case("aux")
+            || s.eq_ignore_ascii_case("nul")
+    }
+    if n == 4 {
+        let d = s.byte(3)
+        if d < '1' || d > '9' { return false }
+        let p = s[0..3]
+        return p.eq_ignore_ascii_case("com") || p.eq_ignore_ascii_case("lpt")
+    }
+    if n == 6 { return s.eq_ignore_ascii_case("conin$") }
+    if n == 7 { return s.eq_ignore_ascii_case("conout$") }
+    false
+}
+
+/// True when a single path segment maps to a reserved Windows device name.
+/// Win32 strips everything from the first `.` and trailing spaces before matching DOS device names.
+@budget(max_heap_allocs: 0)
+priv fn ext_is_win_reserved_segment(seg: str) -> bool {
+    let end: u64 = seg.len()
+    for i: u64 in 0..seg.len() {
+        if seg.byte(i) == '.' {
+            end = i
+            break
+        }
+    }
+    while end > 0 && seg.byte(end - 1) == ' ' { end = end - 1 }
+    ext_is_win_reserved_name(seg[0..end])
+}
+
+/// Valid `[a-z0-9][a-z0-9_-]*` slug / command identifier (1..64 ASCII bytes), excluding reserved
+/// Windows device names so plugins stay portable across platforms.
 @budget(max_heap_allocs: 0)
 priv fn ext_slug_valid(s: str) -> bool {
     if s.len() == 0 || s.len() > 64 { return false }
@@ -201,7 +239,16 @@ priv fn ext_slug_valid(s: str) -> bool {
         let b = s.byte(i)
         if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_') { return false }
     }
-    true
+    !ext_is_win_reserved_name(s)
+}
+
+/// Explain why a non-empty slug or manifest identifier failed `ext_slug_valid`.
+priv fn ext_slug_invalid_msg(kind: str, s: str) -> str {
+    if ext_is_win_reserved_name(s) {
+        "$kind '$s' is a reserved Windows device name"
+    } else {
+        "$kind '$s' must match [a-z0-9][a-z0-9_-]*"
+    }
 }
 
 /// RFC-3986 unreserved percent-encoding (`[A-Za-z0-9-._~]` stay literal; all other UTF-8 bytes encode as `%XX`).

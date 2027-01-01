@@ -5,7 +5,7 @@
 // (os_linux_scripts.c audio + media_linux.c), keeping their exact C signatures, TSV wire formats
 // and async request/drain conventions:
 //   audio_read          "VOL\t<pct>\t<muted>\t<has_vol>\n" then
-//                       "DEV\t<id>\t<in|out>\t<default>\t<transport>\t<name>\n" per endpoint
+//                       "DEV\t<id>\t<in|out>\t<default>\t<transport>\t<name>[\t\t<group_hash>]\n" per endpoint
 //   audio_set_default   undocumented IPolicyConfig::SetDefaultEndpoint (console/multimedia/comms)
 //   audio_set_volume    IAudioEndpointVolume master volume scalar, unmutes when pct > 0
 //   audio_set_mute      IAudioEndpointVolume mute flag, falling back to a 0/restore volume
@@ -86,6 +86,11 @@ static const PROPERTYKEY k_pkey_friendly_name = {
 };
 static const PROPERTYKEY k_pkey_enumerator_name = {
     { 0xA45C254E, 0xDF1C, 0x4EFD, { 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0 } }, 24
+};
+// DEVPKEY_Device_ContainerId ({8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c}, 2): shared across the render
+// and capture endpoints of one physical headset, distinct across two identical headsets.
+static const PROPERTYKEY k_pkey_container_id = {
+    { 0x8C7ED206, 0x3F8A, 0x4827, { 0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C } }, 2
 };
 
 // ============================================================================
@@ -225,6 +230,31 @@ static void sb_prop_string(IMMDevice *dev, const PROPERTYKEY *key, wchar_t *out,
     IPropertyStore_Release(ps);
 }
 
+static bool sb_prop_container_hash(IMMDevice *dev, char out_hex[SB_AUDIO_GROUP_HEX + 1u]) {
+    if (!out_hex) return false;
+    out_hex[0] = '\0';
+    IPropertyStore *ps = NULL;
+    if (!dev || FAILED(IMMDevice_OpenPropertyStore(dev, STGM_READ, &ps)) || !ps) return false;
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    GUID g;
+    memset(&g, 0, sizeof(g));
+    bool have = false;
+    if (SUCCEEDED(IPropertyStore_GetValue(ps, &k_pkey_container_id, &pv))) {
+        if (pv.vt == VT_CLSID && pv.puuid) {
+            g = *pv.puuid;
+            have = true;
+        } else if (pv.vt == VT_LPWSTR && pv.pwszVal && SUCCEEDED(CLSIDFromString(pv.pwszVal, &g))) {
+            have = true;
+        }
+    }
+    PropVariantClear(&pv);
+    IPropertyStore_Release(ps);
+    if (!have) return false;
+    return sb_audio_container_group_hash((uint32_t)g.Data1, (uint16_t)g.Data2, (uint16_t)g.Data3,
+                                         g.Data4, out_hex);
+}
+
 // The macOS transport vocabulary, inferred from the endpoint's enumerator (USB / BTHENUM / HDAUDIO
 // / SWD) with the friendly name as a Bluetooth fallback.
 static const char *sb_transport_word(const wchar_t *enumerator, const wchar_t *friendly) {
@@ -286,10 +316,19 @@ static size_t sb_append_endpoints(uint8_t *buf, size_t cap, size_t off, IMMDevic
             char clean[SB_AUDIO_NAME_MAX];
             sb_tsv_from_wide(name, clean, sizeof(clean));
             if (clean[0]) {
-                off = sb_append(buf, cap, off, "DEV\t%lu\t%s\t%d\t%s\t%s\n",
-                                (unsigned long)sb_device_hash(id), input ? "in" : "out",
-                                is_default ? 1 : 0,
-                                sb_transport_word(enumerator, name), clean);
+                char group_hex[SB_AUDIO_GROUP_HEX + 1u];
+                bool has_group = sb_prop_container_hash(dev, group_hex);
+                if (has_group) {
+                    off = sb_append(buf, cap, off, "DEV\t%lu\t%s\t%d\t%s\t%s\t\t%s\n",
+                                    (unsigned long)sb_device_hash(id), input ? "in" : "out",
+                                    is_default ? 1 : 0,
+                                    sb_transport_word(enumerator, name), clean, group_hex);
+                } else {
+                    off = sb_append(buf, cap, off, "DEV\t%lu\t%s\t%d\t%s\t%s\n",
+                                    (unsigned long)sb_device_hash(id), input ? "in" : "out",
+                                    is_default ? 1 : 0,
+                                    sb_transport_word(enumerator, name), clean);
+                }
                 (*emitted)++;
             }
         }
@@ -339,6 +378,10 @@ uint64_t switchblade_mac_audio_read(uint8_t *buf, uint64_t cap) {
     }
     sb_com_leave(&com);
     return rc;
+}
+
+uint64_t switchblade_mac_audio_read_passive(uint8_t *buf, uint64_t cap) {
+    return switchblade_mac_audio_read(buf, cap);
 }
 
 // ============================================================================

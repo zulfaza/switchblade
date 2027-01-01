@@ -28,11 +28,19 @@ static inline NSData *sb_clip_blob_copy_ns(NSString *path) {
     return [NSData dataWithBytesNoCopy:buf length:len freeWhenDone:YES];
 }
 
-static inline CGImageSourceRef sb_clip_blob_image_source(const uint8_t *path, size_t path_len) {
+static inline NSData *sb_clip_blob_copy_wiping_data(const uint8_t *path, size_t path_len) {
     size_t len = 0u;
     uint8_t *buf = sb_clip_blob_copy((const char *)path, path_len, &len);
-    if (!buf) return NULL;
-    NSData *data = [NSData dataWithBytesNoCopy:buf length:len freeWhenDone:YES];
+    if (!buf) return nil;
+    return [[NSData alloc] initWithBytesNoCopy:buf length:len deallocator:^(void *bytes, NSUInteger n) {
+        sb_clip_blob_wipe(bytes, (size_t)n);
+        free(bytes);
+    }];
+}
+
+static inline CGImageSourceRef sb_clip_blob_image_source(const uint8_t *path, size_t path_len) {
+    NSData *data = sb_clip_blob_copy_wiping_data(path, path_len);
+    if (!data) return NULL;
     NSDictionary *opts = @{ (__bridge NSString *)kCGImageSourceShouldCache: @NO };
     return CGImageSourceCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)opts);
 }

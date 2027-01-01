@@ -12,9 +12,10 @@ enum {
     KNOB_PRIMARY_COUNT = 5,
     KNOB_SLIDER_COUNT  = 12,
     KNOB_SWATCH_COUNT  = 7,
-    KNOB_THEME_COUNT   = 5,
-    KNOB_CUSTOM_COUNT  = 6,
-    KNOB_CUSTOM_ID_BASE = 4,
+    KNOB_THEME_COUNT       = 5,
+    KNOB_MAX_SAVED_PRESETS = 64,
+    KNOB_CUSTOM_ID_BASE    = 4,
+    KNOB_SAVED_ID_BASE     = 16,
 };
 
 typedef struct {
@@ -41,9 +42,22 @@ static const KnobRowSpec kKnobSpecs[KNOB_SLIDER_COUNT] = {
     { "Pill Rim",       0.00f, 0.06f,  2, offsetof(SwitchbladeGlassKnobs, pill_rim)       },
 };
 
-// The bit of SwitchbladeGlassKnobs.preset_id that says the launcher is drawing its Light theme
-// (GLASS_KNOBS_LIGHT_BIT in src/glass.blood), so the grid previews the presets' Light forms.
+// Low 10 bits of SwitchbladeGlassKnobs.preset_id carry the active preset ID (0..=1023).
+// Bit 10 says the launcher is drawing its Light theme (GLASS_KNOBS_LIGHT_BIT in src/ui/glass.blood).
+// Bit 11 is reserved for explicit theme.toml surface alpha on Linux (GLASS_KNOBS_SURFACE_ALPHA_BIT).
+// Bits 14..16 are reserved for the Windows DWM backdrop.
+#define KNOB_PRESET_ID_MASK        0x3FFu
 #define KNOB_LIGHT_APPEARANCE_BIT 0x400u
+// Bit 24 marks an explicit fill_rgb/rim_rgb so #000000 is distinct from unset 0 (GLASS_KNOBS_RGB_SET_BIT).
+#define KNOB_RGB_SET_BIT          0x01000000u
+#define KNOB_RGB_MASK             0x00FFFFFFu
+
+static inline uint32_t knobs_pack_rgb(uint32_t rgb24) {
+    return KNOB_RGB_SET_BIT | (rgb24 & KNOB_RGB_MASK);
+}
+static inline uint32_t knobs_unpack_rgb(uint32_t packed, uint32_t fallback) {
+    return packed ? (packed & KNOB_RGB_MASK) : fallback;
+}
 
 // The built-in presets as the grid shows them, airiest to densest: name, preset ID, then the dot
 // each wears in the Dark and in the Light theme (how the glass looks over a mid-gray desktop, and

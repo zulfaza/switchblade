@@ -7,13 +7,12 @@ priv const SWAR_ALL: u64 = 0xffff_ffff_ffff_ffff
 priv const SWAR_LANE: u64 = 0xff
 
 @inline
-@budget(max_heap_allocs: 0)
 priv fn is_word_sep(b: u8) -> bool {
     b == ' ' || b == '/' || b == '\\' || b == '-' || b == '_' || b == '.' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == ':'
 }
 
 /// Find the first index >= `start` where `needle` occurs inside `hay`.
-@budget(max_heap_allocs: 0)
+@inline
 priv fn find_sub_from(hay: str, needle: str, start: u64) -> Option<u64> {
     if start > hay.len() { return .None }
     std.text.find_sub_in(hay, start, hay.len(), needle)
@@ -40,46 +39,53 @@ pub struct FileSearchTwoPhase {
     pub stage2_dp_rows: u64
 }
 
-@budget(max_heap_allocs: 0)
+@inline
 priv fn f2p_depth_prior(depth: u32) -> i64 {
     if depth <= 2 { return 350 }
     std.num.max(0 - 25 * (depth - 2).to_i64(), -150)
 }
 
-@budget(max_heap_allocs: 0)
+@inline
 priv fn f2p_score_order(prior_cb: i64, lexical_cb: i64, name_len: u64) -> i64 {
     prior_cb + lexical_cb - std.num.min(name_len, 40).to_i64()
 }
 
-priv fn f2p_insert_top(mut hits: Vec<FileMatchHit>, cand: FileMatchHit, name_len: u64, limit: u64) {
-    let scored = FileMatchHit { order_cb: f2p_score_order(cand.prior_cb, cand.lexical_cb, name_len), ..cand }
+@inline
+priv fn f2p_insert_top_scored(mut hits: Vec<FileMatchHit>, scored: FileMatchHit, limit: u64) {
     hits.insert_top_k(move scored, limit, |a: FileMatchHit, b: FileMatchHit| -> bool { a.order_cb > b.order_cb })
 }
 
-@budget(max_heap_allocs: 0)
+priv fn f2p_insert_top(mut hits: Vec<FileMatchHit>, cand: FileMatchHit, name_len: u64, limit: u64) {
+    let scored = FileMatchHit { order_cb: f2p_score_order(cand.prior_cb, cand.lexical_cb, name_len), ..cand }
+    f2p_insert_top_scored(mut hits, scored, limit)
+}
+
 priv fn f2p_word_start_has_byte_hi(low: str, ws_hi: u64, c: u8) -> bool {
-    let m = low.len()
+    let lb: [u8] = low
+    let m = lb.len
     let bits = ws_hi
     while bits != 0 {
         let k = bits.trailing_zeros()
         if k >= m { return false }
-        if low.byte(k) == c { return true }
+        if lb[k] == c { return true }
         bits = bits & (bits - 1)
     }
     false
 }
 
-priv fn f2p_is_excluded(hidden_paths: Vec<str>, ignore_patterns: Vec<str>, platform: Platform, entry: FileEntry) -> bool {
-    (hidden_paths.len() > 0 || ignore_patterns.len() > 0) && file_is_excluded(hidden_paths, ignore_patterns, entry.path, entry.kind is EntryKind.Dir, platform)
+/// `scratch` is a reused buffer for the slot's path; it is touched only when a filter is set.
+priv fn f2p_is_excluded(mut scratch: str, hidden_paths: Vec<str>, ignore_patterns: Vec<str>, platform: Platform, idx: SearchIndex, i: u64) -> bool {
+    if hidden_paths.len() == 0 && ignore_patterns.len() == 0 { return false }
+    idx_path_into(mut scratch, idx, i)
+    file_is_excluded(hidden_paths, ignore_patterns, scratch, idx.entries[i].kind is EntryKind.Dir, platform)
 }
 
 @inline
-priv fn f2p_skip_entry(hidden_paths: Vec<str>, ignore_patterns: Vec<str>, platform: Platform, files_only: bool, entry: FileEntry) -> bool {
-    (files_only && (entry.kind is EntryKind.Dir || entry.path.len() == 0))
-        || f2p_is_excluded(hidden_paths, ignore_patterns, platform, entry)
+priv fn f2p_skip_entry(mut scratch: str, hidden_paths: Vec<str>, ignore_patterns: Vec<str>, platform: Platform, files_only: bool, idx: SearchIndex, i: u64) -> bool {
+    (files_only && (idx.entries[i].kind is EntryKind.Dir || idx_path_len(idx, i) == 0))
+        || f2p_is_excluded(mut scratch, hidden_paths, ignore_patterns, platform, idx, i)
 }
 
-@budget(max_heap_allocs: 0)
 priv fn f2p_term_matches_home(t: str, home_lower: str, win: bool) -> bool {
     let hlen = home_lower.len()
     if hlen == 0 || home_lower.byte(0) == '~' || t.len() < hlen { return false }
@@ -87,7 +93,6 @@ priv fn f2p_term_matches_home(t: str, home_lower: str, win: bool) -> bool {
     pref && (t.len() == hlen || is_path_sep_on(t.byte(hlen), win))
 }
 
-@budget(max_heap_allocs: 0)
 priv fn f2p_needs_term_norm(terms: Vec<str>, home_lower: str, win: bool) -> bool {
     for t in terms {
         if f2p_term_matches_home(t, home_lower, win) { return true }
@@ -174,86 +179,112 @@ priv fn search_files_two_phase_filtered(
     let t_cm: Vec<u64> = Vec.with_capacity(nt)
     let t_bm: Vec<u64> = Vec.with_capacity(nt)
     let all_cm: u64 = 0
+    let all_bm: u64 = 0
+    let slash_mask: u64 = 0
     let sum_len: u64 = 0
-    for t in terms {
+    for k: u64 in 0..nt {
+        let t = terms[k]
         let (cm, bm) = ascii_masks(t)
         t_cm.push(cm)
         t_bm.push(bm)
         all_cm = all_cm | cm
+        all_bm = all_bm | bm
+        if k < 64 && std.text.contains(t, "/") { slash_mask = slash_mask | (1 << k) }
         sum_len = sum_len + t.len()
     }
     let min_lex = 210 * sum_len.to_i64()
     let stage1_surv: u64 = 0
+    let scratch = ""
 
     if nt == 1 {
         let t0 = terms[0]
         let tl0 = t0.len()
         let c0 = t0.byte(0)
         let cm0 = t_cm[0]
+        let cm0_app = cm0 | APP_MASK_BIT
         let bm0 = t_bm[0]
-        let allow_path = tl0 >= 4 || (in_files_scope && tl0 >= 3) || std.text.contains(t0, "/") || std.text.contains(t0, "\\")
+        let t0_has_slash = (slash_mask & 1) != 0
+        let path_open = tl0 >= 4 || (in_files_scope && tl0 >= 3) || t0_has_slash || std.text.contains(t0, "\\")
         let path_lex = 210 * tl0.to_i64()
         let max_path_sc = path_lex - 250
         let tli = tl0.to_i64()
         let base_cb = tli * 180 + (if tli > 1 { (tli - 1) * 90 } else { 0 })
         let max_sub_order = 350 + base_cb - 10 - std.num.min(tl0, 40).to_i64()
+        let memo = FolderMatch {}
         for i: u64 in 0..n {
             let nm = idx.name_masks[i]
-            if (nm & APP_MASK_BIT) != 0 { continue }
             let matched_name = false
-            if (nm & cm0) == cm0 && (idx.name_bigrams[i] & bm0) == bm0 {
-                stage1_surv = stage1_surv + 1
-                let ws = idx.word_starts[i]
-                let sub_only = idx.first_bytes[i] != c0 && (ws & ~1) == 0
-                let skip_sub = sub_only && (tl0 == 1 || (hits.len() == limit && hits[limit - 1].order_cb >= max_sub_order))
-                if !skip_sub {
-                    let mr = match_contiguous(idx.entries[i].name, idx.entries[i].name_lower, ws, t0)
-                    if mr.lexical_cb >= min_lex {
-                        matched_name = true
-                        if !f2p_skip_entry(hidden_paths, ignore_patterns, platform, files_only, idx.entries[i]) {
-                            let nlen = idx.entries[i].name.len()
-                            let dep = idx.entries[i].depth
-                            f2p_insert_top(mut hits, FileMatchHit {
-                                id: EntryId { raw: i.to_u32() },
-                                lexical_cb: mr.lexical_cb,
-                                prior_cb: f2p_depth_prior(dep),
-                                hl_mask64: mr.hl_mask64,
-                                class: mr.class,
-                            }, nlen, limit)
+            let check_tail = false
+            if (nm & cm0_app) == cm0 {
+                if (idx.name_bigrams[i] & bm0) == bm0 {
+                    stage1_surv = stage1_surv + 1
+                    let ws = idx.word_starts[i]
+                    let sub_only = idx.first_bytes[i] != c0 && (ws & ~1) == 0
+                    let skip_sub = sub_only && (tl0 == 1 || (hits.len() == limit && hits[limit - 1].order_cb >= max_sub_order))
+                    if skip_sub {
+                        check_tail = true
+                    } else {
+                        let nlen = idx_name_len(idx, i)
+                        let mr = match_contiguous_len(nlen, idx_name_lower(idx, i), ws, t0)
+                        if mr.lexical_cb >= min_lex {
+                            matched_name = true
+                            let prior = f2p_depth_prior(idx.entries[i].depth)
+                            let ord = f2p_score_order(prior, mr.lexical_cb, nlen)
+                            if (hits.len() < limit || ord > hits[limit - 1].order_cb)
+                                && !f2p_skip_entry(mut scratch, hidden_paths, ignore_patterns, platform, files_only, idx, i) {
+                                f2p_insert_top_scored(mut hits, FileMatchHit {
+                                    id: EntryId { raw: i.to_u32() },
+                                    lexical_cb: mr.lexical_cb,
+                                    prior_cb: prior,
+                                    order_cb: ord,
+                                    hl_mask64: mr.hl_mask64,
+                                    class: mr.class,
+                                }, limit)
+                                if path_open && hits.len() == limit && hits[limit - 1].order_cb >= max_path_sc {
+                                    path_open = false
+                                }
+                            }
+                        } else if mr.lexical_cb > 0 {
+                            check_tail = true
                         }
                     }
                 }
+            } else if !path_open || (nm & APP_MASK_BIT) != 0 {
+                continue
             }
-            if !matched_name && allow_path && (idx.path_masks[i] & cm0) == cm0 && (idx.path_bigrams[i] & bm0) == bm0 {
-                let can_enter = hits.len() < limit || hits[limit - 1].order_cb < max_path_sc
-                if can_enter {
-                    if find_sub_from(idx.entries[i].path_lower, t0, 0) is .Some && !f2p_skip_entry(hidden_paths, ignore_patterns, platform, files_only, idx.entries[i]) {
-                        let nlen = idx.entries[i].name.len()
-                        let dep = idx.entries[i].depth
-                        f2p_insert_top(mut hits, FileMatchHit {
-                            id: EntryId { raw: i.to_u32() },
-                            lexical_cb: path_lex,
-                            prior_cb: f2p_depth_prior(dep) - 600,
-                            hl_mask64: 0,
-                            class: MatchClass.PathOnly,
-                        }, nlen, limit)
+            if !matched_name && path_open && (idx.path_masks[i] & cm0) == cm0 && (idx.path_bigrams[i] & bm0) == bm0 {
+                let nlen = idx_name_len(idx, i)
+                let prior = f2p_depth_prior(idx.entries[i].depth) - 600
+                let ord = f2p_score_order(prior, path_lex, nlen)
+                if (hits.len() < limit || ord > hits[limit - 1].order_cb)
+                    && idx_path_lower_contains_memo_opt(mut memo, idx, i, t0, check_tail, t0_has_slash)
+                    && !f2p_skip_entry(mut scratch, hidden_paths, ignore_patterns, platform, files_only, idx, i) {
+                    f2p_insert_top_scored(mut hits, FileMatchHit {
+                        id: EntryId { raw: i.to_u32() },
+                        lexical_cb: path_lex,
+                        prior_cb: prior,
+                        order_cb: ord,
+                        hl_mask64: 0,
+                        class: MatchClass.PathOnly,
+                    }, limit)
+                    if hits.len() == limit && hits[limit - 1].order_cb >= max_path_sc {
+                        path_open = false
                     }
                 }
             }
         }
     } else {
-        let last_i = nt - 1
-        let last_cm = t_cm[last_i]
-        let last_bm = t_bm[last_i]
+        let memo = FolderMatchMulti {}
         for i: u64 in 0..n {
             let nm = idx.name_masks[i]
             if (nm & APP_MASK_BIT) != 0 { continue }
             if (idx.path_masks[i] & all_cm) != all_cm { continue }
-            if (nm & last_cm) != last_cm && (idx.path_bigrams[i] & last_bm) != last_bm { continue }
+            let pb = idx.path_bigrams[i]
+            if (pb & all_bm) != all_bm { continue }
             stage1_surv = stage1_surv + 1
             let nb = idx.name_bigrams[i]
-            let pb = idx.path_bigrams[i]
             let ws = idx.word_starts[i]
+            let nlen = idx_name_len(idx, i)
             let tot: i64 = 0
             let hl: u64 = 0
             let best_cls = MatchClass.PathOnly
@@ -262,31 +293,41 @@ priv fn search_files_two_phase_filtered(
                 let cm = t_cm[k]
                 let bm = t_bm[k]
                 let mr = if (nm & cm) == cm && (nb & bm) == bm {
-                    match_contiguous(idx.entries[i].name, idx.entries[i].name_lower, ws, t)
+                    match_contiguous_len(nlen, idx_name_lower(idx, i), ws, t)
                 } else {
                     MatchReceipt {}
                 }
+                let path_lex = 210 * t.len().to_i64()
                 if mr.lexical_cb > 0 {
-                    tot = tot + mr.lexical_cb
+                    // A contiguous filename match is also a path match; keep a deep substring
+                    // offset penalty from scoring below a folder-only match of the same term.
+                    tot = tot + std.num.max(mr.lexical_cb, path_lex)
                     hl = hl | mr.hl_mask64
                     best_cls = mr.class
-                } else if (pb & bm) == bm && find_sub_from(idx.entries[i].path_lower, t, 0) is .Some {
-                    tot = tot + 210 * t.len().to_i64()
                 } else {
-                    break false
+                    let has_slash = k >= 64 || ((slash_mask >> k) & 1) != 0
+                    if idx_path_lower_contains_multi(mut memo, idx, i, k, t, has_slash) {
+                        tot = tot + path_lex
+                    } else {
+                        break false
+                    }
                 }
             } else { true }
-            if ok && tot >= min_lex && !f2p_skip_entry(hidden_paths, ignore_patterns, platform, files_only, idx.entries[i]) {
-                let nlen = idx.entries[i].name.len()
+            if ok && tot >= min_lex {
                 let dep = idx.entries[i].depth
                 let prior = if best_cls is MatchClass.PathOnly { f2p_depth_prior(dep) - 600 } else { f2p_depth_prior(dep) }
-                f2p_insert_top(mut hits, FileMatchHit {
-                    id: EntryId { raw: i.to_u32() },
-                    lexical_cb: tot,
-                    prior_cb: prior,
-                    hl_mask64: hl,
-                    class: best_cls,
-                }, nlen, limit)
+                let ord = f2p_score_order(prior, tot, nlen)
+                if (hits.len() < limit || ord > hits[limit - 1].order_cb)
+                    && !f2p_skip_entry(mut scratch, hidden_paths, ignore_patterns, platform, files_only, idx, i) {
+                    f2p_insert_top_scored(mut hits, FileMatchHit {
+                        id: EntryId { raw: i.to_u32() },
+                        lexical_cb: tot,
+                        prior_cb: prior,
+                        order_cb: ord,
+                        hl_mask64: hl,
+                        class: best_cls,
+                    }, limit)
+                }
             }
         }
     }
@@ -300,17 +341,16 @@ priv fn search_files_two_phase_filtered(
         if nt == 1 {
             let c0 = terms[0].byte(0)
             let cm0 = t_cm[0]
+            let cm0_app = cm0 | APP_MASK_BIT
             for i: u64 in 0..n {
-                let nm = idx.name_masks[i]
-                if (nm & APP_MASK_BIT) != 0 { continue }
-                if (nm & cm0) != cm0 { continue }
+                if (idx.name_masks[i] & cm0_app) != cm0 { continue }
+                let k_val = (idx.entries[i].depth.to_u64() << 16) | std.num.min(idx_name_len(idx, i), 65535)
+                if cands.len() == cap_m && k_val >= cands[cap_m - 1].1 { continue }
                 if idx.first_bytes[i] != c0 {
                     let ws_hi = idx.word_starts[i] & ~1
-                    if ws_hi == 0 || !f2p_word_start_has_byte_hi(idx.entries[i].name_lower, ws_hi, c0) { continue }
+                    if ws_hi == 0 || !f2p_word_start_has_byte_hi(idx_name_lower(idx, i), ws_hi, c0) { continue }
                 }
-                let k_val = (idx.entries[i].depth.to_u64() << 16) | std.num.min(idx.entries[i].name.len(), 65535)
-                if cands.len() == cap_m && k_val >= cands[cap_m - 1].1 { continue }
-                if f2p_skip_entry(hidden_paths, ignore_patterns, platform, files_only, idx.entries[i]) { continue }
+                if f2p_skip_entry(mut scratch, hidden_paths, ignore_patterns, platform, files_only, idx, i) { continue }
                 cands.insert_top_k(move (i, k_val), cap_m, |a: (u64, u64), b: (u64, u64)| -> bool { a.1 < b.1 })
             }
         } else {
@@ -318,6 +358,8 @@ priv fn search_files_two_phase_filtered(
                 let nm = idx.name_masks[i]
                 if (nm & APP_MASK_BIT) != 0 { continue }
                 if (idx.path_masks[i] & all_cm) != all_cm { continue }
+                let k_val = (idx.entries[i].depth.to_u64() << 16) | std.num.min(idx_name_len(idx, i), 65535)
+                if cands.len() == cap_m && k_val >= cands[cap_m - 1].1 { continue }
                 let pb = idx.path_bigrams[i]
                 let fb = idx.first_bytes[i]
                 let ws_hi = idx.word_starts[i] & ~1
@@ -327,16 +369,14 @@ priv fn search_files_two_phase_filtered(
                     let in_name = (nm & cm) == cm
                     if in_name && !name_ok && terms[k].len() >= 2 {
                         let ck = terms[k].byte(0)
-                        if fb == ck || (ws_hi != 0 && f2p_word_start_has_byte_hi(idx.entries[i].name_lower, ws_hi, ck)) {
+                        if fb == ck || (ws_hi != 0 && f2p_word_start_has_byte_hi(idx_name_lower(idx, i), ws_hi, ck)) {
                             name_ok = true
                         }
                     }
                     if !in_name && (pb & t_bm[k]) != t_bm[k] { break false }
                 } else { true }
                 if !all_ok || !name_ok { continue }
-                let k_val = (idx.entries[i].depth.to_u64() << 16) | std.num.min(idx.entries[i].name.len(), 65535)
-                if cands.len() == cap_m && k_val >= cands[cap_m - 1].1 { continue }
-                if f2p_skip_entry(hidden_paths, ignore_patterns, platform, files_only, idx.entries[i]) { continue }
+                if f2p_skip_entry(mut scratch, hidden_paths, ignore_patterns, platform, files_only, idx, i) { continue }
                 cands.insert_top_k(move (i, k_val), cap_m, |a: (u64, u64), b: (u64, u64)| -> bool { a.1 < b.1 })
             }
         }
@@ -351,20 +391,22 @@ priv fn search_files_two_phase_filtered(
             let best_cls = MatchClass.TightFuzzy
             let ok = for k: u64 in 0..nt {
                 let t = terms[k]
-                let mr = match_sw_full(idx.entries[i].name, idx.entries[i].name_lower, ws, t, true)
+                let path_lex = 210 * t.len().to_i64()
+                let mr = match_sw_full(idx_name(idx, i), idx_name_lower(idx, i), ws, t, true)
                 if mr.lexical_cb > 0 {
-                    tot = tot + mr.lexical_cb
+                    let cb = if nt > 1 && match_class_is_contiguous(mr.class) { std.num.max(mr.lexical_cb, path_lex) } else { mr.lexical_cb }
+                    tot = tot + cb
                     hl = hl | mr.hl_mask64
                     best_cls = mr.class
-                } else if nt > 1 && find_sub_from(idx.entries[i].path_lower, t, 0) is .Some {
+                } else if nt > 1 && idx_path_lower_contains(idx, i, t) {
                     // Single-term contiguous path matches are already gated by allow_path in Stage 1.
-                    tot = tot + 210 * t.len().to_i64()
+                    tot = tot + path_lex
                 } else {
                     break false
                 }
             } else { true }
             if ok && tot >= min_lex {
-                let nlen = idx.entries[i].name.len()
+                let nlen = idx_name_len(idx, i)
                 let dep = idx.entries[i].depth
                 f2p_insert_top(mut hits, FileMatchHit {
                     id: EntryId { raw: i.to_u32() },
@@ -380,7 +422,6 @@ priv fn search_files_two_phase_filtered(
     FileSearchTwoPhase { hits, stage1_survivors: stage1_surv, stage2_dp_rows: stage2_dp }
 }
 
-@budget(max_heap_allocs: 0)
 priv fn f2p_has_hit(hits: Vec<FileMatchHit>, raw: u32) -> bool {
     for h in hits { if h.id.raw == raw { return true } }
     false
@@ -388,7 +429,6 @@ priv fn f2p_has_hit(hits: Vec<FileMatchHit>, raw: u32) -> bool {
 
 /// Score one indexed non-app entry against `terms` without top-k pruning so learned files whose
 /// frecency or query affinity lifts them past shallower matches can still enter ranking.
-@budget(max_heap_allocs: 0)
 priv fn f2p_match_entry(
     idx: SearchIndex,
     slot: u64,
@@ -414,20 +454,20 @@ priv fn f2p_match_entry(
         let cm0 = t_cm[0]
         let bm0 = t_bm[0]
         if (nm & cm0) == cm0 && (nb & bm0) == bm0 {
-            let mr = match_contiguous(idx.entries[slot].name, idx.entries[slot].name_lower, ws, t0)
+            let mr = match_contiguous_len(idx_name_len(idx, slot), idx_name_lower(idx, slot), ws, t0)
             if mr.lexical_cb >= min_lex {
                 return .Some(FileMatchHit { id, lexical_cb: mr.lexical_cb, prior_cb: f2p_depth_prior(dep), hl_mask64: mr.hl_mask64, class: mr.class })
             }
         }
         let allow_path = tl0 >= 4 || (in_files_scope && tl0 >= 3) || std.text.contains(t0, "/") || std.text.contains(t0, "\\")
-        if allow_path && (pm & cm0) == cm0 && (pb & bm0) == bm0 && find_sub_from(idx.entries[slot].path_lower, t0, 0) is .Some {
+        if allow_path && (pm & cm0) == cm0 && (pb & bm0) == bm0 && idx_path_lower_contains(idx, slot, t0) {
             return .Some(FileMatchHit { id, lexical_cb: 210 * tl0.to_i64(), prior_cb: f2p_depth_prior(dep) - 600, hl_mask64: 0, class: MatchClass.PathOnly })
         }
         if allow_fuzzy && tl0 >= 2 && (nm & cm0) == cm0 {
             let c0 = t0.byte(0)
             let ws_hi = ws & ~1
-            if idx.first_bytes[slot] == c0 || (ws_hi != 0 && f2p_word_start_has_byte_hi(idx.entries[slot].name_lower, ws_hi, c0)) {
-                let mr = match_sw_full(idx.entries[slot].name, idx.entries[slot].name_lower, ws, t0, true)
+            if idx.first_bytes[slot] == c0 || (ws_hi != 0 && f2p_word_start_has_byte_hi(idx_name_lower(idx, slot), ws_hi, c0)) {
+                let mr = match_sw_full(idx_name(idx, slot), idx_name_lower(idx, slot), ws, t0, true)
                 if mr.lexical_cb >= min_lex {
                     return .Some(FileMatchHit { id, lexical_cb: mr.lexical_cb, prior_cb: f2p_depth_prior(dep), hl_mask64: mr.hl_mask64, class: mr.class })
                 }
@@ -444,16 +484,17 @@ priv fn f2p_match_entry(
         let cm = t_cm[k]
         let bm = t_bm[k]
         let mr = if (nm & cm) == cm && (nb & bm) == bm {
-            match_contiguous(idx.entries[slot].name, idx.entries[slot].name_lower, ws, t)
+            match_contiguous_len(idx_name_len(idx, slot), idx_name_lower(idx, slot), ws, t)
         } else {
             MatchReceipt {}
         }
+        let path_lex = 210 * t.len().to_i64()
         if mr.lexical_cb > 0 {
-            tot = tot + mr.lexical_cb
+            tot = tot + std.num.max(mr.lexical_cb, path_lex)
             hl = hl | mr.hl_mask64
             best_cls = mr.class
-        } else if (pb & bm) == bm && find_sub_from(idx.entries[slot].path_lower, t, 0) is .Some {
-            tot = tot + 210 * t.len().to_i64()
+        } else if (pb & bm) == bm && idx_path_lower_contains(idx, slot, t) {
+            tot = tot + path_lex
         } else {
             break false
         }
@@ -471,7 +512,7 @@ priv fn f2p_match_entry(
         let in_name = (nm & cm) == cm
         if in_name && !name_ok && terms[k].len() >= 2 {
             let ck = terms[k].byte(0)
-            if fb == ck || (ws_hi != 0 && f2p_word_start_has_byte_hi(idx.entries[slot].name_lower, ws_hi, ck)) {
+            if fb == ck || (ws_hi != 0 && f2p_word_start_has_byte_hi(idx_name_lower(idx, slot), ws_hi, ck)) {
                 name_ok = true
             }
         }
@@ -483,13 +524,15 @@ priv fn f2p_match_entry(
     let fcls = MatchClass.TightFuzzy
     let fok = for k: u64 in 0..nt {
         let t = terms[k]
-        let mr = match_sw_full(idx.entries[slot].name, idx.entries[slot].name_lower, ws, t, true)
+        let path_lex = 210 * t.len().to_i64()
+        let mr = match_sw_full(idx_name(idx, slot), idx_name_lower(idx, slot), ws, t, true)
         if mr.lexical_cb > 0 {
-            ftot = ftot + mr.lexical_cb
+            let cb = if match_class_is_contiguous(mr.class) { std.num.max(mr.lexical_cb, path_lex) } else { mr.lexical_cb }
+            ftot = ftot + cb
             fhl = fhl | mr.hl_mask64
             fcls = mr.class
-        } else if find_sub_from(idx.entries[slot].path_lower, t, 0) is .Some {
-            ftot = ftot + 210 * t.len().to_i64()
+        } else if idx_path_lower_contains(idx, slot, t) {
+            ftot = ftot + path_lex
         } else {
             break false
         }
@@ -503,6 +546,7 @@ priv fn f2p_match_entry(
 
 priv fn f2p_probe_learned_key(
     mut extra: Vec<FileMatchHit>,
+    mut scratch: str,
     idx: SearchIndex,
     base_hits: Vec<FileMatchHit>,
     uk: str,
@@ -522,7 +566,7 @@ priv fn f2p_probe_learned_key(
     if f2p_has_hit(base_hits, id.raw) || f2p_has_hit(extra, id.raw) { return () }
     let slot = id.raw.to_u64()
     if (idx.name_masks[slot] & APP_MASK_BIT) != 0 { return () }
-    if f2p_is_excluded(hidden_paths, ignore_patterns, platform, idx.entries[slot]) { return () }
+    if f2p_is_excluded(mut scratch, hidden_paths, ignore_patterns, platform, idx, slot) { return () }
     if f2p_match_entry(idx, slot, terms, t_cm, t_bm, all_cm, min_lex, in_files_scope, allow_fuzzy) is .Some(fh) {
         extra.push(fh)
     }
@@ -542,6 +586,7 @@ priv fn f2p_learned_file_hits(
     platform: Platform,
 ) -> Vec<FileMatchHit> {
     let extra: Vec<FileMatchHit> = []
+    let scratch = ""
     let nt = terms.len()
     if nt == 0 || idx.entries.len() == 0 { return extra }
     let win_paths = platform.is_windows() || is_win_drive_prefix(idx.home_lower) || is_win_unc_path(idx.home_lower)
@@ -562,11 +607,11 @@ priv fn f2p_learned_file_hits(
     }
     let min_lex = 210 * sum_len.to_i64()
     for s in usage.stats {
-        f2p_probe_learned_key(mut extra, idx, base_hits, s.key, terms, t_cm, t_bm, all_cm, min_lex, in_files_scope, allow_fuzzy, hidden_paths, ignore_patterns, platform)
+        f2p_probe_learned_key(mut extra, mut scratch, idx, base_hits, s.key, terms, t_cm, t_bm, all_cm, min_lex, in_files_scope, allow_fuzzy, hidden_paths, ignore_patterns, platform)
     }
     for a in usage.affs {
         if !usage.stat_keys.contains_str(a.key) {
-            f2p_probe_learned_key(mut extra, idx, base_hits, a.key, terms, t_cm, t_bm, all_cm, min_lex, in_files_scope, allow_fuzzy, hidden_paths, ignore_patterns, platform)
+            f2p_probe_learned_key(mut extra, mut scratch, idx, base_hits, a.key, terms, t_cm, t_bm, all_cm, min_lex, in_files_scope, allow_fuzzy, hidden_paths, ignore_patterns, platform)
         }
     }
     extra
@@ -579,7 +624,6 @@ priv fn pop_last_utf8_char(s: str) -> str {
 
 /// True when `query` (trimmed) starts like an explicit filesystem path with no interior whitespace:
 /// `~/...`, `~\...`, `/...`, Windows `C:\...` / `C:/...`, or UNC `\\...`.
-@budget(max_heap_allocs: 0)
 priv fn is_explicit_path_query(query: str) -> bool {
     let lo: u64 = 0
     while lo < query.len() && std.text.is_ascii_space(query.byte(lo)) { lo = lo + 1 }

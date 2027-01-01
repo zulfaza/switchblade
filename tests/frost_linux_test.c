@@ -7,6 +7,7 @@
 //     -lpthread -ldl -lm -o .build/frost_linux_test && .build/frost_linux_test
 #define _GNU_SOURCE
 #include "gui2_linux.h"
+#include "shell_linux_internal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -92,7 +93,7 @@ static QuadInst make_frost(float x, float y, float w, float h, float radius, uin
 static void render_and_read(Gui2LinuxGpu *g, const QuadInst *quads, uint32_t n, uint8_t *bgra) {
     size_t cap = (size_t)PX_W * PX_H * 4u;
     // preview_backdrop = false clears to transparent black (0,0,0,0), matching live Wayland/X11.
-    CHECK(gui2_linux_gpu_render(g, quads, n, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_render(g, quads, n, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
     CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
 }
 
@@ -179,8 +180,8 @@ static int comp_srgb_u8(uint8_t src_premul, uint8_t src_a, uint8_t dst) {
     return (int)lroundf(v);
 }
 
-static QuadInst make_bevel_panel(
-    uint8_t fill_u8, float fill_a,
+static QuadInst make_bevel_panel_rgb(
+    uint8_t r_u8, uint8_t g_u8, uint8_t b_u8, float fill_a,
     float key_lin, float key_a, float key_top, float key_bot,
     float lip_lin, float lip_a, float lip_top, float lip_bot
 ) {
@@ -192,13 +193,25 @@ static QuadInst make_bevel_panel(
     q.flags = FLAG_PANEL_CORNER;
     q.radii = (blood_f16x4){ (_Float16)22.0f, (_Float16)22.0f, (_Float16)22.0f, (_Float16)22.0f };
     q.border = (blood_f16x4){ (_Float16)key_top, (_Float16)key_bot, (_Float16)lip_top, (_Float16)lip_bot };
-    float fl = srgb_u8_to_lin(fill_u8) * fill_a;
-    q.fill = (blood_f16x4){ (_Float16)fl, (_Float16)fl, (_Float16)fl, (_Float16)fill_a };
+    q.fill = (blood_f16x4){
+        (_Float16)(srgb_u8_to_lin(r_u8) * fill_a),
+        (_Float16)(srgb_u8_to_lin(g_u8) * fill_a),
+        (_Float16)(srgb_u8_to_lin(b_u8) * fill_a),
+        (_Float16)fill_a,
+    };
     float kl = key_lin * key_a;
     q.second_ink = (blood_f16x4){ (_Float16)kl, (_Float16)kl, (_Float16)kl, (_Float16)key_a };
     float ll = lip_lin * lip_a;
     q.shadow = (blood_f16x4){ (_Float16)ll, (_Float16)ll, (_Float16)ll, (_Float16)lip_a };
     return q;
+}
+
+static QuadInst make_bevel_panel(
+    uint8_t fill_u8, float fill_a,
+    float key_lin, float key_a, float key_top, float key_bot,
+    float lip_lin, float lip_a, float lip_top, float lip_bot
+) {
+    return make_bevel_panel_rgb(fill_u8, fill_u8, fill_u8, fill_a, key_lin, key_a, key_top, key_bot, lip_lin, lip_a, lip_top, lip_bot);
 }
 
 static void check_corner_no_over_premul(const char *label, const uint8_t *bgra, uint32_t w) {
@@ -240,13 +253,13 @@ static void test_panel_backing_corners_1x(void) {
     );
 
     // While still dark, the backing darkens the translucent light card interior.
-    CHECK(gui2_linux_gpu_render(g, &light_dusk, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_render(g, &light_dusk, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
     CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
     uint8_t dark_bg_mid = bgra[((size_t)200u * PANEL_W + 375u) * 4u + 1u];
 
     // Switching to light backing (as blood_ui_set_glass does for GlassAppearance_Light).
     gui2_linux_gpu_set_light_bg(g, true);
-    CHECK(gui2_linux_gpu_render(g, &light_dusk, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_render(g, &light_dusk, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
     CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
     const uint8_t *mid = bgra + ((size_t)200u * PANEL_W + 375u) * 4u;
     CHECK(mid[1] > dark_bg_mid + 4u && mid[1] >= 232u && mid[3] >= 253u);
@@ -271,7 +284,7 @@ static void test_panel_backing_corners_1x(void) {
     CHECK(p14[3] == 0u && p15[3] == 0u);
 
     // Fallback backing (no panel card quad) also stays free of over-premultiplied corner fringes.
-    CHECK(gui2_linux_gpu_render(g, NULL, 0u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_render(g, NULL, 0u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
     CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
     CHECK(bgra[3] == 0u && bgra[((size_t)200u * PANEL_W + 375u) * 4u + 1u] >= 230u);
     check_corner_no_over_premul("fallback_light_1x", bgra, PANEL_W);
@@ -284,7 +297,7 @@ static void test_panel_backing_corners_1x(void) {
         0.0f, 0.40f, 1.0f, 1.0f,
         1.0f, 0.05f, 2.05f, 0.98f
     );
-    CHECK(gui2_linux_gpu_render(g, &dark_mist, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_render(g, &dark_mist, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
     CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
     const uint8_t *e0 = bgra + 100u * 4u;
     const uint8_t *e1 = bgra + ((size_t)1u * PANEL_W + 100u) * 4u;
@@ -297,13 +310,110 @@ static void test_panel_backing_corners_1x(void) {
 
     // Preview backdrop follows gui2_linux_gpu_set_light_bg too.
     gui2_linux_gpu_set_light_bg(g, true);
-    CHECK(gui2_linux_gpu_render(g, NULL, 0u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, true) > 0u);
+    CHECK(gui2_linux_gpu_render(g, NULL, 0u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, true) > 0u);
     CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
     CHECK(bgra[1] >= 235u && bgra[3] == 255u);
 
     free(bgra);
     gui2_linux_gpu_destroy(g);
 }
+
+// Regression test for #1709: explicit theme.toml surface = "#RRGGBBAA" (preset_id bit 11)
+// disables the fixed 95%/96% live panel backing so compositor blur shows through, clearing
+// the bit restores the backing on live shells, and headless shells always keep backing off.
+static void test_panel_backing_explicit_surface_alpha(void) {
+    const uint32_t other_bits = 0x3FFu | 0x400u | (7u << 14);
+    CHECK((GUI2_GLASS_KNOBS_SURFACE_ALPHA_BIT & other_bits) == 0u);
+    CHECK(gui2_linux_wants_panel_backing(false, 0u));
+    CHECK(gui2_linux_wants_panel_backing(false, other_bits));
+    CHECK(!gui2_linux_wants_panel_backing(false, GUI2_GLASS_KNOBS_SURFACE_ALPHA_BIT));
+    CHECK(!gui2_linux_wants_panel_backing(false, other_bits | GUI2_GLASS_KNOBS_SURFACE_ALPHA_BIT));
+    CHECK(!gui2_linux_wants_panel_backing(true, 0u));
+    CHECK(!gui2_linux_wants_panel_backing(true, other_bits));
+    CHECK(!gui2_linux_wants_panel_backing(true, GUI2_GLASS_KNOBS_SURFACE_ALPHA_BIT));
+
+    Gui2LinuxSurfaceDesc hd = { .kind = GUI2_LINUX_SURFACE_HEADLESS };
+    Gui2LinuxGpu *g = gui2_linux_gpu_create(&hd, PANEL_W, PANEL_H, 1.0f, false);
+    CHECK(g != NULL);
+    size_t cap = (size_t)PANEL_W * PANEL_H * 4u;
+    uint8_t *bgra = (uint8_t *)calloc(cap, 1u);
+    CHECK(bgra != NULL);
+    const size_t mid_off = ((size_t)200u * PANEL_W + 375u) * 4u;
+
+    LinuxShell sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.gpu = g;
+    sh.headless = false;
+
+    // surface = "#1a1b2680" (alpha 128/255).
+    QuadInst half = make_bevel_panel_rgb(
+        0x1au, 0x1bu, 0x26u, 128.0f / 255.0f,
+        0.0f, 0.40f, 1.0f, 1.0f,
+        1.0f, 0.06f, 2.05f, 0.98f
+    );
+
+    // Without bit 11, live panel backing folds in 0.95 dark backing (~249/255).
+    SwitchbladeGlassKnobs k;
+    memset(&k, 0, sizeof(k));
+    k.preset_id = 1u;
+    sb_sh_apply_glass_knobs(&sh, &k);
+    CHECK(sh.has_knobs && sh.knobs.preset_id == 1u);
+    CHECK(gui2_linux_gpu_render(g, &half, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
+    uint8_t backed_a = bgra[mid_off + 3u];
+    CHECK(backed_a >= 247u && backed_a <= 251u);
+
+    // With bit 11 set, live panel backing turns off and alpha matches ~128/255 with clean corners.
+    k.preset_id = 1u | GUI2_GLASS_KNOBS_SURFACE_ALPHA_BIT;
+    sb_sh_apply_glass_knobs(&sh, &k);
+    CHECK(sh.knobs.preset_id == k.preset_id);
+    CHECK(gui2_linux_gpu_render(g, &half, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
+    uint8_t direct_a = bgra[mid_off + 3u];
+    printf("surface_alpha_1709: backed_a=%u direct_a=%u\n", backed_a, direct_a);
+    CHECK(direct_a >= 126u && direct_a <= 130u);
+    CHECK(bgra[3] == 0u && bgra[((size_t)2u * PANEL_W + 2u) * 4u + 3u] == 0u);
+    check_corner_no_over_premul("surface_alpha_80", bgra, PANEL_W);
+
+    // Explicit opaque (#1a1b26ff) and fully transparent (#1a1b2600) with bit 11 set.
+    QuadInst opaque = make_bevel_panel_rgb(
+        0x1au, 0x1bu, 0x26u, 1.0f,
+        0.0f, 0.40f, 1.0f, 1.0f,
+        1.0f, 0.06f, 2.05f, 0.98f
+    );
+    CHECK(gui2_linux_gpu_render(g, &opaque, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
+    CHECK(bgra[mid_off + 3u] == 255u && bgra[3] == 0u);
+
+    QuadInst clear = make_bevel_panel_rgb(
+        0x1au, 0x1bu, 0x26u, 0.0f,
+        0.0f, 0.40f, 1.0f, 1.0f,
+        1.0f, 0.06f, 2.05f, 0.98f
+    );
+    CHECK(gui2_linux_gpu_render(g, &clear, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
+    CHECK(bgra[mid_off + 3u] == 0u && bgra[3] == 0u);
+
+    // Clearing bit 11 (e.g. theme reload to #RRGGBB or removing theme.toml) restores backing.
+    k.preset_id = 2u | 0x400u | (2u << 14);
+    sb_sh_apply_glass_knobs(&sh, &k);
+    CHECK(gui2_linux_gpu_render(g, &half, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
+    CHECK(bgra[mid_off + 3u] >= 247u && bgra[mid_off + 3u] <= 251u);
+
+    // Headless shell always keeps panel_backing off, even when bit 11 is clear.
+    sh.headless = true;
+    k.preset_id = 1u;
+    sb_sh_apply_glass_knobs(&sh, &k);
+    CHECK(gui2_linux_gpu_render(g, &half, 1u, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false) > 0u);
+    CHECK(gui2_linux_gpu_read_pixels(g, bgra, cap) == cap);
+    CHECK(bgra[mid_off + 3u] >= 126u && bgra[mid_off + 3u] <= 130u);
+
+    free(bgra);
+    gui2_linux_gpu_destroy(g);
+}
+
+#include "atlas_wgpu_test_cases.h"
 
 int main(void) {
     Gui2LinuxSurfaceDesc hd = { .kind = GUI2_LINUX_SURFACE_HEADLESS };
@@ -322,6 +432,8 @@ int main(void) {
     free(bgra);
     gui2_linux_gpu_destroy(g);
     test_panel_backing_corners_1x();
+    test_panel_backing_explicit_surface_alpha();
+    test_atlas_partial_upload();
     printf("frost_linux_test: ok\n");
     return 0;
 }

@@ -42,6 +42,16 @@ struct FrostedUni {
     squircle: u32,
     _pad: vec2<f32>,
 }
+struct TriInst {
+    a: vec2<f32>,
+    b: vec2<f32>,
+    c: vec2<f32>,
+    ink_a: vec2<u32>,
+    ink_b: vec2<u32>,
+    ink_c: vec2<u32>,
+    info: vec4<u32>,
+}
+
 struct StrokeInst {
     ctrl: vec4<f32>,
     end_w: vec4<f32>,
@@ -73,6 +83,7 @@ struct ClipRect {
 @group(0) @binding(7) var icon_tex: texture_2d<f32>;
 @group(0) @binding(8) var icon_samp: sampler;
 @group(0) @binding(9) var<storage, read> strokes: array<StrokeInst>;
+@group(0) @binding(10) var<storage, read> tris: array<TriInst>;
 
 fn g2_ndc(pt: vec2<f32>, vp: vec2<f32>) -> vec2<f32> {
     return vec2<f32>((pt.x / vp.x) * 2.0 - 1.0, 1.0 - (pt.y / vp.y) * 2.0);
@@ -664,6 +675,66 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     let boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
     if (boosted <= 0.002) { discard; }
     return lin * boosted;
+}
+
+fn tri_cross2(a: vec2<f32>, b: vec2<f32>) -> f32 {
+    return a.x * b.y - a.y * b.x;
+}
+
+fn tri_edge_cov(d: f32, e: vec2<f32>, sgn: f32, aa: f32, sharp: bool) -> f32 {
+    if (!sharp) { return clamp(0.5 + d / (2.0 * aa), 0.0, 1.0); }
+    let dir = e * sgn;
+    let tl = (dir.y < 0.0) || (dir.y == 0.0 && dir.x > 0.0);
+    return select(0.0, 1.0, d > 0.0 || (d == 0.0 && tl));
+}
+
+// One 64-byte Gouraud-shaded triangle over its padded bounding quad for analytical edge AA.
+@vertex
+fn tri_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> QuadVOut {
+    let t = tris[iid];
+    let lo = min(t.a, min(t.b, t.c)) - vec2<f32>(1.5);
+    let hi = max(t.a, max(t.b, t.c)) + vec2<f32>(1.5);
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(lo.x, lo.y), vec2<f32>(hi.x, lo.y), vec2<f32>(lo.x, hi.y),
+        vec2<f32>(hi.x, lo.y), vec2<f32>(hi.x, hi.y), vec2<f32>(lo.x, hi.y),
+    );
+    var out: QuadVOut;
+    out.pt = corners[vid];
+    out.pos = to_ndc(out.pt);
+    out.iid = iid;
+    return out;
+}
+
+@fragment
+fn tri_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+    let t = tris[in.iid];
+    let aa = 0.75 / max(u.scale, 1.0);
+    var clip_cov = 1.0;
+    let cix = t.info.x;
+    if (cix != 0xFFFFFFFFu && cix < arrayLength(&clips)) {
+        clip_cov = clip_coverage(clips[cix], in.pt, aa);
+        if (clip_cov <= 0.0005) { discard; }
+    }
+    let e0 = t.b - t.a;
+    let e1 = t.c - t.b;
+    let e2 = t.a - t.c;
+    let area2 = tri_cross2(e0, t.c - t.a);
+    if (abs(area2) < 1e-5) { discard; }
+    let sgn = select(-1.0, 1.0, area2 >= 0.0);
+    let fl = t.info.y;
+    let c0 = tri_edge_cov(sgn * tri_cross2(e0, in.pt - t.a) / max(length(e0), 1e-5), e0, sgn, aa, (fl & 8u) != 0u);
+    let c1 = tri_edge_cov(sgn * tri_cross2(e1, in.pt - t.b) / max(length(e1), 1e-5), e1, sgn, aa, (fl & 16u) != 0u);
+    let c2 = tri_edge_cov(sgn * tri_cross2(e2, in.pt - t.c) / max(length(e2), 1e-5), e2, sgn, aa, (fl & 32u) != 0u);
+    let cov = min(c0, min(c1, c2)) * clip_cov;
+    if (cov <= 0.0005) { discard; }
+    let wa = tri_cross2(e1, in.pt - t.b) / area2;
+    let wc = tri_cross2(e0, in.pt - t.a) / area2;
+    var w = max(vec3<f32>(wa, 1.0 - wa - wc, wc), vec3<f32>(0.0));
+    w = w / max(w.x + w.y + w.z, 1e-6);
+    let col = (f16x4(t.ink_a) * w.x + f16x4(t.ink_b) * w.y + f16x4(t.ink_c) * w.z) * cov;
+    if (col.a <= 0.0005) { discard; }
+    let rgb = max(col.rgb + ign_dither(in.pos.xy) * col.a, vec3<f32>(0.0));
+    return vec4<f32>(rgb, col.a);
 }
 
 struct StrokeVOut {

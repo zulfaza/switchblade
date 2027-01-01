@@ -195,14 +195,32 @@ priv fn app_remove_one_alias(mut st: LauncherState, key: str, alias: str, now_ns
     app_finish_alias_write(mut st, move original, now_ns)
 }
 
-priv fn app_after_aliases_changed(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str) needs { AppServices, std.sys.Clock } {
+/// Choose which alias row to keep selected after saving `next` over `prev` for one item.
+priv fn alias_follow_target(prev: Vec<str>, next: Vec<str>, prev_selected: str) -> str {
+    if prev_selected.len() > 0 {
+        for i: u64 in 0..prev.len() {
+            if prev[i] == prev_selected && i < next.len() && !prev.contains(next[i]) {
+                return next[i].clone()
+            }
+        }
+    }
+    for a in next {
+        if !prev.contains(a) { return a.clone() }
+    }
+    if prev_selected.len() > 0 && next.contains(prev_selected) { return prev_selected.clone() }
+    ""
+}
+
+priv fn app_after_aliases_changed(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, alias: str) needs { AppServices, std.sys.Clock } {
     if st.mode is ViewMode.Root {
         app_refresh_binding_results(mut st, mut vs, host, key)
     } else if st.panel.settings.page is SettingsPage.Aliases { sel, .. } {
-        app_aliases_page_select(mut st, sel, key)
+        app_aliases_page_select(mut st, sel, key, alias)
         vs.hover_row = .None
     } else if st.panel.settings.page is SettingsPage.Applications { query, sel, .. } {
         app_apps_page_show(mut st, query.clone(), sel, key)
+    } else if st.panel.settings.page is SettingsPage.Commands { query, sel, .. } {
+        app_cmds_page_show(mut st, query.clone(), sel, key)
     } else if st.mode is ViewMode.Settings {
         settings_restore_hotkey_selection(mut st, key)
         vs.hover_row = .None
@@ -215,7 +233,7 @@ priv fn app_clear_alias(mut st: LauncherState, mut vs: LauncherViewState, host: 
     if prev_n == 0 { return () }
     if !app_write_aliases(mut st, key, [], now_ns) { return () }
     app_close_alias_editor(mut st)
-    app_after_aliases_changed(mut st, mut vs, host, key)
+    app_after_aliases_changed(mut st, mut vs, host, key, "")
     let msg = if prev_n == 1 { "Removed the alias for $title" } else { "Removed aliases for $title" }
     app_set_toast(mut st, msg, now_ns)
 }
@@ -235,9 +253,15 @@ priv fn app_alias_commit(mut st: LauncherState, mut vs: LauncherViewState, host:
         AliasVerdict.Save { aliases } => {
             let n = aliases.len()
             let first = aliases[0].clone()
+            let prev_sel = if st.panel.settings.page is SettingsPage.Aliases { items, sel, .. } && sel < items.len() && items[sel].key == key {
+                items[sel].alias.clone()
+            } else {
+                ""
+            }
+            let follow = alias_follow_target(OverrideStore.get_aliases(st.overrides, key), aliases, prev_sel)
             if !app_write_aliases(mut st, key, aliases, now_ns) { return () }
             app_close_alias_editor(mut st)
-            app_after_aliases_changed(mut st, mut vs, host, key)
+            app_after_aliases_changed(mut st, mut vs, host, key, follow)
             let msg = if n == 1 { "Type \"$first\" to open $title" } else { "Saved $n aliases for $title" }
             app_set_toast(mut st, msg, now_ns)
         }
@@ -322,18 +346,25 @@ priv fn app_alias_editor_click(mut st: LauncherState, mut vs: LauncherViewState,
 
 /// Show Settings › Aliases with row `sel` selected and scrolled into view.
 priv fn app_aliases_page_show(mut st: LauncherState, sel: u64) {
-    app_aliases_page_select(mut st, sel, "")
+    app_aliases_page_select(mut st, sel, "", "")
 }
 
-/// After a rename the list may have reordered: follow the edited key when it still exists.
-priv fn app_aliases_page_select(mut st: LauncherState, sel: u64, key: str) {
+/// After a rename the list may have reordered: follow the edited alias (or its item key) when it still exists.
+priv fn app_aliases_page_select(mut st: LauncherState, sel: u64, key: str, alias: str) {
     let items = alias_list_items(st)
     let n = items.len()
     let s = if n == 0 { 0 } else { std.num.min(sel, n - 1) }
     if key.len() > 0 {
+        let first_key: Option<u64> = .None
+        let matched: Option<u64> = .None
         for i: u64 in 0..n {
-            if items[i].key == key { s = i; break () }
+            if items[i].key == key {
+                if first_key is .None { first_key = .Some(i) }
+                if alias.len() > 0 && items[i].alias == alias { matched = .Some(i); break () }
+            }
         }
+        if matched is .Some(i) { s = i }
+        else if first_key is .Some(i) { s = i }
     }
     let prev: f32 = if st.panel.settings.page is SettingsPage.Aliases { scroll, .. } { scroll } else { 0.0 }
     let scroll = aliases_page_viewport(n).reveal(prev, s)

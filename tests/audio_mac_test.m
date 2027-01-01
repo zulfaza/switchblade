@@ -23,10 +23,14 @@ static _Atomic int g_notify_count = 0;
 static _Atomic int32_t g_last_notify_menu = 0;
 static _Atomic bool g_block_def_out = false;
 static _Atomic bool g_block_def_in = false;
+static _Atomic bool g_block_devices = false;
 static _Atomic bool g_has_def_in = true;
 static _Atomic uint32_t g_def_out_id = 71u;
 static _Atomic uint32_t g_def_in_id = 94u;
 static _Atomic int g_vol_pct = 65;
+static _Atomic bool g_per_dev_vol = false;
+static _Atomic int g_vol_71 = 20;
+static _Atomic int g_vol_88 = 90;
 static _Atomic bool g_muted = false;
 static _Atomic bool g_has_mute_ctrl = true;
 static _Atomic bool g_mute_settable = true;
@@ -118,6 +122,7 @@ static OSStatus fake_get_data(
             return noErr;
         }
         if (addr->mSelector == kAudioHardwarePropertyDevices) {
+            maybe_block(&g_block_devices);
             atomic_fetch_add(&g_probe_count, 1);
             AudioObjectID *ids = (AudioObjectID *)out_data;
             ids[0] = 71u;
@@ -157,7 +162,10 @@ static OSStatus fake_get_data(
         return noErr;
     }
     if (addr->mSelector == kAudioHardwareServiceDeviceProperty_VirtualMainVolume) {
-        *(Float32 *)out_data = (Float32)atomic_load(&g_vol_pct) / 100.0f;
+        int pct = atomic_load(&g_per_dev_vol)
+            ? atomic_load(obj == 88u ? &g_vol_88 : &g_vol_71)
+            : atomic_load(&g_vol_pct);
+        *(Float32 *)out_data = (Float32)pct / 100.0f;
         *io_size = sizeof(Float32);
         return noErr;
     }
@@ -186,7 +194,12 @@ static OSStatus fake_set_data(
     }
     if (addr->mSelector == kAudioHardwareServiceDeviceProperty_VirtualMainVolume) {
         Float32 v = *(const Float32 *)in_data;
-        atomic_store(&g_vol_pct, (int)lroundf(v * 100.0f));
+        int pct = (int)lroundf(v * 100.0f);
+        if (atomic_load(&g_per_dev_vol)) {
+            atomic_store(obj == 88u ? &g_vol_88 : &g_vol_71, pct);
+        } else {
+            atomic_store(&g_vol_pct, pct);
+        }
         return noErr;
     }
     if (addr->mSelector == kAudioDevicePropertyMute) {
@@ -256,6 +269,32 @@ static NSString *read_snapshot(void) {
     uint64_t n = switchblade_mac_audio_read(buf, sizeof(buf));
     if (n == 0) return @"";
     return [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+}
+
+static NSString *read_snapshot_passive(void) {
+    uint8_t buf[4096];
+    uint64_t n = switchblade_mac_audio_read_passive(buf, sizeof(buf));
+    if (n == 0) return @"";
+    return [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+}
+
+static uint64_t cached_snapshot_ns(void) {
+    os_unfair_lock_lock(&g_audio_lock);
+    uint64_t ns = g_audio_cache_ns;
+    os_unfair_lock_unlock(&g_audio_lock);
+    return ns;
+}
+
+static void drain_notified(void) {
+    while (dispatch_semaphore_wait(g_notified, DISPATCH_TIME_NOW) == 0) {}
+}
+
+static int parse_vol_pct(NSString *snap) {
+    NSArray<NSString *> *lines = [snap componentsSeparatedByString:@"\n"];
+    assert(lines.count > 0);
+    NSArray<NSString *> *cols = [lines[0] componentsSeparatedByString:@"\t"];
+    assert(cols.count >= 4 && [cols[0] isEqualToString:@"VOL"]);
+    return cols[1].intValue;
 }
 
 int main(void) {
@@ -457,7 +496,161 @@ int main(void) {
         assert(switchblade_mac_audio_set_default(88, 0) == 1);
         drain_audio_queue();
 
-        printf("audio_mac_test: OK\n");
+        // 9. Passive read skips the 20 ms wait when the input probe is blocked, preserves the
+        //    cached snapshot's actual age, coalesces repeated passive refreshes into one follow-up
+        //    probe, and publishes a single AUDIO_READY notification after release.
+        atomic_store(&g_has_def_in, true);
+        atomic_store(&g_94_can_be_default, true);
+        atomic_store(&g_88_transport, kAudioDeviceTransportTypeBluetooth);
+        atomic_store(&g_def_out_id, 71u);
+        atomic_store(&g_vol_pct, 65);
+        atomic_store(&g_muted, false);
+        atomic_fetch_add(&g_fake_now_ns, AUDIO_REFRESH_COOLDOWN_NS + NSEC_PER_MSEC);
+        NSString *base9 = read_snapshot();
+        assert([base9 hasPrefix:@"VOL\t65\t0\t1\n"]);
+        drain_audio_queue();
+        drain_notified();
+
+        uint64_t age_before = cached_snapshot_ns();
+        int probes_before = atomic_load(&g_probe_count);
+        int notifies_before = atomic_load(&g_notify_count);
+        atomic_fetch_add(&g_fake_now_ns, 3600uLL * NSEC_PER_SEC);
+        uint64_t expected_publish_ns = atomic_load(&g_fake_now_ns);
+        atomic_store(&g_vol_pct, 35);
+        atomic_store(&g_block_def_in, true);
+
+        uint64_t tp0 = real_now_ns();
+        NSString *p0 = read_snapshot_passive();
+        uint64_t dt_passive = real_now_ns() - tp0;
+        assert(dt_passive < 10uLL * NSEC_PER_MSEC);
+        assert([p0 isEqualToString:base9]);
+        assert(cached_snapshot_ns() == age_before);
+        assert(dispatch_semaphore_wait(g_probe_entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+
+        for (int i = 0; i < 5; i++) {
+            uint64_t tpi = real_now_ns();
+            assert([read_snapshot_passive() isEqualToString:base9]);
+            assert(real_now_ns() - tpi < 10uLL * NSEC_PER_MSEC);
+            assert(cached_snapshot_ns() == age_before);
+        }
+
+        dispatch_semaphore_signal(g_probe_release);
+        assert(dispatch_semaphore_wait(g_notified, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        drain_audio_queue();
+        assert(atomic_load(&g_probe_count) == probes_before + 2);
+        assert(atomic_load(&g_notify_count) == notifies_before + 1);
+        assert(atomic_load(&g_last_notify_menu) == SWITCHBLADE_MENU_AUDIO_READY);
+        assert(cached_snapshot_ns() == expected_publish_ns);
+        assert([read_snapshot_passive() hasPrefix:@"VOL\t35\t0\t1\n"]);
+
+        // Cold passive read returns empty (unloaded) without waiting and keeps cache age at 0
+        // until the background probe publishes.
+        drain_notified();
+        notifies_before = atomic_load(&g_notify_count);
+        os_unfair_lock_lock(&g_audio_lock);
+        g_audio_cache = nil;
+        g_audio_cache_ns = 0uLL;
+        g_audio_dirty = true;
+        os_unfair_lock_unlock(&g_audio_lock);
+        atomic_store(&g_block_def_in, true);
+        uint64_t tc0 = real_now_ns();
+        assert(read_snapshot_passive().length == 0);
+        assert(real_now_ns() - tc0 < 10uLL * NSEC_PER_MSEC);
+        assert(cached_snapshot_ns() == 0uLL);
+        assert(dispatch_semaphore_wait(g_probe_entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        dispatch_semaphore_signal(g_probe_release);
+        assert(dispatch_semaphore_wait(g_notified, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        drain_audio_queue();
+        assert(atomic_load(&g_notify_count) == notifies_before + 1);
+        assert([read_snapshot_passive() hasPrefix:@"VOL\t35\t0\t1\n"]);
+
+        // 10. Explicit audio read (Volume Up, #1222) joins an in-flight passive probe with a
+        //     bounded wait so an external volume change is observed before stepping volume.
+        atomic_fetch_add(&g_fake_now_ns, 3600uLL * NSEC_PER_SEC);
+        atomic_store(&g_block_def_in, true);
+        assert([read_snapshot_passive() hasPrefix:@"VOL\t35\t0\t1\n"]);
+        assert(dispatch_semaphore_wait(g_probe_entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        atomic_store(&g_vol_pct, 10);
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC),
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+            ^{ dispatch_semaphore_signal(g_probe_release); }
+        );
+        NSString *joined = read_snapshot();
+        assert([joined hasPrefix:@"VOL\t10\t0\t1\n"]);
+        int next_vol = parse_vol_pct(joined) + 10;
+        assert(switchblade_mac_audio_set_volume((uint64_t)next_vol) == 1);
+        assert(atomic_load(&g_vol_pct) == 20);
+        assert([read_snapshot() hasPrefix:@"VOL\t20\t0\t1\n"]);
+        drain_audio_queue();
+
+        // 10b. External volume change arriving after the passive probe already sampled volume
+        //      (while listing devices) is still picked up by joining the coalesced follow-up.
+        atomic_fetch_add(&g_fake_now_ns, 3600uLL * NSEC_PER_SEC);
+        atomic_store(&g_block_devices, true);
+        assert([read_snapshot_passive() hasPrefix:@"VOL\t20\t0\t1\n"]);
+        assert(dispatch_semaphore_wait(g_probe_entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        atomic_store(&g_vol_pct, 10);
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC),
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+            ^{ dispatch_semaphore_signal(g_probe_release); }
+        );
+        NSString *joined_after_sample = read_snapshot();
+        assert([joined_after_sample hasPrefix:@"VOL\t10\t0\t1\n"]);
+        assert(switchblade_mac_audio_set_volume((uint64_t)(parse_vol_pct(joined_after_sample) + 10)) == 1);
+        assert(atomic_load(&g_vol_pct) == 20);
+        drain_audio_queue();
+
+        // 10c. Joining a stalled passive probe stays bounded, and a second explicit read while the
+        //      same probe stays blocked does not stack another 20 ms wait.
+        atomic_fetch_add(&g_fake_now_ns, 3600uLL * NSEC_PER_SEC);
+        atomic_store(&g_block_def_in, true);
+        assert([read_snapshot_passive() hasPrefix:@"VOL\t20\t0\t1\n"]);
+        assert(dispatch_semaphore_wait(g_probe_entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        uint64_t tb0 = real_now_ns();
+        assert([read_snapshot() hasPrefix:@"VOL\t20\t0\t1\n"]);
+        uint64_t dt_blocking = real_now_ns() - tb0;
+        assert(dt_blocking >= AUDIO_READ_WAIT_NS && dt_blocking < 100uLL * NSEC_PER_MSEC);
+        uint64_t tb1 = real_now_ns();
+        assert([read_snapshot() hasPrefix:@"VOL\t20\t0\t1\n"]);
+        assert(real_now_ns() - tb1 < 10uLL * NSEC_PER_MSEC);
+        dispatch_semaphore_signal(g_probe_release);
+        drain_audio_queue();
+
+        // 11. Outputs without a mute control remember pre-mute volume per AudioDeviceID (#1814),
+        //     and a device with no saved level starting at 0% still becomes audible on unmute.
+        dispatch_sync(audio_queue(), ^{
+            memset(g_audio_pre_mute, 0, sizeof(g_audio_pre_mute));
+            g_audio_pre_mute_next = 0u;
+        });
+        atomic_store(&g_has_vol_ctrl, true);
+        atomic_store(&g_has_mute_ctrl, false);
+        atomic_store(&g_per_dev_vol, true);
+        atomic_store(&g_vol_71, 0);
+        atomic_store(&g_def_out_id, 71u);
+        assert(switchblade_mac_audio_set_mute(0) == 1);
+        assert(atomic_load(&g_vol_71) == 50);
+
+        atomic_store(&g_vol_71, 20);
+        atomic_store(&g_vol_88, 90);
+        atomic_store(&g_def_out_id, 71u);
+        assert(switchblade_mac_audio_set_mute(1) == 1);
+        assert(atomic_load(&g_vol_71) == 0);
+        atomic_store(&g_def_out_id, 88u);
+        assert(switchblade_mac_audio_set_mute(1) == 1);
+        assert(atomic_load(&g_vol_88) == 0);
+        atomic_store(&g_def_out_id, 71u);
+        assert(switchblade_mac_audio_set_mute(0) == 1);
+        assert(atomic_load(&g_vol_71) == 20);
+        atomic_store(&g_def_out_id, 88u);
+        assert(switchblade_mac_audio_set_mute(0) == 1);
+        assert(atomic_load(&g_vol_88) == 90);
+        atomic_store(&g_per_dev_vol, false);
+        drain_audio_queue();
+
+        printf("audio_mac_test: OK (blocked-input passive=%.3f ms, blocking=%.3f ms)\n",
+            (double)dt_passive / 1e6, (double)dt_blocking / 1e6);
     }
     return 0;
 }

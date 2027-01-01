@@ -24,6 +24,7 @@ pub enum ChatTableAlign { Left, Center, Right }
 pub struct ChatTableLine {
     pub spans: Vec<ChatSpan>
     pub w_pt: f32
+    pub is_rtl: bool = false
 }
 
 pub struct ChatTableCell {
@@ -213,16 +214,6 @@ priv fn chat_tbl_parse_delim(line: str) -> Option<ChatTblDelim> {
     .Some(ChatTblDelim { aligns, total_cols: total })
 }
 
-priv fn chat_tbl_run_style(style: MdStyle, base: ChatRunStyle, strong: ChatRunStyle) -> ChatRunStyle {
-    match style {
-        MdStyle.Plain => base
-        MdStyle.Strong => strong
-        MdStyle.Emphasis => chat_style_emphasis(base)
-        MdStyle.StrongEmphasis => chat_style_emphasis(strong)
-        MdStyle.Code => chat_style_code_chip()
-    }
-}
-
 /// Natural single-line width and capped widest unbreakable token width for one cell.
 priv fn chat_tbl_measure_cell(text: str, is_header: bool) -> (f32, f32) {
     if text.len() == 0 { return (0.0, 0.0) }
@@ -230,8 +221,8 @@ priv fn chat_tbl_measure_cell(text: str, is_header: bool) -> (f32, f32) {
     let strong = if is_header { chat_style_heading() } else { chat_style_strong() }
     let nat: f32 = 0.0
     let min_w: f32 = 0.0
-    for run in md_inline_runs(text, false) {
-        let st = chat_tbl_run_style(run.style, base, strong)
+    for run in md_inline_runs(text, true) {
+        let (st, _) = chat_inline_run_style(run, base, strong)
         let s = run.text
         let rw = chat_tbl_approx_w(s, st.weight)
         let chip_pad = if st.chip { CHAT_TBL_CHIP_PAD * 2.0 } else { 0.0 }
@@ -244,13 +235,7 @@ priv fn chat_tbl_measure_cell(text: str, is_header: bool) -> (f32, f32) {
                 continue
             }
             let start = i
-            if !st.chip && chat_is_cjk_break(s, i, n) {
-                i = chat_next_scalar(s, i)
-            } else {
-                while i < n && s.byte(i) != ' ' && (st.chip || !chat_is_cjk_break(s, i, n)) {
-                    i = chat_next_scalar(s, i)
-                }
-            }
+            i = chat_next_wrap_token(s, i, n, st.chip)
             let tw = chat_tbl_approx_w(s[start..i], st.weight) + chip_pad
             min_w = std.num.max(min_w, tw)
         }
@@ -372,6 +357,8 @@ priv struct ChatTblWrapCx {
     max_w: f32 = 0.0
     run_open: bool = false
     run_text: str = ""
+    run_url: str = ""
+    cur_url: str = ""
     run_x: f32 = 0.0
     run_w: f32 = 0.0
     run_style: ChatRunStyle = ChatRunStyle { weight: 0, ink: Ink.Text, chip: false, marker: false }
@@ -387,11 +374,14 @@ priv fn tbl_close_run(mut wx: ChatTblWrapCx) {
             ink: wx.run_style.ink,
             is_code_chip: wx.run_style.chip,
             is_marker: false,
+            is_strike: wx.run_style.strike,
+            url: wx.run_url.clone(),
         })
         if wx.run_style.chip { wx.x += CHAT_TBL_CHIP_PAD }
     }
     wx.run_open = false
     wx.run_text = ""
+    wx.run_url = ""
     wx.run_w = 0.0
 }
 
@@ -418,13 +408,14 @@ priv fn tbl_flush_line(mut wx: ChatTblWrapCx) {
         }
     }
     if spans.len() > 0 {
-        wx.lines.push(ChatTableLine { spans, w_pt: line_w })
+        let is_rtl = chat_reorder_rtl_spans(mut spans, CHAT_TBL_CHIP_PAD)
+        wx.lines.push(ChatTableLine { spans, w_pt: line_w, is_rtl })
     }
     wx.x = 0.0
 }
 
 priv fn tbl_put(mut wx: ChatTblWrapCx, piece: str, w: f32, style: ChatRunStyle) {
-    if wx.run_open && wx.run_style == style && wx.run_text.len() + piece.len() <= CHAT_MAX_SPAN_BYTES {
+    if wx.run_open && wx.run_style == style && wx.run_url == wx.cur_url && wx.run_text.len() + piece.len() <= CHAT_MAX_SPAN_BYTES {
         wx.run_text.push(piece)
         wx.run_w += w
         wx.x += w
@@ -433,6 +424,7 @@ priv fn tbl_put(mut wx: ChatTblWrapCx, piece: str, w: f32, style: ChatRunStyle) 
         if style.chip { wx.x += CHAT_TBL_CHIP_PAD }
         wx.run_open = true
         wx.run_text = piece.clone()
+        wx.run_url = wx.cur_url.clone()
         wx.run_x = wx.x
         wx.run_w = w
         wx.run_style = style
@@ -503,23 +495,19 @@ priv fn chat_tbl_wrap_cell(text: str, inner_w: f32, is_header: bool) -> ChatTabl
     let base = if is_header { chat_style_heading() } else { chat_style_body() }
     let strong = if is_header { chat_style_heading() } else { chat_style_strong() }
     let wx = ChatTblWrapCx { max_w: std.num.max(inner_w, CHAT_TBL_MIN_INNER) }
-    for run in md_inline_runs(text, false) {
-        let style = chat_tbl_run_style(run.style, base, strong)
+    for run in md_inline_runs(text, true) {
+        let (style, url) = chat_inline_run_style(run, base, strong)
+        wx.cur_url = url
         let s = run.text
         let n = s.len()
         let i: u64 = 0
         while i < n {
             let start = i
-            if !style.chip && chat_is_cjk_break(s, i, n) {
-                i = chat_next_scalar(s, i)
-            } else {
-                while i < n && s.byte(i) != ' ' && (style.chip || !chat_is_cjk_break(s, i, n)) {
-                    i = chat_next_scalar(s, i)
-                }
-            }
+            i = chat_next_wrap_token(s, i, n, style.chip)
             while i < n && s.byte(i) == ' ' { i += 1 }
             tbl_put_word(mut wx, s[start..i].clone(), style)
         }
+        wx.cur_url = ""
     }
     if wx.spans.len() > 0 || (wx.run_open && wx.run_text.len() > 0) {
         tbl_flush_line(mut wx)
@@ -653,17 +641,28 @@ priv fn chat_tbl_emit_cell_line(
     for si: u64 in 0..ns {
         let sp = line.spans[si]
         let fsz = chat_tbl_span_size(sp)
-        let need_w = si + 1 < ns || sp.is_code_chip
+        let need_w = si + 1 < ns || sp.is_code_chip || sp.is_strike || sp.url.len() > 0
         let w_pt = if need_w { view_text_w(sp.text, fsz, sp.weight.to_u64()) } else { sp.w_pt }
         if sp.is_code_chip {
             let pill = ui.Rect { x: sx, y: ly + 1.5, w: w_pt + CHAT_TBL_CHIP_PAD * 2.0, h: CHAT_TBL_LINE_H - 3.0 }
             view_fill(mut vs, pill, clip, 4.5, view_glass_themed(vs.th, GlassTone.ChipActive))
             let tx = sx + CHAT_TBL_CHIP_PAD
-            view_ink_text(mut vs, ui.Rect { x: tx, y: ly + 0.5, w: w_pt + 8.0, h: CHAT_TBL_LINE_H }, clip, sp.text, fsz, sp.weight, 0, sp.ink, State.Rest)
+            chat_emit_styled_span(mut vs, sp, sp.text, tx, ly + 0.5, CHAT_TBL_LINE_H, w_pt, w_pt + 8.0, fsz, false, clip, State.Rest)
             sx += w_pt + CHAT_TBL_CHIP_PAD * 2.0
+        } else if line.is_rtl && ns > 1 {
+            let (left_n, core, right_n) = chat_rtl_edge_spaces(sp)
+            let sp_w = if left_n > 0 || right_n > 0 { chat_space_w(fsz, sp.weight) } else { 0.0 }
+            if left_n > 0 && si > 0 { sx += left_n.to_f32() * sp_w }
+            if core.len() > 0 {
+                let cw = view_text_w(core, fsz, sp.weight.to_u64())
+                let box_w = std.num.max(clip.right() - sx + 8.0, cw + 8.0)
+                chat_emit_styled_span(mut vs, sp, core, sx, ly, CHAT_TBL_LINE_H, cw, box_w, fsz, false, clip, State.Rest)
+                sx += cw
+            }
+            if right_n > 0 { sx += right_n.to_f32() * sp_w }
         } else {
             let box_w = std.num.max(clip.right() - sx + 8.0, w_pt + 8.0)
-            view_ink_text(mut vs, ui.Rect { x: sx, y: ly, w: box_w, h: CHAT_TBL_LINE_H }, clip, sp.text, fsz, sp.weight, 0, sp.ink, State.Rest)
+            chat_emit_styled_span(mut vs, sp, sp.text, sx, ly, CHAT_TBL_LINE_H, w_pt, box_w, fsz, si + 1 == ns, clip, State.Rest)
             sx += w_pt
         }
     }

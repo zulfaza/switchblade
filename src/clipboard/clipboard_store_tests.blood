@@ -110,20 +110,23 @@ test "decode_tsv skips header, blank, corrupt, oversized and duplicate rows with
     assert !none.recording
 }
 
-test "decode_tsv reads at most CLIP_DECODE_MAX_ROWS and leaves cap trimming to enforce_limits" {
+test "decode_tsv loads valid rows past CLIP_DECODE_MAX_ROWS and leaves cap trimming to enforce_limits" {
     let max_items = ClipMaxItems.TwoThousand.cap()
     let raw: str = "SWITCHBLADE_CLIP_V2\n"
     let too_big: str = clip_test_repeat_ascii(CLIP_MAX_BYTES + 1)
     raw.push("0\t1\t0\t0\t0\t\t$too_big\n")
     let exact_max: str = clip_test_repeat_ascii(CLIP_MAX_BYTES)
     raw.push("0\t2\t0\t0\t0\t\t$exact_max\n")
-    for i: u64 in 0..(CLIP_DECODE_MAX_ROWS + 10) {
+    let extra: u64 = 10
+    for i: u64 in 0..(CLIP_DECODE_MAX_ROWS + extra) {
         raw.push("0\t$i\t0\t0\t0\t\tclip-$i\n")
     }
+    let expected = CLIP_DECODE_MAX_ROWS + extra + 1
     let h: ClipboardHistory = ClipboardHistory.decode_tsv(raw)
-    assert h.items.len() == CLIP_DECODE_MAX_ROWS
-    assert h.next_id.to_u64() == CLIP_DECODE_MAX_ROWS + 1
-    assert ClipboardHistory.enforce_limits(mut h) == CLIP_DECODE_MAX_ROWS - max_items
+    assert h.items.len() == expected
+    assert h.skipped_rows == 1
+    assert h.next_id.to_u64() == expected + 1
+    assert ClipboardHistory.enforce_limits(mut h) == expected - max_items
     assert h.items.len() == max_items
     assert h.items[0].text.len() == CLIP_MAX_BYTES
     assert h.items[1].text == "clip-0"
@@ -343,11 +346,12 @@ test "clipboard delete, clear unpinned, and pin roll back and keep attachments w
                 let log1 = ClipStoreSpyCtl.snapshot()
                 assert log1.writes == [tsv_path.clone()] && log1.unlinks.len() == 0
 
-                // ClearClips fails: unpinned entries and backing PNG stay intact.
+                // ClearClips fails: arming does not write, and failed confirm keeps entries and backing PNG intact.
                 ClipStoreSpyCtl.reset(false)
                 st.scroll_y = 12.0
                 app_exec_clip_action(mut st, host, RowActionKind.ClearClips, 19)
-                app_exec_clip_action(mut st, host, RowActionKind.ClearClips, 20)
+                assert st.overlay.confirm_action is .Some(ConfirmTarget.ClearUnpinnedClips { count: 2, .. }) && ClipStoreSpyCtl.snapshot().writes.len() == 0
+                app_exec_clip_action(mut st, host, RowActionKind.ClearClips, 21)
                 assert ClipboardHistory.encode_tsv(st.clipboard) == before_tsv
                 assert st.clipboard.evicted_image_paths.len() == 0
                 assert st.clipboard.paste_stack == [img_id] && st.clipboard.stack_revision == before_rev
@@ -443,7 +447,8 @@ test "clipboard delete, clear unpinned, and pin save before unlinking when write
                 app_refresh_clip_keep_at(mut st, .None, 500)
                 ClipStoreSpyCtl.reset(true)
                 app_exec_clip_action(mut st, host, RowActionKind.ClearClips, 39)
-                app_exec_clip_action(mut st, host, RowActionKind.ClearClips, 40)
+                assert st.overlay.confirm_action is .Some(ConfirmTarget.ClearUnpinnedClips { count: 2, .. }) && ClipStoreSpyCtl.snapshot().writes.len() == 0
+                app_exec_clip_action(mut st, host, RowActionKind.ClearClips, 41)
                 assert st.clipboard.items.len() == 1 && st.clipboard.items[0].id == pin_id
                 assert st.selected == 0 && st.scroll_y == 0.0
                 assert st.overlay.toast == "Cleared unpinned"
@@ -510,7 +515,7 @@ test "clipboard delete, clear unpinned, and pin succeed in demo mode without tou
                 app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
                 app_exec_clip_action(mut st, host, RowActionKind.ClearClips, 90)
                 app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: MOD_REPEAT, a: KEY_RETURN.to_i32(), b: 36, t_ns: 91 }, 91)
-                assert st.clipboard.items.len() == 2 && st.overlay.confirm_action is .Some(ConfirmTarget.ClearUnpinnedClips)
+                assert st.clipboard.items.len() == 2 && st.overlay.confirm_action is .Some(ConfirmTarget.ClearUnpinnedClips { .. })
                 app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, mods: 0, a: KEY_RETURN.to_i32(), b: 36, t_ns: 92 }, 92)
                 assert st.visible && st.mode is ViewMode.Clipboard
                 assert st.clipboard.items.len() == 1 && st.clipboard.items[0].id == pin_id
@@ -563,7 +568,7 @@ test "Store.Live clipboard delete preserves backing PNG when clipboard.tsv canno
     }
 }
 
-test "reload past CLIP_DECODE_MAX_ROWS preserves pinned images and blocks sweep when unpinned rows are omitted" {
+test "reload past CLIP_DECODE_MAX_ROWS keeps Unlimited history writable and blocks sweep on corrupt rows" {
     provide { std.sys.Host, AppTest } {
         provide { switchblade_host.DesktopHost, Store.Live } {
             let tmp = "${std.sys.temp_dir()}/sb-clip-limit-${std.sys.Process.pid()}"
@@ -615,19 +620,49 @@ test "reload past CLIP_DECODE_MAX_ROWS preserves pinned images and blocks sweep 
             assert ClipboardHistory.filter_by(again, "", ClipFilter.Pinned).len() == 1
             assert std.sys.Fs.exists(pin_img)?
 
-            // Truncated load: an extra unpinned image past the cap is omitted, increments skipped_rows,
-            // and blocks orphan sweep so its backing file stays intact while still listed on disk.
+            // Valid unpinned rows past CLIP_DECODE_MAX_ROWS load in full and stay writable.
             std.sys.Fs.write(tail_img, std.bytes.of_str("synthetic-tail"))?
             let with_tail = saved_again.clone()
             with_tail.push("0\t1\t4\t10\t10\t$tail_img\t\t\t\t14\n")
             assert save_clipboard_tsv_raw(st.home, with_tail)
             st.clipboard = load_clipboard_history(st.home)
-            assert st.clipboard.items.len() == CLIP_DECODE_MAX_ROWS + 1
-            assert st.clipboard.skipped_rows == 1 && !clip_sweep_allowed(st.clipboard)
+            assert st.clipboard.items.len() == CLIP_DECODE_MAX_ROWS + 2
+            assert st.clipboard.skipped_rows == 0 && clip_sweep_allowed(st.clipboard)
             assert ClipboardHistory.filter_by(st.clipboard, "", ClipFilter.Pinned).len() == 1
             app_clip_apply_limits(mut st, HostHandle { raw: 0 }, 4)
             assert std.sys.Fs.exists(pin_img)?
             assert std.sys.Fs.exists(tail_img)?
+
+            // Recording a new clip and pinning it both persist across reload.
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "after-restart", 5)
+            let new_id = st.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, new_id)
+            assert app_save_clipboard(st)
+            st.clipboard = load_clipboard_history(st.home)
+            assert st.clipboard.items.len() == CLIP_DECODE_MAX_ROWS + 3
+            assert st.clipboard.skipped_rows == 0
+            assert st.clipboard.items[0].text == "after-restart" && st.clipboard.items[0].pinned
+
+            // Lowering History Size trims unpinned rows and persists cleanly.
+            st.overrides.clip_max_items = ClipMaxItems.FiveThousand
+            app_clip_apply_limits(mut st, HostHandle { raw: 0 }, 6)
+            let trimmed = load_clipboard_history(st.home)
+            assert trimmed.skipped_rows == 0 && trimmed.items.len() == ClipMaxItems.FiveThousand.cap() + 2
+            assert std.sys.Fs.exists(pin_img)?
+
+            // A genuinely malformed/unknown row still increments skipped_rows and blocks saves and sweeps.
+            let bad_img = "$dir/bad.png"
+            std.sys.Fs.write(bad_img, std.bytes.of_str("synthetic-bad"))?
+            let with_bad = host_read_data_text(st.home, "clipboard.tsv")
+            with_bad.push("0\t1\t9\t10\t10\t$bad_img\tunknown\n")
+            assert save_clipboard_tsv_raw(st.home, with_bad)
+            st.clipboard = load_clipboard_history(st.home)
+            assert st.clipboard.skipped_rows == 1 && !clip_sweep_allowed(st.clipboard)
+            assert !app_save_clipboard(st)
+            app_clip_apply_limits(mut st, HostHandle { raw: 0 }, 7)
+            assert std.sys.Fs.exists(pin_img)?
+            assert std.sys.Fs.exists(bad_img)?
         }
     }
 }
@@ -663,4 +698,87 @@ test "file rows with relative, blank or repeated paths are skipped" {
     }
     let twice = ClipboardHistory.decode_tsv("SWITCHBLADE_CLIP_V2\n0\t5\t5\t0\t0\t/tmp/demo/a\t\n0\t4\t5\t0\t0\t/tmp/demo/a\t\n")
     assert twice.items.len() == 1 && twice.skipped_rows == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_count_no_alloc(s: str) -> (u64, u64) {
+    clip_char_and_line_count(s)
+}
+
+test "decode_tsv hash dedup separates text from images and falls back on hash collision" {
+    let raw: str = "SWITCHBLADE_CLIP_V2\n"
+    for i: u64 in 0..24 {
+        raw.push("0\t$i\t0\t0\t0\t\titem-$i\n")
+    }
+    raw.push("0\t100\t0\t0\t0\t\titem-0\n")
+    raw.push("0\t101\t0\t0\t0\t\titem-23\n")
+    raw.push("0\t102\t4\t16\t16\t/fixture/shared.png\t\n")
+    raw.push("0\t103\t4\t32\t32\t/fixture/shared.png\t\n")
+    raw.push("0\t104\t0\t0\t0\t\t/fixture/shared.png\n")
+    let h = ClipboardHistory.decode_tsv(raw)
+    assert h.skipped_rows == 0
+    assert h.items.len() == 26
+    assert h.items[0].copied_at_s == 0
+    assert (h.items[24].kind is ClipKind.Image) && h.items[24].img_w == 16
+    assert (h.items[25].kind is ClipKind.Text) && h.items[25].text == "/fixture/shared.png"
+
+    // Force a synthetic hash collision for both text and image maps.
+    let idx = clip_dedup_new(32)
+    let items: Vec<ClipEntry> = []
+    items.push(clip_make_entry(ClipId { raw: 1 }, "alpha", 1))
+    items.push(clip_make_image_entry(ClipId { raw: 2 }, "/fixture/a.png", 4, 4, 0, 2))
+    idx.text.insert(42, 0)
+    idx.image.insert(99, 1)
+    assert clip_dedup_has_text(idx, items, "alpha", 42)
+    assert !clip_dedup_has_text(idx, items, "beta", 42)
+    assert clip_dedup_has_image(idx, items, "/fixture/a.png", 99)
+    assert !clip_dedup_has_image(idx, items, "/fixture/b.png", 99)
+    items.push(clip_make_entry(ClipId { raw: 3 }, "beta", 3))
+    items.push(clip_make_image_entry(ClipId { raw: 4 }, "/fixture/b.png", 4, 4, 0, 4))
+    assert clip_dedup_has_text(idx, items, "beta", 42)
+    assert clip_dedup_has_image(idx, items, "/fixture/b.png", 99)
+}
+
+test "decode_tsv stack tab scan and LP1 decode preserve column and link edge cases" {
+    let raw: str = "SWITCHBLADE_CLIP_V2\n"
+    // 13 columns: col 10 (rtf) and col 11 (html) kept, col 12 ignored.
+    raw.push("0\t1\t0\t0\t0\t\trich\tcom.app\tApp\t\t{\\\\rtf1 hi}\t<b>hi</b>\tignored_12\tignored_13\n")
+    // 12 columns with empty trailing col 11.
+    raw.push("0\t2\t0\t0\t0\t\trtf-only\t\t\t\t{\\\\rtf1 x}\t\n")
+    // 11 columns: no rich columns read.
+    raw.push("0\t3\t0\t0\t0\t\televen\t\t\t\t{\\\\rtf1 skip}\n")
+    // Malformed LP1: falls back to tier-0 link parse.
+    raw.push("0\t4\t1\t0\t0\tLP1:broken\thttps://example.com/fallback\n")
+    // Stored Text kind on a URL keeps Text kind and still attaches tier-0 metadata.
+    raw.push("0\t5\t0\t0\t0\t\thttps://example.com/as-text\n")
+    let h = ClipboardHistory.decode_tsv(raw)
+    assert h.skipped_rows == 0 && h.items.len() == 5
+    assert h.items[0].rtf == "{\\rtf1 hi}" && h.items[0].html == "<b>hi</b>"
+    assert h.items[1].rtf == "{\\rtf1 x}" && h.items[1].html == ""
+    assert h.items[2].rtf == "" && h.items[2].html == ""
+    assert (h.items[3].kind is ClipKind.Link) && clip_link_domain(h.items[3]) == "example.com"
+    assert (h.items[4].kind is ClipKind.Text) && clip_link_domain(h.items[4]) == "example.com"
+
+    assert clip_count_no_alloc("") == (0, 0)
+    assert clip_count_no_alloc("a\né\n") == (4, 2)
+    assert clip_count_no_alloc("a\n東京") == (4, 2)
+}
+
+test "tsv_push_escaped and builder helper escape only backslash, tab, LF, and CR" {
+    let all = std.text.Builder.with_capacity(200)
+    for b: u8 in 0..128 { all.push_byte(b) }
+    all.push_str("é東京")
+    all.push_str(std.text.repeat("0123456789abcdef", 8))
+    all.push_str("\t\\\r\nend")
+    let src = all.finish()
+
+    let b1 = std.bytes.Bytes.new()
+    tsv_push_escaped(mut b1, src)
+    let b2 = std.text.Builder.new()
+    tsv_push_escaped_builder(mut b2, src)
+    let s1 = bytes_into_str(b1)
+    let s2 = b2.finish()
+    assert s1 == s2
+    assert s1.len() == src.len() + 8
+    assert clip_tsv_unescape(s1) == src
 }

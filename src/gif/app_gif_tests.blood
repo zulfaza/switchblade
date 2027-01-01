@@ -466,3 +466,297 @@ test "GIF caption font selection keeps bold Latin, falls back to CJK, skips sbix
         assert gif_select_caption_font_from(["$tmp/missing.ttf"], "今日は") == ("", "")
     }
 }
+
+test "switchblade gif copies a local GIF that already fits without re-encoding (#1760)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-cli-asis-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        std.sys.Fs.make_dir_all(tmp)?
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        let src = "$tmp/tiny.gif"
+        let orig = std.bytes.of_str("GIF89a\x02\x00\x02\x00\x00\x00\x00;exact-bytes")
+        std.sys.Fs.write(src, orig)?
+
+        let rc = cli_try_gif_subcommand(["gif", src.clone()], home)
+        assert rc == Option<u8>.Some(0)
+        let dest = "${host_config_path(home, "gifs")}/tiny.gif"
+        assert std.sys.Fs.read(dest)? == orig
+        // Original file is copied, not moved.
+        assert std.sys.Fs.read(src)? == orig
+    }
+}
+
+test "switchblade gif rejects invalid and out-of-range --max-kb values (#1761)" {
+    assert gif_parse_max_kb("64") == Result<u64, str>.Ok(64)
+    assert gif_parse_max_kb("2048") == Result<u64, str>.Ok(2048)
+    assert gif_parse_max_kb("1048576") == Result<u64, str>.Ok(1_048_576)
+
+    let .Err(low) = gif_parse_max_kb("50") else { assert false; return () }
+    assert low.contains("64")
+    let .Err(high) = gif_parse_max_kb("1048577") else { assert false; return () }
+    assert high.contains("1048576")
+    let .Err(bad_num) = gif_parse_max_kb("fifty") else { assert false; return () }
+    assert bad_num.contains("invalid --max-kb")
+
+    let invalid: Vec<str> = [
+        "", "0", "1", "50", "63", "-1", "-64", "+64", "fifty", "64kb",
+        " 64", "64 ", "64.5", "1048577", "18446744073709551615", "99999999999999999999999999",
+    ]
+    for raw in invalid {
+        assert gif_parse_max_kb(raw) is .Err(_)
+    }
+
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-cli-maxkb-${std.sys.Process.pid()}"
+        let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+        std.sys.Fs.make_dir_all(tmp)?
+        let home = resolve_store_home(tmp, "$tmp/sb")
+        let src = "$tmp/tiny.gif"
+        let orig = std.bytes.of_str("GIF89a\x02\x00\x02\x00\x00\x00\x00;exact-bytes")
+        std.sys.Fs.write(src, orig)?
+        let dest = "${host_config_path(home, "gifs")}/tiny.gif"
+
+        for raw in invalid {
+            assert cli_try_gif_subcommand(["gif", src.clone(), "--max-kb", raw.clone()], home) == Option<u8>.Some(2)
+            assert cli_try_gif_subcommand(["gif", src.clone(), "--max-kb=$raw"], home) == Option<u8>.Some(2)
+        }
+        // Missing value at end of argv is rejected rather than absorbed as a caption word.
+        assert cli_try_gif_subcommand(["gif", src.clone(), "--max-kb"], home) == Option<u8>.Some(2)
+        assert (try std.sys.Fs.read(dest)).is_err()
+
+        // Valid boundary value 64 (both forms) still succeeds and imports the tiny GIF.
+        assert cli_try_gif_subcommand(["gif", src.clone(), "--max-kb", "64"], home) == Option<u8>.Some(0)
+        assert std.sys.Fs.read(dest)? == orig
+        assert cli_try_gif_subcommand(["gif", src.clone(), "--max-kb=1048576"], home) == Option<u8>.Some(0)
+    }
+}
+
+priv fn gif_test_count_thumbs(vs: LauncherViewState) -> u64 {
+    let n: u64 = 0
+    for i in 0..vs.icons.len() {
+        if (vs.icons[i].kind & 127) == ICON_GIF_THUMB { n += 1 }
+    }
+    n
+}
+
+priv fn gif_test_push_comment(mut out: Vec<u8>, total_bytes: u64) {
+    out.push(0x21); out.push(0xfe)
+    let rem = total_bytes
+    while rem > 0 {
+        let take = std.num.min(rem, 255)
+        out.push(take.to_u8())
+        for _ in 0..take { out.push('x') }
+        rem -= take
+    }
+    out.push(0)
+}
+
+test "live GIF tiles skip ICON_GIF_THUMB while pending, fall back on failure/overflow/demo, and dirty on failure" {
+    provide { std.sys.Host, AppTest } {
+        provide { GifSpyStore() } {
+            provide { GifPanelSpy } {
+                let it = gif_test_item("pending", 480, 360)
+                let tile = ui.Rect.new(10.0, 60.0, 175.0, 132.0)
+                let clip = ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H)
+                let glass = GlassConfig {}
+                let pool = GifAnimPool {}
+
+                // Live + visible + unloaded + slot free -> bare placeholder, no ICON_GIF_THUMB.
+                let vs = LauncherViewState.new()
+                gif_emit_tile(mut vs, glass, pool, it, tile, 0, false, false, true, clip)
+                assert gif_test_count_thumbs(vs) == 0
+
+                // Demo/headless/hidden (pool_active = false) -> keeps ICON_GIF_THUMB.
+                let vs_demo = LauncherViewState.new()
+                gif_emit_tile(mut vs_demo, glass, pool, it, tile, 0, false, false, false, clip)
+                assert gif_test_count_thumbs(vs_demo) == 1
+
+                // Failed path -> emits ICON_GIF_THUMB.
+                gif_anim_mark_failed(mut pool, it.path)
+                let vs_fail = LauncherViewState.new()
+                gif_emit_tile(mut vs_fail, glass, pool, it, tile, 0, false, false, true, clip)
+                assert gif_test_count_thumbs(vs_fail) == 1
+
+                // Full pool (GIF_SLOT_COUNT entries) -> overflow tile emits ICON_GIF_THUMB.
+                let full = GifAnimPool {}
+                for i in 0..GIF_SLOT_COUNT {
+                    let .Ok(dec) = GifDecoder.open(gif_make_single_frame(false)) else { assert false; return () }
+                    full.entries.push(GifAnimEntry { path: "/g/s$i.gif", slot: GIF_SLOT_FIRST + i.to_u32(), decoder: dec, upload_w: 2, upload_h: 2, uploaded: true })
+                }
+                let vs_full = LauncherViewState.new()
+                gif_emit_tile(mut vs_full, glass, full, it, tile, 0, false, false, true, clip)
+                assert gif_test_count_thumbs(vs_full) == 1
+
+                // gif_visible_paths matches SCROLL_FADE_TOP and skips failed paths.
+                let g = GifState {}
+                for i in 0..20 {
+                    g.items.push(gif_test_item("t$i", 480, 360))
+                    g.hits.push(i)
+                }
+                g.layout = gif_build_layout(g.items, [], g.hits)
+                let vp_h = LIST_BOTTOM - LIST_TOP
+                // Row 3 starts at y = 3 * (132 + 8) = 420; at scroll_y = 40, vp bottom is 408,
+                // so row 3 is inside the 22 pt SCROLL_FADE_TOP fringe (408 + 22 = 430 > 420).
+                let row3_y = g.layout.tiles[12].y
+                let sy = row3_y - vp_h - 10.0
+                assert !gif_tile_visible(g.layout.tiles[12], sy, vp_h, 0.0)
+                assert gif_tile_visible(g.layout.tiles[12], sy, vp_h, SCROLL_FADE_TOP)
+                let vis = gif_visible_paths(g, 0, sy)
+                assert gif_paths_contains(vis, "/g/t12.gif")
+                gif_anim_mark_failed(mut g.anim, "/g/t12.gif")
+                let vis2 = gif_visible_paths(g, 0, sy)
+                assert !gif_paths_contains(vis2, "/g/t12.gif")
+
+                // Marking a corrupt GIF failed sets st.dirty = true so its fallback draws next frame.
+                let tmp = "${std.sys.temp_dir()}/sb-gif-fail-dirty-${std.sys.Process.pid()}"
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = resolve_store_home(tmp, "$tmp/sb")
+                let lib = host_config_path(home, "gifs")
+                std.sys.Fs.make_dir_all(lib)?
+                gif_test_write("$lib/bad.gif", "NOTAGIF")?
+                let st = test_launcher(ViewMode.Gif, false)
+                st.home = home
+                st.rt.user_home = tmp.clone()
+                st.visible = true
+                app_gif_tick(mut st)
+                st.dirty = false
+                app_gif_anim_tick(mut st, HostHandle { raw: 1 }, 1_000_000_000)
+                assert gif_anim_is_failed(st.live.gif.anim, "$lib/bad.gif")
+                assert st.dirty
+            }
+        }
+    }
+}
+
+test "disposal-3 packs prev to clipped sub-rect and finished non-looping GIF frees decoder buffers" {
+    let out: Vec<u8> = []
+    let pal = gif_test_palette4()
+    let empty: Vec<u8> = []
+    gif_push_header(mut out, true, 4, 4, pal.view_of(), 1)
+    // Frame 0: distinct colors in (1,1)..(2,2) on a 4x4 canvas.
+    let f0: Vec<u8> = [
+        0, 0, 0, 0,
+        0, 1, 2, 0,
+        0, 3, 0, 0,
+        0, 0, 0, 0,
+    ]
+    gif_push_gce(mut out, 1, 5, false, 0)
+    gif_push_image(mut out, 0, 0, 4, 4, false, empty.view_of(), 0, 2, gif_encode_literals(f0.view_of(), 2).view_of(), 255)
+    // Frame 1: disposal 3, 2x2 at (1,1) -> prev must be 2*2*4 = 16 bytes (not 4*4*4 = 64).
+    let f1: Vec<u8> = [2, 2, 2, 2]
+    gif_push_gce(mut out, 3, 5, false, 0)
+    gif_push_image(mut out, 1, 1, 2, 2, false, empty.view_of(), 0, 2, gif_encode_literals(f1.view_of(), 2).view_of(), 255)
+    // Frame 2: disposal 3, smaller 1x1 at (3,3) -> restores frame 1's 2x2 and reuses prev (len 16).
+    let f2: Vec<u8> = [1]
+    gif_push_gce(mut out, 3, 5, false, 0)
+    gif_push_image(mut out, 3, 3, 1, 1, false, empty.view_of(), 0, 2, gif_encode_literals(f2.view_of(), 2).view_of(), 255)
+    // Frame 3: off-canvas, restores (3,3) to red and finishes.
+    gif_push_gce(mut out, 0, 5, false, 0)
+    gif_push_image(mut out, 9, 9, 1, 1, false, empty.view_of(), 0, 2, gif_encode_literals(f2.view_of(), 2).view_of(), 255)
+    out.push(0x3b)
+
+    let scratch = GifLzwScratch {}
+    let .Ok(d) = GifDecoder.open(move out) else { assert false; return () }
+    assert GifDecoder.next_frame(mut d, mut scratch) is .Ok
+    assert GifDecoder.next_frame(mut d, mut scratch) is .Ok
+    assert d.prev.len() == 16
+    assert gif_px(d, 1, 1) == (0, 0, 255, 255) && gif_px(d, 1, 2) == (0, 0, 255, 255)
+    assert GifDecoder.next_frame(mut d, mut scratch) is .Ok
+    assert d.prev.len() == 16
+    assert gif_px(d, 1, 1) == (0, 255, 0, 255) && gif_px(d, 2, 1) == (0, 0, 255, 255)
+    assert gif_px(d, 1, 2) == (255, 255, 255, 255) && gif_px(d, 2, 2) == (255, 0, 0, 255)
+    assert gif_px(d, 0, 1) == (255, 0, 0, 255) && gif_px(d, 3, 3) == (0, 255, 0, 255)
+    assert GifDecoder.next_frame(mut d, mut scratch) is .Ok
+    assert gif_px(d, 3, 3) == (255, 0, 0, 255) && d.done
+
+    // Non-looping 2-frame GIF frees data/gct/canvas/prev once its final frame is uploaded.
+    provide { std.sys.Host, AppTest } {
+        provide { GifSpyStore() } {
+            provide { GifPanelSpy } {
+                let tmp = "${std.sys.temp_dir()}/sb-gif-once-free-${std.sys.Process.pid()}"
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = resolve_store_home(tmp, "$tmp/sb")
+                let lib = host_config_path(home, "gifs")
+                std.sys.Fs.make_dir_all(lib)?
+                std.sys.Fs.write("$lib/once.gif", gif_make_two_frame(5, false, 0))?
+                let st = test_launcher(ViewMode.Gif, false)
+                st.home = home
+                st.rt.user_home = tmp.clone()
+                st.visible = true
+                app_gif_tick(mut st)
+                let host = HostHandle { raw: 1 }
+                let t0: u64 = 1_000_000_000
+                app_gif_anim_tick(mut st, host, t0)
+                assert !st.live.gif.anim.entries[0].decoder.done
+                assert st.live.gif.anim.entries[0].decoder.canvas.len() == 16
+                app_gif_anim_tick(mut st, host, t0 + 60_000_000)
+                let fin = st.live.gif.anim.entries[0].decoder
+                assert fin.done && fin.data.len() == 0 && fin.gct.len() == 0 && fin.canvas.len() == 0 && fin.prev.len() == 0
+                assert GifAnimPool.slot_for(st.live.gif.anim, "$lib/once.gif") is .Some
+            }
+        }
+    }
+}
+
+test "GIFs over 64 KiB stream via Fs.read_at with parity, loop rewind, buffer cap, and truncation safety" {
+    provide { std.sys.Host } {
+        let tmp = "${std.sys.temp_dir()}/sb-gif-stream-${std.sys.Process.pid()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        std.sys.Fs.make_dir_all(tmp)?
+
+        // Build a 2-frame looping GIF > 140 KiB (comment extensions push frame 0 and frame 1 past 64 KiB).
+        let raw: Vec<u8> = []
+        let gct = gif_test_palette4()
+        let lct: Vec<u8> = [11, 22, 33, 44, 55, 66]
+        let empty: Vec<u8> = []
+        gif_push_header(mut raw, true, 2, 2, gct.view_of(), 1)
+        gif_push_loop_ext(mut raw, "NETSCAPE2.0", 0)
+        gif_test_push_comment(mut raw, 70 * 1024)
+        let f0: Vec<u8> = [0, 1, 2, 3]
+        gif_push_gce(mut raw, 1, 5, false, 0)
+        gif_push_image(mut raw, 0, 0, 2, 2, false, empty.view_of(), 0, 2, gif_encode_literals(f0.view_of(), 2).view_of(), 255)
+        gif_test_push_comment(mut raw, 70 * 1024)
+        let f1: Vec<u8> = [1, 0, 1, 0]
+        gif_push_gce(mut raw, 1, 7, false, 0)
+        gif_push_image(mut raw, 0, 0, 2, 2, false, lct.view_of(), 0, 2, gif_encode_literals(f1.view_of(), 2).view_of(), 255)
+        raw.push(0x3b)
+        assert raw.len() > GIF_STREAM_MIN_BYTES * 2
+
+        let path = "$tmp/big.gif"
+        std.sys.Fs.write(path, raw)?
+
+        let scratch_s = GifLzwScratch {}
+        let scratch_m = GifLzwScratch {}
+        let rbuf = std.bytes.Bytes.new()
+        let .Some(ds) = gif_anim_open_first(path, mut scratch_s, mut rbuf) else { assert false; return () }
+        let .Ok(dm) = GifDecoder.open(move raw) else { assert false; return () }
+        assert ds.streamed && ds.data.len() == 0 && ds.gct.len() == 12
+        assert GifDecoder.next_frame(mut dm, mut scratch_m) == .Ok(GifStepOutcome.Frame { index: 0, delay_ms: 50 })
+        assert ds.canvas == dm.canvas && !ds.done
+
+        // Step through frame 1 (LCT), loop rewind to frame 0 (GCT), and frame 1 again.
+        for _ in 0..3 {
+            let ss = gif_anim_next_frame(path, mut ds, mut scratch_s, mut rbuf)
+            let sm = GifDecoder.next_frame(mut dm, mut scratch_m)
+            assert ss == sm && ds.canvas == dm.canvas && ds.done == dm.done
+        }
+
+        // Truncating the file mid-playback finishes cleanly without panicking.
+        std.sys.Fs.write(path, std.bytes.of_str("GIF89a"))?
+        let trunc_step = gif_anim_next_frame(path, mut ds, mut scratch_s, mut rbuf)
+        assert trunc_step == .Ok(GifStepOutcome.Done) && ds.done
+
+        // A single frame window > GIF_STREAM_KEEP_BYTES (256 KiB) drops read_buf after decoding.
+        let huge: Vec<u8> = []
+        gif_push_header(mut huge, true, 2, 2, gct.view_of(), 1)
+        gif_test_push_comment(mut huge, 270 * 1024)
+        gif_push_image(mut huge, 0, 0, 2, 2, false, empty.view_of(), 0, 2, gif_encode_literals(f0.view_of(), 2).view_of(), 255)
+        huge.push(0x3b)
+        let hpath = "$tmp/huge.gif"
+        std.sys.Fs.write(hpath, huge)?
+        let .Some(dh) = gif_anim_open_first(hpath, mut scratch_s, mut rbuf) else { assert false; return () }
+        assert dh.streamed && dh.done && rbuf.len() == 0
+    }
+}

@@ -101,3 +101,60 @@ test "the demo GIF library covers empty, normal and long-name layouts" {
     let long = gif_demo_library("gif-long")
     assert long.len() == 40 && long[0].name.len() > 60 && long[13].name == "this is fine 2"
 }
+
+test "saving an online GIF keeps the selected GIF in both All and Online filters (#1759)" {
+    provide { std.sys.Host, AppTest } {
+        for online_only in [false, true] {
+            let tag = if online_only { "online" } else { "all" }
+            let tmp = "${std.sys.temp_dir()}/sb-gif-save-sel-$tag-${std.sys.Process.pid()}"
+            let _ = (try std.sys.Fs.remove_tree(tmp)).ok()
+            defer { let _ = (try std.sys.Fs.remove_tree(tmp)).ok() }
+            let home = resolve_store_home(tmp, "$tmp/sb")
+            std.sys.Fs.make_dir_all("${host_config_path(home, "gifs")}/gifs")?
+            std.sys.Fs.write(host_config_path(home, GIF_CONFIG_FILE), std.bytes.of_str("provider\tgiphy\ngiphy_key\t$GIF_TEST_KEY\n"))?
+            let cached = "$tmp/cached.gif"
+            std.sys.Fs.write(cached, std.bytes.of_str("GIF89a\x01\x00\x01\x00\x00\x00\x00;"))?
+
+            let host = HostHandle { raw: 1 }
+            let st = test_launcher(ViewMode.Gif, false)
+            st.home = home.clone()
+            st.rt.user_home = tmp.clone()
+            app_gif_tick(mut st)
+            st.live.gif.filter = if online_only { GifFilter.Online } else { GifFilter.All }
+            st.live.gif.config.provider = GifProvider.Giphy
+            st.live.gif.config.giphy_key = GIF_TEST_KEY
+            st.query = "wave"
+            st.live.gif.online.last_query = "wave"
+            st.live.gif.online.has_fetched = true
+            st.live.gif.online.fetched_provider = GifProvider.Giphy
+            st.live.gif.online.fetched_query = "wave"
+            let items: Vec<GifItem> = []
+            for (id, name) in [("w1", "Wave One"), ("w2", "Wave Two"), ("w3", "Wave Three")] {
+                items.push(GifItem {
+                    path: "",
+                    name: name.clone(),
+                    tags: "",
+                    source: "https://giphy.com/gifs/$id",
+                    hay: std.text.lower(name),
+                    width: 100,
+                    height: 100,
+                    provider: GifProvider.Giphy,
+                    remote_id: id.clone(),
+                    preview_url: "https://media1.giphy.com/media/$id/200w.gif",
+                    full_url: "https://media1.giphy.com/media/$id/full.gif",
+                    page_url: "https://giphy.com/gifs/$id",
+                })
+            }
+            st.live.gif.online.items = items
+            app_gif_rebuild_hits(mut st.live.gif, st.query)
+            st.selected = 2
+            let picked = GifState.selected_item(st.live.gif, st.selected) ?? { assert false; return () }
+            assert picked.remote_id == "w3"
+
+            app_gif_finish_online_action(mut st, host, GifPendingActionKind.Save, picked, "wave", cached, 50)
+            let after = GifState.selected_item(st.live.gif, st.selected) ?? { assert false; return () }
+            assert after.is_online() && after.remote_id == "w3"
+            assert st.selected == (if online_only { 2 } else { 3 })
+        }
+    }
+}

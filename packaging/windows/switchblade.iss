@@ -94,7 +94,8 @@ SignedUninstallerDir="{#SignedEngineDir}"
 
 [Tasks]
 Name: "addtopath"; Description: "Add Switchblade to your user PATH (for switchblade ctl and switchblade mcp)"
-Name: "autostart"; Description: "Start Switchblade when you sign in to Windows"
+; Offered only on fresh installs so upgrades preserve the user's current in-app startup choice.
+Name: "autostart"; Description: "Start Switchblade when you sign in to Windows"; Check: ShouldOfferAutostart
 
 [Files]
 Source: "{#SourceDir}\switchblade.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -109,7 +110,8 @@ Source: "..\..\src\emoji\UNICODE-LICENSE"; DestDir: "{app}"; DestName: "LICENSE.
 Name: "{autoprograms}\Switchblade"; Filename: "{app}\switchblade.exe"; WorkingDir: "{app}"; AppUserModelID: "Anomaly.Switchblade"; Comment: "Switchblade"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Switchblade"; ValueData: """{app}\switchblade.exe"" --background"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Switchblade"; ValueData: """{app}\switchblade.exe"" --background"; Flags: uninsdeletevalue; Tasks: autostart; Check: ShouldOfferAutostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Switchblade"; ValueData: """{app}\switchblade.exe"" --background"; Flags: uninsdeletevalue; Check: ShouldKeepAutostart
 ; Also clear startup entries created or toggled in-app or via Task Manager on uninstall.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Switchblade"; Flags: dontcreatekey uninsdeletevalue
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "Switchblade"; Flags: dontcreatekey uninsdeletevalue
@@ -130,6 +132,32 @@ Type: files; Name: "{app}\switchblade.com.new"
 Type: files; Name: "{app}\.switchblade-update-*.exe"
 
 [Code]
+var
+  WasInstalled: Boolean;
+  HadAutostart: Boolean;
+
+{ Snapshot install and Run-key state before Setup writes the uninstall key or
+  reuses prior task selections, so upgrades never re-enable startup after the
+  user turned it off in-app. }
+function InitializeSetup(): Boolean;
+begin
+  WasInstalled := RegKeyExists(
+    HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{ED225D52-2EE4-4894-BD77-660D50F641D0}_is1');
+  HadAutostart := RegValueExists(
+    HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Switchblade');
+  Result := True;
+end;
+
+function ShouldOfferAutostart(): Boolean;
+begin
+  Result := not WasInstalled;
+end;
+
+function ShouldKeepAutostart(): Boolean;
+begin
+  Result := WasInstalled and HadAutostart;
+end;
+
 { Stops only switchblade processes launched from this install directory so
   unrelated dev builds or isolated installs are never disturbed. }
 procedure StopInstalledSwitchblade();

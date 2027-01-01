@@ -66,16 +66,24 @@ priv enum TiCharClass {
     Punct,
 }
 
+/// Move `pos` down to the start of its extended grapheme cluster, never below `base`.
+priv fn ti_grapheme_floor(s: str, base: u64, pos: u64) -> u64 {
+    let p = ti_clamp(s, pos)
+    if p <= base { return base }
+    if p >= s.len() { return s.len() }
+    let b = s.byte(p)
+    let prev_b = s.byte(p - 1)
+    if b < 128 && prev_b < 128 && !(b == '\n' && prev_b == '\r') { return p }
+    let prev = std.text.prev_grapheme(s, p)
+    if prev < base { return base }
+    if std.text.next_grapheme(s, prev) <= p { p } else { prev }
+}
+
 priv fn ti_char_class_at(s: str, pos: u64) -> TiCharClass {
+    if ti_is_word_at(s, pos) { return .Word }
     let b = s.byte(pos)
-    if b < 128 {
-        if std.text.is_ascii_alnum(b) || b == '_' { return .Word }
-        return if std.text.is_ascii_space(b) { .Space } else { .Punct }
-    }
-    let c = std.text.decode_char(s, pos).c
-    if std.text.is_alphanumeric(c) { .Word }
-    else if std.text.is_whitespace(c) { .Space }
-    else { .Punct }
+    if b < 128 { return if std.text.is_ascii_space(b) { .Space } else { .Punct } }
+    if std.text.is_whitespace(std.text.decode_char(s, pos).c) { .Space } else { .Punct }
 }
 
 /// Grapheme-safe `(start, end)` byte range of the contiguous word, whitespace, or punctuation run
@@ -140,7 +148,110 @@ priv fn app_text_drag_start(st: LauncherState, mut vs: LauncherViewState, target
     })
 }
 
-/// Resolve a press on a non-empty single-line text field into `(cursor, anchor)`, updating
+/// Next multi-click count (`1 -> 2 -> 3 -> 1`) for a non-Shift press on `target`.
+@budget(max_heap_allocs: 0)
+priv fn app_text_click_count(st: LauncherState, vs: LauncherViewState, target: TextDragTarget, px: f32, py: f32, now_ns: u64) -> u8 {
+    if vs.text_click is .Some(prev)
+        && prev.target == target
+        && prev.mode == st.mode
+        && prev.settings_tab == st.panel.settings.tab
+        && prev.last_ns > 0
+        && now_ns > prev.last_ns
+        && now_ns - prev.last_ns <= TEXT_MULTICLICK_NS
+        && (px - prev.last_x).abs() <= TEXT_MULTICLICK_SLOP_PT
+        && (py - prev.last_y).abs() <= TEXT_MULTICLICK_SLOP_PT
+    {
+        if prev.count >= 3 { 1 } else { prev.count + 1 }
+    } else {
+        1
+    }
+}
+
+/// Step `pos` back one grapheme when the pointer lies left of `pos`'s measured edge, so
+/// double-clicking the right half of a character selects its run instead of the next one.
+priv fn ti_field_word_pos(s: str, caret: u64, pos: u64, line_x: f32, line_w: f32, px: f32, size_pt: f32) -> u64 needs { TextMeasure } {
+    if pos == 0 { return 0 }
+    let cur = ti_clamp(s, caret)
+    let full = view_text_w(s, size_pt, 0)
+    let cx = if cur == 0 { 0.0 } else if cur == s.len() { full } else { view_text_w(s[0..cur], size_pt, 0) }
+    let rel_x = px - line_x + ti_scroll_x(full, cx, line_w)
+    let edge = if pos >= s.len() { full } else { view_text_w(s[0..pos], size_pt, 0) }
+    if rel_x < edge { ti_prev_char(s, pos) } else { pos }
+}
+
+priv fn tr_pane_word_pos(pane: TrPane, r: ui.Rect, s: str, pos: u64, px: f32, py: f32) -> u64 needs { TextMeasure } {
+    if pane.lines.len() == 0 { return pos }
+    let y = std.num.max(0.0, py - r.y + pane.first_line().to_f32() * TR_LINE_H)
+    let i = std.num.min((y / TR_LINE_H).floor().to_u64(), pane.lines.len() - 1)
+    if y >= (i + 1).to_f32() * TR_LINE_H { return pos }
+    let line = pane.lines[i]
+    if pos > line.start && px - r.x < line.width_to(s, pos) { ti_prev_char(s, pos) } else { pos }
+}
+
+priv fn app_text_click_word_pos(st: LauncherState, vs: LauncherViewState, target: TextDragTarget, s: str, caret: u64, pos: u64, px: f32, py: f32) -> u64 needs { TextMeasure } {
+    match target {
+        TextDragTarget.Query => pos
+        TextDragTarget.SettingsSearch { .. } => {
+            let .Some(r) = vs.mode_search else { return pos }
+            ti_field_word_pos(s, caret, pos, r.x, r.w, px, TYPE_SEARCH)
+        }
+        TextDragTarget.SettingsInput { .. } => {
+            let r = settings_page_input_rect()
+            ti_field_word_pos(s, caret, pos, r.x + SETTINGS_FIELD_PAD_X, r.w - SETTINGS_FIELD_PAD_X * 2.0, px, TYPE_LABEL)
+        }
+        TextDragTarget.Translate => tr_pane_word_pos(st.live.translator.left, tr_text_rect(false), s, pos, px, py)
+        TextDragTarget.Scratchpad => tr_pane_word_pos(st.live.scratchpad.pane, sp_text_rect(), s, pos, px, py)
+    }
+}
+
+/// Resolve a press on a non-empty text field into `(cursor, anchor)`, using `pos` for caret
+/// placement and `word_pos` (the grapheme under the pointer) for double-click word selection.
+priv fn app_text_click_at(
+    st: LauncherState,
+    mut vs: LauncherViewState,
+    target: TextDragTarget,
+    s: str,
+    caret: u64,
+    anchor: u64,
+    pos: u64,
+    word_pos: u64,
+    px: f32,
+    py: f32,
+    mods: u32,
+    now_ns: u64,
+) -> (u64, u64) {
+    if (mods & MOD_SHIFT) != 0 {
+        vs.text_click = .None
+        let (nc, na) = ti_move(s, caret, anchor, pos, true)
+        app_text_drag_start(st, mut vs, target, na, na, .Char, px, py)
+        return (nc, na)
+    }
+    let count = app_text_click_count(st, vs, target, px, py, now_ns)
+    vs.text_click = .Some(TextClickState {
+        target,
+        mode: st.mode,
+        settings_tab: st.panel.settings.tab,
+        last_ns: now_ns,
+        last_x: px,
+        last_y: py,
+        count,
+    })
+    if count == 2 {
+        let (w0, w1) = ti_word_bounds(s, word_pos)
+        app_text_drag_start(st, mut vs, target, w0, w1, .Word, px, py)
+        (w1, w0)
+    } else if count == 3 {
+        let n = s.len()
+        app_text_drag_start(st, mut vs, target, 0, n, .All, px, py)
+        (n, 0)
+    } else {
+        let (nc, na) = ti_move(s, caret, anchor, pos, false)
+        app_text_drag_start(st, mut vs, target, na, na, .Char, px, py)
+        (nc, na)
+    }
+}
+
+/// Resolve a press on a non-empty `TextMeasure`-backed text field into `(cursor, anchor)`, updating
 /// `vs.text_click` (cycling `1 -> 2 -> 3 -> 1`) and starting `vs.text_drag` at the matching unit.
 /// Shift+click extends from the existing anchor and resets the multi-click sequence.
 priv fn app_text_click(
@@ -155,49 +266,31 @@ priv fn app_text_click(
     py: f32,
     mods: u32,
     now_ns: u64,
-) -> (u64, u64) {
-    if (mods & MOD_SHIFT) != 0 {
-        vs.text_click = .None
-        let (nc, na) = ti_move(s, caret, anchor, pos, true)
-        app_text_drag_start(st, mut vs, target, na, na, .Char, px, py)
-        return (nc, na)
-    }
-    let count: u8 = if vs.text_click is .Some(prev)
-        && prev.target == target
-        && prev.mode == st.mode
-        && prev.settings_tab == st.panel.settings.tab
-        && prev.last_ns > 0
-        && now_ns > prev.last_ns
-        && now_ns - prev.last_ns <= TEXT_MULTICLICK_NS
-        && (px - prev.last_x).abs() <= TEXT_MULTICLICK_SLOP_PT
-        && (py - prev.last_y).abs() <= TEXT_MULTICLICK_SLOP_PT
-    {
-        if prev.count >= 3 { 1 } else { prev.count + 1 }
+) -> (u64, u64) needs { TextMeasure } {
+    let is_double = (mods & MOD_SHIFT) == 0 && app_text_click_count(st, vs, target, px, py, now_ns) == 2
+    let word_pos = if is_double { app_text_click_word_pos(st, vs, target, s, caret, pos, px, py) } else { pos }
+    app_text_click_at(st, mut vs, target, s, caret, anchor, pos, word_pos, px, py, mods, now_ns)
+}
+
+/// Resolve a press on the `Panel`-measured `st.query` search bar into `(cursor, anchor)`.
+priv fn app_query_text_click(
+    st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    r: ui.Rect,
+    pos: u64,
+    px: f32,
+    py: f32,
+    mods: u32,
+    now_ns: u64,
+) -> (u64, u64) needs { Panel } {
+    let is_double = pos > 0 && (mods & MOD_SHIFT) == 0 && app_text_click_count(st, vs, TextDragTarget.Query, px, py, now_ns) == 2
+    let word_pos = if is_double && px - r.x + vs.query_scroll_x < host_measure_pt(host, st.query[0..pos], QUERY_SIZE_X16) {
+        ti_prev_char(st.query, pos)
     } else {
-        1
+        pos
     }
-    vs.text_click = .Some(TextClickState {
-        target,
-        mode: st.mode,
-        settings_tab: st.panel.settings.tab,
-        last_ns: now_ns,
-        last_x: px,
-        last_y: py,
-        count,
-    })
-    if count == 2 {
-        let (w0, w1) = ti_word_bounds(s, pos)
-        app_text_drag_start(st, mut vs, target, w0, w1, .Word, px, py)
-        (w1, w0)
-    } else if count == 3 {
-        let n = s.len()
-        app_text_drag_start(st, mut vs, target, 0, n, .All, px, py)
-        (n, 0)
-    } else {
-        let (nc, na) = ti_move(s, caret, anchor, pos, false)
-        app_text_drag_start(st, mut vs, target, na, na, .Char, px, py)
-        (nc, na)
-    }
+    app_text_click_at(st, mut vs, TextDragTarget.Query, st.query, st.input.query_cursor, st.input.query_anchor, pos, word_pos, px, py, mods, now_ns)
 }
 
 /// True while `st` is still showing the same mode, Settings tab, and sub-page as `target`.
@@ -234,16 +327,17 @@ priv fn app_text_drag_valid(st: LauncherState, vs: LauncherViewState) -> bool ne
     }
 }
 
-priv fn app_text_drag_apply(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, drag: TextDrag, px: f32, py: f32) -> bool needs { Panel, TextMeasure } {
+priv fn app_text_drag_apply(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, drag: TextDrag, px: f32, py: f32) -> bool needs { Panel, TextMeasure } {
     if !app_text_drag_valid(st, vs) { return false }
     match drag.target {
         TextDragTarget.Query => {
             let .Some(r) = query_search_rect(st, vs) else { return false }
-            let target = app_query_caret_at(st, host, r, px)
+            let target = app_query_caret_at(st, mut vs, host, r, px)
             let (nc, na) = ti_drag_selection(st.query, drag, target, px, py)
             if nc != st.input.query_cursor || na != st.input.query_anchor {
                 st.input.query_anchor = na
                 let _ = app_commit_query_move(mut st, host, nc, true)
+                vs.query_scroll_x = app_query_scroll_x(st, vs, r.w)
             }
             true
         }
@@ -294,7 +388,7 @@ priv fn app_text_drag_move(mut st: LauncherState, mut vs: LauncherViewState, hos
             vs.text_click = .None
         }
     }
-    if !app_text_drag_apply(mut st, vs, host, drag, px, py) {
+    if !app_text_drag_apply(mut st, mut vs, host, drag, px, py) {
         vs.text_drag = .None
         return false
     }

@@ -63,3 +63,64 @@ static inline void os_lin_x11_moveresize_rect(
     *out_w = (int32_t)w;
     *out_h = (int32_t)h;
 }
+
+// Bounded wait after clearing _NET_WM_STATE maximized/fullscreen flags before reading frame
+// extents: the WM clears state and updates _NET_FRAME_EXTENTS asynchronously, and GTK CSD
+// clients update _GTK_FRAME_EXTENTS after receiving the state change.
+#define OS_LIN_X11_UNMAX_WAIT_MS     200u
+#define OS_LIN_X11_EXTENTS_SETTLE_MS 50u
+#define OS_LIN_X11_UNMAX_POLL_MS     5u
+
+typedef struct {
+    uint32_t net[4];
+    uint32_t gtk[4];
+} OsLinX11Extents;
+
+typedef struct {
+    OsLinX11Extents before;
+    uint64_t        start_ms;
+    uint64_t        cleared_ms;
+    bool            cleared;
+} OsLinX11UnmaxWait;
+
+static inline bool os_lin_x11_state_is_max_or_fs(
+    const uint32_t *states, uint32_t n,
+    uint32_t a_max_v, uint32_t a_max_h, uint32_t a_fs
+) {
+    if (!states) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t s = states[i];
+        if (s == 0u) continue;
+        if (s == a_max_v || s == a_max_h || s == a_fs) return true;
+    }
+    return false;
+}
+
+static inline bool os_lin_x11_extents_changed(
+    const OsLinX11Extents *a, const OsLinX11Extents *b
+) {
+    if (!a || !b) return false;
+    for (int i = 0; i < 4; i++) {
+        if (a->net[i] != b->net[i] || a->gtk[i] != b->gtk[i]) return true;
+    }
+    return false;
+}
+
+// Returns true once state has cleared and extents changed, the post-clear settle window elapsed,
+// or the overall deadline expired.
+static inline bool os_lin_x11_unmax_wait_done(
+    OsLinX11UnmaxWait *w, bool still_max_or_fs, const OsLinX11Extents *cur, uint64_t now_ms
+) {
+    if (!w) return true;
+    if (!still_max_or_fs) {
+        if (!w->cleared) {
+            w->cleared = true;
+            w->cleared_ms = now_ms;
+        }
+        if (os_lin_x11_extents_changed(&w->before, cur)) return true;
+        if (now_ms >= w->cleared_ms && now_ms - w->cleared_ms >= OS_LIN_X11_EXTENTS_SETTLE_MS) {
+            return true;
+        }
+    }
+    return now_ms >= w->start_ms && now_ms - w->start_ms >= OS_LIN_X11_UNMAX_WAIT_MS;
+}
