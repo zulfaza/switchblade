@@ -363,3 +363,52 @@ test "launcher_import_decode_framed handles J and A prefixes without UTF-8-decod
     over_a.set(0, 'A'); over_a.set(1, '\n')
     assert launcher_import_decode_framed(over_a.view_of()) == "ERROR"
 }
+
+test "launcher_import_parse_alfred_zip_bytes accepts AlfredSnippet and mixed packs (#1917)" {
+    let plist = "<plist version=\"1.0\"><dict><key>snippetkeywordprefix</key><string>!</string><key>snippetkeywordsuffix</key><string>;</string></dict></plist>"
+    let s_upper = "{\"AlfredSnippet\":{\"snippet\":\"¯\\\\_(ツ)_/¯\",\"keyword\":\"shrug\",\"name\":\"Shrug\",\"dontautoexpand\":false}}"
+    let s_off = "{\"AlfredSnippet\":{\"snippet\":\"(o_o)\",\"keyword\":\"stare\",\"name\":\"Stare\",\"dontautoexpand\":true}}"
+    let s_lower = "{\"alfredsnippet\":{\"snippet\":\"Stay curious.\",\"keyword\":\"quote\",\"name\":\"Quote\"}}"
+    let zip = li_t_build_zip([
+        li_t_spec("info.plist", plist, 0),
+        li_t_spec("a_shrug.json", s_upper, 8),
+        li_t_spec("b_stare.json", s_off, 0),
+        li_t_spec("c_quote.json", s_lower, 8),
+    ], "", 0, 0, false)
+    let out = launcher_import_parse_alfred_zip_bytes(zip.view_of(), LI_TEST_CAP) ?? ""
+    assert out.starts_with("ALFRED\n") && !out.contains("\"AlfredSnippet\"")
+    let lines = std.text.split(out[7..out.len()].clone(), "\n")
+    assert lines.len() == 3
+    let expected_kw: Vec<str> = ["!shrug;", "", "!quote;"]
+    for i: u64 in 0..3 {
+        let obj = json_parse(lines[i]) ?? std.json.Value.Null
+        assert !json_has(obj, "AlfredSnippet")
+        let inner = json_get(obj, "alfredsnippet") ?? std.json.Value.Null
+        assert json_str(inner, "keyword") == expected_kw[i]
+    }
+    let (fmt, batch) = import_decode_bytes(zip.view_of(), "ascii.alfredsnippets", ImportFormat.Auto)
+    assert fmt == ImportFormat.Alfred && batch.issue.len() == 0 && batch.rejected == 0 && batch.items.len() == 3
+    assert batch.items[0].name == "Shrug" && batch.items[0].keyword == "!shrug;"
+    assert batch.items[1].name == "Stare" && batch.items[1].keyword == ""
+    assert batch.items[2].name == "Quote" && batch.items[2].keyword == "!quote;"
+
+    // Duplicate outer keys (both spellings) use last-key-wins and normalize to one key.
+    let dup_up = "{\"alfredsnippet\":{\"snippet\":\"old\",\"name\":\"Old\"},\"AlfredSnippet\":{\"snippet\":\"new\",\"name\":\"New\",\"keyword\":\"k\"}}"
+    let dup_out = li_t_run_zip([li_t_spec("a.json", dup_up, 0)], LI_TEST_CAP) ?? ""
+    assert dup_out.contains("\"snippet\":\"new\"") && !dup_out.contains("\"snippet\":\"old\"") && !dup_out.contains("\"AlfredSnippet\"")
+    let dup_low = "{\"AlfredSnippet\":{\"snippet\":\"old\",\"name\":\"Old\"},\"alfredsnippet\":{\"snippet\":\"new\",\"name\":\"New\",\"keyword\":\"k\"}}"
+    let dup_low_out = li_t_run_zip([li_t_spec("a.json", dup_low, 0)], LI_TEST_CAP) ?? ""
+    assert dup_low_out.contains("\"snippet\":\"new\"") && !dup_low_out.contains("\"snippet\":\"old\"") && !dup_low_out.contains("\"AlfredSnippet\"")
+
+    // Malformed AlfredSnippet entries (including a malformed trailing duplicate) still fail closed.
+    for bad in [
+        "{\"AlfredSnippet\":[]}",
+        "{\"AlfredSnippet\":{\"snippet\":123}}",
+        "{\"AlfredSnippet\":{\"snippet\":\"x\",\"keyword\":42}}",
+        "{\"AlfredSnippet\":{\"snippet\":\"x\",\"name\":42}}",
+        "{\"AlfredSnippet\":{\"snippet\":\"x\",\"dontautoexpand\":\"true\"}}",
+        "{\"alfredsnippet\":{\"snippet\":\"ok\"},\"AlfredSnippet\":[]}",
+    ] {
+        assert li_t_run_zip([li_t_spec("a.json", bad, 0)], LI_TEST_CAP) is .None
+    }
+}

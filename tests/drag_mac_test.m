@@ -26,6 +26,7 @@ _Atomic uint64_t g_active_host = 0;
 _Atomic bool g_ax_perm_prompt_active = false;
 _Atomic uint64_t g_ax_perm_prompt_gen = 0;
 
+void desktop_drag_snap_cancel(void) {}
 static void *g_fake_win_ptr = NULL;
 void *blood_mac_nswindow(uint64_t host) { (void)host; return g_fake_win_ptr; }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {

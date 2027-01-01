@@ -162,12 +162,19 @@ Gui2LinuxGpu *gui2_linux_gpu_create(const Gui2LinuxSurfaceDesc *surf, uint32_t w
 void          gui2_linux_gpu_resize(Gui2LinuxGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
 void          gui2_linux_gpu_set_light_bg(Gui2LinuxGpu *g, bool light_bg);
 void          gui2_linux_gpu_set_panel_backing(Gui2LinuxGpu *g, bool enabled);
+// SwitchbladeGlassKnobs.preset_id bit 11 (GLASS_KNOBS_SURFACE_ALPHA_BIT in src/ui/glass.blood):
+// active theme.toml set surface = "#RRGGBBAA", so live Linux panels skip the fixed backing.
+#define GUI2_GLASS_KNOBS_SURFACE_ALPHA_BIT 0x800u
+static inline bool gui2_linux_wants_panel_backing(bool headless, uint32_t preset_id) {
+    return !headless && (preset_id & GUI2_GLASS_KNOBS_SURFACE_ALPHA_BIT) == 0u;
+}
 bool          gui2_linux_gpu_metrics(Gui2LinuxGpu *g, uint16_t size_milli, uint8_t face, float out[4]);
 uint64_t      gui2_linux_gpu_measure_milli(Gui2LinuxGpu *g, const uint8_t *utf8, uint32_t len, uint16_t size_milli, uint8_t weight);
 uint64_t      gui2_linux_gpu_field_offsets(Gui2LinuxGpu *g, const uint8_t *utf8, uint32_t len, uint16_t size_milli, uint8_t weight, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap);
 uint64_t      gui2_linux_gpu_render(
     Gui2LinuxGpu *g,
     const QuadInst *quads, uint32_t quad_count,
+    const TriInst *tris, uint64_t tri_count,
     const IconRun *icons, uint32_t icon_count,
     const TextRun *runs, uint32_t run_count,
     const uint8_t *text_bytes, uint64_t text_len,

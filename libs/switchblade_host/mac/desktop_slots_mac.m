@@ -73,6 +73,24 @@ uint64_t switchblade_mac_open_camera_settings(void) {
     }
 }
 
+uint64_t switchblade_mac_request_permission(uint64_t host, uint64_t kind) {
+    uint64_t h = switchblade_desktop_live_host(host);
+    if (!h) return 0;
+    if (kind == 0uLL) return switchblade_mac_open_accessibility_settings();
+    if (kind == 1uLL) {
+        if (gui2_sys_prompt_camera_access(h)) return 1uLL;
+        (void)switchblade_mac_open_camera_settings();
+        return 2uLL;
+    }
+    if (kind == 2uLL) {
+        uint64_t cal = (switchblade_mac_permissions_status() >> 4) & 3uLL;
+        return cal == 0uLL ? switchblade_mac_schedule_request(h, 90uLL, 1uLL) : switchblade_mac_open_calendar_settings();
+    }
+    if (kind == 3uLL) return gui2_contacts_manage_access(h);
+    if (kind == 4uLL) return gui2_media_manage_access(h);
+    return 0;
+}
+
 uint64_t switchblade_mac_camera_stop(uint64_t host) {
     SwitchbladeDesktop *d = desktop_for(host);
     if (!d) return 0;

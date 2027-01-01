@@ -221,7 +221,8 @@ priv fn view_emit_favicon_tile(
         sheen: 0.30, corner: 0.22, gradient: 0.06,
     )
     let ov: u8 = if (layer & 4) != 0 { RUN_OV } else { 0 }
-    view_emit_icon(mut vs, tile, clip, host, ICON_FAVICON | ov, 0, icon_tile_radius(tile.w), IconTint.Role { ink: Ink.Quiet, state: State.Rest })
+    let tint = IconTint.Role { ink: Ink.Quiet, state: if is_sel { State.Selected } else { State.Rest } }
+    view_emit_icon(mut vs, tile, clip, host, ICON_FAVICON | ov, 0, icon_tile_radius(tile.w), tint)
 }
 
 /// The symbol's tint: crisp accent when accented, bright Title when selected or lit, crisp Text at rest.
@@ -461,11 +462,7 @@ priv fn view_emit_keycap(mut vs: LauncherViewState, x: f32, y: f32, w: f32, labe
     view_keycap_label(mut vs, cap, clip, label, size: TYPE_CHIP, weight: 1, align: 1 | ov, ink: Ink.Quiet, state: State.Selected)
 }
 
-/// Display label for one keycap token: on Linux and Windows, maps `⌘` -> `Ctrl` and `⌥` -> `Alt`,
-/// strips a trailing `+` from inline modifier prefixes like `Ctrl+`, and uses native Windows key names.
-priv fn view_key_label(linux: bool, k: str) -> str {
-    if !linux { return k.clone() }
-    let tok = if k.len() > 1 && k.ends_with("+") { k[0..(k.len() - 1)].clone() } else { k.clone() }
+priv fn view_key_label_mapped(tok: str) -> str {
     if std.os.windows() {
         return match tok {
             "⎋" => "Esc"
@@ -478,6 +475,20 @@ priv fn view_key_label(linux: bool, k: str) -> str {
     linux_key_label(tok)
 }
 
+/// Display label for one keycap token: on Linux and Windows, maps `⌘` -> `Ctrl` and `⌥` -> `Alt`,
+/// strips a trailing `+` from inline modifier prefixes like `Ctrl+`, and uses native Windows key names.
+priv fn view_key_label(linux: bool, k: str) -> str {
+    if !linux { return k.clone() }
+    if k.len() > 1 && k.ends_with("+") {
+        let tok = k[0..(k.len() - 1)].clone()
+        return view_key_label_mapped(tok)
+    }
+    view_key_label_mapped(k)
+}
+
+/// Stack capacity for zero-allocation keycap ordering and single-pass measurement.
+priv const KEYCAP_STACK_CAP: u64 = 8
+
 /// Standard Windows modifier sort rank (`Win`, `Ctrl`, `Alt`, `Shift`); non-modifiers return 99.
 @budget(max_heap_allocs: 0)
 priv fn view_win_mod_rank(k: str) -> u8 {
@@ -487,6 +498,23 @@ priv fn view_win_mod_rank(k: str) -> u8 {
         "⌥" | "Alt" | "Alt+" => 2
         "⇧" | "Shift" | "Shift+" => 3
         _ => 99
+    }
+}
+
+/// Sort leading modifier indices (rank < 99) in `order[0..n]` into Windows order without allocating.
+@budget(max_heap_allocs: 0)
+priv fn view_sort_win_mod_order(mut order: [u64; 8], ranks: [u8; 8], n: u64) {
+    let mod_end: u64 = 0
+    while mod_end < n && ranks[order[mod_end]] < 99 { mod_end = mod_end + 1 }
+    if mod_end < 2 { return () }
+    for i: u64 in 1..mod_end {
+        let j = i
+        while j > 0 && ranks[order[j]] < ranks[order[j - 1]] {
+            let tmp = order[j - 1]
+            order[j - 1] = order[j]
+            order[j] = tmp
+            j = j - 1
+        }
     }
 }
 
@@ -511,23 +539,79 @@ priv fn view_order_keycaps(linux: bool, keys: Vec<str>) -> Vec<str> {
     out
 }
 
-/// A shortcut as small keycaps ending at `right_x` on quad layer `layer` (`⌘⇧C` as ⌘ ⇧ C, `⌥Space` as
-/// ⌥ and Space, a word like `Active` as one badge), one cap per `shortcut_keycap_labels` token.
-/// Returns the left edge of the first cap.
-priv fn view_emit_mini_keycaps(mut vs: LauncherViewState, right_x: f32, y: f32, label: str, clip: ui.Rect, layer: u32, selected: bool) -> f32 needs { TextMeasure } {
+/// Fallback for `view_emit_mini_keycaps` when a shortcut has more than `KEYCAP_STACK_CAP` tokens.
+priv fn view_emit_mini_keycaps_many(mut vs: LauncherViewState, right_x: f32, y: f32, label: str, clip: ui.Rect, layer: u32, selected: bool) -> f32 needs { TextMeasure } {
     let keys = view_order_keycaps(vs.linux_keys, shortcut_keycap_labels(label))
     let ov: u8 = if (layer & 4) != 0 { RUN_OV } else { 0 }
+    let fill = if vs.th.graphite { graphite(if selected { Graphite.SelectedKey } else { Graphite.Key }) }
+        else { view_glass_themed(vs.th, if selected { GlassTone.ChipActive } else { GlassTone.Control }) }
+    let rim = if vs.th.graphite { graphite(.Rim) } else { view_glass_themed(vs.th, GlassTone.ChipRim) }
+    let ink = if selected { Ink.Text } else { Ink.Quiet }
+    let st = if selected { State.Rest } else { State.Selected }
     let left = right_x - mini_keycaps_w_for(label, vs.linux_keys)
     let x = left
     for i: u64 in 0..keys.len() {
         let lbl = view_key_label(vs.linux_keys, keys[i])
         let w = mini_keycap_w(lbl)
         let r = ui.Rect { x, y, w, h: 18.0 }
-        let fill = if vs.th.graphite { graphite(if selected { Graphite.SelectedKey } else { Graphite.Key }) }
-            else { view_glass_themed(vs.th, if selected { GlassTone.ChipActive } else { GlassTone.Control }) }
-        let rim = if vs.th.graphite { graphite(.Rim) } else { view_glass_themed(vs.th, GlassTone.ChipRim) }
         view_layer_box(mut vs, r, clip, layer, RADIUS_ICON, 0.5, fill, rim)
-        view_keycap_label(mut vs, r, clip, lbl, size: MINI_KEYCAP_PT, weight: 1, align: 1 | ov, ink: if selected { Ink.Text } else { Ink.Quiet }, state: if selected { State.Rest } else { State.Selected })
+        view_keycap_label(mut vs, r, clip, lbl, size: MINI_KEYCAP_PT, weight: 1, align: 1 | ov, ink: ink, state: st)
+        x = r.right() + MINI_KEYCAP_GAP
+    }
+    left
+}
+
+/// A shortcut as small keycaps ending at `right_x` on quad layer `layer` (`⌘⇧C` as ⌘ ⇧ C, `⌥Space` as
+/// ⌥ and Space, a word like `Active` as one badge), one cap per `shortcut_keycap_labels` token.
+/// Returns the left edge of the first cap.
+priv fn view_emit_mini_keycaps(mut vs: LauncherViewState, right_x: f32, y: f32, label: str, clip: ui.Rect, layer: u32, selected: bool) -> f32 needs { TextMeasure } {
+    let starts: [u64; 8] = [0; 8]
+    let ends: [u64; 8] = [0; 8]
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos < label.len() {
+        let (s, e) = shortcut_next_keycap(label, pos)
+        if s >= e { break () }
+        if n == KEYCAP_STACK_CAP {
+            return view_emit_mini_keycaps_many(mut vs, right_x, y, label, clip, layer, selected)
+        }
+        starts[n] = s
+        ends[n] = e
+        n = n + 1
+        pos = e
+    }
+    if n == 0 { return right_x }
+    let order: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    if vs.linux_keys && std.os.windows() && n >= 2 {
+        let ranks: [u8; 8] = [99; 8]
+        for i: u64 in 0..n { ranks[i] = view_win_mod_rank(label[starts[i]..ends[i]]) }
+        view_sort_win_mod_order(mut order, ranks, n)
+    }
+    let labels: [str; 8] = ["", "", "", "", "", "", "", ""]
+    let widths: [f32; 8] = [0.0; 8]
+    let total: f32 = 0.0
+    for i: u64 in 0..n {
+        let idx = order[i]
+        let tok = label[starts[idx]..ends[idx]].clone()
+        let lbl = view_key_label(vs.linux_keys, tok)
+        let w = mini_keycap_w(lbl)
+        labels[i] = lbl
+        widths[i] = w
+        total = total + w
+    }
+    if n > 1 { total = total + (n - 1).to_f32() * MINI_KEYCAP_GAP }
+    let ov: u8 = if (layer & 4) != 0 { RUN_OV } else { 0 }
+    let fill = if vs.th.graphite { graphite(if selected { Graphite.SelectedKey } else { Graphite.Key }) }
+        else { view_glass_themed(vs.th, if selected { GlassTone.ChipActive } else { GlassTone.Control }) }
+    let rim = if vs.th.graphite { graphite(.Rim) } else { view_glass_themed(vs.th, GlassTone.ChipRim) }
+    let ink = if selected { Ink.Text } else { Ink.Quiet }
+    let st = if selected { State.Rest } else { State.Selected }
+    let left = right_x - total
+    let x = left
+    for i: u64 in 0..n {
+        let r = ui.Rect { x, y, w: widths[i], h: 18.0 }
+        view_layer_box(mut vs, r, clip, layer, RADIUS_ICON, 0.5, fill, rim)
+        view_keycap_label(mut vs, r, clip, labels[i], size: MINI_KEYCAP_PT, weight: 1, align: 1 | ov, ink: ink, state: st)
         x = r.right() + MINI_KEYCAP_GAP
     }
     left
@@ -544,10 +628,23 @@ priv fn mini_keycap_w(k: str) -> f32 needs { TextMeasure } {
 
 /// The width `view_emit_mini_keycaps` draws `label` at for the active keycap style.
 priv fn mini_keycaps_w_for(label: str, linux: bool) -> f32 needs { TextMeasure } {
-    let keys = shortcut_keycap_labels(label)
     let total: f32 = 0.0
-    for k in keys { total = total + mini_keycap_w(view_key_label(linux, k)) }
-    if keys.len() > 1 { total + (keys.len() - 1).to_f32() * MINI_KEYCAP_GAP } else { total }
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos < label.len() {
+        let (s, e) = shortcut_next_keycap(label, pos)
+        if s >= e { break () }
+        let w = if !linux {
+            mini_keycap_w(label[s..e])
+        } else {
+            let lbl = view_key_label(true, label[s..e].clone())
+            mini_keycap_w(lbl)
+        }
+        total = total + w
+        n = n + 1
+        pos = e
+    }
+    if n > 1 { total + (n - 1).to_f32() * MINI_KEYCAP_GAP } else { total }
 }
 
 /// The width `view_emit_mini_keycaps` draws `label` at on macOS.

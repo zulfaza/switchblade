@@ -20,6 +20,8 @@
 #include <windows.h>
 
 #include "../libs/switchblade_host/win/camera_win_util.h"
+#define SB_CAMERA_WIN_CORE_TEST_EMBED
+#include "camera_win_core_test.c"
 
 // Stubs for the renderer seam: host 0 never uploads or posts, but the object file still references
 // these symbols, exactly like a host harness that links only the camera slice.
@@ -268,6 +270,7 @@ int main(void) {
     assert(GetModuleHandleW(L"mfreadwrite.dll") == NULL);
     assert(GetModuleHandleW(L"mf.dll") == NULL);
     assert(GetModuleHandleW(L"mfplat.dll") == NULL);
+    run_camera_win_core_tests();
     test_pure_helpers();
     test_synthetic_pipeline();
     assert(GetModuleHandleW(L"mfreadwrite.dll") == NULL);

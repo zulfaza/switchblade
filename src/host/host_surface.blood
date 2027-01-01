@@ -74,6 +74,7 @@ pub enum HostReadOp {
     EmojiSemanticQuery
     DictLookup
     DictRead
+    TranslateRead
     WeatherLocale
     NumberRegion
     ScheduleRead
@@ -85,6 +86,7 @@ pub enum HostReadOp {
     ScreenOcrRead
     ScreenCaptureRead
     AudioRead
+    AudioReadPassive
     CameraDevices
     CameraSnap
     MediaRead
@@ -113,10 +115,10 @@ pub fn HostReadOp.default_cap(op: HostReadOp) -> u64 {
         HostReadOp.CameraDevices | HostReadOp.PanelPositions => 2048
         HostReadOp.CameraScanRead | HostReadOp.MediaRead | HostReadOp.UpdateEnv | HostReadOp.ScreenCaptureRead => 4096
         HostReadOp.ReadActiveBrowserTab | HostReadOp.WindowMetricsRead { .. } => WINDOW_METRICS_BUF_CAP
-        HostReadOp.AppsForFile | HostReadOp.AudioRead | HostReadOp.DropRead => 16384
+        HostReadOp.AppsForFile | HostReadOp.AudioRead | HostReadOp.AudioReadPassive | HostReadOp.DropRead => 16384
         HostReadOp.AxReadContext => 20480
         HostReadOp.RunningApps => 32768
-        HostReadOp.DictLookup | HostReadOp.DictRead | HostReadOp.ScanScripts | HostReadOp.ScreenOcrRead => 65536
+        HostReadOp.DictLookup | HostReadOp.DictRead | HostReadOp.TranslateRead | HostReadOp.ScanScripts | HostReadOp.ScreenOcrRead => 65536
         HostReadOp.CtlTake => CTL_TAKE_MAX_CAP
         HostReadOp.ScriptRead => 73728
         HostReadOp.WatchDrainFiles => 131072
@@ -144,9 +146,9 @@ priv fn HostReadOp.is_single_line(op: HostReadOp) -> bool {
         | HostReadOp.WeatherLocale | HostReadOp.NumberRegion | HostReadOp.SummonHotkeyTrigger | HostReadOp.HotkeyTrigger { .. } | HostReadOp.MenuItemsRequest { .. } => true
         HostReadOp.ScanApps | HostReadOp.WatchDrainApps | HostReadOp.WatchDrainFiles | HostReadOp.RunningApps | HostReadOp.AppsForFile
         | HostReadOp.ListProcesses | HostReadOp.ReadClipboard | HostReadOp.ReadClipboardForPaste | HostReadOp.DropRead | HostReadOp.AxReadContext
-        | HostReadOp.DictLookup | HostReadOp.DictRead
+        | HostReadOp.DictLookup | HostReadOp.DictRead | HostReadOp.TranslateRead
         | HostReadOp.ScheduleRead | HostReadOp.ScanScripts | HostReadOp.ScriptRead | HostReadOp.ScreenOcrRead | HostReadOp.ScreenCaptureRead
-        | HostReadOp.StorageRead | HostReadOp.AudioRead | HostReadOp.CameraDevices | HostReadOp.MediaRead | HostReadOp.TabsRead | HostReadOp.WindowsRead | HostReadOp.UninstallRead | HostReadOp.BluetoothRead
+        | HostReadOp.StorageRead | HostReadOp.AudioRead | HostReadOp.AudioReadPassive | HostReadOp.CameraDevices | HostReadOp.MediaRead | HostReadOp.TabsRead | HostReadOp.WindowsRead | HostReadOp.UninstallRead | HostReadOp.BluetoothRead
         | HostReadOp.MenuItemsRead | HostReadOp.HyperkeyMapping | HostReadOp.PanelPositions
         | HostReadOp.UpdateEnv | HostReadOp.CtlTake | HostReadOp.CtlCall | HostReadOp.WindowMetricsRead { .. } | HostReadOp.ContactsRead | HostReadOp.SysmonRead | HostReadOp.CalendarTake { .. } => false
     }
@@ -200,6 +202,7 @@ priv fn host_fill_read_op(op: HostReadOp, host: u64, a: str, b: str, mut buf: [u
         HostReadOp.EmojiSemanticQuery => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.emoji_semantic_query(ab.view_of(), mut buf) }
         HostReadOp.DictLookup => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.dict_lookup(ab.view_of(), mut buf) }
         HostReadOp.DictRead => switchblade_host.DesktopHost.dict_read(host, mut buf)
+        HostReadOp.TranslateRead => switchblade_host.DesktopHost.translate_read(host, mut buf)
         HostReadOp.WeatherLocale => switchblade_host.DesktopHost.weather_locale(mut buf)
         HostReadOp.NumberRegion => switchblade_host.DesktopHost.number_region(mut buf)
         HostReadOp.ScheduleRead => switchblade_host.DesktopHost.schedule_read(host, mut buf)
@@ -211,6 +214,7 @@ priv fn host_fill_read_op(op: HostReadOp, host: u64, a: str, b: str, mut buf: [u
         HostReadOp.ScreenOcrRead => switchblade_host.DesktopHost.screen_ocr_read(host, mut buf)
         HostReadOp.ScreenCaptureRead => switchblade_host.DesktopHost.screen_capture_read(host, mut buf)
         HostReadOp.AudioRead => switchblade_host.DesktopHost.audio_read(mut buf)
+        HostReadOp.AudioReadPassive => switchblade_host.DesktopHost.audio_read_passive(mut buf)
         HostReadOp.CameraDevices => switchblade_host.DesktopHost.camera_devices(host, mut buf)
         HostReadOp.CameraSnap => { let ab = std.bytes.of_str(a); switchblade_host.DesktopHost.camera_snap(host, ab.view_of(), mut buf) }
         HostReadOp.MediaRead => switchblade_host.DesktopHost.media_read(host, mut buf)
@@ -242,8 +246,19 @@ priv fn host_fill_read_op(op: HostReadOp, host: u64, a: str, b: str, mut buf: [u
     }
 }
 
-/// Allocate a `cap`-byte Arena buffer, run `op`, and decode the written prefix as UTF-8 (`""` on 0).
+/// Reads at or above 128 KiB use a temporary heap `Vec` instead of the thread-local `Arena` so
+/// large one-shot buffers (app scan, processes, contacts, ctl) are freed on return instead of
+/// remaining parked as dirty `Arena` overflow slabs.
+priv const HOST_READ_HEAP_MIN: u64 = 131_072
+
+/// Allocate a `cap`-byte scratch buffer, run `op`, and decode the written prefix as UTF-8 (`""` on 0).
 priv fn host_read_str_args(op: HostReadOp, host: u64, a: str, b: str, cap: u64, single_line: bool) -> str needs { switchblade_host.DesktopHost } {
+    if cap >= HOST_READ_HEAP_MIN {
+        let raw: Vec<u8> = Vec.filled(cap, 0u8)
+        let buf: [u8] = raw.slice_mut(0, cap)
+        let n = host_fill_read_op(op, host, a, b, mut buf)
+        return if n == 0 { "" } else { host_bytes_to_str(buf, n, single_line) }
+    }
     provide { Arena } {
         let buf: [u8] = std.slice.new<u8>(cap, 0)
         let n = host_fill_read_op(op, host, a, b, mut buf)
@@ -266,25 +281,34 @@ pub fn HostReadOp.read_arg(op: HostReadOp, host: u64, a: str) -> str needs { swi
     host_read_str_args(op, host, a, "", op.default_cap(), op.is_single_line())
 }
 
-/// Drain up to `max_recs` wire records through a single `cap`-byte Arena buffer until empty.
-priv fn host_drain_records(op: HostDrainOp, host: u64, cap: u64, max_recs: u64) -> Vec<str> needs { switchblade_host.DesktopHost } {
-    provide { Arena } {
-        let out: Vec<str> = []
-        let buf: [u8] = std.slice.new<u8>(cap, 0)
-        let count: u64 = 0
-        while count < max_recs {
-            let n = match op {
-                HostDrainOp.Ocr => switchblade_host.DesktopHost.ocr_drain(host, mut buf)
-                HostDrainOp.Update => switchblade_host.DesktopHost.update_drain(host, mut buf)
-            }
-            if n == 0 { break () }
-            if !(op is HostDrainOp.Update && n >= cap) {
-                let rec = host_bytes_to_str(buf, n, false)
-                if rec.len() > 0 { out.push(rec) }
-            }
-            count = count + 1
+priv fn host_drain_into(op: HostDrainOp, host: u64, mut buf: [u8], cap: u64, max_recs: u64) -> Vec<str> needs { switchblade_host.DesktopHost } {
+    let out: Vec<str> = []
+    let count: u64 = 0
+    while count < max_recs {
+        let n = match op {
+            HostDrainOp.Ocr => switchblade_host.DesktopHost.ocr_drain(host, mut buf)
+            HostDrainOp.Update => switchblade_host.DesktopHost.update_drain(host, mut buf)
         }
-        out
+        if n == 0 { break () }
+        if !(op is HostDrainOp.Update && n >= cap) {
+            let rec = host_bytes_to_str(buf, n, false)
+            if rec.len() > 0 { out.push(rec) }
+        }
+        count = count + 1
+    }
+    out
+}
+
+/// Drain up to `max_recs` wire records through a single `cap`-byte scratch buffer until empty.
+priv fn host_drain_records(op: HostDrainOp, host: u64, cap: u64, max_recs: u64) -> Vec<str> needs { switchblade_host.DesktopHost } {
+    if cap >= HOST_READ_HEAP_MIN {
+        let raw: Vec<u8> = Vec.filled(cap, 0u8)
+        let buf: [u8] = raw.slice_mut(0, cap)
+        return host_drain_into(op, host, mut buf, cap, max_recs)
+    }
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(cap, 0)
+        host_drain_into(op, host, mut buf, cap, max_recs)
     }
 }
 
@@ -385,6 +409,10 @@ priv const SUMMON_KEY_COPILOT: u64 = 0xFFFE
 /// Sentinel keycode for double-tap modifier summon (`mods` holds one portable modifier bit),
 /// routed through `DesktopHost.set_summon_keys` on macOS and Windows (#765).
 priv const SUMMON_KEY_DOUBLE_TAP: u64 = 0xFFFD
+/// Windows-only modifier flag (matches `UI_WIN_MOD_OVERRIDE` in `libs/ui/win/shortcut_win_core.h`)
+/// allowing `blood_ui_register_hotkey` to fall back to the `WH_KEYBOARD_LL` override table when
+/// `RegisterHotKey` fails. Stripped on macOS/Linux and before `set_summon_keys`.
+priv const HOTKEY_MOD_OVERRIDE: u32 = 0x10000
 
 /// Registers the summon hotkey and arms summon key capture on the same chord, so keys typed before
 /// the panel takes focus reach it instead of the app the user came from.
@@ -496,6 +524,10 @@ priv fn host_sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> 
 
 priv fn host_read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig needs { Panel } {
     Panel.read_glass(host, fallback)
+}
+
+priv fn host_read_glass_preset_name(host: HostHandle) -> str needs { Panel } {
+    Panel.read_glass_preset_name(host)
 }
 
 priv fn host_toggle_knobs(host: HostHandle, mode: u64) -> bool needs { Panel } {

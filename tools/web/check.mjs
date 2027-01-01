@@ -13,10 +13,11 @@ const decoder = new TextDecoder()
 let now = 1000, failed = 0
 const ok = (pass, what, detail = '') => { if (!pass) failed++; console.log(`${pass ? 'ok  ' : 'FAIL'} ${what}${pass ? '' : ` ${detail}`}`) }
 
-async function open(reduced = false) {
+async function open(reduced = false, platform = 'mac') {
   const heard = [], unknown = new Set()
   let frame
   const app = await session(wasm, {
+    platform,
     clock: () => now,
     wall: () => Date.UTC(2026, 11, 28, 18, 5),
     zone: () => -5 * 3600,
@@ -264,6 +265,20 @@ extra.app.control({ op: 'show' }); extra.run()
 extra.mode('root'); extra.clear(); extra.type('Meeting Notes'); extra.key(KEY.Enter)
 ok(extra.said('paste').length === 1 && extra.said('paste')[0].startsWith('Meeting Notes\t'), 'snippet emits a paste payload', JSON.stringify(extra.heard))
 ok(extra.said('toast').at(-1) === 'Pasted into Notes', 'snippet toast stays Pasted into Notes', JSON.stringify(extra.said('toast')))
+
+// Shortcut labels match the visitor's OS: ⌘/⌥ on macOS, Ctrl/Alt on Windows and Linux.
+for (const os of ['mac', 'win', 'linux']) {
+  const host = await open(true, os)
+  const root = host.mode('root')
+  const actions = host.key(107, MOD.cmd)
+  const labels = new Set([...root.runs, ...actions.runs].map(r => r[0]))
+  if (os === 'mac') {
+    ok(labels.has('⌘') && labels.has('⌥') && !labels.has('Ctrl') && !labels.has('Alt'), 'macOS demo shows ⌘ and ⌥ keys', [...labels])
+  } else {
+    ok(labels.has('Ctrl') && labels.has('Alt') && !labels.has('⌘') && !labels.has('⌥'), `${os} demo shows Ctrl and Alt keys`, [...labels])
+  }
+  ok(!host.unknown.size, `${os} demo symbols all have drawings`, [...host.unknown])
+}
 
 const calm = await open(true)
 calm.app.control({ op: 'mode', mode: 'storage' })

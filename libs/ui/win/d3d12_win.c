@@ -48,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "frame_pacing_win.h"
+#include "d3d11_present_win.h"
 
 // Exact IID_IDXGIFactory6 from Windows SDK dxgi1_6.h (older Windows 10 SDKs such as
 // 10.0.19041.0 may not export it from dxguid.lib).
@@ -228,6 +229,9 @@ typedef struct UiWinShared {
     ID3D12PipelineState *scroll_pso;
     ID3D12PipelineState *frost_pso;
     bool                 is_warp;
+    bool                 has_adapter_luid;
+    uint32_t             vendor_id;
+    LUID                 adapter_luid;
     uint32_t             ref_count;  // Live UiGpu / worker owners; guarded by g_dev_lock
     uint64_t             generation; // Monotonic generation ID (> 0)
 } UiWinShared;
@@ -885,6 +889,11 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         return NULL;
     }
     s->is_warp = (reason == UI_ADAPTER_PICK_WARP || reason == UI_ADAPTER_PICK_WARP_FORCED);
+    s->has_adapter_luid = sel.chosen_desc_ok;
+    if (sel.chosen_desc_ok) {
+        s->vendor_id = (uint32_t)sel.chosen_desc.VendorId;
+        s->adapter_luid = sel.chosen_desc.AdapterLuid;
+    }
     log_chosen_adapter(&sel.chosen_desc, sel.chosen_desc_ok, reason, primary_src, s->is_warp, generation);
 
     D3D12_COMMAND_QUEUE_DESC qd = {
@@ -1163,6 +1172,8 @@ struct UiGpu {
     bool                        trace_present;
     UiWinFrameStats             last_stats;
     ID3D12Resource             *sc_bufs[SWAPCHAIN_BUFFERS];
+    UiD3d11Present              d3d11_present;
+    bool                        d3d11_present_disabled;
 
     // CPU staging buffers + DirectWrite text engine.
     UiText                     *text;
@@ -1287,7 +1298,8 @@ uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token) {
 static bool device_is_removed(const UiGpu *g) {
     if (!g || !g->shared || !g->shared->device) return true;
     if (g->dev_gen != g->shared->generation) return true;
-    return ID3D12Device_GetDeviceRemovedReason(g->shared->device) != S_OK;
+    if (ID3D12Device_GetDeviceRemovedReason(g->shared->device) != S_OK) return true;
+    return ui_d3d11_present_is_removed(&g->d3d11_present);
 }
 
 // Returns true once val has completed on a live device; returns false on
@@ -1344,6 +1356,11 @@ static bool wait_gpu_idle(UiGpu *g) {
     }
     g->fence_next = sig;
     if (!wait_fence_value(g, sig)) {
+        g->device_lost = true;
+        return false;
+    }
+    if (!ui_d3d11_present_wait_idle(
+            &g->d3d11_present, g->shared->device, g->fence_ev, FENCE_WAIT_TIMEOUT_MS, now_us)) {
         g->device_lost = true;
         return false;
     }
@@ -1667,8 +1684,13 @@ static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph, bool the
     return true;
 }
 
+#ifdef UI_WIN_TEST
+static bool g_test_force_d3d11_bridge_fail = false;
+#endif
+
 static void drop_swapchain_bufs(UiGpu *g) {
     for (uint32_t i = 0u; i < SWAPCHAIN_BUFFERS; i++) COM_RELEASE(g->sc_bufs[i]);
+    ui_d3d11_present_drop_texture(&g->d3d11_present);
 }
 
 static void drop_targets(UiGpu *g) {
@@ -1691,25 +1713,64 @@ static void release_swapchain(UiGpu *g) {
     if (!g) return;
     ui_fl_close(&g->frame_latency);
     g->swapchain_waitable = false;
+    ui_d3d11_present_drop_texture(&g->d3d11_present);
     COM_RELEASE(g->swapchain);
+    ui_d3d11_present_destroy(&g->d3d11_present);
 }
 
 static HRESULT create_swapchain_with_flags(
-    UiGpu *g, const DXGI_SWAP_CHAIN_DESC1 *scd, IDXGISwapChain1 **out_sc1
+    UiGpu *g, IUnknown *owner, const DXGI_SWAP_CHAIN_DESC1 *scd, IDXGISwapChain1 **out_sc1
 ) {
     *out_sc1 = NULL;
+    if (!owner) return E_INVALIDARG;
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
         return IDXGIFactory6_CreateSwapChainForComposition(
-            g->shared->factory, (IUnknown *)g->shared->queue, scd, NULL, out_sc1
+            g->shared->factory, owner, scd, NULL, out_sc1
         );
     }
     if (g->surf.kind == UI_WIN_SURFACE_HWND && g->surf.hwnd) {
         return IDXGIFactory6_CreateSwapChainForHwnd(
-            g->shared->factory, (IUnknown *)g->shared->queue, (HWND)g->surf.hwnd,
+            g->shared->factory, owner, (HWND)g->surf.hwnd,
             scd, NULL, NULL, out_sc1
         );
     }
     return E_FAIL;
+}
+
+static HRESULT create_swapchain3_for_owner(
+    UiGpu *g,
+    IUnknown *owner,
+    const DXGI_SWAP_CHAIN_DESC1 *base_scd,
+    IDXGISwapChain3 **out_sc3,
+    bool *out_waitable
+) {
+    *out_sc3 = NULL;
+    *out_waitable = false;
+    DXGI_SWAP_CHAIN_DESC1 scd = *base_scd;
+    scd.Flags = (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    bool waitable = true;
+    IDXGISwapChain1 *sc1 = NULL;
+    HRESULT hr = create_swapchain_with_flags(g, owner, &scd, &sc1);
+    if (FAILED(hr) || !sc1) {
+        COM_RELEASE(sc1);
+        scd.Flags = 0u;
+        waitable = false;
+        hr = create_swapchain_with_flags(g, owner, &scd, &sc1);
+    }
+    if (FAILED(hr) || !sc1) {
+        COM_RELEASE(sc1);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    IDXGISwapChain3 *sc3 = NULL;
+    hr = IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain3, (void **)&sc3);
+    COM_RELEASE(sc1);
+    if (FAILED(hr) || !sc3) {
+        COM_RELEASE(sc3);
+        return FAILED(hr) ? hr : E_NOINTERFACE;
+    }
+    *out_sc3 = sc3;
+    *out_waitable = waitable;
+    return S_OK;
 }
 
 static void log_frame_latency_recovery(const UiGpu *g, uint32_t drained) {
@@ -1735,9 +1796,13 @@ static bool configure_targets(UiGpu *g) {
     if (g->headless) {
         have_target = (g->target_tex != NULL);
     } else if (g->swapchain != NULL) {
-        have_target = true;
-        for (uint32_t i = 0u; i < SWAPCHAIN_BUFFERS; i++) {
-            if (!g->sc_bufs[i]) { have_target = false; break; }
+        if (g->d3d11_present.active) {
+            have_target = (g->d3d11_present.tex12 != NULL && g->d3d11_present.tex11 != NULL);
+        } else {
+            have_target = true;
+            for (uint32_t i = 0u; i < SWAPCHAIN_BUFFERS; i++) {
+                if (!g->sc_bufs[i]) { have_target = false; break; }
+            }
         }
     }
     if (have_target && g->px_w == pw && g->px_h == ph) {
@@ -1750,7 +1815,7 @@ static bool configure_targets(UiGpu *g) {
     }
 
     if (!g->shared || !g->shared->device) return false;
-    if (g->fence && g->fence_next > 0uLL && !wait_gpu_idle(g)) {
+    if (g->fence && (g->fence_next > 0uLL || g->d3d11_present.seq.val_11_to_12 > 0uLL) && !wait_gpu_idle(g)) {
         return false;
     }
     drop_targets(g);
@@ -1791,20 +1856,69 @@ static bool configure_targets(UiGpu *g) {
         if (g->surf.kind != UI_WIN_SURFACE_DCOMP && !(g->surf.kind == UI_WIN_SURFACE_HWND && g->surf.hwnd)) {
             return false;
         }
-        scd.Flags = (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        bool waitable = true;
-        IDXGISwapChain1 *sc1 = NULL;
-        HRESULT hr = create_swapchain_with_flags(g, &scd, &sc1);
-        if (FAILED(hr) || !sc1) {
-            COM_RELEASE(sc1);
-            scd.Flags = 0u;
-            waitable = false;
-            hr = create_swapchain_with_flags(g, &scd, &sc1);
+        bool waitable = false;
+        bool want_d3d11 = !g->d3d11_present_disabled && ui_win_should_use_d3d11_present(
+            g->shared->vendor_id, g->shared->is_warp, g->headless,
+            ui_d3d11_present_env_override()
+        );
+        if (want_d3d11) {
+            const char *fail_stage = "init";
+            HRESULT fail_hr = E_FAIL;
+            bool bridge_ok = false;
+#ifdef UI_WIN_TEST
+            if (g_test_force_d3d11_bridge_fail) {
+                fail_stage = "test-forced-fail";
+                fail_hr = E_FAIL;
+            } else
+#endif
+            if (ui_d3d11_present_init(
+                    &g->d3d11_present, g->shared->factory, dev,
+                    g->shared->adapter_luid, g->shared->has_adapter_luid,
+                    g->shared->is_warp, g_debug_layer_on, &fail_stage, &fail_hr) &&
+                ui_d3d11_present_create_texture(
+                    &g->d3d11_present, dev, pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    &fail_stage, &fail_hr)) {
+                HRESULT schr = create_swapchain3_for_owner(
+                    g, (IUnknown *)g->d3d11_present.dev11, &scd, &g->swapchain, &waitable
+                );
+                if (SUCCEEDED(schr) && g->swapchain) {
+                    bridge_ok = true;
+                } else {
+                    fail_stage = "CreateSwapChain(d3d11)";
+                    fail_hr = FAILED(schr) ? schr : E_FAIL;
+                }
+            }
+            char line[256];
+            if (bridge_ok) {
+                snprintf(
+                    line, sizeof(line),
+                    "ui d3d12: d3d11 present bridge active (vendor=0x%04x warp=%d)\n",
+                    (unsigned)g->shared->vendor_id, g->shared->is_warp ? 1 : 0
+                );
+                ui_d3d11_present_log(line);
+            } else {
+                ui_d3d11_present_drop_texture(&g->d3d11_present);
+                COM_RELEASE(g->swapchain);
+                ui_d3d11_present_destroy(&g->d3d11_present);
+                g->d3d11_present_disabled = true;
+                waitable = false;
+                snprintf(
+                    line, sizeof(line),
+                    "ui d3d12: d3d11 present bridge unavailable (%s hr=0x%08x); falling back to d3d12 swapchain\n",
+                    fail_stage ? fail_stage : "unknown", (unsigned)fail_hr
+                );
+                ui_d3d11_present_log(line);
+            }
         }
-        if (FAILED(hr) || !sc1) { COM_RELEASE(sc1); return false; }
-        hr = IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain3, (void **)&g->swapchain);
-        COM_RELEASE(sc1);
-        if (FAILED(hr) || !g->swapchain) return false;
+        if (!g->swapchain) {
+            HRESULT hr = create_swapchain3_for_owner(
+                g, (IUnknown *)g->shared->queue, &scd, &g->swapchain, &waitable
+            );
+            if (FAILED(hr) || !g->swapchain) {
+                COM_RELEASE(g->swapchain);
+                return false;
+            }
+        }
         // Record the creation flag even if querying the handle fails: DXGI requires ResizeBuffers
         // to pass the exact same DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT bit.
         g->swapchain_waitable = waitable;
@@ -1817,25 +1931,44 @@ static bool configure_targets(UiGpu *g) {
         }
         g->swapchain_gen++;
     } else {
+        if (g->d3d11_present.active) {
+            ui_d3d11_present_prepare_resize(&g->d3d11_present);
+        }
         UINT sc_flags = g->swapchain_waitable ? (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
         HRESULT hr = IDXGISwapChain3_ResizeBuffers(
             g->swapchain, SWAPCHAIN_BUFFERS, pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM, sc_flags
         );
         if (FAILED(hr)) {
-            if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                ui_d3d11_present_is_removed(&g->d3d11_present)) {
                 g->device_lost = true;
             }
             return false;
         }
     }
 
-    for (uint32_t i = 0u; i < SWAPCHAIN_BUFFERS; i++) {
-        HRESULT hr = IDXGISwapChain3_GetBuffer(g->swapchain, i, &IID_ID3D12Resource, (void **)&g->sc_bufs[i]);
-        if (FAILED(hr) || !g->sc_bufs[i]) {
-            drop_swapchain_bufs(g);
-            return false;
+    if (g->d3d11_present.active) {
+        // The swapchain belongs to D3D11, so never query ID3D12Resource backbuffers from it.
+        // tex12 is always B8G8R8A8_UNORM; HWND bridged frames render into sRGB target_tex
+        // and CopyResource into tex12 so no sRGB RTV is created on a non-swapchain UNORM texture.
+        if (!g->d3d11_present.tex12 || !g->d3d11_present.tex11) {
+            if (!ui_d3d11_present_create_texture(
+                    &g->d3d11_present, dev, pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, NULL)) {
+                drop_swapchain_bufs(g);
+                return false;
+            }
         }
-        ID3D12Device_CreateRenderTargetView(dev, g->sc_bufs[i], &rtvd, rtv_cpu(g, i));
+        rtvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        ID3D12Device_CreateRenderTargetView(dev, g->d3d11_present.tex12, &rtvd, rtv_cpu(g, 0u));
+    } else {
+        for (uint32_t i = 0u; i < SWAPCHAIN_BUFFERS; i++) {
+            HRESULT hr = IDXGISwapChain3_GetBuffer(g->swapchain, i, &IID_ID3D12Resource, (void **)&g->sc_bufs[i]);
+            if (FAILED(hr) || !g->sc_bufs[i]) {
+                drop_swapchain_bufs(g);
+                return false;
+            }
+            ID3D12Device_CreateRenderTargetView(dev, g->sc_bufs[i], &rtvd, rtv_cpu(g, i));
+        }
     }
     if (is_dcomp && !ensure_offscreen_target(g, pw, ph, g->theme_light)) {
         drop_swapchain_bufs(g);
@@ -2892,6 +3025,8 @@ static bool g_test_force_recover_fail = false;
 static bool g_test_force_signal_fail = false;
 void ui_gpu_test_force_recover_fail(bool enable) { g_test_force_recover_fail = enable; }
 void ui_gpu_test_force_signal_fail(bool enable) { g_test_force_signal_fail = enable; }
+void ui_gpu_test_force_d3d11_bridge_fail(bool enable) { g_test_force_d3d11_bridge_fail = enable; }
+bool ui_gpu_test_uses_d3d11_present(const UiGpu *g) { return g && g->d3d11_present.active; }
 void ui_gpu_test_set_capture_backbuffer(UiGpu *g, bool enable) {
     if (g) g->test_capture_bb = enable;
 }
@@ -2934,7 +3069,8 @@ bool ui_gpu_recover_device_removed(UiGpu *g) {
     UiWinShared *old_shared = g->shared;
     uint64_t stale_gen = g->dev_gen;
     bool old_removed = !old_shared || !old_shared->device ||
-                       ID3D12Device_GetDeviceRemovedReason(old_shared->device) != S_OK;
+                       ID3D12Device_GetDeviceRemovedReason(old_shared->device) != S_OK ||
+                       ui_d3d11_present_is_removed(&g->d3d11_present);
 
     // Release per-window objects while old_shared is still ref-held (skips fence wait if device is removed).
     // Retain bounded CPU shadow copies of images[] and compiled override DXBC blobs for restore.
@@ -2976,6 +3112,7 @@ bool ui_gpu_recover_device_removed(UiGpu *g) {
         return false;
     }
 
+    g->d3d11_present_disabled = false;
     if (!create_gpu_objects(g)) {
         if (release_gpu_objects(g, device_is_removed(g), true)) {
             ID3D12PipelineState *fail_ov[UI_PSO_COUNT] = { 0 };
@@ -3062,7 +3199,8 @@ static bool check_device_ok(UiGpu *g) {
         need_recover = true;
     } else {
         HRESULT reason = ID3D12Device_GetDeviceRemovedReason(g->shared->device);
-        if (reason != S_OK || shared_has_newer_gen(g->dev_gen, g->surf.prefer_warp)) {
+        if (reason != S_OK || ui_d3d11_present_is_removed(&g->d3d11_present) ||
+            shared_has_newer_gen(g->dev_gen, g->surf.prefer_warp)) {
             need_recover = true;
         }
     }
@@ -4838,7 +4976,10 @@ uint64_t ui_gpu_render(
 
     // Choose & validate render targets BEFORE consuming dirty atlas rows.
     bool is_dcomp = (g->surf.kind == UI_WIN_SURFACE_DCOMP);
-    bool render_to_target = use_offscreen || is_dcomp || (frost_n > 0u);
+    bool use_d3d11_bridge = !use_offscreen && g->d3d11_present.active;
+    // Bridged HWND surfaces also render through sRGB target_tex and CopyResource into
+    // the shared B8G8R8A8_UNORM texture (DComp already renders through target_tex).
+    bool render_to_target = use_offscreen || is_dcomp || (frost_n > 0u) || use_d3d11_bridge;
     if (render_to_target && !ensure_offscreen_target(g, g->px_w, g->px_h, theme_light)) {
         (void)ID3D12GraphicsCommandList_Close(g->cmd);
         return 0uLL;
@@ -4850,13 +4991,22 @@ uint64_t ui_gpu_render(
             (void)ID3D12GraphicsCommandList_Close(g->cmd);
             return 0uLL;
         }
-        UINT bb = IDXGISwapChain3_GetCurrentBackBufferIndex(g->swapchain);
-        if (bb >= SWAPCHAIN_BUFFERS || !g->sc_bufs[bb]) {
-            (void)ID3D12GraphicsCommandList_Close(g->cmd);
-            return 0uLL;
+        if (use_d3d11_bridge) {
+            if (!g->d3d11_present.tex12 || !g->d3d11_present.tex11) {
+                (void)ID3D12GraphicsCommandList_Close(g->cmd);
+                return 0uLL;
+            }
+            sc_res = g->d3d11_present.tex12;
+            sc_rtv = rtv_cpu(g, 0u);
+        } else {
+            UINT bb = IDXGISwapChain3_GetCurrentBackBufferIndex(g->swapchain);
+            if (bb >= SWAPCHAIN_BUFFERS || !g->sc_bufs[bb]) {
+                (void)ID3D12GraphicsCommandList_Close(g->cmd);
+                return 0uLL;
+            }
+            sc_res = g->sc_bufs[bb];
+            sc_rtv = rtv_cpu(g, bb);
         }
-        sc_res = g->sc_bufs[bb];
-        sc_rtv = rtv_cpu(g, bb);
     }
 
     D3D12_RESOURCE_STATES prev_target_state = g->target_state;
@@ -5075,6 +5225,17 @@ uint64_t ui_gpu_render(
         pso_set_release(&psos);
         return 0uLL;
     }
+    if (use_d3d11_bridge &&
+        FAILED(ui_d3d11_present_wait_before_d12(&g->d3d11_present, g->shared->queue))) {
+        if (need_r8) ui_text_mark_dirty_range(g->text, dy0, dy1);
+        if (need_ct) ui_text_mark_dirty_rgba_range(g->text, cy0, cy1);
+        g->target_state = prev_target_state;
+        pso_set_release(&psos);
+        g->device_lost = true;
+        g->target_fresh = false;
+        note_recover_failed(g);
+        return 0uLL;
+    }
     ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->cmd };
     ID3D12CommandQueue_ExecuteCommandLists(g->shared->queue, 1u, lists);
     // Transfer owned override PSO refs to ring slot ri so they outlive GPU execution.
@@ -5087,11 +5248,19 @@ uint64_t ui_gpu_render(
     uint64_t present_us = 0uLL;
     HRESULT phr = S_OK;
     if (!use_offscreen && g->swapchain) {
-        phr = IDXGISwapChain3_Present(g->swapchain, 1u, 0u);
+        bool bridge_sync_ok = true;
+        if (use_d3d11_bridge) {
+            phr = ui_d3d11_present_submit(
+                &g->d3d11_present, g->shared->queue, g->swapchain, 1u, 0u, &bridge_sync_ok
+            );
+        } else {
+            phr = IDXGISwapChain3_Present(g->swapchain, 1u, 0u);
+        }
         uint64_t t_pres1 = now_us();
         present_us = t_pres1 > t_exec ? (t_pres1 - t_exec) : 0uLL;
         ui_fl_after_present(&g->frame_latency, phr);
-        if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+        if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET ||
+            !bridge_sync_ok || ui_d3d11_present_is_removed(&g->d3d11_present)) {
             g->device_lost = true;
             g->target_fresh = false;
             note_recover_failed(g);

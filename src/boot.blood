@@ -2,13 +2,20 @@
 namespace switchblade
 
 priv fn register_preferred_hotkey(host: HostHandle, platform: Platform, opts: CliOptions, pref: SummonHotkey, spotlight_active: bool) -> (SummonHotkey, str) needs { Input } {
+    register_preferred_hotkey_with_override(host, platform, opts, pref, false, spotlight_active)
+}
+
+priv fn register_preferred_hotkey_with_override(host: HostHandle, platform: Platform, opts: CliOptions, pref: SummonHotkey, pref_override: bool, spotlight_active: bool) -> (SummonHotkey, str) needs { Input } {
     let pc = !platform.is_macos()
     let preferred = startup_summon_pref(platform, pref)
-    let chosen = if !(opts.cli_hotkey is SummonHotkey.Auto) { opts.cli_hotkey } else { preferred }
+    let from_cli = !(opts.cli_hotkey is SummonHotkey.Auto)
+    let chosen = if from_cli { opts.cli_hotkey } else { preferred }
+    let allow_ov = !from_cli && pref_override && !(pref is SummonHotkey.Auto)
     if chosen is SummonHotkey.CtrlSpace | SummonHotkey.Copilot | SummonHotkey.DoubleTap { .. } | SummonHotkey.Custom { .. } {
         let (kc, mods) = summon_hotkey_chord(chosen)
+        let wire = hotkey_register_mods(platform, kc, mods, allow_ov)
         let lbl = summon_hotkey_boot_label(platform, chosen)
-        if !hotkey_os_reserved(platform, kc, mods) && host_register_summon_hotkey(host, kc.to_u64(), mods) {
+        if !hotkey_os_reserved(platform, kc, mods) && host_register_summon_hotkey(host, kc.to_u64(), wire) {
             return (chosen, lbl)
         }
         let fb = summon_resolve_target(platform, SummonHotkey.Auto, spotlight_active)
@@ -25,15 +32,17 @@ priv fn register_preferred_hotkey(host: HostHandle, platform: Platform, opts: Cl
         return (SummonHotkey.OptSpace, "Hotkey unavailable")
     }
     let want_cmd = startup_wants_cmd_space(opts.cli_hotkey, preferred, spotlight_active)
+    let space_kc = KEYCODE_SPACE.to_u32()
     if want_cmd {
-        if host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_CMD) {
+        let cmd_wire = hotkey_register_mods(platform, space_kc, MOD_CMD, allow_ov && pref is SummonHotkey.CmdSpace)
+        if host_register_summon_hotkey(host, KEYCODE_SPACE, cmd_wire) {
             (SummonHotkey.CmdSpace, if pc { "Ctrl+Space" } else { "Cmd+Space" })
         } else if host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_ALT) {
             (SummonHotkey.OptSpace, if pc { "Alt+Space (Ctrl+Space taken)" } else { "Opt+Space (Cmd+Space taken)" })
         } else {
             (SummonHotkey.OptSpace, "Hotkey unavailable")
         }
-    } else if host_register_summon_hotkey(host, KEYCODE_SPACE, MOD_ALT) {
+    } else if host_register_summon_hotkey(host, KEYCODE_SPACE, hotkey_register_mods(platform, space_kc, MOD_ALT, allow_ov && pref is SummonHotkey.OptSpace)) {
         let note = if pc { "Alt+Space" } else if spotlight_active && !(pref is SummonHotkey.OptSpace) && !(opts.cli_hotkey is SummonHotkey.OptSpace) {
             "Opt+Space (Spotlight holds Cmd+Space)"
         } else {
@@ -182,7 +191,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     } else if bg_file_index {
         app_log(mut boot_logs, "switchblade: catalog ${cat.apps.len()} apps (${apps_ms}ms), scheduled background file index")
     } else if !early_quit {
-        app_log(mut boot_logs, "switchblade: catalog ${cat.apps.len()} apps, indexed ${format_u64_commas(idx.slots())} files in ${idx_ms}ms (apps ${apps_ms}ms, files ${files_ms}ms)")
+        app_log(mut boot_logs, "switchblade: catalog ${cat.apps.len()} apps, indexed ${format_u64_commas(idx.entries.len())} files in ${idx_ms}ms (apps ${apps_ms}ms, files ${files_ms}ms)")
     }
     let spotlight_owns_cmd_space = if !platform.is_macos() { false } else if offscreen || early_quit { true } else { host_spotlight_cmd_space_active() }
     let summon_hyprland = !offscreen && summon_is_hyprland_wayland(
@@ -191,7 +200,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         std.os.env("HYPRLAND_INSTANCE_SIGNATURE") ?? "",
         std.os.env("XDG_CURRENT_DESKTOP") ?? "",
     )
-    let (active_summon_hotkey, hk_note) = if early_quit { (SummonHotkey.OptSpace, "Skipped (exiting)") } else if options.headless { (SummonHotkey.OptSpace, "Headless (none)") } else if options.demo { (SummonHotkey.OptSpace, "Demo (none)") } else { register_preferred_hotkey(host, platform, options, overrides.summon_hotkey, spotlight_owns_cmd_space) }
+    let (active_summon_hotkey, hk_note) = if early_quit { (SummonHotkey.OptSpace, "Skipped (exiting)") } else if options.headless { (SummonHotkey.OptSpace, "Headless (none)") } else if options.demo { (SummonHotkey.OptSpace, "Demo (none)") } else { register_preferred_hotkey_with_override(host, platform, options, overrides.summon_hotkey, overrides.summon_hotkey_override, spotlight_owns_cmd_space) }
     let hk_log = if !early_quit && summon_hyprland && hk_note != "Hotkey unavailable" {
         "Registered via portal, not bound (bind switchblade --toggle or switchblade:sb-1 in Hyprland)"
     } else if platform.is_linux() && hk_note == "Hotkey unavailable" {
@@ -261,13 +270,24 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     let system_dark = offscreen || host_system_is_dark()
     glass_slots.theme = overrides.appearance.theme(system_dark)
     let glass = load_glass_config(home, options.glass_preset, mut glass_slots, offscreen)
+    if glass_slots.presets_read_failed {
+        app_log(mut boot_logs, "switchblade: could not read glass presets; leaving files untouched")
+    } else if !offscreen && glass_slots.migrated_legacy {
+        if save_glass_presets(home, glass_slots) {
+            glass_slots.has_presets_file = true
+            glass_slots.migrated_legacy = false
+        }
+    }
     if glass_slots.config_read_failed {
         app_log(mut boot_logs, "switchblade: could not read glass.tsv; leaving file untouched")
     }
-    if !offscreen && glass.preset is GlassPreset.Custom && !GlassSlots.has_slot(glass_slots, 1) && !GlassSlots.slot_read_failed(glass_slots, 1) && !glass_slots.config_read_failed {
-        glass = GlassSlots.put_slot(mut glass_slots, 1, glass)
-        let _ = save_glass_slot(home, glass_slots, 1, glass)
+    if !offscreen && glass.preset is GlassPreset.Custom && !glass_slots.has_presets_file && glass_slots.presets.is_empty() && !glass_slots.presets_read_failed && !glass_slots.config_read_failed {
+        glass = glass_slots_put_legacy(mut glass_slots, 1, glass)
+        if save_glass_presets(home, glass_slots) { glass_slots.has_presets_file = true }
         let _ = save_glass_config(home, glass_slots, glass)
+    }
+    if glass.preset is GlassPreset.Saved { id } && GlassSlots.has_id(glass_slots, id.to_u64()) {
+        glass_slots.editing_id = id.to_u64()
     }
     let custom_theme = if offscreen {
         CustomTheme {}
@@ -394,6 +414,11 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         missed_toast = timers_notify_missed(mut st.live.timers, host, st.run_mode(), boot_now_s, st.rt.tz_offset_s, st.rt.locale)
         if missed_toast.len() > 0 { let _ = timers_save_to_disk(st.home, st.live.timers) }
         app_tr_load_prefs(mut st)
+        st.live.translator.apple_available = host_translate_available()
+        if !options.synthetic_catalog {
+            st.live.audio.ignored = load_audio_ignored_store(st.home)
+            if st.live.audio.ignored.read_failed { app_log(mut st.logs, "switchblade: could not read audio-ignored.tsv; leaving file untouched") }
+        }
         let clip_enc = clip_encrypt_active(st)
         st.live.http.lp.skip_media = clip_enc
         KeyStore.blob_set_capture(clip_enc)
@@ -529,6 +554,10 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
             if options.proof_settings_page == "applications" {
                 for key: str in ["app:/System/Applications/Calculator.app", "app:/System/Applications/Clock.app"] { let _ = OverrideStore.hide(mut st.overrides, key) }
                 app_open_apps_page(mut st)
+            }
+            if options.proof_settings_page == "commands" {
+                for key: str in ["cmd:confetti", "cmd:camera"] { let _ = OverrideStore.hide(mut st.overrides, key) }
+                app_open_cmds_page(mut st)
             }
             if options.proof_settings_page == "fallbacks" { app_open_fallbacks_page(mut st) }
             if options.proof_settings_page == "currency" { app_open_currency_page(mut st) }

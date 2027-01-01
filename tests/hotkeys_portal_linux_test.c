@@ -39,6 +39,9 @@ typedef struct {
     bool            ready;
     bool            allow_replace;
     bool            hold_create_resp;
+    int             probe_delay_ms;
+    bool            probe_reject_iface;
+    int             probe_calls;
     uint32_t        create_code;
     uint32_t        bind_code;
     bool            bind_empty_shortcuts;
@@ -204,13 +207,24 @@ static void *portal_thread(void *arg) {
         DBusMessage *m = NULL;
         while ((m = dbus_connection_pop_message(c)) != NULL) {
             if (dbus_message_is_method_call(m, SB_DBUS_PROPS_IFACE, "Get")) {
-                DBusMessage *rep = dbus_message_new_method_return(m);
-                DBusMessageIter it, var;
-                dbus_uint32_t ver = 1u;
-                dbus_message_iter_init_append(rep, &it);
-                dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "u", &var);
-                dbus_message_iter_append_basic(&var, DBUS_TYPE_UINT32, &ver);
-                dbus_message_iter_close_container(&it, &var);
+                pthread_mutex_lock(&pm->mu);
+                int delay_ms = pm->probe_delay_ms;
+                pm->probe_delay_ms = 0;
+                bool reject = pm->probe_reject_iface;
+                pm->probe_calls++;
+                pthread_mutex_unlock(&pm->mu);
+                if (delay_ms > 0) sleep_ms(delay_ms);
+                DBusMessage *rep = reject
+                    ? dbus_message_new_error(m, DBUS_ERROR_UNKNOWN_INTERFACE, "no GlobalShortcuts")
+                    : dbus_message_new_method_return(m);
+                if (!reject) {
+                    DBusMessageIter it, var;
+                    dbus_uint32_t ver = 1u;
+                    dbus_message_iter_init_append(rep, &it);
+                    dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "u", &var);
+                    dbus_message_iter_append_basic(&var, DBUS_TYPE_UINT32, &ver);
+                    dbus_message_iter_close_container(&it, &var);
+                }
                 dbus_connection_send(c, rep, NULL);
                 dbus_message_unref(rep);
             } else if (dbus_message_is_method_call(m, SB_PORTAL_GS_IFACE, "CreateSession")) {
@@ -768,6 +782,7 @@ int main(void) {
     test_assigned_trigger_and_shortcuts_changed();
     test_hyprland_portal_bind();
     test_custom_hotkey_assigned_triggers();
+    test_portal_slow_start_and_late_owner();
     printf("hotkeys_portal_linux_test: PASS\n");
     return 0;
 }

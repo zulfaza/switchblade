@@ -93,7 +93,7 @@ uint64_t switchblade_mac_write_clipboard_rich(uint64_t host, const uint8_t *text
         if (!str || str.length == 0) return 0;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         bool ok = clip_rich_write_item(pb, str, rtf, rtf_len, html, html_len);
-        if (ok) d->pb_last_change_count = pb.changeCount;
+        if (ok) switchblade_clip_mark_seen(d, pb.changeCount);
         return ok ? 1uLL : 0uLL;
     }
 }

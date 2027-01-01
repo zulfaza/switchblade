@@ -293,18 +293,83 @@ priv fn emoji_combo_draft_append(draft: str, text: str) -> str {
     draft_append_capped(draft, text, EMOJI_COMBO_NAME_MAX)
 }
 
+/// Up to this many saved combos, scan `catalog` directly instead of building a full glyph→name map.
+priv const EMOJI_COMBO_SCAN_MAX: u64 = 16
+
 /// The searchable words a combo carries besides its name: `combo` and the names of its emoji, so
 /// `astronaut` finds 🌍👨‍🚀🔫👨‍🚀 too (below the astronaut itself).
 priv fn emoji_combo_keywords(glyphs: str, names: Map<str, str>) -> str {
-    let out = std.bytes.Bytes.with_capacity(64)
+    let out = std.text.Builder.with_capacity(64)
     out.push_str("combo")
     for c in emoji_clusters(glyphs) {
-        if (try names.get(emoji_favorite_base(c))).ok() is .Some(nm) {
+        if names.lookup_str(c) is .Some(nm) {
             out.push_byte(' ')
             out.push_str(nm)
+        } else {
+            let base = emoji_favorite_base(c)
+            if base.len() > 0 {
+                if names.lookup_str(base) is .Some(nm) {
+                    out.push_byte(' ')
+                    out.push_str(nm)
+                }
+            }
         }
     }
-    bytes_into_str(out)
+    out.finish()
+}
+
+/// True when `emoji_favorite_base(glyph) == target`, without allocating.
+priv fn emoji_base_eq(glyph: str, target: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < glyph.len() {
+        let (c, n) = combo_scalar_at(glyph, i)
+        if c != 0xFE0F && !(c >= 0x1F3FB && c <= 0x1F3FF) {
+            if j + n > target.len() { return false }
+            for k: u64 in 0..n {
+                if glyph.byte(i + k) != target.byte(j + k) { return false }
+            }
+            j = j + n
+        }
+        i = i + n
+    }
+    j == target.len()
+}
+
+/// Match `names.lookup_str(key)` from `emoji_catalog_set_combos`: exact glyph (last entry wins),
+/// else `U+FE0F`/skin-tone-stripped base glyph (first entry wins).
+priv fn emoji_combo_lookup_scan(catalog: Vec<EmojiEntry>, base_len: u64, key: str) -> Option<u64> {
+    let k = base_len
+    while k > 0 {
+        k = k - 1
+        if catalog[k].glyph == key { return .Some(k) }
+    }
+    if key.len() == 0 { return .None }
+    for i: u64 in 0..base_len {
+        let g = catalog[i].glyph
+        if g.len() > key.len() && emoji_base_eq(g, key) { return .Some(i) }
+    }
+    .None
+}
+
+/// Same as `emoji_combo_keywords`, scanning `catalog[0..base_len]` directly so small combo sets
+/// skip cloning every catalog glyph and name into a `Map` while keeping exact + base-glyph parity.
+priv fn emoji_combo_keywords_scan(glyphs: str, catalog: Vec<EmojiEntry>, base_len: u64) -> str {
+    let out = std.text.Builder.with_capacity(64)
+    out.push_str("combo")
+    for c in emoji_clusters(glyphs) {
+        let idx = if emoji_combo_lookup_scan(catalog, base_len, c) is .Some(k) {
+            Option<u64>.Some(k)
+        } else {
+            let base = emoji_favorite_base(c)
+            if base.len() > 0 && base != c { emoji_combo_lookup_scan(catalog, base_len, base) } else { Option<u64>.None }
+        }
+        if idx is .Some(k) {
+            out.push_byte(' ')
+            out.push_str(catalog[k].name)
+        }
+    }
+    out.finish()
 }
 
 /// Swap `catalog`'s combo tiles for `store`'s. Combos go after the built-in emoji so built-in
@@ -312,8 +377,23 @@ priv fn emoji_combo_keywords(glyphs: str, names: Map<str, str>) -> str {
 priv fn emoji_catalog_set_combos(mut catalog: Vec<EmojiEntry>, store: EmojiComboStore) {
     catalog.retain(|e: EmojiEntry| -> bool { e.category != EmojiCategory.Combos })
     if store.items.len() == 0 { return () }
-    let names: Map<str, str> = Map.with_capacity(catalog.len() * 2)
-    for e in catalog { names.insert(emoji_favorite_base(e.glyph), e.name.clone()) }
+    let base_len = catalog.len()
+    if store.items.len() <= EMOJI_COMBO_SCAN_MAX {
+        for i: u64 in 0..store.items.len() {
+            let c = store.items[i]
+            let kw = emoji_combo_keywords_scan(c.glyphs, catalog, base_len)
+            catalog.push(emoji_make_entry(EMOJI_COMBO_ID_BASE + i.to_u32(), c.glyphs, c.name, kw, EmojiCategory.Combos))
+        }
+        return ()
+    }
+    let names: Map<str, str> = Map.with_capacity(base_len * 2)
+    for e in catalog { names.insert(e.glyph.clone(), e.name.clone()) }
+    for e in catalog {
+        let base = emoji_favorite_base(e.glyph)
+        if base.len() > 0 && base != e.glyph && !names.contains_str(base) {
+            names.insert(base, e.name.clone())
+        }
+    }
     for i: u64 in 0..store.items.len() {
         let c = store.items[i]
         let kw = emoji_combo_keywords(c.glyphs, names)

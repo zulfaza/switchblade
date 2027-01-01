@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "shell_linux_internal.h"
 #include "shell_linux_hotkeys_portal.h"
+#include "malloc_linux.h"
 #include "../../ui/ui_host_table.h"
 #include <fcntl.h>
 #include <math.h>
@@ -104,6 +105,7 @@ void gui2_linux_shell_post_menu(uint64_t host, int32_t a, int32_t b) {
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
     (void)title; (void)title_len;
     signal(SIGPIPE, SIG_IGN);
+    (void)sb_malloc_tune();
     atomic_store(&g_last_activity_ns, sb_sh_mono_ns());
 
     LinuxShell *s = (LinuxShell *)calloc(1, sizeof(LinuxShell));
@@ -424,13 +426,13 @@ uint64_t blood_ui_present_frame(
     const ImageInst *images, uint64_t image_count, const ClipRect *clips, uint64_t clip_count,
     uint64_t flags, uint64_t sidebar_w_milli
 ) {
-    (void)tris; (void)tri_count; (void)sidebar_w_milli;
+    (void)sidebar_w_milli;
     BORROW_SHELL(s, host);
     if (!s || !s->gpu) return 0;
     s->animating = (flags & 1u) != 0u;
     if (!s->headless && !s->visible && (flags & UI_PRESENT_OFFSCREEN) == 0u) return 0;
     uint64_t us = gui2_linux_gpu_render(
-        s->gpu, quads, (uint32_t)quad_count,
+        s->gpu, quads, (uint32_t)quad_count, tris, tri_count,
         icons, (uint32_t)icon_count,
         runs, (uint32_t)run_count,
         text_bytes, text_len,
@@ -625,7 +627,7 @@ float switchblade_mac_measure_text_active(const uint8_t *text, uint64_t text_len
 uint64_t switchblade_mac_set_glass_knobs(uint64_t host, const SwitchbladeGlassKnobs *knobs, uint64_t count) {
     BORROW_SHELL(s, host);
     if (!s || !knobs || count == 0) return 0;
-    s->knobs = knobs[0]; s->has_knobs = true; return 1;
+    sb_sh_apply_glass_knobs(s, &knobs[0]); return 1;
 }
 uint64_t switchblade_mac_read_glass_knobs(uint64_t host, SwitchbladeGlassKnobs *knobs, uint64_t cap) {
     BORROW_SHELL(s, host);

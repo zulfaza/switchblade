@@ -80,6 +80,10 @@ void desktop_begin_panel_drag(void) {
     g_drag_displays = display_bounds();
 }
 
+void desktop_end_panel_drag(void) {
+    g_panel_dragging = false;
+}
+
 void desktop_watch_panel_moves(SwitchbladeDesktop *d, NSWindow *win) {
     g_panel_move_obs = [[NSNotificationCenter defaultCenter]
         addObserverForName:NSWindowDidMoveNotification object:win queue:nil

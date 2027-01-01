@@ -333,6 +333,58 @@ static void test_lnk_icon_action_policy(void) {
     assert(sbw_lnk_icon_action(true, true, true, true, true, false) == SBW_LNK_ICON_USE_TARGET);
     assert(sbw_lnk_icon_action(true, false, false, true, false, false) == SBW_LNK_ICON_SKIP_UNSAFE);
     assert(sbw_lnk_icon_action(true, false, false, false, false, false) == SBW_LNK_ICON_USE_SHELL);
+
+    // #1934: bare icon filename classifier and directory joiner.
+    assert(sbw_is_bare_icon_name_wide(L"notepad.exe"));
+    assert(sbw_is_bare_icon_name_wide(L"shell32.dll"));
+    assert(sbw_is_bare_icon_name_wide(L"my app.ico"));
+    assert(!sbw_is_bare_icon_name_wide(NULL));
+    assert(!sbw_is_bare_icon_name_wide(L""));
+    assert(!sbw_is_bare_icon_name_wide(L"."));
+    assert(!sbw_is_bare_icon_name_wide(L".."));
+    assert(!sbw_is_bare_icon_name_wide(L"relative\\icon.ico"));
+    assert(!sbw_is_bare_icon_name_wide(L"relative/icon.ico"));
+    assert(!sbw_is_bare_icon_name_wide(L"\\\\server\\share\\app.ico"));
+    assert(!sbw_is_bare_icon_name_wide(L"C:notepad.exe"));
+    assert(!sbw_is_bare_icon_name_wide(L"notepad.exe:stream"));
+    assert(!sbw_is_bare_icon_name_wide(L"*.ico"));
+    assert(!sbw_is_bare_icon_name_wide(L"bad\n.ico"));
+
+    wchar_t joined[64];
+    const wchar_t *qdir = L"\"C:\\Windows\\System32\\\"";
+    assert(sbw_join_dir_file_wide(qdir, wcslen(qdir), L"shell32.dll", joined, 64u));
+    assert(wcscmp(joined, L"C:\\Windows\\System32\\shell32.dll") == 0);
+    assert(sbw_join_dir_file_wide(L"C:\\", 3u, L"notepad.exe", joined, 64u));
+    assert(wcscmp(joined, L"C:\\notepad.exe") == 0);
+    assert(!sbw_join_dir_file_wide(L"\"\"", 2u, L"notepad.exe", joined, 64u));
+    assert(!sbw_join_dir_file_wide(L"C:\\Windows", 10u, L"a\\b.ico", joined, 64u));
+    assert(!sbw_join_dir_file_wide(L"C:\\Windows\\System32", 19u, L"shell32.dll", joined, 16u));
+}
+
+static bool is_store_spec(const char *s) {
+    return sbw_spec_is_store_app_utf8((const uint8_t *)s, strlen(s));
+}
+
+static void test_store_app_theme_key_policy(void) {
+    assert(!sbw_spec_is_store_app_utf8(NULL, 0u));
+    assert(!is_store_spec(""));
+    assert(is_store_spec("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+    assert(is_store_spec("SHELL:APPSFOLDER/Microsoft.WindowsStore_8wekyb3d8bbwe!App"));
+    assert(is_store_spec("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"));
+    assert(!is_store_spec("shell:AppsFolder"));
+    assert(!is_store_spec("shell:RecycleBinFolder"));
+    assert(!is_store_spec("C:\\Program Files\\App!1\\app.exe"));
+    assert(!is_store_spec("https://example.com/a!b"));
+    assert(!is_store_spec("ms-settings:display"));
+    assert(!is_store_spec("notepad.exe"));
+    const uint8_t nul_aumid[] = { 'A', 0u, '!', 'B' };
+    assert(!sbw_spec_is_store_app_utf8(nul_aumid, sizeof(nul_aumid)));
+
+    const uint64_t base = 0x123456789ABCDEF0uLL;
+    assert(sbw_icon_key_with_theme(base, false, false) == base);
+    assert(sbw_icon_key_with_theme(base, false, true) == base);
+    assert(sbw_icon_key_with_theme(base, true, false) == base);
+    assert(sbw_icon_key_with_theme(base, true, true) != base);
 }
 
 int main(void) {
@@ -343,6 +395,7 @@ int main(void) {
     test_failed_set_single_path_evict_multi_size();
     test_row_image_thumb_policy();
     test_lnk_icon_action_policy();
+    test_store_app_theme_key_policy();
     test_embedded_app_icons();
     printf("icons_win_core_test: ok\n");
     return 0;

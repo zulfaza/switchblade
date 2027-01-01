@@ -118,7 +118,7 @@ static bool cli_arg_takes_value(const char *a) {
     static const char *const kValFlags[] = {
         "--explain", "--root", "--glass", "--hotkey", "--mode", "--headless-mode", "--socket",
         "--dev-session", "--shader-dir",
-        "--headless-render", "--png-main", "--headless-query", "--headless-downs",
+        "--headless-render", "--headless-query", "--headless-downs",
         "--headless-actions-query", "--headless-card", "--headless-timers", "--headless-camera-scan",
         "--widgets", "--fallbacks", "--headless-ticks", "--accent", "--icon",
         "--settings-tab", "--settings-page", "--onboarding-step",
@@ -139,7 +139,7 @@ static bool argv_bypasses_daemon(const char *a) {
         "--socket", "--allow-private", "--demo", "--no-daemon", "--oneshot",
         "--help", "-h", "--version", "-V",
         "--motion-trace", "--explain", "--bench", "--bench-summon", "--bench-json",
-        "--bench-screens", "--bench-screens-json", "--perf", "--sheet", "--png-main",
+        "--bench-screens", "--bench-screens-json",
         "--light", "--dark", "--blood", "--icon", "--accent", "--widgets", "--fallbacks",
         "--settings-tab", "--settings-page", "--onboarding", "--onboarding-step",
         "--reduced-motion", "--lab-gif", "--ocr-worker", "--svg-worker",

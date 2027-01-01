@@ -41,8 +41,8 @@ pub struct SpecialHotkeyKey {
 }
 
 /// Canonical Carbon virtual keycode for a `KEY_*` special key, or 0 when not special.
-/// Arrows, Return, Delete and Forward Delete, Home/End/Page Up/Page Down, and F1-F20.
-/// Disjoint from `HOTKEY_KEYS` and Space (49); Tab (9/48) and Escape (27/53) are intentionally excluded.
+/// Arrows, Tab, Return, Delete and Forward Delete, Home/End/Page Up/Page Down, and F1-F20.
+/// Disjoint from `HOTKEY_KEYS` and Space (49); Escape (27/53) is intentionally excluded.
 @budget(max_heap_allocs: 0)
 priv fn hotkey_special_canon_keycode(key_ascii: u32) -> u32 {
     if key_ascii >= KEY_F1 && key_ascii <= KEY_F20 {
@@ -73,6 +73,7 @@ priv fn hotkey_special_canon_keycode(key_ascii: u32) -> u32 {
     else if key_ascii == KEY_RIGHT { 124 }
     else if key_ascii == KEY_UP { 126 }
     else if key_ascii == KEY_DOWN { 125 }
+    else if key_ascii == KEY_TAB { 48 }
     else if key_ascii == KEY_RETURN { 36 }
     else if key_ascii == KEY_BACKSPACE { 51 }
     else if key_ascii == KEY_DELETE { 117 }
@@ -90,6 +91,7 @@ priv fn hotkey_special_by_mac(mac_keycode: u32) -> Option<SpecialHotkeyKey> {
         124 => (KEY_RIGHT, "→", false)
         126 => (KEY_UP, "↑", false)
         125 => (KEY_DOWN, "↓", false)
+        48 => (KEY_TAB, "⇥", false)
         36 | 76 => (KEY_RETURN, "↵", false)
         51 => (KEY_BACKSPACE, "⌫", false)
         117 => (KEY_DELETE, "⌦", false)
@@ -124,7 +126,7 @@ priv fn hotkey_special_by_mac(mac_keycode: u32) -> Option<SpecialHotkeyKey> {
 
 /// Resolve `(key_ascii, mac_keycode)` to a special key. By `key_code` first (preserving a non-zero
 /// `mac_keycode` such as Keypad Enter 76, and substituting the canonical keycode for Linux events whose `b` is 0),
-/// then by `mac_keycode` alone. `.None` for ANSI printable keys, Tab, Escape and Space.
+/// then by `mac_keycode` alone. `.None` for ANSI printable keys, Escape and Space.
 @budget(max_heap_allocs: 0)
 priv fn hotkey_resolve_special(key_ascii: u32, mac_keycode: u32) -> Option<SpecialHotkeyKey> {
     if key_ascii != 0 {
@@ -138,15 +140,51 @@ priv fn hotkey_resolve_special(key_ascii: u32, mac_keycode: u32) -> Option<Speci
     .None
 }
 
+priv const KEYCODE_B: u32 = 11
 priv const KEYCODE_RETURN: u32 = 36
+priv const KEYCODE_L: u32 = 37
+priv const KEYCODE_TAB: u32 = 48
 priv const KEYCODE_KEYPAD_ENTER: u32 = 76
 priv const KEYCODE_F12: u32 = 111
+priv const KEYCODE_DELETE: u32 = 117
+
+/// Display name for `platform` in OS-reserved shortcut messages.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_os_name(platform: Platform) -> str {
+    if platform.is_windows() { "Windows" } else if platform.is_linux() { "Linux" } else { "macOS" }
+}
 
 /// True when `platform` reserves `(mac_keycode, mods)` at the OS hotkey layer.
-/// Windows reserves bare F12 (`VK_F12` with no modifiers) for the debugger at all times.
+/// Windows reserves bare F12 (`VK_F12` with no modifiers) for the debugger at all times,
+/// and each OS reserves its app/window switcher Tab chords (macOS: ⌘⇥/⌘⇧⇥;
+/// Windows: Alt+Tab, Alt+Shift+Tab, Win+Tab, Win+Shift+Tab, Ctrl+Alt+Tab;
+/// Linux: Alt+Tab, Alt+Shift+Tab, Super+Tab, Super+Shift+Tab).
 @budget(max_heap_allocs: 0)
 priv fn hotkey_os_reserved(platform: Platform, mac_keycode: u32, mods: u32) -> bool {
-    platform.is_windows() && mac_keycode == KEYCODE_F12 && (mods & (MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL)) == 0
+    let m = mods & (MOD_CMD | MOD_SHIFT | MOD_ALT | MOD_CTRL)
+    if platform.is_windows() {
+        if mac_keycode == KEYCODE_F12 && m == 0 { return true }
+        if mac_keycode == KEYCODE_L && m == MOD_CTRL { return true }
+        if mac_keycode == KEYCODE_DELETE && m == (MOD_CMD | MOD_ALT) { return true }
+        if mac_keycode == KEYCODE_B && m == (MOD_CTRL | MOD_CMD | MOD_SHIFT) { return true }
+    }
+    if mac_keycode == KEYCODE_TAB {
+        let primary = m & (MOD_CMD | MOD_ALT | MOD_CTRL)
+        if platform.is_macos() { return primary == MOD_CMD }
+        if primary == MOD_ALT || primary == MOD_CTRL { return true }
+        return platform.is_windows() && m == (MOD_CMD | MOD_ALT)
+    }
+    false
+}
+
+/// True when `platform` uses `(mac_keycode, mods)` for in-app tab switching (warn and confirm
+/// in the recorder; allow when explicitly configured): ⌃⇥/⌃⇧⇥ on macOS, Ctrl+Tab/Ctrl+Shift+Tab
+/// on Windows and Linux.
+@budget(max_heap_allocs: 0)
+priv fn hotkey_os_soft_reserved(platform: Platform, mac_keycode: u32, mods: u32) -> bool {
+    if mac_keycode != KEYCODE_TAB { return false }
+    let primary = mods & (MOD_CMD | MOD_ALT | MOD_CTRL)
+    if platform.is_macos() { primary == MOD_CTRL } else { primary == MOD_CMD }
 }
 
 /// Canonicalize `mac_keycode` for OS hotkey registration and conflict checks on `platform`.
@@ -163,14 +201,17 @@ priv fn hotkey_chords_match(platform: Platform, a_kc: u32, a_mods: u32, b_kc: u3
     a_mods == b_mods && hotkey_platform_keycode(platform, a_kc) == hotkey_platform_keycode(platform, b_kc)
 }
 
-/// Platform-aware `hotkey_chord`: rejects OS-reserved chords (bare F12 on Windows) and
-/// canonicalizes keycodes that share one OS registration (keypad Enter -> Return on Windows).
+/// Platform-aware `hotkey_chord`: rejects OS-reserved chords (bare F12 on Windows, OS Tab
+/// switchers), warns on in-app Tab-switching chords, and canonicalizes keycodes that share one
+/// OS registration (keypad Enter -> Return on Windows).
 priv fn hotkey_chord_for(platform: Platform, mods_raw: u32, key_ascii: u32, mac_keycode: u32) -> HotkeyChord {
     match hotkey_chord(mods_raw, key_ascii, mac_keycode) {
         HotkeyChord.Bind { mac_keycode: kc, mods, label } => {
             let canon_kc = hotkey_platform_keycode(platform, kc)
             if hotkey_os_reserved(platform, canon_kc, mods) {
                 HotkeyChord.Reserved { label }
+            } else if hotkey_os_soft_reserved(platform, canon_kc, mods) {
+                HotkeyChord.Warn { mac_keycode: canon_kc, mods, label }
             } else {
                 HotkeyChord.Bind { mac_keycode: canon_kc, mods, label }
             }
@@ -261,6 +302,7 @@ priv fn windows_key_label(key: str) -> str {
         "⌃" => "Win"
         "⇧" => "Shift"
         "✦" => "Win+Ctrl+Alt"
+        "⇥" => "Tab"
         _ => key.clone()
     }
 }
@@ -275,6 +317,7 @@ priv fn linux_key_label(key: str) -> str {
         "⇧" => "Shift"
         "✦" => "Super+Ctrl+Alt"
         "⎋" => "Esc"
+        "⇥" => "Tab"
         _ => key.clone()
     }
 }

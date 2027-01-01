@@ -59,6 +59,9 @@ bool os_lin_spawn_detached_exec(const char *p, char *const argv[], const char *w
     atomic_fetch_add(&g_launches, 1);
     return true;
 }
+bool os_lin_spawn_detached_exec_scoped(const char *p, char *const argv[], const char *wd, bool term, size_t argc, const char *hint) {
+    (void)hint; return os_lin_spawn_detached_exec(p, argv, wd, term, argc);
+}
 size_t gui2_linux_run_child(char *const argv[], const Gui2LinuxChildOpts *opts,
                             char *out, size_t cap, int *out_exit_code) {
     (void)argv; (void)opts; (void)out; (void)cap;
@@ -140,7 +143,8 @@ static LinuxWatch *make_test_watch(const char *root) {
 static void free_test_watch(LinuxWatch *w) {
     close(w->ino_fd);
     sb_watch_free_roots(w);
-    free(w->ents);
+    sb_watch_free_ents(w);
+    sb_watch_clear_evict(w);
     free(w->wd_map);
     free(w->pending);
     pthread_mutex_destroy(&w->mu);
@@ -307,6 +311,7 @@ static void test_sysmon_net_skips_bridges_and_vlans(void) {
         "zt0",
         "xfrm0",
         "wwan0", "wwan0/device",
+        "ppp0", "ppp1", "ppp1/device",
         "config",
     };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
@@ -347,6 +352,11 @@ static void test_sysmon_net_skips_bridges_and_vlans(void) {
     // Physical raw-IP WWAN modem exposes a parent device/ and must stay counted.
     snprintf(p, sizeof(p), "%s/wwan0/type", sys_net);
     write_file(p, "65534\n");
+    // #1861: virtual ARPHRD_PPP (512) over active Ethernet is skipped; device-backed ppp1 stays.
+    snprintf(p, sizeof(p), "%s/ppp0/type", sys_net);
+    write_file(p, "512\n");
+    snprintf(p, sizeof(p), "%s/ppp1/type", sys_net);
+    write_file(p, "512\n");
 
     // /proc/net/vlan/vlan20 (absent from sysfs, e.g. netns without remounted /sys) + config summary.
     snprintf(p, sizeof(p), "%s/config", proc_vlan);
@@ -374,6 +384,8 @@ static void test_sysmon_net_skips_bridges_and_vlans(void) {
         "   zt0: 900 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"
         " xfrm0: 900 1 0 0 0 0 0 0 400 1 0 0 0 0 0 0\n"
         " wwan0: 700 1 0 0 0 0 0 0 250 1 0 0 0 0 0 0\n"
+        "  ppp0: 950 1 0 0 0 0 0 0 450 1 0 0 0 0 0 0\n"
+        "  ppp1: 800 1 0 0 0 0 0 0 300 1 0 0 0 0 0 0\n"
         "config: 10 1 0 0 0 0 0 0 10 1 0 0 0 0 0 0\n");
 
     size_t n = os_lin_sysmon_net_from(proc_dev, sys_net, out, sizeof(out) - 1u);
@@ -394,9 +406,32 @@ static void test_sysmon_net_skips_bridges_and_vlans(void) {
     assert(strstr(out, "NETDEV\t  eth0: 1000 ") != NULL);
     assert(strstr(out, "NETDEV\t  eth1: 2000 ") != NULL);
     assert(strstr(out, "NETDEV\t wlan0: 300 ") != NULL);
+    assert(strstr(out, "ppp0:") == NULL);
+    assert(strstr(out, "NETDEV\t  ppp1: 800 ") != NULL);
     assert(strstr(out, "NETDEV\t wwan0: 700 ") != NULL);
     assert(strstr(out, "NETDEV\tconfig: 10 ") != NULL);
-    assert(count_substr(out, "NETDEV\t") == 6);
+    assert(count_substr(out, "NETDEV\t") == 7);
+
+    // #1861: standalone PPP (no active underlay, or eth0 down / zero traffic) stays counted.
+    write_file(proc_dev,
+        "Inter-|   Receive |  Transmit\n face |bytes packets|bytes packets\n"
+        "    lo: 5 1 0 0 0 0 0 0 5 1 0 0 0 0 0 0\n"
+        "  ppp0: 950 1 0 0 0 0 0 0 450 1 0 0 0 0 0 0\n");
+    n = os_lin_sysmon_net_from(proc_dev, sys_net, out, sizeof(out) - 1u);
+    out[n] = '\0';
+    assert(strstr(out, "NETDEV\t  ppp0: 950 ") != NULL);
+
+    snprintf(p, sizeof(p), "%s/eth0/operstate", sys_net);
+    write_file(p, "down\n");
+    write_file(proc_dev,
+        "Inter-|   Receive |  Transmit\n face |bytes packets|bytes packets\n"
+        "    lo: 5 1 0 0 0 0 0 0 5 1 0 0 0 0 0 0\n"
+        "  eth0: 100 1 0 0 0 0 0 0 50 1 0 0 0 0 0 0\n"
+        "  eth1: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+        "  ppp0: 950 1 0 0 0 0 0 0 450 1 0 0 0 0 0 0\n");
+    n = os_lin_sysmon_net_from(proc_dev, sys_net, out, sizeof(out) - 1u);
+    out[n] = '\0';
+    assert(strstr(out, "NETDEV\t  ppp0: 950 ") != NULL);
 
     rm_rf(base);
 }

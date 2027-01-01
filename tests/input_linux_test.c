@@ -28,8 +28,11 @@ Gui2LinuxGpu *gui2_linux_gpu_create(const Gui2LinuxSurfaceDesc *sd, uint32_t w, 
     (void)sd; (void)w; (void)h; (void)sc; (void)light;
     return &g_fake_gpu;
 }
+static uint32_t g_wl_seq = 0u;
+static uint32_t g_gpu_rebind_null_seq = 0u;
 bool gui2_linux_gpu_rebind_surface(Gui2LinuxGpu *g, const Gui2LinuxSurfaceDesc *sd, uint32_t w, uint32_t h, float sc) {
-    (void)g; (void)sd; (void)w; (void)h; (void)sc;
+    (void)g; (void)w; (void)h; (void)sc;
+    if (!sd) g_gpu_rebind_null_seq = ++g_wl_seq;
     return true;
 }
 void gui2_linux_gpu_release_hidden(Gui2LinuxGpu *g) { (void)g; }
@@ -389,6 +392,7 @@ typedef struct FakeWlProxy {
     const struct wl_interface *iface;
     uint32_t                   version;
     bool                       destroyed;
+    uint32_t                   destroy_seq;
 } FakeWlProxy;
 
 static FakeWlProxy g_wl_proxies[32];
@@ -414,6 +418,7 @@ static void reset_fake_wl(void) {
     g_wl_last_cursor_surf = g_wl_last_attached_buf = NULL;
     g_wl_last_hx = g_wl_last_hy = g_wl_last_buf_scale = 0;
     g_wl_cursor_commits = g_wl_flushes = 0u;
+    g_wl_seq = g_gpu_rebind_null_seq = 0u;
 }
 
 static struct wl_proxy *alloc_fake_wl(const struct wl_interface *iface, uint32_t ver) {
@@ -430,7 +435,10 @@ uint32_t wl_proxy_get_version(struct wl_proxy *proxy) {
 }
 
 void wl_proxy_destroy(struct wl_proxy *proxy) {
-    if (proxy) ((FakeWlProxy *)proxy)->destroyed = true;
+    if (proxy) {
+        ((FakeWlProxy *)proxy)->destroyed = true;
+        ((FakeWlProxy *)proxy)->destroy_seq = ++g_wl_seq;
+    }
 }
 
 int wl_display_flush(struct wl_display *dpy) {
@@ -470,7 +478,7 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
     }
     va_end(ap);
     if (flags & WL_MARSHAL_FLAG_DESTROY) {
-        if (fp) fp->destroyed = true;
+        if (fp) { fp->destroyed = true; fp->destroy_seq = ++g_wl_seq; }
         return NULL;
     }
     if (interface) return alloc_fake_wl(interface, version);
@@ -622,9 +630,44 @@ static void test_x11_right_click(void) {
     xkb_context_unref(s.xkb_ctx);
 }
 
+static void test_wayland_destroy_window_backdrop_before_gpu(void) {
+    reset_fake_wl();
+    LinuxShell s;
+    memset(&s, 0, sizeof(s));
+    s.kind = GUI2_LINUX_SURFACE_WAYLAND;
+    s.gpu = &g_fake_gpu;
+    s.wl_dpy = (struct wl_display *)alloc_fake_wl(&wl_display_interface, 1u);
+    FakeWlProxy *bd_vp = (FakeWlProxy *)alloc_fake_wl(&sb_wp_viewport_interface, 1u);
+    FakeWlProxy *bd_ls = (FakeWlProxy *)alloc_fake_wl(&sb_zwlr_layer_surface_v1_interface, 4u);
+    FakeWlProxy *bd_sf = (FakeWlProxy *)alloc_fake_wl(&wl_surface_interface, 4u);
+    FakeWlProxy *bd_buf = (FakeWlProxy *)alloc_fake_wl(&wl_buffer_interface, 1u);
+    FakeWlProxy *panel_ls = (FakeWlProxy *)alloc_fake_wl(&sb_zwlr_layer_surface_v1_interface, 4u);
+    FakeWlProxy *panel_sf = (FakeWlProxy *)alloc_fake_wl(&wl_surface_interface, 4u);
+    s.wl_backdrops[0].viewport = (struct sb_wp_viewport *)bd_vp;
+    s.wl_backdrops[0].layer = (struct sb_zwlr_layer_surface_v1 *)bd_ls;
+    s.wl_backdrops[0].surf = (struct wl_surface *)bd_sf;
+    s.wl_backdrop_buf = (struct wl_buffer *)bd_buf;
+    s.wl_layer_surf = (struct sb_zwlr_layer_surface_v1 *)panel_ls;
+    s.wl_surf = (struct wl_surface *)panel_sf;
+    s.wl_ptr_surf = s.wl_backdrops[0].surf;
+
+    wayland_destroy_window(&s);
+    assert(bd_vp->destroyed && bd_ls->destroyed && bd_sf->destroyed && bd_buf->destroyed);
+    assert(panel_ls->destroyed && panel_sf->destroyed);
+    assert(g_gpu_rebind_null_seq > 0u);
+    assert(bd_ls->destroy_seq < g_gpu_rebind_null_seq);
+    assert(bd_sf->destroy_seq < g_gpu_rebind_null_seq);
+    assert(bd_buf->destroy_seq < g_gpu_rebind_null_seq);
+    assert(g_gpu_rebind_null_seq < panel_ls->destroy_seq);
+    assert(panel_ls->destroy_seq < panel_sf->destroy_seq);
+    assert(s.wl_ptr_surf == NULL && s.wl_layer_surf == NULL && s.wl_surf == NULL);
+    assert(s.wl_backdrop_buf == NULL && g_wl_flushes == 1u);
+}
+
 int main(void) {
     test_wayland_pointer_leave();
     test_wayland_pointer_cursor();
+    test_wayland_destroy_window_backdrop_before_gpu();
     test_x11_pointer_leave();
     test_x11_right_click();
     test_x11_hotkey_repeat_detectable();

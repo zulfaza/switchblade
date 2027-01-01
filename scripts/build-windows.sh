@@ -37,6 +37,12 @@ if [ ! -f "$BLOOD" ]; then
 fi
 ensure_std_store || { echo "build-windows.sh: stdlib setup failed." >&2; exit 1; }
 
+# Blood defaults to x86-64-v3 (AVX2/BMI) on x86_64; target x86-64-v2 so older
+# CPUs (such as Ivy Bridge) do not crash with 0xc000001d, while keeping BLOOD_CPU overridable.
+case "$(uname -m)" in
+  x86_64|amd64) export BLOOD_CPU="${BLOOD_CPU:-x86-64-v2}" ;;
+esac
+
 if [ -z "${BLOOD_CC:-}" ]; then
   if command -v clang >/dev/null 2>&1; then
     BLOOD_CC="$(command -v clang)"

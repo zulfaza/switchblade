@@ -1,6 +1,22 @@
 // Included by host_sec_tests.m. Pure unit tests for Automation (Apple Events) preflight decision
 // policy, browser ordering, and single-prompt-per-pass gating without triggering real TCC dialogs.
 
+typedef struct {
+    OSStatus statuses[MEDIA_PERM_TARGET_COUNT];
+    size_t   calls;
+    bool     saw_ask_user;
+} TestMediaAeProbeCtx;
+
+static OSStatus test_media_ae_probe(NSString *target_id, bool ask_user, void *raw) {
+    TestMediaAeProbeCtx *ctx = (TestMediaAeProbeCtx *)raw;
+    if (ask_user) ctx->saw_ask_user = true;
+    size_t i = ctx->calls++;
+    if (i >= MEDIA_PERM_TARGET_COUNT || ![target_id isEqualToString:kMediaPermTargets[i]]) {
+        return paramErr;
+    }
+    return ctx->statuses[i];
+}
+
 static void test_ae_permission_policy(void) {
     // Already granted runs silently whether or not prompting is allowed.
     SEC_CHECK(g2_ae_decide(noErr, false) == G2AeRun);
@@ -86,6 +102,71 @@ static void test_ae_permission_policy(void) {
 
     // Blur suppression starts inactive, expires after 60 s, and ignores stale flags on a fresh show.
     SEC_CHECK(!gui2_tabs_perm_prompt_active());
+    SEC_CHECK(!gui2_media_perm_prompt_active());
+    SEC_CHECK(!gui2_media_perm_take_refocus());
+    SEC_CHECK(gui2_media_perm_bits() == (uint64_t)MediaPermNoRunningApp);
+    SEC_CHECK(gui2_media_manage_access(0uLL) == 0uLL);
+
+    // MediaRemote metadata reads are skipped on macOS 15.4+ (denied with Code=3 without entitlement),
+    // while pre-15.4 remains enabled.
+    SEC_CHECK(media_mr_reads_allowed_for_version((NSOperatingSystemVersion){ 14, 7, 0 }));
+    SEC_CHECK(media_mr_reads_allowed_for_version((NSOperatingSystemVersion){ 15, 0, 0 }));
+    SEC_CHECK(media_mr_reads_allowed_for_version((NSOperatingSystemVersion){ 15, 3, 2 }));
+    SEC_CHECK(!media_mr_reads_allowed_for_version((NSOperatingSystemVersion){ 15, 4, 0 }));
+    SEC_CHECK(!media_mr_reads_allowed_for_version((NSOperatingSystemVersion){ 15, 5, 0 }));
+    SEC_CHECK(!media_mr_reads_allowed_for_version((NSOperatingSystemVersion){ 26, 0, 0 }));
+    SEC_CHECK(!media_mr_reads_allowed_for_version((NSOperatingSystemVersion){ 27, 3, 1 }));
+
+    // Now Playing Automation permission aggregation and action mapping (#1607).
+    OSStatus mp_none[MEDIA_PERM_TARGET_COUNT] = {
+        procNotFound, procNotFound, procNotFound, procNotFound, procNotFound,
+    };
+    SEC_CHECK(media_perm_aggregate(mp_none, MEDIA_PERM_TARGET_COUNT) == MediaPermNoRunningApp);
+    OSStatus mp_timeout[MEDIA_PERM_TARGET_COUNT] = {
+        errAETimeout, procNotFound, paramErr, procNotFound, procNotFound,
+    };
+    SEC_CHECK(media_perm_aggregate(mp_timeout, MEDIA_PERM_TARGET_COUNT) == MediaPermNoRunningApp);
+    OSStatus mp_granted[MEDIA_PERM_TARGET_COUNT] = {
+        noErr, procNotFound, noErr, procNotFound, errAETimeout,
+    };
+    SEC_CHECK(media_perm_aggregate(mp_granted, MEDIA_PERM_TARGET_COUNT) == MediaPermGranted);
+    OSStatus mp_ask_only[MEDIA_PERM_TARGET_COUNT] = {
+        errAEEventWouldRequireUserConsent, procNotFound, procNotFound, procNotFound, procNotFound,
+    };
+    SEC_CHECK(media_perm_aggregate(mp_ask_only, MEDIA_PERM_TARGET_COUNT) == MediaPermAsk);
+    OSStatus mp_ask_mixed[MEDIA_PERM_TARGET_COUNT] = {
+        noErr, errAEEventNotPermitted, errAEEventWouldRequireUserConsent, procNotFound, procNotFound,
+    };
+    SEC_CHECK(media_perm_aggregate(mp_ask_mixed, MEDIA_PERM_TARGET_COUNT) == MediaPermAsk);
+    OSStatus mp_denied[MEDIA_PERM_TARGET_COUNT] = {
+        errAEEventNotPermitted, procNotFound, procNotFound, procNotFound, procNotFound,
+    };
+    SEC_CHECK(media_perm_aggregate(mp_denied, MEDIA_PERM_TARGET_COUNT) == MediaPermDenied);
+    OSStatus mp_granted_and_denied[MEDIA_PERM_TARGET_COUNT] = {
+        noErr, procNotFound, errAEEventNotPermitted, procNotFound, procNotFound,
+    };
+    SEC_CHECK(media_perm_aggregate(mp_granted_and_denied, MEDIA_PERM_TARGET_COUNT) == MediaPermDenied);
+    SEC_CHECK(media_perm_action(MediaPermAsk) == MediaPermActPrompt);
+    SEC_CHECK(media_perm_action(MediaPermDenied) == MediaPermActOpenPane);
+    SEC_CHECK(media_perm_action(MediaPermGranted) == MediaPermActOpenPane);
+    SEC_CHECK(media_perm_action(MediaPermNoRunningApp) == MediaPermActNoPlayer);
+
+    // Background Now Playing preflight never sets ask_user = true and covers native players first.
+    SEC_CHECK([kMediaPermTargets[0] isEqualToString:@"com.apple.Music"]);
+    SEC_CHECK([kMediaPermTargets[1] isEqualToString:@"com.spotify.client"]);
+    SEC_CHECK([kMediaPermTargets[2] isEqualToString:@"com.brave.Browser"]);
+    SEC_CHECK([kMediaPermTargets[3] isEqualToString:@"com.google.Chrome"]);
+    SEC_CHECK([kMediaPermTargets[4] isEqualToString:@"com.apple.Safari"]);
+    TestMediaAeProbeCtx probe_ctx = {
+        .statuses = { noErr, procNotFound, errAEEventWouldRequireUserConsent, procNotFound, procNotFound },
+        .calls = 0,
+        .saw_ask_user = false,
+    };
+    OSStatus mp_out[MEDIA_PERM_TARGET_COUNT];
+    SEC_CHECK(media_perm_collect_with(mp_out, test_media_ae_probe, &probe_ctx) == MediaPermAsk);
+    SEC_CHECK(probe_ctx.calls == MEDIA_PERM_TARGET_COUNT && !probe_ctx.saw_ask_user);
+    SEC_CHECK(mp_out[0] == noErr && mp_out[2] == errAEEventWouldRequireUserConsent);
+    SEC_CHECK(g2_ae_decide(mp_out[2], false) == G2AeSkip);
     DesktopPermGuard pg = { 0u, 0u, 0uLL };
     SEC_CHECK(!desktop_perm_prompt_suppresses(&pg, 0u, 100uLL));
     SEC_CHECK(desktop_perm_prompt_suppresses(&pg, 1u << 2, 100uLL));

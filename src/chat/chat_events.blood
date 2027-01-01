@@ -17,7 +17,8 @@ priv fn chat_is_live(st: ChatState) -> bool {
     st.phase == ChatPhase.WaitingFirstToken || st.phase == ChatPhase.Streaming
 }
 
-priv fn chat_cap_output(mut st: ChatState) {
+priv fn chat_cap_output(mut st: ChatState, now_ns: u64) {
+    chat_status_finish(mut st, "", now_ns)
     st.phase = ChatPhase.Failed
     st.error_msg = "Output capped at 256 KiB"
 }
@@ -49,7 +50,7 @@ priv fn chat_apply_delta(mut st: ChatState, msg_id: str, ordinal: u32, delta: st
     let prev_len: u64 = st.turns[li].raw_md.len()
     if prev_len >= CHAT_MAX_OUTPUT_BYTES { return false }
     chat_mark_first_token(mut st, now_ns, true)
-    st.retry_note = ""
+    chat_want_verb(mut st, ChatVerb.Writing, now_ns)
     let hit = chat_find_part(st.turns[li].parts, msg_id, ordinal)
     let is_tail = if hit is .Some(pi) { pi + 1 == st.turns[li].parts.len() && st.turns[li].parts[pi].text.len() > 0 } else { false }
     if is_tail && hit is .Some(pi) {
@@ -61,7 +62,7 @@ priv fn chat_apply_delta(mut st: ChatState, msg_id: str, ordinal: u32, delta: st
             let cut: str = delta[0..utf8_floor(delta, room)].clone()
             st.turns[li].parts[pi].text.push(cut)
             st.turns[li].raw_md.push(cut)
-            chat_cap_output(mut st)
+            chat_cap_output(mut st, now_ns)
         }
     } else {
         if hit is .Some(pi) {
@@ -71,7 +72,7 @@ priv fn chat_apply_delta(mut st: ChatState, msg_id: str, ordinal: u32, delta: st
         }
         let (md, capped) = chat_rebuild_turn_md(st.turns[li].parts)
         st.turns[li].raw_md = md
-        if capped { chat_cap_output(mut st) }
+        if capped { chat_cap_output(mut st, now_ns) }
     }
     st.last_activity_ns = now_ns
     true
@@ -83,7 +84,7 @@ priv fn chat_apply_ended(mut st: ChatState, msg_id: str, ordinal: u32, full: str
     if !chat_is_live(st) || st.turns.len() == 0 { return false }
     let li: u64 = st.turns.len() - 1
     chat_mark_first_token(mut st, now_ns, true)
-    st.retry_note = ""
+    chat_want_verb(mut st, ChatVerb.Writing, now_ns)
     if chat_find_part(st.turns[li].parts, msg_id, ordinal) is .Some(pi) {
         st.turns[li].parts[pi].text = full.clone()
     } else {
@@ -91,7 +92,7 @@ priv fn chat_apply_ended(mut st: ChatState, msg_id: str, ordinal: u32, full: str
     }
     let (md, capped) = chat_rebuild_turn_md(st.turns[li].parts)
     st.turns[li].raw_md = md
-    if capped { chat_cap_output(mut st) }
+    if capped { chat_cap_output(mut st, now_ns) }
     st.gap_detected = false
     st.last_activity_ns = now_ns
     true
@@ -205,10 +206,7 @@ priv fn chat_apply_event_ex(mut st: ChatState, ev: OcEvent, now_ns: u64) -> (boo
         OcEvent.ServerStatus { status } => {
             if st.server == status { return (false, false) }
             st.server = status.clone()
-            if st.picker.open {
-                st.picker.items = oc_build_model_choices(st.server, st.picker.query)
-                if st.picker.sel >= st.picker.items.len() { st.picker.sel = 0 }
-            }
+            chat_refresh_model_picker(mut st)
             (true, false)
         }
         OcEvent.ModelSelected { sid, model } => {
@@ -222,15 +220,19 @@ priv fn chat_apply_event_ex(mut st: ChatState, ev: OcEvent, now_ns: u64) -> (boo
         }
         OcEvent.Retry { attempt, message } => {
             if !chat_is_live(st) || st.turns.len() == 0 { return (false, false) }
-            let note = if message.len() > 0 { "Retrying (attempt $attempt) · $message" } else { "Retrying (attempt $attempt)…" }
-            st.retry_note = note
+            st.turns[st.turns.len() - 1].status.retry = if message.len() > 0 { "Retrying (attempt $attempt) · $message" } else { "Retrying (attempt $attempt)…" }
+            chat_want_verb(mut st, ChatVerb.Retrying, now_ns)
             st.last_activity_ns = now_ns
             (true, false)
         }
         OcEvent.Error { code, msg } => {
             if st.turns.len() == 0 { return (false, false) }
+            if !st.session_created && std.mem.take(mut st.queued_model) is .Some(qm) {
+                st.model = .Some(qm)
+                st.pending_model_title = ""
+            }
             st.await_fresh_turn = false
-            st.retry_note = ""
+            chat_status_finish(mut st, "", now_ns)
             st.phase = ChatPhase.Failed
             st.error_msg = if msg.len() > 0 { msg.clone() } else { "Request failed ($code)" }
             st.last_activity_ns = now_ns
@@ -256,6 +258,7 @@ priv fn chat_apply_event_ex(mut st: ChatState, ev: OcEvent, now_ns: u64) -> (boo
             if st.turns.len() == 0 || !chat_is_live(st) || st.await_fresh_turn { return (false, false) }
             let was_wait = st.phase == ChatPhase.WaitingFirstToken
             chat_mark_first_token(mut st, now_ns, false)
+            chat_idle_verb(mut st, now_ns)
             st.last_activity_ns = now_ns
             (was_wait, false)
         }
@@ -269,25 +272,55 @@ priv fn chat_apply_event_ex(mut st: ChatState, ev: OcEvent, now_ns: u64) -> (boo
                 st.await_fresh_turn = false
             }
             st.last_activity_ns = now_ns
-            let tools_before = st.tools.len()
             let changed = chat_apply_tool(mut st, state, name)
-            if st.tools.len() > tools_before { st.motion.tools_bump_ns = now_ns }
+            if changed { chat_status_tools(mut st, now_ns) }
             (changed, false)
         }
         OcEvent.Idle => {
             if st.turns.len() == 0 || st.await_fresh_turn { return (false, false) }
             let _ = oc_perm_clear(mut st.pending_perm_id, mut st.pending_perm_action, mut st.queued_perms)
-            st.retry_note = ""
-            if chat_is_live(st) { st.motion.done_ns = now_ns }
+            let note = if ChatState.has_assistant_text(st) { chat_answered_note(st.ask_started_ns, now_ns) } else { "" }
+            chat_status_finish(mut st, note, now_ns)
             if !(st.phase is ChatPhase.Failed) { st.phase = ChatPhase.Complete }
             if st.adopted_sid.len() > 0 { st.adopted_status = OcStatus.Idle }
             st.last_activity_ns = now_ns
             (true, false)
         }
-        OcEvent.Graduated { .. } | OcEvent.GraduateFailed { .. } | OcEvent.PermReplied { .. }
+        OcEvent.ModelSelectFailed { .. }
+        | OcEvent.Graduated { .. } | OcEvent.GraduateFailed { .. } | OcEvent.PermReplied { .. }
         | OcEvent.PermReplyFailed { .. } | OcEvent.Interrupted { .. } | OcEvent.InterruptFailed { .. }
         | OcEvent.GenerateResult { .. } => (false, false)
     }
+}
+
+/// Rebuild an open Chat model picker's rows after a catalog update, keeping the user's highlighted
+/// row by ref (or snapping to the active model when unfiltered and the user has not moved yet).
+priv fn chat_refresh_model_picker(mut st: ChatState) {
+    if !st.picker.open { return () }
+    let prev_ref: Option<str> = if st.picker.sel < st.picker.items.len() {
+        .Some(st.picker.items[st.picker.sel].ref_str.clone())
+    } else {
+        .None
+    }
+    let items = oc_build_model_choices(st.server, st.picker.query)
+    let want: Option<str> = if !st.picker.user_moved && st.picker.query.len() == 0 {
+        .Some(ChatState.active_model(st))
+    } else {
+        prev_ref
+    }
+    let sel = if want is .Some(w) {
+        for i in 0..items.len() {
+            if items[i].ref_str == w { break i }
+        } else {
+            if st.picker.sel < items.len() { st.picker.sel } else { 0 }
+        }
+    } else if st.picker.sel < items.len() {
+        st.picker.sel
+    } else {
+        0
+    }
+    st.picker.items = items
+    st.picker.sel = sel
 }
 
 /// Apply one typed `OcEvent`; true when state changed.

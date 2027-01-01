@@ -245,31 +245,35 @@ priv fn view_ink_text_hl(
     st: State,
     hl_mask: u64,
 ) needs { TextMeasure } {
-    if hl_mask == 0 {
+    if hl_mask == 0 || hl_has_rtl(txt) {
         view_ink_text(mut vs, rect, clip, txt, size, weight, align, hl_ink, st)
     } else {
         let base = vs.th.ink_row(base_ink, st)
         let hi = vs.th.ink_row(hl_ink, st)
+        let (br, bg, bb, ba) = (base.r8(), base.g8(), base.b8(), view_fade_a8(base.a8(), vs.fade))
+        let (hr, hg, hb, ha) = (hi.r8(), hi.g8(), hi.b8(), view_fade_a8(hi.a8(), vs.fade))
         let (off, _) = view_push_text(mut vs.text, txt)
         let al = align & 3
+        let run_align = align & RUN_OV
+        let w_u64 = weight.to_u64()
         let x: f32 = if al == 0 {
             rect.x
         } else {
-            let total_w = view_text_w(txt, size, weight.to_u64())
+            let total_w = view_text_w(txt, size, w_u64)
             if al == 1 { rect.x + (rect.w - total_w) * 0.5 } else { rect.x + rect.w - total_w }
         }
+        let n = txt.len()
         let from: u64 = 0
-        while from < txt.len() {
+        while from < n {
             let (to, lit) = hl_next_span(txt, from, hl_mask)
             if to <= from { break () }
-            let seg_w: f32 = view_text_w(txt[from..to], size, weight.to_u64())
-            let r8: u8 = if lit { hi.r8() } else { base.r8() }
-            let g8: u8 = if lit { hi.g8() } else { base.g8() }
-            let b8: u8 = if lit { hi.b8() } else { base.b8() }
-            let a8: u8 = if lit { view_fade_a8(hi.a8(), vs.fade) } else { view_fade_a8(base.a8(), vs.fade) }
+            let last_left = al == 0 && to == n
+            let seg_w: f32 = if last_left { 0.0 } else { view_text_w(txt[from..to], size, w_u64) }
+            let run_w: f32 = if last_left { std.num.max(rect.right() - x, 1.0) } else { seg_w + 1.0 }
+            let (r8, g8, b8, a8) = if lit { (hr, hg, hb, ha) } else { (br, bg, bb, ba) }
             encode_text_run(
-                mut vs.buffers, ui.Rect { x, y: rect.y, w: seg_w + 1.0, h: rect.h },
-                clip, off + from.to_u32(), (to - from).to_u32(), size, weight, align & RUN_OV, r8, g8, b8, a8,
+                mut vs.buffers, ui.Rect { x, y: rect.y, w: run_w, h: rect.h },
+                clip, off + from.to_u32(), (to - from).to_u32(), size, weight, run_align, r8, g8, b8, a8,
             )
             x = x + seg_w
             from = to
@@ -366,16 +370,15 @@ pub fn view_emit_glass_card(mut vs: LauncherViewState, glass: GlassConfig, backe
 priv fn view_fit_text(s: str, max_w: f32, size: f32, weight: u64) -> str needs { TextMeasure } {
     if s.len() == 0 || max_w <= 6.0 { return "" }
     if view_text_w(s, size, weight) <= max_w { return s.clone() }
+    view_fit_text_overflow(s, max_w, size, weight)
+}
+
+/// Truncate `s` (already known to exceed `max_w`) with a trailing ellipsis.
+priv fn view_fit_text_overflow(s: str, max_w: f32, size: f32, weight: u64) -> str needs { TextMeasure } {
+    if s.len() == 0 || max_w <= 6.0 { return "" }
     let ell = "…"
     let budget = std.num.max(max_w - view_text_w(ell, size, weight), 0.0)
-    let lo: u64 = 0
-    let hi: u64 = s.len()
-    while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2
-        let cut = utf8_floor(s, mid)
-        if cut == lo { break () }
-        if view_text_w(s[0..cut].clone(), size, weight) <= budget { lo = cut } else { hi = cut - 1 }
-    }
+    let lo = view_fit_prefix_end(s, s.len(), budget, size, weight)
     let head = std.text.trim_end(s[0..lo])
     "$head$ell"
 }
@@ -414,19 +417,18 @@ priv fn view_fit_suffix_start(s: str, min_start: u64, budget: f32, size: f32, we
     hi
 }
 
-/// Fallback for `view_fit_text_middle_span` when `max_w` cannot hold both a head and a tail char.
-priv fn view_fit_middle_fallback(s: str, max_w: f32, size: f32, weight: u64, ell_len: u64) -> (str, u64, u64) needs { TextMeasure } {
-    let fb = view_fit_text(s, max_w, size, weight)
+/// Fallback for `view_fit_text_middle_span_overflow` when `max_w` cannot hold both a head and a tail char.
+priv fn view_fit_middle_fallback(s: str, max_w: f32, size: f32, weight: u64, ell_len: u64) -> (str, u64, u64, f32) needs { TextMeasure } {
+    let fb = view_fit_text_overflow(s, max_w, size, weight)
     let head_len = if fb.len() >= ell_len { fb.len() - ell_len } else { 0 }
-    (fb, head_len, 64)
+    let fw = if fb.len() == 0 { 0.0 } else { view_text_w(fb, size, weight) }
+    (fb, head_len, 64, fw)
 }
 
-/// Middle-truncate `s` to `max_w` and return `(text, head_len, tail_start)` in original byte offsets
-/// (`tail_start == 64` when no suffix is kept, so callers never remap stale highlight bits).
-priv fn view_fit_text_middle_span(s: str, max_w: f32, size: f32, weight: u64) -> (str, u64, u64) needs { TextMeasure } {
+/// Middle-truncate `s` (already known to exceed `max_w`) and return `(text, head_len, tail_start, width)`.
+priv fn view_fit_text_middle_span_overflow(s: str, max_w: f32, size: f32, weight: u64) -> (str, u64, u64, f32) needs { TextMeasure } {
     let n = s.len()
-    if n == 0 || max_w <= 6.0 { return ("", 0, 64) }
-    if view_text_w(s, size, weight) <= max_w { return (s.clone(), n, 64) }
+    if n == 0 || max_w <= 6.0 { return ("", 0, 64, 0.0) }
     let ell = "…"
     let ell_len = ell.len()
     let budget = max_w - view_text_w(ell, size, weight)
@@ -440,13 +442,25 @@ priv fn view_fit_text_middle_span(s: str, max_w: f32, size: f32, weight: u64) ->
     while head_end > 0 && std.text.is_ascii_space(s.byte(head_end - 1)) { head_end = head_end - 1 }
     if head_end == 0 { return view_fit_middle_fallback(s, max_w, size, weight, ell_len) }
     let out = "${s[0..head_end]}$ell${s[tail_start..n]}"
+    let out_w = view_text_w(out, size, weight)
     // Guard against minor kerning or rounding overshoot when the three pieces are shaped together.
-    while view_text_w(out, size, weight) > max_w {
+    while out_w > max_w {
         head_end = ti_prev_char(s, head_end)
         while head_end > 0 && std.text.is_ascii_space(s.byte(head_end - 1)) { head_end = head_end - 1 }
         if head_end == 0 { return view_fit_middle_fallback(s, max_w, size, weight, ell_len) }
         out = "${s[0..head_end]}$ell${s[tail_start..n]}"
+        out_w = view_text_w(out, size, weight)
     }
+    (out, head_end, tail_start, out_w)
+}
+
+/// Middle-truncate `s` to `max_w` and return `(text, head_len, tail_start)` in original byte offsets
+/// (`tail_start == 64` when no suffix is kept, so callers never remap stale highlight bits).
+priv fn view_fit_text_middle_span(s: str, max_w: f32, size: f32, weight: u64) -> (str, u64, u64) needs { TextMeasure } {
+    let n = s.len()
+    if n == 0 || max_w <= 6.0 { return ("", 0, 64) }
+    if view_text_w(s, size, weight) <= max_w { return (s.clone(), n, 64) }
+    let (out, head_end, tail_start, _) = view_fit_text_middle_span_overflow(s, max_w, size, weight)
     (out, head_end, tail_start)
 }
 

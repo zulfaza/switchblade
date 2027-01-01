@@ -3656,15 +3656,18 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
 }
 
 // The texture image id `img` names: an uploaded image, or IMAGE_EXTERNAL and a bound external slot.
-static id<MTLTexture> image_texture(UiMetal *m, uint32_t img, uint32_t *premul) {
-    *premul = 0u;
+static id<MTLTexture> image_texture(UiMetal *m, uint32_t img, uint32_t *texels) {
+    *texels = 0u;
     if ((img & UI_IMAGE_EXTERNAL) != 0u) {
         uint32_t slot = img & ~UI_IMAGE_EXTERNAL;
         if (slot < 1 || slot > UI_MAX_EXTERNAL) return nil;
-        *premul = m->ext_premul[slot - 1] ? 1u : 0u;
+        *texels = m->ext_premul[slot - 1] ? 1u : 0u;
         return m->externals[slot - 1];
     }
-    return (img >= 1 && img <= MAX_IMAGES) ? m->images[img - 1] : nil;
+    if (img < 1 || img > MAX_IMAGES) return nil;
+    // blood_ui_image uploads straight-alpha sRGB RGBA8; image_fs converts to Display P3.
+    *texels = 2u;
+    return m->images[img - 1];
 }
 
 // Draws `count` image instances from `first` in `buf`, one draw per run of instances naming the

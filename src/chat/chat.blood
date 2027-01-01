@@ -7,7 +7,6 @@ priv const CHAT_MAX_OUTPUT_BYTES: u64 = 262144
 priv const CHAT_IDLE_RESET_NS: u64 = 300000000000
 /// Room above a newly sent prompt when it scrolls to the top: it clears the 22 pt top fade.
 priv const CHAT_ANCHOR_LEAD: f32 = SCROLL_FADE_TOP - CHAT_VP_PAD_TOP
-priv const CHAT_STATUS_H: f32 = 28.0
 
 @derive(Eq, Copy)
 pub enum AxStatus {
@@ -160,60 +159,6 @@ pub struct ToolPill {
     pub state: ToolState
 }
 
-/// Human label for an OpenCode tool name (`bash` -> `Execute`, `websearch` -> `Web Search`, `read` ->
-/// `Read` by title case); a bare permission notice maps to "" because the header pill already says it.
-priv fn chat_tool_label(name: str) -> str {
-    let raw: str = std.text.trim(name)
-    let from: u64 = if std.text.starts_with(raw, "Needs approval") { (find_sub_from(raw, "· ", 0) ?? return "") + "· ".len() } else { 0 }
-    let base: str = std.text.trim(raw[from..raw.len()])
-    match std.text.lower(base) {
-        "execute" | "bash" | "shell" => "Execute"
-        "websearch" | "web_search" => "Web Search"
-        "webfetch" | "web_fetch" => "Web Fetch"
-        "edit" | "multiedit" | "patch" => "Edit"
-        "grep" => "Search"
-        "glob" => "Find"
-        _ => chat_title_case(base)
-    }
-}
-
-/// `web_fetch-tool` -> `Web Fetch Tool`: separators become single spaces, each word gets an ASCII capital.
-priv fn chat_title_case(s: str) -> str {
-    let buf = std.bytes.Bytes.with_capacity(s.len())
-    let word_start: bool = true
-    for i: u64 in 0..s.len() {
-        let b = s.byte(i)
-        if b == '_' || b == '-' || b == ' ' || b == '.' {
-            word_start = true
-        } else {
-            if word_start && buf.len() > 0 { buf.push_byte(' ') }
-            buf.push_byte(if word_start && b >= 'a' && b <= 'z' { b - 32 } else { b })
-            word_start = false
-        }
-    }
-    (std.bytes.to_str(buf.view_of()) ?? s).clone()
-}
-
-/// `["bash", "websearch", "web_search"]` -> `1 Execute, 2 Web Search`: counted human labels in
-/// first-seen order, permission notices skipped when their tool call is listed, "" when nothing ran.
-priv fn chat_format_tool_summary(names: Vec<str>) -> str {
-    let labels: Vec<str> = []
-    let counts: Vec<u64> = []
-    let perms: Vec<u64> = []
-    for name in names {
-        let lbl: str = chat_tool_label(name)
-        if lbl.len() == 0 { continue }
-        let is_perm = std.text.starts_with(std.text.trim(name), "Needs approval")
-        let found = for i: u64 in 0..labels.len() {
-            if labels[i] == lbl { if is_perm { perms[i] += 1 } else { counts[i] += 1 }; break true }
-        } else { false }
-        if !found { labels.push(lbl); counts.push(if is_perm { 0 } else { 1 }); perms.push(if is_perm { 1 } else { 0 }) }
-    }
-    let parts: Vec<str> = []
-    for i: u64 in 0..labels.len() { let n = if counts[i] > 0 { counts[i] } else { perms[i] }; parts.push("$n ${labels[i]}") }
-    std.text.join(parts, ", ")
-}
-
 /// One streamed assistant text-part slot keyed by `(assistantMessageID, ordinal)`.
 /// In OpenCode V2, `ordinal` identifies the text-part block (0, 1, …), not a per-chunk sequence number.
 @derive(Eq)
@@ -231,6 +176,8 @@ pub struct ChatTurn {
     pub attachments: Vec<ChatAttachment> = []
     pub raw_md: str = ""
     pub parts: Vec<ChatTextPart> = []
+    /// What the status line under this prompt shows, live and once finished (`chat_status.blood`).
+    pub status: ChatStatus = ChatStatus {}
 }
 
 /// One single-line text run; text.len <= CHAT_MAX_SPAN_BYTES always, so the Metal line cache hits.
@@ -242,6 +189,9 @@ pub struct ChatSpan {
     pub ink: Ink
     pub is_code_chip: bool
     pub is_marker: bool = false
+    pub is_strike: bool = false
+    /// Validated `http://`, `https://`, or `mailto:` target when this span is a clickable link.
+    pub url: str = ""
 }
 
 pub struct ChatLine {
@@ -254,6 +204,18 @@ pub struct ChatLine {
     pub fence_idx: u32
     pub is_fence_header: bool
     pub fence_lang: str
+    /// True when the line's first strong character is RTL (spans are stored in visual LTR order).
+    pub is_rtl: bool = false
+    /// ATX heading level (1..=6), or 0 for non-heading lines.
+    pub heading_level: u8 = 0
+    /// Blockquote nesting depth (1..=4), or 0 outside a blockquote.
+    pub quote_depth: u8 = 0
+    /// True when this line draws a 1 pt thematic break (horizontal rule) and has no text spans.
+    pub is_rule: bool = false
+    /// Task-list checkbox on the first visual line of a task item: 0 none, 1 unchecked, 2 checked.
+    pub task_state: u8 = 0
+    /// Left X of the task-list checkbox in transcript coordinates when `task_state > 0`.
+    pub task_x: f32 = 0.0
 }
 
 /// The calm card behind one turn's user prompt, in transcript coordinates.
@@ -316,10 +278,15 @@ pub struct ChatState {
     /// Set after interrupting or steering mid-stream until a fresh (non-stale) assistant message
     /// begins, so a trailing `Idle` or untagged `TextEnded` from the prior turn is ignored.
     pub await_fresh_turn: bool = false
-    /// Transient retry note from `session.status` (`retry`) or `session.retry.scheduled`.
-    pub retry_note: str = ""
     /// Session-selected model (`.Some("provider/id[#variant]")`, `.Some("")` for server default), or `.None` for `configured_model`.
     pub model: Option<str> = .None
+    /// Model choice made while `POST /api/session` was still pending; sent once the session is created.
+    pub queued_model: Option<str> = .None
+    /// In-flight `POST /api/session/:id/model` ref and display title awaiting server confirmation.
+    pub pending_model_ref: str = ""
+    pub pending_model_title: str = ""
+    /// Suppresses an eager `"Stopped"` toast right after `app_chat_stop` queues a live adopted interrupt.
+    pub defer_stop_toast: bool = false
     /// Mirror of `OverrideStore.ai_model` for rendering the Chat model badge without full launcher state.
     pub configured_model: str = ""
     /// Latest OpenCode server status and live model catalog snapshot.
@@ -329,8 +296,12 @@ pub struct ChatState {
     pub file_picker: ChatFilePicker = ChatFilePicker {}
     /// Transcript y the newest sent prompt scrolls to (viewport top); `max_scroll` never ends above it.
     pub anchor_y: f32 = 0.0
-    /// When the glide, entry fades, tool settle and completion cross-fade began (`chat_scroll.blood`).
+    /// When the glide, entry fades and the newest completion began (`chat_scroll.blood`).
     pub motion: ChatMotion = ChatMotion {}
+    /// Active transcript text selection (`chat_select.blood`).
+    pub sel: ChatSelection = ChatSelection {}
+    /// Pending quoted selection paired with its flattened `> ...` prefix in the composer.
+    pub quote: ChatPendingQuote = ChatPendingQuote {}
 }
 
 pub fn ChatState.new(gen: u64) -> ChatState {
@@ -342,9 +313,12 @@ pub fn ChatState.is_adopted(st: ChatState) -> bool {
     st.adopted_sid.len() > 0
 }
 
-/// Effective model ref chosen for this thread (session override, else saved default, else `""`).
+/// Effective model ref chosen for this thread (session override, else saved default for local
+/// threads, else `""` for the server default). Steered sessions do not inherit `configured_model`.
 pub fn ChatState.active_model(st: ChatState) -> str {
-    if st.model is .Some(m) { m.clone() } else { st.configured_model.clone() }
+    if st.model is .Some(m) { m.clone() }
+    else if ChatState.is_adopted(st) { "" }
+    else { st.configured_model.clone() }
 }
 
 /// Attach Chat to an existing OpenCode session (`sid`, `title`, `dir_name`) for Quick-Steer.
@@ -353,6 +327,7 @@ pub fn ChatState.adopt(mut st: ChatState, sid: str, title: str, dir_name: str) {
     let configured_model = st.configured_model.clone()
     st = ChatState {
         gen: st.gen,
+        gen_read_failed: st.gen_read_failed,
         session_created: true,
         adopted_sid: sid.clone(),
         adopted_title: if title.len() > 0 { title.clone() } else { "OpenCode Session" },
@@ -408,6 +383,7 @@ pub fn ChatState.resolve_permission(mut st: ChatState, perm_id: str, approve: bo
             if st.tools[i].state == ToolState.NeedsApproval { st.tools[i].state = next_tool }
         }
     }
+    chat_status_tools(mut st, now_ns)
     st.last_activity_ns = now_ns
 }
 
@@ -438,9 +414,9 @@ priv fn chat_msg_is_stale(st: ChatState, msg_id: str) -> bool {
 pub fn ChatState.finalize_for_steer(mut st: ChatState, now_ns: u64) {
     if chat_is_live(st) {
         chat_retire_active_msgs(mut st)
+        chat_status_finish(mut st, "Stopped", now_ns)
         st.phase = ChatPhase.Complete
         st.await_fresh_turn = true
-        st.retry_note = ""
         st.last_activity_ns = now_ns
     }
 }
@@ -448,9 +424,9 @@ pub fn ChatState.finalize_for_steer(mut st: ChatState, now_ns: u64) {
 /// Finalize the live turn after `/interrupt`: keeps existing text and retires its message IDs.
 pub fn ChatState.interrupt(mut st: ChatState, now_ns: u64) {
     let _ = oc_perm_clear(mut st.pending_perm_id, mut st.pending_perm_action, mut st.queued_perms)
-    st.retry_note = ""
     if chat_is_live(st) {
         chat_retire_active_msgs(mut st)
+        chat_status_finish(mut st, "Stopped", now_ns)
         st.phase = ChatPhase.Complete
         st.await_fresh_turn = true
         st.last_activity_ns = now_ns
@@ -464,7 +440,6 @@ pub fn ChatState.interrupt(mut st: ChatState, now_ns: u64) {
 
 priv fn chat_arm_turn_wait(mut st: ChatState, now_ns: u64) {
     let _ = oc_perm_clear(mut st.pending_perm_id, mut st.pending_perm_action, mut st.queued_perms)
-    st.retry_note = ""
     st.phase = ChatPhase.WaitingFirstToken
     st.ask_started_ns = now_ns
     st.last_activity_ns = now_ns
@@ -472,6 +447,7 @@ priv fn chat_arm_turn_wait(mut st: ChatState, now_ns: u64) {
     st.error_msg = ""
     st.gap_detected = false
     st.tools = []
+    if st.turns.len() > 0 { st.turns[st.turns.len() - 1].status = ChatStatus { born_ns: now_ns } }
     st.auto_scroll = true
     ChatMotion.arm_turn(mut st.motion)
     chat_relayout(mut st)
@@ -482,7 +458,10 @@ priv fn chat_arm_turn_wait(mut st: ChatState, now_ns: u64) {
 pub fn ChatState.begin_turn(mut st: ChatState, user_prompt: str, now_ns: u64) -> str {
     let was_live = chat_is_live(st)
     chat_retire_active_msgs(mut st)
-    if was_live { st.await_fresh_turn = true }
+    if was_live {
+        chat_status_finish(mut st, "Stopped", now_ns)
+        st.await_fresh_turn = true
+    }
     let sent: str = ContextAttachment.build_prompt(st.ctx, user_prompt)
     let label: str = if st.ctx.attached { ContextAttachment.chip_label(st.ctx) } else { "" }
     let attachments = std.mem.take(mut st.attachments)
@@ -518,13 +497,6 @@ pub fn ChatState.retry_last_turn(mut st: ChatState, now_ns: u64) -> Option<str> 
     st.await_fresh_turn = false
     chat_arm_turn_wait(mut st, now_ns)
     .Some(prompt)
-}
-
-/// The newest turn's tool calls as `1 Execute, 2 Web Search`.
-pub fn ChatState.tool_summary(st: ChatState) -> str {
-    let names: Vec<str> = []
-    for t in st.tools { names.push(t.name.clone()) }
-    chat_format_tool_summary(names)
 }
 
 /// Raw Markdown of the newest turn's answer, for paste-back and copy.

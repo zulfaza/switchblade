@@ -12,6 +12,7 @@
 #define MAX_ICONS   4096u
 // The frame owns the first slots; shaped runs use two records each.
 #define MAX_CLIPS   (UI_CLIP_CAP + 2u * (MAX_ICONS + MAX_GLYPHS / 4u))
+#define MAX_TRIS    4096u
 #define MAX_STROKES 4096u
 _Static_assert(MAX_CLIPS < 65536u, "glyph slots have 16 bits");
 #define MAX_FROSTED           16u
@@ -45,6 +46,7 @@ struct Gui2LinuxGpu {
     WGPUPipelineLayout   blur_pl;
     WGPUPipelineLayout   frost_pl;
 
+    WGPURenderPipeline   tri_pso;
     WGPURenderPipeline   stroke_pso;
     WGPURenderPipeline   quad_pso;
     WGPURenderPipeline   glyph_pso;
@@ -57,6 +59,7 @@ struct Gui2LinuxGpu {
     WGPUBuffer           quad_buf;
     WGPUBuffer           glyph_buf;
     WGPUBuffer           icon_buf;
+    WGPUBuffer           tri_buf;
     WGPUBuffer           stroke_buf;
     WGPUBuffer           clip_buf;
     WGPUBuffer           blur_buf;
@@ -100,12 +103,14 @@ struct Gui2LinuxGpu {
     bool                 panel_backing;
     bool                 light_bg;
     bool                 surface_configured;
+    Gui2LinuxSurfaceDesc xcb_surface;
 
     Gui2LinuxText       *text;
     Gui2LinuxIcon       *icon;
     QuadInst            *quad_scratch;
     GlyphInst           *glyph_scratch;
     GlyphInst           *icon_scratch;
+    TriInst             *tri_scratch;
     StrokeInst          *stroke_scratch;
     ClipRect            *clip_scratch;
 

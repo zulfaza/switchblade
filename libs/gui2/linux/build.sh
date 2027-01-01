@@ -7,6 +7,9 @@ CC="${CC:-clang-23}"
 command -v "$CC" >/dev/null 2>&1 || CC=clang
 
 mkdir -p "$OUT"
+# Headers for tests that inspect renderer internals.
+mkdir -p "$OUT/wgpu-include/webgpu"
+cp -f "$WGPU_PREFIX"/include/webgpu/*.h "$OUT/wgpu-include/webgpu/"
 XDG_XML="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml"
 wayland-scanner client-header "$XDG_XML" "$OUT/xdg-shell-client-protocol.h"
 wayland-scanner private-code  "$XDG_XML" "$OUT/xdg-shell-client-protocol.c"

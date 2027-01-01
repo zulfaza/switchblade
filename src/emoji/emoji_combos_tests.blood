@@ -473,3 +473,83 @@ test "every emoji size draws, steps and hit-tests with the same columns" {
         assert size.step(true).step(false) == size
     }
 }
+
+test "combos with skin-toned or differently qualified emoji are found by component names (#1918)" {
+    let store = EmojiComboStore {}
+    EmojiComboStore.put(mut store, "🧑🏽‍🚀🚀", "Liftoff")
+    EmojiComboStore.put(mut store, "👍🏽🔥", "Nice")
+    EmojiComboStore.put(mut store, "❤✔\u{FE0F}", "Approved")
+    let cat = emoji_catalog_with_combos(store)
+    let usage = UsageStore.new()
+
+    let astro = search_emojis(cat, "astronaut", usage, 1000, 20)
+    let astro_at = for i: u64 in 0..astro.len() { if cat[astro[i].emoji_idx].glyph == "🧑🏽‍🚀🚀" { break i } } else { 99 }
+    assert astro_at > 0 && astro_at < astro.len()
+
+    let thumbs = search_emojis(cat, "thumbs up", usage, 1000, 20)
+    let has_thumbs = for h in thumbs { if cat[h.emoji_idx].glyph == "👍🏽🔥" { break true } } else { false }
+    assert has_thumbs
+
+    let heart = search_emojis(cat, "heart", usage, 1000, 100)
+    let has_heart = for h in heart { if cat[h.emoji_idx].glyph == "❤✔\u{FE0F}" { break true } } else { false }
+    assert has_heart
+    let check = search_emojis(cat, "heavy check", usage, 1000, 20)
+    let has_check = for h in check { if cat[h.emoji_idx].glyph == "❤✔\u{FE0F}" { break true } } else { false }
+    assert has_check
+
+    // Stored and rendered combo glyphs keep their saved skin tone untouched.
+    let liftoff = cat[cat.len() - 3]
+    assert liftoff.glyph == "🧑🏽‍🚀🚀"
+    let shown_before = liftoff.shown.clone()
+    emoji_catalog_set_tones(mut cat, EmojiToneStore {}, EmojiTone.from_default(EmojiSkinTone.Dark))
+    assert cat[cat.len() - 3].shown == shown_before
+    let back = EmojiComboStore.decode_tsv(EmojiComboStore.encode_tsv(store))
+    assert back.items[0].glyphs == "🧑🏽‍🚀🚀" && back.items[1].glyphs == "👍🏽🔥"
+}
+
+priv fn ec_test_dup_base() -> Vec<EmojiEntry> {
+    [
+        emoji_make_entry(0, "🔥", "Old Fire", "fire", EmojiCategory.Nature),
+        emoji_make_entry(1, "🔥", "New Fire", "fire", EmojiCategory.Nature),
+        emoji_make_entry(2, "🚀", "Rocket", "rocket", EmojiCategory.Travel),
+        emoji_make_entry(3, "⭐", "Star", "star", EmojiCategory.Symbols),
+        emoji_make_entry(4, "❤️", "First Heart", "heart", EmojiCategory.Hearts),
+        emoji_make_entry(5, "❤️", "Second Heart", "heart", EmojiCategory.Hearts),
+        emoji_make_entry(6, "👍", "Thumbs Up", "thumbs", EmojiCategory.Gestures),
+    ]
+}
+
+test "emoji_catalog_set_combos scan path (<=16) matches map path (>16)" {
+    let small = EmojiComboStore {}
+    EmojiComboStore.put(mut small, "🔥", "Solo Fire")
+    EmojiComboStore.put(mut small, "🔥🚀", "Hot Launch")
+    EmojiComboStore.put(mut small, "🚀🛸", "Unknown Second")
+    EmojiComboStore.put(mut small, "❤👍🏽", "Base Match")
+    EmojiComboStore.put(mut small, "❤️", "Exact Heart")
+
+    let large = EmojiComboStore {}
+    for c in small.items { EmojiComboStore.put(mut large, c.glyphs, c.name) }
+    let extras = ["😀", "😄", "😁", "😅", "😂", "🤣", "😊", "😇", "🙃", "😉", "😍", "🥰", "😘", "😜", "🤨"]
+    for i: u64 in 0..extras.len() {
+        EmojiComboStore.put(mut large, "${extras[i]}⭐", "Extra $i")
+    }
+    assert small.items.len() <= EMOJI_COMBO_SCAN_MAX && large.items.len() > EMOJI_COMBO_SCAN_MAX
+
+    let cat_small = ec_test_dup_base()
+    let cat_large = ec_test_dup_base()
+    let base_n = cat_small.len()
+    emoji_catalog_set_combos(mut cat_small, small)
+    emoji_catalog_set_combos(mut cat_large, large)
+    assert cat_small.len() == base_n + small.items.len()
+    assert cat_large.len() == base_n + large.items.len()
+    for i: u64 in 0..small.items.len() {
+        let a = cat_small[base_n + i]
+        let b = cat_large[base_n + i]
+        assert a.id == b.id && a.glyph == b.glyph && a.name == b.name
+        assert a.keywords == b.keywords && a.search_mask == b.search_mask
+    }
+    assert cat_small[base_n + 1].keywords == "combo new fire rocket"
+    assert cat_small[base_n + 2].keywords == "combo rocket"
+    assert cat_small[base_n + 3].keywords == "combo first heart thumbs up"
+    assert cat_small[base_n + 4].keywords == "combo second heart"
+}

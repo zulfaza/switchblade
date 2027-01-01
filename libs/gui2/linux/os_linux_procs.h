@@ -4,6 +4,13 @@
 
 #include "os_linux_internal.h"
 
+#ifndef OS_LIN_COMM_MAX
+#define OS_LIN_COMM_MAX 15u // Linux TASK_COMM_LEN - 1
+#endif
+
+// Inspects the process-wide .desktop target cache in os_linux_procs.c (for tests/diagnostics).
+void os_lin_desktop_cache_stats(uint64_t *hits, uint64_t *misses, size_t *entries);
+
 static inline void os_lin_copy_exe_tail(const char *exe, char *dst, size_t dst_sz) {
     if (!dst || dst_sz == 0u) return;
     if (!exe || !exe[0]) { dst[0] = '\0'; return; }
@@ -15,6 +22,39 @@ static inline void os_lin_copy_exe_tail(const char *exe, char *dst, size_t dst_s
 static inline bool os_lin_str_ends_with(const char *s, const char *suffix) {
     size_t sl = strlen(s), xl = strlen(suffix);
     return sl >= xl && memcmp(s + sl - xl, suffix, xl) == 0;
+}
+
+static inline int os_lin_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Decode systemd unit-name \xHH escapes (e.g. \x2d for '-' in Flatpak scope IDs).
+// Returns decoded length excluding NUL, or 0 on overflow, NUL byte, or malformed escape.
+static inline size_t os_lin_unescape_systemd_id(const char *src, size_t len, char *dst, size_t dst_sz) {
+    if (!src || !dst || dst_sz == 0u) return 0u;
+    size_t o = 0u;
+    for (size_t i = 0u; i < len; ) {
+        char ch = src[i];
+        if (ch == '\\') {
+            if (i + 3u >= len || src[i + 1u] != 'x') return 0u;
+            int hi = os_lin_hex_digit(src[i + 2u]);
+            int lo = os_lin_hex_digit(src[i + 3u]);
+            if (hi < 0 || lo < 0) return 0u;
+            unsigned char b = (unsigned char)((hi << 4) | lo);
+            if (b == 0u) return 0u;
+            ch = (char)b;
+            i += 4u;
+        } else {
+            i++;
+        }
+        if (o + 1u >= dst_sz) return 0u;
+        dst[o++] = ch;
+    }
+    dst[o] = '\0';
+    return o;
 }
 
 static inline bool os_lin_is_chromium_bin_name(const char *name) {
@@ -127,28 +167,89 @@ static inline bool os_lin_exe_is_libreoffice_soffice(const char *exe_path) {
     return isdigit(next) || next == '.' || next == '-';
 }
 
+typedef enum {
+    OS_LIN_ALIAS_NONE = 0,
+    OS_LIN_ALIAS_CHROME_STABLE,
+    OS_LIN_ALIAS_CHROME_BETA,
+    OS_LIN_ALIAS_CHROME_UNSTABLE,
+    OS_LIN_ALIAS_CHROME_CANARY,
+    OS_LIN_ALIAS_LIBREOFFICE,
+    OS_LIN_ALIAS_COUNT,
+} OsLinLauncherAlias;
+
+// Classifies a launcher-script basename once per target so callers do not repeat
+// the ~14 string comparisons for every (app, proc) pair.
+static inline OsLinLauncherAlias os_lin_classify_launcher_alias(const char *bin) {
+    if (!bin || !bin[0]) return OS_LIN_ALIAS_NONE;
+    if (bin[0] == 'g') {
+        if (strcmp(bin, "google-chrome") == 0 || strcmp(bin, "google-chrome-stable") == 0) {
+            return OS_LIN_ALIAS_CHROME_STABLE;
+        }
+        if (strcmp(bin, "google-chrome-beta") == 0) return OS_LIN_ALIAS_CHROME_BETA;
+        if (strcmp(bin, "google-chrome-unstable") == 0) return OS_LIN_ALIAS_CHROME_UNSTABLE;
+        if (strcmp(bin, "google-chrome-canary") == 0) return OS_LIN_ALIAS_CHROME_CANARY;
+        return OS_LIN_ALIAS_NONE;
+    }
+    if ((bin[0] == 'l' || bin[0] == 's') && os_lin_is_libreoffice_launcher(bin)) {
+        return OS_LIN_ALIAS_LIBREOFFICE;
+    }
+    return OS_LIN_ALIAS_NONE;
+}
+
 // Matches desktop launcher scripts whose long-lived binary has a different basename.
 // Uses /proc/<pid>/exe path suffixes (never bare "chrome") so Google Chrome does not
 // match other Chromium-based browsers or other Chrome release channels.
-static inline bool os_lin_proc_matches_launcher_alias(const OsLinProcName *proc, const char *bin) {
-    if (!proc || !bin || !bin[0] || proc->flatpak_id[0] || proc->snap_pkg[0]) return false;
-    static const struct { const char *bin; const char *exe_suffix; } k_chrome[] = {
-        { "google-chrome",          "/google/chrome/chrome" },
-        { "google-chrome-stable",   "/google/chrome/chrome" },
-        { "google-chrome-beta",     "/google/chrome-beta/chrome" },
-        { "google-chrome-unstable", "/google/chrome-unstable/chrome" },
-        { "google-chrome-canary",   "/google/chrome-canary/chrome" },
-    };
-    for (size_t i = 0; i < sizeof(k_chrome) / sizeof(k_chrome[0]); i++) {
-        if (strcmp(bin, k_chrome[i].bin) == 0) {
-            return proc->exe_path[0] && os_lin_str_ends_with(proc->exe_path, k_chrome[i].exe_suffix);
-        }
-    }
-    if (os_lin_is_libreoffice_launcher(bin)) {
-        if (proc->exe_path[0]) return os_lin_exe_is_libreoffice_soffice(proc->exe_path);
-        return strcmp(proc->comm, "soffice.bin") == 0;
+static inline bool os_lin_proc_matches_alias_kind(const OsLinProcName *proc, OsLinLauncherAlias alias) {
+    if (alias == OS_LIN_ALIAS_NONE || !proc || proc->flatpak_id[0] || proc->snap_pkg[0]) return false;
+    switch (alias) {
+        case OS_LIN_ALIAS_CHROME_STABLE:
+            return proc->exe_path[0] && os_lin_str_ends_with(proc->exe_path, "/google/chrome/chrome");
+        case OS_LIN_ALIAS_CHROME_BETA:
+            return proc->exe_path[0] && os_lin_str_ends_with(proc->exe_path, "/google/chrome-beta/chrome");
+        case OS_LIN_ALIAS_CHROME_UNSTABLE:
+            return proc->exe_path[0] && os_lin_str_ends_with(proc->exe_path, "/google/chrome-unstable/chrome");
+        case OS_LIN_ALIAS_CHROME_CANARY:
+            return proc->exe_path[0] && os_lin_str_ends_with(proc->exe_path, "/google/chrome-canary/chrome");
+        case OS_LIN_ALIAS_LIBREOFFICE:
+            if (proc->exe_path[0]) return os_lin_exe_is_libreoffice_soffice(proc->exe_path);
+            return strcmp(proc->comm, "soffice.bin") == 0;
+        case OS_LIN_ALIAS_NONE:
+        case OS_LIN_ALIAS_COUNT:
+            break;
     }
     return false;
+}
+
+static inline bool os_lin_proc_matches_launcher_alias(const OsLinProcName *proc, const char *bin) {
+    if (!proc || !bin || !bin[0] || proc->flatpak_id[0] || proc->snap_pkg[0]) return false;
+    return os_lin_proc_matches_alias_kind(proc, os_lin_classify_launcher_alias(bin));
+}
+
+static inline void os_lin_str_tolower(const char *src, char *dst, size_t dst_sz) {
+    if (!dst || dst_sz == 0u) return;
+    size_t i = 0u;
+    while (i + 1u < dst_sz && src[i]) {
+        dst[i] = (char)tolower((unsigned char)src[i]);
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static inline bool os_lin_str_eq_lower(const char *s, const char *lower) {
+    for (size_t i = 0u; ; i++) {
+        unsigned char a = (unsigned char)tolower((unsigned char)s[i]);
+        unsigned char b = (unsigned char)lower[i];
+        if (a != b) return false;
+        if (a == '\0') return true;
+    }
+}
+
+// Linux truncates /proc/<pid>/comm at 15 bytes (TASK_COMM_LEN - 1). Trust comm directly only
+// when strictly shorter; otherwise require the full basename confirmed from /proc/<pid>/cmdline.
+static inline const char *os_lin_proc_comm_cand(const OsLinProcName *p) {
+    if (!p->comm[0]) return NULL;
+    const char *cand = strlen(p->comm) < OS_LIN_COMM_MAX ? p->comm : p->cmd_base;
+    return cand[0] ? cand : NULL;
 }
 
 #ifndef OS_LIN_RESTART_WAIT_MS

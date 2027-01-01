@@ -733,3 +733,35 @@ test "fallback fiat reply only dates currencies it sent and retries well before 
     let legacy = rates_decode_cache_tsv("SWITCHBLADE_RATES_V1\nFIAT_META\t$day\t1000\t0\nF\tEUR\t1.1\n")
     assert rconv("100 usd to eur", legacy.table).note == "Reference rate"
 }
+
+test "crypto conversion notes reflect the oldest leg or Reference rate (#1712)" {
+    let d29 = days_from_civil(2026, 12, 29) * DT_DAY_S + 3_600
+    let d30 = days_from_civil(2026, 12, 30) * DT_DAY_S + 3_600
+    let d31 = days_from_civil(2026, 12, 31) * DT_DAY_S + 3_600
+
+    let rs = RatesState {}
+    assert rates_apply_wire_record(mut rs, "FIAT\t2026-12-29\tEUR=0.80\n", d29)
+    assert rates_apply_wire_record(mut rs, "CRYPTO\tBTC=100000\tETH=4000\n", d30)
+    assert rates_apply_wire_record(mut rs, "CRYPTO\tETH=4200\n", d31)
+
+    // Unfetched fiat leg stays labeled as a built-in reference rate in either direction.
+    assert rconv("1 btc to ngn", rs.table).note == "Reference rate"
+    assert rconv("1000 ngn to eth", rs.table).note == "Reference rate"
+
+    // Older fiat leg caps a newer coin quote.
+    assert rconv("1 eth to eur", rs.table).note == "Rate · 2026-12-29"
+
+    // Omitted coin keeps its own earlier quote day; coin-to-coin uses the older coin.
+    assert rconv("1 btc to usd", rs.table).note == "Rate · 2026-12-30"
+    assert rconv("500 usd to btc", rs.table).note == "Rate · 2026-12-30"
+    assert rconv("1 btc to eth", rs.table).note == "Rate · 2026-12-30"
+    assert rconv("1 eth to usd", rs.table).note == "Rate · 2026-12-31"
+
+    // Once both legs are refreshed on the same day, that day is shown.
+    assert rates_apply_wire_record(mut rs, "FIAT\t2026-12-31\tEUR=0.80\n", d31)
+    assert rconv("1 eth to eur", rs.table).note == "Rate · 2026-12-31"
+
+    // A legacy cached coin row without a per-coin timestamp does not claim the batch date.
+    let legacy = rates_decode_cache_tsv("SWITCHBLADE_RATES_V1\nCRYPTO_META\t$d31\nC\tBTC\t95000\n")
+    assert rconv("1 btc to usd", legacy.table).note == "Reference rate"
+}

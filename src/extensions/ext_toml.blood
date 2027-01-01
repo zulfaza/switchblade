@@ -13,6 +13,8 @@ priv enum TomlVal {
     Str { v: str },
     Bool { v: bool },
     Int { v: u64 },
+    /// Valid TOML 1.0 scalar not consumed by any current manifest key (negative int, float, date/time).
+    Other,
     Array { items: Vec<TomlVal> },
     Table { entries: Vec<TomlEntry> },
     Invalid,
@@ -455,22 +457,177 @@ priv fn toml_parse_value_depth(mut c: TomlCursor, depth: u32, mut diags: Vec<Ext
             c.pos = c.pos + 1
         }
         let raw = c.src[start..c.pos].clone()
-        if raw == "true" {
-            TomlVal.Bool { v: true }
-        } else if raw == "false" {
-            TomlVal.Bool { v: false }
-        } else {
-            let clean = std.text.replace(raw, "_", "")
-            let parsed: Option<u64> = try std.num.parse_u64(clean)
-            match parsed {
-                .Some(n) => TomlVal.Int { v: n }
-                .None => {
-                    ext_push_err(mut diags, c.line, "ext.manifest.syntax", "invalid TOML value '$raw'")
-                    TomlVal.Invalid
-                }
+        if toml_is_date(raw) && c.pos + 1 < c.src.len()
+            && c.src.byte(c.pos) == ' ' && std.text.is_ascii_digit(c.src.byte(c.pos + 1)) {
+            let t_start = c.pos + 1
+            c.pos = t_start
+            while c.pos < c.src.len() && !toml_is_bare_delim(c.src.byte(c.pos)) {
+                c.pos = c.pos + 1
+            }
+            let t_raw = c.src[t_start..c.pos]
+            if toml_is_time_and_offset(t_raw, true) {
+                return TomlVal.Other
+            }
+            ext_push_err(mut diags, c.line, "ext.manifest.syntax", "invalid TOML value '$raw $t_raw'")
+            return TomlVal.Invalid
+        }
+        match toml_parse_bare(raw) {
+            .Some(v) => v
+            .None => {
+                ext_push_err(mut diags, c.line, "ext.manifest.syntax", "invalid TOML value '$raw'")
+                TomlVal.Invalid
             }
         }
     }
+}
+
+priv fn toml_is_bare_delim(ch: u8) -> bool {
+    ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '#'
+        || ch == ',' || ch == '}' || ch == ']'
+}
+
+priv fn toml_is_radix_digit(b: u8, radix: u32) -> bool {
+    if radix == 2 { b == '0' || b == '1' }
+    else if radix == 8 { b >= '0' && b <= '7' }
+    else if radix == 16 { std.text.is_ascii_hexdigit(b) }
+    else { std.text.is_ascii_digit(b) }
+}
+
+/// Non-empty digit run in `radix` where each `_` sits strictly between two digits.
+priv fn toml_digits_ok(s: str, radix: u32) -> bool {
+    if s.len() == 0 { return false }
+    let prev_us = true
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b == '_' {
+            if prev_us { return false }
+            prev_us = true
+        } else if toml_is_radix_digit(b, radix) {
+            prev_us = false
+        } else {
+            return false
+        }
+    }
+    !prev_us
+}
+
+priv fn toml_dec_int_ok(s: str) -> bool {
+    if s == "0" { return true }
+    s.len() > 0 && s.byte(0) >= '1' && s.byte(0) <= '9' && toml_digits_ok(s, 10)
+}
+
+priv fn toml_strip_sign(s: str) -> str {
+    if s.len() > 0 && (s.byte(0) == '+' || s.byte(0) == '-') { s[1..s.len()].clone() } else { s.clone() }
+}
+
+priv fn toml_is_float(s: str) -> bool {
+    let body = toml_strip_sign(s)
+    if body == "inf" || body == "nan" { return true }
+    let exp_at: Option<u64> = for i: u64 in 0..body.len() {
+        let b = body.byte(i)
+        if b == 'e' || b == 'E' { break .Some(i) }
+    } else { .None }
+    let has_exp = exp_at is .Some
+    let mant = match exp_at {
+        .Some(ei) => {
+            let exp_body = toml_strip_sign(body[(ei + 1)..body.len()].clone())
+            if !toml_digits_ok(exp_body, 10) { return false }
+            body[0..ei].clone()
+        }
+        .None => body,
+    }
+    let dot_at: Option<u64> = for i: u64 in 0..mant.len() {
+        if mant.byte(i) == '.' { break .Some(i) }
+    } else { .None }
+    match dot_at {
+        .Some(di) => toml_dec_int_ok(mant[0..di]) && toml_digits_ok(mant[(di + 1)..mant.len()], 10)
+        .None => has_exp && toml_dec_int_ok(mant)
+    }
+}
+
+priv fn toml_parse_fixed_u64(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    for i: u64 in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    parsed
+}
+
+priv fn toml_is_date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    let y = toml_parse_fixed_u64(s[0..4]) ?? return false
+    let m = toml_parse_fixed_u64(s[5..7]) ?? return false
+    let d = toml_parse_fixed_u64(s[8..10]) ?? return false
+    if m < 1 || m > 12 || d < 1 { return false }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    let max_d: u64 = if m == 2 { if leap { 29 } else { 28 } }
+        else if m == 4 || m == 6 || m == 9 || m == 11 { 30 }
+        else { 31 }
+    d <= max_d
+}
+
+priv fn toml_is_time_and_offset(s: str, allow_offset: bool) -> bool {
+    if s.len() < 8 || s.byte(2) != ':' || s.byte(5) != ':' { return false }
+    let hh = toml_parse_fixed_u64(s[0..2]) ?? return false
+    let mm = toml_parse_fixed_u64(s[3..5]) ?? return false
+    let ss = toml_parse_fixed_u64(s[6..8]) ?? return false
+    if hh > 23 || mm > 59 || ss > 60 { return false }
+    let pos: u64 = 8
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1
+        let f_start = pos
+        while pos < s.len() && std.text.is_ascii_digit(s.byte(pos)) { pos += 1 }
+        if pos == f_start { return false }
+    }
+    if pos == s.len() { return true }
+    if !allow_offset { return false }
+    let tz = s.byte(pos)
+    if tz == 'Z' || tz == 'z' { return pos + 1 == s.len() }
+    if (tz == '+' || tz == '-') && pos + 6 == s.len() && s.byte(pos + 3) == ':' {
+        let oh = toml_parse_fixed_u64(s[(pos + 1)..(pos + 3)]) ?? return false
+        let om = toml_parse_fixed_u64(s[(pos + 4)..(pos + 6)]) ?? return false
+        return oh <= 23 && om <= 59
+    }
+    false
+}
+
+/// Parse one unquoted TOML 1.0 scalar token (boolean, integer, float, or RFC 3339 date/time).
+priv fn toml_parse_bare(raw: str) -> Option<TomlVal> {
+    if raw == "true" { return .Some(TomlVal.Bool { v: true }) }
+    if raw == "false" { return .Some(TomlVal.Bool { v: false }) }
+    if raw.len() > 2 && raw.byte(0) == '0' {
+        let p = raw.byte(1)
+        let radix: u32 = if p == 'x' { 16 } else if p == 'o' { 8 } else if p == 'b' { 2 } else { 0 }
+        if radix > 0 {
+            let rest = raw[2..raw.len()].clone()
+            if !toml_digits_ok(rest, radix) { return .None }
+            let clean = std.text.replace(rest, "_", "")
+            let n: Option<u64> = try std.num.parse_u64_radix(clean, radix.to_u8())
+            let v = n ?? return .None
+            return .Some(TomlVal.Int { v })
+        }
+    }
+    if raw.len() > 1 && raw.byte(0) == '-' && toml_dec_int_ok(raw[1..raw.len()]) {
+        let clean = std.text.replace(raw, "_", "")
+        let parsed: Option<i64> = try std.num.parse_i64(clean)
+        return if parsed is .Some { .Some(TomlVal.Other) } else { .None }
+    }
+    let pos_body = if raw.len() > 1 && raw.byte(0) == '+' { raw[1..raw.len()].clone() } else { raw.clone() }
+    if toml_dec_int_ok(pos_body) {
+        let clean = std.text.replace(pos_body, "_", "")
+        let parsed: Option<u64> = try std.num.parse_u64(clean)
+        let n = parsed ?? return .None
+        return .Some(TomlVal.Int { v: n })
+    }
+    if toml_is_float(raw) || toml_is_date(raw) || toml_is_time_and_offset(raw, false) {
+        return .Some(TomlVal.Other)
+    }
+    if raw.len() > 11 && (raw.byte(10) == 'T' || raw.byte(10) == 't')
+        && toml_is_date(raw[0..10]) && toml_is_time_and_offset(raw[11..raw.len()], true) {
+        return .Some(TomlVal.Other)
+    }
+    .None
 }
 
 priv fn toml_parse_value(mut c: TomlCursor, mut diags: Vec<ExtDiagnostic>) -> TomlVal {

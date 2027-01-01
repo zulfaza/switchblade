@@ -48,13 +48,22 @@ void     os_lin_write_all_fd(int fd, const void *buf, size_t len);
 int      os_lin_move_fd_above_stdio_cloexec(int fd);
 bool     os_lin_has_terminal(void);
 bool     os_lin_spawn_detached_exec(const char *exact_path, char *const argv[], const char *work_dir, bool in_terminal, size_t argc);
+bool     os_lin_spawn_detached_exec_scoped(const char *exact_path, char *const argv[], const char *work_dir, bool in_terminal, size_t argc, const char *scope_hint);
 bool     os_lin_spawn_detached_exec_env(const char *exact_path, char *const argv[], const char *work_dir, bool in_terminal, size_t argc, bool scrub_env, const char *env_arg, const char *env_sel);
 size_t   os_lin_sysmon_stat_from(const char *path, char *buf, size_t cap);
 size_t   os_lin_sysmon_battery_from(const char *root, char *buf, size_t cap);
 size_t   os_lin_sysmon_net_from(const char *proc_net_dev, const char *sys_net_root, char *buf, size_t cap);
 uint32_t os_lin_proc_cpu_x10_from(const char *proc_root, uint64_t pid, uint64_t now_ns);
 uint32_t os_lin_proc_cpu_x10(uint64_t pid, uint64_t now_ns);
+typedef struct {
+    char     app_id[128];
+    char     app_name[128];
+    uint64_t pid;       // > 0 when reported (X11 _NET_WM_PID, Hyprland, sway)
+    uint64_t window_id; // != 0 when reported (X11 Window, Hyprland address, sway node id)
+} OsLinActiveTarget;
+
 bool     os_lin_active_app(char *id_out, size_t id_sz, char *name_out, size_t name_sz);
+bool     os_lin_active_target(OsLinActiveTarget *out);
 
 static inline bool os_lin_desktop_has_cosmic(const char *list) {
     if (!list || !list[0]) return false;

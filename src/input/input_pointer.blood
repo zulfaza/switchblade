@@ -3,6 +3,10 @@
 namespace switchblade
 
 priv fn primary_action_for_row(row: DisplayRow, cmd_mod: bool) -> RowActionKind {
+    primary_action_for_row_for(row, cmd_mod, ClipEnterAction.Paste)
+}
+
+priv fn primary_action_for_row_for(row: DisplayRow, cmd_mod: bool, clip_enter: ClipEnterAction) -> RowActionKind {
     match row.kind {
         DisplayRowKind.App => app_primary_action(row, cmd_mod)
         DisplayRowKind.Entry => if cmd_mod { RowActionKind.RevealInFinder } else { RowActionKind.Open }
@@ -19,7 +23,7 @@ priv fn primary_action_for_row(row: DisplayRow, cmd_mod: bool) -> RowActionKind 
         DisplayRowKind.Script => if cmd_mod { RowActionKind.RevealInFinder } else { RowActionKind.RunScript }
         DisplayRowKind.Extension => if row.ext_takes_arg && !row.ext_arg_optional { RowActionKind.StageExtArg } else { RowActionKind.RunExtension }
         DisplayRowKind.PluginInline => RowActionKind.Open
-        DisplayRowKind.Clipboard => RowActionKind.PasteClip
+        DisplayRowKind.Clipboard => if clip_enter is ClipEnterAction.Copy { RowActionKind.CopyResult } else { RowActionKind.PasteClip }
         DisplayRowKind.Transform => if row_transform_pastes(row) {
             if cmd_mod { RowActionKind.CopyResult } else { RowActionKind.PasteClip }
         } else {
@@ -65,6 +69,7 @@ priv fn footer_hint_key(mode: ViewMode, label: str) -> (u32, u32) {
             _ => (KEY_RETURN, 0)
         }
         ViewMode.Clipboard => match label {
+            "Cancel" => (KEY_ESCAPE, 0)
             "Paste Next" => (KEY_RETURN, MOD_SHIFT)
             "Stack" => (KEY_RETURN, MOD_ALT)
             "Quick Look" | "Preview" => ('y', MOD_CMD)
@@ -110,6 +115,8 @@ priv fn footer_hint_key(mode: ViewMode, label: str) -> (u32, u32) {
             "Open Settings" => (',', MOD_CMD)
             "Stop" | "Dismiss" => (KEY_ESCAPE, 0)
             "Copy" => ('c', MOD_CMD | MOD_SHIFT)
+            "Copy Selection" => ('c', MOD_CMD)
+            "Quote" => ('r', MOD_CMD | MOD_SHIFT)
             "Continue in Chat" => (KEY_TAB, 0)
             _ => (KEY_RETURN, 0)
         }
@@ -137,6 +144,7 @@ priv fn footer_hint_key(mode: ViewMode, label: str) -> (u32, u32) {
             "Remove Last" | "Delete Alias" => (KEY_BACKSPACE, 0)
             "Undo" => ('z', MOD_CMD)
             "Retry" | "Reset" => ('r', MOD_CMD)
+            "Restore All" => ('r', MOD_CMD | MOD_SHIFT)
             "Clear" | "Delete Hotkey" => (KEY_BACKSPACE, MOD_CMD)
             "Alias" => ('e', MOD_CMD)
             _ => (KEY_RETURN, 0)
@@ -150,8 +158,54 @@ priv fn footer_hint_key(mode: ViewMode, label: str) -> (u32, u32) {
     }
 }
 
+/// True when a clicked footer hint in `Plugin` or `Root` is the primary `↵` action,
+/// even if a plugin named its action after a built-in label such as Cancel, Back, or Complete.
+priv fn footer_hint_is_return(st: LauncherState, vs: LauncherViewState, label: str, hint_key: str) -> bool {
+    if !(st.mode is ViewMode.Plugin) && !(st.mode is ViewMode.Root && !st.overlay.dev_inspect.open) {
+        return false
+    }
+    if hint_key.len() > 0 {
+        return hint_key == "↵"
+    }
+    let seen = false
+    for h in vs.footer_hits {
+        if h.label == label {
+            seen = true
+            if h.key == "↵" { return true }
+        }
+    }
+    if seen { return false }
+    if st.mode is ViewMode.Plugin {
+        let ps = st.live.plugin
+        if ps.pending_confirm is .Some || ps.last_trap is .Some || ps.error_msg.len() > 0 {
+            return false
+        }
+        if ps.view is .Form(fv) {
+            let submit = if fv.submit_label.len() > 0 { fv.submit_label.clone() } else { "Submit" }
+            return label == submit
+        }
+        if plugin_primary_action(ps, st.selected) is .Some((_, _, act_title)) {
+            return label == act_title
+        }
+        return false
+    }
+    if st.live.strip_sel is .None && st.selected < st.rows.len() && st.rows[st.selected].kind is DisplayRowKind.PluginInline {
+        return label == row_primary_label(st.rows[st.selected])
+    }
+    false
+}
+
 /// Dispatch a click on a rendered footer hint by label; returns true when handled.
 priv fn app_handle_footer_hint_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    app_handle_footer_hint_click_key(mut st, mut vs, host, label, "", now_ns)
+}
+
+/// Dispatch a click on a rendered footer hint using its label and first keycap glyph (when known).
+priv fn app_handle_footer_hint_click_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, label: str, hint_key: str, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if footer_hint_is_return(st, vs, label, hint_key) {
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now_ns)
+        return true
+    }
     if st.mode is ViewMode.Storage {
         if label == "Mark" || label == "Unmark" {
             app_handle_key(mut st, mut vs, host, 'd', MOD_CMD, now_ns)
@@ -281,9 +335,11 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
     vs.file_drag = .None
     vs.sb_drag = .None
     vs.text_drag = .None
+    vs.chat_drag = .None
     if is_context_click(st.platform, mods) {
         app_handle_context_click(mut st, mut vs, host, px, py, now_ns)
         vs.text_click = .None
+        vs.chat_click = .None
         return ()
     }
     if !(st.overlay.card is PanelCard.None) {
@@ -347,8 +403,8 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
         ()
     } else if !(st.mode is ViewMode.Camera) && in_panel_drag_band(px, py) && !drag_band_hit_control(st, vs, px, py) && host_start_drag(host) {
         ()
-    } else if hit_test_footer_hint(vs, px, py) is .Some(hint_lbl) {
-        let _ = app_handle_footer_hint_click(mut st, mut vs, host, hint_lbl, now_ns)
+    } else if hit_test_footer_hit(vs, px, py) is .Some((hint_lbl, hint_key)) {
+        let _ = app_handle_footer_hint_click_key(mut st, mut vs, host, hint_lbl, hint_key, now_ns)
     } else if app_scrollbar_drag_down(mut st, mut vs, px, py, now_ns) {
         ()
     } else {
@@ -412,6 +468,7 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
                 } else if hit_test_clip_stack_pill(px, py, st.clipboard.paste_stack.len()) {
                     app_open_paste_deck(mut st, mut vs, host, false, now_ns)
                 } else if hit_test_clip_filter(px, py) is .Some(nf) {
+                    let _ = app_clear_system_confirm(mut st)
                     if (nf != st.input.clip_filter) {
                         st.input.clip_filter = nf
                         app_refresh_results(mut st, mut vs, host)
@@ -422,7 +479,7 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
                     app_exec_clip_action(mut st, host, RowActionKind.QuickLook, now_ns)
                 } else if hit_test_clip_row(px, py, st.scroll_y, st.input.clip_indices.len()) is .Some(row_i) {
                     st.selected = row_i
-                    app_exec_clip_action(mut st, host, clip_enter_kind(st.overrides.clip_enter_action, st.clipboard.items[st.input.clip_indices[row_i]].kind), now_ns)
+                    app_activate_selected_clip(mut st, host, now_ns)
                 }
             }
             ViewMode.Processes => {
@@ -516,6 +573,8 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
                     }
                 } else if hit_test_footer_actions(px, py) {
                     app_open_actions(mut st, host)
+                } else {
+                    app_chat_sel_down(mut st, mut vs, px, py, mods, now_ns)
                 }
             }
             ViewMode.Audio => {
@@ -567,72 +626,15 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
         }
     }
     if vs.text_drag is .None { vs.text_click = .None }
-}
-
-/// Sync the active glass to the native window with `theme.toml` overrides applied, without mutating saved state.
-priv fn app_sync_glass(mut st: LauncherState, host: HostHandle) needs { Panel } {
-    st.panel.glass_backdrop_applied = host_sync_glass(host, st.panel.custom_theme.apply_glass(st.panel.glass), st.panel.glass_slots)
-}
-
-priv fn app_apply_glass_preset(mut st: LauncherState, host: HostHandle, g: GlassConfig) needs { AppServices } {
-    st.panel.glass = g
-    let _ = save_glass_config(st.home, st.panel.glass_slots, st.panel.glass)
-    app_sync_glass(mut st, host)
-    app_clear_toast(mut st)
-    st.dirty = true
-}
-
-/// Bring the glass in line with the appearance after the setting or the system changed: a built-in
-/// preset takes its form in the new theme, and a Custom glass stays as it was saved. Nothing is
-/// written: `glass.tsv` names the preset, and a launch resolves it against the appearance again.
-priv fn app_sync_appearance(mut st: LauncherState, host: HostHandle) needs { Panel } {
-    let theme = st.overrides.appearance.theme(st.panel.system_dark)
-    if st.panel.glass_slots.theme == theme { return () }
-    st.panel.glass_slots.theme = theme
-    st.panel.glass = glass_refresh_builtin(st.panel.glass, theme)
-    app_sync_glass(mut st, host)
-    st.dirty = true
-}
-
-priv fn app_persist_glass_slot(mut st: LauncherState, host: HostHandle, slot_num: u64, now_ns: u64) needs { AppServices } {
-    let slot_ok = save_glass_slot(st.home, st.panel.glass_slots, slot_num, st.panel.glass)
-    let cfg_ok = save_glass_config(st.home, st.panel.glass_slots, st.panel.glass)
-    app_sync_glass(mut st, host)
-    if slot_ok && cfg_ok { app_set_toast(mut st, "Saved to Custom $slot_num", now_ns) } else { app_refuse(mut st, "Couldn't save Custom $slot_num", now_ns) }
+    if vs.chat_drag is .None { vs.chat_click = .None }
 }
 
 priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ev: ui.HostEvent, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    match host_menu_event(ev) {
-        HostMenuEvent.GlassChanged => {
-            st.panel.glass = host_read_glass(host, st.panel.glass)
-            app_clear_toast(mut st)
-            st.dirty = true
-        }
-        HostMenuEvent.GlassSave => {
-            let cur = host_read_glass(host, st.panel.glass)
-            let (slot_num, tagged) = GlassSlots.save_current(mut st.panel.glass_slots, cur)
-            st.panel.glass = tagged
-            app_persist_glass_slot(mut st, host, slot_num, now_ns)
-        }
-        HostMenuEvent.GlassCopy => {
-            st.panel.glass = host_read_glass(host, st.panel.glass)
-            let summary = GlassConfig.copy_summary(st.panel.glass)
-            app_copy_to_clipboard(mut st, host, summary, "Copied glass values", now_ns)
-        }
-        HostMenuEvent.GlassPreset => {
-            let pid = ev.b.to_u64()
-            match GlassSlots.select(st.panel.glass_slots, pid) {
-                .Some(g) => app_apply_glass_preset(mut st, host, g)
-                .None => {
-                    let slot_num = glass_custom_slot_num(glass_preset_from_id(pid))
-                    if slot_num >= 1 {
-                        let cur = host_read_glass(host, st.panel.glass)
-                        st.panel.glass = GlassSlots.put_slot(mut st.panel.glass_slots, slot_num, cur)
-                        app_persist_glass_slot(mut st, host, slot_num, now_ns)
-                    }
-                }
-            }
-        }
+    let menu = host_menu_event(ev)
+    match menu {
+        HostMenuEvent.GlassChanged | HostMenuEvent.GlassSave | HostMenuEvent.GlassCopy
+        | HostMenuEvent.GlassPreset | HostMenuEvent.GlassNew | HostMenuEvent.GlassRename
+        | HostMenuEvent.GlassDelete => app_handle_glass_menu(mut st, host, menu, ev.b, now_ns)
         HostMenuEvent.KnobsClosed => {
             st.panel.knobs_open = false
             st.dirty = true
@@ -657,7 +659,10 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
             app_clear_root_back(mut st)
         }
         HostMenuEvent.ToggleMenuBar => app_toggle_menu_bar_icon(mut st, host, now_ns)
-        HostMenuEvent.StatusJoinMeeting => app_join_next_meeting(mut st, mut vs, host, now_ns)
+        HostMenuEvent.StatusJoinMeeting => app_status_join_meeting(mut st, mut vs, host, now_ns)
+        HostMenuEvent.StatusKeepAwakeOff => app_on_keep_awake_off(mut st, host, now_ns)
+        HostMenuEvent.StatusOpenSchedule => app_status_open_schedule(mut st, mut vs, host, now_ns)
+        HostMenuEvent.StatusDismissMeeting => app_dismiss_menu_bar_meeting(mut st, host, now_epoch_s())
         HostMenuEvent.ColorPicked => {
             let packed = ev.b.to_u32()
             let r = ((packed >> 16) & 255).to_u8()
@@ -705,6 +710,7 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
         HostMenuEvent.UpdateReady => app_update_drain(mut st, mut vs, host, now_ns)
         HostMenuEvent.ControlReq => app_handle_control_requests(mut st, mut vs, host, now_ns)
         HostMenuEvent.DictReady => app_dict_on_ready(mut st, mut vs, host)
+        HostMenuEvent.TranslateReady => app_tr_on_apple_ready(mut st, host)
         HostMenuEvent.HttpReady => app_http_on_ready(mut st, mut vs, host, now_ns)
         HostMenuEvent.CalendarReadDone => app_plugin_on_calendar(mut st, host, ev.b, now_ns)
         HostMenuEvent.MenuItemPressed => app_menu_item_pressed(mut st, ev.b, now_ns)
@@ -750,6 +756,10 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
                 let next = NowPlayingState.parse_tsv(raw, now_s)
                 if next.fetched_s > 0 { st.live.np = next }
                 if st.mode is ViewMode.Root || st.mode is ViewMode.Widgets { app_sync_live_widgets(mut st, now_s) }
+                st.dirty = true
+            }
+            if st.platform.is_macos() && st.is_live() && (st.mode is ViewMode.Settings || st.mode is ViewMode.Widgets) {
+                app_refresh_permissions(mut st, host, now_ns)
                 st.dirty = true
             }
         }

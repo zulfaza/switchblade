@@ -1,25 +1,86 @@
 /// The built-in emoji catalog: every glyph with its name, search keywords and category.
 namespace switchblade
 
-priv fn emoji_make_entry(raw_id: u32, glyph: str, name: str, keywords: str, category: EmojiCategory) -> EmojiEntry {
-    let name_lower: str = emoji_fold(std.text.lower(name))
-    let kw_lower: str = emoji_fold(std.text.lower(keywords))
+@inline
+priv fn emoji_is_lower_ascii(s: str) -> bool {
+    let b: [u8] = s
+    for i: u64 in 0..b.len {
+        let c = b[i]
+        if c >= 0x80 || (c >= 'A' && c <= 'Z') { break false }
+    } else {
+        true
+    }
+}
+
+/// Lowercase `s`, avoiding `std.text.lower`'s buffer allocation when `s` is already pure
+/// lowercase ASCII (static-literal and SSO inputs then clone with zero heap allocations).
+priv fn emoji_lower_owned(s: str) -> str {
+    if emoji_is_lower_ascii(s) { s.clone() } else { std.text.lower(s) }
+}
+
+/// Fold accents and final forms, which lowercase ASCII never has.
+priv fn emoji_fold_owned(move s: str) -> str {
+    if emoji_is_lower_ascii(s) { s } else { emoji_fold(s) }
+}
+
+priv fn emoji_compact(s: str) -> str {
+    let src: [u8] = s
+    let n = src.len
+    let first = std.bytes.find_byte3(src, 0, n, ' ', '-', '_')
+    if first == n { return s.clone() }
+    let out_len = first
+    for i: u64 in (first + 1)..n {
+        let b = src[i]
+        if b != ' ' && b != '-' && b != '_' { out_len = out_len + 1 }
+    }
+    if out_len <= 23 {
+        let tmp: [u8; 24] = [0; 24]
+        let w: u64 = 0
+        for i: u64 in 0..n {
+            let b = src[i]
+            if b != ' ' && b != '-' && b != '_' { tmp[w] = b; w = w + 1 }
+        }
+        return std.bytes.to_str(tmp[0..w]) ?? ""
+    }
+    let buf = std.text.Builder.with_capacity(out_len)
+    let run: u64 = 0
+    let sep = first
+    while sep < n {
+        if sep > run { buf.push_str_range(s, run, sep - run) }
+        run = sep + 1
+        sep = std.bytes.find_byte3(src, run, n, ' ', '-', '_')
+    }
+    if n > run { buf.push_str_range(s, run, n - run) }
+    buf.finish()
+}
+
+priv fn emoji_make_entry_owned_kw(
+    raw_id: u32,
+    move glyph: str,
+    move name: str,
+    move kw_lower: str,
+    category: EmojiCategory,
+    curated: bool,
+) -> EmojiEntry {
+    let name_lower: str = emoji_fold_owned(emoji_lower_owned(name))
     let name_compact: str = emoji_compact(name_lower)
+    let usage_key: str = emoji_usage_key(glyph)
     let e = EmojiEntry {
         id: EmojiId { raw: raw_id },
-        glyph: glyph.clone(),
         shown: glyph.clone(),
-        name: name.clone(),
+        glyph,
+        name,
         name_lower,
         name_compact,
-        keywords: kw_lower,
-        usage_key: emoji_usage_key(glyph),
+        keywords: emoji_fold_owned(move kw_lower),
+        usage_key,
         search_mask: 0,
         bi0: 0,
         bi1: 0,
         bi2: 0,
         bi3: 0,
         category,
+        curated,
     }
     emoji_reindex(mut e)
     e
@@ -38,6 +99,10 @@ priv fn emoji_reindex(mut e: EmojiEntry) {
     e.bi1 = bi1
     e.bi2 = bi2
     e.bi3 = bi3
+}
+
+priv fn emoji_make_entry(raw_id: u32, glyph: str, name: str, keywords: str, category: EmojiCategory) -> EmojiEntry {
+    emoji_make_entry_owned_kw(raw_id, glyph.clone(), name.clone(), emoji_lower_owned(keywords), category, true)
 }
 
 priv fn emoji_push(

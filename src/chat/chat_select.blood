@@ -1,0 +1,693 @@
+/// Transcript text selection for Ask AI and AI Command results: logical `(line, byte_off)` state,
+/// UAX #29 grapheme-snapped hit-testing, pointer drag / multi-click handling (holding link clicks
+/// until release so dragging across a link selects text), highlight rendering, plain-text copy,
+/// and quoting into the single-line composer.
+namespace switchblade
+
+/// Pointer travel in points that turns a transcript press into a drag selection (and drops a held link click).
+priv const CHAT_DRAG_SLOP_PT: f32 = 3.0
+/// Minimum highlight width drawn on a selected blank line inside a fenced code block.
+priv const CHAT_SEL_BLANK_W: f32 = 6.0
+
+/// Logical position inside `ChatState.lines`: line index and UTF-8 byte offset in `chat_line_text(line)`.
+@derive(Eq, Copy)
+pub struct ChatSelPos {
+    pub line: u64 = 0
+    pub off: u64 = 0
+}
+
+/// Active transcript selection stored on `ChatState` (empty when `!active` or `anchor == focus`).
+@derive(Eq, Copy)
+pub struct ChatSelection {
+    pub active: bool = false
+    pub anchor: ChatSelPos = ChatSelPos {}
+    pub focus: ChatSelPos = ChatSelPos {}
+}
+
+/// Pending multi-line quote paired with its flattened single-line `> ...` prefix in `st.query`.
+/// Expanded back into a Markdown `>` quote block on submit only while the prefix stays intact.
+@derive(Eq)
+pub struct ChatPendingQuote {
+    pub raw: str = ""
+    pub prefix: str = ""
+}
+
+/// Selection granularity for an active transcript pointer drag.
+@derive(Eq, Copy)
+pub enum ChatDragUnit {
+    Char,
+    Word,
+    Line,
+}
+
+/// Active pointer press or drag inside the Chat transcript viewport, stored on `LauncherViewState.chat_drag`.
+pub struct ChatDrag {
+    pub anchor_lo: ChatSelPos = ChatSelPos {}
+    pub anchor_hi: ChatSelPos = ChatSelPos {}
+    pub unit: ChatDragUnit = ChatDragUnit.Char
+    pub press_x: f32 = 0.0
+    pub press_y: f32 = 0.0
+    pub dragged: bool = false
+    /// Link URL pressed on mouse-down; opened on mouse-up only when released without dragging.
+    pub pending_url: str = ""
+    pub has_anchor: bool = false
+}
+
+/// Recent transcript press used for cross-platform double-click (word) and triple-click (line).
+@derive(Copy)
+pub struct ChatClickState {
+    pub last_ns: u64 = 0
+    pub last_x: f32 = 0.0
+    pub last_y: f32 = 0.0
+    pub count: u8 = 0
+}
+
+@derive(Copy)
+priv struct ChatSpanBox {
+    span_idx: u64
+    off0: u64
+    off1: u64
+    x: f32
+    w: f32
+    fsz: f32
+    wt: u8
+    is_rtl_core: bool
+}
+
+priv fn chat_drag_copy(d: ChatDrag) -> ChatDrag {
+    ChatDrag {
+        anchor_lo: d.anchor_lo,
+        anchor_hi: d.anchor_hi,
+        unit: d.unit,
+        press_x: d.press_x,
+        press_y: d.press_y,
+        dragged: d.dragged,
+        pending_url: d.pending_url.clone(),
+        has_anchor: d.has_anchor,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_sel_pos_lt(a: ChatSelPos, b: ChatSelPos) -> bool {
+    a.line < b.line || (a.line == b.line && a.off < b.off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_sel_ordered(sel: ChatSelection) -> (ChatSelPos, ChatSelPos) {
+    if chat_sel_pos_lt(sel.focus, sel.anchor) { (sel.focus, sel.anchor) } else { (sel.anchor, sel.focus) }
+}
+
+/// True when `sel` spans at least one byte or line boundary.
+@budget(max_heap_allocs: 0)
+priv fn chat_sel_non_empty(sel: ChatSelection) -> bool {
+    sel.active && sel.anchor != sel.focus
+}
+
+/// Clear any active transcript selection; returns true when one was cleared.
+priv fn chat_sel_clear(mut chat: ChatState) -> bool {
+    if !chat.sel.active && chat.sel.anchor == (ChatSelPos {}) && chat.sel.focus == (ChatSelPos {}) {
+        return false
+    }
+    chat.sel = ChatSelection {}
+    true
+}
+
+/// True when `line` holds selectable transcript content (skips horizontal rules and fence language headers).
+@budget(max_heap_allocs: 0)
+priv fn chat_line_selectable(line: ChatLine) -> bool {
+    !line.is_rule && !line.is_fence_header
+}
+
+/// List markers (`•`, `1.`) are laid out without a trailing space; insert one logical space before the body.
+@budget(max_heap_allocs: 0)
+priv fn chat_span_has_marker_gap(line: ChatLine, si: u64) -> bool {
+    let sp = line.spans[si]
+    sp.is_marker && si + 1 < line.spans.len() && (sp.text.len() == 0 || sp.text.byte(sp.text.len() - 1) != ' ')
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_line_text_len(line: ChatLine) -> u64 {
+    let total: u64 = 0
+    let ns = line.spans.len()
+    for si: u64 in 0..ns {
+        total += line.spans[si].text.len()
+        if chat_span_has_marker_gap(line, si) { total += 1 }
+    }
+    total
+}
+
+/// Plain text of one `ChatLine`, matching the byte offsets used by `ChatSelPos`.
+priv fn chat_line_text(line: ChatLine) -> str {
+    let out = ""
+    let ns = line.spans.len()
+    for si: u64 in 0..ns {
+        out.push(line.spans[si].text)
+        if chat_span_has_marker_gap(line, si) { out.push(" ") }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_lead_spaces(s: str) -> u64 {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n && s.byte(i) == ' ' { i += 1 }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_selectable_bounds(lines: Vec<ChatLine>) -> Option<(u64, u64)> {
+    let n = lines.len()
+    let first: u64 = n
+    let last: u64 = 0
+    for i: u64 in 0..n {
+        if chat_line_selectable(lines[i]) {
+            if first == n { first = i }
+            last = i
+        }
+    }
+    if first == n { .None } else { .Some((first, last)) }
+}
+
+priv fn chat_sel_clamp_pos(lines: Vec<ChatLine>, pos: ChatSelPos, first: u64, last: u64) -> ChatSelPos {
+    if pos.line < first { return ChatSelPos { line: first, off: 0 } }
+    if pos.line > last { return ChatSelPos { line: last, off: chat_line_text_len(lines[last]) } }
+    if !chat_line_selectable(lines[pos.line]) {
+        let i = pos.line
+        while i > first {
+            i -= 1
+            if chat_line_selectable(lines[i]) {
+                return ChatSelPos { line: i, off: chat_line_text_len(lines[i]) }
+            }
+        }
+        return ChatSelPos { line: first, off: 0 }
+    }
+    let txt = chat_line_text(lines[pos.line])
+    let off = ti_grapheme_floor(txt, 0, std.num.min(pos.off, txt.len()))
+    ChatSelPos { line: pos.line, off }
+}
+
+/// Clamp `sel` to valid selectable lines and UAX #29 grapheme boundaries after `chat.lines` rebuilds.
+priv fn chat_sel_clamp(mut sel: ChatSelection, lines: Vec<ChatLine>) {
+    if !sel.active { return () }
+    let (first, last) = match chat_selectable_bounds(lines) {
+        .Some(b) => b
+        .None => {
+            sel = ChatSelection {}
+            return ()
+        }
+    }
+    let a = chat_sel_clamp_pos(lines, sel.anchor, first, last)
+    let f = chat_sel_clamp_pos(lines, sel.focus, first, last)
+    if a == f {
+        sel = ChatSelection {}
+    } else {
+        sel.anchor = a
+        sel.focus = f
+    }
+}
+
+priv fn chat_measure_prefix(s: str, off: u64, fsz: f32, wt: u8) -> f32 needs { TextMeasure } {
+    if off == 0 || s.len() == 0 { return 0.0 }
+    let end = std.num.min(off, s.len())
+    TextMeasure.width_pt(s[0..end], (fsz * 16.0).to_u64(), wt.to_u64())
+}
+
+/// Nearest UAX #29 grapheme boundary in `s` to `rel_x` (points from span left edge).
+/// When `floor_only` is true, picks the start of the grapheme containing `rel_x` (for double-click).
+priv fn chat_span_caret_at_x(s: str, rel_x: f32, fsz: f32, wt: u8, floor_only: bool) -> u64 needs { TextMeasure } {
+    if rel_x <= 0.0 || s.len() == 0 { return 0 }
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi {
+        let mid = ti_grapheme_floor(s, lo, (lo + hi) / 2)
+        let after = ti_next_char(s, mid)
+        let a = chat_measure_prefix(s, mid, fsz, wt)
+        let b = chat_measure_prefix(s, after, fsz, wt)
+        let cut = if floor_only { b } else { (a + b) * 0.5 }
+        if rel_x < cut { hi = mid } else { lo = after }
+    }
+    lo
+}
+
+/// Measured panel-space horizontal boxes for every span on `line`, matching `chat_emit_lines`.
+priv fn chat_line_span_boxes(line: ChatLine) -> Vec<ChatSpanBox> needs { TextMeasure } {
+    let out: Vec<ChatSpanBox> = []
+    let ns = line.spans.len()
+    let sx: f32 = 0.0
+    let rail: f32 = CHAT_PAD_X - chat_line_outdent(line)
+    let prev_marker = true
+    let off: u64 = 0
+    for si: u64 in 0..ns {
+        let sp = line.spans[si]
+        let fsz = chat_span_size(line, sp)
+        let wt = sp.weight
+        let off0 = off
+        let off1 = off + sp.text.len()
+        if prev_marker { sx = rail + sp.x_pt }
+        if line.is_rtl && ns > 1 && !sp.is_marker && !sp.is_code_chip {
+            let (left_n, core, right_n) = chat_rtl_edge_spaces(sp)
+            let sp_w = if left_n > 0 || right_n > 0 { chat_space_w(fsz, wt) } else { 0.0 }
+            if left_n > 0 && !prev_marker { sx += left_n.to_f32() * sp_w }
+            let cw = if core.len() > 0 { TextMeasure.width_pt(core, (fsz * 16.0).to_u64(), wt.to_u64()) } else { 0.0 }
+            out.push(ChatSpanBox { span_idx: si, off0, off1, x: sx, w: cw, fsz, wt, is_rtl_core: true })
+            sx += cw
+            if right_n > 0 { sx += right_n.to_f32() * sp_w }
+        } else {
+            if sp.is_code_chip && si > 0 { sx += CHAT_PILL_INSET }
+            let w_pt = if sp.text.len() > 0 { TextMeasure.width_pt(sp.text, (fsz * 16.0).to_u64(), wt.to_u64()) } else { 0.0 }
+            out.push(ChatSpanBox { span_idx: si, off0, off1, x: sx, w: w_pt, fsz, wt, is_rtl_core: false })
+            sx = if sp.is_code_chip { sx + w_pt + CHAT_PILL_TAIL } else { sx + w_pt }
+        }
+        off = off1
+        if chat_span_has_marker_gap(line, si) { off += 1 }
+        prev_marker = sp.is_marker
+    }
+    out
+}
+
+priv fn chat_line_off_at_x(line: ChatLine, px: f32, floor_only: bool) -> u64 needs { TextMeasure } {
+    let boxes = chat_line_span_boxes(line)
+    let nb = boxes.len()
+    if nb == 0 { return 0 }
+    if px <= boxes[0].x { return 0 }
+    for bi: u64 in 0..nb {
+        let b = boxes[bi]
+        if px <= b.x + b.w {
+            let sp = line.spans[b.span_idx]
+            if b.is_rtl_core {
+                let (_, core, _) = chat_rtl_edge_spaces(sp)
+                let lead = chat_lead_spaces(sp.text)
+                let rel = chat_span_caret_at_x(core, px - b.x, b.fsz, b.wt, floor_only)
+                return std.num.min(b.off0 + lead + rel, b.off1)
+            }
+            let rel = chat_span_caret_at_x(sp.text, px - b.x, b.fsz, b.wt, floor_only)
+            return std.num.min(b.off0 + rel, b.off1)
+        }
+        if bi + 1 < nb {
+            let nx = boxes[bi + 1]
+            if px < nx.x {
+                return if px < (b.x + b.w + nx.x) * 0.5 { b.off1 } else { nx.off0 }
+            }
+        }
+    }
+    chat_line_text_len(line)
+}
+
+priv fn chat_line_x_at_off(line: ChatLine, boxes: Vec<ChatSpanBox>, off: u64) -> f32 needs { TextMeasure } {
+    let nb = boxes.len()
+    if nb == 0 { return CHAT_PAD_X }
+    if off <= boxes[0].off0 { return boxes[0].x }
+    for bi: u64 in 0..nb {
+        let b = boxes[bi]
+        if off <= b.off0 { return b.x }
+        if off < b.off1 {
+            let sp = line.spans[b.span_idx]
+            let local = off - b.off0
+            if b.is_rtl_core {
+                let (_, core, _) = chat_rtl_edge_spaces(sp)
+                let lead = chat_lead_spaces(sp.text)
+                if local <= lead { return b.x }
+                let cl = ti_grapheme_floor(core, 0, std.num.min(local - lead, core.len()))
+                return b.x + chat_measure_prefix(core, cl, b.fsz, b.wt)
+            }
+            let safe = ti_grapheme_floor(sp.text, 0, local)
+            return b.x + chat_measure_prefix(sp.text, safe, b.fsz, b.wt)
+        }
+        if off == b.off1 { return b.x + b.w }
+    }
+    let last = boxes[nb - 1]
+    last.x + last.w
+}
+
+/// Map panel-space `(px, py)` at `now_ns` to a logical `ChatSelPos`, snapped to a grapheme boundary.
+priv fn chat_sel_hit_pos(chat: ChatState, px: f32, py: f32, now_ns: u64, floor_only: bool) -> Option<ChatSelPos> needs { TextMeasure } {
+    let (first, last) = chat_selectable_bounds(chat.lines) ?? return .None
+    let vp_top = chat_viewport_top(chat)
+    let sy = snap_scroll_y(ChatState.shown_scroll_y(chat, now_ns))
+    let ty = py - (vp_top + CHAT_VP_PAD_TOP) + sy
+    if ty < chat.lines[first].y_pt {
+        return .Some(ChatSelPos { line: first, off: 0 })
+    }
+    let last_ln = chat.lines[last]
+    if ty >= last_ln.y_pt + last_ln.h_pt {
+        return .Some(ChatSelPos { line: last, off: chat_line_text_len(last_ln) })
+    }
+    let prev = first
+    for i: u64 in first..=last {
+        let ln = chat.lines[i]
+        if !chat_line_selectable(ln) { continue }
+        if ty < ln.y_pt {
+            let prev_ln = chat.lines[prev]
+            let mid = (prev_ln.y_pt + prev_ln.h_pt + ln.y_pt) * 0.5
+            if ty < mid {
+                return .Some(ChatSelPos { line: prev, off: chat_line_text_len(prev_ln) })
+            }
+            return .Some(ChatSelPos { line: i, off: 0 })
+        }
+        if ty < ln.y_pt + ln.h_pt {
+            let off = chat_line_off_at_x(ln, px, floor_only)
+            return .Some(ChatSelPos { line: i, off })
+        }
+        prev = i
+    }
+    .Some(ChatSelPos { line: last, off: chat_line_text_len(last_ln) })
+}
+
+/// Draw the `GlassTone.TextSelection` highlight for `line` (index `line_idx`) behind its text runs.
+priv fn chat_emit_line_selection(
+    mut vs: LauncherViewState,
+    sel: ChatSelection,
+    line_idx: u64,
+    line: ChatLine,
+    ly: f32,
+    vp_clip: ui.Rect,
+) needs { TextMeasure } {
+    if !chat_line_selectable(line) { return () }
+    let (lo, hi) = chat_sel_ordered(sel)
+    if line_idx < lo.line || line_idx > hi.line { return () }
+    let n = chat_line_text_len(line)
+    let a = if line_idx == lo.line { std.num.min(lo.off, n) } else { 0 }
+    let b = if line_idx == hi.line { std.num.min(hi.off, n) } else { n }
+    let fill = view_glass_themed(vs.th, GlassTone.TextSelection)
+    if n == 0 {
+        if line_idx < hi.line {
+            view_fill(mut vs, ui.Rect { x: CHAT_PAD_X, y: ly, w: CHAT_SEL_BLANK_W, h: line.h_pt }, vp_clip, 3.0, fill)
+        }
+        return ()
+    }
+    if b <= a { return () }
+    let boxes = chat_line_span_boxes(line)
+    let x0 = chat_line_x_at_off(line, boxes, a)
+    let x1 = chat_line_x_at_off(line, boxes, b)
+    let left = std.num.min(x0, x1)
+    let right = std.num.max(x0, x1)
+    let w = std.num.max(right - left + 2.0, 2.0)
+    view_fill(mut vs, ui.Rect { x: left - 1.0, y: ly, w, h: line.h_pt }, vp_clip, 3.0, fill)
+}
+
+priv fn chat_trim_trailing_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' { end -= 1 }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+/// Extract the selected transcript range as plain text, joining lines with `\n` and preserving
+/// code-block indentation and blank lines.
+priv fn chat_sel_extract(lines: Vec<ChatLine>, sel: ChatSelection) -> str {
+    if !chat_sel_non_empty(sel) || lines.len() == 0 { return "" }
+    let (lo, hi) = chat_sel_ordered(sel)
+    if lo.line >= lines.len() { return "" }
+    let end_line = std.num.min(hi.line, lines.len() - 1)
+    let parts: Vec<str> = []
+    for li: u64 in lo.line..=end_line {
+        let line = lines[li]
+        if !chat_line_selectable(line) { continue }
+        let txt = chat_line_text(line)
+        let n = txt.len()
+        let a = if li == lo.line { ti_grapheme_floor(txt, 0, std.num.min(lo.off, n)) } else { 0 }
+        let raw_b = if li == hi.line { std.num.min(hi.off, n) } else { n }
+        let b = if raw_b <= a { a } else { ti_grapheme_floor(txt, a, raw_b) }
+        let piece = txt[a..b].clone()
+        if !line.in_fence && b == n {
+            parts.push(chat_trim_trailing_spaces(piece))
+        } else {
+            parts.push(piece)
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Format `raw` as a Markdown `>` blockquote, preserving line breaks and indentation.
+priv fn chat_format_quote_block(raw: str) -> str {
+    let out: Vec<str> = []
+    for ln in std.text.split(raw, "\n") {
+        let clean = strip_cr(ln)
+        if clean.len() == 0 {
+            out.push(">")
+        } else {
+            out.push("> $clean")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Expand a pending quote's flattened `> ...` composer prefix back into a proper Markdown `>` block
+/// followed by any typed follow-up. Leaves `trimmed` untouched if the user edited or removed the prefix.
+priv fn chat_expand_pending_quote(quote: ChatPendingQuote, trimmed: str) -> str {
+    if quote.raw.len() == 0 || quote.prefix.len() == 0 { return trimmed.clone() }
+    if !trimmed.starts_with(quote.prefix) { return trimmed.clone() }
+    let rest = trimmed[quote.prefix.len()..trimmed.len()]
+    if rest.len() > 0 && rest.byte(0) != ' ' && rest.byte(0) != '\t' {
+        return trimmed.clone()
+    }
+    let follow = std.text.trim(rest)
+    let block = chat_format_quote_block(quote.raw)
+    if follow.len() > 0 { "$block\n\n$follow" } else { block }
+}
+
+/// Copy the active transcript selection as plain text without triggering whole-answer copy or paste.
+priv fn app_chat_copy_selection(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Clipboard } {
+    let txt = chat_sel_extract(st.chat.lines, st.chat.sel)
+    if txt.len() > 0 {
+        app_copy_to_clipboard(mut st, host, txt, "Copied selection", now_ns)
+    }
+}
+
+/// Insert the active transcript selection as a visible `> ` quote in the single-line composer,
+/// keeping the original multi-line text in `st.chat.quote` so submit sends a proper `>` block.
+priv fn app_chat_quote_selection(mut st: LauncherState, host: HostHandle) needs { Panel } {
+    let raw = chat_sel_extract(st.chat.lines, st.chat.sel)
+    let flat = std.text.trim(clip_flatten_line(raw))
+    if flat.len() == 0 { return () }
+    let prefix = "> $flat"
+    let existing = std.text.trim(st.query)
+    let next_q = if existing.len() > 0 { "$prefix $existing" } else { "$prefix " }
+    st.chat.quote = ChatPendingQuote { raw, prefix }
+    st.chat.sel = ChatSelection {}
+    app_set_query_plain(mut st, next_q)
+    app_sync_query_metrics(mut st, host)
+    app_chat_file_picker_sync(mut st)
+    st.dirty = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_click_count(vs: LauncherViewState, px: f32, py: f32, now_ns: u64) -> u8 {
+    if vs.chat_click is .Some(prev)
+        && prev.last_ns > 0
+        && now_ns > prev.last_ns
+        && now_ns - prev.last_ns <= TEXT_MULTICLICK_NS
+        && (px - prev.last_x).abs() <= TEXT_MULTICLICK_SLOP_PT
+        && (py - prev.last_y).abs() <= TEXT_MULTICLICK_SLOP_PT
+    {
+        if prev.count >= 3 { 1 } else { prev.count + 1 }
+    } else {
+        1
+    }
+}
+
+priv fn chat_sel_word_range(line: ChatLine, off: u64) -> (u64, u64) {
+    let txt = chat_line_text(line)
+    ti_word_bounds(txt, off)
+}
+
+/// True while the Chat transcript viewport is visible and unobstructed for pointer drag selection.
+priv fn app_chat_drag_valid(st: LauncherState) -> bool {
+    st.visible
+        && (st.mode is ViewMode.Chat)
+        && (st.overlay.card is PanelCard.None)
+        && !st.overlay.actions.open
+        && !st.chat.picker.open
+        && !st.chat.file_picker.open
+        && !context_click_blocked_by_overlay(st)
+}
+
+/// Handle a primary press inside `ViewMode.Chat` that missed header/footer/overlay/fence/latest controls.
+priv fn app_chat_sel_down(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    px: f32,
+    py: f32,
+    mods: u32,
+    now_ns: u64,
+) needs { TextMeasure } {
+    let vp_top = chat_viewport_top(st.chat)
+    if py < vp_top || py > CHAT_VP_BOTTOM {
+        if chat_sel_clear(mut st.chat) { st.dirty = true }
+        return ()
+    }
+    let shift = (mods & MOD_SHIFT) != 0
+    let pending_url = if shift { "" } else { hit_test_chat_link(vs, px, py, st.chat) ?? "" }
+    let count: u8 = if shift { 1 } else { chat_click_count(vs, px, py, now_ns) }
+    let hit = chat_sel_hit_pos(st.chat, px, py, now_ns, count == 2)
+    let pos = match hit {
+        .Some(p) => p
+        .None => {
+            if chat_sel_clear(mut st.chat) { st.dirty = true }
+            if pending_url.len() > 0 {
+                vs.chat_drag = .Some(ChatDrag { press_x: px, press_y: py, pending_url, has_anchor: false })
+            }
+            return ()
+        }
+    }
+    if shift && st.chat.sel.active {
+        let anchor = st.chat.sel.anchor
+        st.chat.sel = ChatSelection { active: anchor != pos, anchor, focus: pos }
+        vs.chat_drag = .Some(ChatDrag {
+            anchor_lo: anchor,
+            anchor_hi: anchor,
+            unit: ChatDragUnit.Char,
+            press_x: px,
+            press_y: py,
+            dragged: true,
+            has_anchor: true,
+        })
+        vs.chat_click = .None
+        st.dirty = true
+        return ()
+    }
+    if count == 2 {
+        let (w0, w1) = chat_sel_word_range(st.chat.lines[pos.line], pos.off)
+        let lo = ChatSelPos { line: pos.line, off: w0 }
+        let hi = ChatSelPos { line: pos.line, off: w1 }
+        st.chat.sel = ChatSelection { active: w1 > w0, anchor: lo, focus: hi }
+        vs.chat_drag = .Some(ChatDrag {
+            anchor_lo: lo,
+            anchor_hi: hi,
+            unit: ChatDragUnit.Word,
+            press_x: px,
+            press_y: py,
+            has_anchor: true,
+        })
+        st.dirty = true
+    } else if count == 3 {
+        let len = chat_line_text_len(st.chat.lines[pos.line])
+        let lo = ChatSelPos { line: pos.line, off: 0 }
+        let hi = ChatSelPos { line: pos.line, off: len }
+        st.chat.sel = ChatSelection { active: len > 0, anchor: lo, focus: hi }
+        vs.chat_drag = .Some(ChatDrag {
+            anchor_lo: lo,
+            anchor_hi: hi,
+            unit: ChatDragUnit.Line,
+            press_x: px,
+            press_y: py,
+            has_anchor: true,
+        })
+        st.dirty = true
+    } else {
+        if chat_sel_clear(mut st.chat) { st.dirty = true }
+        vs.chat_drag = .Some(ChatDrag {
+            anchor_lo: pos,
+            anchor_hi: pos,
+            unit: ChatDragUnit.Char,
+            press_x: px,
+            press_y: py,
+            pending_url,
+            has_anchor: true,
+        })
+    }
+    vs.chat_click = .Some(ChatClickState { last_ns: now_ns, last_x: px, last_y: py, count })
+}
+
+priv fn chat_drag_autoscroll(mut st: LauncherState, py: f32, now_ns: u64) {
+    let vp_top = chat_viewport_top(st.chat)
+    let vp_h = chat_viewport_h(st.chat)
+    let before = st.chat.scroll_y
+    if py < vp_top {
+        let step = std.num.clamp((vp_top - py) * 0.5, 4.0, CHAT_LINE_H * 2.0)
+        ChatState.scroll_by(mut st.chat, step, vp_h)
+    } else if py > CHAT_VP_BOTTOM {
+        let step = std.num.clamp((py - CHAT_VP_BOTTOM) * 0.5, 4.0, CHAT_LINE_H * 2.0)
+        ChatState.scroll_by(mut st.chat, -step, vp_h)
+    }
+    if (st.chat.scroll_y - before).abs() > 0.1 {
+        st.input.scroll_last_ns = now_ns
+        st.dirty = true
+    }
+}
+
+/// Extend an active Chat transcript drag selection on pointer `Move`.
+priv fn app_chat_drag_move(mut st: LauncherState, mut vs: LauncherViewState, px: f32, py: f32, now_ns: u64) -> bool needs { TextMeasure } {
+    let drag = match vs.chat_drag {
+        .Some(d) => chat_drag_copy(d)
+        .None => return false
+    }
+    if !app_chat_drag_valid(st) {
+        vs.chat_drag = .None
+        return false
+    }
+    if !drag.dragged && (px - drag.press_x).abs() < CHAT_DRAG_SLOP_PT && (py - drag.press_y).abs() < CHAT_DRAG_SLOP_PT {
+        return true
+    }
+    drag.dragged = true
+    drag.pending_url = ""
+    if drag.has_anchor {
+        chat_drag_autoscroll(mut st, py, now_ns)
+        if chat_selectable_bounds(st.chat.lines) is .Some((first, last)) {
+            let alo = chat_sel_clamp_pos(st.chat.lines, drag.anchor_lo, first, last)
+            let ahi = chat_sel_clamp_pos(st.chat.lines, drag.anchor_hi, first, last)
+            drag.anchor_lo = alo
+            drag.anchor_hi = ahi
+            let floor_only = drag.unit is ChatDragUnit.Word
+            if chat_sel_hit_pos(st.chat, px, py, now_ns, floor_only) is .Some(target) {
+                let (anchor, focus) = match drag.unit {
+                    ChatDragUnit.Char => (alo, target)
+                    ChatDragUnit.Word => {
+                        if chat_sel_pos_lt(target, alo) {
+                            let (w0, _) = chat_sel_word_range(st.chat.lines[target.line], target.off)
+                            (ahi, ChatSelPos { line: target.line, off: w0 })
+                        } else if chat_sel_pos_lt(ahi, target) {
+                            let (_, w1) = chat_sel_word_range(st.chat.lines[target.line], target.off)
+                            (alo, ChatSelPos { line: target.line, off: w1 })
+                        } else {
+                            (alo, ahi)
+                        }
+                    }
+                    ChatDragUnit.Line => {
+                        if target.line < alo.line {
+                            (ahi, ChatSelPos { line: target.line, off: 0 })
+                        } else if target.line > ahi.line {
+                            (alo, ChatSelPos { line: target.line, off: chat_line_text_len(st.chat.lines[target.line]) })
+                        } else {
+                            (alo, ahi)
+                        }
+                    }
+                }
+                let next = ChatSelection { active: anchor != focus, anchor, focus }
+                if next != st.chat.sel {
+                    st.chat.sel = next
+                    st.dirty = true
+                }
+            }
+        } else {
+            if chat_sel_clear(mut st.chat) { st.dirty = true }
+            drag.has_anchor = false
+        }
+    }
+    vs.chat_drag = .Some(drag)
+    true
+}
+
+/// Finish an active Chat transcript press/drag on pointer `Up`, opening a held link only on a plain click.
+priv fn app_chat_drag_up(mut st: LauncherState, mut vs: LauncherViewState, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices } {
+    let drag = match vs.chat_drag {
+        .Some(d) => chat_drag_copy(d)
+        .None => return false
+    }
+    vs.chat_drag = .None
+    if !app_chat_drag_valid(st) { return true }
+    if !drag.dragged && drag.pending_url.len() > 0
+        && (px - drag.press_x).abs() < CHAT_DRAG_SLOP_PT
+        && (py - drag.press_y).abs() < CHAT_DRAG_SLOP_PT
+    {
+        app_chat_open_link(mut st, drag.pending_url, now_ns)
+    }
+    true
+}
+
+/// Cancel an active Chat transcript press/drag without opening a held link; returns true if one was active.
+priv fn app_chat_drag_cancel(mut vs: LauncherViewState) -> bool {
+    if vs.chat_drag is .None { return false }
+    vs.chat_drag = .None
+    true
+}

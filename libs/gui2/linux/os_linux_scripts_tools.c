@@ -14,6 +14,10 @@ uint64_t switchblade_mac_audio_read(uint8_t *buf, uint64_t cap) {
     return os_lin_audio_read(buf, cap);
 }
 
+uint64_t switchblade_mac_audio_read_passive(uint8_t *buf, uint64_t cap) {
+    return switchblade_mac_audio_read(buf, cap);
+}
+
 static uint64_t spawn_detached_pactl(const char *subcmd, const char *arg1, const char *arg2) {
     char *argv[5] = { (char *)"pactl", (char *)subcmd, (char *)arg1, (char *)arg2, NULL };
     return gui2_linux_spawn_detached(argv) ? 1u : 0u;
@@ -404,6 +408,25 @@ uint64_t switchblade_mac_screen_capture(uint64_t host, uint64_t mode, const uint
 uint64_t switchblade_mac_screen_capture_read(uint64_t host, uint8_t *b, uint64_t c) {
     (void)host;
     return scap_read(b, c);
+}
+
+uint64_t switchblade_mac_translate_available(void) {
+    return 0u;
+}
+
+uint64_t switchblade_mac_translate_request(
+    uint64_t host, uint64_t seq,
+    const uint8_t *src, uint64_t src_len,
+    const uint8_t *dst, uint64_t dst_len,
+    const uint8_t *text, uint64_t text_len) {
+    (void)host; (void)seq; (void)src; (void)src_len;
+    (void)dst; (void)dst_len; (void)text; (void)text_len;
+    return 0u;
+}
+
+uint64_t switchblade_mac_translate_read(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0u;
 }
 
 // ============================================================================

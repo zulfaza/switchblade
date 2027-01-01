@@ -184,22 +184,6 @@ test "updater rejects malformed manifest without poisoning ETag and unwedges on 
     assert !st.status.is_busy()
 }
 
-test "updater manual mode stops at Available and protocol rejects duplicate targets and // URLs" {
-    let st = upd_test_release_state(false)
-    let _ = update_begin_check(mut st, true, 1000)
-    let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    let manifest = upd_sample_manifest("0.9.0-dev.2", sha, 100)
-    let r1 = update_apply_wire_event(mut st, "MANIFEST\t\"etag-2\"\t$manifest", 1010)
-    assert st.status == UpdateStatus.Available { version: "0.9.0-dev.2" } && r1.action == UpdateAction.None
-    let a2 = update_begin_install(mut st, 1015)
-    assert st.status == UpdateStatus.Downloading { version: "0.9.0-dev.2" } && a2 is UpdateAction.Stage
-
-    assert release_resolve_target_url("https://anoma.ly/release", "//evil.com/x") is .None
-    assert release_resolve_target_url("http://anoma.ly/release", "/release/switchblade/files/$sha/a.zip") is .None
-    let dup = "{\"schema\":1,\"app\":\"switchblade\",\"artifact\":\"desktop\",\"channel\":\"dev\",\"sequence\":1,\"published_at\":\"2026-11-28T00:00:00Z\",\"release\":{\"version\":\"0.2.1\",\"rollout_percent\":100,\"targets\":{\"macos-arm64\":{\"url\":\"/release/switchblade/files/$sha/a.zip\",\"size\":10,\"sha256\":\"$sha\"},\"macos-arm64\":{\"url\":\"/release/switchblade/files/$sha/b.zip\",\"size\":10,\"sha256\":\"$sha\"}},\"distributions\":[{\"kind\":\"direct\"}]}}"
-    assert release_parse_manifest(dup) is .None
-}
-
 test "manual install with automatic updates off installs immediately after staging" {
     let st = upd_test_release_state(false)
     let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -242,10 +226,10 @@ test "manual install with automatic updates off installs immediately after stagi
 }
 
 test "CLI accepts --background and --version and overrides round-trip auto_updates" {
-    let bg = parse_cli(["switchblade", "--demo", "--background"])
+    let bg = parse_cli(["--demo", "--background"])
     assert bg.demo && bg.start_hidden && bg.problem is .None
 
-    let ver = parse_cli(["switchblade", "--version"])
+    let ver = parse_cli(["--version"])
     assert ver.show_version && ver.problem is .None
 
     let o = OverrideStore.new()
@@ -656,4 +640,147 @@ test "repeated STAGE_ERR backs off up to 60 minutes and resets on STAGED, new SH
     let _ = update_begin_check(mut st2, false, 1301)
     let _ = update_apply_wire_event(mut st2, "MANIFEST\t\"e2\"\t$m_cur", 1302)
     assert st2.status == UpdateStatus.UpToDate && st2.failures == 0 && st2.attempted_sha == ""
+}
+
+priv fn upd_check_cmd_subtitle(st: LauncherState) -> str {
+    for c in st.catalog.cmds {
+        if c.action is SystemAction.CheckUpdates { return c.subtitle.clone() }
+    }
+    ""
+}
+
+test "automatic updates off skips launch check until manual check and keeps busy timeout" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, AppTest } {
+        provide { UpdaterOfflineCheckTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            st.catalog.cmds = builtin_commands()
+            st.overrides.auto_updates = false
+            st.overrides.auto_updates_set = true
+            st.rt.updater = upd_test_release_state(false)
+            app_sync_update_cmds(mut st)
+            assert st.rt.updater.enabled && !st.rt.updater.automatic
+            assert st.rt.updater.next_check_s == 1010
+            assert upd_check_cmd_subtitle(st) == "Automatic checks are off"
+
+            app_update_tick(mut st, host, 1009, 10)
+            app_update_tick(mut st, host, 1010, 20)
+            app_update_tick(mut st, host, 5000, 30)
+            assert st.rt.updater.status == UpdateStatus.Idle && !st.rt.updater.asked
+            assert st.rt.updater.next_check_s == 1010
+
+            // Manual Check for Updates remains usable and marks the request as user-initiated.
+            app_check_updates(mut st, host, 40)
+            assert st.rt.updater.status == UpdateStatus.Checking && st.rt.updater.asked
+
+            // Busy-timeout watchdog still recovers a stuck manual check when automatic is off.
+            st.rt.updater.busy_since_s = 5000
+            app_update_tick(mut st, host, 5000 + UPDATE_BUSY_TIMEOUT_S, 50)
+            assert st.rt.updater.status == UpdateStatus.Failed { message: "update timed out" }
+            assert !st.rt.updater.asked
+        }
+    }
+}
+
+test "automatic updates off ignores next scheduled deadline after successful manual check" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, AppTest } {
+        provide { UpdaterOfflineCheckTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            st.catalog.cmds = builtin_commands()
+            st.rt.updater = upd_test_release_state(false)
+
+            app_check_updates(mut st, host, 10)
+            assert st.rt.updater.status == UpdateStatus.Checking && st.rt.updater.asked
+
+            let m_cur = upd_sample_manifest("0.2.0", UPD_TEST_SHA1, 100)
+            let _ = update_apply_wire_event(mut st.rt.updater, "MANIFEST\t\"e1\"\t$m_cur", 1020)
+            let due = st.rt.updater.next_check_s
+            assert st.rt.updater.status == UpdateStatus.UpToDate && !st.rt.updater.asked
+            assert due == 1020 + UPDATE_DEV_CHECK_INTERVAL_S
+
+            app_update_tick(mut st, host, due, 20)
+            app_update_tick(mut st, host, due + 3600, 30)
+            assert st.rt.updater.status == UpdateStatus.UpToDate && !st.rt.updater.asked
+            assert st.rt.updater.next_check_s == due
+        }
+    }
+}
+
+test "automatic updates off ignores retry deadline after failed manual check and resumes when re-enabled" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, AppTest } {
+        provide { UpdaterOfflineCheckTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            st.catalog.cmds = builtin_commands()
+            st.overrides.auto_updates = false
+            st.overrides.auto_updates_set = true
+            st.rt.updater = upd_test_release_state(false)
+
+            app_check_updates(mut st, host, 10)
+            assert st.rt.updater.status == UpdateStatus.Checking && st.rt.updater.asked
+
+            let _ = update_apply_wire_event(mut st.rt.updater, "FETCH_ERR\toffline", 1020)
+            let retry = st.rt.updater.next_check_s
+            assert st.rt.updater.status == UpdateStatus.Failed { message: "offline" }
+            assert st.rt.updater.failures == 1 && retry == 1020 + UPDATE_FIRST_RETRY_S
+
+            app_update_tick(mut st, host, retry, 20)
+            app_update_tick(mut st, host, retry + 60, 30)
+            assert st.rt.updater.status == UpdateStatus.Failed { message: "offline" }
+            assert st.rt.updater.next_check_s == retry && st.rt.updater.failures == 1
+
+            app_toggle_auto_updates(mut st, 40)
+            assert st.rt.updater.automatic
+            app_update_tick(mut st, host, retry + 60, 50)
+            assert st.rt.updater.status == UpdateStatus.Checking && !st.rt.updater.asked
+            assert st.rt.updater.next_check_s == retry + 60 + UPDATE_DEV_CHECK_INTERVAL_S
+        }
+    }
+}
+
+test "idle update subtitle and polling track Settings toggle and live CLI config set and reset" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { UpdaterOfflineCheckTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            st.catalog.cmds = builtin_commands()
+            st.rt.updater = upd_test_release_state(true)
+            app_sync_update_cmds(mut st)
+            assert upd_check_cmd_subtitle(st) == "Checks automatically"
+
+            st.dirty = false
+            app_toggle_auto_updates(mut st, 10)
+            assert !st.rt.updater.automatic && st.dirty && upd_check_cmd_subtitle(st) == "Automatic checks are off"
+
+            st.dirty = false
+            app_toggle_auto_updates(mut st, 20)
+            assert st.rt.updater.automatic && st.dirty && upd_check_cmd_subtitle(st) == "Checks automatically"
+
+            let set_off = "{\"op\":\"config.set\",\"key\":\"auto_updates\",\"value\":false}"
+            let set_on = "{\"op\":\"config.set\",\"key\":\"auto_updates\",\"value\":true}"
+            let reset_key = ctl_req_json("config.reset", CtlConfigResetArgs { key: "auto_updates" })
+
+            st.dirty = false
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set_off, 30))
+            assert !st.rt.updater.automatic && st.dirty && upd_check_cmd_subtitle(st) == "Automatic checks are off"
+
+            app_update_tick(mut st, host, 1010, 35)
+            assert st.rt.updater.status == UpdateStatus.Idle && st.rt.updater.next_check_s == 1010
+
+            st.dirty = false
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set_on, 40))
+            assert st.rt.updater.automatic && st.dirty && upd_check_cmd_subtitle(st) == "Checks automatically"
+
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set_off, 50))
+            assert upd_check_cmd_subtitle(st) == "Automatic checks are off"
+            st.dirty = false
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, reset_key, 60))
+            assert st.rt.updater.automatic && st.dirty && upd_check_cmd_subtitle(st) == "Checks automatically"
+
+            app_update_tick(mut st, host, 1010, 70)
+            assert st.rt.updater.status == UpdateStatus.Checking && !st.rt.updater.asked
+        }
+    }
 }

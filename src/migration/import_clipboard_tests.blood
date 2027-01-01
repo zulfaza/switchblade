@@ -38,7 +38,24 @@ test "rc_normalize_image_path accepts safe absolute paths and file URLs only" {
     assert rc_normalize_image_path("file:///tmp/bad%00.png") is .None
     assert rc_normalize_image_path("file:///tmp/bad%ZZ.png") is .None
     assert rc_normalize_image_path("/tmp/bad\nname.png") is .None
+    assert rc_normalize_image_path("//server/share/map.png") is .None
     assert rc_normalize_image_path("") is .None
+
+    // Windows drive-absolute paths and file:// URLs are accepted only on Windows, with UNC,
+    // drive-relative, ADS, and backslash/slash traversal rejected.
+    assert rc_normalize_image_path_on("C:\\Users\\demo\\shot.png", true) == Option<str>.Some("C:\\Users\\demo\\shot.png")
+    assert rc_normalize_image_path_on("C:\\Users\\demo/sub/shot.png", true) == Option<str>.Some("C:\\Users\\demo/sub/shot.png")
+    assert rc_normalize_image_path_on("file:///C:/Users/demo/my%20map.png", true) == Option<str>.Some("C:/Users/demo/my map.png")
+    assert rc_normalize_image_path_on("file:///C%3A/Users/demo/map.png", true) == Option<str>.Some("C:/Users/demo/map.png")
+    assert rc_normalize_image_path_on("file://localhost/D:/map.png", true) == Option<str>.Some("D:/map.png")
+    assert rc_normalize_image_path_on("C:relative.png", true) is .None
+    assert rc_normalize_image_path_on("\\\\server\\share\\map.png", true) is .None
+    assert rc_normalize_image_path_on("//server/share/map.png", true) is .None
+    assert rc_normalize_image_path_on("/\\server\\share\\map.png", true) is .None
+    assert rc_normalize_image_path_on("C:\\Users\\demo\\..\\secret.png", true) is .None
+    assert rc_normalize_image_path_on("file:///C:/Users/%2e%2e/secret.png", true) is .None
+    assert rc_normalize_image_path_on("C:\\Users\\demo\\shot.png:stream", true) is .None
+    assert rc_normalize_image_path_on("C:\\Users\\demo\\shot.png", false) is .None
 }
 
 test "import_clipboard_plan merges pinned text, PNG image, and newer link idempotently" {
@@ -88,7 +105,7 @@ test "import_clipboard_plan merges pinned text, PNG image, and newer link idempo
         assert ClipboardHistory.filter_by(p2.after, "", ClipFilter.Pinned).len() == 1
 
         // Missing image file: "2 ready, 1 image unavailable", path never imported as text.
-        let missing_raw = std.text.replace(raw, map_png, "$tmp/missing.png")
+        let missing_raw = std.text.replace(raw, jstr(map_png), jstr("$tmp/missing.png"))
         let mb = import_rayconfig_decode_json(missing_raw)
         let pm = import_clipboard_plan(mb.clips, ClipboardHistory.new(), now_s)
         assert pm.ready == 2 && pm.unavailable_images == 1 && pm.after.items.len() == 2
@@ -268,6 +285,79 @@ test "Undo Last Import keeps evicted image files and unlinks them once undo expi
             assert std.sys.Fs.exists(png4)?
             app_set_last_import(mut st, ImportUndo { file: "snippets.tsv", before: "", after: "" })
             assert !std.sys.Fs.exists(png4)?
+        }
+    }
+}
+
+test "live clipboard import queues OCR for unscanned images only when encryption is off (#1947)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-import-ocr")?
+        let root = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let pending_png = "$root/pending.png"
+        let scanned_png = "$root/scanned.png"
+        std.sys.Fs.write(pending_png, rcc_t_png_header(160, 120))?
+        std.sys.Fs.write(scanned_png, rcc_t_png_header(160, 120))?
+        let entries = std.text.join([
+            "{\"createdAt\":\"2026-12-02T12:00:00Z\",\"pinned\":false,\"items\":[{\"representations\":[{\"mimeType\":\"image/png\",\"contentType\":\"url\",\"content\":${jstr(pending_png)}}]}]}",
+            "{\"createdAt\":\"2026-12-02T12:05:00Z\",\"pinned\":false,\"items\":[{\"representations\":[{\"mimeType\":\"image/png\",\"contentType\":\"url\",\"content\":${jstr(scanned_png)}},{\"mimeType\":\"application/vnd.raycast.ocr\",\"content\":\"Known text\"}]}]}",
+        ], ",")
+        let payload = "{\"clipboardHistory\":{\"clipboardEntries\":[$entries]}}"
+        let export_path = "$root/backup.rayconfig"
+        std.sys.Fs.write(export_path, std.bytes.of_str(payload))?
+        let batch = import_rayconfig_decode_json(payload)
+        assert batch.clips.len() == 2
+        let host = HostHandle { raw: 0 }
+
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore, Shell.AcceptClipImport, OcrLogLive, OcrRecordLookup } {
+            // 1. In-app clipboard import queues only the image missing OCR text.
+            let ui_st = test_launcher(ViewMode.Clipboard, false)
+            ui_st.platform = Platform.MacOS
+            ui_st.home = resolve_store_home("/fixture", "$root/ui-home")
+            ui_st.clipboard = ClipboardHistory.new()
+            ui_st.overrides.clip_retention = ClipRetention.Forever
+            let ui_vs = LauncherViewState.new()
+            app_import_clipboard(mut ui_st, mut ui_vs, host, batch.clips, 1)
+            assert OcrLog.take() == [pending_png.clone()]
+
+            // 2. Live CLI `import` queues only the image missing OCR text.
+            let cli_st = test_launcher(ViewMode.Clipboard, false)
+            cli_st.platform = Platform.MacOS
+            cli_st.home = resolve_store_home("/fixture", "$root/cli-home")
+            cli_st.clipboard = ClipboardHistory.new()
+            cli_st.overrides.clip_cli_access = true
+            cli_st.overrides.clip_retention = ClipRetention.Forever
+            let cli_vs = LauncherViewState.new()
+            let req = ctl_req_json("import", CtlImportArgs { path: export_path.clone(), clipboard_only: true })
+            assert ctl_response_is_ok(ctl_dispatch_live(mut cli_st, mut cli_vs, host, req, 2))
+            assert OcrLog.take() == [pending_png.clone()]
+
+            // 3. Encrypted live import skips OCR in both routes.
+            let enc_st = test_launcher(ViewMode.Clipboard, false)
+            enc_st.platform = Platform.MacOS
+            enc_st.home = resolve_store_home("/fixture", "$root/enc-home")
+            enc_st.clipboard = ClipboardHistory.new()
+            enc_st.overrides.clip_retention = ClipRetention.Forever
+            assert app_save_clipboard(enc_st)
+            app_toggle_clip_encrypt(mut enc_st, host, 3)
+            assert enc_st.overrides.clip_encrypt
+            let enc_vs = LauncherViewState.new()
+            app_import_clipboard(mut enc_st, mut enc_vs, host, batch.clips, 4)
+            assert OcrLog.take().len() == 0
+
+            let enc_cli = test_launcher(ViewMode.Clipboard, false)
+            enc_cli.platform = Platform.MacOS
+            enc_cli.home = resolve_store_home("/fixture", "$root/enc-cli-home")
+            enc_cli.clipboard = ClipboardHistory.new()
+            enc_cli.overrides.clip_cli_access = true
+            enc_cli.overrides.clip_retention = ClipRetention.Forever
+            assert app_save_clipboard(enc_cli)
+            app_toggle_clip_encrypt(mut enc_cli, host, 5)
+            assert enc_cli.overrides.clip_encrypt
+            let enc_cli_vs = LauncherViewState.new()
+            let enc_req = ctl_req_json("import", CtlImportArgs { path: export_path, clipboard_only: true })
+            assert ctl_response_is_ok(ctl_dispatch_live(mut enc_cli, mut enc_cli_vs, host, enc_req, 6))
+            assert OcrLog.take().len() == 0
         }
     }
 }

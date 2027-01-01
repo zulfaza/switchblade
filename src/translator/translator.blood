@@ -75,6 +75,17 @@ pub enum TrEngine {
     None,
     OpenCode,
     Google,
+    Apple,
+}
+
+/// Terminal outcome of one offline Apple (on-device) translation request.
+@derive(Eq)
+pub enum TrAppleReply {
+    Text { seq: u64, text: str },
+    NotInstalled { seq: u64 },
+    Unsupported { seq: u64 },
+    Unavailable { seq: u64 },
+    Failed { seq: u64 },
 }
 
 /// Terminal outcome of one Google Translate fallback request.
@@ -97,6 +108,10 @@ pub struct TranslatorState {
     pub status: TrStatus = TrStatus.Idle
     pub engine: TrEngine = TrEngine.None
     pub opencode_only: bool = false
+    /// When true, route every translation solely through Apple's offline Translation framework.
+    pub apple_on_device: bool = false
+    /// True when the running OS supports offline Apple Translation (macOS 26+).
+    pub apple_available: bool = false
     pub prefs_unreadable: bool = false
     /// True while text loaded on live entry is staged and waiting for an explicit submit or edit.
     pub awaiting_submit: bool = false
@@ -207,8 +222,8 @@ priv fn tr_is_fence_close(line: str, min_len: u64) -> bool {
 
 /// Clean an OpenCode translation reply: strip one wrapping backtick fence only when no earlier
 /// line closes it (keeping separate fenced blocks around prose intact), else delegate to
-/// `ai_clean_answer` for trimming and outer quote stripping.
-priv fn tr_clean_answer(raw: str) -> str {
+/// `ai_clean_answer` for trimming and outer quote stripping (preserving quotes present in `source`).
+priv fn tr_clean_answer(raw: str, source: str) -> str {
     let t = std.text.trim(raw)
     if t.starts_with("```") && t.ends_with("```") && t.len() >= 6 {
         let open_len: u64 = 0
@@ -231,7 +246,7 @@ priv fn tr_clean_answer(raw: str) -> str {
         }
         return t
     }
-    ai_clean_answer(t)
+    ai_clean_answer(t, source)
 }
 
 /// A fresh local pending handle per translation; replaced by the server-minted session ID once created.
@@ -314,6 +329,73 @@ pub fn TranslatorState.apply_google(mut tr: TranslatorState, reply: TrGoogleRepl
     true
 }
 
+/// Parse a `TR_V1\t<seq>\t<STATUS>\n<payload>` reply from `switchblade_mac_translate_read`.
+priv fn tr_parse_apple(raw: str) -> Option<TrAppleReply> {
+    let nl = (try std.text.find(raw, "\n")).ok() ?? return .None
+    let hdr = raw[0..nl].clone()
+    let parts = std.text.split(hdr, "\t")
+    if parts.len() != 3 || parts[0] != "TR_V1" { return .None }
+    let seq = (try std.num.parse_u64(parts[1])).ok() ?? return .None
+    if seq == 0 { return .None }
+    let body = raw[(nl + 1)..raw.len()].clone()
+    match parts[2] {
+        "OK" => if body.len() > 0 { .Some(TrAppleReply.Text { seq, text: body }) } else { .Some(TrAppleReply.Failed { seq }) }
+        "NOT_INSTALLED" => .Some(TrAppleReply.NotInstalled { seq })
+        "UNSUPPORTED" => .Some(TrAppleReply.Unsupported { seq })
+        "UNAVAILABLE" => .Some(TrAppleReply.Unavailable { seq })
+        "ERROR" => .Some(TrAppleReply.Failed { seq })
+        _ => .None
+    }
+}
+
+/// Honest local error copy when Apple (on-device) translation cannot run on this OS.
+priv fn tr_apple_unavailable_error(mod_sym: str) -> str {
+    "Apple (on-device) translation requires macOS 26 or later. Press ${mod_sym}K to switch providers."
+}
+
+/// Apply an offline Apple (on-device) reply to the run it answers. False for a stale or foreign
+/// reply; never switches providers or starts a network fallback.
+pub fn TranslatorState.apply_apple(mut tr: TranslatorState, reply: TrAppleReply, mod_sym: str) -> bool {
+    let seq = match reply {
+        TrAppleReply.Text { seq, .. } => seq
+        TrAppleReply.NotInstalled { seq } => seq
+        TrAppleReply.Unsupported { seq } => seq
+        TrAppleReply.Unavailable { seq } => seq
+        TrAppleReply.Failed { seq } => seq
+    }
+    if !tr.apple_on_device || seq != tr.seq || tr.status != TrStatus.Translating || tr.engine != TrEngine.Apple {
+        return false
+    }
+    let src_name = tr_lang_name(tr.pending.src)
+    let dst_name = tr_lang_name(tr.pending.dst)
+    match reply {
+        TrAppleReply.Text { text, .. } => {
+            tr.result = text.clone()
+            tr.detected = ""
+            tr.result_key = tr.pending.key()
+            tr.status = TrStatus.Ready
+            tr.error = ""
+        }
+        TrAppleReply.NotInstalled { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = "$src_name to $dst_name isn't downloaded. Install it in System Settings > General > Language & Region > Translation Languages."
+        }
+        TrAppleReply.Unsupported { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = "Apple (on-device) doesn't support $src_name to $dst_name."
+        }
+        TrAppleReply.Unavailable { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = tr_apple_unavailable_error(mod_sym)
+        }
+        TrAppleReply.Failed { .. } => {
+            tr.status = TrStatus.Failed
+            tr.error = "Apple (on-device) couldn't translate this text. Press Return to retry."
+        }
+    }
+    true
+}
+
 /// Swap languages: the translation becomes the source (returned for the editor) and the target
 /// the source language. A detected source becomes the target; with nothing detected, English (or
 /// Spanish when English is the new source).
@@ -338,26 +420,37 @@ pub fn TranslatorState.swap(mut tr: TranslatorState) -> str {
     tr.source.clone()
 }
 
-/// `translator.tsv`: `v1<TAB>source code<TAB>target code` with an optional OpenCode-only flag.
+/// `translator.tsv`: `v1<TAB>source code<TAB>target code` with an optional provider policy.
 priv fn tr_prefs_encode(tr: TranslatorState) -> str {
-    let policy = if tr.opencode_only { "\topencode-only" } else { "" }
+    let policy = if tr.apple_on_device && tr.opencode_only {
+        "\tapple-on-device+opencode-only"
+    } else if tr.apple_on_device {
+        "\tapple-on-device"
+    } else if tr.opencode_only {
+        "\topencode-only"
+    } else {
+        ""
+    }
     "v1\t${tr_lang_code(tr.src_lang)}\t${tr_lang_code(tr.dst_lang)}$policy\n"
 }
 
-/// Restore the remembered languages and fallback policy; unknown language codes and a Detect
+/// Restore the remembered languages and provider policy; unknown language codes and a Detect
 /// Language target are ignored. Short, malformed, multi-line, non-v1, or unknown-policy records
 /// fail closed to OpenCode-only and mark `prefs_unreadable` so saves never overwrite the file.
 priv fn tr_prefs_decode(mut tr: TranslatorState, raw: str) {
     let trimmed = if raw.ends_with("\n") { strip_cr(raw[0..raw.len() - 1].clone()) } else { raw.clone() }
     let parts = std.text.split(trimmed, "\t")
-    let valid_cols = parts.len() == 3 || (parts.len() == 4 && parts[3] == "opencode-only")
+    let valid_policy = parts.len() == 4 && (parts[3] == "opencode-only" || parts[3] == "apple-on-device" || parts[3] == "apple-on-device+opencode-only")
+    let valid_cols = parts.len() == 3 || valid_policy
     if !valid_cols || parts[0] != "v1" || std.text.contains(trimmed, "\n") || std.text.contains(trimmed, "\r") {
         tr.prefs_unreadable = true
         tr.opencode_only = true
         return ()
     }
     tr.prefs_unreadable = false
-    tr.opencode_only = parts.len() == 4
+    let pol = if parts.len() == 4 { parts[3] } else { "" }
+    tr.opencode_only = pol == "opencode-only" || pol == "apple-on-device+opencode-only"
+    tr.apple_on_device = pol == "apple-on-device" || pol == "apple-on-device+opencode-only"
     if tr_lang_find(parts[1]) is .Some(s) { tr.src_lang = s }
     if tr_lang_find(parts[2]) is .Some(d) && d != TR_LANG_DETECT { tr.dst_lang = d }
 }

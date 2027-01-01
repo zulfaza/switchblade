@@ -43,23 +43,21 @@ priv fn clip_utf8_ceil(s: str, min_bytes: u64, limit: u64) -> u64 {
     }
 }
 
-/// Collapse ASCII whitespace runs into single spaces, stopping once `max_bytes` are gathered.
-priv fn clip_collapse_whitespace(text: str, max_bytes: u64) -> str {
-    let buf = std.bytes.Bytes.with_capacity(max_bytes + 8)
+/// Single-line whitespace-collapsed preview, truncated on a UTF-8 boundary to at most 96 bytes.
+priv fn clip_make_preview(text: str) -> str {
     let n: u64 = text.len()
-    loop (i: u64 = 0, need_space: bool = false) {
-        if buf.len() >= max_bytes {
-            break
-        }
+    let first: u64 = clip_skip_spaces(text, 0)
+    if first >= n { return "" }
+    let max_bytes: u64 = CLIP_PREVIEW_MAX_BYTES + 1
+    let cap: u64 = std.num.min(n - first, max_bytes + 4)
+    let buf = std.text.Builder.with_capacity(cap)
+    loop (i: u64 = first, need_space: bool = false) {
+        if buf.len() >= max_bytes { break }
         let start: u64 = clip_skip_spaces(text, i)
-        if start >= n {
-            break
-        }
+        if start >= n { break }
         if need_space {
             buf.push_byte(' ')
-        }
-        if buf.len() >= max_bytes {
-            break
+            if buf.len() >= max_bytes { break }
         }
         let room: u64 = max_bytes - buf.len()
         let bound: u64 = start + room + 4
@@ -72,19 +70,15 @@ priv fn clip_collapse_whitespace(text: str, max_bytes: u64) -> str {
         buf.push_str(text[start..take_end])
         continue(take_end, true)
     }
-    bytes_into_str(buf)
-}
-
-/// Single-line whitespace-collapsed preview, truncated on a UTF-8 boundary to at most 96 bytes.
-priv fn clip_make_preview(text: str) -> str {
-    let collapsed: str = clip_collapse_whitespace(text, CLIP_PREVIEW_MAX_BYTES + 1)
-    if collapsed.len() <= CLIP_PREVIEW_MAX_BYTES {
-        collapsed
-    } else {
-        let cut: u64 = utf8_floor(collapsed, CLIP_PREVIEW_MAX_BYTES - CLIP_ELLIPSIS_BYTES)
-        let head: str = std.text.trim_end(collapsed[0..cut])
-        "${head}…"
+    if buf.len() > CLIP_PREVIEW_MAX_BYTES {
+        let cut: u64 = buf.floor_char_boundary(CLIP_PREVIEW_MAX_BYTES - CLIP_ELLIPSIS_BYTES)
+        while cut > 0 && std.text.is_ascii_space(buf.byte(cut - 1)) {
+            cut = cut - 1
+        }
+        buf.truncate(cut)
+        buf.push_str("…")
     }
+    buf.finish()
 }
 
 priv fn clip_relative_time(copied_at_s: i64, now_s: i64) -> str {
@@ -105,9 +99,27 @@ priv fn clip_relative_time(copied_at_s: i64, now_s: i64) -> str {
     }
 }
 
-/// Drops carriage returns and expands tabs in O(N) into one Bytes buffer so UTF-8 is never split.
+/// True when `line` contains a carriage return or tab that `clip_normalize_line` must rewrite.
+priv fn clip_line_needs_norm(line: str) -> bool {
+    let n: u64 = line.len()
+    std.text.find_byte_in(line, 0, n, '\r') < n || std.text.find_byte_in(line, 0, n, '\t') < n
+}
+
+/// End offset of `text` with at most one trailing `'\n'` stripped.
+priv fn clip_preview_body_end(text: str) -> u64 {
+    let n: u64 = text.len()
+    if n > 0 && text.byte(n - 1) == '\n' { n - 1 } else { n }
+}
+
+/// End offset of `text[pos..nl]` with a single trailing `'\r'` dropped so CRLF lines borrow cleanly.
+priv fn clip_trim_cr_end(text: str, pos: u64, nl: u64) -> u64 {
+    if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+}
+
+/// Drops carriage returns and expands tabs in O(N) into one buffer so UTF-8 is never split.
 priv fn clip_normalize_line(line: str) -> str {
-    let buf = std.bytes.Bytes.with_capacity(line.len())
+    if !clip_line_needs_norm(line) { return clip_copy(line) }
+    let buf = std.text.Builder.with_capacity(line.len() + 8)
     let run: u64 = 0
     for i: u64 in 0..line.len() {
         let b: u8 = line.byte(i)
@@ -118,18 +130,26 @@ priv fn clip_normalize_line(line: str) -> str {
         }
     }
     if line.len() > run { buf.push_str(line[run..line.len()]) }
-    bytes_into_str(buf)
+    buf.finish()
 }
 
-/// Byte offset after `n` scalars from `from`, clamped to the end of `s`.
+/// Byte offset after `n` extended grapheme clusters from `from`, clamped to the end of `s`,
+/// so wrapping never separates a base character from its combining vowel or tone marks.
 priv fn clip_advance_chars(s: str, from: u64, n: u64) -> u64 {
     loop (at: u64 = from, left: u64 = n) {
         if at >= s.len() || left == 0 {
             break at
         } else {
-            continue(clip_utf8_ceil(s, at + 1, s.len()), left - 1)
+            continue(ti_next_char(s, at), left - 1)
         }
     }
+}
+
+/// Largest extended grapheme cluster boundary in `s` at or before `pos`.
+priv fn clip_floor_grapheme(s: str, pos: u64) -> u64 {
+    if pos == 0 || pos >= s.len() { return std.num.min(pos, s.len()) }
+    let prev = ti_prev_char(s, pos)
+    if ti_next_char(s, prev) == pos { pos } else { prev }
 }
 
 /// Last space in `(first non-space after start, cut]`, so a wrap never splits a word or drops indentation.
@@ -173,10 +193,7 @@ priv fn clip_wrap_into(mut out: Vec<str>, line: str, max_lines: u64, cols: u64) 
     }
 }
 
-/// Number of preview rows a single newline-free `piece` wraps into at `max_cols`, matching `clip_wrap_into`.
-priv fn clip_wrapped_line_count(piece: str, max_cols: u64) -> u64 {
-    let cols: u64 = std.num.max(max_cols, 1)
-    let line: str = clip_normalize_line(piece)
+priv fn clip_wrapped_norm_count(line: str, cols: u64) -> u64 {
     if line.len() == 0 { return 1 }
     let rows: u64 = 0
     loop (start: u64 = 0) {
@@ -193,6 +210,14 @@ priv fn clip_wrapped_line_count(piece: str, max_cols: u64) -> u64 {
     rows
 }
 
+/// Number of preview rows a single newline-free `piece` wraps into at `max_cols`, matching `clip_wrap_into`.
+priv fn clip_wrapped_line_count(piece: str, max_cols: u64) -> u64 {
+    let cols: u64 = std.num.max(max_cols, 1)
+    if !clip_line_needs_norm(piece) { return clip_wrapped_norm_count(piece, cols) }
+    let line: str = clip_normalize_line(piece)
+    clip_wrapped_norm_count(line, cols)
+}
+
 /// Preview-pane lines for `text`: split on newlines, carriage returns dropped, tabs as two spaces, and long lines
 /// wrapped at a space when one fits, else hard-cut on a UTF-8 boundary, to at most `max_cols` scalars
 /// per line and `max_lines` lines. One trailing newline adds no blank line.
@@ -200,13 +225,19 @@ priv fn clip_preview_lines(text: str, max_lines: u64, max_cols: u64) -> Vec<str>
     let out: Vec<str> = []
     let cols: u64 = std.num.max(max_cols, 1)
     if text.len() > 0 && max_lines > 0 {
-        let body: str = if std.text.ends_with(text, "\n") { text[0..(text.len() - 1)].clone() } else { text.clone() }
-        let pieces: Vec<str> = std.text.split(body, "\n")
-        for piece in pieces {
-            if out.len() < max_lines {
+        let end_all: u64 = clip_preview_body_end(text)
+        let pos: u64 = 0
+        while out.len() < max_lines {
+            let nl: u64 = std.text.find_byte_in(text, pos, end_all, '\n')
+            let piece = text[pos..clip_trim_cr_end(text, pos, nl)]
+            if !clip_line_needs_norm(piece) {
+                clip_wrap_into(mut out, piece, max_lines, cols)
+            } else {
                 let line: str = clip_normalize_line(piece)
                 clip_wrap_into(mut out, line, max_lines, cols)
             }
+            if nl >= end_all { break () }
+            pos = nl + 1
         }
     }
     out
@@ -220,7 +251,7 @@ priv fn clip_fit_wrap_cut(line: str, start: u64, max_cols: u64, max_w: f32, size
     if view_text_w(seg, size, weight) <= max_w {
         cand
     } else {
-        let fit = view_fit_prefix_end(seg, seg.len(), max_w, size, weight)
+        let fit = clip_floor_grapheme(seg, view_fit_prefix_end(seg, seg.len(), max_w, size, weight))
         if fit == 0 { ti_next_char(line, start) } else { start + fit }
     }
 }
@@ -250,17 +281,51 @@ priv fn clip_wrap_into_w(mut out: Vec<str>, line: str, max_lines: u64, max_cols:
     }
 }
 
+priv fn clip_wrapped_norm_count_w(line: str, cols: u64, max_w: f32, size: f32, weight: u64) -> u64 needs { TextMeasure } {
+    if line.len() == 0 { return 1 }
+    let rows: u64 = 0
+    loop (start: u64 = 0) {
+        if start >= line.len() { break }
+        rows = rows + 1
+        let cut: u64 = clip_fit_wrap_cut(line, start, cols, max_w, size, weight)
+        if cut >= line.len() { break }
+        if clip_last_space(line, start, cut) is .Some(sp) {
+            continue(clip_skip_spaces(line, sp))
+        } else {
+            continue(cut)
+        }
+    }
+    rows
+}
+
+/// Number of preview rows a single newline-free `piece` wraps into within `max_cols` scalars and
+/// `max_w` measured points at `(size, weight)`, matching `clip_wrap_into_w`.
+priv fn clip_wrapped_line_count_w(piece: str, max_cols: u64, max_w: f32, size: f32, weight: u64) -> u64 needs { TextMeasure } {
+    let cols: u64 = std.num.max(max_cols, 1)
+    if !clip_line_needs_norm(piece) { return clip_wrapped_norm_count_w(piece, cols, max_w, size, weight) }
+    let line: str = clip_normalize_line(piece)
+    clip_wrapped_norm_count_w(line, cols, max_w, size, weight)
+}
+
 /// Like `clip_preview_lines`, additionally capping each wrapped row to `max_w` measured points
 /// at `(size, weight)` so wide glyphs wrap cleanly instead of overflowing the pane.
 priv fn clip_preview_lines_w(text: str, max_lines: u64, max_cols: u64, max_w: f32, size: f32, weight: u64) -> Vec<str> needs { TextMeasure } {
     let out: Vec<str> = []
     let cols: u64 = std.num.max(max_cols, 1)
     if text.len() > 0 && max_lines > 0 {
-        let body: str = if std.text.ends_with(text, "\n") { text[0..(text.len() - 1)].clone() } else { text.clone() }
-        for piece in std.text.split(body, "\n") {
-            if out.len() >= max_lines { break () }
-            let line: str = clip_normalize_line(piece)
-            clip_wrap_into_w(mut out, line, max_lines, cols, max_w, size, weight)
+        let end_all: u64 = clip_preview_body_end(text)
+        let pos: u64 = 0
+        while out.len() < max_lines {
+            let nl: u64 = std.text.find_byte_in(text, pos, end_all, '\n')
+            let piece = text[pos..clip_trim_cr_end(text, pos, nl)]
+            if !clip_line_needs_norm(piece) {
+                clip_wrap_into_w(mut out, piece, max_lines, cols, max_w, size, weight)
+            } else {
+                let line: str = clip_normalize_line(piece)
+                clip_wrap_into_w(mut out, line, max_lines, cols, max_w, size, weight)
+            }
+            if nl >= end_all { break () }
+            pos = nl + 1
         }
     }
     out

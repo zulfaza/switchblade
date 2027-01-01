@@ -206,9 +206,9 @@ static NSArray *hk_keyboards(IOHIDEventSystemClientRef client) {
     return keyboards;
 }
 
-// Same order as HYPERKEY_KEYS in hyperkey.blood: Caps Lock, right ⌘ ⌥ ⌃ ⇧, left ⌘ ⌥ ⌃ ⇧.
+// Same order as HYPERKEY_KEYS in hyperkey.blood: Caps Lock, right ⌘ ⌥ ⇧ ⌃, left ⌘ ⌥ ⌃ ⇧.
 static const uint64_t HK_SOURCES[] = {
-    0x700000039, 0x7000000E7, 0x7000000E6, 0x7000000E4, 0x7000000E5,
+    0x700000039, 0x7000000E7, 0x7000000E6, 0x7000000E5, 0x7000000E4,
     0x7000000E3, 0x7000000E2, 0x7000000E0, 0x7000000E1,
 };
 #define HK_SOURCE_COUNT (sizeof(HK_SOURCES) / sizeof(HK_SOURCES[0]))

@@ -19,6 +19,7 @@ static int32_t g_calendar_read_done = 0;
 
 uint64_t switchblade_mac_ax_is_trusted(void) { return 0; }
 uint64_t gui2_contacts_perm_bits(void) { return 0; }
+uint64_t gui2_media_perm_bits(void) { return 0; }
 uint64_t switchblade_desktop_live_host(uint64_t host) { return host; }
 void switchblade_desktop_notify_host(uint64_t host, int32_t menu_a) {
     (void)host;

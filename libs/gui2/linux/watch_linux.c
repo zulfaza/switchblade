@@ -34,9 +34,21 @@ static uint64_t mono_ms(void) {
 // Debounced flush: every queued path is re-stat'ed, so bitmask history can't lie
 // ============================================================================
 static void scan_apps(LinuxWatch *w) {
+    if (!w->apps_scratch) {
+        w->apps_scratch = (uint8_t *)malloc(WL_APPS_TSV_CAP);
+        if (!w->apps_scratch) return;
+    }
     uint64_t n = gui2_linux_scan_apps_buf(w->apps_scratch, WL_APPS_TSV_CAP);
+    if (n > WL_APPS_TSV_CAP) n = WL_APPS_TSV_CAP;
     pthread_mutex_lock(&w->mu);
-    memcpy(w->apps_buf, w->apps_scratch, (size_t)n);
+    if (n > 0 && !w->apps_buf) {
+        w->apps_buf = (uint8_t *)malloc(WL_APPS_TSV_CAP);
+        if (!w->apps_buf) {
+            pthread_mutex_unlock(&w->mu);
+            return;
+        }
+    }
+    if (n > 0) memcpy(w->apps_buf, w->apps_scratch, (size_t)n);
     w->apps_len = (size_t)n;
     w->apps_pending = true;
     pthread_mutex_unlock(&w->mu);
@@ -49,6 +61,10 @@ static void flush_files(LinuxWatch *w) {
     bool full = w->files_full;
     size_t rec = 0;
     size_t off = 0;
+    if (!full && w->pending_len > 0 && !w->files_scratch) {
+        w->files_scratch = (uint8_t *)malloc(WL_FILES_TSV_CAP);
+        if (!w->files_scratch) full = true;
+    }
     while (!full && off < w->pending_len) {
         uint8_t *nl = (uint8_t *)memchr(w->pending + off, '\n', w->pending_len - off);
         if (!nl) break;
@@ -76,21 +92,24 @@ static void flush_files(LinuxWatch *w) {
     w->files_full = false;
     w->files_dirty = false;
 
+    bool dropped = false;
     pthread_mutex_lock(&w->mu);
-    if (full) {
-        memcpy(w->files_buf, "F\t\n", 3);
-        w->files_len = 3;
-    } else if (rec > 0) {
-        if (w->files_len + rec > WL_FILES_TSV_CAP) {
+    if ((full || rec > 0) && !w->files_buf) {
+        w->files_buf = (uint8_t *)malloc(WL_FILES_TSV_CAP);
+        if (!w->files_buf) dropped = true;
+    }
+    if (!dropped) {
+        if (full || (rec > 0 && w->files_len + rec > WL_FILES_TSV_CAP)) {
             memcpy(w->files_buf, "F\t\n", 3);
             w->files_len = 3;
-        } else {
+        } else if (rec > 0) {
             memcpy(w->files_buf + w->files_len, w->files_scratch, rec);
             w->files_len += rec;
         }
     }
     bool have = w->files_len > 0;
     pthread_mutex_unlock(&w->mu);
+    if (dropped) w->files_full = true;
 
     if (have && !atomic_exchange(&g_files_wake_pending, true)) {
         gui2_linux_shell_post_menu(w->host, GUI2_MENU_FILES_CHANGED, 0);
@@ -190,7 +209,8 @@ static void watch_free(LinuxWatch *w) {
     if (w->stop_pipe[0] >= 0) close(w->stop_pipe[0]);
     if (w->stop_pipe[1] >= 0) close(w->stop_pipe[1]);
     sb_watch_free_roots(w);
-    free(w->ents);
+    sb_watch_free_ents(w);
+    sb_watch_clear_evict(w);
     free(w->wd_map);
     free(w->apps_buf);
     free(w->files_buf);
@@ -203,7 +223,7 @@ static void watch_free(LinuxWatch *w) {
 
 static size_t copy_records(uint8_t *dst, size_t dst_cap, uint8_t *src, size_t *src_len) {
     size_t n = *src_len;
-    if (n == 0) return 0;
+    if (n == 0 || !src) return 0;
     if (n > dst_cap) {
         size_t cut = dst_cap;
         while (cut > 0 && src[cut - 1] != (uint8_t)'\n') cut--;
@@ -276,25 +296,16 @@ uint64_t switchblade_mac_watch_start(
         w->cache_path[n] = 0;
     }
 
+    // Slots >= ent_high stay untouched until allocated; TSV/pending buffers allocate on first use.
     w->ent_cap = WL_ENT_CAP;
-    w->ents = (WatchEnt *)calloc((size_t)w->ent_cap, sizeof(WatchEnt));
+    w->ents = (WatchEnt *)malloc((size_t)w->ent_cap * sizeof(WatchEnt));
     w->wd_map = (int *)malloc((size_t)WL_WD_MAP_CAP * sizeof(int));
-    w->apps_buf = (uint8_t *)malloc(WL_APPS_TSV_CAP);
-    w->files_buf = (uint8_t *)malloc(WL_FILES_TSV_CAP);
-    w->apps_scratch = (uint8_t *)malloc(WL_APPS_TSV_CAP);
-    w->files_scratch = (uint8_t *)malloc(WL_FILES_TSV_CAP);
-    w->pending = (uint8_t *)malloc(WL_PENDING_CAP);
-    if (!w->ents || !w->wd_map || !w->apps_buf || !w->files_buf ||
-        !w->apps_scratch || !w->files_scratch || !w->pending) {
+    if (!w->ents || !w->wd_map) {
         watch_free(w);
         pthread_mutex_unlock(&g_life_mu);
         return 0;
     }
     for (int i = 0; i < WL_WD_MAP_CAP; i++) w->wd_map[i] = -1;
-    for (int i = 0; i < w->ent_cap; i++) {
-        w->ents[i].wd = -1;
-        w->ents[i].app_index = -1;
-    }
     sb_watch_app_dirs_init(w);
 
     w->ino_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -390,7 +401,7 @@ uint64_t switchblade_mac_watch_drain_apps(uint64_t host, uint8_t *buf, uint64_t 
 
     if (w->purge_all) {
         w->purge_all = false;
-        w->evict_count = 0;
+        sb_watch_clear_evict(w);
         pthread_mutex_unlock(&w->mu);
         pthread_mutex_unlock(&g_life_mu);
         gui2_linux_shell_evict_icons(host, NULL, 0, true);
@@ -401,7 +412,7 @@ uint64_t switchblade_mac_watch_drain_apps(uint64_t host, uint8_t *buf, uint64_t 
     for (int i = 0; i < w->evict_count; i++) {
         gui2_linux_shell_evict_icons(host, (const uint8_t *)w->evict[i], (uint32_t)strlen(w->evict[i]), false);
     }
-    w->evict_count = 0;
+    sb_watch_clear_evict(w);
     pthread_mutex_unlock(&w->mu);
     pthread_mutex_unlock(&g_life_mu);
     return (uint64_t)out;

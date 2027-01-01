@@ -87,9 +87,20 @@ priv fn plugin_root_drain_outcome(
     now_ns: u64,
     depth: u32,
 ) -> (bool, bool, bool) needs { AppServices, std.sys.Clock } {
+    let store_dirty = false
+    let secrets_dirty = false
+    for eff in outcome.effects {
+        match eff {
+            .StoreDirty => store_dirty = true
+            .SecretsDirty => secrets_dirty = true
+            _ => ()
+        }
+    }
+    let save_failed = !plugin_root_persist_dirty(mut st, host, ctx, mut inst, store_dirty, secrets_dirty, now_ns)
     let follow_ups: Vec<plugin.Event> = []
     let want_hide = false
     let open_failed = false
+    let clip_failed = false
     let want_yield = false
     for eff in outcome.effects {
         match eff {
@@ -129,6 +140,7 @@ priv fn plugin_root_drain_outcome(
                 let _ = ttl_ms
                 let cctx = PluginClipContext { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
                 let copied = plugin_apply_clip_write(mut st, host, cctx, clip, now_ns)
+                if copied is .Refused { .. } { clip_failed = true }
                 if ctx.origin is .Call { .. } { ext_call_note(mut st, ctx.instance_id, ext_call_clip_note(copied, clip)) }
             }
             .ClipPaste { req_id, clip, hide } => {
@@ -140,13 +152,14 @@ priv fn plugin_root_drain_outcome(
                     follow_ups.push(.PasteDone { id: req_id, result: if copied is .Refused { reason } { .Err(plugin.Error { kind: .Denied, detail: reason.clone() }) } else { .Ok(()) } })
                 } else {
                     let (done, sub_hide) = plugin_apply_clip_paste(mut st, host, cctx, req_id, clip, hide, now_ns)
+                    if done is .Some(.PasteDone { result: .Err(_), .. }) { clip_failed = true }
                     if sub_hide { want_hide = true }
                     if done is .Some(ev) { follow_ups.push(ev) }
                 }
             }
             .Toast { message } => if ctx.origin is .Call { .. } {
                 ext_call_note(mut st, ctx.instance_id, .Toast { text: message.clone() })
-            } else {
+            } else if !clip_failed && !save_failed {
                 plugin_root_toast(mut st, host, ctx.title, ctx.slug, message, now_ns)
             }
             .OpenUrl { url } => {
@@ -174,14 +187,14 @@ priv fn plugin_root_drain_outcome(
             .ClosePanel => {
                 if st.visible { want_hide = true }
             }
-            .StoreDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, mut inst, false)
-            .SecretsDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, mut inst, true)
+            .StoreDirty | .SecretsDirty => ()
             .YieldRequested => { ext_call_yielded(mut st, ctx.instance_id); want_yield = true }
         }
     }
     for ev in outcome.pending_events {
         follow_ups.push(ev.clone())
     }
+    let keep_open = open_failed || clip_failed || save_failed
     if depth < PLUGIN_MAX_EFFECT_DEPTH {
         for ev in follow_ups {
             let turn = plugin_root_turn(st, host, ctx, now_ns)
@@ -190,13 +203,13 @@ priv fn plugin_root_drain_outcome(
                     let (ok, sub_hide, sub_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, next_out, now_ns, depth + 1)
                     if sub_hide { want_hide = true }
                     if sub_yield { want_yield = true }
-                    if !ok { return (false, want_hide && !open_failed, want_yield) }
+                    if !ok { return (false, want_hide && !keep_open, want_yield) }
                 }
-                .Err(_) => return (false, want_hide && !open_failed, want_yield)
+                .Err(_) => return (false, want_hide && !keep_open, want_yield)
             }
         }
     }
-    (true, want_hide && !open_failed, want_yield)
+    (true, want_hide && !keep_open, want_yield)
 }
 
 priv fn plugin_root_close_inline_entry(mut st: LauncherState, host: HostHandle, mut p: InlineProvider) needs { Http, Store } {
@@ -313,8 +326,10 @@ priv fn app_plugin_inline_sync_providers(mut st: LauncherState, host: HostHandle
 
 priv fn app_plugin_root_rebuild_preserving_sel(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     if !(st.mode is ViewMode.Root) { return () }
-    let prev: Option<DisplayRow> = if st.selected < st.rows.len() {
-        .Some(st.rows[st.selected].clone())
+    let prev_sel = st.selected
+    let was_visible = root_row_visible(st, prev_sel)
+    let prev: Option<DisplayRow> = if prev_sel < st.rows.len() {
+        .Some(st.rows[prev_sel].clone())
     } else {
         .None
     }
@@ -327,6 +342,7 @@ priv fn app_plugin_root_rebuild_preserving_sel(mut st: LauncherState, host: Host
             }
         }
     }
+    st.scroll_y = root_scroll_after_refresh(st, prev_sel, st.selected, was_visible)
     st.dirty = true
 }
 

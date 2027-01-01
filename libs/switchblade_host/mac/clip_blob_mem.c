@@ -27,11 +27,13 @@ typedef struct {
     uint8_t *data;
     size_t   len;
     uint64_t stamp;
+    uint64_t put_seq;
 } SbClipBlobSlot;
 
 static SbClipBlobSlot g_cbm_slots[SB_CLIP_BLOB_MAX_SLOTS];
 static size_t         g_cbm_total_bytes = 0u;
 static uint64_t       g_cbm_clock = 0u;
+static uint64_t       g_cbm_put_seq = 0u;
 static bool           g_cbm_capture = false;
 
 void sb_clip_blob_wipe(void *ptr, size_t len) {
@@ -149,9 +151,20 @@ bool sb_clip_blob_put(const char *path, size_t path_len, const uint8_t *data, si
     g_cbm_slots[dst].data = d_copy;
     g_cbm_slots[dst].len = len;
     g_cbm_slots[dst].stamp = ++g_cbm_clock;
+    g_cbm_slots[dst].put_seq = ++g_cbm_put_seq;
+    if (g_cbm_slots[dst].put_seq == 0u) g_cbm_slots[dst].put_seq = ++g_cbm_put_seq;
     g_cbm_total_bytes += len;
     cbm_unlock();
     return true;
+}
+
+uint64_t sb_clip_blob_put_seq(const char *path, size_t path_len) {
+    if (!cbm_path_valid(path, path_len)) return 0u;
+    cbm_lock();
+    size_t idx = cbm_find_locked(path, path_len);
+    uint64_t seq = (idx < SB_CLIP_BLOB_MAX_SLOTS) ? g_cbm_slots[idx].put_seq : 0u;
+    cbm_unlock();
+    return seq;
 }
 
 uint8_t *sb_clip_blob_copy(const char *path, size_t path_len, size_t *out_len) {
@@ -215,6 +228,7 @@ int64_t switchblade_mac_clip_blob_op(
             }
             size_t n = g_cbm_slots[idx].len;
             if (out_cap == 0u) {
+                g_cbm_slots[idx].stamp = ++g_cbm_clock;
                 cbm_unlock();
                 return (int64_t)n;
             }

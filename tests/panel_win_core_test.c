@@ -16,6 +16,12 @@ int main(void) {
     assert(!sb_panel_decode_backdrop(5u << 14, &bd));
     assert(!sb_panel_decode_backdrop(7u << 14, &bd));
 
+    // Effective Light appearance rides preset_id bit 10 (0x400), disjoint from preset/backdrop bits.
+    assert(!sb_panel_decode_light_appearance(0u));
+    assert(!sb_panel_decode_light_appearance(0x3FFu | 0x800u | (3u << 14)));
+    assert(sb_panel_decode_light_appearance(SB_PANEL_KNOB_LIGHT_APPEARANCE_BIT));
+    assert(sb_panel_decode_light_appearance(2u | 0x400u | (2u << 14)));
+
     // Auto and None never extend the DWM frame, even when DWMWA_SYSTEMBACKDROP_TYPE succeeds.
     SbPanelBackdropFrame f = sb_panel_backdrop_frame(SB_PANEL_BACKDROP_NONE, true);
     assert(f.corner == SB_PANEL_CORNER_DONOTROUND && f.frame_margin == 0);

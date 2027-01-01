@@ -509,3 +509,104 @@ test "ext_list_text includes widget-only and hook-only packs without changing co
         }
     }
 }
+
+test "ext_slug_valid and ext_wasm_rel_valid reject Windows reserved device names and keep lookalikes" {
+    let reserved = [
+        "con", "prn", "aux", "nul",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ]
+    assert reserved.len() == 22
+    for name in reserved {
+        assert ext_is_win_reserved_name(name)
+        assert !ext_slug_valid(name)
+        assert ext_slug_invalid_msg("slug", name).contains("reserved Windows device name")
+        assert !ext_wasm_rel_valid("$name.wasm")
+        assert !ext_wasm_rel_valid("$name/plugin.wasm")
+    }
+
+    for upper in ["CON", "Prn", "AUX", "NuL", "COM1", "Com9", "LPT1", "Lpt9", "CONIN$", "conout$"] {
+        assert ext_is_win_reserved_name(upper)
+        assert !ext_slug_valid(upper)
+        assert ext_slug_invalid_msg("slug", upper).contains("reserved Windows device name")
+        assert !ext_wasm_rel_valid("$upper.wasm")
+    }
+    assert !ext_wasm_rel_valid("nul.v1.wasm")
+    assert !ext_wasm_rel_valid("con .wasm")
+    assert !ext_wasm_rel_valid("bin/AUX/plugin.wasm")
+    assert !ext_slug_valid("con.bar")
+    assert !ext_slug_valid("com.example.foo")
+
+    for ok in ["console", "config", "context", "null", "com", "com0", "com10", "lpt", "lpt0", "lpt10", "con-tool", "con-1", "my-con", "my-aux", "prn_2"] {
+        assert !ext_is_win_reserved_name(ok)
+        assert ext_slug_valid(ok)
+        assert ext_wasm_rel_valid("$ok.wasm")
+    }
+    assert ext_wasm_rel_valid("com.example.wasm")
+    assert ext_wasm_rel_valid("bin/plugin.wasm")
+    assert ext_slug_invalid_msg("slug", "Bad-Slug").contains("[a-z0-9][a-z0-9_-]*")
+}
+
+test "manifest validation, ext new, and ext install reject reserved Windows device names cleanly" {
+    for name in ["con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9", "CON"] {
+        let src = "schema = 2\nabi = 1\nslug = \"$name\"\ntitle = \"Bad\"\nversion = \"0.1.0\"\nwasm = \"plugin.wasm\"\n\n[[commands]]\nname = \"open\"\ntitle = \"Open\"\n"
+        let parsed = parse_ext_manifest(src, true)
+        assert !parsed.ok
+        let has_reserved = for d in parsed.diagnostics {
+            if d.code == "ext.manifest.invalid_slug" && d.message.contains("reserved Windows device name") { break true }
+        } else { false }
+        assert has_reserved
+    }
+
+    // Legacy `id` alias and command/argument/widget names share the clear diagnostic, and `wasm` rejects dotted stems.
+    let via_id = parse_ext_manifest("schema = 1\nid = \"aux\"\n[[commands]]\nname = \"open\"\ntitle = \"Open\"\nurl = \"https://example.org\"\n", true)
+    assert !via_id.ok
+    assert via_id.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.invalid_slug" && d.message.contains("reserved Windows device name") })
+
+    let bad_cmd = parse_ext_manifest("schema = 1\nslug = \"ok-pack\"\n[[commands]]\nname = \"con\"\ntitle = \"Con\"\nurl = \"https://example.org\"\n", true)
+    assert !bad_cmd.ok
+    assert bad_cmd.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.invalid_cmd_name" && d.message.contains("reserved Windows device name") })
+
+    let bad_wasm = parse_ext_manifest("schema = 2\nabi = 1\nslug = \"ok-pack\"\nwasm = \"con.wasm\"\n[[commands]]\nname = \"open\"\ntitle = \"Open\"\n", true)
+    assert !bad_wasm.ok
+    assert bad_wasm.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.invalid_wasm" && d.message.contains("reserved Windows device names") })
+
+    let ok_wasm = parse_ext_manifest("schema = 2\nabi = 1\nslug = \"console\"\nwasm = \"com.example.wasm\"\n[[commands]]\nname = \"open\"\ntitle = \"Open\"\n", true)
+    assert ok_wasm.ok
+
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Extensions.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-ext-cli-reserved-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+
+            let parent = "$tmp/new-out"
+            std.sys.Fs.make_dir_all(parent)?
+            for name in ["con", "prn", "aux", "nul", "com1", "lpt1", "CON"] {
+                assert ext_cli_new(["ext", "new", name.clone(), "--dir", parent.clone()]) == 2
+            }
+            assert std.sys.Fs.list(parent)?.len() == 0
+
+            // Lookalike slug still scaffolds normally.
+            assert ext_cli_new(["ext", "new", "console", "--dir", parent.clone()]) == 0
+            assert std.sys.Fs.list(parent)?.len() == 1
+
+            let home = resolve_store_home("", "$tmp/store")
+            let ext_root = host_extensions_dir(home)
+            std.sys.Fs.make_dir_all(ext_root)?
+            let minimal: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+
+            let src_dir = "$tmp/src-reserved"
+            let target = ExtCliTarget { home: home.clone(), sock: "" }
+            std.sys.Fs.make_dir_all(src_dir)?
+            let (bad_toml, bad_manifest) = ext_cli_test_manifest("con", "Con", "0.1.0", "plugin.wasm")
+            std.sys.Fs.write("$src_dir/switchblade.toml", std.bytes.of_str(bad_toml))?
+            std.sys.Fs.write("$src_dir/plugin.wasm", minimal)?
+
+            assert ext_cli_install(["ext", "install", src_dir, "--yes"], target) == 1
+            assert ext_cli_finish_install(target, bad_toml, bad_manifest, minimal, true) == 1
+            assert ext_cli_remove(["ext", "remove", "con"], target) == 2
+            assert std.sys.Fs.list(ext_root)?.len() == 0
+        }
+    }
+}

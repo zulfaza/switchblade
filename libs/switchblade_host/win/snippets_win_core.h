@@ -1,4 +1,4 @@
-// Pure rules for the Windows snippet auto-expander: executable allow/deny lists, the bounded
+// Pure rules for the Windows snippet auto-expander: executable denylist, the bounded
 // caret-local keyword match, and TSV unescaping. No Win32 or UIA, so tests/snippets_win_core_test.c
 // can compile and exercise this policy without a desktop or live input.
 #pragma once
@@ -51,8 +51,18 @@ static inline bool snip_exe_in_list(const char *stem, const char *const *list, s
     return false;
 }
 
-// Recognized Windows text editors. Unknown windows, terminal hosts, credential UI and every field not
-// backed by a text pattern stay untouched; the allowlist is deliberately conservative.
+static inline bool snip_has_exe_ext(const char *base) {
+    if (!base) return false;
+    size_t len = strlen(base);
+    return len > 4u && snip_ascii_ieq(base + len - 4u, ".exe");
+}
+
+// Conservative executable denylist for UIA-only snippet expansion. Fails closed on missing or
+// non-.exe names and skips Switchblade itself, password managers and auth/key tools, Windows
+// credential/security/lock UI, remote desktop/VM consoles, and terminals/shells (where sudo/SSH
+// prompts are not marked IsPassword in UIA). Every other named .exe is still gated in
+// snippets_win.c by matching foreground PID, non-password, visible, enabled, editable Edit or
+// Document control type, and a working IUIAutomationTextPattern.
 static inline SnipExeClass snip_exe_class(const char *exe_or_path) {
     static const char *const self_names[] = {
         "switchblade.exe",
@@ -60,7 +70,7 @@ static inline SnipExeClass snip_exe_class(const char *exe_or_path) {
         "switchblade dev.exe",
     };
     // Keep aligned with clip_exe_is_password_manager() in clip_win.c and
-    // default_clip_ignored_apps_for() in src/clipboard/clip_policy.blood.
+    // default_clip_ignored_apps_for() in src/clipboard/clip_policy.blood, plus auth/key tools.
     static const char *const password_managers[] = {
         "1password.exe", "1password7.exe", "1password8.exe", "1password-beta.exe",
         "keepass.exe", "keepass2.exe", "keepassxc.exe", "keepassxc-proxy.exe",
@@ -68,25 +78,36 @@ static inline SnipExeClass snip_exe_class(const char *exe_or_path) {
         "keeper.exe", "keepersecurity.exe", "roboform.exe", "stickypassword.exe",
         "sticky_password.exe", "sticky-password.exe", "passwords.exe", "passwordsafe.exe",
         "deadbolt.exe", "protonpass.exe", "nordpass.exe", "buttercup.exe", "pass.exe",
+        "authy desktop.exe", "ente_auth.exe", "yubico-authenticator.exe",
+        "pinentry.exe", "pinentry-w32.exe", "pinentry-qt.exe", "pinentry-gtk-2.exe",
+        "kleopatra.exe", "pageant.exe",
     };
-    static const char *const editors[] = {
-        "notepad.exe", "notepad++.exe", "wordpad.exe", "sublime_text.exe",
-        "code.exe", "code - insiders.exe", "cursor.exe", "windsurf.exe", "zed.exe",
-        "devenv.exe", "idea64.exe", "pycharm64.exe", "webstorm64.exe",
-        "rider64.exe", "goland64.exe", "clion64.exe", "phpstorm64.exe", "datagrip64.exe",
-        "rubymine64.exe", "androidstudio64.exe", "fleet.exe",
-        "winword.exe", "onenote.exe", "thunderbird.exe", "outlook.exe",
-        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "vivaldi.exe", "opera.exe", "arc.exe",
-        "slack.exe", "discord.exe", "teams.exe", "ms-teams.exe",
-        "notion.exe", "obsidian.exe", "logseq.exe", "typora.exe", "evernote.exe",
-        "rstudio.exe",
+    // Windows credential, security, and shell-lock UI, plus remote desktop and VM consoles that
+    // do not reliably expose host UIA password-field metadata.
+    static const char *const credential_and_remote[] = {
+        "credentialuibroker.exe", "credentialui.exe", "consent.exe", "logonui.exe",
+        "lockapp.exe", "useraccountbroker.exe", "lsass.exe", "winlogon.exe",
+        "sihost.exe", "securityhealthsystray.exe", "smartscreen.exe",
+        "mstsc.exe", "vmconnect.exe", "msrdcw.exe",
+    };
+    // Terminals, shells, and console hosts.
+    static const char *const terminals[] = {
+        "windowsterminal.exe", "wt.exe", "openconsole.exe", "conhost.exe",
+        "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "wsl.exe", "wslhost.exe",
+        "mintty.exe", "alacritty.exe", "wezterm-gui.exe", "wezterm.exe",
+        "kitty.exe", "ghostty.exe", "hyper.exe", "tabby.exe", "terminus.exe",
+        "conemu.exe", "conemu64.exe", "cmder.exe", "putty.exe", "kitty_portable.exe",
+        "mobaxterm.exe", "warp.exe", "rio.exe", "contour.exe", "termius.exe",
+        "securecrt.exe", "xshell.exe", "fluentterminal.systemtray.exe",
+        "git-bash.exe", "sh.exe",
     };
     const char *base = snip_base_name(exe_or_path);
-    if (!base || !base[0]) return SNIP_EXE_UNSUPPORTED;
+    if (!base || !base[0] || !snip_has_exe_ext(base)) return SNIP_EXE_UNSUPPORTED;
     if (snip_exe_in_list(base, self_names, sizeof(self_names) / sizeof(self_names[0]))) return SNIP_EXE_SELF;
     if (snip_exe_in_list(base, password_managers, sizeof(password_managers) / sizeof(password_managers[0]))) return SNIP_EXE_PASSWORD_MANAGER;
-    if (snip_exe_in_list(base, editors, sizeof(editors) / sizeof(editors[0]))) return SNIP_EXE_SUPPORTED;
-    return SNIP_EXE_UNSUPPORTED;
+    if (snip_exe_in_list(base, credential_and_remote, sizeof(credential_and_remote) / sizeof(credential_and_remote[0]))) return SNIP_EXE_UNSUPPORTED;
+    if (snip_exe_in_list(base, terminals, sizeof(terminals) / sizeof(terminals[0]))) return SNIP_EXE_UNSUPPORTED;
+    return SNIP_EXE_SUPPORTED;
 }
 
 static inline bool snip_multiline_editor(const char *exe) {

@@ -72,17 +72,6 @@ priv fn timer_item_name(it: TimerItem) -> str {
     if it.label.len() > 0 { it.label.clone() } else { it.kind.default_label() }
 }
 
-/// Elapsed seconds for a stopwatch: accumulated `left_s` plus the active segment while running.
-@budget(max_heap_allocs: 0)
-priv fn timer_item_elapsed(it: TimerItem, now_s: i64) -> i64 {
-    let base = std.num.max(it.left_s, 0)
-    if it.run == TimerRun.Running {
-        base + std.num.max(now_s - it.started_s, 0)
-    } else {
-        base
-    }
-}
-
 /// Schedule a wall-clock alarm or reminder at `ends_s`, clamped to `1s .. ALARM_MAX_S` ahead of `now_s`.
 pub fn TimersState.start_alarm(mut st: TimersState, kind: TimerKind, ends_s: i64, label: str, now_s: i64) -> u32 {
     let k = if kind.is_scheduled() { kind } else { TimerKind.Alarm }
@@ -106,58 +95,18 @@ pub fn TimersState.start_alarm(mut st: TimersState, kind: TimerKind, ends_s: i64
     id
 }
 
-/// Start a running stopwatch at `00:00` and return its id.
-pub fn TimersState.start_stopwatch(mut st: TimersState, label: str, now_s: i64) -> u32 {
-    let name = std.text.trim(label)
-    let id: u32 = st.next_id
-    st.next_id = st.next_id + 1
-    st.items.push(TimerItem {
-        id,
-        label: if name.len() > 0 { name } else { "Stopwatch" },
-        total_s: 0,
-        started_s: now_s,
-        ends_s: 0,
-        left_s: 0,
-        run: TimerRun.Running,
-        notified: false,
-        kind: TimerKind.Stopwatch,
-    })
-    st.selected = st.items.len() - 1
-    st.last_timer = st.selected
-    id
-}
-
-/// Start any parsed `TimerEntrySpec` and return its id.
+/// Start any parsed `TimerEntrySpec` on a whole-second boundary and return its id.
 pub fn TimersState.start_entry(mut st: TimersState, entry: TimerEntrySpec, now_s: i64) -> u32 {
     let id = match entry.kind {
         TimerKind.Countdown => TimersState.start(mut st, entry.secs, entry.label, now_s)
         TimerKind.Alarm | TimerKind.Reminder => TimersState.start_alarm(mut st, entry.kind, entry.ends_s, entry.label, now_s)
-        TimerKind.Stopwatch => TimersState.start_stopwatch(mut st, entry.label, now_s)
+        TimerKind.Stopwatch => TimersState.start_stopwatch_ms(mut st, entry.label, now_s * 1000)
     }
     if entry.due_tz_s is .Some && st.items.len() > 0 {
         let last = st.items.len() - 1
         if st.items[last].id == id { st.items[last].due_tz_s = entry.due_tz_s }
     }
     id
-}
-
-/// Record a lap on a running stopwatch; returns `(lap_number, split_s)` or None when not running / full.
-pub fn TimersState.lap(mut st: TimersState, id: u32, now_s: i64) -> Option<(u64, i64)> {
-    for i: u64 in 0..st.items.len() {
-        if st.items[i].id == id {
-            if st.items[i].kind != TimerKind.Stopwatch || st.items[i].run != TimerRun.Running {
-                return .None
-            }
-            let n = st.items[i].laps.len()
-            if n >= STOPWATCH_MAX_LAPS { return .None }
-            let elapsed = timer_item_elapsed(st.items[i], now_s)
-            let prev = if n > 0 { st.items[i].laps[n - 1] } else { 0 }
-            let split = std.num.max(elapsed - prev, 0)
-            st.items[i].laps.push(elapsed)
-            return .Some((n + 1, split))
-        }
-    }
-    .None
 }
 
 /// Snooze an alarm or reminder by `secs`: from `now_s` once due/done, or added to `ends_s` while
@@ -198,53 +147,6 @@ pub fn TimersState.needs_tick_hz(st: TimersState, visible: bool) -> bool {
         if visible && it.kind.is_scheduled() { return true }
     }
     false
-}
-
-/// Comma-separated cumulative lap seconds for TSV storage.
-priv fn stopwatch_encode_laps(laps: Vec<i64>) -> str {
-    if laps.len() == 0 { return "" }
-    let buf = std.bytes.Bytes.with_capacity(laps.len() * 8)
-    for i: u64 in 0..laps.len() {
-        if i > 0 { buf.push_str(",") }
-        buf.push_str("${laps[i]}")
-    }
-    bytes_into_str(buf)
-}
-
-priv fn stopwatch_decode_laps(raw: str) -> Vec<i64> {
-    let out: Vec<i64> = []
-    let t = std.text.trim(raw)
-    if t.len() == 0 { return out }
-    for part in std.text.split(t, ",") {
-        if out.len() >= STOPWATCH_MAX_LAPS { break () }
-        let v = std.num.parse_i64(std.text.trim(part)) ?? -1
-        if v >= 0 { out.push(v) }
-    }
-    out
-}
-
-priv fn stopwatch_last_split(it: TimerItem) -> Option<(u64, i64)> {
-    let n = it.laps.len()
-    if n == 0 { return .None }
-    let cur = it.laps[n - 1]
-    let prev = if n > 1 { it.laps[n - 2] } else { 0 }
-    .Some((n, std.num.max(cur - prev, 0)))
-}
-
-/// Elapsed clock on the first line, followed by each lap's split and cumulative total.
-priv fn stopwatch_format_laps(it: TimerItem, now_s: i64) -> str {
-    let total = timer_format_clock(timer_item_elapsed(it, now_s))
-    if it.laps.len() == 0 { return total }
-    let buf = std.bytes.Bytes.with_capacity(total.len() + it.laps.len() * 28)
-    buf.push_str(total)
-    let prev: i64 = 0
-    for i: u64 in 0..it.laps.len() {
-        let cum = it.laps[i]
-        let split = std.num.max(cum - prev, 0)
-        buf.push_str("\nLap ${i + 1}: ${timer_format_clock(split)} (${timer_format_clock(cum)})")
-        prev = cum
-    }
-    bytes_into_str(buf)
 }
 
 /// Compact span including days for multi-day alarms/reminders ("4d 2h", "3d", else "2h 15m").
@@ -374,7 +276,7 @@ priv fn alarm_parse_trailing(body: str, words: Vec<(u64, u64)>, lows: Vec<str>, 
                 }
             }
         }
-        if alarm_is_trailing_start(w) {
+        if alarm_is_trailing_start(lows, k, today_z) || cal_clock_at(lows, k) is .Some {
             let (dz, tm, next_i, bad) = alarm_scan_when(lows, k, today_z)
             if bad { return .None }
             if next_i == words.len() && (dz is .Some || tm is .Some) {
@@ -477,7 +379,7 @@ priv fn timer_item_hero_sub(it: TimerItem, now_s: i64, tz_offset_s: i64, fmt: Lo
     if it.kind == TimerKind.Stopwatch {
         let base = if it.run == TimerRun.Paused { "Paused · Stopwatch" } else { "Stopwatch" }
         return match stopwatch_last_split(it) {
-            .Some((n, split)) => "$base · Lap $n (${timer_format_clock(split)})"
+            .Some((n, split_ms)) => "$base · Lap $n (${stopwatch_format_clock(split_ms)})"
             .None => base
         }
     }
@@ -514,7 +416,7 @@ priv fn timer_item_row_meta(it: TimerItem, now_s: i64, tz_offset_s: i64, fmt: Lo
     else { "Ends ${timer_format_wall_clock_in(it.ends_s, due_tz, fmt)}" }
 }
 
-/// Right-aligned clock column text for a non-done row (fits the 76 pt tabular column).
+/// Right-aligned clock column text for a non-done row (fits the tabular row clock column).
 priv fn timer_item_row_clock(it: TimerItem, now_s: i64) -> str {
     let val = timer_item_left(it, now_s)
     if it.kind.is_scheduled() && val >= DT_DAY_S { timer_format_span_compact(val) }
@@ -539,7 +441,7 @@ priv fn timer_entry_preview_parts(entry: TimerEntrySpec, now_s: i64, tz_offset_s
         }
         TimerKind.Stopwatch => {
             let title = if entry.label.len() > 0 { entry.label.clone() } else { "New Stopwatch" }
-            (title, "Counts up from zero", "00:00")
+            (title, "Counts up from zero", "00:00.00")
         }
     }
 }
@@ -624,7 +526,7 @@ priv fn timers_hero_pill_specs_for(it: TimerItem) -> Vec<TimerHeroPillSpec> {
         return [dismiss, second]
     }
     let running = it.run == TimerRun.Running
-    let primary_lbl = if running { "Pause" } else if it.kind == TimerKind.Stopwatch && it.left_s == 0 && it.laps.len() == 0 { "Start" } else { "Resume" }
+    let primary_lbl = if running { "Pause" } else if it.kind == TimerKind.Stopwatch && stopwatch_banked_ms(it) == 0 && it.laps.len() == 0 { "Start" } else { "Resume" }
     let primary = TimerHeroPillSpec {
         key: "p0", action: TimerHeroAction.PauseToggle, w: if running { 78.0 } else { 88.0 },
         label: primary_lbl, symbol: if running { "pause.fill" } else { "play.fill" },
@@ -716,12 +618,14 @@ priv fn timer_build_active_widget(it: TimerItem, now_s: i64, tz_offset_s: i64, f
             if it.kind == TimerKind.Stopwatch {
                 let n = it.laps.len()
                 let trail = if n == 1 { "1 lap" } else if n > 1 { "$n laps" } else { "Stopwatch" }
+                let origin_ms = std.num.max(stopwatch_started_ms(it) - stopwatch_banked_ms(it), 0)
                 return ActiveWidget {
                     kind: WidgetKind.Timer, symbol: sym, title: lbl, detail: "",
-                    badge: timer_format_clock(val), trail,
+                    badge: stopwatch_format_clock(stopwatch_elapsed_ms(it, now_s * 1000)), trail,
                     action_label: "Pause", action_symbol: "pause.fill", ongoing: true,
                     icon_ink: Ink.AccentSoft, live_until_s: 0,
-                    span_from_s: std.num.max(it.started_s - std.num.max(it.left_s, 0), 0),
+                    span_from_s: origin_ms / 1000,
+                    span_from_ms: origin_ms,
                     progress: -1.0, action: WidgetAction.TimerToggle,
                 }
             }
@@ -739,7 +643,13 @@ priv fn timer_build_active_widget(it: TimerItem, now_s: i64, tz_offset_s: i64, f
             }
         }
         TimerRun.Paused => {
-            let badge = if it.kind.is_scheduled() { timer_format_due_short_in(it.ends_s, now_s, tz_offset_s, due_tz, fmt) } else { timer_format_clock(val) }
+            let badge = if it.kind == TimerKind.Stopwatch {
+                stopwatch_format_clock(stopwatch_banked_ms(it))
+            } else if it.kind.is_scheduled() {
+                timer_format_due_short_in(it.ends_s, now_s, tz_offset_s, due_tz, fmt)
+            } else {
+                timer_format_clock(val)
+            }
             ActiveWidget {
                 kind: WidgetKind.Timer, symbol: sym, title: lbl, detail: "Paused",
                 badge, action_label: "Resume", action_symbol: "play.fill",

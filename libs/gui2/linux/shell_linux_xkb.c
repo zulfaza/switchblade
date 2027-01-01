@@ -38,16 +38,14 @@ uint32_t sb_sh_xkb_mods(struct xkb_state *st) {
     return m;
 }
 
-// On Linux, Ctrl acts as the primary shortcut modifier (MOD_CMD = 1u, matching view_key_label's
-// ⌘ -> Ctrl keycaps) when Super is not held; clearing MOD_CTRL (8u) keeps KeyMods.only_cmd() true
-// for Ctrl+1..9, Ctrl+D, Ctrl+H, Ctrl+R, and Ctrl+C/X. Holding Super+Ctrl emits pure MOD_CTRL (8u)
-// so explicit ⌃ readline and ranking-reset chords remain reachable.
+// On Linux, map physical Ctrl -> UI_MOD_CMD (1u, drawn as "Ctrl") and physical Super/Logo ->
+// UI_MOD_CTRL (8u, drawn as "Super") bijectively, matching sb_hk_recorder_mods, the X11/XDG
+// hotkey tables, and linux_key_label.
 uint32_t sb_sh_normalize_mods(uint32_t m) {
-    if ((m & 8u) != 0u) {
-        if ((m & 1u) == 0u) return (m & ~8u) | 1u;
-        return m & ~1u;
-    }
-    return m;
+    uint32_t out = m & ~(UI_MOD_CMD | UI_MOD_CTRL);
+    if ((m & UI_MOD_CTRL) != 0u) out |= UI_MOD_CMD;
+    if ((m & UI_MOD_CMD) != 0u)  out |= UI_MOD_CTRL;
+    return out;
 }
 
 void sb_sh_xkb_compose_init(LinuxShell *s) {

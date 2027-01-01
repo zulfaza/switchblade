@@ -1,14 +1,16 @@
 // The launcher on this page is the desktop app, compiled to WebAssembly and running on demo data.
 // This feeds it input, keeps the tabs in step with it and opens the windows it asks for.
-import { session, KEY, MOD, maxInput } from './session.js?v=5'
-import { painter, measure, width, height } from './paint.js?v=5'
+import { session, KEY, MOD, maxInput } from './session.js?v=6'
+import { painter, measure, width, height } from './paint.js?v=6'
 import { desk } from './windows.js?v=4'
 
 const app = document.querySelector('#app'), shots = app.querySelector('.shots')
 const tabs = [...app.querySelectorAll('input[name=view]')]
 const views = ['root', 'actions', 'clipboard', 'storage', 'weather', 'schedule']
 const still = matchMedia('(prefers-reduced-motion: reduce)'), touch = matchMedia('(hover: none)')
-const mac = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform || navigator.platform)
+const os = navigator.userAgentData?.platform || navigator.platform
+const mac = /mac|iphone|ipad/i.test(os)
+const platform = mac ? 'mac' : /win/i.test(os) ? 'win' : 'linux'
 const here = name => new URL(name, import.meta.url)
 
 function stylesheet() {
@@ -27,7 +29,7 @@ export async function boot({ adapter, pressed, lost }) {
   const root = document.createElement('div')
   root.className = 'live'
   const [source] = await Promise.all([
-    fetch(here('switchblade.wasm?v=5')).then(r => {
+    fetch(here('switchblade.wasm?v=6')).then(r => {
       if (!r.ok) throw Error(`Couldn’t load the launcher (${r.status})`)
       return r.arrayBuffer()
     }),
@@ -55,6 +57,7 @@ export async function boot({ adapter, pressed, lost }) {
   const launched = []
 
   const wasm = await session(source, {
+    platform,
     measure,
     present(frame) { active = frame.active; skipped = 0; pen.draw(frame) },
     emit(kind, text) {

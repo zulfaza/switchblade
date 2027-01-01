@@ -649,3 +649,134 @@ test "Cron Inspector computes next runs for named fields, stepped ranges, and un
     let r45 = cron_next_runs(CronFields { minute: "*/45", hour: "*", dom: "*", month: "*", dow: "*" }, now_s, 0, 3)
     assert r45.len() == 3 && r45[0] == now_s + 2700 && r45[1] == now_s + 3600 && r45[2] == now_s + 6300
 }
+
+priv fn di_must_model(opt: Option<DevInspectModel>) -> DevInspectModel {
+    assert opt is .Some
+    if opt is .Some(m) { m.clone() } else { DevInspectModel { kind_badge: "", title: "" } }
+}
+
+priv fn di_make_json(n: u64, is_obj: bool) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(if is_obj { '{' } else { '[' })
+    for i: u64 in 0..n {
+        if i > 0 { buf.push_byte(',') }
+        buf.push_str(if is_obj { "\"k$i\":$i" } else { "$i" })
+    }
+    buf.push_byte(if is_obj { '}' } else { ']' })
+    bytes_into_str(buf)
+}
+
+priv fn di_cron_lines_at(q: str, now_s: i64, tz_s: i64) -> Vec<str> needs { TextMeasure, std.sys.Clock } {
+    let st = di_test_launcher(q)
+    st.rt.tz_offset_s = tz_s
+    assert app_dev_inspect_ensure(mut st, now_s)
+    let m = di_must_model(app_dev_inspect_model(st))
+    m.body_lines.clone()
+}
+
+test "Dev Inspector distinguishes invalid JWT exp/iat/nbf claims from missing exp" {
+    let hdr = base64_encode_str("{\"alg\":\"HS256\"}")
+    let cases: Vec<(str, str)> = [
+        ("\"2027-01-01T00:00:00Z\"", "2027-01-01T00:00:00Z"), ("-1", "-1"), ("null", "null"),
+        ("true", "true"), ("{}", "{}"), ("[]", "[]"), ("1e30", "1e30"),
+    ]
+    for (raw_exp, want_cp) in cases {
+        let pay = base64_encode_str("{\"sub\":\"u\",\"exp\":$raw_exp}")
+        let m = di_must_model(dev_inspect_build("$hdr.$pay.sig", DI_TEST_NOW_S))
+        assert m.status_pill == "Invalid exp claim" && m.status_tone == 2
+        let exp_count: u64 = 0
+        for f in m.fields { if f.label == "exp" { exp_count = exp_count + 1 } }
+        assert exp_count == 1
+        if di_find_field(m, "exp") is .Some(ef) {
+            assert ef.section == "Claims" && ef.copy_value == want_cp && ef.value.contains("invalid")
+        } else { assert false }
+    }
+    let bad_ts = base64_encode_str("{\"iat\":\"bad\",\"nbf\":-5,\"exp\":-1}")
+    let mu = di_must_model(dev_inspect_build("$hdr.$bad_ts.", DI_TEST_NOW_S))
+    assert mu.status_pill == "Unsigned · Invalid exp" && mu.status_tone == 2
+    assert di_find_field(mu, "iat") is .Some(DevInspectField { copy_value: "bad", section: "Claims", .. })
+    assert di_find_field(mu, "nbf") is .Some(DevInspectField { copy_value: "-5", section: "Claims", .. })
+    let missing = base64_encode_str("{\"sub\":\"u\"}")
+    let mm = di_must_model(dev_inspect_build("$hdr.$missing.sig", DI_TEST_NOW_S))
+    assert mm.status_pill == "No exp claim" && mm.status_tone == 0 && (di_find_field(mm, "exp") is .None)
+    let zero_p = base64_encode_str("{\"sub\":\"u\",\"exp\":0}")
+    let mz = di_must_model(dev_inspect_build("$hdr.$zero_p.sig", DI_TEST_NOW_S))
+    assert mz.status_tone == 3 && mz.status_pill.contains("Expired ")
+    assert di_find_field(mz, "exp") is .Some(DevInspectField { copy_value: "0", .. })
+}
+
+test "Cron Inspector skips spring-forward gaps and repeats fall-back hours across DST" {
+    let est: i64 = -18000
+    let edt: i64 = -14400
+    let hourly = CronFields { minute: "0", hour: "*", dom: "*", month: "*", dow: "*" }
+    let spring_s: i64 = days_from_civil(2027, 3, 14) * DT_DAY_S + 5 * 3600 + 600
+    let fall_s: i64 = days_from_civil(2027, 11, 7) * DT_DAY_S + 4 * 3600 + 600
+    let ctrl_s: i64 = days_from_civil(2027, 3, 13) * DT_DAY_S + 5 * 3600 + 600
+    provide { std.sys.Host, AppTest } { provide { DttNewYorkClock } {
+        let sr = cron_next_runs_local(hourly, spring_s, est, 5)
+        let fr = cron_next_runs_local(hourly, fall_s, edt, 5)
+        assert sr.len() == 5 && fr.len() == 5
+        for i: u64 in 1..5 { assert sr[i].utc_s - sr[i - 1].utc_s == 3600 && fr[i].utc_s - fr[i - 1].utc_s == 3600 }
+        let sl = di_cron_lines_at("0 * * * *", spring_s, est)
+        let want_s: Vec<str> = ["01:00 UTC-5 · in 50m", "03:00 UTC-4 · in 1h", "04:00 UTC-4 · in 2h", "05:00 UTC-4 · in 3h", "06:00 UTC-4 · in 4h"]
+        let fl = di_cron_lines_at("0 * * * *", fall_s, edt)
+        let want_f: Vec<str> = ["01:00 UTC-4 · in 50m", "01:00 UTC-5 · in 1h", "02:00 UTC-5 · in 2h", "03:00 UTC-5 · in 3h", "04:00 UTC-5 · in 4h"]
+        let cl = di_cron_lines_at("0 * * * *", ctrl_s, est)
+        let want_c: Vec<str> = ["01:00 UTC-5", "02:00 UTC-5", "03:00 UTC-5", "04:00 UTC-5", "05:00 UTC-5"]
+        for i: u64 in 0..5 {
+            assert sl[i].contains("Sun 2027-03-14 ${want_s[i]}")
+            assert fl[i].contains("Sun 2027-11-07 ${want_f[i]}")
+            assert cl[i].contains("Sat 2027-03-13 ${want_c[i]}")
+        }
+        let gap = cron_next_runs_local(CronFields { minute: "30", hour: "2", dom: "*", month: "*", dow: "*" }, spring_s, est, 1)
+        assert gap.len() == 1 && gap[0].offset_s == edt && gap[0].utc_s == days_from_civil(2027, 3, 15) * DT_DAY_S + 6 * 3600 + 1800
+        let dup = cron_next_runs_local(CronFields { minute: "30", hour: "1", dom: "*", month: "*", dow: "*" }, fall_s, edt, 3)
+        assert dup.len() == 3 && dup[0].offset_s == edt && dup[1].offset_s == est && dup[1].utc_s - dup[0].utc_s == 3600
+        assert dup[2].utc_s == days_from_civil(2027, 11, 8) * DT_DAY_S + 6 * 3600 + 1800
+        let jul_s: i64 = days_from_civil(2027, 7, 1) * DT_DAY_S + 12 * 3600
+        let leap = cron_next_runs_local(CronFields { minute: "0", hour: "0", dom: "29", month: "2", dow: "*" }, jul_s, edt, 1)
+        assert leap.len() == 1 && leap[0].offset_s == est && leap[0].utc_s == days_from_civil(2028, 2, 29) * DT_DAY_S + 5 * 3600
+    } }
+}
+
+test "Dev Inspector notes truncated JSON entries and body lines while keeping Copy All intact" {
+    let m50 = di_must_model(dev_inspect_build(di_make_json(50, false), DI_TEST_NOW_S))
+    let b50 = dev_inspect_build_body(m50, DEV_INSPECT_BODY_COLS)
+    assert m50.fields.len() == 50 && !m50.fields[49].is_note
+    assert b50.code_lines.len() == 52 && b50.hidden_lines == 0 && b50.line_count == 52
+    let o70 = di_must_model(dev_inspect_build(di_make_json(70, true), DI_TEST_NOW_S))
+    assert o70.fields.len() == 65 && o70.fields[64].is_note && o70.fields[64].label == "… +6 more keys" && o70.copy_all.contains("\"k69\": 69")
+    let o65 = di_must_model(dev_inspect_build(di_make_json(65, true), DI_TEST_NOW_S))
+    assert o65.fields[64].is_note && o65.fields[64].label == "… +1 more key"
+
+    let arr200 = di_make_json(200, false)
+    let m200 = di_must_model(dev_inspect_build(arr200, DI_TEST_NOW_S))
+    let b200 = dev_inspect_build_body(m200, DEV_INSPECT_BODY_COLS)
+    assert m200.fields.len() == 65 && m200.fields[63].label == "[63]" && !m200.fields[63].is_note
+    assert m200.fields[64].is_note && m200.fields[64].label == "… +136 more items" && dev_inspect_selectable_count(m200.fields) == 64
+    assert b200.code_lines.len() == 160 && b200.hidden_lines == 42 && b200.line_count == 161
+
+    provide { std.sys.Host } { provide { ClipboardSimStore, AppTest } { provide { TextMeasure.Proportional, Clipboard.Sim, Windows.None, Apps.None } {
+        assert dev_inspect_build_body_w(m50, DEV_INSPECT_BODY_COLS).hidden_lines == 0
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        LauncherViewState.settle_motion(mut vs)
+        let st = di_test_launcher(arr200)
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 100)
+        assert st.overlay.dev_inspect.open && st.overlay.dev_inspect.cache_body.hidden_lines == 42
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, MOD_CMD, 200)
+        assert st.overlay.dev_inspect.selected == 63
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 300)
+        assert ClipboardSimControl.read_text() == "63"
+        let note_y = dev_inspect_viewport(m200.fields).row_y(st.overlay.dev_inspect.scroll_y, 64) + 10.0
+        assert hit_test_dev_inspect_row(m200.fields, SPINE_X + 20.0, note_y, st.overlay.dev_inspect.scroll_y) is .None
+        st.overlay.dev_inspect.body_scroll_y = dev_inspect_body_max_scroll_for(false, 161)
+        render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Root, headless: true }, DI_TEST_NOW_S, 400)
+        assert build_ui_snapshot(st, vs).audit_warnings.len() == 0
+        let txt = bytes_into_str(vs.text)
+        assert txt.contains("… +136 more items") && txt.contains("… +42 more lines")
+        app_handle_key(mut st, mut vs, host, 'c', MOD_CMD | MOD_SHIFT, 500)
+        let copied = ClipboardSimControl.read_text()
+        assert copied == m200.copy_all && copied.contains("  199\n]")
+    } } }
+}

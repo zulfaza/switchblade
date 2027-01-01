@@ -23,6 +23,10 @@ priv const WINDOWS_MAX_ITEMS: u64 = 256
 /// First synthetic window ID assigned by `windows_mac.m` when macOS reports no CGWindowID.
 priv const WIN_SYNTHETIC_WID_BASE: u64 = 0x8000_0000
 
+/// Sentinel `same_app_pid` meaning "filter to the frontmost app once a fresh scan arrives"
+/// (also kept when the active app has no listed windows so other apps never leak through).
+priv const WINDOWS_SAME_APP_PENDING: u64 = 1
+
 pub struct OpenWindow {
     pub wid: u64 = 0
     pub pid: u64 = 0
@@ -64,6 +68,8 @@ priv fn win_scan_due(wait: WinScanWait, limit_ns: u64) -> u64 {
 
 pub struct WinQuitWait {
     pub pid: u64
+    /// Set for a Windows Store app, whose windows share the PID of `ApplicationFrameHost.exe`.
+    pub frame_wid: u64 = 0
     pub app: str
     pub bundle: str
     pub limit_ns: u64
@@ -95,10 +101,17 @@ pub struct WindowsState {
     pub pending_step: i64 = 0
     /// Deferred commit if Cmd was already released before the first enumeration finished.
     pub commit_on_ready: bool = false
+    /// True while a live `host_windows_request` is in flight awaiting `MENU_WINDOWS_READY`.
+    pub refresh_pending: bool = false
     /// Save-layout naming editor over the Switch Window list (macOS ⌘K).
     pub layout_ed: WinLayoutEditorState = WinLayoutEditorState {}
 }
 
+/// True when `app_path` names Windows' shared `ApplicationFrameHost.exe` host process.
+priv fn windows_is_shared_app_frame(app_path: str) -> bool {
+    if app_path.len() == 0 { return false }
+    std.text.eq_ignore_ascii_case(path_basename(app_path, Platform.Windows), "ApplicationFrameHost.exe")
+}
 /// True when an open Switch Window ⌘K menu still points at the same window and unchanged
 /// window-derived labels (`Quit <app>`, `Hide`/`Show <app>`, `Minimize`/`Restore Window`) after a list refresh.
 priv fn windows_same_action_target(prev: Option<OpenWindow>, next: Option<OpenWindow>, is_macos: bool) -> bool {
@@ -203,6 +216,7 @@ priv fn windows_match_score(it: OpenWindow, terms: Vec<str>) -> i64 {
 /// Filter and rank `items` by `query` (and optional `same_app_pid` when `!= 0`).
 /// When `query` is blank, exact MRU order from `items` is preserved.
 priv fn windows_filter(items: Vec<OpenWindow>, query: str, same_app_pid: u64) -> Vec<u64> {
+    if same_app_pid == WINDOWS_SAME_APP_PENDING { return [] }
     let trimmed = std.text.trim(query)
     if trimmed.len() == 0 {
         let out: Vec<u64> = []
@@ -237,6 +251,7 @@ priv fn windows_filter(items: Vec<OpenWindow>, query: str, same_app_pid: u64) ->
 }
 
 /// Cyclic selection step used by Cmd+Tab (+1) and Cmd+Shift+Tab (-1).
+@budget(max_heap_allocs: 0)
 priv fn windows_step_index(cur: u64, count: u64, delta: i64) -> u64 {
     if count == 0 { return 0 }
     let n = count.to_i64()
@@ -244,12 +259,34 @@ priv fn windows_step_index(cur: u64, count: u64, delta: i64) -> u64 {
     rem.to_u64()
 }
 
-/// The frontmost external process PID in `items` (for Cmd+` same-app filtering), or 0 if empty.
+/// True when row 0 is a visible on-screen window of the active app.
+@budget(max_heap_allocs: 0)
+priv fn windows_first_is_active(items: Vec<OpenWindow>, filtered: Vec<u64>) -> bool {
+    if filtered.len() == 0 { return false }
+    let idx = filtered[0]
+    if idx >= items.len() { return false }
+    let top = items[idx]
+    top.frontmost_app && top.on_screen && !top.minimized && !top.hidden_app
+}
+
+/// Initial selection for a Cmd+Tab / Alt+Tab gesture (or a deferred `pending_step` once a fresh
+/// scan lands). When the active app has no on-screen window at row 0, row 0 is already the most
+/// recent window to switch to, so the first forward step selects row 0 instead of skipping it.
+@budget(max_heap_allocs: 0)
+priv fn windows_initial_step_index(items: Vec<OpenWindow>, filtered: Vec<u64>, delta: i64) -> u64 {
+    let count = filtered.len()
+    if count == 0 { return 0 }
+    let adj = if delta > 0 && !windows_first_is_active(items, filtered) { delta - 1 } else { delta }
+    windows_step_index(0, count, adj)
+}
+
+/// The frontmost external process PID in `items` (for Cmd+` same-app filtering), or 0 when no
+/// listed window belongs to the frontmost app.
 priv fn windows_frontmost_pid(items: Vec<OpenWindow>) -> u64 {
     for it in items {
         if it.frontmost_app && it.pid != 0 { return it.pid }
     }
-    if items.len() > 0 { items[0].pid } else { 0 }
+    0
 }
 
 /// Drop matching windows from `items`, remap `filtered` indices in place, and clamp `selected`.

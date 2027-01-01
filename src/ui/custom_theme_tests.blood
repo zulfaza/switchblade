@@ -336,6 +336,7 @@ priv struct GlassSyncLogState {
 
 pub shareable service GlassSyncLog {
     fn record(g: GlassConfig)
+    fn last() -> Option<GlassConfig>
     fn take() -> Vec<GlassConfig>
 }
 
@@ -343,6 +344,13 @@ pub layer GlassSyncLogStore(): GlassSyncLog {
     let state: std.sync.Shared<std.sync.Mutex<GlassSyncLogState>> = std.sync.Shared.new_mutex<GlassSyncLogState>(GlassSyncLogState {})
     fn record(g: GlassConfig) {
         std.sync.Shared.with_mutex<GlassSyncLogState, ()>(state, { mut s: GlassSyncLogState => s.calls.push(g) })
+    }
+    fn last() -> Option<GlassConfig> {
+        let out: Option<GlassConfig> = .None
+        std.sync.Shared.with_mutex<GlassSyncLogState, ()>(state, { mut s: GlassSyncLogState =>
+            if s.calls.len() > 0 { out = .Some(s.calls[s.calls.len() - 1]) }
+        })
+        out
     }
     fn take() -> Vec<GlassConfig> {
         let out: Vec<GlassConfig> = []
@@ -378,11 +386,18 @@ priv layer GlassSyncSpyPanel: Panel needs { GlassSyncLog } {
         let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = path; false
     }
     fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool {
-        let _ = slots.saved.len()
+        let _ = slots.presets.len()
         GlassSyncLog.record(g)
         host.raw == 0
     }
-    fn read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig { let _ = host; fallback }
+    fn read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig {
+        let _ = host
+        match GlassSyncLog.last() {
+            .Some(g) => GlassConfig.from_knobs(GlassConfig.to_knobs(g))
+            .None => fallback
+        }
+    }
+    fn read_glass_preset_name(host: HostHandle) -> str { let _ = host; "" }
     fn toggle_knobs(host: HostHandle, mode: u64) -> bool { let _ = host; let _ = mode; false }
     fn origin(host: HostHandle) -> Option<(f32, f32)> { let _ = host; .None }
     fn set_origin(host: HostHandle, x: f32, y: f32) -> bool { let _ = host; let _ = x; let _ = y; false }
@@ -448,6 +463,163 @@ test "changing the Glass preset keeps the theme.toml surface color on the window
             assert st.panel.glass.backdrop is GlassBackdrop.Mica
             app_sync_glass(mut st, host)
             assert st.panel.glass_backdrop_applied
+        }
+    }
+}
+
+test "explicit theme.toml surface alpha sets preset_id bit 11 and re-syncs on reload and preset change" {
+    let slots = GlassSlots.new()
+    let dusk = GlassConfig.for_preset_in(GlassPreset.Dusk, Theme.Dark)
+    let stale = GlassConfig { explicit_surface_alpha: true, ..dusk }
+
+    // #RRGGBBAA sets the flag for translucent, opaque, and transparent alpha bytes.
+    let half = parse_theme_toml("surface = \"#1a1b2680\"\n").apply_glass(dusk)
+    assert half.explicit_surface_alpha && (half.fill_alpha - (128.0 / 255.0)).abs() < 0.001
+    assert (GlassConfig.to_knobs_for(half, slots).preset_id & GLASS_KNOBS_SURFACE_ALPHA_BIT) != 0
+
+    let opaque = parse_theme_toml("surface = \"#1a1b26ff\"\n").apply_glass(dusk)
+    assert opaque.explicit_surface_alpha && (opaque.fill_alpha - 1.0).abs() < 0.001
+    assert (GlassConfig.to_knobs_for(opaque, slots).preset_id & GLASS_KNOBS_SURFACE_ALPHA_BIT) != 0
+
+    let clear = parse_theme_toml("surface = \"#1a1b2600\"\n").apply_glass(dusk)
+    assert clear.explicit_surface_alpha && clear.fill_alpha == 0.0
+    assert (GlassConfig.to_knobs_for(clear, slots).preset_id & GLASS_KNOBS_SURFACE_ALPHA_BIT) != 0
+
+    // #RRGGBB, alpha on a non-surface slot, and no theme all keep/clear the flag.
+    let rgb_only = parse_theme_toml("surface = \"#1a1b26\"\n").apply_glass(stale)
+    assert !rgb_only.explicit_surface_alpha && rgb_only.fill_alpha == dusk.fill_alpha
+    assert (GlassConfig.to_knobs_for(rgb_only, slots).preset_id & GLASS_KNOBS_SURFACE_ALPHA_BIT) == 0
+
+    let accent_alpha = parse_theme_toml("accent = \"#ff000080\"\n").apply_glass(stale)
+    assert !accent_alpha.explicit_surface_alpha
+    let empty = (CustomTheme {}).apply_glass(stale)
+    assert !empty.explicit_surface_alpha
+
+    // Live Linux view emits the panel card directly with alpha 128/255 (no extra backing quad).
+    let card_vs = LauncherViewState.new()
+    let clip = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    view_emit_glass_card(mut card_vs, half, false, PANEL_RADIUS, clip)
+    assert card_vs.buffers.quads.len() == 1
+    let qa = std.simd.f16x4.to_array(card_vs.buffers.quads[0].fill)[3].to_f32()
+    assert (qa - (128.0 / 255.0)).abs() < 0.002
+
+    // Reloading theme.toml directly or on summon re-syncs the flag to the host; unchanged skips.
+    provide { std.sys.Host, Arena } {
+        provide { AppTest, GlassSyncLogStore() } {
+            provide { GlassSyncSpyPanel } {
+                let tmp = std.r#test.TempDir.with_prefix("sb-theme-alpha")?
+                let root = tmp.path().clone()
+                let store_home = resolve_store_home(root, "$root/sb")
+                let user_path = host_config_path(store_home, "theme.toml")
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let clip_buf: [u8] = std.slice.new<u8>(256, 0)
+
+                let st = test_launcher(ViewMode.Root, false)
+                st.platform = Platform.Linux
+                st.home = store_home.clone()
+                st.rt.user_home = root.clone()
+                st.catalog.cmds = builtin_commands()
+                st.catalog.quicklinks = builtin_quicklinks()
+
+                assert ct_write_text(user_path, "surface = \"#1a1b2680\"\n")
+                app_reload_user_config(mut st, host)
+                let c1 = GlassSyncLog.take()
+                assert c1.len() == 1 && c1[0].explicit_surface_alpha
+                assert (GlassConfig.to_knobs_for(c1[0], st.panel.glass_slots).preset_id & GLASS_KNOBS_SURFACE_ALPHA_BIT) != 0
+
+                // Unchanged reload does not re-sync.
+                app_reload_user_config(mut st, host)
+                assert GlassSyncLog.take().len() == 0
+
+                // Stepping the Glass preset keeps the flag on the synced knobs without mutating saved glass.
+                app_settings_step_glass(mut st, host, true)
+                let c2 = GlassSyncLog.take()
+                assert c2.len() == 1 && c2[0].explicit_surface_alpha
+                assert !st.panel.glass.explicit_surface_alpha
+
+                // Dropping the alpha byte clears the flag on summon refresh (synced once, not twice).
+                assert ct_write_text(user_path, "surface = \"#1a1b26\"\n")
+                app_post_summon_refresh(mut st, mut vs, host, mut clip_buf, 1000000)
+                let c3 = GlassSyncLog.take()
+                assert c3.len() == 1 && !c3[0].explicit_surface_alpha
+
+                // Re-adding explicit 0xff sets the flag; removing theme.toml clears it.
+                assert ct_write_text(user_path, "surface = \"#1a1b26ff\"\n")
+                app_reload_user_config(mut st, host)
+                let c4 = GlassSyncLog.take()
+                assert c4.len() == 1 && c4[0].explicit_surface_alpha
+
+                assert (try std.sys.Fs.remove_tree(user_path)).is_ok()
+                app_reload_user_config(mut st, host)
+                let c5 = GlassSyncLog.take()
+                assert c5.len() == 1 && !c5[0].explicit_surface_alpha
+
+                tmp.close()?
+            }
+        }
+    }
+}
+
+test "Glass Studio read-back preserves unthemed glass colors and opacities while theme.toml is active" {
+    provide { std.sys.Host, AppTest, GlassSyncLogStore() } {
+        provide { GlassSyncSpyPanel } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            st.panel.custom_theme = parse_theme_toml("surface = \"#1e1e2e80\"\nborder = \"#ff0000\"\n")
+            let base = GlassConfig.for_preset_in(GlassPreset.Obsidian, Theme.Dark)
+            app_apply_glass_preset(mut st, host, base)
+
+            // Moving an unrelated slider keeps the preset's own fill, rim, and opacities.
+            let tweaked = st.panel.custom_theme.apply_glass(base)
+            tweaked.preset = GlassPreset.Custom
+            tweaked.backdrop_frost = 0.55
+            GlassSyncLog.record(tweaked)
+            app_handle_glass_menu(mut st, host, HostMenuEvent.GlassChanged, 1, 100)
+            assert st.panel.glass.backdrop_frost == 0.55
+            assert st.panel.glass.fill_r == base.fill_r && st.panel.glass.fill_g == base.fill_g && st.panel.glass.fill_b == base.fill_b
+            assert st.panel.glass.rim_r == base.rim_r && st.panel.glass.rim_g == base.rim_g && st.panel.glass.rim_b == base.rim_b
+            assert st.panel.glass.fill_alpha == base.fill_alpha && st.panel.glass.rim_alpha == base.rim_alpha
+
+            // New Preset and Save keep the unthemed colors, while the host stays synced to theme.toml.
+            app_handle_glass_menu(mut st, host, HostMenuEvent.GlassNew, 0, 200)
+            assert st.panel.glass_slots.presets.len() == 1
+            let saved = st.panel.glass_slots.presets[0].config
+            let sid = st.panel.glass_slots.presets[0].id
+            assert saved.fill_r == base.fill_r && saved.fill_g == base.fill_g && saved.fill_b == base.fill_b
+            assert saved.rim_r == base.rim_r && saved.rim_g == base.rim_g && saved.rim_b == base.rim_b
+            assert saved.fill_alpha == base.fill_alpha && saved.rim_alpha == base.rim_alpha
+            let synced_after = GlassSyncLog.last() ?? GlassConfig {}
+            assert synced_after.fill_r == 0x1e && synced_after.fill_g == 0x1e && synced_after.fill_b == 0x2e
+
+            app_handle_glass_menu(mut st, host, HostMenuEvent.GlassSave, sid.to_i32(), 300)
+            let resaved = st.panel.glass_slots.presets[0].config
+            assert resaved.fill_r == base.fill_r && resaved.rim_r == base.rim_r
+            assert resaved.fill_alpha == base.fill_alpha && resaved.rim_alpha == base.rim_alpha
+
+            // Explicitly picking a different color in Glass Studio (including pure black) is kept.
+            let picked = st.panel.custom_theme.apply_glass(st.panel.glass)
+            picked.preset = GlassPreset.Custom
+            picked.fill_r = 0; picked.fill_g = 0; picked.fill_b = 0
+            picked.rim_r = 0x22; picked.rim_g = 0x44; picked.rim_b = 0x66
+            GlassSyncLog.record(picked)
+            app_handle_glass_menu(mut st, host, HostMenuEvent.GlassChanged, 98, 400)
+            assert st.panel.glass.fill_r == 0 && st.panel.glass.fill_g == 0 && st.panel.glass.fill_b == 0
+            assert st.panel.glass.rim_r == 0x22 && st.panel.glass.rim_g == 0x44 && st.panel.glass.rim_b == 0x66
+
+            // Copy also avoids leaking the overlay back into active glass.
+            GlassSyncLog.record(st.panel.custom_theme.apply_glass(st.panel.glass))
+            app_handle_glass_menu(mut st, host, HostMenuEvent.GlassCopy, 0, 450)
+            assert st.panel.glass.fill_r == 0 && st.panel.glass.rim_r == 0x22
+
+            // Without theme.toml, edits save as-is.
+            st.panel.custom_theme = CustomTheme {}
+            let plain = GlassConfig { preset: GlassPreset.Custom, fill_r: 0x33, fill_g: 0x44, fill_b: 0x55, ..base }
+            GlassSyncLog.record(plain)
+            app_handle_glass_menu(mut st, host, HostMenuEvent.GlassSave, sid.to_i32(), 500)
+            let plain_saved = st.panel.glass_slots.presets[0].config
+            assert plain_saved.fill_r == 0x33 && plain_saved.fill_g == 0x44 && plain_saved.fill_b == 0x55
         }
     }
 }

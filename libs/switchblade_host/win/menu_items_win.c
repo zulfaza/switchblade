@@ -213,6 +213,17 @@ static void mi_element_name(IUIAutomationElement *e, char *out, size_t cap) {
     }
 }
 
+static void mi_element_automation_id(IUIAutomationElement *e, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = 0;
+    if (!e) return;
+    BSTR b = NULL;
+    if (SUCCEEDED(IUIAutomationElement_get_CurrentAutomationId(e, &b)) && b) {
+        mi_utf8_from_wide(b, out, cap);
+        SysFreeString(b);
+    }
+}
+
 static void mi_element_accel(IUIAutomationElement *e, char *out, size_t cap) {
     if (!out || cap == 0u) return;
     out[0] = 0;
@@ -343,6 +354,7 @@ typedef struct {
     unsigned items;
     unsigned max_depth;
     int truncated;
+    int popup_init_failed;
 } MiWalk;
 
 typedef struct {
@@ -526,24 +538,35 @@ static void mi_find_menu_bars(MiWalk *w, IUIAutomationElement *node, int depth, 
     }
 }
 
-// Flatten the top-level items of every usable menu bar. A bar with a single "System" item is the
-// non-client system menu and is skipped; the remaining bars keep their UIA order so the same index
-// chain is stable between the walk and the press.
+// Flatten the top-level items of every usable menu bar. The non-client system menu bar
+// (AutomationId "SystemMenuBar", regardless of display language) is skipped; the remaining bars
+// keep their UIA order so the same index chain is stable between the walk and the press.
 static void mi_top_items(MiWalk *w, MiElems *bars, MiElems *out) {
     if (!w || !bars || !out) return;
     for (size_t b = 0u; b < bars->n && out->n < MI_MAX_CHILDREN; b++) {
+        char auto_id[MI_TITLE_CAP];
+        mi_element_automation_id(bars->v[b], auto_id, sizeof(auto_id));
+        if (mi_is_system_menu_bar(auto_id, NULL, NULL, 0u, 0)) continue;
         MiElems items;
         memset(&items, 0, sizeof(items));
         mi_collect_level(w, bars->v[b], &items, 0, MI_MAX_WALK_NODES);
-        int skip = 0;
-        if (items.n == 1u) {
-            char name[MI_TITLE_CAP];
-            mi_element_name(items.v[0], name, sizeof(name));
-            char bar_name[MI_TITLE_CAP];
-            mi_element_name(bars->v[b], bar_name, sizeof(bar_name));
-            if (strcmp(name, "System") == 0 || strcmp(bar_name, "System") == 0) skip = 1;
+        int parent_ct = 0;
+        if (auto_id[0] == 0 && items.n == 1u && w->walker) {
+            IUIAutomationElement *parent = NULL;
+            if (SUCCEEDED(IUIAutomationTreeWalker_GetParentElement(w->walker, bars->v[b], &parent)) && parent) {
+                (void)mi_control_type(parent, &parent_ct);
+                IUIAutomationElement_Release(parent);
+            }
         }
-        if (!skip) {
+        char name[MI_TITLE_CAP];
+        char bar_name[MI_TITLE_CAP];
+        name[0] = 0;
+        bar_name[0] = 0;
+        if (auto_id[0] == 0 && items.n == 1u) {
+            mi_element_name(items.v[0], name, sizeof(name));
+            mi_element_name(bars->v[b], bar_name, sizeof(bar_name));
+        }
+        if (!mi_is_system_menu_bar(auto_id, bar_name, name, items.n, parent_ct)) {
             for (size_t i = 0u; i < items.n; i++) {
                 if (!mi_elems_push(out, items.v[i])) break;
                 items.v[i] = NULL;
@@ -623,7 +646,20 @@ static int mi_native_item(HMENU menu, UINT pos, MiNativeItem *out) {
     return 1;
 }
 
-static int mi_native_walk_level(MiWalk *w, HMENU menu, unsigned depth) {
+// Ask a classic Win32 window to refresh a popup's enabled/checked states (MFC, WinForms MainMenu,
+// and similar apps defer updates until WM_INITMENUPOPUP) without hanging on busy or elevated targets.
+static void mi_native_init_popup(MiWalk *w, HWND hwnd, HMENU popup, UINT pos) {
+    if (!w || !hwnd || !popup || w->popup_init_failed || pos > 0xFFFFu) return;
+    unsigned timeout_ms = mi_init_popup_timeout_ms(mi_now_ms(), w->deadline);
+    if (timeout_ms == 0u) return;
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(hwnd, WM_INITMENUPOPUP, (WPARAM)popup, MAKELPARAM((WORD)pos, 0),
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, (UINT)timeout_ms, &result)) {
+        w->popup_init_failed = 1;
+    }
+}
+
+static int mi_native_walk_level(MiWalk *w, HWND hwnd, HMENU menu, unsigned depth) {
     if (!w || !menu) return 0;
     int count = GetMenuItemCount(menu);
     if (count <= 0) return 0;
@@ -640,8 +676,9 @@ static int mi_native_walk_level(MiWalk *w, HMENU menu, unsigned depth) {
         emitted++;
         if (it.submenu) {
             if (depth >= w->max_depth) continue;
+            mi_native_init_popup(w, hwnd, it.submenu, (UINT)i);
             mi_sb_addf(w->out, "P\t%u\t%d\t%s\n", depth, i, it.title);
-            mi_native_walk_level(w, it.submenu, depth + 1u);
+            mi_native_walk_level(w, hwnd, it.submenu, depth + 1u);
         } else {
             if (w->items >= MI_MAX_ITEMS) {
                 w->truncated = 1;
@@ -663,7 +700,7 @@ static int mi_native_enumerate(HWND hwnd, MiWalk *w) {
     mbi.cbSize = sizeof(mbi);
     if (!GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi) || !mbi.hMenu) return 0;
     if (GetMenuItemCount(mbi.hMenu) <= 0) return 0;
-    return mi_native_walk_level(w, mbi.hMenu, mi_top_level_depth()) > 0 ? 1 : 0;
+    return mi_native_walk_level(w, hwnd, mbi.hMenu, mi_top_level_depth()) > 0 ? 1 : 0;
 }
 
 static int mi_native_find_unique(MiWalk *w, HMENU menu, const char *title, int *pos_out) {
@@ -709,6 +746,7 @@ static int mi_native_resolve(MiWalk *w, HMENU bar, const MiPressSpec *spec, int 
             return 1;
         }
         if (!it.submenu) return 0;
+        mi_native_init_popup(w, spec->hwnd, it.submenu, (UINT)pos);
         level = it.submenu;
     }
     return 0;

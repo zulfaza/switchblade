@@ -69,10 +69,12 @@ typedef struct SwitchbladeDesktop {
     void              *knobs_ctrl;
     bool               knobs_want_open;
     SwitchbladeGlassKnobs    knobs;
+    uint8_t           *knobs_presets_tsv;
+    size_t             knobs_presets_len;
 
     NSStatusItem      *status_item;
     id                 status_target;
-    char               status_title[64];
+    char               status_title[160];
     char               status_meeting[160];
 
     void              *camera_ctrl;
@@ -199,6 +201,7 @@ DESKTOP_INTERNAL void ax_request_access(void);
 // desktop_mac.m
 DESKTOP_INTERNAL void     desktop_position_panel_on_active_screen(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL void     desktop_begin_panel_drag(void);
+DESKTOP_INTERNAL void     desktop_end_panel_drag(void);
 DESKTOP_INTERNAL void     desktop_watch_panel_moves(SwitchbladeDesktop *d, NSWindow *win);
 DESKTOP_INTERNAL void     desktop_unwatch_panel_moves(void);
 DESKTOP_INTERNAL void     desktop_forget_panel(void);
@@ -231,6 +234,7 @@ DESKTOP_INTERNAL bool             desktop_post_left_arrows(CGEventSourceRef src,
 // desktop_clip_mac.m
 DESKTOP_INTERNAL bool pasteboard_items_have_lazy_promises(NSArray<NSPasteboardItem *> *items);
 DESKTOP_INTERNAL bool pasteboard_has_lazy_promises(NSPasteboard *pb);
+DESKTOP_INTERNAL void switchblade_clip_mark_seen(SwitchbladeDesktop *d, NSInteger cc);
 DESKTOP_INTERNAL void switchblade_clip_watch_shutdown(SwitchbladeDesktop *d);
 DESKTOP_INTERNAL bool pb_is_blocked(NSPasteboard *pb, NSRunningApplication *front);
 DESKTOP_INTERNAL NSArray<NSURL *> *desktop_file_urls(const uint8_t *paths, uint64_t len);
@@ -247,6 +251,12 @@ DESKTOP_INTERNAL bool clip_rich_write_item(NSPasteboard *pb, NSString *text, con
 DESKTOP_INTERNAL void     desktop_cancel_summon_motion(NSWindow *win, bool reset_alpha);
 DESKTOP_INTERNAL void     desktop_begin_summon_lift(SwitchbladeDesktop *d, NSWindow *win);
 DESKTOP_INTERNAL uint64_t desktop_open_pref_pane(NSString *spec);
+DESKTOP_INTERNAL void     desktop_sync_keep_awake_status(bool active);
+DESKTOP_INTERNAL void     desktop_drag_snap_cancel(void);
+
+// system_mac.m
+DESKTOP_INTERNAL bool     desktop_keep_awake_status(void);
+DESKTOP_INTERNAL bool     desktop_keep_awake_disable(void);
 
 // system_mac.m
 DESKTOP_INTERNAL void     desktop_observe_power(SwitchbladeDesktop *d);

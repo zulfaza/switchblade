@@ -35,7 +35,8 @@ priv struct LinuxFlags {
     priv xkb_xcb: Vec<str>,
     priv xkb_wl_xcb: Vec<str>,
     priv cairo: Vec<str>,
-    priv cairo_cflags: Vec<str>,
+    priv cairo_png: Vec<str>,
+    priv cairo_png_cflags: Vec<str>,
     priv text: Vec<str>,
     priv all_wgpu_libs: Vec<str>,
     priv dbus: Vec<str>,
@@ -251,11 +252,12 @@ priv fn query_linux_flags(has_dbus_dev: bool) -> LinuxFlags needs { std.sys.Proc
     let xkb_xcb = pkg_config_flags(["--cflags", "--libs", "xkbcommon", "xcb"])?
     let xkb_wl_xcb = pkg_config_flags(["--cflags", "--libs", "xkbcommon", "xcb", "wayland-client"])?
     let cairo = pkg_config_flags(["--cflags", "--libs", "cairo"])?
-    let cairo_cflags = pkg_config_flags(["--cflags", "cairo"])?
+    let cairo_png = pkg_config_flags(["--cflags", "--libs", "cairo", "libpng"])?
+    let cairo_png_cflags = pkg_config_flags(["--cflags", "cairo", "libpng"])?
     let text = pkg_config_flags(["--cflags", "--libs", "freetype2", "harfbuzz", "fontconfig", "cairo"])?
     let all_wgpu_libs = pkg_config_flags(["--libs", "freetype2", "harfbuzz", "fontconfig", "libpng", "cairo", "wayland-client", "xkbcommon", "xcb"])?
     let dbus: Vec<str> = if has_dbus_dev { pkg_config_flags(["--cflags", "--libs", "dbus-1"])? } else { [] }
-    LinuxFlags { xcb, xcb_cflags, wl_xcb, xkb_xcb, xkb_wl_xcb, cairo, cairo_cflags, text, all_wgpu_libs, dbus }
+    LinuxFlags { xcb, xcb_cflags, wl_xcb, xkb_xcb, xkb_wl_xcb, cairo, cairo_png, cairo_png_cflags, text, all_wgpu_libs, dbus }
 }
 
 priv fn run_linux_dbus_suite(cc: Compiler, mut counts: Counts, name: str, head: Vec<str>, fl: LinuxFlags, run_args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { RunFail } {
@@ -323,6 +325,13 @@ priv fn run_linux_in(cc_prog: str, work: str) needs { std.sys.Env, std.sys.Fs, s
         "libs/gui2/linux/os_linux_sysmon.c", "libs/gui2/linux/os_linux_http_curl.c",
         "libs/gui2/linux/os_linux_http_parse.c", "-lpthread",
     ])?
+    if env.has_wgpu && is_file("$LINUX_HOST_BUILD/wgpu-include/webgpu/wgpu.h") {
+        let wraps = "-Wl,--wrap=wgpuCreateInstance,--wrap=wgpuInstanceRequestAdapter,--wrap=wgpuInstanceCreateSurface,--wrap=wgpuSurfaceRelease,--wrap=wgpuDeviceCreateTexture,--wrap=wgpuTextureDestroy,--wrap=wgpuDeviceCreateBindGroup"
+        run_suite_parts(cc, mut counts, "wgpu_mem_linux_test",
+            ["-I$LINUX_HOST_BUILD/wgpu-include", "tests/wgpu_mem_linux_test.c", lib_gui.clone(), lib_wgpu.clone()], fl.all_wgpu_libs, [wraps, "-lpthread", "-ldl", "-lm"])?
+    } else {
+        skip_suite(mut counts, "wgpu_mem_linux_test", wgpu_skip)
+    }
     if env.has_wgpu {
         run_suite_parts(cc, mut counts, "frost_linux_test",
             ["tests/frost_linux_test.c", lib_gui.clone(), lib_wgpu.clone()], fl.all_wgpu_libs, ["-lpthread", "-ldl", "-lm"])?
@@ -340,10 +349,10 @@ priv fn run_linux_in(cc_prog: str, work: str) needs { std.sys.Env, std.sys.Fs, s
         skip_suite(mut counts, "hotkeys_portal_linux_test", "requires dbus-1 dev headers and dbus-run-session")
     }
     run_suite_parts(cc, mut counts, "image_linux_test",
-        ["tests/image_linux_test.c", "libs/gui2/linux/image_linux.c", "libs/switchblade_host/mac/clip_blob_mem.c"], fl.cairo, ["-lpthread", "-ldl", "-lm"])?
+        ["tests/image_linux_test.c", "libs/gui2/linux/image_linux.c", "libs/switchblade_host/mac/clip_blob_mem.c"], fl.cairo_png, ["-lpthread", "-ldl", "-lm"])?
     if env.has_wgpu {
         let img_args: Vec<str> = ["-DSB_TEST_WGPU"]
-        push_all(mut img_args, fl.cairo_cflags)
+        push_all(mut img_args, fl.cairo_png_cflags)
         push_all(mut img_args, ["tests/image_linux_test.c", lib_gui, lib_wgpu])
         push_all(mut img_args, fl.all_wgpu_libs)
         push_all(mut img_args, ["-lpthread", "-ldl", "-lm"])
@@ -398,6 +407,7 @@ priv fn run_linux_in(cc_prog: str, work: str) needs { std.sys.Env, std.sys.Fs, s
     run_suite_parts(cc, mut counts, "text_linux_test",
         ["tests/text_linux_test.c", "libs/gui2/linux/text_linux.c", "libs/gui2/linux/text_linux_fallback.c"], fl.text, ["-lm"])?
     run_suite(cc, mut counts, "theme_linux_test", ["tests/theme_linux_test.c", "-lpthread"])?
+    run_suite(cc, mut counts, "thumb_budget_core_test", ["tests/thumb_budget_core_test.c", "-lm"])?
     run_suite(cc, mut counts, "watch_linux_test", ["tests/watch_linux_test.c", "-lpthread"])?
     run_suite_parts(cc, mut counts, "wayland_backdrop_linux_test", ["tests/wayland_backdrop_linux_test.c"], fl.wl_xcb, ["-lm"])?
     run_suite_parts(cc, mut counts, "wayland_repeat_linux_test",
@@ -473,6 +483,9 @@ priv fn run_mac_in(work: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdi
     run_inherit(MAC_TAG, cal_bin, ["-AppleLocale", "ja_JP@calendar=japanese"])?
     counts.passed += 1
 
+    run_mac_suite(cc, mut counts, "camera_mac_test", cc.cflags,
+        ["Cocoa", "AVFoundation", "CoreMedia", "CoreVideo", "IOSurface", "ImageIO", "UniformTypeIdentifiers", "Vision"],
+        ["tests/camera_mac_test.m"])?
     run_mac_suite(cc, mut counts, "clip_image_mac_test", cc.cflags,
         ["Cocoa", "ImageIO", "UniformTypeIdentifiers", "Quartz", "Vision", "AVFoundation", "CoreMedia", "CoreVideo"], ["tests/clip_image_mac_test.m"])?
     run_mac_suite(cc, mut counts, "clip_pasteback_mac_test", cc.cflags,
@@ -483,11 +496,17 @@ priv fn run_mac_in(work: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdi
     run_mac_suite(cc, mut counts, "cursor_rects_mac_test", objc, ["Cocoa"], ["libs/ui/mac/a11y_mac.m", "tests/cursor_rects_mac_test.m"])?
     run_mac_suite(cc, mut counts, "dict_mac_test", cc.cflags, ["Cocoa", "CoreServices"], ["-Wl,-dead_strip", "tests/dict_mac_test.m"])?
     run_mac_suite(cc, mut counts, "drag_mac_test", cc.cflags, ["Cocoa", "UniformTypeIdentifiers"], ["tests/drag_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "drag_snap_mac_test", cc.cflags, ["Cocoa", "Carbon"], ["tests/drag_snap_mac_test.m"])?
     run_mac_suite(cc, mut counts, "eject_mac_test", cc.cflags,
         ["Cocoa", "ApplicationServices", "IOKit", "CoreAudio", "AudioToolbox", "ServiceManagement"], ["-Wl,-dead_strip", "tests/eject_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "keep_awake_mac_test", cc.cflags,
+        ["Cocoa", "Carbon", "ApplicationServices", "QuartzCore", "IOKit", "CoreAudio", "AudioToolbox", "ServiceManagement"], ["-Wl,-dead_strip", "tests/keep_awake_mac_test.m"])?
     run_mac_suite(cc, mut counts, "keys_mac_test", cc.cflags, ["Cocoa", "Carbon"], ["tests/keys_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "knobs_mac_test", cc.cflags, ["Cocoa", "QuartzCore"], ["tests/knobs_mac_test.m"])?
     run_mac_suite(cc, mut counts, "menu_items_mac_test", cc.cflags,
         ["Cocoa", "Carbon", "ApplicationServices"], ["-Wl,-dead_strip", "tests/menu_items_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "mic_mute_mac_test", cc.cflags,
+        ["Cocoa", "ApplicationServices", "IOKit", "CoreAudio", "AudioToolbox", "ServiceManagement"], ["-Wl,-dead_strip", "tests/mic_mute_mac_test.m"])?
     run_mac_suite(cc, mut counts, "open_dialog", objc, ["Foundation", "ApplicationServices"], ["tests/open_dialog.m"])?
     run_mac_suite(cc, mut counts, "open_file_with_mac_test", cc.cflags,
         ["Cocoa", "Carbon", "ApplicationServices", "QuartzCore", "CoreGraphics"], ["tests/open_file_with_mac_test.m"])?
@@ -496,8 +515,10 @@ priv fn run_mac_in(work: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdi
         ["-Ilibs/ui", "libs/ui/mac/metal_mac.m", "libs/ui/mac/a11y_mac.m", "tests/shell_mac_test.m"])?
     run_mac_suite(cc, mut counts, "snippets_mac_test", cc.cflags, ["Cocoa", "Carbon", "ApplicationServices"], ["tests/snippets_mac_test.m"])?
     run_mac_suite(cc, mut counts, "storage_dataless_mac_test", cc.cflags, ["Cocoa"], ["tests/storage_dataless_mac_test.m"])?
+    run_suite(cc, mut counts, "thumb_budget_core_test", ["tests/thumb_budget_core_test.c"])?
     run_mac_suite(cc, mut counts, "thumb_mac_test", cc.cflags,
         ["Cocoa", "ImageIO", "QuartzCore", "UniformTypeIdentifiers"], ["-Wl,-dead_strip", "tests/thumb_mac_test.m"])?
+    run_mac_suite(cc, mut counts, "translate_mac_test", cc.cflags, ["Foundation"], ["tests/translate_mac_test.m"])?
     run_mac_suite(cc, mut counts, "update_mac_test", cc.cflags,
         ["Foundation", "Security", "CoreGraphics", "IOKit"], ["tests/update_mac_test.m"])?
     run_mac_suite(cc, mut counts, "window_actions_mac_test", cc.cflags, [], ["tests/window_actions_mac_test.m"])?
@@ -589,20 +610,29 @@ priv fn run_win_in(cc_prog: str, work: str) needs { std.sys.Process, std.sys.Std
     run_win_suite(cc, mut counts, "frame_pacing_win_test", "frame_pacing_win_test", ["-Ilibs/ui/win", "tests/frame_pacing_win_test.c"], [])?
     run_win_core(cc, mut counts, "sysmon_win_core_test")?
     run_win_core(cc, mut counts, "media_win_core_test")?
+    run_win_core(cc, mut counts, "menu_items_win_core_test")?
+    run_win_core(cc, mut counts, "dict_win_core_test")?
     run_win_core(cc, mut counts, "windows_win_core_test")?
     run_win_core(cc, mut counts, "keys_win_core_test")?
+    run_win_core(cc, mut counts, "keys_win_override_test")?
     run_win_suite(cc, mut counts, "keys_win_test", "keys_win_test", ["tests/keys_win.c"], ["-luser32"])?
     run_win_suite(cc, mut counts, "d3d12_adapter_win_test", "d3d12_adapter_win_test", ["-Ilibs/ui/win", "tests/d3d12_adapter_win_test.c"], [])?
+    run_win_suite(cc, mut counts, "d3d11_present_win_test (D3D12->D3D11 WARP)", "d3d11_present_win_test",
+        ["-Ilibs/ui/win", "-Ilibs/ui/mac", "-DCOBJMACROS", "-DUI_WIN_TEST",
+         "tests/d3d11_present_win_test.c", "libs/ui/win/d3d12_win.c", "libs/ui/win/text_win.c"],
+        ["-ld3d12", "-ldxgi", "-ldwrite", "-ldxguid", "-lole32", "-loleaut32", "-luuid", "-luser32", "-lgdi32"])?
     run_win_suite(cc, mut counts, "preview_win_test", "preview_win_test",
         ["-DPREVIEW_WIN_TEST_HOOKS", "tests/preview_win_test.c", "libs/switchblade_host/win/preview_win.c"],
         ["-lole32", "-lwindowscodecs", "-luuid", "-lgdi32", "-luser32", "-ldwmapi", "-lshell32", "-ladvapi32"])?
     run_win_core(cc, mut counts, "icons_win_core_test")?
+    run_win_core(cc, mut counts, "thumb_budget_core_test")?
     run_win_core(cc, mut counts, "update_win_core_test")?
     run_win_suite(cc, mut counts, "icons_win_test", "icons_win_test",
         ["-DICONS_WIN_TEST_HOOKS", "tests/icons_win_test.c", "libs/switchblade_host/win/icons_win.c", "libs/switchblade_host/mac/clip_blob_mem.c"],
         ["-lshell32", "-lole32", "-loleaut32", "-luuid", "-lwindowscodecs", "-luser32", "-lgdi32", "-ldwrite", "-ladvapi32", "-lshlwapi"])?
     run_win_suite(cc, mut counts, "dict_win_tests (offline fixtures)", "dict_win_tests",
         ["libs/switchblade_host/win/dict_win_tests.c"], ["-lwinhttp"])?
+    run_win_core(cc, mut counts, "schedule_win_core_test")?
     run_win_suite(cc, mut counts, "schedule_win_test (mocked COM, no Outlook)", "schedule_win_test",
         ["tests/schedule_win_test.c"], ["-lole32", "-loleaut32", "-luuid", "-lshell32"])?
     run_win_suite(cc, mut counts, "camera_win_test (host 0 synthetic, no webcam)", "camera_win_test",
@@ -613,6 +643,7 @@ priv fn run_win_in(cc_prog: str, work: str) needs { std.sys.Process, std.sys.Std
     run_win_core(cc, mut counts, "windows_win_seq_test")?
     run_win_core(cc, mut counts, "tray_notify_win_core_test")?
     run_win_core(cc, mut counts, "focus_win_core_test")?
+    run_win_core(cc, mut counts, "cursor_win_core_test")?
     run_win_core(cc, mut counts, "panel_win_core_test")?
     run_win_core(cc, mut counts, "watch_win_core_test")?
     run_win_core(cc, mut counts, "bluetooth_win_core_test")?
@@ -620,6 +651,9 @@ priv fn run_win_in(cc_prog: str, work: str) needs { std.sys.Process, std.sys.Std
     run_win_core(cc, mut counts, "scripts_win_core_test")?
     run_win_core(cc, mut counts, "text_bidi_win_core_test")?
     run_win_core(cc, mut counts, "text_atlas_win_core_test")?
+    run_win_suite(cc, mut counts, "text_win_test (DirectWrite, headless)", "text_win_test",
+        ["-Ilibs/ui/win", "-Ilibs/ui/mac", "-DCOBJMACROS", "tests/text_win_test.c", "libs/ui/win/text_win.c"],
+        ["-ldwrite", "-lole32", "-luuid", "-luser32", "-lgdi32"])?
     run_win_suite(cc, mut counts, "apps_win_test (apps_win + watch_win, headless)", "apps_win_test", [
         "-DAPPS_WIN_TEST_HOOKS", "-DWATCH_WIN_TEST_HOOKS", "-DSB_APPS_OWNS_LAUNCHERS",
         "tests/apps_win_test.c", "libs/switchblade_host/win/apps_win.c", "libs/switchblade_host/win/watch_win.c",

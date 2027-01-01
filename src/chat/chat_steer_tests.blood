@@ -223,7 +223,7 @@ test "tools of the next turn are listed after a finished, stopped, or steered an
             if how != "finished" {
                 cst_sse(mut st, mut vs, host, "{\"type\":\"session.tool.input.started\",\"data\":{$sid,\"id\":\"call_untagged\",\"name\":\"bash\"}}", 6_200)
             }
-            assert ChatState.tool_summary(st.chat) == ""
+            assert chat_t_tally(st.chat) == ""
 
             for (id, name) in [("call_1", "glob"), ("call_2", "read")] {
                 cst_sse(mut st, mut vs, host, "{\"type\":\"session.tool.input.started\",\"data\":{$sid,\"assistantMessageID\":\"msg_2\",\"id\":\"$id\",\"name\":\"$name\"}}", 7_000)
@@ -235,8 +235,132 @@ test "tools of the next turn are listed after a finished, stopped, or steered an
             cst_sse(mut st, mut vs, host, "{\"type\":\"session.idle\",\"data\":{$sid}}", 8_500)
 
             assert ChatState.last_assistant_text(st.chat) == "Two files"
-            assert ChatState.tool_summary(st.chat) == "1 Find, 1 Read"
+            assert chat_t_tally(st.chat) == "1 find · 1 read"
             assert st.chat.phase == ChatPhase.Complete
         } }
     }
+}
+
+test "steering a session without its own model ignores the saved default model (#1751)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = cst_launcher()
+        st.overrides.ai_model = "acme/alpha-1"
+        st.chat.configured_model = "acme/alpha-1"
+        let sj = cst_default_sessions()
+        app_oc_refresh_sessions(mut st, host, 1_000)
+        let seen = cst_serve(mut st, mut vs, host, 0, 2_000, sj)
+        app_oc_probe(mut st, host, 3_000, true)
+        seen = cst_serve(mut st, mut vs, host, seen, 4_000, sj)
+
+        // A normal Ask AI thread uses the saved default model.
+        assert ChatState.active_model(st.chat) == "acme/alpha-1"
+        let (local_badge, _) = oc_model_badge(st.chat.server, ChatState.active_model(st.chat))
+        assert local_badge == "Alpha One"
+
+        // Steering a session with no model shows the server default and sends no model switch.
+        app_adopt_oc_session(mut st, mut vs, host, "ses_plain", "Plain task", "app", 0, 5_000)
+        assert ChatState.active_model(st.chat) == ""
+        let (plain_badge, _) = oc_model_badge(st.chat.server, ChatState.active_model(st.chat))
+        assert plain_badge == "Beta Two"
+        app_chat_picker_open(mut st)
+        assert st.chat.picker.items[st.chat.picker.sel].ref_str == ""
+        app_chat_picker_close(mut st)
+        app_chat_submit(mut st, host, "continue", 6_000)
+        let _ = cst_serve(mut st, mut vs, host, seen, 7_000, sj)
+        for r in HttpSimControl.requests() {
+            assert !(r.method == "POST" && r.url.ends_with("/model"))
+        }
+
+        // Steering a session that carries its own model still displays that model.
+        app_adopt_oc_session(mut st, mut vs, host, "ses_work", "Fix the shader", "app", 0, 8_000)
+        let (work_badge, _) = oc_model_badge(st.chat.server, ChatState.active_model(st.chat))
+        assert work_badge == "Alpha One"
+    } }
+}
+
+test "failed permission reply shows a toast without failing the live answer (#1842)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = cst_launcher()
+        let sj = cst_default_sessions()
+        app_adopt_oc_session(mut st, mut vs, host, "ses_work", "Fix the shader", "app", 1, 1_000)
+        app_chat_submit(mut st, host, "check build", 2_000)
+        let seen = cst_serve(mut st, mut vs, host, 0, 3_000, sj)
+
+        cst_sse(mut st, mut vs, host, "{\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_work\",\"assistantMessageID\":\"msg_1\",\"ordinal\":0,\"delta\":\"Checking... \"}}", 4_000)
+        cst_sse(mut st, mut vs, host, "{\"type\":\"permission.asked\",\"data\":{\"id\":\"per_1\",\"sessionID\":\"ses_work\",\"action\":\"bash\"}}", 5_000)
+
+        // First Approve fails on the wire: toast surfaces, stream stays live, permission stays pending.
+        app_exec_chat_action(mut st, host, RowActionKind.OcApprovePermission, 6_000)
+        let reqs = HttpSimControl.requests()
+        assert reqs.len() == seen + 1 && reqs[seen].url.ends_with("/permission/per_1/reply")
+        HttpSimControl.push_event(sim_http_err(reqs[seen].req_id, "network_error"), false)
+        app_http_on_ready(mut st, mut vs, host, 7_000)
+        seen += 1
+        assert st.overlay.toast.starts_with("Couldn't reply to permission:")
+        assert st.chat.phase == ChatPhase.Streaming && st.chat.error_msg == ""
+        assert st.chat.pending_perm_id == "per_1"
+
+        // Second Approve succeeds and the remaining SSE output completes normally.
+        app_exec_chat_action(mut st, host, RowActionKind.OcApprovePermission, 8_000)
+        let _ = cst_serve(mut st, mut vs, host, seen, 9_000, sj)
+        cst_sse(mut st, mut vs, host, "{\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_work\",\"assistantMessageID\":\"msg_1\",\"ordinal\":0,\"delta\":\"done.\"}}", 10_000)
+        cst_sse(mut st, mut vs, host, "{\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_work\"}}", 11_000)
+        assert st.chat.phase == ChatPhase.Complete
+        assert st.chat.error_msg == ""
+        assert ChatState.last_assistant_text(st.chat) == "Checking... done."
+    } }
+}
+
+priv fn cst_interrupt_count(sid: str) -> u64 needs { HttpSimControl } {
+    let n: u64 = 0
+    let needle = "/api/session/$sid/interrupt"
+    for r in HttpSimControl.requests() {
+        if r.method == "POST" && r.url.contains(needle) { n += 1 }
+    }
+    n
+}
+
+test "translate and AI commands leave a steered external session running (#1843)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let vs = LauncherViewState.new()
+        let st = cst_launcher()
+        st.catalog.exts = ExtRegistry.demo()
+        let sj = cst_default_sessions()
+        app_oc_refresh_sessions(mut st, host, 500)
+        let seen = cst_serve(mut st, mut vs, host, 0, 800, sj)
+        app_adopt_oc_session(mut st, mut vs, host, "ses_work", "Fix the shader", "app", 1, 1_000)
+        app_chat_submit(mut st, host, "run checks", 2_000)
+        seen = cst_serve(mut st, mut vs, host, seen, 3_000, sj)
+
+        // Submitting a translation must not interrupt the steered session.
+        app_enter_mode(mut st, mut vs, host, ViewMode.Translate)
+        app_set_query_plain(mut st, "Good morning")
+        app_tr_sync(mut st, host, 4_000)
+        app_tr_handle_key(mut st, host, KEY_RETURN, KeyMods {}, 5_000)
+        seen = cst_serve(mut st, mut vs, host, seen, 6_000, sj)
+        assert cst_interrupt_count("ses_work") == 0
+        assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == Option<OcStatus>.Some(OcStatus.Busy)
+
+        // Starting an AI command must also leave the steered session running on the server.
+        let cmd = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/explain") ?? { assert false; return () }
+        cmd.exec = ExtExec.Prompt { template: "Explain: {selection}", model: "", input: ScriptInput.Selection }
+        app_ai_start(mut st, mut vs, host, cmd, "", "sample snippet", "", 7_000)
+        seen = cst_serve(mut st, mut vs, host, seen, 8_000, sj)
+        assert cst_interrupt_count("ses_work") == 0
+        assert oc_sessions_status_for(st.live.oc_sessions, "ses_work") == Option<OcStatus>.Some(OcStatus.Busy)
+
+        // Dismissing the AI result restores the steered session; an explicit stop still interrupts it.
+        app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
+        assert ChatState.is_adopted(st.chat) && st.chat.adopted_status == OcStatus.Busy
+        app_chat_submit(mut st, host, "one more step", 9_000)
+        seen = cst_serve(mut st, mut vs, host, seen, 10_000, sj)
+        app_chat_stop(mut st, host, 11_000)
+        let _ = cst_serve(mut st, mut vs, host, seen, 12_000, sj)
+        assert cst_interrupt_count("ses_work") == 1
+    } }
 }

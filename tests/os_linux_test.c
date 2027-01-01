@@ -817,6 +817,7 @@ static void test_ctl_large_and_oversize(const char *root) {
 }
 #include "os_linux_test_cases.h"
 #include "os_linux_misc_test_cases.h"
+#include "os_linux_scope_test_cases.h"
 
 int main(int argc, char **argv) {
     // #143: startup constructor clears ARGV0 before main() while leaving APPIMAGE intact.
@@ -842,6 +843,7 @@ int main(int argc, char **argv) {
     test_ctl_large_and_oversize(root);
     test_terminal_foot_x11_vs_wayland(root);
     test_ctl_no_steal_live_socket(root);
+    test_systemd_scope(root);
     (void)sb_upd_rm_rf_nofollow(root, 0);
     printf("ALL PASS\n");
     return 0;

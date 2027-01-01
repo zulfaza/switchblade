@@ -167,5 +167,56 @@ static void test_speedtest_capture(void) {
             (void)kill(bg_pid, SIGTERM);
         }
     }
+    // Script Commands inherit the augmented PATH (including Homebrew) when launched with
+    // LaunchServices' minimal PATH, without clobbering an explicit caller PATH (#1834).
+    {
+        const char *orig_path_c = getenv("PATH");
+        NSString *orig_path = orig_path_c ? [NSString stringWithUTF8String:orig_path_c] : nil;
+        const char *orig_brew_c = getenv("HOMEBREW_PREFIX");
+        NSString *orig_brew = orig_brew_c ? [NSString stringWithUTF8String:orig_brew_c] : nil;
+
+        NSString *fake_brew = [tmp_dir stringByAppendingPathComponent:@"brew"];
+        NSString *fake_bin = [fake_brew stringByAppendingPathComponent:@"bin"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:fake_bin withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *fake_tool = [fake_bin stringByAppendingPathComponent:@"sb-env-tool"];
+        SEC_CHECK([@"#!/bin/sh\nprintf 'TOOL_OK:%s' \"$PATH\"\n" writeToFile:fake_tool atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        SEC_CHECK(chmod(fake_tool.fileSystemRepresentation, 0700) == 0);
+
+        NSString *env_script = [tmp_dir stringByAppendingPathComponent:@"env_cmd.sh"];
+        SEC_CHECK([@"#!/usr/bin/env sb-env-tool\n" writeToFile:env_script atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        SEC_CHECK(chmod(env_script.fileSystemRepresentation, 0700) == 0);
+
+        setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin", 1);
+        setenv("HOMEBREW_PREFIX", fake_brew.fileSystemRepresentation, 1);
+
+        NSDictionary<NSString *, NSString *> *aug_env = subtask_build_env(nil);
+        SEC_CHECK([aug_env[@"PATH"] hasPrefix:@"/usr/bin:/bin:/usr/sbin:/sbin:"]);
+        SEC_CHECK([aug_env[@"PATH"] containsString:@"/opt/homebrew/bin"]);
+        SEC_CHECK([aug_env[@"PATH"] containsString:fake_bin]);
+
+        NSDictionary<NSString *, NSString *> *explicit_env = subtask_build_env(@{ @"PATH": @"/custom/only" });
+        SEC_CHECK([explicit_env[@"PATH"] isEqualToString:@"/custom/only"]);
+
+        const char *ep = env_script.UTF8String;
+        SEC_CHECK(gui2_scripts_run_async(NULL, NULL, false, (const uint8_t *)ep, strlen(ep),
+            0uLL, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u) == 1uLL);
+        uint8_t env_buf[4096];
+        uint64_t env_n = 0;
+        for (int tries = 0; tries < 200 && env_n == 0; tries++) {
+            env_n = switchblade_mac_script_read(0, env_buf, sizeof(env_buf) - 1u);
+            if (env_n == 0) usleep(10000);
+        }
+        SEC_CHECK(env_n > 0uLL);
+        env_buf[env_n] = '\0';
+        SEC_CHECK(strncmp((const char *)env_buf, "0\t", 2) == 0);
+        SEC_CHECK(strstr((const char *)env_buf, "TOOL_OK:") != NULL);
+        SEC_CHECK(strstr((const char *)env_buf, "/opt/homebrew/bin") != NULL);
+
+        if (orig_path) setenv("PATH", orig_path.UTF8String, 1);
+        else unsetenv("PATH");
+        if (orig_brew) setenv("HOMEBREW_PREFIX", orig_brew.UTF8String, 1);
+        else unsetenv("HOMEBREW_PREFIX");
+    }
+
     [[NSFileManager defaultManager] removeItemAtPath:tmp_dir error:nil];
 }

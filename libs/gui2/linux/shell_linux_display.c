@@ -217,7 +217,7 @@ static void wayland_destroy_window(LinuxShell *s) {
     sb_sh_wl_repeat_stop(&s->wl_rep);
     sb_sh_focus_reset(&s->focus);
     sb_sh_wl_scroll_reset(&s->wl_scroll);
-    sb_sh_wl_ime_on_hide(s);
+    sb_sh_wl_ime_on_hide(s); sb_sh_wl_backdrop_destroy(s); // before GPU teardown can unmap wl_surf
     if (s->gpu) gui2_linux_gpu_rebind_surface(s->gpu, NULL, s->w_pt, s->h_pt, s->scale);
     if (s->xdg_top) { xdg_toplevel_destroy(s->xdg_top); s->xdg_top = NULL; }
     s->wl_bounds_w = 0; s->wl_bounds_h = 0;

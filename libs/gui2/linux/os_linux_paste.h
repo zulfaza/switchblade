@@ -39,15 +39,23 @@ typedef enum {
     PASTE_CHORD_SHIFT_INSERT = 2,
 } PasteChord;
 
+typedef bool (*OsLinPinVerifyFn)(const OsLinActiveTarget *pin, const OsLinActiveTarget *cur,
+                                 uint64_t gen, uint64_t sel_seq);
+
 typedef struct {
-    uint64_t  host;
-    uint64_t  cursor_back;
-    int32_t   ticket;
-    PasteTool tool;
-    pid_t     writer_pid;   // > 1 when a clipboard writer child must exit 0 before pasting
-    uint8_t  *primary_text; // owned plain-text copy mirrored to PRIMARY only for Shift+Insert terminals
-    size_t    primary_len;
-    bool      is_image;     // true for image paste-back (stays on Ctrl+V in terminals, #1207)
+    uint64_t          host;
+    uint64_t          cursor_back;
+    int32_t           ticket;
+    PasteTool         tool;
+    pid_t             writer_pid;   // > 1 when a clipboard writer child must exit 0 before pasting
+    uint8_t          *primary_text; // owned plain-text copy mirrored to PRIMARY only for Shift+Insert terminals
+    size_t            primary_len;
+    bool              is_image;     // true for image paste-back (stays on Ctrl+V in terminals, #1207)
+    bool              has_pin;      // true for AI paste-back pinned to a specific target (#1595)
+    OsLinActiveTarget pin_target;
+    OsLinPinVerifyFn  pin_verify;
+    uint64_t          pin_gen;
+    uint64_t          pin_sel_seq;
 } LinuxPasteJob;
 
 static inline void os_lin_sleep_ns(long ns) {
@@ -217,6 +225,12 @@ static inline bool os_lin_is_self_app(const char *app_id) {
     return len == 11u && strncasecmp(app_id, "switchblade", 11u) == 0;
 }
 
+static inline bool os_lin_target_is_self(const OsLinActiveTarget *t) {
+    if (!t) return false;
+    if (t->pid > 0u && t->pid == (uint64_t)getpid()) return true;
+    return os_lin_is_self_app(t->app_id) || os_lin_is_self_app(t->app_name);
+}
+
 // Exact, case-insensitive match against known Linux terminal app_id / WM_CLASS values
 // (stripping one optional trailing ".desktop"). Avoids substring matching so non-terminals
 // such as editors or browsers are never misclassified.
@@ -301,19 +315,30 @@ static inline PasteChord os_lin_active_app_paste_chord(void) {
     return os_lin_active_app_paste_chord_for(false);
 }
 
+static inline bool os_lin_resolve_active_target(OsLinActiveTarget *out) {
+    for (int attempt = 0; attempt < OS_LIN_FOCUS_RETRY_MAX; attempt++) {
+        memset(out, 0, sizeof(*out));
+        if (!os_lin_active_target(out)) return false;
+        if (!os_lin_target_is_self(out)) return true;
+        if (attempt + 1 < OS_LIN_FOCUS_RETRY_MAX) os_lin_sleep_ns(OS_LIN_FOCUS_RETRY_NS);
+    }
+    return false;
+}
+
 // On COSMIC, no toplevel reports activated while the launcher panel is open, and cosmic-comp emits
 // toplevel state on a ~150 ms tick rather than before wl_display.sync (#1207, #1567). Keep one
 // Wayland connection open until a non-self toplevel activates (then settle up to 30 ms), bounded
 // by OS_LIN_COSMIC_FOCUS_WAIT_NS and write_deadline_ns so paste can never hang.
-static inline PasteChord os_lin_wait_cosmic_focus_chord(uint64_t host, uint64_t start_ns,
-                                                        uint64_t write_deadline_ns, bool is_image) {
+static inline bool os_lin_wait_cosmic_focus_target(uint64_t host, uint64_t start_ns,
+                                                   uint64_t write_deadline_ns,
+                                                   OsLinActiveTarget *out) {
+    memset(out, 0, sizeof(*out));
     uint64_t deadline_ns = start_ns + (uint64_t)OS_LIN_COSMIC_FOCUS_WAIT_NS;
     if (deadline_ns > write_deadline_ns) deadline_ns = write_deadline_ns;
-    if (gui2_linux_shell_is_headless(host)) return PASTE_CHORD_CTRL_V;
-    char id[128] = { 0 };
-    char name[128] = { 0 };
+    if (gui2_linux_shell_is_headless(host)) return false;
     if (wm_cosmic_wait_active_app(deadline_ns, os_lin_is_self_app, true,
-                                  id, sizeof(id), name, sizeof(name))) {
+                                  out->app_id, sizeof(out->app_id),
+                                  out->app_name, sizeof(out->app_name))) {
         uint64_t now = os_lin_mono_ns();
         if (now < deadline_ns) {
             uint64_t rem = deadline_ns - now;
@@ -322,9 +347,9 @@ static inline PasteChord os_lin_wait_cosmic_focus_chord(uint64_t host, uint64_t 
                               : OS_LIN_COSMIC_FOCUS_SETTLE_NS;
             os_lin_sleep_ns(settle);
         }
-        return os_lin_paste_chord_for_app(id, name, is_image);
+        return true;
     }
-    return PASTE_CHORD_CTRL_V;
+    return false;
 }
 
 // Populate a NULL-terminated argv for Ctrl+V, Ctrl+Shift+V (most terminals, so they paste
@@ -550,26 +575,57 @@ static inline void *paste_dispatch_thread(void *arg) {
     }
 
     const char *wl = getenv("WAYLAND_DISPLAY");
+    bool is_cosmic = (wl && wl[0] && os_lin_is_cosmic_desktop());
     PasteChord chord = PASTE_CHORD_CTRL_V;
-    if (wl && wl[0] && os_lin_is_cosmic_desktop()) {
-        chord = os_lin_wait_cosmic_focus_chord(job.host, start_ns, write_deadline_ns, job.is_image);
+    OsLinActiveTarget cur = { 0 };
+    bool got_target = false;
+    if (is_cosmic) {
+        got_target = os_lin_wait_cosmic_focus_target(job.host, start_ns, write_deadline_ns, &cur);
         if (gui2_linux_shell_is_headless(job.host)) { free(job.primary_text); return NULL; }
+        if (got_target) chord = os_lin_paste_chord_for_app(cur.app_id, cur.app_name, job.is_image);
     } else {
         uint64_t now_ns = os_lin_mono_ns();
         if (now_ns < min_paste_ns) {
             os_lin_sleep_ns((long)(min_paste_ns - now_ns));
         }
         if (gui2_linux_shell_is_headless(job.host)) { free(job.primary_text); return NULL; }
-        chord = os_lin_active_app_paste_chord_for(job.is_image);
+        if (job.has_pin) {
+            got_target = os_lin_resolve_active_target(&cur);
+            if (got_target) chord = os_lin_paste_chord_for_app(cur.app_id, cur.app_name, job.is_image);
+        } else {
+            chord = os_lin_active_app_paste_chord_for(job.is_image);
+        }
     }
-    if (chord == PASTE_CHORD_SHIFT_INSERT &&
-        !os_lin_write_primary_text(job.primary_text, job.primary_len, write_deadline_ns)) {
+    if (job.has_pin &&
+        (!got_target || !job.pin_verify ||
+         !job.pin_verify(&job.pin_target, &cur, job.pin_gen, job.pin_sel_seq))) {
         free(job.primary_text);
-        fprintf(stderr, "switchblade: primary selection write failed; skipping paste\n");
+        fprintf(stderr, "switchblade: AI paste target changed or unverified; skipping paste\n");
         if (job.host != 0uLL && !gui2_linux_shell_is_headless(job.host)) {
             gui2_linux_shell_post_menu(job.host, SWITCHBLADE_MENU_PASTE_DISPATCHED, -job.ticket);
         }
         return NULL;
+    }
+    if (chord == PASTE_CHORD_SHIFT_INSERT) {
+        if (!os_lin_write_primary_text(job.primary_text, job.primary_len, write_deadline_ns)) {
+            free(job.primary_text);
+            fprintf(stderr, "switchblade: primary selection write failed; skipping paste\n");
+            if (job.host != 0uLL && !gui2_linux_shell_is_headless(job.host)) {
+                gui2_linux_shell_post_menu(job.host, SWITCHBLADE_MENU_PASTE_DISPATCHED, -job.ticket);
+            }
+            return NULL;
+        }
+        // Re-check after the PRIMARY helper returns so focus shifts during that write fail closed.
+        if (job.has_pin && !is_cosmic &&
+            (!os_lin_active_target(&cur) ||
+             !job.pin_verify(&job.pin_target, &cur, job.pin_gen, job.pin_sel_seq))) {
+            free(job.primary_text);
+            fprintf(stderr, "switchblade: AI paste target changed before dispatch; skipping paste\n");
+            if (job.host != 0uLL && !gui2_linux_shell_is_headless(job.host)) {
+                gui2_linux_shell_post_menu(job.host, SWITCHBLADE_MENU_PASTE_DISPATCHED, -job.ticket);
+            }
+            return NULL;
+        }
     }
     free(job.primary_text);
 
@@ -594,12 +650,15 @@ static inline void *paste_dispatch_thread(void *arg) {
 // receive a mirrored PRIMARY selection without ever exposing secrets or altering PRIMARY elsewhere.
 static inline uint64_t spawn_delayed_paste_ex(uint64_t host, PasteTool tool, uint64_t cursor_back,
                                               pid_t writer_pid, const uint8_t *primary_text,
-                                              size_t primary_len, bool is_image) {
-    if (host == 0uLL || tool == PASTE_TOOL_NONE) {
+                                              size_t primary_len, bool is_image,
+                                              const OsLinActiveTarget *pin_target,
+                                              OsLinPinVerifyFn pin_verify,
+                                              uint64_t pin_gen, uint64_t pin_sel_seq) {
+    if (host == 0uLL || tool == PASTE_TOOL_NONE || (pin_target && !pin_verify)) {
         os_lin_kill_reap_child(writer_pid);
         return 0uLL;
     }
-    LinuxPasteJob *job = (LinuxPasteJob *)malloc(sizeof(*job));
+    LinuxPasteJob *job = (LinuxPasteJob *)calloc(1, sizeof(*job));
     if (!job) {
         os_lin_kill_reap_child(writer_pid);
         return 0uLL;
@@ -610,9 +669,14 @@ static inline uint64_t spawn_delayed_paste_ex(uint64_t host, PasteTool tool, uin
     job->ticket = ticket;
     job->tool = tool;
     job->writer_pid = writer_pid;
-    job->primary_text = NULL;
-    job->primary_len = 0u;
     job->is_image = is_image;
+    if (pin_target) {
+        job->has_pin = true;
+        job->pin_target = *pin_target;
+        job->pin_verify = pin_verify;
+        job->pin_gen = pin_gen;
+        job->pin_sel_seq = pin_sel_seq;
+    }
     if (primary_text && primary_len > 0u) {
         uint8_t *copy = (uint8_t *)malloc(primary_len);
         if (copy) {
@@ -635,14 +699,26 @@ static inline uint64_t spawn_delayed_paste_ex(uint64_t host, PasteTool tool, uin
 static inline uint64_t spawn_delayed_paste(uint64_t host, PasteTool tool, uint64_t cursor_back,
                                            pid_t writer_pid, const uint8_t *primary_text,
                                            size_t primary_len) {
-    return spawn_delayed_paste_ex(host, tool, cursor_back, writer_pid, primary_text, primary_len, false);
+    return spawn_delayed_paste_ex(host, tool, cursor_back, writer_pid, primary_text, primary_len,
+                                  false, NULL, NULL, 0u, 0u);
+}
+
+static inline uint64_t spawn_delayed_pinned_paste(uint64_t host, PasteTool tool, pid_t writer_pid,
+                                                  const uint8_t *primary_text, size_t primary_len,
+                                                  const OsLinActiveTarget *pin_target,
+                                                  OsLinPinVerifyFn pin_verify,
+                                                  uint64_t pin_gen, uint64_t pin_sel_seq) {
+    return spawn_delayed_paste_ex(host, tool, 0uLL, writer_pid, primary_text, primary_len,
+                                  false, pin_target, pin_verify, pin_gen, pin_sel_seq);
 }
 
 static inline uint64_t spawn_delayed_ctrl_v(uint64_t host, PasteTool tool, uint64_t cursor_back,
                                             pid_t writer_pid) {
-    return spawn_delayed_paste_ex(host, tool, cursor_back, writer_pid, NULL, 0u, false);
+    return spawn_delayed_paste_ex(host, tool, cursor_back, writer_pid, NULL, 0u,
+                                  false, NULL, NULL, 0u, 0u);
 }
 
 static inline uint64_t spawn_delayed_image_paste(uint64_t host, PasteTool tool, pid_t writer_pid) {
-    return spawn_delayed_paste_ex(host, tool, 0uLL, writer_pid, NULL, 0u, true);
+    return spawn_delayed_paste_ex(host, tool, 0uLL, writer_pid, NULL, 0u,
+                                  true, NULL, NULL, 0u, 0u);
 }

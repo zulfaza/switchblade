@@ -170,6 +170,23 @@ priv fn gif_make_single_frame(with_loop: bool) -> Vec<u8> {
 // Decoder tests
 // ---------------------------------------------------------------------------------------------
 
+@budget(max_heap_allocs: 0)
+priv fn gif_test_emit_pixel_no_alloc(ct: [u8], mut canvas: Vec<u8>, t: GifFrameTarget, mut cur: GifPixelCursor) {
+    for i in 0..cur.total {
+        gif_emit_pixel(ct, mut canvas, t, mut cur, (i % 4).to_u8())
+    }
+    let _ = gif_interlace_step(0) + gif_interlace_start(1)
+}
+
+test "gif_emit_pixel and interlace helpers stay zero-alloc when inlined" {
+    let pal = gif_test_palette4()
+    let canvas: Vec<u8> = Vec.filled(1 * 10 * 4, 0)
+    let t = GifFrameTarget { cw: 1, ch: 10, left: 0, top: 0, iw: 1, ih: 10, interlaced: true, ct_len: 4, has_trans: false, trans_idx: 0 }
+    let cur = GifPixelCursor { total: 10 }
+    gif_test_emit_pixel_no_alloc(pal.view_of(), mut canvas, t, mut cur)
+    assert cur.written == 10 && canvas[0] == 255 && canvas[8 * 4 + 1] == 255
+}
+
 test "gif_probe_dims reads GIF87a/GIF89a 10-byte headers and rejects invalid or zero dims" {
     let g87: Vec<u8> = ['G', 'I', 'F', '8', '7', 'a', 0x40, 0x01, 0xf0, 0x00]
     let g89: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a', 0xe0, 0x01, 0x0e, 0x01]
@@ -254,7 +271,7 @@ test "multi-frame GCT/LCT, transparency, sub-rect clipping, and disposal 0/1/2/3
     assert GifDecoder.next_frame(mut d, mut scratch) == .Ok(GifStepOutcome.Frame { index: 2, delay_ms: 80 })
     assert gif_px(d, 1, 0) == (0, 0, 0, 0) // frame 1 cleared by disposal 2
     assert gif_px(d, 0, 0) == (0, 0, 255, 255)
-    assert d.prev.len() == d.canvas.len() // allocated lazily for disposal 3
+    assert d.prev.len() == 4 // allocated lazily to clipped 1x1x4 for disposal 3
 
     assert GifDecoder.next_frame(mut d, mut scratch) == .Ok(GifStepOutcome.Frame { index: 3, delay_ms: 100 })
     assert gif_px(d, 0, 0) == (255, 0, 0, 255) // restored to red by disposal 3!
@@ -610,8 +627,9 @@ pub layer GifPanelSpy: Panel needs { GifSpyControl } {
     fn render_screenshot(host: HostHandle, mut fb: ui.FrameBuffers, mut icons: Vec<ui.IconRun>, mut text: std.bytes.Bytes, path: str) -> bool {
         let _ = host; let _ = fb.quads.len(); let _ = icons.len(); let _ = text.len(); let _ = path; false
     }
-    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.saved.len(); true }
+    fn sync_glass(host: HostHandle, g: GlassConfig, slots: GlassSlots) -> bool { let _ = host; let _ = g; let _ = slots.presets.len(); true }
     fn read_glass(host: HostHandle, fallback: GlassConfig) -> GlassConfig { let _ = host; fallback }
+    fn read_glass_preset_name(host: HostHandle) -> str { let _ = host; "" }
     fn toggle_knobs(host: HostHandle, mode: u64) -> bool { let _ = host; let _ = mode; false }
     fn origin(host: HostHandle) -> Option<(f32, f32)> { let _ = host; .None }
     fn positions(host: HostHandle) -> str { let _ = host; "" }
@@ -698,6 +716,7 @@ test "GIF playback lifecycle: slots 241..=256, Reduce Motion, zero idle wakeups,
                 let si = gif_anim_find(st.live.gif.anim, "$lib/still.gif") ?? 99
                 assert st.live.gif.anim.entries[ai].decoder.frame_index == 1
                 assert st.live.gif.anim.entries[si].decoder.done && st.live.gif.anim.entries[si].next_due_ns == 0
+                assert st.live.gif.anim.entries[si].decoder.data.len() == 0 && st.live.gif.anim.entries[si].decoder.canvas.len() == 0
 
                 // Hidden panel schedules 0 wakeups; app_hide releases every slot and clears all buffers.
                 st.visible = false
@@ -727,6 +746,49 @@ test "GIF playback lifecycle: slots 241..=256, Reduce Motion, zero idle wakeups,
                 app_gif_anim_tick(mut demo, host, t0)
                 assert demo.live.gif.anim.entries.len() == 0
                 assert gif_anim_wait_ms(demo, 60_000, t0) == 60_000
+            }
+        }
+    }
+}
+
+test "GIF grid keeps real-time speed above 25 fps while capping uploads and stall catch-up (#1763)" {
+    provide { std.sys.Host, AppTest } {
+        for cs: u32 in [5u32, 3, 2] {
+            provide { GifSpyStore() } {
+                provide { GifPanelSpy } {
+                    let tmp = "${std.sys.temp_dir()}/sb-gif-rt-$cs-${std.sys.Process.pid()}"
+                    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                    let home = resolve_store_home(tmp, "$tmp/sb")
+                    let lib = host_config_path(home, "gifs")
+                    std.sys.Fs.make_dir_all(lib)?
+                    std.sys.Fs.write("$lib/fast.gif", gif_make_two_frame(cs, true, 0))?
+                    let host = HostHandle { raw: 1 }
+                    let st = test_launcher(ViewMode.Gif, false)
+                    st.home = home
+                    st.rt.user_home = tmp.clone()
+                    st.visible = true
+                    app_gif_tick(mut st)
+                    let t0: u64 = 1_000_000_000
+                    for i: u64 in 0..201 {
+                        app_gif_anim_tick(mut st, host, t0 + i * 10_000_000)
+                    }
+                    let d = st.live.gif.anim.entries[0].decoder
+                    let frames = d.loops_done.to_u64() * 2 + d.frame_index
+                    let played_ms = frames * cs.to_u64() * 10
+                    assert played_ms + 40 >= 2000 && played_ms <= 2040
+                    let (ups, _) = GifSpyControl.snapshot()
+                    // 2 s at the 25 fps grid cap is at most 50 advances plus initial frame 0.
+                    assert ups.len() <= 51
+
+                    // A huge stall caps catch-up decodes and drops excess backlog.
+                    let before = frames
+                    let jump = t0 + 12_000_000_000
+                    app_gif_anim_tick(mut st, host, jump)
+                    let d2 = st.live.gif.anim.entries[0].decoder
+                    let after = d2.loops_done.to_u64() * 2 + d2.frame_index
+                    assert after - before <= GIF_MAX_CATCHUP_PER_ENTRY
+                    assert st.live.gif.anim.entries[0].frame_due_ns > jump
+                }
             }
         }
     }

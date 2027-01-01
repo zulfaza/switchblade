@@ -22,6 +22,14 @@ typedef struct {
     int frame_margin; // -1 extends DWM frame across the client area; 0 keeps it unextended.
 } SbPanelBackdropFrame;
 
+// Matches GLASS_KNOBS_LIGHT_BIT (src/ui/glass.blood) and KNOB_LIGHT_APPEARANCE_BIT.
+#define SB_PANEL_KNOB_LIGHT_APPEARANCE_BIT 0x400u
+
+// True when Switchblade's effective panel appearance is Light (preset_id bit 10).
+static inline bool sb_panel_decode_light_appearance(uint32_t preset_id) {
+    return (preset_id & SB_PANEL_KNOB_LIGHT_APPEARANCE_BIT) != 0u;
+}
+
 // Decode preset_id bits 14..16 (0 Auto, 1 Mica, 2 Acrylic, 3 Tabbed, 4 None).
 // Returns false for unknown modes so callers leave the window unchanged.
 static inline bool sb_panel_decode_backdrop(uint32_t preset_id, int *out_backdrop) {

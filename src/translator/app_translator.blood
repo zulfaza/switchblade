@@ -30,7 +30,7 @@ priv fn app_tr_sync(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
     let text = tr_request_text(st.query)
     // Trimming or the byte limit may leave the actual request unchanged.
     if text.len() > 0 && st.live.translator.status != TrStatus.Idle && tr_matches_pending(st.live.translator, text) { return () }
-    app_tr_cancel(mut st, host)
+    app_tr_cancel_all(mut st, host)
     st.live.translator.detected = ""
     st.live.translator.error = ""
     st.live.translator.result = ""
@@ -52,7 +52,7 @@ priv fn app_tr_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
     st.live.translator.due_ns = 0
     st.dirty = true
     if !st.visible || st.should_quit || !(st.mode is ViewMode.Translate) || st.query != st.live.translator.source { return () }
-    if st.live.ai.paste_live || st.live.ai.awaiting is .Some || ChatState.is_live(st.chat) { return () }
+    if !st.live.translator.apple_on_device && (st.live.ai.paste_live || st.live.ai.awaiting is .Some || ChatState.is_live(st.chat)) { return () }
     app_tr_translate(mut st, host, now_ns, true)
     app_tr_refresh_actions(mut st)
 }
@@ -97,8 +97,8 @@ priv fn app_tr_load_prefs(mut st: LauncherState) needs { std.sys.Fs } {
 }
 
 /// Clear any shown translation or error and cancel an in-flight or scheduled request.
-priv fn app_tr_reset_output(mut st: LauncherState, host: HostHandle) needs { Http } {
-    app_tr_cancel(mut st, host)
+priv fn app_tr_reset_output(mut st: LauncherState, host: HostHandle) needs { Http, Lookup } {
+    app_tr_cancel_all(mut st, host)
     st.live.translator.status = TrStatus.Idle
     st.live.translator.engine = TrEngine.None
     st.live.translator.error = ""
@@ -116,7 +116,7 @@ priv fn app_tr_stage_source(mut st: LauncherState, host: HostHandle, src: str, n
     let text = tr_request_text(st.query)
     let same_ready = text.len() > 0 && st.live.translator.status == TrStatus.Ready && st.live.translator.result_key == tr_request_key(st.live.translator.src_lang, st.live.translator.dst_lang, text)
     if same_ready {
-        app_tr_cancel(mut st, host)
+        app_tr_cancel_all(mut st, host)
     } else {
         app_tr_reset_output(mut st, host)
     }
@@ -124,7 +124,11 @@ priv fn app_tr_stage_source(mut st: LauncherState, host: HostHandle, src: str, n
     if st.live.translator.prefs_unreadable && st.live.translator.opencode_only {
         app_set_toast(mut st, "Translate prefs unreadable · OpenCode only", now_ns)
     } else if st.live.translator.awaiting_submit {
-        let msg = if st.live.translator.opencode_only { "Press Return to translate · OpenCode only" } else { "Press Return to translate · ${st.platform.mod_symbol()}K for OpenCode only" }
+        let msg = if st.live.translator.apple_on_device {
+            "Press Return to translate · Apple (on-device)"
+        } else if !st.overrides.opencode_enabled {
+            if st.live.translator.opencode_only { "OpenCode is turned off in Settings" } else { "Press Return to translate · Google Translate" }
+        } else if st.live.translator.opencode_only { "Press Return to translate · OpenCode only" } else { "Press Return to translate · ${st.platform.mod_symbol()}K for OpenCode only" }
         app_set_toast(mut st, msg, now_ns)
     } else {
         app_clear_toast(mut st)
@@ -139,6 +143,7 @@ priv fn app_tr_launch(mut st: LauncherState, mut vs: LauncherViewState, host: Ho
     let was_standalone = was_hidden || st.panel.opened_via_hotkey
     st.live.translator.pending_open_seq = 0
     st.live.translator.pending_open_direct = false
+    st.live.plugin.pending_launch = .None
     let needs_capture = st.is_live() && st.platform.is_macos() &&
         (was_hidden || std.text.trim(st.input.context_sel).len() == 0)
     if needs_capture {
@@ -207,6 +212,7 @@ priv fn app_tr_on_enter(mut st: LauncherState, host: HostHandle, now_ns: u64) ne
         app_tr_translate(mut st, host, now_ns, false)
         return ()
     }
+    st.live.translator.apple_available = host_translate_available()
     let src = if has_sel { sel } else { app_read_clipboard_context(st, host) }
     st.live.translator.awaiting_context = !has_sel
     app_tr_stage_source(mut st, host, src, now_ns)
@@ -241,8 +247,14 @@ priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, a
     if st.live.translator.status == TrStatus.Ready && st.live.translator.result_key == req.key() { return () }
     if st.live.translator.status == TrStatus.Translating && tr_matches_pending(st.live.translator, text) { return () }
     app_clear_toast(mut st)
-    app_ai_cancel_paste(mut st, host)
-    app_chat_stop(mut st, host, now_ns)
+    let use_apple = st.live.translator.apple_on_device
+    if use_apple {
+        app_tr_cancel_all(mut st, host)
+    } else {
+        app_tr_cancel_apple(st, host)
+        app_ai_cancel_paste(mut st, host)
+        app_chat_stop_owned(mut st, host, now_ns)
+    }
     st.live.translator.seq = st.live.translator.seq + 1
     st.live.translator.automatic = automatic
     st.live.translator.pending = req.clone()
@@ -250,7 +262,7 @@ priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, a
     st.live.translator.error = ""
     st.live.translator.result = ""
     st.live.translator.detected = ""
-    st.live.translator.engine = TrEngine.OpenCode
+    st.live.translator.engine = if use_apple { TrEngine.Apple } else { TrEngine.OpenCode }
     st.dirty = true
     if !st.is_live() {
         st.live.translator.detected = if req.src == TR_LANG_DETECT && text == tr_demo_source() { "en" } else { "" }
@@ -265,6 +277,14 @@ priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, a
         return ()
     }
     st.live.translator.right = TrPane {}
+    if use_apple {
+        app_tr_apple(mut st, host)
+        return ()
+    }
+    if !st.overrides.opencode_enabled {
+        app_tr_google(mut st, host, now_ns)
+        return ()
+    }
     st.live.translator.status = TrStatus.Translating
     let model = ai_resolve_model("", st.overrides.ai_model)
     let prompt = tr_prompt(text, req.src, req.dst)
@@ -276,6 +296,7 @@ priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, a
 /// Legacy fallback for older OpenCode servers without a stateless generate route: run one prompt
 /// in a temporary deny-all session and delete it once finished.
 priv fn app_tr_start_session(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.overrides.opencode_enabled { app_tr_google(mut st, host, now_ns); return () }
     let req = st.live.translator.pending.clone()
     let sid = tr_run_sid(now_epoch_s().to_u64(), st.live.translator.seq)
     let chat = ChatState.new(st.chat.gen)
@@ -285,6 +306,7 @@ priv fn app_tr_start_session(mut st: LauncherState, host: HostHandle, now_ns: u6
     let dir = st_user_home(st)
     let model = ai_resolve_model("", st.overrides.ai_model)
     if host_ai_prompt(mut st, host, OcPrompt { sid: sid.clone(), dir: dir.clone(), prompt: tr_prompt(req.text, req.src, req.dst), model: model.clone() }) {
+        if ChatState.is_adopted(st.chat) { ChatState.finalize_for_steer(mut st.chat, now_ns) }
         st.live.translator.ai_live = true
     } else {
         st.live.translator.ai_chat = ChatState {}
@@ -298,7 +320,13 @@ priv fn app_tr_start_session(mut st: LauncherState, host: HostHandle, now_ns: u6
 priv fn app_tr_google(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     if st.live.translator.opencode_only {
         st.live.translator.status = TrStatus.Failed
-        st.live.translator.error = if st.live.translator.prefs_unreadable {
+        st.live.translator.error = if !st.overrides.opencode_enabled {
+            if st.live.translator.prefs_unreadable {
+                "OpenCode is turned off in Settings. Translate prefs are unreadable, so Google Translate fallback is off."
+            } else {
+                "OpenCode is turned off in Settings. Turn it on, or press ${st.platform.mod_symbol()}K to allow Google Translate fallback."
+            }
+        } else if st.live.translator.prefs_unreadable {
             "OpenCode couldn’t translate this. Translate prefs are unreadable, so Google Translate fallback is off. Press Return to retry."
         } else {
             "OpenCode couldn’t translate this. Press Return to retry, or press ${st.platform.mod_symbol()}K to allow Google Translate fallback."
@@ -323,16 +351,17 @@ priv fn app_tr_google(mut st: LauncherState, host: HostHandle, now_ns: u64) need
         st.live.translator.status = TrStatus.Translating
     } else {
         st.live.translator.status = TrStatus.Failed
-        let too_long_msg = "OpenCode isn't reachable, and this text is too long for Google Translate fallback. Shorten it and try again."
+        let oc_on = st.overrides.opencode_enabled
+        let too_long_msg = if oc_on { "OpenCode isn't reachable, and this text is too long for Google Translate fallback. Shorten it and try again." } else { "This text is too long for Google Translate. Shorten it and try again." }
         let too_long = translate_net_url_too_long(req.text, src_code, dst_code)
         if !st.live.translator.automatic && st.is_live() {
             let page = tr_google_url(req.src, req.dst, req.text)
             st.live.translator.error = if open_url_opened(page) {
-                "OpenCode isn't reachable, so Google Translate opened in the browser"
+                if oc_on { "OpenCode isn't reachable, so Google Translate opened in the browser" } else { "Google Translate opened in the browser" }
             } else if too_long || page.len() >= OPEN_URL_MAX_BYTES {
                 too_long_msg
             } else {
-                "OpenCode isn't reachable, and Google Translate couldn't open in the browser."
+                if oc_on { "OpenCode isn't reachable, and Google Translate couldn't open in the browser." } else { "Google Translate couldn't open in the browser." }
             }
         } else {
             st.live.translator.error = if too_long { too_long_msg } else { "Translation unavailable. Press Return to retry." }
@@ -357,6 +386,52 @@ priv fn app_tr_end_ai(mut st: LauncherState, host: HostHandle) needs { Http } {
     st.live.translator.ai_chat = ChatState {}
 }
 
+/// Run an offline on-device Apple translation. Never falls back to OpenCode, Google, or a browser.
+priv fn app_tr_apple(mut st: LauncherState, host: HostHandle) needs { Lookup } {
+    let req = st.live.translator.pending.clone()
+    let mod_sym = st.platform.mod_symbol()
+    st.live.translator.engine = TrEngine.Apple
+    if !st.live.translator.apple_available && !host_translate_available() {
+        st.live.translator.status = TrStatus.Failed
+        st.live.translator.error = tr_apple_unavailable_error(mod_sym)
+        st.dirty = true
+        return ()
+    }
+    if req.src == TR_LANG_DETECT {
+        st.live.translator.status = TrStatus.Failed
+        st.live.translator.error = "Choose a source language (${mod_sym}⇧L) for Apple (on-device) translation."
+        st.dirty = true
+        return ()
+    }
+    if req.src == req.dst {
+        st.live.translator.status = TrStatus.Failed
+        st.live.translator.error = "Choose two different languages for Apple (on-device) translation."
+        st.dirty = true
+        return ()
+    }
+    let seq = st.live.translator.seq
+    if host_translate_request(host, seq, tr_lang_code(req.src), tr_lang_code(req.dst), req.text) {
+        st.live.translator.status = TrStatus.Translating
+    } else {
+        st.live.translator.status = TrStatus.Failed
+        st.live.translator.error = "Apple (on-device) couldn't translate this text. Press Return to retry."
+    }
+    st.dirty = true
+}
+
+/// Cancel an in-flight native Apple translation task when one is active.
+priv fn app_tr_cancel_apple(st: LauncherState, host: HostHandle) needs { Lookup } {
+    if st.live.translator.status == TrStatus.Translating && st.live.translator.engine == TrEngine.Apple {
+        host_translate_cancel(host)
+    }
+}
+
+/// Cancel any in-flight translation, including an offline Apple Translation task.
+priv fn app_tr_cancel_all(mut st: LauncherState, host: HostHandle) needs { Http, Lookup } {
+    app_tr_cancel_apple(st, host)
+    app_tr_cancel(mut st, host)
+}
+
 /// Stop a translation in flight: a newer one, an AI command or an Ask AI turn needs the wire.
 priv fn app_tr_cancel(mut st: LauncherState, host: HostHandle) needs { Http } {
     if st.live.translator.due_ns > 0 { st.dirty = true }
@@ -372,7 +447,7 @@ priv fn app_tr_cancel(mut st: LauncherState, host: HostHandle) needs { Http } {
 }
 
 priv fn app_tr_finish_opencode(mut st: LauncherState, host: HostHandle, raw: str, now_ns: u64) needs { AppServices } {
-    let txt = tr_clean_answer(raw)
+    let txt = tr_clean_answer(raw, st.live.translator.pending.text)
     if txt.len() == 0 {
         app_tr_google(mut st, host, now_ns)
     } else {
@@ -427,10 +502,22 @@ priv fn app_tr_apply_google(mut st: LauncherState, reply: TrGoogleReply, now_ns:
     }
 }
 
+/// Apply the offline Apple (on-device) reply posted via `MENU_TRANSLATE_READY`.
+priv fn app_tr_on_apple_ready(mut st: LauncherState, host: HostHandle) needs { Lookup, TextMeasure } {
+    let raw = host_translate_read(host)
+    let reply = tr_parse_apple(raw) ?? return ()
+    let mod_sym = st.platform.mod_symbol()
+    if TranslatorState.apply_apple(mut st.live.translator, reply, mod_sym) {
+        app_tr_refresh_actions(mut st)
+        st.live.translator.right = tr_layout(st.live.translator.result)
+        st.dirty = true
+    }
+}
+
 /// Swap languages; the translation becomes the source and is translated back unless live entry
 /// text is still waiting for explicit submit.
 priv fn app_tr_swap(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
-    app_tr_cancel(mut st, host)
+    app_tr_cancel_all(mut st, host)
     if TranslatorState.is_stale(st.live.translator, st.query) { st.live.translator.status = TrStatus.Idle }
     if st.live.translator.status != TrStatus.Ready { st.live.translator.source = st.query.clone() }
     let next = TranslatorState.swap(mut st.live.translator)
@@ -447,6 +534,8 @@ priv fn app_tr_swap(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
 /// text is still waiting for explicit submit.
 priv fn app_tr_set_lang(mut st: LauncherState, host: HostHandle, target: bool, idx: u64, now_ns: u64) needs { AppServices } {
     if idx >= TR_LANG_COUNT || (target && idx == TR_LANG_DETECT) { return () }
+    let cur = if target { st.live.translator.dst_lang } else { st.live.translator.src_lang }
+    if idx == cur { return () }
     if target { st.live.translator.dst_lang = idx } else {
         st.live.translator.src_lang = idx
         st.live.translator.detected = ""
@@ -502,7 +591,7 @@ priv fn build_translator_actions(tr: TranslatorState, query: str) -> Vec<RowActi
     if has_src && !tr_return_copies(tr, query) && tr.status != TrStatus.Translating && tr.marked.len() == 0 {
         let label = if tr.status == TrStatus.Failed { "Retry Translation" } else { "Translate Now" }
         out.push(act_make(RowActionKind.TranslateRun, label, "character.bubble", "↵"))
-        if !tr.opencode_only && tr.status == TrStatus.Failed && tr.engine == TrEngine.Google {
+        if !tr.opencode_only && !tr.apple_on_device && tr.status == TrStatus.Failed && tr.engine == TrEngine.Google {
             out.push(RowAction { keywords: "google translate web browser", ..act_make(RowActionKind.OpenUrl, "Open in Browser", "globe", "⌘O") })
         }
     }
@@ -513,8 +602,14 @@ priv fn build_translator_actions(tr: TranslatorState, query: str) -> Vec<RowActi
     out.push(act_make(RowActionKind.TranslateSwap, "Swap Languages", "arrow.left.arrow.right", "⌘S"))
     out.push(act_make(RowActionKind.TranslatePickTarget, "Change Target Language", "globe", "⌘L"))
     out.push(act_make(RowActionKind.TranslatePickSource, "Change Source Language", "globe", "⌘⇧L"))
-    let fallback = if tr.opencode_only { "Allow Google Translate Fallback" } else { "Use OpenCode Only" }
-    out.push(RowAction { keywords: "privacy provider google opencode fallback", ..act_make(RowActionKind.TranslateToggleFallback, fallback, "checkmark.shield", "") })
+    if tr.apple_available || tr.apple_on_device {
+        let apple_lbl = if tr.apple_on_device { "Turn Off Apple (on-device)" } else { "Use Apple (on-device)" }
+        out.push(RowAction { keywords: "privacy provider apple offline on-device local", ..act_make(RowActionKind.TranslateToggleApple, apple_lbl, "checkmark.shield", "") })
+    }
+    if !tr.apple_on_device {
+        let fallback = if tr.opencode_only { "Allow Google Translate Fallback" } else { "Use OpenCode Only" }
+        out.push(RowAction { keywords: "privacy provider google opencode fallback", ..act_make(RowActionKind.TranslateToggleFallback, fallback, "checkmark.shield", "") })
+    }
     out
 }
 
@@ -527,6 +622,18 @@ priv fn app_exec_translator_action(mut st: LauncherState, host: HostHandle, act:
     if st.live.translator.marked.len() > 0 { return () }
     let ready = tr_return_copies(st.live.translator, st.query)
     match act {
+        RowActionKind.TranslateToggleApple => {
+            if !st.live.translator.apple_on_device && !st.live.translator.apple_available { return () }
+            app_tr_reset_output(mut st, host)
+            st.live.translator.seq = st.live.translator.seq + 1
+            st.live.translator.apple_on_device = !st.live.translator.apple_on_device
+            if !app_tr_save_prefs(st) {
+                app_set_toast(mut st, "Couldn’t save · Applies until you quit", now_ns)
+            } else {
+                app_set_toast(mut st, if st.live.translator.apple_on_device { "Apple (on-device)" } else { "Apple (on-device) off" }, now_ns)
+            }
+            st.dirty = true
+        }
         RowActionKind.TranslateToggleFallback => {
             st.live.translator.opencode_only = !st.live.translator.opencode_only
             if st.live.translator.opencode_only && st.live.translator.engine is TrEngine.Google && st.live.translator.status is TrStatus.Translating {
@@ -535,6 +642,16 @@ priv fn app_exec_translator_action(mut st: LauncherState, host: HostHandle, act:
             if st.live.translator.opencode_only && st.live.translator.engine is TrEngine.Google && st.live.translator.status is TrStatus.Failed {
                 st.live.translator.error = ""
                 st.live.translator.status = TrStatus.Idle
+            }
+            if !st.live.translator.opencode_only && !(st.live.translator.engine is TrEngine.Google)
+                && st.live.translator.status is TrStatus.Failed
+                && st.live.translator.error.contains("Google Translate fallback")
+            {
+                st.live.translator.error = if !st.overrides.opencode_enabled {
+                    "OpenCode is turned off in Settings. Press Return to translate with Google Translate."
+                } else {
+                    "OpenCode couldn’t translate this. Press Return to retry."
+                }
             }
             if !app_tr_save_prefs(st) {
                 app_refuse(mut st, "Couldn’t save · Applies until you quit", now_ns)
@@ -546,7 +663,7 @@ priv fn app_exec_translator_action(mut st: LauncherState, host: HostHandle, act:
         RowActionKind.TranslateRun => app_tr_translate(mut st, host, now_ns, false)
         RowActionKind.OpenUrl => {
             let text = tr_request_text(st.query)
-            if text.len() == 0 || st.live.translator.opencode_only { return () }
+            if text.len() == 0 || st.live.translator.opencode_only || st.live.translator.apple_on_device { return () }
             let page = tr_google_url(st.live.translator.src_lang, st.live.translator.dst_lang, text)
             if page.len() >= OPEN_URL_MAX_BYTES {
                 app_refuse(mut st, "Text is too long to open in the browser", now_ns)
@@ -584,7 +701,7 @@ priv fn app_tr_handle_key(mut st: LauncherState, host: HostHandle, key: u32, mod
         .Some(RowActionKind.TranslatePaste)
     } else if key == KEY_RETURN {
         .Some(if tr_return_copies(st.live.translator, st.query) { RowActionKind.TranslateCopy } else { RowActionKind.TranslateRun })
-    } else if mods.only_cmd() && key == 'o' && st.live.translator.status == TrStatus.Failed && st.live.translator.engine == TrEngine.Google {
+    } else if mods.only_cmd() && key == 'o' && !st.live.translator.apple_on_device && st.live.translator.status == TrStatus.Failed && st.live.translator.engine == TrEngine.Google {
         .Some(RowActionKind.OpenUrl)
     } else if mods.only_cmd() && key == 's' {
         .Some(RowActionKind.TranslateSwap)

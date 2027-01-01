@@ -112,3 +112,93 @@ static void test_custom_hotkey_assigned_triggers(void) {
     pthread_cond_destroy(&cl.cv);
     pthread_mutex_destroy(&cl.mu);
 }
+
+// Regression tests for #1860: slow portal probe timeout retries with backoff,
+// unsupported backend stops retrying and reports unbound, and a portal that
+// appears later via NameOwnerChanged is picked up without restarting.
+static void test_portal_slow_start_and_late_owner(void) {
+    // 1. First Properties.Get exceeds 250 ms probe timeout -> queued, retried, and bound.
+    {
+        PortalMock pm;
+        start_mock(&pm, 40, false, 0u, 0u, false);
+        pthread_mutex_lock(&pm.mu);
+        pm.probe_delay_ms = 400;
+        snprintf(pm.bind_trigger, sizeof(pm.bind_trigger), "Alt+Space");
+        pthread_mutex_unlock(&pm.mu);
+
+        ClientLog cl = { 0 };
+        pthread_mutex_init(&cl.mu, NULL);
+        pthread_cond_init(&cl.cv, NULL);
+        SbHotkeyMgr mgr = { 0 };
+        assert(sb_hk_portal_register_ex(&mgr, NULL, on_fire, &cl, on_status, &cl, 1u, 49u, UI_MOD_OPT));
+        assert(wait_status(&cl, 1u, 3000) && cl.evs[0].id == 1u && cl.evs[0].bound);
+        pthread_mutex_lock(&pm.mu);
+        assert(pm.probe_calls >= 2);
+        snprintf(pm.bind_trigger, sizeof(pm.bind_trigger), "Ctrl+Space");
+        pthread_mutex_unlock(&pm.mu);
+        assert(sb_hk_portal_register_ex(&mgr, NULL, on_fire, &cl, on_status, &cl, 1u, 49u, UI_MOD_CMD));
+        assert(wait_status(&cl, 2u, 3000) && cl.evs[1].id == 1u && cl.evs[1].bound);
+
+        sb_hk_portal_destroy(mgr.portal);
+        stop_mock(&pm);
+        pthread_cond_destroy(&cl.cv);
+        pthread_mutex_destroy(&cl.mu);
+    }
+
+    // 2. Timeout followed by UnknownInterface stops retrying and emits (1, false).
+    {
+        PortalMock pm;
+        start_mock(&pm, 41, false, 0u, 0u, false);
+        pthread_mutex_lock(&pm.mu);
+        pm.probe_delay_ms = 400;
+        pm.probe_reject_iface = true;
+        pthread_mutex_unlock(&pm.mu);
+
+        ClientLog cl = { 0 };
+        pthread_mutex_init(&cl.mu, NULL);
+        pthread_cond_init(&cl.cv, NULL);
+        SbHotkeyMgr mgr = { 0 };
+        assert(sb_hk_portal_register_ex(&mgr, NULL, NULL, NULL, on_status, &cl, 1u, 49u, UI_MOD_OPT));
+        assert(wait_status(&cl, 1u, 3000) && cl.evs[0].id == 1u && !cl.evs[0].bound);
+        pthread_mutex_lock(&mgr.portal->mu);
+        assert(!mgr.portal->available && !mgr.portal->retrying);
+        pthread_mutex_unlock(&mgr.portal->mu);
+
+        sb_hk_portal_destroy(mgr.portal);
+        stop_mock(&pm);
+        pthread_cond_destroy(&cl.cv);
+        pthread_mutex_destroy(&cl.mu);
+    }
+
+    // 3. No portal at launch (ServiceUnknown) -> returns false, then recovers on NameOwnerChanged.
+    {
+        ClientLog cl = { 0 };
+        pthread_mutex_init(&cl.mu, NULL);
+        pthread_cond_init(&cl.cv, NULL);
+        SbHotkeyMgr mgr = { 0 };
+        assert(!sb_hk_portal_register_ex(&mgr, NULL, NULL, NULL, on_status, &cl, 1u, 49u, UI_MOD_OPT));
+
+        PortalMock pm;
+        start_mock(&pm, 42, false, 0u, 0u, false);
+        struct timespec dl = deadline_ms(2000);
+        bool ready = false;
+        for (;;) {
+            pthread_mutex_lock(&mgr.portal->mu);
+            ready = mgr.portal->available;
+            pthread_mutex_unlock(&mgr.portal->mu);
+            if (ready) break;
+            struct timespec now;
+            clock_gettime(CLOCK_REALTIME, &now);
+            if (now.tv_sec > dl.tv_sec || (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec)) break;
+            sleep_ms(20);
+        }
+        assert(ready);
+        assert(sb_hk_portal_register_ex(&mgr, NULL, NULL, NULL, on_status, &cl, 1u, 49u, UI_MOD_CMD));
+        assert(wait_status(&cl, 1u, 2000) && cl.evs[0].id == 1u && cl.evs[0].bound);
+
+        sb_hk_portal_destroy(mgr.portal);
+        stop_mock(&pm);
+        pthread_cond_destroy(&cl.cv);
+        pthread_mutex_destroy(&cl.mu);
+    }
+}

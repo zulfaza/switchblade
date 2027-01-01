@@ -194,12 +194,19 @@ static UiAppDelegate  *g_app_delegate = nil;
 static bool            g_app_inited = false;
 static int32_t         g_launch_prev_pid = 0;
 static atomic_bool     g_wake_pending = false;
+#define UI_MAX_QUIT_AE 8u
+static atomic_bool     g_quit_requested = false;
+static atomic_bool     g_launch_ae_checked = false;
+static pthread_mutex_t g_quit_ae_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSAppleEventManagerSuspensionID g_quit_ae_susp[UI_MAX_QUIT_AE] = { 0 };
+static uint32_t        g_quit_ae_count = 0u;
 static pthread_mutex_t g_sig_mu = PTHREAD_MUTEX_INITIALIZER;
 static MacShell       *g_sig_shell = NULL;
 
 static _Thread_local uint32_t tl_shell_borrows[UI_MAX_WINDOWS] = { 0 };
 
 static void finish_close_shell(MacShell *s);
+static void enqueue_quit_event(MacShell *s);
 
 typedef struct LivePollScope {
     UiLiveEventFn fn;
@@ -232,6 +239,9 @@ static uint64_t alloc_shell_slot(MacShell *s) {
             g_shell_closing[i] = false;
             g_shell_close_deferred[i] = false;
             s->handle = handle;
+            if (atomic_load_explicit(&g_quit_requested, memory_order_acquire)) {
+                enqueue_quit_event(s);
+            }
             break;
         }
     }
@@ -882,6 +892,7 @@ static void on_icon_ready(void *ctx) {
 }
 
 static void on_unix_quit_signal(void) {
+    atomic_store_explicit(&g_quit_requested, true, memory_order_release);
     pthread_mutex_lock(&g_sig_mu);
     MacShell *s = g_sig_shell;
     if (s) {
@@ -1965,24 +1976,84 @@ static void ime_push_replacement_deletes_locked(MacShell *s, NSRange range, uint
 }
 @end
 
-static void fan_out_quit(void) {
+static void enqueue_quit_event(MacShell *s) {
+    pthread_mutex_lock(&s->mu);
+    if (s->headless) s->custom_headless = true;
+    (void)inbox_push_locked(s, (HostEvent){ .kind = 10u, .t_ns = shell_now_ns(s) });
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void resume_suspended_quit_events(void) {
+    NSAppleEventManagerSuspensionID ids[UI_MAX_QUIT_AE] = { 0 };
+    uint32_t n = 0u;
+    pthread_mutex_lock(&g_quit_ae_mu);
+    n = g_quit_ae_count;
+    for (uint32_t i = 0u; i < n; i++) {
+        ids[i] = g_quit_ae_susp[i];
+        g_quit_ae_susp[i] = NULL;
+    }
+    g_quit_ae_count = 0u;
+    pthread_mutex_unlock(&g_quit_ae_mu);
+    if (n == 0u) return;
+    @autoreleasepool {
+        NSAppleEventManager *mgr = [NSAppleEventManager sharedAppleEventManager];
+        for (uint32_t i = 0u; i < n; i++) {
+            if (ids[i]) [mgr resumeWithSuspensionID:ids[i]];
+        }
+    }
+}
+
+static void register_quit_ae_atexit(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        (void)atexit(resume_suspended_quit_events);
+    });
+}
+
+static void suspend_current_quit_event(void) {
+    pthread_mutex_lock(&g_quit_ae_mu);
+    bool has_room = g_quit_ae_count < UI_MAX_QUIT_AE;
+    pthread_mutex_unlock(&g_quit_ae_mu);
+    if (!has_room) return;
+    NSAppleEventManagerSuspensionID sid =
+        [[NSAppleEventManager sharedAppleEventManager] suspendCurrentAppleEvent];
+    if (!sid) return;
+    register_quit_ae_atexit();
+    bool stored = false;
+    pthread_mutex_lock(&g_quit_ae_mu);
+    if (g_quit_ae_count < UI_MAX_QUIT_AE) {
+        g_quit_ae_susp[g_quit_ae_count++] = sid;
+        stored = true;
+    }
+    pthread_mutex_unlock(&g_quit_ae_mu);
+    if (!stored) {
+        [[NSAppleEventManager sharedAppleEventManager] resumeWithSuspensionID:sid];
+    }
+}
+
+static uint32_t fan_out_quit(void) {
+    uint32_t count = 0u;
     bool woke = false;
     pthread_mutex_lock(&g_shells_mu);
+    atomic_store_explicit(&g_quit_requested, true, memory_order_release);
     for (uint32_t i = 0; i < UI_MAX_WINDOWS; i++) {
         MacShell *cand = g_shells[i];
         if (cand && !g_shell_closing[i]) {
-            inbox_push(cand, (HostEvent){ .kind = 10u, .t_ns = shell_now_ns(cand) });
+            enqueue_quit_event(cand);
+            count++;
             if (!cand->headless) woke = true;
         }
     }
     pthread_mutex_unlock(&g_shells_mu);
     if (woke) post_wakeup_event();
+    return count;
 }
 
 // Shows an activating window front and key and activates the app with it, so visual ordering and
 // keyboard ownership never diverge (UI_WINDOW_ACTIVATING).
 static void focus_window(MacShell *s) {
     if (!s || s->headless || !s->window) return;
+    if (atomic_load_explicit(&g_quit_requested, memory_order_acquire)) return;
     [NSApp unhideWithoutActivation];
     [NSApp activateIgnoringOtherApps:YES];
     if (s->is_panel) {
@@ -1997,6 +2068,7 @@ static void focus_window(MacShell *s) {
 // on app activation; the input context is woken by hand because no activation does it.
 static void focus_nonactivating_panel(MacShell *s) {
     if (!s || s->headless || !s->window) return;
+    if (atomic_load_explicit(&g_quit_requested, memory_order_acquire)) return;
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     s->shown_over_pid = (front && front.processIdentifier != getpid()) ? front.processIdentifier : 0;
     [NSApp unhideWithoutActivation];
@@ -2108,14 +2180,41 @@ static void remove_focus_watch(MacShell *s) {
 // Process-wide application delegate initialized once across all open shells.
 @interface UiAppDelegate : NSObject <NSApplicationDelegate>
 - (void)cmdQuit:(id)sender;
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
 @end
 
 @implementation UiAppDelegate
+// AppKit installs its default kAEQuitApplication handler inside finishLaunching before posting
+// applicationWillFinishLaunching:, so registering here keeps ours active for both launch-queued
+// and later quit Apple Events (osascript, NSRunningApplication.terminate, Dock, logout).
+- (void)applicationWillFinishLaunching:(NSNotification *)note {
+    (void)note;
+    [[NSAppleEventManager sharedAppleEventManager]
+        setEventHandler:self
+            andSelector:@selector(handleQuitAppleEvent:withReplyEvent:)
+          forEventClass:kCoreEventClass
+             andEventID:kAEQuitApplication];
+}
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
+    (void)event;
+    (void)replyEvent;
+    if (fan_out_quit() == 0u) {
+        [NSApp terminate:nil];
+        return;
+    }
+    // Hold the Apple Event reply until process exit (atexit) so callers such as Homebrew's
+    // osascript quit loop wait for host shutdown instead of seeing an immediate userCanceledErr
+    // (-128) and racing a second quit that relaunches the old app.
+    suspend_current_quit_event();
+}
 // Reopening the running app (Finder, Dock, `open`) summons a hidden window via its primary summon hotkey,
 // or focuses it when already shown.
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
     (void)flag;
+    if (atomic_load_explicit(&g_quit_requested, memory_order_acquire)) return NO;
     uint64_t handle = 0;
     pthread_mutex_lock(&g_shells_mu);
     for (uint32_t i = 0; i < UI_MAX_WINDOWS; i++) {
@@ -2144,12 +2243,16 @@ static void remove_focus_watch(MacShell *s) {
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    fan_out_quit();
+    if (fan_out_quit() == 0u) return NSTerminateNow;
+    // Returning NSTerminateLater here would deadlock: -[NSApplication terminate:] spins a nested
+    // modal loop waiting for replyToApplicationShouldTerminate:, which never returns control to
+    // the caller-driven nextEventMatchingMask: poll loop. External kAEQuitApplication callers are
+    // held open by handleQuitAppleEvent:withReplyEvent: instead.
     return NSTerminateCancel;
 }
 - (void)cmdQuit:(id)sender {
     (void)sender;
-    fan_out_quit();
+    (void)fan_out_quit();
 }
 @end
 
@@ -2381,6 +2484,7 @@ static void ensure_app_initialized(NSString *title) {
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
     build_native_menus(g_app_delegate, title);
+    register_quit_ae_atexit();
     [NSApp finishLaunching];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t self_pid = getpid();
@@ -2488,7 +2592,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 
     if (s->headless) {
         @autoreleasepool {
-            atomic_store_explicit(&s->visible, !start_hidden, memory_order_release);
+            bool init_vis = !start_hidden && !atomic_load_explicit(&g_quit_requested, memory_order_acquire);
+            atomic_store_explicit(&s->visible, init_vis, memory_order_release);
             s->metal = ui_metal_create(NULL, s->w_pt, s->h_pt, s->scale, true);
             if (!s->metal) {
                 (void)release_shell_slot(handle);
@@ -2664,8 +2769,29 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 }
 
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
+    // Before the first show (if blood_ui_poll has not run yet), peek once without dequeuing so a
+    // launch-queued kAEQuitApplication is delivered before the window is ever ordered front.
+    if (visible != 0 && g_app_inited && !tl_live_poll.in_appkit_send && [NSThread isMainThread] &&
+        !atomic_load_explicit(&g_quit_requested, memory_order_acquire) &&
+        !atomic_load_explicit(&g_launch_ae_checked, memory_order_acquire)) {
+        bool should_peek = false;
+        {
+            BORROW_SHELL(peek_s, host);
+            if (!peek_s) return 0;
+            should_peek = !peek_s->headless && peek_s->window != nil;
+        }
+        if (should_peek && !atomic_exchange_explicit(&g_launch_ae_checked, true, memory_order_acq_rel)) {
+            @autoreleasepool {
+                (void)[NSApp nextEventMatchingMask:NSEventMaskAny
+                                         untilDate:[NSDate distantPast]
+                                            inMode:NSDefaultRunLoopMode
+                                           dequeue:NO];
+            }
+        }
+    }
     BORROW_SHELL(s, host);
     if (!s) return 0;
+    if (visible != 0 && atomic_load_explicit(&g_quit_requested, memory_order_acquire)) return 1;
     bool was_visible = atomic_exchange_explicit(&s->visible, visible != 0, memory_order_acq_rel);
     if (s->headless || !s->window) return 1;
     @autoreleasepool {
@@ -3359,6 +3485,7 @@ static uint64_t blood_ui_poll_impl(
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
+        atomic_store_explicit(&g_launch_ae_checked, true, memory_order_release);
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
         while (e) {
             NSEventType t = e.type;
@@ -3535,10 +3662,20 @@ static uint64_t blood_ui_poll_impl(
                         uint32_t ev_mods = ui_key_event_mods(e);
                         int32_t named = named_key_code(e.keyCode);
                         int32_t hw_kc = (int32_t)e.keyCode;
-                        // A Cmd chord the menu bar owns (Quit, Enter Full Screen) runs there and nowhere else.
+                        // Route bare Cmd+Q (and Cmd chords while capturing a shortcut) to the host
+                        // as a key event so views such as Switch Window and the hotkey recorder can
+                        // handle it before quitting; clicking Quit in the menu bar still sends Quit.
                         // Release borrow before menu dispatch and re-borrow afterward in case the window closed.
+                        bool is_cmd_q = false;
+                        if (mods == UI_MOD_CMD && named == 0) {
+                            NSString *base = [e charactersByApplyingModifiers:NSEventModifierFlagCommand];
+                            if (!base.length) base = [e charactersByApplyingModifiers:0];
+                            uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
+                            uint32_t raw = ui_ascii_lower(first_scalar(e.charactersIgnoringModifiers));
+                            is_cmd_q = (ui_resolve_shortcut_scalar_current(ch, mods, e.keyCode) == 'q') || (raw == 'q');
+                        }
                         bool by_menu = false;
-                        if ((mods & 1u) != 0) {
+                        if ((mods & 1u) != 0 && !is_cmd_q && !dst->shortcut_capture) {
                             end_shell_borrow(dst);
                             dst = NULL;
                             tl_live_poll.in_appkit_send = true;

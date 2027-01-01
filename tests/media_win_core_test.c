@@ -195,11 +195,39 @@ static void test_format_row(void) {
     assert(sb_media_format_row(tiny, 0u, "stopped", "", "", "", "", "", 0, 0, 1000) == 0u);
 }
 
+static void test_audio_container_group_hash(void) {
+    char h1[SB_AUDIO_GROUP_HEX + 1u];
+    char h2[SB_AUDIO_GROUP_HEX + 1u];
+    const uint8_t zero[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    const uint8_t local_pc[8] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    const uint8_t a[8] = { 0x80, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 };
+    const uint8_t b[8] = { 0x80, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x78 };
+
+    assert(!sb_audio_container_group_hash(0u, 0u, 0u, zero, h1));
+    assert(h1[0] == '\0');
+    assert(!sb_audio_container_group_hash(0u, 0u, 0u, local_pc, h1));
+    assert(h1[0] == '\0');
+    assert(!sb_audio_container_group_hash(1u, 2u, 3u, NULL, h1));
+    assert(!sb_audio_container_group_hash(1u, 2u, 3u, a, NULL));
+
+    assert(sb_audio_container_group_hash(0x12345678u, 0x9ABCu, 0xDEF0u, a, h1));
+    assert(sb_audio_container_group_hash(0x12345678u, 0x9ABCu, 0xDEF0u, a, h2));
+    assert(strlen(h1) == SB_AUDIO_GROUP_HEX && strcmp(h1, h2) == 0);
+    for (size_t i = 0u; i < SB_AUDIO_GROUP_HEX; i++) {
+        char c = h1[i];
+        assert((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    }
+
+    assert(sb_audio_container_group_hash(0x12345678u, 0x9ABCu, 0xDEF0u, b, h2));
+    assert(strcmp(h1, h2) != 0);
+}
+
 int main(void) {
     test_nonzero_start_time();
     test_playback_rate_conversion();
     test_rate_scaled_interpolation();
     test_format_row();
+    test_audio_container_group_hash();
     printf("media_win_core_test: ok\n");
     return 0;
 }

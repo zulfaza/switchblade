@@ -622,6 +622,93 @@ static void test_xpm_render_and_bounds(void) {
     cairo_surface_destroy(sb);
     rmdir(dir);
 }
+static void write_solid_png(const char *path, int w, int h, double r, double g, double b) {
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    assert(s && cairo_surface_status(s) == CAIRO_STATUS_SUCCESS);
+    cairo_t *cr = cairo_create(s);
+    cairo_set_source_rgba(cr, r, g, b, 1.0);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    assert(cairo_surface_write_to_png(s, path) == CAIRO_STATUS_SUCCESS);
+    cairo_surface_destroy(s);
+}
+
+// #1930: Non-square PNG and XPM icons preserve aspect ratio and center inside the target box.
+static void test_png_xpm_aspect_ratio(void) {
+    char dir[] = "/tmp/sb-icon-ar-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char p[512];
+
+    // 1. Wide 2:1 PNG (128x64 -> 48x24 centered at y=12..36).
+    snprintf(p, sizeof(p), "%s/wide.png", dir);
+    write_solid_png(p, 128, 64, 1.0, 0.0, 0.0);
+    cairo_surface_t *sw = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 48, 48);
+    cairo_t *crw = cairo_create(sw);
+    assert(sb_icon_try_draw_svg_or_png(crw, p, 48u, 48u));
+    assert(sample_argb(sw, 24, 0) == 0u && sample_argb(sw, 24, 10) == 0u);
+    assert(sample_argb(sw, 24, 37) == 0u && sample_argb(sw, 24, 47) == 0u);
+    assert(sample_argb(sw, 24, 15) == 0xFFFF0000u && sample_argb(sw, 24, 24) == 0xFFFF0000u);
+    assert(sample_argb(sw, 24, 32) == 0xFFFF0000u);
+    assert(sample_argb(sw, 4, 24) == 0xFFFF0000u && sample_argb(sw, 43, 24) == 0xFFFF0000u);
+    cairo_destroy(crw);
+    cairo_surface_destroy(sw);
+    unlink(p);
+
+    // 2. Tall 1:2 PNG (64x128 -> 24x48 centered at x=12..36).
+    snprintf(p, sizeof(p), "%s/tall.png", dir);
+    write_solid_png(p, 64, 128, 0.0, 1.0, 0.0);
+    cairo_surface_t *st = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 48, 48);
+    cairo_t *crt = cairo_create(st);
+    assert(sb_icon_try_draw_svg_or_png(crt, p, 48u, 48u));
+    assert(sample_argb(st, 0, 24) == 0u && sample_argb(st, 10, 24) == 0u);
+    assert(sample_argb(st, 37, 24) == 0u && sample_argb(st, 47, 24) == 0u);
+    assert(sample_argb(st, 15, 24) == 0xFF00FF00u && sample_argb(st, 24, 24) == 0xFF00FF00u);
+    assert(sample_argb(st, 32, 24) == 0xFF00FF00u);
+    assert(sample_argb(st, 24, 4) == 0xFF00FF00u && sample_argb(st, 24, 43) == 0xFF00FF00u);
+    cairo_destroy(crt);
+    cairo_surface_destroy(st);
+    unlink(p);
+
+    // 3. Square PNG (48x48 -> 48x48) still fills the entire square.
+    snprintf(p, sizeof(p), "%s/sq.png", dir);
+    write_solid_png(p, 48, 48, 0.0, 0.0, 1.0);
+    cairo_surface_t *ss = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 48, 48);
+    cairo_t *crs = cairo_create(ss);
+    assert(sb_icon_try_draw_svg_or_png(crs, p, 48u, 48u));
+    assert(sample_argb(ss, 0, 0) == 0xFF0000FFu && sample_argb(ss, 47, 0) == 0xFF0000FFu);
+    assert(sample_argb(ss, 0, 47) == 0xFF0000FFu && sample_argb(ss, 47, 47) == 0xFF0000FFu);
+    assert(sample_argb(ss, 24, 24) == 0xFF0000FFu);
+    cairo_destroy(crs);
+    cairo_surface_destroy(ss);
+    unlink(p);
+
+    // 4. Wide 2:1 XPM (16x8 -> 48x24 centered at y=12..36).
+    snprintf(p, sizeof(p), "%s/wide.xpm", dir);
+    write_file(p,
+        "/* XPM */\n"
+        "static char *w[] = {\n"
+        "\"16 8 1 1\",\n"
+        "\"r c #FF0000\",\n"
+        "\"rrrrrrrrrrrrrrrr\",\n\"rrrrrrrrrrrrrrrr\",\n"
+        "\"rrrrrrrrrrrrrrrr\",\n\"rrrrrrrrrrrrrrrr\",\n"
+        "\"rrrrrrrrrrrrrrrr\",\n\"rrrrrrrrrrrrrrrr\",\n"
+        "\"rrrrrrrrrrrrrrrr\",\n\"rrrrrrrrrrrrrrrr\"\n"
+        "};\n");
+    cairo_surface_t *sx = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 48, 48);
+    cairo_t *crx = cairo_create(sx);
+    assert(sb_icon_try_draw_svg_or_png(crx, p, 48u, 48u));
+    assert(sample_argb(sx, 24, 0) == 0u && sample_argb(sx, 24, 8) == 0u);
+    assert(sample_argb(sx, 24, 39) == 0u && sample_argb(sx, 24, 47) == 0u);
+    assert(sample_argb(sx, 24, 16) == 0xFFFF0000u && sample_argb(sx, 24, 24) == 0xFFFF0000u);
+    assert(sample_argb(sx, 24, 31) == 0xFFFF0000u);
+    assert(sample_argb(sx, 8, 24) == 0xFFFF0000u && sample_argb(sx, 39, 24) == 0xFFFF0000u);
+    cairo_destroy(crx);
+    cairo_surface_destroy(sx);
+    unlink(p);
+
+    rmdir(dir);
+}
+
 int main(void) {
     test_focus_blur_debounce();
     test_layer_shell_gating();
@@ -631,6 +718,7 @@ int main(void) {
     test_protocol_descriptors();
     test_svg_rsvg_and_fallback();
     test_xpm_render_and_bounds();
+    test_png_xpm_aspect_ratio();
     printf("wayland_svg_linux_test: ok\n");
     return 0;
 }

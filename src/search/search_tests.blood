@@ -179,3 +179,60 @@ test "3-char single-term Root search does not leak folder-only matches through S
     let r_files_bla = search_files_two_phase(idx, split_query_terms("bla"), true, 0, 10)
     assert r_files_bla.hits.len() == 4
 }
+
+test "multi-term file search keeps deep filename substrings paired with a folder term" {
+    let es: Vec<FileEntry> = [
+        srch_test_entry("quarterlysummary0429.pdf", "/Users/alex/Billing", "~/Billing", false, 2),
+        srch_test_entry("0429_invoice.pdf", "/Users/alex/Billing", "~/Billing", false, 2),
+        srch_test_entry("notes.pdf", "/Users/alex/Billing/0429", "~/Billing/0429", false, 3),
+        srch_test_entry("quarterlysummary0429.pdf", "/Users/alex/Other", "~/Other", false, 2),
+        srch_test_entry("unrelated.pdf", "/Users/alex/Billing", "~/Billing", false, 2),
+    ]
+    let idx = SearchIndex.from_entries(es)
+
+    // Both 4-char and 3-char substrings at offset >= 16 stay matched when narrowed by folder name.
+    let r4 = search_files_two_phase(idx, split_query_terms("billing 0429"), true, 0, 10)
+    assert r4.hits.len() == 3
+    assert SearchIndex.entry(idx, r4.hits[0].id).name == "0429_invoice.pdf"
+    assert SearchIndex.entry(idx, r4.hits[1].id).name == "quarterlysummary0429.pdf"
+    assert SearchIndex.entry(idx, r4.hits[1].id).dir_display == "~/Billing"
+    assert r4.hits[1].class is MatchClass.Substring
+    assert SearchIndex.entry(idx, r4.hits[2].id).name == "notes.pdf"
+    assert r4.hits[2].class is MatchClass.PathOnly
+
+    let r3 = search_files_two_phase(idx, split_query_terms("billing 429"), true, 0, 10)
+    assert r3.hits.len() == 3
+    let has_deep = for h in r3.hits {
+        if SearchIndex.entry(idx, h.id).name == "quarterlysummary0429.pdf" { break true }
+    } else { false }
+    assert has_deep
+
+    // Learned-entry single-slot probe agrees with the two-phase scan.
+    let terms = split_query_terms("billing 0429")
+    let (cm0, bm0) = ascii_masks(terms[0])
+    let (cm1, bm1) = ascii_masks(terms[1])
+    let min_lex: i64 = 210 * (terms[0].len() + terms[1].len()).to_i64()
+    assert f2p_match_entry(idx, 0, terms, [cm0, cm1], [bm0, bm1], cm0 | cm1, min_lex, true, false) is .Some
+
+    // Non-matching second term still yields no hits.
+    assert search_files_two_phase(idx, split_query_terms("billing 9999"), true, 0, 10).hits.len() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn srch_zero_alloc_leaves(idx: SearchIndex, terms: Vec<str>, t_cm: Vec<u64>, t_bm: Vec<u64>) -> i64 {
+    let p = f2p_depth_prior(4)
+    let o = f2p_score_order(p, 900, 12)
+    let sub = if find_sub_from("shell_mac.m", "mac", 0) is .Some(i) { i.to_i64() } else { 0 }
+    let sep = if is_word_sep('_') && !is_word_sep('a') { 1 } else { 0 }
+    let ws = if f2p_word_start_has_byte_hi("shell_mac.m", 1 << 6, 'm') { 1 } else { 0 }
+    let ep = if is_explicit_path_query("~/code/main.blood") { 1 } else { 0 }
+    let hit = if f2p_match_entry(idx, 0, terms, t_cm, t_bm, t_cm[0], 210 * 4, false, true) is .Some { 1 } else { 0 }
+    o + sub + sep + ws + ep + hit
+}
+
+test "search hot leaves stay zero-alloc" {
+    let idx = SearchIndex.from_entries(demo_file_entries())
+    let terms: Vec<str> = ["main"]
+    let (cm, bm) = ascii_masks("main")
+    assert srch_zero_alloc_leaves(idx, terms, [cm], [bm]) > 0
+}

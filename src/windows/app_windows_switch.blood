@@ -16,10 +16,11 @@ priv fn app_windows_step(mut st: LauncherState, delta: i64) {
     let cnt = st.live.windows.filtered.len()
     if cnt > 0 {
         st.live.windows.selected = windows_step_index(st.live.windows.selected, cnt, delta)
-        st.live.windows.pending_step = 0
+        st.live.windows.pending_step = if st.live.windows.refresh_pending { st.live.windows.pending_step + delta } else { 0 }
         st.selected = st.live.windows.selected
         st.scroll_y = windows_list_viewport(cnt).reveal(st.scroll_y, st.selected)
     } else {
+        st.selected = 0
         st.live.windows.pending_step = st.live.windows.pending_step + delta
     }
     st.dirty = true
@@ -54,13 +55,14 @@ priv fn app_windows_mods(mut st: LauncherState, host: HostHandle, mods: u32) nee
 }
 
 priv fn app_windows_quit(mut st: LauncherState, host: HostHandle, win: OpenWindow, now_ns: u64) needs { Windows } {
-    if windows_quitting(st.live.windows, win.pid) { return () }
-    if !host_window_quit_app(host, win.pid) {
+    let frame_wid = if st.platform.is_windows() && windows_is_shared_app_frame(win.app_path) { win.wid } else { 0 }
+    if st.live.windows.quitting.any(|q: WinQuitWait| -> bool { q.pid == win.pid && q.frame_wid == frame_wid }) { return () }
+    if !host_window_quit_app(host, win.wid, win.pid) {
         app_refuse(mut st, "Couldn't quit ${win.app}", now_ns)
         return ()
     }
     if !windows_waiting(st.live.windows) { st.live.windows.quit_scan = .Due { at_ns: now_ns + WIN_QUIT_POLL_NS } }
-    st.live.windows.quitting.push(WinQuitWait { pid: win.pid, app: win.app.clone(), bundle: win.bundle.clone(), limit_ns: now_ns + WIN_QUIT_LIMIT_NS })
+    st.live.windows.quitting.push(WinQuitWait { pid: win.pid, frame_wid, app: win.app.clone(), bundle: win.bundle.clone(), limit_ns: now_ns + WIN_QUIT_LIMIT_NS })
     app_set_toast(mut st, "Quitting ${win.app}…", now_ns)
 }
 
@@ -123,15 +125,15 @@ priv fn app_windows_quit_settle(mut st: LauncherState, now_ns: u64) needs { Apps
     if !windows_waiting(st.live.windows) { return () }
     let open: Vec<WinCloseWait> = []
     for c in st.live.windows.closing {
-        if st.live.windows.items.any(|it: OpenWindow| -> bool { it.wid == c.wid && it.pid == c.pid }) { open.push(c) }
+        if st.live.windows.items.any(|it: OpenWindow| -> bool { it.wid == c.wid && (it.pid == c.pid || (c.wid != 0 && windows_is_shared_app_frame(it.app_path))) }) { open.push(c) }
     }
     if open.len() < st.live.windows.closing.len() { app_windows_quit_toast(mut st, "Closed window", now_ns) }
     st.live.windows.closing = open
     let running = if st.live.windows.quitting.len() > 0 && st.is_live() { std.text.lower(Apps.running_raw()) } else { "" }
     let still: Vec<WinQuitWait> = []
     for q in st.live.windows.quitting.clone() {
-        let open = for it in st.live.windows.items { if it.pid == q.pid { break true } } else { false }
-        if open || running.contains("\t${std.text.lower(q.bundle)}\n") { still.push(q.clone()) } else { app_windows_quit_toast(mut st, "Quit ${q.app}", now_ns) }
+        let open = for it in st.live.windows.items { if if q.frame_wid != 0 { it.wid == q.frame_wid } else { it.pid == q.pid } { break true } } else { false }
+        if open || (q.frame_wid == 0 && running.contains("\t${std.text.lower(q.bundle)}\n")) { still.push(q.clone()) } else { app_windows_quit_toast(mut st, "Quit ${q.app}", now_ns) }
     }
     st.live.windows.quitting = still
     st.live.windows.quit_scan = .Due { at_ns: now_ns + WIN_QUIT_POLL_NS }

@@ -205,6 +205,14 @@ static inline uint64_t sb_sh_mono_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
 }
 
+static inline void sb_sh_apply_glass_knobs(LinuxShell *s, const SwitchbladeGlassKnobs *k) {
+    s->knobs = *k;
+    s->has_knobs = true;
+    if (s->gpu) {
+        gui2_linux_gpu_set_panel_backing(s->gpu, gui2_linux_wants_panel_backing(s->headless, k->preset_id));
+    }
+}
+
 // Core shell helpers (shell_linux.c)
 void     sb_sh_push_ev(LinuxShell *s, HostEvent ev);
 void     sb_sh_wake(LinuxShell *s);

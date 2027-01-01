@@ -8,18 +8,59 @@ priv fn build_calendar_create_root_actions() -> Vec<RowAction> {
     [act_make(RowActionKind.Open, "Review Event", "calendar.badge.plus", "↵")]
 }
 
-/// Push the next link-bearing meeting's title/clock to the menu bar status item (or clear it) and
-/// re-sync the host buffer only when it changes or when the icon is toggled off.
+/// Push the next meeting's status-menu payload and (when no live timer is active) the optional
+/// macOS menu bar countdown title, updating host buffers only when they change.
 priv fn app_sync_menu_bar_meeting(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Notify } {
-    let next = if st.overrides.show_menu_bar_icon {
-        ScheduleState.menu_bar_meeting_line(st.live.schedule, now_s, st.rt.tz_offset_s)
-    } else {
+    app_sync_menu_bar_timer(mut st, host, now_s)
+    let cfg = st.overrides.menu_bar_meeting
+    let next = if !st.overrides.show_menu_bar_icon {
         ""
+    } else if st.platform.is_macos() && cfg.enabled {
+        let timer_active = TimersState.menu_bar_title(st.live.timers, now_s).len() > 0
+        menu_meeting_status_payload(st.live.schedule, cfg, now_s, st.rt.tz_offset_s, !st.headless && !timer_active)
+    } else if st.platform.is_macos() && cfg.hide_titles {
+        if ScheduleState.next_meeting(st.live.schedule, now_s) is .Some { "Join Meeting" } else { "" }
+    } else {
+        ScheduleState.menu_bar_meeting_line(st.live.schedule, now_s, st.rt.tz_offset_s)
     }
     if next != st.live.menu_bar_meeting {
         st.live.menu_bar_meeting = next.clone()
         host_set_menu_bar_meeting(host, next)
     }
+}
+
+/// Summon Switchblade straight into Schedule from the status-item menu.
+priv fn app_status_open_schedule(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.visible {
+        app_summon(mut st, mut vs, host, now_ns)
+    } else {
+        app_show_panel(mut st, host)
+    }
+    app_enter_mode(mut st, mut vs, host, ViewMode.Schedule)
+    app_clear_root_back(mut st)
+}
+
+/// Dismiss only the currently displayed menu bar meeting occurrence for this session.
+priv fn app_dismiss_menu_bar_meeting(mut st: LauncherState, host: HostHandle, now_s: i64) needs { Notify } {
+    if !app_menu_bar_meeting_active(st) { return () }
+    if TimersState.menu_bar_title(st.live.timers, now_s).len() > 0 { return () }
+    let ev = ScheduleState.menu_bar_meeting_event(st.live.schedule, st.overrides.menu_bar_meeting, now_s) ?? return ()
+    ScheduleState.dismiss_meeting(mut st.live.schedule, ev, now_s)
+    app_sync_live_widgets(mut st, now_s)
+    app_sync_menu_bar_meeting(mut st, host, now_s)
+    st.dirty = true
+}
+
+/// Join the meeting advertised in the status-item menu (skipping dismissed occurrences when the
+/// menu bar countdown is enabled).
+priv fn app_status_join_meeting(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.platform.is_macos() && st.overrides.menu_bar_meeting.enabled && st.live.schedule.status is ScheduleStatus.Ready {
+        let now_s = now_epoch_s()
+        let target = ScheduleState.menu_bar_join_target(st.live.schedule, st.overrides.menu_bar_meeting, now_s)
+        app_join_meeting_target(mut st, mut vs, host, target, now_s, now_ns)
+        return ()
+    }
+    app_join_next_meeting(mut st, mut vs, host, now_ns)
 }
 
 /// Plan, deduplicate, and post actionable meeting notifications (Join banners fire one minute
@@ -72,7 +113,7 @@ priv fn app_join_next_meeting(mut st: LauncherState, mut vs: LauncherViewState, 
         app_enter_mode(mut st, mut vs, host, ViewMode.Schedule)
         return app_refuse(mut st, "Allow calendar access to join a meeting", now_ns)
     }
-    if st.live.schedule.status is ScheduleStatus.Unavailable {
+    if st.live.schedule.is_confirmed_unavailable(st.platform) {
         app_refuse(mut st, sched_unavailable_toast(st.platform), now_ns)
         return ()
     }
@@ -84,7 +125,11 @@ priv fn app_join_next_meeting(mut st: LauncherState, mut vs: LauncherViewState, 
         return ()
     }
     let now_s = now_epoch_s()
-    match ScheduleState.next_meeting(st.live.schedule, now_s) {
+    app_join_meeting_target(mut st, mut vs, host, ScheduleState.next_meeting(st.live.schedule, now_s), now_s, now_ns)
+}
+
+priv fn app_join_meeting_target(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, target: Option<ScheduleEvent>, now_s: i64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match target {
         .Some(ev) => {
             if ScheduleState.join_ambiguous(st.live.schedule, ev, now_s) {
                 if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
@@ -137,7 +182,7 @@ priv fn app_stage_create_event_text(mut st: LauncherState, mut vs: LauncherViewS
         app_refuse(mut st, st.platform.unavailable(), now_ns)
         return ()
     }
-    if st.is_live() && st.platform.is_windows() && st.live.schedule.status is ScheduleStatus.Unavailable {
+    if st.is_live() && st.platform.is_windows() && st.live.schedule.is_confirmed_unavailable(st.platform) {
         app_refuse(mut st, sched_unavailable_toast(st.platform), now_ns)
         return ()
     }
@@ -285,7 +330,7 @@ priv fn app_calendar_step_field(mut st: LauncherState, host: HostHandle, reverse
 priv fn app_calendar_click(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, px: f32, py: f32) needs { Panel } {
     let r = calendar_input_rect(vs)
     if hit_test_rect(r, 0.0, px, py) {
-        let x = px - r.x + ti_scroll_x(st.input.query_w, st.input.query_caret_x, r.w)
+        let x = px - r.x + app_query_scroll_x(st, vs, r.w)
         let lo: u64 = 0
         let hi = st.query.len()
         while lo < hi {
@@ -326,6 +371,8 @@ priv fn calendar_demo_event(d: CalendarDraft, tz_offset_s: i64) -> ScheduleEvent
 /// rows built, so reseeding the demo (entering Schedule, refreshing) never drops a created event.
 priv fn app_demo_schedule(st: LauncherState, now_s: i64) -> ScheduleState {
     let sc = ScheduleState.demo(now_s, st.rt.tz_offset_s)
+    sc.dismissed_meetings = st.live.schedule.dismissed_meetings.clone()
+    ScheduleState.prune_dismissed(mut sc, now_s)
     for ev in st.live.demo_created.clone() { ScheduleState.insert_event(mut sc, ev.clone()) }
     ScheduleState.rebuild_rows(mut sc, "", now_s, st.rt.tz_offset_s)
     sc
@@ -338,6 +385,7 @@ priv fn app_refresh_stale_schedule(mut st: LauncherState, host: HostHandle, now_
     if !st.is_live() || st.mode is ViewMode.Onboarding || st.live.schedule.extending
         || !ScheduleState.wants_background_refresh(st.live.schedule, now_s) { return () }
     if !calendar_in_use(st) { return () }
+    ScheduleState.note_request(mut st.live.schedule, false)
     st.live.schedule.refresh_asked_s = now_s
     st.live.schedule.preserve_pos = true
     let days = if st.live.schedule.horizon_days > 0 { st.live.schedule.horizon_days } else { SCHED_INITIAL_DAYS }
@@ -348,7 +396,7 @@ priv fn app_refresh_stale_schedule(mut st: LauncherState, host: HostHandle, now_
 /// live it queues the local calendar write and waits for the done menu event.
 priv fn app_submit_create_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if st.live.creating_event { return () }
-    if st.is_live() && st.platform.is_windows() && st.live.schedule.status is ScheduleStatus.Unavailable {
+    if st.is_live() && st.platform.is_windows() && st.live.schedule.is_confirmed_unavailable(st.platform) {
         app_refuse(mut st, sched_unavailable_toast(st.platform), now_ns)
         return ()
     }
@@ -405,6 +453,7 @@ priv fn app_on_schedule_create_done(mut st: LauncherState, mut vs: LauncherViewS
     } else if code == 3 {
         app_set_toast(mut st, "Check the event date and local time", now_ns)
     } else if code == 5 {
+        st.live.schedule.passive_unavailable = false
         app_set_toast(mut st, sched_unavailable_toast(st.platform), now_ns)
     } else {
         app_refuse(mut st, "Couldn't save “${title}”", now_ns)
@@ -429,4 +478,48 @@ priv fn app_toggle_meeting_notifications(mut st: LauncherState, host: HostHandle
     if next && st.live.schedule.status is ScheduleStatus.Ready {
         app_sync_meeting_notices(mut st, host, now_epoch_s())
     }
+}
+
+priv fn app_apply_menu_bar_meeting_change(mut st: LauncherState, host: HostHandle, turned_on: bool) needs { AppServices, std.sys.Clock } {
+    app_sync_menu_bar_meeting(mut st, host, now_epoch_s())
+    // Never prompt for Calendar permission in the background when turning off or when already denied.
+    if turned_on && st.overrides.show_menu_bar_icon && st.is_live() && !(st.live.schedule.status is ScheduleStatus.Denied) {
+        app_prefetch_live_widgets(mut st, host)
+    }
+    st.dirty = true
+}
+
+priv fn app_toggle_menu_bar_meeting(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let next = !st.overrides.menu_bar_meeting.enabled
+    st.overrides.menu_bar_meeting.enabled = next
+    app_apply_menu_bar_meeting_change(mut st, host, next)
+    app_commit_override_toggle(mut st, host, next, "Menu bar meeting on", "Menu bar meeting off", now_ns)
+}
+
+priv fn app_step_menu_bar_meeting_lead(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.overrides.menu_bar_meeting.lead_min = menu_meeting_lead_step(st.overrides.menu_bar_meeting.lead_min, forward)
+    app_apply_menu_bar_meeting_change(mut st, host, false)
+    host_haptic(host, HapticKind.Alignment)
+    app_save_overrides_toast(mut st, "Lead time: ${menu_meeting_lead_label(st.overrides.menu_bar_meeting.lead_min)}", now_ns)
+}
+
+priv fn app_step_menu_bar_meeting_hide_after(mut st: LauncherState, host: HostHandle, forward: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.overrides.menu_bar_meeting.hide_after = st.overrides.menu_bar_meeting.hide_after.step(forward)
+    app_apply_menu_bar_meeting_change(mut st, host, false)
+    host_haptic(host, HapticKind.Alignment)
+    app_save_overrides_toast(mut st, "Hide after start: ${st.overrides.menu_bar_meeting.hide_after.label()}", now_ns)
+}
+
+priv fn app_toggle_menu_bar_meeting_hide_titles(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let next = !st.overrides.menu_bar_meeting.hide_titles
+    st.overrides.menu_bar_meeting.hide_titles = next
+    app_apply_menu_bar_meeting_change(mut st, host, false)
+    app_commit_override_toggle(mut st, host, next, "Event titles hidden in menu bar", "Event titles shown in menu bar", now_ns)
+}
+
+priv fn app_toggle_menu_bar_meeting_links_only(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let next = !st.overrides.menu_bar_meeting.links_only
+    st.overrides.menu_bar_meeting.links_only = next
+    app_apply_menu_bar_meeting_change(mut st, host, false)
+    app_commit_override_toggle(mut st, host, next, "Showing only events with call links", "Showing all timed events", now_ns)
 }

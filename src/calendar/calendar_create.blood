@@ -595,10 +595,15 @@ priv fn cal_parse_input(raw: str, now_s: i64, tz_offset_s: i64, mut spans: CalSp
         }
     }
 
-    // 4. date, with an optional "on" lead-in; the first unambiguous one wins. Bare yearless
-    // slash pairs ("24/7", "1/1") run only when no other date appears, so they stay in titles.
+    // 4. date, with an optional "on" lead-in. Explicit or trailing dates beat a bare weekday inside
+    // the title (e.g. "Sunday roast tomorrow 3pm"), and only the winning date is removed from the
+    // title. Bare yearless slash pairs ("24/7", "1/1") run only when no other date appears.
     let earliest = if has_time && start_min <= now_min { today_z + 1 } else { today_z }
     let explicit_day = Option<i64>.None
+    let best_di: u64 = 0
+    let best_n: u64 = 0
+    let best_on = false
+    let best_score: u8 = 0
     let di: u64 = 0
     while di < words.len() {
         if taken[di] { di = di + 1; continue }
@@ -606,13 +611,25 @@ priv fn cal_parse_input(raw: str, now_s: i64, tz_offset_s: i64, mut spans: CalSp
         if !after_on && cal_is_slash_pair(lows[di]) { di = di + 1; continue }
         match cal_date_at(lows, taken, di, today_z, earliest) {
             CalDate.Bad => {
+                // Keep a trailing title number (e.g. "Dinner for 2 april 2", "Flight UA 120 april 2")
+                // when the next word starts a valid month-first date; weekday mismatches stay invalid.
+                if !after_on && di + 1 < lows.len() && !taken[di + 1]
+                    && dt_weekday_from_name(lows[di]) is .None
+                    && dt_month_from_name(lows[di + 1]) is .Some
+                    && cal_calendar_date_at(lows, taken, di + 1, earliest) is .Hit
+                {
+                    di = di + 1
+                    continue
+                }
                 spans.invalid_date = true
                 return .None
             }
             CalDate.Miss => {
                 // Don't offer a default date while editing "on 31 Dec…" or "on April".
                 if after_on {
-                    let day_after = di + 1 < lows.len() && !taken[di + 1] && dt_parse_ordinal_day(lows[di + 1]) is .Some
+                    let day_after = di + 1 < lows.len() && !taken[di + 1]
+                        && dt_parse_ordinal_day(lows[di + 1]) is .Some
+                        && !(cal_calendar_date_at(lows, taken, di + 1, earliest) is .Hit)
                     if day_after || std.text.is_ascii_digit(lows[di].byte(0)) || dt_month_from_name(lows[di]) is .Some {
                         spans.invalid_date = true
                         return .None
@@ -621,15 +638,24 @@ priv fn cal_parse_input(raw: str, now_s: i64, tz_offset_s: i64, mut spans: CalSp
                 di = di + 1
             }
             CalDate.Hit { z, n } => {
-                for x: u64 in 0..n { taken[di + x] = true }
-                if after_on && !taken[di - 1] { taken[di - 1] = true }
-                if explicit_day is .None {
-                    spans.date = cal_span(words, offset, di, n)
+                let bare_wd = n == 1 && !after_on && dt_weekday_from_name(lows[di]) is .Some
+                let trailing = di + n == words.len() || taken[di + n]
+                let score: u8 = (if bare_wd { 0 } else { 2 }) + (if trailing { 1 } else { 0 })
+                if explicit_day is .None || score > best_score || (score == best_score && bare_wd) {
                     explicit_day = .Some(z)
+                    best_di = di
+                    best_n = n
+                    best_on = after_on
+                    best_score = score
                 }
                 di = di + n
             }
         }
+    }
+    if explicit_day is .Some {
+        for x: u64 in 0..best_n { taken[best_di + x] = true }
+        if best_on && !taken[best_di - 1] { taken[best_di - 1] = true }
+        spans.date = cal_span(words, offset, best_di, best_n)
     }
     if explicit_day is .None {
         for si: u64 in 0..words.len() {

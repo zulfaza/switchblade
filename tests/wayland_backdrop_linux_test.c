@@ -645,9 +645,71 @@ static void test_wl_data_device_offer_lifecycle(void) {
     assert(fake_count_alive(&wl_data_device_manager_interface) == 0u);
 }
 
+static void check_destroy_order(uint32_t n_outputs, bool ptr_on_backdrop) {
+    LinuxShell s;
+    init_shell(&s, 4u);
+    for (uint32_t i = 0u; i < n_outputs; i++) {
+        sb_sh_wl_output_add(&s, s.wl_reg, 10u * (i + 1u), 4u);
+    }
+    s.wl_surf = wl_compositor_create_surface(s.wl_comp);
+    assert(sb_sh_wl_attach_layer_role(&s, 750, 460, true));
+    uint32_t n_bd = n_outputs > 0u ? n_outputs : 1u;
+    assert(count_active_backdrops(&s) == n_bd);
+    s.configured = true;
+
+    FakeProxy *panel_ls = as_fake(s.wl_layer_surf);
+    FakeProxy *buf = as_fake(s.wl_backdrop_buf);
+    FakeProxy *bd_layers[3];
+    FakeProxy *bd_surfs[3];
+    assert(n_bd <= 3u);
+    for (uint32_t i = 0u; i < n_bd; i++) {
+        send_backdrop_cfg(&s.wl_backdrops[i], i + 1u, 1920u, 1080u);
+        bd_layers[i] = as_fake(s.wl_backdrops[i].layer);
+        bd_surfs[i] = as_fake(s.wl_backdrops[i].surf);
+    }
+    assert(sb_sh_wl_ready(&s));
+    s.wl_ptr_surf = ptr_on_backdrop ? s.wl_backdrops[n_bd - 1u].surf : s.wl_surf;
+    s.wl_ptr_down = true;
+
+    // Backdrops (layer, surface, and shared 1x1 buffer) must be destroyed strictly before
+    // the panel's layer surface so refocus cannot hit-test a lingering non-focusable backdrop.
+    sb_sh_wl_destroy_surface_exts(&s);
+    assert(s.wl_ptr_surf == NULL && !s.wl_ptr_down);
+    assert(!panel_ls->alive && s.wl_layer_surf == NULL);
+    assert(!buf->alive && s.wl_backdrop_buf == NULL);
+    for (uint32_t i = 0u; i < n_bd; i++) {
+        assert(!bd_layers[i]->alive && !bd_surfs[i]->alive);
+        assert(bd_layers[i]->destroy_seq < bd_surfs[i]->destroy_seq);
+        assert(bd_surfs[i]->destroy_seq < buf->destroy_seq);
+        assert(bd_layers[i]->destroy_seq < panel_ls->destroy_seq);
+        assert(bd_surfs[i]->destroy_seq < panel_ls->destroy_seq);
+    }
+    assert(buf->destroy_seq < panel_ls->destroy_seq);
+
+    // Calling teardown again is a safe no-op.
+    sb_sh_wl_destroy_surface_exts(&s);
+    wl_surface_destroy(s.wl_surf);
+    s.wl_surf = NULL;
+    sb_sh_wl_outputs_destroy(&s);
+    assert(fake_count_alive(&wl_surface_interface) == 0u);
+    assert(fake_count_alive(&wl_buffer_interface) == 0u);
+    assert(fake_count_alive(&sb_zwlr_layer_surface_v1_interface) == 0u);
+    assert(fake_count_alive(&sb_wp_viewport_interface) == 0u);
+    assert(fake_count_alive(&wl_output_interface) == 0u);
+}
+
+static void test_destroy_backdrops_before_panel(void) {
+    check_destroy_order(1u, true);
+    check_destroy_order(1u, false);
+    check_destroy_order(3u, true);
+    check_destroy_order(3u, false);
+    check_destroy_order(0u, true);
+}
+
 int main(void) {
     test_zero_outputs_fallback();
     test_multi_output_create_order_and_shared_buffer();
+    test_destroy_backdrops_before_panel();
     test_partial_and_total_timeout();
     test_closed_and_global_remove_and_hotplug();
     test_output_cap_and_partial_create_failure();

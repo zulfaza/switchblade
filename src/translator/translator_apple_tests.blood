@@ -1,0 +1,254 @@
+/// Regression tests for offline Apple (on-device) translation (#1786).
+namespace switchblade
+
+priv service AppleTrLog {
+    fn push_req(rec: str)
+    fn take_reqs() -> Vec<str>
+    fn set_reply(raw: str)
+    fn take_reply() -> str
+    fn push_url(url: str)
+    fn take_urls() -> Vec<str>
+}
+
+priv layer AppleTrLogLive: AppleTrLog {
+    let reqs: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    let reply: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    let urls: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn push_req(rec: str) {
+        let c = rec.clone()
+        std.sync.Shared.with_mutex<Vec<str>, ()>(reqs, { mut v: Vec<str> => v.push(c.clone()) })
+    }
+    fn take_reqs() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(reqs, { mut v: Vec<str> => std.mem.take(mut v) })
+    }
+    fn set_reply(raw: str) {
+        let c = raw.clone()
+        std.sync.Shared.with_mutex<str, ()>(reply, { mut s: str => s = c.clone() })
+    }
+    fn take_reply() -> str {
+        std.sync.Shared.with_mutex<str, str>(reply, { mut s: str => std.mem.take(mut s) })
+    }
+    fn push_url(url: str) {
+        let c = url.clone()
+        std.sync.Shared.with_mutex<Vec<str>, ()>(urls, { mut v: Vec<str> => v.push(c.clone()) })
+    }
+    fn take_urls() -> Vec<str> {
+        std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(urls, { mut v: Vec<str> => std.mem.take(mut v) })
+    }
+}
+
+priv layer AppleTrLookup(avail: bool, accept: bool): Lookup needs { AppleTrLog } {
+    fn dict_lookup(query: str) -> str { let _ = query; "" }
+    fn dict_request(host: HostHandle, query: str) -> bool { let _ = host; let _ = query; false }
+    fn dict_read(host: HostHandle) -> str { let _ = host; "" }
+    fn emoji_semantic_init(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; false }
+    fn emoji_semantic_query(host: HostHandle, query: str) -> str { let _ = host; let _ = query; "" }
+    fn ocr_image(host: HostHandle, path: str) -> u64 { let _ = host; let _ = path; 0 }
+    fn ocr_worker(path: str, join_newline: bool) -> u8 { let _ = path; let _ = join_newline; 1 }
+    fn svg_worker() -> u8 { 1 }
+    fn ocr_drain(host: HostHandle) -> Vec<str> { let _ = host; [] }
+    fn screen_ocr(host: HostHandle) -> bool { let _ = host; false }
+    fn screen_ocr_read(host: HostHandle) -> str { let _ = host; "" }
+    fn screen_capture(host: HostHandle, mode: u64, home: str) -> bool { let _ = host; let _ = mode; let _ = home; false }
+    fn screen_capture_read(host: HostHandle) -> str { let _ = host; "" }
+    fn screenshots_search(host: HostHandle, seq: u64, query: str) -> bool { let _ = host; let _ = seq; let _ = query; false }
+    fn screenshots_read(host: HostHandle) -> str { let _ = host; "" }
+    fn translate_available() -> bool { avail }
+    fn translate_request(host: HostHandle, seq: u64, src: str, dst: str, text: str) -> bool {
+        let _ = host
+        AppleTrLog.push_req("$seq|$src|$dst|$text")
+        if seq == 0 { true } else { avail && accept }
+    }
+    fn translate_read(host: HostHandle) -> str {
+        let _ = host
+        AppleTrLog.take_reply()
+    }
+}
+
+priv layer AppleTrShell: Shell needs { AppleTrLog } {
+    fn open_url(url: str) -> bool { AppleTrLog.push_url(url); true }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args.len(); false }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments.len(); let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; OpenDialogTarget {} }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data.len(); let _ = max_w; let _ = max_h; let _ = dest_path; false }
+    fn svg_to_png(host: HostHandle, req_id: u64, data: [u8], dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data; let _ = dest_path; false }
+}
+
+test "tr_parse_apple parses TR_V1 replies and rejects malformed headers" {
+    assert tr_parse_apple("TR_V1\t3\tOK\nHola.\nAdiós\t!") == .Some(TrAppleReply.Text { seq: 3, text: "Hola.\nAdiós\t!" })
+    assert tr_parse_apple("TR_V1\t4\tOK\n") == .Some(TrAppleReply.Failed { seq: 4 })
+    assert tr_parse_apple("TR_V1\t5\tNOT_INSTALLED\n") == .Some(TrAppleReply.NotInstalled { seq: 5 })
+    assert tr_parse_apple("TR_V1\t6\tUNSUPPORTED\n") == .Some(TrAppleReply.Unsupported { seq: 6 })
+    assert tr_parse_apple("TR_V1\t7\tUNAVAILABLE\n") == .Some(TrAppleReply.Unavailable { seq: 7 })
+    assert tr_parse_apple("TR_V1\t8\tERROR\n") == .Some(TrAppleReply.Failed { seq: 8 })
+
+    for bad in ["", "TR_V1\t1\tOK", "TR_V0\t1\tOK\nhi", "TR_V1\t0\tOK\nhi", "TR_V1\tx\tOK\nhi", "TR_V1\t1\tNOPE\n", "TR_V1\t1\n"] {
+        assert tr_parse_apple(bad) is .None
+    }
+}
+
+test "translator.tsv persists apple-on-device and preserves opencode-only" {
+    let a = TranslatorState { src_lang: 1, dst_lang: 2, apple_on_device: true }
+    assert tr_prefs_encode(a) == "v1\ten\tes\tapple-on-device\n"
+    let back_a = TranslatorState {}
+    tr_prefs_decode(mut back_a, tr_prefs_encode(a))
+    assert !back_a.prefs_unreadable && back_a.apple_on_device && !back_a.opencode_only && back_a.src_lang == 1 && back_a.dst_lang == 2
+
+    let both = TranslatorState { src_lang: 3, dst_lang: 4, apple_on_device: true, opencode_only: true }
+    assert tr_prefs_encode(both) == "v1\tfr\tde\tapple-on-device+opencode-only\n"
+    let back_both = TranslatorState {}
+    tr_prefs_decode(mut back_both, tr_prefs_encode(both))
+    assert !back_both.prefs_unreadable && back_both.apple_on_device && back_both.opencode_only
+
+    // Decoding a plain 3-column record clears apple_on_device.
+    tr_prefs_decode(mut back_both, "v1\ten\tja\n")
+    assert !back_both.prefs_unreadable && !back_both.apple_on_device && !back_both.opencode_only
+
+    // Unknown policy still fails closed without enabling apple_on_device.
+    let bad = TranslatorState {}
+    tr_prefs_decode(mut bad, "v1\ten\tes\tapple-unknown\n")
+    assert bad.prefs_unreadable && bad.opencode_only && !bad.apple_on_device
+}
+
+test "Apple (on-device) action appears only when available or already enabled" {
+    let off_old = build_translator_actions(TranslatorState {}, "")
+    for a in off_old { assert !(a.kind is RowActionKind.TranslateToggleApple) }
+
+    let off_new = build_translator_actions(TranslatorState { apple_available: true }, "")
+    assert off_new.len() == 5
+    assert off_new[3].kind == RowActionKind.TranslateToggleApple && off_new[3].title == "Use Apple (on-device)"
+    assert off_new[4].kind == RowActionKind.TranslateToggleFallback
+
+    // Synced onto an older OS: still lets the user turn Apple (on-device) off, hides Google fallback toggle.
+    let synced = build_translator_actions(TranslatorState { apple_available: false, apple_on_device: true }, "")
+    assert synced.len() == 4
+    assert synced[3].kind == RowActionKind.TranslateToggleApple && synced[3].title == "Turn Off Apple (on-device)"
+}
+
+test "Apple (on-device) handles typing, Return, Swap, missing model and stale replies with zero network or browser calls" {
+    provide { std.sys.Host, HttpSimStore, AppleTrLogLive, AppTest } {
+        provide { Http.Sim, AppleTrLookup(true, true), AppleTrShell } {
+            let host = HostHandle { raw: 1 }
+            let st = test_launcher(ViewMode.Translate, false)
+            st.home = "/tmp/sb-apple-tr-test"
+            st.visible = true
+            st.overrides.opencode_enabled = false
+            st.live.translator.apple_available = true
+            st.live.translator.opencode_only = true
+            st.live.translator.src_lang = TR_LANG_ENGLISH
+            st.live.translator.dst_lang = TR_DEFAULT_TARGET
+
+            // Enable Apple (on-device) via action; works with OpenCode disabled and opencode_only set.
+            app_exec_translator_action(mut st, host, RowActionKind.TranslateToggleApple, 0, 10)
+            assert st.live.translator.apple_on_device && st.live.translator.opencode_only
+            assert st.overlay.toast == "Apple (on-device)"
+
+            // Typing schedules debounce; tick dispatches to Apple, not OpenCode/Google.
+            app_set_query_plain(mut st, "Hel")
+            app_tr_sync(mut st, host, 1_000)
+            app_tr_tick(mut st, host, 1_000 + TR_PAUSE_NS)
+            assert st.live.translator.status == TrStatus.Translating && st.live.translator.engine == TrEngine.Apple
+            let seq1 = st.live.translator.seq
+            assert AppleTrLog.take_reqs() == ["$seq1|en|es|Hel"]
+
+            // Editing cancels the in-flight Apple request; late reply for seq1 is discarded.
+            app_set_query_plain(mut st, "Hello.")
+            app_tr_sync(mut st, host, 2_000)
+            assert st.live.translator.status == TrStatus.Idle
+            assert AppleTrLog.take_reqs() == ["0|||"]
+            AppleTrLog.set_reply("TR_V1\t$seq1\tOK\nStale")
+            app_tr_on_apple_ready(mut st, host)
+            assert st.live.translator.status == TrStatus.Idle && st.live.translator.result == ""
+
+            // Explicit Return translates immediately; reply completes.
+            app_tr_handle_key(mut st, host, KEY_RETURN, KeyMods.from_bits(0), 3_000)
+            let seq2 = st.live.translator.seq
+            assert seq2 > seq1 && AppleTrLog.take_reqs() == ["$seq2|en|es|Hello."]
+            AppleTrLog.set_reply("TR_V1\t$seq2\tOK\nHola.")
+            app_tr_on_apple_ready(mut st, host)
+            assert st.live.translator.status == TrStatus.Ready && st.live.translator.result == "Hola."
+            assert st.live.translator.engine == TrEngine.Apple
+
+            // Swap flips languages and translates the result back via Apple.
+            app_tr_handle_key(mut st, host, 's', KeyMods.from_bits(MOD_CMD), 4_000)
+            assert st.live.translator.src_lang == TR_DEFAULT_TARGET && st.live.translator.dst_lang == TR_LANG_ENGLISH
+            assert st.query == "Hola."
+            let seq3 = st.live.translator.seq
+            assert AppleTrLog.take_reqs() == ["$seq3|es|en|Hola."]
+
+            // Missing model reports local System Settings hint and never opens browser or hits HTTP.
+            AppleTrLog.set_reply("TR_V1\t$seq3\tNOT_INSTALLED\n")
+            app_tr_on_apple_ready(mut st, host)
+            assert st.live.translator.status == TrStatus.Failed
+            assert st.live.translator.error.contains("Translation Languages")
+            for a in build_translator_actions(st.live.translator, st.query) { assert !(a.kind is RowActionKind.OpenUrl) }
+            app_exec_translator_action(mut st, host, RowActionKind.OpenUrl, 0, 4_500)
+            app_tr_handle_key(mut st, host, 'o', KeyMods.from_bits(MOD_CMD), 4_600)
+
+            // Unsupported pair, Detect Language, and same-language all fail locally with zero network.
+            st.overrides.opencode_enabled = true
+            st.live.translator.opencode_only = false
+            app_tr_handle_key(mut st, host, KEY_RETURN, KeyMods.from_bits(0), 5_000)
+            let seq4 = st.live.translator.seq
+            let _ = AppleTrLog.take_reqs()
+            AppleTrLog.set_reply("TR_V1\t$seq4\tUNSUPPORTED\n")
+            app_tr_on_apple_ready(mut st, host)
+            assert st.live.translator.status == TrStatus.Failed && st.live.translator.error.contains("doesn't support")
+
+            app_tr_set_lang(mut st, host, false, TR_LANG_DETECT, 6_000)
+            assert st.live.translator.status == TrStatus.Failed && st.live.translator.error.contains("Choose a source language")
+            assert AppleTrLog.take_reqs().len() == 0
+
+            app_tr_set_lang(mut st, host, false, TR_LANG_ENGLISH, 7_000)
+            assert st.live.translator.status == TrStatus.Failed && st.live.translator.error.contains("two different languages")
+            assert AppleTrLog.take_reqs().len() == 0
+
+            // Provider switch while translating cancels Apple, does not auto-send online, and drops late reply.
+            app_tr_set_lang(mut st, host, true, TR_DEFAULT_TARGET, 8_000)
+            let seq5 = st.live.translator.seq
+            let _ = AppleTrLog.take_reqs()
+            app_exec_translator_action(mut st, host, RowActionKind.TranslateToggleApple, 0, 8_100)
+            assert !st.live.translator.apple_on_device && st.live.translator.status == TrStatus.Idle
+            assert AppleTrLog.take_reqs() == ["0|||"]
+            AppleTrLog.set_reply("TR_V1\t$seq5\tOK\nLate")
+            app_tr_on_apple_ready(mut st, host)
+            assert st.live.translator.status == TrStatus.Idle && st.live.translator.result == ""
+
+            // Zero OpenCode HTTP, zero Google HTTP, and zero browser opens throughout.
+            assert HttpSimControl.requests().len() == 0
+            assert AppleTrLog.take_urls().len() == 0
+        }
+    }
+}
+
+test "Apple (on-device) on an unsupported OS fails locally without leaking to OpenCode or Google" {
+    provide { std.sys.Host, HttpSimStore, AppleTrLogLive, AppTest } {
+        provide { Http.Sim, AppleTrLookup(false, false), AppleTrShell } {
+            let host = HostHandle { raw: 1 }
+            let st = test_launcher(ViewMode.Translate, false)
+            st.visible = true
+            st.overrides.opencode_enabled = true
+            st.live.translator.apple_on_device = true
+            st.live.translator.apple_available = false
+            st.live.translator.src_lang = TR_LANG_ENGLISH
+            st.live.translator.dst_lang = TR_DEFAULT_TARGET
+            app_set_query_plain(mut st, "Private note")
+            app_tr_translate(mut st, host, 100, false)
+            assert st.live.translator.status == TrStatus.Failed
+            assert st.live.translator.engine == TrEngine.Apple
+            assert st.live.translator.error.contains("macOS 26")
+            assert AppleTrLog.take_reqs().len() == 0
+            assert HttpSimControl.requests().len() == 0
+            assert AppleTrLog.take_urls().len() == 0
+        }
+    }
+}

@@ -133,10 +133,10 @@ test "Timers: Actions menu shortcuts target only the focused timer (#1357)" {
                 st.platform = Platform.MacOS
                 st.visible = true
                 st.live.timers = TimersState.new()
-                let first = TimersState.start_stopwatch(mut st.live.timers, "First", 400)
-                let _ = TimersState.lap(mut st.live.timers, first, 700)
+                let first = TimersState.start_stopwatch_ms(mut st.live.timers, "First", 400_000)
+                let _ = TimersState.lap_ms(mut st.live.timers, first, 700_000)
                 TimersState.pause_toggle(mut st.live.timers, first, 1000)
-                let second = TimersState.start_stopwatch(mut st.live.timers, "Second", 940)
+                let second = TimersState.start_stopwatch_ms(mut st.live.timers, "Second", 940_000)
                 TimersState.pause_toggle(mut st.live.timers, second, 1000)
                 st.selected = 1
                 if via_menu {
@@ -160,8 +160,8 @@ test "Timers: Actions menu shortcuts target only the focused timer (#1357)" {
             lst.platform = Platform.MacOS
             lst.visible = true
             lst.live.timers = TimersState.new()
-            let _ = TimersState.start_stopwatch(mut lst.live.timers, "First", now - 60)
-            let sw2 = TimersState.start_stopwatch(mut lst.live.timers, "Second", now - 30)
+            let _ = TimersState.start_stopwatch_ms(mut lst.live.timers, "First", (now - 60) * 1000)
+            let sw2 = TimersState.start_stopwatch_ms(mut lst.live.timers, "Second", (now - 30) * 1000)
             lst.selected = 1
             app_open_actions(mut lst, host)
             app_handle_key(mut lst, mut lvs, host, 'l', MOD_CMD, 200)
@@ -181,7 +181,7 @@ test "Timers: Actions menu shortcuts target only the focused timer (#1357)" {
             ast.platform = Platform.MacOS
             ast.visible = true
             ast.live.timers = TimersState.new()
-            let sw = TimersState.start_stopwatch(mut ast.live.timers, "Run", 400)
+            let sw = TimersState.start_stopwatch_ms(mut ast.live.timers, "Run", 400_000)
             TimersState.pause_toggle(mut ast.live.timers, sw, 1000)
             let _ = TimersState.start_alarm(mut ast.live.timers, TimerKind.Alarm, now + 600, "Early", now)
             let _ = TimersState.start_alarm(mut ast.live.timers, TimerKind.Alarm, now + 1200, "Late", now)
@@ -224,8 +224,8 @@ test "Paste File displays Cmd+Shift+V (Ctrl+Shift+V) and fires with Actions menu
                     st.visible = true
                     st.idx = SearchIndex.from_entries([e_file.clone(), e_dir.clone()])
                     st.rows = [
-                        row_from_entry_rc(st.idx.at(0), EntryId { raw: 0 }, "f:0", false, rc),
-                        row_from_entry_rc(st.idx.at(1), EntryId { raw: 1 }, "f:1", false, rc),
+                        row_from_entry_rc(idx_materialize(st.idx, 0), EntryId { raw: 0 }, "f:0", false, rc),
+                        row_from_entry_rc(idx_materialize(st.idx, 1), EntryId { raw: 1 }, "f:1", false, rc),
                     ]
                     st.selected = sel
                     if via_menu {
@@ -250,4 +250,82 @@ test "Paste File displays Cmd+Shift+V (Ctrl+Shift+V) and fires with Actions menu
         app_handle_key(mut rst, mut rvs, host, 'v', MOD_CMD | MOD_SHIFT, 200)
         assert rst.mode is ViewMode.Clipboard
     }
+}
+
+priv layer Store.PinNoWrite: Store {
+    fn write_config(_home: str, _name: str, _text: str) -> bool { false }
+    fn read_private(_path: str) -> str { "" }
+    fn read_private_checked(_path: str) -> ConfigRead { ConfigRead.Missing }
+    fn read_private_bytes(_path: str) -> BytesRead { BytesRead.Missing }
+    fn write_private(_path: str, _text: str) -> bool { false }
+    fn write_private_bytes(_path: str, _data: [u8]) -> bool { false }
+    fn unlink(_path: str) {}
+}
+
+test "pinning and unpinning report a failed overrides save and confirm on success (#1728)" {
+    let row = DisplayRow {
+        kind: DisplayRowKind.App,
+        title: "Notes",
+        subtitle: "",
+        kind_label: "Application",
+        uri_key: "app:/System/Applications/Notes.app",
+        copy_text: "/System/Applications/Notes.app",
+    }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        // Live mode with failing writes reports the error for both pin and unpin.
+        provide { Store.PinNoWrite } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            st.visible = true
+            st.home = resolve_store_home("/fixture", "/tmp/sb-pin-nowrite")
+            st.rows = [row.clone()]
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.ToggleFavorite, 100)
+            assert st.overlay.toast == "Couldn't save settings"
+
+            st.rows = [row.clone()]
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.ToggleFavorite, 200)
+            assert st.overlay.toast == "Couldn't save settings"
+
+            // Demo mode skips disk writes and still confirms pinning and unpinning.
+            let dvs = LauncherViewState.new()
+            let dst = test_launcher(ViewMode.Root, true)
+            dst.platform = Platform.MacOS
+            dst.visible = true
+            dst.rows = [row.clone()]
+            app_exec_root_action(mut dst, mut dvs, host, 0, RowActionKind.ToggleFavorite, 300)
+            assert dst.overlay.toast == "Pinned Notes"
+            dst.rows = [row.clone()]
+            app_exec_root_action(mut dst, mut dvs, host, 0, RowActionKind.ToggleFavorite, 400)
+            assert dst.overlay.toast == "Unpinned Notes"
+        }
+
+        // Live mode with a writable store confirms and persists both transitions.
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_pin_save_ok")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/fixture", tmp)
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            st.visible = true
+            st.home = home.clone()
+            st.rows = [row.clone()]
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.ToggleFavorite, 500)
+            assert st.overlay.toast == "Pinned Notes"
+            assert OverrideStore.is_pinned(load_override_store(home), row.uri_key)
+
+            st.rows = [row.clone()]
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.ToggleFavorite, 600)
+            assert st.overlay.toast == "Unpinned Notes"
+            assert !OverrideStore.is_pinned(load_override_store(home), row.uri_key)
+        }
+    }
+}
+
+test "Cmd+Y stays Quick Look in Root and yields to plugin shortcuts in ViewMode.Plugin (#1741)" {
+    let cmd = KeyMods.from_bits(MOD_CMD)
+    assert root_chord_action('y', cmd, ViewMode.Root, .Some(DisplayRowKind.Entry)) == .Some(RowActionKind.QuickLook)
+    assert root_chord_action('y', cmd, ViewMode.Plugin, .None) is .None
 }

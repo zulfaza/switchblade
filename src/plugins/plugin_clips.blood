@@ -1,0 +1,202 @@
+/// Clipboard writes and pastes that plugins ask for, including an image that downloads first.
+namespace switchblade
+
+/// What became of a clip that a plugin wrote.
+@derive(Eq)
+pub enum PluginClipResult {
+    Copied,
+    /// The image downloads first.
+    Started,
+    Refused { reason: str },
+}
+
+/// Caller metadata shared by `plugin_apply_clip_write` and `plugin_apply_clip_paste`.
+priv struct PluginClipContext {
+    slug: str
+    title: str
+    instance_id: u64
+    grants: plugin.Grants
+    is_root: bool
+}
+
+priv fn plugin_clip_toast(mut st: LauncherState, host: HostHandle, title: str, slug: str, is_root: bool, msg: str, now_ns: u64) needs { Notify } {
+    if is_root {
+        plugin_root_toast(mut st, host, title, slug, msg, now_ns)
+    } else {
+        app_plugin_toast(mut st, host, msg, now_ns)
+    }
+}
+
+priv fn plugin_clip_fail_toast(mut st: LauncherState, host: HostHandle, title: str, slug: str, is_root: bool, msg: str, now_ns: u64) needs { Notify } {
+    plugin_clip_toast(mut st, host, title, slug, is_root, msg, now_ns)
+    if st.visible {
+        st.overlay.feedback.phase = ToastPhase.Failure
+        st.overlay.feedback.announce = true
+    }
+}
+
+/// Write or paste a validated local image file. GIFs use the file pasteboard to preserve animation.
+priv fn plugin_commit_image_clip(
+    mut st: LauncherState,
+    host: HostHandle,
+    path: str,
+    is_gif: bool,
+    is_paste: bool,
+    hide: bool,
+    title: str,
+    slug: str,
+    is_root: bool,
+    now_ns: u64,
+) -> (bool, bool) needs { AppServices, std.sys.Clock } {
+    let label = if title.len() > 0 { title.clone() } else { "image" }
+    if is_paste {
+        let ok = if is_gif {
+            app_paste_back_files(mut st, host, [path.clone()], label, hide, now_ns)
+        } else {
+            app_paste_back_image(mut st, host, path, hide, now_ns)
+        }
+        if !ok {
+            plugin_clip_fail_toast(mut st, host, title, slug, is_root, "Couldn’t paste image", now_ns)
+            return (false, false)
+        }
+        let want_hide = hide && st.visible && st.is_live() && (st.overlay.card is PanelCard.None)
+        (true, want_hide)
+    } else {
+        let ok = if is_gif {
+            host_write_clipboard_file(host, path)
+        } else {
+            host_write_clipboard_image(host, path)
+        }
+        if !ok {
+            plugin_clip_fail_toast(mut st, host, title, slug, is_root, "Couldn’t copy image", now_ns)
+            return (false, false)
+        }
+        plugin_clip_toast(mut st, host, title, slug, is_root, "Copied image", now_ns)
+        (true, false)
+    }
+}
+
+priv fn plugin_notify_paste_done(mut st: LauncherState, host: HostHandle, pc: PluginPendingClip, ok: bool, detail: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !pc.is_paste || pc.is_root || pc.instance_id == 0 { return () }
+    if st.live.plugin.instance_id != pc.instance_id || st.live.plugin.inst is .None { return () }
+    let res: Result<(), plugin.Error> = if ok {
+        .Ok(())
+    } else {
+        .Err(plugin.Error { kind: .Network, detail: detail.clone() })
+    }
+    app_plugin_send_event(mut st, host, .PasteDone { id: pc.paste_req_id, result: res }, now_ns)
+}
+
+priv fn plugin_finish_pending_clip(mut st: LauncherState, host: HostHandle, pc: PluginPendingClip, path: str, is_gif: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if path.len() == 0 {
+        plugin_clip_fail_toast(mut st, host, pc.title, pc.slug, pc.is_root, "Couldn’t download image", now_ns)
+        plugin_notify_paste_done(mut st, host, pc, false, "image download failed", now_ns)
+        st.dirty = true
+        return ()
+    }
+    if !pc.is_root && st.live.plugin.slug == pc.slug {
+        plugin_image_record(mut st.live.plugin.images, pc.url, path, is_gif, true, false)
+    }
+    let (ok, want_hide) = plugin_commit_image_clip(mut st, host, path, is_gif, pc.is_paste, pc.hide, pc.title, pc.slug, pc.is_root, now_ns)
+    if want_hide { app_hide(mut st, host) }
+    plugin_notify_paste_done(mut st, host, pc, ok, "clipboard image write failed", now_ns)
+    st.dirty = true
+}
+
+priv fn plugin_stage_image_clip(
+    mut st: LauncherState, host: HostHandle, ctx: PluginClipContext, url: str,
+    is_paste: bool, hide: bool, paste_req_id: plugin.ReqId, now_ns: u64,
+) -> (PluginClipResult, Option<plugin.Event>, bool) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        plugin_clip_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Plugin image downloads are disabled in demo", now_ns)
+        let ev: Option<plugin.Event> = if is_paste { .Some(.PasteDone { id: paste_req_id, result: .Ok(()) }) } else { .None }
+        return (.Refused { reason: "Plugin image downloads are disabled in demo" }, ev, false)
+    }
+    if ctx.slug.len() == 0 || !plugin_image_url_permitted(url, ctx.grants.http) {
+        plugin_clip_fail_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Image URL is not allowed", now_ns)
+        let ev: Option<plugin.Event> = if is_paste {
+            .Some(.PasteDone { id: paste_req_id, result: .Err(plugin.Error { kind: .Denied, detail: "image URL is not allowed" }) })
+        } else { .None }
+        return (.Refused { reason: "Image URL is not allowed" }, ev, false)
+    }
+    app_plugin_images_cancel_pending_clip(mut st, host)
+    if !ctx.is_root && st.live.plugin.slug == ctx.slug && plugin_image_find_entry(st.live.plugin.images, url) is .Some(ix) {
+        let entry = st.live.plugin.images.entries[ix].clone()
+        if entry.full_path.len() > 0 {
+            let (ok, want_hide) = plugin_commit_image_clip(mut st, host, entry.full_path, entry.is_gif, is_paste, hide, ctx.title, ctx.slug, ctx.is_root, now_ns)
+            if !ok && ix < st.live.plugin.images.entries.len() { st.live.plugin.images.entries[ix].full_path = "" }
+            let res: Result<(), plugin.Error> = if ok { .Ok(()) } else { .Err(plugin.Error { kind: .Io, detail: "clipboard image write failed" }) }
+            return (if ok { .Copied } else { .Refused { reason: "Couldn’t copy image" } }, if is_paste { .Some(.PasteDone { id: paste_req_id, result: res }) } else { .None }, want_hide)
+        }
+    }
+    st.live.plugin.images.pending_clip = .Some(PluginPendingClip {
+        instance_id: ctx.instance_id, slug: ctx.slug.clone(), title: ctx.title.clone(), url: url.clone(),
+        is_paste, hide, is_root: ctx.is_root, paste_req_id, phase: PluginImagePhase.Queued,
+    })
+    st.dirty = true
+    (.Started, .None, false)
+}
+
+/// Apply a `HostEffect.ClipWrite` for either the active plugin view or an inline/widget plugin.
+/// A write that fails or is refused immediately also shows a failure toast.
+priv fn plugin_apply_clip_write(mut st: LauncherState, host: HostHandle, ctx: PluginClipContext, clip: plugin.Clip, now_ns: u64) -> PluginClipResult needs { AppServices, std.sys.Clock } {
+    if clip.image_url.len() > 0 {
+        return plugin_stage_image_clip(mut st, host, ctx, clip.image_url, false, false, plugin.ReqId { raw: 0 }, now_ns).0
+    }
+    let ok = if clip.html.len() > 0 && !clip.concealed {
+        Clipboard.write_rich(host, clip.text, "", clip.html)
+    } else {
+        let kind = if clip.concealed { ClipboardWriteKind.ConcealedSecret } else { ClipboardWriteKind.Standard }
+        Clipboard.write_text(host, clip.text, kind)
+    }
+    if !ok {
+        plugin_clip_fail_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Couldn’t copy to clipboard", now_ns)
+        return .Refused { reason: "Couldn’t copy to clipboard" }
+    }
+    .Copied
+}
+
+/// Apply a `HostEffect.ClipPaste`, returning `(immediate_paste_done, want_hide)`.
+priv fn plugin_apply_clip_paste(
+    mut st: LauncherState,
+    host: HostHandle,
+    ctx: PluginClipContext,
+    req_id: plugin.ReqId,
+    clip: plugin.Clip,
+    hide: bool,
+    now_ns: u64,
+) -> (Option<plugin.Event>, bool) needs { AppServices, std.sys.Clock } {
+    if clip.image_url.len() > 0 {
+        let (_, ev, want_hide) = plugin_stage_image_clip(mut st, host, ctx, clip.image_url, true, hide, req_id, now_ns)
+        return (ev, want_hide)
+    }
+    if clip.concealed {
+        let trusted = st.is_live() && host_ax_is_trusted()
+        let res: Result<(), plugin.Error> = if !st.is_live() {
+            plugin_clip_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Pasted secret", now_ns)
+            .Ok(())
+        } else if trusted && host_ax_paste_back_secret(host, clip.text) {
+            if hide { app_hide(mut st, host) }
+            .Ok(())
+        } else if !host_clipboard_set_secret(host, clip.text) {
+            plugin_clip_fail_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Couldn’t copy to clipboard", now_ns)
+            .Err(plugin.Error { kind: .Io, detail: "clipboard write failed" })
+        } else if !trusted {
+            st.overlay.card = PanelCard.AxPrimer { copied: "it", emoji: false, window_mgmt: false }
+            st.dirty = true
+            .Err(plugin.Error { kind: .Denied, detail: "accessibility permission required; copied secret" })
+        } else {
+            plugin_clip_toast(mut st, host, ctx.title, ctx.slug, ctx.is_root, "Couldn’t paste; copied secret", now_ns)
+            .Err(plugin.Error { kind: .Io, detail: "paste failed; copied secret" })
+        }
+        return (.Some(.PasteDone { id: req_id, result: res }), false)
+    }
+    let label = if ctx.title.len() > 0 { ctx.title.clone() } else { "plugin text" }
+    if clip.html.len() > 0 {
+        app_paste_back_rich_text(mut st, host, RichPaste { text: clip.text.clone(), html: clip.html.clone() }, label, hide, now_ns)
+    } else {
+        app_paste_back_text_hide(mut st, host, clip.text, label, false, hide, now_ns)
+    }
+    let want_hide = hide && st.visible && st.is_live() && (st.overlay.card is PanelCard.None)
+    (.Some(.PasteDone { id: req_id, result: .Ok(()) }), want_hide)
+}

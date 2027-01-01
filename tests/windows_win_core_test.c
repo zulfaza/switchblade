@@ -628,12 +628,59 @@ static void test_http_exif_orientation_and_target(void) {
     assert(!sbp_should_apply_dpi_rect(true, false));
 }
 
+static void test_app_frame_cache_and_pid_match(void) {
+    WmAppFrameCache cache = { 0 };
+    // Ignore zero IDs and frames whose core_pid equals frame_pid.
+    wm_app_frame_cache_put(&cache, 0u, 200u, 300u);
+    wm_app_frame_cache_put(&cache, 10u, 0u, 300u);
+    wm_app_frame_cache_put(&cache, 10u, 200u, 0u);
+    wm_app_frame_cache_put(&cache, 10u, 200u, 200u);
+    assert(wm_app_frame_cache_get(&cache, 10u, 200u) == 0u);
+
+    // Store, recall, require matching frame_pid, update in place, and remove.
+    wm_app_frame_cache_put(&cache, 10u, 200u, 300u);
+    wm_app_frame_cache_put(&cache, 20u, 200u, 301u);
+    assert(wm_app_frame_cache_get(&cache, 10u, 200u) == 300u);
+    assert(wm_app_frame_cache_get(&cache, 20u, 200u) == 301u);
+    assert(wm_app_frame_cache_get(&cache, 10u, 299u) == 0u);
+    wm_app_frame_cache_put(&cache, 10u, 200u, 305u);
+    assert(wm_app_frame_cache_get(&cache, 10u, 200u) == 305u);
+    wm_app_frame_cache_remove(&cache, 10u);
+    assert(wm_app_frame_cache_get(&cache, 10u, 200u) == 0u);
+
+    // Ring eviction stays bounded at WM_APP_FRAME_CACHE_CAP.
+    WmAppFrameCache ring = { 0 };
+    for (uint32_t i = 0u; i < WM_APP_FRAME_CACHE_CAP + 4u; i++) {
+        wm_app_frame_cache_put(&ring, 1000u + i, 200u, 5000u + i);
+    }
+    assert(wm_app_frame_cache_get(&ring, 1000u, 200u) == 0u);
+    assert(wm_app_frame_cache_get(&ring, 1000u + WM_APP_FRAME_CACHE_CAP + 3u, 200u) ==
+           5000u + WM_APP_FRAME_CACHE_CAP + 3u);
+
+    // #1863: PID matching across Store-app minimize/restore transitions.
+    // Open frame with attached CoreWindow (300) matches 300 or shared frame_pid 200 (restored).
+    assert(wm_app_frame_matches_pid(300u, 200u, 300u, 0, 0u));
+    assert(wm_app_frame_matches_pid(200u, 200u, 300u, 0, 0u));
+    assert(!wm_app_frame_matches_pid(301u, 200u, 300u, 0, 301u));
+    // Minimized frame with detached CoreWindow matches frame_pid (200) or remembered core (300),
+    // never an unrelated Store app (301).
+    assert(wm_app_frame_matches_pid(200u, 200u, 0u, 1, 300u));
+    assert(wm_app_frame_matches_pid(300u, 200u, 0u, 1, 300u));
+    assert(!wm_app_frame_matches_pid(301u, 200u, 0u, 1, 300u));
+    assert(!wm_app_frame_matches_pid(300u, 200u, 0u, 1, 0u));
+    // Non-minimized frame without a CoreWindow (ghost) never matches a remembered core PID.
+    assert(!wm_app_frame_matches_pid(300u, 200u, 0u, 0, 300u));
+    assert(!wm_app_frame_matches_pid(0u, 200u, 300u, 0, 300u));
+    assert(!wm_app_frame_matches_pid(300u, 0u, 300u, 0, 300u));
+}
+
 int main(void) {
     test_right_and_bottom_overflow();
     test_negative_origin_and_oversized();
     test_oversized_cross_monitor_anchor();
     test_action_target_resolution();
     test_resolve_app_frame_pid();
+    test_app_frame_cache_and_pid_match();
     test_clip_maximized_frame();
     test_menu_items_uia_depth();
     test_ocr_empty_hstring();

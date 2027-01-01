@@ -257,13 +257,14 @@ test "config stores keep read_failed after transient boot error until reloaded" 
             load_weather_prefs(home, mut wx, "en_US")
             assert !wx.prefs_read_failed && wx.query_city == "Portland"
 
-            // glass.tsv and glass-custom-1.tsv (including stepping presets and save_current)
+            // glass.tsv, unreadable legacy glass-custom-1.tsv, and unreadable glass-presets.tsv
             let g_path = host_config_path(home, "glass.tsv")
             let s1_path = host_config_path(home, "glass-custom-1.tsv")
+            let gp_path = host_config_path(home, GLASS_PRESETS_FILE)
             std.sys.Fs.write(g_path, bad)?
             std.sys.Fs.write(s1_path, bad)?
             let slots = load_glass_slots(home, false)
-            assert GlassSlots.slot_read_failed(slots, 1) && !GlassSlots.slot_read_failed(slots, 2)
+            assert slots.presets_read_failed
             let g = load_glass_config(home, 0, mut slots, false)
             assert slots.config_read_failed
             let g_good = GlassConfig.encode_tsv(GlassConfig.for_preset_in(GlassPreset.Obsidian, Theme.Dark))
@@ -271,18 +272,27 @@ test "config stores keep read_failed after transient boot error until reloaded" 
             std.sys.Fs.write(s1_path, std.bytes.of_str(g_good))?
             let stepped = GlassSlots.step(slots, g, true)
             assert !save_glass_config(home, slots, stepped)
-            assert !save_glass_slot(home, slots, 1, stepped)
+            assert !save_glass_presets(home, slots)
+            assert !std.sys.Fs.exists(gp_path)?
             assert std.sys.Fs.read_text(g_path)? == g_good
             assert std.sys.Fs.read_text(s1_path)? == g_good
-            // save_current skips unreadable slot 1 and picks slot 2.
-            let (picked, tagged) = GlassSlots.save_current(mut slots, GlassConfig { preset: GlassPreset.Custom })
-            assert picked == 2 && save_glass_slot(home, slots, picked, tagged)
-            // Reload clears both flags.
+            assert GlassSlots.save_current(mut slots, GlassConfig { preset: GlassPreset.Custom }) is .None
+            assert GlassSlots.save_current(mut slots, GlassConfig { preset: GlassPreset.Saved { id: 4 } }) is .None
+            // Reload after repair clears both flags and migrates legacy Custom 1.
             let slots_ok = load_glass_slots(home, false)
-            assert !GlassSlots.slot_read_failed(slots_ok, 1)
+            assert !slots_ok.presets_read_failed && slots_ok.has_id(4)
             let g_ok = load_glass_config(home, 0, mut slots_ok, false)
             assert !slots_ok.config_read_failed && g_ok.preset == GlassPreset.Obsidian
             assert save_glass_config(home, slots_ok, g_ok)
+            assert save_glass_presets(home, slots_ok)
+            // Unreadable glass-presets.tsv also fails closed without overwriting.
+            let gp_good = std.sys.Fs.read_text(gp_path)?
+            std.sys.Fs.write(gp_path, bad)?
+            let slots_bad = load_glass_slots(home, false)
+            assert slots_bad.presets_read_failed && slots_bad.has_presets_file
+            std.sys.Fs.write(gp_path, std.bytes.of_str(gp_good))?
+            assert !save_glass_presets(home, slots_bad)
+            assert std.sys.Fs.read_text(gp_path)? == gp_good
         }
     }
 }

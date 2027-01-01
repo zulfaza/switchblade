@@ -41,7 +41,7 @@ All paths below are under `~/.config/switchblade`.
 | `emoji-tones.tsv` | `SWITCHBLADE_EMOJI_TONES_V1` header then `glyph\ttone` or `glyph\tfirst+second` | Skin tones chosen per emoji | At boot |
 | `widgets.tsv` | `SWITCHBLADE_WIDGETS_V1` then `PRICE\t<symbol>` and `SLOT\t<slug>\t0\|1` | Root widget strip order, enabled flags and chosen ticker | At boot |
 | `glass.tsv` | Glass preset parameters | Chosen Liquid Glass preset | At boot |
-| `glass-custom-1.tsv` … `glass-custom-6.tsv` | Glass preset parameters | The six saved custom slots | At boot |
+| `glass-presets.tsv` | `GLASS_PRESETS_V1` header then one named preset per line | Saved named Glass Studio presets (up to 64; legacy `glass-custom-1.tsv` through `glass-custom-6.tsv` are imported only when `glass-presets.tsv` does not exist) | At boot |
 | `theme.toml` | Flat TOML (also accepts `[colors]` and `[theme]` tables) | Optional runtime color overrides (and `follow_omarchy` on Linux) | On summon |
 | `window-layouts.tsv` | `SWITCHBLADE_WIN_LAYOUTS_V1` header then `L` and `S` rows (app identifiers and relative frames, no titles or PIDs) | Saved named Switch Window layouts (macOS) | Lazily on first use |
 | `scripts/` | Flat folder of executable files | Script Commands | At boot, or `switchblade run cmd:reload_scripts` |
@@ -70,12 +70,15 @@ settings to follow you, but read the diff before you commit, and know which rows
 | Tag | Row | Portable? |
 | --- | --- | --- |
 | `K` | Summon hotkey: chord slug (`cmd+space`, `opt+space`, `ctrl+space`, `cmd+shift+space`, `f13`, and so on), double-tap modifier (`double-cmd`, `double-opt`, `double-ctrl`, `double-shift`), `copilot`, or `custom` with mods and keycode | Machine-specific (depends on OS, layout, and Spotlight) |
+| `KO` | Override a Windows-owned summon hotkey (`1` when on; omitted when off) | Machine-specific (Windows only) |
 | `D`, `B` | Dock icon / menu bar icon | Yes |
 | `MN` | Meeting reminders | Yes |
+| `MM`, `MBL`, `MH`, `MBT`, `MK` | Menu bar meeting countdown: enabled, lead minutes before start, when to hide after start, hide titles, only meetings with join links. Upstream builds write `MBL` as `ML` and `MBT` as `MT`, which are menu search rows here | Yes |
 | `C`, `AP` | Accent preset index, appearance mode | Yes |
 | `N`, `Y` | App icon finish, Thread variant | Yes |
 | `Z` | UI scale | Yes |
 | `DC` | Default currency (ISO fiat code for conversions without a target) | Yes |
+| `CH` | Record calculator history (`0` when off; omitted when on) | Yes |
 | `ET` | Default emoji skin tone (`light`, `medium-light`, `medium`, `medium-dark`, `dark`) | Yes |
 | `Q`, `QW` | Snippet auto-expand (macOS, Windows) | Yes |
 | `QT`, `QD` | Snippet trigger and delay (macOS) | Yes |
@@ -87,6 +90,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `WG`, `WA`, `WC` | Window gaps, Almost Maximize size (`60`, `70`, `80`; default `90` omitted), half-window cycling (`displays` or `none`; default `sizes` omitted) | Yes |
 | `WW`, `WS`, `WP` | Loop through displays, scale a window to the display, stack tiles on portrait displays | Yes |
 | `NP` | Notes folder | Partly — a `~/` path follows you, an absolute one may not exist elsewhere |
+| `OE` | Enable OpenCode integration (`0` when off; omitted when on) | Yes |
 | `AM` | Default AI Command Model (`provider/model[#variant]`) | Yes, if every machine's OpenCode has that provider |
 | `XE` | Switched-off extension packs and commands | Yes |
 | `FB` | Fallback commands, in order | Yes |
@@ -158,7 +162,7 @@ directory — and all of it is off-limits:
 | `notes-unsaved.md` | Text that the notes folder refused when Switchblade quit; it becomes a note the next time |
 | `rates-cache.tsv` | Cached currency and crypto rates |
 | `price-cache.tsv` | Last successful equity price for the Price widget |
-| `translator.tsv` | The Translator's last source and target languages, plus optional OpenCode-only flag |
+| `translator.tsv` | The Translator's last source and target languages, plus optional provider policy (`opencode-only`, `apple-on-device`, or `apple-on-device+opencode-only`) |
 | `hyperkey-restore.json` | The undo for a live Caps Lock remap, replayed after a crash; on another machine it would restore the wrong thing |
 | `chat-gen.txt` | Local Chat session generation counter |
 | `chat-quick-sids.txt` | Local list of un-graduated server-minted quick OpenCode session IDs |
@@ -166,6 +170,7 @@ directory — and all of it is off-limits:
 | `last-seen-version` | Last launched Switchblade version, used to decide whether to show the What's New notice on upgrade |
 | `rollout-seed` | Per-install `0..99` auto-update rollout bucket |
 | `timers.tsv` | Live countdown state, including what each timer was for |
+| `audio-ignored.tsv` | Ignored audio devices, stored as opaque UID hashes for this machine's hardware |
 | `plugin-<slug>.secrets` | Scoped secret store for `schema = 2` WebAssembly plugins (atomic `0600` file, not yet in the OS keychain) |
 | `plugin-<slug>.kv` | Per-plugin key-value store for `schema = 2` WebAssembly plugins |
 | `plugin-<slug>.log` | Per-plugin runtime logs for `schema = 2` WebAssembly plugins |

@@ -243,9 +243,8 @@ static bool sysmon_lin_netns_is_bridge(SysmonLinBridges *br, const char *iface, 
     return false;
 }
 
-// True for a virtual layer-3 tunnel (ARPHRD_NONE, 65534) with no backing physical device/.
-// Keeps raw-IP WWAN modems (which expose a parent device/ symlink) and virtual Ethernet (type 1).
-static bool sysmon_lin_is_virtual_l3_tunnel(const char *sys_net_root, const char *iface, size_t len) {
+static bool sysmon_lin_read_iface_type(const char *sys_net_root, const char *iface, size_t len,
+                                       unsigned long *type_out) {
     char path[640];
     int pn = snprintf(path, sizeof(path), "%s/%.*s/type", sys_net_root, (int)len, iface);
     if (pn <= 0 || (size_t)pn >= sizeof(path)) return false;
@@ -258,24 +257,95 @@ static bool sysmon_lin_is_virtual_l3_tunnel(const char *sys_net_root, const char
     sysmon_lin_chomp(line);
     char *endp = NULL;
     unsigned long t = strtoul(line, &endp, 10);
-    if (endp == line || *endp != '\0' || t != (unsigned long)ARPHRD_NONE) return false;
-    pn = snprintf(path, sizeof(path), "%s/%.*s/device", sys_net_root, (int)len, iface);
-    struct stat st;
-    if (pn > 0 && (size_t)pn < sizeof(path) && lstat(path, &st) == 0) return false;
+    if (endp == line || *endp != '\0') return false;
+    *type_out = t;
     return true;
 }
 
-static bool sysmon_lin_netns_is_tunnel(const char *iface, size_t len) {
+static bool sysmon_lin_has_device(const char *sys_net_root, const char *iface, size_t len) {
+    char path[640];
+    int pn = snprintf(path, sizeof(path), "%s/%.*s/device", sys_net_root, (int)len, iface);
+    struct stat st;
+    return pn > 0 && (size_t)pn < sizeof(path) && lstat(path, &st) == 0;
+}
+
+// True for a virtual layer-3 tunnel (ARPHRD_NONE, 65534) with no backing physical device/.
+// Keeps raw-IP WWAN modems (which expose a parent device/ symlink) and virtual Ethernet (type 1).
+static bool sysmon_lin_is_virtual_l3_tunnel(const char *sys_net_root, const char *iface, size_t len) {
+    unsigned long t = 0;
+    return sysmon_lin_read_iface_type(sys_net_root, iface, len, &t) &&
+           t == (unsigned long)ARPHRD_NONE &&
+           !sysmon_lin_has_device(sys_net_root, iface, len);
+}
+
+static bool sysmon_lin_netns_hwtype(const char *iface, size_t len, unsigned short *fam_out) {
     if (len >= IFNAMSIZ) return false;
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
     memcpy(ifr.ifr_name, iface, len);
-    bool is_tun = (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) &&
-                  ((unsigned short)ifr.ifr_hwaddr.sa_family == (unsigned short)ARPHRD_NONE);
+    bool ok = ioctl(fd, SIOCGIFHWADDR, &ifr) == 0;
+    if (ok) *fam_out = (unsigned short)ifr.ifr_hwaddr.sa_family;
     close(fd);
-    return is_tun;
+    return ok;
+}
+
+static bool sysmon_lin_netns_is_tunnel(const char *iface, size_t len) {
+    unsigned short fam = 0;
+    return sysmon_lin_netns_hwtype(iface, len, &fam) && fam == (unsigned short)ARPHRD_NONE;
+}
+
+// True for a virtual PPP interface (ARPHRD_PPP, 512) with no backing device/ symlink.
+// Deferred in sysmon_lin_net_from so PPPoE/L2TP over an active NIC is skipped while a
+// standalone dial-up or serial mobile modem with no active underlay stays counted.
+static bool sysmon_lin_is_virtual_ppp(const char *sys_net_root, bool live_netns,
+                                      const char *iface, size_t len) {
+    if (!iface || len == 0u || len >= 64u || memchr(iface, '/', len) != NULL) return false;
+    if (sys_net_root && sys_net_root[0]) {
+        unsigned long t = 0;
+        if (sysmon_lin_read_iface_type(sys_net_root, iface, len, &t)) {
+            return t == (unsigned long)ARPHRD_PPP && !sysmon_lin_has_device(sys_net_root, iface, len);
+        }
+    }
+    unsigned short fam = 0;
+    return live_netns && sysmon_lin_netns_hwtype(iface, len, &fam) && fam == (unsigned short)ARPHRD_PPP;
+}
+
+static bool sysmon_lin_is_active_underlay(const char *sys_net_root, const char *iface, size_t len,
+                                          const char *stats) {
+    if (len >= 2u && iface[0] == 'l' && iface[1] == 'o') {
+        bool all_digits = true;
+        for (size_t i = 2u; i < len; i++) {
+            if (iface[i] < '0' || iface[i] > '9') { all_digits = false; break; }
+        }
+        if (all_digits) return false;
+    }
+    if (len >= 4u && memcmp(iface, "veth", 4u) == 0) return false;
+    if (sys_net_root && sys_net_root[0]) {
+        unsigned long t = 0;
+        if (sysmon_lin_read_iface_type(sys_net_root, iface, len, &t) && t == (unsigned long)ARPHRD_LOOPBACK) {
+            return false;
+        }
+        char path[640];
+        int pn = snprintf(path, sizeof(path), "%s/%.*s/operstate", sys_net_root, (int)len, iface);
+        if (pn > 0 && (size_t)pn < sizeof(path)) {
+            FILE *f = fopen(path, "r");
+            if (f) {
+                char st[32] = { 0 };
+                bool got = fgets(st, sizeof(st), f) != NULL;
+                fclose(f);
+                if (got) {
+                    sysmon_lin_chomp(st);
+                    if (strcmp(st, "down") == 0) return false;
+                }
+            }
+        }
+    }
+    unsigned long long rx = 0, tx = 0, skip = 0;
+    int got = sscanf(stats, " %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                     &rx, &skip, &skip, &skip, &skip, &skip, &skip, &skip, &tx);
+    return (got >= 1 && rx > 0uLL) || (got >= 9 && tx > 0uLL);
 }
 
 // True when `iface` is a Linux bond master, bridge, 802.1Q VLAN, or VPN tunnel
@@ -323,6 +393,9 @@ static void sysmon_lin_net_from(SysmonLinOut *o, const char *proc_net_dev, const
     size_t proc_dir_len = sl ? (size_t)(sl - proc_net_dev) : 0u;
     bool live_netns = sys_net_root && strcmp(sys_net_root, "/sys/class/net") == 0;
     SysmonLinBridges br = { 0 };
+    char ppp_buf[4096];
+    SysmonLinOut ppp_out = { ppp_buf, sizeof(ppp_buf), 0u, false };
+    bool has_underlay = false;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         const char *colon = strchr(line, ':');
@@ -331,12 +404,28 @@ static void sysmon_lin_net_from(SysmonLinOut *o, const char *proc_net_dev, const
         while (name < colon && (*name == ' ' || *name == '\t')) name++;
         const char *end = colon;
         while (end > name && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t nlen = (size_t)(end - name);
         if (sysmon_lin_is_stacked_iface(sys_net_root, proc_net_dev, proc_dir_len,
-                                        live_netns, &br, name, (size_t)(end - name))) continue;
+                                        live_netns, &br, name, nlen)) continue;
         sysmon_lin_chomp(line);
+        if (sysmon_lin_is_virtual_ppp(sys_net_root, live_netns, name, nlen)) {
+            sysmon_lin_put(&ppp_out, "NETDEV\t%s\n", line);
+            continue;
+        }
+        if (!has_underlay && sysmon_lin_is_active_underlay(sys_net_root, name, nlen, colon + 1)) {
+            has_underlay = true;
+        }
         sysmon_lin_put(o, "NETDEV\t%s\n", line);
     }
     fclose(f);
+    if (!has_underlay && ppp_out.len > 0u && !o->full) {
+        if (o->len + ppp_out.len <= o->cap) {
+            memcpy(o->buf + o->len, ppp_out.buf, ppp_out.len);
+            o->len += ppp_out.len;
+        } else {
+            o->full = true;
+        }
+    }
 }
 
 static void sysmon_lin_net(SysmonLinOut *o) {

@@ -1,0 +1,118 @@
+/// Regression tests for live Root updates after `config set` and `config reset` (#1736).
+namespace switchblade
+
+priv fn clt_has_uri(rows: Vec<DisplayRow>, uri: str) -> bool {
+    rows.any(|r: DisplayRow| -> bool { r.uri_key == uri })
+}
+
+priv fn clt_reset_req(key: str) -> str {
+    "{\"op\":\"config.reset\",\"key\":${jstr(key)}}"
+}
+
+test "config set and reset for extensions.disabled refresh open Root rows and block stale runs (#1736)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.catalog.cmds = builtin_commands()
+        st.catalog.exts = ExtRegistry.demo_for(Platform.MacOS)
+        st.visible = true
+
+        app_set_query_plain(mut st, "explain")
+        app_rebuild_rows(mut st, host)
+        assert clt_has_uri(st.rows, "ext:ai/explain")
+
+        // Disabling the pack drops its row immediately while keeping the typed query.
+        let r_off = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:ai\"]"), 1_000)
+        assert ctl_response_is_ok(r_off)
+        assert st.query == "explain"
+        assert !clt_has_uri(st.rows, "ext:ai/explain")
+
+        // Re-enabling via config set restores the row immediately.
+        let r_on = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[]"), 2_000)
+        assert ctl_response_is_ok(r_on)
+        assert st.query == "explain"
+        assert clt_has_uri(st.rows, "ext:ai/explain")
+
+        // Disabling a single command key drops it; config reset restores it.
+        let r_one = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:ai/explain\"]"), 3_000)
+        assert ctl_response_is_ok(r_one)
+        assert !clt_has_uri(st.rows, "ext:ai/explain")
+        let r_rst = ctl_dispatch_live(mut st, mut vs, host, clt_reset_req("extensions.disabled"), 4_000)
+        assert ctl_response_is_ok(r_rst)
+        assert clt_has_uri(st.rows, "ext:ai/explain")
+
+        // Disabling a URL-backed extension prevents launching even if a stale row or staged arg remains.
+        app_set_query_plain(mut st, "capture area")
+        app_rebuild_rows(mut st, host)
+        assert clt_has_uri(st.rows, "ext:cleanshot/capture-area")
+        let stale_rows = st.rows.clone()
+        let r_cs = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:cleanshot\"]"), 5_000)
+        assert ctl_response_is_ok(r_cs)
+        assert !clt_has_uri(st.rows, "ext:cleanshot/capture-area")
+
+        st.rows = stale_rows
+        st.selected = 0
+        for i: u64 in 0..st.rows.len() {
+            if st.rows[i].uri_key == "ext:cleanshot/capture-area" { st.selected = i }
+        }
+        app_clear_toast(mut st)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 6_000)
+        assert st.overlay.toast == ""
+        assert !UsageStore.has_item(st.catalog.usage, "ext:cleanshot/capture-area")
+
+        // A staged argument chip for a newly disabled extension is cleared.
+        let .Some(explain_cmd) = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/explain") else { assert false; return () }
+        app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Ext { cmd: explain_cmd })
+        app_set_query_plain(mut st, "draft")
+        let r_stage = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("extensions.disabled", "[\"ext:ai\"]"), 7_000)
+        assert ctl_response_is_ok(r_stage)
+        assert !root_has_staged_ext(st)
+        assert st.query == ""
+    }
+}
+
+test "config set and reset for search.fallbacks refresh open Root rows (#1736)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.catalog.cmds = builtin_commands()
+        st.visible = true
+
+        app_set_query_plain(mut st, "zzqqnomatch")
+        app_rebuild_rows(mut st, host)
+        let before_count = st.rows.len()
+        assert before_count > 1
+
+        let r_set = ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("search.fallbacks", "[\"cmd:dictionary\"]"), 1_000)
+        assert ctl_response_is_ok(r_set)
+        assert st.query == "zzqqnomatch"
+        assert st.rows.len() == 1
+        assert st.rows[0].title.starts_with("Define ")
+        assert st.selected == 0
+
+        let r_rst = ctl_dispatch_live(mut st, mut vs, host, clt_reset_req("search.fallbacks"), 2_000)
+        assert ctl_response_is_ok(r_rst)
+        assert st.query == "zzqqnomatch"
+        assert st.rows.len() == before_count
+    }
+}
+
+test "window tiling choices set, persist only when changed, reject bad values and reset" {
+    let ov = OverrideStore.new()
+    let same = OverrideStore.encode_tsv(ov)
+    for (key, id, val) in [("window_display_wrap", ConfigKey.WindowDisplayWrap, "false"), ("window_display_scale", ConfigKey.WindowDisplayScale, "false"), ("window_portrait_tiles", ConfigKey.WindowPortraitTiles, "true")] {
+        let ix = config_find_idx(key) ?? 999
+        assert ix < CONFIG_SPEC_COUNT
+        let v = json_parse(val) ?? std.json.Value.Null
+        assert config_set_on_overrides(mut ov, ix, v, Platform.MacOS).is_ok()
+        let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(ov))
+        assert back.win_tiling == ov.win_tiling && back.win_tiling != WinTilingPrefs {}
+        assert !config_set_on_overrides(mut ov, ix, json_parse("\"sideways\"") ?? std.json.Value.Null, Platform.MacOS).is_ok()
+        config_reset_on_overrides(mut ov, id, Platform.MacOS)
+        assert ov.win_tiling == WinTilingPrefs {} && OverrideStore.encode_tsv(ov) == same
+    }
+}

@@ -230,3 +230,71 @@ test "server-minted quick sessions stay hidden across restarts, prune races, and
         assert sessions.len() == 1 && !sessions[0].graduated && sessions[0].status == OcStatus.Busy
     }
 }
+
+test "first AI command falls back to legacy port 4096 regardless of SSE/create refusal order (#1749)" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sb-oc-legacy-ai")?
+        let base = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let env = OcEnv {
+            switchblade_home: "$base/sb",
+            home: base.clone(),
+            xdg_state_home: "$base/state",
+            xdg_config_home: "$base/cfg",
+        }
+
+        // Order A: SSE on 49374 is refused first, then CreateSession on 49374 is refused.
+        let sa = OcNetState {}
+        let ea0 = oc_net_prompt(mut sa, OcPrompt { sid: "ses_switchblade_quick_ai_a", dir: "/tmp", prompt: "fix grammar", model: "" }, env)
+        let (sse_a0, sse_a0_spec, _) = oct_send(ea0, "/api/event")
+        let (cr_a0, cr_a0_spec, _) = oct_send(ea0, "/api/session")
+        assert sse_a0_spec.url.contains(":49374") && cr_a0_spec.url.contains(":49374")
+
+        let ea1 = oc_net_on_http(mut sa, sse_a0, oct_err(sse_a0, "connect"), env, 100)
+        let (sse_a1, sse_a1_spec, _) = oct_send(ea1, "/api/event")
+        assert sse_a1_spec.url.contains(":4096") && oct_errors(oct_emits(ea1)).len() == 0
+
+        let ea2 = oc_net_on_http(mut sa, cr_a0, oct_err(cr_a0, "connect"), env, 200)
+        let (cr_a1, cr_a1_spec, _) = oct_send(ea2, "/api/session")
+        assert cr_a1_spec.url.contains(":4096") && oct_errors(oct_emits(ea2)).len() == 0
+
+        let ea3 = oc_net_on_http(mut sa, sse_a1, oct_hdr(sse_a1, 200, "text/event-stream"), env, 300)
+        assert oct_errors(oct_emits(ea3)).len() == 0
+        let ea4 = oc_net_on_http(mut sa, cr_a1, oct_resp(cr_a1, 200, "{\"data\":{\"id\":\"ses_srv_a\"}}", ""), env, 400)
+        let (_, pr_a_spec, _) = oct_send(ea4, "/api/session/ses_srv_a/prompt")
+        assert pr_a_spec.url == "http://127.0.0.1:4096/api/session/ses_srv_a/prompt"
+        assert oct_errors(oct_emits(ea4)).len() == 0
+
+        // Order B: CreateSession on 49374 is refused before SSE on 49374.
+        let sb = OcNetState {}
+        let eb0 = oc_net_prompt(mut sb, OcPrompt { sid: "ses_switchblade_quick_ai_b", dir: "/tmp", prompt: "summarize", model: "" }, env)
+        let (sse_b0, _, _) = oct_send(eb0, "/api/event")
+        let (cr_b0, _, _) = oct_send(eb0, "/api/session")
+
+        let eb1 = oc_net_on_http(mut sb, cr_b0, oct_err(cr_b0, "connect"), env, 100)
+        let (sse_b1, sse_b1_spec, _) = oct_send(eb1, "/api/event")
+        let (cr_b1, cr_b1_spec, _) = oct_send(eb1, "/api/session")
+        assert sse_b1_spec.url.contains(":4096") && cr_b1_spec.url.contains(":4096")
+        assert oct_errors(oct_emits(eb1)).len() == 0
+
+        // Late error for the dropped 49374 SSE stream is ignored.
+        let eb_late = oc_net_on_http(mut sb, sse_b0, oct_err(sse_b0, "connect"), env, 150)
+        assert oct_errors(oct_emits(eb_late)).len() == 0
+
+        let eb2 = oc_net_on_http(mut sb, cr_b1, oct_resp(cr_b1, 200, "{\"data\":{\"id\":\"ses_srv_b\"}}", ""), env, 200)
+        assert oct_errors(oct_emits(eb2)).len() == 0
+        let eb3 = oc_net_on_http(mut sb, sse_b1, oct_hdr(sse_b1, 200, "text/event-stream"), env, 300)
+        let (_, pr_b_spec, _) = oct_send(eb3, "/api/session/ses_srv_b/prompt")
+        assert pr_b_spec.url == "http://127.0.0.1:4096/api/session/ses_srv_b/prompt"
+        assert oct_errors(oct_emits(eb3)).len() == 0
+
+        // Explicit OPENCODE_URL must not fall back to 4096.
+        let explicit_env = OcEnv { opencode_url: "http://127.0.0.1:49374", ..env.clone() }
+        let sc = OcNetState {}
+        let ec0 = oc_net_prompt(mut sc, OcPrompt { sid: "ses_switchblade_quick_ai_c", dir: "/tmp", prompt: "hi", model: "" }, explicit_env)
+        let (cr_c0, _, _) = oct_send(ec0, "/api/session")
+        let ec1 = oc_net_on_http(mut sc, cr_c0, oct_err(cr_c0, "connect"), explicit_env, 100)
+        assert oct_find_send(ec1, ":4096") is .None
+        assert oct_errors(oct_emits(ec1)).len() == 1
+    }
+}

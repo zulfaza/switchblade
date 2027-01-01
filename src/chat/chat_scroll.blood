@@ -1,9 +1,9 @@
 /// Chat transcript scrolling and motion: scroll bounds, wheel and keyboard steps, the critically damped
 /// `ui.motion` spring glide (with exact `(x, v)` retargeting) that carries new prompts, `follow`, and
-/// `jump_to_latest`, and the time-based fades (prompt and answer entry, tool-count settle, completion
-/// cross-fade) the view reads. Every motion value is a pure function of `ChatState` and the frame clock,
-/// so rendering never mutates state, headless and reduced-motion runs snap on frame 0, and Chat at rest
-/// asks for no frames at all.
+/// `jump_to_latest`, and the time-based fades (prompt and answer entry, completion) the view reads. The
+/// status line's own motion lives in `chat_status.blood`. Every motion value is a pure function of
+/// `ChatState` and the frame clock, so rendering never mutates state, headless and reduced-motion runs
+/// snap on frame 0, and Chat at rest asks for no frames at all.
 namespace switchblade
 
 /// Timestamps (`std.sys.Clock.now`) and spring initial conditions the Chat view animates from.
@@ -16,19 +16,13 @@ pub struct ChatMotion {
     /// When the newest prompt was sent, and when its answer's first text delta arrived.
     pub user_born_ns: u64 = 0
     pub resp_born_ns: u64 = 0
-    /// When the newest turn finished (live indicator cross-fades to the checkmark).
+    /// When the newest turn finished (its status line settles over `CHAT_DONE_NS`).
     pub done_ns: u64 = 0
-    /// When the tool summary last gained a tool (`1 Execute` → `1 Execute, 1 Web Search`).
-    pub tools_bump_ns: u64 = 0
 }
 
 /// After this long the glide's residual is negligible, so the view shows `scroll_y` exactly.
 priv const CHAT_GLIDE_SETTLE_NS: u64 = 500_000_000
 priv const CHAT_ENTRY_NS: u64 = 140_000_000
-priv const CHAT_DONE_NS: u64 = 180_000_000
-priv const CHAT_BUMP_NS: u64 = 160_000_000
-/// One breath of the live indicator's three dots.
-priv const CHAT_BREATH_NS: u64 = 1_100_000_000
 priv const CHAT_ERR_LINE_H: f32 = 19.0
 priv const CHAT_ERR_MAX_LINES: u64 = 6
 
@@ -100,11 +94,10 @@ pub fn ChatState.yield_glide(mut st: ChatState, now_ns: u64) {
     }
 }
 
-/// A new turn starts: its answer, completion and tool summary have not arrived yet.
+/// A new turn starts: its answer and completion have not arrived yet.
 pub fn ChatMotion.arm_turn(mut m: ChatMotion) {
     m.resp_born_ns = 0
     m.done_ns = 0
-    m.tools_bump_ns = 0
 }
 
 /// Progress `0..1` of a `dur_ns` animation that began at `born_ns`; 1 with motion off or nothing to animate.
@@ -122,18 +115,8 @@ priv fn chat_ease_out(p: f32) -> f32 {
     1.0 - q * q * q
 }
 
-/// The breathing wave `0..1` of live dot `i`: a sine over `CHAT_BREATH_NS`, each dot a third of a breath
-/// behind the last; with motion off the dots rest at a calm descending ramp.
-@budget(max_heap_allocs: 0)
-priv fn chat_breath(clock: ChatClock, i: u64) -> f32 {
-    if !clock.motion { return 1.0 - i.to_f32() * 0.4 }
-    let phase = (clock.t_ns % CHAT_BREATH_NS).to_f64() / CHAT_BREATH_NS.to_f64()
-    let ang = (phase - i.to_f64() / 3.0) * 6.283185307179586
-    (0.5 + 0.5 * std.f64.sin(ang)).to_f32()
-}
-
-/// Whether Chat needs another frame at `clock`: a live turn breathing (including AI command results),
-/// a glide travelling, or an entry, tool-count or completion fade under way.
+/// Whether Chat needs another frame at `clock`: a live turn (including AI command results), a glide
+/// travelling, or an entry or completion still under way.
 @budget(max_heap_allocs: 0)
 priv fn chat_moving(st: ChatState, clock: ChatClock) -> bool {
     if !clock.motion { return false }
@@ -142,7 +125,6 @@ priv fn chat_moving(st: ChatState, clock: ChatClock) -> bool {
     chat_anim_p(m.user_born_ns, CHAT_ENTRY_NS, clock) < 1.0
         || chat_anim_p(m.resp_born_ns, CHAT_ENTRY_NS, clock) < 1.0
         || chat_anim_p(m.done_ns, CHAT_DONE_NS, clock) < 1.0
-        || chat_anim_p(m.tools_bump_ns, CHAT_BUMP_NS, clock) < 1.0
 }
 
 /// Wrap an error message into `<= CHAT_MAX_SPAN_BYTES` single-line chunks that fit `max_w`,
@@ -182,23 +164,23 @@ priv fn chat_wrap_error_lines(msg: str, max_w: f32) -> Vec<str> {
     out
 }
 
-/// Height reserved below the transcript for a visible error notice (0 when not failed).
+/// Distance from the transcript's end to the error notice, which moves up into an unused status slot.
+@budget(max_heap_allocs: 0)
+priv fn chat_error_lead(st: ChatState) -> f32 {
+    if chat_status_unused(st) { 12.0 - CHAT_STATUS_H } else { 12.0 }
+}
+
+/// Height a visible error notice adds to the transcript (0 when not failed).
 pub fn ChatState.error_h(st: ChatState) -> f32 {
     if st.phase != ChatPhase.Failed || st.error_msg.len() == 0 || st.turns.len() == 0 { return 0.0 }
     let n = std.num.max(chat_wrap_error_lines(st.error_msg, CHAT_CONTENT_W - 54.0).len(), 1)
-    12.0 + 6.0 + n.to_f32() * CHAT_ERR_LINE_H + 24.0
+    chat_error_lead(st) + 6.0 + n.to_f32() * CHAT_ERR_LINE_H + 24.0
 }
 
-/// Height of the status line under the newest answer (`Working…` while live, or the tool summary
-/// on normal threads), else 0.
-pub fn ChatState.status_h(st: ChatState) -> f32 {
-    if st.turns.len() == 0 { return 0.0 }
-    if ChatState.is_live(st) || (st.result_title.len() == 0 && st.tools.len() > 0) { CHAT_STATUS_H } else { 0.0 }
-}
-
-/// Scrollable height: transcript plus status line and error block, or more so the newest prompt can reach the top.
+/// Scrollable height: transcript (status slots included) plus error block, or more so the newest prompt can
+/// reach the top.
 pub fn ChatState.content_h(st: ChatState, viewport_h: f32) -> f32 {
-    std.num.max(st.total_h + ChatState.status_h(st) + ChatState.error_h(st), st.anchor_y + viewport_h)
+    std.num.max(st.total_h + ChatState.error_h(st), st.anchor_y + viewport_h)
 }
 
 pub fn ChatState.max_scroll(st: ChatState, viewport_h: f32) -> f32 {

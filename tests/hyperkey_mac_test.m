@@ -157,8 +157,9 @@ static bool marked(void) { return [NSFileManager.defaultManager fileExistsAtPath
 // In-memory events only. Exercise each real HID mapping and both tap representations
 // of F18, through the exact panel conversion and the modifier bits registered on save.
 static void test_recorder(void) {
-    uint64_t usages[] = { 0x700000039, 0x7000000E7, 0x7000000E6, 0x7000000E4, 0x7000000E5,
+    uint64_t usages[] = { 0x700000039, 0x7000000E7, 0x7000000E6, 0x7000000E5, 0x7000000E4,
                           0x7000000E3, 0x7000000E2, 0x7000000E0, 0x7000000E1 };
+    assert(hk_source(9) == nil);
     for (unsigned key = 0; key < 9; key++) {
         NSArray *map = @[@{ @"HIDKeyboardModifierMappingSrc": @(usages[key]),
                              @"HIDKeyboardModifierMappingDst": @0x70000006D }];
@@ -229,12 +230,21 @@ static void test_options_and_hardware(void) {
     assert(finish(129, left, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(left)]);
     assert(finish(17, nil, nil) == SWITCHBLADE_HYPERKEY_READY);
     assert(finish(17, right, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && guards == 1);
+    // Switch to Right Shift (key 3, 0x7000000E5) and toggle Include Shift without rewriting HID.
+    NSString *rshift = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E5,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    uint64_t rshiftCfg = SWITCHBLADE_HYPERKEY_ON | (3uLL << 4);
+    assert(finish(rshiftCfg, nil, nil) == SWITCHBLADE_HYPERKEY_READY);
+    assert(finish(rshiftCfg, rshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && [current isEqual:hk_decode(rshift)] && !shiftOn);
+    int rshiftWrites = attempts;
+    assert(finish(rshiftCfg | SWITCHBLADE_HYPERKEY_SHIFT, nil, nil) == SWITCHBLADE_HYPERKEY_ACTIVE && shiftOn && attempts == rshiftWrites);
+    assert(finish(rshiftCfg, nil, nil) == SWITCHBLADE_HYPERKEY_ACTIVE && !shiftOn && attempts == rshiftWrites);
+    assert(guards == 1);
     // A fresh keyboard has no map; recheck must inspect it as well as the first.
     second = @[];
     g_hk_next_check = 0;
-    (void)pollStatus(17);
+    (void)pollStatus(rshiftCfg);
     drain();
-    assert(pollStatus(17) == SWITCHBLADE_HYPERKEY_ACTIVE && [second isEqual:current]);
+    assert(pollStatus(rshiftCfg) == SWITCHBLADE_HYPERKEY_ACTIVE && [second isEqual:current]);
     assert(finish(0, nil, nil) == 0 && [second isEqual:hk_decode(restore)] && !armed && !marked());
     assert(killed); // a guard that ignores both TERM signals cannot wedge disable
     stallGuard = false;
@@ -481,6 +491,20 @@ static void test_unrelated_external_remaps(void) {
     current = hk_decode(restore);
     assert(finish(1, apply, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed);
     current = [hk_decode(apply) arrayByAddingObjectsFromArray:isoSwap];
+    dispatch_sync(hk_queue(), ^{
+        g_hk_apply = g_hk_restore = nil;
+        hk_release();
+        armed = false;
+        atomic_store(&g_hk_consuming, false);
+    });
+    assert(finish(0, nil, nil) == 0 && !armed && !marked());
+    assert([current isEqual:[hk_decode(restore) arrayByAddingObjectsFromArray:isoSwap]]);
+
+    // Crash recovery also infers and restores a stale Right Shift -> F18 mapping.
+    NSString *rshift = @"{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":0x700000039,\"HIDKeyboardModifierMappingDst\":0x700000029},{\"HIDKeyboardModifierMappingSrc\":0x7000000E5,\"HIDKeyboardModifierMappingDst\":0x70000006D}]}";
+    current = hk_decode(restore);
+    assert(finish(SWITCHBLADE_HYPERKEY_ON | (3uLL << 4), rshift, restore) == SWITCHBLADE_HYPERKEY_ACTIVE && armed);
+    current = [hk_decode(rshift) arrayByAddingObjectsFromArray:isoSwap];
     dispatch_sync(hk_queue(), ^{
         g_hk_apply = g_hk_restore = nil;
         hk_release();

@@ -544,9 +544,9 @@ static bool linux_clip_offer_read_text(
     bool ok = os_lin_wl_offer_read_bytes(
         g_wl_offer_ops, g_wl_offer_ctx, gen, mime, raw, max_out,
         OS_LIN_WL_OFFER_TEXT_TIMEOUT_MS, &got, &oversize, &timed_out);
-    if (!linux_clip_offer_still_valid(gen, out_changed)) { free(raw); return false; }
+    if (!linux_clip_offer_still_valid(gen, out_changed)) { explicit_bzero(raw, max_out + 1u); free(raw); return false; }
     if (oversize) got = max_out + 1u;
-    else if (!ok || timed_out) { free(raw); return false; }
+    else if (!ok || timed_out) { explicit_bzero(raw, max_out + 1u); free(raw); return false; }
 
     bool truncated = oversize;
     size_t n = 0;
@@ -560,6 +560,7 @@ static bool linux_clip_offer_read_text(
         truncated = oversize || (n < got);
     }
     buf[n] = '\0';
+    explicit_bzero(raw, max_out + 1u);
     free(raw);
     *out_truncated = truncated;
     *out_n = (uint64_t)n;
@@ -649,19 +650,21 @@ static bool linux_clip_sync_from_offer(void) {
     clip_parse_types(osnap.mimes, &snap);
     if (snap.valid && !snap.concealed) {
         if (snap.has_text && snap.text_type[0]) {
-            const size_t sync_cap = 65536u;
+            const size_t sync_cap = OS_LIN_CLIP_POLL_CAP;
             uint8_t *tmp = (uint8_t *)malloc(sync_cap);
             if (tmp) {
                 uint64_t n = 0;
                 bool trunc = false, changed = false;
                 if (linux_clip_offer_read_text(osnap.gen, snap.text_type, tmp, sync_cap,
-                                               &n, &trunc, &changed) && !trunc && n > 0) {
-                    g_last_clip_hash = os_lin_fnv1a_bytes(tmp, (size_t)n);
+                                               &n, &trunc, &changed)) {
+                    if (trunc) g_last_clip_oversize = true;
+                    else if (n > 0) g_last_clip_hash = os_lin_fnv1a_bytes(tmp, (size_t)n);
                 }
+                explicit_bzero(tmp, sync_cap);
                 free(tmp);
             }
         }
-        if (snap.has_png) {
+        if (!g_last_clip_oversize && snap.has_png) {
             size_t n = 0;
             bool ov = false, to = false, bad = false, changed = false;
             uint8_t *img = linux_clip_offer_read_png(osnap.gen, snap.png_type, &n, &ov, &to, &bad, &changed);

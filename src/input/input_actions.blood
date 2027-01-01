@@ -20,11 +20,11 @@ priv fn act_when(on: bool, kind: RowActionKind) -> Option<RowActionKind> {
     if on { .Some(kind) } else { .None }
 }
 
-/// Shared Root row shortcut chords (`⌘Y` QuickLook works in every mode; `⌘T`, `⌘O`, `⌃⌥X`, `⌃X`, `⌘P`,
-/// and `⌘⇧H` apply in Root), used identically whether the `⌘K` actions menu is open or closed.
+/// Shared Root row shortcut chords (`⌘Y` QuickLook works in every mode except Plugin; `⌘T`, `⌘O`,
+/// `⌃⌥X`, `⌃X`, `⌘P`, and `⌘⇧H` apply in Root), used identically whether the `⌘K` actions menu is open or closed.
 @budget(max_heap_allocs: 0)
 priv fn root_chord_action(key: u32, mods: KeyMods, mode: ViewMode, row_kind: Option<DisplayRowKind>) -> Option<RowActionKind> {
-    if row_kind is .Some(DisplayRowKind.CalendarCreate | DisplayRowKind.PluginInline) { return .None }
+    if mode is ViewMode.Plugin || row_kind is .Some(DisplayRowKind.CalendarCreate | DisplayRowKind.PluginInline) { return .None }
     if mods.only_cmd() && key == 'y' { return .Some(RowActionKind.QuickLook) }
     if !(mode is ViewMode.Root) { return .None }
     if mods.only_cmd() && key == 't' { .Some(RowActionKind.OpenInTerminal) }
@@ -43,15 +43,16 @@ priv fn root_visible_count(st: LauncherState) -> u64 {
     if focused_compact(st) { 0 } else { st.rows.len() }
 }
 
-/// True when `⌃⌫` in Root should hide the selected row instead of editing the query.
+/// True when `⌃⌫` in Root should hide the selected row (or dismiss the What's New notice)
+/// instead of editing the query.
 priv fn root_can_hide_chord(st: LauncherState) -> bool {
     if !(st.mode is ViewMode.Root) || st.overlay.dev_inspect.open || (st.live.strip_sel is .Some)
         || (st.input.active_arg is .Some) || ti_has_sel(st.query, st.input.query_cursor, st.input.query_anchor)
         || st.selected >= root_visible_count(st) {
         return false
     }
-    if st.query.len() == 0 { return true }
-    row_can_pin(st.rows[st.selected])
+    let row = st.rows[st.selected]
+    row.uri_key == WHATS_NEW_NOTICE_URI_KEY || row_can_hide(row)
 }
 
 /// The copy that ⌘C (`shift` false) or ⌘⇧C (`shift` true) means for the active mode's selection: the
@@ -100,7 +101,7 @@ priv fn app_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowAc
             } else {
                 let it = st.clipboard.items[st.input.clip_indices[st.selected]]
                 let has_ocr = (it.kind is ClipKind.Image) && it.ocr_text.len() > 0
-                let has_link_body = (it.kind is ClipKind.Link) && (it.link_meta.body.len() > 0 || it.link_meta.title.len() > 0)
+                let has_link_body = (it.kind is ClipKind.Link) && clip_has_link_body(it)
                 .Some(if shift && it.kind is ClipKind.File { RowActionKind.CopyPath } else if shift && has_ocr { RowActionKind.CopyOcrText } else if shift && has_link_body { RowActionKind.CopyLinkBody } else { RowActionKind.CopyResult })
             }
         }
@@ -116,7 +117,7 @@ priv fn app_copy_shortcut_action(st: LauncherState, shift: bool) -> Option<RowAc
         ViewMode.Uninstall | ViewMode.Windows | ViewMode.MenuItems | ViewMode.Plugin => .None
         ViewMode.Storage => act_when(st.selected < st.storage.page.visible.len(), RowActionKind.CopyPath)
         ViewMode.Schedule => act_when(shift, RowActionKind.ScheduleCopyLink)
-        ViewMode.Chat => if !shift && ChatState.is_adopted(st.chat) { .Some(RowActionKind.OcCopySessionId) } else { act_when(shift, RowActionKind.ChatCopyAnswer) }
+        ViewMode.Chat => if !shift && chat_sel_non_empty(st.chat.sel) { .Some(RowActionKind.ChatCopySelection) } else if !shift && ChatState.is_adopted(st.chat) { .Some(RowActionKind.OcCopySessionId) } else { act_when(shift, RowActionKind.ChatCopyAnswer) }
         ViewMode.Timers => timers_copy_shortcut_action(st.live.timers, shift)
         ViewMode.Widgets | ViewMode.Audio | ViewMode.Bluetooth | ViewMode.Settings | ViewMode.AppIcon | ViewMode.Onboarding | ViewMode.CleanKeyboard => .None
         ViewMode.CalcHistory => act_when(st.selected < st.calc_history.filtered.len(), if shift { RowActionKind.CopyName } else { RowActionKind.CopyResult })
@@ -188,6 +189,8 @@ priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState,
     } else if mods.only_cmd() && key == 'o' && st.mode is ViewMode.Clipboard && !st.overlay.paste_deck.open {
         ActionsMenuState.close(mut st.overlay.actions)
         app_exec_clip_action(mut st, host, RowActionKind.OpenUrl, now_ns)
+    } else if clip_can_clear_unpinned_shortcut(st) && is_clip_clear_unpinned_chord(st.platform, key, mods) {
+        if !is_repeat { actions_close_dispatch(mut st, mut vs, host, RowActionKind.ClearClips, 0, now_ns) }
     } else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && key == KEY_BACKSPACE && actions_find_shortcut(st.overlay.actions, "⌘⇧⌫") is .Some(act) {
         if !is_repeat { actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns) }
     } else if mods.cmd && !mods.shift && !mods.ctrl && key == KEY_BACKSPACE && st.overlay.actions.query.len() == 0 && actions_find_shortcut(st.overlay.actions, if mods.alt { "⌥⌘⌫" } else { "⌘⌫" }) is .Some(act) {
@@ -264,6 +267,10 @@ priv fn app_dispatch_picked_action(mut st: LauncherState, mut vs: LauncherViewSt
     }
     if act_kind is RowActionKind.EditPrice {
         app_edit_price(mut st, mut vs, host)
+        return ()
+    }
+    if act_kind is RowActionKind.AllowNowPlaying {
+        app_request_now_playing_perm(mut st, host, now_ns)
         return ()
     }
     if act_kind is RowActionKind.ToggleScreenshotsView {

@@ -1,17 +1,21 @@
 /// Glass configuration: 5 neutral built-in presets from airiest to densest (Mist, Dusk, Obsidian,
-/// Carbon, Solid), each with a Dark and a Light form the appearance picks between, plus 6 persistent
-/// custom slots (Custom 1–6), typed `switchblade_host.SwitchbladeGlassKnobs` mapping with
-/// slot-occupancy mask, and TSV persistence.
+/// Carbon, Solid), each with a Dark and a Light form the appearance picks between, plus named
+/// user-saved presets (see `glass_presets.blood`), typed `switchblade_host.SwitchbladeGlassKnobs`
+/// mapping, and TSV persistence.
 namespace switchblade
 
 priv const GLASS_BUILTIN_COUNT: u64 = 5
-priv const GLASS_CUSTOM_SLOTS: u64 = 6
-/// Custom 1's preset ID. IDs are what `glass.tsv` and the Knobs ABI store, so they never move:
-/// 1..3 are the first built-ins, 4..9 the custom slots, 10 and 11 the built-ins added after them, and
-/// 0 an unsaved Custom. 12..15 named presets that are gone and read as Dusk. All fit the low 4 bits
-/// of `SwitchbladeGlassKnobs.preset_id`.
+priv const GLASS_LEGACY_SLOTS: u64 = 6
+/// Legacy Custom 1's preset ID. IDs are what `glass.tsv` and the Knobs ABI store, so they never move:
+/// 0 is unsaved Custom, 1..3 are the first built-ins, 4..9 are migrated Custom 1..6, 10 and 11 are
+/// Mist and Solid, 12..15 are retired presets that read as Dusk, and 16..=1023 are newly saved named
+/// presets. All fit the low 10 bits (`GLASS_KNOBS_PRESET_MASK`) of `SwitchbladeGlassKnobs.preset_id`.
 priv const GLASS_CUSTOM_ID_BASE: u64 = 4
-priv const GLASS_PRESET_ID_MAX: u64 = 11
+priv const GLASS_BUILTIN_ID_MAX: u64 = 11
+priv const GLASS_SAVED_ID_BASE: u64 = 16
+priv const GLASS_SAVED_ID_MAX: u64 = 1023
+priv const GLASS_MAX_SAVED_PRESETS: u64 = 64
+priv const GLASS_PRESET_NAME_MAX_CHARS: u64 = 40
 
 /// Which theme the built-in presets draw in: the system's, or one held whatever the system says.
 @derive(Eq, Copy)
@@ -75,12 +79,7 @@ pub enum GlassPreset {
     Carbon,
     Mist,
     Solid,
-    Custom1,
-    Custom2,
-    Custom3,
-    Custom4,
-    Custom5,
-    Custom6,
+    Saved { id: u16 },
     Custom,
 }
 
@@ -121,26 +120,8 @@ pub struct GlassConfig {
     pub rim_r: u8 = 242
     pub rim_g: u8 = 242
     pub rim_b: u8 = 242
-}
-
-/// Everything a glass picker offers: the theme the built-in presets draw in, and the six
-/// user-saved custom slots (⌘4..⌘9 in the Glass Studio panel).
-pub struct GlassSlots {
-    pub saved: Vec<bool>
-    pub configs: Vec<GlassConfig>
-    pub theme: Theme = Theme.Dark
-    /// Per-slot flag (index 0..5 = Custom 1..6) set when `glass-custom-N.tsv` could not be read.
-    pub read_failed: Vec<bool> = []
-    /// True when an existing `glass.tsv` could not be read (blocks saves until reloaded).
-    pub config_read_failed: bool = false
-}
-
-pub fn GlassSlots.new() -> GlassSlots {
-    GlassSlots {
-        saved: Vec.filled(GLASS_CUSTOM_SLOTS, false),
-        configs: Vec.filled(GLASS_CUSTOM_SLOTS, GlassConfig { preset: GlassPreset.Custom }),
-        read_failed: Vec.filled(GLASS_CUSTOM_SLOTS, false),
-    }
+    /// True when `theme.toml` sets `surface = "#RRGGBBAA"` with an explicit alpha byte (not saved to `glass.tsv`).
+    pub explicit_surface_alpha: bool = false
 }
 
 @budget(max_heap_allocs: 0)
@@ -203,23 +184,24 @@ pub fn GlassBackdrop.step(b: GlassBackdrop, forward: bool) -> GlassBackdrop {
     glass_backdrop_from_id(next)
 }
 
+/// True when `id` is a valid user-saved preset ID (migrated `4..=9` or allocated `16..=1023`).
+@budget(max_heap_allocs: 0)
+priv fn glass_is_saved_id(id: u64) -> bool {
+    (id >= GLASS_CUSTOM_ID_BASE && id < GLASS_CUSTOM_ID_BASE + GLASS_LEGACY_SLOTS)
+        || (id >= GLASS_SAVED_ID_BASE && id <= GLASS_SAVED_ID_MAX)
+}
+
 @budget(max_heap_allocs: 0)
 priv fn glass_preset_from_id(id: u64) -> GlassPreset {
     match id {
         1 => GlassPreset.Dusk,
         2 => GlassPreset.Obsidian,
         3 => GlassPreset.Carbon,
-        4 => GlassPreset.Custom1,
-        5 => GlassPreset.Custom2,
-        6 => GlassPreset.Custom3,
-        7 => GlassPreset.Custom4,
-        8 => GlassPreset.Custom5,
-        9 => GlassPreset.Custom6,
         10 => GlassPreset.Mist,
         11 => GlassPreset.Solid,
         // The colored and light-only presets these IDs named are gone.
         12 | 13 | 14 | 15 => GlassPreset.Dusk,
-        _ => GlassPreset.Custom,
+        _ => if glass_is_saved_id(id) { GlassPreset.Saved { id: id.to_u16() } } else { GlassPreset.Custom },
     }
 }
 
@@ -229,14 +211,9 @@ priv fn glass_preset_id(p: GlassPreset) -> u64 {
         GlassPreset.Dusk => 1,
         GlassPreset.Obsidian => 2,
         GlassPreset.Carbon => 3,
-        GlassPreset.Custom1 => 4,
-        GlassPreset.Custom2 => 5,
-        GlassPreset.Custom3 => 6,
-        GlassPreset.Custom4 => 7,
-        GlassPreset.Custom5 => 8,
-        GlassPreset.Custom6 => 9,
         GlassPreset.Mist => 10,
         GlassPreset.Solid => 11,
+        GlassPreset.Saved { id } => if glass_is_saved_id(id.to_u64()) { id.to_u64() } else { 0 },
         GlassPreset.Custom => 0,
     }
 }
@@ -248,27 +225,22 @@ priv fn glass_preset_name(p: GlassPreset) -> str {
         GlassPreset.Carbon => "Carbon",
         GlassPreset.Mist => "Mist",
         GlassPreset.Solid => "Solid",
-        GlassPreset.Custom1 => "Custom 1",
-        GlassPreset.Custom2 => "Custom 2",
-        GlassPreset.Custom3 => "Custom 3",
-        GlassPreset.Custom4 => "Custom 4",
-        GlassPreset.Custom5 => "Custom 5",
-        GlassPreset.Custom6 => "Custom 6",
+        GlassPreset.Saved { id } => if id.to_u64() >= GLASS_CUSTOM_ID_BASE && id.to_u64() < GLASS_CUSTOM_ID_BASE + GLASS_LEGACY_SLOTS {
+            "Custom ${id.to_u64() - GLASS_CUSTOM_ID_BASE + 1}"
+        } else {
+            "Custom"
+        },
         GlassPreset.Custom => "Custom",
     }
-}
-
-/// 1-based custom slot index (1..6) for Custom1..Custom6, or 0 for built-in / unsaved presets.
-@budget(max_heap_allocs: 0)
-priv fn glass_custom_slot_num(p: GlassPreset) -> u64 {
-    let id = glass_preset_id(p)
-    if id >= GLASS_CUSTOM_ID_BASE && id < GLASS_CUSTOM_ID_BASE + GLASS_CUSTOM_SLOTS { id - GLASS_CUSTOM_ID_BASE + 1 } else { 0 }
 }
 
 /// True for the five built-in presets, whose values this build defines.
 @budget(max_heap_allocs: 0)
 priv fn glass_is_builtin(p: GlassPreset) -> bool {
-    glass_preset_id(p) != 0 && glass_custom_slot_num(p) == 0
+    match p {
+        GlassPreset.Dusk | GlassPreset.Obsidian | GlassPreset.Carbon | GlassPreset.Mist | GlassPreset.Solid => true,
+        GlassPreset.Saved { .. } | GlassPreset.Custom => false,
+    }
 }
 
 /// The backdrops a preset promises to stay legible over in the Dark theme: Carbon and Solid are
@@ -363,19 +335,23 @@ pub fn GlassConfig.envelope(g: GlassConfig) -> SurfaceEnvelope {
 }
 
 priv fn glass_preset_from_cli(v: str) -> Option<GlassPreset> {
-    match std.text.lower(std.text.trim(v)) {
+    let s = std.text.lower(std.text.trim(v))
+    match s {
         "1" | "dusk" | "smoked" | "soft" => .Some(GlassPreset.Dusk),
         "2" | "obsidian" => .Some(GlassPreset.Obsidian),
         "3" | "carbon" | "matte" => .Some(GlassPreset.Carbon),
-        "4" | "custom1" => .Some(GlassPreset.Custom1),
-        "5" | "custom2" => .Some(GlassPreset.Custom2),
-        "6" | "custom3" => .Some(GlassPreset.Custom3),
-        "7" | "custom4" => .Some(GlassPreset.Custom4),
-        "8" | "custom5" => .Some(GlassPreset.Custom5),
-        "9" | "custom6" => .Some(GlassPreset.Custom6),
+        "4" | "custom1" => .Some(GlassPreset.Saved { id: 4 }),
+        "5" | "custom2" => .Some(GlassPreset.Saved { id: 5 }),
+        "6" | "custom3" => .Some(GlassPreset.Saved { id: 6 }),
+        "7" | "custom4" => .Some(GlassPreset.Saved { id: 7 }),
+        "8" | "custom5" => .Some(GlassPreset.Saved { id: 8 }),
+        "9" | "custom6" => .Some(GlassPreset.Saved { id: 9 }),
         "10" | "mist" | "airy" => .Some(GlassPreset.Mist),
         "11" | "solid" | "opaque" | "void" | "oled" => .Some(GlassPreset.Solid),
-        _ => .None,
+        _ => {
+            let id = std.num.parse_u64(s) ?? return .None
+            if id >= GLASS_SAVED_ID_BASE && id <= GLASS_SAVED_ID_MAX { .Some(GlassPreset.Saved { id: id.to_u16() }) } else { .None }
+        }
     }
 }
 
@@ -430,68 +406,6 @@ priv fn glass_refresh_builtin(g: GlassConfig, theme: Theme) -> GlassConfig {
     if glass_is_builtin(g.preset) { GlassConfig { backdrop: g.backdrop, ..GlassConfig.for_preset_in(g.preset, theme) } } else { g }
 }
 
-/// Six-bit occupancy mask for Custom 1..6 (bit 0 = Custom 1, ..., bit 5 = Custom 6).
-pub fn GlassSlots.saved_mask(slots: GlassSlots) -> u32 {
-    let mask: u32 = 0
-    for i in 0..GLASS_CUSTOM_SLOTS {
-        if i < slots.saved.len() && slots.saved[i] { mask = mask | (1 << i.to_u32()) }
-    }
-    mask
-}
-
-/// True when custom slot `slot_1_to_6` (1..6) holds a saved config.
-pub fn GlassSlots.has_slot(slots: GlassSlots, slot_1_to_6: u64) -> bool {
-    slot_1_to_6 >= 1 && slot_1_to_6 <= GLASS_CUSTOM_SLOTS && slots.saved[slot_1_to_6 - 1]
-}
-
-/// True when custom slot `slot_1_to_6` (1..6) failed to read from disk.
-pub fn GlassSlots.slot_read_failed(slots: GlassSlots, slot_1_to_6: u64) -> bool {
-    slot_1_to_6 >= 1 && slot_1_to_6 <= slots.read_failed.len() && slots.read_failed[slot_1_to_6 - 1]
-}
-
-/// Resolve a preset ID: a built-in preset's values in the picker's theme, or a custom slot's saved
-/// config (None for an empty slot, the unsaved Custom's 0, or an ID past `GLASS_PRESET_ID_MAX`).
-pub fn GlassSlots.select(slots: GlassSlots, id: u64) -> Option<GlassConfig> {
-    if id > GLASS_PRESET_ID_MAX { return .None }
-    let preset = glass_preset_from_id(id)
-    if glass_is_builtin(preset) {
-        return .Some(GlassConfig.for_preset_in(preset, slots.theme))
-    }
-    let slot = glass_custom_slot_num(preset)
-    if slot >= 1 && slots.saved[slot - 1] {
-        let g = slots.configs[slot - 1]
-        g.preset = preset
-        return .Some(g)
-    }
-    .None
-}
-
-/// Store `cur` into a specific custom slot `slot_1_to_6` (1..6) and return the tagged GlassConfig.
-pub fn GlassSlots.put_slot(mut slots: GlassSlots, slot_1_to_6: u64, cur: GlassConfig) -> GlassConfig {
-    let idx = if slot_1_to_6 >= 1 && slot_1_to_6 <= GLASS_CUSTOM_SLOTS { slot_1_to_6 - 1 } else { 0 }
-    let tagged = cur
-    tagged.preset = glass_preset_from_id(GLASS_CUSTOM_ID_BASE + idx)
-    slots.saved[idx] = true
-    slots.configs[idx] = tagged
-    tagged
-}
-
-/// Save `cur` into its own custom slot if it already belongs to Custom 1..6, else into the first
-/// empty custom slot (or Custom 1 if all six are full). Returns `(slot_1_to_6, tagged_config)`.
-pub fn GlassSlots.save_current(mut slots: GlassSlots, cur: GlassConfig) -> (u64, GlassConfig) {
-    let existing = glass_custom_slot_num(cur.preset)
-    let target: u64 = if existing >= 1 && existing <= GLASS_CUSTOM_SLOTS {
-        existing
-    } else {
-        let free: u64 = 0
-        for i in 0..GLASS_CUSTOM_SLOTS {
-            if !slots.saved[i] && !GlassSlots.slot_read_failed(slots, i + 1) { free = i + 1; break () }
-        }
-        if free > 0 { free } else { 1 }
-    }
-    (target, GlassSlots.put_slot(mut slots, target, cur))
-}
-
 /// One glass in a picker: its preset ID and the packed sRGB fill and rim it previews with. The
 /// fill is the glass as it looks over a mid-gray desktop (`glass_preview_rgb`), so a row of neutral
 /// presets reads as a ramp of density; the rim is its hairline's color.
@@ -511,36 +425,8 @@ priv fn glass_preview_rgb(g: GlassConfig) -> u32 {
     glass_pack_rgb((g.fill_r.to_f32() * a + mid).round().to_u8(), (g.fill_g.to_f32() * a + mid).round().to_u8(), (g.fill_b.to_f32() * a + mid).round().to_u8())
 }
 
-/// Every glass a picker offers, in order: the five built-ins, then each saved Custom slot.
-pub fn GlassSlots.chips(slots: GlassSlots) -> Vec<GlassChip> {
-    let out: Vec<GlassChip> = []
-    for i in 0..GLASS_BUILTIN_COUNT + GLASS_CUSTOM_SLOTS {
-        let id = if i < GLASS_BUILTIN_COUNT { glass_preset_id(GLASS_BUILTINS[i]) } else { GLASS_CUSTOM_ID_BASE + i - GLASS_BUILTIN_COUNT }
-        if GlassSlots.select(slots, id) is .Some(g) {
-            out.push(GlassChip { id, fill_rgb: glass_preview_rgb(g), rim_rgb: glass_pack_rgb(g.rim_r, g.rim_g, g.rim_b) })
-        }
-    }
-    out
-}
-
-/// Step through the built-in presets and then any saved Custom 1..6 slots, wrapping at either end.
-/// An unsaved Custom steps onto the first preset.
-pub fn GlassSlots.step(slots: GlassSlots, cur: GlassConfig, forward: bool) -> GlassConfig {
-    let chips = GlassSlots.chips(slots)
-    let cur_id = glass_preset_id(cur.preset)
-    let at: Option<u64> = .None
-    for i in 0..chips.len() {
-        if chips[i].id == cur_id { at = .Some(i); break () }
-    }
-    let next_idx = match at {
-        .None => 0,
-        .Some(i) => if forward { (i + 1) % chips.len() } else { (i + chips.len() - 1) % chips.len() },
-    }
-    GlassSlots.select(slots, chips[next_idx].id) ?? GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
-}
-priv fn glass_footer_pill_text(g: GlassConfig) -> str {
-    let name = glass_preset_name(g.preset)
-    if glass_preset_id(g.preset) == 0 { "‹  Custom  ›" } else { "‹  $name  ›" }
+priv fn glass_footer_pill_text(name: str) -> str {
+    if name.is_empty() { "‹  Custom  ›" } else { "‹  $name  ›" }
 }
 
 @budget(max_heap_allocs: 0)
@@ -548,29 +434,37 @@ priv fn glass_pack_rgb(r: u8, g: u8, b: u8) -> u32 {
     (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
 }
 
-/// Channel shift bytes up in a packed tint, or fallback when the tint is zero (the default).
+/// Channel `shift` bits up in a packed tint, or `fallback` when the word is zero (unset).
 @budget(max_heap_allocs: 0)
 priv fn glass_rgb_channel(packed: u32, shift: u32, fallback: u8) -> u8 {
     if packed == 0 { fallback } else { ((packed >> shift) & 255).to_u8() }
 }
 
+/// `SwitchbladeGlassKnobs.{fill_rgb,rim_rgb}` bit 24: distinguishes explicit `#000000` from unset `0`.
+priv const GLASS_KNOBS_RGB_SET_BIT: u32 = 0x0100_0000
+/// Low 10 bits of `SwitchbladeGlassKnobs.preset_id`: active preset ID (`0..=1023`).
+priv const GLASS_KNOBS_PRESET_MASK: u32 = 0x3FF
 /// `SwitchbladeGlassKnobs.preset_id` bit 10: the picker's theme is Light, so the Knobs panel
 /// previews the built-in presets in their Light forms.
 priv const GLASS_KNOBS_LIGHT_BIT: u32 = 1024
+/// `SwitchbladeGlassKnobs.preset_id` bit 11: the active `theme.toml` sets `surface` with an
+/// explicit `#RRGGBBAA` alpha byte, so Linux skips its fixed 95%/96% panel backing.
+priv const GLASS_KNOBS_SURFACE_ALPHA_BIT: u32 = 0x800
 
-/// The knobs for `g` with a picker's state beside the preset ID: its saved slots and its theme.
+/// The knobs for `g` with the picker's Light-appearance flag beside the 10-bit preset ID.
 @budget(max_heap_allocs: 0)
 pub fn GlassConfig.to_knobs_for(g: GlassConfig, slots: GlassSlots) -> switchblade_host.SwitchbladeGlassKnobs {
-    let k = GlassConfig.to_knobs_with_mask(g, slots.saved_mask())
+    let k = GlassConfig.to_knobs(g)
     if slots.theme is Theme.Light { k.preset_id = k.preset_id | GLASS_KNOBS_LIGHT_BIT }
     k
 }
 
-/// The `switchblade_host.SwitchbladeGlassKnobs` the shell and the Knobs panel read, with the 6-bit custom-slot occupancy
-/// mask packed into bits 4..9 of `preset_id` (active preset 0..15, light mode bit 10, Windows backdrop bits 14..16).
+/// The `switchblade_host.SwitchbladeGlassKnobs` the shell and the Knobs panel read (active preset
+/// ID in bits 0..9, light mode bit 10, explicit surface alpha bit 11, Windows backdrop bits 14..16).
 @budget(max_heap_allocs: 0)
-pub fn GlassConfig.to_knobs_with_mask(g: GlassConfig, saved_mask: u32) -> switchblade_host.SwitchbladeGlassKnobs {
-    let active = glass_preset_id(g.preset).to_u32() & 15
+pub fn GlassConfig.to_knobs(g: GlassConfig) -> switchblade_host.SwitchbladeGlassKnobs {
+    let active = glass_preset_id(g.preset).to_u32() & GLASS_KNOBS_PRESET_MASK
+    let alpha_bit: u32 = if g.explicit_surface_alpha { GLASS_KNOBS_SURFACE_ALPHA_BIT } else { 0 }
     switchblade_host.SwitchbladeGlassKnobs {
         native_style: if g.native_style is NativeGlassStyle.Clear { 1.0 } else { 0.0 },
         glass_opacity: g.glass_opacity,
@@ -585,20 +479,20 @@ pub fn GlassConfig.to_knobs_with_mask(g: GlassConfig, saved_mask: u32) -> switch
         inner_wash: g.inner_wash,
         pill_fill: g.pill_fill,
         pill_rim: g.pill_rim,
-        // Bits 14..16 carry the Windows DWM backdrop; macOS and Linux ignore them.
-        preset_id: active | ((saved_mask & 63) << 4) | ((glass_backdrop_id(g.backdrop) & 7) << 14),
-        fill_rgb: glass_pack_rgb(g.fill_r, g.fill_g, g.fill_b),
-        rim_rgb: glass_pack_rgb(g.rim_r, g.rim_g, g.rim_b),
+        // Bit 11 marks explicit theme.toml surface alpha (Linux); bits 14..16 carry the Windows DWM backdrop.
+        preset_id: active | alpha_bit | ((glass_backdrop_id(g.backdrop) & 7) << 14),
+        fill_rgb: GLASS_KNOBS_RGB_SET_BIT | glass_pack_rgb(g.fill_r, g.fill_g, g.fill_b),
+        rim_rgb: GLASS_KNOBS_RGB_SET_BIT | glass_pack_rgb(g.rim_r, g.rim_g, g.rim_b),
     }
 }
 
-/// The config a `switchblade_host.SwitchbladeGlassKnobs` from the native Knobs panel describes; a zero RGB takes the default tint.
+/// The config a `switchblade_host.SwitchbladeGlassKnobs` from the native Knobs panel describes; an unset (0) RGB takes the default tint.
 @budget(max_heap_allocs: 0)
 pub fn GlassConfig.from_knobs(k: switchblade_host.SwitchbladeGlassKnobs) -> GlassConfig {
     let frgb = k.fill_rgb
     let rrgb = k.rim_rgb
     GlassConfig {
-        preset: glass_preset_from_id((k.preset_id & 15).to_u64()),
+        preset: glass_preset_from_id((k.preset_id & GLASS_KNOBS_PRESET_MASK).to_u64()),
         backdrop: glass_backdrop_from_id((k.preset_id >> 14) & 7),
         native_style: if k.native_style >= 0.5 { NativeGlassStyle.Clear } else { NativeGlassStyle.Regular },
         glass_opacity: k.glass_opacity,
@@ -694,9 +588,8 @@ pub fn GlassConfig.decode_tsv(raw: str) -> GlassConfig {
 }
 
 /// Compact single-line summary copied by the Knobs panel Copy button, including backdrop tier & Y_hi ceiling.
-pub fn GlassConfig.copy_summary(g: GlassConfig) -> str {
+pub fn GlassConfig.copy_summary(g: GlassConfig, name: str) -> str {
     let sty = if g.native_style is NativeGlassStyle.Clear { "Clear" } else { "Regular" }
-    let name = glass_preset_name(g.preset)
     let backdrop = glass_backdrop_name(g.backdrop)
     let env = g.envelope()
     let dom = match env.domain {

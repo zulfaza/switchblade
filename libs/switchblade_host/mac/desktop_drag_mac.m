@@ -206,6 +206,7 @@ void desktop_drag_attach(uint64_t host) {
 }
 
 void desktop_drag_detach(uint64_t host) {
+    desktop_drag_snap_cancel();
     if (g_drag_event_monitor != nil) {
         [NSEvent removeMonitor:g_drag_event_monitor];
         g_drag_event_monitor = nil;

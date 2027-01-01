@@ -9,6 +9,7 @@ priv fn windows_refresh(mut w: WindowsState, host: HostHandle, run_mode: RunMode
         let d = WindowsState.demo()
         w.items = d.items
         w.status = d.status
+        w.refresh_pending = false
         w.last_fetched_s = now_s
         w.filtered = windows_filter(w.items, query, w.same_app_pid)
         if w.selected >= w.filtered.len() { w.selected = 0 }
@@ -19,11 +20,18 @@ priv fn windows_refresh(mut w: WindowsState, host: HostHandle, run_mode: RunMode
         w.items = windows_parse_tsv(cached)
         w.filtered = windows_filter(w.items, query, w.same_app_pid)
         if w.selected >= w.filtered.len() { w.selected = 0 }
+    } else if w.same_app_pid == WINDOWS_SAME_APP_PENDING {
+        w.filtered = []
+        w.selected = 0
     }
     if host_windows_request(host) {
-        if w.items.len() == 0 { w.status = WindowsStatus.Loading }
+        w.refresh_pending = true
+        if w.items.len() == 0 || w.same_app_pid == WINDOWS_SAME_APP_PENDING {
+            w.status = WindowsStatus.Loading
+        }
         w.last_fetched_s = now_s
     } else {
+        w.refresh_pending = false
         w.status = WindowsStatus.Unsupported
         w.items = []
         w.filtered = []
@@ -62,11 +70,18 @@ priv fn app_windows_resume(mut st: LauncherState, host: HostHandle, now_s: i64) 
 /// Apply a finished `MENU_WINDOWS_READY` pass; honours deferred Cmd+Tab steps and ultra-fast
 /// tap-and-release commits that arrived before the first enumeration completed.
 priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64) needs { AppServices, std.sys.Clock } {
+    st.live.windows.refresh_pending = false
     let raw = host_windows_read(host)
     if raw.len() == 0 {
         if st.live.windows.status is WindowsStatus.Loading { st.live.windows.status = WindowsStatus.Ready }
         st.live.windows.pending_step = 0
+        let was_commit = st.live.windows.commit_on_ready
         st.live.windows.commit_on_ready = false
+        if was_commit {
+            st.live.windows.hold = .None
+            st.panel.reset_to_root_on_show = true
+            app_hide(mut st, host)
+        }
         return ()
     }
     let prev_sel = windows_selected_win(st.live.windows)
@@ -79,16 +94,21 @@ priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64
     st.live.windows.status = WindowsStatus.Ready
     st.live.windows.last_fetched_s = now_s
     app_windows_quit_settle(mut st, std.sys.Clock.now())
-    if st.live.windows.same_app_pid == 1 {
-        // Sentinel `1` means "filter to the frontmost app once enumerated".
-        st.live.windows.same_app_pid = windows_frontmost_pid(st.live.windows.items)
+    if st.live.windows.same_app_pid == WINDOWS_SAME_APP_PENDING {
+        // Keep the sentinel when no window is flagged frontmost so a 0-window active app stays
+        // empty instead of falling back to another app's windows.
+        let front = windows_frontmost_pid(st.live.windows.items)
+        if front != 0 { st.live.windows.same_app_pid = front }
     }
     st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, st.live.windows.same_app_pid)
     let cnt = st.live.windows.filtered.len()
-    if st.live.windows.pending_step != 0 && cnt > 0 {
-        st.live.windows.selected = windows_step_index(0, cnt, st.live.windows.pending_step)
+    if cnt == 0 {
+        st.live.windows.selected = 0
         st.live.windows.pending_step = 0
-    } else if prev_sel_wid != 0 && cnt > 0 {
+    } else if st.live.windows.pending_step != 0 {
+        st.live.windows.selected = windows_initial_step_index(st.live.windows.items, st.live.windows.filtered, st.live.windows.pending_step)
+        st.live.windows.pending_step = 0
+    } else if prev_sel_wid != 0 {
         // Keep the user's highlighted window selected across background refresh if still present.
         let kept = for i: u64 in 0..cnt {
             let it = st.live.windows.items[st.live.windows.filtered[i]]
@@ -131,7 +151,7 @@ priv fn app_cmd_tab_step(mut st: LauncherState, mut vs: LauncherViewState, host:
     if !already_holding {
         st.live.windows.hold = .AppSwitcher
         st.live.windows.commit_on_ready = false
-        st.live.windows.same_app_pid = if same_app { 1 } else { 0 }
+        st.live.windows.same_app_pid = if same_app { WINDOWS_SAME_APP_PENDING } else { 0 }
         st.live.windows.pending_step = delta
         app_set_query_plain(mut st, "")
         if !st.visible {
@@ -153,13 +173,18 @@ priv fn app_cmd_tab_step(mut st: LauncherState, mut vs: LauncherViewState, host:
         st.selected = 0
         st.scroll_y = 0.0
         windows_refresh(mut st.live.windows, host, st.run_mode(), "", now_epoch_s())
-        if same_app && st.live.windows.items.len() > 0 {
-            st.live.windows.same_app_pid = windows_frontmost_pid(st.live.windows.items)
-            st.live.windows.filtered = windows_filter(st.live.windows.items, "", st.live.windows.same_app_pid)
+        // Live runs keep WINDOWS_SAME_APP_PENDING until the fresh scan lands so a warm cache from
+        // the previous app never locks the filter or commits against the wrong app.
+        if same_app && !st.live.windows.refresh_pending && st.live.windows.items.len() > 0 {
+            let front = windows_frontmost_pid(st.live.windows.items)
+            if front != 0 {
+                st.live.windows.same_app_pid = front
+                st.live.windows.filtered = windows_filter(st.live.windows.items, "", front)
+            }
         }
         let cnt = st.live.windows.filtered.len()
         if cnt > 0 {
-            st.live.windows.selected = windows_step_index(0, cnt, delta)
+            st.live.windows.selected = windows_initial_step_index(st.live.windows.items, st.live.windows.filtered, delta)
             st.selected = st.live.windows.selected
             st.scroll_y = windows_list_viewport(cnt).reveal(0.0, st.selected)
         }
@@ -167,14 +192,28 @@ priv fn app_cmd_tab_step(mut st: LauncherState, mut vs: LauncherViewState, host:
         return ()
     }
     // Already open in a Cmd+Tab gesture: toggle same-app filter if switching between Tab and `.
-    if same_app && st.live.windows.same_app_pid == 0 && st.live.windows.items.len() > 0 {
-        st.live.windows.same_app_pid = windows_frontmost_pid(st.live.windows.items)
-        st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, st.live.windows.same_app_pid)
-        st.live.windows.selected = 0
+    st.live.windows.commit_on_ready = false
+    if same_app && st.live.windows.same_app_pid == 0 {
+        if st.live.windows.refresh_pending {
+            st.live.windows.same_app_pid = WINDOWS_SAME_APP_PENDING
+            st.live.windows.filtered = []
+            st.live.windows.selected = 0
+            st.live.windows.pending_step = 0
+            st.live.windows.status = WindowsStatus.Loading
+        } else if st.live.windows.items.len() > 0 {
+            let front = windows_frontmost_pid(st.live.windows.items)
+            st.live.windows.same_app_pid = if front != 0 { front } else { WINDOWS_SAME_APP_PENDING }
+            st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, st.live.windows.same_app_pid)
+            st.live.windows.selected = 0
+        }
     } else if !same_app && st.live.windows.same_app_pid != 0 {
         st.live.windows.same_app_pid = 0
         st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, 0)
         st.live.windows.selected = 0
+        st.live.windows.pending_step = 0
+        if st.live.windows.items.len() > 0 && (st.live.windows.status is WindowsStatus.Loading) {
+            st.live.windows.status = WindowsStatus.Ready
+        }
     }
     app_windows_step(mut st, delta)
 }
@@ -183,7 +222,10 @@ priv fn app_cmd_tab_step(mut st: LauncherState, mut vs: LauncherViewState, host:
 /// next summon opens on root, not on the switcher the gesture left behind.
 priv fn app_cmd_tab_commit(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     if !(st.mode is ViewMode.Windows) || st.live.windows.hold is .None { return () }
-    if st.live.windows.filtered.len() == 0 && (st.live.windows.status is WindowsStatus.Loading) {
+    // Wait for an in-flight scan even when a warm cached snapshot populated frame 0, so a quick
+    // second tap commits against the fresh window order instead of the previous switch's list.
+    if st.live.windows.refresh_pending
+        || (st.live.windows.filtered.len() == 0 && (st.live.windows.status is WindowsStatus.Loading)) {
         st.live.windows.commit_on_ready = true
         return ()
     }
@@ -291,7 +333,7 @@ priv fn app_exec_window_action(mut st: LauncherState, host: HostHandle, act: Row
     }
 }
 
-priv fn app_windows_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+priv fn app_windows_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, is_repeat: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let win_hold = st.platform.is_windows() && !(st.live.windows.hold is .None)
     let only_alt = mods.alt && !mods.cmd && !mods.ctrl && !mods.shift
     let pin_mod = if st.platform.is_windows() { mods.alt && !mods.cmd && !mods.ctrl } else { mods.cmd }
@@ -302,22 +344,31 @@ priv fn app_windows_handle_key(mut st: LauncherState, mut vs: LauncherViewState,
     } else if mods.only_cmd() && key == 'r' {
         app_exec_window_action(mut st, host, RowActionKind.WinRefresh, now_ns)
     } else if (mods.only_cmd() || (win_hold && only_alt)) && key == 'w' {
-        app_exec_window_action(mut st, host, RowActionKind.WinClose, now_ns)
+        if !is_repeat { app_exec_window_action(mut st, host, RowActionKind.WinClose, now_ns) }
     } else if mods.only_cmd() && key == 'h' && st.platform.is_macos() {
-        app_exec_window_action(mut st, host, RowActionKind.WinHideApp, now_ns)
+        if !is_repeat { app_exec_window_action(mut st, host, RowActionKind.WinHideApp, now_ns) }
     } else if mods.only_cmd() && key == 'm' {
-        app_exec_window_action(mut st, host, RowActionKind.WinMinimize, now_ns)
+        if !is_repeat { app_exec_window_action(mut st, host, RowActionKind.WinMinimize, now_ns) }
     } else if mods.only_cmd() && key == 's' && st.platform.is_macos() && st.live.windows.hold is .None {
         app_exec_window_layout_action(mut st, host, RowActionKind.WinLayoutSave, 0, now_ns)
     } else if mods.only_cmd() && key == 'j' && st.platform.is_macos() && st.live.windows.hold is .None {
         app_exec_window_action(mut st, host, RowActionKind.WinPairCurrent, now_ns)
     } else if mods.only_cmd() && key == 'q' {
-        app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, now_ns)
+        if !is_repeat { app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, now_ns) }
     } else if key == KEY_RETURN {
-        app_exec_window_action(mut st, host, RowActionKind.WinFocus, now_ns)
+        if !is_repeat { app_exec_window_action(mut st, host, RowActionKind.WinFocus, now_ns) }
     } else {
-        app_step_list(mut st, mut vs, windows_list_viewport(st.live.windows.filtered.len()), key, mods, now_ns)
+        // Strip the held switcher modifier on Up/Down so arrows step one row instead of jumping to
+        // Top/Bottom (macOS Cmd) or PageUp/PageDown (Windows Alt).
+        let nav_mods = if st.live.windows.hold is .AppSwitcher && (key == KEY_UP || key == KEY_DOWN) {
+            if st.platform.is_macos() { KeyMods { cmd: false, ..mods } } else { KeyMods { alt: false, ..mods } }
+        } else {
+            mods
+        }
+        let prev = st.selected
+        app_step_list(mut st, mut vs, windows_list_viewport(st.live.windows.filtered.len()), key, nav_mods, now_ns)
         st.live.windows.selected = st.selected
+        if st.selected != prev { st.live.windows.pending_step = 0 }
     }
 }
 

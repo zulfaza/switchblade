@@ -12,6 +12,11 @@ priv const DEV_INSPECT_CARD_H: f32 = LIST_BOTTOM - DEV_INSPECT_TOP - 8.0
 priv const DEV_INSPECT_LINE_H: f32 = 18.0
 priv const DEV_INSPECT_SWATCH_H: f32 = 90.0
 priv const DEV_INSPECT_BODY_COLS: u64 = 46
+priv const DEV_INSPECT_MAX_BODY_LINES: u64 = 160
+
+priv fn di_more_lines_label(hidden: u64) -> str {
+    if hidden == 1 { "… +1 more line" } else { "… +$hidden more lines" }
+}
 
 @budget(max_heap_allocs: 0)
 priv fn dev_inspect_card_rect() -> ui.Rect {
@@ -45,8 +50,14 @@ priv fn dev_inspect_viewport(fields: Vec<DevInspectField>) -> ListViewport {
     ListViewport.standard_ex(DEV_INSPECT_TOP, fields.len(), sections: dev_inspect_sections(fields))
 }
 
+priv fn dev_inspect_selectable_count(fields: Vec<DevInspectField>) -> u64 {
+    let n = fields.len()
+    if n > 0 && fields[n - 1].is_note { n - 1 } else { n }
+}
+
 priv fn hit_test_dev_inspect_row(fields: Vec<DevInspectField>, px: f32, py: f32, scroll_y: f32) -> Option<u64> {
-    hit_test_split_list_row(dev_inspect_viewport(fields), SPLIT_ROW_RIGHT, px, py, scroll_y)
+    let ri = hit_test_split_list_row(dev_inspect_viewport(fields), SPLIT_ROW_RIGHT, px, py, scroll_y) ?? return .None
+    if ri < fields.len() && fields[ri].is_note { .None } else { .Some(ri) }
 }
 
 priv fn app_dev_inspect_now_s(st: LauncherState) -> i64 {
@@ -76,9 +87,12 @@ priv fn dev_inspect_body_max_w() -> f32 {
 
 priv fn dev_inspect_build_body(m: DevInspectModel, cols: u64) -> DevInspectBody {
     if m.kind_badge == "JWT" || m.kind_badge == "JSON" {
-        let code_lines = syntax_highlight_lines(m.copy_all, 160, cols)
-        let line_count = code_lines.len()
-        DevInspectBody { valid: true, cols, is_code: true, code_lines, line_count }
+        let code_lines = syntax_highlight_lines(m.copy_all, DEV_INSPECT_MAX_BODY_LINES, cols)
+        let hidden_lines = if code_lines.len() >= DEV_INSPECT_MAX_BODY_LINES {
+            clip_preview_hidden_lines(m.copy_all, DEV_INSPECT_MAX_BODY_LINES, cols)
+        } else { 0 }
+        let line_count = code_lines.len() + if hidden_lines > 0 { 1 } else { 0 }
+        DevInspectBody { valid: true, cols, is_code: true, code_lines, line_count, hidden_lines }
     } else {
         let text_lines: Vec<str> = []
         for raw_ln in m.body_lines {
@@ -97,9 +111,12 @@ priv fn dev_inspect_build_body(m: DevInspectModel, cols: u64) -> DevInspectBody 
 priv fn dev_inspect_build_body_w(m: DevInspectModel, cols: u64) -> DevInspectBody needs { TextMeasure } {
     let max_w = dev_inspect_body_max_w()
     if m.kind_badge == "JWT" || m.kind_badge == "JSON" {
-        let code_lines = syntax_highlight_lines_w(m.copy_all, 160, cols, max_w, TYPE_CHIP)
-        let line_count = code_lines.len()
-        DevInspectBody { valid: true, measured: true, cols, is_code: true, code_lines, line_count }
+        let code_lines = syntax_highlight_lines_w(m.copy_all, DEV_INSPECT_MAX_BODY_LINES, cols, max_w, TYPE_CHIP)
+        let hidden_lines = if code_lines.len() >= DEV_INSPECT_MAX_BODY_LINES {
+            clip_preview_hidden_lines_w(m.copy_all, DEV_INSPECT_MAX_BODY_LINES, cols, max_w, TYPE_CHIP, 4)
+        } else { 0 }
+        let line_count = code_lines.len() + if hidden_lines > 0 { 1 } else { 0 }
+        DevInspectBody { valid: true, measured: true, cols, is_code: true, code_lines, line_count, hidden_lines }
     } else {
         let text_lines: Vec<str> = []
         for raw_ln in m.body_lines {
@@ -130,23 +147,46 @@ priv fn dev_inspect_cached_target_tz(di: DevInspectState, query: str, tz_offset_
     }
 }
 
-priv fn dev_inspect_cached_cron_offsets(di: DevInspectState, query: str, now_s: i64, tz_offset_s: i64) -> Vec<i64> {
+priv fn di_cron_runs_clone(runs: Option<Vec<CronRun>>) -> Option<Vec<CronRun>> {
+    match runs {
+        .Some(rs) => .Some(rs.clone())
+        .None => .None
+    }
+}
+
+priv fn di_cron_runs_eq(a: Option<Vec<CronRun>>, b: Option<Vec<CronRun>>) -> bool {
+    match a {
+        .None => b is .None
+        .Some(av) => match b {
+            .None => false
+            .Some(bv) => {
+                if av.len() != bv.len() { return false }
+                for i: u64 in 0..av.len() {
+                    if av[i].utc_s != bv[i].utc_s || av[i].offset_s != bv[i].offset_s { return false }
+                }
+                true
+            }
+        }
+    }
+}
+
+priv fn dev_inspect_cached_cron_runs(di: DevInspectState, query: str, now_s: i64, tz_offset_s: i64) -> Option<Vec<CronRun>> {
     if di.cache_valid && di.cache_query == query && di.cache_tz_offset_s == tz_offset_s
         && dt_floor_div(di.cache_now_s + tz_offset_s, 60) == dt_floor_div(now_s + tz_offset_s, 60) {
-        di.cache_cron_offsets_s.clone()
+        di_cron_runs_clone(di.cache_cron_runs)
     } else {
-        []
+        .None
     }
 }
 
 /// Refresh the cached model and return `(has_model, need_body)`.
-priv fn app_dev_inspect_ensure_model(mut st: LauncherState, eff_now_s: i64, tz: i64, target_tz: Option<i64>, cron_offsets: Vec<i64>) -> (bool, bool) {
+priv fn app_dev_inspect_ensure_model(mut st: LauncherState, eff_now_s: i64, tz: i64, target_tz: Option<i64>, cron_runs: Option<Vec<CronRun>>) -> (bool, bool) {
     if dev_inspect_cache_matches(st.overlay.dev_inspect, st.query, eff_now_s, tz)
         && st.overlay.dev_inspect.cache_target_tz_offset_s == target_tz
-        && st.overlay.dev_inspect.cache_cron_offsets_s == cron_offsets {
+        && di_cron_runs_eq(st.overlay.dev_inspect.cache_cron_runs, cron_runs) {
         return (st.overlay.dev_inspect.cache_model is .Some, false)
     }
-    let built = dev_inspect_build_tz(st.query, eff_now_s, tz, target_tz, cron_offsets)
+    let built = dev_inspect_build_tz(st.query, eff_now_s, tz, target_tz, cron_runs)
     let has_model = built is .Some
     let need_body = false
     if built is .Some(m) {
@@ -172,7 +212,7 @@ priv fn app_dev_inspect_ensure_model(mut st: LauncherState, eff_now_s: i64, tz: 
     st.overlay.dev_inspect.cache_now_s = eff_now_s
     st.overlay.dev_inspect.cache_tz_offset_s = tz
     st.overlay.dev_inspect.cache_target_tz_offset_s = target_tz
-    st.overlay.dev_inspect.cache_cron_offsets_s = cron_offsets.clone()
+    st.overlay.dev_inspect.cache_cron_runs = di_cron_runs_clone(cron_runs)
     (has_model, need_body)
 }
 
@@ -183,8 +223,8 @@ priv fn app_dev_inspect_ensure(mut st: LauncherState, now_s: i64) -> bool needs 
     let eff_now_s = app_dev_inspect_now_s(st)
     let tz = st.rt.tz_offset_s
     let target_tz = di_timestamp_target_offset_s(st.query, eff_now_s, tz)
-    let cron_offsets = di_cron_run_offsets_s(st.query, eff_now_s, tz)
-    let (has_model, need_body) = app_dev_inspect_ensure_model(mut st, eff_now_s, tz, target_tz, cron_offsets)
+    let cron_runs = di_cron_resolve_runs(st.query, eff_now_s, tz)
+    let (has_model, need_body) = app_dev_inspect_ensure_model(mut st, eff_now_s, tz, target_tz, cron_runs)
     if has_model && (need_body || !st.overlay.dev_inspect.cache_body.measured) {
         if st.overlay.dev_inspect.cache_model is .Some(m) {
             let body = dev_inspect_build_body_w(m, DEV_INSPECT_BODY_COLS)
@@ -201,8 +241,8 @@ priv fn app_dev_inspect_ensure_cached(mut st: LauncherState) -> bool {
     let eff_now_s = app_dev_inspect_now_s(st)
     let tz = st.rt.tz_offset_s
     let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, tz)
-    let cron_offsets = dev_inspect_cached_cron_offsets(st.overlay.dev_inspect, st.query, eff_now_s, tz)
-    let (has_model, need_body) = app_dev_inspect_ensure_model(mut st, eff_now_s, tz, target_tz, cron_offsets)
+    let cron_runs = dev_inspect_cached_cron_runs(st.overlay.dev_inspect, st.query, eff_now_s, tz)
+    let (has_model, need_body) = app_dev_inspect_ensure_model(mut st, eff_now_s, tz, target_tz, cron_runs)
     if has_model && need_body {
         if st.overlay.dev_inspect.cache_model is .Some(m) {
             let body = dev_inspect_build_body(m, DEV_INSPECT_BODY_COLS)
@@ -222,8 +262,8 @@ priv fn app_dev_inspect_model(st: LauncherState) -> Option<DevInspectModel> {
         }
     }
     let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, st.rt.tz_offset_s)
-    let cron_offsets = dev_inspect_cached_cron_offsets(st.overlay.dev_inspect, st.query, now_s, st.rt.tz_offset_s)
-    dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz, cron_offsets)
+    let cron_runs = dev_inspect_cached_cron_runs(st.overlay.dev_inspect, st.query, now_s, st.rt.tz_offset_s)
+    dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz, cron_runs)
 }
 
 priv fn app_hit_dev_inspect_row(st: LauncherState, px: f32, py: f32) -> Option<u64> {
@@ -236,8 +276,8 @@ priv fn app_hit_dev_inspect_row(st: LauncherState, px: f32, py: f32) -> Option<u
         }
     }
     let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, st.rt.tz_offset_s)
-    let cron_offsets = dev_inspect_cached_cron_offsets(st.overlay.dev_inspect, st.query, now_s, st.rt.tz_offset_s)
-    let m = dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz, cron_offsets) ?? return .None
+    let cron_runs = dev_inspect_cached_cron_runs(st.overlay.dev_inspect, st.query, now_s, st.rt.tz_offset_s)
+    let m = dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz, cron_runs) ?? return .None
     hit_test_dev_inspect_row(m.fields, px, py, sy)
 }
 
@@ -259,7 +299,7 @@ priv fn app_dev_inspect_sync(mut st: LauncherState, now_s: i64) needs { TextMeas
         let new_sy = sy
         let new_bsy = bsy
         if st.overlay.dev_inspect.cache_model is .Some(m) {
-            let n = m.fields.len()
+            let n = dev_inspect_selectable_count(m.fields)
             if n == 0 {
                 new_sel = 0
                 new_sy = 0.0
@@ -297,7 +337,7 @@ priv fn app_dev_inspect_copy_selected(mut st: LauncherState, host: HostHandle, n
     let sel = st.overlay.dev_inspect.selected
     let sy = st.overlay.dev_inspect.scroll_y
     let new_sy = sy
-    if st.overlay.dev_inspect.cache_model is .Some(m) && sel < m.fields.len() {
+    if st.overlay.dev_inspect.cache_model is .Some(m) && sel < m.fields.len() && !m.fields[sel].is_note {
         if reveal { new_sy = dev_inspect_viewport(m.fields).reveal(sy, sel) }
         let f = m.fields[sel]
         if host_write_clipboard_as(host, f.copy_value, ClipboardWriteKind.Standard) {
@@ -355,8 +395,12 @@ priv fn app_dev_inspect_key(
     let nav = NavStep.for_key(key, mods)
     if nav is .Some && st.overlay.dev_inspect.cache_model is .Some(m) {
         let lv = dev_inspect_viewport(m.fields)
-        next = step_list_by(sel, lv.count, lv.first_full_row(sy), lv.page_rows(), nav)
-        if lv.count > 0 { new_sy = lv.reveal(sy, next) }
+        let sel_n = dev_inspect_selectable_count(m.fields)
+        next = step_list_by(sel, sel_n, lv.first_full_row(sy), lv.page_rows(), nav)
+        if sel_n > 0 {
+            let reveal_i = if next + 1 == sel_n && sel_n < lv.count { lv.count - 1 } else { next }
+            new_sy = lv.reveal(sy, reveal_i)
+        }
     }
     if next != sel || new_sy != sy {
         st.overlay.dev_inspect.selected = next
@@ -403,7 +447,7 @@ priv fn app_dev_inspect_scroll(mut st: LauncherState, mut vs: LauncherViewState,
             let lv = dev_inspect_viewport(m.fields)
             new_sy = lv.clamp(cur_sy - dy)
             overflows = lv.overflows()
-            if vs.ptr_in { hover_hit = hit_test_split_list_row(lv, SPLIT_ROW_RIGHT, vs.ptr_x, vs.ptr_y, new_sy) }
+            if vs.ptr_in { hover_hit = hit_test_dev_inspect_row(m.fields, vs.ptr_x, vs.ptr_y, new_sy) }
         }
         st.overlay.dev_inspect.scroll_y = new_sy
         if overflows {
@@ -416,16 +460,15 @@ priv fn app_dev_inspect_scroll(mut st: LauncherState, mut vs: LauncherViewState,
 
 priv fn di_truncate_to_w(txt: str, max_w: f32, size: f32, weight: u64) -> str needs { TextMeasure } {
     if txt.len() == 0 || max_w <= 8.0 { return "" }
-    let full_w = view_text_w(txt, size, weight)
-    if full_w <= max_w { return txt.clone() }
-    let ell_w = view_text_w("…", size, weight)
-    let budget_w = max_w - ell_w
+    if view_text_w(txt, size, weight) <= max_w { return txt.clone() }
+    di_truncate_overflow(txt, max_w, size, weight)
+}
+
+priv fn di_truncate_overflow(txt: str, max_w: f32, size: f32, weight: u64) -> str needs { TextMeasure } {
+    if txt.len() == 0 || max_w <= 8.0 { return "" }
+    let budget_w = max_w - view_text_w("…", size, weight)
     if budget_w <= 2.0 { return "…" }
-    let est_bytes = std.num.max(((txt.len().to_f32() * (budget_w / full_w)).floor().to_u64()), 1)
-    let cut = utf8_floor(txt, std.num.min(est_bytes + 4, txt.len()))
-    while cut > 0 && view_text_w(txt[0..cut].clone(), size, weight) > budget_w {
-        cut = ti_prev_char(txt, cut)
-    }
+    let cut = view_fit_prefix_end(txt, txt.len(), budget_w, size, weight)
     if cut == 0 { "…" } else { "${std.text.trim_end(txt[0..cut])}…" }
 }
 
@@ -447,15 +490,20 @@ priv fn di_emit_syntax_row(
 ) needs { TextMeasure } {
     for sp in cl.spans {
         if sp.end > sp.start && !syntax_is_blank_slice(cl.text, sp.start, sp.end) {
-            let prefix_w: f32 = if sp.start == 0 { 0.0 } else { view_text_w(cl.text[0..sp.start].clone(), fsz, 4) }
+            let prefix_w: f32 = if sp.start == 0 { 0.0 } else { view_text_w(cl.text[0..sp.start], fsz, 4) }
             let sx: f32 = x0 + prefix_w
             if sx < text_right - 2.0 {
-                let seg: str = cl.text[sp.start..sp.end].clone()
+                let seg = cl.text[sp.start..sp.end]
                 let seg_w: f32 = view_text_w(seg, fsz, 4)
                 let rem_w: f32 = text_right - sx
-                let shown = if seg_w > rem_w { di_truncate_to_w(seg, rem_w, fsz, 4) } else { seg }
-                if shown.len() > 0 {
-                    view_ink_text(mut vs, ui.Rect { x: sx, y: ly, w: rem_w + 2.0, h: DEV_INSPECT_LINE_H }, clip, shown, fsz, 4, 0, syntax_tok_ink(sp.tok), State.Rest)
+                let r = ui.Rect { x: sx, y: ly, w: rem_w + 2.0, h: DEV_INSPECT_LINE_H }
+                if seg_w > rem_w {
+                    let shown = di_truncate_overflow(seg, rem_w, fsz, 4)
+                    if shown.len() > 0 {
+                        view_ink_text(mut vs, r, clip, shown, fsz, 4, 0, syntax_tok_ink(sp.tok), State.Rest)
+                    }
+                } else {
+                    view_ink_text(mut vs, r, clip, seg, fsz, 4, 0, syntax_tok_ink(sp.tok), State.Rest)
                 }
             }
         }
@@ -499,6 +547,13 @@ priv fn di_emit_detail_pane(
             let ly = body_top + i.to_f32() * DEV_INSPECT_LINE_H - sy
             if ly + DEV_INSPECT_LINE_H > body_clip.y && ly < body_clip.bottom() && body.code_lines[i].text.len() > 0 {
                 di_emit_syntax_row(mut vs, body.code_lines[i], x0, x1, ly, fsz, body_clip)
+            }
+        }
+        if body.hidden_lines > 0 {
+            let ly = body_top + body.code_lines.len().to_f32() * DEV_INSPECT_LINE_H - sy
+            if ly + DEV_INSPECT_LINE_H > body_clip.y && ly < body_clip.bottom() {
+                let more = di_more_lines_label(body.hidden_lines)
+                view_ink_text(mut vs, ui.Rect { x: x0, y: ly + 1.0, w: x1 - x0 + 2.0, h: 16.0 }, body_clip, more, TYPE_MICRO, 1, 0, Ink.Faint, State.Rest)
             }
         }
     } else {
@@ -561,19 +616,24 @@ priv fn render_dev_inspector_with_body(
 
     let lv = dev_inspect_viewport(m.fields)
     let sy = snap_half_pt(lv.clamp(scroll_y))
+    let vis_sel = if selected < m.fields.len() && m.fields[selected].is_note { m.fields.len() } else { selected }
     view_emit_split_frame(
-        mut vs, lv, sy, selected, glass, actions_open, full_clip,
+        mut vs, lv, sy, vis_sel, glass, actions_open, full_clip,
         |mut rvs: LauncherViewState, row_i: u64, ry: f32, is_sel: bool, list_clip: ui.Rect| -> () {
             let f = m.fields[row_i]
-            let lbl_shown = di_truncate_to_w(f.label, 118.0, TYPE_UI, 1)
-            let lbl_w = std.num.max(view_text_w(lbl_shown, TYPE_UI, 1) + 4.0, 74.0)
-            let row_st = if is_sel { State.Selected } else { State.Rest }
-            view_ink_text(mut rvs, ui.Rect { x: SPINE_X, y: ry + 8.5, w: lbl_w, h: 19.0 }, list_clip, lbl_shown, TYPE_UI, 1, 0, if is_sel { Ink.Quiet } else { Ink.Faint }, row_st)
-            let val_x = SPINE_X + lbl_w + 8.0
-            let val_max_w = SPLIT_CONTENT_RIGHT - val_x
-            if val_max_w > 24.0 {
-                let val_shown = di_truncate_to_w(f.value, val_max_w, TYPE_CHIP, 4)
-                view_ink_text(mut rvs, ui.Rect { x: val_x, y: ry + 9.0, w: val_max_w + 2.0, h: 18.0 }, list_clip, val_shown, TYPE_CHIP, 4, 0, if is_sel { Ink.Title } else { Ink.Text }, row_st)
+            if f.is_note {
+                view_ink_text(mut rvs, ui.Rect { x: SPINE_X, y: ry + 10.0, w: SPLIT_CONTENT_RIGHT - SPINE_X, h: 16.0 }, list_clip, f.label, TYPE_MICRO, 1, 0, Ink.Faint, State.Rest)
+            } else {
+                let lbl_shown = di_truncate_to_w(f.label, 118.0, TYPE_UI, 1)
+                let lbl_w = std.num.max(view_text_w(lbl_shown, TYPE_UI, 1) + 4.0, 74.0)
+                let row_st = if is_sel { State.Selected } else { State.Rest }
+                view_ink_text(mut rvs, ui.Rect { x: SPINE_X, y: ry + 8.5, w: lbl_w, h: 19.0 }, list_clip, lbl_shown, TYPE_UI, 1, 0, if is_sel { Ink.Quiet } else { Ink.Faint }, row_st)
+                let val_x = SPINE_X + lbl_w + 8.0
+                let val_max_w = SPLIT_CONTENT_RIGHT - val_x
+                if val_max_w > 24.0 {
+                    let val_shown = di_truncate_to_w(f.value, val_max_w, TYPE_CHIP, 4)
+                    view_ink_text(mut rvs, ui.Rect { x: val_x, y: ry + 9.0, w: val_max_w + 2.0, h: 18.0 }, list_clip, val_shown, TYPE_CHIP, 4, 0, if is_sel { Ink.Title } else { Ink.Text }, row_st)
+                }
             }
         },
     )
@@ -617,8 +677,8 @@ priv fn app_render_dev_inspector_cached(
         }
     }
     let target_tz = dev_inspect_cached_target_tz(st.overlay.dev_inspect, st.query, st.rt.tz_offset_s)
-    let cron_offsets = dev_inspect_cached_cron_offsets(st.overlay.dev_inspect, st.query, now_s, st.rt.tz_offset_s)
-    if dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz, cron_offsets) is .Some(dev_m) {
+    let cron_runs = dev_inspect_cached_cron_runs(st.overlay.dev_inspect, st.query, now_s, st.rt.tz_offset_s)
+    if dev_inspect_build_tz(st.query, now_s, st.rt.tz_offset_s, target_tz, cron_runs) is .Some(dev_m) {
         let sopts = SearchInputOptions { sel_all: options.query_sel_all, hide_caret: st.overlay.actions.open || card_open }
         view_emit_search_input(mut vs, st.query, st.input.query_w, ROOT_SEARCH_PLACEHOLDER, SPINE_X, PANEL_W - SPINE_X * 2.0, sopts, full_clip)
         let body = dev_inspect_build_body_w(dev_m, DEV_INSPECT_BODY_COLS)

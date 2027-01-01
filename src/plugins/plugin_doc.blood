@@ -84,17 +84,23 @@ priv fn doc_label(s: str) -> str {
 }
 
 /// End of the piece of `text` that starts at `from`: just past its break opportunity, or
-/// `DOC_MAX_PIECE_BYTES` into a longer run without one.
+/// `DOC_MAX_PIECE_BYTES` into a longer run without one. When `allow_cjk` is true, CJK scalars
+/// form their own breakable pieces so mixed lines wrap without leaving trailing gaps.
 @budget(max_heap_allocs: 0)
-priv fn doc_piece_end(text: str, from: u64) -> u64 {
+priv fn doc_piece_end(text: str, from: u64, allow_cjk: bool) -> u64 {
     let n = text.len()
     let i = from
-    while i < n && text.byte(i) != ' ' {
-        let b = text.byte(i)
-        i += 1
-        let breaks = b == '/' || b == '-'
-        if breaks && i - from > 1 && i < n && text.byte(i) != b && text.byte(i) != ' ' { return i }
-        if i - from >= DOC_MAX_PIECE_BYTES && std.text.is_char_boundary(text, i) { return i }
+    if allow_cjk && i < n && chat_is_cjk_break(text, i, n) {
+        i = chat_next_scalar(text, i)
+    } else {
+        while i < n && text.byte(i) != ' ' {
+            if allow_cjk && chat_is_cjk_break(text, i, n) { return i }
+            let b = text.byte(i)
+            i += 1
+            let breaks = b == '/' || b == '-'
+            if breaks && i - from > 1 && i < n && text.byte(i) != b && text.byte(i) != ' ' { return i }
+            if i - from >= DOC_MAX_PIECE_BYTES && std.text.is_char_boundary(text, i) { return i }
+        }
     }
     while i < n && text.byte(i) == ' ' { i += 1 }
     i
@@ -105,17 +111,19 @@ priv fn doc_atoms(spans: Vec<DocSpan>) -> Vec<DocAtom> needs { TextMeasure } {
     let open_word = false
     for si: u64 in 0..spans.len() {
         let sp = spans[si]
+        let allow_cjk = !sp.style.chip
         let at: u64 = 0
         while at < sp.text.len() {
-            let end = doc_piece_end(sp.text, at)
+            let starts_cjk = allow_cjk && chat_is_cjk_break(sp.text, at, sp.text.len())
+            let end = doc_piece_end(sp.text, at, allow_cjk)
             let piece: str = sp.text[at..end].clone()
             let vis = std.text.trim_end(piece)
             let pad: f32 = if !sp.style.chip { 0.0 } else { (if at == 0 { DOC_CHIP_PAD } else { 0.0 }) + (if end == sp.text.len() { DOC_CHIP_PAD } else { 0.0 }) }
             let w = view_text_w(piece, sp.style.size, sp.style.weight.to_u64()) + pad
             let vis_w = if vis.len() == piece.len() { w } else { view_text_w(vis, sp.style.size, sp.style.weight.to_u64()) + pad }
-            out.push(DocAtom { text: piece, span: si, w, vis_w, glued: open_word })
+            out.push(DocAtom { text: piece, span: si, w, vis_w, glued: open_word && !starts_cjk })
             let last = sp.text.byte(end - 1)
-            open_word = last != ' ' && last != '/' && last != '-'
+            open_word = !starts_cjk && last != ' ' && last != '/' && last != '-'
             at = end
         }
     }
@@ -353,11 +361,15 @@ priv fn doc_put_markdown(mut cx: DocCx, md: str, title: str) needs { TextMeasure
                 let x0 = cx.x + level.to_f32() * DOC_LIST_LEVEL_W
                 doc_put_list_item(mut cx, x0, marker, std.num.max(view_text_w(marker, TYPE_BODY, WEIGHT_TABULAR.to_u64()) + 6.0, 18.0), text)
             }
-            .Quote { text } => {
+            .Quote { depth, text } => {
+                let d = std.num.clamp(depth, 1, 4)
                 let top = cx.y
-                let x0 = cx.x + DOC_QUOTE_X
+                let x0 = cx.x + d.to_f32() * DOC_QUOTE_X
                 doc_put_spans(mut cx, doc_md_spans(cx, text, DocStyle { size: TYPE_BODY, ink: Ink.Quiet }), x0, DOC_LINE_H, DOC_NO_LIMIT)
-                cx.out.push(.Fill { rect: ui.Rect.new(cx.x, top, 2.0, std.num.max(cx.y - top, DOC_LINE_H * 0.5)), radius: 1.0, tone: GlassTone.ControlLit })
+                let bar_h = std.num.max(cx.y - top, DOC_LINE_H * 0.5)
+                for bi: u64 in 0..d {
+                    cx.out.push(.Fill { rect: ui.Rect.new(cx.x + bi.to_f32() * DOC_QUOTE_X, top, 2.0, bar_h), radius: 1.0, tone: GlassTone.ControlLit })
+                }
             }
             .Para { text } => {
                 let x0 = cx.x

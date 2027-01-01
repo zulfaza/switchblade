@@ -32,10 +32,13 @@
 #define SB_DBUS_OBJ_PATH     "/org/freedesktop/DBus"
 #define SB_DBUS_PROPS_IFACE  "org.freedesktop.DBus.Properties"
 
-#define SB_HK_PORTAL_PROBE_TIMEOUT_MS 250
-#define SB_HK_PORTAL_WAIT_MS          350
-#define SB_HK_PORTAL_DEBOUNCE_NS      25000000uLL
-#define SB_HK_PORTAL_CREATE_TTL_NS    5000000000uLL
+#define SB_HK_PORTAL_PROBE_TIMEOUT_MS    250
+#define SB_HK_PORTAL_WAIT_MS             350
+#define SB_HK_PORTAL_DEBOUNCE_NS         25000000uLL
+#define SB_HK_PORTAL_CREATE_TTL_NS       5000000000uLL
+#define SB_HK_PORTAL_RETRY_BASE_NS       250000000uLL
+#define SB_HK_PORTAL_MAX_RETRIES         5u
+#define SB_HK_PORTAL_REPROBE_COOLDOWN_NS 1000000000uLL
 
 // ABI-frozen libdbus-1.0 structs (verified against <dbus/dbus.h> in tests/hotkeys_linux_test.c).
 typedef struct {
@@ -120,7 +123,11 @@ typedef struct SbHkPortal {
     bool             stop;
     bool             probed;
     bool             available;
+    bool             retrying;
+    bool             reprobe;
+    bool             dead;
     bool             recording;
+    uint64_t         next_probe_ns;
     uint64_t         gen;
     uint64_t         dirty_at_ns;
     uint32_t         n_desired;
@@ -213,42 +220,6 @@ static inline bool sb_hk_dbus_dict_put_str(const SbDBusApi *a, SbDBusMessageIter
     return ok;
 }
 
-static inline bool sb_hk_portal_probe_version(const SbDBusApi *a, SbDBusConn *conn) {
-    SbDBusMsg *req = a->msg_new_method_call(
-        SB_PORTAL_BUS_NAME, SB_PORTAL_OBJ_PATH, SB_DBUS_PROPS_IFACE, "Get");
-    if (!req) return false;
-    const char *iface = SB_PORTAL_GS_IFACE;
-    const char *prop = "version";
-    SbDBusMessageIter it;
-    a->iter_init_append(req, &it);
-    if (!a->iter_append_basic(&it, SB_DBUS_TYPE_STRING, &iface) ||
-        !a->iter_append_basic(&it, SB_DBUS_TYPE_STRING, &prop)) {
-        a->msg_unref(req);
-        return false;
-    }
-    SbDBusError err;
-    a->error_init(&err);
-    SbDBusMsg *rep = a->conn_send_with_reply_and_block(conn, req, SB_HK_PORTAL_PROBE_TIMEOUT_MS, &err);
-    a->msg_unref(req);
-    if (!rep || a->error_is_set(&err)) {
-        if (rep) a->msg_unref(rep);
-        a->error_free(&err);
-        return false;
-    }
-    bool ok = false;
-    SbDBusMessageIter rit, vit;
-    if (a->iter_init(rep, &rit) && a->iter_get_arg_type(&rit) == SB_DBUS_TYPE_VARIANT) {
-        a->iter_recurse(&rit, &vit);
-        if (a->iter_get_arg_type(&vit) == SB_DBUS_TYPE_UINT32) {
-            uint32_t ver = 0u;
-            a->iter_get_basic(&vit, &ver);
-            ok = ver >= 1u;
-        }
-    }
-    a->msg_unref(rep);
-    a->error_free(&err);
-    return ok;
-}
 
 static inline void sb_hk_portal_close_session(const SbDBusApi *a, SbDBusConn *conn,
                                               char *session_path, bool *session_bound) {
@@ -458,38 +429,28 @@ static inline void *sb_hk_portal_thread(void *arg) {
     SbDBusError err;
     a->error_init(&err);
     SbDBusConn *conn = a->bus_get_private(SB_DBUS_BUS_SESSION, &err);
-    if (!conn || a->error_is_set(&err)) {
+    int dbus_fd = -1;
+    if (!conn || a->error_is_set(&err) || !a->conn_get_unix_fd(conn, &dbus_fd) || dbus_fd < 0) {
         if (conn) { a->conn_close(conn); a->conn_unref(conn); }
         a->error_free(&err);
         pthread_mutex_lock(&p->mu);
         p->available = false;
+        p->dead = true;
         p->probed = true;
         pthread_cond_broadcast(&p->probe_cv);
         pthread_mutex_unlock(&p->mu);
         return NULL;
     }
     a->conn_set_exit_on_disconnect(conn, 0u);
-    bool avail = sb_hk_portal_probe_version(a, conn);
-    int dbus_fd = -1;
-    if (avail && (!a->conn_get_unix_fd(conn, &dbus_fd) || dbus_fd < 0)) avail = false;
-    if (avail) sb_hk_portal_add_matches(a, conn);
-
-    pthread_mutex_lock(&p->mu);
-    p->available = avail;
-    p->probed = true;
-    pthread_cond_broadcast(&p->probe_cv);
-    pthread_mutex_unlock(&p->mu);
-
-    if (!avail) {
-        a->conn_close(conn);
-        a->conn_unref(conn);
-        return NULL;
-    }
+    // Subscribe before probing so a slow-starting portal's NameOwnerChanged is never missed.
+    sb_hk_portal_add_matches(a, conn);
+    SbHkPortalProbeState ps = { 0 };
+    (void)sb_hk_portal_run_probe(p, conn, &ps, false, 0u);
 
     char session_path[256] = { 0 };
     SbHkPortalPending pend = { 0 };
     bool session_bound = false;
-    bool portal_owned = true;
+    bool portal_owned = ps.avail;
     uint64_t bound_gen = 0u;
     uint64_t rebind_at_ns = 0u;
     uint32_t seq = 1u;
@@ -497,6 +458,33 @@ static inline void *sb_hk_portal_thread(void *arg) {
     for (;;) {
         SbHkPortalEvents ev = { 0 };
         sb_hk_portal_drain(p, conn, &pend, session_path, sizeof(session_path), &session_bound, &ev);
+        int timeout_ms = -1;
+        if (!ps.avail) {
+            bool stop = false, reprobe = false, has_summon = false;
+            uint64_t snap_gen = 0u;
+            pthread_mutex_lock(&p->mu);
+            stop = p->stop;
+            reprobe = p->reprobe;
+            p->reprobe = false;
+            snap_gen = p->gen;
+            has_summon = sb_hk_portal_has_summon(p->desired, p->n_desired);
+            pthread_mutex_unlock(&p->mu);
+            if (stop) break;
+            uint64_t now = sb_hk_portal_mono_ns();
+            if (reprobe || (ev.owner_changed && ev.has_owner) || (ps.retrying && now >= ps.retry_at_ns)) {
+                if (sb_hk_portal_run_probe(p, conn, &ps, has_summon, snap_gen)) {
+                    portal_owned = true;
+                    bound_gen = 0u;
+                    rebind_at_ns = 0u;
+                    continue;
+                }
+                now = sb_hk_portal_mono_ns();
+            }
+            if (ps.retrying) {
+                timeout_ms = now < ps.retry_at_ns ? (int)((ps.retry_at_ns - now + 999999uLL) / 1000000uLL) : 0;
+            }
+            goto poll_wait;
+        }
         if (ev.bind_failed) sb_hk_portal_close_session(a, conn, session_path, &session_bound);
         if (ev.owner_changed) {
             portal_owned = ev.has_owner;
@@ -537,7 +525,6 @@ static inline void *sb_hk_portal_thread(void *arg) {
             sb_hk_portal_clear_custom_assigned(p, snap_gen);
         }
 
-        int timeout_ms = -1;
         if (snap_gen != bound_gen && !pend.create_req[0]) {
             uint64_t ready_at = dirty_at + SB_HK_PORTAL_DEBOUNCE_NS;
             if (rebind_at_ns > ready_at) ready_at = rebind_at_ns;
@@ -593,6 +580,7 @@ static inline void *sb_hk_portal_thread(void *arg) {
             if (timeout_ms < 0 || rem < timeout_ms) timeout_ms = rem;
         }
 
+poll_wait:;
         struct pollfd fds[2] = {
             { .fd = dbus_fd,   .events = POLLIN },
             { .fd = p->wake_r, .events = POLLIN },
@@ -615,6 +603,13 @@ static inline void *sb_hk_portal_thread(void *arg) {
     sb_hk_portal_close_session(a, conn, session_path, &session_bound);
     a->conn_close(conn);
     a->conn_unref(conn);
+    pthread_mutex_lock(&p->mu);
+    p->dead = true;
+    p->available = false;
+    p->retrying = false;
+    p->probed = true;
+    pthread_cond_broadcast(&p->probe_cv);
+    pthread_mutex_unlock(&p->mu);
     return NULL;
 }
 
@@ -689,6 +684,12 @@ static inline bool sb_hk_portal_ensure(SbHotkeyMgr *mgr, const char *soname,
 
     SbHkPortal *p = mgr->portal;
     pthread_mutex_lock(&p->mu);
+    if (p->started && p->probed && !p->available && !p->retrying && !p->dead &&
+        sb_hk_portal_mono_ns() >= p->next_probe_ns) {
+        p->reprobe = true;
+        p->probed = false;
+        sb_hk_portal_wake(p);
+    }
     if (!p->probed) {
         struct timespec dl;
         clock_gettime(CLOCK_MONOTONIC, &dl);
@@ -699,7 +700,7 @@ static inline bool sb_hk_portal_ensure(SbHotkeyMgr *mgr, const char *soname,
             if (pthread_cond_timedwait(&p->probe_cv, &p->mu, &dl) == ETIMEDOUT) break;
         }
     }
-    bool avail = p->probed && p->available;
+    bool avail = p->probed && (p->available || p->retrying);
     pthread_mutex_unlock(&p->mu);
     return avail;
 }

@@ -12,9 +12,6 @@ priv const CHAT_PARA_GAP: f32 = 8.0
 priv const CHAT_TURN_GAP: f32 = 22.0
 priv const CHAT_CARD_PAD_X: f32 = 14.0
 priv const CHAT_CARD_PAD_Y: f32 = 9.0
-priv const CHAT_CARD_GAP: f32 = 14.0
-priv const CHAT_HEAD_TOP: f32 = 10.0
-priv const CHAT_HEAD_BOT: f32 = 4.0
 priv const CHAT_FENCE_PAD_X: f32 = 14.0
 priv const CHAT_CHIP_PAD: f32 = 4.0
 priv const CHAT_LIST_X: f32 = 4.0
@@ -52,10 +49,31 @@ priv fn chat_ascii_adv(b: u8) -> f32 {
     else { 8.4 }
 }
 
+/// Conservative 13.5 pt Regular advance estimate for Cyrillic (`U+0400..=U+052F`), whose wide
+/// glyphs (such as ж, м, ф, ш, щ, ы, ю) and lack of narrow Latin-like stems outrun the 7.6 pt
+/// 2-byte fallback and otherwise get clipped inside table cells.
+@budget(max_heap_allocs: 0)
+priv fn chat_cyrillic_adv(cp: u32) -> f32 {
+    if cp == 0x0456 || cp == 0x0457 || cp == 0x0458 { 3.8 }
+    else if cp == 0x0406 || cp == 0x0407 { 4.4 }
+    else if cp >= 0x0400 && cp <= 0x042F {
+        if cp == 0x0416 || cp == 0x0428 || cp == 0x0429 || cp == 0x042E { 13.8 }
+        else if cp == 0x041C || cp == 0x0424 || cp == 0x042B { 12.6 }
+        else if cp == 0x0414 || cp == 0x0426 || cp == 0x042A { 11.2 }
+        else if cp == 0x0413 { 8.4 }
+        else { 10.2 }
+    } else if cp == 0x0436 || cp == 0x0444 || cp == 0x0448 || cp == 0x0449 || cp == 0x044E { 12.0 }
+    else if cp == 0x043C || cp == 0x044A || cp == 0x044B { 10.8 }
+    else if cp == 0x0434 || cp == 0x043B || cp == 0x0446 { 8.9 }
+    else if cp == 0x0433 || cp == 0x0437 || cp == 0x0441 || cp == 0x0442 || cp == 0x044C || cp == 0x044D { 7.5 }
+    else { 8.5 }
+}
+
 /// Deterministic advance estimate with zero FFI: 7.42 pt per SF Mono 12 pt cell for weight 4, the
-/// measured SF Pro 13.5 pt ASCII table otherwise (Medium +2.7%, Semibold +4.7%); 2-byte scalars
-/// 7.6 pt, 3-byte scalars 13.4 pt (in monospace: 0 pt for zero-width, 7.42 pt for narrow scalars
-/// such as box-drawing and arrows, 13.4 pt for wide CJK/fullwidth), 4-byte (emoji) 19 pt.
+/// measured SF Pro 13.5 pt ASCII table otherwise (Medium +2.7%, Semibold +4.7%); Cyrillic uses
+/// `chat_cyrillic_adv`, other 2-byte scalars 7.6 pt, 3-byte scalars 13.4 pt (in monospace: 0 pt for
+/// zero-width, 7.42 pt for narrow scalars such as box-drawing and arrows, 13.4 pt for wide
+/// CJK/fullwidth), 4-byte (emoji) 19 pt.
 @budget(max_heap_allocs: 0)
 priv fn chat_approx_width(s: str, weight: u8) -> f32 {
     let w: f32 = 0.0
@@ -67,7 +85,12 @@ priv fn chat_approx_width(s: str, weight: u8) -> f32 {
         } else if b < 0xC0 {
             0.0
         } else if b < 0xE0 {
-            if weight == 4 { CHAT_MONO_ADV } else { 7.6 }
+            if weight == 4 {
+                CHAT_MONO_ADV
+            } else {
+                let cp: u32 = std.text.decode_char_bounded(s, i, n).c
+                if cp >= 0x0400 && cp <= 0x052F { chat_cyrillic_adv(cp) } else { 7.6 }
+            }
         } else if b < 0xF0 {
             if weight == 4 {
                 let dec = std.text.decode_char_bounded(s, i, n)
@@ -108,6 +131,7 @@ priv struct ChatRunStyle {
     ink: Ink
     chip: bool
     marker: bool
+    strike: bool = false
 }
 
 priv fn chat_style(weight: u8, ink: Ink) -> ChatRunStyle { ChatRunStyle { weight, ink, chip: false, marker: false } }
@@ -115,7 +139,7 @@ priv fn chat_style_body() -> ChatRunStyle { chat_style(0, Ink.Text) }
 /// Bold runs and the user's prompt: SF Pro Medium in Title ink (Semibold blooms on dark glass).
 priv fn chat_style_strong() -> ChatRunStyle { chat_style(1, Ink.Title) }
 priv fn chat_style_heading() -> ChatRunStyle { chat_style(2, Ink.Title) }
-/// `*emphasis*` over `base`: SF Pro's true italic, Medium Italic over a medium or heavier run.
+/// `*emphasis*` or `_emphasis_` over `base`: SF Pro's true italic, Medium Italic over a medium or heavier run.
 priv fn chat_style_emphasis(base: ChatRunStyle) -> ChatRunStyle {
     chat_style(if base.weight == 0 { WEIGHT_ITALIC } else { WEIGHT_ITALIC_MEDIUM }, base.ink)
 }
@@ -134,14 +158,20 @@ priv struct ChatLayoutCx {
     y: f32 = 0.0
     right: f32 = 0.0
     l_h: f32 = 0.0
+    l_scale: f32 = 1.0
     no_gap: bool = false
     at_answer_start: bool = false
+    in_para: bool = false
+    in_list: bool = false
+    after_list_blank: bool = false
     turn_idx: u32 = 0
     spans: Vec<ChatSpan> = []
     x: f32 = 0.0
     indent: f32 = 0.0
     run_open: bool = false
     run_text: str = ""
+    run_url: str = ""
+    cur_url: str = ""
     run_x: f32 = 0.0
     run_w: f32 = 0.0
     run_style: ChatRunStyle = ChatRunStyle { weight: 0, ink: Ink.Text, chip: false, marker: false }
@@ -150,6 +180,10 @@ priv struct ChatLayoutCx {
     l_fence_idx: u32 = 0
     l_fence_header: bool = false
     l_fence_lang: str = ""
+    l_heading: u8 = 0
+    l_quote_depth: u8 = 0
+    l_task_state: u8 = 0
+    l_task_x: f32 = 0.0
     pending_gap: bool = false
     fence_open: Option<MdFence> = .None
     fence_lang: str = ""
@@ -158,6 +192,11 @@ priv struct ChatLayoutCx {
     fence_parts: Vec<str> = []
     fence_top: f32 = 0.0
     fence_count: u32 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cx_width(cx: ChatLayoutCx, s: str, style: ChatRunStyle) -> f32 {
+    if style.weight == 4 { chat_approx_width(s, 4) } else { chat_approx_width(s, style.weight) * cx.l_scale }
 }
 
 priv fn cx_close_run(mut cx: ChatLayoutCx) {
@@ -170,11 +209,14 @@ priv fn cx_close_run(mut cx: ChatLayoutCx) {
             ink: cx.run_style.ink,
             is_code_chip: cx.run_style.chip,
             is_marker: cx.run_style.marker,
+            is_strike: cx.run_style.strike,
+            url: cx.run_url.clone(),
         })
         if cx.run_style.chip { cx.x = cx.x + CHAT_CHIP_PAD }
     }
     cx.run_open = false
     cx.run_text = ""
+    cx.run_url = ""
     cx.run_w = 0.0
 }
 
@@ -182,9 +224,153 @@ priv fn cx_has_content(cx: ChatLayoutCx) -> bool {
     cx.spans.len() > 0 || (cx.run_open && cx.run_text.len() > 0)
 }
 
+/// Strong bidi class for UAX #9 first-strong detection: 2 = RTL (R/AL), 1 = LTR (L), 0 = neutral/weak.
+@budget(max_heap_allocs: 0)
+priv fn chat_bidi_strong(cp: u32) -> u8 {
+    if cp == 0x200F || cp == 0x061C { return 2 }
+    if cp == 0x200E { return 1 }
+    if (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') { return 1 }
+    if (cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0xFB1D && cp <= 0xFB4F) { return 2 }
+    if cp >= 0x0600 && cp <= 0x08FF {
+        if cp <= 0x0605 || cp == 0x060C || cp == 0x061B || cp == 0x061F
+            || (cp >= 0x064B && cp <= 0x065F) || (cp >= 0x0660 && cp <= 0x066C)
+            || (cp >= 0x06F0 && cp <= 0x06F9)
+        {
+            return 0
+        }
+        return 2
+    }
+    if (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFC) { return 2 }
+    if (cp >= 0x00C0 && cp <= 0x02AF && cp != 0x00D7 && cp != 0x00F7)
+        || (cp >= 0x0370 && cp <= 0x058F)
+        || (cp >= 0x3040 && cp <= 0x9FFF)
+        || (cp >= 0xAC00 && cp <= 0xD7AF)
+    {
+        return 1
+    }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_spans_is_rtl(spans: Vec<ChatSpan>, start: u64) -> bool {
+    for si: u64 in start..spans.len() {
+        let s = spans[si].text
+        let n = s.len()
+        let i: u64 = 0
+        while i < n {
+            let dec = std.text.decode_char_bounded(s, i, n)
+            let d = chat_bidi_strong(dec.c)
+            if d != 0 { return d == 2 }
+            i = chat_next_scalar(s, i)
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_span_is_pure_ltr(sp: ChatSpan) -> bool {
+    let s = sp.text
+    let n = s.len()
+    let i: u64 = 0
+    let saw_ltr = false
+    while i < n {
+        let dec = std.text.decode_char_bounded(s, i, n)
+        let d = chat_bidi_strong(dec.c)
+        if d == 2 { return false }
+        if d == 1 { saw_ltr = true }
+        i = chat_next_scalar(s, i)
+    }
+    saw_ltr
+}
+
+priv fn chat_reverse_spans(mut spans: Vec<ChatSpan>, lo: u64, hi: u64) {
+    if hi <= lo + 1 { return () }
+    let a = lo
+    let b = hi - 1
+    while a < b {
+        let tmp = spans[a].clone()
+        spans[a] = spans[b].clone()
+        spans[b] = tmp
+        a += 1
+        b -= 1
+    }
+}
+
+/// If the non-marker spans of a line start with a strong RTL character, reorder them into visual
+/// left-to-right order (preserving contiguous pure-LTR runs) and recompute `x_pt`. Each span stays
+/// `<= CHAT_MAX_SPAN_BYTES` and is shaped internally by the platform text renderer.
+priv fn chat_reorder_rtl_spans(mut spans: Vec<ChatSpan>, chip_pad: f32) -> bool {
+    let start: u64 = 0
+    while start < spans.len() && spans[start].is_marker { start += 1 }
+    if !chat_spans_is_rtl(spans, start) { return false }
+    if spans.len() <= start + 1 { return true }
+    let last = spans.len() - 1
+    if !spans[last].is_code_chip {
+        let trimmed = std.text.trim_end(spans[last].text).clone()
+        if trimmed.len() < spans[last].text.len() {
+            if trimmed.len() == 0 {
+                let _ = (try spans.pop()).ok()
+            } else {
+                let wt = spans[last].weight
+                spans[last].text = trimmed.clone()
+                spans[last].w_pt = chat_approx_width(trimmed, wt)
+            }
+        }
+    }
+    let ns = spans.len()
+    if ns <= start + 1 { return true }
+    let base_x = if spans[start].is_code_chip { std.num.max(spans[start].x_pt - chip_pad, 0.0) } else { spans[start].x_pt }
+    chat_reverse_spans(mut spans, start, ns)
+    let i = start
+    while i < ns {
+        if chat_span_is_pure_ltr(spans[i]) {
+            let j = i + 1
+            while j < ns && chat_span_is_pure_ltr(spans[j]) { j += 1 }
+            chat_reverse_spans(mut spans, i, j)
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    let x = base_x
+    for si: u64 in start..ns {
+        if spans[si].is_code_chip { x += chip_pad }
+        spans[si].x_pt = x
+        x += spans[si].w_pt
+        if spans[si].is_code_chip { x += chip_pad }
+    }
+    true
+}
+
+/// Split ASCII edge spaces off a span on an RTL line into visual `(left_spaces, core, right_spaces)`
+/// so platform bidi shaping cannot flip a boundary space to the outer edge of an RTL piece.
+priv fn chat_rtl_edge_spaces(sp: ChatSpan) -> (u64, str, u64) {
+    let s = sp.text
+    let n = s.len()
+    let lo: u64 = 0
+    while lo < n && s.byte(lo) == ' ' { lo += 1 }
+    let hi = n
+    while hi > lo && s.byte(hi - 1) == ' ' { hi -= 1 }
+    let core = s[lo..hi].clone()
+    let trail = n - hi
+    if chat_span_is_pure_ltr(sp) { (lo, core, trail) } else { (trail, core, lo) }
+}
+
+/// Measured width of one ASCII space, immune to backends that drop trailing whitespace on `" "`.
+priv fn chat_space_w(fsz: f32, wt: u8) -> f32 needs { TextMeasure } {
+    let sz = (fsz * 16.0).to_u64()
+    let w = TextMeasure.width_pt("a a", sz, wt.to_u64()) - TextMeasure.width_pt("aa", sz, wt.to_u64())
+    if w > 0.5 { w } else { fsz * 0.27 }
+}
+
 priv fn cx_flush_line(mut cx: ChatLayoutCx) {
     cx_close_run(mut cx)
     let spans = std.mem.replace(mut cx.spans, [])
+    let is_rtl = if !cx.l_in_fence && !cx.l_fence_header {
+        chat_reorder_rtl_spans(mut spans, CHAT_CHIP_PAD)
+    } else {
+        false
+    }
     cx.lines.push(ChatLine {
         y_pt: cx.y,
         h_pt: cx.l_h,
@@ -195,7 +381,14 @@ priv fn cx_flush_line(mut cx: ChatLayoutCx) {
         fence_idx: cx.l_fence_idx,
         is_fence_header: cx.l_fence_header,
         fence_lang: cx.l_fence_lang.clone(),
+        is_rtl,
+        heading_level: cx.l_heading,
+        quote_depth: cx.l_quote_depth,
+        task_state: cx.l_task_state,
+        task_x: cx.l_task_x,
     })
+    cx.l_task_state = 0
+    cx.l_task_x = 0.0
     cx.y = cx.y + cx.l_h
     cx.x = cx.indent
 }
@@ -207,6 +400,11 @@ priv fn cx_flags(mut cx: ChatLayoutCx, user: bool, in_fence: bool, header: bool)
     cx.l_fence_idx = if in_fence { cx.fence_count } else { 0 }
     cx.l_fence_lang = if in_fence { cx.fence_lang.clone() } else { "" }
     cx.l_h = if header { CHAT_FENCE_HDR_H } else if in_fence { CHAT_CODE_LINE_H } else { CHAT_LINE_H }
+    cx.l_scale = 1.0
+    cx.l_heading = 0
+    cx.l_quote_depth = 0
+    cx.l_task_state = 0
+    cx.l_task_x = 0.0
 }
 
 priv fn cx_begin_block(mut cx: ChatLayoutCx, indent: f32) {
@@ -228,7 +426,7 @@ priv fn cx_end_block(mut cx: ChatLayoutCx) {
 
 /// Append a piece (already <= 80 bytes) at the cursor, merging into the open run when it fits.
 priv fn cx_put(mut cx: ChatLayoutCx, piece: str, w: f32, style: ChatRunStyle) {
-    if cx.run_open && cx.run_style == style && cx.run_text.len() + piece.len() <= CHAT_MAX_SPAN_BYTES {
+    if cx.run_open && cx.run_style == style && cx.run_url == cx.cur_url && cx.run_text.len() + piece.len() <= CHAT_MAX_SPAN_BYTES {
         cx.run_text.push(piece)
         cx.run_w = cx.run_w + w
         cx.x = cx.x + w
@@ -237,6 +435,7 @@ priv fn cx_put(mut cx: ChatLayoutCx, piece: str, w: f32, style: ChatRunStyle) {
         if style.chip { cx.x = cx.x + CHAT_CHIP_PAD }
         cx.run_open = true
         cx.run_text = piece.clone()
+        cx.run_url = cx.cur_url.clone()
         cx.run_x = cx.x
         cx.run_w = w
         cx.run_style = style
@@ -248,10 +447,10 @@ priv fn cx_put(mut cx: ChatLayoutCx, piece: str, w: f32, style: ChatRunStyle) {
 priv fn cx_put_str(mut cx: ChatLayoutCx, s: str, style: ChatRunStyle) {
     if s.len() == 0 { return () }
     if s.len() <= CHAT_MAX_SPAN_BYTES {
-        cx_put(mut cx, s, chat_approx_width(s, style.weight), style)
+        cx_put(mut cx, s, cx_width(cx, s, style), style)
     } else {
         for chunk in chat_split_utf8_80(s) {
-            cx_put(mut cx, chunk, chat_approx_width(chunk, style.weight), style)
+            cx_put(mut cx, chunk, cx_width(cx, chunk, style), style)
         }
     }
 }
@@ -265,7 +464,7 @@ priv fn cx_put_hard(mut cx: ChatLayoutCx, word: str, style: ChatRunStyle) {
     while at < word.len() {
         let step: u64 = std.text.scalar_len(word.byte(at))
         let nx: u64 = if step == 0 || at + step > word.len() { at + 1 } else { at + step }
-        let cw: f32 = chat_approx_width(word[at..nx], style.weight)
+        let cw: f32 = cx_width(cx, word[at..nx], style)
         let overflow = cx.x + piece_w + cw > cx.right
         if at > start && (overflow || nx - start > CHAT_MAX_SPAN_BYTES) {
             cx_put(mut cx, word[start..at].clone(), piece_w, style)
@@ -286,13 +485,14 @@ priv fn cx_put_hard(mut cx: ChatLayoutCx, word: str, style: ChatRunStyle) {
 priv fn cx_put_word(mut cx: ChatLayoutCx, word: str, style: ChatRunStyle) {
     let vis: str = std.text.trim_end(word)
     if vis.len() == 0 {
-        if cx.x > cx.indent + 0.5 { cx_put(mut cx, word, chat_approx_width(word, style.weight), style) }
+        if cx.x > cx.indent + 0.5 { cx_put(mut cx, word, cx_width(cx, word, style), style) }
     } else {
-        let w_vis: f32 = chat_approx_width(vis, style.weight)
+        let w_vis: f32 = cx_width(cx, vis, style)
         if w_vis > cx.right - cx.indent {
             cx_put_hard(mut cx, word, style)
         } else {
-            if cx.x + w_vis > cx.right && cx.x > cx.indent + 0.5 { cx_flush_line(mut cx) }
+            let hang = !style.chip && chat_is_all_cjk_no_start(vis)
+            if cx.x + w_vis > cx.right && cx.x > cx.indent + 0.5 && !hang { cx_flush_line(mut cx) }
             cx_put_str(mut cx, word, style)
         }
     }
@@ -315,10 +515,56 @@ priv fn chat_is_cjk_break(text: str, i: u64, n: u64) -> bool {
         || (cp >= 0x20000 && cp <= 0x3FFFF)
 }
 
+/// True when `text[i]` is CJK/fullwidth/halfwidth closing punctuation that must not start a wrapped
+/// line (UAX #14 LB13 / kinsoku).
+@budget(max_heap_allocs: 0)
+priv fn chat_is_cjk_no_start(text: str, i: u64, n: u64) -> bool {
+    if text.byte(i) < 0xE0 { return false }
+    let cp: u32 = std.text.decode_char_bounded(text, i, n).c
+    cp == 0x3001 || cp == 0x3002 || cp == 0x3005 || cp == 0x3009 || cp == 0x300B
+        || cp == 0x300D || cp == 0x300F || cp == 0x3011 || cp == 0x3015 || cp == 0x3017
+        || cp == 0x3019 || cp == 0x301B || cp == 0x301E || cp == 0x301F
+        || cp == 0x309B || cp == 0x309C || cp == 0x30FB || cp == 0x30FC
+        || cp == 0xFF01 || cp == 0xFF09 || cp == 0xFF0C || cp == 0xFF0E
+        || cp == 0xFF1A || cp == 0xFF1B || cp == 0xFF1F || cp == 0xFF3D
+        || cp == 0xFF5D || cp == 0xFF60 || cp == 0xFF61 || cp == 0xFF63
+        || cp == 0xFF64 || cp == 0xFF65
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_is_all_cjk_no_start(text: str) -> bool {
+    let n = text.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n {
+        if !chat_is_cjk_no_start(text, i, n) { return false }
+        i = chat_next_scalar(text, i)
+    }
+    true
+}
+
 @budget(max_heap_allocs: 0)
 priv fn chat_next_scalar(s: str, at: u64) -> u64 {
     let step: u64 = std.text.scalar_len(s.byte(at))
     if step == 0 || at + step > s.len() { at + 1 } else { at + step }
+}
+
+/// Advance past one unbreakable wrap token starting at `start`, keeping CJK closing punctuation
+/// attached to the preceding character (UAX #14 LB13).
+@budget(max_heap_allocs: 0)
+priv fn chat_next_wrap_token(text: str, start: u64, n: u64, chip: bool) -> u64 {
+    let i = start
+    if !chip && chat_is_cjk_break(text, i, n) {
+        i = chat_next_scalar(text, i)
+        while i < n && chat_is_cjk_no_start(text, i, n) {
+            i = chat_next_scalar(text, i)
+        }
+    } else {
+        while i < n && text.byte(i) != ' ' && (chip || !chat_is_cjk_break(text, i, n) || chat_is_cjk_no_start(text, i, n)) {
+            i = chat_next_scalar(text, i)
+        }
+    }
+    i
 }
 
 priv fn cx_put_text(mut cx: ChatLayoutCx, text: str, style: ChatRunStyle) {
@@ -326,29 +572,19 @@ priv fn cx_put_text(mut cx: ChatLayoutCx, text: str, style: ChatRunStyle) {
     let i: u64 = 0
     while i < n {
         let start: u64 = i
-        if !style.chip && chat_is_cjk_break(text, i, n) {
-            i = chat_next_scalar(text, i)
-        } else {
-            while i < n && text.byte(i) != ' ' && (style.chip || !chat_is_cjk_break(text, i, n)) {
-                i = chat_next_scalar(text, i)
-            }
-        }
+        i = chat_next_wrap_token(text, i, n, style.chip)
         while i < n && text.byte(i) == ' ' { i = i + 1 }
         cx_put_word(mut cx, text[start..i].clone(), style)
     }
 }
 
-/// Inline Markdown over a base style: code chips, bold and italic. Links stay literal in Chat.
+/// Inline Markdown over a base style: code chips, bold, italic, strikethrough, and safe links.
 priv fn cx_put_inline(mut cx: ChatLayoutCx, line: str, base: ChatRunStyle, strong: ChatRunStyle) {
-    for run in md_inline_runs(line, false) {
-        let style = match run.style {
-            MdStyle.Plain => base
-            MdStyle.Strong => strong
-            MdStyle.Emphasis => chat_style_emphasis(base)
-            MdStyle.StrongEmphasis => chat_style_emphasis(strong)
-            MdStyle.Code => chat_style_code_chip()
-        }
+    for run in md_inline_runs(line, true) {
+        let (style, url) = chat_inline_run_style(run, base, strong)
+        cx.cur_url = url
         cx_put_text(mut cx, run.text, style)
+        cx.cur_url = ""
     }
 }
 
@@ -426,67 +662,6 @@ priv fn cx_fence_close(mut cx: ChatLayoutCx) {
     cx_flags(mut cx, false, false, false)
 }
 
-/// Headings: Semibold Title ink with 10 pt above (none at the top of an answer) and 4 pt below.
-priv fn cx_md_heading(mut cx: ChatLayoutCx, text: str) {
-    if !cx.at_answer_start { cx.y = cx.y + CHAT_HEAD_TOP }
-    cx.pending_gap = false
-    cx_begin_block(mut cx, 0.0)
-    cx_put_inline(mut cx, text, chat_style_heading(), chat_style_heading())
-    cx_end_block(mut cx)
-    cx.y = cx.y + CHAT_HEAD_BOT
-    cx.no_gap = true
-}
-
-priv fn cx_list_x(level: u64) -> f32 { CHAT_LIST_X + level.to_f32() * CHAT_LIST_LEVEL_W }
-
-priv fn cx_md_list_item(mut cx: ChatLayoutCx, list_x: f32, marker: str, body: str, marker_w: f32) {
-    cx_begin_block(mut cx, list_x)
-    cx_put(mut cx, marker, chat_approx_width(marker, 0), chat_style_marker())
-    cx_close_run(mut cx)
-    cx.indent = list_x + marker_w
-    cx.x = cx.indent
-    cx_put_inline(mut cx, body, chat_style_body(), chat_style_strong())
-    cx_end_block(mut cx)
-}
-
-priv fn cx_md_para(mut cx: ChatLayoutCx, indent: f32, body: str, base: ChatRunStyle) {
-    cx_begin_block(mut cx, indent)
-    cx_put_inline(mut cx, body, base, chat_style_strong())
-    cx_end_block(mut cx)
-}
-
-priv fn cx_md_line(mut cx: ChatLayoutCx, src: str) {
-    let line: str = strip_cr(src)
-    if cx.fence_open is .Some(open) {
-        if md_fence_closes(open, line) {
-            cx_fence_close(mut cx)
-        } else {
-            let code = md_strip_fence_indent(line, open.indent)
-            cx.fence_parts.push(code.clone())
-            cx_fence_code_line(mut cx, code)
-        }
-        return ()
-    }
-    let block = md_block(line)
-    match block {
-        .Fence { fence, lang } => cx_fence_open(mut cx, fence, lang)
-        .Blank | .Rule => if (cx.lines.len() > 0 || cx.tables.len() > 0) && !cx.at_answer_start { cx.pending_gap = true }
-        _ => cx_md_block(mut cx, block)
-    }
-}
-
-priv fn cx_md_block(mut cx: ChatLayoutCx, block: MdBlock) {
-    cx_flags(mut cx, false, false, false)
-    match block {
-        .Heading { text, .. } => cx_md_heading(mut cx, text)
-        .Bullet { level, text } => cx_md_list_item(mut cx, cx_list_x(level), "•", text, CHAT_BULLET_W)
-        .Ordered { level, marker, text } => cx_md_list_item(mut cx, cx_list_x(level), marker, text, std.num.max(chat_approx_width(marker, 0) + CHAT_LIST_NUM_GAP, CHAT_LIST_NUM_W))
-        .Quote { text } => cx_md_para(mut cx, CHAT_FENCE_PAD_X, text, chat_style_quiet())
-        .Para { text } => cx_md_para(mut cx, 0.0, text, chat_style_body())
-        .Fence { .. } | .Blank | .Rule => ()
-    }
-}
-
 priv fn cx_layout_turn(mut cx: ChatLayoutCx, turn: ChatTurn, idx: u32) {
     cx.turn_idx = idx
     if idx > 0 { cx.y = cx.y + CHAT_TURN_GAP }
@@ -515,17 +690,29 @@ priv fn cx_layout_turn(mut cx: ChatLayoutCx, turn: ChatTurn, idx: u32) {
     }
     cx.y = cx.y + CHAT_CARD_PAD_Y
     cx.cards.push(ChatUserCard { turn_idx: idx, top_y: card_top, bot_y: cx.y })
+    // Always reserved, so the answer starts where it stays however the turn goes.
+    cx.y = cx.y + CHAT_STATUS_H
     cx.right = CHAT_CONTENT_W
     cx_flags(mut cx, false, false, false)
     if turn.raw_md.len() > 0 {
-        cx.y = cx.y + CHAT_CARD_GAP
         cx.at_answer_start = true
+        cx.in_para = false
+        cx.in_list = false
+        cx.after_list_blank = false
         let raw_lines = std.text.split(turn.raw_md, "\n")
         let li: u64 = 0
         while li < raw_lines.len() {
             if cx.fence_open is .None {
+                let code_next = chat_try_layout_indent_code(mut cx, raw_lines, li)
+                if code_next > li {
+                    li = code_next
+                    continue
+                }
                 let next = chat_try_layout_table(mut cx, raw_lines, li)
                 if next > li {
+                    cx.in_para = false
+                    cx.in_list = false
+                    cx.after_list_blank = false
                     li = next
                     continue
                 }
@@ -549,4 +736,5 @@ priv fn chat_relayout(mut st: ChatState) {
     st.tables = cx.tables
     st.cards = cx.cards
     st.total_h = cx.y
+    chat_sel_clamp(mut st.sel, st.lines)
 }

@@ -30,6 +30,9 @@ priv fn OverrideStore.decode_flag(mut o: OverrideStore, tag: str, raw: str) -> b
             o.meeting_notifications_set = true
             true
         }
+        "MM" => { o.menu_bar_meeting.enabled = v; true }
+        "MBT" => { o.menu_bar_meeting.hide_titles = v; true }
+        "MK" => { o.menu_bar_meeting.links_only = v; true }
         "Q" => {
             o.snippets_auto_expand = v
             o.snippets_auto_expand_set = true
@@ -98,6 +101,14 @@ priv fn OverrideStore.decode_flag(mut o: OverrideStore, tag: str, raw: str) -> b
         }
         "CL" => {
             o.clip_cli_access = v
+            true
+        }
+        "CH" => {
+            o.record_calc_history = v
+            true
+        }
+        "OE" => {
+            o.opencode_enabled = v
             true
         }
         "SP" => {
@@ -190,14 +201,24 @@ pub fn OverrideStore.encode_tsv(o: OverrideStore) -> str {
         tsv_push_escaped(mut buf, hk.key)
         buf.push_str("\t${hk.mods}\t${hk.mac_keycode}\t")
         tsv_push_escaped(mut buf, hk.label)
+        if hk.force_override { buf.push_str("\t1") }
         buf.push_byte('\n')
     }
     if !(o.summon_hotkey is SummonHotkey.Auto) {
         buf.push_str("K\t${summon_hotkey_encode_tsv(o.summon_hotkey)}\n")
+        if o.summon_hotkey_override && !(o.summon_hotkey is SummonHotkey.Copilot | SummonHotkey.DoubleTap { .. }) {
+            buf.push_str("KO\t1\n")
+        }
     }
     ov_put_flag(mut buf, "D", o.show_dock_icon, o.show_dock_icon_set, false)
     ov_put_flag(mut buf, "B", o.show_menu_bar_icon, o.show_menu_bar_icon_set, false)
     ov_put_flag(mut buf, "MN", o.meeting_notifications, o.meeting_notifications_set, false)
+    ov_put_flag(mut buf, "MM", o.menu_bar_meeting.enabled, false, false)
+    let mm_lead = menu_meeting_lead_clamp(o.menu_bar_meeting.lead_min)
+    if mm_lead != MENU_MEETING_LEAD_DEFAULT { buf.push_str("MBL\t$mm_lead\n") }
+    if o.menu_bar_meeting.hide_after != MeetingHideAfter.UntilEnd { buf.push_str("MH\t${o.menu_bar_meeting.hide_after.slug()}\n") }
+    ov_put_flag(mut buf, "MBT", o.menu_bar_meeting.hide_titles, false, false)
+    ov_put_flag(mut buf, "MK", o.menu_bar_meeting.links_only, false, false)
     if o.accent != AccentPreset.Sapphire { buf.push_str("C\t${o.accent.ix()}\n") }
     if o.appearance != AppearanceMode.System { buf.push_str("AP\t${o.appearance.ix()}\n") }
     let icon_slug = normalize_app_icon(o.app_icon)
@@ -205,6 +226,7 @@ pub fn OverrideStore.encode_tsv(o: OverrideStore) -> str {
     if o.app_icon_blood { buf.push_str("Y\t1\n") }
     let scale_slug = normalize_ui_scale(o.ui_scale)
     if scale_slug != "default" { buf.push_str("Z\t$scale_slug\n") }
+    ov_put_flag(mut buf, "OE", o.opencode_enabled, false, true)
     if normalize_opencode_url(o.opencode_url) is .Some(oc_url) {
         if oc_url.len() > 0 && oc_url != OPENCODE_DEFAULT_URL {
             buf.push_str("O\t")
@@ -249,6 +271,7 @@ pub fn OverrideStore.encode_tsv(o: OverrideStore) -> str {
     ov_put_flag(mut buf, "CI", o.clip_image_text, false, true)
     ov_put_flag(mut buf, "CF", o.clip_file_text, false, false)
     ov_put_flag(mut buf, "CE", o.clip_encrypt, false, false)
+    ov_put_flag(mut buf, "CH", o.record_calc_history, false, true)
     if o.default_currency_set { buf.push_str("DC\t${o.default_currency}\n") }
     if o.emoji_skin_tone != EmojiSkinTone.Default { buf.push_str("ET\t${o.emoji_skin_tone.slug()}\n") }
     if o.notes_folder.len() > 0 {
@@ -345,15 +368,17 @@ pub fn OverrideStore.decode_tsv_on(raw: str, platform: Platform, sys_drive: u8) 
             }
             "H" => if cols.len() >= 5 {
                 let k = cmd_saved_slug(ov_field(c1, escaped))
-                let mods = (std.num.parse_u64(cols[2]) ?? 0).to_u32()
+                let mods = (std.num.parse_u64(cols[2]) ?? 0).to_u32() & SUMMON_MOD_MASK
                 let kc = std.num.parse_u64(cols[3]) ?? 999
                 let valid_kc = (kc < 128 && (mods != 0 || hotkey_keycode_allows_bare(kc.to_u32())))
                     || (kc == SUMMON_KEY_DOUBLE_TAP && hotkey_is_single_mod(mods))
+                let force = cols.len() >= 6 && cols[5] == "1" && kc < 128
                 if k.len() > 0 && valid_kc {
-                    OverrideStore.set_hotkey(mut o, k, kc.to_u32(), mods, ov_field(cols[4], escaped))
+                    OverrideStore.set_hotkey_with_override(mut o, k, kc.to_u32(), mods, ov_field(cols[4], escaped), force)
                 }
             }
             "K" => o.summon_hotkey = summon_hotkey_decode_tsv(cols)
+            "KO" => o.summon_hotkey_override = c1 == "1"
             "C" => o.accent = AccentPreset.from_ix(std.num.parse_u64(c1) ?? 0)
             "AP" => o.appearance = AppearanceMode.from_ix(std.num.parse_u64(c1) ?? 0)
             "N" => {
@@ -368,6 +393,8 @@ pub fn OverrideStore.decode_tsv_on(raw: str, platform: Platform, sys_drive: u8) 
                 o.opencode_url = if u == OPENCODE_DEFAULT_URL { "" } else { u }
             }
             "NF" => o.number_format = NumberFormat.from_ix(std.num.parse_u64(c1) ?? 0)
+            "MBL" => o.menu_bar_meeting.lead_min = menu_meeting_lead_clamp(std.num.parse_u64(c1) ?? MENU_MEETING_LEAD_DEFAULT)
+            "MH" => o.menu_bar_meeting.hide_after = MeetingHideAfter.from_slug(std.text.lower(std.text.trim(c1))) ?? MeetingHideAfter.UntilEnd
             "WG" => o.window_gaps_pt = std.num.min(std.num.parse_u64(c1) ?? 0, WIN_GAP_MAX_PT)
             "WA" => o.almost_maximize_pct = win_almost_max_normalize(std.num.parse_u64(c1) ?? WIN_ALMOST_MAX_DEFAULT_PCT)
             "WC" => o.window_cycling = WinHalfCycle.from_slug(std.text.lower(std.text.trim(c1)))
@@ -411,6 +438,9 @@ pub fn OverrideStore.decode_tsv_on(raw: str, platform: Platform, sys_drive: u8) 
             "FB" => OverrideStore.add_fallback_row(mut o, ov_field(c1, escaped))
             _ => ()
         }
+    }
+    if o.summon_hotkey is SummonHotkey.Auto | SummonHotkey.Copilot | SummonHotkey.DoubleTap { .. } {
+        o.summon_hotkey_override = false
     }
     if o.app_icon_blood && !has_edition { o.app_icon = DEFAULT_APP_ICON }
     if !o.ignored_apps_custom {

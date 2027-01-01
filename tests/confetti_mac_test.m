@@ -96,6 +96,14 @@ static __weak FakeDisplayLink *g_last_link = nil;
 }
 @end
 
+@interface CAMetalLayer (TestHooks)
+- (id<CAMetalDrawable>)test_nextDrawable;
+@end
+
+@implementation CAMetalLayer (TestHooks)
+- (id<CAMetalDrawable>)test_nextDrawable { return nil; }
+@end
+
 @interface SwitchbladeConfettiCtrl (TestInspect)
 - (void)finish;
 - (void)onDisplayLink:(CADisplayLink *)link;
@@ -286,6 +294,50 @@ static void test_retrigger_before_deferred_close_and_after_teardown(void) {
     }
 }
 
+// #1881: layering floods extends the shared clock so each flood gets its full lifetime,
+// while each individual flood stays capped at CONFETTI_MAX_TOTAL_S.
+static void test_layered_refire_extends_past_single_flood_cap(void) {
+    @autoreleasepool {
+        // Four 5 s floods fired 3 s apart (t = 0, 3, 6, 9) must stay up until t = 14 s.
+        fire_once(5.0f);
+        FakeDisplayLink *link = g_last_link;
+        assert(link != nil);
+        const double t0 = 100.0;
+        const double ticks[] = { 0.0, 3.0, 6.0, 8.5, 9.0, 10.9, 13.9 };
+        for (size_t i = 0; i < sizeof(ticks) / sizeof(ticks[0]); i++) {
+            link.targetTimestamp = t0 + ticks[i];
+            [g_confetti_live onDisplayLink:(CADisplayLink *)link];
+            assert(!link.invalidated);
+            if (ticks[i] == 3.0 || ticks[i] == 6.0 || ticks[i] == 9.0) {
+                fire_once(5.0f);
+                assert(g_last_link == link);
+            }
+        }
+        link.targetTimestamp = t0 + 14.0;
+        [g_confetti_live onDisplayLink:(CADisplayLink *)link];
+        assert(link.invalidated);
+        drain_main_queue();
+        assert(g_confetti_live == nil);
+
+        // An oversized layered flood is still capped to CONFETTI_MAX_TOTAL_S from when it fired.
+        fire_once(5.0f);
+        link = g_last_link;
+        link.targetTimestamp = t0;
+        [g_confetti_live onDisplayLink:(CADisplayLink *)link];
+        link.targetTimestamp = t0 + 3.0;
+        [g_confetti_live onDisplayLink:(CADisplayLink *)link];
+        fire_once(30.0f);
+        link.targetTimestamp = t0 + 3.0 + (double)CONFETTI_MAX_TOTAL_S - 0.1;
+        [g_confetti_live onDisplayLink:(CADisplayLink *)link];
+        assert(!link.invalidated);
+        link.targetTimestamp = t0 + 3.0 + (double)CONFETTI_MAX_TOTAL_S;
+        [g_confetti_live onDisplayLink:(CADisplayLink *)link];
+        assert(link.invalidated);
+        drain_main_queue();
+        assert(g_confetti_live == nil);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -298,6 +350,7 @@ int main(void) {
         swizzle([SwitchbladeConfettiPanel class], @selector(orderOut:), @selector(test_orderOut:));
         swizzle([SwitchbladeConfettiPanel class], @selector(displayLinkWithTarget:selector:),
                 @selector(test_displayLinkWithTarget:selector:));
+        swizzle([CAMetalLayer class], @selector(nextDrawable), @selector(test_nextDrawable));
 
         FakeScreen *screen = [[FakeScreen alloc] init];
         screen.frame = NSMakeRect(0, 0, 1710, 1112);
@@ -310,6 +363,7 @@ int main(void) {
         test_finish_releases_without_draining_outer_pool();
         test_teardown_shrinks_and_detaches_retained_layer();
         test_retrigger_before_deferred_close_and_after_teardown();
+        test_layered_refire_extends_past_single_flood_cap();
 
         g_test_host_window = NULL;
         assert(g_order_front_count >= 4);

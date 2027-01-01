@@ -548,6 +548,9 @@ typedef struct {
     uint32_t managed_win;
     bool     has_net_ext, has_gtk_ext, has_moveresize;
     uint32_t net_ext[4], gtk_ext[4], moveresize[5];
+    uint32_t state[4], nstate;
+    int      state_reads, unmax_sent;
+    void   (*on_prop)(xcb_atom_t prop);
     uint32_t next_seq;
     uint32_t last_atom_seq;
     xcb_atom_t seq_atom[64];
@@ -620,9 +623,11 @@ xcb_get_property_reply_t *xcb_get_property_reply(xcb_connection_t *c, xcb_get_pr
     (void)c;
     if (e) *e = NULL;
     xcb_atom_t prop = g_fxcb.seq_prop[ck.sequence & 63u];
+    if (g_fxcb.on_prop) g_fxcb.on_prop(prop);
     const uint32_t *vals = NULL;
     uint32_t nvals = 0;
     if (prop == FX_ATOM_CLIENT_LIST && g_fxcb.managed_win != 0u) { vals = &g_fxcb.managed_win; nvals = 1; }
+    else if (prop == FX_ATOM_STATE && g_fxcb.nstate > 0u) { vals = g_fxcb.state; nvals = g_fxcb.nstate; }
     else if (prop == FX_ATOM_EXTENTS && g_fxcb.has_net_ext) { vals = g_fxcb.net_ext; nvals = 4; }
     else if (prop == FX_ATOM_GTK_EXTENTS && g_fxcb.has_gtk_ext) { vals = g_fxcb.gtk_ext; nvals = 4; }
     if (vals) {
@@ -643,6 +648,7 @@ xcb_void_cookie_t xcb_send_event(xcb_connection_t *c, uint8_t prop, xcb_window_t
     (void)c; (void)prop; (void)dest; (void)mask;
     if (event) {
         const xcb_client_message_event_t *ev = (const xcb_client_message_event_t *)event;
+        if (ev->type == FX_ATOM_STATE && ev->data.data32[0] == 0u) g_fxcb.unmax_sent++;
         if (ev->type == FX_ATOM_MOVERESIZE) {
             g_fxcb.has_moveresize = true;
             memcpy(g_fxcb.moveresize, ev->data.data32, sizeof(g_fxcb.moveresize));
@@ -776,6 +782,7 @@ int main(void) {
     test_x11_apply_syncs_before_disconnect();
     test_x11_per_monitor_struts();
     test_x11_frame_extents();
+    test_x11_unmax_extents_wait();
     test_cosmic_active_app();
     printf("wm_linux_test: ok\n");
     return 0;

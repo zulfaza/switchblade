@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include "text_linux_atlas.h"
 #include "icon_linux_internal.h"
 #include "icon_linux_theme.h"
@@ -16,30 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define ICON_MAP_CAP 2048u
-
-typedef struct {
-    uint64_t key;
-    uint64_t src_hash; // FNV-1a of the source string (icon path), for per-path eviction
-    uint16_t u0, v0;
-    uint16_t w, h;
-    bool     used;
-    bool     evicted;  // tombstone: reclaimed on the next write, skipped on lookup
-} IconEntry;
-
-struct Gui2LinuxIcon {
-    FT_Library ft;
-    FT_Face    emoji_face;
-    cairo_font_face_t *emoji_cairo;
-    hb_font_t *emoji_hb;
-    hb_buffer_t *emoji_buf;
-    IconEntry  map[ICON_MAP_CAP];
-    uint8_t   *atlas; // BGRA8 premultiplied, lazy 512x256 growing up to 2048x2048
-    uint32_t   atlas_w, atlas_h;
-    uint32_t   pen_x, pen_y, shelf_h;
-    bool       dirty;
-    bool       reset_pending;
-};
+#include "icon_linux_atlas.h"
 
 static float srgb_to_linear(uint8_t c) {
     float x = (float)c / 255.0f;
@@ -84,7 +62,7 @@ Gui2LinuxIcon *gui2_linux_icon_create(void) {
     Gui2LinuxIcon *ic = (Gui2LinuxIcon *)calloc(1, sizeof(Gui2LinuxIcon));
     if (!ic) return NULL;
     // Atlas is allocated lazily on the first rasterized icon (512x256, doubling up to 2048x2048).
-    ic->pen_x = 1; ic->pen_y = 1; ic->shelf_h = 0; ic->dirty = false;
+    ic->pen_x = 1; ic->pen_y = 1; ic->shelf_h = 0; ic->dirty = false; ic->frame = 1u;
     if (FT_Init_FreeType(&ic->ft) == 0) {
         char epath[512] = { 0 };
         int eidx = 0;
@@ -112,7 +90,7 @@ void gui2_linux_icon_destroy(Gui2LinuxIcon *ic) {
     if (ic->emoji_cairo) cairo_font_face_destroy(ic->emoji_cairo);
     if (ic->emoji_face) FT_Done_Face(ic->emoji_face);
     if (ic->ft) FT_Done_FreeType(ic->ft);
-    free(ic->atlas);
+    sb_bgra_atlas_free(ic->atlas, ic->atlas_w, ic->atlas_h);
     free(ic);
 }
 
@@ -567,150 +545,6 @@ static bool draw_emoji_ft(Gui2LinuxIcon *ic, cairo_t *cr, cairo_surface_t *surf,
     return sb_emoji_draw_glyph(ic->emoji_face, ic->emoji_cairo, cr, surf, (uint32_t)gid, px_w, px_h, 0.90);
 }
 
-static IconEntry *atlas_get_or_raster(
-    Gui2LinuxIcon *ic, uint8_t base_kind, uint8_t weight, uint16_t size_milli, float scale,
-    const uint8_t *str, uint32_t slen, uint32_t px_w, uint32_t px_h
-) {
-    if (px_w < 2u) px_w = 2u;
-    if (px_h < 2u) px_h = 2u;
-    if (base_kind == GUI2_ICON_THUMB) {
-        uint32_t mx = px_w > px_h ? px_w : px_h;
-        if (mx > 512u) {
-            double sc = 512.0 / (double)mx;
-            px_w = (uint32_t)fmax(8.0, round((double)px_w * sc));
-            px_h = (uint32_t)fmax(8.0, round((double)px_h * sc));
-        }
-    } else {
-        if (px_w > 256u) px_w = 256u;
-        if (px_h > 256u) px_h = 256u;
-    }
-
-    uint64_t sh = sb_icon_fnv1a_bytes(str, slen);
-    uint64_t key = sh ^ ((uint64_t)base_kind << 56) ^ ((uint64_t)weight << 48) ^ ((uint64_t)size_milli << 32) ^ ((uint64_t)px_w << 16) ^ (uint64_t)px_h;
-    uint32_t h = (uint32_t)((key * 11400714819323198485uLL) >> 53) & (ICON_MAP_CAP - 1u);
-
-    IconEntry *victim = NULL;
-    uint32_t victim_ix = 0;
-    for (uint32_t probe = 0; probe < 48u; probe++) {
-        uint32_t ix = (h + probe) & (ICON_MAP_CAP - 1u);
-        IconEntry *probe_e = &ic->map[ix];
-        if (probe_e->used && !probe_e->evicted && probe_e->key == key) return probe_e;
-        if (!probe_e->used || probe_e->evicted) {
-            if (!victim) { victim = probe_e; victim_ix = ix; }
-            if (!probe_e->used) break; // empty slot ends the probe: nothing further matches
-            continue;                  // evicted tombstone: keep probing for a live match
-        }
-    }
-    if (!victim) {
-        ic->reset_pending = true;
-        return NULL;
-    }
-
-    uint32_t px = 0u, py = 0u, shelf = 0u;
-    bool grew = false, full = false;
-    if (!sb_bgra_atlas_reserve(&ic->atlas, &ic->atlas_w, &ic->atlas_h, GUI2_LINUX_ICON_ATLAS_DIM,
-                               ic->pen_x, ic->pen_y, ic->shelf_h, px_w, px_h,
-                               &px, &py, &shelf, &grew, &full)) {
-        if (grew) ic->dirty = true;
-        if (full) ic->reset_pending = true;
-        return NULL;
-    }
-    if (grew) ic->dirty = true;
-
-    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)px_w, (int)px_h);
-    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        if (surf) cairo_surface_destroy(surf);
-        return NULL;
-    }
-    cairo_t *cr = cairo_create(surf);
-    if (!cr || cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
-        if (cr) cairo_destroy(cr);
-        cairo_surface_destroy(surf);
-        return NULL;
-    }
-
-    char nbuf[512];
-    uint32_t cp_n = slen < sizeof(nbuf) - 1u ? slen : (uint32_t)(sizeof(nbuf) - 1u);
-    if (str && cp_n > 0) memcpy(nbuf, str, cp_n);
-    nbuf[cp_n] = 0;
-
-    if (base_kind == GUI2_ICON_SF_SYMBOL) {
-        sb_icon_draw_sf_symbol(cr, nbuf, px_w, px_h, weight);
-    } else if (base_kind == GUI2_ICON_EMOJI) {
-        if (!draw_emoji_ft(ic, cr, surf, str, slen, px_w, px_h)) {
-            sb_icon_draw_sf_symbol(cr, "face.smiling", px_w, px_h, 1);
-        }
-    } else if (base_kind == GUI2_ICON_FOLDER) {
-        cairo_set_source_rgba(cr, 0.34, 0.72, 0.98, 1.0);
-        double pad = (double)px_w * 0.08;
-        sb_icon_cairo_rrect(cr, pad, pad + (double)px_h * 0.14, (double)px_w - pad * 2.0, (double)px_h * 0.72, (double)px_w * 0.14);
-        cairo_fill(cr);
-    } else if (base_kind == GUI2_ICON_THUMB) {
-        double r_pt = (size_milli > 0u) ? ((double)size_milli / 16.0) : 8.0;
-        if (!sb_icon_draw_thumb_png_cover(cr, nbuf, px_w, px_h, r_pt * (double)scale)) {
-            cairo_destroy(cr);
-            cairo_surface_destroy(surf);
-            return NULL;
-        }
-    } else {
-        if (!sb_icon_try_draw_svg_or_png(cr, nbuf, px_w, px_h)) {
-            sb_icon_draw_app_tile(cr, nbuf, px_w, px_h);
-        }
-    }
-
-    cairo_surface_flush(surf);
-    const uint8_t *src = (cairo_surface_status(surf) == CAIRO_STATUS_SUCCESS)
-        ? cairo_image_surface_get_data(surf) : NULL;
-    int stride = cairo_image_surface_get_stride(surf);
-    if (!src || stride < (int)(px_w * 4u)) {
-        cairo_destroy(cr);
-        cairo_surface_destroy(surf);
-        return NULL;
-    }
-    for (uint32_t r = 0; r < px_h; r++) {
-        memcpy(
-            ic->atlas + ((size_t)(py + r) * ic->atlas_w + px) * 4u,
-            src + (size_t)r * (size_t)stride,
-            (size_t)px_w * 4u
-        );
-    }
-    cairo_destroy(cr);
-    cairo_surface_destroy(surf);
-
-    IconEntry *e = &ic->map[victim_ix];
-    e->key = key; e->used = true; e->evicted = false; e->src_hash = sh;
-    e->u0 = (uint16_t)px; e->v0 = (uint16_t)py;
-    e->w = (uint16_t)px_w; e->h = (uint16_t)px_h;
-    ic->pen_x = px + px_w + 2u;
-    ic->pen_y = py;
-    ic->shelf_h = px_h > shelf ? px_h : shelf;
-    ic->dirty = true;
-    return e;
-}
-
-// Tombstones every cached raster of one source path (a .desktop file, or a file thumbnail path).
-// The atlas pixels stay put; the entries are reclaimed by the next write, so only this path
-// re-rasterizes and every other visible icon keeps its exact atlas slot.
-void gui2_linux_icon_evict_path(Gui2LinuxIcon *ic, const uint8_t *path, uint32_t len) {
-    if (!ic || !path || len == 0) return;
-    uint64_t sh = sb_icon_fnv1a_bytes(path, len);
-    for (uint32_t i = 0; i < ICON_MAP_CAP; i++) {
-        IconEntry *e = &ic->map[i];
-        if (e->used && !e->evicted && e->src_hash == sh) e->evicted = true;
-    }
-}
-
-void gui2_linux_icon_invalidate_all(Gui2LinuxIcon *ic) {
-    if (!ic) return;
-    memset(ic->map, 0, sizeof(ic->map));
-    if (ic->atlas && ic->atlas_w > 0u && ic->atlas_h > 0u) {
-        memset(ic->atlas, 0, (size_t)ic->atlas_w * ic->atlas_h * 4u);
-    }
-    ic->pen_x = 1u; ic->pen_y = 1u; ic->shelf_h = 0u;
-    ic->dirty = true;
-    ic->reset_pending = false;
-}
-
 uint32_t gui2_linux_icon_shape_runs(
     Gui2LinuxIcon *ic,
     const IconRun *runs, uint32_t run_count,
@@ -722,12 +556,9 @@ uint32_t gui2_linux_icon_shape_runs(
     bool *out_atlas_dirty
 ) {
     if (!ic) return 0;
-    if (!overlay_layer && inst_start == 0 && ic->reset_pending) {
-        gui2_linux_icon_invalidate_all(ic);
-    }
+    icon_frame_begin(ic, runs, run_count, text_bytes, text_len, overlay_layer, scale, out_insts, inst_start);
     uint32_t in_n = inst_start;
     uint32_t cn = io_clip_count ? *io_clip_count : 0;
-    float inv_dim = 1.0f / (float)GUI2_LINUX_ICON_ATLAS_DIM;
 
     for (uint32_t ri = 0; ri < run_count && in_n < inst_cap; ri++) {
         const IconRun *ir = &runs[ri];
@@ -736,6 +567,7 @@ uint32_t gui2_linux_icon_shape_runs(
         uint8_t base_kind = ir->kind & 0x3Fu;
         if (base_kind == GUI2_ICON_CAMERA_FEED) continue;
         if (ir->byte_len > 0 && (uint64_t)ir->byte_off + ir->byte_len > text_len) continue;
+        ic->inst_end = in_n; // instances a mid-frame compaction must remap
         if (base_kind == GUI2_ICON_PREWARM) {
             if (ir->byte_len > 0) {
                 (void)atlas_get_or_raster(ic, GUI2_ICON_FILE_PATH, 0, 0, scale, text_bytes + ir->byte_off, ir->byte_len, 64u, 64u);
@@ -745,8 +577,8 @@ uint32_t gui2_linux_icon_shape_runs(
         // Alpha-0 SF symbols must be skipped; icon_fs treats color.a == 0 as an untinted full-color texture.
         if (base_kind == GUI2_ICON_SF_SYMBOL && ir->rgba[3] == 0u) continue;
 
-        uint32_t px_w = (uint32_t)fmaxf(2.0f, roundf(ir->rect[2] * scale));
-        uint32_t px_h = (uint32_t)fmaxf(2.0f, roundf(ir->rect[3] * scale));
+        uint32_t px_w = icon_run_px(ir->rect[2], scale);
+        uint32_t px_h = icon_run_px(ir->rect[3], scale);
         const uint8_t *str = (ir->byte_len > 0) ? (text_bytes + ir->byte_off) : (const uint8_t *)"";
         IconEntry *e = atlas_get_or_raster(ic, base_kind, ir->weight, ir->size_milli, scale, str, ir->byte_len, px_w, px_h);
         if (!e) continue;
@@ -768,22 +600,13 @@ uint32_t gui2_linux_icon_shape_runs(
         } else {
             g->size = (blood_f16x2){ (_Float16)e->w, (_Float16)e->h };
         }
-        g->uv_pos = (blood_f16x2){ (_Float16)((float)e->u0 * inv_dim), (_Float16)((float)e->v0 * inv_dim) };
-        g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv_dim), (_Float16)((float)e->h * inv_dim) };
+        icon_set_uv(g, e);
         g->clip_ix = clip_ix;
     }
 
+    icon_frame_end(ic, in_n);
     if (io_clip_count) *io_clip_count = cn;
     if (out_atlas_dirty) *out_atlas_dirty = ic->dirty;
     ic->dirty = false;
     return in_n - inst_start;
-}
-
-const uint8_t *gui2_linux_icon_atlas_pixels(const Gui2LinuxIcon *ic) {
-    return ic ? ic->atlas : NULL;
-}
-
-void sb_icon_atlas_size(const Gui2LinuxIcon *ic, uint32_t *out_w, uint32_t *out_h) {
-    if (out_w) *out_w = ic ? ic->atlas_w : 0u;
-    if (out_h) *out_h = ic ? ic->atlas_h : 0u;
 }

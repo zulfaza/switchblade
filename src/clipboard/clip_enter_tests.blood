@@ -1,0 +1,165 @@
+/// Regression tests for pressing Return in Clipboard History when Enter Key is set to Copy (#1599).
+namespace switchblade
+
+priv fn ce_launcher(action: ClipEnterAction) -> LauncherState {
+    let st = test_launcher(ViewMode.Clipboard, false)
+    st.visible = true
+    st.platform = Platform.MacOS
+    st.overrides.clip_enter_action = action
+    st.clipboard.enter_action = action
+    ClipboardHistory.set_recording(mut st.clipboard, true)
+    assert ClipboardHistory.record(mut st.clipboard, "older clip", 10)
+    assert ClipboardHistory.record(mut st.clipboard, "newer clip", 20)
+    app_refresh_clip_keep_at(mut st, .None, 20)
+    st.selected = 1
+    st
+}
+
+test "live Return with Enter Key set to Copy copies, promotes, and hides" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
+        let vs = LauncherViewState.new()
+        let st = ce_launcher(ClipEnterAction.Copy)
+        assert st.is_live() && st.visible
+        assert st.clipboard.items[0].text == "newer clip"
+        assert st.clipboard.items[1].text == "older clip"
+
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+
+        assert !st.visible
+        assert st.overlay.toast == ""
+        assert ClipboardSimControl.read_text() == "older clip"
+        assert st.clipboard.items[0].text == "older clip"
+        assert st.selected == 0
+        let writes = ClipboardSimControl.writes()
+        assert writes.len() == 1 && writes[0].tag == "text" && writes[0].value == "older clip"
+    } }
+}
+
+test "live Return with Enter Key set to Copy stays open with toast when text copy fails" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
+        let vs = LauncherViewState.new()
+        assert host_write_clipboard(host, "before")
+        ClipboardSimControl.set_reject_writes(true)
+
+        let st = ce_launcher(ClipEnterAction.Copy)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 200)
+
+        assert st.visible
+        assert st.overlay.toast == "Couldn’t copy to clipboard"
+        assert ClipboardSimControl.read_text() == "before"
+        assert st.clipboard.items[0].text == "newer clip"
+        assert st.selected == 1
+    } }
+}
+
+test "live Return with Enter Key set to Copy handles image copy failure and success" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Clipboard, false)
+        st.visible = true
+        st.platform = Platform.MacOS
+        st.overrides.clip_enter_action = ClipEnterAction.Copy
+        st.clipboard.enter_action = ClipEnterAction.Copy
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        assert ClipboardHistory.record_image_sized(mut st.clipboard, "clip-sample.png", 16, 16, 128, 10)
+        assert ClipboardHistory.record(mut st.clipboard, "newer clip", 20)
+        app_refresh_clip_keep_at(mut st, .None, 20)
+        st.selected = 1
+
+        // Failed image write keeps the panel open with the existing toast and does not promote.
+        ClipboardSimControl.set_reject_writes(true)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 300)
+        assert st.visible
+        assert st.overlay.toast == "Image file missing"
+        assert st.clipboard.items[0].text == "newer clip"
+
+        // Missing image path also keeps the panel open with the existing toast.
+        ClipboardSimControl.set_reject_writes(false)
+        st.overlay.toast = ""
+        st.clipboard.items[1].image_path = ""
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 350)
+        assert st.visible
+        assert st.overlay.toast == "Image file missing"
+        assert st.clipboard.items[0].text == "newer clip"
+
+        // Once the image copy succeeds, the clip is promoted and the panel hides.
+        st.overlay.toast = ""
+        st.clipboard.items[1].image_path = "clip-sample.png"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 400)
+        assert !st.visible
+        assert st.overlay.toast == ""
+        assert st.clipboard.items[0].kind is ClipKind.Image
+        let writes = ClipboardSimControl.writes()
+        assert writes.len() == 1 && writes[0].tag == "image" && writes[0].value == "clip-sample.png"
+    } }
+}
+
+test "live Cmd+C and CopyResult keep the panel open with toast when Enter Key is Copy" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
+        let vs = LauncherViewState.new()
+        let st = ce_launcher(ClipEnterAction.Copy)
+
+        app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 500)
+        assert st.visible
+        assert st.overlay.toast == "Copied clip"
+        assert ClipboardSimControl.read_text() == "older clip"
+        assert st.clipboard.items[0].text == "older clip"
+
+        st.selected = 1
+        st.overlay.toast = ""
+        app_exec_clip_action(mut st, host, RowActionKind.CopyResult, 600)
+        assert st.visible
+        assert st.overlay.toast == "Copied clip"
+        assert ClipboardSimControl.read_text() == "newer clip"
+        assert st.clipboard.items[0].text == "newer clip"
+    } }
+}
+
+test "demo and headless Return with Enter Key set to Copy stay open with toast" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
+        let vs = LauncherViewState.new()
+
+        let demo_st = ce_launcher(ClipEnterAction.Copy)
+        demo_st.demo = true
+        demo_st.headless = false
+        assert !demo_st.is_live()
+        app_handle_key(mut demo_st, mut vs, host, KEY_RETURN, 0, 700)
+        assert demo_st.visible
+        assert demo_st.overlay.toast == "Copied clip"
+        assert ClipboardSimControl.read_text() == "older clip"
+        assert demo_st.clipboard.items[0].text == "older clip"
+
+        let headless_st = ce_launcher(ClipEnterAction.Copy)
+        headless_st.demo = false
+        headless_st.headless = true
+        assert !headless_st.is_live()
+        app_handle_key(mut headless_st, mut vs, host, KEY_RETURN, 0, 800)
+        assert headless_st.visible
+        assert headless_st.overlay.toast == "Copied clip"
+        assert headless_st.clipboard.items[0].text == "older clip"
+    } }
+}
+
+test "Return with Enter Key set to Paste remains unchanged" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
+        let vs = LauncherViewState.new()
+        let st = ce_launcher(ClipEnterAction.Paste)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 900)
+        assert !st.visible
+        assert st.clipboard.items[0].text == "older clip"
+        let writes = ClipboardSimControl.writes()
+        assert writes.len() == 1 && writes[0].tag == "paste" && writes[0].value == "older clip"
+
+        let demo_st = ce_launcher(ClipEnterAction.Paste)
+        demo_st.demo = true
+        app_handle_key(mut demo_st, mut vs, host, KEY_RETURN, 0, 950)
+        assert demo_st.visible
+        assert demo_st.overlay.toast == "Pasted clip"
+    } }
+}

@@ -6,7 +6,7 @@ namespace switchblade
 pub enum SyntaxTok { Keyword, String, Comment, Number, Type, Key, Punct, Plain }
 
 @derive(Eq, Copy)
-pub enum SyntaxDialect { Generic, Json, Sql, Shell, Hash, Dash }
+pub enum SyntaxDialect { Generic, Json, Sql, Shell, Hash, Dash, Plain }
 
 @derive(Eq, Copy)
 pub struct SyntaxSpan { pub start: u64, pub end: u64, pub tok: SyntaxTok }
@@ -62,7 +62,8 @@ priv fn syn_is_shell_cmd(w: str) -> bool {
 
 priv fn syn_is_c_preproc(w: str) -> bool {
     match w {
-        "include" | "define" | "ifdef" | "ifndef" | "endif" | "pragma" | "if" | "elif" | "else" | "undef" => true
+        "include" | "import" | "define" | "ifdef" | "ifndef" | "endif" | "pragma"
+            | "if" | "elif" | "else" | "undef" | "error" | "warning" | "line" => true
         _ => false
     }
 }
@@ -133,7 +134,8 @@ priv fn syn_is_num_suffix(s: str) -> bool {
 /// Map a Markdown code-fence language tag (`blood`, `objc`, `python`, `sql`, `sh`, `json`, ...)
 /// onto its `SyntaxDialect`.
 priv fn syntax_from_fence_lang(fence_lang: str) -> SyntaxDialect {
-    match std.text.lower(fence_lang) {
+    match std.text.lower(md_fence_lang(fence_lang)) {
+        "" | "text" | "txt" | "plain" | "plaintext" => SyntaxDialect.Plain
         "json" | "jsonc" | "jsonl" => SyntaxDialect.Json
         "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => SyntaxDialect.Sql
         "lua" | "hs" | "haskell" => SyntaxDialect.Dash
@@ -146,7 +148,7 @@ priv fn syntax_from_fence_lang(fence_lang: str) -> SyntaxDialect {
 
 /// Detect whether a code clip is JSON, SQL, Shell, or generic programming code.
 priv fn syntax_detect_dialect(text: str) -> SyntaxDialect {
-    let t: str = std.text.trim(text)
+    let t = std.text.trim_view(text)
     if t.len() == 0 { return SyntaxDialect.Generic }
     let b0: u8 = t.byte(0)
     if (b0 == '{' || b0 == '[') && std.text.contains(t, "\"") && std.text.contains(t, ":")
@@ -156,10 +158,12 @@ priv fn syntax_detect_dialect(text: str) -> SyntaxDialect {
     if std.text.starts_with(t, "#!/") { return SyntaxDialect.Shell }
     let i: u64 = 0
     while i < t.len() && !std.text.is_ascii_space(t.byte(i)) { i = i + 1 }
-    let fw: str = t[0..i]
-    let fwl: str = std.text.lower(fw)
-    if fwl == "select" || fwl == "insert" || fwl == "update" || fwl == "delete"
-        || fwl == "create" || fwl == "alter" || fwl == "drop" || fwl == "explain" { return SyntaxDialect.Sql }
+    let fw = t[0..i]
+    if fw.len() >= 4 && fw.len() <= 7 {
+        let fwl: str = std.text.lower(fw)
+        if fwl == "select" || fwl == "insert" || fwl == "update" || fwl == "delete"
+            || fwl == "create" || fwl == "alter" || fwl == "drop" || fwl == "explain" { return SyntaxDialect.Sql }
+    }
     if syn_is_shell_cmd(fw) { return SyntaxDialect.Shell }
     SyntaxDialect.Generic
 }
@@ -257,6 +261,11 @@ priv fn syn_push_span(mut out: Vec<SyntaxSpan>, start: u64, end: u64, tok: Synta
 priv fn syntax_tokenize_line(line: str, dialect: SyntaxDialect, mut in_block_comment: bool) -> Vec<SyntaxSpan> {
     let out: Vec<SyntaxSpan> = []
     let n: u64 = line.len()
+    if dialect == SyntaxDialect.Plain {
+        in_block_comment = false
+        if n > 0 { out.push(SyntaxSpan { start: 0, end: n, tok: SyntaxTok.Plain }) }
+        return out
+    }
     let i: u64 = 0
     let cmd_pos: bool = dialect == SyntaxDialect.Shell
     let slash_cmt: bool = dialect is SyntaxDialect.Generic
@@ -287,10 +296,11 @@ priv fn syntax_tokenize_line(line: str, dialect: SyntaxDialect, mut in_block_com
             i = n
         } else if b == '#' && dialect != SyntaxDialect.Json {
             let k: u64 = if i + 1 < n && syn_is_ident_start(line.byte(i + 1)) { syn_scan_ident(line, i + 1) } else { i + 1 }
-            if dialect == SyntaxDialect.Generic && k > i + 1 && syn_is_c_preproc(line[(i + 1)..k]) {
+            if dialect == SyntaxDialect.Generic && wb && k > i + 1 && syn_is_c_preproc(line[(i + 1)..k]) {
                 syn_push_span(mut out, i, k, SyntaxTok.Keyword)
                 i = k
-            } else if wb && !(dialect == SyntaxDialect.Generic && i + 1 < n && (line.byte(i + 1) == '[' || line.byte(i + 1) == '!')) {
+            } else if wb && (dialect != SyntaxDialect.Generic
+                || i + 1 == n || line.byte(i + 1) == ' ' || line.byte(i + 1) == '\t' || line.byte(i + 1) == '#') {
                 syn_push_span(mut out, i, n, SyntaxTok.Comment)
                 i = n
             } else {

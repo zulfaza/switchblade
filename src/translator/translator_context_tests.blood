@@ -185,3 +185,71 @@ test "macOS Translate custom hotkey captures selection while hidden before summo
         assert st.visible && st.mode is ViewMode.Translate && st.query == "Recovered"
     } }
 }
+
+test "re-selecting Detect Language preserves the detected source language for Swap (#1752)" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim, Clipboard.None, Windows.None, Apps.None } {
+        let host = HostHandle { raw: 1 }
+        let st = test_launcher(ViewMode.Translate, false)
+        st.home = ""
+        st.visible = true
+        st.query = "Bonjour"
+        st.live.translator.source = "Bonjour"
+        st.live.translator.src_lang = TR_LANG_DETECT
+        st.live.translator.dst_lang = 2
+        st.live.translator.detected = "fr"
+        st.live.translator.status = TrStatus.Ready
+        st.live.translator.result = "Hola"
+        st.live.translator.result_key = tr_request_key(TR_LANG_DETECT, 2, "Bonjour")
+
+        app_exec_translator_action(mut st, host, RowActionKind.TranslateSetSource, TR_LANG_DETECT, 100)
+        assert st.live.translator.detected == "fr"
+        assert tr_source_label(st.live.translator) == "French (Detected)"
+        assert st.live.translator.result == "Hola"
+
+        app_tr_swap(mut st, host, 200)
+        assert tr_lang_name(st.live.translator.src_lang) == "Spanish"
+        assert tr_lang_name(st.live.translator.dst_lang) == "French"
+
+        // Picking a different source language still updates src_lang and clears detected.
+        st.live.translator.detected = "es"
+        app_exec_translator_action(mut st, host, RowActionKind.TranslateSetSource, 1, 300)
+        assert st.live.translator.src_lang == 1
+        assert st.live.translator.detected == ""
+    } }
+}
+
+test "Translate preserves outer quotes when the source text is quoted (#1854)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Translate, true)
+        st.live.translator.pending = TrRequest { text: "\"Stop here\"", src: 1, dst: 2 }
+        app_tr_finish_opencode(mut st, host, "\"Alto aquí\"", 100)
+        assert st.live.translator.result == "\"Alto aquí\""
+
+        st.live.translator.pending = TrRequest { text: "Stop here", src: 1, dst: 2 }
+        app_tr_finish_opencode(mut st, host, "\"Alto aquí\"", 200)
+        assert st.live.translator.result == "Alto aquí"
+    }
+}
+
+test "Allowing Google Translate fallback replaces the stale prompt asking to allow it (#1916)" {
+    for oc_enabled in [false, true] {
+        provide { std.sys.Host, AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Translate, true)
+            st.overrides.opencode_enabled = oc_enabled
+            st.live.translator.opencode_only = true
+            st.live.translator.engine = TrEngine.OpenCode
+            st.query = "Hello"
+            app_tr_google(mut st, host, 100)
+            assert st.live.translator.status == TrStatus.Failed
+            assert st.live.translator.error.contains("allow Google Translate fallback")
+
+            app_exec_translator_action(mut st, host, RowActionKind.TranslateToggleFallback, 0, 200)
+            assert !st.live.translator.opencode_only
+            assert st.live.translator.status == TrStatus.Failed
+            assert !st.live.translator.error.contains("Google Translate fallback")
+            assert st.live.translator.error.contains("Press Return")
+        }
+    }
+}

@@ -220,14 +220,15 @@ priv fn occ_handle_create_session(
     mut s: OcNetState,
     ask: OcAskSpec,
     is_retry_404: bool,
+    retried_ep: bool,
     ok: bool,
     st: u64,
     ev: HttpEvent,
-    disp: str,
+    infl: OcInflight,
     env: OcEnv,
     now_ns: u64,
     mut out: Vec<OcEffect>,
-) {
+) needs { std.sys.Fs } {
     let truncated = (ev.rflags & HTTP_RFLAG_TRUNCATED) != 0
     let parsed: Option<str> = if ok && !truncated { oc_parse_created_session_id(occ_body_str(ev)) } else { .None }
     if parsed is .Some(server_sid) {
@@ -251,9 +252,27 @@ priv fn occ_handle_create_session(
         }
         occ_flush_deferred(mut s, server_sid, env, mut out)
     } else {
+        if (ev.kind is HttpEventKind.Error) && ev.meta != "timeout" && ev.meta != "cancelled"
+            && !retried_ep && occ_ask_current(s, ask)
+        {
+            // Retry once if a concurrent SSE/probe error already moved the endpoint (e.g. to 4096),
+            // or if recovering the endpoint now switches to a new service.json entry or legacy port.
+            let cur_ep = oc_resolve_endpoint_cached(s.auth, env)
+            let moved = "${cur_ep.base_url}${infl.path}" != infl.url || cur_ep.auth_header != infl.auth_header
+            let recovered = !moved && occ_try_recover_endpoint(mut s, env)
+            if moved || recovered {
+                if recovered && (s.sse_wanted || s.sse_dec.streaming) {
+                    if s.sse_op_id != 0 { occ_sse_drop(mut s, mut out) }
+                    occ_sse_open(mut s, env, false, mut out)
+                }
+                if occ_send_create_ep(mut s, ask, is_retry_404, true, env, mut out) != 0 {
+                    return ()
+                }
+            }
+        }
         if occ_end_if_active(mut s, ask.sid, ask.turn) {
             if st == 401 { occ_set_conn(mut s, env, OcConnState.AuthRequired, mut out) }
-            let msg = if ok { "OpenCode returned an invalid session response" } else { occ_err_msg(ev, disp, "Session create failed") }
+            let msg = if ok { "OpenCode returned an invalid session response" } else { occ_err_msg(ev, infl.disp, "Session create failed") }
             occ_err(mut s, mut out, ask.turn, st, msg)
         }
         occ_try_resume_waiting(mut s, env, now_ns, mut out)

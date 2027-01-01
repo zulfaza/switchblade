@@ -15,6 +15,8 @@ pub struct UserHotkey {
     pub mac_keycode: u32
     pub mods: u32
     pub label: str
+    /// Explicit user opt-in on Windows to fall back to the low-level keyboard hook when taken (#1619).
+    pub force_override: bool = false
 }
 
 /// Preferred global summon chord (`overrides.tsv` `K\t<slug>`; `H\t` is already
@@ -113,6 +115,8 @@ pub struct OverrideStore {
     pub hidden_file_paths: Vec<str> = []
     pub hotkeys: Vec<UserHotkey> = []
     pub summon_hotkey: SummonHotkey = SummonHotkey.Auto
+    /// Explicit user opt-in on Windows to override a taken summon hotkey (`KO\t1` row when true).
+    pub summon_hotkey_override: bool = false
     pub show_dock_icon: bool = false
     pub show_dock_icon_set: bool = false
     pub show_menu_bar_icon: bool = false
@@ -120,12 +124,16 @@ pub struct OverrideStore {
     /// Meeting reminders: opt-in on Windows, on by default on macOS; an explicit setting wins.
     pub meeting_notifications: bool = false
     pub meeting_notifications_set: bool = false
+    /// Optional macOS menu bar next-meeting countdown and its timing/privacy knobs.
+    pub menu_bar_meeting: MenuBarMeetingConfig = MenuBarMeetingConfig {}
     pub accent: AccentPreset = AccentPreset.Sapphire
     /// Follow the system's Dark or Light Mode, or hold one (`AP` row; System writes none).
     pub appearance: AppearanceMode = AppearanceMode.System
     pub app_icon: str = DEFAULT_APP_ICON
     pub app_icon_blood: bool = false
     pub ui_scale: str = "default"
+    /// Enable the OpenCode integration (`OE` row only when false).
+    pub opencode_enabled: bool = true
     pub opencode_url: str = ""
     /// Settings › OpenCode › Default AI Command Model (`provider/model[#variant]`); "" uses each command's default.
     pub ai_model: str = ""
@@ -155,7 +163,7 @@ pub struct OverrideStore {
     pub window_cycling: WinHalfCycle = WinHalfCycle.Sizes
     /// Keep the panel out of screen shares and recordings (`NSWindowSharingNone`).
     pub screen_share_private: bool = false
-    /// Check for signed release updates in the background, then download and install them when idle.
+    /// Check for release updates in the background, and download and install signed updates automatically when idle.
     pub auto_updates: bool = true
     pub auto_updates_set: bool = false
     /// Whether Clipboard History records new copies across restarts (`V` row; defaults to true).
@@ -170,6 +178,8 @@ pub struct OverrideStore {
     pub snippets_in_search: bool = true
     /// Index executables on PATH as Script Commands on Linux (`SP` row; defaults to false).
     pub scripts_scan_path: bool = false
+    /// Record copied and pasted calculations and conversions in Calculator History (`CH` row only when false).
+    pub record_calc_history: bool = true
     /// The fiat code money converts to when a query names no target (`DC` row once explicitly chosen).
     pub default_currency: str = DEFAULT_CURRENCY
     pub default_currency_set: bool = false
@@ -310,12 +320,12 @@ pub fn OverrideStore.synthetic_demo() -> OverrideStore {
     o
 }
 
-@budget(max_heap_allocs: 0)
+@inline
 pub fn OverrideStore.is_pinned(o: OverrideStore, key: str) -> bool {
     o.pins.len() > 0 && o.pin_keys.contains_str(key)
 }
 
-@budget(max_heap_allocs: 0)
+@inline
 pub fn OverrideStore.pin_index(o: OverrideStore, key: str) -> Option<u64> {
     if o.pins.len() == 0 { .None } else { o.pin_keys.lookup_str(key) }
 }
@@ -361,14 +371,30 @@ pub fn OverrideStore.place_pin(mut o: OverrideStore, key: str, prev: str) -> boo
     true
 }
 
-@budget(max_heap_allocs: 0)
+/// Built-in commands that can never be hidden so users cannot lock themselves out.
+@inline
+pub fn cmd_key_is_protected_from_hide(key: str) -> bool {
+    key == "cmd:settings" || key == "cmd:unhide_items" || key == "cmd:quit"
+}
+
+/// True for persistent built-in command keys (excludes transient update-install and device entries).
+pub fn cmd_key_is_builtin_manageable(key: str) -> bool {
+    std.text.starts_with(key, "cmd:") && key != "cmd:update_install"
+}
+
+/// True for persistent Switchblade setting and OS pane keys shown in Root search.
+pub fn pane_key_is_manageable(key: str) -> bool {
+    std.text.starts_with(key, "setting:") || std.text.starts_with(key, "pane:")
+}
+
 /// Root leaves `key` out when the user hid it.
+@inline
 pub fn OverrideStore.is_hidden(o: OverrideStore, key: str) -> bool {
-    o.hidden.len() > 0 && o.hidden_keys.contains_str(key)
+    o.hidden.len() > 0 && !cmd_key_is_protected_from_hide(key) && o.hidden_keys.contains_str(key)
 }
 
 pub fn OverrideStore.hide(mut o: OverrideStore, key: str) -> bool {
-    if o.hidden_keys.contains_str(key) {
+    if cmd_key_is_protected_from_hide(key) || o.hidden_keys.contains_str(key) {
         false
     } else {
         o.hidden_keys.insert(key.clone(), true)
@@ -395,16 +421,29 @@ pub fn OverrideStore.clip_ignored(o: OverrideStore, bundle: str, name: str) -> b
     (b.len() > 0 && o.clip_ignore_set.contains(b)) || (n.len() > 0 && o.clip_ignore_set.contains(n))
 }
 
+priv const CLIP_IGNORE_MAX: u64 = 64
+priv const IGNORE_LIST_FULL_NOTE: str = "Ignore list is full (64 max)"
+
 /// Ignore clips from a bundle ID or app name: trimmed, lowercased, unique, and capped at 64 entries.
 pub fn OverrideStore.ignore_clip_source(mut o: OverrideStore, raw: str) -> bool {
     let s = std.text.lower(std.text.trim(raw))
-    if s.len() < 1 || s.len() > 128 || o.clip_ignore.len() >= 64 || o.clip_ignore_set.contains(s) {
+    if s.len() < 1 || s.len() > 128 || o.clip_ignore.len() >= CLIP_IGNORE_MAX || o.clip_ignore_set.contains(s) {
         false
     } else {
         o.clip_ignore_set.insert(s.clone(), true)
         o.clip_ignore.push(s)
         o.ignored_apps_custom = true
         true
+    }
+}
+
+/// User-facing reason `ignore_clip_source` refused `raw` in the Settings editor.
+priv fn clip_source_refusal_note(o: OverrideStore, raw: str) -> str {
+    let s = std.text.lower(std.text.trim(raw))
+    if s.len() >= 1 && s.len() <= 128 && !o.clip_ignore_set.contains(s) && o.clip_ignore.len() >= CLIP_IGNORE_MAX {
+        IGNORE_LIST_FULL_NOTE
+    } else {
+        "Already ignored, or not a valid ID"
     }
 }
 
@@ -424,7 +463,7 @@ pub fn OverrideStore.unignore_clip_source(mut o: OverrideStore, raw: str) -> boo
 /// Add a clipboard ignore pattern: sanitized of `\t`/`\r`/`\n`, trimmed, unique, and capped at 64 entries.
 pub fn OverrideStore.ignore_clip_pattern(mut o: OverrideStore, raw: str) -> bool {
     let s = normalize_clip_pattern(raw)
-    if s.len() < 1 || s.len() > 128 || o.ignored_patterns.len() >= 64 || !clip_pattern_has_body(s) {
+    if s.len() < 1 || s.len() > 128 || o.ignored_patterns.len() >= CLIP_IGNORE_MAX || !clip_pattern_has_body(s) {
         return false
     }
     for existing in o.ignored_patterns {
@@ -432,6 +471,16 @@ pub fn OverrideStore.ignore_clip_pattern(mut o: OverrideStore, raw: str) -> bool
     }
     o.ignored_patterns.push(s)
     true
+}
+
+/// User-facing reason `ignore_clip_pattern` refused `raw` in the Settings editor.
+priv fn clip_pattern_refusal_note(o: OverrideStore, raw: str) -> str {
+    let s = normalize_clip_pattern(raw)
+    if s.len() >= 1 && s.len() <= 128 && clip_pattern_has_body(s) && !o.ignored_patterns.contains(s) && o.ignored_patterns.len() >= CLIP_IGNORE_MAX {
+        IGNORE_LIST_FULL_NOTE
+    } else {
+        "Already ignored, or empty pattern"
+    }
 }
 
 /// Drop one clipboard ignore pattern; false when it was not listed.
@@ -506,14 +555,6 @@ pub fn OverrideStore.alias_match_tier(o: OverrideStore, key: str, q_low: str) ->
     }
 }
 
-pub fn OverrideStore.get_hotkey(o: OverrideStore, key: str) -> Option<UserHotkey> {
-    for hk in o.hotkeys {
-        if hk.key == key { break Option<UserHotkey>.Some(hk.clone()) }
-    } else {
-        Option<UserHotkey>.None
-    }
-}
-
 /// Whether an empty query may offer the unpinned item `key`.
 @budget(max_heap_allocs: 0)
 pub fn OverrideStore.suggests(o: OverrideStore, key: str) -> bool {
@@ -522,85 +563,6 @@ pub fn OverrideStore.suggests(o: OverrideStore, key: str) -> bool {
         .WithoutHotkeys => !o.hotkeys.any(|hk: UserHotkey| -> bool { hk.key == key })
         .Off => false
     }
-}
-
-/// The item bound to a chord that matches (`mac_keycode`, `mods`) on `platform`, if any.
-pub fn OverrideStore.find_hotkey_key(o: OverrideStore, platform: Platform, mac_keycode: u32, mods: u32) -> Option<str> {
-    for hk in o.hotkeys {
-        if hotkey_chords_match(platform, hk.mac_keycode, hk.mods, mac_keycode, mods) {
-            break Option<str>.Some(hk.key.clone())
-        }
-    } else {
-        Option<str>.None
-    }
-}
-
-/// Bind `key` to the chord, replacing its previous chord and taking the chord from any other item.
-pub fn OverrideStore.set_hotkey(mut o: OverrideStore, key: str, mac_keycode: u32, mods: u32, label: str) {
-    o.hotkeys.retain(|hk: UserHotkey| -> bool { hk.key != key && !(hk.mac_keycode == mac_keycode && hk.mods == mods) })
-    if key.len() > 0 {
-        o.hotkeys.push(UserHotkey { key: key.clone(), mac_keycode, mods, label: normalize_hotkey_label(label) })
-    }
-}
-
-/// Store Hyperkey's settings. When a live Hyper chord gains or loses ⇧, the shortcuts and the summon
-/// chord recorded with it change with it; one whose new chord is taken keeps its old chord.
-pub fn OverrideStore.set_hyperkey(mut o: OverrideStore, next: HyperkeyConfig) {
-    let prev = o.hyperkey
-    o.hyperkey = next
-    if !prev.enabled || !next.enabled || prev.shift == next.shift { return () }
-    let summon = if o.summon_hotkey is SummonHotkey.Custom { mac_keycode, mods } { Option<(u32, u32)>.Some((mac_keycode, mods)) } else { Option<(u32, u32)>.None }
-    for i: u64 in 0..o.hotkeys.len() {
-        let hk = o.hotkeys[i].clone()
-        let taken = OverrideStore.find_hotkey_key(o, Platform.MacOS, hk.mac_keycode, next.chord_mods()) is .Some || summon == Option<(u32, u32)>.Some((hk.mac_keycode, next.chord_mods()))
-        if hk.mods == prev.chord_mods() && !taken {
-            o.hotkeys[i] = UserHotkey { mods: next.chord_mods(), label: hyper_label_with_shift(hk.label, next.shift), ..hk }
-        }
-    }
-    if summon is .Some((kc, mods)) && mods == prev.chord_mods() && OverrideStore.find_hotkey_key(o, Platform.MacOS, kc, next.chord_mods()) is .None {
-        o.summon_hotkey = SummonHotkey.Custom { mac_keycode: kc, mods: next.chord_mods() }
-    }
-}
-
-/// Give each of `keys` the chord it has in `prev` again; true when one changed.
-pub fn OverrideStore.restore_hotkeys(mut o: OverrideStore, prev: Vec<UserHotkey>, keys: Vec<str>) -> bool {
-    let restored = false
-    for i: u64 in 0..o.hotkeys.len() {
-        if !keys.contains(o.hotkeys[i].key) { continue }
-        for old in prev {
-            if old.key == o.hotkeys[i].key && old.mods != o.hotkeys[i].mods {
-                o.hotkeys[i] = old.clone()
-                restored = true
-                break
-            }
-        }
-    }
-    restored
-}
-
-/// Right after ⇧ changed: what kept the old Hyper chord because its new one is in use, as item keys
-/// (`summon` for the summon chord).
-pub fn OverrideStore.kept_hyper_hotkeys(o: OverrideStore) -> Vec<str> {
-    let out: Vec<str> = []
-    if !o.hyperkey.enabled { return out }
-    let old = HyperkeyConfig { shift: !o.hyperkey.shift, ..o.hyperkey }.chord_mods()
-    for hk in o.hotkeys { if hk.mods == old { out.push(hk.key.clone()) } }
-    if o.summon_hotkey is SummonHotkey.Custom { mods, .. } && mods == old { out.push("summon") }
-    out
-}
-
-/// A Hyper label with or without its `⇧`: `✦K` and `✦⇧K`.
-priv fn hyper_label_with_shift(label: str, shift: bool) -> str {
-    let key = std.text.strip_prefix(label, "✦") ?? return label.clone()
-    let bare = std.text.strip_prefix(key, "⇧") ?? key
-    if shift { "✦⇧$bare" } else { "✦$bare" }
-}
-
-/// Remove `key`'s shortcut; false when it had none.
-pub fn OverrideStore.clear_hotkey(mut o: OverrideStore, key: str) -> bool {
-    let before = o.hotkeys.len()
-    o.hotkeys.retain(|hk: UserHotkey| -> bool { hk.key != key })
-    o.hotkeys.len() < before
 }
 
 priv fn override_lookup_migration(key: str, pairs: Vec<(str, str)>) -> Option<str> {
@@ -686,7 +648,7 @@ pub fn OverrideStore.migrate_legacy_keys(mut o: OverrideStore, pairs: Vec<(str, 
                 changed = true
                 if !seen_hk_keys.contains(nk) {
                     seen_hk_keys.insert(nk.clone(), true)
-                    next_hks.push(UserHotkey { key: nk, mac_keycode: hk.mac_keycode, mods: hk.mods, label: hk.label.clone() })
+                    next_hks.push(UserHotkey { key: nk, mac_keycode: hk.mac_keycode, mods: hk.mods, label: hk.label.clone(), force_override: hk.force_override })
                 }
             }
             .None => next_hks.push(hk.clone())
@@ -716,73 +678,3 @@ pub fn OverrideStore.migrate_legacy_keys(mut o: OverrideStore, pairs: Vec<(str, 
 
 /// The bit that differs between an ASCII letter and its other case.
 priv const ASCII_CASE_BIT: u32 = 0x20
-
-/// The ASCII key (lowercase letters, Space as 32) on ANSI hardware keycode `mac_keycode`.
-priv fn mac_keycode_to_ascii(mac_keycode: u32) -> Option<u32> {
-    let a: u32 = match mac_keycode {
-        0 => 97,
-        1 => 115,
-        2 => 100,
-        3 => 102,
-        4 => 104,
-        5 => 103,
-        6 => 122,
-        7 => 120,
-        8 => 99,
-        9 => 118,
-        11 => 98,
-        12 => 113,
-        13 => 119,
-        14 => 101,
-        15 => 114,
-        16 => 121,
-        17 => 116,
-        18 => 49,
-        19 => 50,
-        20 => 51,
-        21 => 52,
-        22 => 54,
-        23 => 53,
-        24 => 61,
-        25 => 57,
-        26 => 55,
-        27 => 45,
-        28 => 56,
-        29 => 48,
-        30 => 93,
-        31 => 111,
-        32 => 117,
-        33 => 91,
-        34 => 105,
-        35 => 112,
-        37 => 108,
-        38 => 106,
-        39 => 39,
-        40 => 107,
-        41 => 59,
-        42 => 92,
-        43 => 44,
-        44 => 47,
-        45 => 110,
-        46 => 109,
-        47 => 46,
-        49 => 32,
-        50 => 96,
-        _ => return .None,
-    }
-    .Some(a)
-}
-
-/// How a shortcut reads, in the order Switchblade's action shortcuts use (`⌃⌥⌘⇧`) then the key,
-/// with a full `⌃⌥⌘` Hyper chord collapsing to `✦`: `⌘⇧V`, `⌥Space`, `✦⇧K`. A `KEY_*` special key
-/// (`KEY_RETURN` -> `↵`, `KEY_LEFT` -> `←`) resolves to its own label; otherwise the layout key formats.
-priv fn format_hotkey_label(mods: u32, key_ascii: u32) -> str {
-    if hotkey_resolve_special(key_ascii, 0) is .Some(sp) {
-        format_hotkey_key_label(mods, sp.label)
-    } else if key_ascii == ' ' {
-        format_hotkey_key_label(mods, "Space")
-    } else {
-        let k = if key_ascii >= 'a' && key_ascii <= 'z' { key_ascii - ASCII_CASE_BIT } else { key_ascii }
-        format_hotkey_key_label(mods, std.text.from_scalar(k))
-    }
-}

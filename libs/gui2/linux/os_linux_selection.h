@@ -36,6 +36,8 @@ typedef struct {
     uint8_t  status;
     char     app_id[128];
     char     app_name[128];
+    uint64_t pid;
+    uint64_t window_id;
     size_t   sel_len;
     uint8_t  sel[OS_LIN_SEL_MAX_BYTES + 1u];
 } OsLinSelSnap;
@@ -167,17 +169,26 @@ static void os_lin_sel_read_primary(OsLinSelSnap *snap) {
     snap->sel_len = 0;
     snap->sel[0] = '\0';
 
-    if (os_lin_active_app(snap->app_id, sizeof(snap->app_id),
-                          snap->app_name, sizeof(snap->app_name))) {
-        os_lin_trim_clean(snap->app_id);
-        os_lin_trim_clean(snap->app_name);
-        if (os_lin_is_self_app(snap->app_id) || os_lin_is_self_app(snap->app_name)) {
+    OsLinActiveTarget act = { 0 };
+    if (os_lin_active_target(&act)) {
+        os_lin_trim_clean(act.app_id);
+        os_lin_trim_clean(act.app_name);
+        if (os_lin_target_is_self(&act)) {
             snap->app_id[0] = '\0';
             snap->app_name[0] = '\0';
+            snap->pid = 0u;
+            snap->window_id = 0u;
+        } else {
+            snprintf(snap->app_id, sizeof(snap->app_id), "%s", act.app_id);
+            snprintf(snap->app_name, sizeof(snap->app_name), "%s", act.app_name);
+            snap->pid = act.pid;
+            snap->window_id = act.window_id;
         }
     } else {
         snap->app_id[0] = '\0';
         snap->app_name[0] = '\0';
+        snap->pid = 0u;
+        snap->window_id = 0u;
     }
     if (os_lin_sel_is_password_manager(snap->app_id) ||
         os_lin_sel_is_password_manager(snap->app_name)) {

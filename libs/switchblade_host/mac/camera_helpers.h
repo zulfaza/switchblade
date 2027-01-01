@@ -119,6 +119,36 @@ static inline void camera_detach_session(
     dispatch_async(q ?: dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), stop);
 }
 
+static inline NSArray<id<NSObject>> *camera_observe_session_loss(
+    AVCaptureSession *sess,
+    AVCaptureDevice *dev,
+    void (^on_loss)(void)
+) {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    NSMutableArray<id<NSObject>> *tokens = [NSMutableArray arrayWithCapacity:3];
+    void (^handler)(NSNotification *) = ^(NSNotification *note) {
+        (void)note;
+        if (on_loss) on_loss();
+    };
+    if (dev) {
+        [tokens addObject:[nc addObserverForName:AVCaptureDeviceWasDisconnectedNotification
+                                          object:dev queue:nil usingBlock:handler]];
+    }
+    if (sess) {
+        [tokens addObject:[nc addObserverForName:AVCaptureSessionRuntimeErrorNotification
+                                          object:sess queue:nil usingBlock:handler]];
+        [tokens addObject:[nc addObserverForName:AVCaptureSessionWasInterruptedNotification
+                                          object:sess queue:nil usingBlock:handler]];
+    }
+    return [tokens copy];
+}
+
+static inline void camera_remove_observers(NSArray<id<NSObject>> *tokens) {
+    if (tokens.count == 0) return;
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    for (id<NSObject> tok in tokens) [nc removeObserver:tok];
+}
+
 static inline NSString *camera_display_name(NSArray<AVCaptureDevice *> *devs, NSUInteger idx) {
     NSString *raw = (idx < devs.count && devs[idx].localizedName.length > 0)
         ? devs[idx].localizedName : @"Camera";

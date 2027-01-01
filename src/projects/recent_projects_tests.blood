@@ -121,11 +121,33 @@ test "project_parse_jetbrains_xml expands USER_HOME, unescapes entities, sorts b
     assert paths[2] == "/home/alex/code/older"
 }
 
+priv fn proj_test_file_uri(path: str, is_win: bool) -> str {
+    if is_win {
+        let fwd = path.replace("\\", "/")
+        "file:///${fwd}"
+    } else {
+        "file://${path}"
+    }
+}
+
+priv fn proj_test_win_env(cfg: str, is_win: bool) -> WinEnv {
+    let vars: Map<str, str> = Map.new()
+    if is_win { vars.insert("APPDATA", cfg.clone()) }
+    WinEnv { vars }
+}
+
+priv fn proj_test_norm(path: str, is_win: bool) -> str {
+    if is_win { project_normalize_local_path(path, true) ?? path.clone() } else { path.clone() }
+}
+
 test "projects_refresh_from_env skips uninstalled editors and missing folders, respects XDG, caches, and isolates demo/headless" {
     provide { std.sys.Host } {
+        let is_win = std.os.windows()
+        let plat = if is_win { Platform.Windows } else { Platform.Linux }
         let tmp = std.r#test.TempDir.with_prefix("sb-proj-test-")?
         let home = tmp.path().clone()
         let xdg = "${home}/xdg"
+        let env = proj_test_win_env(xdg, is_win)
         let existing_a = "${home}/code/acme-web"
         let existing_b = "${home}/code/go-svc"
         let existing_c = "${home}/code/cursor-only"
@@ -142,8 +164,12 @@ test "projects_refresh_from_env skips uninstalled editors and missing folders, r
         assert (try std.sys.Fs.make_dir_all(cursor_dir)).is_ok()
         assert (try std.sys.Fs.make_dir_all(jb_dir)).is_ok()
 
-        let code_json = "{\"backupWorkspaces\":{\"folders\":[{\"folderUri\":\"file://${existing_a}\"},{\"folderUri\":\"file://${home}/code/deleted\"},{\"folderUri\":\"file://${regular_file}\"}]}}"
-        let cursor_json = "{\"backupWorkspaces\":{\"folders\":[{\"folderUri\":\"file://${existing_c}\"}]}}"
+        let uri_a = proj_test_file_uri(existing_a, is_win)
+        let uri_del = proj_test_file_uri("${home}/code/deleted", is_win)
+        let uri_file = proj_test_file_uri(regular_file, is_win)
+        let uri_c = proj_test_file_uri(existing_c, is_win)
+        let code_json = "{\"backupWorkspaces\":{\"folders\":[{\"folderUri\":${jstr(uri_a)}},{\"folderUri\":${jstr(uri_del)}},{\"folderUri\":${jstr(uri_file)}}]}}"
+        let cursor_json = "{\"backupWorkspaces\":{\"folders\":[{\"folderUri\":${jstr(uri_c)}}]}}"
         let d = "$"
         let jb_xml = "<application><option name=\"additionalInfo\"><map><entry key=\"${d}USER_HOME${d}/code/go-svc\" /></map></option></application>"
         assert (try std.sys.write_text("${code_dir}/storage.json", code_json)).is_ok()
@@ -158,15 +184,16 @@ test "projects_refresh_from_env skips uninstalled editors and missing folders, r
             ],
         }
         let st_live = test_launcher(ViewMode.Root, false)
-        st_live.platform = Platform.Linux
+        st_live.platform = plat
         st_live.rt.user_home = home.clone()
+        st_live.rt.win_env = env.clone()
         st_live.rt.xdg_config_home = xdg.clone()
         st_live.catalog.cat = cat
         assert app_projects_refresh(mut st_live)
         assert st_live.live.projects.items.len() == 2
         assert st_live.live.projects.items[0].name == "acme-web"
         assert st_live.live.projects.items[0].editor_name == "VS Code"
-        assert st_live.live.projects.items[0].path_display == "~/code/acme-web"
+        assert st_live.live.projects.items[0].path_display == (if is_win { "~\\code\\acme-web" } else { "~/code/acme-web" })
         assert st_live.live.projects.items[1].name == "go-svc"
         assert st_live.live.projects.items[1].editor_name == "GoLand"
 
@@ -178,13 +205,14 @@ test "projects_refresh_from_env skips uninstalled editors and missing folders, r
             apps: [proj_test_app("Visual Studio Code - Insiders", "/usr/share/applications/code-insiders.desktop", "")],
         }
         let ps_ins = RecentProjectsState {}
-        assert !projects_refresh_from_env(mut ps_ins, Platform.Linux, home, st_live.rt.win_env, xdg, insiders_only)
+        assert !projects_refresh_from_env(mut ps_ins, plat, home, env, xdg, insiders_only)
         assert ps_ins.items.len() == 0
 
         // Demo and headless runs never read real editor files.
         let st_demo = test_launcher(ViewMode.Root, true)
-        st_demo.platform = Platform.Linux
+        st_demo.platform = plat
         st_demo.rt.user_home = home.clone()
+        st_demo.rt.win_env = env.clone()
         st_demo.rt.xdg_config_home = xdg.clone()
         st_demo.catalog.cat = CatalogIndex { apps: [proj_test_app("Visual Studio Code", "/usr/share/applications/code.desktop", "")] }
         assert !app_projects_refresh(mut st_demo)
@@ -192,8 +220,9 @@ test "projects_refresh_from_env skips uninstalled editors and missing folders, r
 
         let st_headless = test_launcher(ViewMode.Root, false)
         st_headless.headless = true
-        st_headless.platform = Platform.Linux
+        st_headless.platform = plat
         st_headless.rt.user_home = home.clone()
+        st_headless.rt.win_env = env.clone()
         st_headless.rt.xdg_config_home = xdg.clone()
         st_headless.catalog.cat = CatalogIndex { apps: [proj_test_app("Visual Studio Code", "/usr/share/applications/code.desktop", "")] }
         assert !app_projects_refresh(mut st_headless)
@@ -278,7 +307,12 @@ test "projects_refresh_from_env lists JetBrains Rider recentSolutions.xml files 
         assert (try std.sys.write_text("${cfg}/JetBrains/GoLand2026.3/options/recentProjects.xml", go_xml)).is_ok()
         assert (try std.sys.write_text("${cfg}/JetBrains/Rider2026.3/options/recentSolutions.xml", rider_xml)).is_ok()
 
-        let env = test_launcher(ViewMode.Root, false).rt.win_env
+        let is_win = std.os.windows()
+        let plat = if is_win { Platform.Windows } else { Platform.Linux }
+        let env = proj_test_win_env(cfg, is_win)
+        let want_shop_dir = proj_test_norm(shop_dir, is_win)
+        let want_shop_sln = proj_test_norm(shop_sln, is_win)
+        let want_unity_dir = proj_test_norm(unity_dir, is_win)
         let cat = CatalogIndex {
             apps: [
                 proj_test_app("Rider", "/usr/share/applications/jetbrains-rider.desktop", ""),
@@ -286,21 +320,21 @@ test "projects_refresh_from_env lists JetBrains Rider recentSolutions.xml files 
             ],
         }
         let ps = RecentProjectsState {}
-        assert projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        assert projects_refresh_from_env(mut ps, plat, base, env, cfg, cat)
         let rider_sln_ok = false
         let rider_dir_ok = false
         let goland_count: u64 = 0
         for p in ps.items {
-            if p.editor_name == "Rider" && p.path == shop_sln && p.is_file && p.name == "Shop.sln" {
+            if p.editor_name == "Rider" && p.path == want_shop_sln && p.is_file && p.name == "Shop.sln" {
                 rider_sln_ok = true
-                assert path_parent_dir(p.path) == shop_dir
+                assert path_parent_dir(p.path) == want_shop_dir
             }
-            if p.editor_name == "Rider" && p.path == unity_dir && !p.is_file {
+            if p.editor_name == "Rider" && p.path == want_unity_dir && !p.is_file {
                 rider_dir_ok = true
             }
             if p.editor_name == "GoLand" {
                 goland_count = goland_count + 1
-                assert p.path == shop_dir && !p.is_file
+                assert p.path == want_shop_dir && !p.is_file
             }
         }
         assert rider_sln_ok && rider_dir_ok && goland_count == 1
@@ -325,7 +359,12 @@ test "projects_refresh_from_env restores missing projects once their folder or s
         let file_not_dir = "${base}/drive/file-only"
         let sln = "${base}/drive/Shop/Shop.sln"
         assert (try std.sys.Fs.make_dir_all("${cfg}/Code/User/globalStorage")).is_ok()
-        let code_json = "{\"backupWorkspaces\":{\"folders\":[{\"folderUri\":\"file://${folder}\"},{\"folderUri\":\"file://${still_gone}\"},{\"folderUri\":\"file://${file_not_dir}\"}]}}"
+        let is_win = std.os.windows()
+        let plat = if is_win { Platform.Windows } else { Platform.Linux }
+        let uri_folder = proj_test_file_uri(folder, is_win)
+        let uri_gone = proj_test_file_uri(still_gone, is_win)
+        let uri_file = proj_test_file_uri(file_not_dir, is_win)
+        let code_json = "{\"backupWorkspaces\":{\"folders\":[{\"folderUri\":${jstr(uri_folder)}},{\"folderUri\":${jstr(uri_gone)}},{\"folderUri\":${jstr(uri_file)}}]}}"
         assert (try std.sys.write_text("${cfg}/Code/User/globalStorage/storage.json", code_json)).is_ok()
         assert (try std.sys.Fs.make_dir_all("${cfg}/JetBrains/Rider2026.3/options")).is_ok()
         let rider_xml = "<application><component name=\"RiderRecentProjectsManager\"><option name=\"additionalInfo\"><map><entry key=\"${sln}\" /></map></option></component></application>"
@@ -337,28 +376,28 @@ test "projects_refresh_from_env restores missing projects once their folder or s
                 proj_test_app("Rider", "/usr/share/applications/jetbrains-rider.desktop", ""),
             ],
         }
-        let env = test_launcher(ViewMode.Root, false).rt.win_env
+        let env = proj_test_win_env(cfg, is_win)
         let ps = RecentProjectsState {}
-        let _ = projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        let _ = projects_refresh_from_env(mut ps, plat, base, env, cfg, cat)
         assert ps.items.len() == 0
         assert ps.missing.len() == 4
-        assert !projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        assert !projects_refresh_from_env(mut ps, plat, base, env, cfg, cat)
 
         // A regular file appearing at a VS Code folder path must not trigger a reload or be listed.
         assert (try std.sys.Fs.make_dir_all("${base}/drive")).is_ok()
         assert (try std.sys.write_text(file_not_dir, "x")).is_ok()
-        assert !projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        assert !projects_refresh_from_env(mut ps, plat, base, env, cfg, cat)
         assert ps.items.len() == 0
 
         // Reconnect the drive: folder and Rider solution reappear; still_gone stays omitted.
         assert (try std.sys.Fs.make_dir_all(folder)).is_ok()
         assert (try std.sys.Fs.make_dir_all("${base}/drive/Shop")).is_ok()
         assert (try std.sys.write_text(sln, "")).is_ok()
-        assert projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        assert projects_refresh_from_env(mut ps, plat, base, env, cfg, cat)
         assert ps.items.len() == 2
-        assert ps.items[0].path == folder && !ps.items[0].is_file
-        assert ps.items[1].path == sln && ps.items[1].is_file
-        assert !projects_refresh_from_env(mut ps, Platform.Linux, base, env, cfg, cat)
+        assert ps.items[0].path == proj_test_norm(folder, is_win) && !ps.items[0].is_file
+        assert ps.items[1].path == proj_test_norm(sln, is_win) && ps.items[1].is_file
+        assert !projects_refresh_from_env(mut ps, plat, base, env, cfg, cat)
 
         tmp.close()?
     }

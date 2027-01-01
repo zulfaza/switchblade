@@ -14,11 +14,6 @@ priv fn ctl_config_override_reply(spec: ConfigSpec, ov: OverrideStore, value_jso
     ctl_ok_json("{\"key\":${jstr(spec.key)},\"value\":$value_json,\"previous\":$prev_json,\"changed\":true,\"hotkeys_kept\":${std.json.encode<Vec<str>>(kept)}}")
 }
 
-priv fn ctl_config_reset_all_reply(changed_keys: Vec<str>, changed: bool) -> str {
-    let preserved: Vec<str> = ["pins", "aliases", "hotkeys", "hidden", "launch_at_login", "opencode.password_set", "clipboard.encrypt", "clipboard.ignored_apps", "clipboard.ignored_patterns", "screen_share_private", "gif.klipy_key", "gif.giphy_key"]
-    ctl_ok_json("{\"reset\":\"all\",\"changed\":${jbool(changed)},\"changed_keys\":${std.json.encode<Vec<str>>(changed_keys)},\"preserved\":${std.json.encode<Vec<str>>(preserved)}}")
-}
-
 priv fn ctl_config_readonly_err(key: str) -> str {
     ctl_err_json("$key is read-only; $CFG_PASSWORD_HINT")
 }
@@ -67,13 +62,19 @@ priv fn ctl_config_live_snapshot(st: LauncherState) -> ConfigSnapshot needs { st
     }
 }
 
+priv fn ctl_config_summon_conflict(ov: OverrideStore, platform: Platform, next: SummonHotkey, spotlight_active: bool) -> Option<str> {
+    let target = summon_resolve_target(platform, next, spotlight_active)
+    let (kc, mods) = summon_hotkey_chord(target)
+    if OverrideStore.find_hotkey_key(ov, platform, kc, mods) is .Some(k) {
+        .Some("summon hotkey conflicts with existing shortcut for $k")
+    } else {
+        .None
+    }
+}
+
 priv fn ctl_config_apply_summon_live(mut st: LauncherState, host: HostHandle, next: SummonHotkey) -> Result<(), str> needs { AppServices } {
     let sp = if st.platform.is_macos() && st.is_live() { host_spotlight_cmd_space_active() } else { st.panel.spotlight_owns_cmd_space }
-    let target = summon_resolve_target(st.platform, next, sp)
-    let (kc, mods) = summon_hotkey_chord(target)
-    if OverrideStore.find_hotkey_key(st.overrides, st.platform, kc, mods) is .Some(k) {
-        return .Err("summon hotkey conflicts with existing shortcut for $k")
-    }
+    if ctl_config_summon_conflict(st.overrides, st.platform, next, sp) is .Some(e) { return .Err(e) }
     match app_apply_summon_hotkey(mut st, host, next, false) {
         .Ok(_) => .Ok(())
         .Err(e) => .Err(e)
@@ -109,6 +110,8 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
                 }
             }
         }
+        ConfigKey.MenuBarMeeting => app_apply_menu_bar_meeting_change(mut st, host, st.overrides.menu_bar_meeting.enabled)
+        ConfigKey.MenuBarMeetingLead | ConfigKey.MenuBarMeetingHideAfter | ConfigKey.MenuBarMeetingHideTitles | ConfigKey.MenuBarMeetingLinksOnly => app_apply_menu_bar_meeting_change(mut st, host, false)
         ConfigKey.ScreenSharePrivate => host_set_screen_share_private(host, st.overrides.screen_share_private)
         ConfigKey.AutoUpdates => {
             st.rt.updater.automatic = st.overrides.auto_updates
@@ -121,8 +124,9 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
             let _ = host_apply_app_icon(st.overrides.app_icon, st.overrides.app_icon_blood)
         }
         ConfigKey.GlassPreset | ConfigKey.GlassBackdrop => app_sync_glass(mut st, host)
-        ConfigKey.SearchFiles => if !st.overrides.files_in_search {
+        ConfigKey.SearchFiles => if !st.overrides.files_in_search && st.scope is SearchScope.Root {
             st.rows.retain(|r: DisplayRow| -> bool { !(r.kind is DisplayRowKind.Entry) })
+            app_clamp_root_selection(mut st)
         }
         ConfigKey.SearchFileIncludeFolders => {
             app_on_include_folders_changed(mut st, host)
@@ -142,6 +146,7 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
         }
         ConfigKey.SearchClipboard => if !st.overrides.clip_in_search {
             st.rows.retain(|r: DisplayRow| -> bool { !(r.kind is DisplayRowKind.Clipboard) })
+            app_clamp_root_selection(mut st)
         }
         ConfigKey.SearchSnippets => app_drop_hidden_snippet_rows(mut st)
         ConfigKey.AsciiKeyboard => { let _ = host_set_ascii_keyboard(host, st.overrides.ascii_keyboard) }
@@ -176,8 +181,10 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
         ConfigKey.ExtensionsMenuBar => st.live.plugin_root.background_sync_ns = 0
         ConfigKey.ExtensionsDisabled => {
             st.live.plugin_root.background_sync_ns = 0
-            let _ = app_sync_custom_hotkeys(st, host)
+            app_apply_extensions_disabled(mut st, host)
         }
+        ConfigKey.SearchFallbacks | ConfigKey.CalcHistory => if st.mode is ViewMode.Root { app_refresh_root_after_config(mut st, host) }
+        ConfigKey.OpenCodeEnabled => app_oc_apply_enabled(mut st, host, now_ns)
         ConfigKey.OpenCodeUrl => if st.is_live() {
             let url = st.overrides.opencode_url.clone()
             let _ = app_oc_set_url(mut st, host, url, now_ns)
@@ -196,7 +203,7 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
         ConfigKey.IconTiles | ConfigKey.SummonHotkey | ConfigKey.HotkeyToggleVisibility | ConfigKey.LaunchAtLogin | ConfigKey.EscapeKey | ConfigKey.ReturnToRoot | ConfigKey.NumberFormat | ConfigKey.WindowGaps
             | ConfigKey.AlmostMaximizeSize | ConfigKey.WindowCycling | ConfigKey.WindowDisplayWrap | ConfigKey.WindowDisplayScale | ConfigKey.WindowPortraitTiles
             | ConfigKey.Accent | ConfigKey.SearchHideRowTypes | ConfigKey.SearchInlineAutocomplete
-            | ConfigKey.SearchFallbacks | ConfigKey.ClipIgnoreSecrets | ConfigKey.ClipCliAccess | ConfigKey.ClipEncrypt | ConfigKey.OpenCodePasswordSet
+            | ConfigKey.ClipIgnoreSecrets | ConfigKey.ClipCliAccess | ConfigKey.ClipEncrypt | ConfigKey.OpenCodePasswordSet
             | ConfigKey.LabsExpandMotion | ConfigKey.SnippetsEnterAction => ()
         ConfigKey.GifProvider | ConfigKey.GifKlipyKey | ConfigKey.GifGiphyKey => {
             app_gif_online_reset(mut st, host)
@@ -204,15 +211,6 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
         }
     }
     st.dirty = true
-}
-
-priv fn ctl_config_login_item_result(prev: bool, status: LoginItemStatus) -> Result<(bool, str), str> {
-    match status {
-        LoginItemStatus.On => .Ok((true, ctl_config_change_reply("launch_at_login", "true", jbool(prev), !prev)))
-        LoginItemStatus.Off => .Ok((false, ctl_config_change_reply("launch_at_login", "false", jbool(prev), prev)))
-        LoginItemStatus.RequiresApproval => .Err("approve Switchblade in System Settings > Login Items to enable launch_at_login")
-        LoginItemStatus.Unsupported => .Err("launch_at_login is not supported on this platform or install")
-    }
 }
 
 priv fn ctl_config_mutate_login_live(mut st: LauncherState, want: bool) -> str needs { System } {
@@ -341,6 +339,7 @@ priv fn ctl_config_mutate_one_live(mut st: LauncherState, host: HostHandle, idx:
             let next_json = config_value_json(id, after_snap)
             let changed = next_json != prev_json
             let prev_pref = st.overrides.summon_hotkey
+            let prev_ov = st.overrides.summon_hotkey_override
             let prev_active = st.panel.active_summon_hotkey
             let prev_reg = st.panel.active_hotkey_registered
             let prev_sp = st.panel.spotlight_owns_cmd_space
@@ -353,6 +352,7 @@ priv fn ctl_config_mutate_one_live(mut st: LauncherState, host: HostHandle, idx:
             if st.is_live() && next_tsv != prev_tsv {
                 if !try_save_override_store(st.home, next_ov) {
                     if summon_applied {
+                        st.overrides.summon_hotkey_override = prev_ov
                         app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
                     }
                     return ctl_err_json("failed to persist overrides")
@@ -397,6 +397,7 @@ priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_n
 
     let summon_changed = st.overrides.summon_hotkey != SummonHotkey.Auto
     let prev_pref = st.overrides.summon_hotkey
+    let prev_summon_ov = st.overrides.summon_hotkey_override
     let prev_active = st.panel.active_summon_hotkey
     let prev_reg = st.panel.active_hotkey_registered
     let prev_sp = st.panel.spotlight_owns_cmd_space
@@ -422,7 +423,10 @@ priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_n
             .Some(ConfigRead.Missing) => Store.unlink(host_config_path(st.home, "glass.tsv"))
             _ => ()
         }
-        if summon_changed { app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp) }
+        if summon_changed {
+            st.overrides.summon_hotkey_override = prev_summon_ov
+            app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
+        }
         return ctl_err_json(problem)
     }
     let prev_hotkeys = std.mem.replace(mut st.overrides, next_ov).hotkeys
@@ -524,7 +528,7 @@ priv fn ctl_config_offline_snapshot(home: str, platform: Platform) -> Result<Con
     })
 }
 
-priv fn ctl_config_mutate_overrides_offline(home: str, idx: u64, val: Option<std.json.Value>, platform: Platform) -> str needs { Store, KeyStore, crypto.Crypto, System, std.sys.Fs } {
+priv fn ctl_config_mutate_overrides_offline(home: str, idx: u64, val: Option<std.json.Value>, platform: Platform) -> str needs { Store, KeyStore, crypto.Crypto, System, Input, std.sys.Fs } {
     if home.len() == 0 { return ctl_err_json("no config home directory configured") }
     let fd = try { ctl_lock_offline_config(home, "overrides.tsv")? } catch {
         std.sys.IoError { .. } => return ctl_err_json("failed to lock overrides")
@@ -573,6 +577,10 @@ priv fn ctl_config_mutate_overrides_offline(home: str, idx: u64, val: Option<std
     let after = ConfigSnapshot { ov: ov.clone(), ..before }
     let next_json = config_value_json(id, after)
     let changed = next_json != prev_json
+    if id is ConfigKey.SummonHotkey && changed {
+        let sp = platform.is_macos() && host_spotlight_cmd_space_active()
+        if ctl_config_summon_conflict(ov, platform, ov.summon_hotkey, sp) is .Some(e) { return ctl_err_json(e) }
+    }
     let need_write = changed || ((expected is .Some || val is .Some) && next_tsv != prev_tsv)
     if need_write && !save_config_if_unchanged(home, "overrides.tsv", expected, next_tsv) {
         return ctl_err_json("failed to persist overrides (file changed or unreadable)")
@@ -650,7 +658,7 @@ priv fn ctl_config_mutate_gif_offline(home: str, idx: u64, val: Option<std.json.
     ctl_config_change_reply(spec.key, next_json, prev_json, changed)
 }
 
-priv fn ctl_config_mutate_one_offline(home: str, idx: u64, val: Option<std.json.Value>, platform: Platform) -> str needs { Store, KeyStore, crypto.Crypto, System, std.sys.Fs } {
+priv fn ctl_config_mutate_one_offline(home: str, idx: u64, val: Option<std.json.Value>, platform: Platform) -> str needs { Store, KeyStore, crypto.Crypto, System, Input, std.sys.Fs } {
     let spec = CONFIG_SPECS[idx]
     match spec.store {
         ConfigStoreKind.ReadOnly => ctl_config_readonly_err(spec.key)
@@ -671,7 +679,7 @@ priv fn ctl_config_mutate_one_offline(home: str, idx: u64, val: Option<std.json.
     }
 }
 
-priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs { Store, std.sys.Fs } {
+priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs { Store, Input, std.sys.Fs } {
     if home.len() == 0 { return ctl_err_json("no config home directory configured") }
     let ov_fd = try { ctl_lock_offline_config(home, "overrides.tsv")? } catch {
         std.sys.IoError { .. } => return ctl_err_json("failed to lock overrides")
@@ -697,6 +705,10 @@ priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs
     let (gif_expected, cur_gif) = match ctl_config_read_gif(home) {
         .Ok(pair) => pair
         .Err(msg) => return ctl_err_json(msg)
+    }
+    if ov.summon_hotkey != SummonHotkey.Auto {
+        let sp = platform.is_macos() && host_spotlight_cmd_space_active()
+        if ctl_config_summon_conflict(ov, platform, SummonHotkey.Auto, sp) is .Some(e) { return ctl_err_json(e) }
     }
     let prev_ov_tsv = OverrideStore.encode_tsv(ov)
     let changed_ix = config_reset_all_overrides(mut ov, platform)
@@ -741,7 +753,7 @@ priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs
 
 /// Offline `config.list|get|set|reset` handler using advisory locks and `save_config_if_unchanged`.
 /// Fails closed if `overrides.tsv`, `glass.tsv`, or `gif.tsv` exists and cannot be read.
-priv fn ctl_config_dispatch_offline(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, KeyStore, crypto.Crypto, System, std.sys.Fs } {
+priv fn ctl_config_dispatch_offline(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, KeyStore, crypto.Crypto, System, Input, std.sys.Fs } {
     let platform = Platform.detect()
     match op {
         ControlOp.ConfigList => match ctl_config_offline_snapshot(home, platform) {

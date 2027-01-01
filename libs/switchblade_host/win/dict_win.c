@@ -27,6 +27,8 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "dict_win_core.h"
+
 #define DICT_EV_MENU 9u
 #define DICT_MENU_READY 309
 #define DICT_WORD_CAP 96
@@ -95,98 +97,6 @@ static void dict_clean_field(const char *src, char *dst, size_t cap) {
     }
     while (o > 0 && dst[o - 1] == ' ') o--;
     dst[o] = 0;
-}
-
-static size_t dict_utf8_encode(uint32_t cp, char *out);
-
-// Decode one non-ASCII UTF-8 scalar (2..4 bytes); returns 0 for invalid, overlong, or surrogate input.
-static size_t dict_utf8_decode(const uint8_t *s, size_t rem, uint32_t *cp_out) {
-    if (rem < 2u) return 0;
-    uint8_t b0 = s[0];
-    if (b0 >= 0xC2u && b0 <= 0xDFu) {
-        if ((s[1] & 0xC0u) != 0x80u) return 0;
-        *cp_out = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
-        return 2u;
-    }
-    if (b0 >= 0xE0u && b0 <= 0xEFu && rem >= 3u) {
-        if ((s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return 0;
-        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(s[1] & 0x3Fu) << 6) | (uint32_t)(s[2] & 0x3Fu);
-        if (cp < 0x0800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0;
-        *cp_out = cp;
-        return 3u;
-    }
-    if (b0 >= 0xF0u && b0 <= 0xF4u && rem >= 4u) {
-        if ((s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u || (s[3] & 0xC0u) != 0x80u) return 0;
-        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(s[1] & 0x3Fu) << 12) |
-                      ((uint32_t)(s[2] & 0x3Fu) << 6) | (uint32_t)(s[3] & 0x3Fu);
-        if (cp < 0x10000u || cp > 0x10FFFFu) return 0;
-        *cp_out = cp;
-        return 4u;
-    }
-    return 0;
-}
-
-static bool dict_clean_word(const uint8_t *q, uint64_t len, char *word, size_t word_cap,
-                            char *slug, size_t slug_cap) {
-    static const char hex[] = "0123456789abcdef";
-    if (!q || len == 0 || len > 80u || !word || word_cap < 8u || !slug || slug_cap < 8u) return false;
-    size_t o = 0, s = 0;
-    bool prev_sp = true;
-    bool any = false;
-    for (uint64_t i = 0; i < len; ) {
-        unsigned char c = q[i];
-        if (c == ' ' || c == '\t') {
-            if (!prev_sp && o + 1 < word_cap && s + 1 < slug_cap) {
-                word[o++] = ' ';
-                slug[s++] = '_';
-                prev_sp = true;
-            }
-            i++;
-            continue;
-        }
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '\'') {
-            if (o + 1 >= word_cap || s + 1 >= slug_cap) return false;
-            char lc = (char)tolower(c);
-            word[o++] = lc;
-            slug[s++] = (lc == '\'' ? '_' : lc);
-            prev_sp = false;
-            any = true;
-            i++;
-            continue;
-        }
-        if (c >= 0x80u) {
-            uint32_t cp = 0;
-            size_t n = dict_utf8_decode(q + i, (size_t)(len - i), &cp);
-            // Allow non-ASCII letters and combining marks (e.g. naïve, café); reject C1 controls,
-            // Latin-1 symbols/operators, and Unicode line/BOM separators.
-            if (n == 0 || cp < 0x00C0u || cp == 0x00D7u || cp == 0x00F7u ||
-                cp == 0x2028u || cp == 0x2029u || cp == 0xFEFFu) {
-                return false;
-            }
-            if (cp >= 0x00C0u && cp <= 0x00DEu) cp += 0x20u;
-            char enc[4];
-            size_t en = dict_utf8_encode(cp, enc);
-            if (en == 0 || o + en >= word_cap || s + en * 3u >= slug_cap) return false;
-            for (size_t k = 0; k < en; k++) {
-                unsigned char eb = (unsigned char)enc[k];
-                word[o++] = (char)eb;
-                slug[s++] = '%';
-                slug[s++] = hex[eb >> 4];
-                slug[s++] = hex[eb & 0x0Fu];
-            }
-            prev_sp = false;
-            any = true;
-            i += (uint64_t)n;
-            continue;
-        }
-        return false;
-    }
-    while (o > 0 && word[o - 1] == ' ') o--;
-    while (s > 0 && slug[s - 1] == '_') s--;
-    word[o] = 0;
-    slug[s] = 0;
-    return any && o > 0 && s > 0;
 }
 
 static bool dict_cache_dir(char *out, size_t cap) {
@@ -401,29 +311,6 @@ static int dict_hex4(const char *p) {
         v = v * 16 + d;
     }
     return v;
-}
-
-static size_t dict_utf8_encode(uint32_t cp, char *out) {
-    if (cp < 0x80u) {
-        out[0] = (char)cp;
-        return 1;
-    }
-    if (cp < 0x800u) {
-        out[0] = (char)(0xC0u | (cp >> 6));
-        out[1] = (char)(0x80u | (cp & 0x3Fu));
-        return 2;
-    }
-    if (cp < 0x10000u) {
-        out[0] = (char)(0xE0u | (cp >> 12));
-        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[2] = (char)(0x80u | (cp & 0x3Fu));
-        return 3;
-    }
-    out[0] = (char)(0xF0u | (cp >> 18));
-    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-    out[3] = (char)(0x80u | (cp & 0x3Fu));
-    return 4;
 }
 
 static bool dict_json_str_ex(const char *json, const char *key, char *out, size_t cap,
@@ -774,28 +661,6 @@ static size_t dict_build_err(char *out, size_t cap) {
 // ---------------------------------------------------------------------------
 // WinHTTP (bounded, HTTPS-only, system proxy, no cookies)
 // ---------------------------------------------------------------------------
-
-static void dict_urlencode(const char *src, char *dst, size_t cap) {
-    if (!dst || cap == 0) return;
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)src; *p && o + 4u < cap; p++) {
-        unsigned char c = *p;
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
-            dst[o++] = (char)c;
-        } else if (c == ' ') {
-            dst[o++] = '%';
-            dst[o++] = '2';
-            dst[o++] = '0';
-        } else {
-            static const char hex[] = "0123456789ABCDEF";
-            dst[o++] = '%';
-            dst[o++] = hex[c >> 4];
-            dst[o++] = hex[c & 0x0Fu];
-        }
-    }
-    dst[o] = 0;
-}
 
 static char *dict_http_get(const char *url, size_t max_bytes, size_t *out_len, bool *out_reached) {
     if (out_len) *out_len = 0;

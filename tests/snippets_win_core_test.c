@@ -1,5 +1,5 @@
 // clang -std=c23 -Wall -Wextra -Werror tests/snippets_win_core_test.c -o .build/snippets_win_core_test.exe
-// Pure policy checks for the Windows global snippet expander: supported editors, password-manager
+// Pure policy checks for the Windows global snippet expander: executable denylist, password-manager
 // skips, bounded caret-local matching, and TSV escaping. No Win32, UIA, desktop or live input.
 #include <assert.h>
 #include <stdint.h>
@@ -9,13 +9,52 @@
 #include "../libs/switchblade_host/win/snippets_win_core.h"
 
 static void test_exe_policy(void) {
-    assert(snip_exe_class("notepad.exe") == SNIP_EXE_SUPPORTED);
-    assert(snip_exe_class("C:\\Program Files\\Microsoft VS Code\\Code.exe") == SNIP_EXE_SUPPORTED);
-    assert(snip_exe_class("chrome.exe") == SNIP_EXE_SUPPORTED);
-    assert(snip_exe_class("winword.exe") == SNIP_EXE_SUPPORTED);
-    assert(snip_exe_class("windowsterminal.exe") == SNIP_EXE_UNSUPPORTED);
+    // Classic editors and previously unlisted desktop apps are permitted by the denylist.
+    const char *const supported_exes[] = {
+        "notepad.exe",
+        "C:\\Program Files\\Microsoft VS Code\\Code.exe",
+        "chrome.exe",
+        "C:\\Users\\Example\\AppData\\Local\\imput\\Helium\\Application\\chrome.exe",
+        "winword.exe",
+        "zen.exe",
+        "C:\\Program Files\\Zen Browser\\ZEN.EXE",
+        "helium.exe",
+        "telegram.exe",
+        "signal.exe",
+        "linear.exe",
+        "figma.exe",
+        "librewolf.exe",
+        "C:/Program Files/LibreWolf/librewolf.exe",
+        // Exact basename matching: names containing "pass" are not treated as pass.exe.
+        "compass.exe",
+        "passport.exe",
+    };
+    for (size_t i = 0; i < sizeof(supported_exes) / sizeof(supported_exes[0]); i++) {
+        assert(snip_exe_class(supported_exes[i]) == SNIP_EXE_SUPPORTED);
+    }
+
+    // Multiline Enter injection stays limited to known plain/rich multiline editors.
     assert(snip_multiline_editor("notepad.exe"));
+    assert(snip_multiline_editor("C:\\Windows\\System32\\NOTEPAD.EXE"));
     assert(!snip_multiline_editor("chrome.exe") && !snip_multiline_editor("slack.exe"));
+    assert(!snip_multiline_editor("telegram.exe") && !snip_multiline_editor("zen.exe"));
+
+    // Fail closed on NULL, empty, trailing-separator, and non-.exe names.
+    assert(snip_exe_class(NULL) == SNIP_EXE_UNSUPPORTED);
+    assert(snip_exe_class("") == SNIP_EXE_UNSUPPORTED);
+    assert(snip_exe_class("C:\\Windows\\System32\\") == SNIP_EXE_UNSUPPORTED);
+    assert(snip_exe_class("C:/Apps/") == SNIP_EXE_UNSUPPORTED);
+    assert(snip_exe_class(".exe") == SNIP_EXE_UNSUPPORTED);
+    assert(snip_exe_class("System") == SNIP_EXE_UNSUPPORTED);
+    assert(snip_exe_class("notepad") == SNIP_EXE_UNSUPPORTED);
+    assert(snip_exe_class("scrnsave.scr") == SNIP_EXE_UNSUPPORTED);
+
+    // Self.
+    assert(snip_exe_class("switchblade.exe") == SNIP_EXE_SELF);
+    assert(snip_exe_class("C:\\Apps\\Switchblade-Dev.exe") == SNIP_EXE_SELF);
+    assert(snip_exe_class("C:\\Apps\\Switchblade Dev.EXE") == SNIP_EXE_SELF);
+
+    // Password managers and auth/key tools.
     const char *const pw_exes[] = {
         "1password.exe", "1password7.exe", "1password8.exe", "1password-beta.exe",
         "keepass.exe", "keepass2.exe", "KeePassXC.exe", "keepassxc-proxy.exe",
@@ -24,17 +63,43 @@ static void test_exe_policy(void) {
         "sticky_password.exe", "sticky-password.exe", "passwords.exe", "passwordsafe.exe",
         "deadbolt.exe", "C:\\Program Files\\Deadbolt\\Deadbolt.EXE",
         "protonpass.exe", "nordpass.exe", "buttercup.exe", "pass.exe",
+        "authy desktop.exe", "ente_auth.exe", "yubico-authenticator.exe",
+        "pinentry.exe", "pinentry-w32.exe", "pinentry-qt.exe", "pinentry-gtk-2.exe",
+        "C:\\Program Files (x86)\\Gpg4win\\bin\\PINENTRY.EXE",
+        "kleopatra.exe", "pageant.exe",
     };
     for (size_t i = 0; i < sizeof(pw_exes) / sizeof(pw_exes[0]); i++) {
         assert(snip_exe_class(pw_exes[i]) == SNIP_EXE_PASSWORD_MANAGER);
     }
-    assert(snip_exe_class("compass.exe") == SNIP_EXE_UNSUPPORTED);
-    assert(snip_exe_class("passport.exe") == SNIP_EXE_UNSUPPORTED);
-    assert(snip_exe_class("switchblade.exe") == SNIP_EXE_SELF);
-    assert(snip_exe_class("C:\\Apps\\Switchblade-Dev.exe") == SNIP_EXE_SELF);
-    assert(snip_exe_class("evil.exe") == SNIP_EXE_UNSUPPORTED);
-    assert(snip_exe_class("conhost.exe") == SNIP_EXE_UNSUPPORTED);
-    assert(snip_exe_class("credentialui.exe") == SNIP_EXE_UNSUPPORTED);
+
+    // Windows credential/security/lock UI and remote desktop/VM consoles.
+    const char *const cred_and_remote_exes[] = {
+        "credentialuibroker.exe", "C:\\Windows\\System32\\CredentialUIBroker.exe",
+        "credentialui.exe", "consent.exe", "logonui.exe", "lockapp.exe",
+        "useraccountbroker.exe", "lsass.exe", "winlogon.exe", "sihost.exe",
+        "securityhealthsystray.exe", "smartscreen.exe",
+        "mstsc.exe", "C:\\Windows\\System32\\MSTSC.EXE", "vmconnect.exe", "msrdcw.exe",
+    };
+    for (size_t i = 0; i < sizeof(cred_and_remote_exes) / sizeof(cred_and_remote_exes[0]); i++) {
+        assert(snip_exe_class(cred_and_remote_exes[i]) == SNIP_EXE_UNSUPPORTED);
+    }
+
+    // Terminals, shells, and console hosts.
+    const char *const terminal_exes[] = {
+        "windowsterminal.exe", "C:\\Program Files\\WindowsApps\\WindowsTerminal.exe",
+        "wt.exe", "openconsole.exe", "conhost.exe",
+        "cmd.exe", "C:\\Windows\\System32\\CMD.EXE",
+        "powershell.exe", "pwsh.exe", "bash.exe", "wsl.exe", "wslhost.exe",
+        "mintty.exe", "alacritty.exe", "wezterm-gui.exe", "wezterm.exe",
+        "kitty.exe", "ghostty.exe", "hyper.exe", "tabby.exe", "terminus.exe",
+        "conemu.exe", "conemu64.exe", "cmder.exe", "putty.exe", "kitty_portable.exe",
+        "mobaxterm.exe", "warp.exe", "rio.exe", "contour.exe", "termius.exe",
+        "securecrt.exe", "xshell.exe", "fluentterminal.systemtray.exe",
+        "git-bash.exe", "sh.exe",
+    };
+    for (size_t i = 0; i < sizeof(terminal_exes) / sizeof(terminal_exes[0]); i++) {
+        assert(snip_exe_class(terminal_exes[i]) == SNIP_EXE_UNSUPPORTED);
+    }
 }
 
 static void test_keyword_ascii(void) {

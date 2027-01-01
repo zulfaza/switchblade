@@ -18,9 +18,19 @@
 #include <string.h>
 #include <unistd.h>
 
+@interface FakeImageApp : NSObject
+@property (nonatomic, copy) NSString *bundleIdentifier;
+@property (nonatomic, copy) NSString *localizedName;
+@end
+@implementation FakeImageApp
+@end
+
 @interface FakeImagePasteboard : NSObject
 @property (nonatomic, assign) NSInteger cc;
+@property (nonatomic, assign) unsigned dataReads;
 @property (nonatomic, strong) NSMutableDictionary<NSPasteboardType, NSData *> *items;
+@property (nonatomic, strong) NSMutableSet<NSPasteboardType> *declared;
+- (void)declareTypeWithoutData:(NSPasteboardType)type;
 @end
 
 @implementation FakeImagePasteboard
@@ -29,15 +39,20 @@
     if (self) {
         _cc = 1;
         _items = [NSMutableDictionary dictionary];
+        _declared = [NSMutableSet set];
     }
     return self;
 }
 - (NSInteger)changeCount { return self.cc; }
 - (NSArray<NSPasteboardItem *> *)pasteboardItems { return @[]; }
-- (NSArray<NSPasteboardType> *)types { return self.items.allKeys; }
+- (NSArray<NSPasteboardType> *)types {
+    NSMutableSet<NSPasteboardType> *all = [self.declared mutableCopy];
+    [all addObjectsFromArray:self.items.allKeys];
+    return all.allObjects;
+}
 - (NSPasteboardType)availableTypeFromArray:(NSArray<NSPasteboardType> *)types {
     for (NSPasteboardType t in types) {
-        if (self.items[t] != nil) return t;
+        if (self.items[t] != nil || [self.declared containsObject:t]) return t;
     }
     return nil;
 }
@@ -46,19 +61,28 @@
     if (!d) return nil;
     return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
 }
-- (NSData *)dataForType:(NSPasteboardType)type { return self.items[type]; }
+- (NSData *)dataForType:(NSPasteboardType)type {
+    self.dataReads++;
+    return self.items[type];
+}
 - (NSInteger)clearContents {
     [self.items removeAllObjects];
+    [self.declared removeAllObjects];
     self.cc++;
     return self.cc;
 }
+- (void)declareTypeWithoutData:(NSPasteboardType)type {
+    [self.declared addObject:type];
+}
 - (BOOL)setData:(NSData *)data forType:(NSPasteboardType)type {
     if (!data || !type) return NO;
+    [self.declared addObject:type];
     self.items[type] = [data copy];
     return YES;
 }
 - (BOOL)setString:(NSString *)str forType:(NSPasteboardType)type {
     if (!str || !type) return NO;
+    [self.declared addObject:type];
     self.items[type] = [str dataUsingEncoding:NSUTF8StringEncoding];
     return YES;
 }
@@ -69,6 +93,9 @@
 @end
 
 static FakeImagePasteboard *g_fake_pb = nil;
+static NSString *g_front_app_id = nil;
+static bool g_front_is_pm = false;
+static unsigned g_wakes = 0;
 
 @interface NSPasteboard (ClipImageTest)
 + (NSPasteboard *)testGeneralPasteboard;
@@ -81,7 +108,13 @@ static FakeImagePasteboard *g_fake_pb = nil;
 - (NSRunningApplication *)testFrontmostApplication;
 @end
 @implementation NSWorkspace (ClipImageTest)
-- (NSRunningApplication *)testFrontmostApplication { return nil; }
+- (NSRunningApplication *)testFrontmostApplication {
+    if (!g_front_app_id) return nil;
+    FakeImageApp *app = [[FakeImageApp alloc] init];
+    app.bundleIdentifier = g_front_app_id;
+    app.localizedName = @"FakeApp";
+    return (NSRunningApplication *)app;
+}
 @end
 
 #define generalPasteboard testGeneralPasteboard
@@ -98,7 +131,9 @@ static FakeImagePasteboard *g_fake_pb = nil;
 _Atomic(SwitchbladeDesktop *) g_desktop;
 
 bool switchblade_session_on_console(void) { return true; }
-bool ax_is_password_manager_bundle(NSString *bid) { (void)bid; return false; }
+bool ax_is_password_manager_bundle(NSString *bid) {
+    return g_front_is_pm && bid != nil && [bid isEqualToString:g_front_app_id];
+}
 void *blood_mac_nswindow(uint64_t host) { (void)host; return NULL; }
 void blood_mac_set_file_drop_handler(uint64_t host, UiFileDropFn fn, void *ctx) {
     (void)host; (void)fn; (void)ctx;
@@ -111,7 +146,8 @@ uint64_t desktop_run_paste_back_tx(uint64_t host, SwitchbladeDesktop *d, bool re
     return 0;
 }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
-    (void)host; (void)kind; (void)mods; (void)a; (void)b;
+    (void)host; (void)mods; (void)b;
+    if (kind == SWITCHBLADE_EV_TICK && a == SWITCHBLADE_TICK_CLIPBOARD) g_wakes++;
     return 1;
 }
 uint64_t switchblade_mac_write_private_file(const uint8_t *path, uint64_t path_len,
@@ -502,6 +538,237 @@ int main(void) {
             assert(!switchblade_file_can_preview([NSURL fileURLWithPath:at(@"page.pdf")]));
             assert(truncate(at(@"clip.mov").fileSystemRepresentation, FILE_PREVIEW_FILE_MAX + 1) == 0);
             assert(switchblade_file_can_preview([NSURL fileURLWithPath:at(@"clip.mov")]));
+        }
+
+        // 9. Bounded retries when polling between clearContents and setData:/setString:
+        //    or after PNG/TIFF is declared before its bytes arrive (same changeCount).
+        {
+            const Rgba px2[4] = {
+                { 255, 0, 0, 255 }, { 0, 255, 0, 255 },
+                { 0, 0, 255, 255 }, { 255, 255, 0, 255 },
+            };
+            NSData *png2 = encode_rgba_image(2, 2, px2, (__bridge CFStringRef)UTTypePNG.identifier,
+                                             kCGColorSpaceSRGB, 0);
+            NSData *tiff2 = encode_rgba_image(2, 2, px2, (__bridge CFStringRef)UTTypeTIFF.identifier,
+                                              kCGColorSpaceSRGB, 0);
+            const char *dir_utf8 = dir.UTF8String;
+            size_t dir_len = strlen(dir_utf8);
+            uint8_t buf[4096] = {0};
+            d->pb_watch_enabled = true;
+            assert(switchblade_mac_clipboard_sync(7u) == 1u);
+
+            NSArray<NSPasteboardType> *fmts = @[NSPasteboardTypePNG, NSPasteboardTypeTIFF];
+            NSArray<NSData *> *payloads = @[png2, tiff2];
+
+            // 9a. clearContents -> poll (text + image) while empty -> setData:forType: (same cc) -> captured.
+            for (NSUInteger i = 0; i < fmts.count; i++) {
+                NSInteger prev = d->pb_last_change_count;
+                NSInteger cc = [g_fake_pb clearContents];
+                g_wakes = 0;
+                clip_watch_tick(7u);
+                assert(g_wakes == 1);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert(d->pb_last_change_count == prev);
+
+                assert([g_fake_pb setData:payloads[i] forType:fmts[i]]);
+                assert(g_fake_pb.changeCount == cc);
+                clip_watch_tick(7u);
+                assert(g_wakes == 2);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                uint64_t n = switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u);
+                assert(n > 0u);
+                buf[n] = '\0';
+                NSArray<NSString *> *parts = [[NSString stringWithUTF8String:(const char *)buf] componentsSeparatedByString:@"\t"];
+                assert(parts.count == 3 && parts[1].integerValue == 2 && parts[2].integerValue == 2);
+                assert(d->pb_last_change_count == cc && !g_pb_retry_valid);
+                clip_watch_tick(7u);
+                assert(g_wakes == 2);
+            }
+
+            // 9b. clearContents -> poll while empty -> setString:forType: (same cc) -> captured.
+            {
+                NSInteger prev = d->pb_last_change_count;
+                NSInteger cc = [g_fake_pb clearContents];
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert(d->pb_last_change_count == prev);
+                assert([g_fake_pb setString:@"hello" forType:NSPasteboardTypeString]);
+                assert(g_fake_pb.changeCount == cc);
+                g_wakes = 0;
+                clip_watch_tick(7u);
+                assert(g_wakes == 1);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 5u && memcmp(buf, "hello", 5u) == 0);
+                assert(d->pb_last_change_count == cc && !g_pb_retry_valid);
+            }
+
+            // 9c. Declared PNG/TIFF with nil or 0-byte data on first poll -> valid bytes on same cc -> captured.
+            for (NSUInteger i = 0; i < fmts.count; i++) {
+                for (int zero_len = 0; zero_len <= 1; zero_len++) {
+                    NSInteger prev = d->pb_last_change_count;
+                    NSInteger cc = [g_fake_pb clearContents];
+                    if (zero_len) {
+                        assert([g_fake_pb setData:[NSData data] forType:fmts[i]]);
+                    } else {
+                        [g_fake_pb declareTypeWithoutData:fmts[i]];
+                    }
+                    g_wakes = 0;
+                    clip_watch_tick(7u);
+                    assert(g_wakes == 1);
+                    assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                    assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                    assert(d->pb_last_change_count == prev && g_pb_image_retries == 1u);
+
+                    assert([g_fake_pb setData:payloads[i] forType:fmts[i]]);
+                    assert(g_fake_pb.changeCount == cc);
+                    clip_watch_tick(7u);
+                    assert(g_wakes == 2);
+                    assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                    uint64_t n = switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u);
+                    assert(n > 0u && d->pb_last_change_count == cc && !g_pb_retry_valid);
+                    clip_watch_tick(7u);
+                    assert(g_wakes == 2);
+                }
+            }
+
+            // 9d. Genuinely empty pasteboard stops retrying and consumes cc after PB_EMPTY_RETRY_MAX retries.
+            {
+                NSInteger prev = d->pb_last_change_count;
+                NSInteger cc = [g_fake_pb clearContents];
+                for (uint32_t r = 0; r < PB_EMPTY_RETRY_MAX; r++) {
+                    g_wakes = 0;
+                    clip_watch_tick(7u);
+                    clip_watch_tick(7u); // deduplicated until Blood polls
+                    assert(g_wakes == 1);
+                    assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                    assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                    assert(d->pb_last_change_count == prev);
+                }
+                g_wakes = 0;
+                clip_watch_tick(7u);
+                assert(g_wakes == 1);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(d->pb_last_change_count == cc && !g_pb_retry_valid);
+                g_wakes = 0;
+                clip_watch_tick(7u);
+                assert(g_wakes == 0);
+            }
+
+            // 9e. Permanently empty declared image (nil PNG and 0-byte TIFF) stops after PB_IMAGE_RETRY_MAX retries.
+            for (int zero_len = 0; zero_len <= 1; zero_len++) {
+                NSInteger prev = d->pb_last_change_count;
+                NSInteger cc = [g_fake_pb clearContents];
+                if (zero_len) {
+                    assert([g_fake_pb setData:[NSData data] forType:NSPasteboardTypeTIFF]);
+                } else {
+                    [g_fake_pb declareTypeWithoutData:NSPasteboardTypePNG];
+                }
+                for (uint32_t r = 0; r < PB_IMAGE_RETRY_MAX; r++) {
+                    g_wakes = 0;
+                    clip_watch_tick(7u);
+                    assert(g_wakes == 1);
+                    assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                    assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                    assert(d->pb_last_change_count == prev);
+                }
+                g_wakes = 0;
+                clip_watch_tick(7u);
+                assert(g_wakes == 1);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert(d->pb_last_change_count == cc && !g_pb_retry_valid);
+                g_wakes = 0;
+                clip_watch_tick(7u);
+                assert(g_wakes == 0);
+            }
+
+            // 9f. Unsupported non-empty type, corrupt non-empty PNG, and write failure consume immediately.
+            {
+                NSInteger cc = [g_fake_pb clearContents];
+                assert([g_fake_pb setData:[@"payload" dataUsingEncoding:NSUTF8StringEncoding] forType:@"com.example.custom"]);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(d->pb_last_change_count == cc && !g_pb_retry_valid);
+                g_wakes = 0;
+                clip_watch_tick(7u);
+                assert(g_wakes == 0);
+
+                cc = [g_fake_pb clearContents];
+                assert([g_fake_pb setData:[@"not-a-valid-png" dataUsingEncoding:NSUTF8StringEncoding] forType:NSPasteboardTypePNG]);
+                g_fake_pb.dataReads = 0;
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert(d->pb_last_change_count == cc && !g_pb_retry_valid);
+                unsigned reads_after = g_fake_pb.dataReads;
+                g_wakes = 0;
+                clip_watch_tick(7u);
+                assert(g_wakes == 0);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert(g_fake_pb.dataReads == reads_after);
+
+                const char *bad_dir = "/nonexistent-sb-clip-img-dir-1680/sub";
+                cc = [g_fake_pb clearContents];
+                assert([g_fake_pb setData:png2 forType:NSPasteboardTypePNG]);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)bad_dir, strlen(bad_dir), buf, sizeof(buf) - 1u) == 0u);
+                assert(d->pb_last_change_count == cc && !g_pb_retry_valid);
+            }
+
+            // 9g. Concealed marker or password-manager frontmost app on retry blocks and consumes immediately.
+            {
+                NSInteger cc = [g_fake_pb clearContents];
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert([g_fake_pb setData:png2 forType:NSPasteboardTypePNG]);
+                assert([g_fake_pb setString:@"" forType:@"org.nspasteboard.ConcealedType"]);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert(d->pb_last_change_count == cc && !g_pb_retry_valid);
+
+                cc = [g_fake_pb clearContents];
+                [g_fake_pb declareTypeWithoutData:NSPasteboardTypePNG];
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert([g_fake_pb setData:png2 forType:NSPasteboardTypePNG]);
+                g_front_app_id = @"com.1password.1password";
+                g_front_is_pm = true;
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert(d->pb_last_change_count == cc && !g_pb_retry_valid);
+                g_front_app_id = nil;
+                g_front_is_pm = false;
+            }
+
+            // 9h. changeCount advancing mid-retry resets the retry budget and captures the new copy;
+            //     clipboard_sync clears retry state and skips the existing pending copy.
+            {
+                NSInteger prev = d->pb_last_change_count;
+                (void)[g_fake_pb clearContents];
+                for (uint32_t r = 0; r < PB_EMPTY_RETRY_MAX; r++) {
+                    assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                }
+                assert(d->pb_last_change_count == prev && g_pb_empty_retries == PB_EMPTY_RETRY_MAX);
+
+                NSInteger cc2 = [g_fake_pb clearContents];
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(d->pb_last_change_count == prev && g_pb_retry_cc == cc2 && g_pb_empty_retries == 1u);
+                assert([g_fake_pb setData:png2 forType:NSPasteboardTypePNG]);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) > 0u);
+                assert(d->pb_last_change_count == cc2 && !g_pb_retry_valid);
+
+                NSInteger cc3 = [g_fake_pb clearContents];
+                [g_fake_pb declareTypeWithoutData:NSPasteboardTypePNG];
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+                assert(g_pb_retry_valid);
+                assert(switchblade_mac_clipboard_sync(7u) == 1u);
+                assert(d->pb_last_change_count == cc3 && !g_pb_retry_valid);
+                assert([g_fake_pb setData:png2 forType:NSPasteboardTypePNG]);
+                assert(switchblade_mac_clipboard_poll(7u, buf, sizeof(buf)) == 0u);
+                assert(switchblade_mac_clipboard_poll_image(7u, (const uint8_t *)dir_utf8, dir_len, buf, sizeof(buf) - 1u) == 0u);
+            }
+
+            d->pb_watch_enabled = false;
         }
 
         [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];

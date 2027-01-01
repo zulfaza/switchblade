@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <os/log.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -213,7 +214,19 @@ static void media_app_from_pid(int32_t pid, char *app, size_t app_cap, char *bun
     g2_copy_tsv_field(ra.bundleIdentifier ?: @"", bundle, bundle_cap);
 }
 
+// Direct unentitled MediaRemote metadata reads are denied by mediaremoted (Code=3) on macOS 15.4+.
+// Transport commands (MRMediaRemoteSendCommand) stay enabled.
+static bool media_mr_reads_allowed_for_version(NSOperatingSystemVersion v) {
+    if (v.majorVersion != 15) return v.majorVersion < 15;
+    return v.minorVersion < 4;
+}
+
+static bool media_mr_reads_allowed(void) {
+    return media_mr_reads_allowed_for_version(NSProcessInfo.processInfo.operatingSystemVersion);
+}
+
 static bool media_mr_snapshot(MediaSnap *snap, NSString *art_dir) {
+    if (!media_mr_reads_allowed()) return false;
     media_load_mediaremote();
     if (!g_mr_info) return false;
 
@@ -423,15 +436,157 @@ static bool media_consider_native(MediaSnap *snap, int *best_rank,
     return rank == 2;
 }
 
-static bool media_try_native_apps(MediaSnap *snap) {
-    NSString *bundles[2] = { @"com.spotify.client", @"com.apple.Music" };
+// Supported Automation targets for Now Playing: native players first (Music, Spotify), then
+// browsers (Brave, Chrome, Safari). Shared by silent polls and explicit permission requests.
+#define MEDIA_PERM_TARGET_COUNT 5u
+static NSString *const kMediaPermTargets[MEDIA_PERM_TARGET_COUNT] = {
+    @"com.apple.Music",
+    @"com.spotify.client",
+    @"com.brave.Browser",
+    @"com.google.Chrome",
+    @"com.apple.Safari",
+};
+
+// Packed at bits 9..10 in switchblade_mac_permissions_status.
+typedef enum {
+    MediaPermAsk = 0,
+    MediaPermGranted = 1,
+    MediaPermDenied = 2,
+    MediaPermNoRunningApp = 3,
+} MediaPermState;
+
+typedef enum {
+    MediaPermActPrompt = 0,
+    MediaPermActOpenPane = 1,
+    MediaPermActNoPlayer = 2,
+} MediaPermAction;
+
+typedef OSStatus (*MediaAeCheckFn)(NSString *target_id, bool ask_user, void *ctx);
+
+static _Atomic uint32_t g_media_perm_state = (uint32_t)MediaPermNoRunningApp;
+static _Atomic bool     g_media_perm_prompt_active = false;
+static _Atomic bool     g_media_perm_request_inflight = false;
+static _Atomic bool     g_media_perm_refocus = false;
+
+static MediaPermState media_perm_aggregate(const OSStatus *statuses, size_t count) {
+    bool any_granted = false;
+    bool any_ask = false;
+    bool any_denied = false;
+    for (size_t i = 0; i < count; i++) {
+        OSStatus st = statuses[i];
+        if (st == noErr) any_granted = true;
+        else if (st == errAEEventWouldRequireUserConsent) any_ask = true;
+        else if (st == errAEEventNotPermitted) any_denied = true;
+    }
+    if (any_ask) return MediaPermAsk;
+    if (any_denied) return MediaPermDenied;
+    if (any_granted) return MediaPermGranted;
+    return MediaPermNoRunningApp;
+}
+
+static MediaPermAction media_perm_action(MediaPermState state) {
+    switch (state) {
+        case MediaPermAsk: return MediaPermActPrompt;
+        case MediaPermDenied:
+        case MediaPermGranted: return MediaPermActOpenPane;
+        case MediaPermNoRunningApp:
+        default: return MediaPermActNoPlayer;
+    }
+}
+
+static OSStatus media_ae_check_system(NSString *target_id, bool ask_user, void *ctx) {
+    (void)ctx;
+    return g2_ae_permission(target_id, ask_user);
+}
+
+// Background preflight is strictly non-prompting (ask_user = false) and never launches closed apps.
+static MediaPermState media_perm_collect_with(OSStatus out[MEDIA_PERM_TARGET_COUNT],
+                                              MediaAeCheckFn check_fn, void *ctx) {
+    for (size_t i = 0; i < MEDIA_PERM_TARGET_COUNT; i++) {
+        out[i] = check_fn(kMediaPermTargets[i], false, ctx);
+    }
+    return media_perm_aggregate(out, MEDIA_PERM_TARGET_COUNT);
+}
+
+static MediaPermState media_perm_collect_silent(OSStatus out[MEDIA_PERM_TARGET_COUNT]) {
+    MediaPermState state = media_perm_collect_with(out, media_ae_check_system, NULL);
+    atomic_store(&g_media_perm_state, (uint32_t)state);
+    return state;
+}
+
+bool gui2_media_perm_prompt_active(void) {
+    return atomic_load(&g_media_perm_prompt_active);
+}
+
+bool gui2_media_perm_take_refocus(void) {
+    return atomic_exchange(&g_media_perm_refocus, false);
+}
+
+uint64_t gui2_media_perm_bits(void) {
+    return (uint64_t)(atomic_load(&g_media_perm_state) & 3u);
+}
+
+static dispatch_queue_t media_perm_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = g2_serial_queue("switchblade.media.perm", QOS_CLASS_USER_INITIATED);
+    });
+    return q;
+}
+
+uint64_t gui2_media_manage_access(uint64_t host) {
+    uint64_t h = switchblade_desktop_live_host(host);
+    if (!h) return 0uLL;
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&g_media_perm_request_inflight, &expected, true)) {
+        return 1uLL;
+    }
+    dispatch_async(media_perm_queue(), ^{
+        @autoreleasepool {
+            OSStatus perms[MEDIA_PERM_TARGET_COUNT];
+            MediaPermState state = media_perm_collect_silent(perms);
+            MediaPermAction act = media_perm_action(state);
+            if (act == MediaPermActPrompt) {
+                bool prompted = false;
+                atomic_store(&g_media_perm_prompt_active, true);
+                for (size_t i = 0; i < MEDIA_PERM_TARGET_COUNT; i++) {
+                    if (g2_ae_decide(perms[i], true) != G2AeAsk) continue;
+                    (void)g2_ae_permission(kMediaPermTargets[i], true);
+                    prompted = true;
+                }
+                atomic_store(&g_media_perm_prompt_active, false);
+                (void)media_perm_collect_silent(perms);
+                if (prompted) atomic_store(&g_media_perm_refocus, true);
+                if (!switchblade_mac_media_request(h, NULL, 0)) {
+                    switchblade_desktop_notify_host(h, SWITCHBLADE_MENU_MEDIA_READY);
+                }
+            } else if (act == MediaPermActOpenPane) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (switchblade_desktop_is_headless()) return;
+                    (void)desktop_open_pref_pane(@"x-apple.systempreferences:com.apple.preference.security?Privacy_Automation");
+                });
+                switchblade_desktop_notify_host(h, SWITCHBLADE_MENU_MEDIA_READY);
+            } else {
+                switchblade_desktop_notify_host(h, SWITCHBLADE_MENU_MEDIA_READY);
+            }
+        }
+        atomic_store(&g_media_perm_request_inflight, false);
+    });
+    return 1uLL;
+}
+
+static bool media_try_native_apps(MediaSnap *snap, const OSStatus perms[MEDIA_PERM_TARGET_COUNT]) {
+    const size_t order[2] = { 1u, 0u }; // Spotify first, then Music (keeps paused tie-break).
     NSString *names[2] = { @"Spotify", @"Music" };
     int best_rank = -1;
     for (int i = 0; i < 2; i++) {
+        size_t ti = order[i];
         // Background Now Playing polls must never trigger an Automation TCC prompt.
-        if (g2_ae_decide(g2_ae_permission(bundles[i], false), false) != G2AeRun) continue;
-        ScriptMedia sm = media_script_snapshot(bundles[i], i == 0);
-        if (media_consider_native(snap, &best_rank, names[i], bundles[i], &sm)) break;
+        if (g2_ae_decide(perms[ti], false) != G2AeRun) continue;
+        NSString *app_id = kMediaPermTargets[ti];
+        ScriptMedia sm = media_script_snapshot(app_id, i == 0);
+        if (media_consider_native(snap, &best_rank, names[i], app_id, &sm)) break;
     }
     return best_rank >= 0;
 }
@@ -492,19 +647,21 @@ static NSString *media_strip_suffix(NSString *title, NSString *suffix) {
     return title;
 }
 
-static bool media_try_browser_tabs(MediaSnap *snap) {
-    NSString *bundles[3] = { @"com.brave.Browser", @"com.google.Chrome", @"com.apple.Safari" };
-    for (int i = 0; i < 3; i++) {
+static bool media_try_browser_tabs(MediaSnap *snap, const OSStatus perms[MEDIA_PERM_TARGET_COUNT]) {
+    NSString *names[3] = { @"Brave", @"Chrome", @"Safari" };
+    for (size_t i = 0; i < 3; i++) {
+        size_t ti = 2u + i;
         // Background Now Playing polls must never trigger an Automation TCC prompt.
-        if (g2_ae_decide(g2_ae_permission(bundles[i], false), false) != G2AeRun) continue;
-        NSString *url = media_tab_value(bundles[i], false);
+        if (g2_ae_decide(perms[ti], false) != G2AeRun) continue;
+        NSString *app_id = kMediaPermTargets[ti];
+        NSString *url = media_tab_value(app_id, false);
         if (!media_url_is_playback(url)) continue;
-        NSString *name = media_tab_value(bundles[i], true);
+        NSString *name = media_tab_value(app_id, true);
         if (!name.length) continue;
         NSString *title = media_strip_suffix(name, @" - YouTube");
         snprintf(snap->status, sizeof(snap->status), "%s", "playing");
-        g2_copy_tsv_field(i == 2 ? @"Safari" : (i == 0 ? @"Brave" : @"Chrome"), snap->app, sizeof(snap->app));
-        g2_copy_tsv_field(bundles[i], snap->bundle, sizeof(snap->bundle));
+        g2_copy_tsv_field(names[i], snap->app, sizeof(snap->app));
+        g2_copy_tsv_field(app_id, snap->bundle, sizeof(snap->bundle));
         g2_copy_tsv_field(title, snap->title, sizeof(snap->title));
         snap->pos_ms = 0;
         snap->dur_ms = 0;
@@ -580,11 +737,13 @@ uint64_t switchblade_mac_media_request(uint64_t host, const uint8_t *art_dir, ui
         @autoreleasepool {
             MediaSnap snap;
             media_snap_reset(&snap);
+            OSStatus perms[MEDIA_PERM_TARGET_COUNT];
+            (void)media_perm_collect_silent(perms);
             if (!media_mr_snapshot(&snap, dir)) {
                 media_snap_reset(&snap);
-                if (!media_try_native_apps(&snap)) {
+                if (!media_try_native_apps(&snap, perms)) {
                     media_snap_reset(&snap);
-                    (void)media_try_browser_tabs(&snap);
+                    (void)media_try_browser_tabs(&snap, perms);
                 }
             }
             NSMutableString *tsv = [NSMutableString stringWithCapacity:512];

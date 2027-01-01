@@ -174,3 +174,22 @@ uint64_t switchblade_mac_screen_capture_read(uint64_t host, uint8_t *buf, uint64
     (void)host; (void)buf; (void)cap;
     return 0u;
 }
+
+uint64_t switchblade_mac_translate_available(void) {
+    return 0u;
+}
+
+uint64_t switchblade_mac_translate_request(
+    uint64_t host, uint64_t seq,
+    const uint8_t *src, uint64_t src_len,
+    const uint8_t *dst, uint64_t dst_len,
+    const uint8_t *text, uint64_t text_len) {
+    (void)host; (void)seq; (void)src; (void)src_len;
+    (void)dst; (void)dst_len; (void)text; (void)text_len;
+    return 0u;
+}
+
+uint64_t switchblade_mac_translate_read(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0u;
+}

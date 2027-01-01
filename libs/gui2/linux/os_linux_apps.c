@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "os_linux_internal.h"
 #include "os_linux_desktop.h"
+#include "os_linux_scope.h"
 
 // ============================================================================
 // URL / App launching & .desktop scanning + /proc processes
@@ -119,32 +120,41 @@ static bool linux_is_executable_appimage(const char *p, const struct stat *st) {
 // surviving processes detached with zero zombies. When `exact_path` is non-empty, uses execv so
 // PATH is never searched and ENOEXEC never falls back to /bin/sh.
 static bool linux_spawn_detached_watched(const char *exact_path, char *const argv[],
-                                         const char *work_dir, int watch_ms) {
+                                         const char *work_dir, int watch_ms,
+                                         const char *scope_hint) {
     if (!argv || !argv[0] || !argv[0][0]) return false;
     int status_pipe[2];
     if (pipe2(status_pipe, O_CLOEXEC) != 0) return false;
+    OsLinScopeGate gate;
+    os_lin_scope_gate_open(&gate, scope_hint, argv, 0u, false);
 
     pid_t mid = fork();
     if (mid < 0) {
+        os_lin_scope_gate_close_all(&gate);
         close(status_pipe[0]);
         close(status_pipe[1]);
         return false;
     }
     if (mid == 0) {
         close(status_pipe[0]);
+        os_lin_scope_gate_mid_enter(&gate);
         pid_t watcher = fork();
         if (watcher < 0) {
+            os_lin_scope_gate_mid_report(&gate, -1);
             uint8_t ok = 0;
             os_lin_write_all_fd(status_pipe[1], &ok, 1);
             close(status_pipe[1]);
             _exit(1);
         }
         if (watcher > 0) {
+            os_lin_scope_gate_mid_report(&gate, watcher);
             close(status_pipe[1]);
             _exit(0);
         }
         int sfd = os_lin_move_fd_above_stdio_cloexec(status_pipe[1]);
+        int gfd = os_lin_scope_gate_child_take(&gate);
         os_lin_detach_stdio();
+        os_lin_scope_gate_child_wait(gfd);
 
         int exec_pipe[2];
         if (pipe2(exec_pipe, O_CLOEXEC) != 0) {
@@ -231,8 +241,11 @@ static bool linux_spawn_detached_watched(const char *exact_path, char *const arg
     }
 
     close(status_pipe[1]);
+    os_lin_scope_gate_parent_enter(&gate);
     int mid_st = -1;
     pid_t wr = os_lin_waitpid_nointr(mid, &mid_st, 0);
+    bool mid_ok = (wr == mid && WIFEXITED(mid_st) && WEXITSTATUS(mid_st) == 0);
+    (void)os_lin_scope_gate_parent_finish(&gate, mid_ok);
     uint8_t ok = 0;
     struct pollfd pfd = { .fd = status_pipe[0], .events = POLLIN };
     int poll_timeout = (watch_ms > 0 ? watch_ms : 0) + 150;
@@ -248,8 +261,7 @@ static bool linux_spawn_detached_watched(const char *exact_path, char *const arg
         if (nr != 1) ok = 0;
     }
     close(status_pipe[0]);
-    if (wr != mid || !WIFEXITED(mid_st) || WEXITSTATUS(mid_st) != 0) return false;
-    return ok == 1u;
+    return mid_ok && ok == 1u;
 }
 
 // Match macOS and Windows: reject empty, NUL-containing, truncated-UTF-8, or >=4096-byte URLs
@@ -266,11 +278,11 @@ uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len) {
     if (os_lin_debug_on()) fprintf(stderr, "[switchblade] open_url: %s\n", u);
     if (os_lin_has_cmd("xdg-open")) {
         char *argv[] = { (char *)"xdg-open", u, NULL };
-        return linux_spawn_detached_watched(NULL, argv, NULL, 350) ? 1u : 0u;
+        return linux_spawn_detached_watched(NULL, argv, NULL, 350, "xdg-open") ? 1u : 0u;
     }
     if (os_lin_has_cmd("gio")) {
         char *argv[] = { (char *)"gio", (char *)"open", u, NULL };
-        return linux_spawn_detached_watched(NULL, argv, NULL, 350) ? 1u : 0u;
+        return linux_spawn_detached_watched(NULL, argv, NULL, 350, "gio-open") ? 1u : 0u;
     }
     return 0u;
 }
@@ -348,19 +360,19 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
                 os_lin_exec_argv_free(&parsed);
                 return 0u;
             }
-            bool spawned = os_lin_spawn_detached_exec(NULL, parsed.argv, work_dir, in_terminal, parsed.argc);
+            bool spawned = os_lin_spawn_detached_exec_scoped(NULL, parsed.argv, work_dir, in_terminal, parsed.argc, p);
             os_lin_exec_argv_free(&parsed);
             return spawned ? 1u : 0u;
         }
         if (p[0] != '-' && os_lin_has_cmd("gio")) {
             char *gio_argv[] = { (char *)"gio", (char *)"launch", p, NULL };
-            return linux_spawn_detached_watched(NULL, gio_argv, work_dir, 350) ? 1u : 0u;
+            return linux_spawn_detached_watched(NULL, gio_argv, work_dir, 350, p) ? 1u : 0u;
         }
         char dbus_id[256];
         if (dbus_activatable && os_lin_has_cmd("gtk-launch") &&
             os_lin_desktop_path_dbus_id(p, dbus_id, sizeof(dbus_id))) {
             char *gtk_argv[] = { (char *)"gtk-launch", dbus_id, NULL };
-            return linux_spawn_detached_watched(NULL, gtk_argv, work_dir, 350) ? 1u : 0u;
+            return linux_spawn_detached_watched(NULL, gtk_argv, work_dir, 350, p) ? 1u : 0u;
         }
         return 0u;
     }
@@ -373,16 +385,16 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
         if (stat(p, &st) != 0) return 0u;
         if (linux_is_executable_shebang(p, &st)) {
             char *argv[] = { p, NULL };
-            return os_lin_spawn_detached_exec(p, argv, NULL, false, 1u) ? 1u : 0u;
+            return os_lin_spawn_detached_exec_scoped(p, argv, NULL, false, 1u, p) ? 1u : 0u;
         }
         if (linux_is_executable_appimage(p, &st)) {
             char *argv[] = { p, NULL };
-            return linux_spawn_detached_watched(p, argv, NULL, 350) ? 1u : 0u;
+            return linux_spawn_detached_watched(p, argv, NULL, 350, p) ? 1u : 0u;
         }
     }
     if (!os_lin_has_cmd("xdg-open")) return 0u;
     char *xdg_argv[] = { (char *)"xdg-open", p, NULL };
-    return linux_spawn_detached_watched(NULL, xdg_argv, NULL, 350) ? 1u : 0u;
+    return linux_spawn_detached_watched(NULL, xdg_argv, NULL, 350, "xdg-open") ? 1u : 0u;
 }
 
 static void linux_apps_add_dir(Gui2LinuxAppDir *dirs, int *nd, int max_d,

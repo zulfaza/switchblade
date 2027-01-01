@@ -2,7 +2,7 @@
 // - Local timezone UTC offset (localtime_r), atomic 0600 private file write, unlink
 // - libproc fast process + listening TCP port snapshot (<2ms, zero shell forks) with delta % CPU
 // - Safe SIGTERM / SIGKILL process signaling
-// - App catalog discovery (Finder, 5 roots, Cryptex .app symlinks, catalog.tsv v2 cache) & running-apps snapshot
+// - App catalog discovery (Finder, 5 roots, Cryptex .app symlinks, catalog.tsv v3 cache) & running-apps snapshot
 #if !__has_feature(objc_arc)
 #error "libs/switchblade_host/mac requires -fobjc-arc"
 #endif
@@ -226,7 +226,7 @@ uint64_t switchblade_mac_kill_process(uint64_t host, uint64_t pid_u64, uint64_t 
 }
 
 // -----------------------------------------------------------------------------
-// Native macOS App Catalog Discovery (5 roots, Cryptex .app symlinks, catalog.tsv v2 cache)
+// Native macOS App Catalog Discovery (5 roots, Cryptex .app symlinks, catalog.tsv v3 cache)
 // -----------------------------------------------------------------------------
 
 static inline void append_sanitized_ns(NSMutableString *dst, NSString *s) {
@@ -423,11 +423,15 @@ static NSArray<NSString *> *app_dir_names(NSString *dirPath) {
     return names;
 }
 
+static NSString *const kCatalogCacheHeader = @"# switchblade-catalog v3\n";
+
 static void collect_app_bundles(
     NSString *dirPath,
     NSArray<NSString *> *names,
     int rootPrio,
     BOOL allowNested,
+    NSArray<NSString *> *prefLangs,
+    uint64_t langFp,
     NSMutableSet<NSString *> *seenCanon,
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *cacheMap,
     NSSet<NSString *> *runPaths,
@@ -439,8 +443,6 @@ static void collect_app_bundles(
     Gui2AppPathCb changed,
     void *changedCtx
 ) {
-    NSArray<NSString *> *prefLangs = NSLocale.preferredLanguages;
-    uint64_t langFp = sb_app_lang_fingerprint(prefLangs);
     for (NSString *nm in names) {
         NSString *full = [dirPath stringByAppendingPathComponent:nm];
         struct stat st;
@@ -465,6 +467,7 @@ static void collect_app_bundles(
         NSString *stem = [nm substringToIndex:nm.length - 4];
 
         NSString *bid = @"";
+        NSString *title = stem;
         NSString *altsStr = @"";
         NSString *kwsStr = @"";
         int hasIcon = 0;
@@ -472,6 +475,7 @@ static void collect_app_bundles(
         NSArray<NSString *> *cached = cacheMap[canon];
         if (!ignoreCache && cached && cached.count >= 7 && [cached[1] isEqualToString:fp]) {
             bid = cached[2];
+            if (cached[3].length > 0) title = cached[3];
             altsStr = cached[4];
             kwsStr = cached[5];
             hasIcon = [cached[6] intValue];
@@ -493,7 +497,7 @@ static void collect_app_bundles(
                     if ([info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]]) {
                         bid = g2_tsv_field_ns(info[@"CFBundleIdentifier"], 160);
                     }
-                    altsStr = sb_app_collect_alts(canon, info, stem, prefLangs);
+                    altsStr = sb_app_resolve_names(canon, info, stem, prefLangs, &title);
 
                     NSMutableArray<NSString *> *kws = [NSMutableArray array];
                     id kwVal = info[@"MDItemKeywords"];
@@ -518,13 +522,13 @@ static void collect_app_bundles(
                          (bid.length > 0 && [runBids containsObject:bid] && ![stem containsString:@"fix-"]);
 
         [newCacheTsv appendFormat:@"C\t%@\t%lld\t%@\t%@\t%@\t%@\t%@\t%d\n",
-            canon, mtime, fp, bid, g2_tsv_field_ns(stem, 120), altsStr, kwsStr, hasIcon];
+            canon, mtime, fp, bid, g2_tsv_field_ns(title, 120), altsStr, kwsStr, hasIcon];
 
         append_sanitized_ns(outTsv, full);       [outTsv appendString:@"\t"];
         append_sanitized_ns(outTsv, canon);      [outTsv appendString:@"\t"];
         append_sanitized_ns(outTsv, dirPath);    [outTsv appendString:@"\t"];
         append_sanitized_ns(outTsv, bid);        [outTsv appendString:@"\t"];
-        append_sanitized_ns(outTsv, stem);       [outTsv appendString:@"\t"];
+        append_sanitized_ns(outTsv, title);      [outTsv appendString:@"\t"];
         append_sanitized_ns(outTsv, altsStr);    [outTsv appendString:@"\t"];
         append_sanitized_ns(outTsv, kwsStr);     [outTsv appendString:@"\t"];
         [outTsv appendFormat:@"%d\t%d\t%d\t%lld\n", rootPrio, hasIcon, isRunning ? 1 : 0, mtime];
@@ -534,17 +538,18 @@ static void collect_app_bundles(
         if (allowNested && [bid isEqualToString:@"com.apple.dt.Xcode"]) {
             for (NSString *rel in @[@"Contents/Applications", @"Contents/Developer/Applications"]) {
                 NSString *nested = [canon stringByAppendingPathComponent:rel];
-                collect_app_bundles(nested, app_dir_names(nested), rootPrio, NO, seenCanon, cacheMap,
-                                    runPaths, runBids, outTsv, newCacheTsv, cacheDirty, ignoreCache,
-                                    changed, changedCtx);
+                collect_app_bundles(nested, app_dir_names(nested), rootPrio, NO, prefLangs, langFp,
+                                    seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
+                                    cacheDirty, ignoreCache, changed, changedCtx);
             }
         }
     }
 }
 
-static uint64_t scan_app_roots(
+static uint64_t scan_app_roots_for_langs(
     NSString *coreServices, NSArray<NSArray *> *roots,
     NSSet<NSString *> *extraApps, BOOL recordSeen, BOOL saveCache,
+    NSArray<NSString *> *prefLangs,
     const uint8_t *cache_path, uint64_t cache_len, uint64_t ignore_cache,
     uint8_t *buf, uint64_t cap,
     Gui2AppPathCb changed, void *changed_ctx
@@ -558,11 +563,11 @@ static uint64_t scan_app_roots(
             cachePathStr = g2_ns_from_utf8(cache_path, cache_len);
             if (cachePathStr) {
                 NSString *rawCache = [NSString stringWithContentsOfFile:cachePathStr encoding:NSUTF8StringEncoding error:nil];
-                if (rawCache.length > 0) {
+                if ([rawCache hasPrefix:kCatalogCacheHeader]) {
                     for (NSString *line in [rawCache componentsSeparatedByString:@"\n"]) {
                         if (![line hasPrefix:@"C\t"]) continue;
                         NSArray<NSString *> *cols = [line componentsSeparatedByString:@"\t"];
-                        // v2 rows: C canon mtime fp bid stem alts kws hasIcon
+                        // v3 rows: C canon mtime fp bid title alts kws hasIcon
                         if (cols.count >= 9) {
                             cacheMap[cols[1]] = @[cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8]];
                         }
@@ -575,26 +580,28 @@ static uint64_t scan_app_roots(
         NSSet<NSString *> *runBids = nil;
         running_apps_sets(&runPaths, &runBids, NULL);
 
+        NSArray<NSString *> *langs = prefLangs ?: @[];
+        uint64_t langFp = sb_app_lang_fingerprint(langs);
         NSMutableSet<NSString *> *seenCanon = [NSMutableSet set];
         NSMutableString *outTsv = [NSMutableString stringWithCapacity:32768];
-        NSMutableString *newCacheTsv = [NSMutableString stringWithFormat:@"# switchblade-catalog v2\n"];
+        NSMutableString *newCacheTsv = [NSMutableString stringWithString:kCatalogCacheHeader];
         BOOL cacheDirty = (cacheMap.count == 0) || (ignore_cache != 0);
 
         // Finder lives beside CoreServices/Applications, and its Go destinations (AirDrop,
         // iCloud Drive, Recents, etc.) live directly inside Finder.app/Contents/Applications.
         // Visit both before any symlink to them so launch paths stay stable, without recursing
         // into other apps or exposing unrelated system helpers.
-        collect_app_bundles(coreServices, @[@"Finder.app"], 1, NO, seenCanon, cacheMap, runPaths, runBids,
-                            outTsv, newCacheTsv, &cacheDirty, ignore_cache != 0, changed, changed_ctx);
+        collect_app_bundles(coreServices, @[@"Finder.app"], 1, NO, langs, langFp, seenCanon, cacheMap,
+                            runPaths, runBids, outTsv, newCacheTsv, &cacheDirty, ignore_cache != 0, changed, changed_ctx);
         NSString *finderApps = [coreServices stringByAppendingPathComponent:@"Finder.app/Contents/Applications"];
-        collect_app_bundles(finderApps, app_dir_names(finderApps), 1, NO, seenCanon, cacheMap, runPaths, runBids,
-                            outTsv, newCacheTsv, &cacheDirty, ignore_cache != 0, changed, changed_ctx);
+        collect_app_bundles(finderApps, app_dir_names(finderApps), 1, NO, langs, langFp, seenCanon, cacheMap,
+                            runPaths, runBids, outTsv, newCacheTsv, &cacheDirty, ignore_cache != 0, changed, changed_ctx);
 
         for (NSArray *pair in roots) {
             NSString *root = pair[0];
             int prio = [pair[1] intValue];
-            collect_app_bundles(root, app_dir_names(root), prio, YES, seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
-                            &cacheDirty, ignore_cache != 0, changed, changed_ctx);
+            collect_app_bundles(root, app_dir_names(root), prio, YES, langs, langFp, seenCanon, cacheMap,
+                                runPaths, runBids, outTsv, newCacheTsv, &cacheDirty, ignore_cache != 0, changed, changed_ctx);
 
             // Depth-1 non-symlink, non-.app subdirectories (e.g. /Applications/Utilities)
             const char *rootFs = root.fileSystemRepresentation;
@@ -615,8 +622,8 @@ static uint64_t scan_app_roots(
             closedir(d);
             [subdirs sortUsingSelector:@selector(compare:)];
             for (NSString *sub in subdirs) {
-                collect_app_bundles(sub, app_dir_names(sub), prio, YES, seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
-                                &cacheDirty, ignore_cache != 0, changed, changed_ctx);
+                collect_app_bundles(sub, app_dir_names(sub), prio, YES, langs, langFp, seenCanon, cacheMap,
+                                    runPaths, runBids, outTsv, newCacheTsv, &cacheDirty, ignore_cache != 0, changed, changed_ctx);
             }
         }
 
@@ -629,7 +636,7 @@ static uint64_t scan_app_roots(
                 if (!is_extra_running_app_path(ep) || [seenCanon containsObject:ep]) continue;
                 NSUInteger before = seenCanon.count;
                 collect_app_bundles(ep.stringByDeletingLastPathComponent, @[ep.lastPathComponent], 0, NO,
-                                    seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
+                                    langs, langFp, seenCanon, cacheMap, runPaths, runBids, outTsv, newCacheTsv,
                                     &cacheDirty, ignore_cache != 0, changed, changed_ctx);
                 if (seenCanon.count > before) [extraAdded addObject:ep];
             }
@@ -664,6 +671,17 @@ static uint64_t scan_app_roots(
         g2_dataless_leave(dl);
         return written;
     }
+}
+
+static uint64_t scan_app_roots(
+    NSString *coreServices, NSArray<NSArray *> *roots,
+    NSSet<NSString *> *extraApps, BOOL recordSeen, BOOL saveCache,
+    const uint8_t *cache_path, uint64_t cache_len, uint64_t ignore_cache,
+    uint8_t *buf, uint64_t cap,
+    Gui2AppPathCb changed, void *changed_ctx
+) {
+    return scan_app_roots_for_langs(coreServices, roots, extraApps, recordSeen, saveCache, NSLocale.preferredLanguages,
+                                    cache_path, cache_len, ignore_cache, buf, cap, changed, changed_ctx);
 }
 
 // Full catalog scan. ignore_cache rescans every bundle (a manual reload); changed receives the

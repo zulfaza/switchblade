@@ -56,31 +56,10 @@ priv fn view_emit_alias_title(
     view_emit_alias_title_fit(mut vs, title, alias, mask, ry, right, title_limit, selected, layer, clip, x, false)
 }
 
-/// Same as `view_emit_alias_title`, using middle-truncation (with remapped highlight bits) when
-/// `middle` is true and the title overflows its fitted width.
-priv fn view_emit_alias_title_fit(
-    mut vs: LauncherViewState, title: str, alias: str, mask: u64, ry: f32, right: f32,
-    title_limit: f32, selected: bool, layer: u32, clip: ui.Rect, x: f32, middle: bool,
-) -> (f32, bool) needs { TextMeasure } {
-    let ov: u8 = if (layer & ui.QUAD_OVERLAY) != 0 { RUN_OV } else { 0 }
-    let state = if selected { State.Selected } else { State.Rest }
-    let room = std.num.max(right - x - ALIAS_GAP, 0.0)
-    let (badges, badge_w) = alias_badge_layout(alias, room)
-    let show = badge_w > 0.0
-    let limit = std.num.min(title_limit, if show { room - badge_w - ALIAS_GAP } else { room })
-    let natural = view_text_w(title, TYPE_ROW, 0)
-    let (text, hl_mask): (str, u64) = if natural <= limit {
-        (title.clone(), mask)
-    } else if middle && mask != 0 {
-        let (fitted, head_len, tail_start) = view_fit_text_middle_span(title, limit, TYPE_ROW, 0)
-        (fitted, view_remap_middle_hl(mask, head_len, tail_start, "…".len()))
-    } else if middle {
-        (view_fit_text_middle(title, limit, TYPE_ROW, 0), 0)
-    } else {
-        (view_fit_text(title, limit, TYPE_ROW, 0), mask)
-    }
-    let w = if natural > limit { view_text_w(text, TYPE_ROW, 0) } else { natural }
-    let cy = ry + ROW_H * 0.5
+priv fn view_emit_title_run(
+    mut vs: LauncherViewState, text: str, w: f32, hl_mask: u64, x: f32, cy: f32,
+    selected: bool, ov: u8, state: State, clip: ui.Rect,
+) needs { TextMeasure } {
     let r = ui.Rect { x, y: cy - 10.5, w: w + 4.0, h: 21.0 }
     if hl_mask != 0 {
         // Highlight spans are separate runs: keep their accumulated advances inside the title.
@@ -89,11 +68,50 @@ priv fn view_emit_alias_title_fit(
     } else {
         view_text(mut vs, r, clip, text, size: TYPE_ROW, align: ov, ink: if selected { Ink.Title } else { Ink.Text }, state: state)
     }
-    if !show { return (r.right(), false) }
+}
+
+/// Same as `view_emit_alias_title`, using middle-truncation (with remapped highlight bits) when
+/// `middle` is true and the title overflows its fitted width.
+priv fn view_emit_alias_title_fit(
+    mut vs: LauncherViewState, title: str, alias: str, mask: u64, ry: f32, right: f32,
+    title_limit: f32, selected: bool, layer: u32, clip: ui.Rect, x: f32, middle: bool,
+) -> (f32, bool) needs { TextMeasure } {
+    let room = std.num.max(right - x - ALIAS_GAP, 0.0)
+    let (badges, badge_w) = alias_badge_layout(alias, room)
+    view_emit_alias_title_with_badges(mut vs, title, badges, badge_w, room, mask, ry, title_limit, selected, layer, clip, x, middle)
+}
+
+/// `view_emit_alias_title_fit` reusing a precomputed `alias_badge_layout(alias, room)` result.
+priv fn view_emit_alias_title_with_badges(
+    mut vs: LauncherViewState, title: str, badges: Vec<str>, badge_w: f32, room: f32, mask: u64, ry: f32,
+    title_limit: f32, selected: bool, layer: u32, clip: ui.Rect, x: f32, middle: bool,
+) -> (f32, bool) needs { TextMeasure } {
+    let ov: u8 = if (layer & ui.QUAD_OVERLAY) != 0 { RUN_OV } else { 0 }
+    let state = if selected { State.Selected } else { State.Rest }
+    let show = badge_w > 0.0
+    let limit = std.num.min(title_limit, if show { room - badge_w - ALIAS_GAP } else { room })
+    let natural = view_text_w(title, TYPE_ROW, 0)
+    let cy = ry + ROW_H * 0.5
+    let w: f32 = if natural <= limit {
+        view_emit_title_run(mut vs, title, natural, mask, x, cy, selected, ov, state, clip)
+        natural
+    } else if middle {
+        let (fitted, head_len, tail_start, fw) = view_fit_text_middle_span_overflow(title, limit, TYPE_ROW, 0)
+        let hl_mask = if mask != 0 { view_remap_middle_hl(mask, head_len, tail_start, "…".len()) } else { 0 }
+        view_emit_title_run(mut vs, fitted, fw, hl_mask, x, cy, selected, ov, state, clip)
+        fw
+    } else {
+        let fitted = view_fit_text_overflow(title, limit, TYPE_ROW, 0)
+        let fw = if fitted.len() == 0 { 0.0 } else { view_text_w(fitted, TYPE_ROW, 0) }
+        view_emit_title_run(mut vs, fitted, fw, mask, x, cy, selected, ov, state, clip)
+        fw
+    }
+    if !show { return (x + (w + 4.0), false) }
     let bx = x + w + ALIAS_GAP
     let fill = view_glass_themed(vs.th, GlassTone.ChipActive)
+    let single = badges.len() == 1
     for label in badges {
-        let bw = alias_pill_w(label)
+        let bw = if single { badge_w } else { alias_pill_w(label) }
         let badge = ui.Rect { x: bx, y: cy - ALIAS_BADGE_H * 0.5, w: bw, h: ALIAS_BADGE_H }
         view_layer_box(mut vs, badge, clip, layer & ui.QUAD_OVERLAY, badge.h * 0.5, 0.0, fill, ui.Color.clear())
         view_text(mut vs, badge, clip, label, size: TYPE_CHIP, weight: 1, align: 1 | ov, ink: Ink.Quiet, state: state)
@@ -122,7 +140,7 @@ priv fn alias_input_rect(lay: PopLayout) -> ui.Rect {
 }
 
 priv fn alias_prefix_w(draft: str, at: u64) -> f32 needs { TextMeasure } {
-    if at == 0 { 0.0 } else { view_text_w(draft[0..at].clone(), TYPE_LABEL, 0) }
+    if at == 0 { 0.0 } else { view_text_w(draft[0..at], TYPE_LABEL, 0) }
 }
 
 /// Horizontal scroll offset for the alias field so the caret stays visible on long drafts.
@@ -161,7 +179,7 @@ priv fn alias_field(mut vs: LauncherViewState, ed: AliasEditorState, lay: PopLay
     let x = alias_prefix_w(ed.draft, lo)
     if hi > lo {
         let sel = line.offset(x - sx - 1.0, 0.0).with_w(alias_prefix_w(ed.draft, hi) - x + 2.0)
-        view_layer_box(mut vs, sel, text_clip, LAYER_OV, 3.0, 0.0, view_glass_themed(vs.th, GlassTone.AccentFill), ui.Color.clear())
+        view_layer_box(mut vs, sel, text_clip, LAYER_OV, 3.0, 0.0, view_glass_themed(vs.th, GlassTone.TextSelection), ui.Color.clear())
     } else {
         let caret = line.inset_xy(0.0, 2.0).offset(if lo == 0 { -2.0 } else { x - sx + 1.0 }, 0.0).with_w(1.5)
         view_layer_box(mut vs, caret, text_clip, LAYER_OV, 0.75, 0.0, view_glass_themed(vs.th, GlassTone.Caret), ui.Color.clear())

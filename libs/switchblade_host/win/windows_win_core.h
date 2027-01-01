@@ -111,6 +111,74 @@ static inline uint32_t wm_resolve_app_frame_pid(uint32_t frame_pid, uint32_t cor
     return 0u;
 }
 
+// Bounded cache remembering the last distinct CoreWindow PID hosted by an ApplicationFrameWindow.
+// Windows detaches the CoreWindow child while a Store app is minimized, so a row snapshotted while
+// open keeps the app's CoreWindow PID after the frame becomes iconic (#1863).
+#define WM_APP_FRAME_CACHE_CAP 64u
+
+typedef struct {
+    uint64_t wid;
+    uint32_t frame_pid;
+    uint32_t core_pid;
+} WmAppFrameEntry;
+
+typedef struct {
+    WmAppFrameEntry entries[WM_APP_FRAME_CACHE_CAP];
+    uint32_t next;
+} WmAppFrameCache;
+
+static inline void wm_app_frame_cache_put(WmAppFrameCache *c, uint64_t wid,
+                                          uint32_t frame_pid, uint32_t core_pid) {
+    if (!c || wid == 0u || frame_pid == 0u || core_pid == 0u || core_pid == frame_pid) return;
+    for (uint32_t i = 0u; i < WM_APP_FRAME_CACHE_CAP; i++) {
+        if (c->entries[i].wid == wid) {
+            c->entries[i].frame_pid = frame_pid;
+            c->entries[i].core_pid = core_pid;
+            return;
+        }
+    }
+    uint32_t slot = c->next % WM_APP_FRAME_CACHE_CAP;
+    c->entries[slot] = (WmAppFrameEntry){ wid, frame_pid, core_pid };
+    c->next = (slot + 1u) % WM_APP_FRAME_CACHE_CAP;
+}
+
+static inline uint32_t wm_app_frame_cache_get(const WmAppFrameCache *c, uint64_t wid,
+                                              uint32_t frame_pid) {
+    if (!c || wid == 0u || frame_pid == 0u) return 0u;
+    for (uint32_t i = 0u; i < WM_APP_FRAME_CACHE_CAP; i++) {
+        if (c->entries[i].wid == wid && c->entries[i].frame_pid == frame_pid) {
+            return c->entries[i].core_pid;
+        }
+    }
+    return 0u;
+}
+
+static inline void wm_app_frame_cache_remove(WmAppFrameCache *c, uint64_t wid) {
+    if (!c || wid == 0u) return;
+    for (uint32_t i = 0u; i < WM_APP_FRAME_CACHE_CAP; i++) {
+        if (c->entries[i].wid == wid) {
+            c->entries[i] = (WmAppFrameEntry){ 0u, 0u, 0u };
+            return;
+        }
+    }
+}
+
+// True when a live ApplicationFrameWindow matches `expected_pid` across minimize/restore
+// transitions: either its attached CoreWindow matches, it was snapshotted while minimized under
+// `frame_pid` and later restored, or it is now minimized with its CoreWindow detached and its
+// last observed CoreWindow PID matches `expected_pid` (#1863).
+static inline int wm_app_frame_matches_pid(uint32_t expected_pid, uint32_t frame_pid,
+                                           uint32_t core_pid, int is_iconic,
+                                           uint32_t remembered_core_pid) {
+    if (expected_pid == 0u || frame_pid == 0u) return 0;
+    if (core_pid != 0u && core_pid != frame_pid) {
+        return (expected_pid == core_pid || expected_pid == frame_pid) ? 1 : 0;
+    }
+    if (expected_pid == frame_pid) return 1;
+    if (is_iconic && remembered_core_pid != 0u && expected_pid == remembered_core_pid) return 1;
+    return 0;
+}
+
 // Only Focus may fall back to another visible window of the same process when the selected handle
 // is stale. Close and Minimize must target the exact (wid, pid) window so a closed selection never
 // redirects to a sibling window.

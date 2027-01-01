@@ -20,10 +20,13 @@ pub struct AppRecord {
     pub alts_ws: Vec<u64>
     pub kws_lower: Vec<str>
     pub kws_ws: Vec<u64>
+    pub pinyin: Vec<PinyinKey>
     pub root_prio: u8
     pub has_icon: bool
     pub is_running: bool
     pub mtime_s: i64
+    /// True when the Windows scanner verified an APPEXECLINK alias for a packaged AppsFolder app.
+    pub can_run_as_admin: bool = false
 }
 
 pub struct CatalogIndex {
@@ -66,7 +69,7 @@ priv struct CatAppInput { path: str, canon_path: str, parent_dir: str, bundle_id
 priv fn cat_make_app(input: CatAppInput, root_prio: u8, has_icon: bool, is_running: bool, mtime_s: i64, home: str) -> AppRecord {
     let title_lower = idx_lower(input.title)
     let (cm, bm) = ascii_masks(title_lower)
-    let ws = compute_word_starts(input.title)
+    let ws = compute_word_starts_for(input.title, title_lower)
     let alts: Vec<str> = []
     let alts_lower: Vec<str> = []
     let alts_ws: Vec<u64> = []
@@ -75,10 +78,11 @@ priv fn cat_make_app(input: CatAppInput, root_prio: u8, has_icon: bool, is_runni
             let p = std.text.trim(part)
             if p.len() > 0 {
                 let ps = p.clone()
-                let pl = std.text.lower(ps)
+                let pl = idx_lower(ps)
+                let pws = compute_word_starts_for(ps, pl)
                 alts.push(ps)
                 alts_lower.push(pl)
-                alts_ws.push(compute_word_starts(p))
+                alts_ws.push(pws)
             }
         }
     }
@@ -87,6 +91,15 @@ priv fn cat_make_app(input: CatAppInput, root_prio: u8, has_icon: bool, is_runni
     if input.kws_space.len() > 0 {
         for kw in split_query_terms(input.kws_space) {
             if kw.len() > 0 { kws_lower.push(kw.clone()); kws_ws.push(compute_word_starts(kw)) }
+        }
+    }
+    let pinyin: Vec<PinyinKey> = []
+    if pinyin_has_cjk(input.title) {
+        if pinyin_build_key(input.title, false) is .Some(pk) { pinyin.push(pk) }
+    }
+    for alt in alts {
+        if pinyin_has_cjk(alt) {
+            if pinyin_build_key(alt, true) is .Some(pk) { pinyin.push(pk) }
         }
     }
     let dir_display = if path_dir_is_system_apps(input.parent_dir) {
@@ -111,6 +124,7 @@ priv fn cat_make_app(input: CatAppInput, root_prio: u8, has_icon: bool, is_runni
         alts_ws,
         kws_lower,
         kws_ws,
+        pinyin,
         root_prio,
         has_icon,
         is_running,
@@ -180,7 +194,11 @@ pub fn CatalogIndex.parse_tsv(raw: str, home: str) -> CatalogIndex {
             let has_icon = cols[8] == "1"
             let is_running = cols[9] == "1"
             let mtime_s = std.num.parse_i64(cols[10]) ?? 0
-            raw_apps.push(cat_make_app(CatAppInput { path: cols[0].clone(), canon_path: cols[1].clone(), parent_dir: cols[2].clone(), bundle_id: cols[3].clone(), title: cols[4].clone(), alts_pipe: cols[5].clone(), kws_space: cols[6].clone() }, prio, has_icon, is_running, mtime_s, home))
+            let app = cat_make_app(CatAppInput { path: cols[0].clone(), canon_path: cols[1].clone(), parent_dir: cols[2].clone(), bundle_id: cols[3].clone(), title: cols[4].clone(), alts_pipe: cols[5].clone(), kws_space: cols[6].clone() }, prio, has_icon, is_running, mtime_s, home)
+            if cols.len() >= 12 && cols[11] == "1" && is_win_appsfolder_runas_spec(app.path) {
+                app.can_run_as_admin = true
+            }
+            raw_apps.push(app)
         }
     }
     cat_finalize_dedupe(raw_apps, home)
@@ -354,7 +372,9 @@ pub fn CatalogIndex.demo_for(platform: Platform) -> CatalogIndex {
             _ => continue
         }
         let path = if id.contains("!") { "shell:AppsFolder\\$id" } else { id.clone() }
-        cat.apps[i] = cat_make_app(CatAppInput { path: path.clone(), canon_path: path.clone(), parent_dir: "Apps", bundle_id: id.clone(), title: name.clone(), alts_pipe: aliases.clone(), kws_space: "" }, app.root_prio, true, app.is_running, app.mtime_s, "")
+        let mapped = cat_make_app(CatAppInput { path: path.clone(), canon_path: path.clone(), parent_dir: "Apps", bundle_id: id.clone(), title: name.clone(), alts_pipe: aliases.clone(), kws_space: "" }, app.root_prio, true, app.is_running, app.mtime_s, "")
+        if id == "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App" { mapped.can_run_as_admin = true }
+        cat.apps[i] = mapped
     }
     cat
 }

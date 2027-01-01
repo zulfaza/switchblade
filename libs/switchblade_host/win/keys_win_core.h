@@ -8,13 +8,20 @@
 #include "../mac/double_tap_core.h"
 
 // Matches Win32 virtual-key codes (checked via _Static_assert in keys_win.c).
+#define SB_WIN_VK_TAB      0x09u
 #define SB_WIN_VK_SHIFT    0x10u
 #define SB_WIN_VK_CONTROL  0x11u
 #define SB_WIN_VK_MENU     0x12u
+#define SB_WIN_VK_CAPITAL  0x14u
 #define SB_WIN_VK_ESCAPE   0x1Bu
+#define SB_WIN_VK_DELETE   0x2Eu
+#define SB_WIN_VK_B        0x42u
 #define SB_WIN_VK_L        0x4Cu
 #define SB_WIN_VK_LWIN     0x5Bu
 #define SB_WIN_VK_RWIN     0x5Cu
+#define SB_WIN_VK_F1       0x70u
+#define SB_WIN_VK_F12      0x7Bu
+#define SB_WIN_VK_F20      0x83u
 #define SB_WIN_VK_F23      0x86u
 #define SB_WIN_VK_LSHIFT   0xA0u
 #define SB_WIN_VK_RSHIFT   0xA1u
@@ -73,10 +80,20 @@ static inline uint32_t sb_win_vk_mod_bit(uint32_t vk) {
     }
 }
 
+// Maps a HyperkeyKey index (bits 4-7 of switchblade_mac_hyperkey_set config) to its Win32 VK.
+// 0 Caps Lock, 1 Right Ctrl, 2 Right Alt, 3 Right Shift; unknown values fall back to Caps Lock.
+static inline uint32_t sb_win_hyper_vk(uint32_t key) {
+    if (key == 1u) return SB_WIN_VK_RCONTROL;
+    if (key == 2u) return SB_WIN_VK_RMENU;
+    if (key == 3u) return SB_WIN_VK_RSHIFT;
+    return SB_WIN_VK_CAPITAL;
+}
+
 // True when at least one opt-in feature requires the shared WH_KEYBOARD_LL hook thread.
 static inline bool sb_win_keys_hook_wanted(bool hyper_on, bool cmd_tab_on, bool copilot_on,
-                                           uint32_t double_tap_mod, bool recorder_on) {
-    return hyper_on || cmd_tab_on || copilot_on || double_tap_mod != 0u || recorder_on;
+                                           uint32_t double_tap_mod, bool recorder_on,
+                                           bool override_on) {
+    return hyper_on || cmd_tab_on || copilot_on || double_tap_mod != 0u || recorder_on || override_on;
 }
 
 typedef struct {
@@ -360,4 +377,205 @@ static inline SbWinRecorderAction sb_win_recorder_step(SbWinRecorderState *st, b
     act.win_held = true;
     act.mods = other | SB_WIN_MOD_CTRL;
     return act;
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in WH_KEYBOARD_LL override table for user-confirmed Windows-owned hotkeys (#1619).
+// Used only after RegisterHotKey fails for a binding the user explicitly confirmed overriding.
+// ---------------------------------------------------------------------------
+#define SB_WIN_OVERRIDE_MAX 32u
+
+typedef struct {
+    uint32_t id;
+    uint32_t vk;
+    uint32_t mods; // portable SB_WIN_MOD_* bits (CMD=Ctrl, SHIFT=Shift, ALT=Alt, CTRL=Win)
+} SbWinOverrideSlot;
+
+typedef struct {
+    SbWinOverrideSlot slots[SB_WIN_OVERRIDE_MAX];
+    uint32_t count;
+} SbWinOverrideMap;
+
+typedef struct {
+    // 256-bit bitmap of VKs whose key-down was swallowed by an override chord, so auto-repeats
+    // are suppressed and the matching key-up is swallowed even if modifiers lifted first.
+    uint64_t swallowed[4];
+} SbWinOverrideState;
+
+typedef struct {
+    uint32_t vk;
+    uint32_t mods; // exact portable SB_WIN_MOD_* mask currently held in the OS
+    bool down;
+    bool injected;
+    bool recorder_active;
+    bool headless;
+    bool hyper_held;
+    bool hyper_shift;  // true when Hyperkey's "Include Shift" option is on
+    bool is_hyper_key; // true when `vk` is the configured Hyperkey itself
+} SbWinOverrideEvent;
+
+// Portable SB_WIN_MOD_* bits contributed by holding Hyperkey (Ctrl+Alt+Win, plus optional Shift).
+static inline uint32_t sb_win_hyper_mods(bool include_shift) {
+    uint32_t m = SB_WIN_MOD_CMD | SB_WIN_MOD_ALT | SB_WIN_MOD_CTRL;
+    if (include_shift) m |= SB_WIN_MOD_SHIFT;
+    return m;
+}
+
+typedef struct {
+    bool swallow;
+    bool send_mask;
+    uint32_t fire_id; // 0 when no hotkey should fire
+} SbWinOverrideAction;
+
+static inline bool sb_win_override_is_fkey(uint32_t vk) {
+    return vk >= SB_WIN_VK_F1 && vk <= SB_WIN_VK_F20;
+}
+
+// True for chords that must never be overridden via WH_KEYBOARD_LL: kernel/winlogon chords,
+// OS window-switcher Tab chords, Escape (including Ctrl+Shift+Esc), bare F12, mask VKs, and
+// bare modifier keys.
+static inline bool sb_win_override_hard_blocked(uint32_t vk, uint32_t mods) {
+    if (vk == 0u || vk >= 256u) return true;
+    if (sb_win_vk_mod_bit(vk) != 0u) return true;
+    if (vk == SB_WIN_VK_ESCAPE || vk == 0xE8u || vk == 0xFCu) return true;
+    uint32_t m = mods & SB_WIN_SUMMON_MOD_MASK;
+    if (vk == SB_WIN_VK_F12 && m == 0u) return true;
+    if (vk == SB_WIN_VK_L && m == SB_WIN_MOD_CTRL) return true;
+    if (vk == SB_WIN_VK_DELETE && m == (SB_WIN_MOD_CMD | SB_WIN_MOD_ALT)) return true;
+    if (vk == SB_WIN_VK_B && m == (SB_WIN_MOD_CTRL | SB_WIN_MOD_CMD | SB_WIN_MOD_SHIFT)) return true;
+    if (vk == SB_WIN_VK_TAB) {
+        uint32_t primary = m & (SB_WIN_MOD_CMD | SB_WIN_MOD_ALT | SB_WIN_MOD_CTRL);
+        if (primary == SB_WIN_MOD_ALT || primary == SB_WIN_MOD_CTRL) return true;
+        if (m == (SB_WIN_MOD_CMD | SB_WIN_MOD_ALT)) return true;
+    }
+    return false;
+}
+
+static inline void sb_win_override_map_clear(SbWinOverrideMap *map) {
+    for (uint32_t i = 0u; i < SB_WIN_OVERRIDE_MAX; i++) {
+        map->slots[i] = (SbWinOverrideSlot){ 0u, 0u, 0u };
+    }
+    map->count = 0u;
+}
+
+static inline uint32_t sb_win_override_map_find(const SbWinOverrideMap *map, uint32_t vk, uint32_t mods) {
+    if (!map) return 0u;
+    uint32_t n = map->count <= SB_WIN_OVERRIDE_MAX ? map->count : SB_WIN_OVERRIDE_MAX;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (map->slots[i].vk == vk && map->slots[i].mods == mods) return map->slots[i].id;
+    }
+    return 0u;
+}
+
+// Add or replace `id` with `(vk, mods)`. Rejects hard-blocked chords, modifier-free non-F-keys,
+// unknown modifier bits, duplicate chords owned by another id, and a full table.
+static inline bool sb_win_override_map_bind(SbWinOverrideMap *map, uint32_t id, uint32_t vk, uint32_t mods) {
+    if (!map || id == 0u || id > 0x7FFFFFFFu) return false;
+    if ((mods & ~SB_WIN_SUMMON_MOD_MASK) != 0u) return false;
+    if (sb_win_override_hard_blocked(vk, mods)) return false;
+    bool has_primary = (mods & (SB_WIN_MOD_CMD | SB_WIN_MOD_ALT | SB_WIN_MOD_CTRL)) != 0u;
+    if (!has_primary && !sb_win_override_is_fkey(vk)) return false;
+    uint32_t n = map->count <= SB_WIN_OVERRIDE_MAX ? map->count : SB_WIN_OVERRIDE_MAX;
+    uint32_t existing = SB_WIN_OVERRIDE_MAX;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (map->slots[i].id == id) {
+            existing = i;
+        } else if (map->slots[i].vk == vk && map->slots[i].mods == mods) {
+            return false;
+        }
+    }
+    if (existing < SB_WIN_OVERRIDE_MAX) {
+        map->slots[existing] = (SbWinOverrideSlot){ .id = id, .vk = vk, .mods = mods };
+        return true;
+    }
+    if (n >= SB_WIN_OVERRIDE_MAX) return false;
+    map->slots[n] = (SbWinOverrideSlot){ .id = id, .vk = vk, .mods = mods };
+    map->count = n + 1u;
+    return true;
+}
+
+static inline bool sb_win_override_map_unbind(SbWinOverrideMap *map, uint32_t id) {
+    if (!map || id == 0u) return false;
+    uint32_t n = map->count <= SB_WIN_OVERRIDE_MAX ? map->count : SB_WIN_OVERRIDE_MAX;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (map->slots[i].id == id) {
+            uint32_t last = n - 1u;
+            map->slots[i] = map->slots[last];
+            map->slots[last] = (SbWinOverrideSlot){ 0u, 0u, 0u };
+            map->count = last;
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline void sb_win_override_reset(SbWinOverrideState *st) {
+    st->swallowed[0] = 0u;
+    st->swallowed[1] = 0u;
+    st->swallowed[2] = 0u;
+    st->swallowed[3] = 0u;
+}
+
+static inline bool sb_win_override_has_pending(const SbWinOverrideState *st) {
+    return (st->swallowed[0] | st->swallowed[1] | st->swallowed[2] | st->swallowed[3]) != 0u;
+}
+
+static inline bool sb_win_override_is_swallowed(const SbWinOverrideState *st, uint32_t vk) {
+    if (vk >= 256u) return false;
+    return (st->swallowed[vk >> 6u] & (1uLL << (vk & 63u))) != 0u;
+}
+
+static inline void sb_win_override_set_swallowed(SbWinOverrideState *st, uint32_t vk, bool on) {
+    if (vk >= 256u) return;
+    uint64_t bit = 1uLL << (vk & 63u);
+    if (on) st->swallowed[vk >> 6u] |= bit;
+    else st->swallowed[vk >> 6u] &= ~bit;
+}
+
+// Step the override-hotkey state machine for one WH_KEYBOARD_LL event.
+// Modifier keys always pass through so they can never stick. On the initial matching key-down,
+// send_mask requests UI_WIN_MASK_VK (0xE8) whenever Win or Alt is held so releasing them does not
+// open the Start menu or focus a menu bar. Auto-repeats stay swallowed without re-firing.
+static inline SbWinOverrideAction sb_win_override_step(SbWinOverrideState *st,
+                                                       const SbWinOverrideMap *map,
+                                                       SbWinOverrideEvent ev) {
+    const SbWinOverrideAction pass = { .swallow = false, .send_mask = false, .fire_id = 0u };
+    if (ev.injected || ev.vk == 0u || ev.vk >= 256u) return pass;
+    if (ev.headless) {
+        sb_win_override_reset(st);
+        return pass;
+    }
+    if (sb_win_vk_mod_bit(ev.vk) != 0u || ev.is_hyper_key) return pass;
+
+    if (!ev.down) {
+        if (sb_win_override_is_swallowed(st, ev.vk)) {
+            sb_win_override_set_swallowed(st, ev.vk, false);
+            return (SbWinOverrideAction){ .swallow = true, .send_mask = false, .fire_id = 0u };
+        }
+        return pass;
+    }
+
+    if (ev.recorder_active || !map || map->count == 0u) {
+        sb_win_override_set_swallowed(st, ev.vk, false);
+        return pass;
+    }
+    // Hyperkey defers injecting Ctrl+Alt+Win(+Shift) until a chord key passes through, so fold its
+    // virtual modifiers in here for matching while only masking Win/Alt actually down in the OS (#1864).
+    uint32_t os_mods = ev.mods & SB_WIN_SUMMON_MOD_MASK;
+    uint32_t m = os_mods | (ev.hyper_held ? sb_win_hyper_mods(ev.hyper_shift) : 0u);
+    if (sb_win_override_hard_blocked(ev.vk, m)) {
+        sb_win_override_set_swallowed(st, ev.vk, false);
+        return pass;
+    }
+    uint32_t id = sb_win_override_map_find(map, ev.vk, m);
+    if (id == 0u) {
+        sb_win_override_set_swallowed(st, ev.vk, false);
+        return pass;
+    }
+    if (sb_win_override_is_swallowed(st, ev.vk)) {
+        return (SbWinOverrideAction){ .swallow = true, .send_mask = false, .fire_id = 0u };
+    }
+    sb_win_override_set_swallowed(st, ev.vk, true);
+    bool mask = (os_mods & (SB_WIN_MOD_CTRL | SB_WIN_MOD_ALT)) != 0u;
+    return (SbWinOverrideAction){ .swallow = true, .send_mask = mask, .fire_id = id };
 }

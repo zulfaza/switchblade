@@ -5,10 +5,11 @@
 extern void os_lin_wl_offer_register(const OsLinWlOfferOps *ops, void *ctx);
 
 typedef struct {
-    int    fd;
-    size_t total;
-    bool   hold_open;
-    int    hold_ms;
+    int            fd;
+    const uint8_t *data;
+    size_t         total;
+    bool           hold_open;
+    int            hold_ms;
 } MockOfferWriterArg;
 
 static void *mock_offer_writer_main(void *arg) {
@@ -26,7 +27,8 @@ static void *mock_offer_writer_main(void *arg) {
     while (sent < wa->total) {
         size_t step = wa->total - sent;
         if (step > sizeof(chunk)) step = sizeof(chunk);
-        ssize_t w = write(wa->fd, chunk, step);
+        const uint8_t *src = wa->data ? (wa->data + sent) : chunk;
+        ssize_t w = write(wa->fd, src, step);
         if (w > 0) { sent += (size_t)w; continue; }
         if (w < 0 && errno == EINTR) continue;
         // Reader closed pipe early (e.g. oversize guard triggered EPIPE).
@@ -109,6 +111,17 @@ static bool mock_offer_receive(void *ctx, uint64_t expected_gen, const char *mim
 
     const uint8_t *src = is_png ? m->png_data : m->text_data;
     size_t len = is_png ? m->png_len : m->text_len;
+    if (src && len > 32768u) {
+        MockOfferWriterArg *wa = (MockOfferWriterArg *)calloc(1, sizeof(*wa));
+        CHECK(wa != NULL);
+        wa->fd = fcntl(write_fd, F_DUPFD_CLOEXEC, 0);
+        CHECK(wa->fd >= 0);
+        wa->data = src;
+        wa->total = len;
+        CHECK(pthread_create(&m->last_th, NULL, mock_offer_writer_main, wa) == 0);
+        m->has_th = true;
+        return true;
+    }
     size_t off = 0;
     while (src && off < len) {
         ssize_t w = write(write_fd, src + off, len - off);
@@ -523,6 +536,40 @@ static void test_wl_data_device_offer_poll(const char *root) {
     CHECK(n == 15u && memcmp(buf, "forced-wl-paste", 15u) == 0);
     CHECK(count_lines(logp) > 0);
     unsetenv("SWITCHBLADE_WL_PASTE_POLL");
+
+    // 20b. #1597: offer clipboard_sync matches CLIP_POLL_CAP (262,149) across re-summon offers.
+    {
+        const size_t poll_cap = 262149u;
+        uint8_t *big_in = (uint8_t *)malloc(300000u);
+        uint8_t *big_out = (uint8_t *)malloc(poll_cap);
+        CHECK(big_in != NULL && big_out != NULL);
+        const size_t lens[] = { 65535u, 65536u, 262148u, 262149u, 300000u };
+        uint64_t g = 200u;
+        for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+            memset(big_in, 'a', lens[i]);
+            m.text_data = big_in; m.text_len = lens[i];
+            mock_offer_set(&m, g++, true, false, "text/plain;charset=utf-8\n");
+            CHECK(switchblade_mac_clipboard_sync(1) == 1u);
+            mock_offer_join(&m);
+            mock_offer_set(&m, g++, true, false, "text/plain;charset=utf-8\n");
+            CHECK(switchblade_mac_clipboard_poll(1, big_out, poll_cap) == 0u);
+            mock_offer_join(&m);
+        }
+        // New offer differing only at byte 65,536 is recorded after syncing a 200,000-byte clip.
+        memset(big_in, 'a', 200000u);
+        m.text_data = big_in; m.text_len = 200000u;
+        mock_offer_set(&m, g++, true, false, "text/plain;charset=utf-8\n");
+        CHECK(switchblade_mac_clipboard_sync(1) == 1u);
+        mock_offer_join(&m);
+        big_in[65536u] = 'b';
+        mock_offer_set(&m, g++, true, false, "text/plain;charset=utf-8\n");
+        CHECK(switchblade_mac_clipboard_poll(1, big_out, poll_cap) == 200000u);
+        CHECK(big_out[65536u] == 'b');
+        mock_offer_join(&m);
+        m.text_data = NULL; m.text_len = 0;
+        free(big_out);
+        free(big_in);
+    }
 
     // 21. Even before an offer provider is registered, no_data_control sync skips spawning wl-paste.
     os_lin_wl_offer_register(NULL, NULL);

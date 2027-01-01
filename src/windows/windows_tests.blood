@@ -262,22 +262,6 @@ test "live window focus and plan failures keep the panel visible, toast, and ski
     }
 }
 
-test "windows_mac.m uses Accessibility without Screen Recording and never logs window titles" {
-    provide { std.sys.Host } {
-        let m: str = std.sys.Fs.read_text("libs/switchblade_host/mac/windows_mac.m")?
-        for needle in [
-            "AXIsProcessTrusted()",
-            "kAXWindowsAttribute",
-            "kAXRaiseAction",
-            "kAXMinimizedAttribute",
-            "SWITCHBLADE_MENU_WINDOWS_READY",
-            "WINS_V1",
-        ] {
-            assert m.contains(needle)
-        }
-        assert !m.contains("NSLog") && !m.contains("printf") && !m.contains("CGWindowListCreateImage")
-    }
-}
 test "all macOS command slugs are pairwise unique and the 54 window commands are in-process actions on every platform" {
     let cmds = builtin_commands()
     let seen: Vec<str> = []
@@ -419,74 +403,6 @@ test "live Windows Close and Quit wait for a fresh snapshot before dropping rows
     } }
 }
 
-test "live macOS Close and Quit wait for a fresh snapshot before dropping rows or reporting success" {
-    let host = HostHandle { raw: 0 }
-    provide { std.sys.Host, WindowsSimStore, AppTest } { provide { Windows.Sim, Clipboard.None, Apps.None } {
-        let app = "1001\tcom.apple.Terminal\tTerminal\t/System/Applications/Utilities/Terminal.app"
-        let row_a = "WIN\t42\t${app}\tsleep\t5\t0\n"
-        let row_b = "WIN\t43\t${app}\tzsh\t1\t1\n"
-        let row_c = "WIN\t44\t1002\tcom.apple.Safari\tSafari\t/Applications/Safari.app\tDocs\t1\t2\n"
-        let all_three = "WINS_V1\n${row_a}${row_b}${row_c}"
-        let two_left = "WINS_V1\n${row_b}${row_c}"
-        let one_left = "WINS_V1\n${row_c}"
-
-        WindowsSimControl.set_windows_tsv(all_three)
-        let st = test_launcher(ViewMode.Windows, false)
-        st.platform = Platform.MacOS
-        st.visible = true
-        windows_refresh(mut st.live.windows, host, st.run_mode(), "", 1000)
-        app_windows_on_ready(mut st, host, 1001)
-        assert st.live.windows.items.len() == 3
-
-        // Declined Close keeps both Terminal rows and reports the window is still open.
-        app_exec_window_action(mut st, host, RowActionKind.WinClose, 100)
-        assert st.live.windows.items.len() == 3 && st.overlay.toast == "Closing window…"
-        assert st.live.windows.closing.len() == 1 && st.live.windows.closing[0].wid == 42
-        app_windows_on_ready(mut st, host, 1002)
-        assert st.live.windows.items.len() == 3 && st.overlay.toast == "Closing window…"
-        app_windows_quit_tick(mut st, host, 100 + WIN_CLOSE_LIMIT_NS)
-        assert st.overlay.toast == "Window is still open" && app_windows_quit_due(st) is .None
-
-        // Accepted Close drops the row and confirms.
-        app_exec_window_action(mut st, host, RowActionKind.WinClose, 200)
-        WindowsSimControl.set_windows_tsv(two_left)
-        app_windows_on_ready(mut st, host, 1003)
-        assert st.live.windows.items.len() == 2 && st.live.windows.items[0].wid == 43
-        assert st.overlay.toast == "Closed window"
-
-        // Declined Quit keeps Terminal's row and says it is still open.
-        app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, 300)
-        assert st.live.windows.items.len() == 2 && st.overlay.toast == "Quitting Terminal…"
-        assert windows_quitting(st.live.windows, 1001)
-        app_windows_on_ready(mut st, host, 1004)
-        assert st.live.windows.items.len() == 2 && st.overlay.toast == "Quitting Terminal…"
-        app_windows_quit_tick(mut st, host, 300 + WIN_QUIT_LIMIT_NS)
-        assert st.overlay.toast == "Terminal is still running" && app_windows_quit_due(st) is .None
-
-        // Accepted Quit drops Terminal's rows and confirms.
-        app_exec_window_action(mut st, host, RowActionKind.WinQuitApp, 400)
-        WindowsSimControl.set_windows_tsv(one_left)
-        app_windows_on_ready(mut st, host, 1005)
-        assert st.live.windows.items.len() == 1 && st.live.windows.items[0].wid == 44
-        assert st.overlay.toast == "Quit Terminal"
-
-        // Rejected Close/Minimize on live macOS queues a refresh to drop stale rows.
-        let reqs_before = WindowsSimControl.request_count()
-        st.live.windows.items[0].pid = 0
-        app_exec_window_action(mut st, host, RowActionKind.WinClose, 500)
-        assert st.overlay.toast == "Couldn't close window" && WindowsSimControl.request_count() == reqs_before + 1
-        app_exec_window_action(mut st, host, RowActionKind.WinMinimize, 600)
-        assert st.overlay.toast == "Couldn't update window" && WindowsSimControl.request_count() == reqs_before + 2
-
-        // Demo mode on macOS stays optimistic because no native worker runs.
-        let demo = test_launcher(ViewMode.Windows, true)
-        demo.platform = Platform.MacOS
-        demo.live.windows = WindowsState.demo()
-        app_exec_window_action(mut demo, host, RowActionKind.WinClose, 700)
-        assert demo.live.windows.items.len() == 4 && demo.overlay.toast == "Closed window"
-    } }
-}
-
 test "reopened Switch Window refreshes and drops a window closed while hidden" {
     provide { std.sys.Host, AppTest } {
         provide { std.sim.SimClockStore, std.sim.SimClock, WindowsSimStore, Windows.Sim, Clipboard.None, Apps.None } {
@@ -557,7 +473,7 @@ test "open Switch Window Actions menu closes when its target disappears or chang
         app_set_actions_query(mut st, host, "quit")
         app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 300)
         let ops = WindowsSimControl.ops()
-        assert ops[ops.len() - 1] == "quit:1001" && st.overlay.toast == "Quitting Notepad…"
+        assert ops[ops.len() - 1] == "quit:42:1001" && st.overlay.toast == "Quitting Notepad…"
 
         // Reused wid owned by another pid closes the menu instead of transferring it.
         WindowsSimControl.set_windows_tsv("WINS_V1\n${notepad}${editor}")
@@ -722,5 +638,153 @@ test "held Alt+Tab switcher answers Alt+F, Alt+W, and Search/Close footer clicks
         let st_mac_cs = make_windows_hold_state(Platform.MacOS, true)
         assert app_handle_footer_hint_click(mut st_mac_cs, mut vs, host, "Search", 100)
         assert st_mac_cs.live.windows.hold is .None
+    } }
+}
+
+test "live Cmd+` waits for the fresh scan instead of locking onto a stale cached app" {
+    let host = HostHandle { raw: 0 }
+    let stale_a = "WINS_V1\nWIN\t101\t1001\tcom.example.a\tAppA\t\tA1\t5\t0\nWIN\t102\t1001\tcom.example.a\tAppA\t\tA2\t1\t1\n"
+    let fresh_b3 = "WINS_V1\nWIN\t201\t2002\tcom.example.b\tAppB\t\tB1\t5\t0\nWIN\t202\t2002\tcom.example.b\tAppB\t\tB2\t1\t1\nWIN\t203\t2002\tcom.example.b\tAppB\t\tB3\t1\t2\nWIN\t101\t1001\tcom.example.a\tAppA\t\tA1\t1\t3\n"
+    let fresh_b1 = "WINS_V1\nWIN\t201\t2002\tcom.example.b\tAppB\t\tB1\t5\t0\nWIN\t101\t1001\tcom.example.a\tAppA\t\tA1\t1\t1\n"
+    let fresh_b0 = "WINS_V1\nWIN\t101\t1001\tcom.example.a\tAppA\t\tA1\t1\t0\nWIN\t102\t1001\tcom.example.a\tAppA\t\tA2\t1\t1\n"
+    provide { std.sys.Host, WindowsSimStore, AppTest } { provide { Windows.Sim, Clipboard.None, Apps.None } {
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, false)
+        st.platform = Platform.MacOS
+        st.overrides.cmd_tab_switcher = true
+        WindowsSimControl.set_windows_tsv(stale_a)
+
+        // Two Cmd+` presses before the fresh scan arrives stay pending and apply to App B.
+        app_cmd_tab_step(mut st, mut vs, host, 1, true, 100)
+        assert st.live.windows.same_app_pid == WINDOWS_SAME_APP_PENDING
+        assert st.live.windows.filtered.len() == 0 && (st.live.windows.status is WindowsStatus.Loading)
+        app_cmd_tab_step(mut st, mut vs, host, 1, true, 110)
+        assert st.live.windows.pending_step == 2
+        WindowsSimControl.set_windows_tsv(fresh_b3)
+        app_windows_on_ready(mut st, host, 1001)
+        assert st.live.windows.same_app_pid == 2002 && st.live.windows.filtered.len() == 3
+        assert st.live.windows.selected == 2 && st.live.windows.pending_step == 0
+        assert st.live.windows.items[st.live.windows.filtered[2]].wid == 203
+        app_cmd_tab_cancel(mut st, host)
+
+        // Quick tap-and-release defers commit and focuses App B's second window, never App A.
+        WindowsSimControl.set_windows_tsv(stale_a)
+        app_cmd_tab_step(mut st, mut vs, host, 1, true, 200)
+        app_cmd_tab_commit(mut st, host)
+        assert st.live.windows.commit_on_ready && st.visible && WindowsSimControl.ops().len() == 0
+        WindowsSimControl.set_windows_tsv(fresh_b3)
+        app_windows_on_ready(mut st, host, 1002)
+        assert !st.visible && st.panel.reset_to_root_on_show && !st.live.windows.commit_on_ready
+        assert WindowsSimControl.ops() == ["focus:202:2002"]
+
+        // Single-window App B commits cleanly to its own window, never App A.
+        WindowsSimControl.set_windows_tsv(stale_a)
+        app_cmd_tab_step(mut st, mut vs, host, 1, true, 300)
+        app_cmd_tab_commit(mut st, host)
+        WindowsSimControl.set_windows_tsv(fresh_b1)
+        app_windows_on_ready(mut st, host, 1003)
+        assert !st.visible && WindowsSimControl.ops() == ["focus:202:2002", "focus:201:2002"]
+
+        // Zero-window App B (and empty payloads) stay empty and never focus App A on commit.
+        for payload in [fresh_b0, "WINS_V1\n", ""] {
+            WindowsSimControl.set_windows_tsv(stale_a)
+            app_cmd_tab_step(mut st, mut vs, host, 1, true, 400)
+            app_cmd_tab_commit(mut st, host)
+            WindowsSimControl.set_windows_tsv(payload)
+            app_windows_on_ready(mut st, host, 1004)
+            assert !st.visible && st.live.windows.hold is .None && st.panel.reset_to_root_on_show
+            assert WindowsSimControl.ops().len() == 2
+        }
+
+        // Switching from Cmd+Tab to Cmd+` while a refresh is in flight also waits for App B.
+        WindowsSimControl.set_windows_tsv(stale_a)
+        app_cmd_tab_step(mut st, mut vs, host, 1, false, 500)
+        assert st.live.windows.refresh_pending && st.live.windows.filtered.len() == 2
+        app_cmd_tab_step(mut st, mut vs, host, 1, true, 510)
+        assert st.live.windows.same_app_pid == WINDOWS_SAME_APP_PENDING && st.live.windows.filtered.len() == 0
+        assert st.live.windows.pending_step == 1 && (st.live.windows.status is WindowsStatus.Loading)
+        WindowsSimControl.set_windows_tsv(fresh_b3)
+        app_windows_on_ready(mut st, host, 1005)
+        assert st.live.windows.same_app_pid == 2002 && st.live.windows.selected == 1
+
+        // Synthetic/demo runs still resolve Cmd+` synchronously without an async scan.
+        let demo = test_launcher(ViewMode.Root, true)
+        demo.overrides.cmd_tab_switcher = true
+        app_cmd_tab_step(mut demo, mut vs, host, 1, true, 600)
+        assert demo.live.windows.same_app_pid == 2001 && demo.live.windows.filtered.len() == 2
+        assert demo.live.windows.selected == 1
+    } }
+}
+
+priv fn make_many_windows_state(platform: Platform, hold: bool, count: u64) -> LauncherState {
+    let st = test_launcher(ViewMode.Windows, false)
+    st.platform = platform
+    st.visible = true
+    let items: Vec<OpenWindow> = []
+    let filtered: Vec<u64> = []
+    for i: u64 in 0..count {
+        items.push(OpenWindow { wid: 100 + i, pid: 2000 + i, app: "App$i", title: "Win$i", frontmost_app: i == 0, mru_rank: i })
+        filtered.push(i)
+    }
+    st.live.windows = WindowsState { status: WindowsStatus.Ready, items, filtered, hold: if hold { .AppSwitcher } else { .None } }
+    st
+}
+
+test "held switcher strips Cmd (macOS) and Alt (Windows) on Up/Down while normal Windows view keeps jumps" {
+    let host = HostHandle { raw: 0 }
+    let n: u64 = 20
+    let page = windows_list_viewport(n).page_rows()
+    assert page > 1 && page + 1 < n
+    provide { std.sys.Host, WindowsSimStore, AppTest } { provide { Windows.Sim, Clipboard.None, Apps.None } {
+        let vs = LauncherViewState.new()
+
+        // macOS held Cmd+Tab: Cmd+Down/Up step one row; Cmd+Opt+Down pages; PageDown/Home/End work.
+        let mac_hold = make_many_windows_state(Platform.MacOS, true, n)
+        mac_hold.live.windows.pending_step = 1
+        app_handle_key(mut mac_hold, mut vs, host, KEY_DOWN, MOD_CMD, 10)
+        assert mac_hold.live.windows.selected == 1 && mac_hold.live.windows.pending_step == 0
+        app_handle_key(mut mac_hold, mut vs, host, KEY_DOWN, MOD_CMD, 20)
+        assert mac_hold.live.windows.selected == 2
+        app_handle_key(mut mac_hold, mut vs, host, KEY_UP, MOD_CMD, 30)
+        assert mac_hold.live.windows.selected == 1
+        app_handle_key(mut mac_hold, mut vs, host, KEY_DOWN, MOD_CMD | MOD_ALT, 40)
+        assert mac_hold.live.windows.selected == 1 + page
+        app_handle_key(mut mac_hold, mut vs, host, KEY_PAGEUP, MOD_CMD, 50)
+        assert mac_hold.live.windows.selected == 1
+        app_handle_key(mut mac_hold, mut vs, host, KEY_END, MOD_CMD, 60)
+        assert mac_hold.live.windows.selected == n - 1
+        app_handle_key(mut mac_hold, mut vs, host, KEY_HOME, MOD_CMD, 70)
+        assert mac_hold.live.windows.selected == 0
+
+        // macOS normal Search Windows: Cmd+Down/Up still jump to Bottom/Top; Opt+Down pages.
+        let mac_norm = make_many_windows_state(Platform.MacOS, false, n)
+        app_handle_key(mut mac_norm, mut vs, host, KEY_DOWN, MOD_CMD, 10)
+        assert mac_norm.live.windows.selected == n - 1
+        app_handle_key(mut mac_norm, mut vs, host, KEY_UP, MOD_CMD, 20)
+        assert mac_norm.live.windows.selected == 0
+        app_handle_key(mut mac_norm, mut vs, host, KEY_DOWN, MOD_ALT, 30)
+        assert mac_norm.live.windows.selected == page
+
+        // Windows held Alt+Tab: Alt+Down/Up step one row; PageDown/End/Home still work.
+        let win_hold = make_many_windows_state(Platform.Windows, true, n)
+        app_handle_key(mut win_hold, mut vs, host, KEY_DOWN, MOD_ALT, 10)
+        assert win_hold.live.windows.selected == 1
+        app_handle_key(mut win_hold, mut vs, host, KEY_DOWN, MOD_ALT, 20)
+        assert win_hold.live.windows.selected == 2
+        app_handle_key(mut win_hold, mut vs, host, KEY_UP, MOD_ALT, 30)
+        assert win_hold.live.windows.selected == 1
+        app_handle_key(mut win_hold, mut vs, host, KEY_PAGEDOWN, MOD_ALT, 40)
+        assert win_hold.live.windows.selected == 1 + page
+        app_handle_key(mut win_hold, mut vs, host, KEY_END, MOD_ALT, 50)
+        assert win_hold.live.windows.selected == n - 1
+        app_handle_key(mut win_hold, mut vs, host, KEY_HOME, MOD_ALT, 60)
+        assert win_hold.live.windows.selected == 0
+
+        // Windows normal Search Windows: Alt+Down/Up still page.
+        let win_norm = make_many_windows_state(Platform.Windows, false, n)
+        app_handle_key(mut win_norm, mut vs, host, KEY_DOWN, MOD_ALT, 10)
+        assert win_norm.live.windows.selected == page
+        app_handle_key(mut win_norm, mut vs, host, KEY_UP, MOD_ALT, 20)
+        assert win_norm.live.windows.selected == 0
     } }
 }

@@ -18,12 +18,21 @@ priv const GIF_UPLOAD_MAX_DIM: u32 = 480
 priv const GIF_GRID_MIN_STEP_MS: u32 = 40
 /// Maximum frame decodes (including initial frame 0) per tick.
 priv const GIF_MAX_DECODES_PER_TICK: u64 = 6
+/// Maximum frames one tile may skip through in a single tick to keep real-time speed.
+priv const GIF_MAX_CATCHUP_PER_ENTRY: u64 = 4
 /// Maximum new GIF files read from disk per tick.
 priv const GIF_MAX_LOADS_PER_TICK: u64 = 4
 /// Soft wall-clock decode budget per tick (always allows at least one tile to make progress).
 priv const GIF_TICK_BUDGET_NS: u64 = 6_000_000
 /// Cap on remembered unreadable/oversized paths so they fall back to still thumbnails cleanly.
 priv const GIF_FAILED_CAP: u64 = 256
+/// Files larger than 64 KiB stream one frame window at a time via `Fs.read_at` into the shared
+/// `GifAnimPool.read_buf` instead of pinning the full compressed file in every active slot.
+priv const GIF_STREAM_MIN_BYTES: u64 = 64 * 1024
+/// Initial `Fs.read_at` window size when streaming a GIF frame.
+priv const GIF_STREAM_CHUNK_BYTES: u64 = 64 * 1024
+/// Release `read_buf` after decoding a frame whose window grew past this cap.
+priv const GIF_STREAM_KEEP_BYTES: u64 = 256 * 1024
 
 /// One active visible GIF bound to a reserved GPU image slot.
 pub struct GifAnimEntry {
@@ -33,8 +42,10 @@ pub struct GifAnimEntry {
     pub upload_w: u32 = 0
     pub upload_h: u32 = 0
     pub uploaded: bool = false
-    /// Monotonic deadline for the next frame advance, or `0` when still/finished.
+    /// Monotonic deadline for the next grid redraw/advance (capped by `GIF_GRID_MIN_STEP_MS`), or `0` when still/finished.
     pub next_due_ns: u64 = 0
+    /// Unclamped monotonic deadline when the currently decoded frame expires in real time, or `0` when still/finished.
+    pub frame_due_ns: u64 = 0
 }
 
 /// Active animated GIF pool owned by `GifState`.
@@ -43,6 +54,8 @@ pub struct GifAnimPool {
     pub failed: Vec<str> = []
     pub scratch: GifLzwScratch = GifLzwScratch {}
     pub upload_buf: Vec<u8> = []
+    /// Shared frame-window buffer for streamed GIFs (`> GIF_STREAM_MIN_BYTES`).
+    pub read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     /// True when visible tiles were deferred past the per-tick load budget.
     pub pending_load: bool = false
 }
@@ -72,6 +85,13 @@ priv fn gif_anim_is_failed(pool: GifAnimPool, path: str) -> bool {
         if pool.failed[i] == path { return true }
     }
     false
+}
+
+/// True when an unloaded live GIF tile cannot be served by `GifAnimPool` (failed to open/upload or
+/// all `GIF_SLOT_COUNT` slots are occupied by visible tiles) and should fall back to `ICON_GIF_THUMB`.
+@budget(max_heap_allocs: 0)
+priv fn gif_anim_needs_thumb(pool: GifAnimPool, path: str) -> bool {
+    gif_anim_is_failed(pool, path) || pool.entries.len() >= GIF_SLOT_COUNT
 }
 
 priv fn gif_anim_mark_failed(mut pool: GifAnimPool, path: str) {
@@ -104,6 +124,7 @@ pub fn GifAnimPool.release_all(mut pool: GifAnimPool, host: HostHandle) needs { 
     pool.failed = []
     pool.scratch = GifLzwScratch {}
     pool.upload_buf = []
+    pool.read_buf = std.bytes.Bytes.new()
     pool.pending_load = false
 }
 
@@ -159,10 +180,15 @@ priv fn gif_anim_upload(host: HostHandle, slot: u32, canvas: [u8], w: u32, h: u3
 }
 
 @budget(max_heap_allocs: 0)
-priv fn gif_anim_next_due(now_ns: u64, delay_ms: u32, done: bool, reduced_motion: bool) -> u64 {
+priv fn gif_anim_frame_due(base_ns: u64, delay_ms: u32, done: bool, reduced_motion: bool) -> u64 {
     if done || reduced_motion { return 0 }
-    let step_ms = std.num.max(delay_ms, GIF_GRID_MIN_STEP_MS).to_u64()
-    now_ns + step_ms * 1_000_000
+    base_ns + delay_ms.to_u64() * 1_000_000
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gif_anim_redraw_due(now_ns: u64, frame_due_ns: u64, done: bool, reduced_motion: bool) -> u64 {
+    if done || reduced_motion { return 0 }
+    std.num.max(frame_due_ns, now_ns + GIF_GRID_MIN_STEP_MS.to_u64() * 1_000_000)
 }
 
 /// Earliest wakeup (ms) needed for visible GIF playback or a pending online search debounce,
@@ -207,22 +233,24 @@ priv fn gif_hit_path(g: GifState, raw_ix: u64) -> str {
     }
 }
 
-/// Collect up to `GIF_SLOT_COUNT` visible local or cached GIF paths, placing the selected tile first.
+/// Collect up to `GIF_SLOT_COUNT` visible, non-failed local or cached GIF paths, placing the
+/// selected tile first. Uses `SCROLL_FADE_TOP` to match `render_gif_view` so fade-strip tiles do
+/// not fall back to `ICON_GIF_THUMB`.
 priv fn gif_visible_paths(g: GifState, selected: u64, scroll_y: f32) -> Vec<str> {
     let out: Vec<str> = []
     let n = std.num.min(g.hits.len(), g.layout.tiles.len())
     if n == 0 { return out }
     let vp_h = LIST_BOTTOM - LIST_TOP
-    if selected < n && gif_tile_visible(g.layout.tiles[selected], scroll_y, vp_h, 0.0) {
+    if selected < n && gif_tile_visible(g.layout.tiles[selected], scroll_y, vp_h, SCROLL_FADE_TOP) {
         let p = gif_hit_path(g, g.hits[selected])
-        if p.len() > 0 { out.push(p) }
+        if p.len() > 0 && !gif_anim_is_failed(g.anim, p) { out.push(p) }
     }
     for i in 0..n {
         if out.len() >= GIF_SLOT_COUNT { break () }
         if i == selected { continue }
-        if gif_tile_visible(g.layout.tiles[i], scroll_y, vp_h, 0.0) {
+        if gif_tile_visible(g.layout.tiles[i], scroll_y, vp_h, SCROLL_FADE_TOP) {
             let p = gif_hit_path(g, g.hits[i])
-            if p.len() > 0 && !gif_paths_contains(out, p) { out.push(p) }
+            if p.len() > 0 && !gif_anim_is_failed(g.anim, p) && !gif_paths_contains(out, p) { out.push(p) }
         }
     }
     out
@@ -249,9 +277,74 @@ priv fn gif_anim_evict_offscreen(mut pool: GifAnimPool, host: HostHandle, visibl
     }
 }
 
-priv fn gif_anim_open_first(path: str, mut scratch: GifLzwScratch) -> Option<GifDecoder> needs { std.sys.Fs } {
+/// Append from `fd` starting at `base_off + buf.len()` until `buf[start_rel..]` holds a complete
+/// next GIF step or EOF is reached. Returns `false` on I/O error or if exceeding `GIF_MAX_FILE_BYTES`.
+priv fn gif_anim_fill_window(fd: std.os.Fd, base_off: u64, start_rel: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let want = GIF_STREAM_CHUNK_BYTES
+    while !gif_window_ready(buf.view_of(), start_rel) {
+        let have = buf.len()
+        if have >= GIF_MAX_FILE_BYTES { return false }
+        let ask = std.num.min(want, GIF_MAX_FILE_BYTES - have)
+        let got = (try std.sys.Fs.read_at(fd, base_off + have, ask, mut buf)).ok() ?? return false
+        if got < ask { break () }
+        if want < 1024 * 1024 { want = want * 2 }
+    }
+    true
+}
+
+priv fn gif_anim_open_streamed(path: str, sz: u64, mut scratch: GifLzwScratch, mut read_buf: std.bytes.Bytes) -> Option<GifDecoder> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.Read)).ok() ?? return .None
+    read_buf.clear()
+    let got_opt = (try std.sys.Fs.read_at(fd, 0, GIF_STREAM_CHUNK_BYTES, mut read_buf)).ok()
+    let out: Option<GifDecoder> = if got_opt is .Some(got) && GifDecoder.open_stream(read_buf.view_of(), sz) is .Ok(dec) {
+        if got < GIF_STREAM_CHUNK_BYTES || gif_anim_fill_window(fd, 0, dec.cursor, mut read_buf) {
+            let res = gif_step_window(mut dec, read_buf.view_of(), 0, mut scratch)
+            if res is .Ok(.Some(GifStepOutcome.Frame)) { .Some(dec) } else { .None }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    if read_buf.len() > GIF_STREAM_KEEP_BYTES { read_buf = std.bytes.Bytes.new() }
+    out
+}
+
+priv fn gif_anim_next_frame(
+    path: str,
+    mut dec: GifDecoder,
+    mut scratch: GifLzwScratch,
+    mut read_buf: std.bytes.Bytes,
+) -> Result<GifStepOutcome, GifDecodeError> needs { std.sys.Fs } {
+    if !dec.streamed { return GifDecoder.next_frame(mut dec, mut scratch) }
+    if dec.done { return .Ok(.Done) }
+    let fd = (try std.sys.Fs.open(path, std.sys.OpenHow.Read)).ok() ?? return .Err(.Truncated)
+    let out: Result<GifStepOutcome, GifDecodeError> = .Err(.BadBlock)
+    for _attempt in 0..2 {
+        let base = dec.cursor
+        read_buf.clear()
+        if !gif_anim_fill_window(fd, base, 0, mut read_buf) {
+            out = .Err(.Truncated)
+            break ()
+        }
+        match gif_step_window(mut dec, read_buf.view_of(), base, mut scratch) {
+            .Ok(.Some(step)) => { out = .Ok(step); break () }
+            .Ok(.None) => continue
+            .Err(e) => { out = .Err(e); break () }
+        }
+    }
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+    if read_buf.len() > GIF_STREAM_KEEP_BYTES { read_buf = std.bytes.Bytes.new() }
+    out
+}
+
+priv fn gif_anim_open_first(path: str, mut scratch: GifLzwScratch, mut read_buf: std.bytes.Bytes) -> Option<GifDecoder> needs { std.sys.Fs } {
     let sz = gif_file_size(path)
     if sz == 0 || sz > GIF_MAX_FILE_BYTES { return .None }
+    if sz > GIF_STREAM_MIN_BYTES {
+        return gif_anim_open_streamed(path, sz, mut scratch, mut read_buf)
+    }
     let bytes = (try std.sys.Fs.read(path)).ok() ?? return .None
     if bytes.len() > GIF_MAX_FILE_BYTES { return .None }
     let .Ok(dec) = GifDecoder.open(move bytes) else { return .None }
@@ -264,8 +357,8 @@ priv fn app_gif_leave(mut st: LauncherState, host: HostHandle) needs { Panel, Ht
     app_gif_online_cancel_all(mut st, host)
     gif_online_clear_error(mut st.live.gif.online)
     if st.live.gif.anim.entries.len() > 0 || st.live.gif.anim.failed.len() > 0 ||
-        st.live.gif.anim.upload_buf.len() > 0 || st.live.gif.anim.scratch.prefix.len() > 0 ||
-        st.live.gif.anim.pending_load {
+        st.live.gif.anim.upload_buf.len() > 0 || st.live.gif.anim.read_buf.len() > 0 ||
+        st.live.gif.anim.scratch.prefix.len() > 0 || st.live.gif.anim.pending_load {
         GifAnimPool.release_all(mut st.live.gif.anim, host)
     }
 }
@@ -290,42 +383,73 @@ priv fn app_gif_anim_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) 
         if gif_anim_find(st.live.gif.anim, path) is .Some(ei) {
             if st.live.gif.anim.entries[ei].decoder.done {
                 st.live.gif.anim.entries[ei].next_due_ns = 0
+                st.live.gif.anim.entries[ei].frame_due_ns = 0
                 continue
             }
             if reduced {
                 st.live.gif.anim.entries[ei].next_due_ns = 0
+                st.live.gif.anim.entries[ei].frame_due_ns = 0
                 continue
             }
             let due = st.live.gif.anim.entries[ei].next_due_ns
             if due == 0 {
                 // Re-arm after Reduce Motion is turned back off.
                 let dms = st.live.gif.anim.entries[ei].decoder.delay_ms
-                st.live.gif.anim.entries[ei].next_due_ns = gif_anim_next_due(now_ns, dms, false, false)
+                let fdue = gif_anim_frame_due(now_ns, dms, false, false)
+                st.live.gif.anim.entries[ei].frame_due_ns = fdue
+                st.live.gif.anim.entries[ei].next_due_ns = gif_anim_redraw_due(now_ns, fdue, false, false)
                 continue
             }
             if now_ns < due { continue }
             let over_time = decodes > 0 && std.sys.Clock.now() - start_ns >= GIF_TICK_BUDGET_NS
             if decodes >= GIF_MAX_DECODES_PER_TICK || over_time { continue }
-            let step = GifDecoder.next_frame(mut st.live.gif.anim.entries[ei].decoder, mut st.live.gif.anim.scratch)
-            decodes += 1
-            match step {
-                .Ok(GifStepOutcome.Frame { delay_ms, .. }) => {
-                    let slot = st.live.gif.anim.entries[ei].slot
-                    let w = st.live.gif.anim.entries[ei].decoder.width
-                    let h = st.live.gif.anim.entries[ei].decoder.height
-                    if gif_anim_upload(host, slot, st.live.gif.anim.entries[ei].decoder.canvas.view_of(), w, h, mut st.live.gif.anim.upload_buf) is .Some((uw, uh)) {
-                        st.live.gif.anim.entries[ei].upload_w = uw
-                        st.live.gif.anim.entries[ei].upload_h = uh
-                        st.live.gif.anim.entries[ei].uploaded = true
-                        changed = true
+            // Advance through expired frames at their real delay, uploading only the latest one so
+            // fast GIFs (>25 fps) keep real-time speed without exceeding the 25 fps redraw cap.
+            let fdue = if st.live.gif.anim.entries[ei].frame_due_ns > 0 { st.live.gif.anim.entries[ei].frame_due_ns } else { due }
+            let last_delay = st.live.gif.anim.entries[ei].decoder.delay_ms
+            let decoded_any = false
+            let stepped: u64 = 0
+            while fdue <= now_ns && stepped < GIF_MAX_CATCHUP_PER_ENTRY && decodes < GIF_MAX_DECODES_PER_TICK {
+                if decodes > 0 && std.sys.Clock.now() - start_ns >= GIF_TICK_BUDGET_NS { break () }
+                let step = gif_anim_next_frame(path, mut st.live.gif.anim.entries[ei].decoder, mut st.live.gif.anim.scratch, mut st.live.gif.anim.read_buf)
+                decodes += 1
+                stepped += 1
+                match step {
+                    .Ok(GifStepOutcome.Frame { delay_ms, .. }) => {
+                        decoded_any = true
+                        last_delay = delay_ms
+                        fdue = gif_anim_frame_due(fdue, delay_ms, false, false)
+                        if st.live.gif.anim.entries[ei].decoder.done { break () }
                     }
-                    let done = st.live.gif.anim.entries[ei].decoder.done
-                    st.live.gif.anim.entries[ei].next_due_ns = gif_anim_next_due(now_ns, delay_ms, done, false)
+                    .Ok(GifStepOutcome.Done) | .Err(_) => {
+                        st.live.gif.anim.entries[ei].decoder.done = true
+                        break ()
+                    }
                 }
-                .Ok(GifStepOutcome.Done) | .Err(_) => {
-                    st.live.gif.anim.entries[ei].decoder.done = true
-                    st.live.gif.anim.entries[ei].next_due_ns = 0
+            }
+            if decoded_any {
+                let slot = st.live.gif.anim.entries[ei].slot
+                let w = st.live.gif.anim.entries[ei].decoder.width
+                let h = st.live.gif.anim.entries[ei].decoder.height
+                if gif_anim_upload(host, slot, st.live.gif.anim.entries[ei].decoder.canvas.view_of(), w, h, mut st.live.gif.anim.upload_buf) is .Some((uw, uh)) {
+                    st.live.gif.anim.entries[ei].upload_w = uw
+                    st.live.gif.anim.entries[ei].upload_h = uh
+                    st.live.gif.anim.entries[ei].uploaded = true
+                    changed = true
                 }
+            }
+            let done = st.live.gif.anim.entries[ei].decoder.done
+            if done {
+                st.live.gif.anim.entries[ei].frame_due_ns = 0
+                st.live.gif.anim.entries[ei].next_due_ns = 0
+                if st.live.gif.anim.entries[ei].uploaded {
+                    GifDecoder.release_buffers(mut st.live.gif.anim.entries[ei].decoder)
+                }
+            } else {
+                // Drop excess backlog after a long stall instead of fast-forwarding indefinitely.
+                let next_fdue = if fdue <= now_ns { gif_anim_frame_due(now_ns, last_delay, false, false) } else { fdue }
+                st.live.gif.anim.entries[ei].frame_due_ns = next_fdue
+                st.live.gif.anim.entries[ei].next_due_ns = gif_anim_redraw_due(now_ns, next_fdue, false, false)
             }
         } else if !gif_anim_is_failed(st.live.gif.anim, path) && st.live.gif.anim.entries.len() < GIF_SLOT_COUNT {
             let over_time = decodes > 0 && std.sys.Clock.now() - start_ns >= GIF_TICK_BUDGET_NS
@@ -337,17 +461,23 @@ priv fn app_gif_anim_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) 
             if slot == 0 { continue }
             loads += 1
             decodes += 1
-            let .Some(dec) = gif_anim_open_first(path, mut st.live.gif.anim.scratch) else {
+            let .Some(dec) = gif_anim_open_first(path, mut st.live.gif.anim.scratch, mut st.live.gif.anim.read_buf) else {
                 gif_anim_mark_failed(mut st.live.gif.anim, path)
+                if visible.len() >= GIF_SLOT_COUNT { pending = true }
+                changed = true
                 continue
             }
             let w = dec.width
             let h = dec.height
             let .Some((uw, uh)) = gif_anim_upload(host, slot, dec.canvas.view_of(), w, h, mut st.live.gif.anim.upload_buf) else {
                 gif_anim_mark_failed(mut st.live.gif.anim, path)
+                if visible.len() >= GIF_SLOT_COUNT { pending = true }
+                changed = true
                 continue
             }
-            let due = gif_anim_next_due(now_ns, dec.delay_ms, dec.done, reduced)
+            if dec.done { GifDecoder.release_buffers(mut dec) }
+            let fdue = gif_anim_frame_due(now_ns, dec.delay_ms, dec.done, reduced)
+            let due = gif_anim_redraw_due(now_ns, fdue, dec.done, reduced)
             st.live.gif.anim.entries.push(GifAnimEntry {
                 path: path.clone(),
                 slot,
@@ -356,6 +486,7 @@ priv fn app_gif_anim_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) 
                 upload_h: uh,
                 uploaded: true,
                 next_due_ns: due,
+                frame_due_ns: fdue,
             })
             changed = true
         }

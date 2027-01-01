@@ -198,21 +198,34 @@ test "the history view tells a search with no matches apart from an empty histor
         h.filtered = calc_history_filter(h.items, "zzz")
         assert h.filtered.len() == 0
         let miss = LauncherViewState.new()
-        render_calc_history_view(mut miss, GlassConfig {}, h, "zzz", 21.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        render_calc_history_view(mut miss, GlassConfig {}, h, true, "zzz", 21.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
         let miss_txt = bytes_into_str(miss.text)
         assert std.text.contains(miss_txt, "No matching calculations") && std.text.contains(miss_txt, "Try another expression or result")
         assert !std.text.contains(miss_txt, "No calculations yet")
 
+        let miss_off = LauncherViewState.new()
+        render_calc_history_view(mut miss_off, GlassConfig {}, h, false, "zzz", 21.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        let miss_off_txt = bytes_into_str(miss_off.text)
+        assert std.text.contains(miss_off_txt, "No matching calculations")
+        assert !std.text.contains(miss_off_txt, "Calculator History recording is off")
+
         let first = LauncherViewState.new()
-        render_calc_history_view(mut first, GlassConfig {}, CalcHistory.new(), "", 0.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        render_calc_history_view(mut first, GlassConfig {}, CalcHistory.new(), true, "", 0.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
         let first_txt = bytes_into_str(first.text)
         assert std.text.contains(first_txt, "No calculations yet") && std.text.contains(first_txt, "Copy or paste a result to start your history")
         assert !std.text.contains(first_txt, "No matching calculations")
 
+        let paused = LauncherViewState.new()
+        render_calc_history_view(mut paused, GlassConfig {}, CalcHistory.new(), false, "", 0.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        let paused_txt = bytes_into_str(paused.text)
+        assert std.text.contains(paused_txt, "Calculator History recording is off")
+        assert std.text.contains(paused_txt, "Turn on Record Calculator History in Settings to save results")
+        assert !std.text.contains(paused_txt, "No calculations yet")
+
         let hit = LauncherViewState.new()
         LauncherViewState.settle_motion(mut hit)
         h.filtered = calc_history_filter(h.items, "btc")
-        render_calc_history_view(mut hit, GlassConfig {}, h, "btc", 21.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        render_calc_history_view(mut hit, GlassConfig {}, h, true, "btc", 21.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
         let hit_txt = bytes_into_str(hit.text)
         assert std.text.contains(hit_txt, "€45,567.13") && !std.text.contains(hit_txt, "No matching calculations")
         assert !hit.footer_hits.any(|fh: FooterHit| -> bool { fh.label == "Delete" })
@@ -220,7 +233,7 @@ test "the history view tells a search with no matches apart from an empty histor
         let all = LauncherViewState.new()
         LauncherViewState.settle_motion(mut all)
         h.filtered = calc_history_filter(h.items, "")
-        render_calc_history_view(mut all, GlassConfig {}, h, "", 0.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
+        render_calc_history_view(mut all, GlassConfig {}, h, true, "", 0.0, 0, 0.0, 1_795_608_000, opts, ActionsMenuState {}, "", full_clip)
         assert all.footer_hits.any(|fh: FooterHit| -> bool { fh.label == "Delete" })
     }
 }
@@ -373,5 +386,303 @@ test "calculator history keeps entries and reports when delete or clear cannot s
         assert ok.calc_history.items.len() == 5 && ok.overlay.toast == ""
         app_exec_calc_history_action(mut ok, host, RowActionKind.CalcHistoryClear, 600)
         assert ok.calc_history.items.len() == 0 && ok.calc_history.filtered.len() == 0 && ok.selected == 0
+    }
+}
+
+test "Record Calculator History defaults on, round-trips CH only when off, and stays independent of Clipboard History (#1681)" {
+    let d = OverrideStore.new()
+    assert d.record_calc_history
+    assert !OverrideStore.encode_tsv(d).contains("CH\t")
+
+    d.record_calc_history = false
+    let enc = OverrideStore.encode_tsv(d)
+    assert enc.contains("CH\t0\n")
+    let back = OverrideStore.decode_tsv(enc)
+    assert !back.record_calc_history && back.clip_enabled
+
+    let on_again = OverrideStore.decode_tsv("SWITCHBLADE_OVERRIDES_V2\nCH\t1\n")
+    assert on_again.record_calc_history
+    assert !OverrideStore.encode_tsv(on_again).contains("CH\t")
+}
+
+test "turning Record Calculator History off skips memory and disk writes while keeping copy, paste, and clear working (#1681)" {
+    provide { std.sys.Host, AppTest } {
+        let pid = std.sys.Process.pid()
+        let tmp = "${std.sys.temp_dir()}/sb-calc-toggle-test-$pid"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let iso_home = resolve_store_home("/Users/demo", tmp)
+        let hist_path = host_data_path(iso_home, "calc-history.tsv")
+        let ov_path = host_config_path(iso_home, "overrides.tsv")
+
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+
+            // Demo/non-live mode never writes overrides.tsv or calc-history.tsv.
+            let demo = test_launcher(ViewMode.Root, true)
+            demo.home = iso_home.clone()
+            app_record_calc_history_row(mut demo, mkrow(DisplayRowKind.Calc, "84", "Calculator", "84", "12 * 7", false), 100)
+            assert demo.calc_history.items.len() == 1
+            assert (try std.sys.Fs.lstat(hist_path)).is_err()
+            app_toggle_record_calc_history(mut demo, host, 110)
+            assert !demo.overrides.record_calc_history
+            assert (try std.sys.Fs.lstat(ov_path)).is_err()
+
+            // Live mode: disabling recording persists and leaves Clipboard History recording on.
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = iso_home.clone()
+            st.live.rates = demo.live.rates.clone()
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert st.is_live() && st.overrides.record_calc_history && st.clipboard.recording
+
+            app_toggle_record_calc_history(mut st, host, 200)
+            assert !st.overrides.record_calc_history && st.clipboard.recording && st.overrides.clip_enabled
+            assert st.overlay.toast == "Calculator History recording off"
+            assert !load_override_store(iso_home).record_calc_history
+
+            // Copy math, paste unit conversion, and copy currency conversion still work with zero history writes.
+            ch_type(mut st, mut vs, host, "12 * 7")
+            assert st.rows.len() >= 1 && st.rows[0].kind is DisplayRowKind.Calc && st.rows[0].copy_text == "84"
+            app_exec_root_action(mut st, mut vs, host, 0, primary_action_for_row(st.rows[0], false), 300)
+            assert !st.visible
+
+            ch_type(mut st, mut vs, host, "12 km to mi")
+            assert st.rows.len() >= 1 && st.rows[0].kind is DisplayRowKind.Convert && st.rows[0].kind_label == "Convert"
+            let unit_paste = primary_action_for_row(st.rows[0], true)
+            assert unit_paste is RowActionKind.PasteClip
+            app_exec_root_action(mut st, mut vs, host, 0, unit_paste, 400)
+            // Under AppTest in live mode, paste-back returns false and falls back to copying the answer.
+            assert st.overlay.toast == "Couldn’t paste · Copied answer"
+
+            ch_type(mut st, mut vs, host, "$100 to eur")
+            assert st.rows.len() >= 1 && st.rows[0].kind is DisplayRowKind.Convert && st.rows[0].kind_label == "Currency"
+            app_exec_root_action(mut st, mut vs, host, 0, primary_action_for_row(st.rows[0], false), 500)
+            assert st.overlay.toast == "Copied 92.59"
+
+            assert st.calc_history.items.len() == 0
+            assert (try std.sys.Fs.lstat(hist_path)).is_err()
+
+            // Simulated restart keeps recording off and history empty.
+            let reloaded_ov = load_override_store(iso_home)
+            let reloaded_hist = load_calc_history(iso_home)
+            assert !reloaded_ov.record_calc_history && reloaded_hist.items.len() == 0
+
+            // Turning recording back on does not retroactively add earlier calculations.
+            app_toggle_record_calc_history(mut st, host, 600)
+            assert st.overrides.record_calc_history && st.calc_history.items.len() == 0
+            assert st.overlay.toast == "Calculator History recording on"
+            assert load_override_store(iso_home).record_calc_history
+
+            // Turning Clipboard History off does not disable Calculator History recording.
+            app_toggle_clip_history(mut st, host, 650)
+            assert !st.clipboard.recording && !st.overrides.clip_enabled && st.overrides.record_calc_history
+
+            ch_type(mut st, mut vs, host, "3 + 4")
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.CopyResult, 700)
+            assert st.calc_history.items.len() == 1 && st.calc_history.items[0].copy_text == "7"
+            assert load_calc_history(iso_home).items.len() == 1
+            let saved_before = std.sys.Fs.read_text(hist_path)?
+
+            // Turning recording off again preserves existing entries, skips new writes, and still lets Clear persist.
+            app_toggle_record_calc_history(mut st, host, 800)
+            app_record_calc_history_row(mut st, mkrow(DisplayRowKind.Calc, "99", "Calculator", "99", "9 * 11", false), 850)
+            assert st.calc_history.items.len() == 1 && st.calc_history.items[0].copy_text == "7"
+            assert std.sys.Fs.read_text(hist_path)? == saved_before
+
+            st.mode = ViewMode.CalcHistory
+            st.query = ""
+            st.selected = 0
+            app_calc_history_refilter(mut st)
+            let acts = build_calc_history_view_actions(st.calc_history, 0)
+            assert acts.any(|a: RowAction| -> bool { a.kind is RowActionKind.CalcHistoryClear })
+            app_exec_calc_history_action(mut st, host, RowActionKind.CalcHistoryClear, 900)
+            assert st.calc_history.items.len() == 0 && st.calc_history.filtered.len() == 0
+            assert load_calc_history(iso_home).items.len() == 0
+            assert !st.overrides.record_calc_history
+        }
+    }
+}
+
+test "Settings General and switchblade config expose calculator.history (#1681)" {
+    let ix = config_find_idx("calculator.history") ?? 999
+    assert ix < CONFIG_SPEC_COUNT
+    assert CONFIG_SPECS[ix].platform == "" && CONFIG_SPECS[ix].kind is ConfigType.Bool
+    assert config_default_json(ConfigKey.CalcHistory, Platform.MacOS) == "true"
+
+    let ov = OverrideStore.new()
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Str { value: "maybe" }, Platform.MacOS) is .Err
+    assert ov.record_calc_history
+    assert config_set_on_overrides(mut ov, ix, std.json.Value.Bool { value: false }, Platform.MacOS) is .Ok
+    assert !ov.record_calc_history && OverrideStore.encode_tsv(ov).contains("CH\t0\n")
+    config_reset_on_overrides(mut ov, ConfigKey.CalcHistory, Platform.MacOS)
+    assert ov.record_calc_history && !OverrideStore.encode_tsv(ov).contains("CH\t")
+
+    assert settings_visible_rows_for("calculator history", Platform.MacOS) == [SettingRow.RecordCalcHistory]
+    assert settings_visible_rows_for("calculator history", Platform.Linux) == [SettingRow.RecordCalcHistory]
+    assert settings_enter_label(SettingRow.RecordCalcHistory) == "Toggle"
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Settings, true)
+        app_return_to_settings(mut st, mut vs, host, SettingRow.RecordCalcHistory)
+        assert st.panel.settings.page is SettingsPage.None && st.panel.settings.tab is SettingsSection.General
+        assert settings_selected_row(st) is .Some(SettingRow.RecordCalcHistory)
+        assert tabs_snapshot(mut vs, st).elements.any(|e: UiElement| -> bool { e.ref_id == "setting:record_calc_history" && e.role is UiRole.Switch && e.checked == Option<bool>.Some(true) })
+
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 10)
+        assert !st.overrides.record_calc_history
+        assert tabs_snapshot(mut vs, st).elements.any(|e: UiElement| -> bool { e.ref_id == "setting:record_calc_history" && e.checked == Option<bool>.Some(false) })
+
+        // Live config get/set/reset.
+        let got_off = ctl_dispatch_live(mut st, mut vs, host, cfg_test_get_req("calculator.history"), 20)
+        assert ctl_response_is_ok(got_off) && got_off.contains("\"value\":false")
+        let rst = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("config.reset", CtlConfigResetArgs { key: "calculator.history" }), 30)
+        assert ctl_response_is_ok(rst) && st.overrides.record_calc_history
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("calculator.history", "false"), 40))
+        assert !st.overrides.record_calc_history
+
+        // Offline config set/get/reset persists cleanly in an isolated home.
+        let pid = std.sys.Process.pid()
+        let tmp = "${std.sys.temp_dir()}/sb-calc-cfg-test-$pid"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let iso_home = resolve_store_home("/Users/demo", tmp)
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert ctl_response_is_ok(ctl_dispatch_offline(iso_home, cfg_test_set_req("calculator.history", "false")))
+            assert !load_override_store(iso_home).record_calc_history
+            let off_get = ctl_dispatch_offline(iso_home, cfg_test_get_req("calculator.history"))
+            assert ctl_response_is_ok(off_get) && off_get.contains("\"value\":false")
+            assert ctl_response_is_ok(ctl_dispatch_offline(iso_home, ctl_req_json("config.reset", CtlConfigResetArgs { key: "calculator.history" })))
+            assert load_override_store(iso_home).record_calc_history
+        }
+    }
+}
+
+priv fn ch_has_cmd(rows: Vec<DisplayRow>) -> bool {
+    rows.any(|r: DisplayRow| -> bool { r.uri_key == "cmd:calc_history" })
+}
+
+test "Root temporarily omits Calculator History only when recording is off and full history is empty (#1708)" {
+    let cmds = builtin_commands_for(Platform.MacOS)
+    let now_s: i64 = 1_795_608_000
+    let usage = UsageStore.new()
+    UsageStore.record_launch(mut usage, "cmd:calc_history", "calc", now_s)
+
+    let ov = OverrideStore.new()
+    assert OverrideStore.toggle_pin(mut ov, "cmd:calc_history")
+    OverrideStore.set_alias(mut ov, "chist", "cmd:calc_history")
+    OverrideStore.set_hotkey(mut ov, "cmd:calc_history", 8, MOD_CMD | MOD_ALT, "⌥⌘C")
+
+    let empty_ctx = RootQueryContext { now_s, limit: 12, has_calc_history: false }
+    let full_ctx = RootQueryContext { now_s, limit: 12, has_calc_history: true }
+
+    // Recording on: visible in suggestions, search, alias, and typo matches even when empty.
+    assert ch_has_cmd(build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, "", SearchScope.Root, empty_ctx))
+    assert ch_has_cmd(build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, "calculator", SearchScope.Root, empty_ctx))
+    assert ch_has_cmd(build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, "chist", SearchScope.Root, empty_ctx))
+    let typo_on = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, "calxulator", SearchScope.Root, empty_ctx)
+    assert typo_on.any(|r: DisplayRow| -> bool { r.uri_key == "cmd:calc_history" && r.receipt.class is MatchClass.TypoOsa1 })
+
+    // Recording off and empty: omitted from suggestions, search, alias, and typo matches.
+    ov.record_calc_history = false
+    for q in ["", "calculator", "calculator history", "chist", "calxulator"] {
+        let rows = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, q, SearchScope.Root, empty_ctx)
+        assert !ch_has_cmd(rows)
+    }
+
+    // Also omitted from frecency-only suggestions when unpinned.
+    let ov_unpinned = OverrideStore.new()
+    ov_unpinned.record_calc_history = false
+    assert !ch_has_cmd(build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov_unpinned, "", SearchScope.Root, empty_ctx))
+
+    // Recording off with saved entries: remains visible everywhere.
+    for q in ["", "calculator", "calculator history", "chist", "calxulator"] {
+        let rows = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, q, SearchScope.Root, full_ctx)
+        assert ch_has_cmd(rows)
+    }
+
+    // Preferences (hide, pin, alias, shortcut) stay untouched and return when recording resumes.
+    assert !OverrideStore.is_hidden(ov, "cmd:calc_history")
+    assert OverrideStore.is_pinned(ov, "cmd:calc_history")
+    assert OverrideStore.alias_match_tier(ov, "cmd:calc_history", "chist") > 0
+    assert OverrideStore.get_hotkey(ov, "cmd:calc_history") is .Some
+    ov.record_calc_history = true
+    assert ch_has_cmd(build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, "", SearchScope.Root, empty_ctx))
+    assert ch_has_cmd(build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, "chist", SearchScope.Root, empty_ctx))
+
+    // Manual Hide Command still keeps it hidden when recording is turned back on.
+    assert OverrideStore.hide(mut ov, "cmd:calc_history")
+    ov.record_calc_history = false
+    ov.record_calc_history = true
+    assert !ch_has_cmd(build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, "calculator history", SearchScope.Root, empty_ctx))
+    assert !ch_has_cmd(build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), cmds, [], [], [], [], [], usage, ov, "calculator history", SearchScope.Root, full_ctx))
+
+    // End-to-end launcher state: uses full items (not filtered), drops on delete-last and clear,
+    // and keeps the view empty (no demo re-seed) when opened directly while recording is off.
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.cmds = builtin_commands_for(st.platform)
+        assert OverrideStore.toggle_pin(mut st.overrides, "cmd:calc_history")
+        OverrideStore.set_alias(mut st.overrides, "chist", "cmd:calc_history")
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:calc_history", 8, MOD_CMD | MOD_ALT, "⌥⌘C")
+        CalcHistory.record(mut st.calc_history, now_s, CalcHistoryEntry { category: "Calculator", expr: "2 + 2", title: "4", copy_text: "4" })
+        app_toggle_record_calc_history(mut st, host, 100)
+        assert !st.overrides.record_calc_history
+
+        // Empty filtered list must not hide the command while an entry is still saved.
+        st.calc_history.filtered = calc_history_filter(st.calc_history.items, "zzz")
+        assert st.calc_history.filtered.len() == 0 && st.calc_history.items.len() == 1
+        ch_type(mut st, mut vs, host, "calculator history")
+        assert ch_has_cmd(st.rows)
+        ch_type(mut st, mut vs, host, "")
+        assert ch_has_cmd(st.rows)
+
+        // Deleting the last entry hides it on the next Root search.
+        st.mode = ViewMode.CalcHistory
+        st.query = ""
+        st.selected = 0
+        app_calc_history_refilter(mut st)
+        app_exec_calc_history_action(mut st, host, RowActionKind.CalcHistoryDelete, 200)
+        assert st.calc_history.items.len() == 0
+        st.mode = ViewMode.Root
+        ch_type(mut st, mut vs, host, "calculator history")
+        assert !ch_has_cmd(st.rows)
+        ch_type(mut st, mut vs, host, "")
+        assert !ch_has_cmd(st.rows)
+
+        // Clearing the list while recording is off also hides it on the next Root search.
+        CalcHistory.record(mut st.calc_history, now_s + 1, CalcHistoryEntry { category: "Calculator", expr: "5 * 5", title: "25", copy_text: "25" })
+        ch_type(mut st, mut vs, host, "calculator history")
+        assert ch_has_cmd(st.rows)
+        st.mode = ViewMode.CalcHistory
+        st.query = ""
+        st.selected = 0
+        app_calc_history_refilter(mut st)
+        app_exec_calc_history_action(mut st, host, RowActionKind.CalcHistoryClear, 300)
+        assert st.calc_history.items.len() == 0
+        st.mode = ViewMode.Root
+        ch_type(mut st, mut vs, host, "calculator history")
+        assert !ch_has_cmd(st.rows)
+
+        // Opening Calculator History directly while recording is off stays empty and preserves overrides.
+        app_enter_mode(mut st, mut vs, host, ViewMode.CalcHistory)
+        assert st.mode is ViewMode.CalcHistory && st.calc_history.items.len() == 0
+        assert !OverrideStore.is_hidden(st.overrides, "cmd:calc_history")
+        assert OverrideStore.is_pinned(st.overrides, "cmd:calc_history")
+        assert OverrideStore.alias_match_tier(st.overrides, "cmd:calc_history", "chist") > 0
+        assert OverrideStore.get_hotkey(st.overrides, "cmd:calc_history") is .Some
+
+        // Live config toggle while on Root refreshes rows immediately.
+        st.mode = ViewMode.Root
+        ch_type(mut st, mut vs, host, "calculator history")
+        assert !ch_has_cmd(st.rows)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("calculator.history", "true"), 400))
+        assert ch_has_cmd(st.rows)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("calculator.history", "false"), 500))
+        assert !ch_has_cmd(st.rows)
     }
 }

@@ -105,3 +105,59 @@ static inline size_t sb_media_format_row(char *out, size_t cap, const char *stat
     }
     return (size_t)n < cap ? (size_t)n : cap - 1u;
 }
+
+#define SB_AUDIO_GROUP_HEX 32u
+
+static inline uint64_t sb_audio_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15uLL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9uLL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBuLL;
+    return x ^ (x >> 31);
+}
+
+// Hash a Windows DEVPKEY_Device_ContainerId GUID into a 32-char lowercase hex group fingerprint
+// (matching audio_is_uid_hash in src/audio/audio.blood) so render and capture endpoints of the same
+// physical headset pair without exposing raw GUIDs. Rejects the null GUID and the local-computer
+// container GUID ({00000000-0000-0000-FFFF-FFFFFFFFFFFF}), which unrelated built-in devices share.
+static inline bool sb_audio_container_group_hash(uint32_t d1, uint16_t d2, uint16_t d3,
+                                                 const uint8_t d4[8],
+                                                 char out_hex[SB_AUDIO_GROUP_HEX + 1u]) {
+    if (!d4 || !out_hex) return false;
+    out_hex[0] = '\0';
+    if (d1 == 0u && d2 == 0u && d3 == 0u) {
+        bool all_zero = true;
+        bool all_ff = true;
+        for (size_t i = 0u; i < 8u; i++) {
+            if (d4[i] != 0x00u) all_zero = false;
+            if (d4[i] != 0xFFu) all_ff = false;
+        }
+        if (all_zero || all_ff) return false;
+    }
+    uint8_t raw[16] = {
+        (uint8_t)(d1 >> 24), (uint8_t)(d1 >> 16), (uint8_t)(d1 >> 8), (uint8_t)d1,
+        (uint8_t)(d2 >> 8),  (uint8_t)d2,
+        (uint8_t)(d3 >> 8),  (uint8_t)d3,
+        d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7],
+    };
+    static const char k_domain[] = "switchblade:audio-group:v1:";
+    uint64_t h0 = 0xCBF29CE484222325uLL;
+    uint64_t h1 = 0x84222325CBF29CE4uLL;
+    for (size_t i = 0u; i < sizeof(k_domain) - 1u; i++) {
+        uint8_t b = (uint8_t)k_domain[i];
+        h0 = (h0 ^ (uint64_t)b) * 0x100000001B3uLL;
+        h1 = (h1 ^ (uint64_t)(b ^ 0x5Au)) * 0x100000001B3uLL;
+    }
+    for (size_t i = 0u; i < sizeof(raw); i++) {
+        h0 = (h0 ^ (uint64_t)raw[i]) * 0x100000001B3uLL;
+        h1 = (h1 ^ (uint64_t)raw[15u - i]) * 0x100000001B3uLL;
+    }
+    h0 = sb_audio_splitmix64(h0 ^ h1);
+    h1 = sb_audio_splitmix64(h1 ^ 0xD1B54A32D192ED03uLL);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 16u; i++) {
+        out_hex[i] = hex[(h0 >> ((15u - i) * 4u)) & 0x0Fu];
+        out_hex[16u + i] = hex[(h1 >> ((15u - i) * 4u)) & 0x0Fu];
+    }
+    out_hex[SB_AUDIO_GROUP_HEX] = '\0';
+    return true;
+}

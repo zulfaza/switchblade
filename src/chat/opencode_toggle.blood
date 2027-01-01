@@ -1,0 +1,130 @@
+/// Shared OpenCode integration toggle helpers: gating, teardown, and re-enable recovery.
+namespace switchblade
+
+priv const OC_DISABLED_TOAST: str = "OpenCode is turned off"
+
+/// True when OpenCode is allowed to issue outbound HTTP/SSE requests or launch sessions.
+@budget(max_heap_allocs: 0)
+priv fn app_oc_can_send(st: LauncherState) -> bool {
+    st.overrides.opencode_enabled && st.live.http.oc_enabled
+}
+
+/// True for built-in system commands that belong solely to the OpenCode integration.
+@budget(max_heap_allocs: 0)
+priv fn cmd_is_opencode(action: SystemAction) -> bool {
+    action is SystemAction.OpenChat | SystemAction.EditAiModel
+}
+
+/// True for extension commands backed by an OpenCode prompt.
+@budget(max_heap_allocs: 0)
+priv fn ext_cmd_is_opencode(cmd: ExtCmd) -> bool {
+    cmd.exec is ExtExec.Prompt { .. }
+}
+
+/// Drop queued OpenCode launches, probes, auto-start, reconnect timer, and buffered wire events.
+priv fn app_oc_clear_pending(mut http: HttpRouter) {
+    let _ = oc_net_drain(mut http.oc)
+    http.oc_pending_launches.clear()
+    http.oc_pending_start = false
+    http.oc_pending_probe = false
+    http.oc_reprobe_at_ns = 0
+    http.oc_warm_synced = false
+    http.oc_was_chat = false
+}
+
+/// Idle tick while OpenCode is disabled: ensures teardown if toggled directly and refreshes only
+/// the local password-file indicator when viewing Settings (no discovery, no network, no spawn).
+priv fn app_oc_tick_disabled(mut st: LauncherState, host: HostHandle) needs { Http, std.sys.Fs } {
+    if st.live.http.oc_enabled {
+        st.live.http.oc_enabled = false
+        app_oc_shutdown(mut st, host)
+    } else {
+        app_oc_clear_pending(mut st.live.http)
+    }
+    if st.mode is ViewMode.Settings {
+        if !st.live.http.oc_was_settings || st.panel.oc_password_set != st.live.http.oc_pw_cached {
+            app_oc_sync_password(mut st)
+        }
+        st.live.http.oc_was_settings = true
+    } else {
+        st.live.http.oc_was_settings = false
+    }
+}
+
+/// Apply `st.overrides.opencode_enabled` immediately after a Settings toggle or live config change.
+/// Disabling cancels all in-flight OpenCode HTTP/SSE work and clears transient connection state
+/// while preserving the saved URL, default model, password, and extension prompt commands.
+priv fn app_oc_apply_enabled(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.overrides.opencode_enabled {
+        st.live.http.oc_enabled = false
+        st.live.ai.awaiting = .None
+        st.live.ai.paste_live = false
+        st.live.ai.paste_chat = ChatState {}
+        if st.live.translator.ai_live || (st.live.translator.status == TrStatus.Translating && st.live.translator.engine is TrEngine.OpenCode) {
+            st.live.translator.ai_live = false
+            st.live.translator.ai_chat = ChatState {}
+            st.live.translator.status = TrStatus.Idle
+            st.live.translator.engine = TrEngine.None
+        }
+        if ChatState.is_live(st.chat) {
+            ChatState.interrupt(mut st.chat, now_ns)
+        }
+        if app_ai_result_open(st) {
+            app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
+        }
+        app_oc_shutdown(mut st, host)
+        st.live.http.oc_was_settings = false
+        st.live.http.oc.status.conn = OcConnState.Unknown
+        st.live.http.oc.status.version = ""
+        st.live.http.oc.status.models_loaded = false
+        st.live.http.oc.status.models = []
+        st.live.http.oc.status.default_model = ""
+        st.live.http.oc.status.default_model_name = ""
+        st.live.http.oc.status.default_model_free = false
+        st.chat.server = st.live.http.oc.status.clone()
+        st.chat.picker = OcModelPicker {}
+        st.live.oc_sessions.clear()
+        st.live.oc_sessions_fetched_ns = 0
+        if st.mode is ViewMode.Chat {
+            st.mode = ViewMode.Root
+            app_set_query_plain(mut st, "")
+            st.selected = 0
+            st.scroll_y = 0.0
+        }
+    } else {
+        st.live.http.oc_enabled = true
+        st.live.http.oc_was_settings = false
+        st.live.http.oc_was_chat = false
+        st.live.http.oc_warm_synced = false
+        st.live.http.oc_synced_url = ""
+        st.live.oc_sessions_fetched_ns = 0
+        st.chat.configured_model = st.overrides.ai_model.clone()
+        if st.is_live() {
+            let env = app_oc_env_for(st)
+            if !st.live.http.oc.auth.loaded {
+                oc_load_auth(mut st.live.http.oc.auth, env, true)
+                oc_net_seed_quick_sids(mut st.live.http.oc, load_quick_sids(st.home))
+            }
+            let url = st.overrides.opencode_url.clone()
+            let _ = app_oc_set_url(mut st, host, url, now_ns)
+            let ep = oc_resolve_endpoint_cached(st.live.http.oc.auth, env)
+            st.live.http.oc.status.endpoint = ep.base_url
+            st.live.http.oc.status.discovered = st.live.http.oc.auth.custom_url.len() == 0 && !oca_has_env_url(env)
+            st.chat.server = st.live.http.oc.status.clone()
+            if st.visible && host.raw != 0 {
+                st.live.http.oc_warm_synced = true
+                let weffs = oc_net_warm(mut st.live.http.oc, true, env, now_ns)
+                let _ = app_oc_run_effects(mut st.live.http, host, move weffs)
+                app_oc_probe(mut st, host, now_ns, true)
+                app_oc_refresh_sessions(mut st, host, now_ns)
+            }
+        } else if st.demo {
+            st.live.oc_sessions = oc_demo_sessions(now_epoch_s())
+        }
+    }
+    if st.mode is ViewMode.Root {
+        app_rebuild_rows(mut st, host)
+    }
+    app_sync_live_widgets(mut st, now_epoch_s())
+    st.dirty = true
+}

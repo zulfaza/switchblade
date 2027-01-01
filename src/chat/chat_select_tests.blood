@@ -1,0 +1,426 @@
+/// Tests for Ask AI transcript text selection, copy, and quoting (#1965).
+namespace switchblade
+
+priv fn cs_ptr(kind: u32, x: f32, y: f32, mods: u32) -> ui.HostEvent {
+    ui.HostEvent { kind, a: (x * 16.0).round().to_i32(), b: (y * 16.0).round().to_i32(), mods, ..host_event_zero() }
+}
+
+priv fn cs_line_mid_y(chat: ChatState, li: u64, now_ns: u64) -> f32 {
+    let vp_top = chat_viewport_top(chat)
+    let sy = snap_scroll_y(ChatState.shown_scroll_y(chat, now_ns))
+    let ln = chat.lines[li]
+    vp_top + CHAT_VP_PAD_TOP + ln.y_pt - sy + ln.h_pt * 0.5
+}
+
+priv fn cs_find_line(chat: ChatState, needle: str) -> u64 {
+    for i: u64 in 0..chat.lines.len() {
+        if chat_line_selectable(chat.lines[i]) && chat_line_text(chat.lines[i]).contains(needle) {
+            return i
+        }
+    }
+    chat.lines.len()
+}
+
+priv fn cs_render(mut vs: LauncherViewState, st: LauncherState, t_ns: u64) needs { TextMeasure } {
+    render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Chat, platform: st.platform, query_sel_all: st.input.query_sel_all, headless: true }, 1000, t_ns)
+}
+
+priv fn cs_make_chat(prompt: str, md: str) -> ChatState {
+    let chat = ChatState.new(1)
+    chat.session_created = true
+    chat.server.conn = OcConnState.Connected
+    let _ = ChatState.begin_turn(mut chat, prompt, 100)
+    let _ = ChatState.apply_event(mut chat, OcEvent.TextEnded { msg_id: "m1", ordinal: 0, text: md.clone() }, 200)
+    let _ = ChatState.apply_event(mut chat, OcEvent.Idle, 300)
+    chat_relayout(mut chat)
+    chat
+}
+
+priv fn cs_has_sel_quad(vs: LauncherViewState, want: ui.Color) -> bool {
+    for q in vs.buffers.quads {
+        let c = std.simd.f16x4.to_array(q.fill)
+        if (c[0].to_f32() - want.r * want.a).abs() < 0.01
+            && (c[1].to_f32() - want.g * want.a).abs() < 0.01
+            && (c[2].to_f32() - want.b * want.a).abs() < 0.01
+            && (c[3].to_f32() - want.a).abs() < 0.01
+        {
+            return true
+        }
+    }
+    false
+}
+
+test "chat selection extracts across spans, blocks, code fences, and earlier turns (#1965)" {
+    let chat = cs_make_chat(
+        "First question",
+        "## Title\n\nHello **bold** and `code`.\n\n> Quoted note\n\n- Alpha item\n\n---\n\n```rust\nfn main() {\n    let x = 1;\n\n    let y = 2;\n}\n```",
+    )
+    let _ = ChatState.begin_turn(mut chat, "Second question", 400)
+    let _ = ChatState.apply_event(mut chat, OcEvent.TextEnded { msg_id: "m2", ordinal: 0, text: "Done." }, 500)
+    let _ = ChatState.apply_event(mut chat, OcEvent.Idle, 600)
+    chat_relayout(mut chat)
+
+    let l_title = cs_find_line(chat, "Title")
+    let l_body = cs_find_line(chat, "Hello bold")
+    let l_quote = cs_find_line(chat, "Quoted note")
+    let l_bullet = cs_find_line(chat, "Alpha item")
+    let l_fn = cs_find_line(chat, "fn main()")
+    let l_close = cs_find_line(chat, "}")
+    let l_q1 = cs_find_line(chat, "First question")
+    let l_done = cs_find_line(chat, "Done.")
+    assert l_title < chat.lines.len() && l_body < chat.lines.len()
+    assert l_quote < chat.lines.len() && l_bullet < chat.lines.len()
+    assert l_fn < chat.lines.len() && l_close < chat.lines.len()
+    assert l_q1 < chat.lines.len() && l_done < chat.lines.len()
+
+    // Partial selection across plain, bold, and inline code spans (reversed anchor/focus).
+    let body_txt = chat_line_text(chat.lines[l_body])
+    assert body_txt == "Hello bold and code."
+    let rev = ChatSelection {
+        active: true,
+        anchor: ChatSelPos { line: l_body, off: 19 },
+        focus: ChatSelPos { line: l_body, off: 6 },
+    }
+    assert chat_sel_extract(chat.lines, rev) == "bold and code"
+
+    // Across heading, prose, blockquote, bullet (with space after marker), rule, and fence (skipping lang header).
+    let multi = ChatSelection {
+        active: true,
+        anchor: ChatSelPos { line: l_title, off: 0 },
+        focus: ChatSelPos { line: l_close, off: chat_line_text_len(chat.lines[l_close]) },
+    }
+    let got = chat_sel_extract(chat.lines, multi)
+    assert got == "Title\nHello bold and code.\nQuoted note\n• Alpha item\nfn main() {\n    let x = 1;\n\n    let y = 2;\n}"
+
+    // Across earlier turn prompt through newest turn answer.
+    let all = ChatSelection {
+        active: true,
+        anchor: ChatSelPos { line: l_q1, off: 0 },
+        focus: ChatSelPos { line: l_done, off: 5 },
+    }
+    let all_txt = chat_sel_extract(chat.lines, all)
+    assert all_txt.starts_with("First question\nTitle\n")
+    assert all_txt.ends_with("\nSecond question\nDone.")
+}
+
+test "chat selection snaps to UAX #29 grapheme boundaries and clamps on relayout (#1965)" {
+    let flags = "🇺🇸🇯🇵"
+    let chat = cs_make_chat("hi", "A $flags Z")
+    let li = cs_find_line(chat, "🇺🇸")
+    assert li < chat.lines.len()
+    let txt = chat_line_text(chat.lines[li])
+    assert txt == "A 🇺🇸🇯🇵 Z"
+
+    // Mid-flag byte offsets snap down to the start of each regional-indicator pair.
+    chat.sel = ChatSelection {
+        active: true,
+        anchor: ChatSelPos { line: li, off: 6 },
+        focus: ChatSelPos { line: li, off: 14 },
+    }
+    chat_sel_clamp(mut chat.sel, chat.lines)
+    assert chat.sel.anchor.off == 2 && chat.sel.focus.off == 10
+    assert chat_sel_extract(chat.lines, chat.sel) == "🇺🇸"
+
+    // Streaming appends preserve an earlier selection on the same line.
+    chat.turns[0].raw_md = "A $flags Z and more text"
+    chat_relayout(mut chat)
+    assert chat_sel_extract(chat.lines, chat.sel) == "🇺🇸"
+
+    // Shrinking past the entire selection (retry) clears it cleanly.
+    let _ = ChatState.retry_last_turn(mut chat, 900)
+    assert !chat_sel_non_empty(chat.sel)
+
+    // Adopting a session clears any selection.
+    chat.sel = ChatSelection { active: true, anchor: ChatSelPos { line: 0, off: 0 }, focus: ChatSelPos { line: 0, off: 2 } }
+    ChatState.adopt(mut chat, "ses_ext", "Ext", "repo")
+    assert !chat_sel_non_empty(chat.sel)
+}
+
+test "chat pointer drag, double-click word, triple-click line, Shift-click, and clear (#1965)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Chat, true)
+        st.visible = true
+        st.chat = cs_make_chat("Ask", "alpha beta gamma\n\ndelta epsilon")
+        let vs = LauncherViewState.new()
+        cs_render(mut vs, st, 1000)
+
+        let l0 = cs_find_line(st.chat, "alpha beta gamma")
+        let l1 = cs_find_line(st.chat, "delta epsilon")
+        let y0 = cs_line_mid_y(st.chat, l0, 1000)
+        let y1 = cs_line_mid_y(st.chat, l1, 1000)
+        let boxes0 = chat_line_span_boxes(st.chat.lines[l0])
+        let x_start = boxes0[0].x
+        let x_beta_end = chat_line_x_at_off(st.chat.lines[l0], boxes0, 10)
+
+        // Drag forward across "alpha beta".
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(4, x_start, y0, 0), 10_000)
+        assert vs.chat_drag is .Some && !chat_sel_non_empty(st.chat.sel)
+        // Sub-threshold jitter does not activate drag selection.
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(3, x_start + 1.5, y0, 0), 10_100)
+        assert !chat_sel_non_empty(st.chat.sel)
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(3, x_beta_end, y0, 0), 10_200)
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(5, x_beta_end, y0, 0), 10_300)
+        assert vs.chat_drag is .None
+        assert chat_sel_extract(st.chat.lines, st.chat.sel) == "alpha beta"
+
+        // Shift-click extends into the next line.
+        let boxes1 = chat_line_span_boxes(st.chat.lines[l1])
+        let x_delta_end = chat_line_x_at_off(st.chat.lines[l1], boxes1, 5)
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(4, x_delta_end, y1, MOD_SHIFT), 20_000)
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(5, x_delta_end, y1, MOD_SHIFT), 20_100)
+        assert chat_sel_extract(st.chat.lines, st.chat.sel) == "alpha beta gamma\ndelta"
+
+        // Plain click clears selection.
+        let t_base: u64 = 2_000_000_000
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(4, x_start + 2.0, y0, 0), t_base)
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(5, x_start + 2.0, y0, 0), t_base + 100)
+        assert !chat_sel_non_empty(st.chat.sel)
+
+        // Double-click near the right edge of "alpha" selects "alpha", not the trailing space.
+        let x_alpha_4 = chat_line_x_at_off(st.chat.lines[l0], boxes0, 4)
+        let x_alpha_5 = chat_line_x_at_off(st.chat.lines[l0], boxes0, 5)
+        let x_right_half = x_alpha_4 + (x_alpha_5 - x_alpha_4) * 0.8
+        let t2: u64 = 4_000_000_000
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(4, x_right_half, y0, 0), t2)
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(5, x_right_half, y0, 0), t2 + 1_000)
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(4, x_right_half, y0, 0), t2 + 100_000_000)
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(5, x_right_half, y0, 0), t2 + 100_001_000)
+        assert chat_sel_extract(st.chat.lines, st.chat.sel) == "alpha"
+
+        // Triple-click selects the whole line.
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(4, x_right_half, y0, 0), t2 + 200_000_000)
+        app_dispatch_event(mut st, mut vs, host, cs_ptr(5, x_right_half, y0, 0), t2 + 200_001_000)
+        assert chat_sel_extract(st.chat.lines, st.chat.sel) == "alpha beta gamma"
+
+        // Plain click outside the transcript viewport (e.g. blank footer edge) clears selection.
+        app_chat_sel_down(mut st, mut vs, 100.0, CHAT_VP_BOTTOM + 10.0, 0, t2 + 900_000_000)
+        assert !chat_sel_non_empty(st.chat.sel)
+    }
+}
+
+test "dragging across a Chat link selects text without opening it; controls still click (#1965)" {
+    provide { std.sys.Host, AppTest, GfmLinkStore, ClipboardSimStore } {
+        provide { Shell.GfmLinkMock, Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Chat, true)
+            st.visible = true
+            st.chat = cs_make_chat("Ask", "Read [the docs](https://example.org/docs) now.\n\n```sh\necho hi\n```")
+            let vs = LauncherViewState.new()
+            cs_render(mut vs, st, 1000)
+            assert vs.chat_links.len() == 1
+            let link_r = vs.chat_links[0].rect
+            let ly = link_r.y + link_r.h * 0.5
+
+            // Drag starting on the link past the 3 pt threshold: selects text, never opens URL.
+            app_dispatch_event(mut st, mut vs, host, cs_ptr(4, link_r.x + 1.0, ly, 0), 100)
+            app_dispatch_event(mut st, mut vs, host, cs_ptr(3, link_r.right() + 20.0, ly, 0), 200)
+            app_dispatch_event(mut st, mut vs, host, cs_ptr(5, link_r.right() + 20.0, ly, 0), 300)
+            assert GfmLinkControl.urls().len() == 0
+            assert chat_sel_non_empty(st.chat.sel)
+            assert chat_sel_extract(st.chat.lines, st.chat.sel).contains("docs")
+
+            // Plain click on the link (within 3 pt) opens it on release.
+            app_dispatch_event(mut st, mut vs, host, cs_ptr(4, link_r.x + 2.0, ly, 0), 2_000_000_000)
+            app_dispatch_event(mut st, mut vs, host, cs_ptr(3, link_r.x + 3.0, ly, 0), 2_000_000_100)
+            app_dispatch_event(mut st, mut vs, host, cs_ptr(5, link_r.x + 3.0, ly, 0), 2_000_000_200)
+            assert GfmLinkControl.urls() == ["https://example.org/docs"]
+
+            // Code-block Copy button still copies the fence without starting a transcript drag.
+            assert st.chat.fences.len() == 1
+            let cr = chat_fence_copy_rect(st.chat.fences[0], chat_viewport_top(st.chat), st.chat.scroll_y)
+            app_dispatch_event(mut st, mut vs, host, cs_ptr(4, cr.x + 10.0, cr.y + 10.0, 0), 3_000_000_000)
+            assert vs.chat_drag is .None
+            assert ClipboardSimControl.read_text() == "echo hi"
+            assert st.overlay.toast == "Copied code"
+        }
+    }
+}
+
+test "chat selection renders GlassTone.TextSelection, stays stable on scroll, and respects Escape (#1965)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Chat, true)
+        st.visible = true
+        st.panel.custom_theme = parse_theme_toml("selection = \"#ff0000\"\naccent = \"#00ff00\"\n")
+        let long_md = "line 01\n\nline 02\n\nline 03\n\nline 04\n\nline 05\n\nline 06\n\nline 07\n\nline 08\n\nline 09\n\nline 10\n\nline 11\n\nline 12\n\nline 13\n\nline 14\n\nline 15\n\nline 16\n\nline 17\n\nline 18"
+        st.chat = cs_make_chat("Long", long_md)
+        let li = cs_find_line(st.chat, "line 02")
+        st.chat.sel = ChatSelection {
+            active: true,
+            anchor: ChatSelPos { line: li, off: 0 },
+            focus: ChatSelPos { line: li, off: 7 },
+        }
+        let vs = LauncherViewState.new()
+        LauncherViewState.settle_motion(mut vs)
+        cs_render(mut vs, st, 1_000_000_000)
+        let want = view_glass_themed(vs.th, GlassTone.TextSelection)
+        assert want.r > 0.8 && want.g < 0.1
+        assert cs_has_sel_quad(vs, want)
+
+        // Scrolling keeps logical selection and extracted text unchanged.
+        let saved = st.chat.sel
+        ChatState.scroll_by(mut st.chat, -120.0, chat_viewport_h(st.chat))
+        assert st.chat.scroll_y > 0.0
+        assert st.chat.sel == saved
+        assert chat_sel_extract(st.chat.lines, st.chat.sel) == "line 02"
+
+        // Footer shows Copy Selection and Quote while selected.
+        let saw_copy = false
+        let saw_quote = false
+        for fh in vs.footer_hits {
+            if fh.label == "Copy Selection" { saw_copy = true }
+            if fh.label == "Quote" { saw_quote = true }
+        }
+        assert saw_copy && saw_quote
+
+        // Escape while streaming stops the live turn immediately instead of only clearing selection.
+        st.chat.phase = ChatPhase.Streaming
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 2_000_000_000)
+        assert !ChatState.is_live(st.chat)
+        assert chat_sel_non_empty(st.chat.sel)
+
+        // Escape while idle clears the transcript selection before clearing the prompt or leaving Chat.
+        app_set_query_plain(mut st, "draft")
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 2_100_000_000)
+        assert !chat_sel_non_empty(st.chat.sel)
+        assert st.query == "draft" && st.mode is ViewMode.Chat
+
+        // Highlight quad disappears once cleared.
+        cs_render(mut vs, st, 2_200_000_000)
+        assert !cs_has_sel_quad(vs, want)
+    }
+}
+
+test "chat Cmd/Ctrl+C copies prompt selection first, else transcript selection, keeping Cmd+Shift+C (#1965)" {
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        provide { Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            for plat in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+                let st = test_launcher(ViewMode.Chat, true)
+                st.visible = true
+                st.platform = plat
+                st.chat = cs_make_chat("Ask", "First line\nSecond line")
+                let vs = LauncherViewState.new()
+                let l0 = cs_find_line(st.chat, "First line")
+                let l1 = cs_find_line(st.chat, "Second line")
+                st.chat.sel = ChatSelection {
+                    active: true,
+                    anchor: ChatSelPos { line: l0, off: 6 },
+                    focus: ChatSelPos { line: l1, off: 6 },
+                }
+
+                // Prompt selection wins over transcript selection.
+                app_set_query_plain(mut st, "my prompt")
+                st.input.query_anchor = 3
+                st.input.query_cursor = 9
+                app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 100)
+                assert ClipboardSimControl.read_text() == "prompt"
+                assert st.overlay.toast == "Copied"
+
+                // Collapse prompt selection: Cmd/Ctrl+C copies transcript selection with newline.
+                st.input.query_anchor = 9
+                st.input.query_cursor = 9
+                app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 200)
+                assert ClipboardSimControl.read_text() == "line\nSecond"
+                assert st.overlay.toast == "Copied selection"
+
+                // Cmd/Ctrl+Shift+C still copies the whole answer.
+                app_handle_key(mut st, mut vs, host, 'c', MOD_CMD | MOD_SHIFT, 300)
+                assert ClipboardSimControl.read_text() == "First line\nSecond line"
+                assert st.overlay.toast == "Copied answer"
+            }
+
+            // Adopted session: selection owns Cmd+C; clearing restores Copy Session ID.
+            let ast = test_launcher(ViewMode.Chat, true)
+            ast.visible = true
+            ast.chat = cs_make_chat("Steer", "Hello world")
+            ast.chat.adopted_sid = "ses_abc"
+            let avs = LauncherViewState.new()
+            let li = cs_find_line(ast.chat, "Hello world")
+            ast.chat.sel = ChatSelection {
+                active: true,
+                anchor: ChatSelPos { line: li, off: 0 },
+                focus: ChatSelPos { line: li, off: 5 },
+            }
+            let acts = build_chat_actions(ast.chat)
+            let cmd_c_count: u64 = 0
+            for a in acts {
+                if a.shortcut == "⌘C" { cmd_c_count += 1 }
+            }
+            assert cmd_c_count == 1
+            app_handle_key(mut ast, mut avs, host, 'c', MOD_CMD, 400)
+            assert ClipboardSimControl.read_text() == "Hello"
+            let _ = chat_sel_clear(mut ast.chat)
+            app_handle_key(mut ast, mut avs, host, 'c', MOD_CMD, 500)
+            assert ClipboardSimControl.read_text() == "ses_abc"
+        }
+    }
+}
+
+test "chat Quote Selection inserts single-line preview and submits a Markdown quote block (#1965)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Chat, true)
+        st.visible = true
+        st.chat = cs_make_chat("Ask", "```rs\nfn go() {\n    run();\n}\n```")
+        let vs = LauncherViewState.new()
+        let l0 = cs_find_line(st.chat, "fn go()")
+        let l1 = cs_find_line(st.chat, "run();")
+        st.chat.sel = ChatSelection {
+            active: true,
+            anchor: ChatSelPos { line: l0, off: 0 },
+            focus: ChatSelPos { line: l1, off: chat_line_text_len(st.chat.lines[l1]) },
+        }
+
+        // Trigger Quote Selection via Cmd+K shortcut Cmd+Shift+R.
+        app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 100)
+        assert st.overlay.actions.open
+        assert actions_find_shortcut(st.overlay.actions, "⌘⇧R") is .Some
+        app_handle_key(mut st, mut vs, host, 'r', MOD_CMD | MOD_SHIFT, 110)
+        assert !st.overlay.actions.open
+        assert !chat_sel_non_empty(st.chat.sel)
+        assert !st.query.contains("\n")
+        assert st.query == "> fn go() {     run(); "
+        assert st.input.query_cursor == st.query.len()
+        assert st.input.query_anchor == st.query.len()
+
+        // Type a follow-up and submit: model receives a proper multi-line `>` quote block.
+        let with_follow = "${st.query}Why does this fail?"
+        app_chat_submit(mut st, host, with_follow, 200)
+        let last = st.chat.turns[st.chat.turns.len() - 1]
+        assert last.user_prompt == "> fn go() {\n>     run();\n\nWhy does this fail?"
+        assert last.sent_prompt == "> fn go() {\n>     run();\n\nWhy does this fail?"
+        assert st.chat.quote.raw == ""
+
+        // Editing the prefix directly (even extending the last word) does not reuse the stale quote.
+        let q = ChatPendingQuote { raw: "foo\nbar", prefix: "> foo bar" }
+        assert chat_expand_pending_quote(q, "> foo barbaz") == "> foo barbaz"
+        assert chat_expand_pending_quote(q, "> foo") == "> foo"
+        assert chat_expand_pending_quote(q, "> foo bar") == "> foo\n> bar"
+
+        // Direct Cmd+Shift+R with Actions menu closed, plus New Thread clears selection.
+        let st2 = test_launcher(ViewMode.Chat, true)
+        st2.visible = true
+        st2.chat = cs_make_chat("Ask", "Keep this passage")
+        let vs2 = LauncherViewState.new()
+        let lk = cs_find_line(st2.chat, "Keep this")
+        st2.chat.sel = ChatSelection {
+            active: true,
+            anchor: ChatSelPos { line: lk, off: 0 },
+            focus: ChatSelPos { line: lk, off: 9 },
+        }
+        app_handle_key(mut st2, mut vs2, host, 'r', MOD_CMD | MOD_SHIFT, 300)
+        assert st2.query == "> Keep this "
+        assert !chat_sel_non_empty(st2.chat.sel)
+
+        st2.chat.sel = ChatSelection {
+            active: true,
+            anchor: ChatSelPos { line: lk, off: 0 },
+            focus: ChatSelPos { line: lk, off: 4 },
+        }
+        app_chat_new_thread(mut st2, host, 400)
+        assert !chat_sel_non_empty(st2.chat.sel)
+        assert st2.chat.quote.raw == ""
+    }
+}

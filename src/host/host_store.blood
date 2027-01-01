@@ -284,28 +284,41 @@ priv fn save_widget_config(home: str, config: WidgetConfig) needs { Store } {
     let _ = host_write_config_text(home, "widgets.tsv", WidgetConfig.encode_tsv(config))
 }
 
+priv const GLASS_PRESETS_FILE: str = "glass-presets.tsv"
+
+/// Load named Glass Studio presets from `glass-presets.tsv`. Once that file exists (even when
+/// valid and empty after deleting every preset), legacy `glass-custom-1..6.tsv` files are never
+/// re-imported. Fails closed on unreadable or corrupt files so user data is never overwritten.
 priv fn load_glass_slots(home: str, headless: bool) -> GlassSlots needs { std.sys.Fs } {
-    let slots = GlassSlots.new()
-    if !headless && home.len() > 0 {
-        for i in 0..GLASS_CUSTOM_SLOTS {
-            let num = i + 1
-            match host_read_config(home, "glass-custom-$num.tsv") {
-                ConfigRead.Text { text } => if text.len() > 0 {
-                    let _ = GlassSlots.put_slot(mut slots, num, GlassConfig.decode_tsv(text))
+    if headless || home.len() == 0 { return GlassSlots.new() }
+    match host_read_config(home, GLASS_PRESETS_FILE) {
+        ConfigRead.Text { text } => match GlassSlots.decode_tsv(text) {
+            .Some(decoded) => decoded,
+            .None => GlassSlots { presets_read_failed: true, has_presets_file: true },
+        }
+        ConfigRead.Failed => GlassSlots { presets_read_failed: true, has_presets_file: true }
+        ConfigRead.Missing => {
+            let slots = GlassSlots.new()
+            for i in 0..GLASS_LEGACY_SLOTS {
+                let num = i + 1
+                match host_read_config(home, "glass-custom-$num.tsv") {
+                    ConfigRead.Text { text } => if text.len() > 0 {
+                        let _ = glass_slots_put_legacy(mut slots, num, GlassConfig.decode_tsv(text))
+                        slots.migrated_legacy = true
+                    }
+                    ConfigRead.Missing => ()
+                    ConfigRead.Failed => { slots.presets_read_failed = true }
                 }
-                ConfigRead.Missing => ()
-                ConfigRead.Failed => { slots.read_failed[i] = true }
             }
+            slots
         }
     }
-    slots
 }
 
-priv fn save_glass_slot(home: str, slots: GlassSlots, slot_1_to_6: u64, g: GlassConfig) -> bool needs { Store } {
-    if slot_1_to_6 < 1 || slot_1_to_6 > GLASS_CUSTOM_SLOTS || GlassSlots.slot_read_failed(slots, slot_1_to_6) {
-        return false
-    }
-    host_write_config_text(home, "glass-custom-$slot_1_to_6.tsv", GlassConfig.encode_tsv(g))
+/// Atomically persist named Glass Studio presets to `glass-presets.tsv` (mode 0600 via
+/// `Store.write_config`). Refuses to write when `presets_read_failed` is set.
+priv fn save_glass_presets(home: str, slots: GlassSlots) -> bool needs { Store } {
+    !slots.presets_read_failed && host_write_config_text(home, GLASS_PRESETS_FILE, GlassSlots.encode_tsv(slots))
 }
 
 /// The glass to start with: the `--glass` preset, else what `glass.tsv` saved. A saved built-in
@@ -313,7 +326,7 @@ priv fn save_glass_slot(home: str, slots: GlassSlots, slot_1_to_6: u64, g: Glass
 /// makes it Custom, so its numbers come fresh from this build in the theme `slots` holds, and a
 /// retuned preset or a changed appearance reaches a config saved earlier.
 priv fn load_glass_config(home: str, cli_preset: u64, mut slots: GlassSlots, headless: bool) -> GlassConfig needs { std.sys.Fs } {
-    if cli_preset >= 1 && cli_preset <= GLASS_PRESET_ID_MAX {
+    if cli_preset >= 1 && cli_preset <= GLASS_SAVED_ID_MAX {
         if !headless { slots.config_read_failed = host_read_config(home, "glass.tsv") is ConfigRead.Failed }
         GlassSlots.select(slots, cli_preset) ?? GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
     } else if headless {
@@ -433,7 +446,7 @@ priv fn load_clipboard_history(home: str) -> ClipboardHistory needs { std.sys.Fs
             if bytes.len() > STORE_PRIVATE_MAX_BYTES {
                 return ClipboardHistory { items: Vec.new(), read_failed: true }
             }
-            match try std.text.from_utf8(bytes) {
+            match try std.bytes.Bytes.from_vec(move bytes).into_str() {
                 .Ok(text) => if text.len() > 0 { ClipboardHistory.decode_tsv(text) } else { ClipboardHistory.new() }
                 .Err(_) => ClipboardHistory { items: Vec.new(), read_failed: true }
             }

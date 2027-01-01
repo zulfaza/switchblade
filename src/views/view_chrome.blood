@@ -2,12 +2,21 @@
 /// mode headers, and header pills. Split out of `view_primitives.blood` to keep every file concise.
 namespace switchblade
 
+/// Zero-allocation keycap tag for `footer_actions_hint_for` (fits in `FooterHint`'s tail padding).
+@derive(Eq, Copy)
+pub enum FooterKeyPreset {
+    None,
+    CmdK,
+    CtrlK,
+}
+
 /// One footer hint: a label and the keycaps that trigger it. The primary action reads brighter.
 pub struct FooterHint {
     pub label: str
-    pub keys: Vec<str>
+    pub keys: Vec<str> = []
     pub primary: bool = false
     pub danger: bool = false
+    pub preset: FooterKeyPreset = .None
 }
 
 /// One rendered footer hint's click/hover target, recorded each frame in `vs.footer_hits`.
@@ -18,8 +27,9 @@ pub struct FooterHit {
 }
 
 /// The hint every footer ends with, using the platform's command modifier.
+@budget(max_heap_allocs: 0)
 priv fn footer_actions_hint_for(platform: Platform) -> FooterHint {
-    FooterHint { label: "Actions", keys: [if platform.is_macos() { "⌘" } else { "Ctrl" }, "K"] }
+    FooterHint { label: "Actions", preset: if platform.is_macos() { .CmdK } else { .CtrlK } }
 }
 
 /// The macOS actions hint (the default footer uses ⌘K).
@@ -43,15 +53,111 @@ pub fn hit_test_footer_hint(vs: LauncherViewState, px: f32, py: f32) -> Option<s
     Option<str>.None
 }
 
+/// The `(label, first_key)` of the rendered footer hint under `(px, py)`, or None.
+pub fn hit_test_footer_hit(vs: LauncherViewState, px: f32, py: f32) -> Option<(str, str)> {
+    for h in vs.footer_hits {
+        if hit_test_rect(h.rect, 0.0, px, py) {
+            return .Some((h.label.clone(), h.key.clone()))
+        }
+    }
+    .None
+}
+
 /// One footer hint ending at `right_x`, on the overlay layer, cross-fading out (`vs.hint_alpha`) while
 /// the ⌘K popover grows over the corner. Returns the label's left edge either way.
 priv fn footer_keycap_w(k: str) -> f32 needs { TextMeasure } {
     if k.len() <= 4 && (k.len() == 1 || k.byte(0) >= 128) { 20.0 } else { view_text_w(k, TYPE_CHIP, 1) + 10.0 }
 }
 
+priv fn view_emit_footer_hint_measured(
+    mut vs: LauncherViewState, right_x: f32, label: str, first_key: str,
+    labels: [str; 8], widths: [f32; 8], nk: u64, keys_w: f32,
+    primary: bool, danger: bool, clip: ui.Rect,
+) -> f32 needs { TextMeasure } {
+    let kx: f32 = right_x - keys_w
+    let lw: f32 = view_text_w(label, TYPE_UI, 1)
+    let lx: f32 = kx - 6.0 - lw
+    let hit_r = ui.Rect { x: lx - 6.0, y: FOOTER_CAP_Y - 3.0, w: (right_x - lx) + 12.0, h: 26.0 }
+    let clickable = vs.hint_alpha > 0.5 && footer_hint_is_clickable(label)
+    if clickable {
+        vs.footer_hits.push(FooterHit { rect: hit_r, label: label.clone(), key: first_key.clone() })
+    }
+    let hov = clickable && view_track_hover(mut vs, hit_r)
+    if vs.hint_alpha > 0.01 {
+        let prev = vs.fade
+        vs.fade = prev * vs.hint_alpha
+        let cx: f32 = kx
+        for ki: u64 in 0..nk {
+            let cw = widths[ki]
+            view_emit_keycap(mut vs, cx, FOOTER_CAP_Y, cw, labels[ki], clip, LAYER_OV_ROUND)
+            cx = cx + cw + 3.0
+        }
+        let lbl_ink = if danger { Ink.Danger } else if hov { Ink.Title } else if primary { Ink.Text } else { Ink.Faint }
+        let lbl_st = if hov { State.Selected } else if primary { State.Rest } else { State.Selected }
+        view_text(
+            mut vs, ui.Rect { x: lx, y: FOOTER_CAP_Y, w: lw + 4.0, h: 20.0 }, clip, label,
+            size: TYPE_UI, weight: 1, align: RUN_OV,
+            ink: lbl_ink, state: lbl_st,
+        )
+        vs.fade = prev
+    }
+    lx
+}
+
+/// Emit a single-key footer hint ending at `right_x` without allocating a `FooterHint` or `Vec<str>`.
+priv fn view_emit_footer_hint_key(mut vs: LauncherViewState, right_x: f32, label: str, key: str, primary: bool, clip: ui.Rect) -> f32 needs { TextMeasure } {
+    let lbl = view_key_label(vs.linux_keys, key)
+    let cw = footer_keycap_w(lbl)
+    let labels: [str; 8] = [lbl, "", "", "", "", "", "", ""]
+    let widths: [f32; 8] = [cw, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    view_emit_footer_hint_measured(mut vs, right_x, label, key, labels, widths, 1, cw, primary, false, clip)
+}
+
+/// Emit a two-key footer hint (`k0`, `k1`, already in display order) ending at `right_x` without allocating.
+priv fn view_emit_footer_hint_pair(mut vs: LauncherViewState, right_x: f32, label: str, k0: str, k1: str, primary: bool, danger: bool, clip: ui.Rect) -> f32 needs { TextMeasure } {
+    let l0 = view_key_label(vs.linux_keys, k0)
+    let l1 = view_key_label(vs.linux_keys, k1)
+    let w0 = footer_keycap_w(l0)
+    let w1 = footer_keycap_w(l1)
+    let labels: [str; 8] = [l0, l1, "", "", "", "", "", ""]
+    let widths: [f32; 8] = [w0, w1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    view_emit_footer_hint_measured(mut vs, right_x, label, k0, labels, widths, 2, w0 + w1 + 3.0, primary, danger, clip)
+}
+
+/// Emit the standard `Actions ⌘K` footer hint ending at `right_x` without allocating.
+priv fn view_emit_footer_actions(mut vs: LauncherViewState, right_x: f32, clip: ui.Rect) -> f32 needs { TextMeasure } {
+    view_emit_footer_hint_pair(mut vs, right_x, "Actions", "⌘", "K", false, false, clip)
+}
+
 priv fn view_emit_footer_hint(mut vs: LauncherViewState, right_x: f32, hint: FooterHint, clip: ui.Rect) -> f32 needs { TextMeasure } {
+    match hint.preset {
+        FooterKeyPreset.CmdK => return view_emit_footer_hint_pair(mut vs, right_x, hint.label, "⌘", "K", hint.primary, hint.danger, clip)
+        FooterKeyPreset.CtrlK => return view_emit_footer_hint_pair(mut vs, right_x, hint.label, "Ctrl", "K", hint.primary, hint.danger, clip)
+        FooterKeyPreset.None => ()
+    }
+    let nk: u64 = hint.keys.len()
+    if nk <= KEYCAP_STACK_CAP {
+        let order: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+        if vs.linux_keys && std.os.windows() && nk >= 2 {
+            let ranks: [u8; 8] = [99; 8]
+            for ki: u64 in 0..nk { ranks[ki] = view_win_mod_rank(hint.keys[ki]) }
+            view_sort_win_mod_order(mut order, ranks, nk)
+        }
+        let labels: [str; 8] = ["", "", "", "", "", "", "", ""]
+        let widths: [f32; 8] = [0.0; 8]
+        let keys_w: f32 = 0.0
+        for ki: u64 in 0..nk {
+            let lbl = view_key_label(vs.linux_keys, hint.keys[order[ki]])
+            let cw = footer_keycap_w(lbl)
+            labels[ki] = lbl
+            widths[ki] = cw
+            keys_w = keys_w + cw
+        }
+        if nk > 1 { keys_w = keys_w + (nk - 1).to_f32() * 3.0 }
+        let first_key = if nk > 0 { hint.keys[0] } else { "" }
+        return view_emit_footer_hint_measured(mut vs, right_x, hint.label, first_key, labels, widths, nk, keys_w, hint.primary, hint.danger, clip)
+    }
     let keys = view_order_keycaps(vs.linux_keys, hint.keys)
-    let nk: u64 = keys.len()
     let keys_w: f32 = 0.0
     for ki: u64 in 0..nk {
         keys_w = keys_w + footer_keycap_w(view_key_label(vs.linux_keys, keys[ki]))
@@ -63,14 +169,12 @@ priv fn view_emit_footer_hint(mut vs: LauncherViewState, right_x: f32, hint: Foo
     let hit_r = ui.Rect { x: lx - 6.0, y: FOOTER_CAP_Y - 3.0, w: (right_x - lx) + 12.0, h: 26.0 }
     let clickable = vs.hint_alpha > 0.5 && footer_hint_is_clickable(hint.label)
     if clickable {
-        let first_key = if nk > 0 { hint.keys[0].clone() } else { "" }
-        vs.footer_hits.push(FooterHit { rect: hit_r, label: hint.label.clone(), key: first_key })
+        vs.footer_hits.push(FooterHit { rect: hit_r, label: hint.label.clone(), key: hint.keys[0].clone() })
     }
     let hov = clickable && view_track_hover(mut vs, hit_r)
     if vs.hint_alpha > 0.01 {
         let prev = vs.fade
         vs.fade = prev * vs.hint_alpha
-
         let cx: f32 = kx
         for ki: u64 in 0..nk {
             let lbl = view_key_label(vs.linux_keys, keys[ki])
@@ -207,7 +311,8 @@ priv fn view_emit_search_input(
     let has_text = has_pre || query.len() > 0
     let shown_w = if has_pre { vs.query_preedit.preview_w } else { query_w_pt }
     let cx_rel: f32 = if has_pre { vs.query_preedit.caret_x } else if vs.query_caret_x >= 0.0 { vs.query_caret_x } else { query_w_pt }
-    let scroll_x: f32 = ti_scroll_x(shown_w, cx_rel, input_w)
+    let scroll_x: f32 = ti_scroll_x_sticky(vs.query_scroll_x, shown_w, cx_rel, input_w)
+    vs.query_scroll_x = scroll_x
     let has_part_sel = !has_pre && query.len() > 0 && vs.query_sel_x1 > vs.query_sel_x0
     let has_sel = !has_pre && query.len() > 0 && (sopts.sel_all || has_part_sel)
     if has_text {

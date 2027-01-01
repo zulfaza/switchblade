@@ -69,3 +69,142 @@ static void test_x11_frame_extents(void) {
     assert(g_fxcb.moveresize[3] == 630u && g_fxcb.moveresize[4] == 990u);
     unsetenv("DISPLAY");
 }
+
+static void fx_on_prop_count_state(xcb_atom_t prop) {
+    if (prop == FX_ATOM_STATE) g_fxcb.state_reads++;
+}
+
+static void fx_on_prop_ssd_unmax(xcb_atom_t prop) {
+    if (prop != FX_ATOM_STATE) return;
+    g_fxcb.state_reads++;
+    if (g_fxcb.unmax_sent > 0 && g_fxcb.state_reads >= 3) {
+        static const uint32_t ssd[4] = { 5, 5, 29, 5 };
+        g_fxcb.nstate = 0;
+        g_fxcb.has_net_ext = true;
+        memcpy(g_fxcb.net_ext, ssd, sizeof(ssd));
+    }
+}
+
+static void fx_on_prop_csd_lag(xcb_atom_t prop) {
+    if (prop != FX_ATOM_STATE) return;
+    g_fxcb.state_reads++;
+    if (g_fxcb.unmax_sent > 0 && g_fxcb.state_reads >= 3) g_fxcb.nstate = 0;
+    if (g_fxcb.unmax_sent > 0 && g_fxcb.state_reads >= 4) {
+        static const uint32_t csd[4] = { 26, 26, 23, 29 };
+        g_fxcb.has_gtk_ext = true;
+        memcpy(g_fxcb.gtk_ext, csd, sizeof(csd));
+    }
+}
+
+static void fx_on_prop_clear_only(xcb_atom_t prop) {
+    if (prop != FX_ATOM_STATE) return;
+    g_fxcb.state_reads++;
+    if (g_fxcb.unmax_sent > 0 && g_fxcb.state_reads >= 2) g_fxcb.nstate = 0;
+}
+
+// #1928: Tiling a maximized or fullscreen X11 window waits for _NET_WM_STATE to clear and
+// frame extents to update (bounded) before computing _NET_MOVERESIZE_WINDOW.
+static void test_x11_unmax_extents_wait(void) {
+    // Pure state-check and wait-decision helpers.
+    const uint32_t none_only[2] = { 0u, 99u };
+    const uint32_t with_max_v[2] = { 99u, FX_ATOM_MAX_V };
+    const uint32_t with_max_h[1] = { FX_ATOM_MAX_H };
+    const uint32_t with_fs[1] = { FX_ATOM_FS };
+    assert(!os_lin_x11_state_is_max_or_fs(NULL, 1u, FX_ATOM_MAX_V, FX_ATOM_MAX_H, FX_ATOM_FS));
+    assert(!os_lin_x11_state_is_max_or_fs(none_only, 2u, 0u, 0u, 0u));
+    assert(!os_lin_x11_state_is_max_or_fs(none_only, 2u, FX_ATOM_MAX_V, FX_ATOM_MAX_H, FX_ATOM_FS));
+    assert(os_lin_x11_state_is_max_or_fs(with_max_v, 2u, FX_ATOM_MAX_V, FX_ATOM_MAX_H, FX_ATOM_FS));
+    assert(os_lin_x11_state_is_max_or_fs(with_max_h, 1u, FX_ATOM_MAX_V, FX_ATOM_MAX_H, FX_ATOM_FS));
+    assert(os_lin_x11_state_is_max_or_fs(with_fs, 1u, FX_ATOM_MAX_V, FX_ATOM_MAX_H, FX_ATOM_FS));
+
+    const OsLinX11Extents e_max = { .net = { 0, 0, 24, 0 }, .gtk = { 0, 0, 0, 0 } };
+    const OsLinX11Extents e_ssd = { .net = { 5, 5, 29, 5 }, .gtk = { 0, 0, 0, 0 } };
+    const OsLinX11Extents e_csd = { .net = { 0, 0, 24, 0 }, .gtk = { 26, 26, 23, 29 } };
+    assert(!os_lin_x11_extents_changed(&e_max, &e_max));
+    assert(os_lin_x11_extents_changed(&e_max, &e_ssd));
+    assert(os_lin_x11_extents_changed(&e_max, &e_csd));
+
+    // Extents changing while still maximized keeps waiting until state clears.
+    OsLinX11UnmaxWait uw = { .before = e_max, .start_ms = 1000u, .cleared_ms = 0u, .cleared = false };
+    assert(!os_lin_x11_unmax_wait_done(&uw, true, &e_ssd, 1005u));
+    assert(!uw.cleared);
+    assert(os_lin_x11_unmax_wait_done(&uw, false, &e_ssd, 1010u));
+
+    // State clearing without extents change waits up to the settle cap, then stops.
+    OsLinX11UnmaxWait uw_same = { .before = e_max, .start_ms = 1000u, .cleared_ms = 0u, .cleared = false };
+    assert(!os_lin_x11_unmax_wait_done(&uw_same, false, &e_max, 1010u));
+    assert(uw_same.cleared && uw_same.cleared_ms == 1010u);
+    assert(!os_lin_x11_unmax_wait_done(&uw_same, false, &e_max, 1010u + OS_LIN_X11_EXTENTS_SETTLE_MS - 1u));
+    assert(os_lin_x11_unmax_wait_done(&uw_same, false, &e_max, 1010u + OS_LIN_X11_EXTENTS_SETTLE_MS));
+
+    // Unresponsive WM stops at the overall deadline.
+    OsLinX11UnmaxWait uw_hang = { .before = e_max, .start_ms = 1000u, .cleared_ms = 0u, .cleared = false };
+    assert(!os_lin_x11_unmax_wait_done(&uw_hang, true, &e_max, 1000u + OS_LIN_X11_UNMAX_WAIT_MS - 1u));
+    assert(os_lin_x11_unmax_wait_done(&uw_hang, true, &e_max, 1000u + OS_LIN_X11_UNMAX_WAIT_MS));
+
+    // End-to-end wm_x11_apply checks.
+    unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+    unsetenv("SWAYSOCK");
+    unsetenv("WAYLAND_DISPLAY");
+    unsetenv("XDG_SESSION_TYPE");
+    setenv("DISPLAY", ":99", 1);
+    uint64_t other_pid = (uint64_t)getpid() + 1u;
+
+    // 1. Normal window does not enter the wait loop (single _NET_WM_STATE read).
+    memset(&g_fxcb, 0, sizeof(g_fxcb));
+    g_fxcb.managed_win = 0x200u;
+    g_fxcb.on_prop = fx_on_prop_count_state;
+    assert(switchblade_mac_window_set_frame(1u, 0x200u, other_pid, 0.0f, 0.0f, 640.0f, 1024.0f, WM_OP_SET_FRAME) == 1u);
+    assert(g_fxcb.state_reads == 1);
+
+    // 2. Maximized SSD window updates _NET_FRAME_EXTENTS from 0,0,24,0 to 5,5,29,5 on unmaximize.
+    memset(&g_fxcb, 0, sizeof(g_fxcb));
+    g_fxcb.managed_win = 0x200u;
+    g_fxcb.state[0] = FX_ATOM_MAX_V;
+    g_fxcb.state[1] = FX_ATOM_MAX_H;
+    g_fxcb.nstate = 2u;
+    g_fxcb.has_net_ext = true;
+    g_fxcb.net_ext[2] = 24u;
+    g_fxcb.on_prop = fx_on_prop_ssd_unmax;
+    assert(switchblade_mac_window_set_frame(1u, 0x200u, other_pid, 0.0f, 0.0f, 640.0f, 1024.0f, WM_OP_SET_FRAME) == 1u);
+    assert(g_fxcb.has_moveresize && g_fxcb.state_reads == 3);
+    assert((int32_t)g_fxcb.moveresize[1] == 0 && (int32_t)g_fxcb.moveresize[2] == 0);
+    assert(g_fxcb.moveresize[3] == 630u && g_fxcb.moveresize[4] == 990u);
+
+    // 3. Maximized GTK CSD window restores _GTK_FRAME_EXTENTS after _NET_WM_STATE clears.
+    memset(&g_fxcb, 0, sizeof(g_fxcb));
+    g_fxcb.managed_win = 0x200u;
+    g_fxcb.state[0] = FX_ATOM_MAX_V;
+    g_fxcb.state[1] = FX_ATOM_MAX_H;
+    g_fxcb.nstate = 2u;
+    g_fxcb.has_gtk_ext = true;
+    g_fxcb.on_prop = fx_on_prop_csd_lag;
+    assert(switchblade_mac_window_set_frame(1u, 0x200u, other_pid, 0.0f, 0.0f, 640.0f, 1024.0f, WM_OP_SET_FRAME) == 1u);
+    assert(g_fxcb.has_moveresize && g_fxcb.state_reads == 4);
+    assert((int32_t)g_fxcb.moveresize[1] == -26 && (int32_t)g_fxcb.moveresize[2] == -23);
+    assert(g_fxcb.moveresize[3] == 692u && g_fxcb.moveresize[4] == 1076u);
+
+    // 4. Fullscreen GTK CSD window with _GTK_FRAME_EXTENTS initially absent restores it.
+    memset(&g_fxcb, 0, sizeof(g_fxcb));
+    g_fxcb.managed_win = 0x200u;
+    g_fxcb.state[0] = FX_ATOM_FS;
+    g_fxcb.nstate = 1u;
+    g_fxcb.on_prop = fx_on_prop_csd_lag;
+    assert(switchblade_mac_window_set_frame(1u, 0x200u, other_pid, 0.0f, 0.0f, 640.0f, 1024.0f, WM_OP_SET_FRAME) == 1u);
+    assert(g_fxcb.has_moveresize && g_fxcb.state_reads == 4);
+    assert((int32_t)g_fxcb.moveresize[1] == -26 && (int32_t)g_fxcb.moveresize[2] == -23);
+    assert(g_fxcb.moveresize[3] == 692u && g_fxcb.moveresize[4] == 1076u);
+
+    // 5. Maximized undecorated window whose extents remain zero settles and still tiles.
+    memset(&g_fxcb, 0, sizeof(g_fxcb));
+    g_fxcb.managed_win = 0x200u;
+    g_fxcb.state[0] = FX_ATOM_MAX_H;
+    g_fxcb.nstate = 1u;
+    g_fxcb.on_prop = fx_on_prop_clear_only;
+    assert(switchblade_mac_window_set_frame(1u, 0x200u, other_pid, 0.0f, 0.0f, 640.0f, 1024.0f, WM_OP_SET_FRAME) == 1u);
+    assert(g_fxcb.has_moveresize);
+    assert((int32_t)g_fxcb.moveresize[1] == 0 && (int32_t)g_fxcb.moveresize[2] == 0);
+    assert(g_fxcb.moveresize[3] == 640u && g_fxcb.moveresize[4] == 1024u);
+
+    unsetenv("DISPLAY");
+}

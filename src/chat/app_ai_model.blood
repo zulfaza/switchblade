@@ -279,7 +279,7 @@ priv fn app_open_oc_url_page(mut st: LauncherState) {
     let env = app_oc_env_for(st)
     let ep = oc_resolve_endpoint_cached(st.live.http.oc.auth, env)
     let disc = if st.live.http.oc.status.endpoint.len() > 0 { st.live.http.oc.status.endpoint.clone() } else { ep.base_url }
-    let status_label = oc_conn_label(st.live.http.oc.status.conn)
+    let status_label = if st.overrides.opencode_enabled { oc_conn_label(st.live.http.oc.status.conn) } else { "Off" }
     app_set_oc_url_editor(mut st, OcUrlEditor {
         saved: saved.clone(),
         draft: saved.clone(),
@@ -381,7 +381,7 @@ priv fn chat_picker_row_rect(vi: u64) -> ui.Rect {
 }
 
 priv fn app_chat_picker_open(mut st: LauncherState) {
-    if st.is_live() && !st.live.http.oc.status.models_loaded {
+    if st.is_live() && st.overrides.opencode_enabled && !st.live.http.oc.status.models_loaded {
         st.live.http.oc_pending_probe = true
     }
     if st.is_live() || st.live.http.oc.status.models.len() > 0 || st.live.http.oc.status.default_model.len() > 0 {
@@ -403,24 +403,63 @@ priv fn app_chat_picker_close(mut st: LauncherState) {
     st.dirty = true
 }
 
+/// Send a model choice queued while `POST /api/session` was still in flight.
+priv fn app_chat_flush_queued_model(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
+    if !st.is_live() || !st.chat.session_created { return () }
+    let .Some(picked) = std.mem.take(mut st.chat.queued_model) else { return () }
+    let send_ref = if picked.len() > 0 { picked } else { st.chat.server.default_model.clone() }
+    if send_ref.len() == 0 {
+        st.chat.model = .Some("")
+        let title = std.mem.take(mut st.chat.pending_model_title)
+        if title.len() > 0 { app_set_toast(mut st, "Model: $title", now_ns) }
+        return ()
+    }
+    let sid = ChatState.session_id(st.chat)
+    st.chat.pending_model_ref = send_ref.clone()
+    if !app_oc_set_session_model(mut st, host, sid, send_ref) {
+        st.chat.pending_model_ref = ""
+        st.chat.pending_model_title = ""
+        app_set_toast(mut st, "Couldn't switch model: OpenCode request failed", now_ns)
+    }
+}
+
 priv fn app_chat_picker_apply(mut st: LauncherState, host: HostHandle, choice: OcModelChoice, now_ns: u64) needs { Http } {
     let picked = choice.ref_str.clone()
-    st.chat.model = .Some(picked.clone())
+    let title = choice.title.clone()
+    app_chat_picker_close(mut st)
     if st.is_live() && st.chat.session_created {
+        st.chat.queued_model = .None
         let send_ref = if picked.len() > 0 { picked.clone() } else { st.chat.server.default_model.clone() }
         if send_ref.len() > 0 {
             let sid = ChatState.session_id(st.chat)
-            let _ = app_oc_set_session_model(mut st, host, sid, send_ref)
+            st.chat.pending_model_ref = send_ref.clone()
+            st.chat.pending_model_title = title
+            if !app_oc_set_session_model(mut st, host, sid, send_ref) {
+                st.chat.pending_model_ref = ""
+                st.chat.pending_model_title = ""
+                app_set_toast(mut st, "Couldn't switch model: OpenCode request failed", now_ns)
+            }
+            return ()
         }
+    } else if st.is_live() && !st.chat.session_created && st.chat.turns.len() > 0
+        && (ChatState.is_live(st.chat) || occ_session_busy(st.live.http.oc, ChatState.session_id(st.chat)))
+    {
+        st.chat.queued_model = .Some(picked)
+        st.chat.pending_model_title = title
+        return ()
     }
-    app_chat_picker_close(mut st)
-    app_set_toast(mut st, "Model: ${choice.title}", now_ns)
+    st.chat.queued_model = .None
+    st.chat.pending_model_ref = ""
+    st.chat.pending_model_title = ""
+    st.chat.model = .Some(picked)
+    app_set_toast(mut st, "Model: $title", now_ns)
 }
 
 priv fn app_chat_picker_set_query(mut st: LauncherState, q: str) {
     st.chat.picker.query = q.clone()
     st.chat.picker.items = oc_build_model_choices(st.chat.server, q)
     st.chat.picker.sel = 0
+    st.chat.picker.user_moved = false
     st.dirty = true
 }
 
@@ -433,9 +472,11 @@ priv fn app_chat_picker_key(mut st: LauncherState, host: HostHandle, key: u32, m
     let n = st.chat.picker.items.len()
     if key == KEY_DOWN && n > 0 {
         st.chat.picker.sel = if st.chat.picker.sel + 1 < n { st.chat.picker.sel + 1 } else { 0 }
+        st.chat.picker.user_moved = true
         st.dirty = true
     } else if key == KEY_UP && n > 0 {
         st.chat.picker.sel = if st.chat.picker.sel > 0 { st.chat.picker.sel - 1 } else { n - 1 }
+        st.chat.picker.user_moved = true
         st.dirty = true
     } else if key == KEY_RETURN && n > 0 {
         let choice = st.chat.picker.items[std.num.min(st.chat.picker.sel, n - 1)].clone()
@@ -443,7 +484,7 @@ priv fn app_chat_picker_key(mut st: LauncherState, host: HostHandle, key: u32, m
     } else if key == KEY_BACKSPACE {
         let q = st.chat.picker.query.clone()
         if q.len() > 0 {
-            let next = if m.cmd { "" } else { q[0..utf8_floor(q, q.len() - 1)].clone() }
+            let (next, _, _) = ti_backspace_at(q, q.len(), q.len(), 0, m, !st.platform.is_macos())
             app_chat_picker_set_query(mut st, next)
         }
     } else if m.cmd && key == 'v' {
