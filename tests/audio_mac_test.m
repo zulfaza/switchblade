@@ -512,8 +512,8 @@ int main(void) {
         drain_notified();
 
         uint64_t age_before = cached_snapshot_ns();
-        int probes_before = atomic_load(&g_probe_count);
-        int notifies_before = atomic_load(&g_notify_count);
+        probes_before = atomic_load(&g_probe_count);
+        notifies_before = atomic_load(&g_notify_count);
         atomic_fetch_add(&g_fake_now_ns, 3600uLL * NSEC_PER_SEC);
         uint64_t expected_publish_ns = atomic_load(&g_fake_now_ns);
         atomic_store(&g_vol_pct, 35);
