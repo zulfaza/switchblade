@@ -9,7 +9,7 @@
 #include <wchar.h>
 
 // Settings accepts up to 64 Included Folders plus home. watch_win.c uses an IOCP
-// (no 64-handle WaitForMultipleObjects cap), so keep room for 4 Start Menu roots,
+// (no 64-handle WaitForMultipleObjects cap), so keep room for 6 app roots (4 Start Menu + 2 Desktop),
 // 64 Included Folders, 5 Known Folders, %USERPROFILE%, and many top-level folders.
 #define WW_MAX_CUSTOM_ROOTS 128
 #define WW_MAX_ROOTS        256
@@ -53,6 +53,22 @@ static inline bool ww_join_path(char *dst, size_t cap, const char *base, const c
     if (sep) dst[bl] = '/';
     memcpy(dst + bl + sep, rel, rl + 1u);
     return true;
+}
+
+// True when a '/'-normalized relative path in a non-recursive Desktop app-watch root can affect
+// the app catalog (top-level `.lnk`, `.url`, or `desktop.ini`). Ignores subdirectories and
+// unrelated Desktop file churn such as screenshots, documents, and temp files.
+static inline bool ww_is_desktop_app_entry_u8(const char *rel, size_t len) {
+    if (!rel || len == 0u) return false;
+    for (size_t i = 0u; i < len; i++) {
+        if (rel[i] == '/' || rel[i] == '\\') return false;
+    }
+    if (len == 11u && ww_ci_eq_u8(rel, 11u, "desktop.ini")) return true;
+    if (len > 4u && (ww_ci_eq_u8(rel + (len - 4u), 4u, ".lnk") ||
+                     ww_ci_eq_u8(rel + (len - 4u), 4u, ".url"))) {
+        return true;
+    }
+    return false;
 }
 
 // Windows system paging and hibernation files skipped during indexing (case-insensitive).

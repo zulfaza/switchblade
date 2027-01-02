@@ -588,3 +588,162 @@ test "snippet editor selection highlight uses custom theme selection color" {
     assert accent.g > accent.r
     assert se_has_quad_fill(vs, want)
 }
+
+/// Fixed-width test layer where each grapheme cluster of 4+ bytes (including both a lone regional
+/// indicator and a complete 8-byte flag pair) advances 20 pt, and narrower clusters advance 8 pt.
+priv layer TextMeasure.SnipEdFlags: TextMeasure {
+    fn width_pt(text: str, size_x16: u64, weight: u64) -> f32 {
+        let _ = size_x16
+        let _ = weight
+        let w: f32 = 0.0
+        let i: u64 = 0
+        while i < text.len() {
+            let next = std.text.next_grapheme(text, i)
+            w = w + (if next - i >= 4 { 20.0 } else { 8.0 })
+            i = next
+        }
+        w
+    }
+}
+
+test "clicking snippet editor Content keeps flag emoji grapheme clusters intact (#2095)" {
+    let flags = "🇺🇸🇩🇪🇧🇷"
+    let r = snip_ed_field_rect(SnippetField.Content)
+    provide { std.sys.Host, AppTest } {
+        provide { TextMeasure.SnipEdFlags } {
+            let host = HostHandle { raw: 0 }
+            for x in [0.0f32, 5.0, 12.0, 25.0, 32.0, 45.0, 52.0, 70.0] {
+                let ed = SnippetEditorState {}
+                SnippetEditorState.open_from_text(mut ed, SnippetStore.new(), "top\n$flags")
+                let y2 = r.y + SNIP_ED_PAD_Y + SNIP_ED_LINE_H + 4.0
+                snip_ed_place_caret(mut ed, SnippetField.Content, false, r.x + QL_FORM_PAD_X + x, y2)
+                let want = 4 + ti_caret_at_x_pt(flags, x, TYPE_LABEL)
+                assert ed.content.cursor == want
+                assert (ed.content.cursor - 4) % 8 == 0
+            }
+
+            let st = se_launcher()
+            let vs = LauncherViewState.new()
+            let id = SnippetStore.add(mut st.catalog.snippets, SnippetInput { name: "Flags", keyword: ";fl", content: flags.clone(), symbol: "" })
+            app_open_snippet_editor(mut st, .Some(id))
+            app_handle_mouse_down(mut st, mut vs, host, r.x + QL_FORM_PAD_X + 32.0, r.y + SNIP_ED_PAD_Y + 4.0, 0, 100)
+            assert st.overlay.snip_ed.content.cursor == 16
+            app_handle_text(mut st, mut vs, host, '/', 110)
+            assert st.overlay.snip_ed.content.text == "🇺🇸🇩🇪/🇧🇷"
+
+            // Plain ASCII hit-testing still lands on the nearest character boundary (8 pt each).
+            let ascii_ed = SnippetEditorState {}
+            SnippetEditorState.open_from_text(mut ascii_ed, SnippetStore.new(), "abcd")
+            snip_ed_place_caret(mut ascii_ed, SnippetField.Content, false, r.x + QL_FORM_PAD_X + 15.0, r.y + SNIP_ED_PAD_Y + 4.0)
+            assert ascii_ed.content.cursor == 2
+        }
+    }
+}
+
+test "snippet editor vertical movement tracks grapheme columns across decomposed accents (#2096)" {
+    for head in ["é", "e\u{301}", "🇺🇸"] {
+        let line = "${head}xy"
+        let text = "$line\n$line"
+        let hlen = head.len()
+        let line2 = line.len() + 1
+
+        let ed = SnippetEditorState {}
+        SnippetEditorState.open_from_text(mut ed, SnippetStore.new(), text)
+        SnippetEditorState.focus(mut ed, SnippetField.Content)
+        SnippetEditorState.set_selection(mut ed, line2, line2)
+        SnippetEditorState.move_cursor(mut ed, true, KeyMods {}, Platform.MacOS)
+        assert ed.content.cursor == line2 + hlen
+
+        // Up keeps the caret right after the first grapheme cluster on line 1.
+        SnippetEditorState.move_line(mut ed, false, KeyMods {})
+        assert ed.content.cursor == hlen && ed.content.anchor == hlen
+
+        // Shift+Down extends selection to the matching grapheme column on line 2.
+        SnippetEditorState.move_line(mut ed, true, KeyMods { shift: true })
+        assert ed.content.cursor == line2 + hlen && ed.content.anchor == hlen
+        assert SnippetEditorState.selected_text(ed) == "xy\n$head"
+
+        // Shift+Up from line 2 matches the same span in reverse, then plain Up + insert preserves encoding.
+        SnippetEditorState.set_selection(mut ed, line2 + hlen, line2 + hlen)
+        SnippetEditorState.move_line(mut ed, false, KeyMods { shift: true })
+        assert ed.content.cursor == hlen && ed.content.anchor == line2 + hlen
+        assert SnippetEditorState.selected_text(ed) == "xy\n$head"
+
+        SnippetEditorState.set_selection(mut ed, line2 + hlen, line2 + hlen)
+        SnippetEditorState.move_line(mut ed, false, KeyMods {})
+        SnippetEditorState.insert_text(mut ed, ":")
+        assert ed.content.text == "$head:xy\n$line"
+    }
+}
+
+test "snippet editor line navigation and End keep CRLF breaks intact (#2139)" {
+    for eol in ["\n", "\r\n"] {
+        let ed_up = SnippetEditorState {}
+        SnippetEditorState.open_from_text(mut ed_up, SnippetStore.new(), "A${eol}XYZ")
+        SnippetEditorState.focus(mut ed_up, SnippetField.Content)
+        SnippetEditorState.move_line(mut ed_up, false, KeyMods {})
+        assert ed_up.content.cursor == 1 && ed_up.content.anchor == 1
+        SnippetEditorState.insert_text(mut ed_up, "!")
+        assert ed_up.content.text == "A!${eol}XYZ"
+
+        let ed_end = SnippetEditorState {}
+        SnippetEditorState.open_from_text(mut ed_end, SnippetStore.new(), "A${eol}XYZ")
+        SnippetEditorState.focus(mut ed_end, SnippetField.Content)
+        SnippetEditorState.move_line_edge(mut ed_end, false, KeyMods {})
+        SnippetEditorState.move_line(mut ed_end, false, KeyMods {})
+        SnippetEditorState.move_line_edge(mut ed_end, true, KeyMods {})
+        assert ed_end.content.cursor == 1
+        SnippetEditorState.insert_text(mut ed_end, "!")
+        assert ed_end.content.text == "A!${eol}XYZ"
+    }
+
+    // Cmd+Right, Down onto a shorter CRLF line, Up onto an empty CRLF line, and end-of-line clicks stay before CR.
+    let ed_mid = SnippetEditorState {}
+    SnippetEditorState.open_from_text(mut ed_mid, SnippetStore.new(), "XYZ\r\nA\r\n123")
+    SnippetEditorState.focus(mut ed_mid, SnippetField.Content)
+    SnippetEditorState.set_selection(mut ed_mid, 0, 0)
+    SnippetEditorState.move_cursor(mut ed_mid, true, KeyMods { cmd: true }, Platform.MacOS)
+    assert ed_mid.content.cursor == 3
+    SnippetEditorState.move_line(mut ed_mid, true, KeyMods {})
+    assert ed_mid.content.cursor == 6
+    SnippetEditorState.insert_text(mut ed_mid, "!")
+    assert ed_mid.content.text == "XYZ\r\nA!\r\n123"
+
+    let ed_blank = SnippetEditorState {}
+    SnippetEditorState.open_from_text(mut ed_blank, SnippetStore.new(), "A\r\n\r\nXYZ")
+    SnippetEditorState.focus(mut ed_blank, SnippetField.Content)
+    SnippetEditorState.move_line(mut ed_blank, false, KeyMods {})
+    assert ed_blank.content.cursor == 3
+    SnippetEditorState.insert_text(mut ed_blank, "!")
+    assert ed_blank.content.text == "A\r\n!\r\nXYZ"
+
+    let ed_click = SnippetEditorState {}
+    SnippetEditorState.open_from_text(mut ed_click, SnippetStore.new(), "A\r\nXYZ")
+    let r = snip_ed_field_rect(SnippetField.Content)
+    provide { TextMeasure.Proportional } {
+        snip_ed_place_caret(mut ed_click, SnippetField.Content, false, r.x + r.w - 4.0, r.y + 10.0)
+    }
+    assert ed_click.content.cursor == 1
+
+    // Full Snippets view key flow saves the edited CRLF snippet intact.
+    provide { std.sys.Host, AppTest } {
+        for via_end in [false, true] {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = se_launcher()
+            st.catalog.snippets = SnippetStore.new()
+            let _ = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";cr", name: "Lines", symbol: "", content: "A\r\nXYZ" })
+            app_enter_mode(mut st, mut vs, host, ViewMode.Snippets)
+            app_handle_key(mut st, mut vs, host, 'e', MOD_CMD, 10)
+            app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 20)
+            app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 30)
+            if via_end { app_handle_key(mut st, mut vs, host, KEY_HOME, 0, 40) }
+            app_handle_key(mut st, mut vs, host, KEY_UP, 0, 50)
+            if via_end { app_handle_key(mut st, mut vs, host, KEY_END, 0, 60) }
+            se_type(mut st, mut vs, host, "!")
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 70)
+            assert !snip_editor_open(st)
+            assert st.catalog.snippets.items[0].content == "A!\r\nXYZ"
+        }
+    }
+}

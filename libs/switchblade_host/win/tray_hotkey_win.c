@@ -1219,14 +1219,16 @@ bool switchblade_win_app_identity(HWND hwnd, DWORD pid, char *name, size_t names
 }
 
 uint64_t switchblade_mac_ai_toast(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ttl_ms) {
-    (void)ttl_ms; // Windows owns the balloon timeout.
     if (!host || len > 160 || (len && !text)) return 0;
     AcquireSRWLockShared(&g_tray_mu);
     bool active = tray_toast_allowed(g_tray_host, host);
     ReleaseSRWLockShared(&g_tray_mu);
     if (!active) return 0;
+    // Skip empty dismiss requests and persistent (ttl_ms == 0) running HUDs;
+    // Windows owns the timeout of queued tray balloons.
+    if (!tray_toast_should_post(len, ttl_ms)) return 1;
     wchar_t body[161] = {0};
-    if (len && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)len,
-                                    body, ARRAYSIZE(body)-1)) return 0;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)len,
+                             body, ARRAYSIZE(body)-1)) return 0;
     return switchblade_win_tray_balloon(L"Switchblade", body, NULL, false);
 }

@@ -298,6 +298,10 @@ priv fn app_handle_footer_hint_click_key(mut st: LauncherState, mut vs: Launcher
             app_open_paste_deck(mut st, mut vs, host, false, now_ns)
             return true
         }
+        ViewMode.Tabs => if label == "Copy URL" {
+            app_exec_tab_action(mut st, host, RowActionKind.TabCopyUrl, now_ns)
+            return true
+        }
         ViewMode.CalcHistory => if label == "Delete" {
             app_exec_calc_history_action(mut st, host, RowActionKind.CalcHistoryDelete, now_ns)
             return true
@@ -362,7 +366,7 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
     } else if app_template_form_click(mut st, mut vs, host, px, py, now_ns) || app_script_output_click(mut st, mut vs, host, px, py, now_ns) || app_whats_new_click(mut st, mut vs, host, px, py, now_ns) || app_emoji_combo_editor_click(mut st, vs, host, px, py, now_ns) || app_snip_editor_click(mut st, vs, host, px, py, now_ns) || app_win_layout_editor_click(mut st, vs, px, py, now_ns) {
         ()
     } else if st.mode is ViewMode.Onboarding {
-        if !app_onboarding_click(mut st, mut vs, host, px, py, now_ns) {
+        if !app_onboarding_click(mut st, mut vs, host, px, py, now_ns) && in_panel_drag_band(px, py) {
             let _ = host_start_drag(host)
         }
     } else if st.mode is ViewMode.Storage && hit_test_mode_back(px, py) {
@@ -438,7 +442,7 @@ priv fn app_handle_mouse_down(mut st: LauncherState, mut vs: LauncherViewState, 
                         match aw.kind {
                             WidgetKind.Schedule => app_enter_mode(mut st, mut vs, host, ViewMode.Schedule)
                             WidgetKind.Weather => app_enter_mode(mut st, mut vs, host, ViewMode.Weather)
-                            WidgetKind.Clipboard => app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+                            WidgetKind.Clipboard => app_open_clipboard_widget(mut st, mut vs, host)
                             WidgetKind.OpenCode => app_activate_oc_widget(mut st, mut vs, host, now_ns)
                             WidgetKind.Timer => app_enter_mode(mut st, mut vs, host, ViewMode.Timers)
                             WidgetKind.Price | WidgetKind.NowPlaying | WidgetKind.Plugin => { let aw_c = aw.clone(); app_exec_widget_action(mut st, mut vs, host, aw_c, now_ns) }
@@ -663,6 +667,8 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
         HostMenuEvent.StatusKeepAwakeOff => app_on_keep_awake_off(mut st, host, now_ns)
         HostMenuEvent.StatusOpenSchedule => app_status_open_schedule(mut st, mut vs, host, now_ns)
         HostMenuEvent.StatusDismissMeeting => app_dismiss_menu_bar_meeting(mut st, host, now_epoch_s())
+        HostMenuEvent.FloatingTimerToggle => app_floating_timer_toggle_run(mut st, host, ev.b.to_u32(), now_ns)
+        HostMenuEvent.FloatingTimerDismiss => app_floating_timer_dismiss(mut st, host, ev.b.to_u32(), now_epoch_s(), now_ns)
         HostMenuEvent.ColorPicked => {
             let packed = ev.b.to_u32()
             let r = ((packed >> 16) & 255).to_u8()
@@ -694,7 +700,7 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
         }
         HostMenuEvent.SystemSleep => app_plugin_background_sleep(mut st, host)
         HostMenuEvent.ScheduleReady => {
-            if st.mode is ViewMode.Settings { app_refresh_permissions(mut st, host, now_ns); app_oc_sync_password(mut st); st.dirty = true }
+            if st.mode is ViewMode.Settings { app_refresh_settings_permissions(mut st, host, now_ns); app_oc_sync_password(mut st); st.dirty = true }
             let raw = host_schedule_read(host)
             let now_s: i64 = if raw.len() > 0 { now_epoch_s() } else { 0 }
             app_apply_schedule_ready(mut st, mut vs, host, raw, now_s, now_ns)
@@ -721,7 +727,7 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
             app_apply_tabs_ready(mut st, host, host_tabs_read(host), now_epoch_s())
         }
         HostMenuEvent.WindowsReady => {
-            app_windows_on_ready(mut st, host, now_epoch_s())
+            app_windows_on_ready_seq(mut st, host, ev.b, now_epoch_s())
             app_win_layout_run_scan(mut st, host, now_ns)
         }
         HostMenuEvent.BluetoothReady => app_bluetooth_on_ready(mut st, host, now_epoch_s())
@@ -759,7 +765,7 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
                 st.dirty = true
             }
             if st.platform.is_macos() && st.is_live() && (st.mode is ViewMode.Settings || st.mode is ViewMode.Widgets) {
-                app_refresh_permissions(mut st, host, now_ns)
+                app_refresh_settings_permissions(mut st, host, now_ns)
                 st.dirty = true
             }
         }
@@ -774,23 +780,5 @@ priv fn app_handle_menu(mut st: LauncherState, mut vs: LauncherViewState, host: 
         HostMenuEvent.PastePartial => app_paste_dispatched(mut st, host, ev.b, true, now_ns)
         HostMenuEvent.EmojiSemanticReady => app_emoji_semantic_on_ready(mut st, host)
         HostMenuEvent.Unknown => ()
-    }
-}
-
-/// Apply completed link-preview wire records (`OK\t...` / `ERR\t...`) to clipboard history.
-priv fn app_apply_link_preview_records(mut st: LauncherState, mut vs: LauncherViewState, recs: Vec<str>, now_s: i64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
-    let _ = vs
-    let any_updated = false
-    for rec in recs {
-        if link_parse_wire_record(rec, now_s) is .Some((url, meta)) {
-            if st.live.link_in_flight_url == url { st.live.link_in_flight_url = "" }
-            if ClipboardHistory.set_link_preview(mut st.clipboard, url, meta) {
-                any_updated = true
-            }
-        }
-    }
-    if any_updated {
-        app_after_clip_recorded(mut st, app_selected_clip_id(st))
-        st.dirty = true
     }
 }

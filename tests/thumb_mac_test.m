@@ -480,6 +480,61 @@ static void test_encrypted_clip_blobs(NSString *dir) {
     assert((resolve_preview(tc, sel, 2.0f) & 0xFFFFFFFFuLL) != 0uLL);
     assert(atomic_load(&g_img_src_calls) == 0);
 
+    // 3. Zero-copy NSData sharing across two retained readers and safe wrap failure path.
+    {
+        uint64_t s1 = 0u, s2 = 0u;
+        NSData *a = sb_clip_blob_retain_data((const uint8_t *)sel, strlen(sel), &s1);
+        NSData *b = sb_clip_blob_retain_data((const uint8_t *)sel, strlen(sel), &s2);
+        assert(a != nil && b != nil && a.bytes == b.bytes && s1 != 0u && s1 == s2);
+        assert(sb_clip_blob_remove(sel, strlen(sel)));
+        assert(a.length == large_png.length && memcmp(a.bytes, large_png.bytes, 64) == 0);
+        assert(sb_clip_blob_wrap_ref(NULL, NULL, 0u) == nil);
+    }
+
+    // 4. Pending retained blob bytes stay bounded by THUMB_PENDING_BLOB_MAX_BYTES without
+    //    marking deferred jobs failed, and hide-during-decode releases pending bytes cleanly.
+    sb_clip_blob_clear();
+    const size_t max_item = SB_CLIP_BLOB_MAX_ITEM_BYTES;
+    NSMutableData *padded = [NSMutableData dataWithLength:max_item];
+    memcpy(padded.mutableBytes, large_png.bytes, large_png.length);
+    dispatch_suspend(tc->q);
+    for (int i = 0; i < 6; i++) {
+        NSString *p = [clip_dir stringByAppendingPathComponent:[NSString stringWithFormat:@"cap-%d.png", i]];
+        const char *fs = p.fileSystemRepresentation;
+        assert(sb_clip_blob_put(fs, strlen(fs), (const uint8_t *)padded.bytes, padded.length));
+        assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_PREVIEW, (const uint8_t *)fs, strlen(fs), 420 * 16, 220 * 16, 160, 2.0f) == 0);
+    }
+    NSString *over = [clip_dir stringByAppendingPathComponent:@"cap-over.png"];
+    const char *ofs = over.fileSystemRepresentation;
+    assert(sb_clip_blob_put_persisted(ofs, strlen(ofs), (const uint8_t *)large_png.bytes, large_png.length));
+    assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_MINI, (const uint8_t *)ofs, strlen(ofs), 320, 320, 0, 2.0f) == 0);
+    pthread_mutex_lock(&tc->mu);
+    assert(tc->pending_blob_bytes == THUMB_PENDING_BLOB_MAX_BYTES);
+    assert(tc->inflight_count == 6u);
+    assert(tc->failed_count == 0u);
+    assert(tc->blob_budget_deferred);
+    pthread_mutex_unlock(&tc->mu);
+
+    // Cancel all 6 queued previews via hide while they are still queued, then drain.
+    switchblade_thumbs_release_previews(tc);
+    dispatch_resume(tc->q);
+    dispatch_sync(tc->q, ^{});
+    pthread_mutex_lock(&tc->mu);
+    assert(tc->pending_blob_bytes == 0u);
+    assert(tc->inflight_count == 0u);
+    assert(tc->failed_count == 0u);
+    assert(!tc->blob_budget_deferred);
+    pthread_mutex_unlock(&tc->mu);
+
+    // Deferred job now retries and decodes cleanly; trimming after enqueue keeps it alive.
+    assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_MINI, (const uint8_t *)ofs, strlen(ofs), 320, 320, 0, 2.0f) == 0);
+    assert(sb_clip_blob_trim_persisted() == 1u);
+    wait_thumbs_idle(tc);
+    assert((switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_MINI, (const uint8_t *)ofs, strlen(ofs), 320, 320, 0, 2.0f) & 0xFFFFFFFFuLL) != 0uLL);
+    pthread_mutex_lock(&tc->mu);
+    assert(tc->pending_blob_bytes == 0u);
+    pthread_mutex_unlock(&tc->mu);
+
     switchblade_thumbs_destroy(tc);
     sb_clip_blob_clear();
     sb_clip_blob_set_capture(false);
@@ -553,6 +608,130 @@ static void test_favicon_host_sanitization(NSString *home) {
     switchblade_thumbs_destroy(tc);
 }
 
+static void test_thumb_peek(NSString *dir) {
+    setenv("SWITCHBLADE_DEMO", "1", 1);
+    NSString *clip_dir = [dir stringByAppendingPathComponent:@"peek/clip-images"];
+    assert([NSFileManager.defaultManager createDirectoryAtPath:clip_dir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *png_path = [clip_dir stringByAppendingPathComponent:@"src.png"];
+    write_solid_png(png_path, 40, 120, 220, YES);
+    NSData *png = [NSData dataWithContentsOfFile:png_path];
+    assert(png.length > 0);
+    const uint8_t enc_stub[16] = { 'S', 'B', 'C', 'E', '1', 0, 2, 0, 9, 8, 7, 6, 5, 4, 3, 2 };
+    NSData *enc_data = [NSData dataWithBytes:enc_stub length:sizeof(enc_stub)];
+    NSString *enc_path = [clip_dir stringByAppendingPathComponent:@"clip-peek.png"];
+    assert([enc_data writeToFile:enc_path atomically:YES]);
+    const char *ep = enc_path.fileSystemRepresentation;
+    const size_t elen = strlen(ep);
+    const uint64_t mini_peek = SWITCHBLADE_THUMB_MINI | SWITCHBLADE_THUMB_PEEK;
+    const uint64_t prev_peek = SWITCHBLADE_THUMB_PREVIEW | SWITCHBLADE_THUMB_PEEK;
+    const uint64_t pw = 420u * 16u, ph = 192u * 16u, prad = 160u;
+
+    sb_clip_blob_clear();
+    sb_clip_blob_set_capture(true);
+
+    // 1. Headless peek miss does not decode or upload.
+    SwitchbladeThumbCache *htc = switchblade_thumbs_create(1, true);
+    assert(htc != NULL);
+    atomic_store(&g_uploads, 0);
+    atomic_store(&g_img_src_calls, 0);
+    const char *sp = png_path.fileSystemRepresentation;
+    assert(switchblade_thumbs_resolve(htc, mini_peek, (const uint8_t *)sp, strlen(sp), 352, 352, 80, 2.0f) == 0);
+    assert(atomic_load(&g_uploads) == 0 && atomic_load(&g_img_src_calls) == 0);
+    switchblade_thumbs_destroy(htc);
+
+    // 2. Async peek miss (and unknown kind) never enqueues, decodes, or marks failed.
+    SwitchbladeThumbCache *tc = switchblade_thumbs_create(1, false);
+    assert(tc != NULL);
+    atomic_store(&g_uploads, 0);
+    atomic_store(&g_img_src_calls, 0);
+    assert(switchblade_thumbs_resolve(tc, mini_peek, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f) == 0);
+    assert(switchblade_thumbs_resolve(tc, 99u | SWITCHBLADE_THUMB_PEEK, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f) == 0);
+    pthread_mutex_lock(&tc->mu);
+    assert(tc->inflight_count == 0u && tc->failed_count == 0u && tc->ready_count == 0u);
+    pthread_mutex_unlock(&tc->mu);
+
+    // 3. In-flight decode WITHOUT a retained blob (blob_seq == 0) still peeks as 0.
+    dispatch_suspend(tc->q);
+    assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_MINI, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f) == 0);
+    assert(switchblade_thumbs_resolve(tc, mini_peek, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f) == 0);
+    dispatch_resume(tc->q);
+    wait_thumbs_idle(tc);
+
+    // 4. In-flight decode WITH a retained blob peeks as non-zero (slot 0) even after blob eviction,
+    //    stays non-zero while sitting in ready[] before sync, and returns the exact handle after sync.
+    assert(sb_clip_blob_put_persisted(ep, elen, (const uint8_t *)png.bytes, png.length));
+    dispatch_suspend(tc->q);
+    assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_MINI, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f) == 0);
+    assert(sb_clip_blob_remove(ep, elen));
+    uint64_t inflight_peek = switchblade_thumbs_resolve(tc, mini_peek, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f);
+    assert(inflight_peek == THUMB_PEEK_INFLIGHT_BLOB && (inflight_peek & 0xFFFFFFFFuLL) == 0uLL);
+    dispatch_resume(tc->q);
+    dispatch_sync(tc->q, ^{});
+    assert(switchblade_thumbs_resolve(tc, mini_peek, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f) == THUMB_PEEK_INFLIGHT_BLOB);
+    switchblade_thumbs_sync(tc);
+    uint64_t mini_hit = switchblade_thumbs_resolve(tc, mini_peek, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f);
+    assert((mini_hit & 0xFFFFFFFFuLL) != 0uLL);
+    assert(mini_hit == switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_MINI, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f));
+    assert(atomic_load(&g_uploads) == 1 && atomic_load(&g_img_src_calls) == 0);
+
+    // 5. Preview is distinct from mini; hide cancels an in-flight preview's peek; scale/size/radius differ.
+    assert(switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == 0);
+    assert(sb_clip_blob_put_persisted(ep, elen, (const uint8_t *)png.bytes, png.length));
+    dispatch_suspend(tc->q);
+    assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_PREVIEW, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == 0);
+    assert(switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == THUMB_PEEK_INFLIGHT_BLOB);
+    switchblade_thumbs_release_previews(tc);
+    assert(switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == 0);
+    dispatch_resume(tc->q);
+    dispatch_sync(tc->q, ^{});
+
+    assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_PREVIEW, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == 0);
+    wait_thumbs_idle(tc);
+    uint64_t prev_hit = switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f);
+    assert((prev_hit & 0xFFFFFFFFuLL) != 0uLL && prev_hit != mini_hit);
+    assert(switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, pw, ph, prad, 3.0f) == 0);
+    assert(switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, pw, ph, 80u, 2.0f) == 0);
+    assert(switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, 300u * 16u, ph, prad, 2.0f) == 0);
+    pthread_mutex_lock(&tc->mu);
+    assert(tc->inflight_count == 0u);
+    pthread_mutex_unlock(&tc->mu);
+
+    // 6. Stale file: peek evicts the stale slot and returns 0 without queuing, so the immediately
+    //    following resolve in the same frame does not return the stale slot inside the stat cooldown.
+    const uint8_t enc_stub2[20] = { 'S', 'B', 'C', 'E', '1', 0, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2 };
+    assert([[NSData dataWithBytes:enc_stub2 length:sizeof(enc_stub2)] writeToFile:enc_path atomically:YES]);
+    atomic_fetch_add(&g_fake_now_ns, THUMB_STAT_COOLDOWN_NS + 1000000uLL);
+    assert(switchblade_thumbs_resolve(tc, mini_peek, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f) == 0);
+    pthread_mutex_lock(&tc->mu);
+    assert(tc->inflight_count == 0u && tc->failed_count == 0u);
+    pthread_mutex_unlock(&tc->mu);
+    assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_MINI, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f) == 0);
+    wait_thumbs_idle(tc);
+    assert((switchblade_thumbs_resolve(tc, mini_peek, (const uint8_t *)ep, elen, 352, 352, 80, 2.0f) & 0xFFFFFFFFuLL) != 0uLL);
+
+    // 7. Failed decode of corrupt staged bytes: peek returns 0 without queuing; re-staging valid bytes recovers.
+    NSString *bad_path = [clip_dir stringByAppendingPathComponent:@"clip-bad.png"];
+    assert([enc_data writeToFile:bad_path atomically:YES]);
+    const char *bp = bad_path.fileSystemRepresentation;
+    const size_t blen = strlen(bp);
+    const uint8_t junk[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    assert(sb_clip_blob_put_persisted(bp, blen, junk, sizeof(junk)));
+    assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_MINI, (const uint8_t *)bp, blen, 352, 352, 80, 2.0f) == 0);
+    wait_thumbs_idle(tc);
+    assert(switchblade_thumbs_resolve(tc, mini_peek, (const uint8_t *)bp, blen, 352, 352, 80, 2.0f) == 0);
+    pthread_mutex_lock(&tc->mu);
+    assert(tc->inflight_count == 0u && tc->failed_count == 1u);
+    pthread_mutex_unlock(&tc->mu);
+    assert(sb_clip_blob_put_persisted(bp, blen, (const uint8_t *)png.bytes, png.length));
+    assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_MINI, (const uint8_t *)bp, blen, 352, 352, 80, 2.0f) == 0);
+    wait_thumbs_idle(tc);
+    assert((switchblade_thumbs_resolve(tc, mini_peek, (const uint8_t *)bp, blen, 352, 352, 80, 2.0f) & 0xFFFFFFFFuLL) != 0uLL);
+
+    switchblade_thumbs_destroy(tc);
+    sb_clip_blob_clear();
+    sb_clip_blob_set_capture(false);
+}
+
 int main(void) {
     @autoreleasepool {
         char tmpl[] = "/private/tmp/sb_thumb_mac_test.XXXXXX";
@@ -565,6 +744,7 @@ int main(void) {
         test_preview_sizing_and_hide(dir);
         test_byte_budget();
         test_encrypted_clip_blobs(dir);
+        test_thumb_peek(dir);
         {
             NSString *cloud = [dir stringByAppendingPathComponent:@"cloud.png"];
             write_solid_png(cloud, 10, 20, 30, YES);

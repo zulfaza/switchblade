@@ -70,11 +70,13 @@ priv fn app_unlink_evicted_clip_files(mut st: LauncherState) needs { Store } {
     app_unlink_clip_paths(st, evicted)
 }
 
-priv fn app_after_clip_recorded(mut st: LauncherState, keep: Option<ClipId>) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
-    if app_save_clipboard(st) {
+priv fn app_commit_clip_recorded(mut st: LauncherState, keep: Option<ClipId>) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let saved = app_save_clipboard(st)
+    if saved {
         app_unlink_evicted_clip_files(mut st)
     }
     app_show_clip_change(mut st, keep)
+    saved
 }
 
 /// Show a changed history in the list, with `keep` selected, and in the Clipboard widget.
@@ -84,6 +86,10 @@ priv fn app_show_clip_change(mut st: LauncherState, keep: Option<ClipId>) needs 
         app_sync_live_widgets(mut st, now_epoch_s())
         st.dirty = true
     }
+}
+
+priv fn app_after_clip_recorded(mut st: LauncherState, keep: Option<ClipId>) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let _ = app_commit_clip_recorded(mut st, keep)
 }
 
 /// Resolve a local image preview path for the selected plain-text Clipboard row once per selection.
@@ -216,6 +222,43 @@ priv fn app_set_clip_recording(mut st: LauncherState, host: HostHandle, on: bool
     host_clipboard_watch(host, on)
 }
 
+@derive(Eq, Copy)
+priv enum ClipTextInsert {
+    Recorded,
+    Paused,
+    IgnoredApp,
+    TooLarge,
+    Empty,
+    Sensitive,
+    IgnoredPattern,
+}
+
+/// Insert or promote a plain-text clip through the shared ignore-policy and `ClipboardHistory.record`
+/// path, attaching source provenance when recorded. Callers persist via `app_commit_clip_recorded`
+/// (after optionally capturing rich host formats).
+priv fn app_try_insert_clip_text(
+    mut st: LauncherState,
+    text: str,
+    src_id: str,
+    src_name: str,
+    now_s: i64,
+) -> ClipTextInsert {
+    if !st.clipboard.recording { return ClipTextInsert.Paused }
+    if clip_should_skip_source(st.overrides, src_id, src_name) { return ClipTextInsert.IgnoredApp }
+    if text.len() > CLIP_MAX_BYTES { return ClipTextInsert.TooLarge }
+    if clip_is_blank(text) { return ClipTextInsert.Empty }
+    if clip_should_skip_text(st.overrides, text) {
+        return if st.overrides.ignore_secrets && clip_contains_secret(text) {
+            ClipTextInsert.Sensitive
+        } else {
+            ClipTextInsert.IgnoredPattern
+        }
+    }
+    if !ClipboardHistory.record(mut st.clipboard, text, now_s) { return ClipTextInsert.Empty }
+    clip_set_top_source(mut st.clipboard, src_id, src_name)
+    ClipTextInsert.Recorded
+}
+
 /// Record a copy of files under the same ignore rules as text, matched against the paths.
 priv fn app_record_copied_files(mut st: LauncherState, host: HostHandle, files: Vec<str>, keep: Option<ClipId>) needs { AppServices, std.sys.Clock } {
     let (sb, sn) = host_clipboard_source(host)
@@ -230,9 +273,7 @@ priv fn app_record_copied_files(mut st: LauncherState, host: HostHandle, files: 
 /// Record the text of a copy, with the RTF and HTML that came with it, unless an ignore rule skips it.
 priv fn app_record_copied_text(mut st: LauncherState, host: HostHandle, text: str, keep: Option<ClipId>) needs { AppServices, std.sys.Clock } {
     let (sb, sn) = host_clipboard_source(host)
-    if clip_should_skip_source(st.overrides, sb, sn) || clip_should_skip_text(st.overrides, text) { return () }
-    if ClipboardHistory.record(mut st.clipboard, text, now_epoch_s()) {
-        clip_set_top_source(mut st.clipboard, sb, sn)
+    if app_try_insert_clip_text(mut st, text, sb, sn, now_epoch_s()) is ClipTextInsert.Recorded {
         app_clip_capture_rich(mut st, host)
         app_after_clip_recorded(mut st, keep)
     }
@@ -299,4 +340,22 @@ priv fn app_ax_primer_with_files(mut st: LauncherState, host: HostHandle, paths:
     app_mark_refused(mut st)
     st.dirty = true
     true
+}
+
+/// Apply completed link-preview wire records (`OK\t...` / `ERR\t...`) to clipboard history.
+priv fn app_apply_link_preview_records(mut st: LauncherState, mut vs: LauncherViewState, recs: Vec<str>, now_s: i64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let _ = vs
+    let any_updated = false
+    for rec in recs {
+        if link_parse_wire_record(rec, now_s) is .Some((url, meta)) {
+            if st.live.link_in_flight_url == url { st.live.link_in_flight_url = "" }
+            if ClipboardHistory.set_link_preview(mut st.clipboard, url, meta) {
+                any_updated = true
+            }
+        }
+    }
+    if any_updated {
+        app_after_clip_recorded(mut st, app_selected_clip_id(st))
+        st.dirty = true
+    }
 }

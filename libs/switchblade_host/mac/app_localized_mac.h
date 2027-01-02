@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -59,6 +60,61 @@ static inline uint64_t sb_app_lang_fingerprint(NSArray<NSString *> *preferred_la
     NSString *joined = [preferred_langs componentsJoinedByString:@","] ?: @"";
     NSData *utf8 = [joined dataUsingEncoding:NSUTF8StringEncoding];
     return g2_fnv1a64_nonzero(utf8.bytes ?: "", (size_t)utf8.length);
+}
+
+static inline bool sb_app_valid_loc_token(NSString *tok) {
+    if (tok.length == 0 || tok.length > 128) return false;
+    if ([tok isEqualToString:@"*"]) return true;
+    if ([tok hasPrefix:@"."]) return false;
+    for (NSUInteger i = 0; i < tok.length; i++) {
+        unichar c = [tok characterAtIndex:i];
+        if (c == '/' || c == '|' || c == '\t' || c == '\n' || c == '\r' || c == 0) return false;
+    }
+    return true;
+}
+
+// Hash stat metadata for the localization files consulted during name resolution so warm scans
+// catch in-place edits, replacements, and new strings files without re-reading Resources.
+// Returns false on a malformed token so callers force a cache miss.
+static inline bool sb_app_loc_deps_fingerprint(NSString *res_dir, bool has_res,
+                                               NSString *deps, uint64_t *out_fp) {
+    if (deps.length == 0) {
+        *out_fp = 0u;
+        return true;
+    }
+    NSArray<NSString *> *tokens = [deps componentsSeparatedByString:@"|"];
+    if (tokens.count > 64) return false;
+    const char *res_fs = (has_res && res_dir.length > 0) ? res_dir.fileSystemRepresentation : NULL;
+    uint64_t h = G2_FNV1A64_INIT;
+    char path[PATH_MAX];
+    for (NSString *tok in tokens) {
+        if (!sb_app_valid_loc_token(tok)) return false;
+        const char *tok_fs = tok.fileSystemRepresentation;
+        if (!tok_fs) return false;
+        h = g2_fnv1a64_update(h, tok_fs, strlen(tok_fs) + 1u);
+        struct stat st;
+        bool present = false;
+        if (res_fs) {
+            int n = [tok isEqualToString:@"*"]
+                ? snprintf(path, sizeof(path), "%s/InfoPlist.loctable", res_fs)
+                : snprintf(path, sizeof(path), "%s/%s.lproj/InfoPlist.strings", res_fs, tok_fs);
+            if (n > 0 && (size_t)n < sizeof(path) && stat(path, &st) == 0) present = true;
+        }
+        const uint64_t meta[] = {
+            present ? 1u : 0u,
+            present ? (uint64_t)st.st_ino : 0u,
+            present ? (uint64_t)st.st_size : 0u,
+            present ? (uint64_t)st.st_mode : 0u,
+            present ? (uint64_t)st.st_mtimespec.tv_sec : 0u,
+            present ? (uint64_t)st.st_mtimespec.tv_nsec : 0u,
+            present ? (uint64_t)st.st_ctimespec.tv_sec : 0u,
+            present ? (uint64_t)st.st_ctimespec.tv_nsec : 0u,
+            (present && g2_flags_dataless(st.st_flags)) ? 1u : 0u,
+        };
+        h = g2_fnv1a64_update(h, meta, sizeof(meta));
+    }
+    *out_fp = h ? h : 1uLL;
+    return true;
 }
 
 static inline NSString *sb_app_lang_code(NSString *ident) {
@@ -152,13 +208,17 @@ static inline NSString *sb_app_read_localized(NSString *app_path,
                                               NSArray<NSString *> *preferred_langs,
                                               NSString *dev_region,
                                               bool want_title,
-                                              NSMutableArray<NSDictionary *> *out_dicts) {
+                                              NSMutableArray<NSDictionary *> *out_dicts,
+                                              NSMutableArray<NSString *> *out_deps) {
     if (preferred_langs.count == 0) return @"";
     NSString *res = nil;
     (void)sb_app_info_paths(app_path, &res);
     if (!res || g2_path_is_dataless(res.fileSystemRepresentation)) return @"";
     NSString *lt_path = [res stringByAppendingPathComponent:@"InfoPlist.loctable"];
-    if (!g2_path_is_dataless(lt_path.fileSystemRepresentation) && access(lt_path.fileSystemRepresentation, R_OK) == 0) {
+    struct stat lt_st;
+    bool has_lt = (lstat(lt_path.fileSystemRepresentation, &lt_st) == 0);
+    if (has_lt && out_deps) [out_deps addObject:@"*"];
+    if (has_lt && !g2_flags_dataless(lt_st.st_flags) && access(lt_path.fileSystemRepresentation, R_OK) == 0) {
         NSDictionary *lt = [NSDictionary dictionaryWithContentsOfFile:lt_path];
         if ([lt isKindOfClass:[NSDictionary class]]) {
             NSMutableArray<NSString *> *avail = [NSMutableArray arrayWithCapacity:lt.count];
@@ -196,6 +256,9 @@ static inline NSString *sb_app_read_localized(NSString *app_path,
     closedir(d);
     NSMutableDictionary<NSString *, NSDictionary *> *loaded = [NSMutableDictionary dictionary];
     for (NSString *loc in sb_app_pick_localizations(lprojs, preferred_langs)) {
+        if (out_deps && ![loc isEqualToString:@"*"] && sb_app_valid_loc_token(loc)) {
+            [out_deps addObject:loc];
+        }
         NSString *sp = [res stringByAppendingPathComponent:
             [NSString stringWithFormat:@"%@.lproj/InfoPlist.strings", loc]];
         if (g2_path_is_dataless(sp.fileSystemRepresentation) || access(sp.fileSystemRepresentation, R_OK) != 0) continue;
@@ -222,13 +285,16 @@ static inline NSString *sb_app_resolve_names(NSString *app_path,
                                              NSDictionary *info,
                                              NSString *stem,
                                              NSArray<NSString *> *preferred_langs,
-                                             NSString **out_title) {
+                                             NSString **out_title,
+                                             NSString **out_loc_deps) {
     NSString *title = stem ?: @"";
     bool want_title = (out_title != NULL) && sb_app_stem_matches_raw(title, info);
     NSString *dev_region = [info[@"CFBundleDevelopmentRegion"] isKindOfClass:[NSString class]]
         ? (NSString *)info[@"CFBundleDevelopmentRegion"] : nil;
     NSMutableArray<NSDictionary *> *loc_dicts = [NSMutableArray array];
-    NSString *loc_title = sb_app_read_localized(app_path, preferred_langs, dev_region, want_title, loc_dicts);
+    NSMutableArray<NSString *> *loc_deps = out_loc_deps ? [NSMutableArray array] : nil;
+    NSString *loc_title = sb_app_read_localized(app_path, preferred_langs, dev_region, want_title, loc_dicts, loc_deps);
+    if (out_loc_deps) *out_loc_deps = [loc_deps componentsJoinedByString:@"|"] ?: @"";
     if (want_title && loc_title.length > 0) title = loc_title;
     if (out_title) *out_title = title;
 
@@ -249,5 +315,5 @@ static inline NSString *sb_app_collect_alts(NSString *app_path,
                                             NSDictionary *info,
                                             NSString *stem,
                                             NSArray<NSString *> *preferred_langs) {
-    return sb_app_resolve_names(app_path, info, stem, preferred_langs, NULL);
+    return sb_app_resolve_names(app_path, info, stem, preferred_langs, NULL, NULL);
 }

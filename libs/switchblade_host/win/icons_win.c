@@ -1,5 +1,5 @@
 // libs: shell32.lib ole32.lib oleaut32.lib uuid.lib windowscodecs.lib user32.lib gdi32.lib
-//       dwrite.lib (d2d1.dll is loaded lazily from System32 for color emoji only)
+//       dwrite.lib winhttp.lib normaliz.lib (d2d1.dll is loaded lazily from System32 for color emoji only)
 // Windows app/file icons & thumbnails (libs/switchblade_host/win/icons_win.c).
 //
 // Drop-in Windows counterpart of libs/gui2/linux/icon_linux.c plus the thumb-slot half of
@@ -40,6 +40,7 @@
 #include <shellapi.h>
 #include <commoncontrols.h>
 #include <wincodec.h>
+#include <winhttp.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1792,8 +1793,36 @@ typedef struct {
     uint32_t job_head, job_count;
 } SbwThumbCache;
 
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+extern void *ui_win_hwnd_for_host(uint64_t host);
+
+#include "favicon_win.h"
+
 static SbwThumbCache g_thumbs;
+static SbwFavPool g_fav;
 static INIT_ONCE g_thumbs_once = INIT_ONCE_STATIC_INIT;
+
+static void sbw_fav_commit(void *ctx, uint64_t host, uint64_t key,
+                           uint16_t pw, uint16_t ph, uint8_t *rgba) {
+    SbwThumbCache *tc = (SbwThumbCache *)ctx;
+    bool wake = false;
+    AcquireSRWLockExclusive(&tc->lock);
+    if (!tc->shutdown && tc->host == host && rgba && tc->ready_count < SBW_READY_CAP) {
+        tc->ready[tc->ready_count].key = key;
+        tc->ready[tc->ready_count].path_hash = 0uLL;
+        tc->ready[tc->ready_count].host = host;
+        tc->ready[tc->ready_count].dims = (SbwThumbDims){ pw, ph, pw, ph };
+        tc->ready[tc->ready_count].rgba = rgba;
+        tc->ready_count++;
+        rgba = NULL;
+        wake = true;
+    }
+    ReleaseSRWLockExclusive(&tc->lock);
+    free(rgba);
+    if (wake && host != 0u) {
+        (void)blood_ui_post_event(host, SWITCHBLADE_EV_TICK, 0u, SWITCHBLADE_TICK_ANIMATION, 0);
+    }
+}
 
 void switchblade_win_icons_shutdown(void);
 
@@ -1805,6 +1834,7 @@ static BOOL CALLBACK sbw_thumbs_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
     InitializeSRWLock(&g_thumbs.lock);
     g_thumbs.wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    sbw_fav_init(&g_fav, sbw_fav_commit, &g_thumbs);
     atexit(sbw_thumbs_atexit);
     return TRUE;
 }
@@ -1873,9 +1903,7 @@ static uint32_t sbw_alloc_slot_locked(SbwThumbCache *tc, uint64_t key, uint32_t 
 
 extern uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h);
 extern uint64_t blood_ui_image_release(uint64_t host, uint64_t image);
-extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 extern float blood_ui_ui_scale(uint64_t host);
-extern void *ui_win_hwnd_for_host(uint64_t host);
 
 static void sbw_thumbs_drain(SbwThumbCache *tc) {
     for (;;) {
@@ -2113,14 +2141,17 @@ static DWORD WINAPI sbw_thumb_worker(LPVOID param) {
 }
 
 static void sbw_thumbs_make_host(SbwThumbCache *tc, uint64_t host) {
+    bool changed = false;
     AcquireSRWLockExclusive(&tc->lock);
     if (tc->host != host) {
         for (uint32_t i = 0; i < SBW_SLOT_CAP; i++) tc->slots[i] = (SbwSlot){ 0 };
         tc->host = host;
         sbw_icon_failed_clear(&tc->failed);
         tc->inflight_count = 0u;
+        changed = true;
     }
     ReleaseSRWLockExclusive(&tc->lock);
+    if (changed) sbw_fav_reset(&g_fav);
 }
 
 static bool sbw_enqueue(SbwThumbCache *tc, const SbwJob *job) {
@@ -2152,7 +2183,6 @@ uint64_t switchblade_mac_resolve_thumb(
     if (host == 0u || !spec || spec_len == 0u || spec_len > SBW_MAX_SPEC) return 0u;
     if (kind != SWITCHBLADE_THUMB_MINI && kind != SWITCHBLADE_THUMB_FAVICON &&
         kind != SWITCHBLADE_THUMB_CARD && kind != SWITCHBLADE_THUMB_PREVIEW) return 0u;
-    if (kind == SWITCHBLADE_THUMB_FAVICON) return 0u; // no network favicon fetcher on Windows
     SbwThumbCache *tc = sbw_thumbs();
     sbw_thumbs_make_host(tc, host);
     sbw_thumbs_drain(tc);
@@ -2180,7 +2210,7 @@ uint64_t switchblade_mac_resolve_thumb(
         ph = (uint16_t)fmaxf(16.0f, fminf(4096.0f, roundf(h_pt)));
         sc = sbw_preview_scale(host, sc);
     }
-    uint64_t phash = sbw_fnv1a_path(spec, spec_len);
+    uint64_t phash = (kind == SWITCHBLADE_THUMB_FAVICON) ? 0uLL : sbw_fnv1a_path(spec, spec_len);
     uint64_t key = sb_tcache_tag_key(sbw_thumb_key(kind, pw, ph, rad_key, spec, spec_len), kind, sc);
     AcquireSRWLockExclusive(&tc->lock);
     for (uint32_t i = 0; i < SBW_SLOT_CAP; i++) {
@@ -2190,6 +2220,17 @@ uint64_t switchblade_mac_resolve_thumb(
             ReleaseSRWLockExclusive(&tc->lock);
             return packed;
         }
+    }
+    if (kind == SWITCHBLADE_THUMB_FAVICON) {
+        bool in_ready = false;
+        for (uint32_t i = 0u; i < tc->ready_count; i++) {
+            if (tc->ready[i].key == key && tc->ready[i].host == host) { in_ready = true; break; }
+        }
+        ReleaseSRWLockExclusive(&tc->lock);
+        if (!in_ready && !sbw_fav_no_network(host)) {
+            sbw_fav_request(&g_fav, host, key, pw, ph, spec, (uint32_t)spec_len);
+        }
+        return 0u;
     }
     if (sbw_icon_failed_contains(&tc->failed, key)) { ReleaseSRWLockExclusive(&tc->lock); return 0u; }
     bool queued = sbw_mark_inflight_locked(tc, key, phash);
@@ -2262,6 +2303,7 @@ uint64_t switchblade_mac_evict_thumb(uint64_t host, const uint8_t *path, uint64_
     else sbw_icon_failed_evict_hash(&tc->failed, phash, phash);
     uint64_t host_now = tc->host;
     ReleaseSRWLockExclusive(&tc->lock);
+    if (all) sbw_fav_reset(&g_fav);
     if (host_now != 0u) {
         for (uint32_t i = 0; i < released_n; i++) (void)blood_ui_image_release(host_now, released[i]);
     }
@@ -2306,6 +2348,7 @@ void switchblade_win_thumbs_release_previews(void) {
 void switchblade_win_icons_shutdown(void) {
     SbwThumbCache *tc = sbw_thumbs();
     InterlockedExchange(&tc->shutdown, 1);
+    sbw_fav_shutdown(&g_fav);
     if (tc->wake_event) SetEvent(tc->wake_event);
     HANDLE th = NULL;
     AcquireSRWLockExclusive(&tc->lock);

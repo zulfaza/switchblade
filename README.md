@@ -4,7 +4,29 @@
 
 A small, sharp launcher for macOS, Windows and Linux, written in [Blood](https://github.com/anomalyco/blood). Press a key to open apps, find files, search your clipboard and get quick answers.
 
-[Try it in your browser](https://anoma.ly/switchblade/), no install needed.
+[Try it in your browser](https://anoma.ly/switchblade/) · [Download the 18-second tour (MP4)](docs/tour.mp4?raw=true)
+
+[![Switchblade demo: search for apps, open Actions, browse clipboard history, explore disk usage, check the weather and see upcoming events](docs/tour.webp)](https://anoma.ly/switchblade/)
+
+<details>
+<summary>Screenshots</summary>
+
+<table>
+  <tr>
+    <td width="50%"><strong>Search</strong><br><img src="site/assets/search.webp" alt="Pinned apps and suggestions"></td>
+    <td width="50%"><strong>Actions</strong><br><img src="site/assets/actions.webp" alt="Actions for Notes"></td>
+  </tr>
+  <tr>
+    <td><strong>Clipboard</strong><br><img src="site/assets/clipboard.webp" alt="Clipboard history with a code preview"></td>
+    <td><strong>Storage</strong><br><img src="site/assets/storage.webp" alt="Disk usage by folder"></td>
+  </tr>
+  <tr>
+    <td><strong>Weather</strong><br><img src="site/assets/weather.webp" alt="San Francisco forecast"></td>
+    <td><strong>Schedule</strong><br><img src="site/assets/schedule.webp" alt="Upcoming events and meeting links"></td>
+  </tr>
+</table>
+
+</details>
 
 ## Download
 
@@ -27,6 +49,12 @@ Linux needs glibc 2.38 or newer (`getconf GNU_LIBC_VERSION`). Make the AppImage 
 
 
 ## What’s inside
+
+| Calculator and Weather | Storage |
+| --- | --- |
+| [![Calculate 18 × 24 and open the forecast](docs/demo/quick.webp)](docs/demo/switchblade.mp4) | [![Open Storage and explore the Library folder by size](docs/demo/storage.webp)](docs/demo/storage.mp4) |
+
+Both previews use sample data. Select either preview for the MP4.
 
 - **Search:** apps, files, settings and commands, ranked by what you use most.
 - **Answers:** type `20% off 150`, `72 F to C` or `3pm pst in est` and press Return to copy the result.

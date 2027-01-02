@@ -85,3 +85,50 @@ test "Storage discards the current folder when a marked ancestor goes to Trash" 
     assert s.finish_trash("5\ttrash\t1\n") == Option<u64>.Some(1)
     assert s.page.path == "" && s.page.status == StorageStatus.Scanning
 }
+
+test "Storage reopening while a Trash move is pending preserves the request and review" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            for cached in [true, false] {
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Storage, false)
+                st.visible = true
+                st.platform = Platform.MacOS
+                let now_s = now_epoch_s()
+                st.storage.page = StoragePage { path: "/Users/fixture/Downloads", title: "Downloads" }
+                st.storage.request = 1
+                app_storage_update_at(mut st, mut vs, "1\tdone\t2048\t1\t0\t0\t1\nrow\t2048\t0\tArchive.zip\t11\t42\n", now_s)
+                st.storage.parents.push(StorageBack {
+                    page: StoragePage { path: "/Users/fixture", title: "Home", status: .Ready },
+                    query: "",
+                    selected: 0,
+                    scroll: 0.0,
+                })
+                if !cached { st.storage.cache.clear() }
+
+                app_handle_key(mut st, mut vs, host, 'd', MOD_CMD, 100)
+                app_handle_key(mut st, mut vs, host, 'l', MOD_CMD, 200)
+                assert st.storage.cleanup.reviewing && st.storage.cleanup.marks.len() == 1
+
+                st.storage.request = 17
+                st.storage.cleanup.moving = true
+                let reply = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"mode\",\"mode\":\"storage\"}", 300)
+                assert reply.contains("\"ok\":true")
+                assert st.storage.request == 17 && st.storage.cleanup.moving && st.storage.cleanup.reviewing
+                assert st.storage.parents.len() == 1
+
+                // Unrelated receipts remain ignored while the move is in flight.
+                app_storage_receipt(mut st, mut vs, host, "16\ttrash\t0\n", 350)
+                assert st.storage.request == 17 && st.storage.cleanup.moving
+
+                // Matching failure receipt clears moving, keeps the failed item, and lets Escape exit.
+                app_storage_receipt(mut st, mut vs, host, "17\ttrash\t0\n", 400)
+                assert st.storage.request == 0 && !st.storage.cleanup.moving && st.storage.cleanup.failed
+                assert st.storage.cleanup.reviewing && st.storage.cleanup.marks.len() == 1
+                app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 500)
+                assert !st.storage.cleanup.reviewing && !st.storage.cleanup.failed
+            }
+        }
+    }
+}

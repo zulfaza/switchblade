@@ -24,18 +24,41 @@ priv fn windows_refresh(mut w: WindowsState, host: HostHandle, run_mode: RunMode
         w.filtered = []
         w.selected = 0
     }
-    if host_windows_request(host) {
+    let seq = host_windows_request(host)
+    if seq != 0 {
+        w.request_seq = windows_seq_tag(seq)
         w.refresh_pending = true
         if w.items.len() == 0 || w.same_app_pid == WINDOWS_SAME_APP_PENDING {
             w.status = WindowsStatus.Loading
+        } else if w.status is WindowsStatus.Unsupported {
+            w.status = WindowsStatus.Ready
         }
         w.last_fetched_s = now_s
     } else {
+        // Drop deferred gesture/action state so a rejected scan cannot act on an earlier snapshot.
+        // Keep `hold` while the modifier is still held so releasing it hides the panel.
+        if w.commit_on_ready { w.hold = .None }
+        w.hover = SwitcherHover.Unanchored
         w.refresh_pending = false
+        w.pending_step = .None
+        w.commit_on_ready = false
+        w.committed_steps = []
         w.status = WindowsStatus.Unsupported
         w.items = []
         w.filtered = []
         w.selected = 0
+    }
+}
+
+/// Queue a startup window-list prewarm unless a scan is already in flight (for example when
+/// booting directly into `ViewMode.Windows`).
+priv fn windows_prewarm(mut w: WindowsState, host: HostHandle) needs { Windows } {
+    if w.refresh_pending { return () }
+    let seq = host_windows_request(host)
+    if seq != 0 {
+        w.request_seq = windows_seq_tag(seq)
+        w.refresh_pending = true
+        if w.status is WindowsStatus.Unsupported { w.status = WindowsStatus.Loading }
     }
 }
 
@@ -67,20 +90,43 @@ priv fn app_windows_resume(mut st: LauncherState, host: HostHandle, now_s: i64) 
     st.scroll_y = windows_list_viewport(st.live.windows.filtered.len()).reveal(st.scroll_y, st.selected)
 }
 
+/// Apply a `MENU_WINDOWS_READY` event tagged with its host scan sequence `seq` (`ev.b`), dropping
+/// superseded replies so an overlapping stale scan cannot consume `pending_step` or commit early.
+priv fn app_windows_on_ready_seq(mut st: LauncherState, host: HostHandle, seq: i32, now_s: i64) needs { AppServices, std.sys.Clock } {
+    if !windows_accept_ready_seq(mut st.live.windows, seq) { return () }
+    app_windows_on_ready(mut st, host, now_s)
+}
+
 /// Apply a finished `MENU_WINDOWS_READY` pass; honours deferred Cmd+Tab steps and ultra-fast
 /// tap-and-release commits that arrived before the first enumeration completed.
 priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64) needs { AppServices, std.sys.Clock } {
     st.live.windows.refresh_pending = false
     let raw = host_windows_read(host)
     if raw.len() == 0 {
-        if st.live.windows.status is WindowsStatus.Loading { st.live.windows.status = WindowsStatus.Ready }
-        st.live.windows.pending_step = 0
+        // An empty slot indicates a cleared/failed scan: drop warm-cached rows so holding Tab
+        // through the failure and releasing later cannot focus a stale window.
+        let prev_sel = windows_selected_win(st.live.windows)
+        st.live.windows.items = []
+        st.live.windows.filtered = []
+        st.live.windows.selected = 0
+        st.live.windows.status = WindowsStatus.Ready
+        st.live.windows.pending_step = .None
+        st.live.windows.committed_steps = []
         let was_commit = st.live.windows.commit_on_ready
         st.live.windows.commit_on_ready = false
         if was_commit {
             st.live.windows.hold = .None
             st.panel.reset_to_root_on_show = true
             app_hide(mut st, host)
+            return ()
+        }
+        if st.mode is ViewMode.Windows {
+            if st.overlay.actions.open && (prev_sel is .Some) {
+                app_close_stale_actions(mut st, host)
+            }
+            st.selected = 0
+            st.scroll_y = 0.0
+            st.dirty = true
         }
         return ()
     }
@@ -104,10 +150,10 @@ priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64
     let cnt = st.live.windows.filtered.len()
     if cnt == 0 {
         st.live.windows.selected = 0
-        st.live.windows.pending_step = 0
-    } else if st.live.windows.pending_step != 0 {
-        st.live.windows.selected = windows_initial_step_index(st.live.windows.items, st.live.windows.filtered, st.live.windows.pending_step)
-        st.live.windows.pending_step = 0
+        st.live.windows.pending_step = .None
+    } else if st.live.windows.pending_step is .Some(step) {
+        st.live.windows.selected = windows_replay_steps(st.live.windows.items, st.live.windows.filtered, st.live.windows.committed_steps, step)
+        st.live.windows.pending_step = .None
     } else if prev_sel_wid != 0 {
         // Keep the user's highlighted window selected across background refresh if still present.
         let kept = for i: u64 in 0..cnt {
@@ -121,6 +167,7 @@ priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64
     } else if st.live.windows.selected >= cnt {
         st.live.windows.selected = 0
     }
+    st.live.windows.committed_steps = []
     if st.mode is ViewMode.Windows && st.overlay.actions.open
         && !windows_same_action_target(prev_sel, windows_selected_win(st.live.windows), st.platform.is_macos()) {
         app_close_stale_actions(mut st, host)
@@ -128,6 +175,7 @@ priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64
     if st.live.windows.commit_on_ready {
         st.live.windows.commit_on_ready = false
         st.live.windows.hold = .None
+        st.live.windows.hover = SwitcherHover.Unanchored
         if windows_selected_win(st.live.windows) is .Some(target)
             && !host_window_focus(host, target.wid, target.pid) {
             app_refuse_hud(mut st, host, "Couldn't focus window", AUDIO_TOAST_TTL_MS, std.sys.Clock.now())
@@ -147,12 +195,43 @@ priv fn app_windows_on_ready(mut st: LauncherState, host: HostHandle, now_s: i64
 /// Handle opt-in `⌘Tab` (`delta = 1`), `⌘⇧Tab` (`delta = -1`), or `⌘\`` (`same_app = true`).
 priv fn app_cmd_tab_step(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, delta: i64, same_app: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.overrides.cmd_tab_switcher { return () }
-    let already_holding = st.visible && (st.mode is ViewMode.Windows) && !(st.live.windows.hold is .None)
+    let in_switcher = st.visible && (st.mode is ViewMode.Windows) && !(st.live.windows.hold is .None)
+    let awaiting_commit = in_switcher && st.live.windows.commit_on_ready
+    let already_holding = in_switcher && !awaiting_commit
+    if same_app && !already_holding && !st.overrides.cmd_grave_switcher { return () }
+    if awaiting_commit && same_app == (st.live.windows.same_app_pid != 0) {
+        // The previous gesture already released its modifier while this scan was still in flight.
+        // Record it as a completed switch so a second quick tap flips back in MRU order instead
+        // of extending the first hold to the third window.
+        let prev_step = match st.live.windows.pending_step {
+            .Some(s) => s
+            .None => {
+                let offset: i64 = if windows_first_is_active(st.live.windows.items, st.live.windows.filtered) { 0 } else { 1 }
+                st.live.windows.selected.to_i64() + offset
+            }
+        }
+        st.live.windows.committed_steps.push(prev_step)
+        st.live.windows.commit_on_ready = false
+        st.live.windows.hover = SwitcherHover.Unanchored
+        st.live.windows.pending_step = .Some(delta)
+        let cnt = st.live.windows.filtered.len()
+        if cnt > 0 {
+            st.live.windows.selected = windows_replay_steps(st.live.windows.items, st.live.windows.filtered, st.live.windows.committed_steps, delta)
+            st.selected = st.live.windows.selected
+            st.scroll_y = windows_list_viewport(cnt).reveal(st.scroll_y, st.selected)
+        } else {
+            st.selected = 0
+        }
+        st.dirty = true
+        return ()
+    }
     if !already_holding {
         st.live.windows.hold = .AppSwitcher
+        st.live.windows.hover = SwitcherHover.Unanchored
         st.live.windows.commit_on_ready = false
+        st.live.windows.committed_steps = []
         st.live.windows.same_app_pid = if same_app { WINDOWS_SAME_APP_PENDING } else { 0 }
-        st.live.windows.pending_step = delta
+        st.live.windows.pending_step = .Some(delta)
         app_set_query_plain(mut st, "")
         if !st.visible {
             app_summon(mut st, mut vs, host, now_ns)
@@ -193,12 +272,14 @@ priv fn app_cmd_tab_step(mut st: LauncherState, mut vs: LauncherViewState, host:
     }
     // Already open in a Cmd+Tab gesture: toggle same-app filter if switching between Tab and `.
     st.live.windows.commit_on_ready = false
+    switcher_hover_reanchor(mut st.live.windows.hover, vs.ptr_in, vs.ptr_x, vs.ptr_y)
     if same_app && st.live.windows.same_app_pid == 0 {
         if st.live.windows.refresh_pending {
             st.live.windows.same_app_pid = WINDOWS_SAME_APP_PENDING
             st.live.windows.filtered = []
             st.live.windows.selected = 0
-            st.live.windows.pending_step = 0
+            st.live.windows.pending_step = .Some(0)
+            st.live.windows.committed_steps = []
             st.live.windows.status = WindowsStatus.Loading
         } else if st.live.windows.items.len() > 0 {
             let front = windows_frontmost_pid(st.live.windows.items)
@@ -210,7 +291,8 @@ priv fn app_cmd_tab_step(mut st: LauncherState, mut vs: LauncherViewState, host:
         st.live.windows.same_app_pid = 0
         st.live.windows.filtered = windows_filter(st.live.windows.items, st.query, 0)
         st.live.windows.selected = 0
-        st.live.windows.pending_step = 0
+        st.live.windows.pending_step = if st.live.windows.refresh_pending { .Some(0) } else { .None }
+        st.live.windows.committed_steps = []
         if st.live.windows.items.len() > 0 && (st.live.windows.status is WindowsStatus.Loading) {
             st.live.windows.status = WindowsStatus.Ready
         }
@@ -227,11 +309,10 @@ priv fn app_cmd_tab_commit(mut st: LauncherState, host: HostHandle) needs { AppS
     if st.live.windows.refresh_pending
         || (st.live.windows.filtered.len() == 0 && (st.live.windows.status is WindowsStatus.Loading)) {
         st.live.windows.commit_on_ready = true
+        st.live.windows.hover = SwitcherHover.Unanchored
         return ()
     }
-    st.live.windows.hold = .None
-    st.live.windows.pending_step = 0
-    st.live.windows.commit_on_ready = false
+    windows_clear_hold(mut st.live.windows)
     if windows_selected_win(st.live.windows) is .Some(win) {
         if !host_window_focus(host, win.wid, win.pid) {
             app_refuse_hud(mut st, host, "Couldn't focus window", AUDIO_TOAST_TTL_MS, std.sys.Clock.now())
@@ -246,9 +327,7 @@ priv fn app_cmd_tab_commit(mut st: LauncherState, host: HostHandle) needs { AppS
 /// opens on root.
 priv fn app_cmd_tab_cancel(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     if !(st.mode is ViewMode.Windows) { return () }
-    st.live.windows.hold = .None
-    st.live.windows.pending_step = 0
-    st.live.windows.commit_on_ready = false
+    windows_clear_hold(mut st.live.windows)
     st.live.windows.same_app_pid = 0
     st.panel.reset_to_root_on_show = true
     app_hide(mut st, host)
@@ -275,11 +354,14 @@ priv fn build_windows_view_actions(w: WindowsState, platform: Platform) -> Vec<R
 priv fn app_exec_window_action(mut st: LauncherState, host: HostHandle, act: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if act is RowActionKind.WinRefresh {
         windows_refresh(mut st.live.windows, host, st.run_mode(), st.query, now_epoch_s())
+        st.selected = st.live.windows.selected
+        if st.live.windows.filtered.len() == 0 { st.scroll_y = 0.0 }
         st.dirty = true
     } else if windows_selected_win(st.live.windows) is .Some(win) {
         match act {
             RowActionKind.WinFocus => {
                 st.live.windows.hold = .None
+                st.live.windows.hover = SwitcherHover.Unanchored
                 if !host_window_focus(host, win.wid, win.pid) {
                     app_refuse_hud(mut st, host, "Couldn't focus window", AUDIO_TOAST_TTL_MS, now_ns)
                 } else {
@@ -292,7 +374,11 @@ priv fn app_exec_window_action(mut st: LauncherState, host: HostHandle, act: Row
                 if !host_window_close(host, win.wid, win.pid) {
                     app_refuse(mut st, "Couldn't close window", now_ns)
                     if async_confirm {
-                        let _ = host_windows_request(host)
+                        let seq = host_windows_request(host)
+                        if seq != 0 {
+                            st.live.windows.request_seq = windows_seq_tag(seq)
+                            st.live.windows.refresh_pending = true
+                        }
                     }
                 } else if async_confirm {
                     app_windows_close_wait(mut st, win, now_ns)
@@ -312,7 +398,11 @@ priv fn app_exec_window_action(mut st: LauncherState, host: HostHandle, act: Row
                 if !(if win.minimized { host_window_unminimize(host, win.wid, win.pid) } else { host_window_minimize(host, win.wid, win.pid) }) {
                     app_refuse(mut st, "Couldn't update window", now_ns)
                     if windows_confirms_async(st) {
-                        let _ = host_windows_request(host)
+                        let seq = host_windows_request(host)
+                        if seq != 0 {
+                            st.live.windows.request_seq = windows_seq_tag(seq)
+                            st.live.windows.refresh_pending = true
+                        }
                     }
                 } else {
                     WindowsState.toggle_minimized(mut st.live.windows, win.wid, win.pid)
@@ -339,7 +429,7 @@ priv fn app_windows_handle_key(mut st: LauncherState, mut vs: LauncherViewState,
     let pin_mod = if st.platform.is_windows() { mods.alt && !mods.cmd && !mods.ctrl } else { mods.cmd }
     if pin_mod && (key == 'f' || key == '/') && !(st.live.windows.hold is .None) {
         // Pin the Cmd+Tab / Alt+Tab switcher open so the user can release the modifier and type to search.
-        st.live.windows.hold = .None
+        windows_clear_hold(mut st.live.windows)
         st.dirty = true
     } else if mods.only_cmd() && key == 'r' {
         app_exec_window_action(mut st, host, RowActionKind.WinRefresh, now_ns)
@@ -368,12 +458,62 @@ priv fn app_windows_handle_key(mut st: LauncherState, mut vs: LauncherViewState,
         let prev = st.selected
         app_step_list(mut st, mut vs, windows_list_viewport(st.live.windows.filtered.len()), key, nav_mods, now_ns)
         st.live.windows.selected = st.selected
-        if st.selected != prev { st.live.windows.pending_step = 0 }
+        if st.selected != prev { st.live.windows.pending_step = .None; st.live.windows.committed_steps = [] }
+        if !(st.live.windows.hold is .None) && (NavStep.for_key(key, nav_mods) is .Some) {
+            switcher_hover_reanchor(mut st.live.windows.hover, vs.ptr_in, vs.ptr_x, vs.ptr_y)
+        }
+    }
+}
+
+/// True when deliberate pointer hover may update the held app-switcher selection.
+priv fn app_switcher_hover_allowed(st: LauncherState, vs: LauncherViewState) -> bool {
+    st.visible
+        && (st.mode is ViewMode.Windows)
+        && !(st.live.windows.hold is .None)
+        && !st.live.windows.commit_on_ready
+        && !st.overlay.actions.open
+        && (st.overlay.card is PanelCard.None)
+        && !context_click_blocked_by_overlay(st)
+        && (vs.sb_drag is .None)
+}
+
+/// Select `hr` in the held app switcher without jumping scroll. Clears deferred `pending_step` and
+/// `committed_steps` so an in-flight scan preserves the hovered window instead of replaying stale
+/// Tab steps on top of it.
+priv fn app_switcher_select_hovered(mut st: LauncherState, hr: Option<u64>) {
+    let row = hr ?? return ()
+    if row >= st.live.windows.filtered.len() { return () }
+    if (st.live.windows.pending_step is .Some) || st.live.windows.committed_steps.len() > 0 {
+        st.live.windows.pending_step = .None
+        st.live.windows.committed_steps = []
+    }
+    if row != st.selected || row != st.live.windows.selected {
+        st.selected = row
+        st.live.windows.selected = row
+        st.dirty = true
+    }
+}
+
+/// Update held-switcher hover-to-select for a pointer move to `(px, py)` with hit row `hr`.
+priv fn app_windows_hover_move(mut st: LauncherState, vs: LauncherViewState, px: f32, py: f32, hr: Option<u64>) {
+    if !app_switcher_hover_allowed(st, vs) { return () }
+    if switcher_hover_move(mut st.live.windows.hover, px, py) {
+        app_switcher_select_hovered(mut st, hr)
+    }
+}
+
+/// Keep held-switcher selection synced with the row scrolling under the pointer once hover is
+/// already armed, without advancing or breaking the resting-cursor deadzone.
+priv fn app_windows_hover_scroll(mut st: LauncherState, vs: LauncherViewState, hr: Option<u64>) {
+    if !app_switcher_hover_allowed(st, vs) { return () }
+    if st.live.windows.hover is SwitcherHover.Armed {
+        app_switcher_select_hovered(mut st, hr)
     }
 }
 
 priv fn app_windows_handle_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
     st.live.windows.hold = .None
+    st.live.windows.hover = SwitcherHover.Unanchored
     if hit_test_window_row(px, py, st.scroll_y, st.live.windows.filtered.len()) is .Some(row) {
         st.selected = row
         st.live.windows.selected = row
@@ -409,6 +549,7 @@ priv fn window_cmd_for_action(act: SystemAction) -> Option<WinCommand> {
         SystemAction.WindowRestore => Option<WinCommand>.Some(WinCommand.Restore)
         SystemAction.WindowNextDisplay => Option<WinCommand>.Some(WinCommand.NextDisplay)
         SystemAction.WindowPreviousDisplay => Option<WinCommand>.Some(WinCommand.PreviousDisplay)
+        SystemAction.WindowDisplayAbove => Option<WinCommand>.Some(WinCommand.DisplayAbove)
         SystemAction.WindowDisplayBelow => Option<WinCommand>.Some(WinCommand.DisplayBelow)
         SystemAction.WindowMakeLarger => Option<WinCommand>.Some(WinCommand.MakeLarger)
         SystemAction.WindowMakeSmaller => Option<WinCommand>.Some(WinCommand.MakeSmaller)
@@ -472,7 +613,11 @@ priv fn app_run_window_command(mut st: LauncherState, mut vs: LauncherViewState,
         st.dirty = true
         return ()
     }
-    let raw = host_window_metrics_read(host)
+    let raw = if st.platform.is_macos() {
+        host_window_metrics_read_target(host, win_command_target_kind(cmd))
+    } else {
+        host_window_metrics_read(host)
+    }
     match win_geometry_parse_tsv(raw) {
         .Some(g) => {
             if !((cmd is WinCommand.Restore) && app_try_restore_window_group(mut st, host, raw, g, now_ns)) {
@@ -490,6 +635,12 @@ priv fn app_apply_window_plan(mut st: LauncherState, host: HostHandle, cmd: WinC
         .Some(t) => (t.pid, t.wid)
         .None => (0, 0)
     }
+    // Without a real CGWindowID on macOS, Restore cannot verify that a saved (pid, 0) frame belongs
+    // to this window rather than a sibling or main window of the same app.
+    if st.platform.is_macos() && (cmd is WinCommand.Restore) && set_pid > 0 && !win_id_valid(WinId { pid: set_pid, wid: set_wid }) {
+        app_refuse_hud(mut st, host, "No previous frame to restore", AUDIO_TOAST_TTL_MS, now_ns)
+        return ()
+    }
     // Windows WINFRAME_V1 is in physical pixels: the planner converts gaps, steps and caps per
     // display. macOS and Linux snapshots are already in points and plan unchanged.
     let next_layout = st.live.win_layout.clone()
@@ -500,7 +651,14 @@ priv fn app_apply_window_plan(mut st: LauncherState, host: HostHandle, cmd: WinC
         WinPlan.NoTarget => app_refuse_hud(mut st, host, "No active window to resize", AUDIO_TOAST_TTL_MS, now_ns)
         WinPlan.NoRestoreHistory => app_refuse_hud(mut st, host, "No previous frame to restore", AUDIO_TOAST_TTL_MS, now_ns)
         WinPlan.NoFurtherDisplay => app_refuse_hud(mut st, host, WIN_LAST_DISPLAY_TOAST, AUDIO_TOAST_TTL_MS, now_ns)
-        WinPlan.SetFrame { rect, .. } => app_window_plan_sent(mut st, host, next_layout, host_window_set_frame(host, set_wid, set_pid, rect), now_ns)
+        WinPlan.SetFrame { rect, .. } => {
+            let sent = if st.platform.is_macos() && (win_command_target_kind(cmd) is WinTargetKind.Move) {
+                host_window_set_frame_move(host, set_wid, set_pid, rect)
+            } else {
+                host_window_set_frame(host, set_wid, set_pid, rect)
+            }
+            app_window_plan_sent(mut st, host, next_layout, sent, now_ns)
+        }
         WinPlan.MoveFullscreen { rect } => app_window_plan_sent(mut st, host, next_layout, host_window_set_frame_keep_fullscreen(host, set_wid, set_pid, rect), now_ns)
         WinPlan.ToggleFullscreen { enter } => {
             if host_window_set_fullscreen(host, set_wid, set_pid, enter) {

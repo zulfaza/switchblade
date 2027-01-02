@@ -191,3 +191,49 @@ test "Quicklink import generates unique keywords past 98 links from one host" {
     let dp = import_plan(dup.items, false, "")
     assert dp.ready == 1 && dp.skipped == 1 && dp.review.contains("Keyword already in use")
 }
+
+test "Repeated snippet import deduplicates names padded with Unicode whitespace (#2039)" {
+    let raw = "[{\"name\":\"Welcome\\u00a0\",\"text\":\"Hello there\"},{\"name\":\"\\u202fSignoff\\u3000\",\"text\":\"Cheers\"},{\"name\":\"Plain \",\"text\":\"Thanks\"}]"
+    let batch = import_items(raw)
+    assert batch.items.len() == 3
+    assert batch.items[0].name == "Welcome"
+    assert batch.items[1].name == "Signoff"
+    assert batch.items[2].name == "Plain"
+
+    let first = import_plan(batch.items, true, "")
+    assert first.ready == 3 && first.skipped == 0
+    let saved = SnippetStore.decode_tsv(first.after)
+    assert saved.items.len() == 3
+
+    let second = import_plan(import_items(raw).items, true, first.after)
+    assert second.ready == 0 && second.skipped == 3 && second.after == first.after
+    assert second.review.contains("Already saved")
+
+    let third = import_plan(import_items(raw).items, true, second.after)
+    assert third.ready == 0 && third.skipped == 3 && third.after == first.after
+
+    // Same trimmed name with different text still imports.
+    let diff = import_plan(import_items("[{\"name\":\"Welcome\\u00a0\",\"text\":\"Different body\"}]").items, true, first.after)
+    assert diff.ready == 1 && diff.skipped == 0
+
+    // Direct items with untrimmed Unicode whitespace also match trimmed and legacy untrimmed rows.
+    let direct: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Welcome\u{00a0}", keyword: "", value: "Hello there" },
+    ]
+    assert import_plan(direct, true, first.after).ready == 0
+    let legacy_tsv = "SWITCHBLADE_SNIPPETS_V1\n\tWelcome\u{00a0}\ttext.quote\tHello there\n"
+    let against_legacy = import_plan([MigrationItem { kind: MigrationKind.Snippet, name: "Welcome", keyword: "", value: "Hello there" }], true, legacy_tsv)
+    assert against_legacy.ready == 0 && against_legacy.skipped == 1 && against_legacy.review.contains("Already saved")
+
+    // A name containing only Unicode whitespace is rejected.
+    let blank = import_items("[{\"name\":\"\\u00a0\\u3000\",\"text\":\"Body\"}]")
+    assert blank.items.len() == 0 && blank.rejected == 1
+
+    // Quicklink import also rejects keywords that collide under Unicode case-folding.
+    let folded_links: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Quicklink, name: "Micro", keyword: "\u{00b5}t", value: "https://example.org/micro?q={query}" },
+        MigrationItem { kind: MigrationKind.Quicklink, name: "Greek", keyword: "\u{03bc}t", value: "https://example.org/greek?q={query}" },
+    ]
+    let lp = import_plan(folded_links, false, "")
+    assert lp.ready == 1 && lp.skipped == 1 && lp.review.contains("Keyword already in use")
+}

@@ -5,10 +5,54 @@
 #endif
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <malloc/malloc.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "switchblade_abi.h"
+#include "switchblade_internal.h"
 #include "switchblade_mac_util.h"
 #include "clip_blob_mem.c"
+
+#ifndef SB_HIDE_TRIM_DELAY_NS
+#define SB_HIDE_TRIM_DELAY_NS (5 * NSEC_PER_SEC)
+#endif
+
+static _Atomic uint64_t g_hide_trim_gen = 0uLL;
+static _Atomic bool g_hide_trim_hidden = false;
+
+static void sb_schedule_hide_trim(void) {
+    uint64_t trim_gen = atomic_fetch_add_explicit(&g_hide_trim_gen, 1uLL, memory_order_acq_rel) + 1uLL;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SB_HIDE_TRIM_DELAY_NS),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (atomic_load_explicit(&g_hide_trim_gen, memory_order_acquire) == trim_gen &&
+            atomic_load_explicit(&g_hide_trim_hidden, memory_order_acquire)) {
+            (void)sb_clip_blob_trim_persisted();
+            (void)malloc_zone_pressure_relief(NULL, 0);
+        }
+    });
+}
+
+static void sb_on_clip_blob_persisted(void) {
+    if (atomic_load_explicit(&g_hide_trim_hidden, memory_order_acquire)) {
+        sb_schedule_hide_trim();
+    }
+}
+
+void switchblade_hide_trim_set_hidden(bool hidden) {
+    atomic_store_explicit(&g_hide_trim_hidden, hidden, memory_order_release);
+    if (hidden) {
+        sb_clip_blob_set_persisted_cb(sb_on_clip_blob_persisted);
+        sb_schedule_hide_trim();
+    } else {
+        (void)atomic_fetch_add_explicit(&g_hide_trim_gen, 1uLL, memory_order_release);
+    }
+}
+
+void switchblade_hide_trim_cancel(void) {
+    atomic_store_explicit(&g_hide_trim_hidden, false, memory_order_release);
+    sb_clip_blob_set_persisted_cb(NULL);
+    (void)atomic_fetch_add_explicit(&g_hide_trim_gen, 1uLL, memory_order_release);
+}
 
 #define SB_SECRET_MAX_NAME 256u
 #define SB_SECRET_MAX_VAL  4096u

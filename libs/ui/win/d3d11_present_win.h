@@ -72,6 +72,10 @@ typedef struct UiD3d11Present {
     ID3D12Fence          *f_11_to_12_d12;
     ID3D11Fence          *f_11_to_12_d11;
     UiD3d11PresentSeq     seq;
+#ifdef UI_WIN_TEST
+    void (*test_copy)(void *, ID3D12Resource *, ID3D11DeviceContext4 *, ID3D11Texture2D *);
+    void *test_copy_ctx;
+#endif
 } UiD3d11Present;
 
 static SRWLOCK                g_ui_d3d11_lock = SRWLOCK_INIT;
@@ -348,7 +352,11 @@ static bool ui_d3d11_present_create_texture(
         .Format = format,
         .SampleDesc = { 1u, 0u },
         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        // D3D11 imports this allocation as a shared texture. Allow a layout it
+        // can read without D3D12-only render-target compression metadata.
+        // The two fences still serialize every write and copy.
+        .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                 D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
     };
     ID3D12Resource *tex12 = NULL;
     hr = dev12->lpVtbl->CreateCommittedResource(
@@ -460,6 +468,10 @@ static HRESULT ui_d3d11_present_submit(
 
     // FLIP_DISCARD discards prior backbuffer contents, so always copy the full frame.
     b->ctx11->lpVtbl->CopyResource(b->ctx11, (ID3D11Resource *)bb11, (ID3D11Resource *)b->tex11);
+#ifdef UI_WIN_TEST
+    // Capture buffer 0 before Present rotates it. Leave tex12's barriers untouched.
+    if (b->test_copy) b->test_copy(b->test_copy_ctx, b->tex12, b->ctx11, bb11);
+#endif
     UI_D3D11_RELEASE(bb11);
 
     uint64_t next_11 = ui_d3d11_seq_next_11_to_12(&b->seq);

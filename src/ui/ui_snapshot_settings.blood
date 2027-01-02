@@ -17,6 +17,7 @@ priv fn ui_setting_row_state(snap: SettingsSnapshot, row: SettingRow) -> (UiRole
         SettingRow.Widgets => (UiRole.Row, snap.widgets.clone(), Option<bool>.None),
         SettingRow.SummonHotkey => (UiRole.Row, snap.summon_hotkey.clone(), Option<bool>.None),
         SettingRow.CmdTabSwitcher => (UiRole.Switch, "", Option<bool>.Some(snap.cmd_tab_switcher)),
+        SettingRow.CmdGraveSwitcher => (UiRole.Switch, "", Option<bool>.Some(snap.cmd_grave_switcher)),
         SettingRow.Hyperkey => (UiRole.Row, snap.hyperkey.clone(), Option<bool>.None),
         SettingRow.NumberFormat => (UiRole.Row, snap.number_format.clone(), Option<bool>.None),
         SettingRow.HotkeyToggleVisibility => (UiRole.Switch, "", Option<bool>.Some(snap.hotkey_toggle_visibility)),
@@ -166,19 +167,31 @@ priv fn ui_emit_settings_page(page: SettingsPage, mod_p: str, redact_clip: bool,
         SettingsPage.Applications { items, sel, scroll, .. } => ui_emit_apps_page(items, sel, scroll, hover, mut els)
         SettingsPage.Commands { items, sel, scroll, .. } => ui_emit_cmds_page(items, sel, scroll, hover, mut els)
         SettingsPage.Currency { query, sel, scroll, saved, extra, .. } => ui_emit_currency_page(query, sel, scroll, saved, extra, hover, mut els)
-        SettingsPage.Hyperkey { config: cfg, sel, note, platform, status } => {
-            for i: u64 in 0..HYPERKEY_ROW_COUNT {
-                let row = HyperkeyRow.from_ix(i)
-                let cancel = row == HyperkeyRow.Enabled && cfg.enabled && status != HyperkeyStatus.Active
-                let switch = !row.cycles() && !cancel
-                let value = hyperkey_display_value(row, cfg, platform, status)
-                els.push(UiElement {
-                    ref_id: "settings:hyperkey:${row.slug()}", role: if switch { UiRole.Switch } else if cancel { UiRole.Button } else { UiRole.Row }, label: if cancel { "Use Hyperkey" } else { row.title_for(platform) },
-                    value: value.clone(), rect: hyperkey_row_rect(i), selected: i == sel,
-                    checked: if switch { Option<bool>.Some(value == "On") } else { Option<bool>.None },
-                })
+        SettingsPage.Hyperkey { config: cfg, sel, platform, status, needs_ax, picking_key, key_sel } => {
+            if hyperkey_shows_ax_primer(platform, status, needs_ax) {
+                els.push(UiElement { ref_id: "perm:allow_btn", role: UiRole.Button, label: "Open Accessibility Settings", shortcut: "↵", rect: perm_primer_btn_rect() })
+            } else if picking_key {
+                let saved = cfg.key.canonical_for(platform)
+                for i: u64 in 0..hyperkey_key_count_for(platform) {
+                    let k = hyperkey_key_at_for(i, platform)
+                    els.push(UiElement {
+                        ref_id: "settings:hyperkey:key:${k.slug()}", role: UiRole.Row, label: k.picker_label_for(platform),
+                        value: k.label_for(platform), rect: hyperkey_key_row_rect(i, platform), selected: i == key_sel,
+                        hovered: hover == Option<u64>.Some(i), checked: Option<bool>.Some(k == saved),
+                    })
+                }
+            } else {
+                for i: u64 in 0..HYPERKEY_ROW_COUNT {
+                    let row = HyperkeyRow.from_ix(i)
+                    let switch = !row.cycles()
+                    let value = row.value_for(cfg, platform)
+                    els.push(UiElement {
+                        ref_id: "settings:hyperkey:${row.slug()}", role: if switch { UiRole.Switch } else { UiRole.Row }, label: row.title_for(platform),
+                        value: value.clone(), rect: hyperkey_row_rect(i), selected: i == sel,
+                        checked: if switch { Option<bool>.Some(value == "On") } else { Option<bool>.None },
+                    })
+                }
             }
-            els.push(UiElement { ref_id: "settings:hyperkey:note", role: UiRole.Widget, label: if note.len() > 0 { note.clone() } else { hyperkey_tip_for(cfg, platform) }, rect: hyperkey_note_rect(), interactive_override: Option<bool>.Some(false) })
         }
     }
 }
@@ -207,13 +220,7 @@ priv fn ui_emit_settings(
                 els.push(UiElement { ref_id: "settings:ai-model:${std.text.lower(h.label)}", role: UiRole.Button, label: h.label.clone(), shortcut, rect: h.rect, hovered: view_hovered(vs, h.rect) })
             }
         }
-        if st.panel.settings.page is SettingsPage.Hyperkey { .. } && !st.overlay.actions.open {
-            for h in vs.footer_hits {
-                if h.label == "Retry" {
-                    els.push(UiElement { ref_id: "settings:hyperkey:retry", role: UiRole.Button, label: h.label.clone(), shortcut: "${mod_p}R", rect: h.rect, hovered: view_hovered(vs, h.rect) })
-                }
-            }
-        }
+
         ui_emit_settings_page(st.panel.settings.page, mod_p, redact_clip, if st.overlay.actions.open { Option<u64>.None } else { vs.hover_row }, mut els)
         return ()
     }
@@ -235,7 +242,8 @@ priv fn ui_emit_settings(
         let rect = ui_lv_row_rect(lv, st.scroll_y, i, SETTINGS_ROW_W)
         let sref = "setting:${row.slug()}"
         let (role, val, chk) = ui_setting_row_state(snap, row)
-        els.push(UiElement.list_row(i, row.title_for(st.platform), rect, crisp_vp, i == st.selected, vs.hover_row, ref_id: sref.clone(), role: role, value: val, checked: chk))
+        let sub = if row is SettingRow.AppIcon { app_icon_hidden_note(st.platform, snap.dock_icon) } else { "" }
+        els.push(UiElement.list_row(i, row.title_for(st.platform), rect, crisp_vp, i == st.selected, vs.hover_row, ref_id: sref.clone(), role: role, subtitle: sub, value: val, checked: chk))
         if row.has_stepper(st.platform) {
             for forward in [false, true] {
                 els.push(UiElement {

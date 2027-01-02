@@ -8,6 +8,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <d3d12.h>
+#include <d3d11_4.h>
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -17,6 +19,9 @@
 
 #include "ui_win.h"
 
+extern void ui_gpu_test_on_d3d11_copy(
+    UiGpu *g, void (*copy)(void *, ID3D12Resource *, ID3D11DeviceContext4 *, ID3D11Texture2D *), void *ctx
+);
 extern void     ui_gpu_test_force_d3d11_bridge_fail(bool enable);
 extern bool     ui_gpu_test_uses_d3d11_present(const UiGpu *g);
 extern void     ui_gpu_test_set_capture_backbuffer(UiGpu *g, bool enable);
@@ -58,6 +63,81 @@ static uint64_t render_solid_frame(UiGpu *g, uint32_t w, uint32_t h, float r, fl
     );
 }
 
+typedef struct Capture {
+    ID3D11DeviceContext4 *ctx; // Borrowed until the end of this batch.
+    ID3D11Texture2D *staging;
+    uint32_t w, h;
+} Capture;
+
+static void capture_copy(
+    void *user, ID3D12Resource *tex12, ID3D11DeviceContext4 *ctx, ID3D11Texture2D *bb
+) {
+    Capture *c = user;
+    assert(!c->staging);
+    // Use the explicit Windows COM struct return ABI, as in device_alloc_info.
+    typedef D3D12_RESOURCE_DESC *(STDMETHODCALLTYPE *GetResourceDesc)(
+        ID3D12Resource *, D3D12_RESOURCE_DESC *);
+    GetResourceDesc get_desc = (GetResourceDesc)(void *)tex12->lpVtbl->GetDesc;
+    D3D12_RESOURCE_DESC shared = {0};
+    (void)get_desc(tex12, &shared);
+    assert(shared.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    assert(shared.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+    assert(shared.Width == c->w && shared.Height == c->h);
+    assert(shared.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+
+    D3D11_TEXTURE2D_DESC desc;
+    bb->lpVtbl->GetDesc(bb, &desc);
+    assert(desc.Width == c->w && desc.Height == c->h && desc.Format == shared.Format);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0u;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0u;
+    ID3D11Device *dev = NULL;
+    bb->lpVtbl->GetDevice(bb, &dev);
+    HRESULT hr = dev->lpVtbl->CreateTexture2D(dev, &desc, NULL, &c->staging);
+    dev->lpVtbl->Release(dev);
+    assert(SUCCEEDED(hr) && c->staging);
+    c->ctx = ctx;
+    ctx->lpVtbl->CopyResource(ctx, (ID3D11Resource *)c->staging, (ID3D11Resource *)bb);
+}
+
+static void check_frames(UiGpu *g, uint32_t w, uint32_t h, const uint8_t colors[][4], size_t n) {
+    // Opaque channel endpoints survive both the sRGB and DComp passes exactly.
+    // Queue all copies before mapping any, so CPU waits cannot serialize frame reuse.
+    Capture frames[4] = {0};
+    assert(n <= sizeof(frames) / sizeof(frames[0]));
+    for (size_t i = 0; i < n; i++) {
+        frames[i].w = w;
+        frames[i].h = h;
+        ui_gpu_test_on_d3d11_copy(g, capture_copy, &frames[i]);
+        const uint8_t *bgra = colors[i];
+        assert(render_solid_frame(g, w, h, bgra[2] / 255.0f, bgra[1] / 255.0f, bgra[0] / 255.0f) > 0uLL);
+        assert(frames[i].staging);
+    }
+    ui_gpu_test_on_d3d11_copy(g, NULL, NULL);
+    for (size_t i = 0; i < n; i++) {
+        Capture *c = &frames[i];
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        ID3D11Resource *src = (ID3D11Resource *)c->staging;
+        HRESULT hr = c->ctx->lpVtbl->Map(c->ctx, src, 0u, D3D11_MAP_READ, 0u, &mapped);
+        assert(SUCCEEDED(hr) && mapped.pData && mapped.RowPitch >= w * 4u);
+        for (uint32_t y = 0u; y < h; y++) {
+            const uint8_t *row = (const uint8_t *)mapped.pData + (size_t)y * mapped.RowPitch;
+            for (uint32_t x = 0u; x < w; x++) {
+                const uint8_t *p = row + 4u * x;
+                const uint8_t *want = colors[i];
+                if (memcmp(p, want, 4u) != 0) {
+                    fprintf(stderr, "frame %zu at (%u,%u): BGRA %u,%u,%u,%u expected %u,%u,%u,%u\n",
+                            i, x, y, p[0], p[1], p[2], p[3], want[0], want[1], want[2], want[3]);
+                    abort();
+                }
+            }
+        }
+        c->ctx->lpVtbl->Unmap(c->ctx, src, 0u);
+        c->staging->lpVtbl->Release(c->staging);
+    }
+}
+
 static void exercise_bridge_surface(UiGpu *g, const char *label) {
     assert(ui_gpu_is_warp(g));
     if (!ui_gpu_test_uses_d3d11_present(g)) {
@@ -65,13 +145,16 @@ static void exercise_bridge_surface(UiGpu *g, const char *label) {
         assert(ui_gpu_test_uses_d3d11_present(g));
     }
 
+    static const uint8_t colors[][4] = {
+        { 0, 0, 255, 255 }, { 0, 255, 0, 255 }, { 255, 0, 0, 255 }, { 255, 255, 255, 255 },
+        { 255, 255, 0, 255 }, { 255, 0, 255, 255 }, { 0, 255, 255, 255 },
+    };
     const uint32_t w0 = 128u, h0 = 96u;
-    for (uint32_t i = 0u; i < 4u; i++) {
-        float c = (float)(i + 1u) * 0.2f;
-        ui_gpu_test_set_capture_backbuffer(g, i == 3u);
-        uint64_t us = render_solid_frame(g, w0, h0, c, 0.25f, 0.75f);
-        assert(us > 0uLL);
-    }
+    check_frames(g, w0, h0, colors, 4u);
+
+    // Exercise the separate D3D12 readback only after testing the normal handoff.
+    ui_gpu_test_set_capture_backbuffer(g, true);
+    assert(render_solid_frame(g, w0, h0, 0.0f, 0.0f, 0.0f) > 0uLL);
     ui_gpu_test_set_capture_backbuffer(g, false);
 
     size_t n0 = (size_t)w0 * (size_t)h0 * 4u;
@@ -84,22 +167,21 @@ static void exercise_bridge_surface(UiGpu *g, const char *label) {
     const uint32_t w1 = 200u, h1 = 140u;
     assert(ui_gpu_resize(g, w1, h1, 1.0f));
     assert(ui_gpu_test_uses_d3d11_present(g));
-    for (uint32_t i = 0u; i < 2u; i++) {
-        uint64_t us = render_solid_frame(g, w1, h1, 0.1f, 0.6f, 0.3f);
-        assert(us > 0uLL);
-    }
+    check_frames(g, w1, h1, colors + 4, 2u);
 
     // Trim keeps the bridge and swapchain alive; a subsequent frame still presents cleanly.
     ui_gpu_trim(g);
     assert(ui_gpu_test_uses_d3d11_present(g));
-    assert(render_solid_frame(g, w1, h1, 0.4f, 0.4f, 0.9f) > 0uLL);
+    check_frames(g, w1, h1, colors + 6, 1u);
 
     assert(ui_gpu_device_removed_count(g) == 0uLL);
     assert(ui_gpu_debug_error_count(g) == 0uLL);
-    printf("d3d11_present_win_test: %s bridge ok (7 frames + resize + trim)\n", label);
+    printf("d3d11_present_win_test: %s bridge ok (7 D3D11 pixel checks + D3D12 readback + resize + trim)\n", label);
 }
 
 int main(void) {
+    // Leave BLOOD_UI_D3D12_DEBUG to the caller. Some runners can load the
+    // debug interface but cannot create a WARP device with validation enabled.
     char prev_env[64];
     DWORD prev_len = GetEnvironmentVariableA("BLOOD_UI_D3D11_PRESENT", prev_env, (DWORD)sizeof(prev_env));
     bool had_prev = (prev_len > 0u && prev_len < (DWORD)sizeof(prev_env));

@@ -55,9 +55,9 @@ static bool check_case(const wchar_t *path, size_t segs, const FakeEntry *tbl) {
 }
 
 int main(void) {
-    // #1330: room for 4 Start Menu + 5 Known Folders + profile + 64 Included Folders + many siblings.
+    // #1330: room for 6 app roots (4 Start Menu + 2 Desktop) + 5 Known Folders + profile + 64 Included Folders + many siblings.
     assert(WW_MAX_CUSTOM_ROOTS >= 65);
-    assert(WW_MAX_ROOTS >= 4 + 6 + 64 + 64);
+    assert(WW_MAX_ROOTS >= 6 + 6 + 64 + 64);
 
     // Relative segment counting (exact root prefix, mixed separators).
     assert(ww_rel_segment_count("C:\\users\\u/Documents/readme.md", 30u, "C:\\users\\u/Documents", 20u) == 1u);
@@ -133,6 +133,24 @@ int main(void) {
     assert(ww_is_drive_root_excluded_rel("recovery/Logs/a.txt", false));
     assert(!ww_is_drive_root_excluded_rel("Notes/Recovery", true));
     assert(!ww_is_drive_root_excluded_rel("Recovery2", true));
+
+    // #2118: Desktop app-watch roots only dirty the app catalog for top-level shortcuts/desktop.ini.
+    assert(ww_is_desktop_app_entry_u8("Game.lnk", 8u));
+    assert(ww_is_desktop_app_entry_u8("GAME.LNK", 8u));
+    assert(ww_is_desktop_app_entry_u8("Steam Game.url", 14u));
+    assert(ww_is_desktop_app_entry_u8("desktop.ini", 11u));
+    assert(ww_is_desktop_app_entry_u8("DESKTOP.INI", 11u));
+    assert(!ww_is_desktop_app_entry_u8(NULL, 0u));
+    assert(!ww_is_desktop_app_entry_u8("", 0u));
+    assert(!ww_is_desktop_app_entry_u8(".lnk", 4u));
+    assert(!ww_is_desktop_app_entry_u8(".url", 4u));
+    assert(!ww_is_desktop_app_entry_u8("sub/Game.lnk", 12u));
+    assert(!ww_is_desktop_app_entry_u8("sub\\Game.lnk", 12u));
+    assert(!ww_is_desktop_app_entry_u8("sub/desktop.ini", 15u));
+    assert(!ww_is_desktop_app_entry_u8("screenshot.png", 14u));
+    assert(!ww_is_desktop_app_entry_u8("notes.txt", 9u));
+    assert(!ww_is_desktop_app_entry_u8("app.appref-ms", 13u));
+    assert(!ww_is_desktop_app_entry_u8("Game.lnk.tmp", 12u));
 
     printf("watch_win_core_test: ok\n");
     return 0;

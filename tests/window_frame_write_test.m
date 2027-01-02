@@ -555,6 +555,39 @@ static void test_leave_fullscreen_waits_for_the_animation(void) {
     assert(plain.fs_waits == 0);
 }
 
+static void test_apply_unchanged_size_writes_pos_only(void) {
+    CGRect disp = CGRectMake(0, 0, 1440, 900);
+    CGRect start = CGRectMake(120, 140, 320, 240);
+    CGRect centered = CGRectMake(560, 308, 320, 240);
+
+    // Fixed-size window (read-only AXSize): succeeds in both strict and best-effort mode with no S write.
+    FakeWin fixed = { .frame = start, .fail_set_size = true };
+    SbWinFrameIo io_fixed = make_io(&fixed);
+    assert(sb_win_apply_frame(&io_fixed, centered, &disp, 1u, CGRectZero));
+    assert(strcmp(fixed.log, "P") == 0);
+    assert(fixed.size_calls == 0);
+    assert(CGRectEqualToRect(fixed.frame, centered));
+
+    // %.2f TSV round-trip drift within SB_WIN_SIZE_SAME_TOL_PT still skips AXSize.
+    FakeWin rounded = { .frame = CGRectMake(120, 140, 320.004, 239.996), .fail_set_size = true };
+    SbWinFrameIo io_rounded = make_io(&rounded);
+    assert(sb_win_apply_frame_mode(&io_rounded, centered, &disp, 1u, CGRectZero, false));
+    assert(strcmp(rounded.log, "P") == 0 && rounded.size_calls == 0);
+
+    // Async position lag retries only AXPosition, never AXSize.
+    FakeWin lagged = { .frame = start, .fail_set_size = true, .delay_first_pos_commit = true };
+    SbWinFrameIo io_lagged = make_io(&lagged);
+    assert(sb_win_apply_frame_mode(&io_lagged, centered, &disp, 1u, CGRectZero, false));
+    assert(strcmp(lagged.log, "PWP") == 0 && lagged.size_calls == 0);
+    assert(CGRectEqualToRect(lagged.frame, centered));
+
+    // A real 1 pt resize still writes AXSize.
+    FakeWin resized = { .frame = start };
+    SbWinFrameIo io_resized = make_io(&resized);
+    assert(sb_win_apply_frame(&io_resized, CGRectMake(560, 308, 321, 240), &disp, 1u, CGRectZero));
+    assert(resized.size_calls > 0);
+}
+
 int main(void) {
     test_display_lookup_and_order();
     test_apply_right_half_to_maximize();
@@ -565,6 +598,7 @@ int main(void) {
     test_leave_fullscreen_waits_for_the_animation();
     test_apply_cross_display_duplicate_size();
     test_apply_partial_failure_reverts();
+    test_apply_unchanged_size_writes_pos_only();
     printf("window_frame_write_test: PASSED\n");
     return 0;
 }

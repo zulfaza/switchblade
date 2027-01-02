@@ -611,3 +611,138 @@ test "quicklink editor selection highlight uses custom theme selection color" {
     }
     assert found
 }
+
+test "deleting a staged quicklink from Root clears the chip and drops its row" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.catalog.quicklinks = builtin_quicklinks()
+        let vs = LauncherViewState.new()
+        let gi = quicklink_find_idx(st.catalog.quicklinks, "gh") ?? 0
+        let gh = st.catalog.quicklinks[gi].clone()
+        app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Quicklink { ql: gh })
+        app_set_query_plain(mut st, "widgets")
+        app_refresh_results(mut st, mut vs, host)
+        assert root_has_staged_ql(st)
+        assert st.rows.len() == 1 && st.rows[0].uri_key == "ql:gh"
+        let stale = st.rows[0].clone()
+
+        // Delete through the Root action menu while the quicklink is staged.
+        app_open_actions(mut st, host)
+        assert st.overlay.actions.open
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.DeleteQuicklink, 100)
+        assert quicklink_find_idx(st.catalog.quicklinks, "gh") is .None
+        assert !root_has_staged_ql(st)
+        assert !st.overlay.actions.open
+        assert st.overlay.toast == "Deleted quicklink \"gh\""
+        for row in st.rows {
+            assert row.uri_key != "ql:gh"
+        }
+
+        // A stale row pointing at the old index is still rejected instead of opening its neighbor.
+        st.rows = [stale]
+        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.OpenUrl, 200)
+        assert st.overlay.toast == "Quicklinks changed. Choose a link again."
+    }
+}
+
+test "clicking inside the Quicklink editor URL field places the caret at start, middle, and end" {
+    provide { std.sys.Host, AppTest } {
+        provide { TextMeasure.Fixed } {
+            let host = HostHandle { raw: 0 }
+            let url = "https://example.com"
+            let link = quicklink_make(0, QuicklinkInput { keyword: "ex", name: "Example", url })
+            let r = ql_editor_field_rect(QuicklinkField.Url)
+            let left = r.x + QL_FORM_PAD_X
+            let mid_y = r.y + r.h * 0.5
+
+            // Click at start of URL.
+            let st = test_launcher(ViewMode.Quicklinks, true)
+            st.visible = true
+            st.catalog.quicklinks = [link.clone()]
+            let vs = LauncherViewState.new()
+            QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, link)
+            app_handle_mouse_down(mut st, mut vs, host, left, mid_y, 0, 10)
+            assert st.overlay.ql_editor.url_cursor == 0 && st.overlay.ql_editor.url_anchor == 0
+            app_handle_text(mut st, mut vs, host, 'A', 20)
+            assert st.overlay.ql_editor.url == "Ahttps://example.com"
+
+            // Click in the middle (right after "https://", byte 8).
+            QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, link)
+            let prefix_w = view_text_w("https://", TYPE_LABEL, 0)
+            app_handle_mouse_down(mut st, mut vs, host, left + prefix_w, mid_y, 0, 30)
+            assert st.overlay.ql_editor.url_cursor == 8 && st.overlay.ql_editor.url_anchor == 8
+            app_handle_text(mut st, mut vs, host, 'B', 40)
+            assert st.overlay.ql_editor.url == "https://Bexample.com"
+
+            // Click past the end of the URL after moving to Home.
+            app_handle_key(mut st, mut vs, host, KEY_HOME, 0, 50)
+            assert st.overlay.ql_editor.url_cursor == 0
+            app_handle_mouse_down(mut st, mut vs, host, r.right() - 2.0, mid_y, 0, 60)
+            assert st.overlay.ql_editor.url_cursor == st.overlay.ql_editor.url.len()
+            app_handle_text(mut st, mut vs, host, 'C', 70)
+            assert st.overlay.ql_editor.url == "https://Bexample.comC"
+
+            // Clicking an unfocused long URL uses its unscrolled start (scroll 0).
+            let long_url = "https://example.com/very/long/path/segment/one/two/three/four/five/six/seven/eight/nine/ten"
+            let long_link = quicklink_make(0, QuicklinkInput { keyword: "lg", name: "Long", url: long_url })
+            QuicklinkEditorState.open_edit(mut st.overlay.ql_editor, long_link)
+            QuicklinkEditorState.focus_field(mut st.overlay.ql_editor, QuicklinkField.Name)
+            app_handle_mouse_down(mut st, mut vs, host, left, mid_y, 0, 80)
+            assert st.overlay.ql_editor.active_field == QuicklinkField.Url
+            assert st.overlay.ql_editor.url_cursor == 0
+
+            // Clicking Open With still opens the app picker.
+            let app_r = ql_editor_field_rect(QuicklinkField.App)
+            app_handle_mouse_down(mut st, mut vs, host, app_r.x + 10.0, app_r.y + 10.0, 0, 90)
+            assert ql_picker_open(st)
+        }
+    }
+}
+
+test "ctl run staging a query quicklink clears open Root overlay sheets (#2128)" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        st.catalog.cmds = builtin_commands()
+        st.catalog.quicklinks = builtin_quicklinks()
+        st.visible = true
+
+        let add = ctl_req_json("quicklinks.add", CtlQuicklinkAddArgs {
+            keyword: "proj",
+            url: "https://example.test/{argument name=\"Team\"}",
+            name: "Project",
+        })
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, add, 100))
+
+        // Open a named-argument form in Root, then stage GitHub over it.
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "proj", reveal: true }), 200))
+        assert template_form_open(st)
+
+        let r_gh = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "gh", reveal: true }), 300)
+        assert ctl_response_is_ok(r_gh)
+        assert !template_form_open(st) && root_has_staged_ql(st) && st.mode is ViewMode.Root
+        provide { TextMeasure.Proportional } {
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Root, headless: true }, 1000, 1000)
+            let snap = build_ui_snapshot(st, vs)
+            let has_search = for el in snap.elements { if el.ref_id == "chrome:search" { break true } } else { false }
+            let has_tpl = for el in snap.elements { if el.ref_id == "tpl:field:0" { break true } } else { false }
+            assert has_search && !has_tpl
+        }
+
+        // Open What's New in Root, then stage GitHub over it.
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "cmd:whats_new", reveal: true }), 400))
+        assert whats_new_open(st)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "gh", reveal: true }), 500))
+        assert !whats_new_open(st) && root_has_staged_ql(st)
+
+        // Open script output in Root, then stage GitHub over it.
+        app_script_output_open(mut st, mut vs, host, "Out", "terminal", "done", 0, false, 600)
+        assert script_output_open(st)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "gh", reveal: true }), 700))
+        assert !script_output_open(st) && root_has_staged_ql(st)
+    }
+}

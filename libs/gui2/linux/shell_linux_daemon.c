@@ -174,29 +174,39 @@ static void switchblade_linux_early_daemon_client(void) {
     }
     const char *env_ctl = getenv("SWITCHBLADE_CONTROL_SOCK");
     bool want_quit = false, want_show = false, want_hide = false, want_toggle = false;
-    bool want_doctor = false, start_hidden = false;
-    bool bypass = (env_ctl != NULL && env_ctl[0] != '\0');
+    bool want_doctor = false, start_hidden = false, has_subcmd_verb = false;
+    bool bypass = (env_ctl != NULL && env_ctl[0] != '\0') || (i < n);
     for (int a = 1; a < argc; a++) {
         const char *arg = argv[a];
         if (strcmp(arg, "--") == 0) {
             if (a + 1 < argc) bypass = true;
             break;
         }
-        if (strcmp(arg, "--doctor") == 0 || strcmp(arg, "doctor") == 0) want_doctor = true;
-        else if (strcmp(arg, "--quit") == 0 || strcmp(arg, "quit") == 0) want_quit = true;
-        else if (strcmp(arg, "--show") == 0 || strcmp(arg, "show") == 0) want_show = true;
-        else if (strcmp(arg, "--hide") == 0 || strcmp(arg, "hide") == 0) want_hide = true;
-        else if (strcmp(arg, "--toggle") == 0 || strcmp(arg, "toggle") == 0) want_toggle = true;
+        bool takes_val = cli_arg_takes_value(arg);
+        if (strcmp(arg, "--doctor") == 0) want_doctor = true;
+        else if (strcmp(arg, "doctor") == 0) { want_doctor = true; has_subcmd_verb = true; }
+        else if (strcmp(arg, "--quit") == 0) want_quit = true;
+        else if (strcmp(arg, "quit") == 0) { want_quit = true; has_subcmd_verb = true; }
+        else if (strcmp(arg, "--show") == 0) want_show = true;
+        else if (strcmp(arg, "show") == 0) { want_show = true; has_subcmd_verb = true; }
+        else if (strcmp(arg, "--hide") == 0) want_hide = true;
+        else if (strcmp(arg, "hide") == 0) { want_hide = true; has_subcmd_verb = true; }
+        else if (strcmp(arg, "--toggle") == 0) want_toggle = true;
+        else if (strcmp(arg, "toggle") == 0) { want_toggle = true; has_subcmd_verb = true; }
         else if (strcmp(arg, "--hidden") == 0 || strcmp(arg, "--background") == 0) start_hidden = true;
+        else if (strcmp(arg, "--resident") == 0 || strcmp(arg, "--knobs") == 0) { /* launch flag */ }
         else if (argv_bypasses_daemon(arg)) bypass = true;
-        // Hand deep links, subcommands, and aliases to main() instead of sending a bare toggle.
-        // Keep this out of argv_bypasses_daemon() so cold-launching a deep link stays single-instance.
-        else if (arg[0] != '\0' && arg[0] != '-') bypass = true;
-        if (cli_arg_takes_value(arg)) {
+        // Hand unknown flags, empty args, deep links, subcommands, and aliases to main()
+        // instead of sending a daemon command. Keep this out of argv_bypasses_daemon() so
+        // cold-launching a deep link stays single-instance.
+        else if (!takes_val) bypass = true;
+        if (takes_val) {
             if (a + 1 < argc) a++;
             else bypass = true;
         }
     }
+    // Control subcommands and standalone --quit/--hide/--doctor take no extra arguments.
+    if ((has_subcmd_verb || want_quit || want_hide || want_doctor) && argc != 2) bypass = true;
     if (want_doctor && !bypass) {
         gui2_linux_run_doctor();
         _exit(0);
@@ -204,16 +214,16 @@ static void switchblade_linux_early_daemon_client(void) {
     if (bypass) return;
     char sp[256];
     if (!sb_sh_resolve_daemon_sock_path(sp, sizeof(sp), false)) {
-        if (want_quit || want_hide) _exit(0);
+        if ((want_quit || want_hide) && !has_subcmd_verb) _exit(0);
         return;
     }
     if (want_quit) {
-        sb_sh_send_daemon_cmd(sp, "quit\n");
-        _exit(0);
+        if (sb_sh_send_daemon_cmd(sp, "quit\n") || !has_subcmd_verb) _exit(0);
+        return;
     }
     if (want_hide) {
-        sb_sh_send_daemon_cmd(sp, "hide\n");
-        _exit(0);
+        if (sb_sh_send_daemon_cmd(sp, "hide\n") || !has_subcmd_verb) _exit(0);
+        return;
     }
     const char *msg = want_toggle ? "toggle\n" : (start_hidden ? "ping\n" : (want_show ? "show\n" : "toggle\n"));
     SbDaemonCmdStatus st = sb_sh_send_daemon_cmd_status(sp, msg);

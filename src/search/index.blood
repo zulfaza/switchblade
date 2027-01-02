@@ -586,19 +586,60 @@ priv fn idx_put_capped(mut idx: SearchIndex, entry: FileEntry, m: SlotMasks, cap
     }
 }
 
-priv fn idx_remove_descendants(mut idx: SearchIndex, abs_path: str) -> bool {
-    let has_sep = is_path_sep(abs_path.byte(abs_path.len() - 1))
+priv fn idx_descendant_prefixes(abs_path: str) -> (str, str) {
+    let win_like = idx_is_win_like(abs_path, std.os.windows())
+    let has_sep = is_path_sep_on(abs_path.byte(abs_path.len() - 1), win_like)
     let prefix = if has_sep { abs_path.clone() } else { "$abs_path/" }
-    let prefix_bs = if has_sep { abs_path.clone() } else { "$abs_path\\" }
+    let prefix_bs = if win_like && !has_sep { "$abs_path\\" } else { "" }
+    (prefix, prefix_bs)
+}
+
+@inline
+priv fn idx_matches_descendant(idx: SearchIndex, slot: u64, prefix: str, prefix_bs: str) -> bool {
+    idx_path_len(idx, slot) > 0 && (idx_path_starts_with(idx, slot, prefix) || (prefix_bs.len() > 0 && idx_path_starts_with(idx, slot, prefix_bs)))
+}
+
+priv fn idx_remove_descendants(mut idx: SearchIndex, abs_path: str) -> bool {
+    let (prefix, prefix_bs) = idx_descendant_prefixes(abs_path)
     let removed = false
     let n = idx.entries.len()
     for j: u64 in 0..n {
-        if idx_path_len(idx, j) > 0 && (idx_path_starts_with(idx, j, prefix) || idx_path_starts_with(idx, j, prefix_bs)) {
+        if idx_matches_descendant(idx, j, prefix, prefix_bs) {
             idx_clear_slot(mut idx, j)
             idx.free_slots.push(j.to_u32())
             removed = true
         }
     }
+    removed
+}
+
+/// Removes indexed descendants of `abs_path` that are no longer regular files or directories on
+/// disk (for example after a folder is replaced in place by two quick renames).
+priv fn idx_prune_missing_descendants(mut idx: SearchIndex, abs_path: str) -> bool needs { std.sys.Fs } {
+    let (prefix, prefix_bs) = idx_descendant_prefixes(abs_path)
+    let removed = false
+    let dead_dirs: Vec<str> = []
+    let buf = ""
+    let n = idx.entries.len()
+    for j: u64 in 0..n {
+        if !idx_matches_descendant(idx, j, prefix, prefix_bs) { continue }
+        idx_path_into(mut buf, idx, j)
+        let was_dir = idx.entries[j].kind is EntryKind.Dir
+        let keep = match (try std.sys.Fs.stat(buf)).ok() {
+            .Some(st) => !(st.kind is std.sys.FileKind.Symlink || st.kind is std.sys.FileKind.Other)
+            .None => false
+        }
+        if !keep {
+            if was_dir { dead_dirs.push(buf.clone()) }
+            idx_clear_slot(mut idx, j)
+            idx.free_slots.push(j.to_u32())
+            removed = true
+        }
+    }
+    for d in dead_dirs {
+        if idx_remove_descendants(mut idx, d) { removed = true }
+    }
+    if removed { idx_compact(mut idx) }
     removed
 }
 

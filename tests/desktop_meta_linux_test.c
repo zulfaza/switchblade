@@ -699,6 +699,71 @@ static void test_desktop_icon_theme_directories(void) {
     rm_rf(base);
 }
 
+static void test_desktop_long_comment_does_not_split_keys(void) {
+    char base[] = "/tmp/sb-longcmt-XXXXXX";
+    assert(mkdtemp(base) != NULL);
+    char data[512], apps[512], empty_dirs[512], desk[640];
+    snprintf(data, sizeof(data), "%s/share", base);
+    snprintf(apps, sizeof(apps), "%s/applications", data);
+    snprintf(empty_dirs, sizeof(empty_dirs), "%s/empty", base);
+    assert(os_lin_mkdir_p_0700(apps) && os_lin_mkdir_p_0700(empty_dirs));
+    snprintf(desk, sizeof(desk), "%s/org.example.LongCmt.desktop", apps);
+
+    const char *env_names[3] = { "HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS" };
+    char *saved[3];
+    for (int i = 0; i < 3; i++) saved[i] = getenv(env_names[i]) ? strdup(getenv(env_names[i])) : NULL;
+    set_or_unset("HOME", base);
+    set_or_unset("XDG_DATA_HOME", data);
+    set_or_unset("XDG_DATA_DIRS", empty_dirs);
+
+    const size_t cap = 131072u;
+    uint8_t *scan = (uint8_t *)calloc(1u, cap);
+    assert(scan != NULL);
+    char body[2048], name_col[64];
+    const size_t pads[3] = { 1021u, 1022u, 1023u };
+    for (size_t i = 0; i < 3; i++) {
+        size_t off = (size_t)snprintf(body, sizeof(body),
+            "[Desktop Entry]\nType=Application\nName=LongCmt\nExec=/bin/true\n#");
+        memset(body + off, 'x', pads[i]);
+        off += pads[i];
+        snprintf(body + off, sizeof(body) - off, "Hidden=true\n");
+        write_file(desk, body);
+        memset(scan, 0, cap);
+        uint64_t n = gui2_linux_scan_apps_buf(scan, cap);
+        scan[n < cap ? n : cap - 1u] = '\0';
+        assert(find_tsv_col((const char *)scan, "org.example.LongCmt", 4, name_col, sizeof(name_col)));
+        assert(strcmp(name_col, "LongCmt") == 0);
+    }
+
+    // A real Hidden=true on the line immediately after an overlong comment still hides the app.
+    size_t off = (size_t)snprintf(body, sizeof(body),
+        "[Desktop Entry]\nType=Application\nName=LongCmt\nExec=/bin/true\n#");
+    memset(body + off, 'x', 1022u);
+    off += 1022u;
+    snprintf(body + off, sizeof(body) - off, "tail\nHidden=true\n");
+    write_file(desk, body);
+    memset(scan, 0, cap);
+    uint64_t n = gui2_linux_scan_apps_buf(scan, cap);
+    scan[n < cap ? n : cap - 1u] = '\0';
+    assert(!find_tsv_col((const char *)scan, "org.example.LongCmt", 4, name_col, sizeof(name_col)));
+
+    // An overlong value line (e.g. Comment=) crossing byte 1023 must not inject NoDisplay=true.
+    off = (size_t)snprintf(body, sizeof(body),
+        "[Desktop Entry]\nType=Application\nName=LongCmt\nExec=/bin/true\nComment=");
+    memset(body + off, 'y', 1015u);
+    off += 1015u;
+    snprintf(body + off, sizeof(body) - off, "NoDisplay=true\n");
+    write_file(desk, body);
+    memset(scan, 0, cap);
+    n = gui2_linux_scan_apps_buf(scan, cap);
+    scan[n < cap ? n : cap - 1u] = '\0';
+    assert(find_tsv_col((const char *)scan, "org.example.LongCmt", 4, name_col, sizeof(name_col)));
+
+    free(scan);
+    for (int i = 0; i < 3; i++) { set_or_unset(env_names[i], saved[i]); free(saved[i]); }
+    rm_rf(base);
+}
+
 #include "icon_linux_test_cases.h"
 
 int main(void) {
@@ -709,6 +774,7 @@ int main(void) {
     test_desktop_icon_localized();
     test_desktop_icon_lookup_fixes();
     test_desktop_icon_theme_directories();
+    test_desktop_long_comment_does_not_split_keys();
     printf("desktop_meta_linux_test: ok\n");
     return 0;
 }

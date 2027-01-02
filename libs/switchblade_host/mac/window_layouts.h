@@ -7,7 +7,7 @@
 
 #define SB_WM_REQ_WIN              1u
 #define SB_WM_REQ_WFRAME           2u
-#define SB_WM_READ_FRAMES          4u
+#define SB_WM_READ_FRAMES          32u
 
 #define SB_WFRAME_FLAG_MINIMIZED   1u
 #define SB_WFRAME_FLAG_FULLSCREEN  2u
@@ -382,9 +382,10 @@ static inline void wins_append_displays(NSMutableString *out) {
     }
 }
 
-static inline void wins_append_target_frame(NSMutableString *out, pid_t target_pid, bool want_win, SbWinTargetHint *hint) {
+static inline void wins_append_target_frame(NSMutableString *out, pid_t target_pid, bool want_win,
+                                            SbWinTargetMode mode, SbWinTargetHint *hint) {
     uint32_t wid = 0u;
-    AXUIElementRef win = (target_pid > 0) ? wins_copy_focused_ax_window(target_pid, &wid) : NULL;
+    AXUIElementRef win = (target_pid > 0) ? wins_copy_focused_ax_window_mode(target_pid, mode, &wid) : NULL;
     if (!win) return;
     AXUIElementSetMessagingTimeout(win, 0.15f);
     CGPoint pt = CGPointZero;
@@ -394,9 +395,17 @@ static inline void wins_append_target_frame(NSMutableString *out, pid_t target_p
         uint32_t caps = want_win ? wins_ax_caps_flags(win, false, app ? app.isHidden : false) : 0u;
         bool is_fs = want_win ? ((caps & 4u) != 0u) : wins_ax_is_bool_true(win, kAXFullScreenAttribute);
         bool is_min = want_win ? ((caps & 2u) != 0u) : wins_ax_is_bool_true(win, kAXMinimizedAttribute);
-        [out appendFormat:@"TARGET\t%d\t%u\t%.2f\t%.2f\t%.2f\t%.2f\t%d\t%d\t%@\n",
-            (int)target_pid, wid, (double)pt.x, (double)pt.y, (double)sz.width, (double)sz.height,
-            is_fs ? 1 : 0, is_min ? 1 : 0, wins_clean_field(app ? (app.localizedName ?: @"") : @"", 128)];
+        NSString *app_name = wins_clean_field(app ? (app.localizedName ?: @"") : @"", 128);
+        if (mode != SB_WIN_TARGET_STANDARD) {
+            bool is_res = want_win ? ((caps & 64u) != 0u) : wins_ax_is_settable(win, kAXSizeAttribute);
+            [out appendFormat:@"TARGET\t%d\t%u\t%.2f\t%.2f\t%.2f\t%.2f\t%d\t%d\t%@\t%d\n",
+                (int)target_pid, wid, (double)pt.x, (double)pt.y, (double)sz.width, (double)sz.height,
+                is_fs ? 1 : 0, is_min ? 1 : 0, app_name, is_res ? 1 : 0];
+        } else {
+            [out appendFormat:@"TARGET\t%d\t%u\t%.2f\t%.2f\t%.2f\t%.2f\t%d\t%d\t%@\n",
+                (int)target_pid, wid, (double)pt.x, (double)pt.y, (double)sz.width, (double)sz.height,
+                is_fs ? 1 : 0, is_min ? 1 : 0, app_name];
+        }
         if (want_win && hint && wid > 0u && wid < 0x80000000u && sz.width > 0.0 && sz.height > 0.0) {
             *hint = (SbWinTargetHint){
                 .pid = target_pid, .wid = wid,

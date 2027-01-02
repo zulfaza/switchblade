@@ -326,6 +326,20 @@ test "hidden Tick wake syncs snippets and Hyperkey, stops polling while untruste
             let syncs = AxInputSimControl.snippet_syncs()
             assert syncs.len() == 2 && syncs[1] == ""
 
+            // Boot race: AX grant arriving while Hyperkey is still Pending (before the first tick sees a
+            // 500 ms tap-wait failure and its 6 s backoff) immediately re-syncs instead of waiting.
+            let boot = ax_live_mac(ViewMode.Root)
+            boot.visible = false
+            boot.overrides.hyperkey = HyperkeyConfig { enabled: true }
+            boot.panel.hyperkey_status = HyperkeyStatus.Pending
+            boot.panel.hyperkey_poll_ns = 999
+            let syncs_before = AxInputSimControl.hk_syncs()
+            AxInputSimControl.set_trusted(true)
+            AxInputSimControl.set_hk_reply(HyperkeyStatus.Pending)
+            app_dispatch_event(mut boot, mut vs, host, tick, 3_500)
+            assert boot.panel.ax_trusted && AxInputSimControl.hk_syncs() == syncs_before + 1
+            assert boot.panel.hyperkey_poll_ns == 0 && boot.panel.hyperkey_status == HyperkeyStatus.Pending
+
             // MenuItems waiting on Accessibility resumes on a AX change grant wake.
             let menu = ax_live_mac(ViewMode.MenuItems)
             menu.live.menu_items.status = MenuItemsStatus.NeedsPermission
@@ -360,5 +374,125 @@ test "SummonFingerprint hashes quicklink and snippet content changes without TSV
         let sn_changed = SummonFingerprint.capture(st)
         assert sn_changed.snippets_hash != base.snippets_hash
         assert sn_changed.quicklinks_hash == ql_changed.quicklinks_hash
+    }
+}
+
+test "reopening macOS Settings defers and coalesces permission refreshes until after the summon lift" {
+    provide { std.sys.Host, Arena, AxInputSimStore, AppTest } {
+        provide { AxInputSim } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let clip_buf: [u8] = std.slice.new<u8>(256, 0)
+            let st = ax_live_mac(ViewMode.Settings)
+            st.panel.settings.tab = SettingsSection.Appearance
+            st.panel.perm_bits = 2
+            st.visible = false
+            let t0 = std.sys.Clock.now()
+            st.panel.last_hidden_ns = t0
+
+            // Reopen onto Settings within the grace window and show the panel.
+            app_summon(mut st, mut vs, host, t0)
+            assert st.mode is ViewMode.Settings && st.visible && st.panel.pending_show && st.panel.pending_summon_refresh
+            st.panel.pending_show = false
+            app_show_panel(mut st, host)
+            assert app_settings_perm_refresh_pending(st)
+            let due = st.panel.perm_refresh_due_ns
+            assert due >= t0 + SUMMON_PERM_REFRESH_DELAY_NS
+            assert AxInputSimControl.perm_reads() == 0 && AxInputSimControl.spotlight_reads() == 0
+
+            // Focus (even duplicated) and app_post_summon_refresh coalesce into the single queued refresh
+            // without forcing a redraw when nothing changed.
+            st.dirty = false
+            let focus = ui.HostEvent { kind: 13u32, ..host_event_zero() }
+            app_dispatch_event(mut st, mut vs, host, focus, t0 + 1_000_000)
+            app_dispatch_event(mut st, mut vs, host, focus, t0 + 2_000_000)
+            assert !st.dirty
+            st.panel.pending_summon_refresh = false
+            app_post_summon_refresh(mut st, mut vs, host, mut clip_buf, t0 + 3_000_000)
+            assert st.panel.perm_refresh_due_ns == due
+            assert AxInputSimControl.perm_reads() == 0 && AxInputSimControl.spotlight_reads() == 0
+
+            // Async widget/contact completions during the lift also coalesce into the queued refresh.
+            app_contacts_on_ready(mut st, host)
+            let sched = ui.HostEvent { kind: 9u32, a: MENU_SCHEDULE_READY, ..host_event_zero() }
+            let media = ui.HostEvent { kind: 9u32, a: MENU_MEDIA_READY, ..host_event_zero() }
+            app_dispatch_event(mut st, mut vs, host, sched, t0 + 10_000_000)
+            app_dispatch_event(mut st, mut vs, host, media, t0 + 12_000_000)
+            assert AxInputSimControl.perm_reads() == 0 && AxInputSimControl.spotlight_reads() == 0
+
+            // Cached Accessibility trust still updates immediately on Focus without polling TCC.
+            AxInputSimControl.set_trusted(true)
+            st.dirty = false
+            app_dispatch_event(mut st, mut vs, host, focus, t0 + 15_000_000)
+            assert st.panel.ax_trusted && st.dirty && AxInputSimControl.perm_reads() == 0
+
+            // Wait deadline wakes right at due_ns, and ticks before due_ns stay quiet.
+            let mid = due - 40_000_000
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, mid) == 40
+            app_settings_perm_refresh_tick(mut st, host, due - 1)
+            assert app_settings_perm_refresh_pending(st) && AxInputSimControl.perm_reads() == 0
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, due) == 1
+
+            // At due_ns, a permission granted in System Settings applies in a single refresh and marks dirty.
+            AxInputSimControl.set_perm_bits(1 | (1 << 2) | (1 << 4))
+            st.dirty = false
+            app_settings_perm_refresh_tick(mut st, host, due)
+            assert !app_settings_perm_refresh_pending(st) && st.panel.perm_refresh_due_ns == 0
+            assert AxInputSimControl.perm_reads() == 1 && AxInputSimControl.spotlight_reads() == 1
+            assert st.panel.perm_bits == (1 | (1 << 2) | (1 << 4)) && st.dirty
+
+            // Later ticks do not re-poll; an unchanged deferred refresh leaves dirty false.
+            st.dirty = false
+            app_settings_perm_refresh_tick(mut st, host, due + 50_000_000)
+            assert AxInputSimControl.perm_reads() == 1 && !st.dirty
+            app_defer_settings_permissions(mut st, due + 100_000_000)
+            app_settings_perm_refresh_tick(mut st, host, due + 100_000_000 + SUMMON_PERM_REFRESH_DELAY_NS)
+            assert AxInputSimControl.perm_reads() == 2 && !st.dirty
+
+            // Once settled, regaining Focus on an already-open Settings panel refreshes immediately.
+            AxInputSimControl.set_perm_bits(1 | (2 << 2) | (1 << 4))
+            app_dispatch_event(mut st, mut vs, host, focus, due + 300_000_000)
+            assert AxInputSimControl.perm_reads() == 3 && st.panel.perm_bits == (1 | (2 << 2) | (1 << 4)) && st.dirty
+        }
+    }
+}
+
+test "deferred Settings permission refresh cancels on hide or mode change and deduplicates Windows summon" {
+    provide { std.sys.Host, Arena, AxInputSimStore, AppTest } {
+        provide { AxInputSim } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let clip_buf: [u8] = std.slice.new<u8>(256, 0)
+            let st = ax_live_mac(ViewMode.Settings)
+            st.panel.settings.tab = SettingsSection.Appearance
+            app_defer_settings_permissions(mut st, 1_000_000)
+            assert app_settings_perm_refresh_pending(st)
+
+            // Hiding bumps session_seq and cancels both the wakeup cap and the queued refresh.
+            app_hide(mut st, host)
+            assert !app_settings_perm_refresh_pending(st)
+            assert app_wait_ms_for(st, WaitActivity {}, 1000, 2_000_000) == 60000
+            app_settings_perm_refresh_tick(mut st, host, 1_000_000 + SUMMON_PERM_REFRESH_DELAY_NS)
+            assert st.panel.perm_refresh_due_ns == 0 && AxInputSimControl.perm_reads() == 0
+
+            // Leaving Settings before the deadline clears the queued refresh without polling.
+            st.visible = true
+            app_defer_settings_permissions(mut st, 5_000_000)
+            st.mode = ViewMode.Root
+            assert !app_settings_perm_refresh_pending(st)
+            app_settings_perm_refresh_tick(mut st, host, 5_000_000 + SUMMON_PERM_REFRESH_DELAY_NS)
+            assert st.panel.perm_refresh_due_ns == 0 && AxInputSimControl.perm_reads() == 0
+
+            // Windows still skips the duplicate Focus refresh while pending_summon_refresh is armed.
+            let win = ax_live_mac(ViewMode.Settings)
+            win.platform = Platform.Windows
+            win.panel.pending_summon_refresh = true
+            let focus = ui.HostEvent { kind: 13u32, ..host_event_zero() }
+            app_dispatch_event(mut win, mut vs, host, focus, 10_000_000)
+            assert AxInputSimControl.perm_reads() == 0 && !app_settings_perm_refresh_pending(win)
+            win.panel.pending_summon_refresh = false
+            app_post_summon_refresh(mut win, mut vs, host, mut clip_buf, 11_000_000)
+            assert AxInputSimControl.perm_reads() == 1
+        }
     }
 }

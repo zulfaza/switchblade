@@ -520,5 +520,30 @@ int main(void) {
     g_hk_hyper_on = false;
     g_hk_hyper_key = 0u;
 
+    // 15. Left Ctrl (4), Left Alt (7), Left Shift (8), and synced aliases (5, 6) decode cleanly in bits 4-7
+    // without bleeding into quick-press bits 2-3.
+    const struct { uint32_t key; WORD vk; } extra_keys[] = {
+        { 4u, VK_LCONTROL }, { 5u, VK_RCONTROL }, { 6u, VK_LCONTROL }, { 7u, VK_LMENU }, { 8u, VK_LSHIFT },
+    };
+    for (size_t i = 0; i < sizeof(extra_keys) / sizeof(extra_keys[0]); i++) {
+        uint64_t cfg = (uint64_t)(extra_keys[i].key << SB_HK_KEY_OFFSET) | SWITCHBLADE_HYPERKEY_QUICK_ESCAPE;
+        assert(switchblade_mac_hyperkey_set(1u, cfg, NULL, 0u, NULL, 0u, NULL, 0u) == 0u);
+        assert(g_hk_hyper_key == extra_keys[i].key && g_hk_hyper_quick == SB_HK_QUICK_ESCAPE);
+        assert(hk_hyper_vk(g_hk_hyper_key) == extra_keys[i].vk && !g_hk_hyper_on);
+    }
+    // Left Ctrl (key 4) chord injects synthetic VK_LCONTROL/VK_LMENU/VK_LWIN and releases them on key-up.
+    g_hk_hyper_on = true;
+    g_hk_hyper_key = 4u;
+    g_hk_hyper_shift = 0u;
+    reset_sent();
+    assert(press(VK_LCONTROL, WM_KEYDOWN, 0) && held == 0 && sent_n == 0);
+    assert(!press('T', WM_KEYDOWN, 0) && held == 3);
+    assert(count_sent(VK_LCONTROL, false) == 1 && count_sent(VK_LMENU, false) == 1 && count_sent(VK_LWIN, false) == 1);
+    assert(press(VK_LCONTROL, WM_KEYUP, 0) && held == 0);
+    assert(count_sent(VK_LCONTROL, true) == 1 && count_sent(VK_LMENU, true) == 1 && count_sent(VK_LWIN, true) == 1);
+    assert_all_tagged();
+    g_hk_hyper_on = false;
+    g_hk_hyper_key = 0u;
+
     puts("PASS: Hyperkey deferred tap, chords, extended keys, mask key, Alt+Tab, Copilot key, double-tap, recorder, desktop-switch reset, and shutdown");
 }

@@ -7,6 +7,14 @@ priv const WHATS_NEW_TOP: f32 = LIST_TOP + 6.0
 priv const WHATS_NEW_BOT: f32 = LIST_BOTTOM
 priv const WHATS_NEW_PAD_BOT: f32 = 12.0
 priv const WHATS_NEW_STEP: f32 = 38.0
+priv const WHATS_NEW_REL_TOP: f32 = 2.0
+priv const WHATS_NEW_REL_GAP: f32 = 26.0
+priv const WHATS_NEW_REL_H: f32 = 26.0
+priv const WHATS_NEW_REL_RULE_GAP: f32 = 8.0
+priv const WHATS_NEW_REL_BODY_GAP: f32 = 12.0
+priv const WHATS_NEW_BADGE_H: f32 = 18.0
+priv const WHATS_NEW_BADGE_GAP: f32 = 9.0
+priv const WHATS_NEW_BADGE_PAD_X: f32 = 14.0
 
 /// Transient overlay state for the open What's New reader.
 pub struct WhatsNewOverlay {
@@ -60,9 +68,88 @@ priv fn app_whats_new_dismiss(mut st: LauncherState, host: HostHandle) needs { A
     st.dirty = true
 }
 
+/// Emit a styled release header row: prominent semibold version on the left (with a subtle `Latest`
+/// pill on the newest embedded release), muted tabular date right-aligned to the content spine, and
+/// a hairline rule underneath anchoring the two across the column.
+priv fn whats_new_put_release_header(mut cx: DocCx, version: str, date: str, is_latest: bool, header_w: f32) needs { TextMeasure } {
+    let ver_text = "v$version"
+    let date_text = if date.len() > 0 { whats_new_format_date(date) } else { "" }
+    let date_w = if date_text.len() > 0 {
+        view_text_w(date_text, TYPE_UI, WEIGHT_TABULAR.to_u64()).ceil() + 2.0
+    } else {
+        0.0
+    }
+    let ver_max = std.num.max(header_w - date_w - 16.0, 40.0)
+    let ver_drawn = view_fit_text(ver_text, ver_max, TYPE_SEARCH, 2)
+    let ver_w = std.num.min(view_text_w(ver_drawn, TYPE_SEARCH, 2).ceil(), ver_max)
+    cx.out.push(.Text {
+        rect: ui.Rect.new(cx.x, cx.y, ver_w + 2.0, WHATS_NEW_REL_H),
+        text: ver_drawn,
+        style: DocStyle { size: TYPE_SEARCH, weight: 2, ink: Ink.Title },
+        align: 0,
+        url: "",
+    })
+    if is_latest {
+        let badge = "Latest"
+        let badge_w = view_text_w(badge, TYPE_MICRO, 1).ceil() + WHATS_NEW_BADGE_PAD_X
+        let badge_x = cx.x + ver_w + WHATS_NEW_BADGE_GAP
+        if badge_x + badge_w + 12.0 <= cx.x + header_w - date_w {
+            let badge_y = snap_half_pt(cx.y + (WHATS_NEW_REL_H - WHATS_NEW_BADGE_H) * 0.5 + 0.5)
+            let br = ui.Rect.new(badge_x, badge_y, badge_w, WHATS_NEW_BADGE_H)
+            cx.out.push(.Fill { rect: br, radius: WHATS_NEW_BADGE_H * 0.5, tone: GlassTone.ChipActive })
+            cx.out.push(.Text {
+                rect: ui.Rect.new(br.x + 4.0, br.y + 1.0, br.w - 8.0, WHATS_NEW_BADGE_H - 2.0),
+                text: badge,
+                style: DocStyle { size: TYPE_MICRO, weight: 1, ink: Ink.Quiet },
+                align: 1,
+                url: "",
+            })
+        }
+    }
+    if date_text.len() > 0 {
+        // Offset +2 pt so the smaller 12 pt date sits optically on the 18.5 pt version baseline.
+        cx.out.push(.Text {
+            rect: ui.Rect.new(cx.x + header_w - date_w, cx.y + 2.0, date_w, WHATS_NEW_REL_H),
+            text: date_text,
+            style: DocStyle { size: TYPE_UI, weight: WEIGHT_TABULAR, ink: Ink.Faint },
+            align: 2,
+            url: "",
+        })
+    }
+    cx.y += WHATS_NEW_REL_H + WHATS_NEW_REL_RULE_GAP
+    cx.out.push(.Fill {
+        rect: ui.Rect.new(cx.x, snap_half_pt(cx.y), header_w, RULE_W),
+        radius: 0.0,
+        tone: GlassTone.Hairline,
+    })
+    cx.y += RULE_W + WHATS_NEW_REL_BODY_GAP
+}
+
+/// Typeset the What's New reader into a `PluginDoc`. Shows a dedicated styled header per release
+/// when multiple releases are shown, or when an upgrade's sole remaining release differs from
+/// `current` (since the top bar names `current`).
+priv fn whats_new_build_doc(releases: Vec<WhatsNewRelease>, had_chosen: bool, from_ver: str, current: str, latest_ver: str, platform: Platform, title: str, pane_w: f32) -> PluginDoc needs { TextMeasure } {
+    let cx = DocCx { w: pane_w - 8.0, open: ["https"] }
+    if releases.len() == 0 {
+        doc_put_markdown(mut cx, whats_new_empty_message(had_chosen, current, platform), title)
+        return PluginDoc { body: cx.out, body_h: cx.y }
+    }
+    let show_headers = whats_new_show_headers(releases, from_ver, current)
+    for i: u64 in 0..releases.len() {
+        let r = releases[i]
+        if show_headers {
+            cx.y += if i == 0 { WHATS_NEW_REL_TOP } else { WHATS_NEW_REL_GAP }
+            let is_latest = i == 0 && latest_ver.len() > 0 && r.version == latest_ver
+            whats_new_put_release_header(mut cx, r.version, r.date, is_latest, pane_w)
+        }
+        doc_put_markdown(mut cx, r.body, title)
+    }
+    PluginDoc { body: cx.out, body_h: cx.y }
+}
+
 /// Open the What's New overlay for the pending upgrade (if any) or recent releases, clearing and
 /// recording any pending upgrade notice so it only surfaces once per version.
-priv fn app_whats_new_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_whats_new_open(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     let from_ver = st.rt.whats_new_from.clone()
     let cur = st.rt.updater.version.clone()
     if from_ver.len() > 0 {
@@ -72,12 +159,16 @@ priv fn app_whats_new_open(mut st: LauncherState, mut vs: LauncherViewState, hos
             app_rebuild_root_keeping_selection(mut st, host)
         }
     }
-    if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+    app_template_form_reset(mut st)
+    app_script_output_reset(mut st)
     ActionsMenuState.close(mut st.overlay.actions)
     let entries = embedded_changelog_entries()
     let chosen = whats_new_select_entries(entries, from_ver, cur)
+    let releases = whats_new_filter_releases(chosen, st.platform)
     let title = if from_ver.len() > 0 {
         "What's New in $cur"
+    } else if releases.len() == 1 {
+        "What's New in ${releases[0].version}"
     } else if chosen.len() == 1 {
         "What's New in ${chosen[0].version}"
     } else {
@@ -85,23 +176,23 @@ priv fn app_whats_new_open(mut st: LauncherState, mut vs: LauncherViewState, hos
     }
     let subtitle = if from_ver.len() > 0 {
         "Updated from $from_ver"
+    } else if releases.len() == 1 && releases[0].date.len() > 0 {
+        whats_new_format_date(releases[0].date)
     } else if chosen.len() == 1 && chosen[0].date.len() > 0 {
-        chosen[0].date.clone()
+        whats_new_format_date(chosen[0].date)
     } else if cur.len() > 0 {
         "v$cur"
     } else {
         ""
     }
-    let md = whats_new_build_markdown(entries, from_ver, cur, st.platform)
-    let vp = whats_new_pane_rect()
-    let cx = DocCx { w: vp.w - 8.0, open: ["https"] }
-    doc_put_markdown(mut cx, md, title)
+    let latest_ver = if entries.len() > 0 { entries[0].version.clone() } else { "" }
+    let doc = whats_new_build_doc(releases, chosen.len() > 0, from_ver, cur, latest_ver, st.platform, title, whats_new_pane_rect().w)
     st.overlay.whats_new = WhatsNewOverlay {
         open: true,
         title,
         subtitle,
         url: whats_new_release_url(cur),
-        doc: PluginDoc { body: cx.out, body_h: cx.y },
+        doc,
         scroll_y: 0.0,
     }
     st.dirty = true

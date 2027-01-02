@@ -85,6 +85,7 @@ settings to follow you, but read the diff before you commit, and know which rows
 | `QE`, `QS` | Return action on a snippet, snippets in the launcher | Yes |
 | `QI` | Apps where snippets never expand (macOS) | Yes between Macs |
 | `CT` | `⌘Tab` window switcher | Yes |
+| `CG` | Same-app `` ⌘` `` switcher (`0` when off; omitted when on) | Yes |
 | `HK` | Hyperkey: on, which key, Shift, what a quick tap sends | Yes (macOS and Windows) |
 | `HV` | Toggle app visibility when pressing its global hotkey again | Yes between Macs (macOS only) |
 | `WG`, `WA`, `WC` | Window gaps, Almost Maximize size (`60`, `70`, `80`; default `90` omitted), half-window cycling (`displays` or `none`; default `sizes` omitted) | Yes |

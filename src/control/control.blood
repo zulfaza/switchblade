@@ -102,7 +102,7 @@ pub enum ControlOp {
     Mode, Toast, ActiveTab, Search, Run, OpenUrl, Commands,
     QuicklinksList, QuicklinksAdd, QuicklinksRemove, QuicklinksSaveTab,
     NotesList, NotesSearch, NotesRead, NotesCreate, NotesAppend, NotesWrite, NotesRename, NotesTrash,
-    SnippetsList, SnippetsAdd, SnippetsSet, SnippetsRemove, Import, OpenCodeUrl, OpenCodePassword, AiModel,
+    SnippetsList, SnippetsAdd, SnippetsSet, SnippetsRemove, ClipboardIngest, Import, OpenCodeUrl, OpenCodePassword, AiModel,
     ConfigList, ConfigGet, ConfigSet, ConfigReset, ExtReload, ExtRemoved, ExtPrefs, Unknown,
     Feature(CtlFeature),
 }
@@ -124,6 +124,7 @@ priv fn control_parse_op(op: str) -> ControlOp {
         "notes.list" => ControlOp.NotesList, "notes.search" => ControlOp.NotesSearch, "notes.read" => ControlOp.NotesRead,
         "notes.create" => ControlOp.NotesCreate, "notes.append" => ControlOp.NotesAppend, "notes.write" => ControlOp.NotesWrite,
         "notes.rename" => ControlOp.NotesRename, "notes.trash" => ControlOp.NotesTrash,
+        "clipboard.ingest" => ControlOp.ClipboardIngest,
         "import" => ControlOp.Import,
         "config.list" => ControlOp.ConfigList, "config.get" => ControlOp.ConfigGet,
         "config.set" => ControlOp.ConfigSet, "config.reset" => ControlOp.ConfigReset,
@@ -196,11 +197,8 @@ priv fn ctl_active_tab_wire(tab: Option<ActiveBrowserTab>) -> CtlActiveTabWire {
 }
 
 priv fn ctl_find_quicklink(links: Vec<Quicklink>, kw: str) -> Option<Quicklink> {
-    let low = std.text.lower(std.text.trim(kw))
-    for l in links {
-        if l.keyword_lower == low { return .Some(l.clone()) }
-    }
-    .None
+    let idx = quicklink_find_folded_idx(links, std.text.trim(kw)) ?? return .None
+    .Some(links[idx].clone())
 }
 
 priv fn ctl_ok_saved_quicklink(links: Vec<Quicklink>, kw: str) -> str {
@@ -252,21 +250,22 @@ priv fn ctl_mutate_quicklinks(
                 )
                 .None => (json_str(req, "name"), json_str(req, "symbol"), json_str(req, "app"), json_str(req, "label"))
             }
+            let orig_kw = match prev { .Some(old) => old.keyword.clone(), .None => orig.clone() }
             let nm = if std.text.trim(nm_in).len() > 0 { nm_in } else { kw.clone() }
-            let (nx, err) = quicklinks_upsert(links, orig, QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: json_str(req, "url"), symbol: sym_in, app: app_in, label: lbl_in })
+            let (nx, err) = quicklinks_upsert(links, orig_kw, QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: json_str(req, "url"), symbol: sym_in, app: app_in, label: lbl_in })
             if err.len() > 0 { return CtlQuicklinkMutation { reply: ctl_err_json(err) } }
-            if prev is .Some { renamed = quicklink_rename_pair(orig, kw) }
+            if prev is .Some { renamed = quicklink_rename_pair(orig_kw, kw) }
             let rep = ctl_ok_saved_quicklink(nx, kw)
             (nx, kw, "", rep)
         }
         ControlOp.QuicklinksRemove => {
             let kw = json_trimmed(req, "keyword")
             if kw.len() == 0 { return CtlQuicklinkMutation { reply: ctl_err_json("keyword is required") } }
-            if ctl_find_quicklink(links, kw) is .None {
+            let .Some(found) = ctl_find_quicklink(links, kw) else {
                 return CtlQuicklinkMutation { reply: ctl_err_json("quicklink not found: $kw") }
             }
             if !json_bool(req, "confirm", false) { return CtlQuicklinkMutation { reply: ctl_err_json(ctl_confirm_text("remove of quicklink $kw")) } }
-            (quicklinks_delete(links, kw), "", "", ctl_ok_json("{\"removed\":${jstr(kw)}}"))
+            (quicklinks_delete(links, found.keyword), "", "", ctl_ok_json("{\"removed\":${jstr(kw)}}"))
         }
         ControlOp.QuicklinksSaveTab => {
             let tab = host_read_active_browser_tab(host, mode) ?? return CtlQuicklinkMutation { reply: ctl_err_json("no active browser tab found") }
@@ -312,6 +311,7 @@ priv fn ctl_enter_named_mode(
         let m = ViewMode.parse(raw_mode) ?? return .None
         if reveal && !st.visible { app_summon_mode(mut st, mut vs, host, m, now_ns) }
         else { app_enter_mode(mut st, mut vs, host, m) }
+        if dict_tab_for_mode_alias(low) is .Some(tab) { app_dict_select_tab(mut st, tab) }
         .Some(ctl_mode_name(st.mode))
     }
 }
@@ -404,6 +404,7 @@ priv fn ctl_dispatch_live(
         }
         ControlOp.Inspect => {
             let m_opt = json_trimmed(req, "mode")
+            if !st.overrides.opencode_enabled && ViewMode.parse(m_opt) is .Some(ViewMode.Chat) { return ctl_err_json(OC_DISABLED_TOAST) }
             if m_opt.len() > 0 && (ctl_enter_named_mode(mut st, mut vs, host, m_opt, false, now_ns) is .None) {
                 return ctl_err_json("unknown mode: $m_opt")
             }
@@ -555,6 +556,7 @@ priv fn ctl_dispatch_live(
         }
         ControlOp.NotesList | ControlOp.NotesSearch | ControlOp.NotesRead | ControlOp.NotesCreate | ControlOp.NotesAppend
             | ControlOp.NotesWrite | ControlOp.NotesRename | ControlOp.NotesTrash => ctl_notes_live(mut st, host, parsed_op, req, now_ns),
+        ControlOp.ClipboardIngest => ctl_clipboard_ingest_live(mut st, req),
         ControlOp.Import => ctl_import_live(mut st, host, req, now_ns),
         ControlOp.ConfigList | ControlOp.ConfigGet | ControlOp.ConfigSet | ControlOp.ConfigReset => {
             ctl_config_dispatch_live(mut st, host, parsed_op, req, now_ns)
@@ -734,7 +736,7 @@ priv fn ctl_dispatch_offline(home: str, raw_json: str) -> str needs { AppService
         ControlOp.Commands => ctl_ok_json(deep_link_catalog_json(Platform.detect())),
         ControlOp.Inspect | ControlOp.Screenshot | ControlOp.LogsTail | ControlOp.Quit
             | ControlOp.Show | ControlOp.Hide | ControlOp.Pin | ControlOp.Reload | ControlOp.ReloadShaders | ControlOp.DevSet
-            | ControlOp.Mode | ControlOp.Toast | ControlOp.Run | ControlOp.OpenUrl
+            | ControlOp.Mode | ControlOp.Toast | ControlOp.Run | ControlOp.OpenUrl | ControlOp.ClipboardIngest
             | ControlOp.ExtReload | ControlOp.ExtRemoved | ControlOp.ExtPrefs | ControlOp.Feature(_) | ControlOp.Unknown => {
             let app = if std.os.macos() { "Switchblade.app" } else { "Switchblade" }
             ctl_err_json("Switchblade is not running — launch $app or --headless-daemon to run '$op_str'")

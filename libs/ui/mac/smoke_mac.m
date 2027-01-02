@@ -286,6 +286,7 @@ extern bool ui_shell_test_panel_level_behavior(void);
 extern bool ui_shell_test_mouse_moved_routing(void);
 extern bool ui_metal_test_used_metallib(UiMetal *);
 extern uint32_t ui_metal_test_pipeline_count(UiMetal *);
+extern bool ui_metal_test_has_glyph_pipeline(UiMetal *, bool reel_blur);
 extern uint64_t ui_metal_test_frame_builds(UiMetal *);
 extern uint64_t ui_metal_test_label_builds(UiMetal *);
 extern uint64_t ui_metal_test_label_trunc_builds(UiMetal *);
@@ -330,7 +331,7 @@ static bool verify_shader_startup(void) {
     // Replaying the last submission with the source-compiled shader must match
     // the embedded library. Then an actual edit must change the replay.
     ok = ok && ui_metal_reload_shaders_from_source(m, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, sizeof(diag)) &&
-        ui_metal_test_pipeline_count(m) == 9 &&
+        ui_metal_test_pipeline_count(m) == 10 &&
         ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after) &&
         memcmp(before, after, sizeof(before)) == 0;
     NSString *green = [NSString stringWithFormat:@"#define quad_fs old_quad_fs\n%s\n#undef quad_fs\n"
@@ -344,6 +345,413 @@ static bool verify_shader_startup(void) {
         ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after) &&
         after[16][16][1] == 255 && after[16][16][0] == 0;
     ui_metal_set_shader_ready_cb(m, NULL, NULL);
+    ui_metal_destroy(m);
+    return ok;
+}
+
+// Ordinary text, stationary drums, sub-LSB drums and whitespace-only drums stay on the plain
+// glyph pipeline; the 17-tap blur pipeline is compiled only when a moving drum glyph emits.
+static bool verify_glyph_blur_specialization(void) {
+    UiMetal *m = ui_metal_create(NULL, 120, 48, 2.0f, true);
+    if (!m) return false;
+    static const uint8_t text[] = "0123   ";
+    uint8_t still[96][240][4] = {0}, blurred[96][240][4] = {0}, reloaded[96][240][4] = {0};
+
+    TextRun plain = run(8, 8, 100, 32, 0, 4, 20, 0);
+    bool ok = ui_metal_render(m, NULL, 0, &plain, 1, text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+              ui_metal_test_has_glyph_pipeline(m, false) &&
+              !ui_metal_test_has_glyph_pipeline(m, true) &&
+              ui_metal_test_pipeline_count(m) == 2;
+
+    // Stationary drum (fade_y == 0), sub-LSB drum (rounds to 0 at 2x), and whitespace-only drum.
+    TextRun drum = plain;
+    drum.clip = drum.rect;
+    drum.align = 4u;
+    drum.fade_y = 0.0f;
+    ok = ok && ui_metal_render(m, NULL, 0, &drum, 1, text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_read_pixels(m, &still[0][0][0], sizeof(still)) == sizeof(still) &&
+         !ui_metal_test_has_glyph_pipeline(m, true);
+
+    drum.fade_y = 0.0005f;
+    ok = ok && ui_metal_render(m, NULL, 0, &drum, 1, text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+         !ui_metal_test_has_glyph_pipeline(m, true);
+
+    TextRun spaces = drum;
+    spaces.byte_off = 4;
+    spaces.byte_len = 3;
+    spaces.fade_y = 2.0f;
+    ok = ok && ui_metal_render(m, NULL, 0, &spaces, 1, text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+         !ui_metal_test_has_glyph_pipeline(m, true);
+
+    // Moving drum glyph lazily compiles the blur pipeline and visibly differs from still.
+    drum.fade_y = 2.0f;
+    ok = ok && ui_metal_render(m, NULL, 0, &drum, 1, text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_test_has_glyph_pipeline(m, true) &&
+         ui_metal_test_pipeline_count(m) == 3 &&
+         ui_metal_read_pixels(m, &blurred[0][0][0], sizeof(blurred)) == sizeof(blurred) &&
+         memcmp(still, blurred, sizeof(still)) != 0;
+
+    // Live reload from source preserves both pipelines and matches the blurred replay.
+    char diag[512];
+    ok = ok && ui_metal_reload_shaders_from_source(m, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, sizeof(diag)) &&
+         ui_metal_test_has_glyph_pipeline(m, false) &&
+         ui_metal_test_has_glyph_pipeline(m, true) &&
+         ui_metal_read_pixels(m, &reloaded[0][0][0], sizeof(reloaded)) == sizeof(reloaded) &&
+         memcmp(blurred, reloaded, sizeof(blurred)) == 0;
+
+    // Reloading a custom shader without glyph_fs_plain falls back cleanly to glyph_fs.
+    NSString *custom = [NSString stringWithFormat:@"#define glyph_fs_plain hidden_glyph_fs_plain\n%s\n",
+        ui_shaders_msl];
+    ok = ok && ui_metal_reload_shaders_from_source(m, custom.UTF8String, strlen(custom.UTF8String), diag, sizeof(diag)) &&
+         ui_metal_test_has_glyph_pipeline(m, false) &&
+         ui_metal_test_has_glyph_pipeline(m, true);
+
+    ui_metal_destroy(m);
+    return ok;
+}
+
+// Flat inset scroll-edge frost bands (h <= 28, radius == 0) share a hard AABB clip edge with
+// scrolled content. The boundary physical pixel row must keep full 1.0 coverage across integer
+// and fractional scales without leaking sharp ink, while preserving the soft fade and rounded
+// frost overlays.
+static bool verify_inset_frost_seam(void) {
+    static const float scales[] = { 1.0f, 1.25f, 1.33f, 1.5f, 1.75f, 2.0f, 3.0f };
+    static const float tops[] = { 24.0f, 25.0f };
+    static const uint8_t label[] = "MMMM";
+    const uint32_t W = 120, H = 120;
+    for (size_t si = 0; si < sizeof(scales) / sizeof(scales[0]); si++) {
+        float sc = scales[si];
+        uint32_t pw = (uint32_t)llround((double)W * (double)sc);
+        uint32_t ph = (uint32_t)llround((double)H * (double)sc);
+        size_t bytes = (size_t)pw * ph * 4u;
+        uint8_t *px = calloc(bytes, 1u);
+        UiMetal *m = ui_metal_create(NULL, W, H, sc, true);
+        if (!px || !m) { free(px); if (m) ui_metal_destroy(m); return false; }
+
+        for (size_t ti = 0; ti < sizeof(tops) / sizeof(tops[0]); ti++) {
+            float top_y = tops[ti];
+            float bot_y = 90.0f + (float)ti;
+            QuadInst bg = quad(0, 0, (float)W, (float)H, 0.01f, 0.01f, 0.01f);
+            bg.radii = (blood_f16x4){ 0, 0, 0, 0 };
+
+            // Upward inset band (22 pt) over a bright quad and text clipped flush to top_y.
+            QuadInst bar_up = quad(24, top_y - 10, 32, 40, 1.0f, 1.0f, 1.0f);
+            bar_up.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            bar_up.clip = (blood_f32x4){ 24, top_y, 32, 40 };
+            QuadInst frost_up = quad(2, top_y, 116, 22, 0, 0, 0);
+            frost_up.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            frost_up.fill = (blood_f16x4){ 0, 0, 0, 0 };
+            frost_up.flags = 4u | 16u | 512u;
+            frost_up.border = (blood_f16x4){ 0, 0, 0, 1 };
+
+            // Downward inset band (20 pt) over a bright quad clipped flush to bot_y.
+            QuadInst bar_dn = quad(24, bot_y - 30, 72, 40, 1.0f, 1.0f, 1.0f);
+            bar_dn.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            bar_dn.clip = (blood_f32x4){ 24, bot_y - 30, 72, 30 };
+            QuadInst frost_dn = quad(2, bot_y - 20, 116, 20, 0, 0, 0);
+            frost_dn.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            frost_dn.fill = (blood_f16x4){ 0, 0, 0, 0 };
+            frost_dn.flags = 4u | 16u | 256u;
+            frost_dn.border = (blood_f16x4){ 0, 0, 0, 1 };
+
+            QuadInst qs[5] = { bg, bar_up, bar_dn, frost_up, frost_dn };
+            TextRun tr = run(60, top_y - 8, 44, 24, 0, 4, 18, 0);
+            tr.clip = (blood_f32x4){ 60, top_y, 44, 30 };
+            tr.rgba[0] = 255; tr.rgba[1] = 255; tr.rgba[2] = 255; tr.rgba[3] = 255;
+
+            if (ui_metal_render(m, qs, 5, &tr, 1, label, 4, NULL, 0, NULL, 0, false, 0) == 0 ||
+                ui_metal_read_pixels(m, px, bytes) != bytes) {
+                free(px); ui_metal_destroy(m); return false;
+            }
+            int bg_g = px[((size_t)(10.0f * sc) * pw + (size_t)(10.0f * sc)) * 4u + 1u];
+            uint32_t x0 = (uint32_t)ceilf(28.0f * sc), x1 = (uint32_t)floorf(94.0f * sc);
+            // Check every row across the top seam (1 pt above to 1.5 pt inside, where veil == 1)
+            // and across the bottom seam (1.5 pt inside to 1 pt below, where veil == 1).
+            for (uint32_t py = 0; py < ph; py++) {
+                float y_pt = ((float)py + 0.5f) * ((float)H / (float)ph);
+                bool in_top_seam = (y_pt >= top_y - 1.5f && y_pt <= top_y + 1.8f);
+                bool in_bot_seam = (y_pt >= bot_y - 1.8f && y_pt <= bot_y + 1.5f);
+                if (!in_top_seam && !in_bot_seam) continue;
+                for (uint32_t x = x0; x < x1; x++) {
+                    int g = px[((size_t)py * pw + x) * 4u + 1u];
+                    if (abs(g - bg_g) > 1) {
+                        fprintf(stderr, "frost_seam: bleed sc=%.2f top=%.1f py=%u x=%u g=%d bg=%d\n",
+                                sc, top_y, py, x, g, bg_g);
+                        free(px); ui_metal_destroy(m); return false;
+                    }
+                }
+            }
+            // Soft fade stays intact: mid-band is between bg and the bright unblurred end.
+            uint32_t xm = (uint32_t)floorf(40.0f * sc);
+            int up_mid = px[((size_t)floorf((top_y + 11.0f) * sc) * pw + xm) * 4u + 1u];
+            int up_end = px[((size_t)floorf((top_y + 21.0f) * sc) * pw + xm) * 4u + 1u];
+            int dn_mid = px[((size_t)floorf((bot_y - 10.0f) * sc) * pw + xm) * 4u + 1u];
+            int dn_end = px[((size_t)floorf((bot_y - 19.0f) * sc) * pw + xm) * 4u + 1u];
+            if (!(up_mid > bg_g + 10 && up_mid < up_end && up_end > 200 &&
+                  dn_mid > bg_g + 10 && dn_mid < dn_end && dn_end > 200)) {
+                fprintf(stderr, "frost_seam: fade sc=%.2f bg=%d up=%d/%d dn=%d/%d\n",
+                        sc, bg_g, up_mid, up_end, dn_mid, dn_end);
+                free(px); ui_metal_destroy(m); return false;
+            }
+        }
+
+        // Rounded frost overlay keeps its rounded corner un-frosted, and a rounded inset band
+        // retains its original antialiased edge coverage.
+        if (sc == 2.0f) {
+            QuadInst bg = quad(0, 0, (float)W, (float)H, 0.01f, 0.01f, 0.01f);
+            bg.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            QuadInst dot = quad(20, 60, 4, 4, 1.0f, 1.0f, 1.0f);
+            dot.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            QuadInst rpanel = quad(20, 60, 80, 40, 0, 0, 0);
+            rpanel.radii = (blood_f16x4){ 16, 16, 16, 16 };
+            rpanel.fill = (blood_f16x4){ 0, 0, 0, 0 };
+            rpanel.flags = 1u | 4u | 16u;
+            rpanel.border = (blood_f16x4){ 0, 0, 0, 1 };
+            QuadInst bar = quad(24, 14, 32, 40, 1.0f, 1.0f, 1.0f);
+            bar.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            bar.clip = (blood_f32x4){ 24, 24, 32, 40 };
+            QuadInst rband = quad(2, 24, 116, 22, 0, 0, 0);
+            rband.radii = (blood_f16x4){ 10, 10, 10, 10 };
+            rband.fill = (blood_f16x4){ 0, 0, 0, 0 };
+            rband.flags = 4u | 16u | 512u;
+            rband.border = (blood_f16x4){ 0, 0, 0, 1 };
+            QuadInst rqs[5] = { bg, dot, bar, rpanel, rband };
+            if (ui_metal_render(m, rqs, 5, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) == 0 ||
+                ui_metal_read_pixels(m, px, bytes) != bytes) {
+                free(px); ui_metal_destroy(m); return false;
+            }
+            int bg_g = px[(20u * pw + 20u) * 4u + 1u];
+            int corner_g = px[(122u * pw + 42u) * 4u + 1u];
+            int rband_edge_g = px[(48u * pw + 80u) * 4u + 1u];
+            if (!(corner_g > 200 && rband_edge_g > bg_g + 40)) {
+                fprintf(stderr, "frost_seam: rounded bg=%d corner=%d edge=%d\n", bg_g, corner_g, rband_edge_g);
+                free(px); ui_metal_destroy(m); return false;
+            }
+        }
+        free(px);
+        ui_metal_destroy(m);
+    }
+    return true;
+}
+
+static QuadInst make_scroll_frost(float x, float y, float w, float h, bool up) {
+    QuadInst q = quad(x, y, w, h, 0, 0, 0);
+    q.radii = (blood_f16x4){ 0, 0, 0, 0 };
+    q.fill = (blood_f16x4){ 0, 0, 0, 0 };
+    q.flags = 4u | 16u | (up ? 512u : 256u);
+    q.border = (blood_f16x4){ 0, 0, 0, 1 };
+    return q;
+}
+
+static int max_px_diff(const uint8_t *a, const uint8_t *b, uint32_t pw,
+                       uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1,
+                       uint32_t *wx, uint32_t *wy, int *wc) {
+    int best = 0;
+    for (uint32_t y = y0; y < y1; y++) {
+        for (uint32_t x = x0; x < x1; x++) {
+            size_t off = ((size_t)y * pw + x) * 4u;
+            for (int c = 0; c < 4; c++) {
+                int d = abs((int)a[off + (size_t)c] - (int)b[off + (size_t)c]);
+                if (d > best) { best = d; *wx = x; *wy = y; *wc = c; }
+            }
+        }
+    }
+    return best;
+}
+
+// Raising QUAD_GLASS Edge Glow (border.z) and Edge Width (border.y) must not smear the
+// bright left-gutter glow across scroll-edge frost bands (top/bottom chrome or inset),
+// and must not cut a dark notch into the panel's real edge glow at the sides or top/bottom.
+static bool verify_frost_edge_glow(void) {
+    const uint32_t W = 320, H = 260;
+    const float sc = 2.0f;
+    const uint32_t pw = W * 2u, ph = H * 2u;
+    const size_t bytes = (size_t)pw * ph * 4u;
+    uint8_t *ref = calloc(bytes, 1u);
+    uint8_t *got = calloc(bytes, 1u);
+    UiMetal *m = ui_metal_create(NULL, W, H, sc, true);
+    if (!ref || !got || !m) {
+        free(ref); free(got);
+        if (m) ui_metal_destroy(m);
+        return false;
+    }
+
+    typedef struct {
+        const char *name;
+        float glow, spread, wash, corner;
+        bool backed, light, subpane, opaque_cover;
+        int center_tol, veil_tol, edge_tol;
+        double mean_tol;
+    } Case;
+    static const Case cases[] = {
+        { "mist_translucent", 0.074f,  8.5f, 0.0f,   0.0f,  false, false, false, false, 2, 1, 2, 0.6 },
+        { "mist_backed",      0.074f,  8.5f, 0.0f,   0.0f,  true,  false, false, false, 2, 1, 2, 0.6 },
+        { "wide_translucent", 0.20f,  28.0f, 0.0f,   0.0f,  false, false, false, false, 3, 1, 2, 0.6 },
+        { "wide_backed_wash", 0.20f,  28.0f, 0.012f, 0.27f, true,  false, false, false, 2, 1, 2, 0.6 },
+        { "light_wide",       0.12f,  28.0f, 0.005f, 0.15f, true,  true,  false, false, 1, 1, 2, 0.75 },
+        { "subpane_fallback", 0.12f,  20.0f, 0.0f,   0.0f,  true,  false, true,  false, 3, 3, 3, 2.5 },
+        { "opaque_cover",     0.20f,  28.0f, 0.0f,   0.0f,  true,  false, false, true,  1, 1, 1, 0.5 },
+        { "zero_glow",        0.0f,    8.5f, 0.0f,   0.0f,  true,  false, false, false, 2, 2, 2, 0.8 },
+    };
+
+    bool ok = true;
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const Case *tc = &cases[ci];
+        QuadInst qs[8];
+        uint32_t nb = 0;
+        if (tc->backed) {
+            float bv = tc->light ? 0.72f : 0.013f;
+            QuadInst back = quad(0, 0, (float)W, (float)H, bv, bv, tc->light ? 0.75f : bv);
+            back.flags = 2u;
+            back.radii = (blood_f16x4){ 22, 22, 22, 22 };
+            qs[nb++] = back;
+        }
+        QuadInst panel = quad(0, 0, (float)W, (float)H, 0, 0, 0);
+        panel.kind = 2u;
+        panel.flags = 1u | 2u;
+        panel.radii = (blood_f16x4){ 22, 22, 22, 22 };
+        panel.fill = tc->light
+            ? (blood_f16x4){ 0.45f, 0.45f, 0.47f, 0.55f }
+            : (blood_f16x4){ 0.0016f, 0.0016f, 0.0016f, 0.36f };
+        panel.border = (blood_f16x4){ 1.0f, (_Float16)tc->spread, (_Float16)tc->glow, 0.0f };
+        panel.second_ink = tc->corner > 0.0f
+            ? (blood_f16x4){ 0.06f, 0.05f, 0.04f, 0.06f }
+            : (blood_f16x4){ 0.06f, 0.06f, 0.06f, 0.06f };
+        panel.shadow = (blood_f16x4){ (_Float16)(tc->corner > 0.0f ? 0.6f : 0.0f),
+                                      (_Float16)tc->corner, (_Float16)tc->wash, 0.0f };
+        qs[nb++] = panel;
+        if (tc->subpane) {
+            QuadInst tint = quad(0, 0, (float)W, (float)H, 0, 0, 0);
+            tint.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            tint.fill = (blood_f16x4){ 0.002f, 0.004f, 0.006f, 0.06f };
+            qs[nb++] = tint;
+        }
+        if (tc->opaque_cover) {
+            QuadInst cov = quad(0, 0, (float)W, (float)H, 0.04f, 0.04f, 0.05f);
+            cov.radii = (blood_f16x4){ 0, 0, 0, 0 };
+            qs[nb++] = cov;
+        }
+
+        if (ui_metal_render(m, qs, nb, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) == 0 ||
+            ui_metal_read_pixels(m, ref, bytes) != bytes) {
+            ok = false; break;
+        }
+        // Sanity check: when glow is active and uncovered, the 7 pt gutter is visibly brighter than center.
+        if (tc->glow > 0.0f && !tc->opaque_cover) {
+            int g_edge = ref[((size_t)(135u * 2u) * pw + 14u) * 4u + 2u];
+            int g_mid  = ref[((size_t)(135u * 2u) * pw + W) * 4u + 2u];
+            if (g_edge <= g_mid + (tc->light ? 1 : 4)) {
+                fprintf(stderr, "frost_edge_glow[%s]: expected edge > mid (%d vs %d)\n", tc->name, g_edge, g_mid);
+                ok = false; break;
+            }
+        }
+
+        uint32_t nf = nb;
+        qs[nf++] = make_scroll_frost(2, 2, (float)W - 4, 68, true);           // top chrome
+        qs[nf++] = make_scroll_frost(2, 100, (float)W - 4, 22, true);         // top inset
+        qs[nf++] = make_scroll_frost(2, 150, (float)W - 4, 20, false);        // bottom inset
+        qs[nf++] = make_scroll_frost(2, (float)H - 58, (float)W - 4, 38, false); // bottom chrome
+        if (ui_metal_render(m, qs, nf, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) == 0 ||
+            ui_metal_read_pixels(m, got, bytes) != bytes) {
+            ok = false; break;
+        }
+
+        uint32_t wx = 0, wy = 0;
+        int wc = 0;
+        uint32_t cx0 = (W / 2u - 20u) * 2u, cx1 = (W / 2u + 20u) * 2u;
+        // Center column across the entire height (covers all four bands, outer seams, and top/bottom glow).
+        // Per-pixel tolerance allows scroll_filter smoothing of quad_fs's ign_dither where 0 < veil < 1;
+        // the 80-pixel row-mean check catches even a 1-LSB uniform horizontal band.
+        int cd = max_px_diff(got, ref, pw, cx0, cx1, 4u, ph - 4u, &wx, &wy, &wc);
+        if (cd > tc->center_tol) {
+            size_t off = ((size_t)wy * pw + wx) * 4u;
+            fprintf(stderr, "frost_edge_glow[%s]: center diff=%d (tol=%d) at (%u,%u) ch=%d got=%u ref=%u\n",
+                    tc->name, cd, tc->center_tol, wx, wy, wc, got[off + (size_t)wc], ref[off + (size_t)wc]);
+            ok = false;
+        }
+        double worst_mean = 0.0;
+        uint32_t worst_my = 0;
+        for (uint32_t y = 4u; y < ph - 4u; y++) {
+            for (int c = 0; c < 4; c++) {
+                long sum = 0;
+                for (uint32_t x = cx0; x < cx1; x++) {
+                    size_t off = ((size_t)y * pw + x) * 4u + (size_t)c;
+                    sum += (long)got[off] - (long)ref[off];
+                }
+                double md = fabs((double)sum / (double)(cx1 - cx0));
+                if (md > worst_mean) { worst_mean = md; worst_my = y; }
+            }
+        }
+        if (worst_mean > tc->mean_tol) {
+            fprintf(stderr, "frost_edge_glow[%s]: center row-mean diff=%.2f (tol=%.2f) at py=%u\n",
+                    tc->name, worst_mean, tc->mean_tol, worst_my);
+            ok = false;
+        }
+        // Full-veil rows of all four bands: exact center match and unbroken left/right edge glow.
+        static const uint32_t y_ranges[4][2] = { { 12, 36 }, { 101, 106 }, { 165, 169 }, { 228, 236 } };
+        for (int ri = 0; ri < 4; ri++) {
+            uint32_t y0 = y_ranges[ri][0] * 2u, y1 = y_ranges[ri][1] * 2u;
+            int vd = max_px_diff(got, ref, pw, cx0, cx1, y0, y1, &wx, &wy, &wc);
+            if (vd > tc->veil_tol) {
+                fprintf(stderr, "frost_edge_glow[%s]: veil band %d diff=%d (tol=%d) at (%u,%u)\n",
+                        tc->name, ri, vd, tc->veil_tol, wx, wy);
+                ok = false;
+            }
+            int ld = max_px_diff(got, ref, pw, 8u, 48u, y0, y1, &wx, &wy, &wc);
+            int rd = max_px_diff(got, ref, pw, pw - 48u, pw - 8u, y0, y1, &wx, &wy, &wc);
+            int ed = ld > rd ? ld : rd;
+            if (ed > tc->edge_tol) {
+                fprintf(stderr, "frost_edge_glow[%s]: edge band %d diff=%d (tol=%d) ld=%d rd=%d\n",
+                        tc->name, ri, ed, tc->edge_tol, ld, rd);
+                ok = false;
+            }
+        }
+    }
+
+    // Right-hand split pane (gutter in panel center, right edge inside panel glow) and ink fade check.
+    if (ok) {
+        QuadInst panel = quad(0, 0, (float)W, (float)H, 0, 0, 0);
+        panel.kind = 2u;
+        panel.flags = 1u | 2u;
+        panel.radii = (blood_f16x4){ 22, 22, 22, 22 };
+        panel.fill = (blood_f16x4){ 0.0016f, 0.0016f, 0.0016f, 0.36f };
+        panel.border = (blood_f16x4){ 1.0f, 28.0f, 0.20f, 0.0f };
+        panel.second_ink = (blood_f16x4){ 0.06f, 0.06f, 0.06f, 0.06f };
+        QuadInst split_band = make_scroll_frost(140, (float)H - 58, (float)W - 142, 38, false);
+        QuadInst sq[2] = { panel, split_band };
+        uint32_t wx = 0, wy = 0; int wc = 0;
+        if (ui_metal_render(m, &panel, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) == 0 ||
+            ui_metal_read_pixels(m, ref, bytes) != bytes ||
+            ui_metal_render(m, sq, 2, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) == 0 ||
+            ui_metal_read_pixels(m, got, bytes) != bytes) {
+            ok = false;
+        } else {
+            int rd = max_px_diff(got, ref, pw, pw - 48u, pw - 8u, 228u * 2u, 236u * 2u, &wx, &wy, &wc);
+            if (rd > 2) {
+                fprintf(stderr, "frost_edge_glow[split_right]: diff=%d at (%u,%u)\n", rd, wx, wy);
+                ok = false;
+            }
+        }
+        // Bright row ink inside the bottom chrome band still dissolves into the panel glass.
+        QuadInst bar = quad(120, (float)H - 58, 80, 30, 1.0f, 1.0f, 1.0f);
+        bar.radii = (blood_f16x4){ 0, 0, 0, 0 };
+        QuadInst bot = make_scroll_frost(2, (float)H - 58, (float)W - 4, 38, false);
+        QuadInst iq[3] = { panel, bar, bot };
+        if (ok && (ui_metal_render(m, iq, 3, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) == 0 ||
+                   ui_metal_read_pixels(m, got, bytes) != bytes)) {
+            ok = false;
+        } else if (ok) {
+            int fade_d = max_px_diff(got, ref, pw, 140u * 2u, 180u * 2u, 231u * 2u, 233u * 2u, &wx, &wy, &wc);
+            int top_g = got[((size_t)(204u * 2u) * pw + 160u * 2u) * 4u + 1u];
+            if (fade_d > 1 || top_g < 200) {
+                fprintf(stderr, "frost_edge_glow[ink_fade]: fade_d=%d top_g=%d\n", fade_d, top_g);
+                ok = false;
+            }
+        }
+    }
+
+    free(ref);
+    free(got);
     ui_metal_destroy(m);
     return ok;
 }
@@ -1417,7 +1825,7 @@ int main(int argc, char **argv) {
 #ifdef UI_METAL_TEST
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
         @autoreleasepool {
-            bool shaders = verify_shader_startup();
+            bool shaders = verify_shader_startup() && verify_glyph_blur_specialization() && verify_inset_frost_seam() && verify_frost_edge_glow();
             bool growth = verify_instance_growth();
             bool atlas = verify_atlas_growth();
             printf("atlas_growth=%s\n", atlas ? "ok" : "FAILED");

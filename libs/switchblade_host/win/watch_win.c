@@ -79,6 +79,7 @@ typedef struct {
     ULONG_PTR  key;
     bool       recursive;
     bool       profile_root;
+    bool       desktop_apps; // WW_KIND_APPS: only top-level .lnk, .url, and desktop.ini dirty apps
     bool       listening;
     bool       dead;
 } WinRoot;
@@ -835,6 +836,12 @@ static void ww_roots_init(WinWatch *w) {
     bool got_user = ww_root_add_known(w, &FOLDERID_Programs, WW_KIND_APPS, true);
     (void)ww_root_add_known(w, &FOLDERID_CommonStartMenu, WW_KIND_APPS, false);
     (void)ww_root_add_known(w, &FOLDERID_StartMenu, WW_KIND_APPS, false);
+    if (ww_root_add_known(w, &FOLDERID_Desktop, WW_KIND_APPS, false)) {
+        w->roots[w->root_count - 1].desktop_apps = true;
+    }
+    if (ww_root_add_known(w, &FOLDERID_PublicDesktop, WW_KIND_APPS, false)) {
+        w->roots[w->root_count - 1].desktop_apps = true;
+    }
 
     const wchar_t *suffix = L"\\Microsoft\\Windows\\Start Menu\\Programs";
     if (!got_common) {
@@ -1043,7 +1050,9 @@ static void ww_handle_entry(WinWatch *w, WinRoot *r, const wchar_t *name, DWORD 
         if (rel[i] == '\\') rel[i] = '/';
     }
     if (r->kind == WW_KIND_APPS) {
-        w->apps_dirty = true;
+        if (!r->desktop_apps || ww_is_desktop_app_entry_u8(rel, rl)) {
+            w->apps_dirty = true;
+        }
         return;
     }
     // Filter excluded names, dotfiles, bundles, and excessive depth before touching the disk.

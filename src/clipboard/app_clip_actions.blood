@@ -10,29 +10,47 @@ priv fn app_clip_capture_rich(mut st: LauncherState, host: HostHandle) needs { C
     let _ = ClipboardHistory.set_top_rich(mut st.clipboard, rtf, html)
 }
 
+/// Write standard plain text to the clipboard and toast the outcome; true when the write succeeded.
+priv fn app_copy_to_clipboard_ok(mut st: LauncherState, host: HostHandle, text: str, msg: str, now_ns: u64) -> bool needs { Clipboard } {
+    if !host_write_clipboard_as(host, text, ClipboardWriteKind.Standard) {
+        app_refuse(mut st, "Couldn’t copy to clipboard", now_ns)
+        return false
+    }
+    app_set_copy_toast(mut st, msg, now_ns)
+    true
+}
+
 /// Paste text with its rich flavors, hiding when `hide` is true; without Accessibility the primer
-/// copies them, and a refused paste copies them instead.
-priv fn app_paste_back_rich_text(mut st: LauncherState, host: HostHandle, rich: RichPaste, label: str, hide: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+/// copies them, and a refused paste copies them instead. Returns true when pasted or copied.
+priv fn app_paste_back_rich_text(mut st: LauncherState, host: HostHandle, rich: RichPaste, label: str, hide: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         app_set_toast(mut st, "Pasted $label", now_ns)
-    } else if app_ax_primer_if_untrusted(mut st, host, rich.text, false) {
-        let _ = host_write_clipboard_rich(host, rich.text, rich.rtf, rich.html)
+        true
+    } else if !host_ax_is_trusted() {
+        let ok = host_write_clipboard_rich(host, rich.text, rich.rtf, rich.html) || host_write_clipboard(host, rich.text)
+        st.overlay.card = PanelCard.AxPrimer { copied: if ok { "it" } else { "" }, emoji: false, window_mgmt: false }
+        app_mark_refused(mut st)
+        st.dirty = true
+        ok
     } else if host_ax_paste_back_rich(host, rich) {
         if hide { app_hide(mut st, host) }
+        true
     } else if host_write_clipboard_rich(host, rich.text, rich.rtf, rich.html) || host_write_clipboard_as(host, rich.text, ClipboardWriteKind.Standard) {
         app_set_toast(mut st, "Copied $label", now_ns)
+        true
     } else {
         app_refuse(mut st, "Couldn’t copy to clipboard", now_ns)
+        false
     }
 }
 
 /// Paste a `ClipEntry` with its rich flavors and hide.
 priv fn app_paste_back_rich(mut st: LauncherState, host: HostHandle, e: ClipEntry, label: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    app_paste_back_rich_text(mut st, host, RichPaste { text: e.text.clone(), rtf: e.rtf.clone(), html: e.html.clone() }, label, true, now_ns)
+    let _ = app_paste_back_rich_text(mut st, host, RichPaste { text: e.text.clone(), rtf: e.rtf.clone(), html: e.html.clone() }, label, true, now_ns)
 }
 
 /// Paste clip `ci` into the app Switchblade was summoned over: files as files, an image its file, text with its RTF and
-/// HTML when `style` is Rich and it has them, else its plain text. False when a file is missing.
+/// HTML when `style` is Rich and it has them, else its plain text. False when neither paste nor fallback copy succeeded.
 priv fn app_paste_clip(mut st: LauncherState, host: HostHandle, ci: u64, style: ClipPasteStyle, label: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     let e = st.clipboard.items[ci].clone()
     if e.kind is ClipKind.Image {
@@ -40,11 +58,9 @@ priv fn app_paste_clip(mut st: LauncherState, host: HostHandle, ci: u64, style: 
     } else if e.kind is ClipKind.File && style is ClipPasteStyle.Rich {
         app_paste_back_files(mut st, host, e.files, clip_files_label(e), true, now_ns)
     } else if style is ClipPasteStyle.Rich && clip_has_rich(e) {
-        app_paste_back_rich(mut st, host, e, label, now_ns)
-        true
+        app_paste_back_rich_text(mut st, host, RichPaste { text: e.text.clone(), rtf: e.rtf.clone(), html: e.html.clone() }, label, true, now_ns)
     } else {
-        app_paste_back_text(mut st, host, e.text, label, false, now_ns)
-        true
+        app_paste_back_text_hide(mut st, host, e.text, label, false, true, now_ns)
     }
 }
 
@@ -78,6 +94,7 @@ priv fn app_use_clip_copy(mut st: LauncherState, host: HostHandle, ci: u64, dism
         ClipKind.File => "Copied ${clip_files_label(st.clipboard.items[ci])}"
         ClipKind.Text | ClipKind.Link | ClipKind.Code | ClipKind.Color => "Copied clip"
     }
+    st.overlay.copy_seq = st.overlay.copy_seq + 1
     let hide = dismiss && st.is_live()
     if hide { app_hide(mut st, host) }
     host_haptic(host, HapticKind.Alignment)
@@ -126,6 +143,12 @@ priv fn app_clip_save_snippet(mut st: LauncherState, ci: u64, now_ns: u64) {
 /// Ask AI About This Clip on the selected Clipboard row (⌘J or ⌘K).
 priv fn app_clip_ask_selected(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let ci = clip_selected_item_idx(st) ?? return ()
+    app_clip_ask_ai(mut st, mut vs, host, ci, now_ns)
+}
+
+/// Ask AI About This Clip for a specific `ClipId`; no-op if the clip is no longer in history.
+priv fn app_clip_ask_id(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cid: ClipId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_find_id(st.clipboard.items, cid) ?? return ()
     app_clip_ask_ai(mut st, mut vs, host, ci, now_ns)
 }
 

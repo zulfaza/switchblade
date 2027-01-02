@@ -401,3 +401,151 @@ test "TabsState.remove_tab shifts later window indices when a window's only tab 
         }
     }
 }
+
+test "Cmd+W declines to close a positional tab while a live refresh is loading (#2140)" {
+    provide { std.sys.Host, Arena, AppTest } {
+        provide { std.sim.SimClockStore, std.sim.SimClock, ResumeTabsStore, Tabs.ResumeFake, Clipboard.None, Apps.None } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            rl_open_after(1, mut st, mut vs, host)
+            let p = "TAB\tcom.google.Chrome\tGoogle Chrome\t"
+            let first = "TABS_V1\n${p}1\t1\t1\tAlpha\thttps://alpha.example/\n${p}1\t2\t0\tBeta\thttps://beta.example/\n${p}2\t1\t1\tGamma\thttps://gamma.example/\n${p}2\t2\t0\tDelta\thttps://delta.example/\n"
+            ResumeTabsControl.set_tsv(first)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Tabs)
+            app_apply_tabs_ready(mut st, host, host_tabs_read(host), 1000)
+
+            for _ in 0..3 { app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, std.sys.Clock.now()) }
+            assert rl_tab_title(st) == "Delta"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+            assert !st.visible && ResumeTabsControl.last_op() == "focus:2:2"
+
+            // Window 2 is now frontmost (index 1), so old 2:2 now points at Beta.
+            let swapped = "TABS_V1\n${p}1\t1\t0\tGamma\thttps://gamma.example/\n${p}1\t2\t1\tDelta\thttps://delta.example/\n${p}2\t1\t1\tAlpha\thttps://alpha.example/\n${p}2\t2\t0\tBeta\thttps://beta.example/\n"
+            ResumeTabsControl.set_tsv(swapped)
+            rl_open_after(4, mut st, mut vs, host)
+            assert st.live.tabs.status is TabsStatus.Loading
+            assert st.live.tabs.filtered.len() == 4 && rl_tab_title(st) == "Delta"
+
+            app_handle_key(mut st, mut vs, host, 'w', MOD_CMD, std.sys.Clock.now())
+            assert ResumeTabsControl.last_op() == "focus:2:2"
+            assert st.live.tabs.filtered.len() == 4
+            assert st.overlay.toast.contains("Refreshing")
+
+            // Once the fresh list arrives, Cmd+W closes Delta at its new index 1:2.
+            app_apply_tabs_ready(mut st, host, host_tabs_read(host), 1004)
+            assert st.live.tabs.status is TabsStatus.Ready && rl_tab_title(st) == "Delta"
+            app_handle_key(mut st, mut vs, host, 'w', MOD_CMD, std.sys.Clock.now())
+            assert ResumeTabsControl.last_op() == "close:1:2"
+            assert st.live.tabs.filtered.len() == 3
+
+            // Manual Cmd+R also blocks positional Cmd+W until the refresh finishes.
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, std.sys.Clock.now())
+            assert st.live.tabs.status is TabsStatus.Loading
+            app_handle_key(mut st, mut vs, host, 'w', MOD_CMD, std.sys.Clock.now())
+            assert ResumeTabsControl.last_op() == "close:1:2"
+            assert st.live.tabs.filtered.len() == 3
+        }
+    }
+}
+
+test "refresh follows the selected tab when Windows rotates enumeration tokens (#2141)" {
+    provide { std.sys.Host, AppTest } {
+        provide { ResumeTabsStore, Tabs.ResumeFake, Clipboard.None, Apps.None } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.Windows
+            st.visible = true
+            app_enter_mode(mut st, mut vs, host, ViewMode.Tabs)
+            let p = "TAB\tmsedge.exe\tEdge\t9001\t"
+            let notes = "\t0\tNotes\t\tclose\n"
+            let spec = "\t1\tSpec\thttps://spec.example/\tclose\n"
+            app_apply_tabs_ready(mut st, host, "TABS_V1\n${p}10$notes${p}11$spec", 100)
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 10)
+            assert rl_tab_title(st) == "Spec" && st.selected == 1
+
+            // Swap order and issue brand-new tokens: Spec stays highlighted and gets token 12.
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 20)
+            app_apply_tabs_ready(mut st, host, "TABS_V1\n${p}12$spec${p}13$notes", 101)
+            assert rl_tab_title(st) == "Spec" && st.selected == 0 && st.live.tabs.selected == 0
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 30)
+            assert ResumeTabsControl.last_op() == "focus:9001:12"
+
+            // Inactive URL-less tab also tracks by unique title within the same window.
+            st.visible = true
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 40)
+            assert rl_tab_title(st) == "Notes"
+            app_apply_tabs_ready(mut st, host, "TABS_V1\n${p}14$notes${p}15$spec", 102)
+            assert rl_tab_title(st) == "Notes" && st.selected == 0
+
+            // Ambiguous duplicate rows with rotated tokens do not guess and close Cmd+K.
+            let blank = "\t0\tNew Tab\t\tclose\n"
+            app_apply_tabs_ready(mut st, host, "TABS_V1\n${p}20$blank${p}21$blank", 103)
+            st.live.tabs.selected = 0
+            st.selected = 0
+            app_open_actions(mut st, host)
+            assert st.overlay.actions.open
+            app_apply_tabs_ready(mut st, host, "TABS_V1\n${p}22$blank${p}23$blank", 104)
+            assert !st.overlay.actions.open
+
+            // A rotated token whose can_close flips also closes Cmd+K.
+            let spec_ro = "\t1\tSpec\thttps://spec.example/\tfocus\n"
+            app_apply_tabs_ready(mut st, host, "TABS_V1\n${p}24$spec", 105)
+            app_open_actions(mut st, host)
+            app_apply_tabs_ready(mut st, host, "TABS_V1\n${p}25$spec_ro", 106)
+            assert !st.overlay.actions.open
+
+            // When a sibling keeps its token, a missing token means removal, not rotation.
+            app_apply_tabs_ready(mut st, host, "TABS_V1\n${p}30$spec${p}31$notes", 107)
+            st.live.tabs.selected = 0
+            st.selected = 0
+            app_open_actions(mut st, host)
+            app_apply_tabs_ready(mut st, host, "TABS_V1\n${p}32$spec${p}31$notes", 108)
+            assert !st.overlay.actions.open
+        }
+    }
+}
+
+test "clicking Copy URL in the footer copies the tab URL when search text is selected (#2149)" {
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        provide { Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Tabs, true)
+            st.platform = Platform.MacOS
+            st.visible = true
+            st.live.tabs = TabsState.demo()
+            for b in std.bytes.of_str("github") {
+                app_handle_text(mut st, mut vs, host, b.to_i32(), 100)
+            }
+            let want = "https://github.com/anomalyco/switchblade/pull/482"
+            assert (tabs_selected_tab(st.live.tabs) ?? BrowserTab {}).url == want
+
+            let full_clip = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+            provide { TextMeasure.Fixed } {
+                render_browser_tabs_view(mut vs, GlassConfig {}, st.live.tabs, st.query, 0.0, 0.0, FrameOptions { mode: ViewMode.Tabs, headless: true }, ActionsMenuState {}, "", full_clip)
+            }
+            let r = vt_find_footer_hit(vs, "Copy URL") ?? ui.Rect.zero()
+            assert r.w > 0.0 && r.h > 0.0
+
+            // Unselected query: Copy URL writes the full tab URL.
+            app_handle_mouse_down(mut st, mut vs, host, r.x + r.w * 0.5, r.y + r.h * 0.5, 0, 200)
+            assert ClipboardSimControl.writes().len() == 1
+            assert ClipboardSimControl.read_text() == want
+
+            // Selected query: clicking Copy URL still writes the full tab URL.
+            app_handle_key(mut st, mut vs, host, 'a', MOD_CMD, 300)
+            assert ti_has_sel(st.query, st.input.query_cursor, st.input.query_anchor)
+            app_handle_mouse_down(mut st, mut vs, host, r.x + r.w * 0.5, r.y + r.h * 0.5, 0, 400)
+            assert ClipboardSimControl.writes().len() == 2
+            assert ClipboardSimControl.read_text() == want
+
+            // Direct Cmd+C with selected query still copies the selected text.
+            app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 500)
+            assert ClipboardSimControl.writes().len() == 3
+            assert ClipboardSimControl.read_text() == "github"
+        }
+    }
+}

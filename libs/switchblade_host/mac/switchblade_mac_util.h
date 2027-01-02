@@ -175,8 +175,32 @@ typedef struct {
 static inline uint64_t g2_tsv_slot_next_seq(G2TsvSlot *s) {
     pthread_mutex_lock(&s->mu);
     uint64_t seq = ++s->seq;
+    if (seq == 0u) seq = ++s->seq;
     pthread_mutex_unlock(&s->mu);
     return seq;
+}
+
+static inline bool g2_tsv_slot_is_current(G2TsvSlot *s, uint64_t seq) {
+    if (!s || seq == 0u) return false;
+    pthread_mutex_lock(&s->mu);
+    bool cur = (s->seq == seq);
+    pthread_mutex_unlock(&s->mu);
+    return cur;
+}
+
+// Clear buffered bytes only while `seq` is still the latest generation, returning true when cleared
+// so a failed store/allocation can notify the UI to unblock without serving a stale snapshot.
+static inline bool g2_tsv_slot_clear_if_current(G2TsvSlot *s, uint64_t seq) {
+    if (!s || !s->buf || s->cap == 0u || seq == 0u) return false;
+    bool cleared = false;
+    pthread_mutex_lock(&s->mu);
+    if (s->seq == seq) {
+        s->buf[0] = '\0';
+        s->len = 0u;
+        cleared = true;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return cleared;
 }
 
 static inline bool g2_tsv_slot_store(G2TsvSlot *s, uint64_t seq, NSString *tsv) {

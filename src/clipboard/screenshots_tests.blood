@@ -609,3 +609,117 @@ test "Search Screenshots grid hit-testing, click activation, filtering, trash, a
         assert thumbs > 0 && thumbs <= 9 && full_imgs == 0
     }
 }
+
+priv fn ss_test_has_ov_quad(vs: LauncherViewState, rect: ui.Rect, clip: ui.Rect) -> bool {
+    for q in vs.buffers.quads {
+        if uh_rect_from_simd(q.rect) == rect && uh_rect_from_simd(q.clip) == clip {
+            return (q.flags & ui.QUAD_OVERLAY) != 0 && (q.flags & ui.QUAD_FROST) == 0
+        }
+    }
+    false
+}
+
+priv fn ss_test_has_icon(vs: LauncherViewState, txt: str, symbol: str, rect: ui.Rect, clip: ui.Rect) -> bool {
+    for ic in vs.icons {
+        let off = ic.byte_off.to_u64()
+        let len = ic.byte_len.to_u64()
+        if txt[off..(off + len)] == symbol && uh_rect_from_simd(ic.rect) == rect && uh_rect_from_simd(ic.clip) == clip {
+            return (ic.kind & RUN_OV) != 0
+        }
+    }
+    false
+}
+
+priv fn ss_test_has_label(vs: LauncherViewState, txt: str, label: str, rect: ui.Rect, clip: ui.Rect) -> bool {
+    for tr in vs.buffers.runs {
+        let off = tr.byte_off.to_u64()
+        let len = tr.byte_len.to_u64()
+        if txt[off..(off + len)] == label && uh_rect_from_simd(tr.rect) == rect && uh_rect_from_simd(tr.clip) == clip {
+            return (tr.align & RUN_OV) != 0
+        }
+    }
+    false
+}
+
+priv fn ss_test_assert_header_overlay(vs: LauncherViewState, pill_w: f32, grid: bool, want_frost: bool) {
+    let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    let has_frost = false
+    for q in vs.buffers.quads {
+        if q.flags == (LAYER_OV_FROST_UP | ui.QUAD_FROST) {
+            let fr = uh_rect_from_simd(q.rect)
+            assert fr.y <= HEADER_PILL_Y && fr.bottom() >= HEADER_PILL_Y + HEADER_PILL_H
+            has_frost = true
+        }
+    }
+    assert has_frost == want_frost
+
+    let txt = bytes_into_str(vs.text)
+    let pill = SCOPE_PILL_RECT.with_w(pill_w)
+    assert ss_test_has_ov_quad(vs, pill, full)
+    let pill_icon = ui.Rect { x: pill.x + 9.0, y: pill.y + 7.0, w: 14.0, h: 14.0 }
+    assert ss_test_has_icon(vs, txt, SCREENSHOTS_PILL_SYMBOL, pill_icon, full)
+    let pill_lbl = ui.Rect { x: pill.x + 28.0, y: pill.y + 4.0, w: pill.w - 36.0, h: 20.0 }
+    assert ss_test_has_label(vs, txt, SCREENSHOTS_PILL_TITLE, pill_lbl, full)
+
+    let track = screenshots_view_toggle_rect()
+    let active = screenshots_view_toggle_seg_rect(grid)
+    assert ss_test_has_ov_quad(vs, track, full)
+    assert ss_test_has_ov_quad(vs, active, full)
+    let lr = screenshots_view_toggle_seg_rect(false)
+    let gr = screenshots_view_toggle_seg_rect(true)
+    let li = ui.Rect { x: lr.x + (lr.w - 14.0) * 0.5, y: lr.y + (lr.h - 14.0) * 0.5, w: 14.0, h: 14.0 }
+    let gi = ui.Rect { x: gr.x + (gr.w - 14.0) * 0.5, y: gr.y + (gr.h - 14.0) * 0.5, w: 14.0, h: 14.0 }
+    assert ss_test_has_icon(vs, txt, "list.bullet", li, full)
+    assert ss_test_has_icon(vs, txt, "square.grid.2x2", gi, full)
+}
+
+test "Search Screenshots header pill and list/grid toggle stay above scroll frost and clickable" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.platform = Platform.MacOS
+        st.visible = true
+        app_run_system_action(mut st, mut vs, host, SystemAction.SearchScreenshots, 1_000)
+        st.screenshots.recent = ss_test_make_items(24)
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows.len() == 24 && st.scroll_y == 0.0
+
+        // At rest in list view: no top scroll frost yet, header controls on overlay layer.
+        app_encode_frame(mut st, mut vs, 1_100)
+        let pill_w = vs.scope_pill_w
+        assert pill_w > 0.0
+        ss_test_assert_header_overlay(vs, pill_w, false, false)
+
+        // Move selection past the last visible row in list view.
+        for step: u64 in 0..12 {
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 1_200 + step * 10)
+        }
+        assert st.selected == 12 && st.scroll_y > 0.0
+        app_encode_frame(mut st, mut vs, 1_500)
+        assert vs.scope_pill_w == pill_w
+        ss_test_assert_header_overlay(vs, pill_w, false, true)
+        let list_snap = build_ui_snapshot(st, vs)
+        assert list_snap.audit_warnings.len() == 0
+
+        // Clicking the grid segment while scrolled switches to grid view and stays scrolled.
+        let gr = screenshots_view_toggle_seg_rect(true)
+        app_handle_mouse_down(mut st, mut vs, host, gr.x + gr.w * 0.5, gr.y + gr.h * 0.5, 0, 1_600)
+        assert screenshots_is_grid(st) && st.selected == 12 && st.scroll_y > 0.0
+        app_encode_frame(mut st, mut vs, 1_700)
+        assert vs.scope_pill_w == pill_w
+        ss_test_assert_header_overlay(vs, pill_w, true, true)
+        let grid_snap = build_ui_snapshot(st, vs)
+        assert grid_snap.audit_warnings.len() == 0
+
+        // Clicking the list segment while scrolled in grid view switches back to list view.
+        let lr = screenshots_view_toggle_seg_rect(false)
+        app_handle_mouse_down(mut st, mut vs, host, lr.x + lr.w * 0.5, lr.y + lr.h * 0.5, 0, 1_800)
+        assert !screenshots_is_grid(st) && st.scroll_y > 0.0
+
+        // Clicking the scope pill while scrolled still exits Search Screenshots.
+        let pill = SCOPE_PILL_RECT.with_w(pill_w)
+        app_handle_mouse_down(mut st, mut vs, host, pill.x + pill.w * 0.5, pill.y + pill.h * 0.5, 0, 1_900)
+        assert !screenshots_is_active(st)
+    }
+}

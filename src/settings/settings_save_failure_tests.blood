@@ -121,14 +121,72 @@ test "settings changes keep their normal confirmations when saving succeeds (#12
         assert st.overlay.toast == "Dock icon shown" || st.overlay.toast == "Dock icon hidden"
 
         app_settings_set_app_icon(mut st, host, app_icon_slug(1), 70)
-        assert st.overlay.toast.starts_with("App Icon ·")
+        assert st.overlay.toast.starts_with("Dock Icon ·")
 
         app_open_currency_page(mut st)
         app_currency_page_choose(mut st, "eur", 0, 80)
         assert st.overlay.toast == "Default currency: Euro"
 
+        app_clear_toast(mut st)
         app_open_hyperkey_page(mut st)
         app_hyperkey_change(mut st, host, 3, true, 90)
-        assert st.overlay.toast != "Couldn't save settings" && st.overlay.toast.len() > 0
+        assert st.overlay.toast == ""
+    }
+}
+
+test "failed clipboard policy save rolls back and does not prune on leave or hide (#2087)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-save-fail")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Settings, false)
+            st.home = home.clone()
+            st.visible = true
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let now_s = now_epoch_s()
+            for i: u64 in 0..501 {
+                let _ = clip_record_text(mut st.clipboard, "clip $i", now_s - 40 * 86_400)
+            }
+            assert app_save_clipboard(st)
+            assert load_clipboard_history(home).items.len() == 501
+
+            // Block overrides.tsv writes while leaving clipboard history writable.
+            let blocked = host_config_path(home, "overrides.tsv")
+            std.sys.Fs.make_dir_all(blocked)?
+
+            app_settings_step_clip(mut st, host, SettingRow.ClipMaxItems, false, 10)
+            assert st.overlay.toast == "Couldn't save settings"
+            assert st.overrides.clip_max_items == ClipMaxItems.TwoThousand
+            assert !st.panel.settings.pending_clip_prune
+
+            app_clear_toast(mut st)
+            app_settings_step_clip(mut st, host, SettingRow.ClipRetention, false, 20)
+            assert st.overlay.toast == "Couldn't save settings"
+            assert st.overrides.clip_retention == ClipRetention.Quarter
+            assert !st.panel.settings.pending_clip_prune
+
+            app_clear_toast(mut st)
+            app_settings_step_clip(mut st, host, SettingRow.ClipEnterAction, true, 30)
+            assert st.overlay.toast == "Couldn't save settings"
+            assert st.overrides.clip_enter_action == ClipEnterAction.Paste
+            assert st.clipboard.enter_action == ClipEnterAction.Paste
+
+            app_settings_leave(mut st)
+            app_hide(mut st, host)
+            assert st.clipboard.items.len() == 501
+            assert load_clipboard_history(home).items.len() == 501
+
+            // Once overrides.tsv is writable again, stepping warns and prunes on leave.
+            std.sys.Fs.remove_tree(blocked)?
+            st.visible = true
+            app_settings_step_clip(mut st, host, SettingRow.ClipMaxItems, false, 40)
+            assert st.overlay.toast == "Will remove 1 older clip when leaving Settings"
+            assert st.panel.settings.pending_clip_prune
+            assert st.clipboard.items.len() == 501
+            app_settings_leave(mut st)
+            assert load_clipboard_history(home).items.len() == 500
+        }
     }
 }

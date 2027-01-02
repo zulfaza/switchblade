@@ -151,13 +151,9 @@ priv fn app_present(host: HostHandle, mut st: LauncherState, mut vs: LauncherVie
     if st.mode is ViewMode.Root && vs.ptr_in && !st.overlay.actions.open {
         vs.hover_widget = app_hit_root_widget(st, vs.ptr_x, vs.ptr_y)
     }
-    if !st.headless {
-        if st.mode is ViewMode.Translate { app_tr_ime_cursor(mut st, host) }
-        else if st.mode is ViewMode.Scratchpad { app_scratchpad_ime_cursor(mut st, host) }
-        else { app_ime_cursor(st, host) }
-    }
+    if !st.headless { app_sync_ime_cursor(mut st, host) }
     host_weather_sync(host, mut st, t_ns)
-    app_clip_stage_visible_images(st)
+    app_clip_stage_visible_images(host, st)
     app_encode_frame(mut st, mut vs, t_ns)
     let want_h = vs.panel_h.round().to_u64()
     if want_h != vs.host_panel_h && (!(st.mode is ViewMode.Camera) || !st.platform.is_macos() || st.headless) {
@@ -205,8 +201,8 @@ priv fn app_hit_mode_row(st: LauncherState, px: f32, py: f32) -> Option<u64> {
             hit_test_list_row(ql_picker_viewport(st.overlay.ql_editor.picker), px, py, st.scroll_y)
         } else if st.overlay.ql_editor.editing { .None }
         else { hit_test_ql_row(px, py, st.scroll_y, st.catalog.quicklink_indices.len()) }
-        ViewMode.Settings => if st.panel.settings.page is SettingsPage.Hyperkey {
-            hit_test_hyperkey_row(px, py)
+        ViewMode.Settings => if st.panel.settings.page is SettingsPage.Hyperkey { status, platform, needs_ax, picking_key, .. } {
+            if hyperkey_shows_ax_primer(platform, status, needs_ax) { .None } else if picking_key { hit_test_hyperkey_key_row(px, py, platform) } else { hit_test_hyperkey_row(px, py) }
         } else if settings_has_page(st) { settings_page_hit_row(st.panel.settings.page, px, py) } else { hit_test_list_row(settings_state_viewport(st), px, py, st.scroll_y) }
         ViewMode.AppIcon => hit_test_studio3d_finish_card(px, py)
         ViewMode.Timers => hit_test_timer_row(px, py, st.scroll_y, st.live.timers.items.len())
@@ -415,6 +411,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
                             vs.storage.hit_row(st.storage.page, px, py, st.scroll_y)
                         } else { app_hit_mode_row(st, px, py) }
                         app_set_hover(mut st, mut vs, hr)
+                        app_windows_hover_move(mut st, vs, px, py, hr)
                     }
                 }
             }
@@ -475,11 +472,7 @@ priv fn app_dispatch_event(mut st: LauncherState, mut vs: LauncherViewState, hos
             app_refresh_reduced_motion(mut st)
             st.panel.blur_deferred = false
             app_check_ax_primer(mut st, host, latest_t)
-            if st.mode is ViewMode.Settings {
-                app_refresh_permissions(mut st, host, latest_t)
-                app_oc_sync_password(mut st)
-                st.dirty = true
-            }
+            if st.mode is ViewMode.Settings { app_on_settings_focus(mut st, host, latest_t) }
             if st.mode is ViewMode.Onboarding {
                 // macOS restores NSStatusWindowLevel on NSWindowDidBecomeKeyNotification.
                 app_sync_window_level(st, host)
@@ -649,7 +642,9 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
     weather_tick(mut st, latest_t)
     app_sysmon_tick(mut st, host, latest_t)
     app_update_tick(mut st, host, now_epoch_s(), latest_t)
+    app_usage_save_tick(mut st, latest_t)
     app_dev_session_tick(mut st, vs, host, latest_t)
+    app_settings_perm_refresh_tick(mut st, host, latest_t)
     // Let AppKit commit the first frame before running live refreshes.
     let showing = st.panel.pending_show
     if !st.should_quit && st.visible && (st.dirty || showing) {
@@ -678,6 +673,7 @@ pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewSta
     app_plugin_hooks_close_all(mut st, host)
     app_gif_leave(mut st, host)
     if !st.storage.cleanup.moving { app_storage_stop(mut st, host) }
+    app_usage_flush(mut st)
     app_dev_session_flush(mut st, vs, host)
     app_watch_stop(mut st, host)
     app_save_panel_positions(mut st, host)

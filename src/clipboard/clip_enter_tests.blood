@@ -97,18 +97,19 @@ test "live Return with Enter Key set to Copy handles image copy failure and succ
     } }
 }
 
-test "live Cmd+C and CopyResult keep the panel open with toast when Enter Key is Copy" {
+test "live Cmd+C hides the panel while direct CopyResult stays open when Enter Key is Copy" {
     let host = HostHandle { raw: 0 }
     provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim, Windows.None, Apps.None } {
         let vs = LauncherViewState.new()
         let st = ce_launcher(ClipEnterAction.Copy)
 
         app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 500)
-        assert st.visible
+        assert !st.visible
         assert st.overlay.toast == "Copied clip"
         assert ClipboardSimControl.read_text() == "older clip"
         assert st.clipboard.items[0].text == "older clip"
 
+        st.visible = true
         st.selected = 1
         st.overlay.toast = ""
         app_exec_clip_action(mut st, host, RowActionKind.CopyResult, 600)
@@ -162,4 +163,112 @@ test "Return with Enter Key set to Paste remains unchanged" {
         assert demo_st.visible
         assert demo_st.overlay.toast == "Pasted clip"
     } }
+}
+
+test "Accessibility primer reports copy failure when fallback write is rejected (#2157)" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        provide { Clipboard.Sim, Input.Untrusted, Windows.None, Apps.None, TextMeasure.Proportional } {
+            assert !host_ax_is_trusted()
+            let now_s = now_epoch_s()
+
+            // Accepted fallback write copies the clip and renders the Copied subline.
+            ClipboardSimControl.set_reject_writes(false)
+            assert host_write_clipboard(host, "initial")
+            let ok_st = ce_launcher(ClipEnterAction.Paste)
+            let ok_vs = LauncherViewState.new()
+            app_handle_key(mut ok_st, mut ok_vs, host, KEY_RETURN, 0, 100)
+            assert ClipboardSimControl.read_text() == "older clip"
+            assert ax_primer_copied(ok_st.overlay.card)
+            render_launcher(mut ok_vs, ok_st, FrameOptions { mode: ViewMode.Clipboard, headless: true, reduced_motion: true }, now_s, 1_000_000_000)
+            let ok_txt = bytes_into_str(ok_vs.text)
+            assert ok_txt.contains("Copied · Enable Switchblade in Privacy → Accessibility")
+            assert !ok_txt.contains("Couldn’t copy")
+
+            // Rejected fallback write preserves the prior pasteboard, reports failure, and skips promotion.
+            ClipboardSimControl.set_reject_writes(false)
+            assert host_write_clipboard(host, "initial")
+            ClipboardSimControl.set_reject_writes(true)
+            let fail_st = ce_launcher(ClipEnterAction.Paste)
+            let fail_vs = LauncherViewState.new()
+            app_handle_key(mut fail_st, mut fail_vs, host, KEY_RETURN, 0, 200)
+            assert ClipboardSimControl.read_text() == "initial"
+            assert fail_st.overlay.card is PanelCard.AxPrimer { .. }
+            assert !ax_primer_copied(fail_st.overlay.card)
+            assert fail_st.clipboard.items[0].text == "newer clip"
+            assert fail_st.clipboard.items[1].copied_at_s == 10
+            render_launcher(mut fail_vs, fail_st, FrameOptions { mode: ViewMode.Clipboard, headless: true, reduced_motion: true }, now_s, 1_000_000_000)
+            let fail_txt = bytes_into_str(fail_vs.text)
+            assert fail_txt.contains("Couldn’t copy · Enable in Privacy → Accessibility")
+            assert !fail_txt.contains("Copied ·")
+
+            // Image and emoji fallback rejections also mark the primer as not copied.
+            let img_st = test_launcher(ViewMode.Clipboard, false)
+            assert app_ax_primer_if_untrusted_image(mut img_st, host, "clip-sample.png")
+            assert !ax_primer_copied(img_st.overlay.card)
+            let em_st = test_launcher(ViewMode.Emoji, false)
+            assert app_ax_primer_if_untrusted(mut em_st, host, "😀", true)
+            assert !ax_primer_copied(em_st.overlay.card)
+        }
+    }
+}
+
+test "failed Paste to App and fallback copy preserve saved order and copy time (#2159)" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-paste-fail-order")?
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { Clipboard.Sim, Windows.None, Apps.None, switchblade_host.DesktopHost, Store.Live } {
+            assert host_ax_is_trusted()
+            let t0 = now_epoch_s()
+            let old_ts = t0 - 1_200
+            let new_ts = t0 - 30
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.home = resolve_store_home("/fixture", td.path().clone())
+            st.visible = true
+            st.platform = Platform.MacOS
+            st.overrides.clip_enter_action = ClipEnterAction.Paste
+            st.clipboard.enter_action = ClipEnterAction.Paste
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "first-saved", old_ts)
+            assert ClipboardHistory.record(mut st.clipboard, "second-saved", new_ts)
+            app_refresh_clip_keep_at(mut st, .None, t0)
+            st.selected = 1
+            assert app_save_clipboard(st)
+
+            let vs = LauncherViewState.new()
+            ClipboardSimControl.set_reject_pastes(true)
+            ClipboardSimControl.set_reject_writes(true)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+            assert ClipboardSimControl.writes().len() == 0
+            assert st.visible && st.overlay.toast == "Couldn’t copy to clipboard"
+            assert st.clipboard.items[0].text == "second-saved"
+            assert st.clipboard.items[1].text == "first-saved" && st.clipboard.items[1].copied_at_s == old_ts
+
+            let disk = load_clipboard_history(st.home)
+            assert !disk.read_failed && disk.items.len() == 2
+            assert disk.items[0].text == "second-saved" && disk.items[0].copied_at_s == new_ts
+            assert disk.items[1].text == "first-saved" && disk.items[1].copied_at_s == old_ts
+
+            // Rich text clip behaves the same when both paste and fallback writes are rejected.
+            st.clipboard.items[1].rtf = "{\\rtf1 first-saved}"
+            st.clipboard.items[1].html = "<b>first-saved</b>"
+            st.overlay.toast = ""
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 200)
+            assert st.visible && st.overlay.toast == "Couldn’t copy to clipboard"
+            assert st.clipboard.items[0].text == "second-saved"
+            assert st.clipboard.items[1].copied_at_s == old_ts
+
+            // Control: when paste succeeds, the clip is promoted and the panel hides.
+            st.clipboard.items[1].rtf = ""
+            st.clipboard.items[1].html = ""
+            ClipboardSimControl.set_reject_pastes(false)
+            ClipboardSimControl.set_reject_writes(false)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 300)
+            assert !st.visible
+            let promoted = load_clipboard_history(st.home)
+            assert !promoted.read_failed && promoted.items[0].text == "first-saved"
+            assert promoted.items[0].copied_at_s >= t0
+        }
+    }
 }

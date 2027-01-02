@@ -19,10 +19,7 @@ static OSStatus test_register_hotkey(UInt32 k, UInt32 m, EventHotKeyID id,
     *r = (EventHotKeyRef)(uintptr_t)(0x1000u + id.id);
     return noErr;
 }
-static OSStatus test_unregister_hotkey(EventHotKeyRef r) {
-    (void)r;
-    return noErr;
-}
+static OSStatus test_unregister_hotkey(EventHotKeyRef r) { (void)r; return noErr; }
 
 #define RegisterEventHotKey test_register_hotkey
 #define UnregisterEventHotKey test_unregister_hotkey
@@ -782,6 +779,7 @@ static void test_panel_resizable_toggle_and_restore(void) {
 }
 
 #include "shell_mac_quit_test_cases.h"
+#include "shell_mac_trim_test_cases.h"
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication].activationPolicy = NSApplicationActivationPolicyProhibited;
@@ -794,6 +792,7 @@ int main(void) {
         test_glyph_subpixel_bins_and_rounding();
         test_panel_resizable_bounds_and_edges();
         test_panel_resizable_toggle_and_restore();
+        test_metal_trim_and_hide_timer();
         printf("shell_mac_test: ok\n");
     }
     return 0;

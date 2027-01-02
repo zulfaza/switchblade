@@ -21,7 +21,7 @@
 // The hotkey itself, modifier changes, keys already down when capture began (and their repeats
 // and key-ups) and Switchblade's own synthetic events always pass through untouched.
 //
-// Hyperkey: with it on, the key Hyperkey remaps (`hidutil` turns Caps Lock, Right ⌘, Right ⌥ or Right ⇧ into
+// Hyperkey: with it on, the key Hyperkey remaps (`hidutil` turns Caps Lock or any left/right modifier into
 // F18) becomes ⌃⌥⌘ (optionally ⇧). Its down and up are swallowed; while it is held every other key,
 // modifier change and click carries those flags (`SK_FX_HYPER_MODS`: the caller adds
 // `sk_hyper_mods`), and the summon hotkey and the ⌘Tab switcher see them too. Pressed and released
@@ -123,6 +123,7 @@ typedef struct {
     bool      capturing;
     bool      armed;
     bool      cmd_tab_enabled;
+    bool      cmd_grave_enabled;
     bool      cmd_tab_active;
     bool      cmd_tab_same_app;
     uint16_t  hot_key;
@@ -183,9 +184,10 @@ static inline void sk_arm(SkCore *c, uint16_t key, uint32_t mods) {
     c->hot_mods = mods & SK_MOD_MASK;
 }
 
-// Enables or disables opt-in Cmd+Tab / Cmd+` window switcher interception (off by default).
-static inline void sk_set_cmd_tab(SkCore *c, bool enabled) {
+// Enables or disables opt-in Cmd+Tab (and optionally Cmd+`) window switcher interception (off by default).
+static inline void sk_set_cmd_tab(SkCore *c, bool enabled, bool grave) {
     c->cmd_tab_enabled = enabled;
+    c->cmd_grave_enabled = enabled && grave;
     if (!enabled) {
         c->cmd_tab_active = false;
         c->cmd_tab_same_app = false;
@@ -390,7 +392,10 @@ static inline SkVerdict sk_on_input(SkCore *c, const SkInput *raw, bool panel_vi
             uint32_t m = in->mods & SK_MOD_MASK;
             bool cmd_only = (m == SK_MOD_CMD);
             bool cmd_shift = (m == (SK_MOD_CMD | SK_MOD_SHIFT));
-            if ((k == SK_KEY_TAB || k == SK_KEY_GRAVE) && (cmd_only || cmd_shift)) {
+            // When Cmd+` replacement is off, let standalone Cmd+` / Cmd+Shift+` reach macOS,
+            // but keep handling it inside an already-open Cmd+Tab hold so it does not leak underneath.
+            bool take_grave = (k == SK_KEY_GRAVE) && (c->cmd_grave_enabled || c->cmd_tab_active);
+            if ((k == SK_KEY_TAB || take_grave) && (cmd_only || cmd_shift)) {
                 sk_set(c->down, k, true);
                 sk_set(c->cmd_tab_owned, k, true);
                 if (c->capturing) {

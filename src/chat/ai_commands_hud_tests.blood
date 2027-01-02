@@ -1,0 +1,328 @@
+/// Tests for the floating running and confirmation HUD lifecycle of background paste AI commands.
+namespace switchblade
+
+@derive(Eq)
+priv struct AiHudCall {
+    msg: str
+    ttl_ms: u64
+}
+
+priv service AiHudLog {
+    fn push(msg: str, ttl_ms: u64)
+    fn calls() -> Vec<AiHudCall>
+    fn clear()
+}
+
+priv layer AiHudLogStore(): AiHudLog {
+    let items: std.sync.Shared<std.sync.Mutex<Vec<AiHudCall>>> = std.sync.Shared.new_mutex<Vec<AiHudCall>>([])
+    fn push(msg: str, ttl_ms: u64) {
+        let entry = AiHudCall { msg: msg.clone(), ttl_ms }
+        std.sync.Shared.with_mutex<Vec<AiHudCall>, ()>(items, { mut v: Vec<AiHudCall> => v.push(entry.clone()) })
+    }
+    fn calls() -> Vec<AiHudCall> {
+        let out: Vec<AiHudCall> = []
+        std.sync.Shared.with_mutex<Vec<AiHudCall>, ()>(items, { mut v: Vec<AiHudCall> => out = v.clone() })
+        out
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex<Vec<AiHudCall>, ()>(items, { mut v: Vec<AiHudCall> => v.clear() })
+    }
+}
+
+priv layer AiHudNotifySpy: Notify needs { AiHudLog } {
+    fn set_plugin_menu_bar(host: HostHandle, slot: u32, text: str) { let _ = host; let _ = slot; let _ = text }
+    fn ask(host: HostHandle) { let _ = host }
+    fn timer(host: HostHandle, title: str, body: str) -> bool { let _ = host; let _ = title; let _ = body; false }
+    fn meetings_sync(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; true }
+    fn hud_toast(host: HostHandle, msg: str, ttl_ms: u64) {
+        let _ = host
+        AiHudLog.push(msg, ttl_ms)
+    }
+    fn haptic(host: HostHandle, kind: HapticKind) { let _ = host; let _ = kind }
+    fn announce(host: HostHandle, msg: str) { let _ = host; let _ = msg }
+    fn set_menu_bar_title(host: HostHandle, title: str) { let _ = host; let _ = title }
+    fn set_menu_bar_meeting(host: HostHandle, line: str) { let _ = host; let _ = line }
+    fn set_floating_timer(host: HostHandle, snap: FloatingTimerSnapshot) { let _ = host; let _ = snap }
+}
+
+priv fn aih_live_launcher(visible: bool) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.home = ""
+    st.platform = Platform.MacOS
+    st.visible = visible
+    st.catalog.exts = ExtRegistry.demo()
+    st.live.http.oc = tr_test_oc_state("http://127.0.0.1:49999", "")
+    st.live.http.oc.sse_wanted = true
+    st
+}
+
+test "AI paste HUD copy trims titles and falls back when empty" {
+    assert ai_paste_running_toast("Fix Grammar") == "Fix Grammar"
+    assert ai_paste_running_toast("  Make Shorter  ") == "Make Shorter"
+    assert ai_paste_running_toast("") == "Running AI command"
+    assert ai_paste_running_toast("   ") == "Running AI command"
+    assert AI_PASTE_DONE_TOAST == "Replaced"
+}
+
+test "live paste AI command shows running HUD after hiding panel, stays quiet while streaming, and confirms on paste" {
+    provide { std.sys.Host, HttpSimStore, AiHudLogStore, AppTest } {
+        provide { Http.Sim, AiHudNotifySpy } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = aih_live_launcher(true)
+            let fix = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+
+            app_ai_start(mut st, mut vs, host, fix, "", "teh quick fox", "Notes", 100)
+            assert !st.visible && st.panel.reset_to_root_on_show
+            assert st.live.ai.paste_live && st.live.ai.paste_hud
+            assert AiHudLog.calls() == [AiHudCall { msg: "Fix Grammar", ttl_ms: 0 }]
+
+            // Streaming chunks keep the single running HUD without spamming updates.
+            app_ai_apply_wire(mut st, host, [OcEvent.Reasoning, OcEvent.TextDelta { msg_id: "m1", ordinal: 0, text: "the quick " }], 200)
+            assert st.live.ai.paste_live && st.live.ai.paste_hud
+            assert AiHudLog.calls().len() == 1
+
+            // Completion replaces the running HUD directly with a brief confirmation (no empty-dismiss flicker).
+            app_ai_apply_wire(mut st, host, [OcEvent.TextEnded { msg_id: "m1", ordinal: 0, text: "the quick fox" }, OcEvent.Idle], 300)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "Replaced", ttl_ms: AI_TOAST_OK_MS },
+            ]
+        }
+    }
+}
+
+test "live paste AI command launched via selection capture waits for ready AX before showing running HUD" {
+    provide { std.sys.Host, HttpSimStore, AiHudLogStore, AppTest } {
+        provide { Http.Sim, AiHudNotifySpy, Input.Stub(InputStubConfig { capture_seq: 11 }) } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = aih_live_launcher(true)
+            let fix = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+
+            app_ai_launch(mut st, mut vs, host, fix, "", 100)
+            assert !st.visible && st.live.ai.awaiting is .Some && !st.live.ai.paste_hud
+            assert AiHudLog.calls().len() == 0
+
+            // Pending snapshot leaves HUD quiet.
+            app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire("1\t1\tNotes\tapp\t\t\t0\t11\n"), 150)
+            assert AiHudLog.calls().len() == 0
+
+            // Ready snapshot starts the run and displays the running HUD.
+            app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire("2\t1\tNotes\tapp\t\t\t5\t11\nhello"), 200)
+            assert st.live.ai.paste_live && st.live.ai.paste_hud
+            assert AiHudLog.calls() == [AiHudCall { msg: "Fix Grammar", ttl_ms: 0 }]
+        }
+    }
+}
+
+test "error, empty answer, and unpasted fallback replace the running HUD" {
+    provide { std.sys.Host, HttpSimStore, AiHudLogStore, AppTest } {
+        provide { Http.Sim, AiHudNotifySpy } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = aih_live_launcher(false)
+            let fix = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+
+            // Server failure.
+            app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 100)
+            app_ai_apply_wire(mut st, host, [OcEvent.Error { code: 500, msg: "Server unavailable" }, OcEvent.Idle], 200)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "Server unavailable", ttl_ms: AI_TOAST_ERR_MS },
+            ]
+
+            // Empty answer.
+            AiHudLog.clear()
+            app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 300)
+            app_ai_apply_wire(mut st, host, [OcEvent.TextEnded { msg_id: "m2", ordinal: 0, text: "   " }, OcEvent.Idle], 400)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "No answer from OpenCode", ttl_ms: AI_TOAST_ERR_MS },
+            ]
+
+            // Unpasted fallback copies to clipboard and notifies.
+            AiHudLog.clear()
+            provide { Input.Stub(InputStubConfig { allow_paste_back: false }) } {
+                app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 500)
+                app_ai_apply_wire(mut st, host, [OcEvent.TextEnded { msg_id: "m3", ordinal: 0, text: "the" }, OcEvent.Idle], 600)
+                assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+                assert AiHudLog.calls() == [
+                    AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                    AiHudCall { msg: "Response copied", ttl_ms: AI_TOAST_ERR_MS },
+                ]
+
+                // Clipboard write failure too.
+                AiHudLog.clear()
+                provide { Clipboard.None } {
+                    app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 700)
+                    app_ai_apply_wire(mut st, host, [OcEvent.TextEnded { msg_id: "m4", ordinal: 0, text: "the" }, OcEvent.Idle], 800)
+                    assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+                    assert AiHudLog.calls() == [
+                        AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                        AiHudCall { msg: "Couldn’t copy to clipboard", ttl_ms: AI_TOAST_ERR_MS },
+                    ]
+                }
+            }
+
+            // Prompt refused immediately: error toast only, never a stuck running HUD.
+            AiHudLog.clear()
+            let dead_host = HostHandle { raw: 0 }
+            app_ai_start(mut st, mut vs, dead_host, fix, "", "teh", "Notes", 900)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "OpenCode server isn't reachable", ttl_ms: AI_TOAST_ERR_MS },
+            ]
+        }
+    }
+}
+
+test "completing while the panel is visible dismisses the floating running HUD and uses the panel toast" {
+    provide { std.sys.Host, HttpSimStore, AiHudLogStore, AppTest } {
+        provide { Http.Sim, AiHudNotifySpy, Input.Stub(InputStubConfig { allow_paste_back: false }) } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = aih_live_launcher(false)
+            let fix = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+
+            app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 100)
+            assert st.live.ai.paste_hud
+            st.visible = true
+            app_ai_apply_wire(mut st, host, [OcEvent.TextEnded { msg_id: "m1", ordinal: 0, text: "the" }, OcEvent.Idle], 200)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert st.overlay.toast == "Response copied"
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "", ttl_ms: 0 },
+            ]
+        }
+    }
+}
+
+test "cancel, Ask AI, newer run, and disabling OpenCode dismiss only our own running HUD" {
+    provide { std.sys.Host, HttpSimStore, AiHudLogStore, AppTest } {
+        provide { Http.Sim, AiHudNotifySpy } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = aih_live_launcher(false)
+            let fix = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+            let shorter = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/make-shorter") ?? return ()
+
+            // Unrelated toast is not dismissed when no running HUD is active.
+            host_ai_toast(host, "Copied", 1800)
+            app_ai_cancel_paste(mut st, host)
+            assert AiHudLog.calls() == [AiHudCall { msg: "Copied", ttl_ms: 1800 }]
+
+            // A newer timed floating HUD replaces the running spinner; cancelling AI must not dismiss it.
+            AiHudLog.clear()
+            app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 50)
+            assert st.live.ai.paste_live && st.live.ai.paste_hud
+            app_notify_hud(mut st, host, "Output: Headphones", AUDIO_TOAST_TTL_MS, 60)
+            assert st.live.ai.paste_live && !st.live.ai.paste_hud
+            app_ai_cancel_paste(mut st, host)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "Output: Headphones", ttl_ms: AUDIO_TOAST_TTL_MS },
+            ]
+
+            // While the panel is visible, app_notify_hud uses the footer toast only, so cancelling
+            // still dismisses the floating running HUD.
+            AiHudLog.clear()
+            app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 70)
+            st.visible = true
+            app_notify_hud(mut st, host, "Output: Speakers", AUDIO_TOAST_TTL_MS, 80)
+            assert st.live.ai.paste_hud
+            app_ai_cancel_paste(mut st, host)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "", ttl_ms: 0 },
+            ]
+            st.visible = false
+
+            // Direct cancel dismisses once.
+            AiHudLog.clear()
+            app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 100)
+            app_ai_cancel_paste(mut st, host)
+            app_ai_cancel_paste(mut st, host)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "", ttl_ms: 0 },
+            ]
+
+            // Newer paste run dismisses the old HUD and shows its own.
+            AiHudLog.clear()
+            app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 200)
+            app_ai_start(mut st, mut vs, host, shorter, "", "very long text", "Notes", 250)
+            assert st.live.ai.paste_live && st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "", ttl_ms: 0 },
+                AiHudCall { msg: "Make Shorter", ttl_ms: 0 },
+            ]
+
+            // Ask AI turn cancels the paste run and dismisses its HUD.
+            AiHudLog.clear()
+            app_chat_submit(mut st, host, "hello", 300)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [AiHudCall { msg: "", ttl_ms: 0 }]
+
+            // Disabling OpenCode via app_oc_apply_enabled dismisses the running HUD.
+            AiHudLog.clear()
+            app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 400)
+            st.overrides.opencode_enabled = false
+            app_oc_apply_enabled(mut st, host, 450)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "", ttl_ms: 0 },
+            ]
+
+            // Direct override flip caught by app_oc_tick_disabled also dismisses it.
+            st.overrides.opencode_enabled = true
+            app_oc_apply_enabled(mut st, host, 500)
+            st.live.http.oc = tr_test_oc_state("http://127.0.0.1:49999", "")
+            AiHudLog.clear()
+            app_ai_start(mut st, mut vs, host, fix, "", "teh", "Notes", 550)
+            st.overrides.opencode_enabled = false
+            app_oc_tick_disabled(mut st, host)
+            assert !st.live.ai.paste_live && !st.live.ai.paste_hud
+            assert AiHudLog.calls() == [
+                AiHudCall { msg: "Fix Grammar", ttl_ms: 0 },
+                AiHudCall { msg: "", ttl_ms: 0 },
+            ]
+        }
+    }
+}
+
+test "demo paste commands and live result-mode commands do not show the floating running HUD" {
+    provide { std.sys.Host, HttpSimStore, AiHudLogStore, AppTest } {
+        provide { Http.Sim, AiHudNotifySpy } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+
+            // Demo paste uses the panel toast only.
+            let demo_st = test_launcher(ViewMode.Root, true)
+            demo_st.visible = true
+            demo_st.catalog.exts = ExtRegistry.demo()
+            demo_st.input.context_sel = "teh quick fox"
+            let fix = ExtRegistry.find_uri(demo_st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+            app_ai_launch(mut demo_st, mut vs, host, fix, "", 100)
+            assert demo_st.overlay.toast == "Replaced"
+            assert !demo_st.live.ai.paste_hud && AiHudLog.calls().len() == 0
+
+            // Live result-mode command opens Chat instead of popping a floating HUD.
+            let live_st = aih_live_launcher(true)
+            let explain = ExtRegistry.find_uri(live_st.catalog.exts, "ext:ai/explain") ?? return ()
+            app_ai_start(mut live_st, mut vs, host, explain, "", "some text", "Notes", 200)
+            assert live_st.mode is ViewMode.Chat && app_ai_result_open(live_st)
+            assert !live_st.live.ai.paste_live && !live_st.live.ai.paste_hud
+            assert AiHudLog.calls().len() == 0
+        }
+    }
+}

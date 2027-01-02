@@ -180,6 +180,12 @@ static void test_toast_allowed(void) {
     assert(!tray_toast_allowed(0u, 1u));
     assert(!tray_toast_allowed(1u, 0u));
     assert(!tray_toast_allowed(1u, 2u));
+
+    // Empty dismiss requests and persistent (ttl_ms == 0) running HUDs do not queue tray balloons.
+    assert(!tray_toast_should_post(0u, 0u));
+    assert(!tray_toast_should_post(0u, 1800u));
+    assert(!tray_toast_should_post(12u, 0u));
+    assert(tray_toast_should_post(12u, 1800u));
 }
 
 static void test_toggle_guard_blur_bounce(void) {

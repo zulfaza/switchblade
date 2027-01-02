@@ -10,7 +10,9 @@ priv fn app_handle_camera_key(mut st: LauncherState, mut vs: LauncherViewState, 
         app_escape_to_root(mut st, mut vs, host)
     } else if cmd && key == 'c' {
         if CameraState.has_scan(st.live.cam) {
+            let before_seq = st.overlay.copy_seq
             app_camera_copy_scan(mut st, host, now_ns)
+            app_finish_copy_shortcut(mut st, host, before_seq, now_ns)
         }
     } else if cmd && key == 's' {
         app_snap_camera(mut st, host, CameraSnapMode.SaveAndCopy, now_ns)
@@ -25,6 +27,12 @@ priv fn app_handle_camera_key(mut st: LauncherState, mut vs: LauncherViewState, 
             }
         }
     }
+}
+
+priv fn app_step_clip_filter(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, backward: bool) needs { AppServices, std.sys.Clock } {
+    let _ = app_clear_system_confirm(mut st)
+    st.input.clip_filter = if backward { clip_filter_prev(st.input.clip_filter) } else { clip_filter_next(st.input.clip_filter) }
+    app_refresh_results(mut st, mut vs, host)
 }
 
 priv fn app_handle_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, shift: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
@@ -90,9 +98,7 @@ priv fn app_handle_tab(mut st: LauncherState, mut vs: LauncherViewState, host: H
         let to_disk = !storage_is_disk_path(st.storage.page.path)
         app_storage_switch_root(mut st, mut vs, host, to_disk, now_epoch_s())
     } else if st.mode is ViewMode.Clipboard {
-        let _ = app_clear_system_confirm(mut st)
-        st.input.clip_filter = if shift { clip_filter_prev(st.input.clip_filter) } else { clip_filter_next(st.input.clip_filter) }
-        app_refresh_results(mut st, mut vs, host)
+        app_step_clip_filter(mut st, mut vs, host, shift)
     } else if st.mode is ViewMode.Emoji {
         app_step_emoji_category(mut st, host, !shift)
         vs.hover_row = .None
@@ -267,21 +273,27 @@ priv fn root_selected_win_size(st: LauncherState) -> Option<u64> {
     if root_selected_kind(st) is .Some(DisplayRowKind.Command) && win_size_is_cmd_slug(st.rows[st.selected].uri_key) { .Some(st.selected) } else { .None }
 }
 
-/// True when the active plugin view (or its open Actions menu) binds `(key, m)` to an action,
-/// so global `⌘⇧` view-switch chords yield to the shortcut shown for that action.
+/// True when the active plugin view or selected inline Root result (or its open Actions menu)
+/// binds `(key, m)` to an action, so global `⌘⇧` view-switch chords yield to that shortcut.
 priv fn plugin_claims_global_chord(st: LauncherState, key: u32, m: KeyMods) -> bool {
-    if !(st.mode is ViewMode.Plugin) || (st.live.plugin.pending_confirm is .Some) { return false }
+    let in_plugin = st.mode is ViewMode.Plugin && (st.live.plugin.pending_confirm is .None)
+    let in_inline = !st.overlay.dev_inspect.open && (root_selected_kind(st) is .Some(DisplayRowKind.PluginInline))
+    if !in_plugin && !in_inline { return false }
     if st.overlay.actions.open {
         let label = actions_shortcut_label(key, m)
         return label.len() > 0 && (actions_find_shortcut(st.overlay.actions, label) is .Some)
     }
-    plugin_shortcut_action(st.live.plugin, st.selected, key, m) is .Some
+    if in_plugin {
+        return plugin_shortcut_action(st.live.plugin, st.selected, key, m) is .Some
+    }
+    let row = st.rows[st.selected]
+    plugin_inline_shortcut_action(st.live.plugin_root, row.plugin_uri, row.plugin_item_id, key, m) is .Some
 }
 
 priv fn app_try_global_chord(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if !m.cmd || m.alt || m.ctrl { return false }
     if !m.shift && key == 'q' {
-        if st.mode is ViewMode.Windows { return false }
+        if st.mode is ViewMode.Windows && !win_layout_editor_open(st) { return false }
         st.should_quit = true
     } else if m.only_cmd() && key == 'w' && st.platform.is_macos() {
         if st.mode is ViewMode.Tabs | ViewMode.Windows { return false }
@@ -291,7 +303,9 @@ priv fn app_try_global_chord(mut st: LauncherState, mut vs: LauncherViewState, h
             return false
         }
         if m.shift && plugin_claims_global_chord(st, key, m) { return false }
+        let opening_clip = target is ViewMode.Clipboard && !(st.mode is ViewMode.Clipboard)
         app_toggle_mode(mut st, mut vs, host, target)
+        if opening_clip && st.mode is ViewMode.Clipboard { app_record_global_launch(mut st, "cmd:clipboard") }
     } else if m.shift && key == 'p' {
         if plugin_claims_global_chord(st, key, m) { return false }
         if st.rt.dev_mode || st.rt.pin_dev {
@@ -330,9 +344,11 @@ priv fn app_try_cmd_chord(mut st: LauncherState, mut vs: LauncherViewState, host
             app_exec_timer_action(mut st, host, RowActionKind.TimerClearDone, 0, now_ns)
         }
     } else if key == 'c' && st.mode is ViewMode.Root && st.overlay.dev_inspect.open {
+        let before_seq = st.overlay.copy_seq
         if m.shift { app_dev_inspect_copy_all(mut st, host, now_ns) } else { app_dev_inspect_copy_field(mut st, host, now_ns) }
+        app_finish_copy_shortcut(mut st, host, before_seq, now_ns)
     } else if key == 'c' && app_copy_shortcut_action(st, m.shift) is .Some(copy_act) {
-        app_dispatch_picked_action(mut st, mut vs, host, copy_act, 0, now_ns)
+        app_dispatch_copy_shortcut(mut st, mut vs, host, copy_act, 0, now_ns)
     } else if !m.shift && key == 'j' && st.mode is ViewMode.Chat {
         app_chat_graduate(mut st, host)
     } else if !m.shift && key == 'j' && root_selected_kind(st) is .Some(DisplayRowKind.OpenCodeSession) {
@@ -609,6 +625,8 @@ priv fn app_run_key(mut st: LauncherState, mut vs: LauncherViewState, host: Host
         ()
     } else if st.mode is ViewMode.Weather && weather_scene_key(mut st, key, m) {
         ()
+    } else if app_try_accept_inline_ghost(mut st, mut vs, host, key, m) {
+        ()
     } else if app_try_query_edit_key(mut st, mut vs, host, key, m, now_ns) {
         ()
     } else if key == KEY_TAB && !(st.mode is ViewMode.Dictionary || st.mode is ViewMode.Translate || st.mode is ViewMode.Scratchpad || st.mode is ViewMode.Plugin) {
@@ -628,7 +646,41 @@ priv fn app_run_key(mut st: LauncherState, mut vs: LauncherViewState, host: Host
     }
 }
 
+/// Accept Root's visible inline ghost completion on plain Right Arrow at the end of the query.
+priv fn app_try_accept_inline_ghost(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, m: KeyMods) -> bool needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if key != KEY_RIGHT || m.cmd || m.ctrl || m.alt || m.shift { return false }
+    if st.overlay.actions.open || !(st.overlay.card is PanelCard.None) || !(st.live.strip_sel is .None) { return false }
+    let suffix = app_root_inline_ghost(st)
+    if suffix.len() == 0 { return false }
+    let n = st.query.len()
+    app_commit_query_edit(mut st, mut vs, host, ti_replace_sel(st.query, n, n, suffix))
+    true
+}
+
+/// Activate a selected Root item that continues into typing on an exact alias or Quicklink keyword + Space.
+priv fn app_try_alias_space(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let target = app_alias_space_target(st) ?? return false
+    st.live.strip_sel = .None
+    match target {
+        AliasSpaceTarget.Command { row_i } => app_activate_root_row(mut st, mut vs, host, row_i, false, now_ns)
+        AliasSpaceTarget.Quicklink { id } => {
+            let ql = quicklink_at(st.catalog.quicklinks, id)
+            app_stage_or_prompt_quicklink(mut st, mut vs, host, ql)
+        }
+        AliasSpaceTarget.Script { id } => {
+            let sc = script_at(st.catalog.scripts, id)
+            app_stage_or_prompt_script(mut st, mut vs, host, sc)
+        }
+        AliasSpaceTarget.Ext { id, stage_arg } => app_run_ext_cmd(mut st, mut vs, host, id, stage_arg, now_ns)
+    }
+    true
+}
+
 priv fn app_handle_text(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ch: i32, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    app_handle_text_input(mut st, mut vs, host, ch, true, now_ns)
+}
+
+priv fn app_handle_text_input(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ch: i32, allow_alias_space: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     vs.text_click = .None
     vs.chat_click = .None
     if st.mode is ViewMode.Storage && st.storage.cleanup.reviewing { return }
@@ -665,6 +717,8 @@ priv fn app_handle_text(mut st: LauncherState, mut vs: LauncherViewState, host: 
             st.live.strip_sel = .None
             st.scope = SearchScope.Files
             app_refresh_results(mut st, mut vs, host)
+        } else if allow_alias_space && ch == ' ' && app_try_alias_space(mut st, mut vs, host, now_ns) {
+            ()
         } else if ch == ' ' && screenshots_space_preview(st) { app_exec_root_action(mut st, mut vs, host, st.selected, RowActionKind.QuickLook, now_ns)
         } else if ch == ' ' && file_preview_space_request(st) {
             let path = st.rows[st.selected].copy_text.clone()

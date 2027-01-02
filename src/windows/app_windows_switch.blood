@@ -11,17 +11,36 @@ priv fn windows_quitting(w: WindowsState, pid: u64) -> bool {
 
 priv fn windows_waiting(w: WindowsState) -> bool { w.quitting.len() > 0 || w.closing.len() > 0 }
 
-/// Move the selection by `delta`, or keep the step until the first window list arrives.
+/// Move the selection by `delta`, or keep the step until the awaited window list arrives.
 priv fn app_windows_step(mut st: LauncherState, delta: i64) {
     let cnt = st.live.windows.filtered.len()
     if cnt > 0 {
-        st.live.windows.selected = windows_step_index(st.live.windows.selected, cnt, delta)
-        st.live.windows.pending_step = if st.live.windows.refresh_pending { st.live.windows.pending_step + delta } else { 0 }
+        if st.live.windows.refresh_pending {
+            if st.live.windows.pending_step is .Some(prev) {
+                let next_step = prev + delta
+                st.live.windows.pending_step = .Some(next_step)
+                st.live.windows.selected = if st.live.windows.committed_steps.len() > 0 {
+                    windows_replay_steps(st.live.windows.items, st.live.windows.filtered, st.live.windows.committed_steps, next_step)
+                } else {
+                    windows_step_index(st.live.windows.selected, cnt, delta)
+                }
+            } else {
+                // Selection was anchored to a specific row (such as End, Home, or arrows); keep
+                // pending_step cleared so the arriving scan preserves the stepped window.
+                st.live.windows.selected = windows_step_index(st.live.windows.selected, cnt, delta)
+            }
+        } else {
+            st.live.windows.selected = windows_step_index(st.live.windows.selected, cnt, delta)
+            st.live.windows.pending_step = .None
+            st.live.windows.committed_steps = []
+        }
         st.selected = st.live.windows.selected
         st.scroll_y = windows_list_viewport(cnt).reveal(st.scroll_y, st.selected)
     } else {
         st.selected = 0
-        st.live.windows.pending_step = st.live.windows.pending_step + delta
+        if st.live.windows.refresh_pending || (st.live.windows.status is WindowsStatus.Loading) {
+            st.live.windows.pending_step = .Some((st.live.windows.pending_step ?? 0) + delta)
+        }
     }
     st.dirty = true
 }
@@ -104,7 +123,11 @@ priv fn app_windows_quit_tick(mut st: LauncherState, host: HostHandle, now_ns: u
     match st.live.windows.quit_scan {
         .Reading => ()
         .Due { at_ns } => if now_ns >= at_ns {
-            if host_windows_request(host) { st.live.windows.quit_scan = .Reading } else {
+            let seq = host_windows_request(host)
+            if seq != 0 {
+                st.live.windows.request_seq = windows_seq_tag(seq)
+                st.live.windows.quit_scan = .Reading
+            } else {
                 st.live.windows.quitting.clear()
                 st.live.windows.closing.clear()
             }

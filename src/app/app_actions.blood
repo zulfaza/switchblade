@@ -25,10 +25,7 @@ priv fn app_reveal_clip_selection(mut st: LauncherState) {
 }
 
 priv fn app_copy_to_clipboard(mut st: LauncherState, host: HostHandle, text: str, msg: str, now_ns: u64) needs { Clipboard } {
-    if !host_write_clipboard_as(host, text, ClipboardWriteKind.Standard) {
-        return app_refuse(mut st, "Couldn’t copy to clipboard", now_ns)
-    }
-    app_set_toast(mut st, msg, now_ns)
+    let _ = app_copy_to_clipboard_ok(mut st, host, text, msg, now_ns)
 }
 
 /// The selected clip's id while the Clipboard view has a selection, so a refilter can follow it.
@@ -45,18 +42,22 @@ priv fn app_selected_clip_id(st: LauncherState) -> Option<ClipId> {
 /// primer opens instead (with `text` on the clipboard); when the paste itself fails `text` is copied
 /// and the toast says so. `label` names the text in toasts; demo and headless runs only toast.
 priv fn app_paste_back_text(mut st: LauncherState, host: HostHandle, text: str, label: str, emoji: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    app_paste_back_text_hide(mut st, host, text, label, emoji, true, now_ns)
+    let _ = app_paste_back_text_hide(mut st, host, text, label, emoji, true, now_ns)
 }
 
-priv fn app_paste_back_text_hide(mut st: LauncherState, host: HostHandle, text: str, label: str, emoji: bool, hide: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+priv fn app_paste_back_text_hide(mut st: LauncherState, host: HostHandle, text: str, label: str, emoji: bool, hide: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
         app_set_toast(mut st, "Pasted $label", now_ns)
+        true
     } else if app_ax_primer_if_untrusted(mut st, host, text, emoji) {
-        ()
+        ax_primer_copied(st.overlay.card)
     } else if host_ax_paste_back(host, text) {
         if hide { app_hide(mut st, host) }
+        true
     } else {
-        app_refuse(mut st, if host_write_clipboard_as(host, text, ClipboardWriteKind.Standard) { "Couldn’t paste · Copied $label" } else { "Couldn’t paste $label" }, now_ns)
+        let copied = host_write_clipboard_as(host, text, ClipboardWriteKind.Standard)
+        app_refuse(mut st, if copied { "Couldn’t paste · Copied $label" } else { "Couldn’t paste $label" }, now_ns)
+        copied
     }
 }
 
@@ -92,7 +93,7 @@ priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str,
     } else if !app_clip_ensure_image_staged(st, path) {
         false
     } else if app_ax_primer_if_untrusted_image(mut st, host, path) {
-        true
+        ax_primer_copied(st.overlay.card)
     } else if host_ax_paste_back_image(host, path) {
         if hide { app_hide(mut st, host) }
         true
@@ -251,7 +252,7 @@ priv fn app_refresh_results(mut st: LauncherState, mut vs: LauncherViewState, ho
         st.selected = 0; st.scroll_y = 0.0
     }
     if st.mode is ViewMode.Tabs { st.live.tabs.selected = 0 }
-    else if st.mode is ViewMode.Windows { st.live.windows.selected = 0 }
+    else if st.mode is ViewMode.Windows { st.live.windows.selected = 0; st.live.windows.pending_step = .None; st.live.windows.committed_steps = [] }
     vs.hover_row = .None
     vs.row_flip = RootRowFlip {}
     vs.pin_drag = PinDrag {}
@@ -278,6 +279,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         app_gif_leave(mut st, host)
     }
     if !(next_mode is ViewMode.CleanKeyboard) { app_clean_unlock(mut st) }
+    if st.mode is ViewMode.Windows && !(next_mode is ViewMode.Windows) { st.live.windows.hover = SwitcherHover.Unanchored }
     app_back_on_enter(mut st, next_mode)
     let from_root = st.mode is ViewMode.Root
     let to_root = next_mode is ViewMode.Root
@@ -337,10 +339,8 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         }
         ViewMode.Tabs => tabs_refresh(mut st.live.tabs, host, st.run_mode(), st.query, now_epoch_s())
         ViewMode.Windows => {
-            st.live.windows.hold = .None
+            windows_clear_hold(mut st.live.windows)
             st.live.windows.same_app_pid = 0
-            st.live.windows.pending_step = 0
-            st.live.windows.commit_on_ready = false
             windows_refresh(mut st.live.windows, host, st.run_mode(), st.query, now_epoch_s())
         }
         ViewMode.MenuItems => menu_items_refresh(mut st.live.menu_items, host, st.run_mode(), st.query, false, now_epoch_s())
@@ -441,22 +441,20 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     // Keep an in-flight Storage scan running while hidden; clear any deferred TCC blur flag.
     st.storage.awaiting_focus = false
     st.panel.last_hidden_ns = std.sys.Clock.now()
+    st.panel.session_seq = st.panel.session_seq + 1
     if st.mode is ViewMode.Camera {
         if st.uses_camera_host() { host_camera_stop(host) }
         CameraState.reset(mut st.live.cam)
         st.mode = ViewMode.Root
         app_sync_panel_resizable(st, host)
     }
-    st.live.windows.hold = .None
-    st.live.windows.pending_step = 0
-    st.live.windows.commit_on_ready = false
+    windows_clear_hold(mut st.live.windows)
     st.live.windows.same_app_pid = 0
     st.panel.blur_deferred = false
     st.panel.pending_show = false
     st.panel.pending_summon_refresh = false
     FocusRetry.reset(mut st.panel.focus_retry)
     st.visible = false
-    st.panel.knobs_open = false
     st.release_cmd()
     let _ = app_clear_system_confirm(mut st)
     if st.screenshots.active { app_leave_screenshots(mut st, host) }
@@ -470,6 +468,7 @@ priv fn app_hide(mut st: LauncherState, host: HostHandle) needs { AppServices, s
     app_resume_hotkeys_after_recorder(mut st, host)
     host_set_visible(host, false)
     app_save_panel_positions(mut st, host)
+    app_usage_flush(mut st)
 }
 
 /// What ⌘K offers for the Root row `row`, before the actions that need the open panel.
@@ -550,7 +549,7 @@ priv fn app_open_actions(mut st: LauncherState, host: HostHandle) needs { AppSer
         }
         ViewMode.Weather => build_weather_actions(st.weather)
         ViewMode.Dictionary => build_dict_actions_for(st.dict, st.platform)
-        ViewMode.Timers => build_timers_view_actions(st.live.timers)
+        ViewMode.Timers => build_timers_view_actions_for(st.live.timers, st.platform, st.live.floating_timer_id)
         ViewMode.Gif => build_gif_actions(st)
         ViewMode.Tabs => build_tabs_view_actions(st.live.tabs)
         ViewMode.Storage => storage_actions(st)
@@ -707,7 +706,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
         SystemAction.OpenSettings => app_enter_mode(mut st, mut vs, host, ViewMode.Settings)
         SystemAction.OpenAppIconStudio => app_enter_mode(mut st, mut vs, host, ViewMode.AppIcon)
         SystemAction.OpenOnboarding => app_enter_mode(mut st, mut vs, host, ViewMode.Onboarding)
-        SystemAction.OpenWhatsNew => app_whats_new_open(mut st, mut vs, host, now_ns)
+        SystemAction.OpenWhatsNew => app_whats_new_open(mut st, host)
         SystemAction.CheckUpdates => app_check_updates(mut st, host, now_ns)
         SystemAction.InstallUpdate => app_install_update(mut st, host, now_ns)
         SystemAction.SendFeedback => app_send_feedback(mut st, host, now_ns)
@@ -787,7 +786,7 @@ priv fn app_run_system_action(mut st: LauncherState, mut vs: LauncherViewState, 
             else { app_set_toast(mut st, "No hidden items", now_ns) }
         }
         SystemAction.EjectAllDisks | SystemAction.ToggleMicMute | SystemAction.KeepAwake | SystemAction.ToggleHiddenFiles | SystemAction.HideOtherApps | SystemAction.UnhideAllApps | SystemAction.QuitFrontmostApp | SystemAction.RestartFrontmostApp | SystemAction.DismissNotifications => app_run_desktop_system_cmd(mut st, mut vs, host, act, now_ns)
-        SystemAction.WindowLeftHalf | SystemAction.WindowRightHalf | SystemAction.WindowTopHalf | SystemAction.WindowBottomHalf | SystemAction.WindowFirstThird | SystemAction.WindowCenterThird | SystemAction.WindowLastThird | SystemAction.WindowFirstTwoThirds | SystemAction.WindowLastTwoThirds | SystemAction.WindowTopLeftQuarter | SystemAction.WindowTopRightQuarter | SystemAction.WindowBottomLeftQuarter | SystemAction.WindowBottomRightQuarter | SystemAction.WindowMaximize | SystemAction.WindowAlmostMaximize | SystemAction.WindowMaximizeWidth | SystemAction.WindowMaximizeHeight | SystemAction.WindowCenter | SystemAction.WindowReasonableSize | SystemAction.WindowRestore | SystemAction.WindowNextDisplay | SystemAction.WindowPreviousDisplay | SystemAction.WindowDisplayBelow | SystemAction.WindowMakeLarger | SystemAction.WindowMakeSmaller | SystemAction.WindowMoveUp | SystemAction.WindowMoveDown | SystemAction.WindowMoveLeft | SystemAction.WindowMoveRight | SystemAction.WindowToggleFullscreen | SystemAction.WindowCenterHalf | SystemAction.WindowCenterThreeFourths | SystemAction.WindowTopCenterSixth | SystemAction.WindowMoveToLeftEdge | SystemAction.WindowMoveToRightEdge | SystemAction.WindowMoveToTopEdge | SystemAction.WindowMoveToBottomEdge | SystemAction.WindowPlace { .. } => app_run_window_system_action(mut st, mut vs, host, act, now_ns)
+        SystemAction.WindowLeftHalf | SystemAction.WindowRightHalf | SystemAction.WindowTopHalf | SystemAction.WindowBottomHalf | SystemAction.WindowFirstThird | SystemAction.WindowCenterThird | SystemAction.WindowLastThird | SystemAction.WindowFirstTwoThirds | SystemAction.WindowLastTwoThirds | SystemAction.WindowTopLeftQuarter | SystemAction.WindowTopRightQuarter | SystemAction.WindowBottomLeftQuarter | SystemAction.WindowBottomRightQuarter | SystemAction.WindowMaximize | SystemAction.WindowAlmostMaximize | SystemAction.WindowMaximizeWidth | SystemAction.WindowMaximizeHeight | SystemAction.WindowCenter | SystemAction.WindowReasonableSize | SystemAction.WindowRestore | SystemAction.WindowNextDisplay | SystemAction.WindowPreviousDisplay | SystemAction.WindowDisplayAbove | SystemAction.WindowDisplayBelow | SystemAction.WindowMakeLarger | SystemAction.WindowMakeSmaller | SystemAction.WindowMoveUp | SystemAction.WindowMoveDown | SystemAction.WindowMoveLeft | SystemAction.WindowMoveRight | SystemAction.WindowToggleFullscreen | SystemAction.WindowCenterHalf | SystemAction.WindowCenterThreeFourths | SystemAction.WindowTopCenterSixth | SystemAction.WindowMoveToLeftEdge | SystemAction.WindowMoveToRightEdge | SystemAction.WindowMoveToTopEdge | SystemAction.WindowMoveToBottomEdge | SystemAction.WindowPlace { .. } => app_run_window_system_action(mut st, mut vs, host, act, now_ns)
         SystemAction.Restart | SystemAction.ShutDown | SystemAction.LogOut | SystemAction.Sleep | SystemAction.ShowDesktop | SystemAction.OpenTrash | SystemAction.SleepDisplays | SystemAction.LockScreen | SystemAction.StartScreenSaver | SystemAction.ToggleDarkMode | SystemAction.EmptyTrash => app_run_session_action(mut st, host, act, now_ns)
     }
 }

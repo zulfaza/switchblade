@@ -17,6 +17,8 @@
 
 // Minimal link stubs for watch_linux*.c (no display or real shell).
 static const char *g_stub_apps_tsv = "";
+static uint64_t g_stub_last_apps_cap = 0u;
+static int g_stub_notify_apps = 0;
 static int g_stub_evict_calls = 0;
 static int g_stub_evict_all = 0;
 static char g_stub_last_evict[WL_PATH_CAP];
@@ -27,7 +29,7 @@ int gui2_linux_collect_app_dirs(const char *home, bool include_missing,
     return 0;
 }
 void gui2_linux_shell_post_menu(uint64_t host, int32_t a, int32_t b) {
-    (void)host; (void)a; (void)b;
+    (void)host; (void)b; if (a == GUI2_MENU_APPS_READY) g_stub_notify_apps++;
 }
 bool gui2_linux_shell_is_headless(uint64_t host) {
     (void)host;
@@ -42,8 +44,9 @@ void gui2_linux_shell_evict_icons(uint64_t host, const uint8_t *path, uint32_t l
     g_stub_last_evict[n] = 0;
 }
 uint64_t gui2_linux_scan_apps_buf(uint8_t *buf, uint64_t cap) {
+    g_stub_last_apps_cap = cap;
     size_t n = strlen(g_stub_apps_tsv);
-    if (n > cap) n = (size_t)cap;
+    if (n > cap) { n = (size_t)cap; while (n > 0 && g_stub_apps_tsv[n - 1] != '\n') n--; }
     if (n > 0) memcpy(buf, g_stub_apps_tsv, n);
     return (uint64_t)n;
 }
@@ -783,6 +786,7 @@ int main(void) {
     test_ancestor_filter_and_symlink_root();
     test_slot_freelist_and_dtype_walk();
     test_lazy_buffers_and_evict_lifecycle();
+    test_apps_scan_capacity_and_drain();
     printf("watch_linux_test: ok\n");
     return 0;
 }

@@ -167,11 +167,24 @@ pub fn SnippetStore.index_of(st: SnippetStore, id: SnippetId) -> Option<u64> {
     }
 }
 
-/// How well `s` answers lowercase query `q_low` (split into `terms`): its keyword exactly or by
-/// prefix first, then its name, then its text; 0 when it does not match.
-priv fn snippet_view_score(s: Snippet, q_low: str, terms: Vec<str>) -> i64 {
-    let kw_low = if s.keyword_lower.len() > 0 { idx_lower(s.keyword_lower) } else { "" }
-    if kw_low.len() > 0 && kw_low == q_low {
+/// Unicode case-folded keyword for search, keeping `keyword_lower` intact for `snip:` keys.
+priv fn snippet_kw_folded(s: Snippet) -> str {
+    if s.keyword_lower.len() == 0 {
+        ""
+    } else if idx_is_lower_ascii(s.keyword_lower) {
+        s.keyword_lower.clone()
+    } else {
+        idx_lower(s.keyword)
+    }
+}
+
+/// How well `s` answers query `q_raw_low` / folded `q_low` (split into `terms`): its exact lowercase
+/// keyword first, then a case-folded keyword match or prefix, then its name, then its text; 0 on miss.
+priv fn snippet_view_score(s: Snippet, q_raw_low: str, q_low: str, terms: Vec<str>) -> i64 {
+    let kw_low = snippet_kw_folded(s)
+    if s.keyword_lower.len() > 0 && s.keyword_lower == q_raw_low {
+        100001
+    } else if kw_low.len() > 0 && kw_low == q_low {
         100000
     } else if kw_low.len() > 0 && kw_low.starts_with(q_low) {
         90000 - kw_low.len().to_i64()
@@ -196,7 +209,7 @@ pub fn SnippetStore.filter(st: SnippetStore, query: str) -> Vec<u64> {
     let terms = split_query_terms(q.text)
     let scored: Vec<(u64, i64)> = []
     for i in tagged {
-        let sc = snippet_view_score(st.items[i], q.text, terms)
+        let sc = snippet_view_score(st.items[i], q.raw, q.text, terms)
         if sc > 0 {
             scored.insert_top_k(move (i, sc), tagged.len(), |a: (u64, i64), b: (u64, i64)| -> bool { a.1 > b.1 })
         }
@@ -481,17 +494,26 @@ priv fn row_from_snippet(s: Snippet, pinned: bool, rc: RankReceipt) -> DisplayRo
 /// Rank snippets for a Root query into `ranked`: the exact keyword (`;sig`) outranks everything but
 /// inline answers, a keyword prefix of two or more bytes comes next, then name matches. Returns how
 /// many matched.
-priv fn rank_root_snippets(mut ranked: Vec<DisplayRow>, snippets: Vec<Snippet>, usage: UsageStore, overrides: OverrideStore, q_low: str, terms: Vec<str>, min_lex: i64, ctx: RootQueryContext) -> u64 {
+priv fn rank_root_snippets(mut ranked: Vec<DisplayRow>, snippets: Vec<Snippet>, usage: UsageStore, overrides: OverrideStore, q_trim: str, q_low: str, terms: Vec<str>, min_lex: i64, ctx: RootQueryContext) -> u64 {
     if !overrides.snippets_in_search { return 0 }
+    let q_raw_low = std.text.lower(q_trim)
+    // Prefer an exact lowercase keyword over a merely case-folded sibling (for example U+00B5 vs U+03BC).
+    let has_exact_raw = for s in snippets {
+        if s.keyword_lower.len() > 0 && s.keyword_lower == q_raw_low && !OverrideStore.is_hidden(overrides, snippet_key(s)) {
+            break true
+        }
+    } else { false }
     let hits: u64 = 0
     for s in snippets {
         let uk = snippet_key(s)
         if !s.meta.enabled || OverrideStore.is_hidden(overrides, uk) { continue }
         let alias_tier = OverrideStore.alias_match_tier(overrides, uk, q_low)
         let has_kw = s.keyword_lower.len() > 0
-        let kw_low = if has_kw { idx_lower(s.keyword_lower) } else { "" }
-        let exact = has_kw && q_low == kw_low
-        let prefix = !exact && has_kw && q_low.len() >= 2 && kw_low.starts_with(q_low)
+        let kw_low = snippet_kw_folded(s)
+        let exact_raw = has_kw && s.keyword_lower == q_raw_low
+        let exact_fold = has_kw && q_low == kw_low
+        let exact = exact_raw || (!has_exact_raw && exact_fold)
+        let prefix = !exact && has_kw && (exact_fold || (q_low.len() >= 2 && kw_low.starts_with(q_low)))
         let nm = if exact || prefix { MatchReceipt {} } else { snippet_name_match(s, terms) }
         if alias_tier > 0 || exact || prefix || nm.lexical_cb >= min_lex {
             let mr = if exact {

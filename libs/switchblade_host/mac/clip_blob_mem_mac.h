@@ -18,28 +18,51 @@ static inline bool sb_clip_blob_save_or_write(const char *full_fs, const void *b
                                               (const uint8_t *)bytes, (uint64_t)len) != 0u;
 }
 
+// Takes ownership of `ref` and returns a read-only, no-copy NSData that releases `ref` on dealloc.
+// Releases `ref` immediately and returns nil if NSData allocation fails.
+static inline NSData *sb_clip_blob_wrap_ref(SbClipBlobRef *ref, const uint8_t *bytes, size_t len) {
+    if (!ref) return nil;
+    if (!bytes || len == 0u) {
+        sb_clip_blob_release(ref);
+        return nil;
+    }
+    NSData *data = [[NSData alloc] initWithBytesNoCopy:(void *)bytes
+                                                length:(NSUInteger)len
+                                           deallocator:^(void *p, NSUInteger n) {
+        (void)p;
+        (void)n;
+        sb_clip_blob_release(ref);
+    }];
+    if (!data) {
+        sb_clip_blob_release(ref);
+        return nil;
+    }
+    return data;
+}
+
+static inline NSData *sb_clip_blob_retain_data(const uint8_t *path, size_t path_len, uint64_t *out_seq) {
+    const uint8_t *bytes = NULL;
+    size_t len = 0u;
+    uint64_t seq = 0u;
+    SbClipBlobRef *ref = sb_clip_blob_retain((const char *)path, path_len, &bytes, &len, &seq);
+    if (!ref) {
+        if (out_seq) *out_seq = 0u;
+        return nil;
+    }
+    NSData *data = sb_clip_blob_wrap_ref(ref, bytes, len);
+    if (out_seq) *out_seq = data ? seq : 0u;
+    return data;
+}
+
 static inline NSData *sb_clip_blob_copy_ns(NSString *path) {
     if (!path || path.length == 0) return nil;
     const char *fs = path.fileSystemRepresentation;
     if (!fs) return nil;
-    size_t len = 0u;
-    uint8_t *buf = sb_clip_blob_copy(fs, strlen(fs), &len);
-    if (!buf) return nil;
-    return [NSData dataWithBytesNoCopy:buf length:len freeWhenDone:YES];
-}
-
-static inline NSData *sb_clip_blob_copy_wiping_data(const uint8_t *path, size_t path_len) {
-    size_t len = 0u;
-    uint8_t *buf = sb_clip_blob_copy((const char *)path, path_len, &len);
-    if (!buf) return nil;
-    return [[NSData alloc] initWithBytesNoCopy:buf length:len deallocator:^(void *bytes, NSUInteger n) {
-        sb_clip_blob_wipe(bytes, (size_t)n);
-        free(bytes);
-    }];
+    return sb_clip_blob_retain_data((const uint8_t *)fs, strlen(fs), NULL);
 }
 
 static inline CGImageSourceRef sb_clip_blob_image_source(const uint8_t *path, size_t path_len) {
-    NSData *data = sb_clip_blob_copy_wiping_data(path, path_len);
+    NSData *data = sb_clip_blob_retain_data(path, path_len, NULL);
     if (!data) return NULL;
     NSDictionary *opts = @{ (__bridge NSString *)kCGImageSourceShouldCache: @NO };
     return CGImageSourceCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)opts);

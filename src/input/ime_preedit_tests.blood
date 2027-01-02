@@ -340,3 +340,102 @@ test "app_ime_cursor_for follows the caret on Applications and Default Currency 
         }
     }
 }
+
+test "app_ime_cursor_for tracks the Quicklink Open With picker filter (#2044)" {
+    provide { std.sys.Host, AppTest } {
+        provide { TextMeasure.Fixed } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Quicklinks, true)
+            st.visible = true
+            QuicklinkEditorState.open_new(mut st.overlay.ql_editor)
+            QuicklinkEditorState.focus_field(mut st.overlay.ql_editor, QuicklinkField.App)
+            assert app_ime_cursor_for(st).active == 0
+
+            app_ql_picker_open(mut st, mut vs)
+            assert ql_picker_open(st)
+            let _ = render_launcher(mut vs, st, FrameOptions { mode: st.mode, scope: st.scope, headless: true }, 1764590400, 1_000_000_000)
+            let field = vs.mode_search ?? ui.Rect.zero()
+            let start = app_ime_cursor_for(st)
+            assert start.active == 1 && start.x == field.x && start.sel_start == 0 && start.sel_end == 0
+
+            for ch: u32 in "safé".chars() {
+                app_handle_text(mut st, mut vs, host, ch.to_i32(), 1000)
+            }
+            let _ = render_launcher(mut vs, st, FrameOptions { mode: st.mode, scope: st.scope, headless: true }, 1764590400, 1_000_000_000)
+            let typed = app_ime_cursor_for(st)
+            assert vs.query_caret_x > 0.0
+            assert typed.active == 1
+            assert typed.x == field.x + vs.query_caret_x
+            assert typed.y >= field.y && typed.y + typed.h <= field.bottom()
+            assert typed.sel_start == 4 && typed.sel_end == 4
+
+            // Moving caret and selection inside the picker updates the IME anchor and UTF-16 range.
+            st.overlay.ql_editor.picker.cursor = 1
+            st.overlay.ql_editor.picker.anchor = 3
+            let _ = render_launcher(mut vs, st, FrameOptions { mode: st.mode, scope: st.scope, headless: true }, 1764590400, 1_000_000_000)
+            let sel = app_ime_cursor_for(st)
+            assert sel.x == field.x + vs.query_caret_x
+            assert sel.sel_start == 1 && sel.sel_end == 3
+
+            // Closing the picker returns IME focus to the Quicklink editor.
+            app_ql_picker_close(mut st, mut vs, .None)
+            assert !ql_picker_open(st) && app_ime_cursor_for(st).active == 0
+            QuicklinkEditorState.focus_field(mut st.overlay.ql_editor, QuicklinkField.Name)
+            let name_r = ql_editor_field_rect(QuicklinkField.Name)
+            let name_cur = app_ime_cursor_for(st)
+            assert name_cur.active == 1 && name_cur.x >= name_r.x && name_cur.y >= name_r.y && name_cur.y + name_cur.h <= name_r.bottom()
+        }
+    }
+}
+
+test "Actions filter keeps the IME cursor active over Translate and Scratchpad (#2085)" {
+    provide { std.sys.Host, OnbPanelSpyStore, AppTest } {
+        provide { OnbPanelSpy } {
+            let host = HostHandle { raw: 1 }
+            for mode in [ViewMode.Translate, ViewMode.Scratchpad] {
+                let vs = LauncherViewState.new()
+                let st = test_launcher(mode, true)
+                st.platform = Platform.MacOS
+                st.headless = false
+                st.visible = true
+                app_handle_text(mut st, mut vs, host, 'h', 100)
+                let body = st.query.clone()
+                app_present(host, mut st, mut vs, 200)
+                assert ime_last_active()
+                let editor_y = OnbPanelSpyControl.last_ime_y()
+
+                app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 300)
+                assert st.overlay.actions.open
+                app_present(host, mut st, mut vs, 400)
+                assert ime_last_active()
+                let (pw, ph) = app_panel_size(st)
+                let field = actions_search_rect_in(st.overlay.actions, pw, ph)
+                assert OnbPanelSpyControl.last_ime_y() == field.y + 7.5
+                assert OnbPanelSpyControl.last_ime_y() != editor_y
+
+                // Subsequent frames must not emit an inactive flicker while Actions stays open.
+                let before_n = OnbPanelSpyControl.ime_active().len()
+                app_present(host, mut st, mut vs, 500)
+                let seq = OnbPanelSpyControl.ime_active()
+                assert seq.len() == before_n + 1 && seq[before_n]
+
+                // Composed input enters the Actions filter without altering the editor text.
+                ime_dispatch_commit(mut st, mut vs, host, "c", true, 600)
+                assert st.overlay.actions.query == "c" && st.query == body
+
+                // Hotkey recording inside the popover still deactivates IME.
+                st.overlay.actions.rec.active = true
+                app_present(host, mut st, mut vs, 700)
+                assert !ime_last_active()
+                st.overlay.actions.rec.active = false
+
+                // Closing Actions restores the editor's IME cursor.
+                ActionsMenuState.close(mut st.overlay.actions)
+                app_present(host, mut st, mut vs, 800)
+                assert ime_last_active()
+                assert OnbPanelSpyControl.last_ime_y() == editor_y
+            }
+        }
+    }
+}

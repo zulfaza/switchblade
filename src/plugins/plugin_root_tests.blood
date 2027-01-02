@@ -743,3 +743,57 @@ test "app_plugin_refresh_widgets skips disabled plugin widgets and closes in-fli
         assert st.live.plugin_root.plugin_widgets[0].trapped
     }
 }
+
+test "pending inline Root search pauses in Files and runs on return (#2062)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        let manifest = """
+schema = 2
+slug = "lookup"
+title = "Lookup"
+wasm = "plugin.wasm"
+
+[[commands]]
+name = "find"
+title = "Find"
+mode = "inline"
+"""
+        let parsed = parse_ext_manifest(manifest, true)
+        assert parsed.ok
+        let seen: Map<str, bool> = Map.new()
+        assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/cfg/extensions/lookup/switchblade.toml", "", "")
+        app_plugin_inline_sync_providers(mut st, host)
+        assert st.live.plugin_root.inline_providers.len() == 1
+        let wasm = pur_seq_wasm([plugin.inline([plugin.item("hit1", "Inline Hit")])])
+        let .Some(inst) = prt_spawn_wasm("lookup", wasm) else { assert false; return () }
+        let id = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin_root.inline_providers[0].instance_id = id
+        st.live.plugin_root.inline_providers[0].inst = .Some(move inst)
+
+        app_handle_text(mut st, mut vs, host, 'q', 1_000_000)
+        let due = st.live.plugin_root.inline_due_ns
+        assert due > 0
+
+        // Enter Files before the debounce deadline; ticking past it neither runs nor drops the query,
+        // and does not ask the event loop to wake repeatedly for the paused deadline.
+        app_handle_key(mut st, mut vs, host, 'f', MOD_CMD, due - 1)
+        assert st.scope is SearchScope.Files
+        assert plugin_inline_next_wait_ms(st, due + 5_000_000) is .None
+        app_plugin_tick(mut st, host, due + 5_000_000)
+        assert st.live.plugin_root.inline_providers[0].last_query == ""
+        assert !st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.PluginInline })
+        assert st.live.plugin_root.inline_due_ns == due
+
+        // Returning to Root with the same query wakes and delivers it on the next tick.
+        app_handle_key(mut st, mut vs, host, 'f', MOD_CMD, due + 6_000_000)
+        assert st.scope is SearchScope.Root && st.query == "q"
+        assert plugin_inline_next_wait_ms(st, due + 6_000_000) == .Some(1)
+        app_plugin_tick(mut st, host, due + 7_000_000)
+        assert st.live.plugin_root.inline_due_ns == 0
+        assert st.live.plugin_root.inline_providers[0].last_query == "q"
+        assert st.rows.any(|r: DisplayRow| -> bool { r.kind is DisplayRowKind.PluginInline && r.title == "Inline Hit" })
+    }
+}

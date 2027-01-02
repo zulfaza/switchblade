@@ -181,8 +181,8 @@ static void test_double_tap_targets_and_vks(void) {
     assert(sb_win_vk_mod_bit(SB_WIN_VK_RWIN) == SB_WIN_MOD_CTRL);
     assert(sb_win_vk_mod_bit('C') == 0u);
     assert(sb_win_vk_mod_bit(SB_WIN_VK_F23) == 0u);
-    assert(sb_win_hyper_vk(0u) == SB_WIN_VK_CAPITAL && sb_win_hyper_vk(1u) == SB_WIN_VK_RCONTROL);
-    assert(sb_win_hyper_vk(2u) == SB_WIN_VK_RMENU && sb_win_hyper_vk(3u) == SB_WIN_VK_RSHIFT && sb_win_hyper_vk(4u) == SB_WIN_VK_CAPITAL);
+    assert(sb_win_hyper_vk(0u) == SB_WIN_VK_CAPITAL && sb_win_hyper_vk(1u) == SB_WIN_VK_RCONTROL && sb_win_hyper_vk(2u) == SB_WIN_VK_RMENU && sb_win_hyper_vk(3u) == SB_WIN_VK_RSHIFT && sb_win_hyper_vk(4u) == SB_WIN_VK_LCONTROL);
+    assert(sb_win_hyper_vk(5u) == SB_WIN_VK_RCONTROL && sb_win_hyper_vk(6u) == SB_WIN_VK_LCONTROL && sb_win_hyper_vk(7u) == SB_WIN_VK_LMENU && sb_win_hyper_vk(8u) == SB_WIN_VK_LSHIFT && sb_win_hyper_vk(9u) == SB_WIN_VK_CAPITAL);
 }
 
 static void test_double_tap_timing_and_repeats(void) {

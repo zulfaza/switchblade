@@ -175,30 +175,34 @@ priv fn ctl_snippets_list_json(store: SnippetStore, usage: SnippetUsage) -> str 
     std.json.encode<Vec<CtlSnippetWire>>(out)
 }
 
-/// Resolve a snippet selector for a change or removal: prefer a case-insensitive keyword match over a name
-/// match so row order can never delete a differently-keyed snippet whose name matches, and refuse
-/// ambiguous matches instead of deleting the first row.
+/// Resolve a snippet selector for a change or removal: prefer a keyword match over a name match so row order
+/// can never delete a differently-keyed snippet whose name matches, prefer exact lowercase before
+/// Unicode case-folding (`idx_lower`), and refuse ambiguous matches instead of deleting the first row.
 priv fn ctl_find_snippet_by_kw(store: SnippetStore, kw: str) -> Result<SnippetId, str> {
-    let low = std.text.lower(std.text.trim(kw))
-    let kw_hit: Option<SnippetId> = .None
-    for s in store.items {
-        if s.keyword_lower.len() > 0 && s.keyword_lower == low {
-            if kw_hit is .Some { return .Err("ambiguous snippet keyword: $kw") }
-            kw_hit = .Some(s.id)
+    let trimmed = std.text.trim(kw)
+    let low = std.text.lower(trimmed)
+    let folded = idx_lower(trimmed)
+    for pass: u64 in 0..4 {
+        let hit: Option<SnippetId> = .None
+        let by_kw = pass < 2
+        for s in store.items {
+            let ok = match pass {
+                0 => s.keyword_lower.len() > 0 && s.keyword_lower == low,
+                1 => s.keyword_lower.len() > 0 && snippet_kw_folded(s) == folded,
+                2 => std.text.lower(s.name) == low,
+                _ => s.name_lower == folded,
+            }
+            if ok {
+                if hit is .Some {
+                    let kind = if by_kw { "keyword" } else { "name" }
+                    return .Err("ambiguous snippet $kind: $kw")
+                }
+                hit = .Some(s.id)
+            }
         }
+        if hit is .Some(id) { return .Ok(id) }
     }
-    if kw_hit is .Some(id) { return .Ok(id) }
-    let name_hit: Option<SnippetId> = .None
-    for s in store.items {
-        if s.name_lower == low {
-            if name_hit is .Some { return .Err("ambiguous snippet name: $kw") }
-            name_hit = .Some(s.id)
-        }
-    }
-    match name_hit {
-        .Some(id) => .Ok(id)
-        .None => .Err("snippet not found: $kw")
-    }
+    .Err("snippet not found: $kw")
 }
 
 priv fn ctl_ok_saved_snippet(store: SnippetStore, usage: SnippetUsage, id: SnippetId) -> str {

@@ -204,6 +204,10 @@ void     switchblade_url_detach(uint64_t host);
 void     switchblade_drop_attach(uint64_t host);
 void     switchblade_drop_detach(uint64_t host);
 
+// Cancellable hidden-state memory trim for persisted clipboard blobs and libmalloc (secret_mac.m).
+void     switchblade_hide_trim_set_hidden(bool hidden);
+void     switchblade_hide_trim_cancel(void);
+
 // Desktop host state & wake-up helpers (desktop_mac.m).
 uint64_t switchblade_desktop_attached_host(uint64_t host);
 uint64_t switchblade_desktop_live_host(uint64_t host);

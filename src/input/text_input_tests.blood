@@ -262,3 +262,179 @@ test "Option+Backspace and word bounds stop at non-ASCII punctuation (#1019)" {
         assert ti_word_bounds(dash, 7) == (6, 9)
     }
 }
+
+priv fn ghost_test_launcher() -> LauncherState {
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.platform = Platform.MacOS
+    st.overrides.labs_focused_search = false
+    st.overrides.labs_inline_ghost = true
+    st.catalog.cat = CatalogIndex.demo()
+    st.catalog.cmds = builtin_commands()
+    st.catalog.quicklinks = builtin_quicklinks()
+    st.clipboard = ClipboardHistory.demo(1000)
+    st
+}
+
+test "plain Right Arrow at end of Root query accepts visible inline ghost suffix and refreshes results (#2251)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = ghost_test_launcher()
+
+        // Mixed-case suffix preserves the user's typed prefix, matching what is drawn,
+        // and accepting refreshes results and resets selection to row 0.
+        app_commit_query_edit(mut st, mut vs, host, ("open", 4, 4))
+        let open_before = st.rows.len()
+        assert open_before >= 2 && st.rows[0].title == "OpenCode"
+        assert app_root_inline_ghost(st) == "Code"
+        st.selected = 1
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 100)
+        assert st.query == "openCode"
+        assert st.input.query_cursor == 8 && st.input.query_anchor == 8 && !st.input.query_sel_all
+        assert st.selected == 0 && st.rows.len() < open_before
+        assert app_root_inline_ghost(st) == ""
+
+        // Pressing Right Arrow a second time is a no-op.
+        let rows_after = st.rows.len()
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 110)
+        assert st.query == "openCode" && st.input.query_cursor == 8 && st.input.query_anchor == 8
+        assert st.rows.len() == rows_after
+
+        // Accepting a shared prefix produces the exact same refreshed rows as typing the full query.
+        app_commit_query_edit(mut st, mut vs, host, ("cal", 3, 3))
+        assert st.rows.len() >= 2
+        let suffix = app_root_inline_ghost(st)
+        assert suffix.len() > 0
+        let want = "cal$suffix"
+        st.selected = 1
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 120)
+        assert st.query == want
+        assert st.input.query_cursor == want.len() && st.input.query_anchor == want.len()
+        assert !st.input.query_sel_all && st.selected == 0
+        let ref_vs = LauncherViewState.new()
+        let ref_st = ghost_test_launcher()
+        app_commit_query_edit(mut ref_st, mut ref_vs, host, (want.clone(), want.len(), want.len()))
+        assert st.rows.len() == ref_st.rows.len()
+        for i: u64 in 0..st.rows.len() {
+            assert st.rows[i].title == ref_st.rows[i].title
+        }
+    }
+}
+
+test "Right Arrow ignores inline ghost for mid-query caret, selections, modifiers, and IME preedit (#2251)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = ghost_test_launcher()
+
+        app_commit_query_edit(mut st, mut vs, host, ("saf", 3, 3))
+        assert app_root_inline_ghost(st) == "ari"
+
+        // Caret in the middle moves right instead of accepting.
+        st.input.query_cursor = 1
+        st.input.query_anchor = 1
+        app_sync_query_metrics(mut st, host)
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 100)
+        assert st.query == "saf" && st.input.query_cursor == 2 && st.input.query_anchor == 2
+
+        // Select-all collapses selection to the end instead of accepting.
+        app_handle_key(mut st, mut vs, host, 'a', MOD_CMD, 110)
+        assert st.input.query_sel_all && app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 120)
+        assert st.query == "saf" && !st.input.query_sel_all
+        assert st.input.query_cursor == 3 && st.input.query_anchor == 3
+
+        // Partial forward selection ending at query end collapses instead of accepting.
+        st.input.query_anchor = 1
+        st.input.query_cursor = 3
+        app_sync_query_metrics(mut st, host)
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 130)
+        assert st.query == "saf" && st.input.query_cursor == 3 && st.input.query_anchor == 3
+
+        // Modified Right Arrow never accepts.
+        for mod_bits in [MOD_SHIFT, MOD_ALT, MOD_CMD, MOD_CTRL] {
+            st.input.query_cursor = 3
+            st.input.query_anchor = 3
+            app_sync_query_metrics(mut st, host)
+            app_handle_key(mut st, mut vs, host, KEY_RIGHT, mod_bits, 140)
+            assert st.query == "saf"
+        }
+
+        // Active IME preedit suppresses ghost and ignores Right Arrow.
+        st.input.preedit = QueryPreedit { marked: "a", cursor: 1, preview: "safa", preview_w: 40.0, x0: 30.0, x1: 40.0, caret_x: 40.0 }
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 150)
+        assert st.query == "saf" && st.input.preedit.marked == "a"
+    }
+}
+
+test "Right Arrow ignores inline ghost when disabled, hidden, obstructed, or outside Root (#2251)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = ghost_test_launcher()
+
+        app_commit_query_edit(mut st, mut vs, host, ("saf", 3, 3))
+        assert app_root_inline_ghost(st) == "ari"
+
+        // Setting disabled.
+        st.overrides.labs_inline_ghost = false
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 100)
+        assert st.query == "saf"
+        st.overrides.labs_inline_ghost = true
+
+        // Open Actions menu consumes keys without accepting.
+        app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 110)
+        assert st.overlay.actions.open
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 120)
+        assert st.query == "saf"
+        app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 130)
+        assert !st.overlay.actions.open
+
+        // Files scope and Dev Inspector do not draw or accept inline ghost.
+        st.scope = SearchScope.Files
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 140)
+        assert st.query == "saf"
+        st.scope = SearchScope.Root
+
+        st.overlay.dev_inspect.open = true
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 150)
+        assert st.query == "saf"
+        st.overlay.dev_inspect.open = false
+
+        // Staged quicklink argument does not draw or accept inline ghost.
+        let ql = quicklink_at(st.catalog.quicklinks, QuicklinkId { raw: 0 })
+        st.input.active_arg = .Some(StagedRootArg.Quicklink { ql })
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 160)
+        assert st.query == "saf"
+        st.input.active_arg = .None
+
+        // Inline answer top row does not draw or accept inline ghost.
+        st.rows = [DisplayRow { kind: DisplayRowKind.Calc, title: "safari", subtitle: "", kind_label: "Calculator", copy_text: "safari" }]
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 170)
+        assert st.query == "saf"
+
+        // No matching suffix.
+        app_commit_query_edit(mut st, mut vs, host, ("zzzz", 4, 4))
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 180)
+        assert st.query == "zzzz"
+
+        // Non-Root mode (even if stale Root rows remain).
+        app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+        app_set_query_plain(mut st, "saf")
+        app_sync_query_metrics(mut st, host)
+        st.rows = [DisplayRow { kind: DisplayRowKind.App, title: "Safari", subtitle: "", kind_label: "Application", copy_text: "" }]
+        assert app_root_inline_ghost(st) == ""
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 190)
+        assert st.query == "saf"
+    }
+}

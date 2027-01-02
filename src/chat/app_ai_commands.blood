@@ -1,17 +1,29 @@
 /// AI Commands controller: runs a prompt extension command against the OpenCode server Ask AI uses.
 /// A hidden-panel hotkey reads the selection through Accessibility at run time. Paste commands
-/// silently replace the selected text on completion; result commands open the answer
-/// in the Ask AI view. Each run gets its own session, deleted afterwards unless continued in Chat.
+/// show a floating HUD while running, replace the selected text on completion, and confirm briefly;
+/// result commands open the answer in the Ask AI view. Each run gets its own session, deleted
+/// afterwards unless continued in Chat.
 namespace switchblade
 
+priv const AI_TOAST_OK_MS: u64 = 1800
 priv const AI_TOAST_ERR_MS: u64 = 2400
 
+/// Dismiss our own persistent running HUD if one is currently shown, leaving unrelated toasts alone.
+priv fn app_ai_dismiss_hud(mut st: LauncherState, host: HostHandle) needs { Notify } {
+    if st.live.ai.paste_hud {
+        st.live.ai.paste_hud = false
+        if st.is_live() { host_ai_toast(host, "", 0) }
+    }
+}
+
 /// Show `msg` where the user is looking: the panel toast while it is visible (and in demo or headless
-/// runs), else the floating toast.
+/// runs), else the floating toast. Dismisses any active persistent running HUD when routing to the panel.
 priv fn app_ai_notify(mut st: LauncherState, host: HostHandle, msg: str, ttl_ms: u64, now_ns: u64) needs { Notify } {
     if st.visible || !st.is_live() {
+        app_ai_dismiss_hud(mut st, host)
         app_set_toast(mut st, msg, now_ns)
     } else {
+        st.live.ai.paste_hud = ttl_ms == 0 && msg.len() > 0
         host_ai_toast(host, msg, ttl_ms)
     }
     if ttl_ms == AI_TOAST_ERR_MS { app_mark_refused(mut st) }
@@ -143,7 +155,7 @@ priv fn app_ai_start(mut st: LauncherState, mut vs: LauncherViewState, host: Hos
     if paste {
         st.live.ai.paste_chat = chat
         if !st.is_live() {
-            app_set_toast(mut st, "Pasted ${cmd.title}", now_ns)
+            app_set_toast(mut st, AI_PASTE_DONE_TOAST, now_ns)
         } else {
             // Selection runs may already be hidden after handing key back.
             st.live.ai.paste_live = true
@@ -152,6 +164,7 @@ priv fn app_ai_start(mut st: LauncherState, mut vs: LauncherViewState, host: Hos
                     st.panel.reset_to_root_on_show = true
                     app_hide(mut st, host)
                 }
+                app_ai_notify(mut st, host, ai_paste_running_toast(cmd.title), 0, now_ns)
             } else {
                 app_ai_end_paste(mut st, host)
                 app_ai_notify(mut st, host, oc_conn_error_msg(st.live.http.oc.status.conn, "OpenCode server isn't reachable"), AI_TOAST_ERR_MS, now_ns)
@@ -235,7 +248,7 @@ priv fn app_ai_continue_in_chat(mut st: LauncherState, host: HostHandle, now_ns:
 
 /// Retry an AI command run's first turn with its expanded prompt: with its model and tool rules while
 /// the result shows, as a plain Ask AI turn once it was continued in Chat.
-priv fn app_ai_retry(mut st: LauncherState, host: HostHandle, sid: str, prompt: str) needs { Http } {
+priv fn app_ai_retry(mut st: LauncherState, host: HostHandle, sid: str, prompt: str) needs { Http, Notify } {
     app_ai_cancel_paste(mut st, host)
     if !st.is_live() { return () }
     let dir = st_user_home(st)
@@ -292,9 +305,10 @@ priv fn app_ai_end_paste(mut st: LauncherState, host: HostHandle) needs { Http }
 }
 
 /// Cancel a background paste run or translation (a newer run or an Ask AI turn needs the wire).
-priv fn app_ai_cancel_paste(mut st: LauncherState, host: HostHandle) needs { Http } {
+priv fn app_ai_cancel_paste(mut st: LauncherState, host: HostHandle) needs { Http, Notify } {
     st.live.ai.awaiting = .None
     if st.live.ai.paste_live { app_ai_end_paste(mut st, host) }
+    app_ai_dismiss_hud(mut st, host)
     app_tr_cancel(mut st, host)
 }
 
@@ -314,9 +328,11 @@ priv fn app_ai_apply_wire(mut st: LauncherState, host: HostHandle, evs: Vec<OcEv
         } else {
             let pasted = host_ai_paste_back(host, txt)
             app_ai_end_paste(mut st, host)
-            if !pasted {
+            if pasted {
+                app_ai_notify(mut st, host, AI_PASTE_DONE_TOAST, AI_TOAST_OK_MS, now_ns)
+            } else {
                 let msg = if host_write_clipboard(host, txt) {
-                    ai_paste_fallback_toast(host_ax_is_trusted(), st.platform.mod_symbol())
+                    ai_paste_fallback_toast(host_ax_is_trusted())
                 } else {
                     "Couldn’t copy to clipboard"
                 }

@@ -1,6 +1,6 @@
 /// Pure inline arithmetic calculator for Switchblade.
 /// Supports + - * / % ^ (right-associative), unary +/-, parentheses, decimals, base literals (0x/0b/0o),
-/// math functions (sqrt..round, min, max), constants (pi/π, tau/τ, e), postfix n! / squared / cubed,
+/// math functions (sqrt..round, min, max, sum, avg, median), constants (pi/π, tau/τ, e), postfix n! / squared / cubed,
 /// prefix multipliers (half/quarter/third/double/triple), percentage phrases, base conversions,
 /// thousands separators (, and _), magnitude suffixes, and natural operator words.
 namespace switchblade
@@ -99,7 +99,9 @@ priv fn parse_term(mut p: CalcParser) -> Option<CalcVal> {
                         break ()
                     }
                 } else if acc.unit is .None && rv.unit is .None && rem_f64(acc.value, rv.value) is .Some(rm) {
-                    acc = CalcVal { value: rm, from_pct: false, scale: if rm == 0.0 { 0.0 } else { calc_val_scale(acc) } }
+                    let exact_int = acc.value == trunc_f64(acc.value) && rv.value == trunc_f64(rv.value)
+                    let scale = if rm == 0.0 { 0.0 } else if exact_int { rm.abs() } else { std.num.max(calc_val_scale(acc), rm.abs()) }
+                    acc = CalcVal { value: rm, from_pct: false, scale }
                 } else {
                     ok = false
                     break ()
@@ -199,6 +201,9 @@ priv fn parse_postfix(mut p: CalcParser) -> Option<CalcVal> {
             p.pos = p.pos + 1
             val = val * CALC_RAD_PER_DEG
             scale = scale * CALC_RAD_PER_DEG
+            from_pct = false
+        } else if tok is CalcTok.Radian {
+            p.pos = p.pos + 1
             from_pct = false
         } else { break () }
     }
@@ -341,6 +346,29 @@ priv fn calc_find_what_pct_sep(sq: str) -> Option<(u64, u64)> {
     .None
 }
 
+/// Strip a single trailing percent marker (`%`, ` percent`, or ` percentage`) ending at `end`.
+priv fn calc_strip_pct_suffix(sq: str, end: u64) -> Option<u64> {
+    if end >= 1 && calc_pct_word_len(sq, end - 1) == 1 { return .Some(end - 1) }
+    if end >= 8 && sq.byte(end - 8) == ' ' && calc_pct_word_len(sq, end - 7) == 7 { return .Some(end - 8) }
+    if end >= 11 && sq.byte(end - 11) == ' ' && calc_pct_word_len(sq, end - 10) == 10 { return .Some(end - 11) }
+    .None
+}
+
+/// Match a full squashed reverse-percentage query `<part> is <rate><pct> of what[?]`,
+/// returning `(part_end, rate_end)` where `rate` begins at `part_end + 4`.
+priv fn calc_find_rev_pct(sq: str) -> Option<(u64, u64)> {
+    let end = if sq.len() > 0 && sq.byte(sq.len() - 1) == '?' {
+        std.text.rskip_bytes(sq, sq.len() - 1, std.text.is_ascii_space)
+    } else {
+        sq.len()
+    }
+    if end < 8 || !sq[0..end].ends_with(" of what") { return .None }
+    let rate_end = calc_strip_pct_suffix(sq, end - 8) ?? return .None
+    let is_pos = std.text.find_sub_in(sq, 0, rate_end, " is ") ?? return .None
+    if is_pos == 0 || is_pos + 4 >= rate_end { return .None }
+    .Some((is_pos, rate_end))
+}
+
 priv fn calc_chg_pct_pfx_len(sq: str) -> u64 {
     let pw = calc_pct_word_len(sq, 0)
     if pw == 0 || pw + 1 >= sq.len() || sq.byte(pw) != ' ' { return 0 }
@@ -374,6 +402,15 @@ priv fn calc_eval_special(trimmed: str, style: NumberStyle) -> Option<CalcAnswer
         let pct = (a.value / b.value) * 100.0
         if !is_finite_f64(pct) { return .None }
         return .Some(CalcAnswer { expr: trimmed.clone(), formatted: "${format_calc_number(pct)}%", raw_value: pct })
+    }
+    if calc_find_rev_pct(sq) is .Some((part_end, rate_end)) {
+        let part = calc_eval_sub(sq[0..part_end], true, style) ?? return .None
+        let rate = calc_eval_sub(sq[(part_end + 4)..rate_end], true, style) ?? return .None
+        if rate.from_pct || rate.value == 0.0 { return .None }
+        let whole = (part.value / rate.value) * 100.0
+        if !is_finite_f64(whole) { return .None }
+        let out = if whole == 0.0 { 0.0 } else { whole }
+        return .Some(CalcAnswer { expr: trimmed.clone(), formatted: format_calc_number(out), raw_value: out })
     }
     let chg_len = calc_chg_pct_pfx_len(sq)
     if chg_len > 0 {

@@ -165,3 +165,138 @@ test "plugin grid handles Home, End, PageUp, PageDown, Ctrl+N/P, and Cmd+Up/Down
         assert st.selected == 99
     }
 }
+
+test "inline Root action bound to Cmd+Shift+E beats the global Emoji chord (#2083)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        assert prr_setup_inline_row(mut st, host, [
+            plugin.action("open", "Open"),
+            plugin.action("export", "Export", shortcut: "primary+shift+e"),
+            plugin.action("pin", "Pin", shortcut: "primary+shift+p"),
+        ])
+        let e_key: u32 = 'e'
+        let p_key: u32 = 'p'
+        let now: u64 = 1_000_000_000
+        for key in [e_key, p_key] {
+            for open_menu in [false, true] {
+                now += 1_000_000_000
+                if open_menu {
+                    app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, now)
+                    assert st.overlay.actions.open
+                }
+                let before = ptt_log_count(st.live.plugin_root.inline_providers[0].inst)
+                app_handle_key(mut st, mut vs, host, key, MOD_CMD | MOD_SHIFT, now + 1_000_000)
+                assert st.mode is ViewMode.Root
+                assert !st.overlay.actions.open
+                assert ptt_log_count(st.live.plugin_root.inline_providers[0].inst) == before + 1
+            }
+        }
+
+        // Unbound Cmd+Shift+E still switches to Emoji.
+        let st_unbound = test_launcher(ViewMode.Root, true)
+        assert prr_setup_inline_row(mut st_unbound, host, [plugin.action("open", "Open")])
+        let before_unbound = ptt_log_count(st_unbound.live.plugin_root.inline_providers[0].inst)
+        app_handle_key(mut st_unbound, mut vs, host, 'e', MOD_CMD | MOD_SHIFT, 9_000_000_000)
+        assert st_unbound.mode is ViewMode.Emoji
+        assert ptt_log_count(st_unbound.live.plugin_root.inline_providers[0].inst) == before_unbound
+    }
+}
+
+test "editing a plugin form field after wheel scrolling reveals the focused field (#2162)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        let vs = LauncherViewState.new()
+        let fields: Vec<plugin.FormField> = []
+        fields.push(.Text { id: "t0", label: "Field-0", placeholder: "", value: "", error: "" })
+        fields.push(.Secret { id: "s1", label: "Secret-1", placeholder: "", error: "" })
+        for i: u64 in 2..12 {
+            fields.push(.Text { id: "t$i", label: "Field-$i", placeholder: "", value: "", error: "" })
+        }
+        let wasm = pur_seq_wasm([plugin.form(fields)])
+        app_plugin_spawn_bytes(mut st, mut vs, host, pur_meta(), wasm.view_of(), 1_000_000)
+
+        // Type into the first field, scroll it above the viewport, then type again.
+        app_handle_text(mut st, mut vs, host, 'a', 2_000_000)
+        app_handle_host_scroll(mut st, mut vs, 0.0, -10.0, 3_000_000)
+        app_handle_host_scroll(mut st, mut vs, 0.0, -10.0, 4_000_000)
+        assert st.live.plugin.form_first == 2 && !pur_screen(st).contains("Field-0")
+        app_handle_text(mut st, mut vs, host, 'b', 5_000_000)
+        assert plugin_form_get_value(st.live.plugin, "t0") == .Some(.Text("ab"))
+        assert st.live.plugin.form_first == 0
+        let after_type = pur_screen(st)
+        assert after_type.contains("Field-0") && after_type.contains("ab")
+
+        // Backspace also brings an off-screen focused field back into view.
+        app_handle_host_scroll(mut st, mut vs, 0.0, -10.0, 6_000_000)
+        assert st.live.plugin.form_first == 1
+        app_plugin_form_backspace(mut st, host, KeyMods {}, 7_000_000)
+        assert plugin_form_get_value(st.live.plugin, "t0") == .Some(.Text("a"))
+        assert st.live.plugin.form_first == 0 && pur_screen(st).contains("Field-0")
+
+        // Secret fields do not emit FieldChange, so typing must still reveal them directly.
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 8_000_000)
+        assert st.live.plugin.form_focus == 1
+        app_handle_host_scroll(mut st, mut vs, 0.0, -10.0, 9_000_000)
+        app_handle_host_scroll(mut st, mut vs, 0.0, -10.0, 10_000_000)
+        assert st.live.plugin.form_first == 2 && !pur_screen(st).contains("Secret-1")
+        app_handle_text(mut st, mut vs, host, 'k', 11_000_000)
+        assert plugin_form_get_secret(st.live.plugin, "s1") == "k"
+        assert st.live.plugin.form_first <= 1 && pur_screen(st).contains("Secret-1")
+
+        // Wrapping to the last field and scrolling back up reveals it when typing.
+        app_handle_key(mut st, mut vs, host, KEY_UP, 0, 12_000_000)
+        app_handle_key(mut st, mut vs, host, KEY_UP, 0, 13_000_000)
+        assert st.live.plugin.form_focus == 11 && pur_screen(st).contains("Field-11")
+        for step: u64 in 0..8 {
+            app_handle_host_scroll(mut st, mut vs, 0.0, 10.0, 14_000_000 + step * 1_000_000)
+        }
+        assert st.live.plugin.form_first == 0 && !pur_screen(st).contains("Field-11")
+        app_handle_text(mut st, mut vs, host, 'z', 30_000_000)
+        assert plugin_form_get_value(st.live.plugin, "t11") == .Some(.Text("z"))
+        assert pur_screen(st).contains("Field-11")
+        app_plugin_close(mut st, host)
+    }
+}
+
+test "refreshing a plugin grid with a new column count keeps the preserved selection visible (#2164)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        let vs = LauncherViewState.new()
+        let items = pur_grid_items(36)
+        let wasm = pur_seq_wasm([
+            .Grid(plugin.GridView { columns: 8, items: items.clone(), selected: .Some("g20") }),
+            .Grid(plugin.GridView { columns: 2, items: items.clone(), selected: .None }),
+            .Grid(plugin.GridView { columns: 6, items: items.clone(), selected: .None }),
+            .Grid(plugin.GridView { columns: 6, items: pur_grid_items(48), selected: .None }),
+        ])
+        app_plugin_spawn_bytes(mut st, mut vs, host, pur_meta(), wasm.view_of(), 1_000_000)
+        assert st.selected == 20 && pur_screen(st).contains("Tile 20")
+
+        // Narrowing from 8 to 2 columns moves tile 20 from row 2 to row 10 without an explicit selection.
+        app_plugin_handle_key(mut st, mut vs, host, 'r', KeyMods { cmd: true }, false, 2_000_000)
+        assert st.selected == 20 && plugin_selected_id(st.live.plugin, st.selected) == "g20"
+        let top2 = plugin_content_top(st.live.plugin)
+        let r2 = plugin_grid_tile_rect(2, 20, st.scroll_y, top2)
+        assert r2.y >= top2 && r2.bottom() <= LIST_BOTTOM
+        assert pur_screen(st).contains("Tile 20")
+
+        // Widening back to 6 columns keeps tile 20 inside the viewport.
+        app_plugin_handle_key(mut st, mut vs, host, 'r', KeyMods { cmd: true }, false, 3_000_000)
+        assert st.selected == 20 && plugin_selected_id(st.live.plugin, st.selected) == "g20"
+        let top6 = plugin_content_top(st.live.plugin)
+        let r6 = plugin_grid_tile_rect(6, 20, st.scroll_y, top6)
+        assert r6.y >= top6 && r6.bottom() <= LIST_BOTTOM
+
+        // Refreshing with the same column count and index keeps a manual scroll offset (clamped).
+        st.scroll_y = 0.0
+        app_plugin_handle_key(mut st, mut vs, host, 'r', KeyMods { cmd: true }, false, 4_000_000)
+        assert st.selected == 20 && st.scroll_y == 0.0
+        app_plugin_close(mut st, host)
+    }
+}

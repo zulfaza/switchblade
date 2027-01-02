@@ -16,6 +16,9 @@
 #define THUMB_READY_CAP    128u
 #define THUMB_INFLIGHT_CAP 256u
 #define THUMB_PREVIEW_MAX_PX 1536
+// Bound staged-blob bytes retained by queued async decode jobs so evicted blobs held by pending
+// work cannot grow unboundedly.
+#define THUMB_PENDING_BLOB_MAX_BYTES SB_CLIP_BLOB_MAX_TOTAL
 // Retry failed favicon fetches after a cooldown so offline misses recover without per-frame loops.
 #define THUMB_FAVICON_RETRY_NS (30uLL * 1000000000uLL)
 // Short retry cooldown for missing/evicted encrypted clipboard blobs; re-staging clears it immediately.
@@ -76,7 +79,10 @@ struct SwitchbladeThumbCache {
     uint32_t         failed_next;
     uint64_t         inflight_keys[THUMB_INFLIGHT_CAP];
     uint64_t         inflight_phashes[THUMB_INFLIGHT_CAP];
+    bool             inflight_has_blob[THUMB_INFLIGHT_CAP];
     uint32_t         inflight_count;
+    size_t           pending_blob_bytes;
+    bool             blob_budget_deferred;
     ReadyThumb       ready[THUMB_READY_CAP];
     uint32_t         ready_count;
 };
@@ -242,20 +248,36 @@ static void evict_failed_path_locked(SwitchbladeThumbCache *tc, uint64_t phash) 
     tc->failed_next = (w > 0u) ? (next % w) : 0u;
 }
 
-static bool mark_inflight_locked(SwitchbladeThumbCache *tc, uint64_t key, uint64_t phash) {
+// Non-zero peek result with slot 0 (never a drawable ImageId) indicating an in-flight or
+// pending-upload decode already retains a staged blob.
+#define THUMB_PEEK_INFLIGHT_BLOB (UINT64_C(1) << 63)
+
+static bool mark_inflight_ex_locked(SwitchbladeThumbCache *tc, uint64_t key, uint64_t phash, bool has_blob) {
     for (uint32_t i = 0; i < tc->inflight_count; i++) {
         if (tc->inflight_keys[i] == key) return false;
     }
     if (tc->inflight_count >= THUMB_INFLIGHT_CAP) return false;
     tc->inflight_keys[tc->inflight_count] = key;
     tc->inflight_phashes[tc->inflight_count] = phash;
+    tc->inflight_has_blob[tc->inflight_count] = has_blob;
     tc->inflight_count++;
     return true;
+}
+
+static inline bool mark_inflight_locked(SwitchbladeThumbCache *tc, uint64_t key, uint64_t phash) {
+    return mark_inflight_ex_locked(tc, key, phash, false);
 }
 
 static bool is_inflight_locked(const SwitchbladeThumbCache *tc, uint64_t key) {
     for (uint32_t i = 0; i < tc->inflight_count; i++) {
         if (tc->inflight_keys[i] == key) return true;
+    }
+    return false;
+}
+
+static bool is_inflight_with_blob_locked(const SwitchbladeThumbCache *tc, uint64_t key) {
+    for (uint32_t i = 0; i < tc->inflight_count; i++) {
+        if (tc->inflight_keys[i] == key) return tc->inflight_has_blob[i];
     }
     return false;
 }
@@ -266,6 +288,7 @@ static void clear_inflight_locked(SwitchbladeThumbCache *tc, uint64_t key) {
             tc->inflight_count--;
             tc->inflight_keys[i] = tc->inflight_keys[tc->inflight_count];
             tc->inflight_phashes[i] = tc->inflight_phashes[tc->inflight_count];
+            tc->inflight_has_blob[i] = tc->inflight_has_blob[tc->inflight_count];
             return;
         }
     }
@@ -615,6 +638,21 @@ static void commit_ready_dims_ex(SwitchbladeThumbCache *tc, uint64_t key, uint64
     pthread_mutex_unlock(&tc->mu);
     free(dropped);
     free(rgba);
+    if (wake && tc->host != 0) {
+        (void)blood_ui_post_event(tc->host, SWITCHBLADE_EV_TICK, 0u, SWITCHBLADE_TICK_ANIMATION, 0);
+    }
+}
+
+static void thumb_release_pending_blob_bytes(SwitchbladeThumbCache *tc, size_t blob_len) {
+    if (blob_len == 0u) return;
+    bool wake = false;
+    pthread_mutex_lock(&tc->mu);
+    tc->pending_blob_bytes = (tc->pending_blob_bytes >= blob_len) ? (tc->pending_blob_bytes - blob_len) : 0u;
+    if (tc->blob_budget_deferred && !atomic_load(&tc->shutdown)) {
+        tc->blob_budget_deferred = false;
+        wake = true;
+    }
+    pthread_mutex_unlock(&tc->mu);
     if (wake && tc->host != 0) {
         (void)blood_ui_post_event(tc->host, SWITCHBLADE_EV_TICK, 0u, SWITCHBLADE_TICK_ANIMATION, 0);
     }

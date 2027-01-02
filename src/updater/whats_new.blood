@@ -204,30 +204,100 @@ priv fn whats_new_filter_platform_body(body: str, platform: Platform) -> str {
     bytes_into_str(out)
 }
 
-/// Assemble the Markdown document displayed in the What's New overlay.
-priv fn whats_new_build_markdown(entries: Vec<ChangelogEntry>, from_ver: str, current: str, platform: Platform) -> str {
-    let chosen = whats_new_select_entries(entries, from_ver, current)
-    if chosen.len() == 0 {
+/// Format an ISO `YYYY-MM-DD` date for display (e.g. `2027-01-01` -> `Jan 1, 2027`).
+/// Checks every byte is ASCII before slicing and returns `raw` unchanged otherwise.
+priv fn whats_new_format_date(raw: str) -> str {
+    if raw.len() != 10 { return raw.clone() }
+    for i: u64 in 0..10 {
+        let b = raw.byte(i)
+        if i == 4 || i == 7 {
+            if b != '-' { return raw.clone() }
+        } else if !std.text.is_ascii_digit(b) {
+            return raw.clone()
+        }
+    }
+    let month: u64 = (raw.byte(5) - '0').to_u64() * 10 + (raw.byte(6) - '0').to_u64()
+    let day: u64 = (raw.byte(8) - '0').to_u64() * 10 + (raw.byte(9) - '0').to_u64()
+    if month < 1 || month > 12 || day < 1 || day > 31 { return raw.clone() }
+    let year = raw[0..4].clone()
+    "${month_name(month)} $day, $year"
+}
+
+priv fn wn_platform_name(platform: Platform) -> str {
+    match platform {
+        Platform.MacOS => "macOS"
+        Platform.Linux => "Linux"
+        Platform.Windows => "Windows"
+    }
+}
+
+/// One platform-filtered release ready for display in What's New.
+priv struct WhatsNewRelease {
+    priv version: str
+    priv date: str
+    priv body: str
+}
+
+/// Filter selected entries for `platform`. Uses `summary` only when an entry has no original body;
+/// entries whose entire body targets other platforms are omitted.
+priv fn whats_new_filter_releases(chosen: Vec<ChangelogEntry>, platform: Platform) -> Vec<WhatsNewRelease> {
+    let out: Vec<WhatsNewRelease> = []
+    for e in chosen {
+        let body = if std.text.trim(e.body).len() == 0 {
+            std.text.trim(e.summary)
+        } else {
+            whats_new_filter_platform_body(e.body, platform)
+        }
+        if body.len() > 0 {
+            out.push(WhatsNewRelease {
+                version: e.version.clone(),
+                date: e.date.clone(),
+                body,
+            })
+        }
+    }
+    out
+}
+
+/// Fallback message when What's New has no release notes to show for `platform`.
+priv fn whats_new_empty_message(had_chosen: bool, current: str, platform: Platform) -> str {
+    if !had_chosen {
         return "No offline release notes are included for $current.\n\nPress Return to view release notes on GitHub."
     }
-    let multi = chosen.len() > 1
+    let name = wn_platform_name(platform)
+    "No changes for $name in $current.\n\nPress Return to view full release notes on GitHub."
+}
+
+/// True when each kept release should render its own version header: either multiple releases are
+/// shown, or an upgrade's sole remaining release differs from `current` (e.g. upgrading A -> C
+/// where C only changed another OS, so the top bar says "What's New in C" above B's notes).
+priv fn whats_new_show_headers(releases: Vec<WhatsNewRelease>, from_ver: str, current: str) -> bool {
+    releases.len() > 1 || (releases.len() == 1 && from_ver.len() > 0 && releases[0].version != current)
+}
+
+/// Assemble a plain Markdown document for the selected What's New releases.
+/// Uses `summary` only when an entry has no original body; entries whose entire body targets
+/// other platforms are skipped so no other-OS summary or dangling heading/divider is shown.
+priv fn whats_new_build_markdown(entries: Vec<ChangelogEntry>, from_ver: str, current: str, platform: Platform) -> str {
+    let chosen = whats_new_select_entries(entries, from_ver, current)
+    let kept = whats_new_filter_releases(chosen, platform)
+    if kept.len() == 0 {
+        return whats_new_empty_message(chosen.len() > 0, current, platform)
+    }
+    let show_headers = whats_new_show_headers(kept, from_ver, current)
     let out = std.bytes.Bytes.with_capacity(8192)
-    for i: u64 in 0..chosen.len() {
-        let e = chosen[i]
+    for i: u64 in 0..kept.len() {
+        let r = kept[i]
         if i > 0 { out.push_str("\n\n---\n\n") }
-        if multi {
-            out.push_str("# v${e.version}")
-            if e.date.len() > 0 { out.push_str(" · ${e.date}") }
+        if show_headers {
+            out.push_str("# v${r.version}")
+            if r.date.len() > 0 {
+                let date = whats_new_format_date(r.date)
+                out.push_str(" · $date")
+            }
             out.push_str("\n\n")
         }
-        if e.summary.len() > 0 {
-            out.push_str(e.summary)
-            out.push_str("\n\n")
-        }
-        let filtered = whats_new_filter_platform_body(e.body, platform)
-        if filtered.len() > 0 {
-            out.push_str(filtered)
-        }
+        out.push_str(r.body)
     }
     std.text.trim(bytes_into_str(out))
 }

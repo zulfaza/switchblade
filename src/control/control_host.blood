@@ -291,7 +291,12 @@ priv fn cli_strip_socket_flag(args: Vec<str>) -> (str, Vec<str>, bool) {
     while i < args.len() {
         if accept_flag && args[i] == "--socket" {
             if i + 1 < args.len() {
-                sock = args[i + 1].clone()
+                if std.text.trim(args[i + 1]).len() == 0 {
+                    sock = ""
+                    missing = true
+                } else {
+                    sock = args[i + 1].clone()
+                }
                 i = i + 2
             } else {
                 missing = true
@@ -460,10 +465,33 @@ priv fn cli_remove_args(sub_args: Vec<str>) -> Option<CtlKeywordArgs> {
     .Some(CtlKeywordArgs { keyword: words[0].clone(), confirm: words.len() + 2 < sub_args.len() })
 }
 
+priv fn ctl_posix_has_parent_seg(p: str) -> bool {
+    let start: u64 = 0
+    for i in 0..=p.len() {
+        if i == p.len() || p.byte(i) == '/' {
+            if i - start == 2 && p.byte(start) == '.' && p.byte(start + 1) == '.' {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+/// Join `base` and `tail`, keeping POSIX `..` segments intact so the OS resolves any preceding
+/// directory symlink before stepping to its parent (matching absolute POSIX paths).
+priv fn ctl_join_cli_path(flavor: std.path.PathFlavor, base: str, tail: str) -> str {
+    let joined = std.path.join_in(flavor, base, tail)
+    if flavor is std.path.PathFlavor.Posix && ctl_posix_has_parent_seg(joined) {
+        return joined
+    }
+    std.path.normalize_in(flavor, joined)
+}
+
 /// Resolve a CLI path argument against the caller's `cwd` and `user_home` before sending it over
 /// the control socket, without dereferencing symlinks on the target (so `ctl import` keeps
-/// rejecting symlinked files). Empty or whitespace-only inputs stay empty so handlers report their
-/// normal missing-path error.
+/// rejecting symlinked files) and without lexically collapsing POSIX `..` segments. Empty or
+/// whitespace-only inputs stay empty so handlers report their normal missing-path error.
 priv fn ctl_resolve_cli_path_in(flavor: std.path.PathFlavor, raw: str, cwd: str, user_home: str) -> str {
     let p = std.text.trim(raw)
     if p.len() == 0 { return "" }
@@ -476,7 +504,7 @@ priv fn ctl_resolve_cli_path_in(flavor: std.path.PathFlavor, raw: str, cwd: str,
         let start: u64 = 2
         while start < p.len() && std.path.is_sep_in(flavor, p.byte(start)) { start += 1 }
         let tail = p[start..p.len()].clone()
-        return std.path.normalize_in(flavor, std.path.join_in(flavor, base, tail))
+        return ctl_join_cli_path(flavor, base, tail)
     }
     if win {
         if std.path.is_fully_qualified_win(p) || cwd.len() == 0 { return p }
@@ -493,7 +521,7 @@ priv fn ctl_resolve_cli_path_in(flavor: std.path.PathFlavor, raw: str, cwd: str,
         return std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, p))
     }
     if std.path.is_abs_in(flavor, p) || cwd.len() == 0 { return p }
-    std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, p))
+    ctl_join_cli_path(flavor, cwd, p)
 }
 
 priv fn cli_caller_cwd() -> str needs { std.sys.Fs } {

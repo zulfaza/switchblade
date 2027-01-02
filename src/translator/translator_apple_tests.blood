@@ -252,3 +252,120 @@ test "Apple (on-device) on an unsupported OS fails locally without leaking to Op
         }
     }
 }
+
+test "Apple (on-device) hides Detect Language in the source picker and prompts for stale Auto (#2009)" {
+    provide { std.sys.Host, HttpSimStore, AppleTrLogLive, AppTest } {
+        provide { Http.Sim, AppleTrLookup(true, true), AppleTrShell } {
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Translate, false)
+            st.home = "/tmp/sb-apple-tr-detect-test"
+            st.visible = true
+            st.overrides.opencode_enabled = true
+            st.live.translator.apple_available = true
+            st.live.translator.src_lang = TR_LANG_DETECT
+            st.live.translator.dst_lang = TR_DEFAULT_TARGET
+            app_set_query_plain(mut st, "Hello")
+            app_tr_sync(mut st, host, 10)
+
+            // Off: Detect Language is first in the source picker and shown on the pill.
+            let off_items = build_tr_lang_actions(st.live.translator, false)
+            assert off_items.len() == TR_LANG_COUNT
+            assert off_items[0].payload_idx == TR_LANG_DETECT && off_items[0].title == "Detect Language"
+            assert tr_lang_label(st.live.translator, false) == "Detect Language"
+
+            // Switching to Apple with Auto selected keeps text, does not guess, and prompts cleanly.
+            app_exec_translator_action(mut st, host, RowActionKind.TranslateToggleApple, 0, 100)
+            assert st.live.translator.apple_on_device && st.live.translator.src_lang == TR_LANG_DETECT
+            assert st.query == "Hello" && st.live.translator.due_ns == 0
+            let prompt_lbl = tr_lang_label(st.live.translator, false)
+            assert prompt_lbl == "Choose source language"
+            let want_w = (TR_GLOBE + PAD_INNER + view_text_w(prompt_lbl, TYPE_LABEL, 1) + 2.0 * TR_LANG_PAD).ceil()
+            let pill = tr_lang_pill_rect(false, prompt_lbl)
+            assert want_w <= TR_MID - MODE_SEARCH_X * 2.0 && pill.w == want_w
+            assert pill.x >= MODE_SEARCH_X && pill.right() <= tr_swap_rect().x
+            assert tr_source_label(TranslatorState { src_lang: TR_LANG_DETECT, detected: "fr", apple_on_device: true }) == "Choose source language"
+
+            // Opening the source picker on stale Auto omits Detect Language and highlights row 0 without picking.
+            app_tr_open_lang_picker(mut st, false)
+            assert st.overlay.actions.open && st.overlay.actions.all_items.len() == TR_LANG_COUNT - 1
+            assert st.overlay.actions.selected == 0 && st.overlay.actions.scroll == 0
+            for i: u64 in 0..st.overlay.actions.all_items.len() {
+                let row = st.overlay.actions.all_items[i]
+                assert row.payload_idx == i + 1 && row.title != "Detect Language" && row.symbol == "globe"
+            }
+            assert st.live.translator.src_lang == TR_LANG_DETECT
+            ActionsMenuState.close(mut st.overlay.actions)
+
+            // Reopening Translate in Apple mode with saved Auto keeps the prompt and staged text.
+            let reopened = test_launcher(ViewMode.Translate, false)
+            reopened.visible = true
+            reopened.overrides.opencode_enabled = true
+            tr_prefs_decode(mut reopened.live.translator, "v1\tauto\tes\tapple-on-device\n")
+            reopened.input.context_sel = "Hello"
+            app_tr_on_enter(mut reopened, host, 150)
+            assert reopened.live.translator.src_lang == TR_LANG_DETECT && reopened.query == "Hello"
+            assert tr_lang_label(reopened.live.translator, false) == "Choose source language"
+            assert AppleTrLog.take_reqs().len() == 0
+
+            // Offline guard still rejects stale Auto without network or browser fallback.
+            app_tr_handle_key(mut st, host, KEY_RETURN, KeyMods.from_bits(0), 200)
+            assert st.live.translator.status == TrStatus.Failed && st.live.translator.error.contains("Choose a source language")
+            assert AppleTrLog.take_reqs().len() == 0
+
+            // Picking the last language, reopening the picker, and pressing Return keeps it.
+            let last = TR_LANG_COUNT - 1
+            app_tr_open_lang_picker(mut st, false)
+            st.overlay.actions.selected = last - 1
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 300)
+            assert !st.overlay.actions.open && st.live.translator.src_lang == last
+            assert tr_lang_label(st.live.translator, false) == tr_lang_name(last)
+            let seq1 = st.live.translator.seq
+            assert AppleTrLog.take_reqs() == ["$seq1|${tr_lang_code(last)}|es|Hello"]
+
+            app_tr_open_lang_picker(mut st, false)
+            assert st.overlay.actions.selected == last - 1
+            assert st.overlay.actions.scroll == last - ACT_POP_MAX_VISIBLE
+            assert st.overlay.actions.all_items[last - 1].payload_idx == last
+            assert st.overlay.actions.all_items[last - 1].symbol == "checkmark"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 400)
+            assert !st.overlay.actions.open && st.live.translator.src_lang == last
+            assert AppleTrLog.take_reqs().len() == 0
+
+            // Target picker and Swap remain intact (both explicit and from stale Auto).
+            app_tr_open_lang_picker(mut st, true)
+            assert st.overlay.actions.all_items.len() == TR_LANG_COUNT - 1
+            assert st.overlay.actions.selected == TR_DEFAULT_TARGET - 1
+            assert st.overlay.actions.all_items[TR_DEFAULT_TARGET - 1].payload_idx == TR_DEFAULT_TARGET
+            assert st.overlay.actions.all_items[TR_DEFAULT_TARGET - 1].symbol == "checkmark"
+            ActionsMenuState.close(mut st.overlay.actions)
+
+            app_tr_handle_key(mut st, host, 's', KeyMods.from_bits(MOD_CMD), 500)
+            assert st.live.translator.src_lang == TR_DEFAULT_TARGET && st.live.translator.dst_lang == last
+            let _ = AppleTrLog.take_reqs()
+
+            app_tr_set_lang(mut st, host, false, TR_LANG_DETECT, 550)
+            let _ = AppleTrLog.take_reqs()
+            app_tr_handle_key(mut st, host, 's', KeyMods.from_bits(MOD_CMD), 600)
+            assert st.live.translator.src_lang == last && st.live.translator.dst_lang == TR_LANG_ENGLISH
+            let _ = AppleTrLog.take_reqs()
+
+            // Switching off Apple mode restores Detect Language without auto-sending online.
+            st.live.translator.src_lang = TR_LANG_DETECT
+            app_exec_translator_action(mut st, host, RowActionKind.TranslateToggleApple, 0, 700)
+            assert !st.live.translator.apple_on_device && st.live.translator.status == TrStatus.Idle
+            assert st.live.translator.due_ns == 0 && st.query == "Hello"
+            assert tr_lang_label(st.live.translator, false) == "Detect Language"
+            app_tr_open_lang_picker(mut st, false)
+            assert st.overlay.actions.all_items.len() == TR_LANG_COUNT
+            assert st.overlay.actions.selected == 0 && st.overlay.actions.scroll == 0
+            assert st.overlay.actions.all_items[0].payload_idx == TR_LANG_DETECT
+            assert st.overlay.actions.all_items[0].symbol == "checkmark"
+            ActionsMenuState.close(mut st.overlay.actions)
+            app_tr_tick(mut st, host, 700 + TR_PAUSE_NS * 2)
+            assert st.live.translator.status == TrStatus.Idle
+            assert HttpSimControl.requests().len() == 0
+            assert AppleTrLog.take_urls().len() == 0
+        }
+    }
+}

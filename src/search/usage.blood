@@ -1,8 +1,9 @@
 /// Bounded Contrastive Log-Timestamp Frecency & Query Affinity (usage.tsv v2):
 /// - Global frecency U: 10-day half-life, smooth log2 centibits (never saturates at 5 uses)
 /// - Full-query affinity A: 30-day half-life, capped at S_max = 8.0, zero 1..16 prefix write fan-out
-/// - Contrastive override: picking a different result multiplies competing query peers by 2^-1.5 (0.354)
-///   so a 50-launch veteran survives 1 misclick (2.80 > 1.00) and always flips on the 2nd pick (0.99 < 2.00)
+/// - Contrastive override: picking a different result multiplies exact-query rivals by 2^-1.5 (0.354)
+///   so a 50-launch veteran survives 1 misclick (2.80 > 1.00) and always flips on the 2nd pick (0.99 < 2.00);
+///   longer or shorter prefix rivals decay symmetrically by 2^(-1.5 * 2^-diff_chars)
 /// - Conditional Reset Ranking: per-item, per-query, and global (auto-migrates legacy v1 TSV).
 namespace switchblade
 
@@ -10,6 +11,7 @@ priv const USAGE_H_GLOBAL_S: f64 = 864000.0
 priv const USAGE_H_AFF_S: f64 = 2592000.0
 priv const USAGE_AFF_MAX_SCORE: f64 = 8.0
 priv const USAGE_LATCH_THRESHOLD: f64 = 1.85
+priv const USAGE_CONTRASTIVE_HALF_LIVES: f64 = 1.5
 priv const USAGE_MIN_QUERY_LEN: u64 = 2
 priv const USAGE_MAX_QUERY_LEN: u64 = 32
 /// Cap prefix-length decay at 5 extra characters (weight 1/64, max 0.125 at S_max = 8.0) so
@@ -183,8 +185,28 @@ priv fn normalize_usage_key(raw_key: str) -> str {
     }
 }
 
-/// Records one launch of key under query: updates global U, inhibits competing query peers by 0.354,
-/// and updates A[ql, key] capped at S_max = 8.0.
+/// Contrastive inhibition (in affinity half-lives) when `ql` is launched for a rival of `a_q`.
+/// Exact peers lose 1.5 half-lives (x0.354); strictly longer or shorter prefix peers lose
+/// `1.5 * 2^(-diff_chars)` using UTF-8 scalar counts (no byte slicing) so adjacent queries
+/// (`cl` <-> `cli`) recover from mis-launches while distant ones (`cl` <-> `clipboard`) barely move.
+priv fn usage_contrastive_decay_hl(a_q: str, ql: str, ql_chars: u64) -> f64 {
+    if a_q == ql {
+        USAGE_CONTRASTIVE_HALF_LIVES
+    } else if a_q.len() > ql.len() && std.text.starts_with(a_q, ql) {
+        let diff = a_q.char_count() - ql_chars
+        USAGE_CONTRASTIVE_HALF_LIVES * usage_pow2(0.0 - diff.to_f64())
+    } else if ql.len() > a_q.len() && std.text.starts_with(ql, a_q) {
+        let a_chars = a_q.char_count()
+        if a_chars < USAGE_MIN_QUERY_LEN { return 0.0 }
+        let diff = ql_chars - a_chars
+        USAGE_CONTRASTIVE_HALF_LIVES * usage_pow2(0.0 - diff.to_f64())
+    } else {
+        0.0
+    }
+}
+
+/// Records one launch of key under query: updates global U, inhibits competing exact/prefix query
+/// peers (1.5 half-lives exact, `1.5 * 2^-diff_chars` on prefix peers), and updates A[ql, key] capped at S_max = 8.0.
 pub fn UsageStore.record_launch(mut u: UsageStore, raw_key: str, query: str, now_s: i64) {
     let key = normalize_usage_key(raw_key)
     let now_f = now_s.to_f64()
@@ -204,10 +226,14 @@ pub fn UsageStore.record_launch(mut u: UsageStore, raw_key: str, query: str, now
     }
 
     let ql = idx_lower(std.text.trim(query))
-    if ql.char_count() >= USAGE_MIN_QUERY_LEN && ql.len() <= USAGE_MAX_QUERY_LEN {
+    let ql_chars = ql.char_count()
+    if ql_chars >= USAGE_MIN_QUERY_LEN && ql.len() <= USAGE_MAX_QUERY_LEN {
         for i: u64 in 0..u.affs.len() {
-            if u.affs[i].key != key && (u.affs[i].query == ql || std.text.starts_with(u.affs[i].query, ql)) {
-                u.affs[i].rank_ts = u.affs[i].rank_ts - 1.5 * USAGE_H_AFF_S
+            if u.affs[i].key != key {
+                let decay_hl = usage_contrastive_decay_hl(u.affs[i].query, ql, ql_chars)
+                if decay_hl > 0.0 {
+                    u.affs[i].rank_ts = u.affs[i].rank_ts - decay_hl * USAGE_H_AFF_S
+                }
             }
         }
         let found_a: Option<u64> = for i: u64 in 0..u.affs.len() {

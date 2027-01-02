@@ -118,6 +118,7 @@ pub layer CtlRevealPanelSpy: Panel needs { CtlRevealSpyControl } {
     }
     fn upload_image(host: HostHandle, id: u64, rgba: [u8], w: u64, h: u64) -> u64 { let _ = host; let _ = id; let _ = rgba.len(); let _ = w; let _ = h; 0 }
     fn release_image(host: HostHandle, id: u64) { let _ = host; let _ = id }
+    fn peek_thumb(_host: HostHandle, _req: ThumbReq, _spec: str) -> bool { false }
     fn app_icon_path(slug: str) -> str { let _ = slug; "" }
 }
 
@@ -372,5 +373,77 @@ test "ctl run rejects unresolved explicit cmd: and ext: IDs without fallback or 
             let d_ext = json_get(json_parse(r_ext) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
             assert json_str(d_ext, "kind") == "extension" && json_str(d_ext, "key") == "ext:speedtest/run"
         }
+    }
+}
+
+test "ctl mode and deep links select the Dictionary tab matching the requested alias (#2094)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for initial in [DictTab.Definitions, DictTab.Thesaurus, DictTab.Etymology] {
+            let st = test_launcher(ViewMode.Dictionary, true)
+            let vs = LauncherViewState.new()
+            st.dict = DictState.demo()
+            st.dict.tab = initial
+            st.visible = true
+
+            for (alias, want) in [
+                ("etymology", DictTab.Etymology),
+                ("thesaurus", DictTab.Thesaurus),
+                ("etym", DictTab.Etymology),
+                ("dictionary", DictTab.Definitions),
+                ("thesaurus", DictTab.Thesaurus),
+                ("define", DictTab.Definitions),
+            ] {
+                let req = ctl_req_json("mode", CtlModeArgs { mode: alias.clone(), reveal: false })
+                let resp = ctl_dispatch_live(mut st, mut vs, host, req, 100)
+                assert ctl_response_is_ok(resp)
+                let d = json_get(json_parse(resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+                assert json_str(d, "mode") == "dictionary"
+                assert st.mode is ViewMode.Dictionary && st.dict.tab == want
+            }
+
+            for (url, want) in [
+                ("switchblade://mode/thesaurus?q=ephemeral", DictTab.Thesaurus),
+                ("switchblade://mode/etymology?q=ephemeral", DictTab.Etymology),
+                ("switchblade://mode/dictionary?q=ephemeral", DictTab.Definitions),
+            ] {
+                let out = app_handle_deep_link_url(mut st, mut vs, host, url, 200)
+                assert out == .Ok(DeepLinkOutcome.Opened)
+                assert st.mode is ViewMode.Dictionary && st.dict.tab == want && st.query == "ephemeral"
+            }
+        }
+    }
+}
+
+test "ctl inspect --mode chat returns an error when OpenCode is turned off (#2136)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        st.overrides.opencode_enabled = false
+
+        for alias in ["chat", "opencode", "ask", " CHAT "] {
+            let req = ctl_req_json("inspect", CtlInspectArgs { mode: alias.clone() })
+            let resp = ctl_dispatch_live(mut st, mut vs, host, req, 100)
+            assert !ctl_response_is_ok(resp)
+            assert mcp_response_is_error(resp)
+            assert resp.contains(OC_DISABLED_TOAST)
+            assert st.mode is ViewMode.Root
+        }
+
+        let plain = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("inspect", CtlInspectArgs {}), 200)
+        assert ctl_response_is_ok(plain)
+        let plain_d = json_get(json_parse(plain) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+        assert json_str(plain_d, "mode") == "root"
+
+        let bogus = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("inspect", CtlInspectArgs { mode: "no_such_view" }), 300)
+        assert !ctl_response_is_ok(bogus) && bogus.contains("unknown mode")
+        assert st.mode is ViewMode.Root
+
+        st.overrides.opencode_enabled = true
+        let enabled = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("inspect", CtlInspectArgs { mode: "chat" }), 400)
+        assert ctl_response_is_ok(enabled) && !mcp_response_is_error(enabled)
+        let enabled_d = json_get(json_parse(enabled) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+        assert json_str(enabled_d, "mode") == "chat" && st.mode is ViewMode.Chat
     }
 }

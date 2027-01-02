@@ -30,6 +30,7 @@
 
 // libs/ui/win/shell_win.c (the Windows WindowHost): queues a HostEvent for the Blood event loop.
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+extern void *ui_win_hwnd_for_host(uint64_t host);
 // libs/switchblade_host/win/panel_win.c: prevents the next panel hide from restoring the old window.
 extern void switchblade_win_suppress_focus_restore(void);
 HWND switchblade_win_previous_window(void);
@@ -48,9 +49,10 @@ HWND switchblade_win_previous_window(void);
 // Last-wins TSV slot (non-destructive read, row-aligned + UTF-8-floored on read).
 // ---------------------------------------------------------------------------------------------
 
-static SRWLOCK g_wins_lock = SRWLOCK_INIT;
-static char    g_wins_buf[WINS_MAX_BYTES];
-static size_t  g_wins_len = 0u;
+static SRWLOCK     g_wins_lock = SRWLOCK_INIT;
+static char        g_wins_buf[WINS_MAX_BYTES];
+static size_t      g_wins_len = 0u;
+static WmScanState g_wins_scan;
 
 static size_t win_utf8_floor(const char *bytes, size_t len, size_t max_len) {
     if (max_len >= len) return len;
@@ -69,13 +71,25 @@ static size_t win_utf8_floor_rows(const char *bytes, size_t len, size_t max_len)
     return n;
 }
 
-static void win_slot_store(const char *payload, size_t len) {
-    if (!payload || len == 0u || len >= sizeof(g_wins_buf)) return;
+static int win_host_is_live(uint64_t host) {
+    if (host == 0u) return 0;
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    return (hwnd != NULL && IsWindow(hwnd)) ? 1 : 0;
+}
+
+static int win_slot_is_current(uint64_t seq) {
+    AcquireSRWLockShared(&g_wins_lock);
+    int cur = wm_scan_seq_is_current(g_wins_scan.seq, seq);
+    ReleaseSRWLockShared(&g_wins_lock);
+    return cur;
+}
+
+static int win_slot_finish(uint64_t seq, const char *payload, size_t len) {
     AcquireSRWLockExclusive(&g_wins_lock);
-    memcpy(g_wins_buf, payload, len);
-    g_wins_buf[len] = 0;
-    g_wins_len = len;
+    int notify = wm_scan_slot_finish(&g_wins_scan, seq, g_wins_buf, sizeof(g_wins_buf),
+                                     &g_wins_len, payload, len);
     ReleaseSRWLockExclusive(&g_wins_lock);
+    return notify;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -158,7 +172,6 @@ typedef struct {
     size_t    n;
     size_t    cap;
     DWORD     self_pid;
-    HWND      fg_hwnd;
 } WinEnumCtx;
 
 static BOOL CALLBACK win_core_child_cb(HWND hwnd, LPARAM lp) {
@@ -252,7 +265,8 @@ static int win_is_pure_toolwindow(HWND hwnd) {
 // Classic Windows Alt+Tab owner walk: start at GA_ROOTOWNER and follow GetLastActivePopup to the
 // first visible non-toolwindow popup. Keeps a visible root owner if its last popup is hidden or a
 // floating tool palette, and keeps a visible window owned by a hidden owner (Delphi/WinForms).
-static int win_is_alt_tab_root(HWND hwnd) {
+static HWND win_alt_tab_root(HWND hwnd) {
+    if (!hwnd) return NULL;
     HWND walk = GetAncestor(hwnd, GA_ROOTOWNER);
     if (!walk) walk = hwnd;
     HWND last_visible = (IsWindowVisible(walk) && !win_is_pure_toolwindow(walk)) ? walk : NULL;
@@ -265,7 +279,11 @@ static int win_is_alt_tab_root(HWND hwnd) {
             break;
         }
     }
-    return last_visible == hwnd;
+    return last_visible;
+}
+
+static int win_is_alt_tab_root(HWND hwnd) {
+    return hwnd != NULL && win_alt_tab_root(hwnd) == hwnd;
 }
 
 static int win_is_candidate(HWND hwnd, DWORD self_pid, DWORD *out_pid) {
@@ -455,25 +473,51 @@ static BOOL CALLBACK win_enum_cb(HWND hwnd, LPARAM lp) {
     win_lookup_app(pid, e);
     if (win_skip_exe(e->exe)) return TRUE;
     e->flags = IsIconic(hwnd) ? WINS_FLAG_MINIMIZED : WINS_FLAG_ON_SCREEN;
-    if (c->fg_hwnd && hwnd == c->fg_hwnd) e->flags |= WINS_FLAG_FRONTMOST;
     c->n++;
     return TRUE;
 }
 
-static size_t win_enum_rows(WinEntry *rows, size_t cap) {
+static HWND win_resolve_enum_fg(HWND snap_fg, DWORD snap_fg_pid, DWORD self_pid) {
+    DWORD snap_live_pid = 0u;
+    if (snap_fg && IsWindow(snap_fg)) {
+        (void)GetWindowThreadProcessId(snap_fg, &snap_live_pid);
+    }
+    HWND live_fg = GetForegroundWindow();
+    DWORD live_pid = 0u;
+    if (live_fg) (void)GetWindowThreadProcessId(live_fg, &live_pid);
+    uint64_t picked = wm_pick_foreground_hwnd(
+        (uint64_t)(uintptr_t)snap_fg, (uint32_t)snap_fg_pid, (uint32_t)snap_live_pid,
+        (uint64_t)(uintptr_t)live_fg, (uint32_t)live_pid,
+        0u, (uint32_t)self_pid);
+    if (picked != 0u) return (HWND)(uintptr_t)picked;
+    return switchblade_win_previous_window();
+}
+
+static size_t win_enum_rows(WinEntry *rows, size_t cap, HWND snap_fg, DWORD snap_fg_pid) {
     WinEnumCtx c;
     memset(&c, 0, sizeof(c));
     c.rows = rows;
     c.cap = cap;
     c.self_pid = GetCurrentProcessId();
-    HWND fg = GetForegroundWindow();
-    if (fg) {
-        DWORD fg_pid = 0u;
-        (void)GetWindowThreadProcessId(fg, &fg_pid);
-        if (fg_pid == c.self_pid) fg = switchblade_win_previous_window();
-    }
-    c.fg_hwnd = fg ? GetAncestor(fg, GA_ROOT) : NULL;
+    HWND fg = win_resolve_enum_fg(snap_fg, snap_fg_pid, c.self_pid);
+    HWND fg_root = fg ? GetAncestor(fg, GA_ROOT) : NULL;
+    if (!fg_root) fg_root = fg;
+    HWND fg_alt_tab = fg_root ? win_alt_tab_root(fg_root) : NULL;
+    HWND fg_owner = fg_root ? GetAncestor(fg_root, GA_ROOTOWNER) : NULL;
     EnumWindows(win_enum_cb, (LPARAM)&c);
+    if (fg_root && c.n > 0u) {
+        uint64_t wids[WINS_MAX_ROWS];
+        size_t count = c.n < WINS_MAX_ROWS ? c.n : WINS_MAX_ROWS;
+        for (size_t i = 0u; i < count; i++) {
+            wids[i] = (uint64_t)(uintptr_t)rows[i].hwnd;
+        }
+        size_t hit = wm_match_foreground_row(
+            wids, count,
+            (uint64_t)(uintptr_t)fg_root,
+            (uint64_t)(uintptr_t)fg_alt_tab,
+            (uint64_t)(uintptr_t)fg_owner);
+        if (hit < count) rows[hit].flags |= WINS_FLAG_FRONTMOST;
+    }
     return c.n;
 }
 
@@ -536,9 +580,10 @@ static void win_encode_row(WinSb *s, const WinEntry *e, uint32_t rank) {
     win_sb_add(s, "\n");
 }
 
-// Visible, non-minimized windows keep EnumWindows' front-to-back z-order (the Windows MRU); minimized
-// windows follow, also in z-order. Always emits the header so a zero-window pass is still a valid
-// payload and the app leaves its Loading state.
+// Pin the active non-minimized window to rank 0 (ahead of any unrelated WS_EX_TOPMOST window),
+// then emit other non-minimized windows in EnumWindows' front-to-back z-order, then minimized
+// windows in z-order. Always emits the header so a zero-window pass is still a valid payload and
+// the app leaves its Loading state.
 static size_t win_encode(const WinEntry *rows, size_t n, char *out, size_t out_cap) {
     if (!out || out_cap < 16u) return 0u;
     WinSb s;
@@ -548,10 +593,11 @@ static size_t win_encode(const WinEntry *rows, size_t n, char *out, size_t out_c
     out[0] = 0;
     win_sb_add(&s, "WINS_V1\n");
     uint32_t rank = 0u;
-    for (int pass = 0; pass < 2; pass++) {
+    for (int pass = 0; pass < 3; pass++) {
         for (size_t i = 0u; i < n && rank < WINS_MAX_ROWS; i++) {
+            int frontmost = (rows[i].flags & WINS_FLAG_FRONTMOST) != 0u;
             int minimized = (rows[i].flags & WINS_FLAG_MINIMIZED) != 0u;
-            if ((pass == 0 && minimized) || (pass == 1 && !minimized)) continue;
+            if (wm_win_encode_pass(frontmost, minimized) != pass) continue;
             if (s.cap - s.len < WINS_ROW_BUDGET) return s.len;
             win_encode_row(&s, &rows[i], rank);
             rank++;
@@ -566,44 +612,79 @@ static size_t win_encode(const WinEntry *rows, size_t n, char *out, size_t out_c
 
 typedef struct {
     uint64_t host;
+    uint64_t seq;
+    HWND     fg_hwnd;
+    DWORD    fg_pid;
 } WinRequest;
 
-static void win_publish_snapshot(uint64_t host) {
+static void win_publish_snapshot_seq(uint64_t host, uint64_t seq, HWND snap_fg, DWORD snap_fg_pid) {
+    if (!win_slot_is_current(seq)) return;
     WinEntry *rows = (WinEntry *)calloc(WINS_MAX_ROWS, sizeof(WinEntry));
     char *out = (char *)malloc(WINS_MAX_BYTES);
+    size_t len = 0u;
     if (rows && out) {
-        size_t n = win_enum_rows(rows, WINS_MAX_ROWS);
-        size_t len = win_encode(rows, n, out, WINS_MAX_BYTES);
-        if (len > 0u) win_slot_store(out, len);
+        size_t n = win_enum_rows(rows, WINS_MAX_ROWS, snap_fg, snap_fg_pid);
+        len = win_encode(rows, n, out, WINS_MAX_BYTES);
     }
+    int notify = win_slot_finish(seq, (rows && out) ? out : NULL, len);
     free(out);
     free(rows);
-    if (host != 0u) {
+    if (notify && host != 0u) {
         (void)blood_ui_post_event(host, (uint64_t)SWITCHBLADE_EV_MENU, 0u,
-                                  (int64_t)SWITCHBLADE_MENU_WINDOWS_READY, 0);
+                                  (int64_t)SWITCHBLADE_MENU_WINDOWS_READY,
+                                  (int64_t)wm_scan_seq_tag(seq));
     }
+}
+
+static void win_publish_snapshot(uint64_t host, HWND snap_fg, DWORD snap_fg_pid) {
+    if (!win_host_is_live(host)) return;
+    uint64_t fg_hwnd = (uint64_t)(uintptr_t)snap_fg;
+    uint32_t fg_pid = (uint32_t)snap_fg_pid;
+    AcquireSRWLockExclusive(&g_wins_lock);
+    uint64_t seq = wm_scan_begin_mutation(&g_wins_scan, &fg_hwnd, &fg_pid);
+    ReleaseSRWLockExclusive(&g_wins_lock);
+    win_publish_snapshot_seq(host, seq, (HWND)(uintptr_t)fg_hwnd, (DWORD)fg_pid);
 }
 
 static DWORD WINAPI win_enum_thread(LPVOID param) {
     WinRequest *req = (WinRequest *)param;
     uint64_t host = req ? req->host : 0u;
+    HWND fg_hwnd = req ? req->fg_hwnd : NULL;
+    DWORD fg_pid = req ? req->fg_pid : 0u;
+    uint64_t seq = req ? req->seq : 0u;
     free(req);
-    win_publish_snapshot(host);
+    win_publish_snapshot_seq(host, seq, fg_hwnd, fg_pid);
     return 0u;
 }
 
 uint64_t switchblade_mac_windows_request(uint64_t host, uint64_t scan) {
-    if (scan != 0u) return 0u;
+    if (scan != 0u || !win_host_is_live(host)) return 0u;
     WinRequest *req = (WinRequest *)malloc(sizeof(WinRequest));
     if (!req) return 0u;
+    // Snapshot the foreground window synchronously on the UI thread before app_present shows and
+    // activates the panel; GetForegroundWindow() can return NULL or our panel once the worker runs.
+    HWND fg_hwnd = GetForegroundWindow();
+    DWORD fg_pid = 0u;
+    if (fg_hwnd) (void)GetWindowThreadProcessId(fg_hwnd, &fg_pid);
     req->host = host;
+    req->fg_hwnd = fg_hwnd;
+    req->fg_pid = fg_pid;
+    // Hold g_wins_lock across CreateThread so a failed spawn never invalidates the prior sequence,
+    // and the worker's initial win_slot_is_current waits until the tentative sequence is published.
+    AcquireSRWLockExclusive(&g_wins_lock);
+    uint64_t seq = wm_scan_peek_next(&g_wins_scan);
+    req->seq = seq;
     HANDLE t = CreateThread(NULL, 0u, win_enum_thread, req, 0u, NULL);
+    if (t) {
+        wm_scan_commit_request(&g_wins_scan, seq, (uint64_t)(uintptr_t)fg_hwnd, (uint32_t)fg_pid);
+    }
+    ReleaseSRWLockExclusive(&g_wins_lock);
     if (!t) {
         free(req);
         return 0u;
     }
     CloseHandle(t);
-    return 1u;
+    return (uint64_t)wm_scan_seq_tag(seq);
 }
 
 uint64_t switchblade_mac_windows_read(uint64_t host, uint8_t *buf, uint64_t cap) {
@@ -808,7 +889,7 @@ static void win_action_run(WinAction *a) {
                 DWORD wait_pid = win_effective_pid(target);
                 if (PostMessageW(target, WM_CLOSE, 0u, 0)) win_wait_window_gone(target, wait_pid);
             }
-            win_publish_snapshot(a->host);
+            win_publish_snapshot(a->host, NULL, 0u);
             return;
         }
         if (target && IsWindow(target) && IsWindowVisible(target) &&
@@ -820,13 +901,13 @@ static void win_action_run(WinAction *a) {
         WinQuitCtx q = { pid, 0 };
         EnumWindows(win_quit_cb, (LPARAM)&q);
         if (q.count > 0) win_wait_pid_gone(pid);
-        win_publish_snapshot(a->host);
+        win_publish_snapshot(a->host, NULL, 0u);
         return;
     }
     HWND hwnd = win_find_window_for_op(pid, a->wid, a->op);
     if (!hwnd) {
         if (a->op == SWITCHBLADE_WIN_OP_CLOSE || a->op == SWITCHBLADE_WIN_OP_MINIMIZE || a->op == SWITCHBLADE_WIN_OP_UNMINIMIZE) {
-            win_publish_snapshot(a->host);
+            win_publish_snapshot(a->host, NULL, 0u);
         }
         return;
     }
@@ -835,7 +916,7 @@ static void win_action_run(WinAction *a) {
     } else if (a->op == SWITCHBLADE_WIN_OP_CLOSE) {
         DWORD wait_pid = win_effective_pid(hwnd);
         if (PostMessageW(hwnd, WM_CLOSE, 0u, 0)) win_wait_window_gone(hwnd, wait_pid);
-        win_publish_snapshot(a->host);
+        win_publish_snapshot(a->host, NULL, 0u);
     } else if (a->op == SWITCHBLADE_WIN_OP_MINIMIZE) {
         ShowWindowAsync(hwnd, SW_MINIMIZE);
     } else if (a->op == SWITCHBLADE_WIN_OP_UNMINIMIZE && IsIconic(hwnd)) {
@@ -1018,16 +1099,19 @@ int switchblade_win_menu_target(uint64_t *out_pid, uint64_t *out_hwnd) {
 static HWND wm_resolve_target(WmWindowId *out) {
     if (!out) return NULL;
     memset(out, 0, sizeof(*out));
-    HWND fg = GetForegroundWindow();
-    if (!fg) return NULL;
     AcquireSRWLockShared(&g_wm_target_lock);
     HWND panel = wm_panel;
     WmWindowId prev = wm_previous;
     ReleaseSRWLockShared(&g_wm_target_lock);
+    HWND fg = GetForegroundWindow();
     DWORD fg_pid = 0u;
-    (void)GetWindowThreadProcessId(fg, &fg_pid);
-    if (fg != panel && fg_pid != GetCurrentProcessId()) {
-        return wm_ident_capture(fg, out) ? fg : NULL;
+    if (fg) (void)GetWindowThreadProcessId(fg, &fg_pid);
+    int panel_visible = (panel && IsWindowVisible(panel)) ? 1 : 0;
+    if (!wm_should_use_previous_target(
+            (uint64_t)(uintptr_t)fg, (uint32_t)fg_pid,
+            (uint64_t)(uintptr_t)panel, panel_visible,
+            (uint32_t)GetCurrentProcessId())) {
+        return (fg && wm_ident_capture(fg, out)) ? fg : NULL;
     }
     if (!wm_ident_alive(&prev)) return NULL;
     *out = prev;
@@ -1608,7 +1692,7 @@ uint64_t switchblade_mac_window_set_frame(uint64_t host, uint64_t wid, uint64_t 
                                           float x, float y, float w, float h, uint64_t op) {
     (void)host;
     if (pid_u == 0u || pid_u > 0xFFFFFFFFULL) return 0u;
-    if (op == 5u) op = 0u;
+    if (op == 5u || op == 6u) op = 0u;
     if (op > 3u) return 0u;
     if (op == 0u && !wm_rect_ok(x, y, w, h)) return 0u;
     DWORD pid = (DWORD)pid_u;
