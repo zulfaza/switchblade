@@ -498,6 +498,7 @@ static void test_encrypted_clip_blobs(NSString *dir) {
     NSMutableData *padded = [NSMutableData dataWithLength:max_item];
     memcpy(padded.mutableBytes, large_png.bytes, large_png.length);
     dispatch_suspend(tc->q);
+    dispatch_suspend(tc->preview_q);
     for (int i = 0; i < 6; i++) {
         NSString *p = [clip_dir stringByAppendingPathComponent:[NSString stringWithFormat:@"cap-%d.png", i]];
         const char *fs = p.fileSystemRepresentation;
@@ -518,7 +519,9 @@ static void test_encrypted_clip_blobs(NSString *dir) {
     // Cancel all 6 queued previews via hide while they are still queued, then drain.
     switchblade_thumbs_release_previews(tc);
     dispatch_resume(tc->q);
+    dispatch_resume(tc->preview_q);
     dispatch_sync(tc->q, ^{});
+    dispatch_sync(tc->preview_q, ^{});
     pthread_mutex_lock(&tc->mu);
     assert(tc->pending_blob_bytes == 0u);
     assert(tc->inflight_count == 0u);
@@ -677,13 +680,13 @@ static void test_thumb_peek(NSString *dir) {
     // 5. Preview is distinct from mini; hide cancels an in-flight preview's peek; scale/size/radius differ.
     assert(switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == 0);
     assert(sb_clip_blob_put_persisted(ep, elen, (const uint8_t *)png.bytes, png.length));
-    dispatch_suspend(tc->q);
+    dispatch_suspend(tc->preview_q);
     assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_PREVIEW, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == 0);
     assert(switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == THUMB_PEEK_INFLIGHT_BLOB);
     switchblade_thumbs_release_previews(tc);
     assert(switchblade_thumbs_resolve(tc, prev_peek, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == 0);
-    dispatch_resume(tc->q);
-    dispatch_sync(tc->q, ^{});
+    dispatch_resume(tc->preview_q);
+    dispatch_sync(tc->preview_q, ^{});
 
     assert(switchblade_thumbs_resolve(tc, SWITCHBLADE_THUMB_PREVIEW, (const uint8_t *)ep, elen, pw, ph, prad, 2.0f) == 0);
     wait_thumbs_idle(tc);
