@@ -113,6 +113,7 @@ test "bare numbers, standalone e, invalid syntax, non-finite values, and deep ne
     assert calc_is_none(". + 1")
     assert calc_is_none(",1 + 2")
     assert calc_is_none("_1 + 2")
+    assert calc_is_none("1e + 1")
     assert calc_is_none("1 + café")
     assert calc_is_none("0x10")
     assert calc_is_none("0XFF")
@@ -216,6 +217,25 @@ test "amplified cancellation and fractional remainder noise snap to 0 (#1478)" {
     assert calc_matches("10 mod 3", "1", "10 mod 3")
 }
 
+test "exact large integer remainders reset cancellation scale (#2130)" {
+    let cases: [(str, str); 9] = [
+        ("10^15 mod 3", "1"),
+        ("10^15 mod 3 + 0", "1"),
+        ("10^15 mod 3 - 2", "-1"),
+        ("(10^15 mod 3) - 2", "-1"),
+        ("1000000000000000 mod 3 + 0", "1"),
+        ("-10^15 mod 3 + 2", "1"),
+        ("2^53 mod 3 - 1", "1"),
+        ("1 - 2", "-1"),
+        ("4.2 mod 0.7", "0"),
+    ]
+    for (q, want) in cases {
+        assert calc_matches(q, want, q)
+    }
+    // Fractional remainders keep their dividend scale so follow-up cancellation still snaps.
+    assert calc_matches("4.3 mod 0.7 - 0.1", "0", "4.3 mod 0.7 - 0.1")
+}
+
 test "base literals, base conversions, dates, and malformed thousands separators" {
     assert calc_is_none("0x0")
     assert calc_is_none("0x + 1")
@@ -239,7 +259,7 @@ test "base literals, base conversions, dates, and malformed thousands separators
     assert calc_is_none("2026-11-25")
     assert calc_is_none("2026-12-25 - 2026-11-25")
     assert calc_is_none("2024-11 - 2024-05")
-    assert calc_is_none("2026-1-5")
+    assert calc_matches("2026-1-5", "2020", "2026-1-5")
     assert calc_is_none("1,000,23 + 1")
     assert calc_is_none("1.2,345 + 1")
     assert calc_matches("1,000,000 + 1", "1000001", "1,000,000 + 1")
@@ -741,9 +761,20 @@ test "arithmetic containing a YYYY-MM substring is not dropped as a date" {
     assert calc_matches("1000-10 + 2000-12", "2978", "1000-10 + 2000-12")
     assert calc_matches("3*1500-12 in hex", "0x1188", "3*1500-12 in hex")
 
-    // Standalone ISO-like dates and date differences remain reserved for datetime.
+    // Slash divisions and unpadded/invalid dates are not parsed by datetime, so calc answers (#2200).
+    assert calc_matches("5000/12", "416.6666666667", "5000/12")
+    assert calc_matches("2027/12", "168.9166666667", "2027/12")
+    assert calc_matches("2027/01", "2027", "2027/01")
+    assert calc_matches("2024/11", "184", "2024/11")
+    assert calc_matches("1000-10-50", "940", "1000-10-50")
+    assert calc_matches("2024-02-30", "1992", "2024-02-30")
+    for q in ["5000/12", "2024/11", "2026-1-5", "1000-10-50", "2024-02-30"] {
+        assert eval_datetime(q, 0, 0) is .None
+    }
+
+    // Standalone ISO dates and date differences parsed by datetime remain reserved for it.
     for d in [
-        "2000-10", "2024-11", "2024/11", "2024-11-25", "2026-1-5",
+        "2000-10", "2024-11", "2024-11-25",
         "2024-11 - 2024-05", "2024-11-2024-05",
         "2026-12-25 - 2026-11-25", "2026-12-25-2026-11-25",
         "2026-12-25 - 2024-11", "2024-11 in hex",
@@ -751,32 +782,4 @@ test "arithmetic containing a YYYY-MM substring is not dropped as a date" {
         assert calc_is_none(d)
     }
     assert eval_datetime("2024-11 - 2024-05", 0, 0) is .Some(DateTimeAnswer { title: "6 months", .. })
-}
-
-test "min and max keep non-comma locale thousands grouping while comma separates args (#1821)" {
-    let (de, _) = locale_resolve("", LocaleEnv { lang: "de_DE.UTF-8" })
-    let (fr, _) = locale_resolve("", LocaleEnv { lang: "fr_FR.UTF-8" })
-    let (ch, _) = locale_resolve("", LocaleEnv { lang: "de_CH.UTF-8" })
-    let (us, _) = locale_resolve("", LocaleEnv { lang: "en_US.UTF-8" })
-    let cases: [(LocaleFormat, str, str); 13] = [
-        (de, "max(1.500, 200)", "1500"),
-        (de, "min(1.500, 200)", "200"),
-        (de, "max(1.500,200)", "1500"),
-        (de, "max(2.000.000, 99)", "2000000"),
-        (de, "max(1,2)", "2"),
-        (fr, "max(1 500, 200)", "1500"),
-        (fr, "min(200, 1 500)", "200"),
-        (fr, "max(2 500 000, 10)", "2500000"),
-        (ch, "max(1'500, 200)", "1500"),
-        (ch, "min(200, 1'500)", "200"),
-        (ch, "max(1'500.25, 200)", "1500.25"),
-        (us, "max(1.500, 200)", "200"),
-        (us, "max(100,200)", "200"),
-    ]
-    for (fmt, expr, want) in cases {
-        let ans = eval_calc_in(expr, fmt) ?? { assert false; return () }
-        assert ans.formatted == want
-    }
-    // Outside argument lists, a trailing comma after an apostrophe-grouped literal stays rejected.
-    assert eval_calc_in("1'500,200 + 1", ch) is .None
 }

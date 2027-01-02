@@ -27,7 +27,7 @@
 #define WL_WD_MAP_CAP        8192      /* open-addressed wd -> ents index hash table */
 _Static_assert((WL_WD_MAP_CAP & (WL_WD_MAP_CAP - 1)) == 0 && WL_WD_MAP_CAP >= WL_ENT_CAP * 2,
                "WL_WD_MAP_CAP must be a power of two at least twice WL_ENT_CAP");
-#define WL_APPS_TSV_CAP      (256u * 1024u)
+#define WL_APPS_TSV_CAP      (1024u * 1024u) /* 1 MiB: matches HostReadOp.ScanApps / WatchDrainApps */
 #define WL_FILES_TSV_CAP     (128u * 1024u)
 #define WL_PENDING_CAP       (64u * 1024u)
 #define WL_EVICT_PATHS       256

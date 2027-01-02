@@ -97,6 +97,17 @@ File real problems as issues labeled `blood-feedback`, with the Blood version, e
 - **No upstream references:** never put an upstream PR or issue in PR titles, PR bodies, comments or commit messages. No `#123`, no `anomalyco/switchblade#123`, no URL. Each one puts a cross-reference on the upstream thread and notifies the maintainers. Describe upstream changes by title, and pin the sync point by upstream commit SHA.
 - **Merge:** Zul decides when a sync PR merges.
 
+## Changelog
+
+Release notes live in `changelog/<version>.md`; the 8 newest are embedded in the app for What's New.
+
+- Write for users, not contributors: say what changed for them, not how it was coded.
+- Leave out internal function, type and file names, OS API constants, cache version numbers and `(#1234)` PR or issue tags.
+- Keep each bullet to one short sentence, with no semicolon-chained walls of text. Skip internal-only chores, refactors and CI or packaging tweaks unless users notice them.
+- Keep `summary:` in frontmatter to one short plain sentence for GitHub Releases.
+- Group entries under `## New`, `## Improved` and `## Fixed`. Put OS-specific items under `### macOS`, `### Windows` or `### Linux` (exact titles, after shared bullets) so What's New hides other platforms automatically.
+- Regenerate `src/updater/changelog_data.blood` by running `./scripts/build.sh` (which invokes `tools/gen_changelog.blood`).
+
 ## Before a PR
 
 Open PRs against `dev`. Never push to `dev` or `production`, and never merge without being asked.

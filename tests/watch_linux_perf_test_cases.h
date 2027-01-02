@@ -166,3 +166,107 @@ static void test_lazy_buffers_and_evict_lifecycle(void) {
     free_test_watch(w);
     rm_rf(base);
 }
+
+static char *make_fake_apps_tsv(size_t rows, size_t *out_len) {
+    const size_t row_max = 256u;
+    size_t cap = rows * row_max + 1u;
+    char *buf = (char *)malloc(cap);
+    assert(buf != NULL);
+    size_t used = 0u;
+    for (size_t i = 0u; i < rows; i++) {
+        int n = snprintf(
+            buf + used, cap - used,
+            "/usr/share/applications/org.example.App%04zu.desktop\t"
+            "/usr/share/applications/org.example.App%04zu.desktop\t"
+            "/usr/share/applications\torg.example.App%04zu\tSample App %04zu\t\t"
+            "alpha beta gamma delta epsilon\t3\t1\t0\t1700000000\n",
+            i, i, i, i
+        );
+        assert(n > 0 && (size_t)n < cap - used);
+        used += (size_t)n;
+    }
+    *out_len = used;
+    return buf;
+}
+
+static size_t count_tsv_rows(const uint8_t *buf, size_t len) {
+    size_t rows = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        if (buf[i] == (uint8_t)'\n') rows++;
+    }
+    return rows;
+}
+
+static void test_apps_scan_capacity_and_drain(void) {
+    // Matches HostReadOp.ScanApps / WatchDrainApps in src/host/host_surface.blood (#2167).
+    const size_t host_cap = 1048576u;
+    assert(WL_APPS_TSV_CAP == host_cap);
+
+    LinuxWatch *w = make_test_watch(NULL, false);
+    w->host = 1u;
+    g_watch = w;
+    atomic_store(&g_apps_wake_pending, false);
+
+    uint8_t *out = (uint8_t *)malloc(host_cap);
+    assert(out != NULL);
+
+    // Control (< 256 KiB) and large catalogs (256 KiB to 1 MiB) drain intact on both
+    // watched scans and discard-cache reloads (Reload Applications).
+    const size_t counts[] = { 100u, 2000u, 4500u };
+    for (size_t ci = 0u; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+        size_t rows = counts[ci];
+        size_t len = 0u;
+        char *tsv = make_fake_apps_tsv(rows, &len);
+        if (rows == 100u) assert(len < 262144u);
+        if (rows == 2000u) assert(len > 262144u && len < host_cap);
+        if (rows == 4500u) assert(len > 786432u && len <= host_cap);
+
+        g_stub_apps_tsv = tsv;
+        for (int reload = 0; reload <= 1; reload++) {
+            g_stub_last_apps_cap = 0u;
+            g_stub_notify_apps = 0;
+            g_stub_evict_all = 0;
+            if (reload) {
+                atomic_store(&w->rescan_discard, true);
+                atomic_store(&w->rescan, true);
+                handle_rescan(w);
+            } else {
+                scan_apps(w);
+            }
+            assert(g_stub_last_apps_cap == host_cap);
+            assert(g_stub_notify_apps == 1);
+
+            uint64_t drained = switchblade_mac_watch_drain_apps(1u, out, host_cap);
+            assert(drained == (uint64_t)len);
+            assert(out[drained - 1u] == (uint8_t)'\n');
+            assert(count_tsv_rows(out, (size_t)drained) == rows);
+            assert(memcmp(out, tsv, len) == 0);
+            assert(g_stub_evict_all == reload);
+            assert(switchblade_mac_watch_drain_apps(1u, out, host_cap) == 0u);
+        }
+        free(tsv);
+    }
+
+    // Over-capacity snapshot (> 1 MiB) stays within 1 MiB on a complete row boundary.
+    size_t over_len = 0u;
+    char *over = make_fake_apps_tsv(6000u, &over_len);
+    assert(over_len > host_cap && over[host_cap - 1u] != '\n');
+    g_stub_apps_tsv = over;
+    scan_apps(w);
+    uint64_t drained = switchblade_mac_watch_drain_apps(1u, out, host_cap);
+    assert(drained > 0u && drained < host_cap && out[drained - 1u] == (uint8_t)'\n');
+    assert(memcmp(out, over, (size_t)drained) == 0);
+    assert(memchr(over + drained, '\n', host_cap - (size_t)drained) == NULL);
+
+    // Smaller caller drain buffer also trims cleanly on a row boundary.
+    scan_apps(w);
+    uint64_t small = switchblade_mac_watch_drain_apps(1u, out, 500u);
+    assert(small > 0u && small <= 500u && out[small - 1u] == (uint8_t)'\n');
+    assert(memcmp(out, over, (size_t)small) == 0);
+
+    g_stub_apps_tsv = "";
+    free(over);
+    free(out);
+    g_watch = NULL;
+    free_test_watch(w);
+}

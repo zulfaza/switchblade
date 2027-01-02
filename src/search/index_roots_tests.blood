@@ -255,3 +255,214 @@ test "localized Linux XDG personal folders survive the file entry cap" {
         }
     }
 }
+
+test "parent --root keeps a child root reached through an intermediate symlink (#2090)" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "sb_root_symlink")?
+        defer { let _ = std.sys.Fs.remove_tree(base) ?? () }
+        let home = "$base/home"
+        let target = "$base/external"
+        let linked_work = "$home/Link/Work"
+        idxt_write_files([
+            "$home/local.txt",
+            "$home/plain/sub/inner.txt",
+            "$target/Work/plan.txt",
+            "$target/Work/deep/item.txt",
+            "$target/Other/skip.txt",
+        ])
+        std.sys.Fs.symlink(target, "$home/Link")?
+
+        // Parent alone still skips the symlink.
+        let only_parent = host_resolve_custom_roots([home.clone()])
+        let parent_idx = index_files_soa(home, only_parent, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+        assert idxt_has(parent_idx, "$home/local.txt")
+        assert !idxt_has(parent_idx, "$linked_work/plan.txt")
+
+        // Either argument order keeps both roots and drops only regular nested children.
+        let orders: Vec<Vec<str>> = [
+            [home.clone(), linked_work.clone(), "$home/plain/sub", "$linked_work/deep"],
+            [linked_work.clone(), home.clone()],
+        ]
+        for raw in orders {
+            let roots = host_resolve_custom_roots(raw)
+            assert roots.len() == 2
+            let idx = index_files_soa(home, roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+            assert idxt_has(idx, "$home/local.txt")
+            assert idxt_has(idx, "$home/plain/sub/inner.txt")
+            assert idxt_has(idx, "$linked_work/plan.txt")
+            assert idxt_has(idx, "$linked_work/deep/item.txt")
+            assert !idxt_has(idx, "$target/Other/skip.txt")
+            assert !idxt_has(idx, "$home/Link/Other/skip.txt")
+        }
+    }
+}
+
+test "idx_normalize_roots does not let a dropped intermediate root hide a deeper child (#2121)" {
+    let p = "/tmp/r"
+    let mid = "$p/d1"
+    let at6 = "$mid/d2/d3/d4/d5/d6"
+    let child = "$at6/d7"
+
+    // All 6 permutations keep p and child in first-seen order and drop mid.
+    let perms: Vec<(Vec<str>, Vec<str>)> = [
+        ([p.clone(), mid.clone(), child.clone()], [p.clone(), child.clone()]),
+        ([p.clone(), child.clone(), mid.clone()], [p.clone(), child.clone()]),
+        ([mid.clone(), p.clone(), child.clone()], [p.clone(), child.clone()]),
+        ([mid.clone(), child.clone(), p.clone()], [child.clone(), p.clone()]),
+        ([child.clone(), p.clone(), mid.clone()], [child.clone(), p.clone()]),
+        ([child.clone(), mid.clone(), p.clone()], [child.clone(), p.clone()]),
+    ]
+    for (raw, want) in perms {
+        assert idx_normalize_roots(raw) == want
+    }
+
+    // Exact depth boundary: depth 6 is still covered by p; depth 7 is not.
+    assert idx_normalize_roots([p.clone(), mid.clone(), at6.clone()]) == [p.clone()]
+    assert idx_normalize_roots([at6.clone(), mid.clone(), p.clone()]) == [p.clone()]
+    assert idx_normalize_roots([p.clone(), at6.clone(), child.clone()]) == [p.clone(), child.clone()]
+    assert idx_normalize_roots([child.clone(), at6.clone(), p.clone()]) == [child.clone(), p.clone()]
+
+    // Windows canonical comparison follows the same shallowest-first rule.
+    let wp = "C:\\r"
+    let wmid = "c:/r/d1"
+    let wchild = "C:\\r\\d1\\d2\\d3\\d4\\d5\\d6\\d7"
+    assert idx_normalize_roots_for([wp.clone(), wmid.clone(), wchild.clone()], true) == [wp.clone(), wchild.clone()]
+    assert idx_normalize_roots_for([wchild.clone(), wmid.clone(), wp.clone()], true) == [wchild.clone(), wp.clone()]
+
+    // Deeper multi-hop chain: every second root is dropped, so r0, r2, and r4 survive.
+    let r0 = "/tmp/c"
+    let r1 = "$r0/a1/a2/a3/a4"
+    let r2 = "$r1/b1/b2/b3/b4"
+    let r3 = "$r2/c1/c2/c3/c4"
+    let r4 = "$r3/d1/d2/d3/d4"
+    assert idx_normalize_roots([r0.clone(), r1.clone(), r2.clone(), r3.clone(), r4.clone()]) == [r0.clone(), r2.clone(), r4.clone()]
+    assert idx_normalize_roots([r4.clone(), r3.clone(), r2.clone(), r1.clone(), r0.clone()]) == [r4.clone(), r2.clone(), r0.clone()]
+    assert idx_normalize_roots([r3.clone(), r1.clone(), r4.clone(), r0.clone(), r2.clone()]) == [r4.clone(), r0.clone(), r2.clone()]
+
+    // Excluded and hidden segments stay active and reset coverage for their own subtrees.
+    let excl = "$p/Pictures"
+    let excl_mid = "$excl/s1"
+    let excl_deep = "$excl_mid/s2/s3/s4/s5/s6/s7"
+    assert idx_normalize_roots([p.clone(), excl.clone(), excl_mid.clone(), excl_deep.clone()]) == [p.clone(), excl.clone(), excl_deep.clone()]
+    assert idx_normalize_roots([excl_deep.clone(), excl_mid.clone(), excl.clone(), p.clone()]) == [excl_deep.clone(), excl.clone(), p.clone()]
+    let hid = "$p/.cfg"
+    assert idx_normalize_roots(["$hid/sub", hid.clone(), p.clone()]) == [hid.clone(), p.clone()]
+}
+
+test "intermediate --root keeps deep child files and respects symlinks (#2121)" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "sb_root_chain")?
+        defer { let _ = std.sys.Fs.remove_tree(base) ?? () }
+        let outer = "$base/outer"
+        let mid = "$outer/d1"
+        let inner = "$mid/d2/d3/d4/d5/d6/d7"
+        let sibling = "$base/sibling"
+        idxt_write_files([
+            "$outer/top.txt",
+            "$inner/leaf.txt",
+            "$sibling/outside.txt",
+        ])
+
+        // Compare against resolved spellings so Windows Fs.resolve separators match.
+        let want_outer = host_resolve_custom_root(outer)
+        let want_inner = host_resolve_custom_root(inner)
+        let top_file = path_join_child(want_outer, "top.txt")
+        let leaf_file = path_join_child(want_inner, "leaf.txt")
+        let outside_file = path_join_child(host_resolve_custom_root(sibling), "outside.txt")
+
+        // Outer alone still stops at INDEX_MAX_DEPTH and does not descend into inner.
+        let outer_only = index_files_soa(want_outer, host_resolve_custom_roots([outer.clone()]), INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+        assert idxt_has(outer_only, top_file)
+        assert !idxt_has(outer_only, leaf_file)
+        assert !idxt_has(outer_only, outside_file)
+
+        let pair_idx = index_files_soa(want_outer, host_resolve_custom_roots([outer.clone(), inner.clone()]), INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+        assert idxt_has(pair_idx, leaf_file)
+
+        let perms: Vec<(Vec<str>, Vec<str>)> = [
+            ([outer.clone(), mid.clone(), inner.clone()], [want_outer.clone(), want_inner.clone()]),
+            ([outer.clone(), inner.clone(), mid.clone()], [want_outer.clone(), want_inner.clone()]),
+            ([mid.clone(), outer.clone(), inner.clone()], [want_outer.clone(), want_inner.clone()]),
+            ([mid.clone(), inner.clone(), outer.clone()], [want_inner.clone(), want_outer.clone()]),
+            ([inner.clone(), outer.clone(), mid.clone()], [want_inner.clone(), want_outer.clone()]),
+            ([inner.clone(), mid.clone(), outer.clone()], [want_inner.clone(), want_outer.clone()]),
+        ]
+        for (raw, want) in perms {
+            let roots = host_resolve_custom_roots(raw)
+            assert roots == want
+            let idx = index_files_soa(want_outer, roots, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+            assert idx.entries.len() == pair_idx.entries.len()
+            assert idxt_has(idx, top_file)
+            assert idxt_has(idx, leaf_file)
+            assert !idxt_has(idx, outside_file)
+        }
+
+        if !std.os.windows() {
+            let ext = "$base/ext"
+            let link = "$outer/Link"
+            let link_mid = "$link/s1"
+            let link_deep = "$link_mid/s2/s3/s4/s5/s6/s7"
+            idxt_write_files([
+                "$ext/s1/near.txt",
+                "$ext/s1/s2/s3/s4/s5/s6/s7/linked_leaf.txt",
+            ])
+            std.sys.Fs.symlink(ext, link)?
+
+            let fwd = host_resolve_custom_roots([outer.clone(), link.clone(), link_mid.clone(), link_deep.clone()])
+            assert fwd == [outer.clone(), link.clone(), link_deep.clone()]
+            let rev = host_resolve_custom_roots([link_deep.clone(), link_mid.clone(), link.clone(), outer.clone()])
+            assert rev == [link_deep.clone(), link.clone(), outer.clone()]
+
+            let lidx = index_files_soa(outer, rev, INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+            assert idxt_has(lidx, "$outer/top.txt")
+            assert idxt_has(lidx, "$link_mid/near.txt")
+            assert idxt_has(lidx, "$link_deep/linked_leaf.txt")
+
+            // A symlinked child beneath a dropped plain intermediate root also stays kept.
+            let mid_link = "$mid/SubLink"
+            std.sys.Fs.symlink(ext, mid_link)?
+            let mid_sub = "$mid_link/s1"
+            assert host_resolve_custom_roots([mid_sub.clone(), mid.clone(), outer.clone()]) == [mid_sub.clone(), outer.clone()]
+        }
+    }
+}
+
+test "explicit --root keeps a literal trailing backslash on POSIX (#2146)" {
+    assert idx_normalize_roots_for(["/tmp/base/East\\"], false) == ["/tmp/base/East\\"]
+    assert idx_normalize_roots_for(["/tmp/base/East\\/"], false) == ["/tmp/base/East\\"]
+    assert idx_normalize_roots_for(["/tmp/base/East\\", "/tmp/base/East"], false) == ["/tmp/base/East\\", "/tmp/base/East"]
+    assert idx_normalize_roots_for(["/tmp/base", "/tmp/base/East\\"], false) == ["/tmp/base"]
+    assert idx_normalize_roots_for(["C:\\Users\\x\\East\\"], true) == ["C:\\Users\\x\\East"]
+    assert idx_normalize_roots_for(["C:\\"], true) == ["C:\\"]
+
+    if std.os.windows() { return () }
+    assert idx_trim_root("/tmp/base/East\\", "") == "/tmp/base/East\\"
+
+    provide { std.sys.Host } {
+        let base = idxt_fixture_root("root-trailing-bs-2146")
+        defer { let _ = std.sys.Fs.remove_tree(base) ?? () }
+        let home = "$base/home"
+        let bs_root = "$base/East\\"
+        let sib_root = "$base/East"
+        let inside = "$bs_root/inside.txt"
+        let sibling = "$sib_root/sibling.txt"
+        idxt_write_files([inside.clone()])
+
+        let before_sib = index_files_soa(home, host_resolve_custom_roots([bs_root.clone()]), INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+        assert idxt_has(before_sib, inside)
+
+        idxt_write_files([sibling.clone()])
+        let only_bs = index_files_soa(home, host_resolve_custom_roots([bs_root.clone()]), INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+        assert idxt_has(only_bs, inside)
+        assert !idxt_has(only_bs, sibling)
+
+        let only_sib = index_files_soa(home, host_resolve_custom_roots([sib_root.clone()]), INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+        assert idxt_has(only_sib, sibling)
+        assert !idxt_has(only_sib, inside)
+
+        let both = index_files_soa(home, host_resolve_custom_roots([base.clone()]), INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+        assert idxt_has(both, inside)
+        assert idxt_has(both, sibling)
+    }
+}

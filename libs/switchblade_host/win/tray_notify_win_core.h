@@ -127,6 +127,14 @@ static inline bool tray_toast_allowed(uint64_t tray_host, uint64_t host) {
     return host != 0u && tray_host == host;
 }
 
+// True when a command toast should be queued as a Windows tray balloon.
+// Empty text is a dismiss request (tray_balloon would otherwise fall back to
+// showing "Switchblade" as the body), and ttl_ms == 0 is a persistent running
+// HUD that FIFO tray balloons cannot hold, update in place, or dismiss cleanly.
+static inline bool tray_toast_should_post(uint64_t len, uint64_t ttl_ms) {
+    return len > 0u && ttl_ms > 0u;
+}
+
 // Suppresses the reopen bounce when a user clicks the tray icon to close an open
 // panel (#1334). Pressing the mouse button on the taskbar blurs and hides the panel
 // before NIN_SELECT / WM_LBUTTONUP arrives; consuming that blur-hide once lets the

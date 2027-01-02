@@ -301,3 +301,104 @@ test "moved folder indexes its children by reusing free slots after reaching IND
         assert idx.entries.len() == INDEX_LIVE_CAP
     }
 }
+
+test "directory upsert after in-place folder swap drops stale children (#2057)" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "sb_dir_swap")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        idxt_write_files([
+            "$home/active/stale.txt",
+            "$home/active/nested/gone.txt",
+            "$home/active/shared.txt",
+            "$home/.staged/fresh.txt",
+            "$home/.staged/shared.txt",
+            "$home/sibling.txt",
+        ])
+        let idx = index_files_soa(home, [], INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+        assert idxt_has(idx, "$home/active/stale.txt")
+        assert idxt_has(idx, "$home/active/nested/gone.txt")
+
+        std.sys.Fs.rename("$home/active", "$home/.retired")?
+        std.sys.Fs.rename("$home/.staged", "$home/active")?
+        let (changed, full) = SearchIndex.apply_delta_tsv(mut idx, "U\t$home/active\n", home, [], INDEX_MAX_DEPTH)
+        assert changed && !full
+        assert !idxt_has(idx, "$home/active/stale.txt")
+        assert !idxt_has(idx, "$home/active/nested")
+        assert !idxt_has(idx, "$home/active/nested/gone.txt")
+        assert idxt_has(idx, "$home/active/fresh.txt")
+        assert idxt_has(idx, "$home/active/shared.txt")
+        assert idxt_has(idx, "$home/sibling.txt")
+        assert search_files_two_phase(idx, split_query_terms("stale.txt"), false, 0, 5).hits.len() == 0
+
+        // Replacing the directory with a regular file also clears its former descendants.
+        std.sys.Fs.remove_tree("$home/active")?
+        std.sys.Fs.write("$home/active", std.bytes.of_str("file"))?
+        let (fc, ff) = SearchIndex.apply_delta_tsv(mut idx, "U\t$home/active\n", home, [], INDEX_MAX_DEPTH)
+        assert fc && !ff
+        assert idxt_has(idx, "$home/active")
+        assert !idxt_has(idx, "$home/active/fresh.txt")
+        assert !idxt_has(idx, "$home/active/shared.txt")
+    }
+}
+
+test "removing a folder on POSIX preserves a sibling file with a literal backslash (#2058)" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "sb_bs_sibling")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        let bs_file = "$home/docs\\summary.txt"
+        idxt_write_files([
+            "$home/docs/inside.txt",
+            "$home/docs-more.txt",
+            bs_file.clone(),
+        ])
+        let idx = index_files_soa(home, [], INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES)
+        assert idxt_has(idx, bs_file)
+
+        std.sys.Fs.remove_tree("$home/docs")?
+        let (changed, full) = SearchIndex.apply_delta_tsv(
+            mut idx,
+            "D\t$home/docs/inside.txt\nD\t$home/docs\n",
+            home,
+            [],
+            INDEX_MAX_DEPTH,
+        )
+        assert changed && !full
+        assert !idxt_has(idx, "$home/docs")
+        assert !idxt_has(idx, "$home/docs/inside.txt")
+        assert idxt_has(idx, "$home/docs-more.txt")
+        assert idxt_has(idx, bs_file)
+        assert search_files_two_phase(idx, split_query_terms("summary.txt"), false, 0, 5).hits.len() == 1
+    }
+}
+
+test "including ~/documents with different case matches live save and delete deltas (#2059)" {
+    provide { std.sys.Host, std.os.Libc } {
+        if !Platform.detect().is_macos() { return () }
+        let home = std.os.temp_dir("/private/tmp", "sb_prio_case")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        let disk_file = "$home/Documents/memo.txt"
+        let deep_file = "$home/Documents/a/b/c/d/e/f/leaf.txt"
+        idxt_write_files([disk_file.clone(), deep_file.clone()])
+        if !(std.sys.Fs.exists("$home/documents/memo.txt") ?? false) { return () }
+
+        let filter = FileIgnoreFilter { platform: Platform.MacOS }
+        let inc: Vec<str> = ["~/documents"]
+        let roots = effective_delta_roots(home, [], inc, Platform.MacOS, WinEnv {}, filter)
+        let idx = index_files_soa_configured(home, [], INDEX_MAX_DEPTH, INDEX_MAX_ENTRIES, WinEnv {}, filter, inc)
+        assert search_files_two_phase(idx, split_query_terms("memo.txt"), false, 0, 5).hits.len() == 1
+        assert search_files_two_phase(idx, split_query_terms("leaf.txt"), false, 0, 5).hits.len() == 1
+        assert inc_idx_count(idx, "$home/Documents", Platform.MacOS) == 1
+
+        let raw_file = "$home/documents/memo.txt"
+        std.sys.Fs.write(disk_file, std.bytes.of_str("revised"))?
+        let (_, f1) = SearchIndex.apply_delta_tsv(mut idx, "U\t$raw_file\n", home, roots, INDEX_MAX_DEPTH)
+        assert !f1
+        assert search_files_two_phase(idx, split_query_terms("memo.txt"), false, 0, 5).hits.len() == 1
+
+        std.sys.Fs.remove(disk_file)?
+        let (dc, f2) = SearchIndex.apply_delta_tsv(mut idx, "D\t$raw_file\n", home, roots, INDEX_MAX_DEPTH)
+        assert dc && !f2
+        assert search_files_two_phase(idx, split_query_terms("memo.txt"), false, 0, 5).hits.len() == 0
+    }
+}

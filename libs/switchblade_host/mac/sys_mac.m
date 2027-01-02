@@ -2,7 +2,7 @@
 // - Local timezone UTC offset (localtime_r), atomic 0600 private file write, unlink
 // - libproc fast process + listening TCP port snapshot (<2ms, zero shell forks) with delta % CPU
 // - Safe SIGTERM / SIGKILL process signaling
-// - App catalog discovery (Finder, 5 roots, Cryptex .app symlinks, catalog.tsv v3 cache) & running-apps snapshot
+// - App catalog discovery (Finder, 5 roots, Cryptex .app symlinks, catalog.tsv v5 cache) & running-apps snapshot
 #if !__has_feature(objc_arc)
 #error "libs/switchblade_host/mac requires -fobjc-arc"
 #endif
@@ -226,7 +226,7 @@ uint64_t switchblade_mac_kill_process(uint64_t host, uint64_t pid_u64, uint64_t 
 }
 
 // -----------------------------------------------------------------------------
-// Native macOS App Catalog Discovery (5 roots, Cryptex .app symlinks, catalog.tsv v3 cache)
+// Native macOS App Catalog Discovery (5 roots, Cryptex .app symlinks, catalog.tsv v5 cache)
 // -----------------------------------------------------------------------------
 
 static inline void append_sanitized_ns(NSMutableString *dst, NSString *s) {
@@ -384,14 +384,19 @@ static void running_apps_sets(NSSet<NSString *> **out_paths, NSSet<NSString *> *
     if (out_regular) *out_regular = regular ?: [NSSet set];
 }
 
-// 64-bit FNV-1a over everything an in-place bundle replacement is likely to change.
-static uint64_t app_bundle_fingerprint(
+// 64-bit FNV-1a over app metadata, launch stem, and consulted localization files.
+static NSString *app_cache_fingerprint(
     const struct stat *st,
     const struct stat *pst, bool has_plist,
     const struct stat *rst, bool has_res,
-    uint64_t lang_fp
+    uint64_t lang_fp,
+    NSString *stem,
+    uint64_t loc_fp
 ) {
-    const uint64_t fields[10] = {
+    uint64_t dl_bits = (g2_flags_dataless(st->st_flags) ? 1u : 0u)
+                     | ((has_plist && g2_flags_dataless(pst->st_flags)) ? 2u : 0u)
+                     | ((has_res && g2_flags_dataless(rst->st_flags)) ? 4u : 0u);
+    const uint64_t fields[] = {
         (uint64_t)st->st_ino,
         (uint64_t)st->st_mtimespec.tv_sec,
         (uint64_t)st->st_mtimespec.tv_nsec,
@@ -399,11 +404,21 @@ static uint64_t app_bundle_fingerprint(
         has_plist ? (uint64_t)pst->st_size : 0u,
         has_plist ? (uint64_t)pst->st_mtimespec.tv_sec : 0u,
         has_plist ? (uint64_t)pst->st_mtimespec.tv_nsec : 0u,
+        has_plist ? (uint64_t)pst->st_ctimespec.tv_sec : 0u,
+        has_plist ? (uint64_t)pst->st_ctimespec.tv_nsec : 0u,
+        has_res ? (uint64_t)rst->st_ino : 0u,
         has_res ? (uint64_t)rst->st_mtimespec.tv_sec : 0u,
         has_res ? (uint64_t)rst->st_mtimespec.tv_nsec : 0u,
+        has_res ? (uint64_t)rst->st_ctimespec.tv_sec : 0u,
+        has_res ? (uint64_t)rst->st_ctimespec.tv_nsec : 0u,
+        dl_bits,
         lang_fp,
+        loc_fp,
     };
-    return g2_fnv1a64_nonzero(fields, sizeof(fields));
+    uint64_t h = g2_fnv1a64_update(G2_FNV1A64_INIT, fields, sizeof(fields));
+    const char *stem_utf8 = stem.UTF8String;
+    if (stem_utf8) h = g2_fnv1a64_update(h, stem_utf8, strlen(stem_utf8));
+    return [NSString stringWithFormat:@"%016llx", (unsigned long long)(h ? h : 1uLL)];
 }
 
 static NSArray<NSString *> *app_dir_names(NSString *dirPath) {
@@ -423,7 +438,7 @@ static NSArray<NSString *> *app_dir_names(NSString *dirPath) {
     return names;
 }
 
-static NSString *const kCatalogCacheHeader = @"# switchblade-catalog v3\n";
+static NSString *const kCatalogCacheHeader = @"# switchblade-catalog v5\n";
 
 static void collect_app_bundles(
     NSString *dirPath,
@@ -443,7 +458,7 @@ static void collect_app_bundles(
     Gui2AppPathCb changed,
     void *changedCtx
 ) {
-    for (NSString *nm in names) {
+    for (NSString *nm in names) @autoreleasepool {
         NSString *full = [dirPath stringByAppendingPathComponent:nm];
         struct stat st;
         if (stat(full.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
@@ -461,24 +476,30 @@ static void collect_app_bundles(
         if (hasPlist && (long long)pst.st_mtime > mtime) mtime = (long long)pst.st_mtime;
         struct stat rst;
         bool hasRes = (stat(resPath.fileSystemRepresentation, &rst) == 0);
-        char fpHex[17];
-        snprintf(fpHex, sizeof(fpHex), "%016llx", (unsigned long long)app_bundle_fingerprint(&st, &pst, hasPlist, &rst, hasRes, langFp));
-        NSString *fp = [NSString stringWithUTF8String:fpHex];
         NSString *stem = [nm substringToIndex:nm.length - 4];
-
         NSString *bid = @"";
         NSString *title = stem;
         NSString *altsStr = @"";
         NSString *kwsStr = @"";
+        NSString *locDeps = @"";
         int hasIcon = 0;
 
         NSArray<NSString *> *cached = cacheMap[canon];
-        if (!ignoreCache && cached && cached.count >= 7 && [cached[1] isEqualToString:fp]) {
+        uint64_t locFp = 0;
+        NSString *fp = nil;
+        BOOL cacheHit = NO;
+        if (!ignoreCache && cached && cached.count >= 8 &&
+            sb_app_loc_deps_fingerprint(resPath, hasRes, cached[7], &locFp)) {
+            fp = app_cache_fingerprint(&st, &pst, hasPlist, &rst, hasRes, langFp, stem, locFp);
+            cacheHit = [cached[1] isEqualToString:fp];
+        }
+        if (cacheHit) {
             bid = cached[2];
             if (cached[3].length > 0) title = cached[3];
             altsStr = cached[4];
             kwsStr = cached[5];
             hasIcon = [cached[6] intValue];
+            locDeps = cached[7];
         } else {
             *cacheDirty = YES;
             if (!ignoreCache && changed) {
@@ -497,7 +518,7 @@ static void collect_app_bundles(
                     if ([info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]]) {
                         bid = g2_tsv_field_ns(info[@"CFBundleIdentifier"], 160);
                     }
-                    altsStr = sb_app_resolve_names(canon, info, stem, prefLangs, &title);
+                    altsStr = sb_app_resolve_names(canon, info, stem, prefLangs, &title, &locDeps);
 
                     NSMutableArray<NSString *> *kws = [NSMutableArray array];
                     id kwVal = info[@"MDItemKeywords"];
@@ -516,13 +537,18 @@ static void collect_app_bundles(
                     hasIcon = bundle_has_icon(canon, info) ? 1 : 0;
                 }
             }
+            if (!sb_app_loc_deps_fingerprint(resPath, hasRes, locDeps, &locFp)) {
+                locDeps = @"";
+                locFp = 0;
+            }
+            fp = app_cache_fingerprint(&st, &pst, hasPlist, &rst, hasRes, langFp, stem, locFp);
         }
 
         BOOL isRunning = [runPaths containsObject:canon] ||
                          (bid.length > 0 && [runBids containsObject:bid] && ![stem containsString:@"fix-"]);
 
-        [newCacheTsv appendFormat:@"C\t%@\t%lld\t%@\t%@\t%@\t%@\t%@\t%d\n",
-            canon, mtime, fp, bid, g2_tsv_field_ns(title, 120), altsStr, kwsStr, hasIcon];
+        [newCacheTsv appendFormat:@"C\t%@\t%lld\t%@\t%@\t%@\t%@\t%@\t%d\t%@\n",
+            canon, mtime, fp, bid, g2_tsv_field_ns(title, PATH_MAX - 1u), altsStr, kwsStr, hasIcon, locDeps];
 
         append_sanitized_ns(outTsv, full);       [outTsv appendString:@"\t"];
         append_sanitized_ns(outTsv, canon);      [outTsv appendString:@"\t"];
@@ -567,9 +593,9 @@ static uint64_t scan_app_roots_for_langs(
                     for (NSString *line in [rawCache componentsSeparatedByString:@"\n"]) {
                         if (![line hasPrefix:@"C\t"]) continue;
                         NSArray<NSString *> *cols = [line componentsSeparatedByString:@"\t"];
-                        // v3 rows: C canon mtime fp bid title alts kws hasIcon
-                        if (cols.count >= 9) {
-                            cacheMap[cols[1]] = @[cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8]];
+                        // v5 rows: C canon mtime fp bid title alts kws hasIcon locDeps
+                        if (cols.count >= 10) {
+                            cacheMap[cols[1]] = @[cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8], cols[9]];
                         }
                     }
                 }

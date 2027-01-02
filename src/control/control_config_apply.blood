@@ -56,6 +56,7 @@ priv fn ctl_config_live_snapshot(st: LauncherState) -> ConfigSnapshot needs { st
         platform: st.platform,
         login_item: st.panel.login_item_enabled,
         oc_password_set: st.panel.oc_password_set,
+        locale_currency: st.rt.locale_currency.clone(),
         gif_provider: gcfg.provider,
         gif_klipy_key_set: gcfg.klipy_key.len() > 0,
         gif_giphy_key_set: gcfg.giphy_key.len() > 0,
@@ -123,10 +124,13 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
         ConfigKey.AppIcon | ConfigKey.AppIconThread => {
             let _ = host_apply_app_icon(st.overrides.app_icon, st.overrides.app_icon_blood)
         }
-        ConfigKey.GlassPreset | ConfigKey.GlassBackdrop => app_sync_glass(mut st, host)
+        ConfigKey.GlassPreset => app_sync_glass_preset(mut st, host)
+        ConfigKey.GlassBackdrop => app_sync_glass(mut st, host)
         ConfigKey.SearchFiles => if !st.overrides.files_in_search && st.scope is SearchScope.Root {
             st.rows.retain(|r: DisplayRow| -> bool { !(r.kind is DisplayRowKind.Entry) })
             app_clamp_root_selection(mut st)
+        } else if st.overrides.files_in_search && st.mode is ViewMode.Root && st.scope is SearchScope.Root {
+            app_refresh_root_after_config(mut st, host)
         }
         ConfigKey.SearchFileIncludeFolders => {
             app_on_include_folders_changed(mut st, host)
@@ -147,10 +151,12 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
         ConfigKey.SearchClipboard => if !st.overrides.clip_in_search {
             st.rows.retain(|r: DisplayRow| -> bool { !(r.kind is DisplayRowKind.Clipboard) })
             app_clamp_root_selection(mut st)
+        } else if st.mode is ViewMode.Root && st.scope is SearchScope.Root {
+            app_refresh_root_after_config(mut st, host)
         }
         ConfigKey.SearchSnippets => app_drop_hidden_snippet_rows(mut st)
         ConfigKey.AsciiKeyboard => { let _ = host_set_ascii_keyboard(host, st.overrides.ascii_keyboard) }
-        ConfigKey.CmdTabSwitcher => { let _ = host_set_cmd_tab_switcher(host, st.overrides.cmd_tab_switcher) }
+        ConfigKey.CmdTabSwitcher | ConfigKey.CmdGraveSwitcher => { let _ = host_set_cmd_tab_switcher(host, st.overrides.cmd_tab_switcher, st.overrides.cmd_grave_switcher) }
         ConfigKey.HyperkeyEnabled | ConfigKey.HyperkeyKey | ConfigKey.HyperkeyShift | ConfigKey.HyperkeyQuickPress => {
             app_hyperkey_sync(mut st, host)
             if st.panel.settings.page is SettingsPage.Hyperkey { sel, .. } { app_hyperkey_page_show(mut st, sel) }
@@ -173,9 +179,10 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
             for list in [MenuSearchList.Apps, MenuSearchList.Hidden] { app_ignored_page_refresh(mut st, IgnoreList.Menu { list }) }
         }
         ConfigKey.EmojiKeywordLanguage => app_sync_emoji_language(mut st, host)
-        ConfigKey.ClipRetention | ConfigKey.ClipMaxItems | ConfigKey.ClipMaxBytes | ConfigKey.ClipEnterAction => {
+        ConfigKey.ClipRetention | ConfigKey.ClipMaxItems | ConfigKey.ClipMaxBytes => {
             app_clip_apply_limits(mut st, host, now_epoch_s())
         }
+        ConfigKey.ClipEnterAction => st.clipboard.enter_action = st.overrides.clip_enter_action
         ConfigKey.ClipIgnoredApps => app_ignored_page_refresh(mut st, IgnoreList.ClipApps)
         ConfigKey.ClipIgnoredPatterns => app_ignored_page_refresh(mut st, IgnoreList.ClipPatterns)
         ConfigKey.ExtensionsMenuBar => st.live.plugin_root.background_sync_ns = 0
@@ -183,7 +190,8 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
             st.live.plugin_root.background_sync_ns = 0
             app_apply_extensions_disabled(mut st, host)
         }
-        ConfigKey.SearchFallbacks | ConfigKey.CalcHistory => if st.mode is ViewMode.Root { app_refresh_root_after_config(mut st, host) }
+        ConfigKey.SearchFallbacks => app_apply_fallbacks_config(mut st, host)
+        ConfigKey.CalcHistory => if st.mode is ViewMode.Root { app_refresh_root_after_config(mut st, host) }
         ConfigKey.OpenCodeEnabled => app_oc_apply_enabled(mut st, host, now_ns)
         ConfigKey.OpenCodeUrl => if st.is_live() {
             let url = st.overrides.opencode_url.clone()
@@ -197,8 +205,10 @@ priv fn ctl_config_apply_live_effect(mut st: LauncherState, host: HostHandle, id
             app_sync_emoji_tones(mut st)
             if st.mode is ViewMode.Root && is_emoji_shortcode_query(st.query) { app_rebuild_rows(mut st, host) }
         }
-        ConfigKey.DefaultCurrency => if !st.overrides.default_currency_set {
-            locale_apply_default_currency(mut st.overrides, st.rt.locale_currency)
+        ConfigKey.DefaultCurrency => {
+            if !st.overrides.default_currency_set { locale_apply_default_currency(mut st.overrides, st.rt.locale_currency) }
+            app_sync_currency_page(mut st)
+            if st.mode is ViewMode.Root && st.scope is SearchScope.Root { app_refresh_root_after_config(mut st, host) }
         }
         ConfigKey.IconTiles | ConfigKey.SummonHotkey | ConfigKey.HotkeyToggleVisibility | ConfigKey.LaunchAtLogin | ConfigKey.EscapeKey | ConfigKey.ReturnToRoot | ConfigKey.NumberFormat | ConfigKey.WindowGaps
             | ConfigKey.AlmostMaximizeSize | ConfigKey.WindowCycling | ConfigKey.WindowDisplayWrap | ConfigKey.WindowDisplayScale | ConfigKey.WindowPortraitTiles
@@ -337,7 +347,7 @@ priv fn ctl_config_mutate_one_live(mut st: LauncherState, host: HostHandle, idx:
             let next_tsv = OverrideStore.encode_tsv(next_ov)
             let after_snap = ConfigSnapshot { ov: next_ov.clone(), ..before }
             let next_json = config_value_json(id, after_snap)
-            let changed = next_json != prev_json
+            let changed = next_json != prev_json || (id is ConfigKey.SummonHotkey && next_ov.summon_hotkey != st.overrides.summon_hotkey)
             let prev_pref = st.overrides.summon_hotkey
             let prev_ov = st.overrides.summon_hotkey_override
             let prev_active = st.panel.active_summon_hotkey
@@ -368,11 +378,8 @@ priv fn ctl_config_mutate_one_live(mut st: LauncherState, host: HostHandle, idx:
 
 priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
     let prev_ov_tsv = OverrideStore.encode_tsv(st.overrides)
-    let prev_currency = st.overrides.default_currency.clone()
     let next_ov = st.overrides.clone()
-    let changed_ix = config_reset_all_overrides(mut next_ov, st.platform)
-    locale_apply_default_currency(mut next_ov, st.rt.locale_currency)
-    let currency_changed = next_ov.default_currency != prev_currency
+    let changed_ix = config_reset_all_overrides_for_locale(mut next_ov, st.platform, st.rt.locale_currency)
     let next_ov_tsv = OverrideStore.encode_tsv(next_ov)
 
     let next_theme = AppearanceMode.System.theme(st.panel.system_dark)
@@ -434,19 +441,10 @@ priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_n
     if gif_changed { st.live.gif.config = next_gif }
 
     let names: Vec<str> = []
-    let saw_currency = false
     for ix in changed_ix {
-        if CONFIG_SPECS[ix].id is ConfigKey.DefaultCurrency {
-            if !currency_changed { continue }
-            saw_currency = true
-        }
         names.push(CONFIG_SPECS[ix].key.clone())
         ctl_config_apply_live_effect(mut st, host, CONFIG_SPECS[ix].id, now_ns)
         if CONFIG_SPECS[ix].id is ConfigKey.HyperkeyShift { app_hyper_hotkeys_sync(mut st, host, prev_hotkeys) }
-    }
-    if currency_changed && !saw_currency {
-        names.push("default_currency")
-        ctl_config_apply_live_effect(mut st, host, ConfigKey.DefaultCurrency, now_ns)
     }
     if glass_preset_changed { names.push("glass.preset") }
     if glass_bd_changed { names.push("glass.backdrop") }
@@ -522,6 +520,7 @@ priv fn ctl_config_offline_snapshot(home: str, platform: Platform) -> Result<Con
     let oc_password_set = if home.len() > 0 { app_oc_has_password_for(home) } else { false }
     .Ok(ConfigSnapshot {
         ov, glass, platform, login_item, oc_password_set,
+        locale_currency: loc_ccy,
         gif_provider: gcfg.provider,
         gif_klipy_key_set: gcfg.klipy_key.len() > 0,
         gif_giphy_key_set: gcfg.giphy_key.len() > 0,
@@ -576,7 +575,7 @@ priv fn ctl_config_mutate_overrides_offline(home: str, idx: u64, val: Option<std
     let next_tsv = OverrideStore.encode_tsv(ov)
     let after = ConfigSnapshot { ov: ov.clone(), ..before }
     let next_json = config_value_json(id, after)
-    let changed = next_json != prev_json
+    let changed = next_json != prev_json || (id is ConfigKey.SummonHotkey && ov.summon_hotkey != before.ov.summon_hotkey)
     if id is ConfigKey.SummonHotkey && changed {
         let sp = platform.is_macos() && host_spotlight_cmd_space_active()
         if ctl_config_summon_conflict(ov, platform, ov.summon_hotkey, sp) is .Some(e) { return ctl_err_json(e) }
@@ -679,7 +678,7 @@ priv fn ctl_config_mutate_one_offline(home: str, idx: u64, val: Option<std.json.
     }
 }
 
-priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs { Store, Input, std.sys.Fs } {
+priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs { Store, System, Input, std.sys.Fs } {
     if home.len() == 0 { return ctl_err_json("no config home directory configured") }
     let ov_fd = try { ctl_lock_offline_config(home, "overrides.tsv")? } catch {
         std.sys.IoError { .. } => return ctl_err_json("failed to lock overrides")
@@ -710,8 +709,9 @@ priv fn ctl_config_reset_all_offline(home: str, platform: Platform) -> str needs
         let sp = platform.is_macos() && host_spotlight_cmd_space_active()
         if ctl_config_summon_conflict(ov, platform, SummonHotkey.Auto, sp) is .Some(e) { return ctl_err_json(e) }
     }
+    let (_, loc_ccy) = locale_from_host(host_weather_locale())
     let prev_ov_tsv = OverrideStore.encode_tsv(ov)
-    let changed_ix = config_reset_all_overrides(mut ov, platform)
+    let changed_ix = config_reset_all_overrides_for_locale(mut ov, platform, loc_ccy)
     let next_ov_tsv = OverrideStore.encode_tsv(ov)
     let ov_need_write = ov_expected is .Some && next_ov_tsv != prev_ov_tsv
 

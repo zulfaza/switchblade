@@ -444,3 +444,54 @@ test "quicklink removed from quicklinks.tsv unregisters, shows No longer exists,
         }
     }
 }
+
+test "uninstalled script hotkey stays dormant until the script returns (#2051)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { Input.QlHkLog } {
+            let tag = std.sys.Process.pid().to_u64() * 100 + 51
+            let host = HostHandle { raw: tag }
+            let vs = LauncherViewState.new()
+            defer { let _ = (try std.sys.Fs.remove(ql_hk_log_path(tag))).is_ok() }
+
+            let st = test_launcher(ViewMode.Root, false)
+            st.platform = Platform.MacOS
+            let demo_cat = ScriptCatalog.demo()
+            assert demo_cat.items.len() > 0
+            let sc_key = script_key(demo_cat.items[0])
+            st.catalog.scripts = demo_cat.clone()
+            st.overrides = OverrideStore.new_unseeded()
+            OverrideStore.set_hotkey(mut st.overrides, sc_key, 11, MOD_ALT, "⌥B")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+
+            assert !app_hotkey_missing(st, sc_key) && app_hotkey_enabled(st, sc_key)
+            ql_hk_log_reset(tag)
+            let _ = app_sync_custom_hotkeys(st, host)
+            let log_present = ql_hk_log_read(tag)
+            assert log_present.contains("R:100:11:") && log_present.contains("R:101:9:")
+
+            // Reloading against an empty scripts folder drops registration while keeping the saved binding.
+            let tmp = "${std.sys.temp_dir()}/sb-sc-hk-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            st.home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_config_dir(st.home))?
+            ql_hk_log_reset(tag)
+            app_reload_scripts(mut st, mut vs, host, 100)
+            assert app_hotkey_missing(st, sc_key) && !app_hotkey_enabled(st, sc_key)
+            assert OverrideStore.get_hotkey(st.overrides, sc_key) is .Some
+            let log_gone = ql_hk_log_read(tag)
+            assert log_gone.contains("U:100") && !log_gone.contains("R:100:") && log_gone.contains("R:101:9:")
+            let row_gone = ql_hk_find_row(hotkey_list_rows(st), sc_key)
+            assert row_gone is .Some(rg) && rg.missing && rg.detail() == "No longer exists"
+
+            // Restoring the script into the catalog reclaims the saved binding without rebinding.
+            let encoded = OverrideStore.encode_tsv(st.overrides)
+            st.overrides = OverrideStore.decode_tsv(encoded)
+            st.catalog.scripts = demo_cat
+            ql_hk_log_reset(tag)
+            let _ = app_sync_custom_hotkeys(st, host)
+            let log_back = ql_hk_log_read(tag)
+            assert log_back.contains("R:100:11:") && log_back.contains("R:101:9:")
+        }
+    }
+}

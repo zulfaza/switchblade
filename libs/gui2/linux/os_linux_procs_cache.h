@@ -269,9 +269,7 @@ static inline bool os_lin_read_desktop_target_file(
     if (!f) return false;
     char line[1024], exec_line[1024] = { 0 }, wm_class[128] = { 0 };
     bool in_entry = false, nodisp = false, bad_type = false;
-    while (fgets(line, sizeof(line), f)) {
-        size_t ll = strlen(line);
-        while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
+    while (os_lin_desktop_read_line(f, line, sizeof(line))) {
         if (line[0] == '[') { in_entry = (strcmp(line, "[Desktop Entry]") == 0); continue; }
         if (!in_entry) continue;
         const char *key = NULL, *val = NULL;

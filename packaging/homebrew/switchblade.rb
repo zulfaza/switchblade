@@ -1,6 +1,8 @@
 cask "switchblade" do
   version "@VERSION@"
   sha256 arm:          "@MACOS_SHA256@",
+         intel:        "@MACOS_SHA256@",
+         arm64_linux:  "@LINUX_SHA256@",
          x86_64_linux: "@LINUX_SHA256@"
 
   on_macos do

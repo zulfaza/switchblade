@@ -213,6 +213,9 @@ test "incompatible, ambiguous, and malformed expression conversions are rejected
         assert ans.title == title
     }
     for q in ["20 mpg + 10 l/100km to mpg", "20 mpg * 2 to l/100km"] { assert eval_convert_with(q, t, DEFAULT_CURRENCY) is .None }
+    // Four-digit slash divisions (01..12) are arithmetic, not YYYY/MM dates (#2200).
+    assert_conv_eq("5000/12 km to m", "5000 / 12 km to m", t)
+    assert conv_expr_ans("1200/12 km to m").title == "100000 m"
     // Plain calculator stays silent on expression conversions.
     for q in ["(2 + 3) kg to lb", "100 USD + 10% to EUR", "3 km + 200 m to m", "1h 30m to min"] {
         assert eval_calc(q) is .None
@@ -282,6 +285,153 @@ test "conversions allow arithmetic after the target unit and honor regional numb
         assert eval_convert_with(bad, t, "USD") is .None
     }
     assert rates_query_wants_fiat("69 usd to mxn / 2")
+}
+
+test "leading pt in combined CSS sums resolves as points (#2132)" {
+    for q in ["12 pt + 4 px to pt", "4 px + 12 pt to pt", "12 pt + 4 px to csspt"] {
+        let a = conv_expr_ans(q)
+        assert a.title == "15 pt" && a.copy_text == "15"
+    }
+    let three = conv_expr_ans("12 pt + 6 pt + 4 px to pt")
+    assert three.title == "21 pt" && three.copy_text == "21"
+    let rem = conv_expr_ans("12 pt + 4 px to rem")
+    assert rem.title == "1.25 rem" && rem.copy_text == "1.25"
+    let vol = conv_expr_ans("1 pt + 1 cup to pt")
+    assert vol.title == "1.5 pt" && vol.copy_text == "1.5"
+    assert eval_convert("12 pt + 4 px to cup") is .None
+    assert eval_convert("12 pt + 1 cup + 4 px to pt") is .None
+}
+
+test "adjacent slash divides source quantity without breaking speed units (#2133)" {
+    let offline = RateTable.offline()
+    for q in ["10 km/2 to m", "10 km/ 2 to m", "10 km /2 to m", "10 km / 2 to m", "10 km÷2 to m", "10 km to m/2", "10 km/(1 + 1) to m"] {
+        let a = conv_expr_ans(q)
+        assert a.title == "5000 m" && a.copy_text == "5000"
+    }
+    assert_conv_eq("100 USD/2 to USD", "100 USD / 2 to USD", offline)
+    assert_conv_eq("10k USD/2 to USD", "10k USD / 2 to USD", offline)
+    let usd = conv_expr_ans("100 USD/2 to USD")
+    assert usd.title == "$50.00" && usd.copy_text == "50"
+    assert conv_expr_ans("10 km/h/2 to m/s").title == "1.3889 m/s"
+    assert conv_expr_ans("10 m/s to km/h/2").title == "18 km/h"
+    assert conv_expr_ans("16 Mb/2 to MB").title == "1 MB"
+    assert conv_expr_ans("60 mph to km/").title == "96.5606 km/h"
+    for bad in ["36 km/ to mph", "60 mph to km/2"] {
+        assert eval_convert(bad) is .None
+    }
+}
+
+test "compatible unit sums and differences default to the first unit without a target (#2309)" {
+    let cases: [(str, str, str); 22] = [
+        ("5 km + 500 m", "5.5 km", "5.5"),
+        ("3 km + 200 m", "3.2 km", "3.2"),
+        ("1 kg + 250 g", "1.25 kg", "1.25"),
+        ("100 cm - 250 mm", "75 cm", "75"),
+        ("1 km + 500 m + 250 m", "1.75 km", "1.75"),
+        ("500 m - 1 km", "-500 m", "-500"),
+        ("5 m + 2 m", "7 m", "7"),
+        ("3m + 200 cm", "5 m", "5"),
+        ("2t + 500 kg", "2.5 t", "2.5"),
+        ("1b + 1 kb", "1001 B", "1001"),
+        ("1 B + 2 B", "3 B", "3"),
+        ("1e-3 km + 500 m", "0.501 km", "0.501"),
+        ("1,5 km + 250 m", "1.75 km", "1.75"),
+        ("1 TB + 1 GB", "1.001 TB", "1.001"),
+        ("1 B + 1 TB", "1000000000001 B", "1000000000001"),
+        ("1 MB + 8 Mb", "2 MB", "2"),
+        ("8 Mb + 1 MB", "16 Mbit", "16"),
+        ("5 ft 10 in + 2 in", "6 ft", "6"),
+        ("2 ft + 6 in", "2.5 ft", "2.5"),
+        ("12 pt + 4 px", "15 pt", "15"),
+        ("1 pt + 1 cup", "1.5 pt", "1.5"),
+        ("1 yr + 6 mo", "1.5 yr", "1.5"),
+    ]
+    for (q, title, copy) in cases {
+        let a = conv_expr_ans(q)
+        assert a.title == title && a.copy_text == copy && a.subtitle == q && a.category == "Convert"
+    }
+    assert conv_expr_ans("6 mo + 1 yr").title == "18 mo"
+    assert conv_expr_ans("2 yr - 1 yr 6 mo").title == "0.5 yr"
+    assert conv_expr_ans("10 s + 500 ms").title == "10.5 s"
+    assert conv_expr_ans("30 min + 45 min").title == "75 min"
+    assert conv_expr_ans("2 hr + 3 hr").title == "5 hr"
+    assert conv_expr_ans("  5 km + 500 m  ").subtitle == "5 km + 500 m"
+
+    // Mixed durations answer in the first unit, like every other measure.
+    let durs: [(str, str); 10] = [
+        ("2h 15m - 50m", "1.4167"),
+        ("1h 30m + 45m", "2.25"),
+        ("1h 30m + 30m", "2"),
+        ("8h - 1h 30m", "6.5"),
+        ("1h + 30m", "1.5"),
+        ("2h - 50m", "1.1667"),
+        ("1h 15m - 1h 30m", "-0.25"),
+        ("1h 30m - 1h 30m", "0"),
+        ("1h 30m 45s + 30s", "1.5208"),
+        ("20h + 5h 30m", "25.5"),
+    ]
+    for (q, want) in durs {
+        let a = conv_expr_ans(q)
+        assert a.title == "$want hr" && a.copy_text == want && a.subtitle == q && a.category == "Convert"
+    }
+    assert conv_expr_ans("1h + 0.5s").title == "1.0001 hr"
+    assert conv_expr_ans("1d 2h + 3h 30m").title == "1.2292 d"
+
+    // The Root row takes the Number Format setting, so the answer itself stays dot-decimal.
+    let eu = LocaleFormat { numbers: NumberStyle.DotComma }
+    let eu_km = eval_convert_in("5 km + 500 m", RateTable.offline(), DEFAULT_CURRENCY, eu)
+    assert eu_km is .Some(a) && a.title == "5.5 km" && a.copy_text == "5.5"
+
+    // Explicit targets and existing bare/compound conversions stay unchanged.
+    assert conv_expr_ans("5 km + 500 m in m").title == "5500 m"
+    assert conv_expr_ans("2h 15m - 50m to min").title == "85 min"
+    assert conv_expr_ans("5 ft 10 in").title == "177.8 cm"
+    assert conv_expr_ans("5 km").title == "3.1069 mi"
+    assert conv_expr_ans("1e-3 km").title == "0.0006214 mi"
+
+    // Reject incompatible, temperature, partial, datetime, and calculator magnitude sums.
+    let t = conv_expr_fx_table()
+    for bad in [
+        "5 km + 2 kg",
+        "1 km + 5 kg",
+        "10 m + 5 s",
+        "30m + 1h",
+        "20 C + 10 C",
+        "20 C + 50 F",
+        "100 K + 50 K",
+        "5 + 3",
+        "5 km + 3",
+        "5 km + 500",
+        "5 km + 500 m to",
+        "5 km + 500 m in",
+        "5 km + 500 m in kg",
+        "now + 2h",
+        "today + 3d",
+        "3pm + 45m",
+        "2027-01-01 + 5d",
+        "1k + 2k",
+        "5m + 2m",
+        "5M + 2M",
+        "1b + 2b",
+        "2t + 3t",
+    ] {
+        assert eval_convert_with(bad, t, DEFAULT_CURRENCY) is .None
+    }
+    // Calculator still owns plain arithmetic and attached magnitude-suffix sums.
+    assert eval_calc("1k + 2k") is .Some(a) && a.formatted == "3000"
+    assert eval_calc("5m + 2m") is .Some(a) && a.formatted == "7000000"
+    assert eval_calc("1b + 2b") is .Some(a) && a.formatted == "3000000000"
+    assert eval_calc("2t + 3t") is .Some(a) && a.formatted == "5000000000000"
+    assert eval_calc("5 km + 500 m") is .None
+    assert eval_calc("2h 15m - 50m") is .None
+}
+
+test "expression targets preserve data-rate and energy unit case" {
+    assert eval_convert("(10 + 10) MB/s to Mb/s") is .Some(a) && a.title == "160 Mbps"
+    assert eval_convert("10 MB/s + 10 MB/s to Mb/s") is .Some(b) && b.title == "160 Mbps"
+    assert eval_convert("10 MB/s to Mb/s * 2") is .Some(c) && c.title == "160 Mbps"
+    assert eval_convert("(1 + 1) kJ to mJ") is .Some(e) && e.title == "2000000 mJ"
+    assert eval_convert("(1000 + 1000) kJ to MJ") is .Some(d) && d.title == "2 MJ"
 }
 
 test "arithmetic on quantities answers in the first unit and converts on request" {

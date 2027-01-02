@@ -174,10 +174,15 @@ static uint64_t uninstall_calc_size_rec(const char *path, uint32_t *entries, uin
     DIR *dir = opendir(path);
     if (!dir) { *partial = true; return 0uLL; }
     uint64_t total = 0uLL;
-    struct dirent *de;
     char child[PATH_MAX];
     size_t plen = strlen(path);
-    while ((de = readdir(dir)) != NULL) {
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dir);
+        if (!de) {
+            if (errno != 0) *partial = true;
+            break;
+        }
         if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
             continue;
         }

@@ -430,3 +430,73 @@ test "Mode A explicit transform queries stay first, yet yield to user aliases an
     }
     assert st_root_rows_with(cat, usage, OverrideStore.new(), [], "mono", sel)[0].title == "Monodraw"
 }
+
+/// The group of a snippet last used on that November day.
+priv fn snip_group_on(d: u64, clock: SnippetClock) -> SnippetGroup {
+    SnippetGroup.from_last_use(days_from_civil(2026, 11, d) * 86400, clock)
+}
+
+test "the blank Snippets list groups pinned, last used, never used and disabled snippets" {
+    let st = snip_tag_store()
+    let clock = SnippetClock { now_s: days_from_civil(2026, 11, 26) * 86400 + 600, tz_offset_s: 0 }
+    let usage = SnippetUsage {}
+    let flat = SnippetStore.browse(SnippetStore.demo(), usage, "", clock)
+    assert flat.indices == [0, 1, 2, 3, 4, 5] && flat.sections.len() == 0
+    SnippetUsage.record(mut usage, "snip:;d", clock.now_s - 86400)
+    SnippetUsage.record(mut usage, "snip:;d", clock.now_s - 3600)
+    let got = SnippetStore.browse(st, usage, "", clock)
+    assert got.indices == [2, 3, 0, 1]
+    assert [s.title.clone() for s in got.sections] == ["Pinned", "Yesterday", "Never Used", "Disabled"]
+    assert [s.start_row for s in got.sections] == [0, 1, 2, 3]
+    assert SnippetStore.browse(st, usage, "note", clock).sections.len() == 0
+    assert snippet_use_label(SnippetUsage.find(usage, "snip:;d"), clock) == "2 times, last yesterday"
+    assert snippet_use_label(Option<SnippetUse>.None, clock) == "Never"
+
+    // 2026-11-26 is a Thursday.
+    assert snip_group_on(26, clock) == SnippetGroup.Today && snip_group_on(25, clock) == SnippetGroup.Yesterday && snip_group_on(23, clock) == SnippetGroup.ThisWeek
+    assert snip_group_on(22, clock) == SnippetGroup.ThisMonth && snip_group_on(1, clock) == SnippetGroup.ThisMonth
+    assert SnippetGroup.from_last_use(days_from_civil(2026, 10, 31) * 86400, clock) == SnippetGroup.Older
+}
+
+test "snippet use counts round-trip, follow a new keyword and skip damaged lines" {
+    let u = SnippetUsage {}
+    SnippetUsage.record(mut u, "snip:;a\tb", 100)
+    SnippetUsage.record(mut u, "snip:;a\tb", 200)
+    let raw = SnippetUsage.encode_tsv(u)
+    let back = SnippetUsage.decode_tsv("$raw;x\tmany\t1\n;y\t0\t5\nshort\n")
+    assert back.items == [SnippetUse { key: "snip:;a\tb", count: 2, last_s: 200 }]
+    assert SnippetUsage.rename(mut back, "snip:;a\tb", "snip:;z") && !SnippetUsage.rename(mut back, "snip:;gone", "snip:;z")
+    assert SnippetUsage.find(back, "snip:;z") is .Some(moved) && moved.count == 2
+    assert SnippetUsage.forget(mut back, "snip:;z") && back.items.len() == 0
+    let st = snip_tag_store()
+    st.items[2].content = "four"
+    assert snippet_typed(st, snip_typed(";d\nfour")) is .Some(typed) && snippet_key(typed) == "snip:;d"
+    assert snippet_typed(st, snip_typed(";e\nfour")) is .None && snippet_typed(st, snip_typed(";b\ntwo")) is .None
+}
+
+test "a Markdown snippet pastes HTML and clean text and moves the caret only when both agree" {
+    let ctx = SnippetExpandContext { now_s: 0, tz_offset_s: 0, clipboard: "*not* <b>", output: SnippetOutput.Markdown }
+    let page = snippet_expand_with_cursor("# Hi {clipboard}\n\n- **bold** {cursor}x\n  1. *it*\n[site](https://a.b)", ctx)
+    assert page.html == "<meta charset=\"utf-8\"><h1>Hi *not* &lt;b&gt;</h1><div><br></div><ul><li><strong>bold</strong> x</li><ol start=\"1\"><li><em>it</em></li></ol></ul><div><a href=\"https://a.b\">site</a></div>"
+    assert page.text == "Hi *not* <b>\n\n- bold x\n  1. it\nsite (https://a.b)"
+    assert page.cursor_back == 0
+    assert snippet_expand_with_cursor("- one\n- **two** {cursor}x\nend", ctx).cursor_back == 5
+    assert snippet_expand_with_cursor("{cursor}x\n> quote", ctx).cursor_back == 0
+
+    let open_task = snippet_expand_with_cursor("- [ ] see [docs](https://x.y/a_(b)) [a [b] c](https://d.e)", ctx)
+    assert open_task.html == "<meta charset=\"utf-8\"><ul><li>[ ] see <a href=\"https://x.y/a_(b)\">docs</a> <a href=\"https://d.e\">a [b] c</a></li></ul>"
+    assert open_task.text == "- [ ] see docs (https://x.y/a_(b)) a [b] c (https://d.e)"
+
+    let kept = snippet_expand_with_cursor("2 * 3 * 4, snake_case, ~a, \\*x\\*, `a*b`, [x](javascript:y)", ctx)
+    assert kept.html == "<meta charset=\"utf-8\">2 * 3 * 4, snake_case, ~a, *x*, <code>a*b</code>, [x](javascript:y)"
+    assert kept.text == "2 * 3 * 4, snake_case, ~a, *x*, a*b, [x](javascript:y)" && kept.cursor_back == 0
+    assert snippet_expand_with_cursor("***x*** ~~y~~", ctx).html == "<meta charset=\"utf-8\"><strong><em>x</em></strong> <s>y</s>"
+    let wide = snippet_expand_with_cursor("é **👩‍💻 ü{cursor}** 日本`ß`", ctx)
+    assert wide.html == "<meta charset=\"utf-8\">é <strong>👩‍💻 ü</strong> 日本<code>ß</code>" && wide.cursor_back == 4
+    let code = snippet_expand_with_cursor("```\n{cursor}*a* {clipboard}\n```", ctx)
+    assert code.html == "<meta charset=\"utf-8\"><pre><code>*a* *not* &lt;b&gt;\n</code></pre>" && code.text == "*a* *not* <b>" && code.cursor_back == 13
+
+    let plain = snippet_expand_with_cursor("**{clipboard}**", SnippetExpandContext { output: SnippetOutput.Plain, ..ctx })
+    assert plain.text == "***not* <b>**" && plain.html == ""
+    assert snippet_output_on(Platform.Linux, SnippetOutput.Markdown) is SnippetOutput.Plain
+}

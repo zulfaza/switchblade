@@ -630,13 +630,38 @@ static uint64_t system_login_item_set(bool enable) {
     return 0uLL;
 }
 
-typedef int (*SystemLockScreenFn)(void);
+typedef int (*SysLockScreenFn)(void);
+typedef void *(*SysDlopenFn)(const char *path, int mode);
+typedef void *(*SysDlsymFn)(void *handle, const char *symbol);
+
+static const char kSysLoginFrameworkPath[] = "/System/Library/PrivateFrameworks/login.framework/login";
+static const char kSysLockScreenSymbol[] = "SACLockScreenImmediate";
+
+static SysLockScreenFn system_resolve_lock_screen(SysDlopenFn open_fn, SysDlsymFn sym_fn) {
+    if (!open_fn || !sym_fn) return NULL;
+    void *handle = open_fn(kSysLoginFrameworkPath, RTLD_LAZY | RTLD_LOCAL);
+    if (!handle) return NULL;
+    return (SysLockScreenFn)sym_fn(handle, kSysLockScreenSymbol);
+}
+
+static SysLockScreenFn system_load_lock_screen(void) {
+    static dispatch_once_t once;
+    static SysLockScreenFn fn = NULL;
+    dispatch_once(&once, ^{
+        fn = system_resolve_lock_screen(dlopen, dlsym);
+    });
+    return fn;
+}
+
+// SACLockScreenImmediate returns 0 when loginwindow accepts the async lock request.
+static uint64_t system_lock_screen_run(bool headless, bool on_console, SysLockScreenFn lock_fn) {
+    if (headless || !on_console || !lock_fn) return 0uLL;
+    return lock_fn() == 0 ? 1uLL : 0uLL;
+}
 
 static uint64_t system_lock_screen(void) {
-    void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
-    if (!login) return 0uLL;
-    SystemLockScreenFn lock = (SystemLockScreenFn)dlsym(login, "SACLockScreenImmediate");
-    return lock && lock() == 0 ? 1uLL : 0uLL;
+    if (switchblade_desktop_is_headless() || !switchblade_session_on_console()) return 0uLL;
+    return system_lock_screen_run(false, true, system_load_lock_screen());
 }
 
 uint64_t switchblade_mac_system_command(uint64_t op) {
@@ -653,10 +678,10 @@ uint64_t switchblade_mac_system_command(uint64_t op) {
         if (op == SWITCHBLADE_SYS_OP_MIC_MUTE_TOGGLE) return system_toggle_mic_mute();
         if (op == SWITCHBLADE_SYS_OP_EJECT_ALL_DISKS) return system_eject_all_disks();
         if (op == SWITCHBLADE_SYS_OP_DISMISS_NOTIFICATIONS) return system_dismiss_notifications();
+        if (op == SWITCHBLADE_SYS_OP_LOCK_SCREEN) return system_lock_screen();
         if (op == SWITCHBLADE_SYS_OP_LOGIN_ITEM_STATUS) return system_login_item_status();
         if (op == SWITCHBLADE_SYS_OP_LOGIN_ITEM_ENABLE) return system_login_item_set(true);
         if (op == SWITCHBLADE_SYS_OP_LOGIN_ITEM_DISABLE) return system_login_item_set(false);
-        if (op == SWITCHBLADE_SYS_OP_LOCK_SCREEN) return system_lock_screen();
     }
     return 0;
 }

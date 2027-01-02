@@ -361,3 +361,204 @@ test "live clipboard import queues OCR for unscanned images only when encryption
         }
     }
 }
+
+test "undoing a clipboard import preserves surviving Paste Deck clips in FIFO order (#2050)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-undo-deck")?
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, Shell.AcceptClipImport } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.platform = Platform.MacOS
+            st.home = resolve_store_home("/fixture", td.path().clone())
+            st.overrides.clip_retention = ClipRetention.Forever
+            st.clipboard = ClipboardHistory.new()
+            st.clipboard.retention = ClipRetention.Forever
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "alpha", 2_000)
+            let alpha_id = st.clipboard.items[0].id
+            assert ClipboardHistory.record(mut st.clipboard, "beta", 2_005)
+            let beta_id = st.clipboard.items[0].id
+            assert app_save_clipboard(st)
+
+            assert clip_stack_push(mut st.clipboard, alpha_id) == 1
+            assert clip_stack_push(mut st.clipboard, beta_id) == 2
+
+            let payload = "{\"clipboardHistory\":{\"clipboardEntries\":[{\"items\":[{\"representations\":[{\"mimeType\":\"text/plain\",\"content\":\"gamma\"}]}]}]}}"
+            let batch = import_rayconfig_decode_json(payload)
+            app_import_clipboard(mut st, mut vs, host, batch.clips, 10)
+            assert st.clipboard.items.len() == 3
+            assert st.clipboard.paste_stack.len() == 2
+
+            // Also queue the newly imported clip so undo must drop only it.
+            let gamma_id: Option<ClipId> = .None
+            for e in st.clipboard.items {
+                if e.text == "gamma" { gamma_id = .Some(e.id) }
+            }
+            assert gamma_id is .Some
+            let gid = gamma_id ?? return ()
+            assert clip_stack_push(mut st.clipboard, gid) == 3
+
+            app_import(mut st, mut vs, host, true, 20)
+            assert st.clipboard.items.len() == 2
+            assert st.clipboard.paste_stack.len() == 2
+            let o0 = clip_find_id(st.clipboard.items, st.clipboard.paste_stack[0])
+            let o1 = clip_find_id(st.clipboard.items, st.clipboard.paste_stack[1])
+            assert o0 is .Some && o1 is .Some
+            let i0 = o0 ?? return ()
+            let i1 = o1 ?? return ()
+            assert st.clipboard.items[i0].text == "alpha"
+            assert st.clipboard.items[i1].text == "beta"
+        }
+    }
+}
+
+test "clipboard import refuses to overwrite history with skipped rows (#2124)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-imp-skip")?
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let root = td.path().clone()
+        let home = resolve_store_home("/fixture", "$root/home")
+        let export_path = "$root/incoming.rayconfig"
+        let payload = "{\"clipboardHistory\":{\"clipboardEntries\":[{\"pinned\":true,\"items\":[{\"representations\":[{\"mimeType\":\"text/plain\",\"content\":\"fresh-import\"}]}]}]}}"
+        std.sys.Fs.write(export_path, std.bytes.of_str(payload))?
+        let damaged = "SWITCHBLADE_CLIP_V2\n1\t100\t0\t0\t0\t\tvalid-row\n1\t101\t0\t0\t0\t\textra-col-row\tunexpected\n"
+
+        provide { switchblade_host.DesktopHost, Store.Live, Shell.AcceptClipImport } {
+            assert save_clipboard_tsv_raw(home, damaged)
+            let allowed = OverrideStore.new()
+            allowed.clip_cli_access = true
+            save_override_store(home, allowed)
+            let clip_path = host_data_path(home, "clipboard.tsv")
+            let before_bytes = std.sys.Fs.read(clip_path)?
+
+            // Offline dry-run and apply both fail closed and leave the raw file bytes untouched.
+            let dry = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: export_path.clone(),
+                dry_run: true,
+                clipboard_only: true,
+            }))
+            assert !ctl_response_is_ok(dry) && dry.contains("Could not read clipboard history") && dry.contains("1 unreadable row")
+            assert std.sys.Fs.read(clip_path)? == before_bytes
+
+            let apply = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: export_path.clone(),
+                clipboard_only: true,
+            }))
+            assert !ctl_response_is_ok(apply) && apply.contains("Could not read clipboard history") && apply.contains("1 unreadable row")
+            assert std.sys.Fs.read(clip_path)? == before_bytes
+
+            // In-app clipboard import also refuses to overwrite a partially decoded history.
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.platform = Platform.MacOS
+            st.home = home.clone()
+            st.clipboard = load_clipboard_history(home)
+            assert st.clipboard.skipped_rows == 1
+            let batch = import_rayconfig_decode_json(payload)
+            app_import_clipboard(mut st, mut vs, host, batch.clips, 10)
+            assert st.overlay.toast == "Couldn't read clipboard.tsv"
+            assert std.sys.Fs.read(clip_path)? == before_bytes
+
+            // Control: removing the malformed row allows both dry-run and apply to succeed.
+            let clean = "SWITCHBLADE_CLIP_V2\n1\t100\t0\t0\t0\t\tvalid-row\n"
+            assert save_clipboard_tsv_raw(home, clean)
+            let ok_dry = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: export_path.clone(),
+                dry_run: true,
+                clipboard_only: true,
+            }))
+            assert ctl_response_is_ok(ok_dry)
+            let ok_apply = ctl_dispatch_offline(home, ctl_req_json("import", CtlImportArgs {
+                path: export_path,
+                clipboard_only: true,
+            }))
+            assert ctl_response_is_ok(ok_apply)
+            let saved = load_clipboard_history(home)
+            assert !saved.read_failed && saved.skipped_rows == 0 && saved.items.len() == 2
+        }
+    }
+}
+
+test "live clipboard import rebases ClipIds so an open Pin Entry cannot hit another clip (#2166)" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-imp-ids")?
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let root = td.path().clone()
+        let export_path = "$root/add.rayconfig"
+        let payload = "{\"clipboardHistory\":{\"clipboardEntries\":[{\"pinned\":false,\"items\":[{\"representations\":[{\"mimeType\":\"text/plain\",\"content\":\"added-clip\"}]}]}]}}"
+        std.sys.Fs.write(export_path, std.bytes.of_str(payload))?
+
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let now_s = now_epoch_s()
+
+            // Dry-run leaves IDs intact, so the open Pin Entry pins its intended target.
+            let dry_st = test_launcher(ViewMode.Clipboard, false)
+            let dry_vs = LauncherViewState.new()
+            dry_st.home = resolve_store_home("/fixture", "$root/dry")
+            dry_st.visible = true
+            dry_st.overrides.clip_cli_access = true
+            ClipboardHistory.set_recording(mut dry_st.clipboard, true)
+            assert ClipboardHistory.record(mut dry_st.clipboard, "pinned-orig", now_s - 90)
+            assert ClipboardHistory.toggle_pin(mut dry_st.clipboard, dry_st.clipboard.items[0].id)
+            assert ClipboardHistory.record(mut dry_st.clipboard, "unpinned-orig", now_s - 45)
+            let dry_target = dry_st.clipboard.items[0].id
+            app_refresh_clip_keep(mut dry_st, .Some(dry_target))
+            assert app_save_clipboard(dry_st)
+            app_open_actions(mut dry_st, host)
+            app_set_actions_query(mut dry_st, host, "pin entry")
+            let dry_req = ctl_req_json("import", CtlImportArgs { path: export_path.clone(), dry_run: true, clipboard_only: true })
+            assert ctl_response_is_ok(ctl_dispatch_live(mut dry_st, mut dry_vs, host, dry_req, 100))
+            assert dry_st.clipboard.items.len() == 2
+            app_handle_key(mut dry_st, mut dry_vs, host, KEY_RETURN, 0, 200)
+            let dry_disk = load_clipboard_history(dry_st.home)
+            assert dry_disk.items[clip_find_text(dry_disk.items, "pinned-orig") ?? 99].pinned
+            assert dry_disk.items[clip_find_text(dry_disk.items, "unpinned-orig") ?? 99].pinned
+
+            // Applied live import rebases decoded IDs past prev.next_id; stale Pin Entry is a safe no-op.
+            let st = test_launcher(ViewMode.Clipboard, false)
+            let vs = LauncherViewState.new()
+            st.home = resolve_store_home("/fixture", "$root/live")
+            st.visible = true
+            st.overrides.clip_cli_access = true
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "pinned-orig", now_s - 90)
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, st.clipboard.items[0].id)
+            assert ClipboardHistory.record(mut st.clipboard, "unpinned-orig", now_s - 45)
+            let target_id = st.clipboard.items[0].id
+            let prev_next = st.clipboard.next_id
+            app_refresh_clip_keep(mut st, .Some(target_id))
+            assert app_save_clipboard(st)
+            app_open_actions(mut st, host)
+            app_set_actions_query(mut st, host, "pin entry")
+            assert st.overlay.actions.open && st.overlay.actions.filtered[0].payload_idx == target_id.raw.to_u64()
+
+            let live_req = ctl_req_json("import", CtlImportArgs { path: export_path, clipboard_only: true })
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, live_req, 300))
+            assert st.clipboard.items.len() == 3
+            for e in st.clipboard.items { assert e.id.raw >= prev_next }
+            assert st.clipboard.next_id >= prev_next + 3
+
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 400)
+            assert !st.overlay.actions.open && st.overlay.toast != "Unpinned"
+            let disk = load_clipboard_history(st.home)
+            assert !disk.read_failed && disk.skipped_rows == 0
+            assert disk.items[clip_find_text(disk.items, "pinned-orig") ?? 99].pinned
+            assert !disk.items[clip_find_text(disk.items, "unpinned-orig") ?? 99].pinned
+
+            // Reopening Cmd+K on unpinned-orig binds its new ID and pins it cleanly.
+            let new_target_i = clip_find_text(st.clipboard.items, "unpinned-orig") ?? 99
+            let new_target_id = st.clipboard.items[new_target_i].id
+            app_refresh_clip_keep(mut st, .Some(new_target_id))
+            app_open_actions(mut st, host)
+            app_set_actions_query(mut st, host, "pin entry")
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 500)
+            let disk2 = load_clipboard_history(st.home)
+            assert disk2.items[clip_find_text(disk2.items, "pinned-orig") ?? 99].pinned
+            assert disk2.items[clip_find_text(disk2.items, "unpinned-orig") ?? 99].pinned
+        }
+    }
+}

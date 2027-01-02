@@ -298,3 +298,109 @@ test "app_bookmarks_refresh finds Linux Firefox 147+ XDG profiles and honors leg
         tmp.close()?
     }
 }
+
+priv layer TabsBookmarkEmpty: Tabs {
+    fn request(host: HostHandle) -> bool { let _ = host; false }
+    fn read(host: HostHandle) -> str { let _ = host; "" }
+    fn focus(host: HostHandle, app_id: str, win_idx: u64, tab_idx: u64) -> bool { let _ = host; let _ = app_id; let _ = win_idx; let _ = tab_idx; false }
+    fn close(host: HostHandle, app_id: str, win_idx: u64, tab_idx: u64) -> bool { let _ = host; let _ = app_id; let _ = win_idx; let _ = tab_idx; false }
+    fn read_active(host: HostHandle, mode: RunMode) -> Option<ActiveBrowserTab> { let _ = host; let _ = mode; .None }
+    fn read_firefox_bookmarks(db_path: str) -> str { let _ = db_path; "BM_V1\n" }
+}
+
+priv layer TabsBookmarkTwoProfiles: Tabs {
+    fn request(host: HostHandle) -> bool { let _ = host; false }
+    fn read(host: HostHandle) -> str { let _ = host; "" }
+    fn focus(host: HostHandle, app_id: str, win_idx: u64, tab_idx: u64) -> bool { let _ = host; let _ = app_id; let _ = win_idx; let _ = tab_idx; false }
+    fn close(host: HostHandle, app_id: str, win_idx: u64, tab_idx: u64) -> bool { let _ = host; let _ = app_id; let _ = win_idx; let _ = tab_idx; false }
+    fn read_active(host: HostHandle, mode: RunMode) -> Option<ActiveBrowserTab> { let _ = host; let _ = mode; .None }
+    fn read_firefox_bookmarks(db_path: str) -> str {
+        if db_path.contains("fail-profile") {
+            "BM_V1\nPrimary Guide\thttps://example.com/guide\tWork\n"
+        } else if db_path.contains("default-release") {
+            "BM_V1\nExample Docs\thttps://example.com/docs\tWork / Docs\n"
+        } else {
+            "BM_V1\n"
+        }
+    }
+}
+
+test "partial Firefox profile read failure keeps cached bookmarks and retries on recovery (#2142)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sb-ffbm-partial-")?
+        let root = tmp.path().clone()
+        let p_main = "${root}/fail-profile"
+        let p_empty = "${root}/secondary"
+        assert (try std.sys.Fs.make_dir_all(p_main)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(p_empty)).is_ok()
+        assert (try std.sys.write_text("${p_main}/places.sqlite", "db-main")).is_ok()
+        assert (try std.sys.write_text("${p_empty}/places.sqlite", "db-empty")).is_ok()
+        assert (try std.sys.write_text("${root}/profiles.ini", "[Profile0]\nIsRelative=1\nPath=fail-profile\n[Profile1]\nIsRelative=1\nPath=secondary\n")).is_ok()
+
+        let bs = BookmarksState {}
+        provide { TabsBookmarkTwoProfiles } {
+            assert bookmarks_refresh_from_roots(mut bs, [root.clone()], false)
+            assert bs.items.len() == 1 && bs.items[0].title == "Primary Guide"
+        }
+
+        // Trigger a new signature, then fail only the first profile while the second reads empty.
+        assert (try std.sys.write_text("${p_main}/places.sqlite-wal", "wal-1")).is_ok()
+        let prev_sig = bs.sig.clone()
+        provide { TabsBookmarkFixture } {
+            assert !bookmarks_refresh_from_roots(mut bs, [root.clone()], false)
+            assert bs.items.len() == 1 && bs.items[0].title == "Primary Guide"
+            assert bs.sig == prev_sig
+        }
+
+        // Recover without changing file sizes or mtimes: the uncommitted signature forces a retry.
+        provide { TabsBookmarkTwoProfiles } {
+            assert bookmarks_refresh_from_roots(mut bs, [root.clone()], false)
+            let fresh = BookmarksState {}
+            assert bookmarks_refresh_from_roots(mut fresh, [root.clone()], false)
+            assert bs.items.len() == 1 && bs.sig == fresh.sig
+            let rows: Vec<DisplayRow> = []
+            inject_root_bookmark_hits(mut rows, bs, UsageStore.new(), "guide", 1000, 20)
+            assert rows.len() == 1
+        }
+
+        // Valid empty reads from every profile still clear old bookmarks.
+        assert (try std.sys.write_text("${p_main}/places.sqlite-wal", "wal-22")).is_ok()
+        provide { TabsBookmarkEmpty } {
+            assert bookmarks_refresh_from_roots(mut bs, [root.clone()], false)
+            assert bs.items.len() == 0
+        }
+
+        // Partial failure on an initially empty cache surfaces the healthy profile and still retries.
+        let p_ok = "${root}/abc.default-release"
+        assert (try std.sys.Fs.make_dir_all(p_ok)).is_ok()
+        assert (try std.sys.write_text("${p_ok}/places.sqlite", "db-ok")).is_ok()
+        assert (try std.sys.write_text("${root}/profiles.ini", "[Profile0]\nIsRelative=1\nPath=fail-profile\n[Profile1]\nIsRelative=1\nPath=abc.default-release\n")).is_ok()
+        let cold = BookmarksState {}
+        provide { TabsBookmarkFixture } {
+            assert bookmarks_refresh_from_roots(mut cold, [root.clone()], false)
+            assert cold.items.len() == 1 && cold.items[0].title == "Example Docs"
+            assert cold.sig == ""
+        }
+        provide { TabsBookmarkTwoProfiles } {
+            assert bookmarks_refresh_from_roots(mut cold, [root.clone()], false)
+            assert cold.items.len() == 2 && cold.sig.len() > 0
+        }
+
+        tmp.close()?
+    }
+}
+
+test "inject_root_bookmark_hits requires two Unicode characters, not two UTF-8 bytes (#2143)" {
+    let items: Vec<BookmarkEntry> = []
+    let seen: Map<str, bool> = Map.new()
+    assert firefox_parse_bookmarks_tsv("BM_V1\n京都 Kyoto\thttps://example.com/kyoto\t\n", mut items, mut seen)
+    let bs = BookmarksState { items, sig: "u1", checked: true }
+    let usage = UsageStore.new()
+
+    let cases: Vec<(str, u64)> = [("K", 0), ("京", 0), (" 京 ", 0), ("Ky", 1), ("京都", 1)]
+    for (q, want) in cases {
+        let rows: Vec<DisplayRow> = []
+        inject_root_bookmark_hits(mut rows, bs, usage, q, 1000, 20)
+        assert rows.len() == want
+    }
+}

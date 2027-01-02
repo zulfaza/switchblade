@@ -100,3 +100,95 @@ priv fn app_request_now_playing_perm(mut st: LauncherState, host: HostHandle, no
         app_set_toast(mut st, "Open Music, Spotify, or a browser to grant access", now_ns)
     }
 }
+
+priv fn app_snap_camera(mut st: LauncherState, host: HostHandle, snap_mode: CameraSnapMode, now_ns: u64) needs { Devices } {
+    if st.demo {
+        app_refuse(mut st, "Camera disabled in demo", now_ns)
+    } else if st.live.cam.status is CameraStatus.Live {
+        let save_to_disk = snap_mode is CameraSnapMode.SaveAndCopy
+        let dir = if save_to_disk { camera_save_dir(st.home, st.platform) } else { "" }
+        if host_camera_snap(host, dir) is .Some(saved) {
+            CameraState.trigger_shutter(mut st.live.cam, saved, now_ns)
+            app_set_toast(mut st, if save_to_disk { "Photo saved & copied" } else { "Photo copied" }, now_ns)
+        } else {
+            app_set_toast(mut st, "Waiting for frame…", now_ns)
+        }
+    } else {
+        let _ = host_camera_start(host)
+        let (status, name) = host_camera_status(host)
+        CameraState.set_status(mut st.live.cam, status, name)
+        st.dirty = true
+    }
+}
+
+/// The permission primer's one action: ask macOS when access is undetermined, or open Camera settings
+/// once denied. True when the primer handled it, so ↵ never snaps or restarts behind the primer.
+priv fn app_camera_perm_action(mut st: LauncherState, host: HostHandle) -> bool needs { Devices } {
+    if st.live.cam.status is CameraStatus.NeedsPermission {
+        if st.is_live() {
+            host_camera_request_permission(host)
+            let (status, name) = host_camera_status(host)
+            CameraState.set_status(mut st.live.cam, status, name)
+        }
+        st.dirty = true
+        true
+    } else if st.live.cam.status is CameraStatus.Denied {
+        host_open_camera_settings()
+        true
+    } else {
+        false
+    }
+}
+
+/// Copy the currently detected Camera QR/barcode payload to the clipboard with toast and haptic feedback.
+priv fn app_camera_copy_scan(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if !CameraState.has_scan(st.live.cam) { return () }
+    let payload = st.live.cam.scan_payload.clone()
+    let kind = if st.live.cam.scan_kind.len() > 0 { st.live.cam.scan_kind.clone() } else { "Code" }
+    if !host_write_clipboard(host, payload) {
+        return app_refuse(mut st, "Couldn’t copy to clipboard", now_ns)
+    }
+    st.live.cam.scan_last_copied = payload.clone()
+    host_haptic(host, HapticKind.Generic)
+    app_set_copy_toast(mut st, "Copied $kind", now_ns)
+    st.dirty = true
+}
+
+/// Primary `↵` / pill action on a detected Camera QR/barcode: open HTTP(S) URLs, else copy payload.
+priv fn app_camera_activate_scan(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if !CameraState.has_scan(st.live.cam) { return () }
+    if camera_scan_is_http_url(st.live.cam.scan_payload) {
+        let url = std.text.trim(st.live.cam.scan_payload)
+        open_url(url)
+        host_haptic(host, HapticKind.Generic)
+        app_set_toast(mut st, "Opened scanned URL", now_ns)
+        st.dirty = true
+    } else {
+        app_camera_copy_scan(mut st, host, now_ns)
+    }
+}
+
+priv fn app_exec_camera_action(mut st: LauncherState, host: HostHandle, act_kind: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices } {
+    match act_kind {
+        RowActionKind.CameraOpenScanUrl => app_camera_activate_scan(mut st, host, now_ns)
+        RowActionKind.CameraCopyScan => app_camera_copy_scan(mut st, host, now_ns)
+        RowActionKind.CameraSnapCopy => app_snap_camera(mut st, host, CameraSnapMode.CopyOnly, now_ns)
+        RowActionKind.CameraSnapSave => app_snap_camera(mut st, host, CameraSnapMode.SaveAndCopy, now_ns)
+        RowActionKind.CameraToggleMirror => {
+            CameraState.toggle_mirror(mut st.live.cam)
+            let mlbl = camera_mirror_label(st.live.cam.mirrored)
+            app_set_toast(mut st, "$mlbl preview", now_ns)
+        }
+        RowActionKind.CameraSelectDevice => {
+            if st.uses_camera_host() {
+                let _ = host_camera_select(host, payload_idx)
+                let (status, name) = host_camera_status(host)
+                CameraState.set_status(mut st.live.cam, status, name)
+                CameraState.set_devices(mut st.live.cam, host_camera_devices(host))
+                CameraState.clear_scan(mut st.live.cam)
+                app_set_toast(mut st, if name.len() > 0 { name } else { "Switched camera" }, now_ns)
+            }
+        }
+        _ => ()
+    }
+}

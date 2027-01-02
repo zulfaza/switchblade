@@ -321,3 +321,84 @@ static void test_tabs_inflight_cap(void) {
     }
     SEC_CHECK(atomic_load(&g_tabs_total_inflight) == 0u);
 }
+
+static void test_app_folders(void) {
+    const char *root = "/Users/alex/Work";
+    const char *scanned[] = {
+        "/Users/alex/Work", "/Users/alex/Work/", "/Users/alex/Work/Tools/", "/users/alex/work/Tools",
+        "/Users/alex/Work/Orbit.app/Contents/MacOS/", "/Users/alex/Work/Tools/Orbit.app/Contents/",
+    };
+    const char *below[] = { "/Users/alex/Work/repo/src/", "/Users/alex/Work/repo/build/Orbit.app/", "/Users/alex/Work/.git/" };
+    const char *outside[] = { "/Users/alex/Workshop/", "/Users/alex/", "/" };
+    for (size_t i = 0; i < 6; i++) SEC_CHECK(gui2_sys_apps_path(root, scanned[i]) == Gui2AppsPathScanned);
+    for (size_t i = 0; i < 3; i++) SEC_CHECK(gui2_sys_apps_path(root, below[i]) == Gui2AppsPathBelowScan);
+    for (size_t i = 0; i < 3; i++) SEC_CHECK(gui2_sys_apps_path(root, outside[i]) == Gui2AppsPathOutside);
+    SEC_CHECK(gui2_sys_apps_path("/", root) != Gui2AppsPathOutside);
+
+    uint64_t gen = gui2_sys_app_folders_gen();
+    const char list[] = "/Users/alex/Work\0relative\0/Volumes/Apps";
+    SEC_CHECK(switchblade_mac_set_app_folders((const uint8_t *)list, sizeof(list) - 1u) == 1uLL);
+    SEC_CHECK(gui2_sys_app_folders().count == 2 && gui2_sys_app_folders_gen() != gen);
+    SEC_CHECK(switchblade_mac_set_app_folders(NULL, 0) == 1uLL && gui2_sys_app_folders().count == 0);
+
+    NSString *a = @"/Applications/Orbit.app", *b = @"/Volumes/Apps/Orbit.app";
+    NSString *moved = @"/private/var/folders/xx/AppTranslocation/11/d/Orbit.app";
+    NSSet *listed = [NSSet setWithObjects:a, b, nil];
+    SEC_CHECK(app_needs_new_instance(a, @[b], listed));
+    SEC_CHECK(!app_needs_new_instance(a, @[], listed) && !app_needs_new_instance(a, @[a, b], listed));
+    SEC_CHECK(!app_needs_new_instance(a, @[moved], listed) && !app_needs_new_instance(a, @[b, moved], listed));
+    SEC_CHECK(!app_needs_new_instance(a, @[b], [NSSet setWithObject:a]));
+}
+
+// #2155: cached scans keep renamed app titles longer than 120 UTF-8 bytes and upgrade truncated v4 rows.
+static void test_catalog_long_renamed_title(NSString *tmp_root) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *root = [tmp_root stringByAppendingPathComponent:@"LongTitles"];
+    NSString *emptyCore = [root stringByAppendingPathComponent:@"CoreServices"];
+    NSString *apps = [root stringByAppendingPathComponent:@"Applications"];
+    NSString *cache = [root stringByAppendingPathComponent:@"catalog.tsv"];
+    const char *cacheC = cache.fileSystemRepresentation;
+    SEC_CHECK([fm createDirectoryAtPath:emptyCore withIntermediateDirectories:YES attributes:nil error:nil]);
+    SEC_CHECK([fm createDirectoryAtPath:apps withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *stem120 = [[@"" stringByPaddingToLength:38 withString:@"日" startingAtIndex:0] stringByAppendingString:@"Suffix"];
+    NSString *stem132 = [[@"" stringByPaddingToLength:42 withString:@"日" startingAtIndex:0] stringByAppendingString:@"Suffix"];
+    SEC_CHECK([stem120 lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == 120u &&
+              [stem132 lengthOfBytesUsingEncoding:NSUTF8StringEncoding] == 132u);
+    NSString *app120 = [apps stringByAppendingPathComponent:[stem120 stringByAppendingString:@".app"]];
+    NSString *app132 = [apps stringByAppendingPathComponent:[stem132 stringByAppendingString:@".app"]];
+    for (NSArray<NSString *> *spec in @[@[app120, @"com.example.long120"], @[app132, @"com.example.long132"]]) {
+        NSString *contents = [spec[0] stringByAppendingPathComponent:@"Contents"];
+        SEC_CHECK([fm createDirectoryAtPath:contents withIntermediateDirectories:YES attributes:nil error:nil]);
+        NSDictionary *pl = @{@"CFBundleIdentifier": spec[1], @"CFBundleName": @"Helper"};
+        SEC_CHECK([pl writeToFile:[contents stringByAppendingPathComponent:@"Info.plist"] atomically:YES]);
+    }
+
+    NSString *(^scan)(uint64_t, uint32_t *) = ^(uint64_t force, uint32_t *changed) {
+        uint8_t buf[16384];
+        *changed = 0;
+        uint64_t n = scan_app_roots_for_langs(emptyCore, @[@[apps, @3]], nil, NO, YES, @[@"en"],
+                                              (const uint8_t *)cacheC, strlen(cacheC), force,
+                                              buf, sizeof(buf), test_catalog_count_changed, changed);
+        return [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];
+    };
+    const uint64_t forces[4] = {0, 0, 1, 0};
+    for (int pass = 0; pass < 4; pass++) {
+        uint32_t changed = 0;
+        NSString *tsv = scan(forces[pass], &changed);
+        SEC_CHECK(changed == (pass == 0 ? 2u : 0u));
+        SEC_CHECK([test_catalog_find_row(tsv, app120)[4] isEqualToString:stem120]);
+        SEC_CHECK([test_catalog_find_row(tsv, app132)[4] isEqualToString:stem132]);
+    }
+    // A stale v4 cache holding a 120-byte truncated title upgrades to v5 and restores the full stem.
+    NSString *stale = [[NSString stringWithContentsOfFile:cache encoding:NSUTF8StringEncoding error:nil]
+        stringByReplacingOccurrencesOfString:@"# switchblade-catalog v5\n" withString:@"# switchblade-catalog v4\n"];
+    stale = [stale stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"\t%@\t", stem132]
+        withString:[NSString stringWithFormat:@"\t%@\t", g2_tsv_field_ns(stem132, 120)]];
+    SEC_CHECK([stale writeToFile:cache atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t changed = 0;
+        NSString *tsv = scan(0, &changed);
+        SEC_CHECK(changed == (pass == 0 ? 2u : 0u));
+        SEC_CHECK([test_catalog_find_row(tsv, app132)[4] isEqualToString:stem132]);
+    }
+}

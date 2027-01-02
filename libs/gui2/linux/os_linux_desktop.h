@@ -4,8 +4,24 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Reads one line of a .desktop file into `buf` (up to `cap - 1` bytes), draining any
+// overflow through the next linefeed or EOF so the tail of a long comment or value is
+// never parsed as a separate key or group header, and strips trailing CR/LF.
+static inline bool os_lin_desktop_read_line(FILE *f, char *buf, size_t cap) {
+    if (!f || !buf || cap < 2u) return false;
+    if (!fgets(buf, (int)cap, f)) return false;
+    size_t ll = strlen(buf);
+    if (ll == cap - 1u && buf[ll - 1u] != '\n') {
+        int ch;
+        while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+    }
+    while (ll > 0u && (buf[ll - 1u] == '\n' || buf[ll - 1u] == '\r')) buf[--ll] = '\0';
+    return true;
+}
 
 #define OS_LIN_DESKTOP_EXEC_MAX_ARGS   4096u
 #define OS_LIN_DESKTOP_EXEC_MAX_BYTES  131072u
@@ -321,27 +337,48 @@ static inline bool os_lin_desktop_pick_localized_list(
     return os_lin_desktop_pick_localized_value(key, base, val, loc, best_rank, dst, dst_sz, true, list_sep);
 }
 
+typedef struct {
+    const char *chdir_to;     // last -C/--chdir operand in this env call, or NULL
+    bool        path_changed; // true when -i/-, -u PATH, or PATH= appeared
+    const char *path_value;   // new PATH when path_changed is true, or NULL if unset
+} OsLinEnvStep;
+
 // Advance *idx past `env` options and leading NAME=VALUE operands to the wrapped command
-// (POSIX / GNU env(1), no shell). Returns false on unknown flags (including -S) or missing
-// option operands so callers fail closed.
-static inline bool os_lin_skip_env_args(char *const *argv, size_t argc, size_t *idx) {
+// (POSIX / GNU env(1), no shell), optionally recording the resulting directory and PATH change.
+// Returns false on unknown flags (including -S) or missing option operands so callers fail closed.
+static inline bool os_lin_skip_env_args_ex(char *const *argv, size_t argc, size_t *idx,
+                                           OsLinEnvStep *step) {
     if (!argv || !idx || *idx >= argc) return false;
+    OsLinEnvStep s = { NULL, false, NULL };
     size_t i = *idx + 1u;
     while (i < argc && argv[i]) {
         const char *a = argv[i];
-        if (strcmp(a, "--") == 0 || strcmp(a, "-") == 0) { i++; break; }
-        if (strcmp(a, "-i") == 0 || strcmp(a, "--ignore-environment") == 0 ||
-            strcmp(a, "-0") == 0 || strcmp(a, "--null") == 0 ||
-            strcmp(a, "-v") == 0 || strcmp(a, "--debug") == 0 ||
-            strncmp(a, "--unset=", 8u) == 0 || strncmp(a, "--chdir=", 8u) == 0) {
+        if (strcmp(a, "--") == 0) { i++; break; }
+        if (strcmp(a, "-") == 0) { s.path_changed = true; s.path_value = NULL; i++; break; }
+        if (strcmp(a, "-i") == 0 || strcmp(a, "--ignore-environment") == 0) {
+            s.path_changed = true; s.path_value = NULL; i++;
+        } else if (strcmp(a, "-0") == 0 || strcmp(a, "--null") == 0 ||
+                   strcmp(a, "-v") == 0 || strcmp(a, "--debug") == 0) {
             i++;
-        } else if (strcmp(a, "-u") == 0 || strcmp(a, "--unset") == 0 ||
-                   strcmp(a, "-C") == 0 || strcmp(a, "--chdir") == 0) {
+        } else if (strncmp(a, "--unset=", 8u) == 0) {
+            if (strcmp(a + 8, "PATH") == 0) { s.path_changed = true; s.path_value = NULL; }
+            i++;
+        } else if (strncmp(a, "--chdir=", 8u) == 0) {
+            s.chdir_to = a + 8; i++;
+        } else if (strcmp(a, "-u") == 0 || strcmp(a, "--unset") == 0) {
             if (i + 1u >= argc || !argv[i + 1u]) return false;
+            if (strcmp(argv[i + 1u], "PATH") == 0) { s.path_changed = true; s.path_value = NULL; }
             i += 2u;
-        } else if (a[0] == '-' && (a[1] == 'u' || a[1] == 'C') && a[2] != '\0') {
+        } else if (strcmp(a, "-C") == 0 || strcmp(a, "--chdir") == 0) {
+            if (i + 1u >= argc || !argv[i + 1u]) return false;
+            s.chdir_to = argv[i + 1u]; i += 2u;
+        } else if (a[0] == '-' && a[1] == 'u' && a[2] != '\0') {
+            if (strcmp(a + 2, "PATH") == 0) { s.path_changed = true; s.path_value = NULL; }
             i++;
+        } else if (a[0] == '-' && a[1] == 'C' && a[2] != '\0') {
+            s.chdir_to = a + 2; i++;
         } else if (a[0] != '-' && a[0] != '=' && strchr(a, '=') != NULL) {
+            if (strncmp(a, "PATH=", 5u) == 0) { s.path_changed = true; s.path_value = a + 5; }
             i++;
         } else if (a[0] == '-') {
             return false;
@@ -350,10 +387,16 @@ static inline bool os_lin_skip_env_args(char *const *argv, size_t argc, size_t *
         }
     }
     while (i < argc && argv[i] && argv[i][0] != '=' && strchr(argv[i], '=') != NULL) {
+        if (strncmp(argv[i], "PATH=", 5u) == 0) { s.path_changed = true; s.path_value = argv[i] + 5; }
         i++;
     }
+    if (step) *step = s;
     *idx = i;
     return true;
+}
+
+static inline bool os_lin_skip_env_args(char *const *argv, size_t argc, size_t *idx) {
+    return os_lin_skip_env_args_ex(argv, argc, idx, NULL);
 }
 
 typedef struct {

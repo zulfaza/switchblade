@@ -57,35 +57,29 @@ priv fn conv_has_currency_symbol(q: str) -> bool {
     false
 }
 
-/// Parse an ASCII-letter unit word (with optional leading `°`) plus at most one `/` and any
-/// immediately following ASCII letters, keeping slashed symbols (`km/h`, `m/s`) and in-progress
-/// prefixes (`km/`, `m/`) together while leaving a second `/` unconsumed.
+/// Parse an ASCII-letter unit word (with optional leading `°`) plus at most one `/` when it ends `s`
+/// (in-progress prefix like `km/`, `m/`) or is immediately followed by ASCII letters (`km/h`, `m/s`),
+/// leaving division slashes (`km/2`, `km/ 2`, `km/h/2`) unconsumed.
 priv fn conv_parse_unit_word(s: str, at: u64) -> Option<ConvToken> {
     let tk = conv_parse_token(s, at) ?? return .None
     if tk.end >= s.len() || s.byte(tk.end) != '/' { return .Some(tk) }
+    let after = tk.end + 1
+    if after < s.len() && !std.text.is_ascii_alpha(s.byte(after)) { return .Some(tk) }
     let start = tk.end - tk.text.len()
-    let end = std.text.skip_bytes(s, tk.end + 1, std.text.is_ascii_alpha)
+    let end = std.text.skip_bytes(s, after, std.text.is_ascii_alpha)
     .Some(ConvToken { text: s[start..end].clone(), end })
 }
 
 /// Parse a unit token at `at` in `lower`: a currency symbol (normalized to its lowercase ISO code),
-/// the two-word symbol `fl oz` (and in-progress `fl o`), a compound spelling such as `sq ft`, or an ASCII-letter unit word
-/// (with optional leading `°`).
+/// a compound spelling such as `sq ft` or `short ton` (and in-progress `fl o`, `sq f`), or an ASCII-letter
+/// unit word (with optional leading `°`).
 priv fn conv_parse_unit_token(lower: str, at: u64) -> Option<ConvToken> {
     if conv_currency_symbol_at(lower, at) is .Some((code, end)) {
         return .Some(ConvToken { text: code, end })
     }
     if conv_parse_compound_unit(lower, at) is .Some(unit) { return .Some(unit) }
     let tk = conv_parse_token(lower, at) ?? return .None
-    if tk.text == "fl" {
-        let next = skip_spaces(lower, tk.end)
-        if next > tk.end {
-            let end = std.text.skip_bytes(lower, next, std.text.is_ascii_alpha)
-            let tail = lower[next..end]
-            if tail == "oz" { return .Some(ConvToken { text: "fl oz", end }) }
-            if tail == "o" { return .Some(ConvToken { text: "fl o", end }) }
-        }
-    }
+    if conv_parse_two_word_unit(tk.text, lower, tk.end) is .Some(two) { return .Some(two) }
     .Some(tk)
 }
 
@@ -134,10 +128,10 @@ priv fn conv_parse_money_number(lower: str, at: u64, shorthand_only: bool, style
         i = i + 1
     }
     let span = calc_scan_decimal_in(lower, i, true, true, style) ?? return .None
-    let (exp10, end) = conv_scan_money_mag(lower, span.end)
+    let exp_end = calc_scan_exp(lower, span.end)
+    let (exp10, end): (u64, u64) = if exp_end > span.end { (0, exp_end) } else { conv_scan_money_mag(lower, span.end) }
     if shorthand_only && !span.has_under && exp10 == 0 { return .None }
-    let mag = calc_parse_span(lower, i, span, exp10) ?? return .None
-    if !is_finite_f64(mag) { return .None }
+    let mag = calc_parse_span(lower, i, span, exp_end, exp10) ?? return .None
     let value = if negative { -mag } else { mag }
     .Some(ConvNumber { value, end })
 }

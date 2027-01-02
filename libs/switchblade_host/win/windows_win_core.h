@@ -2,6 +2,7 @@
 // No Win32 headers, so tests/windows_win_core_test.c can compile and run on any host.
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "../mac/switchblade_abi.h"
@@ -305,5 +306,69 @@ static inline int wm_plan_cross_dpi_reapply(
     if (actual_vis.right <= actual_vis.left || actual_vis.bottom <= actual_vis.top) return 0;
     if (wm_rect_within_tolerance(target_vis, actual_vis, tolerance_px)) return 0;
     if (out_outer) *out_outer = wm_expand_rect_by_inset(target_vis, actual_inset);
+    return 1;
+}
+
+// Pick the foreground window handle for a window-switcher scan. Prefers the request-time snapshot
+// (taken on the UI thread before the panel activates) when it is still alive with its captured
+// foreign PID, then a live foreign foreground window, and finally the previously captured summon
+// target when both are NULL (mid-activation) or belong to this process.
+static inline uint64_t wm_pick_foreground_hwnd(
+    uint64_t snap_hwnd, uint32_t snap_pid, uint32_t snap_live_pid,
+    uint64_t live_hwnd, uint32_t live_pid,
+    uint64_t prev_hwnd, uint32_t self_pid
+) {
+    if (snap_hwnd != 0u && snap_pid != 0u && snap_live_pid == snap_pid &&
+        snap_pid != self_pid) {
+        return snap_hwnd;
+    }
+    if (live_hwnd != 0u && live_pid != 0u && live_pid != self_pid) {
+        return live_hwnd;
+    }
+    return prev_hwnd;
+}
+
+// True when wm_resolve_target should fall back to the captured summon target instead of using
+// `fg_hwnd` directly: either `fg_hwnd` belongs to this process/panel, or `fg_hwnd` is NULL while
+// the panel is visible (for example, mid-activation after ShowWindow). When the panel is hidden, a
+// NULL foreground does not resurrect a stale target from an earlier summon.
+static inline int wm_should_use_previous_target(
+    uint64_t fg_hwnd, uint32_t fg_pid,
+    uint64_t panel_hwnd, int panel_visible,
+    uint32_t self_pid
+) {
+    if (fg_hwnd == 0u) return (panel_hwnd != 0u && panel_visible) ? 1 : 0;
+    if (panel_hwnd != 0u && fg_hwnd == panel_hwnd) return 1;
+    if (self_pid != 0u && fg_pid == self_pid) return 1;
+    return 0;
+}
+
+// Pick the single enumerated row index matching the foreground window, or `n` when none matches.
+// Prefers the exact GA_ROOT handle (so a listed modal dialog or WS_EX_APPWINDOW owned window wins
+// over its owner), then its Alt+Tab owner-walk root (nested popups or hidden-owner apps with a
+// focused tool palette), then GA_ROOTOWNER (an owner whose focused popup was skipped for being
+// untitled or undersized).
+static inline size_t wm_match_foreground_row(
+    const uint64_t *row_wids, size_t n,
+    uint64_t fg_root, uint64_t fg_alt_tab, uint64_t fg_owner
+) {
+    if (!row_wids || n == 0u) return n;
+    const uint64_t candidates[3] = { fg_root, fg_alt_tab, fg_owner };
+    for (size_t c = 0u; c < 3u; c++) {
+        uint64_t want = candidates[c];
+        if (want == 0u) continue;
+        for (size_t i = 0u; i < n; i++) {
+            if (row_wids[i] == want) return i;
+        }
+    }
+    return n;
+}
+
+// Encoding bucket for a WINS_V1 row: 0 = active non-minimized window (pinned to row 0 even when an
+// unrelated WS_EX_TOPMOST window sits above it in EnumWindows z-order), 1 = other non-minimized
+// windows in z-order, 2 = minimized windows in z-order.
+static inline int wm_win_encode_pass(int is_frontmost, int is_minimized) {
+    if (is_minimized) return 2;
+    if (is_frontmost) return 0;
     return 1;
 }

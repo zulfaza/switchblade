@@ -141,6 +141,44 @@ test "full path of an indexed file inside home matches on macOS and Linux (#969)
     }
 }
 
+test "full path inside a home directory containing spaces still matches (#2151)" {
+    provide { std.sys.Host } {
+        let base = idxt_fixture_root("abs-home-space-2151")
+        defer { let _ = std.sys.Fs.remove_tree(base) ?? () }
+        let home = "$base/First Last"
+        let sib_extra = "$base/First Last Extra"
+        let memo = "$home/Work Notes/memo.md"
+        let sib_file = "$sib_extra/Work Notes/memo.md"
+        idxt_write_files([memo.clone(), sib_file.clone()])
+
+        let idx = index_files_soa(home, [home.clone()], 7, 40000)
+        for p in [Platform.MacOS, Platform.Linux] {
+            for q in [memo.clone(), "~/Work Notes/memo.md", "memo.md", "work memo"] {
+                let res = search_files_two_phase_visible(idx, split_query_terms(q), false, 0, 5, [], [], p)
+                assert res.hits.len() == 1
+                assert idx_materialize(idx, res.hits[0].id.raw.to_u64()).path == memo
+            }
+            // Sibling folders sharing part or all of the home words must not rewrite to `~`.
+            for bad in ["${home}2/Work Notes/memo.md", "$base/First Other/Work Notes/memo.md", sib_file.clone()] {
+                let miss = search_files_two_phase_visible(idx, split_query_terms(bad), false, 0, 5, [], [], p)
+                assert miss.hits.len() == 0
+            }
+        }
+
+        // An indexed sibling folder sharing the home words keeps matching by its own absolute path.
+        let sib_idx = index_files_soa(home, [sib_extra.clone()], 7, 40000)
+        let sib_hit = search_files_two_phase_visible(sib_idx, split_query_terms(sib_file), false, 0, 5, [], [], Platform.Linux)
+        assert sib_hit.hits.len() == 1
+        assert idx_materialize(sib_idx, sib_hit.hits[0].id.raw.to_u64()).path == sib_file
+    }
+
+    // Windows home directory containing a space also matches both slash styles.
+    let win_home = "C:\\Users\\First Last"
+    let win = su_sample_index(win_home)
+    assert su_found_names(win, "C:\\Users\\First Last\\Documents\\roadmap.md", Platform.Windows).contains("roadmap.md")
+    assert su_found_names(win, "C:/Users/First Last/Documents/roadmap.md", Platform.Windows).contains("roadmap.md")
+}
+
 // --- #971: Greek final sigma case folding in search ---
 
 test "Greek final sigma matches uppercase and medial sigma in file search (#971)" {
@@ -545,4 +583,77 @@ test "extension pack titles, command titles, and keywords fold and align word st
     let radio = reg.items[1]
     assert radio.title_lower == idx_lower("Caf\u{00e9} Radio")
     assert match_sw_full(radio.title, radio.title_lower, radio.ws_mask, "cr", false).lexical_cb > 0
+}
+
+test "quicklink keywords fold consistently across Root, prefix match, and uniqueness (#2041)" {
+    let ctx = RootQueryContext { now_s: 1795608000, tz_offset_s: 0, limit: 12 }
+    let (l1, e1) = quicklinks_upsert(builtin_quicklinks(), "", QuicklinkInput { keyword: "χάρτης", name: "Atlas", url: "https://example.test/atlas?q={query}", symbol: "globe" })
+    assert e1 == ""
+    let (l2, e2) = quicklinks_upsert(l1, "", QuicklinkInput { keyword: "\u{00b5}t", name: "Micro", url: "https://example.test/micro?q={query}", symbol: "globe" })
+    assert e2 == ""
+    let (l3, e3) = quicklinks_upsert(l2, "", QuicklinkInput { keyword: "caf\u{00e9}", name: "Roast", url: "https://example.test/roast?q={query}", symbol: "globe" })
+    assert e3 == ""
+
+    // Fold-equivalent keywords are rejected without overwriting existing entries.
+    let (dup_mu, err_mu) = quicklinks_upsert(l3, "", QuicklinkInput { keyword: "\u{03bc}t", name: "Greek", url: "https://example.test/greek?q={query}", symbol: "globe" })
+    assert err_mu.len() > 0 && dup_mu.len() == l3.len()
+    let (_, err_sig) = quicklinks_upsert(l3, "", QuicklinkInput { keyword: "χάρτησ", name: "Other", url: "https://example.test/other?q={query}", symbol: "globe" })
+    assert err_sig.len() > 0
+    let (_, err_nfd) = quicklinks_upsert(l3, "", QuicklinkInput { keyword: "cafe\u{0301}", name: "Other", url: "https://example.test/other?q={query}", symbol: "globe" })
+    assert err_nfd.len() > 0
+
+    // Bare keyword, keyword with argument, and Tab-into-argument all resolve to the same link.
+    for (typed, want_key, want_url) in [
+        ("χάρτης", "ql:χάρτης", "https://example.test/atlas?q=term"),
+        ("ΧΆΡΤΗΣ", "ql:χάρτης", "https://example.test/atlas?q=term"),
+        ("χάρτησ", "ql:χάρτης", "https://example.test/atlas?q=term"),
+        ("\u{00b5}t", "ql:\u{00b5}t", "https://example.test/micro?q=term"),
+        ("\u{03bc}t", "ql:\u{00b5}t", "https://example.test/micro?q=term"),
+        ("caf\u{00e9}", "ql:caf\u{00e9}", "https://example.test/roast?q=term"),
+        ("cafe\u{0301}", "ql:caf\u{00e9}", "https://example.test/roast?q=term"),
+    ] {
+        let bare = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), [], [], l3, [], [], [], UsageStore.new(), OverrideStore.new(), typed, SearchScope.Root, ctx)
+        assert bare.len() > 0 && bare[0].uri_key == want_key
+        let with_arg = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), [], [], l3, [], [], [], UsageStore.new(), OverrideStore.new(), "$typed term", SearchScope.Root, ctx)
+        assert with_arg.len() > 0 && with_arg[0].url == want_url
+        let staged = match_quicklink_keyword(l3, typed)
+        assert staged is .Some(ql) && quicklink_key(ql) == want_key
+    }
+
+    // Renaming a link to its own fold-equivalent spelling is allowed when no sibling holds it.
+    let (renamed, err_ren) = quicklinks_upsert(l3, "\u{00b5}t", QuicklinkInput { keyword: "\u{03bc}t", name: "Micro", url: "https://example.test/micro?q={query}", symbol: "globe" })
+    assert err_ren == "" && renamed.len() == l3.len()
+    assert quicklink_find_idx(renamed, "\u{03bc}t") is .Some && quicklink_find_idx(renamed, "\u{00b5}t") is .None
+
+    // Legacy quicklinks.tsv with both spellings keeps both and matches each exact spelling.
+    let legacy = merge_quicklinks_tsv("\u{00b5}t\tMicro\thttps://example.test/micro?q={query}\tglobe\n\u{03bc}t\tGreek\thttps://example.test/greek?q={query}\tglobe\n")
+    for (typed, want_key, want_url) in [
+        ("\u{00b5}t", "ql:\u{00b5}t", "https://example.test/micro?q=term"),
+        ("\u{03bc}t", "ql:\u{03bc}t", "https://example.test/greek?q=term"),
+    ] {
+        let bare = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), [], [], legacy, [], [], [], UsageStore.new(), OverrideStore.new(), typed, SearchScope.Root, ctx)
+        assert bare.len() > 0 && bare[0].uri_key == want_key
+        let with_arg = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), [], [], legacy, [], [], [], UsageStore.new(), OverrideStore.new(), "$typed term", SearchScope.Root, ctx)
+        assert with_arg.len() > 0 && with_arg[0].url == want_url
+    }
+    let (_, err_clobber) = quicklinks_upsert(legacy, "\u{00b5}t", QuicklinkInput { keyword: "\u{03bc}t", name: "Micro", url: "https://example.test/micro?q={query}", symbol: "globe" })
+    assert err_clobber.len() > 0
+
+    // Deleting one legacy spelling leaves the other intact; deleting a solo link accepts its folded form.
+    let after_one = quicklinks_delete(legacy, "\u{00b5}t")
+    assert quicklink_find_idx(after_one, "\u{00b5}t") is .None && quicklink_find_idx(after_one, "\u{03bc}t") is .Some
+    let after_solo = quicklinks_delete(l3, "\u{03bc}t")
+    assert quicklink_find_idx(after_solo, "\u{00b5}t") is .None
+
+    // Colon-prefixed folded keywords bypass emoji shortcode early return unless hidden.
+    let (lc, ec) = quicklinks_upsert(builtin_quicklinks(), "", QuicklinkInput { keyword: ":İzxqv", name: "ColonAtlas", url: "https://example.test/c?q={query}", symbol: "globe" })
+    assert ec == ""
+    let lc_key = quicklink_key(lc[lc.len() - 1])
+    let emojis = builtin_emojis()
+    let shown = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), [], emojis, lc, [], [], [], UsageStore.new(), OverrideStore.new(), ":izxqv", SearchScope.Root, ctx)
+    assert shown.len() > 0 && shown[0].uri_key == lc_key
+    let ov = OverrideStore.new()
+    assert OverrideStore.hide(mut ov, lc_key)
+    let hidden = build_root_rows(CatalogIndex.new(), SearchIndex.from_entries([]), [], emojis, lc, [], [], [], UsageStore.new(), ov, ":izxqv", SearchScope.Root, ctx)
+    assert hidden.len() == 0
 }

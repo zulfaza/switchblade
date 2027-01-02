@@ -7,6 +7,16 @@ priv fn app_set_actions_query(mut st: LauncherState, host: HostHandle, nq: str) 
     st.dirty = true
 }
 
+/// The `ClipId` raw payload bound to an open Clipboard History Cmd+K menu, or 0 when none applies.
+@budget(max_heap_allocs: 0)
+priv fn actions_clip_payload(st: LauncherState) -> u64 {
+    if !(st.mode is ViewMode.Clipboard) || st.overlay.paste_deck.open { return 0 }
+    for a in st.overlay.actions.all_items {
+        if clip_action_targets_entry(a.kind) && a.payload_idx > 0 { return a.payload_idx }
+    }
+    0
+}
+
 priv fn actions_find_shortcut(actions: ActionsMenuState, want: str) -> Option<RowAction> {
     // Some platform-aware actions (Contacts, Schedule) already store the displayed Ctrl+ chord.
     let ctrl = if want.starts_with("⌘") { std.text.replace(want, "⌘", "Ctrl+") } else { want.clone() }
@@ -148,6 +158,37 @@ priv fn actions_shortcut_label(key: u32, mods: KeyMods) -> str {
     if mods.shift { "⌘⇧$ch" } else { "⌘$ch" }
 }
 
+priv const COPY_HUD_TOAST_MS: u64 = 1800
+
+/// Dismiss a live panel and show the floating confirmation HUD after a `⌘C`/`⌘⇧C` copy succeeded.
+/// Demo and headless runs stay open with the footer toast, matching `app_copy_clip` and `PasteClip`.
+priv fn app_finish_copy_shortcut(mut st: LauncherState, host: HostHandle, before_seq: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.overlay.copy_seq == before_seq { return () }
+    if !(st.overlay.card is PanelCard.None) || template_form_open(st) { return () }
+    if !st.is_live() { return () }
+    let raw = if st.overlay.toast.len() > 0 { st.overlay.toast.clone() } else { "Copied to clipboard" }
+    let msg = clip_flatten_line(raw)
+    if st.visible {
+        if st.mode is ViewMode.Root { st.panel.reset_to_root_on_show = true }
+        app_hide(mut st, host)
+    }
+    app_notify_hud(mut st, host, msg, COPY_HUD_TOAST_MS, now_ns)
+}
+
+/// Run a `⌘C`/`⌘⇧C` action and, on a successful item copy, close the live panel with a HUD toast.
+/// Copying a Chat transcript text selection stays open so the user can keep reading or paste into the composer.
+priv fn app_dispatch_copy_shortcut(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let before_seq = st.overlay.copy_seq
+    let before_gif_seq = st.live.gif.online.media_seq
+    app_dispatch_picked_action(mut st, mut vs, host, kind, payload_idx, now_ns)
+    if !(kind is RowActionKind.ChatCopySelection) {
+        app_finish_copy_shortcut(mut st, host, before_seq, now_ns)
+        if st.overlay.copy_seq == before_seq && st.mode is ViewMode.Gif {
+            app_gif_mark_pending_copy_shortcut(mut st, before_gif_seq)
+        }
+    }
+}
+
 priv fn actions_close_dispatch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     ActionsMenuState.close(mut st.overlay.actions)
     app_dispatch_picked_action(mut st, mut vs, host, kind, payload_idx, now_ns)
@@ -179,16 +220,20 @@ priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState,
         let q = st.overlay.actions.query.clone()
         app_copy_to_clipboard(mut st, host, q, "Copied query", now_ns)
     } else if mods.cmd && !mods.alt && !mods.ctrl && key == 'c' && app_copy_shortcut_action(st, mods.shift) is .Some(copy_act) {
-        actions_close_dispatch(mut st, mut vs, host, copy_act, 0, now_ns)
+        let payload = actions_clip_payload(st)
+        ActionsMenuState.close(mut st.overlay.actions)
+        app_dispatch_copy_shortcut(mut st, mut vs, host, copy_act, payload, now_ns)
+        st.dirty = true
     } else if !(win && mods.ctrl) && !st.overlay.paste_deck.open && (!(st.mode is ViewMode.Root) || (sel_kind is .Some)) && root_chord_action(key, mods, st.mode, sel_kind) is .Some(chord_act) {
-        actions_close_dispatch(mut st, mut vs, host, chord_act, 0, now_ns)
+        if !(is_repeat && chord_act is RowActionKind.ToggleFavorite) {
+            actions_close_dispatch(mut st, mut vs, host, chord_act, actions_clip_payload(st), now_ns)
+        }
     } else if mods.only_cmd() && key == 's' && st.mode is ViewMode.Camera {
         ActionsMenuState.close(mut st.overlay.actions)
         app_snap_camera(mut st, host, CameraSnapMode.SaveAndCopy, now_ns)
         st.dirty = true
     } else if mods.only_cmd() && key == 'o' && st.mode is ViewMode.Clipboard && !st.overlay.paste_deck.open {
-        ActionsMenuState.close(mut st.overlay.actions)
-        app_exec_clip_action(mut st, host, RowActionKind.OpenUrl, now_ns)
+        actions_close_dispatch(mut st, mut vs, host, RowActionKind.OpenUrl, actions_clip_payload(st), now_ns)
     } else if clip_can_clear_unpinned_shortcut(st) && is_clip_clear_unpinned_chord(st.platform, key, mods) {
         if !is_repeat { actions_close_dispatch(mut st, mut vs, host, RowActionKind.ClearClips, 0, now_ns) }
     } else if mods.cmd && mods.shift && !mods.alt && !mods.ctrl && key == KEY_BACKSPACE && actions_find_shortcut(st.overlay.actions, "⌘⇧⌫") is .Some(act) {
@@ -203,7 +248,9 @@ priv fn app_handle_actions_key(mut st: LauncherState, mut vs: LauncherViewState,
         actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
     } else if shortcut.len() > 0 {
         if actions_find_shortcut(st.overlay.actions, shortcut) is .Some(act) {
-            actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
+            if !(is_repeat && (act.kind is RowActionKind.PinClip || act.kind is RowActionKind.ToggleFavorite)) {
+                actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
+            }
         }
     } else if (st.mode is ViewMode.Plugin || sel_kind is .Some(DisplayRowKind.PluginInline)) && !(win && mods.ctrl) && !is_repeat && key != KEY_BACKSPACE && plugin_format_chord(key, mods).len() > 0 && actions_find_shortcut(st.overlay.actions, plugin_format_chord(key, mods)) is .Some(act) {
         actions_close_dispatch(mut st, mut vs, host, act.kind, act.payload_idx, now_ns)
@@ -282,7 +329,22 @@ priv fn app_dispatch_picked_action(mut st: LauncherState, mut vs: LauncherViewSt
         return ()
     }
     match st.mode {
-        ViewMode.Clipboard => if act_kind is RowActionKind.AskAiAboutClip { app_clip_ask_selected(mut st, mut vs, host, now_ns) } else if act_kind is RowActionKind.PinClip { app_toggle_clip_pin(mut st, mut vs, host, now_ns) } else { app_exec_clip_action(mut st, host, act_kind, now_ns) }
+        ViewMode.Clipboard => {
+            let target: Option<ClipId> = if payload_idx > 0 && clip_action_targets_entry(act_kind) {
+                .Some(ClipId { raw: payload_idx.to_u32() })
+            } else {
+                .None
+            }
+            if act_kind is RowActionKind.AskAiAboutClip {
+                if target is .Some(cid) { app_clip_ask_id(mut st, mut vs, host, cid, now_ns) }
+                else { app_clip_ask_selected(mut st, mut vs, host, now_ns) }
+            } else if act_kind is RowActionKind.PinClip {
+                if target is .Some(cid) { app_toggle_clip_pin_id(mut st, mut vs, host, cid, now_ns) }
+                else { app_toggle_clip_pin(mut st, mut vs, host, now_ns) }
+            } else {
+                app_exec_clip_action_for(mut st, host, act_kind, target, now_ns)
+            }
+        }
         ViewMode.Emoji => {
             vs.hover_row = .None
             app_exec_emoji_action(mut st, host, act_kind, now_ns)

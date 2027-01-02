@@ -331,6 +331,38 @@ priv fn encode_camera_feed(
 }
 
 
+/// Exact `DesktopHost.resolve_thumb` parameters shared by `materialize_host_media` and staging peeks
+/// so kind, dimensions, and corner rounding never drift.
+@derive(Copy, Eq)
+pub struct ThumbReq {
+    pub kind: u64
+    pub w_milli: u64
+    pub h_milli: u64
+    pub radius_milli: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn thumb_req_for_icon(base: u8, rect: ui.Rect, radius_milli: u64) -> ThumbReq {
+    let is_stage = base == ICON_IMAGE_FILE && (rect.w > 48.0 || rect.h > 48.0)
+    let kind = if base == ICON_FAVICON { switchblade_host.THUMB_FAVICON }
+        else if base == ICON_CONTACT { switchblade_host.THUMB_CONTACT }
+        else if base == ICON_THUMB || base == ICON_GIF_THUMB { switchblade_host.THUMB_CARD }
+        else if is_stage { switchblade_host.THUMB_PREVIEW }
+        else { switchblade_host.THUMB_MINI }
+    ThumbReq {
+        kind,
+        w_milli: (rect.w * 16.0).to_u64(),
+        h_milli: (rect.h * 16.0).to_u64(),
+        radius_milli,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn thumb_req_for_pt(base: u8, rect: ui.Rect, radius_pt: f32) -> ThumbReq {
+    let run = ui.icon_run(rect, rect, 0, 0, radius_pt, base, 0, 0, 0, 0, 0)
+    thumb_req_for_icon(base, rect, run.size_milli.to_u64())
+}
+
 /// Unpacks `DesktopHost.resolve_thumb`'s return value into `(ImageId, px_w, px_h)`.
 @budget(max_heap_allocs: 0)
 priv fn unpack_thumb_handle(packed: u64) -> Option<(ui.ImageId, u32, u32)> {
@@ -394,14 +426,10 @@ priv fn materialize_host_media(
             let tv = text.view_of()
             let b0 = ic.byte_off.to_u64()
             let b1 = b0 + ic.byte_len.to_u64()
-            let is_stage = base == ICON_IMAGE_FILE && (rect.w > 48.0 || rect.h > 48.0)
-            let tkind = if base == ICON_FAVICON { switchblade_host.THUMB_FAVICON }
-                else if base == ICON_CONTACT { switchblade_host.THUMB_CONTACT }
-                else if base == ICON_THUMB || base == ICON_GIF_THUMB { switchblade_host.THUMB_CARD }
-                else if is_stage { switchblade_host.THUMB_PREVIEW }
-                else { switchblade_host.THUMB_MINI }
+            let req = thumb_req_for_icon(base, rect, ic.size_milli.to_u64())
+            let is_stage = req.kind == switchblade_host.THUMB_PREVIEW
             let resolved: u64 = if host != 0 && ic.byte_len > 0 && b1 <= tv.len() {
-                switchblade_host.DesktopHost.resolve_thumb(host, tkind, tv[b0..b1], (rect.w * 16.0).to_u64(), (rect.h * 16.0).to_u64(), ic.size_milli.to_u64())
+                switchblade_host.DesktopHost.resolve_thumb(host, req.kind, tv[b0..b1], req.w_milli, req.h_milli, req.radius_milli)
             } else { 0 }
             if unpack_thumb_handle(resolved) is .Some((img_id, pw, ph)) {
                 let draw_r = if is_stage && pw > 0 && ph > 0 {

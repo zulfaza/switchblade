@@ -17,6 +17,7 @@
 #endif
 
 #define SB_WIN_FRAME_TOL_PT      2.0
+#define SB_WIN_SIZE_SAME_TOL_PT  0.01
 #define SB_WIN_FRAME_SETTLE_US   15000u
 #define SB_WIN_FRAME_MAX_SCREENS 16u
 #define SB_WIN_FS_POLL_US        50000u
@@ -207,9 +208,11 @@ static inline bool sb_win_read_after_write(const SbWinFrameIo *io, CGSize want, 
 // immediately after) so Electron/Chromium and AppKit do not drop or coalesce the second attribute
 // write. When revert_on_fail is true and a write fails after reading the initial frame, undoes any
 // succeeded writes in reverse order. Reads the frame back once and performs a single follow-up
-// write if either attribute is still off by more than SB_WIN_FRAME_TOL_PT. A window that refuses the
-// size (its own minimum, maximum or step) then moves to where dst sits in visible, unless the writes
-// were undone; an empty visible keeps the origin of dst.
+// write if either attribute is still off by more than SB_WIN_FRAME_TOL_PT. When the target size
+// matches the current size within SB_WIN_SIZE_SAME_TOL_PT (covering %.2f TSV round-trips), writes
+// only AXPosition so pure moves succeed on fixed-size windows without issuing a redundant AXSize.
+// A window that refuses the size (its own minimum, maximum or step) then moves to where dst sits in
+// visible, unless the writes were undone; an empty visible keeps the origin of dst.
 static inline bool sb_win_apply_frame_mode(const SbWinFrameIo *io, CGRect dst,
                                            const CGRect *displays, size_t display_count,
                                            CGRect visible, bool revert_on_fail) {
@@ -242,7 +245,12 @@ static inline bool sb_win_apply_frame_mode(const SbWinFrameIo *io, CGRect dst,
     bool pos_ok = false;
     bool pos_changed = false;
     bool sz_changed = false;
-    if (order == SB_WIN_WRITE_POS_FIRST) {
+    bool size_unchanged = has_cur && sb_win_size_close(cur_sz, sz, SB_WIN_SIZE_SAME_TOL_PT);
+    if (size_unchanged) {
+        ok = io->set_pos(io->ctx, pt);
+        pos_ok = ok;
+        pos_changed = ok;
+    } else if (order == SB_WIN_WRITE_POS_FIRST) {
         pos_changed = io->set_pos(io->ctx, pt);
         bool sz_ok = io->set_size(io->ctx, sz);
         sz_changed = sz_ok;
@@ -283,7 +291,7 @@ static inline bool sb_win_apply_frame_mode(const SbWinFrameIo *io, CGRect dst,
     CGSize got_sz = CGSizeZero;
     if (ok && io->read_frame && io->read_frame(io->ctx, &got_pt, &got_sz)) {
         bool pos_off = !sb_win_point_close(got_pt, pt, SB_WIN_FRAME_TOL_PT);
-        bool sz_off = !sb_win_size_close(got_sz, sz, SB_WIN_FRAME_TOL_PT);
+        bool sz_off = !size_unchanged && !sb_win_size_close(got_sz, sz, SB_WIN_FRAME_TOL_PT);
         if (pos_off || sz_off) {
             if (io->settle) io->settle(io->ctx);
             if (order == SB_WIN_WRITE_POS_FIRST) {

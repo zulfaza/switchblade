@@ -386,6 +386,40 @@ static CGEventMask sk_event_mask(bool hyper) {
     return mask;
 }
 
+// CGEventTapCreate strips KeyDown/KeyUp instead of returning NULL when non-key bits remain and
+// WindowServer has not yet granted key-monitoring trust (e.g. early login). Reject key-blind taps
+// so Hyperkey never remaps Caps Lock -> F18 behind a tap that cannot see F18.
+static bool sk_tap_keeps_keys(CGEventTapLocation loc) {
+    uint32_t count = 0, got = 0;
+    if (CGGetEventTapList(0, NULL, &count) != kCGErrorSuccess || count == 0) return true;
+    uint32_t cap = count + 8u;
+    CGEventTapInformation *list = calloc(cap, sizeof(*list));
+    if (!list) return true;
+    CGError err = CGGetEventTapList(cap, list, &got);
+    CGEventMask need = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    pid_t self = getpid();
+    bool saw_self = false, ok = false;
+    for (uint32_t i = 0; err == kCGErrorSuccess && i < got && i < cap; i++) {
+        if (list[i].tappingProcess != self || list[i].tapPoint != loc ||
+            list[i].options != kCGEventTapOptionDefault || list[i].processBeingTapped != 0) continue;
+        saw_self = true;
+        if ((list[i].eventsOfInterest & need) == need) { ok = true; break; }
+    }
+    free(list);
+    return err != kCGErrorSuccess || !saw_self || ok;
+}
+
+static CFMachPortRef sk_create_tap(CGEventTapLocation loc, CGEventMask mask) {
+    CFMachPortRef tap = CGEventTapCreate(loc, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, sk_tap_cb, NULL);
+    CGEventMask keys = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    if (tap && mask != keys && !sk_tap_keeps_keys(loc)) {
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        return NULL;
+    }
+    return tap;
+}
+
 static void sk_start(void);
 
 static void sk_stop_loop(void *info) {
@@ -447,8 +481,8 @@ static void *sk_thread_main(void *arg) {
         g_sk_output = g2_serial_queue("com.anomaly.switchblade.key-output", QOS_CLASS_USER_INITIATED);
     });
     // The HID tap sees the hotkey before macOS dispatches it; a session tap is the fallback.
-    CFMachPortRef tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, sk_tap_cb, NULL);
-    if (!tap) tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, sk_tap_cb, NULL);
+    CFMachPortRef tap = sk_create_tap(kCGHIDEventTap, mask);
+    if (!tap) tap = sk_create_tap(kCGSessionEventTap, mask);
     CFRunLoopSourceRef src = tap ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) : NULL;
     if (!src || !sk_open_wake()) {
         if (src) CFRelease(src);
@@ -465,6 +499,13 @@ static void *sk_thread_main(void *arg) {
     atomic_store(&g_sk_live, true);
     bool reconfigure = false;
     while (atomic_load(&g_sk_live) && CFMachPortIsValid(tap)) {
+        if (!CGEventTapIsEnabled(tap)) {
+            // Drain any queued disable event first so explicit user disable keeps UINT64_MAX.
+            @autoreleasepool { (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false); }
+            if (atomic_exchange(&g_sk_live, false))
+                atomic_store(&g_sk_retry, tap_retry_deadline(atomic_load(&g_sk_retry), sk_now_ns(), true));
+            break;
+        }
         if (!sk_needed() || mask != sk_event_mask(atomic_load(&g_sk_hyper_requested))) {
             reconfigure = true;
             break;
@@ -641,12 +682,13 @@ uint64_t switchblade_mac_read_hotkey_trigger(uint64_t host, uint64_t id, uint8_t
     return 0uLL;
 }
 
-uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t host, uint64_t enabled) {
+uint64_t switchblade_mac_set_cmd_tab_switcher(uint64_t host, uint64_t flags) {
     if (host) atomic_store(&g_sk_host, host);
-    bool on = enabled != 0uLL;
+    bool on = (flags & SWITCHBLADE_CMD_TAB_ON) != 0uLL;
+    bool grave = on && (flags & SWITCHBLADE_CMD_TAB_GRAVE) != 0uLL;
     atomic_store(&g_sk_cmd_tab_on, on);
     pthread_mutex_lock(&g_sk_mu);
-    sk_set_cmd_tab(&g_sk, on);
+    sk_set_cmd_tab(&g_sk, on, grave);
     pthread_mutex_unlock(&g_sk_mu);
     __block bool live = false;
     @autoreleasepool {

@@ -105,22 +105,23 @@ test "Settings offers the chosen fallbacks first in order, then remaining built-
 
 test "toggling adds a fallback last or removes it, and moving reorders only the chosen ones" {
     let links = builtin_quicklinks()
-    let items = fallback_items(links, ["ql:g", "ql:gh"])
+    let base: Vec<str> = ["ql:g", "ql:gh"]
+    let items = fallback_items(links, base)
     let ai_i = fallback_index_of(items, "cmd:chat")
-    let on_ai = fallback_toggle(items, ai_i)
+    let on_ai = fallback_toggle(base, items, ai_i)
     assert on_ai.len() == 3 && on_ai[2] == "cmd:chat"
-    let off_g = fallback_toggle(items, 0)
+    let off_g = fallback_toggle(base, items, 0)
     assert off_g.len() == 1 && off_g[0] == "ql:gh"
-    assert fallback_toggle(items, 99).len() == 2
+    assert fallback_toggle(base, items, 99).len() == 2
 
     let three = fallback_items(links, on_ai)
-    let up = fallback_move(three, 2, true)
+    let up = fallback_move(on_ai, three, 2, true)
     assert up[0] == "ql:g" && up[1] == "cmd:chat" && up[2] == "ql:gh"
-    let down = fallback_move(three, 0, false)
+    let down = fallback_move(on_ai, three, 0, false)
     assert down[0] == "ql:gh" && down[1] == "ql:g"
-    let top = fallback_move(three, 0, true)
+    let top = fallback_move(on_ai, three, 0, true)
     assert top[0] == "ql:g" && top[1] == "ql:gh" && top[2] == "cmd:chat"
-    let off_row = fallback_move(three, 5, true)
+    let off_row = fallback_move(on_ai, three, 5, true)
     assert off_row.len() == 3 && off_row[0] == "ql:g"
     assert fallback_index_of(three, "cmd:chat") == 2
 }
@@ -292,6 +293,77 @@ test "Linux lists Fallback Commands under Search and its page names Alt, not Opt
         render_settings_page_view(mut vs, SettingsPage.Fallbacks { items, sel: 0, scroll: 0.0 }, "", full, GlassConfig {}, FrameOptions {})
         let txt = bytes_into_str(vs.text)
         assert std.text.contains(txt, "Fallback Commands") && std.text.contains(txt, "Ask AI") && !std.text.contains(txt, "⌥") && !std.text.contains(txt, "⌘")
+    }
+}
+
+test "toggling and reordering fallbacks keep synced quicklinks missing on this machine (#2053)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = fb_launcher()
+        st.mode = ViewMode.Settings
+        st.overrides = OverrideStore.decode_tsv("FB\tcmd:search_files\nFB\tql:remote\nFB\tql:g\n")
+        app_open_fallbacks_page(mut st)
+        assert fallback_on_count(fallbacks_page_items(st)) == 2
+        assert fallback_rows(st.catalog.quicklinks, st.catalog.cmds, OverrideStore.fallback_keys(st.overrides), "hello").len() == 2
+
+        // Reordering visible fallbacks swaps their slots without dropping the missing key.
+        app_handle_key(mut st, mut vs, host, KEY_DOWN, MOD_ALT, 10)
+        assert OverrideStore.fallback_keys(st.overrides) == ["ql:g", "ql:remote", "cmd:search_files"]
+        app_handle_key(mut st, mut vs, host, KEY_UP, MOD_ALT, 20)
+        assert OverrideStore.fallback_keys(st.overrides) == ["cmd:search_files", "ql:remote", "ql:g"]
+
+        // Turning Search Files off leaves the missing quicklink before Google across TSV round-trip.
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 30)
+        let round_trip = OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides))
+        assert OverrideStore.fallback_keys(round_trip) == ["ql:remote", "ql:g"]
+        assert fallback_on_count(fallbacks_page_items(st)) == 1
+        assert fallback_rows(st.catalog.quicklinks, st.catalog.cmds, OverrideStore.fallback_keys(round_trip), "hello").len() == 1
+
+        // Turning Search Files back on appends it while keeping the missing quicklink intact.
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 40)
+        assert OverrideStore.fallback_keys(st.overrides) == ["ql:remote", "ql:g", "cmd:search_files"]
+
+        // Control: an installed quicklink in the same slot behaves identically.
+        st.overrides = OverrideStore.decode_tsv("FB\tcmd:search_files\nFB\tql:gh\nFB\tql:g\n")
+        app_open_fallbacks_page(mut st)
+        assert fallback_on_count(fallbacks_page_items(st)) == 3
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 50)
+        assert OverrideStore.fallback_keys(OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides))) == ["ql:gh", "ql:g"]
+    }
+}
+
+test "live search.fallbacks config updates refresh the open Fallback Commands page (#2074)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = fb_launcher()
+        st.mode = ViewMode.Settings
+        app_open_fallbacks_page(mut st)
+        assert fb_titles(fallbacks_page_items(st)) == "Search Files,Define,Google,GitHub"
+
+        let set_files = cfg_test_set_req("search.fallbacks", "[\"cmd:search_files\"]")
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set_files, 100))
+        let (after_set, sel_set) = fb_page(st)
+        assert sel_set == 0 && fb_titles(after_set) == "Search Files"
+        let snap = fb_snapshot(mut vs, st)
+        assert fb_find(snap, "settings:fallback:cmd:search_files") is .Some(UiElement { checked: .Some(true), .. })
+        assert fb_find(snap, "settings:fallback:cmd:dictionary") is .Some(UiElement { checked: .Some(false), .. })
+        assert fb_find(snap, "settings:fallback:ql:g") is .Some(UiElement { checked: .Some(false), .. })
+        assert fb_find(snap, "settings:fallback:ql:gh") is .Some(UiElement { checked: .Some(false), .. })
+
+        // Pressing Return toggles only Search Files off and does not restore the disabled defaults.
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 200)
+        assert OverrideStore.fallback_keys(st.overrides).len() == 0
+        assert fallback_on_count(fallbacks_page_items(st)) == 0
+
+        // Resetting restores all four defaults on the open page immediately, and selection follows the row key.
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"config.reset\",\"key\":\"search.fallbacks\"}", 300))
+        assert fb_titles(fallbacks_page_items(st)) == "Search Files,Define,Google,GitHub"
+        app_fallbacks_page_show(mut st, fallback_index_of(fallbacks_page_items(st), "ql:g"))
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set_files, 400))
+        let (moved_items, moved_sel) = fb_page(st)
+        assert moved_items[moved_sel].key == "ql:g" && !moved_items[moved_sel].on
     }
 }
 

@@ -487,7 +487,7 @@ static void test_cmd_tab_off_by_default_and_roundtrip(void) {
     CHECK(sk_on_input(&c, &tab_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
 
     // Enable opt-in Cmd+Tab switcher.
-    sk_set_cmd_tab(&c, true);
+    sk_set_cmd_tab(&c, true, true);
     // Secure input bypasses interception.
     CHECK(sk_on_input(&c, &tab_dn, false, true, 0, &fx) == SK_PASS && fx == SK_FX_NONE && !c.cmd_tab_active);
 
@@ -526,14 +526,14 @@ static void test_cmd_tab_off_by_default_and_roundtrip(void) {
     CHECK(sk_on_input(&c, &cmd_up, true, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
 
     // Disabling returns to full passthrough.
-    sk_set_cmd_tab(&c, false);
+    sk_set_cmd_tab(&c, false, false);
     CHECK(sk_on_input(&c, &tab_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
 }
 
 static void test_cmd_tab_arrows_step_and_preserve_same_app(void) {
     SkCore c; sk_init(&c);
     uint32_t fx = 0;
-    sk_set_cmd_tab(&c, true);
+    sk_set_cmd_tab(&c, true, true);
     SkInput down_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_DOWN, .mods = SK_MOD_CMD, .t_ns = 10 };
     SkInput down_up = { .kind = SK_IN_KEY_UP, .keycode = SK_KEY_DOWN, .mods = SK_MOD_CMD, .t_ns = 20 };
     SkInput up_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_UP, .mods = SK_MOD_CMD, .autorepeat = true, .t_ns = 30 };
@@ -572,6 +572,58 @@ static void test_cmd_tab_arrows_step_and_preserve_same_app(void) {
     CHECK(sk_on_input(&c, &down_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
 }
 
+static void test_cmd_grave_passthrough_when_disabled(void) {
+    SkCore c; sk_init(&c);
+    uint32_t fx = 0;
+    SkInput tab_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_TAB, .mods = SK_MOD_CMD, .t_ns = 10 };
+    SkInput tab_up = { .kind = SK_IN_KEY_UP, .keycode = SK_KEY_TAB, .mods = SK_MOD_CMD, .t_ns = 20 };
+    SkInput stab_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_TAB, .mods = SK_MOD_CMD | SK_MOD_SHIFT, .t_ns = 30 };
+    SkInput grave_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_GRAVE, .mods = SK_MOD_CMD, .t_ns = 40 };
+    SkInput grave_up = { .kind = SK_IN_KEY_UP, .keycode = SK_KEY_GRAVE, .mods = SK_MOD_CMD, .t_ns = 50 };
+    SkInput sgrave_dn = { .kind = SK_IN_KEY_DOWN, .keycode = SK_KEY_GRAVE, .mods = SK_MOD_CMD | SK_MOD_SHIFT, .t_ns = 60 };
+    SkInput sgrave_up = { .kind = SK_IN_KEY_UP, .keycode = SK_KEY_GRAVE, .mods = SK_MOD_CMD | SK_MOD_SHIFT, .t_ns = 70 };
+    SkInput cmd_up = { .kind = SK_IN_FLAGS, .keycode = 55, .mods = 0, .t_ns = 80 };
+
+    // grave=true without enabled=true keeps both Cmd+Tab and Cmd+` disabled.
+    sk_set_cmd_tab(&c, false, true);
+    CHECK(!c.cmd_tab_enabled && !c.cmd_grave_enabled);
+    CHECK(sk_on_input(&c, &tab_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+    CHECK(sk_on_input(&c, &grave_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+
+    // Cmd+Tab on, Cmd+` off: standalone Cmd+` and Cmd+Shift+` pass straight through to macOS.
+    sk_set_cmd_tab(&c, true, false);
+    CHECK(c.cmd_tab_enabled && !c.cmd_grave_enabled);
+    CHECK(sk_on_input(&c, &grave_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE && !c.cmd_tab_active);
+    CHECK(sk_on_input(&c, &grave_up, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+    CHECK(sk_on_input(&c, &sgrave_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE && !c.cmd_tab_active);
+    CHECK(sk_on_input(&c, &sgrave_up, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+    CHECK(sk_on_input(&c, &cmd_up, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+
+    // Cmd+Tab and Cmd+Shift+Tab remain intercepted.
+    CHECK(sk_on_input(&c, &tab_dn, false, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_NEXT) && c.cmd_tab_active);
+    CHECK(sk_on_input(&c, &tab_up, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_SWALLOW));
+    CHECK(sk_on_input(&c, &stab_dn, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_PREV));
+    CHECK(sk_on_input(&c, &tab_up, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_SWALLOW));
+
+    // While the Cmd+Tab overlay is already open, ` and Shift+` stay in the active hold instead of leaking.
+    CHECK(sk_on_input(&c, &grave_dn, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_APP) && c.cmd_tab_same_app);
+    CHECK(sk_on_input(&c, &grave_up, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_SWALLOW));
+    CHECK(sk_on_input(&c, &sgrave_dn, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_APP_PREV) && c.cmd_tab_same_app);
+    CHECK(sk_on_input(&c, &sgrave_up, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_SWALLOW));
+
+    // Releasing Cmd commits and returns standalone Cmd+` to passthrough.
+    CHECK(sk_on_input(&c, &cmd_up, true, false, 0, &fx) == SK_PASS && (fx & SK_FX_CMD_TAB_COMMIT) && !c.cmd_tab_active);
+    CHECK(sk_on_input(&c, &grave_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE && !c.cmd_tab_active);
+    CHECK(sk_on_input(&c, &grave_up, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+
+    // Turning grave off mid-hold still swallows the matching key-up for an already-swallowed key-down.
+    sk_set_cmd_tab(&c, true, true);
+    CHECK(sk_on_input(&c, &grave_dn, false, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_APP) && c.cmd_tab_active);
+    sk_set_cmd_tab(&c, true, false);
+    CHECK(sk_on_input(&c, &grave_up, true, false, 0, &fx) == SK_SWALLOW && (fx & SK_FX_CMD_TAB_SWALLOW));
+    CHECK(sk_on_input(&c, &cmd_up, true, false, 0, &fx) == SK_PASS && (fx & SK_FX_CMD_TAB_COMMIT) && !c.cmd_tab_active);
+    CHECK(sk_on_input(&c, &grave_dn, false, false, 0, &fx) == SK_PASS && fx == SK_FX_NONE);
+}
 static void test_stats(void) {
     World w; world_init(&w);
     hotkey(&w);
@@ -1012,7 +1064,7 @@ static void test_hyper_chord_arms_summon_capture_and_skips_cmd_tab(void) {
     // ✦Tab is not ⌘Tab: the switcher stays out of it.
     SkCore c;
     hk_core(&c, false, SK_QUICK_NONE);
-    sk_set_cmd_tab(&c, true);
+    sk_set_cmd_tab(&c, true, true);
     hk_send(&c, SK_IN_KEY_DOWN, KEY_F18, 0, false, 10 * MS, false);
     HkOut tb = hk_send(&c, SK_IN_KEY_DOWN, SK_KEY_TAB, 0, false, 20 * MS, false);
     CHECK(tb.v == SK_PASS && (tb.fx & SK_FX_CMD_TAB_SWALLOW) == 0u && (tb.fx & SK_FX_HYPER_MODS));
@@ -1053,6 +1105,7 @@ int main(void) {
     test_set_last_payload_and_drop_last();
     test_cmd_tab_off_by_default_and_roundtrip();
     test_cmd_tab_arrows_step_and_preserve_same_app();
+    test_cmd_grave_passthrough_when_disabled();
     test_stats();
     test_hyper_off_by_default_and_f18_passes();
     test_hyper_key_down_up_is_swallowed_and_lends_its_flags();

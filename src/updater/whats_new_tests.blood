@@ -122,6 +122,144 @@ test "whats_new combines skipped versions newest-first and drops other-platform 
     }
 }
 
+test "whats_new_format_date formats ISO dates and safely leaves invalid or non-ASCII strings alone" {
+    assert whats_new_format_date("2027-01-01") == "Jan 1, 2027"
+    assert whats_new_format_date("2026-12-29") == "Dec 29, 2026"
+    assert whats_new_format_date("2025-07-09") == "Jul 9, 2025"
+    assert whats_new_format_date("") == ""
+    assert whats_new_format_date("2027-1-1") == "2027-1-1"
+    assert whats_new_format_date("2027/01/01") == "2027/01/01"
+    assert whats_new_format_date("2027-00-01") == "2027-00-01"
+    assert whats_new_format_date("2027-13-01") == "2027-13-01"
+    assert whats_new_format_date("2027-01-00") == "2027-01-00"
+    assert whats_new_format_date("2027-01-32") == "2027-01-32"
+    assert whats_new_format_date("2027-01-01T00:00Z") == "2027-01-01T00:00Z"
+    assert whats_new_format_date("abcd-ef-gh") == "abcd-ef-gh"
+    // Exactly 10 UTF-8 bytes with multi-byte scalars crossing ASCII slice boundaries.
+    assert whats_new_format_date("2027-01-é") == "2027-01-é"
+    assert whats_new_format_date("202é-01-1") == "202é-01-1"
+    assert whats_new_format_date("日本語a") == "日本語a"
+}
+
+test "whats_new_build_markdown formats dates, skips other-OS-only entries, and reserves summary for empty bodies" {
+    let entries: Vec<ChangelogEntry> = [
+        ChangelogEntry {
+            version: "0.2.1",
+            date: "2027-01-01",
+            summary: "Windows-only fix summary.",
+            body: "## Fixed\n\n### Windows\n\n- Fixed taskbar focus.",
+        },
+        ChangelogEntry {
+            version: "0.2.0",
+            date: "2026-12-05",
+            summary: "Duplicate summary line.",
+            body: "## New\n\n- Added quick copy pill.",
+        },
+        ChangelogEntry {
+            version: "0.1.9",
+            date: "2026-11-30",
+            summary: "Summary-only release.",
+            body: "   \n",
+        },
+    ]
+
+    // (a) Empty original body falls back to summary; (b) Windows-only 0.2.1 is skipped on macOS
+    // with no dangling heading or leading divider, while 0.2.0 omits its duplicate summary.
+    let mac_multi = whats_new_build_markdown(entries, "", "0.2.1", Platform.MacOS)
+    assert mac_multi == "# v0.2.0 · Dec 5, 2026\n\n## New\n\n- Added quick copy pill.\n\n---\n\n# v0.1.9 · Nov 30, 2026\n\nSummary-only release."
+
+    // Upgrading 0.1.9 -> 0.2.1 where 0.2.1 is Windows-only keeps 0.2.0's header (since the top bar
+    // says "What's New in 0.2.1"), with no 0.2.1 heading or divider.
+    let mac_upgrade_older = whats_new_build_markdown(entries, "0.1.9", "0.2.1", Platform.MacOS)
+    assert mac_upgrade_older == "# v0.2.0 · Dec 5, 2026\n\n## New\n\n- Added quick copy pill."
+
+    // Standalone view where skipping 0.2.1 leaves only 0.2.0 omits the header (top bar names 0.2.0).
+    let two: Vec<ChangelogEntry> = [entries[0].clone(), entries[1].clone()]
+    let mac_one_kept = whats_new_build_markdown(two, "", "0.2.1", Platform.MacOS)
+    assert mac_one_kept == "## New\n\n- Added quick copy pill."
+
+    // (c) Single Windows-only release on macOS shows an honest fallback instead of the Windows summary.
+    let mac_empty = whats_new_build_markdown(entries, "0.2.0", "0.2.1", Platform.MacOS)
+    assert mac_empty == "No changes for macOS in 0.2.1.\n\nPress Return to view full release notes on GitHub."
+
+    // On Windows, 0.2.1 has a non-empty body so its summary is omitted.
+    let win_md = whats_new_build_markdown(entries, "0.2.0", "0.2.1", Platform.Windows)
+    assert std.text.contains(win_md, "Fixed taskbar focus.")
+    assert !std.text.contains(win_md, "Windows-only fix summary.")
+
+    // Single-entry overlay subtitle formats the ISO date for the oldest embedded release.
+    let real = embedded_changelog_entries()
+    let oldest = real[real.len() - 1]
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.rt.updater.version = oldest.version.clone()
+        app_whats_new_open(mut st, HostHandle { raw: 0 })
+        assert st.overlay.whats_new.subtitle == whats_new_format_date(oldest.date)
+    }
+}
+
+test "whats_new_build_doc renders distinct version and date headers only for multi-release views" {
+    provide { TextMeasure.Proportional } {
+        let releases: Vec<WhatsNewRelease> = [
+            WhatsNewRelease { version: "0.2.1", date: "2027-01-01", body: "## New\n\n- First change." },
+            WhatsNewRelease { version: "0.2.0", date: "2026-12-05", body: "## Fixed\n\n- Second change." },
+        ]
+        let doc = whats_new_build_doc(releases, true, "", "0.2.1", "0.2.1", Platform.MacOS, "What's New", whats_new_pane_rect().w)
+        let saw_ver = false
+        let saw_date = false
+        let saw_latest = false
+        let saw_glued = false
+        for it in doc.body {
+            if it is .Text { text, style, align, .. } {
+                if text == "v0.2.1" && style.size == TYPE_SEARCH && style.weight == 2 && style.ink is Ink.Title && align == 0 {
+                    saw_ver = true
+                }
+                if text == "Jan 1, 2027" && style.size == TYPE_UI && style.weight == WEIGHT_TABULAR && style.ink is Ink.Faint && align == 2 {
+                    saw_date = true
+                }
+                if text == "Latest" { saw_latest = true }
+                if std.text.contains(text, "v0.2.1 ·") { saw_glued = true }
+            }
+        }
+        assert saw_ver && saw_date && saw_latest && !saw_glued
+
+        // Single-release view relies on the overlay top bar and omits the duplicate release header.
+        let one: Vec<WhatsNewRelease> = [
+            WhatsNewRelease { version: "0.2.1", date: "2027-01-01", body: "## New\n\n- First change." },
+        ]
+        let single_doc = whats_new_build_doc(one, true, "0.2.0", "0.2.1", "0.2.1", Platform.MacOS, "What's New in 0.2.1", whats_new_pane_rect().w)
+        for it in single_doc.body {
+            if it is .Text { text, .. } {
+                assert text != "v0.2.1" && text != "Latest"
+            }
+        }
+
+        // Upgrading A (0.1.9) -> C (0.2.1) where C is Windows-only and only B (0.2.0) remains on
+        // macOS keeps B's version/date header without falsely tagging B as Latest.
+        let upgrade_entries: Vec<ChangelogEntry> = [
+            ChangelogEntry { version: "0.2.1", date: "2027-01-01", summary: "Windows fix.", body: "## Fixed\n\n### Windows\n\n- Taskbar." },
+            ChangelogEntry { version: "0.2.0", date: "2026-12-05", summary: "Mac change.", body: "## New\n\n### macOS\n\n- Floating timer." },
+            ChangelogEntry { version: "0.1.9", date: "2026-11-30", summary: "Older.", body: "## Fixed\n\n- Older fix." },
+        ]
+        let chosen = whats_new_select_entries(upgrade_entries, "0.1.9", "0.2.1")
+        let kept = whats_new_filter_releases(chosen, Platform.MacOS)
+        assert kept.len() == 1 && kept[0].version == "0.2.0"
+        let up_doc = whats_new_build_doc(kept, true, "0.1.9", "0.2.1", "0.2.1", Platform.MacOS, "What's New in 0.2.1", whats_new_pane_rect().w)
+        let saw_b_ver = false
+        let saw_b_date = false
+        let saw_b_latest = false
+        for it in up_doc.body {
+            if it is .Text { text, .. } {
+                if text == "v0.2.0" { saw_b_ver = true }
+                if text == "Dec 5, 2026" { saw_b_date = true }
+                if text == "Latest" { saw_b_latest = true }
+                assert text != "v0.2.1"
+            }
+        }
+        assert saw_b_ver && saw_b_date && !saw_b_latest
+    }
+}
+
 test "whats_new persistence: demo never writes, fresh install stays quiet, upgrade shows once until dismissed or opened" {
     provide { std.sys.Host, AppTest } {
         provide { switchblade_host.DesktopHost, Store.Live } {
@@ -228,7 +366,7 @@ test "whats_new persistence: demo never writes, fresh install stays quiet, upgra
             demo_st.home = home.clone()
             demo_st.rt.updater.version = "0.1.99"
             demo_st.rt.whats_new_from = "0.1.16"
-            app_whats_new_open(mut demo_st, mut vs, host, 300)
+            app_whats_new_open(mut demo_st, host)
             assert whats_new_open(demo_st)
             assert std.text.trim(std.sys.Fs.read_text(state_path) ?? "") == "0.1.16"
         }
@@ -290,5 +428,78 @@ test "standalone What's New command ranks top, opens, scrolls, audits cleanly, a
         // Typing a non-space character closes What's New and starts a fresh Root search.
         app_handle_text(mut st, mut vs, host, 's', 170)
         assert !whats_new_open(st) && st.mode is ViewMode.Root && st.query == "s"
+    }
+}
+
+test "ctl run cmd:whats_new keeps a hidden panel hidden unless reveal is true (#2049)" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        st.catalog.cmds = builtin_commands()
+        st.visible = false
+
+        // Omitted reveal defaults to false and leaves the panel hidden.
+        let r_omit = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"command\":\"cmd:whats_new\"}", 100)
+        assert ctl_response_is_ok(r_omit)
+        let d_omit = json_get(json_parse(r_omit) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+        assert !json_bool(d_omit, "visible", true) && !st.visible && whats_new_open(st)
+
+        // Explicit reveal: false also leaves the panel hidden.
+        app_whats_new_close(mut st)
+        let r_false = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "cmd:whats_new", reveal: false }), 200)
+        assert ctl_response_is_ok(r_false)
+        let d_false = json_get(json_parse(r_false) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+        assert !json_bool(d_false, "visible", true) && !st.visible && whats_new_open(st)
+
+        // Explicit reveal: true summons the panel with the reader open.
+        app_whats_new_close(mut st)
+        let r_true = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "cmd:whats_new", reveal: true }), 300)
+        assert ctl_response_is_ok(r_true)
+        let d_true = json_get(json_parse(r_true) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+        assert json_bool(d_true, "visible", false) && st.visible && whats_new_open(st)
+    }
+}
+
+test "What's New deep link replaces an open Quicklink form or script output (#2150)" {
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Emoji, true)
+        let vs = LauncherViewState.new()
+        st.catalog.cmds = builtin_commands()
+        st.catalog.quicklinks = [quicklink_make(0, QuicklinkInput {
+            keyword: "proj",
+            name: "Project",
+            url: "https://example.test/{argument name=\"Team\"}",
+        })]
+        st.visible = true
+
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "proj", reveal: true }), 100))
+        assert template_form_open(st) && st.mode is ViewMode.Emoji
+
+        let resp = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("open_url", CtlOpenUrlArgs { url: "switchblade://command/whats_new" }), 200)
+        assert ctl_response_is_ok(resp)
+        let data = json_get(json_parse(resp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+        assert json_str(data, "outcome") == "opened"
+        assert json_str(data, "mode") == "emoji"
+        assert json_bool(data, "visible", false)
+        assert !template_form_open(st) && whats_new_open(st)
+
+        provide { TextMeasure.Proportional } {
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Emoji, headless: true }, 1000, 1000)
+            let snap = build_ui_snapshot(st, vs)
+            let has_close = for el in snap.elements { if el.ref_id == "whats_new:close" { break true } } else { false }
+            let has_gh = for el in snap.elements { if el.ref_id == "whats_new:github" { break true } } else { false }
+            let has_tpl = for el in snap.elements { if el.ref_id == "tpl:field:0" { break true } } else { false }
+            assert has_close && has_gh && !has_tpl
+        }
+
+        // Script output also sits above What's New and is cleared when opening the reader.
+        app_whats_new_close(mut st)
+        app_script_output_open(mut st, mut vs, host, "Out", "terminal", "ok", 0, false, 300)
+        assert script_output_open(st)
+        let resp2 = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("open_url", CtlOpenUrlArgs { url: "switchblade://command/whats_new" }), 400)
+        assert ctl_response_is_ok(resp2)
+        assert !script_output_open(st) && whats_new_open(st)
     }
 }

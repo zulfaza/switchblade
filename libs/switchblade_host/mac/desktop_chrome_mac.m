@@ -88,7 +88,7 @@ uint64_t switchblade_mac_start_drag(uint64_t host) {
         NSEvent *cur = [NSApp currentEvent];
         if (!win || !cur) return 0;
         if (cur.type == NSEventTypeLeftMouseDown || cur.type == NSEventTypeLeftMouseDragged) {
-            desktop_begin_panel_drag();
+            if (win.level != NSNormalWindowLevel) desktop_begin_panel_drag();
             bool dragged = sb_drag_snap_run(d, win, cur);
             desktop_end_panel_drag();
             return dragged ? 1uLL : 0uLL;

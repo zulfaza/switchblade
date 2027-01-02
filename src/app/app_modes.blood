@@ -18,11 +18,20 @@ priv fn app_after_clip_used(mut st: LauncherState, cid: ClipId, toast: str, now_
 }
 
 /// Pin or unpin clip `cid` and save; false when the save failed, and then the clip stays as it was.
+/// An unpinned clip counts toward the history limits again.
 priv fn app_clip_flip_pin(mut st: LauncherState, cid: ClipId) -> bool needs { Store, KeyStore, crypto.Crypto } {
+    let prev = st.clipboard.clone()
     if !ClipboardHistory.toggle_pin(mut st.clipboard, cid) { return false }
-    if app_save_clipboard(st) { return true }
-    let _ = ClipboardHistory.toggle_pin(mut st.clipboard, cid)
-    false
+    let evicted = if ClipboardHistory.is_pinned(st.clipboard, cid) { 0 } else { ClipboardHistory.enforce_limits(mut st.clipboard) }
+    if !app_save_clipboard(st) {
+        st.clipboard = prev
+        return false
+    }
+    if evicted > 0 {
+        app_unlink_evicted_clip_files(mut st)
+        paste_deck_sync_stack(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+    }
+    true
 }
 
 /// Delete clip `cid` and its files and save; false when the save failed, and then the clip stays.
@@ -48,10 +57,30 @@ priv fn app_clamp_clip_selection(mut st: LauncherState) {
     }
 }
 
-/// Toggle pin on the selected Clipboard row and glide the list to its new order.
-priv fn app_toggle_clip_pin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    let ci = clip_selected_item_idx(st) ?? return ()
-    let cid = st.clipboard.items[ci].id
+/// Toggle the pin of clip `cid` and keep the selection on it.
+priv fn app_exec_clip_pin(mut st: LauncherState, host: HostHandle, cid: ClipId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.overlay.confirm_action is .Some(ConfirmTarget.ClearUnpinnedClips { .. }) {
+        let _ = app_clear_system_confirm(mut st)
+    }
+    if clip_find_id(st.clipboard.items, cid) is .None { return () }
+    if !app_clip_flip_pin(mut st, cid) {
+        app_refuse(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
+        return ()
+    }
+    let now_pin = ClipboardHistory.is_pinned(st.clipboard, cid)
+    host_haptic(host, HapticKind.Alignment)
+    if !now_pin && (st.input.clip_filter == ClipFilter.Pinned || clip_find_id(st.clipboard.items, cid) is .None) {
+        app_refresh_clip_keep(mut st, .None)
+        app_clamp_clip_selection(mut st)
+    } else {
+        app_refresh_clip_keep(mut st, .Some(cid))
+    }
+    app_set_toast(mut st, if now_pin { "Pinned" } else { "Unpinned" }, now_ns)
+}
+
+/// Toggle the pin of clip `cid` and glide the list to its new order.
+priv fn app_toggle_clip_pin_id(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cid: ClipId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_find_id(st.clipboard.items, cid) ?? return ()
     let was_pin = st.clipboard.items[ci].pinned
     let animate = !st.panel.reduced_motion
     let snap = if animate {
@@ -59,7 +88,7 @@ priv fn app_toggle_clip_pin(mut st: LauncherState, mut vs: LauncherViewState, ho
     } else {
         FlipSnapshot {}
     }
-    app_exec_clip_action(mut st, host, RowActionKind.PinClip, now_ns)
+    app_exec_clip_pin(mut st, host, cid, now_ns)
     if ClipboardHistory.is_pinned(st.clipboard, cid) == was_pin { return () }
     if animate {
         let hero = clip_flip_hero(st.clipboard, st.input.clip_indices, cid)
@@ -69,7 +98,16 @@ priv fn app_toggle_clip_pin(mut st: LauncherState, mut vs: LauncherViewState, ho
     }
 }
 
+priv fn app_toggle_clip_pin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_selected_item_idx(st) ?? return ()
+    app_toggle_clip_pin_id(mut st, mut vs, host, st.clipboard.items[ci].id, now_ns)
+}
+
 priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_exec_clip_action_for(mut st, host, action, .None, now_ns)
+}
+
+priv fn app_exec_clip_action_for(mut st: LauncherState, host: HostHandle, action: RowActionKind, target: Option<ClipId>, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let live_io = st.is_live()
     if !(action is RowActionKind.ClearClips) && st.overlay.confirm_action is .Some(ConfirmTarget.ClearUnpinnedClips { .. }) {
         let _ = app_clear_system_confirm(mut st)
@@ -83,8 +121,8 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
                 return ()
             }
             let noun = if unpinned == 1 { "clip" } else { "clips" }
-            let target = ConfirmTarget.ClearUnpinnedClips { count: unpinned, fingerprint: ClipboardHistory.unpinned_fingerprint(st.clipboard) }
-            if app_try_arm_confirm(mut st, move target, "Press ↵ again to clear $unpinned unpinned $noun", now_ns) { return () }
+            let clear = ConfirmTarget.ClearUnpinnedClips { count: unpinned, fingerprint: ClipboardHistory.unpinned_fingerprint(st.clipboard) }
+            if app_try_arm_confirm(mut st, move clear, "Press ↵ again to clear $unpinned unpinned $noun", now_ns) { return () }
             let prev = st.clipboard.clone()
             ClipboardHistory.clear_unpinned(mut st.clipboard)
             if !app_save_clipboard(st) {
@@ -109,7 +147,10 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
         }
         _ => ()
     }
-    let ci = clip_selected_item_idx(st) ?? return ()
+    let ci = match target {
+        .Some(tid) => clip_find_id(st.clipboard.items, tid) ?? return ()
+        .None => clip_selected_item_idx(st) ?? return ()
+    }
     let cid = st.clipboard.items[ci].id
     let ckind = st.clipboard.items[ci].kind
     if clip_action_uses_files(action) && !app_clip_files_ready(mut st, host, ci, ClipFilesStep.Action { action }, now_ns) { return () }
@@ -121,7 +162,7 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
             if app_paste_clip(mut st, host, ci, style, if plain { "plain text" } else { "clip" }, now_ns) {
                 host_haptic(host, HapticKind.Alignment)
                 app_after_clip_used(mut st, cid, "", now_ns)
-            } else {
+            } else if ckind is ClipKind.Image | ClipKind.File && !(st.overlay.card is PanelCard.AxPrimer { .. }) {
                 app_clip_refused(mut st, ci, now_ns)
             }
         }
@@ -167,21 +208,7 @@ priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: Ro
                 host_haptic(host, HapticKind.Alignment)
             }
         }
-        RowActionKind.PinClip => {
-            if !app_clip_flip_pin(mut st, cid) {
-                app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
-                return ()
-            }
-            let now_pin = ClipboardHistory.is_pinned(st.clipboard, cid)
-            host_haptic(host, HapticKind.Alignment)
-            if !now_pin && st.input.clip_filter == ClipFilter.Pinned {
-                app_refresh_clip_keep(mut st, .None)
-                app_clamp_clip_selection(mut st)
-            } else {
-                app_refresh_clip_keep(mut st, .Some(cid))
-            }
-            app_set_toast(mut st, if now_pin { "Pinned" } else { "Unpinned" }, now_ns)
-        }
+        RowActionKind.PinClip => app_exec_clip_pin(mut st, host, cid, now_ns)
         RowActionKind.DeleteClip => {
             if !app_clip_remove(mut st, cid) {
                 app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
@@ -407,98 +434,6 @@ priv fn app_exec_emoji_action(mut st: LauncherState, host: HostHandle, action: R
     }
 }
 
-priv fn app_snap_camera(mut st: LauncherState, host: HostHandle, snap_mode: CameraSnapMode, now_ns: u64) needs { Devices } {
-    if st.demo {
-        app_refuse(mut st, "Camera disabled in demo", now_ns)
-    } else if st.live.cam.status is CameraStatus.Live {
-        let save_to_disk = snap_mode is CameraSnapMode.SaveAndCopy
-        let dir = if save_to_disk { camera_save_dir(st.home, st.platform) } else { "" }
-        if host_camera_snap(host, dir) is .Some(saved) {
-            CameraState.trigger_shutter(mut st.live.cam, saved, now_ns)
-            app_set_toast(mut st, if save_to_disk { "Photo saved & copied" } else { "Photo copied" }, now_ns)
-        } else {
-            app_set_toast(mut st, "Waiting for frame…", now_ns)
-        }
-    } else {
-        let _ = host_camera_start(host)
-        let (status, name) = host_camera_status(host)
-        CameraState.set_status(mut st.live.cam, status, name)
-        st.dirty = true
-    }
-}
-
-/// The permission primer's one action: ask macOS when access is undetermined, or open Camera settings
-/// once denied. True when the primer handled it, so ↵ never snaps or restarts behind the primer.
-priv fn app_camera_perm_action(mut st: LauncherState, host: HostHandle) -> bool needs { Devices } {
-    if st.live.cam.status is CameraStatus.NeedsPermission {
-        if st.is_live() {
-            host_camera_request_permission(host)
-            let (status, name) = host_camera_status(host)
-            CameraState.set_status(mut st.live.cam, status, name)
-        }
-        st.dirty = true
-        true
-    } else if st.live.cam.status is CameraStatus.Denied {
-        host_open_camera_settings()
-        true
-    } else {
-        false
-    }
-}
-
-/// Copy the currently detected Camera QR/barcode payload to the clipboard with toast and haptic feedback.
-priv fn app_camera_copy_scan(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
-    if !CameraState.has_scan(st.live.cam) { return () }
-    let payload = st.live.cam.scan_payload.clone()
-    let kind = if st.live.cam.scan_kind.len() > 0 { st.live.cam.scan_kind.clone() } else { "Code" }
-    if !host_write_clipboard(host, payload) {
-        return app_refuse(mut st, "Couldn’t copy to clipboard", now_ns)
-    }
-    st.live.cam.scan_last_copied = payload.clone()
-    host_haptic(host, HapticKind.Generic)
-    app_set_toast(mut st, "Copied $kind", now_ns)
-    st.dirty = true
-}
-
-/// Primary `↵` / pill action on a detected Camera QR/barcode: open HTTP(S) URLs, else copy payload.
-priv fn app_camera_activate_scan(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
-    if !CameraState.has_scan(st.live.cam) { return () }
-    if camera_scan_is_http_url(st.live.cam.scan_payload) {
-        let url = std.text.trim(st.live.cam.scan_payload)
-        open_url(url)
-        host_haptic(host, HapticKind.Generic)
-        app_set_toast(mut st, "Opened scanned URL", now_ns)
-        st.dirty = true
-    } else {
-        app_camera_copy_scan(mut st, host, now_ns)
-    }
-}
-
-priv fn app_exec_camera_action(mut st: LauncherState, host: HostHandle, act_kind: RowActionKind, payload_idx: u64, now_ns: u64) needs { AppServices } {
-    match act_kind {
-        RowActionKind.CameraOpenScanUrl => app_camera_activate_scan(mut st, host, now_ns)
-        RowActionKind.CameraCopyScan => app_camera_copy_scan(mut st, host, now_ns)
-        RowActionKind.CameraSnapCopy => app_snap_camera(mut st, host, CameraSnapMode.CopyOnly, now_ns)
-        RowActionKind.CameraSnapSave => app_snap_camera(mut st, host, CameraSnapMode.SaveAndCopy, now_ns)
-        RowActionKind.CameraToggleMirror => {
-            CameraState.toggle_mirror(mut st.live.cam)
-            let mlbl = camera_mirror_label(st.live.cam.mirrored)
-            app_set_toast(mut st, "$mlbl preview", now_ns)
-        }
-        RowActionKind.CameraSelectDevice => {
-            if st.uses_camera_host() {
-                let _ = host_camera_select(host, payload_idx)
-                let (status, name) = host_camera_status(host)
-                CameraState.set_status(mut st.live.cam, status, name)
-                CameraState.set_devices(mut st.live.cam, host_camera_devices(host))
-                CameraState.clear_scan(mut st.live.cam)
-                app_set_toast(mut st, if name.len() > 0 { name } else { "Switched camera" }, now_ns)
-            }
-        }
-        _ => ()
-    }
-}
-
 priv fn app_weather_select_city(mut st: LauncherState, host: HostHandle, city: str) needs { AppServices, std.sys.Clock } {
     if st.is_live() && std.text.trim(city).len() > 0 {
         if weather_exact_known_place(st.suggest, city) is .Some(place) {
@@ -514,7 +449,7 @@ priv fn app_weather_select_city(mut st: LauncherState, host: HostHandle, city: s
     st.scenery.hour = 0
     st.scenery.gpu.dirty = true
     app_request_weather(mut st, host, city)
-    save_weather_prefs(st.home, st.weather)
+    let _ = save_weather_prefs(st.home, st.weather)
 }
 
 priv fn app_exec_weather_action(mut st: LauncherState, host: HostHandle, act_kind: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
@@ -522,9 +457,10 @@ priv fn app_exec_weather_action(mut st: LauncherState, host: HostHandle, act_kin
         RowActionKind.WeatherToggleUnits => {
             WeatherState.convert_units(mut st.weather)
             st.weather.units_picked = true
-            save_weather_prefs(st.home, st.weather)
+            let saved = !st.is_live() || save_weather_prefs(st.home, st.weather)
             st.dirty = true
-            app_set_toast(mut st, if st.weather.units is WeatherUnits.Imperial { "Switched to °F" } else { "Switched to °C" }, now_ns)
+            let ok_msg = if st.weather.units is WeatherUnits.Imperial { "Switched to °F" } else { "Switched to °C" }
+            app_set_toast(mut st, if saved { ok_msg } else { "Couldn't save settings" }, now_ns)
         }
         RowActionKind.WeatherUseCurrentLocation => {
             app_weather_select_city(mut st, host, "")
@@ -595,18 +531,18 @@ priv fn app_toggle_widget(mut st: LauncherState, idx: u64, now_ns: u64) needs { 
     let slot_i = widget_visible_slot_at(st, idx) ?? return ()
     let now_on = WidgetConfig.toggle(mut st.live.widgets_cfg, slot_i)
     st.live.widget_checked_s = 0
-    if st.is_live() {
-        save_widget_config(st.home, st.live.widgets_cfg)
-        if st.live.widgets_cfg.slots[slot_i].kind is WidgetKind.Price {
-            st.live.price.loading = false
-            if now_on && widgets_follow_stock(st.live.widgets_cfg) && st.live.price.symbol != st.live.widgets_cfg.price_symbol {
-                st.live.price = load_price_cache(st.home, st.live.widgets_cfg.price_symbol)
-            }
+    let saved = !st.is_live() || save_widget_config(st.home, st.live.widgets_cfg)
+    if st.is_live() && st.live.widgets_cfg.slots[slot_i].kind is WidgetKind.Price {
+        st.live.price.loading = false
+        if now_on && widgets_follow_stock(st.live.widgets_cfg) && st.live.price.symbol != st.live.widgets_cfg.price_symbol {
+            st.live.price = load_price_cache(st.home, st.live.widgets_cfg.price_symbol)
         }
     }
     app_sync_live_widgets(mut st, now_epoch_s())
     let name = widget_slot_title(st, slot_i)
-    let msg = if !now_on {
+    let msg = if !saved {
+        "Couldn't save settings"
+    } else if !now_on {
         "Hidden $name widget"
     } else if st.live.widgets_cfg.slots[slot_i].kind is WidgetKind.NowPlaying && now_playing_needs_perm_hint(st) {
         "Enabled $name · Allow in Settings › Permissions"
@@ -626,10 +562,10 @@ priv fn app_move_widget(mut st: LauncherState, idx: u64, up: bool, now_ns: u64) 
     WidgetConfig.swap_slots(mut st.live.widgets_cfg, vis[idx], vis[next])
     st.selected = next
     st.scroll_y = widgets_list_viewport(vis.len()).reveal(st.scroll_y, next)
-    if st.is_live() { save_widget_config(st.home, st.live.widgets_cfg) }
+    let saved = !st.is_live() || save_widget_config(st.home, st.live.widgets_cfg)
     app_sync_live_widgets(mut st, now_epoch_s())
     let name = widget_slot_title(st, vis[next])
-    app_set_toast(mut st, "Moved $name", now_ns)
+    app_set_toast(mut st, if saved { "Moved $name" } else { "Couldn't save settings" }, now_ns)
 }
 
 priv fn app_ensure_processes(mut st: LauncherState, host: HostHandle, now_ns: u64, fetch: ProcFetch) needs { System } {

@@ -5,6 +5,7 @@
 #import <Cocoa/Cocoa.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <assert.h>
+#include <dlfcn.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -97,16 +98,48 @@ static IOReturn fake_iopm_release(IOPMAssertionID id) {
     return kIOReturnSuccess;
 }
 
+static int g_fake_dlopen_calls = 0;
+static int g_fake_dlsym_calls = 0;
+static int g_fake_lock_calls = 0;
+static int g_fake_lock_rc = 0;
+static bool g_fake_dlopen_ok = true;
+static bool g_fake_dlsym_ok = true;
+static bool g_fake_on_console = true;
+static int g_fake_handle_token = 1;
+
+static int fake_sac_lock_screen(void) {
+    g_fake_lock_calls++;
+    return g_fake_lock_rc;
+}
+
+static void *fake_dlopen(const char *path, int mode) {
+    g_fake_dlopen_calls++;
+    assert(strcmp(path, "/System/Library/PrivateFrameworks/login.framework/login") == 0);
+    assert(mode == (RTLD_LAZY | RTLD_LOCAL));
+    return g_fake_dlopen_ok ? &g_fake_handle_token : NULL;
+}
+
+static void *fake_dlsym(void *handle, const char *symbol) {
+    g_fake_dlsym_calls++;
+    assert(handle == &g_fake_handle_token);
+    assert(strcmp(symbol, "SACLockScreenImmediate") == 0);
+    return g_fake_dlsym_ok ? (void *)fake_sac_lock_screen : NULL;
+}
+
 #define NSStatusBar FakeStatusBar
 #define NSStatusItem FakeStatusItem
 #define NSStatusBarButton FakeStatusButton
 #define IOPMAssertionCreateWithName fake_iopm_create
 #define IOPMAssertionRelease fake_iopm_release
+#define dlopen fake_dlopen
+#define dlsym fake_dlsym
 
 #include "desktop_internal.h"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #include "system_mac.m"
+#undef dlsym
+#undef dlopen
 #include "desktop_chrome_mac.m"
 #pragma clang diagnostic pop
 
@@ -123,6 +156,11 @@ static uint64_t g_last_ev_kind = 0;
 static int64_t g_last_ev_a = 0;
 static int64_t g_last_ev_b = 0;
 
+bool switchblade_desktop_is_headless(void) {
+    SwitchbladeDesktop *d = atomic_load(&g_desktop);
+    return !d || d->headless;
+}
+bool switchblade_session_on_console(void) { return g_fake_on_console; }
 uint64_t switchblade_desktop_live_host(uint64_t host) { return host ? host : 99uLL; }
 void ax_init_global_timeout(void) {}
 void *blood_mac_nswindow(uint64_t host) { (void)host; return NULL; }
@@ -421,11 +459,83 @@ static void test_menu_bar_meeting_and_coexistence(void) {
     atomic_store(&g_desktop, NULL);
 }
 
+static void test_lock_screen_command(void) {
+    // Missing framework and missing symbol return NULL without invoking dlsym on a NULL handle.
+    g_fake_dlopen_calls = 0;
+    g_fake_dlsym_calls = 0;
+    g_fake_dlopen_ok = false;
+    g_fake_dlsym_ok = true;
+    assert(system_resolve_lock_screen(fake_dlopen, fake_dlsym) == NULL);
+    assert(g_fake_dlopen_calls == 1 && g_fake_dlsym_calls == 0);
+
+    g_fake_dlopen_ok = true;
+    g_fake_dlsym_ok = false;
+    assert(system_resolve_lock_screen(fake_dlopen, fake_dlsym) == NULL);
+    assert(g_fake_dlopen_calls == 2 && g_fake_dlsym_calls == 1);
+
+    g_fake_dlsym_ok = true;
+    assert(system_resolve_lock_screen(fake_dlopen, fake_dlsym) == fake_sac_lock_screen);
+    assert(g_fake_dlopen_calls == 3 && g_fake_dlsym_calls == 2);
+
+    // Pure guard and return-code checks with an injected fake lock function.
+    g_fake_lock_calls = 0;
+    g_fake_lock_rc = 0;
+    assert(system_lock_screen_run(true, true, fake_sac_lock_screen) == 0uLL);
+    assert(system_lock_screen_run(false, false, fake_sac_lock_screen) == 0uLL);
+    assert(system_lock_screen_run(false, true, NULL) == 0uLL);
+    assert(g_fake_lock_calls == 0);
+
+    g_fake_lock_rc = -1;
+    assert(system_lock_screen_run(false, true, fake_sac_lock_screen) == 0uLL);
+    g_fake_lock_rc = 1;
+    assert(system_lock_screen_run(false, true, fake_sac_lock_screen) == 0uLL);
+    g_fake_lock_rc = 0;
+    assert(system_lock_screen_run(false, true, fake_sac_lock_screen) == 1uLL);
+    assert(g_fake_lock_calls == 3);
+
+    // Dispatch via switchblade_mac_system_command (wired to fake_dlopen/fake_dlsym above).
+    g_fake_dlopen_calls = 0;
+    g_fake_dlsym_calls = 0;
+    g_fake_lock_calls = 0;
+    g_fake_on_console = true;
+    atomic_store(&g_desktop, NULL);
+    assert(switchblade_mac_system_command(SWITCHBLADE_SYS_OP_LOCK_SCREEN) == 0uLL);
+    assert(g_fake_dlopen_calls == 0 && g_fake_lock_calls == 0);
+
+    SwitchbladeDesktop d = {0};
+    d.host = 55uLL;
+    d.headless = true;
+    atomic_store(&g_desktop, &d);
+    assert(switchblade_mac_system_command(SWITCHBLADE_SYS_OP_LOCK_SCREEN) == 0uLL);
+    assert(g_fake_dlopen_calls == 0 && g_fake_lock_calls == 0);
+
+    d.headless = false;
+    g_fake_on_console = false;
+    assert(switchblade_mac_system_command(SWITCHBLADE_SYS_OP_LOCK_SCREEN) == 0uLL);
+    assert(g_fake_dlopen_calls == 0 && g_fake_lock_calls == 0);
+
+    g_fake_on_console = true;
+    g_fake_lock_rc = 5;
+    assert(switchblade_mac_system_command(SWITCHBLADE_SYS_OP_LOCK_SCREEN) == 0uLL);
+    assert(g_fake_dlopen_calls == 1 && g_fake_dlsym_calls == 1 && g_fake_lock_calls == 1);
+
+    g_fake_lock_rc = 0;
+    assert(switchblade_mac_system_command(SWITCHBLADE_SYS_OP_LOCK_SCREEN) == 1uLL);
+    assert(g_fake_dlopen_calls == 1 && g_fake_dlsym_calls == 1 && g_fake_lock_calls == 2);
+
+    atomic_store(&g_desktop, NULL);
+
+    // Read-only resolution check against the real framework; never invoke the returned pointer.
+    SysLockScreenFn real_fn = system_resolve_lock_screen(dlopen, dlsym);
+    assert(real_fn != NULL);
+}
+
 int main(void) {
     @autoreleasepool {
         test_template_image_2x();
         test_indicator_menu_and_sync();
         test_menu_bar_meeting_and_coexistence();
+        test_lock_screen_command();
         printf("keep_awake_mac_test: ok\n");
     }
     return 0;

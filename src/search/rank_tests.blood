@@ -725,3 +725,36 @@ test "ranking hot leaves stay zero-alloc and pinned+tied file suggestions stay e
     assert rows[2].uri_key == "file:/fx/f1.txt" && !rows[2].is_pinned
     assert rows[3].uri_key == "file:/fx/f3.txt" && !rows[3].is_pinned
 }
+
+test "alt-only app acronyms survive min_lex on vs and vsc below literal prefix and primary acronym" {
+    let tsv = std.text.join([
+        "/Applications/Editeur.app\t/Applications/Editeur.app\t/Applications\tcom.example.vscode.fr\tÉditeur de Code\tVisual Studio Code\t\t3\t1\t0\t1795500000",
+        "/Applications/VSCode.app\t/Applications/VSCode.app\t/Applications\tcom.example.vscode.en\tVisual Studio Code\t\t\t3\t1\t0\t1795500000",
+        "/Applications/VSCodium.app\t/Applications/VSCodium.app\t/Applications\tcom.example.vscodium\tVSCodium\t\t\t3\t1\t0\t1795500000",
+    ], "\n")
+    let cat = CatalogIndex.parse_tsv("$tsv\n", "/Users/alex")
+    let idx = SearchIndex.from_entries([])
+    let ov = OverrideStore.new()
+    let now: i64 = 1795608000
+    let ctx = RootQueryContext { now_s: now, tz_offset_s: 0, platform: Platform.MacOS, limit: 12 }
+
+    for q in ["vs", "vsc"] {
+        let rows = build_root_rows(cat, idx, [], [], [], [], [], [], UsageStore.new(), ov, q, SearchScope.Root, ctx)
+        let p_pref = rk_pos(rows, "VSCodium")
+        let p_prim = rk_pos(rows, "Visual Studio Code")
+        let p_alt = rk_pos(rows, "Éditeur de Code")
+        assert p_pref < p_prim && p_prim < p_alt && p_alt < 99
+        assert rows[p_pref].receipt.class is MatchClass.Prefix
+        assert rows[p_prim].receipt.class is MatchClass.Acronym
+        assert rows[p_alt].receipt.class is MatchClass.Acronym && rows[p_alt].receipt.stratum == 3
+        assert rows[p_alt].receipt.lexical_cb == LOOSE_FUZZY_MIN_PER_BYTE * q.len().to_i64()
+        assert rows[p_alt].hl_mask64 == 0
+    }
+
+    // Learned alt-only acronym stays reachable and promotes to #1 on repeated selection.
+    let usage = UsageStore.new()
+    UsageStore.record_launch(mut usage, "app:/Applications/Editeur.app", "vsc", now)
+    UsageStore.record_launch(mut usage, "app:/Applications/Editeur.app", "vsc", now + 5)
+    let warm = build_root_rows(cat, idx, [], [], [], [], [], [], usage, ov, "vsc", SearchScope.Root, RootQueryContext { now_s: now + 5, tz_offset_s: 0, platform: Platform.MacOS, limit: 12 })
+    assert warm.len() >= 1 && warm[0].title == "Éditeur de Code" && warm[0].receipt.stratum == 4
+}

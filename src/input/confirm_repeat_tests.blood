@@ -233,3 +233,78 @@ test "holding Cmd+W or Ctrl+Q in Browser Tabs and Switch Window acts once while 
         } }
     }
 }
+
+test "held Return into a Settings sub-page does not activate its first row (#2148)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let rows: Vec<SettingRow> = [
+            SettingRow.Applications,
+            SettingRow.Commands,
+            SettingRow.FallbackCommands,
+            SettingRow.Hyperkey,
+        ]
+        for row in rows {
+            let st = fb_launcher()
+            let vs = LauncherViewState.new()
+            app_enter_mode(mut st, mut vs, host, ViewMode.Settings)
+            app_return_to_settings(mut st, mut vs, host, row)
+            assert settings_selected_row(st) == .Some(row)
+            let before = OverrideStore.encode_tsv(st.overrides)
+
+            // Fresh Return opens the sub-page without modifying overrides.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1_000)
+            assert settings_has_page(st)
+            assert OverrideStore.encode_tsv(st.overrides) == before
+
+            // Repeated Return from holding the key is ignored and keeps the page open.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_REPEAT, 500_000_000)
+            assert settings_has_page(st)
+            assert OverrideStore.encode_tsv(st.overrides) == before
+
+            // A fresh Return still activates the first item.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 900_000_000)
+            assert OverrideStore.encode_tsv(st.overrides) != before
+        }
+
+        // Default Currency also stays open on repeated Return, while held Down still navigates.
+        let cst = tabs_state(Platform.MacOS)
+        let cvs = LauncherViewState.new()
+        app_open_currency_page(mut cst)
+        let sel0 = dc_picker(cst).1
+        app_handle_key(mut cst, mut cvs, host, KEY_RETURN, MOD_REPEAT, 100)
+        assert cst.panel.settings.page is SettingsPage.Currency { .. }
+        app_handle_key(mut cst, mut cvs, host, KEY_DOWN, MOD_REPEAT, 200)
+        assert dc_picker(cst).1 == sel0 + 1
+    }
+}
+
+test "held Cmd+P in empty Root unpins only the initially selected favorite (#2158)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = al_launcher()
+        st.visible = true
+        let keys: Vec<str> = ["cmd:clipboard", "ql:gh", "app:/Applications/Safari.app"]
+        for k in keys { assert OverrideStore.toggle_pin(mut st.overrides, k) }
+        app_refresh_results(mut st, mut vs, host)
+        assert st.query == "" && st.rows[st.selected].uri_key == "cmd:clipboard"
+
+        // One press unpins Clipboard; held repeats must not cascade into GitHub or Safari.
+        app_handle_key(mut st, mut vs, host, 'p', MOD_CMD, 1_000_000_000)
+        assert st.overrides.pins == ["ql:gh", "app:/Applications/Safari.app"]
+        app_handle_key(mut st, mut vs, host, 'p', MOD_CMD | MOD_REPEAT, 1_400_000_000)
+        app_handle_key(mut st, mut vs, host, 'p', MOD_CMD | MOD_REPEAT, 1_450_000_000)
+        assert st.overrides.pins == ["ql:gh", "app:/Applications/Safari.app"]
+
+        // A repeated Cmd+P while the actions menu is open is also ignored.
+        app_open_actions(mut st, host)
+        assert st.overlay.actions.open
+        app_handle_key(mut st, mut vs, host, 'p', MOD_CMD | MOD_REPEAT, 1_500_000_000)
+        assert st.overrides.pins == ["ql:gh", "app:/Applications/Safari.app"]
+        ActionsMenuState.close(mut st.overlay.actions)
+
+        // A fresh press after releasing unpins the next selected favorite.
+        app_handle_key(mut st, mut vs, host, 'p', MOD_CMD, 2_000_000_000)
+        assert st.overrides.pins == ["app:/Applications/Safari.app"]
+    }
+}

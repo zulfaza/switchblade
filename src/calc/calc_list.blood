@@ -70,18 +70,35 @@ priv fn calc_fold_integers(kind: CalcFn, values: Vec<f64>) -> Option<f64> {
     .Some(acc.to_f64())
 }
 
+/// The middle value, or the mean of the middle pair, without overflow near the largest binary64 value.
 priv fn calc_median(values: Vec<f64>) -> f64 {
     let sorted = values.clone()
     sorted.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
     let mid = sorted.len() / 2
-    if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2.0 }
+    if sorted.len() % 2 == 1 { return sorted[mid] }
+    let pair = sorted[mid - 1] + sorted[mid]
+    if is_finite_f64(pair) { pair * 0.5 } else { sorted[mid - 1] * 0.5 + sorted[mid] * 0.5 }
 }
 
-/// Apply a list function to two or more finite values. `Stddev` is the sample deviation.
+/// The sum with binary rounding noise removed, or `.None` when a partial sum is too large.
+priv fn calc_sum(values: Vec<f64>) -> Option<f64> {
+    let acc: f64 = 0.0
+    let scale: f64 = 0.0
+    for v in values {
+        scale = std.num.max(scale, v.abs())
+        let next = acc + v
+        if !is_finite_f64(next) { return .None }
+        acc = calc_snap_zero(next, scale)
+        if acc == 0.0 { scale = 0.0 }
+    }
+    .Some(acc)
+}
+
+/// Apply a list function to finite values. One value is enough for a sum, an average or a median.
+/// `Stddev` is the sample deviation.
 priv fn calc_apply_list(kind: CalcFn, values: Vec<f64>) -> Option<f64> {
-    if values.len() < 2 { return .None }
-    let sum: f64 = 0.0
-    for v in values { sum = sum + v }
+    let least: u64 = if kind is CalcFn.Sum | CalcFn.Average | CalcFn.Median { 1 } else { 2 }
+    if values.len() < least { return .None }
     let count = values.len().to_f64()
     let out: f64 = match kind {
         CalcFn.Min => {
@@ -94,12 +111,13 @@ priv fn calc_apply_list(kind: CalcFn, values: Vec<f64>) -> Option<f64> {
             for v in values { best = std.num.max(best, v) }
             best
         },
-        CalcFn.Sum => sum,
-        CalcFn.Average => sum / count,
+        CalcFn.Sum => calc_sum(values) ?? return .None,
+        CalcFn.Average => (calc_sum(values) ?? return .None) / count,
         CalcFn.Median => calc_median(values),
         CalcFn.Stddev => {
+            let mean = (calc_sum(values) ?? return .None) / count
             let squares: f64 = 0.0
-            for v in values { squares = squares + (v - sum / count) * (v - sum / count) }
+            for v in values { squares = squares + (v - mean) * (v - mean) }
             (squares / (count - 1.0)).sqrt()
         },
         CalcFn.Gcd | CalcFn.Lcm => return calc_fold_integers(kind, values),
@@ -158,7 +176,7 @@ priv fn calc_eval_list_phrase(sq: str, style: NumberStyle) -> Option<f64> {
                 if !calc_push_list_values(mut values, part, style) { return .None }
             }
         }
-        return calc_apply_list(item.1, values)
+        return if values.len() < 2 { .None } else { calc_apply_list(item.1, values) }
     }
     .None
 }

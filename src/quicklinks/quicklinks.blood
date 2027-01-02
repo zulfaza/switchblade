@@ -57,10 +57,9 @@ priv fn quicklink_make(raw: u32, input: QuicklinkInput) -> Quicklink {
     }
 }
 
-/// True when the link's URL holds a `{query}` token.
-@budget(max_heap_allocs: 0)
+/// True when the link's URL holds a `{query}` token outside named `{argument ...}` fields.
 priv fn quicklink_takes_query(link: Quicklink) -> bool {
-    std.text.contains(link.url, QUICKLINK_QUERY_TOKEN)
+    tpl_has_query(link.url)
 }
 
 /// RFC 3986 percent-encoding: ASCII alnum and `-` `_` `.` `~` stay, every other UTF-8 byte
@@ -76,12 +75,11 @@ priv fn quicklink_has_args(link: Quicklink) -> bool {
     tpl_has_args(link.url)
 }
 
-/// The link's target with every `{query}` replaced by the trimmed argument (percent-encoded for
-/// URLs, literal for local filesystem paths).
+/// The link's target with every top-level `{query}` (outside named `{argument ...}` fields)
+/// replaced by the trimmed argument (percent-encoded for URLs, literal for local filesystem paths).
 priv fn quicklink_url_for(link: Quicklink, arg: str) -> str {
-    let trimmed = std.text.trim(arg)
-    let rep = if quicklink_is_path(link.url) { trimmed } else { quicklink_percent_encode(trimmed) }
-    std.text.replace(link.url, QUICKLINK_QUERY_TOKEN, rep)
+    if !std.text.contains(link.url, QUICKLINK_QUERY_TOKEN) { return link.url.clone() }
+    tpl_expand_quicklink(link.url, arg, [], [])
 }
 
 /// Single-pass target expansion for `{query}` and named `{argument ...}` fields (percent-encoded
@@ -136,6 +134,20 @@ priv fn quicklink_find_idx(links: Vec<Quicklink>, keyword_lower: str) -> Option<
     .None
 }
 
+/// Find a quicklink matching `raw_keyword` under Unicode case-folding (`idx_lower`),
+/// preferring an exact lowercase match when legacy rows share one folded form.
+priv fn quicklink_find_folded_idx(links: Vec<Quicklink>, raw_keyword: str) -> Option<u64> {
+    let low = std.text.lower(raw_keyword)
+    if quicklink_find_idx(links, low) is .Some(i) { return .Some(i) }
+    let folded = idx_lower(raw_keyword)
+    for i: u64 in 0..links.len() {
+        let kl = links[i].keyword_lower
+        let hit = if idx_is_lower_ascii(kl) { kl == folded } else { idx_lower(links[i].keyword) == folded }
+        if hit { return .Some(i) }
+    }
+    .None
+}
+
 priv fn quicklink_match_static(link: Quicklink) -> QuicklinkMatch {
     QuicklinkMatch {
         key: quicklink_key(link),
@@ -172,13 +184,13 @@ priv fn match_quicklink_prefix(links: Vec<Quicklink>, raw_query: str) -> Option<
     }
     match std.text.find_byte_from(q, 0, |b: u8| -> bool { b == ' ' || b == '\t' }) {
         .None => {
-            let idx = quicklink_find_idx(links, std.text.lower(q)) ?? return .None
+            let idx = quicklink_find_folded_idx(links, q) ?? return .None
             if quicklink_takes_query(links[idx]) { .None } else { .Some(quicklink_match_static(links[idx])) }
         }
         .Some(sep) => {
             let arg = std.text.trim(q[sep..q.len()])
             if sep == 0 || arg.len() == 0 { return .None }
-            let idx = quicklink_find_idx(links, std.text.lower(q[0..sep])) ?? return .None
+            let idx = quicklink_find_folded_idx(links, q[0..sep]) ?? return .None
             if !quicklink_takes_query(links[idx]) { return .None }
             .Some(quicklink_match_query(links[idx], arg, false))
         }
@@ -194,7 +206,7 @@ priv fn match_quicklink_keyword(links: Vec<Quicklink>, raw_query: str) -> Option
     if std.text.find_byte_from(q, 0, |b: u8| -> bool { b == ' ' || b == '\t' }) is .Some {
         return .None
     }
-    let idx = quicklink_find_idx(links, std.text.lower(q)) ?? return .None
+    let idx = quicklink_find_folded_idx(links, q) ?? return .None
     if quicklink_takes_query(links[idx]) || quicklink_has_args(links[idx]) { .Some(links[idx].clone()) } else { .None }
 }
 

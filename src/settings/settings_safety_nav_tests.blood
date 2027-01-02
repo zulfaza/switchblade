@@ -264,3 +264,49 @@ test "Home, End, Page Up, Page Down, Cmd+Up and Cmd+Down navigate long lists (#1
         assert ssn_list_sel(am).0 == ssn_list_sel(am).1 - 1
     }
 }
+
+test "live clipboard.enter_action change keeps a pending clipboard prune deferred (#2086)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-enter-defer")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Settings, false)
+            st.home = home.clone()
+            st.visible = true
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            st.clipboard = ssn_history(now_epoch_s(), 501, 0)
+            assert app_save_clipboard(st)
+            assert load_clipboard_history(home).items.len() == 501
+
+            app_settings_step_clip(mut st, host, SettingRow.ClipMaxItems, false, 10)
+            assert st.overrides.clip_max_items == ClipMaxItems.FiveHundred
+            assert st.panel.settings.pending_clip_prune
+            assert st.overlay.toast == "Will remove 1 older clip when leaving Settings"
+
+            let set_copy = cfg_test_set_req("clipboard.enter_action", "\"copy\"")
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set_copy, 20))
+            assert st.clipboard.enter_action == ClipEnterAction.Copy
+            assert st.panel.settings.pending_clip_prune
+            assert st.clipboard.items.len() == 501
+            assert load_clipboard_history(home).items.len() == 501
+
+            // Restoring 2,000 before leaving Settings keeps every clip on disk.
+            app_settings_step_clip(mut st, host, SettingRow.ClipMaxItems, true, 30)
+            assert st.overrides.clip_max_items == ClipMaxItems.TwoThousand
+            assert !st.panel.settings.pending_clip_prune
+            app_settings_leave(mut st)
+            assert load_clipboard_history(home).items.len() == 501
+
+            // Leaving Settings with 500 still selected applies the deferred prune after a live Return Key change.
+            app_settings_step_clip(mut st, host, SettingRow.ClipMaxItems, false, 40)
+            let set_paste = cfg_test_set_req("clipboard.enter_action", "\"paste\"")
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set_paste, 50))
+            assert st.clipboard.enter_action == ClipEnterAction.Paste && st.clipboard.items.len() == 501
+            app_settings_leave(mut st)
+            assert load_clipboard_history(home).items.len() == 500
+        }
+    }
+}

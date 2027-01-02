@@ -476,7 +476,7 @@ priv fn app_apply_schedule_ready(mut st: LauncherState, mut vs: LauncherViewStat
 pub enum TabsActionTarget {
     Inactive
     Empty
-    Tab { prev_sel: u64, tab: BrowserTab, dup_count: u64 }
+    Tab { prev_sel: u64, tab: BrowserTab, dup_count: u64, prev_ids: Vec<u64> }
 }
 
 priv fn tab_same_content(a: BrowserTab, b: BrowserTab) -> bool {
@@ -487,17 +487,31 @@ priv fn tab_same_content(a: BrowserTab, b: BrowserTab) -> bool {
         && (a.url.len() > 0 || a.title == b.title)
 }
 
+priv fn tab_same_scope(a: BrowserTab, b: BrowserTab) -> bool {
+    (!b.stable_id || a.win_idx == b.win_idx) && tab_same_content(a, b)
+}
+
 priv fn tabs_count_matching(tabs: TabsState, want: BrowserTab) -> u64 {
     let n: u64 = 0
     for idx in tabs.filtered {
-        if idx < tabs.items.len() && tab_same_content(tabs.items[idx], want) {
+        if idx < tabs.items.len() && tab_same_scope(tabs.items[idx], want) {
             n = n + 1
         }
     }
     n
 }
 
-priv fn tabs_find_same_row(tabs: TabsState, want: BrowserTab, prev_dup: u64) -> Option<u64> {
+priv fn tabs_window_ids(tabs: TabsState, want: BrowserTab) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for t in tabs.items {
+        if t.stable_id && t.bundle == want.bundle && t.win_idx == want.win_idx {
+            ids.push(t.tab_idx)
+        }
+    }
+    ids
+}
+
+priv fn tabs_find_same_row(tabs: TabsState, want: BrowserTab, prev_dup: u64, prev_ids: Vec<u64>) -> Option<u64> {
     let n = tabs.filtered.len()
     if want.stable_id {
         for i in 0..n {
@@ -509,7 +523,13 @@ priv fn tabs_find_same_row(tabs: TabsState, want: BrowserTab, prev_dup: u64) -> 
                 }
             }
         }
-        return Option<u64>.None
+        // Windows UIA mints fresh tokens on every pass. If any old token in this window survived,
+        // the provider kept IDs across the refresh and the missing tab was removed or filtered out.
+        for t in tabs.items {
+            if t.stable_id && t.bundle == want.bundle && t.win_idx == want.win_idx && prev_ids.contains(t.tab_idx) {
+                return Option<u64>.None
+            }
+        }
     }
     let matches: u64 = 0
     let only_hit: u64 = 0
@@ -519,7 +539,7 @@ priv fn tabs_find_same_row(tabs: TabsState, want: BrowserTab, prev_dup: u64) -> 
         let idx = tabs.filtered[i]
         if idx < tabs.items.len() {
             let t = tabs.items[idx]
-            if tab_same_content(t, want) {
+            if tab_same_scope(t, want) {
                 matches = matches + 1
                 only_hit = i
                 if t.win_idx == want.win_idx && t.tab_idx == want.tab_idx && t.title == want.title {
@@ -543,8 +563,9 @@ priv fn app_capture_tabs_action_target(st: LauncherState) -> TabsActionTarget {
     if !(st.mode is ViewMode.Tabs) { return TabsActionTarget.Inactive }
     match tabs_selected_tab(st.live.tabs) {
         .Some(tab) => {
-            let dup_count: u64 = if tab.stable_id { 1 } else { tabs_count_matching(st.live.tabs, tab) }
-            TabsActionTarget.Tab { prev_sel: st.live.tabs.selected, tab, dup_count }
+            let dup_count = tabs_count_matching(st.live.tabs, tab)
+            let prev_ids = if tab.stable_id { tabs_window_ids(st.live.tabs, tab) } else { [] }
+            TabsActionTarget.Tab { prev_sel: st.live.tabs.selected, tab, dup_count, prev_ids }
         }
         .None => TabsActionTarget.Empty
     }
@@ -565,8 +586,8 @@ priv fn app_finish_tabs_ready(mut st: LauncherState, host: HostHandle, target: T
             st.selected = st.live.tabs.selected
             st.scroll_y = 0.0
         }
-        TabsActionTarget.Tab { prev_sel, tab, dup_count } => {
-            let hit = tabs_find_same_row(st.live.tabs, tab, dup_count)
+        TabsActionTarget.Tab { prev_sel, tab, dup_count, prev_ids } => {
+            let hit = tabs_find_same_row(st.live.tabs, tab, dup_count, prev_ids)
             let cnt = st.live.tabs.filtered.len()
             let lv = tabs_list_viewport(cnt)
             match hit {

@@ -21,6 +21,14 @@ static _Atomic bool hk_last_console;
 static _Atomic unsigned clip_console_calls;
 static _Atomic bool clip_last_console;
 static _Atomic bool hk_consuming;
+static _Atomic unsigned hk_tap_true_calls;
+static _Atomic unsigned hk_tap_false_calls;
+static _Atomic bool tap_enabled = true;
+static _Atomic bool strip_hid_keys = false;
+static _Atomic bool strip_session_keys = false;
+static _Atomic bool tap_list_empty = false;
+static CGEventTapLocation last_tap_loc;
+static CGEventMask last_registered_mask;
 static unsigned wakes;
 static unsigned hotkey_toggles;
 static unsigned installs;
@@ -88,7 +96,7 @@ static void no_messages(CFMachPortRef port, void *msg, CFIndex size, void *info)
     abort();
 }
 
-static CFMachPortRef fake_tap(CGEventTapOptions options, CGEventMask mask, CGEventTapCallBack callback) {
+static CFMachPortRef fake_tap(CGEventTapLocation loc, CGEventTapOptions options, CGEventMask mask, CGEventTapCallBack callback) {
     assert(atomic_load(&granted));
     if (options == kCGEventTapOptionListenOnly) {
         assert(!pthread_main_np());
@@ -97,6 +105,11 @@ static CFMachPortRef fake_tap(CGEventTapOptions options, CGEventMask mask, CGEve
     }
     assert(!pthread_main_np());
     assert(CFRunLoopGetCurrent() != CFRunLoopGetMain());
+    bool strip = (loc == kCGHIDEventTap) ? atomic_load(&strip_hid_keys) : atomic_load(&strip_session_keys);
+    CGEventMask effective = strip ? (mask & ~(CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp))) : mask;
+    if (effective == 0) return NULL;
+    last_tap_loc = loc;
+    last_registered_mask = effective;
     mask_seen = mask;
     installs++;
     if (disable_reason) CFRunLoopPerformBlock(CFRunLoopGetCurrent(), kCFRunLoopDefaultMode, ^{
@@ -106,13 +119,32 @@ static CFMachPortRef fake_tap(CGEventTapOptions options, CGEventMask mask, CGEve
     return CFMachPortCreate(NULL, no_messages, NULL, NULL);
 }
 
+static CGError fake_tap_list(uint32_t max_taps, CGEventTapInformation *list, uint32_t *count) {
+    if (atomic_load(&tap_list_empty)) {
+        if (count) *count = 0;
+        return kCGErrorSuccess;
+    }
+    if (count) *count = 1;
+    if (list && max_taps >= 1) {
+        memset(&list[0], 0, sizeof(list[0]));
+        list[0].tapPoint = last_tap_loc;
+        list[0].options = kCGEventTapOptionDefault;
+        list[0].eventsOfInterest = last_registered_mask;
+        list[0].tappingProcess = getpid();
+        list[0].enabled = atomic_load(&tap_enabled);
+    }
+    return kCGErrorSuccess;
+}
+
 #define AXIsProcessTrusted() probe()
 #define AXIsProcessTrustedWithOptions(opts) ((void)(opts), probe())
 #define CGRequestPostEventAccess() (++requests, true)
 #define CGPreflightPostEventAccess() (++preflights, true)
 #define addGlobalMonitorForEventsMatchingMask testClicks
-#define CGEventTapCreate(loc, pos, opt, mask, cb, ctx) fake_tap(opt, mask, cb)
+#define CGEventTapCreate(loc, pos, opt, mask, cb, ctx) fake_tap(loc, opt, mask, cb)
 #define CGEventTapEnable(port, enabled) assert(!(enabled))
+#define CGEventTapIsEnabled(port) ((void)(port), atomic_load(&tap_enabled))
+#define CGGetEventTapList(max, list, count) fake_tap_list((max), (list), (count))
 #define CGEventPost(loc, event) abort()
 #define IsSecureEventInputEnabled() false
 #define CGEventSourceKeyState(src, key) false
@@ -158,7 +190,10 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
     wakes++;
     return 1;
 }
-void switchblade_hyperkey_on_tap(bool live) { (void)live; }
+void switchblade_hyperkey_on_tap(bool live) {
+    if (live) atomic_fetch_add(&hk_tap_true_calls, 1);
+    else atomic_fetch_add(&hk_tap_false_calls, 1);
+}
 void switchblade_hyperkey_on_console(bool active) {
     atomic_store(&hk_last_console, active);
     atomic_fetch_add(&hk_console_calls, 1);
@@ -531,6 +566,65 @@ int main(void) {
         assert(mask_seen & CGEventMaskBit(kCGEventFlagsChanged));
         assert(mask_seen & CGEventMaskBit(kCGEventLeftMouseDown));
         assert(!(mask_seen & CGEventMaskBit(kCGEventMouseMoved)));
+
+        // Early-login WindowServer race: CGEventTapCreate strips KeyDown/KeyUp instead of returning
+        // NULL when Hyperkey also asks for flagsChanged/clicks. Reject key-blind taps without pulsing
+        // a live Hyperkey heartbeat so Caps Lock is never remapped to F18 behind a deaf tap.
+        disable_reason = 0;
+        atomic_store(&g_sk_retry, 0);
+        atomic_store(&hk_tap_true_calls, 0);
+        atomic_store(&hk_tap_false_calls, 0);
+        atomic_store(&strip_hid_keys, true);
+        atomic_store(&strip_session_keys, true);
+        unsigned installs_before_strip = installs;
+        atomic_store(&g_sk_running, true);
+        pthread_t strip_thread;
+        assert(pthread_create(&strip_thread, NULL, sk_thread_main, NULL) == 0);
+        for (int i = 0; i < 50 && atomic_load(&g_sk_running); i++) usleep(10000);
+        assert(!atomic_load(&g_sk_running) && !atomic_load(&g_sk_live));
+        assert(pthread_join(strip_thread, NULL) == 0);
+        assert(installs == installs_before_strip + 2 && atomic_load(&hk_tap_true_calls) == 0);
+
+        // An empty CGGetEventTapList result does not falsely reject a created tap.
+        atomic_store(&tap_list_empty, true);
+        assert(sk_tap_keeps_keys(kCGHIDEventTap));
+        atomic_store(&tap_list_empty, false);
+
+        // If only the HID tap loses key bits, fall back to the session tap that kept them.
+        atomic_store(&strip_session_keys, false);
+        atomic_store(&g_sk_running, true);
+        assert(pthread_create(&strip_thread, NULL, sk_thread_main, NULL) == 0);
+        for (int i = 0; i < 50 && atomic_load(&hk_tap_true_calls) == 0; i++) usleep(10000);
+        assert(atomic_load(&g_sk_live) && last_tap_loc == kCGSessionEventTap && atomic_load(&hk_tap_true_calls) > 0);
+
+        // Silently disabled tap (no kCGEventTapDisabled* callback): stop pulsing heartbeats, notify
+        // Hyperkey to restore Caps Lock, and honor tap_guard.h's 5s cooldown (then UINT64_MAX on repeat).
+        atomic_store(&strip_hid_keys, false);
+        atomic_store(&hk_tap_false_calls, 0);
+        atomic_store(&tap_enabled, false);
+        for (int i = 0; i < 80 && atomic_load(&g_sk_running); i++) usleep(10000);
+        assert(!atomic_load(&g_sk_running) && !atomic_load(&g_sk_live));
+        assert(pthread_join(strip_thread, NULL) == 0);
+        assert(atomic_load(&hk_tap_false_calls) == 1);
+        uint64_t first_retry = atomic_load(&g_sk_retry);
+        assert(first_retry > 0 && first_retry != UINT64_MAX);
+
+        // A tap already disabled on entry never sends a live heartbeat; a repeat within 60s latches UINT64_MAX.
+        atomic_store(&g_sk_retry, sk_now_ns() - 1);
+        atomic_store(&hk_tap_true_calls, 0);
+        atomic_store(&hk_tap_false_calls, 0);
+        run_tap(0);
+        assert(atomic_load(&hk_tap_true_calls) == 0 && atomic_load(&hk_tap_false_calls) == 1);
+        assert(atomic_load(&g_sk_retry) == UINT64_MAX);
+
+        // If a queued kCGEventTapDisabledByUserInput accompanies !CGEventTapIsEnabled, drain it so
+        // explicit user disable still latches UINT64_MAX on the very first occurrence.
+        atomic_store(&g_sk_retry, 0);
+        run_tap(kCGEventTapDisabledByUserInput);
+        assert(atomic_load(&g_sk_retry) == UINT64_MAX);
+        atomic_store(&tap_enabled, true);
+        disable_reason = 0;
+
         // Grant via the immediate-delivery observer waits past the pre-commit window so it
         // cannot poison HIServices' no-TTL cache, bypasses cooldown, clears the prompt guard,
         // and ends the bounded App Nap wait activity.

@@ -50,6 +50,7 @@ pub enum WinCommand {
     Restore,
     NextDisplay,
     PreviousDisplay,
+    DisplayAbove,
     DisplayBelow,
     MakeLarger,
     MakeSmaller,
@@ -94,6 +95,7 @@ pub fn WinCommand.title(cmd: WinCommand) -> str {
         WinCommand.Restore => "Restore"
         WinCommand.NextDisplay => "Next Display"
         WinCommand.PreviousDisplay => "Previous Display"
+        WinCommand.DisplayAbove => "Display Above"
         WinCommand.DisplayBelow => "Display Below"
         WinCommand.MakeLarger => "Make Larger"
         WinCommand.MakeSmaller => "Make Smaller"
@@ -346,17 +348,18 @@ priv fn win_effective_gap(vis: ui.Rect, gap: f32) -> f32 {
 }
 
 /// One axis of an exact N-cell grid: (start, width) for cells c0..c1 over [origin, origin+total]
-/// with outer margin gap and internal gutter gap, so adjacent spans never overlap or leave seams.
+/// with outer margin and gutter gap, collapsed to 0 when the grid cannot keep WIN_MIN_SPAN usable.
 @budget(max_heap_allocs: 0)
 priv fn win_grid_span(origin: f32, total: f32, cells: u64, c0: u64, c1: u64, gap: f32) -> (f32, f32) {
-    let work_o = origin + gap
-    let work_span = total - 2.0 * gap
-    let avail = work_span - (cells - 1).to_f32() * gap
     let fcells = cells.to_f32()
+    let raw_g = ui.nonneg_f32(gap)
+    let g = if total - (fcells + 1.0) * raw_g < std.num.max(WIN_MIN_SPAN, fcells) { 0.0 } else { raw_g }
+    let work_o = origin + g
+    let avail = total - (fcells + 1.0) * g
     let e0 = ((avail * c0.to_f32()) / fcells).round()
     let e1 = ((avail * c1.to_f32()) / fcells).round()
-    let start = work_o.round() + e0 + c0.to_f32() * gap
-    let end = work_o.round() + e1 + (c1 - 1).to_f32() * gap
+    let start = work_o.round() + e0 + c0.to_f32() * g
+    let end = work_o.round() + e1 + (c1 - 1).to_f32() * g
     (start, ui.nonneg_f32(end - start))
 }
 
@@ -670,8 +673,8 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
     }
     let (target_idx, half_cmd): (u64, WinCommand) = if cmd is WinCommand.NextDisplay | WinCommand.PreviousDisplay {
         (win_display_step(cur_idx, n_displays, cmd is WinCommand.NextDisplay, opts.tiling.wrap_displays) ?? return WinPlan.NoFurtherDisplay, cmd)
-    } else if cmd is WinCommand.DisplayBelow {
-        (win_display_vertical_neighbor(geom.displays, cur_idx, false) ?? return WinPlan.NoOp, cmd)
+    } else if cmd is WinCommand.DisplayAbove | WinCommand.DisplayBelow {
+        (win_display_vertical_neighbor(geom.displays, cur_idx, cmd is WinCommand.DisplayAbove) ?? return WinPlan.NoOp, cmd)
     } else if across && cmd is WinCommand.Maximize {
         let raw_max = src_vis.inset(src_gap)
         let cur_max = if target_resizable { raw_max } else { win_clamp_fixed(raw_max, cur_frame.w, cur_frame.h, src_vis) }
@@ -731,11 +734,7 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
         }
         WinCommand.MaximizeWidth => ui.Rect { x: vis.x + gap_eff, y: cur_frame.y, w: ui.nonneg_f32(vis.w - 2.0 * gap_eff), h: cur_frame.h }
         WinCommand.MaximizeHeight => ui.Rect { x: cur_frame.x, y: vis.y + gap_eff, w: cur_frame.w, h: ui.nonneg_f32(vis.h - 2.0 * gap_eff) }
-        WinCommand.Center => ui.Rect {
-            x: (vis.x + (vis.w - cur_frame.w) * 0.5).round(),
-            y: (vis.y + (vis.h - cur_frame.h) * 0.5).round(),
-            w: cur_frame.w, h: cur_frame.h,
-        }
+        WinCommand.Center => win_center_rect(geom.displays, cur_idx, cur_frame)
         WinCommand.ReasonableSize => {
             let w = std.num.min(vis.w * WIN_REASONABLE_W_FRAC, win_pt_as_units(WIN_REASONABLE_MAX_W, cur_scale))
             let h = std.num.min(vis.h * WIN_REASONABLE_H_FRAC, win_pt_as_units(WIN_REASONABLE_MAX_H, cur_scale))
@@ -753,8 +752,9 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
         WinCommand.MoveLeft => win_nudge(cur_frame, win_span_bounds(geom.displays, cur_idx, cur_frame), -win_pt_as_units(WIN_MOVE_STEP_PT, cur_scale), 0.0)
         WinCommand.MoveRight => win_nudge(cur_frame, win_span_bounds(geom.displays, cur_idx, cur_frame), win_pt_as_units(WIN_MOVE_STEP_PT, cur_scale), 0.0)
         WinCommand.MoveToLeftEdge | WinCommand.MoveToRightEdge
-            | WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge => win_move_to_edge(cur_frame, vis, cmd, gap_eff)
-        WinCommand.NextDisplay | WinCommand.PreviousDisplay | WinCommand.DisplayBelow => if opts.tiling.scale_to_display {
+            | WinCommand.MoveToTopEdge | WinCommand.MoveToBottomEdge =>
+            win_move_to_edge(cur_frame, win_edge_bounds(geom.displays, cur_idx, cur_frame, cmd), cmd, gap_eff)
+        WinCommand.NextDisplay | WinCommand.PreviousDisplay | WinCommand.DisplayAbove | WinCommand.DisplayBelow => if opts.tiling.scale_to_display {
             win_move_to_display(cur_frame, src_vis, vis, src_gap, win_pt_as_units(gap, cur_scale))
         } else {
             win_move_same_size(cur_frame, src_vis.inset(src_gap), vis.inset(gap_eff), cur_scale / src_scale)
@@ -777,6 +777,6 @@ priv fn win_plan_command_opts(mut layout: WindowLayoutState, cmd: WinCommand, ge
     if !in_settle || !same_repeat { layout.last_before = cur_frame }
     layout.last_expected = clamped
     layout.last_applied_ns = now_ns
-    if target_fullscreen && cmd is WinCommand.NextDisplay | WinCommand.PreviousDisplay | WinCommand.DisplayBelow { return WinPlan.MoveFullscreen { rect: clamped } }
+    if target_fullscreen && cmd is WinCommand.NextDisplay | WinCommand.PreviousDisplay | WinCommand.DisplayAbove | WinCommand.DisplayBelow { return WinPlan.MoveFullscreen { rect: clamped } }
     WinPlan.SetFrame { rect: clamped, label: cmd.title() }
 }

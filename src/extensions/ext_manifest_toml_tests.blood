@@ -319,3 +319,52 @@ test "manifest TOML accepts floats, signed/radix ints, dates/times, and b/f esca
         assert !live.ok && ext_test_has_diag(live, "ext.manifest.syntax")
     }
 }
+
+test "manifest TOML rejects unsupported escapes in multiline basic strings (#2163)" {
+    let head = "schema = 1\nslug = \"esc-pack\"\ntitle = \"Esc\"\n[[commands]]\nname = \"go\"\n"
+    let foot = "url = \"https://example.com/\"\n"
+
+    for bad in [
+        "\"\"\"Alpha\\qBeta\"\"\"",
+        "\"\"\"Alpha\\zBeta\"\"\"",
+        "\"\"\"Alpha\\ Beta\"\"\"",
+        "\"\"\"Alpha\\éBeta\"\"\"",
+        "\"Alpha\\qBeta\"",
+    ] {
+        let res = parse_ext_manifest("${head}title = $bad\n$foot", true)
+        assert !res.ok && ext_test_has_diag(res, "ext.manifest.syntax")
+        let formatted = ext_validate_format(res, "switchblade.toml", true)
+        assert formatted.contains("\"ok\":false") && formatted.contains("ext.manifest.syntax")
+    }
+
+    // Escaped backslashes, literal multiline strings, line continuations, and valid escapes still pass.
+    let esc_bs = parse_ext_manifest("${head}title = \"\"\"Alpha\\\\qBeta\"\"\"\n$foot", true)
+    assert esc_bs.ok && esc_bs.manifest.commands[0].title == "Alpha\\qBeta"
+
+    let lit = parse_ext_manifest("${head}title = '''Alpha\\qBeta'''\n$foot", true)
+    assert lit.ok && lit.manifest.commands[0].title == "Alpha\\qBeta"
+
+    let cont = parse_ext_manifest("${head}title = \"\"\"Alpha\\   \n   Beta\"\"\"\n$foot", true)
+    assert cont.ok && cont.manifest.commands[0].title == "AlphaBeta"
+
+    let uni = parse_ext_manifest("${head}title = \"\"\"\\u0041\\tB\"\"\"\n$foot", true)
+    assert uni.ok && uni.manifest.commands[0].title == "A\tB"
+
+    // Installing a manifest with an invalid multiline escape fails without creating a pack directory.
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Extensions.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-ext-toml-esc-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("", "$tmp/store")
+            let ext_root = host_extensions_dir(home)
+            std.sys.Fs.make_dir_all(ext_root)?
+            let src_dir = "$tmp/src"
+            std.sys.Fs.make_dir_all(src_dir)?
+            let bad_src = "${head}title = \"\"\"Alpha\\qBeta\"\"\"\n$foot"
+            std.sys.Fs.write("$src_dir/switchblade.toml", std.bytes.of_str(bad_src))?
+            assert ext_cli_install(["ext", "install", "$src_dir/switchblade.toml", "--yes"], ExtCliTarget { home: home.clone(), sock: "" }) == 1
+            assert std.sys.Fs.list(ext_root)?.len() == 0
+        }
+    }
+}

@@ -5,11 +5,37 @@
 namespace switchblade
 
 priv const LC_PAD: f32 = 12.0
+priv const LC_CARD_H: f32 = 216.0
+priv const LC_FOOT_H: f32 = 16.0
+priv const LC_RULE_GAP: f32 = 8.0
+priv const LC_VIDEO_THUMB_W: f32 = 176.0
+priv const LC_VIDEO_THUMB_H: f32 = 99.0
+/// Video card height when `body` is empty or whitespace-only: thumbnail row plus footer, no blank body slot.
+priv const LC_VIDEO_COMPACT_H: f32 = LC_PAD + LC_VIDEO_THUMB_H + LC_PAD + LC_RULE_GAP + LC_FOOT_H + LC_PAD
 priv const LC_INNER_X: f32 = SPLIT_DETAIL_X + LC_PAD
 priv const LC_INNER_R: f32 = PANEL_W - SPINE_X - LC_PAD
 priv const LC_INNER_W: f32 = LC_INNER_R - LC_INNER_X
 priv const LC_TOP_Y: f32 = CLIP_LIST_TOP + LC_PAD
-priv const LC_FOOT_Y: f32 = CLIP_LIST_TOP + 216.0 - LC_PAD - 16.0
+priv const LC_FOOT_Y: f32 = CLIP_LIST_TOP + LC_CARD_H - LC_PAD - LC_FOOT_H
+
+/// True when `s` holds at least one non-whitespace ASCII byte or non-ASCII byte.
+@budget(max_heap_allocs: 0)
+priv fn lc_has_text(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        if !std.text.is_ascii_space(s.byte(i)) { return true }
+    }
+    false
+}
+
+/// Height of the right-pane link preview card for `m`.
+@budget(max_heap_allocs: 0)
+priv fn lc_card_height(m: LinkPreview) -> f32 {
+    if (m.card is LinkCardKind.Video) && !lc_has_text(m.body) {
+        LC_VIDEO_COMPACT_H
+    } else {
+        LC_CARD_H
+    }
+}
 
 /// A box `w` wide ending at the card's right text edge, `h` tall at `y`.
 priv fn lc_right_align(w: f32, y: f32, h: f32) -> ui.Rect {
@@ -32,43 +58,66 @@ priv fn lc_emit_media(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, path
     view_box(mut vs, r, clip, radius, RULE_W, ui.Color.clear(), view_glass_themed(vs.th, GlassTone.ControlRim))
 }
 
-/// The muted meta row's whisper hairline, 8 pt above the footer line across the card's text column.
-priv fn lc_emit_meta_rule(mut vs: LauncherViewState, clip: ui.Rect) {
-    view_rule(mut vs, ui.Rect { x: LC_INNER_X, y: LC_FOOT_Y - 8.0, w: LC_INNER_W, h: RULE_W }, clip, view_glass_themed(vs.th, GlassTone.Hairline))
+/// The muted meta row's whisper hairline, 8 pt above `foot_y` across the card's text column.
+priv fn lc_emit_meta_rule(mut vs: LauncherViewState, foot_y: f32, clip: ui.Rect) {
+    view_rule(mut vs, ui.Rect { x: LC_INNER_X, y: foot_y - LC_RULE_GAP, w: LC_INNER_W, h: RULE_W }, clip, view_glass_themed(vs.th, GlassTone.Hairline))
 }
 
-@budget(max_heap_allocs: 0)
-priv fn lc_fit_cut(s: str, budget: f32, size: f32, weight: u64) -> u64 needs { TextMeasure } {
-    let lo: u64 = 0
-    let hi: u64 = s.len()
-    while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2
-        let cut = utf8_floor(s, mid)
-        if cut == lo { break () }
-        if view_text_w(s[0..cut], size, weight) <= budget { lo = cut }
-        else { hi = cut - 1 }
+priv fn lc_strip_trailing_ellipsis(s: str) -> str {
+    let ell = "…"
+    let cur = std.text.trim_end(s)
+    while std.text.ends_with(cur, ell) {
+        cur = std.text.trim_end(cur[0..(cur.len() - ell.len())])
     }
-    lo
+    cur
+}
+
+/// Trim `s` on a grapheme boundary so it ends with a single `"…"` within `max_w`.
+priv fn lc_ellipsize_fit(s: str, max_w: f32, size: f32, weight: u64) -> str needs { TextMeasure } {
+    let ell = "…"
+    let trimmed = std.text.trim_end(s)
+    if std.text.ends_with(trimmed, ell) && !std.text.ends_with(trimmed, "……") && view_text_w(trimmed, size, weight) <= max_w {
+        return trimmed
+    }
+    let ell_w = view_text_w(ell, size, weight)
+    if max_w < ell_w { return "" }
+    let base = lc_strip_trailing_ellipsis(trimmed)
+    let budget = max_w - ell_w
+    let lo = clip_floor_grapheme(base, view_fit_prefix_end(base, base.len(), budget, size, weight))
+    let head = lc_strip_trailing_ellipsis(base[0..lo])
+    let out = "$head$ell"
+    while head.len() > 0 && view_text_w(out, size, weight) > max_w {
+        let prev = ti_prev_char(head, head.len())
+        head = lc_strip_trailing_ellipsis(head[0..prev])
+        out = "$head$ell"
+    }
+    out
 }
 
 priv fn lc_truncate_fit(s: str, max_w: f32, size: f32, weight: u64) -> str needs { TextMeasure } {
     if s.len() == 0 || view_text_w(s, size, weight) <= max_w { return s.clone() }
-    let ell = "…"
-    let budget = std.num.max(max_w - view_text_w(ell, size, weight), 0.0)
-    let lo = lc_fit_cut(s, budget, size, weight)
-    "${s[0..lo]}$ell"
+    lc_ellipsize_fit(s, max_w, size, weight)
 }
 
 priv fn lc_wrap_lines(text: str, max_lines: u64, max_w: f32, size: f32, weight: u64) -> Vec<str> needs { TextMeasure } {
     let out: Vec<str> = []
     if text.len() == 0 || max_lines == 0 { return out }
+    let trimmed = std.text.trim_end(text)
+    if trimmed.len() == 0 { return out }
     let avg_ch: f32 = size * 0.52
     let cols_f: f32 = max_w / std.num.max(avg_ch, 4.0)
     let cols: u64 = std.num.max(cols_f, 16.0).to_u64()
-    let raw = clip_preview_lines_w(text, max_lines, cols, max_w, size, weight)
-    for i: u64 in 0..raw.len() {
-        if i + 1 == raw.len() {
-            out.push(lc_truncate_fit(raw[i], max_w, size, weight))
+    let probe = if max_lines < 1_000_000 { max_lines + 1 } else { max_lines }
+    let raw = clip_preview_lines_w(trimmed, probe, cols, max_w, size, weight)
+    let dropped = raw.len() > max_lines
+    let keep = std.num.min(raw.len(), max_lines)
+    for i: u64 in 0..keep {
+        if i + 1 == keep {
+            if dropped {
+                out.push(lc_ellipsize_fit(raw[i], max_w, size, weight))
+            } else {
+                out.push(lc_truncate_fit(raw[i], max_w, size, weight))
+            }
         } else {
             out.push(raw[i].clone())
         }
@@ -147,7 +196,7 @@ priv fn lc_emit_tweet(mut vs: LauncherViewState, m: LinkPreview, clip: ui.Rect) 
     if has_media {
         lc_emit_media(mut vs, ui.Rect { x: LC_INNER_X, y: LC_TOP_Y + 80.0, w: LC_INNER_W, h: 78.0 }, clip, m.thumb_path, 8.0)
     }
-    lc_emit_meta_rule(mut vs, clip)
+    lc_emit_meta_rule(mut vs, LC_FOOT_Y, clip)
 
     let stat = ui.Rect { x: LC_INNER_X, y: LC_FOOT_Y + 2.0, w: 12.0, h: 12.0 }
     if m.stat_a.len() > 0 {
@@ -222,7 +271,7 @@ priv fn lc_emit_github(mut vs: LauncherViewState, m: LinkPreview, allow_favicon:
         }
     }
 
-    lc_emit_meta_rule(mut vs, clip)
+    lc_emit_meta_rule(mut vs, LC_FOOT_Y, clip)
     let fx: f32 = LC_INNER_X
     if m.card is LinkCardKind.GitHubPr || m.card is LinkCardKind.GitHubCommit {
         if m.stat_a.len() > 0 {
@@ -273,8 +322,8 @@ priv fn lc_emit_github(mut vs: LauncherViewState, m: LinkPreview, allow_favicon:
     }
 }
 
-priv fn lc_emit_video(mut vs: LauncherViewState, m: LinkPreview, allow_favicon: bool, clip: ui.Rect) needs { TextMeasure } {
-    let tr = ui.Rect { x: LC_INNER_X, y: LC_TOP_Y, w: 176.0, h: 99.0 }
+priv fn lc_emit_video(mut vs: LauncherViewState, m: LinkPreview, allow_favicon: bool, foot_y: f32, clip: ui.Rect) needs { TextMeasure } {
+    let tr = ui.Rect { x: LC_INNER_X, y: LC_TOP_Y, w: LC_VIDEO_THUMB_W, h: LC_VIDEO_THUMB_H }
     if m.thumb_path.len() > 0 {
         lc_emit_media(mut vs, tr, clip, m.thumb_path, 6.0)
     } else {
@@ -305,21 +354,23 @@ priv fn lc_emit_video(mut vs: LauncherViewState, m: LinkPreview, allow_favicon: 
     }
     view_ink_text(mut vs, side.offset(0.0, 82.0).with_h(15.0), clip, if m.site_name.len() > 0 { m.site_name } else { "YouTube" }, TYPE_MICRO, 0, 0, Ink.Faint, State.Rest)
 
-    let blines = lc_wrap_lines(m.body, 2, LC_INNER_W, TYPE_UI, 0)
-    let line = ui.Rect { x: LC_INNER_X, y: tr.bottom() + 12.0, w: LC_INNER_W, h: 18.0 }
-    for ln in blines {
-        if ln.len() > 0 {
-            view_ink_text(mut vs, line, clip, ln, TYPE_UI, 0, 0, Ink.Text, State.Rest)
+    if lc_has_text(m.body) {
+        let blines = lc_wrap_lines(m.body, 2, LC_INNER_W, TYPE_UI, 0)
+        let line = ui.Rect { x: LC_INNER_X, y: tr.bottom() + 12.0, w: LC_INNER_W, h: 18.0 }
+        for ln in blines {
+            if ln.len() > 0 {
+                view_ink_text(mut vs, line, clip, ln, TYPE_UI, 0, 0, Ink.Text, State.Rest)
+            }
+            line = line.offset(0.0, line.h)
         }
-        line = line.offset(0.0, line.h)
     }
 
-    lc_emit_meta_rule(mut vs, clip)
-    lc_emit_site_icon(mut vs, ui.Rect { x: LC_INNER_X, y: LC_FOOT_Y + 1.0, w: 14.0, h: 14.0 }, clip, "youtube.com", "play.fill", allow_favicon)
-    view_ink_text(mut vs, ui.Rect { x: LC_INNER_X + 18.0, y: LC_FOOT_Y, w: 150.0, h: 16.0 }, clip, m.domain, TYPE_MICRO, 0, 0, Ink.Faint, State.Rest)
+    lc_emit_meta_rule(mut vs, foot_y, clip)
+    lc_emit_site_icon(mut vs, ui.Rect { x: LC_INNER_X, y: foot_y + 1.0, w: 14.0, h: 14.0 }, clip, "youtube.com", "play.fill", allow_favicon)
+    view_ink_text(mut vs, ui.Rect { x: LC_INNER_X + 18.0, y: foot_y, w: 150.0, h: LC_FOOT_H }, clip, m.domain, TYPE_MICRO, 0, 0, Ink.Faint, State.Rest)
     let right_lbl = lc_status_footer(m, if m.stat_a.len() > 0 { m.stat_a } else { m.date_label })
     if right_lbl.len() > 0 {
-        view_ink_text(mut vs, lc_right_align(180.0, LC_FOOT_Y, 16.0), clip, right_lbl, TYPE_MICRO, 0, 2, Ink.Faint, State.Rest)
+        view_ink_text(mut vs, lc_right_align(180.0, foot_y, LC_FOOT_H), clip, right_lbl, TYPE_MICRO, 0, 2, Ink.Faint, State.Rest)
     }
 }
 
@@ -386,7 +437,7 @@ priv fn lc_emit_article(mut vs: LauncherViewState, m: LinkPreview, allow_favicon
             }
             line = line.offset(0.0, line.h)
         }
-        lc_emit_meta_rule(mut vs, clip)
+        lc_emit_meta_rule(mut vs, LC_FOOT_Y, clip)
         let lf_r = ui.Rect { x: LC_INNER_X, y: LC_FOOT_Y, w: 200.0, h: 16.0 }
         if m.stat_a.len() > 0 && m.stat_b.len() > 0 {
             view_ink_text(mut vs, lf_r, clip, "${m.stat_a} · ${m.stat_b}", TYPE_MICRO, 0, 0, Ink.Quiet, State.Rest)
@@ -402,16 +453,17 @@ priv fn lc_emit_article(mut vs: LauncherViewState, m: LinkPreview, allow_favicon
     }
 }
 
-/// Render the right-pane Liquid Glass rich link card inside the existing 392x216 preview shell.
+/// Render the right-pane Liquid Glass rich link card inside `card_r`.
 priv fn vm_emit_link_card(mut vs: LauncherViewState, clip: ClipEntry, allow_favicon: bool, card_r: ui.Rect) needs { TextMeasure } {
     let m = clip_link_meta_or(clip, CLIP_NO_LINK_META)
     let inner_clip = card_r.inset(4.0)
+    let foot_y = card_r.bottom() - LC_PAD - LC_FOOT_H
     match m.card {
         LinkCardKind.Tweet => lc_emit_tweet(mut vs, m, inner_clip),
         LinkCardKind.GitHubPr | LinkCardKind.GitHubIssue | LinkCardKind.GitHubRepo | LinkCardKind.GitHubCommit => {
             lc_emit_github(mut vs, m, allow_favicon, inner_clip)
         }
-        LinkCardKind.Video => lc_emit_video(mut vs, m, allow_favicon, inner_clip),
+        LinkCardKind.Video => lc_emit_video(mut vs, m, allow_favicon, foot_y, inner_clip),
         LinkCardKind.Article => lc_emit_article(mut vs, m, allow_favicon, inner_clip),
     }
 }

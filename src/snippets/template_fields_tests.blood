@@ -246,7 +246,7 @@ test "a typed keyword with arguments opens a small prompt that returns to its ap
 test "a pick list starts on its default or first option and keeps a value for optional fields" {
     let tpl = "{argument name=\"Env\" options=\"dev, staging ,, prod, dev\"} {argument name=\"Region\" options=\"eu, us\" default=\"ap\"} {argument name=\"Tag\" options=\"a, b\" optional} {argument name=\"Env\"}"
     let form = TemplateFormState {}
-    TemplateFormState.open_snippet(mut form, snippet_record(SnippetId { raw: 1 }, SnippetInput { keyword: ";d", name: "Deploy", symbol: "", content: tpl.clone() }), tpl, SnippetDelivery.Paste)
+    TemplateFormState.open_snippet(mut form, snippet_record(SnippetId { raw: 1 }, SnippetInput { keyword: ";d", name: "Deploy", symbol: "", content: tpl.clone() }), tpl, SnippetDelivery.Paste, "")
     assert TemplateFormState.values(form) == ["dev", "ap", ""]
     assert form.fields[0].input == TemplateFieldInput.Choice { options: ["dev", "staging", "prod"] }
     assert form.fields[1].input == TemplateFieldInput.Choice { options: ["ap", "eu", "us"] }
@@ -553,5 +553,211 @@ test "fallback quicklink with a custom Action Label preserves the typed query in
         assert app_try_open_root_quicklink_template(mut st_n, nidx, false, 20)
         assert st_n.overlay.tpl_form.fields.len() == 2
         assert st_n.overlay.tpl_form.target is TemplateTarget.Quicklink { query: "", .. }
+    }
+}
+
+test "snippet hotkey with template form records launch without learning visible Root query (#2079)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let prior_key = "app:/System/Applications/Notes.app"
+        let snip_key = "snip:;greet"
+        let body = "Hello {argument name=\"Who\"}"
+
+        let st = tf_launcher(ViewMode.Root)
+        let vs = LauncherViewState.new()
+        let _ = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";greet", name: "Greet", symbol: "", content: body.clone() })
+        let now_s = now_epoch_s()
+        UsageStore.record_launch(mut st.catalog.usage, prior_key, "no", now_s)
+        let before_aff = UsageStore.query_affinity_eff(st.catalog.usage, prior_key, "no", now_s)
+        assert before_aff > 0.0
+
+        app_set_query_plain(mut st, "no")
+        OverrideStore.set_hotkey(mut st.overrides, snip_key, 1, MOD_ALT | MOD_SHIFT, "⌥⇧G")
+        let slot = st.overrides.hotkeys.len() - 1
+        app_run_custom_hotkey(mut st, mut vs, host, slot, 100)
+        assert template_form_open(st)
+        tf_type(mut st, mut vs, host, "Pat")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 200)
+        assert !template_form_open(st)
+        assert UsageStore.has_item(st.catalog.usage, snip_key)
+        assert !UsageStore.has_query_affinity(st.catalog.usage, snip_key, "no", now_s)
+        assert UsageStore.query_affinity_eff(st.catalog.usage, prior_key, "no", now_s) == before_aff
+
+        // Opening the same templated snippet from a typed Root query still learns that query.
+        for copy_only in [false, true] {
+            let st_q = tf_launcher(ViewMode.Root)
+            let vs_q = LauncherViewState.new()
+            let sid = SnippetStore.add(mut st_q.catalog.snippets, SnippetInput { keyword: ";greet", name: "Greet", symbol: "", content: body.clone() })
+            app_set_query_plain(mut st_q, "gr")
+            if copy_only {
+                app_copy_snippet(mut st_q, host, sid, 300)
+            } else {
+                app_paste_snippet(mut st_q, host, sid, 300)
+            }
+            assert template_form_open(st_q)
+            tf_type(mut st_q, mut vs_q, host, "Pat")
+            app_handle_key(mut st_q, mut vs_q, host, KEY_RETURN, 0, 400)
+            assert UsageStore.has_query_affinity(st_q.catalog.usage, snip_key, "gr", now_s)
+        }
+    }
+}
+
+test "clicking a prefilled template field places caret and clears selection (#2080)" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let body = "Hey {argument name=\"Person\" default=\"Alex\"}"
+        let r = tpl_field_rect(0)
+
+        // Typing immediately after opening still replaces the preselected default.
+        let st_rep = tf_launcher(ViewMode.Snippets)
+        let vs_rep = LauncherViewState.new()
+        let id_rep = SnippetStore.add(mut st_rep.catalog.snippets, SnippetInput { keyword: ";hey", name: "Hey", symbol: "", content: body.clone() })
+        app_paste_snippet(mut st_rep, host, id_rep, 10)
+        assert template_form_open(st_rep)
+        tf_type(mut st_rep, mut vs_rep, host, "Jo")
+        assert view_tpl_preview_text(st_rep, st_rep.overlay.tpl_form, 0) == "Hey Jo"
+
+        // Clicking past the end collapses selection at the end and appends, matching End.
+        for use_click in [false, true] {
+            let st = tf_launcher(ViewMode.Snippets)
+            let vs = LauncherViewState.new()
+            let id = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";hey", name: "Hey", symbol: "", content: body.clone() })
+            app_paste_snippet(mut st, host, id, 10)
+            if use_click {
+                app_handle_mouse_down(mut st, mut vs, host, r.x + r.w - 20.0, r.y + r.h * 0.5, 0, 20)
+            } else {
+                app_handle_key(mut st, mut vs, host, KEY_END, 0, 20)
+            }
+            assert st.overlay.tpl_form.inputs[0].cursor == 4 && st.overlay.tpl_form.inputs[0].anchor == 4
+            tf_type(mut st, mut vs, host, "a")
+            assert view_tpl_preview_text(st, st.overlay.tpl_form, 0) == "Hey Alexa"
+        }
+
+        // Clicking at the text origin collapses selection at byte 0 and prepends.
+        let st_pre = tf_launcher(ViewMode.Snippets)
+        let vs_pre = LauncherViewState.new()
+        let id_pre = SnippetStore.add(mut st_pre.catalog.snippets, SnippetInput { keyword: ";hey", name: "Hey", symbol: "", content: body.clone() })
+        app_paste_snippet(mut st_pre, host, id_pre, 10)
+        app_handle_mouse_down(mut st_pre, mut vs_pre, host, r.x + QL_FORM_PAD_X, r.y + r.h * 0.5, 0, 20)
+        assert st_pre.overlay.tpl_form.inputs[0].cursor == 0 && st_pre.overlay.tpl_form.inputs[0].anchor == 0
+        tf_type(mut st_pre, mut vs_pre, host, "Dr. ")
+        assert view_tpl_preview_text(st_pre, st_pre.overlay.tpl_form, 0) == "Hey Dr. Alex"
+
+        // Masked secret fields also collapse selection to the clicked bullet boundary.
+        st_pre.overlay.tpl_form.fields[0].secret = true
+        st_pre.overlay.tpl_form.inputs[0] = SnipEdField { text: "päss", cursor: 5, anchor: 0 }
+        app_handle_mouse_down(mut st_pre, mut vs_pre, host, r.x + r.w - 20.0, r.y + r.h * 0.5, 0, 30)
+        assert st_pre.overlay.tpl_form.inputs[0].cursor == 5 && st_pre.overlay.tpl_form.inputs[0].anchor == 5
+        app_handle_mouse_down(mut st_pre, mut vs_pre, host, r.x + QL_FORM_PAD_X, r.y + r.h * 0.5, 0, 40)
+        assert st_pre.overlay.tpl_form.inputs[0].cursor == 0 && st_pre.overlay.tpl_form.inputs[0].anchor == 0
+    }
+}
+
+test "quicklink_takes_query ignores literal query token inside a named field default" {
+    let inside = quicklink_make(0, QuicklinkInput {
+        keyword: "defq",
+        name: "Default Query",
+        url: "https://example.com/find?term={argument name=\"Term\" default=\"{query}\"}",
+    })
+    assert !quicklink_takes_query(inside) && quicklink_has_args(inside)
+
+    let escaped = quicklink_make(1, QuicklinkInput {
+        keyword: "escq",
+        name: "Escaped Default",
+        url: "https://example.com/find?term={argument name=\"Term\" default=\"a\\\"}{query}\"}",
+    })
+    assert !quicklink_takes_query(escaped) && quicklink_has_args(escaped)
+
+    let both = quicklink_make(2, QuicklinkInput {
+        keyword: "bothq",
+        name: "Both",
+        url: "https://example.com/find?term={argument name=\"Term\" default=\"{query}\"}&q={query}",
+    })
+    assert quicklink_takes_query(both) && quicklink_has_args(both)
+
+    let malformed = quicklink_make(3, QuicklinkInput {
+        keyword: "badq",
+        name: "Malformed",
+        url: "https://example.com/find?term={argument default=\"{query}\"}",
+    })
+    assert quicklink_takes_query(malformed) && !quicklink_has_args(malformed)
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = tf_launcher(ViewMode.Quicklinks)
+        let vs = LauncherViewState.new()
+        st.catalog.quicklinks = [inside.clone(), both.clone()]
+        app_refilter_quicklinks(mut st, "defq")
+        app_quicklinks_copy_selected(mut st, host, 10)
+        assert template_form_open(st)
+        assert st.overlay.tpl_form.fields.len() == 1
+        assert st.overlay.tpl_form.fields[0].name == "Term"
+        assert view_tpl_preview_text(st, st.overlay.tpl_form, 0) == "https://example.com/find?term=%7Bquery%7D"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 20)
+        assert !template_form_open(st)
+        assert st.overlay.toast == "Copied URL"
+
+        // A real {query} outside the named field still adds the Search query prompt.
+        app_refilter_quicklinks(mut st, "bothq")
+        app_quicklinks_copy_selected(mut st, host, 30)
+        assert template_form_open(st)
+        assert st.overlay.tpl_form.fields.len() == 2
+        assert st.overlay.tpl_form.fields[1].name == "Search query"
+    }
+}
+
+test "quicklink_url_for, search, and run keep literal query token inside a field default (#2129)" {
+    let mixed = quicklink_make(0, QuicklinkInput {
+        keyword: "mixq",
+        name: "Mixed",
+        url: "https://example.test/search?tag={argument name=\"Tag\" default=\"{query}\"}&q={query}",
+    })
+    let want = "https://example.test/search?tag={argument name=\"Tag\" default=\"{query}\"}&q=red%20fox"
+    assert quicklink_url_for(mixed, "  red fox  ") == want
+
+    let escaped = quicklink_make(1, QuicklinkInput {
+        keyword: "escq",
+        name: "Escaped",
+        url: "https://example.test/search?tag={argument name=\"Tag\" default=\"x\\\"}{query}\"}&q={query}",
+    })
+    assert quicklink_url_for(escaped, "red fox") == "https://example.test/search?tag={argument name=\"Tag\" default=\"x\\\"}{query}\"}&q=red%20fox"
+
+    let only_def = quicklink_make(2, QuicklinkInput {
+        keyword: "defonly",
+        name: "Default Only",
+        url: "https://example.test/search?tag={argument name=\"Tag\" default=\"{query}\"}",
+    })
+    assert quicklink_url_for(only_def, "red fox") == only_def.url
+
+    let plain = quicklink_make(3, QuicklinkInput {
+        keyword: "plainq",
+        name: "Plain",
+        url: "https://example.test/search?tag={argument name=\"Tag\" default=\"stable\"}&q={query}",
+    })
+    assert quicklink_url_for(plain, "red fox") == "https://example.test/search?tag={argument name=\"Tag\" default=\"stable\"}&q=red%20fox"
+
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        st.catalog.quicklinks = [mixed, plain]
+        st.visible = true
+
+        let s_rep = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("search", CtlSearchArgs { query: "mixq red fox", limit: 5 }), 100)
+        assert ctl_response_is_ok(s_rep)
+        let first = match json_get(json_parse(s_rep) ?? std.json.Value.Null, "data") {
+            .Some(std.json.Value.List { items }) => if items.len() > 0 { items[0].clone() } else { std.json.Value.Null }
+            _ => std.json.Value.Null
+        }
+        assert json_str(first, "url") == want
+        assert json_str(first, "copy_text") == want
+
+        let r_rep = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "mixq red fox", reveal: true }), 200)
+        assert ctl_response_is_ok(r_rep)
+        let r_data = json_get(json_parse(r_rep) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+        assert json_str(r_data, "url") == want
+        assert template_form_open(st)
+        assert st.overlay.tpl_form.fields.len() == 1
+        assert st.overlay.tpl_form.inputs[0].text == "{query}"
     }
 }

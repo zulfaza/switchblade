@@ -3,6 +3,7 @@
 #include "text_linux_atlas.h"
 #include "icon_linux_internal.h"
 #include "icon_linux_theme.h"
+#include "icon_linux_lookup.h"
 #include "emoji_linux.h"
 #include "os_linux_desktop.h"
 #include <fontconfig/fontconfig.h>
@@ -91,14 +92,8 @@ void gui2_linux_icon_destroy(Gui2LinuxIcon *ic) {
     if (ic->emoji_face) FT_Done_Face(ic->emoji_face);
     if (ic->ft) FT_Done_FreeType(ic->ft);
     sb_bgra_atlas_free(ic->atlas, ic->atlas_w, ic->atlas_h);
+    sb_icon_lookup_free();
     free(ic);
-}
-
-static bool probe_icon_file(const char *cand, char *out, size_t out_sz) {
-    struct stat st;
-    if (stat(cand, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > ICON_MAX_FILE_BYTES) return false;
-    snprintf(out, out_sz, "%s", cand);
-    return true;
 }
 
 #define ICON_THEME_DIRS_MAX     512
@@ -113,6 +108,7 @@ typedef struct {
     int   rank;
     int   order;
     bool  scalable;
+    bool  in_fixed;
 } IconThemeDir;
 
 typedef struct {
@@ -333,6 +329,26 @@ static void icon_theme_add_dir_list(IconThemeDirs *td, int *cap, const char *lis
     }
 }
 
+// Prefer >=48px raster PNGs ahead of scalable SVGs because nanosvg skips SVG <pattern>/<filter>/<mask>
+// (which otherwise turns icons like btop.svg solid black when a crisp 48x48 PNG exists beside it).
+static const char *const k_icon_fixed_subdirs[] = {
+    "256x256/apps", "128x128/apps", "96x96/apps", "64x64/apps", "512x512/apps", "192x192/apps",
+    "512x512@2/apps", "256x256@2/apps", "1024x1024/apps", "48x48/apps",
+    "apps/128", "apps/64", "apps/48",
+    "scalable/apps", "apps/scalable",
+    "32x32/apps", "24x24/apps", "16x16/apps", "apps/32",
+    "48x48/status", "32x32/status", "scalable/status", "status/scalable",
+    "scalable/categories", "scalable/places", "scalable/devices", "scalable/mimetypes",
+    "symbolic/apps", NULL
+};
+
+static bool icon_subdir_is_fixed(const char *name) {
+    for (int i = 0; k_icon_fixed_subdirs[i]; i++) {
+        if (strcmp(k_icon_fixed_subdirs[i], name) == 0) return true;
+    }
+    return false;
+}
+
 // Lazily parse Directories/ScaledDirectories (and per-dir Size/Scale/Type) from index.theme.
 static const IconThemeDirs *icon_theme_dirs_get(int ti) {
     IconThemeDirs *td = &g_icon_search.theme_dirs[ti];
@@ -395,6 +411,7 @@ static const IconThemeDirs *icon_theme_dirs_get(int ti) {
     for (int i = 0; i < td->count; i++) {
         IconThemeDir *d = &td->items[i];
         d->rank = icon_dir_rank(d->name, d->size, d->scale, d->scalable);
+        d->in_fixed = icon_subdir_is_fixed(d->name);
     }
     if (td->count > 1) qsort(td->items, (size_t)td->count, sizeof(td->items[0]), icon_dir_cmp);
     return td;
@@ -410,9 +427,7 @@ static bool find_desktop_icon(const char *desktop_path, char *out, size_t out_sz
     bool in_entry = false;
     OsLinDesktopLocale loc;
     os_lin_desktop_locale_from_env(&loc);
-    while (fgets(line, sizeof(line), f)) {
-        size_t ll = strlen(line);
-        while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = 0;
+    while (os_lin_desktop_read_line(f, line, sizeof(line))) {
         if (line[0] == '[') { in_entry = (strcmp(line, "[Desktop Entry]") == 0); continue; }
         const char *key = NULL, *val = NULL;
         if (in_entry && gui2_linux_desktop_split_kv(line, &key, &val)) {
@@ -421,7 +436,7 @@ static bool find_desktop_icon(const char *desktop_path, char *out, size_t out_sz
     }
     fclose(f);
     if (!icon[0]) return false;
-    if (icon[0] == '/') return probe_icon_file(icon, out, out_sz);
+    if (icon[0] == '/') return sb_icon_probe_file(icon, out, out_sz);
 
     char stem[256];
     snprintf(stem, sizeof(stem), "%s", icon);
@@ -435,40 +450,41 @@ static bool find_desktop_icon(const char *desktop_path, char *out, size_t out_sz
     }
 
     icon_search_init();
-    // Prefer >=48px raster PNGs ahead of scalable SVGs because nanosvg skips SVG <pattern>/<filter>/<mask>
-    // (which otherwise turns icons like btop.svg solid black when a crisp 48x48 PNG exists beside it).
-    static const char *subdirs[] = {
-        "256x256/apps", "128x128/apps", "96x96/apps", "64x64/apps", "512x512/apps", "192x192/apps",
-        "512x512@2/apps", "256x256@2/apps", "1024x1024/apps", "48x48/apps",
-        "apps/128", "apps/64", "apps/48",
-        "scalable/apps", "apps/scalable",
-        "32x32/apps", "24x24/apps", "16x16/apps", "apps/32",
-        "48x48/status", "32x32/status", "scalable/status", "status/scalable",
-        "scalable/categories", "scalable/places", "scalable/devices", "scalable/mimetypes",
-        "symbolic/apps", NULL
-    };
-    static const char *exts[] = { ".png", ".svg", ".xpm", NULL };
+    sb_icon_lookup_begin();
+    static const char *const exts[] = { ".png", ".svg", ".xpm", NULL };
+    SbIconLookupQuery q;
+    sb_icon_query_init(&q, stem, exts);
+
     bool base_ok[ICON_DIRS_MAX] = { false };
+    size_t base_len[ICON_DIRS_MAX] = { 0 };
+    uint64_t base_fnv[ICON_DIRS_MAX] = { 0 };
     for (int bi = 0; bi < g_icon_search.base_count; bi++) {
-        struct stat bst;
-        base_ok[bi] = (stat(g_icon_search.bases[bi], &bst) == 0 && S_ISDIR(bst.st_mode));
+        base_len[bi] = strlen(g_icon_search.bases[bi]);
+        base_fnv[bi] = sb_icon_fnv_cont(SB_ICON_FNV_OFFSET, g_icon_search.bases[bi], base_len[bi]);
+        base_ok[bi] = sb_icon_dir_exists(g_icon_search.bases[bi], base_len[bi], base_fnv[bi]);
     }
-    char cand[1024];
     for (int ti = 0; ti < g_icon_search.theme_count; ti++) {
+        const char *theme = g_icon_search.themes[ti];
+        size_t tlen = strlen(theme);
         bool tdir_ok[ICON_DIRS_MAX] = { false };
+        uint64_t tdir_fnv[ICON_DIRS_MAX] = { 0 };
         bool any_tdir = false;
         for (int bi = 0; bi < g_icon_search.base_count; bi++) {
             if (!base_ok[bi]) continue;
+            if (!sb_icon_dir_may_have_child(g_icon_search.bases[bi], base_len[bi], base_fnv[bi], theme, tlen)) {
+                continue;
+            }
             char tdir[768];
-            struct stat tst;
-            int tw = snprintf(tdir, sizeof(tdir), "%s/%s", g_icon_search.bases[bi], g_icon_search.themes[ti]);
-            if (tw <= 0 || (size_t)tw >= sizeof(tdir) || stat(tdir, &tst) != 0 || !S_ISDIR(tst.st_mode)) continue;
+            int tw = snprintf(tdir, sizeof(tdir), "%s/%s", g_icon_search.bases[bi], theme);
+            if (tw <= 0 || (size_t)tw >= sizeof(tdir)) continue;
+            uint64_t tfnv = sb_icon_fnv_cont(base_fnv[bi], tdir + base_len[bi], (size_t)tw - base_len[bi]);
+            if (!sb_icon_dir_exists(tdir, (size_t)tw, tfnv)) continue;
             tdir_ok[bi] = true;
+            tdir_fnv[bi] = tfnv;
             any_tdir = true;
-            for (int si = 0; subdirs[si]; si++) {
-                for (int ei = 0; exts[ei]; ei++) {
-                    int w = snprintf(cand, sizeof(cand), "%s/%s/%s%s", tdir, subdirs[si], stem, exts[ei]);
-                    if (w > 0 && (size_t)w < sizeof(cand) && probe_icon_file(cand, out, out_sz)) return true;
+            for (int si = 0; k_icon_fixed_subdirs[si]; si++) {
+                if (sb_icon_lookup_in_subdir(tdir, (size_t)tw, tfnv, k_icon_fixed_subdirs[si], &q, out, out_sz)) {
+                    return true;
                 }
             }
         }
@@ -477,34 +493,24 @@ static bool find_desktop_icon(const char *desktop_path, char *out, size_t out_sz
         if (td->count == 0) continue;
         for (int bi = 0; bi < g_icon_search.base_count; bi++) {
             if (!tdir_ok[bi]) continue;
+            char tdir[768];
+            int tw = snprintf(tdir, sizeof(tdir), "%s/%s", g_icon_search.bases[bi], theme);
+            if (tw <= 0 || (size_t)tw >= sizeof(tdir)) continue;
             for (int di = 0; di < td->count; di++) {
-                for (int ei = 0; exts[ei]; ei++) {
-                    int w = snprintf(cand, sizeof(cand), "%s/%s/%s/%s%s",
-                                     g_icon_search.bases[bi], g_icon_search.themes[ti],
-                                     td->items[di].name, stem, exts[ei]);
-                    if (w > 0 && (size_t)w < sizeof(cand) && probe_icon_file(cand, out, out_sz)) return true;
+                if (td->items[di].in_fixed) continue;
+                if (sb_icon_lookup_in_subdir(tdir, (size_t)tw, tdir_fnv[bi], td->items[di].name, &q, out, out_sz)) {
+                    return true;
                 }
             }
         }
     }
+    const char *exact = had_ext ? icon : NULL;
     for (int pass = 0; pass < 2; pass++) {
         char (*dirs)[512] = pass == 0 ? g_icon_search.pixmaps : g_icon_search.bases;
         int cnt = pass == 0 ? g_icon_search.pixmap_count : g_icon_search.base_count;
         for (int di = 0; di < cnt; di++) {
-            if (pass == 1) {
-                if (!base_ok[di]) continue;
-            } else {
-                struct stat pst;
-                if (stat(dirs[di], &pst) != 0 || !S_ISDIR(pst.st_mode)) continue;
-            }
-            if (had_ext) {
-                snprintf(cand, sizeof(cand), "%s/%s", dirs[di], icon);
-                if (probe_icon_file(cand, out, out_sz)) return true;
-            }
-            for (int ei = 0; exts[ei]; ei++) {
-                snprintf(cand, sizeof(cand), "%s/%s%s", dirs[di], stem, exts[ei]);
-                if (probe_icon_file(cand, out, out_sz)) return true;
-            }
+            if (pass == 1 && !base_ok[di]) continue;
+            if (sb_icon_lookup_in_dir(dirs[di], &q, exact, out, out_sz)) return true;
         }
     }
     return false;
@@ -556,6 +562,7 @@ uint32_t gui2_linux_icon_shape_runs(
     bool *out_atlas_dirty
 ) {
     if (!ic) return 0;
+    sb_icon_lookup_batch_begin();
     icon_frame_begin(ic, runs, run_count, text_bytes, text_len, overlay_layer, scale, out_insts, inst_start);
     uint32_t in_n = inst_start;
     uint32_t cn = io_clip_count ? *io_clip_count : 0;
@@ -605,6 +612,7 @@ uint32_t gui2_linux_icon_shape_runs(
     }
 
     icon_frame_end(ic, in_n);
+    sb_icon_lookup_batch_end();
     if (io_clip_count) *io_clip_count = cn;
     if (out_atlas_dirty) *out_atlas_dirty = ic->dirty;
     ic->dirty = false;

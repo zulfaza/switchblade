@@ -34,12 +34,17 @@ priv fn build_tabs_view_actions(tabs: TabsState) -> Vec<RowAction> {
 }
 
 priv fn build_timers_view_actions(timers: TimersState) -> Vec<RowAction> {
-    let raw = timers_build_actions(timers)
+    build_timers_view_actions_for(timers, Platform.Linux, 0)
+}
+
+priv fn build_timers_view_actions_for(timers: TimersState, platform: Platform, floating_id: u32) -> Vec<RowAction> {
+    let raw = timers_build_actions_for(timers, platform.is_macos(), floating_id)
     let out: Vec<RowAction> = []
     for a in raw {
         let rk = match a.kind {
             TimerActionKind.Pause => RowActionKind.TimerPause
             TimerActionKind.Resume => RowActionKind.TimerResume
+            TimerActionKind.Float => RowActionKind.TimerFloat
             TimerActionKind.AddMinute => RowActionKind.TimerAddMinute
             TimerActionKind.Reset => RowActionKind.TimerReset
             TimerActionKind.Remove => RowActionKind.TimerRemove
@@ -52,6 +57,7 @@ priv fn build_timers_view_actions(timers: TimersState) -> Vec<RowAction> {
         let action = act_make(rk, a.title, a.symbol, a.shortcut)
         action.payload_idx = a.id.to_u64()
         if rk is RowActionKind.TimerClearDone { action.keywords = "clear done" }
+        if rk is RowActionKind.TimerFloat { action.keywords = "float pin overlay" }
         out.push(action)
     }
     out
@@ -80,6 +86,7 @@ priv fn app_sync_menu_bar_timer(mut st: LauncherState, host: HostHandle, now_s: 
         st.live.menu_bar_title = next.clone()
         host_set_menu_bar_title(host, next)
     }
+    app_sync_floating_timer(mut st, host, now_s)
 }
 
 priv fn app_timers_ensure_notify_auth(mut st: LauncherState, host: HostHandle) needs { Notify } {
@@ -143,6 +150,10 @@ priv fn app_exec_timer_action(mut st: LauncherState, host: HostHandle, act: RowA
         RowActionKind.TimerPause | RowActionKind.TimerResume => {
             if sel_id > 0 { timers_pause_toggle_local_ms(mut st.live.timers, sel_id, now_ms, st.rt.tz_offset_s) }
         }
+        RowActionKind.TimerFloat => {
+            app_toggle_floating_timer(mut st, host, sel_id, now_s, now_ns)
+            return ()
+        }
         RowActionKind.TimerAddMinute => if sel_id > 0 && TimersState.add_seconds(mut st.live.timers, sel_id, 60, now_s) {
             app_set_toast(mut st, "+1 minute", now_ns)
         }
@@ -192,8 +203,10 @@ priv fn app_exec_timer_action(mut st: LauncherState, host: HostHandle, act: RowA
     if !app_timers_commit(mut st, host, now_s) {
         app_set_toast(mut st, timers_save_error_toast(st.live.timers), now_ns)
     }
-    let max_s = timers_max_scroll(st.live.timers.items.len())
-    if st.scroll_y > max_s { st.scroll_y = max_s }
+    if st.mode is ViewMode.Timers {
+        let max_s = timers_max_scroll(st.live.timers.items.len())
+        if st.scroll_y > max_s { st.scroll_y = max_s }
+    }
 }
 
 priv fn app_exec_tab_action(mut st: LauncherState, host: HostHandle, act: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
@@ -217,6 +230,10 @@ priv fn app_exec_tab_action(mut st: LauncherState, host: HostHandle, act: RowAct
                 }
             }
             RowActionKind.TabClose => {
+                if live_io && !tab.stable_id && st.live.tabs.status is TabsStatus.Loading {
+                    app_set_toast(mut st, "Refreshing tabs · Try again", now_ns)
+                    return ()
+                }
                 if live_io && !host_tab_close(host, tab.bundle, tab.win_idx, tab.tab_idx) {
                     app_refuse(mut st, "Tab unavailable · Refresh the list", now_ns)
                     return ()
@@ -367,6 +384,59 @@ priv fn app_tabs_handle_click(mut st: LauncherState, host: HostHandle, px: f32, 
     }
 }
 
+/// Coalesce deferred `usage.tsv` writes from rapid panel-less hotkeys (volume steps, window nudges).
+priv const USAGE_SAVE_DEBOUNCE_NS: u64 = 2_000_000_000
+
+priv fn app_cmd_records_usage(st: LauncherState, act: SystemAction) -> bool {
+    !(act is SystemAction.ResetAllRanking | SystemAction.QuitSwitchblade)
+        && !(st.platform.is_windows() && !windows_command_available(act, cmd_support(act)))
+}
+
+/// Record a query-less launch (global frecency only, no query affinity) and persist on live runs.
+priv fn app_record_global_launch(mut st: LauncherState, key: str) needs { Store, std.sys.Clock } {
+    UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
+    if st.is_live() {
+        st.catalog.usage_save_due_ns = 0
+        save_usage_store(st.home, st.catalog.usage)
+    }
+}
+
+/// Record a query-less built-in command launch, skipping ranking resets, quit, and unavailable commands.
+priv fn app_record_cmd_launch(mut st: LauncherState, key: str, act: SystemAction) needs { Store, std.sys.Clock } {
+    if !app_cmd_records_usage(st, act) { return () }
+    app_record_global_launch(mut st, key)
+}
+
+/// Record a panel-less command launch in memory now and coalesce its `usage.tsv` write on live runs.
+priv fn app_record_cmd_launch_deferred(mut st: LauncherState, key: str, act: SystemAction, now_ns: u64) needs { std.sys.Clock } {
+    if !app_cmd_records_usage(st, act) { return () }
+    UsageStore.record_launch(mut st.catalog.usage, key, "", now_epoch_s())
+    if st.is_live() && st.catalog.usage_save_due_ns == 0 {
+        let max_ns: u64 = 0xffff_ffff_ffff_ffff
+        st.catalog.usage_save_due_ns = if now_ns > max_ns - USAGE_SAVE_DEBOUNCE_NS { max_ns } else { now_ns + USAGE_SAVE_DEBOUNCE_NS }
+    }
+}
+
+/// Flush a pending deferred `usage.tsv` write immediately (on hide or clean shutdown).
+priv fn app_usage_flush(mut st: LauncherState) needs { Store } {
+    if st.catalog.usage_save_due_ns == 0 { return () }
+    st.catalog.usage_save_due_ns = 0
+    if st.is_live() { save_usage_store(st.home, st.catalog.usage) }
+}
+
+/// Flush a pending deferred `usage.tsv` write once its coalesce deadline arrives.
+priv fn app_usage_save_tick(mut st: LauncherState, now_ns: u64) needs { Store } {
+    if st.catalog.usage_save_due_ns > 0 && now_ns >= st.catalog.usage_save_due_ns {
+        app_usage_flush(mut st)
+    }
+}
+
+/// Open Clipboard from the Root widget strip and record one global `cmd:clipboard` launch.
+priv fn app_open_clipboard_widget(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Clipboard) { app_record_global_launch(mut st, "cmd:clipboard") }
+    app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+}
+
 /// Handle Root widget strip card action pill click or primary activation for Timer, Now Playing and Price.
 priv fn app_exec_widget_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, aw: ActiveWidget, now_ns: u64) needs { AppServices, std.sys.Clock } {
     let now_ms = now_epoch_ms()
@@ -400,7 +470,7 @@ priv fn app_exec_widget_action(mut st: LauncherState, mut vs: LauncherViewState,
                 WidgetKind.Schedule => app_enter_mode(mut st, mut vs, host, ViewMode.Schedule)
                 WidgetKind.Price => app_view_price(mut st, mut vs, host)
                 WidgetKind.Weather => app_enter_mode(mut st, mut vs, host, ViewMode.Weather)
-                WidgetKind.Clipboard => app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+                WidgetKind.Clipboard => app_open_clipboard_widget(mut st, mut vs, host)
                 WidgetKind.OpenCode => app_activate_oc_widget(mut st, mut vs, host, now_ns)
                 WidgetKind.Timer => app_enter_mode(mut st, mut vs, host, ViewMode.Timers)
                 WidgetKind.NowPlaying => app_run_media_command(mut st, host, MEDIA_CMD_TOGGLE, now_ns)
@@ -511,6 +581,14 @@ priv fn app_wait_ms_for(st: LauncherState, activity: WaitActivity, now_s: i64, n
     }
     for due in [app_win_layout_run_due(st), app_windows_quit_due(st)] {
         if due is .Some(at) { base = if now_ns >= at { 1 } else { std.num.min(base, (at - now_ns + 999_999) / 1_000_000) } }
+    }
+    let usage_due = st.catalog.usage_save_due_ns
+    if usage_due > 0 {
+        base = if now_ns >= usage_due { 1 } else { std.num.min(base, (usage_due - now_ns + 999_999) / 1_000_000) }
+    }
+    if app_settings_perm_refresh_pending(st) {
+        let due = st.panel.perm_refresh_due_ns
+        base = if now_ns >= due { 1 } else { std.num.min(base, (due - now_ns + 999_999) / 1_000_000) }
     }
     let w1 = if st.rt.dev_session.pending_save_ns > 0 {
         let rem_ms = if st.rt.dev_session.pending_save_ns > now_ns { (st.rt.dev_session.pending_save_ns - now_ns) / 1000000 + 2 } else { 10 }

@@ -309,3 +309,179 @@ priv fn alias_example(title: str) -> str {
 priv fn aliases_count_label(n: u64) -> str {
     if n == 0 { "None" } else if n == 1 { "1 alias" } else { "$n aliases" }
 }
+
+/// What pressing Space after an exact saved alias or Quicklink keyword in Root activates (#2030).
+@derive(Copy)
+priv enum AliasSpaceTarget {
+    Command { row_i: u64 },
+    Quicklink { id: QuicklinkId },
+    Script { id: ScriptId },
+    Ext { id: ExtCmdId, stage_arg: bool },
+}
+
+/// True when `key` currently resolves to an item Root can return for its saved alias.
+priv fn alias_target_visible(st: LauncherState, key: str) -> bool {
+    if OverrideStore.is_key_hidden_on(st.overrides, key, st.platform) { return false }
+    if key.starts_with("app:") {
+        for a in st.catalog.cat.apps { if a.uri_key == key { return true } }
+        return false
+    }
+    if key.starts_with("snip:") {
+        for s in st.catalog.snippets.items { if snippet_key(s) == key { return true } }
+        return false
+    }
+    if key.starts_with("script:") {
+        for sc in st.catalog.scripts.items { if sc.uri_key == key { return true } }
+        return false
+    }
+    if key.starts_with("ext:") {
+        let cmd = ExtRegistry.find_uri(st.catalog.exts, key) ?? return false
+        return !ext_cmd_is_inline(cmd)
+            && (st.overrides.opencode_enabled || !ext_cmd_is_opencode(cmd))
+            && OverrideStore.ext_allows(st.overrides, cmd.uri_key)
+    }
+    if key.starts_with("ql:") {
+        for q in st.catalog.quicklinks { if quicklink_key(q) == key { return true } }
+        return false
+    }
+    if key.starts_with("pane:") {
+        for p in st.catalog.panes { if p.slug == key { return true } }
+        return false
+    }
+    if key.starts_with("setting:") {
+        for i: u64 in 0..SETTING_ROW_COUNT {
+            let r = SettingRow.from_ix(i)
+            if settings_row_is_root_searchable(r, st.platform) && "setting:${r.meta().slug}" == key { return true }
+        }
+        return false
+    }
+    if key.starts_with("file:") { return true }
+    let ctx = RootQueryContext { platform: st.platform, has_calc_history: st.calc_history.items.len() > 0 }
+    for c in st.catalog.cmds {
+        if c.slug == key { return !res_cmd_omitted(c.action, st.overrides, ctx) }
+    }
+    false
+}
+
+/// True when a visible saved alias continues `q_low` after a literal space (e.g. `my cb` for `my`),
+/// so pressing Space stays literal and lets the user finish typing the longer alias.
+priv fn alias_has_space_continuation(st: LauncherState, q_low: str) -> bool {
+    if st.overrides.aliases.len() == 0 { return false }
+    let prefix = "$q_low "
+    for item in st.overrides.aliases {
+        if std.text.starts_with(idx_lower(item.alias), prefix)
+            && alias_target_visible(st, item.key) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a built-in command opens a view or inline prompt that continues directly into typing.
+priv fn alias_space_cmd_eligible(st: LauncherState, cmd: SystemCmd) -> bool {
+    if cmd.confirm || (cmd.quit_scope is .Some) || (cmd.bt_target is .Some) || (audio_parse_cmd_slug(cmd.slug) is .Some) {
+        return false
+    }
+    if st.platform.is_windows() && !windows_command_available(cmd.action, cmd_support(cmd.action)) {
+        return false
+    }
+    match cmd.action {
+        SystemAction.OpenClipboard | SystemAction.OpenEmoji | SystemAction.OpenGif
+        | SystemAction.OpenProcesses | SystemAction.OpenWeather | SystemAction.OpenDictionary
+        | SystemAction.OpenTimers | SystemAction.OpenTabs | SystemAction.OpenStorage
+        | SystemAction.OpenWindows | SystemAction.OpenMenuItems | SystemAction.OpenCalcHistory
+        | SystemAction.OpenTranslator | SystemAction.OpenScratchpad | SystemAction.OpenSchedule
+        | SystemAction.OpenAudio | SystemAction.OpenBluetooth | SystemAction.OpenSnippets
+        | SystemAction.EditQuicklinks | SystemAction.OpenSettings | SystemAction.SearchFiles => true
+        SystemAction.SearchScreenshots => st.platform.is_macos()
+        SystemAction.OpenContacts => !st.platform.is_linux()
+        SystemAction.OpenChat => st.overrides.opencode_enabled
+        SystemAction.CreateEvent => !st.platform.is_linux()
+            && !(st.is_live() && st.platform.is_windows() && st.live.schedule.is_confirmed_unavailable(st.platform))
+        _ => false
+    }
+}
+
+/// Resolve the selected Root row when a single typed Space should enter it instead of inserting `' '`.
+priv fn app_alias_space_target(st: LauncherState) -> Option<AliasSpaceTarget> {
+    if !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) || (st.input.active_arg is .Some) {
+        return .None
+    }
+    if st.overlay.actions.open || st.overlay.actions.recording() || !(st.overlay.card is PanelCard.None)
+        || st.overlay.dev_inspect.open || st.panel.win_quicklook_open
+        || alias_editor_open(st) || template_form_open(st) || script_output_open(st) || whats_new_open(st)
+        || emoji_combo_editor_open(st) || snip_editor_open(st) || win_layout_editor_open(st)
+        || settings_has_page(st) || st.overlay.ql_editor.editing
+        || st.input.preedit.marked.len() > 0 {
+        return .None
+    }
+    let qlen = st.query.len()
+    if qlen == 0 || st.input.query_sel_all || ti_has_sel(st.query, st.input.query_cursor, st.input.query_anchor) {
+        return .None
+    }
+    if ti_clamp(st.query, st.input.query_cursor) != qlen { return .None }
+    if std.text.trim(st.query).len() != qlen { return .None }
+    if !(st.live.strip_sel is .None) || st.selected >= root_visible_count(st) { return .None }
+    let row = st.rows[st.selected]
+    if row.uri_key.len() == 0 { return .None }
+
+    let q_low = idx_lower(st.query)
+    if alias_has_space_continuation(st, q_low) { return .None }
+    let alias_owner = if st.overrides.aliases.len() > 0 { OverrideStore.alias_owner(st.overrides, q_low) } else { "" }
+    let is_alias_hit = alias_owner.len() > 0
+        && alias_owner == row.uri_key
+        && !OverrideStore.is_key_hidden_on(st.overrides, alias_owner, st.platform)
+    let is_ql_kw_hit = if !is_alias_hit && (row.kind is DisplayRowKind.Quicklink) && !row_is_quicklink_fallback(row) {
+        match match_quicklink_keyword(st.catalog.quicklinks, st.query) {
+            .Some(ql) => ql.id.raw == row.quicklink_id.raw && !OverrideStore.is_hidden(st.overrides, "ql:${ql.keyword_lower}")
+            .None => false
+        }
+    } else {
+        false
+    }
+    if !is_alias_hit && !is_ql_kw_hit { return .None }
+
+    match row.kind {
+        DisplayRowKind.Command => {
+            if row_is_cmd_fallback(row) || (row.run is .OpenUrl { .. })
+                || row.uri_key == DIRECT_PATH_URI_KEY || row.uri_key == WHATS_NEW_NOTICE_URI_KEY
+                || row.cmd_id.raw.to_u64() >= st.catalog.cmds.len() {
+                return .None
+            }
+            let cmd = cmd_at(st.catalog.cmds, row.cmd_id)
+            if alias_space_cmd_eligible(st, cmd) { .Some(AliasSpaceTarget.Command { row_i: st.selected }) } else { .None }
+        }
+        DisplayRowKind.Quicklink => {
+            if row_is_quicklink_fallback(row) || row.quicklink_id.raw.to_u64() >= st.catalog.quicklinks.len() {
+                return .None
+            }
+            let ql = quicklink_at(st.catalog.quicklinks, row.quicklink_id)
+            if quicklink_takes_query(ql) || quicklink_has_args(ql) {
+                .Some(AliasSpaceTarget.Quicklink { id: ql.id })
+            } else {
+                .None
+            }
+        }
+        DisplayRowKind.Script => {
+            if row.script_id.raw.to_u64() >= st.catalog.scripts.items.len() { return .None }
+            let sc = script_at(st.catalog.scripts, row.script_id)
+            if sc.takes_arg { .Some(AliasSpaceTarget.Script { id: sc.id }) } else { .None }
+        }
+        DisplayRowKind.Extension => {
+            if row.ext_id.raw.to_u64() >= st.catalog.exts.items.len() { return .None }
+            let cmd = ext_at(st.catalog.exts, row.ext_id)
+            if !OverrideStore.ext_allows(st.overrides, cmd.uri_key) { return .None }
+            if !st.overrides.opencode_enabled && ext_cmd_is_opencode(cmd) { return .None }
+            if cmd.has_arg {
+                .Some(AliasSpaceTarget.Ext { id: cmd.id, stage_arg: true })
+            } else {
+                let is_wasm_view = match cmd.exec {
+                    ExtExec.Wasm { no_view, inline, .. } => !no_view && !inline
+                    _ => false
+                }
+                if is_wasm_view { .Some(AliasSpaceTarget.Ext { id: cmd.id, stage_arg: false }) } else { .None }
+            }
+        }
+        _ => .None
+    }
+}

@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <wchar.h>
+#include <wctype.h>
 
 #define SB_WIN_IO_REPARSE_TAG_APPEXECLINK 0x8000001Bu
 #define SB_WIN_APPEXECLINK_VERSION        3u
@@ -248,4 +250,547 @@ static inline bool sb_win_alias_is_better(
         if (ca != ba) return ca < ba;
     }
     return false;
+}
+
+#define SB_WIN_BID_PATH_MAX 2048u
+
+static inline bool sb_win_apps_is_space_w(wchar_t c) {
+    return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n';
+}
+
+static inline bool sb_win_apps_is_alpha_w(wchar_t c) {
+    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+}
+
+static inline bool sb_win_apps_is_digit_w(wchar_t c) {
+    return c >= L'0' && c <= L'9';
+}
+
+static inline wchar_t sb_win_apps_lower_w(wchar_t c) {
+    if (c >= L'A' && c <= L'Z') return (wchar_t)(c - L'A' + L'a');
+    return (wchar_t)towlower((wint_t)c);
+}
+
+static inline void sb_win_apps_trim_span_w(const wchar_t *s, const wchar_t **out_p, size_t *out_n) {
+    if (!s) { *out_p = NULL; *out_n = 0u; return; }
+    size_t start = 0u;
+    while (sb_win_apps_is_space_w(s[start])) start++;
+    size_t len = wcslen(s + start);
+    while (len > 0u && sb_win_apps_is_space_w(s[start + len - 1u])) len--;
+    *out_p = s + start;
+    *out_n = len;
+}
+
+static inline bool sb_win_apps_has_uri_scheme_span_w(const wchar_t *s, size_t n) {
+    if (!s || n < 3u || !sb_win_apps_is_alpha_w(s[0])) return false;
+    for (size_t i = 1u; i < n && i <= 64u; i++) {
+        wchar_t c = s[i];
+        if (c == L':') return i >= 2u;
+        if (!sb_win_apps_is_alpha_w(c) && !sb_win_apps_is_digit_w(c) &&
+            c != L'+' && c != L'-' && c != L'.') {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Normalize a shortcut working directory span for dedup keys: trim ASCII whitespace, strip one
+// matching pair of outer double quotes (and re-trim), fold '/' to '\', collapse repeated slashes
+// while keeping a leading '\\' (UNC / extended prefix), lowercase, and drop trailing '\' except
+// on roots (such as `c:\`, `\\?\c:\`, `\`, and `\\`). Returns the length written (excluding NUL).
+static inline size_t sb_win_normalize_workdir_span_w(
+    const wchar_t *src, size_t n, wchar_t *out, size_t cap
+) {
+    if (!out || cap == 0u) return 0u;
+    out[0] = 0;
+    if (!src || n == 0u) return 0u;
+
+    while (n > 0u && sb_win_apps_is_space_w(src[0])) { src++; n--; }
+    while (n > 0u && sb_win_apps_is_space_w(src[n - 1u])) n--;
+    if (n >= 2u && src[0] == L'"' && src[n - 1u] == L'"') {
+        src++;
+        n -= 2u;
+        while (n > 0u && sb_win_apps_is_space_w(src[0])) { src++; n--; }
+        while (n > 0u && sb_win_apps_is_space_w(src[n - 1u])) n--;
+    }
+    if (n == 0u) return 0u;
+
+    if (sb_win_apps_has_uri_scheme_span_w(src, n)) {
+        size_t w = 0u;
+        while (w < n && w + 1u < cap) { out[w] = sb_win_apps_lower_w(src[w]); w++; }
+        out[w] = 0;
+        return w;
+    }
+
+    size_t r = 0u, w = 0u;
+    if (n >= 2u && (src[0] == L'\\' || src[0] == L'/') && (src[1] == L'\\' || src[1] == L'/')) {
+        if (w + 1u < cap) out[w++] = L'\\';
+        if (w + 1u < cap) out[w++] = L'\\';
+        r = 2u;
+        while (r < n && (src[r] == L'\\' || src[r] == L'/')) r++;
+    }
+    bool prev_sep = false;
+    while (r < n && w + 1u < cap) {
+        wchar_t c = src[r++];
+        if (c == L'/' || c == L'\\') {
+            if (!prev_sep) {
+                out[w++] = L'\\';
+                prev_sep = true;
+            }
+        } else {
+            out[w++] = sb_win_apps_lower_w(c);
+            prev_sep = false;
+        }
+    }
+
+    size_t min_len = 0u;
+    if (w >= 7u && out[0] == L'\\' && out[1] == L'\\' &&
+        (out[2] == L'?' || out[2] == L'.') && out[3] == L'\\' &&
+        sb_win_apps_is_alpha_w(out[4]) && out[5] == L':' && out[6] == L'\\') {
+        min_len = 7u;
+    } else if (w >= 3u && sb_win_apps_is_alpha_w(out[0]) && out[1] == L':' && out[2] == L'\\') {
+        min_len = 3u;
+    } else if (w >= 2u && out[0] == L'\\' && out[1] == L'\\') {
+        min_len = 2u;
+    } else if (w >= 1u && out[0] == L'\\') {
+        min_len = 1u;
+    }
+    while (w > min_len && out[w - 1u] == L'\\') w--;
+    out[w] = 0;
+    return w;
+}
+
+static inline size_t sb_win_normalize_workdir_w(const wchar_t *src, wchar_t *out, size_t cap) {
+    return sb_win_normalize_workdir_span_w(src, src ? wcslen(src) : 0u, out, cap);
+}
+
+static inline size_t sb_win_target_parent_dir_w(const wchar_t *target, wchar_t *out, size_t cap) {
+    if (!out || cap == 0u) return 0u;
+    out[0] = 0;
+    const wchar_t *tp = NULL;
+    size_t tn = 0u;
+    sb_win_apps_trim_span_w(target, &tp, &tn);
+    if (tn == 0u || sb_win_apps_has_uri_scheme_span_w(tp, tn)) return 0u;
+    size_t sep = tn;
+    for (size_t i = 0u; i < tn; i++) {
+        if (tp[i] == L'\\' || tp[i] == L'/') sep = i;
+    }
+    if (sep == tn || sep + 1u == tn) return 0u;
+    return sb_win_normalize_workdir_span_w(tp, sep + 1u, out, cap);
+}
+
+static inline size_t sb_win_apps_append_lower_w(
+    wchar_t *out, size_t cap, size_t cur, const wchar_t *src, size_t n
+) {
+    size_t i = 0u;
+    while (i < n && cur + 1u < cap) {
+        out[cur++] = sb_win_apps_lower_w(src[i++]);
+    }
+    out[cur] = 0;
+    return cur;
+}
+
+// Compute the lowercase Windows catalog dedup key for a Start menu shortcut:
+//   - explicit AUMID (trimmed): `lower(aumid)`
+//   - target only (no args, empty or target-parent workdir): `lower(target)`
+//   - target + args (empty or target-parent workdir): `lower(target)|lower(args)`
+//   - target + non-default workdir: `lower(target)|lower(args)|cwd=<norm_workdir>`
+// Omitting a workdir that matches the target's own parent folder keeps installer-default shortcuts
+// aligned with bare-executable app identity (and deduplicated against shortcuts with empty Start in).
+static inline void sb_win_compute_bid_lc_w(
+    const wchar_t *target, const wchar_t *args, const wchar_t *workdir,
+    const wchar_t *aumid, wchar_t *out, size_t cap
+) {
+    if (!out || cap == 0u) return;
+    out[0] = 0;
+
+    const wchar_t *ap = NULL;
+    size_t an = 0u;
+    sb_win_apps_trim_span_w(aumid, &ap, &an);
+    if (an > 0u) {
+        (void)sb_win_apps_append_lower_w(out, cap, 0u, ap, an);
+        return;
+    }
+
+    size_t cur = 0u;
+    if (target && target[0]) {
+        cur = sb_win_apps_append_lower_w(out, cap, 0u, target, wcslen(target));
+    }
+
+    const wchar_t *gp = NULL;
+    size_t gn = 0u;
+    sb_win_apps_trim_span_w(args, &gp, &gn);
+
+    wchar_t norm_cwd[SB_WIN_BID_PATH_MAX];
+    size_t cwd_n = sb_win_normalize_workdir_w(workdir, norm_cwd, SB_WIN_BID_PATH_MAX);
+    if (cwd_n > 0u && target && target[0]) {
+        wchar_t parent[SB_WIN_BID_PATH_MAX];
+        size_t parent_n = sb_win_target_parent_dir_w(target, parent, SB_WIN_BID_PATH_MAX);
+        if (parent_n == cwd_n && wmemcmp(parent, norm_cwd, cwd_n) == 0) {
+            cwd_n = 0u;
+        }
+    }
+
+    bool wrote_args_bar = false;
+    if (gn > 0u && cur + 2u < cap) {
+        out[cur++] = L'|';
+        cur = sb_win_apps_append_lower_w(out, cap, cur, gp, gn);
+        wrote_args_bar = true;
+    }
+
+    if (cwd_n > 0u) {
+        static const wchar_t kTag[] = L"|cwd=";
+        const size_t tag_n = 5u;
+        size_t extra_bar = wrote_args_bar ? 0u : 1u;
+        // Require room for the separator(s), `cwd=`, at least one path char, and NUL.
+        if (cur + extra_bar + tag_n + 1u < cap) {
+            if (extra_bar) out[cur++] = L'|';
+            for (size_t i = 0u; i < tag_n; i++) out[cur++] = kTag[i];
+            for (size_t i = 0u; i < cwd_n && cur + 1u < cap; i++) out[cur++] = norm_cwd[i];
+            out[cur] = 0;
+        }
+    }
+}
+
+// Extract the `args` slice from the tail of a catalog dedup key (the substring after the first
+// `|`), stripping a trailing `|cwd=<dir>` suffix when present.
+static inline void sb_win_bid_extract_args_w(const wchar_t *after_first_bar, wchar_t *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = 0;
+    if (!after_first_bar || !after_first_bar[0]) return;
+    size_t len = wcslen(after_first_bar);
+    size_t end = len;
+    if (len >= 5u) {
+        for (size_t i = len - 5u + 1u; i > 0u; i--) {
+            size_t pos = i - 1u;
+            if (after_first_bar[pos] == L'|' &&
+                after_first_bar[pos + 1u] == L'c' &&
+                after_first_bar[pos + 2u] == L'w' &&
+                after_first_bar[pos + 3u] == L'd' &&
+                after_first_bar[pos + 4u] == L'=') {
+                end = pos;
+                break;
+            }
+        }
+    }
+    if (end >= cap) end = cap - 1u;
+    if (end > 0u) wmemcpy(out, after_first_bar, end);
+    out[end] = 0;
+}
+
+#define SB_WIN_CAT_CACHE_MAGIC      "#SB_WIN_CAT_V5\t"
+#define SB_WIN_CAT_GUARD_PREFIX     "#T\t"
+#define SB_WIN_CAT_GUARD_PREFIX_LEN 3u
+#define SB_WIN_CAT_GUARD_MAX        16384u
+
+typedef struct {
+    const uint8_t *path;
+    size_t path_len;
+    bool expected_exists;
+    int drive_index; // 0..25 for A..Z
+} SbWinCatGuard;
+
+typedef enum {
+    SB_WIN_CAT_PROBE_MISSING = 0,
+    SB_WIN_CAT_PROBE_EXISTS  = 1,
+    SB_WIN_CAT_PROBE_SKIP    = 2, // e.g. mapped remote drive (avoid blocking warm scans)
+    SB_WIN_CAT_PROBE_ERROR   = 3, // invalid UTF-8 or overlong path; invalidate cache
+} SbWinCatProbe;
+
+typedef SbWinCatProbe (*SbWinCatProbeFn)(const SbWinCatGuard *guard, void *ctx);
+
+// Return the 0..25 ASCII drive index for a local drive-rooted path eligible for a catalog
+// target-existence guard (`X:\...`, `X:/...`, `\\?\X:\...`, `\\.\X:\...`), or -1 for URIs,
+// UNC/network paths (`\\server\share`, `\\?\UNC\...`), relative paths, overlong paths, or paths
+// containing control characters or unpaired UTF-16 surrogates that cannot round-trip in TSV.
+static inline int sb_win_cat_guard_drive_index_w(const wchar_t *path) {
+    if (!path || !path[0]) return -1;
+    size_t len = wcslen(path);
+    if (len < 3u || len >= SB_WIN_BID_PATH_MAX) return -1;
+
+    size_t off = 0u;
+    if (len >= 7u && path[0] == L'\\' && path[1] == L'\\' &&
+        (path[2] == L'?' || path[2] == L'.') && path[3] == L'\\') {
+        off = 4u;
+    }
+    if (len < off + 3u) return -1;
+    if (!sb_win_apps_is_alpha_w(path[off]) || path[off + 1u] != L':') return -1;
+    if (path[off + 2u] != L'\\' && (off != 0u || path[off + 2u] != L'/')) return -1;
+
+    for (size_t i = 0u; i < len; i++) {
+        uint32_t u = (uint32_t)path[i];
+        if (u < 0x20u || u == 0x7Fu) return -1;
+        if (u >= 0xD800u && u <= 0xDBFFu) {
+            if (i + 1u >= len) return -1;
+            uint32_t lo = (uint32_t)path[i + 1u];
+            if (lo < 0xDC00u || lo > 0xDFFFu) return -1;
+            i++;
+            continue;
+        }
+        if (u >= 0xDC00u && u <= 0xDFFFu) return -1;
+    }
+
+    wchar_t dc = path[off];
+    return (dc >= L'a' && dc <= L'z') ? (int)(dc - L'a') : (int)(dc - L'A');
+}
+
+// True when a resolved .lnk target should have its existence recorded in the catalog cache.
+// MSI advertised shortcuts remain valid when their component file is missing (Windows Installer
+// repairs them on launch); empty/virtual-PIDL, URI, and UNC targets are also excluded.
+static inline bool sb_win_cat_should_guard_lnk_target_w(const wchar_t *target, bool is_msi) {
+    if (is_msi) return false;
+    return sb_win_cat_guard_drive_index_w(target) >= 0;
+}
+
+// UTF-8 counterpart of sb_win_cat_guard_drive_index_w used when reading cached `#T` guard lines,
+// preventing malformed or UNC entries in a cache file from triggering network probes.
+static inline int sb_win_cat_guard_drive_index_u8(const uint8_t *path, size_t len) {
+    if (!path || len < 3u || len >= SB_WIN_BID_PATH_MAX * 4u) return -1;
+
+    size_t off = 0u;
+    if (len >= 7u && path[0] == (uint8_t)'\\' && path[1] == (uint8_t)'\\' &&
+        (path[2] == (uint8_t)'?' || path[2] == (uint8_t)'.') && path[3] == (uint8_t)'\\') {
+        off = 4u;
+    }
+    if (len < off + 3u) return -1;
+    uint8_t lc = sb_win_apps_ascii_lower_u8(path[off]);
+    if (lc < (uint8_t)'a' || lc > (uint8_t)'z') return -1;
+    if (path[off + 1u] != (uint8_t)':') return -1;
+    if (path[off + 2u] != (uint8_t)'\\' && (off != 0u || path[off + 2u] != (uint8_t)'/')) return -1;
+
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t c = path[i];
+        if (c < 0x20u || c == 0x7Fu) return -1;
+    }
+    return (int)(lc - (uint8_t)'a');
+}
+
+// Parse one `#T\t<0|1>\t<local-drive-path>` line (excluding its trailing '\n').
+static inline bool sb_win_cat_parse_guard_line(
+    const uint8_t *line, size_t len, SbWinCatGuard *out
+) {
+    if (out) {
+        out->path = NULL;
+        out->path_len = 0u;
+        out->expected_exists = false;
+        out->drive_index = -1;
+    }
+    if (!line || !out || len < SB_WIN_CAT_GUARD_PREFIX_LEN + 2u + 3u) return false;
+    if (line[0] != (uint8_t)'#' || line[1] != (uint8_t)'T' || line[2] != (uint8_t)'\t') return false;
+    if (line[3] != (uint8_t)'0' && line[3] != (uint8_t)'1') return false;
+    if (line[4] != (uint8_t)'\t') return false;
+
+    const uint8_t *path = line + 5u;
+    size_t path_len = len - 5u;
+    int drv = sb_win_cat_guard_drive_index_u8(path, path_len);
+    if (drv < 0) return false;
+
+    out->path = path;
+    out->path_len = path_len;
+    out->expected_exists = (line[3] == (uint8_t)'1');
+    out->drive_index = drv;
+    return true;
+}
+
+// Consume and validate all leading `#` guard lines starting at `body` (immediately after the
+// cache header line). On success, writes the byte offset of the first catalog TSV row (or
+// `body_len` if none) to `*out_rows_offset` and returns true. Returns false on any truncated or
+// malformed `#` line, guard count above SB_WIN_CAT_GUARD_MAX, probe error, or target whose live
+// existence differs from its recorded state (covering both deleted and restored targets).
+static inline bool sb_win_cat_validate_guards(
+    const uint8_t *body, size_t body_len,
+    SbWinCatProbeFn probe, void *ctx,
+    size_t *out_rows_offset
+) {
+    if (out_rows_offset) *out_rows_offset = 0u;
+    if (!probe || !out_rows_offset) return false;
+    if (body_len > 0u && !body) return false;
+
+    size_t pos = 0u;
+    size_t count = 0u;
+    while (pos < body_len && body[pos] == (uint8_t)'#') {
+        size_t nl = pos;
+        while (nl < body_len && body[nl] != (uint8_t)'\n') nl++;
+        if (nl >= body_len) return false;
+        if (count >= SB_WIN_CAT_GUARD_MAX) return false;
+
+        SbWinCatGuard guard;
+        if (!sb_win_cat_parse_guard_line(body + pos, nl - pos, &guard)) return false;
+
+        SbWinCatProbe res = probe(&guard, ctx);
+        if (res == SB_WIN_CAT_PROBE_ERROR) return false;
+        if (res != SB_WIN_CAT_PROBE_SKIP) {
+            if (res != SB_WIN_CAT_PROBE_MISSING && res != SB_WIN_CAT_PROBE_EXISTS) return false;
+            bool exists = (res == SB_WIN_CAT_PROBE_EXISTS);
+            if (exists != guard.expected_exists) return false;
+        }
+        count++;
+        pos = nl + 1u;
+    }
+    *out_rows_offset = pos;
+    return true;
+}
+
+static inline bool sb_win_apps_is_sep_w(wchar_t c) {
+    return c == L'\\' || c == L'/';
+}
+
+static inline bool sb_win_apps_span_eq_ascii_ci_w(const wchar_t *s, size_t n, const char *lit) {
+    if (!s || !lit) return false;
+    for (size_t i = 0u; i < n; i++) {
+        uint8_t a = (uint8_t)lit[i];
+        if (a == 0u || (uint32_t)s[i] > 0x7Fu) return false;
+        if (sb_win_apps_ascii_lower_u8((uint8_t)s[i]) != sb_win_apps_ascii_lower_u8(a)) return false;
+    }
+    return lit[n] == '\0';
+}
+
+static inline bool sb_win_apps_span_starts_ascii_ci_w(const wchar_t *s, size_t n, const char *pre) {
+    if (!s || !pre) return false;
+    size_t i = 0u;
+    while (pre[i] != '\0') {
+        if (i >= n || (uint32_t)s[i] > 0x7Fu) return false;
+        if (sb_win_apps_ascii_lower_u8((uint8_t)s[i]) !=
+            sb_win_apps_ascii_lower_u8((uint8_t)pre[i])) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+
+// True when `target` (already stripped of any `\\?\` prefix, with no `.` or `..` segments)
+// resides strictly inside a Windows system binary or installer subdirectory of `windir`.
+static inline bool sb_win_desktop_lnk_under_sysdir_w(
+    const wchar_t *target, size_t target_len, const wchar_t *windir
+) {
+    if (!target || !windir || !windir[0]) return false;
+    size_t wlen = wcslen(windir);
+    size_t wi = 0u;
+    if (wlen >= 4u && windir[0] == L'\\' && windir[1] == L'\\' &&
+        (windir[2] == L'?' || windir[2] == L'.') && windir[3] == L'\\') {
+        wi = 4u;
+    }
+    while (wlen > wi && sb_win_apps_is_sep_w(windir[wlen - 1u])) wlen--;
+    if (wlen <= wi) return false;
+
+    size_t ti = 0u;
+    while (wi < wlen) {
+        if (ti >= target_len) return false;
+        bool ws = sb_win_apps_is_sep_w(windir[wi]);
+        bool ts = sb_win_apps_is_sep_w(target[ti]);
+        if (ws != ts) return false;
+        if (ws) {
+            while (wi < wlen && sb_win_apps_is_sep_w(windir[wi])) wi++;
+            while (ti < target_len && sb_win_apps_is_sep_w(target[ti])) ti++;
+        } else {
+            if (sb_win_apps_lower_w(windir[wi]) != sb_win_apps_lower_w(target[ti])) return false;
+            wi++;
+            ti++;
+        }
+    }
+    if (ti >= target_len || !sb_win_apps_is_sep_w(target[ti])) return false;
+    while (ti < target_len && sb_win_apps_is_sep_w(target[ti])) ti++;
+
+    size_t seg_start = ti;
+    while (ti < target_len && !sb_win_apps_is_sep_w(target[ti])) ti++;
+    if (ti >= target_len || ti == seg_start) return false; // must have a child below the subdir
+    size_t seg_len = ti - seg_start;
+
+    static const char *const kSysDirs[] = {
+        "system32", "syswow64", "sysarm32", "sysnative", "winsxs", "installer",
+    };
+    for (size_t i = 0u; i < sizeof(kSysDirs) / sizeof(kSysDirs[0]); i++) {
+        if (sb_win_apps_span_eq_ascii_ci_w(target + seg_start, seg_len, kSysDirs[i])) return true;
+    }
+    return false;
+}
+
+// True when a `.exe` basename is a shell, script host, system/host utility, or installer/uninstaller
+// that should not be indexed from a Desktop `.lnk`. Keeps `wt.exe`, PWA proxies, and Squirrel's
+// `update.exe` (validated separately for `--processStart`) eligible.
+static inline bool sb_win_desktop_lnk_is_blocked_exe_w(const wchar_t *base, size_t base_len) {
+    if (!base || base_len == 0u) return true;
+    if (sb_win_apps_span_starts_ascii_ci_w(base, base_len, "uninstall")) return true;
+    if (base_len > 5u && sb_win_apps_span_starts_ascii_ci_w(base, base_len, "unins") &&
+        sb_win_apps_is_digit_w(base[5])) {
+        return true;
+    }
+    static const char *const kBlocked[] = {
+        // Shells and script hosts.
+        "cmd.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe",
+        "conhost.exe", "openconsole.exe", "wscript.exe", "cscript.exe", "mshta.exe",
+        "wsl.exe", "wslg.exe", "bash.exe", "sh.exe",
+        "python.exe", "pythonw.exe", "py.exe", "pyw.exe", "node.exe", "bun.exe",
+        "autohotkey.exe", "autohotkey64.exe", "autohotkey32.exe",
+        // Built-in Windows system, admin, and host binaries.
+        "rundll32.exe", "regsvr32.exe", "msiexec.exe", "explorer.exe",
+        "control.exe", "mmc.exe", "svchost.exe", "taskmgr.exe",
+        "regedit.exe", "reg.exe", "hh.exe", "certutil.exe",
+        "bitsadmin.exe", "schtasks.exe", "shutdown.exe", "dllhost.exe",
+        "wmic.exe", "forfiles.exe", "pcalua.exe", "helpctr.exe", "iexplore.exe",
+        // Installers, uninstallers, and standalone updaters.
+        "uninst.exe", "unwise.exe", "setup.exe", "install.exe", "updater.exe",
+    };
+    for (size_t i = 0u; i < sizeof(kBlocked) / sizeof(kBlocked[0]); i++) {
+        if (sb_win_apps_span_eq_ascii_ci_w(base, base_len, kBlocked[i])) return true;
+    }
+    return false;
+}
+
+// Pure path-level filter for Desktop / Public Desktop `.lnk` targets. Accepts only local
+// drive-rooted `.exe` paths (`X:\...`, `X:/...`, `\\?\X:\...`) without device-namespace prefixes,
+// alternate data streams, or `.`/`..` segments, excluding Windows system subdirectories and
+// blocked shell/host/uninstaller binaries. Callers must still verify the drive is not DRIVE_REMOTE
+// and that the target exists on disk as a non-directory file.
+static inline bool sb_win_desktop_lnk_target_allowed_w(
+    const wchar_t *target, const wchar_t *windir
+) {
+    if (sb_win_cat_guard_drive_index_w(target) < 0) return false;
+    size_t len = wcslen(target);
+    size_t off = 0u;
+    if (len >= 4u && target[0] == L'\\' && target[1] == L'\\' && target[3] == L'\\') {
+        if (target[2] != L'?') return false; // reject `\\.\` device namespace
+        off = 4u;
+    }
+    const wchar_t *body = target + off;
+    size_t blen = len - off;
+    if (blen < 3u) return false;
+
+    size_t base_start = 3u;
+    size_t seg_start = 3u;
+    for (size_t i = 3u; i <= blen; i++) {
+        bool at_end = (i == blen);
+        if (!at_end && body[i] == L':') return false; // reject alternate data streams
+        if (at_end || sb_win_apps_is_sep_w(body[i])) {
+            size_t slen = i - seg_start;
+            if ((slen == 1u && body[seg_start] == L'.') ||
+                (slen == 2u && body[seg_start] == L'.' && body[seg_start + 1u] == L'.')) {
+                return false;
+            }
+            if (!at_end) {
+                seg_start = i + 1u;
+                base_start = i + 1u;
+            }
+        }
+    }
+
+    size_t base_len = blen - base_start;
+    const wchar_t *base = body + base_start;
+    if (base_len <= 4u) return false;
+    if (!sb_win_apps_span_eq_ascii_ci_w(base + (base_len - 4u), 4u, ".exe")) return false;
+    if (sb_win_desktop_lnk_under_sysdir_w(body, blen, windir)) return false;
+    if (sb_win_desktop_lnk_is_blocked_exe_w(base, base_len)) return false;
+    return true;
+}
+
+// True when a Desktop `.lnk` duplicates an already-indexed app (Start Menu, packaged app, system
+// tool, or earlier user-Desktop shortcut). A shortcut with its own non-empty arguments and a
+// distinct title and dedup key (such as a second browser profile) is kept.
+static inline bool sb_win_desktop_lnk_is_duplicate(
+    bool bid_seen, bool title_seen, bool target_seen,
+    bool squirrel_target_seen, bool has_args
+) {
+    if (bid_seen || title_seen || squirrel_target_seen) return true;
+    return !has_args && target_seen;
 }

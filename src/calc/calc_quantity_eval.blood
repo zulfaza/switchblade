@@ -4,7 +4,8 @@ namespace switchblade
 
 /// Units met while reading one expression. Without rates the text is plain arithmetic and has no units.
 /// `worked` is set by a fraction of a unit or by units that cancel, which one lone amount does not have.
-priv struct CalcUnitScope { lower: str, rates: Option<RateTable>, units: Vec<CalcUnit>, worked: bool = false, in_args: bool = false, style: NumberStyle = NumberStyle.CommaDot }
+/// `points` reads `pt` as the CSS point instead of the pint.
+priv struct CalcUnitScope { lower: str, rates: Option<RateTable>, units: Vec<CalcUnit>, worked: bool = false, in_args: bool = false, points: bool = false, style: NumberStyle = NumberStyle.CommaDot }
 
 /// The unit written at some place, what its value scales by, and where the text ends. Units that cancel
 /// (`km/km`) leave none.
@@ -18,7 +19,7 @@ priv fn calc_unit_word_at(raw: str, lower: str, at: u64, rates: RateTable) -> Op
     let token = conv_parse_unit_token(lower, at) ?? return .None
     if token.end < lower.len() && (lower.byte(token.end) == '(' || lower.byte(token.end) == '_') { return .None }
     let written = conv_raw_token_text(raw, lower, at)
-    let name = conv_case_bit_unit(written) ?? conv_case_family_unit(written) ?? token.text
+    let name = conv_case_source_name(written, token.text)
     let unit = conv_lookup_with(name, rates) ?? return .None
     if conv_fx_source_needs_explicit_target(unit, written) || calc_kind_dims(unit.kind) is .None { return .None }
     .Some((unit, token.end))
@@ -90,6 +91,10 @@ priv fn calc_scan_unit_at(raw: str, scope: CalcUnitScope, at: u64) -> Option<Cal
         let minute = conv_match("min") ?? return .None
         return .Some(CalcUnitText { scale: 1.0, unit: .Some(calc_unit_of(minute)), end: at + 1 })
     }
+    if scope.points && calc_match_word_at(scope.lower, at, "pt") {
+        let point = conv_match("csspt") ?? return .None
+        return .Some(CalcUnitText { scale: 1.0, unit: .Some(calc_unit_of(point)), end: at + 2 })
+    }
     calc_unit_expr_at(raw, scope.lower, at, rates)
 }
 
@@ -155,7 +160,7 @@ priv fn calc_scan_quantity(raw: str, mut scope: CalcUnitScope, at: u64, mut toke
             }
         }
         let span = calc_scan_decimal_in(raw, at, true, !scope.in_args, scope.style) ?? return .None
-        let (value, digits_end) = calc_scan_exponent(raw, at, span) ?? (calc_parse_span(raw, at, span, 0) ?? return .None, span.end)
+        let (value, digits_end) = calc_scan_exponent(raw, at, span) ?? (calc_parse_span(raw, at, span, span.end, 0) ?? return .None, span.end)
         let text = calc_scan_unit_at(raw, scope, skip_spaces(raw, digits_end)) ?? return .None
         calc_push_amount(mut scope, mut tokens, CalcAmountText { at, value, unit: text.clone() })
         return .Some(text.end)
@@ -194,9 +199,14 @@ priv fn calc_eval_quantity(text: str, rates: RateTable) -> Option<CalcQuantity> 
     if q.form is CalcForm.Number { .None } else { .Some(q) }
 }
 
-/// Evaluate `text` with or without units.
+/// Evaluate `text` with or without units. A `pt` that fits no volume is a CSS point: `12 pt + 4 px`.
 priv fn calc_eval_amount(text: str, rates: RateTable) -> Option<CalcQuantity> {
-    let scope = CalcUnitScope { lower: std.text.lower(text), rates: .Some(rates.clone()), units: [] }
+    if calc_eval_amount_in(text, rates, false) is .Some(q) { return .Some(q) }
+    if std.text.contains(std.text.lower(text), "pt") { calc_eval_amount_in(text, rates, true) } else { .None }
+}
+
+priv fn calc_eval_amount_in(text: str, rates: RateTable, points: bool) -> Option<CalcQuantity> {
+    let scope = CalcUnitScope { lower: std.text.lower(text), rates: .Some(rates.clone()), units: [], points }
     if scope.lower.len() != text.len() { return .None }
     let tokens = tokenize_in(text, mut scope) ?? return .None
     if tokens.len() == 0 { return .None }
@@ -301,7 +311,7 @@ priv fn eval_quantity(query: str, rates: RateTable) -> Option<ConvertAnswer> {
 /// Answer arithmetic on the units and money in `text`, whatever the plain calculator makes of it.
 priv fn eval_typed(text: str, rates: RateTable) -> Option<ConvertAnswer> {
     let first = text[0..(find_byte_at(text, ' ', 0) ?? text.len())]
-    if !calc_quantity_may_start(text) || calc_looks_like_date(text) || calc_is_date_token(first, false) { return .None }
+    if !calc_quantity_may_start(text) || calc_looks_like_date(text) || calc_is_date_token(first) { return .None }
     if calc_quantity_compare(text, rates) is .Some(ans) { return .Some(ans) }
     if calc_eval_quantity(text, rates) is .Some(q) { return if q.form is CalcForm.Amount { .None } else { .Some(calc_quantity_answer(text, q, rates)) } }
     if calc_split_target(text, rates) is .Some((source, target)) {

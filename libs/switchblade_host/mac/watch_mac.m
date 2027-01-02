@@ -25,7 +25,7 @@
 #include "switchblade_mac_util.h"
 #include "watch_paths.h"
 
-#define WATCH_APPS_TSV_CAP  262144u   // 256 KiB: the old 128 KiB buffer silently truncated big catalogs
+#define WATCH_APPS_TSV_CAP  1048576u  // 1 MiB: matches HostReadOp.ScanApps / WatchDrainApps
 #define WATCH_FILES_TSV_CAP 131072u
 #define WATCH_FILE_SET_CAP  1024u
 #define WATCH_MAX_DEPTH     7u

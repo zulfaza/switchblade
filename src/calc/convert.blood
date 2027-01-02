@@ -154,13 +154,13 @@ priv fn conv_match_with(name: str, rates: RateTable) -> Option<ConvUnit> {
 }
 
 /// Resolve a unit word: core/physical exact and trailing-"s" plurals win (so `5 kgs` stays mass
-/// and `2 cups` stays volume; slashed symbols and `ts` are never plural-stripped), then exact
+/// and `2 cups` stays volume; slashed symbols, `ts` and `ss` are never plural-stripped), then exact
 /// 3-letter extra fiat codes (never plural-stripped).
 priv fn conv_lookup_with(word: str, rates: RateTable) -> Option<ConvUnit> {
     if conv_match_core_with(word, rates) is .Some(unit) {
         return Option<ConvUnit>.Some(unit)
     }
-    if word.len() > 1 && word.byte(word.len() - 1) == 's' && word != "ts" && !std.text.contains(word, "/") {
+    if word.len() > 1 && word.byte(word.len() - 1) == 's' && word != "ts" && word != "ws" && word != "ss" && !std.text.contains(word, "/") {
         if conv_match_core_with(word[0..word.len() - 1].clone(), rates) is .Some(unit) {
             return Option<ConvUnit>.Some(unit)
         }
@@ -180,10 +180,10 @@ priv fn conv_parse_number_in(s: str, at: u64, style: NumberStyle) -> Option<Conv
         i = i + 1
     }
     let span = calc_scan_decimal_in(s, i, false, true, style) ?? return .None
-    let mag = calc_parse_span(s, i, span, 0) ?? return .None
-    if !is_finite_f64(mag) { return .None }
+    let end = calc_scan_exp(s, span.end)
+    let mag = calc_parse_span(s, i, span, end, 0) ?? return .None
     let value: f64 = if negative { -mag } else { mag }
-    .Some(ConvNumber { value, end: span.end })
+    .Some(ConvNumber { value, end })
 }
 
 priv fn conv_parse_token(s: str, at: u64) -> Option<ConvToken> {
@@ -232,10 +232,12 @@ priv fn conv_is_partial_sep(tail: str) -> bool {
     }
 }
 
-priv const CONV_PFX_MASS: [(str, str); 11] = [
+priv const CONV_PFX_MASS: [(str, str); 16] = [
     ("ounces", "oz"), ("oz", "oz"), ("kilograms", "kg"), ("kg", "kg"),
     ("pounds", "lb"), ("lbs", "lb"), ("grams", "g"), ("milligrams", "mg"),
     ("mg", "mg"), ("stones", "st"), ("tonnes", "tonne"),
+    ("short tons", "short ton"), ("us tons", "short ton"),
+    ("long tons", "long ton"), ("imperial tons", "long ton"), ("uk tons", "long ton"),
 ]
 priv const CONV_PFX_LENGTH: [(str, str); 20] = [
     ("kilometers", "km"), ("kilometres", "km"), ("km", "km"),
@@ -437,7 +439,7 @@ priv fn conv_parse_query(raw: str, lower: str, rates: RateTable, default_currenc
     let src_at = skip_spaces(lower, num.end)
     let src = conv_parse_unit_token(lower, src_at) ?? return Option<ConvQuery>.None
     let raw_src = conv_raw_token_text(raw, lower, src_at)
-    let src_name = conv_case_bit_unit(raw_src) ?? conv_case_family_unit(raw_src) ?? src.text
+    let src_name = conv_case_source_name(raw_src, src.text)
     let from_unit = conv_lookup_with(src_name, rates) ?? return Option<ConvQuery>.None
     let need_explicit = conv_fx_source_needs_explicit_target(from_unit, raw_src)
     let after = skip_spaces(lower, src.end)
@@ -474,9 +476,7 @@ priv fn conv_tail_query(raw: str, lower: str, num: ConvNumber, from_unit: ConvUn
     if skip_spaces(lower, dst.end) != lower.len() {
         return Option<ConvQuery>.None
     }
-    let raw_dst = conv_raw_token_text(raw, lower, after_sep_sp)
-    let cased = if from_unit.kind is ConvKind.Data { conv_case_bit_unit(raw_dst) } else { conv_case_family_unit(raw_dst) }
-    let dst_name = cased ?? dst.text
+    let dst_name = conv_case_target_name(from_unit.kind, raw, lower, after_sep_sp) ?? dst.text
     let to_unit = conv_resolve_target(from_unit, dst_name, rates, !need_explicit) ?? return Option<ConvQuery>.None
     conv_query(num.value, from_unit, to_unit, false)
 }
@@ -548,12 +548,14 @@ priv fn conv_money_precise(v: f64) -> str {
     if sub == "0" { fmt_sci(v, 3) } else { sub }
 }
 
-/// Whether `query` at `lead` can start a conversion: a digit, sign, decimal point, `(`, or currency symbol.
+/// Whether `query` at `lead` can start a conversion: a digit, sign, decimal point, `(`, currency
+/// symbol, or angle constant (`pi`/`π`/`tau`/`τ`).
 @budget(max_heap_allocs: 0)
 priv fn conv_number_start(query: str, lead: u64) -> bool {
     let b = query.byte(lead)
     std.text.is_ascii_digit(b) || b == '-' || b == '+' || b == '.' || b == '('
         || conv_currency_symbol_at(query, lead) is .Some
+        || conv_const_start(query, lead)
 }
 
 /// Quote day for one non-USD currency or crypto leg, or 0 when built in or undated.
@@ -713,7 +715,7 @@ priv fn eval_convert_single(query: str, rates: RateTable, default_currency: str,
         return Option<ConvertAnswer>.Some(ConvertAnswer { title: crypto_title, subtitle, copy_text: crypto_copy, category, note, money: true })
     }
     let copy_text: str = if post_tail.len() > 0 {
-        conv_format(result)
+        conv_exact_pow10_post_tail(text, lower, parts.to, rates, marks.typed) ?? conv_format(result)
     } else if exact_lit {
         conv_exact_pow10(lower, parts.from, parts.to, marks.typed) ?? conv_format(result)
     } else {

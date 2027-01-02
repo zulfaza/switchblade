@@ -521,6 +521,57 @@ test "Storage Back promotes a reranked parked scan, restores selection by name, 
     }
 }
 
+test "Storage Back restores selection by name when a parked parent scan finishes" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Storage, false)
+            st.headless = false
+            let now_s = now_epoch_s()
+
+            st.storage.cache_put(storage_cache_fixture("/Users/fixture/Docs", "Docs", 200), true, now_s)
+            st.storage.page = StoragePage { path: "/Users/fixture", title: "Home", status: .Scanning }
+            st.storage.request = 62
+            app_storage_update_at(mut st, mut vs, "62\tscan\t300\t2\t0\t68000000000\tDocs\nrow\t200\t1\tDocs\nrow\t100\t1\tMusic\n", now_s)
+            st.selected = 0
+            st.scroll_y = 999.0
+            st.storage.page.track_selection = true
+
+            // Open cached Docs, then let the parked Home scan rerank and complete into the cache.
+            app_storage_folder(mut st, mut vs, host, StoragePage { path: "/Users/fixture/Docs", title: "Docs" })
+            assert st.storage.request == 62 && st.storage.background is .Some
+            app_storage_update_at(mut st, mut vs, "62\tdone\t700\t4\t0\t68000000000\t2\nrow\t500\t1\tMusic\t11\t31\nrow\t200\t1\tDocs\t11\t32\n", now_s)
+            assert st.storage.request == 0 && st.storage.background is .None
+
+            app_storage_back(mut st, mut vs, host)
+            assert st.storage.page.status == StorageStatus.Ready
+            assert st.selected == 1 && st.storage.page.track_selection && st.scroll_y == 0.0
+            let row = st.storage.page.visible[st.selected]
+            assert st.storage.page.rows[row].item.name == "Docs"
+
+            // Marking the restored selection queues Docs rather than the new top row.
+            app_handle_key(mut st, mut vs, host, 'd', MOD_CMD, 100)
+            app_handle_key(mut st, mut vs, host, 'l', MOD_CMD, 200)
+            assert st.storage.cleanup.reviewing && st.storage.cleanup.marks.len() == 1
+            assert st.storage.cleanup.marks[0].path == "/Users/fixture/Docs"
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 300)
+
+            // When the opened folder is absent from the finished scan, Back resets to row 0.
+            st.storage.page = StoragePage { path: "/Users/fixture", title: "Home", status: .Scanning }
+            st.storage.request = 63
+            app_storage_update_at(mut st, mut vs, "63\tscan\t300\t2\t0\t68000000000\tDocs\nrow\t200\t1\tDocs\nrow\t100\t1\tMusic\n", now_s)
+            st.selected = 0
+            st.scroll_y = 500.0
+            st.storage.page.track_selection = true
+            app_storage_folder(mut st, mut vs, host, StoragePage { path: "/Users/fixture/Docs", title: "Docs" })
+            app_storage_update_at(mut st, mut vs, "63\tdone\t500\t3\t0\t68000000000\t1\nrow\t500\t1\tMusic\t11\t31\n", now_s)
+            app_storage_back(mut st, mut vs, host)
+            assert st.selected == 0 && !st.storage.page.track_selection && st.scroll_y == 0.0
+        }
+    }
+}
+
 test "Storage Rescan evicts cached descendants and ancestors while keeping outside folders" {
     provide { std.sys.Host } {
         provide { AppTest } {
@@ -566,4 +617,80 @@ test "Storage Rescan evicts cached descendants and ancestors while keeping outsi
             assert st.storage.cache_get("/Users/fixture/Downloads", true, after) is .None
         }
     }
+}
+
+test "Storage Rescan invalidates ancestor Back-history pages across nested folders (#2047)" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Storage, false)
+            st.headless = false
+            let now = now_epoch_s()
+
+            // Complete Home, drill into Downloads, and confirm unchanged Back stays instant.
+            st.storage.page = StoragePage { path: "/Users/fixture", title: "Home" }
+            st.storage.request = 1
+            app_storage_update_at(mut st, mut vs, "1\tdone\t1000\t3\t0\t68000000000\t1\nrow\t1000\t1\tDownloads\t11\t20\n", now)
+            st.storage.cache_put(storage_cache_fixture("/Users/fixture/Documents", "Documents", 250), true, now)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+            assert st.storage.page.path == "/Users/fixture/Downloads"
+            st.storage.request = 2
+            app_storage_update_at(mut st, mut vs, "2\tdone\t1000\t2\t0\t68000000000\t1\nrow\t1000\t1\tArchives\t11\t21\n", now)
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 120)
+            assert st.storage.page.path == "/Users/fixture" && st.storage.page.status == StorageStatus.Ready && st.storage.page.total == 1000
+
+            // Drill two levels deep: Home -> Downloads -> Archives.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 140)
+            assert st.storage.page.path == "/Users/fixture/Downloads" && st.storage.page.status == StorageStatus.Ready
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 160)
+            assert st.storage.page.path == "/Users/fixture/Downloads/Archives" && st.storage.parents.len() == 2
+            st.storage.request = 3
+            app_storage_update_at(mut st, mut vs, "3\tdone\t1000\t1\t0\t68000000000\t1\nrow\t1000\t0\tdata.bin\t11\t22\n", now)
+
+            // Rescan Archives and finish with a larger size. Both ancestors in cache and
+            // Back history are invalidated while the unrelated sibling stays cached.
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 200)
+            let after = now_epoch_s()
+            assert st.storage.cache_get("/Users/fixture", true, after) is .None
+            assert st.storage.cache_get("/Users/fixture/Downloads", true, after) is .None
+            assert st.storage.cache_get("/Users/fixture/Documents", true, after) is .Some
+            assert st.storage.parents[0].page.status == StorageStatus.Scanning && st.storage.parents[0].page.scanned_at_s == 0
+            assert st.storage.parents[1].page.status == StorageStatus.Scanning && st.storage.parents[1].page.scanned_at_s == 0
+            st.storage.request = 4
+            app_storage_update_at(mut st, mut vs, "4\tdone\t50000\t1\t0\t68000000000\t1\nrow\t50000\t0\tdata.bin\t11\t22\n", after)
+
+            // Back to Downloads must not restore the stale 1000-byte page as Ready.
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 300)
+            assert st.storage.page.path == "/Users/fixture/Downloads" && st.storage.page.status != StorageStatus.Ready
+            st.storage.request = 5
+            app_storage_update_at(mut st, mut vs, "5\tdone\t50000\t2\t0\t68000000000\t1\nrow\t50000\t1\tArchives\t11\t21\n", after)
+            assert st.storage.page.status == StorageStatus.Ready && st.storage.page.total == 50000
+
+            // Back again to Home must also refresh instead of restoring the stale 1000-byte page.
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 400)
+            assert st.storage.page.path == "/Users/fixture" && st.storage.page.status != StorageStatus.Ready
+            st.storage.request = 6
+            app_storage_update_at(mut st, mut vs, "6\tdone\t50000\t3\t0\t68000000000\t1\nrow\t50000\t1\tDownloads\t11\t20\n", after)
+            assert st.storage.page.status == StorageStatus.Ready && st.storage.page.total == 50000
+        }
+    }
+
+    // Firmlink alias invalidation also marks Data volume and matching ancestors stale in parents,
+    // without disturbing unrelated history entries.
+    let s = StorageState {}
+    let t0: i64 = 1_700_000_000
+    let disk = storage_cache_fixture(STORAGE_DISK, "Data volume", 900)
+    disk.scanned_at_s = t0
+    let home = storage_cache_fixture("/Users/fixture", "Home", 500)
+    home.scanned_at_s = t0
+    let other = storage_cache_fixture("/Users/other", "other", 123)
+    other.scanned_at_s = t0
+    s.parents.push(StorageBack { page: disk, query: "", selected: 0, scroll: 0.0 })
+    s.parents.push(StorageBack { page: home, query: "", selected: 0, scroll: 0.0 })
+    s.parents.push(StorageBack { page: other, query: "", selected: 0, scroll: 0.0 })
+    s.cache_invalidate_path("$STORAGE_DISK/Users/fixture/Downloads")
+    assert s.parents[0].page.status == StorageStatus.Scanning && s.parents[0].page.scanned_at_s == 0
+    assert s.parents[1].page.status == StorageStatus.Scanning && s.parents[1].page.scanned_at_s == 0
+    assert s.parents[2].page.status == StorageStatus.Ready && s.parents[2].page.scanned_at_s == t0
 }

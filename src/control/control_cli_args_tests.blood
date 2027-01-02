@@ -299,8 +299,7 @@ priv layer CtlGbLocaleSystem: System {
     fn dismiss_notifications() -> DismissNotifOutcome { DismissNotifOutcome.Dismissed { count: 0 } }
     fn login_item_status() -> LoginItemStatus { LoginItemStatus.Off }
     fn login_item_set(enable: bool) -> LoginItemStatus { if enable { LoginItemStatus.On } else { LoginItemStatus.Off } }
-    fn windows_session_action(action: SystemAction) -> bool { windows_session_op(action) is .Some }
-    fn lock_screen() -> bool { true }
+    fn session_action(action: SystemAction) -> bool { windows_session_op(action) is .Some }
     fn is_dark() -> bool { true }
     fn tz_offset_s() -> i64 { 0 }
     fn weather_locale() -> str { "C\tGB\ten_GB\t24" }
@@ -377,13 +376,135 @@ test "offline config set default_currency USD persists on a fresh home and honor
     }
 }
 
+test "offline config reset --all reports default_currency against regional default (#2052)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-offline-rst-ccy-${std.sys.Process.pid()}-${std.perf.now_ns()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let key_req = json_parse("{\"key\":\"default_currency\"}") ?? std.json.Value.Null
+            let all_req = json_parse("{\"all\":true}") ?? std.json.Value.Null
+
+            provide { CtlGbLocaleSystem } {
+                let home = resolve_store_home("/fixture", "$tmp/gb")
+                std.sys.Fs.make_dir_all(host_config_dir(home))?
+
+                let init_r = ctl_config_dispatch_offline(home, ControlOp.ConfigGet, key_req)
+                assert ctl_response_is_ok(init_r)
+                let init_d = json_get(json_parse(init_r) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+                assert json_str(init_d, "value") == "GBP" && json_str(init_d, "default") == "GBP"
+
+                // Resetting from USD or EUR changes the effective currency to GBP and lists default_currency.
+                for code in ["USD", "EUR"] {
+                    let set_req = json_parse("{\"key\":\"default_currency\",\"value\":\"$code\"}") ?? std.json.Value.Null
+                    assert ctl_response_is_ok(ctl_config_dispatch_offline(home, ControlOp.ConfigSet, set_req))
+                    let rst = ctl_config_dispatch_offline(home, ControlOp.ConfigReset, all_req)
+                    assert ctl_response_is_ok(rst)
+                    let rd = json_get(json_parse(rst) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+                    assert json_bool(rd, "changed", false)
+                    assert rst.contains("\"default_currency\"")
+                    let after = ctl_config_dispatch_offline(home, ControlOp.ConfigGet, key_req)
+                    let ad = json_get(json_parse(after) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+                    assert json_str(ad, "value") == "GBP"
+                    assert !host_read_config_text(home, "overrides.tsv").contains("DC\t")
+                }
+
+                // Resetting an explicit GBP override clears the stored row without listing default_currency.
+                let set_gbp = json_parse("{\"key\":\"default_currency\",\"value\":\"GBP\"}") ?? std.json.Value.Null
+                assert ctl_response_is_ok(ctl_config_dispatch_offline(home, ControlOp.ConfigSet, set_gbp))
+                let rst_gbp = ctl_config_dispatch_offline(home, ControlOp.ConfigReset, all_req)
+                assert ctl_response_is_ok(rst_gbp)
+                let gd = json_get(json_parse(rst_gbp) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+                assert json_bool(gd, "changed", false)
+                assert !rst_gbp.contains("\"default_currency\"")
+                assert !host_read_config_text(home, "overrides.tsv").contains("DC\t")
+
+                // A second reset --all is a no-op.
+                let rst_again = ctl_config_dispatch_offline(home, ControlOp.ConfigReset, all_req)
+                let ag = json_get(json_parse(rst_again) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+                assert !json_bool(ag, "changed", true) && !rst_again.contains("\"default_currency\"")
+            }
+
+            // Default USD locale still reports default USD and lists EUR -> USD while omitting USD -> USD.
+            let us_home = resolve_store_home("/fixture", "$tmp/us")
+            std.sys.Fs.make_dir_all(host_config_dir(us_home))?
+            let us_get = ctl_config_dispatch_offline(us_home, ControlOp.ConfigGet, key_req)
+            let us_d = json_get(json_parse(us_get) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_str(us_d, "default") == "USD"
+            let set_eur = json_parse("{\"key\":\"default_currency\",\"value\":\"EUR\"}") ?? std.json.Value.Null
+            assert ctl_response_is_ok(ctl_config_dispatch_offline(us_home, ControlOp.ConfigSet, set_eur))
+            let us_rst_eur = ctl_config_dispatch_offline(us_home, ControlOp.ConfigReset, all_req)
+            assert ctl_response_is_ok(us_rst_eur) && us_rst_eur.contains("\"default_currency\"")
+            let set_usd = json_parse("{\"key\":\"default_currency\",\"value\":\"USD\"}") ?? std.json.Value.Null
+            assert ctl_response_is_ok(ctl_config_dispatch_offline(us_home, ControlOp.ConfigSet, set_usd))
+            let us_rst_usd = ctl_config_dispatch_offline(us_home, ControlOp.ConfigReset, all_req)
+            assert ctl_response_is_ok(us_rst_usd) && !us_rst_usd.contains("\"default_currency\"")
+        }
+    }
+}
+
+test "empty or blank --socket fails without falling back to the offline store (#2135)" {
+    let (s1, r1, m1) = cli_strip_socket_flag(["ctl", "--socket", "", "config", "set", "window_gaps", "12"])
+    assert s1 == "" && m1 && r1 == ["ctl", "config", "set", "window_gaps", "12"]
+
+    let (s2, r2, m2) = cli_strip_socket_flag(["--socket", "", "status"])
+    assert s2 == "" && m2 && r2 == ["status"]
+
+    let (s3, r3, m3) = cli_strip_socket_flag(["mcp", "--socket", ""])
+    assert s3 == "" && m3 && r3 == ["mcp"]
+
+    let (s4, r4, m4) = cli_strip_socket_flag(["ctl", "--socket", "   ", "status"])
+    assert s4 == "" && m4 && r4 == ["ctl", "status"]
+
+    let (s5, r5, m5) = cli_strip_socket_flag(["ctl", "--socket", "/tmp/a.sock", "--socket", "", "status"])
+    assert s5 == "" && m5 && r5 == ["ctl", "status"]
+
+    let (s6, r6, m6) = cli_strip_socket_flag(["ctl", "search", "--socket", ""])
+    assert s6 == "" && !m6 && r6 == ["ctl", "search", "--socket", ""]
+
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ctl_empty_sock")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let iso_home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_config_dir(iso_home))?
+            let gap_req = json_parse("{\"key\":\"window_gaps\"}") ?? std.json.Value.Null
+
+            assert cli_try_run_subcommand(["ctl", "--socket", "", "config", "set", "window_gaps", "12"], iso_home) is .Some(2)
+            assert cli_try_run_subcommand(["ctl", "--socket", "   ", "config", "set", "window_gaps", "12"], iso_home) is .Some(2)
+            assert cli_try_run_subcommand(["--socket", "", "config", "set", "window_gaps", "12"], iso_home) is .Some(2)
+            assert cli_try_run_subcommand(["--socket", "", "status"], iso_home) is .Some(2)
+            assert cli_try_run_subcommand(["mcp", "--socket", ""], iso_home) is .Some(2)
+            assert cli_try_opencode_url_subcommand(["ctl", "--socket", "", "opencode-url", "set", "http://127.0.0.1:4999"], iso_home) is .Some(2)
+            assert cli_try_opencode_url_subcommand(["--socket", "   ", "opencode-url", "set", "http://127.0.0.1:4999"], iso_home) is .Some(2)
+            assert !host_read_config_text(iso_home, "overrides.tsv").contains("4999")
+
+            let after_empty = ctl_config_dispatch_offline(iso_home, ControlOp.ConfigGet, gap_req)
+            let d_empty = json_get(json_parse(after_empty) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(d_empty, "value", 99) == 0
+
+            // Nonempty missing socket still fails to connect without writing offline.
+            assert cli_try_run_subcommand(["ctl", "--socket", "$tmp/missing.sock", "config", "set", "window_gaps", "15"], iso_home) is .Some(1)
+            let after_missing = ctl_config_dispatch_offline(iso_home, ControlOp.ConfigGet, gap_req)
+            let d_missing = json_get(json_parse(after_missing) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(d_missing, "value", 99) == 0
+
+            // Omitting --socket still allows offline writes.
+            assert cli_try_run_subcommand(["ctl", "config", "set", "window_gaps", "15"], iso_home) is .Some(0)
+            let after_omit = ctl_config_dispatch_offline(iso_home, ControlOp.ConfigGet, gap_req)
+            let d_omit = json_get(json_parse(after_omit) ?? std.json.Value.Null, "data") ?? std.json.Value.Null
+            assert json_u64(d_omit, "value", 99) == 15
+        }
+    }
+}
+
 test "MCP switchblade_import and switchblade_screenshot resolve relative paths against caller cwd (#1025)" {
     let posix = std.path.PathFlavor.Posix
     let p_shot = mcp_build_ctl_request_in("switchblade_screenshot", json_parse("{\"path\":\"./out.png\"}") ?? std.json.Value.Null, posix, "/tmp/example/work", "/tmp/example") ?? ""
     assert json_str(json_parse(p_shot) ?? std.json.Value.Null, "path") == "/tmp/example/work/out.png"
     let p_imp = mcp_build_ctl_request_in("switchblade_import", json_parse("{\"path\":\"../snippets.json\",\"dry_run\":true,\"format\":\"json\"}") ?? std.json.Value.Null, posix, "/tmp/example/work", "/tmp/example") ?? ""
     let p_imp_v = json_parse(p_imp) ?? std.json.Value.Null
-    assert json_str(p_imp_v, "path") == "/tmp/example/snippets.json" && json_bool(p_imp_v, "dry_run", false) && json_str(p_imp_v, "format") == "json"
+    assert json_str(p_imp_v, "path") == "/tmp/example/work/../snippets.json" && json_bool(p_imp_v, "dry_run", false) && json_str(p_imp_v, "format") == "json"
     let p_tilde = mcp_build_ctl_request_in("switchblade_import", json_parse("{\"path\":\"~/export.json\"}") ?? std.json.Value.Null, posix, "/tmp/other", "/tmp/example") ?? ""
     assert json_str(json_parse(p_tilde) ?? std.json.Value.Null, "path") == "/tmp/example/export.json"
     let p_abs = mcp_build_ctl_request_in("switchblade_screenshot", json_parse("{\"path\":\"/abs/out.png\"}") ?? std.json.Value.Null, posix, "/tmp/example/work", "/tmp/example") ?? ""

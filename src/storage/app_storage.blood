@@ -158,6 +158,10 @@ priv fn app_storage_request(mut st: LauncherState, host: HostHandle, now_s: i64,
 }
 
 priv fn app_storage_open_at(mut st: LauncherState, host: HostHandle, move next: StoragePage, now_s: i64) needs { System } {
+    if st.storage.cleanup.moving && st.storage.request != 0 {
+        st.dirty = true
+        return ()
+    }
     let key = storage_cache_key(next.path)
     if st.storage.request != 0 && !st.storage.cleanup.moving {
         if st.storage.background is .Some(bg) && storage_cache_key(bg.path) == key {
@@ -179,9 +183,7 @@ priv fn app_storage_open_at(mut st: LauncherState, host: HostHandle, move next: 
         }
     }
     if st.storage.cache_get(next.path, st.is_live(), now_s) is .Some(cached) {
-        if st.storage.cleanup.moving {
-            app_storage_stop(mut st, host)
-        } else if st.storage.request != 0 && st.storage.background is .None {
+        if st.storage.request != 0 && st.storage.background is .None {
             // Keep an in-flight scan alive while browsing an already-cached page.
             st.storage.background = .Some(st.storage.page.clone())
         }
@@ -198,6 +200,11 @@ priv fn app_storage_open_at(mut st: LauncherState, host: HostHandle, move next: 
 
 priv fn app_storage_enter_at(mut st: LauncherState, host: HostHandle, now_s: i64) needs { System } {
     st.storage.sync_mode(st.is_live())
+    if st.storage.cleanup.moving && st.storage.request != 0 {
+        // Keep a pending Move to Trash request and its folder trail intact.
+        st.dirty = true
+        return ()
+    }
     let target = if st.storage.request != 0 && !st.storage.cleanup.moving && st.storage.page.path.len() > 0 {
         // Re-attach to a detached in-flight scan and keep its folder trail.
         StoragePage { path: st.storage.page.path.clone(), title: st.storage.page.title.clone() }
@@ -215,7 +222,7 @@ priv fn app_storage_enter_at(mut st: LauncherState, host: HostHandle, now_s: i64
 }
 
 priv fn app_storage_enter(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { System, std.sys.Clock } {
-    let resuming = st.storage.request != 0 && !st.storage.cleanup.moving
+    let resuming = st.storage.request != 0
     app_storage_enter_at(mut st, host, now_epoch_s())
     if resuming && st.storage.request != 0 {
         app_storage_read(mut st, mut vs, host, std.sys.Clock.now())
@@ -227,6 +234,24 @@ priv fn app_storage_leave_page(st: LauncherState, mut vs: LauncherViewState, pat
     for row in mut vs.storage.departure.rows {
         row.marked = storage_is_marked(st.storage, row.item)
     }
+}
+
+priv fn app_storage_restore_selection(mut st: LauncherState, prev_name: str, prev_track: bool, prev_selected: u64, prev_scroll: f32) {
+    let page = st.storage.page
+    let pos: Option<u64> = if prev_name.len() > 0 {
+        page.visible.find_index(|i: u64| -> bool { page.rows[i].item.name == prev_name })
+    } else { Option<u64>.None }
+    let lv = storage_viewport(page.visible.len())
+    let found = pos is .Some
+    st.selected = pos ?? 0
+    st.scroll_y = if found && (prev_track || st.selected != prev_selected) {
+        lv.reveal(lv.clamp(prev_scroll), st.selected)
+    } else if found {
+        lv.clamp(prev_scroll)
+    } else {
+        0.0
+    }
+    st.storage.page.track_selection = prev_track && found
 }
 
 priv fn app_storage_back(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
@@ -258,21 +283,7 @@ priv fn app_storage_back(mut st: LauncherState, mut vs: LauncherViewState, host:
         app_sync_query_metrics(mut st, host)
         if promoted {
             st.storage.page.filter(st.query)
-            let page = st.storage.page
-            let pos: Option<u64> = if prev_name.len() > 0 {
-                page.visible.find_index(|i: u64| -> bool { page.rows[i].item.name == prev_name })
-            } else { Option<u64>.None }
-            let lv = storage_viewport(page.visible.len())
-            let found = pos is .Some
-            st.selected = pos ?? 0
-            st.scroll_y = if found && (prev_track || st.selected != parent.selected) {
-                lv.reveal(lv.clamp(parent.scroll), st.selected)
-            } else if found {
-                lv.clamp(parent.scroll)
-            } else {
-                0.0
-            }
-            st.storage.page.track_selection = prev_track && found
+            app_storage_restore_selection(mut st, prev_name, prev_track, parent.selected, parent.scroll)
         } else {
             st.selected = parent.selected
             let lv = storage_viewport(st.storage.page.visible.len())
@@ -286,7 +297,7 @@ priv fn app_storage_back(mut st: LauncherState, mut vs: LauncherViewState, host:
             if st.storage.cache_get(st.storage.page.path, st.is_live(), now_s) is .Some(cached) {
                 cached.filter(st.query)
                 st.storage.page = cached
-                if st.selected >= st.storage.page.visible.len() { st.selected = 0; st.scroll_y = 0.0 }
+                app_storage_restore_selection(mut st, prev_name, prev_track, parent.selected, parent.scroll)
             } else {
                 app_storage_stop(mut st, host)
                 app_storage_request(mut st, host, now_s, false)

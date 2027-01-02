@@ -106,6 +106,271 @@ int main(void) {
     rs.cur_fg_is_ours = false;
     assert(!sb_panel_should_restore_foreground(rs));
 
+    // Start/Search dismiss-and-claim state machine (#546).
+    {
+        const uintptr_t tray_hwnd = 0x5000u;
+        const uintptr_t other_app = 0x6000u;
+        assert(SB_PANEL_ESC_INJECT_TAG != 0u);
+        assert(SB_PANEL_ESC_INJECT_TAG != 0x5342484Bu); // Distinct from UI_WIN_INJECT_TAG.
+
+        // Null and idle safety.
+        assert(!sb_panel_dismiss_active(NULL));
+        assert(!sb_panel_dismiss_suppresses_blur(NULL, 100u));
+        sb_panel_dismiss_reset(NULL);
+        sb_panel_dismiss_begin(NULL, 100u);
+        assert(sb_panel_dismiss_step(NULL, (SbPanelDismissInput){ 0 }) == SB_PANEL_DISMISS_ACT_NONE);
+        assert(!sb_panel_dismiss_note_esc(NULL, true, 100u));
+        assert(!sb_panel_dismiss_note_claim(NULL, true, 100u));
+
+        SbPanelDismissState d = { 0 };
+        assert(!sb_panel_dismiss_active(&d));
+        assert(!sb_panel_dismiss_suppresses_blur(&d, 100u));
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 100u, .panel_hwnd = panel, .fg_hwnd = search_hwnd,
+            .panel_visible = true, .fg_is_shell_launcher = true,
+        }) == SB_PANEL_DISMISS_ACT_NONE);
+        assert(!sb_panel_dismiss_note_esc(&d, true, 100u));
+        assert(!sb_panel_dismiss_note_claim(&d, false, 100u));
+
+        // Direct claim succeeds without sending Escape.
+        sb_panel_dismiss_begin(&d, 1000u);
+        assert(sb_panel_dismiss_active(&d));
+        assert(sb_panel_dismiss_suppresses_blur(&d, 1000u));
+        assert(sb_panel_dismiss_suppresses_blur(&d, 1399u));
+        assert(!sb_panel_dismiss_suppresses_blur(&d, 1400u));
+        SbPanelDismissInput in = {
+            .now_ms = 1012u, .panel_hwnd = panel, .fg_hwnd = search_hwnd,
+            .panel_visible = true, .fg_is_shell_launcher = true,
+        };
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(!d.esc_sent && d.tried_direct);
+        assert(!sb_panel_dismiss_note_claim(&d, true, 1012u));
+        assert(!sb_panel_dismiss_active(&d));
+        assert(!sb_panel_dismiss_suppresses_blur(&d, 1012u));
+
+        // Happy path (no modifiers held, e.g. F20): direct try fails -> Esc once -> wait for
+        // SearchHost to leave -> claim over restored previous app window -> done.
+        sb_panel_dismiss_begin(&d, 1000u);
+        in = (SbPanelDismissInput){
+            .now_ms = 1012u, .panel_hwnd = panel, .fg_hwnd = search_hwnd,
+            .panel_visible = true, .fg_is_shell_launcher = true,
+        };
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(sb_panel_dismiss_note_claim(&d, false, 1012u));
+        assert(d.phase == SB_PANEL_DISMISS_WAIT_MODS);
+        in.now_ms = 1024u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_SEND_ESC);
+        assert(sb_panel_dismiss_note_esc(&d, true, 1024u));
+        assert(d.phase == SB_PANEL_DISMISS_WAIT_CLOSE && d.esc_sent);
+        assert(d.deadline_ms == 1024u + SB_PANEL_DISMISS_CLOSE_WAIT_MS);
+        // Calling note_esc again outside WAIT_MODS is rejected.
+        assert(!sb_panel_dismiss_note_esc(&d, true, 1025u));
+        in.now_ms = 1036u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_WAIT);
+        in.now_ms = 1048u;
+        in.fg_hwnd = app_hwnd;
+        in.fg_is_shell_launcher = false;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(d.phase == SB_PANEL_DISMISS_CLAIMING && d.handoff_hwnd == app_hwnd);
+        assert(!sb_panel_dismiss_note_claim(&d, true, 1048u));
+        assert(!sb_panel_dismiss_active(&d));
+
+        // Held modifiers (e.g. Alt+Space / Ctrl+Shift+Space): wait across Start -> SearchHost
+        // handoff, keep blur suppressed past 180 ms, send Esc once released, then handle
+        // NULL -> Shell_TrayWnd -> previous app handoff retries.
+        sb_panel_dismiss_begin(&d, 1000u);
+        in = (SbPanelDismissInput){
+            .now_ms = 1012u, .panel_hwnd = panel, .fg_hwnd = start_hwnd,
+            .panel_visible = true, .fg_is_shell_launcher = true, .modifiers_down = true,
+        };
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(sb_panel_dismiss_note_claim(&d, false, 1012u));
+        in.now_ms = 1250u;
+        in.fg_hwnd = search_hwnd;
+        assert(sb_panel_dismiss_suppresses_blur(&d, 1250u));
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_WAIT);
+        in.now_ms = 1360u;
+        in.modifiers_down = false;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_SEND_ESC);
+        assert(sb_panel_dismiss_note_esc(&d, true, 1360u));
+        assert(sb_panel_dismiss_suppresses_blur(&d, 1500u));
+        assert(!sb_panel_dismiss_suppresses_blur(&d, 1660u));
+        in.now_ms = 1372u;
+        in.fg_hwnd = 0u;
+        in.fg_is_shell_launcher = false;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(sb_panel_dismiss_note_claim(&d, false, 1372u));
+        in.now_ms = 1384u;
+        in.fg_hwnd = tray_hwnd;
+        in.fg_is_shell_desktop = true;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(sb_panel_dismiss_note_claim(&d, false, 1384u));
+        in.now_ms = 1396u;
+        in.fg_hwnd = app_hwnd;
+        in.fg_is_shell_desktop = false;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(d.handoff_hwnd == app_hwnd);
+        assert(sb_panel_dismiss_note_claim(&d, false, 1396u));
+        // Same handoff window may retry within deadline.
+        in.now_ms = 1408u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(!sb_panel_dismiss_note_claim(&d, true, 1408u));
+        assert(!sb_panel_dismiss_active(&d));
+
+        // Modifiers held past the 400 ms deadline never send Escape.
+        sb_panel_dismiss_begin(&d, 2000u);
+        in = (SbPanelDismissInput){
+            .now_ms = 2012u, .panel_hwnd = panel, .fg_hwnd = search_hwnd,
+            .panel_visible = true, .fg_is_shell_launcher = true, .modifiers_down = true,
+        };
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(sb_panel_dismiss_note_claim(&d, false, 2012u));
+        in.now_ms = 2399u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_WAIT);
+        in.now_ms = 2400u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_DONE);
+        assert(!sb_panel_dismiss_active(&d));
+
+        // SendInput failure (e.g. UIPI) aborts cleanly without looping.
+        sb_panel_dismiss_begin(&d, 3000u);
+        in = (SbPanelDismissInput){
+            .now_ms = 3012u, .panel_hwnd = panel, .fg_hwnd = search_hwnd,
+            .panel_visible = true, .fg_is_shell_launcher = true,
+        };
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(sb_panel_dismiss_note_claim(&d, false, 3012u));
+        in.now_ms = 3024u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_SEND_ESC);
+        assert(!sb_panel_dismiss_note_esc(&d, false, 3024u));
+        assert(!sb_panel_dismiss_active(&d));
+
+        // Start/Search staying open past 300 ms after Escape gives up without a second Escape.
+        sb_panel_dismiss_begin(&d, 4000u);
+        d.tried_direct = true;
+        in.now_ms = 4010u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_SEND_ESC);
+        assert(sb_panel_dismiss_note_esc(&d, true, 4010u));
+        in.now_ms = 4309u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_WAIT);
+        in.now_ms = 4310u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_DONE);
+        assert(!sb_panel_dismiss_active(&d));
+
+        // Monotonic esc_sent guard prevents sending Escape twice in WAIT_MODS.
+        sb_panel_dismiss_begin(&d, 4500u);
+        d.tried_direct = true;
+        d.esc_sent = true;
+        in.now_ms = 4510u;
+        assert(sb_panel_dismiss_step(&d, in) == SB_PANEL_DISMISS_ACT_DONE);
+        assert(!sb_panel_dismiss_active(&d));
+
+        // Normal app taking foreground before Escape cancels without sending Escape or stealing.
+        sb_panel_dismiss_begin(&d, 5000u);
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 5012u, .panel_hwnd = panel, .fg_hwnd = app_hwnd, .panel_visible = true,
+        }) == SB_PANEL_DISMISS_ACT_DONE);
+        assert(!sb_panel_dismiss_active(&d));
+
+        // Start closing on its own to tray before Escape claims without Escape, and refuses to
+        // steal if a normal app then takes foreground without our Escape.
+        sb_panel_dismiss_begin(&d, 5100u);
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 5112u, .panel_hwnd = panel, .fg_hwnd = tray_hwnd,
+            .panel_visible = true, .fg_is_shell_desktop = true,
+        }) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(!d.esc_sent && d.phase == SB_PANEL_DISMISS_CLAIMING);
+        assert(sb_panel_dismiss_note_claim(&d, false, 5112u));
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 5124u, .panel_hwnd = panel, .fg_hwnd = app_hwnd, .panel_visible = true,
+        }) == SB_PANEL_DISMISS_ACT_DONE);
+        assert(!sb_panel_dismiss_active(&d));
+
+        // Mouse button held when a normal app takes foreground after Escape cancels.
+        sb_panel_dismiss_begin(&d, 6000u);
+        d.tried_direct = true;
+        assert(sb_panel_dismiss_note_esc(&d, true, 6010u));
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 6022u, .panel_hwnd = panel, .fg_hwnd = app_hwnd,
+            .panel_visible = true, .mouse_down = true,
+        }) == SB_PANEL_DISMISS_ACT_DONE);
+        assert(!sb_panel_dismiss_active(&d));
+
+        // Switching to a different normal app, clicking during CLAIMING, reopening Start, or
+        // hitting the CLAIMING deadline all stop cleanly.
+        sb_panel_dismiss_begin(&d, 7000u);
+        assert(sb_panel_dismiss_note_esc(&d, true, 7010u));
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 7022u, .panel_hwnd = panel, .fg_hwnd = app_hwnd, .panel_visible = true,
+        }) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(sb_panel_dismiss_note_claim(&d, false, 7022u));
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 7034u, .panel_hwnd = panel, .fg_hwnd = other_app, .panel_visible = true,
+        }) == SB_PANEL_DISMISS_ACT_DONE);
+
+        sb_panel_dismiss_begin(&d, 7100u);
+        assert(sb_panel_dismiss_note_esc(&d, true, 7110u));
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 7122u, .panel_hwnd = panel, .fg_hwnd = app_hwnd, .panel_visible = true,
+        }) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 7134u, .panel_hwnd = panel, .fg_hwnd = app_hwnd,
+            .panel_visible = true, .mouse_down = true,
+        }) == SB_PANEL_DISMISS_ACT_DONE);
+
+        sb_panel_dismiss_begin(&d, 7200u);
+        assert(sb_panel_dismiss_note_esc(&d, true, 7210u));
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 7222u, .panel_hwnd = panel, .fg_hwnd = app_hwnd, .panel_visible = true,
+        }) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 7234u, .panel_hwnd = panel, .fg_hwnd = start_hwnd,
+            .panel_visible = true, .fg_is_shell_launcher = true,
+        }) == SB_PANEL_DISMISS_ACT_DONE);
+
+        sb_panel_dismiss_begin(&d, 7300u);
+        assert(sb_panel_dismiss_note_esc(&d, true, 7310u));
+        assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+            .now_ms = 7322u, .panel_hwnd = panel, .fg_hwnd = app_hwnd, .panel_visible = true,
+        }) == SB_PANEL_DISMISS_ACT_CLAIM);
+        assert(!sb_panel_dismiss_note_claim(&d, false, 7610u));
+        assert(!sb_panel_dismiss_active(&d));
+
+        // Panel hidden, null hwnd, or panel already foreground cancels in every active phase.
+        const SbPanelDismissPhase phases[] = {
+            SB_PANEL_DISMISS_WAIT_MODS,
+            SB_PANEL_DISMISS_WAIT_CLOSE,
+            SB_PANEL_DISMISS_CLAIMING,
+        };
+        for (size_t i = 0u; i < sizeof(phases) / sizeof(phases[0]); i++) {
+            d = (SbPanelDismissState){ .phase = phases[i], .deadline_ms = 9000u };
+            assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+                .now_ms = 8000u, .panel_hwnd = panel, .fg_hwnd = search_hwnd,
+                .panel_visible = false, .fg_is_shell_launcher = true,
+            }) == SB_PANEL_DISMISS_ACT_DONE);
+            assert(!sb_panel_dismiss_active(&d));
+
+            d = (SbPanelDismissState){ .phase = phases[i], .deadline_ms = 9000u };
+            assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+                .now_ms = 8000u, .panel_hwnd = 0u, .fg_hwnd = search_hwnd,
+                .panel_visible = true, .fg_is_shell_launcher = true,
+            }) == SB_PANEL_DISMISS_ACT_DONE);
+            assert(!sb_panel_dismiss_active(&d));
+
+            d = (SbPanelDismissState){ .phase = phases[i], .deadline_ms = 9000u };
+            assert(sb_panel_dismiss_step(&d, (SbPanelDismissInput){
+                .now_ms = 8000u, .panel_hwnd = panel, .fg_hwnd = panel,
+                .panel_visible = true, .fg_is_ours = true,
+            }) == SB_PANEL_DISMISS_ACT_DONE);
+            assert(!sb_panel_dismiss_active(&d));
+        }
+
+        // Deadline arithmetic saturates cleanly near UINT64_MAX.
+        sb_panel_dismiss_begin(&d, UINT64_MAX - 5u);
+        assert(d.deadline_ms == UINT64_MAX);
+        assert(sb_panel_dismiss_suppresses_blur(&d, UINT64_MAX - 1u));
+        assert(!sb_panel_dismiss_suppresses_blur(&d, UINT64_MAX));
+    }
+
     printf("panel_win_core_test: ok\n");
     return 0;
 }

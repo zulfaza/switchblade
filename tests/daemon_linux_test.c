@@ -619,6 +619,18 @@ int main(int argc, char **argv) {
         { "ext list",                { "ext", "list", NULL },                                    NULL, EXIT_FALLTHROUGH, NULL },
         { "gif",                     { "gif", "https://example.com/a.mp4", NULL },               NULL, EXIT_FALLTHROUGH, NULL },
         { "show --help",             { "show", "--help", NULL },                                 NULL, EXIT_FALLTHROUGH, NULL },
+        { "quit --help",             { "quit", "--help", NULL },                                 NULL, EXIT_FALLTHROUGH, NULL },
+        { "quit --bogus",            { "quit", "--bogus", NULL },                                NULL, EXIT_FALLTHROUGH, NULL },
+        { "quit -x",                 { "quit", "-x", NULL },                                     NULL, EXIT_FALLTHROUGH, NULL },
+        { "quit empty arg",          { "quit", "", NULL },                                       NULL, EXIT_FALLTHROUGH, NULL },
+        { "quit --",                 { "quit", "--", NULL },                                     NULL, EXIT_FALLTHROUGH, NULL },
+        { "quit extra verb",         { "quit", "show", NULL },                                   NULL, EXIT_FALLTHROUGH, NULL },
+        { "quit --hidden",           { "quit", "--hidden", NULL },                               NULL, EXIT_FALLTHROUGH, NULL },
+        { "--quit --bogus",          { "--quit", "--bogus", NULL },                              NULL, EXIT_FALLTHROUGH, NULL },
+        { "hide --bogus",            { "hide", "--bogus", NULL },                                NULL, EXIT_FALLTHROUGH, NULL },
+        { "show --bogus",            { "show", "--bogus", NULL },                                NULL, EXIT_FALLTHROUGH, NULL },
+        { "toggle --bogus",          { "toggle", "--bogus", NULL },                              NULL, EXIT_FALLTHROUGH, NULL },
+        { "bare --bogus",            { "--bogus", NULL },                                        NULL, EXIT_FALLTHROUGH, NULL },
         { "--socket show",           { "--socket", "/tmp/other.sock", "show", NULL },            NULL, EXIT_FALLTHROUGH, NULL },
         { "env control sock",        { NULL },                                                   "/tmp/other.sock", EXIT_FALLTHROUGH, NULL },
     };
@@ -637,6 +649,32 @@ int main(int argc, char **argv) {
             rmdir(rt_dir);
             return 1;
         }
+    }
+
+    // Offline: bare `quit` and `hide` fall through to main() so the control CLI reports
+    // the missing daemon (JSON error, exit 1), while legacy `--quit`/`--hide` exit 0.
+    {
+        char off_dir[] = "/tmp/sb-daemon-off-XXXXXX";
+        if (!mkdtemp(off_dir)) {
+            perror("mkdtemp off");
+            return 1;
+        }
+        static const Case kOffline[] = {
+            { "offline quit",   { "quit", NULL },   NULL, EXIT_FALLTHROUGH, NULL },
+            { "offline hide",   { "hide", NULL },   NULL, EXIT_FALLTHROUGH, NULL },
+            { "offline --quit", { "--quit", NULL }, NULL, 0, NULL },
+            { "offline --hide", { "--hide", NULL }, NULL, 0, NULL },
+        };
+        for (size_t i = 0; i < sizeof(kOffline) / sizeof(kOffline[0]); i++) {
+            const Case *c = &kOffline[i];
+            RunResult r = run_child(self_exe, c->args, off_dir, NULL, NULL, -1, -1, true, false);
+            if (r.exit_code != c->want_exit) {
+                fprintf(stderr, "FAIL [%s]: got exit=%d, want %d\n", c->label, r.exit_code, c->want_exit);
+                rmdir(off_dir);
+                return 1;
+            }
+        }
+        rmdir(off_dir);
     }
 
     check_parse_argv();

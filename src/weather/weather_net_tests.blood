@@ -211,10 +211,10 @@ test "weather_net_begin validates city length, trimming, env_location, reuse, an
     let enc_spec = weather_net_begin(mut wx, "  São Paulo  ", WX_IMPERIAL, 1000) ?? { assert false; HttpSpec { url: "" } }
     assert !wx.save_auto && wx.imperial && std.text.contains(enc_spec.url, "name=S%C3%A3o%20Paulo&")
 
-    // Empty city without env_location starts IP geolocation.
+    // Empty city without env_location starts IP geolocation with GeoJS.
     wx.env_location = ""
     let ip_spec = weather_net_begin(mut wx, "", 0, 1000) ?? { assert false; HttpSpec { url: "" } }
-    assert wx.phase == WxPhase.IpPrimary && ip_spec.url == "https://ipwho.is/" && wx.save_auto
+    assert wx.phase == WxPhase.IpPrimary && ip_spec.url == "https://get.geojs.io/v1/ip/geo.json" && wx.save_auto
 
     // Cached auto_location jumps straight to forecast, honoring the 600 s Open-Meteo cooldown.
     wx.auto_lat = 30.2672
@@ -264,15 +264,47 @@ test "weather_net_step drives geocoder, IP, and forecast fallbacks and saves aut
         _ => assert false
     }
 
-    // IP primary fail -> GeoJS -> Open-Meteo fail (sets 600 s cooldown) -> MET Norway success saves auto_location.
-    let _ = weather_net_begin(mut wx, "", 0, 2000)
-    let s3 = wx.seq
-    match weather_net_step(mut wx, s3, wx_test_resp(200, "{\"success\":false}", 0), 2000, 0) {
-        WxStep.Send { spec, .. } => assert spec.url == "https://get.geojs.io/v1/ip/geo.json"
+    // Valid GeoJS reply (no success field) goes straight to forecast without calling ipwho.is.
+    let _ = weather_net_begin(mut wx, "", 0, 1900)
+    let s_geo = wx.seq
+    let geojs = "{\"latitude\":\"37.7749\",\"longitude\":\"-122.4194\",\"city\":\"San Francisco\",\"region\":\"California\",\"timezone\":\"America/Los_Angeles\"}"
+    match weather_net_step(mut wx, s_geo, wx_test_resp(200, geojs, 0), 1900, 0) {
+        WxStep.Send { spec, .. } => assert std.text.starts_with(spec.url, "https://api.open-meteo.com/v1/forecast?latitude=37.7749&longitude=-122.4194")
         _ => assert false
     }
-    let geojs = "{\"latitude\":\"59.9139\",\"longitude\":\"10.7522\",\"city\":\"Oslo\\tCenter\",\"region\":\"\"}"
-    match weather_net_step(mut wx, s3, wx_test_resp(200, geojs, 0), 2000, 0) {
+    assert wx.phase == WxPhase.ForecastOm && wx.label == "San Francisco, California" && wx.tz_name == "America/Los_Angeles"
+
+    // Unusable GeoJS coordinates fall back to ipwho.is, which requires success = true.
+    for bad_ipwho in [
+        "{\"latitude\":59.9139,\"longitude\":10.7522,\"city\":\"Oslo\"}",
+        "{\"success\":false,\"latitude\":59.9139,\"longitude\":10.7522,\"city\":\"Oslo\"}",
+    ] {
+        let _ = weather_net_begin(mut wx, "", 0, 1950)
+        let s_bad = wx.seq
+        match weather_net_step(mut wx, s_bad, wx_test_resp(200, "{\"latitude\":\"0\",\"longitude\":\"0\"}", 0), 1950, 0) {
+            WxStep.Send { spec, on_send_fail } => {
+                assert spec.url == "https://ipwho.is/"
+                assert on_send_fail == "ERR\tUnable to determine location\n"
+            }
+            _ => assert false
+        }
+        assert wx.phase == WxPhase.IpFallback
+        match weather_net_step(mut wx, s_bad, wx_test_resp(200, bad_ipwho, 0), 1950, 0) {
+            WxStep.Done { record } => assert record == "ERR\tUnable to determine location\n"
+            _ => assert false
+        }
+        assert !wx.active && wx.phase == WxPhase.Idle
+    }
+
+    // GeoJS failure -> ipwho.is -> Open-Meteo fail (sets 600 s cooldown) -> MET Norway success saves auto_location.
+    let _ = weather_net_begin(mut wx, "", 0, 2000)
+    let s3 = wx.seq
+    match weather_net_step(mut wx, s3, wx_test_resp(503, "", 0), 2000, 0) {
+        WxStep.Send { spec, .. } => assert spec.url == "https://ipwho.is/"
+        _ => assert false
+    }
+    let ipwho = "{\"success\":true,\"latitude\":59.9139,\"longitude\":10.7522,\"city\":\"Oslo\\tCenter\",\"region\":\"\"}"
+    match weather_net_step(mut wx, s3, wx_test_resp(200, ipwho, 0), 2000, 0) {
         WxStep.Send { spec, .. } => assert std.text.starts_with(spec.url, "https://api.open-meteo.com/v1/forecast?latitude=59.9139&longitude=10.7522")
         _ => assert false
     }
@@ -381,12 +413,16 @@ test "wx_format_openmeteo caps 12 hourly and 7 daily rows and weather_net_step c
 
     let _ = weather_net_begin(mut wx, "", 0, 3000)
     let st2 = wx.seq
-    let _ = weather_net_step(mut wx, st2, wx_test_err(), 3000, 0)
+    match weather_net_step(mut wx, st2, wx_test_err(), 3000, 0) {
+        WxStep.Send { spec, .. } => assert spec.url == "https://ipwho.is/"
+        _ => assert false
+    }
     assert wx.phase == WxPhase.IpFallback
     match weather_net_step(mut wx, st2, wx_test_err(), 3000, 0) {
         WxStep.Done { record } => assert record == "ERR\tUnable to determine location\n"
         _ => assert false
     }
+    assert !wx.active && wx.phase == WxPhase.Idle
 
     let _ = weather_net_begin(mut wx, "Paris", 0, 3000)
     let st3 = wx.seq

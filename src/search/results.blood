@@ -48,6 +48,7 @@ pub struct DisplayRow {
     pub copy_text: str
     /// What an inline answer came from (`180 °C`, `20% off 150`); Root draws the row as `from → title`.
     pub answer_from: str = ""
+    pub dt_card: Option<DateTimeCard> = .None
     pub uri_key: str = ""
     pub hl_mask64: u64 = 0
     pub rank_key: u64 = 0
@@ -109,6 +110,12 @@ pub struct DisplayRow {
     pub run: CommandRun = CommandRun.Catalog
     /// The category whose full list holds this row; None for a search result.
     pub category: Option<RootCategory> = .None
+    /// What a Root Ask AI fallback row asks; "" for every other row.
+    pub ask_prompt: str = ""
+    /// Query a Root Search Files fallback row opens with; "" for every other row.
+    pub files_query: str = ""
+    pub cal_card: Option<CalendarCard> = .None
+    pub dict_card: Option<DictCard> = .None
 }
 
 pub struct RootQueryContext {
@@ -306,10 +313,7 @@ priv fn res_collect_inline_answers(
     }
     if eval_color(query) is .Some(col) { pinned_inline.push(row_from_color(col)) }
     match eval_datetime_in(query, ctx.now_s, ctx.tz_offset_s, ctx.dt_target_tz_offset_s, ctx.locale) {
-        .Some(dt) => {
-            let sym = if dt.category == "Date" { "calendar" } else { "clock" }
-            pinned_inline.push(row_inline(DisplayRowKind.DateTime, dt.title, dt.category, dt.copy_text, subtitle: dt.subtitle, sf_symbol: sym))
-        }
+        .Some(dt) => pinned_inline.push(row_from_datetime(dt)),
         .None => ()
     }
     if ctx.platform is Platform.MacOS {
@@ -374,7 +378,9 @@ priv fn build_root_rows_borrowed(
         let port_only = parse_port_query(query) is .Some
         let colon_port = port_only || (parse_any_colon_port(query) is .Some)
         let emoji_sc = !port_only && is_emoji_shortcode_query(query)
-        let has_ql_kw = (colon_port || emoji_sc) && quicklink_find_idx(quicklinks, q_low) is .Some && !OverrideStore.is_hidden(overrides, "ql:$q_low")
+        let has_ql_kw = if colon_port || emoji_sc {
+            if quicklink_find_folded_idx(quicklinks, q_trim) is .Some(qi) { !OverrideStore.is_hidden(overrides, "ql:${quicklinks[qi].keyword_lower}") } else { false }
+        } else { false }
         if (colon_port || emoji_sc) && !has_alias && !has_ql_kw {
             let out: Vec<DisplayRow> = []
             if colon_port {
@@ -417,7 +423,8 @@ priv fn build_root_rows_borrowed(
             quote.sf_symbol = "chart.line.uptrend.xyaxis"
             pinned_inline.push(quote)
         }
-        if match_quicklink_prefix(quicklinks, query) is .Some(qm) && !OverrideStore.is_hidden(overrides, qm.key) {
+        if match_quicklink_prefix(quicklinks, query) is .Some(qm) && !OverrideStore.is_hidden(overrides, qm.key)
+            && !(has_alias && alias_owner == qm.key && qm.arg.len() > 0) {
             emitted_qls.push(qm.id.raw)
             let qr = row_from_quicklink_match(qm, 7)
             if qr.uri_key.len() > 0 { qr.is_pinned = OverrideStore.is_pinned(overrides, qr.uri_key) }
@@ -478,9 +485,11 @@ priv fn build_root_rows_borrowed(
                 catalog_hits = catalog_hits + 1
             }
         }
-        for ql in quicklinks {
+        let exact_ql_idx: Option<u64> = if single_term { quicklink_find_folded_idx(quicklinks, q_trim) } else { .None }
+        for i: u64 in 0..quicklinks.len() {
+            let ql = quicklinks[i]
             if res_has_u32(emitted_qls, ql.id.raw) { continue }
-            let is_exact_kw = single_term && q_low == ql.keyword_lower
+            let is_exact_kw = if exact_ql_idx is .Some(qi) { qi == i } else { false }
             let mr = if is_exact_kw {
                 MatchReceipt { class: MatchClass.Exact, lexical_cb: 2500, hl_mask64: 0 }
             } else {
@@ -513,7 +522,7 @@ priv fn build_root_rows_borrowed(
             }
         }
         if overrides.opencode_enabled { catalog_hits = catalog_hits + rank_root_oc_sessions(mut pinned_inline, mut ranked, oc_sessions, usage, query, q_low, terms, min_lex, ctx) }
-        catalog_hits = catalog_hits + rank_root_snippets(mut ranked, snippets, usage, overrides, q_low, terms, min_lex, ctx)
+        catalog_hits = catalog_hits + rank_root_snippets(mut ranked, snippets, usage, overrides, q_trim, q_low, terms, min_lex, ctx)
         catalog_hits = catalog_hits + rank_root_scripts(mut ranked, scripts, usage, overrides, q_low, terms, min_lex, ctx)
         catalog_hits = catalog_hits + rank_root_extensions(mut ranked, exts, usage, overrides, q_low, terms, min_lex, ctx)
         catalog_hits = catalog_hits + rank_root_panes_with(mut ranked, panes, usage, overrides, q_low, terms, min_lex, ctx)
@@ -629,32 +638,6 @@ pub fn DisplayRow.is_crypto_quote(row: DisplayRow) -> bool {
 
 pub fn DisplayRow.is_quote_status(row: DisplayRow) -> bool {
     row.is_crypto_quote() && row.copy_text.len() == 0
-}
-
-/// True when `row` is a plain Windows application row eligible for `Run as Administrator`.
-@budget(max_heap_allocs: 0)
-priv fn row_can_run_as_admin(row: DisplayRow, platform: Platform) -> bool {
-    platform.is_windows() && row.kind is DisplayRowKind.App && row.app_lifecycle is .None
-        && (is_win_runas_target(row.copy_text) || (row.can_run_as_admin && is_win_appsfolder_runas_spec(row.copy_text)))
-}
-
-/// Whether ⌘K and ⌃⌫ can hide `row` from Root search: what Root can find again, except protected commands.
-@budget(max_heap_allocs: 0)
-priv fn row_can_hide(row: DisplayRow) -> bool {
-    row_can_pin(row) && !cmd_key_is_protected_from_hide(row.uri_key)
-        && (!(row.kind is DisplayRowKind.Command) || cmd_key_is_builtin_manageable(row.uri_key))
-}
-
-/// Whether ⌘P can pin `row`: an app, file or command Root can find again, not an answer or a live result.
-@budget(max_heap_allocs: 0)
-priv fn row_can_pin(row: DisplayRow) -> bool {
-    if row.uri_key.len() == 0 { return false }
-    match row.kind {
-        DisplayRowKind.App => row.app_lifecycle is .None
-        DisplayRowKind.Command => row.uri_key != DIRECT_PATH_URI_KEY && row.uri_key != WHATS_NEW_NOTICE_URI_KEY
-        DisplayRowKind.Entry | DisplayRowKind.Quicklink | DisplayRowKind.Snippet | DisplayRowKind.Script | DisplayRowKind.Extension | DisplayRowKind.Pane => true
-        DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Stock | DisplayRowKind.Color | DisplayRowKind.DateTime | DisplayRowKind.Dictionary | DisplayRowKind.Timer | DisplayRowKind.KeepAwake | DisplayRowKind.BrowserTab | DisplayRowKind.Bookmark | DisplayRowKind.SshHost | DisplayRowKind.RecentProject | DisplayRowKind.Process | DisplayRowKind.Emoji | DisplayRowKind.Clipboard | DisplayRowKind.Transform | DisplayRowKind.OpenCodeSession | DisplayRowKind.CalendarCreate | DisplayRowKind.Contact | DisplayRowKind.Note | DisplayRowKind.PluginInline => false
-    }
 }
 
 priv fn build_actions_for_row(

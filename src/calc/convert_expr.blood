@@ -115,7 +115,7 @@ priv fn conv_expr_parse_qty(raw: str, lower: str, at: u64, rates: RateTable, tim
     let src_at = skip_spaces(lower, num.end)
     let src = conv_parse_unit_token(lower, src_at) ?? return .None
     let raw_src = conv_raw_token_text(raw, lower, src_at)
-    let src_name = conv_case_bit_unit(raw_src) ?? conv_case_family_unit(raw_src) ?? src.text
+    let src_name = conv_case_source_name(raw_src, src.text)
     if time_ctx && src_name == "m" {
         let unit = conv_match("min") ?? return .None
         return .Some(ConvExprQty { value: num.value, unit, src_name, end: src.end, need_explicit: false, bare_m_as_min: true })
@@ -139,6 +139,19 @@ priv fn conv_expr_parse_combined(raw_lhs: str, lhs: str, rates: RateTable, dst_t
     let dst_is_yr_mo = match dst_hit { .Some(u) => u.kind is ConvKind.Time && (u.label == "yr" || u.label == "mo"), .None => false }
 
     let first = conv_expr_parse_qty(raw_lhs, lhs, 0, rates, dst_is_time, dst_is_css, style) ?? return .None
+    let retry_css = !dst_is_css && first.src_name == "pt"
+    if conv_expr_parse_combined_from(raw_lhs, lhs, rates, move first, dst_is_yr_mo, style) is .Some(hit) {
+        return .Some(hit)
+    }
+    // `pt` defaults to pints; retry as CSS points when paired with a CSS term and an ambiguous target (`12 pt + 4 px`).
+    if retry_css {
+        let css_first = conv_expr_parse_qty(raw_lhs, lhs, 0, rates, false, true, style) ?? return .None
+        return conv_expr_parse_combined_from(raw_lhs, lhs, rates, move css_first, false, style)
+    }
+    .None
+}
+
+priv fn conv_expr_parse_combined_from(raw_lhs: str, lhs: str, rates: RateTable, move first: ConvExprQty, dst_is_yr_mo: bool, style: NumberStyle) -> Option<(f64, ConvUnit, str, bool)> {
     let kind = first.unit.kind
     if kind is ConvKind.Temp | ConvKind.Fuel { return .None }
     let is_money = kind is ConvKind.Money || kind is ConvKind.Crypto
@@ -251,15 +264,15 @@ priv fn conv_parse_post_tail(raw: str, lower: str, rates: RateTable, default_cur
     }
     if parts.implicit || (parts.to.kind is ConvKind.Temp) { return .None }
     // Require a complete target unit so partial prefixes like `60 mph to km/2` do not misparse.
-    let raw_dst = conv_raw_token_text(head_raw, head_lower, dst_at)
-    let cased = if parts.from.kind is ConvKind.Data { conv_case_bit_unit(raw_dst) } else { conv_case_family_unit(raw_dst) }
-    if conv_resolve_target(parts.from, cased ?? dst.text, rates, false) is .None { return .None }
+    let dst_name = conv_case_target_name(parts.from.kind, head_raw, head_lower, dst_at) ?? dst.text
+    if conv_resolve_target(parts.from, dst_name, rates, false) is .None { return .None }
     let tail = if raw.len() == lower.len() { raw[tail_at..raw.len()].clone() } else { lower[tail_at..lower.len()].clone() }
     .Some((parts, tail))
 }
 
 /// Byte offset where a trailing unit token begins in trimmed lowercase `lhs` (currency symbol,
-/// `fl oz`, optional `°`, or ASCII-letter word with at most one `/` segment like `km/h`).
+/// `°`, a squared unit like `m²`, a name of two words, or ASCII-letter word with at most one `/`
+/// segment like `km/h`).
 priv fn conv_expr_trailing_unit_start(lhs: str) -> Option<u64> {
     let n = lhs.len()
     for k in 0..CONV_CURRENCY_SYMBOLS.len() {
@@ -268,8 +281,11 @@ priv fn conv_expr_trailing_unit_start(lhs: str) -> Option<u64> {
             return .Some(n - sym.len())
         }
     }
-    let i = std.text.rskip_bytes(lhs, n, std.text.is_ascii_alpha)
-    if i == n { return .None }
+    if n >= 2 && lhs.byte(n - 2) == 0xC2 && lhs.byte(n - 1) == 0xB0 { return .Some(n - 2) }
+    let squared_at = if std.text.ends_with(lhs, "²") { n - 2 } else if lhs.byte(n - 1) == '2' { n - 1 } else { n }
+    let i = std.text.rskip_bytes(lhs, squared_at, std.text.is_ascii_alpha)
+    if i == squared_at { return .None }
+    if squared_at < n { return if conv_match_family(lhs[i..n]) is .Some { .Some(i) } else { .None } }
     if i > 0 && lhs.byte(i - 1) == '/' {
         let j = std.text.rskip_bytes(lhs, i - 1, std.text.is_ascii_alpha)
         if j < i - 1 { i = j }
@@ -277,12 +293,9 @@ priv fn conv_expr_trailing_unit_start(lhs: str) -> Option<u64> {
     if i >= 2 && lhs.byte(i - 2) == 0xC2 && lhs.byte(i - 1) == 0xB0 {
         i = i - 2
     }
-    if lhs[i..n] == "oz" {
-        let sp = std.text.rskip_bytes(lhs, i, std.text.is_ascii_space)
-        if sp < i && sp >= 2 && lhs[(sp - 2)..sp] == "fl" && (sp == 2 || !std.text.is_ascii_alpha(lhs.byte(sp - 3))) {
-            i = sp - 2
-        }
-    }
+    let word_end = std.text.rskip_bytes(lhs, i, std.text.is_ascii_space)
+    let word_at = std.text.rskip_bytes(lhs, word_end, std.text.is_ascii_alpha)
+    if word_end < i && word_at < word_end && conv_parse_unit_token(lhs, word_at) is .Some(whole) && whole.end == n { i = word_at }
     .Some(i)
 }
 
@@ -301,7 +314,7 @@ priv fn conv_expr_parse_trailing_unit(raw_lhs: str, lhs: str, rates: RateTable, 
     let src = conv_parse_unit_token(lhs, unit_at) ?? return .None
     if src.end != lhs.len() { return .None }
     let raw_src = conv_raw_token_text(raw_lhs, lhs, unit_at)
-    let src_name = conv_case_bit_unit(raw_src) ?? conv_case_family_unit(raw_src) ?? src.text
+    let src_name = conv_case_source_name(raw_src, src.text)
     let unit = conv_lookup_with(src_name, rates) ?? return .None
     let expr_end = std.text.rskip_bytes(lhs, unit_at, std.text.is_ascii_space)
     if expr_end == 0 { return .None }
@@ -312,9 +325,7 @@ priv fn conv_expr_parse_trailing_unit(raw_lhs: str, lhs: str, rates: RateTable, 
 
 priv fn conv_expr_resolve(raw: str, lower: str, value: f64, from_unit: ConvUnit, src_name: str, need_explicit: bool, dst_at: u64, dst_text: str, rates: RateTable) -> Option<ConvQuery> {
     if !is_finite_f64(value) { return .None }
-    let raw_dst = conv_raw_token_text(raw, lower, dst_at)
-    let cased = if from_unit.kind is ConvKind.Data { conv_case_bit_unit(raw_dst) } else { conv_case_family_unit(raw_dst) }
-    let dst_name = cased ?? dst_text
+    let dst_name = conv_case_target_name(from_unit.kind, raw, lower, dst_at) ?? dst_text
     if conv_resolve_target(from_unit, dst_name, rates, !need_explicit) is .Some(to_unit) {
         return conv_query(value, from_unit, to_unit, false)
     }

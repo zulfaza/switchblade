@@ -86,6 +86,13 @@ priv fn f2p_skip_entry(mut scratch: str, hidden_paths: Vec<str>, ignore_patterns
         || f2p_is_excluded(mut scratch, hidden_paths, ignore_patterns, platform, idx, i)
 }
 
+priv fn f2p_has_ascii_space(s: str) -> bool {
+    for i: u64 in 0..s.len() {
+        if std.text.is_ascii_space(s.byte(i)) { return true }
+    }
+    false
+}
+
 priv fn f2p_term_matches_home(t: str, home_lower: str, win: bool) -> bool {
     let hlen = home_lower.len()
     if hlen == 0 || home_lower.byte(0) == '~' || t.len() < hlen { return false }
@@ -93,29 +100,72 @@ priv fn f2p_term_matches_home(t: str, home_lower: str, win: bool) -> bool {
     pref && (t.len() == hlen || is_path_sep_on(t.byte(hlen), win))
 }
 
+/// True when `terms[start..start + parts.len()]` spells a whitespace-split `home_lower` prefix.
+/// Multi-part matches require a trailing separator on the last token unless it ends the query, so
+/// a sibling folder sharing the home words (such as `Alpha Beta Extra/...`) keeps its own path.
+priv fn f2p_home_span_matches(terms: Vec<str>, start: u64, parts: Vec<str>, win: bool) -> bool {
+    let hp = parts.len()
+    if hp == 0 || start + hp > terms.len() { return false }
+    for k: u64 in 0..(hp - 1) {
+        let t = terms[start + k]
+        let p = parts[k]
+        let eq = if win { t.len() == p.len() && path_starts_with_win(t, p) } else { t == p }
+        if !eq { return false }
+    }
+    let last = parts[hp - 1]
+    let tl = terms[start + hp - 1]
+    if tl.len() < last.len() { return false }
+    let pref = if win { path_starts_with_win(tl, last) } else { tl.starts_with(last) }
+    if !pref { return false }
+    if tl.len() == last.len() { return hp == 1 || start + hp == terms.len() }
+    is_path_sep_on(tl.byte(last.len()), win)
+}
+
 priv fn f2p_needs_term_norm(terms: Vec<str>, home_lower: str, win: bool) -> bool {
+    let has_home = home_lower.len() > 0 && home_lower.byte(0) != '~'
+    let spaced_home = has_home && f2p_has_ascii_space(home_lower)
+    if spaced_home && terms.len() >= 2 {
+        let parts = std.text.split_whitespace(home_lower)
+        if parts.len() >= 2 {
+            for i: u64 in 0..terms.len() {
+                if f2p_home_span_matches(terms, i, parts, win) { return true }
+            }
+        }
+    }
     for t in terms {
-        if f2p_term_matches_home(t, home_lower, win) { return true }
+        if has_home && !spaced_home && f2p_term_matches_home(t, home_lower, win) { return true }
         if win && t.contains("\\") { return true }
     }
     false
 }
 
-/// Rewrite query terms starting with the indexed home folder to `~` and, on Windows, fold `\` to
-/// `/` so pasted absolute, `~`-prefixed, and relative paths match `FileEntry.path_lower`.
+/// Rewrite query terms starting with the indexed home folder (including homes containing spaces)
+/// to `~` and, on Windows, fold `\` to `/` so pasted paths match `FileEntry.path_lower`.
 priv fn f2p_normalize_terms(terms: Vec<str>, home_lower: str, win: bool) -> Vec<str> {
+    let has_home = home_lower.len() > 0 && home_lower.byte(0) != '~'
+    let parts: Vec<str> = if has_home && f2p_has_ascii_space(home_lower) {
+        std.text.split_whitespace(home_lower)
+    } else {
+        []
+    }
+    let hp = parts.len()
     let hlen = home_lower.len()
     let out: Vec<str> = Vec.with_capacity(terms.len())
-    for t in terms {
-        let s = if f2p_term_matches_home(t, home_lower, win) {
-            if t.len() == hlen {
-                "~"
-            } else {
-                let tail = t[hlen..t.len()]
-                "~$tail"
-            }
+    let i: u64 = 0
+    while i < terms.len() {
+        let s = if hp >= 2 && f2p_home_span_matches(terms, i, parts, win) {
+            let tl = terms[i + hp - 1]
+            let plen = parts[hp - 1].len()
+            i = i + hp
+            if tl.len() == plen { "~" } else { "~${tl[plen..tl.len()]}" }
         } else {
-            t.clone()
+            let t = terms[i]
+            i = i + 1
+            if has_home && hp == 0 && f2p_term_matches_home(t, home_lower, win) {
+                if t.len() == hlen { "~" } else { "~${t[hlen..t.len()]}" }
+            } else {
+                t.clone()
+            }
         }
         out.push(if win && s.contains("\\") { s.replace("\\", "/") } else { s })
     }
@@ -649,7 +699,9 @@ priv fn file_path_completion(query: str, entry: FileEntry, home: str) -> Option<
     let q = std.text.trim(query)
     if q.len() == 0 || entry.path.len() == 0 { return .None }
     let b0 = q.byte(0)
-    let wants_tilde = b0 == '~' && (q.len() == 1 || is_path_sep(q.byte(1)))
+    // Ignore interior `\` on POSIX so literal backslashes in filenames are never rewritten to `/`.
+    let win_like = idx_is_win_dir(entry.path) || idx_is_win_dir(home) || idx_is_win_dir(q)
+    let wants_tilde = b0 == '~' && (q.len() == 1 || is_path_sep_on(q.byte(1), win_like))
     let wants_abs = b0 == '/' || is_win_unc_path(q) || (q.len() >= 3 && is_win_drive_prefix(q) && is_path_sep(q.byte(2)))
     let use_tilde = wants_tilde || (!wants_abs && entry.path_lower.starts_with("~"))
     let base = if use_tilde {
@@ -664,7 +716,6 @@ priv fn file_path_completion(query: str, entry: FileEntry, home: str) -> Option<
     } else {
         entry.path.clone()
     }
-    let win_like = is_win_path_like(entry.path) || is_win_path_like(q)
     let has_bs = q.contains("\\")
     let has_fs = q.contains("/")
     let use_bs = win_like && has_bs && !has_fs
@@ -676,7 +727,7 @@ priv fn file_path_completion(query: str, entry: FileEntry, home: str) -> Option<
     } else {
         base
     }
-    if entry.kind is EntryKind.Dir && out.len() > 0 && !is_path_sep(out.byte(out.len() - 1)) {
+    if entry.kind is EntryKind.Dir && out.len() > 0 && !is_path_sep_on(out.byte(out.len() - 1), win_like) {
         out.push(if use_bs { "\\" } else { "/" })
     }
     if out == query || out == q { return .None }

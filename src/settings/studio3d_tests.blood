@@ -65,7 +65,7 @@ test "ViewMode.AppIcon renders finishes with 0 layout warnings and syncs finish 
                 assert vs.buffers.images.len() == 0
                 let snap = build_ui_snapshot(st, vs)
                 assert snap.audit_warnings.len() == 0
-                let has_stage = for e in snap.elements { if e.ref_id == "studio3d:stage" { break e.label == "App Icon" } } else { false }
+                let has_stage = for e in snap.elements { if e.ref_id == "studio3d:stage" { break e.label == "Dock Icon" && e.subtitle == DOCK_ICON_HIDDEN_NOTE } } else { false }
                 let has_thread = for e in snap.elements { if e.ref_id == "studio3d:thread" { break e.shortcut == "B" } } else { false }
                 let has_velvet = for e in snap.elements { if e.ref_id == "finish:velvet" { break true } } else { false }
                 let has_search = for e in snap.elements { if e.role is UiRole.SearchBox { break true } } else { false }
@@ -76,8 +76,8 @@ test "ViewMode.AppIcon renders finishes with 0 layout warnings and syncs finish 
             provide { Studio3DFixedMeasure } {
                 let vs_idle = LauncherViewState.new()
                 let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
-                assert !render_studio3d_view(mut vs_idle, "vamp", false, [], GlassConfig {}, "", FrameOptions { mode: ViewMode.AppIcon }, full)
-                assert !render_studio3d_view(mut vs_idle, "titanium", false, [], GlassConfig {}, "", FrameOptions { mode: ViewMode.AppIcon }, full)
+                assert !render_studio3d_view(mut vs_idle, "vamp", false, false, [], GlassConfig {}, "", FrameOptions { mode: ViewMode.AppIcon }, full)
+                assert !render_studio3d_view(mut vs_idle, "titanium", false, false, [], GlassConfig {}, "", FrameOptions { mode: ViewMode.AppIcon }, full)
             }
         }
     }
@@ -124,6 +124,101 @@ test "Cmd+V in App Icon does not fill a hidden query and one Esc leaves (#1023)"
             root.visible = true
             app_handle_key(mut root, mut vs, host, 'v', MOD_CMD, 100)
             assert root.query == "hello"
+        }
+    }
+}
+
+priv fn s3d_has_run(vs: LauncherViewState, want: str) -> bool {
+    let txt = bytes_into_str(vs.text)
+    for i: u64 in 0..vs.buffers.runs.len() {
+        let t = vs.buffers.runs[i]
+        if txt[t.byte_off.to_u64()..(t.byte_off.to_u64() + t.byte_len.to_u64())] == want { return true }
+    }
+    false
+}
+
+test "macOS labels the icon picker Dock Icon and notes when the Dock icon is hidden (#2015)" {
+    assert SettingRow.AppIcon.slug() == "app_icon"
+    assert SettingRow.AppIcon.title_for(Platform.MacOS) == "Dock Icon"
+    assert SettingRow.AppIcon.title_for(Platform.Windows) == "App Icon"
+    assert SettingRow.AppIcon.title_for(Platform.Linux) == "App Icon"
+    assert !SettingRow.AppIcon.support().supports(Platform.Linux)
+    assert settings_visible_rows_for("app icon", Platform.MacOS)[0] == SettingRow.AppIcon
+    assert settings_visible_rows_for("dock icon", Platform.MacOS) == [SettingRow.DockIcon, SettingRow.AppIcon]
+
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Settings, true)
+        st.platform = Platform.MacOS
+        st.panel.settings.tab = SettingsSection.Appearance
+        st.overrides.show_dock_icon = false
+        st.overrides.app_icon = "velvet"
+        st.overrides.app_icon_blood = true
+
+        provide { TextMeasure.Fixed } {
+            let vs = LauncherViewState.new()
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Settings, platform: Platform.MacOS, headless: true }, 1700000000, 1000000000)
+            let snap = build_ui_snapshot(st, vs)
+            assert snap.audit_warnings.len() == 0
+            assert s3d_has_run(vs, "Dock Icon") && !s3d_has_run(vs, "App Icon")
+            assert s3d_has_run(vs, DOCK_ICON_HIDDEN_NOTE)
+            let row_ok = for e in snap.elements {
+                if e.ref_id == "setting:app_icon" { break e.label == "Dock Icon" && e.subtitle == DOCK_ICON_HIDDEN_NOTE }
+            } else { false }
+            assert row_ok
+
+            // Picker remains editable and saved while Show Dock Icon stays off.
+            st.mode = ViewMode.AppIcon
+            assert app_studio3d_key(mut st, mut vs, host, '6', false, 10)
+            assert st.overrides.app_icon == "tulip" && !st.overrides.show_dock_icon
+            assert st.overlay.toast == "Dock Icon · Tulip"
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.AppIcon, platform: Platform.MacOS, headless: true }, 1700000000, 1000000000)
+            let psnap = build_ui_snapshot(st, vs)
+            assert psnap.audit_warnings.len() == 0
+            assert s3d_has_run(vs, "Dock Icon") && s3d_has_run(vs, DOCK_ICON_HIDDEN_NOTE)
+
+            // Enabling Show Dock Icon keeps the saved finish and clears the note in both views.
+            app_toggle_dock_icon(mut st, host, 20)
+            assert st.overrides.show_dock_icon && st.overrides.app_icon == "tulip"
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.AppIcon, platform: Platform.MacOS, headless: true }, 1700000000, 1000000000)
+            let psnap_on = build_ui_snapshot(st, vs)
+            assert psnap_on.audit_warnings.len() == 0
+            assert s3d_has_run(vs, "Dock Icon") && !s3d_has_run(vs, DOCK_ICON_HIDDEN_NOTE)
+            let stage_on = for e in psnap_on.elements {
+                if e.ref_id == "studio3d:stage" { break e.label == "Dock Icon" && e.subtitle == "" }
+            } else { false }
+            assert stage_on
+
+            st.mode = ViewMode.Settings
+            render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Settings, platform: Platform.MacOS, headless: true }, 1700000000, 1000000000)
+            let snap_on = build_ui_snapshot(st, vs)
+            assert snap_on.audit_warnings.len() == 0
+            assert s3d_has_run(vs, "Dock Icon") && !s3d_has_run(vs, DOCK_ICON_HIDDEN_NOTE)
+            let row_on = for e in snap_on.elements {
+                if e.ref_id == "setting:app_icon" { break e.label == "Dock Icon" && e.subtitle == "" }
+            } else { false }
+            assert row_on
+
+            // Windows keeps the App Icon label and never shows the Dock-hidden note.
+            let win = test_launcher(ViewMode.Settings, true)
+            win.platform = Platform.Windows
+            win.panel.settings.tab = SettingsSection.Appearance
+            win.overrides.show_dock_icon = false
+            render_launcher(mut vs, win, FrameOptions { mode: ViewMode.Settings, platform: Platform.Windows, headless: true }, 1700000000, 1000000000)
+            let wsnap = build_ui_snapshot(win, vs)
+            assert wsnap.audit_warnings.len() == 0
+            assert s3d_has_run(vs, "App Icon") && !s3d_has_run(vs, "Dock Icon") && !s3d_has_run(vs, DOCK_ICON_HIDDEN_NOTE)
+            win.mode = ViewMode.AppIcon
+            app_settings_set_app_icon(mut win, host, "comb", 30)
+            assert win.overlay.toast == "App Icon · Comb"
+            render_launcher(mut vs, win, FrameOptions { mode: ViewMode.AppIcon, platform: Platform.Windows, headless: true }, 1700000000, 1000000000)
+            let wpsnap = build_ui_snapshot(win, vs)
+            assert wpsnap.audit_warnings.len() == 0
+            assert s3d_has_run(vs, "App Icon") && !s3d_has_run(vs, DOCK_ICON_HIDDEN_NOTE)
+            let wstage = for e in wpsnap.elements {
+                if e.ref_id == "studio3d:stage" { break e.label == "App Icon" && e.subtitle == "" }
+            } else { false }
+            assert wstage
         }
     }
 }

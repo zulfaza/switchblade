@@ -65,7 +65,7 @@ priv fn calc_round_to(v: f64, step: f64, mode: CalcRounding) -> f64 {
     let whole = if (steps - near).abs() < 0.000000001 { near } else {
         match mode { CalcRounding.Nearest => calc_round_half(steps), CalcRounding.Up => std.f64.ceil(steps), CalcRounding.Down => std.f64.floor(steps) }
     }
-    if divides { whole / per_one } else { whole * step }
+    if whole == 0.0 { 0.0 } else if divides { whole / per_one } else { whole * step }
 }
 
 @budget(max_heap_allocs: 0)
@@ -126,19 +126,46 @@ priv fn calc_apply_degree_fn(kind: CalcFn, x: f64) -> Option<f64> {
     }
 }
 
-/// End of a `°`, `deg`, `degree` or `degrees` mark at `at`. A mark only scales the argument of a
-/// function, so `30 degrees` with no function before it stays a search.
+/// The `°`, `deg`, `degree`, `degrees` or `rad` mark at `at` and where it ends. A mark follows the
+/// argument of a function, so `30 degrees` with no function before it stays a search.
 @budget(max_heap_allocs: 0)
-priv fn calc_degree_mark_end(input: str, at: u64, tokens: Vec<CalcTok>) -> Option<u64> {
-    let end = if input.byte(at) == 194 && at + 1 < input.len() && input.byte(at + 1) == 176 { at + 2 }
-        else if calc_match_word_at(input, at, "degrees") { at + 7 }
-        else if calc_match_word_at(input, at, "degree") { at + 6 }
-        else if calc_match_word_at(input, at, "deg") { at + 3 }
+priv fn calc_angle_mark_at(input: str, at: u64, tokens: Vec<CalcTok>) -> Option<(CalcTok, u64)> {
+    if tokens.len() == 0 || !calc_ends_value(tokens[tokens.len() - 1]) { return .None }
+    let mark = if input.byte(at) == 0xC2 && at + 1 < input.len() && input.byte(at + 1) == 0xB0 { (CalcTok.Degree, at + 2) }
+        else if calc_match_word_at(input, at, "degrees") { (CalcTok.Degree, at + 7) }
+        else if calc_match_word_at(input, at, "degree") { (CalcTok.Degree, at + 6) }
+        else if calc_match_word_at(input, at, "deg") { (CalcTok.Degree, at + 3) }
+        else if calc_match_word_at(input, at, "rad") { (CalcTok.Radian, at + 3) }
         else { return .None }
     for tok in tokens {
-        if tok is CalcTok.Func { kind: _ } { return .Some(end) }
+        if tok is CalcTok.Func { kind: _ } { return .Some(mark) }
     }
     .None
+}
+
+/// Push an angle mark. After one number over another it marks the quotient: `sin(180/2 deg)`.
+priv fn calc_push_angle_mark(mut tokens: Vec<CalcTok>, mark: CalcTok) {
+    let n = tokens.len()
+    if n >= 4 && tokens[n - 4] is CalcTok.Open && tokens[n - 3] is CalcTok.Num { value: _ } && tokens[n - 2] is CalcTok.Div && tokens[n - 1] is CalcTok.Num { value: _ } {
+        let (over, under) = (tokens[n - 3], tokens[n - 1])
+        tokens[n - 3] = CalcTok.Open
+        tokens[n - 2] = over
+        tokens[n - 1] = CalcTok.Div
+        tokens.push(under)
+        tokens.push(CalcTok.Close)
+    }
+    tokens.push(mark)
+}
+
+/// `deg(x)` or `rad(x)`, the angle conversions. The words alone stay a search.
+@budget(max_heap_allocs: 0)
+priv fn calc_angle_fn_at(input: str, at: u64) -> Option<(CalcFn, u64)> {
+    let end = at + 3
+    let open = skip_spaces(input, std.num.min(end, input.len()))
+    if open >= input.len() || input.byte(open) != '(' { return .None }
+    if calc_match_word_at(input, at, "deg") { .Some((CalcFn.Deg, end)) }
+    else if calc_match_word_at(input, at, "rad") { .Some((CalcFn.Rad, end)) }
+    else { .None }
 }
 
 /// End of `gratuity on` after a percentage at `at`, which asks for the share alone.
@@ -180,9 +207,10 @@ priv fn calc_apply_fn(kind: CalcFn, x: f64) -> Option<f64> {
         CalcFn.Sin => calc_snap_zero(std.f64.sin(x), std.num.min(x.abs(), 1000000.0)),
         CalcFn.Cos => calc_snap_zero(std.f64.cos(x), std.num.min(x.abs(), 1000000.0)),
         CalcFn.Tan => {
-            let c = std.f64.cos(x)
-            if c.abs() < CALC_ZERO_EPS { return .None }
-            let s = calc_snap_zero(std.f64.sin(x), std.num.min(x.abs(), 1000000.0))
+            let scale = std.num.min(x.abs(), 1000000.0)
+            let c = calc_snap_zero(std.f64.cos(x), scale)
+            if c == 0.0 { return .None }
+            let s = calc_snap_zero(std.f64.sin(x), scale)
             if s == 0.0 { 0.0 } else { s / c }
         },
         CalcFn.Asin => if x < -1.0 || x > 1.0 { return .None } else { std.f64.atan2(x, ((1.0 - x) * (1.0 + x)).sqrt()) },
@@ -203,6 +231,8 @@ priv fn calc_apply_fn(kind: CalcFn, x: f64) -> Option<f64> {
             if r >= -22.0 && r <= 22.0 && pow_f64(10.0, r) == x { r } else { raw }
         },
         CalcFn.Exp => std.f64.exp(x),
+        CalcFn.Deg => x / CALC_RAD_PER_DEG,
+        CalcFn.Rad => x * CALC_RAD_PER_DEG,
         CalcFn.Floor => std.f64.floor(x),
         CalcFn.Ceil => std.f64.ceil(x),
         CalcFn.Round => std.f64.round(x),

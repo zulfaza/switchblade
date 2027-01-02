@@ -248,3 +248,439 @@ test "usage scoring hot leaves stay zero-alloc" {
     let groups = u.stat_keys.values_view()
     assert ut_zero_alloc_probe(u, groups[0], "file:/tmp/main.blood", 1000) > 0
 }
+
+priv fn ut_row_pos(rows: Vec<DisplayRow>, uri_key: str) -> Option<u64> {
+    for i: u64 in 0..rows.len() {
+        if rows[i].uri_key == uri_key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ut_clip_widget() -> ActiveWidget {
+    ActiveWidget {
+        kind: WidgetKind.Clipboard,
+        symbol: "doc.on.clipboard",
+        title: "hello",
+        detail: "",
+        trail: "now",
+    }
+}
+
+test "cmd hotkey records global usage only and lifts Clipboard over cold Clock on cl after 3x" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = false
+        st.catalog.cmds = builtin_commands()
+        let cat = CatalogIndex.demo()
+        let idx = SearchIndex.from_entries([])
+        let ov = OverrideStore.new()
+        let clock_key = "app:/System/Applications/Clock.app"
+        let clip_key = "cmd:clipboard"
+
+        // Cold stopped Clock starts ahead of cold Clipboard on "cl".
+        let t0 = now_epoch_s()
+        let cold = build_root_rows(cat, idx, st.catalog.cmds, [], [], [], [], [], st.catalog.usage, ov, "cl", SearchScope.Root, RootQueryContext { now_s: t0, limit: 12 })
+        let cold_clock = ut_row_pos(cold, clock_key) ?? 999
+        let cold_clip = ut_row_pos(cold, clip_key) ?? 999
+        assert cold_clock < cold_clip
+
+        OverrideStore.set_hotkey(mut st.overrides, clip_key, 9, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:confetti", 8, MOD_CMD | MOD_SHIFT, "⌘⇧C")
+
+        // 3 open + toggle-hide cycles: only opens record, and a lingering query adds no affinity.
+        for cycle: u64 in 0..3 {
+            st.query = "cl"
+            let t_open = 100 + cycle * 200
+            app_run_custom_hotkey(mut st, mut vs, host, 0, t_open)
+            assert st.visible && st.mode is ViewMode.Clipboard
+            let now_s = now_epoch_s()
+            let want = (cycle + 1).to_f64()
+            let sc_open = UsageStore.global_score(st.catalog.usage, clip_key, now_s)
+            assert sc_open > want - 0.05 && sc_open < want + 0.05
+            assert st.catalog.usage.affs.len() == 0
+
+            // Pressing the same hotkey while Clipboard is visible hides without recording.
+            app_run_custom_hotkey(mut st, mut vs, host, 0, t_open + 100)
+            assert !st.visible
+            let sc_hide = UsageStore.global_score(st.catalog.usage, clip_key, now_s)
+            assert sc_hide > want - 0.05 && sc_hide < want + 0.05
+        }
+
+        let t1 = now_epoch_s()
+        assert !UsageStore.has_query_affinity(st.catalog.usage, clip_key, "cl", t1)
+        let warm = build_root_rows(cat, idx, st.catalog.cmds, [], [], [], [], [], st.catalog.usage, ov, "cl", SearchScope.Root, RootQueryContext { now_s: t1, limit: 12 })
+        let warm_clock = ut_row_pos(warm, clock_key) ?? 999
+        let warm_clip = ut_row_pos(warm, clip_key) ?? 999
+        assert warm_clip < warm_clock
+
+        // Panel-less built-in command hotkey also records global usage only.
+        app_run_custom_hotkey(mut st, mut vs, host, 1, 1000)
+        let conf_sc = UsageStore.global_score(st.catalog.usage, "cmd:confetti", now_epoch_s())
+        assert conf_sc > 0.95 && conf_sc < 1.05
+        assert st.catalog.usage.affs.len() == 0
+    }
+}
+
+test "cmd hotkey skips reset ranking, quit, unknown, disabled OpenCode, and unconfirmed commands" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.catalog.cmds = builtin_commands()
+        st.overrides.opencode_enabled = false
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:reset_all_ranking", 15, MOD_ALT, "⌥R")
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:quit", 12, MOD_ALT, "⌥Q")
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:does_not_exist", 7, MOD_ALT, "⌥X")
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:chat", 8, MOD_ALT, "⌥C")
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:empty_trash", 17, MOD_ALT, "⌥T")
+
+        // ResetAllRanking (arm + confirm), QuitSwitchblade, unknown, and disabled OpenCode never record.
+        app_run_custom_hotkey(mut st, mut vs, host, 0, 100)
+        assert !UsageStore.has_item(st.catalog.usage, "cmd:reset_all_ranking")
+        app_run_custom_hotkey(mut st, mut vs, host, 0, 200)
+        assert !UsageStore.has_item(st.catalog.usage, "cmd:reset_all_ranking")
+
+        app_run_custom_hotkey(mut st, mut vs, host, 1, 300)
+        assert st.should_quit && !UsageStore.has_item(st.catalog.usage, "cmd:quit")
+        st.should_quit = false
+
+        app_run_custom_hotkey(mut st, mut vs, host, 2, 400)
+        assert !UsageStore.has_item(st.catalog.usage, "cmd:does_not_exist")
+
+        app_run_custom_hotkey(mut st, mut vs, host, 3, 500)
+        assert !UsageStore.has_item(st.catalog.usage, "cmd:chat")
+        assert st.catalog.usage.stats.len() == 0
+
+        // Destructive command records only on the confirming press, not while arming.
+        app_run_custom_hotkey(mut st, mut vs, host, 4, 600)
+        assert app_is_confirm_armed(st, SystemAction.EmptyTrash, 650)
+        assert !UsageStore.has_item(st.catalog.usage, "cmd:empty_trash")
+        app_run_custom_hotkey(mut st, mut vs, host, 4, 700)
+        assert UsageStore.has_item(st.catalog.usage, "cmd:empty_trash")
+        assert st.catalog.usage.affs.len() == 0
+    }
+}
+
+test "built-in Cmd+Shift+V records cmd:clipboard on open and not on toggle-off" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.query = "cl"
+        let clip_key = "cmd:clipboard"
+
+        app_handle_key(mut st, mut vs, host, 'v', MOD_CMD | MOD_SHIFT, 100)
+        assert st.mode is ViewMode.Clipboard
+        let s1 = UsageStore.global_score(st.catalog.usage, clip_key, now_epoch_s())
+        assert s1 > 0.95 && s1 < 1.05 && st.catalog.usage.affs.len() == 0
+
+        // Second press toggles back to Root without recording.
+        app_handle_key(mut st, mut vs, host, 'v', MOD_CMD | MOD_SHIFT, 200)
+        assert st.mode is ViewMode.Root
+        let s2 = UsageStore.global_score(st.catalog.usage, clip_key, now_epoch_s())
+        assert s2 > 0.95 && s2 < 1.05
+
+        // Re-opening records a second global launch.
+        app_handle_key(mut st, mut vs, host, 'v', MOD_CMD | MOD_SHIFT, 300)
+        assert st.mode is ViewMode.Clipboard
+        let s3 = UsageStore.global_score(st.catalog.usage, clip_key, now_epoch_s())
+        assert s3 > 1.95 && s3 < 2.05 && st.catalog.usage.affs.len() == 0
+    }
+}
+
+test "Clipboard widget records cmd:clipboard once per activation" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        let clip_key = "cmd:clipboard"
+
+        // 1. Keyboard activation from the Root widget strip.
+        st.live.root_widgets = [ut_clip_widget()]
+        st.live.strip_sel = .Some(0)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+        assert st.mode is ViewMode.Clipboard
+        let s1 = UsageStore.global_score(st.catalog.usage, clip_key, now_epoch_s())
+        assert s1 > 0.95 && s1 < 1.05 && st.catalog.usage.affs.len() == 0
+
+        // 2. Pointer click on the Root widget card.
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        st.live.root_widgets = [ut_clip_widget()]
+        let r = root_widget_card_rect(0, 1, false, root_widget_y(st.scroll_y))
+        app_handle_mouse_down(mut st, mut vs, host, r.x + r.w * 0.5, r.y + r.h * 0.5, 0, 200)
+        assert st.mode is ViewMode.Clipboard
+        let s2 = UsageStore.global_score(st.catalog.usage, clip_key, now_epoch_s())
+        assert s2 > 1.95 && s2 < 2.05
+
+        // 3. Direct widget action (e.g. from the Actions menu).
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        app_exec_widget_action(mut st, mut vs, host, ut_clip_widget(), 300)
+        assert st.mode is ViewMode.Clipboard
+        let s3 = UsageStore.global_score(st.catalog.usage, clip_key, now_epoch_s())
+        assert s3 > 2.95 && s3 < 3.05 && st.catalog.usage.affs.len() == 0
+    }
+}
+
+test "command, Cmd+Shift+V, and widget usage writes only on live runs" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-cmd-usage-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let usage_path = host_data_path(home, "usage.tsv")
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+
+            for (is_demo, is_headless) in [(true, false), (false, true)] {
+                let st = test_launcher(ViewMode.Root, is_demo)
+                st.headless = is_headless
+                st.home = home.clone()
+                st.visible = false
+                st.catalog.cmds = builtin_commands()
+                OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+
+                app_run_custom_hotkey(mut st, mut vs, host, 0, 100)
+                app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+                app_handle_key(mut st, mut vs, host, 'v', MOD_CMD | MOD_SHIFT, 200)
+                app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+                app_open_clipboard_widget(mut st, mut vs, host)
+                assert UsageStore.has_item(st.catalog.usage, "cmd:clipboard")
+                assert !(std.sys.Fs.exists(usage_path) ?? false)
+            }
+
+            let live = test_launcher(ViewMode.Root, false)
+            live.headless = false
+            live.home = home.clone()
+            live.visible = false
+            live.catalog.cmds = builtin_commands()
+            OverrideStore.set_hotkey(mut live.overrides, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+            app_run_custom_hotkey(mut live, mut vs, host, 0, 300)
+            assert std.sys.Fs.exists(usage_path) ?? false
+            let saved = load_usage_store(home)
+            assert UsageStore.has_item(saved, "cmd:clipboard") && saved.affs.len() == 0
+        }
+    }
+}
+
+/// Test `Store` layer that writes `usage.tsv` via `std.sys.Fs` and counts each write in `${path}.count`.
+priv layer Store.CountUsageWrites: Store needs { std.sys.Fs } {
+    fn write_config(_home: str, _name: str, _text: str) -> bool { false }
+    fn read_private(path: str) -> str { std.sys.Fs.read_text(path) ?? "" }
+    fn read_private_checked(path: str) -> ConfigRead { store_read_private_checked(path) }
+    fn read_private_bytes(path: str) -> BytesRead { store_read_private_bytes_checked(path) }
+    fn write_private(path: str, text: str) -> bool {
+        if !(try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok() { return false }
+        let count_path = "${path}.count"
+        let prev = std.sys.Fs.read_text(count_path) ?? ""
+        (try std.sys.Fs.write(count_path, std.bytes.of_str("${prev}1"))).is_ok()
+    }
+    fn write_private_bytes(_path: str, _data: [u8]) -> bool { false }
+    fn unlink(_path: str) {}
+}
+
+priv fn ut_write_count(usage_path: str) -> u64 needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("${usage_path}.count") ?? "").len()
+}
+
+test "rapid panel-less cmd hotkeys coalesce usage.tsv writes and flush on deadline, hide, and shutdown" {
+    provide { std.sys.Host, AppTest } {
+        provide { Store.CountUsageWrites } {
+            let tmp = "${std.sys.temp_dir()}/sb-cmd-usage-batch-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let usage_path = host_data_path(home, "usage.tsv")
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.headless = false
+            st.home = home.clone()
+            st.visible = false
+            st.catalog.cmds = builtin_commands()
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:audio_vol_up", 126, MOD_ALT, "⌥↑")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:window_move_right", 124, MOD_ALT, "⌥→")
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+
+            // 5 rapid volume steps within 80 ms update memory immediately with 0 disk writes.
+            let t0: u64 = 1_000_000_000
+            for i: u64 in 0..5 {
+                app_run_custom_hotkey(mut st, mut vs, host, 0, t0 + i * 20_000_000)
+            }
+            let now_s = now_epoch_s()
+            let vol_sc = UsageStore.global_score(st.catalog.usage, "cmd:audio_vol_up", now_s)
+            assert vol_sc > 4.95 && vol_sc < 5.05 && st.catalog.usage.affs.len() == 0
+            assert ut_write_count(usage_path) == 0
+            assert st.catalog.usage_save_due_ns == t0 + USAGE_SAVE_DEBOUNCE_NS
+
+            // Sleep ladder wakes for the pending flush, and ticking before the deadline stays quiet.
+            let wait_ms = app_wait_ms_for(st, WaitActivity {}, now_s, t0 + 100_000_000)
+            assert wait_ms <= 1900
+            app_usage_save_tick(mut st, t0 + USAGE_SAVE_DEBOUNCE_NS - 1)
+            assert ut_write_count(usage_path) == 0
+
+            // Reaching the deadline writes once and clears the pending marker.
+            app_usage_save_tick(mut st, t0 + USAGE_SAVE_DEBOUNCE_NS)
+            assert ut_write_count(usage_path) == 1 && st.catalog.usage_save_due_ns == 0
+            let saved1 = load_usage_store(home)
+            let saved_vol = UsageStore.global_score(saved1, "cmd:audio_vol_up", now_s)
+            assert saved_vol > 4.95 && saved_vol < 5.05
+            app_usage_save_tick(mut st, t0 + USAGE_SAVE_DEBOUNCE_NS * 2)
+            assert ut_write_count(usage_path) == 1
+
+            // Pending window nudges flush cleanly on shutdown via app_usage_flush.
+            let t1 = t0 + 10_000_000_000
+            app_run_custom_hotkey(mut st, mut vs, host, 1, t1)
+            app_run_custom_hotkey(mut st, mut vs, host, 1, t1 + 20_000_000)
+            assert ut_write_count(usage_path) == 1 && st.catalog.usage_save_due_ns == t1 + USAGE_SAVE_DEBOUNCE_NS
+            app_usage_flush(mut st)
+            assert ut_write_count(usage_path) == 2 && st.catalog.usage_save_due_ns == 0
+            let saved2 = load_usage_store(home)
+            let saved_win = UsageStore.global_score(saved2, "cmd:window_move_right", now_epoch_s())
+            assert saved_win > 1.95 && saved_win < 2.05
+
+            // Hiding the panel also flushes a pending deferred write.
+            st.visible = true
+            let t2 = t1 + 10_000_000_000
+            app_run_custom_hotkey(mut st, mut vs, host, 1, t2)
+            assert ut_write_count(usage_path) == 2 && st.catalog.usage_save_due_ns > 0
+            app_hide(mut st, host)
+            assert ut_write_count(usage_path) == 3 && st.catalog.usage_save_due_ns == 0
+
+            // An immediate save (view-opening hotkey) clears any pending deferred write.
+            let t3 = t2 + 10_000_000_000
+            app_run_custom_hotkey(mut st, mut vs, host, 0, t3)
+            assert ut_write_count(usage_path) == 3 && st.catalog.usage_save_due_ns > 0
+            app_run_custom_hotkey(mut st, mut vs, host, 2, t3 + 10_000_000)
+            assert ut_write_count(usage_path) == 4 && st.catalog.usage_save_due_ns == 0
+            app_usage_save_tick(mut st, t3 + USAGE_SAVE_DEBOUNCE_NS)
+            assert ut_write_count(usage_path) == 4
+
+            // Demo runs never arm a deferred save deadline or write to disk.
+            let demo = test_launcher(ViewMode.Root, true)
+            demo.home = home.clone()
+            demo.catalog.cmds = builtin_commands()
+            OverrideStore.set_hotkey(mut demo.overrides, "cmd:audio_vol_up", 126, MOD_ALT, "⌥↑")
+            app_run_custom_hotkey(mut demo, mut vs, host, 0, t3)
+            assert UsageStore.has_item(demo.catalog.usage, "cmd:audio_vol_up")
+            assert demo.catalog.usage_save_due_ns == 0 && ut_write_count(usage_path) == 4
+        }
+    }
+}
+
+priv fn ut_clock_clip_catalog(clock_running: bool) -> CatalogIndex {
+    let run = if clock_running { "1" } else { "0" }
+    let tsv = std.text.join([
+        "/System/Applications/Clock.app\t/System/Applications/Clock.app\t/System/Applications\tcom.apple.clock\tClock\t\ttimer alarm\t2\t1\t$run\t1795400000",
+        "/System/Applications/Calculator.app\t/System/Applications/Calculator.app\t/System/Applications\tcom.apple.calculator\tCalculator\t\tmath numbers\t2\t1\t0\t1795400000",
+        "/System/Applications/Calendar.app\t/System/Applications/Calendar.app\t/System/Applications\tcom.apple.iCal\tCalendar\t\tschedule events\t2\t1\t0\t1795400000",
+        "/System/Applications/Contacts.app\t/System/Applications/Contacts.app\t/System/Applications\tcom.apple.AddressBook\tContacts\t\tpeople address\t2\t1\t0\t1795400000",
+        "/Applications/Safari.app\t/Applications/Safari.app\t/Applications\tcom.apple.Safari\tSafari\t\tbrowser web\t3\t1\t0\t1795500000",
+    ], "\n")
+    CatalogIndex.parse_tsv("$tsv\n", "/Users/demo")
+}
+
+priv fn ut_rank_q(cat: CatalogIndex, cmds: Vec<SystemCmd>, usage: UsageStore, q: str, now_s: i64) -> Vec<DisplayRow> {
+    let idx = SearchIndex.from_entries([])
+    let ov = OverrideStore.new()
+    let ctx = RootQueryContext { now_s, tz_offset_s: 0, platform: Platform.MacOS, limit: 12 }
+    build_root_rows(cat, idx, cmds, [], [], [], [], [], usage, ov, q, SearchScope.Root, ctx)
+}
+
+test "cold cl ranks Clock and Clipboard above Copy Latest Download, and symmetric prefix decay recovers mis-launches" {
+    let now: i64 = 1_800_000_000
+    let clock_key = "app:/System/Applications/Clock.app"
+    let clip_key = "cmd:clipboard"
+    let cld_key = "cmd:copy_latest_download"
+    let cmds = builtin_commands_for(Platform.MacOS)
+    let cat_stop = ut_clock_clip_catalog(false)
+    let cat_run = ut_clock_clip_catalog(true)
+
+    // Cold "cl": Clock leads, and literal-prefix Clipboard beats 2-char acronym Copy Latest Download.
+    let cold = ut_rank_q(cat_stop, cmds, UsageStore.new(), "cl", now)
+    assert cold[0].uri_key == clock_key
+    let cold_clip = ut_row_pos(cold, clip_key) ?? 999
+    let cold_cld = ut_row_pos(cold, cld_key) ?? 999
+    assert cold_clip < cold_cld
+
+    // Clock 2x on "cl" (running) -> Clipboard 10x via "cli" (or "clip") recovers Clipboard #1 on "cl".
+    for dodge_q in ["cli", "clip"] {
+        let u = UsageStore.new()
+        for _: u64 in 0..2 { UsageStore.record_launch(mut u, clock_key, "cl", now) }
+        for _: u64 in 0..10 { UsageStore.record_launch(mut u, clip_key, dodge_q, now) }
+        assert ut_rank_q(cat_run, cmds, u, "cl", now)[0].uri_key == clip_key
+        assert ut_rank_q(cat_run, cmds, u, "clock", now)[0].uri_key == clock_key
+        assert ut_rank_q(cat_run, cmds, u, "clipboard", now)[0].uri_key == clip_key
+    }
+
+    // Intentional Clock 10x on "cl" -> Clipboard 1x on "cli" keeps Clock #1 (and latched) on "cl".
+    let u_keep = UsageStore.new()
+    for _: u64 in 0..10 { UsageStore.record_launch(mut u_keep, clock_key, "cl", now) }
+    UsageStore.record_launch(mut u_keep, clip_key, "cli", now)
+    let r_keep = ut_rank_q(cat_stop, cmds, u_keep, "cl", now)
+    assert r_keep[0].uri_key == clock_key && r_keep[0].receipt.stratum == 4
+    assert ut_rank_q(cat_stop, cmds, u_keep, "cli", now)[0].uri_key == clip_key
+    assert ut_rank_q(cat_stop, cmds, u_keep, "clock", now)[0].uri_key == clock_key
+    assert ut_rank_q(cat_stop, cmds, u_keep, "clipboard", now)[0].uri_key == clip_key
+
+    // Distant longer query ("clipboard", diff = 7) barely nudges an established "cl" -> Clock binding.
+    let u_far = UsageStore.new()
+    for _: u64 in 0..10 { UsageStore.record_launch(mut u_far, clock_key, "cl", now) }
+    for _: u64 in 0..10 { UsageStore.record_launch(mut u_far, clip_key, "clipboard", now) }
+    assert UsageStore.query_affinity_eff(u_far, clock_key, "cl", now) > 7.0
+    assert ut_rank_q(cat_stop, cmds, u_far, "cl", now)[0].uri_key == clock_key
+
+    // Clipboard 10x on "cli" -> 1x accidental Clock on "cl" keeps Clipboard #1 on "cl" (stopped or running)
+    // without wiping out A["cli", Clipboard]; a 2nd deliberate Clock pick on "cl" flips "cl" to Clock.
+    let u_mis = UsageStore.new()
+    for _: u64 in 0..10 { UsageStore.record_launch(mut u_mis, clip_key, "cli", now) }
+    UsageStore.record_launch(mut u_mis, clock_key, "cl", now)
+    let cli_after = UsageStore.query_affinity_eff(u_mis, clip_key, "cli", now)
+    assert cli_after > 4.5 && cli_after < 5.0
+    assert ut_rank_q(cat_stop, cmds, u_mis, "cl", now)[0].uri_key == clip_key
+    assert ut_rank_q(cat_run, cmds, u_mis, "cl", now)[0].uri_key == clip_key
+    assert ut_rank_q(cat_run, cmds, u_mis, "clock", now)[0].uri_key == clock_key
+    assert ut_rank_q(cat_run, cmds, u_mis, "clipboard", now)[0].uri_key == clip_key
+
+    UsageStore.record_launch(mut u_mis, clock_key, "cl", now)
+    assert ut_rank_q(cat_run, cmds, u_mis, "cl", now)[0].uri_key == clock_key
+}
+
+test "symmetric prefix contrastive decay counts UTF-8 characters, not bytes" {
+    let now: i64 = 1_800_000_000
+    let a = "app:/Applications/Alpha.app"
+    let b = "app:/Applications/Beta.app"
+
+    // "caf" (3 chars, 3 bytes) vs "café" (4 chars, 5 bytes): diff = 1 -> 2^-0.75 ~= 0.5946 (not 2^-0.375 ~= 0.7711).
+    let u1 = UsageStore.new()
+    UsageStore.record_launch(mut u1, a, "caf", now)
+    UsageStore.record_launch(mut u1, a, "ca", now)
+    UsageStore.record_launch(mut u1, b, "café", now)
+    let caf_s = UsageStore.query_affinity_eff(u1, a, "caf", now)
+    let ca_s = UsageStore.query_affinity_eff(u1, a, "ca", now)
+    assert caf_s > 0.59 && caf_s < 0.60
+    assert ca_s > 0.76 && ca_s < 0.78
+
+    // Reverse direction: "café" decayed by "caf" (diff = 1) and "über" (4 chars) decayed by "üb" (2 chars, diff = 2).
+    let u2 = UsageStore.new()
+    UsageStore.record_launch(mut u2, a, "café", now)
+    UsageStore.record_launch(mut u2, b, "caf", now)
+    let cafe_s = UsageStore.query_affinity_eff(u2, a, "café", now)
+    assert cafe_s > 0.59 && cafe_s < 0.60
+
+    let u3 = UsageStore.new()
+    UsageStore.record_launch(mut u3, a, "üb", now)
+    UsageStore.record_launch(mut u3, b, "über", now)
+    let ub_s = UsageStore.query_affinity_eff(u3, a, "üb", now)
+    assert ub_s > 0.76 && ub_s < 0.78
+
+    // Single-char multi-byte entries are never decayed as shorter prefixes.
+    assert usage_contrastive_decay_hl("ü", "über", 4) == 0.0
+}
