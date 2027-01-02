@@ -4803,13 +4803,9 @@ bool ui_metal_trim(UiMetal *m) {
             m->blur_h = 0;
             atomic_store(&m->offscreen_fresh, false);
             m->offscreen_tex = nil;
-            for (uint32_t i = 0; i < RING_COUNT; i++) {
-                m->icon_stage[i] = nil;
-                m->glyph_stage[i] = nil;
-            }
-            m->icon_stage_dst = NULL;
+            free_upload(&m->icon_stage);
             m->icon_stage_used = 0;
-            m->glyph_stage_dst = NULL;
+            free_upload(&m->glyph_stage);
             m->glyph_stage_used = 0;
             // Leave icon_upload_n and glyph_blit_n intact unless the atlas resets below: a non-zero
             // count marks a prior frame that dropped before commit and triggers a reset next frame.
