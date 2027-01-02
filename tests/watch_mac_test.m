@@ -29,7 +29,7 @@ uint64_t gui2_sys_scan_apps_ex(
     uint8_t *b, uint64_t cap,
     void (*cb)(void *, const uint8_t *, uint32_t), void *ctx
 ) {
-    (void)c; (void)cl; (void)cb; (void)ctx;
+    (void)c; (void)cl; (void)uf; (void)cb; (void)ctx;
     g_stub_last_cap = cap;
     g_stub_last_ignore = ig;
     if (!g_stub_apps_data || g_stub_apps_len == 0 || !b || cap == 0) return 0;

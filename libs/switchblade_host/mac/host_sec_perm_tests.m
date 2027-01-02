@@ -376,7 +376,7 @@ static void test_catalog_long_renamed_title(NSString *tmp_root) {
     NSString *(^scan)(uint64_t, uint32_t *) = ^(uint64_t force, uint32_t *changed) {
         uint8_t buf[16384];
         *changed = 0;
-        uint64_t n = scan_app_roots_for_langs(emptyCore, @[@[apps, @3]], nil, NO, @[@"en"],
+        uint64_t n = scan_app_roots_for_langs(emptyCore, @[@[apps, @3]], nil, NO, YES, @[@"en"],
                                               (const uint8_t *)cacheC, strlen(cacheC), force,
                                               buf, sizeof(buf), test_catalog_count_changed, changed);
         return [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];

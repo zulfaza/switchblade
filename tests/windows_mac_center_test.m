@@ -184,7 +184,7 @@ static bool run_fake_center(FakeAxApp *app, CGRect disp, CGRect vis, FakeAxWin *
         .ctx = w, .read_frame = fake_frame_read,
         .set_pos = fake_frame_set_pos, .set_size = fake_frame_set_size,
     };
-    bool ok = sb_win_apply_frame_mode(&fio, dst, &disp, 1u, false);
+    bool ok = sb_win_apply_frame_mode(&fio, dst, &disp, 1u, CGRectZero, false);
     fake_release(app, target);
     if (out_moved) *out_moved = w;
     return ok;
@@ -483,7 +483,7 @@ static bool run_fake_frame_op(FakeAxApp *app, SbWinTargetMode mode, uint32_t wid
         .ctx = w, .read_frame = fake_frame_read,
         .set_pos = fake_frame_set_pos, .set_size = fake_frame_set_size,
     };
-    bool ok = sb_win_apply_frame_mode(&fio, dst, disps, disp_count, false);
+    bool ok = sb_win_apply_frame_mode(&fio, dst, disps, disp_count, CGRectZero, false);
     fake_release(app, target);
     if (out_hit) *out_hit = w;
     return ok;
